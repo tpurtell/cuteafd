@@ -1634,6 +1634,20 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
         let request = options.layout.as_ref().map_or(options.fitq_prefill, |l| l.fitq_prefill);
         request.check_checkpoint(&checkpoint.snapshot, family.id(),
             cuteafd_loader_placement::plan::fitq_prefill::declared_codebook(&checkpoint.config))?;
+        let executable = {
+            let ctx = fitq2::Fitq2PlanContext {
+                input,
+                view,
+                options,
+                inventory,
+                rtx_gpus,
+                attention_placement: report.attention_placement,
+            };
+            family.fitq2_executable_plan(&ctx)?
+        };
+        if let Some(executable) = executable {
+            fitq2::apply_executable(&mut report, executable)?;
+        }
         return Ok(report);
     }
     report.runtime = Some(family.runtime());
@@ -2234,8 +2248,8 @@ pub fn plan_spark_count_with(input: &PlanInput, options: &PlanOptions, available
             how: "Choose a count within the available inventory.".into(),
         });
     }
-    // An inventory cannot become executable by retrying other Spark counts.
-    if requested.fitq2.is_some() || requested.wip_launchable() { return Ok(requested); }
+    // An inventory-only FITQ plan cannot become executable by retrying other Spark counts.
+    if requested.fitq2.as_ref().is_some_and(|f| f.resident_accounting.is_none()) || requested.wip_launchable() { return Ok(requested); }
     let reason = requested.hints.iter().map(|hint| hint.what.as_str()).collect::<Vec<_>>().join("; ");
     let reason = if reason.is_empty() { requested.config_error.clone().unwrap_or_else(||
         "checkpoint tensors or required package artifacts unavailable".into()) } else { reason };
@@ -2434,7 +2448,11 @@ pub fn render(report: &PlanReport) -> String {
             }
         }
         (Some(family), None) if report.fitq2.is_some() => {
-            let _ = writeln!(out, "family     {family}: native FITQ inventory only");
+            if report.fitq2.as_ref().is_some_and(|f| f.resident_accounting.is_some()) {
+                let _ = writeln!(out, "family     {family}: native FITQ executable");
+            } else {
+                let _ = writeln!(out, "family     {family}: native FITQ inventory only");
+            }
         }
         (Some(family), None) => {
             let _ = writeln!(out, "family     {family}: configuration refused ({})",
@@ -2448,6 +2466,11 @@ pub fn render(report: &PlanReport) -> String {
         let _ = writeln!(out, "FITQ bytes {} stored ({} exact, {} dense, {} routed, {} input signs, {} inactive)",
             fitq.stored_bytes, fitq.exact_bytes, fitq.dense_bytes, fitq.routed_bytes,
             fitq.input_sign_bytes, fitq.inactive_bytes);
+        if let Some(acc) = &fitq.resident_accounting {
+            let _ = writeln!(out, "FITQ stage {} resident ({} other, {} transient peak; routed {:?})",
+                acc.total_resident_bytes, acc.other_bytes, acc.peak_transient_staging_bytes,
+                fitq.expert_tile_order.unwrap_or_default());
+        }
     }
     if !report.components.is_empty() {
         let _ = writeln!(out);

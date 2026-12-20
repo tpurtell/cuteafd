@@ -279,6 +279,17 @@ pub trait Family: Sync {
     fn fitq2_dense_slices(&self, _view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
         _ranks: usize, _attention: cuteafd_loader_placement::placement::AttentionPlacement)
         -> anyhow::Result<Option<super::fitq2::DenseSlices>> { Ok(None) }
+    /// Executable native FITQ 2.0 memory/staging plan seam.
+    /// Returns `Ok(None)` while a family has inventory-only FITQ 2.0 support
+    /// (preserving fail-closed admission). Families implementing native FITQ 2.0
+    /// dense + routed staging override this to supply exact resident accounting
+    /// (`other_bytes == 0`) and their solved `MemoryLayout`.
+    fn fitq2_executable_plan(
+        &self,
+        _ctx: &super::fitq2::Fitq2PlanContext<'_>,
+    ) -> anyhow::Result<Option<super::fitq2::ExecutablePlan>> {
+        Ok(None)
+    }
     fn runtime(&self) -> RuntimeStatus;
     /// Runtime reserves a shared host embedding cache via `with_media_headroom`
     /// when a bundled media tower is admitted.

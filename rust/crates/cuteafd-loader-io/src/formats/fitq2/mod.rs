@@ -2,6 +2,24 @@
 mod integrity;
 pub use integrity::parse as unique_json;
 mod storage;
+pub mod transform;
+pub use transform::{
+    check_n64_major_geometry, fitq2_code_tile_bytes, fitq2_low_code_marker,
+    fitq2_marker_tile_bytes, is_low_fitq2_marker, is_packed_fitq2_marker, pack_signs_f16_into,
+    restage_expert_k16_row_n64_major_into, restage_expert_n64_major_into,
+    restage_expert_n64_major_to_input_major_into, retile_plain8_into, retile_plain8_tile_from_rows,
+    sign_bitset_bytes, stage_dense_packed_shard_into, stage_dense_plain8_shard_into,
+    stage_fq4_tile_bytes, stage_fq4_tiles_into, stage_fq6_tile_bytes, stage_fq6_tiles_into,
+    stage_tile_words_into, tile_needs_fq4_interleave, tile_needs_fq6_interleave,
+    tile_word_transform, unpack_signs_f16, unpack_signs_f16_into, unpack_signs_f16_range_into,
+    unstage_fq4_tile_bytes, unstage_fq4_tiles_into, unstage_fq6_tile_bytes, unstage_fq6_tiles_into,
+    untile_plain8_into, validate_sign_bitset, Fitq2TransformError, SignUnpackCache,
+    TileWordTransform, FITQ2_FQ0P5_MARKER, FITQ2_FQ0P75_MARKER, FITQ2_FQ1P25_MARKER,
+    FITQ2_FQ1P5_MARKER, FITQ2_FQ1P75_MARKER, FITQ2_FQ1_MARKER, FITQ2_FQ4_STAGED_ORDER,
+    FITQ2_FQ4_TILE_BYTES, FITQ2_FQ4_TILE_WORDS, FITQ2_FQ6_STAGED_ORDER, FITQ2_FQ6_TILE_BYTES,
+    FITQ2_FQ6_TILE_WORDS, FITQ2_PLAIN8_TILE_BYTES, N64_TILES_PER_GROUP, SIGN_NEG_F16_BITS,
+    SIGN_POS_F16_BITS,
+};
 use crate::SafetensorsTensorMetadata;
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
@@ -319,27 +337,11 @@ pub fn unpack_signs(bits: &[u8], n: usize) -> Result<Vec<i8>> {
         .collect())
 }
 
-/// Row-major [N,K] unsigned bytes to K-major 16x16 tensor-core tiles.
+/// Row-major `[N, K]` unsigned bytes to K-major 16x16 Option-C lane-order tiles.
+/// Requires positive `N % 16 == 0` and `K % 16 == 0`.
 pub fn retile_plain8(rows: &[u8], n: usize, k: usize) -> Result<Vec<u8>> {
-    check_slice(n, k)?;
-    ensure!(
-        n.checked_mul(k) == Some(rows.len()),
-        "plain8 extent mismatch"
-    );
-    let mut out = Vec::with_capacity(rows.len());
-    for kt in (0..k).step_by(16) {
-        for nt in (0..n).step_by(16) {
-            // Each lane consumes four consecutive inputs for two adjacent outputs.
-            for lane in 0..32 {
-                let row = nt + 2 * (lane / 4);
-                let col = kt + 4 * (lane % 4);
-                for r in [row, row + 1] {
-                    let start = r * k + col;
-                    out.extend_from_slice(&rows[start..start + 4]);
-                }
-            }
-        }
-    }
+    let mut out = vec![0u8; rows.len()];
+    transform::retile_plain8_into(rows, n, k, &mut out)?;
     Ok(out)
 }
 #[cfg(any(test, feature = "test-support"))]

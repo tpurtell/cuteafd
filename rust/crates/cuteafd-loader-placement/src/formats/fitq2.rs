@@ -1,22 +1,37 @@
-//! FITQ 2.0 planning by logical record. Stored signs are bitsets. Each device
-//! projection owns two native 16-bit sign vectors, plus FP32 row scales.
+//! FITQ 2.0 planning and executable staging descriptors by logical record.
+//! Stored signs are bitsets. Each device projection owns native 16-bit F16 sign
+//! vectors (`0x3c00`/`0xbc00`), plus FP32 row scales.
 use super::{
     fitq_package::Layer,
     trellis_core::{CoreContract, CoreProjection, CoreSplit, CoreWeightLayout},
 };
 use crate::{
-    families::deepseek_v41::v41_exl3::fitq_decoder_pair, plan::checkpoint::CheckpointView,
+    families::deepseek_v41::v41_exl3::fitq_decoder_pair,
+    plan::checkpoint::CheckpointView,
+    serving_capacity::WeightArenaLayout,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
+use cuteafd_core::DType;
 use cuteafd_loader_io::{
     formats::{
+        dense_trellis::TrellisSide,
         exl3_contract::{mtp, routed},
-        exl3_storage::{core_width, trellis_width, FITQ_Q4K6, FITQ_SPLIT_TIERS},
-        fitq2::{check_slice, Kind, Manifest, Record},
+        exl3_storage::{
+            core_width, fitq_dense_code, fitq_fixed_factor, fitq_srow_header_bytes, tile_bytes,
+            trellis_bytes, trellis_width, FITQ_Q4K6, FITQ_SPLIT_TIERS,
+        },
+        fitq2::{
+            check_n64_major_geometry, check_slice, fitq2_marker_tile_bytes, is_low_fitq2_marker,
+            is_packed_fitq2_marker, sign_bitset_bytes, tile_word_transform, Kind, Manifest, Record,
+            TileWordTransform,
+        },
     },
     Exl3Codebook, SafetensorsTensorMetadata,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 pub fn layers(view: &CheckpointView) -> Result<usize> {
     let cfg = view.config()?;
@@ -62,7 +77,7 @@ pub(super) fn core(
         );
         let bits = *marker as usize;
         ensure!(
-            matches!(bits, 8 | FITQ_Q4K6),
+            fitq_dense_code(bits),
             "{name}: unsupported FITQ core code"
         );
         c.validate_width(stem, core_width(bits))?;
@@ -126,6 +141,1452 @@ impl MatrixBytes {
         add(&mut self.input_signs, local.input_signs)?;
         add(&mut self.output_signs, local.output_signs)
     }
+
+    pub fn total(&self) -> Result<u64> {
+        let mut sum = 0u64;
+        add(&mut sum, self.tiles)?;
+        add(&mut sum, self.row_scales)?;
+        add(&mut sum, self.input_signs)?;
+        add(&mut sum, self.output_signs)?;
+        Ok(sum)
+    }
+}
+
+/// Routed expert tile storage order in the resident device arena.
+///
+/// Both layouts occupy the exact same byte count (zero resident growth, no file-format change).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpertTileOrder {
+    /// FITQ 2.0 disk order `[K/16, N/16, W]`.
+    #[default]
+    InputMajor,
+    /// Loader-restaged N64-major order `[N/64, K/16, 4, W]` (`#1060` / `DESIGN-lowbit.md`).
+    /// Requires `local_n % 64 == 0` (fails closed, never pads).
+    N64Major,
+}
+
+/// Per-tile load transform applied to a dense FITQ 2.0 projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DenseTileTransform {
+    /// Planar `[C][F]` words unchanged (`fq4p5`, `fq5`, `fq5p5`).
+    Planar,
+    /// Whole-word `FITQ2_FQ4_STAGED_ORDER` reorder (`fq4`, marker 4, `#1056`).
+    Fq4StagedOrder,
+    /// Whole-word `FITQ2_FQ6_STAGED_ORDER` interleave (`fq6`, marker 1046).
+    Fq6StagedOrder,
+    /// Row-major `u8 [N, K]` -> `#1056` MC n-order lane-order 16x16 tiles (`plain8`, marker 8).
+    Plain8LaneOrder,
+}
+
+impl DenseTileTransform {
+    pub fn from_marker(marker: u32) -> Result<Self> {
+        let bits = marker as usize;
+        ensure!(
+            fitq_dense_code(bits),
+            "unsupported dense FITQ 2.0 code marker {marker}"
+        );
+        Ok(match bits {
+            8 => Self::Plain8LaneOrder,
+            4 => Self::Fq4StagedOrder,
+            FITQ_Q4K6 => Self::Fq6StagedOrder,
+            _ => Self::Planar,
+        })
+    }
+}
+
+/// Per-tile word transform applied at load time to a routed FITQ 2.0 tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutedWordTransform {
+    /// Planar `[C][F]` words verbatim (all sub-2-bit low codes `20050..20175`,
+    /// `fq2`, `fq2p5`, `fq3`, `fq3p5`, `fq4p5`, `fq5`, `fq5p5`).
+    Planar,
+    /// Whole-word `FITQ2_FQ4_STAGED_ORDER` reorder (`fq4`, marker 4, `#1056`).
+    Fq4StagedOrder,
+    /// Whole-word `FITQ2_FQ6_STAGED_ORDER` interleave (`fq6`, marker 1046).
+    Fq6StagedOrder,
+}
+
+impl RoutedWordTransform {
+    pub fn from_marker(marker: u32) -> Result<Self> {
+        let t = tile_word_transform(marker)
+            .with_context(|| format!("unsupported routed FITQ 2.0 marker {marker}"))?;
+        Ok(match t {
+            TileWordTransform::Planar => Self::Planar,
+            TileWordTransform::Fq4StagedOrder => Self::Fq4StagedOrder,
+            TileWordTransform::Fq6StagedOrder => Self::Fq6StagedOrder,
+        })
+    }
+
+    pub const fn to_io(self) -> TileWordTransform {
+        match self {
+            Self::Planar => TileWordTransform::Planar,
+            Self::Fq4StagedOrder => TileWordTransform::Fq4StagedOrder,
+            Self::Fq6StagedOrder => TileWordTransform::Fq6StagedOrder,
+        }
+    }
+}
+
+/// Resolve the ordered two-tier routed decoder pair for a set of FITQ 2.0 markers.
+///
+/// - When the layer contains only standard `fq2..fq6` codes, preserves the existing
+///   `fitq_decoder_pair` rules (including 1-bit-apart spacing).
+/// - When the layer includes any sub-2-bit low code (`20050..20175`, `#1051`/`#1052`),
+///   lifts the 1-bit-apart restriction so any low code may pair with any routed FITQ 2.0
+///   code (e.g. `fq0p5+fq2`, `fq0p75+fq3`, `fq1+fq2p5`, `fq1p25+fq3`, `fq1p5+fq4`),
+///   ordered ascending by tile width.
+pub fn fitq2_routed_pair(codes: &BTreeSet<usize>) -> Result<[usize; 2]> {
+    ensure!(
+        !codes.is_empty() && codes.len() <= 2,
+        "FITQ 2.0 routed layers support 1 or 2 distinct codes (got {:?})",
+        codes
+    );
+    let has_low = codes
+        .iter()
+        .any(|&c| u32::try_from(c).is_ok_and(is_low_fitq2_marker));
+    if !has_low {
+        return fitq_decoder_pair(codes, Exl3Codebook::FitqF32);
+    }
+    let mut ordered = Vec::with_capacity(codes.len());
+    for &c in codes {
+        let marker = u32::try_from(c).context("FITQ 2.0 routed code overflow")?;
+        ensure!(
+            is_packed_fitq2_marker(marker),
+            "unsupported FITQ 2.0 routed code marker {marker}"
+        );
+        let width = fitq2_marker_tile_bytes(marker)
+            .with_context(|| format!("missing tile width for FITQ 2.0 marker {marker}"))?;
+        ordered.push((width, c));
+    }
+    ordered.sort_unstable();
+    Ok(match ordered.as_slice() {
+        [(_, only)] => [*only, *only],
+        [(_, lo), (_, hi)] => [*lo, *hi],
+        _ => unreachable!(),
+    })
+}
+
+/// Exact physical byte range of one manifest part inside its shard file.
+/// Loaders read strictly by `PhysicalPart`, never by HF tensor suffix.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PhysicalPart {
+    pub shard: String,
+    pub tensor_name: String,
+    pub byte_offset: u64,
+    pub byte_length: u64,
+}
+
+impl PhysicalPart {
+    pub fn from_record(record: &Record, field: &str) -> Result<Self> {
+        let meta = record
+            .parts
+            .get(field)
+            .with_context(|| format!("FITQ 2.0 record missing part {field:?}"))?;
+        Ok(Self {
+            shard: record.shard.clone(),
+            tensor_name: meta.name.clone(),
+            byte_offset: meta.byte_offset,
+            byte_length: meta.byte_length,
+        })
+    }
+}
+
+fn serialize_trellis_side<S: serde::Serializer>(
+    side: &TrellisSide,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_str(match side {
+        TrellisSide::Output => "output",
+        TrellisSide::Input => "input",
+    })
+}
+
+/// Authoritative staged-weight layout descriptor for one dense FITQ 2.0 projection on one rank.
+///
+/// Shared by placement admission and daemon staging so every resident byte matches
+/// [`CoreWeightLayout`] and [`WeightArenaLayout`] exactly (`other_bytes == 0`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DenseProjectionStaging {
+    pub record_name: String,
+    pub stem: String,
+    pub marker: u32,
+    pub tile_transform: DenseTileTransform,
+    #[serde(serialize_with = "serialize_trellis_side")]
+    pub side: TrellisSide,
+    pub rank: usize,
+    pub ranks: usize,
+    pub global_shape: [usize; 2],
+    pub local_shape: [usize; 2],
+    pub input_range: Range<usize>,
+    pub output_bands: Vec<Range<usize>>,
+    pub sign_in_record: String,
+    pub weights_part: PhysicalPart,
+    pub s_row_part: PhysicalPart,
+    pub out_signs_part: PhysicalPart,
+    pub in_signs_part: PhysicalPart,
+    pub tile_bytes: usize,
+    pub tiles_bytes: usize,
+    pub row_scales_bytes: usize,
+    pub payload_bytes: usize,
+    pub input_signs_bytes: usize,
+    pub output_signs_bytes: usize,
+    pub resident_bytes: usize,
+    /// Peak bounded host buffer needed while streaming this projection (not resident).
+    pub transient_staging_bytes: usize,
+}
+
+impl DenseProjectionStaging {
+    pub fn arena_regions(&self) -> Vec<(String, usize)> {
+        vec![
+            (format!("{}.trellis", self.stem), self.payload_bytes),
+            (format!("{}.suh", self.stem), self.input_signs_bytes),
+            (format!("{}.svh", self.stem), self.output_signs_bytes),
+        ]
+    }
+
+    pub fn matrix_bytes(&self) -> MatrixBytes {
+        MatrixBytes {
+            tiles: self.tiles_bytes as u64,
+            row_scales: self.row_scales_bytes as u64,
+            input_signs: self.input_signs_bytes as u64,
+            output_signs: self.output_signs_bytes as u64,
+        }
+    }
+
+    pub fn core_weight_layout(&self) -> CoreWeightLayout {
+        CoreWeightLayout {
+            stem: self.stem.clone(),
+            side: self.side,
+            rank: self.rank,
+            ranks: self.ranks,
+            shape: self.local_shape,
+            bytes: self.resident_bytes,
+            bits: self.marker as usize,
+            codebook: Exl3Codebook::FitqF32,
+        }
+    }
+
+    pub fn validate_against_core_layout(&self, layout: &CoreWeightLayout) -> Result<()> {
+        ensure!(
+            layout.stem == self.stem
+                && layout.side == self.side
+                && layout.rank == self.rank
+                && layout.ranks == self.ranks
+                && layout.shape == self.local_shape
+                && layout.bits == self.marker as usize
+                && layout.codebook == Exl3Codebook::FitqF32
+                && layout.bytes == self.resident_bytes
+                && layout.payload_bytes()? == self.payload_bytes,
+            "{}: FITQ 2.0 dense staging descriptor differs from CoreWeightLayout",
+            self.stem
+        );
+        Ok(())
+    }
+}
+
+/// Build the exact staged-weight descriptor for one FITQ 2.0 dense linear record.
+pub fn plan_dense_projection(
+    manifest: &Manifest,
+    record_name: &str,
+    side: TrellisSide,
+    rank: usize,
+    ranks: usize,
+    output_bands: Option<Vec<Range<usize>>>,
+) -> Result<DenseProjectionStaging> {
+    ensure!(
+        matches!(ranks, 1 | 2) && rank < ranks,
+        "FITQ 2.0 dense staging supports TP1 or TP2 (rank {rank}, world {ranks})"
+    );
+    let record = manifest
+        .records
+        .get(record_name)
+        .with_context(|| format!("missing FITQ 2.0 dense record {record_name}"))?;
+    let Kind::Linear { marker, sign_in } = &record.kind else {
+        bail!("{record_name}: expected FITQ 2.0 linear record");
+    };
+    let [n, k] = record.shape.as_slice() else {
+        bail!("{record_name}: invalid dense matrix shape {:?}", record.shape);
+    };
+    let (n, k) = (*n, *k);
+    check_slice(n, k)?;
+    let tile_transform = DenseTileTransform::from_marker(*marker)?;
+    let (input_range, bands) = match (side, output_bands) {
+        (TrellisSide::Output, Some(bands)) => {
+            ensure!(!bands.is_empty(), "{record_name}: empty output bands");
+            ensure!(
+                bands
+                    .iter()
+                    .all(|b| !b.is_empty() && b.end <= n && b.start % 128 == 0 && b.end % 128 == 0)
+                    && bands.windows(2).all(|w| w[0].end <= w[1].start),
+                "{record_name}: invalid H128 output bands {bands:?}"
+            );
+            (0..k, bands)
+        }
+        (TrellisSide::Input, Some(_)) => {
+            bail!("{record_name}: explicit output bands require TrellisSide::Output");
+        }
+        (TrellisSide::Output, None) => {
+            ensure!(n % ranks == 0, "{record_name}: N={n} cannot split TP{ranks}");
+            let local_n = n / ranks;
+            (0..k, vec![rank * local_n..(rank + 1) * local_n])
+        }
+        (TrellisSide::Input, None) => {
+            ensure!(k % ranks == 0, "{record_name}: K={k} cannot split TP{ranks}");
+            let local_k = k / ranks;
+            (rank * local_k..(rank + 1) * local_k, vec![0..n])
+        }
+    };
+    let local_n: usize = bands.iter().map(|b| b.len()).sum();
+    let local_k = input_range.len();
+    check_slice(local_n, local_k)?;
+
+    let weights_field = match tile_transform {
+        DenseTileTransform::Plain8LaneOrder => "u8",
+        DenseTileTransform::Planar
+        | DenseTileTransform::Fq4StagedOrder
+        | DenseTileTransform::Fq6StagedOrder => "streams",
+    };
+    let weights_part = PhysicalPart::from_record(record, weights_field)?;
+    let s_row_part = PhysicalPart::from_record(record, "s_row")?;
+    let out_signs_part = PhysicalPart::from_record(record, "out_signs")?;
+    let sign_record = manifest
+        .records
+        .get(sign_in)
+        .with_context(|| format!("{record_name}: missing sign_in record {sign_in}"))?;
+    let in_signs_part = PhysicalPart::from_record(sign_record, "bits")?;
+
+    let tbytes = tile_bytes(*marker as usize);
+    let tiles_bytes = (local_k / 16)
+        .checked_mul(local_n / 16)
+        .and_then(|t| t.checked_mul(tbytes))
+        .context("FITQ 2.0 dense tiles extent overflow")?;
+    let row_scales_bytes = local_n
+        .checked_mul(4)
+        .context("FITQ 2.0 dense s_row extent overflow")?;
+    let payload_bytes = tiles_bytes
+        .checked_add(row_scales_bytes)
+        .context("FITQ 2.0 dense payload extent overflow")?;
+    let input_signs_bytes = local_k
+        .checked_mul(2)
+        .context("FITQ 2.0 dense suh extent overflow")?;
+    let output_signs_bytes = local_n
+        .checked_mul(2)
+        .context("FITQ 2.0 dense svh extent overflow")?;
+    let resident_bytes = payload_bytes
+        .checked_add(input_signs_bytes)
+        .and_then(|v| v.checked_add(output_signs_bytes))
+        .context("FITQ 2.0 dense resident extent overflow")?;
+
+    // Bounded per-block streaming scratch: never a full-matrix host copy.
+    let tile_block_scratch = match tile_transform {
+        DenseTileTransform::Plain8LaneOrder => match side {
+            // One N128 strip (`128 * local_k`) assembled from 16-row reads (`16 * local_k`).
+            TrellisSide::Output => 128usize
+                .checked_mul(local_k)
+                .and_then(|dst| dst.checked_add(16usize.checked_mul(local_k)?))
+                .context("FITQ 2.0 plain8 strip scratch overflow")?,
+            // One (K128, N128) block (`128 * 128`) + 16-row x 128-col read strip (`2048`).
+            TrellisSide::Input => 128 * 128 + 16 * 128,
+        },
+        DenseTileTransform::Planar
+        | DenseTileTransform::Fq4StagedOrder
+        | DenseTileTransform::Fq6StagedOrder => {
+            // One 64-tile (K128 x N128) or 8-tile row read + transform buffer (`<= 24 KiB`).
+            64usize
+                .checked_mul(tbytes)
+                .and_then(|b| b.checked_mul(2))
+                .context("FITQ 2.0 packed strip scratch overflow")?
+        }
+    };
+    let sign_scratch = sign_bitset_bytes(n)?
+        .max(sign_bitset_bytes(k)?)
+        .checked_add(output_signs_bytes.max(input_signs_bytes))
+        .context("FITQ 2.0 sign scratch overflow")?;
+    let transient_staging_bytes = tile_block_scratch.max(sign_scratch).max(row_scales_bytes);
+
+    let stem = record_name
+        .strip_suffix(".weight")
+        .unwrap_or(record_name)
+        .to_owned();
+    Ok(DenseProjectionStaging {
+        record_name: record_name.to_owned(),
+        stem,
+        marker: *marker,
+        tile_transform,
+        side,
+        rank,
+        ranks,
+        global_shape: [n, k],
+        local_shape: [local_n, local_k],
+        input_range,
+        output_bands: bands,
+        sign_in_record: sign_in.clone(),
+        weights_part,
+        s_row_part,
+        out_signs_part,
+        in_signs_part,
+        tile_bytes: tbytes,
+        tiles_bytes,
+        row_scales_bytes,
+        payload_bytes,
+        input_signs_bytes,
+        output_signs_bytes,
+        resident_bytes,
+        transient_staging_bytes,
+    })
+}
+
+/// Plan staged dense FITQ 2.0 descriptors for every active core projection on `rank` of `ranks`.
+pub fn plan_dense_staging(
+    view: &CheckpointView,
+    expected: &BTreeMap<String, Vec<usize>>,
+    rank: usize,
+    ranks: usize,
+    split: impl Fn(&str) -> Option<CoreSplit>,
+) -> Result<Vec<DenseProjectionStaging>> {
+    ensure!(
+        matches!(ranks, 1 | 2) && rank < ranks,
+        "FITQ 2.0 dense staging supports TP1 or TP2"
+    );
+    let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
+    let projections = core(
+        view,
+        manifest,
+        expected,
+        |_| true,
+        |stem| {
+            split(stem).map(|split| CoreContract {
+                family: "FITQ 2.0",
+                widths: &[4, 6, 8],
+                split,
+                padded_outputs: false,
+                view_varying: false,
+            })
+        },
+    )?;
+    let mut staged = Vec::with_capacity(projections.len());
+    for (stem, p) in projections {
+        let record_name = if manifest.records.contains_key(&format!("{stem}.weight")) {
+            format!("{stem}.weight")
+        } else {
+            stem.clone()
+        };
+        let (eff_rank, eff_ranks, side) = match p.split {
+            CoreSplit::Whole => (0, 1, TrellisSide::Output),
+            CoreSplit::Output => (rank, ranks, TrellisSide::Output),
+            CoreSplit::Input => (rank, ranks, TrellisSide::Input),
+        };
+        let plan = plan_dense_projection(manifest, &record_name, side, eff_rank, eff_ranks, None)
+            .with_context(|| stem.clone())?;
+        let core_layout = CoreWeightLayout::new(&p, side, eff_rank, eff_ranks)?;
+        plan.validate_against_core_layout(&core_layout)?;
+        staged.push(plan);
+    }
+    Ok(staged)
+}
+
+/// Exact single-arena layout covering every view of `projections`.
+pub fn dense_staging_arena_layout(
+    id: impl Into<String>,
+    projections: &[DenseProjectionStaging],
+) -> Result<WeightArenaLayout> {
+    let regions = projections
+        .iter()
+        .flat_map(DenseProjectionStaging::arena_regions)
+        .collect::<Vec<_>>();
+    WeightArenaLayout::new(id, regions)
+}
+
+/// Logical projection role inside a routed MoE expert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutedProjectionKind {
+    Gate,
+    Up,
+    Down,
+}
+
+impl RoutedProjectionKind {
+    pub const fn slot(self) -> usize {
+        match self {
+            Self::Gate => 0,
+            Self::Up => 1,
+            Self::Down => 2,
+        }
+    }
+
+    pub const fn is_down(self) -> bool {
+        matches!(self, Self::Down)
+    }
+}
+
+/// Exact source-to-arena staging descriptor for one routed expert projection on one rank.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RoutedProjectionSource {
+    pub record_name: String,
+    pub expert: usize,
+    pub kind: RoutedProjectionKind,
+    pub tier_index: usize,
+    pub tier_slot: usize,
+    pub marker: u32,
+    pub word_transform: RoutedWordTransform,
+    pub tile_order: ExpertTileOrder,
+    pub tile_bytes: usize,
+    pub global_shape: [usize; 2],
+    pub local_shape: [usize; 2],
+    pub k_tile_range: Range<usize>,
+    pub n_tile_range: Range<usize>,
+    pub s_row_range: Range<usize>,
+    pub in_sign_range: Range<usize>,
+    pub out_sign_range: Range<usize>,
+    pub sign_in_record: String,
+    pub weights_part: PhysicalPart,
+    pub s_row_part: PhysicalPart,
+    pub out_signs_part: PhysicalPart,
+    pub in_signs_part: PhysicalPart,
+    pub tiles_bytes: usize,
+    pub row_scales_bytes: usize,
+    pub input_signs_bytes: usize,
+    pub output_signs_bytes: usize,
+    pub tiles_buffer: String,
+    pub tiles_offset: usize,
+    pub srow_buffer: String,
+    pub srow_offset: usize,
+    pub in_signs_destinations: Vec<(String, usize)>,
+    pub out_signs_destinations: Vec<(String, usize)>,
+}
+
+/// Per-tier resident layout inside one routed FITQ 2.0 layer.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RoutedTierStaging {
+    pub tier_index: usize,
+    pub marker: u32,
+    pub tile_bytes: usize,
+    pub word_transform: RoutedWordTransform,
+    pub tile_order: ExpertTileOrder,
+    pub srow_header_bytes: usize,
+    pub srow_fixed_factor_bits: Option<u32>,
+    pub gate_count: usize,
+    pub up_count: usize,
+    pub down_count: usize,
+    pub w13_logical_bytes: usize,
+    pub w13_arena_bytes: usize,
+    pub w2_logical_bytes: usize,
+    pub w2_arena_bytes: usize,
+    pub w13_srow_logical_bytes: usize,
+    pub w13_srow_arena_bytes: usize,
+    pub w2_srow_logical_bytes: usize,
+    pub w2_srow_arena_bytes: usize,
+}
+
+/// Authoritative resident arena layout and streaming recipe for one routed FITQ 2.0 MoE layer.
+///
+/// Buffer names and descriptor tables match `V41Exl3Residency` / `Exl3Execution` directly so
+/// families bind staged FITQ 2.0 layers with zero format adapters and zero `"other"` bytes.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RoutedLayerStaging {
+    pub layer_prefix: String,
+    pub world: usize,
+    pub rank: usize,
+    pub experts: usize,
+    pub hidden: usize,
+    pub global_intermediate: usize,
+    pub local_intermediate: usize,
+    pub intermediate_start: usize,
+    pub gated: bool,
+    pub tile_order: ExpertTileOrder,
+    pub tiers: Vec<RoutedTierStaging>,
+    pub descriptor_map: Vec<i32>,
+    pub global_to_combined: Vec<i32>,
+    pub dummy_scales: Vec<i32>,
+    pub unit_scales: Vec<i32>,
+    /// Per-expert tier index for FC1 (`u8[E]`) and FC2 (`u8[E]`).
+    pub expert_fc1_tiers: Vec<u8>,
+    pub expert_fc2_tiers: Vec<u8>,
+    pub projections: Vec<RoutedProjectionSource>,
+    pub arena_regions: Vec<(String, usize)>,
+    pub matrix_bytes: MatrixBytes,
+    pub replicated_rotation_bytes: u64,
+    pub srow_header_bytes: u64,
+    pub empty_tier_guard_bytes: u64,
+    pub descriptor_bytes: u64,
+    pub arena_alignment_bytes: u64,
+    pub arena_bytes: u64,
+    /// Peak transient host buffer for streaming one expert projection (not resident).
+    pub transient_expert_staging_bytes: u64,
+}
+
+impl RoutedLayerStaging {
+    pub fn arena_layout(&self, id: impl Into<String>) -> Result<WeightArenaLayout> {
+        let layout = WeightArenaLayout::new(id, self.arena_regions.clone())?;
+        ensure!(
+            layout.bytes() as u64 == self.arena_bytes
+                && layout.padding_bytes() as u64 == self.arena_alignment_bytes,
+            "{}: routed FITQ 2.0 arena layout differs from planned accounting",
+            self.layer_prefix
+        );
+        Ok(layout)
+    }
+
+    pub fn verify_accounting(&self) -> Result<()> {
+        let payload = self
+            .matrix_bytes
+            .total()?
+            .checked_add(self.replicated_rotation_bytes)
+            .and_then(|v| v.checked_add(self.srow_header_bytes))
+            .and_then(|v| v.checked_add(self.empty_tier_guard_bytes))
+            .and_then(|v| v.checked_add(self.descriptor_bytes))
+            .context("FITQ 2.0 routed accounting overflow")?;
+        let regions_sum = self.arena_regions.iter().try_fold(0u64, |acc, (_, len)| {
+            acc.checked_add(*len as u64)
+                .context("FITQ 2.0 routed regions sum overflow")
+        })?;
+        ensure!(
+            payload == regions_sum,
+            "{}: routed accounting payload ({payload}) != arena regions ({regions_sum})",
+            self.layer_prefix
+        );
+        ensure!(
+            payload
+                .checked_add(self.arena_alignment_bytes)
+                .is_some_and(|total| total == self.arena_bytes),
+            "{}: routed total arena bytes mismatch",
+            self.layer_prefix
+        );
+        Ok(())
+    }
+}
+
+/// Active non-quantized (`Kind::Exact`) tensor staged zero-copy into device/host storage.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ExactTensorStaging {
+    pub record_name: String,
+    pub layer: i64,
+    pub role: String,
+    pub dtype: DType,
+    pub shape: Vec<usize>,
+    pub part: PhysicalPart,
+}
+
+/// Plan zero-copy staging descriptors for every active `Kind::Exact` record in the checkpoint.
+pub fn plan_exact_staging(view: &CheckpointView) -> Result<Vec<ExactTensorStaging>> {
+    let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
+    let count = layers(view)?;
+    let mut out = Vec::new();
+    for (name, r) in &manifest.records {
+        if r.kind != Kind::Exact || mtp(name, count) {
+            continue;
+        }
+        let meta = r
+            .parts
+            .get("data")
+            .with_context(|| format!("{name}: missing exact data part"))?;
+        out.push(ExactTensorStaging {
+            record_name: name.clone(),
+            layer: r.layer,
+            role: r.role.clone(),
+            dtype: meta.dtype.clone(),
+            shape: r.shape.clone(),
+            part: PhysicalPart::from_record(r, "data")?,
+        });
+    }
+    Ok(out)
+}
+
+/// Plan the exact executable resident layout for one routed FITQ 2.0 MoE layer on `(rank, world)`.
+pub fn plan_routed_layer_staging(
+    view: &CheckpointView,
+    layer_prefix: &str,
+    world: usize,
+    rank: usize,
+    spark: bool,
+    a8: bool,
+    tile_order: ExpertTileOrder,
+) -> Result<RoutedLayerStaging> {
+    ensure!(
+        world > 0 && rank < world,
+        "invalid FITQ 2.0 routed rank {rank} for world {world}"
+    );
+    let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
+    if a8 {
+        manifest.a8.require_a8()?;
+    }
+    let count = layers(view)?;
+    let prefix_with_sep = format!("{layer_prefix}.experts.");
+
+    // Collect every active routed record belonging to `layer_prefix`, indexed by expert id.
+    enum Fc1Source<'a> {
+        Split {
+            gate: (&'a str, &'a Record),
+            up: (&'a str, &'a Record),
+        },
+        Fused((&'a str, &'a Record)),
+        UngatedUp((&'a str, &'a Record)),
+    }
+    struct ExpertRaw<'a> {
+        gate: Option<(&'a str, &'a Record)>,
+        up: Option<(&'a str, &'a Record)>,
+        fused: Option<(&'a str, &'a Record)>,
+        down: Option<(&'a str, &'a Record)>,
+    }
+    let mut by_expert = BTreeMap::<usize, ExpertRaw<'_>>::new();
+    let mut codes_seen = BTreeSet::<usize>::new();
+
+    for (name, r) in &manifest.records {
+        let Kind::Linear { marker, .. } = &r.kind else {
+            continue;
+        };
+        if mtp(name, count) || !routed(name) {
+            continue;
+        }
+        let Some(tail) = name.strip_prefix(&prefix_with_sep) else {
+            continue;
+        };
+        let (exp_str, proj_raw) = tail
+            .split_once('.')
+            .with_context(|| format!("{name}: missing expert projection suffix"))?;
+        let expert: usize = exp_str
+            .parse()
+            .with_context(|| format!("{name}: invalid expert index {exp_str:?}"))?;
+        let proj = proj_raw.strip_suffix(".weight").unwrap_or(proj_raw);
+        ensure!(
+            r.parts.contains_key("streams"),
+            "{name}: routed FITQ 2.0 requires packed streams"
+        );
+        codes_seen.insert(*marker as usize);
+        let entry = by_expert.entry(expert).or_insert(ExpertRaw {
+            gate: None,
+            up: None,
+            fused: None,
+            down: None,
+        });
+        match proj {
+            "gate_proj" | "gate" | "w1" => {
+                ensure!(entry.gate.replace((name.as_str(), r)).is_none(), "{name}: duplicate gate");
+            }
+            "up_proj" | "up" | "w3" => {
+                ensure!(entry.up.replace((name.as_str(), r)).is_none(), "{name}: duplicate up");
+            }
+            "gate_up_proj" | "gate_up" => {
+                ensure!(entry.fused.replace((name.as_str(), r)).is_none(), "{name}: duplicate gate_up");
+            }
+            "down_proj" | "down" | "w2" => {
+                ensure!(entry.down.replace((name.as_str(), r)).is_none(), "{name}: duplicate down");
+            }
+            _ => bail!("{name}: unknown routed projection {proj:?}"),
+        }
+    }
+
+    ensure!(
+        !by_expert.is_empty(),
+        "no active FITQ 2.0 routed experts found for layer {layer_prefix}"
+    );
+    let experts = by_expert.len();
+    ensure!(
+        (1..=1024).contains(&experts) && by_expert.keys().copied().eq(0..experts),
+        "{layer_prefix}: routed experts must be contiguous 0..{experts}"
+    );
+
+    let pair = fitq2_routed_pair(&codes_seen)?;
+    ensure!(
+        !spark || pair == FITQ_SPLIT_TIERS,
+        "{layer_prefix}: unsupported Spark FITQ pair {pair:?}"
+    );
+    let tiers_markers: Vec<usize> = pair.to_vec();
+
+    let mut parsed_experts = Vec::with_capacity(experts);
+    let mut expected_gated: Option<bool> = None;
+    let mut expected_dims: Option<(usize, usize)> = None;
+
+    for (expert, raw) in by_expert {
+        let down = raw
+            .down
+            .with_context(|| format!("{layer_prefix}.experts.{expert}: missing down projection"))?;
+        let fc1 = match (raw.fused, raw.gate, raw.up) {
+            (Some(fused), None, None) => Fc1Source::Fused(fused),
+            (None, Some(gate), Some(up)) => Fc1Source::Split { gate, up },
+            (None, None, Some(up)) => Fc1Source::UngatedUp(up),
+            _ => bail!(
+                "{layer_prefix}.experts.{expert}: invalid FC1 projection combination"
+            ),
+        };
+        let gated = !matches!(fc1, Fc1Source::UngatedUp(_));
+        if let Some(prev) = expected_gated {
+            ensure!(
+                prev == gated,
+                "{layer_prefix}.experts.{expert}: mixed gated and ungated experts in layer"
+            );
+        } else {
+            expected_gated = Some(gated);
+        }
+        let [down_n, down_k] = down.1.shape.as_slice() else {
+            bail!("{}: invalid down shape", down.0);
+        };
+        let (hidden, global_intermediate) = (*down_n, *down_k);
+        match &fc1 {
+            Fc1Source::Fused((name, r)) => {
+                ensure!(
+                    r.shape == [global_intermediate * 2, hidden],
+                    "{name}: expected fused shape [{}, {hidden}], got {:?}",
+                    global_intermediate * 2,
+                    r.shape
+                );
+            }
+            Fc1Source::Split { gate, up } => {
+                ensure!(
+                    gate.1.shape == [global_intermediate, hidden]
+                        && up.1.shape == [global_intermediate, hidden],
+                    "{}: expected FC1 shape [{global_intermediate}, {hidden}]",
+                    gate.0
+                );
+                let Kind::Linear {
+                    marker: gm,
+                    sign_in: gs,
+                } = &gate.1.kind
+                else {
+                    unreachable!()
+                };
+                let Kind::Linear {
+                    marker: um,
+                    sign_in: us,
+                } = &up.1.kind
+                else {
+                    unreachable!()
+                };
+                ensure!(
+                    gm == um && gs == us,
+                    "{}: gate and up require matching codes and input signs",
+                    up.0
+                );
+            }
+            Fc1Source::UngatedUp((name, r)) => {
+                ensure!(
+                    r.shape == [global_intermediate, hidden],
+                    "{name}: expected up shape [{global_intermediate}, {hidden}], got {:?}",
+                    r.shape
+                );
+            }
+        }
+        if let Some(dims) = expected_dims {
+            ensure!(
+                dims == (hidden, global_intermediate),
+                "{layer_prefix}.experts.{expert}: inconsistent expert dimensions"
+            );
+        } else {
+            expected_dims = Some((hidden, global_intermediate));
+        }
+        parsed_experts.push((expert, fc1, down));
+    }
+
+    let gated = expected_gated.unwrap();
+    let (hidden, global_intermediate) = expected_dims.unwrap();
+    ensure!(
+        global_intermediate % world == 0,
+        "{layer_prefix}: intermediate {global_intermediate} does not divide world {world}"
+    );
+    let local_intermediate = global_intermediate / world;
+    let intermediate_start = rank * local_intermediate;
+    check_slice(local_intermediate, hidden)?;
+    check_slice(hidden, local_intermediate)?;
+
+    let kinds_len = if gated { 3 } else { 2 };
+    let stride = experts * tiers_markers.len();
+    let descriptor_bits = if experts <= 512 { 9 } else { 10 };
+    let mut descriptor_map = vec![-1i32; 3 * stride];
+    let mut counts = vec![[0usize; 3]; tiers_markers.len()];
+    let mut locals = vec![[0usize; 3]; experts];
+    let mut expert_fc1_tiers = vec![0u8; experts];
+    let mut expert_fc2_tiers = vec![0u8; experts];
+
+    // Pass 1: assign per-tier local slot indices and descriptor words.
+    let marker_of = |r: &Record| -> u32 {
+        match r.kind {
+            Kind::Linear { marker, .. } => marker,
+            _ => unreachable!(),
+        }
+    };
+    let tier_of = |marker: u32| -> Result<usize> {
+        tiers_markers
+            .iter()
+            .position(|&t| t == marker as usize)
+            .with_context(|| format!("{layer_prefix}: code marker {marker} absent from pair"))
+    };
+
+    for (expert, fc1, down) in &parsed_experts {
+        let fc1_marker = match fc1 {
+            Fc1Source::Fused((_, r)) | Fc1Source::UngatedUp((_, r)) => marker_of(r),
+            Fc1Source::Split { up: (_, r), .. } => marker_of(r),
+        };
+        let fc2_marker = marker_of(down.1);
+        let fc1_tier = tier_of(fc1_marker)?;
+        let fc2_tier = tier_of(fc2_marker)?;
+        expert_fc1_tiers[*expert] = fc1_tier as u8;
+        expert_fc2_tiers[*expert] = fc2_tier as u8;
+
+        let assign = |kind: RoutedProjectionKind,
+                      tier: usize,
+                      counts: &mut [[usize; 3]],
+                      locals: &mut [[usize; 3]],
+                      descriptor_map: &mut [i32]|
+         -> Result<()> {
+            let slot = kind.slot();
+            let local = counts[tier][slot];
+            ensure!(
+                local < (1 << descriptor_bits),
+                "{layer_prefix}: expert descriptor slot overflow"
+            );
+            locals[*expert][slot] = local;
+            descriptor_map[slot * stride + *expert] = ((tier << descriptor_bits) | local) as i32;
+            counts[tier][slot] += 1;
+            Ok(())
+        };
+        if gated {
+            assign(
+                RoutedProjectionKind::Gate,
+                fc1_tier,
+                &mut counts,
+                &mut locals,
+                &mut descriptor_map,
+            )?;
+        }
+        assign(
+            RoutedProjectionKind::Up,
+            fc1_tier,
+            &mut counts,
+            &mut locals,
+            &mut descriptor_map,
+        )?;
+        assign(
+            RoutedProjectionKind::Down,
+            fc2_tier,
+            &mut counts,
+            &mut locals,
+            &mut descriptor_map,
+        )?;
+    }
+
+    // Validate N64-major geometry for every tier before computing buffer extents (never pad!).
+    for &marker_bits in &tiers_markers {
+        let tbytes = fitq2_marker_tile_bytes(marker_bits as u32)
+            .with_context(|| format!("{layer_prefix}: unknown FITQ 2.0 marker {marker_bits}"))?;
+        if tile_order == ExpertTileOrder::N64Major {
+            check_n64_major_geometry(local_intermediate, hidden, tbytes)?;
+            check_n64_major_geometry(hidden, local_intermediate, tbytes)?;
+        }
+    }
+
+    // Build exact per-tier descriptors and ordered arena buffer list (matching V41Exl3Residency).
+    let mut tiers = Vec::with_capacity(tiers_markers.len());
+    let mut arena_regions = Vec::<(String, usize)>::new();
+    let mut srow_header_bytes = 0u64;
+    let mut empty_tier_guard_bytes = 0u64;
+
+    for (tier_idx, &marker_bits) in tiers_markers.iter().enumerate() {
+        let tbytes = fitq2_marker_tile_bytes(marker_bits as u32)
+            .with_context(|| format!("{layer_prefix}: unknown FITQ 2.0 marker {marker_bits}"))?;
+        let one = (hidden / 16) * (local_intermediate / 16) * tbytes;
+        let gate_count = counts[tier_idx][0];
+        let up_count = counts[tier_idx][1];
+        let down_count = counts[tier_idx][2];
+        let w13_logical = (gate_count + up_count) * one;
+        let w2_logical = down_count * one;
+        let w13_arena = w13_logical.max(16);
+        let w2_arena = w2_logical.max(16);
+        if w13_logical == 0 {
+            add(&mut empty_tier_guard_bytes, 16)?;
+        }
+        if w2_logical == 0 {
+            add(&mut empty_tier_guard_bytes, 16)?;
+        }
+        arena_regions.push((format!("tier{tier_idx}_w13"), w13_arena));
+        arena_regions.push((format!("tier{tier_idx}_w2"), w2_arena));
+
+        let header = fitq_srow_header_bytes(marker_bits);
+        let fixed_factor = if header > 0 {
+            Some(fitq_fixed_factor(marker_bits).with_context(|| {
+                format!("{layer_prefix}: FITQ tier {marker_bits} lacks canonical unit factor")
+            })?)
+        } else {
+            None
+        };
+        let w13_rows_bytes = (gate_count + up_count) * local_intermediate * 4;
+        let w2_rows_bytes = down_count * hidden * 4;
+        let srow_arena = |rows_bytes: usize, guard_acc: &mut u64, hdr_acc: &mut u64| -> Result<(usize, usize)> {
+            add(hdr_acc, header as u64)?;
+            let logical = header + rows_bytes;
+            let arena = if rows_bytes == 0 {
+                add(guard_acc, 16)?;
+                header + 16
+            } else {
+                logical
+            };
+            Ok((logical, arena))
+        };
+        let (w13_srow_logical, w13_srow_arena) =
+            srow_arena(w13_rows_bytes, &mut empty_tier_guard_bytes, &mut srow_header_bytes)?;
+        let (w2_srow_logical, w2_srow_arena) =
+            srow_arena(w2_rows_bytes, &mut empty_tier_guard_bytes, &mut srow_header_bytes)?;
+
+        tiers.push(RoutedTierStaging {
+            tier_index: tier_idx,
+            marker: marker_bits as u32,
+            tile_bytes: tbytes,
+            word_transform: RoutedWordTransform::from_marker(marker_bits as u32)?,
+            tile_order,
+            srow_header_bytes: header,
+            srow_fixed_factor_bits: fixed_factor,
+            gate_count,
+            up_count,
+            down_count,
+            w13_logical_bytes: w13_logical,
+            w13_arena_bytes: w13_arena,
+            w2_logical_bytes: w2_logical,
+            w2_arena_bytes: w2_arena,
+            w13_srow_logical_bytes: w13_srow_logical,
+            w13_srow_arena_bytes: w13_srow_arena,
+            w2_srow_logical_bytes: w2_srow_logical,
+            w2_srow_arena_bytes: w2_srow_arena,
+        });
+    }
+
+    // Rotation sign buffers (F16 +-1.0, replicated per tier copy for Exl3Execution compatibility).
+    let gate_suh_bytes = if gated { stride * hidden * 2 } else { 0 };
+    let up_suh_bytes = stride * hidden * 2;
+    let down_svh_bytes = stride * hidden * 2;
+    let inter_rot_bytes = stride * local_intermediate * kinds_len * 2;
+    if gated {
+        arena_regions.push(("gate_suh".into(), gate_suh_bytes));
+    }
+    arena_regions.push(("up_suh".into(), up_suh_bytes));
+    arena_regions.push(("down_svh".into(), down_svh_bytes));
+    arena_regions.push(("intermediate_rotations".into(), inter_rot_bytes));
+
+    // Descriptor & scale metadata tables.
+    let global_to_combined: Vec<i32> = (0..experts as i32).collect();
+    let dummy_scales = vec![0i32];
+    let unit_scales = vec![0x3f80_0000u32 as i32; experts];
+    let descriptor_map_bytes = descriptor_map.len() * 4;
+    let g2c_bytes = global_to_combined.len() * 4;
+    let dummy_bytes = dummy_scales.len() * 4;
+    let unit_bytes = unit_scales.len() * 4;
+    arena_regions.push(("descriptor_map".into(), descriptor_map_bytes));
+    arena_regions.push(("global_to_combined".into(), g2c_bytes));
+    arena_regions.push(("dummy_scales".into(), dummy_bytes));
+    arena_regions.push(("unit_scales".into(), unit_bytes));
+    let descriptor_bytes = (descriptor_map_bytes + g2c_bytes + dummy_bytes + unit_bytes) as u64;
+
+    // Row-scale tables follow descriptor tables (matching V41Exl3Residency order).
+    for tier in &tiers {
+        arena_regions.push((format!("tier{}_w13_srow", tier.tier_index), tier.w13_srow_arena_bytes));
+        arena_regions.push((format!("tier{}_w2_srow", tier.tier_index), tier.w2_srow_arena_bytes));
+    }
+
+    // Pass 2: build per-projection streaming source -> arena destination descriptors.
+    let mut projections = Vec::with_capacity(experts * kinds_len);
+    let mut matrix_bytes = MatrixBytes::default();
+    let mut transient_expert_staging_bytes = 0u64;
+
+    let mut push_proj = |expert: usize,
+                         kind: RoutedProjectionKind,
+                         slot_idx: usize,
+                         record_name: &str,
+                         record: &Record,
+                         n_offset: usize,
+                         k_offset: usize,
+                         local_n: usize,
+                         local_k: usize|
+     -> Result<()> {
+        let Kind::Linear { marker, sign_in } = &record.kind else {
+            unreachable!()
+        };
+        let tier_index = tier_of(*marker)?;
+        let tier = &tiers[tier_index];
+        let proj_slot = kind.slot();
+        let tier_slot = locals[expert][proj_slot]
+            + if kind == RoutedProjectionKind::Up {
+                counts[tier_index][0]
+            } else {
+                0
+            };
+        let tiles_bytes = (local_k / 16) * (local_n / 16) * tier.tile_bytes;
+        let row_scales_bytes = local_n * 4;
+        let input_signs_bytes = local_k * 2;
+        let output_signs_bytes = local_n * 2;
+
+        let sign_record = manifest
+            .records
+            .get(sign_in)
+            .with_context(|| format!("{record_name}: missing sign_in {sign_in}"))?;
+
+        let (tiles_buffer, srow_buffer) = if kind.is_down() {
+            (format!("tier{tier_index}_w2"), format!("tier{tier_index}_w2_srow"))
+        } else {
+            (format!("tier{tier_index}_w13"), format!("tier{tier_index}_w13_srow"))
+        };
+        let tiles_offset = tier_slot * tiles_bytes;
+        let srow_offset = tier.srow_header_bytes + tier_slot * row_scales_bytes;
+
+        let make_rot_dests = |is_hidden: bool, buf_name: &str, bytes: usize| -> Vec<(String, usize)> {
+            (0..tiers_markers.len())
+                .map(|copy| {
+                    let global = copy * experts + expert;
+                    let off = if is_hidden {
+                        global * bytes
+                    } else {
+                        (global * kinds_len + slot_idx) * bytes
+                    };
+                    (buf_name.to_owned(), off)
+                })
+                .collect()
+        };
+
+        let (in_signs_destinations, out_signs_destinations) = match kind {
+            RoutedProjectionKind::Gate => (
+                make_rot_dests(true, "gate_suh", input_signs_bytes),
+                make_rot_dests(false, "intermediate_rotations", output_signs_bytes),
+            ),
+            RoutedProjectionKind::Up => (
+                make_rot_dests(true, "up_suh", input_signs_bytes),
+                make_rot_dests(false, "intermediate_rotations", output_signs_bytes),
+            ),
+            RoutedProjectionKind::Down => (
+                make_rot_dests(false, "intermediate_rotations", input_signs_bytes),
+                make_rot_dests(true, "down_svh", output_signs_bytes),
+            ),
+        };
+
+        matrix_bytes.accumulate(&MatrixBytes {
+            tiles: tiles_bytes as u64,
+            row_scales: row_scales_bytes as u64,
+            input_signs: input_signs_bytes as u64,
+            output_signs: output_signs_bytes as u64,
+        })?;
+        // Bounded transient staging for one projection: expert tile buffer + 1 k16 row read strip.
+        let one_row = (local_n / 16) * tier.tile_bytes;
+        let proj_transient = (tiles_bytes + one_row) as u64;
+        transient_expert_staging_bytes = transient_expert_staging_bytes.max(proj_transient);
+
+        projections.push(RoutedProjectionSource {
+            record_name: record_name.to_owned(),
+            expert,
+            kind,
+            tier_index,
+            tier_slot,
+            marker: *marker,
+            word_transform: tier.word_transform,
+            tile_order,
+            tile_bytes: tier.tile_bytes,
+            global_shape: [record.shape[0], record.shape[1]],
+            local_shape: [local_n, local_k],
+            k_tile_range: k_offset / 16..(k_offset + local_k) / 16,
+            n_tile_range: n_offset / 16..(n_offset + local_n) / 16,
+            s_row_range: n_offset..n_offset + local_n,
+            in_sign_range: k_offset..k_offset + local_k,
+            out_sign_range: n_offset..n_offset + local_n,
+            sign_in_record: sign_in.clone(),
+            weights_part: PhysicalPart::from_record(record, "streams")?,
+            s_row_part: PhysicalPart::from_record(record, "s_row")?,
+            out_signs_part: PhysicalPart::from_record(record, "out_signs")?,
+            in_signs_part: PhysicalPart::from_record(sign_record, "bits")?,
+            tiles_bytes,
+            row_scales_bytes,
+            input_signs_bytes,
+            output_signs_bytes,
+            tiles_buffer,
+            tiles_offset,
+            srow_buffer,
+            srow_offset,
+            in_signs_destinations,
+            out_signs_destinations,
+        });
+        Ok(())
+    };
+
+    for (expert, fc1, down) in parsed_experts {
+        match fc1 {
+            Fc1Source::Fused((name, r)) => {
+                // Fused gate_up stores gate in rows [0..I] and up in rows [I..2I].
+                push_proj(
+                    expert,
+                    RoutedProjectionKind::Gate,
+                    0,
+                    name,
+                    r,
+                    intermediate_start,
+                    0,
+                    local_intermediate,
+                    hidden,
+                )?;
+                push_proj(
+                    expert,
+                    RoutedProjectionKind::Up,
+                    1,
+                    name,
+                    r,
+                    global_intermediate + intermediate_start,
+                    0,
+                    local_intermediate,
+                    hidden,
+                )?;
+                push_proj(
+                    expert,
+                    RoutedProjectionKind::Down,
+                    2,
+                    down.0,
+                    down.1,
+                    0,
+                    intermediate_start,
+                    hidden,
+                    local_intermediate,
+                )?;
+            }
+            Fc1Source::Split { gate, up } => {
+                push_proj(
+                    expert,
+                    RoutedProjectionKind::Gate,
+                    0,
+                    gate.0,
+                    gate.1,
+                    intermediate_start,
+                    0,
+                    local_intermediate,
+                    hidden,
+                )?;
+                push_proj(
+                    expert,
+                    RoutedProjectionKind::Up,
+                    1,
+                    up.0,
+                    up.1,
+                    intermediate_start,
+                    0,
+                    local_intermediate,
+                    hidden,
+                )?;
+                push_proj(
+                    expert,
+                    RoutedProjectionKind::Down,
+                    2,
+                    down.0,
+                    down.1,
+                    0,
+                    intermediate_start,
+                    hidden,
+                    local_intermediate,
+                )?;
+            }
+            Fc1Source::UngatedUp((name, r)) => {
+                push_proj(
+                    expert,
+                    RoutedProjectionKind::Up,
+                    0,
+                    name,
+                    r,
+                    intermediate_start,
+                    0,
+                    local_intermediate,
+                    hidden,
+                )?;
+                push_proj(
+                    expert,
+                    RoutedProjectionKind::Down,
+                    1,
+                    down.0,
+                    down.1,
+                    0,
+                    intermediate_start,
+                    hidden,
+                    local_intermediate,
+                )?;
+            }
+        }
+    }
+
+    let total_rotation_arena_bytes =
+        (gate_suh_bytes + up_suh_bytes + down_svh_bytes + inter_rot_bytes) as u64;
+    let unique_rotation_bytes = matrix_bytes
+        .input_signs
+        .checked_add(matrix_bytes.output_signs)
+        .context("FITQ 2.0 unique rotation overflow")?;
+    let replicated_rotation_bytes = total_rotation_arena_bytes
+        .checked_sub(unique_rotation_bytes)
+        .context("FITQ 2.0 replicated rotation underflow")?;
+
+    let arena = WeightArenaLayout::new(format!("fitq2/{layer_prefix}"), arena_regions.clone())?;
+    let arena_bytes = arena.bytes() as u64;
+    let arena_alignment_bytes = arena.padding_bytes() as u64;
+
+    let plan = RoutedLayerStaging {
+        layer_prefix: layer_prefix.to_owned(),
+        world,
+        rank,
+        experts,
+        hidden,
+        global_intermediate,
+        local_intermediate,
+        intermediate_start,
+        gated,
+        tile_order,
+        tiers,
+        descriptor_map,
+        global_to_combined,
+        dummy_scales,
+        unit_scales,
+        expert_fc1_tiers,
+        expert_fc2_tiers,
+        projections,
+        arena_regions,
+        matrix_bytes,
+        replicated_rotation_bytes,
+        srow_header_bytes,
+        empty_tier_guard_bytes,
+        descriptor_bytes,
+        arena_alignment_bytes,
+        arena_bytes,
+        transient_expert_staging_bytes,
+    };
+    plan.verify_accounting()?;
+    Ok(plan)
+}
+
+/// Plan executable routed staging descriptors for every active routed MoE layer in the checkpoint.
+pub fn plan_routed_staging(
+    view: &CheckpointView,
+    world: usize,
+    rank: usize,
+    spark: bool,
+    a8: bool,
+    tile_order: ExpertTileOrder,
+) -> Result<BTreeMap<String, RoutedLayerStaging>> {
+    let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
+    let count = layers(view)?;
+    let mut layer_prefixes = BTreeSet::<String>::new();
+    for (name, r) in &manifest.records {
+        if !matches!(r.kind, Kind::Linear { .. }) || mtp(name, count) || !routed(name) {
+            continue;
+        }
+        let (layer_prefix, _) = name
+            .split_once(".experts.")
+            .with_context(|| format!("{name}: missing .experts. separator"))?;
+        layer_prefixes.insert(layer_prefix.to_owned());
+    }
+    let mut out = BTreeMap::new();
+    for layer_prefix in layer_prefixes {
+        let staged =
+            plan_routed_layer_staging(view, &layer_prefix, world, rank, spark, a8, tile_order)?;
+        out.insert(layer_prefix, staged);
+    }
+    Ok(out)
+}
+
+/// Exact resident weight accounting for an executable native FITQ 2.0 plan.
+///
+/// Every byte has one named owner; `other_bytes` is strictly `0`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ResidentAccounting {
+    pub exact_bytes: u64,
+    pub dense_matrix_bytes: MatrixBytes,
+    pub dense_arena_alignment_bytes: u64,
+    pub routed_matrix_bytes: MatrixBytes,
+    pub routed_replicated_rotation_bytes: u64,
+    pub routed_srow_header_bytes: u64,
+    pub routed_empty_tier_guard_bytes: u64,
+    pub routed_descriptor_bytes: u64,
+    pub routed_arena_alignment_bytes: u64,
+    /// Strictly zero: no unattributed resident bytes are allowed.
+    pub other_bytes: u64,
+    pub total_resident_bytes: u64,
+    /// Peak transient host staging buffer across dense and routed loads (excluded from resident).
+    pub peak_transient_staging_bytes: u64,
+}
+
+impl ResidentAccounting {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.other_bytes == 0,
+            "FITQ 2.0 resident accounting forbids unattributed other_bytes (got {})",
+            self.other_bytes
+        );
+        let mut expected = 0u64;
+        add(&mut expected, self.exact_bytes)?;
+        add(&mut expected, self.dense_matrix_bytes.total()?)?;
+        add(&mut expected, self.dense_arena_alignment_bytes)?;
+        add(&mut expected, self.routed_matrix_bytes.total()?)?;
+        add(&mut expected, self.routed_replicated_rotation_bytes)?;
+        add(&mut expected, self.routed_srow_header_bytes)?;
+        add(&mut expected, self.routed_empty_tier_guard_bytes)?;
+        add(&mut expected, self.routed_descriptor_bytes)?;
+        add(&mut expected, self.routed_arena_alignment_bytes)?;
+        ensure!(
+            expected == self.total_resident_bytes,
+            "FITQ 2.0 total_resident_bytes ({}) != sum of named components ({expected})",
+            self.total_resident_bytes
+        );
+        Ok(())
+    }
+}
+
+/// Compute exact named resident byte accounting (`other_bytes == 0`) from staged descriptors.
+pub fn resident_accounting(
+    exact: &[ExactTensorStaging],
+    dense: &[DenseProjectionStaging],
+    routed: &[&RoutedLayerStaging],
+) -> Result<ResidentAccounting> {
+    let mut acc = ResidentAccounting::default();
+    for t in exact {
+        add(&mut acc.exact_bytes, t.part.byte_length)?;
+    }
+    if !dense.is_empty() {
+        let layout = dense_staging_arena_layout("fitq2/dense", dense)?;
+        for d in dense {
+            acc.dense_matrix_bytes.accumulate(&d.matrix_bytes())?;
+            acc.peak_transient_staging_bytes = acc
+                .peak_transient_staging_bytes
+                .max(d.transient_staging_bytes as u64);
+        }
+        acc.dense_arena_alignment_bytes = layout.padding_bytes() as u64;
+        ensure!(
+            layout.payload_bytes() as u64 == acc.dense_matrix_bytes.total()?,
+            "dense arena payload disagrees with matrix sum"
+        );
+    }
+    for layer in routed {
+        layer.verify_accounting()?;
+        acc.routed_matrix_bytes.accumulate(&layer.matrix_bytes)?;
+        add(
+            &mut acc.routed_replicated_rotation_bytes,
+            layer.replicated_rotation_bytes,
+        )?;
+        add(&mut acc.routed_srow_header_bytes, layer.srow_header_bytes)?;
+        add(
+            &mut acc.routed_empty_tier_guard_bytes,
+            layer.empty_tier_guard_bytes,
+        )?;
+        add(&mut acc.routed_descriptor_bytes, layer.descriptor_bytes)?;
+        add(
+            &mut acc.routed_arena_alignment_bytes,
+            layer.arena_alignment_bytes,
+        )?;
+        acc.peak_transient_staging_bytes = acc
+            .peak_transient_staging_bytes
+            .max(layer.transient_expert_staging_bytes);
+    }
+    let mut total = 0u64;
+    add(&mut total, acc.exact_bytes)?;
+    add(&mut total, acc.dense_matrix_bytes.total()?)?;
+    add(&mut total, acc.dense_arena_alignment_bytes)?;
+    add(&mut total, acc.routed_matrix_bytes.total()?)?;
+    add(&mut total, acc.routed_replicated_rotation_bytes)?;
+    add(&mut total, acc.routed_srow_header_bytes)?;
+    add(&mut total, acc.routed_empty_tier_guard_bytes)?;
+    add(&mut total, acc.routed_descriptor_bytes)?;
+    add(&mut total, acc.routed_arena_alignment_bytes)?;
+    acc.other_bytes = 0;
+    acc.total_resident_bytes = total;
+    acc.validate()?;
+    Ok(acc)
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -523,6 +1984,224 @@ mod tests {
         })?;
         assert_eq!(visited, ["a", "b", "c", "g"]);
         assert_eq!(plan, plan2);
+        Ok(())
+    }
+
+    #[test]
+    fn dense_and_routed_staging_descriptors_reconcile_with_zero_other_bytes() -> Result<()> {
+        use cuteafd_loader_io::formats::{
+            exl3_storage::{fitq_fixed_factor, FITQ_FQ2, FITQ_FQ3, FITQ_Q_SROW_HEADER_BYTES},
+            fitq2::fixture::{generate_custom_checkpoint, FixtureLinearSpec},
+        };
+
+        for shards in [1usize, 2] {
+            let dir = tempfile::tempdir()?;
+            let d = dir.path();
+            let s1 = usize::from(shards == 2);
+            // Rich checkpoint with dense fq6 + plain8 + fq4, mixed-tier routed fq4 + fq6 (2 experts),
+            // an ungated Q-code layer (fq2 + fq3), a fused gate_up layer, and an exact norm tensor.
+            let signs = [
+                ("L0.in.attn", 256usize, 0i64, 0usize),
+                ("L0.in.mlp", 256, 0, 0),
+                ("L0.in.e0.down", 256, 0, 0),
+                ("L0.in.e1.down", 256, 0, s1),
+                ("L1.in.mlp", 256, 1, s1),
+                ("L1.in.e0.down", 256, 1, s1),
+                ("L1.in.e1.down", 256, 1, 0),
+                ("L2.in.mlp", 256, 2, 0),
+                ("L2.in.e0.down", 256, 2, s1),
+            ];
+            let lin = |record_name: &str,
+                       layer: i64,
+                       role: &str,
+                       shape: [usize; 2],
+                       code: &str,
+                       sign_in: &str,
+                       shard: usize| FixtureLinearSpec {
+                record_name: record_name.into(),
+                layer,
+                role: role.into(),
+                shape,
+                code: code.into(),
+                sign_in: sign_in.into(),
+                shard,
+            };
+            let linears = vec![
+                // Dense projections (sharing L0.in.attn)
+                lin("model.layers.0.self_attn.q_proj.weight", 0, "q_proj", [256, 256], "fq6", "L0.in.attn", 0),
+                lin("model.layers.0.self_attn.k_proj.weight", 0, "k_proj", [128, 256], "plain8", "L0.in.attn", s1),
+                lin("model.layers.0.self_attn.v_proj.weight", 0, "v_proj", [256, 256], "fq4", "L0.in.attn", 0),
+                // Layer 0 routed: gated mixed-tier fq4 (expert 0) + fq6 (expert 1)
+                lin("model.layers.0.mlp.experts.0.gate_proj.weight", 0, "gate", [256, 256], "fq4", "L0.in.mlp", 0),
+                lin("model.layers.0.mlp.experts.0.up_proj.weight", 0, "up", [256, 256], "fq4", "L0.in.mlp", 0),
+                lin("model.layers.0.mlp.experts.0.down_proj.weight", 0, "down", [256, 256], "fq4", "L0.in.e0.down", s1),
+                lin("model.layers.0.mlp.experts.1.gate_proj.weight", 0, "gate", [256, 256], "fq6", "L0.in.mlp", s1),
+                lin("model.layers.0.mlp.experts.1.up_proj.weight", 0, "up", [256, 256], "fq6", "L0.in.mlp", s1),
+                lin("model.layers.0.mlp.experts.1.down_proj.weight", 0, "down", [256, 256], "fq6", "L0.in.e1.down", 0),
+                // Layer 1 routed: ungated Q-code pair fq2 (expert 0) + fq3 (expert 1)
+                lin("model.layers.1.mlp.experts.0.up_proj.weight", 1, "up", [256, 256], "fq2", "L1.in.mlp", 0),
+                lin("model.layers.1.mlp.experts.0.down_proj.weight", 1, "down", [256, 256], "fq2", "L1.in.e0.down", s1),
+                lin("model.layers.1.mlp.experts.1.up_proj.weight", 1, "up", [256, 256], "fq3", "L1.in.mlp", s1),
+                lin("model.layers.1.mlp.experts.1.down_proj.weight", 1, "down", [256, 256], "fq3", "L1.in.e1.down", 0),
+                // Layer 2 routed: fused gate_up + down (all fq6)
+                lin("model.layers.2.mlp.experts.0.gate_up_proj.weight", 2, "gate_up", [512, 256], "fq6", "L2.in.mlp", 0),
+                lin("model.layers.2.mlp.experts.0.down_proj.weight", 2, "down", [256, 256], "fq6", "L2.in.e0.down", s1),
+            ];
+            let exacts = [("model.norm.weight", "BF16", vec![256], -1i64, "norm", s1)];
+            generate_custom_checkpoint(d, shards, 3, Some(Some(128)), &signs, &linears, &exacts);
+
+            let view = CheckpointView::select(d, CoreView::Original)?;
+            let expected = BTreeMap::from([
+                ("model.layers.0.self_attn.q_proj.weight".into(), vec![256, 256]),
+                ("model.layers.0.self_attn.k_proj.weight".into(), vec![128, 256]),
+                ("model.layers.0.self_attn.v_proj.weight".into(), vec![256, 256]),
+            ]);
+            let dense = plan_dense_staging(&view, &expected, 0, 2, |stem| {
+                Some(if stem.ends_with("k_proj") {
+                    CoreSplit::Input
+                } else {
+                    CoreSplit::Output
+                })
+            })?;
+            assert_eq!(dense.len(), 3);
+            assert_eq!(
+                dense
+                    .iter()
+                    .find(|p| p.stem.ends_with("q_proj"))
+                    .unwrap()
+                    .tile_transform,
+                DenseTileTransform::Fq6StagedOrder
+            );
+            assert_eq!(
+                dense
+                    .iter()
+                    .find(|p| p.stem.ends_with("k_proj"))
+                    .unwrap()
+                    .tile_transform,
+                DenseTileTransform::Plain8LaneOrder
+            );
+            assert_eq!(
+                dense
+                    .iter()
+                    .find(|p| p.stem.ends_with("v_proj"))
+                    .unwrap()
+                    .tile_transform,
+                DenseTileTransform::Fq4StagedOrder
+            );
+            let dense_arena = dense_staging_arena_layout("test/fitq2-dense", &dense)?;
+            assert_eq!(
+                dense_arena.payload_bytes(),
+                dense.iter().map(|p| p.resident_bytes).sum::<usize>()
+            );
+
+            // Routed plans in both InputMajor and N64Major must have IDENTICAL resident bytes.
+            let routed_im =
+                plan_routed_staging(&view, 2, 1, false, true, ExpertTileOrder::InputMajor)?;
+            let routed_n64 =
+                plan_routed_staging(&view, 2, 1, false, true, ExpertTileOrder::N64Major)?;
+            assert_eq!(routed_im.len(), 3);
+            for (prefix, im) in &routed_im {
+                let n64 = &routed_n64[prefix];
+                assert_eq!(im.arena_bytes, n64.arena_bytes, "{prefix} N64-major changed resident bytes");
+                assert_eq!(im.matrix_bytes, n64.matrix_bytes);
+                im.arena_layout(format!("im/{prefix}"))?;
+                n64.arena_layout(format!("n64/{prefix}"))?;
+            }
+
+            // Mixed-tier layer 0 (fq4 + fq6): tier 0 uses Fq4StagedOrder (#1056) and tier 1 uses Fq6StagedOrder.
+            let l0 = &routed_n64["model.layers.0.mlp"];
+            assert!(l0.gated);
+            assert_eq!(l0.tiers.len(), 2);
+            assert_eq!(l0.tiers[0].marker, 4);
+            assert_eq!(l0.tiers[0].word_transform, RoutedWordTransform::Fq4StagedOrder);
+            assert_eq!(l0.tiers[1].marker, FITQ_Q4K6 as u32);
+            assert_eq!(l0.tiers[1].word_transform, RoutedWordTransform::Fq6StagedOrder);
+            assert_eq!(l0.expert_fc1_tiers, vec![0, 1]);
+            assert_eq!(l0.expert_fc2_tiers, vec![0, 1]);
+
+            // Ungated Q-code layer 1 (fq2 + fq3): no gate_suh, exact 16-byte headers + fixed factors, planar.
+            let l1 = &routed_n64["model.layers.1.mlp"];
+            assert!(!l1.gated);
+            assert!(!l1.arena_regions.iter().any(|(name, _)| name == "gate_suh"));
+            assert_eq!(l1.tiers[0].marker, FITQ_FQ2 as u32);
+            assert_eq!(l1.tiers[0].word_transform, RoutedWordTransform::Planar);
+            assert_eq!(l1.tiers[0].srow_header_bytes, FITQ_Q_SROW_HEADER_BYTES);
+            assert_eq!(l1.tiers[0].srow_fixed_factor_bits, fitq_fixed_factor(FITQ_FQ2));
+            assert_eq!(l1.tiers[1].marker, FITQ_FQ3 as u32);
+            assert_eq!(l1.tiers[1].word_transform, RoutedWordTransform::Planar);
+            assert_eq!(l1.tiers[1].srow_header_bytes, FITQ_Q_SROW_HEADER_BYTES);
+            assert_eq!(l1.tiers[1].srow_fixed_factor_bits, fitq_fixed_factor(FITQ_FQ3));
+
+            // Fused layer 2 (all fq6): gate/up split into independent ranges on rank 1 of TP2.
+            let l2 = &routed_n64["model.layers.2.mlp"];
+            assert!(l2.gated);
+            assert_eq!(l2.local_intermediate, 128);
+            assert_eq!(l2.intermediate_start, 128);
+            let gate = l2.projections.iter().find(|p| p.kind == RoutedProjectionKind::Gate).unwrap();
+            let up = l2.projections.iter().find(|p| p.kind == RoutedProjectionKind::Up).unwrap();
+            assert_eq!(gate.s_row_range, 128..256);
+            assert_eq!(up.s_row_range, 384..512);
+            assert_eq!(gate.word_transform, RoutedWordTransform::Fq6StagedOrder);
+            assert_eq!(up.word_transform, RoutedWordTransform::Fq6StagedOrder);
+
+            // Exact resident accounting: other_bytes == 0, tamper fails closed.
+            let exact = plan_exact_staging(&view)?;
+            assert_eq!(exact.len(), 1);
+            let routed_refs: Vec<&RoutedLayerStaging> = routed_n64.values().collect();
+            let mut accounting = resident_accounting(&exact, &dense, &routed_refs)?;
+            assert_eq!(accounting.other_bytes, 0);
+            assert_eq!(accounting.exact_bytes, 512);
+            accounting.validate()?;
+            accounting.other_bytes = 1;
+            assert!(accounting.validate().is_err());
+            accounting.other_bytes = 0;
+            accounting.total_resident_bytes += 1;
+            assert!(accounting.validate().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn low_code_routed_pairs_lift_one_bit_rule_while_standard_pairs_stay_strict() -> Result<()> {
+        use cuteafd_loader_io::formats::{
+            exl3_storage::{FITQ_FQ2, FITQ_FQ3, FITQ_Q3K2P5, FITQ_Q4K6},
+            fitq2::{
+                FITQ2_FQ0P5_MARKER, FITQ2_FQ0P75_MARKER, FITQ2_FQ1P25_MARKER, FITQ2_FQ1P5_MARKER,
+                FITQ2_FQ1P75_MARKER, FITQ2_FQ1_MARKER,
+            },
+        };
+        // All 8 fixed duel pairs from DESIGN-lowbit.md §6 plus low+fq6.
+        for (lo, hi) in [
+            (FITQ2_FQ0P5_MARKER as usize, FITQ_FQ2),
+            (FITQ2_FQ0P75_MARKER as usize, FITQ_FQ3),
+            (FITQ2_FQ1_MARKER as usize, FITQ_Q3K2P5),
+            (FITQ2_FQ1P25_MARKER as usize, FITQ_FQ3),
+            (FITQ2_FQ1P5_MARKER as usize, FITQ_FQ2),
+            (FITQ2_FQ1P75_MARKER as usize, FITQ_FQ2),
+            (FITQ2_FQ1P75_MARKER as usize, FITQ_Q3K2P5),
+            (FITQ2_FQ1P5_MARKER as usize, 4),
+            (FITQ2_FQ0P5_MARKER as usize, FITQ_Q4K6),
+        ] {
+            let set = BTreeSet::from([hi, lo]);
+            assert_eq!(fitq2_routed_pair(&set)?, [lo, hi]);
+            assert_eq!(
+                RoutedWordTransform::from_marker(lo as u32)?,
+                RoutedWordTransform::Planar
+            );
+        }
+        // Single low code resolves cleanly.
+        assert_eq!(
+            fitq2_routed_pair(&BTreeSet::from([FITQ2_FQ1P25_MARKER as usize]))?,
+            [FITQ2_FQ1P25_MARKER as usize, FITQ2_FQ1P25_MARKER as usize]
+        );
+        // Three codes or unsupported non-low wide gap (fq2 + fq4) still refuse.
+        assert!(fitq2_routed_pair(&BTreeSet::from([
+            FITQ2_FQ0P5_MARKER as usize,
+            FITQ_FQ2,
+            FITQ_FQ3
+        ]))
+        .is_err());
+        assert!(fitq2_routed_pair(&BTreeSet::from([FITQ_FQ2, 4])).is_err());
         Ok(())
     }
 }

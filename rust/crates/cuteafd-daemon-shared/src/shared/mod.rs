@@ -21,6 +21,7 @@ pub mod dense_trellis;
 pub mod draft;
 pub mod experts;
 pub mod fault;
+pub mod fitq2_staging;
 pub mod fp8_linear;
 pub mod fp8_load_quant;
 pub mod fp8_quant;

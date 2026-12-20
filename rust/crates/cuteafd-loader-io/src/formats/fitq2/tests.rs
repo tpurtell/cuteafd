@@ -177,8 +177,9 @@ fn lsb_signs_and_plain8_inverse() {
     for (i, b) in rows.iter().enumerate() {
         let (n, k) = (i / 256, i % 256);
         let tile = (k / 16) * 8 + n / 16;
-        let lane = (n % 16 / 2) * 4 + k % 16 / 4;
-        let slot = (n % 2) * 4 + k % 4;
+        // #1056 MC n-order lane re-tile: output 8*h + g, input 4*c + v -> lane = 4*g + c, slot = 4*h + v.
+        let lane = (n % 8) * 4 + (k % 16) / 4;
+        let slot = ((n % 16) / 8) * 4 + (k % 4);
         assert_eq!(tiled[tile * 256 + lane * 8 + slot], *b);
     }
 }
@@ -252,4 +253,520 @@ fn reject_ambiguous_json_and_invalid_padding() {
         h["__fitq_pad_bad"] = pad;
     });
     assert!(load(d, &fs::read(d.join(MANIFEST)).unwrap()).is_err());
+}
+
+#[test]
+fn sign_unpack_f16_roundtrip_high_bit_refusal_and_identity_dedup() {
+    use crate::formats::dense_trellis::validate_fitq_input_signs;
+
+    // 1. Exact LSB-first unpack to F16 (+1.0 = 0x3c00, -1.0 = 0xbc00) and round-trip.
+    for n in [1usize, 7, 31, 32, 33, 64, 128, 256] {
+        let words = n.div_ceil(32);
+        let mut bits = vec![0u8; words * 4];
+        for i in 0..n {
+            if (i * 7 + 3) % 5 < 2 {
+                bits[i / 8] |= 1u8 << (i % 8);
+            }
+        }
+        let unpacked = unpack_signs_f16(&bits, n).unwrap();
+        assert_eq!(unpacked.len(), n * 2);
+        validate_fitq_input_signs("fitq2", &unpacked).unwrap();
+        for i in 0..n {
+            let bit = (bits[i / 8] >> (i % 8)) & 1;
+            let half = u16::from_le_bytes([unpacked[2 * i], unpacked[2 * i + 1]]);
+            assert_eq!(
+                half,
+                if bit == 0 {
+                    SIGN_POS_F16_BITS
+                } else {
+                    SIGN_NEG_F16_BITS
+                },
+                "n={n}, i={i}"
+            );
+        }
+        let mut repacked = vec![0xAAu8; words * 4];
+        pack_signs_f16_into(&unpacked, n, &mut repacked).unwrap();
+        assert_eq!(repacked, bits, "round-trip failed for n={n}");
+
+        // Range unpack matches exact subslice of full unpack.
+        let lo = n / 3;
+        let hi = n - n / 4;
+        let mut sub = vec![0u8; (hi - lo) * 2];
+        unpack_signs_f16_range_into(&bits, n, lo..hi, &mut sub).unwrap();
+        assert_eq!(sub, &unpacked[lo * 2..hi * 2]);
+
+        // Nonzero unused high bit in final U32 word MUST fail closed whenever n % 32 != 0.
+        if n % 32 != 0 {
+            let mut bad = bits.clone();
+            let last_off = words * 4 - 4;
+            let mut last = u32::from_le_bytes(bad[last_off..].try_into().unwrap());
+            last |= 1u32 << (n % 32);
+            bad[last_off..].copy_from_slice(&last.to_le_bytes());
+            assert!(
+                matches!(
+                    unpack_signs_f16(&bad, n),
+                    Err(Fitq2TransformError::NonZeroUnusedSignBits { .. })
+                ),
+                "expected nonzero trailing bit refusal for n={n}"
+            );
+            assert!(matches!(
+                unpack_signs_f16_range_into(&bad, n, 0..1, &mut [0u8; 2]),
+                Err(Fitq2TransformError::NonZeroUnusedSignBits { .. })
+            ));
+        }
+    }
+
+    // Reject zero count, wrong length, and non-+-1 F16 bit pattern on pack.
+    assert!(matches!(
+        unpack_signs_f16(&[], 0),
+        Err(Fitq2TransformError::EmptyExtent(_))
+    ));
+    assert!(matches!(
+        unpack_signs_f16(&[0u8; 4], 128),
+        Err(Fitq2TransformError::ExtentMismatch { .. })
+    ));
+    let mut bad_f16 = unpack_signs_f16(&[0u8; 16], 128).unwrap();
+    bad_f16[6..8].copy_from_slice(&0x4000u16.to_le_bytes()); // +2.0
+    assert!(matches!(
+        pack_signs_f16_into(&bad_f16, 128, &mut [0u8; 16]),
+        Err(Fitq2TransformError::InvalidSignValue { index: 3, bits: 0x4000 })
+    ));
+
+    // 2. Sign-record identity deduplication (q/k/v sharing one `sign_in` record unpack once;
+    //    distinct record names with identical bits remain separate entries).
+    let mut cache = SignUnpackCache::new();
+    let shared_bits: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect();
+    let loads = std::cell::Cell::new(0usize);
+    let load_fn = || {
+        loads.set(loads.get() + 1);
+        Ok(shared_bits.clone())
+    };
+    let q = cache.get_or_unpack("L0.in.attn", 256, load_fn).unwrap().to_vec();
+    let k = cache.get_or_unpack("L0.in.attn", 256, load_fn).unwrap().to_vec();
+    let v_hi = cache
+        .get_or_unpack_range("L0.in.attn", 256, 128..256, load_fn)
+        .unwrap()
+        .to_vec();
+    assert_eq!(loads.get(), 1);
+    assert_eq!(cache.unique_unpacks(), 1);
+    assert_eq!(cache.cache_hits(), 2);
+    assert_eq!(q, k);
+    assert_eq!(v_hi, &q[256..512]);
+    // Separate record identity with identical payload unpacks independently (identity, not value compare).
+    let other = cache
+        .get_or_unpack("L0.in.mlp", 256, load_fn)
+        .unwrap()
+        .to_vec();
+    assert_eq!(loads.get(), 2);
+    assert_eq!(cache.unique_unpacks(), 2);
+    assert_eq!(cache.cached_records(), 2);
+    assert_eq!(other, q);
+    cache.clear();
+    assert_eq!(cache.cached_records(), 0);
+    assert_eq!(cache.cached_bytes(), 0);
+}
+
+#[test]
+fn fq6_staged_order_matches_sparkinfer_c5_roundtrips_and_guards_double_staging() {
+    // Cross-check every single entry against SparkInfer C5 `b12x/gemm/trellis_linear/_fitq2.py`:
+    // FITQ2_FQ6_STAGED_ORDER = tuple(w for g in range(8) for w in (2*g, 2*g+1, 16+4*g, 18+4*g, 17+4*g, 19+4*g))
+    let expected_order: Vec<usize> = (0..8)
+        .flat_map(|g| [2 * g, 2 * g + 1, 16 + 4 * g, 18 + 4 * g, 17 + 4 * g, 19 + 4 * g])
+        .collect();
+    assert_eq!(FITQ2_FQ6_STAGED_ORDER.as_slice(), expected_order.as_slice());
+
+    // Build non-trivial multi-tile planar payload where every word is uniquely identifiable.
+    let tiles = 5usize;
+    let mut planar = Vec::with_capacity(tiles * FITQ2_FQ6_TILE_BYTES);
+    for t in 0..tiles {
+        for w in 0..FITQ2_FQ6_TILE_WORDS {
+            let val = 0xA100_0000u32 | ((t as u32) << 12) | (w as u32);
+            planar.extend_from_slice(&val.to_le_bytes());
+        }
+    }
+
+    let mut staged_once = vec![0u8; planar.len()];
+    stage_fq6_tiles_into(&planar, &mut staged_once).unwrap();
+    // Exact word-by-word check against SparkInfer formula.
+    for t in 0..tiles {
+        let base = t * FITQ2_FQ6_TILE_BYTES;
+        for (dst_w, &src_w) in expected_order.iter().enumerate() {
+            let got = u32::from_le_bytes(
+                staged_once[base + dst_w * 4..base + dst_w * 4 + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            let want = 0xA100_0000u32 | ((t as u32) << 12) | (src_w as u32);
+            assert_eq!(got, want, "tile={t}, dst_w={dst_w}, src_w={src_w}");
+        }
+    }
+
+    // Exact inverse round-trip.
+    let mut roundtrip = vec![0u8; planar.len()];
+    unstage_fq6_tiles_into(&staged_once, &mut roundtrip).unwrap();
+    assert_eq!(roundtrip, planar);
+
+    // Double-staging guard (Review #3718): applying FITQ2_FQ6_STAGED_ORDER twice MUST produce
+    // distinct bytes from both once-staged and raw planar input!
+    let mut staged_twice = vec![0u8; planar.len()];
+    stage_fq6_tiles_into(&staged_once, &mut staged_twice).unwrap();
+    assert_ne!(staged_twice, staged_once, "double-staged fq6 must differ from single-staged");
+    assert_ne!(staged_twice, planar, "double-staged fq6 must differ from planar source");
+
+    // stage_tile_words_into applies FITQ2_FQ6_STAGED_ORDER to fq6 (1046),
+    // FITQ2_FQ4_STAGED_ORDER (#1056) to fq4 (4), and keeps every other FITQ 2.0
+    // packed code — INCLUDING all 6 sub-2-bit low codes (20050..20175) — planar!
+    use crate::formats::exl3_storage::{
+        FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5,
+        FITQ_Q4K6,
+    };
+    let expected_fq4_order: Vec<usize> = (0..8)
+        .flat_map(|g| [2 * g, 2 * g + 1, 16 + 2 * g, 17 + 2 * g])
+        .collect();
+    assert_eq!(FITQ2_FQ4_STAGED_ORDER.as_slice(), expected_fq4_order.as_slice());
+
+    // Exact word-by-word check, round-trip, and double-staging guard for fq4 (#1056).
+    let mut planar_fq4 = Vec::with_capacity(tiles * FITQ2_FQ4_TILE_BYTES);
+    for t in 0..tiles {
+        for w in 0..FITQ2_FQ4_TILE_WORDS {
+            let val = 0xB400_0000u32 | ((t as u32) << 12) | (w as u32);
+            planar_fq4.extend_from_slice(&val.to_le_bytes());
+        }
+    }
+    let mut staged_fq4_once = vec![0u8; planar_fq4.len()];
+    stage_fq4_tiles_into(&planar_fq4, &mut staged_fq4_once).unwrap();
+    for t in 0..tiles {
+        let base = t * FITQ2_FQ4_TILE_BYTES;
+        for (dst_w, &src_w) in expected_fq4_order.iter().enumerate() {
+            let got = u32::from_le_bytes(
+                staged_fq4_once[base + dst_w * 4..base + dst_w * 4 + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            let want = 0xB400_0000u32 | ((t as u32) << 12) | (src_w as u32);
+            assert_eq!(got, want, "fq4 tile={t}, dst_w={dst_w}, src_w={src_w}");
+        }
+    }
+    let mut roundtrip_fq4 = vec![0u8; planar_fq4.len()];
+    unstage_fq4_tiles_into(&staged_fq4_once, &mut roundtrip_fq4).unwrap();
+    assert_eq!(roundtrip_fq4, planar_fq4);
+    let mut staged_fq4_twice = vec![0u8; planar_fq4.len()];
+    stage_fq4_tiles_into(&staged_fq4_once, &mut staged_fq4_twice).unwrap();
+    assert_ne!(staged_fq4_twice, staged_fq4_once, "double-staged fq4 must differ from single-staged");
+    assert_ne!(staged_fq4_twice, planar_fq4, "double-staged fq4 must differ from planar source");
+
+    // Verify all 6 sub-2-bit low-code markers (20000 + 100K) and all standard packed codes.
+    let low_specs = [
+        ("fq0p5", FITQ2_FQ0P5_MARKER, 16usize),
+        ("fq0p75", FITQ2_FQ0P75_MARKER, 24),
+        ("fq1", FITQ2_FQ1_MARKER, 32),
+        ("fq1p25", FITQ2_FQ1P25_MARKER, 40),
+        ("fq1p5", FITQ2_FQ1P5_MARKER, 48),
+        ("fq1p75", FITQ2_FQ1P75_MARKER, 56),
+    ];
+    for (name, marker, expected_bytes) in low_specs {
+        assert!(is_low_fitq2_marker(marker));
+        assert!(is_packed_fitq2_marker(marker));
+        assert_eq!(fitq2_low_code_marker(name), Some((marker, expected_bytes / 4)));
+        assert_eq!(fitq2_marker_tile_bytes(marker), Some(expected_bytes));
+        assert_eq!(tile_word_transform(marker), Some(TileWordTransform::Planar));
+    }
+
+    for marker in [
+        FITQ2_FQ0P5_MARKER,
+        FITQ2_FQ0P75_MARKER,
+        FITQ2_FQ1_MARKER,
+        FITQ2_FQ1P25_MARKER,
+        FITQ2_FQ1P5_MARKER,
+        FITQ2_FQ1P75_MARKER,
+        FITQ_FQ2 as u32,
+        FITQ_Q3K2P5 as u32,
+        FITQ_FQ3 as u32,
+        FITQ_Q2K3P5 as u32,
+        4,
+        FITQ_Q3K4P5 as u32,
+        FITQ_Q3K5 as u32,
+        FITQ_Q3K5P5 as u32,
+        FITQ_Q4K6 as u32,
+    ] {
+        let len = fitq2_marker_tile_bytes(marker).unwrap();
+        let src = patterned_bytes(marker as u64 + 99, "U32", len);
+        let mut dst = vec![0u8; len];
+        stage_tile_words_into(marker, &src, &mut dst).unwrap();
+        if marker == FITQ_Q4K6 as u32 {
+            let mut want = vec![0u8; len];
+            stage_fq6_tile_bytes(&src, &mut want).unwrap();
+            assert_eq!(dst, want);
+            assert_ne!(dst, src);
+        } else if marker == 4 {
+            let mut want = vec![0u8; len];
+            stage_fq4_tile_bytes(&src, &mut want).unwrap();
+            assert_eq!(dst, want);
+            assert_ne!(dst, src);
+        } else {
+            assert_eq!(dst, src, "non-fq4/fq6 marker {marker} must stay planar");
+        }
+    }
+    assert!(matches!(
+        stage_tile_words_into(8, &[1u8; 256], &mut [0u8; 256]),
+        Err(Fitq2TransformError::UnsupportedCode { marker: 8 })
+    ));
+}
+
+#[test]
+fn plain8_option_c_lane_order_roundtrip_and_mod16_refusal() {
+    // Non-H128 multiples of 16 work at tile transform level and match SparkInfer #1056
+    // (`work/claude/fitq2-dense-opt-1056 @ c57f424d`, `PLAIN8_LANE_STEPS`) bit-for-bit:
+    // byte `8*l + 4*h + v` is output `16*tj + 8*h + g`, input `16*ti + 4*c + v`,
+    // equivalently staged U32 word `2*l + h` is 2.0 step word `32*h + l`.
+    for (n, k) in [(16usize, 16usize), (32, 48), (64, 80), (128, 256)] {
+        let rows: Vec<u8> = (0..n * k)
+            .map(|i| ((i.wrapping_mul(131) ^ (i >> 3)) & 0xFF) as u8 | 1)
+            .collect();
+        let tiled = retile_plain8(&rows, n, k).unwrap();
+        assert_eq!(tiled.len(), rows.len());
+        let n_tiles = n / 16;
+        for ti in 0..k / 16 {
+            for tj in 0..n_tiles {
+                let tile_off = (ti * n_tiles + tj) * 256;
+                for l in 0..32 {
+                    let g = l >> 2;
+                    let c = l & 3;
+                    for h in 0..2 {
+                        let step = 32 * h + l;
+                        let step_out = step >> 2;
+                        let step_in0 = 4 * (step & 3);
+                        assert_eq!(step_out, 8 * h + g);
+                        assert_eq!(step_in0, 4 * c);
+                        for v in 0..4 {
+                            let got = tiled[tile_off + 8 * l + 4 * h + v];
+                            let want = rows[(16 * tj + 8 * h + g) * k + (16 * ti + 4 * c + v)];
+                            assert_eq!(got, want, "n={n}, k={k}, ti={ti}, tj={tj}, l={l}, h={h}");
+                        }
+                    }
+                }
+            }
+        }
+        let mut restored = vec![0u8; rows.len()];
+        untile_plain8_into(&tiled, n, k, &mut restored).unwrap();
+        assert_eq!(restored, rows);
+    }
+
+    // Fail-closed refusal when N % 16 != 0, K % 16 != 0, or zero.
+    for (n, k) in [(0, 16), (16, 0), (15, 16), (16, 15), (24, 32), (32, 40), (120, 128)] {
+        let rows = vec![1u8; n * k];
+        let mut dst = vec![0u8; n * k];
+        assert!(
+            matches!(
+                retile_plain8_into(&rows, n, k, &mut dst),
+                Err(Fitq2TransformError::MisalignedDimension { multiple: 16, .. })
+            ),
+            "expected mod-16 refusal for ({n}, {k})"
+        );
+        assert!(retile_plain8(&rows, n, k).is_err());
+    }
+}
+
+#[test]
+fn n64_major_expert_restaging_all_tile_widths_streaming_and_mod64_refusal() {
+    // Cover EVERY FITQ 2.0 code tile width, explicitly including sub-2-bit 224B fq1p75 (56B/tile),
+    // 160B fq1p25 (40B/tile), 96B fq0p75 (24B/tile), and fq2..fq6 + plain8!
+    let codes = [
+        ("fq0p5", 16usize, 64usize),
+        ("fq0p75", 24, 96),
+        ("fq1", 32, 128),
+        ("fq1p25", 40, 160),
+        ("fq1p5", 48, 192),
+        ("fq1p75", 56, 224),
+        ("fq2", 64, 256),
+        ("fq2p5", 80, 320),
+        ("fq3", 96, 384),
+        ("fq3p5", 112, 448),
+        ("fq4", 128, 512),
+        ("fq4p5", 144, 576),
+        ("fq5", 160, 640),
+        ("fq5p5", 176, 704),
+        ("fq6", 192, 768),
+        ("plain8", 256, 1024),
+    ];
+    for (name, tbytes, seg_bytes) in codes {
+        assert_eq!(fitq2_code_tile_bytes(name), Some(tbytes));
+        assert_eq!(tbytes * N64_TILES_PER_GROUP, seg_bytes);
+        for (n, k) in [(64usize, 32usize), (128, 64), (192, 48)] {
+            let total = (k / 16) * (n / 16) * tbytes;
+            let src = patterned_bytes((tbytes * 31 + n * 7 + k) as u64, "U8", total);
+            let mut n64 = vec![0u8; total];
+            restage_expert_n64_major_into(&src, n, k, tbytes, &mut n64).unwrap();
+            // Zero resident byte growth.
+            assert_eq!(n64.len(), src.len());
+
+            // Verify exact SparkInfer `cases.py:45` / `routed.py:77` mapping:
+            // `[K/16, N/64, 4, tbytes] -> permute(1, 0, 2, 3) -> [N/64, K/16, 4, tbytes]`.
+            let k_tiles = k / 16;
+            let n_tiles = n / 16;
+            for ng in 0..n / 64 {
+                for kt in 0..k_tiles {
+                    for sub in 0..4 {
+                        let nt = ng * 4 + sub;
+                        let src_off = (kt * n_tiles + nt) * tbytes;
+                        let dst_off = ((ng * k_tiles + kt) * 4 + sub) * tbytes;
+                        assert_eq!(
+                            &n64[dst_off..dst_off + tbytes],
+                            &src[src_off..src_off + tbytes],
+                            "code={name} n={n} k={k} ng={ng} kt={kt} sub={sub}"
+                        );
+                    }
+                }
+            }
+
+            // Exact bit-for-bit inverse round-trip.
+            let mut back = vec![0u8; total];
+            restage_expert_n64_major_to_input_major_into(&n64, n, k, tbytes, &mut back).unwrap();
+            assert_eq!(back, src, "round-trip mismatch for {name}");
+
+            // Streaming k16-row path matches whole-buffer restage bit-for-bit.
+            let mut streamed = vec![0u8; total];
+            let row_bytes = n_tiles * tbytes;
+            for kt in 0..k_tiles {
+                restage_expert_k16_row_n64_major_into(
+                    &src[kt * row_bytes..(kt + 1) * row_bytes],
+                    kt,
+                    k_tiles,
+                    n,
+                    tbytes,
+                    TileWordTransform::Planar,
+                    &mut streamed,
+                )
+                .unwrap();
+            }
+            assert_eq!(streamed, n64, "streaming row restage mismatch for {name}");
+        }
+    }
+
+    // Fused fq4 and fq6 word-interleave + N64-major streaming equal sequential stage then restage_n64!
+    for (tbytes, transform) in [
+        (FITQ2_FQ4_TILE_BYTES, TileWordTransform::Fq4StagedOrder),
+        (FITQ2_FQ6_TILE_BYTES, TileWordTransform::Fq6StagedOrder),
+    ] {
+        let (n, k) = (128usize, 64usize);
+        let total = (k / 16) * (n / 16) * tbytes;
+        let planar = patterned_bytes(0xF600 + tbytes as u64, "U32", total);
+        let mut staged_planar = vec![0u8; total];
+        match transform {
+            TileWordTransform::Fq4StagedOrder => stage_fq4_tiles_into(&planar, &mut staged_planar).unwrap(),
+            TileWordTransform::Fq6StagedOrder => stage_fq6_tiles_into(&planar, &mut staged_planar).unwrap(),
+            TileWordTransform::Planar => unreachable!(),
+        }
+        let mut seq_n64 = vec![0u8; total];
+        restage_expert_n64_major_into(&staged_planar, n, k, tbytes, &mut seq_n64).unwrap();
+        let mut fused_n64 = vec![0u8; total];
+        let row_bytes = (n / 16) * tbytes;
+        for kt in 0..k / 16 {
+            restage_expert_k16_row_n64_major_into(
+                &planar[kt * row_bytes..(kt + 1) * row_bytes],
+                kt,
+                k / 16,
+                n,
+                tbytes,
+                transform,
+                &mut fused_n64,
+            )
+            .unwrap();
+        }
+        assert_eq!(fused_n64, seq_n64);
+    }
+
+    // Fail-closed refusal when N % 64 != 0 (NEVER pad!).
+    for bad_n in [0usize, 16, 32, 48, 80, 96, 112, 144, 190] {
+        let total = (32 / 16) * (bad_n / 16) * 56;
+        let src = vec![1u8; total];
+        let mut dst = vec![0u8; total];
+        assert!(
+            matches!(
+                restage_expert_n64_major_into(&src, bad_n, 32, 56, &mut dst),
+                Err(Fitq2TransformError::MisalignedDimension { axis: "N", multiple: 64, .. })
+            ),
+            "expected N % 64 fail-closed refusal for N={bad_n}"
+        );
+        assert!(check_n64_major_geometry(bad_n, 32, 56).is_err());
+    }
+    // Also refuse misaligned K or zero tile_bytes.
+    assert!(matches!(
+        check_n64_major_geometry(128, 24, 56),
+        Err(Fitq2TransformError::MisalignedDimension { axis: "K", multiple: 16, .. })
+    ));
+    assert!(matches!(
+        check_n64_major_geometry(128, 32, 0),
+        Err(Fitq2TransformError::EmptyExtent(_))
+    ));
+}
+
+#[test]
+fn dense_shard_staging_matches_dense_trellis_outer_order_with_fitq2_transforms() {
+    use crate::formats::{
+        dense_trellis::{DenseTrellisCheckpoint, TrellisSide},
+        exl3_storage::{core_width, tile_bytes, FITQ_Q4K6},
+    };
+    let (n, k) = (256usize, 256usize);
+    let dummy_suh = vec![0u8; k * 2];
+    let dummy_svh = vec![0u8; n * 2];
+
+    for marker in [4u32, FITQ_Q4K6 as u32] {
+        let tbytes = tile_bytes(marker as usize);
+        let src = patterned_bytes(marker as u64 + 7, "U32", (k / 16) * (n / 16) * tbytes);
+        let mut pre_staged = vec![0u8; src.len()];
+        if marker as usize == FITQ_Q4K6 {
+            stage_fq6_tiles_into(&src, &mut pre_staged).unwrap();
+        } else if marker == 4 {
+            stage_fq4_tiles_into(&src, &mut pre_staged).unwrap();
+        } else {
+            pre_staged.copy_from_slice(&src);
+        }
+        let ckpt = DenseTrellisCheckpoint {
+            shape: [n, k],
+            bits: core_width(marker as usize),
+            payload: &pre_staged,
+            suh: &dummy_suh,
+            svh: &dummy_svh,
+        };
+        for side in [TrellisSide::Output, TrellisSide::Input] {
+            for ranks in [1usize, 2] {
+                for rank in 0..ranks {
+                    let expected = ckpt.native_shard(side, rank, ranks).unwrap();
+                    let mut got = vec![0u8; expected.payload.len()];
+                    let shape = stage_dense_packed_shard_into(
+                        marker, &src, [n, k], side, rank, ranks, &mut got,
+                    )
+                    .unwrap();
+                    assert_eq!(shape, expected.shape);
+                    assert_eq!(got, expected.payload);
+                }
+            }
+        }
+    }
+
+    // plain8 dense shard matches retile_plain8 + DenseTrellisCheckpoint::native_shard!
+    let rows = patterned_bytes(888, "U8", n * k);
+    let retiled = retile_plain8(&rows, n, k).unwrap();
+    let ckpt = DenseTrellisCheckpoint {
+        shape: [n, k],
+        bits: 8,
+        payload: &retiled,
+        suh: &dummy_suh,
+        svh: &dummy_svh,
+    };
+    for side in [TrellisSide::Output, TrellisSide::Input] {
+        for ranks in [1usize, 2] {
+            for rank in 0..ranks {
+                let expected = ckpt.native_shard(side, rank, ranks).unwrap();
+                let mut got = vec![0u8; expected.payload.len()];
+                let shape = stage_dense_plain8_shard_into(
+                    &rows, [n, k], side, rank, ranks, &mut got,
+                )
+                .unwrap();
+                assert_eq!(shape, expected.shape);
+                assert_eq!(got, expected.payload);
+            }
+        }
+    }
 }
