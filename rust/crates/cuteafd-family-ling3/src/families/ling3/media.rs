@@ -379,6 +379,7 @@ mod tests {
         placed.bind(positions.clone(), media.clone(), 18, 1)?;
         let unit = Tables::for_unit(&placed, 4, 7)?;
         assert_eq!(unit.positions, positions.rows(5, 7)?);
+        assert_eq!(unit.image.as_deref(), Some(&chunk));
         assert_eq!(unit.seqlens, [12]);
         assert_eq!(unit.mla_slots, (197..204).collect::<Vec<_>>());
         let restored = RequestMedia::new(media.spans().to_vec(), processor.hidden, 18)?;
@@ -391,6 +392,7 @@ mod tests {
         placed.bind(positions, restored, 18, 16)?;
         let tail = Tables::for_unit(&placed, 0, 2)?;
         assert_eq!(tail.positions, [10, 10, 10, 11, 11, 11]);
+        assert!(tail.image.is_none());
         assert_eq!(tail.seqlens, [18]);
         placed.len = 18;
         let mut text = Placement {

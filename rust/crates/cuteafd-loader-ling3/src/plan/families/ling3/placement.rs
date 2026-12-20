@@ -215,6 +215,9 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
     if let Some((_, tower)) = &inv.vision {
         report.bytes_by_owner.insert(tower.weights.id().into(), tower.weights.bytes() as u64);
         report.bytes_by_owner.insert(tower.scratch.id().into(), tower.scratch.bytes() as u64);
+        let staging = plan.facts.allocations.iter().find(|a|
+            a.id == crate::families::ling3::workspace::IMAGE_UPLOAD_OWNER).context("missing Ling image staging")?;
+        report.bytes_by_owner.insert(staging.id.clone(), staging.bytes);
     }
     report.spark_rank_share = if routed_bytes == 0 { 0.0 } else { widest as f64 / routed_bytes as f64 };
     report.solved_spark_expert_layers = Some(inv.routed[onboarded..].iter().map(|l| l.layer as u32)

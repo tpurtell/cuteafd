@@ -20,6 +20,7 @@
 //! | `ling3.spark{r}.experts.{n}.execution`, `.staging` | Spark ranks | K4 class banks and pinned routes |
 //! | `ling3.spark{r}.io.*` | Spark ranks | worker exchange, indices, rings and response prefix |
 //! | `ling3.spark{r}.runtime` | Spark ranks | shared worker residual |
+//! | `ling3.r0.image_uploads` | pinned host | retained still feature rows and unit-local scatter indices |
 //! | `ling3.vision.*` | selected rank (auto: Spark 0, else GPU 0) | planned tower + projector arena and scratch |
 //! | graph envelope | each GPU | K4 C16 census or provisional envelope |
 use cuteafd_loader_placement::{placement, placement::planner as p, placement::planner::Activation, placement::planner::Allocation, placement::planner::ByteCurve, placement::planner::Component, placement::planner::ComponentKind, placement::planner::Device, placement::planner::Domain, placement::planner::Lifetime, placement::planner::Location, placement::planner::Phase, placement::planner::Refusal, placement::planner::Variable, placement::FfnMode, placement::LayerMode, serving_capacity::WeightArenaLayout};
@@ -308,6 +309,10 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
     }
     if s.vision {
         let (location, tower) = inv.vision.as_ref().ok_or_else(|| invalid("missing Ling still tower inventory"))?;
+        let uploads = workspace::image_uploads(cfg.hidden, rows, s.prefill.waves).map_err(refusal)?;
+        components.extend(fixed(workspace::IMAGE_UPLOAD_OWNER, Location::PINNED,
+            uploads.capacity_bytes().map_err(refusal)? as u64, live, Category::Staging,
+            "Ling still image row uploads", maximum));
         let weights = &tower.weights;
         match *location {
             Location { device: Device::Spark(rank), domain: Domain::Managed } if usize::from(rank) < inv.sparks => {

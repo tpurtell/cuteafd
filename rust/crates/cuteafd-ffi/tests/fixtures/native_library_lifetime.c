@@ -1196,6 +1196,19 @@ int cuteafd_copy_d2d_async(struct device_buffer dst, struct device_buffer src,
     return pack_status;
 }
 
+/* CPU execution of the single-copy BF16 embedding injection ABI. */
+int cuteafd_embed_inject(const uint16_t *features, const uint32_t *indices, uint16_t *out,
+    int count, int rows, int width, int copies, void *stream) {
+    if (!immediate_copies || extent_only || !features || !indices || !out || !stream ||
+        count <= 0 || count > rows || width <= 0 || copies != 1) return 1;
+    for (int i = 0; i < count; ++i) {
+        if (indices[i] >= (uint32_t)rows || (i && indices[i - 1] >= indices[i])) return 1;
+        memcpy(out + (size_t)indices[i] * width, features + (size_t)i * width, (size_t)width * 2);
+    }
+    event('I');
+    return 0;
+}
+
 int cuteafd_sm_copy_regions(void *const *destinations, const void *const *sources,
     const uint64_t *bytes, uint32_t count, void *stream) {
     if (!immediate_copies || extent_only || !destinations || !sources || !bytes ||

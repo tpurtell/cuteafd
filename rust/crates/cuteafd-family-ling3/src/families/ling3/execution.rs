@@ -174,6 +174,8 @@ pub struct Tables {
     pub cu_seqlens: Vec<i32>,
     /// Sequences whose state slot starts from zero (frontier 0).
     pub fresh: Vec<usize>,
+    /// Only singleton prefill carries image features, indexed relative to this unit.
+    pub(super) image: Option<Arc<cuteafd_engine::media::MediaChunk>>,
 }
 
 /// Physical row addressing is independent of the optional image M-RoPE map.
@@ -204,7 +206,15 @@ impl Tables {
 
     pub(super) fn for_unit(p: &Placement, offset: usize, rows: usize) -> Result<Self> {
         let start = p.len.checked_add(offset).context("Ling unit frontier overflow")?;
-        Self::prefill(std::iter::once(SequenceRows::placed(p, start, rows)))
+        let mut tables = Self::prefill(std::iter::once(SequenceRows::placed(p, start, rows)))?;
+        if let Some(images) = &p.images {
+            if images.media.needed(start, start + rows).next().is_some() {
+                let mut chunk = cuteafd_engine::media::MediaChunk::default();
+                images.media.write_chunk(start, start + rows, &mut chunk)?;
+                tables.image = Some(Arc::new(chunk));
+            }
+        }
+        Ok(tables)
     }
 
     fn prefill<'a>(sequences: impl Iterator<Item=SequenceRows<'a>>) -> Result<Self> {
@@ -498,6 +508,7 @@ pub struct LingExecution<'a> {
     experts: RoutedExperts<'a>,
     core: Core<'a>,
     selector_owners: Vec<cuteafd_loader_placement::placement::planner::Allocation>,
+    scatter: Option<super::scatter::Scatter<'a>>,
     /// The native NextN drafter, when mounted.
     mtp: Option<LingMtp<'a>>,
     unit_scopes: Vec<Option<ActiveUnit>>,
@@ -640,8 +651,16 @@ impl<'a> LingExecution<'a> {
         let logits = Allocation::new(device, decode_rows * cfg.vocab * 4, Tag::workspace("ling3.head.logits"))?;
         let core = Core { cfg: cfg.clone(), resolved: resolved.clone(), library, ranks, peer, plan, head,
             _head_workspace: head_workspace, logits };
-        Ok(Self { graphs, core, selector_owners, experts, mtp: None, unit_scopes: vec![None; waves], verified: None, graph_active: false,
+        Ok(Self { graphs, core, selector_owners, experts, scatter: None, mtp: None, unit_scopes: vec![None; waves], verified: None, graph_active: false,
             terminal: Terminal::Live })
+    }
+
+    pub(super) fn mount_scatter(&mut self, owner: &cuteafd_loader_placement::placement::planner::Allocation) -> Result<()> {
+        ensure!(self.scatter.is_none() && self.core.resolved.mtp == 0, "Ling image scatter requires a single owner and no NextN");
+        let rank = &self.core.ranks[0];
+        self.scatter = Some(super::scatter::Scatter::new(rank.stream.device, owner, self.core.cfg.hidden,
+            rank.units[0].rows, rank.units.len())?);
+        Ok(())
     }
 
     /// Mount the native NextN drafter over its arena and pages, on rank 0's lane stream with
@@ -681,6 +700,11 @@ impl<'a> LingExecution<'a> {
         self.unit_scopes[unit.slot] = Some(ActiveUnit::new(unit, scope)?);
         self.core.upload(scope, tables, end)?;
         self.core.embed(scope, tokens)?;
+        if let Some(chunk) = &tables.image {
+            let rank = &self.core.ranks[0];
+            self.scatter.as_mut().context("Ling image staging absent")?
+                .inject(&rank.stream, &rank.units[unit.slot], chunk, tokens.len())?;
+        }
         self.hook(unit, 0, plan::Phase::Entry, &mut None)
     }
 
@@ -1261,8 +1285,9 @@ impl<'a> Execution<'a> for LingExecution<'a> {
         ensure!(unit.segments.is_empty(), "Ling singleton prefill cannot accept packed segments");
         // Check the entire call before the first wave can write KV. A restored
         // image needs no scatter, but still shifts every following text row.
-        ensure!(p.images.as_ref().is_none_or(|i| self.mtp.is_none() && i.media.needed(p.len, end).next().is_none()),
-            "Ling image prefill requires qualified feature injection and no NextN");
+        ensure!(p.images.as_ref().is_none_or(|i| self.mtp.is_none() &&
+            (i.media.needed(p.len, end).next().is_none() || self.scatter.is_some())),
+            "Ling image prefill requires admitted feature staging and no NextN");
         let tables = Tables::for_unit(p, unit.rows.start, tokens.len())?;
         self.start_unit(unit, Scope::prefill(unit, &tables)?, &tables, tokens, Some(end))
     }

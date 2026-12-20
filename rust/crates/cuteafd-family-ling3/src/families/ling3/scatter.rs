@@ -1,0 +1,204 @@
+//! Rank-zero still image scatter, ordered between token gather and layer zero.
+//! The retained host source is the only additional backing. Each unit already
+//! owns the disjoint x and stage planes until its first layer starts.
+use super::workspace::Workspace;
+use crate::shared::{
+    memory::device::{Device, Stream},
+    token_table::RetainedUploads,
+};
+use anyhow::{Result, ensure};
+use cuteafd_core::memory_layout::Category;
+use cuteafd_engine::media::MediaChunk;
+use cuteafd_ffi::vision::EmbeddingInjection;
+use cuteafd_loader_io::shared::token_table::METADATA_SM_COPY_BYTES;
+use cuteafd_loader_ling3::families::ling3::workspace::{IMAGE_UPLOAD_OWNER, image_uploads};
+use cuteafd_loader_placement::placement::planner::{Allocation, Location};
+
+pub(super) struct Scatter<'a> {
+    uploads: RetainedUploads<'a>,
+    inject: EmbeddingInjection<'a>,
+    hidden: usize,
+}
+
+impl<'a> Scatter<'a> {
+    pub fn new(
+        device: Device<'a>,
+        owner: &Allocation,
+        hidden: usize,
+        rows: usize,
+        waves: usize,
+    ) -> Result<Self> {
+        let shape = image_uploads(hidden, rows.try_into()?, waves.try_into()?)?;
+        ensure!(
+            owner.id == IMAGE_UPLOAD_OWNER
+                && owner.location == Location::PINNED
+                && owner.category == Category::Staging
+                && owner.view.is_none()
+                && owner.bytes == shape.capacity_bytes()? as u64,
+            "Ling image upload admission mismatch"
+        );
+        device.run(|| {
+            Ok(Self {
+                inject: device.library.embedding_injection()?,
+                uploads: RetainedUploads::new_named(device, shape, IMAGE_UPLOAD_OWNER)?,
+                hidden,
+            })
+        })
+    }
+
+    pub fn inject(
+        &mut self,
+        stream: &Stream<'a>,
+        ws: &Workspace<'a>,
+        chunk: &MediaChunk,
+        rows: usize,
+    ) -> Result<()> {
+        let count = chunk.indices.len();
+        let width = self.hidden;
+        ensure!(
+            count > 0
+                && count <= rows
+                && rows <= ws.rows
+                && chunk.indices.windows(2).all(|p| p[0] < p[1])
+                && (chunk.indices[count - 1] as usize) < rows
+                && count.checked_mul(width).and_then(|n| n.checked_mul(2))
+                    == Some(chunk.features.len()),
+            "Ling image rows outside singleton prefill"
+        );
+        let features = ws.rows("x", 0, count, width, 2)?;
+        let indices = ws.rows("stage", 0, count, 1, 4)?;
+        let output = ws.rows("hidden", 0, rows, width, 2)?;
+        let index_bytes: Vec<_> = chunk.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        stream.device.run(|| {
+            // Keep every transfer on the mapped SM path. Larger transfers in
+            // RetainedUploads wait for the previous reader on the host.
+            for (index, bytes) in chunk.features.chunks(METADATA_SM_COPY_BYTES).enumerate() {
+                let part = crate::shared::prefix::view(
+                    features,
+                    index * METADATA_SM_COPY_BYTES,
+                    bytes.len(),
+                )?;
+                // SAFETY: the retained range stays live through its completion fence.
+                // All uses of this unit's scratch are ordered on the rank stream.
+                unsafe {
+                    self.uploads.upload(part, bytes, stream.raw)?;
+                }
+            }
+            ensure!(
+                index_bytes.len() <= METADATA_SM_COPY_BYTES,
+                "Ling image index upload exceeds SM copy limit"
+            );
+            // SAFETY: indices are ordered, unique and in bounds. All three planes
+            // are disjoint, ordered after gather and before layer-zero reuse on
+            // this stream. LingExecution drains the stream before dropping them.
+            unsafe {
+                self.uploads.upload(indices, &index_bytes, stream.raw)?;
+                self.inject
+                    .launch(features, indices, output, count, rows, width, 1, stream.raw)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuteafd_engine::media::{EncodeJob, FakeEncoder};
+    use cuteafd_loader_io::media::{
+        EncoderId, ImageFamily, ImageProcessor, ProcessorConfig, RgbImage,
+    };
+    use cuteafd_loader_ling3::families::ling3::{
+        cache::{KdaLayout, KdaState},
+        workspace::{Phase, RankStep},
+    };
+    use cuteafd_loader_placement::placement::planner::Lifetime;
+
+    #[test]
+    fn retained_unit_scatter_preserves_text_and_never_waits_on_large_features() -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let lib = fixture.load()?;
+        fixture.configure_memory(&lib, 0, 64 << 30)?;
+        // Match native RTX device buffers. The fixture defaults to host fallback.
+        fixture.configure_device_flags(&lib, 0)?;
+        fixture.immediate_copies(&lib)?;
+        let device = Device {
+            library: &lib,
+            id: 0,
+        };
+        let cfg = super::super::options::tests::config();
+        let step = RankStep {
+            cfg: &cfg,
+            kda: KdaLayout::new(&cfg, 1, KdaState::F32)?,
+            ranks: 1,
+            mla: true,
+            context: 262144,
+            drafter: false,
+        };
+        let rows = 640;
+        let ws = Workspace::allocate(device, 0, "unit.0", &step, Phase::NATIVE_PREFILL, rows)?;
+        let stream = Stream::new_named(device, "test/ling-image")?;
+        let shape = image_uploads(cfg.hidden, rows as u64, 1)?;
+        let mut owner = Allocation::buffer(
+            IMAGE_UPLOAD_OWNER,
+            Location::PINNED,
+            shape.capacity_bytes()? as u64,
+            Lifetime::TARGET,
+            Category::Staging,
+            "image upload",
+        );
+        owner.bytes -= 1;
+        assert!(Scatter::new(device, &owner, cfg.hidden, rows, 1).is_err());
+        owner.bytes += 1;
+        let mut scatter = Scatter::new(device, &owner, cfg.hidden, rows, 1)?;
+        let rgb = RgbImage {
+            width: 768,
+            height: 768,
+            data: (0..768 * 768 * 3).map(|i| (i % 251) as u8).collect(),
+        };
+        let image = ProcessorConfig::for_family(ImageFamily::LingStill)
+            .prepare_rgb(rgb, EncoderId([1; 32]))?;
+        let job = EncodeJob::image_with_pixels(
+            image.key,
+            [image.grid.t, image.grid.h, image.grid.w],
+            image.rgb8,
+            image.pixels,
+            image.tokens,
+            cfg.hidden,
+        );
+        let features = FakeEncoder::features(&job)?;
+        assert!(features.len() > METADATA_SM_COPY_BYTES);
+        let stride = cfg.hidden * 2;
+        let out = ws.rows("hidden", 0, rows, cfg.hidden, 2)?;
+        let text: Vec<u8> = (0..rows * stride).map(|i| (i % 239) as u8).collect();
+        for count in [2, image.tokens, image.tokens, 3] {
+            let mut chunk = MediaChunk::default();
+            chunk
+                .features
+                .extend_from_slice(&features[..count * stride]);
+            chunk.indices.extend((1..=count).map(|row| row as u32));
+            lib.copy_h2d(out, &text)?;
+            let before = fixture.events()?;
+            scatter.inject(&stream, &ws, &chunk, rows)?;
+            let issued = &fixture.events()?[before.len()..];
+            let copies = chunk.features.len().div_ceil(METADATA_SM_COPY_BYTES) + 1;
+            assert_eq!(issued.matches('C').count(), copies, "{issued}");
+            assert_eq!(issued.matches('R').count(), copies, "{issued}");
+            assert!(issued.ends_with('I') && !issued.contains(['S', 's']), "{issued}");
+            let mut result = vec![0; out.bytes];
+            stream.copy_d2h(&mut result, out)?;
+            assert_eq!(&result[..stride], &text[..stride]);
+            assert_eq!(
+                &result[stride..(count + 1) * stride],
+                chunk.features.as_slice()
+            );
+            assert_eq!(
+                &result[(count + 1) * stride..],
+                &text[(count + 1) * stride..]
+            );
+            chunk.indices[0] = chunk.indices[1];
+            assert!(scatter.inject(&stream, &ws, &chunk, rows).is_err());
+        }
+        Ok(())
+    }
+}

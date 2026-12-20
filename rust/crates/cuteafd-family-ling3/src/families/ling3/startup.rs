@@ -587,6 +587,10 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
     };
     let mut execution = device0.run(|| LingExecution::new(cfg, &resolved, mounts,
         RoutedExperts { rtx, nextn: nextn_experts, spark }, selector_owners))?;
+    if let Some(owner) = solved.facts.allocations.iter().find(|a|
+        a.id == cuteafd_loader_ling3::families::ling3::workspace::IMAGE_UPLOAD_OWNER) {
+        execution.mount_scatter(owner)?;
+    }
     let mtp = nextn_layer.map(|layer| -> Result<_> {
         let drafts = Rc::new(MtpPages::new(cfg, resolved.record, pages, resolved.concurrency, resolved.context,
             resolved.decode_rows, Rc::clone(&streams[0]))?);

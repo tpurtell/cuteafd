@@ -635,6 +635,7 @@ fn installed_ling3_min_and_max_layouts_from_bound_owners() {
     assert!(!max.wip_launchable());
     assert_eq!(max.bytes_by_owner["ling3.vision.weights"], 903_927_880);
     assert_eq!(max.bytes_by_owner["ling3.vision.scratch"], 791_153_920);
+    assert!(max.bytes_by_owner["ling3.r0.image_uploads"] > 0);
     assert!(max.memory_layout.as_ref().unwrap().pool_tokens >= 2 << 20);
     // Min: one RTX needs five Sparks for the FP8 experts (509 GiB fits on 5x110 GiB Sparks with
     // onboard=0); four Sparks with MTP+vision on 1 RTX refuses naming the Spark expert owner,
@@ -1496,12 +1497,31 @@ fn installed_ling3_vision_charges_only_the_selected_rank_and_refuses_one_byte_sh
         assert!(matching.next().is_none());
         assert!(off.facts.allocations.iter().all(|a| a.id != id));
     }
+    let staging = crate::families::ling3::workspace::IMAGE_UPLOAD_OWNER;
+    let shape = crate::families::ling3::workspace::image_uploads(cfg.hidden, request.prefill.rows, request.prefill.waves).unwrap();
+    let bytes = shape.capacity_bytes().unwrap() as u64;
+    let uploads = on.facts.allocations.iter().filter(|a| a.id == staging)
+        .map(|a| (a.location,a.bytes,a.lifetime)).collect::<Vec<_>>();
+    assert_eq!(uploads, [(p::Location::PINNED,bytes,p::Lifetime::TARGET)]);
+    assert!(off.facts.allocations.iter().all(|a| a.id != staging));
+    for rank in 0..2 {
+        let mappings = on.facts.driver_page_tables.iter().filter(|m| m.backing == staging
+            && m.location == p::Location::coordinator(rank)).map(|m| m.mapped_bytes).collect::<Vec<_>>();
+        assert_eq!(mappings,[bytes]);
+    }
     let mut peak = 0;
     for phase in &on.phases {
         let prior = off.phases.iter().find(|r| r.budget == phase.budget && r.phase == phase.phase).unwrap();
         let delta: u64 = owners.iter().filter(|(_, _, lifetime)| phase.budget == "spark0"
             && lifetime.contains(phase.phase, on.facts.phase_order)).map(|(_, bytes, _)| bytes).sum();
-        assert_eq!(phase.owned, prior.owned + delta, "{} {:?}", phase.budget, phase.phase);
+        let host = if phase.budget == "host" && p::Lifetime::TARGET.contains(phase.phase, on.facts.phase_order) {
+            bytes
+        } else { 0 };
+        let mappings = |plan:&p::ResolvedPlan| limits.iter().find(|budget|budget.id==phase.budget).unwrap()
+            .locations.iter().map(|&loc| plan.facts.driver_page_tables.iter().filter(|m| m.location==loc
+                && m.lifetime.contains(phase.phase,plan.facts.phase_order)).map(|m|m.bytes()).sum::<u64>()
+                .next_multiple_of(2<<20)).sum::<u64>();
+        assert_eq!(phase.owned, prior.owned + delta + host + mappings(&on) - mappings(&off), "{} {:?}", phase.budget, phase.phase);
         if phase.budget == "spark0" { peak = peak.max(phase.owned + phase.opaque); }
     }
     let exact = peak + limits[2].headroom;

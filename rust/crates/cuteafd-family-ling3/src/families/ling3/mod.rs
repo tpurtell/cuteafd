@@ -30,6 +30,7 @@ pub mod prefix;
 pub mod programs;
 mod ready;
 pub mod rope;
+mod scatter;
 pub mod scheduler;
 pub mod serve;
 pub mod startup;

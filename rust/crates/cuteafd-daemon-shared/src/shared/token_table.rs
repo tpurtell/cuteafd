@@ -49,8 +49,13 @@ pub struct RetainedUploads<'a> {
 }
 impl<'a> RetainedUploads<'a> {
     pub fn new(device: Device<'a>, shape: UploadShape) -> Result<Self> {
+        Self::new_named(device, shape, "shared/token-table-uploads")
+    }
+
+    /// The allocation tag follows the pinned owner in the placement plan.
+    pub fn new_named(device: Device<'a>, shape: UploadShape, owner: &'static str) -> Result<Self> {
         let cursor = UploadCursor::new(shape)?;
-        let storage = HostAllocation::new(device.library, shape.capacity_bytes()?, Tag::staging("shared/token-table-uploads"))?;
+        let storage = HostAllocation::new(device.library, shape.capacity_bytes()?, Tag::staging(owner))?;
         let alias = device.library.cuda_host_buffer_device_alias(storage.buffer)?;
         let events = (0..shape.ranges).map(|_| Event::new(device)).collect::<Result<Vec<_>>>()?;
         Ok(Self { storage, alias, cursor, events, upload: Stream::new_named(device, "shared/token-table-upload")?, previous_reader: Event::new(device)?,

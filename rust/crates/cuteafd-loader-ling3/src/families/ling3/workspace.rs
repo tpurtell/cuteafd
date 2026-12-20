@@ -17,6 +17,22 @@ use anyhow::{ensure, Context, Result};
 use super::cache::{align, KdaLayout, PAGE_ROWS};
 use super::config::Ling3Config;
 
+pub const IMAGE_UPLOAD_OWNER: &str = "ling3.r0.image_uploads";
+
+/// One fully occupied unit per wave slot. Each bounded fragment has its
+/// own completion record and always follows the mapped SM copy path.
+pub fn image_uploads(hidden: usize, rows: u64, waves: u64) -> Result<cuteafd_loader_io::shared::token_table::UploadShape> {
+    use cuteafd_loader_io::shared::token_table::{METADATA_SM_COPY_BYTES as LIMIT, UploadShape};
+    ensure!(hidden > 0 && (1..=PREFILL_CAPACITY).contains(&rows) && waves > 0, "invalid Ling image staging geometry");
+    let waves = usize::try_from(waves)?;
+    let rows = usize::try_from(rows)?;
+    let features = hidden.checked_mul(rows * 2).context("Ling image staging overflow")?;
+    let mut shape = UploadShape::default();
+    shape.append(&[LIMIT], (features / LIMIT).checked_mul(waves).context("Ling image fragment count")?)?;
+    shape.append(&[features % LIMIT, rows * 4], waves)?;
+    Ok(shape)
+}
+
 /// Rows of one KDA prefill chunk (the chunked kernel's state window).
 pub const KDA_CHUNK_ROWS: u64 = 64;
 /// Row capacity of every prefill program.
