@@ -609,7 +609,7 @@ pub fn contract(
             let mark = stage.slot_bytes().map_err(|e| refusal(e.into()))? as u64;
             owners.push((at("dsa.bms.open_pages"), live, Category::Kv, cuteafd_core::KV_BMS_STAGING_OWNER));
             owners.push((
-                at("dsa.bms.marks"),
+                at("dsa.open-page-marks"),
                 mul(s.marks, mark, "DSA open-page marks")?,
                 Category::Prefix,
                 "DSA retained open-page marks",

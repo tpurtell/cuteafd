@@ -565,7 +565,7 @@ impl DsaPageLayout {
             let bytes = layout.slot_bytes()?.checked_mul(gdp.marks())
                 .context("NemoChonk BMS mark arena overflow")?;
             let marks = (bytes > 0).then(|| {
-                Allocation::new(device, bytes, Tag::prefix(owner(rank, "dsa.bms.marks"))).map(Rc::new)
+                Allocation::new(device, bytes, Tag::prefix(owner(rank, "dsa.open-page-marks"))).map(Rc::new)
             }).transpose()?;
             let live = Allocation::bms(
                 device,
