@@ -711,6 +711,46 @@ fn hy4_compact_core_trellis_side_is_output_on_tp1_and_input_on_tp2() {
 }
 
 #[test]
+fn hy4_mul1_prefill_requires_tp1_and_matching_programs_and_rows() {
+    use crate::families::hy4_common::prefill::TargetPrefill;
+    use cuteafd_loader_placement::formats::mul1_prefill::{Precision, COUNTERS, ROUTE_MIN_ROWS, SCRATCH};
+    let dir = synthetic_hy4_snapshot(true, Some(8));
+    let ckpt = cuteafd_loader_placement::plan::checkpoint::Checkpoint::inventory(dir.path()).unwrap();
+    let model = Model::open(&ckpt).unwrap();
+    let modes_1x = crate::placement::families::hy4::layer_modes(&model.cfg, 1, AttentionPlacement::Context);
+    let modes_2x = crate::placement::families::hy4::layer_modes(&model.cfg, 2, AttentionPlacement::Context);
+    let tp1 = target_arenas(&ckpt, &model.cfg, &model.core, &modes_1x, 1).unwrap();
+    let tp2 = target_arenas(&ckpt, &model.cfg, &model.core, &modes_2x, 2).unwrap();
+
+    let core = &tp1[0].core;
+    let abi: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../cuteafd-daemon-shared/src/shared/dense_trellis/v41_core_abi.json"
+    )).unwrap();
+    let manifest = serde_json::json!({"families": {"dense_trellis_k6": {
+        "v41_programs": abi.as_object().unwrap().keys().collect::<Vec<_>>()
+    }}});
+    let rows = ROUTE_MIN_ROWS;
+    let a8 = TargetPrefill::qualify(core, rows, 188, Precision::A8, &manifest).unwrap();
+    let a16 = TargetPrefill::qualify(core, rows, 188, Precision::A16, &manifest).unwrap();
+    assert_eq!(a8.chain_rows(1, rows, 128).unwrap(), 128);
+    assert_eq!(a16.chain_rows(1, rows, 128).unwrap(), rows);
+    assert!(a8.chain_rows(2, rows, 128).is_err());
+    assert!(a8.chain_rows(1, rows + 1, 128).is_err());
+    a8.check_target(core).unwrap();
+    assert!(a8.check_target(&tp2[0].core).is_err());
+    assert!(TargetPrefill::qualify(&tp2[0].core, rows, 188, Precision::A8, &manifest).is_err());
+    assert!(TargetPrefill::qualify(core, rows, 188, Precision::A8, &serde_json::Value::Null).is_err());
+    let owners = a8.owner().bytes().unwrap();
+    assert_eq!(owners.iter().map(|item| item.0).collect::<Vec<_>>(), [SCRATCH, COUNTERS]);
+    for &matrix in &a8.owner().matrices {
+        assert_ne!(matrix.n, model.cfg.vocab_size);
+        assert!(a8.owner().runs(matrix, 1));
+        assert!(!a16.owner().runs(matrix, 1));
+        assert_eq!(a16.owner().runs(matrix, rows), matrix.n >= matrix.k);
+    }
+}
+
+#[test]
 fn hy4_decode_graphs_on_matches_default_and_off_matches_zero_reserve_plan() {
     const CHILD: &str = "CUTEAFD_TEST_HY4_DECODE_GRAPHS_CHILD";
     if let Ok(mode) = std::env::var(CHILD) {

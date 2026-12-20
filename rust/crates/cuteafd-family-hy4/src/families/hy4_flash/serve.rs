@@ -1012,6 +1012,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 media_push,
                 engram_session,
                 effective_engram_warm,
+                inputs.target_prefill.as_ref(),
             )?;
             let drafts = if let Some(layout) = inputs.draft.clone() {
                 let config = cuteafd_loader_hy4::families::hy4_flash::Hy4DflyConfig::from_hf(&checkpoint.config, &cfg)?
@@ -1447,6 +1448,7 @@ mod tests {
             prefix_mark_slots: 16,
             targets: vec![target],
             fused_mul1_head: false,
+            target_prefill: None,
             target_mount_load: Default::default(),
             draft: None,
             placement: AttentionPlacement::Heads,

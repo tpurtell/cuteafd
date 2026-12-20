@@ -438,6 +438,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
             onboarded,
             draft_peer_rows,
             Default::default(),
+            None,
         )?
     } else {
         Hy4Engine::new(

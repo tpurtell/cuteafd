@@ -6,6 +6,8 @@
 //! and routed-expert storage detection). `hy4` uses these directly; `hy4_flash`
 //! will migrate onto them once its in-flight branches (#2618, #2620,
 //! `work/hy4f-dfly2`) merge to `dev`.
+pub mod prefill;
+
 use std::collections::BTreeMap;
 
 use anyhow::{bail, ensure, Context, Result};

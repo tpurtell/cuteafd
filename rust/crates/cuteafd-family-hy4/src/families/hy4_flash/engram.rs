@@ -706,6 +706,7 @@ mod tests {
             engram_scratch_bytes: 0,
             resident_weight_limit: None,
             fused_mul1_head: false,
+            target_prefill: None,
         })
     }
 

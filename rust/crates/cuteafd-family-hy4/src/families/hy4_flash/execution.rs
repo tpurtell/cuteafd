@@ -707,10 +707,11 @@ fn launch_proj_out(
     output: CuteafdDeviceBuffer,
 ) -> Result<()> {
     if let Some(linear) = r.weights.native.get(stem) {
-        let scratch = r.shared.native.as_ref().and_then(|n| n.scratch.as_ref()).context("Hy4 native core missing scratch")?;
+        let native = r.shared.native.as_ref().context("Hy4 native core missing scratch")?;
+        let scratch = native.scratch.as_ref().context("Hy4 native core missing chain")?;
         return match r.live.step_header() {
             header @ Some(_) => linear.launch_live(rows, input, output, scratch, header, r.stream.raw),
-            None => linear.launch(rows, phase, input, output, scratch, r.stream.raw),
+            None => native.launch_target(linear, rows, phase, input, output, r.stream.raw),
         };
     }
     // SAFETY: caller ensures device active and all buffers live through stream drain.
@@ -733,10 +734,11 @@ fn launch_proj_kv_a(
     output_576: CuteafdDeviceBuffer,
 ) -> Result<()> {
     if let Some(linear) = r.weights.native.get(stem) {
-        let scratch = r.shared.native.as_ref().and_then(|n| n.scratch.as_ref()).context("Hy4 native core missing scratch")?;
+        let native = r.shared.native.as_ref().context("Hy4 native core missing scratch")?;
+        let scratch = native.scratch.as_ref().context("Hy4 native core missing chain")?;
         match r.live.step_header() {
             header @ Some(_) => linear.launch_live(rows, input, r.shared.kv_a_padded.buffer, scratch, header, r.stream.raw)?,
-            None => linear.launch(rows, phase, input, r.shared.kv_a_padded.buffer, scratch, r.stream.raw)?,
+            None => native.launch_target(linear, rows, phase, input, r.shared.kv_a_padded.buffer, r.stream.raw)?,
         }
         // SAFETY: kv_a_padded [rows, 640] BF16 and output_576 [rows, 576] BF16 are disjoint admitted buffers.
         // Inside a bucketed section `rows` is the bucket: a plain row-local copy within both
@@ -777,11 +779,12 @@ fn launch_proj_split(
     out_tp2_f32: CuteafdDeviceBuffer,
 ) -> Result<()> {
     if let Some(linear) = r.weights.native.get(stem) {
-        let scratch = r.shared.native.as_ref().and_then(|n| n.scratch.as_ref()).context("Hy4 native core missing scratch")?;
+        let native = r.shared.native.as_ref().context("Hy4 native core missing scratch")?;
+        let scratch = native.scratch.as_ref().context("Hy4 native core missing chain")?;
         return match (r.live.step_header(), gpus) {
             (header @ Some(_), 1) => linear.launch_live(rows, input, out_tp1_bf16, scratch, header, r.stream.raw),
             (header @ Some(_), _) => linear.partial_live(rows, input, out_tp2_f32, scratch, header, r.stream.raw),
-            (None, 1) => linear.launch(rows, phase, input, out_tp1_bf16, scratch, r.stream.raw),
+            (None, 1) => native.launch_target(linear, rows, phase, input, out_tp1_bf16, r.stream.raw),
             (None, _) => linear.partial(rows, phase, input, out_tp2_f32, scratch, r.stream.raw),
         };
     }
@@ -2346,6 +2349,7 @@ impl<'a> Hy4Engine<'a> {
             media,
             None,
             false,
+            None,
         )
     }
 
@@ -2374,6 +2378,7 @@ impl<'a> Hy4Engine<'a> {
         media: crate::shared::vision::push::Contribution,
         engram_session: Option<crate::shared::remote_arena_session::SparkEngramServingSession>,
         engram_warm: bool,
+        target_prefill: Option<&cuteafd_loader_hy4::families::hy4_common::prefill::TargetPrefill>,
     ) -> Result<Self> {
         ensure!((1..=WIDE_DECODE_ROWS as usize).contains(&decode_rows),
             "Hy4-flash split-K decode exports cover at most {WIDE_DECODE_ROWS} rows; got {decode_rows}");
@@ -2484,9 +2489,11 @@ impl<'a> Hy4Engine<'a> {
                 mark_slots,
                 decode_rows,
             )?);
-            let native_layout = weights.native.scratch_layout(max_rows)?;
+            let chain_rows = target_prefill.map(|plan| plan.chain_rows(gpus, unit_rows, decode_rows))
+                .transpose()?.unwrap_or(max_rows);
+            let native_layout = weights.native.scratch_layout(chain_rows)?;
             let native_head_layout = weights.native.head_scratch_spec(head_rows)?;
-            let shared = SharedScratch::new(
+            let mut shared = SharedScratch::new(
                 device,
                 &cfg,
                 rank,
@@ -2501,6 +2508,10 @@ impl<'a> Hy4Engine<'a> {
                 native_layout.as_ref(),
                 native_head_layout.as_ref(),
             )?;
+            if let Some(plan) = target_prefill {
+                shared.native.as_mut().context("Hy4 target prefill needs compact weights")?
+                    .bind_prefill(device, programs, &weights.native, plan)?;
+            }
             let context_staging = if context_split {
                 Some(ContextStaging::new(device, &cfg, formats.dsa, rank, max_seq_pages)?)
             } else {

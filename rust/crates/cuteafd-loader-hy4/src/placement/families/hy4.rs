@@ -203,6 +203,8 @@ pub struct Hy4Inputs {
     pub targets: Vec<CoordinatorWeights>,
     /// Whether the installed SM120 manifest exports fused MUL1 decode for the target `lm_head`.
     pub fused_mul1_head: bool,
+    /// Private qualification only, independent of head and draft.
+    pub target_prefill: Option<crate::families::hy4_common::prefill::TargetPrefill>,
     pub target_mount_load: cuteafd_loader_placement::shared::dense_read::MountLoad,
     pub draft: Option<crate::families::hy4::draft::Admission>,
     pub index_topk: IndexTopkScratch,
@@ -661,7 +663,26 @@ impl Hy4Inputs {
                 gpu as u8, maximum,
             ));
         }
-        if let Some(scratch) = target.native_core_scratch(capacity_rows).map_err(refusal)? {
+        let chain_rows = if let Some(prefill) = &self.target_prefill {
+            let chain_rows = prefill.chain_rows(self.gpus, rows as usize, self.decode_rows as usize).map_err(refusal)?;
+            prefill.check_target(&target.core).map_err(refusal)?;
+            if !target.fp8.is_empty() {
+                return Err(refusal(anyhow::anyhow!("Hy4 MUL1 prefill cannot serve an FP8 target")));
+            }
+            for (owner, bytes) in prefill.owner().bytes().map_err(refusal)? {
+                out.extend(buffer(
+                    format!("hy4.target.{gpu}.native_scratch.{owner}"),
+                    location,
+                    bytes as u64,
+                    Lifetime::TARGET,
+                    Category::Workspace,
+                    "Hy4 target MUL1 prefill",
+                    maximum,
+                ));
+            }
+            chain_rows
+        } else { capacity_rows };
+        if let Some(scratch) = target.native_core_scratch(chain_rows).map_err(refusal)? {
             out.extend(buffer(
                 format!("hy4.target.{gpu}.native_scratch"),
                 location,

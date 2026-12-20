@@ -7,6 +7,7 @@
 use super::StepPhase;
 use crate::shared::dense_trellis::{
     codebook,
+    mul1_prefill::{matrix, Mul1Prefill, Mul1PrefillScratch},
     mul1::{Mul1DecodeScratch, Mul1FusedDecode},
     CoreWeightLayout, CoreWeights, Projection, ProjectionLayout, ProjectionScratch,
 };
@@ -667,6 +668,7 @@ pub enum Hy4HeadScratch<'a> {
 pub struct Hy4NativeScratch<'a> {
     pub tags: Hy4NativeTags,
     pub scratch: Option<ProjectionScratch<'a>>,
+    prefill: Option<Mul1Prefill<'a>>,
     pub head_scratch: Option<Hy4HeadScratch<'a>>,
 }
 
@@ -696,13 +698,68 @@ impl<'a> Hy4NativeScratch<'a> {
             .transpose()?;
         Ok(Self {
             tags,
+            prefill: None,
             scratch: core_layout.map(|l| alloc(l, tags.core_scratch)).transpose()?,
             head_scratch,
         })
     }
 
+    /// Bind once before any launch. A8 admits only decode rows on the legacy
+    /// chain, so no target matrix may silently fall back for a prefill unit.
+    pub fn bind_prefill(
+        &mut self,
+        device: Device<'a>,
+        programs: &'a Programs<'a>,
+        core: &Hy4NativeCore<'a>,
+        plan: &cuteafd_loader_hy4::families::hy4_common::prefill::TargetPrefill,
+    ) -> Result<()> {
+        use cuteafd_loader_placement::formats::mul1_prefill::Output;
+        let mut matrices = Vec::new();
+        for (stem, linear) in &core.linears {
+            if stem == HEAD_STEM { continue; }
+            let Hy4NativeLinear::Trellis { weights, .. } = linear else {
+                bail!("{stem}: Hy4 MUL1 prefill requires trellis weights");
+            };
+            matrices.push(matrix(weights, Output::Bf16).context("Hy4 target requires MUL1 H128")?);
+        }
+        matrices.sort();
+        matrices.dedup();
+        ensure!(matrices == plan.owner().matrices, "Hy4 bound MUL1 target differs from admission");
+        let scratch = Mul1PrefillScratch::allocate(device, plan.owner(), Tag::workspace(self.tags.core_scratch))?;
+        self.prefill = Some(Mul1Prefill::new(programs, scratch)?);
+        Ok(())
+    }
+
+    /// Exact-row target projections only. Live decode, the head, and DFly2
+    /// never enter the prefill owner, even at identical row counts.
+    pub fn launch_target(
+        &self, linear: &Hy4NativeLinear<'a>, rows: usize, phase: StepPhase,
+        input: Buffer, output: Buffer, stream: *mut c_void,
+    ) -> Result<()> {
+        use cuteafd_loader_placement::formats::mul1_prefill::{Output, Precision};
+        if let (StepPhase::Prefill, Some(owner)) = (phase, &self.prefill) {
+            let Hy4NativeLinear::Trellis { weights, .. } = linear else {
+                bail!("Hy4 prefill projection is not a trellis matrix");
+            };
+            let dense = matrix(weights, Output::Bf16).context("Hy4 prefill requires MUL1 H128")?;
+            ensure!(rows <= owner.layout().capacity, "Hy4 prefill exceeds the admitted rows");
+            if owner.runs(dense, rows) {
+                // SAFETY: each rank serializes target launches on its stream. Its
+                // weight arena and distinct input, output and owner buffers live
+                // until the stream drains, including across wave handoffs.
+                return unsafe { owner.launch(dense, rows, input, weights, output, stream) };
+            }
+            ensure!(owner.precision() == Precision::A16, "Hy4 A8 prefill cannot fall back to the chain");
+        }
+        let scratch = self.scratch.as_ref().context("Hy4 native core missing scratch")?;
+        linear.launch(rows, phase, input, output, scratch, stream)
+    }
+
     pub fn inventory(&self, inventory: &mut Inventory<'_>, gpu: usize) -> Result<()> {
         let family = self.tags.family;
+        if let Some(owner) = &self.prefill {
+            owner.scratch().inventory(inventory, &format!("{family}.target.{gpu}.native_scratch"))?;
+        }
         if let Some(scratch) = &self.scratch {
             scratch.allocation_receipts(inventory, &format!("{family}.target.{gpu}.native_scratch"))?;
         }

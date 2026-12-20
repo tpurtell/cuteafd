@@ -714,15 +714,11 @@ fn launch_proj_out(
     output: CuteafdDeviceBuffer,
 ) -> Result<()> {
     if let Some(linear) = r.weights.native.get(stem) {
-        let scratch = r
-            .shared
-            .native
-            .as_ref()
-            .and_then(|n| n.scratch.as_ref())
-            .context("Hy4 native core missing scratch")?;
+        let native = r.shared.native.as_ref().context("Hy4 native core missing scratch")?;
+        let scratch = native.scratch.as_ref().context("Hy4 native core missing chain")?;
         return match r.live.step_header() {
             Some(header) => linear.launch_live(rows, input, output, scratch, Some(header), r.stream.raw),
-            None => linear.launch(rows, phase, input, output, scratch, r.stream.raw),
+            None => native.launch_target(linear, rows, phase, input, output, r.stream.raw),
         };
     }
     // SAFETY: caller ensures device active and all buffers live through stream drain.
@@ -745,12 +741,8 @@ fn launch_proj_kv_a(
     output_576: CuteafdDeviceBuffer,
 ) -> Result<()> {
     if let Some(linear) = r.weights.native.get(stem) {
-        let scratch = r
-            .shared
-            .native
-            .as_ref()
-            .and_then(|n| n.scratch.as_ref())
-            .context("Hy4 native core missing scratch")?;
+        let native = r.shared.native.as_ref().context("Hy4 native core missing scratch")?;
+        let scratch = native.scratch.as_ref().context("Hy4 native core missing chain")?;
         let header = r.live.step_header();
         if let Some(header) = header {
             linear.launch_live(rows, input, r.shared.kv_a_padded.buffer, scratch, Some(header), r.stream.raw)?;
@@ -769,7 +761,7 @@ fn launch_proj_kv_a(
                 )
             };
         }
-        linear.launch(rows, phase, input, r.shared.kv_a_padded.buffer, scratch, r.stream.raw)?;
+        native.launch_target(linear, rows, phase, input, r.shared.kv_a_padded.buffer, r.stream.raw)?;
         // SAFETY: kv_a_padded [rows, 640] BF16 and output_576 [rows, 576] BF16 are disjoint.
         return unsafe {
             r.device.library.copy_d2d_2d_async(
@@ -807,15 +799,11 @@ fn launch_proj_split(
     out_f32: CuteafdDeviceBuffer,
 ) -> Result<()> {
     if let Some(linear) = r.weights.native.get(stem) {
-        let scratch = r
-            .shared
-            .native
-            .as_ref()
-            .and_then(|n| n.scratch.as_ref())
-            .context("Hy4 native core missing scratch")?;
+        let native = r.shared.native.as_ref().context("Hy4 native core missing scratch")?;
+        let scratch = native.scratch.as_ref().context("Hy4 native core missing chain")?;
         return match (gpus, r.live.step_header()) {
             (1, Some(header)) => linear.launch_live(rows, input, out_bf16, scratch, Some(header), r.stream.raw),
-            (1, None) => linear.launch(rows, phase, input, out_bf16, scratch, r.stream.raw),
+            (1, None) => native.launch_target(linear, rows, phase, input, out_bf16, r.stream.raw),
             (_, Some(header)) => linear.partial_live(rows, input, out_f32, scratch, Some(header), r.stream.raw),
             (_, None) => linear.partial(rows, phase, input, out_f32, scratch, r.stream.raw),
         };
@@ -2115,6 +2103,7 @@ impl<'a> Hy4Engine<'a> {
             onboarded_experts,
             0,
             Default::default(),
+            None,
         )
     }
 
@@ -2143,6 +2132,7 @@ impl<'a> Hy4Engine<'a> {
         mut onboarded_experts: Vec<Option<Exl3Tp2<'a>>>,
         draft_peer_rows: usize,
         media: crate::shared::vision::push::Contribution,
+        target_prefill: Option<&cuteafd_loader_hy4::families::hy4_common::prefill::TargetPrefill>,
     ) -> Result<Self> {
         ensure!(
             (1..=WIDE_DECODE_ROWS as usize).contains(&decode_rows),
@@ -2272,9 +2262,11 @@ impl<'a> Hy4Engine<'a> {
                 max_sequences,
                 bms_owners[rank].as_ref().map(|owners| (owners.staging, mark_slots)),
             )?);
-            let native_layout = weights.native.scratch_layout(max_rows)?;
+            let chain_rows = target_prefill.map(|plan| plan.chain_rows(gpus, unit_rows, decode_rows))
+                .transpose()?.unwrap_or(max_rows);
+            let native_layout = weights.native.scratch_layout(chain_rows)?;
             let native_head_layout = weights.native.head_scratch_spec(head_rows)?;
-            let shared = SharedScratch::new(
+            let mut shared = SharedScratch::new(
                 device,
                 &stream,
                 &cfg,
@@ -2289,6 +2281,10 @@ impl<'a> Hy4Engine<'a> {
                 native_layout.as_ref(),
                 native_head_layout.as_ref(),
             )?;
+            if let Some(plan) = target_prefill {
+                shared.native.as_mut().context("Hy4 target prefill needs compact weights")?
+                    .bind_prefill(device, programs, &weights.native, plan)?;
+            }
             let context_staging = if context_split {
                 Some(ContextStaging::new(device, &cfg, kv_format, rank, max_seq_pages)?)
             } else {

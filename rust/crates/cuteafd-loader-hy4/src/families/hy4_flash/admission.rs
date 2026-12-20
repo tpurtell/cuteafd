@@ -732,6 +732,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
         prefix_mark_slots,
         targets,
         fused_mul1_head,
+        target_prefill: None,
         target_mount_load,
         draft,
         placement: request.attention,

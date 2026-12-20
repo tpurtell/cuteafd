@@ -1168,6 +1168,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 onboarded,
                 draft_peer_rows,
                 Default::default(),
+                inputs.target_prefill.as_ref(),
             )?;
             let drafts = if let Some(layout) = inputs.draft.clone() {
                 let config = cuteafd_loader_hy4::families::hy4::Hy4DflyConfig::from_hf(
@@ -1573,6 +1574,7 @@ mod tests {
             prefix_mark_slots: 0,
             targets: vec![target],
             fused_mul1_head: false,
+            target_prefill: None,
             target_mount_load: Default::default(),
             draft: None,
             index_topk: IndexTopkScratch::from_manifest_value(None, 1, false, 262_144)?,
