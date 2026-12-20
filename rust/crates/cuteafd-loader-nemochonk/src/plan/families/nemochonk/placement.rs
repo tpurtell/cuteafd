@@ -18,7 +18,7 @@ use cuteafd_loader_plan::plan::{
 
 use super::{measured::ServingCell, Model};
 use crate::families::nemochonk::{
-    cache::{self, MtpPages},
+    cache,
     config::{is_nemochonk_exl3_config, CoreNumericsMode, NemoChonkConfig},
     core,
     weights::{self, MtpExpertBackend, RoutedBackend},
@@ -313,27 +313,8 @@ fn solve(
         opts.context_tokens
     };
 
-    let mut slot_bytes = 0u64;
-    let mut total_dsa_page_bytes = 0u64;
-    for gpu in 0..gpus {
-        let geom = cache::rank_geometry(cfg, gpu, gpus, kv, false, decode_rows)?;
-        slot_bytes = slot_bytes.checked_add(geom.retained_mark_bytes)
-            .context("NemoChonk aggregate mark bytes overflow")?;
-        total_dsa_page_bytes = total_dsa_page_bytes.checked_add(geom.persistent_unit_bytes)
-            .context("NemoChonk total DSA page bytes overflow")?;
-    }
-    let draft_page_bytes = if mtp {
-        MtpPages::new(cfg, kv.draft)?.map_or(0, |p| p.page_bytes())
-    } else {
-        0
-    };
-    let host_geom = cuteafd_core::prefix::HostCacheGeometry {
-        unit_rows: cache::PAGE_ROWS,
-        page_bytes: total_dsa_page_bytes,
-        mark_bytes: slot_bytes,
-        draft_bytes: 0,
-        draft_page_bytes,
-    };
+    let host_geom = cache::prefix_geometry(cfg, gpus, kv, mtp, decode_rows)?;
+    let slot_bytes = host_geom.mark_bytes;
     let (total, free) = cuteafd_loader_plan::plan::layout::recipe_host_memory(opts)?;
     let entries = opts.prefix_entries("nemochonk");
     let host_prefix_req = recipe::host_prefix_enabled(opts.host_cache_bytes, entries);

@@ -200,12 +200,11 @@ fn geometry(cfg: &NemoChonkConfig, catalog: &OfficialV41Catalog) -> Result<Exper
 
 fn device_marks(cfg: &NemoChonkConfig, resolved: &Resolved, prefix: &PrefixArgs) -> Result<u64> {
     let slots = resolved.concurrency as u64;
-    // Rank zero owns the first DSA layer and therefore the largest rank-local mark.
-    let slot_bytes = cache::rank_geometry(
-        cfg, 0, resolved.ranks(), resolved.kv, false, resolved.decode_rows as u64,
-    )?.retained_mark_bytes;
+    let slot_bytes = cache::prefix_geometry(
+        cfg, resolved.ranks(), resolved.kv, false, resolved.decode_rows as u64,
+    )?.mark_bytes;
     let rule = prefix.mark_rule(resolved.concurrency);
-    // Device-resident exact GDP marks only (`host = false`); host prefix offload follows in #990.
+    // Device-resident exact GDP and open-page marks only (`host = false`); host prefix offload follows in #990.
     Ok(mark_slots_with_host(
         slots,
         rule.entries as u64,
@@ -1292,6 +1291,31 @@ mod tests {
             .unwrap()
             .args;
         options::resolve(&args, &cfg, true, 0).unwrap()
+    }
+
+    #[test]
+    fn device_marks_budget_covers_all_rank_shards() -> Result<()> {
+        use cuteafd_core::GqaRowServingLayout;
+        let cfg = nano_config();
+        let mut resolved = resolved_default();
+        let mut prefix = Cli::try_parse_from(["nemochonk", "--host-cache-bytes", "0"])?.args.prefix;
+        prefix.prefix_cache_entries = 16;
+        prefix.prefix_cache_mark_mib = 64;
+        resolved.decode_rows = 64;
+        for ranks in [1, 2] {
+            resolved.devices = (0..ranks as i32).collect();
+            for format in [GqaRowServingLayout::I8, GqaRowServingLayout::I4m] {
+                resolved.kv.dsa = format;
+                let mut bytes = 0;
+                for rank in 0..ranks {
+                    bytes += cache::rank_geometry(&cfg, rank, ranks, resolved.kv, false, 64)?.retained_mark_bytes;
+                }
+                let expected = (64 << 20) / bytes;
+                assert!(expected > 0 && expected < 34);
+                assert_eq!(device_marks(&cfg, &resolved, &prefix)?, expected);
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -548,16 +548,18 @@ impl PrefixFamily for NemoChonkPrefix<'_> {
             .collect()
     }
     fn mark_segments(&self, mark: MarkSlot) -> Vec<DeviceRange> {
-        (0..self.gdp.len())
-            .flat_map(|rank| {
-                let mut segments = self.mark_buffers(rank, mark).unwrap_or_default();
-                if let Some(open) = &self.dsa[rank].open {
-                    segments.extend(open.mark(mark.0 as usize).ok());
-                }
-                segments
-            })
-            .map(range)
-            .collect()
+        // PrefixFamily supplies an admitted slot and has no error channel.
+        // A partial range list would publish an unrestorable snapshot.
+        let mut segments = Vec::new();
+        for rank in 0..self.gdp.len() {
+            let buffers = self.mark_buffers(rank, mark).expect("admitted NemoChonk GDP mark");
+            segments.extend(buffers.into_iter().map(range));
+            if let Some(open) = &self.dsa[rank].open {
+                let buffer = open.mark(mark.0 as usize).expect("admitted NemoChonk BMS mark");
+                segments.push(range(buffer));
+            }
+        }
+        segments
     }
 }
 

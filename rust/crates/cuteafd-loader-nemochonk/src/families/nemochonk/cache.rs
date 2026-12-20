@@ -533,3 +533,36 @@ pub fn rank_geometry(
         context_table_bytes_per_token: 0,
     })
 }
+
+/// One retained prefix spans every rank's GDP shard and its owned DSA open pages.
+/// The device mark budget and host tier both count the complete snapshot.
+pub fn prefix_geometry(
+    cfg: &NemoChonkConfig,
+    ranks: usize,
+    kv: NemoChonkKvFormats,
+    mtp: bool,
+    decode_rows: u64,
+) -> Result<cuteafd_core::prefix::HostCacheGeometry> {
+    ensure!(matches!(ranks, 1 | 2), "NemoChonk prefix requires one or two ranks");
+    let mut slot_bytes = 0u64;
+    let mut total_dsa_page_bytes = 0u64;
+    for gpu in 0..ranks {
+        let geom = rank_geometry(cfg, gpu, ranks, kv, false, decode_rows)?;
+        slot_bytes = slot_bytes.checked_add(geom.retained_mark_bytes)
+            .context("NemoChonk aggregate mark bytes overflow")?;
+        total_dsa_page_bytes = total_dsa_page_bytes.checked_add(geom.persistent_unit_bytes)
+            .context("NemoChonk total DSA page bytes overflow")?;
+    }
+    let draft_page_bytes = if mtp {
+        MtpPages::new(cfg, kv.draft)?.map_or(0, |p| p.page_bytes())
+    } else {
+        0
+    };
+    Ok(cuteafd_core::prefix::HostCacheGeometry {
+        unit_rows: PAGE_ROWS,
+        page_bytes: total_dsa_page_bytes,
+        mark_bytes: slot_bytes,
+        draft_bytes: 0,
+        draft_page_bytes,
+    })
+}
