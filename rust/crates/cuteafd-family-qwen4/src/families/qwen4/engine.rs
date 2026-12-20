@@ -2491,7 +2491,7 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     /// The first `slots` state slots and every attention cache, on every GPU.
-    fn graph_check_buffers(&self, slots: usize) -> Vec<cuteafd_ffi::CuteafdDeviceBuffer> {
+    pub(super) fn graph_check_buffers(&self, slots: usize) -> Vec<cuteafd_ffi::CuteafdDeviceBuffer> {
         let mut buffers: Vec<_> = (0..slots.min(self.slots)).flat_map(|slot| self.slot_regions(slot)).collect();
         if let Some(bms) = &self.bms {
             buffers.extend(bms.ranks.iter().flatten().map(|rank| rank.staging.buffer));

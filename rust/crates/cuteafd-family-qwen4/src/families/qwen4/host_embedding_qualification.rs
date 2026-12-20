@@ -1,4 +1,4 @@
-//! Private #341 graphless physical qualification. This entire module and its
+//! Private #754 physical embedding qualification. This entire module and its
 //! startup mode are test-only; no public command can request the mode.
 use super::{GoldenArgs, EngineArgs, MoeStartupMode, MoeStartupPlan, Qwen4Architecture,
     Qwen4Config, mtp_golden, validate_moe_startup_args_for};
@@ -32,16 +32,22 @@ struct Ticket {
     dry_budgets: Vec<Budget>,
 }
 
-pub(super) fn require_graphless(args: &EngineArgs) -> Result<()> {
+// Identical diagnostic ceiling per coordinator in both arms. This is never
+// a measured serving reserve, and cannot be used for an offline forecast.
+pub(super) const TRIAL_BYTES: u64 = 1 << 30;
+
+pub(super) fn require_controls(args: &EngineArgs) -> Result<()> {
     use crate::shared::{decode_graph::DecodeGraphBuckets, prefill_packing::PackingMode};
-    ensure!(!args.decode_graphs && args.decode_graph_buckets == DecodeGraphBuckets::Off,
-        "qualification requires --decode-graphs false --decode-graph-buckets off");
-    ensure!(args.mtp == 0 && args.serving_encoder.is_none()
+    ensure!(args.decode_graph_buckets == DecodeGraphBuckets::Off,
+        "qualification requires --decode-graph-buckets off");
+    ensure!(args.mtp == 0 && args.draft.is_none() && args.serving_encoder.is_none()
         && args.planner_media_weights.is_none() && args.planner_media_cache_bytes == 0
         && args.kv_format == cuteafd_core::GqaRowServingLayout::Fp8
         && args.core_view == cuteafd_loader_placement::plan::checkpoint::CoreView::Original
         && args.prefill_packing == PackingMode::Exact,
-        "qualification is graphless original BF16 core/FP8 KV, exact packing, text-only, MTP off");
+        "qualification is original BF16 core/FP8 KV, exact packing, text-only, MTP off");
+    ensure!(!args.decode_graphs || (args.local_experts && args.peers.is_none()),
+        "embedding graph trial requires local experts only");
     ensure!(args.experts_snapshot.is_none() && args.max_context > 0 && args.pool_tokens > 0
         && args.prefill_units.is_some() && args.prefill_waves > 0 && args.onboard.is_some(),
         "qualification requires the same checkpoint and explicit context, pool, unit/waves and onboarding");
@@ -60,7 +66,7 @@ fn parse(ticket: &Ticket) -> Result<GoldenArgs> {
             "qualification requires explicit command-line {id}");
     }
     let args = Invocation::from_arg_matches(&matches)?.golden;
-    require_graphless(&args.engine)?;
+    require_controls(&args.engine)?;
     ensure!(args.nll && args.save_logits.is_some() && args.window.is_some()
         && args.graph_census_trial_cap.is_none() && args.graph_census_jsonl.is_none()
         && args.graph_census_verify_rows.is_empty()
@@ -140,9 +146,10 @@ fn verify_kit(args: &EngineArgs, ticket: &Ticket, plan: &MoeStartupPlan, physica
 }
 
 pub(super) fn verify_admitted(plan: &MoeStartupPlan, solved: &ResolvedPlan, exec: &MoeExecution) -> Result<()> {
-    ensure!(!plan.shape.graphs && !plan.shape.live_core
-        && exec.graph_reserves.len() == plan.devices.len() && exec.graph_reserves.iter().all(|r| r.bytes == 0),
-        "qualification must not charge or use a GPU-only graph reserve");
+    ensure!(!plan.shape.live_core && exec.graph_reserves.len() == plan.devices.len()
+        && exec.graph_reserves.iter().all(|r| if plan.shape.graphs {
+            r.source == "golden graph-census trial cap" && r.bytes == TRIAL_BYTES
+        } else { r.bytes == 0 }), "qualification requires an exact per-rank trial cap or graphs off");
     ensure!(exec.embedding_home == plan.shape.embedding_home && exec.embedding_bytes > 0,
         "qualification solved a different embedding home");
     let pinned: Vec<_> = solved.facts.allocations.iter().filter(|a| a.id == "qwen.host.embedding").collect();
@@ -178,7 +185,7 @@ fn prepare(args: &GoldenArgs, ticket: &Ticket) -> Result<(Model, MoeStartupPlan,
     ensure!(cfg.architecture == Qwen4Architecture::Moe, "qualification requires Qwen4 MoE");
     let mode = mount(&args.engine, &ticket.mount)?;
     let plan = validate_moe_startup_args_for(&args.engine, &cfg, mode,
-        MoeStartupMode::GraphlessEmbeddingQualification)?;
+        MoeStartupMode::EmbeddingQualification)?;
     let model = Model::open(&args.engine.snapshot)?;
     ensure!(model.geometry() == &cfg, "qualification model geometry mismatch");
     let window = &reference.windows[0];
@@ -242,6 +249,7 @@ fn verify_public_mode(args: &EngineArgs, cfg: &Qwen4Config, plan: &MoeStartupPla
 fn host_embedding_qualification_dry_run() -> Result<()> {
     let ticket = ticket()?;
     let args = parse(&ticket)?;
+    ensure!(!args.engine.decode_graphs, "embedding graph trials require physical admission");
     let (model, mut plan, _) = prepare(&args, &ticket)?;
     let (expert, core) = verify_kit(&args.engine, &ticket, &plan, false)?;
     model.resolve_live_core(&mut plan.shape, args.engine.decode_graph_buckets.into(), true, true,
@@ -263,6 +271,80 @@ fn host_embedding_qualification_dry_run() -> Result<()> {
     Ok(())
 }
 
+// The fidelity dump above uses prefill. Independently feed the sealed generated
+// suffix through single-row decode, staging each input token from the sealed window.
+// Restart from the same prompt state for eager, capture and cached replay.
+fn check_replay(engine: &super::engine::Qwen4Engine<'_>, window: &cuteafd_bench::reference::Window,
+    devices: &[i32]) -> Result<()> {
+    use crate::shared::decode_graph::device::{Cycle, snapshots};
+    use sha2::{Digest, Sha256};
+    let start = window.score_from;
+    ensure!(start > 1 && window.positions.iter().map(|p| p.pos).eq(start..window.tokens.len()),
+        "embedding replay needs the sealed contiguous generated suffix");
+    let mut allocator = super::engine::Allocator::new(engine.pages, engine.slots, &engine.cfg);
+    let mut prompt = allocator.admit(window.tokens.len() - 1)?;
+    for chunk in window.tokens[..start - 1].chunks(engine.prefill_rows) {
+        engine.prefill_device(&mut prompt, chunk, None, None, 1)?;
+    }
+    let buffers = engine.graph_check_buffers(1);
+    let before = engine.snapshot_device_buffers(&buffers)?;
+    let run = |graphs: bool| -> Result<Vec<f32>> {
+        let mut placement = prompt.clone();
+        let mut rows = Vec::with_capacity(window.positions.len() * engine.cfg.vocab_size);
+        for pos in start..window.tokens.len() {
+            let mut group = [(&mut placement, &window.tokens[pos - 1..pos])];
+            let logits = if graphs { engine.verify_device(&mut group, false)? }
+                else { engine.verify_device_ungraphed(&mut group, false)? }
+                .context("embedding replay missing logits")?;
+            let row = logits.to_host(engine.library)?;
+            ensure!(row.len() == engine.cfg.vocab_size && row.iter().all(|v| v.is_finite()),
+                "embedding replay invalid logits at position {pos}");
+            if graphs { engine.verify_graphed_greedy(&logits, &row, 1)?; }
+            rows.extend(row);
+        }
+        Ok(rows)
+    };
+    let eager = run(false)?;
+    let eager_state = engine.snapshot_device_buffers(&buffers)?;
+    for replay in [false, true] {
+        let pass = if replay { "replay" } else { "capture" };
+        engine.restore_device_buffers(&buffers, &before)?;
+        let prior = snapshots();
+        let rows = run(true)?;
+        ensure!(rows.iter().zip(&eager).all(|(a, b)| a.to_bits() == b.to_bits()),
+            "embedding {pass} changed generated logits");
+        ensure!(engine.snapshot_device_buffers(&buffers)? == eager_state,
+            "embedding {pass} changed persistent cache/state bytes");
+        let current = snapshots();
+        ensure!(current.len() == devices.len(), "embedding {pass} graph owner count differs");
+        for &device in devices {
+            let old = prior.iter().find(|s| s.device == device).context("missing initial graph owner")?
+                .cycles.get(&Cycle::Decode).copied().unwrap_or_default();
+            let owner = current.iter().find(|s| s.device == device).context("missing graph owner")?;
+            let now = owner.cycles.get(&Cycle::Decode).context("no decode graph activity")?;
+            ensure!(!owner.hard_stopped && owner.reserve == TRIAL_BYTES && owner.charged <= TRIAL_BYTES,
+                "embedding {pass} exceeded graph reserve on GPU {device}");
+            if !replay {
+                ensure!(now.captures > old.captures, "no decode capture on GPU {device}");
+            } else {
+                ensure!(now.hits >= old.hits + window.positions.len() as u64 && now.captures == old.captures
+                    && now.misses == old.misses && now.eager_runs == old.eager_runs,
+                    "incomplete cached decode replay on GPU {device}");
+            }
+        }
+        if replay {
+            let mut hash = Sha256::new();
+            for v in rows { hash.update(v.to_le_bytes()); }
+            println!("qualification graphs {}", serde_json::to_string(&current)?);
+            println!("qualification replay {}", serde_json::json!({
+                "window": window.id, "generated_rows": window.positions.len(),
+                "logits_f32le_sha256": format!("{:x}", hash.finalize()),
+            }));
+        }
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "physical GPU; requires master grant, exclusive hardware lease, exact clean source+role and private ticket"]
 fn host_embedding_qualification_physical() -> Result<()> {
@@ -273,21 +355,36 @@ fn host_embedding_qualification_physical() -> Result<()> {
         && ticket.source_commit.len() == 40 && cuteafd_core::build_identity().dirty() == "0",
         "qualification requires the ticket's exact clean built source");
     let args = parse(&ticket)?;
-    let (_, plan, reference) = prepare(&args, &ticket)?;
+    let (model, plan, reference) = prepare(&args, &ticket)?;
+    verify_public_mode(&args.engine, model.geometry(), &plan)?;
+    let embedding_bytes = model.embedding_bytes(plan.shape.embedding_home)?;
+    drop(model);
     verify_kit(&args.engine, &ticket, &plan, true)?;
     let _ = tracing_subscriber::fmt().with_env_filter(
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())).try_init();
     let opened = super::open(&args.engine)?;
     let result = opened.with_moe_engine_media_for(&args.engine, || Ok(Default::default()), None,
-        MoeStartupMode::GraphlessEmbeddingQualification, |engine| {
-            ensure!(!engine.use_graphs && !engine.bucketed, "qualification engine enabled graphs");
+        MoeStartupMode::EmbeddingQualification, |engine| {
+            ensure!(engine.use_graphs == plan.shape.graphs && !engine.bucketed, "qualification graph route changed");
             engine.drain_state()?;
             println!("qualification physical {}", crate::shared::memory_report::report("qualification-loaded"));
             crate::shared::golden_kv::emit(&engine.golden_kv_records(), opened.cfg.vocab_size)?;
             super::score_fidelity(&args, &opened, engine, &reference.windows, Some(&reference))?;
             engine.prepare_serving_workspaces()?;
-            ensure!(engine.configure_graph_cache()?.iter().all(|&bytes| bytes == 0),
-                "graphless qualification configured a nonzero cache");
+            let expected = if engine.use_graphs { TRIAL_BYTES } else { 0 };
+            ensure!(engine.configure_graph_cache()? == vec![expected; plan.devices.len()],
+                "qualification cache disagrees with per-rank admission");
+            if engine.use_graphs {
+                engine.warm_decode_graphs(args.engine.slots, false)?;
+                check_replay(engine, &reference.windows[0], &plan.devices)?;
+                if plan.shape.embedding_home == EmbeddingHome::HostPinned {
+                    let ranks = plan.devices.iter().map(|&id|
+                        crate::shared::memory::device::Device { library: engine.library, id }).collect::<Vec<_>>();
+                    engine.embedding.verify_pinned_table(&ranks, embedding_bytes, "qwen.host", "embedding")?;
+                } else {
+                    engine.embedding.validate_residency(plan.devices[0], embedding_bytes)?;
+                }
+            }
             engine.drain_state()?;
             println!("qualification physical {}", crate::shared::memory_report::report("qualification-drained"));
             Ok(())
@@ -312,17 +409,18 @@ fn host_embedding_qualification_guard_requires_explicit_controls() -> Result<()>
     use cuteafd_loader_placement::plan::checkpoint::CoreView;
     use cuteafd_loader_plan::{plan::encoder::EncoderKind, plan::encoder::EncoderPlacement};
     let valid = valid_graphless_args()?;
-    require_graphless(&valid)?;
+    require_controls(&valid)?;
     let reject = |label: &str, change: fn(&mut EngineArgs), expected: &str| {
         let mut args = valid.clone();
         change(&mut args);
-        let error = require_graphless(&args).expect_err(label).to_string();
+        let error = require_controls(&args).expect_err(label).to_string();
         assert_eq!(error, expected, "{label}");
     };
-    let graph = "qualification requires --decode-graphs false --decode-graph-buckets off";
-    let mode = "qualification is graphless original BF16 core/FP8 KV, exact packing, text-only, MTP off";
+    let graph = "qualification requires --decode-graph-buckets off";
+    let mode = "qualification is original BF16 core/FP8 KV, exact packing, text-only, MTP off";
     let geometry = "qualification requires the same checkpoint and explicit context, pool, unit/waves and onboarding";
-    reject("graphs on", |a| a.decode_graphs = true, graph);
+    reject("remote graphs", |a| { a.decode_graphs = true; a.local_experts = false; },
+        "embedding graph trial requires local experts only");
     reject("Auto is not graph-off", |a| a.decode_graph_buckets = DecodeGraphBuckets::Auto, graph);
     reject("bucket on", |a| a.decode_graph_buckets = DecodeGraphBuckets::On, graph);
     reject("native MTP", |a| a.mtp = 1, mode);
@@ -351,22 +449,22 @@ fn host_embedding_qualification_public_and_private_modes_are_distinct() -> Resul
     let cfg = Qwen4Config::from_moe_hf(&hf)?;
     let mut args = valid_graphless_args()?;
     let host = validate_moe_startup_args_for(&args, &cfg, MountMode::DirectMount,
-        MoeStartupMode::GraphlessEmbeddingQualification)?;
+        MoeStartupMode::EmbeddingQualification)?;
     assert_eq!(host.shape.embedding_home, EmbeddingHome::HostPinned);
     verify_public_mode(&args, &cfg, &host)?;
     args.token_io.embed_placement = EmbedPlacement::Gpu;
     let gpu = validate_moe_startup_args_for(&args, &cfg, MountMode::DirectMount,
-        MoeStartupMode::GraphlessEmbeddingQualification)?;
+        MoeStartupMode::EmbeddingQualification)?;
     assert_eq!(gpu.shape.embedding_home, EmbeddingHome::Device(0));
     verify_public_mode(&args, &cfg, &gpu)?;
-    // Only the private qualification excludes graphful GPU0. The ordinary
-    // public path must keep its existing graph-on GPU semantics.
     args.decode_graphs = true;
-    let error = validate_moe_startup_args_for(&args, &cfg, MountMode::DirectMount,
-        MoeStartupMode::GraphlessEmbeddingQualification).err().context("private graphful GPU0 accepted")?;
-    assert_eq!(error.to_string(), "qualification requires --decode-graphs false --decode-graph-buckets off");
-    let ordinary = super::validate_moe_startup_args(&args, &cfg, MountMode::DirectMount)?;
-    assert!(ordinary.shape.graphs && ordinary.shape.embedding_home == EmbeddingHome::Device(0));
+    for placement in [EmbedPlacement::Gpu, EmbedPlacement::Host] {
+        args.token_io.embed_placement = placement;
+        let trial = validate_moe_startup_args_for(&args, &cfg, MountMode::PushGroup,
+            MoeStartupMode::EmbeddingQualification)?;
+        assert!(trial.shape.graphs && !trial.shape.live_core);
+        verify_public_mode(&args, &cfg, &trial)?;
+    }
     Ok(())
 }
 

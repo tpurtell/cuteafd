@@ -1262,7 +1262,7 @@ impl<'a> QwenMoe<'a> {
         blas_head: BlasHead,
     ) -> Result<Self> {
         let allow_rotated_i4mr = is_public_rht128_i4mr(shape.rtx, shape.sparks, shape.kv_format);
-        Self::new_inner(model, shape, budgets, expert, core, pending_code, blas_head, allow_rotated_i4mr)
+        Self::new_inner(model, shape, budgets, expert, core, pending_code, blas_head, allow_rotated_i4mr, None)
     }
 
     /// Crate-private BMS candidate constructor admitting rotated `i4mr` for tests while public
@@ -1278,7 +1278,20 @@ impl<'a> QwenMoe<'a> {
         pending_code: Vec<u64>,
         blas_head: BlasHead,
     ) -> Result<Self> {
-        Self::new_inner(model, shape, budgets, expert, core, pending_code, blas_head, true)
+        Self::new_inner(model, shape, budgets, expert, core, pending_code, blas_head, true, None)
+    }
+
+    /// Test-only exact-row trial. Bind the cap before returning the recipe so a
+    /// pinned table can never be admitted against the measured GPU working set.
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_embedding_graph_trial(
+        model: &'a Model, shape: &'a Shape, budgets: Vec<Budget>,
+        expert: &'a ExpertPrograms, core: &'a CorePrograms, pending_code: Vec<u64>,
+        blas_head: BlasHead, cap_bytes: u64,
+    ) -> Result<Self> {
+        ensure!(!shape.live_core, "embedding trial requires exact-row graphs");
+        Self::new_inner(model, shape, budgets, expert, core, pending_code, blas_head, false, Some(cap_bytes))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1291,6 +1304,7 @@ impl<'a> QwenMoe<'a> {
         pending_code: Vec<u64>,
         blas_head: BlasHead,
         allow_rotated_i4mr: bool,
+        embedding_trial: Option<u64>,
     ) -> Result<Self> {
         let s = shape;
         let embedding_bytes = model.embedding_bytes(s.embedding_home)?;
@@ -1298,7 +1312,7 @@ impl<'a> QwenMoe<'a> {
             "Qwen4 MoE host embedding has no qualified live graph owner");
         // Both exact and live captures use measured GPU-embedding reserves.
         // A pinned gather does not yet have its own measured reserve.
-        ensure!(s.embedding_home == EmbeddingHome::Device(0) || !s.graphs,
+        ensure!(s.embedding_home == EmbeddingHome::Device(0) || !s.graphs || embedding_trial.is_some(),
             "Qwen4 MoE host embedding has no qualified decode graph reserve");
         model.selected_core_names(s, core)?;
         // Split core views live on the RTX coordinators. The trellis compact views also plan with
@@ -1398,7 +1412,7 @@ impl<'a> QwenMoe<'a> {
             .push(PoolMemory { available_bytes: capacity, bytes_per_unit: cache.ranks[0].persistent_unit_bytes });
         let pool = prepare_pool(facts)?;
         ensure!(pool.ceiling() / UNIT > 0, "no complete QSA allocation unit fits the physical budgets");
-        Ok(Self { model, shape, embedding_bytes, mapped_placement: model.mapped_placement(), expert, core, budgets, pending_code, blas_head,
+        let recipe = Self { model, shape, embedding_bytes, mapped_placement: model.mapped_placement(), expert, core, budgets, pending_code, blas_head,
             encoders: QwenEncoders::default(),
             graph_census: if model.b15_graph_shape(s) && model.b15_graph_selection(s, expert, core, s.live_core)?
                 == cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketReason::Qualified
@@ -1411,7 +1425,11 @@ impl<'a> QwenMoe<'a> {
             } else { GraphReserveSource::Default },
             context, pool, counts, profiles, prefill_shape: resolved_prefill, allow_rotated_i4mr, drafter: None,
             fp8_rings: cuteafd_loader_plan::plan::layout::spark_ring_geometry(1),
-            exl3: None, compact: None, spark_engram: false })
+            exl3: None, compact: None, spark_engram: false };
+        match embedding_trial {
+            Some(cap) => recipe.with_trial_cap(cap),
+            None => Ok(recipe),
+        }
     }
 
     /// Charge coordinator host backing for Spark Remote Engram (2 MiB THP `RowCache` plus
@@ -1539,15 +1557,19 @@ impl<'a> QwenMoe<'a> {
     /// slots, FP8 GQA KV, and live `admit()`. Rejected by offline `forecast()` (`cuteafd plan`)
     /// and never populates `WorkingSet`. Spark ranks capture no `qwen4_moe.segment` graphs and
     /// receive zero graph allowance.
-    pub fn with_golden_graph_census_trial_cap(mut self, cap_bytes: u64) -> Result<Self> {
+    pub fn with_golden_graph_census_trial_cap(self, cap_bytes: u64) -> Result<Self> {
+        ensure!(self.shape.embedding_home == EmbeddingHome::Device(0),
+            "Qwen4 MoE golden graph-census trial is GPU-embedding only");
+        self.with_trial_cap(cap_bytes)
+    }
+
+    fn with_trial_cap(mut self, cap_bytes: u64) -> Result<Self> {
         use crate::serving_capacity::qwen_graphs::QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX;
         let s = self.shape;
         ensure!(
             cap_bytes > 0 && cap_bytes <= QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX,
             "Qwen4 MoE golden graph-census trial cap must be in 1..={QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX} B (4 GiB), got {cap_bytes} B"
         );
-        ensure!(s.embedding_home == EmbeddingHome::Device(0),
-            "Qwen4 MoE golden graph-census trial is GPU-embedding only");
         ensure!(s.graphs, "Qwen4 MoE golden graph-census trial mode requires decode graphs enabled");
         ensure!(!s.live_core || (s.rtx == 1 && s.sparks == 0),
             "Qwen4 MoE live graph-census trial requires one local RTX coordinator and no Sparks");
@@ -1773,6 +1795,11 @@ impl<'a> QwenMoe<'a> {
 
     fn contract(&self) -> Result<Contract> {
         let s = self.shape;
+        // A later census override must not turn a private pinned trial into a
+        // forecast or let it consume the GPU table's calibrated reserve.
+        ensure!(!s.graphs || s.embedding_home == EmbeddingHome::Device(0)
+            || matches!(self.graph_census, GraphReserveSource::GoldenCensusTrial { .. }),
+            "Qwen4 MoE pinned embedding graphs require the diagnostic trial cap");
         let cfg = &self.model.model.geometry;
         let layers = cfg.layers;
         let max = self.maximum_pages();
@@ -4218,6 +4245,38 @@ pub mod tests {
             let mut bad = admitted.clone();
             bad.facts.driver_page_tables.retain(|m| m.backing != "qwen.host.embedding");
             assert!(host_recipe.execution(&bad).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn host_embedding_exact_graph_trials_charge_each_rank() -> Result<()> {
+        let (_dir, expert, core, model) = fixture()?;
+        let cap = 512 << 20;
+        for rtx in [1, 2] {
+            for home in [EmbeddingHome::Device(0), EmbeddingHome::HostPinned] {
+                let mut s = text(rtx, 0, Some(40), false, 128, 1, GqaRowServingLayout::Fp8);
+                s.graphs = true;
+                s.embedding_home = home;
+                s.pool_pin = Some(32_768);
+                let trial = |bytes| QwenMoe::new_embedding_graph_trial(&model, &s, sampled_budgets(&s),
+                    &expert, &core, code(&s), BlasHead::TensorLt, bytes);
+                assert!(trial(0).is_err());
+                if home == EmbeddingHome::HostPinned {
+                    assert!(trial(cap)?.with_graph_census(|_, _| unreachable!()).admit().is_err());
+                }
+                let recipe = trial(cap)?;
+                assert!(recipe.forecast().is_err());
+                let solved = recipe.admit()?;
+                let exec = recipe.execution(&solved)?;
+                assert_eq!(exec.embedding_home, home);
+                assert_eq!(exec.graph_reserves.len(), rtx);
+                for (rank, reserve) in exec.graph_reserves.iter().enumerate() {
+                    assert_eq!((reserve.source, reserve.bytes), ("golden graph-census trial cap", cap));
+                    assert_eq!(solved.facts.allowances.iter().filter(|a|
+                        a.source == s.graph_owner_source(rank) && a.bytes == cap).count(), 1);
+                }
+            }
         }
         Ok(())
     }

@@ -483,7 +483,7 @@ pub(super) fn validate_moe_startup_args(
 enum MoeStartupMode {
     Public,
     #[cfg(test)]
-    GraphlessEmbeddingQualification,
+    EmbeddingQualification,
 }
 
 fn validate_moe_startup_args_for(
@@ -526,8 +526,8 @@ fn validate_moe_startup_args_for(
     match mode {
         MoeStartupMode::Public => moe_plan::require_qualified_embedding(embedding_home)?,
         #[cfg(test)]
-        MoeStartupMode::GraphlessEmbeddingQualification => {
-            host_embedding_qualification::require_graphless(args)?;
+        MoeStartupMode::EmbeddingQualification => {
+            host_embedding_qualification::require_controls(args)?;
         }
     }
     ensure!(
@@ -2330,7 +2330,15 @@ impl Opened {
             } else {
                 budgets.clone()
             };
-            let recipe = QwenMoe::new(&model, &cand_plan.shape, cand_budgets, &expert_programs, &core_programs, pending_code.clone(), head)?
+            let recipe = match mode {
+                #[cfg(test)]
+                MoeStartupMode::EmbeddingQualification if cand_plan.shape.graphs =>
+                    QwenMoe::new_embedding_graph_trial(&model, &cand_plan.shape, cand_budgets,
+                        &expert_programs, &core_programs, pending_code.clone(), head,
+                        host_embedding_qualification::TRIAL_BYTES)?,
+                _ => QwenMoe::new(&model, &cand_plan.shape, cand_budgets, &expert_programs,
+                    &core_programs, pending_code.clone(), head)?,
+            }
                 .with_spark_engram(spark_engram)
                 .with_encoders(encoders.clone());
             // MC quants: price the shared EXL3 executor's owners from the installed exl3-qwen4moe package
@@ -2449,7 +2457,7 @@ impl Opened {
                 "warm DFlash2 admitted prefix owner differs from launch witness");
         }
         #[cfg(test)]
-        if matches!(mode, MoeStartupMode::GraphlessEmbeddingQualification) {
+        if matches!(mode, MoeStartupMode::EmbeddingQualification) {
             host_embedding_qualification::verify_admitted(&plan, &solved, &exec)?;
         }
         ensure!(
