@@ -285,6 +285,17 @@ fn sliced_2d_shape(shape: &[usize], cut: Cut, name: &str) -> Result<[usize; 2]> 
     })
 }
 
+/// GDP input projections are row-sharded. The output projection consumes the
+/// same rank-local value channels as the gate produces, then reduces in FP32.
+fn gdp_projection_widths(cfg: &NemoChonkConfig, ranks: usize) -> Result<([usize; 3], usize)> {
+    let g = &cfg.gdp;
+    ensure!(
+        matches!(ranks, 1 | 2) && g.n_qk_heads % ranks == 0 && g.n_v_heads % ranks == 0,
+        "NemoChonk GDP heads do not split across {ranks} ranks"
+    );
+    Ok(([g.q_dim(), g.k_dim(), g.v_dim()].map(|width| width / ranks), g.out_dim() / ranks))
+}
+
 pub struct RankWeights<'a> {
     pub rank: usize,
     pub ranks: usize,
@@ -834,22 +845,22 @@ impl<'a> RankWeights<'a> {
     pub fn gdp(&self, cfg: &NemoChonkConfig, sublayer: usize) -> Result<GdpWeights> {
         let a = format!("layers.{sublayer}.attention");
         let d = cfg.dim;
-        let g = &cfg.gdp;
+        let ([q, k, v], out) = gdp_projection_widths(cfg, self.ranks)?;
         let qkv = if let Some(fused) = self.views.get(&format!("{a}.wqkv.weight")) {
             GdpQkv::Fused(fused.buffer)
         } else {
             GdpQkv::Split {
-                wq: self.linear(&format!("{a}.wq"), d, g.q_dim())?,
-                wk: self.linear(&format!("{a}.wk"), d, g.k_dim())?,
-                wv: self.linear(&format!("{a}.wv"), d, g.v_dim())?,
+                wq: self.linear(&format!("{a}.wq"), d, q)?,
+                wk: self.linear(&format!("{a}.wk"), d, k)?,
+                wv: self.linear(&format!("{a}.wv"), d, v)?,
             }
         };
         Ok(GdpWeights {
             qkv,
-            wo_gate: self.linear(&format!("{a}.wo_gate"), d, g.out_dim())?,
+            wo_gate: self.linear(&format!("{a}.wo_gate"), d, out)?,
             w_decay: self.get(&format!("{a}.w_decay.weight"))?,
             w_beta: self.get(&format!("{a}.w_beta.weight"))?,
-            wo: self.linear(&format!("{a}.wo"), g.out_dim(), d)?,
+            wo: self.linear(&format!("{a}.wo"), out, d)?,
             conv_w: self.get(&format!("{a}.conv_w"))?,
             a_log: self.get(&format!("{a}.decay.A_log"))?,
             dt_bias: self.get(&format!("{a}.decay.dt_bias"))?,
@@ -1384,6 +1395,39 @@ mod tests {
         assert_eq!(expected_plain_dtype("layers.0.gate.weight"), DType::Bf16);
         assert!(require_dtype(&by_name, "layers.0.router_biases", DType::F32).is_ok());
         assert!(require_dtype(&by_name, "layers.0.router_biases", DType::Bf16).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn gdp_rank_widths_match_loaded_slices_and_bound_projections() -> Result<()> {
+        use crate::families::nemochonk::{options::tests::{flash_config, nano_config}, programs};
+        use cuteafd_ffi::nemochonk::NemoChonkProjectionOutput::{Bf16, F32};
+
+        for cfg in [nano_config(), flash_config()] {
+            let g = &cfg.gdp;
+            let d = cfg.dim;
+            let layer = cfg.blocks.iter().find(|b| b.is_gdp()).unwrap().mixer_sublayer;
+            for ranks in [1, 2] {
+                let ([q, k, v], out) = gdp_projection_widths(&cfg, ranks)?;
+                let bound = programs::geometry(&cfg, ranks)?.bf16_projection_shapes();
+                assert!(bound.contains(&(d, q + k + v, Bf16)));
+                assert!(bound.contains(&(d, out, Bf16)));
+                assert!(bound.contains(&(out, d, if ranks == 2 { F32 } else { Bf16 })));
+                for (stem, full, local) in [
+                    ("wq", [g.q_dim(), d], [q, d]),
+                    ("wk", [g.k_dim(), d], [k, d]),
+                    ("wv", [g.v_dim(), d], [v, d]),
+                    ("wo_gate", [g.out_dim(), d], [out, d]),
+                    ("wo", [d, g.out_dim()], [d, out]),
+                ] {
+                    let name = format!("layers.{layer}.attention.{stem}.weight");
+                    for rank in 0..ranks {
+                        let cut = cut_for(&cfg, &name, &full, rank, ranks);
+                        assert_eq!(sliced_2d_shape(&full, cut, &name)?, local, "{name}");
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
