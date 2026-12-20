@@ -272,9 +272,9 @@ def verify(output, *, sample=2, fork_decode=None, oracle=True, name=None):
     check(isinstance(q, dict) and set(q) == set(fitq2.QUANTIZATION_CONFIG) and q.get("quant_method") == "fitq"
           and isinstance(q.get("version"), str) and q.get("tile_order") == fitq2.TILE_ORDER
           and q.get("manifest") == fitq2.MANIFEST, "config.json quantization_config is not the four FITQ 2.0 keys")
-    text_config = config.get("text_config")
-    if check(text_config is None or isinstance(text_config, dict), "config.json text_config is not an object"):
-        nested = (text_config or {}).get("quantization_config")
+    text_config = config.get("text_config", {})       # absent is fine; present means an object (null included)
+    if check(isinstance(text_config, dict), "config.json text_config is not an object"):
+        nested = text_config.get("quantization_config")
         check(nested is None or nested == q, "text_config.quantization_config differs")
     root = _document(output / fitq2.MANIFEST)
     check(set(root) == {"format", "meta", "tensors", "tile_order", "version"}, "manifest top-level keys")

@@ -802,7 +802,7 @@ def test_verify_refuses_malformed_json_shapes(tmp_path):
         fitq2_verify.verify(output)
     (output / fitq2.INDEX).write_bytes(files[fitq2.INDEX])
     config = json.loads(files["config.json"])
-    for text_config in (["x"], "text", 3, []):
+    for text_config in (["x"], "text", 3, [], None):
         (output / "config.json").write_text(json.dumps(dict(config, text_config=text_config)))
         with pytest.raises(fitq2_verify.Problems, match="text_config is not an object"):
             fitq2_verify.verify(output)
