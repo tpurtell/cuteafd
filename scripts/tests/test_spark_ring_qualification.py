@@ -208,3 +208,23 @@ def test_repin_refused_before_staging(tmp_path, monkeypatch, family):
     with pytest.raises(ValueError, match="checkpoint pin or view changed"):
         rings.stage(dest, family, "default", "codex-stage", "codex-slot", mode="launch")
     assert not dest.exists()
+
+
+def test_native_ring_dimensions_and_budget(tmp_path):
+    # MiMo small physical smoke, 2026-12-16. Device identities and driver status omitted.
+    logs = rings.read(HERE / "fixtures/spark-ring-mimo-small.json")
+    dest = tmp_path / "smoke/logs"
+    dest.mkdir(parents=True)
+    for host, lines in logs.items():
+        (dest / f"{tmp_path.name}.{host}.log").write_text("\n".join(lines))
+    control, = [c for c in CONTROLS if c["name"] == "mimo_v2" and c["rings"]["depth"] == 2]
+    entry = rings.card("mimo_v2")
+    rings.native_rings(tmp_path, entry, control["links"])
+    worker = dest / f"{tmp_path.name}.ostrich.log"
+    original = worker.read_text()
+    # Both corruptions leave the final peak and registered spans unchanged.
+    for field, message in [("request_capacity=279136", "geometry mismatch"),
+                           ("budget_limit=69926912", "live ring budget")]:
+        worker.write_text(original.replace(field, field + "0"))
+        with pytest.raises(ValueError, match=message):
+            rings.native_rings(tmp_path, entry, control["links"])

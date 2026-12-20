@@ -450,6 +450,47 @@ def installed_profiled(family, root, placement, worker_log):
                 solves={case: worker["deployment"] for case, worker in workers.items()})
 
 
+def native_rings(dest, entry, links):
+    """Check both native peers and every worker reservation, even for equal total spans."""
+    def records(host, event):
+        marker = "protocol_v2_verbs_persistent_" + event + " "
+        path = dest / "smoke/logs" / f"{dest.name}.{host}.log"
+        with path.open() as log:
+            for line in log:
+                if marker in line:
+                    # Ignore native device status strings, which may contain their own key=value pairs.
+                    fields = line.split(marker, 1)[1].split(' client_status=', 1)[0].split(' server_status=', 1)[0]
+                    yield strict_object([field.split("=", 1) for field in fields.split()])
+
+    def dimensions(row):
+        return tuple(integer(int(row[key])) for key in (
+            "ring_depth", "request_capacity", "request_stride", "request_span",
+            "response_capacity", "response_stride", "response_span"))
+
+    expected = sorted((req["depth"], req["slot_capacity_bytes"], req["slot_stride_bytes"],
+                       req["registered_span_bytes"], rsp["slot_capacity_bytes"],
+                       rsp["slot_stride_bytes"], rsp["registered_span_bytes"]) for req, rsp in links)
+    reservations = sorted((d, rc, rs, sc, ss, rs + ss) for d, rc, _, rs, sc, _, ss in expected)
+    total = sum(r[-1] for r in reservations)
+    clients = list(records("coordinator", "client_connect"))
+    require(len(clients) == len(links) * len(entry["sparks"]), "wrong native connection count")
+    for rank, host in enumerate(entry["sparks"]):
+        peer = entry["set"][f"SPARK_{rank}_LANE_A"] + ":" + str(entry["set"]["EXPERT_PORT"])
+        # Connections can arrive out of order. Preserve duplicates when comparing the two sides.
+        selected = [r for r in clients if r["addr"] == peer]
+        servers = list(records(host, "server_connect"))
+        require(sorted(map(dimensions, selected)) == sorted(map(dimensions, servers)) == expected,
+                f"native ring geometry mismatch on {host}")
+        budgets = list(records(host, "server_ring_budget"))
+        require(sorted(tuple(int(row[key]) for key in ("depth", "request_capacity", "request_span",
+                                                       "response_capacity", "response_span", "reserved_bytes"))
+                       for row in budgets) == reservations, f"wrong ring reservation on {host}")
+        require(all(int(r["budget_limit"]) == total and
+                    int(r["reserved_bytes"]) <= int(r["budget_used"]) <= int(r["budget_peak"]) <= total
+                    for r in budgets) and max(int(r["budget_used"]) for r in budgets) == total,
+                f"wrong live ring budget on {host}")
+
+
 def measured(path, family, case, plan, receipt, ledger):
     """Rejoin a single physical smoke to the scheduler job and both ends' peaks."""
     entry = card(family)
@@ -487,6 +528,7 @@ def measured(path, family, case, plan, receipt, ledger):
     roles = check_roles(job["artifacts"], family, slot, plan["source"])
     current = read_log(dest / "smoke/logs" / (dest.name + ".coordinator.log"), family, case)
     require(canonical(current) == canonical(receipt), "changed coordinator log")
+    native_rings(dest, launch, expected_links(family, case, current["admission"]))
     ranks = current["mapped_bytes_by_rank"]
     peaks = {f"{dest.name}.{host}.log": ranks[rank] for rank, host in enumerate(entry["sparks"])}
     peaks[f"{dest.name}.coordinator.log"] = sum(ranks.values())

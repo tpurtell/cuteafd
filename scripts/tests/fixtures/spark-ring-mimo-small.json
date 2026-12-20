@@ -1,0 +1,20 @@
+{
+  "coordinator": [
+    "protocol_v2_verbs_persistent_client_connect addr=10.55.0.1:19861 ring_depth=1 request_capacity=279136 request_stride=282624 request_span=282624 response_capacity=524640 response_stride=528384 response_span=528384",
+    "protocol_v2_verbs_persistent_client_connect addr=10.55.0.2:19861 ring_depth=1 request_capacity=279136 request_stride=282624 request_span=282624 response_capacity=524640 response_stride=528384 response_span=528384",
+    "protocol_v2_verbs_persistent_client_connect addr=10.55.0.1:19861 ring_depth=2 request_capacity=11998816 request_stride=12001280 request_span=24002560 response_capacity=22555488 response_stride=22556672 response_span=45113344",
+    "protocol_v2_verbs_persistent_client_connect addr=10.55.0.2:19861 ring_depth=2 request_capacity=11998816 request_stride=12001280 request_span=24002560 response_capacity=22555488 response_stride=22556672 response_span=45113344"
+  ],
+  "ostrich": [
+    "protocol_v2_verbs_persistent_server_ring_budget execution_lane=0 request_capacity=279136 request_span=282624 response_capacity=524640 response_span=528384 depth=1 reserved_bytes=811008 budget_limit=69926912 budget_used=811008 budget_peak=811008",
+    "protocol_v2_verbs_persistent_server_connect ring_depth=1 request_capacity=279136 request_stride=282624 request_span=282624 response_capacity=524640 response_stride=528384 response_span=528384",
+    "protocol_v2_verbs_persistent_server_ring_budget execution_lane=0 request_capacity=11998816 request_span=24002560 response_capacity=22555488 response_span=45113344 depth=2 reserved_bytes=69115904 budget_limit=69926912 budget_used=69926912 budget_peak=69926912",
+    "protocol_v2_verbs_persistent_server_connect ring_depth=2 request_capacity=11998816 request_stride=12001280 request_span=24002560 response_capacity=22555488 response_stride=22556672 response_span=45113344"
+  ],
+  "dodo": [
+    "protocol_v2_verbs_persistent_server_ring_budget execution_lane=0 request_capacity=279136 request_span=282624 response_capacity=524640 response_span=528384 depth=1 reserved_bytes=811008 budget_limit=69926912 budget_used=811008 budget_peak=811008",
+    "protocol_v2_verbs_persistent_server_connect ring_depth=1 request_capacity=279136 request_stride=282624 request_span=282624 response_capacity=524640 response_stride=528384 response_span=528384",
+    "protocol_v2_verbs_persistent_server_ring_budget execution_lane=0 request_capacity=11998816 request_span=24002560 response_capacity=22555488 response_span=45113344 depth=2 reserved_bytes=69115904 budget_limit=69926912 budget_used=69926912 budget_peak=69926912",
+    "protocol_v2_verbs_persistent_server_connect ring_depth=2 request_capacity=11998816 request_stride=12001280 request_span=24002560 response_capacity=22555488 response_stride=22556672 response_span=45113344"
+  ]
+}
