@@ -90,8 +90,7 @@ const PAGE: usize = PAGE_ROWS as usize;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExecutionError {
-    #[error("Ling MLA_KV_CACHE {0} (BMS) needs the BMS page writers (latent staging, open-write, seal) wired \
-        into the MLA step, which the BMS stage of the engine adds")]
+    #[error("Ling MLA_KV_CACHE {0} (BMS) needs prefill BMS page writers and prefix restore")]
     BmsWriters(MlaKvLayout),
     #[error(transparent)]
     Mtp(#[from] mtp::MtpError),
@@ -102,8 +101,8 @@ pub enum ExecutionError {
 
 /// Refuse, before any owner is built, a launch this execution does not run yet.
 pub fn check_launch(resolved: &Resolved) -> Result<(), ExecutionError> {
-    if resolved.record.is_bms() { return Err(ExecutionError::BmsWriters(resolved.record)); }
     if resolved.mtp > 0 { mtp::check_launch(resolved.ranks(), resolved.record)?; }
+    if resolved.record.is_bms() { return Err(ExecutionError::BmsWriters(resolved.record)); }
     Ok(())
 }
 
@@ -375,6 +374,7 @@ struct Rank<'a> {
     live: Option<Kernels<'a>>,
     prefill: Kernels<'a>,
     commit: Option<ProjectedKdaCommit<'a>>,
+    seal: Option<cuteafd_ffi::ling3::LingMlaBmsSeal<'a>>,
     kda: Rc<KdaBank<'a>>,
     mla: Rc<MlaBank<'a>>,
     decode_ws: Workspace<'a>,
@@ -520,6 +520,10 @@ impl<'a> LingExecution<'a> {
                 _ => None,
             };
             let prefill = bind(&names.prefill, cuteafd_ffi::ling3::MAX_PREFILL_ROWS, false, false)?;
+            let seal = if mla.bms.is_some() {
+                let writers = names.bms.as_ref().context("Ling BMS programs absent")?;
+                Some(cuteafd_ffi::ling3::LingMlaBmsSeal::bind(programs, writers.seal.name())?)
+            } else { None };
             let drafter = kda.commit_operands().is_ok();
             let commit = drafter.then(|| ProjectedKdaCommit::bind(programs, names.kda_commit.name())).transpose()?;
             let step = RankStep { cfg, kda: KdaLayout::new(cfg, count, resolved.kda_state)?, ranks: count as u64,
@@ -538,6 +542,8 @@ impl<'a> LingExecution<'a> {
             let inv_freq = le_bytes(&resolved.rope.inv_freq(cfg)?, f32::to_le_bytes);
             device.run(|| {
                 if let Some(bank) = &mla.bms {
+                    // SAFETY: all list uploads and launches share this rank stream.
+                    unsafe { library.reserve_h2d_ordered(bank.bind(0, None)?.seal_list, stream.raw)? };
                     for wave in std::iter::once(None).chain((0..waves).map(Some)) {
                         // SAFETY: this wave's table lives in the rank bank and is only
                         // uploaded and read on the rank stream, including graph replay.
@@ -551,7 +557,7 @@ impl<'a> LingExecution<'a> {
                 }
                 Ok(())
             })?;
-            ranks.push(Rank { stream, weights, decode, live, prefill, commit, kda, mla, decode_ws, units, kda_scratch });
+            ranks.push(Rank { stream, weights, decode, live, prefill, commit, seal, kda, mla, decode_ws, units, kda_scratch });
         }
         ensure!(ranks.iter().all(|rank| rank.commit.is_some()) || ranks.iter().all(|rank| rank.commit.is_none()),
             "Ling ranks disagree on the drafter's KDA replay owners");
@@ -1148,6 +1154,51 @@ impl<'a> NextnExecution<'a, Placement> for LingExecution<'a> {
 }
 
 impl<'a> Execution<'a> for LingExecution<'a> {
+    fn seal_committed(&mut self, seals: &[crate::shared::bms_seal::BmsSeal]) -> Result<()> {
+        use crate::shared::prefix::view;
+        ensure!(!self.graph_active && self.verified.is_none(), "Ling BMS seal before step completion");
+        let pages = self.core.ranks.iter().map(|r| r.mla.layout().pages()).min().context("Ling rank absent")?;
+        let data = super::bms::commit_list(seals, self.core.resolved.concurrency, pages)?;
+        let column = seals.len() * 4;
+        for rank in &self.core.ranks {
+            if rank.mla.layout().owned_layers().next().is_none() { continue; }
+            let seal = rank.seal.as_ref().context("Ling BMS seal program absent")?;
+            let list = rank.mla.bms.as_ref().context("Ling BMS bank absent")?.bind(0, None)?.seal_list;
+            let source_slots = view(list, 0, column)?;
+            let page_ids = view(list, column, column)?;
+            let stream = rank.stream.raw;
+            rank.stream.device.run(|| {
+                // SAFETY: startup reserved this list on the same stream as every reader.
+                unsafe { self.core.library.copy_h2d_reserved(list, &data, stream)? };
+                for layer in rank.mla.layout().owned_layers() {
+                    let b = rank.mla.bms_binding(layer, None)?;
+                    let batch = cuteafd_ffi::ling3::BmsSealBatch { count: seals.len(), num_pages: pages,
+                        staging_slots_count: b.slots, staging_slot_stride: b.slot_stride, staging: b.staging,
+                        cache: rank.mla.layer(layer)?, source_slots, page_ids };
+                    // SAFETY: commit_list checked slots and page IDs against the admitted
+                    // rank capacities. All buffers stay in the rank bank through drain.
+                    unsafe { seal.launch(batch, stream)? };
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    fn discard_staged(&mut self, slot: usize, start: usize, rows: usize) -> Result<()> {
+        for rank in &self.core.ranks {
+            rank.stream.device.run(|| {
+                for layer in rank.mla.layout().owned_layers() {
+                    let tail = rank.mla.bms_binding(layer, None)?.rejected(slot, start, rows)?;
+                    // SAFETY: only this slot's rejected rows, ordered after verify on its stream.
+                    unsafe { self.core.library.cuda_zero_bytes_async(tail, tail.bytes, rank.stream.raw)? };
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     fn poll_idle(&mut self) -> Result<()> {
         // No next begin_persistent while parked. Leave any unfinished events pending.
         ensure!(!self.graph_active, "Ling scheduler idle inside a graph cycle");
@@ -1164,6 +1215,7 @@ impl<'a> Execution<'a> for LingExecution<'a> {
     }
 
     fn begin_packed(&mut self, unit: &Unit, tables: &Tables, tokens: &[u32]) -> Result<()> {
+        ensure!(!self.core.resolved.record.is_bms(), "Ling BMS does not support packed prefill");
         self.check_unit_slot(unit, tokens)?;
         ensure!(self.mtp.is_none() && self.core.resolved.mtp == 0, "Ling packed prefill cannot capture NextN");
         let scope = Scope::packed(unit, tables, self.packed_members())?;

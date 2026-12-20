@@ -47,12 +47,17 @@ const MESSAGE_STARTS: [&str; 1] = ["<role>"];
 
 pub use crate::shared::speculation::nextn::{Kept, Step, VerifyMode};
 use crate::shared::speculation::nextn::Execution as NextnExecution;
+use crate::shared::bms_seal::{BmsPageSealer, BmsSeal, SealSite};
 
 /// The native executor. Each hook enqueues real work on the rank owners and
 /// returns without a host wait inside a prefill unit; `verify` joins the ranks
 /// before returning a selectable head; `complete` is the shared cache's
 /// observation boundary.
 pub trait Execution<'a>: NextnExecution<'a, Placement> {
+    fn seal_committed(&mut self, _: &[BmsSeal]) -> Result<()> { anyhow::bail!("Ling BMS sealer absent") }
+    fn discard_staged(&mut self, _: usize, _: usize, _: usize) -> Result<()> {
+        anyhow::bail!("Ling BMS rollback absent")
+    }
     fn poll_idle(&mut self) -> Result<()> { Ok(()) }
     /// Embed `tokens` at positions from `p.len + unit.rows.start`. `end` is
     /// the absolute frontier of the whole call, including subsequent waves.
@@ -106,7 +111,8 @@ impl Shape {
     }
 
     fn validate(self) -> Result<()> {
-        ensure!(!self.record.is_bms(), "Ling prefill has no native BMS page writer");
+        ensure!(!self.record.is_bms() || self.mtp == 0, "Ling BMS does not support NextN");
+        ensure!(!self.record.is_bms(), "Ling BMS needs prefill seals and prefix restore");
         ensure!(self.unit_rows > 0 && self.unit_rows <= cuteafd_ffi::ling3::MAX_PREFILL_ROWS
             && self.unit_rows % PAGE_ROWS == 0 && (1..=super::options::MAX_WAVES as usize).contains(&self.waves)
             && self.context > 0 && (1..=64).contains(&self.slots)
@@ -343,6 +349,7 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
     /// Each sequence's NextN chain at its frontier from its anchor (`depth` 0: none).
     fn propose(&self, sequences: &[common::DraftSeq<'_, Placement, LingDraft>],
         select: &mut dyn FnMut(&DeviceLogits, &[u64]) -> Result<Vec<u32>>) -> Result<Vec<Vec<u32>>> {
+        ensure!(!self.shape.record.is_bms(), "Ling BMS does not support NextN");
         let depth = self.execution.borrow().drafter();
         ensure!(depth > 0, "Ling has no admitted drafter");
         let proposals = sequences.iter().map(|s| -> Result<Propose> {
@@ -357,10 +364,17 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
         -> Result<Option<DeviceLogits>> {
         if sequences.is_empty() { return Ok(None); }
         let mut rows = 0usize;
-        for (p, tokens) in sequences.iter() {
+        for (index, (p, tokens)) in sequences.iter().enumerate() {
             validate_append(pool, p, tokens.len())?;
             let end = p.len.checked_add(tokens.len()).context("Ling verify frontier overflow")?;
             ensure!(!tokens.is_empty() && end <= self.shape.context, "Ling verify rows outside the context");
+            if self.shape.record.is_bms() {
+                ensure!(tokens.len() <= PAGE_ROWS - p.len % PAGE_ROWS, "Ling BMS verify crosses an open page");
+                let page = p.pages[p.len / PAGE_ROWS];
+                ensure!(p.slot < self.shape.slots && sequences[..index].iter().all(|(other, _)|
+                    other.slot != p.slot && other.pages[other.len / PAGE_ROWS] != page),
+                    "Ling BMS verify needs distinct staged slots and writable pages");
+            }
             rows = rows.checked_add(tokens.len()).context("Ling verify rows overflow")?;
         }
         ensure!(rows <= self.shape.decode_rows, "Ling verify of {rows} rows exceeds DECODE_ROWS {}",
@@ -384,7 +398,19 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
     }
 }
 
+impl<'r, 'a, E: Execution<'a>> BmsPageSealer for Adapter<'r, 'a, E> {
+    fn seal(&self, site: SealSite, seals: &[BmsSeal]) -> Result<()> {
+        ensure!(self.shape.record.is_bms() && site == SealSite::Commit, "Ling requires a BMS commit seal");
+        self.submit(|e| e.seal_committed(seals))
+    }
+}
+
 impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
+    // Also enables the shared proposal clamp and page-bounded eager scoring.
+    fn bms_sealer(&self) -> Option<&dyn BmsPageSealer> {
+        self.shape.record.is_bms().then_some(self)
+    }
+
     type Placement = Placement;
     type Draft = LingDraft;
     type History = ();
@@ -458,6 +484,7 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
     fn packed_table_entries(&self, _: &Placement) -> [usize; 2] { [self.shape.context.div_ceil(PAGE_ROWS), 0] }
     fn prefill_packed(&self, sequences: &mut [common::PrefillSeq<'_, Placement, LingDraft>], pool: &RefPagePool,
         on_logits: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome) -> Result<Vec<Result<()>>> {
+        ensure!(!self.shape.record.is_bms(), "Ling BMS does not support packed prefill");
         let limits = self.packed_limits().context("Ling packed prefill is not admitted")?;
         let budget = self.packed_table_budget().context("Ling packed tables are not admitted")?;
         ensure!(sequences.len() >= 2 && budget.fits(sequences.iter().map(|s| self.packed_table_entries(s.placement))),
@@ -559,6 +586,14 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
             self.submit(|e| {
                 if e.drafter() > 0 && !catchups.is_empty() { e.mtp_update(Source::Verify, &catchups)?; }
                 e.accept(&kept)?;
+                if self.shape.record.is_bms() {
+                    for v in verified.iter() {
+                        let accepted = v.kept.map_or(0, |(rows, _)| rows);
+                        if accepted < v.rows.len() {
+                            e.discard_staged(v.placement.slot, v.start + accepted, v.rows.len() - accepted)?;
+                        }
+                    }
+                }
                 e.complete()
             })?;
         }
@@ -629,6 +664,8 @@ mod tests {
         Commit(usize),
         Verify(Step, Vec<(usize, usize, usize)>),
         Accept(Vec<Kept>),
+        Discard(usize, usize, usize),
+        Seal(Vec<BmsSeal>),
         Cancel(usize),
         Complete,
         PollIdle,
@@ -729,6 +766,14 @@ mod tests {
     }
 
     impl<'a> Execution<'a> for Recorder<'a> {
+        fn seal_committed(&mut self, seals: &[BmsSeal]) -> Result<()> {
+            self.calls.push(Call::Seal(seals.to_vec()));
+            Ok(())
+        }
+        fn discard_staged(&mut self, slot: usize, start: usize, rows: usize) -> Result<()> {
+            self.calls.push(Call::Discard(slot, start, rows));
+            Ok(())
+        }
         fn poll_idle(&mut self) -> Result<()> { self.calls.push(Call::PollIdle); Ok(()) }
         fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32], _: usize) -> Result<()> {
             self.calls.push(Call::Begin { unit: unit.index, rows: unit.rows.clone(), start: p.len, tokens: tokens.len() });
@@ -782,6 +827,38 @@ mod tests {
     }
 
     #[test]
+    fn bms_verify_stops_at_page_and_rolls_back_before_seal() -> Result<()> {
+        use crate::shared::bms_seal::{commit_seals, seal_commits};
+        with_record(4, 1, false, cuteafd_core::MlaKvLayout::I4m, |adapter| {
+            assert!(adapter.bms_pages());
+            assert!(adapter.packed_limits().is_none());
+            assert!(adapter.propose(&[], &mut |_, _| unreachable!()).unwrap_err().to_string().contains("NextN"));
+            let mut pool = RefPagePool::new(64, 64);
+            let mut p = placement(&mut pool, 2, 2)?;
+            p.len = 61;
+            assert!(adapter.verify_device(&mut [(&mut p, &[1, 2, 3, 4])], true, &pool).is_err());
+            let mut alias = placement(&mut pool, 2, 1)?;
+            assert!(adapter.verify_device(&mut [(&mut p, &[1]), (&mut alias, &[2])], true, &pool).is_err());
+            assert!(calls(adapter).is_empty());
+            for (start, rows, kept) in [(61, &[1, 2, 3][..], None), (61, &[1, 2, 3], Some(2)), (63, &[5], Some(1))] {
+                adapter.verify_device(&mut [(&mut p, rows)], true, &pool)?;
+                adapter.accept(&mut [common::Verified { placement: &mut p, seq: &mut LingDraft::default(),
+                    start, history: (), rows, first_row: 0, kept: kept.map(|n| (n, 9)), finished: false, neural: false }], true)?;
+                let seals = commit_seals(2, &p.pages, PAGE_ROWS, start, p.len)?;
+                seal_commits(adapter.bms_sealer().unwrap(), &seals)?;
+                let events = calls(adapter);
+                match kept {
+                    None => assert_eq!(&events[2..], [Call::Discard(2, 61, 3), Call::Complete]),
+                    Some(2) => assert_eq!(&events[2..], [Call::Discard(2, 63, 1), Call::Complete]),
+                    _ => assert_eq!(&events[2..], [Call::Complete, Call::Seal(seals)]),
+                }
+            }
+            assert_eq!(p.len, 64);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn idle_does_not_start_or_complete_a_step() -> Result<()> {
         with_adapter(4, 1, |adapter| {
             adapter.poll_idle()?;
@@ -797,6 +874,11 @@ mod tests {
 
     fn with_drafter(layers: usize, dense: usize, drafter: bool,
         test: impl for<'r, 'a> FnOnce(&Adapter<'r, 'a, Recorder<'a>>) -> Result<()>) -> Result<()> {
+        with_record(layers, dense, drafter, SHAPE.record, test)
+    }
+
+    fn with_record(layers: usize, dense: usize, drafter: bool, record: cuteafd_core::MlaKvLayout,
+        test: impl for<'r, 'a> FnOnce(&Adapter<'r, 'a, Recorder<'a>>) -> Result<()>) -> Result<()> {
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         let mut cfg = super::super::options::tests::config();
@@ -809,7 +891,7 @@ mod tests {
         let adapter = Adapter { cfg: &cfg, owners: Owners { kda: vec![], mla: vec![], readers: vec![], mtp: None },
             execution: RefCell::new(Recorder { library: &library, dense, calls: vec![], mtp, prefill_plane: vec![],
                 verify_plane: vec![] }), library: &library,
-            shape: SHAPE, profile: RefCell::new([0.; 2]) };
+            shape: Shape { record, ..SHAPE }, profile: RefCell::new([0.; 2]) };
         test(&adapter)
     }
 

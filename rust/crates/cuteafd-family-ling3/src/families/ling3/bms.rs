@@ -1,8 +1,8 @@
-//! Device owners for Ling MLA block-mean subtraction. Writers and seals still require
-//! the native execution and prefix hooks before a BMS launch can be admitted.
-use crate::shared::{memory::{device::{Allocation, Device}, BmsOwner, Tag}, prefix::view};
+//! Device owners and commit lists for Ling MLA block-mean subtraction.
+//! Prefill sealing and prefix restore still gate public launches.
+use crate::shared::{bms_seal::{BmsSeal, FROM_STAGING}, memory::{device::{Allocation, Device}, BmsOwner, Tag}, prefix::view};
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::MlaKvLayout;
+use cuteafd_core::{MlaKvLayout, KV_BMS_SEAL_ROWS};
 use cuteafd_ffi::{ling3::{RankNormPackBatch, RankNormPackBmsBatch}, CuteafdDeviceBuffer as Buffer};
 use cuteafd_loader_placement::placement::bms::BmsCharges;
 
@@ -31,7 +31,35 @@ pub struct Binding {
     pub launch_stride: i64,
 }
 
+/// Native seal takes two parallel i32 arrays. A verify cannot span pages,
+/// so no two entries can name the same slot or write the same physical page.
+pub(super) fn commit_list(seals: &[BmsSeal], slots: usize, pages: usize) -> Result<Vec<u8>> {
+    ensure!(!seals.is_empty() && seals.len() <= slots, "Ling BMS commit count outside staging");
+    let mut bytes = Vec::with_capacity(seals.len() * 8);
+    for (i, seal) in seals.iter().enumerate() {
+        ensure!(seal.start == FROM_STAGING && seal.row == 0, "Ling commit needs a whole staged page");
+        ensure!(seal.slot >= 0 && (seal.slot as usize) < slots && (seal.unit as usize) < pages,
+            "Ling BMS commit outside slots or pages");
+        ensure!(!seals[..i].iter().any(|s| s.slot == seal.slot || s.unit == seal.unit),
+            "Ling BMS commit aliases a slot or destination");
+        bytes.extend(seal.slot.to_le_bytes());
+    }
+    for seal in seals { bytes.extend(i32::try_from(seal.unit)?.to_le_bytes()); }
+    Ok(bytes)
+}
+
 impl Binding {
+    /// Only the rejected suffix of this verify. The next proposal starts
+    /// writing at this same row and a seal reads only a full committed page.
+    pub(super) fn rejected(&self, slot: usize, start: usize, rows: usize) -> Result<Buffer> {
+        let first = start % KV_BMS_SEAL_ROWS;
+        ensure!(slot < self.slots && rows > 0 && rows <= KV_BMS_SEAL_ROWS - first,
+            "Ling rejected rows outside their staged page");
+        let stride = usize::try_from(self.slot_stride)? * 2;
+        let row = stride / KV_BMS_SEAL_ROWS;
+        view(self.staging, slot * stride + first * row, rows * row)
+    }
+
     pub fn writer(&self, base: RankNormPackBatch) -> Result<RankNormPackBmsBatch> {
         ensure!(base.rows > 0 && base.rows <= self.staging_slots.bytes / 4, "Ling BMS writer exceeds its bound step");
         Ok(RankNormPackBmsBatch { base, staging: self.staging, staging_slots: self.staging_slots,
@@ -116,6 +144,22 @@ mod tests {
     use cuteafd_loader_ling3::families::ling3::cache::{KdaState, MlaPages};
     use std::{collections::BTreeMap, rc::Rc};
 
+    #[test]
+    fn commit_uses_only_completed_pages_and_checks_destinations() -> Result<()> {
+        use crate::shared::bms_seal::commit_seals;
+        assert!(commit_seals(2, &[4, 7], 64, 125, 127)?.is_empty());
+        let mut seals = commit_seals(2, &[4, 7], 64, 125, 128)?;
+        seals.extend(commit_seals(0, &[3], 64, 63, 64)?);
+        assert_eq!(commit_list(&seals, 3, 8)?, [2i32, 0, 7, 3].map(i32::to_le_bytes).concat());
+        assert!(commit_list(&seals, 2, 8).is_err());
+        assert!(commit_list(&seals, 3, 7).is_err());
+        for bad in [BmsSeal { slot: 2, ..seals[1] }, BmsSeal { unit: 7, ..seals[1] },
+            BmsSeal { start: 0, ..seals[1] }, BmsSeal { row: 1, ..seals[1] }] {
+            assert!(commit_list(&[seals[0], bad], 3, 8).is_err());
+        }
+        Ok(())
+    }
+
     fn check(bank: Option<&Bank<'_>>, prefix: &str, record: MlaKvLayout, layers: u64, span: u64) -> Result<()> {
         let expected = BmsCharges::owners_for(record, layers, 16, 64, span)?.into_iter()
             .map(|(name, bytes)| (format!("{prefix}.bms.{name}"), bytes)).collect::<BTreeMap<_, _>>();
@@ -152,6 +196,11 @@ mod tests {
                     let last = pages.owned_layers().last().unwrap();
                     let decode = target.bms_binding(first, None)?;
                     assert_eq!((decode.staging_slots.bytes, decode.launch_stride), (64 * 4, 0));
+                    let tail = decode.rejected(15, 126, 2)?;
+                    assert_eq!(tail.bytes, 2 * 512 * 2);
+                    assert_eq!(tail.ptr as usize + tail.bytes, decode.staging.ptr as usize + decode.staging.bytes);
+                    assert!(decode.rejected(15, 126, 3).is_err());
+                    assert!(decode.rejected(16, 0, 1).is_err());
                     let base = target.bms_binding(last, Some(0))?;
                     assert_eq!(base.staging.ptr as usize - decode.staging.ptr as usize,
                         (layers as usize - 1) * 16 * 64 * 512 * 2);
