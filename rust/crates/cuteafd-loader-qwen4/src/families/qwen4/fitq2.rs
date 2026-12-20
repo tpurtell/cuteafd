@@ -268,12 +268,102 @@ impl Qwen4Fitq2CoreProjection {
     }
 }
 
+/// Compute a deterministic SHA-256 digest over a validated FITQ 2.0 [`Manifest`]'s
+/// declared metadata and safetensors shard-header inventory (`record_name`, `kind`,
+/// `shape`, `layer`, `role`, `shard`, and every part's `field`, `tensor_name`, `dtype`,
+/// `shape`, `byte_offset`, `byte_length`).
+///
+/// Metadata-only (zero tensor payload I/O): binds every physical shard header extent
+/// and offset read during staging without hashing multi-GiB shard payloads.
+pub fn manifest_shard_inventory_sha256(
+    manifest: &cuteafd_loader_io::formats::fitq2::Manifest,
+) -> [u8; 32] {
+    use cuteafd_core::DType;
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    let hash_str = |h: &mut Sha256, s: &str| {
+        h.update((s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    };
+    let hash_usize = |h: &mut Sha256, v: usize| {
+        h.update((v as u64).to_le_bytes());
+    };
+    hasher.update(b"cuteafd-qwen4-fitq2-inventory-v1\0");
+    hash_str(&mut hasher, &manifest.weights_sha256);
+    match manifest.a8 {
+        A8Block::Default => hasher.update([0u8]),
+        A8Block::WholeToken => hasher.update([1u8]),
+        A8Block::Block(n) => {
+            hasher.update([2u8]);
+            hasher.update(n.to_le_bytes());
+        }
+    }
+    hash_usize(&mut hasher, manifest.records.len());
+    for (name, rec) in &manifest.records {
+        hash_str(&mut hasher, name);
+        match &rec.kind {
+            Kind::Exact => hasher.update([0u8]),
+            Kind::Signs => hasher.update([1u8]),
+            Kind::Linear { marker, sign_in } => {
+                hasher.update([2u8]);
+                hasher.update(marker.to_le_bytes());
+                hash_str(&mut hasher, sign_in);
+            }
+        }
+        hasher.update(rec.layer.to_le_bytes());
+        hash_str(&mut hasher, &rec.role);
+        hash_str(&mut hasher, &rec.shard);
+        hash_usize(&mut hasher, rec.shape.len());
+        for &dim in &rec.shape {
+            hash_usize(&mut hasher, dim);
+        }
+        hash_usize(&mut hasher, rec.parts.len());
+        for (field, meta) in &rec.parts {
+            hash_str(&mut hasher, field);
+            hash_str(&mut hasher, &meta.name);
+            match &meta.dtype {
+                DType::Bf16 => hasher.update([0u8]),
+                DType::F16 => hasher.update([1u8]),
+                DType::F32 => hasher.update([2u8]),
+                DType::F8E4M3 => hasher.update([3u8]),
+                DType::F8E5M2 => hasher.update([4u8]),
+                DType::F8E8M0 => hasher.update([5u8]),
+                DType::I8 => hasher.update([6u8]),
+                DType::I16 => hasher.update([7u8]),
+                DType::I32 => hasher.update([8u8]),
+                DType::I64 => hasher.update([9u8]),
+                DType::U8 => hasher.update([10u8]),
+                DType::F4 => hasher.update([11u8]),
+                DType::Unknown(s) => {
+                    hasher.update([255u8]);
+                    hash_str(&mut hasher, s);
+                }
+            }
+            hash_usize(&mut hasher, meta.shape.len());
+            for &dim in &meta.shape {
+                hash_usize(&mut hasher, dim);
+            }
+            hasher.update(meta.byte_offset.to_le_bytes());
+            hasher.update(meta.byte_length.to_le_bytes());
+        }
+    }
+    hasher.finalize().into()
+}
+
 /// Complete, header-validated native FITQ 2.0 catalog for Qwen4-35B-A3B.
 #[derive(Debug, Clone)]
 pub struct Qwen4Fitq2Catalog {
     pub geometry: Qwen4Config,
     pub a8_block: A8Block,
+    /// Declared manifest identity string (`fitq_manifest.json` `meta.weights_sha256`).
     pub weights_sha256: String,
+    /// Cryptographic fingerprint of the selected `CheckpointView` metadata files
+    /// (`config.json`, `fitq_manifest.json`, `model.safetensors.index.json`, optional `cuteafd.json`).
+    pub view_fingerprint: String,
+    /// SHA-256 digest of the validated safetensors shard-header inventory
+    /// (`manifest_shard_inventory_sha256`).
+    pub shard_inventory_sha256: [u8; 32],
     pub routed_pair: [usize; 2],
     pub routed_codes_present: BTreeSet<usize>,
     pub core_codes_present: BTreeSet<usize>,
@@ -682,10 +772,13 @@ impl Qwen4Fitq2Catalog {
             total_bits_sum / total_projections as f64
         };
 
+        let shard_inventory_sha256 = manifest_shard_inventory_sha256(manifest);
         Ok(Self {
             geometry: cfg,
             a8_block: manifest.a8,
             weights_sha256: manifest.weights_sha256.clone(),
+            view_fingerprint: view.fingerprint().to_owned(),
+            shard_inventory_sha256,
             routed_pair,
             routed_codes_present,
             core_codes_present,

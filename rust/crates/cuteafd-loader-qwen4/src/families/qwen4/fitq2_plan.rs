@@ -9,10 +9,10 @@
 //! Sparks).
 
 use super::{
-    layer_routed_arena_layout, resolve_bank_prefill_policy, resolve_exact_tensor_layer,
-    resolve_routed_pair, verify_program_bank, ProgramBankVerification, Qwen4Fitq2Catalog,
-    Qwen4Fitq2MemoryTable, Qwen4Fitq2RankPartition, Qwen4Fitq2Topology, ResolvedFitq2Prefill,
-    FITQ2_DECODE_ROWS, FITQ2_RTX_WORLDS, FITQ2_SPARK_WORLDS,
+    layer_routed_arena_layout, manifest_shard_inventory_sha256, resolve_bank_prefill_policy,
+    resolve_exact_tensor_layer, resolve_routed_pair, verify_program_bank, ProgramBankVerification,
+    Qwen4Fitq2Catalog, Qwen4Fitq2MemoryTable, Qwen4Fitq2RankPartition, Qwen4Fitq2Topology,
+    ResolvedFitq2Prefill, FITQ2_DECODE_ROWS, FITQ2_RTX_WORLDS, FITQ2_SPARK_WORLDS,
 };
 use crate::{
     families::qwen4::{
@@ -54,7 +54,7 @@ use cuteafd_loader_placement::{
         inventory::loaded_code_allowance, reserve, ArchContext, AttentionPlacement, Onboard,
     },
     plan::{
-        checkpoint::CheckpointView,
+        checkpoint::{CheckpointView, CoreView},
         fitq_prefill::{Policy, Request},
     },
     serving_capacity::{
@@ -77,7 +77,7 @@ const INSTALLED_MANIFEST: &str = "/opt/cuteafd/share/PROGRAMS.json";
 
 /// Complete `#1061`-backed native FITQ 2.0 staging plan for Qwen4 MoE across `1/2` RTX
 /// coordinator ranks and `0/1/2/4/8` Spark ranks.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Qwen4Fitq2StagingPlan {
     /// Model geometry from which this staging plan was constructed.
     pub geometry: Qwen4Config,
@@ -85,7 +85,7 @@ pub struct Qwen4Fitq2StagingPlan {
     pub topology: Qwen4Fitq2Topology,
     /// Optional 2-RTX contiguous layer split cut (`None` = default midpoint split).
     pub split_cut: Option<usize>,
-    /// Checkpoint identity hash (`catalog.weights_sha256`).
+    /// Declared manifest identity string (`catalog.weights_sha256`).
     pub weights_sha256: String,
     /// Canonical two-tier routed code pair (`catalog.routed_pair`).
     pub routed_pair: [usize; 2],
@@ -949,10 +949,26 @@ impl Qwen4Fitq2StagingPlan {
         Ok(())
     }
 
-    /// Verify strict binding between this staging plan and a verified `(catalog, topology, bank)`
-    /// tuple before any device upload is authorized.
+    /// Verify strict structural binding between this staging plan and a verified
+    /// `(view, catalog, topology, bank)` tuple before any device upload is authorized.
+    ///
+    /// Checks `view` against `catalog`'s declared manifest identity (`fitq_manifest.json`
+    /// `weights_sha256`), `CheckpointView::fingerprint()` (`config.json`, `fitq_manifest.json`,
+    /// `model.safetensors.index.json`, optional `cuteafd.json`), and validated safetensors
+    /// shard-header inventory (`manifest_shard_inventory_sha256`), then re-derives the
+    /// canonical [`Qwen4Fitq2StagingPlan`] directly from `(view, catalog, topology, bank)`
+    /// (including recomputed [`resident_accounting`] per rank and cluster-wide) and requires
+    /// exact structural equality across every rank's `rtx_exact`, `rtx_dense`, `rtx_routed`,
+    /// `rtx_accounting`, `spark_routed`, `spark_accounting`, and cluster `accounting`.
+    ///
+    /// **Scope of snapshot identity verification:** this check verifies manifest identity
+    /// (`weights_sha256`), checkpoint metadata digests, and safetensors shard-header tensor
+    /// layout/inventory without re-hashing multi-GiB shard payloads on rank load; raw shard
+    /// payload integrity against `weights_sha256` is verified out-of-band by checkpoint
+    /// publication/verification (`cuteafd-loader-io/src/formats/fitq2/integrity.rs`).
     pub fn verify_binding(
         &self,
+        view: &CheckpointView,
         catalog: &Qwen4Fitq2Catalog,
         topology: &Qwen4Fitq2Topology,
         bank: &ProgramBankVerification,
@@ -991,7 +1007,7 @@ impl Qwen4Fitq2StagingPlan {
         );
         ensure!(
             self.weights_sha256 == catalog.weights_sha256,
-            "FITQ 2.0 staging plan checkpoint identity ({}) differs from verified catalog ({})",
+            "FITQ 2.0 staging plan manifest identity (weights_sha256={}) differs from verified catalog ({})",
             self.weights_sha256,
             catalog.weights_sha256
         );
@@ -1019,135 +1035,178 @@ impl Qwen4Fitq2StagingPlan {
             self.resolved_prefill,
             bank.resolved_prefill
         );
+
+        // Verify snapshot view metadata and safetensors shard-header inventory against catalog
+        // before re-deriving the canonical staging plan.
         ensure!(
-            self.accounting.exact_bytes == catalog.stored_exact_bytes,
-            "FITQ 2.0 staging plan exact bytes ({}) differ from verified catalog ({})",
-            self.accounting.exact_bytes,
-            catalog.stored_exact_bytes
+            view.mode() == CoreView::Original,
+            "FITQ 2.0 snapshot view mode ({}) must be original (no MC views)",
+            view.mode().name()
+        );
+        let snap_manifest = view
+            .fitq2()
+            .context("FITQ 2.0 snapshot view missing fitq_manifest.json")?;
+        ensure!(
+            snap_manifest.weights_sha256 == catalog.weights_sha256,
+            "FITQ 2.0 snapshot manifest identity (weights_sha256={}) differs from verified catalog ({})",
+            snap_manifest.weights_sha256,
+            catalog.weights_sha256
+        );
+        ensure!(
+            view.fingerprint() == catalog.view_fingerprint,
+            "FITQ 2.0 snapshot metadata fingerprint ({}) differs from verified catalog ({})",
+            view.fingerprint(),
+            catalog.view_fingerprint
+        );
+        let snap_inventory = manifest_shard_inventory_sha256(snap_manifest);
+        ensure!(
+            snap_inventory == catalog.shard_inventory_sha256,
+            "FITQ 2.0 snapshot safetensors shard-header inventory differs from verified catalog"
         );
 
-        let owners = topology.layer_owners(None)?;
-        let mut seen_dense = BTreeSet::new();
-        let mut sum_resident = 0u64;
+        // Re-derive the canonical staging plan directly from `(view, catalog, topology, bank)`
+        // (including per-rank and cluster `resident_accounting`) and verify exact structural
+        // equality across every exact, dense, routed, and accounting descriptor.
+        let canonical = Self::build(
+            view,
+            catalog,
+            topology,
+            None,
+            bank.resolved_prefill,
+            self.tile_order,
+        )?;
+
         for rank in 0..topology.rtx_ranks {
-            let acc = self
-                .rtx_accounting
-                .get(rank)
-                .with_context(|| format!("missing RTX rank {rank} accounting"))?;
-            acc.validate()?;
-            sum_resident = sum_resident
-                .checked_add(acc.total_resident_bytes)
-                .context("FITQ 2.0 RTX resident sum overflow")?;
-
-            let dense = self
-                .rtx_dense
-                .get(rank)
-                .with_context(|| format!("missing RTX rank {rank} dense plan"))?;
-            for proj in dense {
+            let got_exact = &self.rtx_exact[rank];
+            let exp_exact = &canonical.rtx_exact[rank];
+            if got_exact != exp_exact {
                 ensure!(
-                    seen_dense.insert(proj.stem.as_str()),
-                    "duplicate dense projection {} in FITQ 2.0 staging plan",
-                    proj.stem
+                    got_exact.len() == exp_exact.len(),
+                    "RTX rank {rank} exact staging entry count ({}) differs from canonical plan ({})",
+                    got_exact.len(),
+                    exp_exact.len()
                 );
-                let cat_proj = catalog
-                    .core_projections
-                    .get(&proj.stem)
-                    .with_context(|| {
-                        format!(
-                            "staging plan dense projection {} absent from verified catalog",
-                            proj.stem
-                        )
-                    })?;
-                let expected_owner = match stem_layer(&proj.stem) {
-                    Some(layer) => *owners.get(layer).with_context(|| {
-                        format!("dense stem {} layer {layer} out of range", proj.stem)
-                    })?,
-                    None => 0,
-                };
-                ensure!(
-                    expected_owner == rank,
-                    "dense projection {} assigned to RTX rank {rank}, expected rank {expected_owner}",
-                    proj.stem
-                );
-                ensure!(
-                    proj.global_shape == cat_proj.shape && proj.marker == cat_proj.marker,
-                    "dense projection {} shape/marker ({:?}, {}) differs from verified catalog ({:?}, {})",
-                    proj.stem,
-                    proj.global_shape,
-                    proj.marker,
-                    cat_proj.shape,
-                    cat_proj.marker
-                );
-            }
-
-            let part = topology.rtx_partition(&catalog.geometry, rank)?;
-            let routed = self
-                .rtx_routed
-                .get(rank)
-                .with_context(|| format!("missing RTX rank {rank} routed plan"))?;
-            ensure!(
-                routed.len() == topology.onboard_layers,
-                "RTX rank {rank} routed layer count ({}) != verified topology onboard_layers ({})",
-                routed.len(),
-                topology.onboard_layers
-            );
-            for (expected_layer, (layer, staged)) in (0..topology.onboard_layers).zip(routed) {
-                ensure!(
-                    *layer == expected_layer,
-                    "RTX rank {rank} routed layer {layer} != expected layer {expected_layer}"
-                );
-                verify_staged_routed_layer_binding(catalog, &part, *layer, staged)?;
-            }
-        }
-        ensure!(
-            seen_dense.len() == catalog.core_projections.len(),
-            "FITQ 2.0 staging plan dense projection count ({}) != verified catalog ({})",
-            seen_dense.len(),
-            catalog.core_projections.len()
-        );
-
-        let expected_spark_layers = if topology.has_spark_layers() {
-            topology.onboard_layers..topology.total_layers
-        } else {
-            0..0
-        };
-        for rank in 0..topology.spark_ranks {
-            let acc = self
-                .spark_accounting
-                .get(rank)
-                .with_context(|| format!("missing Spark rank {rank} accounting"))?;
-            acc.validate()?;
-            sum_resident = sum_resident
-                .checked_add(acc.total_resident_bytes)
-                .context("FITQ 2.0 Spark resident sum overflow")?;
-
-            let routed = self
-                .spark_routed
-                .get(rank)
-                .with_context(|| format!("missing Spark rank {rank} routed plan"))?;
-            ensure!(
-                routed.len() == expected_spark_layers.len(),
-                "Spark rank {rank} routed layer count ({}) != expected ({})",
-                routed.len(),
-                expected_spark_layers.len()
-            );
-            if topology.has_spark_layers() {
-                let part = topology.spark_partition(&catalog.geometry, rank)?;
-                for (expected_layer, (layer, staged)) in
-                    expected_spark_layers.clone().zip(routed)
-                {
+                for (idx, (got, exp)) in got_exact.iter().zip(exp_exact).enumerate() {
                     ensure!(
-                        *layer == expected_layer,
-                        "Spark rank {rank} routed layer {layer} != expected layer {expected_layer}"
+                        got == exp,
+                        "RTX rank {rank} exact staging entry [{idx}] ({} <- {}:{}) differs from \
+                         canonical entry ({} <- {}:{})",
+                        got.record_name,
+                        got.part.shard,
+                        got.part.tensor_name,
+                        exp.record_name,
+                        exp.part.shard,
+                        exp.part.tensor_name
                     );
-                    verify_staged_routed_layer_binding(catalog, &part, *layer, staged)?;
                 }
             }
+
+            let got_dense = &self.rtx_dense[rank];
+            let exp_dense = &canonical.rtx_dense[rank];
+            if got_dense != exp_dense {
+                ensure!(
+                    got_dense.len() == exp_dense.len(),
+                    "RTX rank {rank} dense staging projection count ({}) differs from canonical plan ({})",
+                    got_dense.len(),
+                    exp_dense.len()
+                );
+                for (idx, (got, exp)) in got_dense.iter().zip(exp_dense).enumerate() {
+                    ensure!(
+                        got == exp,
+                        "RTX rank {rank} dense staging descriptor [{idx}] ({} <- {}:{}) differs \
+                         from canonical descriptor ({} <- {}:{})",
+                        got.stem,
+                        got.weights_part.shard,
+                        got.weights_part.tensor_name,
+                        exp.stem,
+                        exp.weights_part.shard,
+                        exp.weights_part.tensor_name
+                    );
+                }
+            }
+
+            let got_routed = &self.rtx_routed[rank];
+            let exp_routed = &canonical.rtx_routed[rank];
+            ensure!(
+                got_routed.len() == exp_routed.len(),
+                "RTX rank {rank} routed layer count ({}) differs from canonical plan ({})",
+                got_routed.len(),
+                exp_routed.len()
+            );
+            for ((got_layer, got_staged), (exp_layer, exp_staged)) in
+                got_routed.iter().zip(exp_routed)
+            {
+                ensure!(
+                    got_layer == exp_layer,
+                    "RTX rank {rank} routed layer {got_layer} != canonical layer {exp_layer}"
+                );
+                got_staged.verify_accounting()?;
+                ensure!(
+                    got_staged == exp_staged,
+                    "RTX rank {rank} routed layer {got_layer} staging descriptor (prefix {}) \
+                     differs from canonical descriptor (prefix {})",
+                    got_staged.layer_prefix,
+                    exp_staged.layer_prefix
+                );
+            }
+
+            let got_acc = &self.rtx_accounting[rank];
+            let exp_acc = &canonical.rtx_accounting[rank];
+            got_acc.validate()?;
+            ensure!(
+                got_acc == exp_acc,
+                "RTX rank {rank} resident/transient accounting ({got_acc:?}) differs from \
+                 canonical descriptor accounting ({exp_acc:?})"
+            );
         }
+
+        for rank in 0..topology.spark_ranks {
+            let got_routed = &self.spark_routed[rank];
+            let exp_routed = &canonical.spark_routed[rank];
+            ensure!(
+                got_routed.len() == exp_routed.len(),
+                "Spark rank {rank} routed layer count ({}) differs from canonical plan ({})",
+                got_routed.len(),
+                exp_routed.len()
+            );
+            for ((got_layer, got_staged), (exp_layer, exp_staged)) in
+                got_routed.iter().zip(exp_routed)
+            {
+                ensure!(
+                    got_layer == exp_layer,
+                    "Spark rank {rank} routed layer {got_layer} != canonical layer {exp_layer}"
+                );
+                got_staged.verify_accounting()?;
+                ensure!(
+                    got_staged == exp_staged,
+                    "Spark rank {rank} routed layer {got_layer} staging descriptor (prefix {}) \
+                     differs from canonical descriptor (prefix {})",
+                    got_staged.layer_prefix,
+                    exp_staged.layer_prefix
+                );
+            }
+
+            let got_acc = &self.spark_accounting[rank];
+            let exp_acc = &canonical.spark_accounting[rank];
+            got_acc.validate()?;
+            ensure!(
+                got_acc == exp_acc,
+                "Spark rank {rank} resident/transient accounting ({got_acc:?}) differs from \
+                 canonical descriptor accounting ({exp_acc:?})"
+            );
+        }
+
         ensure!(
-            sum_resident == self.accounting.total_resident_bytes,
-            "FITQ 2.0 staging plan per-rank resident sum ({sum_resident}) != cluster total ({})",
-            self.accounting.total_resident_bytes
+            self.accounting == canonical.accounting,
+            "FITQ 2.0 cluster resident/transient accounting ({:?}) differs from canonical \
+             descriptor accounting ({:?})",
+            self.accounting,
+            canonical.accounting
+        );
+        ensure!(
+            self == &canonical,
+            "FITQ 2.0 staging plan differs structurally from canonical plan derived from \
+             verified snapshot/catalog/topology/bank"
         );
         Ok(())
     }
@@ -1289,32 +1348,6 @@ impl Qwen4Fitq2StagingPlan {
         );
         Ok(())
     }
-}
-
-fn verify_staged_routed_layer_binding(
-    catalog: &Qwen4Fitq2Catalog,
-    part: &Qwen4Fitq2RankPartition,
-    layer: usize,
-    staged: &RoutedLayerStaging,
-) -> Result<()> {
-    staged.verify_accounting()?;
-    ensure!(
-        staged.world == part.tp_world
-            && staged.rank == part.tp_rank
-            && staged.experts == part.expert_count
-            && staged.hidden == catalog.geometry.hidden
-            && staged.global_intermediate == catalog.geometry.moe_intermediate
-            && staged.local_intermediate == part.width
-            && staged.intermediate_start == part.intermediate_start,
-        "routed layer {layer} staging geometry/partition differs from verified catalog/topology"
-    );
-    let tier_markers: Vec<usize> = staged.tiers.iter().map(|t| t.marker as usize).collect();
-    ensure!(
-        tier_markers.as_slice() == catalog.routed_pair.as_slice(),
-        "routed layer {layer} tier markers ({tier_markers:?}) differ from verified catalog pair ({:?})",
-        catalog.routed_pair
-    );
-    Ok(())
 }
 
 fn verify_routed_layer_parity(
@@ -2796,6 +2829,328 @@ mod tests {
             ok_pin_report.memory_layout.as_ref().unwrap().pool_tokens,
             32_768
         );
+        Ok(())
+    }
+
+    /// Review #3762 Findings #1, #3, #4, and #5: canonical whole-plan `verify_binding`
+    /// must reject stale transient accounting bounds, exact source-tensor swaps/ownership
+    /// tampering, dense source-part/slice tampering, swapped same-layout routed layer
+    /// descriptors (RTX and Spark), and same-`weights_sha256` metadata/shard-header drift.
+    #[test]
+    fn verify_binding_enforces_canonical_structural_equality_across_all_descriptors_and_accounting(
+    ) -> Result<()> {
+        let snap_dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(
+            snap_dir.path(),
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let bank_dir = tempfile::tempdir()?;
+        let manifest_path = install_fitq2_program_bank(
+            bank_dir.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+        let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+        let catalog = Qwen4Fitq2Catalog::open(&view)?;
+        // 2 RTX + 2 Sparks with 2 onboarded routed layers so BOTH `rtx_routed` (layers 0..2)
+        // and `spark_routed` (layers 2..40) carry multiple identical-layout layers!
+        let topo = Qwen4Fitq2Topology::new(2, 2, 2, 40, 2752, 3, 64, MountMode::DirectMount)?;
+        let bank = verify_program_bank(
+            &catalog,
+            &topo,
+            &manifest_path,
+            Request::Auto,
+            SparkReplyFormat::Bf16,
+            &[188, 188],
+        )?;
+        let valid_plan = Qwen4Fitq2StagingPlan::build(
+            &view,
+            &catalog,
+            &topo,
+            None,
+            bank.resolved_prefill,
+            ExpertTileOrder::InputMajor,
+        )?;
+        valid_plan.verify_binding(&view, &catalog, &topo, &bank)?;
+
+        // Finding #1: stale transient staging bound in `rtx_accounting`, `spark_accounting`,
+        // and cluster `accounting` must fail `verify_binding` even though `validate()` passes.
+        {
+            let mut stale_rtx = valid_plan.clone();
+            stale_rtx.rtx_accounting[0].peak_transient_staging_bytes -= 1;
+            stale_rtx.rtx_accounting[0].validate()?;
+            let err = stale_rtx
+                .verify_binding(&view, &catalog, &topo, &bank)
+                .expect_err("stale RTX peak_transient_staging_bytes must fail verify_binding");
+            assert!(
+                format!("{err:#}").contains("RTX rank 0 resident/transient accounting"),
+                "unexpected stale RTX accounting error: {err:#}"
+            );
+
+            let mut stale_spark = valid_plan.clone();
+            stale_spark.spark_accounting[1].peak_transient_staging_bytes += 4096;
+            stale_spark.spark_accounting[1].validate()?;
+            let err = stale_spark
+                .verify_binding(&view, &catalog, &topo, &bank)
+                .expect_err("stale Spark peak_transient_staging_bytes must fail verify_binding");
+            assert!(
+                format!("{err:#}").contains("Spark rank 1 resident/transient accounting"),
+                "unexpected stale Spark accounting error: {err:#}"
+            );
+
+            let mut stale_cluster = valid_plan.clone();
+            stale_cluster.accounting.peak_transient_staging_bytes -= 1;
+            stale_cluster.accounting.validate()?;
+            let err = stale_cluster
+                .verify_binding(&view, &catalog, &topo, &bank)
+                .expect_err("stale cluster peak_transient_staging_bytes must fail verify_binding");
+            assert!(
+                format!("{err:#}").contains("cluster resident/transient accounting"),
+                "unexpected stale cluster accounting error: {err:#}"
+            );
+        }
+
+        // Finding #3: swapping an exact entry's source `PhysicalPart` to a same-sized tensor
+        // (keeping destination `record_name` and total `exact_bytes` unchanged), or moving
+        // ownership across ranks while keeping cluster total identical, must fail `verify_binding`.
+        {
+            let mut swapped_exact_source = valid_plan.clone();
+            assert!(swapped_exact_source.rtx_exact[1].len() >= 2);
+            assert_eq!(
+                swapped_exact_source.rtx_exact[1][0].part.byte_length,
+                swapped_exact_source.rtx_exact[1][1].part.byte_length
+            );
+            swapped_exact_source.rtx_exact[1][0].part =
+                swapped_exact_source.rtx_exact[1][1].part.clone();
+            let err = swapped_exact_source
+                .verify_binding(&view, &catalog, &topo, &bank)
+                .expect_err("same-sized exact source tensor swap must fail verify_binding");
+            assert!(
+                format!("{err:#}").contains("RTX rank 1 exact staging entry"),
+                "unexpected exact swap error: {err:#}"
+            );
+
+            let mut moved_exact_owner = valid_plan.clone();
+            let moved = moved_exact_owner.rtx_exact[1].pop().unwrap();
+            moved_exact_owner.rtx_exact[0].push(moved);
+            let err = moved_exact_owner
+                .verify_binding(&view, &catalog, &topo, &bank)
+                .expect_err("exact tensor rank ownership swap must fail verify_binding");
+            assert!(
+                format!("{err:#}").contains("RTX rank 0 exact staging entry count"),
+                "unexpected exact ownership error: {err:#}"
+            );
+        }
+
+        // Finding #4 (dense): swapping a dense descriptor's source `weights_part` with a
+        // same-shaped projection's part, or tampering its `output_bands`/`input_range`, must
+        // fail `verify_binding`.
+        {
+            let mut swapped_dense_part = valid_plan.clone();
+            let same_shape_pair = (0..swapped_dense_part.rtx_dense[1].len())
+                .find_map(|i| {
+                    let s = swapped_dense_part.rtx_dense[1][i].global_shape;
+                    let m = swapped_dense_part.rtx_dense[1][i].marker;
+                    ((i + 1)..swapped_dense_part.rtx_dense[1].len())
+                        .find(|&j| {
+                            swapped_dense_part.rtx_dense[1][j].global_shape == s
+                                && swapped_dense_part.rtx_dense[1][j].marker == m
+                        })
+                        .map(|j| (i, j))
+                })
+                .context("expected two same-shaped dense projections on RTX rank 1")?;
+            let (i, j) = same_shape_pair;
+            swapped_dense_part.rtx_dense[1][i].weights_part =
+                swapped_dense_part.rtx_dense[1][j].weights_part.clone();
+            let err = swapped_dense_part
+                .verify_binding(&view, &catalog, &topo, &bank)
+                .expect_err("same-sized dense weights_part swap must fail verify_binding");
+            assert!(
+                format!("{err:#}").contains("RTX rank 1 dense staging descriptor"),
+                "unexpected dense weights_part swap error: {err:#}"
+            );
+
+            let mut tampered_dense_slice = valid_plan.clone();
+            let band = tampered_dense_slice.rtx_dense[1][0].output_bands[0].clone();
+            tampered_dense_slice.rtx_dense[1][0].output_bands[0] =
+                band.start + 128..band.end + 128;
+            let err = tampered_dense_slice
+                .verify_binding(&view, &catalog, &topo, &bank)
+                .expect_err("tampered dense output_bands slice must fail verify_binding");
+            assert!(
+                format!("{err:#}").contains("RTX rank 1 dense staging descriptor"),
+                "unexpected dense slice tamper error: {err:#}"
+            );
+        }
+
+        // Finding #4 (routed): swapping two same-layout routed layer descriptors while keeping
+        // outer layer keys intact (on RTX and Spark), or tampering a single routed projection's
+        // source `weights_part`, must fail `verify_binding`.
+        {
+            let mut swapped_rtx_routed = valid_plan.clone();
+            assert_eq!(swapped_rtx_routed.rtx_routed[0].len(), 2);
+            let l0_desc = swapped_rtx_routed.rtx_routed[0][0].1.clone();
+            let l1_desc = swapped_rtx_routed.rtx_routed[0][1].1.clone();
+            swapped_rtx_routed.rtx_routed[0][0].1 = l1_desc;
+            swapped_rtx_routed.rtx_routed[0][1].1 = l0_desc;
+            let err = swapped_rtx_routed
+                .verify_binding(&view, &catalog, &topo, &bank)
+                .expect_err("swapping two same-layout RTX routed descriptors must fail verify_binding");
+            assert!(
+                format!("{err:#}").contains("RTX rank 0 routed layer 0 staging descriptor"),
+                "unexpected RTX routed layer swap error: {err:#}"
+            );
+
+            let mut tampered_routed_part = valid_plan.clone();
+            let alt_part = tampered_routed_part.rtx_routed[0][1].1.projections[0]
+                .weights_part
+                .clone();
+            tampered_routed_part.rtx_routed[0][0].1.projections[0].weights_part = alt_part;
+            let err = tampered_routed_part
+                .verify_binding(&view, &catalog, &topo, &bank)
+                .expect_err("tampered routed projection weights_part must fail verify_binding");
+            assert!(
+                format!("{err:#}").contains("RTX rank 0 routed layer 0 staging descriptor"),
+                "unexpected routed projection part error: {err:#}"
+            );
+
+            let mut swapped_spark_routed = valid_plan.clone();
+            assert!(swapped_spark_routed.spark_routed[0].len() >= 2);
+            let s0_desc = swapped_spark_routed.spark_routed[0][0].1.clone();
+            let s1_desc = swapped_spark_routed.spark_routed[0][1].1.clone();
+            swapped_spark_routed.spark_routed[0][0].1 = s1_desc;
+            swapped_spark_routed.spark_routed[0][1].1 = s0_desc;
+            let err = swapped_spark_routed
+                .verify_binding(&view, &catalog, &topo, &bank)
+                .expect_err("swapping two same-layout Spark routed descriptors must fail verify_binding");
+            assert!(
+                format!("{err:#}").contains("Spark rank 0 routed layer 2 staging descriptor"),
+                "unexpected Spark routed layer swap error: {err:#}"
+            );
+        }
+
+        // Finding #5: even when `weights_sha256` AND all JSON metadata files (`config.json`,
+        // `fitq_manifest.json`, `model.safetensors.index.json`) are byte-for-byte identical,
+        // swapping two same-sized tensors' `data_offsets` inside a safetensors shard header
+        // must fail `verify_binding` on shard-header inventory verification.
+        {
+            let drifted_dir = tempfile::tempdir()?;
+            for entry in std::fs::read_dir(snap_dir.path())? {
+                let entry = entry?;
+                let dst = drifted_dir.path().join(entry.file_name());
+                let src_meta = entry.metadata()?;
+                if src_meta.is_file() {
+                    if entry.file_name().to_string_lossy().ends_with(".safetensors") {
+                        // Sparse copy: copy header bytes and set exact file length.
+                        use std::io::{Read, Write};
+                        let mut src = std::fs::File::open(entry.path())?;
+                        let mut len_buf = [0u8; 8];
+                        src.read_exact(&mut len_buf)?;
+                        let header_len = u64::from_le_bytes(len_buf) as usize;
+                        let mut hdr = vec![0u8; header_len];
+                        src.read_exact(&mut hdr)?;
+                        let mut out = std::fs::File::create(&dst)?;
+                        out.write_all(&len_buf)?;
+                        out.write_all(&hdr)?;
+                        out.flush()?;
+                        out.set_len(src_meta.len())?;
+                    } else {
+                        std::fs::copy(entry.path(), &dst)?;
+                    }
+                }
+            }
+            // Swap `data_offsets` of layer 0 and layer 1 `input_layernorm.weight` in shard 0.
+            let orig_manifest = view.fitq2().unwrap();
+            let l0_rec = &orig_manifest.records["model.language_model.layers.0.input_layernorm.weight"];
+            let l1_rec = &orig_manifest.records["model.language_model.layers.1.input_layernorm.weight"];
+            assert_eq!(l0_rec.shard, l1_rec.shard);
+            let k0 = &l0_rec.parts["data"].name;
+            let k1 = &l1_rec.parts["data"].name;
+            let shard_path = drifted_dir.path().join(&l0_rec.shard);
+            {
+                use std::io::{Read, Seek, SeekFrom, Write};
+                let mut f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&shard_path)?;
+                let mut len_buf = [0u8; 8];
+                f.read_exact(&mut len_buf)?;
+                let header_len = u64::from_le_bytes(len_buf) as usize;
+                let mut hdr = vec![0u8; header_len];
+                f.read_exact(&mut hdr)?;
+                let hdr_str = String::from_utf8(hdr)?;
+                let find_offsets_span = |key: &str| -> Result<std::ops::Range<usize>> {
+                    let needle = format!("\"{key}\":{{");
+                    let entry_start = hdr_str
+                        .find(&needle)
+                        .with_context(|| format!("missing shard header key {key}"))?;
+                    let off_marker = "\"data_offsets\":[";
+                    let rel = hdr_str[entry_start..]
+                        .find(off_marker)
+                        .with_context(|| format!("missing data_offsets for {key}"))?;
+                    let start = entry_start + rel;
+                    let close = hdr_str[start..]
+                        .find(']')
+                        .with_context(|| format!("unterminated data_offsets for {key}"))?;
+                    Ok(start..start + close + 1)
+                };
+                let r0 = find_offsets_span(k0)?;
+                let r1 = find_offsets_span(k1)?;
+                let (first, second) = if r0.start < r1.start { (r0, r1) } else { (r1, r0) };
+                assert_ne!(&hdr_str[first.clone()], &hdr_str[second.clone()]);
+                let mut swapped = String::with_capacity(hdr_str.len());
+                swapped.push_str(&hdr_str[..first.start]);
+                swapped.push_str(&hdr_str[second.clone()]);
+                swapped.push_str(&hdr_str[first.end..second.start]);
+                swapped.push_str(&hdr_str[first.clone()]);
+                swapped.push_str(&hdr_str[second.end..]);
+                assert_eq!(swapped.len(), header_len);
+                f.seek(SeekFrom::Start(8))?;
+                f.write_all(swapped.as_bytes())?;
+                f.flush()?;
+            }
+            let drifted_view = CheckpointView::select(drifted_dir.path(), CoreView::Original)?;
+            assert_eq!(
+                drifted_view.fitq2().unwrap().weights_sha256,
+                catalog.weights_sha256
+            );
+            assert_eq!(drifted_view.fingerprint(), catalog.view_fingerprint);
+            let err = valid_plan
+                .verify_binding(&drifted_view, &catalog, &topo, &bank)
+                .expect_err("swapped shard-header data_offsets with identical manifest must fail");
+            assert!(
+                format!("{err:#}").contains("safetensors shard-header inventory"),
+                "unexpected shard-header inventory error: {err:#}"
+            );
+
+            // Also verify `view_fingerprint` rejects modified metadata files even with the same
+            // `weights_sha256` string.
+            let mut manifest_bytes =
+                std::fs::read(drifted_dir.path().join("fitq_manifest.json"))?;
+            manifest_bytes.push(b'\n');
+            std::fs::write(
+                drifted_dir.path().join("fitq_manifest.json"),
+                &manifest_bytes,
+            )?;
+            let meta_drifted_view =
+                CheckpointView::select(drifted_dir.path(), CoreView::Original)?;
+            assert_eq!(
+                meta_drifted_view.fitq2().unwrap().weights_sha256,
+                catalog.weights_sha256
+            );
+            assert_ne!(meta_drifted_view.fingerprint(), catalog.view_fingerprint);
+            let err = valid_plan
+                .verify_binding(&meta_drifted_view, &catalog, &topo, &bank)
+                .expect_err("modified fitq_manifest.json with same weights_sha256 must fail");
+            assert!(
+                format!("{err:#}").contains("snapshot metadata fingerprint"),
+                "unexpected metadata fingerprint error: {err:#}"
+            );
+        }
+
         Ok(())
     }
 }

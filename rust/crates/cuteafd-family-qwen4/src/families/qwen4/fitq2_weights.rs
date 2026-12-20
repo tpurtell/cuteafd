@@ -20,12 +20,13 @@ use crate::shared::{
         weight_arena::DeviceWeightArena,
     },
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{memory_layout::ArenaTag, SparkReplyFormat};
 use cuteafd_loader_placement::{
     formats::fitq2::{
-        dense_batch_peak_transient_bytes, dense_staging_arena_layout, DenseProjectionStaging,
-        ExactTensorStaging, ResidentAccounting, RoutedLayerStaging, EXACT_STREAM_CHUNK_BYTES,
+        dense_batch_peak_transient_bytes, dense_staging_arena_layout, resident_accounting,
+        DenseProjectionStaging, ExactTensorStaging, ResidentAccounting, RoutedLayerStaging,
+        EXACT_STREAM_CHUNK_BYTES,
     },
     plan::{
         checkpoint::{CheckpointView, CoreView},
@@ -243,7 +244,7 @@ pub fn stage_rtx_rank_to_host(
     rank: usize,
 ) -> Result<StagedQwen4Fitq2RtxHost> {
     let rp = resolve_rtx_rank_plan(plan, rank)?;
-    rp.accounting.validate()?;
+    preflight_rtx_rank_accounting(rank, &rp)?;
     let layouts = build_rtx_rank_arena_layouts(rank, &rp)?;
 
     // 1. Exact tensors (`stage_exact_tensors`).
@@ -323,7 +324,7 @@ pub fn stage_spark_rank_to_host(
     rank: usize,
 ) -> Result<StagedQwen4Fitq2SparkHost> {
     let sp = resolve_spark_rank_plan(plan, rank)?;
-    sp.accounting.validate()?;
+    preflight_spark_rank_accounting(rank, &sp)?;
     let layouts = build_spark_rank_arena_layouts(rank, &sp)?;
 
     let mut routed_sinks = BTreeMap::new();
@@ -456,9 +457,179 @@ pub struct StagedQwen4Fitq2SparkDevice<'a> {
     pub peak_transient_bytes: usize,
 }
 
+fn preflight_rtx_rank_accounting(rank: usize, rp: &ValidatedRtxRankPlan<'_>) -> Result<()> {
+    rp.accounting.validate()?;
+    let routed_refs: Vec<&RoutedLayerStaging> = rp.routed.iter().map(|(_, l)| l).collect();
+    let expected = resident_accounting(rp.exact, rp.dense, &routed_refs)?;
+    ensure!(
+        *rp.accounting == expected,
+        "RTX rank {rank} resident/transient accounting ({:?}) disagrees with recomputed descriptor \
+         accounting ({expected:?})",
+        rp.accounting
+    );
+    Ok(())
+}
+
+fn preflight_spark_rank_accounting(rank: usize, sp: &ValidatedSparkRankPlan<'_>) -> Result<()> {
+    sp.accounting.validate()?;
+    let routed_refs: Vec<&RoutedLayerStaging> = sp.routed.iter().map(|(_, l)| l).collect();
+    let expected = resident_accounting(&[], &[], &routed_refs)?;
+    ensure!(
+        *sp.accounting == expected,
+        "Spark rank {rank} resident/transient accounting ({:?}) disagrees with recomputed descriptor \
+         accounting ({expected:?})",
+        sp.accounting
+    );
+    Ok(())
+}
+
+fn verify_device_arena_matches_layout(
+    label: &str,
+    device: Device<'_>,
+    arena: &DeviceWeightArena<'_>,
+    expected: &WeightArenaLayout,
+) -> Result<()> {
+    let alloc = arena.allocation();
+    ensure!(
+        alloc.device.id == device.id && std::ptr::eq(alloc.device.library, device.library),
+        "{label}: device arena belongs to device {} (expected device {})",
+        alloc.device.id,
+        device.id
+    );
+    ensure!(
+        arena.layout() == expected,
+        "{label}: supplied DeviceWeightArena layout (id={}, bytes={}, views={}) differs from \
+         planned layout (id={}, bytes={}, views={})",
+        arena.layout().id(),
+        arena.layout().bytes(),
+        arena.layout().views().len(),
+        expected.id(),
+        expected.bytes(),
+        expected.views().len()
+    );
+    ensure!(
+        alloc.raw_buffer().bytes == expected.bytes() && alloc.buffer.bytes == expected.view_bytes(),
+        "{label}: physical allocation extent ({} / {}) differs from planned layout ({} / {})",
+        alloc.raw_buffer().bytes,
+        alloc.buffer.bytes,
+        expected.bytes(),
+        expected.view_bytes()
+    );
+    Ok(())
+}
+
+/// Preflight every supplied RTX device arena (`exact`, `dense`, and the complete planned set
+/// of onboarded `routed` layer arenas) plus recomputed rank accounting BEFORE the first H2D
+/// upload so any rejected input leaves all device arenas completely untouched.
+fn preflight_rtx_device_arenas(
+    device: Device<'_>,
+    arenas: &Qwen4Fitq2RtxDeviceArenas<'_>,
+    rank: usize,
+    rp: &ValidatedRtxRankPlan<'_>,
+) -> Result<()> {
+    ensure!(
+        arenas.rank == rank,
+        "RTX device arenas rank ({}) disagrees with staging rank {rank}",
+        arenas.rank
+    );
+    preflight_rtx_rank_accounting(rank, rp)?;
+    let expected = build_rtx_rank_arena_layouts(rank, rp)?;
+
+    match (&arenas.exact, &expected.exact) {
+        (Some(arena), Some(layout)) => verify_device_arena_matches_layout(
+            &format!("RTX rank {rank} exact arena"),
+            device,
+            arena,
+            layout,
+        )?,
+        (None, None) => {}
+        (None, Some(layout)) => bail!(
+            "RTX rank {rank} missing required exact DeviceWeightArena (planned {} bytes, {} views)",
+            layout.bytes(),
+            layout.views().len()
+        ),
+        (Some(arena), None) => bail!(
+            "RTX rank {rank} supplied unexpected exact DeviceWeightArena (id={}, {} bytes) when \
+             rank plan owns zero exact tensors",
+            arena.layout().id(),
+            arena.layout().bytes()
+        ),
+    }
+
+    verify_device_arena_matches_layout(
+        &format!("RTX rank {rank} dense arena"),
+        device,
+        &arenas.dense,
+        &expected.dense,
+    )?;
+
+    ensure!(
+        arenas.routed.len() == expected.routed.len()
+            && arenas.routed.keys().eq(expected.routed.keys()),
+        "RTX rank {rank} routed DeviceWeightArena layers ({:?}) differ from planned layers ({:?})",
+        arenas.routed.keys().copied().collect::<Vec<_>>(),
+        expected.routed.keys().copied().collect::<Vec<_>>()
+    );
+    for (layer, expected_layout) in &expected.routed {
+        let arena = arenas.routed.get(layer).with_context(|| {
+            format!("missing RTX rank {rank} routed DeviceWeightArena for layer {layer}")
+        })?;
+        verify_device_arena_matches_layout(
+            &format!("RTX rank {rank} routed layer {layer} arena"),
+            device,
+            arena,
+            expected_layout,
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Preflight every supplied Spark routed layer arena plus recomputed rank accounting BEFORE
+/// the first H2D upload so any rejected input leaves all device arenas completely untouched.
+fn preflight_spark_device_arenas(
+    device: Device<'_>,
+    arenas: &Qwen4Fitq2SparkDeviceArenas<'_>,
+    rank: usize,
+    sp: &ValidatedSparkRankPlan<'_>,
+) -> Result<()> {
+    ensure!(
+        arenas.rank == rank,
+        "Spark device arenas rank ({}) disagrees with staging rank {rank}",
+        arenas.rank
+    );
+    preflight_spark_rank_accounting(rank, sp)?;
+    let expected = build_spark_rank_arena_layouts(rank, sp)?;
+
+    ensure!(
+        arenas.routed.len() == expected.routed.len()
+            && arenas.routed.keys().eq(expected.routed.keys()),
+        "Spark rank {rank} routed DeviceWeightArena layers ({:?}) differ from planned layers ({:?})",
+        arenas.routed.keys().copied().collect::<Vec<_>>(),
+        expected.routed.keys().copied().collect::<Vec<_>>()
+    );
+    for (layer, expected_layout) in &expected.routed {
+        let arena = arenas.routed.get(layer).with_context(|| {
+            format!("missing Spark rank {rank} routed DeviceWeightArena for layer {layer}")
+        })?;
+        verify_device_arena_matches_layout(
+            &format!("Spark rank {rank} routed layer {layer} arena"),
+            device,
+            arena,
+            expected_layout,
+        )?;
+    }
+
+    Ok(())
+}
+
 /// Stream one Qwen4 MoE RTX coordinator rank straight into preplanned [`DeviceWeightArena`]s
 /// via `#1061` (`stage_exact_tensors`, `stage_dense_projections_to_device_arena`, and
 /// `stage_routed_layer_to_device_arena`).
+///
+/// Preflights rank accounting and every supplied device arena (`exact`, `dense`, and all
+/// planned onboarded `routed` layers) before issuing the first H2D upload so rejected inputs
+/// leave every arena untouched.
 pub fn stage_rtx_rank_to_device_arenas<'a>(
     device: Device<'a>,
     snapshot: &Path,
@@ -466,13 +637,8 @@ pub fn stage_rtx_rank_to_device_arenas<'a>(
     plan: &Qwen4Fitq2StagingPlan,
     rank: usize,
 ) -> Result<StagedQwen4Fitq2RtxDevice<'a>> {
-    ensure!(
-        arenas.rank == rank,
-        "RTX device arenas rank ({}) disagrees with staging rank {rank}",
-        arenas.rank
-    );
     let rp = resolve_rtx_rank_plan(plan, rank)?;
-    rp.accounting.validate()?;
+    preflight_rtx_device_arenas(device, arenas, rank, &rp)?;
 
     // 1. Exact tensors straight into preplanned exact DeviceWeightArena.
     let (exact_allocations, exact_peak_transient_bytes) = match &arenas.exact {
@@ -487,14 +653,7 @@ pub fn stage_rtx_rank_to_device_arenas<'a>(
             );
             (allocs, peak)
         }
-        None => {
-            ensure!(
-                rp.exact.is_empty(),
-                "RTX rank {rank} missing exact DeviceWeightArena for {} exact tensors",
-                rp.exact.len()
-            );
-            (BTreeMap::new(), 0)
-        }
+        None => (BTreeMap::new(), 0),
     };
 
     // 2. Dense keep-list projections (`fq6` / `plain8`) straight into dense DeviceWeightArena.
@@ -549,6 +708,9 @@ pub fn stage_rtx_rank_to_device_arenas<'a>(
 
 /// Stream one Qwen4 MoE Spark rank's remote routed layers straight into preplanned
 /// [`DeviceWeightArena`]s via `#1061`'s `stage_routed_layer_to_device_arena`.
+///
+/// Preflights rank accounting and every supplied Spark routed layer arena before issuing the
+/// first H2D upload so rejected inputs leave every arena untouched.
 pub fn stage_spark_rank_to_device_arenas<'a>(
     device: Device<'a>,
     snapshot: &Path,
@@ -556,13 +718,8 @@ pub fn stage_spark_rank_to_device_arenas<'a>(
     plan: &Qwen4Fitq2StagingPlan,
     rank: usize,
 ) -> Result<StagedQwen4Fitq2SparkDevice<'a>> {
-    ensure!(
-        arenas.rank == rank,
-        "Spark device arenas rank ({}) disagrees with staging rank {rank}",
-        arenas.rank
-    );
     let sp = resolve_spark_rank_plan(plan, rank)?;
-    sp.accounting.validate()?;
+    preflight_spark_device_arenas(device, arenas, rank, &sp)?;
 
     let mut routed_layers = BTreeMap::new();
     let mut peak_transient_bytes = 0usize;
@@ -595,14 +752,31 @@ pub fn stage_spark_rank_to_device_arenas<'a>(
     })
 }
 
-/// Fail-closed ABI-guarded staging entrypoint: verifies the installed C5/C6 FITQ 2.0
-/// program bank (`fitq_srow_bytes == 4`, all 7 compact-core stage programs, and RTX/Spark
-/// `v41_exl3.json` manifests), verifies strict binding between `plan`, `catalog`, `topology`,
-/// `snapshot`, and the verified program bank, and ONLY then stages FITQ 2.0 weights into device
-/// arenas.
+/// Fail-closed ABI-guarded staging entrypoint:
+/// 1. Verifies the installed C5/C6 FITQ 2.0 program bank (`fitq_srow_bytes == 4`, all 7
+///    compact-core stage programs, dense `fq6`/`plain8` programs, and RTX/Spark
+///    `v41_exl3.json` manifests).
+/// 2. Opens `snapshot` via [`CheckpointView::select`] (`CoreView::Original`), validating
+///    `config.json`, `fitq_manifest.json`, `model.safetensors.index.json`, optional
+///    `cuteafd.json`, and every safetensors shard header.
+/// 3. Runs canonical whole-plan structural binding (`plan.verify_binding`): verifies
+///    `snapshot`'s declared manifest identity (`fitq_manifest.json` `weights_sha256`),
+///    metadata fingerprint (`CheckpointView::fingerprint`), and safetensors shard-header
+///    tensor inventory against the trusted `catalog`, then re-derives the canonical
+///    [`Qwen4Fitq2StagingPlan`] from `(snap_view, catalog, topology, bank)` and checks exact
+///    structural equality across every rank's `rtx_exact`, `rtx_dense`, `rtx_routed`,
+///    `spark_routed`, and recomputed `resident_accounting`.
+/// 4. Preflights every supplied device arena (`exact`, `dense`, and all planned onboarded
+///    `routed` layers) against the verified rank plan BEFORE issuing the first H2D upload so
+///    any rejected call leaves every arena untouched.
 ///
-/// Guarantees FITQ 2.0 staged weights can NEVER be loaded against pre-C5/C6 MC-FITQ kernels
-/// (`fitq_srow_bytes == 2` / omitted) or against a mismatched staging plan / checkpoint.
+/// **Scope of snapshot identity verification:** rank staging verifies declared manifest
+/// identity (`fitq_manifest.json` `weights_sha256`), checkpoint metadata digests, and
+/// safetensors shard-header tensor inventory/layout binding against the trusted
+/// [`Qwen4Fitq2Catalog`] without re-hashing multi-GiB shard payloads on every rank load.
+/// Cryptographic integrity verification of raw shard payload bytes against `weights_sha256`
+/// is performed by checkpoint publication/verification outside rank staging (consistent with
+/// `cuteafd-loader-io/src/formats/fitq2/integrity.rs`).
 #[allow(clippy::too_many_arguments)]
 pub fn stage_rtx_rank_with_verified_bank<'a>(
     device: Device<'a>,
@@ -626,19 +800,10 @@ pub fn stage_rtx_rank_with_verified_bank<'a>(
         rank_sms,
     )
     .context("refusing to stage FITQ 2.0 weights without verified C5/C6 (fitq_srow_bytes=4) program bank")?;
-    plan.verify_binding(catalog, topology, &bank)
-        .context("refusing to stage FITQ 2.0 weights: staging plan does not match verified catalog/topology/program bank")?;
     let snap_view = CheckpointView::select(snapshot, CoreView::Original)
         .with_context(|| format!("refusing to stage FITQ 2.0 weights from invalid snapshot {}", snapshot.display()))?;
-    let snap_manifest = snap_view
-        .fitq2()
-        .context("refusing to stage FITQ 2.0 weights: snapshot missing FITQ 2.0 manifest")?;
-    ensure!(
-        snap_manifest.weights_sha256 == catalog.weights_sha256,
-        "refusing to stage FITQ 2.0 weights: snapshot checkpoint identity ({}) differs from verified catalog ({})",
-        snap_manifest.weights_sha256,
-        catalog.weights_sha256
-    );
+    plan.verify_binding(&snap_view, catalog, topology, &bank)
+        .context("refusing to stage FITQ 2.0 weights: staging plan does not match verified catalog/topology/program bank")?;
     let staged = stage_rtx_rank_to_device_arenas(device, snapshot, arenas, plan, rank)?;
     Ok((bank, staged))
 }
@@ -1327,7 +1492,9 @@ mod tests {
             "unexpected prefill mismatch error: {err:#}"
         );
 
-        // 3. Valid 40-layer plan MUST still refuse a mismatched on-disk snapshot directory.
+        // 3. Valid 40-layer plan MUST still refuse a mismatched on-disk snapshot directory
+        //    (manifest identity `weights_sha256` and checkpoint metadata/shard-header inventory
+        //    binding; raw shard payload integrity is verified outside rank staging).
         let matched_plan = Qwen4Fitq2StagingPlan::build(
             &full_view,
             &full_catalog,
@@ -1356,8 +1523,8 @@ mod tests {
         .err()
         .context("mismatched on-disk snapshot directory must be refused")?;
         assert!(
-            format!("{err:#}").contains("snapshot checkpoint identity"),
-            "unexpected snapshot identity error: {err:#}"
+            format!("{err:#}").contains("snapshot manifest identity"),
+            "unexpected snapshot manifest identity error: {err:#}"
         );
         Ok(())
     }
@@ -1466,6 +1633,615 @@ mod tests {
                 "{label}: stage_spark_rank_to_device_arenas must return Err"
             );
         }
+        Ok(())
+    }
+
+    fn poison_arena_view(
+        device: Device<'_>,
+        arena: &DeviceWeightArena<'_>,
+        view_name: &str,
+        max_bytes: usize,
+        sentinel: u8,
+    ) -> Result<usize> {
+        let view = arena
+            .layout()
+            .view(view_name)
+            .with_context(|| format!("missing arena view {view_name}"))?;
+        let alloc = arena.view(view_name, view.bytes())?;
+        let len = view.bytes().min(max_bytes);
+        let mut dst = alloc.buffer;
+        dst.bytes = len;
+        let pattern = vec![sentinel; len];
+        device.run(|| device.library.copy_h2d(dst, &pattern))?;
+        Ok(len)
+    }
+
+    fn assert_arena_view_sentinel(
+        device: Device<'_>,
+        arena: &DeviceWeightArena<'_>,
+        view_name: &str,
+        len: usize,
+        sentinel: u8,
+        context: &str,
+    ) -> Result<()> {
+        let view = arena
+            .layout()
+            .view(view_name)
+            .with_context(|| format!("missing arena view {view_name}"))?;
+        let alloc = arena.view(view_name, view.bytes())?;
+        let mut src = alloc.buffer;
+        src.bytes = len;
+        let mut got = vec![0u8; len];
+        device.library.copy_d2h_quiescent(&mut got, src)?;
+        ensure!(
+            got.iter().all(|&b| b == sentinel),
+            "{context}: arena view {view_name} was modified despite rejection"
+        );
+        Ok(())
+    }
+
+    /// Review #3762 Findings #1, #2, #3, #4, and #5:
+    /// - Supplied device arenas (`exact`, `dense`, and the complete planned set of `routed`
+    ///   layers) MUST be preflighted before the first H2D upload so missing/wrong-sized/extra
+    ///   arenas return `Err` while leaving poisoned sentinel bytes in `exact`, `dense`, and
+    ///   surviving `routed` arenas completely untouched.
+    /// - Tampered plan accounting (stale transient bound), swapped exact source tensors,
+    ///   tampered dense source parts, swapped same-layout routed layer descriptors, and
+    ///   same-`weights_sha256` shard-header offset drift MUST all fail BEFORE the first upload
+    ///   and leave every arena's sentinel bytes untouched.
+    #[test]
+    fn verified_bank_preflights_all_arenas_and_rejects_tampered_plans_leaving_arenas_untouched(
+    ) -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 3 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device {
+            library: &library,
+            id: 0,
+        };
+
+        let full_snap = tempfile::tempdir_in(fixture.directory())?;
+        write_qwen4_fitq2_snapshot(
+            full_snap.path(),
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let full_view = CheckpointView::select(full_snap.path(), CoreView::Original)?;
+        let full_catalog = Qwen4Fitq2Catalog::open(&full_view)?;
+        // 2x RTX + 2 Sparks with 2 onboarded routed layers (layers 0 and 1 on RTX) so rank 1
+        // owns exact norms (layers 20..40), dense core (layers 20..40), AND 2 routed layers.
+        let topo = Qwen4Fitq2Topology::new(2, 2, 2, 40, 2752, 3, 64, MountMode::DirectMount)?;
+        let bank_dir = tempfile::tempdir()?;
+        let good_manifest = install_fitq2_program_bank(
+            bank_dir.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+        let valid_plan = Qwen4Fitq2StagingPlan::build(
+            &full_view,
+            &full_catalog,
+            &topo,
+            None,
+            ResolvedFitq2Prefill {
+                core: Policy::Int8,
+                rtx_routed: Policy::Int8,
+                spark_routed: Some(Policy::Exact),
+            },
+            ExpertTileOrder::InputMajor,
+        )?;
+
+        const SENTINEL: u8 = 0xA5;
+        let full_arenas = Qwen4Fitq2RtxDeviceArenas::allocate(device, &valid_plan, 1)?;
+        let exact_views: Vec<String> = valid_plan.rtx_exact[1]
+            .iter()
+            .map(|t| t.record_name.clone())
+            .collect();
+        let first_dense = &valid_plan.rtx_dense[1][0].stem;
+        let last_dense = &valid_plan.rtx_dense[1].last().unwrap().stem;
+        let dense_sample_views = [
+            format!("{first_dense}.trellis"),
+            format!("{first_dense}.suh"),
+            format!("{first_dense}.svh"),
+            format!("{last_dense}.trellis"),
+            format!("{last_dense}.suh"),
+            format!("{last_dense}.svh"),
+        ];
+        let routed_sample_views = ["tier0_w13", "descriptor_map", "dummy_scales", "unit_scales"];
+
+        let poison_rtx_arenas = |arenas: &Qwen4Fitq2RtxDeviceArenas<'_>| -> Result<(Vec<(String, usize)>, Vec<(String, usize)>, Vec<(usize, String, usize)>)> {
+            let mut exact_lens = Vec::new();
+            if let Some(exact_arena) = &arenas.exact {
+                for name in &exact_views {
+                    let len = poison_arena_view(device, exact_arena, name, usize::MAX, SENTINEL)?;
+                    exact_lens.push((name.clone(), len));
+                }
+            }
+            let mut dense_lens = Vec::new();
+            for name in &dense_sample_views {
+                let len = poison_arena_view(device, &arenas.dense, name, 4096, SENTINEL)?;
+                dense_lens.push((name.clone(), len));
+            }
+            let mut routed_lens = Vec::new();
+            for (&layer, arena) in &arenas.routed {
+                for &vname in &routed_sample_views {
+                    if arena.layout().view(vname).is_some() {
+                        let len = poison_arena_view(device, arena, vname, 4096, SENTINEL)?;
+                        routed_lens.push((layer, vname.to_owned(), len));
+                    }
+                }
+            }
+            Ok((exact_lens, dense_lens, routed_lens))
+        };
+
+        let assert_rtx_untouched = |arenas: &Qwen4Fitq2RtxDeviceArenas<'_>,
+                                    exact_lens: &[(String, usize)],
+                                    dense_lens: &[(String, usize)],
+                                    routed_lens: &[(usize, String, usize)],
+                                    ctx: &str|
+         -> Result<()> {
+            if let Some(exact_arena) = &arenas.exact {
+                for (name, len) in exact_lens {
+                    assert_arena_view_sentinel(device, exact_arena, name, *len, SENTINEL, ctx)?;
+                }
+            }
+            for (name, len) in dense_lens {
+                assert_arena_view_sentinel(device, &arenas.dense, name, *len, SENTINEL, ctx)?;
+            }
+            for (layer, vname, len) in routed_lens {
+                assert_arena_view_sentinel(
+                    device,
+                    &arenas.routed[layer],
+                    vname,
+                    *len,
+                    SENTINEL,
+                    ctx,
+                )?;
+            }
+            Ok(())
+        };
+
+        let (exact_lens, dense_lens, routed_lens) = poison_rtx_arenas(&full_arenas)?;
+
+        // --- Finding #1: stale transient bound in `rtx_accounting` leaves arenas untouched ---
+        {
+            let mut stale = valid_plan.clone();
+            stale.rtx_accounting[1].peak_transient_staging_bytes -= 1;
+            let err = stage_rtx_rank_with_verified_bank(
+                device,
+                full_snap.path(),
+                &good_manifest,
+                &full_catalog,
+                &topo,
+                Request::Auto,
+                SparkReplyFormat::Bf16,
+                &[188, 188],
+                &full_arenas,
+                &stale,
+                1,
+            )
+            .err()
+            .context("stale rtx_accounting transient bound must be refused")?;
+            assert!(format!("{err:#}").contains("RTX rank 1 resident/transient accounting"), "{err:#}");
+            assert_rtx_untouched(&full_arenas, &exact_lens, &dense_lens, &routed_lens, "stale accounting")?;
+        }
+
+        // --- Finding #3: swapped same-sized exact source tensor leaves arenas untouched ---
+        {
+            let mut swapped_exact = valid_plan.clone();
+            swapped_exact.rtx_exact[1][0].part = swapped_exact.rtx_exact[1][1].part.clone();
+            let err = stage_rtx_rank_with_verified_bank(
+                device,
+                full_snap.path(),
+                &good_manifest,
+                &full_catalog,
+                &topo,
+                Request::Auto,
+                SparkReplyFormat::Bf16,
+                &[188, 188],
+                &full_arenas,
+                &swapped_exact,
+                1,
+            )
+            .err()
+            .context("swapped exact source tensor must be refused")?;
+            assert!(format!("{err:#}").contains("RTX rank 1 exact staging entry"), "{err:#}");
+            assert_rtx_untouched(&full_arenas, &exact_lens, &dense_lens, &routed_lens, "swapped exact")?;
+        }
+
+        // --- Finding #4: swapped same-layout routed layers & tampered dense source part ---
+        {
+            let mut swapped_routed = valid_plan.clone();
+            let l0 = swapped_routed.rtx_routed[1][0].1.clone();
+            let l1 = swapped_routed.rtx_routed[1][1].1.clone();
+            swapped_routed.rtx_routed[1][0].1 = l1;
+            swapped_routed.rtx_routed[1][1].1 = l0;
+            let err = stage_rtx_rank_with_verified_bank(
+                device,
+                full_snap.path(),
+                &good_manifest,
+                &full_catalog,
+                &topo,
+                Request::Auto,
+                SparkReplyFormat::Bf16,
+                &[188, 188],
+                &full_arenas,
+                &swapped_routed,
+                1,
+            )
+            .err()
+            .context("swapped same-layout routed layer descriptors must be refused")?;
+            assert!(format!("{err:#}").contains("RTX rank 1 routed layer 0 staging descriptor"), "{err:#}");
+            assert_rtx_untouched(&full_arenas, &exact_lens, &dense_lens, &routed_lens, "swapped routed")?;
+
+            let mut tampered_dense = valid_plan.clone();
+            let (i, j) = (0..tampered_dense.rtx_dense[1].len())
+                .find_map(|i| {
+                    let s = tampered_dense.rtx_dense[1][i].global_shape;
+                    let m = tampered_dense.rtx_dense[1][i].marker;
+                    ((i + 1)..tampered_dense.rtx_dense[1].len())
+                        .find(|&j| {
+                            tampered_dense.rtx_dense[1][j].global_shape == s
+                                && tampered_dense.rtx_dense[1][j].marker == m
+                        })
+                        .map(|j| (i, j))
+                })
+                .context("expected two same-shaped dense projections")?;
+            tampered_dense.rtx_dense[1][i].weights_part =
+                tampered_dense.rtx_dense[1][j].weights_part.clone();
+            let err = stage_rtx_rank_with_verified_bank(
+                device,
+                full_snap.path(),
+                &good_manifest,
+                &full_catalog,
+                &topo,
+                Request::Auto,
+                SparkReplyFormat::Bf16,
+                &[188, 188],
+                &full_arenas,
+                &tampered_dense,
+                1,
+            )
+            .err()
+            .context("tampered dense source part must be refused")?;
+            assert!(format!("{err:#}").contains("RTX rank 1 dense staging descriptor"), "{err:#}");
+            assert_rtx_untouched(&full_arenas, &exact_lens, &dense_lens, &routed_lens, "tampered dense")?;
+        }
+
+        // --- Finding #5: same `weights_sha256` & byte-identical JSON metadata with swapped
+        //     safetensors shard-header `data_offsets` leaves arenas untouched ---
+        {
+            let drifted_snap = tempfile::tempdir_in(fixture.directory())?;
+            for entry in std::fs::read_dir(full_snap.path())? {
+                let entry = entry?;
+                let dst = drifted_snap.path().join(entry.file_name());
+                let src_meta = entry.metadata()?;
+                if src_meta.is_file() {
+                    if entry.file_name().to_string_lossy().ends_with(".safetensors") {
+                        use std::io::{Read, Write};
+                        let mut src = std::fs::File::open(entry.path())?;
+                        let mut len_buf = [0u8; 8];
+                        src.read_exact(&mut len_buf)?;
+                        let header_len = u64::from_le_bytes(len_buf) as usize;
+                        let mut hdr = vec![0u8; header_len];
+                        src.read_exact(&mut hdr)?;
+                        let mut out = std::fs::File::create(&dst)?;
+                        out.write_all(&len_buf)?;
+                        out.write_all(&hdr)?;
+                        out.flush()?;
+                        out.set_len(src_meta.len())?;
+                    } else {
+                        std::fs::copy(entry.path(), &dst)?;
+                    }
+                }
+            }
+            let orig_manifest = full_view.fitq2().unwrap();
+            let l0 = &orig_manifest.records["model.language_model.layers.0.input_layernorm.weight"];
+            let l1 = &orig_manifest.records["model.language_model.layers.1.input_layernorm.weight"];
+            let k0 = &l0.parts["data"].name;
+            let k1 = &l1.parts["data"].name;
+            let shard_path = drifted_snap.path().join(&l0.shard);
+            {
+                use std::io::{Read, Seek, SeekFrom, Write};
+                let mut f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&shard_path)?;
+                let mut len_buf = [0u8; 8];
+                f.read_exact(&mut len_buf)?;
+                let header_len = u64::from_le_bytes(len_buf) as usize;
+                let mut hdr = vec![0u8; header_len];
+                f.read_exact(&mut hdr)?;
+                let hdr_str = String::from_utf8(hdr)?;
+                let find_offsets_span = |key: &str| -> Result<std::ops::Range<usize>> {
+                    let needle = format!("\"{key}\":{{");
+                    let entry_start = hdr_str
+                        .find(&needle)
+                        .with_context(|| format!("missing shard header key {key}"))?;
+                    let off_marker = "\"data_offsets\":[";
+                    let rel = hdr_str[entry_start..]
+                        .find(off_marker)
+                        .with_context(|| format!("missing data_offsets for {key}"))?;
+                    let start = entry_start + rel;
+                    let close = hdr_str[start..]
+                        .find(']')
+                        .with_context(|| format!("unterminated data_offsets for {key}"))?;
+                    Ok(start..start + close + 1)
+                };
+                let r0 = find_offsets_span(k0)?;
+                let r1 = find_offsets_span(k1)?;
+                let (first, second) = if r0.start < r1.start { (r0, r1) } else { (r1, r0) };
+                assert_ne!(&hdr_str[first.clone()], &hdr_str[second.clone()]);
+                let mut swapped = String::with_capacity(hdr_str.len());
+                swapped.push_str(&hdr_str[..first.start]);
+                swapped.push_str(&hdr_str[second.clone()]);
+                swapped.push_str(&hdr_str[first.end..second.start]);
+                swapped.push_str(&hdr_str[first.clone()]);
+                swapped.push_str(&hdr_str[second.end..]);
+                assert_eq!(swapped.len(), header_len);
+                f.seek(SeekFrom::Start(8))?;
+                f.write_all(swapped.as_bytes())?;
+                f.flush()?;
+            }
+            let err = stage_rtx_rank_with_verified_bank(
+                device,
+                drifted_snap.path(),
+                &good_manifest,
+                &full_catalog,
+                &topo,
+                Request::Auto,
+                SparkReplyFormat::Bf16,
+                &[188, 188],
+                &full_arenas,
+                &valid_plan,
+                1,
+            )
+            .err()
+            .context("same weights_sha256 with drifted shard-header offsets must be refused")?;
+            assert!(
+                format!("{err:#}").contains("safetensors shard-header inventory"),
+                "unexpected shard-header inventory error: {err:#}"
+            );
+            assert_rtx_untouched(&full_arenas, &exact_lens, &dense_lens, &routed_lens, "drifted shard header")?;
+        }
+
+        // --- Finding #2: missing / wrong-sized / extra routed arenas MUST fail preflight
+        //     BEFORE the first upload, leaving `exact`, `dense`, and `routed[0]` untouched ---
+        let mut incomplete_arenas = full_arenas;
+        let saved_layer1 = incomplete_arenas
+            .routed
+            .remove(&1)
+            .context("expected planned routed layer 1")?;
+        let (exact_lens_inc, dense_lens_inc, routed_lens_inc) =
+            poison_rtx_arenas(&incomplete_arenas)?;
+
+        // 2a. Same-rank arena set missing planned routed layer 1.
+        let err = stage_rtx_rank_with_verified_bank(
+            device,
+            full_snap.path(),
+            &good_manifest,
+            &full_catalog,
+            &topo,
+            Request::Auto,
+            SparkReplyFormat::Bf16,
+            &[188, 188],
+            &incomplete_arenas,
+            &valid_plan,
+            1,
+        )
+        .err()
+        .context("same-rank arena set missing planned routed layer 1 must be refused")?;
+        assert!(
+            format!("{err:#}").contains("routed DeviceWeightArena layers"),
+            "unexpected missing routed layer error: {err:#}"
+        );
+        assert_rtx_untouched(
+            &incomplete_arenas,
+            &exact_lens_inc,
+            &dense_lens_inc,
+            &routed_lens_inc,
+            "missing routed layer 1",
+        )?;
+
+        // 2b. Wrong-sized routed layer 1 arena.
+        let wrong_layout = WeightArenaLayout::new(
+            "qwen4moe:fitq2.routed.rtx1.layer1",
+            vec![("dummy_scales".into(), 256)],
+        )?;
+        let wrong_routed_arena = DeviceWeightArena::new(
+            device,
+            wrong_layout,
+            ArenaTag::experts("qwen4/fitq2/routed"),
+        )?;
+        incomplete_arenas.routed.insert(1, wrong_routed_arena);
+        let err = stage_rtx_rank_with_verified_bank(
+            device,
+            full_snap.path(),
+            &good_manifest,
+            &full_catalog,
+            &topo,
+            Request::Auto,
+            SparkReplyFormat::Bf16,
+            &[188, 188],
+            &incomplete_arenas,
+            &valid_plan,
+            1,
+        )
+        .err()
+        .context("wrong-sized routed layer 1 arena must be refused before upload")?;
+        assert!(
+            format!("{err:#}").contains("routed layer 1 arena")
+                && format!("{err:#}").contains("differs from planned layout"),
+            "unexpected wrong-sized routed arena error: {err:#}"
+        );
+        assert_rtx_untouched(
+            &incomplete_arenas,
+            &exact_lens_inc,
+            &dense_lens_inc,
+            &routed_lens_inc,
+            "wrong-sized routed layer 1",
+        )?;
+
+        // 2c. Unexpected extra routed layer 2 arena alongside valid layers 0 and 1.
+        let extra_arena = incomplete_arenas.routed.remove(&1).unwrap();
+        incomplete_arenas.routed.insert(1, saved_layer1);
+        incomplete_arenas.routed.insert(2, extra_arena);
+        let err = stage_rtx_rank_with_verified_bank(
+            device,
+            full_snap.path(),
+            &good_manifest,
+            &full_catalog,
+            &topo,
+            Request::Auto,
+            SparkReplyFormat::Bf16,
+            &[188, 188],
+            &incomplete_arenas,
+            &valid_plan,
+            1,
+        )
+        .err()
+        .context("extra unexpected routed layer 2 arena must be refused before upload")?;
+        assert!(
+            format!("{err:#}").contains("routed DeviceWeightArena layers"),
+            "unexpected extra routed layer error: {err:#}"
+        );
+        assert_rtx_untouched(
+            &incomplete_arenas,
+            &exact_lens_inc,
+            &dense_lens_inc,
+            &routed_lens_inc,
+            "extra routed layer 2",
+        )?;
+
+        // 2d. Missing exact arena when rank owns exact tensors must leave dense & routed untouched.
+        let _ = incomplete_arenas.routed.remove(&2);
+        let saved_exact = incomplete_arenas.exact.take();
+        let err = stage_rtx_rank_with_verified_bank(
+            device,
+            full_snap.path(),
+            &good_manifest,
+            &full_catalog,
+            &topo,
+            Request::Auto,
+            SparkReplyFormat::Bf16,
+            &[188, 188],
+            &incomplete_arenas,
+            &valid_plan,
+            1,
+        )
+        .err()
+        .context("missing exact arena must be refused before dense/routed uploads")?;
+        assert!(
+            format!("{err:#}").contains("missing required exact DeviceWeightArena"),
+            "unexpected missing exact arena error: {err:#}"
+        );
+        assert_rtx_untouched(
+            &incomplete_arenas,
+            &[],
+            &dense_lens_inc,
+            &routed_lens_inc,
+            "missing exact arena",
+        )?;
+        incomplete_arenas.exact = saved_exact;
+        Ok(())
+    }
+
+    /// Review #3762 Finding #2 (Spark path): preflighting all Spark routed layer arenas before
+    /// the first upload ensures a missing/wrong-sized layer 1 arena or stale Spark accounting
+    /// leaves layer 0's arena completely untouched (100% sentinel-byte verification).
+    #[test]
+    fn spark_device_staging_preflights_all_layers_before_first_upload() -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device {
+            library: &library,
+            id: 0,
+        };
+
+        let dir = tempfile::tempdir_in(fixture.directory())?;
+        let (cfg, _) = write_compact_qwen4_fitq2_patterned_snapshot(
+            dir.path(),
+            2,
+            4,
+            1,
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let catalog = Qwen4Fitq2Catalog::open_with_config(&view, cfg)?;
+        let topo = Qwen4Fitq2Topology::new(1, 2, 0, 2, 2048, 1, 64, MountMode::DirectMount)?;
+        let prefill = ResolvedFitq2Prefill {
+            core: Policy::Exact,
+            rtx_routed: Policy::Exact,
+            spark_routed: Some(Policy::Exact),
+        };
+        let plan = Qwen4Fitq2StagingPlan::build(
+            &view,
+            &catalog,
+            &topo,
+            None,
+            prefill,
+            ExpertTileOrder::InputMajor,
+        )?;
+        let mut spark_arenas = Qwen4Fitq2SparkDeviceArenas::allocate(device, &plan, 0)?;
+
+        const SENTINEL: u8 = 0x5A;
+        let layer0_views: Vec<(String, usize)> = spark_arenas.routed[&0]
+            .layout()
+            .views()
+            .keys()
+            .map(|name| {
+                let len =
+                    poison_arena_view(device, &spark_arenas.routed[&0], name, usize::MAX, SENTINEL)?;
+                Ok((name.clone(), len))
+            })
+            .collect::<Result<_>>()?;
+
+        let assert_layer0_untouched = |arenas: &Qwen4Fitq2SparkDeviceArenas<'_>, ctx: &str| -> Result<()> {
+            for (name, len) in &layer0_views {
+                assert_arena_view_sentinel(device, &arenas.routed[&0], name, *len, SENTINEL, ctx)?;
+            }
+            Ok(())
+        };
+
+        // 1. Stale Spark transient accounting bound fails before touching layer 0.
+        let mut stale_spark = plan.clone();
+        stale_spark.spark_accounting[0].peak_transient_staging_bytes -= 1;
+        let err = stage_spark_rank_to_device_arenas(device, dir.path(), &spark_arenas, &stale_spark, 0)
+            .err()
+            .context("stale Spark transient accounting must fail preflight")?;
+        assert!(format!("{err:#}").contains("Spark rank 0 resident/transient accounting"), "{err:#}");
+        assert_layer0_untouched(&spark_arenas, "stale spark accounting")?;
+
+        // 2. Missing planned routed layer 1 fails before touching layer 0.
+        let _saved_l1 = spark_arenas.routed.remove(&1).unwrap();
+        let err = stage_spark_rank_to_device_arenas(device, dir.path(), &spark_arenas, &plan, 0)
+            .err()
+            .context("Spark arena set missing layer 1 must fail preflight")?;
+        assert!(format!("{err:#}").contains("Spark rank 0 routed DeviceWeightArena layers"), "{err:#}");
+        assert_layer0_untouched(&spark_arenas, "missing spark layer 1")?;
+
+        // 3. Wrong-sized layer 1 arena fails before touching layer 0.
+        let wrong_layout = WeightArenaLayout::new(
+            "qwen4moe:fitq2.routed.spark0.layer1",
+            vec![("dummy_scales".into(), 256)],
+        )?;
+        spark_arenas.routed.insert(
+            1,
+            DeviceWeightArena::new(device, wrong_layout, ArenaTag::experts("qwen4/fitq2/spark_routed"))?,
+        );
+        let err = stage_spark_rank_to_device_arenas(device, dir.path(), &spark_arenas, &plan, 0)
+            .err()
+            .context("wrong-sized Spark layer 1 arena must fail preflight")?;
+        assert!(
+            format!("{err:#}").contains("Spark rank 0 routed layer 1 arena")
+                && format!("{err:#}").contains("differs from planned layout"),
+            "{err:#}"
+        );
+        assert_layer0_untouched(&spark_arenas, "wrong-sized spark layer 1")?;
         Ok(())
     }
 }
