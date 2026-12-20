@@ -925,6 +925,52 @@ mod weight_representation_tests {
         Ok(())
     }
 
+    /// Read every native MTP projection through the serving loader before CUDA upload.
+    #[test]
+    #[ignore = "requires CUTEAFD_QWEN4_MC_MTP with physical quantized compact draft weights"]
+    fn installed_compact_mtp_draft_payloads_match_between_views() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let root = std::path::PathBuf::from(std::env::var_os("CUTEAFD_QWEN4_MC_MTP")
+            .context("set CUTEAFD_QWEN4_MC_MTP")?);
+        let cfg = Qwen4Config::read(&root)?;
+        let mut reference = None;
+        for core in ["k8-compact", "k6-compact"] {
+            let mut launch = args(&["--local-experts", "--core-view", core, "--mtp", "3"])?;
+            launch.snapshot = root.clone();
+            let (view, checkpoint) = open_coordinator(&launch, &cfg)?;
+            assert_eq!(checkpoint.core_view(), launch.core_view);
+            let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(
+                &view, cuteafd_loader_qwen4::FAMILIES)?;
+            let shape = catalog.routed_experts();
+            assert_eq!((shape.draft_stages, shape.draft_experts), (1, cfg.experts));
+            let exl3 = catalog.exl3().context("missing EXL3 draft catalog")?;
+            // Both TP1 and TP2 targets keep the unsplit native drafter on rank zero.
+            let draft = exl3.residency(cuteafd_loader_placement::V41Exl3Layer::Dspark(0), 1, 0)?;
+            let (_, arena) = draft.device_arena_layout()?;
+            let mut staging = vec![0; draft.staging_bytes()];
+            let mut scratch = vec![0; draft.scratch_bytes(&catalog)?];
+            let mut digest = Sha256::new();
+            let mut bytes = 0;
+            let mut projections = 0;
+            for (i, load) in draft.loads.iter().enumerate() {
+                assert!(load.tensor.starts_with("mtp.layers.0.mlp.experts."));
+                projections += usize::from(load.tensor.ends_with(".trellis"));
+                let n = draft.read_into(&catalog, i, &mut staging, &mut scratch)
+                    .with_context(|| format!("{core} {}", load.tensor))?;
+                assert_eq!(n, load.bytes);
+                digest.update(load.tensor.as_bytes());
+                digest.update(&staging[..n]);
+                bytes += n;
+            }
+            assert_eq!(projections, 3 * cfg.experts);
+            let hash = format!("{:x}", digest.finalize());
+            println!("{core} projections={projections} bytes={bytes} arena={arena} sha256={hash}");
+            let receipt = (bytes, arena, hash);
+            assert_eq!(reference.get_or_insert_with(|| receipt.clone()), &receipt);
+        }
+        Ok(())
+    }
+
     #[test]
     fn remote_catalog_keeps_complete_backbone_without_mtp() -> Result<()> {
         use cuteafd_loader_placement::{plan::testing::qwen4_config, plan::testing::qwen4_exl3, plan::testing::write_snapshot};
