@@ -2467,6 +2467,15 @@ pub fn render(report: &PlanReport) -> String {
         let _ = writeln!(out, "FITQ bytes {} stored ({} exact, {} dense, {} routed, {} input signs, {} inactive)",
             fitq.stored_bytes, fitq.exact_bytes, fitq.dense_bytes, fitq.routed_bytes,
             fitq.input_sign_bytes, fitq.inactive_bytes);
+        if fitq.routed_tp > 0 && fitq.routed_ep > 0 && !fitq.routed_per_rank.is_empty() {
+            if let Ok(per_rank) = fitq.per_rank_routed_bytes() {
+                let _ = writeln!(
+                    out,
+                    "FITQ routed EP{}xTP{} ({} bytes/rank matrix slices)",
+                    fitq.routed_ep, fitq.routed_tp, per_rank
+                );
+            }
+        }
         if let Some(acc) = &fitq.resident_accounting {
             let _ = writeln!(out, "FITQ stage {} resident ({} other, {} transient peak; routed {:?})",
                 acc.total_resident_bytes, acc.other_bytes, acc.peak_transient_staging_bytes,
