@@ -39,26 +39,35 @@ pub struct UploadPressure { count: u64, bytes: usize }
 pub struct RetainedUploads<'a> {
     storage: HostAllocation<'a>,
     alias: CuteafdDeviceBuffer,
+    device_id: i32,
     cursor: UploadCursor,
     events: Vec<Event<'a>>,
-    upload: Stream<'a>,
-    previous_reader: Event<'a>,
+    // The SM-only scatter owner borrows the consumer stream exclusively.
+    copy_engine: Option<(Stream<'a>, Event<'a>)>,
     stream: *mut c_void,
     failed: bool,
     exhaustion_waits: u64,
 }
 impl<'a> RetainedUploads<'a> {
     pub fn new(device: Device<'a>, shape: UploadShape) -> Result<Self> {
-        Self::new_named(device, shape, "shared/token-table-uploads")
+        Self::allocate(device, shape, "shared/token-table-uploads", true)
     }
 
-    /// The allocation tag follows the pinned owner in the placement plan.
-    pub fn new_named(device: Device<'a>, shape: UploadShape, owner: &'static str) -> Result<Self> {
+    /// For bounded scatter fragments on a single consumer stream. No copy
+    /// engine stream is created. Reuse waits only for the oldest source read.
+    pub fn new_sm_only(device: Device<'a>, shape: UploadShape, owner: &'static str) -> Result<Self> {
+        Self::allocate(device, shape, owner, false)
+    }
+
+    fn allocate(device: Device<'a>, shape: UploadShape, owner: &'static str, use_copy_engine: bool) -> Result<Self> {
         let cursor = UploadCursor::new(shape)?;
         let storage = HostAllocation::new(device.library, shape.capacity_bytes()?, Tag::staging(owner))?;
         let alias = device.library.cuda_host_buffer_device_alias(storage.buffer)?;
         let events = (0..shape.ranges).map(|_| Event::new(device)).collect::<Result<Vec<_>>>()?;
-        Ok(Self { storage, alias, cursor, events, upload: Stream::new_named(device, "shared/token-table-upload")?, previous_reader: Event::new(device)?,
+        let copy_engine = if use_copy_engine {
+            Some((Stream::new_named(device, "shared/token-table-upload")?, Event::new(device)?))
+        } else { None };
+        Ok(Self { storage, alias, device_id: device.id, cursor, events, copy_engine,
             stream: std::ptr::null_mut(), failed: false, exhaustion_waits: 0 })
     }
 
@@ -73,8 +82,11 @@ impl<'a> RetainedUploads<'a> {
         inventory.host(&format!("{name}.events"), &self.events)?;
         inventory.host_backing(&format!("{name}.mapped-alias"), &self.alias as *const _ as u64,
             std::mem::size_of_val(&self.alias) as u64)?;
-        inventory.host_backing(&format!("{name}.previous-reader"), &self.previous_reader as *const _ as u64,
-            std::mem::size_of_val(&self.previous_reader) as u64)
+        if let Some((_, reader)) = &self.copy_engine {
+            inventory.host_backing(&format!("{name}.previous-reader"), reader as *const _ as u64,
+                std::mem::size_of_val(reader) as u64)?;
+        }
+        Ok(())
     }
 
     /// Several small tables as one source range, one device-ordered SM copy and
@@ -97,6 +109,8 @@ impl<'a> RetainedUploads<'a> {
             "batched token-table upload destinations overlap; upload overlapping planes one by one");
         let aligned = |n: usize| n.div_ceil(16) * 16;
         let total: usize = planes.iter().map(|(_, bytes)| aligned(bytes.len())).sum();
+        ensure!(self.copy_engine.is_some() || planes.iter().all(|(_, bytes)| bytes.len() <= METADATA_SM_COPY_BYTES),
+            "SM-only upload exceeds the mapped copy limit");
         let batchable = planes.len() > 1 && planes.len() <= cuteafd_ffi::peer_exchange::SM_COPY_MAX_REGIONS
             && planes.iter().all(|(_, bytes)| bytes.len() <= METADATA_SM_COPY_BYTES);
         if !batchable {
@@ -109,7 +123,7 @@ impl<'a> RetainedUploads<'a> {
         ensure!(!self.failed && !stream.is_null() && (self.stream.is_null() || self.stream == stream),
             "retained upload source is failed or changed consumer stream");
         for (destination, bytes) in &planes {
-            ensure!(bytes.len() <= destination.bytes && destination.device_id == self.upload.device.id,
+            ensure!(bytes.len() <= destination.bytes && destination.device_id == self.device_id,
                 "retained metadata exceeds destination admission");
         }
         self.stream = stream;
@@ -167,19 +181,21 @@ impl<'a> RetainedUploads<'a> {
         if bytes.is_empty() { return Ok(()); }
         ensure!(!self.failed && !stream.is_null() && (self.stream.is_null() || self.stream == stream),
             "retained upload source is failed or changed consumer stream");
-        ensure!(bytes.len() <= destination.bytes && destination.device_id == self.upload.device.id,
+        ensure!(bytes.len() <= destination.bytes && destination.device_id == self.device_id,
             "retained metadata exceeds destination admission");
-        self.stream = stream;
         let library = self.storage.library;
         let large = bytes.len() > METADATA_SM_COPY_BYTES;
-        let copy_stream = if large { self.upload.raw } else { stream };
-        if large {
+        let copy_stream = if large {
+            let (upload, reader) = self.copy_engine.as_ref()
+                .ok_or_else(|| anyhow::anyhow!("SM-only upload exceeds the mapped copy limit"))?;
             // SAFETY: previous destination readers all precede this record.
             // Observe completion before issuing copy-engine work, never park
             // the copy behind an unmet device wait.
-            unsafe { library.cuda_event_record(self.previous_reader.raw, stream)?; }
-            self.upload.device.run(|| unsafe { library.cuda_event_synchronize(self.previous_reader.raw) })?;
-        }
+            unsafe { library.cuda_event_record(reader.raw, stream)?; }
+            upload.device.run(|| unsafe { library.cuda_event_synchronize(reader.raw) })?;
+            upload.raw
+        } else { stream };
+        self.stream = stream;
         let (fence, range) = loop {
             if let Some(reserved) = self.cursor.reserve(bytes.len())? { break reserved; }
             let oldest = self.cursor.oldest().expect("live source prevents arena reuse");
@@ -188,7 +204,17 @@ impl<'a> RetainedUploads<'a> {
             let ready = event.device.run(|| unsafe { library.cuda_event_query(event.raw) })?;
             if !ready {
                 self.exhaustion_waits += 1;
-                return Err(UploadPressure { count: self.exhaustion_waits, bytes: bytes.len() }.into());
+                if self.copy_engine.is_some() {
+                    return Err(UploadPressure { count: self.exhaustion_waits, bytes: bytes.len() }.into());
+                }
+                // Scatter enters here only on source reuse. The oldest fence
+                // follows that SM read and precedes its layer and peer waits.
+                // SAFETY: the event remains owned until its range is retired.
+                if let Err(error) = event.device.run(|| unsafe { library.cuda_event_synchronize(event.raw) }) {
+                    self.failed = true;
+                    library.quarantine_module_after_failed_drain();
+                    return Err(error);
+                }
             }
             self.cursor.retire(oldest)?;
         };
@@ -241,6 +267,35 @@ mod retained_inventory_tests {
     use cuteafd_core::memory_layout::Category;
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
     use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Location};
+
+    #[test]
+    fn metadata_reports_pending_source_pressure_and_sm_only_rejects_large_copies() -> Result<()> {
+        use super::super::memory::device::Allocation;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        fixture.queued_experts(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new_named(device, "test/upload-pressure")?;
+        let target = Allocation::new(device, METADATA_SM_COPY_BYTES + 1, crate::shared::memory::TEST)?;
+        let mut shape = UploadShape::default();
+        shape.append(&[32], 1)?;
+        let mut metadata = RetainedUploads::new(device, shape)?;
+        let mut scatter = RetainedUploads::new_sm_only(device, shape, "test/scatter")?;
+        // SAFETY: all owners and the destination outlive the single stream's drain.
+        unsafe {
+            metadata.upload(target.buffer, &[1; 32], stream.raw)?;
+            let before = fixture.events()?;
+            let pressure = metadata.upload(target.buffer, &[2; 32], stream.raw).unwrap_err();
+            assert!(pressure.is::<UploadPressure>());
+            let oversized = vec![0; METADATA_SM_COPY_BYTES + 1];
+            let error = scatter.upload(target.buffer, &oversized, stream.raw).unwrap_err();
+            assert!(error.to_string().contains("SM-only"));
+            assert!(!fixture.events()?[before.len()..].contains('C'));
+        }
+        stream.drain()?;
+        Ok(())
+    }
 
     #[test]
     fn batched_upload_lands_every_plane_with_one_copy_and_one_fence() -> Result<()> {

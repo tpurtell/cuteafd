@@ -1040,6 +1040,16 @@ static int queue_segment_expert(void **ptrs, int rows, void *stream) {
     memcpy(op.ptrs, ptrs, sizeof(op.ptrs));
     return enqueue(op);
 }
+static int scatter_rows(const uint16_t *features, const uint32_t *indices, uint16_t *out,
+    int count, int rows, int width) {
+    for (int i = 0; i < count; ++i) {
+        if (indices[i] >= (uint32_t)rows || (i && indices[i - 1] >= indices[i])) return 1;
+        memcpy(out + (size_t)indices[i] * width, features + (size_t)i * width, (size_t)width * 2);
+    }
+    event('I');
+    return 0;
+}
+
 static void advance_queue(size_t until) {
     while (queued_done < until) {
         struct queued_op *op = &queued_ops[queued_done++];
@@ -1047,6 +1057,9 @@ static void advance_queue(size_t until) {
             for (size_t row = 0; row < op->rows; ++row)
                 fixture_copy((char *)op->dst + row * op->dst_pitch,
                     (const char *)op->src + row * op->src_pitch, op->bytes);
+        } else if (op->kind == 3) {
+            if (scatter_rows(op->src, op->ptrs[0], op->dst, (int)op->bytes, (int)op->rows, (int)op->hidden))
+                event('!');
         } else {
             const int32_t *ids = op->ptrs[1];
             const float *gates = op->ptrs[2];
@@ -1201,12 +1214,10 @@ int cuteafd_embed_inject(const uint16_t *features, const uint32_t *indices, uint
     int count, int rows, int width, int copies, void *stream) {
     if (!immediate_copies || extent_only || !features || !indices || !out || !stream ||
         count <= 0 || count > rows || width <= 0 || copies != 1) return 1;
-    for (int i = 0; i < count; ++i) {
-        if (indices[i] >= (uint32_t)rows || (i && indices[i - 1] >= indices[i])) return 1;
-        memcpy(out + (size_t)indices[i] * width, features + (size_t)i * width, (size_t)width * 2);
-    }
-    event('I');
-    return 0;
+    if (queued_experts) return enqueue((struct queued_op){ .kind = 3, .stream = stream,
+        .dst = out, .src = features, .bytes = (size_t)count, .rows = (size_t)rows,
+        .hidden = (size_t)width, .ptrs = { (void *)indices } });
+    return scatter_rows(features, indices, out, count, rows, width);
 }
 
 int cuteafd_sm_copy_regions(void *const *destinations, const void *const *sources,
@@ -1215,7 +1226,10 @@ int cuteafd_sm_copy_regions(void *const *destinations, const void *const *source
         !stream || count < 1 || count > 64) return 1;
     for (uint32_t i = 0; i < count; ++i) {
         if (!destinations[i] || !sources[i]) return 1;
-        fixture_copy(destinations[i], sources[i], (size_t)bytes[i]);
+        if (queued_experts) {
+            if (enqueue((struct queued_op){ .stream = stream, .dst = destinations[i],
+                .src = sources[i], .bytes = (size_t)bytes[i], .rows = 1 })) return 1;
+        } else fixture_copy(destinations[i], sources[i], (size_t)bytes[i]);
     }
     event('C');
     return pack_status;

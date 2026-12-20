@@ -377,6 +377,10 @@ mod tests {
         );
         placed.len = 1;
         placed.bind(positions.clone(), media.clone(), 18, 1)?;
+        use super::super::scatter::check_prefill;
+        assert!(check_prefill(&placed, 18, false, false).is_err());
+        assert!(check_prefill(&placed, 18, true, true).is_err());
+        check_prefill(&placed, 18, true, false)?;
         let unit = Tables::for_unit(&placed, 4, 7)?;
         assert_eq!(unit.positions, positions.rows(5, 7)?);
         assert_eq!(unit.image.as_deref(), Some(&chunk));
@@ -390,6 +394,7 @@ mod tests {
                 .is_err()
         );
         placed.bind(positions, restored, 18, 16)?;
+        check_prefill(&placed, 18, false, false)?;
         let tail = Tables::for_unit(&placed, 0, 2)?;
         assert_eq!(tail.positions, [10, 10, 10, 11, 11, 11]);
         assert!(tail.image.is_none());

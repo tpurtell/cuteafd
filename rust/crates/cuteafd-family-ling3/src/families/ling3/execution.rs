@@ -656,7 +656,7 @@ impl<'a> LingExecution<'a> {
     }
 
     pub(super) fn mount_scatter(&mut self, owner: &cuteafd_loader_placement::placement::planner::Allocation) -> Result<()> {
-        ensure!(self.scatter.is_none() && self.core.resolved.mtp == 0, "Ling image scatter requires a single owner and no NextN");
+        super::scatter::check_mount(self.scatter.is_some(), self.core.resolved.mtp)?;
         let rank = &self.core.ranks[0];
         self.scatter = Some(super::scatter::Scatter::new(rank.stream.device, owner, self.core.cfg.hidden,
             rank.units[0].rows, rank.units.len())?);
@@ -670,6 +670,7 @@ impl<'a> LingExecution<'a> {
         -> Result<()> {
         let core = &self.core;
         mtp::check_launch(core.ranks.len(), core.resolved.record)?;
+        ensure!(self.scatter.is_none(), "Ling NextN cannot mount with image scatter");
         ensure!(self.mtp.is_none(), "Ling NextN drafter mounted twice");
         ensure!(core.ranks.iter().all(|rank| rank.commit.is_some()), ExecutionError::NoReplay);
         ensure!(self.experts.onboarded(core.cfg.mtp_layer()), super::experts::ExpertsError::Unowned(core.cfg.mtp_layer()));
@@ -1285,14 +1286,13 @@ impl<'a> Execution<'a> for LingExecution<'a> {
         ensure!(unit.segments.is_empty(), "Ling singleton prefill cannot accept packed segments");
         // Check the entire call before the first wave can write KV. A restored
         // image needs no scatter, but still shifts every following text row.
-        ensure!(p.images.as_ref().is_none_or(|i| self.mtp.is_none() &&
-            (i.media.needed(p.len, end).next().is_none() || self.scatter.is_some())),
-            "Ling image prefill requires admitted feature staging and no NextN");
+        super::scatter::check_prefill(p, end, self.scatter.is_some(), self.mtp.is_some())?;
         let tables = Tables::for_unit(p, unit.rows.start, tokens.len())?;
         self.start_unit(unit, Scope::prefill(unit, &tables)?, &tables, tokens, Some(end))
     }
 
     fn begin_packed(&mut self, unit: &Unit, tables: &Tables, tokens: &[u32]) -> Result<()> {
+        ensure!(tables.image.is_none(), "Ling packed prefill cannot contain images");
         ensure!(!self.core.resolved.record.is_bms(), "Ling BMS does not support packed prefill");
         self.check_unit_slot(unit, tokens)?;
         ensure!(self.mtp.is_none() && self.core.resolved.mtp == 0, "Ling packed prefill cannot capture NextN");
