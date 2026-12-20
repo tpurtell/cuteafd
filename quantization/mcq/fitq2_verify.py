@@ -14,6 +14,8 @@
   from the 2.0 spec) and by the engine's independent oracle (SparkInfer ``tests/_reference/fitq_trellis.py``, the
   code values of each tile, placed in 2.0 order), bit for bit, codes and rotated FP32 values; and whole matrices by the
   pinned fork's 2.0 decoder (``fork_decoder``: ``fitq2.reconstruct_rotated``, C2 #1035), which ``verify-fitq2`` runs.
+  The codes below 2 bits (#1051) have no engine oracle yet (``ORACLE_CODES``): MCQ's reference and the fork's decoder
+  hold each other to the bit, and the row says the oracle was not run.
 
 No hash and no exact-byte form is checked (TJ): not the manifest's canonical bytes or ``signature``, not
 ``weights_sha256`` recomputed, not ``tensor_sha256`` against bytes, not the shard ``sha256``, not the sidecar's. The
@@ -492,7 +494,9 @@ def _decode_sample(output, tensors, shards, *, sample, fork_decode, oracle, head
             ours = reference.v2_values(flat, code)
             row = dict(record=rname, code=code, tiles=picks)
             comparisons = ["mcq-reference"]
-            if oracle_module is not None:
+            if oracle_module is not None and code not in ORACLE_CODES:
+                row["note"] = f"the engine oracle has no {code}"
+            elif oracle_module is not None:
                 theirs = _oracle_values(oracle_module, flat, code)
                 if not np.array_equal(ours, theirs):
                     raise Problems(f"decode differs: {rname} ({code}) MCQ reference vs engine oracle")

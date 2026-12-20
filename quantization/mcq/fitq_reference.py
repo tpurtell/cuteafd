@@ -1,7 +1,9 @@
 """The tool's own FITQ 2.0 decoder, written from the format text alone (``FORMAT_2_DEV.md`` of the format project and
 the pinned fork's ``docs/exl3-fitq-layout.md``), on NumPy alone: no code of the quantizer, its kernels or its torch
 decoder is used, so a mistake they share cannot hide here. ``verify`` and ``fitq2_verify`` hold the pinned fork's decode
-to it bit for bit, beside the engine oracle's code values."""
+to it bit for bit, beside the engine oracle's code values. The codes below 2 bits (#1051) follow the value functions
+the fork states in words (``fitq_q.py``'s table of U4, Q2, LIN and TERN at 8 and 16 values a step, and the codes' rows
+in ``fitq.py``) with the stream rule of the layout's section 3.7; the engine oracle has none of them yet."""
 from __future__ import annotations
 
 import math
@@ -32,31 +34,73 @@ def _fine_words(fine, bits, steps):
     return np.where(i == 6, f6, np.where(i == 7, f7, f)).astype(np.uint32)
 
 
-def _stream(value, window, ks, fine_bits, sc, delta):
-    """Section 3.7: the stream codes of value function ``value`` (Q2 or Q3), window ``window`` and ``ks`` new bits per
-    step -> a decoder of uint32 [tiles, words] to integer codes [tiles, 256] in stream order."""
-    def decode(words):
-        ring = np.unpackbits(words[:, :2 * ks].astype(">u4").view(np.uint8), axis=1)  # 64 ks bits, the most significant first
-        steps = np.arange(64)
-        bits = ring[:, (ks * (steps[:, None] + 1) - window + np.arange(window)) % (64 * ks)].astype(np.uint64)
-        state = (bits << np.arange(window - 1, -1, -1, dtype=np.uint64)).sum(-1, dtype=np.uint64).astype(np.uint32)
-        a = state * MULTIPLIERS[steps & 3]
-        b = state * SECOND_MULTIPLIERS[steps & 3]
-        nibbles = np.uint32(0x0F0F0F0F)
-        c = (a & nibbles) + ((a >> 4) & nibbles)
+NIBBLES, PAIRS, ODD = np.uint32(0x0F0F0F0F), np.uint32(0x03030303), np.uint32(0x55555555)
+
+
+def _value_words(value, a, b, per_step):
+    """The coarse value words of one step from its products ``a = x K0`` and ``b = x K1`` (u32, wrapping): one word
+    per 4 values, value ``4 j + e`` in byte ``e`` of word ``j``.
+
+    4 values: Q2 is the nibble sum of ``a``; Q3 adds ``b``'s low nibbles; Q4 adds both of ``b``'s.
+    8 values: Q2 is the nibble sums of ``a``, then of ``b`` (0 .. 30); U4 is ``a``'s low nibbles, then its high ones
+    (0 .. 15). 16 values: LIN is ``a``'s four 2-bit fields of every byte, lowest first (0 .. 3); TERN is the same fields
+    of ``a``'s pairwise bit counts, ``a - ((a >> 1) & 0x55555555)`` (0 .. 2)."""
+    def nibble_sum(x):
+        return (x & NIBBLES) + ((x >> np.uint32(4)) & NIBBLES)
+    if per_step == 4:
+        c = nibble_sum(a)
         if value in ("q3", "q4"):
-            c = c + (b & nibbles)
+            c = c + (b & NIBBLES)
         if value == "q4":
-            c = c + ((b >> 4) & nibbles)
-        r = np.uint32(sc) * c + np.uint32(delta) * _fine_words(words[:, 2 * ks:], fine_bits, steps)
-        return np.stack([(r >> np.uint32(8 * v)) & np.uint32(0xFF) for v in range(4)], -1).reshape(len(words), 256)
+            c = c + ((b >> np.uint32(4)) & NIBBLES)
+        return [c]
+    if per_step == 8 and value == "q2":
+        return [nibble_sum(a), nibble_sum(b)]
+    if per_step == 8 and value == "u4":
+        return [a & NIBBLES, (a >> np.uint32(4)) & NIBBLES]
+    if per_step == 16 and value in ("lin", "tern"):
+        if value == "tern":
+            a = a - ((a >> np.uint32(1)) & ODD)
+        return [(a >> np.uint32(2 * j)) & PAIRS for j in range(4)]
+    raise ValueError(f"no value function {value} with {per_step} values per step")
+
+
+def _stream(value, window, ks, fine_bits, sc, delta, per_step=4):
+    """Section 3.7: the stream codes of value function ``value``, window ``window``, ``ks`` new bits per step and
+    ``per_step`` values per step (``256 / per_step`` steps a tile) -> a decoder of uint32 [tiles, words] to integer
+    codes [tiles, 256] in stream order. The codes below 2 bits (8 or 16 values a step, or Q2 with 7 new bits) have no
+    fine bits: ``q = c``."""
+    steps = 256 // per_step
+    coarse = steps * ks // 32
+    if coarse * 32 != steps * ks or (fine_bits and per_step != 4):
+        raise ValueError(f"no stream of {steps} steps of {ks} bits with {fine_bits} fine bits")
+
+    def decode(words):
+        ring = np.unpackbits(words[:, :coarse].astype(">u4").view(np.uint8), axis=1)  # the most significant bit first
+        t = np.arange(steps)
+        bits = ring[:, (ks * (t[:, None] + 1) - window + np.arange(window)) % (steps * ks)].astype(np.uint64)
+        state = (bits << np.arange(window - 1, -1, -1, dtype=np.uint64)).sum(-1, dtype=np.uint64).astype(np.uint32)
+        a = state * MULTIPLIERS[t & 3]
+        b = state * SECOND_MULTIPLIERS[t & 3]
+        r = [np.uint32(sc) * c for c in _value_words(value, a, b, per_step)]
+        if fine_bits:
+            r[0] = r[0] + np.uint32(delta) * _fine_words(words[:, coarse:], fine_bits, t)
+        return np.stack([(w >> np.uint32(8 * v)) & np.uint32(0xFF) for w in r for v in range(4)], -1).reshape(
+            len(words), 256)
     return decode
 
 
 # Every code stores its coarse ring words, then its fine words planar (fq4 and fq6 too). Value ``p`` of a tile is
-# output ``p >> 4``, input ``p & 15``, and tiles lie input-major: ``streams[K / 16, N / 16, W]``.
+# output ``p >> 4``, input ``p & 15``, and tiles lie input-major: ``streams[K / 16, N / 16, W]``. The codes below 2 bits
+# (#1051, markers 20050 .. 20175) have no fine words.
 # name -> (u32 words per tile, decoder, centre, unit as FP32 bits, the code's width in bits)
 V2_CODES = {
+    "fq0p5": (4, _stream("lin", 32, 8, 0, 1, 0, 16), 1.5, 0x3F40BFF2, 0.5),
+    "fq0p75": (6, _stream("tern", 32, 12, 0, 1, 0, 16), 1.0, 0x3FA43882, 0.75),
+    "fq1": (8, _stream("u4", 32, 8, 0, 1, 0, 8), 7.5, 0x3E56958A, 1),
+    "fq1p25": (10, _stream("q2", 32, 10, 0, 1, 0, 8), 15.0, 0x3E18AD25, 1.25),
+    "fq1p5": (12, _stream("q2", 32, 12, 0, 1, 0, 8), 15.0, 0x3E19EED5, 1.5),
+    "fq1p75": (14, _stream("q2", 32, 7, 0, 1, 0), 15.0, 0x3E24ED9B, 1.75),
     "fq2": (16, _stream("q3", 32, 8, 0, 1, 0), 22.5, 0x3E004030, 2),
     "fq2p5": (20, _stream("q3", 32, 10, 0, 1, 0), 22.5, 0x3E05617A, 2.5),
     "fq3": (24, _stream("q2", 32, 8, 1, 1, 8), 19.0, 0x3E18A01C, 3),

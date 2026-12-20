@@ -266,14 +266,19 @@ def test_fitq2_recipes_name_their_packages_and_refuse_what_cannot_be(tmp_path):
     assert [row.widths for row in rows] == [(2.5, 3.5), (3.5, 4.5), None]
     assert [cli._output_key(run1, row) for row in rows] == ["fitq2-k2p5-3p5m3", "fitq2-k3p5-4p5m4", "fitq2-k3p5"]
     assert run1.identity()["expert_target"] == [3, 4, 3.5]
-    # Run 2 waits for the sub-2-bit codes (#1051): refused at the recipe until the codebook has them; its names are ready.
-    with pytest.raises(ValueError, match=r"no expert code at \[0.5, 1, 1.25, 1.75\] bits"):
-        load("expert_widths = [[1.25, 1.75, 2], [1.25], [0.5, 1], [0.5]]\nexpert_target = [1.5, 1.25, 0.75, 0.5]\n")
-    assert [naming.package_name(source.repo, "fitq2", bits, mc=False, widths=widths) for widths, bits in (
-        ((1.25, 1.75, 2), 1.5), (None, 1.25), ((0.5, 1), 0.75), (None, 0.5))] == [
-        "Qwen4-35B-A3B-FITQ2-1.5bpw", "Qwen4-35B-A3B-FITQ2-K1.25", "Qwen4-35B-A3B-FITQ2-0.75bpw", "Qwen4-35B-A3B-FITQ2-K0.5"]
+    # Run 2 (#1058): the codes below 2 bits (#1051), four packages from one pass.
+    run2 = load("expert_widths = [[1.25, 1.75, 2], [1.25], [0.5, 1], [0.5]]\nexpert_target = [1.5, 1.25, 0.75, 0.5]\n")
+    rows = cli.packages(run2, source, tmp_path / "root")
+    assert [row.name for row in rows] == ["Qwen4-35B-A3B-FITQ2-1.5bpw", "Qwen4-35B-A3B-FITQ2-K1.25",
+                                          "Qwen4-35B-A3B-FITQ2-0.75bpw", "Qwen4-35B-A3B-FITQ2-K0.5"]
+    assert [row.widths for row in rows] == [(1.25, 1.75, 2), None, (0.5, 1), None]
+    assert [cli._output_key(run2, row) for row in rows] == ["fitq2-k1p25-1p75-2m1p5", "fitq2-k1p25", "fitq2-k0p5-1m0p75",
+                                                            "fitq2-k0p5"]
     codec = encode.Fitq2Codec()
     assert codec.supports(8) and not codec.supports_expert(8) and codec.supports_expert(3.5)
+    assert all(codec.supports_expert(bits) and codec.code(bits) == code for bits, code in (
+        (0.5, "fq0p5"), (0.75, "fq0p75"), (1, "fq1"), (1.25, "fq1p25"), (1.5, "fq1p5"), (1.75, "fq1p75")))
+    assert not codec.supports_expert(0.25) and not codec.supports_expert(1.125)
     one = load("expert_widths = [2.5, 3.5]\nexpert_target = 2.75\n")
     assert [row.name for row in cli.packages(one, source, tmp_path / "root")] == ["Qwen4-35B-A3B-FITQ2-2.75bpw"]
     assert [row.name for row in cli.packages(load("expert_widths = [[3, 4], [3.5]]\n"), source, tmp_path)] == [

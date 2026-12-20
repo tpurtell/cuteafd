@@ -132,15 +132,38 @@ def small_plan(**options):
     return fitq2.Plan(items(**options), names=NAMES, model_type="qwen4_moe", **bounds)
 
 
+LOW_CODES = ("fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75")       # #1051: no engine oracle yet
+
+
 def test_reference_decodes_every_code_like_the_engine_oracle():
     rng = np.random.default_rng(3)
     module = fitq2_verify._oracle()
     assert module is not None
-    for code, row in fitq2.CODES.items():
-        words = rng.integers(0, 2 ** 32, (5, row["words"]), dtype=np.uint32)
+    assert set(fitq2.CODES) == set(fitq2_verify.ORACLE_CODES) | set(LOW_CODES)
+    for code in fitq2_verify.ORACLE_CODES:
+        words = rng.integers(0, 2 ** 32, (5, fitq2.CODES[code]["words"]), dtype=np.uint32)
         ours = reference.v2_values(words, code)
         assert np.array_equal(ours, fitq2_verify._oracle_values(module, words, code)), code
         assert ours.max() <= {"fq5": 229, "fq5p5": 195, "fq6": 240}.get(code, 57)
+
+
+@pytest.mark.parametrize("code", LOW_CODES)
+def test_reference_decodes_the_codes_below_2_bits_as_the_pinned_fork_does(code):
+    """The codes below 2 bits (#1051, no fine bits, 16, 32 or 64 steps a tile) through MCQ's reference and the pinned
+    fork's own stream decode, bit for bit, with an all-zero and an all-ones tile among random ones; every value in the
+    code's range and the full range reached."""
+    import torch
+    from mcq import fork
+    internal = fork.fork_module("exllamav3.modules.quant.exl3_lib.fitq2").V2_CODES[code]["internal"]
+    stream = fork.fork_module("exllamav3.modules.quant.exl3_lib.fitq_stream")
+    row = fitq2.CODES[code]
+    assert (internal.code_id, internal.words, internal.unit_bits, internal.centre, internal.f_bits) == (
+        int(20000 + 100 * row["bits"]), row["words"], row["unit_bits"], row["centre"], 0)
+    words = np.random.default_rng(len(code)).integers(0, 2 ** 32, (64, row["words"]), dtype=np.uint32)
+    words[0], words[1] = 0, 0xFFFFFFFF
+    ours = reference.v2_values(words, code)
+    theirs = stream.decode_words(torch.from_numpy(words.astype(np.int64)), internal).numpy()
+    assert np.array_equal(ours, theirs) and ours.max() == internal.cmax == 2 * row["centre"]
 
 
 def test_values_lie_output_major_inside_input_major_tiles():
@@ -228,8 +251,11 @@ def test_verify_decodes_every_code_as_the_pinned_fork_does(tmp_path, code):
     output, _, _ = write(tmp_path, plan)
     report = fitq2_verify.verify(output, fork_decode=fitq2_verify.fork_decoder())
     rows = [row for row in report["decode"] if row.get("code") == code]
-    assert rows and all(row["comparison"] == "mcq-reference+engine-oracle-exact+fork-v2-decoder-exact" for row in rows)
-    assert not any("note" in row for row in report["decode"])
+    oracle = code in fitq2_verify.ORACLE_CODES
+    assert rows and all(row["comparison"] == ("mcq-reference+engine-oracle-exact+fork-v2-decoder-exact" if oracle else
+                                              "mcq-reference+fork-v2-decoder-exact") for row in rows)
+    assert all(row.get("note") == (None if oracle else f"the engine oracle has no {code}") for row in rows)
+    assert not any("note" in row for row in report["decode"] if row.get("code") != code)
 
 
 def test_verify_refuses_row_scales_that_are_not_positive_normal(tmp_path):
