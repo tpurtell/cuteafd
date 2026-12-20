@@ -220,7 +220,7 @@ mod tests {
         let programs = attach(entries)?;
         fixture.configure_device_flags(&library, 0)?;
         let stream = Stream::new(device)?;
-        fixture.accept_program_launches(&library)?;
+        let mut check_failed_dispatch = true;
         for cfg in [nano_config(), flash_config()] {
             let gdp = GdpStateLayout::new(&cfg, 2, 2, 1, DECODE_ROWS, true)?;
             let step = RankStep {
@@ -245,6 +245,32 @@ mod tests {
                 let (ord, block) = pages.owned_kv_blocks().enumerate().last().unwrap();
                 let BlockMixer::Dsa { indexer_source_block, .. } = cfg.blocks[block].mixer
                     else { unreachable!() };
+                if check_failed_dispatch {
+                    // Permit only the writer, with one actual store to its KV pool.
+                    // The fixture rejects the reader until launches are enabled.
+                    let writer = entries.iter().position(|e| e["name"] == writers.open.spec().name)
+                        .context("missing open writer")?;
+                    fixture.fill_on_launch(&library, writer, 2, 1)?;
+                    fixture.record_program_launches(&library)?;
+                    let damaged = pages.allocate(1, device, &gdp)?;
+                    let failed = TargetDecode::bind(&damaged, &stream, &cfg, &programs)?;
+                    ws.set_last_indexer_block(indexer_source_block);
+                    // SAFETY: only the writer stores one float into an owned fixture
+                    // allocation. All buffers remain live through both drains.
+                    unsafe {
+                        assert!(failed.launch(&ws, block, 2, 3).is_err());
+                        stream.drain()?;
+                        assert!(damaged.open.as_ref().unwrap().failed.get());
+                        fixture.accept_program_launches(&library)?;
+                        assert!(failed.launch(&ws, block, 2, 3).is_err());
+                        stream.drain()?;
+                    }
+                    let calls = fixture.program_launches(&library)?;
+                    assert_eq!(calls.len(), 1);
+                    assert_eq!(calls[0].index as usize, writer);
+                    assert!(TargetDecode::bind(&damaged, &stream, &cfg, &programs).is_err());
+                    check_failed_dispatch = false;
+                }
                 let tail = bank.page_copy_views(2, 1)?;
                 let base = tail[ord * 2].ptr as usize - 2 * pages.kv_page_bytes();
                 fixture.record_program_launches(&library)?;

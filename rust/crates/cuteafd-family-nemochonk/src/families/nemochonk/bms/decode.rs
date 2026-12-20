@@ -66,6 +66,8 @@ impl<'a> TargetDecode<'a> {
     /// The workspace must contain this step's projections, indices and uploaded
     /// decode tables on this stream. Physical pages and GDP slot IDs must have
     /// passed the decode batch checks for this bank. Retire the step on error.
+    /// Only synchronous dispatch failures are detected here. If drain reports
+    /// an asynchronous error, retire the step and discard the failed bank too.
     pub unsafe fn launch(
         &self,
         ws: &Workspace<'_>,
@@ -73,6 +75,8 @@ impl<'a> TargetDecode<'a> {
         rows: usize,
         table_width: usize,
     ) -> Result<Buffer> {
+        let open = self.bank.open.as_ref().context("missing BMS staging")?;
+        ensure!(!open.failed.get(), "BMS bank failed during prior dispatch");
         ensure!(
             ws.phase == Phase::Decode
                 && (1..=DECODE_ROWS).contains(&rows)
@@ -92,7 +96,6 @@ impl<'a> TargetDecode<'a> {
             "missing BMS top-k indices"
         );
         let (pool, staging) = self.bank.bms_layer(block)?;
-        let open = self.bank.open.as_ref().context("missing BMS staging")?;
         let pages = self.bank.layout().pages();
         ensure!(table_width <= pages, "BMS table width exceeds the KV pool");
         ws.require_scratch("sparse_mqa", self.reader.layout.scratch_bytes)?;
