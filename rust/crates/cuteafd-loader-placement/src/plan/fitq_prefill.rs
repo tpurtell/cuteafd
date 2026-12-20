@@ -168,6 +168,9 @@ pub fn int8_codebook(family: &str) -> Option<cuteafd_loader_io::Exl3Codebook> {
 
 /// The codebook of the EXL3 weights a checkpoint's `config.json` declares. `None`: it declares none.
 pub fn declared_codebook(config: &serde_json::Value) -> Option<cuteafd_loader_io::Exl3Codebook> {
+    if cuteafd_loader_io::formats::fitq2::detected(config) {
+        return Some(cuteafd_loader_io::Exl3Codebook::FitqF32);
+    }
     let declared = &config["quantization_config"];
     // Checkpoints from before the key are MCG.
     (declared["quant_method"] == "exl3").then(|| declared["codebook"].as_str().unwrap_or("mcg"))

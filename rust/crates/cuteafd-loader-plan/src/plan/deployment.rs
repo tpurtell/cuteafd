@@ -288,6 +288,7 @@ mod tests {
 
     fn minimal_report(family: &str, spark_ranks: usize) -> PlanReport {
         PlanReport {
+            fitq2: None,
             startup_admission: None,
             companion: None,
             hybrid_codec: None,

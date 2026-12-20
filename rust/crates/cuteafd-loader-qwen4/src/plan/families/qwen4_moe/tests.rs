@@ -1191,3 +1191,67 @@ fn cache_geometry_admits_1_and_2rtx_bms_and_i4mr_and_refuses_mtp_and_i8_i4mr() {
         );
     }
 }
+
+#[test]
+fn fitq2_native_plan_reports_stored_weights_without_authorizing_launch() -> anyhow::Result<()> {
+    use cuteafd_loader_io::formats::fitq2::{fixture::generate, MANIFEST};
+    use cuteafd_loader_placement::plan::fitq_prefill::{declared_codebook, Request};
+    use cuteafd_loader_plan::plan::{PlanInput, PlanOptions};
+    use std::fs;
+
+    for split in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mut manifest = generate(root, split);
+        // The physical names in this generator have no module suffixes.
+        let records = manifest["tensors"].as_object_mut().unwrap();
+        for (from, to) in [
+            ("model.layers.0.q_proj.weight", "model.layers.0.mlp.experts.0.down_proj.weight"),
+            ("model.layers.0.k_proj.weight", "mtp.layers.0.mlp.experts.0.up_proj.weight"),
+        ] {
+            let weight = records.remove(from).unwrap();
+            records.insert(to.into(), weight);
+        }
+        manifest["meta"]["a8_block_size"] = serde_json::Value::Null;
+        fs::write(root.join(MANIFEST), serde_json::to_vec(&manifest)?)?;
+        let path = root.join("config.json");
+        let generated: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let mut config = official();
+        config["quantization_config"] = generated["quantization_config"].clone();
+        assert_eq!(declared_codebook(&config), Some(cuteafd_loader_io::Exl3Codebook::FitqF32));
+        fs::write(path, serde_json::to_vec(&config)?)?;
+
+        let input = PlanInput::open_with_families(root, crate::FAMILIES)?;
+        let mut options = PlanOptions {
+            spark_budget_bytes: Some(1 << 30),
+            inventory_host_memory: Some((16 << 30, 8 << 30)),
+            ..Default::default()
+        };
+        let report = input.plan_spark_count(&options, 6, Some(2))?;
+        assert_eq!(report.family.as_deref(), Some("qwen4_moe"));
+        assert_eq!(report.runtime, Some(RuntimeStatus::Planned));
+        assert!(!report.fits && !report.executable() && !report.wip_launchable());
+        assert!(report.config_error.is_none() && report.memory_layout.is_none());
+        assert!(report.hints.iter().any(|h| h.what.contains("FITQ 2.0")));
+        let summary = report.fitq2.as_ref().unwrap();
+        assert_eq!(summary.routed_codes["model.layers.0.mlp"], [1046]);
+        assert_eq!(summary.routed_bytes, 24576 + 512 + 16);
+        assert_eq!(summary.dense_bytes, 0);
+        assert_eq!(summary.input_sign_bytes, 32);
+        assert_eq!(summary.exact_bytes, 512);
+        assert_eq!(summary.inactive_bytes, 32768 + 512 + 16);
+        assert_eq!(summary.stored_bytes, input.checkpoint().tensors.iter().map(|t| t.meta.byte_length).sum::<u64>());
+        assert_eq!(serde_json::to_value(&report)?["fitq2"]["stored_bytes"], summary.stored_bytes);
+        assert!(cuteafd_loader_plan::plan::render(&report).contains("native FITQ inventory only"));
+        assert!(input.plan_spark_count(&options, 6, Some(3)).is_err());
+        let mut layout = cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().layout();
+        layout.fitq_prefill = Request::Exact;
+        options.layout = Some(layout);
+        let local = input.plan_spark_count(&options, 6, Some(0))?;
+        assert!(!local.executable() && local.memory_layout.is_none());
+        assert_eq!(local.fitq2.unwrap().stored_bytes, summary.stored_bytes);
+        options.layout.as_mut().unwrap().fitq_prefill = Request::Int8;
+        assert!(input.plan_spark_count(&options, 6, Some(2)).unwrap_err().to_string().contains("a8_block_size"));
+    }
+    Ok(())
+}

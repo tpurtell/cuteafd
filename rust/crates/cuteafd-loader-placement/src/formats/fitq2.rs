@@ -18,7 +18,7 @@ use cuteafd_loader_io::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-fn layers(view: &CheckpointView) -> Result<usize> {
+pub fn layers(view: &CheckpointView) -> Result<usize> {
     let cfg = view.config()?;
     let text = cfg.get("text_config").unwrap_or(&cfg);
     usize::try_from(

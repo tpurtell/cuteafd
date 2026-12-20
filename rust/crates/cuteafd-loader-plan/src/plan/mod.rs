@@ -13,6 +13,7 @@ pub mod families;
 pub mod family;
 pub mod family_policy;
 pub mod files;
+pub mod fitq2;
 pub mod fp8_prefill;
 pub mod layout;
 pub mod rope;
@@ -367,6 +368,8 @@ impl PlannedEngramPlacement {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PlanReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fitq2: Option<fitq2::Inventory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_admission: Option<StartupAdmission>,
     /// The checkpoint that supplies tensors the planned one does not store (V4.1 Engram tables).
@@ -1278,6 +1281,7 @@ fn plan_of(input: &PlanInput, options: &PlanOptions) -> Result<PlanReport, PlanE
         resolved.draft_ownership = Some(spec::DraftOwnership::selected("qwen4", selected));
     }
     let mut report = plan_unrestricted(input, &resolved)?;
+    if report.fitq2.is_some() { return Ok(report); }
     if options.qwen_auto_mtp { report.speculator = Some(selected); }
     let _timer = PhaseTimer::new(&input.phases.admission, &[&input.phases.catalog, &input.phases.layout]);
     match spark_range::admit(input, options, &report) {
@@ -1302,6 +1306,7 @@ fn plan_of(input: &PlanInput, options: &PlanOptions) -> Result<PlanReport, PlanE
 pub fn empty_report(input: &PlanInput, options: &PlanOptions) -> anyhow::Result<PlanReport> {
     let checkpoint = input.checkpoint();
     Ok(PlanReport {
+        fitq2: None,
         startup_admission: None,
         companion: checkpoint.view.as_ref().and_then(|view| view.companion()).map(|companion| companion.report()),
         hybrid_codec: checkpoint.view.as_ref().and_then(|view| view.hybrid_codec()),
@@ -1333,7 +1338,13 @@ pub fn empty_report(input: &PlanInput, options: &PlanOptions) -> anyhow::Result<
         family: None,
         architectures: checkpoint.architectures(),
         quantization: None,
-        module_numerics: match input.module_numerics.get_or_init(|| checkpoint.declared_module_numerics()) {
+        // Native FITQ part names are arbitrary and can even end in ".weight".
+        module_numerics: match input.module_numerics.get_or_init(|| {
+            if checkpoint.view.as_ref().is_some_and(|v| v.fitq2().is_some()) {
+                return Ok(BTreeMap::new());
+            }
+            checkpoint.declared_module_numerics()
+        }) {
             Ok(numerics) => numerics.clone(),
             Err(error) => return Err(anyhow::anyhow!("{error:#}")),
         },
@@ -1510,8 +1521,11 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
     let mut report = empty_report(input, options)?;
     // ModelOpt exports describe what they quantized; each weight's tensors
     // must agree with that description.
-    let modelopt = match input.modelopt.get_or_init(||
-        cuteafd_loader_placement::formats::modelopt::ModelOpt::read(&checkpoint.snapshot, &checkpoint.config)) {
+    let native_fitq = checkpoint.view.as_ref().filter(|view| view.fitq2().is_some());
+    let modelopt = match input.modelopt.get_or_init(|| {
+        if native_fitq.is_some() { return Ok(None); }
+        cuteafd_loader_placement::formats::modelopt::ModelOpt::read(&checkpoint.snapshot, &checkpoint.config)
+    }) {
         Ok(modelopt) => modelopt.as_ref(),
         Err(error) => {
             report.hints.push(Hint {
@@ -1525,7 +1539,11 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
             return Ok(report);
         }
     };
-    report.quantization = modelopt.as_ref().map(|m| m.summary());
+    if let Some(view) = native_fitq {
+        fitq2::inspect(&mut report, view, options)?;
+    } else {
+        report.quantization = modelopt.as_ref().map(|m| m.summary());
+    }
     let Some(family) = input.family() else {
         // No tensor contract or residency model was evaluated. An empty
         // inventory is not evidence that an unknown architecture fits.
@@ -1608,6 +1626,14 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
     {
         report.max_image_tokens = cuteafd_loader_io::media::ProcessorConfig::from_snapshot(&checkpoint.snapshot,
             cuteafd_loader_io::media::ImageFamily::Mistral).ok().map(|config| config.max_image_tokens);
+    }
+    if report.fitq2.is_some() {
+        // Family detection and option checks apply to native FITQ too. Its
+        // records must never enter the family HF/EXL3 runtime loaders.
+        let request = options.layout.as_ref().map_or(options.fitq_prefill, |l| l.fitq_prefill);
+        request.check_checkpoint(&checkpoint.snapshot, family.id(),
+            cuteafd_loader_placement::plan::fitq_prefill::declared_codebook(&checkpoint.config))?;
+        return Ok(report);
     }
     report.runtime = Some(family.runtime());
     let model = match input.family_model() {
@@ -2136,6 +2162,7 @@ pub fn plan_spark_count_with(input: &PlanInput, options: &PlanOptions, available
             placement: ExpertPlacement::from_spark_ranks(ranks), ..options.clone()
         };
         let mut report = plan_one(&candidate)?;
+        if report.fitq2.is_some() { return Ok(report); }
         // Shared Recipe families admit one fixed prefill shape. Preserve their
         // typed refusal instead of retrying smaller reserves in a second solve.
         if ranks == 0 || candidate.layout.is_none()
@@ -2206,7 +2233,8 @@ pub fn plan_spark_count_with(input: &PlanInput, options: &PlanOptions, available
             how: "Choose a count within the available inventory.".into(),
         });
     }
-    if requested.wip_launchable() { return Ok(requested); }
+    // An inventory cannot become executable by retrying other Spark counts.
+    if requested.fitq2.is_some() || requested.wip_launchable() { return Ok(requested); }
     let reason = requested.hints.iter().map(|hint| hint.what.as_str()).collect::<Vec<_>>().join("; ");
     let reason = if reason.is_empty() { requested.config_error.clone().unwrap_or_else(||
         "checkpoint tensors or required package artifacts unavailable".into()) } else { reason };
@@ -2404,6 +2432,9 @@ pub fn render(report: &PlanReport) -> String {
                 let _ = writeln!(out, "note       {note}");
             }
         }
+        (Some(family), None) if report.fitq2.is_some() => {
+            let _ = writeln!(out, "family     {family}: native FITQ inventory only");
+        }
         (Some(family), None) => {
             let _ = writeln!(out, "family     {family}: configuration refused ({})",
                 report.config_error.as_deref().unwrap_or("no spec"));
@@ -2411,6 +2442,11 @@ pub fn render(report: &PlanReport) -> String {
         _ => {
             let _ = writeln!(out, "family     not recognized");
         }
+    }
+    if let Some(fitq) = &report.fitq2 {
+        let _ = writeln!(out, "FITQ bytes {} stored ({} exact, {} dense, {} routed, {} input signs, {} inactive)",
+            fitq.stored_bytes, fitq.exact_bytes, fitq.dense_bytes, fitq.routed_bytes,
+            fitq.input_sign_bytes, fitq.inactive_bytes);
     }
     if !report.components.is_empty() {
         let _ = writeln!(out);
