@@ -611,14 +611,15 @@ def test_names_and_release_checks(tmp_path):
     assert fitq2_verify.verify(output, name="Model-FITQ2-K4")["name"] == "Model-FITQ2-K4"
     assert fitq2_verify.verify(output, name="Model-FITQ2-2.75bpw")["name"] == "Model-FITQ2-2.75bpw"
     card = tmp_path / "card.md"
-    front = "---\nlibrary_name: cuteafd\nbase_model: {base}\nlicense: apache-2.0\ntags:\n{tags}---\n"
-    card.write_text(front.format(base=SOURCE[0], tags="- fitq\n- mixture-of-experts\n"))
+    front = ("---\nlibrary_name: cuteafd\nbase_model: {base}\nlicense: apache-2.0\ntags:\n{tags}---\n\n"
+             "**Loading it needs CuteAFD's FITQ 2.0 loader.**\n\n**Engine fidelity is not measured yet.**\n")
+    card.write_text(front.format(base=SOURCE[0], tags="- fitq\n- fitq2\n- mixture-of-experts\n"))
     release.check_card(card, output, "Model-FITQ2-K4")
     release.check_card(card, output, "Model-FITQ2-0.75bpw")
     for name in refused:
         with pytest.raises(release.Refused, match="no -MC"):
             release.check_card(card, output, name)
-    card.write_text(front.format(base="org/Other", tags="- fitq\n- mixture-of-experts\n"))
+    card.write_text(front.format(base="org/Other", tags="- fitq\n- fitq2\n- mixture-of-experts\n"))
     with pytest.raises(release.Refused, match="base_model"):
         release.check_card(card, output, "Model-FITQ2-K4")
     card.write_text(front.format(base=SOURCE[0], tags="- exl3\n- mixture-of-experts\n"))
