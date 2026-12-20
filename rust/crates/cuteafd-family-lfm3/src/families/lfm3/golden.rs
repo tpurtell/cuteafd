@@ -123,6 +123,17 @@ fn read<T: serde::de::DeserializeOwned>(p: &Path) -> Result<T> {
     )?)
 }
 
+fn check_head_capacity(rows: usize, compiled_heads: usize, graphs: bool, bms: bool) -> Result<()> {
+    ensure!(rows <= compiled_heads, "LFM3 head rows exceed the exported decode capacity {compiled_heads}");
+    if rows > 64 {
+        ensure!(
+            compiled_heads == 128 && !graphs && !bms,
+            "LFM3 wide qualification requires an M128 role, eager execution and non-BMS KV"
+        );
+    }
+    Ok(())
+}
+
 pub fn run(args: Args) -> Result<()> {
     ensure!(
         args.prefill_chunk > 0 && args.prefill_chunk <= 262144,
@@ -130,10 +141,10 @@ pub fn run(args: Args) -> Result<()> {
     );
     ensure!(
         args.head_rows > 0
-            && args.head_rows <= 64
+            && args.head_rows <= 128
             && args.head_rows <= args.prefill_chunk
             && (args.head_rows == 1 || args.prefix_check_at.is_some()),
-        "LFM3 multi-row head qualification requires --prefix-check-at and 1..=64 head rows within the prefill chunk"
+        "LFM3 multi-row head qualification requires --prefix-check-at and 1..=128 head rows within the prefill chunk"
     );
     ensure!(
         !args.window.is_empty()
@@ -186,6 +197,8 @@ pub fn run(args: Args) -> Result<()> {
     let formats = KvFormats::resolve(Some(args.gqa_kv_cache), Some(args.swa_kv_cache))?;
     let checkpoint = Checkpoint::open(&args.snapshot)?;
     let manifest = super::programs::manifest(&args.manifest)?;
+    let (_, compiled_heads) = super::programs::capacities(&manifest["families"]["lfm3"])?;
+    check_head_capacity(args.head_rows, compiled_heads, args.check_decode_graphs, formats.full.bms_layout().is_some())?;
     // SAFETY: explicitly selected native coordinator library from the reviewed development build.
     let library = unsafe { NativeLibrary::load(&args.native_lib) }?;
     library.cuda_set_device(args.device)?;
@@ -296,6 +309,20 @@ pub fn run(args: Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_verify_requires_matching_eager_role() -> Result<()> {
+        check_head_capacity(64, 64, true, true)?;
+        for rows in 65..=128 {
+            check_head_capacity(rows, 128, false, false)?;
+            assert!(check_head_capacity(rows, 64, false, false).is_err());
+            assert!(check_head_capacity(rows, 128, true, false).is_err());
+            assert!(check_head_capacity(rows, 128, false, true).is_err());
+        }
+        assert!(check_head_capacity(129, 128, false, false).is_err());
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires the sealed target ModelOpt FFN fixture and vendor token window"]
     fn independent_ffn_control_matches_actual_vendor_ids() -> Result<()> {

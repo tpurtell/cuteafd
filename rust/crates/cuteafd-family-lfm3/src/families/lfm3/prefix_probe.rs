@@ -311,7 +311,7 @@ pub(super) fn check(
         let lead = KV_BMS_SEAL_ROWS - (frontier % KV_BMS_SEAL_ROWS);
         64.max(lead + head_rows)
     } else {
-        64
+        64.max(head_rows)
     };
     let continuation = &tokens[frontier..tokens.len().min(frontier + target_len)];
     let pieces = probe_steps(bms, verify, frontier, continuation.len(), step, unit_rows)?;
@@ -327,7 +327,17 @@ pub(super) fn check(
     for range in pieces {
         let input = &continuation[range];
         if verify {
-            let direct = forward_decode_piece_and_collect(engine, &mut source, input)?;
+            // For wide qualification compare the entire verify step against
+            // singleton forwards, not just singleton vocabulary projections.
+            let direct = if head_rows > 64 {
+                let mut rows = Vec::with_capacity(input.len());
+                for token in input {
+                    rows.extend(forward_decode_piece_and_collect(engine, &mut source, std::slice::from_ref(token))?);
+                }
+                rows
+            } else {
+                forward_decode_piece_and_collect(engine, &mut source, input)?
+            };
             let before = restored.len;
             if bms {
                 ensure!(

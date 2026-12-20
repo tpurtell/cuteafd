@@ -173,3 +173,43 @@ def test_lfm3_seal_accepts_exactly_the_exported_twins(lfm3):
                      params={**bms_reader["params"], "live_rows": True})
     assert not wip_aot_scopes.lfm3_manifest_ok(manifest(exact + twins + [extra_bms]))
     assert not wip_aot_scopes.lfm3_manifest_ok(manifest(exact[1:] + twins))
+
+
+def test_m128_golden_role_is_standalone_and_development_only(tmp_path):
+    """Configure the native export recipe without loading CUDA."""
+    import subprocess
+
+    module = ROOT / "native/cmake/shared/dsv4_programs.cmake"
+    (tmp_path / "CMakeLists.txt").write_text(f"""cmake_minimum_required(VERSION 3.24)
+project(lfm3_qualification NONE)
+set(CUTEAFD_CUDA_ARCHITECTURES 120)
+set(CUTEAFD_ENABLE_LFM3_AOT ON)
+set(CUTEAFD_CONTEXT_SPLIT_AOT OFF)
+set(CUTEAFD_DSV4_GEOMETRY flash)
+set(CUTEAFD_DSV4_DECODE_ROWS 64)
+set(CUTEAFD_DSV4_PREFILL_ROWS 4096)
+set(CUTEAFD_DSV4_MAX_CONTEXT 1048576)
+set(CUTEAFD_LIVE_ROW_FAMILIES lfm3)
+add_custom_target(cuteafd_verify_sparkinfer_source)
+include("{module}")
+if(NOT CUTEAFD_DSV4_DECODE_ROWS EQUAL 64)
+  message(FATAL_ERROR "changed the shared mHC decode recipe")
+endif()
+""")
+    build = tmp_path / "build"
+    for kind in ("development", "release"):
+        for mixed in ("ON", "OFF"):
+            for wide in ("ON", "OFF"):
+                result = subprocess.run([
+                    "cmake", "-S", str(tmp_path), "-B", str(build),
+                    f"-DCUTEAFD_BUILD_KIND={kind}", f"-DCUTEAFD_ENABLE_DSV4_AOT={mixed}",
+                    f"-DCUTEAFD_LFM3_QUALIFY_M128={wide}",
+                ], capture_output=True, text=True, timeout=60)
+                if wide == "ON" and (mixed == "ON" or kind == "release"):
+                    assert result.returncode and "standalone SM120" in result.stderr
+                    continue
+                assert result.returncode == 0, result.stdout + result.stderr
+                args = (build / "dsv4_programs.stamp").read_text().strip().split("|", 1)[1].split(";")
+                assert args[args.index("--decode-rows") + 1] == ("128" if wide == "ON" else "64")
+                assert args[args.index("--prefill-rows") + 1] == "4096"
+                assert args[args.index("--live-rows") + 1] == "lfm3"

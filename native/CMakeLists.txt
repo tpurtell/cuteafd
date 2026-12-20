@@ -103,6 +103,7 @@ option(CUTEAFD_ENABLE_QWEN_DENSE_AOT "Build dense Qwen 3.5/3.8 BF16 coordinator 
 option(CUTEAFD_ENABLE_STEP5_AOT "Build Step-5 coordinator programs (same table as DeepSeek V4)" OFF)
 option(CUTEAFD_ENABLE_HY4F_AOT "Build Hy4-flash coordinator programs (same table as DeepSeek V4)" OFF)
 option(CUTEAFD_ENABLE_HY4_AOT "Build Hy4 coordinator programs (same table as DeepSeek V4)" OFF)
+option(CUTEAFD_LFM3_QUALIFY_M128 "Build the standalone development LFM3 coordinator for 128-row golden verification" OFF)
 option(CUTEAFD_ENABLE_LFM3_AOT "Build native SM120 LFM3 target coordinator programs" OFF)
 option(CUTEAFD_ENABLE_LING3_SPARK_AOT "Resolve the Spark class bank link toolchain" OFF)
 option(CUTEAFD_ENABLE_LING3_AOT "Build native SM120 Ling-3.2-flash coordinator programs" OFF)

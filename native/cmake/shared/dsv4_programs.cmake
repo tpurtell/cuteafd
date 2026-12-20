@@ -366,8 +366,19 @@ if(NOT context_split_aot STREQUAL "only")
     set(CUTEAFD_PROGRAM_GEOMETRY "${CUTEAFD_PROGRAM_GEOMETRY},expert_reply")
   endif()
 endif()
+# LFM3 shares the 4096-row programs between prefill and decode. Keep the
+# private decode budget out of mixed roles, especially mHC's route selection.
+set(_export_decode_rows "${CUTEAFD_DSV4_DECODE_ROWS}")
+if(CUTEAFD_LFM3_QUALIFY_M128)
+  if(NOT CUTEAFD_BUILD_KIND STREQUAL "development" OR
+     NOT CUTEAFD_PROGRAM_GEOMETRY STREQUAL "lfm3,expert_reply" OR
+     NOT CUTEAFD_DSV4_CAPABILITY EQUAL 120)
+    message(FATAL_ERROR "LFM3 M128 qualification requires a standalone SM120 development coordinator")
+  endif()
+  set(_export_decode_rows 128)
+endif()
 set(CUTEAFD_DSV4_EXPORT_ARGS --capability "${CUTEAFD_DSV4_CAPABILITY}" --geometry "${CUTEAFD_PROGRAM_GEOMETRY}"
-  --decode-rows "${CUTEAFD_DSV4_DECODE_ROWS}" --prefill-rows "${CUTEAFD_DSV4_PREFILL_ROWS}"
+  --decode-rows "${_export_decode_rows}" --prefill-rows "${CUTEAFD_DSV4_PREFILL_ROWS}"
   --glmf-wide-decode-rows "${CUTEAFD_GLMF_WIDE_DECODE_ROWS}"
   --max-context "${CUTEAFD_DSV4_MAX_CONTEXT}" --context-split "${context_split_aot}")
 if(NOT context_split_aot STREQUAL "only" AND CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)(all|mimo|step5|muse)")
