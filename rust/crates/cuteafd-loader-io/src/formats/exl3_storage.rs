@@ -4,7 +4,8 @@
 //! `M.trellis` (I16 `[K/16, N/16, 16 * bits]`; half-rate K=2.5 for FITQ q3k2p5 or MUL1: `[K/16, N/16, 40]`), the unpacked input/output
 //! sign-and-scale vectors `M.suh` (F16 `[K]`) and `M.svh` (F16 `[N]`; FITQ formats 2 and 3 store them as
 //! `[K/R, R]` and `[N/R, R]`, `R` the width of the Hadamard blocks of that side, and its storage
-//! record repeats both as `rotation: {"input": R, "output": R}`, see [`check_fitq_format`]), and a
+//! record repeats both as `rotation: {"input": R, "output": R}`, see [`check_fitq_format`]; CuteAFD runs
+//! `R = 128` on both sides and refuses any other width), and a
 //! codebook marker whose presence selects the codebook: `M.mcg` (MCG; exllamav3
 //! writes I32 `[]`, other exporters I32 `[1]`), `M.mul1` (MUL1), or none
 //! (3INST). Releases before `suh`/`svh` stored packed sign bitfields `M.su` /
@@ -362,10 +363,9 @@ pub struct Exl3Module {
     pub tensors: BTreeMap<String, Exl3StoredTensor>,
 }
 
-/// The width of the Hadamard blocks of a rotation the layout implies (MCG, MUL1).
+/// The width of the Hadamard blocks every rotation uses: the layout implies it (MCG, MUL1), and a FITQ
+/// sign record must state it (CuteAFD runs no other width).
 pub const ROTATION_BLOCK: usize = 128;
-/// The widest input rotation the kernels run.
-pub const MAX_ROTATION: usize = 4096;
 
 /// The quantization metadata's FITQ format key. Every FITQ package declares it (FITQ format 1.0, without
 /// the key and with flat sign records, is retired: #874).
@@ -409,29 +409,20 @@ pub fn check_fitq_format<'a>(metadata: &Value, modules: impl IntoIterator<Item =
 }
 
 /// The rotation block width of a FITQ sign record of `features` signs: the `R` of `[features / R, R]`, a
-/// power of two in 128..=4096. Flat FITQ signs were format 1.0 (retired).
+/// power of two. Flat FITQ signs were format 1.0 (retired).
 fn stated_rotation(shape: &[usize], features: usize) -> Result<usize, String> {
     match *shape {
-        [blocks, width] if width.is_power_of_two() && (ROTATION_BLOCK..=MAX_ROTATION).contains(&width)
-            && blocks > 0 && blocks.checked_mul(width) == Some(features) => Ok(width),
-        _ => Err(format!("FITQ signs of shape {shape:?} (expected [{features} / R, R] with R a power of two in \
-            {ROTATION_BLOCK}..={MAX_ROTATION}; flat FITQ signs are format 1.0, which is retired)")),
+        [blocks, width] if width.is_power_of_two() && blocks > 0 && blocks.checked_mul(width) == Some(features) => Ok(width),
+        _ => Err(format!("FITQ signs of shape {shape:?} (expected [{features} / R, R] with R a power of two; \
+            flat FITQ signs are format 1.0, which is retired)")),
     }
 }
 
 impl Exl3Module {
-    /// Whether both sign records state a rotation width by their shape (FITQ formats 2 and 3).
+    /// Whether both sign records state a rotation width by their shape (FITQ formats 2 and 3), which
+    /// `exl3_module` checked is 128 on both sides.
     fn states_rotation(&self) -> bool {
         ["suh", "svh"].iter().all(|suffix| self.tensors.get(*suffix).is_some_and(|t| t.shape.len() == 2))
-    }
-
-    /// The Hadamard block widths `[input, output]` this matrix rotates in: FITQ formats 2 and 3 use sign
-    /// records state them (`exl3_module` checked the shapes), the other layouts imply 128.
-    pub fn rotation(&self) -> [usize; 2] {
-        ["suh", "svh"].map(|suffix| match self.tensors.get(suffix).map(|t| t.shape.as_slice()) {
-            Some([_, width]) => *width,
-            _ => ROTATION_BLOCK,
-        })
     }
 }
 
@@ -570,8 +561,10 @@ pub fn exl3_module<'a>(
         if signs {
             let features = if suffix == "suh" { k } else { n };
             let width = stated_rotation(&tensor.shape, features).map_err(|reason| malformed(suffix, reason))?;
-            if suffix == "svh" && width != ROTATION_BLOCK {
-                return Err(unsupported(suffix, &format!("EXL3 FITQ output rotation of {width} (outputs rotate in 128)")));
+            if width != ROTATION_BLOCK {
+                let side = if suffix == "suh" { "input" } else { "output" };
+                return Err(unsupported(suffix, &format!(
+                    "FITQ {side} rotation of {width}: CuteAFD runs {ROTATION_BLOCK}-wide {side} rotations only (technical limit)")));
             }
         }
         let shape_ok = if suffix == marker { mcg_marker_shape(&tensor.shape) } else { signs || tensor.shape == shape };
@@ -929,13 +922,12 @@ fn check_fitq_extent(module: &Exl3Module, input: Option<&Value>, logical: Option
 }
 
 /// The storage entry of a FITQ matrix whose sign records state rotation widths repeats them as
-/// `{"input": R_in, "output": R_out}`. No other entry has a rotation.
+/// `{"input": 128, "output": 128}`, the only widths `exl3_module` admits. No other entry has a rotation.
 fn check_entry_rotation(module: &Exl3Module, declared: Option<&Value>) -> Result<(), String> {
-    let [input, output] = module.rotation();
     match (module.codebook.is_fitq() && module.states_rotation(), declared) {
-        (true, Some(value)) if *value == serde_json::json!({"input": input, "output": output}) => Ok(()),
+        (true, Some(value)) if *value == serde_json::json!({"input": ROTATION_BLOCK, "output": ROTATION_BLOCK}) => Ok(()),
         (true, Some(value)) => Err(format!(
-            "storage rotation {value} disagrees with the sign records ({input} x {output})")),
+            "storage rotation {value} disagrees with the sign records ({ROTATION_BLOCK} x {ROTATION_BLOCK})")),
         (true, None) => Err("FITQ storage entry states no rotation; no width is implied".into()),
         (false, Some(value)) => Err(format!("storage rotation {value} on a {} module whose sign records state none",
             module.codebook.marker().to_ascii_uppercase())),
@@ -1410,13 +1402,14 @@ mod tests {
     }
 
     /// Sign shapes, storage records and the declared format must agree: formats 2 and 3 state both widths in the
-    /// shapes and the records; flat FITQ signs (format 1.0, retired) and anything in between are refused.
+    /// shapes and the records, which must be 128 (a wider FITQ rotation is a technical limit of this build); flat FITQ
+    /// signs (format 1.0, retired) and anything in between are refused.
     #[test]
     fn fitq_rotation_widths_come_from_the_declared_format_shapes_and_records() {
         let stem = "model.layers.0.self_attn.q_a_proj";
         let path = std::path::Path::new("quantize_config.json");
         // (suh, svh) shapes of a K 4096 x N 256 matrix, its record, and the package's format key.
-        let load = |suh: &[usize], svh: &[usize], record: Option<Value>, format: Option<Value>| -> Result<[usize; 2], String> {
+        let load = |suh: &[usize], svh: &[usize], record: Option<Value>, format: Option<Value>| -> Result<(), String> {
             let mut headers = fitq_projection(stem, 256, 4096, 8);
             for (suffix, shape) in [("suh", suh), ("svh", svh)] {
                 headers.iter_mut().find(|h| h.name == format!("{stem}.{suffix}")).unwrap().shape = shape.to_vec();
@@ -1434,29 +1427,33 @@ mod tests {
             if let Some(format) = format { document[FITQ_FORMAT_KEY] = format; }
             parse_storage_metadata(path, &serde_json::to_vec(&document).unwrap(), Some(&derived)).map_err(|e| format!("{e:#}"))?;
             assert_eq!(parse_storage_map("q", &serde_json::json!({stem: entry})).unwrap(), derived);
-            Ok(derived[stem].rotation())
+            Ok(())
         };
         let record = |input: usize, output: usize| Some(serde_json::json!({"input": input, "output": output}));
         let two = || Some(serde_json::json!(2));
         assert!(load(&[4096], &[256], None, None).unwrap_err().contains("flat FITQ signs"), "format 1.0");
-        for width in [128, 512, 2048, 4096] {
-            assert_eq!(load(&[4096 / width, width], &[2, 128], record(width, 128), two()), Ok([width, 128]));
+        assert_eq!(load(&[32, 128], &[2, 128], record(128, 128), two()), Ok(()));
+        for width in [256, 512, 2048, 4096] {
+            let error = load(&[4096 / width, width], &[2, 128], record(width, 128), two()).unwrap_err();
+            assert!(error.contains(&format!("FITQ input rotation of {width}: CuteAFD runs 128-wide input rotations only \
+                (technical limit)")), "{width}: {error}");
         }
         for (case, result, reason) in [
-            ("no record", load(&[2, 2048], &[2, 128], None, two()), "states no rotation"),
-            ("another record", load(&[2, 2048], &[2, 128], record(4096, 128), two()), "disagrees with the sign records"),
-            ("half a record", load(&[2, 2048], &[2, 128], Some(serde_json::json!({"input": 2048})), two()), "disagrees"),
-            ("a lost format key", load(&[2, 2048], &[2, 128], record(2048, 128), None), "declares no fitq_format"),
+            ("no record", load(&[32, 128], &[2, 128], None, two()), "states no rotation"),
+            ("another record", load(&[32, 128], &[2, 128], record(4096, 128), two()), "disagrees with the sign records"),
+            ("half a record", load(&[32, 128], &[2, 128], Some(serde_json::json!({"input": 128})), two()), "disagrees"),
+            ("a lost format key", load(&[32, 128], &[2, 128], record(128, 128), None), "declares no fitq_format"),
             ("flat signs in format 2", load(&[4096], &[256], None, two()), "flat FITQ signs"),
             ("a record on flat signs", load(&[4096], &[256], record(128, 128), two()), "flat FITQ signs"),
-            ("a flat output", load(&[2, 2048], &[256], None, two()), "flat FITQ signs"),
+            ("a flat output", load(&[32, 128], &[256], None, two()), "flat FITQ signs"),
             ("a flat input", load(&[4096], &[2, 128], None, two()), "flat FITQ signs"),
-            ("another format", load(&[2, 2048], &[2, 128], record(2048, 128), Some(serde_json::json!(4))),
+            ("another format", load(&[32, 128], &[2, 128], record(128, 128), Some(serde_json::json!(4))),
                 "is not a format this build reads"),
-            ("F16 in format 3", load(&[2, 2048], &[2, 128], record(2048, 128), Some(serde_json::json!(3))), "requires F32"),
-            ("a wide output", load(&[2, 2048], &[1, 256], record(2048, 256), two()), "output rotation of 256"),
+            ("F16 in format 3", load(&[32, 128], &[2, 128], record(128, 128), Some(serde_json::json!(3))), "requires F32"),
+            ("a wide output", load(&[32, 128], &[1, 256], record(128, 256), two()),
+                "FITQ output rotation of 256: CuteAFD runs 128-wide output rotations only (technical limit)"),
             ("no power of two", load(&[4, 1024 + 512], &[2, 128], None, two()), "FITQ signs of shape"),
-            ("a width below 128", load(&[64, 64], &[2, 128], record(64, 128), two()), "FITQ signs of shape"),
+            ("a width below 128", load(&[64, 64], &[2, 128], record(64, 128), two()), "FITQ input rotation of 64"),
         ] {
             let error = result.expect_err(case);
             assert!(error.contains(reason), "{case}: {error}");
