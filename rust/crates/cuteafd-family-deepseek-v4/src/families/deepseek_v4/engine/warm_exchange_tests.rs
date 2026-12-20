@@ -28,10 +28,10 @@ fn the_capture_pass_runs_no_eager_peer_operation() {
     let peer_segment = body(engine, "fn peer_segment(", "fn post(");
     assert!(peer_segment.contains("self.peer_post(layer - 1, lane, 0, w1, rows, Close::Post)?;"));
     assert!(peer_segment.contains("self.peer_front(layer, tables, lane, 0, w1, rows, phase, Pre::Run)"));
-    assert!(peer_segment.contains("self.replay_on(1, key, segment)"));
+    assert!(peer_segment.contains("self.replay_on(1, key, Some(tables), segment)"));
     let replay = body(engine, "fn replay_on(", "fn peer_segment(");
     let peer_experts = body(engine, "fn peer_experts(", "fn expert_key(");
-    assert!(peer_experts.contains("self.replay_on(1, self.tp2_key(layer, t, index), run)"));
+    assert!(peer_experts.contains("self.replay_on(1, self.tp2_key(layer, t, index), None, run)"));
     // A capture pass never runs a body it recorded.
     assert_eq!(replay.matches("if self.capture_only.get() { return Ok(()); }").count(), 5);
     // The warm expert dispatch posts no Spark request and lands no wave.

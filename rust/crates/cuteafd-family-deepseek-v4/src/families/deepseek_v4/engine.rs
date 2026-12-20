@@ -327,6 +327,22 @@ struct GraphKey {
 }
 
 impl GraphKey {
+    // Attribute one bank refusal, not one per logical segment or layer. Group
+    // by the startup geometry and actual attention path. C4 alone cannot tell
+    // the two class-1 steps apart. Experts and tail never use bucket rows.
+    fn note_spanning_miss(self, site: crate::shared::decode_graph::MissSite, tables: Option<&StepTables>) {
+        use crate::shared::decode_graph::{device::Cycle, note_eager_in};
+        if !matches!(site.cycle, Cycle::Decode | Cycle::Verify) { return; }
+        let shape = match tables {
+            Some(tables) => {
+                let end = if tables.c128_groups == 0 { "win" } else { "last" };
+                format!("bucket={} c4_width_class={} end={end} attention={}", self.rows, self.table_width, self.attention)
+            }
+            None => format!("exact_rows={} kind={}", self.rows, self.attention),
+        };
+        note_eager_in("deepseek_v4", &shape, Some(site), || format!("first eager key: {self:?}"));
+    }
+
     fn coverage_segments(self, rank: usize, skip_routed: bool, tp2_layer: bool,
         draft_ready: bool, last_layer: usize, tap_layers: &[usize],
         mut record: impl FnMut(usize, &'static str)) {
@@ -1407,7 +1423,7 @@ impl<'a> Engine<'a> {
                 if self.mixed_attention(weights.ratio, tables) {
                     self.coverage_legacy(0, key, crate::shared::decode_graph::census::Launch::Eager, "mixed-c128");
                     segment()?;
-                } else { self.replay_on(0, key, segment)?; }
+                } else { self.replay_on(0, key, Some(tables), segment)?; }
                 if bucketed && previous > 0 && mode.segments_run() {
                     // Stream a still holds the previous layer's output: the segment's
                     // attention writes stream b. Exact rows, ordered after the replay.
@@ -1522,11 +1538,11 @@ impl<'a> Engine<'a> {
     /// Launches `segment` through a captured graph for `key`, capturing it the
     /// first time.
     fn replay(&self, key: GraphKey, segment: impl Fn() -> Result<()>) -> Result<()> {
-        self.replay_on(0, key, segment)
+        self.replay_on(0, key, None, segment)
     }
 
     /// [`Self::replay`] on rank `rank`'s stream (its own graphs).
-    fn replay_on(&self, rank: usize, key: GraphKey, segment: impl Fn() -> Result<()>) -> Result<()> {
+    fn replay_on(&self, rank: usize, key: GraphKey, tables: Option<&StepTables>, segment: impl Fn() -> Result<()>) -> Result<()> {
         self.require_live()?;
         let mut key = key;
         if let Some(tp2) = &self.tp2 {
@@ -1557,13 +1573,20 @@ impl<'a> Engine<'a> {
             return self.on(rank, || unsafe { crate::shared::decode_graph::launch(&self.library, raw, stream, graphs.borrow().launch_tally()) });
         }
         let pinned = self.graph_pinned(&key);
-        let mut ticket = match graphs.borrow_mut().cache_ticket(&key, pinned, None) {
+        let ticket = graphs.borrow_mut().cache_ticket(&key, pinned, None);
+        let mut ticket = match ticket {
             Some(ticket) => ticket,
             None => {
                 self.graph_eager.set(self.graph_eager.get() + 1);
                 // Warming captures only: running the body here would execute
                 // uninitialized routes or wait for peer work nobody queued.
                 if self.capture_only.get() { return Ok(()); }
+                // Cycle tracking starts after warmup only for enabled reserves.
+                if self.decode_buckets.get() && self.graph_spans() && self.graph_cycles.borrow().is_some() {
+                    if let Some(site) = graphs.borrow().miss_site() {
+                        key.note_spanning_miss(site, tables);
+                    }
+                }
                 self.coverage_legacy(rank, key, crate::shared::decode_graph::census::Launch::Eager, "no-room");
                 return segment();
             }
@@ -1635,7 +1658,7 @@ impl<'a> Engine<'a> {
         if self.mixed_attention(self.peer()?.layers[layer].ratio, tables) {
             self.coverage_legacy(1, key, crate::shared::decode_graph::census::Launch::Eager, "mixed-c128");
             segment()
-        } else { self.replay_on(1, key, segment) }
+        } else { self.replay_on(1, key, Some(tables), segment) }
     }
 
     /// The layer's routed partials + shared expert, reduced, then its `close`
@@ -1734,7 +1757,7 @@ impl<'a> Engine<'a> {
     fn peer_experts(&self, layer: usize, index: usize, w: &Workspace<'_>, t: usize, decode: bool) -> Result<()> {
         if !self.tp2_layer(layer) { return Ok(()); }
         let run = || self.tp2_experts(1, layer, index, w, t, decode);
-        if decode { self.replay_on(1, self.tp2_key(layer, t, index), run) } else { run() }
+        if decode { self.replay_on(1, self.tp2_key(layer, t, index), None, run) } else { run() }
     }
 
     fn expert_key(layer: usize, rows: usize, index: usize) -> GraphKey {
@@ -2880,6 +2903,35 @@ mod coverage_tests {
         assert_eq!(segments(tail, 0, false, true, true),
             vec![(0, "post"), (0, "tap"), (0, "draft-kv"), (0, "head")]);
         assert_eq!(segments(super::GraphKey { previous: 0, ..tail }, 0, true, false, false), vec![(0, "head")]);
+    }
+
+    #[test]
+    fn spanning_misses_distinguish_class_one_endpoints_and_exact_rows() -> anyhow::Result<()> {
+        use crate::shared::decode_graph::{device::Cycle, missing_variants, MissSite};
+        use super::{metadata, GraphKey, PoolShape};
+        let mut site = MissSite { site: "deepseek_v4.segment", device: -907, cycle: Cycle::Decode };
+        let pool = PoolShape::new(2, 4096, 512);
+        let key = GraphKey { layer: 3, rows: 16, chunked: true, attention: "c4",
+            table_width: 1, table_stride: 1, previous: 1, tp2_broadcast: false, exchange_f32: false };
+        for end in [metadata::prewarm_window_position(), metadata::prewarm_last_position(1)] {
+            let tables = metadata::prewarm_step(&pool, 16, 1, end, 2048, 1024)?;
+            key.note_spanning_miss(site, Some(&tables));
+            site.cycle = Cycle::Verify;
+            GraphKey { layer: 4, ..key }.note_spanning_miss(site, Some(&tables));
+        }
+        let tail = GraphKey { attention: "tail", rows: 13, table_width: 0, table_stride: 0, ..key };
+        tail.note_spanning_miss(site, None);
+        site.cycle = Cycle::Other;
+        tail.note_spanning_miss(site, None);
+        let variants: Vec<_> = missing_variants().into_iter().filter(|v| v.device == Some(site.device)).collect();
+        assert_eq!(variants.len(), 3);
+        assert_eq!(variants[0].shape, "bucket=16 c4_width_class=1 end=win attention=c4");
+        assert_eq!(variants[0].cycles, [(Cycle::Decode, 1), (Cycle::Verify, 1)]);
+        assert_eq!(variants[1].shape, "bucket=16 c4_width_class=1 end=last attention=c4");
+        assert_eq!(variants[1].runs, 2);
+        assert_eq!(variants[2].shape, "exact_rows=13 kind=tail");
+        assert_eq!(variants[2].runs, 1);
+        Ok(())
     }
 
     #[test]
