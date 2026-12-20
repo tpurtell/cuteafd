@@ -498,7 +498,6 @@ impl<'r, 'a> ErgoPrefix<'r, 'a> {
                 .restore(p.slot as u64, len as u64, mark.0 as u64)?
         };
         let mut copy = Vec::new();
-        let mut open = Vec::new();
         for (rank, cache) in self.ranks.iter().enumerate() {
             let at = |at: StateAt, bytes| -> Result<Buffer> {
                 let (owner, offset) = match at {
@@ -510,29 +509,40 @@ impl<'r, 'a> ErgoPrefix<'r, 'a> {
             for c in &plan {
                 copy.push((rank, at(c.destination, c.bytes)?, at(c.source, c.bytes)?));
             }
-            if let Some(bank) = self.state.staging {
-                let live = cache.staging.as_ref().context("Ergo prefix staging absent")?.buffer;
-                let slot = bank.offset(p.slot, 0).context("Ergo prefix staging slot")?;
-                let sliding = usize::try_from(self.state.sliding_mark_bytes()?)?;
-                let offset = (mark.0 as usize).checked_mul(self.mark_bytes)
-                    .and_then(|v| v.checked_add(sliding))
-                    .context("Ergo open-page mark offset")?;
-                open.push((rank, cache.device.library, bank.mark_segment(),
-                    prefix::view(live, slot, bank.slot_bytes()?)?,
-                    prefix::view(self.marks[rank].buffer, offset, bank.slot_bytes()?)?));
+        }
+        // Build and check every SWA and staging view before publishing any work.
+        // Only the TP1 writer has open pages. No partial-rank BMS transfers.
+        if let Some(bank) = self.state.staging {
+            let [cache] = self.ranks else { anyhow::bail!("Ergo BMS prefix requires a single rank") };
+            ensure!(cache.layout.staging == Some(bank), "Ergo prefix staging differs from the admitted bank");
+            let live = cache.staging.as_ref().context("Ergo prefix staging absent")?.buffer;
+            let slot = bank.offset(p.slot, 0).context("Ergo prefix staging slot")?;
+            let sliding = usize::try_from(self.state.sliding_mark_bytes()?)?;
+            let segment = bank.mark_segment();
+            let bytes = segment.checked_bytes().context("Ergo open-page segment overflow")?;
+            ensure!(sliding.checked_add(bytes) == Some(self.mark_bytes),
+                "Ergo open-page segment differs from the admitted mark");
+            let offset = (mark.0 as usize).checked_mul(self.mark_bytes)
+                .and_then(|v| v.checked_add(sliding))
+                .context("Ergo open-page mark offset")?;
+            let live = prefix::view(live, slot, bytes)?;
+            let saved = prefix::view(self.marks[0].buffer, offset, bytes)?;
+            if capture {
+                // Capture into the unpublished mark first. The shared helper
+                // zeroes stale rows, and a failure prevents SWA submission.
+                // SAFETY: the bank and mark stay live through the copy drain.
+                unsafe { crate::shared::bms_kernels::copy_open_page(
+                    &self.copies, cache.device.library, 0, segment, live, saved, len, true,
+                ).context("capturing Ergo open-page staging")? };
+            } else {
+                // Restore the complete saved segment (including zeroed rows)
+                // and the SWA windows under a single reader fence.
+                copy.push((0, live, saved));
             }
         }
-        // SAFETY: the views are checked against retained rank owners and the
-        // copy engine fences every reader stream before and after the copies.
-        unsafe { self.copies.copy_d2d(&copy)? };
-        for (rank, library, segment, live, saved) in open {
-            // SAFETY: the same readers protect the rank's staging and retained
-            // mark arena. Capture zeroes stale rows before publishing the mark.
-            unsafe { crate::shared::bms_kernels::copy_open_page(
-                &self.copies, library, rank, segment, live, saved, len, capture,
-            )? };
-        }
-        Ok(())
+        // SAFETY: the disjoint views belong to retained rank owners. Each
+        // source/destination pair was built with the same checked byte count.
+        unsafe { self.copies.copy_d2d(&copy) }.context("copying Ergo positional state")
     }
     fn snapshot_owners(&self) -> Vec<Rc<Allocation<'a>>> {
         self.ranks
@@ -710,11 +720,15 @@ impl PrefixFamily for ErgoPrefix<'_, '_> {
     }
     fn copy_rows(&self, tail: TailCopy) -> Result<(), BoxError> {
         if tail.rows > PAGE_ROWS as usize
-            || (tail.rows != 0 && tail.from == tail.to)
             || (tail.from as usize) >= self.ranks[0].pages
             || (tail.to as usize) >= self.ranks[0].pages
         {
             return Err("Ergo tail copy outside admitted pool".into());
+        }
+        // A same-page refresh preserves every byte. Never enqueue overlapping
+        // source and destination ranges on the prefix copy stream.
+        if tail.from == tail.to || tail.rows == 0 {
+            return Ok(());
         }
         let mut copy = Vec::new();
         for (rank, r) in self.ranks.iter().enumerate() {
@@ -789,7 +803,7 @@ mod tests {
             let ranks = [RankCache::allocate(device, &cfg, &layout, 2, 4)?];
             let rank = &ranks[0];
             let readers = vec![vec![Reader { device: 0, stream: stream.raw }]];
-            let family = ErgoPrefix::new(&cfg, &ranks, readers, 2, PrefixDraft::new(None))?;
+            let mut family = ErgoPrefix::new(&cfg, &ranks, readers, 2, PrefixDraft::new(None))?;
             assert_eq!(family.layout().open_page, cuteafd_core::prefix::OpenPageRows::CarriedByMark);
             assert_eq!(family.layout().mark_bytes, layout.total_mark_bytes as usize);
             assert_eq!(family.page_segments(1).iter().map(|s| s.bytes).sum::<usize>(), family.layout().page_bytes);
@@ -838,12 +852,37 @@ mod tests {
                 }
                 assert_eq!(read(destination)?, expected);
             }
+            // A malformed staging segment cannot partially update either
+            // the live rings on restore or the saved SWA window on capture.
+            let source = Placement { slot: 0, pages: vec![0, 1], len: 77 };
+            let mut restored = Placement { slot: 1, pages: vec![2, 3], len: 0 };
+            library.copy_h2d(original, &bytes)?;
+            family.capture(MarkSlot(1), &source, source.len)?;
+            family.drain()?;
+            library.cuda_zero_bytes(swa_source, swa_source.bytes)?;
+            library.cuda_zero_bytes(swa_target, swa_target.bytes)?;
+            library.copy_h2d(destination, &poison)?;
+            family.mark_bytes -= 1;
+            let error = family.restore(Some(MarkSlot(1)), &mut restored, source.len).unwrap_err();
+            assert!(error.to_string().contains("admitted mark"));
+            assert_eq!(restored.len, 0);
+            assert!(family.capture(MarkSlot(1), &source, source.len).is_err());
+            family.drain()?;
+            assert!(read(swa_target)?.iter().all(|&b| b == 0));
+            assert_eq!(read(destination)?, poison);
+            family.mark_bytes += 1;
+            family.restore(Some(MarkSlot(1)), &mut restored, source.len)?;
+            family.drain()?;
+            assert_eq!(read(swa_target)?, &bytes[..swa_source.bytes]);
             let pool = rank.layer(full_layers[1])?;
             let source = prefix::view(pool, layout.page_bytes, layout.page_bytes)?;
             let target = prefix::view(pool, 3 * layout.page_bytes, layout.page_bytes)?;
             let records = 64 * layout.record_bytes as usize;
             assert!(records < layout.page_bytes);
             library.copy_h2d(source, &bytes[..source.bytes])?;
+            family.copy_rows(TailCopy { from: 1, to: 1, rows: 63, owner: None })?;
+            assert_eq!(read(source)?, &bytes[..source.bytes]);
+            assert!(family.copy_rows(TailCopy { from: 4, to: 4, rows: 63, owner: None }).is_err());
             for rows in [1, 63, 64] {
                 library.cuda_zero_bytes(target, target.bytes)?;
                 family.copy_rows(TailCopy { from: 1, to: 3, rows, owner: None })?;

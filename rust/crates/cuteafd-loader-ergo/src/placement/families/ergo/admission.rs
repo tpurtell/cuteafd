@@ -1147,10 +1147,8 @@ impl<'a> ProductionInput<'a> {
             let stride = cache.geometry.ranks[gpu].persistent_unit_bytes;
             let full_layers = cfg.attention.iter().filter(|kind| **kind == ErgoAttention::Full).count() as u64;
             if full_layers > 0 {
-                let records = full_layers
-                    .checked_mul(PAGE_ROWS)
-                    .ok_or(Refusal::Overflow("Ergo full-layer KV"))?;
-                if records.checked_mul(cache.record_bytes) != Some(stride) {
+                // Check physical pages. Token counts alone omit BMS block headers.
+                if full_layers.checked_mul(cache.page_bytes as u64) != Some(stride) {
                     return Err(invalid("packed full-layer KV page differs from the cache layout"));
                 }
                 let id = format!("ergo.kv.{gpu}");
@@ -1171,6 +1169,8 @@ impl<'a> ProductionInput<'a> {
                 pool.byte_extent(curve)?;
                 components.push(pool);
                 if let cuteafd_core::GqaRowServingLayout::Fp8 = full_format {
+                    let records = full_layers.checked_mul(PAGE_ROWS)
+                        .ok_or(Refusal::Overflow("Ergo full-layer KV"))?;
                     let payload = cuteafd_core::GqaRowKvLayout::Fp8
                         .payload_bytes(cfg.kv_heads / gpus, cfg.head_dim) as u64;
                     // Records are contiguous at one stride across the layer-major
@@ -2219,7 +2219,8 @@ mod tests {
             let (kv, template) = owner(&format!("ergo.kv.{gpu}")).expect("packed KV pool");
             assert!(template.view.is_none());
             let stride = cache.geometry.ranks[gpu].persistent_unit_bytes;
-            assert_eq!(stride, full_layers * PAGE_ROWS * cache.record_bytes);
+            assert_eq!(stride, full_layers * cache.page_bytes as u64);
+            assert_eq!(cache.page_bytes as u64, PAGE_ROWS * cache.record_bytes, "ordinary pages have no header plane");
             for pages in [1u64, 7, 4096] {
                 let request = pages * stride;
                 let rounded = if request > 1 << 20 { request.next_multiple_of(SM120_ALLOCATION_GRANULARITY_BYTES) } else { request };

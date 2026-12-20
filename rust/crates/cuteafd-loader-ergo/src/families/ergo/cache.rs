@@ -33,7 +33,8 @@ pub struct ErgoCacheLayout {
     pub sliding_format: GqaRowServingLayout,
     pub record_bytes: u64,
     pub sliding_record_bytes: u64,
-    /// Physical layer page stride, including the trailing BMS headers.
+    /// One physical layer page. Ordinary pages hold only the token records.
+    /// BMS pages also carry trailing block headers.
     pub page_bytes: usize,
     /// Admitted full-attention open pages, separate from the SWA rings.
     pub staging: Option<BmsStaging>,
@@ -68,8 +69,9 @@ impl ErgoCacheLayout {
         Self::storage(cfg, ranks, full_format, sliding_format, None)
     }
 
-    /// Storage for the TP1 exact-row writer and prefix cache only. Launch and
-    /// placement still require a complete native set through `with_formats`.
+    /// Storage for the TP1 exact-row writer and prefix cache only. This does
+    /// not admit a deployment. Placement and launch must use `with_formats`
+    /// until the native writer, seals and reader have qualified together.
     pub fn for_bms_writer(
         cfg: &ErgoConfig,
         full_format: GqaRowServingLayout,
@@ -87,7 +89,11 @@ impl ErgoCacheLayout {
         }
         let channels = layout.channels(cfg.kv_heads, cfg.head_dim, cfg.head_dim);
         let bank = BmsStaging::new(slots, cfg.full_layers(), channels, decode_rows)
-            .map_err(|_| invalid("invalid Ergo staging or decode crosses a seal"))?;
+            .map_err(|error| match error {
+                cuteafd_core::BmsError::Overflow { .. } => CacheGeometryError::Overflow("Ergo open-page staging"),
+                cuteafd_core::BmsError::DecodeRows(_) => invalid("Ergo BMS decode rows exceed the 64-row seal"),
+                _ => invalid("invalid Ergo open-page staging"),
+            })?;
         Self::storage(cfg, 1, full_format, sliding_format, Some(bank))
     }
 
@@ -210,10 +216,20 @@ impl ErgoStateLayout {
         if sequences == 0 {
             return Err(invalid("no sequence slots"));
         }
-        if cache.staging.is_some() != cache.full_format.bms_layout().is_some()
-            || cache.staging.is_some_and(|bank| bank.slots as u64 != sequences || bank.layers != cfg.full_layers())
-        {
-            return Err(invalid("Ergo open pages differ from admitted slots or layers"));
+        match (cache.full_format.bms_layout(), cache.staging) {
+            (Some(_), None) => return Err(invalid("Ergo BMS full-attention format requires open-page staging")),
+            (None, Some(_)) => return Err(invalid("Ergo ordinary full-attention format cannot use open-page staging")),
+            (Some(format), Some(bank)) => {
+                if cache.ranks != 1 || format.rotated()
+                    || bank.channels != format.channels(cfg.kv_heads, cfg.head_dim, cfg.head_dim)
+                {
+                    return Err(invalid("Ergo staging does not match the TP1 BMS writer format"));
+                }
+                if bank.slots as u64 != sequences || bank.layers != cfg.full_layers() {
+                    return Err(invalid("Ergo open pages differ from admitted slots or layers"));
+                }
+            }
+            (None, None) => {}
         }
         let sliding = cfg
             .attention
@@ -452,21 +468,37 @@ mod tests {
         use GqaRowServingLayout::*;
         let cfg = ErgoConfig::from_hf(&crate::plan::testing::ergo_config()).unwrap();
         let ordinary = ErgoCacheLayout::new(&cfg, 1).unwrap();
+        let slots = 3;
         let writer = |format, sliding, slots, rows| ErgoCacheLayout::for_bms_writer(&cfg, format, sliding, slots, rows);
         for (format, channels) in [(I4m, 2048), (I8I4m, 1024)] {
-            let cache = writer(format, I8, 3, 64).unwrap();
-            let state = ErgoStateLayout::new(&cfg, &cache, 3).unwrap();
+            let cache = writer(format, I8, slots, 64).unwrap();
+            let state = ErgoStateLayout::new(&cfg, &cache, slots as u64).unwrap();
             let rank = &cache.geometry.ranks[0];
             let open = cfg.full_layers() as u64 * PAGE_ROWS * channels * 2;
-            assert_eq!(state.staging.unwrap().owner().unwrap().bytes, 3 * open);
-            assert_eq!(state.mark_bytes().unwrap(), ordinary.total_mark_bytes + open);
-            assert_eq!(rank.retained_mark_bytes, cache.total_mark_bytes + 16);
-            assert_eq!(rank.active_state_per_sequence_bytes, state.active_bytes().unwrap() / 3 + open + 16);
-            assert_eq!(rank.persistent_unit_bytes, cfg.full_layers() as u64 * cache.page_bytes as u64);
+            let swa_row = cfg.sliding_layers() as u64 * cache.sliding_record_bytes;
+            let mark = swa_row * cfg.window as u64 + open;
+            assert_eq!(state.staging.unwrap().owner().unwrap().bytes, slots as u64 * open);
+            assert_eq!(state.mark_bytes().unwrap(), mark);
+            assert_eq!(cache.total_mark_bytes, mark * cache.ranks as u64);
+            assert_eq!(rank.retained_mark_bytes, mark + 16);
+            assert_eq!(rank.active_state_per_sequence_bytes, swa_row * cache.ring.rows + open + 16);
+            let page = cuteafd_core::BmsPageLayout::gqa_rows(format.bms_layout().unwrap(),
+                cfg.kv_heads, cfg.head_dim, cfg.head_dim, PAGE_ROWS as usize);
+            assert_eq!(rank.persistent_unit_bytes, cfg.full_layers() as u64 * page.stride() as u64);
             assert_ne!(cache.prefix_identity(&cfg), ordinary.prefix_identity(&cfg));
-            assert!(ErgoStateLayout::new(&cfg, &cache, 4).is_err());
-            assert!(writer(format, I4m, 3, 64).is_err());
-            assert!(writer(format, I8, 3, 65).is_err());
+            let mismatch = |layout: &ErgoCacheLayout, n| ErgoStateLayout::new(&cfg, layout, n).unwrap_err().to_string();
+            assert!(mismatch(&cache, slots as u64 + 1).contains("slots or layers"));
+            let mut missing = cache.clone();
+            missing.staging = None;
+            assert!(mismatch(&missing, slots as u64).contains("requires open-page staging"));
+            let mut unexpected = ordinary.clone();
+            unexpected.staging = cache.staging;
+            assert!(mismatch(&unexpected, slots as u64).contains("cannot use open-page staging"));
+            let mut wrong = cache.clone();
+            wrong.staging.as_mut().unwrap().channels /= 2;
+            assert!(mismatch(&wrong, slots as u64).contains("TP1 BMS writer format"));
+            assert!(writer(format, I4m, slots, 64).is_err());
+            assert!(writer(format, I8, slots, 65).unwrap_err().to_string().contains("64-row seal"));
             assert!(writer(format, I8, 0, 64).is_err());
         }
         for format in [Bf16, I8, I4, I8I4, I4mr, I8I4mr] {
