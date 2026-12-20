@@ -95,6 +95,15 @@ every layer, by default half of the matrices at each width. A target that does n
 matrices is refused, with the nearest valid ones. The package is named by both widths and the mean
 (`-FITQp-K3-4M3P5-MC`), and `expert_bits` is then the width of a drafter's experts.
 
+A `fitq2` recipe writes several packages from one pass: each `expert_widths` entry is one to three FITQ 2.0 widths and
+makes one package, and `expert_target` is one number or one per entry. Run 1 for Qwen4 is
+`expert_widths = [[2.5, 3.5], [3.5, 4.5], [3.5]]` with `expert_target = [3, 4, 3.5]`: `-FITQ2-3bpw`, `-FITQ2-4bpw` and
+`-FITQ2-K3.5`, each with the fq6 core. Each mix meets its target exactly in every layer (`allocate.Ladder`): units rise
+one width at a time by predicted error drop per bit (the prediction times `2^-2b`), freely over the whole layer. A
+plain entry rides along at its one width. Every (matrix, code) and every core matrix is encoded once and written into
+every package that takes it, and the run ends with `verify-fitq2` on each package (receipt
+`RUN_ROOT/packages/<name>/verify-fitq2.json`); `mcq verify` does not take fitq2 recipes.
+
 A pilot has its own recipe file, identical except `output = ".../<run>/pilot/output"`. `output` and `source` are locations and are not part of the numeric identity (`Recipe.identity` in `mcq/cli.py`).
 
 ## Commands
