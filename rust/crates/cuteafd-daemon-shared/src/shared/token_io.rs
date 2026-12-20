@@ -218,7 +218,7 @@ impl<'a> TokenEmbedding<'a> {
         during: impl FnOnce() -> Result<T>,
         mut allocate: impl FnMut(&str, usize) -> Result<crate::shared::memory::device::Allocation<'a>>,
     ) -> Result<(Self, T)> {
-        let _memory_scope = cuteafd_ffi::memory_ledger::scope("embedding");
+        let embedding_scope = cuteafd_ffi::memory_ledger::scope("embedding");
         let file = std::fs::File::open(&source.path).with_context(|| format!("opening {}", source.path.display()))?;
         if placement == EmbedPlacement::Host {
             if let Some(snapshot) = &source.snapshot {
@@ -251,6 +251,12 @@ impl<'a> TokenEmbedding<'a> {
             && table.is_host() == (placement == EmbedPlacement::Host)
             && (table.is_host() || table.buffer().device_id == device), "embedding allocation differs from request");
         let (address, started) = (table.buffer().ptr as usize, std::time::Instant::now());
+        // The callback loads unrelated rank resources (including Muse KV and
+        // workspaces). Restore the caller's scope before either path invokes it.
+        let during = || {
+            drop(embedding_scope);
+            during()
+        };
         // Record both residency kinds on the caller before starting workers.
         let record = crate::shared::experts::rtx::dense::is_recording();
         let result = if record {
@@ -1693,6 +1699,12 @@ mod tests {
         assert_eq!(combined.operands.iter().map(|operand| operand.device).collect::<Vec<_>>(), [1, 0]);
         assert_eq!(peer_embedding.owner().id, 1);
         assert_eq!(model.buffer.device_id, 0);
+        let live = cuteafd_ffi::memory_ledger::allocations();
+        let scope = |buffer: &CuteafdDeviceBuffer| live.iter()
+            .find(|row| row.address == buffer.ptr as usize && row.key.device == buffer.device_id)
+            .map(|row| row.key.scope);
+        assert_eq!(scope(&peer_embedding.table.buffer()), Some("embedding"));
+        assert_eq!(scope(&model.buffer), Some(crate::shared::memory::TEST.owner));
         std::fs::write(&path, [vec![0xcc; 7], payload.clone()].concat())?;
         dense::fill_records_by_mount(&library, &combined, |_| std::ptr::null_mut())?;
         devices[1].run(|| -> Result<()> { assert_eq!(read(&peer_embedding)?, payload); Ok(()) })?;
