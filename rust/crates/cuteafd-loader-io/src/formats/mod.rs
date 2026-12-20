@@ -7,6 +7,7 @@ pub mod exl3_contract;
 pub mod exl3_format;
 pub mod exl3_storage;
 pub mod expert_format;
+pub mod fitq2;
 pub mod mapped_preload;
 pub mod mapped_table;
 pub mod mapped_warm;
