@@ -87,6 +87,7 @@ pub fn index_path(snapshot: &Path) -> Result<PathBuf> {
 
 impl CheckpointFormat {
     pub fn detect_view(view: &CheckpointView) -> Result<Self> {
+        if view.fitq2().is_some() { return Ok(Self::HfIndexed); }
         if view.is_native_exlr8_v4() {
             return Ok(Self::Exlr8V4);
         }
@@ -425,6 +426,7 @@ impl Checkpoint {
     pub fn inventory_view(view: &CheckpointView) -> Result<Self> {
         let snapshot = view.snapshot();
         let mut checkpoint = Self::open_view_filtered(view, None, |_| false, None)?;
+        if view.fitq2().is_some() { return Ok(checkpoint); }
         let native = view.native_core_names().collect::<BTreeSet<_>>();
         let mut required = BTreeMap::<String, BTreeSet<String>>::new();
         for name in &native {
@@ -535,6 +537,23 @@ impl Checkpoint {
         supplemental: SupplementalHeaders, mut validation: Option<&mut Result<(), String>>) -> Result<Self> {
         let snapshot = view.snapshot();
         let config = view.config()?;
+        if let Some(manifest) = view.fitq2() {
+            let mut tensors = Vec::new();
+            let mut seen = BTreeSet::new();
+            let mut shard_bytes = 0;
+            for record in manifest.records.values() {
+                for meta in record.parts.values().filter(|part| needed(&part.name)) {
+                    if seen.insert(&record.shard) {
+                        shard_bytes += snapshot.join(&record.shard).metadata()?.len();
+                    }
+                    tensors.push(CheckpointTensor { shard: record.shard.clone(), meta: meta.clone() });
+                }
+            }
+            tensors.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
+            return Ok(Self { view: Some(view.clone()), snapshot: snapshot.into(), config,
+                quantize_config: None, weight_map: view.weight_map().context("missing FITQ index")?.clone(),
+                tensors, missing_shards: Vec::new(), shard_bytes });
+        }
         match CheckpointFormat::detect_view(view)? {
             CheckpointFormat::Exlr8 => {
                 let mut checkpoint = super::exlr8::inventory(snapshot, config, needed)?;

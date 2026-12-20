@@ -2,6 +2,7 @@
 use super::{mc::{EngramFp8, Exl3CodebookDeclaration, Manifest, ReplyRef, MC_MANIFEST}, CoreView};
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
+use cuteafd_loader_io::formats::fitq2;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, io::Read, path::{Path, PathBuf}, sync::Arc};
@@ -12,6 +13,7 @@ pub const FP8_RECIPE: &str = "row-major-e4m3-f32-block128-rne-amax448-qualified-
 #[derive(Debug, Clone)]
 pub struct CheckpointView {
     snapshot: PathBuf,
+    fitq2: Option<Arc<fitq2::Manifest>>,
     hybrid_codec: Option<super::Exlr8Codec>,
     exlr8_v4_manifest: Option<crate::plan::exlr8::v4::V4ManifestIdentity>,
     pmul1x: Arc<std::sync::OnceLock<crate::plan::exlr8::pmul1x::Pmul1xCatalog>>,
@@ -101,16 +103,13 @@ fn read_selected_config(
     snapshot: &Path,
     mode: CoreView,
 ) -> Result<(Option<(Manifest, Vec<u8>)>, String, Vec<u8>, Value)> {
+    ensure!(snapshot.extension().is_none_or(|ext| ext != "fitq") || !snapshot.is_file(),
+        "FITQ 1.0 containers are not read");
     let mc = Manifest::read(snapshot)?;
     let variant = mc.as_ref().map(|(manifest, _)| manifest.select(mode)).transpose()?;
     let config_name = variant
         .map_or_else(|| super::plain_config_name(snapshot), |v| v.config.as_str())
         .to_owned();
-    if variant.is_none() && mode != CoreView::Original && mode != CoreView::Fp8Compact {
-        anyhow::bail!(
-            "CORE_VIEW={mode} requires {MC_MANIFEST}; no compact view exists in a plain checkpoint"
-        );
-    }
     let config_bytes = metadata_bytes(&snapshot.join(&config_name))
         .with_context(|| format!("selecting CORE_VIEW={mode}: {config_name}"))?;
     if let Some(variant) = variant {
@@ -118,6 +117,17 @@ fn read_selected_config(
     }
     let config: Value = serde_json::from_slice(&config_bytes)
         .with_context(|| format!("parsing selected CORE_VIEW={mode} config {config_name}"))?;
+    if fitq2::detected(&config) {
+        ensure!(mode == CoreView::Original, "FITQ 2.0 checkpoints have one quantized core; CORE_VIEW is not accepted");
+        ensure!(mc.is_none() && config_name == "config.json", "FITQ 2.0 requires a standalone config.json");
+        fitq2::unique_json(&config_bytes)?;
+        fitq2::check_config(&config)?;
+    }
+    if variant.is_none() && mode != CoreView::Original && mode != CoreView::Fp8Compact {
+        anyhow::bail!(
+            "CORE_VIEW={mode} requires {MC_MANIFEST}; no compact view exists in a plain checkpoint"
+        );
+    }
     if let Some(text) = config.pointer("/text_config/quantization_config") {
         let top = &config["quantization_config"];
         if top["codebook"] == "fitq" || text["codebook"] == "fitq" {
@@ -260,7 +270,12 @@ impl CheckpointView {
         )?;
         let index_name = variant.map(|v| Ok(v.index.clone()))
             .unwrap_or_else(|| super::index_name_for_config(snapshot, &config_name, &config))?;
-        let quant_names: Vec<String> = if let Some(variant) = variant { vec![variant.quantize.clone()] }
+        let native_fitq = fitq2::detected(&config);
+        if native_fitq {
+            ensure!(index_name == fitq2::INDEX && hybrid_codec.is_none() && exlr8_v4_manifest.is_none(),
+                "FITQ 2.0 requires its standard safetensors index");
+        }
+        let quant_names: Vec<String> = if native_fitq { Vec::new() } else if let Some(variant) = variant { vec![variant.quantize.clone()] }
             else { ["quantize_config.json", "quantization_config.json", "hf_quant_config.json"].into_iter()
                 .filter(|name| snapshot.join(name).is_file()).map(str::to_owned).collect() };
         let allowed_quant = if variant.is_some() { quant_names.clone() } else {
@@ -306,7 +321,21 @@ impl CheckpointView {
             bind(name, &bytes);
             if name != config_name && quantize_config.is_none() { quantize_config = Some(Arc::new(value)); }
         }
-        let weight_map = if snapshot.join(&index_name).is_file() {
+        let mut fitq2 = None;
+        let weight_map = if native_fitq {
+            let manifest = metadata_bytes(&snapshot.join(fitq2::MANIFEST))?;
+            let index = metadata_bytes(&snapshot.join(fitq2::INDEX))?;
+            bind(fitq2::MANIFEST, &manifest);
+            bind(fitq2::INDEX, &index);
+            let path = snapshot.join(fitq2::ADDENDUM);
+            let extra = path.try_exists()?.then(|| metadata_bytes(&path)).transpose()?;
+            if let Some(bytes) = &extra { bind(fitq2::ADDENDUM, bytes); }
+            let parsed = fitq2::Manifest::read(snapshot, &manifest, &index, extra.as_deref())?;
+            let weights = parsed.records.values().flat_map(|r| r.parts.values()
+                .map(|part| (part.name.clone(), r.shard.clone()))).collect();
+            fitq2 = Some(Arc::new(parsed));
+            Some(Arc::new(weights))
+        } else if snapshot.join(&index_name).is_file() {
             #[derive(Deserialize)]
             struct Index { #[serde(deserialize_with = "super::unique_map")] weight_map: BTreeMap<String, String> }
             let bytes = metadata_bytes(&snapshot.join(&index_name))?;
@@ -347,8 +376,10 @@ impl CheckpointView {
         }
         let engram_fp8 = mc.as_ref().and_then(|(m, _)| m.engram_fp8.clone()).map(Arc::new);
         let exl3_codebook = mc.as_ref().and_then(|(m, _)| m.exl3_codebook.clone());
-        let reply_ref = mc.as_ref().and_then(|(m, _)| m.reply_ref.clone()).map(Arc::new);
-        Ok(Self { snapshot: snapshot.into(), hybrid_codec, exlr8_v4_manifest, pmul1x: Arc::default(), dense_checksums: Arc::default(), mode, original_core_dtype: mc.as_ref().map(|(m, _)| m.original_core_dtype.clone()), config_name, index_name,
+        let reply_ref = if let Some(extra) = fitq2.as_ref().and_then(|f| f.addendum.as_ref()) {
+            ReplyRef::from_fitq(extra, weight_map.as_deref().context("missing FITQ index")?)?.map(Arc::new)
+        } else { mc.as_ref().and_then(|(m, _)| m.reply_ref.clone()).map(Arc::new) };
+        Ok(Self { snapshot: snapshot.into(), fitq2, hybrid_codec, exlr8_v4_manifest, pmul1x: Arc::default(), dense_checksums: Arc::default(), mode, original_core_dtype: mc.as_ref().map(|(m, _)| m.original_core_dtype.clone()), config_name, index_name,
             quant_names, fingerprint: format!("{:x}", hash.finalize()), config: Arc::new(config),
             quantize_config, weight_map, fp8_tensors: Arc::new(fp8_tensors), engram_fp8, exl3_codebook,
             reply_ref, metadata_digests, companion: None, replaced: Arc::default(),
@@ -382,6 +413,8 @@ impl CheckpointView {
 
     /// This checkpoint's own tensors that [`Self::companion`] replaces: name -> shard.
     pub fn replaced(&self) -> &BTreeMap<String, String> { &self.replaced }
+
+    pub fn fitq2(&self) -> Option<&fitq2::Manifest> { self.fitq2.as_deref() }
 
     pub fn hybrid_codec(&self) -> Option<super::Exlr8Codec> { self.hybrid_codec }
 
@@ -509,6 +542,7 @@ mod tests {
     #[test]
     fn dense_block_checksums_propagates_poisoned_lock_as_error() {
         let view = CheckpointView {
+            fitq2: None,
             snapshot: PathBuf::from("/unused"),
             hybrid_codec: Some(super::super::Exlr8Codec::Pmul1xF16K1p5),
             exlr8_v4_manifest: Some(crate::plan::exlr8::v4::V4ManifestIdentity {

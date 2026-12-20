@@ -263,6 +263,14 @@ pub struct ReplyRef {
 }
 
 impl ReplyRef {
+    pub(super) fn from_fitq(extra: &serde_json::Value, weights: &BTreeMap<String, String>) -> Result<Option<Self>> {
+        if extra["reply_ref"].is_null() { return Ok(None); }
+        let entry: Self = serde_json::from_value(extra["reply_ref"].clone())?;
+        entry.validate(&serde_json::from_value(extra["source"].clone())?)?;
+        entry.check_index(weights)?;
+        Ok(Some(entry))
+    }
+
     /// `(down_input_mean F32 [E, I], rows I32 [E])` tensor names of one routed layer.
     pub fn tensor_names(layer: usize) -> (String, String) {
         let stem = format!("model.layers.{layer}.mlp.experts.reply_ref");

@@ -187,7 +187,7 @@ pub(super) fn read(dir: &Path, root: &Value, index: &Value) -> Result<BTreeMap<S
                     name: key,
                     dtype: DType::from_safetensors(&h.dtype),
                     shape: h.shape,
-                    byte_offset: start,
+                    byte_offset: s.data_offset + start,
                     byte_length: len,
                 },
             );

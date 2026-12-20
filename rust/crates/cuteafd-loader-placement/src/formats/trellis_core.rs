@@ -421,6 +421,11 @@ pub fn read_projections(
     select: impl Fn(&str) -> bool,
     contract: impl Fn(&str) -> Option<CoreContract>,
 ) -> Result<BTreeMap<String, CoreProjection>> {
+    if let Some(view) = checkpoint.view.as_ref() {
+        if let Some(manifest) = view.fitq2() {
+            return super::fitq2::core(view, manifest, expected, select, contract);
+        }
+    }
     let mut selected = checkpoint.tensors.iter().filter(|t| select(&t.meta.name))
         .cloned().collect::<Vec<_>>();
     let loaded = selected.iter().map(|t| format::split_stem(&t.meta.name).0)

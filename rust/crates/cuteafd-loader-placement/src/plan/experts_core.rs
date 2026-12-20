@@ -14,6 +14,12 @@ pub fn checkpoint_fitq_pair(checkpoint: &super::checkpoint::Checkpoint, layers: 
     -> anyhow::Result<Option<[usize; 2]>> {
     use cuteafd_loader_io::formats::exl3_contract::{mtp, routed};
     let target = |name: &str| routed(name) && !mtp(name, layers);
+    if let Some(view) = checkpoint.view.as_ref().filter(|view| view.fitq2().is_some()) {
+        let plan = crate::formats::fitq2::routed_plan(view, 1, false, false)?;
+        let keys = plan.values().flat_map(|layer| layer.codes.iter().copied()).collect::<std::collections::BTreeSet<_>>();
+        return (!keys.is_empty()).then(|| crate::families::deepseek_v41::v41_exl3::fitq_decoder_pair(
+            &keys, cuteafd_loader_io::Exl3Codebook::FitqF32)).transpose();
+    }
     if !checkpoint.tensors.iter().any(|t| t.meta.name.ends_with(".fitq") && target(&t.meta.name)) {
         return Ok(None);
     }

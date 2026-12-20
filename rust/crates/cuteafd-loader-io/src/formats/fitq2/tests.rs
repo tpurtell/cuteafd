@@ -189,8 +189,8 @@ fn lsb_signs_and_plain8_inverse() {
     for (i, b) in rows.iter().enumerate() {
         let (n, k) = (i / 256, i % 256);
         let tile = (k / 16) * 8 + n / 16;
-        let lane = (n % 8) * 4 + k % 8 / 2;
-        let slot = (n % 16 / 8) * 4 + (k % 16 / 8) * 2 + k % 2;
+        let lane = (n % 16 / 2) * 4 + k % 16 / 4;
+        let slot = (n % 2) * 4 + k % 4;
         assert_eq!(tiled[tile * 256 + lane * 8 + slot], *b);
     }
 }

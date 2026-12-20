@@ -1,0 +1,343 @@
+//! FITQ 2.0 planning by logical record. Stored signs are bitsets. Each device
+//! projection owns two native 16-bit sign vectors, plus FP32 row scales.
+use super::{
+    fitq_package::Layer,
+    trellis_core::{CoreContract, CoreProjection},
+};
+use crate::{
+    families::deepseek_v41::v41_exl3::fitq_decoder_pair, plan::checkpoint::CheckpointView,
+};
+use anyhow::{ensure, Context, Result};
+use cuteafd_loader_io::{
+    formats::{
+        exl3_contract::{mtp, routed},
+        exl3_storage::{core_width, trellis_width, FITQ_Q4K6, FITQ_SPLIT_TIERS},
+        fitq2::{check_slice, Kind, Manifest, Record},
+    },
+    Exl3Codebook, SafetensorsTensorMetadata,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+fn layers(view: &CheckpointView) -> Result<usize> {
+    let cfg = view.config()?;
+    let text = cfg.get("text_config").unwrap_or(&cfg);
+    usize::try_from(
+        text["num_hidden_layers"]
+            .as_u64()
+            .or_else(|| text["n_layers"].as_u64())
+            .context("missing FITQ backbone layer count")?,
+    )
+    .context("invalid layer count")
+}
+
+/// Only active backbone matrices reach a family contract. Stored MTP tensors
+/// remain addressable in the physical inventory and consume no model arena.
+pub(super) fn core(
+    view: &CheckpointView,
+    manifest: &Manifest,
+    expected: &BTreeMap<String, Vec<usize>>,
+    select: impl Fn(&str) -> bool,
+    contract: impl Fn(&str) -> Option<CoreContract>,
+) -> Result<BTreeMap<String, CoreProjection>> {
+    let count = layers(view)?;
+    let mut result = BTreeMap::new();
+    for (name, r) in &manifest.records {
+        let Kind::Linear { marker, .. } = &r.kind else {
+            continue;
+        };
+        if mtp(name, count) || routed(name) || !select(name) {
+            continue;
+        }
+        let stem = name.strip_suffix(".weight").unwrap_or(name);
+        let c = contract(stem)
+            .with_context(|| format!("{stem}: native keep-list forbids core quantization"))?;
+        let shape = expected
+            .get(&format!("{stem}.weight"))
+            .or_else(|| expected.get(stem))
+            .context("unknown FITQ core projection")?;
+        ensure!(
+            shape == &r.shape,
+            "{name}: expected {shape:?}, found {:?}",
+            r.shape
+        );
+        let bits = *marker as usize;
+        ensure!(
+            matches!(bits, 8 | FITQ_Q4K6),
+            "{name}: unsupported FITQ core code"
+        );
+        c.validate_width(stem, core_width(bits))?;
+        let projection = CoreProjection {
+            stem: stem.to_owned(),
+            bits,
+            codebook: Exl3Codebook::FitqF32,
+            shape: [r.shape[0], r.shape[1]],
+            stored_outputs: r.shape[0],
+            split: c.split,
+            rotation: 128,
+            source_bytes: r.parts.values().map(|p| p.byte_length).sum(),
+        };
+        projection.resident_bytes(1)?;
+        ensure!(
+            result.insert(stem.to_owned(), projection).is_none(),
+            "duplicate FITQ core {stem}"
+        );
+    }
+    Ok(result)
+}
+
+fn add(total: &mut u64, n: u64) -> Result<()> {
+    *total = total.checked_add(n).context("FITQ byte count overflow")?;
+    Ok(())
+}
+
+fn charge(
+    layer: &mut Layer,
+    code: usize,
+    field: &str,
+    part: &SafetensorsTensorMetadata,
+) -> Result<()> {
+    let bytes = part.byte_length;
+    let target = match field {
+        "streams" => &mut layer.trellis,
+        "s_row" => &mut layer.row_scales,
+        "bits" | "out_signs" => &mut layer.signs,
+        _ => anyhow::bail!("unexpected routed part {field}"),
+    };
+    add(target, bytes)?;
+    add(layer.bytes_by_code.entry(code).or_default(), bytes)?;
+    add(&mut layer.stored_bytes, bytes)
+}
+
+fn local(record: &Record, projection: &str, world: usize) -> Result<()> {
+    ensure!(world != 0, "zero FITQ expert world");
+    let [n, k] = record.shape.as_slice() else {
+        anyhow::bail!("expected routed matrix")
+    };
+    let divisor = world
+        .checked_mul(if matches!(projection, "gate_up_proj" | "gate_up") {
+            2
+        } else {
+            1
+        })
+        .context("invalid FITQ world")?;
+    match projection {
+        "down_proj" | "down" | "w2" => {
+            ensure!(k % world == 0, "uneven routed K split");
+            check_slice(*n, k / world)
+        }
+        "gate_proj" | "up_proj" | "gate_up_proj" | "gate" | "up" | "gate_up" | "w1" | "w3" => {
+            ensure!(n % divisor == 0, "uneven routed N split");
+            check_slice(n / divisor, *k)
+        }
+        _ => anyhow::bail!("unknown routed projection {projection}"),
+    }
+}
+
+/// Validate per-layer programs and count the actual stored bytes. No marker
+/// tensors exist. Count a shared signs record once, even across layer groups.
+pub fn routed_plan(
+    view: &CheckpointView,
+    world: usize,
+    spark: bool,
+    a8: bool,
+) -> Result<BTreeMap<String, Layer>> {
+    visit(view, world, spark, a8, |_, _, _| Ok(()))
+}
+
+pub(super) fn visit(
+    view: &CheckpointView,
+    world: usize,
+    spark: bool,
+    a8: bool,
+    mut visit: impl FnMut(&str, &SafetensorsTensorMetadata, usize) -> Result<()>,
+) -> Result<BTreeMap<String, Layer>> {
+    let manifest = view.fitq2().context("expected FITQ 2.0 view")?;
+    if a8 {
+        manifest.a8.require_a8()?;
+    }
+    let count = layers(view)?;
+    let mut result = BTreeMap::<String, Layer>::new();
+    let mut seen = BTreeSet::new();
+    let mut fc1 = BTreeMap::new();
+    let mut members = Vec::new();
+    for (name, r) in &manifest.records {
+        let Kind::Linear { marker, sign_in } = &r.kind else {
+            continue;
+        };
+        if mtp(name, count) {
+            continue;
+        }
+        let key = *marker as usize;
+        if !routed(name) {
+            ensure!(
+                matches!(key, 8 | FITQ_Q4K6),
+                "{name}: unsupported FITQ core code"
+            );
+            continue;
+        }
+        let (layer, tail) = name
+            .split_once(".experts.")
+            .context("missing FITQ expert layer")?;
+        let (expert, proj) = tail.split_once('.').context("missing FITQ projection")?;
+        let proj = proj.strip_suffix(".weight").unwrap_or(proj);
+        local(r, proj, world).with_context(|| name.clone())?;
+        if !matches!(proj, "down_proj" | "down" | "w2") {
+            let value = (key, sign_in);
+            ensure!(
+                *fc1.entry((layer, expert)).or_insert(value) == value,
+                "{name}: gate and up require matching codes and input signs"
+            );
+        }
+        let entry = result.entry(layer.to_owned()).or_default();
+        if !entry.codes.contains(&key) {
+            entry.codes.push(key);
+        }
+        let signs = seen.insert(sign_in).then(|| &manifest.records[sign_in]);
+        for record in std::iter::once(r).chain(signs) {
+            for (field, part) in &record.parts {
+                charge(entry, key, field, part)?;
+                members.push((record.shard.as_str(), part, key));
+            }
+        }
+    }
+    for layer in result.values_mut() {
+        layer.codes.sort_by_key(|k| trellis_width(*k));
+        let pair = fitq_decoder_pair(
+            &layer.codes.iter().copied().collect(),
+            Exl3Codebook::FitqF32,
+        )?;
+        ensure!(
+            !spark || pair == FITQ_SPLIT_TIERS,
+            "unsupported Spark FITQ pair {pair:?}"
+        );
+    }
+    members.sort_unstable_by_key(|(shard, p, _)| (*shard, p.byte_offset));
+    for (shard, part, code) in members {
+        visit(shard, part, code)?;
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formats::trellis_core::{read_projections, CoreSplit, CoreWeightLayout};
+    use crate::plan::checkpoint::{Checkpoint, CoreView};
+    use cuteafd_loader_io::formats::{
+        dense_trellis::TrellisSide,
+        fitq2::{
+            fixture::{generate, seal},
+            MANIFEST,
+        },
+    };
+    use serde_json::Value;
+    use std::fs;
+
+    #[test]
+    fn view_and_dense_planner_match_allocations() -> Result<()> {
+        for split in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let d = dir.path();
+            let root = generate(d, split);
+            let view = CheckpointView::select(d, CoreView::Original)?;
+            assert!(!view.is_mc());
+            let checkpoint = Checkpoint::open_view(&view)?;
+            assert_eq!(checkpoint.tensors.len(), 8);
+            assert_eq!(
+                checkpoint.header("a").unwrap().byte_offset,
+                root["meta"]["shards"][0]["data_offset"].as_u64().unwrap()
+            );
+            let expected = BTreeMap::from([
+                ("model.layers.0.q_proj.weight".into(), vec![128, 256]),
+                ("model.layers.0.k_proj.weight".into(), vec![128, 256]),
+            ]);
+            let core = read_projections(
+                &checkpoint,
+                &expected,
+                |_| true,
+                |_| {
+                    Some(CoreContract {
+                        family: "fitq2",
+                        widths: &[6, 8],
+                        split: CoreSplit::Input,
+                        padded_outputs: false,
+                        view_varying: false,
+                        wide_inputs: false,
+                    })
+                },
+            )?;
+            assert_eq!(core.len(), 2);
+            for p in core.values() {
+                for ranks in [1, 2] {
+                    let layout = CoreWeightLayout::new(p, TrellisSide::Input, 0, ranks)?;
+                    let payload = if p.bits == 8 { 32768 } else { 24576 };
+                    assert_eq!(
+                        layout.bytes,
+                        payload / ranks + 4 * 128 + 2 * (128 + 256 / ranks)
+                    );
+                    assert_eq!(layout.bytes as u64, p.resident_bytes(ranks)?);
+                    assert_eq!(
+                        layout.bytes as u64,
+                        layout.allocation_extents().into_iter().sum::<u64>()
+                    );
+                }
+                assert!(CoreWeightLayout::new(p, TrellisSide::Output, 0, 2).is_err());
+            }
+            for mode in [
+                CoreView::K6Compact,
+                CoreView::K8Compact,
+                CoreView::Fp8Compact,
+            ] {
+                assert!(CheckpointView::select(d, mode)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("one quantized core"));
+            }
+        }
+        Ok(())
+    }
+
+    fn rename(root: &mut Value, from: &str, to: &str) {
+        for path in ["/tensors", "/meta/tensor_sha256"] {
+            let obj = root.pointer_mut(path).unwrap().as_object_mut().unwrap();
+            let value = obj.remove(from).unwrap();
+            obj.insert(to.into(), value);
+        }
+    }
+
+    #[test]
+    fn routed_preflight_ignores_mtp_and_visits_physical_ranges_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let mut root = generate(d, true);
+        rename(
+            &mut root,
+            "model.layers.0.q_proj.weight",
+            "model.layers.0.mlp.experts.0.down_proj.weight",
+        );
+        rename(
+            &mut root,
+            "model.layers.0.k_proj.weight",
+            "mtp.layers.0.mlp.experts.0.up_proj.weight",
+        );
+        root["meta"]["a8_block_size"] = Value::Null;
+        fs::write(d.join(MANIFEST), seal(&mut root))?;
+        let view = CheckpointView::select(d, CoreView::Original)?;
+        assert!(routed_plan(&view, 1, false, true).is_err());
+        assert!(routed_plan(&view, 3, true, false).is_err());
+        let plan = routed_plan(&view, 2, true, false)?;
+        assert_eq!(plan.len(), 1);
+        let layer = &plan["model.layers.0.mlp"];
+        assert_eq!(layer.codes, [1046]);
+        assert_eq!(layer.stored_bytes, 24576 + 512 + 16 + 32);
+        assert_eq!(layer.markers, 0);
+        let mut visited = Vec::new();
+        let plan2 = crate::formats::fitq_package::visit_view(d, "original", |_, p, _| {
+            visited.push(p.name.clone());
+            Ok(())
+        })?;
+        assert_eq!(visited, ["a", "b", "c", "g"]);
+        assert_eq!(plan, plan2);
+        Ok(())
+    }
+}

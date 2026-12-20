@@ -325,10 +325,14 @@ pub fn retile_plain8(rows: &[u8], n: usize, k: usize) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(rows.len());
     for kt in (0..k).step_by(16) {
         for nt in (0..n).step_by(16) {
-            for i in 0..256 {
-                let row = nt + i / 32 + (i / 4 % 2) * 8;
-                let col = kt + (i / 8 % 4) * 2 + (i / 2 % 2) * 8 + i % 2;
-                out.push(rows[row * k + col]);
+            // Each lane consumes four consecutive inputs for two adjacent outputs.
+            for lane in 0..32 {
+                let row = nt + 2 * (lane / 4);
+                let col = kt + 4 * (lane % 4);
+                for r in [row, row + 1] {
+                    let start = r * k + col;
+                    out.extend_from_slice(&rows[start..start + 4]);
+                }
             }
         }
     }

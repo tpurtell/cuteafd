@@ -41,6 +41,9 @@ pub fn visit_view(
         "expected a stored FITQ core view"
     );
     let selected = CheckpointView::select(root, mode)?;
+    if selected.fitq2().is_some() {
+        return crate::formats::fitq2::visit(&selected, 1, false, false, visit);
+    }
     ensure!(selected.is_mc(), "expected an MC checkpoint");
     let config = selected.config()?;
     let compact = &config["quantization_config"];

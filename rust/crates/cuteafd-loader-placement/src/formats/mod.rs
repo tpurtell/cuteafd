@@ -1,4 +1,5 @@
 pub mod exl3_classify;
+pub mod fitq2;
 pub mod fitq_package;
 pub mod fp8_experts;
 pub mod head;
