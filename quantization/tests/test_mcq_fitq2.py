@@ -1,0 +1,529 @@
+"""FITQ 2.0 packages written by MCQ (#1030 C8): plan, writer, metadata, verify, naming and release checks.
+
+The encoder side (the fork's 2.0 writer, C2 #1035) does not exist yet: these tests hand the writer synthetic
+``LinearRecord``s in 2.0 layout (random streams, which every code decodes) and check what lands on disk.
+"""
+import hashlib
+import json
+from pathlib import Path
+import struct
+import sys
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "quantization"))
+sys.path.insert(0, str(ROOT / "scripts/lib"))
+from mcq import fitq2, fitq2_verify, fitq_reference as reference, journal as journaling, naming, release  # noqa: E402
+from mcq.fitq2 import Exact, Linear, LinearRecord  # noqa: E402
+
+SOURCE = ("org/Model-BF16", "0123456789abcdef0123456789abcdef01234567")
+NAMES = dict(embedding="model.embed_tokens.weight", experts="mlp.experts", head="lm_head.weight",
+             layers="model.layers.")
+HIDDEN, INNER, VOCAB = 256, 256, 512
+
+
+def items(layers=3, experts=4, expert_code="fq4", open_layer=None, core_code="fq6"):
+    rows = [Exact("model.embed_tokens.weight", "BF16", (VOCAB, HIDDEN), "embed", -1, role="embedding")]
+    for layer in range(layers):
+        unit, prefix = f"layer-{layer:02d}", f"model.layers.{layer}."
+        rows += [Exact(prefix + "input_layernorm.weight", "BF16", (HIDDEN,), unit, layer),
+                 Exact(prefix + "mlp.gate.weight", "F32", (experts, HIDDEN), unit, layer),
+                 Exact(prefix + "mlp.gate.e_score_correction_bias", "F32", (experts,), unit, layer)]
+        for projection, shape in (("self_attn.q_proj", (HIDDEN, HIDDEN)), ("self_attn.k_proj", (128, HIDDEN)),
+                                  ("self_attn.o_proj", (HIDDEN, HIDDEN))):
+            rows.append(Linear(f"{prefix}{projection}.weight", core_code, shape, unit, layer, "core", "core"))
+        for expert in range(experts):
+            code = expert_code
+            if open_layer == layer:
+                code = "fq3" if expert < experts // 2 else "fq4"
+            for part, shape in (("gate_proj", (INNER, HIDDEN)), ("up_proj", (INNER, HIDDEN)),
+                                ("down_proj", (HIDDEN, INNER))):
+                rows.append(Linear(f"{prefix}mlp.experts.{expert}.{part}.weight", code, shape, unit, layer,
+                                   "experts", "expert", open=open_layer == layer))
+    rows += [Exact("model.norm.weight", "BF16", (HIDDEN,), "head", -1),
+             Linear("lm_head.weight", core_code, (VOCAB, HIDDEN), "head", -1, "core", "head")]
+    return rows
+
+
+def snapshot(tmp_path):
+    root = tmp_path / "source"
+    root.mkdir(parents=True, exist_ok=True)
+    config = dict(model_type="qwen4_moe", architectures=["Synthetic"], num_hidden_layers=3, hidden_size=HIDDEN,
+                  quantization_config=dict(quant_method="fp8"))
+    (root / "config.json").write_text(json.dumps(config))
+    (root / "tokenizer.json").write_text("{}")
+    (root / "LICENSE").write_text("license")
+    return root
+
+
+def adapter(tmp_path):
+    root = snapshot(tmp_path)
+    return SimpleNamespace(source=SimpleNamespace(repo=SOURCE[0], revision=SOURCE[1], snapshot=root),
+                           document=json.loads((root / "config.json").read_text()),
+                           assets=("tokenizer.json", "LICENSE"), name="synthetic", complete=True)
+
+
+class Records:
+    """Deterministic synthetic encodes in 2.0 layout: one input sign vector per input width, as the fork draws."""
+
+    def __init__(self, seed=7):
+        self.rng = np.random.default_rng(seed)
+        self.signs = {}
+
+    def sign(self, k):
+        if k not in self.signs:
+            self.signs[k] = self.rng.integers(0, 2 ** 32, k // 32, dtype=np.uint32)
+        return self.signs[k]
+
+    def __call__(self, code, shape, **extra):
+        n, k = shape
+        s_row = (self.rng.random(n, dtype=np.float32) + np.float32(0.5)) * np.float32(1e-2)
+        out_signs = self.rng.integers(0, 2 ** 32, n // 32, dtype=np.uint32)
+        if code == "plain8":
+            return LinearRecord(code, shape, s_row, self.sign(k), out_signs,
+                                q=self.rng.integers(0, 256, (n, k), dtype=np.uint8), **extra)
+        streams = self.rng.integers(0, 2 ** 32, (k // 16, n // 16, fitq2.CODES[code]["words"]), dtype=np.uint32)
+        return LinearRecord(code, shape, s_row, self.sign(k), out_signs, streams=streams, **extra)
+
+    def exact(self, record):
+        return self.rng.integers(0, 256, fitq2._nbytes(record["dtype"], record["shape"]), dtype=np.uint8)
+
+
+def write(tmp_path, plan, *, directory="pkg", records=None, reply_ref=None, decide=None, before_seal=None):
+    """Drive the writer as the causal pass does: per unit its exact tensors and matrices in plan order, then seal."""
+    records = records or Records()
+    journal = journaling.Journal(tmp_path / "journal", tmp_path / "out", dict(test=directory),
+                                 [f"{directory}/{f}" for f in plan.files])
+    writer = fitq2.Writer(journal, plan, adapter(tmp_path), directory=directory, provenance=dict(schema="test"))
+    written = {}
+    try:
+        for unit in plan.units:
+            if decide and unit in decide:
+                plan.decide(decide[unit])
+            for name in plan.order:
+                r = plan.records[name]
+                if r["unit"] != unit or r["kind"] == "signs":
+                    continue
+                if r["kind"] == "exact":
+                    writer.exact(unit, name, records.exact(r))
+                else:
+                    written[name] = records(r["code"], tuple(r["shape"]))
+                    writer.linear(unit, name, written[name])
+            if before_seal:
+                before_seal(unit, writer)
+            writer.seal(unit)
+            journal.seal(unit)
+        result = writer.finalize(reply_ref)
+    finally:
+        journal.close()
+    return tmp_path / "out" / directory, result, written
+
+
+def small_plan(**options):
+    bounds = dict(min_bytes=1, max_bytes=200_000)
+    return fitq2.Plan(items(**options), names=NAMES, model_type="qwen4_moe", **bounds)
+
+
+def test_reference_decodes_every_code_like_the_engine_oracle():
+    rng = np.random.default_rng(3)
+    module = fitq2_verify._oracle()
+    assert module is not None
+    for code, row in fitq2.CODES.items():
+        words = rng.integers(0, 2 ** 32, (5, row["words"]), dtype=np.uint32)
+        ours = reference.v2_values(words, code)
+        assert np.array_equal(ours, fitq2_verify._oracle_values(module, words, code)), code
+        assert ours.max() <= {"fq5": 229, "fq5p5": 195, "fq6": 240}.get(code, 57)
+
+
+def test_values_lie_output_major_inside_input_major_tiles():
+    words = np.random.default_rng(1).integers(0, 2 ** 32, (4, 2, 48), dtype=np.uint32)   # K = 64, N = 32
+    q = reference.v2_codes(words, "fq6", 32, 64)
+    values = reference.v2_values(words.reshape(-1, 48), "fq6").reshape(4, 2, 256)
+    for kt, nt, p in ((0, 0, 0), (1, 0, 17), (3, 1, 255), (2, 1, 100)):
+        assert q[16 * nt + (p >> 4), 16 * kt + (p & 15)] == values[kt, nt, p]
+
+
+def test_unrotation_inverts_the_signed_hadamard_in_fp64():
+    rng = np.random.default_rng(2)
+    w = rng.standard_normal((256, 384))
+    si, so = np.where(rng.random(384) < 0.5, -1.0, 1.0), np.where(rng.random(256) < 0.5, -1.0, 1.0)
+    rotated = reference._hadamard_rows(np.ascontiguousarray((w * so[:, None]).T), 128).T
+    rotated = reference._hadamard_rows(np.ascontiguousarray(rotated) * si[None, :], 128)
+    back = reference.v2_unrotate(rotated, si, 128, so, 128)
+    assert np.allclose(back, w, atol=1e-5)
+    words = reference.pack_signs(si)
+    assert np.array_equal(reference.sign_bits(words, 384), si)
+
+
+def test_weights_digest_is_float_free_and_layout_invariant():
+    tensors = {"a": dict(kind="packed", unit=fitq2.unit_value("fq6"), parts={"x": "y"}, shard=3, layer=0)}
+    other = {"a": dict(tensors["a"], parts={"z": "w"}, shard=0)}
+    digests = {"a": "11" * 32}
+    assert fitq2.weights_sha256(digests, tensors) == fitq2.weights_sha256(digests, other)
+    text = json.dumps(dict(tensor_sha256=digests, tensors={"a": dict(kind="packed", layer=0, unit="3d116618")}),
+                      sort_keys=True, separators=(",", ":"))
+    assert fitq2.weights_sha256(digests, tensors) == hashlib.sha256(text.encode()).hexdigest()
+
+
+def test_package_end_to_end(tmp_path):
+    plan = small_plan()
+    assert len(plan.files) > 3 and set(plan.group.values()) == {"native", "core", "experts"}
+    output, result, written = write(tmp_path, plan)
+    report = fitq2_verify.verify(output)
+    assert report["status"] == "passed" and report["codes"] == ["fq4", "fq6"]
+    assert report["decode"][-1]["note"].startswith("the pinned fork has no FITQ 2.0 decoder")
+    assert all(row["comparison"] == "mcq-reference+engine-oracle-exact" for row in report["decode"] if "code" in row)
+    manifest = json.loads((output / fitq2.MANIFEST).read_text())
+    meta = manifest["meta"]
+    assert meta["snapshot"] == fitq2.SNAPSHOT and meta["a8_block_size"] == 128 and meta["partial"] is None
+    assert "required_features" not in meta and "source_files" not in meta
+    assert meta["model"] == dict(model_type="qwen4_moe", config_sha256=hashlib.sha256(
+        (tmp_path / "source/config.json").read_bytes()).hexdigest())
+    # One input signs record per layer, stack and width; q and k of a layer share theirs.
+    q = manifest["tensors"]["model.layers.1.self_attn.q_proj.weight"]
+    assert q["sign_in"] == manifest["tensors"]["model.layers.1.self_attn.k_proj.weight"]["sign_in"] == "L1.in.core.k256"
+    assert q["parts"] == {"streams": "model.layers.1.self_attn.q_proj.weight.streams",
+                          "s_row": "model.layers.1.self_attn.q_proj.weight.s_row",
+                          "out_signs": "model.layers.1.self_attn.q_proj.weight.out_signs"}
+    assert q["unit"] == fitq2.unit_value("fq6") and q["rot_in"] == q["rot_out"] == 128
+    config = json.loads((output / "config.json").read_text())
+    assert config["quantization_config"] == fitq2.QUANTIZATION_CONFIG
+    addendum = json.loads((output / fitq2.ADDENDUM).read_text())
+    assert addendum["base"] == {"weights_sha256": meta["weights_sha256"]} == {"weights_sha256": result["weights_sha256"]}
+    assert addendum["source"] == dict(repo=SOURCE[0], revision=SOURCE[1]) and addendum["schema"] == "cuteafd-fitq-v1"
+    assert (output / "LICENSE").read_text() == "license" and not (output / fitq2.ERROR_CSV).exists()
+    # Every stored stream is the record's own bytes, and the format's digests are the bytes' (written, not checked).
+    name = "model.layers.2.mlp.experts.3.down_proj.weight"
+    record = manifest["tensors"][name]
+    shard = meta["shards"][record["shard"]]
+    streams = np.frombuffer(fitq2_verify._read_part(output, shard, record["parts"]["streams"]), "<u4")
+    assert np.array_equal(streams, written[name].streams.reshape(-1))
+    digest = hashlib.sha256()
+    for part in ("out_signs", "s_row", "streams"):
+        digest.update(fitq2_verify._read_part(output, shard, record["parts"][part]))
+    assert meta["tensor_sha256"][name] == digest.hexdigest()
+    assert shard["sha256"] == hashlib.sha256((output / shard["file"]).read_bytes()).hexdigest()
+    # Shard headers: minimal space padding to a 256-byte data start, sizes in 16 KiB.
+    for row in meta["shards"]:
+        raw = (output / row["file"]).read_bytes()
+        length = struct.unpack("<Q", raw[:8])[0]
+        assert (8 + length) % 256 == 0 and len(raw) % 16384 == 0
+        assert len(raw[8:8 + length]) - len(raw[8:8 + length].rstrip(b" ")) < 256
+
+
+def test_resharding_keeps_the_weights_digest(tmp_path):
+    split, whole = small_plan(), fitq2.Plan(items(), names=NAMES, model_type="qwen4_moe")
+    assert len(whole.files) == 3 < len(split.files)       # one file per stack at the default sizes
+    many = write(tmp_path / "a", split)[1]
+    few = write(tmp_path / "b", whole)[1]
+    assert many["weights_sha256"] == few["weights_sha256"]
+    assert fitq2_verify.verify(tmp_path / "b/out/pkg")["shards"] == 3
+
+
+def test_files_follow_the_layout_rule(tmp_path):
+    plan = small_plan()
+    spans = {}
+    for name, r in plan.records.items():
+        spans.setdefault((r["stack"], r["layer"]), set()).add(plan.shard_of[name])
+    assert all(len(files) == 1 for (stack, layer), files in spans.items() if layer >= 0)
+    for filename in plan.files:
+        assert {plan.records[n]["stack"] for n in plan.records if plan.shard_of[n] == filename} == {plan.group[filename]}
+        for slot in plan.slots[filename]:
+            if slot.nbytes >= 256 or slot.field in ("streams", "s_row"):
+                assert slot.offset % 256 == 0, slot
+
+
+def test_a_mix_decides_codes_in_place(tmp_path):
+    plan = small_plan(open_layer=1)
+    mixed = sorted(plan.mixed_files)
+    assert mixed and plan.undecided
+    swap = {n: ("fq4" if plan.records[n]["code"] == "fq3" else "fq3") for n in plan.undecided}
+    with pytest.raises(ValueError, match="change the size"):
+        plan.decide({n: "fq4" for n in plan.undecided})
+    assert plan.undecided
+    output, _, _ = write(tmp_path, plan, decide={"layer-01": swap})
+    report = fitq2_verify.verify(output)
+    assert report["codes"] == ["fq3", "fq4", "fq6"]
+    manifest = json.loads((output / fitq2.MANIFEST).read_text())
+    assert manifest["tensors"]["model.layers.1.mlp.experts.0.gate_proj.weight"]["code"] == "fq4"
+    assert manifest["tensors"]["model.layers.1.mlp.experts.3.up_proj.weight"]["code"] == "fq3"
+
+
+def test_dead_outputs_must_reconstruct_to_zero(tmp_path):
+    """A 2.0 output sign cannot be 0, so a dead output is stored only when it decodes to exactly 0. plain8 can say so
+    (u = 128 for a whole 128-row block); a random trellis block, or fq4's half-integer centre, never does."""
+    name = "model.layers.0.self_attn.q_proj.weight"
+    plan = fitq2.Plan([Linear(name, "plain8", (256, 256), "layer-00", 0, "core", "core")], names=NAMES,
+                      model_type="qwen4_moe")
+    records = Records()
+    base = records("plain8", (256, 256))
+    q = base.q.copy()
+    q[:128] = 128
+    dead = LinearRecord("plain8", (256, 256), base.s_row, base.sign_in, base.out_signs, q=q,
+                        dead_outputs=tuple(range(128)))
+    assert plan.files == ["model.safetensors"]
+    output, _, _ = write(tmp_path, plan, records=lambda code, shape: dead)
+    addendum = json.loads((output / fitq2.ADDENDUM).read_text())
+    assert addendum["provenance"]["dead_outputs"] == {name: 128}
+    fitq2_verify.verify(output)
+    q[1:128] = base.q[1:128]          # one dead row in a live block: the output Hadamard spreads the block into it
+    with pytest.raises(ValueError, match=r"dead output rows \[0\] do not reconstruct to exactly 0"):
+        fitq2._require_zero_rows(name, "plain8", q, base.s_row, base.sign_in, base.out_signs, [0], 256, 256)
+    for code in ("fq6", "fq4"):
+        record = records(code, (256, 256))
+        with pytest.raises(ValueError, match="do not reconstruct to exactly 0"):
+            fitq2._require_zero_rows(name, code, record.streams, record.s_row, record.sign_in, record.out_signs,
+                                     list(range(128)), 256, 256)
+
+
+def test_writer_refuses_what_the_engine_would(tmp_path):
+    plan = small_plan()
+    journal = journaling.Journal(tmp_path / "journal", tmp_path / "out", dict(test=1),
+                                 [f"pkg/{f}" for f in plan.files])
+    writer = fitq2.Writer(journal, plan, adapter(tmp_path), directory="pkg", provenance={})
+    records = Records()
+    name = "model.layers.0.self_attn.q_proj.weight"
+    good = records("fq6", (HIDDEN, HIDDEN))
+    with pytest.raises(ValueError, match="belongs to layer-00"):
+        writer.linear("layer-01", name, good)
+    with pytest.raises(ValueError, match="arrived as fq4"):
+        writer.linear("layer-00", name, records("fq4", (HIDDEN, HIDDEN)))
+    with pytest.raises(ValueError, match="not the fq6 default"):
+        writer.linear("layer-00", name, LinearRecord("fq6", good.shape, good.s_row, good.sign_in, good.out_signs,
+                                                     streams=good.streams, unit=0.0355))
+    bad = good.s_row.copy()
+    bad[5] = np.float32(1e-40)
+    with pytest.raises(ValueError, match="finite and normal"):
+        writer.linear("layer-00", name, LinearRecord("fq6", good.shape, bad, good.sign_in, good.out_signs,
+                                                     streams=good.streams))
+    with pytest.raises(ValueError, match="out of the planned order"):      # k_proj lies after q_proj
+        writer.linear("layer-00", "model.layers.0.self_attn.k_proj.weight", records("fq6", (128, HIDDEN)))
+    journal.close()
+
+
+def test_writer_refuses_differing_signs_in_one_group(tmp_path):
+    plan = small_plan()
+    records = Records()
+
+    class Other(Records):
+        def __call__(self, code, shape, **extra):
+            record = records(code, shape, **extra)
+            if shape == (128, HIDDEN) and code == "fq6":       # k_proj: same group as q_proj, other signs
+                return LinearRecord(code, shape, record.s_row, ~record.sign_in, record.out_signs,
+                                    streams=record.streams)
+            return record
+
+    with pytest.raises(ValueError, match="differ from the rest of sign group L0.in.core.k256"):
+        write(tmp_path, plan, records=Other())
+
+
+def test_verify_catches_metadata_damage(tmp_path):
+    output, _, _ = write(tmp_path, small_plan())
+    path = output / fitq2.MANIFEST
+    text = path.read_bytes()
+    path.write_bytes(text.replace(b'"role":"head"', b'"role":"hed"'))
+    with pytest.raises(fitq2_verify.Problems, match="signature|weights_sha256"):
+        fitq2_verify.verify(output)
+    path.write_bytes(text)
+    addendum = output / fitq2.ADDENDUM
+    document = json.loads(addendum.read_text())
+    addendum.write_text(json.dumps(dict(document, base=dict(weights_sha256="0" * 64))))
+    with pytest.raises(fitq2_verify.Problems, match="base.weights_sha256"):
+        fitq2_verify.verify(output)
+
+
+def test_reply_ref_goes_in_the_addendum(tmp_path):
+    import torch
+    from mcq import reply_ref
+    from mcq.mc_package import mc_manifest
+    source = dict(repo=SOURCE[0], revision=SOURCE[1])
+    tensors = {}
+    for layer in (0, 1, 2):
+        mean, rows = mc_manifest.reply_ref_tensors(layer)
+        tensors[mean], tensors[rows] = torch.zeros(4, INNER), torch.ones(4, dtype=torch.int32)
+    data = reply_ref._safetensors_bytes(tensors, mc_manifest.reply_ref_metadata(source))
+    sidecar = tmp_path / reply_ref.SIDECAR
+    sidecar.write_bytes(data)
+    entry = reply_ref.manifest_entry(hashlib.sha256(data).hexdigest(), source=source, layers=[0, 1, 2], experts=4,
+                                     intermediate=INNER, dataset=dict(repo_id="org/panel", revision="r",
+                                                                      sha256sums_sha256="1" * 64),
+                                     tokens=10, commit="a" * 40)
+    output, result, _ = write(tmp_path, small_plan(), reply_ref=(entry, sidecar))
+    assert reply_ref.SIDECAR in result["metadata_files"]
+    report = fitq2_verify.verify(output)
+    assert report["addendum"]["reply_ref"] == dict(file=reply_ref.SIDECAR, layers=3)
+    assert json.loads((output / fitq2.ADDENDUM).read_text())["reply_ref"] == entry
+    # Attached later to a package made without it: the base files stay byte for byte.
+    later, _, _ = write(tmp_path / "later", small_plan())
+    before = {f.name: f.read_bytes() for f in later.iterdir() if f.name != fitq2.ADDENDUM}
+    store = tmp_path / "store"
+    store.mkdir()
+    (store / reply_ref.SIDECAR).write_bytes(data)
+    (store / reply_ref.RECEIPT).write_text(json.dumps(dict(entry=entry)))
+    assert reply_ref.attach(later, store) == dict(package=str(later), layers=3)
+    assert {f.name: f.read_bytes() for f in later.iterdir() if f.name not in (fitq2.ADDENDUM, reply_ref.SIDECAR)} \
+        == before
+    assert fitq2_verify.verify(later)["addendum"]["reply_ref"]["layers"] == 3
+    other = dict(entry, layers=[0, 1])
+    with pytest.raises(fitq2_verify.Problems, match="sidecar tensors"):
+        fitq2.attach_reply_ref(later, other, store / reply_ref.SIDECAR)
+
+
+def test_names_and_release_checks(tmp_path):
+    assert naming.package_name("Qwen/Qwen4-35B-A3B", "fitq2", 4, mc=False) == "Qwen4-35B-A3B-FITQ-K4"
+    assert naming.package_name("zai-org/GLM-5.3-Flash-BF16", "fitq2", 3.25, mc=False,
+                               widths=(3, 4)) == "GLM-5.3-Flash-FITQ-K3-4M3P25"
+    with pytest.raises(ValueError, match="no MC views"):
+        naming.package_name("Qwen/Qwen4-35B-A3B", "fitq2", 4, mc=True)
+    output, _, _ = write(tmp_path, small_plan(), directory="Model-FITQ-K4")
+    assert fitq2_verify.verify(output, name="Model-FITQ-K4")["name"] == "Model-FITQ-K4"
+    with pytest.raises(fitq2_verify.Problems, match="package name"):
+        fitq2_verify.verify(output, name="Model-FITQ-K4-MC")
+    card = tmp_path / "card.md"
+    front = "---\nlibrary_name: cuteafd\nbase_model: {base}\nlicense: apache-2.0\ntags:\n{tags}---\n"
+    card.write_text(front.format(base=SOURCE[0], tags="- fitq\n- mixture-of-experts\n"))
+    release.check_card(card, output, "Model-FITQ-K4")
+    with pytest.raises(release.Refused, match="no -MC"):
+        release.check_card(card, output, "Model-FITQ-K4-MC")
+    card.write_text(front.format(base="org/Other", tags="- fitq\n- mixture-of-experts\n"))
+    with pytest.raises(release.Refused, match="base_model"):
+        release.check_card(card, output, "Model-FITQ-K4")
+    card.write_text(front.format(base=SOURCE[0], tags="- exl3\n- mixture-of-experts\n"))
+    with pytest.raises(release.Refused, match="fitq"):
+        release.check_card(card, output)
+    release.check_card(card)        # an MC package's card keeps the exl3 tag
+
+
+def test_finished_checkpoint_is_never_overwritten(tmp_path):
+    plan = small_plan()
+    write(tmp_path, plan)
+    journal = journaling.Journal(tmp_path / "journal2", tmp_path / "out", dict(test="again"),
+                                 [f"pkg/{f}" for f in plan.files])
+    with pytest.raises(ValueError, match="refusing to overwrite"):
+        fitq2.Writer(journal, plan, adapter(tmp_path), directory="pkg", provenance={})
+    journal.close()
+
+
+class StubAdapter:
+    """An adapter's planning surface (units, read plans, roles, modules): two decoder layers, a head, an MTP unit."""
+
+    def __init__(self, tmp_path):
+        from mcq.adapters import Module
+        from mcq.source import Extent, ReadUnit
+        self.source = adapter(tmp_path).source
+        self.document, self.assets, self.name, self.complete, self.layers = dict(model_type="qwen4_moe"), (), "stub", \
+            True, 2
+        self._units = ["embed", "layer-00", "layer-01", "head", "mtp"]
+        self.inventory, self.roles, self.reads, self.mods = {}, {}, {}, {}
+
+        def extent(name, dtype, shape, role):
+            self.inventory[name], self.roles[name] = SimpleNamespace(dtype=dtype, shape=shape), role
+            return Extent(name, "model.safetensors", 0, fitq2._nbytes(dtype, shape), dtype, tuple(shape))
+
+        self.reads["embed"] = [ReadUnit("embed", (extent("model.embed_tokens.weight", "BF16", [VOCAB, HIDDEN],
+                                                         "native"),))]
+        for layer in (0, 1):
+            p = f"model.layers.{layer}."
+            core = [extent(p + "self_attn.q_proj.weight", "BF16", [HIDDEN, HIDDEN], "core"),
+                    extent(p + "input_layernorm.weight", "BF16", [HIDDEN], "native")]
+            self.reads[f"layer-{layer:02d}"] = [ReadUnit(f"core-{layer}", tuple(core))]
+            self.mods[f"layer-{layer:02d}"] = [Module(p + "self_attn.q_proj", HIDDEN, HIDDEN, (6,))] + [
+                Module(f"{p}mlp.experts.{e}.{part}", *dims, (4,), True)
+                for e in range(2) for part, dims in (("gate_proj", (HIDDEN, INNER)), ("up_proj", (HIDDEN, INNER)),
+                                                     ("down_proj", (INNER, HIDDEN)))]
+        self.reads["head"] = [ReadUnit("head", (extent("model.norm.weight", "BF16", [HIDDEN], "native"),
+                                                extent("lm_head.weight", "BF16", [VOCAB, HIDDEN], "core")))]
+        self.mods["head"] = [Module("lm_head", HIDDEN, VOCAB, (6,))]
+        self.reads["mtp"] = [ReadUnit("mtp", (extent("mtp.layers.0.mlp.experts.down_proj", "BF16", [2, HIDDEN, INNER],
+                                                     "drafter"),
+                                              extent("mtp.norm.weight", "BF16", [HIDDEN], "native")))]
+        self.mods["mtp"] = [Module(f"mtp.layers.0.mlp.experts.{e}.down_proj", INNER, HIDDEN, (4,), True, True)
+                            for e in range(2)]
+
+    def units(self):
+        return list(self._units)
+
+    def read_plan(self, unit):
+        return self.reads.get(unit, [])
+
+    def modules(self, unit):
+        return self.mods.get(unit, [])
+
+    def role(self, name):
+        return self.roles[name]
+
+
+def test_plan_from_an_adapter(tmp_path):
+    stub = StubAdapter(tmp_path)
+    plan = fitq2.Plan.from_adapter(stub)
+    assert plan.names == NAMES
+    records = plan.records
+    assert "model.layers.0.self_attn.q_proj.weight" in records and "lm_head.weight" in records
+    assert records["lm_head.weight"]["code"] == "fq6"
+    assert records["lm_head.weight"]["role"] == "head" and records["lm_head.weight"]["layer"] == -1
+    assert records["model.layers.1.mlp.experts.1.down_proj.weight"]["code"] == "fq4"
+    drafter = records["mtp.layers.0.mlp.experts.0.down_proj.weight"]
+    assert drafter["stack"] == "mtp" and drafter["layer"] == 2 and records["mtp.norm.weight"]["stack"] == "mtp"
+    # No original core and no drafter source: only native tensors are stored exact.
+    assert {n for n, r in records.items() if r["kind"] == "exact"} == {
+        "model.embed_tokens.weight", "model.layers.0.input_layernorm.weight", "model.layers.1.input_layernorm.weight",
+        "model.norm.weight", "mtp.norm.weight"}
+    assert set(plan.group.values()) == {"native", "core", "experts", "mtp"}
+    with pytest.raises(ValueError, match="core_code fq6 is 6"):
+        stub.mods["head"][0] = stub.mods["head"][0].__class__("lm_head", HIDDEN, VOCAB, (8,))
+        fitq2.Plan.from_adapter(stub)
+    with pytest.raises(ValueError, match="core_code is one of"):
+        fitq2.Plan.from_adapter(stub, core_code="fq4")
+
+
+RECIPE = """adapter = "qwen4_moe"
+source = "{source}"
+codebooks = {codebooks}
+expert_bits = 4
+core_widths = {widths}
+panel_revision = "e3ac6ee6126f469e37ddf879a6cb2dccc10c6c99"
+output = "{output}"
+{extra}
+[numerics]
+covariance = "fp32-products-k128-fp64-sum-fp32-storage-v1"
+host_class = "gb10"
+"""
+
+
+def recipe(tmp_path, codebooks='["fitq2"]', widths="[]", extra=""):
+    path = tmp_path / "recipe.toml"
+    path.write_text(RECIPE.format(source=tmp_path / "source", output=tmp_path / "out", codebooks=codebooks,
+                                  widths=widths, extra=extra))
+    return path
+
+
+def test_recipe_core_code_and_package_names(tmp_path):
+    from mcq import cli
+    loaded = cli.Recipe.load(recipe(tmp_path))
+    assert loaded.core_code == "fq6" and loaded.identity()["core_code"] == "fq6"
+    assert cli._options(loaded)["core_widths"] == (6,)
+    assert cli.Recipe.load(recipe(tmp_path, extra='core_code = "plain8"')).core_code == "plain8"
+    source = SimpleNamespace(repo="Qwen/Qwen4-35B-A3B", revision="r")
+    rows = cli.packages(loaded, source, tmp_path / "root")
+    assert [row.name for row in rows] == ["Qwen4-35B-A3B-FITQ-K4"]
+    with pytest.raises(RuntimeError, match="FITQ 2.0 encoder"):
+        rows[0].codec()
+    for bad, match in ((dict(widths="[6]"), "core_widths"), (dict(extra='rotation = "wide"'), "rotation 128"),
+                       (dict(extra="refit_scales = 1"), "refit"), (dict(codebooks='["fitq2", "mul1"]'), "no other"),
+                       (dict(extra='core_code = "fq4"'), "core_code is one of"),
+                       (dict(codebooks='["mul1"]', widths="[6]", extra='core_code = "fq6"'), "for the fitq2")):
+        with pytest.raises(ValueError, match=match):
+            cli.Recipe.load(recipe(tmp_path, **bad))
+    mixed = cli.Recipe.load(recipe(tmp_path, extra="expert_widths = [3, 4]\nexpert_target = 3.25"))
+    assert [row.name for row in cli.packages(mixed, source, tmp_path / "root")] == ["Qwen4-35B-A3B-FITQ-K3-4M3P25"]
+
+
+def test_verify_fitq2_command(tmp_path, capsys):
+    from mcq import cli
+    output, _, _ = write(tmp_path, small_plan(), directory="Model-FITQ-K4")
+    cli.main(["verify-fitq2", str(output), "--name", "Model-FITQ-K4", "--sample", "1"])
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "passed" and report["name"] == "Model-FITQ-K4"

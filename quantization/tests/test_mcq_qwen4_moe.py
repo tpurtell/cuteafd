@@ -45,6 +45,15 @@ else:
     def adapter(snapshot):
         return qwen4_moe.Adapter(sourcing.SnapshotSource(snapshot), tiny.prompts())
 
+    def test_fitq2_plan_reads_the_adapter_and_refuses_n_tails(snapshot):
+        """A FITQ 2.0 plan from the real adapter: its K6 module set at fq6, the MTP experts in their own stack. The
+        tiny snapshot's 64-wide k/v projections have no 128-multiple N, which the engine's kernels refuse."""
+        from mcq import fitq2
+        adapter = qwen4_moe.Adapter(sourcing.SnapshotSource(snapshot), tiny.prompts(), core_widths=(6,))
+        with pytest.raises(ValueError, match=r"k_proj.weight: FITQ 2.0 matrices here are \[N, K\] with N and K "
+                                             "multiples of 128, not \\[64, 128\\]"):
+            fitq2.Plan.from_adapter(adapter)
+
     def test_fitq_dense_core_views_share_experts_and_keep_native_widths(snapshot, tmp_path):
         from mcq import file_layout, fork, mc_package, writer
 

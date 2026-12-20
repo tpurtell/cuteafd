@@ -505,7 +505,8 @@ def publish_to_store(store, output):
 
 # Attaching to a local package.
 def attach(package, root):
-    """Copy ``ROOT/output``'s sidecar into a local MC package and add its entry to ``cuteafd-mc.json``.
+    """Copy ``ROOT/output``'s sidecar into a local MC package and add its entry to ``cuteafd-mc.json`` (a FITQ 2.0
+    package: to its ``cuteafd.json``, ``fitq2.attach_reply_ref``).
 
     ``ROOT`` is a run root or a family-store directory (``ROOT/output`` or ``ROOT`` holds the
     receipt). The entry must bind to the package's own source checkpoint. A Hub cache snapshot is
@@ -517,6 +518,9 @@ def attach(package, root):
     if package.resolve().parent.name == "snapshots" and package.resolve().parent.parent.name.startswith("models--"):
         raise ValueError("refusing to patch a Hub cache snapshot in place; attach to a local package copy")
     entry = json.loads((output / RECEIPT).read_text())["entry"]
+    if (package / "cuteafd.json").is_file() and not (package / mc_manifest.MANIFEST).exists():
+        from . import fitq2          # a FITQ 2.0 package: the entry goes in its cuteafd.json
+        return fitq2.attach_reply_ref(package, entry, output / SIDECAR)
     manifest_path = package / mc_manifest.MANIFEST
     raw = manifest_path.read_bytes()
     manifest = json.loads(raw)

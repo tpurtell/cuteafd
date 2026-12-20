@@ -4,6 +4,8 @@ and ``python -m quantization.mcq postpublish-inputs --root RUN_ROOT/packages/NAM
 that ``mc_postpublish stage`` takes; see ``postpublish_inputs.py``)
 and ``python -m quantization.mcq release --recipe RECIPE --root RUN_ROOT --package NAME --repo ORG/NAME --card CARD``
 (a finished package to a public, verified, imported, pinned and cleaned-up release in one resumable command; ``release.py``)
+and ``python -m quantization.mcq verify-fitq2 PACKAGE [--name NAME] [--sample N]`` (a FITQ 2.0 package from its files
+alone: structure, metadata, layout, addendum, a decode sample; ``fitq2_verify.py``)
 
 One recipe file names everything that decides the output: the adapter, the
 source snapshot path, the codebooks, the expert width, the core widths, the
@@ -58,7 +60,10 @@ RECIPE_KEYS = ("adapter", "source", "codebooks", "expert_bits", "core_widths", "
 # 4.125, and must give each layer a whole number of matrices; without it, half of them take each width. A drafter's (MTP)
 # experts are a layer like any other: the same share, chosen from their own Hessians. Several pairs, such as [[3, 3.5], [3, 4]], make one package each with the same
 # mean; a matrix is encoded once per width that any of them gives it.
-OPTIONAL_KEYS = ("refit_scales", "long_context", "rotation", "expert_widths", "expert_target")
+# And ``core_code`` (#1030), for the ``fitq2`` codebook only: the FITQ 2.0 code of the quantized core, ``fq6`` (the
+# default) or ``plain8``. A FITQ 2.0 package has no MC views: ``core_widths`` stays ``[]``, rotations are 128 x 128,
+# and FITQ always refits; the recipe names no other codebook.
+OPTIONAL_KEYS = ("refit_scales", "long_context", "rotation", "expert_widths", "expert_target", "core_code")
 LONG_CONTEXT = ("full", "windowed")
 
 
@@ -77,6 +82,7 @@ class Recipe:
     rotation: str = "128"
     expert_widths: tuple | None = None
     expert_target: int | float | None = None
+    core_code: str | None = None
 
     @classmethod
     def load(cls, path):
@@ -85,6 +91,7 @@ class Recipe:
         document = tomllib.loads(Path(path).read_text())
         refit, mix = document.pop("refit_scales", 0), document.pop("expert_widths", None)
         target = document.pop("expert_target", None)
+        core_code = document.pop("core_code", None)
         if type(refit) is not int or refit < 0:
             raise ValueError("refit_scales is a number of rounds, 0 or more")
         long_context = document.pop("long_context", "full")
@@ -119,6 +126,7 @@ class Recipe:
             raise ValueError("invalid recipe field types")
         for name, _ in variants:
             check_core_widths(widths, name)
+        core_code = _core_code([name for name, _ in variants], core_code, widths, rotation, refit)
         allowed = {field.name for field in fields(NumericContract)}
         if not isinstance(numerics, dict) or not {"covariance", "host_class"} <= numerics.keys() <= allowed:
             raise ValueError(f"[numerics] pins covariance and host_class, and may pin {sorted(allowed)}")
@@ -141,7 +149,7 @@ class Recipe:
         return cls(document["adapter"], Path(document["source"]),
                    tuple(entry if isinstance(entry, str) else dict(entry) for entry in codebooks), bits, tuple(widths),
                    document["panel_revision"], dict(numerics), Path(document["output"]),
-                   refit, long_context, rotation, mix, target)
+                   refit, long_context, rotation, mix, target, core_code)
 
     def contract(self):
         from .calibrate import NumericContract
@@ -160,8 +168,27 @@ class Recipe:
                     long_context=self.long_context,
                     **({"refit_scales": self.refit_scales} if self.refit_scales else {}),
                     **({"rotation": self.rotation} if self.rotation != "128" else {}),
+                    **({"core_code": self.core_code} if self.core_code else {}),
                     **({"expert_widths": list(map(list, self.expert_widths)), "expert_target": self.expert_target}
                        if self.expert_widths else {}))
+
+
+def _core_code(codebooks, core_code, widths, rotation, refit):
+    """The recipe's FITQ 2.0 core code: ``fq6`` unless it names ``plain8``; None for a recipe without ``fitq2``."""
+    from . import fitq2
+    if fitq2.CODEBOOK not in codebooks:
+        if core_code is not None:
+            raise ValueError(f"core_code is for the {fitq2.CODEBOOK} codebook")
+        return None
+    if set(codebooks) != {fitq2.CODEBOOK}:
+        raise ValueError(f"a {fitq2.CODEBOOK} recipe names no other codebook: its core is quantized in the package")
+    if widths or rotation != rotating.NARROW.mode or refit:
+        raise ValueError(f"a {fitq2.CODEBOOK} recipe keeps core_widths = [], rotation 128 and no refit_scales: the "
+                         "core takes core_code, every rotation is 128 x 128 and FITQ always refits")
+    core_code = fitq2.DEFAULT_CORE_CODE if core_code is None else core_code
+    if core_code not in fitq2.CORE_CODES:
+        raise ValueError(f"core_code is one of {', '.join(fitq2.CORE_CODES)}")
+    return core_code
 
 
 def _variant(entry, bits):
@@ -183,7 +210,10 @@ class Package:
     widths: tuple | None = None
 
     def codec(self, refit_scales=0):
-        from . import encode
+        from . import encode, fitq2
+        if self.codebook == fitq2.CODEBOOK:
+            raise RuntimeError("the fitq2 codebook needs the fork's FITQ 2.0 encoder and its LinearRecord hand-over "
+                               "(#1035); MCQ's package writer is quantization/mcq/fitq2.py")
         return encode.ForkCodec(self.codebook, refit_scales=0 if self.refit is None else refit_scales,
                                 rotation=self.rotation)
 
@@ -289,7 +319,10 @@ def _records(root, recipe, split):
 
 
 def _options(recipe, expert_bits=None):
-    return dict(core_widths=recipe.core_widths,
+    """The adapter's options. A FITQ 2.0 recipe quantizes the core the old compact view at its core code's width did."""
+    from . import fitq2
+    core = (fitq2.CORE_CODES[recipe.core_code],) if recipe.core_code else recipe.core_widths
+    return dict(core_widths=core,
                 expert_bits=recipe.expert_bits if expert_bits is None else expert_bits)
 
 
@@ -766,9 +799,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m quantization.mcq", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=("audit", "corpus", "postpublish-inputs", "probe", "publish", "release",
-                                            "run", "verify"))
+                                            "run", "verify", "verify-fitq2"))
     parser.add_argument("--recipe", type=Path, help="every command but publish and postpublish-inputs")
-    parser.add_argument("--root", required=True, type=Path, help="this run's journal, scratch, corpus and receipts")
+    parser.add_argument("--root", type=Path, help="this run's journal, scratch, corpus and receipts (every command but "
+                                                  "verify-fitq2)")
+    parser.add_argument("--name", help="verify-fitq2: the package's expected name (<Model>-FITQ-K<width>)")
+    parser.add_argument("--sample", type=int, default=2, help="verify-fitq2: records decoded per code")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--gpu-share", type=float, default=profiles.GPU_SHARE,
                         help="probe, run, verify: this process's share of the card's memory (default %(default)s); "
@@ -786,7 +822,8 @@ def main(argv=None):
                         help="verify: compare every native byte with the source, not its first and last "
                              "megabyte (always, for a plain package)")
     publication = parser.add_argument_group("publish")
-    publication.add_argument("output", nargs="?", type=Path, help="publish: the finished package directory")
+    publication.add_argument("output", nargs="?", type=Path,
+                             help="publish, verify-fitq2: the finished package directory")
     publication.add_argument("--repo", help="publish: target Hub repository, ORG/NAME")
     publication.add_argument("--baseline", type=Path, help="publish: the package's sha256sum baseline file; verify: record the package inventory from it")
     publication.add_argument("--dry-run", action="store_true",
@@ -797,6 +834,15 @@ def main(argv=None):
     publication.add_argument("--discard", action="append", default=[],
                              help="release: another package of the run that is removed unpublished (repeat)")
     args = parser.parse_args(argv)
+    if args.command == "verify-fitq2":
+        if args.output is None:
+            parser.error("verify-fitq2 needs PACKAGE")
+        from . import fitq2_verify
+        print(json.dumps(fitq2_verify.verify(args.output, sample=args.sample, name=args.name), sort_keys=True),
+              flush=True)
+        return
+    if args.root is None:
+        parser.error(f"{args.command} needs --root")
     if args.command == "release":
         if not (args.recipe and args.package and args.repo and args.card):
             parser.error("release needs --recipe, --package, --repo and --card")

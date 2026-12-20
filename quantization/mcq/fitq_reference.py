@@ -6,6 +6,8 @@ the pinned SparkInfer's reference (``tests/_reference/fitq_trellis.py``) decodes
 its provenance and its verification report (``verify.engine_gaps``)."""
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 MULTIPLIERS = np.array([0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423], np.uint32)
@@ -64,7 +66,11 @@ def _stream(value, window, ks, fine_bits, sc, delta):
         a = state * MULTIPLIERS[steps & 3]
         b = state * SECOND_MULTIPLIERS[steps & 3]
         nibbles = np.uint32(0x0F0F0F0F)
-        c = (a & nibbles) + ((a >> 4) & nibbles) + (b & nibbles if value == "q3" else np.uint32(0))
+        c = (a & nibbles) + ((a >> 4) & nibbles)
+        if value in ("q3", "q4"):
+            c = c + (b & nibbles)
+        if value == "q4":
+            c = c + ((b >> 4) & nibbles)
         r = np.uint32(sc) * c + np.uint32(delta) * _fine_words(words[:, 2 * ks:], fine_bits, steps)
         return np.stack([(r >> np.uint32(8 * v)) & np.uint32(0xFF) for v in range(4)], -1).reshape(len(words), 256)
     return decode
@@ -91,3 +97,90 @@ def decode_tiles(data, name):
     tiles = np.empty((len(values), 16, 16), np.float32)
     tiles[:, rows, columns] = values
     return tiles
+
+
+# FITQ 2.0 (``docs/FORMAT_2_DEV.md`` of the format project, written from the spec text alone). Every code stores its
+# coarse ring words, then its fine words planar (fq4 and fq6 too: the MC interleave is gone). Value ``p`` of a tile is
+# output ``p >> 4``, input ``p & 15``, and tiles lie input-major: ``streams[K / 16, N / 16, W]``.
+# name -> (u32 words per tile, decoder, centre, unit as FP32 bits, the code's width in bits)
+V2_CODES = {
+    "fq2": (16, _stream("q3", 32, 8, 0, 1, 0), 22.5, 0x3E004030, 2),
+    "fq2p5": (20, _stream("q3", 32, 10, 0, 1, 0), 22.5, 0x3E05617A, 2.5),
+    "fq3": (24, _stream("q2", 32, 8, 1, 1, 8), 19.0, 0x3E18A01C, 3),
+    "fq3p5": (28, _stream("q2", 24, 6, 2, 1, 4), 21.0, 0x3E14F4B8, 3.5),
+    "fq4": (32, _stream("q3", 32, 8, 2, 1, 4), 28.5, 0x3DF62ACF, 4),
+    "fq4p5": (36, _stream("q3", 32, 10, 2, 1, 4), 28.5, 0x3DFCE181, 4.5),
+    "fq5": (40, _stream("q3", 32, 8, 3, 4, 7), 114.5, 0x3D073D59, 5),
+    "fq5p5": (44, _stream("q3", 24, 6, 4, 3, 4), 97.5, 0x3D1DDC2B, 5.5),
+    "fq6": (48, _stream("q4", 32, 8, 4, 3, 4), 120.0, 0x3D116618, 6),
+}
+
+
+def f32(bits):
+    return np.array([bits], np.uint32).view(np.float32)[0]
+
+
+def v2_values(words, code):
+    """uint32 ``[tiles, W]`` -> codes ``[tiles, 256]`` (uint8) in a tile's value order."""
+    count, decode = V2_CODES[code][:2]
+    words = np.ascontiguousarray(words, dtype=np.uint32).reshape(-1, count)
+    return decode(words).astype(np.uint8)
+
+
+def v2_codes(streams, code, outputs, inputs):
+    """``streams`` uint32 ``[K / 16, N / 16, W]`` -> codes ``q`` uint8 ``[N, K]``, row ``n`` output, column ``k`` input."""
+    count = V2_CODES[code][0]
+    values = v2_values(np.asarray(streams).reshape(-1, count), code)
+    tiles = values.reshape(inputs // 16, outputs // 16, 16, 16)          # [kt, nt, output in tile, input in tile]
+    return np.ascontiguousarray(tiles.transpose(1, 2, 0, 3).reshape(outputs, inputs))
+
+
+def v2_rotated(q, code, s_row, unit=None):
+    """The rotated-basis FP32 weight: ``((fp32(q) - centre) * unit) * s_row``, left to right; plain8: ``s_row * (u - 128)``."""
+    s_row = np.asarray(s_row, np.float32)[:, None]
+    if code == "plain8":
+        return s_row * (np.asarray(q).astype(np.float32) - np.float32(128.0))
+    _, _, centre, bits, _ = V2_CODES[code]
+    unit = f32(bits) if unit is None else np.float32(unit)
+    return ((np.asarray(q).astype(np.float32) - np.float32(centre)) * unit) * s_row
+
+
+def sign_bits(words, count):
+    """Packed ``signs`` words (LSB first, bit 1 = multiply by -1) -> FP64 +-1 ``[count]``."""
+    words = np.asarray(words, np.uint32)
+    index = np.arange(count)
+    flips = (words[index // 32] >> (index % 32).astype(np.uint32)) & np.uint32(1)
+    return np.where(flips == 1, -1.0, 1.0)
+
+
+def pack_signs(signs):
+    """+-1 (or boolean flip) vector -> packed ``signs`` words: LSB first, bit 1 = -1, unused high bits 0."""
+    signs = np.asarray(signs)
+    flips = signs if signs.dtype == np.bool_ else signs < 0
+    padded = np.zeros(len(flips) + -len(flips) % 32, np.uint64)
+    padded[:len(flips)] = flips
+    return (padded.reshape(-1, 32) << np.arange(32, dtype=np.uint64)).sum(axis=1).astype(np.uint32)
+
+
+def _hadamard_rows(x, block):
+    """The normalized Sylvester Hadamard transform of every ``block``-wide run along the last axis, in FP64:
+    butterflies over pairs at distance 1, 2, 4, ... then one division by sqrt(block)."""
+    rows, width = x.shape
+    y = x.reshape(rows, width // block, block).copy()
+    half = 1
+    while half < block:
+        y = y.reshape(rows, width // block, block // (2 * half), 2, half)
+        low, high = y[:, :, :, 0, :].copy(), y[:, :, :, 1, :].copy()
+        y[:, :, :, 0, :], y[:, :, :, 1, :] = low + high, low - high
+        half *= 2
+    return y.reshape(rows, width) / math.sqrt(block)
+
+
+def v2_unrotate(rotated, sign_in, rot_in, sign_out, rot_out):
+    """Original basis ``W = diag(s_out) H_out W~ H_in diag(s_in)``, in FP64 and rounded once to FP32."""
+    x = np.asarray(rotated, np.float64)
+    if rot_in > 1:
+        x = _hadamard_rows(x, rot_in) * sign_in[None, :]
+    if rot_out > 1:
+        x = _hadamard_rows(np.ascontiguousarray(x.T), rot_out).T * sign_out[:, None]
+    return np.ascontiguousarray(x).astype(np.float32)

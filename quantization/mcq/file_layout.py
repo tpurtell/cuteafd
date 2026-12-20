@@ -81,14 +81,18 @@ def _order(key):
     return (1, '', 0, value)
 
 
-def pack_stack(sizes, *, min_bytes=MIN_FILE_BYTES, max_bytes=MAX_FILE_BYTES):
+def pack_stack(sizes, *, min_bytes=MIN_FILE_BYTES, max_bytes=MAX_FILE_BYTES, unit_of=None):
     """Pack one stack into ordered files of whole layers.
 
     ``sizes`` maps tensor names to payload bytes. A layer is never split; a
     layer larger than ``max_bytes`` gets a file of its own. Outer tensors
     (embeddings, final norm, head) pack after the last layer at tensor
     granularity. Files are balanced toward ``total / ceil(total / max_bytes)``.
+    ``unit_of`` maps a name to its unit key (``('layer', (prefix, index))``,
+    ``('table', name)`` or ``('outer', name)``) where the name alone does not
+    say it (FITQ 2.0 sign records carry their layer in the record).
     """
+    unit_of = unit_of or _unit_key
     if (type(min_bytes) is not int or type(max_bytes) is not int
             or not 0 < min_bytes <= max_bytes):
         raise ValueError('invalid file size bounds')
@@ -100,7 +104,7 @@ def pack_stack(sizes, *, min_bytes=MIN_FILE_BYTES, max_bytes=MAX_FILE_BYTES):
             raise ValueError('invalid tensor name')
         if type(size) is not int or size < 0:
             raise ValueError(f'invalid payload size for {name}')
-        units.setdefault(_unit_key(name), []).append(name)
+        units.setdefault(unit_of(name), []).append(name)
     ordered = sorted(units, key=_order)
     total = sum(sizes.values())
     target = total / max(1, math.ceil(total / max_bytes))

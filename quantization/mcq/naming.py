@@ -9,6 +9,8 @@ codebook is FITQp, spelled ``FITQp`` (TJ, CuteAFD #797): ``Qwen4-35B-A3B-FITQp-K
 ``<Model>`` is the source repository's name without a ``-BF16`` suffix. A package whose scales were refitted to its
 codes (#780, a pass with ``refit_scales``) adds ``-REFIT`` after the width: ``Qwen4-35B-A3B-MUL1-K2-REFIT-MC``. FITQ
 always refits and says nothing.
+A FITQ 2.0 package (codebook ``fitq2``, #1030) is a plain FITQ 2.0 checkpoint with its core quantized in place: no MC
+views, so no ``-MC``, and the token ``FITQ`` (TJ #33515): ``Qwen4-35B-A3B-FITQ-K4``, a mix ``-FITQ-K3-4M3P25``.
 The same name is the package directory under the recipe's ``output`` and the repository under
 ``ORGANIZATION``.
 """
@@ -20,7 +22,8 @@ import re
 ORGANIZATION = "wrldsuksgo2mars"
 _PRECISION = re.compile(r"-bf16$", re.IGNORECASE)
 _SAFE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-_TOKENS = {"fitq": "FITQp"}   # a codebook's name token where it is not the upper-cased codebook
+_TOKENS = {"fitq": "FITQp", "fitq2": "FITQ"}   # a codebook's name token where it is not the upper-cased codebook
+_PLAIN_ONLY = {"fitq2"}       # codebooks whose packages are never MC and never a refit pair
 
 
 def model_name(source_repo):
@@ -56,6 +59,8 @@ def package_name(source_repo, codebook, expert_bits, *, mc, refit=False, widths=
     """``expert_bits``: the width, or with ``widths`` (the lower, the upper) the mean."""
     if not re.fullmatch(r"[a-z0-9]+", codebook) or not is_mean(expert_bits):
         raise ValueError(f"invalid codebook {codebook!r} or expert width {expert_bits!r}")
+    if codebook in _PLAIN_ONLY and (mc or refit):
+        raise ValueError(f"a {codebook} package has no MC views and no refit pair")
     token = _TOKENS.get(codebook, codebook.upper())
     tag = width_tag(expert_bits) if widths is None else "-".join(map(width_tag, widths)) + f"m{width_tag(expert_bits)}"
     return (f"{model_name(source_repo)}-{token}-K{tag.upper()}"

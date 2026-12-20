@@ -6,7 +6,9 @@ one command. Each step checks its own receipt first and runs only when that chec
 resumes after a crash at any point:
 
 1. ``card``: the approved card becomes the package's ``README.md`` (front matter: ``library_name: cuteafd``,
-   ``base_model``, ``license``, tags ``exl3`` and ``mixture-of-experts``; the source's license file, ``LICENSE`` or
+   ``base_model``, ``license``, tags ``exl3`` and ``mixture-of-experts``, or for a FITQ 2.0 package (``cuteafd.json``)
+   ``fitq`` and ``mixture-of-experts`` with ``base_model`` its source repository and a ``<Model>-FITQ-K<width>`` name;
+   the source's license file, ``LICENSE`` or
    ``LICENSE.<ext>`` such as NemoChonk's ``LICENSE.md``, is a regular, non-empty package file). A different
    ``README.md`` already there is refused.
 2. ``baseline``: ``sha256sum`` of every package file, niced, one file at a time, into
@@ -60,6 +62,7 @@ STEPS = ("card", "baseline", "verify", "publish", "inputs", "stage", "import", "
 KINDS = ("package", "stage", "discarded", "run-root", "empty-dir")
 STATUSES = ("planned", "renamed", "removed")
 CARD_TAGS = ("exl3", "mixture-of-experts")
+FITQ2_CARD_TAGS = ("fitq", "mixture-of-experts")
 FORK_LOADER_LIBRARIES = ("pypcre==0.6.6", "logbar==0.4.16")   # The fork's extension loader; not in the dev images.
 VERIFY_MAX_RUN = 4 * 3600
 # The PeerSwarm locks a verify on each quant host takes (peerswarm.toml [resources]); the last one is its GPU. A
@@ -144,13 +147,35 @@ def front_matter(text):
     return keys
 
 
-def check_card(card):
+def fitq2_source(package):
+    """A FITQ 2.0 package's source ``{repo, revision}`` from its ``cuteafd.json``; None for any other package."""
+    path = Path(package) / "cuteafd.json"
+    if not path.is_file():
+        return None
+    document = json.loads(path.read_text())
+    return document.get("source") if document.get("schema") == "cuteafd-fitq-v1" else None
+
+
+def check_card(card, package=None, name=None):
+    """The card's front matter; for a FITQ 2.0 package also ``base_model`` = its source and its 2.0 name."""
     keys = front_matter(Path(card).read_text())
     tags = keys.get("tags") if isinstance(keys.get("tags"), list) else []
+    source = fitq2_source(package) if package is not None else None
+    wanted = FITQ2_CARD_TAGS if source is not None else CARD_TAGS
     missing = [key for key in ("base_model", "license") if not isinstance(keys.get(key), str)]
-    if keys.get("library_name") != "cuteafd" or missing or not set(CARD_TAGS) <= set(tags):
+    if keys.get("library_name") != "cuteafd" or missing or not set(wanted) <= set(tags):
         raise Refused(f"the card's front matter needs library_name: cuteafd, base_model, license and the tags "
-                      f"{', '.join(CARD_TAGS)} (missing {missing or 'library_name or tags'})")
+                      f"{', '.join(wanted)} (missing {missing or 'library_name or tags'})")
+    if source is None:
+        return
+    if keys["base_model"] != source["repo"]:
+        raise Refused(f"the card's base_model {keys['base_model']!r} is not the package's source {source['repo']!r}")
+    if name is not None:
+        from . import naming
+        import re
+        if not re.fullmatch(re.escape(naming.model_name(source["repo"])) + r"-FITQ-K[0-9P]+(?:-[0-9P]+M[0-9P]+)?",
+                            name):
+            raise Refused(f"a FITQ 2.0 package is named <Model>-FITQ-K<width> (no -MC): {name!r}")
 
 
 def tree(path):
@@ -340,7 +365,7 @@ class Release:
     # ---- the steps: ``check_<step>`` returns None when its receipt is valid, else why not; ``do_<step>`` runs it.
 
     def check_card(self):
-        check_card(self.card)
+        check_card(self.card, self.output, self.name)
         top = {name: path for name, path in publishing.package_files(self.output).items() if "/" not in name}
         licenses = [path for name, path in top.items() if Path(name).stem == "LICENSE"
                     and stat.S_ISREG(path.lstat().st_mode) and path.lstat().st_size > 0]
