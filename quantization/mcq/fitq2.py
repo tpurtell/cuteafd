@@ -560,14 +560,6 @@ def manifest_bytes(meta, tensors):
     return text.replace(placeholder, b'"signature":"' + signature + b'"')
 
 
-def signature_of(text):
-    """``meta.signature`` recomputed from manifest bytes (a metadata check)."""
-    match = re.search(rb'"signature":"([0-9a-f]{64})"', text)
-    if match is None:
-        raise ValueError("the manifest has no signature")
-    return hashlib.sha256(text[:match.start(1)] + b"0" * 64 + text[match.end(1):]).hexdigest(), match[1].decode()
-
-
 def config_document(document):
     """``config.json``: the source's, its own ``quantization_config`` replaced by the four FITQ 2.0 keys (a nested
     text config that declared one gets the same four)."""

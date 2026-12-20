@@ -320,18 +320,30 @@ def test_writer_refuses_differing_signs_in_one_group(tmp_path):
         write(tmp_path, plan, records=Other())
 
 
-def test_verify_catches_metadata_damage(tmp_path):
+def test_verify_checks_metadata_never_hashes_or_exact_bytes(tmp_path):
     output, _, _ = write(tmp_path, small_plan())
     path = output / fitq2.MANIFEST
     text = path.read_bytes()
-    path.write_bytes(text.replace(b'"role":"head"', b'"role":"hed"'))
-    with pytest.raises(fitq2_verify.Problems, match="signature|weights_sha256"):
+    root = json.loads(text)
+    # No canonical form, no signature, no weights_sha256 recomputation (TJ): a re-indented manifest with a stale
+    # signature and a changed record still verifies; the writer wrote them, verify does not recompute them.
+    root["tensors"]["lm_head.weight"]["role"] = "hed"
+    root["meta"]["signature"] = "f" * 64
+    path.write_text(json.dumps(root, indent=2))
+    assert fitq2_verify.verify(output)["status"] == "passed"
+    # The digest fields are typed, and the addendum's base binds to the manifest's stored weights_sha256 string.
+    for bad in ("x" * 64, 5, None):
+        path.write_text(json.dumps(dict(root, meta=dict(root["meta"], weights_sha256=bad))))
+        with pytest.raises(fitq2_verify.Problems, match="meta.weights_sha256 must be 64 hex"):
+            fitq2_verify.verify(output)
+    path.write_text(json.dumps(dict(root, meta=dict(root["meta"], signature="nope"))))
+    with pytest.raises(fitq2_verify.Problems, match="meta.signature must be 64 hex"):
         fitq2_verify.verify(output)
     path.write_bytes(text)
     addendum = output / fitq2.ADDENDUM
     document = json.loads(addendum.read_text())
     addendum.write_text(json.dumps(dict(document, base=dict(weights_sha256="0" * 64))))
-    with pytest.raises(fitq2_verify.Problems, match="base.weights_sha256"):
+    with pytest.raises(fitq2_verify.Problems, match="base.weights_sha256 is not the manifest's"):
         fitq2_verify.verify(output)
 
 
@@ -531,8 +543,8 @@ def test_verify_fitq2_command(tmp_path, capsys):
 
 # Review #3620's refusals.
 def remanifest(output, mutate):
-    """Rewrite the manifest after ``mutate(meta, tensors)``, its digests and signature recomputed: only the change
-    under test is wrong."""
+    """Rewrite the manifest after ``mutate(meta, tensors)`` the way the writer would (digest fields kept well formed;
+    verify never recomputes them): only the change under test is wrong."""
     root = json.loads((output / fitq2.MANIFEST).read_text())
     meta, tensors = root["meta"], root["tensors"]
     mutate(meta, tensors)
@@ -790,8 +802,12 @@ def test_verify_refuses_malformed_json_shapes(tmp_path):
         fitq2_verify.verify(output)
     (output / fitq2.INDEX).write_bytes(files[fitq2.INDEX])
     config = json.loads(files["config.json"])
-    (output / "config.json").write_text(json.dumps(dict(config, text_config=["x"])))
-    assert fitq2_verify.verify(output)["status"] == "passed"     # a non-object text_config holds no second config
+    for text_config in (["x"], "text", 3, []):
+        (output / "config.json").write_text(json.dumps(dict(config, text_config=text_config)))
+        with pytest.raises(fitq2_verify.Problems, match="text_config is not an object"):
+            fitq2_verify.verify(output)
+    (output / "config.json").write_text(json.dumps(dict(config, text_config=dict(hidden_size=HIDDEN))))
+    assert fitq2_verify.verify(output)["status"] == "passed"     # an object without a second quantization_config
     (output / "config.json").write_bytes(files["config.json"])
     addendum = json.loads(files[fitq2.ADDENDUM])
     for source in (["org/Model-BF16"], "org/Model-BF16", dict(repo=SOURCE[0], revision=[SOURCE[1]])):

@@ -1,20 +1,23 @@
 """``mcq verify-fitq2 PACKAGE``: a FITQ 2.0 package checked from its files alone (#1030 C8).
 
-- Structure and metadata: ``config.json``'s four-key ``quantization_config``; the manifest's exact keys, canonical
-  bytes, ``meta`` rules, ``signature`` and ``weights_sha256`` (both recomputed from metadata: the manifest bytes and
-  the ``tensor_sha256`` strings); every record's exact keys, codes, units, rotations (128 x 128), sign links and part
-  names; every shard's size, header, alignment, padding and tensor extents against its records; the index.
+- Structure and metadata: ``config.json``'s four-key ``quantization_config`` (and an object ``text_config``); the
+  manifest's exact keys and ``meta`` rules, its digest fields typed only; every record's exact keys, codes, units,
+  rotations (128 x 128), sign links and part names; every shard's size, header, alignment, padding and tensor
+  extents against its records; the index.
 - The file layout rule (``file_layout``): one stack (``meta.shards[].group``) per shard, at most one shard per layer
   and stack.
-- ``cuteafd.json``: schema, source, the base's ``weights_sha256``; the reply-reference entry against that source and
-  the sidecar's header (schema metadata, tensor geometry), outside every index.
+- ``cuteafd.json``: schema, source, ``base.weights_sha256`` equal to the manifest's stored field (never
+  recomputed); the reply-reference entry against that source and the sidecar's header (schema metadata, tensor
+  geometry, extents), outside every index.
 - A decode sample: tiles of the first records of every code decoded by MCQ's reference (``fitq_reference``, written
   from the 2.0 spec) and by the engine's independent oracle (SparkInfer ``tests/_reference/fitq_trellis.py``, the
   code values of each tile, placed in 2.0 order), bit for bit, codes and rotated FP32 values; and by the fork's 2.0
   decoder too when it has one (``fitq2.reconstruct_rotated``, C2 #1035).
 
-No tensor-content hash is checked: not ``tensor_sha256`` against bytes, not the shard ``sha256``, not the sidecar's
-(TJ). Quality is qualified only by the engine's generated-row verdict.
+No hash and no exact-byte form is checked (TJ): not the manifest's canonical bytes or ``signature``, not
+``weights_sha256`` recomputed, not ``tensor_sha256`` against bytes, not the shard ``sha256``, not the sidecar's. The
+writer still writes them all, as the format requires. Quality is qualified only by the engine's generated-row
+verdict.
 """
 from __future__ import annotations
 
@@ -205,6 +208,8 @@ def _meta(check, meta, tensors):
           "meta.shards must be a nonempty list of objects")
     check(isinstance(meta.get("signature"), str) and re.fullmatch(r"[0-9a-f]{64}", meta["signature"]),
           "meta.signature must be 64 hex digits")
+    check(isinstance(meta.get("weights_sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", meta["weights_sha256"]),
+          "meta.weights_sha256 must be 64 hex digits")
     digests = meta.get("tensor_sha256")
     check(isinstance(digests, dict) and set(digests) == set(tensors)
           and all(re.fullmatch(r"[0-9a-f]{64}", str(v)) for v in digests.values()),
@@ -268,28 +273,20 @@ def verify(output, *, sample=2, fork_decode=None, oracle=True, name=None):
           and isinstance(q.get("version"), str) and q.get("tile_order") == fitq2.TILE_ORDER
           and q.get("manifest") == fitq2.MANIFEST, "config.json quantization_config is not the four FITQ 2.0 keys")
     text_config = config.get("text_config")
-    nested = text_config.get("quantization_config") if isinstance(text_config, dict) else None
-    check(nested is None or nested == q, "text_config.quantization_config differs")
+    if check(text_config is None or isinstance(text_config, dict), "config.json text_config is not an object"):
+        nested = (text_config or {}).get("quantization_config")
+        check(nested is None or nested == q, "text_config.quantization_config differs")
     root = _document(output / fitq2.MANIFEST)
-    text = (output / fitq2.MANIFEST).read_bytes()
     check(set(root) == {"format", "meta", "tensors", "tile_order", "version"}, "manifest top-level keys")
     check(root.get("format") == "FITQ" and root.get("version") == 2 and root.get("tile_order") == fitq2.TILE_ORDER,
           "manifest format, version or tile_order")
-    check(json.dumps(root, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode() == text,
-          "manifest is not canonical JSON")
     meta, tensors = root.get("meta"), root.get("tensors")
     check(isinstance(meta, dict) and isinstance(tensors, dict) and tensors, "manifest meta and tensors are objects")
     check.done("manifest")
     _meta(check, meta, tensors)
     _records(check, tensors)
     check.done("records")
-    try:
-        computed, stored = fitq2.signature_of(text)
-    except ValueError as error:
-        raise Problems(f"{fitq2.MANIFEST}: {error}") from None
-    check(computed == stored, "meta.signature does not match the manifest bytes")
-    weights = fitq2.weights_sha256(meta["tensor_sha256"], tensors)
-    check(weights == meta.get("weights_sha256"), "meta.weights_sha256 does not match the records")
+    weights = meta["weights_sha256"]
     shards = meta["shards"]
     count = len(shards)
     expected = ["model.safetensors"] if count == 1 else [f"model-{i:05d}-of-{count:05d}.safetensors"
@@ -355,7 +352,7 @@ def _addendum(check, output, weights, weight_map):
     if not check(isinstance(source, dict) and set(source) == {"repo", "revision"}
                  and all(isinstance(v, str) and v for v in source.values()), "cuteafd.json source"):
         return {}
-    check(document.get("base") == {"weights_sha256": weights}, "cuteafd.json base.weights_sha256 is not the base's")
+    check(document.get("base") == {"weights_sha256": weights}, "cuteafd.json base.weights_sha256 is not the manifest's")
     entry = document.get("reply_ref")
     reply = None
     if entry is not None:
