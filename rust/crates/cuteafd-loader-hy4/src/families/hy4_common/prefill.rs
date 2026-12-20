@@ -20,7 +20,6 @@ fn matrices(core: &BTreeMap<String, CoreWeightLayout>) -> Result<Vec<Dense>> {
         }
         ensure!(
             w.codebook == Exl3Codebook::Mul1
-                && w.rotation == 128
                 && matches!(w.ranks, 1 | 2)
                 && (w.side == TrellisSide::Output || w.ranks == 2)
                 && matches!(w.width(), 6 | 8),

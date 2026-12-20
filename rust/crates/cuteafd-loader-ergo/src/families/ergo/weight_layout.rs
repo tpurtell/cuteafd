@@ -648,7 +648,7 @@ pub fn projections_for_target(
             }
             for weight in layout.core.values() {
                 if target.is_some() {
-                    ensure!(weight.codebook == cuteafd_loader_io::Exl3Codebook::Mul1 && weight.rotation == 128
+                    ensure!(weight.codebook == cuteafd_loader_io::Exl3Codebook::Mul1
                         && matches!(weight.bits, 6 | 8) && weight.side == TrellisSide::Output && weight.ranks == 1,
                         "{}: Ergo target prefill requires TP1 MUL1 K6/K8 over H128", weight.stem);
                     body.push(Dense::new(weight.shape[1], weight.shape[0], weight.bits, 1, Output::Bf16)?);

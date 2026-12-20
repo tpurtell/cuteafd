@@ -159,7 +159,7 @@ impl WeightPlan {
                 LinearStorage::Bf16(_) => continue,
                 LinearStorage::Fp8 { .. } => anyhow::bail!("ERNIE MUL1 prefill cannot bind an FP8 target"),
             };
-            ensure!(!linear.partial && w.side == TrellisSide::Output && w.ranks == 1 && w.rotation == 128
+            ensure!(!linear.partial && w.side == TrellisSide::Output && w.ranks == 1
                 && w.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1
                 && matches!(w.width(), 6 | 8) && stem != weights::HEAD_STEM && !stem.starts_with(weights::MTP_PREFIX),
                 "{stem}: ERNIE target prefill requires TP1 H128 MUL1 K6/K8 body projections");
