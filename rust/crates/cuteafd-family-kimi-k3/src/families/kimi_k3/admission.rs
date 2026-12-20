@@ -1,6 +1,7 @@
 //! Native coordinator inventory passed to the shared startup solver, before
 //! weights, recurrent state or cache owners allocate. This is not the header
 //! lower bound exposed by `plan` and does not admit Spark workers by itself.
+use cuteafd_loader_kimi_k3::families::kimi_k3::core::{FP8_DRAFT_HEAD_GROUP, K6_DRAFT_HEAD_GROUP};
 use cuteafd_loader_kimi_k3::placement::families;
 use cuteafd_loader_plan::placement::draft;
 use super::{device::{IoLayout, TokenIo, Lane, LaneLayout, LocalLane, NativePrograms}, mla::{CacheBank, CacheLayout}, state::{KdaBank, KdaLayout}, weights::{GlobalLayout, GlobalWeights, LayerLayout, LayerWeights}};
@@ -3401,6 +3402,35 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn draft_bridge_ledger_tracks_each_input_on_the_remapped_target() -> Result<()> {
+        use cuteafd_ffi::{memory_ledger, native_library_lifetime_fixture::Fixture};
+        use crate::shared::memory_report::reconcile::ledger_owner_rows;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.extent_only(&library)?;
+        let device = Device { library: &library, id: 1 };
+        let layout = draft_layout(2, 2, 1048576);
+        let demands = super::super::draft::bridge_demands(&layout, 4096)?;
+        let inputs = demands.iter().filter(|d| d.category == Category::Drafter).collect::<Vec<_>>();
+        assert_eq!(inputs.len(), 3);
+        let buffers = inputs.iter().map(|d| super::super::draft::allocate_bridge_input(device, &demands, &d.group))
+            .collect::<Result<Vec<_>>>()?;
+        let records = memory_ledger::allocations();
+        let target = ledger_owner_rows(&records, device.id);
+        let remote = ledger_owner_rows(&records, 0);
+        for demand in &inputs {
+            let actual = target.iter().find(|row| row["owner"] == demand.group).context("missing draft input owner")?;
+            assert_eq!(actual["bytes"], demand.bytes);
+            assert_eq!(actual["allocations"], 1);
+            assert!(!remote.iter().any(|row| row["owner"] == demand.group));
+        }
+        drop(buffers);
+        let remaining = ledger_owner_rows(&memory_ledger::allocations(), device.id);
+        assert!(inputs.iter().all(|d| !remaining.iter().any(|row| row["owner"] == d.group)));
+        Ok(())
+    }
+
+    #[test]
     fn lane_ledger_matches_admission_on_the_physical_device_until_release() -> Result<()> {
         use cuteafd_ffi::{memory_ledger, native_library_lifetime_fixture::Fixture};
         use crate::shared::memory_report::reconcile::ledger_owner_rows;
@@ -3902,7 +3932,7 @@ fn draft_layout_report(layout: &DraftLayout, home: u8, devices: &[i32], plan: &c
     };
     report::from_plan(kind, placement, lead, devices, plan, |owner|
         owner.group.starts_with("block dSpark ") || owner.id.starts_with("kimi/draft-head/")
-            || matches!(owner.group.as_str(), "Kimi K6 draft head scratch" | "Kimi FP8 draft head scratch"))
+            || matches!(owner.group.as_str(), K6_DRAFT_HEAD_GROUP | FP8_DRAFT_HEAD_GROUP))
 }
 
 #[cfg(test)]

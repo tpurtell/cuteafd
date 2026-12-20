@@ -8,6 +8,8 @@ use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
 
 pub const NATIVE_CORE_WIDTHS: &[usize] = &[4, 6, 8];
+pub const FP8_DRAFT_HEAD_GROUP: &str = "Kimi FP8 draft head scratch";
+pub const K6_DRAFT_HEAD_GROUP: &str = "Kimi K6 draft head scratch";
 pub const HEAD_STEM: &str = "language_model.lm_head";
 
 pub fn fp8_role(stem: &str) -> Fp8Role {
@@ -513,7 +515,7 @@ pub fn draft_fp8_head_demand(core: &CoreInventory, manifest: &cuteafd_loader_pla
     let native = NativePrograms::resolve(&[NativeProgram { layout: &head,
         output: cuteafd_ffi::draft_projection::ProjectionOutput::F32 }], 64, Some(manifest))?;
     Ok(Some(cuteafd_loader_placement::placement::Demand::new(1, Category::Drafter,
-        "Kimi FP8 draft head scratch", native.fp8_scratch_bytes, Basis::Exact)))
+        FP8_DRAFT_HEAD_GROUP, native.fp8_scratch_bytes, Basis::Exact)))
 }
 
 /// The drafter's own K6 vocabulary-head scratch at its `rows` (<= 64) head
@@ -540,7 +542,7 @@ pub fn draft_head_demand(core: &CoreInventory, rows: usize, metadata: &serde_jso
     -> Result<Option<cuteafd_loader_placement::placement::Demand>> {
     use cuteafd_core::memory_layout::{Basis, Category};
     Ok(draft_head_scratch(core, rows, metadata)?.map(|layout| layout.bytes().map(|bytes|
-        cuteafd_loader_placement::placement::Demand::new(1, Category::Drafter, "Kimi K6 draft head scratch", bytes as u64, Basis::Exact)))
+        cuteafd_loader_placement::placement::Demand::new(1, Category::Drafter, K6_DRAFT_HEAD_GROUP, bytes as u64, Basis::Exact)))
         .transpose()?)
 }
 

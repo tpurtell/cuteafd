@@ -2,6 +2,7 @@
 //! executor and retention facts once; `planner::solve` is the only admission,
 //! and both `cuteafd plan --layout` and live serve admission consume the same
 //! facts. Nothing here samples free memory or runs a second fit loop.
+use crate::families::kimi_k3::core::{FP8_DRAFT_HEAD_GROUP, K6_DRAFT_HEAD_GROUP};
 use cuteafd_loader_placement::placement::planner::*;
 use cuteafd_loader_placement::placement::{
     hop_buffer_bytes, plan_hops, residual_homes, AttentionClass, AttentionPlacement, Bytes2,
@@ -359,7 +360,7 @@ impl KimiRecipe {
         anyhow::ensure!(base.homes.is_empty(), "Kimi draft alternatives prepared twice");
         let mut base = base.clone();
         let movable = |group: &str| matches!(group, "DFlash bridge exchange" |
-            "Kimi K6 draft head scratch" | "Kimi FP8 draft head scratch" | "Kimi exact draft windows");
+            K6_DRAFT_HEAD_GROUP | FP8_DRAFT_HEAD_GROUP | "Kimi exact draft windows");
         base.fixed = self.fixed.iter().filter(|owner| movable(&owner.group)).cloned().collect();
         self.fixed.retain(|owner| !movable(&owner.group));
         let replica = draft_head_replica(core, layout.target_hidden(), layout.target_vocab())?;

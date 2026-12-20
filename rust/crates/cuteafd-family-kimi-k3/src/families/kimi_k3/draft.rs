@@ -1,4 +1,5 @@
 //! Kimi's binding of the shared MLA DFlash executor to local or remote streams.
+use cuteafd_loader_kimi_k3::families::kimi_k3::core::{FP8_DRAFT_HEAD_GROUP, K6_DRAFT_HEAD_GROUP};
 use super::{weights::GlobalWeights,draft_common::CommonDraft};
 use crate::shared::{draft::remote::{Prepared, RemoteBridge}, fp8_linear::{Fp8Rows, Fp8Scales},
     memory::{device::{Allocation, DeviceOwner, Stream}, Tag}, peer_split::{RankDevice, TerminalState},
@@ -105,6 +106,15 @@ impl Options {
 /// The target's tap staging holds one prefill call's `rows` (the lane rows).
 pub fn bridge_demands(layout: &DraftLayout, rows: usize) -> Result<Vec<Demand>> {
     cuteafd_loader_kimi_k3::families::kimi_k3::draft::bridge_demands(layout, rows, 2)
+}
+
+/// Bridge inputs always live on target rank zero, even when the drafter runs remotely.
+pub(super) fn allocate_bridge_input<'a>(device: crate::shared::memory::device::Device<'a>,
+    demands: &[Demand], name: &str) -> Result<Allocation<'a>> {
+    let demand = demands.iter().find(|d| d.gpu == 0 && d.group == name)
+        .context("Kimi draft bridge inventory missing")?;
+    let _owner = cuteafd_ffi::memory_ledger::owner(&demand.group);
+    Allocation::new(device, usize::try_from(demand.bytes)?, Tag::drafter_workspace("kimi/draft-bridge"))
 }
 
 /// Field order is intentional: the common executor drops before its borrowed
@@ -349,10 +359,6 @@ impl<'a> NativeDraft<'a> {
         let demands = cuteafd_loader_kimi_k3::families::kimi_k3::draft::bridge_demands(
             layout, admission.lane_rows(), streams.len())?;
         let device = streams[0].device;
-        let allocate = |name| -> Result<Allocation<'a>> {
-            let demand = demands.iter().find(|d| d.group == name).context("Kimi draft bridge inventory missing")?;
-            Allocation::new(device, usize::try_from(demand.bytes)?, Tag::drafter_workspace("kimi/draft-bridge"))
-        };
         let marks = usize::try_from(admission.mark_selection.slots)?;
         let window_bytes = layout.window_mark_bytes()?;
         let mut block_marks=Vec::new();
@@ -373,8 +379,10 @@ impl<'a> NativeDraft<'a> {
         } else { admission.allocate_draft_marks(streams[head].device)? };
         let cache_format=match layout { DraftLayout::Mla(layout)=>layout.cache_format(),_=>options.cache_format };
         Ok(Self { hidden_stream, head_replica,
-            block_marks,window_marks, window_bytes, programs, k6_head: None, fp8_head: None, cache_format, marks, owners: Owners { draft, target: None }, taps: allocate("DFlash bridge taps")?,
-            ids: allocate("DFlash bridge input ids")?, input: allocate("DFlash bridge gathered input")?,
+            block_marks,window_marks, window_bytes, programs, k6_head: None, fp8_head: None, cache_format, marks, owners: Owners { draft, target: None },
+            taps: allocate_bridge_input(device, &demands, "DFlash bridge taps")?,
+            ids: allocate_bridge_input(device, &demands, "DFlash bridge input ids")?,
+            input: allocate_bridge_input(device, &demands, "DFlash bridge gathered input")?,
             bridge, producer: RefCell::new(crate::shared::memory::device::Event::new(device)?),
             consumed: RefCell::new(crate::shared::memory::device::Event::new(streams[head].device)?),
             context_pending: Cell::new(false), target_streams: streams })
@@ -421,7 +429,7 @@ impl<'a> NativeDraft<'a> {
             let scratch = {
                 // The inner projection scope is shared with target lanes. Keep the
                 // drafter's admission group visible at Ready and first request.
-                let _owner = cuteafd_ffi::memory_ledger::owner("Kimi K6 draft head scratch");
+                let _owner = cuteafd_ffi::memory_ledger::owner(K6_DRAFT_HEAD_GROUP);
                 let _scope = cuteafd_ffi::memory_ledger::scope("drafter/kimi K6 head scratch");
                 crate::shared::dense_trellis::ProjectionLayout::new(&projection.program, rows)?
                     .allocate(execution_device, Tag::drafter_workspace("kimi/draft-head-projection"))?
@@ -430,7 +438,7 @@ impl<'a> NativeDraft<'a> {
         } else if let Some(weight) = &target[head].fp8_head {
             ensure!(weight.layout.shape == [cfg.vocab, cfg.hidden], "Kimi draft FP8 head geometry differs");
             let projection = execution_device.run(|| crate::shared::target_head::BlockFp8Head::load(self.programs, weight.layout.shape))?;
-            let _owner = cuteafd_ffi::memory_ledger::owner("Kimi FP8 draft head scratch");
+            let _owner = cuteafd_ffi::memory_ledger::owner(FP8_DRAFT_HEAD_GROUP);
             let scratch = Allocation::new(execution_device, projection.scratch_bytes()?, Tag::drafter_workspace("kimi/draft-head-fp8"))?;
             self.fp8_head = Some((projection, scratch));
         } else {
