@@ -1,6 +1,6 @@
 //! Bound EXL3 launch tables. Allocations and name resolution happen at setup;
 //! each launch only substitutes live inputs/row bounds and enqueues GPU work.
-use super::{Exl3Weights, InputMix};
+use super::Exl3Weights;
 use crate::shared::memory::DeviceAllocation;
 use crate::shared::memory::Tag;
 pub use cuteafd_loader_placement::serving_capacity::{Exl3Epilogue, Exl3WorkspaceAlign};
@@ -8,7 +8,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41Exl3Kernel, V41Exl3Routes};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{collections::{BTreeMap, BTreeSet}, ffi::c_void, path::{Path, PathBuf}, rc::Rc};
+use std::{collections::BTreeMap, ffi::c_void, path::{Path, PathBuf}, rc::Rc};
 
 pub use cuteafd_core::Exl3RowPolicy;
 
@@ -1305,68 +1305,8 @@ impl Table {
     }
 }
 
-/// The pre-mix of routed layers whose gate / up inputs rotate in blocks wider than 128: the blocks of
-/// `x * signs` are mixed here, and the core's H128 completes the rotation over sign tables of ones.
-struct InputMixer<'a> {
-    programs: BTreeMap<usize, cuteafd_ffi::programs::BoundProgram<'a>>,
-    blocks: i32,
-    /// Where the mix of BF16 rows that others read goes: the arena's token output. `None`: the rows are
-    /// written for one launch only (the decode plane, a Spark worker's input) and mixed in place.
-    plane: Option<CuteafdDeviceBuffer>,
-}
-
-/// The buffer that takes `bytes` of mixed rows of `input`. The token output lends its storage only while
-/// nobody else writes it: a core that sums as it goes may still read its rows when it writes `output`.
-/// A separate sum starts after the core has read them all.
-fn mixed_rows(plane: Option<CuteafdDeviceBuffer>, input: CuteafdDeviceBuffer, bytes: usize,
-    core_output: Option<CuteafdDeviceBuffer>) -> Result<CuteafdDeviceBuffer> {
-    let target = plane.unwrap_or(input);
-    ensure!(bytes > 0 && input.bytes >= bytes && target.bytes >= bytes && input.device_id == target.device_id,
-        "EXL3 input mix extent mismatch");
-    if let Some(output) = core_output {
-        let (mixed, sum) = (target.ptr as usize, output.ptr as usize);
-        ensure!(mixed + bytes <= sum || sum + output.bytes <= mixed,
-            "EXL3 layers with a wide input rotation need the caller's output for a fused token sum");
-    }
-    Ok(CuteafdDeviceBuffer { bytes, ..target })
-}
-
-impl<'a> InputMixer<'a> {
-    fn load(library: &'a NativeLibrary, hidden: usize, rotations: &BTreeSet<usize>,
-        plane: Option<CuteafdDeviceBuffer>) -> Result<Self> {
-        let table = library.programs()?;
-        let programs = rotations.iter().map(|&rotation| {
-            let name = InputMix::program(hidden, rotation);
-            Ok((rotation, table.bound(&name, &["input", "suh", "mixed"])
-                .with_context(|| format!("routed experts rotate their inputs in blocks of {rotation}"))?))
-        }).collect::<Result<_>>()?;
-        let blocks = library.sm_count()?.checked_mul(4).context("EXL3 input mix CTA count")?;
-        Ok(Self { programs, blocks: i32::try_from(blocks)?, plane })
-    }
-
-    /// The rows the core reads: `rows` mixed BF16 rows of `input`.
-    ///
-    /// # Safety
-    /// `input` and the signs stay live through this launch on `stream`, which orders it after the rows'
-    /// writer and before the core.
-    unsafe fn launch(&self, mix: InputMix, input: CuteafdDeviceBuffer, rows: usize,
-        core_output: Option<CuteafdDeviceBuffer>, stream: *mut c_void) -> Result<CuteafdDeviceBuffer> {
-        use cuteafd_ffi::programs::Scalar;
-        let bytes = rows.checked_mul(mix.signs.bytes).context("EXL3 input mix extent overflow")?;
-        let mixed = mixed_rows(self.plane, input, bytes, core_output)?;
-        let program = self.programs.get(&mix.rotation).context("EXL3 input mix width was not loaded")?;
-        // SAFETY: forwarded caller contract; the mix reads and writes the same columns per thread, so it
-        // also runs in place.
-        unsafe { program.launch(&[input.ptr, mix.signs.ptr, mixed.ptr],
-            &[Scalar::I32(i32::try_from(rows)?), Scalar::I32(self.blocks)], stream)?; }
-        Ok(mixed)
-    }
-}
-
 struct LayerBinding {
     core: Table,
-    /// The layer's pre-mix; `None` for a layer that rotates its inputs in blocks of 128.
-    mix: Option<InputMix>,
     /// The weighted top-k sum; absent for partial-reply families.
     sum: Option<Table>,
     expert_map: CuteafdDeviceBuffer,
@@ -1649,8 +1589,6 @@ pub struct Exl3Execution<'a> {
     fused_sum: bool,
     modules: Rc<Exl3Modules<'a>>,
     wire: Option<WireBuffer<'a>>,
-    /// Present exactly when a bound layer has an input mix.
-    mixer: Option<InputMixer<'a>>,
     /// Inputs arrive as wire rows (decoded by `wire`, or read by the core).
     wire_rows: bool,
     _storage: Vec<DeviceAllocation<'a>>,
@@ -2040,11 +1978,6 @@ impl<'a> Exl3Execution<'a> {
         library.copy_h2d(lut_buffer.buffer, &lut)?;
         pointers.insert("trellis_lut_ptr".into(), lut_buffer.buffer);
         storage.push(lut_buffer);
-        let gated = meta.is_gated();
-        let wide = bound().filter_map(|weight| weight.input_mix().map(|mix| mix.rotation)).collect::<BTreeSet<_>>();
-        if !wide.is_empty() {
-            for weight in bound() { weight.prepare_wide_input(library, meta.hidden, gated)?; }
-        }
         let mut layers = Vec::with_capacity(members.len());
         for weight in bound() {
             let mut pointers = pointers.clone();
@@ -2139,7 +2072,6 @@ impl<'a> Exl3Execution<'a> {
             );
             layers.push(LayerBinding {
                 core,
-                mix: weight.input_mix(),
                 sum,
                 expert_map: weight.buffer("global_to_combined")?,
                 fc2: *pointers.get("fc2").context("missing EXL3 FC2 workspace")?,
@@ -2203,17 +2135,6 @@ impl<'a> Exl3Execution<'a> {
             }
         } else { None };
         let merged_rows_cap = fitq_ws_a8.as_ref().and_then(super::fitq_ws_a8::Contract::merged_rows_cap);
-        let mixer = if wide.is_empty() { None } else {
-            let plane = if wire.is_some() { None } else {
-                // Caller-owned rows stay as they are. Their mix goes to the arena's token output, which a
-                // launch into the caller's output leaves unused.
-                ensure!(format == Exl3InputFormat::Bf16 && segment.is_none(),
-                    "a layer with a wide input rotation needs its BF16 rows before the core: this EXL3 program reads \
-                     FP8 or row-addressed input itself");
-                Some(*pointers.get("output").context("a wide input rotation needs the EXL3 token output workspace")?)
-            };
-            Some(InputMixer::load(library, meta.hidden, &wide, plane)?)
-        };
         if let Some((arena, _, rows)) = segment {
             let shared_segment_arena = match arena {
                 SegmentArena::Owned(owned) => {
@@ -2224,7 +2145,7 @@ impl<'a> Exl3Execution<'a> {
             };
             ensure!(!fused_sum, "EXL3 segment programs keep a separate top-k sum");
             return Ok(Self {
-                fused_sum, wire, mixer, wire_rows: format == Exl3InputFormat::Fp8K32, _storage: storage,
+                fused_sum, wire, wire_rows: format == Exl3InputFormat::Fp8K32, _storage: storage,
                 _shared_workspace: None, _shared_segment_arena: shared_segment_arena,
                 _weights: weights, layers,
                 route_pointers, route_bytes, output_element_bytes: info.output_element_bytes,
@@ -2237,7 +2158,6 @@ impl<'a> Exl3Execution<'a> {
             row_addresses: false,
             fused_sum,
             wire,
-            mixer,
             wire_rows: format == Exl3InputFormat::Fp8K32,
             _storage: storage,
             _shared_workspace: shared,
@@ -2281,7 +2201,7 @@ impl<'a> Exl3Execution<'a> {
         self.wire.is_some() && owner.wire.as_ref().is_some_and(|w| w.supports_hy4_live())
             && owner.routes.as_ref().is_some_and(|r| owner.kernel.supports_header_core(r))
             && owner.kernel.supports_header_sum() && owner.hy4_m80_eligible
-            && self.layers.iter().all(|l| l.mix.is_none() && l.sum.is_some() && l.output_slot == Some(1)
+            && self.layers.iter().all(|l| l.sum.is_some() && l.output_slot == Some(1)
                 && l.local_experts == 512 && l.svh.bytes >= 1024 * 1536 * 2)
     }
 
@@ -2311,12 +2231,6 @@ impl<'a> Exl3Execution<'a> {
         self.wire.as_ref().filter(|_| self.row_addresses).map(WireBuffer::buffer)
     }
 
-    /// The caller writes the BF16 rows of every launch for that launch alone, into a buffer of its own: a wide
-    /// layer mixes them in place. Without this, the mix borrows the arena's token output.
-    pub fn own_input_rows(&mut self) {
-        if let Some(mixer) = &mut self.mixer { mixer.plane = None; }
-    }
-
     /// Rows a merged wave of this program may hold (the FITQ WS A8 single FC2
     /// pass bound, else the admitted arena).
     pub fn merged_rows(&self) -> usize {
@@ -2324,13 +2238,12 @@ impl<'a> Exl3Execution<'a> {
     }
 
     /// Decode one member's staged FP8 K32 rows into the decoded plane, starting
-    /// at wave row `first`, with the decoder its singleton launch uses, and apply
-    /// `layer`'s input mix to exactly those rows.
+    /// at wave row `first`, with the decoder its singleton launch uses.
     ///
     /// # Safety
     /// `input` holds `rows` wire rows that stay live until this work on
     /// `stream` completes; `stream` orders it before the merged launch.
-    pub unsafe fn decode_member(&self, layer: usize, input: CuteafdDeviceBuffer, first: usize, rows: usize,
+    pub unsafe fn decode_member(&self, input: CuteafdDeviceBuffer, first: usize, rows: usize,
         stream: *mut c_void) -> Result<()> {
         let plane = self.decoded_plane().context("EXL3 merged wave has no BF16 decode plane")?;
         let decoder = self.modules.owner.wire.as_ref().context("missing retained EXL3 wire decoder")?;
@@ -2342,10 +2255,6 @@ impl<'a> Exl3Execution<'a> {
         // SAFETY: forwarded caller contract; the plane slice is this member's alone.
         unsafe { decoder.decode(CuteafdDeviceBuffer { bytes: rows * (self.hidden + self.hidden / 32), ..input },
             output, rows, stream)?; }
-        if let Some(mix) = self.layers.get(layer).context("EXL3 layer is not bound")?.mix {
-            // SAFETY: as above; the rows were just decoded, so no row is mixed twice.
-            unsafe { self.mixer.as_ref().context("EXL3 input mix is not bound")?.launch(mix, output, rows, None, stream)?; }
-        }
         Ok(())
     }
 
@@ -2397,44 +2306,13 @@ impl<'a> Exl3Execution<'a> {
         output: CuteafdDeviceBuffer,
     ) -> Result<CuteafdDeviceBuffer> {
         // SAFETY: forwarded caller contract.
-        unsafe { self.launch_rows_into(layer, inputs, false, rows, stream, output, None) }
-    }
-
-    /// [`Self::launch_layer_into`] of rows that already carry the layer's input mix ([`Self::premix`]):
-    /// `inputs[0]` holds them as BF16 whatever this execution's input format.
-    ///
-    /// # Safety
-    /// As [`Self::launch_layer_into`]; the mixed rows stay unchanged until the core has read them.
-    pub unsafe fn launch_mixed_into(&mut self, layer: usize, inputs: [CuteafdDeviceBuffer; 3], rows: usize,
-        stream: *mut c_void, output: CuteafdDeviceBuffer) -> Result<CuteafdDeviceBuffer> {
-        // SAFETY: forwarded caller contract.
-        unsafe { self.launch_rows_into(layer, inputs, true, rows, stream, output, None) }
-    }
-
-    /// [`Self::launch_mixed_into`] the arena's token output.
-    ///
-    /// # Safety
-    /// As [`Self::launch_layer`]; the mixed rows stay unchanged until the core has read them.
-    pub unsafe fn launch_mixed(&mut self, layer: usize, inputs: [CuteafdDeviceBuffer; 3], rows: usize,
-        stream: *mut c_void) -> Result<CuteafdDeviceBuffer> {
-        let output = self.output.context("EXL3 execution has no weighted token output")?;
-        // SAFETY: forwarded caller contract.
-        unsafe { self.launch_mixed_into(layer, inputs, rows, stream, output) }
-    }
-
-    /// Where a caller may store the mixed rows of `layer` for [`Self::launch_mixed_into`]: the plane this
-    /// execution would mix them into. `None` for a 128-wide layer, and where the rows are the caller's own.
-    pub fn premix(&self, layer: usize) -> Result<Option<super::Premix>> {
-        let Some(mix) = self.layers.get(layer).context("EXL3 layer is not bound")?.mix else { return Ok(None) };
-        if self.row_addresses { return Ok(None); }
-        let mixer = self.mixer.as_ref().context("EXL3 input mix is not bound")?;
-        Ok(self.wire.as_ref().map(WireBuffer::buffer).or(mixer.plane).map(|rows| super::Premix { mix, rows }))
+        unsafe { self.launch_rows_into(layer, inputs, rows, stream, output, None) }
     }
 
     /// # Safety
     /// Same contract as launch_layer_into. For live dispatch, retain and publish
     /// the rank header on the launch stream before every replay.
-    pub(crate) unsafe fn launch_rows_into(&mut self, layer: usize, inputs: [CuteafdDeviceBuffer; 3], mixed: bool, rows: usize,
+    pub(crate) unsafe fn launch_rows_into(&mut self, layer: usize, inputs: [CuteafdDeviceBuffer; 3], rows: usize,
         stream: *mut c_void, output: CuteafdDeviceBuffer,
         live: Option<(usize, cuteafd_ffi::DecodeStepHeaderDeviceRef)>) -> Result<CuteafdDeviceBuffer> {
         let mut inputs = inputs;
@@ -2450,7 +2328,7 @@ impl<'a> Exl3Execution<'a> {
             "EXL3 execution on wrong device"
         );
         for (buffer, bytes) in inputs.iter().zip([
-            rows * if self.wire_rows && !mixed { self.hidden + self.hidden / 32 } else { self.hidden * 2 },
+            rows * if self.wire_rows { self.hidden + self.hidden / 32 } else { self.hidden * 2 },
             rows * self.topk * 4,
             rows * self.topk * 4,
         ]) {
@@ -2470,25 +2348,15 @@ impl<'a> Exl3Execution<'a> {
             "EXL3 output buffer contract mismatch"
         );
         let binding = self.layers.get_mut(layer).context("EXL3 layer is not bound")?;
-        let core_output = binding.core_output_slot.map(|_| output);
-        if mixed {
-            ensure!(binding.mix.is_some(), "an EXL3 layer without an input mix got mixed rows");
-            inputs[0] = mixed_rows(None, inputs[0], rows * self.hidden * 2, core_output)?;
-        } else {
-            if let Some(decoded) = &self.wire {
-                let decoded_buf = decoded.buffer();
-                let wire = self.modules.owner.wire.as_ref().context("missing retained EXL3 wire decoder")?;
-                if let Some((n, step)) = live {
-                    wire.decode_hy4_live(inputs[0], decoded_buf, n, rows, step, stream)?;
-                } else {
-                    wire.decode(inputs[0], decoded_buf, rows, stream)?;
-                }
-                inputs[0] = decoded_buf;
+        if let Some(decoded) = &self.wire {
+            let decoded_buf = decoded.buffer();
+            let wire = self.modules.owner.wire.as_ref().context("missing retained EXL3 wire decoder")?;
+            if let Some((n, step)) = live {
+                wire.decode_hy4_live(inputs[0], decoded_buf, n, rows, step, stream)?;
+            } else {
+                wire.decode(inputs[0], decoded_buf, rows, stream)?;
             }
-            if let Some(mix) = binding.mix {
-                let mixer = self.mixer.as_ref().context("EXL3 input mix is not bound")?;
-                inputs[0] = mixer.launch(mix, inputs[0], rows, core_output, stream)?;
-            }
+            inputs[0] = decoded_buf;
         }
         if let Some(routes) = &self.modules.owner.routes {
             self.route_pointers[0] = inputs[1].ptr;
@@ -2651,10 +2519,6 @@ impl<'a> Exl3Execution<'a> {
             self.modules.owner.wire.as_ref().context("missing retained EXL3 wire decoder")?.decode(inputs[0], decoded_buf, rows, stream)?;
             inputs[0] = decoded_buf;
         }
-        if let Some(mix) = binding.mix {
-            let mixer = self.mixer.as_ref().context("EXL3 input mix is not bound")?;
-            inputs[0] = mixer.launch(mix, inputs[0], rows, None, stream)?;
-        }
         if let Some(routes) = &self.modules.owner.routes {
             self.route_pointers[0] = inputs[1].ptr;
             self.route_pointers[1] = binding.expert_map.ptr;
@@ -2676,27 +2540,6 @@ mod shared_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The pre-mix of a wide layer must never write rows someone else still needs (#843).
-    #[test]
-    fn wide_rows_borrow_the_token_output_only_while_it_is_free() {
-        let buffer = |at: usize, bytes| CuteafdDeviceBuffer { ptr: at as *mut c_void, bytes, device_id: 0, flags: 0 };
-        let (input, arena, own) = (buffer(0x1000, 512), buffer(0x4000, 1024), buffer(0x8000, 1024));
-        let target = |plane, bytes, output| mixed_rows(plane, input, bytes, output).map(|b| (b.ptr as usize, b.bytes));
-        // The caller's own output: the arena's is free, also for a core that sums as it goes.
-        for output in [None, Some(own)] { assert_eq!(target(Some(arena), 512, output).unwrap(), (0x4000, 512)); }
-        // No output of the caller's: that core would write the rows it reads, so it is refused.
-        for output in [arena, buffer(0x41f0, 1024), buffer(0x3e10, 1024)] {
-            assert!(target(Some(arena), 512, Some(output)).unwrap_err().to_string().contains("need the caller's output"));
-        }
-        // Rows of one launch only are mixed in place, whichever output is used.
-        for output in [None, Some(own), Some(arena)] { assert_eq!(target(None, 512, output).unwrap(), (0x1000, 512)); }
-        assert!(target(None, 512, Some(buffer(0x1100, 1024))).is_err());
-        // Short, empty and foreign extents.
-        assert!(target(Some(buffer(0x4000, 256)), 512, None).is_err() && target(Some(arena), 513, None).is_err()
-            && target(Some(arena), 0, None).is_err()
-            && target(Some(CuteafdDeviceBuffer { device_id: 1, ..arena }), 512, None).is_err());
-    }
 
     #[test]
     #[ignore = "pinned Hy4-Flash coordinator m80 AOT and stock placement inputs"]
@@ -2908,8 +2751,7 @@ mod tests {
         use cuteafd_core::spark_executions::{Exl3SegmentGeometry, EXL3_SEGMENT_REGIONS};
         use cuteafd_loader_placement::{V41Exl3Layer, V41Exl3Residency, V41Exl3ResidentBuffer};
         let geometry = cuteafd_core::ExpertGeometry::ERNIE55_FLASH;
-        let residency = |experts: usize, codebook| V41Exl3Residency { input_rotation: 128,
-            layer: V41Exl3Layer::Backbone(3), world: 2, rank: 0,
+        let residency = |experts: usize, codebook| V41Exl3Residency {            layer: V41Exl3Layer::Backbone(3), world: 2, rank: 0,
             codebook, ergo_unit_major: false, ergo_spark_grouped: false,
             ling_slice: None, intermediate_start: 0, experts, intermediate: 1024,
             tiers: vec![4, 5], projection_counts: vec![], loads: vec![], unit_map: None,
@@ -2969,8 +2811,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         for compact in [false, true] {
             let rows = if compact { 7 } else { 3 };
-            let mut layout = V41Exl3Residency { input_rotation: 128,
-                layer: V41Exl3Layer::Backbone(3), world: 6, rank: 0,
+            let mut layout = V41Exl3Residency {                layer: V41Exl3Layer::Backbone(3), world: 6, rank: 0,
                 codebook: cuteafd_loader_io::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false,
                 ling_slice: None, intermediate_start: 0, experts: geometry.experts as usize, intermediate: 384,
                 tiers: vec![4, 5], projection_counts: vec![], loads: vec![],
@@ -3148,8 +2989,7 @@ mod tests {
         assert!(mul1_spark_dir.to_string_lossy().contains(&mul1_pkg));
         assert!(!mul1_spark_dir.exists(), "MUL1 package must not exist");
 
-        let mul1_residency = V41Exl3Residency { input_rotation: 128,
-            layer: V41Exl3Layer::Backbone(3),
+        let mul1_residency = V41Exl3Residency {            layer: V41Exl3Layer::Backbone(3),
             world: 6,
             rank: 0,
             codebook: cuteafd_loader_io::Exl3Codebook::Mul1, ergo_unit_major:false, ergo_spark_grouped:false,
@@ -3829,7 +3669,7 @@ mod tests {
         let plain = cuteafd_core::ExpertGeometry { activation: cuteafd_core::ExpertActivation::SiluUnclamped, ..once0 };
         let layout = |layer: usize| {
             let slice = cuteafd_loader_ling3::families::ling3::routed::layer_slice(&cfg, layer, 2, 0).unwrap();
-            cuteafd_loader_placement::V41Exl3Residency { input_rotation: 128, layer: cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), world: 2, rank: 0,
+            cuteafd_loader_placement::V41Exl3Residency { layer: cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), world: 2, rank: 0,
                 codebook: cuteafd_loader_io::Exl3Codebook::Mul1, ergo_unit_major: false, ergo_spark_grouped: false,
                 ling_slice: Some(slice), intermediate_start: slice.first, experts: 512, intermediate: slice.width,
                 tiers: vec![4], projection_counts: vec![[512; 3]], unit_map: None, loads: vec![],

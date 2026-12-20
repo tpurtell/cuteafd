@@ -607,17 +607,6 @@ pub struct LocalExl3<'a> {
     pub loads: RefCell<usize>,
 }
 
-/// The step of a layer whose experts may not be resident yet. The front and the shared expert write the rows for the
-/// input that fits the layers resident before `load`, so `input` is settled before it too: asked again afterwards, it
-/// could name the mixed rows of a layer just loaded, which nobody wrote.
-fn windowed_experts<I>(input: impl FnOnce() -> Result<I>, shared: impl FnOnce() -> Result<()>,
-    load: impl FnOnce() -> Result<()>, run: impl FnOnce(I) -> Result<()>) -> Result<()> {
-    let input = input()?;
-    shared()?;
-    load()?;
-    run(input)
-}
-
 impl LocalExl3<'_> {
     /// Makes `layer` and the following admitted IDs resident, never the IDs between them.
     pub fn ensure(&self, layer: usize, stream: *mut c_void) -> Result<()> {
@@ -2546,7 +2535,7 @@ impl<'a> GlmfEngine<'a> {
         ensure!(self.step_experts == installed,
             "GLM Flash step expert buffers differ from admission: planned {:?}, installed {installed:?}", self.step_experts);
         self.expert_routing = Some(routes);
-        self.bind_premixes()
+        Ok(())
     }
 
     /// Validate allocated attention state, not just requested owners, before
@@ -2639,22 +2628,6 @@ impl<'a> GlmfEngine<'a> {
             ExpertRoute::Backend(ExpertHome::RtxWhole { gpu: 0 }) => self.local.as_ref().map(|(_, e)| e),
             ExpertRoute::Backend(ExpertHome::Spark) | ExpertRoute::Skipped => self.experts.as_ref(),
             _ => None,
-        }
-    }
-
-    /// The input mix of layer `layer`'s routed experts on GPU `rank`, where a launch before them may take it over.
-    fn routed_premix(&self, rank: usize, layer: usize, rows: usize) -> Result<Option<crate::shared::experts::exl3::Premix>> {
-        if self.tp2_layer(layer) {
-            return self.tp2.as_ref().context("TP2 experts")?.ranks[rank].borrow().premix(layer, rows);
-        }
-        match self.routed_experts(layer).filter(|_| rank == 0) {
-            Some(Experts::LocalExl3(local)) => {
-                let resident = local.resident.borrow();
-                let Some((_, experts)) = resident.as_ref().filter(|(layers, _)| layers.binary_search(&layer).is_ok()) else { return Ok(None) };
-                experts.premix(layer, rows)
-            }
-            Some(Experts::LocalNative(local)) => local.borrow().premix(layer, rows),
-            _ => Ok(None),
         }
     }
 
@@ -2910,7 +2883,6 @@ impl<'a> GlmfEngine<'a> {
 
     #[allow(clippy::too_many_arguments)]
     fn tp2_rank(&self, rank: usize, layer: usize, lane: usize, w: &Workspace<'_>, rows: usize, out: *mut c_void, cap: &str) -> Result<()> {
-        let premixed = self.core_premix(rank, layer, rows, cap)?;
         let tp2 = self.tp2.as_ref().context("TP2 experts")?;
         self.collect_tp2_routes(rank, layer, lane, w, rows)?;
         self.on(rank, || {
@@ -2937,7 +2909,7 @@ impl<'a> GlmfEngine<'a> {
                 }
             }
             let mut experts = tp2.ranks[rank].borrow_mut();
-            if experts.uses_fp8_input() && premixed.is_none() {
+            if experts.uses_fp8_input() {
                 if rank == 1 {
                     let grid = self.quantize_grid.blocks(rows, self.cfg.hidden);
                     // SAFETY: scale rows start after the FP8 values in each wire row.
@@ -2947,8 +2919,7 @@ impl<'a> GlmfEngine<'a> {
                         &[Scalar::I32(rows as i32), Scalar::I32(grid as i32)])?;
                 }
             }
-            let input = premixed.map_or_else(|| tp2_input(experts.as_ref(), w.wire.buffer.ptr, w.x.buffer.ptr),
-                |mixed| ExpertInput::Mixed(mixed.ptr));
+            let input = tp2_input(experts.as_ref(), w.wire.buffer.ptr, w.x.buffer.ptr);
             let phase = if is_decode(cap) {
                 cuteafd_ffi::expert_usage::UsagePhase::Decode
             } else {
@@ -5400,7 +5371,7 @@ impl<'a> GlmfEngine<'a> {
                 }
             }
         })?;
-        if !matches!(experts, Some(Experts::Local(_))) && !self.spark_bf16 && self.core_premix(0, index, t, cap)?.is_none() {
+        if !matches!(experts, Some(Experts::Local(_))) && !self.spark_bf16 {
             let grid = self.quantize_grid.blocks(t, h);
             self.run("expert_input_quant", &[("source_ptr", w.x.buffer.ptr), ("values_ptr", w.wire.buffer.ptr),
                 // SAFETY: the scale rows follow the payload inside each wire row.
@@ -5490,10 +5461,6 @@ impl<'a> GlmfEngine<'a> {
         decode: bool, prepared_peer: Option<&Workspace<'_>>) -> Result<()> {
         if self.tp2_layer(index) { return self.tp2_pair(index, 0, w, prepared_peer, t, rows, cap, decode); }
         let experts = self.routed_experts(index).context("MoE layer without experts")?;
-        // The front asked the same: it left out the FP8 rows where the shared expert's gate stores the mix.
-        let local_input = || -> Result<ExpertInput> {
-            Ok(self.core_premix(0, index, t, cap)?.map_or(ExpertInput::Fp8K32(w.wire.buffer.ptr), |mixed| ExpertInput::Mixed(mixed.ptr)))
-        };
         let shared = || {
             self.ffn(w, layer, self.cfg.moe_intermediate, cap, w.shared.buffer.ptr, rows)?;
             self.exchange_window(index, decode, !matches!(experts, Experts::Spark { .. }))
@@ -5522,7 +5489,6 @@ impl<'a> GlmfEngine<'a> {
             }
             Experts::LocalNative(local) => {
                 shared()?;
-                let input = local_input()?;
                 let mut experts = local.borrow_mut();
                 let routes = Routes { ids: w.route_ids.buffer.ptr, weights: w.route_weights.buffer.ptr };
                 let phase = if decode {
@@ -5532,22 +5498,24 @@ impl<'a> GlmfEngine<'a> {
                 };
                 // SAFETY: operands and owner outlive this serialized stream. Whole
                 // execution has no peer wait to abort; its completion owner drains on drop.
-                unsafe { experts.enqueue_phase(phase, index, t, input, routes,
+                unsafe { experts.enqueue_phase(phase, index, t, ExpertInput::Fp8K32(w.wire.buffer.ptr), routes,
                     self.stream, &mut || {})?; }
                 return self.run("add", &[("a", experts.output()), ("b", w.shared.buffer.ptr),
                     ("out", w.delta.buffer.ptr)], &[rows]);
             }
             Experts::LocalExl3(local) => {
-                return windowed_experts(local_input, shared, || local.ensure(index, self.stream), |input| {
-                    let mut resident = local.resident.borrow_mut();
-                    let (_, experts) = resident.as_mut().context("EXL3 window")?;
-                    // SAFETY: wire rows, routes and the shared-expert rows are complete in
-                    // stream order; delta retains the reduction through its consumers.
-                    unsafe {
-                        experts.run_into(crate::shared::experts::exl3::local::LocalLayer::Backbone(index), t, input,
-                            w.route_ids.buffer.ptr, w.route_weights.buffer.ptr, w.shared.buffer.ptr, w.delta.buffer.ptr, self.stream)
-                    }
-                });
+                shared()?;
+                local.ensure(index, self.stream)?;
+                let mut resident = local.resident.borrow_mut();
+                let (_, experts) = resident.as_mut().context("EXL3 window")?;
+                // SAFETY: wire rows, routes and the shared-expert rows are complete in
+                // stream order; delta retains the reduction through its consumers.
+                unsafe {
+                    experts.run_into(crate::shared::experts::exl3::local::LocalLayer::Backbone(index), t,
+                        ExpertInput::Fp8K32(w.wire.buffer.ptr), w.route_ids.buffer.ptr, w.route_weights.buffer.ptr,
+                        w.shared.buffer.ptr, w.delta.buffer.ptr, self.stream)?;
+                }
+                return Ok(());
             }
             Experts::Spark { transport, decode_handoff } => {
                 // The compact reducer adds the shared expert plane to the rank partials.
@@ -5767,7 +5735,6 @@ mod tp2_tests {
             match tp2_input(&rank, wire, hidden) {
                 ExpertInput::Fp8K32(pointer) => { assert!(fp8); assert_eq!(pointer, wire); }
                 ExpertInput::Bf16(pointer) => { assert!(!fp8); assert_eq!(pointer, hidden); }
-                ExpertInput::Mixed(_) => unreachable!("only a premixed layer"),
             }
         }
         let mut wrong = valid(); wrong.shard = RtxShard::Tp2 { rank: 0 };
@@ -6172,42 +6139,6 @@ mod prefill_lane_tests {
 
 
 
-}
-
-#[cfg(test)]
-mod windowed_expert_tests {
-    use super::windowed_experts;
-    use std::cell::{Cell, RefCell};
-
-    /// Two layers that take turns in a window of one. A step writes the mixed rows only for a layer that is resident
-    /// when it starts, and the wire rows otherwise; its experts must read the rows it wrote.
-    #[test]
-    fn a_reloaded_layer_reads_the_rows_its_step_wrote() {
-        #[derive(Clone, Copy, Debug, PartialEq)]
-        enum Rows { Wire, Mixed }
-        let (resident, loads) = (RefCell::new(vec![0usize]), Cell::new(0));
-        let choice = |layer: usize| if resident.borrow().contains(&layer) { Rows::Mixed } else { Rows::Wire };
-        for (layer, expected) in [(0, Rows::Mixed), (1, Rows::Wire), (0, Rows::Wire), (0, Rows::Mixed), (1, Rows::Wire)] {
-            let front = choice(layer);
-            let (written, read) = (Cell::new(None), Cell::new(None));
-            windowed_experts(|| Ok(choice(layer)), || { written.set(Some(choice(layer))); Ok(()) }, || {
-                if !resident.borrow().contains(&layer) { *resident.borrow_mut() = vec![layer]; loads.set(loads.get() + 1); }
-                Ok(())
-            }, |input| {
-                assert!(resident.borrow().contains(&layer), "the experts run on a resident layer");
-                read.set(Some(input));
-                Ok(())
-            }).unwrap();
-            assert_eq!((front, written.get(), read.get()), (expected, Some(expected), Some(expected)), "layer {layer}");
-        }
-        assert_eq!(loads.get(), 3);
-        // The only backend with a window takes this path.
-        let source = include_str!("engine.rs").split("\n#[cfg(test)]").next().unwrap();
-        let arm = source.split_once("    fn moe_experts(").unwrap().1.split_once("Experts::LocalExl3(local) => {").unwrap().1
-            .split_once("Experts::Spark {").unwrap().0;
-        assert!(arm.trim_start().starts_with("return windowed_experts(local_input, shared, || local.ensure(index, self.stream), |input| {"));
-        assert_eq!(source.matches(".ensure(index,").count(), 1);
-    }
 }
 
 #[cfg(test)]

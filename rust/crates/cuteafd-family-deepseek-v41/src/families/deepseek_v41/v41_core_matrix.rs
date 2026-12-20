@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 
 /// The matrix that `weights`, stored as `stem`, are.
 pub fn matrix(stem: &str, weights: &CoreWeights<'_>) -> Result<Matrix> {
-    Matrix::new(stem, weights.shape, weights.side, weights.bits, weights.codebook, weights.rotation)
+    Matrix::new(stem, weights.shape, weights.side, weights.bits, weights.codebook)
 }
 
 /// The eight EXL3 slices of one `attn.wo_a`, and where they lie: I64 `[8]` device tables of their payloads, `suh` and
@@ -844,7 +844,7 @@ pub(crate) mod tests {
     fn weights_with_side<'a>(device: Device<'a>, [n, k]: [usize; 2], bits: usize, side: TrellisSide) -> Result<CoreWeights<'a>> {
         let plane = |bytes| Allocation::new(device, bytes, crate::shared::memory::TEST);
         Ok(CoreWeights { payload: plane(n * k * bits / 8)?, suh: plane(k * 2)?, svh: plane(n * 2)?, shape: [n, k],
-            side, bits, codebook: Exl3Codebook::Mul1, rotation: 128 })
+            side, bits, codebook: Exl3Codebook::Mul1 })
     }
 
     /// One scratch for two matrices is only safe on one stream: a matrix that moves to a stream of its own must fail here.

@@ -128,12 +128,6 @@ pub fn projection_from_catalog(
     let suffixes: Vec<&str> = members.keys().copied().collect();
     let module = exl3_module(stem, &suffixes, |suffix| members.get(suffix).copied())
         .with_context(|| format!("{stem}: inspecting V4.1 EXL3 dense module"))?;
-    let rotation = module.rotation();
-    ensure!(
-        rotation[1] == 128,
-        "{stem}: unsupported output Hadamard rotation width {}",
-        rotation[1]
-    );
     let source_bytes = members
         .values()
         .try_fold(0u64, |total, meta| total.checked_add(meta.byte_length))
@@ -144,7 +138,6 @@ pub fn projection_from_catalog(
         stored_outputs: module.output_features,
         bits: module.bits,
         codebook: module.codebook,
-        rotation: rotation[0],
         split,
         source_bytes,
     })
@@ -405,14 +398,13 @@ pub fn load_projection<'a>(
     };
     let book = weights.codebook.native_name(weights.bits);
     device.run(|| {
-        let policy = DenseTrellisPolicy::from_package_rotated(
+        let policy = DenseTrellisPolicy::from_package_geometry_bits(
             programs,
             weights.shape[1],
             weights.shape[0],
             side,
             weights.width(),
             book,
-            weights.rotation,
         )?;
         Ok(Projection {
             program: DenseTrellisDispatch::load_base_only(programs, policy, rows, output_dtype)?,
@@ -448,16 +440,15 @@ pub fn weights_bytes(weights: &CoreWeights<'_>) -> usize {
 }
 
 /// Verify two [`CoreWeights`] share the exact same geometry, side, width, codebook,
-/// rotation, and device (required before rebinding a cached projection wave).
+/// and device (required before rebinding a cached projection wave).
 pub fn ensure_compatible_weights(a: &CoreWeights<'_>, b: &CoreWeights<'_>, label: &str) -> Result<()> {
     ensure!(
         a.shape == b.shape
             && a.side == b.side
             && a.bits == b.bits
             && a.codebook == b.codebook
-            && a.rotation == b.rotation
             && a.payload.buffer.device_id == b.payload.buffer.device_id,
-        "{label}: rebound EXL3 trellis weights differ in geometry, width, codebook, rotation, or device"
+        "{label}: rebound EXL3 trellis weights differ in geometry, width, codebook, or device"
     );
     Ok(())
 }
@@ -622,7 +613,6 @@ mod tests {
                 stored_outputs: shape[0],
                 bits,
                 codebook: Exl3Codebook::Mul1,
-                rotation: 128,
                 split,
                 source_bytes: 0,
             };
@@ -1051,7 +1041,6 @@ mod tests {
                 stored_outputs: WO_A_SLICE_OUT,
                 bits,
                 codebook: Exl3Codebook::Mul1,
-                rotation: 128,
                 split: CoreSplit::Whole,
                 source_bytes: (trellis_bytes.len() + suh_bytes.len() + svh_bytes.len() + mul1_bytes.len()) as u64,
             };

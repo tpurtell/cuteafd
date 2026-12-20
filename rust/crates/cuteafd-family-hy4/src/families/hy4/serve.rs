@@ -1757,7 +1757,6 @@ mod tests {
                 stored_outputs: 120_832,
                 split: cuteafd_loader_placement::formats::trellis_core::CoreSplit::Output,
                 source_bytes: 0,
-                rotation: 128,
             };
             let mul1_targets = (0..gpus)
                 .map(|gpu| {

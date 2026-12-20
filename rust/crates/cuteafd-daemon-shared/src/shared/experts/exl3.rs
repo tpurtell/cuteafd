@@ -115,42 +115,6 @@ pub struct Exl3Weights<'a> {
     fitq_ws_a8_bound: std::cell::OnceCell<f64>,
     /// Set once the resident gate/up SUH tables are verified uniform (shared FC1 rotation).
     fitq_ws_a8_shared_suh: std::cell::OnceCell<bool>,
-    /// Set once a wide layer's kernel sign tables are ones ([`Exl3Weights::prepare_wide_input`]).
-    wide_input_ready: std::cell::OnceCell<()>,
-}
-
-/// What the input mix of one routed layer applies: `H_(rotation / 128)` across the 128-wide blocks of
-/// `x * signs`. The kernels' own H128 then completes the rotation.
-#[derive(Debug, Clone, Copy)]
-pub struct InputMix {
-    pub signs: CuteafdDeviceBuffer,
-    pub rotation: usize,
-}
-
-impl InputMix {
-    pub const PROGRAM_PREFIX: &'static str = cuteafd_loader_placement::INPUT_MIX_PREFIX;
-
-    /// Whether `signs`, `[hidden]` FP16 on this layer's device, are the mix's. Reads both at start-up: no queued work
-    /// writes them.
-    pub fn same_signs(&self, library: &NativeLibrary, signs: CuteafdDeviceBuffer) -> Result<bool> {
-        if signs.bytes != self.signs.bytes || signs.device_id != self.signs.device_id { return Ok(false); }
-        let [mut mine, mut theirs] = [vec![0u8; signs.bytes], vec![0u8; signs.bytes]];
-        library.copy_d2h_quiescent(&mut mine, self.signs)?;
-        library.copy_d2h_quiescent(&mut theirs, signs)?;
-        Ok(mine == theirs)
-    }
-
-    /// The exported program that applies it to rows of `hidden` values.
-    fn program(hidden: usize, rotation: usize) -> String { cuteafd_loader_placement::input_mix_program(hidden, rotation) }
-}
-
-/// A layer's input mix for another launch to take over: one that rotates the same rows with the same signs stores
-/// their mix in `rows` on the way. The experts then read [`super::rtx::ExpertInput::Mixed`] and launch no mix.
-#[derive(Debug, Clone, Copy)]
-pub struct Premix {
-    pub mix: InputMix,
-    /// Exclusive to these rows until the experts have read them.
-    pub rows: CuteafdDeviceBuffer,
 }
 
 enum ArenaOwner<'a> {
@@ -318,7 +282,7 @@ impl<'a> Exl3Weights<'a> {
         budget.pinned_host_bytes = 0;
         budget.read_scratch_bytes = 0;
         Ok(Self { buffers, _arena: ArenaOwner::Push { _rank: rank }, layout, budget, fitq_ws_a8_bound: Default::default(),
-            fitq_ws_a8_shared_suh: Default::default(), wide_input_ready: Default::default() })
+            fitq_ws_a8_shared_suh: Default::default() })
     }
 
     pub fn plan(
@@ -390,7 +354,7 @@ impl<'a> Exl3Weights<'a> {
                         WeightBuffer { buffer }
                     }).collect();
                     weights[rank].push(Self { buffers, _arena: ArenaOwner::Mount(arena), layout: plan, budget,
-                        fitq_ws_a8_bound: Default::default(), fitq_ws_a8_shared_suh: Default::default(), wide_input_ready: Default::default() });
+                        fitq_ws_a8_bound: Default::default(), fitq_ws_a8_shared_suh: Default::default() });
                     Ok(())
                 })?;
             }
@@ -709,7 +673,7 @@ impl<'a> Exl3Weights<'a> {
             layout,
             budget,
             fitq_ws_a8_bound: Default::default(),
-            fitq_ws_a8_shared_suh: Default::default(), wide_input_ready: Default::default(),
+            fitq_ws_a8_shared_suh: Default::default(),
         })
     }
 
@@ -809,50 +773,6 @@ impl<'a> Exl3Weights<'a> {
         Ok(())
     }
 
-    /// The layer's input mix when its gate / up inputs rotate in blocks wider than 128; its execution
-    /// applies it to the rows before every core launch. `None` for a 128-wide layer.
-    pub fn input_mix(&self) -> Option<InputMix> {
-        let signs = self.buffer(cuteafd_loader_placement::INPUT_MIX_SIGNS).ok()?;
-        Some(InputMix { signs, rotation: self.layout.input_rotation })
-    }
-
-    /// A wide layer's mix applies its signs once for all experts, so every resident FC1 input sign
-    /// table (`gate_suh` + `up_suh` for gated layers, `up_suh` only for ungated layers) must equal
-    /// them; the kernels, which rotate the mixed rows with H128, then read ones. Verifies the resident
-    /// tables and rewrites them once, before any launch or graph capture.
-    pub fn prepare_wide_input(&self, library: &NativeLibrary, hidden: usize, gated: bool) -> Result<()> {
-        let Some(InputMix { signs, .. }) = self.input_mix() else { return Ok(()) };
-        if self.wide_input_ready.get().is_some() { return Ok(()); }
-        ensure!(hidden > 0 && signs.bytes == hidden * 2, "layer {:?}: {} bytes of mix signs for {hidden} inputs",
-            self.layout.layer, signs.bytes);
-        if !gated {
-            ensure!(
-                self.buffer("gate_suh").is_err(),
-                "layer {:?}: ungated wide input must not carry a resident gate_suh table",
-                self.layout.layer
-            );
-        }
-        let tables: &[&str] = if gated { &["gate_suh", "up_suh"] } else { &["up_suh"] };
-        library.cuda_device_synchronize()?;
-        let mut suh_tables = Vec::with_capacity(tables.len());
-        for &name in tables {
-            suh_tables.push((name, self.read_suh_table(library, name)?));
-        }
-        let mut mix = vec![0u8; hidden * 2];
-        library.copy_d2h_quiescent(&mut mix, signs)?;
-        let mix = mix.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>();
-        for (name, rows) in &suh_tables {
-            check_wide_signs(name, rows, &mix).with_context(|| format!("layer {:?}", self.layout.layer))?;
-        }
-        for &name in tables {
-            let table = self.buffer(name)?;
-            // FP16 1.0 in every row of every tier's copy.
-            library.copy_h2d(table, &0x3c00u16.to_le_bytes().repeat(table.bytes / 2))?;
-        }
-        let _ = self.wide_input_ready.set(());
-        Ok(())
-    }
-
     fn read_uniform_suh(&self, library: &NativeLibrary, hidden: usize) -> Result<bool> {
         let [gate, up] = self.read_suh_tables(library)?;
         fitq_ws_a8::uniform_suh(&gate, &up, hidden).with_context(|| format!("layer {:?}", self.layout.layer))
@@ -873,202 +793,8 @@ impl<'a> Exl3Weights<'a> {
     }
 }
 
-/// A wide layer's mix applies one sign vector for all experts: every row of the sign table `name` must equal it.
-fn check_wide_signs(name: &str, rows: &[u16], mix: &[u16]) -> Result<()> {
-    ensure!(!mix.is_empty() && !rows.is_empty() && rows.len() % mix.len() == 0,
-        "a wide input rotation needs rows of {} signs, but {name} holds {}", mix.len(), rows.len());
-    if let Some(row) = rows.chunks_exact(mix.len()).position(|row| row != mix) {
-        anyhow::bail!("a wide input rotation needs one sign vector for every expert's gate and up inputs, \
-            but {name} row {row} differs from the layer's mix signs");
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    /// Every expert's gate and up signs must be the layer's one mix vector; the error names the table and row.
-    #[test]
-    fn wide_signs_must_be_one_vector_for_every_expert() {
-        let mix = [0x3c00u16, 0xbc00, 0x3c00, 0x3c00];
-        super::check_wide_signs("gate_suh", &mix.repeat(3), &mix).unwrap();
-        let mut rows = mix.repeat(3);
-        rows[9] ^= 0x8000;
-        for (rows, mix, reason) in [(&rows[..], &mix[..], "up_suh row 2 differs"), (&rows[..7], &mix[..], "up_suh holds 7"),
-            (&[][..], &mix[..], "up_suh holds 0"), (&rows[..], &[][..], "rows of 0 signs")] {
-            let error = super::check_wide_signs("up_suh", rows, mix).unwrap_err().to_string();
-            assert!(error.contains(reason) && !error.contains("A8") && !error.contains("EXL3_PREFILL"), "{error}");
-        }
-    }
-
-    fn synthetic_wide_weights<'a>(
-        library: &'a NativeLibrary,
-        hidden: usize,
-        rotation: usize,
-        experts: usize,
-        mix_signs: &[u16],
-        gate_rows: Option<&[u16]>,
-        up_rows: &[u16],
-    ) -> Result<Exl3Weights<'a>> {
-        use cuteafd_loader_placement::families::deepseek_v41::v41_exl3_residency::V41Exl3ResidentBuffer;
-        assert_eq!(mix_signs.len(), hidden);
-        assert_eq!(up_rows.len(), experts * hidden);
-        if let Some(gate) = gate_rows {
-            assert_eq!(gate.len(), experts * hidden);
-        }
-        let encode = |vals: &[u16]| -> Vec<u8> {
-            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-        };
-        let mut layout_buffers = Vec::new();
-        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-        if let Some(gate) = gate_rows {
-            let bytes = encode(gate);
-            layout_buffers.push(V41Exl3ResidentBuffer {
-                name: "gate_suh".into(),
-                bytes: bytes.len(),
-                initial_words: vec![],
-            });
-            entries.push(("gate_suh".into(), bytes));
-        }
-        let up_bytes = encode(up_rows);
-        layout_buffers.push(V41Exl3ResidentBuffer {
-            name: "up_suh".into(),
-            bytes: up_bytes.len(),
-            initial_words: vec![],
-        });
-        entries.push(("up_suh".into(), up_bytes));
-        let mix_bytes = encode(mix_signs);
-        layout_buffers.push(V41Exl3ResidentBuffer {
-            name: cuteafd_loader_placement::INPUT_MIX_SIGNS.into(),
-            bytes: mix_bytes.len(),
-            initial_words: vec![],
-        });
-        entries.push((cuteafd_loader_placement::INPUT_MIX_SIGNS.into(), mix_bytes));
-
-        let layout = V41Exl3Residency {
-            layer: V41Exl3Layer::Backbone(0),
-            world: 1,
-            rank: 0,
-            codebook: cuteafd_loader_io::Exl3Codebook::Fitq,
-            ergo_unit_major: false,
-            ling_slice: None,
-            ergo_spark_grouped: false,
-            intermediate_start: 0,
-            experts,
-            intermediate: 256,
-            input_rotation: rotation,
-            tiers: vec![4],
-            projection_counts: vec![[0, experts, experts]],
-            unit_map: None,
-            buffers: layout_buffers,
-            loads: vec![],
-        };
-        let (offsets, total) = arena_layout(&layout)?;
-        let owner = DeviceAllocation::new(library, total.max(16), Tag::weights("experts/exl3-test"))?;
-        let base = owner.buffer;
-        let mut buffers = Vec::with_capacity(entries.len());
-        for ((_name, bytes), offset) in entries.into_iter().zip(offsets) {
-            let buf = CuteafdDeviceBuffer {
-                // SAFETY: offset + bytes <= total within `owner` allocation.
-                ptr: unsafe { base.ptr.cast::<u8>().add(offset).cast() },
-                bytes: bytes.len(),
-                ..base
-            };
-            if !bytes.is_empty() {
-                library.copy_h2d(buf, &bytes)?;
-            }
-            buffers.push(WeightBuffer { buffer: buf });
-        }
-        Ok(Exl3Weights {
-            buffers,
-            _arena: ArenaOwner::Mount(owner),
-            layout,
-            budget: ExpertLoadBudget {
-                resident_bytes: total,
-                device_staging_bytes: 0,
-                pinned_host_bytes: 0,
-                read_scratch_bytes: 0,
-            },
-            fitq_ws_a8_bound: std::cell::OnceCell::new(),
-            fitq_ws_a8_shared_suh: std::cell::OnceCell::new(),
-            wide_input_ready: std::cell::OnceCell::new(),
-        })
-    }
-
-    fn read_u16_buf(library: &NativeLibrary, buf: CuteafdDeviceBuffer) -> Result<Vec<u16>> {
-        let mut host = vec![0u8; buf.bytes];
-        library.copy_d2h_quiescent(&mut host, buf)?;
-        Ok(host.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect())
-    }
-
-    /// Review #3393 Blocker #2: ungated wide-input preparation reads and rewrites ONLY `up_suh`
-    /// (never touching absent `gate_suh`) for both 256 (Nano) and 512 (Flash) rotations, while
-    /// keeping gated wide-input preparation (`gate_suh` + `up_suh`) intact.
-    #[test]
-    fn ungated_prepare_wide_input_handles_256_and_512_rotations_and_preserves_gated() -> Result<()> {
-        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
-        let library = fixture.load()?;
-        fixture.immediate_copies(&library)?;
-        fixture.strict_device_free(&library, true)?;
-
-        let experts = 3usize;
-        for (hidden, rotation) in [(768usize, 256usize), (1536usize, 512usize)] {
-            let mix: Vec<u16> = (0..hidden)
-                .map(|i| if i % 3 == 0 { 0xbc00u16 } else { 0x3c00u16 })
-                .collect();
-            let up_rows = mix.repeat(experts);
-
-            // Ungated happy path: gate_suh absent, up_suh verified & rewritten to 1.0, mix signs kept.
-            let weights = synthetic_wide_weights(&library, hidden, rotation, experts, &mix, None, &up_rows)?;
-            assert!(weights.buffer("gate_suh").is_err());
-            assert_eq!(weights.input_mix().map(|m| m.rotation), Some(rotation));
-            weights.prepare_wide_input(&library, hidden, false)?;
-            assert_eq!(read_u16_buf(&library, weights.buffer("up_suh")?)?, vec![0x3c00u16; hidden * experts]);
-            assert_eq!(read_u16_buf(&library, weights.buffer(cuteafd_loader_placement::INPUT_MIX_SIGNS)?)?, mix);
-            // Idempotent after first preparation.
-            weights.prepare_wide_input(&library, hidden, false)?;
-
-            // Gated mode on an ungated residency fails closed (missing gate_suh).
-            let ungated_for_gated = synthetic_wide_weights(&library, hidden, rotation, experts, &mix, None, &up_rows)?;
-            let err = ungated_for_gated.prepare_wide_input(&library, hidden, true).unwrap_err().to_string();
-            assert!(err.contains("no resident gate_suh"), "{err}");
-
-            // Ungated mode rejects a residency that unexpectedly carries gate_suh.
-            let unexpected_gate = synthetic_wide_weights(&library, hidden, rotation, experts, &mix, Some(&up_rows), &up_rows)?;
-            let err = unexpected_gate.prepare_wide_input(&library, hidden, false).unwrap_err().to_string();
-            assert!(err.contains("must not carry a resident gate_suh"), "{err}");
-
-            // Mismatched up_suh row fails closed and does NOT rewrite up_suh.
-            let mut bad_up = up_rows.clone();
-            bad_up[hidden + 7] ^= 0x8000;
-            let mismatched = synthetic_wide_weights(&library, hidden, rotation, experts, &mix, None, &bad_up)?;
-            let err = format!("{:#}", mismatched.prepare_wide_input(&library, hidden, false).unwrap_err());
-            assert!(err.contains("up_suh row 1 differs"), "{err}");
-            assert_eq!(read_u16_buf(&library, mismatched.buffer("up_suh")?)?, bad_up);
-        }
-
-        // Gated regression: both gate_suh and up_suh are verified and rewritten to 1.0.
-        let (hidden, rotation) = (1536usize, 512usize);
-        let mix: Vec<u16> = (0..hidden)
-            .map(|i| if i % 2 == 0 { 0xbc00u16 } else { 0x3c00u16 })
-            .collect();
-        let rows = mix.repeat(experts);
-        let gated = synthetic_wide_weights(&library, hidden, rotation, experts, &mix, Some(&rows), &rows)?;
-        gated.prepare_wide_input(&library, hidden, true)?;
-        assert_eq!(read_u16_buf(&library, gated.buffer("gate_suh")?)?, vec![0x3c00u16; hidden * experts]);
-        assert_eq!(read_u16_buf(&library, gated.buffer("up_suh")?)?, vec![0x3c00u16; hidden * experts]);
-
-        let mut bad_gate = rows.clone();
-        bad_gate[2 * hidden + 5] ^= 0x8000;
-        let gated_bad = synthetic_wide_weights(&library, hidden, rotation, experts, &mix, Some(&bad_gate), &rows)?;
-        let err = format!("{:#}", gated_bad.prepare_wide_input(&library, hidden, true).unwrap_err());
-        assert!(err.contains("gate_suh row 2 differs"), "{err}");
-        assert_eq!(read_u16_buf(&library, gated_bad.buffer("gate_suh")?)?, bad_gate);
-        assert_eq!(read_u16_buf(&library, gated_bad.buffer("up_suh")?)?, rows);
-
-        assert_eq!(fixture.device_free_mismatch(&library)?.0, 0);
-        Ok(())
-    }
-
     #[test]
     fn arena_mount_exl3_views_preserve_all_tensor_destinations() -> Result<()> {
         use crate::shared::memory::device::Device;

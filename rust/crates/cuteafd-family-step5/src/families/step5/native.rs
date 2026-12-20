@@ -356,7 +356,7 @@ mod push_tests {
                 for rank in 0..ranks {
                     let shape = match side { TrellisSide::Output => [256 / ranks, 256],
                         TrellisSide::Input => [256, 256 / ranks] };
-                    let layout = CoreWeightLayout { rotation: 128, stem: stem.into(), side, rank, ranks, shape,
+                    let layout = CoreWeightLayout { stem: stem.into(), side, rank, ranks, shape,
                         bytes: shape[0] * shape[1] * bits / 8 + 2 * (shape[0] + shape[1]),
                         bits, codebook: Exl3Codebook::Mcg };
                     // Independent legacy host packing, not the recorded recipe.
@@ -471,7 +471,6 @@ mod push_tests {
         };
         let make_weights = || -> Result<CoreWeights<'_>> {
             Ok(CoreWeights {
-                rotation: 128,
                 payload: Allocation::new(device, n * k, crate::shared::memory::TEST)?,
                 suh: Allocation::new(device, k * 2, crate::shared::memory::TEST)?,
                 svh: Allocation::new(device, n * 2, crate::shared::memory::TEST)?,

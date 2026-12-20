@@ -22,7 +22,7 @@ fn catalog_with_stages(stages: usize) -> OfficialV41Catalog {
                 ("w2", V41Exl3ProjectionKind::Down)] {
                 let name = format!("{prefix}.ffn.experts.{expert}.{stem}");
                 let (input_features, output_features) = if stem == "w2" { (2304, 5120) } else { (5120, 2304) };
-                projections.insert(name.clone(), V41Exl3Projection { input_rotation: 128, name, kind,
+                projections.insert(name.clone(), V41Exl3Projection { name, kind,
                     codebook: Exl3Codebook::Mul1, bits, input_features, output_features });
             }
         }

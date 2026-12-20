@@ -49,7 +49,7 @@ impl<'a> Card<'a> {
         Ok(CoreWeights { payload: self.plane(&noise(seed, k * n * bits / 8, |word| word))?,
             suh: self.plane(&noise(seed + 1, k * 2, |word| 0x3c00 | word & 0x8000))?,
             svh: self.plane(&noise(seed + 2, n * 2, |word| 0x2c00 | word & 0x8000))?, shape: [n, k],
-            side: if side == 2 { TrellisSide::Input } else { TrellisSide::Output }, bits, codebook: Exl3Codebook::Mul1, rotation: 128 })
+            side: if side == 2 { TrellisSide::Input } else { TrellisSide::Output }, bits, codebook: Exl3Codebook::Mul1 })
     }
     /// BF16 rows of values between a half and two.
     fn rows(&self, seed: u64, rows: usize, k: usize) -> Result<Allocation<'a>> {

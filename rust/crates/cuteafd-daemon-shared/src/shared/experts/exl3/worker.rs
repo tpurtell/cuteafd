@@ -726,8 +726,6 @@ impl<'a> Exl3Worker<'a> {
             let mut execution = unsafe {
                 Exl3Execution::with_modules(library, weights.clone(), module, epilogue, Some(arena.clone()))?
             };
-            // `execute` copies every request's BF16 rows into this worker's input buffer.
-            execution.own_input_rows();
             ensure!(
                 execution.capacity() == c as usize && execution.output_element_bytes() == if cuteafd_core::expert_geometry().fp32_combined_reply() { 4 } else { 2 },
                 "EXL3 Spark export must match planned capacity and admitted response precision"

@@ -911,7 +911,6 @@ pub(super) mod tests {
         let fitqp = RoutedBackend::Exl3 {
             codebook: Exl3Codebook::Fitq,
             tiers: vec![FITQ_Q3K2P5, FITQ_Q2K3P5],
-            input_rotation: 512,
         };
 
         for (flag, want_view, want_mode) in [

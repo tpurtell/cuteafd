@@ -489,7 +489,6 @@ impl<'a> Hy4NativeCore<'a> {
             if stem == HEAD_STEM
                 && side == 1
                 && core_layout.codebook == Exl3Codebook::Mul1
-                && core_layout.rotation == 128
                 && programs_has_mul1_decode(
                     programs,
                     core_layout.shape[1],

@@ -351,8 +351,7 @@ fn packing_inventory(core: Option<&serde_json::Value>, native: &[String])
             for name in [policy.native_input, policy.native, policy.output_program] {
                 add(format!("dense_trellis_k6_{name}"), PackedRows)?;
             }
-            for name in [policy.fused_program, policy.fused_f32_program, policy.input_mix_program, policy.a8_program,
-                policy.a8_input_program].into_iter().flatten() {
+            for name in [policy.fused_program, policy.fused_f32_program, policy.a8_program].into_iter().flatten() {
                 add(format!("dense_trellis_k6_{name}"), PackedRows)?;
             }
             if let Some(grouped) = cuteafd_ffi::dense_trellis::GroupedPolicy::parse(value)? {
@@ -4830,7 +4829,7 @@ mod tests {
         use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
         let cfg=KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         let stem="language_model.lm_head".to_owned();
-        let core=CoreInventory { selected_core_view: None, shared_pmul_k2: false, native: BTreeMap::new(), projections:BTreeMap::from([(stem.clone(),CoreProjection{ rotation: 128,stem,bits:6,
+        let core=CoreInventory { selected_core_view: None, shared_pmul_k2: false, native: BTreeMap::new(), projections:BTreeMap::from([(stem.clone(),CoreProjection{stem,bits:6,
             codebook:Exl3Codebook::Mcg,shape:[cfg.vocab_size,cfg.hidden],stored_outputs:cfg.vocab_size,
             source_bytes:0,split:CoreSplit::Whole})])};
         for rows in [1,8,64,4096] {
@@ -4850,7 +4849,6 @@ mod tests {
         let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         let stem = "language_model.lm_head".to_owned();
         let core = CoreInventory { selected_core_view: None, shared_pmul_k2: false, native: BTreeMap::new(), projections: BTreeMap::from([(stem.clone(), CoreProjection {
-            rotation: 128,
             stem, bits: 6, codebook: Exl3Codebook::Mcg, shape: [cfg.vocab_size, cfg.hidden],
             stored_outputs: cfg.vocab_size, source_bytes: 0, split: CoreSplit::Whole })]) };
         for rows in [1, 64, 8256] {

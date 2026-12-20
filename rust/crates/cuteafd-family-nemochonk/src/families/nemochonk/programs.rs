@@ -332,21 +332,10 @@ pub fn compact_core_plan(
                 let width = proj.width();
                 let book = proj.codebook.native_name(proj.bits);
                 let dtype = if is_head { TrellisDType::F32 } else { TrellisDType::Bf16 };
-                let policy = DenseTrellisPolicy::from_package_rotated(
-                    programs,
-                    k,
-                    n,
-                    side,
-                    width,
-                    book,
-                    proj.rotation,
-                )
-                .with_context(|| {
-                    format!(
-                        "missing NemoChonk dense trellis policy for {stem} (K={k}, N={n}, K{width}, {book}, rot={})",
-                        proj.rotation
-                    )
-                })?;
+                let policy = DenseTrellisPolicy::from_package_geometry_bits(programs, k, n, side, width, book)
+                    .with_context(|| {
+                        format!("missing NemoChonk dense trellis policy for {stem} (K={k}, N={n}, K{width}, {book})")
+                    })?;
                 names.insert(policy.native_input.clone());
                 names.insert(policy.native.clone());
                 names.insert(policy.output_program.clone());
@@ -386,7 +375,7 @@ pub fn compact_core_plan(
 }
 
 /// Unique key for a bound dense EXL3/FITQ projection program.
-pub type TrellisKey = (usize, usize, usize, &'static str, usize, usize);
+pub type TrellisKey = (usize, usize, usize, &'static str, usize);
 
 fn trellis_key(w: &CoreWeights<'_>) -> TrellisKey {
     let side = match w.side {
@@ -399,7 +388,6 @@ fn trellis_key(w: &CoreWeights<'_>) -> TrellisKey {
         side,
         w.codebook.native_name(w.bits),
         w.width(),
-        w.rotation,
     )
 }
 
@@ -426,14 +414,13 @@ impl<'a> TrellisPrograms<'a> {
         for (idx, w) in weights.trellis_weights().iter().enumerate() {
             let k = trellis_key(w);
             if Some(idx) == head_idx {
-                let proj = Projection::load_rotated(
+                let proj = Projection::load_geometry_bits(
                     programs,
                     k.0,
                     k.1,
                     k.2,
                     k.4,
                     k.3,
-                    k.5,
                     head_rows,
                     TrellisDType::F32,
                 )?;
@@ -443,14 +430,13 @@ impl<'a> TrellisPrograms<'a> {
                 head = Some((proj, scratch));
             } else {
                 if !body.contains_key(&k) {
-                    let proj = Projection::load_rotated(
+                    let proj = Projection::load_geometry_bits(
                         programs,
                         k.0,
                         k.1,
                         k.2,
                         k.4,
                         k.3,
-                        k.5,
                         body_rows,
                         TrellisDType::Bf16,
                     )?;
@@ -484,14 +470,13 @@ impl<'a> TrellisPrograms<'a> {
         for w in weights.trellis_weights() {
             let k = trellis_key(w);
             if !body.contains_key(&k) {
-                let proj = Projection::load_rotated(
+                let proj = Projection::load_geometry_bits(
                     programs,
                     k.0,
                     k.1,
                     k.2,
                     k.4,
                     k.3,
-                    k.5,
                     decode_rows,
                     TrellisDType::Bf16,
                 )?;
@@ -1202,7 +1187,6 @@ mod tests {
         let routed_backend = cuteafd_loader_nemochonk::families::nemochonk::weights::RoutedBackend::Exl3 {
             codebook: cuteafd_loader_io::Exl3Codebook::Fitq,
             tiers: vec![1032, 1023],
-            input_rotation: 512,
         };
         for (unit_rows, decode_rows, expected_prefill_cap, expected_decode_cap) in [
             (64u64, 64usize, 64usize, 64usize),

@@ -193,11 +193,6 @@ impl LocalRouted<'_> {
         match self { Self::Whole(whole) => whole.uses_fp8_input(), Self::Tp2(pair) => pair.borrow().wire,
             Self::Heads(split) => split.pair.uses_fp8_input() }
     }
-    /// The input mix of `layer`'s rows on `owner`, where a launch before the experts may take it over.
-    fn premix(&self, owner: usize, layer: usize, rows: usize) -> Result<Option<crate::shared::experts::exl3::Premix>> {
-        match self { Self::Whole(whole) => whole.premix(layer, rows), Self::Tp2(pair) => pair.borrow().premix(owner, layer, rows),
-            Self::Heads(_) => Ok(None) }
-    }
     fn group_rows(&self, rows: usize) -> Result<usize> {
         match self {
             Self::Whole(whole) => whole.group_rows(rows),
@@ -5374,7 +5369,7 @@ impl<'a> Qwen4Engine<'a> {
         let LocalRouted::Whole(whole) = local else { anyhow::bail!("Qwen fused post-norm needs whole experts") };
         let normed = w.normed.as_ref().context("Qwen decode workspace has no normed streams")?;
         self.exchange_window(index, true, true)?;
-        let input = self.routed_input(w, local, index, t)?;
+        let input = self.routed_input(w, local);
         let routes = crate::shared::experts::rtx::Routes { ids: w.route_ids.buffer.ptr, weights: w.route_weights.buffer.ptr };
         // SAFETY: owner-local operands persist; add_post_norm consumes the routed rows in stream
         // order before another layer can reuse the backend output.
@@ -5717,7 +5712,7 @@ impl<'a> Qwen4Engine<'a> {
                     w.route_weights.buffer.ptr, t, self.cfg.experts, self.cfg.topk, 1.0, true, self.execution_stream())?;
             }
         }
-        if !self.spark_layer(index) { self.shared(w, layer, rows, self.compact_premix(w, index, layer, t)?)?; }
+        if !self.spark_layer(index) { self.shared(w, layer, rows)?; }
         let wire = match experts {
             Experts::Hybrid(experts) if index < self.cfg.layers && experts.local_layer(index) =>
                 experts.local.as_ref().context("Qwen resident expert owner")?.wire(),
@@ -5737,22 +5732,14 @@ impl<'a> Qwen4Engine<'a> {
         Ok(())
     }
 
-    /// What the resident routed experts of layer `index` read: the rows the front's gate launch mixed for them, or the
-    /// hidden rows. It asks [`Self::compact_premix`] as the front did.
-    fn routed_input(&self, w: &Workspace<'_>, local: &LocalRouted<'_>, index: usize, t: usize)
-        -> Result<crate::shared::experts::rtx::ExpertInput> {
+    /// What the resident routed experts read: their FP8 wire rows or the BF16 hidden rows.
+    fn routed_input(&self, w: &Workspace<'_>, local: &LocalRouted<'_>) -> crate::shared::experts::rtx::ExpertInput {
         use crate::shared::experts::rtx::ExpertInput;
-        if let Some(mixed) = self.compact_premix(w, index, &self.weights.layers[index], t)? {
-            return Ok(ExpertInput::Mixed(mixed.ptr));
-        }
-        Ok(if local.wire() { ExpertInput::Fp8K32(w.wire.buffer.ptr) } else { ExpertInput::Bf16(w.live(&w.x, self.cfg.hidden * 2)) })
+        if local.wire() { ExpertInput::Fp8K32(w.wire.buffer.ptr) } else { ExpertInput::Bf16(w.live(&w.x, self.cfg.hidden * 2)) }
     }
 
-    /// `mix`: where the shared expert's gate also stores the routed experts' input mix ([`Self::compact_premix`]).
-    fn shared(&self, w: &Workspace<'_>, layer: &Qwen4Layer<'_>, rows: Scalar,
-        mix: Option<cuteafd_ffi::CuteafdDeviceBuffer>) -> Result<()> {
-        if layer.compact() { return self.compact_shared(w, layer, rows, mix); }
-        ensure!(mix.is_none(), "only a split shared expert mixes the routed experts' input");
+    fn shared(&self, w: &Workspace<'_>, layer: &Qwen4Layer<'_>, rows: Scalar) -> Result<()> {
+        if layer.compact() { return self.compact_shared(w, layer, rows); }
         let (name, width) = if layer.half { (heads::SHARED, 4) } else { (FixedProgram::Shared.name(self.cfg.architecture), 2) };
         self.run(name, &[("x", w.live(&w.x, self.cfg.hidden * 2)), ("w_gate_up", layer.ptr("shared.w_gate_up")?),
             ("w_down", layer.ptr("shared.w_down")?), ("out", w.live(&w.shared, self.cfg.hidden * width)), ("scratch", w.scratch.buffer.ptr)],
@@ -5782,7 +5769,7 @@ impl<'a> Qwen4Engine<'a> {
                 }
                 self.exchange_window(index, decode, true)?;
                 let local = experts.local.as_ref().context("Qwen resident layer has no owner")?;
-                let input = self.routed_input(w, local, index, t)?;
+                let input = self.routed_input(w, local);
                 let routes = crate::shared::experts::rtx::Routes { ids: w.route_ids.buffer.ptr, weights: w.route_weights.buffer.ptr };
                 // SAFETY: owner-local operands persist and the serialized backend combines
                 // before another layer/unit can reuse its workspace.
@@ -5790,7 +5777,9 @@ impl<'a> Qwen4Engine<'a> {
                     LocalRouted::Whole(whole) => whole.enqueue_phase(phase, index, t, input, routes,
                         w.live_buffer(&w.shared, h * 2), w.live_buffer(&w.delta, h * 2), self.execution_stream(),
                         &mut || crate::shared::decode_graph::fatal_drain(self.shutdown_submission(), "Qwen whole abort")),
-                    LocalRouted::Tp2(pair) => pair.borrow_mut().enqueue(self.active_owner.get(), index, t, input, routes,
+                    LocalRouted::Tp2(pair) => pair.borrow_mut().enqueue(self.active_owner.get(), index, t,
+                        match input { crate::shared::experts::rtx::ExpertInput::Fp8K32(ptr)
+                            | crate::shared::experts::rtx::ExpertInput::Bf16(ptr) => ptr }, routes,
                         w.live(&w.shared, h * 2), w.live(&w.delta, h * 2)),
                     LocalRouted::Heads(_) => anyhow::bail!("Qwen head-split experts run through heads_layers"),
                 } };
@@ -5811,13 +5800,12 @@ impl<'a> Qwen4Engine<'a> {
                     }
                     MtpExperts::Tp2(pair) => {
                         ensure!(self.active_owner.get() == 0, "Qwen TP2 MTP experts run on head owner zero");
-                        let input = if pair.borrow().wire { crate::shared::experts::rtx::ExpertInput::Fp8K32(w.wire.buffer.ptr) }
-                            else { crate::shared::experts::rtx::ExpertInput::Bf16(w.live(&w.x, h * 2)) };
+                        let ptr = if pair.borrow().wire { w.wire.buffer.ptr } else { w.live(&w.x, h * 2) };
                         let routes = crate::shared::experts::rtx::Routes { ids: w.route_ids.buffer.ptr, weights: w.route_weights.buffer.ptr };
                         // SAFETY: MTP runs on head owner zero; operands persist until both
                         // exchange streams drain and OwnerTp2 serializes broadcast/reduce.
                         return unsafe { pair.borrow_mut().enqueue(self.active_owner.get(), index, t,
-                            input, routes, w.live(&w.shared, h * 2), w.live(&w.delta, h * 2)) };
+                            ptr, routes, w.live(&w.shared, h * 2), w.live(&w.delta, h * 2)) };
                     }
                     MtpExperts::Fp8(experts) => {
                         let resident = experts.index_of(index)?;
@@ -5889,7 +5877,7 @@ impl<'a> Qwen4Engine<'a> {
         exchange: &mut crate::shared::spark_waves::Waves<'_>, origins: Option<crate::shared::prefill_pipeline::ReplyOrigins>) -> Result<crate::shared::spark_waves::WaveTicket> {
         self.remote_front(source, landing, t)?;
         let ticket = self.on_owner(0, || self.wave_send(landing, index, t, rows, decode, exchange, origins))?;
-        self.shared(source, &self.weights.layers[index], rows, None)?;
+        self.shared(source, &self.weights.layers[index], rows)?;
         let stride = self.cfg.hidden * 2;
         let source = source.live_buffer(&source.shared, stride);
         let destination = landing.live_buffer(&landing.shared, stride);
@@ -5958,7 +5946,7 @@ impl<'a> Qwen4Engine<'a> {
         };
         // The shared expert runs during the exchange (the L2 prefetch behind it).
         if self.state_map.layers[index].owner == self.active_owner.get() {
-            self.shared(w, &self.weights.layers[index], rows, None)?;
+            self.shared(w, &self.weights.layers[index], rows)?;
         }
         self.exchange_window(index, decode, false)?;
         Ok(ticket)

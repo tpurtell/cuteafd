@@ -165,7 +165,6 @@ impl<'a> Mul1FusedDecode<'a> {
         };
         ensure!(
             weights.codebook == Exl3Codebook::Mul1
-                && weights.rotation == 128
                 && weights.width() == m.bits
                 && weights.side == expected_side
                 && weights.shape == [m.n, m.k],
@@ -359,7 +358,6 @@ mod tests {
             stored_outputs: n,
             split: CoreSplit::Output,
             source_bytes: 0,
-            rotation: 128,
         };
         let w_layout = CoreWeightLayout::new(&proj, TrellisSide::Output, 0, 1)?;
         let weights = w_layout.upload(

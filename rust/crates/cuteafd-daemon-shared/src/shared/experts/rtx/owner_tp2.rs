@@ -163,21 +163,11 @@ impl<'a> OwnerTp2<'a> {
             weights: ptr.cast::<u8>().wrapping_add(layout.weights).cast() }
     }
 
-    /// The input mix of `layer` for a launch on `owner`'s stream to take over: its rows go straight into the broadcast,
-    /// and [`Self::enqueue`] takes them as [`super::ExpertInput::Mixed`].
-    pub fn premix(&self, owner: usize, layer: usize, rows: usize) -> Result<Option<crate::shared::experts::exl3::Premix>> {
-        ensure!(owner < 2 && (1..=self.max_rows).contains(&rows), "invalid owner TP2 owner/rows");
-        // The broadcast of an FP8 backend has no room for BF16 rows.
-        if self.wire { return Ok(None); }
-        Ok(self.experts[owner].premix(layer, rows)?.map(|premix| crate::shared::experts::exl3::Premix {
-            rows: cuteafd_ffi::CuteafdDeviceBuffer { bytes: rows * self.hidden * 2, ..self.send[owner].buffer }, ..premix }))
-    }
-
     /// # Safety
     /// Input/routes/shared/output belong to owner, cover rows, are disjoint
     /// except the read-only operands, and stay live until both streams drain.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn enqueue(&mut self, owner: usize, layer: usize, rows: usize, input: crate::shared::experts::rtx::ExpertInput,
+    pub unsafe fn enqueue(&mut self, owner: usize, layer: usize, rows: usize, input: *const c_void,
         routes: crate::shared::experts::rtx::Routes, shared: *const c_void, output: *mut c_void) -> Result<()> {
         // SAFETY: forwards the retained input/output and ordering contract.
         unsafe { self.enqueue_destination(owner, layer, rows, input, routes, Destination::Shared { shared, output }) }
@@ -192,11 +182,11 @@ impl<'a> OwnerTp2<'a> {
     pub unsafe fn enqueue_routed(&mut self, owner: usize, layer: usize, rows: usize,
         input: *const c_void, routes: crate::shared::experts::rtx::Routes, output: *mut c_void) -> Result<()> {
         // SAFETY: forwards the same retained operands without a shared-add operand.
-        unsafe { self.enqueue_destination(owner, layer, rows, self.input(input.cast_mut()), routes, Destination::Routed(output)) }
+        unsafe { self.enqueue_destination(owner, layer, rows, input, routes, Destination::Routed(output)) }
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn enqueue_destination(&mut self, owner: usize, layer: usize, rows: usize, input: crate::shared::experts::rtx::ExpertInput,
+    unsafe fn enqueue_destination(&mut self, owner: usize, layer: usize, rows: usize, input: *const c_void,
         routes: crate::shared::experts::rtx::Routes, destination: Destination) -> Result<()> {
         self.exchange.require_live()?;
         // SAFETY: caller retains and orders the selected reduction/add destination.
@@ -209,28 +199,17 @@ impl<'a> OwnerTp2<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn enqueue_live(&mut self, owner: usize, layer: usize, rows: usize, input: crate::shared::experts::rtx::ExpertInput,
+    unsafe fn enqueue_live(&mut self, owner: usize, layer: usize, rows: usize, input: *const c_void,
         routes: crate::shared::experts::rtx::Routes, destination: Destination) -> Result<()> {
-        use crate::shared::experts::rtx::{ExpertInput, PartialDtype};
+        use crate::shared::experts::rtx::PartialDtype;
         ensure!(owner < 2 && (1..=self.max_rows).contains(&rows), "invalid owner TP2 owner/rows");
         let peer = 1 - owner;
         let extent = Tp2Rows::new(self.hidden, self.topk, rows, self.wire, self.experts[owner].partial())?;
         let ptr = self.send[owner].buffer.ptr;
         let stream = self.exchange.stream(owner);
-        // Mixed rows are already in the broadcast ([`Self::premix`]); others are copied there.
-        let (mixed, source) = match input {
-            ExpertInput::Mixed(rows) => {
-                ensure!(!self.wire && rows == ptr, "owner TP2 mixed rows are not in its broadcast");
-                (true, None)
-            }
-            ExpertInput::Fp8K32(rows) | ExpertInput::Bf16(rows) => {
-                ensure!(matches!(input, ExpertInput::Fp8K32(_)) == self.wire, "owner TP2 input differs from its experts'");
-                (false, Some((rows.cast_const(), 0, extent.input)))
-            }
-        };
         self.ranks[owner].run(|| {
-            for (source, offset, bytes) in source.into_iter().chain([(routes.ids.cast_const(), extent.ids, rows * self.topk * 4),
-                (routes.weights.cast_const(), extent.weights, rows * self.topk * 4)]) {
+            for (source, offset, bytes) in [(input, 0, extent.input), (routes.ids.cast_const(), extent.ids, rows * self.topk * 4),
+                (routes.weights.cast_const(), extent.weights, rows * self.topk * 4)] {
                 let dst = cuteafd_ffi::CuteafdDeviceBuffer { ptr: ptr.cast::<u8>().wrapping_add(offset).cast(),
                     bytes, device_id: self.ranks[owner].id, ..Default::default() };
                 let src = cuteafd_ffi::CuteafdDeviceBuffer { ptr: source.cast_mut(), ..dst };
@@ -241,11 +220,10 @@ impl<'a> OwnerTp2<'a> {
         })?;
         self.exchange.push(owner, 0, ptr, extent.bytes)?;
         self.exchange.wait(peer, 0)?;
-        let rows_at = |at| if mixed { ExpertInput::Mixed(at) } else { self.input(at) };
-        let local_input = rows_at(ptr);
+        let local_input = self.input(ptr);
         let local_routes = self.routes(ptr, extent);
         let peer_ptr = self.exchange.recv(peer, 0)?;
-        let peer_input = rows_at(peer_ptr);
+        let peer_input = self.input(peer_ptr);
         let peer_routes = self.routes(peer_ptr, extent);
         // SAFETY: broadcast is ordered before the peer and owner input packing before local work.
         // A failed rank launch publishes both abort words from the home device

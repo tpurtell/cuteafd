@@ -649,17 +649,8 @@ impl<'a> LocalExperts<'a> {
         Ok(())
     }
 
-    /// The input mix of backbone layer `layer` at `rows` rows, for a launch before [`Self::run_into`] to take over
-    /// (see [`super::Premix`]).
-    pub fn premix(&self, layer: usize, rows: usize) -> Result<Option<super::Premix>> {
-        let Backend::Exl3 { executions, row_policy, reduction_plan, stages, layers } = &self.backend else { return Ok(None) };
-        let selected = reduction_plan.execution_index(rows, row_policy.required_capacity(rows),
-            executions.iter().map(|e| e.capacity()))?;
-        executions[selected].premix(exl3_index(layers, *stages, LocalLayer::Backbone(layer))?)
-    }
-
     /// As `run`, reducing directly into the consumer's output instead of copying it later. `input` is the FP8 K32 wire
-    /// rows, or the rows [`Self::premix`] asked for.
+    /// rows.
     ///
     /// # Safety
     /// The `run` input contract applies; `out` holds `rows * hidden` BF16 elements,
@@ -680,9 +671,8 @@ impl<'a> LocalExperts<'a> {
                     ptr, bytes, device_id: self.device, ..Default::default()
                 };
                 let h = cuteafd_core::expert_geometry().hidden as usize;
-                let (hidden, mixed) = match input {
-                    ExpertInput::Fp8K32(wire) => (buffer(wire, rows * (h + h / 32)), false),
-                    ExpertInput::Mixed(mixed) => (buffer(mixed, rows * h * 2), true),
+                let hidden = match input {
+                    ExpertInput::Fp8K32(wire) => buffer(wire, rows * (h + h / 32)),
                     ExpertInput::Bf16(_) => anyhow::bail!("local EXL3 experts take FP8 wire rows"),
                 };
                 let inputs = [
@@ -694,8 +684,7 @@ impl<'a> LocalExperts<'a> {
                 // live until it drains; the execution's arena is exclusive to
                 // this stream.
                 unsafe {
-                    let values = if mixed { execution.launch_mixed(index, inputs, rows, stream)? }
-                        else { execution.launch_layer(index, inputs, rows, stream)? };
+                    let values = execution.launch_layer(index, inputs, rows, stream)?;
                     return self.reducer.finish(values.ptr.cast(), shared.cast(), out.cast(),
                         rows as u32, true, stream);
                 }

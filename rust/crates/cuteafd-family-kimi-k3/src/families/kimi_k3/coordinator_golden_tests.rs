@@ -416,7 +416,7 @@ fn small_checkpoint(root: &std::path::Path, native_fp8: bool) -> Result<(KimiK3C
         let members: BTreeMap<_, _> = members.into_iter().flatten().collect();
         let module = exl3_module(&stem, &members.keys().copied().collect::<Vec<_>>(), |s| members.get(s))?;
         ensure!(module.bits == 6 && module.output_features == stored, "{stem}: fixture module");
-        inventory.projections.insert(stem.clone(), CoreProjection { rotation: 128, split: split(&stem).context("fixture core split")?,
+        inventory.projections.insert(stem.clone(), CoreProjection { split: split(&stem).context("fixture core split")?,
             stem, bits: 6, codebook: book, shape, stored_outputs: stored, source_bytes: 0 });
     }
     inventory.validate_runtime_groups(&cfg)?;

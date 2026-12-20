@@ -114,9 +114,6 @@ pub enum ExpertInput {
     /// `rows * (hidden + hidden / 32)` bytes: FP8 values then UE8M0 K32 scales.
     Fp8K32(*mut c_void),
     Bf16(*mut c_void),
-    /// BF16 hidden rows that already carry the layer's input mix, stored by the launch that took it over
-    /// ([`RtxExpertLayer::premix`]). Only a layer that offers its mix reads them.
-    Mixed(*mut c_void),
 }
 
 /// Routes for `rows` rows: `[rows, topk]` U32 expert ids and FP32 weights,
@@ -183,9 +180,6 @@ pub trait RtxExpertLayer {
     ) -> Result<()> {
         Ok(())
     }
-    /// The input mix of `layer` at `rows` rows, for a launch before [`Self::enqueue`] to take over; the rows
-    /// then come in as [`ExpertInput::Mixed`]. `None` where the layer has none or applies it itself.
-    fn premix(&self, _layer: usize, _rows: usize) -> Result<Option<super::exl3::Premix>> { Ok(None) }
     /// This rank's routed sum for `rows` rows of `layer` into [`Self::output`]:
     /// no shared add, no inter-rank reduce, no finish or copy.
     ///

@@ -378,15 +378,9 @@ pub(super) fn with_runtime<T>(
         );
         RoutedBackend::Mxfp4
     } else if let Some(exl3) = catalog.exl3() {
-        let input_rotation = exl3
-            .target_input_rotations()
-            .into_iter()
-            .next()
-            .unwrap_or(128);
         RoutedBackend::Exl3 {
             codebook: exl3.codebook(),
             tiers: exl3.decoder_tiers().to_vec(),
-            input_rotation,
         }
     } else {
         bail!("NemoChonk checkpoint lacks ungated MXFP4 or EXL3/FITQ routed expert catalog");
@@ -1904,7 +1898,6 @@ mod tests {
         let exl3 = RoutedBackend::Exl3 {
             codebook: cuteafd_loader_io::Exl3Codebook::Fitq,
             tiers: vec![1032, 1023],
-            input_rotation: 512,
         };
         // Zero trunk onboarding (`onboard_may_run = false`, e.g. RTX_EXPERT_LAYERS=0 with Sparks):
         // trunk EXL3 is skipped, while EXL3 MTP draft modules STILL preload at `decode_rows`.

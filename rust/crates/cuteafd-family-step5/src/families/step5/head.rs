@@ -447,7 +447,7 @@ pub(super) mod tests {
         use cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout;
         use cuteafd_loader_step5::plan::families::step5::coordinator::WeightSlice;
         let core_bytes = V * H * 6 / 8 + 2 * (V + H);
-        let native = CoreWeightLayout { rotation: 128, stem: "lm_head".into(), side: TrellisSide::Output,
+        let native = CoreWeightLayout { stem: "lm_head".into(), side: TrellisSide::Output,
             rank: 0, ranks: 1, shape: [V, H], bytes: core_bytes, bits: 6,
             codebook: Exl3Codebook::Mcg };
         let norm = WeightOperand { name: "model.norm.weight".into(), sources: vec![], dtype: DType::F32,

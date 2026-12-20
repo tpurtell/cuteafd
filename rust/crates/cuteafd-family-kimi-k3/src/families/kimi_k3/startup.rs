@@ -1164,7 +1164,7 @@ mod tests {
     }
 
     fn projection(stem:&str)->CoreProjection {
-        CoreProjection { rotation: 128,stem:stem.into(),bits:6,codebook:cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mcg,
+        CoreProjection { stem:stem.into(),bits:6,codebook:cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mcg,
             shape:[128,128],stored_outputs:128,split:CoreSplit::Whole,source_bytes:0}
     }
 

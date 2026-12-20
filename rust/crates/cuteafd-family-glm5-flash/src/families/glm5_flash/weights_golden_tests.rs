@@ -288,7 +288,7 @@ fn native_k6_core_and_head_records_match_host_pack() -> Result<()> {
             std::fs::File::options().write(true).open(root.path().join(&tensor.shard))?
                 .write_all_at(&bytes, tensor.meta.byte_offset)?;
         }
-        let projection = CoreProjection { rotation: 128, stem: stem.into(), bits, codebook: book, shape: [256, 256],
+        let projection = CoreProjection { stem: stem.into(), bits, codebook: book, shape: [256, 256],
             stored_outputs: 256, split: CoreSplit::Output, source_bytes: 0 };
         let stream = std::ptr::null_mut();
         let loader = GlmfLoader { arenas: Default::default(), library: &library, checkpoint: &checkpoint, stream, packed_head: false,

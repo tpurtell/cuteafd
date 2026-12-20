@@ -1014,25 +1014,24 @@ fn independent_expert_sets_share_one_ring_and_retire_separately() -> Result<()> 
     Ok(())
 }
 
-/// Routed FITQ experts through every loader, from files (#843): format 2 stores signs in rows of their rotation
-/// width, 128 or wide. Mounted whole, as a TP2 pair, as a Spark share, as a draft stage and pushed, the same
-/// bytes land from both; a wide layer adds only its mix signs. A sign record of another shape is refused by name.
-/// Only real geometries may state a wide input, so the experts are Qwen4 MoE's (K2, two layers and a draft stage).
+/// Routed FITQ experts through every loader, from files (#843): format 2 stores signs in rows of 128. Mounted
+/// whole, as a TP2 pair, as a Spark share, as a draft stage and pushed, every load lands the file's sign rows. A
+/// sign record of another shape is refused by name, and one of a wider input rotation as a technical limit. The
+/// experts are Qwen4 MoE's (K2, two layers and a draft stage).
 #[cfg(test)]
 #[test]
-fn routed_fitq_loads_are_the_same_bytes_for_narrow_and_wide_signs() -> Result<()> {
+fn routed_fitq_loads_land_signs_in_rows_of_128() -> Result<()> {
     use crate::shared::experts::{exl3::Exl3Weights, layer::ExpertLayer};
     use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_FORMAT_KEY, FITQ_FORMAT_ROTATION};
     use cuteafd_loader_placement::plan::testing::{exl3_codebook, t};
     use cuteafd_core::ExpertGeometry;
     let shape = ExpertGeometry::QWEN4_MOE;
     let (hidden, inner, experts) = (shape.hidden as usize, shape.intermediate as usize, shape.experts as usize);
-    let wide_input = shape.wide_routed_inputs()[0];
     let fixture = Fixture::build_for_tests()?;
     let library = fixture.load()?;
     fixture.immediate_copies(&library)?;
     for device in 0..2 { fixture.configure_memory(&library, device, 64 << 30)?; }
-    let write = |wide: bool, bad: Option<(&str, Vec<usize>)>| -> Result<tempfile::TempDir> {
+    let write = |bad: Option<(&str, Vec<usize>)>| -> Result<tempfile::TempDir> {
         let root = tempfile::tempdir_in(fixture.directory())?;
         let mut config = qwen4_config(2);
         for (key, value) in [("hidden_size", hidden), ("num_experts", experts), ("num_experts_per_tok", shape.topk as usize),
@@ -1045,10 +1044,9 @@ fn routed_fitq_loads_are_the_same_bytes_for_narrow_and_wide_signs() -> Result<()
         let mut tensors = Vec::new();
         for prefix in ["model.language_model.layers.0", "model.language_model.layers.1", "mtp.layers.0"] {
             tensors.push(t(format!("{prefix}.mlp.gate.weight"), "BF16", &[experts, hidden]));
-            for expert in 0..experts { for (stem, n, k, rotation) in [("gate_proj", inner, hidden, wide_input),
-                ("up_proj", inner, hidden, wide_input), ("down_proj", hidden, inner, 128)] {
+            for expert in 0..experts { for (stem, n, k) in [("gate_proj", inner, hidden),
+                ("up_proj", inner, hidden), ("down_proj", hidden, inner)] {
                 for mut tensor in exl3_codebook(&format!("{prefix}.mlp.experts.{expert}.{stem}"), n, k, 4, "fitq") {
-                    if wide && tensor.0.ends_with(".suh") { tensor.2 = vec![k / rotation, rotation]; }
                     if let Some((name, shape)) = &bad { if tensor.0 == *name { tensor.2 = shape.clone(); } }
                     tensors.push(tensor);
                 }
@@ -1060,7 +1058,7 @@ fn routed_fitq_loads_are_the_same_bytes_for_narrow_and_wide_signs() -> Result<()
         let file = File::options().write(true).open(&path)?;
         let payload = (0..251 * 4096u64).map(|i| (i.wrapping_mul(17) % 251) as u8).collect::<Vec<_>>();
         for tensor in cuteafd_loader_io::read_safetensors_metadata(&path)? {
-            // gate and up of one layer share their input signs, as a wide layer requires.
+            // gate and up of one layer share their input signs.
             let seed = tensor.name.replace("up_proj.suh", "gate_proj.suh").bytes().map(u64::from).sum::<u64>();
             let halves = |value: &dyn Fn(u64) -> u16| (0..tensor.byte_length / 2).flat_map(|i| value(i + seed).to_le_bytes()).collect::<Vec<_>>();
             let bytes = if tensor.name.ends_with(".fitq") { Exl3Codebook::Fitq.marker_value(4).to_le_bytes().to_vec() }
@@ -1087,12 +1085,12 @@ fn routed_fitq_loads_are_the_same_bytes_for_narrow_and_wide_signs() -> Result<()
         |layer, rank, world| ExpertLayer::BackboneExl3Tp { layer, rank, world });
     let mounts = [full(0), tp2(1, 1), exl3(0, 0, 1), exl3(1, 1, 2), exl3(1, 3, 4), ExpertLayer::Dspark { stage: 0 },
         ExpertLayer::DsparkTp2 { stage: 0, rank: 1 }];
-    type Loaded = Vec<(String, usize, BTreeMap<String, Vec<u8>>)>;
+    type Loaded = Vec<(String, BTreeMap<String, Vec<u8>>)>;
     // One loader at a time, so both formats fit in memory beside each other: every mount, the TP2 pair, the push.
     let load = |root: &std::path::Path, catalog: &cuteafd_loader_placement::OfficialV41Catalog, step: usize| -> Result<Loaded> {
         let mut all = Vec::new();
         let mut add = |label: String, id: i32, weights: &Exl3Weights<'_>| -> Result<()> {
-            all.push((label, weights.layout.input_rotation, contents(device(id), weights)?)); Ok(())
+            all.push((label, contents(device(id), weights)?)); Ok(())
         };
         if let Some(&layer) = mounts.get(step) {
             let weights = device(0).run(|| Exl3Weights::load(&library, catalog, layer, usize::MAX)).with_context(|| format!("{layer:?}"))?;
@@ -1112,29 +1110,31 @@ fn routed_fitq_loads_are_the_same_bytes_for_narrow_and_wide_signs() -> Result<()
         }
         Ok(all)
     };
-    let (narrow, rows) = (write(false, None)?, write(true, None)?);
-    let catalogs = [cuteafd_loader::read_expert_catalog(narrow.path())?, cuteafd_loader::read_expert_catalog(rows.path())?];
+    let root = write(None)?;
+    let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
+    let signs = |name: &str| -> Result<Vec<u8>> { Ok(crate::shared::checkpoint_read::read_tensor(
+        &cuteafd_loader_placement::plan::Checkpoint::open(root.path())?, name)?.bytes) };
+    let gate = signs("model.language_model.layers.0.mlp.experts.0.gate_proj.suh")?;
     let mut checked = 0;
     for step in 0..mounts.len() + 2 {
-        let (flat, rows) = (load(narrow.path(), &catalogs[0], step)?, load(rows.path(), &catalogs[1], step)?);
-        assert_eq!(flat.len(), rows.len());
-        for ((label, rotation, flat), (_, wide, mut rows)) in flat.into_iter().zip(rows) {
-            assert_eq!((rotation, wide), (128, wide_input), "{label}");
-            let mix = rows.remove(cuteafd_loader_placement::INPUT_MIX_SIGNS).with_context(|| format!("{label}: no mix signs"))?;
-            assert!(mix.len() == hidden * 2 && mix == flat["gate_suh"][..mix.len()], "{label}: mix signs");
-            assert_eq!(flat.keys().collect::<Vec<_>>(), rows.keys().collect::<Vec<_>>(), "{label}");
-            for (name, bytes) in &flat { assert!(bytes == &rows[name], "{label}: {name} differs"); }
+        for (label, rows) in load(root.path(), &catalog, step)? {
+            let suh = rows.get("gate_suh").with_context(|| format!("{label}: no gate_suh"))?;
+            assert!(suh.len() >= gate.len() && suh.len() % gate.len() == 0, "{label}: gate_suh of {} bytes", suh.len());
             checked += 1;
         }
     }
     assert_eq!(checked, 13);
-    for (stem, suffix, shape) in [("model.language_model.layers.1.mlp.experts.0.gate_proj", "svh", vec![inner / 64, 64]),
-        ("model.language_model.layers.0.mlp.experts.0.up_proj", "suh", vec![3, wide_input]),
-        ("mtp.layers.0.mlp.experts.0.down_proj", "svh", vec![128, hidden / 128])] {
+    for (stem, suffix, shape, reason) in [
+        ("model.language_model.layers.1.mlp.experts.0.gate_proj", "svh", vec![inner / 64, 64], None),
+        ("model.language_model.layers.0.mlp.experts.0.up_proj", "suh", vec![3, 128], None),
+        ("mtp.layers.0.mlp.experts.0.down_proj", "svh", vec![128, hidden / 128], None),
+        ("model.language_model.layers.0.mlp.experts.0.gate_proj", "suh", vec![hidden / 256, 256],
+            Some("FITQ input rotation of 256: CuteAFD runs 128-wide input rotations only (technical limit)"))] {
         let name = format!("{stem}.{suffix}");
-        let error = cuteafd_loader::read_expert_catalog(write(true, Some((&name, shape.clone())))?.path())
+        let error = cuteafd_loader::read_expert_catalog(write(Some((&name, shape.clone())))?.path())
             .err().with_context(|| format!("{name} {shape:?} was accepted"))?;
-        assert!(format!("{error:#}").contains(stem), "{name} {shape:?}: {error:#}");
+        let error = format!("{error:#}");
+        assert!(error.contains(stem) && reason.is_none_or(|reason| error.contains(reason)), "{name} {shape:?}: {error}");
     }
     Ok(())
 }

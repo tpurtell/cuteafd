@@ -356,10 +356,6 @@ impl<'a> Whole<'a> {
     }
 
     pub fn uses_fp8_input(&self) -> bool { self.backend.borrow().uses_fp8_input() }
-    /// [`RtxExpertLayer::premix`] of the backend.
-    pub fn premix(&self, layer: usize, rows: usize) -> Result<Option<crate::shared::experts::exl3::Premix>> {
-        self.backend.try_borrow()?.premix(layer, rows)
-    }
     pub fn group_rows(&self, rows: usize) -> Result<usize> { self.backend.borrow().group_rows(rows) }
     pub fn weight_read_bytes(&self) -> Result<usize> { self.backend.borrow().weight_read_bytes() }
     pub fn allocation_receipts(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>,
@@ -1109,7 +1105,6 @@ impl<'a> Pair<'a> {
                         if wire {
                             let rows_ptr = match input {
                                 ExpertInput::Fp8K32(rows) | ExpertInput::Bf16(rows) => rows,
-                                ExpertInput::Mixed(_) => anyhow::bail!("source broadcast takes unmixed rows"),
                             };
                             ensure!(matches!(input, ExpertInput::Fp8K32(_)) == self.uses_fp8_input(),
                                 "source broadcast input differs from the backends' input dtype");

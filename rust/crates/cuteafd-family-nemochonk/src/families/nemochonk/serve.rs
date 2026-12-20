@@ -89,17 +89,11 @@ pub(super) fn checked(
         }
         Some(c) if c.exl3().is_some() => {
             let m = c.exl3().expect("checked exl3");
-            let input_rotation = m
-                .target_input_rotations()
-                .into_iter()
-                .next()
-                .unwrap_or(128);
             (
                 true,
                 RoutedBackend::Exl3 {
                     codebook: m.codebook(),
                     tiers: m.decoder_tiers().to_vec(),
-                    input_rotation,
                 },
             )
         }

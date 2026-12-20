@@ -210,7 +210,6 @@ impl<'a> HeadReplica<'a> {
             let mut planes = layout.arena_tensors("head")?.into_iter()
                 .map(|(name, bytes)| arena.view(&name, bytes)).collect::<Result<Vec<_>>>()?.into_iter();
             Ok(Self { bf16: None, fp8: None, core: Some(crate::shared::dense_trellis::CoreWeights {
-                rotation: layout.rotation,
                 payload: planes.next().unwrap(), suh: planes.next().unwrap(), svh: planes.next().unwrap(),
                 shape: layout.shape, side: layout.side, bits: layout.bits, codebook: layout.codebook }) })
         } else if let Some(layout) = core.fp8_head()? {
@@ -1269,7 +1268,6 @@ mod tests {
         for bits in [0, 4, 6, 8] {
             let mut core = CoreInventory::default();
             if bits != 0 { core.projections.insert("language_model.lm_head".into(), CoreProjection {
-                rotation: 128,
                 stem: "language_model.lm_head".into(), bits, codebook: Exl3Codebook::Mcg,
                 shape: [128, 128], stored_outputs: 128, split: CoreSplit::Whole, source_bytes: 0 }); }
             let layout = cuteafd_loader_kimi_k3::placement::families::kimi::draft_head_replica(&core, 128, 128)?;
@@ -1285,7 +1283,6 @@ mod tests {
             };
             let source = if let Some(weight) = &replica.core {
                 GlobalWeights::draft_head_fixture(None, Some(crate::shared::dense_trellis::CoreWeights {
-                    rotation: weight.rotation,
                     payload: upload("head.trellis",weight.payload.buffer.bytes)?,
                     suh: upload("head.suh",weight.suh.buffer.bytes)?, svh: upload("head.svh",weight.svh.buffer.bytes)?,
                     shape: weight.shape, side: TrellisSide::Output, bits, codebook: weight.codebook }))

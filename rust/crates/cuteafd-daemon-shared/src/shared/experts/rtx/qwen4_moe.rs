@@ -57,7 +57,7 @@ impl<'a, 'p> Qwen4MoeRank<'a, 'p> {
                 self.slot.launch_f32_routes(&self.resident, program, layer, rows, view(x, geometry.row_bytes() as usize)?,
                     view(routes.ids, geometry.topk as usize * size_of::<i32>())?, view(routes.weights, geometry.topk as usize * size_of::<f32>())?, stream)
             }.map(|_| ()),
-            ExpertInput::Fp8K32(_) | ExpertInput::Mixed(_) => Err(anyhow::anyhow!("Qwen4 MoE experts take BF16 hidden rows")),
+            ExpertInput::Fp8K32(_) => Err(anyhow::anyhow!("Qwen4 MoE experts take BF16 hidden rows")),
         })();
         self.completion.finish(result, stream, abort)
     }

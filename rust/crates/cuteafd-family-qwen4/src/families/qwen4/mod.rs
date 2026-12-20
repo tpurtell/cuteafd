@@ -2076,9 +2076,7 @@ impl Opened {
             crate::shared::inventory::InventoryPhase::PreWeight,
             |id| {
                 let rank = usize::from(peer_id == Some(id));
-                // The input mix of routed experts whose gate / up inputs rotate in wide blocks.
                 let (loaded, skipped) = programs[rank].load_matching(|name| selected(name)
-                    || name.starts_with(crate::shared::experts::exl3::InputMix::PROGRAM_PREFIX)
                     || rank == 0 && draft_programs.iter().any(|draft| draft == name))?;
                 tracing::info!(rank, loaded, skipped, "Qwen4 MoE programs loaded");
                 if devices.len() == 2 {
@@ -2556,8 +2554,7 @@ impl Opened {
         }
         engine.configure_packing(args.prefill_packing)?;
         engine.bind_compact_core(exec.compact.clone(), &compact_programs, args.fitq_prefill.fitq_core())?;
-        engine.log_input_rotations(&self.experts.as_ref().and_then(|catalog| catalog.exl3())
-            .map_or_else(Vec::new, |manifest| manifest.target_input_rotations()));
+        engine.log_input_rotations();
         engine.admitted_host = Some(exec.host);
         // Warm host geometry reads the actual existing ring planes. Install
         // the admitted drafter before that validation, while preserving the

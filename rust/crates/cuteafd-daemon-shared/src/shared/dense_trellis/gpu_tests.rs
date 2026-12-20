@@ -46,7 +46,7 @@ fn dense_package_rows_match_an_independent_decode() -> Result<()> {
         .collect::<Result<BTreeMap<_, _>>>()?;
     let select = |name: &str| name.rsplit_once('.').is_some_and(|(stem, _)| expected.contains_key(stem));
     let projections = read_projections(&checkpoint, &expected, select, |_| Some(CoreContract { family: "test package",
-        widths: &[4, 6, 8], split: CoreSplit::Whole, padded_outputs: false, view_varying: true, wide_inputs: true }))?;
+        widths: &[4, 6, 8], split: CoreSplit::Whole, padded_outputs: false, view_varying: true }))?;
     ensure!(!expected.is_empty() && projections.len() == expected.len(), "the package lacks a matrix with expected rows");
     let device = Device { library: &library, id: 0 };
     let dense = DenseLoad::mount(&library);
@@ -59,10 +59,9 @@ fn dense_package_rows_match_an_independent_decode() -> Result<()> {
         assert_eq!((&x.info.shape, &y.info.shape), (&vec![total, k], &vec![total, n]), "{stem}");
         let y = f32s(&y.bytes);
         let layout = CoreWeightLayout::new(projection, TrellisSide::Output, 0, 1)?;
-        let dtype = if DenseTrellisPolicy::from_package_rotated(&programs, k, n, 1, projection.width(), book,
-            projection.rotation)?
+        let dtype = if DenseTrellisPolicy::from_package_geometry_bits(&programs, k, n, 1, projection.width(), book)?
             .output_program.ends_with("_f32") { TrellisDType::F32 } else { TrellisDType::Bf16 };
-        let mut program = Projection::load_rotated(&programs, k, n, 1, projection.width(), book, projection.rotation,
+        let mut program = Projection::load_geometry_bits(&programs, k, n, 1, projection.width(), book,
             total.max(DECODE_ROWS), dtype)?;
         let head = dtype == TrellisDType::F32;
         if !head { program.program.bind_a8(&programs)?; }
@@ -80,21 +79,19 @@ fn dense_package_rows_match_an_independent_decode() -> Result<()> {
             let mut actual = vec![0u8; rows * n * bytes];
             device.run(|| {
                 library.copy_h2d(output.buffer, &vec![0xffu8; output.buffer.bytes])?;
-                if int8 { program.local_a8(rows, input.buffer, &weights, scratch, false, output.buffer, stream.raw)?; }
+                if int8 { program.local_a8(rows, input.buffer, &weights, scratch, output.buffer, stream.raw)?; }
                 else { program.local(rows, input.buffer, &weights, scratch, output.buffer, stream.raw)?; }
                 stream.copy_d2h(&mut actual, Buffer { bytes: rows * n * bytes, ..output.buffer })
             })?;
             let error = relative_error(&actual, dtype, &y[..rows * n]);
-            println!("{stem} {book} K{k} N{n} rotation {} {label} rows={rows} relative error {error:.5} (bar {bar})",
-                projection.rotation);
+            println!("{stem} {book} K{k} N{n} {label} rows={rows} relative error {error:.5} (bar {bar})");
             ensure!(error <= bar, "{stem} {label} at {rows} rows: relative error {error} over {bar}");
             Ok(())
         };
         let decode = exact(DECODE_ROWS.min(total))?;
         for rows in [1, 4, 8, DECODE_ROWS].into_iter().filter(|&rows| rows <= total) { run("decode", rows, EXACT_BAR, &decode, false)?; }
-        // Rows taken from the launch before, rows rotated beside the routed experts' mix, and the live programs give the
-        // bits of a launch that rotates for itself.
-        let (mixed, header) = (Allocation::new(device, total * k * 2, TEST)?, Allocation::new(device, 16, TEST)?);
+        // Rows taken from the launch before and the live programs give the bits of a launch that rotates for itself.
+        let header = Allocation::new(device, 16, TEST)?;
         let launch = |rows: usize, step: InputStep, live: Option<usize>| -> Result<Vec<u8>> {
             let mut actual = vec![0u8; live.unwrap_or(rows) * n * bytes];
             device.run(|| {
@@ -115,15 +112,12 @@ fn dense_package_rows_match_an_independent_decode() -> Result<()> {
             && program.local_rotates_first(rows, false, cuteafd_ffi::dense_trellis::DispatchStep::Decode)) {
             let alone = launch(rows, InputStep::Rotate, None)?;
             ensure!(launch(rows, InputStep::Reuse, None)? == alone, "{stem}: reused rows at {rows}");
-            if program.has_input_mix() {
-                ensure!(launch(rows, InputStep::RotateAndMix(mixed.buffer), None)? == alone, "{stem}: mixing launch at {rows}");
-            }
             let bucket = DECODE_ROWS.min(total);
             if program.local_rotates_first(bucket, true, cuteafd_ffi::dense_trellis::DispatchStep::Decode) {
                 ensure!(launch(bucket, InputStep::Rotate, Some(rows))? == alone, "{stem}: live launch at {rows} of {bucket}");
                 ensure!(launch(bucket, InputStep::Reuse, Some(rows))? == alone, "{stem}: live reuse at {rows} of {bucket}");
             }
-            println!("{stem} {book} rotation {} shared input at rows={rows}: equal bits", projection.rotation);
+            println!("{stem} {book} shared input at rows={rows}: equal bits");
         }
         if total > DECODE_ROWS {
             run("A16 prefill", total, EXACT_BAR, &exact(total)?, false)?;
