@@ -291,6 +291,9 @@ LIVE_PLANNERS = ('families::deepseek_v4::placement_tests::planner_equals_runtime
                  'serving_capacity::v4_placement::tp2_tests::real_tp2_costs_match_catalog_reference')
 INSTALLED_PLANNERS = (
     # Full installed checkpoint witnesses; compact admission/refusal cases remain in merge.
+    'families::hy4_common::prefill::installed_hy4_mul1_prefill_uses_the_rank_and_wave_tp2_outputs',
+    'plan::families::ernie55_flash::tests::installed_ernie55_mul1_prefill_target_only',
+    'families::ergo::weight_layout::installed_ergo_mul1_prefill_is_tp1_body_only',
     'plan::families::inkling2::tests::installed_native_measured_five_sparks_fit_with_exact_ledgers',
     'plan::exlr8::v4::tests::real_kimi_exlr8_k1p5_discovery_checksums_and_plan_input',
     'installed_moe_launcher_and_direct_config_resolver_parity',

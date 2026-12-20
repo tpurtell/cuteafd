@@ -2077,6 +2077,7 @@ impl<'a> Hy4Engine<'a> {
         max_pages: usize,
         skip_routed_experts: bool,
         onboarded_experts: Vec<Option<Exl3Tp2<'a>>>,
+        target_prefill: Option<&cuteafd_loader_hy4::families::hy4_common::prefill::TargetPrefill>,
     ) -> Result<Self> {
         let context_split = devices.len() == 2 && attention == AttentionPlacement::Context;
         let max_context = crate::families::hy4_common::served_context_tokens(
@@ -2103,7 +2104,7 @@ impl<'a> Hy4Engine<'a> {
             onboarded_experts,
             0,
             Default::default(),
-            None,
+            target_prefill,
         )
     }
 

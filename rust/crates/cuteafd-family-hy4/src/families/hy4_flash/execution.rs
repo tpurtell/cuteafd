@@ -2276,11 +2276,12 @@ impl<'a> Hy4Engine<'a> {
         max_pages: usize,
         skip_routed_experts: bool,
         onboarded_experts: Vec<Option<Exl3Tp2<'a>>>,
+        target_prefill: Option<&cuteafd_loader_hy4::families::hy4_common::prefill::TargetPrefill>,
     ) -> Result<Self> {
         let context_split = devices.len() == 2 && attention == AttentionPlacement::Context;
         let max_context = crate::families::hy4_common::served_context_tokens(
             max_pages, if context_split { devices.len() } else { 1 });
-        Self::new_serving(
+        Self::new_serving_with_engram(
             devices,
             programs,
             None,
@@ -2300,6 +2301,9 @@ impl<'a> Hy4Engine<'a> {
             onboarded_experts,
             0,
             Default::default(),
+            None,
+            false,
+            target_prefill,
         )
     }
 

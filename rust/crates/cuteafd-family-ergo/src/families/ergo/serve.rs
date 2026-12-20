@@ -1375,6 +1375,8 @@ fn drafter_report(
 }
 
 pub async fn run(args: ServeArgs) -> Result<()> {
+    ensure!(cuteafd_loader_placement::formats::mul1_prefill::qualification_precision()?.is_none(),
+        "Ergo MUL1 prefill qualification is restricted to the golden runner");
     let kv = args.validate()?;
     let _ = kv;
     let view = args

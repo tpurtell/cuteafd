@@ -164,6 +164,11 @@ fn check_headers_only(args: &GoldenArgs) -> Result<()> {
 
 pub async fn run_golden(args: GoldenArgs) -> Result<()> {
     let formats = KvFormats::launch(args.kv_cache, args.swa_kv_cache)?;
+    let qualification = cuteafd_loader_placement::formats::mul1_prefill::qualification_precision()?;
+    if qualification.is_some() {
+        ensure!(!args.check_headers && !args.decode && !args.verify_waves && args.resume_at.is_empty(),
+            "Hy4 MUL1 qualification requires a prefill golden run");
+    }
     if args.check_headers {
         return check_headers_only(&args);
     }
@@ -275,15 +280,29 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
         device_ids.push(second);
     }
     let devices: Vec<Device<'_>> = device_ids.iter().map(|&id| Device { library: &library, id }).collect();
-    for dev in &devices {
-        dev.run(|| crate::shared::inventory::preload_native_modules(&library))?;
-    }
     let decode_rows = cuteafd_loader_plan::plan::resolve_decode_rows("hy4_flash",
         cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest {
             requested: args.decode_rows.as_option(),
             concurrency: if args.resume_at.is_empty() { 1 } else { 2 },
             decode_lanes: 1, rtx_gpus: devices.len(), draft_length: None,
         })? as usize;
+    let (_, attention) = super::serve::resolve_attention_placement(devices.len(), args.attention_placement.as_str())?;
+    formats.check_attention_placement(devices.len(), attention)?;
+    let target_prefill = if let Some(precision) = qualification {
+        use cuteafd_loader_hy4::{families::hy4_flash::weight_layout, placement::families::hy4_flash::layer_modes};
+        let model = hy4_plan::Model::open(&checkpoint)?;
+        let modes = layer_modes(&cfg, devices.len(), attention);
+        let targets = weight_layout::target_arenas(&checkpoint, &cfg, &model.core, &modes, devices.len())?;
+        Some(crate::families::hy4_common::golden::qualify_prefill(
+            &library, &device_ids, &programs, &args.manifest, precision, unit, decode_rows, max_seq,
+            targets.iter().map(|target| (&target.core, !target.fp8.is_empty())),
+        )?)
+    } else {
+        for dev in &devices {
+            dev.run(|| crate::shared::inventory::preload_native_modules(&library))?;
+        }
+        None
+    };
 
     ensure!(
         args.expert_package.is_none() || !args.skip_routed_experts,
@@ -337,8 +356,6 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
             "hy4f-golden --prefill-waves {prefill_waves} requires 64-row-aligned --prefill-units (got {unit})"
         );
     }
-    let (_, attention) = super::serve::resolve_attention_placement(devices.len(), args.attention_placement.as_str())?;
-    formats.check_attention_placement(devices.len(), attention)?;
     let context_split = attention == cuteafd_loader_placement::placement::AttentionPlacement::Context;
     let local_pages = if context_split { max_pages.div_ceil(2).max(16) } else { max_pages };
     let draft_tp = if args.resume_dfly2 && args.tp2_dflash { 2 } else { 1 };
@@ -388,6 +405,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
             local_pages,
             args.skip_routed_experts,
             onboarded,
+            target_prefill.as_ref(),
         )?
     };
 

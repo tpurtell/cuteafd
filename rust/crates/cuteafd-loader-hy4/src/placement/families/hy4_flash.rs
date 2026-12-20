@@ -568,12 +568,10 @@ impl Hy4Inputs {
             out.push(cuteafd_loader_placement::shared::dense_read::trellis_device_staging(gpu as u8, maximum));
         }
         let chain_rows = if let Some(prefill) = &self.target_prefill {
-            let chain_rows = prefill.chain_rows(self.gpus, rows as usize, self.decode_rows as usize).map_err(refusal)?;
-            prefill.check_target(&target.core).map_err(refusal)?;
-            if !target.fp8.is_empty() {
-                return Err(refusal(anyhow::anyhow!("Hy4 MUL1 prefill cannot serve an FP8 target")));
-            }
-            for (owner, bytes) in prefill.owner().slot(None).map_err(refusal)?.owners {
+            let (chain_rows, slot) = prefill.admit_rank(
+                &target.core, !target.fp8.is_empty(), self.gpus, rows as usize, self.decode_rows as usize,
+            ).map_err(refusal)?;
+            for (owner, bytes) in slot.owners {
                 out.extend(buffer(
                     format!("hy4_flash.target.{gpu}.native_scratch.{owner}"),
                     location,

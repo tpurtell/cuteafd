@@ -26,6 +26,7 @@ use cuteafd_bench::{
 use cuteafd_core::{ExpertGeometry, GqaKvFormat, KvPrecision};
 use cuteafd_engine::prefix::{After, SnapshotKind};
 use cuteafd_loader_ergo::{families::ergo::ErgoConfig, families::ergo::cache::ErgoCacheLayout, families::ergo::cache::ErgoKvFormats, families::ergo::core::CoreInventory, families::ergo::weight_layout, families::ergo::weight_layout::GlobalLayout, placement::families::ergo as fit, plan::families::ergo::ERGO};
+use cuteafd_loader_placement::{formats::mul1_prefill, plan::checkpoint::CoreView};
 use cuteafd_loader_placement::{placement::OnboardSetting, placement::planner::EmbeddingHome, plan::checkpoint::Checkpoint, plan::checkpoint::CheckpointView, serving_capacity::prefill_waves::PrefillOverrides, serving_capacity::prefill_waves::PrefillPlan, serving_capacity::prefill_waves::prefill_shape};
 use cuteafd_loader_plan::{plan::Family, plan::PlanInput, plan::decode_rows::DecodeRowsSetting};
 use std::{
@@ -963,8 +964,35 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
     tokio::task::spawn_blocking(move || run_blocking(args)).await?
 }
 
+// Do not report an A16 qualification when every unit took the static chain.
+fn check_qualification_units(
+    precision: mul1_prefill::Precision,
+    prefill: PrefillPlan,
+    spans: impl IntoIterator<Item = usize>,
+) -> Result<()> {
+    let min_rows = match precision {
+        mul1_prefill::Precision::A8 => 1,
+        mul1_prefill::Precision::A16 => mul1_prefill::ROUTE_MIN_ROWS,
+    };
+    for span in spans {
+        let units = crate::shared::prefill_pipeline::prefill_units(
+            span, usize::try_from(prefill.unit_rows)?, usize::try_from(prefill.waves)?, 64,
+        )?;
+        if units.iter().any(|unit| unit.len() >= min_rows) {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("Ergo MUL1 {precision:?} qualification requires a prefill unit of at least {min_rows} rows")
+}
+
 fn run_blocking(args: GoldenArgs) -> Result<()> {
     args.validate_draft_modes()?;
+    let target_prefill = mul1_prefill::qualification_precision()?;
+    if target_prefill.is_some() {
+        ensure!(!args.check_headers && args.split_device.is_none() && !args.decode
+            && args.resume_at.is_empty() && args.draft.is_none(),
+            "Ergo MUL1 qualification requires a TP1 prefill golden without a drafter");
+    }
     if args.check_headers {
         return check_headers_only(&args);
     }
@@ -1008,8 +1036,19 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
     let prefill = args.prefill()?;
     let (max_sequences, prefix) = golden_prefix_setup(!args.resume_at.is_empty());
 
+    if let Some(precision) = target_prefill {
+        ensure!(matches!(view.mode(), CoreView::K6Compact | CoreView::K8Compact),
+            "Ergo MUL1 qualification requires k6-compact or k8-compact");
+        match &source {
+            ReferenceSource::Published { windows, .. } =>
+                check_qualification_units(precision, prefill, windows.iter().map(|w| w.tokens.len()))?,
+            ReferenceSource::Raw { tokens, .. } =>
+                check_qualification_units(precision, prefill, [tokens.len()])?,
+        }
+        eprintln!("ergo-golden: qualifying TP1 MUL1 {precision:?} prefill");
+    }
     let req = RuntimeRequest {
-        target_prefill: None,
+        target_prefill,
         snapshot: &args.snapshot,
         native_lib: &native_lib,
         manifest: &args.manifest,
@@ -1117,6 +1156,18 @@ mod tests {
     struct Cmd {
         #[command(flatten)]
         args: GoldenArgs,
+    }
+
+    #[test]
+    fn mul1_qualification_requires_a_routed_unit() -> Result<()> {
+        use mul1_prefill::{Precision::{A8, A16}, ROUTE_MIN_ROWS};
+        let args = Cmd::try_parse_from([
+            "ergo-golden", "--snapshot", "/s", "--golden", "/g", "--prefill-units", "2048",
+        ])?.args;
+        let plan = args.prefill()?;
+        check_qualification_units(A8, plan, [1])?;
+        assert!(check_qualification_units(A16, plan, [1, ROUTE_MIN_ROWS - 1]).is_err());
+        check_qualification_units(A16, plan, [1, ROUTE_MIN_ROWS])
     }
 
     #[test]

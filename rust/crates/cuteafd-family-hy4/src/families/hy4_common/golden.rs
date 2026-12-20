@@ -1,6 +1,62 @@
 //! Shared golden scoring and binary-reading helpers for `hy4-golden` and `hy4f-golden`.
 use anyhow::{ensure, Context, Result};
 
+use crate::shared::{
+    dense_trellis::mul1_prefill::PREFIX,
+    inventory::{InventoryPhase, RuntimeInventory},
+    memory::device::Device,
+};
+use cuteafd_ffi::{programs::Programs, NativeLibrary};
+use cuteafd_loader_hy4::families::hy4_common::prefill::TargetPrefill;
+use cuteafd_loader_placement::formats::{mul1_prefill::Precision, trellis_core::CoreWeightLayout};
+use std::{collections::BTreeMap, path::Path};
+
+/// Golden runners have no serving pool solver. Use placement's exact per-rank
+/// admission and measure the route modules before any expert or target weights.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn qualify_prefill<'a>(
+    library: &NativeLibrary,
+    devices: &[i32],
+    programs: &Programs<'_>,
+    manifest: &Path,
+    precision: Precision,
+    unit: usize,
+    decode: usize,
+    longest_prompt: usize,
+    ranks: impl ExactSizeIterator<Item = (&'a BTreeMap<String, CoreWeightLayout>, bool)>,
+) -> Result<TargetPrefill> {
+    ensure!(matches!(devices.len(), 1 | 2) && ranks.len() == devices.len(),
+        "Hy4 MUL1 qualification needs one target arena per GPU");
+    let manifest = serde_json::from_slice(&std::fs::read(manifest)?)?;
+    let sms = Device { library, id: devices[0] }.run(|| library.sm_count())?;
+    let mut ranks = ranks.peekable();
+    let first = ranks.peek().context("Hy4 MUL1 qualification missing target")?.0;
+    let plan = TargetPrefill::qualify(first, unit, sms, precision, &manifest)?;
+    for (rank, (core, has_fp8)) in ranks.enumerate() {
+        let (chain_rows, slot) = plan.admit_rank(
+            core, has_fp8, devices.len(), unit, decode,
+        )?;
+        tracing::info!(rank, ?precision, sms, unit, chain_rows, owners = ?slot.owners,
+            "Hy4 golden MUL1 prefill qualification");
+    }
+    let owner = plan.owner();
+    ensure!(longest_prompt > 0 && owner.matrices.iter().any(|&m| owner.runs(m, longest_prompt.min(unit))),
+        "Hy4 qualification prompts are too short to run {precision:?} MUL1 prefill");
+    let names = owner.programs();
+    RuntimeInventory::measure(library, devices, InventoryPhase::PreWeight, |id| {
+        let info = library.cuda_device_info(id)?;
+        ensure!((info.compute_capability_major, info.compute_capability_minor) == (12, 0)
+            && library.sm_count()? == sms,
+            "Hy4 MUL1 qualification needs SM120 GPUs with the same SM count");
+        let (loaded, _) = programs.load_matching(|name| {
+            name.strip_prefix(PREFIX).is_some_and(|stem| names.contains(stem))
+        })?;
+        ensure!(loaded == names.len(), "Hy4 target MUL1 prefill package incomplete");
+        Ok(())
+    })?;
+    Ok(plan)
+}
+
 pub use crate::shared::golden_scores::{
     build_probe_row, digest_f32, load_published_reference, read_u32_bin, score_window_direct_tail,
 };

@@ -309,6 +309,14 @@ at the automatic prefill shape graph mode charges the same reserve as host off
 
 ## Optional performance levers
 
+For internal SM120 MUL1 prefill checks, set `CUTEAFD_QUALIFY_MUL1_PREFILL=a16`
+or `a8` on the coordinator binary with a K6 or K8 compact core. Leave it unset
+for normal serving. Use a 2,048-row prefill unit and at least 1,536 prompt rows
+for A16. Hy4 and Hy4 Flash support prefill golden runs on one or two GPUs.
+Ergo supports a single GPU with no drafter. ERNIE Flash requires the private
+`--ernie-mul1-qualification` flag, a loopback listener, one GPU with Spark
+peers and eager decode. The placement planner keeps its default route.
+
 NemoChonk's [target and draft KV settings](#attention-and-kv) are independent.
 FP8 uses 528 bytes per row including scales, compared with 1,024 bytes for BF16,
 excluding the indexer. The speed and quality effects of overriding either default

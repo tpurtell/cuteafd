@@ -498,6 +498,8 @@ fn reconcile_runtime_inventory(
 }
 
 pub async fn run(mut args: ServeArgs) -> Result<()> {
+    ensure!(cuteafd_loader_placement::formats::mul1_prefill::qualification_precision()?.is_none(),
+        "Hy4 MUL1 prefill qualification is restricted to the golden runners");
     cuteafd_core::concurrency::validate("hy4_flash", args.max_sequences as u64)?;
     args.prefill_packing.require_unrestricted("Hy4-flash")?;
     ensure!(

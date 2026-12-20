@@ -72,6 +72,21 @@ impl TargetPrefill {
         Ok(())
     }
 
+    /// Golden qualification and placement must agree on each rank's complete target,
+    /// the retained static chain and the separately allocated route owners.
+    pub fn admit_rank(
+        &self,
+        core: &BTreeMap<String, CoreWeightLayout>,
+        has_fp8: bool,
+        ranks: usize,
+        unit: usize,
+        decode: usize,
+    ) -> Result<(usize, mul1_prefill::SlotStorage)> {
+        ensure!(!has_fp8, "Hy4 MUL1 prefill cannot serve an FP8 target");
+        self.check_target(core)?;
+        Ok((self.chain_rows(ranks, unit, decode)?, self.owner().slot(None)?))
+    }
+
     /// A8 routes every prefill row. A16 can still use the chain for an
     /// entire unit (for example on a down projection).
     pub fn chain_rows(&self, ranks: usize, unit: usize, decode: usize) -> Result<usize> {
@@ -101,8 +116,11 @@ fn installed_hy4_mul1_prefill_uses_the_rank_and_wave_tp2_outputs() -> Result<()>
     let verify = |tp: usize, a: &BTreeMap<String, CoreWeightLayout>, b: &BTreeMap<String, CoreWeightLayout>| -> Result<()> {
         for precision in [Precision::A8, Precision::A16] {
             let plan = TargetPrefill::qualify(a, 2048, 188, precision, &package)?;
-            plan.check_target(b)?;
-            assert_eq!(plan.chain_rows(tp, 2048, 128)?, if precision == Precision::A8 { 128 } else { 2048 });
+            let (chain, slot) = plan.admit_rank(b, false, tp, 2048, 128)?;
+            assert_eq!(chain, if precision == Precision::A8 { 128 } else { 2048 });
+            assert_eq!(slot.owners, plan.owner().bytes()?);
+            assert!(plan.admit_rank(b, true, tp, 2048, 128).is_err());
+            assert!(plan.admit_rank(b, false, tp, 1024, 128).is_err());
             assert_eq!(plan.owner().bytes()?.iter().map(|item| item.0).collect::<Vec<_>>(),
                 [mul1_prefill::SCRATCH, mul1_prefill::COUNTERS]);
             for stem in plan.owner().programs() {

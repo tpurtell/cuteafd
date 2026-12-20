@@ -925,7 +925,7 @@ def test_mul1_prefill_programs_cover_every_plain_matrix_of_the_wired_families(mo
 
 
 def test_mul1_prefill_isolated_target_and_drafter_exports(monkeypatch):
-    """A family-only kit needs both output forms even without GLM Flash in the build."""
+    """Only TP2 kits need raw pre-reduction output programs."""
     module = load_exporter(monkeypatch)
     names = module["v41_program_names"]
     families = ("hy4", "hy4f", "ernie55f", "ergo")
@@ -943,7 +943,10 @@ def test_mul1_prefill_isolated_target_and_drafter_exports(monkeypatch):
     for family in families:
         assert not names((family,), 121)
         isolated = names((family,), 120)
-        assert len(isolated) == len(expected) and set(isolated) == expected, family
+        required = expected
+        if family in ("ernie55f", "ergo"):
+            required = {name for name in expected if "raw_f32" not in name and not name.endswith("_s2")}
+        assert len(isolated) == len(required) and set(isolated) == required, family
     # Shared geometry must not duplicate program records or change the release order.
     release = ("v41", "glmf", "qwen4moe")
     assert names((*release, *families), 120) == names(release, 120)

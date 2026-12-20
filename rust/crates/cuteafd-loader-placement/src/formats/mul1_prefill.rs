@@ -62,6 +62,20 @@ impl Output {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Precision { A16, A8 }
 
+/// Internal device qualification only. Public serving never selects a route from this value.
+pub fn qualification_precision() -> Result<Option<Precision>> {
+    parse_qualification_precision(std::env::var_os("CUTEAFD_QUALIFY_MUL1_PREFILL").as_deref())
+}
+
+fn parse_qualification_precision(value: Option<&std::ffi::OsStr>) -> Result<Option<Precision>> {
+    match value {
+        None => Ok(None),
+        Some(v) if v == "a16" => Ok(Some(Precision::A16)),
+        Some(v) if v == "a8" => Ok(Some(Precision::A8)),
+        Some(_) => anyhow::bail!("CUTEAFD_QUALIFY_MUL1_PREFILL requires a16 or a8"),
+    }
+}
+
 /// One plain MUL1 matrix (128-wide rotations) on one GPU. `side` 2 is the input half of a TP2 split.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Dense { pub k: usize, pub n: usize, pub bits: usize, pub side: usize, pub output: Output }
@@ -335,6 +349,17 @@ pub fn package_has(manifest: &serde_json::Value, layout: &OwnerLayout) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qualification_requires_an_explicit_precision() {
+        assert_eq!(parse_qualification_precision(None).unwrap(), None);
+        for (name, precision) in [("a8", Precision::A8), ("a16", Precision::A16)] {
+            assert_eq!(parse_qualification_precision(Some(name.as_ref())).unwrap(), Some(precision));
+        }
+        for invalid in ["", "auto", "on"] {
+            assert!(parse_qualification_precision(Some(invalid.as_ref())).is_err());
+        }
+    }
 
     fn digest(lines: impl Iterator<Item = Launch>) -> (usize, u64) {
         let (mut digest, mut count) = (0xcbf2_9ce4_8422_2325u64, 0);

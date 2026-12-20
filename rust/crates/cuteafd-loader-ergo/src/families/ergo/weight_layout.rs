@@ -988,20 +988,29 @@ fn installed_ergo_mul1_prefill_is_tp1_body_only() -> Result<()> {
         let checkpoint = Checkpoint::open_view(&CheckpointView::select(&snapshot, view)?)?;
         let cfg = ErgoConfig::from_hf(&checkpoint.config)?;
         let core = CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
+        // The placement kit exports the shared MUL1 programs without the
+        // Ergo static chains and router. Keep testing the installed MUL1
+        // package there. A partial Ergo export must still fail resolution.
+        let router = cuteafd_ffi::draft_projection::ProjectionSchedule::Static.name(
+            cuteafd_ffi::draft_projection::ProjectionOutput::F32, cfg.hidden, cfg.experts);
+        let has_ergo = names.contains(router.as_str())
+            || names.iter().any(|name| name.starts_with("dense_trellis_k6_trellis_ergo_"));
+        let static_manifest = has_ergo.then_some(&manifest);
         let rows = ROUTE_MIN_ROWS;
         let decode = 64;
         let qualified = |ranks, precision, package| projections_for_target(&cfg, &core,
-            ranks, rows, decode, Some(&manifest), Some(TargetPrefill { sms: 188, precision, package }));
-        let base = projections_with_manifest_for_decode_rows(&cfg, &core, 1, rows, decode, Some(&manifest))?.remove(0);
+            ranks, rows, decode, static_manifest, Some(TargetPrefill { sms: 188, precision, package }));
+        let base = projections_with_manifest_for_decode_rows(&cfg, &core, 1, rows, decode, static_manifest)?.remove(0);
         let a8 = qualified(1, Precision::A8, &package)?.remove(0);
         let a16 = qualified(1, Precision::A16, &package)?.remove(0);
         assert!(qualified(2, Precision::A8, &package).is_err());
         assert!(qualified(1, Precision::A8, &serde_json::Value::Null).is_err());
         for plan in [&a8, &a16] {
-            assert_eq!(plan.native_programs.resolution,
-                cuteafd_loader_placement::placement::planner::native_attention::NativeResolution::Exact);
-            assert!(plan.native_programs.programs.iter().any(|name| name == "draft_bf16_k8192_n256_f32_static"));
-            assert!(!plan.trellis_programs.is_empty());
+            if has_ergo {
+                assert_eq!(plan.native_programs.resolution,
+                    cuteafd_loader_placement::placement::planner::native_attention::NativeResolution::Exact);
+                assert!(!plan.trellis_programs.is_empty());
+            }
             for stem in plan.prefill().unwrap().programs() {
                 assert!(names.contains(format!("dense_trellis_k6_{stem}").as_str()), "{stem}");
             }

@@ -6,6 +6,8 @@ use anyhow::{Context, Result, ensure};
 use cuteafd_loader_ernie55_flash::{families::ernie55_flash::Ernie55FlashConfig, families::ernie55_flash::fit, families::ernie55_flash::kv::KvFormats};
 use cuteafd_loader_placement::{placement::AttentionPlacement, plan::checkpoint::CoreView, serving_capacity::prefill_waves::PrefillOverrides, serving_capacity::prefill_waves::PrefillPlan, serving_capacity::prefill_waves::prefill_shape};
 use cuteafd_loader_plan::{plan::PlanInput, plan::layout::LayoutOptions};
+use cuteafd_loader_ernie55_flash::families::ernie55_flash::projections::TargetPrefill;
+use cuteafd_loader_placement::formats::mul1_prefill::{Precision, qualification_precision};
 use std::{net::SocketAddr, path::PathBuf, sync::{Arc, Mutex}};
 
 #[derive(Debug, Clone, clap::Args)]
@@ -31,6 +33,8 @@ pub struct ServeArgs {
     #[arg(long, default_value="fp8")] pub draft_kv_cache: cuteafd_core::KvPrecision,
     /// Sealed private coordinator artifact bundle; not a public format switch.
     #[arg(long, hide=true)] pub ernie_draft_qualification: Option<PathBuf>,
+    /// Private TP1 HTTP qualification only. The environment alone cannot change serving.
+    #[arg(long, hide=true)] pub ernie_mul1_qualification: bool,
     #[arg(long, default_value_t=true, action=clap::ArgAction::Set, num_args=0..=1,default_missing_value="true")] pub dspark: bool,
     #[arg(long, action=clap::ArgAction::Set)] pub tp2_dflash: Option<bool>,
     #[arg(long, action=clap::ArgAction::Set)] pub decode_graphs: Option<bool>,
@@ -61,6 +65,18 @@ impl ServeArgs {
 
     fn decode_graphs(&self) -> bool {
         self.decode_graphs.unwrap_or_else(|| fit::default_decode_graphs(self.devices().len(), self.peers.len(), self.dspark, self.split_draft()))
+    }
+
+    fn validate_mul1(&self, view: CoreView, precision: Option<Precision>) -> Result<()> {
+        ensure!(self.ernie_mul1_qualification == precision.is_some(),
+            "ERNIE MUL1 qualification requires both --ernie-mul1-qualification and CUTEAFD_QUALIFY_MUL1_PREFILL=a16|a8");
+        if self.ernie_mul1_qualification {
+            ensure!(self.listen.ip().is_loopback() && self.split_device.is_none() && !self.peers.is_empty()
+                && matches!(view, CoreView::K6Compact | CoreView::K8Compact) && !self.decode_graphs()
+                && self.ernie_draft_qualification.is_none(),
+                "ERNIE MUL1 qualification requires loopback, TP1 with Sparks, K6/K8 compact, eager decode and no draft qualification");
+        }
+        Ok(())
     }
 
     fn validate(&self) -> Result<KvFormats> {
@@ -140,14 +156,26 @@ impl ServeArgs {
     }
 }
 
-fn device_budgets(args: &ServeArgs) -> Result<Vec<u64>> {
+fn device_budgets(args: &ServeArgs, precision: Option<Precision>) -> Result<(Vec<u64>, Option<TargetPrefill>)> {
     // Only device metadata, not allocation or weight/module preload. The
     // allocating fit performs the actual context/module census in startup.
     // SAFETY: private launch supplies the sealed native role.
     let lib = unsafe { cuteafd_ffi::NativeLibrary::load_for_experts(&args.native_lib, cuteafd_core::ExpertGeometry::ERNIE55_FLASH)? };
     let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
-    args.devices().into_iter().map(|device|
-        Ok(policy.gpu_cap_bytes(lib.cuda_device_info(device)?.total_memory_bytes))).collect()
+    let mut target = None;
+    let mut budgets = Vec::new();
+    for id in args.devices() {
+        let info = lib.cuda_device_info(id)?;
+        budgets.push(policy.gpu_cap_bytes(info.total_memory_bytes));
+        if let Some(precision) = precision {
+            ensure!((info.compute_capability_major, info.compute_capability_minor) == (12, 0),
+                "ERNIE MUL1 qualification requires SM120");
+            let device = crate::shared::memory::device::Device { library: &lib, id };
+            let sms = device.run(|| lib.sm_count())?;
+            target = Some(TargetPrefill { sms, precision });
+        }
+    }
+    Ok((budgets, target))
 }
 
 pub async fn run(args: ServeArgs) -> Result<()> {
@@ -155,6 +183,8 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     let formats = args.validate()?;
     let view = args.attention.selected_view.clone().map(Ok).unwrap_or_else(|| args.attention.select(&args.snapshot))?;
     args.attention.validate_view(&view)?;
+    let precision = qualification_precision()?;
+    args.validate_mul1(view.mode(), precision)?;
     crate::cli::publish_core_view(&view);
     let encoding = ModelEncoding::Ernie55Flash(Arc::new(ErnieEncoding::from_snapshot(&args.snapshot)?));
     let eos = encoding.eos_token_ids();
@@ -178,7 +208,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
             cuteafd_bench::context::set_family("ernie55_flash");
             cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::ERNIE55_FLASH)
                 .map_err(|previous| anyhow::anyhow!("ERNIE process geometry already fixed to {previous:?}"))?;
-            let gpu_bytes = device_budgets(&worker_args)?;
+            let (gpu_bytes, target_prefill) = device_budgets(&worker_args, precision)?;
             let spark_bytes = if worker_args.peers.is_empty() { Vec::new() } else {
                 use cuteafd_loader_placement::serving_capacity::spark_memory;
                 let measured = spark_memory::live_bytes(worker_args.peers.len())?
@@ -188,8 +218,13 @@ pub async fn run(args: ServeArgs) -> Result<()> {
                     "ERNIE Spark cap exceeds measured rank capacity");
                 spark_memory::runtime_bytes(&worker_args.peers.iter().map(ToString::to_string).collect::<Vec<_>>())?
             };
-            let (request, prefill) = worker_args.request_with_formats(&cfg, input.checkpoint().core_view(), gpu_bytes, spark_bytes,
+            let (mut request, prefill) = worker_args.request_with_formats(&cfg, input.checkpoint().core_view(), gpu_bytes, spark_bytes,
                 cuteafd_core::spark_reply::requested(), formats)?;
+            // The same request drives measured program preload, allocating fit and rank binding.
+            request.target_prefill = target_prefill;
+            if let Some(target) = target_prefill {
+                tracing::info!(?target, "ERNIE private MUL1 prefill qualification");
+            }
             let topology = match worker_args.split_device {
                 Some(split) => Topology::Pair([worker_args.device, split], &worker_args.peers),
                 None => Topology::Spark { coordinator: worker_args.device, peers: &worker_args.peers },
@@ -373,6 +408,30 @@ mod tests {
         let crate::cli::Commands::ServeErnie55f(args) = crate::cli::Cli::try_parse_from(argv)?.command
             else { anyhow::bail!("hidden ERNIE command was not parsed") };
         Ok(args)
+    }
+
+    #[test]
+    fn mul1_qualification_requires_private_tp1_compact_launch() -> Result<()> {
+        let a = args(&["--peers", "10.55.0.1:19000", "--decode-graphs", "false"])?;
+        a.validate_mul1(CoreView::Original, None)?;
+        let precision = Some(Precision::A16);
+        assert!(a.validate_mul1(CoreView::K8Compact, precision).is_err());
+        let mut a = args(&["--peers", "10.55.0.1:19000", "--decode-graphs", "false", "--ernie-mul1-qualification"])?;
+        assert!(a.validate_mul1(CoreView::K8Compact, None).is_err());
+        a.validate_mul1(CoreView::K8Compact, precision)?;
+        a.validate_mul1(CoreView::K6Compact, Some(Precision::A8))?;
+        for view in [CoreView::Original, CoreView::Fp8Compact] {
+            assert!(a.validate_mul1(view, precision).is_err());
+        }
+        a.decode_graphs = Some(true);
+        assert!(a.validate_mul1(CoreView::K8Compact, precision).is_err());
+        a.decode_graphs = Some(false);
+        a.split_device = Some(1);
+        assert!(a.validate_mul1(CoreView::K8Compact, precision).is_err());
+        a.split_device = None;
+        a.listen = "0.0.0.0:8000".parse()?;
+        assert!(a.validate_mul1(CoreView::K8Compact, precision).is_err());
+        Ok(())
     }
 
     #[test]

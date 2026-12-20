@@ -714,6 +714,8 @@ impl<'a> Hy4NativeScratch<'a> {
         core: &Hy4NativeCore<'a>,
         plan: &cuteafd_loader_hy4::families::hy4_common::prefill::TargetPrefill,
     ) -> Result<()> {
+        ensure!(device.run(|| device.library.sm_count())? == plan.owner().sms,
+            "Hy4 target prefill SM count differs from the admitted device");
         let mut matrices = Vec::new();
         for (stem, linear) in &core.linears {
             if stem == HEAD_STEM { continue; }

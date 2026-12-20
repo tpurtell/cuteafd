@@ -421,7 +421,7 @@ V41_PROGRAMS = {
 # fused decode programs and take none of these.
 # Resolve isolated WIP builds independently of the release union. The Hy4 DFly2
 # and ERNIE dSpark projections use the same stems as their target matrices.
-# Ergo retains the static chain until its separate prefill owner is admitted.
+# ERNIE Flash and Ergo qualify only TP1 target matrices. Only TP2 needs raw partials.
 MUL1_PREFILL_FAMILIES = ("glmf", "qwen4moe", "hy4", "hy4f", "ernie55f", "ergo")
 MUL1_PREFILL_BITS = (3, 4, 5, 6, 8)
 _MUL1_BIT_PATTERN = "|".join(map(str, MUL1_PREFILL_BITS))
@@ -449,7 +449,8 @@ def mul1_prefill_program_names(families):
     binds those its launch lists name (`formats::mul1_prefill`) and refuses a package that lacks one."""
     widths = sorted({(_bits(item), item[3], "raw_f32" if item[3] == 2 else output_dtype(*item[1:4]))
                      for family in MUL1_PREFILL_FAMILIES if family in families
-                     for item in shapes_for((family,)) if "lm_head" not in item[0]})
+                     for item in shapes_for((family,)) if "lm_head" not in item[0]
+                     and (item[3] != 2 or family not in ("ernie55f", "ergo"))})
     if not widths:
         return []
     names = ["v41_h128_ingress_bf16", "v41_staged_ingress", "v41_h128_quant_a8"]

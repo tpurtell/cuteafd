@@ -98,6 +98,10 @@ impl<'a> RankProjections<'a> {
                 .collect::<Vec<_>>()
         };
         device.run(|| {
+            if let Some(layout) = &prefill {
+                ensure!(layout.owner().sms == device.library.sm_count()?,
+                    "ERNIE MUL1 prefill SM count differs from admission");
+            }
             let bf16 = [
                 DraftProjections::load_with_output(
                     programs,
