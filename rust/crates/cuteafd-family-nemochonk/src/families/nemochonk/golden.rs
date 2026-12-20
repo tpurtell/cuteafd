@@ -632,7 +632,7 @@ impl<'m, 'r, 'a> Harness<'m, 'r, 'a> {
         prefix: &crate::shared::prefix::PrefixArgs,
         lanes: usize,
     ) -> Result<Self> {
-        let (family, cache) = adapter.cache_with_host(prefix, lanes, 0)?;
+        let (family, cache) = adapter.admitted_cache(prefix, lanes)?;
         Ok(Self {
             adapter,
             cache,
@@ -1576,6 +1576,39 @@ fn run_cache_exact(
         }
         let cold_final_state = harness.state_digest(&cold)?;
 
+        // Force a real host promotion. Drop live references first so the cache
+        // must evict the deep snapshot to satisfy a full-pool reservation.
+        let hosted = harness.adapter.shape().host_prefix_bytes > 0;
+        let before = harness.cache.stats();
+        let live = if hosted {
+            harness.close(cold)?;
+            let capacity = harness.cache.pool().capacity();
+            ensure!(
+                harness.cache.make_room(&harness.family, capacity, None)?
+                    && harness.cache.stats().evictions > before.evictions,
+                "{name}: failed to evict the device snapshot"
+            );
+            if prefix_len > 2048 {
+                // A competing device hit must not hide a deeper host frontier.
+                let mut ancestor = harness.open_cold(0, PAGE_ROWS)?;
+                let logits = harness.prefill_last_host(&mut ancestor, &tokens[..PAGE_ROWS])?;
+                ensure!(
+                    harness.cache.capture(
+                        &harness.family,
+                        SnapshotKind::Prompt,
+                        &tokens[..PAGE_ROWS],
+                        &ancestor,
+                        After::from_logits(&logits, true),
+                    )?,
+                    "{name}: failed to retain competing ancestor"
+                );
+                harness.close(ancestor)?;
+            }
+            None
+        } else {
+            Some(cold)
+        };
+
         // Warm restore on slot 1 via `cache.admit` -> verify exact hit, byte-identical GDP+DSA+draft
         // state BEFORE proposal, bitwise-identical draft logits, and bitwise-identical continuation!
         let admitted = harness.cache.admit(
@@ -1596,6 +1629,10 @@ fn run_cache_exact(
             !src.partial && src.approximate_from.is_none() && admitted.resume == prefix_len,
             "{name}: unexpected non-exact restore resume={} source={src:?}",
             admitted.resume
+        );
+        ensure!(
+            src.host == hosted && (!hosted || harness.cache.stats().host_promotions > before.host_promotions),
+            "{name}: expected host promotion={hosted}, source={src:?}"
         );
         let mut warm = admitted.placement;
         let warm_prefix_state = harness.state_digest(&warm)?;
@@ -1646,9 +1683,11 @@ fn run_cache_exact(
         }
 
         harness.close(warm)?;
-        harness.close(cold)?;
+        if let Some(cold) = live {
+            harness.close(cold)?;
+        }
         println!(
-            "nemochonk-golden cache-exact [PASS] {name}: prefix={prefix_len}, resumed={prefix_len}, SHA256=EXACT, draft_state={draft_state_match:?}, continuation_logits=EXACT, mtp={mtp_match:?}, mtp_logits={mtp_logits_match:?}"
+            "nemochonk-golden cache-exact [PASS] {name}: host_promotion={hosted}, prefix={prefix_len}, resumed={prefix_len}, SHA256=EXACT, draft_state={draft_state_match:?}, continuation_logits=EXACT, mtp={mtp_match:?}, mtp_logits={mtp_logits_match:?}"
         );
         cases.push(CacheCaseReport {
             name: name.to_owned(),
@@ -2597,10 +2636,10 @@ fn run(args: &GoldenArgs) -> Result<()> {
     };
 
     let report = startup::with_runtime(request, |runtime| {
+        let mut harness = Harness::new(runtime.adapter, runtime.prefix, runtime.resolved.concurrency)?;
         // Always enforce exact memory reconciliation (`other_bytes == 0`, `untagged == 0`) on live mount!
         (runtime.check_usage)()?;
         let mem_inputs = cuteafd_ffi::memory_ledger::fault::inputs();
-        let mut harness = Harness::new(runtime.adapter, runtime.prefix, runtime.resolved.concurrency)?;
         let mut dev_map = serde_json::Map::new();
         for rank in 0..runtime.resolved.ranks() {
             let key = format!("rtx{rank}");
@@ -2615,7 +2654,7 @@ fn run(args: &GoldenArgs) -> Result<()> {
             devices: serde_json::Value::Object(dev_map),
         };
         println!(
-            "nemochonk-golden memory-reconcile [PASS]: ranks={} onboard={} core_view={} ({}) dsa_kv={} draft_kv={} mtp={} devices={}",
+            "nemochonk-golden memory-reconcile [PASS]: ranks={} onboard={} core_view={} ({}) dsa_kv={} draft_kv={} mtp={} host_cache_bytes={} marks={} devices={}",
             runtime.resolved.ranks(),
             runtime.onboard_layers,
             runtime.resolved.core_view.name(),
@@ -2623,6 +2662,8 @@ fn run(args: &GoldenArgs) -> Result<()> {
             runtime.resolved.kv.dsa.label(),
             runtime.resolved.kv.draft.label(),
             runtime.resolved.mtp,
+            harness.cache.host_config().map_or(0, |cfg| cfg.bytes),
+            harness.family.mark_slots(),
             memory.devices,
         );
 

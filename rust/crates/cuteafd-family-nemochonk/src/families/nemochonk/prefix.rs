@@ -266,16 +266,19 @@ impl<'a> NemoChonkPrefix<'a> {
             identity,
             copies,
         };
-        let mut admitted = args.clone();
-        admitted.host_cache_bytes = crate::shared::prefix::HostBudget::Bytes(admitted_host_bytes);
-        let host = admitted
-            .resolve_host_config(family.layout, context, lanes)?
-            .map(|cfg| {
-                HostCopyEngine::registered_owned(library, family.snapshot_owners())
-                    .map(|copy| (cfg, copy))
-            })
-            .transpose()?;
-        let host_bytes = host.as_ref().map_or(0, |(c, _)| c.bytes);
+        let rule = args.mark_rule(lanes);
+        ensure!(
+            (admitted_host_bytes > 0) == (rule.entries > 0 && rule.host)
+                && config.mark_slots == rule.slots(family.layout.mark_bytes),
+            "NemoChonk prefix owners differ from the requested host tier or GDP mark count"
+        );
+        let host = if admitted_host_bytes > 0 {
+            let cfg = args.host_config_for(family.layout, context, admitted_host_bytes)?;
+            let copy = HostCopyEngine::registered_owned(library, family.snapshot_owners())?;
+            Some((cfg, copy))
+        } else {
+            None
+        };
         let cache = PrefixCache::new(family.layout, config, host)?;
         let tokens = (family.layout.pages * family.layout.page_rows) as u64;
         cuteafd_bench::context::set_kv(
@@ -283,7 +286,7 @@ impl<'a> NemoChonkPrefix<'a> {
             Some(tokens),
             family.layout.pages as u64,
             &family.identity.to_string(),
-            host_bytes,
+            admitted_host_bytes,
         );
         Ok((family, cache))
     }

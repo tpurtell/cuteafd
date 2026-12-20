@@ -566,3 +566,61 @@ pub fn prefix_geometry(
         draft_page_bytes,
     })
 }
+
+/// One decision for the offline contract and measured startup. Device marks
+/// are staging slots when the retained GDP frontier lives on the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefixBudget {
+    pub marks: u64,
+    pub host_prefix: Option<(u64, u64)>,
+}
+
+pub struct PrefixRequest {
+    pub context: u64,
+    pub slots: u64,
+    pub entries: u64,
+    pub mark_budget: u64,
+    pub host_bytes: Option<u64>,
+    pub placement: cuteafd_core::remote_arena::HostCachePlacementMode,
+}
+
+pub fn prefix_budget(
+    host_geom: cuteafd_core::prefix::HostCacheGeometry,
+    total: u64,
+    request: PrefixRequest,
+) -> Result<PrefixBudget> {
+    ensure!(
+        request.placement != cuteafd_core::remote_arena::HostCachePlacementMode::Spark,
+        "NemoChonk host prefix placement supports auto or local only"
+    );
+    let slot_bytes = host_geom.mark_bytes;
+    let host = request.entries > 0 && request.host_bytes != Some(0);
+    let marks = cuteafd_core::prefix::mark_slots_with_host(
+        request.slots,
+        request.entries,
+        slot_bytes,
+        request.mark_budget,
+        host,
+    );
+    ensure!(
+        request.entries == 0 || marks > 0,
+        "NemoChonk prefix retention requires at least one {slot_bytes}-byte GDP mark"
+    );
+    let host_prefix = if host {
+        let chunk = host_geom.chunk_bytes();
+        let quota = host_geom
+            .resolve(request.host_bytes, request.context, request.slots, total, chunk)
+            .context("NemoChonk host prefix quota overflows")?;
+        // Each active slab class owns a separate chunk, even for one row.
+        let minimum = chunk.checked_mul(2 + u64::from(host_geom.draft_page_bytes > 0))
+            .context("NemoChonk host prefix minimum overflows")?;
+        ensure!(
+            quota >= minimum,
+            "NemoChonk host prefix quota {quota} needs at least {minimum} bytes for GDP, DSA and active draft slabs"
+        );
+        Some((quota, chunk))
+    } else {
+        None
+    };
+    Ok(PrefixBudget { marks, host_prefix })
+}

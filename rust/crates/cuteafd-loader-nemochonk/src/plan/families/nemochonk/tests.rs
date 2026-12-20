@@ -1662,6 +1662,39 @@ fn sm121_spark_mxfp4_workspace_matches_manifest_capacities_and_live_tp2_receipts
 }
 
 #[test]
+fn prefix_quota_is_admitted_once_and_invalid_tiers_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    write_consolidated_snapshot(dir.path(), &nano_params_json());
+    let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    let input = BudgetedPlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
+    let mut opts = plan_options(1, 0, 16, 64);
+    opts.vision = MediaMode::Off;
+    opts.layout.as_mut().unwrap().decode_graphs = false;
+    opts.layout.as_mut().unwrap().host_cache_bytes = Some(2 << 30);
+    let report = input.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
+    assert!(report.fits && report.placement_supported);
+    assert!(!report.native_serving_admitted, "{:?}", report.hints);
+    assert_eq!(report.host_budget_bytes, 2 << 30);
+    let ledger = report.host_ledger.as_ref().unwrap();
+    assert_eq!(ledger.host_budget_bytes, report.host_budget_bytes);
+    assert!(ledger.items.iter().all(|item| item.category != Category::Prefix));
+    opts.layout.as_mut().unwrap().prefix_slots = Some(1);
+    let refused = input.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
+    assert!(!refused.fits && !refused.placement_supported);
+    assert!(refused.hints.iter().any(|h| h.what.contains("device staging marks")));
+    opts.layout.as_mut().unwrap().prefix_slots = None;
+    opts.layout.as_mut().unwrap().mimo_prefix_entries = 0;
+    let off = input.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
+    assert_eq!(off.host_budget_bytes, 0);
+    assert!(!off.native_serving_admitted);
+    opts.layout.as_mut().unwrap().host_cache_placement =
+        cuteafd_core::remote_arena::HostCachePlacementMode::Spark;
+    let refused = input.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
+    assert!(!refused.fits && !refused.placement_supported);
+    assert!(refused.hints.iter().any(|h| h.what.contains("auto or local only")));
+}
+
+#[test]
 fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_closed() {
     use cuteafd_core::spark_reply::{SparkReplyFormat, SparkReplyFormats};
     use crate::placement::families::nemochonk as recipe;

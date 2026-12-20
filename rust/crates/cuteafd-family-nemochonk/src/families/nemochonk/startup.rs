@@ -29,7 +29,7 @@ use crate::shared::{
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_api::openai::{media::MediaPreparer, NativeRequest};
 use cuteafd_core::{
-    memory_policy::MemoryPolicy, prefix::mark_slots_with_host, spark_reply, ExpertGeometry,
+    memory_policy::MemoryPolicy, spark_reply, ExpertGeometry,
     SparkIngress,
 };
 use cuteafd_ffi::NativeLibrary;
@@ -198,20 +198,31 @@ fn geometry(cfg: &NemoChonkConfig, catalog: &OfficialV41Catalog) -> Result<Exper
     Ok(expected)
 }
 
-fn device_marks(cfg: &NemoChonkConfig, resolved: &Resolved, prefix: &PrefixArgs) -> Result<u64> {
-    let slots = resolved.concurrency as u64;
-    let slot_bytes = cache::prefix_geometry(
-        cfg, resolved.ranks(), resolved.kv, false, resolved.decode_rows as u64,
-    )?.mark_bytes;
+fn prefix_budget(
+    cfg: &NemoChonkConfig,
+    resolved: &Resolved,
+    prefix: &PrefixArgs,
+    total: u64,
+) -> Result<cache::PrefixBudget> {
     let rule = prefix.mark_rule(resolved.concurrency);
-    // Device-resident exact GDP and open-page marks only (`host = false`); host prefix offload follows in #990.
-    Ok(mark_slots_with_host(
-        slots,
-        rule.entries as u64,
-        slot_bytes,
-        rule.budget_bytes,
-        false,
-    ))
+    let geometry = cache::prefix_geometry(
+        cfg, resolved.ranks(), resolved.kv, resolved.mtp > 0, resolved.decode_rows as u64,
+    )?;
+    cache::prefix_budget(
+        geometry,
+        total,
+        cache::PrefixRequest {
+            context: resolved.context as u64,
+            slots: resolved.concurrency as u64,
+            entries: rule.entries as u64,
+            mark_budget: rule.budget_bytes,
+            host_bytes: match prefix.host_cache_bytes {
+                crate::shared::prefix::HostBudget::Auto => None,
+                crate::shared::prefix::HostBudget::Bytes(bytes) => Some(bytes),
+            },
+            placement: prefix.host_cache_placement.into_mode(),
+        },
+    )
 }
 
 fn onboard_pin(setting: OnboardSetting, routed_layers: usize, has_sparks: bool) -> p::Pin<u64> {
@@ -264,7 +275,7 @@ fn settings(
     args: &ServeArgs,
     cfg: &NemoChonkConfig,
     resolved: &Resolved,
-    marks: u64,
+    budget: cache::PrefixBudget,
     host_total: u64,
     rtx_expert_workspace: Option<workspace::RtxExpertWorkspace>,
     mtp_expert_workspace: Option<workspace::RtxExpertWorkspace>,
@@ -281,7 +292,7 @@ fn settings(
         pool: args.pool_tokens,
         target: None,
         slots: resolved.concurrency as u64,
-        marks,
+        marks: budget.marks,
         decode_rows: resolved.decode_rows as u64,
         device_sampling: args.token_select == crate::shared::token_io::SelectPlacement::Device,
         prefill: p::PrefillShape {
@@ -300,7 +311,7 @@ fn settings(
         vision_peer_ranks: resolved.vision_peer_ranks.clone(),
         media_cache_bytes,
         graphs: resolved.decode_graphs,
-        host_prefix: None,
+        host_prefix: budget.host_prefix,
         replies: spark_reply::requested(),
         weight_limit: None,
         peer_diagnostics: cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics(),
@@ -468,7 +479,7 @@ pub(super) fn with_runtime<T>(
         );
         bytes
     };
-    let marks = device_marks(cfg, &resolved, &prefix)?;
+    let budget = prefix_budget(cfg, &resolved, &prefix, host.0)?;
     let moe_blocks = cfg.moe_blocks();
     let trunk_sublayers: Vec<usize> = moe_blocks
         .iter()
@@ -613,7 +624,7 @@ pub(super) fn with_runtime<T>(
         args,
         cfg,
         &resolved,
-        marks,
+        budget,
         host.0,
         rtx_expert_ws,
         mtp_expert_ws,
@@ -731,13 +742,13 @@ pub(super) fn with_runtime<T>(
     let placed = recipe::execution(cfg, &inv, &settings, &solved, no_onboard).map_err(refused)?;
 
     resolved.context = usize::try_from(solved.served_context())?;
-    let shape = scheduler::Shape::new(&resolved, 0)?;
+    let shape = scheduler::Shape::new(&resolved, budget.host_prefix.map_or(0, |(quota, _)| quota))?;
     let pages = usize::try_from(solved.pool_tokens / cache::PAGE_ROWS)?;
     let gdp_layout = GdpStateLayout::new(
         cfg,
         ranks,
         resolved.concurrency,
-        usize::try_from(marks)?,
+        usize::try_from(budget.marks)?,
         resolved.decode_rows,
         drafting,
     )?;
@@ -789,7 +800,7 @@ pub(super) fn with_runtime<T>(
         &solved,
         &resolved,
         &working,
-        0,
+        shape.host_prefix_bytes,
         &reserves,
         vision_placement.as_ref(),
     )?;
@@ -1306,9 +1317,49 @@ mod tests {
                 }
                 let expected = (64 << 20) / bytes;
                 assert!(expected > 0 && expected < 34);
-                assert_eq!(device_marks(&cfg, &resolved, &prefix)?, expected);
+                assert_eq!(prefix_budget(&cfg, &resolved, &prefix, 128 << 30)?.marks, expected);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn startup_resolves_host_staging_and_device_only_marks() -> Result<()> {
+        use crate::shared::prefix::{HostBudget, HostCachePlacementArg};
+        let cfg = nano_config();
+        let resolved = resolved_default();
+        let mut prefix = Cli::try_parse_from(["nemochonk"])?.args.prefix;
+        prefix.prefix_cache_entries = 16;
+        prefix.host_cache_bytes = HostBudget::Auto;
+        let total = 16u64 << 30;
+        let auto = prefix_budget(&cfg, &resolved, &prefix, total)?;
+        assert_eq!(auto.marks, cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS);
+        let (quota, chunk) = auto.host_prefix.unwrap();
+        assert!(quota <= total / 4 && quota % chunk == 0);
+
+        prefix.host_cache_bytes = HostBudget::Bytes(chunk);
+        assert!(prefix_budget(&cfg, &resolved, &prefix, total).is_err());
+        prefix.host_cache_bytes = HostBudget::Bytes(4 * chunk);
+        let fixed = prefix_budget(&cfg, &resolved, &prefix, total)?;
+        assert_eq!(fixed.host_prefix, Some((4 * chunk, chunk)));
+        prefix.host_cache_placement = HostCachePlacementArg::Spark;
+        assert!(prefix_budget(&cfg, &resolved, &prefix, total).is_err());
+
+        prefix.host_cache_placement = HostCachePlacementArg::Local;
+        prefix.host_cache_bytes = HostBudget::Bytes(0);
+        prefix.prefix_cache_mark_mib = 2048;
+        let device = prefix_budget(&cfg, &resolved, &prefix, total)?;
+        assert_eq!(device.host_prefix, None);
+        assert_eq!(
+            device.marks as usize,
+            prefix.mark_rule(resolved.concurrency).slots(cache::prefix_geometry(&cfg, resolved.ranks(), resolved.kv, false, 64)?.mark_bytes as usize)
+        );
+        prefix.prefix_cache_mark_mib = 0;
+        assert!(prefix_budget(&cfg, &resolved, &prefix, total).is_err());
+        prefix.host_cache_bytes = HostBudget::Auto;
+        prefix.prefix_cache_entries = 0;
+        let off = prefix_budget(&cfg, &resolved, &prefix, total)?;
+        assert_eq!((off.host_prefix, off.marks), (None, 0));
         Ok(())
     }
 

@@ -312,26 +312,24 @@ fn solve(
     let (total, free) = cuteafd_loader_plan::plan::layout::recipe_host_memory(opts)?;
     let entries = opts.prefix_entries("nemochonk");
     let host_prefix_req = recipe::host_prefix_enabled(opts.host_cache_bytes, entries);
-    let host_tier = opts.host_cache_bytes != Some(0);
-    let marks = opts.prefix_slots.unwrap_or_else(|| {
-        cuteafd_core::prefix::mark_slots_with_host(
+    let prefix = cache::prefix_budget(
+        host_geom,
+        total,
+        cache::PrefixRequest {
+            context,
             slots,
             entries,
-            slot_bytes,
-            opts.mimo_prefix_mark_bytes,
-            host_tier,
-        )
-    });
-    let host_prefix = if entries == 0 || !host_tier {
-        None
-    } else {
-        let chunk = host_geom.chunk_bytes();
-        let quota = host_geom
-            .resolve(opts.host_cache_bytes, context, slots, total, chunk)
-            .context("NemoChonk host prefix quota overflows")?;
-        ensure!(quota > 0, "NemoChonk host prefix quota resolves to zero");
-        Some((quota, chunk.min(quota)))
-    };
+            mark_budget: opts.mimo_prefix_mark_bytes,
+            host_bytes: opts.host_cache_bytes,
+            placement: opts.host_cache_placement,
+        },
+    )?;
+    let host_prefix = prefix.host_prefix;
+    let marks = opts.prefix_slots.unwrap_or(prefix.marks);
+    ensure!(
+        host_prefix.is_none() || marks == prefix.marks,
+        "NemoChonk host retention requires {} device staging marks", prefix.marks
+    );
 
     let mut budgets: Vec<p::Budget> = opts
         .rtx_bytes

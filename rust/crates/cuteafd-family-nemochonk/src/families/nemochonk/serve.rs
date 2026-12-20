@@ -73,6 +73,7 @@ pub(super) fn checked(
     input: &PlanInput,
     cfg: &NemoChonkConfig,
 ) -> Result<(options::Resolved, PrefixArgs)> {
+    args.engine.prefix.reject_spark_placement("NemoChonk")?;
     let checkpoint = input.checkpoint();
     let is_mc = checkpoint.view.as_ref().is_some_and(|v| v.is_mc());
     if let Some(rr) = checkpoint.view.as_ref().and_then(|v| v.reply_ref()) {

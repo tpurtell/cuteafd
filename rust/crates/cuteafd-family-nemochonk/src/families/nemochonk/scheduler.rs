@@ -662,11 +662,10 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
         self.execution.borrow().replayed()
     }
 
-    pub(super) fn cache_with_host(
+    pub(super) fn admitted_cache(
         &self,
         args: &PrefixArgs,
         lanes: usize,
-        host_bytes: u64,
     ) -> Result<(NemoChonkPrefix<'a>, PrefixCache<HostCopyEngine<'a>, ()>)> {
         NemoChonkPrefix::create_cache(
             self.cfg,
@@ -679,7 +678,7 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
             self.owners.mtp.clone(),
             args,
             lanes,
-            host_bytes,
+            self.shape.host_prefix_bytes,
         )
     }
 
@@ -929,7 +928,7 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
         args: &PrefixArgs,
         lanes: usize,
     ) -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>, ()>)> {
-        self.cache_with_host(args, lanes, self.shape.host_prefix_bytes)
+        self.admitted_cache(args, lanes)
     }
 
     fn prepare(
