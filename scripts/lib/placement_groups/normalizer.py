@@ -131,8 +131,8 @@ def split(scope, manifest, revision, tree, dense=None):
         if header.get("mul1_programs", []) != stated_mul1 or present_mul1 != {prefix + name for name in stated_mul1}:
             raise ValueError("MUL1 fused dense programs differ from the shared recipe")
         for row in dense["row_policies"]:
-            for field in ("native_program", "native_input", "output_program", "input_mix_program", "a8_program",
-                          "a8_input_program", "fused_program", "fused_f32_program"):
+            for field in ("native_program", "native_input", "output_program", "a8_program", "fused_program",
+                          "fused_f32_program"):
                 if field in row and prefix + row[field] not in names:
                     raise ValueError(f"missing dense program {row[field]}")
     layout = dict(capacities=manifest["capacities"], runs=[[k, len(list(g))] for k, g in groupby(sequence)])

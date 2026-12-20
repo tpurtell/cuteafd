@@ -1262,8 +1262,7 @@ def test_nemochonk_dense_and_fp8_aot_cmake_placement_and_filtered_worklist(tmp_p
     pinned.REVISION = "0" * 40
     monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", pinned)
     caps = ModuleType("_sparkinfer_capabilities")
-    for probe in ("supports_dense_fitq", "supports_dense_fitq_q4k6", "supports_fused_fitq",
-                  "supports_fitq_a8", "supports_wide_rotation"):
+    for probe in ("supports_dense_fitq", "supports_dense_fitq_q4k6", "supports_fused_fitq", "supports_fitq_a8"):
         setattr(caps, probe, lambda: True)
     for probe in ("supports_v41_core", "supports_v41_mul1_decode"):
         setattr(caps, probe, lambda: False)
@@ -1283,8 +1282,7 @@ def test_nemochonk_dense_and_fp8_aot_cmake_placement_and_filtered_worklist(tmp_p
         setattr(fake_cute, sym, SimpleNamespace(name=sym.lower()))
     fake_lin = ModuleType("b12x.integration.cuteafd.trellis_linear")
     for fn in ("compile_trellis_linear_aot", "compile_trellis_linear_fused_aot",
-               "compile_trellis_linear_static_aot", "compile_trellis_input_a8_aot",
-               "compile_trellis_linear_a8_prequant_aot", "compile_trellis_linear_h128_a8_aot"):
+               "compile_trellis_linear_static_aot", "compile_trellis_linear_h128_a8_aot"):
         setattr(fake_lin, fn, lambda **params: params)
     fake_xf = ModuleType("b12x.integration.cuteafd.trellis_transform")
     fake_xf.compile_trellis_input_aot = lambda **params: params
@@ -1341,9 +1339,10 @@ def test_nemochonk_dense_and_fp8_aot_cmake_placement_and_filtered_worklist(tmp_p
         "trellis_nemochonk_flash_lm_head_fitq_q4k6",
         "trellis_nemochonk_flash_lm_head_fitq_plain8_k8",
         "trellis_nemochonk_nano_lm_head_fitq_q4k6",
-        "trellis_input_k5632_r512_bf16",
-        "trellis_input_k3072_r1024_bf16",
+        "trellis_input_k5632_bf16",
+        "trellis_input_k3072_bf16",
     } <= dense_suffixes
+    assert not any("_r512_" in suffix or "_r1024_" in suffix or "_r4096_" in suffix for suffix in dense_suffixes)
 
     # Filtered --only worklist matches exact m64 and m128 F32 head suffixes under decode_rows=64.
     args_only, (_, work_only) = build_for(

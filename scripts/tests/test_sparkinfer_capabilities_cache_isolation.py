@@ -367,10 +367,9 @@ def test_dense_trellis_non_fitq_families_do_not_import_capabilities(monkeypatch:
         caps.supports_dense_fitq_q4k6 = lambda: (seen.append("q4k6") or True)
         caps.supports_fused_fitq = lambda: (seen.append("fused") or True)
         caps.supports_fitq_a8 = lambda: (seen.append("a8") or True)
-        caps.supports_wide_rotation = lambda: (seen.append("wide") or True)
         monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", caps)
         assert dense.row_policies(("glmf",))
-        assert {"dense", "q4k6", "fused", "a8", "wide"} <= set(seen)
+        assert {"dense", "q4k6", "fused", "a8"} <= set(seen)
     finally:
         for mod in set(sys.modules) - before:
             sys.modules.pop(mod, None)

@@ -3,7 +3,6 @@ import ast
 import importlib.util
 import json
 import os
-import re
 from pathlib import Path
 import shutil
 import struct
@@ -2212,29 +2211,6 @@ def test_combined_exl3_reply_exports_cover_supported_geometries_without_sm_sizin
     assert 'self.reply_fused.as_ref().context("combined reply reached a partial-only worker")?.launch(' in worker
     assert "request.output_dtype(), sources, inputs[1], inputs[2], output, request.rows() as usize" in worker
     assert "reply_codec" not in worker
-
-
-def test_exl3_input_mixes_are_linked_beside_the_expert_wire_programs_in_every_build_kind(monkeypatch):
-    exporter = compare_sm.load_file("test_input_mix_exporter", ROOT / "python/tools/aot/export_b12x_dsv4_aot.py")
-    monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd.trellis_transform",
-                        SimpleNamespace(compile_trellis_input_mix_aot=lambda **params: params))
-    jobs = exporter.exl3_input_mix_programs(4096)
-    assert [(suffix, op, params, thunk()) for suffix, op, params, thunk in jobs] == [
-        (f"exl3_input_mix_h{h}_r{r}", "trellis_input_mix", {"max_rows": 4096},
-         {"features": h, "rotation": r, "max_rows": 4096})
-        for h, r in ((768, 256), (1536, 512), (2048, 2048), (4096, 4096))]
-    # The loader asks for the same names, and no build kind leaves them out.
-    residency = (ROOT / "rust/crates/cuteafd-loader-placement/src/families/deepseek_v41/v41_exl3_residency.rs").read_text()
-    assert 'INPUT_MIX_PREFIX: &str = "expert_reply_exl3_input_mix_h"' in residency
-    # Every width the planner lets a family use is exported, and no other.
-    geometry = (ROOT / "rust/crates/cuteafd-core/src/expert_geometry.rs").read_text()
-    table = re.search(r"const WIDE_ROUTED_INPUTS: .*?= &\[(.*?)\n    \];", geometry, re.S)[1]
-    planned = {(int(re.search(rf"const {family}: Self = Self {{ hidden: (\d+)", geometry)[1]), int(width))
-               for family, widths in re.findall(r"\(Self::(\w+), &\[([\d, ]+)\]\)", table) for width in widths.split(",")}
-    assert planned == set(exporter.EXL3_INPUT_MIXES)
-    source = (ROOT / "python/tools/aot/export_b12x_dsv4_aot.py").read_text()
-    family = source[source.index('        if name == "expert_reply":'):]
-    assert family.index("exl3_input_mix_programs(") < family.index('"CUTEAFD_BUILD_KIND"')
 
 
 def test_combined_exl3_reply_export_operand_and_scalar_abi(monkeypatch):

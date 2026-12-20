@@ -1031,19 +1031,14 @@ def _trellis_core_live_unsupported(params: dict, fused_stems: frozenset[str], st
     return None
 
 
-def live_twin(entry: WorkItem, fused_stems: frozenset[str] = frozenset(),
-              wide_inputs: frozenset[tuple[int, int]] = frozenset()) -> WorkItem | None:
+def live_twin(entry: WorkItem, fused_stems: frozenset[str] = frozenset()) -> WorkItem | None:
     """The ``*_live`` twin of one exact-row worklist entry, or ``None`` when it has none.
 
     ``fused_stems`` holds the worklist's ``trellis_linear_fused`` suffixes, so a K8
     trellis core whose shape decodes through a fused K8 program gets no twin.
-    ``wide_inputs``: the (features, rotation) of the wide FITQ inputs the family runs in live graphs.
     """
     family, suffix, op, params, _factory = entry
     if params.get("live_rows") or suffix.endswith("_live"):
-        return None
-    if params.get("rotation", 128) != 128 and (  # every other wide FITQ program runs in exact-row graphs only
-            op != "trellis_input" or (params["features"], params["rotation"]) not in wide_inputs):
         return None
     live_params = {**params, "live_rows": True}
     if op == "attention_projection" and family == "native_attention":
@@ -1074,8 +1069,7 @@ def live_twin(entry: WorkItem, fused_stems: frozenset[str] = frozenset(),
     return None
 
 
-def live_twins(work: Iterable[WorkItem], select: Callable[[WorkItem], bool],
-               wide_inputs: frozenset[tuple[int, int]] = frozenset()) -> list[WorkItem]:
+def live_twins(work: Iterable[WorkItem], select: Callable[[WorkItem], bool]) -> list[WorkItem]:
     """Live twins of the selected exact-row shared entries, in worklist order, deduplicated.
 
     Trellis twins follow what the runtime binds (``DenseTrellis`` / ``GroupedTrellis``): a core
@@ -1087,7 +1081,7 @@ def live_twins(work: Iterable[WorkItem], select: Callable[[WorkItem], bool],
     work = list(work)
     fused_stems = frozenset(suffix for _family, suffix, op, *_ in work if op == "trellis_linear_fused")
     existing = {(family, suffix) for family, suffix, *_ in work}
-    selected = [(entry, live_twin(entry, fused_stems, wide_inputs)) for entry in work
+    selected = [(entry, live_twin(entry, fused_stems)) for entry in work
                 if entry[2] in SHARED_LIVE_OPS and select(entry)]
     core_inputs = {(entry[0], entry[3]["input_features"], entry[3].get("groups", 1))
                    for entry, twin in selected
@@ -1110,9 +1104,8 @@ def live_twins(work: Iterable[WorkItem], select: Callable[[WorkItem], bool],
     return out
 
 
-def append_live_twins(work: list, select: Callable[[WorkItem], bool],
-                      wide_inputs: frozenset[tuple[int, int]] = frozenset()) -> list[str]:
+def append_live_twins(work: list, select: Callable[[WorkItem], bool]) -> list[str]:
     """Append the selected shared live twins after every existing program; return their names."""
-    twins = live_twins(work, select, wide_inputs)
+    twins = live_twins(work, select)
     work += twins
     return [f"{family}_{suffix}" for family, suffix, *_ in twins]

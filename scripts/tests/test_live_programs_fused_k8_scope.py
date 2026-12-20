@@ -75,6 +75,7 @@ def _load_sparkinfer_trellis_validators(monkeypatch):
     fused_mod.FUSED_DECODE_MAX_ROWS = fused_k8_scope["FUSED_DECODE_MAX_ROWS"]
     fused_mod.fused_scratch_bytes = fused_k8_scope["fused_scratch_bytes"]
     monkeypatch.setitem(sys.modules, fused_mod.__name__, fused_mod)
+    # SparkInfer pins before the wide input was deleted check every fused geometry's rotation through it.
     if wide_input_py.is_file():
         wide_scope = _exec_ast_symbols(wide_input_py, names={"BLOCK", "MAX_ROTATION", "check_rotation"})
         wide_mod = types.ModuleType("b12x.gemm.trellis_linear._wide_input")
@@ -134,7 +135,7 @@ def _cached_release_v7_dense_families() -> tuple[str, ...]:
 
 
 @contextmanager
-def _isolated_aot_env(monkeypatch, *, dense_fitq: bool, fused_fitq: bool, fitq_a8: bool, wide: bool | None = None):
+def _isolated_aot_env(monkeypatch, *, dense_fitq: bool, fused_fitq: bool, fitq_a8: bool):
     """Import dense-trellis exporter and ``live_programs`` with stub SparkInfer compilers,
     restoring newly imported AOT/live modules on exit so tests remain order-independent."""
     before_modules = set(sys.modules)
@@ -142,7 +143,7 @@ def _isolated_aot_env(monkeypatch, *, dense_fitq: bool, fused_fitq: bool, fitq_a
     pinned = types.ModuleType("_pinned_sparkinfer")
     pinned.REVISION = "test"
     caps = capability_stub(supports_dense_fitq=dense_fitq, supports_dense_fitq_q4k6=dense_fitq,
-                           supports_fused_fitq=fused_fitq, supports_fitq_a8=fitq_a8, supports_wide_rotation=dense_fitq if wide is None else wide)
+                           supports_fused_fitq=fused_fitq, supports_fitq_a8=fitq_a8)
     monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", pinned)
     monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", caps)
 
@@ -361,42 +362,6 @@ def test_full_release_scope_live_programs_validate_every_fused_k8_geometry(
             assert not any(p["codebook"].startswith("fitq") for p in fused_live.values())
 
 
-@pytest.mark.parametrize("families", [
-    ("step5", "hy4", "ernie55f", "qwen4moe"),
-    ("step5", "glmf"), ("glmf", "step5"), ("kimik3", "glmf"), ("muse", "glmf"), ("glm", "glmf"),
-    ("kimik3", "glm", "glmf", "step5", "muse", "ml4", "inkling2", "hy4f", "hy4", "ernie55f", "ergo", "qwen4moe"),
-])
-def test_only_glm_flash_wide_inputs_get_live_twins_in_a_build_of_several_families(monkeypatch, families):
-    """The families share one worklist, and a family's live twins are picked from it by width and op alone. The wide
-    inputs of Qwen4 MoE (exact-row graphs only) and GLM Flash must add nothing to the twins of the families built
-    beside them: the only wide live programs are GLM Flash's own fused K8 ones and its inputs (#882)."""
-    def worklist(wide):
-        with _isolated_aot_env(monkeypatch, dense_fitq=True, fused_fitq=True, fitq_a8=True, wide=wide) as (aot, live):
-            work = [("dense_trellis_k6", *item) for item in aot.programs(families=families, input_dtype="bf16")]
-            live.append_live_programs(work, _cmake_live_row_families(), _full_live_context(live, families))
-            # GLM Flash's own widths: a geometry it shares with Qwen4 MoE is also built in that family's width.
-            key = lambda p: (p["input_features"], p["output_features"], p["sharded_side"], p["codebook"], p.get("rotation"))
-            own = {key(p) for p in aot.row_policies(("glmf",)) if "rotation" in p}
-            fused = {name for p in aot.row_policies(families) if key(p) in own and "fused_program" in p
-                     for name in (p["fused_program"], *([p[k] for k in ("native_input", "input_mix_program") if k in p]
-                                                        if p["fused_program"].endswith("_prerotated") else []))}
-            return {f"{family}_{suffix}": params for family, suffix, _op, params, _ in work}, fused
-
-    (plain, _), (wide, glmf_fused) = worklist(False), worklist(True)
-    added = set(wide) - set(plain)
-    inputs = {(wide[name]["features"], wide[name]["rotation"]) for name in added if "trellis_input" in name}
-    assert inputs == {*([(2048, 2048)] if "qwen4moe" in families else []),
-                      *([(4096, 4096), (1536, 512)] if "glmf" in families else [])}
-    assert any(name.endswith("_live") for name in plain), "the scope builds live twins"
-    live = {name for name in added if name.endswith("_live") or wide[name].get("live_rows")}
-    glmf_inputs = {"trellis_input_k4096_r4096_bf16", "trellis_input_k1536_r512_bf16"}
-    assert live == ({f"dense_trellis_k6_{name}_live" for name in glmf_fused | glmf_inputs} if "glmf" in families else set())
-    assert live or "glmf" not in families
-    # The cores that read rows another program rotated state no rotation.
-    assert all(name.endswith("_a8_prequant") or wide[name].get("prerotated") or wide[name]["rotation"] in {rotation for _, rotation in inputs} for name in added)
-    assert {name: wide[name] for name in plain} == plain
-
-
 @pytest.mark.parametrize(
     "dense_fitq,fused_fitq",
     [(True, True), (True, False), (False, False)],
@@ -487,15 +452,9 @@ def test_every_fused_k8_live_emitter_matches_row_policies_and_fused_geometry(
                 for p in policies
                 if p.get("bits") == 8
                 and "fused_program" in p
-                # Only GLM Flash runs live graphs over wide inputs, in its own widths; Qwen4 MoE's graphs are exact-row.
-                and ("rotation" not in p or label == "glmf" and p["rotation"] in (4096, 512))
                 and (p["input_features"], p["output_features"], p["sharded_side"], 8) in fam_keys
             }
             actual = {}
-            # GLM Flash's fused cores over rotated rows come with the live inputs that store them.
-            inputs = {suffix for suffix, op, params, _ in items if op == "trellis_input" and params["rotation"] == 4096}
-            assert bool(inputs) == (label == "glmf" and any(params.get("prerotated") for _, _, params, _ in items))
-            items = [item for item in items if item[0] not in inputs]
             for suffix, op, params, build in items:
                 assert op == "trellis_linear_fused", (label, suffix, op)
                 _validate_trellis_entry(op, params, geometry_fn, fused_geometry_fn, f"{label}:{suffix}")

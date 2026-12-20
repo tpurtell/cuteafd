@@ -352,11 +352,10 @@ def glmf_stage_live_programs(g, decode_rows: int, kv_caches=("fp8",)):
     return out
 
 
-def glmf_core_geometries() -> dict[tuple[int, int, int], int]:
-    """(K, N, side) -> FITQ input rotation of the body matrices; the LM head runs outside the graphs."""
-    from export_b12x_dense_trellis_k6_aot import GLMF_SHAPES, WIDE_INPUTS
-    return {(k, n, side): WIDE_INPUTS["glmf"].get(name, 128) for name, k, n, side in GLMF_SHAPES
-            if name != "glmf_lm_head"}
+def glmf_core_geometries() -> frozenset[tuple[int, int, int]]:
+    """(K, N, side) of the body matrices; the LM head runs outside the graphs."""
+    from export_b12x_dense_trellis_k6_aot import GLMF_SHAPES
+    return frozenset((k, n, side) for name, k, n, side in GLMF_SHAPES if name != "glmf_lm_head")
 
 
 def is_core_projection(entry, geometries) -> bool:
@@ -436,5 +435,4 @@ def append_live_work(work: list, ctx: LiveExportContext) -> None:
     geometries = glmf_core_geometries()
     _shared.append_live_twins(
         work,
-        lambda entry: is_core_projection(entry, geometries) and (wants_dense or entry[0] == "draft_bf16"),
-        wide_inputs=frozenset((k, rotation) for (k, _, _), rotation in geometries.items() if rotation != 128))
+        lambda entry: is_core_projection(entry, geometries) and (wants_dense or entry[0] == "draft_bf16"))

@@ -1690,13 +1690,11 @@ def test_glmf_live_rows_export_lists_stay_additive_and_set_live_rows(exporter):
     ("step5", "ernie55f", "glmf", "kimik3", "glm", "muse", "ml4", "inkling2", "hy4f", "hy4"),
     ("step5", "ernie55f", "glmf", "qwen4moe"),
 ])
-@pytest.mark.parametrize("wide", [False, True])
-def test_glmf_fused_k8_live_stems_match_multi_family_row_policies(exporter, monkeypatch, families, wide):
-    """Multi-family deduplication must emit {fused_program}_live matching row_policies(families). With wide FITQ
-    inputs in the pin, that includes GLM Flash's own widths, with the input programs whose rows the fused ones read, and
-    leaves out Qwen4 MoE's."""
-    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", capability_stub(supports_dense_fitq=wide,
-        supports_dense_fitq_q4k6=wide, supports_fused_fitq=wide, supports_wide_rotation=wide))
+@pytest.mark.parametrize("fitq", [False, True])
+def test_glmf_fused_k8_live_stems_match_multi_family_row_policies(exporter, monkeypatch, families, fitq):
+    """Multi-family deduplication must emit {fused_program}_live matching row_policies(families)."""
+    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", capability_stub(supports_dense_fitq=fitq,
+        supports_dense_fitq_q4k6=fitq, supports_fused_fitq=fitq))
     package = sys.modules["b12x.integration.cuteafd"]
     for mod_name in ("trellis_linear", "trellis_transform"):
         trellis_mod = _Compilers(f"b12x.integration.cuteafd.{mod_name}")
@@ -1711,26 +1709,21 @@ def test_glmf_fused_k8_live_stems_match_multi_family_row_policies(exporter, monk
         if policy.get("bits") != 8:
             continue
         key = (policy["input_features"], policy["output_features"], policy["sharded_side"], 8)
-        if key not in glmf_keys or policy.get("rotation") not in (None, {4096: 4096, 1536: 512}.get(key[0])):
+        if key not in glmf_keys:
             continue
         expected[f"{policy['fused_program']}_live"] = (
             policy["input_features"], policy["output_features"], policy["sharded_side"], policy["codebook"]
         )
     live = dense_aot.glmf_fused_k8_live_programs(families=families)
     actual = {}
-    inputs = {stem: params for stem, op, params, _ in live if op == "trellis_input"}
-    assert set(inputs) == ({"trellis_input_k4096_r4096_bf16_live", "trellis_input_k4096_r4096_mix_bf16_live"} if wide else set())
     for stem, op, params, thunk in live:
-        if stem in inputs:
-            assert params["live_rows"] is True and params["rotation"] == 4096 and thunk()[3] == params
-            continue
         assert op == "trellis_linear_fused"
         assert params["live_rows"] is True
         assert thunk()[3]["live_rows"] is True
         actual[stem] = (params["input_features"], params["output_features"], params["sharded_side"], params["codebook"])
     assert actual == expected
-    assert any(params.get("rotation") and stem not in inputs for stem, _, params, _ in live) == wide
-    assert any(params.get("prerotated") for _, _, params, _ in live) == wide
+    assert not any(params.get("rotation") or params.get("prerotated") for _, _, params, _ in live)
+    assert any(params["codebook"].startswith("fitq") for _, _, params, _ in live) == fitq
     # When step5 and ernie55f precede glmf, shared geometries take their canonical stems; the
     # owner exports every selected family's codebooks (ERNIE's MUL1-only hca_o also carries the
     # MCG that GLM Flash's kda_o needs; review #2008).
@@ -1819,8 +1812,7 @@ def test_every_program_of_the_k6_and_bf16_cores_has_its_live_twin(exporter, monk
         monkeypatch.setattr(sys.modules["b12x.integration.cuteafd"], mod_name, mod, raising=False)
         monkeypatch.setitem(sys.modules, mod.__name__, mod)
     monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", capability_stub(
-        supports_dense_fitq=True, supports_dense_fitq_q4k6=True, supports_fused_fitq=True, supports_fitq_a8=True,
-        supports_wide_rotation=True))
+        supports_dense_fitq=True, supports_dense_fitq_q4k6=True, supports_fused_fitq=True, supports_fitq_a8=True))
     import export_b12x_dense_trellis_k6_aot as dense_aot
     monkeypatch.setattr(glmf_live, "_bootstrap_pinned_sparkinfer", lambda: None)
     monkeypatch.setattr(shared, "_bootstrap_pinned_sparkinfer", lambda: None)
@@ -1836,12 +1828,12 @@ def test_every_program_of_the_k6_and_bf16_cores_has_its_live_twin(exporter, monk
     assert work[:len(exact)] == exact, "exact programs keep their indices"
     added = {f"{family}_{suffix}": params for family, suffix, _, params, _ in work[len(exact):]}
     assert len(added) == len(work) - len(exact) and all(p["live_rows"] is True for p in added.values())
-    key = lambda p: (p["input_features"], p["output_features"], p["sharded_side"], p.get("bits", 6), p["codebook"], p.get("rotation", 128))
-    own = {key(p) for p in dense_aot.row_policies(("glmf",)) if p["shape"].split("_r")[0] != "glmf_lm_head"}
+    key = lambda p: (p["input_features"], p["output_features"], p["sharded_side"], p.get("bits", 6), p["codebook"])
+    own = {key(p) for p in dense_aot.row_policies(("glmf",)) if p["shape"] != "glmf_lm_head"}
     checked = 0
     for policy in dense_aot.row_policies(families):
         stages = {f"dense_trellis_k6_{policy[name]}_live"
-                  for name in ("native_input", "native_program", "output_program", "input_mix_program")
+                  for name in ("native_input", "native_program", "output_program")
                   if name in policy}
         if key(policy) not in own:
             continue
@@ -1851,7 +1843,7 @@ def test_every_program_of_the_k6_and_bf16_cores_has_its_live_twin(exporter, monk
         assert stages <= set(added), (policy["shape"], policy["codebook"], stages - set(added))
         assert added[f"dense_trellis_k6_{policy['native_program']}_live"]["max_rows"] == 64
         checked += 1
-    assert checked == len([p for p in own if p[3] == 6]) > 60
+    assert checked == len([p for p in own if p[3] == 6]) == 54  # 18 K6 body geometries x MCG, MUL1, FITQ q4k6
     bf16 = {(k, n) for name, k, n, _ in dense_aot.GLMF_SHAPES if name != "glmf_lm_head"}
     assert {name for name in added if name.startswith("draft_bf16_")} == {f"draft_bf16_k{k}_n{n}_live" for k, n in bf16}
     assert not [name for name in added if "154880" in name or "lm_head" in name and "fused" not in name]

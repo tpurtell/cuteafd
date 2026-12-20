@@ -115,15 +115,6 @@ def supports_dense_fitq_q4k6(source: Path | None = None) -> bool:
                                   for line in fitq.read_text(encoding="utf-8").splitlines())
 
 
-def supports_wide_rotation(source: Path | None = None) -> bool:
-    """True when the verified SparkInfer tree compiles input rotations wider than 128, and the programs that share
-    them: the rotation that also stores the routed experts' mix, and fused K8 cores over rotated rows."""
-    b12x = _default_source(source) / "b12x"
-    wide, abi = b12x / "gemm" / "trellis_linear" / "_wide_input.py", b12x / "integration" / "cuteafd" / "trellis_linear.py"
-    return (wide.is_file() and '"mix")' in wide.read_text(encoding="utf-8")
-            and abi.is_file() and "prerotated: bool" in abi.read_text(encoding="utf-8"))
-
-
 def supports_fused_fitq(source: Path | None = None) -> bool:
     """True when the verified SparkInfer tree compiles fitq_plain8 fused K8 programs (and their live twins)."""
     resolved = _default_source(source)

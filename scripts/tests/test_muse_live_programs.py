@@ -189,8 +189,7 @@ def test_fused_k8_live_twins_match_the_muse_fused_row_policies(muse, monkeypatch
     for name in ("trellis_linear", "trellis_transform"):
         monkeypatch.setitem(sys.modules, f"b12x.integration.cuteafd.{name}", _Compilers(f"b12x.integration.cuteafd.{name}"))
     pinned = types.SimpleNamespace(REVISION="test")
-    caps = capability_stub(supports_dense_fitq=fitq, supports_dense_fitq_q4k6=fitq, supports_fused_fitq=fitq,
-                           supports_wide_rotation=fitq)
+    caps = capability_stub(supports_dense_fitq=fitq, supports_dense_fitq_q4k6=fitq, supports_fused_fitq=fitq)
     monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", pinned)
     monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", caps)
     monkeypatch.delitem(sys.modules, "export_b12x_dense_trellis_k6_aot", raising=False)
@@ -198,8 +197,7 @@ def test_fused_k8_live_twins_match_the_muse_fused_row_policies(muse, monkeypatch
     expected = {}
     for policy in dense_aot.row_policies(families):
         geometry = (policy["input_features"], policy["output_features"], policy["sharded_side"])
-        # No graph of this family runs the wide inputs of Qwen4 MoE or GLM Flash, which share its geometries.
-        if policy.get("bits") == 8 and policy.get("fused_program") and "rotation" not in policy and geometry in live.TRELLIS_GEOMETRIES:
+        if policy.get("bits") == 8 and policy.get("fused_program") and geometry in live.TRELLIS_GEOMETRIES:
             expected[f"{policy['fused_program']}_live"] = (*geometry, policy["codebook"])
     twins = live.muse_fused_k8_live_programs(families)
     actual = {stem: (p["input_features"], p["output_features"], p["sharded_side"], p["codebook"])

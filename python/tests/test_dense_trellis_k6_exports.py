@@ -203,7 +203,6 @@ def test_native_only_policy_has_no_dequant_scratch(monkeypatch):
     assert len(policies) == 56
     for policy in policies:
         assert not any("chunk" in key or "dequant" in key or "scratch" in key for key in policy)
-        assert "wide_input" not in policy
         if "grouped" in policy:
             assert policy["grouped"]["max_rows"] == 4096
     head = next(p for p in policies if p["shape"] == "lm_head")
@@ -477,9 +476,9 @@ def _glmf_build(monkeypatch):
     return tuple(f for f in load_exporter(monkeypatch)["FAMILY_SHAPES"] if f not in ("ergo", "qwen4moe", "nemochonk"))
 
 
-def _fitq_exporter(monkeypatch, supported, fused=False, a8=False, q4k6=True, wide=False):
+def _fitq_exporter(monkeypatch, supported, fused=False, a8=False, q4k6=True):
     caps = capability_stub(supports_dense_fitq=supported, supports_dense_fitq_q4k6=q4k6, supports_fused_fitq=fused,
-                           supports_fitq_a8=a8, supports_wide_rotation=wide)
+                           supports_fitq_a8=a8)
     monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", ModuleType("_pinned_sparkinfer"))
     monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", caps)
     monkeypatch.setattr(sys, "path", list(sys.path))
@@ -488,9 +487,7 @@ def _fitq_exporter(monkeypatch, supported, fused=False, a8=False, q4k6=True, wid
     fake = ModuleType("b12x.integration.cuteafd.trellis_linear")
     fake.compile_trellis_linear_aot = lambda **params: params
     fake.compile_trellis_linear_fused_aot = lambda **params: params
-    for name in ("h128_a8", "a8_prequant"):
-        setattr(fake, f"compile_trellis_linear_{name}_aot", lambda **params: params)
-    fake.compile_trellis_input_a8_aot = lambda **params: params
+    fake.compile_trellis_linear_h128_a8_aot = lambda **params: params
     monkeypatch.setitem(sys.modules, fake.__name__, fake)
     transforms = ModuleType("b12x.integration.cuteafd.trellis_transform")
     transforms.compile_trellis_input_aot = lambda **params: params
@@ -552,8 +549,8 @@ def test_q4k6_is_the_only_six_bit_fitq_code(monkeypatch, families):
 
 
 @pytest.mark.parametrize("width", [2, 4])
-def test_fitq_srow_specializes_weight_readers_including_live_and_wide(monkeypatch, width):
-    module = _fitq_exporter(monkeypatch, True, fused=True, a8=True, q4k6=True, wide=True)
+def test_fitq_srow_specializes_weight_readers_including_live(monkeypatch, width):
+    module = _fitq_exporter(monkeypatch, True, fused=True, a8=True, q4k6=True)
     families = ("glmf", "qwen4moe")
     programs = module["programs"](families=families, input_dtype="bf16")
     programs += module["glmf_fused_k8_live_programs"](families=families)
@@ -571,7 +568,7 @@ def test_fitq_srow_specializes_weight_readers_including_live_and_wide(monkeypatc
         assert compile_program() == params
         specialized.add((op, stem.endswith("_live")))
     assert {("trellis_linear", False), ("trellis_linear_fused", True),
-            ("trellis_linear_fitq_h128_a8", False), ("trellis_linear_fitq_a8_prequant", False)} <= specialized
+            ("trellis_linear_fitq_h128_a8", False)} <= specialized
 
 
 def test_glmf_fitq_a8_prefill_programs_follow_the_pinned_tree(monkeypatch):
@@ -668,13 +665,12 @@ def test_qwen4moe_fitq_cores_cover_every_geometry_in_any_build(monkeypatch, fuse
     ("supports_dense_fitq_q4k6", ("qwen4moe",), {}),
     ("supports_fused_fitq", ("qwen4moe",), {}),
     ("supports_fitq_a8", ("qwen4moe",), {}),
-    ("supports_wide_rotation", ("qwen4moe",), {}),
     ("supports_v41_mul1_decode", ("v41",), {"arch": 120}),
 ])
 def test_a_missing_capability_probe_is_an_error_and_drops_no_program(monkeypatch, probe, families, kwargs):
     """A probe that was renamed or moved must not read as "the pinned tree lacks this": the export would succeed
     without the programs behind it."""
-    module = _fitq_exporter(monkeypatch, True, fused=True, a8=True, q4k6=True, wide=True)
+    module = _fitq_exporter(monkeypatch, True, fused=True, a8=True, q4k6=True)
     module["programs"](families=families, input_dtype="bf16", **kwargs)
     monkeypatch.delattr(sys.modules["_sparkinfer_capabilities"], probe)
     with pytest.raises(AttributeError, match=f"_sparkinfer_capabilities .* has no capability probe {probe};"):
@@ -688,102 +684,20 @@ def test_the_exporter_asks_only_for_probes_that_exist():
              if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_probed"}
     probes = ast.parse((ROOT / "python/tools/lib/_sparkinfer_capabilities.py").read_text(encoding="utf-8"))
     assert asked == {"supports_dense_fitq", "supports_dense_fitq_q4k6", "supports_fused_fitq", "supports_fitq_a8",
-                     "supports_wide_rotation", "supports_v41_core", "supports_v41_mul1_decode"}
+                     "supports_v41_core", "supports_v41_mul1_decode"}
     assert asked <= {node.name for node in probes.body if isinstance(node, ast.FunctionDef)}
 
 
-def _wide_rows(family, module):
-    """(K, N, side, bits) -> input rotation of the geometries `family` runs wide."""
-    if family == "qwen4moe":
-        return {(*geometry, bits): 2048 for geometry in QWEN4MOE_GEOMETRIES if geometry[0] == 2048 for bits in (6, 8)}
-    # GLM Flash: every input the second card does not split; the 1536-wide q_b_proj in 512.
-    return {(*item[1:4], bits): {4096: 4096, 1536: 512}[item[1]] for item in module["GLMF_SHAPES"]
-            if item[1] in (4096, 1536) and item[3] == 1 for bits in (6, 8)}
-
-
-def test_wide_input_programs_stand_beside_the_128_ones(monkeypatch):
-    """A pinned tree with wide input rotations adds one policy per wide FITQ core geometry of Qwen4 MoE (2048) and GLM
-    Flash (4096, 512), also where another family's name owns the geometry, with its input, fused K8 (and live twin) and A8
-    programs. Matrices that read the same rows take A8 rows of one shared input program, and the shared experts' input
-    has a twin that also stores the routed experts' mix. Every other export and policy is unchanged."""
-    keys = ("native_input", "input_mix_program", "fused_program", "a8_input_program", "a8_program")
-    plain = _fitq_exporter(monkeypatch, True, fused=True, a8=True)
-    glmf_build = _glmf_build(monkeypatch)
-    builds = (("qwen4moe",), ("glmf",), glmf_build, glmf_build + ("qwen4moe",), ("qwen4moe", "glmf"))
-    parts = lambda module, families: (module["programs"](families=families, input_dtype="bf16"), module["row_policies"](families),
-                                      module["glmf_fused_k8_live_programs"](families=families))
-    expected = {families: parts(plain, families) for families in builds}
-    module = _fitq_exporter(monkeypatch, True, fused=True, a8=True, wide=True)
-    for families, (programs, policies, live) in expected.items():
-        wide_programs, wide_policies, wide_live = parts(module, families)
-        # The widths stand beside the codebooks, not among them: the codebook map is the one of a tree without them.
-        assert module["shared_codebooks"](families) == plain["shared_codebooks"](families)
-        assert plain["wide_inputs"](families) == {} and module["wide_inputs"](families)
-        is_wide = lambda p: "rotation" in p[2] or "prerotated" in p[2] or p[1] == "trellis_linear_fitq_a8_prequant"
-        assert [p[:3] for p in wide_programs if not is_wide(p)] == [p[:3] for p in programs]
-        assert [p for p in wide_policies if "rotation" not in p] == policies
-        assert [p[:3] for p in wide_live if not is_wide(p)] == [p[:3] for p in live]
-        wide = [p for p in wide_policies if "rotation" in p]
-        added = {p[0]: p[2] for p in wide_programs if is_wide(p)}
-        names = {p[0] for p in wide_programs}
-        assert len(names) == len(wide_programs) and all(p["codebook"].startswith("fitq") for p in wide)
-        rows = [_wide_rows(family, module) for family in families if family in ("qwen4moe", "glmf")]
-        # No geometry is asked for in two widths: an owner exports one wide twin.
-        assert len({key for row in rows for key in row}) == sum(map(len, rows))
-        assert {(p["input_features"], p["output_features"], p["sharded_side"], p.get("bits", 6)): p["rotation"]
-                for p in wide} == {key: width for row in rows for key, width in row.items()}
-        assert len(wide) == sum(map(len, rows))
-        for p in wide:
-            k, rotation = p["input_features"], p["rotation"]
-            assert p["native_input"] == f"trellis_input_k{k}_r{rotation}_bf16"
-            assert ("fused_program" in p) == (p.get("bits", 6) == 8)
-            head, alone = p["output_features"] in (248320, 154880), k == 1536
-            assert ("a8_program" in p) == (not head) and ("a8_input_program" in p) == (not head and not alone)
-            # The routed experts read the rows of the shared gate and up: N 512 (Qwen4 MoE), 2048 and 1024 on two GPUs.
-            assert ("input_mix_program" in p) == ((k, p["output_features"]) in ((2048, 512), (4096, 2048), (4096, 1024)))
-            for key in keys:
-                if key in p and not (key == "a8_program" and "a8_input_program" in p) and (key != "fused_program" or head or alone):
-                    assert added[p[key]]["rotation"] == rotation
-            if "fused_program" in p and not head and not alone:
-                assert p["fused_program"].endswith("_k8_fused_prerotated")
-                assert added[p["fused_program"]]["prerotated"] is True and "rotation" not in added[p["fused_program"]]
-            if "input_mix_program" in p:
-                assert added[p["input_mix_program"]] == {**added[p["native_input"]], "mix": True}
-            if "a8_input_program" in p:
-                a8 = {"codebook": p["codebook"], "max_rows": 4096}
-                assert added[p["a8_input_program"]] == {"features": k, "rotation": rotation, **a8}
-                assert added[p["a8_program"]] == {"input_features": k, "output_features": p["output_features"], **a8,
-                    "bits": p.get("bits", 6), "sharded_side": p["sharded_side"], "input_dtype": "bf16"}
-            # The core and the egress are the 128 policy's own programs.
-            (narrow,) = [q for q in policies if all(q.get(key) == p.get(key) for key in (
-                "input_features", "output_features", "sharded_side", "codebook", "bits"))]
-            assert (narrow["native_program"], narrow["output_program"]) == (p["native_program"], p["output_program"])
-            assert all(narrow.get(key) != p[key] for key in keys if key in p)
-            assert {p["native_program"], p["output_program"]} <= names
-        assert set(added) == {p[key] for p in wide for key in keys if key in p}
-        # Of the wide fused programs, only those of GLM Flash's own widths have live twins, with the inputs they read.
-        twins = {p[0]: p[2] for p in wide_live if is_wide(p)}
-        own = _wide_rows("glmf", module) if "glmf" in families else {}
-        names = {p[key] for p in wide if "fused_program" in p
-                 and (p["input_features"], p["output_features"], p["sharded_side"], p["bits"]) in own
-                 for key in ("fused_program", *(("native_input", "input_mix_program") if "prerotated" in p["fused_program"] else ())) if key in p}
-        assert twins == {f"{name}_live": {**added[name], "live_rows": True} for name in names}
-
-
-@pytest.mark.parametrize("wide", [False, True])
-def test_the_shape_hook_takes_codebooks_and_wide_inputs_from_one_build(monkeypatch, wide):
-    """A caller of the explicit-shape hook names its build and gets every program of it. It cannot pass the codebooks
-    and leave the wide inputs out, which would drop their programs without a word (review #3272)."""
-    module = _fitq_exporter(monkeypatch, True, fused=True, a8=True, wide=wide)
+def test_the_shape_hook_takes_codebooks_from_one_build(monkeypatch):
+    """A caller of the explicit-shape hook names its build and gets every program of it (review #3272)."""
+    module = _fitq_exporter(monkeypatch, True, fused=True, a8=True)
     shapes, shared = module["shapes_for"](("glmf",)), module["shared_codebooks"](("glmf",))
     programs = module["programs_for_shapes"](shapes, input_dtype="bf16", families=("glmf",))
     assert [p[:3] for p in programs] == [p[:3] for p in module["programs"](families=("glmf",), input_dtype="bf16")]
-    assert any("rotation" in p[2] for p in programs) == wide
+    assert not any("rotation" in p[2] or "prerotated" in p[2] for p in programs)
     with pytest.raises(TypeError, match="shared"):
         module["programs_for_shapes"](shapes, input_dtype="bf16", shared=shared)
-    with pytest.raises(TypeError, match="wides"):
-        module["fitq_a8_programs"](shapes, shared)
-    assert bool(module["fitq_a8_programs"](shapes, shared, {}))  # An empty map: a build without wide inputs.
+    assert module["fitq_a8_programs"](shapes, shared)
 
 
 @pytest.mark.parametrize("fitq", [False, True])
@@ -1179,7 +1093,7 @@ def test_full_cmake_release_union_matches_policy_and_egress_classification(monke
             for key in ("native_input", "native_program", "output_program"):
                 names.add(policy[key])
             if allow_extra:
-                for key in ("fused_program", "fused_f32_program", "a8_program", "input_mix_program", "a8_input_program"):
+                for key in ("fused_program", "fused_f32_program", "a8_program"):
                     if key in policy:
                         names.add(policy[key])
                 if "grouped" in policy:
@@ -1297,7 +1211,6 @@ def test_stage2_mul1_lm_heads_sm120_exact_inventory_and_zero_collateral_churn(mo
         supports_dense_fitq=True,
         supports_dense_fitq_q4k6=True,
         supports_fused_fitq=True,
-        supports_wide_rotation=True,
         supports_fitq_a8=True,
         supports_v41_core=True,
     )
@@ -1306,7 +1219,6 @@ def test_stage2_mul1_lm_heads_sm120_exact_inventory_and_zero_collateral_churn(mo
         supports_dense_fitq=True,
         supports_dense_fitq_q4k6=True,
         supports_fused_fitq=True,
-        supports_wide_rotation=True,
         supports_fitq_a8=True,
         supports_v41_core=True,
     )
@@ -1318,8 +1230,6 @@ def test_stage2_mul1_lm_heads_sm120_exact_inventory_and_zero_collateral_churn(mo
         "compile_trellis_linear_aot",
         "compile_trellis_linear_fused_aot",
         "compile_trellis_linear_static_aot",
-        "compile_trellis_input_a8_aot",
-        "compile_trellis_linear_a8_prequant_aot",
         "compile_trellis_linear_h128_a8_aot",
     ):
         setattr(fake_lin, fn, lambda **params: params)
@@ -1448,50 +1358,32 @@ def test_stage2_mul1_lm_heads_sm120_exact_inventory_and_zero_collateral_churn(mo
             assert helpers_ns["v41_fused_counter_ints"](n, splits, 8, 8, 1) * 4 == 4
 
 
-def test_nemochonk_dense_trellis_fitq_wide_mix_and_zero_collateral_drift(monkeypatch, tmp_path):
+def test_nemochonk_dense_trellis_fitq_and_zero_collateral_drift(monkeypatch, tmp_path):
     """#993 NemoChonk MC dense trellis K6/K8 shapes cover Nano + Flash TP1/TP2 with F32 vocab
-    heads (262144), FITQ t6/plain8/q4k6, wide rotations + shared-expert input_mix programs,
-    A8 prefill (excluding heads), and zero drift on existing families."""
-    plain = _fitq_exporter(monkeypatch, True, fused=True, a8=True, q4k6=True, wide=False)
-    wide = _fitq_exporter(monkeypatch, True, fused=True, a8=True, q4k6=True, wide=True)
+    heads (262144), FITQ t6/plain8/q4k6, A8 prefill (excluding heads), and zero drift on existing families."""
+    plain = _fitq_exporter(monkeypatch, True, fused=True, a8=True, q4k6=True)
 
-    shapes = wide["NEMOCHONK_SHAPES"]
+    shapes = plain["NEMOCHONK_SHAPES"]
     assert len(shapes) == 38
-    assert len(wide["shapes_for"](("nemochonk",))) == 76
-    assert sorted(item[0] for item in shapes if wide["output_dtype"](*item[1:4]) == "f32") == [
+    assert len(plain["shapes_for"](("nemochonk",))) == 76
+    assert sorted(item[0] for item in shapes if plain["output_dtype"](*item[1:4]) == "f32") == [
         "nemochonk_flash_lm_head",
         "nemochonk_nano_lm_head",
     ]
 
-    # Standalone NemoChonk wide build: every policy backs onto exported programs, heads skip A8,
-    # Flash uses r512 (dsa_o r4096), Nano uses r1024 (gdp_o r512, dsa_o r4096), and no
-    # input_mix_program is emitted (routed experts read latent dim, not hidden dim).
-    wide_progs = wide["programs"](families=("nemochonk",), input_dtype="bf16")
-    wide_names = {p[0] for p in wide_progs}
-    assert len(wide_names) == len(wide_progs)
-    wide_policies = wide["row_policies"](("nemochonk",))
-    wide_rows = [p for p in wide_policies if "rotation" in p]
-    assert wide_rows
-    rotations = set()
-    for p in wide_rows:
-        assert p["codebook"].startswith("fitq")
-        assert "input_mix_program" not in p
-        rotations.add((p["input_features"], p["rotation"]))
-        for key in ("native_input", "native_program", "output_program",
-                    "fused_program", "a8_input_program", "a8_program"):
+    # Standalone NemoChonk build: every FITQ policy backs onto exported programs and heads skip A8.
+    progs = plain["programs"](families=("nemochonk",), input_dtype="bf16")
+    names = {p[0] for p in progs}
+    assert len(names) == len(progs)
+    fitq_rows = [p for p in plain["row_policies"](("nemochonk",)) if p["codebook"].startswith("fitq")]
+    assert fitq_rows
+    for p in fitq_rows:
+        assert "rotation" not in p
+        for key in ("native_input", "native_program", "output_program", "fused_program", "a8_program"):
             if key in p:
-                assert p[key] in wide_names, (p["shape"], key, p[key])
+                assert p[key] in names, (p["shape"], key, p[key])
         if p["output_features"] == 262144:
-            assert "a8_program" not in p and "a8_input_program" not in p
-    assert rotations == {(5632, 512), (2560, 512), (8192, 4096), (3072, 1024), (1536, 512), (4096, 4096)}
-    assert {
-        "trellis_input_k5632_r512_bf16",
-        "trellis_input_k3072_r1024_bf16",
-        "trellis_input_k8192_r4096_bf16",
-        "trellis_input_k4096_r4096_bf16",
-        "trellis_input_k2560_r512_bf16",
-        "trellis_input_k1536_r512_bf16",
-    } <= wide_names
+            assert "a8_program" not in p
 
     # Adding nemochonk to existing dynamic families preserves every existing program/policy in order,
     # and combining with Ergo keeps every existing program definition and policy intact.

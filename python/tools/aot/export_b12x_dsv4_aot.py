@@ -136,19 +136,6 @@ CHECKPOINT_CONTEXTS = {
 }
 
 
-# Routed EXL3 experts whose gate / up inputs rotate in blocks wider than 128 (#843, #993), as (hidden, rotation): the
-# FITQ checkpoints of NemoChonk Nano/Flash, Qwen4 MoE and GLM Flash. Every owner of such a layer, RTX or Spark, mixes
-# its rows once before the H128 kernels, so the mix is linked wherever the expert wire programs are.
-EXL3_INPUT_MIXES = ((768, 256), (1536, 512), (2048, 2048), (4096, 4096))
-
-
-def exl3_input_mix_programs(max_rows):
-    from b12x.integration.cuteafd.trellis_transform import compile_trellis_input_mix_aot
-    return [(f"exl3_input_mix_h{hidden}_r{rotation}", "trellis_input_mix", {"max_rows": max_rows},
-             functools.partial(compile_trellis_input_mix_aot, features=hidden, rotation=rotation, max_rows=max_rows))
-            for hidden, rotation in EXL3_INPUT_MIXES]
-
-
 def exl3_reply_programs(max_rows):
     """Model-shaped fused sums; expert counts and row count remain runtime bounds."""
     from b12x.integration.cuteafd._common import Operand, Scalar, compile_program
@@ -3756,7 +3743,6 @@ def build_worklist(args, props):
             for suffix, quantize, stage in (("quantize", True, False), ("dequantize", False, False), ("stage", False, True)):
                 work.append((name, suffix, "expert_reply", {"max_rows": args.prefill_rows},
                              lambda q=quantize, s=stage: compile_expert_reply_aot(quantize=q, stage=s)))
-            work += [(name, *item) for item in exl3_input_mix_programs(args.prefill_rows)]
             if os.environ.get("CUTEAFD_BUILD_KIND", "development") == "release":
                 work += [(name, *item) for item in exl3_reply_programs(args.prefill_rows)]
                 from native_reply import compile_native_reply_aot
