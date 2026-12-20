@@ -74,6 +74,9 @@ impl StepTables {
             // One compact source/page pair per complete or resumed page.
             .chain(self.staging.filter(|_| !decode).map(|bank| ("prefill_seals",
                 (bank.slots + rows / cuteafd_core::KV_BMS_SEAL_ROWS) * cuteafd_core::KV_BMS_PREPARED_SEAL_ENTRY_BYTES)))
+            // Decode can finish at most one staged page per active slot.
+            .chain(self.staging.filter(|_| decode).map(|bank| ("commit_seals",
+                bank.slots.min(rows) * cuteafd_core::KV_BMS_PREPARED_SEAL_ENTRY_BYTES)))
             .chain(decode.then_some((STEP_HEADER_PLANE, STEP_HEADER_BYTES)))
             .map(|(name, bytes)| {
                 let plane = (name, at, bytes);

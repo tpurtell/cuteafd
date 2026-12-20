@@ -800,6 +800,38 @@ fn compact_list(
     Ok(PreparedList { offsets, staged: i32::try_from(staged)?, launched: i32::try_from(launched)? })
 }
 
+/// Single-rank commit over an immutable ordered step bank. Unlike prefill,
+/// only staging can be a source and all layers seal together after the head.
+pub struct CommitSeals {
+    bank: Buffer,
+    list: PreparedList,
+}
+
+impl CommitSeals {
+    pub fn prepare(seals: &[BmsSeal], bank: Buffer, slots: usize, pool_pages: usize) -> Result<(Self, Vec<u8>)> {
+        ensure!(!bank.ptr.is_null() && (bank.ptr as usize) % std::mem::align_of::<i32>() == 0,
+            "BMS commit bank null or misaligned");
+        let mut sources = std::collections::BTreeSet::new();
+        ensure!(seals.iter().all(|s| s.start == FROM_STAGING && sources.insert(s.slot)),
+            "BMS commit requires distinct staged slots");
+        let mut bytes = Vec::new();
+        let list = compact_list(&mut bytes, seals, bank.bytes, &SealPages::Whole { pool_rows: KV_BMS_SEAL_ROWS },
+            slots, Some(i64::try_from(pool_pages)?), 0, &mut std::collections::BTreeSet::new())?;
+        Ok((Self { bank, list }, bytes))
+    }
+
+    /// # Safety
+    /// Upload the prepared bytes and issue all producers on this stream.
+    /// Keep the bank immutable and the matching staging and pool planes live
+    /// through execution. Abort the whole step on error, without publication.
+    pub unsafe fn launch(self, programs: &SealPrograms<'_>, layers: &[Vec<SealPlane>],
+        stride: i64, stream: *mut c_void) -> Result<()> {
+        // SAFETY: compact_list checked the arrays. No launch rows are read.
+        unsafe { launch_seal_planes(&programs.staging, &programs.from_rows, layers,
+            self.list.arrays(self.bank), self.list.staged, 0, stride, stream) }
+    }
+}
+
 /// Single-rank prefill with a separate immutable metadata bank per wave.
 /// The step owner uploads both groups once alongside its other row tables.
 /// No copy, reservation or host fence is needed at the per-layer sites.
@@ -817,12 +849,26 @@ impl WaveSeals {
         let mut bytes = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         let [before, after] = plan.lists();
+        // The wave reserves one staged page per slot plus at most one
+        // launch-row page per complete 64 rows, across both groups.
+        let mut staged = std::collections::BTreeSet::new();
+        let mut launched = 0;
+        for seal in before.iter().chain(after) {
+            if seal.start == FROM_STAGING {
+                ensure!(staged.insert(seal.slot), "BMS wave seals two staged pages for one slot");
+            } else {
+                launched += 1;
+            }
+        }
+        ensure!(launched <= rows / KV_BMS_SEAL_ROWS, "BMS wave exceeds whole launch-row pages");
         let mut group = |list: &[BmsSeal]| compact_list(&mut bytes, list, bank.bytes, &pages, slots,
             Some(i64::try_from(pool_pages)?), rows, &mut seen);
         Ok((Self { bank, groups: [group(before)?, group(after)?] }, bytes))
     }
 
     /// # Safety
+    /// A failed layer poisons the wave and its step. In particular a failed
+    /// reader skips the after group. Abort and drain without publishing.
     /// Upload the exact bytes returned by prepare to the reserved bank before
     /// any layer. Keep it immutable through the last layer on this stream.
     /// The planes must match the programs, slots, pool and launch bounds used

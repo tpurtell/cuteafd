@@ -173,6 +173,32 @@ impl<'a> RankCache<'a> {
             && (staging.is_none() || self.pages == pages), "Ergo BMS cache and step geometry differ");
         Ok(layout)
     }
+    fn bms_staging(&self, layer: usize) -> Result<Buffer> {
+        let bank = self.layout.staging.context("Ergo open pages disabled")?;
+        let owner = self.staging.as_ref().context("Ergo staging absent")?.buffer;
+        let offset = staging_offset(&self.layers, bank, layer)?;
+        prefix::view(owner, offset, owner.bytes.checked_sub(offset).context("Ergo staging extent")?)
+    }
+
+    /// Static TP1 commit views share the writer's full-layer numbering.
+    pub(super) fn bms_commit_planes(&self, owner: crate::shared::bms_kernels::SealOwner)
+        -> Result<Vec<Vec<crate::shared::bms_kernels::SealPlane>>>
+    {
+        let mut layers = Vec::new();
+        for (layer, _) in self.layers.iter().enumerate().filter(|(_, e)| !e.sliding) {
+            let staging = self.bms_staging(layer)?;
+            let pool = self.layer(layer)?;
+            // Commits are staging-only. Never retain a wave scratch pointer.
+            let planes = owner.layer_planes(staging.ptr, std::ptr::null_mut(), &[pool])?;
+            ensure!(planes.len() == 1 && planes[0].pages == i64::try_from(self.pages)?,
+                "Ergo commit pool differs from admission");
+            layers.push(planes);
+        }
+        ensure!(self.layout.staging.is_some_and(|b| b.layers == layers.len()),
+            "Ergo commit layer count differs from staging");
+        Ok(layers)
+    }
+
     /// Prepare the exact writer against this rank's page and open-page owners.
     /// Caller supplies lane-local inputs and workspaces. A sliding layer never
     /// indexes the dense list of full-attention staging planes.
@@ -184,13 +210,11 @@ impl<'a> RankCache<'a> {
         launch_rows: Buffer,
     ) -> Result<cuteafd_ffi::ergo::bms_post::Batch> {
         let bank = self.layout.staging.context("Ergo open pages disabled")?;
-        let owner = self.staging.as_ref().context("Ergo staging absent")?.buffer;
-        let offset = staging_offset(&self.layers, bank, layer)?;
         let (phase, staging_slots) = step.bind(bank, &mut post)?;
         post.cache = self.layer(layer)?;
         let batch = cuteafd_ffi::ergo::bms_post::Batch {
             post, bank, phase, pages: self.pages, staging_slots, launch_rows,
-            staging: prefix::view(owner, offset, owner.bytes.checked_sub(offset).context("Ergo staging extent")?)?,
+            staging: self.bms_staging(layer)?,
             layout: self.layout.full_format.bms_layout().context("Ergo BMS format absent")?,
         };
         batch.validate()?;

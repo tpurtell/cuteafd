@@ -2,7 +2,7 @@
 //! each; the planner owns every extent. Wave slots preserve the five span
 //! planes, while the other scratch planes are reused by the shared pipeline.
 use crate::shared::{
-    bms_kernels::WaveSeals, bms_seal::PrefillSealer,
+    bms_kernels::{CommitSeals, WaveSeals}, bms_seal::{BmsSeal, PrefillSealer, commit_seals},
     memory::{
         Tag,
         device::{Allocation, Device},
@@ -86,6 +86,7 @@ pub struct Sequence<'p> {
 pub struct Metadata {
     staging_slots: Option<Vec<i32>>,
     seals: PrefillSealer,
+    commits: Vec<BmsSeal>,
     pool_pages: usize,
     positions: Vec<i64>,
     ring_slots: Vec<i64>,
@@ -129,6 +130,7 @@ impl Metadata {
         );
         let mut out = Self {
             seals: PrefillSealer::default(),
+            commits: Vec::new(),
             pool_pages: pages,
             staging_slots: layout.staging.map(|_| Vec::with_capacity(count)),
             positions: Vec::with_capacity(count),
@@ -177,6 +179,7 @@ impl Metadata {
                 } else {
                     ensure!(cuteafd_core::seal_page(s.start) == cuteafd_core::seal_page(end - 1),
                         "Ergo BMS verify crosses an open page");
+                    out.commits.extend(commit_seals(slot, s.pages, PAGE_ROWS as usize, s.start, end)?);
                     ids.resize(ids.len() + s.rows, slot);
                 }
             }
@@ -274,9 +277,10 @@ impl Metadata {
 
 /// Both attention kernels take their addresses from the same ordered upload.
 pub(super) struct BmsStep {
-    staging: cuteafd_core::BmsStaging,
+    pub(super) staging: cuteafd_core::BmsStaging,
     phase: Phase,
     pub(super) seals: Option<WaveSeals>,
+    pub(super) commit: Option<CommitSeals>,
     pub(super) pool_pages: usize,
     rows: usize,
     positions: Buffer,
@@ -387,13 +391,13 @@ impl<'a> StepStorage<'a> {
             "Ergo metadata bank/phase mismatch"
         );
         m.check_staging(self.layout.staging)?;
+        let mut seals = None;
+        let mut commit = None;
         let mut prepared = None;
         if let Some(staging) = self.layout.staging {
-            // No prior-page reads or post-commit decode seals yet. Only
-            // prefill can complete page zero, including non-final units.
-            let limit = cuteafd_core::KV_BMS_SEAL_ROWS - usize::from(!m.shared);
+            let limit = cuteafd_core::KV_BMS_SEAL_ROWS;
             ensure!(m.positions.iter().all(|&p| (0..limit as i64).contains(&p)),
-                "Ergo BMS needs prior-page reads or a decode commit seal");
+                "Ergo BMS needs prior-page reads");
             ensure!(m.table_stride == self.layout.stride && m.page_table.len() == m.rows() * m.table_stride,
                 "Ergo BMS requires one page table per query");
             let mut owners = HashSet::new();
@@ -405,8 +409,14 @@ impl<'a> StepStorage<'a> {
             }
             if !m.seals.is_empty() {
                 let list = self.plane(bank, "prefill_seals")?;
-                let (seals, bytes) = WaveSeals::prepare(&m.seals, list, staging.slots, m.pool_pages, m.rows())?;
-                prepared = Some((seals, list, bytes));
+                let (plan, bytes) = WaveSeals::prepare(&m.seals, list, staging.slots, m.pool_pages, m.rows())?;
+                seals = Some(plan);
+                prepared = Some((list, bytes));
+            } else if !m.commits.is_empty() {
+                let list = self.plane(bank, "commit_seals")?;
+                let (plan, bytes) = CommitSeals::prepare(&m.commits, list, staging.slots, m.pool_pages)?;
+                commit = Some(plan);
+                prepared = Some((list, bytes));
             }
         }
         let device = self.backing.device;
@@ -456,16 +466,14 @@ impl<'a> StepStorage<'a> {
                         .copy_h2d_reserved(buffer, &i32_bytes, stream)?;
                 }
             }
-            let seals = if let Some((seals, list, bytes)) = prepared {
+            if let Some((list, bytes)) = prepared {
                 // SAFETY: this wave owns its reserved plane until its last
                 // layer. The next reuse is ordered on the same rank stream.
                 unsafe { device.library.copy_h2d_reserved(list, &bytes, stream)? };
-                Some(seals)
-            } else {
-                None
-            };
+            }
             self.layout.staging.map(|staging| Ok(BmsStep {
                 seals,
+                commit,
                 pool_pages: m.pool_pages,
                 staging,
                 phase: if m.shared { Phase::Prefill } else { Phase::Decode },

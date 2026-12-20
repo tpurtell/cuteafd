@@ -13,7 +13,7 @@ use super::{
     weights::RankWeights,
 };
 use crate::shared::{
-    bms_kernels::{bind_seals, staging_slot_stride, SealOwner, SealPrograms},
+    bms_kernels::{bind_seals, staging_slot_stride, SealOwner, SealPlane, SealPrograms},
     launch_grid::Fp8QuantizeGrid,
     memory::{
         Tag,
@@ -191,16 +191,31 @@ struct BmsAttention<'a> {
     writer: bms_post::Writer<'a>,
     reader: bms_reader::Reader<'a>,
     seals: SealPrograms<'a>,
+    commit_layers: Vec<Vec<SealPlane>>,
 }
 
 impl<'a> BmsAttention<'a> {
-    fn load(device: Device<'a>, programs: &'a Programs<'a>, layout: cuteafd_core::GqaBmsKvLayout) -> Result<Self> {
+    fn load(device: Device<'a>, programs: &'a Programs<'a>, layout: cuteafd_core::GqaBmsKvLayout,
+        cache: &RankCache<'_>) -> Result<Self> {
+        let owner = SealOwner::Rows { layout, kv_heads: 8, k_dim: 128, v_dim: 128 };
         Ok(Self {
             writer: bms_post::Writer::load(programs, layout)?,
             reader: bms_reader::Reader::load(programs, layout)?,
-            seals: bind_seals(device, programs, "ergo", layout.program_suffix(),
-                SealOwner::Rows { layout, kv_heads: 8, k_dim: 128, v_dim: 128 })?,
+            seals: bind_seals(device, programs, "ergo", layout.program_suffix(), owner)?,
+            commit_layers: cache.bms_commit_planes(owner)?,
         })
+    }
+
+    /// # Safety
+    /// Consume only a successful decode step, on its upload and writer stream.
+    /// Retain the mounted cache and bank through completion or terminal drain.
+    unsafe fn commit(&self, step: BmsStep, stream: *mut c_void) -> Result<()> {
+        if let Some(plan) = step.commit {
+            // SAFETY: step metadata checked every destination and slot. All
+            // full layers share the same dense staging stride and pool size.
+            unsafe { plan.launch(&self.seals, &self.commit_layers, staging_slot_stride(step.staging)?, stream)? };
+        }
+        Ok(())
     }
 
     /// # Safety
@@ -363,7 +378,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
                     && step.decode_rows <= cuteafd_core::KV_BMS_SEAL_ROWS
                     && step.stride <= physical_pages,
                     "Ergo BMS requires eager exact TP1 attention without speculation");
-                Some(ranks[0].device().run(|| BmsAttention::load(ranks[0].stream.device, &programs[0], layout))?)
+                Some(ranks[0].device().run(|| BmsAttention::load(ranks[0].stream.device, &programs[0], layout, &caches[0]))?)
             }
             None => {
                 if ranks.len() == 2 {
@@ -2146,6 +2161,8 @@ impl<'a> Execution<'a> for Mounted<'_, 'a> {
             !self.graph_active,
             "Ergo previous graph cycle not completed"
         );
+        ensure!(self.bms.is_none() || mode != VerifyMode::Verify,
+            "Ergo BMS speculative verify cannot commit staged rows");
         self.graph_active = self.graphs.is_some() && !mode.eager();
         let phase = match mode {
             VerifyMode::Decode => "decode",
@@ -2196,7 +2213,17 @@ impl<'a> Execution<'a> for Mounted<'_, 'a> {
                 }
             }
             let head = self.logits(0, 0..actual_rows, bucket)?;
-            self.works[0].take();
+            let work = self.works[0].take().context("Ergo decode work already retired")?;
+            if let Some(bms) = &self.bms {
+                let rank = &self.ranks[0];
+                let step = work.bms_step.context("Ergo decode BMS metadata absent")?;
+                // Only eager, non-speculative steps reach this site. A failed
+                // layer/head skips every seal. Any error here is terminal via
+                // Adapter::submit, before the scheduler advances any length.
+                // SAFETY: all producers and the head were issued on this
+                // rank stream. Mounted owns the planes through teardown.
+                rank.device().run(|| unsafe { bms.commit(step, rank.raw()) })?;
+            }
             Ok(head)
         })();
         if result.is_err() {
@@ -2461,7 +2488,7 @@ mod tests {
     use cuteafd_transport::ExpertV2SourceKind;
 
     #[test]
-    fn bms_attention_orders_packed_seals_and_guards_decode() -> anyhow::Result<()> {
+    fn bms_attention_orders_packed_seals_and_decode_commits() -> anyhow::Result<()> {
         use super::*;
         use cuteafd_core::GqaRowServingLayout::{I4m, I8, I8I4m};
         use cuteafd_loader_ergo::families::ergo::{cache::ErgoCacheLayout, lane::LanePlanes};
@@ -2490,7 +2517,7 @@ mod tests {
             let cache = RankCache::allocate(device, &cfg, &layout, 2, 4)?;
             let tables = cuteafd_loader_ergo::placement::families::ergo::step_tables(128, 64, 256, 1, &layout)?;
             let storage = StepStorage::allocate(device, tables, stream.raw)?;
-            let kernels = BmsAttention::load(device, &programs, cache.bms_layout(tables.staging, 4)?.unwrap())?;
+            let kernels = BmsAttention::load(device, &programs, cache.bms_layout(tables.staging, 4)?.unwrap(), &cache)?;
             let a = Sequence { slot: 1, start: 0, rows: 2, pages: &[3], call_end: None };
             let b = Sequence { slot: 0, rows: 1, pages: &[1], ..a };
             let build = |seqs: &[Sequence<'_>], prefill| {
@@ -2503,12 +2530,60 @@ mod tests {
             ] {
                 assert!(storage.upload(0, &invalid, stream.raw).is_err());
             }
-            let completing = build(&[Sequence { start: 63, ..b }], false)?;
-            assert!(storage.upload(tables.decode_bank(), &completing, stream.raw).is_err());
+            let decode = tables.decode_bank();
+            for invalid in [
+                build(&[Sequence { start: 64, pages: &[0, 3], ..a }], false)?,
+                build(&[a, Sequence { start: 63, pages: a.pages, ..b }], false)?,
+            ] {
+                assert!(storage.upload(decode, &invalid, stream.raw).is_err());
+            }
             // A resumed member finishes from staging. The second member
             // seals its interior page from launch rows starting at row one.
             let interior = Sequence { rows: 64, call_end: Some(65), ..b };
             let final_page = Sequence { start: 63, rows: 1, ..a };
+            let full_layers: Vec<_> = cfg.attention.iter().enumerate()
+                .filter_map(|(i, a)| (*a == ErgoAttention::Full).then_some(i)).collect();
+            assert!(full_layers.len() >= 2);
+            for (members, pairs) in [
+                ([final_page, b], vec![1i32, 3]),
+                ([Sequence { start: 62, ..a }, Sequence { start: 63, ..b }], vec![1, 0, 3, 1]),
+            ] {
+                let metadata = build(&members, false)?;
+                let step = storage.upload(decode, &metadata, stream.raw)?.unwrap();
+                let list = storage.plane(decode, "commit_seals")?;
+                let mut data = vec![0u8; pairs.len() * 4];
+                stream.copy_d2h(&mut data, view(list, 0, pairs.len() * 4)?)?;
+                let count = pairs.len() / 2;
+                assert_eq!(data, pairs.into_iter().flat_map(i32::to_le_bytes).collect::<Vec<_>>());
+                fixture.record_program_launches(&library)?;
+                for &layer in &full_layers {
+                    let post = cuteafd_ffi::ergo::QkvPostBatch {
+                        rows: metadata.rows(), qkv: lane.plane("qkv", 0)?,
+                        q_weight: lane.plane("hidden", 0)?, k_weight: lane.plane("residual", 0)?,
+                        cos: lane.plane("hidden", 0)?, sin: lane.plane("residual", 0)?,
+                        query: lane.plane("q", 0)?, positions: Buffer::default(),
+                        slots: Buffer::default(), cache: Buffer::default(),
+                    };
+                    let writer = cache.bms_post_batch(layer, post, &step, lane.plane("normed", 0)?)?;
+                    // SAFETY: the fixture retains the mounted allocations through drain.
+                    unsafe { kernels.launch(&writer, &step, lane.plane("attention", 0)?, stream.raw)? };
+                }
+                let n = full_layers.len();
+                assert_eq!(fixture.program_launches(&library)?.len(), 2 * n);
+                // SAFETY: all writers and readers succeeded on this rank stream.
+                unsafe { kernels.commit(step, stream.raw)? };
+                let launches = fixture.program_launches(&library)?;
+                assert_eq!(launches.len(), 3 * n);
+                let index = u32::from(full == I8I4m);
+                for i in 0..n {
+                    let post = &launches[2 * i];
+                    let seal = &launches[2 * n + i];
+                    assert_eq!((post.index, launches[2 * i + 1].index, seal.index), (index, 2 + index, 4 + index * 2));
+                    assert_eq!(seal.ptrs, [post.ptrs[9], post.ptrs[8], list.ptr as usize, list.ptr as usize + count * 4]);
+                    assert_eq!(seal.scalars, [post.scalars[1], 4, count as u64]);
+                }
+                stream.drain()?;
+            }
             for (prefill, members, order) in [
                 (true, [a, b], vec![0, 2]),
                 (false, [a, b], vec![0, 2]),
@@ -2519,6 +2594,7 @@ mod tests {
                 let metadata = build(&members, prefill)?;
                 let step = storage.upload(bank, &metadata, stream.raw)?.unwrap();
                 let rows = metadata.rows() as u64;
+                assert!(step.commit.is_none());
                 if step.seals.is_none() {
                     let mut data = [0u8; 48];
                     stream.copy_d2h(&mut data, view(step.page_table, 0, 48)?)?;
