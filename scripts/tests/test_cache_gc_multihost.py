@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -15572,8 +15573,32 @@ def test_g13_remote_worktree_extra_roots_and_remote_units_14d_ttl(cluster):
     os.symlink(ru_dir / f'{young_u}.log', ru_dir / 'peerswarm-cuteafd-sym.log')
 
     conn = sqlite3.connect(str(cluster['db']))
-    conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (592, 't592', 'done', '', 'work/claude/quant592')")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS worktrees (
+            path TEXT PRIMARY KEY,
+            peer_id TEXT NOT NULL DEFAULT 'claude',
+            task_slug TEXT NOT NULL DEFAULT '',
+            branch TEXT NOT NULL DEFAULT '',
+            item_id INTEGER,
+            created_at TEXT NOT NULL DEFAULT '2026-12-10T00:00:00Z'
+        )
+    """)
+    conn.execute(
+        "INSERT INTO items (id, title, status, worktree_path, branch) "
+        "VALUES (592, 't592', 'done', '/home/tj/Developer/cute-worktrees/claude-quant592', 'work/claude/quant592')"
+    )
     conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (1050, 't1050', 'in_progress', '', 'work/agy/gc-1050')")
+    # Bind the positive & guard-exercising test dirs to closed item #592 via worktrees rows so
+    # each non-binding guard (not_cuteafd_snapshot, .git, nested .git, <72h, weights, depth>4, mid-apply)
+    # is genuinely exercised rather than short-circuited by `not_bound_to_closed_worktree`.
+    for bound_name in (
+        'mid-inject-592', 'non-snapshot-592', 'live-git-592',
+        'nested-git-592', 'young-71h-592', 'weights-592', 'deep-592',
+    ):
+        conn.execute(
+            "INSERT INTO worktrees (path, peer_id, task_slug, branch, item_id) VALUES (?, 'claude', ?, ?, 592)",
+            (f'/home/tj/Developer/cute-worktrees/{bound_name}', bound_name, f'work/claude/{bound_name}'),
+        )
     conn.execute(
         "INSERT INTO jobs (id, name, unit_name, host, workdir, command, locks_json, status, peer_id) "
         "VALUES (9001, 'long-run', ?, 'maxq', '', 'true', '[]', 'running', 'agy')",
@@ -15633,8 +15658,8 @@ def test_g13_remote_worktree_extra_roots_and_remote_units_14d_ttl(cluster):
         } == cand_rels, cand_rels
 
         kept_by_rel = {k['rel']: k for k in h_maxq['kept']}
-        assert 'protected_worktree_extra_requires_closed_item_id' in kept_by_rel['worktree-extra/cute-worktrees/claude-fitq-enc-bench']['reason_keys']
-        assert 'protected_worktree_extra_requires_closed_item_id' in kept_by_rel['worktree-extra/cute-worktrees/claude-unknown-9999']['reason_keys']
+        assert 'not_bound_to_closed_worktree' in kept_by_rel['worktree-extra/cute-worktrees/claude-fitq-enc-bench']['reason_keys']
+        assert 'not_bound_to_closed_worktree' in kept_by_rel['worktree-extra/cute-worktrees/claude-unknown-9999']['reason_keys']
         assert 'not_cuteafd_snapshot' in kept_by_rel['worktree-extra/cute-worktrees/non-snapshot-592']['reason_keys']
         assert 'has_git_metadata' in kept_by_rel['worktree-extra/cute-worktrees/live-git-592']['reason_keys']
         assert 'protected_nested_git_metadata_git' in kept_by_rel['worktree-extra/cute-worktrees/nested-git-592']['reason_keys']
@@ -15867,8 +15892,28 @@ def test_g13a_extra_roots_monitoring_only_cuteafd_snapshot_nested_git_and_closed
     remote_cache.mkdir(parents=True, exist_ok=True)
 
     conn = sqlite3.connect(str(cluster['db']))
-    conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (612, 't612', 'done', '', 'work/agy/t612')")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS worktrees (
+            path TEXT PRIMARY KEY,
+            peer_id TEXT NOT NULL DEFAULT 'agy',
+            task_slug TEXT NOT NULL DEFAULT '',
+            branch TEXT NOT NULL DEFAULT '',
+            item_id INTEGER,
+            created_at TEXT NOT NULL DEFAULT '2026-12-10T00:00:00Z'
+        )
+    """)
+    conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (612, 't612', 'done', '', 'work/agy/valid-closed-612')")
     conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (613, 't613', 'open', '', 'work/agy/t613')")
+    for bound_name in (
+        'closed-612', 'no-toml-612', 'no-scripts-612', 'sym-toml-612', 'dir-toml-612',
+        'file-scripts-612', 'sym-scripts-612', 'nested-git-file-d1-612', 'nested-git-dir-d1-612',
+        'nested-git-file-d4-612', 'nested-git-dir-d4-612', 'depth-gt4-612',
+        'mid-rm-toml-612', 'mid-add-gitfile-612', 'mid-add-gitdir-612',
+    ):
+        conn.execute(
+            "INSERT INTO worktrees (path, peer_id, task_slug, branch, item_id) VALUES (?, 'agy', ?, ?, 612)",
+            (f'/home/tj/Developer/cute-worktrees/{bound_name}', bound_name, f'work/agy/{bound_name}'),
+        )
     conn.commit()
     conn.close()
 
@@ -16017,8 +16062,8 @@ def test_g13a_extra_roots_monitoring_only_cuteafd_snapshot_nested_git_and_closed
     for ng in ('nested-git-file-d1-612', 'nested-git-dir-d1-612', 'nested-git-file-d4-612', 'nested-git-dir-d4-612'):
         assert 'protected_nested_git_metadata_git' in kept_by_rel[f'{pref}/{ng}']['reason_keys'], ng
     assert 'protected_content_marker_scan_depth_exceeded' in kept_by_rel[f'{pref}/depth-gt4-612']['reason_keys']
-    assert 'protected_worktree_extra_requires_closed_item_id' in kept_by_rel[f'{pref}/no-item-id-snap']['reason_keys']
-    assert 'protected_worktree_extra_requires_closed_item_id' in kept_by_rel[f'{pref}/unknown-item-7777']['reason_keys']
+    assert 'not_bound_to_closed_worktree' in kept_by_rel[f'{pref}/no-item-id-snap']['reason_keys']
+    assert 'not_bound_to_closed_worktree' in kept_by_rel[f'{pref}/unknown-item-7777']['reason_keys']
     assert 'active_open_item' in kept_by_rel[f'{pref}/open-item-613']['reason_keys']
 
     # Apply-time mutations (preserving 80h mtime!):
@@ -16086,7 +16131,7 @@ def test_g11_and_remote_tmp_proc_net_unix_live_socket_guard_plan_and_apply(clust
         '0000000000000000: 00000003 00000000 00000000 0001 03 1001\n'
         '0000000000000000: 00000002 00000000 00010000 0001 01 1002 @abstract_daemon\n'
         '0000000000000000: 00000002 00000000 00010000 0001 01 1003 @/var/tmp/cuteafd-abs/sock\n'
-        '0000000000000000: 00000002 00000000 00010000 0001 01 1004 relative/ignored.sock\n'
+        '0000000000000000: 00000002 00000000 00010000 0001 01 1004 relative/daemon.sock\n'
         f'0000000000000000: 00000002 00000000 00010000 0001 01 1005 {sym_alias}/my daemon.sock\n',
         encoding='utf-8',
     )
@@ -16095,6 +16140,7 @@ def test_g11_and_remote_tmp_proc_net_unix_live_socket_guard_plan_and_apply(clust
     assert socks is not None
     assert (sym_alias / 'my daemon.sock') in socks
     assert (real_sock_dir / 'my daemon.sock') in socks
+    assert Path('relative/daemon.sock') in socks
     assert not any(str(p).startswith('@') for p in socks)
     assert agent._find_live_unix_socket_reason(real_sock_dir, socks, err).startswith('live_unix_socket_in_use:')
 
@@ -16325,4 +16371,405 @@ def test_g13b_active_job_unit_bases_none_propagation_on_missing_jobs_columns_or_
     assert ec_a == 0, rep_a
     assert captured_payload['active_job_unit_bases'] is None
     assert stale_log.is_file()
+
+
+def test_g13a_closed_worktree_db_bindings_reject_arbitrary_digits_and_fail_closed(cluster):
+    """Review #3670 IMPORTANT:
+    - G13a (`remote_worktree_extra`) MUST bind positive closed-item proof strictly to real
+      PeerSwarm SQLite `items`/`worktrees` records (`closed_worktree_names`), NEVER accepting
+      arbitrary embedded digit runs (`review-3453`, `snap-427f7b93`, `backup-2026`) even when
+      items 3453, 427, and 2026 are closed in SQLite!
+    - Candidates matching a closed item's `branch` leaf OR a closed `worktrees.path` basename
+      (and NOT matching any open item or active/unlinked worktree) qualify and remove cleanly.
+    - Any basename that also appears on an open/in_progress/review/blocked item OR an active/
+      unlinked `worktrees` row is excluded and REFUSED (`not_bound_to_closed_worktree`).
+    - Missing `items` table / `closed_worktree_names=None` fails closed with
+      `protected_closed_worktree_bindings_unavailable` at BOTH plan and apply (incl. mid-apply)."""
+    tmp = cluster['tmp']
+    age_80h = FIXED_NOW.timestamp() - 80.0 * 3600.0
+    gc_root = tmp / 'cute-worktrees-r3670'
+    gc_root.mkdir(parents=True, exist_ok=True)
+    cfg_text = cluster['config'].read_text(encoding='utf-8')
+    cluster['config'].write_text(
+        cfg_text + f'\n[worktrees]\nremote_nogit_gc_roots = ["{gc_root}"]\n',
+        encoding='utf-8',
+    )
+
+    remote_state = tmp / 'remote_r3670_repo' / 'peerswarm.state'
+    remote_cache = remote_state / 'caches'
+    remote_cache.mkdir(parents=True, exist_ok=True)
+    fake_dk = _make_fake_docker(tmp / 'dk_r3670', tmp / 'dk_r3670.json', [])
+
+    def _make_snap(name: str) -> Path:
+        d = gc_root / name
+        _make_file(d / 'peerswarm.toml', age=age_80h, content=b'[project]\nname = "cuteafd"\n')
+        _make_file(d / 'scripts/check.py', age=age_80h, content=b'pass\n')
+        _backdate_tree(d, age=age_80h)
+        return d
+
+    # 1. Populate DB with closed items 3453, 427, 2026 (plus conflict items & worktrees).
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute("""
+        CREATE TABLE worktrees (
+            path TEXT PRIMARY KEY,
+            peer_id TEXT NOT NULL DEFAULT 'agy',
+            task_slug TEXT NOT NULL DEFAULT '',
+            branch TEXT NOT NULL DEFAULT '',
+            item_id INTEGER,
+            created_at TEXT NOT NULL DEFAULT '2026-12-10T00:00:00Z'
+        )
+    """)
+    # Closed items 3453, 427, 2026 with REAL distinct branches/worktrees:
+    conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (3453, 't3453', 'done', '', 'work/agy/real-branch-3453')")
+    conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (427, 't427', 'done', '', 'work/claude/real-bms-427')")
+    conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (2026, 't2026', 'cancelled', '', 'work/codex/real-2026-plan')")
+    # Closed worktree bound via worktrees.path basename (linked to closed item #427):
+    conn.execute(
+        "INSERT INTO worktrees (path, peer_id, task_slug, branch, item_id) "
+        "VALUES ('/home/tj/Developer/cute-worktrees/wt-closed-path-427', 'claude', 'wt-closed-path-427', 'work/claude/alt-427', 427)"
+    )
+    # Mid-apply revocation target (closed at plan, then reused by an open item before apply):
+    conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (428, 't428', 'done', '', 'work/agy/mid-reopen-428')")
+    # Conflict A: same basename on BOTH a closed item AND an open/in_progress/review/blocked item -> MUST BE REFUSED!
+    conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (701, 'c701', 'done', '', 'work/agy/shared-open-conflict')")
+    conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (702, 'o702', 'review', '', 'work/claude/shared-open-conflict')")
+    # Conflict B: same basename on a closed item AND an active/unlinked worktrees row (item_id IS NULL) -> MUST BE REFUSED!
+    conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (703, 'c703', 'done', '', 'work/agy/shared-unlinked-wt')")
+    conn.execute(
+        "INSERT INTO worktrees (path, peer_id, task_slug, branch, item_id) "
+        "VALUES ('/home/tj/Developer/cute-worktrees/shared-unlinked-wt', 'agy', 'shared-unlinked-wt', 'work/agy/shared-unlinked-wt', NULL)"
+    )
+    # Conflict C: same basename on a closed item AND a worktrees row linked to an open item -> MUST BE REFUSED!
+    conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (704, 'c704', 'done', '', 'work/agy/shared-active-wt')")
+    conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (705, 'o705', 'blocked', '', 'work/codex/other-705')")
+    conn.execute(
+        "INSERT INTO worktrees (path, peer_id, task_slug, branch, item_id) "
+        "VALUES ('/home/tj/Developer/cute-worktrees/shared-active-wt', 'codex', 'shared-active-wt', 'work/codex/other-705', 705)"
+    )
+    # Generic protected branch/path names on closed items MUST NEVER enter closed_worktree_names!
+    conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (706, 'c706', 'done', '/home/tj/Developer/cuteafd/main', 'dev')")
+    conn.commit()
+    conn.close()
+
+    # Check dynamic PRAGMA table_info directly with both full schema and minimal (path, item_id) worktrees schema!
+    inv = mh.load_cluster_inventory(cluster['config'])
+    liv_full = mh.load_peerswarm_liveness(cluster['db'], inv)
+    assert liv_full.closed_worktree_names is not None
+    assert 'real-branch-3453' in liv_full.closed_worktree_names
+    assert 'wt-closed-path-427' in liv_full.closed_worktree_names
+    assert 'mid-reopen-428' in liv_full.closed_worktree_names
+    for forbidden in (
+        'review-3453', 'snap-427f7b93', 'backup-2026',
+        'shared-open-conflict', 'shared-unlinked-wt', 'shared-active-wt',
+        'dev', 'main',
+    ):
+        assert forbidden not in liv_full.closed_worktree_names, forbidden
+
+    db_min_wt = tmp / 'minimal_worktrees_schema.db'
+    cm = _init_peerswarm_db(db_min_wt)
+    cm.execute('CREATE TABLE worktrees (path TEXT PRIMARY KEY, item_id INTEGER)')
+    cm.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (801, 'c801', 'done', '', 'work/agy/min-branch-801')")
+    cm.execute("INSERT INTO worktrees (path, item_id) VALUES ('/x/min-closed-wt', 801)")
+    cm.execute("INSERT INTO worktrees (path, item_id) VALUES ('/x/min-unlinked-wt', NULL)")
+    cm.commit()
+    cm.close()
+    liv_min = mh.load_peerswarm_liveness(db_min_wt, inv)
+    assert liv_min.closed_worktree_names == {'min-branch-801', 'min-closed-wt'}
+
+    # Create snapshots in gc_root:
+    # Arbitrary digit-run decoys (MUST ALL BE REFUSED with not_bound_to_closed_worktree!):
+    for decoy in ('review-3453', 'snap-427f7b93', 'backup-2026', 'dev', 'main'):
+        _make_snap(decoy)
+    # Conflict dirs (MUST ALL BE REFUSED!):
+    for conflict in ('shared-open-conflict', 'shared-unlinked-wt', 'shared-active-wt'):
+        _make_snap(conflict)
+    # Genuine DB-bound closed snapshots (MUST QUALIFY!):
+    _make_snap('real-branch-3453')
+    _make_snap('wt-closed-path-427')
+    _make_snap('mid-reopen-428')
+
+    captured_payload: dict = {}
+
+    def run_maxq(host: str, payload: dict, timeout: int) -> dict:
+        captured_payload.clear()
+        captured_payload.update(payload)
+        return agent.run_host_agent({
+            **payload, 'cache_root': str(remote_cache), 'docker_bin': str(fake_dk),
+        })
+
+    plan_file = tmp / 'r3670_plan.json'
+    ec_p, rep_p = mh.run_multihost_gc(
+        cache_root=cluster['raptor_cache'], config_path=cluster['config'], hosts_spec='maxq',
+        older_than_hours=3.0, allow_busy=True, apply=False, plan_out=plan_file, now_utc=FIXED_NOW,
+        remote_runner=run_maxq,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_p == 0, rep_p
+    pref = f'worktree-extra/{gc_root.name}'
+    cand_rels = {c['rel'] for c in rep_p['hosts'][0]['candidates']}
+    assert cand_rels == {
+        f'{pref}/real-branch-3453',
+        f'{pref}/wt-closed-path-427',
+        f'{pref}/mid-reopen-428',
+    }, cand_rels
+
+    kept_by_rel = {k['rel']: k for k in rep_p['hosts'][0]['kept']}
+    for refused in (
+        'review-3453', 'snap-427f7b93', 'backup-2026', 'dev', 'main',
+        'shared-open-conflict', 'shared-unlinked-wt', 'shared-active-wt',
+    ):
+        assert 'not_bound_to_closed_worktree' in kept_by_rel[f'{pref}/{refused}']['reason_keys'], (
+            refused, kept_by_rel[f'{pref}/{refused}']
+        )
+
+    # Between plan and apply, open a new active item reusing `mid-reopen-428` -> MUST refuse at apply!
+    conn2 = sqlite3.connect(str(cluster['db']))
+    conn2.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (999, 'reopened', 'in_progress', '', 'work/agy/mid-reopen-428')")
+    conn2.commit()
+    conn2.close()
+
+    ec_a, rep_a = mh.run_multihost_gc(
+        cache_root=cluster['raptor_cache'], config_path=cluster['config'], hosts_spec='maxq',
+        older_than_hours=3.0, allow_busy=True, apply=True, actor='agy', plan_in=plan_file,
+        now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+        remote_runner=run_maxq,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_a == 0, rep_a
+    assert rep_a['hosts'][0]['errors'] == []
+    assert not (gc_root / 'real-branch-3453').exists()
+    assert not (gc_root / 'wt-closed-path-427').exists()
+    # Mid-reopened + ALL decoys + ALL conflict dirs MUST survive!
+    for survived in (
+        'mid-reopen-428', 'review-3453', 'snap-427f7b93', 'backup-2026', 'dev', 'main',
+        'shared-open-conflict', 'shared-unlinked-wt', 'shared-active-wt',
+    ):
+        assert (gc_root / survived / 'peerswarm.toml').is_file(), survived
+
+    # 2. Fail-closed when `closed_worktree_names` is `None` (missing `items` table in DB OR omitted in payload)
+    #    at BOTH plan AND apply (including pre-approved plan passed to apply when DB loses `items`!).
+    still_bound = _make_snap('still-bound-snap')
+    conn3 = sqlite3.connect(str(cluster['db']))
+    conn3.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (888, 'c888', 'done', '', 'work/agy/still-bound-snap')")
+    conn3.commit()
+    conn3.close()
+    plan_before_drop = tmp / 'r3670_before_drop_plan.json'
+    ec_bp, rep_bp = mh.run_multihost_gc(
+        cache_root=cluster['raptor_cache'], config_path=cluster['config'], hosts_spec='maxq',
+        older_than_hours=3.0, allow_busy=True, apply=False, plan_out=plan_before_drop, now_utc=FIXED_NOW,
+        remote_runner=run_maxq,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_bp == 0, rep_bp
+    assert {c['rel'] for c in rep_bp['hosts'][0]['candidates']} == {f'{pref}/still-bound-snap'}
+
+    # Drop `items` table -> load_peerswarm_liveness returns closed_worktree_names=None!
+    conn4 = sqlite3.connect(str(cluster['db']))
+    conn4.execute('DROP TABLE items')
+    conn4.commit()
+    conn4.close()
+    liv_no_items = mh.load_peerswarm_liveness(cluster['db'], inv)
+    assert liv_no_items.closed_worktree_names is None
+
+    # Plan fails closed with protected_closed_worktree_bindings_unavailable!
+    ec_np, rep_np = mh.run_multihost_gc(
+        cache_root=cluster['raptor_cache'], config_path=cluster['config'], hosts_spec='maxq',
+        older_than_hours=3.0, allow_busy=True, apply=False, now_utc=FIXED_NOW,
+        remote_runner=run_maxq,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_np == 0, rep_np
+    assert captured_payload['closed_worktree_names'] is None
+    assert rep_np['hosts'][0]['candidates'] == []
+    kept_np = {k['rel']: k for k in rep_np['hosts'][0]['kept']}
+    assert 'protected_closed_worktree_bindings_unavailable' in kept_np[f'{pref}/still-bound-snap']['reason_keys']
+
+    # Apply with pre-approved plan ALSO fails closed when closed_worktree_names is None!
+    ec_na, rep_na = mh.run_multihost_gc(
+        cache_root=cluster['raptor_cache'], config_path=cluster['config'], hosts_spec='maxq',
+        older_than_hours=3.0, allow_busy=True, apply=True, actor='agy', plan_in=plan_before_drop,
+        now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+        remote_runner=run_maxq,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_na == 0, rep_na
+    assert captured_payload['closed_worktree_names'] is None
+    assert (still_bound / 'peerswarm.toml').is_file()
+    kept_na = {k['rel']: k for k in rep_na['hosts'][0]['kept']}
+    assert 'protected_closed_worktree_bindings_unavailable' in kept_na[f'{pref}/still-bound-snap']['reason_keys']
+
+    # Direct host-agent call omitting `closed_worktree_names` also fails closed!
+    res_direct = agent.run_host_agent({
+        'host': 'maxq', 'role': 'quant-and-cpu-gate', 'is_remote': True, 'mode': 'plan',
+        'cleanup_class': 'scraps', 'older_than_hours': 3.0, 'now_utc': FIXED_NOW.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'cache_root': str(remote_cache), 'remote_worktree_extra_roots': [str(gc_root)],
+        'item_policy': {'open_item_ids': [], 'closed_item_ids': [888]},
+        'require_docker': True, 'docker_bin': str(fake_dk),
+    })
+    assert res_direct['candidates'] == []
+    kept_dir = {k['rel']: k for k in res_direct['kept']}
+    assert 'protected_closed_worktree_bindings_unavailable' in kept_dir[f'{pref}/still-bound-snap']['reason_keys']
+
+
+def test_proc_net_unix_relative_socket_paths_protected_plan_and_apply(cluster, monkeypatch):
+    """Review #3670 NIT:
+    - `_load_live_unix_socket_paths` does NOT silently drop relative filesystem paths from
+      `/proc/net/unix` (e.g. a daemon that called `chdir()` then `bind()` with a relative path).
+    - `_find_live_unix_socket_reason` protects any candidate holding an `S_ISSOCK` matching a live
+      relative `/proc/net/unix` entry (bare filename, `./sub/name.sock`, `../dir/name.sock`, or
+      paths with spaces), fails closed on unreadable subdirs when relative sockets exist, and does
+      not falsely block sibling directories without matching `S_ISSOCK` files (or stale sockets).
+    - Verified BOTH with mocked `/proc/net/unix` (plan + mid-apply recheck) AND against the REAL
+      Linux kernel `/proc/net/unix` after `chdir()` -> relative `bind()` -> `chdir()` back!"""
+    tmp = cluster['tmp']
+    age_80h = FIXED_NOW.timestamp() - 80.0 * 3600.0
+
+    def _create_unix_sock_file(dir_path: Path, rel_name: str, *, keep_open: bool = False):
+        full = dir_path / rel_name
+        full.parent.mkdir(parents=True, exist_ok=True)
+        orig_cwd = os.getcwd()
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            os.chdir(full.parent)
+            sock.bind(full.name)
+            if keep_open:
+                sock.listen(1)
+        finally:
+            os.chdir(orig_cwd)
+        if keep_open:
+            return sock, full
+        sock.close()
+        return None, full
+
+    # 1. REAL Linux kernel `/proc/net/unix` verification (no monkeypatching of _PROC_NET_UNIX_PATH!).
+    real_cand = tmp / 'cuteafd-real-rel-cand'
+    real_clean = tmp / 'cuteafd-real-rel-clean'
+    real_cand.mkdir(parents=True)
+    real_clean.mkdir(parents=True)
+    live_sock, _ = _create_unix_sock_file(real_cand, 'ps_r3670_rel_test.sock', keep_open=True)
+    try:
+        real_socks, real_err = agent._load_live_unix_socket_paths()
+        assert real_err == ''
+        assert real_socks is not None
+        assert Path('ps_r3670_rel_test.sock') in real_socks
+        hit = agent._find_live_unix_socket_reason(real_cand, real_socks, real_err)
+        assert hit.startswith('live_unix_socket_in_use:'), hit
+        assert 'ps_r3670_rel_test.sock' in hit
+        assert agent._find_live_unix_socket_reason(real_clean, real_socks, real_err) == ''
+    finally:
+        live_sock.close()
+
+    # 2. End-to-end plan + mid-apply recheck with mocked `/proc/net/unix` relative entries.
+    remote_tmp = tmp / 'fake_rtmp_rel'
+    remote_var_tmp = tmp / 'fake_rvtmp_rel'
+    remote_tmp.mkdir(parents=True)
+    remote_var_tmp.mkdir(parents=True)
+
+    vt_rel_live = remote_var_tmp / 'cuteafd-vt-rel-live'
+    vt_rel_parent = remote_var_tmp / 'cuteafd-vt-rel-parent'
+    vt_rel_mid = remote_var_tmp / 'cuteafd-vt-rel-mid'
+    vt_regular_decoy = remote_var_tmp / 'cuteafd-vt-reg-decoy'
+    vt_stale_sock = remote_var_tmp / 'cuteafd-vt-stale-sock'
+    t_rel_live = remote_tmp / 'cuteafd-tmp-rel-live'
+    t_clean = remote_tmp / 'cuteafd-tmp-rel-clean'
+
+    for d in (vt_rel_live, vt_rel_parent, vt_rel_mid, vt_regular_decoy, vt_stale_sock, t_rel_live, t_clean):
+        _make_file(d / 'state.dat', age=age_80h)
+    _create_unix_sock_file(vt_rel_live, 'sub/my daemon.sock')
+    _create_unix_sock_file(vt_rel_parent, 'ipc.sock')
+    _create_unix_sock_file(vt_rel_mid, 'late_rel.sock')
+    # Regular file (NOT S_ISSOCK!) with the same name as a live relative socket must NOT falsely block!
+    _make_file(vt_regular_decoy / 'sub/my daemon.sock', age=age_80h, content=b'not a socket')
+    # Stale socket whose name is NOT in /proc/net/unix must NOT falsely block!
+    _create_unix_sock_file(vt_stale_sock, 'dead_unlisted.sock')
+    _create_unix_sock_file(t_rel_live, 'worker.sock')
+    for d in (vt_rel_live, vt_rel_parent, vt_rel_mid, vt_regular_decoy, vt_stale_sock, t_rel_live, t_clean):
+        _backdate_tree(d, age=age_80h)
+
+    proc_unix_file = tmp / 'proc_net_unix_rel'
+    proc_unix_file.write_text(
+        'Num       RefCount Protocol Flags    Type St Inode Path\n'
+        '0000000000000000: 00000002 00000000 00010000 0001 01 3001 ./sub/my daemon.sock\n'
+        '0000000000000000: 00000002 00000000 00010000 0001 01 3002 ../cuteafd-vt-rel-parent/ipc.sock\n'
+        '0000000000000000: 00000002 00000000 00010000 0001 01 3003 worker.sock\n',
+        encoding='utf-8',
+    )
+    monkeypatch.setattr(agent, '_PROC_NET_UNIX_PATH', str(proc_unix_file))
+
+    fake_dk = _make_fake_docker(tmp / 'dk_rel_unix', tmp / 'dk_rel_unix.json', [])
+    plan_file = tmp / 'rel_unix_plan.json'
+
+    def run_maxq(host: str, payload: dict, timeout: int) -> dict:
+        return agent.run_host_agent({
+            **payload, 'cache_root': str(cluster['remote_caches']['maxq']), 'docker_bin': str(fake_dk),
+        })
+
+    ec_p, rep_p = mh.run_multihost_gc(
+        cache_root=cluster['raptor_cache'], config_path=cluster['config'], hosts_spec='maxq',
+        older_than_hours=3.0, allow_busy=True, apply=False, plan_out=plan_file, now_utc=FIXED_NOW,
+        remote_runner=run_maxq, remote_tmp_root=remote_tmp, remote_var_tmp_root=remote_var_tmp,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_p == 0, rep_p
+    cand_rels = {c['rel'] for c in rep_p['hosts'][0]['candidates']}
+    assert cand_rels == {
+        'var-tmp-root/cuteafd-vt-rel-mid',
+        'var-tmp-root/cuteafd-vt-reg-decoy',
+        'var-tmp-root/cuteafd-vt-stale-sock',
+        'tmp-root/cuteafd-tmp-rel-clean',
+    }, cand_rels
+    kept_by_rel = {k['rel']: k for k in rep_p['hosts'][0]['kept']}
+    assert 'live_unix_socket_in_use' in kept_by_rel['var-tmp-root/cuteafd-vt-rel-live']['reason_keys']
+    assert 'live_unix_socket_in_use' in kept_by_rel['var-tmp-root/cuteafd-vt-rel-parent']['reason_keys']
+    assert 'live_unix_socket_in_use' in kept_by_rel['tmp-root/cuteafd-tmp-rel-live']['reason_keys']
+
+    # Mid-apply appearance of relative `late_rel.sock` in `/proc/net/unix` -> refused at apply recheck!
+    orig_load_socks = agent._load_live_unix_socket_paths
+    calls = {'n': 0}
+
+    def _inject_rel_on_recheck(proc_root=None):
+        calls['n'] += 1
+        if calls['n'] >= 2:
+            proc_unix_file.write_text(
+                'Num       RefCount Protocol Flags    Type St Inode Path\n'
+                '0000000000000000: 00000002 00000000 00010000 0001 01 3001 ./sub/my daemon.sock\n'
+                '0000000000000000: 00000002 00000000 00010000 0001 01 3002 ../cuteafd-vt-rel-parent/ipc.sock\n'
+                '0000000000000000: 00000002 00000000 00010000 0001 01 3003 worker.sock\n'
+                '0000000000000000: 00000002 00000000 00010000 0001 01 3004 late_rel.sock\n',
+                encoding='utf-8',
+            )
+        return orig_load_socks(proc_root=proc_root)
+
+    monkeypatch.setattr(agent, '_load_live_unix_socket_paths', _inject_rel_on_recheck)
+    ec_a, rep_a = mh.run_multihost_gc(
+        cache_root=cluster['raptor_cache'], config_path=cluster['config'], hosts_spec='maxq',
+        older_than_hours=3.0, allow_busy=True, apply=True, actor='agy', plan_in=plan_file,
+        now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+        remote_runner=run_maxq, remote_tmp_root=remote_tmp, remote_var_tmp_root=remote_var_tmp,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_a == 0, rep_a
+    assert rep_a['hosts'][0]['errors'] == []
+    assert not vt_regular_decoy.exists()
+    assert not vt_stale_sock.exists()
+    assert not t_clean.exists()
+    assert (vt_rel_live / 'state.dat').is_file()
+    assert (vt_rel_parent / 'state.dat').is_file()
+    assert (vt_rel_mid / 'state.dat').is_file()
+    assert (t_rel_live / 'state.dat').is_file()
+    kept_a = {k['rel']: k for k in rep_a['hosts'][0]['kept']}
+    assert 'rechecked_live_unix_socket_in_use' in kept_a['var-tmp-root/cuteafd-vt-rel-mid']['reason_keys']
+
+    # Unreadable subdir when live relative sockets exist -> fails closed!
+    if os.getuid() != 0:
+        unreadable_dir = tmp / 'cuteafd-rel-unreadable'
+        secret_sub = unreadable_dir / 'locked'
+        secret_sub.mkdir(parents=True)
+        secret_sub.chmod(0o000)
+        try:
+            socks_r, err_r = orig_load_socks()
+            reason_u = agent._find_live_unix_socket_reason(unreadable_dir, socks_r, err_r)
+            assert reason_u.startswith('live_unix_socket_in_use:relative_scan_unreadable:'), reason_u
+        finally:
+            secret_sub.chmod(0o755)
 

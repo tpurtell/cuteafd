@@ -1935,9 +1935,12 @@ def _load_live_unix_socket_paths(
 ) -> tuple[frozenset[Path] | None, str]:
     """Parse ``/proc/net/unix`` and return ``(live_filesystem_socket_paths, err_reason)``.
 
-    Extracts the 8th+ path column from every socket row, ignoring empty paths,
-    abstract sockets starting with ``@``, and non-absolute paths. Records both
-    normalized lexical paths and safely resolved ``realpath`` forms.
+    Extracts the 8th+ path column from every socket row, ignoring empty paths and
+    abstract sockets starting with ``@``. For absolute filesystem paths, records both
+    normalized lexical paths and safely resolved ``realpath`` forms. For relative
+    filesystem paths (e.g. a daemon that called ``bind()`` with a relative path after
+    ``chdir()``), preserves the normalized relative ``Path`` so candidates containing
+    a matching ``S_ISSOCK`` entry are protected.
 
     Fails closed (returns ``(None, 'unix_sockets_unreadable:...')``) if the file
     cannot be read.
@@ -1963,19 +1966,137 @@ def _load_live_unix_socket_paths(
         if parts[0].lower() == 'num':
             continue
         sock_raw = parts[7]
-        if not sock_raw or sock_raw.startswith('@') or not sock_raw.startswith('/'):
+        if not sock_raw or sock_raw.startswith('@'):
             continue
         norm_str = os.path.normpath(sock_raw)
-        if not norm_str.startswith('/'):
+        if not norm_str:
             continue
-        paths.add(Path(norm_str))
-        try:
-            real_str = os.path.realpath(norm_str)
-        except OSError:
-            real_str = ''
-        if real_str and real_str.startswith('/'):
-            paths.add(Path(real_str))
+        if sock_raw.startswith('/'):
+            if not norm_str.startswith('/'):
+                continue
+            paths.add(Path(norm_str))
+            try:
+                real_str = os.path.realpath(norm_str)
+            except OSError:
+                real_str = ''
+            if real_str and real_str.startswith('/'):
+                paths.add(Path(real_str))
+        else:
+            paths.add(Path(norm_str))
     return frozenset(paths), ''
+
+
+def _find_live_relative_unix_socket_reason(
+    entry: Path,
+    real_entry: Path,
+    norm_entry: Path,
+    rel_socks: list[Path],
+    *,
+    max_depth: int = 32,
+    max_entries: int = 100_000,
+) -> str:
+    """Protect ``entry`` if it holds any ``S_ISSOCK`` matching a live relative ``/proc/net/unix`` path."""
+    rel_patterns: list[tuple[Path, tuple[str, ...]]] = [
+        (rs, tuple(part for part in rs.parts if part not in ('', '.', '..')))
+        for rs in rel_socks
+    ]
+
+    def _match_sock(rel_parts: tuple[str, ...]) -> Path | None:
+        cand_real = real_entry.parts + rel_parts
+        cand_norm = norm_entry.parts + rel_parts
+        leaf_name = rel_parts[-1] if rel_parts else real_entry.name
+        for raw_rs, tail in rel_patterns:
+            if not tail:
+                return raw_rs
+            tlen = len(tail)
+            if (
+                (len(cand_real) >= tlen and cand_real[-tlen:] == tail)
+                or (len(cand_norm) >= tlen and cand_norm[-tlen:] == tail)
+                or leaf_name == tail[-1]
+            ):
+                return raw_rs
+        return None
+
+    try:
+        top_st = os.lstat(entry)
+    except FileNotFoundError:
+        return ''
+    except OSError as error:
+        return f'live_unix_socket_in_use:relative_scan_unreadable:{error}'
+    if stat.S_ISLNK(top_st.st_mode):
+        return ''
+    if stat.S_ISSOCK(top_st.st_mode):
+        matched = _match_sock(())
+        if matched is not None:
+            return f'live_unix_socket_in_use:{entry} (relative:{matched})'
+        return ''
+    if not stat.S_ISDIR(top_st.st_mode):
+        return ''
+
+    root_dev = top_st.st_dev
+    try:
+        root_fd = os.open(entry, _DIR_OPEN_FLAGS)
+    except FileNotFoundError:
+        return ''
+    except OSError as error:
+        return f'live_unix_socket_in_use:relative_scan_unreadable:{error}'
+
+    visited = 0
+    stack: list[tuple[int, tuple[str, ...], int]] = [(root_fd, (), 0)]
+    try:
+        while stack:
+            cur_fd, cur_parts, depth = stack.pop()
+            try:
+                try:
+                    sc_entries = sorted(os.scandir(cur_fd), key=lambda d: d.name)
+                except OSError as error:
+                    return f'live_unix_socket_in_use:relative_scan_unreadable:{error}'
+                for de in sc_entries:
+                    visited += 1
+                    if visited > max_entries:
+                        return 'live_unix_socket_in_use:relative_scan_limit_exceeded'
+                    try:
+                        st_c = os.lstat(de.name, dir_fd=cur_fd)
+                    except FileNotFoundError:
+                        continue
+                    except OSError as error:
+                        return f'live_unix_socket_in_use:relative_scan_unreadable:{error}'
+                    if stat.S_ISLNK(st_c.st_mode):
+                        continue
+                    child_parts = cur_parts + (de.name,)
+                    if stat.S_ISSOCK(st_c.st_mode):
+                        matched = _match_sock(child_parts)
+                        if matched is not None:
+                            return f'live_unix_socket_in_use:{entry.joinpath(*child_parts)} (relative:{matched})'
+                    elif stat.S_ISDIR(st_c.st_mode):
+                        if st_c.st_dev != root_dev:
+                            return 'live_unix_socket_in_use:relative_scan_cross_device_mount'
+                        if depth >= max_depth:
+                            return 'live_unix_socket_in_use:relative_scan_depth_exceeded'
+                        try:
+                            child_fd = os.open(de.name, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+                        except FileNotFoundError:
+                            continue
+                        except OSError as error:
+                            return f'live_unix_socket_in_use:relative_scan_unreadable:{error}'
+                        try:
+                            cst = os.fstat(child_fd)
+                        except OSError as error:
+                            os.close(child_fd)
+                            return f'live_unix_socket_in_use:relative_scan_unreadable:{error}'
+                        if cst.st_dev != root_dev:
+                            os.close(child_fd)
+                            return 'live_unix_socket_in_use:relative_scan_cross_device_mount'
+                        stack.append((child_fd, child_parts, depth + 1))
+            finally:
+                os.close(cur_fd)
+    finally:
+        for rem_fd, _, _ in stack:
+            try:
+                os.close(rem_fd)
+            except OSError:
+                pass
+    return ''
 
 
 def _find_live_unix_socket_reason(
@@ -1988,9 +2109,18 @@ def _find_live_unix_socket_reason(
         return unix_sockets_err or 'unix_sockets_unreadable'
     real_entry = real(entry)
     norm_entry = Path(os.path.normpath(str(entry)))
+    abs_socks: list[Path] = []
+    rel_socks: list[Path] = []
     for sock_path in sorted(live_unix_sockets):
+        if sock_path.is_absolute():
+            abs_socks.append(sock_path)
+        else:
+            rel_socks.append(sock_path)
+    for sock_path in abs_socks:
         if inside(sock_path, real_entry) or (norm_entry != real_entry and inside(sock_path, norm_entry)):
             return f'live_unix_socket_in_use:{sock_path}'
+    if rel_socks:
+        return _find_live_relative_unix_socket_reason(entry, real_entry, norm_entry, rel_socks)
     return ''
 
 
@@ -6737,6 +6867,18 @@ def _check_cuteafd_snapshot_path(entry: Path) -> str:
         os.close(dir_fd)
 
 
+def _check_closed_worktree_binding(
+    entry: Path,
+    closed_worktree_names: set[str] | frozenset[str] | None,
+) -> str:
+    """Verify a G13a candidate binds explicitly to a closed PeerSwarm item/worktree DB record."""
+    if closed_worktree_names is None:
+        return 'protected: closed_worktree_bindings_unavailable'
+    if entry.name in closed_worktree_names or str(real(entry)) in closed_worktree_names:
+        return ''
+    return 'not_bound_to_closed_worktree'
+
+
 def _scan_protected_content_markers(
     entry: Path,
     *,
@@ -11196,6 +11338,7 @@ def _plan_host_filesystem(
     remote_var_tmp_root: Path | None = None,
     remote_worktree_extra_roots: tuple[Path, ...] = (),
     active_job_unit_bases: set[str] | frozenset[str] | None = None,
+    closed_worktree_names: set[str] | frozenset[str] | None = None,
     older_hours: float = 24.0,
     surviving_container_instances: set[str] | frozenset[str] = frozenset(),
     superseded_wip_slots: list[dict] | None = None,
@@ -12417,14 +12560,13 @@ def _plan_host_filesystem(
             if active_tag not in cand.reasons:
                 cand.reasons.append(active_tag)
         if kind == 'remote_worktree_extra':
-            if item_policy is None:
+            bind_err = _check_closed_worktree_binding(entry, closed_worktree_names)
+            if bind_err:
+                cand.reasons.append(bind_err)
+            elif item_policy is None:
                 cand.reasons.append('protected: item_policy_unavailable')
             else:
-                closed_hits = sorted(cand_ids & closed_item_ids)
-                if not closed_hits:
-                    cand.reasons.append('protected: worktree_extra_requires_closed_item_id')
-                else:
-                    sec_meta['item_id'] = closed_hits[0]
+                sec_meta['closed_worktree_binding'] = entry.name
         elif kind == 'remote_var_tmp' and cand_ids:
             if item_policy is None:
                 cand.reasons.append('protected: item_policy_unavailable')
@@ -12587,7 +12729,7 @@ def _plan_host_filesystem(
             )
             (kept if cand.reasons else reclaimable).append(cand)
 
-    # 10f. G13a: Explicit remote_nogit_gc_roots (CuteAFD snapshot, closed item ID, NOGIT + no nested .git, same-UID, >=72h).
+    # 10f. G13a: Explicit remote_nogit_gc_roots (CuteAFD snapshot, closed DB worktree binding, NOGIT + no nested .git, same-UID, >=72h).
     for wt_extra_root in real_wt_extra_roots:
         try:
             wt_entries = sorted(wt_extra_root.iterdir())
@@ -14361,6 +14503,16 @@ def run_host_agent(payload: dict) -> dict:
         if isinstance(raw_active_unit_bases, (list, tuple))
         else None
     )
+    raw_closed_wt_names = payload.get('closed_worktree_names')
+    closed_worktree_names: set[str] | None = (
+        {
+            str(n).strip()
+            for n in raw_closed_wt_names
+            if isinstance(n, str) and str(n).strip()
+        }
+        if isinstance(raw_closed_wt_names, (list, tuple))
+        else None
+    )
     raw_approved_image_tags = payload.get('approved_image_tags')
     approved_image_tags: dict[str, str] | None = None
     if isinstance(raw_approved_image_tags, dict):
@@ -14829,6 +14981,7 @@ def run_host_agent(payload: dict) -> dict:
                     remote_var_tmp_root=remote_var_tmp_root,
                     remote_worktree_extra_roots=remote_worktree_extra_roots,
                     active_job_unit_bases=active_job_unit_bases,
+                    closed_worktree_names=closed_worktree_names,
                     older_hours=older_hours,
                     surviving_container_instances=set(surviving_wip_instances.keys()),
                     superseded_wip_slots=superseded_wip_slots,
@@ -15576,6 +15729,7 @@ def run_host_agent(payload: dict) -> dict:
                     remote_var_tmp_root=remote_var_tmp_root,
                     remote_worktree_extra_roots=remote_worktree_extra_roots,
                     active_job_unit_bases=active_job_unit_bases,
+                    closed_worktree_names=closed_worktree_names,
                     older_hours=older_hours,
                     surviving_container_instances=set(post_wip_instances.keys()),
                     superseded_wip_slots=superseded_wip_slots,
@@ -15909,7 +16063,10 @@ def run_host_agent(payload: dict) -> dict:
                         # Re-verify clone-base, sealed-successor, content markers, wip-slots, and git-checkout invariants right before removal.
                         re_extra_reason = ''
                         if cand.kind == 'remote_worktree_extra':
-                            if item_policy is None:
+                            re_bind_err = _check_closed_worktree_binding(cand.path, closed_worktree_names)
+                            if re_bind_err:
+                                re_extra_reason = re_bind_err
+                            elif item_policy is None:
                                 re_extra_reason = 'protected: item_policy_unavailable'
                             else:
                                 re_ids = _extract_candidate_item_ids(cand.path.name)
@@ -15917,8 +16074,6 @@ def run_host_agent(payload: dict) -> dict:
                                     re_extra_reason = f'active_open_item:#{sorted(re_ids & open_item_ids)[0]}'
                                 elif re_ids & active_item_ids:
                                     re_extra_reason = f'active_item:#{sorted(re_ids & active_item_ids)[0]}'
-                                elif not (re_ids & closed_item_ids):
-                                    re_extra_reason = 'protected: worktree_extra_requires_closed_item_id'
                             if not re_extra_reason and target_fd is not None:
                                 re_extra_reason = _check_cuteafd_snapshot_at(target_fd)
                             if not re_extra_reason:

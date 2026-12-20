@@ -75,6 +75,59 @@ DEFAULT_REMOTE_TMP_ROOT = '/tmp'
 DEFAULT_REMOTE_VAR_TMP_ROOT = '/var/tmp'
 WIP_SLOT_MIN_RECENT_SECS = 24.0 * 3600.0
 CLOSED_ITEM_STATUSES = frozenset({'done', 'closed', 'cancelled'})
+_CLOSED_WORKTREE_STATUSES = CLOSED_ITEM_STATUSES | frozenset({'removed', 'deleted', 'pruned'})
+_PROTECTED_WORKTREE_BINDING_NAMES = frozenset({
+    '.', '..', 'dev', 'main', 'master', 'head', 'origin', 'upstream',
+    'work', 'tasks', 'peers', 'cuteafd', 'peerswarm', 'peerswarm.state',
+    'cute-worktrees', 'worktrees', 'caches', 'builds', 'scratch', 'tmp',
+})
+
+
+def _binding_basename_from_branch(raw_branch: object) -> str:
+    """Extract the verified leaf directory basename from a PeerSwarm Git branch name."""
+    if not isinstance(raw_branch, str):
+        return ''
+    text = raw_branch.strip()
+    if not text:
+        return ''
+    if text.startswith('refs/heads/'):
+        text = text[len('refs/heads/'):]
+    elif text.startswith('refs/remotes/'):
+        text = text[len('refs/remotes/'):]
+    text = text.rstrip('/')
+    if not text:
+        return ''
+    leaf = text.rsplit('/', 1)[-1].strip()
+    if (
+        not leaf
+        or '/' in leaf
+        or '\\' in leaf
+        or '\x00' in leaf
+        or leaf.startswith('.')
+        or leaf.lower() in _PROTECTED_WORKTREE_BINDING_NAMES
+    ):
+        return ''
+    return leaf
+
+
+def _binding_basename_from_path(raw_path: object) -> str:
+    """Extract the verified directory basename from a PeerSwarm worktree/task path."""
+    if not isinstance(raw_path, str):
+        return ''
+    text = raw_path.strip().rstrip('/')
+    if not text:
+        return ''
+    leaf = os.path.basename(os.path.normpath(text)).strip()
+    if (
+        not leaf
+        or '/' in leaf
+        or '\\' in leaf
+        or '\x00' in leaf
+        or leaf.startswith('.')
+        or leaf.lower() in _PROTECTED_WORKTREE_BINDING_NAMES
+    ):
+        return ''
+    return leaf
 _BUILDS_TASK_PATH_RE = re.compile(r'/builds/([A-Za-z0-9][A-Za-z0-9_.-]*)(?=/|$)')
 _JOB_SCRIPT_EXTENSIONS = host_agent._JOB_SCRIPT_EXTENSIONS
 _JOB_SCRIPT_MAX_BYTES = host_agent._JOB_SCRIPT_MAX_BYTES
@@ -188,6 +241,7 @@ class PeerswarmLiveness:
     active_item_ids: set[int] = field(default_factory=set)
     active_job_workdirs: set[str] = field(default_factory=set)
     active_job_unit_bases: set[str] | None = None
+    closed_worktree_names: set[str] | None = None
     worktree_item_ids: dict[str, int | None] = field(default_factory=dict)
     script_scan_failures: list[dict] = field(default_factory=list)
     remote_script_jobs_by_host: dict[str, list[dict]] = field(default_factory=dict)
@@ -2177,6 +2231,7 @@ def load_peerswarm_liveness(
                     'item_id': ej_item,
                 }
 
+        active_ticket_wt_names: set[str] = set()
         for row in t_rows:
             rec = dict(zip(query_cols, row))
             seq = int(rec['seq'])
@@ -2308,6 +2363,9 @@ def load_peerswarm_liveness(
 
             paths: list[str] = []
             tokens: list[str] = [t for t in (task, branch) if t]
+            for t_wt_name in (_binding_basename_from_branch(branch), _binding_basename_from_path(task)):
+                if t_wt_name:
+                    active_ticket_wt_names.add(t_wt_name)
             extra_text = [command]
             ticket_workdir = next((lj['workdir'] for lj in linked_jobs if lj.get('workdir')), '')
             if not ticket_workdir and rec.get('pid') is not None:
@@ -2470,7 +2528,14 @@ def load_peerswarm_liveness(
             add_ref(hosts, ref)
             liveness.global_active_refs.append(ref)
 
-        # 3. PeerSwarm PM tables (items, merges, reviews, subagents) — FAIL CLOSED on missing columns/errors (I5).
+        # 3. PeerSwarm PM tables (items, merges, reviews, subagents, worktrees) — FAIL CLOSED on missing columns/errors (I5).
+        closed_wt_candidates: set[str] | None = None
+        excluded_wt_names: set[str] = set(active_ticket_wt_names)
+        for active_wd in liveness.active_job_workdirs:
+            wd_name = _binding_basename_from_path(active_wd)
+            if wd_name:
+                excluded_wt_names.add(wd_name)
+
         if 'items' in tables:
             icols = _table_columns(conn, 'items')
             req_i = {'id', 'status', 'worktree_path', 'branch'}
@@ -2484,15 +2549,25 @@ def load_peerswarm_liveness(
                 i_rows = conn.execute(f'SELECT {i_select} FROM items').fetchall()
             except sqlite3.Error as error:
                 raise LivenessError(f'failed querying items table: {error}') from error
+            closed_wt_candidates = set()
             for row in i_rows:
                 iid, istatus, wp, br = row[0], row[1], row[2], row[3]
                 iid_int = int(iid)
                 if has_owner_peer and row[4] and str(row[4]).strip():
                     liveness.item_owner_by_id[iid_int] = str(row[4]).strip().lower()
+                item_wt_names = [
+                    nm for nm in (_binding_basename_from_branch(br), _binding_basename_from_path(wp))
+                    if nm
+                ]
                 if str(istatus or '').strip().lower() in CLOSED_ITEM_STATUSES:
                     liveness.closed_item_ids.add(iid_int)
+                    if iid_int in liveness.active_item_ids:
+                        excluded_wt_names.update(item_wt_names)
+                    else:
+                        closed_wt_candidates.update(item_wt_names)
                     continue
                 liveness.open_item_ids.add(iid_int)
+                excluded_wt_names.update(item_wt_names)
                 paths = [str(wp)] if wp else []
                 tokens = [str(br)] if br else []
                 if paths or tokens:
@@ -2515,6 +2590,9 @@ def load_peerswarm_liveness(
                 raise LivenessError(f'failed querying merges table: {error}') from error
             for mid, br in m_rows:
                 if br:
+                    m_name = _binding_basename_from_branch(br)
+                    if m_name:
+                        excluded_wt_names.add(m_name)
                     liveness.global_active_refs.append({
                         'label': f'active_merge:#{mid}', 'paths': [], 'tokens': [str(br)], 'text': '',
                     })
@@ -2542,6 +2620,9 @@ def load_peerswarm_liveness(
                     r_iid = _parse_positive_item_id(row_r[3])
                     if r_iid is not None and r_iid in liveness.closed_item_ids:
                         continue
+                r_name = _binding_basename_from_branch(br)
+                if r_name:
+                    excluded_wt_names.add(r_name)
                 paths = [str(ap)] if ap else []
                 tokens = [str(br)] if br else []
                 if paths or tokens:
@@ -2564,6 +2645,9 @@ def load_peerswarm_liveness(
                 raise LivenessError(f'failed querying subagents table: {error}') from error
             for sid, wp in s_rows:
                 if wp:
+                    s_name = _binding_basename_from_path(wp)
+                    if s_name:
+                        excluded_wt_names.add(s_name)
                     liveness.global_active_refs.append({
                         'label': f'active_subagent:#{sid}', 'paths': [str(wp)], 'tokens': [], 'text': '',
                     })
@@ -2575,11 +2659,52 @@ def load_peerswarm_liveness(
                 raise LivenessError(
                     f'PeerSwarm worktrees table missing required columns {sorted(req_w - wcols)}: {db_path}'
                 )
+            has_w_branch = 'branch' in wcols
+            has_w_task_slug = 'task_slug' in wcols
+            has_w_status = 'status' in wcols
+            w_select = ['path', 'item_id']
+            if has_w_branch:
+                w_select.append('branch')
+            if has_w_task_slug:
+                w_select.append('task_slug')
+            if has_w_status:
+                w_select.append('status')
             try:
-                w_rows = conn.execute('SELECT path, item_id FROM worktrees').fetchall()
+                w_rows = conn.execute(f'SELECT {", ".join(w_select)} FROM worktrees').fetchall()
             except sqlite3.Error as error:
                 raise LivenessError(f'failed querying worktrees table: {error}') from error
-            liveness.worktree_item_ids = _build_worktree_item_map(w_rows)
+            liveness.worktree_item_ids = _build_worktree_item_map((r[0], r[1]) for r in w_rows)
+            idx_br = w_select.index('branch') if has_w_branch else -1
+            idx_slug = w_select.index('task_slug') if has_w_task_slug else -1
+            idx_st = w_select.index('status') if has_w_status else -1
+            for w_row in w_rows:
+                w_path = w_row[0]
+                w_iid = _parse_positive_item_id(w_row[1])
+                w_path_name = _binding_basename_from_path(w_path)
+                w_br_name = _binding_basename_from_branch(w_row[idx_br]) if idx_br >= 0 else ''
+                w_slug_name = _binding_basename_from_path(w_row[idx_slug]) if idx_slug >= 0 else ''
+                w_st_norm = str(w_row[idx_st] or '').strip().lower() if idx_st >= 0 else ''
+                w_status_active = bool(w_st_norm) and w_st_norm not in _CLOSED_WORKTREE_STATUSES
+                is_closed_wt = (
+                    not w_status_active
+                    and w_iid is not None
+                    and w_iid in liveness.closed_item_ids
+                    and w_iid not in liveness.active_item_ids
+                )
+                if is_closed_wt:
+                    if closed_wt_candidates is not None:
+                        for nm in (w_path_name, w_br_name):
+                            if nm:
+                                closed_wt_candidates.add(nm)
+                else:
+                    for nm in (w_path_name, w_br_name, w_slug_name):
+                        if nm:
+                            excluded_wt_names.add(nm)
+
+        if closed_wt_candidates is not None:
+            liveness.closed_worktree_names = closed_wt_candidates - excluded_wt_names
+        else:
+            liveness.closed_worktree_names = None
     finally:
         conn.close()
 
@@ -4536,7 +4661,8 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
                             'noatime_mount_cannot_verify_usage', 'mount_options_unreadable',
                             'active_job_unit', 'locked_by_active_remote_launcher',
                             'different_owner_uid', 'active_open_item', 'active_item',
-                            'not_cuteafd_snapshot', 'live_unix_socket_in_use', 'unix_sockets_unreadable',
+                            'not_cuteafd_snapshot', 'not_bound_to_closed_worktree',
+                            'live_unix_socket_in_use', 'unix_sockets_unreadable',
                             'wip_liveness_incomplete', 'container_removed_this_run',
                             'active_script_scan_incomplete', 'protected:',
                             'locked by active wip-cards',
@@ -5183,6 +5309,11 @@ def run_multihost_gc(
             'active_job_unit_bases': (
                 sorted(cur_liveness.active_job_unit_bases)
                 if cur_liveness.active_job_unit_bases is not None
+                else None
+            ),
+            'closed_worktree_names': (
+                sorted(cur_liveness.closed_worktree_names)
+                if cur_liveness.closed_worktree_names is not None
                 else None
             ),
             'work_gc_lock_path': str(inventory.state_dir / 'work' / 'gc.lock') if spec.is_local else None,
