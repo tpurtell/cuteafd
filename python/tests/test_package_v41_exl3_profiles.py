@@ -233,6 +233,9 @@ class PackageProfileTests(unittest.TestCase):
                        'wire_input', 'ws_input_stages', 'ws_dynamic_tiles', 'activation',
                        'row_addresses', 'codebook', 'activations',
                        'shared_fc1_rotation', 'broadcast_suh', 'mul1_routed_decode'}
+            if fitq_q_a8 and role == 'coordinator' and options.get('activations') == 'a8':
+                allowed.add('fitq_q_geometry')
+                self.assertEqual(options['fitq_q_geometry'], geometry)
             if geometry == 'ergo':
                 allowed.add('fc2_dtype')
             if hy4f_live_core and capacity == 80:
@@ -241,7 +244,7 @@ class PackageProfileTests(unittest.TestCase):
                                  'unexpected option consumed by the fake export')
             if 'fitq_srow_bytes' in options:
                 meta['fitq_srow_bytes'] = options['fitq_srow_bytes']
-            meta['swiglu_limit'] = options.get('swiglu_limit', 10.0)
+            meta['swiglu_limit'] = options.get('swiglu_limit', package.swiglu_limit(geometry))
             if 'activation' in options:
                 meta['activation'] = options['activation']
             if 'fc2_dtype' in options:

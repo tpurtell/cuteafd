@@ -2216,7 +2216,7 @@ def build(args: argparse.Namespace) -> None:
                     # One SUH for all experts, separate gate/up INT8 rows (single up row when ungated).
                     a8_opts = dict(hidden=hidden, codebook=codebook, swiglu_limit=swiglu_limit(geometry),
                                    warp_specialized=True, route_block=64, ws_dynamic_tiles=True,
-                                   activations='a8', broadcast_suh=True)
+                                   activations='a8', broadcast_suh=True, fitq_q_geometry=geometry)
                     if activation(geometry) != 'silu':
                         a8_opts['activation'] = activation(geometry)
                     if activation(geometry) in UNGATED_ACTIVATIONS:

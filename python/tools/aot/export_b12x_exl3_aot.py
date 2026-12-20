@@ -469,7 +469,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
            codebook: str = "mcg", activations: str = "a16",
            fitq_srow_bytes: int | None = None, ling_identity=None, fc2_dtype: str = "fp16",
            shared_fc1_rotation: bool = False, broadcast_suh: bool = False,
-           mul1_routed_decode: bool = False, live_sum: bool = False, live_core: bool = False) -> dict:
+           mul1_routed_decode: bool = False, live_sum: bool = False, live_core: bool = False,
+           fitq_q_geometry: str | None = None) -> dict:
     validate_srow(codebook, bits, fitq_srow_bytes)
     if ling_identity is not None:
         from ling3_decode_package import LingDecodeIdentity
@@ -560,8 +561,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
                     raise ValueError("FITQ Q WS A8 requires one SUH for every expert (no PerExpertGU)")
                 # GLM Flash uses the same gated WS kernel as Qwen4, with
                 # the gate/up input clamp enabled before SiLU (#828).
-                glm_flash = (hidden, experts, topk) == (4096, 288, 8) and intermediate in (2048, 1024)
-                if glm_flash:
+                # Dimensions alone do not identify a model’s activation policy.
+                if fitq_q_geometry == "glmf":
                     valid_act = activation == "silu" and swiglu_limit == 10.0 and fitq_srow_bytes == 4
                 else:
                     valid_act = (
@@ -999,6 +1000,7 @@ def main() -> None:
                         help="FITQ WS prefill activations: a8 = #490 INT8 fused direct-reduce (default: a16)")
     parser.add_argument("--shared-fc1-rotation", action="store_true",
                         help="A8: one INT8 row per token for both FC1 projections (needs one SUH for every expert)")
+    parser.add_argument("--fitq-q-geometry", help="FITQ Q coordinator A8 geometry (glmf requires the SiLU clamp at 10)")
     parser.add_argument("--broadcast-suh", action="store_true",
                         help="A8: one INT8 row per token and FC1 projection (needs one SUH for every expert)")
     parser.add_argument("--mul1-routed-decode", action="store_true",
@@ -1021,7 +1023,7 @@ def main() -> None:
            row_addresses=args.row_addresses, codebook=args.codebook, fitq_srow_bytes=args.fitq_srow_bytes,
            activations=args.activations, fc2_dtype=args.fc2_dtype,
            shared_fc1_rotation=args.shared_fc1_rotation, broadcast_suh=args.broadcast_suh,
-           mul1_routed_decode=args.mul1_routed_decode)
+           mul1_routed_decode=args.mul1_routed_decode, fitq_q_geometry=args.fitq_q_geometry)
     if torch.cuda.is_initialized():
         raise RuntimeError("offline EXL3 export initialized CUDA")
 

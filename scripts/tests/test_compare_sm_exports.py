@@ -2665,6 +2665,20 @@ def test_fitq_q_exports_a8_only_with_its_flag(monkeypatch, tmp_path, bits, q_a8,
     assert sorted(construction for _, construction in recorded) == sorted(shipped)
 
 
+def test_glmf_fitq_q_clamp_requires_explicit_geometry(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+    monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", Mock())
+    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", Mock())
+    exporter = compare_sm.load_file("glmf_clamp_exporter", ROOT / "python/tools/aot/export_b12x_exl3_aot.py")
+    # Identical dimensions do not grant another geometry GLM Flash's clamped SiLU.
+    for geometry, limit in ((None, 10.0), ("qwen4moe", 10.0), ("glmf", None)):
+        with pytest.raises(ValueError, match="FP32 SiLU or clamped_relu2 coordinator prefill"):
+            exporter.export(tmp_path, 2048, 288, 1024, (2020, 2030), "packed", topk=8,
+                            output_dtype="fp32", hidden=4096, route_block=64, warp_specialized=True,
+                            codebook="fitq", activations="a8", broadcast_suh=True, fitq_srow_bytes=4,
+                            swiglu_limit=limit, fitq_q_geometry=geometry)
+
+
 @pytest.mark.parametrize("q_a8", [False, True])
 def test_glmf_fitq_q_prefill_preserves_clamp_in_both_exporters(monkeypatch, tmp_path, q_a8):
     extra = ["--geometry", "glmf", "--bits", "2020,2030", "--capacities", "128,1024,4096",
@@ -2678,6 +2692,7 @@ def test_glmf_fitq_q_prefill_preserves_clamp_in_both_exporters(monkeypatch, tmp_
     for width, experts, rows, topk, dtype, bits, options in siblings:
         assert width in (1024, 2048) and rows in (1024, 4096)
         assert (experts, topk, dtype) == (288, 8, "fp32")
+        assert options["fitq_q_geometry"] == "glmf"
         assert options["swiglu_limit"] == 10.0 and options["broadcast_suh"] is True
 
 

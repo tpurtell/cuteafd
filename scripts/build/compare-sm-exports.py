@@ -988,7 +988,7 @@ def _export_exl3(extra, output, compute=None):
                 recorded_construction(export, output / profile / f"m{rows}-a8", width, experts, rows, bits, "auto", topk,
                        dtype, **srow, compile_only=True, hidden=options["hidden"], codebook=codebook,
                        swiglu_limit=package.swiglu_limit(geometry), warp_specialized=True, route_block=64,
-                       ws_dynamic_tiles=True, activations="a8", broadcast_suh=True)
+                       ws_dynamic_tiles=True, activations="a8", broadcast_suh=True, fitq_q_geometry=geometry)
             elif (not fitq_q or q_a8) and a8 is not None and a8(role, profile, codebook, compact, default_options):
                 a8_options = getattr(package, "fitq_ws_a8_options",
                                      lambda _role, options: {**options, "activations": "a8"})
