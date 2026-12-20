@@ -274,6 +274,11 @@ pub trait Family: Sync {
     fn spark_decode(&self) -> Option<super::spark_executions::SparkDecode> { None }
     /// How the executor feeds the single Spark prefill owner.
     fn detect(&self, checkpoint: &Checkpoint) -> bool;
+    /// Dense FITQ weights use each family's existing shape and partition rules.
+    /// None leaves the layout unpriced when the family has no such rules.
+    fn fitq2_dense_slices(&self, _view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+        _ranks: usize, _attention: cuteafd_loader_placement::placement::AttentionPlacement)
+        -> anyhow::Result<Option<super::fitq2::DenseSlices>> { Ok(None) }
     fn runtime(&self) -> RuntimeStatus;
     /// Runtime reserves a shared host embedding cache via `with_media_headroom`
     /// when a bundled media tower is admitted.

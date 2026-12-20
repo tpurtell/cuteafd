@@ -11,9 +11,18 @@ pub fn generate(dir: &Path, split: bool) -> Value {
     generate_with(dir, split, |_| {})
 }
 pub(super) fn generate_with(dir: &Path, split: bool, edit: impl Fn(&mut Value)) -> Value {
+    generate_shape(dir, split, 128, edit)
+}
+
+/// A packed matrix with enough output rows to split both gate and up on TP2.
+pub fn generate_fused(dir: &Path) -> Value {
+    generate_shape(dir, true, 512, |_| {})
+}
+
+fn generate_shape(dir: &Path, split: bool, n: usize, edit: impl Fn(&mut Value)) -> Value {
     let names = json!({"embedding":"embed_tokens","head":"lm_head","layers":"model.layers","experts":"experts"});
     let mut tensors = json!({
-        "model.layers.0.q_proj.weight":{"kind":"packed","layer":0,"role":"q_proj","shape":[128,256],"shard":0,"parts":{"streams":"a","s_row":"b","out_signs":"c"},"rot_in":128,"rot_out":128,"sign_in":"input","tile_order":"input_major","code":"fq6","effort":"default","unit":f32::from_bits(0x3d116618) as f64},
+        "model.layers.0.q_proj.weight":{"kind":"packed","layer":0,"role":"q_proj","shape":[n,256],"shard":0,"parts":{"streams":"a","s_row":"b","out_signs":"c"},"rot_in":128,"rot_out":128,"sign_in":"input","tile_order":"input_major","code":"fq6","effort":"default","unit":f32::from_bits(0x3d116618) as f64},
         "model.layers.0.k_proj.weight":{"kind":"plain8","layer":0,"role":"k_proj","shape":[128,256],"shard":0,"parts":{"u8":"d","s_row":"e","out_signs":"f"},"rot_in":128,"rot_out":128,"sign_in":"input"},
         "input":{"kind":"signs","n":256,"block":128,"shape":[256],"layer":0,"role":"signs","shard":0,"parts":{"bits":"g"}},
         "model.norm.weight":{"kind":"exact","dtype":"BF16","shape":[256],"layer":-1,"role":"norm","shard":0,"parts":{"data":"h"}}
@@ -32,12 +41,12 @@ pub(super) fn generate_with(dir: &Path, split: bool, edit: impl Fn(&mut Value)) 
         let mut header = json!({"__metadata__":{"format":"fitq","version":VERSION,"tile_order":"input_major","manifest":MANIFEST}});
         let mut end = 0usize;
         for (key, dtype, shape, len) in [
-            ("a", "U32", vec![16, 8, 48], 24576),
-            ("b", "F32", vec![128], 512),
+            ("a", "U32", vec![16, n / 16, 48], n * 192),
+            ("b", "F32", vec![n], n * 4),
             ("d", "U8", vec![128, 256], 32768),
             ("e", "F32", vec![128], 512),
             ("h", "BF16", vec![256], 512),
-            ("c", "U32", vec![4], 16),
+            ("c", "U32", vec![n / 32], n / 8),
             ("f", "U32", vec![4], 16),
             ("g", "U32", vec![8], 32),
         ] {

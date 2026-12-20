@@ -46,6 +46,17 @@ pub fn prefill_limits(local: bool) -> cuteafd_loader_placement::serving_capacity
 }
 
 impl Family for Qwen4Moe {
+    fn fitq2_dense_slices(&self, view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+        ranks: usize, _attention: cuteafd_loader_placement::placement::AttentionPlacement)
+        -> anyhow::Result<Option<cuteafd_loader_plan::plan::fitq2::DenseSlices>> {
+        use cuteafd_loader_placement::formats::fitq2::dense_slices;
+        use crate::families::qwen4::core::expected;
+        use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
+        let cfg = crate::families::qwen4::Qwen4Config::from_moe_hf(&view.config()?)?;
+        // A whole-layer owner keeps each dense matrix intact.
+        dense_slices(view, ranks, &expected(&cfg), |_| Some(CoreSplit::Whole)).map(Some)
+    }
+
     fn launch_description(&self, config: &serde_json::Value) -> anyhow::Result<cuteafd_loader_plan::plan::spec::LaunchDescription> {
         let model_type = config.get("model_type").and_then(serde_json::Value::as_str).unwrap_or("?");
         if model_type != "qwen4_moe" { anyhow::bail!("not qwen4_moe"); }

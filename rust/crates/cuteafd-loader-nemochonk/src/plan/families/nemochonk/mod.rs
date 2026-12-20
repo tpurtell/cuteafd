@@ -989,6 +989,16 @@ fn sublayer_to_block(spec: &ModelSpec, target_sublayer: usize) -> Option<(usize,
 }
 
 impl Family for NemoChonk {
+    fn fitq2_dense_slices(&self, view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+        ranks: usize, _attention: cuteafd_loader_placement::placement::AttentionPlacement)
+        -> anyhow::Result<Option<cuteafd_loader_plan::plan::fitq2::DenseSlices>> {
+        use cuteafd_loader_placement::formats::fitq2::dense_slices;
+        use crate::families::nemochonk::core::{compact_core_shape_and_split, expected};
+        let cfg = NemoChonkConfig::from_params(&view.config()?)?;
+        dense_slices(view, ranks, &expected(&cfg, false), |stem|
+            compact_core_shape_and_split(&cfg, stem, ranks).map(|(_, split)| split)).map(Some)
+    }
+
     fn launch_description(&self, config: &serde_json::Value) -> Result<LaunchDescription> {
         if !is_nemochonk_config(config) {
             bail!("not nemochonk");

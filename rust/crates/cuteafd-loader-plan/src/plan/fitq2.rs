@@ -8,11 +8,14 @@ use cuteafd_loader_io::formats::{
     fitq2::Kind,
 };
 use cuteafd_loader_placement::{
-    formats::fitq2::routed_plan,
+    formats::fitq2::{routed_slices, DenseSlice, MatrixBytes},
     plan::{checkpoint::CheckpointView, fitq_prefill::Request},
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Layout on one participating device for each dense projection.
+pub type DenseSlices = BTreeMap<String, DenseSlice>;
 
 /// Stored tensor bytes, excluding file headers and alignment pads. Input
 /// bitsets can be shared across routed and dense groups, so count them in
@@ -25,6 +28,10 @@ pub struct Inventory {
     pub input_sign_bytes: u64,
     pub inactive_bytes: u64,
     pub stored_bytes: u64,
+    pub routed_tp: usize,
+    pub routed_per_rank: BTreeMap<String, MatrixBytes>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dense_slices: Option<DenseSlices>,
     pub routed_codes: BTreeMap<String, Vec<usize>>,
 }
 
@@ -36,9 +43,21 @@ fn inventory(view: &CheckpointView, options: &PlanOptions) -> anyhow::Result<Inv
         .as_ref()
         .map_or(options.fitq_prefill, |layout| layout.fitq_prefill);
     // Auto can use A16 if the checkpoint requests another A8 block.
-    let routed_layers = routed_plan(view, sparks.max(1), sparks != 0, prefill == Request::Int8)?;
+    let rtx = options
+        .layout
+        .as_ref()
+        .map_or(1, |layout| layout.rtx_bytes.len());
+    ensure!(
+        matches!(rtx, 1 | 2),
+        "FITQ expects one or two local RTX devices"
+    );
+    let routed_tp = if sparks == 0 { rtx } else { sparks };
+    let (routed_layers, routed_per_rank) =
+        routed_slices(view, routed_tp, sparks != 0, prefill == Request::Int8)?;
     let count = cuteafd_loader_placement::formats::fitq2::layers(view)?;
     let mut inventory = Inventory {
+        routed_tp,
+        routed_per_rank,
         routed_codes: routed_layers
             .into_iter()
             .map(|(name, layer)| (name, layer.codes))
@@ -89,7 +108,7 @@ pub(super) fn inspect(
     report.fitq2 = Some(inventory(view, options)?);
     report.hints.push(Hint {
         what: "Native FITQ 2.0 weight staging is unavailable in this build".into(),
-        how: "Serving requires native dense and routed loaders. The inventory shows stored tensor bytes only.".into(),
+        how: "Serving requires native dense and routed loaders. Matrix slices exclude arena alignment, decoder tables and workspaces.".into(),
     });
     Ok(())
 }

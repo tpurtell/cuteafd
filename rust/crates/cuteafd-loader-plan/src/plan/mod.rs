@@ -1627,7 +1627,8 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
         report.max_image_tokens = cuteafd_loader_io::media::ProcessorConfig::from_snapshot(&checkpoint.snapshot,
             cuteafd_loader_io::media::ImageFamily::Mistral).ok().map(|config| config.max_image_tokens);
     }
-    if report.fitq2.is_some() {
+    if let (Some(inventory), Some(view)) = (&mut report.fitq2, native_fitq) {
+        inventory.dense_slices = family.fitq2_dense_slices(view, rtx_gpus, report.attention_placement)?;
         // Family detection and option checks apply to native FITQ too. Its
         // records must never enter the family HF/EXL3 runtime loaders.
         let request = options.layout.as_ref().map_or(options.fitq_prefill, |l| l.fitq_prefill);

@@ -2,7 +2,7 @@
 //! projection owns two native 16-bit sign vectors, plus FP32 row scales.
 use super::{
     fitq_package::Layer,
-    trellis_core::{CoreContract, CoreProjection},
+    trellis_core::{CoreContract, CoreProjection, CoreSplit, CoreWeightLayout},
 };
 use crate::{
     families::deepseek_v41::v41_exl3::fitq_decoder_pair, plan::checkpoint::CheckpointView,
@@ -108,29 +108,137 @@ fn charge(
     add(&mut layer.stored_bytes, bytes)
 }
 
-fn local(record: &Record, projection: &str, world: usize) -> Result<()> {
+/// Live matrix data on a participating device, before arena alignment and
+/// decoder-specific tables. The staged sign vectors are 16-bit values.
+/// Sharing the disk bitset or activation transform does not alias the weight
+/// layout's input-vector slots.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct MatrixBytes {
+    pub tiles: u64,
+    pub row_scales: u64,
+    pub input_signs: u64,
+    pub output_signs: u64,
+}
+
+impl MatrixBytes {
+    fn accumulate(&mut self, local: &Self) -> Result<()> {
+        add(&mut self.tiles, local.tiles)?;
+        add(&mut self.row_scales, local.row_scales)?;
+        add(&mut self.input_signs, local.input_signs)?;
+        add(&mut self.output_signs, local.output_signs)
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DenseSlice {
+    /// One for matrices that stay whole. The placement solver assigns owners.
+    pub tp: usize,
+    pub shape: [usize; 2],
+    pub bytes: MatrixBytes,
+}
+
+/// Use the same per-family geometry and loader layout as a staged projection.
+/// No layout is inferred from a physical part name.
+pub fn dense_slices(
+    view: &CheckpointView,
+    ranks: usize,
+    expected: &BTreeMap<String, Vec<usize>>,
+    split: impl Fn(&str) -> Option<CoreSplit>,
+) -> Result<BTreeMap<String, DenseSlice>> {
+    use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
+    let manifest = view.fitq2().context("missing FITQ manifest")?;
+    let projections = core(
+        view,
+        manifest,
+        expected,
+        |_| true,
+        |stem| {
+            split(stem).map(|split| CoreContract {
+                family: "FITQ 2.0",
+                widths: &[6, 8],
+                split,
+                padded_outputs: false,
+                view_varying: false,
+                wide_inputs: false,
+            })
+        },
+    )?;
+    projections
+        .into_iter()
+        .map(|(stem, p)| {
+            let tp = if p.split == CoreSplit::Whole {
+                1
+            } else {
+                ranks
+            };
+            let side = if p.split == CoreSplit::Input {
+                TrellisSide::Input
+            } else {
+                TrellisSide::Output
+            };
+            let layout = CoreWeightLayout::new(&p, side, 0, tp).with_context(|| stem.clone())?;
+            let [payload, input_signs, output_signs] = layout.allocation_extents();
+            let row_scales = layout.codebook.row_scale_bytes(layout.shape[0]) as u64;
+            let bytes = MatrixBytes {
+                tiles: payload - row_scales,
+                row_scales,
+                input_signs,
+                output_signs,
+            };
+            Ok((
+                stem,
+                DenseSlice {
+                    tp,
+                    shape: layout.shape,
+                    bytes,
+                },
+            ))
+        })
+        .collect()
+}
+
+fn local(record: &Record, projection: &str, world: usize) -> Result<MatrixBytes> {
     ensure!(world != 0, "zero FITQ expert world");
     let [n, k] = record.shape.as_slice() else {
         anyhow::bail!("expected routed matrix")
     };
-    let divisor = world
-        .checked_mul(if matches!(projection, "gate_up_proj" | "gate_up") {
-            2
-        } else {
-            1
-        })
-        .context("invalid FITQ world")?;
-    match projection {
-        "down_proj" | "down" | "w2" => {
-            ensure!(k % world == 0, "uneven routed K split");
-            check_slice(*n, k / world)
-        }
-        "gate_proj" | "up_proj" | "gate_up_proj" | "gate" | "up" | "gate_up" | "w1" | "w3" => {
-            ensure!(n % divisor == 0, "uneven routed N split");
-            check_slice(n / divisor, *k)
-        }
+    let down = match projection {
+        "down_proj" | "down" | "w2" => true,
+        "gate_proj" | "up_proj" | "gate_up_proj" | "gate" | "up" | "gate_up" | "w1" | "w3" => false,
         _ => anyhow::bail!("unknown routed projection {projection}"),
-    }
+    };
+    // A fused FC1 becomes two separately sliced projection slots, each with
+    // the full input vector. FC2 splits K, keeping every output row scale.
+    let halves = if matches!(projection, "gate_up_proj" | "gate_up") {
+        2
+    } else {
+        1
+    };
+    let divisor = world.checked_mul(halves).context("invalid FITQ world")?;
+    let (rows, columns) = if down {
+        ensure!(k % world == 0, "uneven routed K split");
+        (*n, k / world)
+    } else {
+        ensure!(n % divisor == 0, "uneven routed N split");
+        (n / divisor, *k)
+    };
+    check_slice(rows, columns)?;
+    let matrix = record
+        .parts
+        .get("streams")
+        .context("routed FITQ requires packed streams")?;
+    let count = |extent: usize, bytes: u64| {
+        (extent as u64)
+            .checked_mul(halves as u64)
+            .and_then(|v| v.checked_mul(bytes))
+            .context("FITQ local vector bytes overflow")
+    };
+    Ok(MatrixBytes {
+        tiles: matrix.byte_length / world as u64,
+        row_scales: count(rows, 4)?,
+        input_signs: count(columns, 2)?,
+        output_signs: count(rows, 2)?,
+    })
 }
 
 /// Validate per-layer programs and count the actual stored bytes. No marker
@@ -144,12 +252,36 @@ pub fn routed_plan(
     visit(view, world, spark, a8, |_, _, _| Ok(()))
 }
 
+/// Active expert slices per layer on each participating rank. The reader
+/// rejects uneven worlds, so the extents are identical on every rank.
+pub fn routed_slices(
+    view: &CheckpointView,
+    world: usize,
+    spark: bool,
+    a8: bool,
+) -> Result<(BTreeMap<String, Layer>, BTreeMap<String, MatrixBytes>)> {
+    let mut slices = BTreeMap::new();
+    let layers = inspect(view, world, spark, a8, |_, _, _| Ok(()), &mut slices)?;
+    Ok((layers, slices))
+}
+
 pub(super) fn visit(
     view: &CheckpointView,
     world: usize,
     spark: bool,
     a8: bool,
+    visit: impl FnMut(&str, &SafetensorsTensorMetadata, usize) -> Result<()>,
+) -> Result<BTreeMap<String, Layer>> {
+    inspect(view, world, spark, a8, visit, &mut BTreeMap::new())
+}
+
+fn inspect(
+    view: &CheckpointView,
+    world: usize,
+    spark: bool,
+    a8: bool,
     mut visit: impl FnMut(&str, &SafetensorsTensorMetadata, usize) -> Result<()>,
+    slices: &mut BTreeMap<String, MatrixBytes>,
 ) -> Result<BTreeMap<String, Layer>> {
     let manifest = view.fitq2().context("expected FITQ 2.0 view")?;
     if a8 {
@@ -180,7 +312,11 @@ pub(super) fn visit(
             .context("missing FITQ expert layer")?;
         let (expert, proj) = tail.split_once('.').context("missing FITQ projection")?;
         let proj = proj.strip_suffix(".weight").unwrap_or(proj);
-        local(r, proj, world).with_context(|| name.clone())?;
+        let slice = local(r, proj, world).with_context(|| name.clone())?;
+        slices
+            .entry(layer.to_owned())
+            .or_default()
+            .accumulate(&slice)?;
         if !matches!(proj, "down_proj" | "down" | "w2") {
             let value = (key, sign_in);
             ensure!(
@@ -264,6 +400,7 @@ mod tests {
                 },
             )?;
             assert_eq!(core.len(), 2);
+            let slices = dense_slices(&view, 2, &expected, |_| Some(CoreSplit::Input))?;
             for p in core.values() {
                 for ranks in [1, 2] {
                     let layout = CoreWeightLayout::new(p, TrellisSide::Input, 0, ranks)?;
@@ -272,6 +409,19 @@ mod tests {
                         layout.bytes,
                         payload / ranks + 4 * 128 + 2 * (128 + 256 / ranks)
                     );
+                    if ranks == 2 {
+                        let slice = &slices[&p.stem];
+                        assert_eq!(slice.shape, layout.shape);
+                        let b = &slice.bytes;
+                        assert_eq!(
+                            layout.allocation_extents(),
+                            [b.tiles + b.row_scales, b.input_signs, b.output_signs]
+                        );
+                        assert_eq!(
+                            (b.input_signs, b.output_signs, b.row_scales),
+                            (256, 256, 512)
+                        );
+                    }
                     assert_eq!(layout.bytes as u64, p.resident_bytes(ranks)?);
                     assert_eq!(
                         layout.bytes as u64,
@@ -298,6 +448,36 @@ mod tests {
         let obj = root["tensors"].as_object_mut().unwrap();
         let value = obj.remove(from).unwrap();
         obj.insert(to.into(), value);
+    }
+
+    #[test]
+    fn fused_fc1_slices_each_half_and_expands_shared_input_per_slot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let mut root = cuteafd_loader_io::formats::fitq2::fixture::generate_fused(d);
+        rename(
+            &mut root,
+            "model.layers.0.q_proj.weight",
+            "model.layers.0.mlp.experts.0.gate_up.weight",
+        );
+        fs::write(d.join(MANIFEST), serde_json::to_vec(&root)?)?;
+        let view = CheckpointView::select(d, CoreView::Original)?;
+        let (storage, slices) = routed_slices(&view, 2, false, false)?;
+        let layer = "model.layers.0.mlp";
+        assert_eq!(storage[layer].signs, 32 + 64);
+        assert_eq!(
+            slices[layer],
+            MatrixBytes {
+                tiles: 2 * 128 * 256 * 6 / 8,
+                row_scales: 2 * 128 * 4,
+                input_signs: 2 * 256 * 2,
+                output_signs: 2 * 128 * 2
+            }
+        );
+        // Four equal slices of the fused rows would fit H128, but each
+        // independently sliced half would only have 64 rows.
+        assert!(routed_slices(&view, 4, true, false).is_err());
+        Ok(())
     }
 
     #[test]

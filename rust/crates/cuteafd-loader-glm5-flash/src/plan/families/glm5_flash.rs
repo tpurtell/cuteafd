@@ -45,6 +45,26 @@ fn native_mtp_role(layers: usize, name: &str) -> Option<TensorRole> {
 }
 
 impl Family for GlmFlash {
+    fn fitq2_dense_slices(&self, view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+        ranks: usize, attention: cuteafd_loader_placement::placement::AttentionPlacement)
+        -> anyhow::Result<Option<cuteafd_loader_plan::plan::fitq2::DenseSlices>> {
+        use cuteafd_loader_placement::formats::fitq2::dense_slices;
+        use crate::families::glm5_flash::core::{expected, split, CoreSplit};
+        let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+        dense_slices(view, ranks, &expected(&cfg), |stem| {
+            let split = split(&cfg, stem)?;
+            // In layer placement MLA stays whole. KDA and FFNs retain TP.
+            let layer = stem.strip_prefix("model.language_model.layers.")
+                .and_then(|s| s.split_once(".self_attn."))
+                .and_then(|(index, _)| index.parse::<usize>().ok());
+            if attention == cuteafd_loader_placement::placement::AttentionPlacement::Layers
+                && layer.is_some_and(|i| cfg.attention[i] == GlmNextAttention::Mla) {
+                return Some(CoreSplit::Whole);
+            }
+            Some(split)
+        }).map(Some)
+    }
+
     fn launch_description(&self, config: &serde_json::Value) -> anyhow::Result<cuteafd_loader_plan::plan::spec::LaunchDescription> {
         let model_type = config.get("model_type").and_then(serde_json::Value::as_str).unwrap_or("?");
         if model_type != "glm5_next" { anyhow::bail!("not glm5_flash"); }

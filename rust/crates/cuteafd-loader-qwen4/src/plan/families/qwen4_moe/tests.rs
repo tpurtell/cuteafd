@@ -1235,6 +1235,10 @@ fn fitq2_native_plan_reports_stored_weights_without_authorizing_launch() -> anyh
         assert!(report.hints.iter().any(|h| h.what.contains("FITQ 2.0")));
         let summary = report.fitq2.as_ref().unwrap();
         assert_eq!(summary.routed_codes["model.layers.0.mlp"], [1046]);
+        assert_eq!(summary.routed_tp, 2);
+        let local_down = &summary.routed_per_rank["model.layers.0.mlp"];
+        assert_eq!((local_down.tiles, local_down.row_scales), (12288, 512));
+        assert_eq!((local_down.input_signs, local_down.output_signs), (256, 256));
         assert_eq!(summary.routed_bytes, 24576 + 512 + 16);
         assert_eq!(summary.dense_bytes, 0);
         assert_eq!(summary.input_sign_bytes, 32);
@@ -1249,7 +1253,16 @@ fn fitq2_native_plan_reports_stored_weights_without_authorizing_launch() -> anyh
         options.layout = Some(layout);
         let local = input.plan_spark_count(&options, 6, Some(0))?;
         assert!(!local.executable() && local.memory_layout.is_none());
-        assert_eq!(local.fitq2.unwrap().stored_bytes, summary.stored_bytes);
+        let local = local.fitq2.unwrap();
+        assert_eq!(local.stored_bytes, summary.stored_bytes);
+        assert_eq!(local.routed_tp, 2);
+        assert_eq!(local.routed_per_rank, summary.routed_per_rank);
+        options.layout.as_mut().unwrap().rtx_bytes.truncate(1);
+        let single = input.plan_spark_count(&options, 6, Some(0))?.fitq2.unwrap();
+        assert_eq!(single.routed_tp, 1);
+        let whole = &single.routed_per_rank["model.layers.0.mlp"];
+        assert_eq!((whole.tiles, whole.row_scales), (24576, 512));
+        assert_eq!((whole.input_signs, whole.output_signs), (512, 256));
         options.layout.as_mut().unwrap().fitq_prefill = Request::Int8;
         assert!(input.plan_spark_count(&options, 6, Some(2)).unwrap_err().to_string().contains("a8_block_size"));
     }
