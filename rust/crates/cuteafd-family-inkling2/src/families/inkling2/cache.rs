@@ -243,7 +243,10 @@ impl crate::shared::qwen::scheduler::Placement for Placement {
 /// An empty list rejects the entire store or restore through the host API.
 pub(in crate::families) fn host_segments(buffers: impl Iterator<Item = Result<Buffer>>) -> Vec<cuteafd_hostcache::copy::DeviceRange> {
     buffers.map(|buffer| buffer.map(crate::shared::prefix::cuda_copy::range))
-        .collect::<Result<Vec<_>>>().unwrap_or_default()
+        .collect::<Result<Vec<_>>>().unwrap_or_else(|error| {
+            tracing::warn!(error = %format_args!("{error:#}"), "Rejecting incomplete Inkling host prefix transfer");
+            Vec::new()
+        })
 }
 
 #[derive(Clone)]
@@ -401,12 +404,15 @@ impl cuteafd_engine::prefix::PrefixFamily for InklingPrefix<'_> {
         Ok(())
     }
     fn page_segments(&self, page: u32) -> Vec<cuteafd_hostcache::copy::DeviceRange> {
-        host_segments(self.banks().flat_map(|bank| bank.layout.global_layers.iter()
-            .map(move |&layer| bank.page(layer, page as usize))))
+        host_segments(self.banks().enumerate().flat_map(|(rank, bank)| bank.layout.global_layers.iter()
+            .map(move |&layer| bank.page(layer, page as usize)
+                .with_context(|| format!("Inkling Small rank {rank} layer {layer} page {page}")))))
     }
     fn mark_segments(&self, slot: cuteafd_engine::prefix::MarkSlot) -> Vec<cuteafd_hostcache::copy::DeviceRange> {
-        let target = self.banks().map(|bank| bank.mark(slot.0 as usize));
-        let draft = self.draft.iter().flat_map(|d| d.marks.iter()).map(|marks| marks.mark(slot.0 as usize));
+        let target = self.banks().enumerate().map(|(rank, bank)| bank.mark(slot.0 as usize)
+            .with_context(|| format!("Inkling Small rank {rank} target mark {}", slot.0)));
+        let draft = self.draft.iter().flat_map(|d| d.marks.iter()).enumerate().map(|(rank, marks)| marks.mark(slot.0 as usize)
+            .with_context(|| format!("Inkling Small rank {rank} draft mark {}", slot.0)));
         host_segments(target.chain(draft))
     }
 }
