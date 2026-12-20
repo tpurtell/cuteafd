@@ -17,7 +17,16 @@ parser.add_argument('--max-tokens', type=int, help='Override the corpus output b
 parser.add_argument('--allow-cold', action='store_true', help='Do not require prefix-cache hits (engines without a prefix cache)')
 parser.add_argument('--no-output-checks', action='store_true', help='Time responses whose content checks fail (speculator A/B runs: verify-width near-ties change greedy text between arms and batch shapes)')
 parser.add_argument('--distinct-prompts', action='store_true', help='Give each concurrent request its own nonce (requests stop sharing routes); implies --allow-cold')
+parser.add_argument('--schedstat-pid', type=int, help='Host PID of the local coordinator process. Record per-thread Linux scheduler deltas and CPU pressure around each full timed batch in records[].schedstat.')
 args=parser.parse_args()
+scheduler=None
+if args.schedstat_pid is not None:
+ from urllib.parse import urlsplit
+ Coordinator=runpy.run_path(str(Path(__file__).with_name('thread_schedstat.py')))['Coordinator']
+ if urlsplit(args.base_url).hostname not in ('localhost','127.0.0.1','::1') or args.schedstat_pid <= 0:
+  parser.error('--schedstat-pid needs a positive coordinator PID and a loopback URL')
+ try:scheduler=Coordinator(args.schedstat_pid)
+ except (ValueError,OSError) as error:parser.error(str(error))
 if args.repeats < 1 or any(c < 1 or c > 16 for c in args.concurrency):
  parser.error('repeats must be positive and concurrency must be 1..16')
 if args.max_tokens is not None and args.max_tokens < 1:
@@ -70,8 +79,15 @@ for c in args.concurrency:
   with concurrent.futures.ThreadPoolExecutor(max_workers=c) as pool:rows=list(pool.map(run,range(c)))
   if not all(row['passed'] for row in rows):fail(f'C{c} warm-up {warm+1}',rows,'response or output check failed')
  for repeat in range(args.repeats):
-  with concurrent.futures.ThreadPoolExecutor(max_workers=c) as pool:rows=list(pool.map(run,range(c)))
   phase=f'C{c} repeat {repeat+1}'
+  with concurrent.futures.ThreadPoolExecutor(max_workers=c) as pool:
+   if scheduler:
+    try:before=scheduler.begin()
+    except (ValueError,OSError) as error:fail(phase,[],error)
+   rows=list(pool.map(run,range(c)))
+   if scheduler:
+    try:stats=scheduler.finish(before)
+    except (ValueError,OSError) as error:fail(phase,rows,error)
   if not all(row['passed'] for row in rows):fail(phase,rows,'response or output check failed')
   try:
    for row in rows:
@@ -84,6 +100,7 @@ for c in args.concurrency:
   end=max(r['start']+r['result']['finish_seconds'] for r in rows)
   agg=sum(r['result']['usage']['completion_tokens']-1 for r in rows)/(end-begin)
   record=dict(concurrency=c,repeat=repeat+1,aggregate_tps=agg,per_stream_mean=statistics.mean(r['result']['observed_decode_tokens_per_second'] for r in rows),rows=rows)
+  if scheduler:record['schedstat']=stats
   records.append(record);args.output.write_text(json.dumps(records,indent=2))
   print(c,repeat+1,round(agg,2),round(record['per_stream_mean'],2),flush=True)
 summaries=[]

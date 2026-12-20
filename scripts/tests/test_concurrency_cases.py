@@ -1,11 +1,14 @@
 """Exercise release concurrency case selection against a local SSE fixture."""
 import json
+import os
+import runpy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -27,7 +30,7 @@ assert merge_intervals([[1, 2], [4, 5]]) == [[1, 2], [4, 5]]
 
 
 class ConcurrencyCases(unittest.TestCase):
-    def run_fixture(self, case, invalid=False):
+    def run_fixture(self, case, invalid=False, profile=False):
         requests = []
         lock = threading.Lock()
 
@@ -67,7 +70,7 @@ class ConcurrencyCases(unittest.TestCase):
                 result = subprocess.run([sys.executable, str(ROOT / 'scripts/bench/deepseek_v41/bench-concurrent-api.py'),
                     '--base-url', f'http://127.0.0.1:{server.server_port}', '--case', case,
                     '--concurrency', '1', '2', '--repeats', '1', '--nonce', 'fixture',
-                    '--output', str(output)], capture_output=True, text=True)
+                    '--output', str(output), *(['--schedstat-pid', str(os.getpid())] if profile else [])], capture_output=True, text=True)
                 report = json.loads(output.read_text()) if output.exists() else None
                 return result, report, requests
         finally:
@@ -82,6 +85,7 @@ class ConcurrencyCases(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertTrue(report['passed'])
                 self.assertEqual(report['case'], case)
+                self.assertTrue(all('schedstat' not in b for b in report['records']))
                 # warm-up, C1, one untimed C2 warm batch (--warm-batches 1), timed C2
                 self.assertEqual(len(requests), 6)
                 self.assertTrue(all(r['max_tokens'] == limit for r in requests))
@@ -94,6 +98,51 @@ class ConcurrencyCases(unittest.TestCase):
                 self.assertTrue(all(r['output_checks']['prose_quality_assessed'] is False for r in rows))
                 if case == 'topic':
                     self.assertTrue(all(r['output_checks']['objective_checks_passed'] is None for r in rows))
+
+    @unittest.skipUnless(Path('/proc/self/schedstat').exists(), 'Linux schedstat required')
+    def test_scheduler_profiles_the_server_on_timed_batches_only(self):
+        result, report, requests = self.run_fixture('topic', profile=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(requests), 6)
+        self.assertEqual(len(report['records']), 2)
+        for record in report['records']:
+            stats = record['schedstat']
+            self.assertEqual(stats['pid'], os.getpid())
+            self.assertGreater(stats['batch_ns'], 0)
+            self.assertIn(threading.get_native_id(), [t['tid'] for t in stats['threads']])
+            for thread in stats['threads']:
+                self.assertGreaterEqual(thread['interval_ns'], stats['batch_ns'])
+                for key in ('runtime_ns', 'runqueue_ns', 'timeslices'):
+                    self.assertGreaterEqual(thread[key], 0)
+
+    @unittest.skipUnless(Path('/proc/self/schedstat').exists(), 'Linux schedstat required')
+    def test_scheduler_excludes_threads_missing_a_boundary(self):
+        sampler = runpy.run_path(str(ROOT / 'scripts/bench/deepseek_v41/thread_schedstat.py'))['Coordinator'](os.getpid())
+        release = threading.Event()
+        old = threading.Thread(target=release.wait)
+        new = threading.Thread(target=release.wait)
+        old.start()
+        try:
+            before = sampler.begin()
+            release.set()
+            old.join()
+            # Python join may return before the kernel removes the task entry.
+            deadline = time.monotonic() + 2
+            while Path(f'/proc/self/task/{old.native_id}').exists():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            release.clear()
+            new.start()
+            stats = sampler.finish(before)
+            self.assertIn(old.native_id, stats['exited_tids'])
+            self.assertIn(new.native_id, stats['started_tids'])
+            for thread in stats['threads']:
+                self.assertNotIn(thread['tid'], (old.native_id, new.native_id))
+        finally:
+            release.set()
+            old.join()
+            if new.ident is not None:
+                new.join()
 
     def test_invalid_code_is_not_reported_as_a_pass(self):
         result, report, _ = self.run_fixture('code', invalid=True)
