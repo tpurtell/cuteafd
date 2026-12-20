@@ -1,5 +1,8 @@
 //! Target DSA BMS writers and sparse readers from the standalone NemoChonk exporter.
 //! Native MTP uses a separate cache and is outside this package.
+mod decode;
+pub use decode::TargetDecode;
+
 use super::state::DsaPageLayout;
 use crate::shared::{
     bms_kernels::{bind_seals, SealOwner, SealPrograms},
@@ -16,7 +19,7 @@ use cuteafd_ffi::{
     programs::{BoundProgram, Programs},
 };
 
-/// Offline package binding only. Serving still refuses integer DSA layouts.
+/// Private target package. Serving still refuses integer DSA layouts.
 pub struct WriterPackage<'a> {
     pub open: BoundProgram<'a>,
     pub seals: SealPrograms<'a>,
@@ -196,6 +199,11 @@ mod tests {
     fn bms_target_sparse_readers_match_compiled_pages() -> Result<()> {
         use crate::families::nemochonk::options::tests::{flash_config, nano_config};
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use super::super::{state::GdpStateLayout, workspace::Workspace};
+        use crate::shared::memory::device::Stream;
+        use cuteafd_loader_nemochonk::families::nemochonk::{
+            cache::GdpLayout, config::BlockMixer, workspace::{Phase, RankStep},
+        };
         use NemoChonkMqaMode::{Decode, Prefill};
         use serde_json::{json, Value};
 
@@ -210,7 +218,16 @@ mod tests {
             library.programs()?.with_manifest_value(json!({"programs": records}))
         };
         let programs = attach(entries)?;
+        fixture.configure_device_flags(&library, 0)?;
+        let stream = Stream::new(device)?;
+        fixture.accept_program_launches(&library)?;
         for cfg in [nano_config(), flash_config()] {
+            let gdp = GdpStateLayout::new(&cfg, 2, 2, 1, DECODE_ROWS, true)?;
+            let step = RankStep {
+                cfg: &cfg, gdp: GdpLayout::new(&cfg, 2)?, ranks: 2, has_dsa: true,
+                context: 192, drafter: false,
+            };
+            let ws = Workspace::allocate(device, 1, "decode", &step, Phase::Decode, DECODE_ROWS)?;
             for format in [I4m, I8I4m] {
                 let pages = DsaPageLayout::new(&cfg, 1, 2, format, 3)?;
                 let writers = WriterPackage::bind(device, &programs, &pages)?;
@@ -221,6 +238,35 @@ mod tests {
                     assert_eq!(reader.layout.page_bytes, writers.seals.owner.geometry().page.stride());
                 }
                 assert!(bind_target_reader(device, &programs, &pages, Prefill, true).is_err());
+
+                let bank = pages.allocate(1, device, &gdp)?;
+                let decode = TargetDecode::bind(&bank, &stream, &cfg, &programs)?;
+                let open = bank.open.as_ref().unwrap();
+                let (ord, block) = pages.owned_kv_blocks().enumerate().last().unwrap();
+                let BlockMixer::Dsa { indexer_source_block, .. } = cfg.blocks[block].mixer
+                    else { unreachable!() };
+                let tail = bank.page_copy_views(2, 1)?;
+                let base = tail[ord * 2].ptr as usize - 2 * pages.kv_page_bytes();
+                fixture.record_program_launches(&library)?;
+                ws.reset_step_state();
+                // SAFETY: the recording fixture only retains launch arguments.
+                // Bank, workspace and stream remain live through drain.
+                unsafe {
+                    assert!(decode.launch(&ws, block, 2, 3).is_err());
+                    ws.set_last_indexer_block(indexer_source_block);
+                    decode.launch(&ws, block, 2, 3)?;
+                }
+                stream.drain()?;
+                let calls = fixture.program_launches(&library)?;
+                assert_eq!(calls.len(), 2);
+                assert_eq!(entries[calls[0].index as usize]["name"], writers.open.spec().name);
+                assert_eq!(calls[0].ptrs[2], base);
+                assert_eq!(calls[0].ptrs[3], open.slot(0)?.ptr as usize + ord * open.layout.layer_bytes()?);
+                assert_eq!(calls[0].ptrs[4], ws.plane("dsa.slots")?.ptr as usize);
+                assert_eq!(calls[0].ptrs[5], ws.plane("gdp.slots")?.ptr as usize);
+                assert_eq!(calls[0].scalars, [(open.layout.slot_bytes()? / 2) as u64, 3, 2]);
+                assert_eq!(calls[1].ptrs[1], base);
+                assert_eq!(calls[1].scalars[..4], [2, 3, 2, 3]);
             }
         }
         let pages = DsaPageLayout::new(&nano_config(), 0, 1, I4m, 3)?;

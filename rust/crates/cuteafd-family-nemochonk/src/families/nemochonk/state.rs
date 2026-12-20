@@ -576,7 +576,7 @@ impl DsaPageLayout {
                 usize::try_from(layout.bytes()?)?,
                 Tag::kv(owner(rank, "dsa.bms.open_pages")),
             )?;
-            Ok(OpenPages { layout, live, marks, mark_count: gdp.marks() })
+            Ok(OpenPages { layout, live, marks, mark_count: gdp.marks(), failed: Default::default() })
         }).transpose()?;
         let kv_tag = Tag::kv(owner(rank, "dsa.kv"));
         let idx_tag = Tag::kv(owner(rank, "dsa.indexer"));
@@ -610,6 +610,7 @@ pub struct DsaLayerPages {
 }
 
 pub(super) struct OpenPages<'a> {
+    pub(super) failed: std::cell::Cell<bool>,
     pub layout: cuteafd_core::BmsStaging,
     live: Allocation<'a>,
     pub mark_count: usize,
@@ -653,15 +654,30 @@ impl<'a> DsaBank<'a> {
         Ok(DsaLayerPages { kv, indexer })
     }
 
+    /// Header-bearing pages and the corresponding rank-local layer within slot zero.
+    /// The remaining slots use the full inter-layer staging stride.
+    pub(super) fn bms_layer(&self, block: usize) -> Result<(Buffer, Buffer)> {
+        let open = self.open.as_ref().context("missing BMS open pages")?;
+        let ord = self.kv_ordinal(block)?;
+        let (pool, rows) = &self.kv_backings[ord];
+        ensure!(rows.is_none() && !open.failed.get(), "unavailable BMS layer");
+        let staging = view(open.slot(0)?, open.layout.offset(0, ord).context("BMS layer outside staging")?,
+            open.layout.layer_bytes()?)?;
+        Ok((pool.buffer, staging))
+    }
+
     pub fn kv_layer(&self, block: usize) -> Result<KvRows> {
-        let ord = self
-            .layout
+        let ord = self.kv_ordinal(block)?;
+        self.kv_backings[ord].1.context("NemoChonk BMS requires a header-aware DSA program")
+    }
+
+    fn kv_ordinal(&self, block: usize) -> Result<usize> {
+        self.layout
             .owned_kv
             .get(block)
             .copied()
             .flatten()
-            .with_context(|| format!("NemoChonk DSA KV block {block} not owned here"))?;
-        self.kv_backings[ord].1.context("NemoChonk BMS requires a header-aware DSA program")
+            .with_context(|| format!("NemoChonk DSA KV block {block} not owned here"))
     }
 
     pub fn indexer_layer(&self, block: usize) -> Result<Buffer> {
