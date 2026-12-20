@@ -17,7 +17,10 @@ use cuteafd_loader_nemochonk::{
 };
 use cuteafd_loader_placement::{
     family_options::NemoChonkKvFormats,
-    plan::{checkpoint::CoreView, fitq_prefill},
+    plan::{
+        checkpoint::{CheckpointView, CoreView},
+        fitq_prefill,
+    },
     serving_capacity::prefill_waves::{
         prefill_shape, PrefillError, PrefillOverrides, PrefillPlan,
     },
@@ -207,6 +210,41 @@ pub fn resolve(
 pub fn resolve_for_checkpoint(
     args: &Args,
     cfg: &NemoChonkConfig,
+    is_mc: bool,
+    has_mtp: bool,
+    spark_ranks: usize,
+    routed: &RoutedBackend,
+) -> Result<Resolved, OptionError> {
+    resolve_inner(args, cfg, None, is_mc, has_mtp, spark_ranks, routed)
+}
+
+/// Resolve NemoChonk launch options against a selected [`CheckpointView`], supporting
+/// plain MXFP4, Multi-Core (`cuteafd-mc.json`), and native FITQ 2.0 checkpoints (single
+/// `fq6`/`plain8` core, `CORE_VIEW != original` refused, three-state `a8_block_size` and
+/// `#31367` Spark A16 auto / forced-A8 refusal).
+pub fn resolve_for_checkpoint_view(
+    args: &Args,
+    cfg: &NemoChonkConfig,
+    view: &CheckpointView,
+    has_mtp: bool,
+    spark_ranks: usize,
+    routed: &RoutedBackend,
+) -> Result<Resolved, OptionError> {
+    resolve_inner(
+        args,
+        cfg,
+        Some(view),
+        view.is_mc(),
+        has_mtp,
+        spark_ranks,
+        routed,
+    )
+}
+
+fn resolve_inner(
+    args: &Args,
+    cfg: &NemoChonkConfig,
+    view: Option<&CheckpointView>,
     is_mc: bool,
     has_mtp: bool,
     spark_ranks: usize,
@@ -459,9 +497,13 @@ pub fn resolve_for_checkpoint(
         spark_replies,
         prefill_waves: prefill.waves,
     })?;
-    let core_mode = CoreNumericsMode::from_checkpoint(cfg, is_mc, args.core_view)
-        .map_err(OptionError::CoreView)?;
-    let routed_prefill = recipe::check_exl3_prefill(args.fitq_prefill, routed)
+    let core_mode = match view {
+        Some(v) => CoreNumericsMode::from_checkpoint_view(cfg, v, args.core_view),
+        None => CoreNumericsMode::from_checkpoint(cfg, is_mc, args.core_view),
+    }
+    .map_err(OptionError::CoreView)?;
+    let a8_block = view.and_then(|v| v.fitq2()).map(|m| m.a8);
+    let routed_prefill = recipe::check_fitq2_prefill(args.fitq_prefill, routed, a8_block)
         .map_err(OptionError::Exl3Prefill)?;
     let maximum = cfg.max_position_embeddings;
     let context = args.max_context.filter(|&tokens| tokens > 0).unwrap_or(maximum);
@@ -1008,6 +1050,97 @@ pub(super) mod tests {
                 ),
                 Err(OptionError::CoreView(_))
             ));
+        }
+    }
+
+    #[test]
+    fn fitq2_native_single_core_and_exl3_prefill_a8_block_size_contracts() {
+        use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_Q2K3P5, FITQ_Q3K2P5};
+        use cuteafd_loader_nemochonk::{
+            families::nemochonk::weights::RoutedBackend,
+            plan::families::nemochonk::tests::{
+                flash_params_json, nano_params_json, write_fitq2_nemochonk_snapshot_with_sha,
+                Fitq2FixtureOpts,
+            },
+        };
+        use cuteafd_loader_placement::plan::{checkpoint::CheckpointView, fitq_prefill};
+        use sha2::{Digest, Sha256};
+
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let fitq2_backend = RoutedBackend::Exl3 {
+            codebook: Exl3Codebook::FitqF32,
+            tiers: vec![FITQ_Q3K2P5, FITQ_Q2K3P5],
+        };
+
+        for (params, core_code, want_bits, a8_opt) in [
+            (nano_params_json(), "fq6", 6u8, None),
+            (flash_params_json(), "fq6", 6u8, Some(Some(128))),
+            (nano_params_json(), "plain8", 8u8, Some(None)),
+            (flash_params_json(), "plain8", 8u8, Some(Some(64))),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let opts = Fitq2FixtureOpts {
+                core_code,
+                a8_block_size: a8_opt,
+                ..Default::default()
+            };
+            let cfg = write_fitq2_nemochonk_snapshot_with_sha(dir.path(), &params, &opts, &sha);
+            let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+
+            // Default (auto) and explicit exact resolve to Fitq2Native { bits } + Policy::Exact (A16).
+            for prefill_flag in ["auto", "exact"] {
+                let r = resolve_for_checkpoint_view(
+                    &parse(&["--host-cache-bytes", "0", "--exl3-prefill", prefill_flag]),
+                    &cfg,
+                    &view,
+                    true,
+                    2,
+                    &fitq2_backend,
+                )
+                .unwrap_or_else(|e| panic!("core={core_code} a8={a8_opt:?} {prefill_flag}: {e}"));
+                assert_eq!(r.core_view, CoreView::Original);
+                assert_eq!(r.core_mode, CoreNumericsMode::Fitq2Native { bits: want_bits });
+                assert_eq!(r.routed_prefill, fitq_prefill::Policy::Exact);
+            }
+
+            // Non-default CORE_VIEW MUST be refused on native FITQ 2.0 (single quantized core).
+            for bad_view in ["k6-compact", "k8-compact", "fp8-compact"] {
+                let err = resolve_for_checkpoint_view(
+                    &parse(&["--host-cache-bytes", "0", "--core-view", bad_view]),
+                    &cfg,
+                    &view,
+                    true,
+                    2,
+                    &fitq2_backend,
+                )
+                .unwrap_err();
+                assert!(
+                    matches!(err, OptionError::CoreView(_)),
+                    "core={core_code} bad_view={bad_view}: expected CoreView refusal, got {err:?}"
+                );
+            }
+
+            // Forced A8 MUST fail closed across all three a8_block_size states (#31367).
+            for bad_prefill in [
+                "int8",
+                "core:int8,rtx:exact",
+                "core:exact,sparks:int8",
+                "core:exact,rtx:int8",
+            ] {
+                let err = resolve_for_checkpoint_view(
+                    &parse(&["--host-cache-bytes", "0", "--exl3-prefill", bad_prefill]),
+                    &cfg,
+                    &view,
+                    true,
+                    2,
+                    &fitq2_backend,
+                )
+                .unwrap_err();
+                assert!(
+                    matches!(err, OptionError::Exl3Prefill(_)),
+                    "core={core_code} a8={a8_opt:?} {bad_prefill}: expected Exl3Prefill refusal, got {err:?}"
+                );
+            }
         }
     }
 }

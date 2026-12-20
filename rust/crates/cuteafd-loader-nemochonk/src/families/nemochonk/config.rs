@@ -9,7 +9,7 @@
 //! `router_bias_space="logit"`, `mtp.shortcut_moe=false`, pure BF16 core) is
 //! derived directly from `params.json`.
 use anyhow::{bail, ensure, Context, Result};
-use cuteafd_loader_placement::plan::checkpoint::CoreView;
+use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -18,8 +18,15 @@ pub use cuteafd_loader_placement::plan::checkpoint::header_policy::{
     is_nemochonk_config, is_nemochonk_exl3_config, is_nemochonk_mxfp8_core_config,
 };
 
-/// Active core numerics mode under Ask #301 (plain checkpoints) and #993 (MC checkpoints):
-/// - `Bf16` (`CORE_VIEW=original` / default): BF16 core as stored on BOTH Nano
+/// Whether a NemoChonk `config.json` declares a native FITQ 2.0 checkpoint
+/// (`quantization_config.quant_method == "fitq"`).
+pub fn is_nemochonk_fitq2_config(config: &Value) -> bool {
+    is_nemochonk_config(config) && cuteafd_loader_io::formats::fitq2::detected(config)
+}
+
+/// Active core numerics mode under Ask #301 (plain checkpoints), #993 MC checkpoints,
+/// and #993 / #1030 native FITQ 2.0 checkpoints:
+/// - `Bf16` (`CORE_VIEW=original` / default on plain/MC): BF16 core as stored on BOTH Nano
 ///   and Flash, ignoring `qscale_weight` (strict `#17030` compliance).
 /// - `Mxfp8W8A8` (`CORE_VIEW=fp8-compact` on plain Nano): opt-in OCP MXFP8 E4M3 + UE8M0
 ///   core transform when the checkpoint declares `quantization` + `qscale_weight`
@@ -28,17 +35,55 @@ pub use cuteafd_loader_placement::plan::checkpoint::header_policy::{
 ///   MC BF16 keep-list to row-major E4M3 + FP32 128x128 block scales (`shared::fp8_load_quant`).
 /// - `Exl3Compact { bits }` (`CORE_VIEW=k8-compact` / `k6-compact` on MC checkpoints):
 ///   native EXL3/FITQ trellis storage for the MC keep-list (`bits = 8` or `6`).
+/// - `Fitq2Native { bits }` (native FITQ 2.0 checkpoints, single quantized core):
+///   `fq6` (`bits = 6`, default) or `plain8` (`bits = 8`) with `rot_in = rot_out = 128`,
+///   FP32 `s_row`, no MC views (`CORE_VIEW` other than `original` refused), zero BF16 fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoreNumericsMode {
     Bf16,
     Mxfp8W8A8,
     Fp8Block128,
     Exl3Compact { bits: u8 },
+    Fitq2Native { bits: u8 },
 }
 
 impl CoreNumericsMode {
     pub fn from_core_view(cfg: &NemoChonkConfig, view: CoreView) -> Result<Self> {
         Self::from_checkpoint(cfg, false, view)
+    }
+
+    pub fn from_fitq2(bits: u8, view: CoreView) -> Result<Self> {
+        ensure!(
+            view == CoreView::Original,
+            "FITQ 2.0 checkpoints have one quantized core; CORE_VIEW={} is not accepted",
+            view.name()
+        );
+        ensure!(
+            matches!(bits, 6 | 8),
+            "NemoChonk FITQ 2.0 core width must be 6 (fq6) or 8 (plain8), found {bits}"
+        );
+        Ok(Self::Fitq2Native { bits })
+    }
+
+    pub fn from_checkpoint_view(
+        cfg: &NemoChonkConfig,
+        view: &CheckpointView,
+        core_view: CoreView,
+    ) -> Result<Self> {
+        if let Some(manifest) = view.fitq2() {
+            ensure!(
+                !view.is_mc(),
+                "FITQ 2.0 checkpoints have one quantized core and cannot carry an MC manifest"
+            );
+            ensure!(
+                view.mode() == CoreView::Original && core_view == CoreView::Original,
+                "FITQ 2.0 checkpoints have one quantized core; CORE_VIEW={} is not accepted",
+                core_view.name()
+            );
+            let bits = super::fitq2::core_width_bits(cfg, manifest)?;
+            return Self::from_fitq2(bits, core_view);
+        }
+        Self::from_checkpoint(cfg, view.is_mc(), core_view)
     }
 
     pub fn from_checkpoint(cfg: &NemoChonkConfig, is_mc: bool, view: CoreView) -> Result<Self> {
@@ -72,11 +117,22 @@ impl CoreNumericsMode {
     }
 
     pub const fn is_trellis(self) -> bool {
-        matches!(self, Self::Exl3Compact { .. })
+        matches!(self, Self::Exl3Compact { .. } | Self::Fitq2Native { .. })
+    }
+
+    pub const fn is_fitq2_native(self) -> bool {
+        matches!(self, Self::Fitq2Native { .. })
     }
 
     pub const fn is_block_fp8(self) -> bool {
         matches!(self, Self::Fp8Block128)
+    }
+
+    pub const fn trellis_width(self) -> Option<u8> {
+        match self {
+            Self::Exl3Compact { bits } | Self::Fitq2Native { bits } => Some(bits),
+            _ => None,
+        }
     }
 
     pub const fn label(self) -> &'static str {
@@ -87,6 +143,9 @@ impl CoreNumericsMode {
             Self::Exl3Compact { bits: 8 } => "exl3-k8",
             Self::Exl3Compact { bits: 6 } => "exl3-k6",
             Self::Exl3Compact { .. } => "exl3-compact",
+            Self::Fitq2Native { bits: 6 } => "fitq2-fq6",
+            Self::Fitq2Native { bits: 8 } => "fitq2-plain8",
+            Self::Fitq2Native { .. } => "fitq2-native",
         }
     }
 }

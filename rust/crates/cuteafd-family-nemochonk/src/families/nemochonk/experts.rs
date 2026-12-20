@@ -98,6 +98,97 @@ pub fn exl3_package_directory(
     Ok(dir)
 }
 
+/// Fail-closed pure-CPU validation of an exported `v41_exl3.json` manifest for NemoChonk
+/// native FITQ 2.0 ungated `clamped_relu2` routed experts:
+/// - `codebook == "fitq"` and `fitq_srow_bytes == 4` (FP32 `s_row`, zero BF16/FP16 fallback)
+/// - `activation == "clamped_relu2"` with positive finite `swiglu_limit == cfg.squared_relu_tanh_clamp_scale`
+/// - `hidden == expert_latent_dim`, `experts == num_experts`, `topk == num_experts_per_tok`
+/// - `bits == tiers` in kernel order
+/// - `#31367` + `a8_block_size` enforcement (Spark A16 auto, forced A8 refused, A8 manifests refused).
+pub fn validate_fitq2_routed_manifest(
+    manifest: &serde_json::Value,
+    cfg: &NemoChonkConfig,
+    tiers: &[usize],
+    a8_block: Option<cuteafd_loader_io::formats::fitq2::A8Block>,
+    requested: cuteafd_loader_placement::plan::fitq_prefill::Request,
+) -> Result<cuteafd_loader_placement::plan::fitq_prefill::Policy> {
+    use cuteafd_loader_nemochonk::{
+        families::nemochonk::weights::RoutedBackend,
+        placement::families::nemochonk as recipe,
+    };
+    use cuteafd_loader_placement::plan::fitq_prefill;
+
+    let routed = RoutedBackend::Exl3 {
+        codebook: Exl3Codebook::FitqF32,
+        tiers: tiers.to_vec(),
+    };
+    let policy = recipe::check_fitq2_prefill(requested, &routed, a8_block)?;
+    Exl3Codebook::FitqF32.check_aot_manifest(manifest)?;
+    fitq_prefill::check_a8_form(manifest)?;
+    let is_a8 = fitq_prefill::manifest_a8(manifest)?;
+    ensure!(
+        !is_a8,
+        "NemoChonk native FITQ 2.0 ungated clamped_relu2 routed experts run A16 only; refusing A8 manifest"
+    );
+    let act = manifest
+        .get("activation")
+        .and_then(serde_json::Value::as_str)
+        .context("NemoChonk FITQ 2.0 routed manifest lacks activation")?;
+    ensure!(
+        act == "clamped_relu2",
+        "NemoChonk FITQ 2.0 routed manifest activation {act:?}; expected \"clamped_relu2\""
+    );
+    let limit = manifest
+        .get("swiglu_limit")
+        .and_then(serde_json::Value::as_f64)
+        .context("NemoChonk FITQ 2.0 routed manifest lacks swiglu_limit")?;
+    ensure!(
+        limit.is_finite()
+            && limit > 0.0
+            && (limit - cfg.squared_relu_tanh_clamp_scale).abs() < 1e-6,
+        "NemoChonk FITQ 2.0 routed manifest swiglu_limit={limit} differs from config {}",
+        cfg.squared_relu_tanh_clamp_scale
+    );
+    let hidden = manifest
+        .get("hidden")
+        .and_then(serde_json::Value::as_u64)
+        .context("NemoChonk FITQ 2.0 routed manifest lacks hidden")?;
+    let experts = manifest
+        .get("experts")
+        .and_then(serde_json::Value::as_u64)
+        .context("NemoChonk FITQ 2.0 routed manifest lacks experts")?;
+    let topk = manifest
+        .get("top_k")
+        .and_then(serde_json::Value::as_u64)
+        .context("NemoChonk FITQ 2.0 routed manifest lacks top_k")?;
+    ensure!(
+        hidden == cfg.moe.expert_latent_dim as u64
+            && experts == cfg.moe.num_experts as u64
+            && topk == cfg.moe.num_experts_per_tok as u64,
+        "NemoChonk FITQ 2.0 routed manifest geometry (hidden={hidden}, experts={experts}, topk={topk}) \
+         differs from config ({}, {}, {})",
+        cfg.moe.expert_latent_dim,
+        cfg.moe.num_experts,
+        cfg.moe.num_experts_per_tok
+    );
+    let bits: Vec<usize> = manifest
+        .get("bits")
+        .and_then(serde_json::Value::as_array)
+        .context("NemoChonk FITQ 2.0 routed manifest lacks bits array")?
+        .iter()
+        .map(|v| {
+            v.as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .context("invalid bits entry in FITQ 2.0 routed manifest")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        bits.as_slice() == tiers,
+        "NemoChonk FITQ 2.0 routed manifest tiers {bits:?} differ from checkpoint {tiers:?}"
+    );
+    Ok(policy)
+}
+
 /// Preload the exact compiled MXFP4 expert package for `(layer, tp, rank)` inside
 /// `InventoryPhase::PreWeight` so its CUDA module footprint is captured in the pre-weight sample.
 pub fn preload_modules(
@@ -1706,5 +1797,144 @@ mod tests {
             workspace::spark_wire_request_slot_bytes_for(&flash, 64, SparkIngress::Bf16).unwrap(),
             64 * 1536 * 2
         );
+    }
+
+    #[test]
+    fn validate_fitq2_routed_manifest_accepts_ungated_clamped_relu2_and_refuses_bad_contracts() {
+        use cuteafd_loader_io::formats::{
+            exl3_storage::{FITQ_Q2K3P5, FITQ_Q3K2P5},
+            fitq2::A8Block,
+        };
+        use cuteafd_loader_placement::plan::fitq_prefill;
+        use serde_json::json;
+
+        let flash = flash_config();
+        let nano = NemoChonkConfig::from_params(
+            &cuteafd_loader_nemochonk::plan::families::nemochonk::tests::nano_params_json(),
+        )
+        .unwrap();
+        let tiers = [FITQ_Q3K2P5, FITQ_Q2K3P5];
+
+        for cfg in [&nano, &flash] {
+            let valid = json!({
+                "schema": "cuteafd.v41-exl3-aot.v1",
+                "codebook": "fitq",
+                "fitq_srow_bytes": 4,
+                "activation": "clamped_relu2",
+                "swiglu_limit": cfg.squared_relu_tanh_clamp_scale,
+                "hidden": cfg.moe.expert_latent_dim,
+                "experts": cfg.moe.num_experts,
+                "top_k": cfg.moe.num_experts_per_tok,
+                "bits": tiers,
+                "input_format": "bf16",
+            });
+
+            // Auto & Exact accept across all three a8_block_size states and resolve to Policy::Exact (A16).
+            for a8 in [
+                None,
+                Some(A8Block::Default),
+                Some(A8Block::Block(128)),
+                Some(A8Block::WholeToken),
+                Some(A8Block::Block(64)),
+            ] {
+                for req in [fitq_prefill::Request::Auto, fitq_prefill::Request::Exact] {
+                    assert_eq!(
+                        validate_fitq2_routed_manifest(&valid, cfg, &tiers, a8, req).unwrap(),
+                        fitq_prefill::Policy::Exact
+                    );
+                }
+                assert!(
+                    validate_fitq2_routed_manifest(
+                        &valid,
+                        cfg,
+                        &tiers,
+                        a8,
+                        fitq_prefill::Request::Int8,
+                    )
+                    .is_err(),
+                    "forced A8 must fail closed"
+                );
+            }
+
+            // FP16 fitq_srow_bytes=2 fails closed on FITQ 2.0 (FP32 s_row required).
+            let mut f16_srow = valid.clone();
+            f16_srow["fitq_srow_bytes"] = json!(2);
+            assert!(
+                validate_fitq2_routed_manifest(
+                    &f16_srow,
+                    cfg,
+                    &tiers,
+                    Some(A8Block::Default),
+                    fitq_prefill::Request::Auto,
+                )
+                .is_err()
+            );
+
+            // Wrong activation (`silu`) fails closed.
+            let mut wrong_act = valid.clone();
+            wrong_act["activation"] = json!("silu");
+            assert!(
+                validate_fitq2_routed_manifest(
+                    &wrong_act,
+                    cfg,
+                    &tiers,
+                    Some(A8Block::Default),
+                    fitq_prefill::Request::Auto,
+                )
+                .is_err()
+            );
+
+            // Wrong clamp limit fails closed.
+            let mut wrong_limit = valid.clone();
+            wrong_limit["swiglu_limit"] = json!(10.0);
+            assert!(
+                validate_fitq2_routed_manifest(
+                    &wrong_limit,
+                    cfg,
+                    &tiers,
+                    Some(A8Block::Default),
+                    fitq_prefill::Request::Auto,
+                )
+                .is_err()
+            );
+
+            // A8 manifest fails closed (#31367 A16-only routed contract).
+            let mut a8_manifest = valid.clone();
+            a8_manifest["activations"] = json!("a8");
+            assert!(
+                validate_fitq2_routed_manifest(
+                    &a8_manifest,
+                    cfg,
+                    &tiers,
+                    Some(A8Block::Default),
+                    fitq_prefill::Request::Auto,
+                )
+                .is_err()
+            );
+
+            // Mismatched geometry or tiers fails closed.
+            let mut wrong_hidden = valid.clone();
+            wrong_hidden["hidden"] = json!(cfg.moe.expert_latent_dim + 128);
+            assert!(
+                validate_fitq2_routed_manifest(
+                    &wrong_hidden,
+                    cfg,
+                    &tiers,
+                    Some(A8Block::Default),
+                    fitq_prefill::Request::Auto,
+                )
+                .is_err()
+            );
+            assert!(
+                validate_fitq2_routed_manifest(
+                    &valid,
+                    cfg,
+                    &[4, 1046],
+                    Some(A8Block::Default),
+                    fitq_prefill::Request::Auto,
+                )
+                .is_err()
+            );
+        }
     }
 }

@@ -1056,6 +1056,116 @@ pub fn spark_exl3_workspaces_from_catalog_if_installed(
     Ok(Some(workspaces))
 }
 
+/// Derive exact package-backed SM121 Spark FITQ 2.0 workspaces for all `sparks` ranks from
+/// installed `exl3/exl3-nemochonk_{nano,flash}-k<tiers>-fitq/<layout>/m<cap>/v41_exl3.json`
+/// manifests (without requiring a legacy `OfficialV41Catalog`). Enforces `#31367` + `a8_block`,
+/// `Exl3Codebook::FitqF32.check_aot_manifest` (`fitq_srow_bytes == 4`), and even H128 Spark
+/// worlds. Returns `Ok(None)` when no SM121 package directory is installed yet (pre-export
+/// offline planning); fails closed on partial or malformed packages.
+#[allow(clippy::too_many_arguments)]
+pub fn spark_exl3_workspaces_from_fitq2_if_installed(
+    cfg: &NemoChonkConfig,
+    codebook: cuteafd_loader_io::Exl3Codebook,
+    tiers: &[usize],
+    sparks: usize,
+    executions: &cuteafd_core::SparkExecutions,
+    requested: cuteafd_loader_placement::plan::fitq_prefill::Request,
+    a8_block: Option<cuteafd_loader_io::formats::fitq2::A8Block>,
+    manifest: Option<&std::path::Path>,
+) -> Result<Option<Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes>>> {
+    let routed = super::weights::RoutedBackend::Exl3 {
+        codebook,
+        tiers: tiers.to_vec(),
+    };
+    let policy = crate::placement::families::nemochonk::check_fitq2_prefill(
+        requested, &routed, a8_block,
+    )?;
+    let Some(family) = crate::plan::families::nemochonk::exl3_package_family(cfg) else {
+        return Ok(None);
+    };
+    let Some(package_key) =
+        crate::plan::families::nemochonk::spark_exl3_package_key(cfg, codebook, tiers)
+    else {
+        return Ok(None);
+    };
+    let recipe = cuteafd_loader_placement::plan::experts_core::spark_recipe(
+        &package_key,
+        cfg.moe.expert_hidden_dim,
+        sparks,
+    )
+    .map_err(|err| anyhow::anyhow!("NemoChonk Spark FITQ 2.0 recipe: {err}"))?;
+    let pkg_name = codebook.package_name(family, tiers);
+    let root = manifest
+        .and_then(|p| p.parent())
+        .unwrap_or_else(|| std::path::Path::new("/opt/cuteafd/share"));
+    let pkg_dir = root.join("exl3").join(&pkg_name);
+    let any_installed = recipe
+        .required_layouts
+        .iter()
+        .any(|layout| pkg_dir.join(layout).is_dir());
+    if !any_installed {
+        return Ok(None);
+    }
+    let geom = crate::placement::families::nemochonk::geometry(cfg);
+    let row_policy = cuteafd_core::Exl3RowPolicy::for_geometry(geom);
+    let mut caps = std::collections::BTreeSet::new();
+    let _ = executions.workspace_bytes(|extent| {
+        for cap in row_policy.capacities(extent.capacity as usize)? {
+            caps.insert(cap);
+        }
+        Ok::<_, anyhow::Error>(cuteafd_core::OwnerBytes {
+            scratch: 0,
+            io: 0,
+            pinned_staging: 0,
+        })
+    })?;
+    let mut workspaces = Vec::with_capacity(sparks);
+    for rank in 0..sparks {
+        let layout = recipe
+            .required_layouts
+            .get(rank)
+            .with_context(|| format!("NemoChonk Spark FITQ 2.0 recipe lacks rank {rank}"))?;
+        let layout_dir = pkg_dir.join(layout);
+        ensure!(
+            layout_dir.is_dir(),
+            "NemoChonk partial SM121 FITQ 2.0 package: missing {}",
+            layout_dir.display()
+        );
+        let mut manifests = Vec::with_capacity(caps.len());
+        for &cap in &caps {
+            let cap_dir = layout_dir.join(policy.routed_export(cap));
+            let path = cap_dir.join("v41_exl3.json");
+            let doc: serde_json::Value = cuteafd_loader_io::read_json_file(&path)
+                .with_context(|| format!("reading NemoChonk SM121 FITQ 2.0 manifest {}", path.display()))?;
+            codebook.check_aot_manifest(&doc)?;
+            cuteafd_loader_placement::plan::fitq_prefill::check_a8_form(&doc)?;
+            let is_a8 = cuteafd_loader_placement::plan::fitq_prefill::manifest_a8(&doc)?;
+            ensure!(
+                is_a8 == policy.routed_a8(cap),
+                "{}: manifest activations a8={is_a8} differs from resolved policy {policy} for m{cap}",
+                path.display()
+            );
+            manifests.push(doc);
+        }
+        let width = u32::try_from(
+            *recipe
+                .stored_widths
+                .get(rank)
+                .with_context(|| format!("NemoChonk Spark FITQ 2.0 recipe lacks width for rank {rank}"))?,
+        )
+        .context("NemoChonk Spark FITQ 2.0 width overflows u32")?;
+        workspaces.push(spark_exl3_workspace_from_manifests(
+            cfg,
+            &manifests,
+            width,
+            sparks,
+            false,
+            executions,
+        )?);
+    }
+    Ok(Some(workspaces))
+}
+
 /// Offline pre-export SM121 Spark EXL3/FITQ singleton workspace fallback when no installed SM121
 /// package or sealed census row exists yet (`cuteafd plan` offline sizing only; live `serve-nemochonk`
 /// always derives exact package owners via [`spark_exl3_workspace_from_catalog`]).

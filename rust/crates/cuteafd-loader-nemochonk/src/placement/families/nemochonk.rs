@@ -169,20 +169,53 @@ pub fn check_spark_reply_backend(
 
 /// Resolve and validate `EXL3_PREFILL` for NemoChonk (#31367):
 /// - `auto` selects Spark A16 (`Policy::Exact`) for general FITQ pairs including `2.5+3.5`
-///   and for ungated NemoChonk experts (while dense FITQ core follows `request.fitq_core()`).
-/// - `int8` is refused wherever routed A8 is unsupported (including all ungated NemoChonk
-///   experts and general FITQ pairs like `2.5+3.5`).
+///   and for ungated NemoChonk experts.
+/// - `int8` / `rtx:int8` / `sparks:int8` is refused wherever routed A8 is unsupported
+///   (including all ungated NemoChonk experts and general FITQ pairs like `2.5+3.5`).
+/// - `core:int8` is refused because NemoChonk has no dense INT8 core path.
 /// - `exact` is always `Policy::Exact`.
 pub fn check_exl3_prefill(
     request: fitq_prefill::Request,
     routed: &RoutedBackend,
 ) -> anyhow::Result<fitq_prefill::Policy> {
-    match routed {
-        RoutedBackend::Mxfp4 => request.routed_for(None, false),
-        RoutedBackend::Exl3 { codebook, tiers, .. } => {
-            request.routed_for_spark_tiers(Some(*codebook), tiers, false, false)
+    check_fitq2_prefill(request, routed, None)
+}
+
+/// Resolve and validate `EXL3_PREFILL` for native FITQ 2.0 NemoChonk checkpoints (#31367),
+/// enforcing both the ungated Spark A16-auto / forced-A8 refusal contract AND the three-state
+/// FITQ 2.0 `a8_block_size` contract (`Default` / `Block(128)` vs `WholeToken` / non-128).
+pub fn check_fitq2_prefill(
+    request: fitq_prefill::Request,
+    routed: &RoutedBackend,
+    a8_block: Option<cuteafd_loader_io::formats::fitq2::A8Block>,
+) -> anyhow::Result<fitq_prefill::Policy> {
+    let asks_a8 = request.core() == fitq_prefill::Request::Int8
+        || request.routed() == fitq_prefill::Request::Int8;
+    if asks_a8 {
+        if let Some(a8) = a8_block {
+            a8.require_a8()?;
         }
     }
+    let policy = match routed {
+        RoutedBackend::Mxfp4 => request.routed_for(None, false)?,
+        RoutedBackend::Exl3 { codebook, tiers, .. } => {
+            request.routed_for_spark_tiers(Some(*codebook), tiers, false, false)?
+        }
+    };
+    if matches!(
+        request,
+        fitq_prefill::Request::Parts {
+            core: fitq_prefill::Mode::Int8,
+            ..
+        }
+    ) {
+        anyhow::bail!(
+            "{}={request} needs an int8 dense core, and CuteAFD has none for nemochonk; \
+             leave the core part at auto or set it to exact",
+            fitq_prefill::KEY
+        );
+    }
+    Ok(policy)
 }
 
 /// Admitted SM121 Spark executions for NemoChonk (`decode_rows`, `unit_rows`, `waves`, backend).
@@ -291,6 +324,8 @@ pub struct Inventory {
     pub mtp: Option<(WeightArenaLayout, WeightArenaLayout)>,
     /// Pixtral 30L vision encoder + patch merger + adapter header-exact still tower inventory.
     pub vision: Option<StillTowerInventory>,
+    /// Three-state FITQ 2.0 `a8_block_size` declaration (`Some(...)` on native FITQ 2.0).
+    pub a8_block: Option<cuteafd_loader_io::formats::fitq2::A8Block>,
 }
 
 impl Inventory {
@@ -1013,8 +1048,8 @@ pub fn contract(
         });
     }
 
-    // Validate EXL3_PREFILL contract (#31367) before pricing Spark or RTX experts.
-    let _ = check_exl3_prefill(s.fitq_prefill, &inv.routed_backend).map_err(refusal)?;
+    // Validate EXL3_PREFILL + FITQ 2.0 a8_block_size contract (#31367) before pricing Spark or RTX experts.
+    let _ = check_fitq2_prefill(s.fitq_prefill, &inv.routed_backend, inv.a8_block).map_err(refusal)?;
     if inv.sparks > 0 {
         check_spark_reply_backend(cfg, &inv.routed_backend, s.replies)
             .map_err(|error| invalid(error.to_string()))?;

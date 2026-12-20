@@ -31,8 +31,8 @@ use cuteafd_loader_plan::plan::{
 
 use crate::families::nemochonk::{
     cache,
-    config::{BlockFfn, BlockMixer, CoreNumericsMode, NemoChonkConfig},
-    core, reply_ref, weights,
+    config::{is_nemochonk_fitq2_config, BlockFfn, BlockMixer, CoreNumericsMode, NemoChonkConfig},
+    core, fitq2, reply_ref, weights,
 };
 
 pub mod measured;
@@ -555,6 +555,34 @@ fn build_spec(
 impl Model {
     fn open(checkpoint: &Checkpoint) -> Result<Self> {
         let cfg = NemoChonkConfig::from_params(&checkpoint.config)?;
+        if fitq2::is_fitq2_checkpoint(checkpoint) {
+            let view = checkpoint.view.as_ref().context(
+                "NemoChonk native FITQ 2.0 checkpoints must be opened through CheckpointView::select",
+            )?;
+            let catalog = fitq2::Fitq2Catalog::open(&cfg, view, 1)?;
+            let contract = build_contract(&cfg, catalog.has_mtp, catalog.has_vision);
+            let exl3_tiers = catalog.routed_manifest.decoder_tiers().to_vec();
+            let spec = build_spec(
+                &cfg,
+                catalog.has_mtp,
+                catalog.has_vision,
+                catalog.core_mode,
+                true,
+                Some(Exl3Codebook::FitqF32),
+                &exl3_tiers,
+            );
+            return Ok(Self {
+                cfg,
+                spec,
+                contract,
+                mtp: catalog.has_mtp,
+                core_mode: catalog.core_mode,
+                routed_is_exl3: true,
+                mtp_routed_is_exl3: catalog.mtp_routed_is_fitq2,
+                exl3_codebook: Some(Exl3Codebook::FitqF32),
+                exl3_tiers,
+            });
+        }
         let is_mc = checkpoint.view.as_ref().is_some_and(|v| v.is_mc());
         if let Some(rr) = checkpoint.view.as_ref().and_then(|v| v.reply_ref()) {
             let _ = reply_ref::validate_reply_ref(&cfg, rr)?;
@@ -808,7 +836,9 @@ impl FamilyModel for Model {
             let compact_trellis = self.core_mode.is_trellis()
                 && core::compact_core_shape(&self.cfg, base_stem).is_some();
             let exl3_core_bits_ok = exl3.is_some_and(|(bits, _)| {
-                matches!(self.core_mode, CoreNumericsMode::Exl3Compact { bits: want } if bits == usize::from(want))
+                self.core_mode
+                    .trellis_width()
+                    .is_some_and(|want| bits == usize::from(want))
             });
             match entry.storage {
                 Storage::CoreLinear => {
@@ -989,14 +1019,51 @@ fn sublayer_to_block(spec: &ModelSpec, target_sublayer: usize) -> Option<(usize,
 }
 
 impl Family for NemoChonk {
-    fn fitq2_dense_slices(&self, view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
-        ranks: usize, _attention: cuteafd_loader_placement::placement::AttentionPlacement)
-        -> anyhow::Result<Option<cuteafd_loader_plan::plan::fitq2::DenseSlices>> {
-        use cuteafd_loader_placement::formats::fitq2::dense_slices;
+    fn fitq2_dense_slices(
+        &self,
+        view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+        ranks: usize,
+        _attention: cuteafd_loader_placement::placement::AttentionPlacement,
+    ) -> anyhow::Result<Option<cuteafd_loader_plan::plan::fitq2::DenseSlices>> {
         use crate::families::nemochonk::core::{compact_core_shape_and_split, expected};
-        let cfg = NemoChonkConfig::from_params(&view.config()?)?;
-        dense_slices(view, ranks, &expected(&cfg, false), |stem|
-            compact_core_shape_and_split(&cfg, stem, ranks).map(|(_, split)| split)).map(Some)
+        use cuteafd_loader_io::formats::{
+            exl3_contract::{mtp, routed},
+            fitq2::Kind,
+        };
+        use cuteafd_loader_placement::formats::fitq2::dense_slices;
+        let config = view.config()?;
+        let cfg = NemoChonkConfig::from_params(&config)?;
+        fitq2::check_fitq2_config_rotation(&config)?;
+        if let Some(rr) = view.reply_ref() {
+            let _ = reply_ref::validate_reply_ref(&cfg, rr)?;
+        }
+        let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
+        let mut single_marker: Option<u32> = None;
+        for (name, rec) in &manifest.records {
+            let Kind::Linear { marker, .. } = rec.kind else {
+                continue;
+            };
+            if mtp(name, cfg.n_layers) || routed(name) {
+                continue;
+            }
+            ensure!(
+                fitq2::FITQ2_CORE_MARKERS.contains(&marker),
+                "{name}: unsupported NemoChonk FITQ 2.0 core code marker {marker} (expected fq6 or plain8)"
+            );
+            fitq2::check_record_rotation_128(name, rec, manifest)?;
+            if let Some(prev) = single_marker {
+                ensure!(
+                    prev == marker,
+                    "{name}: NemoChonk FITQ 2.0 requires one uniform dense core code (marker {marker} beside {prev})"
+                );
+            } else {
+                single_marker = Some(marker);
+            }
+        }
+        dense_slices(view, ranks, &expected(&cfg, false), |stem| {
+            compact_core_shape_and_split(&cfg, stem, ranks).map(|(_, split)| split)
+        })
+        .map(Some)
     }
 
     fn launch_description(&self, config: &serde_json::Value) -> Result<LaunchDescription> {
@@ -1268,6 +1335,12 @@ impl Family for NemoChonk {
         if config.get("mtp").is_none_or(serde_json::Value::is_null) {
             return Ok(false);
         }
+        if cuteafd_loader_io::formats::fitq2::detected(&config) {
+            let view = CheckpointView::select(snapshot, CoreView::Original)?;
+            return Ok(view
+                .fitq2()
+                .is_some_and(|m| m.records.contains_key("mtp_linear.weight")));
+        }
         snapshot_contains_tensor(snapshot, "mtp_linear.weight")
     }
 
@@ -1285,6 +1358,11 @@ impl Family for NemoChonk {
         config: &serde_json::Value,
         checkpoint: Option<&Checkpoint>,
     ) -> Option<anyhow::Result<cuteafd_loader_placement::OfficialV41Catalog>> {
+        if is_nemochonk_fitq2_config(config) || checkpoint.is_some_and(fitq2::is_fitq2_checkpoint) {
+            return Some(Err(anyhow::anyhow!(
+                "NemoChonk native FITQ 2.0 checkpoints use Fitq2Catalog instead of legacy MXFP4/EXL3 OfficialV41Catalog"
+            )));
+        }
         Some((|| {
             let cfg = NemoChonkConfig::from_params(config)?;
             let moe_sublayers: Vec<usize> = cfg

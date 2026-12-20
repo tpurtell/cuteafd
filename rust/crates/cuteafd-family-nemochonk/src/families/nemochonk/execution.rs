@@ -15,7 +15,7 @@ use super::{
     experts::{RoutedExperts, SparkWave},
     graphs::{self, JoinedGraphs},
     layers::{
-        carve_ffn_stage, check_dsa_indexer_reuse, init_wide_residual, reduce_f32_to_bf16,
+        carve_ffn_stage, check_dsa_indexer_reuse, init_wide_residual, reduce_f32_to_bf16_for,
         upload_rotated_inputs, DsaBatch, DsaSegment, GdpBatch, PendingSpark, StepCtx,
     },
     mtp::{Catchup, MtpPages, NemoChonkMtp, Propose, Source, Target, TargetEmbed},
@@ -561,6 +561,7 @@ impl<'a> NemoChonkExecution<'a> {
                     .is_trellis()
                     .then(|| {
                         programs::TrellisPrograms::bind_trunk(
+                            rank_idx,
                             device,
                             programs,
                             &weights,
@@ -1120,7 +1121,6 @@ impl<'a> NemoChonkExecution<'a> {
         match block.mixer {
             BlockMixer::Gdp => {
                 let f32_bytes = rows * d * 4;
-                let count = rows * d;
                 let mut partials = [Buffer::default(); 2];
                 for r in 0..2 {
                     let b = self.gdp_batch(r, block_idx, decode, unit_slot, speculative)?;
@@ -1142,18 +1142,22 @@ impl<'a> NemoChonkExecution<'a> {
                     let ctx = self.step_ctx(r, decode, unit_slot, rows);
                     let peer_f32 = view(peer.recv_buffer(r, attn)?, 0, f32_bytes)?;
                     let delta = ctx.ws.rows("delta", 0, rows, d, 2)?;
+                    let wo = ctx.weights.gdp(&self.cfg, block.mixer_sublayer)?.wo;
                     self.ranks[r].stream.device.run(|| {
                         // SAFETY: `peer.wait` fenced `peer_f32` on rank `r`; `partials[r]`,
                         // `peer_f32`, and `delta` are disjoint bounds-checked buffers on rank `r`.
                         unsafe {
-                            reduce_f32_to_bf16(
+                            reduce_f32_to_bf16_for(
                                 ctx.phase,
+                                ctx.weights,
                                 ctx.ws,
                                 r,
+                                wo,
                                 partials[r],
                                 peer_f32,
                                 delta,
-                                count,
+                                rows,
+                                d,
                                 ctx.stream,
                             )?;
                             ctx.wide_write_mixer(block_idx, delta)
@@ -1238,7 +1242,6 @@ impl<'a> NemoChonkExecution<'a> {
         let ffn = Self::ffn_slot(lane);
         let d = self.cfg.dim;
         let f32_bytes = rows * d * 4;
-        let count = rows * d;
         let mut partials = [Buffer::default(); 2];
         let mut shared_outs = [Buffer::default(); 2];
 
@@ -1267,18 +1270,22 @@ impl<'a> NemoChonkExecution<'a> {
             let shared_out = st[1];
             shared_outs[r] = shared_out;
             let peer_f32 = view(peer.recv_buffer(r, ffn)?, 0, f32_bytes)?;
+            let shared_w2 = ctx.weights.moe_core(&self.cfg, sublayer)?.shared.w2;
             self.ranks[r].stream.device.run(|| {
                 // SAFETY: `peer.wait` fenced `peer_f32` on rank `r`; `partials[r]`, `peer_f32`,
                 // and `shared_out` are disjoint bounds-checked buffers on rank `r`'s stream.
                 unsafe {
-                    reduce_f32_to_bf16(
+                    reduce_f32_to_bf16_for(
                         ctx.phase,
+                        ctx.weights,
                         ctx.ws,
                         r,
+                        shared_w2,
                         partials[r],
                         peer_f32,
                         shared_out,
-                        count,
+                        rows,
+                        d,
                         ctx.stream,
                     )
                 }
@@ -1438,10 +1445,9 @@ impl<'a> NemoChonkExecution<'a> {
                 peer.wait(1, ffn)?;
                 Ok(())
             }
-            BlockFfn::Dense { .. } => {
+            BlockFfn::Dense { sublayer } => {
                 let peer = self.peer.as_ref().context("TP2 dense FFN without PeerExchange")?;
                 let f32_bytes = rows * d * 4;
-                let count = rows * d;
                 let mut partials = [Buffer::default(); 2];
                 for r in 0..2 {
                     let ctx = self.step_ctx(r, decode, unit_slot, rows);
@@ -1459,18 +1465,22 @@ impl<'a> NemoChonkExecution<'a> {
                     let ctx = self.step_ctx(r, decode, unit_slot, rows);
                     let peer_f32 = view(peer.recv_buffer(r, ffn)?, 0, f32_bytes)?;
                     let delta = ctx.ws.rows("delta", 0, rows, d, 2)?;
+                    let dense_w2 = ctx.weights.dense_ffn(&self.cfg, sublayer)?.w2;
                     self.ranks[r].stream.device.run(|| {
                         // SAFETY: `peer.wait` fenced `peer_f32` on rank `r`; `partials[r]`,
                         // `peer_f32`, and `delta` are disjoint bounds-checked buffers on rank `r`.
                         unsafe {
-                            reduce_f32_to_bf16(
+                            reduce_f32_to_bf16_for(
                                 ctx.phase,
+                                ctx.weights,
                                 ctx.ws,
                                 r,
+                                dense_w2,
                                 partials[r],
                                 peer_f32,
                                 delta,
-                                count,
+                                rows,
+                                d,
                                 ctx.stream,
                             )?;
                             ctx.wide_write_ffn(block_idx, delta, None)
@@ -1779,15 +1789,28 @@ impl<'a> NemoChonkExecution<'a> {
                 // SAFETY: `device.run` selects `rank_idx`; `dsa` caches and `delta` belong to `rank_idx` ordered on `stream`.
                 unsafe { ctx.run_dsa_body(block, dsa, delta) }
             }
-            LocalOp::ReduceAttnToDelta => {
+            LocalOp::ReduceAttnToDelta { sublayer } => {
                 let peer = peer.context("TP2 ReduceAttnToDelta without PeerExchange")?;
                 let f32_bytes = rows * d * 4;
                 let partial = ws.rows("partial", 0, rows, d, 4)?;
                 let peer_f32 = view(peer.recv_buffer(rank_idx, attn)?, 0, f32_bytes)?;
                 let delta = ws.rows("delta", 0, rows, d, 2)?;
+                let wo = rank.weights.gdp(cfg, sublayer)?.wo;
                 // SAFETY: `device.run` selects `rank_idx`; `partial`, `peer_f32`, and `delta` are bounds-checked buffers on `rank_idx` ordered on `stream`.
                 unsafe {
-                    reduce_f32_to_bf16(phase, ws, rank_idx, partial, peer_f32, delta, rows * d, stream)
+                    reduce_f32_to_bf16_for(
+                        phase,
+                        &rank.weights,
+                        ws,
+                        rank_idx,
+                        wo,
+                        partial,
+                        peer_f32,
+                        delta,
+                        rows,
+                        d,
+                        stream,
+                    )
                 }
             }
             LocalOp::WideWriteMixer { block, from_peer } => {
@@ -1809,15 +1832,28 @@ impl<'a> NemoChonkExecution<'a> {
                 // SAFETY: `device.run` selects `rank_idx`; `out` is a bounds-checked view on `rank_idx` ordered on `stream`.
                 unsafe { ctx.run_dense_body(block, out, f32_out) }
             }
-            LocalOp::ReduceFfnToDelta => {
+            LocalOp::ReduceFfnToDelta { sublayer } => {
                 let peer = peer.context("TP2 ReduceFfnToDelta without PeerExchange")?;
                 let f32_bytes = rows * d * 4;
                 let partial = ws.rows("partial", 0, rows, d, 4)?;
                 let peer_f32 = view(peer.recv_buffer(rank_idx, ffn)?, 0, f32_bytes)?;
                 let delta = ws.rows("delta", 0, rows, d, 2)?;
+                let dense_w2 = rank.weights.dense_ffn(cfg, sublayer)?.w2;
                 // SAFETY: `device.run` selects `rank_idx`; `partial`, `peer_f32`, and `delta` are bounds-checked views on `rank_idx` ordered on `stream`.
                 unsafe {
-                    reduce_f32_to_bf16(phase, ws, rank_idx, partial, peer_f32, delta, rows * d, stream)
+                    reduce_f32_to_bf16_for(
+                        phase,
+                        &rank.weights,
+                        ws,
+                        rank_idx,
+                        dense_w2,
+                        partial,
+                        peer_f32,
+                        delta,
+                        rows,
+                        d,
+                        stream,
+                    )
                 }
             }
             LocalOp::WideWriteDense { block } => {
@@ -1861,16 +1897,27 @@ impl<'a> NemoChonkExecution<'a> {
                 // SAFETY: `device.run` selects `rank_idx`; `x` and `out` are bounds-checked views on `rank_idx` ordered on `stream`.
                 unsafe { ctx.run_shared_body(sublayer, x, out, f32_out) }
             }
-            LocalOp::ReduceSharedFfn => {
+            LocalOp::ReduceSharedFfn { sublayer } => {
                 let peer = peer.context("TP2 ReduceSharedFfn without PeerExchange")?;
                 let f32_bytes = rows * d * 4;
                 let partial = ws.rows("partial", 0, rows, d, 4)?;
                 let shared_out = carve_ffn_stage(ws, cfg, shared_w, rows)?[1];
                 let peer_f32 = view(peer.recv_buffer(rank_idx, ffn)?, 0, f32_bytes)?;
+                let shared_w2 = rank.weights.moe_core(cfg, sublayer)?.shared.w2;
                 // SAFETY: `device.run` selects `rank_idx`; `partial`, `peer_f32`, and `shared_out` are bounds-checked views on `rank_idx` ordered on `stream`.
                 unsafe {
-                    reduce_f32_to_bf16(
-                        phase, ws, rank_idx, partial, peer_f32, shared_out, rows * d, stream,
+                    reduce_f32_to_bf16_for(
+                        phase,
+                        &rank.weights,
+                        ws,
+                        rank_idx,
+                        shared_w2,
+                        partial,
+                        peer_f32,
+                        shared_out,
+                        rows,
+                        d,
+                        stream,
                     )
                 }
             }

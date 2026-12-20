@@ -20,7 +20,7 @@ use super::{measured::ServingCell, Model};
 use crate::families::nemochonk::{
     cache,
     config::{is_nemochonk_exl3_config, CoreNumericsMode, NemoChonkConfig},
-    core,
+    core, fitq2,
     weights::{self, MtpExpertBackend, RoutedBackend},
     workspace,
 };
@@ -56,8 +56,10 @@ pub fn header_inventory(
     sparks: usize,
 ) -> Result<recipe::Inventory> {
     let checkpoint = input.checkpoint();
-    let is_mc = checkpoint.view.as_ref().is_some_and(|v| v.is_mc());
-    let core_mode = CoreNumericsMode::from_checkpoint(cfg, is_mc, checkpoint.core_view())?;
+    let core_mode = match checkpoint.view.as_ref() {
+        Some(view) => CoreNumericsMode::from_checkpoint_view(cfg, view, view.mode())?,
+        None => CoreNumericsMode::from_checkpoint(cfg, false, checkpoint.core_view())?,
+    };
     header_inventory_for(cfg, input, core_mode, mtp, gpus, sparks)
 }
 
@@ -76,6 +78,67 @@ pub fn header_inventory_for(
         checkpoint.missing_shards.len(),
         checkpoint.missing_shards[0]
     );
+    if fitq2::is_fitq2_checkpoint(checkpoint) {
+        let view = checkpoint.view.as_ref().context(
+            "NemoChonk native FITQ 2.0 inventory requires CheckpointView::select",
+        )?;
+        let catalog = fitq2::Fitq2Catalog::open(cfg, view, gpus)?;
+        ensure!(
+            core_mode == catalog.core_mode,
+            "NemoChonk FITQ 2.0 requested core mode {} differs from checkpoint core {}",
+            core_mode.label(),
+            catalog.core_mode.label()
+        );
+        let fp8_core = BTreeMap::new();
+        let targets = (0..gpus)
+            .map(|gpu| {
+                WeightArenaLayout::new(
+                    format!("nemochonk.r{gpu}.weights"),
+                    weights::trunk_core_regions_with_compact(
+                        cfg,
+                        &catalog.exact_tensors,
+                        core_mode,
+                        gpu,
+                        gpus,
+                        &catalog.core_projections,
+                        &fp8_core,
+                    )?,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let routed = weights::routed_layers_exl3(cfg, &catalog.routed_manifest, gpus, sparks)?;
+        let routed_backend = catalog.routed_backend();
+        let (mtp_arenas, mtp_expert_backend) = if mtp && catalog.has_mtp {
+            match weights::mtp_arenas_with_compact(
+                cfg,
+                &catalog.exact_tensors,
+                core_mode,
+                &catalog.core_projections,
+                &fp8_core,
+                Some(&catalog.routed_manifest),
+            )? {
+                Some((core_arena, expert_arena, backend)) => (Some((core_arena, expert_arena)), backend),
+                None => (None, catalog.mtp_expert_backend()),
+            }
+        } else {
+            (None, catalog.mtp_expert_backend())
+        };
+        let vision = catalog.vision_inventory(cfg, &checkpoint.config)?;
+        return Ok(recipe::Inventory {
+            gpus,
+            sparks,
+            core_mode,
+            routed_backend,
+            mtp_expert_backend,
+            compact_core: catalog.core_projections,
+            fp8_core,
+            targets,
+            routed,
+            mtp: mtp_arenas,
+            vision,
+            a8_block: Some(catalog.a8_block),
+        });
+    }
     let tensors: Vec<(String, Vec<usize>, u64)> = checkpoint
         .tensors
         .iter()
@@ -198,6 +261,7 @@ pub fn header_inventory_for(
         routed,
         mtp,
         vision,
+        a8_block: None,
     })
 }
 
@@ -372,14 +436,30 @@ fn solve(
             shape.rows,
             shape.waves,
         )?;
-        workspace::spark_exl3_workspaces_from_catalog_if_installed(
-            input.expert_catalog()?,
-            cfg,
-            sparks,
-            &executions,
-            opts.fitq_prefill,
-            opts.workspace_manifest.as_deref(),
-        )?
+        if fitq2::is_fitq2_checkpoint(input.checkpoint()) {
+            let RoutedBackend::Exl3 { codebook, tiers } = &inv.routed_backend else {
+                unreachable!("checked is_exl3")
+            };
+            workspace::spark_exl3_workspaces_from_fitq2_if_installed(
+                cfg,
+                *codebook,
+                tiers,
+                sparks,
+                &executions,
+                opts.fitq_prefill,
+                inv.a8_block,
+                opts.workspace_manifest.as_deref(),
+            )?
+        } else {
+            workspace::spark_exl3_workspaces_from_catalog_if_installed(
+                input.expert_catalog()?,
+                cfg,
+                sparks,
+                &executions,
+                opts.fitq_prefill,
+                opts.workspace_manifest.as_deref(),
+            )?
+        }
     } else {
         None
     };

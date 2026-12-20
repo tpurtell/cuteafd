@@ -75,39 +75,66 @@ pub(super) fn checked(
 ) -> Result<(options::Resolved, PrefixArgs)> {
     args.engine.prefix.reject_spark_placement("NemoChonk")?;
     let checkpoint = input.checkpoint();
-    let is_mc = checkpoint.view.as_ref().is_some_and(|v| v.is_mc());
-    if let Some(rr) = checkpoint.view.as_ref().and_then(|v| v.reply_ref()) {
-        cuteafd_loader_nemochonk::families::nemochonk::reply_ref::validate_reply_ref(cfg, rr)?;
-    }
-    let has_mtp = cfg.mtp.is_some() && checkpoint.contains_tensor("mtp_linear.weight");
-    let catalog = input.expert_catalog().ok();
-    let (has_supported_experts, routed_backend) = match catalog {
-        Some(c)
-            if c.fp8()
-                .is_some_and(|t| t.format() == ExpertFormat::Mxfp4 && !t.is_gated()) =>
-        {
-            (true, RoutedBackend::Mxfp4)
-        }
-        Some(c) if c.exl3().is_some() => {
-            let m = c.exl3().expect("checked exl3");
-            (
-                true,
-                RoutedBackend::Exl3 {
-                    codebook: m.codebook(),
-                    tiers: m.decoder_tiers().to_vec(),
-                },
-            )
-        }
-        _ => (false, RoutedBackend::Mxfp4),
-    };
-    let resolved = options::resolve_for_checkpoint(
-        &args.engine,
-        cfg,
-        is_mc,
-        has_mtp,
-        args.peers.len(),
-        &routed_backend,
-    )?;
+    let (has_mtp, has_supported_experts, routed_backend, resolved) =
+        if let Some(view) = checkpoint.view.as_ref().filter(|v| v.fitq2().is_some()) {
+            let catalog = cuteafd_loader_nemochonk::families::nemochonk::fitq2::Fitq2Catalog::open(
+                cfg,
+                view,
+                1 + usize::from(args.engine.split_device.is_some()),
+            )?;
+            let backend = catalog.routed_backend();
+            let resolved = options::resolve_for_checkpoint_view(
+                &args.engine,
+                cfg,
+                view,
+                catalog.has_mtp,
+                args.peers.len(),
+                &backend,
+            )?;
+            (catalog.has_mtp, true, backend, resolved)
+        } else {
+            let is_mc = checkpoint.view.as_ref().is_some_and(|v| v.is_mc());
+            if let Some(rr) = checkpoint.view.as_ref().and_then(|v| v.reply_ref()) {
+                cuteafd_loader_nemochonk::families::nemochonk::reply_ref::validate_reply_ref(
+                    cfg, rr,
+                )?;
+            }
+            let has_mtp = cfg.mtp.is_some() && checkpoint.contains_tensor("mtp_linear.weight");
+            let catalog = input.expert_catalog().ok();
+            let (has_supported_experts, routed_backend) = match catalog {
+                Some(c)
+                    if c.fp8()
+                        .is_some_and(|t| t.format() == ExpertFormat::Mxfp4 && !t.is_gated()) =>
+                {
+                    (true, RoutedBackend::Mxfp4)
+                }
+                Some(c) if c.exl3().is_some() => {
+                    let m = c.exl3().expect("checked exl3");
+                    (
+                        true,
+                        RoutedBackend::Exl3 {
+                            codebook: m.codebook(),
+                            tiers: m.decoder_tiers().to_vec(),
+                        },
+                    )
+                }
+                _ => (false, RoutedBackend::Mxfp4),
+            };
+            let resolved = options::resolve_for_checkpoint(
+                &args.engine,
+                cfg,
+                is_mc,
+                has_mtp,
+                args.peers.len(),
+                &routed_backend,
+            )?;
+            (has_mtp, has_supported_experts, routed_backend, resolved)
+        };
+    let _ = has_mtp;
+    let fitq_h128_blocks = routed_backend
+        .codebook()
+        .is_some_and(|c| c.is_fitq())
+        .then_some(cfg.moe.expert_hidden_dim / 128);
     resolved.publish();
     args.engine.draft_length.report_inactive(resolved.mtp > 0);
     let mut prefix = args.engine.prefix.clone();
@@ -120,6 +147,7 @@ pub(super) fn checked(
             routed_layers: cfg.moe_blocks().len(),
             has_supported_experts,
             replies: cuteafd_core::spark_reply::requested(),
+            fitq_h128_blocks,
         },
     )?;
     Ok((resolved, prefix))
@@ -327,4 +355,157 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         _ = crate::shared::api::watch_scheduler(&mut worker) => unreachable!(),
     }
     crate::shared::api::finish_scheduler(&mut worker, "nemochonk").await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use cuteafd_loader_nemochonk::{
+        families::nemochonk::config::CoreNumericsMode,
+        plan::families::nemochonk::tests::{
+            flash_params_json, nano_params_json, write_fitq2_nemochonk_snapshot_with_sha,
+            Fitq2FixtureOpts,
+        },
+    };
+    use cuteafd_loader_placement::plan::checkpoint::CoreView;
+    use sha2::{Digest, Sha256};
+
+    #[derive(clap::Parser)]
+    struct ServeCli {
+        #[command(flatten)]
+        args: ServeArgs,
+    }
+
+    fn sha(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    fn parse_serve(snapshot: &Path, extra: &[&str]) -> ServeArgs {
+        let mut argv = vec![
+            "serve-nemochonk",
+            "--snapshot",
+            snapshot.to_str().unwrap(),
+            "--native-lib",
+            "/tmp/fake.so",
+            "--host-cache-bytes",
+            "0",
+        ];
+        argv.extend_from_slice(extra);
+        ServeCli::try_parse_from(argv).unwrap().args
+    }
+
+    #[test]
+    fn fitq2_native_serve_checked_end_to_end_and_refusals() {
+        // 1. Flash FITQ 2.0 (`fq6` core, valid `reply_ref` keyed by trunk `block_idx` 3..=49).
+        let flash_dir = tempfile::tempdir().unwrap();
+        let flash_base = NemoChonkConfig::from_params(&flash_params_json()).unwrap();
+        let flash_opts = Fitq2FixtureOpts {
+            core_code: "fq6",
+            reply_ref_layers: Some(flash_base.moe_blocks()),
+            ..Default::default()
+        };
+        let flash_cfg = write_fitq2_nemochonk_snapshot_with_sha(
+            flash_dir.path(),
+            &flash_params_json(),
+            &flash_opts,
+            &sha,
+        );
+        let flash_view = CheckpointView::select(flash_dir.path(), CoreView::Original).unwrap();
+        let flash_input =
+            PlanInput::open_view_with_families(&flash_view, cuteafd_loader_nemochonk::FAMILIES)
+                .unwrap();
+
+        // Even Spark worlds (2, 7) pass `serve::checked` cleanly with Fitq2Native { bits: 6 }.
+        let args_2s = parse_serve(
+            flash_dir.path(),
+            &["--peers", "127.0.0.1:19000,127.0.0.1:19001"],
+        );
+        let (res_2s, _) = checked(&args_2s, &flash_input, &flash_cfg).unwrap();
+        assert_eq!(res_2s.core_mode, CoreNumericsMode::Fitq2Native { bits: 6 });
+
+        let args_7s = parse_serve(
+            flash_dir.path(),
+            &[
+                "--peers",
+                "127.0.0.1:19000,127.0.0.1:19001,127.0.0.1:19002,127.0.0.1:19003,127.0.0.1:19004,127.0.0.1:19005,127.0.0.1:19006",
+            ],
+        );
+        checked(&args_7s, &flash_input, &flash_cfg).unwrap();
+
+        // Uneven 3-Spark Flash world fails closed!
+        let args_3s = parse_serve(
+            flash_dir.path(),
+            &["--peers", "127.0.0.1:19000,127.0.0.1:19001,127.0.0.1:19002"],
+        );
+        let err_3s = checked(&args_3s, &flash_input, &flash_cfg).unwrap_err();
+        assert!(
+            err_3s.to_string().contains("even") || err_3s.to_string().contains("H128"),
+            "expected uneven Spark world refusal, got {err_3s:#}"
+        );
+
+        // Forced --exl3-prefill int8 fails closed (#31367)!
+        let args_a8 = parse_serve(
+            flash_dir.path(),
+            &[
+                "--peers",
+                "127.0.0.1:19000,127.0.0.1:19001",
+                "--exl3-prefill",
+                "int8",
+            ],
+        );
+        assert!(checked(&args_a8, &flash_input, &flash_cfg).is_err());
+
+        // 2. Nano FITQ 2.0 (`plain8` core) on 1x RTX & 2x RTX (0 Sparks) + 4 Sparks passes cleanly.
+        let nano_dir = tempfile::tempdir().unwrap();
+        let nano_cfg = write_fitq2_nemochonk_snapshot_with_sha(
+            nano_dir.path(),
+            &nano_params_json(),
+            &Fitq2FixtureOpts {
+                core_code: "plain8",
+                ..Default::default()
+            },
+            &sha,
+        );
+        let nano_view = CheckpointView::select(nano_dir.path(), CoreView::Original).unwrap();
+        let nano_input =
+            PlanInput::open_view_with_families(&nano_view, cuteafd_loader_nemochonk::FAMILIES)
+                .unwrap();
+        let (res_nano, _) = checked(&parse_serve(nano_dir.path(), &[]), &nano_input, &nano_cfg).unwrap();
+        assert_eq!(res_nano.core_mode, CoreNumericsMode::Fitq2Native { bits: 8 });
+        checked(
+            &parse_serve(
+                nano_dir.path(),
+                &["--peers", "127.0.0.1:19000,127.0.0.1:19001,127.0.0.1:19002,127.0.0.1:19003"],
+            ),
+            &nano_input,
+            &nano_cfg,
+        )
+        .unwrap();
+
+        // 3. Bad `reply_ref` including MTP block (`52`) fails closed in `serve::checked` (#31478)!
+        let bad_rr_dir = tempfile::tempdir().unwrap();
+        let mut with_mtp = flash_base.moe_blocks();
+        with_mtp.push(flash_base.blocks.len());
+        let bad_rr_cfg = write_fitq2_nemochonk_snapshot_with_sha(
+            bad_rr_dir.path(),
+            &flash_params_json(),
+            &Fitq2FixtureOpts {
+                reply_ref_layers: Some(with_mtp),
+                ..Default::default()
+            },
+            &sha,
+        );
+        let bad_rr_view = CheckpointView::select(bad_rr_dir.path(), CoreView::Original).unwrap();
+        let bad_rr_input =
+            PlanInput::open_view_with_families(&bad_rr_view, cuteafd_loader_nemochonk::FAMILIES)
+                .unwrap();
+        let rr_err = checked(
+            &parse_serve(bad_rr_dir.path(), &["--peers", "127.0.0.1:19000,127.0.0.1:19001"]),
+            &bad_rr_input,
+            &bad_rr_cfg,
+        )
+        .unwrap_err();
+        assert!(rr_err.to_string().contains("MTP"), "unexpected reply_ref error: {rr_err:#}");
+    }
 }

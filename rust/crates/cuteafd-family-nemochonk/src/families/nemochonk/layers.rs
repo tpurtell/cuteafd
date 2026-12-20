@@ -397,14 +397,16 @@ pub unsafe fn project_head(
 }
 
 /// Project `input -> out_f32` (`F32 [rows, n]`) for TP2 split-output projections
-/// (`dense_ffn.w2`, `shared_experts.w2`) so rank partials reduce in FP32 with a single
-/// final BF16 narrow under both `original` (BF16) and Ask #301 `fp8-compact` (MXFP8).
+/// (`gdp.wo`, `dense_ffn.w2`, `shared_experts.w2`) so rank partials reduce in FP32 with a single
+/// final BF16 narrow (or H128/svh trellis egress) under `original` (BF16), Ask #301 `fp8-compact`
+/// (MXFP8), and compact/FITQ 2.0 dense trellis cores.
 ///
 /// # Safety
 /// All operand buffers are live on `stream`'s device and retained until stream drain.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn project_linear_f32(
     phase: &PhasePrograms<'_>,
+    weights: &RankWeights<'_>,
     ws: &Workspace<'_>,
     rows: usize,
     sm_count: usize,
@@ -465,8 +467,16 @@ pub unsafe fn project_linear_f32(
             }
             Ok(())
         }
-        LinearWeight::BlockFp8 { .. } | LinearWeight::Trellis { .. } => {
-            bail!("NemoChonk TP2 FP32 partial projection is not yet implemented for BlockFp8/Trellis core")
+        LinearWeight::Trellis { index, .. } => {
+            let trellis = phase
+                .trellis
+                .as_deref()
+                .context("Trellis K-split linear weight mounted without bound TrellisPrograms")?;
+            let w = weights.trellis_weight(index)?;
+            trellis.launch_body_core_f32(w, rows, input, out_f32, stream)
+        }
+        LinearWeight::BlockFp8 { .. } => {
+            bail!("NemoChonk TP2 FP32 partial projection is not yet implemented for BlockFp8 core")
         }
     }
 }
@@ -510,6 +520,68 @@ pub unsafe fn reduce_f32_to_bf16(
         narrow.launch(sum.ptr, out_bf16.ptr, count, stream)?;
     }
     Ok(())
+}
+
+/// Linear-aware TP2 F32 partial reduction: sums rank-0 and rank-1 F32 partials deterministically
+/// into `ws.plane("sum")`, then runs ONE H128/`svh` egress into BF16 when `linear` is
+/// `LinearWeight::Trellis` (K-split rotated partials), or a plain `f32_bf16_narrow` for BF16/MXFP8.
+///
+/// # Safety
+/// All operand buffers are live, disjoint where required, and ordered on `stream`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn reduce_f32_to_bf16_for(
+    phase: &PhasePrograms<'_>,
+    weights: &RankWeights<'_>,
+    ws: &Workspace<'_>,
+    rank: usize,
+    linear: LinearWeight,
+    local_f32: Buffer,
+    peer_f32: Buffer,
+    out_bf16: Buffer,
+    rows: usize,
+    width: usize,
+    stream: *mut c_void,
+) -> Result<()> {
+    let count = rows.checked_mul(width).context("TP2 reduction count overflow")?;
+    match linear {
+        LinearWeight::Trellis { index, .. } => {
+            let (add, _) = phase
+                .reduce
+                .as_ref()
+                .context("TP2 F32 partial reduction requires bound f32_add")?;
+            let trellis = phase
+                .trellis
+                .as_deref()
+                .context("TP2 trellis egress requires bound TrellisPrograms")?;
+            let w = weights.trellis_weight(index)?;
+            let f32_bytes = count.checked_mul(4).context("TP2 F32 partial extent overflow")?;
+            let bf16_bytes = count.checked_mul(2).context("TP2 BF16 egress extent overflow")?;
+            ensure!(
+                local_f32.bytes >= f32_bytes
+                    && peer_f32.bytes >= f32_bytes
+                    && out_bf16.bytes >= bf16_bytes,
+                "TP2 trellis F32 reduction buffer smaller than {count} elements"
+            );
+            let sum = view(ws.plane("sum")?, 0, f32_bytes)?;
+            let (rank0, rank1) = if rank == 0 {
+                (local_f32, peer_f32)
+            } else {
+                (peer_f32, local_f32)
+            };
+            // SAFETY: `local_f32`, `peer_f32`, `out_bf16`, and `sum` were bounds-checked above;
+            // `add.launch` sums rotated partials in F32, then `launch_body_egress` applies H128/svh + BF16 narrow.
+            unsafe {
+                add.launch(rank0, rank1, sum, count, stream)?;
+            }
+            trellis.launch_body_egress(w, rows, sum, out_bf16, stream)
+        }
+        _ => {
+            // SAFETY: caller upholds `reduce_f32_to_bf16` buffer/stream invariants.
+            unsafe {
+                reduce_f32_to_bf16(phase, ws, rank, local_f32, peer_f32, out_bf16, count, stream)
+            }
+        }
+    }
 }
 
 /// Broadcast `[rows, dim]` BF16 embeddings into `[rows, 3, dim]` `wide_residual` streams.
@@ -1523,6 +1595,7 @@ impl<'a> StepCtx<'_, 'a> {
             if f32_out {
                 project_linear_f32(
                     self.phase,
+                    self.weights,
                     self.ws,
                     self.rows,
                     self.sm_count,
@@ -1720,6 +1793,7 @@ impl<'a> StepCtx<'_, 'a> {
             if f32_out {
                 project_linear_f32(
                     self.phase,
+                    self.weights,
                     self.ws,
                     self.rows,
                     self.sm_count,
@@ -1864,6 +1938,7 @@ impl<'a> StepCtx<'_, 'a> {
             if f32_out {
                 project_linear_f32(
                     self.phase,
+                    self.weights,
                     self.ws,
                     self.rows,
                     self.sm_count,

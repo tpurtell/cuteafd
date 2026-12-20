@@ -77,6 +77,8 @@ pub enum LayoutError {
     ExcessOnboard { requested: usize, available: usize },
     #[error("NemoChonk checkpoint lacks ungated MXFP4 or EXL3/FITQ routed expert catalog")]
     MissingExperts,
+    #[error("NemoChonk FITQ routed experts require an even H128 Spark world; {sparks} Sparks do not divide {h128_blocks} H128 blocks evenly")]
+    UnevenFitqSparkWorld { sparks: usize, h128_blocks: usize },
 }
 
 #[derive(Clone, Copy)]
@@ -86,6 +88,9 @@ pub(super) struct Layout<'a> {
     pub routed_layers: usize,
     pub has_supported_experts: bool,
     pub replies: spark_reply::SparkReplyFormats,
+    /// When routed experts use FITQ/FITQ 2.0, the intermediate H128 block count
+    /// (`expert_hidden_dim / 128`) that `peers.len()` must divide evenly.
+    pub fitq_h128_blocks: Option<usize>,
 }
 
 pub(super) fn check(resolved: &Resolved, layout: &Layout<'_>) -> Result<(), LayoutError> {
@@ -105,6 +110,15 @@ pub(super) fn check(resolved: &Resolved, layout: &Layout<'_>) -> Result<(), Layo
     }
     if layout.peers.iter().collect::<BTreeSet<_>>().len() != layout.peers.len() {
         return Err(LayoutError::RepeatedPeer);
+    }
+    if let Some(h128_blocks) = layout.fitq_h128_blocks {
+        let sparks = layout.peers.len();
+        if sparks > 0 && (h128_blocks == 0 || h128_blocks % sparks != 0) {
+            return Err(LayoutError::UnevenFitqSparkWorld { sparks, h128_blocks });
+        }
+        if sparks > 0 && layout.replies.can_compress() {
+            return Err(LayoutError::Capability(plan::ServingRefusal::Exl3SparkReplies));
+        }
     }
     if let OnboardSetting::Layers(n) = layout.onboard {
         if n > layout.routed_layers {
@@ -279,7 +293,7 @@ fn settings(
     host_total: u64,
     rtx_expert_workspace: Option<workspace::RtxExpertWorkspace>,
     mtp_expert_workspace: Option<workspace::RtxExpertWorkspace>,
-    trellis_plan: Option<workspace::TrellisScratchBytes>,
+    trellis_plans: Option<Vec<workspace::TrellisScratchBytes>>,
     spark_exl3_workspaces: Option<Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes>>,
 ) -> recipe::Settings {
     let context = resolved.context as u64;
@@ -318,9 +332,15 @@ fn settings(
         rtx_expert_workspace,
         mtp_expert_workspace,
         fitq_prefill: resolved.fitq_prefill,
-        trellis_scratch: trellis_plan.map(|t| vec![t.body; resolved.ranks()]),
-        head_trellis_scratch: trellis_plan.map(|t| t.head),
-        mtp_trellis_scratch: trellis_plan.map(|t| t.mtp),
+        trellis_scratch: trellis_plans
+            .as_ref()
+            .map(|plans| plans.iter().map(|t| t.body).collect()),
+        head_trellis_scratch: trellis_plans
+            .as_ref()
+            .and_then(|plans| plans.iter().map(|t| t.head).max()),
+        mtp_trellis_scratch: trellis_plans
+            .as_ref()
+            .and_then(|plans| plans.iter().map(|t| t.mtp).max()),
         spark_exl3_workspaces,
     }
 }
@@ -394,8 +414,26 @@ pub(super) fn with_runtime<T>(
         prefix,
     } = request;
     let checkpoint = input.checkpoint();
-    let catalog = input.expert_catalog()?;
-    let routed_backend = if let Some(fp8) = catalog.fp8() {
+    let fitq2_catalog = checkpoint
+        .view
+        .as_ref()
+        .filter(|v| v.fitq2().is_some())
+        .map(|view| {
+            cuteafd_loader_nemochonk::families::nemochonk::fitq2::Fitq2Catalog::open(
+                cfg,
+                view,
+                resolved.ranks(),
+            )
+        })
+        .transpose()?;
+    let catalog = if fitq2_catalog.is_some() {
+        None
+    } else {
+        Some(input.expert_catalog()?)
+    };
+    let routed_backend = if let Some(fitq2) = fitq2_catalog.as_ref() {
+        fitq2.routed_backend()
+    } else if let Some(fp8) = catalog.and_then(|c| c.fp8()) {
         ensure!(
             fp8.format() == ExpertFormat::Mxfp4 && !fp8.is_gated(),
             "NemoChonk routed experts must be ungated OCP MXFP4 (found {:?}, gated={})",
@@ -403,7 +441,7 @@ pub(super) fn with_runtime<T>(
             fp8.is_gated()
         );
         RoutedBackend::Mxfp4
-    } else if let Some(exl3) = catalog.exl3() {
+    } else if let Some(exl3) = catalog.and_then(|c| c.exl3()) {
         RoutedBackend::Exl3 {
             codebook: exl3.codebook(),
             tiers: exl3.decoder_tiers().to_vec(),
@@ -411,8 +449,11 @@ pub(super) fn with_runtime<T>(
     } else {
         bail!("NemoChonk checkpoint lacks ungated MXFP4 or EXL3/FITQ routed expert catalog");
     };
-    let geom = geometry(cfg, catalog)?;
-    let mut names = programs::required_program_names(cfg, &resolved)?;
+    let geom = match catalog {
+        Some(c) => geometry(cfg, c)?,
+        None => recipe::geometry(cfg),
+    };
+    let names = programs::required_program_names(cfg, &resolved)?;
     let drafting = resolved.mtp > 0;
     let peers = args.peers.as_slice();
 
@@ -446,23 +487,54 @@ pub(super) fn with_runtime<T>(
         .iter()
         .map(|device| device.run(|| library.programs()?.with_manifest(&args.manifest)))
         .collect::<Result<_>>()?;
-    let (compact_names, trellis_plan) =
-        programs::compact_core_plan(&progs[0], cfg, checkpoint, &resolved, drafting)?;
-    names.extend(compact_names);
+    let mut rank_sets: Vec<BTreeSet<String>> = (0..ranks).map(|_| names.clone()).collect();
+    let mut trellis_plans_vec = Vec::with_capacity(ranks);
+    let mut any_trellis_plan = false;
+    for rank in 0..ranks {
+        let (compact_names, plan) = programs::compact_core_plan_for_rank(
+            &progs[rank],
+            cfg,
+            checkpoint,
+            &resolved,
+            rank,
+            drafting,
+        )?;
+        rank_sets[rank].extend(compact_names);
+        if let Some(p) = plan {
+            any_trellis_plan = true;
+            trellis_plans_vec.push(p);
+        } else {
+            trellis_plans_vec.push(workspace::TrellisScratchBytes {
+                body: 0,
+                head: 0,
+                mtp: 0,
+            });
+        }
+    }
+    let trellis_plan = any_trellis_plan.then_some(trellis_plans_vec);
     let rank_names: Vec<_> = (0..ranks)
-        .map(|rank| rank_program_names(&names, rank, peers.len(), spark_reply::requested()))
+        .map(|rank| {
+            rank_program_names(
+                &rank_sets[rank],
+                rank,
+                peers.len(),
+                spark_reply::requested(),
+            )
+        })
         .collect();
-    let missing: Vec<&str> = rank_names[0]
-        .iter()
-        .copied()
-        .filter(|name| !progs[0].contains(name))
-        .collect();
-    ensure!(
-        missing.is_empty(),
-        "installed package lacks {} NemoChonk programs: {}",
-        missing.len(),
-        missing.join(", ")
-    );
+    for rank in 0..ranks {
+        let missing: Vec<&str> = rank_names[rank]
+            .iter()
+            .copied()
+            .filter(|name| !progs[rank].contains(name))
+            .collect();
+        ensure!(
+            missing.is_empty(),
+            "installed package lacks {} NemoChonk programs on rank {rank}: {}",
+            missing.len(),
+            missing.join(", ")
+        );
+    }
 
     let host = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?;
     let spark_bytes = if peers.is_empty() {
@@ -488,10 +560,17 @@ pub(super) fn with_runtime<T>(
     let max_expert_rows = usize::try_from(resolved.prefill.unit_rows)?.max(resolved.decode_rows);
     let onboard_may_run =
         peers.is_empty() || !matches!(args.rtx_expert_layers, OnboardSetting::Layers(0));
-    // In hybrid MC `original`/`fp8-compact` views, trunk experts are EXL3/FITQ while MTP layer 0
-    // remains native ungated MXFP4; read layer `cfg.n_layers` from the selected checkpoint view.
-    let mtp_is_exl3 = catalog.exl3().is_some() && catalog.routed_experts().draft_stages > 0;
+    // In hybrid MC `original`/`fp8-compact` views (or FITQ 2.0 with MXFP4 MTP), trunk experts
+    // are EXL3/FITQ while MTP layer 0 remains native ungated MXFP4.
+    let mtp_is_exl3 = fitq2_catalog.as_ref().map_or_else(
+        || catalog.is_some_and(|c| c.exl3().is_some() && c.routed_experts().draft_stages > 0),
+        |f| f.mtp_routed_is_fitq2,
+    );
     let hybrid_mtp_fp8 = if drafting && routed_backend.is_exl3() && !mtp_is_exl3 {
+        ensure!(
+            fitq2_catalog.is_none(),
+            "NemoChonk native FITQ 2.0 hybrid MXFP4 MTP expert loading requires FITQ 2.0 routed loader support (#993)"
+        );
         let first_sub = trunk_sublayers
             .first()
             .copied()
@@ -535,7 +614,7 @@ pub(super) fn with_runtime<T>(
     let rtx_expert_ws = if onboard_may_run {
         Some(match &routed_backend {
             RoutedBackend::Mxfp4 => {
-                let fp8_tensors = catalog.fp8().expect("checked mxfp4");
+                let fp8_tensors = catalog.and_then(|c| c.fp8()).expect("checked mxfp4");
                 RoutedExperts::plan_trunk_workspace(
                     &physical,
                     fp8_tensors,
@@ -578,7 +657,7 @@ pub(super) fn with_runtime<T>(
         } else {
             let mtp_fp8 = hybrid_mtp_fp8
                 .as_ref()
-                .or_else(|| catalog.fp8())
+                .or_else(|| catalog.and_then(|c| c.fp8()))
                 .context("NemoChonk MTP MXFP4 expert catalog missing")?;
             MtpExperts::plan_workspace(
                 mtp_fp8,
@@ -598,25 +677,47 @@ pub(super) fn with_runtime<T>(
             resolved.prefill.unit_rows,
             resolved.prefill.waves,
         )?;
-        let mut per_rank = Vec::with_capacity(peers.len());
-        for rank in 0..peers.len() {
-            let (ws, policy) = workspace::spark_exl3_workspace_from_catalog(
-                catalog,
+        if let Some(fitq2) = fitq2_catalog.as_ref() {
+            let RoutedBackend::Exl3 { codebook, tiers } = &routed_backend else {
+                unreachable!("checked is_exl3")
+            };
+            let per_rank = workspace::spark_exl3_workspaces_from_fitq2_if_installed(
                 cfg,
+                *codebook,
+                tiers,
                 peers.len(),
-                rank,
                 &executions,
                 resolved.fitq_prefill,
+                Some(fitq2.a8_block),
                 Some(args.manifest.as_path()),
+            )?
+            .context(
+                "NemoChonk native FITQ 2.0 SM121 Spark routed-expert package is not installed \
+                 (refusing fallback; export and install the ungated clamped_relu2 FITQ 2.0 package)",
             )?;
-            ensure!(
-                policy == resolved.routed_prefill,
-                "NemoChonk Spark EXL3 rank {rank} priced routed prefill {policy} differs from admitted {}",
-                resolved.routed_prefill
-            );
-            per_rank.push(ws);
+            Some(per_rank)
+        } else {
+            let catalog = catalog.expect("checked non-fitq2 catalog");
+            let mut per_rank = Vec::with_capacity(peers.len());
+            for rank in 0..peers.len() {
+                let (ws, policy) = workspace::spark_exl3_workspace_from_catalog(
+                    catalog,
+                    cfg,
+                    peers.len(),
+                    rank,
+                    &executions,
+                    resolved.fitq_prefill,
+                    Some(args.manifest.as_path()),
+                )?;
+                ensure!(
+                    policy == resolved.routed_prefill,
+                    "NemoChonk Spark EXL3 rank {rank} priced routed prefill {policy} differs from admitted {}",
+                    resolved.routed_prefill
+                );
+                per_rank.push(ws);
+            }
+            Some(per_rank)
         }
-        Some(per_rank)
     } else {
         None
     };
@@ -669,7 +770,7 @@ pub(super) fn with_runtime<T>(
                     .require_plane_reduction(u32::try_from(peers.len())?)?;
             }
             if preload_plan.trunk_fp8 {
-                let fp8_tensors = catalog.fp8().expect("checked mxfp4");
+                let fp8_tensors = catalog.and_then(|c| c.fp8()).expect("checked mxfp4");
                 preloaded_trunk_fp8[rank] = Some(experts::preload_modules(
                     &args.native_lib,
                     fp8_tensors,
@@ -693,7 +794,7 @@ pub(super) fn with_runtime<T>(
             if rank == head && preload_plan.mtp_fp8 {
                 let mtp_fp8 = hybrid_mtp_fp8
                     .as_ref()
-                    .or_else(|| catalog.fp8())
+                    .or_else(|| catalog.and_then(|c| c.fp8()))
                     .context("NemoChonk MTP MXFP4 expert catalog missing")?;
                 preloaded_mtp_fp8 = Some(experts::preload_modules(
                     &args.native_lib,
@@ -836,6 +937,9 @@ pub(super) fn with_runtime<T>(
             1,
             executions,
         )?;
+        let catalog = catalog.context(
+            "NemoChonk native FITQ 2.0 Spark admission requires shared FITQ 2.0 routed transport loader (#993 / #1030)",
+        )?;
         let admission = SparkAdmission::plan_view(
             view,
             geom,
@@ -924,7 +1028,7 @@ pub(super) fn with_runtime<T>(
             .collect::<Result<_>>()?;
         let loaded = match &routed_backend {
             RoutedBackend::Mxfp4 => {
-                let fp8_tensors = catalog.fp8().expect("checked mxfp4");
+                let fp8_tensors = catalog.and_then(|c| c.fp8()).expect("checked mxfp4");
                 RoutedExperts::load_trunk(
                     &devices,
                     fp8_tensors,
@@ -940,6 +1044,9 @@ pub(super) fn with_runtime<T>(
                     ranks == 1,
                     "NemoChonk EXL3/FITQ RTX onboarding currently supports 1 GPU (got {ranks})"
                 );
+                let catalog = catalog.context(
+                    "NemoChonk native FITQ 2.0 RTX routed-expert loading requires shared FITQ 2.0 routed loader (#993 / #1030)",
+                )?;
                 let pkg = exl3_pkg.as_deref().expect("resolved exl3 package");
                 RoutedExperts::load_trunk_exl3(
                     devices[0],
@@ -972,6 +1079,9 @@ pub(super) fn with_runtime<T>(
         let mtp_w = RankWeights::load_mtp(head_device, checkpoint, cfg, resolved.core_mode, ranks)?;
         let mtp_budget = head_device.run(|| library.cuda_allocatable_memory_info())?.0;
         let mtp_exp = if mtp_is_exl3 {
+            let catalog = catalog.context(
+                "NemoChonk native FITQ 2.0 MTP routed-expert loading requires shared FITQ 2.0 routed loader (#993 / #1030)",
+            )?;
             let pkg = exl3_pkg.as_deref().expect("resolved exl3 package");
             MtpExpertsBackend::load_exl3(
                 head_device,
@@ -986,7 +1096,7 @@ pub(super) fn with_runtime<T>(
         } else {
             let mtp_fp8 = hybrid_mtp_fp8
                 .as_ref()
-                .or_else(|| catalog.fp8())
+                .or_else(|| catalog.and_then(|c| c.fp8()))
                 .context("NemoChonk MTP MXFP4 expert catalog missing")?;
             let dir = experts::package_directory(&args.native_lib, 1);
             MtpExpertsBackend::Mxfp4(MtpExperts::load(
@@ -1372,6 +1482,7 @@ mod tests {
             routed_layers: routed,
             has_supported_experts: true,
             replies: Default::default(),
+            fitq_h128_blocks: None,
         };
         assert_eq!(check(&resolved, &base), Ok(()));
         assert_eq!(
@@ -1425,6 +1536,7 @@ mod tests {
             routed_layers: routed,
             has_supported_experts: true,
             replies: Default::default(),
+            fitq_h128_blocks: None,
         };
         assert_eq!(check(&resolved, &base), Ok(()));
         assert_eq!(
@@ -1535,6 +1647,7 @@ mod tests {
                     routed_layers: nano_config().moe_blocks().len(),
                     has_supported_experts: true,
                     replies: Default::default(),
+                    fitq_h128_blocks: None,
                 }
             ),
             Ok(())
@@ -2082,5 +2195,129 @@ mod tests {
                 && !load_exl3_body.contains("weights.execution()?"),
             "MtpExpertsBackend::load_exl3 must bind preloaded modules, never load late"
         );
+    }
+
+    #[test]
+    fn fitq2_native_startup_check_admits_even_spark_worlds_and_refuses_uneven_or_bad_replies() {
+        use cuteafd_core::spark_reply::{SparkReplyFormat, SparkReplyFormats};
+        use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_Q2K3P5, FITQ_Q3K2P5};
+        use cuteafd_loader_nemochonk::{
+            families::nemochonk::{config::CoreNumericsMode, weights::RoutedBackend},
+            plan::families::nemochonk::tests::{
+                flash_params_json, nano_params_json, write_fitq2_nemochonk_snapshot_with_sha,
+                Fitq2FixtureOpts,
+            },
+        };
+        use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+        use sha2::{Digest, Sha256};
+
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let backend = RoutedBackend::Exl3 {
+            codebook: Exl3Codebook::FitqF32,
+            tiers: vec![FITQ_Q3K2P5, FITQ_Q2K3P5],
+        };
+
+        for (label, params, even_worlds, uneven_worlds) in [
+            ("Nano", nano_params_json(), &[0usize, 1, 2, 4, 8][..], &[3usize, 5, 6, 7][..]),
+            ("Flash", flash_params_json(), &[0usize, 1, 2, 4, 7, 8][..], &[3usize, 5, 6][..]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = write_fitq2_nemochonk_snapshot_with_sha(
+                dir.path(),
+                &params,
+                &Fitq2FixtureOpts::default(),
+                &sha,
+            );
+            let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+            let h128 = cfg.moe.expert_hidden_dim / 128;
+
+            for &sparks in even_worlds {
+                let peers: Vec<std::net::SocketAddr> = (0..sparks)
+                    .map(|i| format!("127.0.0.1:{}", 19000 + i).parse().unwrap())
+                    .collect();
+                let args = Cli::try_parse_from(["nemochonk", "--host-cache-bytes", "0"])
+                    .unwrap()
+                    .args;
+                let resolved = options::resolve_for_checkpoint_view(
+                    &args, &cfg, &view, true, sparks, &backend,
+                )
+                .unwrap();
+                assert_eq!(resolved.core_mode, CoreNumericsMode::Fitq2Native { bits: 6 });
+                check(
+                    &resolved,
+                    &Layout {
+                        peers: &peers,
+                        onboard: OnboardSetting::Auto,
+                        routed_layers: cfg.moe_blocks().len(),
+                        has_supported_experts: true,
+                        replies: SparkReplyFormats::default(),
+                        fitq_h128_blocks: Some(h128),
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label} {sparks} Sparks should pass startup::check: {e}"));
+            }
+
+            for &bad_sparks in uneven_worlds {
+                let peers: Vec<std::net::SocketAddr> = (0..bad_sparks)
+                    .map(|i| format!("127.0.0.1:{}", 19100 + i).parse().unwrap())
+                    .collect();
+                let args = Cli::try_parse_from(["nemochonk", "--host-cache-bytes", "0"])
+                    .unwrap()
+                    .args;
+                let resolved = options::resolve_for_checkpoint_view(
+                    &args, &cfg, &view, true, bad_sparks, &backend,
+                )
+                .unwrap();
+                let err = check(
+                    &resolved,
+                    &Layout {
+                        peers: &peers,
+                        onboard: OnboardSetting::Auto,
+                        routed_layers: cfg.moe_blocks().len(),
+                        has_supported_experts: true,
+                        replies: SparkReplyFormats::default(),
+                        fitq_h128_blocks: Some(h128),
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(
+                    err,
+                    LayoutError::UnevenFitqSparkWorld {
+                        h128_blocks: h128,
+                        sparks: bad_sparks,
+                    },
+                    "{label} {bad_sparks} Sparks must return UnevenFitqSparkWorld"
+                );
+            }
+
+            // Compressed Spark replies fail closed on FITQ 2.0 (`Exl3SparkReplies`).
+            let two_peers: Vec<std::net::SocketAddr> = (0..2)
+                .map(|i| format!("127.0.0.1:{}", 19200 + i).parse().unwrap())
+                .collect();
+            let args = Cli::try_parse_from(["nemochonk", "--host-cache-bytes", "0"])
+                .unwrap()
+                .args;
+            let resolved =
+                options::resolve_for_checkpoint_view(&args, &cfg, &view, true, 2, &backend).unwrap();
+            let reply_err = check(
+                &resolved,
+                &Layout {
+                    peers: &two_peers,
+                    onboard: OnboardSetting::Auto,
+                    routed_layers: cfg.moe_blocks().len(),
+                    has_supported_experts: true,
+                    replies: SparkReplyFormats {
+                        prefill: Some(SparkReplyFormat::Fp8),
+                        decode: None,
+                    },
+                    fitq_h128_blocks: Some(h128),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                reply_err,
+                LayoutError::Capability(plan::ServingRefusal::Exl3SparkReplies)
+            );
+        }
     }
 }

@@ -70,7 +70,9 @@ pub enum LocalOp {
         has_indexer: bool,
         indexer_source: usize,
     },
-    ReduceAttnToDelta,
+    ReduceAttnToDelta {
+        sublayer: usize,
+    },
     WideWriteMixer {
         block: usize,
         from_peer: bool,
@@ -79,7 +81,9 @@ pub enum LocalOp {
         block: usize,
         f32_out: bool,
     },
-    ReduceFfnToDelta,
+    ReduceFfnToDelta {
+        sublayer: usize,
+    },
     WideWriteDense {
         block: usize,
     },
@@ -97,7 +101,9 @@ pub enum LocalOp {
         sublayer: usize,
         f32_out: bool,
     },
-    ReduceSharedFfn,
+    ReduceSharedFfn {
+        sublayer: usize,
+    },
     MoeTp2Routed {
         sublayer: usize,
     },
@@ -118,9 +124,9 @@ impl LocalOp {
             | Self::WideWriteMixer { .. }
             | Self::WideWriteDense { .. }
             | Self::MoeWideRead { .. } => 1,
-            Self::ReduceAttnToDelta
-            | Self::ReduceFfnToDelta
-            | Self::ReduceSharedFfn
+            Self::ReduceAttnToDelta { .. }
+            | Self::ReduceFfnToDelta { .. }
+            | Self::ReduceSharedFfn { .. }
             | Self::ReduceLatentAttn
             | Self::ReadoutAndHead => 2,
             Self::MoeRouteAndDown { .. } | Self::MoeSharedBody { .. } => 3,
@@ -135,11 +141,11 @@ impl LocalOp {
     /// Which peer receive slot (if any) this local op reads on its executing rank.
     pub fn reads_peer_slot(self) -> Option<PeerSlot> {
         match self {
-            Self::ReduceAttnToDelta
+            Self::ReduceAttnToDelta { .. }
             | Self::WideWriteMixer { from_peer: true, .. }
             | Self::ReduceLatentAttn
             | Self::MoePostLatent { from_peer_attn: true, .. } => Some(PeerSlot::Attn),
-            Self::ReduceFfnToDelta | Self::ReduceSharedFfn => Some(PeerSlot::Ffn),
+            Self::ReduceFfnToDelta { .. } | Self::ReduceSharedFfn { .. } => Some(PeerSlot::Ffn),
             _ => None,
         }
     }
@@ -393,7 +399,9 @@ impl StepPlan {
                             }));
                             post_mixer[r].push(RawItem::Local {
                                 rank: r,
-                                op: LocalOp::ReduceAttnToDelta,
+                                op: LocalOp::ReduceAttnToDelta {
+                                    sublayer: block.mixer_sublayer,
+                                },
                             });
                             post_mixer[r].push(RawItem::Local {
                                 rank: r,
@@ -500,7 +508,7 @@ impl StepPlan {
                         post_ffn[1].extend(post_mixer[1].drain(..));
                         attn_fence = [true, true];
                     }
-                    BlockFfn::Dense { .. } => {
+                    BlockFfn::Dense { sublayer } => {
                         for r in 0..2 {
                             raw.extend(post_mixer[r].drain(..));
                             raw.push(RawItem::Local {
@@ -523,7 +531,7 @@ impl StepPlan {
                             }));
                             post_ffn[r].push(RawItem::Local {
                                 rank: r,
-                                op: LocalOp::ReduceFfnToDelta,
+                                op: LocalOp::ReduceFfnToDelta { sublayer },
                             });
                             post_ffn[r].push(RawItem::Local {
                                 rank: r,
@@ -559,7 +567,7 @@ impl StepPlan {
                             }));
                             raw.push(RawItem::Local {
                                 rank: r,
-                                op: LocalOp::ReduceSharedFfn,
+                                op: LocalOp::ReduceSharedFfn { sublayer },
                             });
                             raw.push(RawItem::Local {
                                 rank: r,
@@ -682,7 +690,7 @@ impl StepPlan {
                         }));
                         post_ffn[1].push(RawItem::Local {
                             rank: 1,
-                            op: LocalOp::ReduceSharedFfn,
+                            op: LocalOp::ReduceSharedFfn { sublayer },
                         });
                         post_ffn[1].push(RawItem::Local {
                             rank: 1,
@@ -695,7 +703,7 @@ impl StepPlan {
 
                         post_ffn[0].push(RawItem::Local {
                             rank: 0,
-                            op: LocalOp::ReduceSharedFfn,
+                            op: LocalOp::ReduceSharedFfn { sublayer },
                         });
                         post_ffn[0].push(RawItem::Local {
                             rank: 0,

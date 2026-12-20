@@ -171,7 +171,8 @@ pub fn expected(cfg: &NemoChonkConfig, mtp: bool) -> BTreeMap<String, Vec<usize>
         .collect()
 }
 
-/// Read and validate the trellis core of a compact NemoChonk MC view (`k8-compact`, `k6-compact`).
+/// Read and validate the trellis core of a compact NemoChonk MC view (`k8-compact`, `k6-compact`)
+/// or a native FITQ 2.0 NemoChonk checkpoint (single `fq6` or `plain8` core, `rot_in=rot_out=128`).
 pub fn compact_projections(
     cfg: &NemoChonkConfig,
     checkpoint: &Checkpoint,
@@ -179,6 +180,14 @@ pub fn compact_projections(
     codebook: Exl3Codebook,
     ranks: usize,
 ) -> Result<BTreeMap<String, CoreProjection>> {
+    if let Some(view) = checkpoint.view.as_ref().filter(|v| v.fitq2().is_some()) {
+        ensure!(
+            codebook.is_fitq(),
+            "NemoChonk native FITQ 2.0 core requires FITQ codebook, got {}",
+            codebook.marker()
+        );
+        return super::fitq2::core_projections(cfg, view, mtp, ranks);
+    }
     let view = checkpoint.core_view();
     ensure!(
         matches!(view, CoreView::K8Compact | CoreView::K6Compact),

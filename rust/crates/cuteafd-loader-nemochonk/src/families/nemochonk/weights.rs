@@ -418,16 +418,16 @@ pub fn share(cfg: &NemoChonkConfig, p: Part, ranks: usize) -> Option<Share> {
 }
 
 /// Mode-aware TP1/TP2 coordinator weight distribution:
-/// matches [`share`] everywhere except Nano TP2 `SharedExpert` under H128-aligned
-/// `Exl3Compact` / `Fp8Block128` cores (`2688 / 2 = 1344`, not divisible by 128),
-/// which alternates whole blocks across ranks (`block % ranks`) for exact 50/50 balance.
+/// matches [`share`] everywhere except TP2 `SharedExpert` under H128-aligned
+/// `Exl3Compact` / `Fitq2Native` / `Fp8Block128` cores when `shared_w / ranks`
+/// is not divisible by 128, alternating whole blocks across ranks (`block % ranks`).
 pub fn share_for_mode(
     cfg: &NemoChonkConfig,
     p: Part,
     ranks: usize,
     mode: CoreNumericsMode,
 ) -> Option<Share> {
-    if ranks > 1 && matches!(mode, CoreNumericsMode::Exl3Compact { .. } | CoreNumericsMode::Fp8Block128) {
+    if ranks > 1 && (mode.is_trellis() || mode.is_block_fp8()) {
         if let Part::SharedExpert { block } = p {
             if !core::shared_expert_splits_h128(cfg, ranks) {
                 return Some(Share::Whole(block % ranks));
@@ -451,7 +451,8 @@ pub fn core_resident_bytes(
         return Ok(match mode {
             CoreNumericsMode::Bf16
             | CoreNumericsMode::Fp8Block128
-            | CoreNumericsMode::Exl3Compact { .. } => 0,
+            | CoreNumericsMode::Exl3Compact { .. }
+            | CoreNumericsMode::Fitq2Native { .. } => 0,
             CoreNumericsMode::Mxfp8W8A8 => {
                 ensure!(bytes % 4 == 0, "{name}: F32 qscale_weight {bytes} bytes not divisible by 4");
                 bytes / 4

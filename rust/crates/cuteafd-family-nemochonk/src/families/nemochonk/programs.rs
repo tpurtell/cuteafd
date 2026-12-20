@@ -92,7 +92,8 @@ pub fn ffi_core_view(mode: CoreNumericsMode) -> NemoChonkCoreView {
     match mode {
         CoreNumericsMode::Bf16
         | CoreNumericsMode::Fp8Block128
-        | CoreNumericsMode::Exl3Compact { .. } => NemoChonkCoreView::Original,
+        | CoreNumericsMode::Exl3Compact { .. }
+        | CoreNumericsMode::Fitq2Native { .. } => NemoChonkCoreView::Original,
         CoreNumericsMode::Mxfp8W8A8 => NemoChonkCoreView::Fp8Compact,
     }
 }
@@ -255,9 +256,10 @@ pub(crate) fn fp8_phase_capacity(mode: NemoChonkMqaMode, resolved: &Resolved) ->
 }
 
 /// Pre-weight manifest inspection for compact MC core modes (`k8-compact`, `k6-compact`,
-/// `fp8-compact`): returns the exact additional program names to preload into `PreWeight`
-/// AND, for trellis cores, the exact packed scratch sizes (`body`, `head`, `mtp`) matching
-/// the installed `PROGRAMS.json` policies byte-for-byte.
+/// `fp8-compact`) and native FITQ 2.0 single quantized cores (`fq6`, `plain8`): returns the
+/// exact additional program names to preload into `PreWeight` AND, for trellis cores, the
+/// exact packed scratch sizes (`body`, `head`, `mtp`) matching the installed `PROGRAMS.json`
+/// policies byte-for-byte.
 pub fn compact_core_plan(
     programs: &Programs<'_>,
     cfg: &NemoChonkConfig,
@@ -265,10 +267,48 @@ pub fn compact_core_plan(
     resolved: &Resolved,
     drafting: bool,
 ) -> Result<(BTreeSet<String>, Option<workspace::TrellisScratchBytes>)> {
+    let mut all_names = BTreeSet::new();
+    let mut merged: Option<workspace::TrellisScratchBytes> = None;
+    for rank in 0..resolved.ranks() {
+        let (rank_names, rank_scratch) =
+            compact_core_plan_for_rank(programs, cfg, checkpoint, resolved, rank, drafting)?;
+        all_names.extend(rank_names);
+        if let Some(sc) = rank_scratch {
+            merged = Some(match merged {
+                Some(prev) => workspace::TrellisScratchBytes {
+                    body: prev.body.max(sc.body),
+                    head: prev.head.max(sc.head),
+                    mtp: prev.mtp.max(sc.mtp),
+                },
+                None => sc,
+            });
+        }
+    }
+    Ok((all_names, merged))
+}
+
+/// Rank-specific pre-weight manifest inspection for compact MC and native FITQ 2.0 cores,
+/// resolving rank-local `(k, n, side)` shapes (`side = 1` whole/output, `side = 2` TP2 input
+/// split) and failing closed on any missing program key in `PROGRAMS.json`.
+pub fn compact_core_plan_for_rank(
+    programs: &Programs<'_>,
+    cfg: &NemoChonkConfig,
+    checkpoint: &Checkpoint,
+    resolved: &Resolved,
+    rank: usize,
+    drafting: bool,
+) -> Result<(BTreeSet<String>, Option<workspace::TrellisScratchBytes>)> {
     let mut names = BTreeSet::new();
     let body_rows = usize::try_from(resolved.prefill.unit_rows)?.max(resolved.decode_rows);
     let decode_rows = resolved.decode_rows;
-    let checkpoint_has_mtp = cfg.mtp.is_some() && checkpoint.contains_tensor("mtp_linear.weight");
+    let ranks = resolved.ranks();
+    let head_gpu = weights::head_rank(ranks);
+    let checkpoint_has_mtp = cfg.mtp.is_some()
+        && if let Some(fitq2) = checkpoint.view.as_ref().and_then(|v| v.fitq2()) {
+            fitq2.records.contains_key("mtp_linear.weight")
+        } else {
+            checkpoint.contains_tensor("mtp_linear.weight")
+        };
     match resolved.core_mode {
         CoreNumericsMode::Bf16 | CoreNumericsMode::Mxfp8W8A8 => Ok((names, None)),
         CoreNumericsMode::Fp8Block128 => {
@@ -280,6 +320,9 @@ pub fn compact_core_plan(
                     continue;
                 }
                 if stem == "output" {
+                    if rank != head_gpu {
+                        continue;
+                    }
                     names.insert(native_attention::name_scheduled(
                         k,
                         n,
@@ -288,6 +331,9 @@ pub fn compact_core_plan(
                         ProjectionSchedule::RowTiled,
                     ));
                 } else {
+                    if stem.starts_with("mtp_layers.") && rank != head_gpu {
+                        continue;
+                    }
                     names.insert(native_attention::name_scheduled(
                         k,
                         n,
@@ -308,11 +354,16 @@ pub fn compact_core_plan(
             }
             Ok((names, None))
         }
-        CoreNumericsMode::Exl3Compact { .. } => {
-            let codebook =
-                fitq_prefill::declared_codebook(&checkpoint.config).unwrap_or(Exl3Codebook::Mcg);
+        CoreNumericsMode::Exl3Compact { .. } | CoreNumericsMode::Fitq2Native { .. } => {
+            let codebook = fitq_prefill::declared_codebook(&checkpoint.config).unwrap_or(
+                if resolved.core_mode.is_fitq2_native() {
+                    Exl3Codebook::FitqF32
+                } else {
+                    Exl3Codebook::Mcg
+                },
+            );
             let compact =
-                core::compact_projections(cfg, checkpoint, checkpoint_has_mtp, codebook, 1)?;
+                core::compact_projections(cfg, checkpoint, checkpoint_has_mtp, codebook, ranks)?;
             let mut body: Option<ProjectionScratchLayout> = None;
             let mut head: Option<ProjectionScratchLayout> = None;
             let mut mtp: Option<ProjectionScratchLayout> = None;
@@ -328,22 +379,67 @@ pub fn compact_core_plan(
                 if !is_mtp && !weights::is_trunk_core(p) {
                     continue;
                 }
-                let (k, n, side) = (proj.shape[1], proj.stored_outputs, 1usize);
+                if (is_mtp || is_head) && rank != head_gpu {
+                    continue;
+                }
+                let (k, n, side) = if is_mtp || is_head {
+                    (proj.shape[1], proj.stored_outputs, 1usize)
+                } else {
+                    let Some(sh) = weights::share_for_mode(cfg, p, ranks, resolved.core_mode)
+                    else {
+                        continue;
+                    };
+                    match sh {
+                        weights::Share::Whole(owner) if owner != rank => continue,
+                        weights::Share::Whole(_) | weights::Share::Replicated => {
+                            (proj.shape[1], proj.stored_outputs, 1usize)
+                        }
+                        weights::Share::Split => {
+                            let wl = core::weight_layout(proj, rank, ranks)?;
+                            let side = if wl.side == TrellisSide::Input { 2 } else { 1 };
+                            (wl.shape[1], wl.shape[0], side)
+                        }
+                    }
+                };
                 let width = proj.width();
                 let book = proj.codebook.native_name(proj.bits);
-                let dtype = if is_head { TrellisDType::F32 } else { TrellisDType::Bf16 };
-                let policy = DenseTrellisPolicy::from_package_geometry_bits(programs, k, n, side, width, book)
-                    .with_context(|| {
-                        format!("missing NemoChonk dense trellis policy for {stem} (K={k}, N={n}, K{width}, {book})")
-                    })?;
-                names.insert(policy.native_input.clone());
-                names.insert(policy.native.clone());
-                names.insert(policy.output_program.clone());
+                let dtype = if is_head {
+                    TrellisDType::F32
+                } else {
+                    TrellisDType::Bf16
+                };
+                let policy = DenseTrellisPolicy::from_package_geometry_bits(
+                    programs, k, n, side, width, book,
+                )
+                .with_context(|| {
+                    format!(
+                        "missing NemoChonk dense trellis policy for {stem} (K={k}, N={n}, side={side}, K{width}, {book})"
+                    )
+                })?;
+                for req in [
+                    policy.native_input.as_str(),
+                    policy.native.as_str(),
+                    policy.output_program.as_str(),
+                ] {
+                    ensure!(
+                        programs.contains(req),
+                        "PROGRAMS.json lacks NemoChonk dense trellis program {req} for {stem} (K={k}, N={n}, side={side}, K{width}, {book})"
+                    );
+                    names.insert(req.to_owned());
+                }
                 let fused = policy.fused_program_for(dtype);
                 if let Some(f) = fused {
+                    ensure!(
+                        programs.contains(f),
+                        "PROGRAMS.json lacks NemoChonk fused dense trellis program {f} for {stem}"
+                    );
                     names.insert(f.to_owned());
                 }
-                let rows = if is_mtp || is_head { decode_rows } else { body_rows };
+                let rows = if is_mtp || is_head {
+                    decode_rows
+                } else {
+                    body_rows
+                };
                 let layout = ProjectionScratchLayout::for_exact_core(
                     k,
                     n,
@@ -401,6 +497,7 @@ pub struct TrellisPrograms<'a> {
 
 impl<'a> TrellisPrograms<'a> {
     pub fn bind_trunk(
+        rank: usize,
         device: Device<'a>,
         programs: &'a Programs<'a>,
         weights: &RankWeights<'a>,
@@ -428,29 +525,32 @@ impl<'a> TrellisPrograms<'a> {
                 let scratch =
                     layout.allocate_packed(device, Tag::workspace("nemochonk.head.trellis.scratch"))?;
                 head = Some((proj, scratch));
-            } else {
-                if !body.contains_key(&k) {
-                    let proj = Projection::load_geometry_bits(
-                        programs,
-                        k.0,
-                        k.1,
-                        k.2,
-                        k.4,
-                        k.3,
-                        body_rows,
-                        TrellisDType::Bf16,
-                    )?;
-                    let next = ProjectionLayout::new(&proj.program, body_rows)?;
-                    match &mut body_layout {
-                        Some(acc) => acc.merge(&next)?,
-                        None => body_layout = Some(next),
-                    }
-                    body.insert(k, proj);
+            } else if !body.contains_key(&k) {
+                let proj = Projection::load_geometry_bits(
+                    programs,
+                    k.0,
+                    k.1,
+                    k.2,
+                    k.4,
+                    k.3,
+                    body_rows,
+                    TrellisDType::Bf16,
+                )?;
+                let next = ProjectionLayout::new(&proj.program, body_rows)?;
+                match &mut body_layout {
+                    Some(acc) => acc.merge(&next)?,
+                    None => body_layout = Some(next),
                 }
+                body.insert(k, proj);
             }
         }
+        let tag = match rank {
+            0 => "nemochonk.r0.trellis.scratch",
+            1 => "nemochonk.r1.trellis.scratch",
+            _ => "nemochonk.trellis.scratch",
+        };
         let body_scratch = body_layout
-            .map(|l| l.allocate_packed(device, Tag::workspace("nemochonk.r0.trellis.scratch")))
+            .map(|l| l.allocate_packed(device, Tag::workspace(tag)))
             .transpose()?;
         Ok(Self {
             body,
@@ -522,6 +622,44 @@ impl<'a> TrellisPrograms<'a> {
             DispatchStep::Prefill
         };
         proj.local_from(rows, input, w, scratch, InputStep::Rotate, step, out, None, stream)
+    }
+
+    pub fn launch_body_core_f32(
+        &self,
+        w: &CoreWeights<'_>,
+        rows: usize,
+        input: Buffer,
+        out_f32: Buffer,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let k = trellis_key(w);
+        let proj = self
+            .body
+            .get(&k)
+            .with_context(|| format!("missing bound dense trellis projection {k:?}"))?;
+        let scratch = self
+            .body_scratch
+            .as_ref()
+            .context("dense trellis body scratch not allocated")?;
+        proj.core_into(rows, input, w, scratch, out_f32, stream)
+    }
+
+    pub fn launch_body_egress(
+        &self,
+        w: &CoreWeights<'_>,
+        rows: usize,
+        sum_f32: Buffer,
+        out_bf16: Buffer,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let k = trellis_key(w);
+        let proj = self
+            .body
+            .get(&k)
+            .with_context(|| format!("missing bound dense trellis projection {k:?}"))?;
+        proj.program
+            .output(rows, sum_f32, w.svh.buffer, out_bf16, stream)?;
+        Ok(())
     }
 
     pub fn launch_head(
@@ -1259,6 +1397,192 @@ mod tests {
                 let has_m4096 = bound.iter().any(|n| n.ends_with("_m4096"));
                 assert_eq!(has_m4096, expected_prefill_cap == 4096);
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fitq2_native_compact_core_plan_tp1_tp2_fq6_plain8_and_missing_program_refusal() -> Result<()> {
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_Q2K3P5, FITQ_Q3K2P5};
+        use cuteafd_loader_nemochonk::{
+            families::nemochonk::{fitq2, weights::RoutedBackend},
+            plan::families::nemochonk::tests::{
+                flash_params_json, nano_params_json, write_fitq2_nemochonk_snapshot_with_sha,
+                Fitq2FixtureOpts,
+            },
+        };
+        use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let fitq2_backend = RoutedBackend::Exl3 {
+            codebook: Exl3Codebook::FitqF32,
+            tiers: vec![FITQ_Q3K2P5, FITQ_Q2K3P5],
+        };
+
+        for (label, params, core_code, want_bits, ranks) in [
+            ("Nano fq6 TP1", nano_params_json(), "fq6", 6usize, 1usize),
+            ("Nano fq6 TP2", nano_params_json(), "fq6", 6usize, 2usize),
+            ("Flash fq6 TP1", flash_params_json(), "fq6", 6usize, 1usize),
+            ("Flash fq6 TP2", flash_params_json(), "fq6", 6usize, 2usize),
+            ("Nano plain8 TP2", nano_params_json(), "plain8", 8usize, 2usize),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let opts = Fitq2FixtureOpts {
+                core_code,
+                include_mtp: true,
+                ..Default::default()
+            };
+            let cfg = write_fitq2_nemochonk_snapshot_with_sha(dir.path(), &params, &opts, &sha);
+            let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+            let checkpoint = Checkpoint::open_view(&view)?;
+
+            // Collect every rank-local (k, n, side, is_head) shape for this checkpoint and TP width.
+            let projs = fitq2::core_projections(&cfg, &view, true, ranks)?;
+            let mut shapes: BTreeSet<(usize, usize, usize, bool)> = BTreeSet::new();
+            for (stem, proj) in &projs {
+                let p = weights::part(&cfg, &format!("{stem}.weight")).unwrap();
+                let is_mtp = p == weights::Part::MtpCore;
+                let is_head = stem == "output";
+                let (k, n, side) = if is_mtp || is_head {
+                    (proj.shape[1], proj.stored_outputs, 1usize)
+                } else {
+                    match weights::share_for_mode(
+                        &cfg,
+                        p,
+                        ranks,
+                        CoreNumericsMode::Fitq2Native { bits: want_bits as u8 },
+                    )
+                    .unwrap()
+                    {
+                        weights::Share::Split => {
+                            let wl = core::weight_layout(proj, 0, ranks)?;
+                            let side = if wl.side == TrellisSide::Input { 2 } else { 1 };
+                            (wl.shape[1], wl.shape[0], side)
+                        }
+                        weights::Share::Whole(_) | weights::Share::Replicated => {
+                            (proj.shape[1], proj.stored_outputs, 1usize)
+                        }
+                    }
+                };
+                shapes.insert((k, n, side, is_head));
+            }
+
+            let book = if want_bits == 8 { "fitq_plain8" } else { "fitq_q4k6" };
+            let mut row_policies = Vec::new();
+            let mut entries = Vec::new();
+            let mut seen_entries = BTreeSet::new();
+            let mut push_prog = |name: String, cap: usize| {
+                if seen_entries.insert(name.clone()) {
+                    entries.push(json!({
+                        "name": name,
+                        "capacity_rows": cap,
+                        "pointers": [{"name": "a"}],
+                        "scalars": [{"type": "int32"}],
+                        "scratch_bytes_at_capacity": {},
+                        "geometry": { "fitq_srow_bytes": 4 },
+                    }));
+                }
+            };
+            for &(k, n, side, is_head) in &shapes {
+                let out_dt = if is_head { "f32" } else { "bf16" };
+                let native = format!("trellis_nemochonk_k{k}_n{n}_s{side}_{book}");
+                let native_input = format!("trellis_input_k{k}_bf16");
+                let output_program = format!("trellis_output_n{n}_{out_dt}");
+                row_policies.push(json!({
+                    "shape": format!("nemochonk_k{k}_n{n}_s{side}"),
+                    "input_features": k,
+                    "output_features": n,
+                    "sharded_side": side,
+                    "bits": want_bits,
+                    "codebook": book,
+                    "native_program": native,
+                    "native_input": native_input,
+                    "output_program": output_program,
+                }));
+                push_prog(format!("dense_trellis_k6_{native}"), 4096);
+                push_prog(format!("dense_trellis_k6_{native_input}"), 4096);
+                push_prog(format!("dense_trellis_k6_{output_program}"), 4096);
+            }
+            let manifest = json!({
+                "families": {
+                    "dense_trellis_k6": {
+                        "abi_version": 1,
+                        "fitq_srow_bytes": 4,
+                        "row_policies": row_policies,
+                    }
+                },
+                "programs": entries,
+            });
+
+            let fixture = Fixture::build_for_tests()?;
+            let library = fixture.load()?;
+            fixture.register_programs(&library, &entries)?;
+            let programs = library.programs()?.with_manifest_value(manifest.clone())?;
+
+            let cli_args: Vec<&str> = if ranks == 2 {
+                vec!["nemochonk", "--host-cache-bytes", "0", "--device", "0", "--split-device", "1"]
+            } else {
+                vec!["nemochonk", "--host-cache-bytes", "0", "--device", "0"]
+            };
+            let args = Cli::try_parse_from(cli_args)?.args;
+            let resolved = options::resolve_for_checkpoint_view(
+                &args,
+                &cfg,
+                &view,
+                true,
+                2,
+                &fitq2_backend,
+            )?;
+            assert_eq!(resolved.core_mode, CoreNumericsMode::Fitq2Native { bits: want_bits as u8 });
+            assert_eq!(ffi_core_view(resolved.core_mode), NemoChonkCoreView::Original);
+
+            let head_gpu = weights::head_rank(ranks);
+            for rank in 0..ranks {
+                let (names, scratch) =
+                    compact_core_plan_for_rank(&programs, &cfg, &checkpoint, &resolved, rank, true)?;
+                let scratch = scratch.expect("FITQ 2.0 native core must plan trellis scratch");
+                assert!(!names.is_empty(), "{label} r{rank}: empty program names");
+                assert!(
+                    names.iter().any(|n| n.contains(book)),
+                    "{label} r{rank}: expected {book} program in {names:?}"
+                );
+                assert!(scratch.body > 0, "{label} r{rank}: body scratch must be positive");
+                if rank == head_gpu {
+                    assert!(scratch.head > 0, "{label} r{rank}: head rank must own head scratch");
+                    assert!(scratch.mtp > 0, "{label} r{rank}: head rank must own MTP scratch");
+                } else {
+                    assert_eq!(scratch.head, 0, "{label} r{rank}: non-head rank has no head scratch");
+                    assert_eq!(scratch.mtp, 0, "{label} r{rank}: non-head rank has no MTP scratch");
+                }
+            }
+
+            // Fail-closed refusal when any required program key is missing from PROGRAMS.json!
+            let mut missing_entries = entries.clone();
+            missing_entries.pop();
+            let bad_manifest = json!({
+                "families": manifest["families"].clone(),
+                "programs": missing_entries,
+            });
+            let bad_fixture = Fixture::build_for_tests()?;
+            let bad_library = bad_fixture.load()?;
+            bad_fixture.register_programs(&bad_library, &missing_entries)?;
+            let bad_programs = bad_library.programs()?.with_manifest_value(bad_manifest)?;
+            let err = compact_core_plan_for_rank(
+                &bad_programs,
+                &cfg,
+                &checkpoint,
+                &resolved,
+                head_gpu,
+                true,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("PROGRAMS.json lacks"),
+                "{label}: expected missing-program refusal, got {err:#}"
+            );
         }
         Ok(())
     }
