@@ -960,6 +960,14 @@ def _abi_names(source, function, arguments):
     return {"pointers": [name(node) for node in tables["operands"]], "scalars": [name(node) for node in tables["scalars"]]}
 
 
+def test_mul1_prefill_rejects_unsupported_widths(monkeypatch):
+    program = load_exporter(monkeypatch)["_mul1_prefill_program"]
+    for bits in (0, 1, 2, 7, 9, 16, "６"):
+        assert program(f"v41_mul1_unpack_k{bits}_s1") is None
+        assert program(f"v41_prefill_a16_k{bits}_s1_bf16") is None
+        assert program(f"v41_prefill_a8_k{bits}_s2_raw_f32") is None
+
+
 def test_v41s_abi_tables_are_what_the_engines_tests_run_on(monkeypatch):
     """The engine's tests build their package from `v41_core_abi.json`. Were it written from the engine's own names, they
     could not see an operand the kernels call something else. CUTEAFD_SPARKINFER_SOURCE_DIR picks another tree than the pin."""

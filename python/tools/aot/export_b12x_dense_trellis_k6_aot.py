@@ -422,6 +422,7 @@ V41_PROGRAMS = {
 # fused decode programs and take none of these.
 MUL1_PREFILL_FAMILIES = ("glmf", "qwen4moe")
 MUL1_PREFILL_BITS = (3, 4, 5, 6, 8)
+_MUL1_BIT_PATTERN = "|".join(map(str, MUL1_PREFILL_BITS))
 
 
 def _mul1_prefill_program(name):
@@ -433,9 +434,9 @@ def _mul1_prefill_program(name):
     output = lambda dtype: {"f32": dict(out_f32=True), "raw_f32": dict(out_raw_f32=True)}.get(dtype, dict(out_f32=False))
     if found := re.fullmatch(r"v41_prefill_unpacked_(f32|raw_f32)", name):
         return ("_v41_prefill_unpacked", "compile_v41_prefill_unpacked_aot", output(found[1]))
-    if found := re.fullmatch(r"v41_mul1_unpack_k(\d)_s([12])", name):
+    if found := re.fullmatch(rf"v41_mul1_unpack_k({_MUL1_BIT_PATTERN})_s([12])", name):
         return ("_v41_prefill_unpacked", "compile_v41_mul1_unpack_aot", dict(bits=int(found[1]), side=int(found[2])))
-    if found := re.fullmatch(r"v41_prefill_(a16|a8)_k(\d)_s([12])_(bf16|f32|raw_f32)", name):
+    if found := re.fullmatch(rf"v41_prefill_(a16|a8)_k({_MUL1_BIT_PATTERN})_s([12])_(bf16|f32|raw_f32)", name):
         return (f"_v41_prefill_{found[1]}", f"compile_v41_prefill_{found[1]}_aot",
                 dict(bits=int(found[2]), side=int(found[3]), **output(found[4])))
     return None
