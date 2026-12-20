@@ -313,8 +313,21 @@ mod tests {
             if a8 { manifest["activations"] = "a8".into(); }
             Ok(std::fs::write(directory.join("v41_exl3.json"), serde_json::to_vec(&manifest)?)?)
         };
+        // A Duel A qualification pair (#912) is invisible to both auto discovery
+        // and explicit int8 serving, even though its A8 metadata names a valid form.
+        write("m256", Some("mul1"), false)?;
+        write("m256-qualify-int8", Some("mul1"), true)?;
+        let private = root.path().join("m256-qualify-int8/v41_exl3.json");
+        let mut candidate: serde_json::Value = serde_json::from_slice(&std::fs::read(&private)?)?;
+        candidate["a8_form"] = "fc2_rows".into();
+        crate::plan::fitq_prefill::check_a8_form(&candidate)?;
+        std::fs::write(private, serde_json::to_vec(&candidate)?)?;
+        assert!(!package_ships_a8(root.path())?);
+        assert!(routed_capacity_manifest(root.path(), Exl3Codebook::Mul1, 256, Policy::Int8).is_err());
+        assert_eq!(routed_capacity_manifest(root.path(), Exl3Codebook::Mul1, 256, Policy::Exact)?["marker"], "m256");
         for capacity in [128, 256, 4096] { write(&format!("m{capacity}"), Some("fitq"), false)?; }
         write("m256-a8", Some("fitq"), true)?;
+        assert!(package_ships_a8(root.path())?);
         let read = |codebook, capacity, policy| routed_capacity_manifest(root.path(), codebook, capacity, policy);
         assert_eq!(read(Exl3Codebook::Fitq, 256, Policy::Int8)?["marker"], "m256-a8");
         assert_eq!(read(Exl3Codebook::Fitq, 256, Policy::Exact)?["marker"], "m256");

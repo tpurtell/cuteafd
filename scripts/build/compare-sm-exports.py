@@ -901,6 +901,11 @@ def _export_exl3(extra, output, compute=None):
     else:
         profiles = (package.build_profiles(role, geometry) if "--source-package-layouts" in extra
                     else package.profiles_for_role(role, geometry))
+    qualify = "--qualify-mul1-a8" in extra
+    if qualify:
+        package.check_mul1_a8_qualification(geometry, role, codebook, bits, capacities)
+        if compute != (12, 0) or compact:
+            raise ValueError("MUL1 A8 qualification requires canonical SM120 profiles")
     schedule_params = inspect.signature(package.default_decode_schedule).parameters
     schedule_kwargs = {k: v for k, v in dict(codebook=codebook, compute=compute).items() if k in schedule_params}
     for profile, width, experts, topk, dtype, _ in profiles:
@@ -997,6 +1002,10 @@ def _export_exl3(extra, output, compute=None):
                                                    capacity=rows, bits=bits)
                 recorded_construction(export, output / profile / f"m{rows}-a8", width, experts, rows, bits, "auto", topk,
                        dtype, **a8_options(role, default_options))
+            elif qualify and rows > 128:
+                recorded_construction(export, output / profile / f"m{rows}-{package.MUL1_A8_QUALIFICATION}",
+                                      width, experts, rows, bits, "auto", topk, dtype, **package.mul1_a8_options(
+                                          default_options, geometry=geometry, role=role, width=width, capacity=rows))
             elif (hasattr(package, "mul1_a8_export")
                   and package.mul1_a8_export(geometry, codebook, bits, compact, width, rows)):
                 # V4.1's MUL1 K2.5 / K3 prefill siblings (#898).

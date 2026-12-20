@@ -149,10 +149,11 @@ class PackageProfileTests(unittest.TestCase):
                       capacities=(1, 80), compact=False, profiles=(), segments=False,
                       codebook='mcg', loopback=False, fitq_q_a8=False, fitq_srow_bytes=None,
                       mul1_k2p5_pin=True, mul1_sm120_decode_pin=True, hy4f_live_core=False,
-                      ml4_compact_pin=True, nemochonk_fitq_pin=True):
+                      ml4_compact_pin=True, nemochonk_fitq_pin=True, qualify_mul1_a8=False):
         if codebook == "fitq" and fitq_srow_bytes is None:
             fitq_srow_bytes = 4
         args = argparse.Namespace(
+            qualify_mul1_a8=qualify_mul1_a8,
             fitq_srow_bytes=fitq_srow_bytes, hy4f_live_core=hy4f_live_core, fitq_q_a8=fitq_q_a8, output=root / 'package', build_dir=root / 'build', role=role, geometry=geometry,
             bits=list(bits), capacities=','.join(map(str, capacities)),
             require_layout=list(require), tile=list(tiles), loopback=loopback,
@@ -2685,6 +2686,64 @@ class PackageProfileTests(unittest.TestCase):
                         self.assertEqual(package.ws_tile('v41', *cell), (64, 128, 64, 256))
                         self.assertTrue(package.ws_dynamic_tiles('v41', *cell))
                         self.assertEqual(package.ws_route_block('v41', *cell), 64)
+
+    def test_private_mul1_a8_pairs_cannot_enable_serving_or_release(self):
+        for geometry, bits in [('glmf', (3, 4)), ('hy4f', (4, 5)), ('hy4', (4, 5)),
+                               ('ernie55f', (4, 5)), ('qwen4moe', (2, 3)), ('qwen4moe', (4, 5))]:
+            with self.subTest(geometry=geometry, bits=bits), tempfile.TemporaryDirectory() as root:
+                out, manifest, _, _ = self.build_fixture(
+                    Path(root), 'coordinator', bits, geometry=geometry, capacities=(1, 256, 1024),
+                    codebook='mul1', qualify_mul1_a8=True)
+                variants = {v['directory']: v.get('activations', 'a16') for v in manifest['variants']}
+                self.assertFalse(any(name.endswith('-a8') for name in variants))
+                self.assertEqual({k for k, v in variants.items() if v == 'a8'},
+                                 {f'rtx-tp{tp}/m{c}-qualify-int8' for tp in (1, 2) for c in (256, 1024)})
+                for tp in (1, 2):
+                    for capacity in (1, 256, 1024):
+                        self.assertEqual(variants[f'rtx-tp{tp}/m{capacity}'], 'a16')
+                with self.assertRaisesRegex(ValueError, 'cannot be released'):
+                    package.verify_root(out)
+                with self.assertRaisesRegex(ValueError, 'cannot be installed'):
+                    package.install_package(out, Path(root) / 'release')
+
+    def test_private_mul1_a8_rejects_non_native_requests(self):
+        for geometry, role, bits, capacities in [
+                ('qwen4', 'coordinator', (4, 5), (256,)), ('glmf', 'coordinator', (4, 5), (256,)),
+                ('v41', 'coordinator', (25, 3), (256,)), ('hy4', 'spark', (4, 5), (256,)),
+                ('hy4f', 'coordinator', (4, 5), (128,))]:
+            with self.subTest(geometry=geometry, role=role), tempfile.TemporaryDirectory() as root:
+                with self.assertRaisesRegex(ValueError, 'MUL1 A8 qualification'):
+                    self.build_fixture(Path(root), role, bits, geometry=geometry, capacities=capacities,
+                                       codebook='mul1', qualify_mul1_a8=True)
+
+    def test_private_mul1_a8_requires_both_siblings_and_native_metadata(self):
+        with tempfile.TemporaryDirectory() as root:
+            out, manifest, _, _ = self.build_fixture(
+                Path(root), 'coordinator', (4, 5), geometry='qwen4moe', profiles=('rtx-tp2',),
+                capacities=(256,), codebook='mul1', qualify_mul1_a8=True)
+            for variant in manifest['variants']:
+                signed = dict(manifest, variants=[variant])
+                (out / 'manifest.json').write_text(json.dumps(signed))
+                with self.assertRaisesRegex(ValueError, 'matched A16 and A8'):
+                    package.verify(out)
+                name = variant['directory'] + '/v41_exl3.json'
+                path = out / name
+                original = path.read_text()
+                changes = [{'input_format': 'e4m3_k32'}, {'row_addresses': True},
+                           {'descriptor_rows': 7}, {'swiglu_limit': 10.0},
+                           {'compute': [12, 1]}, {'direct': True}, {'objects': []}]
+                if variant.get('activations') == 'a8':
+                    objects = json.loads(original)['objects']
+                    objects[0]['scalar_slots'] = ['accum_shift']
+                    changes.append({'objects': objects})
+                for change in changes:
+                    path.write_text(json.dumps({**json.loads(original), **change}))
+                    signed = json.loads(json.dumps(manifest))
+                    signed['files'][name] = dict(bytes=path.stat().st_size, sha256=package.digest(path))
+                    (out / 'manifest.json').write_text(json.dumps(signed))
+                    with self.subTest(name=name, change=change), self.assertRaises(ValueError):
+                        package.verify(out)
+                path.write_text(original)
 
     def test_only_v41s_routed_mul1_package_ever_gets_int8_siblings(self):
         # The drafter prefills more than 128 rows at a time and must stay exact (#898).

@@ -91,6 +91,12 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
     required_segments = set()
     q_twins = {}
     mul1_twins = {}
+    qualify = 'mul1_a8_qualification' in manifest
+    if qualify:
+        check_mul1_a8_qualification(manifest.get('geometry'), manifest['role'], package_codebook,
+                                    manifest['mul1_a8_qualification'], manifest.get('requested_capacities'))
+        if manifest['compute'] != [12, 0] or not manifest.get('requested_layouts'):
+            raise ValueError('MUL1 A8 qualification requires explicit SM120 layouts')
     required_fp32, shipped_fp32 = set(), set()
     required_partial, shipped_partial = set(), set()
     canonical_widths: dict[tuple[str, str], dict[str, int]] = {}
@@ -393,17 +399,41 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                                 or not (meta.get('segment_geometry') or {}).get('fitq_a8')):
             raise ValueError(f'EXL3 invalid FITQ merged-wave A8 contract: {directory}')
         # The MUL1 sibling (#898) has its own contract: the form, and no FITQ record.
+        if qualify:
+            geometry = manifest['geometry']
+            if (layout not in ('rtx-tp1', 'rtx-tp2') or compact or segments
+                    or layout not in manifest['requested_layouts']
+                    or meta['capacity'] not in manifest['requested_capacities']
+                    or meta['bits'] != manifest['mul1_a8_qualification']
+                    or (meta['experts'], meta['top_k']) != GEOMETRIES[geometry][2:]
+                    or meta.get('activation', 'silu') != activation(geometry)
+                    or meta.get('swiglu_limit') != swiglu_limit(geometry)
+                    or meta.get('input_format', 'bf16') != 'bf16' or meta['output_dtype'] != 'fp32'
+                    or meta.get('activations', 'a16') not in ('a16', 'a8')
+                    or (meta['capacity'] > 128 and (
+                        meta.get('direct') is not False or meta.get('requires_route_preparation') is not True
+                        or meta.get('warp_specialized') is not True or meta.get('decode_schedule') is not None
+                        or not meta.get('objects')))):
+                raise ValueError(f'EXL3 invalid MUL1 A8 qualification profile: {directory}')
+            if a8:
+                core = meta['objects'][0]
+                slots = set(core.get('pointer_slots', ())) | set(core.get('scalar_slots', ()))
+                if slots & {'output_ptr', 'down_svh_ptr', 'accum_shift'}:
+                    raise ValueError(f'EXL3 MUL1 A8 qualification requires a separate sum: {directory}')
         mul1_a8 = a8 and meta.get('codebook') == 'mul1'
         if (meta.get('a8_form') is not None) != mul1_a8 or (mul1_a8 and (
                 meta['a8_form'] != MUL1_A8_FORM or 'fitq_ws_a8' in meta
-                or manifest['geometry'] not in MUL1_K2P5_GEOMETRIES or not mul1_k2p5('mul1', meta['bits'])
+                or (not qualify and (manifest['geometry'] not in MUL1_K2P5_GEOMETRIES
+                                    or not mul1_k2p5('mul1', meta['bits'])
+                                    or meta['intermediate'] not in MUL1_K2P5_WS_WIDTHS))
                 or manifest['role'] not in FITQ_WS_A8_ROLES
                 or meta['output_dtype'] != ('bf16' if manifest['role'] == 'spark' else 'fp32')
-                or not meta.get('warp_specialized') or meta['intermediate'] not in MUL1_K2P5_WS_WIDTHS
+                or not meta.get('warp_specialized')
                 or meta['capacity'] <= 128 or meta.get('descriptor_rows', 3) != 3
                 or meta.get('direct') is not False or meta.get('decode_schedule') is not None)):
             raise ValueError(f'EXL3 invalid MUL1 A8 contract: {directory}')
-        if (not segments and a8 != (schedule == 'a8')) or (a8 and not mul1_a8 and (
+        a8_schedule = MUL1_A8_QUALIFICATION if qualify else 'a8'
+        if (not segments and a8 != (schedule == a8_schedule)) or (a8 and not mul1_a8 and (
                 manifest['role'] not in FITQ_WS_A8_ROLES or meta.get('codebook') != 'fitq'
                 or meta['output_dtype'] != ('bf16' if manifest['role'] == 'spark' else 'fp32')
                 or not meta.get('warp_specialized') or meta['capacity'] <= 128
@@ -411,8 +441,9 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                 or not (meta.get('fitq_ws_a8') or {}).get('zero_initialized')
                 or not meta['fitq_ws_a8'].get('exclusive_owner'))):
             raise ValueError(f'EXL3 invalid FITQ WS A8 contract: {directory}')
-        if mul1_a8_export(manifest['geometry'], package_codebook, meta['bits'], meta.get('descriptor_rows', 3) != 3,
-                          meta['intermediate'], meta['capacity']):
+        if (qualify and meta['capacity'] > 128) or mul1_a8_export(
+                manifest['geometry'], package_codebook, meta['bits'], meta.get('descriptor_rows', 3) != 3,
+                meta['intermediate'], meta['capacity']):
             mul1_twins.setdefault('a8' if a8 else 'a16', set()).add((directory.split('/', 1)[0], meta['capacity']))
         # SM121 FITQ WS A16 cores that finalize the exact top-k sum in FC2 (#647)
         # ship without a sum object; every other export ships core and sum.
@@ -453,7 +484,7 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
             if pair.get('a16') != pair.get('a8'):
                 raise ValueError(f'EXL3 FITQ Q prefill requires matched A16 and A8 siblings: {key}')
     # Likewise MUL1 (#898), over the widths that have int8 prefill at all.
-    if 'a8' in mul1_twins and (unmatched := mul1_twins['a8'] ^ mul1_twins.get('a16', set())):
+    if (qualify or 'a8' in mul1_twins) and (unmatched := mul1_twins.get('a8', set()) ^ mul1_twins.get('a16', set())):
         raise ValueError(f'EXL3 MUL1 A8 prefill requires matched A16 and A8 siblings: {sorted(unmatched)}')
     if missing := required_segments - seen:
         raise ValueError(f'EXL3 package is missing compact segments: {sorted(missing)}')
@@ -511,8 +542,14 @@ def verify_root(root: Path, revision: str | None = None, runtime: Path | None = 
         )
     if stray:
         raise ValueError(f'unexpected EXL3 package directory (expected exl3-<bits>): {stray[0]}')
+    def release_package(path):
+        manifest = verify(path, revision, runtime, role)
+        if 'mul1_a8_qualification' in manifest:
+            raise ValueError('MUL1 A8 qualification packages cannot be released')
+        return manifest
+
     if flat_manifest.is_file():
-        return [verify(root, revision, runtime, role)]
+        return [release_package(root)]
     if not families:
         raise ValueError(f'no EXL3 package or family manifest under {root}')
     missing = [family for family in families if not (family / 'manifest.json').is_file()]
@@ -520,7 +557,7 @@ def verify_root(root: Path, revision: str | None = None, runtime: Path | None = 
         raise ValueError(f'EXL3 family is missing its manifest.json: {missing[0]}')
     results = []
     for family in families:
-        manifest = verify(family, revision, runtime, role)
+        manifest = release_package(family)
         expected_codebook = next((codebook for codebook in CODEBOOKS
                                   if codebook != 'mcg' and family.name.endswith(f'-{codebook}')), 'mcg')
         if manifest.get('codebook', 'mcg') != expected_codebook:
@@ -543,12 +580,13 @@ def validate_destination(output: Path) -> None:
             raise ValueError('refusing to replace a non-package directory')
 
 
-def install_package(source: Path, output: Path) -> None:
+def install_package(source: Path, output: Path, *, qualification: bool = False) -> None:
     validate_destination(output)
     src, dst = source.resolve(), output.resolve()
     if src == dst or src.is_relative_to(dst) or dst.is_relative_to(src):
         raise ValueError('EXL3 source and destination must not overlap')
-    verify(source)
+    if 'mul1_a8_qualification' in verify(source) and not qualification:
+        raise ValueError('MUL1 A8 qualification packages cannot be installed')
     if output.exists():
         shutil.rmtree(output)
     output.mkdir(parents=True)
@@ -1289,6 +1327,26 @@ def fitq_ws_a8_export(role: str, profile: str, codebook: str, compact: bool, opt
     if role == 'spark' and options.get('activation') in UNGATED_ACTIVATIONS:
         return False
     return _sparkinfer_capabilities_module().supports_routed_fitq_ws_a8()
+
+
+# Offline Duel A only. Never name these m<c>-a8: that suffix enables automatic
+# prefill selection in the RTX placement reader. Ling has a separate exporter.
+MUL1_A8_QUALIFICATION = 'qualify-int8'
+MUL1_A8_NATIVE_PAIRS = {
+    'glmf': ((3, 4),),
+    'hy4f': ((4, 5),),
+    'hy4': ((4, 5),),
+    'ernie55f': ((4, 5),),
+    'qwen4moe': ((2, 3), (4, 5)),
+}
+
+
+def check_mul1_a8_qualification(geometry, role, codebook, bits, capacities):
+    if (role != 'coordinator' or codebook != 'mul1' or not isinstance(bits, (list, tuple))
+            or tuple(bits) not in MUL1_A8_NATIVE_PAIRS.get(geometry, ())
+            or not isinstance(capacities, list) or not all(type(c) is int and 1 <= c <= 4096 for c in capacities)
+            or not any(c > 128 for c in capacities)):
+        raise ValueError('MUL1 A8 qualification requires native SM120 coordinator prefill profiles')
 
 
 def mul1_a8_export(geometry: str, codebook: str, bits, compact: bool, width: int, capacity: int) -> bool:
@@ -2059,6 +2117,11 @@ def build(args: argparse.Namespace) -> None:
     check_codebook(geometry, codebook, args.bits, args.role)
     hidden = GEOMETRIES[geometry][0]
     capacities = package_capacities(geometry, args.capacities)
+    qualify = getattr(args, 'qualify_mul1_a8', False)
+    if qualify:
+        check_mul1_a8_qualification(geometry, args.role, codebook, args.bits, capacities)
+        if any(getattr(args, key, False) for key in ('loopback', 'compact_companions', 'tile', 'hy4f_live_core')):
+            raise ValueError('MUL1 A8 qualification requires canonical RTX profiles')
     live_hy4 = getattr(args, 'hy4f_live_core', False)
     if live_hy4 and ((geometry, args.role, codebook, tuple(args.bits)) !=
                      ('hy4f', 'coordinator', 'mul1', (4, 5)) or 80 not in capacities):
@@ -2091,6 +2154,8 @@ def build(args: argparse.Namespace) -> None:
         getattr(args, 'require_layout', []), args.role, geometry, companions)
     requested_layouts = sorted(set(requested_layouts) | {
         destination for *_, destinations in companions for destination in destinations})
+    if qualify:
+        requested_layouts = sorted(set(requested_layouts) | {d for *_, destinations in profiles for d in destinations})
     profiles += companions
     tiles = tile_overrides(getattr(args, 'tile', []), capacities, args.role, geometry)
     # Import the source-pinned compiler only for builds, never package checks.
@@ -2226,8 +2291,9 @@ def build(args: argparse.Namespace) -> None:
                     exports.append(('a8', fitq_ws_a8_options(
                         args.role, default_options, geometry=geometry, width=width,
                         capacity=capacity, bits=args.bits)))
-                elif mul1_a8_export(geometry, codebook, args.bits, compact, width, capacity):
-                    exports.append(('a8', mul1_a8_options(
+                elif (qualify and capacity > 128) or mul1_a8_export(
+                        geometry, codebook, args.bits, compact, width, capacity):
+                    exports.append((MUL1_A8_QUALIFICATION if qualify else 'a8', mul1_a8_options(
                         default_options, geometry=geometry, role=args.role, width=width, capacity=capacity)))
                 for schedule, run_options in exports:
                     pending.append((width, experts, capacity, topk, dtype, run_options,
@@ -2362,6 +2428,8 @@ def build(args: argparse.Namespace) -> None:
                     'runtime': {'library': 'libcute_dsl_runtime.so', 'sha256': digest(args.runtime),
                                 'provider': 'installed nvidia-cutlass-dsl CUDA runtime; release entrypoint sets its library path'}}
         manifest['geometry'] = geometry
+        if qualify:
+            manifest['mul1_a8_qualification'] = list(args.bits)
         if codebook != 'mcg':
             manifest['codebook'] = codebook
         if srow is not None:
@@ -2379,7 +2447,7 @@ def build(args: argparse.Namespace) -> None:
         # mix tile values across capacities and that is not an error.
         (stage / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
         verify(stage, pinned_sparkinfer.REVISION)
-        install_package(stage, args.output)
+        install_package(stage, args.output, qualification=qualify)
     print(json.dumps({'package': str(args.output), 'role': args.role, 'variants': len(variants)}), flush=True)
 
 
@@ -2411,6 +2479,8 @@ def main() -> None:
                         help='Build Spark-role layouts for the SM120 coordinator GPU (loopback worker tests)')
     create.add_argument('--capacities', default='1,16,80,128,256,1024,2048,2752,4096')
     create.add_argument('--fitq-srow-bytes', type=int, choices=(2, 4))
+    create.add_argument('--qualify-mul1-a8', action='store_true',
+                        help='offline SM120 MUL1 prefill qualification only, ineligible for serving releases')
     create.add_argument('--fitq-q-a8', action='store_true',
                         help='include the INT8 prefill siblings of a FITQ Q pair')
     create.add_argument('--bits', type=int, nargs='+', default=[3, 4])

@@ -2599,6 +2599,7 @@ def _shipped_exl3(monkeypatch, package, extra, output):
         package.build(SimpleNamespace(
             geometry=value("--geometry"), role=value("--role"), codebook=value("--codebook"), bits=bits,
             capacities=value("--capacities"), fitq_q_a8="--fitq-q-a8" in extra,
+            qualify_mul1_a8="--qualify-mul1-a8" in extra,
             fitq_srow_bytes=int(value("--fitq-srow-bytes")) if "--fitq-srow-bytes" in extra else None,
             output=output / "package", build_dir=output / "build"))
     return [json.dumps([width, experts, rows, topk, dtype, bits, options], sort_keys=True)
@@ -2760,6 +2761,21 @@ def test_export_exl3_supports_fitq_with_package_parity(monkeypatch, tmp_path):
             tmp_path,
             (12, 0),
         )
+
+
+def test_private_mul1_a8_exports_match_the_packager(monkeypatch, tmp_path):
+    package = _fitq_package()
+    for geometry, tier_pairs in package.MUL1_A8_NATIVE_PAIRS.items():
+        for low, high in tier_pairs:
+            extra = ["--geometry", geometry, "--capacities", "256,2752", "--bits", f"{low},{high}",
+                     "--codebook", "mul1", "--role", "coordinator", "--qualify-mul1-a8"]
+            with pytest.raises(ValueError, match="SM120"):
+                _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 1))
+            recorded = _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 0))
+            assert sorted(call for _, call in recorded) == sorted(_shipped_exl3(monkeypatch, package, extra, tmp_path))
+            assert {name for name, _ in recorded} == {
+                f"rtx-tp{tp}/m{rows}{suffix}" for tp in (1, 2) for rows in (256, 2752)
+                for suffix in ("", "-qualify-int8")}
 
 
 def test_v41_mul1_k2p53_and_dspark_exports_match_package_build(monkeypatch, tmp_path):
