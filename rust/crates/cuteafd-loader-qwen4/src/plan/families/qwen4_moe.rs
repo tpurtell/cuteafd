@@ -112,8 +112,11 @@ impl Family for Qwen4Moe {
     fn open(&self, checkpoint: &Checkpoint) -> Result<Box<dyn FamilyModel>, ConfigError> {
         let cfg = Qwen4MoeFp8::geometry(&checkpoint.config).map_err(|e| ConfigError(e.to_string()))?;
         let publication = Qwen4MoeFp8::publication(&checkpoint.config).map_err(|e| ConfigError(e.to_string()))?;
-        let codebook = (publication == Publication::Exl3).then(|| Qwen4MoeFp8::mc_codebook(&checkpoint.config))
-            .transpose().map_err(|e| ConfigError(e.to_string()))?;
+        let codebook = match publication {
+            Publication::Exl3 => Some(Qwen4MoeFp8::mc_codebook(&checkpoint.config).map_err(|e| ConfigError(e.to_string()))?),
+            Publication::Fitq2 => Some(cuteafd_loader_io::Exl3Codebook::FitqF32),
+            Publication::Fp8 => None,
+        };
         let layers = (0..cfg.layers)
             .map(|layer| match cfg.attention[layer] {
                 Qwen4Attention::Gdn => LayerSpec { attention: AttentionKind::GatedDeltaNet, ffn: FfnKind::Moe, rope: None },
@@ -148,6 +151,7 @@ impl Family for Qwen4Moe {
                 cfg.hc_count, cfg.hc_lowrank, cfg.index_budget, match publication {
                     Publication::Fp8 => format!("{PACKAGE} (per-expert E4M3 with FP32 128x128 scales, W8A8)"),
                     Publication::Exl3 => "MC EXL3 K2/K3/K4/K5 or FITQ (exl3-qwen4moe packages, BF16 token rows)".into(),
+                    Publication::Fitq2 => "native FITQ 2.0 (fitq_manifest.json, single fq6 core, rot_in=rot_out=128, FP32 row scales)".into(),
                 }
             )],
         };
@@ -358,6 +362,7 @@ impl FamilyModel for Model {
                         format!("{PACKAGE} MTP runs E4M3 with FP32 128x128 scales; found {}", describe(operand))),
                     // The MTP layer's experts run whole on RTX rank 0 from the target's package (#615).
                     Publication::Exl3 => mc_routed(&self.fitq_pair, operand, "MC native MTP experts"),
+                    Publication::Fitq2 => Err("native FITQ 2.0 MTP experts are inactive and inventoried via fitq_manifest.json".into()),
                 }
             }
             Component::Vision => {
@@ -374,6 +379,7 @@ impl FamilyModel for Model {
                     Publication::Fp8 => require(operand.is_fp8_block(128, &[ScaleEncoding::F32]), ||
                         format!("{PACKAGE} runs E4M3 with FP32 128x128 scales; found {}", describe(operand))),
                     Publication::Exl3 => mc_routed(&self.fitq_pair, operand, "MC routed experts"),
+                    Publication::Fitq2 => Err("native FITQ 2.0 routed experts are validated via Qwen4Fitq2Catalog (fitq_manifest.json)".into()),
                 }
             }
             // Compact core views (k8-compact, k6-compact): every keep-list projection is one whole

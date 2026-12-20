@@ -12,6 +12,7 @@ mod graph_spanning;
 pub mod engine;
 mod admission;
 mod engram;
+pub mod fitq2_startup;
 mod hybrid;
 mod programs;
 pub use programs::validate_manifest_packing_inventory;
@@ -1621,6 +1622,31 @@ pub fn open(args: &EngineArgs) -> Result<Opened> {
                         cuteafd_loader_placement::plan::checkpoint::CoreView::K6Compact),
                         "Qwen4 MoE native MTP needs quantized MTP experts in a compact view; BF16 fused stacks require DFlash2 or off");
                     (cuteafd_core::ExpertGeometry::QWEN4_MOE, None)
+                }
+                cuteafd_loader_qwen4::families::qwen4::moe_fp8::Publication::Fitq2 => {
+                    let (catalog, topology) = fitq2_startup::validate_qwen4_fitq2_cli_and_catalog(
+                        args,
+                        &cfg,
+                        &view,
+                        cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::MountMode::DirectMount,
+                    )?;
+                    let spark_reply = cuteafd_core::SparkReplyFormat::resolve(
+                        cuteafd_core::spark_reply::requested().prefill,
+                        false,
+                    );
+                    cuteafd_loader_qwen4::families::qwen4::fitq2::verify_program_bank(
+                        &catalog,
+                        &topology,
+                        &args.manifest,
+                        args.fitq_prefill,
+                        spark_reply,
+                        &[],
+                    )?;
+                    anyhow::bail!(
+                        "Qwen4 MoE native FITQ 2.0 startup checks and {} program bank passed (no MC fallback); \
+                         top-level FITQ 2.0 CUDA executor admission is gated on #1061",
+                        catalog.package_name()
+                    );
                 }
             }
         }

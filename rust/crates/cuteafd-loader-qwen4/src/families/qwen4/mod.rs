@@ -5,6 +5,7 @@ pub mod ngram;
 pub mod ple_engram;
 pub mod core;
 pub mod core_admission;
+pub mod fitq2;
 pub mod moe_fp8;
 pub mod resident;
 pub mod weight_layout;

@@ -53,6 +53,10 @@ pub enum Publication {
     /// An MCQ MC checkpoint (`quant_method: exl3`): EXL3 routed experts beside a BF16
     /// original core (`cuteafd-mc.json` selects the core view).
     Exl3,
+    /// A native FITQ 2.0 checkpoint (`quant_method: fitq`, `fitq_manifest.json`,
+    /// `tile_order: input_major`, single quantized `fq6` core, `rot_in = rot_out = 128`,
+    /// no MC views; #930).
+    Fitq2,
 }
 
 #[derive(Debug)]
@@ -200,9 +204,14 @@ impl Qwen4MoeFp8 {
                 Ok(Publication::Fp8)
             }
             Some("exl3") => Self::mc_codebook(config).map(|_| Publication::Exl3),
+            Some("fitq") => {
+                cuteafd_loader_io::formats::fitq2::check_config(config)
+                    .map_err(|e| InventoryError::Config(format!("{e:#}")))?;
+                Ok(Publication::Fitq2)
+            }
             other => Err(InventoryError::Config(format!(
-                "quant_method {other:?}: expected the official dynamic block FP8 publication or an MC EXL3 \
-                 checkpoint (quant_method exl3)"))),
+                "quant_method {other:?}: expected the official dynamic block FP8 publication, an MC EXL3 \
+                 checkpoint (quant_method exl3), or a native FITQ 2.0 checkpoint (quant_method fitq)"))),
         }
     }
 
@@ -567,6 +576,10 @@ impl Headers<'_> {
                 ])
             }
             Publication::Exl3 => self.exl3_experts(root, cfg),
+            Publication::Fitq2 => Err(InventoryError::Config(
+                "FITQ 2.0 checkpoints are inventoried via Qwen4Fitq2Catalog (fitq_manifest.json), not MC headers"
+                    .into(),
+            )),
         }
     }
 

@@ -7,7 +7,7 @@ mod compact;
 mod exl3;
 mod expert;
 
-pub use self::core::CorePrograms;
+pub use self::core::{CorePrograms, EXPECTED_COMPACT_CORE_NAMES};
 pub use self::compact::{draft_head_rows, CompactCore};
 pub use self::exl3::{
     AdmittedSparkExl3, Exl3Experts, Exl3MtpOwner, Exl3Rank, Exl3Spark, Exl3SparkLayer, Exl3SparkOwner,
@@ -614,6 +614,12 @@ impl Model {
         let headers = match Qwen4MoeFp8::publication(&view.config()?)? {
             Publication::Fp8 => Checkpoint::open_complete_headers(snapshot)?,
             Publication::Exl3 => Checkpoint::open_view(&view)?,
+            Publication::Fitq2 => {
+                anyhow::bail!(
+                    "Qwen4 MoE native FITQ 2.0 checkpoints have no MC views and open via \
+                     Qwen4Fitq2Catalog::open (fitq_manifest.json), not moe_plan::Model::open_view"
+                );
+            }
         };
         Self::from_checkpoint(headers)
     }
@@ -622,6 +628,11 @@ impl Model {
         let model = match Qwen4MoeFp8::publication(&headers.config)? {
             Publication::Fp8 => Inventory::fp8(Qwen4MoeFp8::from_checkpoint(&headers)?),
             Publication::Exl3 => Inventory::mc(Qwen4MoeMc::from_checkpoint(&headers)?),
+            Publication::Fitq2 => {
+                anyhow::bail!(
+                    "Qwen4 MoE native FITQ 2.0 checkpoints open via Qwen4Fitq2Catalog::open, not MC Inventory"
+                );
+            }
         };
         let max_context = headers.text_config()["max_position_embeddings"].as_u64().context("max context")?;
         Ok(Self {

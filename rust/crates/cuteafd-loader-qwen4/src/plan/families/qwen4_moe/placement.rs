@@ -423,6 +423,12 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
                 )?;
                 recipe.with_exl3_experts(experts)?
             }
+            Publication::Fitq2 => {
+                anyhow::bail!(
+                    "Qwen4 MoE native FITQ 2.0 checkpoints use Qwen4Fitq2Catalog and Qwen4Fitq2MemoryTable \
+                     (no MC EXL3 fallback); wire #1061 top-level admission to launch"
+                );
+            }
         };
         let recipe = match compact {
             Some(compact) => recipe.with_compact_core(compact)?,

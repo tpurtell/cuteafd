@@ -819,6 +819,7 @@ def verify_kit(
     native_lib_path: Path | None = None,
     sparkinfer_lock_path: Path | None = None,
     require_spark: bool = False,
+    require_compact_core: bool = False,
 ) -> dict:
     role_key = normalize_role(role)
     spec = ROLES[role_key]
@@ -923,6 +924,14 @@ def verify_kit(
             require(core_doc.get("sparkinfer_revision") == expected_lock[0]
                     and core_doc.get("sparkinfer_source_tree_sha256") == expected_lock[1],
                     f"{core_path}: core receipt SparkInfer lock mismatch")
+        if require_compact_core:
+            present_core = {row["name"] for row in core}
+            missing_compact = sorted(EXPECTED_COMPACT_CORE_SET - present_core)
+            require(
+                not missing_compact,
+                f"{core_path}: Qwen4 MoE FITQ 2.0 / compact core requires all {len(EXPECTED_COMPACT_CORE_SET)} "
+                f"compact-core stage programs (missing: {missing_compact})",
+            )
         if require_spark or "spark" in roles_meta:
             spark_meta = roles_meta.get("spark")
             require(isinstance(spark_meta, dict), f"{kit_path}: missing attached Spark role receipt")
@@ -951,6 +960,126 @@ def verify_kit(
     return kit
 
 
+# Qwen4 MoE native FITQ 2.0 routed pair & Spark bank contract constants (#930).
+FITQ2_SPARK_WORLDS: dict[int, tuple[int, int, int, int]] = {
+    # world -> (ep_world, tp_world, intermediate_width, owned_experts)
+    1: (1, 1, 512, 256),
+    2: (1, 2, 256, 256),
+    4: (1, 4, 128, 256),
+    8: (2, 4, 128, 128),
+}
+FITQ2_RTX_WORLDS: dict[int, tuple[int, int]] = {
+    # rtx_ranks -> (intermediate_width, owned_experts)
+    1: (512, 256),
+    2: (256, 256),
+}
+FITQ2_LEGACY_SPARK_A8_PAIRS: frozenset[tuple[int, int]] = frozenset({
+    (2020, 2030),  # fq2+fq3
+    (4, 1046),     # t4+q4k6
+})
+FITQ2_DECODE_MAX_ROWS = 128
+
+
+def verify_fitq2_spark_bank(
+    *,
+    package_dir: Path,
+    bits: tuple[int, int],
+    spark_world: int,
+    rtx_world: int = 1,
+    capacities: tuple[int, ...] = (1, 16, 80, 128, 256, 1024, 2048, 2752, 4096),
+    require_spark_a8: bool = False,
+) -> dict:
+    """Verify an installed Qwen4 MoE native FITQ 2.0 EXL3 package directory (CPU only).
+
+    Enforces:
+    - `fitq_srow_bytes == 4` (FP32 row scales), `codebook == "fitq"`, `hidden == 2048`, `top_k == 8`
+    - `1, 2, 4, 8` Sparks (`8` Sparks = EP2xTP4 width=128, experts=128; uneven worlds refused)
+    - `1, 2` RTX coordinator layouts (`rtx-tp1`, `rtx-tp2`) when `rtx_world > 0`
+    - Strict batch-invariant decode (`capacity <= 128` strictly A16)
+    - `#31367` Spark A16 policy: refuses forced `require_spark_a8=True` on general FITQ pairs
+      outside shipped legacy `(2020, 2030)` and `(4, 1046)`.
+    """
+    require(spark_world in FITQ2_SPARK_WORLDS,
+            f"unsupported Qwen4 MoE FITQ 2.0 Spark world {spark_world} (supported: {sorted(FITQ2_SPARK_WORLDS)})")
+    require(rtx_world == 0 or rtx_world in FITQ2_RTX_WORLDS,
+            f"unsupported Qwen4 MoE FITQ 2.0 RTX world {rtx_world} (supported: 0, 1, 2)")
+    require(len(bits) == 2 and bits[0] != bits[1], f"FITQ 2.0 requires two distinct decoder tiers, got {bits}")
+    if require_spark_a8:
+        require(
+            tuple(bits) in FITQ2_LEGACY_SPARK_A8_PAIRS,
+            f"Spark FITQ A8 prefill is unsupported for general pair {bits} (#31367; "
+            f"restricted to {sorted(FITQ2_LEGACY_SPARK_A8_PAIRS)})",
+        )
+    require(package_dir.is_dir(), f"missing Qwen4 MoE FITQ 2.0 package directory {package_dir}")
+
+    checked_layouts: list[str] = []
+
+    def _check_manifest(path: Path, *, compute: list[int], sms: int | None, width: int, experts: int,
+                        output_dtype: str, cap: int, expect_a8: bool, is_spark: bool) -> None:
+        require(path.is_file(), f"missing FITQ 2.0 manifest {path}")
+        meta = json.loads(path.read_text(encoding="utf-8"))
+        require(meta.get("codebook") == "fitq", f"{path}: expected codebook='fitq'")
+        require(meta.get("fitq_srow_bytes") == 4, f"{path}: FITQ 2.0 requires fitq_srow_bytes=4")
+        require(meta.get("bits") == list(bits), f"{path}: bits {meta.get('bits')} != {list(bits)}")
+        require(meta.get("hidden") == 2048 and meta.get("top_k") == 8, f"{path}: Qwen4 MoE hidden/top_k mismatch")
+        require(meta.get("intermediate") == width and width >= 128 and width % 128 == 0,
+                f"{path}: intermediate {meta.get('intermediate')} != {width} (H128-aligned)")
+        require(meta.get("experts") == experts, f"{path}: experts {meta.get('experts')} != {experts}")
+        require(meta.get("output_dtype") == output_dtype, f"{path}: output_dtype != {output_dtype}")
+        require(meta.get("capacity") == cap, f"{path}: capacity != {cap}")
+        require(meta.get("descriptor_rows", 3) == 3, f"{path}: FITQ 2.0 forbids compact descriptor_rows")
+        require(not meta.get("row_addresses", False), f"{path}: FITQ 2.0 forbids row_addresses")
+        if is_spark or "compute" in meta:
+            require(meta.get("compute") == compute, f"{path}: compute {meta.get('compute')} != {compute}")
+        if sms is not None:
+            require(meta.get("sms") == sms, f"{path}: sms {meta.get('sms')} != {sms}")
+        is_a8 = meta.get("activations", "a16") == "a8"
+        if cap <= FITQ2_DECODE_MAX_ROWS:
+            require(not is_a8, f"{path}: decode capacity m{cap} must run A16 (batch-invariant)")
+        require(is_a8 == expect_a8, f"{path}: activations a8={is_a8} != expected {expect_a8}")
+        if expect_a8 and is_spark:
+            ws = meta.get("fitq_ws_a8") or {}
+            require(ws.get("shared_fc1_rotation") is True, f"{path}: Spark A8 requires shared_fc1_rotation=true")
+
+    if rtx_world > 0:
+        width, experts = FITQ2_RTX_WORLDS[rtx_world]
+        layout = f"rtx-tp{rtx_world}"
+        for cap in capacities:
+            _check_manifest(
+                package_dir / layout / f"m{cap}" / "v41_exl3.json",
+                compute=[12, 0], sms=None, width=width, experts=experts,
+                output_dtype="fp32", cap=cap, expect_a8=False, is_spark=False,
+            )
+        checked_layouts.append(layout)
+
+    _ep, _tp, spark_width, spark_experts = FITQ2_SPARK_WORLDS[spark_world]
+    for rank in range(spark_world):
+        layout = f"tp{spark_world}-rank{rank}"
+        for cap in capacities:
+            _check_manifest(
+                package_dir / layout / f"m{cap}" / "v41_exl3.json",
+                compute=[12, 1], sms=48, width=spark_width, experts=spark_experts,
+                output_dtype="bf16", cap=cap, expect_a8=False, is_spark=True,
+            )
+            if require_spark_a8 and cap > FITQ2_DECODE_MAX_ROWS:
+                _check_manifest(
+                    package_dir / layout / f"m{cap}-a8" / "v41_exl3.json",
+                    compute=[12, 1], sms=48, width=spark_width, experts=spark_experts,
+                    output_dtype="bf16", cap=cap, expect_a8=True, is_spark=True,
+                )
+        checked_layouts.append(layout)
+
+    return {
+        "bits": list(bits),
+        "spark_world": spark_world,
+        "spark_width": spark_width,
+        "spark_experts": spark_experts,
+        "rtx_world": rtx_world,
+        "layouts": checked_layouts,
+        "spark_a8": require_spark_a8,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
@@ -977,6 +1106,7 @@ def main(argv: list[str] | None = None) -> int:
     ver.add_argument("--native-lib", type=Path)
     ver.add_argument("--sparkinfer-lock", type=Path)
     ver.add_argument("--require-spark", action="store_true")
+    ver.add_argument("--require-compact-core", action="store_true")
 
     args = parser.parse_args(argv)
     try:
@@ -1005,6 +1135,7 @@ def main(argv: list[str] | None = None) -> int:
                 native_lib_path=args.native_lib,
                 sparkinfer_lock_path=args.sparkinfer_lock,
                 require_spark=args.require_spark,
+                require_compact_core=args.require_compact_core,
             )
     except (OSError, ValueError, KeyError, json.JSONDecodeError) as error:
         print(f"qwen4moe ProgramKit error: {error}", file=sys.stderr)
