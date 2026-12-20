@@ -805,7 +805,7 @@ fn launch_proj_split(
             (1, Some(header)) => linear.launch_live(rows, input, out_bf16, scratch, Some(header), r.stream.raw),
             (1, None) => native.launch_target(linear, rows, phase, input, out_bf16, r.stream.raw),
             (_, Some(header)) => linear.partial_live(rows, input, out_f32, scratch, Some(header), r.stream.raw),
-            (_, None) => linear.partial(rows, phase, input, out_f32, scratch, r.stream.raw),
+            (_, None) => native.launch_target_partial(linear, rows, phase, input, out_f32, r.stream.raw),
         };
     }
     let out = if gpus == 1 { out_bf16 } else { out_f32 };

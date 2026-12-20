@@ -711,7 +711,7 @@ fn hy4_compact_core_trellis_side_is_output_on_tp1_and_input_on_tp2() {
 }
 
 #[test]
-fn hy4_mul1_prefill_requires_tp1_and_matching_programs_and_rows() {
+fn hy4_mul1_prefill_requires_matching_ranks_programs_and_rows() {
     use crate::families::hy4_common::prefill::TargetPrefill;
     use cuteafd_loader_placement::formats::mul1_prefill::{Precision, COUNTERS, ROUTE_MIN_ROWS, SCRATCH};
     let dir = synthetic_hy4_snapshot(true, Some(8));
@@ -738,7 +738,11 @@ fn hy4_mul1_prefill_requires_tp1_and_matching_programs_and_rows() {
     assert!(a8.chain_rows(1, rows + 1, 128).is_err());
     a8.check_target(core).unwrap();
     assert!(a8.check_target(&tp2[0].core).is_err());
-    assert!(TargetPrefill::qualify(&tp2[0].core, rows, 188, Precision::A8, &manifest).is_err());
+    let split = TargetPrefill::qualify(&tp2[0].core, rows, 188, Precision::A8, &manifest).unwrap();
+    split.check_target(&tp2[1].core).unwrap();
+    assert_eq!(split.chain_rows(2, rows, 128).unwrap(), 128);
+    assert!(split.chain_rows(1, rows, 128).is_err());
+    assert_eq!(split.owner().bytes().unwrap().iter().map(|item| item.0).collect::<Vec<_>>(), [SCRATCH, COUNTERS]);
     assert!(TargetPrefill::qualify(core, rows, 188, Precision::A8, &serde_json::Value::Null).is_err());
     let owners = a8.owner().bytes().unwrap();
     assert_eq!(owners.iter().map(|item| item.0).collect::<Vec<_>>(), [SCRATCH, COUNTERS]);

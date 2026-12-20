@@ -41,13 +41,21 @@ pub struct Launch {
 /// What the GEMM writes: BF16 or F32 rows with the output transform and `svh` applied, or the raw F32 accumulator of an
 /// input half of a TP2 split that reduces in F32 before its output transform (`trellis_output`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Output { Bf16, F32, RawF32 }
+pub enum Output {
+    Bf16,
+    F32,
+    /// The prefill owner provides the raw partial until its next launch.
+    RawF32,
+    /// The caller supplies a separate reduction plane with its own lifetime.
+    /// Same GEMM ABI as RawF32, without a result allocation in this owner.
+    CallerRawF32,
+}
 impl Output {
     pub const fn as_str(self) -> &'static str {
-        match self { Self::Bf16 => "bf16", Self::F32 => "f32", Self::RawF32 => "raw_f32" }
+        match self { Self::Bf16 => "bf16", Self::F32 => "f32", Self::RawF32 | Self::CallerRawF32 => "raw_f32" }
     }
     /// Bytes of one output element.
-    pub const fn bytes(self) -> usize { match self { Self::Bf16 => 2, Self::F32 | Self::RawF32 => 4 } }
+    pub const fn bytes(self) -> usize { match self { Self::Bf16 => 2, Self::F32 | Self::RawF32 | Self::CallerRawF32 => 4 } }
 }
 
 /// The activations of a prefill unit: 16-bit, or INT8 per (row, K128) (`EXL3_PREFILL`).
@@ -132,6 +140,8 @@ impl Dense {
     pub fn new(k: usize, n: usize, bits: usize, side: usize, output: Output) -> Result<Self> {
         ensure!(k > 0 && n > 0 && k % 128 == 0 && n % 128 == 0 && matches!(bits, 3 | 4 | 5 | 6 | 8) && matches!(side, 1 | 2),
             "MUL1 dense prefill takes 128-multiple K{k} N{n}, 3/4/5/6/8 bits and side 1 or 2 (bits {bits}, side {side})");
+        ensure!(output != Output::CallerRawF32 || side == 2,
+            "caller-owned raw MUL1 partials require a TP2 input split");
         Ok(Self { k, n, bits, side, output })
     }
 
@@ -217,7 +227,8 @@ pub fn scratch_bytes(matrices: &[Dense], capacity: usize, sms: usize, precision:
 }
 
 /// Bytes of the F32 rows a [`Output::RawF32`] matrix of the owner leaves for its caller to reduce across ranks: the
-/// widest such matrix at the row capacity (0 without one).
+/// widest such matrix at the row capacity (0 without one). CallerRawF32
+/// matrices already have their destination charged to the reducer.
 pub fn result_bytes(matrices: &[Dense], capacity: usize) -> Result<usize> {
     matrices.iter().filter(|matrix| matrix.output == Output::RawF32).try_fold(0, |most, matrix| Ok(most.max(
         align(capacity.checked_mul(matrix.n).and_then(|n| n.checked_mul(4)).context("MUL1 prefill result overflow")?))))
@@ -406,5 +417,21 @@ mod tests {
         assert_eq!(names(Precision::A8), ["v41_h128_quant_a8", "v41_prefill_a8_k6_s1_bf16"]);
         assert_eq!(names(Precision::A16), ["v41_h128_ingress_bf16", "v41_mul1_unpack_k6_s1", "v41_prefill_a16_k6_s1_bf16",
             "v41_prefill_unpacked_bf16", "v41_staged_ingress"]);
+    }
+
+    #[test]
+    fn caller_partial_has_the_same_raw_programs_without_an_owned_result() -> Result<()> {
+        assert!(Dense::new(2048, 4096, 8, 1, Output::CallerRawF32).is_err());
+        let caller = Dense::new(2048, 4096, 8, 2, Output::CallerRawF32)?;
+        let owned = Dense { output: Output::RawF32, ..caller };
+        for precision in [Precision::A16, Precision::A8] {
+            for rows in [1, ROUTE_MIN_ROWS, 4096] {
+                assert_eq!(caller.launches(rows, 188, precision), owned.launches(rows, 188, precision));
+            }
+            let mut expected = owner_bytes(&[owned], ROUTE_MIN_ROWS, 188, precision)?;
+            assert_eq!(expected.pop(), Some((RESULT, ROUTE_MIN_ROWS * 4096 * 4)));
+            assert_eq!(owner_bytes(&[caller], ROUTE_MIN_ROWS, 188, precision)?, expected);
+        }
+        Ok(())
     }
 }

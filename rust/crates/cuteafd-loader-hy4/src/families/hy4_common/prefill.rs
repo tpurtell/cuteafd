@@ -1,4 +1,4 @@
-//! TP1 target prefill for qualification. The serving policy still uses the
+//! TP1 and TP2 target prefill for qualification. The serving policy still uses the
 //! legacy chain until per-family fidelity and device measurements are in.
 use super::HEAD_STEM;
 use anyhow::{ensure, Result};
@@ -21,17 +21,21 @@ fn matrices(core: &BTreeMap<String, CoreWeightLayout>) -> Result<Vec<Dense>> {
         ensure!(
             w.codebook == Exl3Codebook::Mul1
                 && w.rotation == 128
-                && w.ranks == 1
-                && w.side == TrellisSide::Output
+                && matches!(w.ranks, 1 | 2)
+                && (w.side == TrellisSide::Output || w.ranks == 2)
                 && matches!(w.width(), 6 | 8),
-            "{stem}: Hy4 target prefill requires TP1 MUL1 K6/K8 over H128"
+            "{stem}: Hy4 target prefill requires MUL1 K6/K8 over H128"
         );
+        let (side, output) = match w.side {
+            TrellisSide::Output => (1, Output::Bf16),
+            TrellisSide::Input => (2, Output::CallerRawF32),
+        };
         body.push(Dense::new(
             w.shape[1],
             w.shape[0],
             w.width(),
-            1,
-            Output::Bf16,
+            side,
+            output,
         )?);
     }
     body.sort();
@@ -41,7 +45,7 @@ fn matrices(core: &BTreeMap<String, CoreWeightLayout>) -> Result<Vec<Dense>> {
 
 impl TargetPrefill {
     /// Explicit qualification only. The head and DFly2 retain their own owners.
-    /// TP2 needs the raw result in its wave's existing reduction plane.
+    /// TP2 leaves raw results in its existing rank and wave reduction planes.
     pub fn qualify(
         core: &BTreeMap<String, CoreWeightLayout>,
         rows: usize,
@@ -72,13 +76,64 @@ impl TargetPrefill {
     /// A8 routes every prefill row. A16 can still use the chain for an
     /// entire unit (for example on a down projection).
     pub fn chain_rows(&self, ranks: usize, unit: usize, decode: usize) -> Result<usize> {
+        let split = self.0.matrices.iter().any(|m| m.output == Output::CallerRawF32);
         ensure!(
-            ranks == 1 && unit == self.0.capacity && decode > 0,
-            "Hy4 MUL1 prefill owner does not match TP1 unit and decode capacities"
+            ranks == (if split { 2 } else { 1 }) && unit == self.0.capacity && decode > 0,
+            "Hy4 MUL1 prefill owner does not match rank, unit and decode capacities"
         );
         Ok(match self.0.precision {
             Precision::A8 => decode,
             Precision::A16 => unit.max(decode),
         })
     }
+}
+
+#[test]
+#[ignore = "reads installed Hy4 and Hy4 Flash MC headers via CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
+fn installed_hy4_mul1_prefill_uses_the_rank_and_wave_tp2_outputs() -> Result<()> {
+    use cuteafd_loader_placement::placement::AttentionPlacement;
+    use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
+    let home = std::path::PathBuf::from(std::env::var("CUTEAFD_DEPLOYMENT_TEST_HF_HOME")?).join("hub");
+    let abi: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../cuteafd-daemon-shared/src/shared/dense_trellis/v41_core_abi.json"
+    ))?;
+    let package = serde_json::json!({"families": {"dense_trellis_k6": {
+        "v41_programs": abi.as_object().unwrap().keys().collect::<Vec<_>>()
+    }}});
+    let verify = |a: &BTreeMap<String, CoreWeightLayout>, b: &BTreeMap<String, CoreWeightLayout>| -> Result<()> {
+        for precision in [Precision::A8, Precision::A16] {
+            let plan = TargetPrefill::qualify(a, 2048, 188, precision, &package)?;
+            plan.check_target(b)?;
+            assert_eq!(plan.chain_rows(2, 2048, 128)?, if precision == Precision::A8 { 128 } else { 2048 });
+            assert_eq!(plan.owner().bytes()?.iter().map(|item| item.0).collect::<Vec<_>>(),
+                [mul1_prefill::SCRATCH, mul1_prefill::COUNTERS]);
+            for stem in [
+                "model.layers.0.self_attn.o_proj",
+                "model.layers.0.mlp.down_proj",
+                "model.layers.1.mlp.shared_experts.down_proj",
+            ] {
+                let w = &a[stem];
+                let raw = Dense::new(w.shape[1], w.shape[0], w.width(), 2, Output::CallerRawF32)?;
+                assert!(plan.owner().matrices.contains(&raw), "{stem}");
+                assert_eq!(plan.owner().runs(raw, 2048), raw.routes(precision, 2048));
+            }
+        }
+        Ok(())
+    };
+    for view in [CoreView::K6Compact, CoreView::K8Compact] {
+        let snapshot = home.join("models--wrldsuksgo2mars--Hy4-EXL3-K4-MC/snapshots/67346c4bdee2d8694606b4b4db9a96442e8667b7");
+        let cp = Checkpoint::open_view(&CheckpointView::select(&snapshot, view)?)?;
+        let model = crate::plan::families::hy4::Model::open(&cp)?;
+        let modes = crate::placement::families::hy4::layer_modes(&model.cfg, 2, AttentionPlacement::Context);
+        let ranks = crate::families::hy4::weight_layout::target_arenas(&cp, &model.cfg, &model.core, &modes, 2)?;
+        verify(&ranks[0].core, &ranks[1].core)?;
+
+        let snapshot = home.join("models--wrldsuksgo2mars--Hy4-flash-EXL3-K4-MC/snapshots/cc72179113573d751ed3245e3e58d3640694378d");
+        let cp = Checkpoint::open_view(&CheckpointView::select(&snapshot, view)?)?;
+        let model = crate::plan::families::hy4_flash::Model::open(&cp)?;
+        let modes = crate::placement::families::hy4_flash::layer_modes(&model.cfg, 2, AttentionPlacement::Context);
+        let ranks = crate::families::hy4_flash::weight_layout::target_arenas(&cp, &model.cfg, &model.core, &modes, 2)?;
+        verify(&ranks[0].core, &ranks[1].core)?;
+    }
+    Ok(())
 }

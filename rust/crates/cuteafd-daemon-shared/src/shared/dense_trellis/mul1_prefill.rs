@@ -54,6 +54,20 @@ pub fn matrix(weights: &CoreWeights<'_>, output: Output) -> Option<Dense> {
     Dense::new(k, n, weights.width(), side, output).ok()
 }
 
+fn check_caller_partial(matrix: Dense, rows: usize, input: Buffer, output: Buffer) -> Result<()> {
+    let (x, y) = (input.ptr as usize, output.ptr as usize);
+    let end = |base: usize, width: usize, element: usize| {
+        rows.checked_mul(width).and_then(|n| n.checked_mul(element)).and_then(|n| base.checked_add(n))
+            .context("MUL1 caller partial address overflow")
+    };
+    let (x_end, y_end) = (end(x, matrix.k, 2)?, end(y, matrix.n, 4)?);
+    ensure!(matrix.side == 2 && x != 0 && y != 0 && y % 16 == 0
+        && input.bytes >= x_end - x && output.bytes >= y_end - y
+        && (x_end <= y || y_end <= x),
+        "MUL1 TP2 partial requires a distinct aligned caller output");
+    Ok(())
+}
+
 /// The device memory one owner's matrices share: exactly the plan's [`OwnerLayout`].
 pub struct Mul1PrefillScratch<'a> {
     device: Device<'a>,
@@ -144,7 +158,9 @@ impl<'a> Mul1Prefill<'a> {
     pub fn runs(&self, matrix: Dense, rows: usize) -> bool { self.scratch.layout.runs(matrix, rows) }
 
     /// A prefill unit of `rows` rows of `input` through `weights` into `output`: rows with the output transform applied
-    /// for [`Output::Bf16`]/[`Output::F32`], this rank's raw F32 partial for [`Output::RawF32`]. Enqueues only.
+    /// for [`Output::Bf16`]/[`Output::F32`], or this rank's raw F32 partial.
+    /// For [`Output::CallerRawF32`] the caller keeps its reduction plane
+    /// alive until both the peer transfer and local reduction have finished.
     ///
     /// # Safety
     /// `input`, `output` and the weights live on the owner's device through the stream's completion and every captured
@@ -156,6 +172,9 @@ impl<'a> Mul1Prefill<'a> {
         ensure!(self::matrix(weights, matrix.output) == Some(matrix), "MUL1 weights are not a {matrix:?}");
         ensure!((1..=self.scratch.layout.capacity).contains(&rows), "a prefill unit of {rows} rows outside an owner of {}",
             self.scratch.layout.capacity);
+        if matrix.output == Output::CallerRawF32 {
+            check_caller_partial(matrix, rows, input, output)?;
+        }
         let device = self.scratch.device.id;
         ensure!(input.bytes >= rows * matrix.k * 2 && output.bytes >= rows * matrix.n * matrix.output.bytes()
             && [input, output, weights.payload.buffer].iter().all(|plane| plane.device_id == device),
@@ -269,5 +288,21 @@ mod tests {
         }
         let generic = core_abi().keys().filter(|name| !name.contains("wo_a")).cloned().collect::<std::collections::BTreeSet<_>>();
         assert_eq!(seen, generic);
+    }
+
+    #[test]
+    fn caller_raw_partial_accepts_adjacent_planes_and_refuses_alias_or_short_output() -> Result<()> {
+        let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        let device = Device { library: &library, id: 0 };
+        let arena = Allocation::aligned_64k(device, 2048, Tag::workspace("test/mul1-partial"))?;
+        let input = prefix::view(arena.buffer, 0, 512)?;
+        let output = prefix::view(arena.buffer, 512, 1024)?;
+        let matrix = Dense::new(256, 256, 6, 2, Output::CallerRawF32)?;
+        check_caller_partial(matrix, 1, input, output)?;
+        assert!(check_caller_partial(matrix, 1, input, prefix::view(arena.buffer, 496, 1024)?).is_err());
+        assert!(check_caller_partial(matrix, 1, input, prefix::view(arena.buffer, 512, 512)?).is_err());
+        assert!(check_caller_partial(matrix, 1, input, prefix::view(arena.buffer, 516, 1024)?).is_err());
+        Ok(())
     }
 }

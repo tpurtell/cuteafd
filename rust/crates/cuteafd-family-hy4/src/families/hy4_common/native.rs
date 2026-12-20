@@ -29,6 +29,7 @@ use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, DecodeStepHeaderDeviceRef, Nati
 use cuteafd_loader_hy4::families::hy4_common::HEAD_STEM;
 use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
 use cuteafd_loader_placement::formats::mul1_routes::Mul1DenseMatrix;
+use cuteafd_loader_placement::formats::mul1_prefill::{Output, Precision};
 use cuteafd_loader_placement::{formats::native_attention::Fp8Role, formats::native_attention::NativeLayout};
 use cuteafd_loader_placement::{formats::trellis_core::CoreProjection, formats::trellis_core::CoreSplit, formats::trellis_core::CoreWeightLayout as SharedCoreWeightLayout, formats::trellis_core::ProjectionScratchLayout};
 use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
@@ -713,14 +714,17 @@ impl<'a> Hy4NativeScratch<'a> {
         core: &Hy4NativeCore<'a>,
         plan: &cuteafd_loader_hy4::families::hy4_common::prefill::TargetPrefill,
     ) -> Result<()> {
-        use cuteafd_loader_placement::formats::mul1_prefill::Output;
         let mut matrices = Vec::new();
         for (stem, linear) in &core.linears {
             if stem == HEAD_STEM { continue; }
             let Hy4NativeLinear::Trellis { weights, .. } = linear else {
                 bail!("{stem}: Hy4 MUL1 prefill requires trellis weights");
             };
-            matrices.push(matrix(weights, Output::Bf16).context("Hy4 target requires MUL1 H128")?);
+            let kind = match weights.side {
+                TrellisSide::Input => Output::CallerRawF32,
+                TrellisSide::Output => Output::Bf16,
+            };
+            matrices.push(matrix(weights, kind).context("Hy4 target requires MUL1 H128")?);
         }
         matrices.sort();
         matrices.dedup();
@@ -736,23 +740,48 @@ impl<'a> Hy4NativeScratch<'a> {
         &self, linear: &Hy4NativeLinear<'a>, rows: usize, phase: StepPhase,
         input: Buffer, output: Buffer, stream: *mut c_void,
     ) -> Result<()> {
-        use cuteafd_loader_placement::formats::mul1_prefill::{Output, Precision};
+        if self.try_prefill(linear, rows, phase, input, output, Output::Bf16, stream)? {
+            return Ok(());
+        }
+        let scratch = self.scratch.as_ref().context("Hy4 native core missing scratch")?;
+        linear.launch(rows, phase, input, output, scratch, stream)
+    }
+
+    /// Input splits write to delta_f32 for attention and dense FFN, and to
+    /// each wave's shared_f32 for deferred shared experts. The exchange,
+    /// ordered F32 sum and single output transform still consume those planes.
+    pub fn launch_target_partial(
+        &self, linear: &Hy4NativeLinear<'a>, rows: usize, phase: StepPhase,
+        input: Buffer, output: Buffer, stream: *mut c_void,
+    ) -> Result<()> {
+        if self.try_prefill(linear, rows, phase, input, output, Output::CallerRawF32, stream)? {
+            return Ok(());
+        }
+        let scratch = self.scratch.as_ref().context("Hy4 native core missing scratch")?;
+        linear.partial(rows, phase, input, output, scratch, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_prefill(
+        &self, linear: &Hy4NativeLinear<'a>, rows: usize, phase: StepPhase,
+        input: Buffer, output: Buffer, kind: Output, stream: *mut c_void,
+    ) -> Result<bool> {
         if let (StepPhase::Prefill, Some(owner)) = (phase, &self.prefill) {
             let Hy4NativeLinear::Trellis { weights, .. } = linear else {
                 bail!("Hy4 prefill projection is not a trellis matrix");
             };
-            let dense = matrix(weights, Output::Bf16).context("Hy4 prefill requires MUL1 H128")?;
+            let dense = matrix(weights, kind).context("Hy4 prefill requires a matching MUL1 H128 projection")?;
             ensure!(rows <= owner.layout().capacity, "Hy4 prefill exceeds the admitted rows");
             if owner.runs(dense, rows) {
                 // SAFETY: each rank serializes target launches on its stream. Its
                 // weight arena and distinct input, output and owner buffers live
                 // until the stream drains, including across wave handoffs.
-                return unsafe { owner.launch(dense, rows, input, weights, output, stream) };
+                unsafe { owner.launch(dense, rows, input, weights, output, stream)? };
+                return Ok(true);
             }
             ensure!(owner.precision() == Precision::A16, "Hy4 A8 prefill cannot fall back to the chain");
         }
-        let scratch = self.scratch.as_ref().context("Hy4 native core missing scratch")?;
-        linear.launch(rows, phase, input, output, scratch, stream)
+        Ok(false)
     }
 
     pub fn inventory(&self, inventory: &mut Inventory<'_>, gpu: usize) -> Result<()> {
