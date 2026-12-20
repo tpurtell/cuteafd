@@ -11,7 +11,7 @@ use cuteafd_core::memory_layout::Category;
 use cuteafd_engine::media::MediaChunk;
 use cuteafd_ffi::vision::EmbeddingInjection;
 use cuteafd_loader_io::shared::token_table::METADATA_SM_COPY_BYTES;
-use cuteafd_loader_ling3::families::ling3::workspace::{IMAGE_UPLOAD_OWNER, image_uploads};
+use cuteafd_loader_ling3::families::ling3::workspace::{IMAGE_INDEX_BYTES, IMAGE_UPLOAD_OWNER, image_uploads};
 use cuteafd_loader_placement::placement::planner::{Allocation, Location};
 
 pub(super) struct Scatter<'a> {
@@ -76,14 +76,13 @@ impl<'a> Scatter<'a> {
         chunk: &MediaChunk,
         rows: usize,
     ) -> Result<()> {
-        const INDEX_BYTES: usize = std::mem::size_of::<u32>();
         let count = chunk.indices.len();
         let width = self.hidden;
         ensure!(
             count > 0
                 && count <= rows
                 && count
-                    .checked_mul(INDEX_BYTES)
+                    .checked_mul(IMAGE_INDEX_BYTES)
                     .is_some_and(|n| n <= METADATA_SM_COPY_BYTES)
                 && rows <= ws.rows
                 && chunk.indices.windows(2).all(|p| p[0] < p[1])
@@ -93,7 +92,7 @@ impl<'a> Scatter<'a> {
             "Ling image rows outside singleton prefill"
         );
         let features = ws.rows("x", 0, count, width, 2)?;
-        let indices = ws.rows("stage", 0, count, 1, INDEX_BYTES)?;
+        let indices = ws.rows("stage", 0, count, 1, IMAGE_INDEX_BYTES)?;
         let output = ws.rows("hidden", 0, rows, width, 2)?;
         let index_bytes: Vec<_> = chunk.indices.iter().copied().flat_map(u32::to_le_bytes).collect();
         stream.device.run(|| {

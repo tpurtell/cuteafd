@@ -19,6 +19,9 @@ use super::config::Ling3Config;
 
 pub const IMAGE_UPLOAD_OWNER: &str = "ling3.r0.image_uploads";
 
+/// Bytes per little-endian row index in the image scatter ABI.
+pub const IMAGE_INDEX_BYTES: usize = std::mem::size_of::<u32>();
+
 /// One fully occupied unit per wave slot. Each bounded fragment has its
 /// own completion record and always follows the mapped SM copy path.
 pub fn image_uploads(hidden: usize, rows: u64, waves: u64) -> Result<cuteafd_loader_io::shared::token_table::UploadShape> {
@@ -29,7 +32,7 @@ pub fn image_uploads(hidden: usize, rows: u64, waves: u64) -> Result<cuteafd_loa
     let features = hidden.checked_mul(rows * 2).context("Ling image staging overflow")?;
     let mut shape = UploadShape::default();
     shape.append(&[LIMIT], (features / LIMIT).checked_mul(waves).context("Ling image fragment count")?)?;
-    shape.append(&[features % LIMIT, rows * 4], waves)?;
+    shape.append(&[features % LIMIT, rows * IMAGE_INDEX_BYTES], waves)?;
     Ok(shape)
 }
 
