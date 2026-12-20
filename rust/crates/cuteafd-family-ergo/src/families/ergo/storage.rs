@@ -84,16 +84,16 @@ pub struct Sequence<'p> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Metadata {
     staging_slots: Option<Vec<i32>>,
-    pub positions: Vec<i64>,
-    pub ring_slots: Vec<i64>,
-    pub seq_first: Vec<i32>,
-    pub page_slots: Vec<i64>,
-    pub step_slots: Vec<i64>,
-    pub page_table: Vec<i32>,
+    positions: Vec<i64>,
+    ring_slots: Vec<i64>,
+    seq_first: Vec<i32>,
+    page_slots: Vec<i64>,
+    step_slots: Vec<i64>,
+    page_table: Vec<i32>,
     // The positive admitted pitch is the physical extent in both modes.
-    // The FFI maps shared prefill to native address pitch zero.
-    pub table_stride: usize,
-    pub shared: bool,
+    // Ordinary attention maps shared prefill to native address pitch zero.
+    table_stride: usize,
+    shared: bool,
 }
 impl Metadata {
     pub fn build(
@@ -198,11 +198,11 @@ impl Metadata {
                         + (p % PAGE_ROWS as usize) as i64,
                 );
                 out.step_slots.push(i64::try_from(out.step_slots.len())?);
-                if !prefill {
+                if !prefill || layout.staging.is_some() {
                     out.page_table.extend_from_slice(&table);
                 }
             }
-            if prefill {
+            if prefill && layout.staging.is_none() {
                 out.page_table.extend_from_slice(&table);
             }
         }
@@ -267,7 +267,7 @@ impl Metadata {
     }
 }
 
-/// The writer takes all row addresses from one successful scheduler upload.
+/// Both attention kernels take their addresses from the same ordered upload.
 pub(super) struct BmsStep {
     staging: cuteafd_core::BmsStaging,
     phase: Phase,
@@ -275,6 +275,8 @@ pub(super) struct BmsStep {
     positions: Buffer,
     page_slots: Buffer,
     staging_slots: Buffer,
+    pub(super) page_table: Buffer,
+    pub(super) table_stride: usize,
 }
 
 impl BmsStep {
@@ -378,6 +380,22 @@ impl<'a> StepStorage<'a> {
             "Ergo metadata bank/phase mismatch"
         );
         m.check_staging(self.layout.staging)?;
+        if self.layout.staging.is_some() {
+            // Neither per-layer prefill seals nor post-commit decode seals are
+            // mounted yet. Never read an earlier page or leave a completed
+            // page unsealed, including a non-final unit of a longer call.
+            ensure!(m.positions.iter().all(|&p| (0..cuteafd_core::KV_BMS_SEAL_ROWS as i64 - 1).contains(&p)),
+                "Ergo BMS step needs page sealing");
+            ensure!(m.table_stride == self.layout.stride && m.page_table.len() == m.rows() * m.table_stride,
+                "Ergo BMS requires one page table per query");
+            let mut owners = HashSet::new();
+            for (row, &first) in m.seq_first.iter().enumerate() {
+                if first as usize == row {
+                    ensure!(owners.insert(m.page_table[row * m.table_stride]),
+                        "Ergo BMS sequences share a writable page");
+                }
+            }
+        }
         let device = self.backing.device;
         device.run(|| {
             let mut i64_bytes = Vec::new();
@@ -402,7 +420,7 @@ impl<'a> StepStorage<'a> {
                         .copy_h2d_reserved(buffer, &i64_bytes, stream)?;
                 }
             }
-            let page_table_bank = if m.shared && m.page_table.len() > m.table_stride {
+            let page_table_bank = if self.layout.staging.is_none() && m.shared && m.page_table.len() > m.table_stride {
                 self.layout.decode_bank()
             } else {
                 bank
@@ -432,6 +450,8 @@ impl<'a> StepStorage<'a> {
                 positions: self.plane(bank, "positions")?,
                 page_slots: self.plane(bank, "page_slots")?,
                 staging_slots: self.plane(bank, "staging_slots")?,
+                page_table: self.plane(bank, "page_table")?,
+                table_stride: self.layout.stride,
             })).transpose()
         })
     }

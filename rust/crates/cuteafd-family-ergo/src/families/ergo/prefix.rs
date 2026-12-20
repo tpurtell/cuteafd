@@ -165,6 +165,14 @@ impl<'a> RankCache<'a> {
             pages,
         })
     }
+    pub(super) fn bms_layout(&self, staging: Option<cuteafd_core::BmsStaging>, pages: usize)
+        -> Result<Option<cuteafd_core::GqaBmsKvLayout>>
+    {
+        let layout = self.layout.full_format.bms_layout();
+        ensure!(staging == self.layout.staging && staging.is_some() == layout.is_some()
+            && (staging.is_none() || self.pages == pages), "Ergo BMS cache and step geometry differ");
+        Ok(layout)
+    }
     /// Prepare the exact writer against this rank's page and open-page owners.
     /// Caller supplies lane-local inputs and workspaces. A sliding layer never
     /// indexes the dense list of full-attention staging planes.

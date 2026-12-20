@@ -9,7 +9,7 @@ use super::{
     operators::{CoordinatorCombine, Reply},
     prefix::{Placement, RankCache},
     scheduler::{Execution, DraftState, Shape, VerifyMode},
-    storage::{LaneStorage, Metadata, Sequence, StepStorage},
+    storage::{BmsStep, LaneStorage, Metadata, Sequence, StepStorage},
     weights::RankWeights,
 };
 use crate::shared::{
@@ -30,7 +30,7 @@ use crate::shared::{
 use anyhow::{Context, Result, ensure};
 use cuteafd_ffi::{
     CuteafdDeviceBuffer as Buffer, NativeLibrary,
-    ergo::{AttentionFullBatch, HEAD_DIM, SwaCommitBatch, TpCombineBatch},
+    ergo::{bms_post, bms_reader, AttentionFullBatch, HEAD_DIM, SwaCommitBatch, TpCombineBatch},
     programs::{Program, Programs, Scalar},
 };
 use cuteafd_loader_ergo::families::ergo::{
@@ -184,7 +184,61 @@ struct PackedSegment {
     rows: usize,
 }
 
+/// Exact TP1 programs bound once on the rank device. The ordinary attention
+/// owner continues to handle SWA and the public serving layouts.
+struct BmsAttention<'a> {
+    writer: bms_post::Writer<'a>,
+    reader: bms_reader::Reader<'a>,
+}
+
+impl<'a> BmsAttention<'a> {
+    fn load(programs: &'a Programs<'a>, layout: cuteafd_core::GqaBmsKvLayout) -> Result<Self> {
+        Ok(Self {
+            writer: bms_post::Writer::load(programs, layout)?,
+            reader: bms_reader::Reader::load(programs, layout)?,
+        })
+    }
+
+    /// # Safety
+    /// Keep the rank, cache, wave and uploaded bank alive on this stream
+    /// until both launches finish. The step must belong to this writer.
+    unsafe fn launch(
+        &self,
+        writer: &bms_post::Batch,
+        step: &BmsStep,
+        out: Buffer,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let reader = bms_reader::Batch {
+            shape: bms_reader::Shape {
+                layout: writer.layout,
+                rows: writer.post.rows,
+                table_stride: step.table_stride,
+                pages: writer.pages,
+                bank: writer.bank,
+            },
+            q: writer.post.query,
+            kv: writer.post.cache,
+            positions: writer.post.positions,
+            page_table: step.page_table,
+            out,
+            staging: writer.staging,
+            staging_slots: writer.staging_slots,
+            launch_rows: writer.launch_rows,
+        };
+        // Check even the reader's device and output before mutating KV.
+        self.reader.validate(&reader)?;
+        // SAFETY: upload rejects seal-dependent steps and aliased pages.
+        // The reader consumes exactly the preceding writer's open rows.
+        unsafe {
+            self.writer.launch(writer, stream)?;
+            self.reader.launch(&reader, stream)
+        }
+    }
+}
+
 struct Work {
+    bms_step: Option<BmsStep>,
     rows: usize,
     live_rows: usize,
     bank: usize,
@@ -232,6 +286,7 @@ pub struct Mounted<'r, 'a> {
     phases: ErgoPhases,
     /// The reply-reference host table, staging and gather; present iff a phase is referenced.
     reply_ref: Option<super::reply_ref::ReplyRefCombine<'a>>,
+    bms: Option<BmsAttention<'a>>,
     works: Vec<Option<Work>>,
     terminal: Terminal,
     // Pair channels alternate by operation ordinal, not by wave or row count.
@@ -288,6 +343,21 @@ impl<'r, 'a> Mounted<'r, 'a> {
                         && link.waves() == shape.waves),
             "Ergo mounted rank/transport extent"
         );
+        let bms = match caches[0].bms_layout(step.staging, physical_pages)? {
+            Some(layout) => {
+                ensure!(ranks.len() == 1 && graph_policies.is_none() && draft.is_none()
+                    && step.decode_rows <= cuteafd_core::KV_BMS_SEAL_ROWS
+                    && step.stride <= physical_pages,
+                    "Ergo BMS requires eager exact TP1 attention without speculation");
+                Some(ranks[0].device().run(|| BmsAttention::load(&programs[0], layout))?)
+            }
+            None => {
+                if ranks.len() == 2 {
+                    caches[1].bms_layout(None, physical_pages)?;
+                }
+                None
+            }
+        };
         // SAFETY: a wave's `expert_wire` is written only by its RouteQuant on the Spark
         // home's stream, inside `send`, and the shared scheduler gives a unit nothing
         // between its send and its land, also after a failure. The lane's backing is a
@@ -450,6 +520,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
             draft,
             phases: policy,
             reply_ref,
+            bms,
             works: (0..shape.waves).map(|_| None).collect(),
             terminal: Terminal::Live,
             attention_ordinal: 0,
@@ -752,14 +823,23 @@ impl<'r, 'a> Mounted<'r, 'a> {
             tokens
         };
         let rank = &self.ranks[0];
+        // Check sealing and writable ownership before enqueueing even the
+        // token upload. Preserve ordinary ranks' token-first upload order.
+        let bms_step = if self.bms.is_some() {
+            Some(rank.step.upload(bank, &metadata, rank.raw())?.context("Ergo BMS upload absent")?)
+        } else {
+            None
+        };
         // Only rank zero owns embedding; ordered upload source is reserved
         // once and can be reused only after the bound stream reaches it.
         let input = rank.p("token_ids", wave)?;
         let bytes: Vec<_> = upload_tokens.iter().flat_map(|t| t.to_ne_bytes()).collect();
         rank.device()
             .run(|| unsafe { self.library.copy_h2d_reserved(input, &bytes, rank.raw()) })?;
-        for r in &self.ranks {
-            r.step.upload(bank, &metadata, r.raw())?;
+        if bms_step.is_none() {
+            for r in &self.ranks {
+                r.step.upload(bank, &metadata, r.raw())?;
+            }
         }
         if live {
             ensure!(bank == self.step.decode_bank(), "Ergo live step outside the decode bank");
@@ -805,6 +885,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
             })
             .collect();
         self.works[wave] = Some(Work {
+            bms_step,
             rows,
             live_rows,
             bank,
@@ -850,6 +931,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
         segments: &[PackedSegment],
         shared: bool,
         full: bool,
+        bms: Option<(&BmsAttention<'a>, &BmsStep)>,
     ) -> Result<()> {
         let residual = r.p("residual", wave)?;
         let norm = r.p("normed", wave)?;
@@ -888,6 +970,14 @@ impl<'r, 'a> Mounted<'r, 'a> {
         let live = super::live_rows::current();
         r.device().run(|| unsafe {
             if full {
+                if let Some((programs, step)) = bms {
+                    ensure!(live.is_null(), "Ergo BMS cannot launch bucketed attention");
+                    // QKV projection has consumed normed. Reuse its BF16 plane
+                    // for the packed K/V rows until attention finishes on the
+                    // same rank stream, before any other wave can overwrite it.
+                    let writer = cache.bms_post_batch(layer, post, step, norm)?;
+                    return programs.launch(&writer, step, out, r.raw());
+                }
                 if shared && segments.len() > 1 {
                     ensure!(live.is_null(), "Ergo packed shared-table attention is prefill-only");
                     let page_table = r.m("page_table", decode_bank)?;
@@ -959,10 +1049,9 @@ impl<'r, 'a> Mounted<'r, 'a> {
         draft.taps.cast(self.library, plane, index, r.p("residual", wave)?, rows, r.raw())
     }
     fn attn(&mut self, layer: usize, wave: usize) -> Result<()> {
-        let (rows, bank, shared, segments, kind) = {
-            let work = self.work(wave)?;
-            (work.rows, work.bank, work.shared_table, work.segments.clone(), work.kind)
-        };
+        let work = self.work(wave)?;
+        let (rows, bank, shared, segments, kind) =
+            (work.rows, work.bank, work.shared_table, work.segments.clone(), work.kind);
         let decode_bank = self.step.decode_bank();
         let home = self.ranks.len() - 1;
         let q_row_bytes = (self.cfg.heads / self.ranks.len()) * HEAD_DIM * 2;
@@ -985,6 +1074,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
                     &segments,
                     shared,
                     full,
+                    self.bms.as_ref().zip(work.bms_step.as_ref()),
                 )?;
                 r.core.project(
                     kind,
@@ -1027,6 +1117,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
                     &segments,
                     shared,
                     full,
+                    None,
                 )?;
                 r.core.project(
                     kind,
@@ -2354,6 +2445,90 @@ mod tests {
     use super::{ExchangeStep, exchange_steps, sum_off_home};
     use crate::shared::prefill_pipeline::FfnRoute;
     use cuteafd_transport::ExpertV2SourceKind;
+
+    #[test]
+    fn bms_open_page_attention_uses_uploaded_packed_and_decode_tables() -> anyhow::Result<()> {
+        use super::*;
+        use cuteafd_core::GqaRowServingLayout::{I4m, I8, I8I4m};
+        use cuteafd_loader_ergo::families::ergo::{cache::ErgoCacheLayout, lane::LanePlanes};
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        fixture.configure_device_flags(&library, 0)?;
+        let mut entries: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../../cuteafd-ffi/tests/fixtures/ergo_bms_post_sm120.json"))?;
+        entries.extend(serde_json::from_str::<Vec<serde_json::Value>>(include_str!(
+            "../../../../cuteafd-ffi/tests/fixtures/ergo_bms_reader_sm120.json"))?);
+        fixture.register_programs(&library, &entries)?;
+        fixture.accept_program_launches(&library)?;
+        let programs = library.programs()?.with_manifest_value(serde_json::json!({"programs":entries}))?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let mut cfg = ErgoConfig::from_hf(&cuteafd_loader_placement::plan::testing::ergo_config())?;
+        cfg.layers = 8;
+        cfg.attention.truncate(cfg.layers);
+        let layer = cfg.attention.iter().rposition(|a| *a == ErgoAttention::Full).unwrap();
+        let lane = LaneStorage::allocate(device, LanePlanes::new(&cfg, 1, 128)?)?;
+        for full in [I4m, I8I4m] {
+            let layout = ErgoCacheLayout::for_bms_writer(&cfg, full, I8, 2, 64)?;
+            let cache = RankCache::allocate(device, &cfg, &layout, 2, 4)?;
+            let tables = cuteafd_loader_ergo::placement::families::ergo::step_tables(128, 64, 256, 1, &layout)?;
+            let storage = StepStorage::allocate(device, tables, stream.raw)?;
+            let kernels = BmsAttention::load(&programs, cache.bms_layout(tables.staging, 4)?.unwrap())?;
+            let a = Sequence { slot: 1, start: 0, rows: 2, pages: &[3], call_end: None };
+            let b = Sequence { slot: 0, rows: 1, pages: &[1], ..a };
+            let build = |seqs: &[Sequence<'_>], prefill| {
+                Metadata::build(&tables, seqs, cache.layout_ring_rows(), 2, 4, 256, prefill)
+            };
+            for invalid in [
+                build(&[Sequence { rows: 64, ..a }], true)?,
+                build(&[a, Sequence { pages: a.pages, ..b }], true)?,
+                build(&[Sequence { start: 64, pages: &[0, 3], ..a }], true)?,
+            ] {
+                assert!(storage.upload(0, &invalid, stream.raw).is_err());
+            }
+            let completing = build(&[Sequence { start: 63, ..b }], false)?;
+            assert!(storage.upload(tables.decode_bank(), &completing, stream.raw).is_err());
+            for prefill in [true, false] {
+                let bank = if prefill { 0 } else { tables.decode_bank() };
+                let metadata = build(&[a, b], prefill)?;
+                let step = storage.upload(bank, &metadata, stream.raw)?.unwrap();
+                let mut data = [0u8; 48];
+                stream.copy_d2h(&mut data, view(step.page_table, 0, 48)?)?;
+                assert_eq!(data, [3i32,-1,-1,-1,3,-1,-1,-1,1,-1,-1,-1]
+                    .into_iter().flat_map(i32::to_ne_bytes).collect::<Vec<_>>().as_slice());
+                let post = cuteafd_ffi::ergo::QkvPostBatch {
+                    rows: metadata.rows(), qkv: lane.plane("qkv", 0)?,
+                    q_weight: lane.plane("hidden", 0)?, k_weight: lane.plane("residual", 0)?,
+                    cos: lane.plane("hidden", 0)?, sin: lane.plane("residual", 0)?,
+                    query: lane.plane("q", 0)?, positions: Buffer::default(),
+                    slots: Buffer::default(), cache: Buffer::default(),
+                };
+                let writer = cache.bms_post_batch(layer, post, &step, lane.plane("normed", 0)?)?;
+                fixture.record_program_launches(&library)?;
+                // SAFETY: the recorder uses live rank allocations and reads no model data.
+                unsafe {
+                    assert!(kernels.launch(&writer, &step, Buffer::default(), stream.raw).is_err());
+                    assert!(fixture.program_launches(&library)?.is_empty());
+                    kernels.launch(&writer, &step, lane.plane("attention", 0)?, stream.raw)?;
+                }
+                let launches = fixture.program_launches(&library)?;
+                assert_eq!(launches.len(), 2);
+                let (post, read) = (&launches[0], &launches[1]);
+                let bank_stride = layout.staging.unwrap().slot_bytes()? as u64 / 2;
+                let index = u32::from(full == I8I4m);
+                assert_eq!((post.index, read.index), (index, index + 2));
+                assert_eq!(post.scalars, [3, bank_stride, if prefill { writer.bank.channels as u64 } else { 0 }]);
+                assert_eq!(read.scalars, [3, 4, bank_stride]);
+                assert_eq!(read.ptrs[3], storage.plane(bank, "page_table")?.ptr as usize);
+                for (write, query) in [(7,0), (8,1), (3,2), (9,5), (10,6), (11,7)] {
+                    assert_eq!(post.ptrs[write], read.ptrs[query]);
+                }
+                stream.drain()?;
+            }
+        }
+        Ok(())
+    }
 
     /// F32 to BF16, nearest even, as the engine's one narrow per sum.
     fn narrow(value: f32) -> u32 {

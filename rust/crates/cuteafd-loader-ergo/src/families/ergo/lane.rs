@@ -55,7 +55,8 @@ impl StepTables {
     pub fn planes(&self, bank: usize) -> Vec<(&'static str, usize, usize)> {
         let decode = bank == self.decode_bank();
         let rows = if decode { self.decode_rows } else { self.rows };
-        let table_rows = if decode { self.decode_rows } else { 1 };
+        // The exact BMS reader has no shared-pitch mode, even in prefill.
+        let table_rows = if decode || self.staging.is_some() { rows } else { 1 };
         let extents = [
             rows * 8,
             rows * 8,
