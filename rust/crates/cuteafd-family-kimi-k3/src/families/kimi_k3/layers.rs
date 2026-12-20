@@ -885,16 +885,18 @@ impl crate::shared::latent_moe::LatentCoordinator for LocalLatent<'_, '_, '_, '_
     }
 
     fn on_skip_routed(&mut self, layer: usize) -> Result<()> {
+        let phase = self.binding.execution.usage_phase.get();
         let tally = self.binding.execution.expert_usage.as_ref().map(|usage|
-            usage.routes(self.binding.local[0].stream().device.id, layer, self.binding.execution.usage_phase.get())).transpose()?;
-        let _ = self.binding.local[0].route(layer, self.binding.rows, tally)?;
+            usage.routes(self.binding.local[0].stream().device.id, layer, phase)).transpose()?;
+        let _ = self.binding.local[0].route(layer, self.binding.rows, phase, tally)?;
         Ok(())
     }
 
     fn route(&mut self, layer: usize, _route: crate::shared::latent_moe::LatentExpertRoute) -> Result<Self::Routes> {
+        let phase = self.binding.execution.usage_phase.get();
         let tally = self.binding.execution.expert_usage.as_ref().map(|usage|
-            usage.routes(self.binding.local[0].stream().device.id, layer, self.binding.execution.usage_phase.get())).transpose()?;
-        self.binding.local[0].route_only(layer, self.binding.rows, tally)
+            usage.routes(self.binding.local[0].stream().device.id, layer, phase)).transpose()?;
+        self.binding.local[0].route_only(layer, self.binding.rows, phase, tally)
     }
 
     fn latent_down(&mut self, layer: usize, _route: crate::shared::latent_moe::LatentExpertRoute) -> Result<Self::LatentInput> {
@@ -986,14 +988,15 @@ impl crate::shared::latent_moe::LatentCoordinator for Tp2Latent<'_, '_, '_, '_> 
     }
 
     fn on_skip_routed(&mut self, layer: usize) -> Result<()> {
-        let _ = self.binding.local[self.owner].route(layer, self.binding.rows, None)?;
+        let _ = self.binding.local[self.owner].route(layer, self.binding.rows, self.binding.execution.usage_phase.get(), None)?;
         Ok(())
     }
 
     fn route(&mut self, layer: usize, _route: crate::shared::latent_moe::LatentExpertRoute) -> Result<Self::Routes> {
+        let phase = self.binding.execution.usage_phase.get();
         let tally = self.binding.execution.expert_usage.as_ref().map(|usage|
-            usage.routes(self.binding.local[self.owner].stream().device.id, layer, self.binding.execution.usage_phase.get())).transpose()?;
-        self.binding.local[self.owner].route_only(layer, self.binding.rows, tally)
+            usage.routes(self.binding.local[self.owner].stream().device.id, layer, phase)).transpose()?;
+        self.binding.local[self.owner].route_only(layer, self.binding.rows, phase, tally)
     }
 
     fn latent_down(&mut self, layer: usize, _route: crate::shared::latent_moe::LatentExpertRoute) -> Result<Self::LatentInput> {

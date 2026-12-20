@@ -2892,14 +2892,16 @@ impl<'a> LocalLane<'a> {
 
     /// Route and quantize on this device; normal RouteStaging/SparkLane reads
     /// these admitted outputs. No CPU Vec<Routes> enters the operator hot path.
-    pub fn route(&mut self, layer: usize, rows: usize, tally: Option<cuteafd_ffi::expert_usage::RouteTally<'_>>) -> Result<(cuteafd_ffi::KimiRoutes, CuteafdDeviceBuffer)> {
-        let routes = self.route_only(layer, rows, tally)?;
+    pub fn route(&mut self, layer: usize, rows: usize, phase: cuteafd_ffi::expert_usage::UsagePhase,
+        tally: Option<cuteafd_ffi::expert_usage::RouteTally<'_>>) -> Result<(cuteafd_ffi::KimiRoutes, CuteafdDeviceBuffer)> {
+        let routes = self.route_only(layer, rows, phase, tally)?;
         let wire = self.latent_down(layer, rows)?;
         Ok((routes, wire))
     }
 
     /// Run router selection + route usage tally on this device (`route` stage of `shared::latent_moe`).
-    pub fn route_only(&mut self, layer: usize, rows: usize, tally: Option<cuteafd_ffi::expert_usage::RouteTally<'_>>) -> Result<cuteafd_ffi::KimiRoutes> {
+    pub fn route_only(&mut self, layer: usize, rows: usize, phase: cuteafd_ffi::expert_usage::UsagePhase,
+        tally: Option<cuteafd_ffi::expert_usage::RouteTally<'_>>) -> Result<cuteafd_ffi::KimiRoutes> {
         let weights = self.layer(layer)?;
         ensure!(self.programs.w8.cfg.dense.get(layer) == Some(&false), "Kimi dense layer has no routes");
         let input = self.plane("normalized", rows, 7168)?;
@@ -2909,7 +2911,7 @@ impl<'a> LocalLane<'a> {
         let router = weights.buffer("router.weight")?;
         let bias = weights.buffer("router.bias")?;
         self.lane.stream.device.run(|| {
-            self.programs.router.launch(rows, input, router, bias, logits, routes, self.lane.stream.raw)?;
+            self.programs.router.launch(phase, rows, input, router, bias, logits, routes, self.lane.stream.raw)?;
             // SAFETY: the canonical router just produced exactly rows complete top-k IDs
             // on this stream; routed selection is never part of a cached Kimi graph.
             unsafe { record_kimi_routes(tally, routes.ids.ptr, rows, self.lane.stream.raw)?; }

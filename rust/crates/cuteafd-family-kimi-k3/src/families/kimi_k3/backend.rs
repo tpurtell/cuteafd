@@ -626,9 +626,9 @@ mod tests {
         let manifest = std::path::PathBuf::from(std::env::var("CUTEAFD_PROGRAM_MANIFEST")?);
         let programs = library.programs()?.with_manifest(&manifest)?;
         let program = programs.program("kimik3_router_scores", &["x", "w", "logits"])?;
-        let input = Allocation::new(device, 96 * 7168 * 2, crate::shared::memory::TEST)?;
+        let input = Allocation::new(device, 128 * 7168 * 2, crate::shared::memory::TEST)?;
         let weights = Allocation::new(device, 896 * 7168 * 2, crate::shared::memory::TEST)?;
-        let output = Allocation::new(device, 96 * 896 * 4, crate::shared::memory::TEST)?;
+        let output = Allocation::new(device, 128 * 896 * 4, crate::shared::memory::TEST)?;
         let stream = Stream::new(device)?;
         let mut seed = 0x517cc1b727220a95u64;
         let mut bf16 = |elements: usize| -> Vec<u8> {
@@ -638,16 +638,16 @@ mod tests {
                 ((value.to_bits() >> 16) as u16).to_ne_bytes()
             }).collect()
         };
-        library.copy_h2d(input.buffer, &bf16(96 * 7168))?;
+        library.copy_h2d(input.buffer, &bf16(128 * 7168))?;
         library.copy_h2d(weights.buffer, &bf16(896 * 7168))?;
         let mut arms = Vec::new();
         for rows in [19, 64, 96] {
             // SAFETY: sealed program pointer/scalar contract, retained disjoint
-            // dense planes sized for 96 rows; drain precedes readback and reuse.
+            // dense planes sized for 128 rows; drain precedes readback and reuse.
             unsafe { program.launch(&[input.buffer.ptr, weights.buffer.ptr, output.buffer.ptr],
                 &[cuteafd_ffi::programs::Scalar::I32(rows)], stream.raw)?; }
             stream.drain()?;
-            let mut bytes = vec![0; 96 * 896 * 4];
+            let mut bytes = vec![0; 128 * 896 * 4];
             library.copy_d2h_quiescent(&mut bytes, output.buffer)?;
             arms.push(bytes[..19 * 896 * 4].to_vec());
         }
@@ -663,6 +663,47 @@ mod tests {
             }
             println!("Kimi router-only same first19 rows: total19 vs total{rows} changed_logits={changed}/{} max_abs_diff={max_diff:.10} byte_identical={}",
                 19 * 896, arms[0] == arms[i + 1]);
+        }
+
+        // Gate the production path independently of the raw program above.
+        // Compare every active row (including the second group) to a singleton.
+        let router = cuteafd_ffi::KimiRouter::load(&programs)?;
+        let bias = Allocation::new(device, 896 * 4, crate::shared::memory::TEST)?;
+        library.copy_h2d(bias.buffer, &bf16(896).chunks_exact(2)
+            .flat_map(|b| ((u16::from_ne_bytes([b[0], b[1]]) as u32) << 16).to_ne_bytes())
+            .collect::<Vec<_>>())?;
+        let ids = Allocation::new(device, 128 * 16 * 4, crate::shared::memory::TEST)?;
+        let scores = Allocation::new(device, 128 * 16 * 4, crate::shared::memory::TEST)?;
+        let run = |width: usize, singletons: bool| -> Result<Vec<Vec<u8>>> {
+            let planes = [(output.buffer, 896 * 4), (ids.buffer, 16 * 4), (scores.buffer, 16 * 4)];
+            for (plane, stride) in planes {
+                library.copy_h2d(plane, &vec![0xff; 128 * stride])?;
+            }
+            let count = if singletons { 1 } else { width };
+            for start in (0..width).step_by(count) {
+                let slice = |b: cuteafd_ffi::CuteafdDeviceBuffer, stride: usize| cuteafd_ffi::CuteafdDeviceBuffer {
+                    ptr: b.ptr.wrapping_byte_add(start * stride), bytes: count * stride, ..b
+                };
+                router.launch(cuteafd_ffi::expert_usage::UsagePhase::Decode, count, slice(input.buffer, 7168 * 2), weights.buffer, bias.buffer,
+                    slice(output.buffer, 896 * 4), cuteafd_ffi::KimiRoutes {
+                        ids: slice(ids.buffer, 16 * 4), weights: slice(scores.buffer, 16 * 4),
+                    }, stream.raw)?;
+            }
+            stream.drain()?;
+            planes.into_iter().map(|(plane, stride)| {
+                let mut bytes = vec![0; 128 * stride];
+                library.copy_d2h_quiescent(&mut bytes, plane)?;
+                ensure!(bytes[width * stride..].iter().all(|&x| x == 0xff), "router wrote past row {width}");
+                bytes.truncate(width * stride);
+                Ok(bytes)
+            }).collect()
+        };
+        let scalar = run(128, true)?;
+        for width in [1, 19, 63, 64, 65, 96, 127, 128] {
+            for ((name, expected), got) in ["sigmoid", "ids", "weights"].into_iter()
+                .zip(&scalar).zip(run(width, false)?) {
+                ensure!(got == expected[..got.len()], "router {name} changed at width {width}");
+            }
         }
         Ok(())
     }

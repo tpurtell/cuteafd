@@ -997,7 +997,6 @@ fn score_wide_batch(args: &GoldenArgs, engine: &Engine<'_>, pool: &mut cuteafd_e
     const TOTAL_ROWS: usize = SEQS * VERIFY;
     // Build 16 distinct (prefix, verify[8], kept, followup_tok) samples from the sealed quick windows.
     struct Sample { prefix: Vec<u32>, verify: Vec<u32>, kept: usize, followup: u32 }
-    ensure!(!windows.is_empty(), "Kimi --wide-batch requires reference windows");
     let mut samples = Vec::with_capacity(SEQS);
     for idx in 0..SEQS {
         let win = &windows[idx % windows.len()];

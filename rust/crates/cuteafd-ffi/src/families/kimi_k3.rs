@@ -2676,6 +2676,19 @@ pub struct KimiRoutes { pub ids: Buffer, pub weights: Buffer }
 pub struct KimiRouter<'a> {
     scores: Program<'a>, library: &'a crate::NativeLibrary, rows: usize,
 }
+// The native program switches reduction order above exact_row_cap. Keep each
+// decode and verify row on the singleton BF16 GEMV. Prefill keeps its
+// existing single launch, including the large-unit tensor-core route.
+const ROUTER_EXACT_ROWS: usize = 64;
+
+fn router_score_groups(phase: crate::expert_usage::UsagePhase, rows: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let group = match phase {
+        crate::expert_usage::UsagePhase::Decode => ROUTER_EXACT_ROWS,
+        crate::expert_usage::UsagePhase::Prefill => rows.max(1),
+    };
+    (0..rows).step_by(group).map(move |first| first..(first + group).min(rows))
+}
+
 impl<'a> KimiRouter<'a> {
     pub fn load(programs: &'a Programs<'a>) -> W8Result<Self> {
         let scores = programs.program("kimik3_router_scores", &["x", "w", "logits"])?;
@@ -2684,13 +2697,19 @@ impl<'a> KimiRouter<'a> {
         Ok(Self { scores, library: programs.library(), rows })
     }
 
-    pub fn launch(&self, rows: usize, input: Buffer, weight: Buffer, bias: Buffer,
+    pub fn launch(&self, phase: crate::expert_usage::UsagePhase, rows: usize, input: Buffer, weight: Buffer, bias: Buffer,
         logits: Buffer, routes: KimiRoutes, stream: *mut c_void) -> W8Result<()> {
         validate_router_buffers(rows, self.rows, input, weight, bias, logits, routes)?;
-        // SAFETY: dense operands and disjoint device outputs are checked before
-        // either launch; the caller retains every buffer through completion/replay.
+        // SAFETY: the complete dense planes and disjoint outputs were checked
+        // above. Each group stays in bounds and both byte strides preserve
+        // alignment. The caller retains every buffer through completion/replay.
         unsafe {
-            self.scores.launch(&[input.ptr, weight.ptr, logits.ptr], &[Scalar::I32(rows as i32)], stream)?;
+            for group in router_score_groups(phase, rows) {
+                let x = input.ptr.byte_add(group.start * 7168 * 2);
+                let y = logits.ptr.byte_add(group.start * 896 * 4);
+                self.scores.launch(&[x, weight.ptr, y], &[Scalar::I32(group.len() as i32)], stream)?;
+            }
+            // Selection applies sigmoid in place once all scores are ready.
             self.library.router_select(logits.ptr, bias.ptr, std::ptr::null(), std::ptr::null(),
                 routes.ids.ptr, routes.weights.ptr, rows, 896, 16, 1.0, true, stream)?;
         }
@@ -2727,7 +2746,7 @@ impl<'a> KimiExpertInput<'a> {
 
 fn validate_router_manifest(spec: &ProgramSpec) -> W8Result<()> {
     validate_w8_manifest(spec, b"i")?;
-    if [("hidden", 7168), ("experts", 896), ("top_k", 16)].iter()
+    if [("hidden", 7168), ("experts", 896), ("top_k", 16), ("exact_row_cap", ROUTER_EXACT_ROWS as u64)].iter()
         .any(|&(key, n)| spec.geometry[key].as_u64() != Some(n)) {
         return Err(KimiW8Error::Invalid("router manifest geometry"));
     }
@@ -3635,12 +3654,34 @@ mod tests {
     }
 
     #[test]
+    fn router_scores_keep_decode_exact_and_prefill_unsplit() {
+        use crate::expert_usage::UsagePhase;
+        for rows in [1, 63, 64, 65, 128, 4096] {
+            assert!(router_score_groups(UsagePhase::Prefill, rows).eq([0..rows]));
+        }
+        for rows in 1..=128 {
+            let mut next = 0;
+            for group in router_score_groups(UsagePhase::Decode, rows) {
+                assert_eq!(group.start, next);
+                assert_eq!(group.len(), (rows - next).min(64));
+                next = group.end;
+            }
+            assert_eq!(next, rows);
+        }
+    }
+
+    #[test]
     fn router_and_expert_wire_reject_stale_manifests_before_launch() {
         let site = KimiResidualSite { candidates: 1, prefix: KimiPrefixMode::Keep, append: true };
         let mut router = residual_spec(site);
         router.scalar_kinds = b"i".to_vec();
-        router.geometry = serde_json::json!({"hidden": 7168, "experts": 896, "top_k": 16});
+        router.geometry = serde_json::json!({"hidden": 7168, "experts": 896, "top_k": 16, "exact_row_cap": 64});
         validate_router_manifest(&router).unwrap();
+        for cap in [serde_json::Value::Null, 63.into(), 65.into(), 128.into()] {
+            let mut bad = router.clone();
+            bad.geometry["exact_row_cap"] = cap;
+            assert!(validate_router_manifest(&bad).is_err());
+        }
         for key in ["hidden", "experts", "top_k"] {
             let mut bad = router.clone(); bad.geometry[key] = serde_json::json!(1);
             assert!(validate_router_manifest(&bad).is_err());
