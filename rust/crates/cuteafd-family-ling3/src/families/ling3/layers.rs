@@ -487,7 +487,7 @@ impl Layer<'_, '_> {
             Local::AdoptHidden => self.adopt(self.peer()?.ffn, "hidden"),
             Local::NormIn => self.norm(Norm::Input(layer)),
             Local::Kda => self.kda(layer),
-            Local::Mla => self.mla(layer),
+            Local::Mla => self.mla(layer, None),
             Local::ReduceDelta(slot) => {
                 let peer = self.peer()?;
                 self.reduce(match slot { super::plan::Slot::Attention => peer.attention, super::plan::Slot::Ffn => peer.ffn },
@@ -578,10 +578,15 @@ impl Layer<'_, '_> {
         Ok(())
     }
 
-    pub fn mla(&self, layer: usize) -> Result<()> {
+    pub(super) fn mla(&self, layer: usize, prefill: Option<super::bms::PrefillLaunch<'_, '_>>) -> Result<()> {
         let MlaWeights { qkv_a, q_norm, kv_norm, q_b, uk, uv, gate, dense } = self.w.mla(self.cfg, layer)?;
         let batch = self.mla.context("Ling MLA step lacks its page tables")?;
         let k = self.k.mla.as_ref().context("Ling MLA layer on a rank that owns none")?;
+        ensure!(batch.bms.is_some_and(|b| b.launch_stride > 0) == prefill.is_some(),
+            "Ling BMS prefill writer and seal plan must run together");
+        if let Some(launch) = &prefill {
+            ensure!(self.live.is_null() && launch.plan.rows == self.rows, "Ling BMS prefill needs exact launch rows");
+        }
         let cfg = self.cfg;
         let rows = self.rows;
         let s = self.ws.stage(rows, &mla_stage(cfg))?;
@@ -628,7 +633,14 @@ impl Layer<'_, '_> {
         unsafe {
             if live.is_null() {
                 k.absorb.launch(absorb, stream)?;
-                k.attention.launch(attention, stream)?;
+                // The fused pack wrote both open records and BF16 rows. Seal
+                // interior pages now, but preserve the final open page for attention.
+                if let Some(launch) = prefill {
+                    launch.plan.attention(|list| launch.launch(list, batch, self.library, stream),
+                        || Ok(k.attention.launch(attention, stream)?))?;
+                } else {
+                    k.attention.launch(attention, stream)?;
+                }
             } else {
                 k.absorb.launch_live(absorb, live, stream)?;
                 k.attention.launch_live(attention, live, stream)?;

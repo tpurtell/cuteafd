@@ -112,7 +112,7 @@ impl Shape {
 
     fn validate(self) -> Result<()> {
         ensure!(!self.record.is_bms() || self.mtp == 0, "Ling BMS does not support NextN");
-        ensure!(!self.record.is_bms(), "Ling BMS needs prefill seals");
+        ensure!(!self.record.is_bms(), "Ling BMS needs end-to-end qualification");
         ensure!(self.unit_rows > 0 && self.unit_rows <= cuteafd_ffi::ling3::MAX_PREFILL_ROWS
             && self.unit_rows % PAGE_ROWS == 0 && (1..=super::options::MAX_WAVES as usize).contains(&self.waves)
             && self.context > 0 && (1..=64).contains(&self.slots)

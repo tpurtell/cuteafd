@@ -91,7 +91,7 @@ const PAGE: usize = PAGE_ROWS as usize;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExecutionError {
-    #[error("Ling MLA_KV_CACHE {0} (BMS) needs prefill BMS page writers")]
+    #[error("Ling MLA_KV_CACHE {0} (BMS) needs qualification of BMS page writers")]
     BmsWriters(MlaKvLayout),
     #[error(transparent)]
     Mtp(#[from] mtp::MtpError),
@@ -133,12 +133,13 @@ pub struct Ticket {
 struct ActiveUnit {
     unit: Unit,
     scope: Scope,
+    seals: Option<super::bms::Prefill>,
     origins: Option<Arc<ReplyOrigins>>,
 }
 
 impl ActiveUnit {
     fn new(unit: &Unit, scope: Scope) -> Result<Self> {
-        Ok(Self { unit: unit.clone(), scope, origins: unit.reply_origins()?.map(Arc::new) })
+        Ok(Self { unit: unit.clone(), scope, seals: None, origins: unit.reply_origins()?.map(Arc::new) })
     }
 
     fn check(&self, unit: &Unit) -> Result<Scope> {
@@ -425,6 +426,7 @@ struct Rank<'a> {
     prefill: Kernels<'a>,
     commit: Option<ProjectedKdaCommit<'a>>,
     seal: Option<cuteafd_ffi::ling3::LingMlaBmsSeal<'a>>,
+    seal_from: Option<cuteafd_ffi::ling3::LingMlaBmsSealFromLaunchRows<'a>>,
     kda: Rc<KdaBank<'a>>,
     mla: Rc<MlaBank<'a>>,
     decode_ws: Workspace<'a>,
@@ -570,10 +572,11 @@ impl<'a> LingExecution<'a> {
                 _ => None,
             };
             let prefill = bind(&names.prefill, cuteafd_ffi::ling3::MAX_PREFILL_ROWS, false, false)?;
-            let seal = if mla.bms.is_some() {
+            let (seal, seal_from) = if mla.bms.is_some() {
                 let writers = names.bms.as_ref().context("Ling BMS programs absent")?;
-                Some(cuteafd_ffi::ling3::LingMlaBmsSeal::bind(programs, writers.seal.name())?)
-            } else { None };
+                (Some(cuteafd_ffi::ling3::LingMlaBmsSeal::bind(programs, writers.seal.name())?),
+                    Some(cuteafd_ffi::ling3::LingMlaBmsSealFromLaunchRows::bind(programs, writers.seal_from.name())?))
+            } else { (None, None) };
             let drafter = kda.commit_operands().is_ok();
             let commit = drafter.then(|| ProjectedKdaCommit::bind(programs, names.kda_commit.name())).transpose()?;
             let step = RankStep { cfg, kda: KdaLayout::new(cfg, count, resolved.kda_state)?, ranks: count as u64,
@@ -607,7 +610,7 @@ impl<'a> LingExecution<'a> {
                 }
                 Ok(())
             })?;
-            ranks.push(Rank { stream, weights, decode, live, prefill, commit, seal, kda, mla, decode_ws, units, kda_scratch });
+            ranks.push(Rank { stream, weights, decode, live, prefill, commit, seal, seal_from, kda, mla, decode_ws, units, kda_scratch });
         }
         ensure!(ranks.iter().all(|rank| rank.commit.is_some()) || ranks.iter().all(|rank| rank.commit.is_none()),
             "Ling ranks disagree on the drafter's KDA replay owners");
@@ -674,11 +677,14 @@ impl<'a> LingExecution<'a> {
         Ok(())
     }
 
-    fn start_unit(&mut self, unit: &Unit, scope: Scope, tables: &Tables, tokens: &[u32], end: Option<usize>) -> Result<()> {
+    fn start_unit(&mut self, unit: &Unit, scope: Scope, tables: &Tables, tokens: &[u32],
+        end: Option<usize>, seals: Option<super::bms::Prefill>) -> Result<()> {
         // Mark the slot busy before the first rank can enqueue a write.
         // On failure a rank may already have mutated device state. Leave
         // the slot busy. Submission must shut down and rebuild the execution.
-        self.unit_scopes[unit.slot] = Some(ActiveUnit::new(unit, scope)?);
+        let mut active = ActiveUnit::new(unit, scope)?;
+        active.seals = seals;
+        self.unit_scopes[unit.slot] = Some(active);
         self.core.upload(scope, tables, end)?;
         self.core.embed(scope, tokens)?;
         self.hook(unit, 0, plan::Phase::Entry, &mut None)
@@ -698,6 +704,17 @@ impl<'a> LingExecution<'a> {
             for index in chunk.range.clone() {
                 let entry = core.plan.ranks[chunk.rank][index];
                 match entry.op {
+                    Op::Local(Local::Mla) if core.resolved.record.is_bms() => {
+                        let rank = &core.ranks[chunk.rank];
+                        let launch = super::bms::PrefillLaunch {
+                            plan: self.unit_scopes[unit.slot].as_ref().and_then(|u| u.seals.as_ref())
+                                .context("Ling prefill seal plan absent")?,
+                            seal: rank.seal.as_ref().context("Ling staged seal absent")?,
+                            seal_from: rank.seal_from.as_ref().context("Ling launch-row seal absent")?,
+                        };
+                        let step = core.layer(chunk.rank, scope, entry.layer)?;
+                        rank.stream.device.run(|| step.mla(entry.layer, Some(launch)))?;
+                    }
                     Op::Local(local) => core.local(chunk.rank, scope, entry.layer, local)?,
                     Op::Join(join) => core.join(&mut self.experts, wave, chunk.rank, scope, entry.layer, join,
                         self.unit_scopes[unit.slot].as_ref().and_then(|active| active.origins.as_ref()))?,
@@ -1264,7 +1281,14 @@ impl<'a> Execution<'a> for LingExecution<'a> {
         ensure!(p.images.as_ref().is_none_or(|i| self.mtp.is_none() && i.media.needed(p.len, end).next().is_none()),
             "Ling image prefill requires qualified feature injection and no NextN");
         let tables = Tables::for_unit(p, unit.rows.start, tokens.len())?;
-        self.start_unit(unit, Scope::prefill(unit, &tables)?, &tables, tokens, Some(end))
+        let seals = if self.core.resolved.record.is_bms() {
+            let start = p.len.checked_add(unit.rows.start).context("Ling BMS unit frontier overflow")?;
+            let stop = start.checked_add(tokens.len()).context("Ling BMS unit end overflow")?;
+            let pool = self.core.ranks.iter().map(|r| r.mla.layout().pages()).min().context("Ling rank absent")?;
+            Some(super::bms::Prefill::new(p.slot, &p.pages, start..stop, end,
+                self.core.resolved.concurrency, pool)?)
+        } else { None };
+        self.start_unit(unit, Scope::prefill(unit, &tables)?, &tables, tokens, Some(end), seals)
     }
 
     fn begin_packed(&mut self, unit: &Unit, tables: &Tables, tokens: &[u32]) -> Result<()> {
@@ -1272,7 +1296,7 @@ impl<'a> Execution<'a> for LingExecution<'a> {
         self.check_unit_slot(unit, tokens)?;
         ensure!(self.mtp.is_none() && self.core.resolved.mtp == 0, "Ling packed prefill cannot capture NextN");
         let scope = Scope::packed(unit, tables, self.packed_members())?;
-        self.start_unit(unit, scope, tables, tokens, None)
+        self.start_unit(unit, scope, tables, tokens, None, None)
     }
 
     fn verify(&mut self, sequences: &[(&mut Placement, &[u32])], step: Step) -> Result<DeviceLogits> {

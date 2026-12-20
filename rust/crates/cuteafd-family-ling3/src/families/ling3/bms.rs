@@ -1,5 +1,5 @@
 //! Device owners and commit lists for Ling MLA block-mean subtraction.
-//! Prefill sealing still gates public launches.
+//! Public launches remain gated on end-to-end qualification.
 use crate::shared::{bms_seal::{BmsSeal, FROM_STAGING}, memory::{device::{Allocation, Device}, BmsOwner, Tag}, prefix::view};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{MlaKvLayout, KV_BMS_SEAL_ROWS};
@@ -7,6 +7,7 @@ use cuteafd_ffi::{ling3::{RankNormPackBatch, RankNormPackBmsBatch}, CuteafdDevic
 use cuteafd_loader_placement::placement::bms::BmsCharges;
 
 use super::scheduler::Shape;
+use cuteafd_ffi::ling3::{BmsSealBatch, BmsSealFromBatch, LingMlaBmsSeal, LingMlaBmsSealFromLaunchRows};
 
 pub(super) struct Bank<'a> {
     staging: Allocation<'a>,
@@ -50,6 +51,96 @@ pub(super) fn commit_list(seals: &[BmsSeal], slots: usize, pages: usize) -> Resu
         bytes.extend(page.to_le_bytes());
     }
     Ok(bytes)
+}
+
+/// One singleton wave's immutable, launch-local seals. A resumed page
+/// occupies its own unit, so each list reads from just one source.
+#[derive(Clone, Debug)]
+pub(super) struct Prefill {
+    before: Option<SealList>,
+    after: Option<SealList>,
+    pub rows: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct SealList {
+    staged: bool,
+    count: usize,
+    data: Vec<u8>,
+}
+
+impl Prefill {
+    pub(super) fn new(slot: usize, pages: &[u32], unit: std::ops::Range<usize>, end: usize,
+        slots: usize, pool: usize) -> Result<Self> {
+        use crate::shared::{bms_kernels::{encode_checked, SealPages}, bms_seal::PrefillSealer};
+        ensure!(slot < slots, "Ling BMS prefill outside staging");
+        let rows = unit.len();
+        // validate_append already checked ownership across the request. Bound
+        // the native writes to this unit without rescanning a long prefix per wave.
+        let used = pages.get(unit.start / KV_BMS_SEAL_ROWS..unit.end.div_ceil(KV_BMS_SEAL_ROWS))
+            .context("Ling BMS prefill missing pages")?;
+        let mut plan = PrefillSealer::default();
+        plan.member(i32::try_from(slot)?, pages, KV_BMS_SEAL_ROWS, unit, end, 0)?;
+        let mut seen = std::collections::HashSet::new();
+        ensure!(used.iter().all(|&p| (p as usize) < pool && seen.insert(p)), "Ling BMS prefill invalid or repeated page");
+        let prepare = |seals: &[BmsSeal]| -> Result<Option<SealList>> {
+            if seals.is_empty() { return Ok(None); }
+            let count = seals.len();
+            let encoded = encode_checked(seals, count, &SealPages::Whole { pool_rows: KV_BMS_SEAL_ROWS },
+                Some(i64::try_from(pool)?), Some(rows))?;
+            ensure!(encoded.launched == count || (count == 1 && encoded.staged.len() == 1),
+                "Ling BMS singleton prefill mixed staging and launch rows");
+            let staged = encoded.launched == 0;
+            // The shared ABI packs staged and launch-row pairs consecutively.
+            let offset = if staged { 0 } else { count * 8 };
+            let data = encoded.bytes[offset..offset + count * 8].to_vec();
+            Ok(Some(SealList { staged, count, data }))
+        };
+        let [before, after] = plan.lists();
+        Ok(Self { before: prepare(before)?, after: prepare(after)?, rows })
+    }
+
+    pub(super) fn attention(&self, mut seal: impl FnMut(&SealList) -> Result<()>,
+        attend: impl FnOnce() -> Result<()>) -> Result<()> {
+        if let Some(list) = &self.before { seal(list)?; }
+        attend()?;
+        if let Some(list) = &self.after { seal(list)?; }
+        Ok(())
+    }
+}
+
+pub(super) struct PrefillLaunch<'s, 'a> {
+    pub plan: &'s Prefill,
+    pub seal: &'s LingMlaBmsSeal<'a>,
+    pub seal_from: &'s LingMlaBmsSealFromLaunchRows<'a>,
+}
+
+impl PrefillLaunch<'_, '_> {
+    /// # Safety
+    /// The current rank owns the wave's operands and stream through drain.
+    /// All consumers of the shared seal list run on this stream in order.
+    pub(super) unsafe fn launch(&self, list: &SealList, batch: super::layers::MlaBatch,
+        library: &cuteafd_ffi::NativeLibrary, stream: *mut std::ffi::c_void) -> Result<()> {
+        let binding = batch.bms.context("Ling prefill seal without staging")?;
+        let count = list.count;
+        let source = view(binding.seal_list, 0, count * 4)?;
+        let page_ids = view(binding.seal_list, count * 4, count * 4)?;
+        // SAFETY: startup reserves this list on the writer stream. Prefill::new
+        // checked physical pages, slot and wave-relative row extents.
+        unsafe {
+            library.copy_h2d_reserved(binding.seal_list, &list.data, stream)?;
+            if list.staged {
+                self.seal.launch(BmsSealBatch { count, num_pages: batch.cache_pages, staging_slots_count: binding.slots,
+                    staging_slot_stride: binding.slot_stride, staging: binding.staging, cache: batch.cache,
+                    source_slots: source, page_ids }, stream)?;
+            } else {
+                self.seal_from.launch(BmsSealFromBatch { count, num_pages: batch.cache_pages,
+                    launch_rows_count: self.plan.rows, launch_rows: binding.launch_rows, cache: batch.cache,
+                    token_starts: source, page_ids }, stream)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Binding {
@@ -147,6 +238,53 @@ mod tests {
     use crate::shared::memory::device::Stream;
     use cuteafd_loader_ling3::families::ling3::cache::{KdaState, MlaPages};
     use std::{collections::BTreeMap, rc::Rc};
+
+    #[test]
+    fn prefill_seals_use_wave_local_rows_and_preserve_the_final_page_for_attention() -> Result<()> {
+        use std::cell::RefCell;
+        let plan = |range, end| Prefill::new(2, &[7, 3, 5, 4, 0], range, end, 3, 8);
+        let events = |unit: &Prefill| -> Result<_> {
+            let log = RefCell::new(Vec::new());
+            unit.attention(|list| {
+                let fields = list.data.chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect::<Vec<_>>();
+                assert_eq!(fields.len(), list.count * 2);
+                log.borrow_mut().push((if list.staged { "staging" } else { "launch" }, fields));
+                Ok(())
+            }, || {
+                log.borrow_mut().push(("attention", vec![]));
+                Ok(())
+            })?;
+            Ok(log.into_inner())
+        };
+        let attention = ("attention", vec![]);
+        let resumed = plan(61..64, 256)?;
+        let aligned = plan(64..256, 256)?;
+        assert_eq!(events(&resumed)?, [("staging", vec![2, 7]), attention.clone()]);
+        assert_eq!(events(&aligned)?, [("launch", vec![0, 64, 3, 5]), attention.clone(), ("staging", vec![2, 4])]);
+        assert_eq!(events(&plan(61..64, 64)?)?, [attention.clone(), ("staging", vec![2, 7])]);
+        assert_eq!(events(&plan(128..197, 197)?)?, [("launch", vec![0, 5]), attention.clone()]);
+        assert_eq!(events(&plan(192..197, 197)?)?, [attention]);
+        assert!(plan(61..65, 65).is_err());
+        assert!(plan(64..127, 192).is_err());
+        assert!(Prefill::new(2, &[7, 7], 0..128, 128, 3, 8).is_err());
+        assert!(Prefill::new(2, &[8], 0..1, 1, 3, 8).is_err());
+        assert!(Prefill::new(3, &[0], 0..1, 1, 3, 8).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_aborts_before_attention_or_final_seal_on_failure() -> Result<()> {
+        let plan = Prefill::new(0, &[1, 0], 0..128, 128, 1, 2)?;
+        assert!(plan.attention(|_| anyhow::bail!("seal failed"), || panic!("attention after failed seal")).is_err());
+        let mut count = 0;
+        assert!(plan.attention(|list| {
+            assert!(!list.staged, "sealed the final page after failed attention");
+            count += 1;
+            Ok(())
+        }, || anyhow::bail!("attention failed")).is_err());
+        assert_eq!(count, 1);
+        Ok(())
+    }
 
     #[test]
     fn commit_uses_only_completed_pages_and_checks_destinations() -> Result<()> {

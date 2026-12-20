@@ -75,7 +75,7 @@ pub struct Args {
 
 fn parse_kv_cache(raw: &str) -> Result<MlaKvLayout, String> {
     let record = cuteafd_ffi::ling3::parse_kv_mode(raw).map_err(|error| error.to_string())?;
-    if record.is_bms() { return Err("Ling serving does not bind BMS page writers".into()); }
+    if record.is_bms() { return Err("Ling serving has not qualified BMS page writers".into()); }
     Ok(record)
 }
 
