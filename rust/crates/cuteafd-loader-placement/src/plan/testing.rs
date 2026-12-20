@@ -1508,7 +1508,6 @@ pub fn write_mc_views(dir: &Path, config: &Value, tensors: &[Tensor],
     let shared = tensors.iter().filter(|(name, ..)|
         !core_stems.contains(name.as_str()) && !has_member_prefix(&core_stems, name))
         .cloned().collect::<Vec<_>>();
-    let shared = stored(&shared);
     let shard = "shared-and-core.safetensors";
     let mut h = Sha256::new();
     let shared_names = shared.iter().map(|(name, ..)| name.as_str()).collect::<BTreeSet<_>>();
