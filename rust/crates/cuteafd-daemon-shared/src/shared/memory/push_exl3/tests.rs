@@ -428,6 +428,21 @@ fn fitq2_rank_plan_seals_exact_arena_and_rejects_tampering_or_oversize() -> Resu
         assert!(Fitq2RankPlan::new(&[(0, &p_ep)], 6, spark_rank % 6, usize::MAX).is_err());
         // Wrong spark_rank for tp_rank fails closed!
         assert!(Fitq2RankPlan::new(&[(0, &p_ep)], 8, (spark_rank + 1) % 8, usize::MAX).is_err());
+        // Swapped EP group (same tp_rank, opposite ep_rank) MUST fail closed!
+        let swapped_ep_rank = (spark_rank + 4) % 8;
+        assert!(
+            Fitq2RankPlan::new(&[(0, &p_ep)], 8, swapped_ep_rank, usize::MAX).is_err(),
+            "Fitq2RankPlan::new must reject swapped EP group plan on spark_rank {swapped_ep_rank}"
+        );
+        // Permuted local-to-global expert mapping (`proj.expert` swapped) MUST fail closed!
+        let mut permuted = p_ep.clone();
+        for proj in &mut permuted.projections {
+            proj.expert = 1 - proj.expert;
+        }
+        assert!(
+            Fitq2RankPlan::new(&[(0, &permuted)], 8, spark_rank, usize::MAX).is_err(),
+            "Fitq2RankPlan::new must reject permuted local-to-global expert mapping"
+        );
     }
     // Same tp_rank in different EP groups (rank 0 vs rank 4) have distinct seals!
     assert_ne!(ep_fingerprints[0], ep_fingerprints[4]);

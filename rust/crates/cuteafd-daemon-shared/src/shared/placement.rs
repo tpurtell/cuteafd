@@ -25,6 +25,7 @@ fn admission_timeout(value: Option<&str>) -> Result<Duration> {
 /// [`RoutedLayerStaging`](cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging)
 /// descriptors (1:1 with `working.spark_layers`), the rank's installed Option-C
 /// AOT package directory, and the rank's admitted device budget ceiling.
+#[derive(Debug, Clone, Copy)]
 pub struct Fitq2SparkRankInput<'a> {
     pub plans: &'a [cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging],
     pub package: &'a std::path::Path,
@@ -487,15 +488,12 @@ impl SparkAdmission {
                     plan.local_intermediate,
                     plan.intermediate_start
                 );
-                let global_experts = fitq2::fitq2_plan_global_experts(plan)?;
-                ensure!(
-                    global_experts.len() == expected_experts
-                        && global_experts
-                            .iter()
-                            .all(|&e| e < geometry.experts as usize),
-                    "FITQ 2.0 Spark rank {rank} layer {layer} ({}) has invalid global expert partition",
-                    plan.layer_prefix
-                );
+                let global_experts = fitq2::verify_fitq2_ep_expert_block(
+                    plan,
+                    ep_rank,
+                    ep_groups,
+                    geometry.experts as usize,
+                )?;
                 match &ep_expert_sets[layer_idx][ep_rank] {
                     Some(prev) => ensure!(
                         prev == &global_experts,
@@ -4373,7 +4371,7 @@ mod tests {
         );
 
         // (d) Wrong `tp_rank` inside EP1 (swapping rank 4 and rank 5 plans) MUST fail closed!
-        let mut wrong_tp_inputs = ep2_inputs;
+        let mut wrong_tp_inputs = ep2_inputs.clone();
         wrong_tp_inputs.swap(4, 5);
         assert!(
             SparkAdmission::plan_fitq2(
@@ -4381,12 +4379,76 @@ mod tests {
                 geom,
                 &ep2_working,
                 8,
-                model,
+                model.clone(),
                 Policy::Exact,
                 &wrong_tp_inputs,
             )
             .is_err(),
             "mismatched tp_rank inside EP1 must fail closed"
+        );
+
+        // (e) Swapped EP groups: ranks 0..3 receive EP1 plans (`experts 128..256`) and ranks 4..7
+        //     receive EP0 plans (`experts 0..128`) -> MUST fail closed even though TP ranks match
+        //     and the union covers 0..256!
+        let swapped_ep_inputs: Vec<Fitq2SparkRankInput<'_>> = (0..8)
+            .map(|r| Fitq2SparkRankInput {
+                plans: &ep2_plans[(r + 4) % 8],
+                package: pkg_ep2_tp4.path(),
+                device_budget: 64 << 30,
+            })
+            .collect();
+        let swapped_err = SparkAdmission::plan_fitq2(
+            &view,
+            geom,
+            &ep2_working,
+            8,
+            model.clone(),
+            Policy::Exact,
+            &swapped_ep_inputs,
+        )
+        .err()
+        .expect("swapped EP0/EP1 plans across ranks 0..3 and 4..7 must fail closed")
+        .to_string();
+        assert!(
+            swapped_err.contains("outside EP group 0 block 0..128"),
+            "unexpected swapped-EP error: {swapped_err}"
+        );
+
+        // (f) Permuted local-to-global expert mapping within EP0: swap `proj.expert` between
+        //     global expert 0 (`proj.expert = 1`) and global expert 1 (`proj.expert = 0`) across
+        //     all 4 TP ranks of EP0 -> MUST fail closed!
+        let mut permuted_ep2_plans = ep2_plans.clone();
+        for rank_plans in &mut permuted_ep2_plans[..4] {
+            for proj in &mut rank_plans[0].projections {
+                if proj.record_name.contains(".experts.0.") {
+                    proj.expert = 1;
+                } else if proj.record_name.contains(".experts.1.") {
+                    proj.expert = 0;
+                }
+            }
+        }
+        let permuted_inputs: Vec<Fitq2SparkRankInput<'_>> = (0..8)
+            .map(|r| Fitq2SparkRankInput {
+                plans: &permuted_ep2_plans[r],
+                package: pkg_ep2_tp4.path(),
+                device_budget: 64 << 30,
+            })
+            .collect();
+        let permuted_err = SparkAdmission::plan_fitq2(
+            &view,
+            geom,
+            &ep2_working,
+            8,
+            model,
+            Policy::Exact,
+            &permuted_inputs,
+        )
+        .err()
+        .expect("permuted local-to-global expert mapping inside EP0 must fail closed")
+        .to_string();
+        assert!(
+            permuted_err.contains("identity index"),
+            "unexpected permuted-expert error: {permuted_err}"
         );
 
         Ok(())

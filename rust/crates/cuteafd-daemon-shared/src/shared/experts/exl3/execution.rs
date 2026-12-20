@@ -1779,6 +1779,7 @@ impl<'a> Exl3Execution<'a> {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(in crate::shared::experts) fn validate_glmf_fitq2(value: serde_json::Value, capacity: u32, tp: usize) -> Result<()> {
         let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
         Self::validate_fitq2_manifest(

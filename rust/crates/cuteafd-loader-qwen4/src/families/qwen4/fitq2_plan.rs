@@ -226,6 +226,7 @@ pub fn plan_qwen4_routed_layer_staging(
     catalog: &Qwen4Fitq2Catalog,
     layer: usize,
     part: &Qwen4Fitq2RankPartition,
+    spark: bool,
     a8: bool,
     tile_order: ExpertTileOrder,
 ) -> Result<RoutedLayerStaging> {
@@ -237,7 +238,6 @@ pub fn plan_qwen4_routed_layer_staging(
     let layer_rec = index
         .get(&layer)
         .with_context(|| format!("missing FITQ 2.0 routed records for layer {layer}"))?;
-    let spark = !part.layout_name.starts_with("rtx-");
     // When this partition owns all experts (`ep_world == 1`) and the layer's own code set
     // resolves to `catalog.routed_pair`, delegate directly to `#1061`'s shared
     // `plan_routed_layer_staging`.
@@ -2315,12 +2315,36 @@ mod tests {
                             false,
                             tile_order,
                         )?;
+                        let via_public = plan_qwen4_routed_layer_staging(
+                            &view,
+                            &catalog,
+                            layer,
+                            &part,
+                            true,
+                            false,
+                            tile_order,
+                        )?;
                         assert_eq!(
                             via_indexed, via_shared,
                             "{label} tp={tp} rank={rank} layer={layer} {tile_order:?}"
                         );
+                        assert_eq!(
+                            via_public, via_shared,
+                            "{label} public spark tp={tp} rank={rank} layer={layer} {tile_order:?}"
+                        );
                     }
                 }
+                let rtx_part = topo.rtx_partition(&catalog.geometry, 0)?;
+                let rtx_plan = plan_qwen4_routed_layer_staging(
+                    &view,
+                    &catalog,
+                    0,
+                    &rtx_part,
+                    false,
+                    false,
+                    tile_order,
+                )?;
+                assert!(!rtx_plan.spark, "{label} rtx plan must carry spark=false");
             }
         }
         Ok(())

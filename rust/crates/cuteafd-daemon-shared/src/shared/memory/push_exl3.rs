@@ -208,7 +208,12 @@ impl Fitq2RankPlan {
             first.layer_prefix
         );
         let ep_groups = world / routed_tp;
+        let ep_rank = rank / routed_tp;
         let expected_tp_rank = rank % routed_tp;
+        let total_experts = first
+            .experts
+            .checked_mul(ep_groups)
+            .context("FITQ 2.0 Spark total expert count overflow")?;
         let tile_order = first.tile_order;
         let mut residencies = Vec::with_capacity(plans.len());
         let mut plan_refs = Vec::with_capacity(plans.len());
@@ -243,6 +248,7 @@ impl Fitq2RankPlan {
                 plan.layer_prefix
             );
             fitq2::verify_fitq2_layer_identity(V41Exl3Layer::Backbone(layer), plan, None)?;
+            fitq2::verify_fitq2_ep_expert_block(plan, ep_rank, ep_groups, total_experts)?;
             residencies.push(fitq2::residency_for_fitq2_layer(
                 V41Exl3Layer::Backbone(layer),
                 plan,
@@ -289,6 +295,8 @@ impl Fitq2RankPlan {
             ))?);
             for proj in &plan.projections {
                 hash.update(proj.record_name.as_bytes());
+                hash.update(b":");
+                hash.update(proj.expert.to_le_bytes());
                 hash.update(b";");
             }
             for (name, bytes) in &plan.arena_regions {

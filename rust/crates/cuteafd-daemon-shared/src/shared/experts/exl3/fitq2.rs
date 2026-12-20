@@ -32,7 +32,7 @@ use cuteafd_loader_io::{
 };
 use cuteafd_loader_placement::{
     V41Exl3ResidentBuffer,
-    formats::fitq2::{ExpertTileOrder, RoutedLayerStaging},
+    formats::fitq2::{ExpertTileOrder, RoutedLayerStaging, RoutedProjectionKind},
     plan::checkpoint::CheckpointView,
     serving_capacity::WeightArenaLayout,
 };
@@ -102,8 +102,37 @@ pub fn parse_fitq2_layer_prefix(prefix: &str) -> Result<V41Exl3Layer> {
     anyhow::bail!("{prefix}: unrecognized FITQ 2.0 routed layer prefix")
 }
 
-/// Extract and validate the set of global expert IDs referenced by `plan.projections`.
+fn parse_fitq2_projection_global_expert(
+    layer_prefix: &str,
+    expected_prefix: &str,
+    record_name: &str,
+) -> Result<usize> {
+    let tail = record_name.strip_prefix(expected_prefix).with_context(|| {
+        format!(
+            "{layer_prefix}: FITQ 2.0 projection record {record_name} does not belong to layer prefix {layer_prefix}"
+        )
+    })?;
+    let (exp_str, _) = tail.split_once('.').with_context(|| {
+        format!(
+            "{layer_prefix}: FITQ 2.0 projection record {record_name} lacks expert suffix"
+        )
+    })?;
+    exp_str.parse().with_context(|| {
+        format!(
+            "{layer_prefix}: FITQ 2.0 projection record {record_name} has invalid global expert index {exp_str:?}"
+        )
+    })
+}
+
+/// Extract and validate the contiguous set of global expert IDs referenced by
+/// `plan.projections` and their strict local-to-global identity mapping
+/// (`proj.expert == global - block_start`).
 pub fn fitq2_plan_global_experts(plan: &RoutedLayerStaging) -> Result<BTreeSet<usize>> {
+    ensure!(
+        plan.experts > 0,
+        "{}: FITQ 2.0 plan must own at least one routed expert",
+        plan.layer_prefix
+    );
     let expected_prefix = format!("{}.experts.", plan.layer_prefix);
     let expected_projections = plan
         .experts
@@ -116,6 +145,8 @@ pub fn fitq2_plan_global_experts(plan: &RoutedLayerStaging) -> Result<BTreeSet<u
         plan.projections.len()
     );
     let mut global_experts = BTreeSet::new();
+    let mut seen_roles = BTreeSet::new();
+    let mut pairs = Vec::with_capacity(plan.projections.len());
     for proj in &plan.projections {
         ensure!(
             proj.expert < plan.experts,
@@ -125,25 +156,26 @@ pub fn fitq2_plan_global_experts(plan: &RoutedLayerStaging) -> Result<BTreeSet<u
             proj.expert,
             plan.experts
         );
-        let tail = proj.record_name.strip_prefix(&expected_prefix).with_context(|| {
-            format!(
-                "{}: FITQ 2.0 projection record {} does not belong to layer prefix {}",
-                plan.layer_prefix, proj.record_name, plan.layer_prefix
-            )
-        })?;
-        let (exp_str, _) = tail.split_once('.').with_context(|| {
-            format!(
-                "{}: FITQ 2.0 projection record {} lacks expert suffix",
-                plan.layer_prefix, proj.record_name
-            )
-        })?;
-        let global_expert: usize = exp_str.parse().with_context(|| {
-            format!(
-                "{}: FITQ 2.0 projection record {} has invalid global expert index {exp_str:?}",
-                plan.layer_prefix, proj.record_name
-            )
-        })?;
+        ensure!(
+            plan.gated || proj.kind != RoutedProjectionKind::Gate,
+            "{}: ungated FITQ 2.0 projection {} cannot declare Gate role",
+            plan.layer_prefix,
+            proj.record_name
+        );
+        ensure!(
+            seen_roles.insert((proj.expert, proj.kind)),
+            "{}: duplicate FITQ 2.0 projection ({}, {:?})",
+            plan.layer_prefix,
+            proj.expert,
+            proj.kind
+        );
+        let global_expert = parse_fitq2_projection_global_expert(
+            &plan.layer_prefix,
+            &expected_prefix,
+            &proj.record_name,
+        )?;
         global_experts.insert(global_expert);
+        pairs.push((global_expert, proj.expert, proj.record_name.as_str()));
     }
     ensure!(
         global_experts.len() == plan.experts,
@@ -152,12 +184,129 @@ pub fn fitq2_plan_global_experts(plan: &RoutedLayerStaging) -> Result<BTreeSet<u
         global_experts.len(),
         plan.experts
     );
+    let start = *global_experts
+        .first()
+        .context("FITQ 2.0 plan has empty global expert set")?;
+    let expected_last = start
+        .checked_add(plan.experts - 1)
+        .context("FITQ 2.0 global expert block overflow")?;
+    ensure!(
+        global_experts.last() == Some(&expected_last),
+        "{}: FITQ 2.0 plan global experts must form contiguous block {start}..{}",
+        plan.layer_prefix,
+        expected_last + 1
+    );
+    for (global_expert, local_expert, record_name) in pairs {
+        let expected_local = global_expert - start;
+        ensure!(
+            local_expert == expected_local,
+            "{}: FITQ 2.0 projection {record_name} local expert {local_expert} disagrees with \
+             contiguous identity index {expected_local} (global={global_expert}, block_start={start})",
+            plan.layer_prefix
+        );
+    }
     Ok(global_experts)
+}
+
+/// Verify that `plan` holds the exact contiguous EP expert block
+/// `ep_rank * (total_experts / ep_groups) .. (ep_rank + 1) * (total_experts / ep_groups)`
+/// with strict identity local-to-global indexing (`proj.expert == global - expected_start`)
+/// for every projection and complete coverage of every expert in that block.
+pub fn verify_fitq2_ep_expert_block(
+    plan: &RoutedLayerStaging,
+    ep_rank: usize,
+    ep_groups: usize,
+    total_experts: usize,
+) -> Result<BTreeSet<usize>> {
+    ensure!(
+        ep_groups > 0 && ep_rank < ep_groups,
+        "{}: invalid FITQ 2.0 EP rank {ep_rank} for ep_groups {ep_groups}",
+        plan.layer_prefix
+    );
+    ensure!(
+        total_experts > 0 && total_experts % ep_groups == 0,
+        "{}: FITQ 2.0 ep_groups {ep_groups} must evenly divide total_experts {total_experts}",
+        plan.layer_prefix
+    );
+    let block_len = total_experts / ep_groups;
+    ensure!(
+        plan.experts == block_len,
+        "{}: FITQ 2.0 plan experts {} differs from EP{ep_groups} block size {block_len} (total {total_experts})",
+        plan.layer_prefix,
+        plan.experts
+    );
+    let expected_start = ep_rank
+        .checked_mul(block_len)
+        .context("FITQ 2.0 EP expert block start overflow")?;
+    let expected_end = expected_start
+        .checked_add(block_len)
+        .context("FITQ 2.0 EP expert block end overflow")?;
+    let expected_projections = block_len
+        .checked_mul(if plan.gated { 3 } else { 2 })
+        .context("FITQ 2.0 projection count overflow")?;
+    ensure!(
+        plan.projections.len() == expected_projections,
+        "{}: FITQ 2.0 plan has {} projections, expected {expected_projections}",
+        plan.layer_prefix,
+        plan.projections.len()
+    );
+    let expected_prefix = format!("{}.experts.", plan.layer_prefix);
+    let mut seen_globals = BTreeSet::new();
+    let mut seen_roles = BTreeSet::new();
+    for proj in &plan.projections {
+        let global = parse_fitq2_projection_global_expert(
+            &plan.layer_prefix,
+            &expected_prefix,
+            &proj.record_name,
+        )?;
+        ensure!(
+            global >= expected_start && global < expected_end,
+            "{}: FITQ 2.0 projection {} global expert {global} outside EP group {ep_rank} block {expected_start}..{expected_end}",
+            plan.layer_prefix,
+            proj.record_name
+        );
+        let expected_local = global - expected_start;
+        ensure!(
+            proj.expert == expected_local,
+            "{}: FITQ 2.0 projection {} local expert {} disagrees with contiguous EP group {ep_rank} \
+             identity index {expected_local} (global={global}, block={expected_start}..{expected_end})",
+            plan.layer_prefix,
+            proj.record_name,
+            proj.expert
+        );
+        ensure!(
+            plan.gated || proj.kind != RoutedProjectionKind::Gate,
+            "{}: ungated FITQ 2.0 projection {} cannot declare Gate role",
+            plan.layer_prefix,
+            proj.record_name
+        );
+        ensure!(
+            seen_roles.insert((proj.expert, proj.kind)),
+            "{}: duplicate FITQ 2.0 projection ({}, {:?}) in EP group {ep_rank} block {expected_start}..{expected_end}",
+            plan.layer_prefix,
+            proj.expert,
+            proj.kind
+        );
+        seen_globals.insert(global);
+    }
+    ensure!(
+        seen_globals.len() == block_len
+            && seen_globals.first() == Some(&expected_start)
+            && seen_globals.last() == Some(&(expected_end - 1)),
+        "{}: FITQ 2.0 EP group {ep_rank} covers {} of {block_len} experts in {expected_start}..{expected_end}",
+        plan.layer_prefix,
+        seen_globals.len()
+    );
+    Ok(seen_globals)
 }
 
 /// Verify that `plan` (its `layer_prefix`, every `RoutedProjectionSource::record_name`,
 /// and — when `view` is supplied — every manifest record in `view.fitq2()`) belongs
 /// strictly to `expected`.
+///
+/// Follows the documented FITQ 2.0 `rec.layer` convention (`quantization/mcq/fitq2.py`
+/// `unit_layer`): backbone layer `l` has `rec.layer == l` (`l < backbone_layers`),
+/// and draft/MTP stage `s` has `rec.layer == backbone_layers + s`.
 pub fn verify_fitq2_layer_identity(
     expected: V41Exl3Layer,
     plan: &RoutedLayerStaging,
@@ -181,7 +330,23 @@ pub fn verify_fitq2_layer_identity(
         let manifest = view
             .fitq2()
             .context("FITQ 2.0 layer verification requires a FITQ 2.0 checkpoint view")?;
-        let backbone_layers = cuteafd_loader_placement::formats::fitq2::layers(view).ok();
+        let backbone_layers = cuteafd_loader_placement::formats::fitq2::layers(view)?;
+        let expected_layer = match expected {
+            V41Exl3Layer::Backbone(layer) => {
+                ensure!(
+                    layer < backbone_layers,
+                    "{}: FITQ 2.0 backbone layer {layer} >= checkpoint backbone layers {backbone_layers}",
+                    plan.layer_prefix
+                );
+                i64::try_from(layer).context("FITQ 2.0 backbone layer index overflow")?
+            }
+            V41Exl3Layer::Dspark(stage) => {
+                let abs = backbone_layers
+                    .checked_add(stage)
+                    .context("FITQ 2.0 draft/MTP layer index overflow")?;
+                i64::try_from(abs).context("FITQ 2.0 draft/MTP layer index overflow")?
+            }
+        };
         for proj in &plan.projections {
             let rec = manifest.records.get(&proj.record_name).with_context(|| {
                 format!(
@@ -189,28 +354,14 @@ pub fn verify_fitq2_layer_identity(
                     plan.layer_prefix, proj.record_name
                 )
             })?;
-            match expected {
-                V41Exl3Layer::Backbone(layer) => {
-                    ensure!(
-                        rec.layer == layer as i64,
-                        "{}: FITQ 2.0 manifest record {} declares layer {}, expected backbone layer {layer}",
-                        plan.layer_prefix,
-                        proj.record_name,
-                        rec.layer
-                    );
-                }
-                V41Exl3Layer::Dspark(stage) => {
-                    let matches_stage = rec.layer == stage as i64
-                        || backbone_layers.is_some_and(|n| rec.layer == (n + stage) as i64);
-                    ensure!(
-                        matches_stage,
-                        "{}: FITQ 2.0 manifest record {} declares layer {}, expected draft/MTP stage {stage}",
-                        plan.layer_prefix,
-                        proj.record_name,
-                        rec.layer
-                    );
-                }
-            }
+            ensure!(
+                rec.layer == expected_layer,
+                "{}: FITQ 2.0 manifest record {} declares layer {}, expected {:?} (manifest layer {expected_layer})",
+                plan.layer_prefix,
+                proj.record_name,
+                rec.layer,
+                expected
+            );
         }
     }
     Ok(())
@@ -1112,6 +1263,111 @@ mod tests {
             drop(mounted);
         }
         assert_eq!(fixture.device_free_mismatch(&library)?.0, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn verify_fitq2_ep_expert_block_and_mtp_layer_contract_fail_closed() -> Result<()> {
+        use cuteafd_loader_placement::formats::fitq2::plan_routed_layer_staging_ep;
+
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let signs = [
+            ("L0.in", 256usize, 0i64, 0usize),
+            ("L0.e0.d", 256, 0, 0),
+            ("L0.e1.d", 256, 0, 0),
+            ("L0.e2.d", 256, 0, 0),
+            ("L0.e3.d", 256, 0, 0),
+            ("M0.in", 256, 2, 0),
+            ("M0.e0.d", 256, 2, 0),
+            // Mis-tagged MTP stage 1 claiming rec.layer = 1 instead of backbone_layers + 1 (= 3).
+            ("M1.in", 256, 1, 0),
+            ("M1.e0.d", 256, 1, 0),
+        ];
+        let linears = vec![
+            lin("model.layers.0.mlp.experts.0.gate_proj.weight", 0, "gate", [256, 256], "fq4", "L0.in", 0),
+            lin("model.layers.0.mlp.experts.0.up_proj.weight", 0, "up", [256, 256], "fq4", "L0.in", 0),
+            lin("model.layers.0.mlp.experts.0.down_proj.weight", 0, "down", [256, 256], "fq4", "L0.e0.d", 0),
+            lin("model.layers.0.mlp.experts.1.gate_proj.weight", 0, "gate", [256, 256], "fq6", "L0.in", 0),
+            lin("model.layers.0.mlp.experts.1.up_proj.weight", 0, "up", [256, 256], "fq6", "L0.in", 0),
+            lin("model.layers.0.mlp.experts.1.down_proj.weight", 0, "down", [256, 256], "fq6", "L0.e1.d", 0),
+            lin("model.layers.0.mlp.experts.2.gate_proj.weight", 0, "gate", [256, 256], "fq4", "L0.in", 0),
+            lin("model.layers.0.mlp.experts.2.up_proj.weight", 0, "up", [256, 256], "fq4", "L0.in", 0),
+            lin("model.layers.0.mlp.experts.2.down_proj.weight", 0, "down", [256, 256], "fq4", "L0.e2.d", 0),
+            lin("model.layers.0.mlp.experts.3.gate_proj.weight", 0, "gate", [256, 256], "fq6", "L0.in", 0),
+            lin("model.layers.0.mlp.experts.3.up_proj.weight", 0, "up", [256, 256], "fq6", "L0.in", 0),
+            lin("model.layers.0.mlp.experts.3.down_proj.weight", 0, "down", [256, 256], "fq6", "L0.e3.d", 0),
+            // Proper MTP stage 0: backbone_layers (2) + 0 = 2.
+            lin("mtp_layers.0.experts.0.w1.weight", 2, "w1", [256, 256], "fq2p5", "M0.in", 0),
+            lin("mtp_layers.0.experts.0.w2.weight", 2, "w2", [256, 256], "fq2p5", "M0.e0.d", 0),
+            // Mis-tagged MTP stage 1: rec.layer = 1 collides with backbone layer 1 instead of 2 + 1 = 3.
+            lin("mtp_layers.1.experts.0.w1.weight", 1, "w1", [256, 256], "fq2p5", "M1.in", 0),
+            lin("mtp_layers.1.experts.0.w2.weight", 1, "w2", [256, 256], "fq2p5", "M1.e0.d", 0),
+        ];
+        generate_custom_checkpoint(d, 1, 2, Some(Some(128)), &signs, &linears, &[]);
+        let view = CheckpointView::select(d, CoreView::Original)?;
+
+        let ep0 = plan_routed_layer_staging_ep(
+            &view,
+            "model.layers.0.mlp",
+            2,
+            0,
+            2,
+            0,
+            true,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?;
+        let ep1 = plan_routed_layer_staging_ep(
+            &view,
+            "model.layers.0.mlp",
+            2,
+            0,
+            2,
+            1,
+            true,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?;
+        assert_eq!(
+            verify_fitq2_ep_expert_block(&ep0, 0, 2, 4)?,
+            BTreeSet::from([0usize, 1])
+        );
+        assert_eq!(
+            verify_fitq2_ep_expert_block(&ep1, 1, 2, 4)?,
+            BTreeSet::from([2usize, 3])
+        );
+
+        // Swapped EP blocks MUST fail closed.
+        assert!(verify_fitq2_ep_expert_block(&ep1, 0, 2, 4).is_err());
+        assert!(verify_fitq2_ep_expert_block(&ep0, 1, 2, 4).is_err());
+
+        // Permuted local-to-global mapping within EP0 (`global=0 -> local=1`, `global=1 -> local=0`)
+        // MUST fail closed in both `verify_fitq2_ep_expert_block` and `fitq2_plan_global_experts`.
+        let mut permuted = ep0.clone();
+        for proj in &mut permuted.projections {
+            proj.expert = 1 - proj.expert;
+        }
+        assert!(verify_fitq2_ep_expert_block(&permuted, 0, 2, 4).is_err());
+        assert!(fitq2_plan_global_experts(&permuted).is_err());
+
+        // Valid MTP stage 0 passes (`rec.layer == backbone_layers + 0 == 2`).
+        let mtp0 = plan_routed_layer_staging(&view, "mtp_layers.0", 1, 0, false, false, ExpertTileOrder::InputMajor)?;
+        verify_fitq2_layer_identity(V41Exl3Layer::Dspark(0), &mtp0, Some(&view))?;
+
+        // Mis-tagged MTP stage 1 (`rec.layer == 1` instead of `backbone_layers + 1 == 3`) fails closed.
+        let mtp1 = plan_routed_layer_staging(&view, "mtp_layers.1", 1, 0, false, false, ExpertTileOrder::InputMajor)?;
+        assert!(verify_fitq2_layer_identity(V41Exl3Layer::Dspark(1), &mtp1, Some(&view)).is_err());
+
+        // Corrupt config missing `num_hidden_layers`/`n_layers` propagates `layers(view)?` error
+        // instead of swallowing it.
+        let mut cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(d.join("config.json"))?)?;
+        cfg.as_object_mut().unwrap().remove("num_hidden_layers");
+        std::fs::write(d.join("config.json"), serde_json::to_vec(&cfg)?)?;
+        let bad_cfg_view = CheckpointView::select(d, CoreView::Original)?;
+        assert!(verify_fitq2_layer_identity(V41Exl3Layer::Dspark(0), &mtp0, Some(&bad_cfg_view)).is_err());
+        assert!(verify_fitq2_layer_identity(V41Exl3Layer::Backbone(0), &ep0, Some(&bad_cfg_view)).is_err());
+
         Ok(())
     }
 }

@@ -160,6 +160,7 @@ impl<'a> Exl3Tp2Weights<'a> {
                 plan.layer_prefix
             );
             staging::verify_fitq2_layer_identity(layer, &plan, Some(view))?;
+            staging::verify_fitq2_ep_expert_block(&plan, 0, 1, geometry.experts as usize)?;
             ensure!(
                 plan.world == world && plan.rank == rank as usize,
                 "{}: FITQ 2.0 plan rank {}/{} differs from requested RTX shard {rank}/{world}",
