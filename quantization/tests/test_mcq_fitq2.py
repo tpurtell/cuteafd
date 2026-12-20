@@ -594,6 +594,32 @@ def test_verify_fitq2_command(tmp_path, capsys):
     assert report["status"] == "passed" and report["name"] == "Model-FITQ2-K4"
 
 
+def test_verify_fitq2_loads_the_fork_only_for_a_packed_sample(tmp_path, capsys, monkeypatch):
+    """No sample and plain8-only packages decode nothing through the fork, so they verify without it; a packed sample
+    decodes through the pinned fork's 2.0 decoder."""
+    from mcq import cli, fork
+    real, requested = fork.fork_module, []
+
+    def broken(name):
+        raise ImportError(f"the fork cannot initialise: {name}")
+
+    packed, _, _ = write(tmp_path / "packed", small_plan())
+    plain8, _, _ = write(tmp_path / "plain8", small_plan(expert_code="plain8", core_code="plain8"))
+    monkeypatch.setattr(fork, "fork_module", broken)
+    for output, sample in ((packed, "0"), (plain8, "2")):
+        cli.main(["verify-fitq2", str(output), "--sample", sample])
+        report = json.loads(capsys.readouterr().out)
+        assert report["status"] == "passed" and not any("tiles" in row for row in report["decode"])
+    with pytest.raises(ImportError, match="cannot initialise"):
+        cli.main(["verify-fitq2", str(packed), "--sample", "1"])
+    monkeypatch.setattr(fork, "fork_module", lambda name: requested.append(name) or real(name))
+    cli.main(["verify-fitq2", str(packed), "--sample", "1"])
+    report = json.loads(capsys.readouterr().out)
+    assert requested and set(requested) == {"exllamav3.modules.quant.exl3_lib.fitq2"}
+    assert {row["comparison"] for row in report["decode"] if "tiles" in row} == {
+        "mcq-reference+engine-oracle-exact+fork-v2-decoder-exact"}
+
+
 def test_verify_fitq2_requires_requested_loader(tmp_path):
     from mcq import cli
     output, _, _ = write(tmp_path, small_plan())

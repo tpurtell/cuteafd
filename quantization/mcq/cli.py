@@ -838,8 +838,12 @@ def main(argv=None):
         if args.plan_args:
             parser.error("--plan-args applies to verify only; verify-fitq2 checks the local inventory")
         from . import fitq2_verify
+
+        def fork_decode(streams, s_row, code):
+            # The fork loads on the first packed sample: --sample 0 and plain8 records decode nothing through it.
+            return fitq2_verify.fork_decoder()(streams, s_row, code)
         report = fitq2_verify.verify(args.output, sample=args.sample, name=args.name, planner=args.planner,
-                                     fork_decode=fitq2_verify.fork_decoder())
+                                     fork_decode=fork_decode)
         print(json.dumps(report, sort_keys=True), flush=True)
         return
     if args.root is None:
