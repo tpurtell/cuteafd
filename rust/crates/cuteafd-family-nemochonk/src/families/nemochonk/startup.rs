@@ -402,6 +402,70 @@ fn rank_program_names(
     common.iter().map(String::as_str).chain(reducer).collect()
 }
 
+/// Routed execution placement checked by [`gate_fitq2_native_before_mount`] before connecting
+/// to Sparks or mounting trunk/vision/MTP weights onto GPUs.
+#[derive(Debug, Clone, Copy)]
+struct Fitq2RoutedPlacementCheck {
+    has_legacy_expert_catalog: bool,
+    rtx_routed_layers: usize,
+    spark_routed_layers: usize,
+    drafting: bool,
+    mtp_is_exl3: bool,
+}
+
+/// Pre-mount native FITQ 2.0 startup gate:
+/// 1. Always runs `verify_fitq2_program_bank` first so missing or pre-C5/C6 banks report
+///    their exact bank/artifact failure cleanly.
+/// 2. Rejects any native FITQ 2.0 routed placement whose execution adapter is not yet wired
+///    (`!has_legacy_expert_catalog`: Spark admission via `SparkAdmission::plan_fitq2`,
+///    RTX/MTP FITQ execution via `Exl3Weights::from_fitq2_staged`, or hybrid MXFP4 MTP)
+///    BEFORE connecting to Sparks or calling `RankWeights::load` / vision / `RankWeights::load_mtp`.
+fn gate_fitq2_native_before_mount(
+    cfg: &NemoChonkConfig,
+    fitq2: &cuteafd_loader_nemochonk::families::nemochonk::fitq2::Fitq2Catalog,
+    req: &cuteafd_loader_nemochonk::families::nemochonk::fitq2::Fitq2ProgramBankRequest<'_>,
+    placement: Fitq2RoutedPlacementCheck,
+) -> Result<cuteafd_loader_nemochonk::families::nemochonk::fitq2::Fitq2ProgramBankReport> {
+    let report = cuteafd_loader_nemochonk::families::nemochonk::fitq2::verify_fitq2_program_bank(
+        cfg, fitq2, req,
+    )?;
+    if !placement.has_legacy_expert_catalog {
+        let mut unsupported = Vec::new();
+        if placement.spark_routed_layers > 0 {
+            unsupported.push(format!(
+                "Spark routed execution ({} layers; requires SparkAdmission::plan_fitq2)",
+                placement.spark_routed_layers
+            ));
+        }
+        if placement.rtx_routed_layers > 0 {
+            unsupported.push(format!(
+                "RTX routed execution ({} layers; requires Exl3Weights::from_fitq2_staged)",
+                placement.rtx_routed_layers
+            ));
+        }
+        if placement.drafting && placement.mtp_is_exl3 {
+            unsupported.push(
+                "MTP FITQ 2.0 routed execution (requires Exl3Weights::from_fitq2_staged)".into(),
+            );
+        } else if placement.drafting {
+            unsupported.push(
+                "MTP hybrid MXFP4 routed execution (requires FITQ 2.0 hybrid MTP routed loader)"
+                    .into(),
+            );
+        }
+        if !unsupported.is_empty() {
+            bail!(
+                "NemoChonk native FITQ 2.0 C5/C6 program bank verified, but startup refused \
+                 before mounting weights because native FITQ 2.0 routed execution adapters are \
+                 not wired yet for: {} (core and routed #1061 streaming staging is wired; \
+                 execution binding pending follow-up)",
+                unsupported.join("; ")
+            );
+        }
+    }
+    Ok(report)
+}
+
 pub(super) fn with_runtime<T>(
     request: Request<'_>,
     run: impl for<'r, 'a> FnOnce(Runtime<'r, 'a>) -> Result<T>,
@@ -918,10 +982,12 @@ pub(super) fn with_runtime<T>(
                 .context("NemoChonk placement has no Spark link")?,
         )
     };
-    // Verify native FITQ 2.0 C5/C6 AOT program bank (`fitq_srow_bytes == 4` dense policies and
-    // ungated clamped_relu2 routed packages) BEFORE connecting to Sparks or mounting weights.
+    // Verify native FITQ 2.0 C5/C6 AOT program bank (`fitq_srow_bytes == 4` dense policies,
+    // ungated clamped_relu2 routed manifests, and runtime-required libraries/LUTs) AND reject
+    // unsupported native FITQ 2.0 routed placements BEFORE connecting to Sparks or mounting
+    // trunk/vision/MTP weights onto GPUs.
     if let Some(fitq2) = fitq2_catalog.as_ref() {
-        cuteafd_loader_nemochonk::families::nemochonk::fitq2::verify_fitq2_program_bank(
+        gate_fitq2_native_before_mount(
             cfg,
             fitq2,
             &cuteafd_loader_nemochonk::families::nemochonk::fitq2::Fitq2ProgramBankRequest {
@@ -934,6 +1000,13 @@ pub(super) fn with_runtime<T>(
                 prefill_rows: resolved.prefill.unit_rows,
                 prefill_waves: resolved.prefill.waves,
                 fitq_prefill: resolved.fitq_prefill,
+            },
+            Fitq2RoutedPlacementCheck {
+                has_legacy_expert_catalog: catalog.is_some(),
+                rtx_routed_layers: rtx_sublayers.len(),
+                spark_routed_layers: spark_sublayers.len(),
+                drafting,
+                mtp_is_exl3,
             },
         )?;
     }
@@ -2452,6 +2525,345 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fitq2_native_pre_mount_gate_refuses_unsupported_routed_placements_before_weight_mount()
+    -> Result<()> {
+        use cuteafd_loader_nemochonk::{
+            families::nemochonk::fitq2::{Fitq2Catalog, Fitq2ProgramBankRequest},
+            plan::families::nemochonk::tests::{
+                flash_params_json, nano_params_json, write_fitq2_nemochonk_snapshot_with_sha,
+                write_synthetic_nemochonk_fitq2_program_bank, Fitq2BankFixtureOpts,
+                Fitq2FixtureOpts,
+            },
+        };
+        use cuteafd_loader_placement::plan::{
+            checkpoint::{CheckpointView, CoreView},
+            fitq_prefill,
+        };
+        use sha2::{Digest, Sha256};
+
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+
+        // Structural ordering invariant: `gate_fitq2_native_before_mount(` MUST run before
+        // `SparkAdmission::plan_view`, `RankWeights::load(`, and `RankWeights::load_mtp(`.
+        let src = include_str!("startup.rs");
+        let with_runtime_body = src
+            .split("pub(super) fn with_runtime")
+            .nth(1)
+            .expect("with_runtime body");
+        let gate_pos = with_runtime_body
+            .find("gate_fitq2_native_before_mount(")
+            .expect("with_runtime must call gate_fitq2_native_before_mount");
+        let spark_pos = with_runtime_body
+            .find("SparkAdmission::plan_view(")
+            .expect("with_runtime must call SparkAdmission::plan_view");
+        let trunk_mount_pos = with_runtime_body
+            .find("RankWeights::load(")
+            .expect("with_runtime must call RankWeights::load");
+        let mtp_mount_pos = with_runtime_body
+            .find("RankWeights::load_mtp(")
+            .expect("with_runtime must call RankWeights::load_mtp");
+        assert!(
+            gate_pos < spark_pos && gate_pos < trunk_mount_pos && gate_pos < mtp_mount_pos,
+            "gate_fitq2_native_before_mount ({gate_pos}) must precede Spark admission ({spark_pos}), \
+             trunk weight mount ({trunk_mount_pos}), and MTP weight mount ({mtp_mount_pos})"
+        );
+
+        // 1. Nano 1xRTX + 0 Sparks: distinguish pre-C5/C6 bank refusal vs post-verification
+        //    pre-mount RTX / MTP adapter refusal.
+        let nano_ckpt = tempfile::tempdir()?;
+        let nano_cfg = write_fitq2_nemochonk_snapshot_with_sha(
+            nano_ckpt.path(),
+            &nano_params_json(),
+            &Fitq2FixtureOpts::default(),
+            &sha,
+        );
+        let nano_view = CheckpointView::select(nano_ckpt.path(), CoreView::Original)?;
+        let nano_cat = Fitq2Catalog::open(&nano_cfg, &nano_view, 1)?;
+        let nano_moe = nano_cfg.moe_blocks().len();
+
+        // Pre-C5/C6 or incomplete banks must fail at bank verification FIRST (not the adapter error).
+        let base_req = Fitq2ProgramBankRequest {
+            manifest_path: std::path::Path::new(""),
+            rtx_gpus: 1,
+            sparks: 0,
+            onboard_layers: nano_moe,
+            mtp: true,
+            decode_rows: 64,
+            prefill_rows: 4096,
+            prefill_waves: 1,
+            fitq_prefill: fitq_prefill::Request::Auto,
+        };
+        for (tag, bad_opts, remove_rel, want_substr) in [
+            (
+                "pre-C5/C6 dense family srow=2",
+                Fitq2BankFixtureOpts {
+                    rtx_worlds: vec![1],
+                    spark_worlds: vec![],
+                    dense_family_srow_bytes: Some(2),
+                    ..Default::default()
+                },
+                None,
+                "fitq_srow_bytes",
+            ),
+            (
+                "pre-C5/C6 routed srow=2",
+                Fitq2BankFixtureOpts {
+                    rtx_worlds: vec![1],
+                    spark_worlds: vec![],
+                    routed_srow_bytes: Some(2),
+                    ..Default::default()
+                },
+                None,
+                "FitqF32",
+            ),
+            (
+                "missing runtime libcuteafd_exl3.so",
+                Fitq2BankFixtureOpts {
+                    rtx_worlds: vec![1],
+                    spark_worlds: vec![],
+                    ..Default::default()
+                },
+                Some("rtx-tp1/m80/libcuteafd_exl3.so"),
+                "libcuteafd_exl3.so",
+            ),
+        ] {
+            let pre_bank_dir = tempfile::tempdir()?;
+            let pre_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+                pre_bank_dir.path(),
+                &nano_cfg,
+                &nano_cat,
+                &bad_opts,
+            );
+            if let Some(rel) = remove_rel {
+                let pkg = cuteafd_loader_io::Exl3Codebook::FitqF32.package_name(
+                    "nemochonk_nano",
+                    nano_cat.routed_manifest.decoder_tiers(),
+                );
+                std::fs::remove_file(
+                    pre_bank_dir
+                        .path()
+                        .join("share/exl3")
+                        .join(&pkg)
+                        .join(rel),
+                )?;
+            }
+            let pre_req = Fitq2ProgramBankRequest {
+                manifest_path: &pre_manifest,
+                ..base_req.clone()
+            };
+            let pre_err = gate_fitq2_native_before_mount(
+                &nano_cfg,
+                &nano_cat,
+                &pre_req,
+                Fitq2RoutedPlacementCheck {
+                    has_legacy_expert_catalog: false,
+                    rtx_routed_layers: nano_moe,
+                    spark_routed_layers: 0,
+                    drafting: true,
+                    mtp_is_exl3: true,
+                },
+            )
+            .unwrap_err();
+            let pre_msg = format!("{pre_err:#}");
+            assert!(
+                !pre_msg.contains("C5/C6 program bank verified") && pre_msg.contains(want_substr),
+                "{tag}: bank check must fail before adapter gate with {want_substr:?}, got: {pre_msg}"
+            );
+        }
+
+        // Valid C5/C6 bank: RTX-only and RTX+MTP placements fail closed before weight mount!
+        let ok_nano_dir = tempfile::tempdir()?;
+        let ok_nano_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+            ok_nano_dir.path(),
+            &nano_cfg,
+            &nano_cat,
+            &Fitq2BankFixtureOpts {
+                rtx_worlds: vec![1],
+                spark_worlds: vec![],
+                include_mtp: true,
+                ..Default::default()
+            },
+        );
+        let rtx_only_req = Fitq2ProgramBankRequest {
+            manifest_path: &ok_nano_manifest,
+            mtp: false,
+            ..base_req.clone()
+        };
+        let rtx_only_err = gate_fitq2_native_before_mount(
+            &nano_cfg,
+            &nano_cat,
+            &rtx_only_req,
+            Fitq2RoutedPlacementCheck {
+                has_legacy_expert_catalog: false,
+                rtx_routed_layers: nano_moe,
+                spark_routed_layers: 0,
+                drafting: false,
+                mtp_is_exl3: true,
+            },
+        )
+        .unwrap_err();
+        let rtx_only_msg = rtx_only_err.to_string();
+        assert!(
+            rtx_only_msg.contains("C5/C6 program bank verified")
+                && rtx_only_msg.contains("before mounting weights")
+                && rtx_only_msg.contains("RTX routed execution")
+                && rtx_only_msg.contains("Exl3Weights::from_fitq2_staged")
+                && !rtx_only_msg.contains("Spark routed execution")
+                && !rtx_only_msg.contains("MTP"),
+            "RTX-only pre-mount refusal mismatch: {rtx_only_msg}"
+        );
+
+        let rtx_mtp_req = Fitq2ProgramBankRequest {
+            manifest_path: &ok_nano_manifest,
+            mtp: true,
+            ..base_req.clone()
+        };
+        let rtx_mtp_err = gate_fitq2_native_before_mount(
+            &nano_cfg,
+            &nano_cat,
+            &rtx_mtp_req,
+            Fitq2RoutedPlacementCheck {
+                has_legacy_expert_catalog: false,
+                rtx_routed_layers: nano_moe,
+                spark_routed_layers: 0,
+                drafting: true,
+                mtp_is_exl3: true,
+            },
+        )
+        .unwrap_err();
+        let rtx_mtp_msg = rtx_mtp_err.to_string();
+        assert!(
+            rtx_mtp_msg.contains("RTX routed execution")
+                && rtx_mtp_msg.contains("MTP FITQ 2.0 routed execution"),
+            "RTX+MTP pre-mount refusal mismatch: {rtx_mtp_msg}"
+        );
+
+        // Hybrid MXFP4 MTP refusal path also fails closed before mount.
+        let hybrid_err = gate_fitq2_native_before_mount(
+            &nano_cfg,
+            &nano_cat,
+            &rtx_only_req,
+            Fitq2RoutedPlacementCheck {
+                has_legacy_expert_catalog: false,
+                rtx_routed_layers: nano_moe,
+                spark_routed_layers: 0,
+                drafting: true,
+                mtp_is_exl3: false,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            hybrid_err
+                .to_string()
+                .contains("MTP hybrid MXFP4 routed execution"),
+            "hybrid MTP pre-mount refusal mismatch: {hybrid_err:#}"
+        );
+
+        // 2. Flash 1xRTX + 2 Sparks: both Spark-only (`onboard=0`) and Spark+RTX+MTP fail closed
+        //    before Spark admission or weight mounting.
+        let flash_ckpt = tempfile::tempdir()?;
+        let flash_cfg = write_fitq2_nemochonk_snapshot_with_sha(
+            flash_ckpt.path(),
+            &flash_params_json(),
+            &Fitq2FixtureOpts::default(),
+            &sha,
+        );
+        let flash_view = CheckpointView::select(flash_ckpt.path(), CoreView::Original)?;
+        let flash_cat = Fitq2Catalog::open(&flash_cfg, &flash_view, 1)?;
+        let flash_moe = flash_cfg.moe_blocks().len();
+        let ok_flash_dir = tempfile::tempdir()?;
+        let ok_flash_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+            ok_flash_dir.path(),
+            &flash_cfg,
+            &flash_cat,
+            &Fitq2BankFixtureOpts {
+                rtx_worlds: vec![1],
+                spark_worlds: vec![2],
+                include_mtp: true,
+                ..Default::default()
+            },
+        );
+        let spark_rtx_mtp_req = Fitq2ProgramBankRequest {
+            manifest_path: &ok_flash_manifest,
+            rtx_gpus: 1,
+            sparks: 2,
+            onboard_layers: 2,
+            mtp: true,
+            decode_rows: 64,
+            prefill_rows: 2752,
+            prefill_waves: 3,
+            fitq_prefill: fitq_prefill::Request::Auto,
+        };
+        let all_err = gate_fitq2_native_before_mount(
+            &flash_cfg,
+            &flash_cat,
+            &spark_rtx_mtp_req,
+            Fitq2RoutedPlacementCheck {
+                has_legacy_expert_catalog: false,
+                rtx_routed_layers: 2,
+                spark_routed_layers: flash_moe - 2,
+                drafting: true,
+                mtp_is_exl3: true,
+            },
+        )
+        .unwrap_err();
+        let all_msg = all_err.to_string();
+        assert!(
+            all_msg.contains("Spark routed execution")
+                && all_msg.contains("SparkAdmission::plan_fitq2")
+                && all_msg.contains("RTX routed execution")
+                && all_msg.contains("MTP FITQ 2.0 routed execution"),
+            "Spark+RTX+MTP pre-mount refusal mismatch: {all_msg}"
+        );
+
+        let spark_only_req = Fitq2ProgramBankRequest {
+            onboard_layers: 0,
+            mtp: false,
+            ..spark_rtx_mtp_req.clone()
+        };
+        let spark_only_err = gate_fitq2_native_before_mount(
+            &flash_cfg,
+            &flash_cat,
+            &spark_only_req,
+            Fitq2RoutedPlacementCheck {
+                has_legacy_expert_catalog: false,
+                rtx_routed_layers: 0,
+                spark_routed_layers: flash_moe,
+                drafting: false,
+                mtp_is_exl3: true,
+            },
+        )
+        .unwrap_err();
+        let spark_only_msg = spark_only_err.to_string();
+        assert!(
+            spark_only_msg.contains("Spark routed execution")
+                && spark_only_msg.contains("SparkAdmission::plan_fitq2")
+                && !spark_only_msg.contains("RTX routed execution")
+                && !spark_only_msg.contains("MTP"),
+            "Spark-only pre-mount refusal mismatch: {spark_only_msg}"
+        );
+
+        // Once routed execution adapters are present (`has_legacy_expert_catalog == true`),
+        // a valid C5/C6 bank passes cleanly and returns its verification report.
+        let report = gate_fitq2_native_before_mount(
+            &flash_cfg,
+            &flash_cat,
+            &spark_rtx_mtp_req,
+            Fitq2RoutedPlacementCheck {
+                has_legacy_expert_catalog: true,
+                rtx_routed_layers: 2,
+                spark_routed_layers: flash_moe - 2,
+                drafting: true,
+                mtp_is_exl3: true,
+            },
+        )?;
+        assert!(report.spark_routed_manifests_verified > 0);
+        assert!(report.rtx_routed_manifests_verified > 0);
+        assert!(report.mtp_routed_manifests_verified > 0);
         Ok(())
     }
 }

@@ -4366,12 +4366,16 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
     )
     .unwrap();
 
-    // 2. Write routed ungated clamped_relu2 `v41_exl3.json` manifests (RTX + Spark).
+    // 2. Write routed ungated clamped_relu2 `v41_exl3.json` manifests + runtime-required
+    //    artifacts (`libcuteafd_exl3.so`, `trellis_lut.bin`, `routes/v41_exl3_routes.json`,
+    //    `routes/libv41_exl3_routes.so`) for RTX, MTP, and Spark exports.
     let family = super::exl3_package_family(cfg).expect("Nano or Flash geometry for bank fixture");
     let hidden = cfg.moe.expert_latent_dim;
     let inter = cfg.moe.expert_hidden_dim;
     let experts = cfg.moe.num_experts;
     let topk = cfg.moe.num_experts_per_tok;
+    let lut_bytes = vec![0xA5u8; 4096];
+    let lut_sha256 = cuteafd_core::reply_ref_table::table_sha256_hex(&lut_bytes);
 
     let write_routed_layout = |pkg_tiers: &[usize], layout_name: &str, width: usize, compute: [u64; 2]| {
         let pkg_name = Exl3Codebook::FitqF32.package_name(family, pkg_tiers);
@@ -4380,7 +4384,25 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
             let cap_usize = cap as usize;
             let routed = cap_usize * topk;
             let dir = pkg_root.join(layout_name).join(format!("m{cap}"));
-            std::fs::create_dir_all(&dir).unwrap();
+            let routes_dir = dir.join("routes");
+            std::fs::create_dir_all(&routes_dir).unwrap();
+            std::fs::write(dir.join("libcuteafd_exl3.so"), b"synthetic-fitq2-exl3-core-so")
+                .unwrap();
+            std::fs::write(dir.join("trellis_lut.bin"), &lut_bytes).unwrap();
+            let route_manifest_bytes = serde_json::to_vec_pretty(&json!({
+                "schema": "cuteafd.v41-exl3-routes.v1",
+                "capacity": cap,
+            }))
+            .unwrap();
+            let route_sha256 =
+                cuteafd_core::reply_ref_table::table_sha256_hex(&route_manifest_bytes);
+            std::fs::write(routes_dir.join("v41_exl3_routes.json"), &route_manifest_bytes)
+                .unwrap();
+            std::fs::write(
+                routes_dir.join("libv41_exl3_routes.so"),
+                b"synthetic-fitq2-exl3-routes-so",
+            )
+            .unwrap();
             let mut doc = json!({
                 "schema": "cuteafd.v41-exl3-aot.v1",
                 "compute": compute,
@@ -4404,7 +4426,15 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
                 "row_addresses": false,
                 "tile": [64, 256, 64, 256],
                 "blocks_per_sm": 1,
-                "trellis_lut": { "file": "trellis_lut.bin", "bytes": 4096 },
+                "trellis_lut": {
+                    "file": "trellis_lut.bin",
+                    "bytes": lut_bytes.len(),
+                    "sha256": lut_sha256,
+                },
+                "route_preparation": {
+                    "manifest": "routes/v41_exl3_routes.json",
+                    "sha256": route_sha256,
+                },
                 "buffers": {
                     "rotation_gate": {
                         "shape": [routed, hidden],
@@ -5670,5 +5700,424 @@ mod fitq2_native_tests {
                 .other_bytes,
             0
         );
+    }
+
+    #[test]
+    fn fitq2_program_bank_and_executable_plan_refuse_missing_or_corrupt_runtime_artifacts() {
+        use crate::families::nemochonk::fitq2::{
+            verify_fitq2_program_bank, Fitq2ProgramBankRequest,
+        };
+        use cuteafd_loader_plan::plan::RuntimeStatus;
+
+        let make_plan_opts = |rtx: usize, sparks: usize, manifest: PathBuf| {
+            let mut opts = plan_options(rtx, sparks, 16, 64);
+            opts.vision = MediaMode::Off;
+            let layout = opts.layout.as_mut().unwrap();
+            layout.spark_rank_bytes = vec![115u64 << 30; sparks];
+            layout.native_mtp_layers = 3;
+            layout.decode_graphs = false;
+            layout.host_cache_bytes = Some(0);
+            layout.workspace_manifest = Some(manifest);
+            opts
+        };
+
+        let assert_plan_refused = |input: &PlanInput, opts: &PlanOptions, expected_substr: &str, tag: &str| {
+            let report = input.plan(opts).unwrap();
+            assert!(
+                !report.fits
+                    && !report.placement_supported
+                    && !report.executable()
+                    && !report.wip_launchable(),
+                "{tag}: expected fail-closed plan, got fits={} supported={} runtime={:?}",
+                report.fits,
+                report.placement_supported,
+                report.runtime
+            );
+            assert_eq!(report.runtime, Some(RuntimeStatus::Planned), "{tag}");
+            let combined: String = report
+                .hints
+                .iter()
+                .map(|h| h.what.as_str())
+                .collect::<Vec<_>>()
+                .join(" | ");
+            assert!(
+                combined.contains(expected_substr),
+                "{tag}: expected hint containing {expected_substr:?}, got {combined:?}"
+            );
+        };
+
+        // 1. RTX trunk export (`Nano 1xRTX + 0 Sparks`): removing/truncating `libcuteafd_exl3.so`,
+        //    `routes/libv41_exl3_routes.so`, `routes/v41_exl3_routes.json`, or `trellis_lut.bin`
+        //    (or corrupting LUT/route hashes) while leaving `v41_exl3.json` intact MUST refuse!
+        let nano_dir = tempfile::tempdir().unwrap();
+        let nano_cfg = write_fitq2(
+            nano_dir.path(),
+            &nano_params_json(),
+            &Fitq2FixtureOpts {
+                core_code: "fq6",
+                include_mtp: true,
+                ..Default::default()
+            },
+        );
+        let nano_view = CheckpointView::select(nano_dir.path(), CoreView::Original).unwrap();
+        let nano_cat = Fitq2Catalog::open(&nano_cfg, &nano_view, 1).unwrap();
+        let nano_input = PlanInput::open_view_with_families(&nano_view, crate::FAMILIES).unwrap();
+        let nano_pkg = Exl3Codebook::FitqF32
+            .package_name("nemochonk_nano", nano_cat.routed_manifest.decoder_tiers());
+
+        enum ArtifactFault {
+            Remove,
+            TruncateEmpty,
+            CorruptSameSize,
+        }
+        for (tag, rel_path, fault, want_substr) in [
+            (
+                "RTX missing libcuteafd_exl3.so",
+                "rtx-tp1/m4096/libcuteafd_exl3.so",
+                ArtifactFault::Remove,
+                "libcuteafd_exl3.so",
+            ),
+            (
+                "RTX empty 0-byte libcuteafd_exl3.so",
+                "rtx-tp1/m4096/libcuteafd_exl3.so",
+                ArtifactFault::TruncateEmpty,
+                "empty (0 bytes)",
+            ),
+            (
+                "RTX missing routes/libv41_exl3_routes.so",
+                "rtx-tp1/m4096/routes/libv41_exl3_routes.so",
+                ArtifactFault::Remove,
+                "libv41_exl3_routes.so",
+            ),
+            (
+                "RTX missing routes/v41_exl3_routes.json",
+                "rtx-tp1/m4096/routes/v41_exl3_routes.json",
+                ArtifactFault::Remove,
+                "v41_exl3_routes.json",
+            ),
+            (
+                "RTX corrupt routes/v41_exl3_routes.json sha256",
+                "rtx-tp1/m4096/routes/v41_exl3_routes.json",
+                ArtifactFault::CorruptSameSize,
+                "sha256",
+            ),
+            (
+                "RTX missing trellis_lut.bin",
+                "rtx-tp1/m4096/trellis_lut.bin",
+                ArtifactFault::Remove,
+                "trellis_lut.bin",
+            ),
+            (
+                "RTX corrupt trellis_lut.bin sha256",
+                "rtx-tp1/m4096/trellis_lut.bin",
+                ArtifactFault::CorruptSameSize,
+                "sha256",
+            ),
+        ] {
+            let bank_dir = tempfile::tempdir().unwrap();
+            let bank_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+                bank_dir.path(),
+                &nano_cfg,
+                &nano_cat,
+                &Fitq2BankFixtureOpts {
+                    rtx_worlds: vec![1],
+                    spark_worlds: vec![],
+                    include_mtp: true,
+                    ..Default::default()
+                },
+            );
+            let target = bank_dir
+                .path()
+                .join("share/exl3")
+                .join(&nano_pkg)
+                .join(rel_path);
+            let manifest_file = bank_dir
+                .path()
+                .join("share/exl3")
+                .join(&nano_pkg)
+                .join("rtx-tp1/m4096/v41_exl3.json");
+            match fault {
+                ArtifactFault::Remove => std::fs::remove_file(&target).unwrap(),
+                ArtifactFault::TruncateEmpty => std::fs::write(&target, b"").unwrap(),
+                ArtifactFault::CorruptSameSize => {
+                    let mut bytes = std::fs::read(&target).unwrap();
+                    bytes[0] ^= 0xFF;
+                    std::fs::write(&target, &bytes).unwrap();
+                }
+            }
+            assert!(manifest_file.is_file(), "{tag}: v41_exl3.json must remain intact");
+
+            let req = Fitq2ProgramBankRequest {
+                manifest_path: &bank_manifest,
+                rtx_gpus: 1,
+                sparks: 0,
+                onboard_layers: nano_cfg.moe_blocks().len(),
+                mtp: true,
+                decode_rows: 64,
+                prefill_rows: 4096,
+                prefill_waves: 1,
+                fitq_prefill: fitq_prefill::Request::Auto,
+            };
+            let err = verify_fitq2_program_bank(&nano_cfg, &nano_cat, &req)
+                .expect_err(&format!("{tag}: verify_fitq2_program_bank must refuse"));
+            assert!(
+                format!("{err:#}").contains(want_substr),
+                "{tag}: expected {want_substr:?} in error, got {err:#}"
+            );
+            assert_plan_refused(
+                &nano_input,
+                &make_plan_opts(1, 0, bank_manifest),
+                want_substr,
+                tag,
+            );
+        }
+
+        // 2. MTP export (`Nano 2xRTX + 0 Sparks`, where trunk uses `rtx-tp2` and ONLY MTP opens
+        //    `rtx-tp1`): deleting `rtx-tp1/m80/libcuteafd_exl3.so` or `routes/libv41_exl3_routes.so`
+        //    while leaving `v41_exl3.json` and all `rtx-tp2/*` intact MUST refuse!
+        let nano_cat_tp2 = Fitq2Catalog::open(&nano_cfg, &nano_view, 2).unwrap();
+        for (tag, rel_path, want_substr) in [
+            (
+                "MTP missing libcuteafd_exl3.so",
+                "rtx-tp1/m80/libcuteafd_exl3.so",
+                "libcuteafd_exl3.so",
+            ),
+            (
+                "MTP missing routes/libv41_exl3_routes.so",
+                "rtx-tp1/m80/routes/libv41_exl3_routes.so",
+                "libv41_exl3_routes.so",
+            ),
+        ] {
+            let bank_dir = tempfile::tempdir().unwrap();
+            let bank_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+                bank_dir.path(),
+                &nano_cfg,
+                &nano_cat_tp2,
+                &Fitq2BankFixtureOpts {
+                    rtx_worlds: vec![2],
+                    spark_worlds: vec![],
+                    include_mtp: true,
+                    ..Default::default()
+                },
+            );
+            let target = bank_dir
+                .path()
+                .join("share/exl3")
+                .join(&nano_pkg)
+                .join(rel_path);
+            std::fs::remove_file(&target).unwrap();
+            assert!(
+                bank_dir
+                    .path()
+                    .join("share/exl3")
+                    .join(&nano_pkg)
+                    .join("rtx-tp1/m80/v41_exl3.json")
+                    .is_file()
+            );
+
+            let req = Fitq2ProgramBankRequest {
+                manifest_path: &bank_manifest,
+                rtx_gpus: 2,
+                sparks: 0,
+                onboard_layers: nano_cfg.moe_blocks().len(),
+                mtp: true,
+                decode_rows: 64,
+                prefill_rows: 4096,
+                prefill_waves: 1,
+                fitq_prefill: fitq_prefill::Request::Auto,
+            };
+            let err = verify_fitq2_program_bank(&nano_cfg, &nano_cat_tp2, &req)
+                .expect_err(&format!("{tag}: verify_fitq2_program_bank must refuse"));
+            let err_str = format!("{err:#}");
+            assert!(
+                err_str.contains("MTP") && err_str.contains(want_substr),
+                "{tag}: expected MTP + {want_substr:?}, got {err_str}"
+            );
+            assert_plan_refused(
+                &nano_input,
+                &make_plan_opts(2, 0, bank_manifest),
+                want_substr,
+                tag,
+            );
+        }
+
+        // 3. Spark export (`Flash 1xRTX + 2 Sparks`): deleting `libcuteafd_exl3.so`,
+        //    `routes/libv41_exl3_routes.so`, or `trellis_lut.bin` from a Spark rank export
+        //    while leaving `v41_exl3.json` intact MUST refuse!
+        let flash_dir = tempfile::tempdir().unwrap();
+        let flash_cfg = write_fitq2(
+            flash_dir.path(),
+            &flash_params_json(),
+            &Fitq2FixtureOpts {
+                core_code: "fq6",
+                include_mtp: true,
+                ..Default::default()
+            },
+        );
+        let flash_view = CheckpointView::select(flash_dir.path(), CoreView::Original).unwrap();
+        let flash_cat = Fitq2Catalog::open(&flash_cfg, &flash_view, 1).unwrap();
+        let flash_input = PlanInput::open_view_with_families(&flash_view, crate::FAMILIES).unwrap();
+        let flash_pkg = Exl3Codebook::FitqF32
+            .package_name("nemochonk_flash", flash_cat.routed_manifest.decoder_tiers());
+
+        for (tag, rel_path, want_substr) in [
+            (
+                "Spark missing libcuteafd_exl3.so",
+                "tp2-rank1/m80/libcuteafd_exl3.so",
+                "libcuteafd_exl3.so",
+            ),
+            (
+                "Spark missing routes/libv41_exl3_routes.so",
+                "tp2-rank0/m256/routes/libv41_exl3_routes.so",
+                "libv41_exl3_routes.so",
+            ),
+            (
+                "Spark missing trellis_lut.bin",
+                "tp2-rank1/m1/trellis_lut.bin",
+                "trellis_lut.bin",
+            ),
+        ] {
+            let bank_dir = tempfile::tempdir().unwrap();
+            let bank_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+                bank_dir.path(),
+                &flash_cfg,
+                &flash_cat,
+                &Fitq2BankFixtureOpts {
+                    rtx_worlds: vec![1],
+                    spark_worlds: vec![2],
+                    include_mtp: true,
+                    ..Default::default()
+                },
+            );
+            let target = bank_dir
+                .path()
+                .join("share/exl3")
+                .join(&flash_pkg)
+                .join(rel_path);
+            std::fs::remove_file(&target).unwrap();
+
+            let req = Fitq2ProgramBankRequest {
+                manifest_path: &bank_manifest,
+                rtx_gpus: 1,
+                sparks: 2,
+                onboard_layers: 2,
+                mtp: true,
+                decode_rows: 64,
+                prefill_rows: 2752,
+                prefill_waves: 3,
+                fitq_prefill: fitq_prefill::Request::Auto,
+            };
+            let err = verify_fitq2_program_bank(&flash_cfg, &flash_cat, &req)
+                .expect_err(&format!("{tag}: verify_fitq2_program_bank must refuse"));
+            let err_str = format!("{err:#}");
+            assert!(
+                err_str.contains("Spark") && err_str.contains(want_substr),
+                "{tag}: expected Spark + {want_substr:?}, got {err_str}"
+            );
+            assert_plan_refused(
+                &flash_input,
+                &make_plan_opts(1, 2, bank_manifest),
+                want_substr,
+                tag,
+            );
+        }
+
+        // 4. Direct export (`direct == true`) does NOT require `route_preparation` /
+        //    `libv41_exl3_routes.so`, while still requiring `libcuteafd_exl3.so` + `trellis_lut.bin`.
+        {
+            let bank_dir = tempfile::tempdir().unwrap();
+            let bank_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+                bank_dir.path(),
+                &nano_cfg,
+                &nano_cat,
+                &Fitq2BankFixtureOpts {
+                    rtx_worlds: vec![1],
+                    spark_worlds: vec![],
+                    include_mtp: true,
+                    ..Default::default()
+                },
+            );
+            let m1_dir = bank_dir
+                .path()
+                .join("share/exl3")
+                .join(&nano_pkg)
+                .join("rtx-tp1/m1");
+            let mut m1_doc: Value =
+                serde_json::from_slice(&std::fs::read(m1_dir.join("v41_exl3.json")).unwrap())
+                    .unwrap();
+            m1_doc["direct"] = json!(true);
+            m1_doc.as_object_mut().unwrap().remove("route_preparation");
+            std::fs::write(
+                m1_dir.join("v41_exl3.json"),
+                serde_json::to_vec_pretty(&m1_doc).unwrap(),
+            )
+            .unwrap();
+            std::fs::remove_dir_all(m1_dir.join("routes")).unwrap();
+
+            let req = Fitq2ProgramBankRequest {
+                manifest_path: &bank_manifest,
+                rtx_gpus: 1,
+                sparks: 0,
+                onboard_layers: nano_cfg.moe_blocks().len(),
+                mtp: true,
+                decode_rows: 64,
+                prefill_rows: 4096,
+                prefill_waves: 1,
+                fitq_prefill: fitq_prefill::Request::Auto,
+            };
+            verify_fitq2_program_bank(&nano_cfg, &nano_cat, &req)
+                .expect("direct=true export without routes/ must pass when core .so + LUT exist");
+
+            std::fs::remove_file(m1_dir.join("libcuteafd_exl3.so")).unwrap();
+            assert!(
+                verify_fitq2_program_bank(&nano_cfg, &nano_cat, &req).is_err(),
+                "direct=true export missing libcuteafd_exl3.so must still refuse"
+            );
+        }
+
+        // 5. Sibling `../lib/exl3` install layout (matching `/opt/cuteafd/share/PROGRAMS.json` +
+        //    `/opt/cuteafd/lib/exl3/...`) verifies identically and still refuses missing `.so`.
+        {
+            let bank_dir = tempfile::tempdir().unwrap();
+            let bank_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+                bank_dir.path(),
+                &nano_cfg,
+                &nano_cat,
+                &Fitq2BankFixtureOpts {
+                    rtx_worlds: vec![1],
+                    spark_worlds: vec![],
+                    include_mtp: true,
+                    ..Default::default()
+                },
+            );
+            let lib_dir = bank_dir.path().join("lib");
+            std::fs::create_dir_all(&lib_dir).unwrap();
+            std::fs::rename(bank_dir.path().join("share/exl3"), lib_dir.join("exl3")).unwrap();
+
+            let req = Fitq2ProgramBankRequest {
+                manifest_path: &bank_manifest,
+                rtx_gpus: 1,
+                sparks: 0,
+                onboard_layers: nano_cfg.moe_blocks().len(),
+                mtp: true,
+                decode_rows: 64,
+                prefill_rows: 4096,
+                prefill_waves: 1,
+                fitq_prefill: fitq_prefill::Request::Auto,
+            };
+            verify_fitq2_program_bank(&nano_cfg, &nano_cat, &req)
+                .expect("../lib/exl3 layout must verify cleanly");
+            std::fs::remove_file(
+                lib_dir
+                    .join("exl3")
+                    .join(&nano_pkg)
+                    .join("rtx-tp1/m80/libcuteafd_exl3.so"),
+            )
+            .unwrap();
+            assert!(
+                verify_fitq2_program_bank(&nano_cfg, &nano_cat, &req).is_err(),
+                "../lib/exl3 missing libcuteafd_exl3.so must refuse"
+            );
+        }
     }
 }

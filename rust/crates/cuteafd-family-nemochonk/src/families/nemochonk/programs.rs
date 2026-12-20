@@ -1697,4 +1697,234 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn fitq2_native_compact_core_plan_validates_fused_program_srow_bytes() -> Result<()> {
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_Q2K3P5, FITQ_Q3K2P5};
+        use cuteafd_loader_nemochonk::{
+            families::nemochonk::{fitq2, weights::RoutedBackend},
+            plan::families::nemochonk::tests::{
+                nano_params_json, write_fitq2_nemochonk_snapshot_with_sha, Fitq2FixtureOpts,
+            },
+        };
+        use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let fitq2_backend = RoutedBackend::Exl3 {
+            codebook: Exl3Codebook::FitqF32,
+            tiers: vec![FITQ_Q3K2P5, FITQ_Q2K3P5],
+        };
+
+        let ranks = 2usize;
+        let want_bits = 8usize;
+        let book = "fitq_plain8";
+        let dir = tempfile::tempdir()?;
+        let cfg = write_fitq2_nemochonk_snapshot_with_sha(
+            dir.path(),
+            &nano_params_json(),
+            &Fitq2FixtureOpts {
+                core_code: "plain8",
+                include_mtp: true,
+                ..Default::default()
+            },
+            &sha,
+        );
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let checkpoint = Checkpoint::open_view(&view)?;
+
+        let projs = fitq2::core_projections(&cfg, &view, true, ranks)?;
+        let mut shapes: BTreeSet<(usize, usize, usize, bool)> = BTreeSet::new();
+        for (stem, proj) in &projs {
+            let p = weights::part(&cfg, &format!("{stem}.weight")).unwrap();
+            let is_mtp = p == weights::Part::MtpCore;
+            let is_head = stem == "output";
+            let (k, n, side) = if is_mtp || is_head {
+                (proj.shape[1], proj.stored_outputs, 1usize)
+            } else {
+                match weights::share_for_mode(
+                    &cfg,
+                    p,
+                    ranks,
+                    CoreNumericsMode::Fitq2Native { bits: want_bits as u8 },
+                )
+                .unwrap()
+                {
+                    weights::Share::Split => {
+                        let wl = core::weight_layout(proj, 0, ranks)?;
+                        let side = if wl.side == TrellisSide::Input { 2 } else { 1 };
+                        (wl.shape[1], wl.shape[0], side)
+                    }
+                    weights::Share::Whole(_) | weights::Share::Replicated => {
+                        (proj.shape[1], proj.stored_outputs, 1usize)
+                    }
+                }
+            };
+            shapes.insert((k, n, side, is_head));
+        }
+
+        let mut row_policies = Vec::new();
+        let mut entries = Vec::new();
+        let mut seen_entries = BTreeSet::new();
+        let mut push_prog = |name: String, cap: usize| {
+            if seen_entries.insert(name.clone()) {
+                entries.push(json!({
+                    "name": name,
+                    "capacity_rows": cap,
+                    "pointers": [{"name": "a"}],
+                    "scalars": [{"type": "int32"}],
+                    "scratch_bytes_at_capacity": {},
+                    "geometry": { "fitq_srow_bytes": 4 },
+                }));
+            }
+        };
+
+        let mut fused_bf16_full: Option<String> = None;
+        let mut fused_f32_full: Option<String> = None;
+        for &(k, n, side, is_head) in &shapes {
+            let out_dt = if is_head { "f32" } else { "bf16" };
+            let native = format!("trellis_nemochonk_k{k}_n{n}_s{side}_{book}");
+            let native_input = format!("trellis_input_k{k}_bf16");
+            let output_program = format!("trellis_output_n{n}_{out_dt}");
+            let mut policy = json!({
+                "shape": format!("nemochonk_k{k}_n{n}_s{side}"),
+                "input_features": k,
+                "output_features": n,
+                "sharded_side": side,
+                "bits": want_bits,
+                "codebook": book,
+                "native_program": native,
+                "native_input": native_input,
+                "output_program": output_program,
+            });
+            push_prog(format!("dense_trellis_k6_{native}"), 4096);
+            push_prog(format!("dense_trellis_k6_{native_input}"), 4096);
+            push_prog(format!("dense_trellis_k6_{output_program}"), 4096);
+
+            // Attach a fused program to one BF16 body policy and one F32 head policy (`side == 1`).
+            if !is_head && fused_bf16_full.is_none() {
+                let fused = format!("{native}_fused");
+                policy["fused_program"] = json!(fused);
+                let full = format!("dense_trellis_k6_{fused}");
+                push_prog(full.clone(), 4096);
+                fused_bf16_full = Some(full);
+            }
+            if is_head && side == 1 && fused_f32_full.is_none() {
+                let fused = format!("{native}_fused_f32");
+                policy["fused_f32_program"] = json!(fused);
+                let full = format!("dense_trellis_k6_{fused}");
+                push_prog(full.clone(), 4096);
+                fused_f32_full = Some(full);
+            }
+            row_policies.push(policy);
+        }
+        let fused_bf16_full = fused_bf16_full.expect("selected BF16 fused program");
+        let fused_f32_full = fused_f32_full.expect("selected F32 fused program");
+
+        let manifest = json!({
+            "families": {
+                "dense_trellis_k6": {
+                    "abi_version": 1,
+                    "fitq_srow_bytes": 4,
+                    "row_policies": row_policies,
+                }
+            },
+            "programs": entries,
+        });
+
+        let args = Cli::try_parse_from([
+            "nemochonk",
+            "--host-cache-bytes",
+            "0",
+            "--device",
+            "0",
+            "--split-device",
+            "1",
+        ])?
+        .args;
+        let resolved =
+            options::resolve_for_checkpoint_view(&args, &cfg, &view, true, 2, &fitq2_backend)?;
+        assert_eq!(resolved.core_mode, CoreNumericsMode::Fitq2Native { bits: 8 });
+
+        let head_gpu = weights::head_rank(ranks);
+
+        // Baseline: family == 4, all native specs == 4, and both fused specs == 4 -> accepted!
+        {
+            let fixture = Fixture::build_for_tests()?;
+            let library = fixture.load()?;
+            fixture.register_programs(&library, &entries)?;
+            let programs = library.programs()?.with_manifest_value(manifest.clone())?;
+            let (names, scratch) =
+                compact_core_plan_for_rank(&programs, &cfg, &checkpoint, &resolved, head_gpu, true)?;
+            assert!(scratch.is_some());
+            assert!(
+                names.contains(&fused_bf16_full),
+                "expected BF16 fused program {fused_bf16_full} in planned names"
+            );
+            assert!(
+                names.contains(&fused_f32_full),
+                "expected F32 fused program {fused_f32_full} in planned names"
+            );
+        }
+
+        // Mutate ONLY the selected fused program's `geometry.fitq_srow_bytes` (leaving
+        // `families.dense_trellis_k6.fitq_srow_bytes == 4` and EVERY native spec at `4`),
+        // testing both `2` and omitted (`None`) on both BF16 `fused_program` and F32 `fused_f32_program`.
+        for (target_label, target_name) in [
+            ("BF16 fused_program", fused_bf16_full.as_str()),
+            ("F32 fused_f32_program", fused_f32_full.as_str()),
+        ] {
+            for (val_label, mutate_val) in [("2", Some(2u64)), ("omitted", None)] {
+                let mut mutated_entries = entries.clone();
+                let mut mutated_count = 0usize;
+                for entry in &mut mutated_entries {
+                    if entry["name"].as_str() == Some(target_name) {
+                        let geom = entry["geometry"].as_object_mut().unwrap();
+                        match mutate_val {
+                            Some(v) => {
+                                geom.insert("fitq_srow_bytes".into(), json!(v));
+                            }
+                            None => {
+                                geom.remove("fitq_srow_bytes");
+                            }
+                        }
+                        mutated_count += 1;
+                    }
+                }
+                assert_eq!(mutated_count, 1, "{target_label}: expected exactly one fused spec");
+                let mut mutated_manifest = manifest.clone();
+                mutated_manifest["programs"] = json!(mutated_entries);
+                // Confirm family and all native specs remain at 4.
+                assert_eq!(
+                    mutated_manifest["families"]["dense_trellis_k6"]["fitq_srow_bytes"],
+                    json!(4)
+                );
+
+                let fixture = Fixture::build_for_tests()?;
+                let library = fixture.load()?;
+                fixture.register_programs(&library, &mutated_entries)?;
+                let programs = library.programs()?.with_manifest_value(mutated_manifest)?;
+                let err = compact_core_plan_for_rank(
+                    &programs,
+                    &cfg,
+                    &checkpoint,
+                    &resolved,
+                    head_gpu,
+                    true,
+                )
+                .unwrap_err();
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("fused program")
+                        && msg.contains(target_name)
+                        && msg.contains("fitq_srow_bytes")
+                        && msg.contains("pre-C5/C6"),
+                    "{target_label} (fitq_srow_bytes={val_label}): expected fused pre-C5/C6 refusal naming {target_name}, got: {msg}"
+                );
+            }
+        }
+        Ok(())
+    }
 }

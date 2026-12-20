@@ -17,7 +17,7 @@
 //! - Three-state `a8_block_size` (`Default`, `WholeToken`, `Block(n)`) exposed for `#31367`
 //!   Spark A16 auto / forced-A8 refusal.
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{DType, ExpertActivation};
@@ -1455,11 +1455,177 @@ pub struct Fitq2ProgramBankReport {
     pub spark_routed_manifests_verified: usize,
 }
 
+const EXL3_CORE_LIBRARY: &str = "libcuteafd_exl3.so";
+const EXL3_ROUTES_LIBRARY: &str = "libv41_exl3_routes.so";
+
+fn resolve_exl3_package_dir(manifest_dir: &Path, package_name: &str) -> PathBuf {
+    let beside = manifest_dir.join("exl3").join(package_name);
+    if beside.is_dir() {
+        return beside;
+    }
+    let sibling_lib = manifest_dir.join("../lib/exl3").join(package_name);
+    if sibling_lib.is_dir() {
+        return sibling_lib;
+    }
+    beside
+}
+
+fn validate_relative_artifact_path<'a>(raw: &'a str, label: &str) -> Result<&'a Path> {
+    ensure!(!raw.is_empty(), "{label} path must be non-empty");
+    let rel = Path::new(raw);
+    ensure!(
+        !rel.is_absolute()
+            && rel.components().all(|c| {
+                matches!(
+                    c,
+                    std::path::Component::Normal(_) | std::path::Component::CurDir
+                )
+            })
+            && rel.file_name().is_some(),
+        "{label} path {raw:?} must be a safe relative file path"
+    );
+    Ok(rel)
+}
+
+fn require_nonempty_regular_file(path: &Path, label: &str) -> Result<u64> {
+    let meta = std::fs::metadata(path).with_context(|| {
+        format!(
+            "missing runtime-required NemoChonk FITQ 2.0 {label} at {}",
+            path.display()
+        )
+    })?;
+    ensure!(
+        meta.is_file(),
+        "runtime-required NemoChonk FITQ 2.0 {label} at {} is not a regular file",
+        path.display()
+    );
+    ensure!(
+        meta.len() > 0,
+        "runtime-required NemoChonk FITQ 2.0 {label} at {} is empty (0 bytes)",
+        path.display()
+    );
+    Ok(meta.len())
+}
+
+/// Verify every runtime-required artifact opened by `Exl3Modules::load` and `Exl3Execution::bind`
+/// inside an exported routed capacity directory (`export_dir`, alongside `v41_exl3.json`):
+/// - `libcuteafd_exl3.so` (core kernel DSO, regular non-empty file)
+/// - `trellis_lut.file` (regular file matching declared positive `bytes` and `sha256`)
+/// - When `direct == false` (packed routes):
+///   - `route_preparation.manifest` (regular non-empty file matching declared `sha256`)
+///   - sibling `libv41_exl3_routes.so` in the route manifest's parent directory (regular non-empty file)
+fn verify_fitq2_routed_export_artifacts(
+    export_dir: &Path,
+    manifest: &Value,
+    expected_capacity: u32,
+) -> Result<()> {
+    let cap = manifest
+        .get("capacity")
+        .and_then(Value::as_u64)
+        .context("NemoChonk FITQ 2.0 routed manifest lacks capacity")?;
+    ensure!(
+        cap == u64::from(expected_capacity),
+        "NemoChonk FITQ 2.0 routed manifest capacity={cap} differs from export directory m{expected_capacity}"
+    );
+
+    // 1. Core expert kernel shared library (`V41Exl3Kernel::load`).
+    require_nonempty_regular_file(&export_dir.join(EXL3_CORE_LIBRARY), "core expert library")?;
+
+    // 2. Trellis LUT asset (`Exl3Execution::bind` reads `trellis_lut.file`, checks `bytes` + `sha256`).
+    let lut = manifest
+        .get("trellis_lut")
+        .and_then(Value::as_object)
+        .context("NemoChonk FITQ 2.0 routed manifest lacks trellis_lut asset")?;
+    let lut_file = lut
+        .get("file")
+        .and_then(Value::as_str)
+        .context("NemoChonk FITQ 2.0 routed manifest lacks trellis_lut.file")?;
+    let lut_rel = validate_relative_artifact_path(lut_file, "trellis_lut.file")?;
+    let lut_expected_bytes = lut
+        .get("bytes")
+        .and_then(Value::as_u64)
+        .filter(|&b| b > 0)
+        .context("NemoChonk FITQ 2.0 routed manifest lacks positive trellis_lut.bytes")?;
+    let lut_expected_sha = lut
+        .get("sha256")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .context("NemoChonk FITQ 2.0 routed manifest lacks trellis_lut.sha256")?;
+    let lut_path = export_dir.join(lut_rel);
+    let lut_actual_bytes = require_nonempty_regular_file(&lut_path, "trellis LUT asset")?;
+    ensure!(
+        lut_actual_bytes == lut_expected_bytes,
+        "NemoChonk FITQ 2.0 trellis LUT {} size {lut_actual_bytes} B differs from manifest {lut_expected_bytes} B",
+        lut_path.display()
+    );
+    let lut_bytes = std::fs::read(&lut_path).with_context(|| {
+        format!(
+            "reading NemoChonk FITQ 2.0 trellis LUT {}",
+            lut_path.display()
+        )
+    })?;
+    let lut_actual_sha = cuteafd_core::reply_ref_table::table_sha256_hex(&lut_bytes);
+    ensure!(
+        lut_actual_sha == lut_expected_sha,
+        "NemoChonk FITQ 2.0 trellis LUT {} sha256 {lut_actual_sha} differs from manifest {lut_expected_sha}",
+        lut_path.display()
+    );
+
+    // 3. Packed route manifest + route preparation library (`Exl3Modules::load_manifest`),
+    //    required whenever `direct == false`.
+    let direct = manifest
+        .get("direct")
+        .and_then(Value::as_bool)
+        .context("NemoChonk FITQ 2.0 routed manifest lacks boolean direct flag")?;
+    if !direct {
+        let route = manifest
+            .get("route_preparation")
+            .and_then(Value::as_object)
+            .context(
+                "NemoChonk FITQ 2.0 packed routed manifest (direct=false) lacks route_preparation",
+            )?;
+        let route_manifest_raw = route
+            .get("manifest")
+            .and_then(Value::as_str)
+            .context("NemoChonk FITQ 2.0 route_preparation lacks manifest path")?;
+        let route_manifest_rel =
+            validate_relative_artifact_path(route_manifest_raw, "route_preparation.manifest")?;
+        let route_expected_sha = route
+            .get("sha256")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .context("NemoChonk FITQ 2.0 route_preparation lacks sha256")?;
+        let route_manifest_path = export_dir.join(route_manifest_rel);
+        require_nonempty_regular_file(&route_manifest_path, "packed route manifest")?;
+        let route_manifest_bytes = std::fs::read(&route_manifest_path).with_context(|| {
+            format!(
+                "reading NemoChonk FITQ 2.0 packed route manifest {}",
+                route_manifest_path.display()
+            )
+        })?;
+        let route_actual_sha =
+            cuteafd_core::reply_ref_table::table_sha256_hex(&route_manifest_bytes);
+        ensure!(
+            route_actual_sha == route_expected_sha,
+            "NemoChonk FITQ 2.0 packed route manifest {} sha256 {route_actual_sha} differs from manifest {route_expected_sha}",
+            route_manifest_path.display()
+        );
+        let route_lib_path = route_manifest_path
+            .parent()
+            .context("NemoChonk FITQ 2.0 route_preparation.manifest has no parent directory")?
+            .join(EXL3_ROUTES_LIBRARY);
+        require_nonempty_regular_file(&route_lib_path, "packed route library")?;
+    }
+
+    Ok(())
+}
+
 /// Verify fail-closed that `req.manifest_path` (`PROGRAMS.json`) and adjacent routed packages
 /// provide verified FITQ 2.0 C5/C6 AOT binaries (`fitq_srow_bytes == 4`, all rank-owned dense
 /// `fitq_q4k6` / `fitq_plain8` row policies + programs, and all required RTX / MTP / Spark
-/// ungated `clamped_relu2` `v41_exl3.json` manifests). Refuses missing or pre-C5/C6 MC-FITQ
-/// (`fitq_srow_bytes == 2` or omitted) program banks cleanly.
+/// ungated `clamped_relu2` `v41_exl3.json` manifests plus runtime-required `libcuteafd_exl3.so`,
+/// trellis LUT, and packed route library/manifest artifacts). Refuses missing or pre-C5/C6
+/// MC-FITQ (`fitq_srow_bytes == 2` or omitted) program banks cleanly.
 pub fn verify_fitq2_program_bank(
     cfg: &NemoChonkConfig,
     catalog: &Fitq2Catalog,
@@ -1639,7 +1805,7 @@ pub fn verify_fitq2_program_bank(
     let row_policy = cuteafd_core::Exl3RowPolicy::for_geometry(geom);
     let trunk_tiers = catalog.routed_manifest.decoder_tiers();
     let trunk_pkg = Exl3Codebook::FitqF32.package_name(family, trunk_tiers);
-    let trunk_pkg_dir = root.join("exl3").join(&trunk_pkg);
+    let trunk_pkg_dir = resolve_exl3_package_dir(root, &trunk_pkg);
 
     let mut rtx_routed_manifests_verified = 0usize;
     if req.onboard_layers > 0 {
@@ -1655,7 +1821,8 @@ pub fn verify_fitq2_program_bank(
             .max(req.decode_rows);
         let layout_dir = trunk_pkg_dir.join(format!("rtx-tp{}", req.rtx_gpus));
         for cap in row_policy.capacities(max_rows)? {
-            let path = layout_dir.join(policy.routed_export(cap)).join("v41_exl3.json");
+            let export_dir = layout_dir.join(policy.routed_export(cap));
+            let path = export_dir.join("v41_exl3.json");
             let doc: Value = read_json_file(&path).with_context(|| {
                 format!(
                     "missing NemoChonk FITQ 2.0 RTX routed AOT manifest {}",
@@ -1672,6 +1839,8 @@ pub fn verify_fitq2_program_bank(
                 req.fitq_prefill,
             )
             .with_context(|| format!("verifying {}", path.display()))?;
+            verify_fitq2_routed_export_artifacts(&export_dir, &doc, cap)
+                .with_context(|| format!("verifying RTX routed export {}", export_dir.display()))?;
             rtx_routed_manifests_verified += 1;
         }
     }
@@ -1680,9 +1849,10 @@ pub fn verify_fitq2_program_bank(
     if req.mtp && catalog.has_mtp && catalog.mtp_routed_is_fitq2 {
         let draft_tiers = catalog.routed_manifest.draft_decoder_tiers();
         let draft_pkg = Exl3Codebook::FitqF32.package_name(family, draft_tiers);
-        let layout_dir = root.join("exl3").join(&draft_pkg).join("rtx-tp1");
+        let layout_dir = resolve_exl3_package_dir(root, &draft_pkg).join("rtx-tp1");
         for cap in row_policy.capacities(req.decode_rows)? {
-            let path = layout_dir.join(policy.routed_export(cap)).join("v41_exl3.json");
+            let export_dir = layout_dir.join(policy.routed_export(cap));
+            let path = export_dir.join("v41_exl3.json");
             let doc: Value = read_json_file(&path).with_context(|| {
                 format!(
                     "missing NemoChonk FITQ 2.0 MTP routed AOT manifest {}",
@@ -1699,6 +1869,8 @@ pub fn verify_fitq2_program_bank(
                 req.fitq_prefill,
             )
             .with_context(|| format!("verifying {}", path.display()))?;
+            verify_fitq2_routed_export_artifacts(&export_dir, &doc, cap)
+                .with_context(|| format!("verifying MTP routed export {}", export_dir.display()))?;
             mtp_routed_manifests_verified += 1;
         }
     }
@@ -1734,7 +1906,8 @@ pub fn verify_fitq2_program_bank(
         for rank in 0..req.sparks {
             let layout_dir = trunk_pkg_dir.join(format!("tp{}-rank{rank}", req.sparks));
             for &cap in &caps {
-                let path = layout_dir.join(policy.routed_export(cap)).join("v41_exl3.json");
+                let export_dir = layout_dir.join(policy.routed_export(cap));
+                let path = export_dir.join("v41_exl3.json");
                 let doc: Value = read_json_file(&path).with_context(|| {
                     format!(
                         "missing NemoChonk FITQ 2.0 Spark routed AOT manifest {}",
@@ -1751,6 +1924,9 @@ pub fn verify_fitq2_program_bank(
                     req.fitq_prefill,
                 )
                 .with_context(|| format!("verifying {}", path.display()))?;
+                verify_fitq2_routed_export_artifacts(&export_dir, &doc, cap).with_context(|| {
+                    format!("verifying Spark routed export {}", export_dir.display())
+                })?;
                 spark_routed_manifests_verified += 1;
             }
         }
