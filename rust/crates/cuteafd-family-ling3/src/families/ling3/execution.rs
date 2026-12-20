@@ -146,12 +146,15 @@ impl ActiveUnit {
     }
 
     fn check_reply(&self, index: usize, origins: Option<&Arc<ReplyOrigins>>) -> Result<()> {
-        let same = match (self.origins.as_ref(), origins) {
-            (Some(active), Some(sent)) => Arc::ptr_eq(active, sent),
-            (None, None) => true,
-            _ => false,
-        };
-        ensure!(self.unit.index == index && same, "Ling Spark reply belongs to a different prefill unit");
+        ensure!(self.unit.index == index,
+            "Ling Spark reply for prefill unit {index} arrived while unit {} was active", self.unit.index);
+        match (self.origins.as_ref(), origins) {
+            (Some(active), Some(sent)) => ensure!(Arc::ptr_eq(active, sent),
+                "Ling Spark reply for unit {index} has a stale row map"),
+            (Some(_), None) => anyhow::bail!("Ling Spark reply for packed unit {index} is missing its row map"),
+            (None, Some(_)) => anyhow::bail!("Ling Spark reply for singleton unit {index} has an unexpected row map"),
+            (None, None) => {}
+        }
         Ok(())
     }
 }
@@ -1432,9 +1435,9 @@ mod tests {
         let active = ActiveUnit::new(&unit, scope)?;
         let sent = active.origins.clone().context("missing packed origins")?;
         active.check_reply(unit.index, Some(&sent))?;
-        assert!(active.check_reply(unit.index, None).is_err());
+        assert!(active.check_reply(unit.index, None).unwrap_err().to_string().contains("missing its row map"));
         let next = ActiveUnit::new(&unit, scope)?;
-        assert!(next.check_reply(unit.index, Some(&sent)).is_err());
+        assert!(next.check_reply(unit.index, Some(&sent)).unwrap_err().to_string().contains("stale row map"));
         let mut changed = unit.clone();
         changed.segments[0].tokens = 62..64;
         assert!(active.check(&changed).is_err());
@@ -1448,8 +1451,8 @@ mod tests {
         let single = ActiveUnit::new(&unit, Scope::prefill(&unit, &one)?)?;
         assert!(single.origins.is_none());
         single.check_reply(unit.index, None)?;
-        assert!(single.check_reply(unit.index, Some(&sent)).is_err());
-        assert!(single.check_reply(unit.index + 1, None).is_err());
+        assert!(single.check_reply(unit.index, Some(&sent)).unwrap_err().to_string().contains("unexpected row map"));
+        assert!(single.check_reply(unit.index + 1, None).unwrap_err().to_string().contains("arrived while unit"));
         Ok(())
     }
 
