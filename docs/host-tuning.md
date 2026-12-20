@@ -395,3 +395,116 @@ NIC rollback deletes a backup only after all its restore commands succeed; retai
 backup copies with the run receipt. It restores the *captured* global pause state
 (including today's on/on), not a guessed default. Check switch export and every
 host after rollback; do not resume serving on a partial restore.
+
+---
+
+## Zero-Reboot Wedged-GPU Recovery (PCIe FLR + NVIDIA Driver Reload)
+
+When an interrupted `compute-sanitizer` run or a deadlocked CUDA kernel leaves an
+RTX GPU stuck at 100% utilization / ~130–145 W / P0 with zero compute processes
+(`nvidia-smi --query-compute-apps` empty), `nvidia-smi --gpu-reset -i <idx>` works
+only on secondary GPUs. On a `boot_vga=1` primary GPU (`Display Active: Enabled`
+via `fbcon` even on a headless host), `nvidia-smi --gpu-reset` exits 3 with
+`GPU Reset couldn't run because GPU <bus_id> is the primary GPU`.
+
+You can recover one or both GPUs live without rebooting once no CUDA jobs hold
+any GPU on the host (hold/fence all local GPU leases first so nothing launches
+mid-reset).
+
+### 1. Verify zero CUDA clients and record PCI bus IDs
+
+```bash
+nvidia-smi --query-gpu=index,pci.bus_id,utilization.gpu,memory.used,power.draw,pstate --format=csv
+nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv
+docker ps --format 'table {{.ID}}\t{{.Names}}\t{{.Status}}'
+```
+
+Confirm zero GPU processes and zero GPU-attached containers remain, and check
+that each wedged GPU supports PCIe FLR (`cat /sys/bus/pci/devices/<bus_id>/reset_method`
+includes `flr`). Note the exact PCI bus IDs (e.g. `0000:11:00.0`, `0000:e1:00.0`).
+
+### 2. Stop GPU management services
+
+Stop every daemon holding `/dev/nvidia*` or NVML handles so module refcounts drop
+to zero (adjust the list to the services active on the host):
+
+```bash
+agent-sudo --agent-context "Stop GPU services before unloading nvidia modules for wedged-GPU reset" \
+  systemctl stop nvidia-persistenced.service gpu-fan-curve.service gpu-powerd.service gpu-powerd-ws.service gpu-powerd-webui.service
+```
+
+Verify zero external module holders remain before unloading:
+
+```bash
+lsmod | grep -i nvidia
+# Expected: nvidia_uvm 0, nvidia_drm 0, nvidia_modeset 1 (nvidia_drm only), nvidia 2 (nvidia_uvm,nvidia_modeset only)
+lsof /dev/nvidia* 2>/dev/null || true
+```
+
+If `nvidia_drm` still has a non-zero refcount due to `fbcon` on a headless host,
+unbind the framebuffer console first:
+
+```bash
+printf '0\n' | agent-sudo --agent-context "Unbind vtcon1 framebuffer console before unloading nvidia_drm" \
+  tee /sys/class/vtconsole/vtcon1/bind
+```
+
+### 3. Unload NVIDIA kernel modules
+
+```bash
+agent-sudo --agent-context "Unload nvidia kernel modules (0 open holders) before PCIe FLR reset" \
+  modprobe -r nvidia_uvm nvidia_drm nvidia_modeset nvidia
+```
+
+Confirm `lsmod | grep -i nvidia` prints nothing.
+
+### 4. Trigger hardware PCIe FLR on the wedged GPU(s)
+
+With `nvidia` unloaded, write `1` to each wedged GPU's sysfs `reset` file (single
+non-shell command via `tee`; avoids PCI bus renumbering):
+
+```bash
+printf '1\n' | agent-sudo --agent-context "Trigger hardware PCIe FLR reset on unbound wedged GPU(s)" \
+  tee /sys/bus/pci/devices/<bus_id_0>/reset /sys/bus/pci/devices/<bus_id_1>/reset
+```
+
+*(Fallback only if FLR fails or a card fell off the bus: write `1` to
+`/sys/bus/pci/devices/<bus_id>/remove` and its `.1` audio function, then write `1`
+to `/sys/bus/pci/rescan` while the driver is still unloaded.)*
+
+### 5. Reload NVIDIA kernel modules and restart GPU services
+
+```bash
+agent-sudo --agent-context "Reload nvidia kernel modules after PCIe FLR reset" \
+  modprobe -a nvidia nvidia_uvm nvidia_modeset nvidia_drm
+agent-sudo --agent-context "Restart GPU services after verified dual-GPU reset" \
+  systemctl start nvidia-persistenced.service gpu-fan-curve.service gpu-powerd.service gpu-powerd-ws.service gpu-powerd-webui.service
+```
+
+### 6. Verify idle state and real CUDA execution before unfencing leases
+
+```bash
+systemctl is-active nvidia-persistenced.service gpu-fan-curve.service gpu-powerd.service gpu-powerd-ws.service gpu-powerd-webui.service
+nvidia-smi --query-gpu=index,pci.bus_id,utilization.gpu,memory.used,power.draw,power.limit,temperature.gpu,pstate,clocks_event_reasons.active --format=csv
+python3 - <<'EOF'
+import ctypes
+cuda = ctypes.CDLL("libcuda.so.1")
+assert cuda.cuInit(0) == 0
+cnt = ctypes.c_int(0)
+assert cuda.cuDeviceGetCount(ctypes.byref(cnt)) == 0
+for i in range(cnt.value):
+    dev, ctx, ptr = ctypes.c_int(0), ctypes.c_void_p(), ctypes.c_ulonglong(0)
+    assert cuda.cuDeviceGet(ctypes.byref(dev), i) == 0
+    assert cuda.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev) == 0
+    assert cuda.cuMemAlloc_v2(ctypes.byref(ptr), 4096) == 0
+    assert cuda.cuMemsetD32_v2(ptr, 0x12345678, 1024) == 0
+    assert cuda.cuCtxSynchronize() == 0
+    assert cuda.cuMemFree_v2(ptr) == 0
+    assert cuda.cuCtxDestroy_v2(ctx) == 0
+    print(f"GPU {i}: CUDA context + alloc + memset + sync PASS")
+EOF
+```
+
+Only after every GPU reports `0 %` utilization, idle power (`P8`), `0x0` throttle
+reasons, active services, and passes the real CUDA context/alloc/sync check,
+release the fenced hardware leases.
