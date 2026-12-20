@@ -197,8 +197,8 @@ class Ladder:
     the one of least predicted error (each matrix's ``scores`` times its width's ``distortion``, the error the greedy rise
     by error drop per bit spends its bits against) among those whose bits sum to the target exactly. An exact dynamic
     program over the layer's bits above the lowest width, in steps of their common divisor, decides it: free over the
-    whole layer, no share fixed per width, no special rule. A target is refused only where no choice meets it. Ties go
-    to the lower width of the earlier unit. One width is a plain package: nothing to choose."""
+    whole layer, no share fixed per width, no special rule. A target is refused only where no choice meets it. On equal
+    predicted error the earlier unit keeps the lower width. One width is a plain package: nothing to choose."""
 
     def __init__(self, widths, target, rows, codebook):
         widths = tuple(widths)
@@ -247,7 +247,10 @@ class Ladder:
         best = numpy.full(total + 1, numpy.inf)
         best[0] = 0.0
         picks = numpy.zeros((len(groups), total + 1), dtype=numpy.int8)
-        for index, group in enumerate(groups):
+        # Units go in reverse plan order and are retraced in plan order: the retrace settles the earliest unit first,
+        # and its strict comparison keeps the lower width on a tie, so a tie widens the later unit.
+        for index in reversed(range(len(groups))):
+            group = groups[index]
             weight = sum(score[row.name] for row in group)
             reached = numpy.full(total + 1, numpy.inf)
             for level, cost in enumerate(costs[index]):
@@ -263,7 +266,7 @@ class Ladder:
             raise ValueError(f"a target of {float(self.target)} bits cannot be met exactly with {list(self.widths)} in "
                              f"{unit}")
         levels, left = [0] * len(groups), total
-        for index in range(len(groups) - 1, -1, -1):
+        for index in range(len(groups)):
             levels[index] = int(picks[index][left])
             left -= costs[index][levels[index]]
         if left:

@@ -303,6 +303,17 @@ def test_the_program_matches_brute_force_on_small_layers():
         assert error == pytest.approx(best, rel=1e-12), (trial, widths, float(target))
 
 
+def test_on_a_tie_the_earlier_unit_keeps_the_lower_width():
+    """Review #3736: equal predicted errors and bits that widen exactly one unit (or two of four): the later ones rise."""
+    for experts, widths, target, upper in ((2, (3, 4), 3.5, [1]), (4, (3, 4), 3.5, [2, 3]),
+                                           (2, (2.5, 3.5, 4.5), 3, [1]), (4, (2.5, 3.5, 4.5), 3, [2, 3])):
+        matrices = rows(layers=1, experts=experts, parts=("down_proj",))
+        ladder, got = laddered(matrices, lambda row: 1.0, widths, target)
+        risen = sorted(row.expert for row in matrices if got[row.name] > widths[0])
+        assert risen == upper, (widths, target, got)
+        assert ladder.layout() == got
+
+
 def test_one_width_takes_it_everywhere_and_needs_no_score():
     ladder = Ladder((3.5,), 3.5, rows(), book(3.5))
     assert set(ladder.choose(unit(0), {}, {}, {}).values()) == {3.5} and set(ladder.layout().values()) == {3.5}
