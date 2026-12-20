@@ -285,12 +285,56 @@ pub struct Qwen4Fitq2Catalog {
     pub stored_inactive_bytes: u64,
 }
 
-fn exact_tensor_layer(name: &str, layers: usize) -> Option<usize> {
+fn exact_name_layer(name: &str) -> Option<usize> {
     let rest = name
         .strip_prefix("model.language_model.layers.")
-        .or_else(|| name.strip_prefix("model.layers."))?;
-    let layer = rest.split_once('.')?.0.parse::<usize>().ok()?;
-    (layer < layers).then_some(layer)
+        .or_else(|| name.strip_prefix("model.layers."))
+        .or_else(|| name.strip_prefix("layers."))?;
+    let token = rest.split('.').next()?;
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    token.parse::<usize>().ok()
+}
+
+fn resolve_exact_tensor_layer(
+    name: &str,
+    rec_layer: i64,
+    num_hidden_layers: usize,
+) -> Result<Option<usize>> {
+    let declared_layer = if rec_layer == -1 {
+        None
+    } else if rec_layer >= 0 {
+        let layer = usize::try_from(rec_layer)
+            .with_context(|| format!("{name}: invalid FITQ 2.0 exact record layer {rec_layer}"))?;
+        ensure!(
+            layer < num_hidden_layers,
+            "{name}: FITQ 2.0 exact record layer {layer} is out of range \
+             (num_hidden_layers={num_hidden_layers})"
+        );
+        Some(layer)
+    } else {
+        bail!(
+            "{name}: invalid negative FITQ 2.0 exact record layer {rec_layer} \
+             (expected -1 for non-layer tensors or 0..{num_hidden_layers})"
+        );
+    };
+
+    if let Some(name_layer) = exact_name_layer(name) {
+        match declared_layer {
+            Some(layer) => ensure!(
+                layer == name_layer,
+                "{name}: FITQ 2.0 exact record layer conflict (name encodes layer {name_layer}, \
+                 metadata declares layer {layer})"
+            ),
+            None => bail!(
+                "{name}: FITQ 2.0 exact record layer conflict (name encodes layer {name_layer}, \
+                 metadata declares non-layer {rec_layer})"
+            ),
+        }
+    }
+
+    Ok(declared_layer)
 }
 
 fn record_total_bytes(record: &Record) -> Result<u64> {
@@ -411,7 +455,7 @@ impl Qwen4Fitq2Catalog {
                     stored_exact_bytes = stored_exact_bytes
                         .checked_add(rec_bytes)
                         .context("FITQ 2.0 exact bytes overflow")?;
-                    if let Some(layer) = exact_tensor_layer(name, cfg.layers) {
+                    if let Some(layer) = resolve_exact_tensor_layer(name, rec.layer, cfg.layers)? {
                         exact_layer_bytes[layer] = exact_layer_bytes[layer]
                             .checked_add(rec_bytes)
                             .context("FITQ 2.0 layer exact bytes overflow")?;
@@ -3523,9 +3567,10 @@ mod tests {
         Ok(())
     }
 
-    /// Review #3727 Finding 4: RTX memory accounting includes `Kind::Exact` checkpoint tensors
-    /// (`stored_exact_bytes` conserved across 1 and 2 RTX ranks) and enforces the budget check
-    /// explicitly as a weight-and-workspace lower-bound estimate (not full KV+serving admission).
+    /// Review #3727 Finding 4 & Review #3737 R1: RTX memory accounting includes `Kind::Exact`
+    /// checkpoint tensors (asserted per rank across 1 and 2 RTX, not only in aggregate) and
+    /// enforces the budget check explicitly as a weight-and-workspace lower-bound estimate
+    /// (not full KV+serving admission).
     #[test]
     fn rtx_exact_checkpoint_tensors_charged_and_lower_bound_budget_enforced() -> Result<()> {
         let snap_dir = tempfile::tempdir()?;
@@ -3535,9 +3580,14 @@ mod tests {
         )?;
         let catalog =
             Qwen4Fitq2Catalog::open(&CheckpointView::select(snap_dir.path(), CoreView::Original)?)?;
-        assert!(catalog.stored_exact_bytes > 0);
-        assert!(catalog.exact_non_layer_bytes > 0);
-        assert_eq!(catalog.exact_layer_bytes.len(), catalog.geometry.layers);
+        let embed_bytes = (catalog.geometry.vocab_size * catalog.geometry.hidden * 2) as u64;
+        let norm_bytes = (catalog.geometry.hidden * 2) as u64;
+        let expected_non_layer = embed_bytes + norm_bytes;
+        let expected_total_exact =
+            expected_non_layer + norm_bytes * (catalog.geometry.layers as u64);
+        assert_eq!(catalog.exact_non_layer_bytes, expected_non_layer);
+        assert_eq!(catalog.exact_layer_bytes, vec![norm_bytes; catalog.geometry.layers]);
+        assert_eq!(catalog.stored_exact_bytes, expected_total_exact);
 
         let bank_dir = tempfile::tempdir()?;
         let manifest = install_fitq2_program_bank(
@@ -3562,6 +3612,25 @@ mod tests {
             )?;
             let total_exact: u64 = table.rtx_ranks.iter().map(|r| r.exact_weight_bytes).sum();
             assert_eq!(total_exact, catalog.stored_exact_bytes, "rtx={rtx}");
+            if rtx == 1 {
+                assert_eq!(
+                    table.rtx_ranks[0].exact_weight_bytes, expected_total_exact,
+                    "1-RTX rank 0 exact_weight_bytes"
+                );
+            } else {
+                // Default 2-RTX split cut is `layers / 2 = 20`:
+                // rank 0 owns non-layer exact tensors + layers 0..20; rank 1 owns layers 20..40.
+                assert_eq!(
+                    table.rtx_ranks[0].exact_weight_bytes,
+                    expected_non_layer + 20 * norm_bytes,
+                    "2-RTX rank 0 exact_weight_bytes"
+                );
+                assert_eq!(
+                    table.rtx_ranks[1].exact_weight_bytes,
+                    20 * norm_bytes,
+                    "2-RTX rank 1 exact_weight_bytes"
+                );
+            }
             for r in &table.rtx_ranks {
                 assert!(r.exact_weight_bytes > 0, "rtx={rtx} rank {}", r.partition.rank);
                 assert_eq!(r.other_bytes(), 0);
@@ -3574,27 +3643,30 @@ mod tests {
                 );
             }
 
-            // Budget equal ONLY to quantized arenas + workspaces (omitting exact tensors) MUST fail!
-            let r0 = &table.rtx_ranks[0];
-            let quantized_only_r0 =
-                r0.weight_and_workspace_lower_bound_bytes() - r0.exact_weight_bytes;
-            let mut tight_budgets: Vec<u64> = table
-                .rtx_ranks
-                .iter()
-                .map(|r| r.weight_and_workspace_lower_bound_bytes())
-                .collect();
-            tight_budgets[0] = quantized_only_r0;
-            let err = table
-                .check_weight_and_workspace_lower_bound_budgets(&tight_budgets, &[])
-                .unwrap_err()
-                .to_string();
-            assert!(
-                err.contains("weight-and-workspace lower-bound estimate")
-                    && err.contains("exact checkpoint tensor bytes")
-                    && err.contains("excludes KV cache")
-                    && err.contains("#1061"),
-                "expected explicit lower-bound diagnostic, got: {err}"
-            );
+            // Budget equal ONLY to quantized arenas + workspaces (omitting exact tensors)
+            // on ANY rank MUST fail!
+            for rank in 0..rtx {
+                let r = &table.rtx_ranks[rank];
+                let quantized_only =
+                    r.weight_and_workspace_lower_bound_bytes() - r.exact_weight_bytes;
+                let mut tight_budgets: Vec<u64> = table
+                    .rtx_ranks
+                    .iter()
+                    .map(|r| r.weight_and_workspace_lower_bound_bytes())
+                    .collect();
+                tight_budgets[rank] = quantized_only;
+                let err = table
+                    .check_weight_and_workspace_lower_bound_budgets(&tight_budgets, &[])
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains("weight-and-workspace lower-bound estimate")
+                        && err.contains("exact checkpoint tensor bytes")
+                        && err.contains("excludes KV cache")
+                        && err.contains("#1061"),
+                    "rtx={rtx} rank={rank}: expected explicit lower-bound diagnostic, got: {err}"
+                );
+            }
 
             // Budget matching full weight-and-workspace lower bound passes.
             let exact_budgets: Vec<u64> = table
@@ -3604,6 +3676,206 @@ mod tests {
                 .collect();
             table.check_weight_and_workspace_lower_bound_budgets(&exact_budgets, &[])?;
         }
+        Ok(())
+    }
+
+    /// Review #3737 R1: `Kind::Exact` records honor declared `record.layer` (including
+    /// non-`model.layers.<idx>` names assigned to a rank-1 layer), reject name-vs-metadata
+    /// layer conflicts (including missing `-1` metadata when the name encodes a layer), and
+    /// fail closed on out-of-range (`>= num_hidden_layers`) or invalid negative (`< -1`) layers.
+    #[test]
+    fn exact_tensor_declared_layer_routing_and_conflict_validation() -> Result<()> {
+        let snap_dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(
+            snap_dir.path(),
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let bank_dir = tempfile::tempdir()?;
+        let manifest = install_fitq2_program_bank(
+            bank_dir.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+        let manifest_file = snap_dir.path().join(cuteafd_loader_io::formats::fitq2::MANIFEST);
+        let original_manifest: Value = serde_json::from_slice(&fs::read(&manifest_file)?)?;
+
+        let write_mutated_manifest = |edit: &dyn Fn(&mut Value)| -> Result<()> {
+            let mut doc = original_manifest.clone();
+            edit(&mut doc);
+            fs::write(&manifest_file, serde_json::to_vec(&doc)?)?;
+            Ok(())
+        };
+
+        // 1. Exact record without `model.layers.<idx>` in its name whose declared `layer: 25`
+        //    assigns it to a rank-1 layer MUST be charged to rank 1 (not rank 0 non-layer).
+        write_mutated_manifest(&|doc| {
+            let tensors = doc["tensors"].as_object_mut().unwrap();
+            let mut rec = tensors
+                .remove("model.language_model.norm.weight")
+                .expect("norm exact record");
+            rec["layer"] = serde_json::json!(25);
+            tensors.insert("custom.rank1_layer_aux.weight".into(), rec);
+        })?;
+        let catalog =
+            Qwen4Fitq2Catalog::open(&CheckpointView::select(snap_dir.path(), CoreView::Original)?)?;
+        let embed_bytes = (catalog.geometry.vocab_size * catalog.geometry.hidden * 2) as u64;
+        let norm_bytes = (catalog.geometry.hidden * 2) as u64;
+        assert_eq!(catalog.exact_non_layer_bytes, embed_bytes);
+        assert_eq!(catalog.exact_layer_bytes[25], 2 * norm_bytes);
+
+        let topo2 = Qwen4Fitq2Topology::new(2, 0, 40, 40, 2048, 1, 64, MountMode::DirectMount)?;
+        let table2 = Qwen4Fitq2MemoryTable::build(
+            &catalog,
+            &topo2,
+            None,
+            Request::Auto,
+            Some(&manifest),
+            SparkReplyFormat::Bf16,
+        )?;
+        assert_eq!(
+            table2.rtx_ranks[0].exact_weight_bytes,
+            embed_bytes + 20 * norm_bytes,
+            "rank 0 must NOT absorb custom rank-1 exact record into non-layer bucket"
+        );
+        assert_eq!(
+            table2.rtx_ranks[1].exact_weight_bytes,
+            21 * norm_bytes,
+            "rank 1 must be charged for custom exact record with declared layer=25"
+        );
+        assert_eq!(
+            table2.rtx_ranks[0].exact_weight_bytes + table2.rtx_ranks[1].exact_weight_bytes,
+            catalog.stored_exact_bytes
+        );
+
+        // An understated rank-1 budget (omitting the non-layer-named rank-1 record) fails closed.
+        let understated_budgets = [
+            table2.rtx_ranks[0].weight_and_workspace_lower_bound_bytes(),
+            table2.rtx_ranks[1].weight_and_workspace_lower_bound_bytes() - norm_bytes,
+        ];
+        assert!(
+            table2
+                .check_weight_and_workspace_lower_bound_budgets(&understated_budgets, &[])
+                .is_err(),
+            "understated rank-1 budget must fail closed"
+        );
+
+        // 2. Inactive `mtp.*` exact record with drafter `layer: 40` stays separated in
+        //    `stored_inactive_bytes` and does not trip backbone range validation.
+        write_mutated_manifest(&|doc| {
+            let tensors = doc["tensors"].as_object_mut().unwrap();
+            let mut rec = tensors
+                .remove("model.language_model.norm.weight")
+                .expect("norm exact record");
+            rec["layer"] = serde_json::json!(40);
+            tensors.insert("mtp.layers.0.input_layernorm.weight".into(), rec);
+        })?;
+        let mtp_catalog =
+            Qwen4Fitq2Catalog::open(&CheckpointView::select(snap_dir.path(), CoreView::Original)?)?;
+        assert_eq!(mtp_catalog.exact_non_layer_bytes, embed_bytes);
+        assert!(mtp_catalog.stored_inactive_bytes >= norm_bytes);
+
+        // 3. Conflicting `record.layer` vs `model.layers.<idx>.*` name -> rejected fail-closed.
+        write_mutated_manifest(&|doc| {
+            let tensors = doc["tensors"].as_object_mut().unwrap();
+            let mut rec = tensors
+                .remove("model.language_model.layers.25.input_layernorm.weight")
+                .expect("layer 25 exact record");
+            rec["layer"] = serde_json::json!(5);
+            tensors.insert("model.layers.25.input_layernorm.weight".into(), rec);
+        })?;
+        let err = Qwen4Fitq2Catalog::open(&CheckpointView::select(
+            snap_dir.path(),
+            CoreView::Original,
+        )?)
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("layer conflict") && err.contains("25") && err.contains('5'),
+            "expected layer conflict error for model.layers.25 vs layer=5, got: {err}"
+        );
+
+        // 4. Conflicting `record.layer` vs `model.language_model.layers.<idx>.*` name -> rejected.
+        write_mutated_manifest(&|doc| {
+            let tensors = doc["tensors"].as_object_mut().unwrap();
+            tensors["model.language_model.layers.25.input_layernorm.weight"]["layer"] =
+                serde_json::json!(5);
+        })?;
+        let err = Qwen4Fitq2Catalog::open(&CheckpointView::select(
+            snap_dir.path(),
+            CoreView::Original,
+        )?)
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("layer conflict") && err.contains("25") && err.contains('5'),
+            "expected layer conflict error for model.language_model.layers.25 vs layer=5, got: {err}"
+        );
+
+        // 5. Missing `record.layer` (`-1`) when name encodes a layer -> rejected fail-closed.
+        write_mutated_manifest(&|doc| {
+            let tensors = doc["tensors"].as_object_mut().unwrap();
+            let mut rec = tensors
+                .remove("model.language_model.layers.25.input_layernorm.weight")
+                .expect("layer 25 exact record");
+            rec["layer"] = serde_json::json!(-1);
+            tensors.insert("model.layers.25.input_layernorm.weight".into(), rec);
+        })?;
+        let err = Qwen4Fitq2Catalog::open(&CheckpointView::select(
+            snap_dir.path(),
+            CoreView::Original,
+        )?)
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("layer conflict") && err.contains("25") && err.contains("-1"),
+            "expected layer conflict error for model.layers.25 vs layer=-1, got: {err}"
+        );
+
+        // 6. Out-of-range `record.layer >= num_hidden_layers` -> rejected fail-closed.
+        for (tensor_name, bad_layer) in [
+            ("custom.out_of_range.weight", 40i64),
+            ("model.layers.40.input_layernorm.weight", 40i64),
+            ("custom.out_of_range.weight", 99i64),
+        ] {
+            write_mutated_manifest(&|doc| {
+                let tensors = doc["tensors"].as_object_mut().unwrap();
+                let mut rec = tensors
+                    .remove("model.language_model.norm.weight")
+                    .expect("norm exact record");
+                rec["layer"] = serde_json::json!(bad_layer);
+                tensors.insert(tensor_name.into(), rec);
+            })?;
+            let err = Qwen4Fitq2Catalog::open(&CheckpointView::select(
+                snap_dir.path(),
+                CoreView::Original,
+            )?)
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("out of range") && err.contains(&bad_layer.to_string()),
+                "{tensor_name} layer={bad_layer}: expected out-of-range error, got: {err}"
+            );
+        }
+
+        // 7. Invalid negative `record.layer < -1` -> rejected fail-closed.
+        write_mutated_manifest(&|doc| {
+            let tensors = doc["tensors"].as_object_mut().unwrap();
+            tensors["model.language_model.norm.weight"]["layer"] = serde_json::json!(-2);
+        })?;
+        let err = Qwen4Fitq2Catalog::open(&CheckpointView::select(
+            snap_dir.path(),
+            CoreView::Original,
+        )?)
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("invalid negative") && err.contains("-2"),
+            "expected invalid negative layer error, got: {err}"
+        );
+
         Ok(())
     }
 }
