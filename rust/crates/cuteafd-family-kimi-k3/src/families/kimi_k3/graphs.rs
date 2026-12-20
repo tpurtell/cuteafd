@@ -654,12 +654,25 @@ impl<'a> Graphs<'a> {
             }
             return Ok(false);
         }
-        let submitted = body();
+        if let Err(error) = body() {
+            // End on the owning device, but never instantiate or update a
+            // donor with a partial recording. Only a complete body may call
+            // end_capture, which also finalizes the executable.
+            // SAFETY: this lane began capture above and still owns the stream.
+            let ended = stream.device.run(|| unsafe {
+                stream.device.library.cuda_graph_capture_source(stream.raw).map(drop)
+            });
+            self.bank_mut(key.op).cache_ticket_failed(ticket, ended.as_ref().err().unwrap_or(&error));
+            return match ended {
+                Ok(()) => Err(error),
+                Err(ended) => Err(error.context(format!("ending failed Kimi capture: {ended:#}"))),
+            };
+        }
         // SAFETY: ends the matching capture on this same retained stream.
         let ended = stream.device.run(|| unsafe {
             crate::shared::decode_graph::end_capture(&stream.device.library, stream.raw, &mut ticket) });
-        match (submitted, ended) {
-            (Ok(()), Ok((raw, nodes, width, spans, inspection_error))) => {
+        match ended {
+            Ok((raw, nodes, width, spans, inspection_error)) => {
                 if let Some(error) = inspection_error {
                     tracing::warn!(%error, ?key, "Kimi graph topology unknown; capture is not chain reusable");
                 }
@@ -689,17 +702,7 @@ impl<'a> Graphs<'a> {
                 self.captured += 1;
                 Ok(true)
             }
-            (Err(error), Ok((raw, ..))) => {
-                self.bank_mut(key.op).cache_ticket_failed(ticket, &error);
-                // SAFETY: the failed capture's executable has never launched.
-                unsafe { stream.device.library.cuda_graph_exec_destroy(raw)?; }
-                Err(error)
-            }
-            (Err(error), Err(ended)) => {
-                self.bank_mut(key.op).cache_ticket_failed(ticket, &ended);
-                Err(error.context(format!("ending failed Kimi capture: {ended:#}")))
-            }
-            (Ok(()), Err(error)) => {
+            Err(error) => {
                 if self.bank_mut(key.op).cache_ticket_failed(ticket, &error) {
                     tracing::warn!(%error, ?key, "Kimi graph instantiation unavailable; running eagerly");
                 }
@@ -1033,6 +1036,94 @@ fn prewarm_width_unit<S: BucketPrewarmStore>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // At the hard cap only a cold donor can admit the second rank-local FFN.
+    #[test]
+    fn interrupted_capture_preserves_donor_until_complete_retry() -> Result<()> {
+        use crate::shared::{decode_graph::device::LaneCycles, memory::device::Device};
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+
+        let [donor, receiver] = [0, 1].map(|layer| Key { lane: 0, rank: 0, rows: 8, op: Op::Ffn(layer) });
+        let fixture = Fixture::build_for_tests()?;
+        let counts = || -> Result<(usize, usize)> {
+            let events = fixture.events()?;
+            Ok((events.matches('G').count(), events.matches('g').count()))
+        };
+        let library = fixture.load()?;
+        fixture.configure_capture_nodes(&library, 2)?;
+        let stream = Stream::new(Device {
+            library: &library,
+            id: 0,
+        })?;
+        let mut bank = Graphs::new();
+        let reserve = 4 * kimi_bootstrap(2, 0);
+        bank.attach_for_test(-90710, 2, 0, reserve, false)?;
+        let mut cycles = LaneCycles::register_policy(0, 1, |visit| bank.visit(visit))?;
+        assert_eq!(bank.prewarm_explicit(&stream, &[donor], |_| Ok(()))?, 1);
+        stream.drain()?;
+        bank.bank.cache_measured(reserve);
+        let original = bank.bank.get(&donor).unwrap().raw;
+        let age = |bank: &mut Graphs<'_>, cycles: &mut LaneCycles<'_>| -> Result<()> {
+            for _ in 0..2 {
+                // SAFETY: this policy-only lane owns both banks and all prior
+                // fixture launches have drained before either epoch is credited.
+                unsafe {
+                    cycles.begin(|visit| bank.visit(visit))?;
+                }
+                cycles.complete()?;
+            }
+            Ok(())
+        };
+        for status in [0, cuteafd_ffi::CUTEAFD_STATUS_INTERNAL_ERROR] {
+            age(&mut bank, &mut cycles)?;
+            let error = bank
+                .prewarm_explicit(&stream, &[receiver], |_| {
+                    // The second interruption also fails the native end operation.
+                    fixture.configure_capture(&library, status)?;
+                    anyhow::bail!("interrupted FFN receiver");
+                })
+                .unwrap_err();
+            fixture.configure_capture(&library, 0)?;
+            assert_eq!(error.root_cause().to_string(), "interrupted FFN receiver");
+            assert_eq!(
+                error.to_string().contains("ending failed Kimi capture"),
+                status != 0
+            );
+            let snapshot = bank.bank.device_snapshot_for_test().unwrap();
+            assert_eq!(snapshot.pending_capture, 0);
+            assert_eq!((snapshot.charged, snapshot.live_bytes), (reserve, reserve));
+            assert_eq!(snapshot.cycles[&Cycle::Other].donor_rekeys, 0);
+            assert_eq!(bank.bank.get(&donor).unwrap().raw, original);
+            assert!(!bank.cached(&receiver));
+            assert_eq!(counts()?, (1, 0));
+            assert!(!fixture.events()?.contains('U'));
+            bank.graph(&stream, donor, false, false, false, || {
+                anyhow::bail!("lost donor")
+            })?;
+            stream.drain()?;
+        }
+        age(&mut bank, &mut cycles)?;
+        assert_eq!(bank.prewarm_explicit(&stream, &[receiver], |_| Ok(()))?, 1);
+        assert!(!bank.cached(&donor));
+        bank.graph(&stream, receiver, false, false, false, || {
+            anyhow::bail!("lost receiver")
+        })?;
+        stream.drain()?;
+        let snapshot = bank.bank.device_snapshot_for_test().unwrap();
+        assert_eq!(snapshot.pending_capture, 0);
+        assert_eq!((snapshot.charged, snapshot.live_bytes), (reserve, reserve));
+        let counters = &snapshot.cycles[&Cycle::Other];
+        assert_eq!((counters.donor_rekeys, counters.updates_hard), (1, 1));
+        assert_eq!(fixture.events()?.matches('U').count(), 1);
+        assert_eq!(bank.replays(), 3);
+        bank.clear();
+        // One instantiate, one transfer. The fixture frees the old invalidated
+        // handle separately from its live successor.
+        assert_eq!(counts()?, (1, 2));
+        let settled = bank.bank.device_snapshot_for_test().unwrap();
+        assert_eq!((settled.pending_capture, settled.native_pools.live_execs), (0, 0));
+        Ok(())
+    }
 
     #[test]
     fn no_kimi_key_can_commit_fewer_than_two_nodes() {
