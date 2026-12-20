@@ -287,7 +287,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
             decode_lanes: 1, rtx_gpus: devices.len(), draft_length: None,
         })? as usize;
     let (_, attention) = super::serve::resolve_attention_placement(devices.len(), args.attention_placement.as_str())?;
-    formats.check_attention_placement(devices.len(), attention)?;
+    let context_split = EnginePlacement::Golden(attention).context_split(devices.len(), formats)?;
     let target_prefill = if let Some(precision) = qualification {
         use cuteafd_loader_hy4::{families::hy4_flash::weight_layout, placement::families::hy4_flash::layer_modes};
         let model = hy4_plan::Model::open(&checkpoint)?;
@@ -356,7 +356,6 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
             "hy4f-golden --prefill-waves {prefill_waves} requires 64-row-aligned --prefill-units (got {unit})"
         );
     }
-    let context_split = EnginePlacement::Golden(attention).context_split(devices.len(), formats)?;
     let local_pages = if context_split { max_pages.div_ceil(2).max(16) } else { max_pages };
     let draft_tp = if args.resume_dfly2 && args.tp2_dflash { 2 } else { 1 };
     ensure!(
@@ -1149,6 +1148,11 @@ mod tests {
             assert!(Golden(Heads).context_split(2, pair).is_err());
         }
         assert!(Golden(Heads).context_split(2, KvFormats { dsa: I8, swa: Fp8 }).is_err());
+        // Layers does not trigger the integer heads check. BMS still requires ContextSplit.
+        let bms = KvFormats { dsa: I4m, swa: I8 };
+        assert!(bms.check_golden_attention_placement(2, Layers).is_err());
+        assert!(bms.check_golden_attention_placement(2, Heads).is_err());
+        bms.check_golden_attention_placement(2, Context)?;
         Ok(())
     }
 

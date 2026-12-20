@@ -2272,11 +2272,15 @@ impl EnginePlacement {
     pub(super) fn context_split(self, gpus: usize, formats: KvFormats) -> Result<bool> {
         formats.validate()?;
         let attention = match self {
-            Self::Golden(AttentionPlacement::Heads) if gpus == 2
-                && formats.dsa == MlaKvLayout::I8 && formats.swa == MlaKvLayout::I8 => return Ok(false),
-            Self::Serving(p) | Self::Golden(p) => p,
+            Self::Serving(p) => {
+                formats.check_attention_placement(gpus, p)?;
+                p
+            }
+            Self::Golden(p) => {
+                formats.check_golden_attention_placement(gpus, p)?;
+                p
+            }
         };
-        formats.check_attention_placement(gpus, attention)?;
         match (gpus, attention) {
             (1 | 2, AttentionPlacement::Heads) => Ok(false),
             (2, AttentionPlacement::Context) => Ok(true),
