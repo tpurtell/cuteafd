@@ -225,21 +225,82 @@ def test_three_widths_are_chosen_by_error_drop_per_bit():
     assert sorted(flat.values()) == [1.25] * 48 + [1.75] * 48              # 0.25 bits over 96 matrices: 48 half steps
 
 
-def test_two_widths_choose_what_the_split_chooses():
-    """The ladder with two widths is the two-width rule: the same matrices take the upper width."""
+def predicted(matrices, relative, widths):
+    """The predicted error of a choice, the ladder's objective."""
+    score = {}
+    for layer in {row.unit for row in matrices}:
+        members = [row for row in matrices if row.unit == layer]
+        experts = {row.expert for row in members}
+        score |= allocate.scores(members, {row.name: relative(row) for row in members}, dict.fromkeys(experts, 1.0),
+                                 dict.fromkeys(experts, 10 ** 9))
+    return sum(score[name] * allocate.distortion(bits) for name, bits in widths.items())
+
+
+def test_two_widths_never_lose_to_the_split():
+    """With two widths the exact choice leaves no more predicted error than the two-width rule's, at the same bits."""
     for experts, target in ((16, 3.5), (18, 3.5), (256, 3.25), (2, 3.5)):
         matrices = rows(experts=experts)
         _, got = laddered(matrices, uneven, (3, 4), target)
-        assert {name for name, bits in got.items() if bits == 4} == raised(matrices, uneven, target=target)
+        split = Split((3, 4), target, matrices, WHOLE)
+        chosen = {name: bits for layer in split.layers for name, bits in split.choose(
+            layer, {row.name: uneven(row) for row in split.layers[layer]}, dict.fromkeys(range(experts), 1.0),
+            dict.fromkeys(range(experts), 10 ** 9)).items()}
+        assert predicted(matrices, uneven, got) <= predicted(matrices, uneven, chosen) * (1 + 1e-12)
 
 
-def test_a_ladder_repairs_a_layer_greedy_leaves_short():
-    """Pairs first by score fill all but one matrix of the budget while every down is taken: one down gives its step back
-    and the best pair takes its own."""
-    matrices = rows(layers=1, experts=2)                                   # six matrices, three bits above 3
-    names = lambda got: sorted(name.split("experts.")[1] for name, bits in got.items() if bits == 4)
+def test_a_ladder_fills_a_layer_greedy_would_leave_short():
+    """Six matrices, three bits above 3: the two loud downs alone would leave one bit no single matrix fills, so the
+    loudest down and one pair rise."""
+    matrices = rows(layers=1, experts=2)
     _, got = laddered(matrices, lambda row: 3.0 + row.expert if row.part == "down_proj" else 1.0, (3, 4), 3.5)
-    assert names(got) == ["0.gate_proj", "0.up_proj", "1.down_proj"]
+    raised_ = sorted(name.split("experts.")[1] for name, bits in got.items() if bits == 4)
+    assert "1.down_proj" in raised_ and len(raised_) == 3 and sum(".down_proj" in name for name in raised_) == 1
+
+
+def test_codex_counterexample_is_met_exactly():
+    """Review #3730: five gated experts at (2, 2.5, 5.5) and 2.6 bits. Every first rise spends 7.5 of 9 half bits and no
+    one trade adds the 1.5 left; one down at 5.5, two downs at 2 and the rest at 2.5 is exact."""
+    matrices = rows(layers=1, experts=5)
+    for relative in (lambda row: 1.0, uneven, lambda row: 10.0 if row.part == "down_proj" else 1.0):
+        _, got = laddered(matrices, relative, (2, 2.5, 5.5), 2.6)
+        assert sum(Fraction(str(bits)) for bits in got.values()) == Fraction("2.6") * 15
+
+
+def test_the_program_matches_brute_force_on_small_layers():
+    """The least predicted error at exactly the target, and a refusal exactly where no choice meets it, against every
+    choice of every unit."""
+    import itertools
+    import random
+    generator = random.Random(1040)
+    ladders = ((2, 2.5, 5.5), (1.25, 1.75, 2), (2.5, 3.5, 4.5), (3, 4), (0.5, 1), (2, 3.5, 4))
+    for trial in range(120):
+        widths = generator.choice(ladders)
+        experts, parts = generator.choice(((1, PARTS), (2, PARTS), (3, PARTS), (3, ("up_proj", "down_proj")),
+                                           (4, ("up_proj", "down_proj"))))
+        matrices = rows(layers=1, experts=experts, parts=parts)
+        step = Fraction(1, 8)
+        lower, upper = Fraction(str(widths[0])), Fraction(str(widths[-1]))
+        target = lower + step * generator.randrange(1, int((upper - lower) / step))
+        relative = {row.name: generator.uniform(.1, 10.0) for row in matrices}
+        groups = allocate.units(matrices)
+        score = allocate.scores(matrices, relative, dict.fromkeys(range(experts), 1.0),
+                                dict.fromkeys(range(experts), 10 ** 9))
+        best = None
+        for choice in itertools.product(range(len(widths)), repeat=len(groups)):
+            bits = sum(Fraction(str(widths[level])) * len(group) for level, group in zip(choice, groups))
+            if bits == target * len(matrices):
+                error = sum(score[row.name] * allocate.distortion(widths[level])
+                            for level, group in zip(choice, groups) for row in group)
+                best = error if best is None else min(best, error)
+        if best is None:
+            with pytest.raises(ValueError, match="cannot be met exactly"):
+                Ladder(widths, float(target), matrices, book(*widths))
+            continue
+        ladder = Ladder(widths, float(target), matrices, book(*widths))
+        got = ladder.check(unit(0), ladder.choose(unit(0), relative, dict.fromkeys(range(experts), 1.0),
+                                                  dict.fromkeys(range(experts), 10 ** 9)))
+        error = sum(score[name] * allocate.distortion(bits) for name, bits in got.items())
+        assert error == pytest.approx(best, rel=1e-12), (trial, widths, float(target))
 
 
 def test_one_width_takes_it_everywhere_and_needs_no_score():
@@ -255,10 +316,13 @@ def test_impossible_ladders_are_refused():
             Ladder(widths, target, rows(), book(2, 2.5, 3, 3.5, 4, 4.5, 5))
     with pytest.raises(ValueError, match="no widths"):
         Ladder((3, 4), 3.5, rows(), book(3))
-    with pytest.raises(ValueError, match="whole number of steps"):
+    with pytest.raises(ValueError, match="cannot be met exactly"):
         Ladder((3, 4), 3.5, rows(experts=1, parts=PARTS[:2]), WHOLE)          # one pair: one bit or none
-    with pytest.raises(ValueError, match="whole number of steps"):
+    with pytest.raises(ValueError, match="cannot be met exactly"):
         Ladder((3, 4), 3.01, rows(experts=16), WHOLE)
+    with pytest.raises(ValueError, match="no widths"):                         # plain8 is a core code only
+        Ladder((6, 8), 7, rows(), SimpleNamespace(name="fitq2", supports=lambda bits: True,
+                                                 supports_expert=lambda bits: bits != 8))
 
 
 def test_ladder_widths_are_held_to_the_target():

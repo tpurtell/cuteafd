@@ -136,6 +136,11 @@ class Recipe:
             raise ValueError(f"[numerics] pins covariance and host_class, and may pin {sorted(allowed)}")
         if core_code is not None:
             mix, target = _fitq2_outputs(mix, target)
+            from . import fitq2
+            given = {bits for _, bits in variants} | {bits for entry in mix or () for bits in entry}
+            if bad := sorted(given - set(fitq2.WIDTH_CODES)):
+                raise ValueError(f"FITQ 2.0 has no expert code at {bad} bits: routed experts take "
+                                 f"{sorted(fitq2.WIDTH_CODES)} (plain8 is a core_code only)")
         elif mix is not None:
             pairs = mix if isinstance(mix, list) and mix and all(isinstance(pair, list) for pair in mix) else [mix]
             if (not all(isinstance(pair, list) and len(pair) == 2 and all(map(naming.is_width, pair))

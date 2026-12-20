@@ -21,7 +21,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mcq import allocate, cli, encode, fitq2, fitq2_verify, fork, predict, probe  # noqa: E402
+from mcq import allocate, cli, encode, naming, fitq2, fitq2_verify, fork, predict, probe  # noqa: E402
 import mcq_glm5_flash_tiny as tiny  # noqa: E402
 
 TARGETS = {"glm5-flash-tiny-FITQ2-3bpw": ((2.5, 3.5), 3), "glm5-flash-tiny-FITQ2-4bpw": ((3.5, 4.5), 4),
@@ -43,6 +43,7 @@ min_expert_rows = 64
 """
 
 
+EFFORT = "stand-in"           # a non-default effort: every package's manifest must keep it
 REAL = fork.fork_module("exllamav3.modules.quant.exl3_lib.fitq2")      # bound before any stand-in replaces it
 
 
@@ -62,7 +63,8 @@ def fake_encode(weight, H_data, code, *, seed=787, sigma_reg=.025, device=None, 
     words = real.V2_CODES[code]["words"]
     streams = None if code == "plain8" else rng.integers(0, 2 ** 32, (k // 16, n // 16, words), dtype=np.uint32)
     q = rng.integers(0, 256, (n, k), dtype=np.uint8) if code == "plain8" else None
-    record = real.LinearRecord(code, (n, k), s_row, sign_in, out_signs, streams=streams, q=q, unit=real.unit_value(code))
+    record = real.LinearRecord(code, (n, k), s_row, sign_in, out_signs, streams=streams, q=q, unit=real.unit_value(code),
+                               effort=EFFORT)
     metrics = dict(quantizer_path="hessian_ldlq", hessian_metric_status="ok", hessian_sample_count=H_data["count"],
                    hessian_transform_compute_dtype="torch.float64",
                    hessian_weighted_relative_error=1e-4 / real.V2_CODES[code]["bits"])
@@ -170,6 +172,7 @@ def test_each_package_meets_its_bits_exactly_with_one_fq6_core(reference):
             else:
                 core.add(record["code"])
         assert core == {"fq6"}
+        assert {record["effort"] for record in tensors.values() if record["kind"] == "packed"} == {EFFORT}
         assert sorted(experts) == [3, 4, tiny.LAYERS]              # every routed decoder layer and the drafter's
         for layer, chosen in experts.items():
             assert set(chosen.values()) <= set(widths)
@@ -263,9 +266,14 @@ def test_fitq2_recipes_name_their_packages_and_refuse_what_cannot_be(tmp_path):
     assert [row.widths for row in rows] == [(2.5, 3.5), (3.5, 4.5), None]
     assert [cli._output_key(run1, row) for row in rows] == ["fitq2-k2p5-3p5m3", "fitq2-k3p5-4p5m4", "fitq2-k3p5"]
     assert run1.identity()["expert_target"] == [3, 4, 3.5]
-    run2 = load("expert_widths = [[1.25, 1.75, 2], [1.25], [0.5, 1], [0.5]]\nexpert_target = [1.5, 1.25, 0.75, 0.5]\n")
-    assert [row.name for row in cli.packages(run2, source, tmp_path / "root")] == [
+    # Run 2 waits for the sub-2-bit codes (#1051): refused at the recipe until the codebook has them; its names are ready.
+    with pytest.raises(ValueError, match=r"no expert code at \[0.5, 1, 1.25, 1.75\] bits"):
+        load("expert_widths = [[1.25, 1.75, 2], [1.25], [0.5, 1], [0.5]]\nexpert_target = [1.5, 1.25, 0.75, 0.5]\n")
+    assert [naming.package_name(source.repo, "fitq2", bits, mc=False, widths=widths) for widths, bits in (
+        ((1.25, 1.75, 2), 1.5), (None, 1.25), ((0.5, 1), 0.75), (None, 0.5))] == [
         "Qwen4-35B-A3B-FITQ2-1.5bpw", "Qwen4-35B-A3B-FITQ2-K1.25", "Qwen4-35B-A3B-FITQ2-0.75bpw", "Qwen4-35B-A3B-FITQ2-K0.5"]
+    codec = encode.Fitq2Codec()
+    assert codec.supports(8) and not codec.supports_expert(8) and codec.supports_expert(3.5)
     one = load("expert_widths = [2.5, 3.5]\nexpert_target = 2.75\n")
     assert [row.name for row in cli.packages(one, source, tmp_path / "root")] == ["Qwen4-35B-A3B-FITQ2-2.75bpw"]
     assert [row.name for row in cli.packages(load("expert_widths = [[3, 4], [3.5]]\n"), source, tmp_path)] == [
@@ -277,7 +285,9 @@ def test_fitq2_recipes_name_their_packages_and_refuse_what_cannot_be(tmp_path):
                        ("expert_widths = [[3.5]]\nexpert_target = [3]\n", "takes that width"),
                        ("expert_widths = [[2.5, 3.5]]\nexpert_target = 3.5\n", "between the widths"),
                        ("expert_widths = [[2.5, 3.5], [2, 4]]\nexpert_target = 3\n", "same package"),
-                       ("expert_target = 3\n", "needs expert_widths")):
+                       ("expert_target = 3\n", "needs expert_widths"),
+                       ("expert_widths = [[6, 8]]\nexpert_target = 7\n", "no expert code at \\[8\\] bits"),
+                       ("expert_widths = [[8]]\n", "plain8 is a core_code only")):
         with pytest.raises(ValueError, match=match):
             load(bad)
 

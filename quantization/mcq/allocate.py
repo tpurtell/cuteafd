@@ -8,17 +8,18 @@ the layer's routed output (``scores``, from ``predict``'s errors of the layer's 
 share of its matrices, and a target that does not give each of them a whole number is refused. So the size of every layer
 is known before its first encode.
 
-A FITQ 2.0 package (``Ladder``) takes one to three widths, each layer at exactly its target: the units rise one width at a
-time by predicted error drop per bit (``scores`` times the code's ``distortion``), freely over the whole layer.
+A FITQ 2.0 package (``Ladder``) takes one to three widths, each layer at exactly its target: the choice of least predicted
+error (``scores`` times the code's ``distortion``) at exactly the layer's bits, freely over the whole layer.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from fractions import Fraction
-import heapq
 import math
 import re
 import statistics
+
+import numpy
 
 PRIOR_USES = 300        # calibration uses at which an expert's own error per use weighs as much as its layer's median
 PAIR, DOWN = ("gate_proj", "up_proj"), ("down_proj",)        # an expert's units
@@ -192,19 +193,22 @@ def distortion(bits):
 
 class Ladder:
     """One model's routed experts at one, two or three widths of a codebook (FITQ 2.0, ``expert_widths``), each layer at
-    exactly ``target`` bits per weight. A layer starts at the lowest width; every unit (gate with up, or down) then rises
-    one width at a time, the step with the largest drop of predicted error per bit first, while it fits what is left of
-    the layer's bits. A step that no longer fits is passed over. If bits are left that no step fits, one taken step is
-    traded for one that fills the layer exactly, at the least cost in predicted error. Free choice over the whole layer:
-    no share is fixed per width. Ties go to the earlier unit. One width is a plain package: nothing to choose."""
+    exactly ``target`` bits per weight. Every unit (gate with up, or down) takes one of the widths; the layer's choice is
+    the one of least predicted error (each matrix's ``scores`` times its width's ``distortion``, the error the greedy rise
+    by error drop per bit spends its bits against) among those whose bits sum to the target exactly. An exact dynamic
+    program over the layer's bits above the lowest width, in steps of their common divisor, decides it: free over the
+    whole layer, no share fixed per width, no special rule. A target is refused only where no choice meets it. Ties go
+    to the lower width of the earlier unit. One width is a plain package: nothing to choose."""
 
     def __init__(self, widths, target, rows, codebook):
         widths = tuple(widths)
+        supports = getattr(codebook, "supports_expert", codebook.supports)
         if (not 1 <= len(widths) <= MAX_CODES or list(widths) != sorted(set(widths))
-                or not all(map(codebook.supports, widths))):
+                or not all(map(supports, widths))):
             raise ValueError(f"{codebook.name} has no widths {list(widths)}: one to {MAX_CODES}, the lowest first")
         self.widths, self.lower, self.upper = widths, widths[0], widths[-1]
-        self.steps = [Fraction(str(high)) - Fraction(str(low)) for low, high in zip(widths, widths[1:])]
+        self.rises = [Fraction(str(bits)) - Fraction(str(self.lower)) for bits in widths]
+        self.steps = self.rises[1:]
         self.target = Fraction(str(target))
         if len(widths) == 1 and self.target != Fraction(str(widths[0])) or len(widths) > 1 and not (
                 Fraction(str(self.lower)) < self.target < Fraction(str(self.upper))):
@@ -214,67 +218,61 @@ class Ladder:
             self.layers.setdefault(row.unit, []).append(row)
         if not self.layers:
             raise ValueError("the model has no routed experts")
+        self._planned = {}
         for unit, members in self.layers.items():
             if len({row.weights for row in members}) != 1:
                 raise ValueError(f"{unit}: the routed-expert matrices must be of one size")
-            grain = _gcd([step * len(group) for step in self.steps for group in units(members)])
-            if grain and (self._budget(unit) / grain).denominator != 1:
-                raise ValueError(f"a target of {target} bits is not a whole number of steps of {list(widths)} in {unit}")
+            # Feasibility is the program's own answer: the layout of equal scores, kept for ``layout``.
+            self._planned[unit] = self._assign(unit, {row.name: 1.0 for row in members})
 
     def _budget(self, unit):
         """The bits the unit's matrices take above the lowest width, in matrices times bits."""
         return (self.target - Fraction(str(self.lower))) * len(self.layers[unit])
 
     def _assign(self, unit, score):
-        """``{name: bits}`` of one layer from each matrix's ``score`` (predicted error at unit distortion)."""
-        rows, left = self.layers[unit], self._budget(unit)
+        """``{name: bits}`` of one layer from each matrix's ``score`` (predicted error at unit distortion): the least
+        predicted error at exactly the layer's bits. ``best[b]`` is the least error of the units so far using ``b``
+        grains above the lowest width; each unit adds one of its widths."""
+        rows = self.layers[unit]
         groups = units(rows)
-        level = [0] * len(groups)
-        if self.steps:
-            loss = [distortion(bits) for bits in self.widths]
-
-            def drop(index, step):
-                return sum(score[row.name] for row in groups[index]) * (loss[step] - loss[step + 1])
-
-            def cost(index, step):
-                return self.steps[step] * len(groups[index])
-
-            heap = [(-drop(index, 0) / float(cost(index, 0)), index) for index in range(len(groups))]
-            heapq.heapify(heap)
-            while heap and left:
-                _, index = heapq.heappop(heap)
-                step = level[index]
-                if cost(index, step) > left:
-                    continue                    # never fits again: what is left only shrinks
-                level[index], left = step + 1, left - cost(index, step)
-                if level[index] < len(self.steps):
-                    heapq.heappush(heap, (-drop(index, level[index]) / float(cost(index, level[index])), index))
-            if left:
-                # Trade one taken step (a unit's last) for one not taken that costs exactly ``left`` more: per cost, the
-                # two cheapest steps to give back and the two best to take, so that a unit never trades with itself.
-                backs, nexts = {}, {}
-                for index in range(len(groups)):
-                    if level[index]:
-                        backs.setdefault(cost(index, level[index] - 1), []).append((drop(index, level[index] - 1), index))
-                    if level[index] < len(self.steps):
-                        nexts.setdefault(cost(index, level[index]), []).append((-drop(index, level[index]), index))
-                best = None
-                for given, out in backs.items():
-                    for (lost, undo) in sorted(out)[:2]:
-                        for (gained, take) in sorted(nexts.get(given + left, ()))[:2]:
-                            if take != undo and (best is None or (lost + gained, undo, take) < best):
-                                best = (lost + gained, undo, take)
-                if best is None:
-                    raise ValueError(f"{unit}: no choice of {list(self.widths)} meets {float(self.target)} bits exactly")
-                _, undo, take = best
-                level[undo] -= 1
-                level[take] += 1
-        return {row.name: self.widths[level[index]] for index, group in enumerate(groups) for row in group}
+        if not self.steps:
+            return {row.name: self.lower for row in rows}
+        grain = _gcd([rise * len(group) for rise in self.steps for group in groups])
+        budget = self._budget(unit) / grain
+        if budget.denominator != 1:
+            raise ValueError(f"a target of {float(self.target)} bits cannot be met exactly with {list(self.widths)} in "
+                             f"{unit}")
+        total, loss = int(budget), [distortion(bits) for bits in self.widths]
+        costs = [[int(rise * len(group) / grain) for rise in self.rises] for group in groups]
+        best = numpy.full(total + 1, numpy.inf)
+        best[0] = 0.0
+        picks = numpy.zeros((len(groups), total + 1), dtype=numpy.int8)
+        for index, group in enumerate(groups):
+            weight = sum(score[row.name] for row in group)
+            reached = numpy.full(total + 1, numpy.inf)
+            for level, cost in enumerate(costs[index]):
+                if cost > total:
+                    continue
+                candidate = numpy.full(total + 1, numpy.inf)
+                candidate[cost:] = best[:total + 1 - cost] + weight * loss[level]
+                better = candidate < reached               # strictly: a tie keeps the lower width
+                reached[better] = candidate[better]
+                picks[index][better] = level
+            best = reached
+        if not numpy.isfinite(best[total]):
+            raise ValueError(f"a target of {float(self.target)} bits cannot be met exactly with {list(self.widths)} in "
+                             f"{unit}")
+        levels, left = [0] * len(groups), total
+        for index in range(len(groups) - 1, -1, -1):
+            levels[index] = int(picks[index][left])
+            left -= costs[index][levels[index]]
+        if left:
+            raise AssertionError(f"{unit}: the choice does not retrace to the layer's bits")
+        return {row.name: self.widths[levels[index]] for index, group in enumerate(groups) for row in group}
 
     def layout(self):
         """``{name: bits}`` of every layer with the planned total of each: the choice of equal scores."""
-        return {name: bits for unit, rows in self.layers.items()
-                for name, bits in self._assign(unit, {row.name: 1.0 for row in rows}).items()}
+        return {name: bits for unit in self.layers for name, bits in self._planned[unit].items()}
 
     def choose(self, unit, relative, energy, uses):
         """``{name: bits}`` of one unit."""

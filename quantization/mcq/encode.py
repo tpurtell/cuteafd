@@ -248,7 +248,12 @@ class Fitq2Codec:
         self._groups = groups
 
     def supports(self, bits):
+        """Any FITQ 2.0 code: the trellis codes and ``plain8``, which only a core takes (``core_code``)."""
         return bits in self._widths
+
+    def supports_expert(self, bits):
+        """A routed expert's width: the trellis codes only (``allocate.Ladder``, ``fitq2.code_for_width``)."""
+        return bits in self._widths and self._widths[bits] != "plain8"
 
     def code(self, bits):
         if bits not in self._widths:

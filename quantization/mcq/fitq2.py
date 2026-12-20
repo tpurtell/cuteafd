@@ -761,8 +761,9 @@ class Writer:
         for f, (suffix, _, _) in PARTS[r["kind"]].items():
             self._put(unit, name + suffix, parts[f])
 
-    def _record(self, name, bits, packed):
-        """A ``LinearRecord`` as given, or from an encode's tensors (``encode.Fitq2Codec``) at ``bits``."""
+    def _record(self, name, bits, packed, metrics):
+        """A ``LinearRecord`` as given, or from an encode's tensors (``encode.Fitq2Codec``) at ``bits``, with the
+        encoder's effort from its ``metrics`` row."""
         if isinstance(packed, LinearRecord):
             return packed
         extra = set(packed) - {"streams", "q", "s_row", "sign_in", "out_signs", "dead_outputs"}
@@ -772,6 +773,7 @@ class Writer:
         return LinearRecord("plain8" if bits == CORE_CODES["plain8"] else code_for_width(bits),
                             tuple(self.plan.linear(name)["shape"]), packed["s_row"], packed["sign_in"],
                             packed["out_signs"], streams=packed.get("streams"), q=packed.get("q"),
+                            effort=metrics.get("effort", "default"),
                             dead_outputs=() if dead is None else tuple(int(row) for row in dead.tolist()))
 
     def decide(self, widths):
@@ -793,19 +795,20 @@ class Writer:
         if len(packed) != 1:
             raise ValueError(f"{name}: a FITQ 2.0 package stores one core code, got {sorted(packed)}")
         (bits, record), = packed.items()
-        self.linear(unit, name + ".weight", self._record(name + ".weight", bits, record))
+        self.linear(unit, name + ".weight", self._record(name + ".weight", bits, record, metrics[bits]))
         self._rows.setdefault(unit, []).append(metrics[bits])
 
     def experts(self, unit, group, packed, metrics):
         """``packed`` = ``{module: LinearRecord or encode tensors}`` of one expert group; ``metrics`` its rows, which
         give each module its width."""
-        widths = {row["module"]: row["bits"] for row in metrics if "module" in row}
+        rows = {row["module"]: row for row in metrics if "module" in row}
         for name, record in packed.items():
             if self.plan.linear(name + ".weight")["role"] != "expert":
                 raise ValueError(f"{name} is not a routed expert")
-            if not isinstance(record, LinearRecord) and name not in widths:
-                raise ValueError(f"{name}: an encode without its width")
-            self.linear(unit, name + ".weight", self._record(name + ".weight", widths.get(name), record))
+            if not isinstance(record, LinearRecord) and name not in rows:
+                raise ValueError(f"{name}: an encode without its metrics row")
+            row = rows.get(name, {})
+            self.linear(unit, name + ".weight", self._record(name + ".weight", row.get("bits"), record, row))
         contract = getattr(self.adapter, "candidate_gamma_contract", None)
         if contract is not None:
             metrics = [dict(row, candidate_gamma_contract=contract) for row in metrics]
