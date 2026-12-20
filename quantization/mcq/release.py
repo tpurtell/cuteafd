@@ -149,7 +149,7 @@ def front_matter(text):
 
 def fitq2_source(package):
     """A FITQ 2.0 package's source ``{repo, revision}`` from its ``cuteafd.json``; None for any other package.
-    Once the addendum names the FITQ 2.0 schema, a missing or malformed source is refused, never read as legacy."""
+    Once the addendum names the FITQ 2.0 schema, a missing or malformed source (repo and revision) is refused, never read as legacy."""
     path = Path(package) / "cuteafd.json"
     if not path.is_file():
         return None
@@ -160,8 +160,9 @@ def fitq2_source(package):
     if not isinstance(document, dict) or document.get("schema") != "cuteafd-fitq-v1":
         return None
     source = document.get("source")
-    if not isinstance(source, dict) or not isinstance(source.get("repo"), str) or not source["repo"]:
-        raise Refused(f"{path} names the FITQ 2.0 schema but no source.repo: {source!r}")
+    if not isinstance(source, dict) or not all(isinstance(source.get(key), str) and source[key]
+                                               for key in ("repo", "revision")):
+        raise Refused(f"{path} names the FITQ 2.0 schema but no source.repo and source.revision: {source!r}")
     return source
 
 

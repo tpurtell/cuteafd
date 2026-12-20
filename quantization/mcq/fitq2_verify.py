@@ -82,7 +82,8 @@ def read_header(path):
         if key == "__metadata__":
             continue
         if not (isinstance(entry, dict) and set(entry) == {"dtype", "shape", "data_offsets"}
-                and entry["dtype"] in fitq2.ITEM_BYTES and isinstance(entry["shape"], list)
+                and isinstance(entry["dtype"], str) and entry["dtype"] in fitq2.ITEM_BYTES
+                and isinstance(entry["shape"], list)
                 and all(type(d) is int and d >= 0 for d in entry["shape"])
                 and isinstance(entry["data_offsets"], list) and len(entry["data_offsets"]) == 2
                 and all(type(o) is int and o >= 0 for o in entry["data_offsets"])):
@@ -92,17 +93,28 @@ def read_header(path):
 
 def extents(check, label, header, data_size):
     """The tensors' extents tile the data exactly: from 0 in offset order, each exactly its dtype x shape bytes, no
-    gap, no overlap, ending at the file's end. Geometry only: no byte is read. Returns the entries in offset order."""
+    gap, no overlap, ending at the file's end. Geometry only: no byte is read. Returns the entries in offset order
+    and whether every extent held: a caller reads payload bytes only when it did."""
     rows = sorted(((k, v) for k, v in header.items() if k != "__metadata__"), key=lambda kv: kv[1]["data_offsets"])
-    cursor = 0
+    cursor, ok = 0, True
     for key, entry in rows:
         start, end = entry["data_offsets"]
-        check(start == cursor, f"{label}: {key} leaves a gap or overlaps")
-        check(end - start == math.prod(entry["shape"]) * fitq2.ITEM_BYTES[entry["dtype"]],
-              f"{label}: {key} spans {end - start} bytes, not its {entry['dtype']} {entry['shape']}")
+        ok &= check(start == cursor, f"{label}: {key} leaves a gap or overlaps")
+        ok &= check(end - start == math.prod(entry["shape"]) * fitq2.ITEM_BYTES[entry["dtype"]],
+                    f"{label}: {key} spans {end - start} bytes, not its {entry['dtype']} {entry['shape']}")
         cursor = max(cursor, end)
-    check(cursor == data_size, f"{label}: tensors end at {cursor}, data is {data_size} bytes")
-    return rows
+    ok &= check(cursor == data_size, f"{label}: tensors end at {cursor}, data is {data_size} bytes")
+    return rows, bool(ok)
+
+
+def _document(path):
+    """A JSON object from a package file; a missing file or another JSON value is a refusal."""
+    if not path.is_file():
+        raise Problems(f"{path.name} is missing")
+    document = _json(path.read_bytes(), path.name)
+    if not isinstance(document, dict):
+        raise Problems(f"{path.name} is not a JSON object")
+    return document
 
 
 class Check:
@@ -135,7 +147,8 @@ def _part_spec(name, r):
 def _records(check, tensors):
     for name, r in sorted(tensors.items()):
         kind = r.get("kind") if isinstance(r, dict) else None
-        if not check(kind in KIND_KEYS, f"{name}: kind {kind!r} is not one this writer emits"):
+        if not check(isinstance(kind, str) and kind in KIND_KEYS, f"{name}: kind {kind!r} is not one this writer "
+                                                                  "emits"):
             continue
         if not check(set(r) == COMMON | KIND_KEYS[kind], f"{name}: keys {sorted(set(r) ^ (COMMON | KIND_KEYS[kind]))} "
                                                          "differ from a v2 record"):
@@ -152,7 +165,8 @@ def _records(check, tensors):
                   and sign.get("block") == fitq2.ROTATION, f"{name}: sign_in {r['sign_in']!r} is no 128-block signs "
                                                            f"record of n = {shape[1]}")
             if kind == "packed":
-                if not check(r["code"] in fitq2.CODES, f"{name}: code {r['code']!r} has no CuteAFD kernel"):
+                if not check(isinstance(r["code"], str) and r["code"] in fitq2.CODES,
+                             f"{name}: code {r['code']!r} has no CuteAFD kernel"):
                     continue
                 check(r["tile_order"] == fitq2.TILE_ORDER, f"{name}: tile_order")
                 check(isinstance(r["effort"], str) and r["effort"], f"{name}: effort")
@@ -160,11 +174,13 @@ def _records(check, tensors):
                       == fitq2.CODES[r["code"]]["unit_bits"] and float(np.float32(r["unit"])) == r["unit"],
                       f"{name}: unit {r['unit']!r} is not the exact FP32 default of {r['code']}")
         elif kind == "signs":
-            check(isinstance(shape, list) and len(shape) == 1 and shape[0] == r["n"] and r["n"] % 128 == 0
-                  and r["block"] == fitq2.ROTATION, f"{name}: signs n, block or shape")
+            if not check(type(r["n"]) is int and r["n"] > 0 and r["n"] % 128 == 0 and isinstance(shape, list)
+                         and shape == [r["n"]] and r["block"] == fitq2.ROTATION, f"{name}: signs n, block or shape"):
+                continue
         else:
-            check(r["dtype"] in fitq2.ITEM_BYTES and isinstance(shape, list) and shape
-                  and all(type(d) is int and d > 0 for d in shape), f"{name}: exact dtype or shape")
+            if not check(isinstance(r["dtype"], str) and r["dtype"] in fitq2.ITEM_BYTES and isinstance(shape, list)
+                         and shape and all(type(d) is int and d > 0 for d in shape), f"{name}: exact dtype or shape"):
+                continue
         if check(isinstance(r["parts"], dict), f"{name}: parts"):
             want = {f: spec[0] for f, spec in _part_spec(name, r).items()}
             check(r["parts"] == want, f"{name}: parts {r['parts']} are not {want}")
@@ -184,6 +200,11 @@ def _meta(check, meta, tensors):
     check(isinstance(model, dict) and set(model) == {"model_type", "config_sha256"}
           and isinstance(model.get("model_type"), str) and re.fullmatch(r"[0-9a-f]{64}", str(model.get(
               "config_sha256"))), "meta.model")
+    shards = meta.get("shards")
+    check(isinstance(shards, list) and shards and all(isinstance(row, dict) for row in shards),
+          "meta.shards must be a nonempty list of objects")
+    check(isinstance(meta.get("signature"), str) and re.fullmatch(r"[0-9a-f]{64}", meta["signature"]),
+          "meta.signature must be 64 hex digits")
     digests = meta.get("tensor_sha256")
     check(isinstance(digests, dict) and set(digests) == set(tensors)
           and all(re.fullmatch(r"[0-9a-f]{64}", str(v)) for v in digests.values()),
@@ -205,20 +226,23 @@ def _shard(check, path, row, assigned, index):
     check(header.pop("__metadata__", None) == fitq2.SHARD_METADATA, f"{path.name}: __metadata__")
     data_size = size - data_offset
     claimed = set()
+    rows, geometry = extents(check, path.name, header, data_size)
     with path.open("rb") as file:
-        for key, entry in extents(check, path.name, header, data_size):
+        for key, entry in rows:
             start, end = entry["data_offsets"]
             check(end > start, f"{path.name}: {key} is empty")
             nbytes = end - start
             if key.startswith("__fitq_"):
-                ok = entry["dtype"] == "U8" and entry["shape"] == [nbytes]
+                ok = entry["dtype"] == "U8" and entry["shape"] == [nbytes] and 0 < nbytes
                 if key == "__fitq_shard_pad":
-                    check(ok and end == data_size and nbytes < fitq2.SHARD_ALIGN, f"{path.name}: shard pad")
+                    ok = check(ok and end == data_size and nbytes < fitq2.SHARD_ALIGN, f"{path.name}: shard pad")
                 else:
-                    check(ok and re.fullmatch(r"__fitq_pad_\d+", key) and nbytes < fitq2.ALIGN
-                          and end % fitq2.ALIGN == 0, f"{path.name}: pad {key}")
-                file.seek(data_offset + start)
-                check(not any(file.read(nbytes)), f"{path.name}: pad {key} is not zero")
+                    ok = check(ok and re.fullmatch(r"__fitq_pad_\d+", key) is not None and nbytes < fitq2.ALIGN
+                               and end % fitq2.ALIGN == 0, f"{path.name}: pad {key}")
+                # Read only a pad whose extent held, inside the file and under its size limit.
+                if ok and geometry and end <= data_size:
+                    file.seek(data_offset + start)
+                    check(not any(file.read(nbytes)), f"{path.name}: pad {key} is not zero")
                 continue
             owner = assigned.get(key)
             if owner is None:
@@ -238,35 +262,42 @@ def verify(output, *, sample=2, fork_decode=None, oracle=True, name=None):
     """Check one FITQ 2.0 package directory; return the report, or raise ``Problems`` naming what fails."""
     output = Path(output)
     check = Check()
-    config = _json((output / "config.json").read_bytes(), "config.json")
+    config = _document(output / "config.json")
     q = config.get("quantization_config")
     check(isinstance(q, dict) and set(q) == set(fitq2.QUANTIZATION_CONFIG) and q.get("quant_method") == "fitq"
           and isinstance(q.get("version"), str) and q.get("tile_order") == fitq2.TILE_ORDER
           and q.get("manifest") == fitq2.MANIFEST, "config.json quantization_config is not the four FITQ 2.0 keys")
-    nested = (config.get("text_config") or {}).get("quantization_config")
+    text_config = config.get("text_config")
+    nested = text_config.get("quantization_config") if isinstance(text_config, dict) else None
     check(nested is None or nested == q, "text_config.quantization_config differs")
+    root = _document(output / fitq2.MANIFEST)
     text = (output / fitq2.MANIFEST).read_bytes()
-    root = _json(text, fitq2.MANIFEST)
     check(set(root) == {"format", "meta", "tensors", "tile_order", "version"}, "manifest top-level keys")
     check(root.get("format") == "FITQ" and root.get("version") == 2 and root.get("tile_order") == fitq2.TILE_ORDER,
           "manifest format, version or tile_order")
     check(json.dumps(root, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode() == text,
           "manifest is not canonical JSON")
-    meta, tensors = root.get("meta", {}), root.get("tensors", {})
+    meta, tensors = root.get("meta"), root.get("tensors")
+    check(isinstance(meta, dict) and isinstance(tensors, dict) and tensors, "manifest meta and tensors are objects")
     check.done("manifest")
     _meta(check, meta, tensors)
     _records(check, tensors)
     check.done("records")
-    computed, stored = fitq2.signature_of(text)
+    try:
+        computed, stored = fitq2.signature_of(text)
+    except ValueError as error:
+        raise Problems(f"{fitq2.MANIFEST}: {error}") from None
     check(computed == stored, "meta.signature does not match the manifest bytes")
     weights = fitq2.weights_sha256(meta["tensor_sha256"], tensors)
     check(weights == meta.get("weights_sha256"), "meta.weights_sha256 does not match the records")
-    shards = meta.get("shards", [])
+    shards = meta["shards"]
     count = len(shards)
     expected = ["model.safetensors"] if count == 1 else [f"model-{i:05d}-of-{count:05d}.safetensors"
                                                          for i in range(1, count + 1)]
     check([row.get("file") for row in shards] == expected, "shard file names")
-    check(all(set(row) == {"file", "bytes", "data_offset", "sha256", "group"} and row["group"] in fitq2.STACKS
+    check(all(set(row) == {"file", "bytes", "data_offset", "sha256", "group"} and type(row["bytes"]) is int
+              and type(row["data_offset"]) is int and isinstance(row["sha256"], str)
+              and isinstance(row["group"], str) and row["group"] in fitq2.STACKS
               for row in shards), "meta.shards rows (file, bytes, data_offset, sha256, group)")
     check.done("manifest metadata")
     # Every part once, in the shard its record names; each shard is checked against its own parts only.
@@ -284,7 +315,7 @@ def verify(output, *, sample=2, fork_decode=None, oracle=True, name=None):
     for row, parts in zip(shards, assigned):
         claimed = _shard(check, output / row["file"], row, parts, index)
         check(claimed == set(parts), f"{row['file']}: parts missing: {sorted(set(parts) - claimed)[:3]}")
-    document = _json((output / fitq2.INDEX).read_bytes(), fitq2.INDEX)
+    document = _document(output / fitq2.INDEX)
     check(document.get("weight_map") == weight_map, "the index weight_map differs from the manifest")
     check.done("shards")
     # The layout rule: whole layers per shard, one stack per shard.
@@ -314,15 +345,16 @@ def _addendum(check, output, weights, weight_map):
     path = output / fitq2.ADDENDUM
     if not check(path.is_file(), "cuteafd.json is missing"):
         return {}
-    document = _json(path.read_bytes(), fitq2.ADDENDUM)
+    document = _document(path)
     allowed = {"schema", "required_features", "source", "base", "provenance", "family", "reply_ref"}
     check(set(document) <= allowed and {"schema", "source", "base", "provenance"} <= set(document),
           f"cuteafd.json keys {sorted(document)}")
     check(document.get("schema") == fitq2.ADDENDUM_SCHEMA, "cuteafd.json schema")
     check(document.get("required_features", []) == [], "cuteafd.json required_features")
-    source = document.get("source") or {}
-    check(set(source) == {"repo", "revision"} and all(isinstance(v, str) and v for v in source.values()),
-          "cuteafd.json source")
+    source = document.get("source")
+    if not check(isinstance(source, dict) and set(source) == {"repo", "revision"}
+                 and all(isinstance(v, str) and v for v in source.values()), "cuteafd.json source"):
+        return {}
     check(document.get("base") == {"weights_sha256": weights}, "cuteafd.json base.weights_sha256 is not the base's")
     entry = document.get("reply_ref")
     reply = None
@@ -344,6 +376,11 @@ def _reply_ref_header(check, path, entry):
     """The sidecar's header against its entry: schema metadata, each tensor's geometry, and extents that cover the
     payload exactly (no gap, overlap or truncation). No byte is hashed."""
     from .mc_package import mc_manifest
+    try:
+        mc_manifest.validate_reply_ref(entry, entry.get("source") if isinstance(entry, dict) else None)
+    except (ValueError, TypeError, KeyError) as error:
+        check(False, f"reply_ref entry: {error}")
+        return None
     if not check(path.is_file(), f"reply_ref sidecar {path.name} is missing"):
         return None
     header, _, data_offset, size = read_header(path)
@@ -432,8 +469,13 @@ def _decode_sample(output, tensors, shards, *, sample, fork_decode, oracle):
 def _part_extent(output, shard, name):
     """``(path, absolute start, end)`` of one part, from the shard's bounded header."""
     path = output / shard["file"]
-    header, _, data_offset, _ = read_header(path)
-    start, end = header[name]["data_offsets"]
+    header, _, data_offset, size = read_header(path)
+    entry = header.get(name)
+    if entry is None:
+        raise Problems(f"{path.name}: no part {name}")
+    start, end = entry["data_offsets"]
+    if not start <= end <= size - data_offset:
+        raise Problems(f"{path.name}: {name} lies outside the file")
     return path, data_offset + start, data_offset + end
 
 

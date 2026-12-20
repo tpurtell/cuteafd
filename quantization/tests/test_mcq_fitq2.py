@@ -547,7 +547,9 @@ def test_release_refuses_a_fitq2_addendum_without_a_source(tmp_path):
                     "- mixture-of-experts\n---\n")
     path = output / fitq2.ADDENDUM
     document = json.loads(path.read_text())
-    for source in (None, "org/Model-BF16", {}, dict(revision=SOURCE[1]), dict(repo=""), dict(repo=["org/Model"])):
+    for source in (None, "org/Model-BF16", {}, dict(revision=SOURCE[1]), dict(repo="", revision=SOURCE[1]),
+                   dict(repo=["org/Model"], revision=SOURCE[1]), dict(repo=SOURCE[0]),
+                   dict(repo=SOURCE[0], revision=""), dict(repo=SOURCE[0], revision=7)):
         path.write_text(json.dumps(dict(document, source=source)))
         with pytest.raises(release.Refused, match="no source.repo"):
             release.check_card(card, output, "Model-FITQ-K4")
@@ -582,12 +584,14 @@ def test_headers_are_read_bounded(tmp_path):
     shard.write_bytes(original)
     sidecar = tmp_path / "sidecar.safetensors"
     sidecar.write_bytes(struct.pack("<Q", 2 ** 40) + b"{}")
-    check = fitq2_verify.Check()
     with pytest.raises(fitq2_verify.Problems, match="does not fit"):
-        fitq2_verify._reply_ref_header(check, sidecar, {})
+        fitq2_verify.read_header(sidecar)
     sidecar.write_bytes(b"\x01\x00")
     with pytest.raises(fitq2_verify.Problems, match="shorter than the 8-byte"):
-        fitq2_verify._reply_ref_header(check, sidecar, {})
+        fitq2_verify.read_header(sidecar)
+    # The sidecar check refuses an entry it cannot trust before it reads the file.
+    check = fitq2_verify.Check()
+    assert fitq2_verify._reply_ref_header(check, sidecar, {}) is None and "reply_ref entry" in check.errors[0]
 
 
 def test_decode_sample_reads_only_the_sampled_tiles(tmp_path, monkeypatch):
@@ -697,3 +701,130 @@ def test_reply_ref_sidecar_extents_cover_the_payload(tmp_path):
     (output / reply_ref.SIDECAR).write_bytes(data[:-4])
     with pytest.raises(fitq2_verify.Problems, match="tensors end at"):
         fitq2_verify.verify(output)
+
+
+# Review #3622's refusals.
+def safetensors_file(path, header, payload=b""):
+    text = json.dumps(header).encode()
+    path.write_bytes(struct.pack("<Q", len(text)) + text + payload)
+    return path
+
+
+def test_a_dtype_that_is_not_a_string_is_a_refusal(tmp_path):
+    for dtype in (["F32"], {"F32": 1}, 4):
+        path = safetensors_file(tmp_path / "x.safetensors",
+                                {"x": dict(dtype=dtype, shape=[1], data_offsets=[0, 4])}, b"\0" * 4)
+        with pytest.raises(fitq2_verify.Problems, match="is not {dtype, shape, data_offsets}"):
+            fitq2_verify.read_header(path)
+    output, _, _ = write(tmp_path / "pkg", small_plan())
+    shard = sorted(output.glob("model-*.safetensors"))[0]
+    raw = shard.read_bytes()
+    assert b'"dtype":"U8"' in raw
+    shard.write_bytes(raw.replace(b'"dtype":"U8"', b'"dtype":[88]', 1))     # same header length
+    with pytest.raises(fitq2_verify.Problems, match="is not {dtype, shape, data_offsets}"):
+        fitq2_verify.verify(output)
+
+
+def test_malformed_pads_are_refused_unread(tmp_path, monkeypatch):
+    reads = []
+    real_open = Path.open
+
+    class _Spy:
+        """Logs every read size of the files the verifier opens."""
+
+        def __init__(self, handle, log):
+            self.handle, self.log = handle, log
+
+        def read(self, n=-1):
+            self.log.append(n)
+            return self.handle.read(n)
+
+        def seek(self, *args):
+            return self.handle.seek(*args)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.handle.close()
+
+    meta = dict(fitq2.SHARD_METADATA)
+    huge = 2 ** 62
+    cases = {
+        # Geometry fails (a pad far past the file): neither OverflowError nor a huge allocation, a refusal.
+        "past the file": {"__metadata__": meta, "__fitq_pad_0": dict(dtype="U8", shape=[huge], data_offsets=[0, huge])},
+        # Geometry holds but the pad is over its 256-byte limit: refused, its bytes never read.
+        "over the limit": {"__metadata__": meta, "__fitq_pad_0": dict(dtype="U8", shape=[4096],
+                                                                       data_offsets=[0, 4096])},
+        # A pad whose dtype or shape disagrees with its extent.
+        "wrong shape": {"__metadata__": meta, "__fitq_pad_0": dict(dtype="U8", shape=[4], data_offsets=[0, 4])},
+    }
+    for label, header in cases.items():
+        path = safetensors_file(tmp_path / f"{label}.safetensors", header, b"\0" * 4096)
+        size = path.stat().st_size
+        row = dict(file=path.name, bytes=size, data_offset=size - 4096, sha256="0" * 64, group="native")
+        check = fitq2_verify.Check()
+        reads.clear()
+        monkeypatch.setattr(Path, "open", lambda self, *a, **k: _Spy(real_open(self, *a, **k), reads))
+        assert fitq2_verify._shard(check, path, row, {}, {}) == set()
+        monkeypatch.setattr(Path, "open", real_open)
+        assert check.errors, label
+        assert all(n <= fitq2_verify.MAX_HEADER for n in reads if n is not None), (label, reads)
+        assert not [n for n in reads if n not in (8, size - 4096 - 8)], (label, reads)    # header only
+        with pytest.raises(fitq2_verify.Problems):
+            check.done(label)
+
+
+def test_verify_refuses_malformed_json_shapes(tmp_path):
+    output, _, _ = write(tmp_path, small_plan())
+    files = {name: (output / name).read_bytes() for name in ("config.json", fitq2.MANIFEST, fitq2.INDEX,
+                                                            fitq2.ADDENDUM)}
+    for name in files:
+        for value in (b"[]", b'"text"'):
+            (output / name).write_bytes(value)
+            with pytest.raises(fitq2_verify.Problems, match="not a JSON object"):
+                fitq2_verify.verify(output)
+        (output / name).write_bytes(files[name])
+    (output / fitq2.INDEX).unlink()
+    with pytest.raises(fitq2_verify.Problems, match="is missing"):
+        fitq2_verify.verify(output)
+    (output / fitq2.INDEX).write_bytes(files[fitq2.INDEX])
+    config = json.loads(files["config.json"])
+    (output / "config.json").write_text(json.dumps(dict(config, text_config=["x"])))
+    assert fitq2_verify.verify(output)["status"] == "passed"     # a non-object text_config holds no second config
+    (output / "config.json").write_bytes(files["config.json"])
+    addendum = json.loads(files[fitq2.ADDENDUM])
+    for source in (["org/Model-BF16"], "org/Model-BF16", dict(repo=SOURCE[0], revision=[SOURCE[1]])):
+        (output / fitq2.ADDENDUM).write_text(json.dumps(dict(addendum, source=source)))
+        with pytest.raises(fitq2_verify.Problems, match="cuteafd.json source"):
+            fitq2_verify.verify(output)
+    (output / fitq2.ADDENDUM).write_bytes(files[fitq2.ADDENDUM])
+    manifest = files[fitq2.MANIFEST]
+
+    def damage(mutate):
+        (output / fitq2.MANIFEST).write_bytes(manifest)
+        remanifest(output, mutate)
+        with pytest.raises(fitq2_verify.Problems):
+            fitq2_verify.verify(output)
+
+    def kind(meta, tensors):
+        tensors["model.norm.weight"]["kind"] = ["exact"]
+
+    def dtype(meta, tensors):
+        tensors["model.norm.weight"]["dtype"] = ["BF16"]
+
+    def code(meta, tensors):
+        tensors["lm_head.weight"]["code"] = {"fq6": 1}
+
+    def signs(meta, tensors):
+        name = tensors["lm_head.weight"]["sign_in"]
+        tensors[name]["n"], tensors[name]["shape"] = "256", ["256"]
+
+    def shards(meta, tensors):
+        meta["shards"] = {"0": meta["shards"][0]}
+
+    def group(meta, tensors):
+        meta["shards"][0]["group"] = ["native"]
+
+    for mutate in (kind, dtype, code, signs, shards, group):
+        damage(mutate)
