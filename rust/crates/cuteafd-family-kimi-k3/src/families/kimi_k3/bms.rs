@@ -1,10 +1,11 @@
-//! Kimi's CPU-only Option (a) ContextSplit plan. This describes the ordering
-//! and named metadata that a future binding must execute. The private full-page
-//! publication seam remains unwired; the launch/allocator refusal stays in place.
+//! Kimi ContextSplit BMS prefill. Only the checked private native role may
+//! bind this path. Serving and mid-page split resumes remain disabled.
+mod writer;
+pub use writer::{ContextWriter, WriterInputs};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{MlaKvLayout, KV_BMS_SEAL_ROWS, require_bms_split_resume_sync};
 use cuteafd_loader_kimi_k3::families::kimi_k3::bms::KimiBmsOwners;
-use crate::shared::bms_kernels::{encode, mla_staging_slots, SealLists, SealPages};
+use crate::shared::bms_kernels::{encode_checked, mla_staging_slots, SealLists, SealPages};
 use crate::shared::bms_seal::{BmsPageSealer, BmsSeal, PrefillSealer, SealSite};
 use std::{cell::RefCell, collections::BTreeSet, ops::Range};
 use cuteafd_engine::prefix::RefPagePool;
@@ -38,22 +39,30 @@ impl RankUnit {
     }
 }
 
-/// Actual pinned native parity programs. Preparing this private binding
-/// does not enable BMS; allocation, fused writer/readers, staging marks and
-/// scheduler admission must still be wired and device-qualified end-to-end.
+/// Bound before sampling free device memory. Storage attaches only after admission.
+pub struct ParityBinding<'a> {
+    programs: ParityPrograms<'a>,
+    seals: crate::shared::bms_kernels::MlaSeals<'a>,
+}
+
 pub struct ParityPrograms<'a> {
     device: crate::shared::memory::device::Device<'a>,
     format: MlaKvLayout,
+    sparse: bool,
     pub gather: cuteafd_ffi::programs::BoundProgram<'a>,
     commit: cuteafd_ffi::programs::BoundProgram<'a>,
-    pub seals: crate::shared::bms_kernels::MlaPrograms<'a>,
+    writer: cuteafd_ffi::programs::BoundProgram<'a>,
+}
+
+impl ParityBinding<'_> {
+    pub(super) fn sparse(&self) -> bool { self.programs.sparse }
 }
 
 impl<'a> ParityPrograms<'a> {
     pub fn bind(device: crate::shared::memory::device::Device<'a>,
         programs: &cuteafd_ffi::programs::Programs<'a>,
         role: &cuteafd_loader_kimi_k3::families::kimi_k3::records::KimiBmsCandidateRole,
-        format: MlaKvLayout, sparse: bool) -> Result<Self> {
+        format: MlaKvLayout, sparse: bool) -> Result<ParityBinding<'a>> {
         ensure!(std::ptr::eq(device.library, programs.library()), "Kimi BMS native library differs");
         role.check_linked(programs)?;
         let owner = cuteafd_core::MlaSealOwner::new(format, true).context("Kimi BMS owner format")?;
@@ -62,11 +71,15 @@ impl<'a> ParityPrograms<'a> {
         let commit = format!("{family}_bms_page_commit{}", format.program_suffix());
         let names = owner.names(family, cuteafd_core::MlaBmsNames::Kv { mixed: false });
         let seals = crate::shared::bms_kernels::bind_mla(device, programs, &names, owner, 4096)?;
-        device.run(|| Ok(Self {
-            device, format, seals,
+        let writer = format!("{family}_mla_packed_rank_norm{}_m4096", format.program_suffix());
+        let programs = device.run(|| Ok(Self {
+            device, format, sparse,
+            writer: programs.bound(&writer, &crate::shared::bms_kernels::writer_pointers(
+                &["qkv", "q_norm", "kv_norm", "slots", "q_resid", "cache"]))?,
             gather: programs.bound(&gather, &["pool", "table", "staging"])?,
             commit: programs.bound(&commit, &["staging", "pool", "logical_pages", "physical_pages"])?,
-        }))
+        }))?;
+        Ok(ParityBinding { programs, seals: seals.seals })
     }
 
     /// Copy full pages through the native Wave D commit ABI (including
@@ -130,7 +143,11 @@ pub enum UnitAction {
 pub struct ContextUnit {
     format: MlaKvLayout,
     pool_pages_per_rank: usize,
-    pub ranks: [RankUnit; 2],
+    rows: Range<usize>,
+    staging: cuteafd_core::BmsStaging,
+    before: Vec<BmsSeal>,
+    after: Vec<BmsSeal>,
+    ranks: [RankUnit; 2],
 }
 
 #[derive(Default)]
@@ -156,7 +173,7 @@ impl ContextUnit {
         ensure!(format.is_bms(), "Kimi ContextSplit BMS plan requires BMS layout");
         require_bms_split_resume_sync("kimi_k3", format, true, false, unit.start)?;
         ensure!(pool.is_parity() && pool.page_rows() == PAGE
-            && !unit.is_empty() && unit.end <= call_end,
+            && !unit.is_empty() && unit.len() <= 4096 && unit.end <= call_end && call_end <= 1_048_576,
             "Kimi BMS unit/page extent");
         let pool_pages = pool.capacity().checked_add(pool.reserved().checked_mul(2)
             .context("Kimi BMS parity reserved page overflow")?).context("Kimi BMS pool extent")?;
@@ -164,7 +181,8 @@ impl ContextUnit {
             "Kimi BMS physical pool page extent");
         for (rank, owner) in owners.iter().enumerate() {
             ensure!(owner.rank == rank && owner.layout == format && slot < owner.staging.slots && unit.len() <= owner.launch_rows.rows
-                && owner.commit_entries > 0, "Kimi BMS unit differs from admitted rank owner");
+                && owner.commit_entries > 0 && owner.seals == cuteafd_core::BmsSealList::new(owner.staging.slots, owner.launch_rows.rows)?,
+                "Kimi BMS unit differs from admitted rank owner");
         }
         ensure!(owners[0].layers == owners[1].layers && owners[0].staging == owners[1].staging,
             "Kimi parity BMS ranks differ in staging/layer geometry");
@@ -186,8 +204,10 @@ impl ContextUnit {
             let owner = owners[rank];
             let mapping = SealPages::Parity { pool_rows: PAGE, rank, ranks: 2,
                 family: "kimi_k3", layout: format, sync: None };
-            let before_seals = encode(&before, owner.seals.entries, &mapping)?;
-            let after_seals = encode(&after, owner.seals.entries, &mapping)?;
+            let encode = |seals: &[BmsSeal]| encode_checked(seals, owner.seals.entries, &mapping,
+                Some((pool_pages / 2) as i64), Some(unit.len()));
+            let before_seals = encode(&before)?;
+            let after_seals = encode(&after)?;
             let (mut commit_before, mut commit_after) = (Vec::new(), Vec::new());
             for logical in (unit.start / PAGE..unit.end.div_ceil(PAGE)).filter(|p| p % 2 == rank) {
                 let id = pages[logical];
@@ -208,7 +228,13 @@ impl ContextUnit {
             Ok(RankUnit { staging_slots, commit_before, commit_after, before: before_seals,
                 after: after_seals, zero_open_tail })
         };
-        Ok(Self { format, pool_pages_per_rank: pool_pages / 2, ranks: [rank_plan(0)?, rank_plan(1)?] })
+        let ranks = [rank_plan(0)?, rank_plan(1)?];
+        Ok(Self { format, pool_pages_per_rank: pool_pages / 2, rows: unit, staging: owners[0].staging,
+            before, after, ranks })
+    }
+
+    pub fn rank(&self, rank: usize) -> Result<&RankUnit> {
+        self.ranks.get(rank).context("Kimi BMS parity rank")
     }
 
     /// Derive full byte ranges (records PLUS headers) for every compact
@@ -236,25 +262,12 @@ impl ContextUnit {
         Ok(spans)
     }
 
-    /// Private ContextSplit binding seam: after both owners have enqueued
-    /// their compact commits and direct before-seals, publish each entire
-    /// rewritten page to both logical gathered planes, then order both
-    /// reader streams against both publication completions.
-    ///
-    /// # Safety
-    /// The caller must have run the matching plan's commits and seals on
-    /// exactly these streams/banks, with the same layer/metadata generation.
-    /// All buffers/events/streams are real admitted, live, same-library
-    /// owners; no conflicting write/read or event reuse until these readers
-    /// complete. Events are distinct preallocated rank-local events; peer
-    /// access is enabled. On error, the caller must abort attention and
-    /// drain both streams before reusing/dropping any owners.
-    pub unsafe fn publish_before<'a>(&self,
+    fn check_publication<'a>(&self,
         streams: [&crate::shared::memory::device::Stream<'a>; 2],
         banks: [cuteafd_ffi::CuteafdDeviceBuffer; 2],
         gathered: [cuteafd_ffi::CuteafdDeviceBuffer; 2],
-        sealed: &mut [crate::shared::memory::device::Event<'a>; 2],
-        published: &mut [crate::shared::memory::device::Event<'a>; 2]) -> Result<()> {
+        sealed: &[crate::shared::memory::device::Event<'a>; 2],
+        published: &[crate::shared::memory::device::Event<'a>; 2]) -> Result<Vec<(usize, usize, usize, usize)>> {
         let library = streams[0].device.library;
         ensure!(streams[0].device.id != streams[1].device.id
             && std::ptr::eq(library, streams[1].device.library), "Kimi BMS publication rank devices");
@@ -277,7 +290,29 @@ impl ContextUnit {
         let distinct = sealed.iter().chain(published.iter()).map(|event| event.raw as usize)
             .collect::<BTreeSet<_>>();
         ensure!(distinct.len() == 4 && !distinct.contains(&0), "Kimi BMS publication event alias");
-        let spans = self.publication_spans(banks.map(|b| b.bytes), gathered.map(|b| b.bytes))?;
+        self.publication_spans(banks.map(|b| b.bytes), gathered.map(|b| b.bytes))
+    }
+
+    /// After both owners enqueue compact commits and direct seals, publish each entire
+    /// rewritten page to both logical gathered planes, then order both
+    /// reader streams against both publication completions.
+    ///
+    /// # Safety
+    /// The caller must have run the matching plan's commits and seals on
+    /// exactly these streams/banks, with the same layer/metadata generation.
+    /// All buffers/events/streams are real admitted, live, same-library
+    /// owners; no conflicting write/read or event reuse until these readers
+    /// complete. Events are distinct preallocated rank-local events; peer
+    /// access is enabled. On error, the caller must abort attention and
+    /// drain both streams before reusing/dropping any owners.
+    pub unsafe fn publish_before<'a>(&self,
+        streams: [&crate::shared::memory::device::Stream<'a>; 2],
+        banks: [cuteafd_ffi::CuteafdDeviceBuffer; 2],
+        gathered: [cuteafd_ffi::CuteafdDeviceBuffer; 2],
+        sealed: &mut [crate::shared::memory::device::Event<'a>; 2],
+        published: &mut [crate::shared::memory::device::Event<'a>; 2]) -> Result<()> {
+        let library = streams[0].device.library;
+        let spans = self.check_publication(streams, banks, gathered, sealed, published)?;
         if spans.is_empty() { return Ok(()); }
         for r in 0..2 { sealed[r].record(streams[r])?; }
         for r in 0..2 {

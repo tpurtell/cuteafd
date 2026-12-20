@@ -8,8 +8,6 @@ use cuteafd_core::PhysicalKvLayout;
 use cuteafd_loader_kimi_k3::families::kimi_k3::records::KimiBmsCandidateRole;
 use std::collections::BTreeMap;
 
-const WRITER: &[&str] = &["qkv", "q_norm", "kv_norm", "slots", "q_resid", "cache",
-    "staging", "staging_slots", "launch_rows"];
 const READER: &[&str] = &["query", "kv_cache", "page_table", "cache_seqlens",
     "cu_seqlens_q", "attn", "lse", "scratch"];
 
@@ -123,8 +121,7 @@ const BMS_EXTENTS: [(&str, BmsOwner, Tag); 4] = [
 struct Rank<'a> {
     stream: Stream<'a>,
     buffers: BTreeMap<&'static str, Allocation<'a>>,
-    parity: ParityPrograms<'a>,
-    writer: BoundProgram<'a>,
+    writer: ContextWriter<'a>,
     reader: BoundProgram<'a>,
 }
 impl Drop for Rank<'_> {
@@ -143,41 +140,7 @@ impl<'a> Rank<'a> {
         self.upload(if phase {"before_logical"} else {"after_logical"}, &logical)?;
         self.upload(if phase {"before_physical"} else {"after_physical"}, &physical)
     }
-    fn launch_commit(&self, phase: bool, list: &[PageCopy]) -> Result<()> {
-        // SAFETY: actual immutable uploaded lists, owned pool/plane, stream
-        // and bounds checked by the plan and ParityPrograms.
-        unsafe {self.parity.commit(&self.stream, self.b("gathered"), self.b("pool"),
-            self.b(if phase {"before_logical"} else {"after_logical"}),
-            self.b(if phase {"before_physical"} else {"after_physical"}), list)}
-    }
-    fn seal(&self, before: bool, unit: &RankUnit, o: &KimiBmsOwners) -> Result<()> {
-        let list = if before { &unit.before } else { &unit.after };
-        let count = if before {list.launched} else {list.staged.len()};
-        if count == 0 {return Ok(());}
-        let b = self.b("seal_list");
-        let a = |i: usize| b.ptr.wrapping_byte_add(i * o.seals.entries * 4);
-        let bank = self.b("pool");
-        let pages = i64::try_from(bank.bytes/o.layout.page_bytes(64,PAGE))?;
-        let library = self.stream.device.library;
-        self.stream.device.run(|| {
-            // SAFETY: the reserved upload is ordered on the same stream
-            // as its consumers, and the plan checked each page and slot.
-            unsafe {
-                library.copy_h2d_reserved(b, &list.bytes, self.stream.raw)?;
-                if before {
-                    self.parity.seals.seals.from_rows.launch(
-                        &[self.b("launch_rows").ptr,bank.ptr,a(2),a(3)],
-                        &[Scalar::I64(pages),Scalar::I32(i32::try_from(count)?)],self.stream.raw)?;
-                } else {
-                    self.parity.seals.seals.staging.launch(
-                        &[self.b("staging").ptr,bank.ptr,a(0),a(1)],
-                        &[Scalar::I64(crate::shared::bms_kernels::staging_slot_stride(o.staging)?),
-                            Scalar::I64(pages),Scalar::I32(i32::try_from(count)?)],self.stream.raw)?;
-                }
-            }
-            Ok(())
-        })
-    }
+    fn writer_inputs(&self) -> WriterInputs { writer_inputs(|name| self.b(name)) }
     fn read(&self, name: &str) -> Result<Vec<u8>> {
         let b = self.b(name);
         let mut out = vec![0; b.bytes];
@@ -186,20 +149,25 @@ impl<'a> Rank<'a> {
     }
 }
 
+fn writer_inputs(b: impl Fn(&str) -> Buffer) -> WriterInputs {
+    WriterInputs { qkv: b("qkv"), q_norm: b("q_norm"), kv_norm: b("kv_norm"),
+        slots: b("slots"), q_resid: b("q_resid"), gathered: b("gathered"),
+        staging_slots: b("stage_slots"), before: [b("before_logical"), b("before_physical")],
+        after: [b("after_logical"), b("after_physical")] }
+}
+
 /// Actual full-arity native packed writer + reader path. Fresh pages start
 /// zero, so no history gather or midpage mark restoration is claimed. Both
 /// readers await all before-seals/publications; final page is committed
 /// only after its read, then sealed from the owner's persistent staging.
-fn run(programs: &Programs<'_>, role: &KimiBmsCandidateRole, format: MlaKvLayout,
+fn run<'a>(programs: &Programs<'a>, role: &KimiBmsCandidateRole, format: MlaKvLayout,
     capture: &Capture, devices: [i32;2]) -> Result<()> {
     capture.validate()?;
     role.check_linked(programs)?;
     ensure!(devices[0] != devices[1] && role.arch==120, "private Kimi BMS harness requires separate SM120 devices");
     let sparse = capture.selected.is_some();
     let plan = UnitPlan::new(format, capture.rows)?;
-    let family = if sparse {"kimik31"} else {"kimik3"};
     let tag = format.program_suffix();
-    let writer = format!("{family}_mla_packed_rank_norm{tag}_m4096");
     let reader = if sparse {format!("kimik31_sparse_mla_h96{tag}_m4096")}
         else {format!("kimik3_dense_mla_extend_h96{tag}_m4096")};
     let scratch = usize::try_from(programs.spec(&reader)?.scratch["scratch"])?;
@@ -211,8 +179,8 @@ fn run(programs: &Programs<'_>, role: &KimiBmsCandidateRole, format: MlaKvLayout
             "Kimi BMS qualification needs actual SM120 RTX");
         device.run(|| library.cuda_enable_peer(devices[1-r]))?;
         let parity = ParityPrograms::bind(device,programs,role,format,sparse)?;
-        let (writer,reader) = device.run(|| Ok((programs.bound(&writer,WRITER)?, programs.bound(&reader,READER)?)))?;
-        Ok((device,parity,writer,reader))
+        let reader = device.run(|| programs.bound(&reader,READER))?;
+        Ok((device,parity,reader))
     };
     // Load both physical roles before either admission sample.
     let bound = [bind(0)?,bind(1)?];
@@ -227,13 +195,17 @@ fn run(programs: &Programs<'_>, role: &KimiBmsCandidateRole, format: MlaKvLayout
         let (free,_) = bound[r].0.run(|| library.cuda_memory_info())?;
         ensure!(required<=free,"Kimi BMS private rank {r} requires {required} bytes, {free} available");
     }
-    let allocate = |r:usize,(device,parity,writer,reader),stream| -> Result<Rank<'_>> {
-        let buffers = extents[r].iter().map(|&(name,tag,bytes)| Ok((name,
+    let allocate = |r:usize,(device,parity,reader): (Device<'a>,ParityBinding<'a>,BoundProgram<'a>),stream: Stream<'a>| -> Result<Rank<'a>> {
+        let buffers: BTreeMap<_, Allocation> = extents[r].iter().map(|&(name,tag,bytes)| Ok((name,
             match BMS_EXTENTS.iter().find(|extent| extent.0 == name) {
                 Some(&(_, owner, _)) => Allocation::bms(device,owner,bytes,tag)?,
                 None => Allocation::new(device,bytes,tag)?,
             }))).collect::<Result<_>>()?;
-        Ok(Rank{stream,buffers,parity,writer,reader})
+        // SAFETY: the rank owns these exact single-layer buffers and stream
+        // through both the local drain and the paired peer-copy drain.
+        let writer = unsafe { parity.attach(&stream, &plan.owners[r], buffers["staging"].buffer,
+            buffers["launch_rows"].buffer, buffers["seal_list"].buffer, &[(0, buffers["pool"].buffer)])? };
+        Ok(Rank{stream,buffers,writer,reader})
     };
     let [b0,b1]=bound;
     let [s0,s1]=streams;
@@ -270,24 +242,9 @@ fn run(programs: &Programs<'_>, role: &KimiBmsCandidateRole, format: MlaKvLayout
         }
         rank.commit_metadata(true,&unit.commit_before)?;
         rank.commit_metadata(false,&unit.commit_after)?;
-        rank.stream.device.run(||unsafe {library.reserve_h2d_ordered(rank.b("seal_list"),rank.stream.raw)})?;
     }
-    for (r,rank) in ranks.iter().enumerate() {
-        let o=&plan.owners[r];
-        let args=["qkv","q_norm","kv_norm","slots","q_resid","gathered","staging","stage_slots","launch_rows"];
-        let ptrs=args.map(|k|rank.b(k).ptr);
-        let [stage, launch]=crate::shared::bms_kernels::writer_scalars(o.staging,true)?;
-        // SAFETY: actual capture and every operand's extent, exact private
-        // program role, full initialized pages and stage slots checked above.
-        rank.stream.device.run(||unsafe {rank.writer.launch(&ptrs,&[Scalar::I32(row),stage,launch],rank.stream.raw)})?;
-        rank.launch_commit(true,&plan.context.ranks[r].commit_before)?;
-        rank.seal(true,&plan.context.ranks[r],o)?;
-    }
-    // SAFETY: both ranks' actual commits/seals above precede publication;
-    // both reader streams wait and all owned buffers outlive completion.
-    unsafe {plan.context.publish_before([&ranks[0].stream,&ranks[1].stream],
-        ranks.each_ref().map(|r|r.b("pool")),ranks.each_ref().map(|r|r.b("gathered")),&mut sealed,&mut published)?;}
-    for (r,rank) in ranks.iter().enumerate() {
+    let attend = |r: usize| -> Result<()> {
+        let rank = &ranks[r];
         let unused = if scratch>0 {rank.b("scratch")} else {rank.b("query")};
         let args=["query","gathered","table","lengths","offsets","attn","lse"];
         let ptrs=args.into_iter().map(|k|rank.b(k).ptr).chain([unused.ptr]).collect::<Vec<_>>();
@@ -296,12 +253,14 @@ fn run(programs: &Programs<'_>, role: &KimiBmsCandidateRole, format: MlaKvLayout
         // exact pointer and scalar ABI, ordered publications.
         rank.stream.device.run(||unsafe {rank.reader.launch(&ptrs,&[Scalar::I32(row),Scalar::I32(batch),
             Scalar::I64(width),Scalar::I32(splits)],rank.stream.raw)})?;
-        // No zero-tail copy is needed: the fresh plane was zeroed, and the
-        // writer touches just the admitted rows. The final page stays open
-        // until its own last query consumes it.
-        rank.launch_commit(false,&plan.context.ranks[r].commit_after)?;
-        rank.seal(false,&plan.context.ranks[r],&plan.owners[r])?;
-    }
+        Ok(())
+    };
+    // SAFETY: the fresh planes and uploaded slot tables above match the plan.
+    // Both ranks retain their own buffers and the paired guard drains both
+    // streams before either rank releases any publication storage.
+    unsafe { plan.context.execute_layer(0, ranks.each_ref().map(|r| &r.writer),
+        ranks.each_ref().map(|r| &r.stream), ranks.each_ref().map(Rank::writer_inputs),
+        &mut sealed, &mut published, attend)?; }
     for rank in &ranks {rank.stream.drain()?;}
     for name in ["attn","lse","q_resid","gathered"] {
         let a=ranks[0].read(name)?;
@@ -340,6 +299,37 @@ fn run(programs: &Programs<'_>, role: &KimiBmsCandidateRole, format: MlaKvLayout
                     "Kimi BMS private final staged seal modified RoPE");
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn private_unit_writer_checks_live_operands_before_dispatch() -> Result<()> {
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    for &format in MlaKvLayout::BMS {
+        let plan = UnitPlan::new(format, 129)?;
+        let device = Device { library: &library, id: 0 };
+        let buffers = plan.extents(0, false, 0)?.into_iter()
+            .filter(|(name, _, _)| !BMS_EXTENTS.iter().any(|&e| e.0 == *name))
+            .map(|(name, tag, bytes)| Ok((name, Allocation::new(device, bytes, tag)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let bank = buffers["pool"].buffer;
+        let validate = |inputs| plan.context.check_inputs(0, 0, bank, inputs);
+        // The staging-slot array is separately owned in an actual lane.
+        let slots = Allocation::bms(device, BmsOwner::StagingSlots, 129*4, BMS_EXTENTS[3].2)?;
+        let inputs = writer_inputs(|name| if name == "stage_slots" { slots.buffer } else { buffers[name].buffer });
+        validate(inputs)?;
+        let mut short = inputs;
+        short.qkv.bytes -= 1;
+        assert!(validate(short).is_err());
+        short = inputs;
+        short.gathered.bytes = 129 * format.record_bytes();
+        assert!(validate(short).is_err());
+        short = inputs;
+        short.after[1].bytes = 0;
+        assert!(validate(short).is_err());
+        assert!(plan.context.check_inputs(0, 1, bank, inputs).is_err());
     }
     Ok(())
 }

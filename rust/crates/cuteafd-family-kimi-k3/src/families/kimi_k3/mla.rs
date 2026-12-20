@@ -422,6 +422,28 @@ impl<'a> CacheBank<'a> {
         Ok(())
     }
 
+    /// Attach an admitted parity lane to the very same BF16 staging and
+    /// compact records that prefix capture, restore and page COW observe.
+    ///
+    /// # Safety
+    /// Keep this bank, its lane and the lane-private launch rows and seal
+    /// list alive until the writer retires and all its work has drained.
+    pub unsafe fn bind_bms_writer(&self, lane: usize, binding: super::bms::ParityBinding<'a>,
+        owner: &cuteafd_loader_kimi_k3::families::kimi_k3::bms::KimiBmsOwners,
+        launch: CuteafdDeviceBuffer, list: CuteafdDeviceBuffer) -> Result<super::bms::ContextWriter<'a>> {
+        let stream = self.readers.get(lane).context("Kimi BMS writer lane outside admission")?;
+        let open = self.open.as_ref().context("Kimi BMS writer requires open pages")?;
+        ensure!(self.parity() && binding.sparse() == (self.layout.index_layer_bytes != 0)
+            && owner.rank == self.layout.rank && owner.layout == self.format()
+            && owner.staging == open.layout && owner.marks == open.count,
+            "Kimi BMS writer differs from cache admission");
+        let banks = self.layers.iter().enumerate().filter_map(|(index, layer)|
+            layer.as_ref().map(|layer| (index, layer.records))).collect::<Vec<_>>();
+        // SAFETY: slot and page owners share this bank's checked lane.
+        // The caller retains it and both private buffers through completion.
+        unsafe { binding.attach(stream, owner, open.slots.buffer, launch, list, &banks) }
+    }
+
     pub fn layer(&self, layer: usize) -> Result<CuteafdDeviceBuffer> {
         self.layers.get(layer).and_then(Option::as_ref).map(|layer| layer.records)
             .context("Kimi MLA cache absent on nonowner or non-MLA layer")
