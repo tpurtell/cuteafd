@@ -1095,7 +1095,7 @@ impl<'a> ProductionInput<'a> {
                     Lifetime::RESIDENT, requests, maximum_pages)?);
             }
             if let Some(owner) = projections[gpu].prefill() {
-                for (name, bytes) in owner.bytes().map_err(anyhow_refusal)? {
+                for (name, bytes) in owner.slot(None).map_err(anyhow_refusal)?.owners {
                     components.extend(device_buffer(
                         format!("ergo.projections.{gpu}.{name}"), location, bytes as u64,
                         Lifetime::RESIDENT, Category::Workspace, "Ergo MUL1 target prefill", maximum_pages,

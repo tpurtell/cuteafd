@@ -492,7 +492,8 @@ impl<'a> RankProjections<'a> {
             } else { Tag::workspace("ernie55_flash/projection") },
         )?;
         let prefill = self.prefill.as_ref().map(|layout| {
-            let owner = Mul1PrefillScratch::allocate(self.device, layout.owner(), Tag::workspace("ernie55_flash/mul1-prefill"))?;
+            // The executor owns its packed chain separately for decode and A16 fallback.
+            let owner = Mul1PrefillScratch::allocate(self.device, layout.owner(), None, Tag::workspace("ernie55_flash/mul1-prefill"))?;
             Mul1Prefill::new(self.package, owner)
         }).transpose()?;
         Ok(Some(ProjectionScratch { chain, prefill }))

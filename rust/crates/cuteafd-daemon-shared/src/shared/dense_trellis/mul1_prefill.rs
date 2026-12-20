@@ -291,6 +291,37 @@ mod tests {
     }
 
     #[test]
+    fn standalone_prefill_slot_charges_only_the_route_and_counters_with_caller_partials() -> Result<()> {
+        use cuteafd_loader_placement::placement::planner::{CoordinatorDevices, Lifetime};
+        use cuteafd_core::memory_layout::Category;
+        let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        let device = Device { library: &library, id: 0 };
+        let local = Dense::new(256, 512, 6, 1, Output::Bf16)?;
+        let split = Dense::new(256, 512, 8, 2, Output::CallerRawF32)?;
+        for precision in [Precision::A8, Precision::A16] {
+            let owner = OwnerLayout::new(vec![local, split], 1536, library.sm_count()?, precision)?;
+            let slot = owner.slot(None)?;
+            assert_eq!(slot.owners, owner.bytes()?);
+            assert_eq!(slot.bytes, slot.route);
+            assert!(slot.packed.is_none());
+            let scratch = Mul1PrefillScratch::allocate(device, &owner, None, Tag::workspace("test/mul1-standalone"))?;
+            assert!(scratch.result.is_none() && scratch.chain.is_none());
+            let mut inventory = Inventory::new(CoordinatorDevices::new(&[0])?, "test", Lifetime::TARGET,
+                Category::Workspace, "projection");
+            scratch.inventory(&mut inventory, "body")?;
+            assert_eq!(inventory.receipts.len(), 2);
+            for (name, bytes) in slot.owners {
+                let id = format!("test.body.{name}");
+                let receipt = inventory.receipts.iter().find(|r| r.allocation.id == id).context("missing standalone owner")?;
+                assert!(receipt.allocation.view.is_none());
+                assert_eq!(receipt.allocation.bytes, bytes as u64);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn caller_raw_partial_accepts_adjacent_planes_and_refuses_alias_or_short_output() -> Result<()> {
         let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
         let library = fixture.load()?;

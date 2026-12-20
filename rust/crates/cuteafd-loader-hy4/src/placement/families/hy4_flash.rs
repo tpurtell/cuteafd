@@ -573,7 +573,7 @@ impl Hy4Inputs {
             if !target.fp8.is_empty() {
                 return Err(refusal(anyhow::anyhow!("Hy4 MUL1 prefill cannot serve an FP8 target")));
             }
-            for (owner, bytes) in prefill.owner().bytes().map_err(refusal)? {
+            for (owner, bytes) in prefill.owner().slot(None).map_err(refusal)?.owners {
                 out.extend(buffer(
                     format!("hy4_flash.target.{gpu}.native_scratch.{owner}"),
                     location,

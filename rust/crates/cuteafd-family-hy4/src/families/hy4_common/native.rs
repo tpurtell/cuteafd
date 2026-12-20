@@ -729,7 +729,8 @@ impl<'a> Hy4NativeScratch<'a> {
         matrices.sort();
         matrices.dedup();
         ensure!(matrices == plan.owner().matrices, "Hy4 bound MUL1 target differs from admission");
-        let scratch = Mul1PrefillScratch::allocate(device, plan.owner(), Tag::workspace(self.tags.core_scratch))?;
+        // Decode and live graphs retain the rank's separate packed chain.
+        let scratch = Mul1PrefillScratch::allocate(device, plan.owner(), None, Tag::workspace(self.tags.core_scratch))?;
         self.prefill = Some(Mul1Prefill::new(programs, scratch)?);
         Ok(())
     }

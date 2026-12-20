@@ -436,7 +436,8 @@ impl<'a> RankCore<'a> {
                 .transpose()?;
             core.prefill = admitted.prefill().map(|owner| {
                 ensure!(ranks == 1 && owner.capacity == core.rows, "Ergo target prefill rank geometry");
-                let scratch = Mul1PrefillScratch::allocate(device, owner, Tag::workspace("ergo/mul1-prefill"))?;
+                // The static chain also serves the F32 head with its own row limit.
+                let scratch = Mul1PrefillScratch::allocate(device, owner, None, Tag::workspace("ergo/mul1-prefill"))?;
                 Mul1Prefill::new(programs, scratch)
             }).transpose()?;
             core.fp8_scratch = (fp8_bytes > 0)

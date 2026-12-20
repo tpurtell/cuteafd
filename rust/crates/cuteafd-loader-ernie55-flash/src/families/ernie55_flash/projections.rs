@@ -128,7 +128,7 @@ impl PrefillLayout {
     pub fn owner(&self) -> &OwnerLayout { &self.0 }
 
     pub fn receipts(&self) -> Result<[(&'static str, usize); 2]> {
-        self.0.bytes()?.try_into().map_err(|_| anyhow::anyhow!("ERNIE TP1 has no raw result plane"))
+        self.0.slot(None)?.owners.try_into().map_err(|_| anyhow::anyhow!("ERNIE TP1 has no raw result plane"))
     }
 
     /// Only A8 can release the legacy chain's prefill capacity. A16 falls
