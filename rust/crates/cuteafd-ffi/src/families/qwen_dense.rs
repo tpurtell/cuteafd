@@ -196,7 +196,7 @@ fn validate_bms_entry(name: &str, entry: &Value, heads: usize, bms: GqaBmsKvLayo
                     && entry["params"].get("mode").is_none_or(|v| v == mode),
                 "{name}: BMS dense Qwen seal op, capacity, or params differ"
             );
-            crate::qwen4::validate_gqa_split_seal_entry(name, entry, kv_heads, head_dim, bms, is_staging)
+            crate::programs::validate_gqa_split_seal_entry(name, entry, kv_heads, head_dim, bms, is_staging)
         }
     }
 }

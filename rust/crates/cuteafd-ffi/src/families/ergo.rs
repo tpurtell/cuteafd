@@ -2795,6 +2795,29 @@ fn parse_kv_layout(label: &str) -> Result<KvLayout> {
     }
 }
 
+/// Private TP1 full-history seals use the shared GQA row-page ABI.
+pub(crate) fn validate_bms_seal_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> Result<()> {
+    use cuteafd_core::{bms_seal_abi, bms_seal_names, bms_seal_scalar_kinds, GqaBmsKvLayout};
+
+    let layout = match spec.geometry["kv_format"].as_str() {
+        Some("i4m") => GqaBmsKvLayout::I4m,
+        Some("i8:i4m") => GqaBmsKvLayout::I8I4m,
+        _ => anyhow::bail!("{}: expected an unrotated Ergo BMS seal", spec.name),
+    };
+    let from_rows = match entry["op"].as_str() {
+        Some("bms_seal") => false,
+        Some("bms_seal_from") => true,
+        _ => anyhow::bail!("{}: wrong Ergo BMS seal operation", spec.name),
+    };
+    let names = bms_seal_names("ergo", layout.program_suffix());
+    let name = &names[usize::from(from_rows)];
+    ensure!(entry["name"] == name.as_str() && entry.get("card_plans").is_none()
+        && spec.geometry.get("live_rows").is_none() && spec.scratch.is_empty(),
+        "{name}: expected a single exact Ergo BMS seal");
+    check_program_abi(spec, name, bms_seal_abi(from_rows).0, &bms_seal_scalar_kinds(from_rows))?;
+    crate::programs::validate_gqa_split_seal_entry(name, entry, 8, 128, layout, !from_rows)
+}
+
 /// Validate a parsed manifest entry for any `ergo_*` op at attach time.
 pub(crate) fn validate_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> Result<()> {
     let op = entry["op"]
@@ -3639,6 +3662,44 @@ mod tests {
             capacity_rows: entry["capacity_rows"].as_u64().unwrap_or(0) as u32,
             geometry: entry["geometry"].clone(),
         }
+    }
+
+    #[test]
+    fn bms_seals_attach_with_post_and_reader_and_reject_drift() -> Result<()> {
+        use serde_json::{json, Value};
+        // SM120 export #29726, SparkInfer cf1af271873e. Both seal sources for each TP1 format.
+        let seals: Vec<Value> = serde_json::from_str(include_str!(
+            "../../tests/fixtures/ergo_bms_seal_sm120.json"))?;
+        let mut entries = seals.clone();
+        for fixture in [include_str!("../../tests/fixtures/ergo_bms_post_sm120.json"),
+                        include_str!("../../tests/fixtures/ergo_bms_reader_sm120.json")] {
+            entries.extend(serde_json::from_str::<Vec<Value>>(fixture)?);
+        }
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.register_programs(&library, &entries)?;
+        let programs = library.programs()?.with_manifest_value(json!({"programs": entries}))?;
+        for layout in [cuteafd_core::GqaBmsKvLayout::I4m, cuteafd_core::GqaBmsKvLayout::I8I4m] {
+            bms_post::Writer::load(&programs, layout)?;
+            bms_reader::Reader::load(&programs, layout)?;
+            for name in cuteafd_core::bms_seal_names("ergo", layout.program_suffix()) {
+                programs.spec(&name)?;
+            }
+        }
+        for seal in seals {
+            for (field, value) in [
+                ("/geometry/page_stride_bytes", json!(0)), ("/geometry/kv_heads", json!(4)),
+                ("/geometry/kv_format", json!("i4mr")), ("/geometry/mode", json!("post")),
+                ("/pointers/0/shape", json!("[rows]")), ("/pointers/1/role", json!("in")),
+                ("/scalars/0/type", json!("int32")), ("/op", json!("ergo_gqa")),
+                ("/name", json!(format!("{}_live", seal["name"].as_str().unwrap()))),
+            ] {
+                let mut bad = seal.clone();
+                *bad.pointer_mut(field).unwrap() = value;
+                assert!(validate_bms_seal_entry(&spec_from_entry(&bad), &bad).is_err(), "{field}");
+            }
+        }
+        Ok(())
     }
 
     #[test]

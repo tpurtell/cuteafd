@@ -1,7 +1,7 @@
 //! Sparse Qwen target programs store whole pages of integer or Design B BMS records.
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{
-    bms_rotates_k, BmsPageLayout, GqaBmsKvLayout, GqaRowIntKvLayout, KV_BMS_BLOCK_ROWS,
+    bms_rotates_k, BmsPageLayout, GqaBmsKvLayout, GqaRowIntKvLayout,
     KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS, RHT_LAYOUT_VERSION,
 };
 use serde_json::Value;
@@ -36,60 +36,6 @@ pub(crate) fn parse_qwen_bms_tag(name: &str, tag: &str) -> Result<Option<GqaBmsK
         "i8_i4mr" => bail!("{name}: rotated BMS KV layout {tag} is not supported yet"),
         _ => Ok(None),
     }
-}
-
-/// Shared Option (a) GQA sealer geometry & operand ABI validation for `qwen4` / `qwen4moe`
-/// (`kv_heads=2`) and dense Qwen (`qwen35` / `qwen38`, `kv_heads=4`), checked against the
-/// canonical `cuteafd_core::bms_seal_abi` contract.
-pub(crate) fn validate_gqa_split_seal_entry(
-    name: &str,
-    entry: &Value,
-    kv_heads: usize,
-    head_dim: usize,
-    bms: GqaBmsKvLayout,
-    is_staging: bool,
-) -> Result<()> {
-    let from_rows = !is_staging;
-    ensure!(
-        cuteafd_core::bms_seal_entry_matches(from_rows, entry),
-        "{name}: BMS seal pointers, scalars or mode differ from shared GQA seal ABI"
-    );
-    let (pointers, scalars, mode) = cuteafd_core::bms_seal_abi(from_rows);
-    let page_layout = BmsPageLayout::gqa_rows(bms, kv_heads, head_dim, head_dim, KV_BMS_SEAL_ROWS);
-    let channels = bms.channels(kv_heads, head_dim, head_dim);
-    let staging_row_bytes = channels * 2;
-    let page = format!("[pages,{}]", page_layout.stride());
-    let source_shape = if is_staging {
-        format!("[staging_slots,{KV_BMS_SEAL_ROWS},{channels}]")
-    } else {
-        format!("[rows,{channels}]")
-    };
-    let geometry = &entry["geometry"];
-    ensure!(
-        geometry["kv_heads"] == kv_heads
-            && geometry["k_dim"] == head_dim
-            && geometry["v_dim"] == head_dim
-            && geometry["kv_format"] == bms.label()
-            && geometry["kv_cache"] == bms.label()
-            && geometry["bms_version"] == KV_BMS_PAGE_VERSION
-            && geometry["kv_bms_page_version"] == KV_BMS_PAGE_VERSION
-            && geometry["page_rows"] == KV_BMS_SEAL_ROWS
-            && geometry["block_rows"] == KV_BMS_BLOCK_ROWS
-            && geometry["record_bytes"] == page_layout.record
-            && geometry["header_bytes"] == page_layout.header
-            && geometry["page_stride_bytes"] == page_layout.stride()
-            && geometry["staging_channels"] == channels
-            && geometry["staging_row_bytes"] == staging_row_bytes
-            && geometry["mode"] == mode,
-        "{name}: BMS seal geometry differs"
-    );
-    let operands: &[(&str, &str, &str, &str)] = &[
-        (pointers[0], "bfloat16", &source_shape, "in"),
-        (pointers[1], "uint8", &page, "inout"),
-        (pointers[2], "int32", "[count]", "in"),
-        (pointers[3], "int32", "[count]", "in"),
-    ];
-    crate::programs::validate_typed_record_operands(name, entry, operands, scalars)
 }
 
 /// Parse Option (a) BMS sparse-Qwen target symbols (`qwen4_*` and `qwen4moe_*`).
@@ -350,7 +296,7 @@ fn validate_bms_entry(name: &str, entry: &Value, is_moe: bool, bms: GqaBmsKvLayo
                     "{name}: BMS seal params.max_rows differs"
                 );
             }
-            validate_gqa_split_seal_entry(name, entry, kv_heads, head_dim, bms, is_staging)
+            crate::programs::validate_gqa_split_seal_entry(name, entry, kv_heads, head_dim, bms, is_staging)
         }
     }
 }

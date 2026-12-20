@@ -323,6 +323,59 @@ fn live_twin_exact_form(spec: &ProgramSpec, entry: &serde_json::Value)
     Ok(Some((exact_spec, exact_entry)))
 }
 
+/// Validate both sources of the shared GQA row-page seal ABI for Qwen and Ergo.
+pub(crate) fn validate_gqa_split_seal_entry(
+    name: &str,
+    entry: &serde_json::Value,
+    kv_heads: usize,
+    head_dim: usize,
+    bms: cuteafd_core::GqaBmsKvLayout,
+    is_staging: bool,
+) -> Result<()> {
+    use cuteafd_core::{BmsPageLayout, KV_BMS_BLOCK_ROWS, KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS};
+    let from_rows = !is_staging;
+    ensure!(
+        cuteafd_core::bms_seal_entry_matches(from_rows, entry),
+        "{name}: BMS seal pointers, scalars or mode differ from shared GQA seal ABI"
+    );
+    let (pointers, scalars, mode) = cuteafd_core::bms_seal_abi(from_rows);
+    let page_layout = BmsPageLayout::gqa_rows(bms, kv_heads, head_dim, head_dim, KV_BMS_SEAL_ROWS);
+    let channels = bms.channels(kv_heads, head_dim, head_dim);
+    let staging_row_bytes = channels * 2;
+    let page = format!("[pages,{}]", page_layout.stride());
+    let source_shape = if is_staging {
+        format!("[staging_slots,{KV_BMS_SEAL_ROWS},{channels}]")
+    } else {
+        format!("[rows,{channels}]")
+    };
+    let geometry = &entry["geometry"];
+    ensure!(
+        geometry["kv_heads"] == kv_heads
+            && geometry["k_dim"] == head_dim
+            && geometry["v_dim"] == head_dim
+            && geometry["kv_format"] == bms.label()
+            && geometry["kv_cache"] == bms.label()
+            && geometry["bms_version"] == KV_BMS_PAGE_VERSION
+            && geometry["kv_bms_page_version"] == KV_BMS_PAGE_VERSION
+            && geometry["page_rows"] == KV_BMS_SEAL_ROWS
+            && geometry["block_rows"] == KV_BMS_BLOCK_ROWS
+            && geometry["record_bytes"] == page_layout.record
+            && geometry["header_bytes"] == page_layout.header
+            && geometry["page_stride_bytes"] == page_layout.stride()
+            && geometry["staging_channels"] == channels
+            && geometry["staging_row_bytes"] == staging_row_bytes
+            && geometry["mode"] == mode,
+        "{name}: BMS seal geometry differs"
+    );
+    let operands: &[(&str, &str, &str, &str)] = &[
+        (pointers[0], "bfloat16", &source_shape, "in"),
+        (pointers[1], "uint8", &page, "inout"),
+        (pointers[2], "int32", "[count]", "in"),
+        (pointers[3], "int32", "[count]", "in"),
+    ];
+    validate_typed_record_operands(name, entry, operands, scalars)
+}
+
 pub(crate) fn validate_integer_record_operands(name: &str, entry: &serde_json::Value,
     pointers: &[(&str, &str, &str, &str)], scalars: &[&str]) -> Result<()> {
     let typed: Vec<(&str, &str)> = scalars.iter().map(|&s| (s, "int32")).collect();
@@ -676,6 +729,9 @@ impl<'a> Programs<'a> {
                 validator.validate(spec, entry)?;
             } else if name.starts_with("minimax_") {
                 crate::minimax_m3::validate_entry(spec, entry)?;
+            } else if name.starts_with("ergo_bms_seal") {
+                // A seal counts complete pages and never takes a live row count.
+                crate::ergo::validate_bms_seal_entry(spec, entry)?;
             } else if crate::ergo::bms_reader::candidate(name) {
                 // The private reader requires an exact row count. Reject twins before stripping _live.
                 crate::ergo::bms_reader::validate_entry(spec, entry)?;
