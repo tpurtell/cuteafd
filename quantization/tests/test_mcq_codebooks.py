@@ -415,7 +415,11 @@ def test_verify_checks_the_package_its_codebook_names(triple, singles, monkeypat
         with pytest.raises(ValueError, match="name one of the recipe's packages with --codebook"):
             cli.verify(recipe, root, device="cpu", codebook=codebook)
     assert not (root / "packages").exists() and not (root / "verification.json").exists()
-    for codebook in CODEBOOKS:
+    # An MC FITQ package's K8 core holds plain8 as int16 tiles; FITQ 2.0 stores plain8 as raw [N, K] bytes, so no
+    # golden decode accepts it.
+    with pytest.raises(ValueError, match="FITQ 2.0 plain8 is raw row-major uint8"):
+        cli.verify(recipe, root, device="cpu", codebook="fitq")
+    for codebook in ("mcg", "mul1"):
         report = cli.verify(recipe, root, device="cpu", codebook=codebook)
         assert report["status"] == "loader-pending" and report["codebook"] == codebook
         assert report["output"] == str(output / NAMES[codebook]) and report["repo"] == f"wrldsuksgo2mars/{NAMES[codebook]}"
@@ -424,13 +428,13 @@ def test_verify_checks_the_package_its_codebook_names(triple, singles, monkeypat
         assert [(row["module"].rsplit(".", 1)[1], row["bits"]) for row in report["golden_decode"]] == [
             ("q_proj", 8), ("q_proj", 6), ("gate_proj", 4)]
         assert all(0 < row["heldout_nmse"] <= row["heldout_bar"] for row in report["heldout"])
-    assert sorted(path.name for path in (root / "packages").iterdir()) == sorted(NAMES.values())
+    assert sorted(path.name for path in (root / "packages").iterdir()) == sorted(NAMES[c] for c in ("mcg", "mul1"))
     assert not (root / "verification.json").exists()
     # The command line takes the codebook by name.
     cli.main(["verify", "--recipe", str(root.parent / "recipe.toml"), "--root", str(root), "--device", "cpu",
-              "--codebook", "fitq"])
+              "--codebook", "mcg"])
     printed = json.loads(capsys.readouterr().out)
-    assert printed["codebook"] == "fitq" and printed["package"]["views"] == ["original", "k8-compact", "k6-compact"]
+    assert printed["codebook"] == "mcg" and printed["package"]["views"] == ["original", "k8-compact", "k6-compact"]
     # A single-codebook recipe needs no --codebook, and refuses one it does not list.
     single_recipe, single_root, _, _, _ = singles["mul1"]
     tiny.prepare(single_root, monkeypatch.setattr)

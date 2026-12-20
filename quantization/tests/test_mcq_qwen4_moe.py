@@ -122,84 +122,84 @@ else:
                 writer.Plan(qwen4_moe.Adapter(source, tiny.prompts(), core_widths=(bits,)), codebook)
 
     @torch.inference_mode()
-    def test_fitq_native_dense_head_roundtrip(snapshot, tmp_path, monkeypatch):
-        """Encode the tiny vendor head from its actual calibration activations and read its sealed bytes."""
-        from mcq import fork, writer
+    def test_fitq2_dense_head_roundtrip(snapshot, tmp_path, monkeypatch):
+        """Encode the tiny vendor head from its actual calibration activations with the pinned fork's FITQ 2.0 encoder,
+        write it through MCQ's FITQ 2.0 writer and read its sealed bytes back: every tile decodes alike in the fork, the
+        tool's 2.0 reference and the engine oracle."""
+        import numpy as np
+        from mcq import fitq2, fitq2_verify, fitq_reference, fork
 
         prompts = tiny.prompts()
         boundaries = _boundaries(snapshot, prompts, tmp_path / "pass")
-        widths = (4.5, 5, 5.5)
         source = sourcing.SnapshotSource(snapshot)
-        adapter = qwen4_moe.Adapter(source, prompts, core_widths=widths, units=["embed", "head"])
+        adapter = qwen4_moe.Adapter(source, prompts, units=["embed", "head"])
         head = _built(adapter, "head", tmp_path / "head")
         contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10")
         acc = contract.accumulator(tiny.WIDTH, "cpu")
         for record in boundaries[f"layer-{tiny.LAYERS - 1:02d}"]:
             acc.add(head.mixer(record["hidden"]))
-        codec = encode.ForkCodec("fitq")
-        # Exercise the actual reference encoder at a bounded CPU beam. The fork uses CUDA stream
-        # contexts unconditionally, even for CPU tensors. Only the stream contexts change here.
-        codec.options["fitq_keep"] = 1
+        encoder = fork.fork_module("exllamav3.modules.quant.exl3_lib.fitq2")
         quant = fork.fork_module("exllamav3.modules.quant.exl3_lib.quantize")
+        shape = tuple(head.head.shape)
+        assert shape == (tiny.VOCAB, tiny.WIDTH)
+        # The fork uses CUDA stream contexts unconditionally, even for CPU tensors. Only the stream contexts change
+        # here; the actual reference encoder runs at a bounded CPU beam.
         with monkeypatch.context() as patch:
             patch.setattr(quant, "get_quant_stream", lambda device: torch.cpu.current_stream())
             patch.setattr(quant, "quant_stream_scope", lambda device: contextlib.nullcontext(torch.cpu.current_stream()))
             patch.setattr(torch.cuda, "current_stream", lambda device=None: torch.cpu.current_stream())
             patch.setattr(torch.cuda, "stream", torch.cpu.stream)
-            encoded = encode.encode_capture({"lm_head": head.head}, calibrate.raw_hessian(acc), "cpu",
-                                            codecs=[codec], widths=widths)["fitq"]["lm_head"]
+            encoded = {code: encoder.encode_projection(head.head, calibrate.raw_hessian(acc), code, device="cpu",
+                                                       keep=1)
+                       for code in ("fq4p5", "fq5", "fq5p5")}
+        oracle = verify._reference_module("fitq_trellis.py")
+        names = dict(embedding=PREFIX + "embed_tokens.weight", experts="mlp.experts", head="lm_head.weight",
+                     layers=PREFIX + "layers.")
+        package_source = SimpleNamespace(source=source, document=adapter.document, assets=(), name="qwen4-head",
+                                         complete=True)
+        for code, (record, metrics) in encoded.items():
+            assert record.code == code and record.shape == shape and record.unit == fitq2.unit_value(code)
+            assert 0 < metrics["hessian_weighted_relative_error"] < 1
+            plan = fitq2.Plan([fitq2.Linear("lm_head.weight", code, shape, "head", -1, "core", "head")], names=names,
+                              model_type="qwen4_moe", min_bytes=1)
+            journal = journaling.Journal(tmp_path / code / "journal", tmp_path / code / "out", dict(test=code),
+                                         [f"{code}/{name}" for name in plan.files])
+            try:
+                sink = fitq2.Writer(journal, plan, package_source, directory=code, provenance={})
+                sink.linear("head", "lm_head.weight", record)
+                sink.seal("head")
+                journal.seal("head")
+                sink.finalize(None)
+            finally:
+                journal.close()
+            report = fitq2_verify.verify(sink.output, fork_decode=fitq2_verify.fork_decoder())
+            assert [row["comparison"] for row in report["decode"]] == [
+                "mcq-reference+engine-oracle-exact+fork-v2-decoder-exact"]
+            # Every tile of the sealed bytes, at the serialized FP32 scales.
+            manifest = json.loads((sink.output / fitq2.MANIFEST).read_text())
+            entry = manifest["tensors"]["lm_head.weight"]
+            shard = manifest["meta"]["shards"][entry["shard"]]
+            words = fitq_reference.V2_CODES[code][0]
+            streams = np.frombuffer(fitq2_verify._read_part(sink.output, shard, entry["parts"]["streams"]), "<u4")
+            s_row = np.frombuffer(fitq2_verify._read_part(sink.output, shard, entry["parts"]["s_row"]), "<f4")
+            assert np.array_equal(streams, np.asarray(record.streams).reshape(-1))
+            assert np.array_equal(s_row.view(np.uint32), np.asarray(record.s_row, np.float32).view(np.uint32))
+            q = fitq_reference.v2_codes(streams.reshape(tiny.WIDTH // 16, tiny.VOCAB // 16, words), code, *shape)
+            tiles = streams.reshape(-1, words)
+            assert np.array_equal(fitq_reference.v2_values(tiles, code),
+                                  fitq2_verify._oracle_values(oracle, tiles, code))
+            expected = fitq_reference.v2_rotated(q, code, s_row)
+            actual = np.asarray(encoder.reconstruct_rotated(streams.reshape(tiny.WIDTH // 16, tiny.VOCAB // 16, words),
+                                                            s_row, code))
+            assert actual.shape == shape and np.array_equal(actual.view(np.uint32), expected.view(np.uint32))
 
-        plan = writer.Plan(adapter, codec.codebook)
-        journal = journaling.Journal(tmp_path / "journal", tmp_path / "out", dict(test=1),
-                                     [f"fitq/{name}" for name in plan.files])
-        try:
-            sink = writer.Writer(journal, plan, adapter, codec.codebook, directory="fitq", provenance={})
-            for unit in plan.units:
-                reads = adapter.read_plan(unit)
-                with source.open(reads, tmp_path / f"source-{unit}") as loader:
-                    for read in reads:
-                        with loader.take(read.id) as lease:
-                            sink.original(unit, lease)
-                if unit == "head":
-                    sink.core(unit, "lm_head", encoded.packed, encoded.metrics)
-                sink.seal(unit)
-                journal.seal(unit)
-            # A two-unit pilot may exercise verification, but cannot finalize a publishable package.
-            for filename, data in sink._metadata.items():
-                (sink.output / filename).write_bytes(data)
-        finally:
-            journal.close()
-
-        verify.package(adapter, plan, codec.codebook, sink.output, exhaustive=True)
-        module = plan.modules["lm_head"]
-        reference = verify.engine_reference(codec.codebook)
-        fitq = fork.fork_module("exllamav3.modules.quant.exl3_lib.fitq")
-        for bits, marker in zip(widths, (10345, 1035, 10355), strict=True):
-            assert reference.engine_decodes(bits)
-            verify.golden_decode(plan, codec.codebook, sink.output, module, bits, device="cpu", reference=reference)
-            path = sink.output / plan.weight_map(writer.VIEW_BITS[bits])["lm_head.trellis"]
-            tensors = {name.removeprefix("lm_head."): value for name, value in load_file(path).items()}
-            assert tensors["fitq"].item() == marker
-            assert tensors["fitq_srow"].dtype == torch.float32
-            assert all(torch.equal(value, tensors[key]) for key, value in encoded.packed[bits].items())
-            assert codec.reconstruct(tensors, head.head.shape, "cpu").shape == head.head.shape
-            # Decode every tile at the serialized FP32 scales, including output-channel ordering.
-            trellis, scales = tensors["trellis"], tensors["fitq_srow"]
-            name = codec.codebook.code(bits)
-            oracle = reference.oracle
-            codes = oracle.tile_matrix(oracle.decode_codes(trellis.numpy().tobytes(), name))
-            matrix = codes.reshape(tiny.WIDTH // 16, tiny.VOCAB // 16, 16, 16).transpose(1, 2)
-            expected = oracle.format_weight(matrix.reshape(tiny.WIDTH, tiny.VOCAB), scales, name)
-            actual = fitq.reconstruct_rotated(trellis, scales, fitq.code_for_width(bits))
-            assert torch.equal(expected.view(torch.int32), actual.view(torch.int32))
-
-        # An intact header and correct marker cannot certify a corrupted scale payload.
-        scale = plan.entries["k5-compact", "lm_head.fitq_srow"]
-        with (sink.output / scale.file).open("r+b") as file:
-            file.seek(scale.offset)
+        # Intact headers and records cannot certify a corrupted scale payload.
+        path, start, _ = fitq2_verify._part_extent(sink.output, shard, entry["parts"]["s_row"])
+        with path.open("r+b") as file:
+            file.seek(start)
             file.write(bytes(4))
-        with pytest.raises(ValueError, match="positive normal FP32"):
-            verify.package(adapter, plan, codec.codebook, sink.output)
+        with pytest.raises(fitq2_verify.Problems, match="positive normal FP32"):
+            fitq2_verify.verify(sink.output)
 
     def probes():
         return tiny.prompts(tiny.HELDOUT, seed=8)

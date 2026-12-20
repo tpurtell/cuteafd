@@ -1,7 +1,7 @@
 """FITQ 2.0 packages written by MCQ (#1030 C8): plan, writer, metadata, verify, naming and release checks.
 
-The encoder side (the fork's 2.0 writer, C2 #1035) does not exist yet: these tests hand the writer synthetic
-``LinearRecord``s in 2.0 layout (random streams, which every code decodes) and check what lands on disk.
+These tests hand the writer synthetic ``LinearRecord``s in 2.0 layout (random streams, which every code decodes) and
+check what lands on disk; the pinned fork's 2.0 decoder (C2 #1035) decodes them as MCQ's reference does.
 """
 import hashlib
 import re
@@ -176,7 +176,7 @@ def test_package_end_to_end(tmp_path):
     output, result, written = write(tmp_path, plan)
     report = fitq2_verify.verify(output)
     assert report["status"] == "passed" and report["codes"] == ["fq4", "fq6"]
-    assert report["decode"][-1]["note"].startswith("the pinned fork has no FITQ 2.0 decoder")
+    assert report["decode"][-1]["note"].startswith("the fork's 2.0 decoder was not run")
     assert all(row["comparison"] == "mcq-reference+engine-oracle-exact" for row in report["decode"] if "code" in row)
     manifest = json.loads((output / fitq2.MANIFEST).read_text())
     meta = manifest["meta"]
@@ -214,6 +214,32 @@ def test_package_end_to_end(tmp_path):
         length = struct.unpack("<Q", raw[:8])[0]
         assert (8 + length) % 256 == 0 and len(raw) % 16384 == 0
         assert len(raw[8:8 + length]) - len(raw[8:8 + length].rstrip(b" ")) < 256
+
+
+@pytest.mark.parametrize("code", sorted(fitq2.CODES))
+def test_verify_decodes_every_code_as_the_pinned_fork_does(tmp_path, code):
+    """Whole matrices of every FITQ 2.0 code through the pinned fork's 2.0 decoder, bit for bit as MCQ's reference and
+    the engine oracle decode their sampled tiles."""
+    plan = fitq2.Plan(items(layers=1, experts=2, expert_code=code), names=NAMES, model_type="qwen4_moe", min_bytes=1,
+                      max_bytes=200_000)
+    output, _, _ = write(tmp_path, plan)
+    report = fitq2_verify.verify(output, fork_decode=fitq2_verify.fork_decoder())
+    rows = [row for row in report["decode"] if row.get("code") == code]
+    assert rows and all(row["comparison"] == "mcq-reference+engine-oracle-exact+fork-v2-decoder-exact" for row in rows)
+    assert not any("note" in row for row in report["decode"])
+
+
+def test_verify_refuses_row_scales_that_are_not_positive_normal(tmp_path):
+    output, _, _ = write(tmp_path, small_plan())
+    manifest = json.loads((output / fitq2.MANIFEST).read_text())
+    record = manifest["tensors"]["model.layers.0.mlp.experts.1.up_proj.weight"]
+    path, start, _ = fitq2_verify._part_extent(output, manifest["meta"]["shards"][record["shard"]],
+                                               record["parts"]["s_row"])
+    with path.open("r+b") as file:
+        file.seek(start + 4)
+        file.write(bytes(4))
+    with pytest.raises(fitq2_verify.Problems, match=r"experts.1.up_proj.weight: s_row must hold positive normal FP32"):
+        fitq2_verify.verify(output)
 
 
 def test_resharding_keeps_the_weights_digest(tmp_path):

@@ -81,7 +81,10 @@ storage entry (`"rotation": {"input": R, "output": R}`) and in the shape of its 
 does not read FITQ 1.0 packages. Every FITQp width is the FITQ 2.0 code of that width (its marker fixes 2.0's unit and
 centre): `fitq_fq2` (2020) at 2 bits, `fitq_q3k2p5` = fq2p5 at 2.5, `fitq_fq3` (2030) at 3, `fitq_q2k3p5` = fq3p5 at 3.5,
 `fitq_t4` = fq4 at 4, `fitq_q3k4p5`, `fitq_q3k5`, `fitq_q3k5p5` = fq4p5, fq5, fq5p5, `fitq_q4k6` = fq6 at 6 and
-`fitq_plain8` at 8.
+`fitq_plain8` at 8. The pinned fork (#1035) writes every code in FITQ 2.0 order (input-major tiles, value `p` at output
+`p >> 4` and input `p & 15`, planar words) and `fitq_plain8` as raw row-major uint8 `[N, K]`, which no MC view holds.
+The golden decode holds the fork's decode to `fitq_reference` (the 2.0 format text) and to the engine oracle's code
+values, bit for bit; `verify-fitq2` also decodes whole matrices through the fork's 2.0 decoder.
 
 `expert_widths = [3, 4]` (optional; one codebook, no `refit_scales`) writes one package whose routed experts take two
 widths of the codebook. In every decoder layer, the matrices with the larger predicted error take the upper one; gate

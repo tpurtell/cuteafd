@@ -13,6 +13,7 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from safetensors import safe_open
@@ -401,67 +402,74 @@ class Decode(tiny.Codebook):
         return torch.from_numpy(tiles.transpose(1, 0, 2).reshape(16, 128).astype(np.float16))
 
 
-@pytest.mark.parametrize("bits,code", [(4, "fitq_t4"), (8, "fitq_plain8")])
-def test_fitq_golden_decode_compares_the_fork_decode_with_the_engine_fitq_oracle(bits, code):
-    """FITQ has its own engine oracle (``fitq_trellis``): the quantizer's golden tile and random
-    tiles decode to the same FP32 format values through it and through the pinned fork."""
+def planar(words, code):
+    """MC-interleaved fq4 / fq6 tile words (SparkInfer's golden fixtures) -> the planar FITQ 2.0 tile: the inverse of
+    ``fitq2_verify.mc_words``. Words only move."""
+    groups = words.reshape(len(words), 16, {"fq4": 2, "fq6": 3}[code])
+    return np.concatenate([groups[:, :, 0], groups[:, :, 1:].reshape(len(words), -1)], axis=1)
+
+
+@pytest.mark.parametrize("bits,code", [(4, "fq4"), (6, "fq6")])
+def test_fitq_golden_tiles_decode_alike_in_the_fork_the_tool_and_the_engine_oracle(bits, code):
+    """The quantizer's golden fq4 and fq6 tiles (SparkInfer's fixtures, stored in MC word order) moved to the planar 2.0
+    tile: the pinned fork's decode, the tool's 2.0 reference and the engine oracle's code values agree bit for bit, each
+    value at input ``p & 15`` and output ``p >> 4`` of its tile."""
     import base64
-    import numpy as np
+    from mcq import fitq_reference
     codebook = encode.fork.codebook("fitq")
     reference = verify.engine_reference(codebook)
     assert type(reference).__name__ == "FitqReference" and reference.dtype == "float32"
-    path = verify.REPOSITORY / "third_party/sparkinfer/tests/_reference/data/mc_fitq_golden_decode.json"
-    golden = json.loads(path.read_text())["decode"][code]
-    tile = base64.b64decode(golden["tile_int16_b64"])
-    raw = tile + np.random.default_rng(bits).integers(0, 256, 7 * 32 * bits, dtype=np.uint8).tobytes()
-    expected = reference.decode_tiles(raw, bits)
-    if bits == 8:
-        codes = np.frombuffer(base64.b64decode(golden["q_i16_b64"]), dtype="<i2").astype(np.float32)
-        values = codes
+    count, _, centre, unit, _ = fitq_reference.V2_CODES[code]
+    data = verify.REPOSITORY / "third_party/sparkinfer/tests/_reference/data"
+    if bits == 4:
+        golden = json.loads((data / "mc_fitq_golden_decode.json").read_text())["decode"]["fitq_t4"]
+        mc = np.frombuffer(base64.b64decode(golden["tile_int16_b64"]), "<u4").reshape(1, count)
+        first = golden["fitq_words_hex"]
     else:
-        codes = np.frombuffer(base64.b64decode(golden["q_u8_b64"]), dtype=np.uint8).astype(np.float32)
-        values = (codes - np.float32(28.5)) * np.array([0x3DF62ACF], dtype="<u4").view("<f4")[0]
-    placed = reference.oracle.tile_matrix(torch.from_numpy(values.copy()).reshape(1, 256))[0].numpy()
-    assert expected.dtype == np.float32 and expected.shape == (8, 16, 16)
-    assert np.array_equal(expected[0].view(np.uint32), placed.view(np.uint32))
-    actual = verify.plugin_tiles(codebook, raw, bits, "cpu")
-    assert actual.dtype == np.float32 and np.array_equal(actual.view(np.uint32), expected.view(np.uint32))
-    # One flipped stored bit is a different tile.
-    flipped = bytearray(raw)
-    flipped[5] ^= 1
-    assert not np.array_equal(verify.plugin_tiles(codebook, bytes(flipped), bits, "cpu")[0], expected[0])
-
-
-def test_fitq_golden_decode_of_the_six_bit_code():
-    """``fitq_q4k6``: the quantizer's golden tiles and random ones decode to the same FP32 values through SparkInfer's
-    reference decoder and the pinned fork."""
-    import numpy as np
-    codebook = encode.fork.codebook("fitq")
-    reference = verify.engine_reference(codebook)
-    assert codebook.code(6) == reference.code(6) == "fitq_q4k6"
-    golden = reference.oracle.q4k6_golden()
-    assert (golden["code"], golden["marker"]) == ("fitq_q4k6", codebook.marker(6)[1])
-    raw = golden["trellis_i16"] + np.random.default_rng(6).integers(0, 256, 8 * 32 * 6, dtype=np.uint8).tobytes()
-    for start in range(0, len(raw), 8 * 32 * 6):
-        group = raw[start:start + 8 * 32 * 6]
-        expected = reference.decode_tiles(group, 6)
+        golden = json.loads((data / "mc_fitq_q4k6_golden_decode.json").read_text())["decode"]
+        mc = np.frombuffer(base64.b64decode(golden["trellis_i16_b64"]), "<u4").reshape(-1, count)
+        first = golden["fitq_words_tile0_hex"]
+    tiles = planar(mc, code)
+    assert tiles[0].tolist() == [int(word, 16) for word in first]       # the fixture's own FITQ stream words
+    codes = reference.oracle.decode_codes(mc.tobytes(), codebook.code(bits)).numpy()   # stream order
+    if bits == 4:
+        assert np.array_equal(codes[0], np.frombuffer(base64.b64decode(golden["q_u8_b64"]), np.uint8))
+    placed = ((codes.astype(np.float32) - np.float32(centre)) * fitq_reference.f32(unit)).reshape(-1, 16, 16)
+    placed = placed.transpose(0, 2, 1)                                   # [tile, input, output]
+    padded = -len(tiles) % 8
+    raw = tiles.tobytes() + np.random.default_rng(bits).integers(0, 256, 4 * count * padded, dtype=np.uint8).tobytes()
+    size = 8 * 4 * count
+    for start in range(0, len(raw), size):
+        group = raw[start:start + size]
+        expected = reference.decode_tiles(group, bits)
         assert expected.dtype == np.float32 and expected.shape == (8, 16, 16)
-        assert np.array_equal(verify.plugin_tiles(codebook, group, 6, "cpu").view(np.uint32), expected.view(np.uint32))
+        golden_tiles = placed[start // (4 * count):start // (4 * count) + 8]
+        assert np.array_equal(expected[:len(golden_tiles)].view(np.uint32), golden_tiles.view(np.uint32))
+        actual = verify.plugin_tiles(codebook, group, bits, "cpu")
+        assert actual.dtype == np.float32 and np.array_equal(actual.view(np.uint32), expected.view(np.uint32))
+    # One flipped stored bit is a different tile.
+    flipped = bytearray(raw[:size])
+    flipped[5] ^= 1
+    assert not np.array_equal(verify.plugin_tiles(codebook, bytes(flipped), bits, "cpu")[0],
+                              reference.decode_tiles(raw[:size], bits)[0])
+    with pytest.raises(ValueError, match="no tiles"):
+        reference.decode_tiles(bytes(256 * 8), 8)
 
 
-@pytest.mark.parametrize("bits,code", [(2, "fitq_fq2"), (2.5, "fitq_q3k2p5"), (3, "fitq_fq3"), (3.5, "fitq_q2k3p5"),
-                                       (4.5, "fitq_q3k4p5"), (5, "fitq_q3k5"), (5.5, "fitq_q3k5p5")])
-def test_the_tool_reference_decodes_every_stream_code_as_the_pinned_fork_does(bits, code):
-    """The stream codes of the pinned fork's ``fitq`` codebook, decoded from the format document (``fitq_reference``) and
-    by the fork, bit for bit: random tiles with an all-zero and an all-ones tile among them."""
-    import numpy as np
-    from mcq import fitq_reference
+@pytest.mark.parametrize("bits,code", [(2, "fq2"), (2.5, "fq2p5"), (3, "fq3"), (3.5, "fq3p5"), (4, "fq4"),
+                                       (4.5, "fq4p5"), (5, "fq5"), (5.5, "fq5p5"), (6, "fq6")])
+def test_the_tool_reference_decodes_every_code_as_the_pinned_fork_does(bits, code):
+    """Every FITQ 2.0 trellis code of the pinned fork's ``fitq`` codebook, decoded from the format text
+    (``fitq_reference``), by the fork and through the engine oracle's code values, bit for bit: random tiles with an
+    all-zero and an all-ones tile among them."""
+    from mcq import fitq2, fitq2_verify, fitq_reference
     codebook = encode.fork.codebook("fitq")
-    assert codebook.code(bits) == code and code in fitq_reference.CODES
-    size = int(32 * bits)
+    assert codebook.code(bits) == fitq2_verify.ORACLE_CODES[code] and fitq2.code_for_width(bits) == code
+    count = fitq_reference.V2_CODES[code][0]
+    size = 4 * count
     raw = bytearray(np.random.default_rng(int(10 * bits)).integers(0, 256, 8 * size, dtype=np.uint8).tobytes())
     raw[:size], raw[size:2 * size] = bytes(size), b"\xff" * size
-    expected = fitq_reference.decode_tiles(bytes(raw), code)
+    expected = fitq_reference.v2_tile_values(np.frombuffer(bytes(raw), "<u4").reshape(8, count), code)
     assert expected.dtype == np.float32 and expected.shape == (8, 16, 16)
     assert np.array_equal(verify.plugin_tiles(codebook, bytes(raw), bits, "cpu").view(np.uint32), expected.view(np.uint32))
     assert np.array_equal(verify.engine_reference(codebook).decode_tiles(bytes(raw), bits).view(np.uint32),
@@ -922,21 +930,17 @@ def test_whole_documents_need_an_adapter_that_declares_them(tmp_path):
 
 @pytest.mark.parametrize("widths,names", [((3, 3.5), ["fitq_fq3", "fitq_q2k3p5", "fitq_t4"]), ((3, 4), ["fitq_fq3", "fitq_t4"])])
 def test_a_mix_records_both_codes_and_checks_each_width(widths, names):
-    """Both the engine's oracle and the pinned fork's decoder decode fq3 and the 3.5-bit code bit for bit, leaving no
-    engine decode gap."""
-    import numpy as np
+    """The record names each stored width's code, and the pinned fork's decoder decodes each width bit for bit as the
+    tool's 2.0 reference and the engine oracle's code values do."""
     codec = encode.ForkCodec("fitq")
     reference = verify.engine_reference(codec.codebook)
-    recipe = SimpleNamespace(core_widths=(6, 8), expert_bits=4)
     stored = lambda *bits: SimpleNamespace(modules={str(i): SimpleNamespace(expert=True, bits=(b,)) for i, b in enumerate(bits)})
-    record = cli._code_record(recipe, codec, stored(*widths, 4))      # the drafter's experts at expert_bits
-    assert record["expert_code"] == [dict(name=name, beam=1024) for name in names]
-    assert all(reference.engine_decodes(bits) for bits in (*widths, 4))
-    assert "engine_decode_check" not in record
+    record = cli._code_record(codec, stored(*widths, 4))      # the drafter's experts at expert_bits
+    assert record == {"expert_code": [dict(name=name, beam=1024) for name in names]}
     # Without experts at expert_bits (no drafter, or a pilot before it) the record names only the mix's widths.
-    alone = cli._code_record(recipe, codec, stored(*widths))
+    alone = cli._code_record(codec, stored(*widths))
     assert alone["expert_code"] == [dict(name=codec.codebook.code(bits), beam=1024) for bits in widths]
-    assert "expert_code" not in cli._code_record(recipe, codec, SimpleNamespace(modules={}))
+    assert "expert_code" not in cli._code_record(codec, SimpleNamespace(modules={}))
     for bits in widths:
         raw = np.random.default_rng(35).integers(0, 256, 8 * int(32 * bits), dtype=np.uint8).tobytes()
         expected = reference.decode_tiles(raw, bits)

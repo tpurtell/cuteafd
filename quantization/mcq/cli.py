@@ -641,17 +641,14 @@ def _stored_widths(plan):
     return tuple(sorted({bits for module in plan.modules.values() if module.expert for bits in module.bits}))
 
 
-def _code_record(recipe, codec, plan):
-    """What a FITQ package says about its routed experts' codes: name and encoder beam of each stored width, and the
-    engine check where it is missing."""
-    from . import verify as verifying
+def _code_record(codec, plan):
+    """What a FITQ package says about its routed experts' codes: name and encoder beam of each stored width."""
     from .fork import fork_module
     codebook, widths = codec.codebook, _stored_widths(plan)
     if not isinstance(codebook, fork_module("exllamav3.modules.quant.exl3_lib.codebooks.fitq").FitqCodebook):
         return {}                                                   # not FITQ, or a test's stand-in without an encoder
     codes = [dict(name=codebook.code(bits), beam=codec.options["fitq_keep"]) for bits in widths]
-    return dict(**({"expert_code": codes[0] if len(codes) == 1 else codes} if codes else {}),
-                **verifying.engine_gaps(codebook, (*recipe.core_widths, *widths)))
+    return {"expert_code": codes[0] if len(codes) == 1 else codes} if codes else {}
 
 
 def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_memory, acquire):
@@ -683,7 +680,7 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
     sinks = {row.name: writer.Writer(journal, plans[row.name], adapter,
                                      codecs[row.codebook].codebook, directory=row.name,
                                      provenance=dict(provenance, codebook=row.codebook, expert_bits=row.expert_bits,
-                                                     **_code_record(recipe, codecs[row.codebook], plans[row.name]),
+                                                     **_code_record(codecs[row.codebook], plans[row.name]),
                                                      **({} if row.refit is None else {"scale_refit": row.refit}),
                                                      **({k: v for k, v in codecs[row.codebook].options.items()
                                                          if k == "fitq_keep"})))
@@ -776,7 +773,6 @@ def _verify(recipe, root, device, layers, codebook, planner, plan_arguments, exh
     report = dict(status="pilot-passed", output=str(output), codebook=package.codebook,
                   expert_bits=package.expert_bits, repo=package.repo,
                   source=source.identity(), loader="not run",
-                  **verifying.engine_gaps(codec.codebook, (*recipe.core_widths, *_stored_widths(plan))),
                   heldout=verifying.heldout(subject, plan, codec, output, root / "heldout", device=device))
     if subject.complete:
         report["package"] = (verifying.plain_package(subject, plan, codec.codebook, output) if plan.plain
@@ -842,7 +838,8 @@ def main(argv=None):
         if args.plan_args:
             parser.error("--plan-args applies to verify only; verify-fitq2 checks the local inventory")
         from . import fitq2_verify
-        report = fitq2_verify.verify(args.output, sample=args.sample, name=args.name, planner=args.planner)
+        report = fitq2_verify.verify(args.output, sample=args.sample, name=args.name, planner=args.planner,
+                                     fork_decode=fitq2_verify.fork_decoder())
         print(json.dumps(report, sort_keys=True), flush=True)
         return
     if args.root is None:

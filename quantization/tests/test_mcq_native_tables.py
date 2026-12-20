@@ -326,7 +326,7 @@ def test_the_probe_and_the_cli_run_and_verify_through_native_units(snapshot, tmp
     assert len(checks[0]) == 5 and checks[0] == checks[1]
     root = tmp_path / "root"
     recipe = cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output",
-                                               codebooks=["mul1", "fitq"]))
+                                               codebooks=["mcg", "mul1"]))
     result = cli.run(recipe, root, device="cpu", workers=2, budgets=tiny.BUDGETS)
     assert result["status"] == "complete" and len(result["packages"]) == 2
     adapter = NativeTable(source, [])

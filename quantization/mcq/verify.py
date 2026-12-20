@@ -394,39 +394,28 @@ def _reference_module(name):
 
 
 class FitqReference:
-    """MC-FITQ tiles through the engine's bit-serial oracle: FP32 format values at unit row scale. A code that the pinned
-    engine's oracle does not know goes through ``fitq_reference`` and its check says so."""
-    dtype, comparison = "float32", "plugin-FP32-unit-scale-vs-engine-reference-exact"
+    """FITQ 2.0 tiles of the pinned fork's ``fitq`` codebook: FP32 format values at unit row scale, ``[tiles, 16 inputs,
+    16 outputs]``. Every tile's code values come from the tool's own 2.0 decoder (``fitq_reference``) and must equal the
+    engine oracle's (SparkInfer ``fitq_trellis``: a tile's values in stream order, which the 2.0 placement does not
+    change) before they are placed in 2.0 order. ``plain8`` is stored as raw ``[N, K]`` bytes, not tiles."""
+    dtype, comparison = "float32", "plugin-FP32-unit-scale-vs-tool-reference-and-engine-oracle-exact"
 
     def __init__(self, codebook):
         self.oracle, self.code = _reference_module("fitq_trellis.py"), codebook.code
 
     def decode_tiles(self, data, bits):
-        # The codebook's code at this width, by name: 32- and 48-int16 tiles are shared by several codes.
-        code = self.code(bits)
-        if not self.engine_decodes(bits):
-            return fitq_reference.decode_tiles(data, code)
-        codes = self.oracle.tile_matrix(self.oracle.decode_codes(data, code))
-        return self.oracle.format_weight(codes, torch.ones((), dtype=torch.float32), code).numpy()
-
-
-    def engine_decodes(self, bits):
-        return self.code(bits) in self.oracle.BITS
-
-    def comparison_for(self, bits):
-        return self.comparison if self.engine_decodes(bits) else \
-            "plugin-FP32-unit-scale-vs-tool-reference-exact; no engine reference decodes this code yet"
-
-
-def engine_gaps(codebook, widths):
-    """The codes at ``widths`` that the pinned engine's reference decoder does not know: ``{"engine_decode_check":
-    "missing: ..."}`` for the package's provenance and report, else ``{}``."""
-    if codebook.marker_suffix != "fitq":
-        return {}
-    reference = FitqReference(codebook)
-    missing = sorted(codebook.code(bits) for bits in widths if not reference.engine_decodes(bits))
-    return {"engine_decode_check": f"missing: {', '.join(missing)} checked only against the encoder tool's own reference "
-                                   "decoder"} if missing else {}
+        import numpy as np
+        from . import fitq2, fitq2_verify
+        if bits == 8:
+            raise ValueError("FITQ 2.0 plain8 is raw row-major uint8 [N, K]: it has no tiles to decode")
+        code = fitq2.code_for_width(bits)
+        if self.code(bits) != fitq2_verify.ORACLE_CODES[code]:
+            raise ValueError(f"the codebook's {bits}-bit code {self.code(bits)} is not FITQ 2.0's {code}")
+        words = np.frombuffer(data, "<u4").reshape(-1, fitq2.CODES[code]["words"])
+        ours = fitq_reference.v2_values(words, code)
+        if not np.array_equal(ours, fitq2_verify._oracle_values(self.oracle, words, code)):
+            raise ValueError(f"{code}: the tool's reference decode and the engine oracle's code values differ")
+        return fitq_reference.v2_tile_values(words, code)
 
 
 def engine_reference(codebook):
@@ -476,8 +465,7 @@ def golden_decode(plan, codebook, output, module, bits, *, device, reference=Non
                                                    expected.view(f"u{dtype.itemsize}")):
         raise ValueError(f"golden decode differs: {module.name} K{bits}")
     return dict(module=module.name, bits=bits, tiles=chosen,
-                comparison=(reference.comparison_for(bits) if hasattr(reference, "comparison_for")
-                            else getattr(reference, "comparison", "plugin-F16-vs-engine-reference-exact")))
+                comparison=getattr(reference, "comparison", "plugin-F16-vs-engine-reference-exact"))
 
 
 def golden_modules(plan):

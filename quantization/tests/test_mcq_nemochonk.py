@@ -435,10 +435,10 @@ def test_the_raw_text_rows_are_the_panel_packer_s_over_tekken(tmp_path):
 
 def test_a_mixed_package_gives_the_mtp_experts_the_layers_share_from_their_own_hessians(adapter, snapshot, tmp_path,
                                                                                          monkeypatch):
-    """Contract test for FITQp at 2.5 and 3.5 bits, mean 2.75: every routed layer and the MTP block raise a quarter of
+    """Contract test for FITQ at 2.5 and 3.5 bits, mean 2.75: every routed layer and the MTP block raise a quarter of
     their matrices, each chosen from its own predicted errors (real Cholesky predictor + stubbed codec so CPU gate stays
     fast; full real-FITQ CPU quantization lives in ``test_mcq_nemochonk_dev.py``); ``original`` keeps the MTP experts'
-    MXFP4 source."""
+    MXFP4 source. The core is K6 only: FITQ 2.0 stores plain8 as raw ``[N, K]`` bytes, which no MC view holds."""
     import numpy as np
     from mcq import reply_ref
 
@@ -518,7 +518,7 @@ def test_a_mixed_package_gives_the_mtp_experts_the_layers_share_from_their_own_h
 
     # Lock the stub's tensor keys, dtypes, shapes, marker, code id, and metadata contract directly to the
     # REAL FITQ encoder on one 128x128 tile per recipe width so any FITQ format/codebook drift fails immediately.
-    contract_widths = (2.5, 3.5, 6, 8)
+    contract_widths = (2.5, 3.5, 6)
     expected_keys = {"trellis", "suh", "svh", real_fitq.marker_suffix, *real_fitq.extra_suffixes}
     probe_weight = torch.randn((128, 128), generator=torch.Generator().manual_seed(7), dtype=torch.bfloat16) * 0.1
     probe_hessian = {"H": torch.eye(128, dtype=torch.float32) * 16.0, "count": 16, "finalized": False}
@@ -568,12 +568,13 @@ def test_a_mixed_package_gives_the_mtp_experts_the_layers_share_from_their_own_h
     (root / "corpus").mkdir(parents=True)
     (root / "corpus/manifest.json").write_text(json.dumps(tiny.MANIFEST, sort_keys=True))
     path = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, output, codebook="fitq", rotation="wide")
-    path.write_text('expert_widths = [2.5, 3.5]\nexpert_target = 2.75\n' + path.read_text())
+    path.write_text('expert_widths = [2.5, 3.5]\nexpert_target = 2.75\n'
+                    + path.read_text().replace("core_widths = [8, 6]", "core_widths = [6]"))
     recipe = cli.Recipe.load(path)
     result = cli.run(recipe, root, device="cpu", workers=2, budgets=tiny.BUDGETS)
     assert seen_bits <= set(contract_widths), f"stub encoded unchecked width(s): {seen_bits - set(contract_widths)}"
     (package,) = [Path(package["output"]) for package in result["packages"].values()]
-    storage = json.loads((package / "quantize_config.k8.json").read_text())["tensor_storage"]
+    storage = json.loads((package / "quantize_config.k6.json").read_text())["tensor_storage"]
     evidence = {row["unit"]: row["evidence"] for row in
                 (json.loads(path.read_text()) for path in (root / "journal/layers").iterdir())}
     for unit in ("layer-02", "layer-03", "layer-05"):

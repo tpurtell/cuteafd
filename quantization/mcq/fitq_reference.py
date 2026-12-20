@@ -1,9 +1,7 @@
-"""Reference decoders for FITQ codes that the engine's oracle does not know yet.
-
-Written from the format document of the pinned fork (``docs/exl3-fitq-layout.md``), on NumPy alone: no code of the
-quantizer, its kernels or its torch decoder is used, so a mistake they share cannot hide here. A code leaves this file once
-the pinned SparkInfer's reference (``tests/_reference/fitq_trellis.py``) decodes it. A package checked only here says so in
-its provenance and its verification report (``verify.engine_gaps``)."""
+"""The tool's own FITQ 2.0 decoder, written from the format text alone (``FORMAT_2_DEV.md`` of the format project and
+the pinned fork's ``docs/exl3-fitq-layout.md``), on NumPy alone: no code of the quantizer, its kernels or its torch
+decoder is used, so a mistake they share cannot hide here. ``verify`` and ``fitq2_verify`` hold the pinned fork's decode
+to it bit for bit, beside the engine oracle's code values."""
 from __future__ import annotations
 
 import math
@@ -11,27 +9,6 @@ import math
 import numpy as np
 
 MULTIPLIERS = np.array([0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423], np.uint32)
-
-
-def _matrix_positions():
-    """(row, column) in the 16 x 16 tile of stream value ``p`` (section 3.1)."""
-    p = np.arange(256)
-    return 8 * ((p >> 1) & 1) + 2 * ((p >> 3) & 3) + (p & 1), 8 * ((p >> 2) & 1) + (p >> 5)
-
-
-def _q2k3p5(words):
-    """Section 3.6: ``words`` uint32 [tiles, 28] -> integer codes [tiles, 256] in stream order."""
-    ring = np.unpackbits(words[:, :12].astype(">u4").view(np.uint8), axis=1)          # 384 bits, the most significant first
-    steps = np.arange(64)
-    window = ring[:, (6 * steps[:, None] - 18 + np.arange(24)) % 384].astype(np.uint32)
-    state = (window << np.arange(23, -1, -1, dtype=np.uint32)).sum(-1, dtype=np.uint32)
-    product = state * MULTIPLIERS[steps & 3]
-    coarse = [((product >> np.uint32(8 * v)) & 15) + ((product >> np.uint32(8 * v + 4)) & 15) for v in range(4)]
-    packed = words[:, 12 + (steps >> 2)]
-    fine = [(packed >> (8 * v + 2 * (steps & 3)).astype(np.uint32)) & 3 for v in range(4)]
-    return (np.stack(coarse, -1) + 4 * np.stack(fine, -1)).reshape(len(words), 256)
-
-
 SECOND_MULTIPLIERS = np.array([0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37], np.uint32)
 
 
@@ -76,31 +53,7 @@ def _stream(value, window, ks, fine_bits, sc, delta):
     return decode
 
 
-# name -> (u32 words per tile, decoder, centre, unit as FP32 bits)
-CODES = {
-    "fitq_fq2": (16, _stream("q3", 32, 8, 0, 1, 0), 22.5, 0x3E004030),
-    "fitq_q3k2p5": (20, _stream("q3", 32, 10, 0, 1, 0), 22.5, 0x3E05617A),
-    "fitq_fq3": (24, _stream("q2", 32, 8, 1, 1, 8), 19.0, 0x3E18A01C),
-    "fitq_q2k3p5": (28, _q2k3p5, 21.0, 0x3E14F4B8),
-    "fitq_q3k4p5": (36, _stream("q3", 32, 10, 2, 1, 4), 28.5, 0x3DFCE181),
-    "fitq_q3k5": (40, _stream("q3", 32, 8, 3, 4, 7), 114.5, 0x3D073D59),
-    "fitq_q3k5p5": (44, _stream("q3", 24, 6, 4, 3, 4), 97.5, 0x3D1DDC2B),
-}
-
-
-def decode_tiles(data, name):
-    """FP32 values at unit row scale (section 4) of packed tiles: ``[tiles, 16, 16]`` in matrix order."""
-    count, decode, centre, unit = CODES[name]
-    codes = decode(np.frombuffer(data, "<u4").reshape(-1, count).astype(np.uint32)).astype(np.float32)
-    values = (codes - np.float32(centre)) * np.array([unit], np.uint32).view(np.float32)[0]
-    rows, columns = _matrix_positions()
-    tiles = np.empty((len(values), 16, 16), np.float32)
-    tiles[:, rows, columns] = values
-    return tiles
-
-
-# FITQ 2.0 (``docs/FORMAT_2_DEV.md`` of the format project, written from the spec text alone). Every code stores its
-# coarse ring words, then its fine words planar (fq4 and fq6 too: the MC interleave is gone). Value ``p`` of a tile is
+# Every code stores its coarse ring words, then its fine words planar (fq4 and fq6 too). Value ``p`` of a tile is
 # output ``p >> 4``, input ``p & 15``, and tiles lie input-major: ``streams[K / 16, N / 16, W]``.
 # name -> (u32 words per tile, decoder, centre, unit as FP32 bits, the code's width in bits)
 V2_CODES = {
@@ -125,6 +78,14 @@ def v2_values(words, code):
     count, decode = V2_CODES[code][:2]
     words = np.ascontiguousarray(words, dtype=np.uint32).reshape(-1, count)
     return decode(words).astype(np.uint8)
+
+
+def v2_tile_values(words, code):
+    """uint32 ``[tiles, W]`` -> FP32 format values at unit row scale, ``[tiles, 16 inputs, 16 outputs]``: value ``p`` of
+    a tile at input ``p & 15`` and output ``p >> 4``, ``(fp32(q) - centre) * unit``."""
+    q = v2_values(words, code).reshape(-1, 16)                           # [tile * 16 outputs, 16 inputs]
+    values = v2_rotated(q, code, np.ones(len(q), np.float32)).reshape(-1, 16, 16)
+    return np.ascontiguousarray(values.transpose(0, 2, 1))
 
 
 def v2_codes(streams, code, outputs, inputs):

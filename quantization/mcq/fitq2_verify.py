@@ -9,10 +9,11 @@
 - ``cuteafd.json``: schema, source, ``base.weights_sha256`` equal to the manifest's stored field (never
   recomputed); the reply-reference entry against that source and the sidecar's header (schema metadata, tensor
   geometry, extents), outside every index.
+- Every row scale (``s_row``) a positive normal FP32 value (FITQ 2.0 rule 9).
 - A decode sample: tiles of the first records of every code decoded by MCQ's reference (``fitq_reference``, written
   from the 2.0 spec) and by the engine's independent oracle (SparkInfer ``tests/_reference/fitq_trellis.py``, the
-  code values of each tile, placed in 2.0 order), bit for bit, codes and rotated FP32 values; and by the fork's 2.0
-  decoder too when it has one (``fitq2.reconstruct_rotated``, C2 #1035).
+  code values of each tile, placed in 2.0 order), bit for bit, codes and rotated FP32 values; and whole matrices by the
+  pinned fork's 2.0 decoder (``fork_decoder``: ``fitq2.reconstruct_rotated``, C2 #1035), which ``verify-fitq2`` runs.
 
 No hash and no exact-byte form is checked (TJ): not the manifest's canonical bytes or ``signature``, not
 ``weights_sha256`` recomputed, not ``tensor_sha256`` against bytes, not the shard ``sha256``, not the sidecar's. The
@@ -354,6 +355,12 @@ def verify(output, *, sample=2, fork_decode=None, oracle=True, name=None, planne
     for (group, key), files in sorted(spans.items(), key=str):
         check(len(files) == 1, f"{group} {key} spans {len(files)} shards")
     check.done("file layout")
+    for rname, r in sorted(tensors.items()):
+        if r["kind"] in ("packed", "plain8"):
+            s_row = np.frombuffer(_read_part(output, shards[r["shard"]], r["parts"]["s_row"]), "<f4")
+            check(bool(np.all(np.isfinite(s_row) & (s_row >= np.finfo(np.float32).tiny))),
+                  f"{rname}: s_row must hold positive normal FP32 scales")
+    check.done("row scales")
     report = dict(status="passed", output=str(output), weights_sha256=weights, records=len(tensors), shards=count,
                   bytes=sum(row["bytes"] for row in shards), groups=sorted({row["group"] for row in shards}),
                   codes=sorted({r.get("code", "plain8") for r in tensors.values()
@@ -492,8 +499,14 @@ def _decode_sample(output, tensors, shards, *, sample, fork_decode, oracle):
             row["comparison"] = "+".join(comparisons)
             rows.append(row)
     if fork_decode is None:
-        rows.append(dict(note="the pinned fork has no FITQ 2.0 decoder yet (C2 #1035): reference vs engine oracle"))
+        rows.append(dict(note="the fork's 2.0 decoder was not run: reference vs engine oracle on sampled tiles"))
     return rows
+
+
+def fork_decoder():
+    """The pinned fork's FITQ 2.0 decoder (C2 #1035): ``(streams, s_row, code)`` -> the rotated FP32 ``[N, K]``."""
+    from .fork import fork_module
+    return fork_module("exllamav3.modules.quant.exl3_lib.fitq2").reconstruct_rotated
 
 
 def _part_extent(output, shard, name):

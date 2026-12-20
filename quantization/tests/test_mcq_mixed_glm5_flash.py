@@ -134,7 +134,7 @@ def test_one_run_writes_two_mixes_and_encodes_each_matrix_once_per_width(snapsho
     bits = [expert_bits(package) for package in packages]
     for package in packages:
         report = cli.verify(recipe, root, device="cpu", codebook=package.name)
-        assert report["status"] == "loader-pending" and "engine_decode_check" not in report
+        assert report["status"] == "loader-pending"
         assert {row["bits"] for row in report["golden_decode"]} == {*PAIR[packages.index(package)], 6, 8}
     with pytest.raises(RuntimeError, match="stopped here"):
         start(tmp_path, "parts", snapshot, PAIR, hooks=dict(group=kill))
@@ -179,7 +179,7 @@ def test_a_mixed_glm_flash_package(snapshot, tmp_path, monkeypatch, widths, name
         assert list(rows.values()).count(widths[1]) == higher and set(rows.values()) == set(widths)
         assert all(rows[name] == rows[name.replace("gate_proj", "up_proj")] for name in rows)
     report = cli.verify(recipe, root, device="cpu")
-    assert report["status"] == "loader-pending" and "engine_decode_check" not in report
+    assert report["status"] == "loader-pending"
     assert {row["bits"] for row in report["golden_decode"]} == {*widths, 6, 8}
 
     with pytest.raises(RuntimeError, match="stopped here"):
