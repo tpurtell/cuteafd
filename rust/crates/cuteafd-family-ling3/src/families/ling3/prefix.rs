@@ -256,23 +256,12 @@ impl PrefixFamily for LingPrefix<'_> {
     }
     fn commit_point(&self, placement: &Placement) -> usize { placement.len }
     fn placement_slot(&self, placement: &Placement) -> Option<usize> { Some(placement.slot) }
-    /// A fresh placement's KDA slot starts from zero state on every rank, and its NextN slot
-    /// from an empty cache, whose growth the cache then reserves.
+    /// NextN must be empty before admission reserves growth. KDA is initialized later:
+    /// restore overwrites the entire slot, or the first upload at frontier zero clears
+    /// it on each rank's lane stream before any layer reads it. Empty slots cannot be captured.
     fn bind(&self, placement: &mut Placement) -> Result<(), BoxError> {
         self.validate(placement, 0)?;
         if let Some(mtp) = &self.mtp { mtp.reset(placement.slot)?; }
-        for rank in 0..self.kda.len() {
-            let regions = self.state_buffers(rank, placement.slot)?;
-            let library = self.kda[rank].stream.device.library;
-            self.copies.ordered(rank, |stream| {
-                for region in regions {
-                    // SAFETY: the slot is private to this placement; every reader of the
-                    // rank joins the copy stream before its next forward pass.
-                    unsafe { library.cuda_zero_bytes_async(region, region.bytes, stream)?; }
-                }
-                Ok(())
-            })?;
-        }
         placement.len = 0;
         Ok(())
     }

@@ -1387,6 +1387,19 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn kda_reset_follows_the_frontier_even_when_a_slot_is_reused() -> Result<()> {
+        // Slot 5 has a restored prefix. Slot 2 starts cold and spans two units.
+        let pages = [7, 9];
+        let first = [(5, 4, &[3u32][..], 1), (2, 0, &pages[..], 64)];
+        assert_eq!(Tables::build(&first)?.fresh, [2]);
+        assert!(Tables::build(&[(2, 64, &pages, 1)])?.fresh.is_empty());
+        // A fresh decode can reuse slot 5. Its verify rows share a single reset.
+        let step = Tables::decode(&[(2, 65, &pages, 1), (5, 0, &[11], 3)], 2048, 4096)?;
+        assert_eq!(step.padded(8)?.fresh, [5]);
+        Ok(())
+    }
+
     /// Bucket padding appends masked rows: no KDA slot, no MLA record, an empty cache.
     #[test]
     fn bucket_padding_appends_masked_rows() -> Result<()> {
