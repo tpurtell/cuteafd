@@ -3528,8 +3528,9 @@ pub struct Fitq2FixtureOpts {
     pub reply_ref_layers: Option<Vec<usize>>,
     /// Optional extra stray `Kind::Exact` record in `fitq_manifest.json`.
     pub extra_stray_record: Option<String>,
-    /// Optional `config.json` `quantization_config.rotation` override (non-128 refusal test).
-    pub config_rotation_override: Option<u64>,
+    /// Optional extra non-spec key injected into `config.json` `quantization_config`
+    /// (strict 4-key refusal test).
+    pub extra_quantization_config_key: Option<(&'static str, Value)>,
     /// Optional `(rot_in, rot_out)` override on the first core linear record (default `(128, 128)`).
     pub record_rotation_override: Option<(u64, u64)>,
     /// Populate deterministic non-zero binary payloads (including negative finite normal FP32 `s_row`)
@@ -3552,7 +3553,7 @@ impl Default for Fitq2FixtureOpts {
             a8_block_size: None,
             reply_ref_layers: None,
             extra_stray_record: None,
-            config_rotation_override: None,
+            extra_quantization_config_key: None,
             record_rotation_override: None,
             populate_payloads: false,
         }
@@ -3617,8 +3618,8 @@ pub fn write_fitq2_nemochonk_snapshot_with_sha(
         "tile_order": "input_major",
         "manifest": "fitq_manifest.json",
     });
-    if let Some(rot) = opts.config_rotation_override {
-        qcfg["rotation"] = json!(rot);
+    if let Some((key, val)) = &opts.extra_quantization_config_key {
+        qcfg[*key] = val.clone();
     }
     cfg_json["quantization_config"] = qcfg;
     let cfg = NemoChonkConfig::from_params(&cfg_json).expect("valid NemoChonk FITQ 2.0 config");
@@ -4721,7 +4722,9 @@ mod fitq2_native_tests {
 
     #[test]
     fn fitq2_native_refusals_rotation_mixed_core_bf16_fallback_stray_reply_ref_and_a8() {
-        // 1. Non-128 rotation (`rot_in=256`, `rot_out=512`, config `rotation=256`) refused fail-closed!
+        // 1. Non-128 record rotation (`rot_in=256`, `rot_out=512`) and ANY non-spec key in
+        //    `quantization_config` (including `rotation=128`, `rotation=256`, or unknown keys)
+        //    are refused fail-closed under the strict 4-key FITQ 2.0 spec!
         for bad_rot in [(256u64, 128u64), (128, 512)] {
             let dir = tempfile::tempdir().unwrap();
             let opts = Fitq2FixtureOpts {
@@ -4734,18 +4737,38 @@ mod fitq2_native_tests {
                 "non-128 record rotation {bad_rot:?} must fail closed"
             );
         }
-        {
+        for (bad_key, bad_val) in [
+            ("rotation", json!(128)),
+            ("rotation", json!(256)),
+            ("unknown_compat", json!(true)),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let opts = Fitq2FixtureOpts {
-                config_rotation_override: Some(256),
+                extra_quantization_config_key: Some((bad_key, bad_val)),
                 ..Default::default()
             };
             let cfg = write_fitq2(dir.path(), &tiny_params_json(), &opts);
             let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
             let err = Fitq2Catalog::open(&cfg, &view, 1)
                 .err()
-                .expect("config rotation=256 must fail closed");
-            assert!(err.to_string().contains("128"), "unexpected error: {err:#}");
+                .unwrap_or_else(|| panic!("non-spec quantization_config.{bad_key} must fail closed"));
+            assert!(
+                err.to_string().contains("forbids unknown key")
+                    && err.to_string().contains(bad_key),
+                "unexpected error for {bad_key}: {err:#}"
+            );
+            let slice_err = NEMOCHONK
+                .fitq2_dense_slices(
+                    &view,
+                    1,
+                    cuteafd_loader_placement::placement::AttentionPlacement::default(),
+                )
+                .expect_err("fitq2_dense_slices must also refuse non-spec quantization_config keys");
+            assert!(
+                slice_err.to_string().contains("forbids unknown key")
+                    && slice_err.to_string().contains(bad_key),
+                "unexpected slice error for {bad_key}: {slice_err:#}"
+            );
         }
 
         // 2. Mixed core codes (`output` plain8 while body is fq6) refused fail-closed!
@@ -4913,7 +4936,8 @@ mod fitq2_native_tests {
                     fitq_prefill::Policy::Exact
                 );
             }
-            // Every forced-A8 request MUST fail closed across all three a8_block_size states!
+            // Every forced-A8 request MUST fail closed across all three a8_block_size states,
+            // with exact diagnostic separation between require_a8 and downstream NemoChonk refusals!
             for bad_req in [
                 fitq_prefill::Request::Int8,
                 fitq_prefill::Request::Parts {
@@ -4929,10 +4953,33 @@ mod fitq2_native_tests {
                     routed: fitq_prefill::Mode::Int8,
                 },
             ] {
-                assert!(
-                    recipe::check_fitq2_prefill(bad_req, &backend, Some(expected_a8)).is_err(),
-                    "forced A8 {bad_req:?} with a8_block={expected_a8:?} must be refused"
-                );
+                let err = recipe::check_fitq2_prefill(bad_req, &backend, Some(expected_a8))
+                    .expect_err(&format!(
+                        "forced A8 {bad_req:?} with a8_block={expected_a8:?} must be refused"
+                    ));
+                let msg = err.to_string();
+                if matches!(expected_a8, A8Block::WholeToken | A8Block::Block(64)) {
+                    assert!(
+                        msg.contains("A8 requires a8_block_size=128"),
+                        "{expected_a8:?} {bad_req:?}: expected require_a8 failure, got: {msg}"
+                    );
+                } else {
+                    assert!(
+                        !msg.contains("a8_block_size=128"),
+                        "{expected_a8:?} {bad_req:?}: should pass require_a8, got: {msg}"
+                    );
+                    if bad_req.routed() == fitq_prefill::Request::Int8 {
+                        assert!(
+                            msg.contains("ungated FITQ") && msg.contains("A16 only"),
+                            "{expected_a8:?} {bad_req:?}: expected ungated A16-only refusal, got: {msg}"
+                        );
+                    } else {
+                        assert!(
+                            msg.contains("needs an int8 dense core"),
+                            "{expected_a8:?} {bad_req:?}: expected dense-core refusal, got: {msg}"
+                        );
+                    }
+                }
             }
         }
     }

@@ -9,7 +9,7 @@ use super::{
     programs, ready, scheduler,
     serve::ServeArgs,
     state::{DsaPageLayout, GdpStateLayout},
-    weights::RankWeights,
+    weights::{check_fitq2_weight_staging_supported, RankWeights},
 };
 use crate::shared::{
     experts::{
@@ -938,7 +938,7 @@ pub(super) fn with_runtime<T>(
             executions,
         )?;
         let catalog = catalog.context(
-            "NemoChonk native FITQ 2.0 Spark admission requires shared FITQ 2.0 routed transport loader (#993 / #1030)",
+            "NemoChonk native FITQ 2.0 Spark admission requires shared streaming FITQ 2.0 staging (#1061)",
         )?;
         let admission = SparkAdmission::plan_view(
             view,
@@ -958,6 +958,10 @@ pub(super) fn with_runtime<T>(
     } else {
         None
     };
+
+    // Fail closed before mounting any dense or routed native FITQ 2.0 weights until shared
+    // streaming load-time restaging (#1061) lands (no family-local host staging).
+    check_fitq2_weight_staging_supported(checkpoint, resolved.core_mode)?;
 
     // Mount trunk core arenas on all coordinator GPUs concurrently while Sparks admit & load their shards.
     let rank_weights: Vec<RankWeights<'_>> = load_while_admitting(pending, || {
@@ -1045,7 +1049,7 @@ pub(super) fn with_runtime<T>(
                     "NemoChonk EXL3/FITQ RTX onboarding currently supports 1 GPU (got {ranks})"
                 );
                 let catalog = catalog.context(
-                    "NemoChonk native FITQ 2.0 RTX routed-expert loading requires shared FITQ 2.0 routed loader (#993 / #1030)",
+                    "NemoChonk native FITQ 2.0 RTX routed-expert loading requires shared streaming FITQ 2.0 staging (#1061)",
                 )?;
                 let pkg = exl3_pkg.as_deref().expect("resolved exl3 package");
                 RoutedExperts::load_trunk_exl3(
@@ -1080,7 +1084,7 @@ pub(super) fn with_runtime<T>(
         let mtp_budget = head_device.run(|| library.cuda_allocatable_memory_info())?.0;
         let mtp_exp = if mtp_is_exl3 {
             let catalog = catalog.context(
-                "NemoChonk native FITQ 2.0 MTP routed-expert loading requires shared FITQ 2.0 routed loader (#993 / #1030)",
+                "NemoChonk native FITQ 2.0 MTP routed-expert loading requires shared streaming FITQ 2.0 staging (#1061)",
             )?;
             let pkg = exl3_pkg.as_deref().expect("resolved exl3 package");
             MtpExpertsBackend::load_exl3(

@@ -182,8 +182,16 @@ pub fn check_exl3_prefill(
 }
 
 /// Resolve and validate `EXL3_PREFILL` for native FITQ 2.0 NemoChonk checkpoints (#31367),
-/// enforcing both the ungated Spark A16-auto / forced-A8 refusal contract AND the three-state
-/// FITQ 2.0 `a8_block_size` contract (`Default` / `Block(128)` vs `WholeToken` / non-128).
+/// enforcing the checks in this exact order:
+/// 1. Three-state FITQ 2.0 `a8_block_size` contract (`A8Block::require_a8`): whenever any
+///    part (`core` or `routed`) asks for `Int8`, `Default` (omitted) and `Block(128)` pass
+///    the block-size check while `WholeToken` (`null`) and `Block(n != 128)` fail closed
+///    immediately with `"A8 requires a8_block_size=128"`.
+/// 2. Routed A16-only / ungated check (`routed_for_spark_tiers(..., is_gated = false, ...)`):
+///    `auto` / `exact` resolve to `Policy::Exact` (A16), whereas routed `int8` fails closed
+///    because NemoChonk's ungated clamped-ReLU^2 routed experts run A16 only.
+/// 3. Dense-core check: explicit `core:int8` fails closed on every NemoChonk checkpoint
+///    (plain, MC, and native FITQ 2.0 alike) because NemoChonk has no INT8 dense core.
 pub fn check_fitq2_prefill(
     request: fitq_prefill::Request,
     routed: &RoutedBackend,
@@ -1995,5 +2003,126 @@ pub fn spark_budget(rank: u8, bytes: u64) -> p::Budget {
             source: "Spark worker arena owned by the serving process".into(),
             assumed: false,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuteafd_loader_io::formats::{
+        exl3_storage::{Exl3Codebook, FITQ_Q2K3P5, FITQ_Q3K2P5},
+        fitq2::A8Block,
+    };
+
+    /// Direct unit test of all three FITQ 2.0 `a8_block_size` states (`Default`/`Block(128)`,
+    /// `WholeToken`, and `Block(n != 128)`) against both `A8Block::require_a8` and
+    /// `check_fitq2_prefill`, proving exact diagnostic separation between the block-size gate
+    /// and NemoChonk's downstream ungated-routed / no-int8-core refusals.
+    #[test]
+    fn fitq2_prefill_and_require_a8_exercise_all_three_a8_block_size_states() {
+        // 1. Direct `A8Block::require_a8()` contract across all three states.
+        A8Block::Default
+            .require_a8()
+            .expect("omitted a8_block_size (Default=128) must pass require_a8");
+        A8Block::Block(128)
+            .require_a8()
+            .expect("explicit a8_block_size=128 must pass require_a8");
+        for bad in [A8Block::WholeToken, A8Block::Block(64), A8Block::Block(256)] {
+            let err = bad
+                .require_a8()
+                .expect_err(&format!("{bad:?} must fail require_a8"));
+            assert!(
+                err.to_string().contains("A8 requires a8_block_size=128"),
+                "{bad:?}: unexpected require_a8 error: {err:#}"
+            );
+        }
+
+        let fitq2_routed = RoutedBackend::Exl3 {
+            codebook: Exl3Codebook::FitqF32,
+            tiers: vec![FITQ_Q3K2P5, FITQ_Q2K3P5],
+        };
+        let req_routed_int8 = fitq_prefill::Request::Parts {
+            core: fitq_prefill::Mode::Exact,
+            routed: fitq_prefill::Mode::Int8,
+        };
+        let req_core_int8 = fitq_prefill::Request::Parts {
+            core: fitq_prefill::Mode::Int8,
+            routed: fitq_prefill::Mode::Exact,
+        };
+        let req_both_int8 = fitq_prefill::Request::Parts {
+            core: fitq_prefill::Mode::Int8,
+            routed: fitq_prefill::Mode::Int8,
+        };
+
+        // 2. Non-A8 requests (`auto` / `exact`) never trip `require_a8` and always select A16.
+        for a8 in [
+            A8Block::Default,
+            A8Block::Block(128),
+            A8Block::WholeToken,
+            A8Block::Block(64),
+        ] {
+            for req in [fitq_prefill::Request::Auto, fitq_prefill::Request::Exact] {
+                assert_eq!(
+                    check_fitq2_prefill(req, &fitq2_routed, Some(a8)).unwrap(),
+                    fitq_prefill::Policy::Exact,
+                    "{a8:?} {req}: expected A16 Policy::Exact"
+                );
+            }
+        }
+
+        // 3. `WholeToken` (`null`) and `Block(n != 128)` fail closed AT `require_a8()` BEFORE
+        //    reaching NemoChonk's ungated routed / dense-core refusals.
+        for bad_a8 in [A8Block::WholeToken, A8Block::Block(64), A8Block::Block(256)] {
+            for req in [
+                fitq_prefill::Request::Int8,
+                req_routed_int8,
+                req_core_int8,
+                req_both_int8,
+            ] {
+                let err = check_fitq2_prefill(req, &fitq2_routed, Some(bad_a8))
+                    .expect_err(&format!("{bad_a8:?} {req} must fail at require_a8"));
+                assert!(
+                    err.to_string().contains("A8 requires a8_block_size=128"),
+                    "{bad_a8:?} {req}: expected require_a8 diagnostic, got: {err:#}"
+                );
+            }
+        }
+
+        // 4. `Default` and `Block(128)` PASS `require_a8()` and reach NemoChonk's downstream
+        //    refusals (ungated routed A16-only for routed int8; no int8 dense core for core:int8).
+        for ok_a8 in [A8Block::Default, A8Block::Block(128)] {
+            for req in [fitq_prefill::Request::Int8, req_routed_int8, req_both_int8] {
+                let err = check_fitq2_prefill(req, &fitq2_routed, Some(ok_a8))
+                    .expect_err(&format!("{ok_a8:?} {req} must fail on ungated routed A8"));
+                let msg = err.to_string();
+                assert!(
+                    !msg.contains("a8_block_size=128"),
+                    "{ok_a8:?} {req}: should pass require_a8, got: {msg}"
+                );
+                assert!(
+                    msg.contains("ungated FITQ") && msg.contains("A16 only"),
+                    "{ok_a8:?} {req}: expected ungated A16-only diagnostic, got: {msg}"
+                );
+            }
+            let core_err = check_fitq2_prefill(req_core_int8, &fitq2_routed, Some(ok_a8))
+                .expect_err(&format!("{ok_a8:?} core:int8 must fail on dense core"));
+            let core_msg = core_err.to_string();
+            assert!(
+                !core_msg.contains("a8_block_size=128"),
+                "{ok_a8:?} core:int8: should pass require_a8, got: {core_msg}"
+            );
+            assert!(
+                core_msg.contains("needs an int8 dense core") && core_msg.contains("nemochonk"),
+                "{ok_a8:?} core:int8: expected dense-core refusal, got: {core_msg}"
+            );
+        }
+
+        // 5. Explicit `core:int8` is also refused on non-FITQ2 checkpoints (plain MXFP4 & MC).
+        let mxfp4_core_err =
+            check_exl3_prefill(req_core_int8, &RoutedBackend::Mxfp4).expect_err("core:int8");
+        assert!(
+            mxfp4_core_err.to_string().contains("needs an int8 dense core"),
+            "unexpected non-FITQ2 core:int8 error: {mxfp4_core_err:#}"
+        );
     }
 }

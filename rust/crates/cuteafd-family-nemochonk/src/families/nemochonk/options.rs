@@ -1120,7 +1120,11 @@ pub(super) mod tests {
                 );
             }
 
-            // Forced A8 MUST fail closed across all three a8_block_size states (#31367).
+            // Forced A8 MUST fail closed across all three a8_block_size states (#31367),
+            // with exact diagnostic separation: WholeToken (Some(None)) and Block(64) fail
+            // at require_a8 ("A8 requires a8_block_size=128"), while Default (None) and
+            // Block(128) pass require_a8 and hit NemoChonk's downstream ungated / dense-core
+            // refusal.
             for bad_prefill in [
                 "int8",
                 "core:int8,rtx:exact",
@@ -1136,10 +1140,34 @@ pub(super) mod tests {
                     &fitq2_backend,
                 )
                 .unwrap_err();
-                assert!(
-                    matches!(err, OptionError::Exl3Prefill(_)),
-                    "core={core_code} a8={a8_opt:?} {bad_prefill}: expected Exl3Prefill refusal, got {err:?}"
-                );
+                let OptionError::Exl3Prefill(inner) = err else {
+                    panic!(
+                        "core={core_code} a8={a8_opt:?} {bad_prefill}: expected Exl3Prefill refusal, got {err:?}"
+                    );
+                };
+                let msg = inner.to_string();
+                if matches!(a8_opt, Some(None) | Some(Some(64))) {
+                    assert!(
+                        msg.contains("A8 requires a8_block_size=128"),
+                        "core={core_code} a8={a8_opt:?} {bad_prefill}: expected require_a8 diagnostic, got: {msg}"
+                    );
+                } else {
+                    assert!(
+                        !msg.contains("a8_block_size=128"),
+                        "core={core_code} a8={a8_opt:?} {bad_prefill}: should pass require_a8, got: {msg}"
+                    );
+                    if bad_prefill == "core:int8,rtx:exact" {
+                        assert!(
+                            msg.contains("needs an int8 dense core"),
+                            "core={core_code} a8={a8_opt:?} {bad_prefill}: expected dense-core refusal, got: {msg}"
+                        );
+                    } else {
+                        assert!(
+                            msg.contains("ungated FITQ") && msg.contains("A16 only"),
+                            "core={core_code} a8={a8_opt:?} {bad_prefill}: expected ungated A16-only refusal, got: {msg}"
+                        );
+                    }
+                }
             }
         }
     }

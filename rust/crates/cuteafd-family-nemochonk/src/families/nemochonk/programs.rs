@@ -234,7 +234,7 @@ pub fn required_program_names(cfg: &NemoChonkConfig, resolved: &Resolved) -> Res
 }
 
 /// Shared capacity selection for block-128 FP8 core projections (`CORE_VIEW=fp8-compact`) used
-/// identically by both pre-weight inventory (`compact_core_plan`) and runtime binding
+/// identically by both pre-weight inventory (`compact_core_plan_for_rank`) and runtime binding
 /// (`BlockFp8Programs::bind_phase` / `bind_mtp`).
 pub(crate) fn fp8_phase_capacity(mode: NemoChonkMqaMode, resolved: &Resolved) -> Result<usize> {
     match mode {
@@ -260,6 +260,7 @@ pub(crate) fn fp8_phase_capacity(mode: NemoChonkMqaMode, resolved: &Resolved) ->
 /// exact additional program names to preload into `PreWeight` AND, for trellis cores, the
 /// exact packed scratch sizes (`body`, `head`, `mtp`) matching the installed `PROGRAMS.json`
 /// policies byte-for-byte.
+#[cfg(test)]
 pub fn compact_core_plan(
     programs: &Programs<'_>,
     cfg: &NemoChonkConfig,

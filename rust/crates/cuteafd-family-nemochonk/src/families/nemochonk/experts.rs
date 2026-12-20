@@ -105,6 +105,7 @@ pub fn exl3_package_directory(
 /// - `hidden == expert_latent_dim`, `experts == num_experts`, `topk == num_experts_per_tok`
 /// - `bits == tiers` in kernel order
 /// - `#31367` + `a8_block_size` enforcement (Spark A16 auto, forced A8 refused, A8 manifests refused).
+#[cfg(test)]
 pub fn validate_fitq2_routed_manifest(
     manifest: &serde_json::Value,
     cfg: &NemoChonkConfig,
@@ -1843,17 +1844,28 @@ mod tests {
                         fitq_prefill::Policy::Exact
                     );
                 }
-                assert!(
-                    validate_fitq2_routed_manifest(
-                        &valid,
-                        cfg,
-                        &tiers,
-                        a8,
-                        fitq_prefill::Request::Int8,
-                    )
-                    .is_err(),
-                    "forced A8 must fail closed"
-                );
+                let err = validate_fitq2_routed_manifest(
+                    &valid,
+                    cfg,
+                    &tiers,
+                    a8,
+                    fitq_prefill::Request::Int8,
+                )
+                .expect_err("forced A8 must fail closed");
+                let msg = err.to_string();
+                if matches!(a8, Some(A8Block::WholeToken | A8Block::Block(64))) {
+                    assert!(
+                        msg.contains("A8 requires a8_block_size=128"),
+                        "a8={a8:?}: expected require_a8 diagnostic, got: {msg}"
+                    );
+                } else {
+                    assert!(
+                        !msg.contains("a8_block_size=128")
+                            && msg.contains("ungated FITQ")
+                            && msg.contains("A16 only"),
+                        "a8={a8:?}: expected ungated A16-only refusal after passing require_a8, got: {msg}"
+                    );
+                }
             }
 
             // FP16 fitq_srow_bytes=2 fails closed on FITQ 2.0 (FP32 s_row required).

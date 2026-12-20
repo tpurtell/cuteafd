@@ -59,29 +59,28 @@ pub fn is_fitq2_checkpoint(checkpoint: &Checkpoint) -> bool {
         || is_nemochonk_fitq2_config(&checkpoint.config)
 }
 
-/// Defense-in-depth validation of FITQ 2.0 `config.json`: rejects non-FITQ configs and any
-/// stray wide-rotation declaration (e.g. `256` / `512` per C11 `#1033`).
-pub fn check_fitq2_config_rotation(config: &Value) -> Result<()> {
+/// Allowed keys in the strict 4-key FITQ 2.0 `config.json` `quantization_config` object.
+const FITQ2_QUANTIZATION_CONFIG_KEYS: &[&str] =
+    &["quant_method", "version", "tile_order", "manifest"];
+
+/// Enforce the strict 4-key FITQ 2.0 `config.json` `quantization_config` contract
+/// (`quant_method`, `version`, `tile_order`, `manifest`), refusing any non-spec or unknown
+/// keys (including legacy `rotation` compat fields).
+pub fn check_fitq2_config(config: &Value) -> Result<()> {
     io_fitq2::check_config(config)?;
-    if let Some(rot) = config.pointer("/quantization_config/rotation") {
-        match rot {
-            Value::Number(n) => ensure!(
-                n.as_u64() == Some(FITQ2_ROTATION_WIDTH as u64),
-                "NemoChonk FITQ 2.0 requires rot_in=rot_out={FITQ2_ROTATION_WIDTH}; config declares rotation={rot}"
-            ),
-            Value::Object(map) => {
-                for key in ["input", "output", "rot_in", "rot_out"] {
-                    if let Some(val) = map.get(key) {
-                        ensure!(
-                            val.as_u64() == Some(FITQ2_ROTATION_WIDTH as u64),
-                            "NemoChonk FITQ 2.0 requires {key}={FITQ2_ROTATION_WIDTH}; found {val}"
-                        );
-                    }
-                }
-            }
-            other => bail!(
-                "NemoChonk FITQ 2.0 requires rot_in=rot_out={FITQ2_ROTATION_WIDTH}; invalid rotation {other}"
-            ),
+    for ptr in ["/quantization_config", "/text_config/quantization_config"] {
+        let Some(q) = config.pointer(ptr) else {
+            continue;
+        };
+        let obj = q
+            .as_object()
+            .with_context(|| format!("NemoChonk FITQ 2.0 {ptr} must be a JSON object"))?;
+        for key in obj.keys() {
+            ensure!(
+                FITQ2_QUANTIZATION_CONFIG_KEYS.contains(&key.as_str()),
+                "NemoChonk FITQ 2.0 {ptr} forbids unknown key {key:?} \
+                 (strict 4-key spec: {FITQ2_QUANTIZATION_CONFIG_KEYS:?})"
+            );
         }
     }
     Ok(())
@@ -197,15 +196,20 @@ pub fn check_record_rotation_128(name: &str, record: &Record, manifest: &Manifes
     Ok(())
 }
 
-/// Resolve the single uniform dense core code marker (`1046` = `fq6` or `8` = `plain8`)
-/// stored in a FITQ 2.0 NemoChonk manifest, failing closed on missing keep-list entries,
-/// BF16/exact fallback on keep-list projections, or mixed core codes.
-pub fn core_code_marker(cfg: &NemoChonkConfig, manifest: &Manifest) -> Result<u32> {
-    let has_mtp = cfg.mtp.is_some() && manifest.records.contains_key("mtp_linear.weight");
-    let expected = core::expected(cfg, has_mtp);
+/// Single shared validator for every compact core keep-list projection in `manifest`
+/// (covering trunk and, when `include_mtp`, `mtp_layers.0`), enforcing zero BF16/exact
+/// fallback, exact shapes, supported core markers (`fq6` = `1046` or `plain8` = `8`),
+/// `128x128` rotation, and one uniform quantized core code across all keep-list entries.
+fn validated_core_records<'a>(
+    cfg: &NemoChonkConfig,
+    manifest: &'a Manifest,
+    include_mtp: bool,
+) -> Result<(u32, Vec<(String, [usize; 2], &'a Record)>)> {
+    let expected = core::expected(cfg, include_mtp);
     let mut single_marker: Option<u32> = None;
-    for (name, shape) in &expected {
-        let rec = manifest.records.get(name).with_context(|| {
+    let mut validated = Vec::with_capacity(expected.len());
+    for (name, shape) in expected {
+        let rec = manifest.records.get(&name).with_context(|| {
             format!("NemoChonk FITQ 2.0 checkpoint lacks compact core projection {name}")
         })?;
         let Kind::Linear { marker, .. } = rec.kind else {
@@ -215,7 +219,7 @@ pub fn core_code_marker(cfg: &NemoChonkConfig, manifest: &Manifest) -> Result<u3
             );
         };
         ensure!(
-            rec.shape == *shape,
+            rec.shape == shape,
             "{name}: FITQ 2.0 core shape {:?} differs from expected {shape:?}",
             rec.shape
         );
@@ -223,7 +227,7 @@ pub fn core_code_marker(cfg: &NemoChonkConfig, manifest: &Manifest) -> Result<u3
             FITQ2_CORE_MARKERS.contains(&marker),
             "{name}: unsupported NemoChonk FITQ 2.0 core code marker {marker} (expected fq6=1046 or plain8=8)"
         );
-        check_record_rotation_128(name, rec, manifest)?;
+        check_record_rotation_128(&name, rec, manifest)?;
         if let Some(prev) = single_marker {
             ensure!(
                 prev == marker,
@@ -232,8 +236,19 @@ pub fn core_code_marker(cfg: &NemoChonkConfig, manifest: &Manifest) -> Result<u3
         } else {
             single_marker = Some(marker);
         }
+        validated.push((name, [shape[0], shape[1]], rec));
     }
-    single_marker.context("NemoChonk FITQ 2.0 manifest has no compact core projections")
+    let marker =
+        single_marker.context("NemoChonk FITQ 2.0 manifest has no compact core projections")?;
+    Ok((marker, validated))
+}
+
+/// Resolve the single uniform dense core code marker (`1046` = `fq6` or `8` = `plain8`)
+/// stored in a FITQ 2.0 NemoChonk manifest, failing closed on missing keep-list entries,
+/// BF16/exact fallback on keep-list projections, or mixed core codes.
+pub fn core_code_marker(cfg: &NemoChonkConfig, manifest: &Manifest) -> Result<u32> {
+    let has_mtp = cfg.mtp.is_some() && manifest.records.contains_key("mtp_linear.weight");
+    Ok(validated_core_records(cfg, manifest, has_mtp)?.0)
 }
 
 /// Effective dense core width (`6` for `fq6`, `8` for `plain8`) for a FITQ 2.0 NemoChonk manifest.
@@ -264,38 +279,10 @@ pub fn core_projections(
     let manifest = view
         .fitq2()
         .context("NemoChonk FITQ 2.0 core projections require a FITQ 2.0 checkpoint view")?;
-    let expected = core::expected(cfg, mtp);
-    let mut single_marker: Option<u32> = None;
+    let (marker, records) = validated_core_records(cfg, manifest, mtp)?;
     let mut projections = BTreeMap::new();
-    for (name, shape) in &expected {
-        let stem = name.strip_suffix(".weight").unwrap_or(name);
-        let rec = manifest.records.get(name).with_context(|| {
-            format!("NemoChonk FITQ 2.0 checkpoint lacks compact core projection {name}")
-        })?;
-        let Kind::Linear { marker, .. } = rec.kind else {
-            bail!(
-                "{name}: NemoChonk FITQ 2.0 forbids BF16/exact fallback on compact core projections (found {:?})",
-                rec.kind
-            );
-        };
-        ensure!(
-            rec.shape == *shape,
-            "{name}: FITQ 2.0 core shape {:?} differs from expected {shape:?}",
-            rec.shape
-        );
-        ensure!(
-            FITQ2_CORE_MARKERS.contains(&marker),
-            "{name}: unsupported NemoChonk FITQ 2.0 core code marker {marker} (expected fq6=1046 or plain8=8)"
-        );
-        check_record_rotation_128(name, rec, manifest)?;
-        if let Some(prev) = single_marker {
-            ensure!(
-                prev == marker,
-                "{name}: NemoChonk FITQ 2.0 requires one uniform quantized core code, found marker {marker} beside {prev}"
-            );
-        } else {
-            single_marker = Some(marker);
-        }
+    for (name, shape, rec) in records {
+        let stem = name.strip_suffix(".weight").unwrap_or(&name);
         let (_, split) = core::compact_core_shape_and_split(cfg, stem, ranks).with_context(|| {
             format!("{stem}: missing NemoChonk compact core shape/split rule")
         })?;
@@ -303,7 +290,7 @@ pub fn core_projections(
             stem: stem.to_owned(),
             bits: marker as usize,
             codebook: Exl3Codebook::FitqF32,
-            shape: [shape[0], shape[1]],
+            shape,
             stored_outputs: shape[0],
             split,
             source_bytes: rec.parts.values().map(|p| p.byte_length).sum(),
@@ -315,38 +302,6 @@ pub fn core_projections(
         projections.insert(stem.to_owned(), proj);
     }
     Ok(projections)
-}
-
-/// Resolve the canonical FITQ 2.0 routed-expert decoder tier pair from the set of
-/// routed code markers present in a layer or checkpoint (`fq2p5+fq3p5` -> `[10325, 10235]`,
-/// flat codes -> canonical exported pair, all 12 `FITQ_ROUTED_PAIRS` supported; fails closed
-/// on >=3 codes, `plain8`/`fq5p5`, or unsupported pairs).
-pub fn resolve_routed_tiers(codes: &BTreeSet<usize>) -> Result<Vec<usize>> {
-    ensure!(!codes.is_empty(), "NemoChonk FITQ 2.0 routed experts have no code markers");
-    for &code in codes {
-        ensure!(
-            Exl3Codebook::FitqF32.supports_routed_code(code),
-            "NemoChonk FITQ 2.0 routed expert code marker {code} is unsupported (no routed kernel)"
-        );
-    }
-    let synthetic: BTreeMap<String, V41Exl3Projection> = codes
-        .iter()
-        .enumerate()
-        .map(|(idx, &bits)| {
-            (
-                format!("p{idx}"),
-                V41Exl3Projection {
-                    name: format!("p{idx}"),
-                    kind: V41Exl3ProjectionKind::Up,
-                    codebook: Exl3Codebook::FitqF32,
-                    bits,
-                    input_features: 128,
-                    output_features: 128,
-                },
-            )
-        })
-        .collect();
-    decoder_family(&synthetic)
 }
 
 /// Expected native (`Kind::Exact`) tensor map `(logical_name -> (DType, shape))` for NemoChonk
@@ -608,7 +563,7 @@ impl Fitq2Catalog {
             view.mode().name()
         );
         let config = view.config()?;
-        check_fitq2_config_rotation(&config)?;
+        check_fitq2_config(&config)?;
         let manifest = view
             .fitq2()
             .context("NemoChonk FITQ 2.0 catalog requires a FITQ 2.0 checkpoint view")?;

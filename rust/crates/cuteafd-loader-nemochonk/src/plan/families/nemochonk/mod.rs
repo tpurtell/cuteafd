@@ -1026,40 +1026,15 @@ impl Family for NemoChonk {
         _attention: cuteafd_loader_placement::placement::AttentionPlacement,
     ) -> anyhow::Result<Option<cuteafd_loader_plan::plan::fitq2::DenseSlices>> {
         use crate::families::nemochonk::core::{compact_core_shape_and_split, expected};
-        use cuteafd_loader_io::formats::{
-            exl3_contract::{mtp, routed},
-            fitq2::Kind,
-        };
         use cuteafd_loader_placement::formats::fitq2::dense_slices;
         let config = view.config()?;
         let cfg = NemoChonkConfig::from_params(&config)?;
-        fitq2::check_fitq2_config_rotation(&config)?;
+        fitq2::check_fitq2_config(&config)?;
         if let Some(rr) = view.reply_ref() {
             let _ = reply_ref::validate_reply_ref(&cfg, rr)?;
         }
         let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
-        let mut single_marker: Option<u32> = None;
-        for (name, rec) in &manifest.records {
-            let Kind::Linear { marker, .. } = rec.kind else {
-                continue;
-            };
-            if mtp(name, cfg.n_layers) || routed(name) {
-                continue;
-            }
-            ensure!(
-                fitq2::FITQ2_CORE_MARKERS.contains(&marker),
-                "{name}: unsupported NemoChonk FITQ 2.0 core code marker {marker} (expected fq6 or plain8)"
-            );
-            fitq2::check_record_rotation_128(name, rec, manifest)?;
-            if let Some(prev) = single_marker {
-                ensure!(
-                    prev == marker,
-                    "{name}: NemoChonk FITQ 2.0 requires one uniform dense core code (marker {marker} beside {prev})"
-                );
-            } else {
-                single_marker = Some(marker);
-            }
-        }
+        let _ = fitq2::core_code_marker(&cfg, manifest)?;
         dense_slices(view, ranks, &expected(&cfg, false), |stem| {
             compact_core_shape_and_split(&cfg, stem, ranks).map(|(_, split)| split)
         })
