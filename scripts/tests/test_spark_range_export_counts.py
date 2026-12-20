@@ -372,3 +372,20 @@ def test_nemochonk_nano_and_flash_mxfp4_spark_ranges():
         for world in packages.geometry_worlds(geom):
             widths = native.exact_widths(inter, world, 32)
             assert len(widths) == world and sum(widths) == inter and all(w % 32 == 0 for w in widths)
+
+
+def test_flash_mxfp4_release_scope_uses_all_supported_spark_aliases(tmp_path, monkeypatch):
+    monkeypatch.setenv('HF_HOME', str(tmp_path / 'hf'))
+    monkeypatch.setenv('CUTEAFD_NAMESPACE_ROOT', str(tmp_path / 'namespace'))
+    matrix = tmp_path / 'matrix.json'
+    matrix.write_text(json.dumps({'entries': [
+        {'name': 'flash', 'config': 'examples/configs/nemochonk-flash-mxfp4-max.config'}
+    ]}))
+    derived, _ = scope.derive(ROOT, matrix, 'all', {})
+    assert 'nemochonk_flash:mxfp4' in scope.tokens(derived['CUTEAFD_RELEASE_EXPERT_FAMILIES'])
+    counts = scope.tokens(derived['CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS'])
+    assert {x for x in counts if x.startswith('nemochonk_flash:mxfp4=')} == {
+        f'nemochonk_flash:mxfp4={world}' for world in range(2, 9)}
+    entry, = scope.requirements(ROOT, matrix, 'flash')
+    assert entry['spark_experts'] == entry['experts'] == ['nemochonk_flash:mxfp4']
+    assert entry['dual'] and entry['spark_tp'] == 2

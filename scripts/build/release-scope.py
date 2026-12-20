@@ -265,7 +265,8 @@ def derive(repo, matrix, scope='all', environ=None):
                 experts.update(f'{family}:spark' + ('' if world == 4 else f'_tp{world}')
                                for world in packages.package_worlds(family, 'mxfp4'))
                 continue
-            if kind not in ('fp8', 'bf16', 'nvfp4', 'nvfp4a4', 'mxfp8') and not kind.startswith('exl3-k'):
+            if (expert != 'nemochonk_flash:mxfp4' and not kind.startswith('exl3-k')
+                    and kind not in ('fp8', 'bf16', 'nvfp4', 'nvfp4a4', 'mxfp8')):
                 continue
             if family in ('glmfdense', 'inkling2_mini', 'v41_dspark'):
                 continue  # Dense-only / local-only families have no Spark package.
@@ -439,6 +440,23 @@ def library_symbols(library, *, dynamic=True):
     return {line.split()[-1] for line in output.splitlines() if line.split()}
 
 
+def check_flash_reply_producers(layout, info):
+    """The Spark bridge dispatches distinct core-only programs before the reply epilogue."""
+    require((info['hidden'], info['top_k'], info['intermediate'], info['weights'],
+             info['activation'], info['input']) == (1536, 10, 7168, 'mxfp4', 'clamped_relu2', 'wire'),
+            f'{layout}: wrong Flash MXFP4 Spark geometry')
+    prefix = f"fp8moe_nemochonk_flash_w{info['slice']}_m"
+    required = {f"{prefix}{cap['capacity']}_core" for cap in info['capacities']}
+    require(required, f'{layout}: no Flash MXFP4 capacities')
+    for form, capacities in info['prefill_forms'].items():
+        required.update(f'{prefix}{cap}_{form}_core' for cap in capacities)
+    require([(s['capacity'], s['form']) for s in info['segments']] == [(8192, 'auto')],
+            f'{layout}: wrong Flash MXFP4 segmented program')
+    required.add(f'{prefix}8192_segments_core')
+    missing = required - set(info.get('reply_producers', []))
+    require(not missing, f'{layout}: missing Flash MXFP4 reply producers {sorted(missing)}')
+
+
 def check_package(root, package, layouts, role, verified=None):
     path = root / 'lib' / package
     manifest = read_json(path / 'manifest.json')
@@ -467,6 +485,12 @@ def check_package(root, package, layouts, role, verified=None):
                     exact.extend(f'{layout}-w{width}' for width in widths)
         layouts = [*layouts, *exact]
     require(set(layouts) <= present, f'{package}: missing layouts {sorted(set(layouts) - present)}')
+    if package == 'fp8/fp8-nemochonk_flash':
+        require(manifest.get('geometry') == 'nemochonk_flash', 'wrong Flash MXFP4 package')
+        if role == 'expert':
+            # Include the K32 exact slice siblings that coexist with H128.
+            for layout, info in manifest['layouts'].items():
+                check_flash_reply_producers(layout, info)
     files = manifest.get('files', {})
     require(bool(files), f'{package}: empty file inventory')
     for name, record in ([] if verified is not None and path in verified else files.items()):
@@ -687,6 +711,15 @@ def check_inventory(root, role, wanted, symbols=None):
                 if contract not in verified:
                     check_ling_spark(share, contract)
                     verified.add(contract)
+            # Flash uses latent width 1536 on the wire. Both reply formats
+            # need direct and row-addressed Spark epilogues, plus one RTX reducer.
+            if 'nemochonk_flash:mxfp4' in entry.get('spark_experts', []):
+                names = {p.get('name') for p in read_json(share / 'PROGRAMS.json')['programs']
+                         if p.get('family') == 'expert_reply'}
+                required = {'expert_reply_reduce'} if role == 'coordinator' else {
+                    f'expert_reply_fp8_h1536_k10_{fmt}{suffix}'
+                    for fmt in (1, 2) for suffix in ('', '_segmented')}
+                require(required <= names, f'missing Flash reply programs {sorted(required - names)}')
             if role == 'expert' and entry['family'] == 'ergo':
                 manifest = read_json(share / 'PROGRAMS.json')
                 present = {p.get('family') for p in manifest.get('programs', [])}
@@ -744,7 +777,8 @@ def check_inventory(root, role, wanted, symbols=None):
                         metadata = read_json(root / 'lib' / package / 'manifest.json')
                         require(metadata.get('fitq_srow_bytes') == entry['fitq_srow_bytes'],
                                 f'{package}: FITQ row-scale width mismatch')
-                elif kind in ('fp8', 'nvfp4', 'nvfp4a4', 'mxfp8') or item in ('step5:bf16', 'nemochonk_nano:mxfp4'):
+                elif kind in ('fp8', 'nvfp4', 'nvfp4a4', 'mxfp8') or item in (
+                        'step5:bf16', 'nemochonk_nano:mxfp4', 'nemochonk_flash:mxfp4'):
                     suffix = '-bf16-weights' if item == 'step5:bf16' else '' if kind in ('fp8', 'mxfp4') else '-' + kind
                     if item == 'step5:nvfp4':
                         suffix = '-nvfp4a4'

@@ -377,7 +377,7 @@ mkdir -p "$output_dir/fp8"
 fp8_revision="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["revision"])' "$build_root/source/third_party/sparkinfer.lock.json")"
 for release_family in "${release_family_list[@]}"; do
   case "$release_family" in
-    *:fp8|nemochonk_nano:mxfp4) release_package="fp8-${release_family%%:*}" ;;
+    *:fp8|nemochonk_nano:mxfp4|nemochonk_flash:mxfp4) release_package="fp8-${release_family%%:*}" ;;
     step5:bf16) release_package="fp8-step5-bf16-weights" ;;
     step5:nvfp4) release_package="fp8-step5-nvfp4a4" ;;
     # ModelOpt NVFP4 calibrated W4A4 share the fp8_moe programs.
