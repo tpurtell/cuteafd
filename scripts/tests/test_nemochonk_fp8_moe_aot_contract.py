@@ -177,18 +177,20 @@ def test_verify_accepts_and_validates_clamped_relu2_manifests(tmp_path: Path):
 
     # A development package is valid for BF16, but cannot pass the release
     # inventory check without both direct and row-addressed producers.
-    check = runpy.run_path(str(ROOT / "scripts/build/release-scope.py"))["check_flash_reply_producers"]
+    release = runpy.run_path(str(ROOT / "scripts/build/release-scope.py"))
+    geometry = release["flash_reply_geometry"](ROOT)
+    check = release["check_flash_reply_producers"]
     info = packager.verify(flash_spark)["layouts"]["tp4"]
     with pytest.raises(ValueError, match="missing Flash MXFP4 reply producers"):
-        check("tp4", info)
+        check("tp4", info, geometry)
     prefix = f"fp8moe_nemochonk_flash_w{info['slice']}_m"
     info["reply_producers"] = [prefix + "128_core", prefix + f"{packager.SEGMENT_MAX_ROWS}_segments_core"]
-    check("tp4", info)
+    check("tp4", info, geometry)
     for missing in info["reply_producers"]:
         with pytest.raises(ValueError, match=missing):
-            check("tp4", dict(info, reply_producers=[s for s in info["reply_producers"] if s != missing]))
+            check("tp4", dict(info, reply_producers=[s for s in info["reply_producers"] if s != missing]), geometry)
     with pytest.raises(ValueError, match="wrong Flash MXFP4 Spark geometry"):
-        check("tp4", dict(info, hidden=768))
+        check("tp4", dict(info, hidden=768), geometry)
 
     # Reject wrong weights, nonpositive limit, invalid input, or wrong segment act_row_bytes.
     for label, kwargs in (

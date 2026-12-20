@@ -305,6 +305,22 @@ def ling_spark_contract(repo):
     return ling['kit_digest'](kit)
 
 
+EXPERT_PACKAGER = 'python/tools/aot/package_exl3_aot.py'
+
+
+def flash_reply_geometry(repo):
+    # The same latent experts serve MXFP4 and EXL3. Read the CUDA-free
+    # architecture table from the build revision, never from the image under test.
+    search_path = sys.path[:]
+    try:
+        packager = runpy.run_path(str(repo / EXPERT_PACKAGER))
+    finally:
+        sys.path[:] = search_path
+    hidden, intermediate, experts, top_k = packager['GEOMETRIES']['nemochonk_flash']
+    return dict(hidden=hidden, top_k=top_k, intermediate=intermediate, experts=experts,
+                activation=packager['ACTIVATIONS']['nemochonk_flash'])
+
+
 def requirements(repo, matrix, scope):
     packages = spark_packages_module()
     result = []
@@ -394,6 +410,9 @@ def requirements(repo, matrix, scope):
                             audio=scopes.get('CUTEAFD_WIP_AUDIO_AOT') == 'ON',
                             exlr8=scopes.get('CUTEAFD_WIP_EXLR8_AOT') == 'ON',
                             context_split=family in ('deepseek_v4', 'glm5', 'glm5_flash') and dual)
+        if 'nemochonk_flash:mxfp4' in spark_experts:
+            # The Spark inventory checker runs over stdin without a checkout.
+            entry_record['flash_reply_geometry'] = flash_reply_geometry(repo)
         if 'CUTEAFD_WIP_FITQ_SROW_BYTES' in scopes:
             entry_record['fitq_srow_bytes'] = int(scopes['CUTEAFD_WIP_FITQ_SROW_BYTES'])
         if family == 'ling3':
@@ -440,10 +459,10 @@ def library_symbols(library, *, dynamic=True):
     return {line.split()[-1] for line in output.splitlines() if line.split()}
 
 
-def check_flash_reply_producers(layout, info):
+def check_flash_reply_producers(layout, info, geometry):
     """The Spark bridge dispatches distinct core-only programs before the reply epilogue."""
-    require((info['hidden'], info['top_k'], info['intermediate'], info['weights'],
-             info['activation'], info['input']) == (1536, 10, 7168, 'mxfp4', 'clamped_relu2', 'wire'),
+    require((info['weights'], info['input']) == ('mxfp4', 'wire') and
+            all(info[field] == geometry[field] for field in ('hidden', 'top_k', 'intermediate', 'experts', 'activation')),
             f'{layout}: wrong Flash MXFP4 Spark geometry')
     prefix = f"fp8moe_nemochonk_flash_w{info['slice']}_m"
     required = {f"{prefix}{cap['capacity']}_core" for cap in info['capacities']}
@@ -457,7 +476,7 @@ def check_flash_reply_producers(layout, info):
     require(not missing, f'{layout}: missing Flash MXFP4 reply producers {sorted(missing)}')
 
 
-def check_package(root, package, layouts, role, verified=None):
+def check_package(root, package, layouts, role, verified=None, *, flash_geometry=None):
     path = root / 'lib' / package
     manifest = read_json(path / 'manifest.json')
     require(manifest.get('role') == ('spark' if role == 'expert' else role), f'{package}: wrong role')
@@ -488,9 +507,10 @@ def check_package(root, package, layouts, role, verified=None):
     if package == 'fp8/fp8-nemochonk_flash':
         require(manifest.get('geometry') == 'nemochonk_flash', 'wrong Flash MXFP4 package')
         if role == 'expert':
+            require(flash_geometry, 'missing Flash reply geometry')
             # Include the K32 exact slice siblings that coexist with H128.
             for layout, info in manifest['layouts'].items():
-                check_flash_reply_producers(layout, info)
+                check_flash_reply_producers(layout, info, flash_geometry)
     files = manifest.get('files', {})
     require(bool(files), f'{package}: empty file inventory')
     for name, record in ([] if verified is not None and path in verified else files.items()):
@@ -715,13 +735,14 @@ def check_inventory(root, role, wanted, symbols=None):
                 if contract not in verified:
                     check_ling_spark(share, contract)
                     verified.add(contract)
-            # Flash uses latent width 1536 on the wire. Both reply formats
+            # Flash uses the latent width on the wire. Both reply formats
             # need direct and row-addressed Spark epilogues, plus one RTX reducer.
             if 'nemochonk_flash:mxfp4' in entry.get('spark_experts', []):
                 names = {p.get('name') for p in read_json(share / 'PROGRAMS.json')['programs']
                          if p.get('family') == 'expert_reply'}
+                geometry = entry['flash_reply_geometry']
                 required = {'expert_reply_reduce'} if role == 'coordinator' else {
-                    f'expert_reply_fp8_h1536_k10_{fmt}{suffix}'
+                    f"expert_reply_fp8_h{geometry['hidden']}_k{geometry['top_k']}_{fmt}{suffix}"
                     for fmt in (1, 2) for suffix in ('', '_segmented')}
                 require(required <= names, f'missing Flash reply programs {sorted(required - names)}')
             if role == 'expert' and entry['family'] == 'ergo':
@@ -791,7 +812,8 @@ def check_inventory(root, role, wanted, symbols=None):
                         layouts.append('tp2')
                         if family == 'qwen4' and kind.startswith('nvfp4'):
                             layouts.extend(['tp2-w384', 'tp2-w256'])
-                    check_package(root, f'fp8/fp8-{family}{suffix}', layouts, role, verified)
+                    check_package(root, f'fp8/fp8-{family}{suffix}', layouts, role, verified,
+                                  flash_geometry=entry.get('flash_reply_geometry'))
                     if kind == 'nvfp4' and family != 'step5':
                         check_package(root, f'fp8/fp8-{family}-nvfp4a4', layouts, role, verified)
                     if family == 'qwen4' and kind.startswith('nvfp4') and role == 'coordinator':
@@ -848,7 +870,7 @@ def revision_requirements(repo, revision):
     require(matrices, 'build revision is missing its shipping matrix')
     family_inputs = subprocess.check_output([
         'git', '-C', str(repo), 'ls-tree', '--name-only', revision, '--',
-        LING_EXPORTER, QWEN4_MOE_KIT, 'python/tools/lib/_fitq_aot.py', 'third_party/sparkinfer.lock.json'], text=True).splitlines()
+        LING_EXPORTER, QWEN4_MOE_KIT, EXPERT_PACKAGER, 'python/tools/lib/_fitq_aot.py', 'third_party/sparkinfer.lock.json'], text=True).splitlines()
     archive = subprocess.check_output(['git', '-C', str(repo), 'archive', revision, '--',
                                        'scripts/lib', 'examples/configs', 'cuteafd.config', *matrices,
                                        *policy['shared_inputs'], *family_inputs])

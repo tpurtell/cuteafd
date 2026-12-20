@@ -389,3 +389,6 @@ def test_flash_mxfp4_release_scope_uses_all_supported_spark_aliases(tmp_path, mo
     entry, = scope.requirements(ROOT, matrix, 'flash')
     assert entry['spark_experts'] == entry['experts'] == ['nemochonk_flash:mxfp4']
     assert entry['dual'] and entry['spark_tp'] == 2
+    geometry = json.loads(json.dumps(entry))['flash_reply_geometry']
+    assert tuple(geometry[k] for k in ('hidden', 'intermediate', 'experts', 'top_k')) == pack.GEOMETRIES['nemochonk_flash']
+    assert geometry['activation'] == pack.ACTIVATIONS['nemochonk_flash']
