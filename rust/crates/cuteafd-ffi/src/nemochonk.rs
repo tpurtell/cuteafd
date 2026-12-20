@@ -17,7 +17,7 @@
 
 use crate::programs::{Program, ProgramSpec, Programs, Scalar, PROGRAM_NAME_MAX};
 use crate::CuteafdDeviceBuffer as Buffer;
-use cuteafd_core::GqaRowIntKvLayout;
+use cuteafd_core::{BmsPageLayout, GqaBmsKvLayout, GqaRowIntKvLayout};
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 
@@ -233,10 +233,21 @@ pub enum NemoChonkKvFormat {
     I8,
     I8I4,
     I4,
+    // Target sparse readers only. Writers use the distinct open/seal ABI.
+    I4m,
+    I8I4m,
 }
 
 impl NemoChonkKvFormat {
     pub const ALL: [Self; 2] = [Self::Bf16, Self::Fp8];
+
+    pub const fn bms(self) -> Option<GqaBmsKvLayout> {
+        match self {
+            Self::I4m => Some(GqaBmsKvLayout::I4m),
+            Self::I8I4m => Some(GqaBmsKvLayout::I8I4m),
+            _ => None,
+        }
+    }
 
     const fn integer(self) -> Option<GqaRowIntKvLayout> {
         match self {
@@ -244,10 +255,14 @@ impl NemoChonkKvFormat {
             Self::I8 => Some(GqaRowIntKvLayout::I8),
             Self::I8I4 => Some(GqaRowIntKvLayout::I8I4),
             Self::I4 => Some(GqaRowIntKvLayout::I4),
+            Self::I4m | Self::I8I4m => Some(self.bms().unwrap().token_rows()),
         }
     }
 
     const fn program_tag(self) -> &'static str {
+        if let Some(layout) = self.bms() {
+            return layout.program_tag();
+        }
         if let Some(layout) = self.integer() {
             return layout.program_tag();
         }
@@ -258,6 +273,7 @@ impl NemoChonkKvFormat {
         match self {
             Self::Bf16 => "bf16",
             Self::Fp8 => "fp8",
+            Self::I4m | Self::I8I4m => self.bms().unwrap().label(),
             _ => self.integer().unwrap().label(),
         }
     }
@@ -289,6 +305,9 @@ impl NemoChonkKvFormat {
         }
         if page_size == 0 {
             return Err(NemoChonkError::Invalid("KV page_size must be positive"));
+        }
+        if let Some(layout) = self.bms() {
+            return Ok(BmsPageLayout::gqa_rows(layout, MQA_KV_HEADS, MQA_HEAD_DIM, MQA_HEAD_DIM, page_size).stride());
         }
         checked_mul(page_size, self.row_bytes(), "KV page_bytes")
     }
@@ -1678,6 +1697,9 @@ impl NemoChonkMqaDescriptor {
         slot_dtype: NemoChonkSlotDtype,
         live_rows: bool,
     ) -> Result<String> {
+        if kv_format.bms().is_some() {
+            return Err(NemoChonkError::Invalid("BMS requires open/seal writers"));
+        }
         kv_format.page_bytes(page_size)?;
         let live = if live_rows { "_live" } else { "" };
         Ok(format!(
@@ -1694,6 +1716,13 @@ impl NemoChonkMqaDescriptor {
         max_rows: usize,
         live_rows: bool,
     ) -> Result<String> {
+        if self.kv_format.bms().is_some()
+            && (selection != NemoChonkSelectionMode::Sparse
+                || !matches!((mode, max_rows),
+                    (NemoChonkMqaMode::Decode, DECODE_ROWS) | (NemoChonkMqaMode::Prefill, PREFILL_ROWS)))
+        {
+            return Err(NemoChonkError::Invalid("BMS requires sparse M64 decode or M4096 prefill"));
+        }
         if max_rows == 0 || (live_rows && mode != NemoChonkMqaMode::Decode) {
             return Err(NemoChonkError::Invalid(
                 "sparse_mqa requires positive max_rows and decode mode for live_rows",
@@ -7554,6 +7583,23 @@ mod tests {
                 "Python/Rust program inventory drift for {:?}",
                 cli_args
             );
+        }
+    }
+
+    #[test]
+    fn bms_readers_require_headers_and_refuse_plain_writes_and_wide_decode() {
+        use NemoChonkMqaMode::Decode;
+        use NemoChonkSelectionMode::Sparse;
+        for fmt in [NemoChonkKvFormat::I4m, NemoChonkKvFormat::I8I4m] {
+            assert!(NemoChonkKvFormat::parse(fmt.as_str()).is_err());
+            assert!(!NemoChonkKvFormat::ALL.contains(&fmt));
+            assert!(fmt.page_bytes(PAGE_SIZE).unwrap() > PAGE_SIZE * fmt.row_bytes());
+            assert!(fmt.page_bytes(PAGE_SIZE / 2).is_err());
+            assert!(NemoChonkMqaDescriptor::kv_write_program_name(
+                fmt, PAGE_SIZE, NemoChonkSlotDtype::Int64, false,
+            ).is_err());
+            let desc = NemoChonkMqaDescriptor::new(16, fmt, PAGE_SIZE, INDEX_TOPK).unwrap();
+            assert!(desc.attention_program_name(Decode, Sparse, WIDE_DECODE_ROWS, false).is_err());
         }
     }
 

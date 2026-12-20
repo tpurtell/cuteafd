@@ -736,7 +736,8 @@ def _add_mqa_programs(
     for kv_fmt in selected_kv:
         # The mixed K1 layout keeps its canonical colon in the manifest only.
         tag = kv_fmt.replace(":", "_")
-        for slot_dtype in SUPPORTED_SLOT_DTYPES:
+        # BMS uses the open/seal package, never a plain row writer.
+        for slot_dtype in (() if kv_fmt in BMS_FORMATS else SUPPORTED_SLOT_DTYPES):
             _add_with_live(
                 by_name,
                 kv_cache_write_suffix(tag, page_size=PAGE_SIZE, slot_dtype=slot_dtype),
@@ -826,6 +827,7 @@ def plan_programs(
     include_dense_mqa: bool = False,
     k1_only: bool = False,
     bms_writers_only: bool = False,
+    bms_only: bool = False,
 ) -> list[ProgramDescriptor]:
     """Build the complete, deduplicated, deterministically sorted program descriptor plan.
 
@@ -839,20 +841,28 @@ def plan_programs(
         prefill_rows=prefill_rows,
         max_context=max_context,
     )
-    if bms_writers_only:
+    if bms_only and bms_writers_only:
+        raise ValueError("select one BMS export scope")
+    if bms_writers_only or bms_only:
         if (k1_only or selected_kv != SUPPORTED_KV_FORMATS or include_dense_mqa or include_gdp_full
                 or core_view != "original" or prefill_rows != PREFILL_ROWS):
-            raise ValueError("BMS writer export requires default KV, core and prefill settings")
+            raise ValueError("BMS export requires default KV, core and prefill settings")
         if DECODE_ROWS not in caps:
             raise ValueError("BMS staging requires 64-row decode")
-        writers: dict[str, ProgramDescriptor] = {}
+        package: dict[str, ProgramDescriptor] = {}
         for fmt in BMS_FORMATS:
             for op in BMS_WRITERS:
                 _add_descriptor(
-                    writers, f"{op}_{fmt.replace(':', '_')}_p{PAGE_SIZE}", op,
+                    package, f"{op}_{fmt.replace(':', '_')}_p{PAGE_SIZE}", op,
                     {"kv_format": fmt, "page_size": PAGE_SIZE, "max_rows": PREFILL_ROWS},
                 )
-        return [writers[name] for name in sorted(writers)]
+        if bms_only:
+            for geometry in selected_geoms:
+                _add_mqa_programs(
+                    package, GEOMETRY_SPECS[geometry], BMS_FORMATS, (DECODE_ROWS,), prefill_rows,
+                    include_live=include_live, include_dense_mqa=False,
+                )
+        return [package[name] for name in sorted(package)]
     if k1_only:
         if prefill_rows != PREFILL_ROWS:
             raise ValueError(f"K1 requires {PREFILL_ROWS} prefill rows")
@@ -1283,7 +1293,7 @@ K1_BUILDERS = {
 def _builder_symbol(desc: ProgramDescriptor) -> tuple[str, str]:
     if desc.op in BMS_WRITERS:
         return "b12x.integration.cuteafd.gqa_bms_seal", BMS_WRITERS[desc.op]
-    builders = K1_BUILDERS if desc.params.get("kv_format") in K1_FORMATS else OP_BUILDER_SYMBOLS
+    builders = K1_BUILDERS if desc.params.get("kv_format") in K1_FORMATS + BMS_FORMATS else OP_BUILDER_SYMBOLS
     if desc.op not in builders:
         raise ValueError(f"unrecognized NemoChonk op {desc.op!r} for {desc.name!r}")
     return builders[desc.op]
@@ -1791,6 +1801,10 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="export only the offline i8, i8:i4 and i4 DSA writers and sparse readers (no serving support)",
     )
     selection.add_argument(
+        "--bms-only", action="store_true",
+        help="export offline target BMS writers and sparse readers (64-row decode, no serving support)",
+    )
+    selection.add_argument(
         "--bms-writers-only", action="store_true",
         help="export only the target i4m and i8:i4m open and seal writers (no reader or serving support)",
     )
@@ -1870,10 +1884,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             include_dense_mqa=args.include_dense_mqa,
             k1_only=args.k1_only,
             bms_writers_only=args.bms_writers_only,
+            bms_only=args.bms_only,
         )
         if args.k1_only:
             kv_formats = K1_FORMATS
-        elif args.bms_writers_only:
+        elif args.bms_writers_only or args.bms_only:
             kv_formats = BMS_FORMATS
             decode_caps = (DECODE_ROWS,)
     except ValueError as exc:

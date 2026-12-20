@@ -385,6 +385,7 @@ pub struct KvRows {
 
 impl KvRows {
     pub fn new(format: NemoChonkKvFormat, pages: usize, buffer: Buffer) -> Result<Self> {
+        ensure!(format.bms().is_none(), "NemoChonk BMS pages require separate prefix headers");
         let page_bytes = format.page_bytes(PAGE_SIZE)?;
         ensure!(
             pages > 0 && pages.checked_mul(page_bytes) == Some(buffer.bytes),
@@ -434,6 +435,7 @@ pub struct DsaPageLayout {
     owned_idx: Vec<Option<usize>>,
     pages: usize,
     kv_layout: GqaRowServingLayout,
+    pub(super) target_q_heads: usize,
     program: Option<NemoChonkKvFormat>,
     dsa: DsaPages,
     kv_page_bytes: usize,
@@ -502,6 +504,7 @@ impl DsaPageLayout {
             owned_idx,
             pages,
             kv_layout,
+            target_q_heads: cfg.n_heads,
             dsa,
             program,
             kv_page_bytes,

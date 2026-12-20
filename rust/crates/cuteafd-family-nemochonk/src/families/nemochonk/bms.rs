@@ -1,5 +1,5 @@
-//! Target DSA BMS writer package from the standalone NemoChonk exporter.
-//! The sparse reader and native MTP remain outside this package.
+//! Target DSA BMS writers and sparse readers from the standalone NemoChonk exporter.
+//! Native MTP uses a separate cache and is outside this package.
 use super::state::DsaPageLayout;
 use crate::shared::{
     bms_kernels::{bind_seals, SealOwner, SealPrograms},
@@ -9,7 +9,9 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{
     nemochonk::{
         bms::{bms_writer_names, bms_writer_suffix, BMS_OPEN_POINTERS},
-        FAMILY, MQA_HEAD_DIM, MQA_KV_HEADS, PREFILL_ROWS,
+        NemoChonkKvFormat, NemoChonkMqaDescriptor, NemoChonkMqaMode, NemoChonkSelectionMode,
+        NemoChonkSparseMqa, DECODE_ROWS, FAMILY, INDEX_TOPK, MQA_HEAD_DIM, MQA_KV_HEADS,
+        PAGE_SIZE, PREFILL_ROWS,
     },
     programs::{BoundProgram, Programs},
 };
@@ -73,6 +75,39 @@ impl<'a> WriterPackage<'a> {
         let open = device.run(|| programs.bound(&names[0], BMS_OPEN_POINTERS))?;
         Ok(Self { open, seals })
     }
+}
+
+/// DSA owns whole blocks even under TP2. Target attention always reads the
+/// full head count, unlike projection kernels and the optional draft stage.
+pub fn bind_target_reader<'a>(
+    device: Device<'a>,
+    programs: &'a Programs<'a>,
+    pages: &DsaPageLayout,
+    mode: NemoChonkMqaMode,
+    live: bool,
+) -> Result<NemoChonkSparseMqa<'a>> {
+    use cuteafd_core::GqaRowServingLayout;
+    ensure!(
+        std::ptr::eq(device.library, programs.library()),
+        "NemoChonk BMS reader device library mismatch"
+    );
+    let format = match pages.kv_layout() {
+        GqaRowServingLayout::I4m => NemoChonkKvFormat::I4m,
+        GqaRowServingLayout::I8I4m => NemoChonkKvFormat::I8I4m,
+        other => anyhow::bail!("unsupported NemoChonk BMS reader layout {other:?}"),
+    };
+    ensure!(
+        pages.kv_page_bytes() == format.page_bytes(PAGE_SIZE)?,
+        "NemoChonk BMS reader page stride differs from target"
+    );
+    let desc = NemoChonkMqaDescriptor::new(pages.target_q_heads, format, PAGE_SIZE, INDEX_TOPK)?;
+    let rows = match mode {
+        NemoChonkMqaMode::Decode => DECODE_ROWS,
+        NemoChonkMqaMode::Prefill => PREFILL_ROWS,
+    };
+    device.run(|| Ok(NemoChonkSparseMqa::bind(
+        programs, desc, mode, NemoChonkSelectionMode::Sparse, rows, live,
+    )?))
 }
 
 #[cfg(test)]
@@ -151,6 +186,57 @@ mod tests {
                     reject(&entries, &bad, name, path)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires NEMOCHONK_BMS_MANIFEST from --all --bms-only"]
+    fn bms_target_sparse_readers_match_compiled_pages() -> Result<()> {
+        use crate::families::nemochonk::options::tests::{flash_config, nano_config};
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use NemoChonkMqaMode::{Decode, Prefill};
+        use serde_json::{json, Value};
+
+        let path = std::env::var("NEMOCHONK_BMS_MANIFEST")?;
+        let manifest: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        let entries = manifest["programs"].as_array().context("missing program list")?;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let device = Device { library: &library, id: 0 };
+        fixture.register_programs(&library, entries)?;
+        let attach = |records: &[Value]| {
+            library.programs()?.with_manifest_value(json!({"programs": records}))
+        };
+        let programs = attach(entries)?;
+        for cfg in [nano_config(), flash_config()] {
+            for format in [I4m, I8I4m] {
+                let pages = DsaPageLayout::new(&cfg, 1, 2, format, 3)?;
+                let writers = WriterPackage::bind(device, &programs, &pages)?;
+                for (mode, live) in [(Decode, false), (Decode, true), (Prefill, false)] {
+                    let reader = bind_target_reader(device, &programs, &pages, mode, live)?;
+                    assert_eq!(reader.layout.num_q_heads, cfg.n_heads);
+                    assert_eq!(reader.layout.kv_format.bms(), format.bms_layout());
+                    assert_eq!(reader.layout.page_bytes, writers.seals.owner.geometry().page.stride());
+                }
+                assert!(bind_target_reader(device, &programs, &pages, Prefill, true).is_err());
+            }
+        }
+        let pages = DsaPageLayout::new(&nano_config(), 0, 1, I4m, 3)?;
+        let index = entries.iter().position(|e| e["name"] == "nemochonk_sparse_mqa_i4m_decode_h16_m64")
+            .context("missing Nano i4m decode")?;
+        for (path, value) in [
+            ("/geometry/page_bytes", json!(288 * PAGE_SIZE)),
+            ("/pointers/1/shape", json!("[num_cache_pages,64,288]")),
+            ("/scalars/1/type", json!("int32")),
+        ] {
+            let mut bad = entries.clone();
+            *bad[index].pointer_mut(path).unwrap() = value;
+            let invalid = attach(&bad)?;
+            fixture.record_program_loads(&library)?;
+            assert!(bind_target_reader(device, &invalid, &pages, Decode, false).is_err(), "{path}");
+            assert!(fixture.loaded_programs(&library, entries)?.is_empty());
         }
         Ok(())
     }

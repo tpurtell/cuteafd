@@ -15,10 +15,13 @@ pub const BMS_OPEN_POINTERS: &[&str] = &["k", "v", "kv_cache", "staging", "physi
 
 /// Check metadata that is lost when the manifest is reduced to ProgramSpec.
 /// The family binder checks native scalar kinds and geometry with SealOwner.
-pub(crate) fn validate_bms_writer(name: &str, entry: &serde_json::Value) -> anyhow::Result<()> {
+pub(crate) fn validate_bms_entry(name: &str, entry: &serde_json::Value) -> anyhow::Result<()> {
     use crate::programs::validate_typed_record_operands;
     use cuteafd_core::BmsPageLayout;
 
+    if name.starts_with("nemochonk_sparse_mqa_i4m_") || name.starts_with("nemochonk_sparse_mqa_i8_i4m_") {
+        return validate_reader(name, entry);
+    }
     if !name.starts_with("nemochonk_bms_") {
         return Ok(());
     }
@@ -90,4 +93,46 @@ pub(crate) fn validate_bms_writer(name: &str, entry: &serde_json::Value) -> anyh
         ],
         scalars,
     )
+}
+
+fn validate_reader(name: &str, entry: &serde_json::Value) -> anyhow::Result<()> {
+    use super::NemoChonkKvFormat;
+    let format = if name.starts_with("nemochonk_sparse_mqa_i4m_") {
+        NemoChonkKvFormat::I4m
+    } else {
+        NemoChonkKvFormat::I8I4m
+    };
+    let params = &entry["params"];
+    let g = &entry["geometry"];
+    let live = name.ends_with("_live");
+    anyhow::ensure!(
+        entry["family"] == FAMILY && entry["op"] == "sparse_mqa"
+            && entry.get("card_plans").is_none()
+            && params["kv_format"] == format.as_str()
+            && g["tile_n"] == 64
+            && ["kv_format", "num_q_heads", "mode", "max_rows", "page_size", "selection_mode",
+                "topk", "num_splits"].iter().all(|&k| params[k] == g[k])
+            && [params, g].iter().all(|v| v.get("live_rows").map_or(!live, |l| l == live)),
+        "{name}: invalid BMS sparse reader descriptor"
+    );
+    let heads = g["num_q_heads"].as_u64().ok_or_else(|| anyhow::anyhow!("{name}: missing heads"))?;
+    let rows = format!("[rows,{heads},{MQA_HEAD_DIM}]");
+    let pool = format!("[num_cache_pages,{}]", format.page_bytes(PAGE_SIZE)?);
+    let mut pointers = vec![
+        ("query", "bfloat16", rows.as_str(), "in"),
+        ("kv_cache", "uint8", &pool, "in"),
+        ("block_table", "int32", "[table_batch,table_width]", "in"),
+        ("request_ids", "int32", "[rows]", "in"),
+        ("topk_indices", "int32", "[rows,topk_width]", "in"),
+        ("cache_seqlens", "int32", "[rows]", "in"),
+        ("output", "bfloat16", &rows, "out"),
+        ("scratch", "uint8", "[nemochonk_sparse_mqa_scratch_bytes]", "scratch"),
+    ];
+    if live {
+        pointers.push((crate::LIVE_ROWS_POINTER, "int32", "[1]", "in"));
+    }
+    crate::programs::validate_typed_record_operands(name, entry, &pointers, &[
+        ("rows", "int32"), ("num_cache_pages", "int64"), ("table_batch", "int32"),
+        ("table_width", "int32"), ("topk_width", "int32"), ("sm_scale", "float32"),
+    ])
 }

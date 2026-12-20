@@ -1292,3 +1292,27 @@ def test_target_bms_writer_export_matches_compiled_contract(tmp_path):
     for incompatible in (["--k1-only"], ["--kv-format", "i4"], ["--decode-rows", "128"], ["--include-dense-mqa"]):
         with pytest.raises(SystemExit):
             exporter.main([*args, *incompatible])
+
+
+def test_target_bms_sparse_export(tmp_path):
+    path = tmp_path / "bms.json"
+    args = ["--all", "--bms-only", "--dry-run", "--manifest", str(path)]
+    exporter.main(args)
+    manifest = json.loads(path.read_text())
+    assert manifest["capacities"]["decode_rows"] == 64
+    plan = exporter.plan_programs(geometries="all", bms_only=True)
+    assert [p["name"] for p in manifest["programs"]] == [d.name for d in plan]
+    assert len(plan) == 24
+    readers = [d for d in plan if d.op == "sparse_mqa"]
+    assert {(d.params["kv_format"], d.params["num_q_heads"], d.max_rows, d.live_rows)
+            for d in readers} == {
+        (fmt, h, rows, live) for fmt in ("i4m", "i8:i4m") for h in (8, 16, 32)
+        for rows, live in ((64, False), (64, True), (4096, False))
+    }
+    assert all(d.op in exporter.BMS_WRITERS or d.op == "sparse_mqa" for d in plan)
+    assert set(exporter.required_builder_symbols(readers)) == {
+        ("b12x.integration.cuteafd.nemochonk_attn", "_compile_sparse_mqa")
+    }
+    for incompatible in (["--bms-writers-only"], ["--decode-rows", "128"], ["--include-dense-mqa"]):
+        with pytest.raises(SystemExit):
+            exporter.main([*args, *incompatible])
