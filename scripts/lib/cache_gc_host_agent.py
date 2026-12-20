@@ -163,7 +163,7 @@ REMOTE_TMP_MIN_AGE_HOURS = 48.0
 REMOTE_VAR_TMP_MIN_AGE_HOURS = 72.0
 REMOTE_WORKTREE_EXTRA_MIN_AGE_HOURS = 72.0
 REMOTE_UNIT_MIN_AGE_HOURS = 336.0  # 14 days
-BUILD_CACHE_NOATIME_MIN_AGE_HOURS = 24.0
+BUILD_CACHE_NOATIME_MIN_AGE_HOURS = 72.0
 WORK_SCRATCH_MIN_AGE_HOURS = 24.0
 WIP_SLOT_META_MIN_AGE_HOURS = 48.0
 REMOTE_TMP_ALLOWED_RE = re.compile(
@@ -269,11 +269,13 @@ _O_NOATIME = getattr(os, 'O_NOATIME', 0)
 _ROOT_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | _O_CLOEXEC
 _DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _O_CLOEXEC
 _PATH_DIR_OPEN_FLAGS = (_O_PATH or os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW | _O_CLOEXEC
+_PATH_FILE_OPEN_FLAGS = (_O_PATH or os.O_RDONLY) | os.O_NOFOLLOW | os.O_NONBLOCK | _O_CLOEXEC
 _LOCK_OPEN_FLAGS = os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW | _O_CLOEXEC
 _LOCK_OPEN_RDONLY_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | _O_CLOEXEC
 _LOCK_CREATE_FLAGS = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW | _O_CLOEXEC
 _PROC_MOUNTINFO_PATH = '/proc/self/mountinfo'
 _PROC_MOUNTS_PATH = '/proc/mounts'
+_PROC_NET_UNIX_PATH = '/proc/net/unix'
 _MOUNT_OCTAL_RE = re.compile(r'\\([0-7]{3})')
 RELATIME_ATIME_LAG_SECS = 86400.0
 
@@ -1926,6 +1928,70 @@ def _find_busy_path(target: Path, busy_map: dict[Path, set[int]], *, ignore_pids
         if inside(bpath, target) and (pids - ignored):
             return bpath
     return None
+
+
+def _load_live_unix_socket_paths(
+    proc_root: str | Path | None = None,
+) -> tuple[frozenset[Path] | None, str]:
+    """Parse ``/proc/net/unix`` and return ``(live_filesystem_socket_paths, err_reason)``.
+
+    Extracts the 8th+ path column from every socket row, ignoring empty paths,
+    abstract sockets starting with ``@``, and non-absolute paths. Records both
+    normalized lexical paths and safely resolved ``realpath`` forms.
+
+    Fails closed (returns ``(None, 'unix_sockets_unreadable:...')``) if the file
+    cannot be read.
+    """
+    unix_path = (
+        (Path(proc_root) / 'net' / 'unix')
+        if proc_root is not None
+        else Path(_PROC_NET_UNIX_PATH)
+    )
+    try:
+        text = unix_path.read_text(encoding='utf-8', errors='replace')
+    except OSError as error:
+        return None, f'unix_sockets_unreadable:{error}'
+
+    paths: set[Path] = set()
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip('\r\n')
+        if not line.strip():
+            continue
+        parts = line.split(None, 7)
+        if len(parts) < 8:
+            continue
+        if parts[0].lower() == 'num':
+            continue
+        sock_raw = parts[7]
+        if not sock_raw or sock_raw.startswith('@') or not sock_raw.startswith('/'):
+            continue
+        norm_str = os.path.normpath(sock_raw)
+        if not norm_str.startswith('/'):
+            continue
+        paths.add(Path(norm_str))
+        try:
+            real_str = os.path.realpath(norm_str)
+        except OSError:
+            real_str = ''
+        if real_str and real_str.startswith('/'):
+            paths.add(Path(real_str))
+    return frozenset(paths), ''
+
+
+def _find_live_unix_socket_reason(
+    entry: Path,
+    live_unix_sockets: frozenset[Path] | set[Path] | None,
+    unix_sockets_err: str = '',
+) -> str:
+    """Return refusal reason if a live filesystem unix socket lies under (or equals) ``entry``."""
+    if unix_sockets_err or live_unix_sockets is None:
+        return unix_sockets_err or 'unix_sockets_unreadable'
+    real_entry = real(entry)
+    norm_entry = Path(os.path.normpath(str(entry)))
+    for sock_path in sorted(live_unix_sockets):
+        if inside(sock_path, real_entry) or (norm_entry != real_entry and inside(sock_path, norm_entry)):
+            return f'live_unix_socket_in_use:{sock_path}'
+    return ''
 
 
 def held_lock_inodes() -> set[int]:
@@ -5970,7 +6036,7 @@ def _inspect_build_cache_mount_atime(
     Returns ``(error_reason, atime_lag_secs)``:
     - Unreadable ``lstat`` or unreadable mount options -> fail-closed non-empty error reason.
     - ``noatime`` -> ``('', None)`` signaling ``mtime``-only fallback with conservative floor
-      ``BUILD_CACHE_NOATIME_MIN_AGE_HOURS`` (24h) plus full ``/proc``, running-container mount,
+      ``BUILD_CACHE_NOATIME_MIN_AGE_HOURS`` (72h) plus full ``/proc``, running-container mount,
       Cargo ``.package-cache*`` flock, and active PeerSwarm job/lease checks.
     - Explicit ``strictatime`` (without ``relatime`` or ``lazytime``) -> ``('', 0.0)``.
     - ``relatime``, ``lazytime``, or unspecified/default Linux mount options ->
@@ -6618,6 +6684,59 @@ def _measure_kept_bytes(
     return total
 
 
+def _check_cuteafd_snapshot_at(dir_fd: int) -> str:
+    """Verify descriptor ``dir_fd`` directly contains CuteAFD snapshot markers (G13a).
+
+    Requires BOTH direct ``peerswarm.toml`` (regular file, O_NOFOLLOW) AND direct
+    ``scripts`` (directory, O_NOFOLLOW) on the same filesystem device. Returns ``''``
+    when valid, else ``'not_cuteafd_snapshot'``.
+    """
+    try:
+        dir_st = os.fstat(dir_fd)
+    except OSError:
+        return 'not_cuteafd_snapshot'
+    if not stat.S_ISDIR(dir_st.st_mode):
+        return 'not_cuteafd_snapshot'
+    try:
+        toml_fd = os.open('peerswarm.toml', _PATH_FILE_OPEN_FLAGS, dir_fd=dir_fd)
+    except OSError:
+        return 'not_cuteafd_snapshot'
+    try:
+        toml_st = os.fstat(toml_fd)
+        if not stat.S_ISREG(toml_st.st_mode) or toml_st.st_dev != dir_st.st_dev:
+            return 'not_cuteafd_snapshot'
+    except OSError:
+        return 'not_cuteafd_snapshot'
+    finally:
+        os.close(toml_fd)
+
+    try:
+        scripts_fd = os.open('scripts', _PATH_DIR_OPEN_FLAGS, dir_fd=dir_fd)
+    except OSError:
+        return 'not_cuteafd_snapshot'
+    try:
+        scripts_st = os.fstat(scripts_fd)
+        if not stat.S_ISDIR(scripts_st.st_mode) or scripts_st.st_dev != dir_st.st_dev:
+            return 'not_cuteafd_snapshot'
+    except OSError:
+        return 'not_cuteafd_snapshot'
+    finally:
+        os.close(scripts_fd)
+    return ''
+
+
+def _check_cuteafd_snapshot_path(entry: Path) -> str:
+    """Path wrapper around ``_check_cuteafd_snapshot_at`` using O_NOFOLLOW."""
+    try:
+        dir_fd = os.open(entry, _PATH_DIR_OPEN_FLAGS)
+    except OSError:
+        return 'not_cuteafd_snapshot'
+    try:
+        return _check_cuteafd_snapshot_at(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
 def _scan_protected_content_markers(
     entry: Path,
     *,
@@ -6625,10 +6744,10 @@ def _scan_protected_content_markers(
     max_depth: int = _CONTENT_MARKER_SCAN_MAX_DEPTH,
     max_entries: int = _CONTENT_MARKER_SCAN_MAX_ENTRIES,
 ) -> str:
-    """Refuse directories holding model weights/cards, SparkNest seals, venvs, or active job artifacts.
+    """Refuse directories holding nested .git metadata, model weights/cards, SparkNest seals, venvs, or active job artifacts.
 
     Uses ``O_NOFOLLOW`` descriptor-bound traversal bounded to ``entry``'s ``st_dev`` and fails
-    closed on unreadable directories or entry-cap overflow so checkpoints/seals are never missed.
+    closed on unreadable directories or entry-cap overflow so nested repos/checkpoints/seals are never missed.
     """
     try:
         top_st = os.lstat(entry)
@@ -6663,6 +6782,9 @@ def _scan_protected_content_markers(
                         return 'protected: content_marker_scan_limit_exceeded'
                     name = de.name
                     low = name.lower()
+                    # Any nested (or top-level) .git entry (file, directory, or symlink) at any scanned depth.
+                    if name == '.git':
+                        return 'protected: nested_git_metadata:.git'
                     # Weights / checkpoints at any scanned depth.
                     if low.endswith(_WEIGHT_FILE_SUFFIXES) or (low.startswith('pytorch_model') and low.endswith('.bin')):
                         return f'protected: model_weight_file:{name}'
@@ -6997,6 +7119,12 @@ def _open_secondary_candidate_fd(root_fd: int, root: Path, path: Path, kind: str
                     os.close(target_fd)
                     os.close(parent_fd)
                     return None, child_name, None, None, ancestor_inodes, [], set(), {}, f'cannot_stat_git:{error}'
+            if kind == 'remote_worktree_extra':
+                snap_err = _check_cuteafd_snapshot_at(target_fd)
+                if snap_err:
+                    os.close(target_fd)
+                    os.close(parent_fd)
+                    return None, child_name, None, None, ancestor_inodes, [], set(), {}, snap_err
             if kind == 'remote_unit':
                 lfd, _, lreason = _acquire_flock_at(
                     target_fd, 'launch.lock', create_if_missing=False, label=f'{child_name}/launch.lock',
@@ -10994,7 +11122,7 @@ def _resolve_remote_worktree_extra_roots(
     real_tmp_root: Path | None = None,
     real_var_tmp_root: Path | None = None,
 ) -> list[Path]:
-    """Validate and resolve remote worktrees.extra_roots (G13) without aliasing system/cache/state roots."""
+    """Validate and resolve explicit remote_nogit_gc_roots (G13a) without aliasing system/cache/state roots."""
     forbidden_exact: set[Path] = {Path('/'), Path('/tmp'), Path('/var/tmp')}
     try:
         forbidden_exact.add(real(Path.home()))
@@ -12102,12 +12230,18 @@ def _plan_host_filesystem(
                 kept.append(cand_m)
 
     # 10. G5 / G6 / G8: Strictly guarded secondary roots (legacy ~/.cache/cuteafd, remote work/scratch,
-    #     remote NOGIT peers/*/tasks/*, remote /tmp + /var/tmp scratch, remote worktrees.extra_roots,
+    #     remote NOGIT peers/*/tasks/*, remote /tmp + /var/tmp scratch, remote_nogit_gc_roots,
     #     and work/data/remote-units TTL).
     live_remote_unit_refs = [
         r for r in active_refs
         if not str(r.get('label') or '').startswith(('wip_slot:', 'active_item:', 'active_review:', 'active_merge:'))
     ]
+    _unix_sockets_cache: list[tuple[frozenset[Path] | None, str]] = []
+
+    def _get_live_unix_sockets() -> tuple[frozenset[Path] | None, str]:
+        if not _unix_sockets_cache:
+            _unix_sockets_cache.append(_load_live_unix_socket_paths())
+        return _unix_sockets_cache[0]
 
     def eval_secondary_candidate(
         entry: Path,
@@ -12156,6 +12290,10 @@ def _plan_host_filesystem(
             gmode = _lstat_mode(entry / '.git')
             if gmode is not None:
                 cand.reasons.append('has_git_metadata')
+        if kind == 'remote_worktree_extra':
+            snap_err = _check_cuteafd_snapshot_path(entry)
+            if snap_err:
+                cand.reasons.append(snap_err)
         if kind == 'remote_unit':
             unit_ok, unit_base = _parse_remote_unit_entry(entry.name, is_dir=is_entry_dir)
             if not unit_ok or not (is_entry_dir or stat.S_ISREG(st_e.st_mode)):
@@ -12210,6 +12348,11 @@ def _plan_host_filesystem(
         bpath = _find_busy_path(entry, busy_paths, ignore_pids=ignore_busy_pids)
         if bpath is not None:
             cand.reasons.append(f'in_use_by_process:{bpath}')
+        if kind in ('remote_tmp', 'remote_var_tmp', 'remote_worktree_extra'):
+            live_unix_socks, unix_socks_err = _get_live_unix_sockets()
+            unix_r = _find_live_unix_socket_reason(entry, live_unix_socks, unix_socks_err)
+            if unix_r:
+                cand.reasons.append(unix_r)
 
         if kind == 'remote_unit':
             if is_entry_dir:
@@ -12273,7 +12416,16 @@ def _plan_host_filesystem(
             active_tag = f'active_item:#{active_hits[0]}'
             if active_tag not in cand.reasons:
                 cand.reasons.append(active_tag)
-        if kind in ('remote_worktree_extra', 'remote_var_tmp') and cand_ids:
+        if kind == 'remote_worktree_extra':
+            if item_policy is None:
+                cand.reasons.append('protected: item_policy_unavailable')
+            else:
+                closed_hits = sorted(cand_ids & closed_item_ids)
+                if not closed_hits:
+                    cand.reasons.append('protected: worktree_extra_requires_closed_item_id')
+                else:
+                    sec_meta['item_id'] = closed_hits[0]
+        elif kind == 'remote_var_tmp' and cand_ids:
             if item_policy is None:
                 cand.reasons.append('protected: item_policy_unavailable')
             else:
@@ -12435,7 +12587,7 @@ def _plan_host_filesystem(
             )
             (kept if cand.reasons else reclaimable).append(cand)
 
-    # 10f. G13a: Remote worktrees.extra_roots (NOGIT, same-UID, >=72h, content-guarded).
+    # 10f. G13a: Explicit remote_nogit_gc_roots (CuteAFD snapshot, closed item ID, NOGIT + no nested .git, same-UID, >=72h).
     for wt_extra_root in real_wt_extra_roots:
         try:
             wt_entries = sorted(wt_extra_root.iterdir())
@@ -14286,6 +14438,10 @@ def run_host_agent(payload: dict) -> dict:
         int(x) for x in ((item_policy or {}).get('open_item_ids') or ())
         if str(x).strip().isdigit()
     }
+    closed_item_ids: set[int] = {
+        int(x) for x in ((item_policy or {}).get('closed_item_ids') or ())
+        if str(x).strip().isdigit()
+    }
 
     # 1. Load & strictly validate host evidence-pins.json + coordinator pins.
     present_build_caches = _discover_present_build_caches(cache_root)
@@ -15664,6 +15820,15 @@ def run_host_agent(payload: dict) -> dict:
                                 'bytes': cand.allocated, 'reasons': [f'rechecked:{proc_busy}'], 'meta': cand.meta,
                             })
                             continue
+                        if cand.kind in ('remote_tmp', 'remote_var_tmp', 'remote_worktree_extra'):
+                            fresh_unix_socks, fresh_unix_err = _load_live_unix_socket_paths()
+                            unix_r = _find_live_unix_socket_reason(cand.path, fresh_unix_socks, fresh_unix_err)
+                            if unix_r:
+                                kept_out.append({
+                                    'kind': cand.kind, 'target': str(cand.path), 'rel': cand.rel,
+                                    'bytes': cand.allocated, 'reasons': [f'rechecked:{unix_r}'], 'meta': cand.meta,
+                                })
+                                continue
 
                         # I3 + N1: Descriptor-bound scan_fd with created lock inodes & parent mtime compensation!
                         is_early_reclaim = bool(cand.meta.get('early_reclaim'))
@@ -15743,9 +15908,27 @@ def run_host_agent(payload: dict) -> dict:
 
                         # Re-verify clone-base, sealed-successor, content markers, wip-slots, and git-checkout invariants right before removal.
                         re_extra_reason = ''
-                        if cand.kind in (
-                            'ad_hoc_cache', 'remote_task_snapshot', 'remote_var_tmp', 'remote_worktree_extra',
-                        ) or (cand.kind == 'remote_unit' and target_fd is not None):
+                        if cand.kind == 'remote_worktree_extra':
+                            if item_policy is None:
+                                re_extra_reason = 'protected: item_policy_unavailable'
+                            else:
+                                re_ids = _extract_candidate_item_ids(cand.path.name)
+                                if re_ids & open_item_ids:
+                                    re_extra_reason = f'active_open_item:#{sorted(re_ids & open_item_ids)[0]}'
+                                elif re_ids & active_item_ids:
+                                    re_extra_reason = f'active_item:#{sorted(re_ids & active_item_ids)[0]}'
+                                elif not (re_ids & closed_item_ids):
+                                    re_extra_reason = 'protected: worktree_extra_requires_closed_item_id'
+                            if not re_extra_reason and target_fd is not None:
+                                re_extra_reason = _check_cuteafd_snapshot_at(target_fd)
+                            if not re_extra_reason:
+                                re_extra_reason = _scan_protected_content_markers(cand.path, kind=cand.kind)
+                        elif cand.kind == 'remote_unit':
+                            if active_job_unit_bases is None:
+                                re_extra_reason = 'protected: active_job_units_unavailable'
+                            elif target_fd is not None:
+                                re_extra_reason = _scan_protected_content_markers(cand.path, kind=cand.kind)
+                        elif cand.kind in ('ad_hoc_cache', 'remote_task_snapshot', 'remote_var_tmp'):
                             re_extra_reason = _scan_protected_content_markers(cand.path, kind=cand.kind)
                         elif cand.kind == 'wip_slot_meta':
                             c_slot_m = str(cand.meta.get('slot') or '')

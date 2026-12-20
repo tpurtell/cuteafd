@@ -167,8 +167,10 @@ intake_owner_logins = ["tpurtell"]
 
 [worktrees]
 post_create_hook = "scripts/dev/submodule-init-local"
-# Monitor legacy worktree folder in `peerswarm disk` / `peerswarm gc`
+# Monitor legacy worktree folder in `peerswarm disk` / `peerswarm gc` (monitoring-only, never a delete scope)
 extra_roots = ["~/Developer/cute-worktrees"]
+# Explicit delete opt-in for remote-host stale NOGIT CuteAFD snapshot GC (G13a)
+remote_nogit_gc_roots = ["~/Developer/cute-worktrees"]
 
 [caches]
 subdir = "caches"

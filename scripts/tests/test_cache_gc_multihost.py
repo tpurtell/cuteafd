@@ -3684,21 +3684,22 @@ def test_build_cache_atime_readonly_hit_container_mount_and_live_process(relatim
 
 
 def test_build_cache_noatime_mount_and_unreadable_mountinfo_fail_closed(cluster, monkeypatch):
-    """Review #1808 I-A (b) + #1050 G12:
+    """Review #1808 I-A (b) + #1050 G12 (Review #3663 NIT 3):
     - noatime in /proc/self/mountinfo (field 6 OR field 10 super-opts, incl. Btrfs subvol st_dev mismatch)
-      or /proc/mounts falls back cleanly to directory-tree max mtime with conservative >=24h floor
-      (`atime_mode == 'noatime_mtime_fallback'`), keeping fresh stores (<24h mtime even at
-      `older_than_hours=3`) while allowing stale idle stores (>=24h mtime) to clear safely;
+      or /proc/mounts falls back cleanly to directory-tree max mtime with conservative >=72h floor
+      (`atime_mode == 'noatime_mtime_fallback'`), keeping stores <72h mtime (e.g. 48h even at
+      `older_than_hours=3`) while allowing stale idle stores (>=72h mtime) to clear safely;
     - Missing /proc/self/mountinfo falls back to /proc/mounts (both noatime and relatime);
     - Both unreadable STILL fails closed with `mount_options_unreadable`;
-    - Phase-3 apply recheck catches a remount to noatime for a store <24h old (valid under
-      relatime 3h cutoff with old atime, rejected under noatime 24h mtime floor with `rechecked_used_again`)."""
+    - Phase-3 apply recheck catches a remount to noatime for a store <72h old (valid under
+      relatime 3h cutoff with old atime, rejected under noatime 72h mtime floor with `rechecked_used_again`)."""
     root = cluster['raptor_cache']
     real_root = agent.real(root)
-    sc_file = _make_file(root / 'sccache/a/obj.o', age=OLD_TS)
-    exp_file = _make_file(root / 'export-cache/e.bin', age=OLD_TS)
-    _backdate_tree(root / 'sccache', age=OLD_TS)
-    _backdate_tree(root / 'export-cache', age=OLD_TS)
+    ts_80h = NOW_TS - 80.0 * 3600.0
+    sc_file = _make_file(root / 'sccache/a/obj.o', age=ts_80h)
+    exp_file = _make_file(root / 'export-cache/e.bin', age=ts_80h)
+    _backdate_tree(root / 'sccache', age=ts_80h)
+    _backdate_tree(root / 'export-cache', age=ts_80h)
     fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_noatime', cluster['tmp'] / 'dk_noatime.json', [])
 
     def _run_agent(mode: str, *, older_than_hours: float = 24.0, approved_paths=None, approved_inodes=None) -> dict:
@@ -3723,10 +3724,10 @@ def test_build_cache_noatime_mount_and_unreadable_mountinfo_fail_closed(cluster,
     monkeypatch.setattr(agent, '_PROC_MOUNTINFO_PATH', str(fake_mi))
     monkeypatch.setattr(agent, '_PROC_MOUNTS_PATH', str(fake_mounts))
 
-    # 1. noatime in mountinfo field 6 (Btrfs subvol mismatched dev) with stale mtime (>=24h):
-    #    reclaimable via `noatime_mtime_fallback`, while a fresh store (<24h mtime) is kept even at 3h!
-    ts_12h = NOW_TS - 12.0 * 3600.0
-    os.utime(exp_file, (OLD_TS, ts_12h), follow_symlinks=False)
+    # 1. noatime in mountinfo field 6 (Btrfs subvol mismatched dev) with stale mtime (>=72h):
+    #    reclaimable via `noatime_mtime_fallback`, while a 48h store (<72h mtime) is kept even at 3h!
+    ts_48h = NOW_TS - 48.0 * 3600.0
+    os.utime(exp_file, (ts_80h, ts_48h), follow_symlinks=False)
     fake_mi.write_text(
         f'45 1 0:35 / / rw,relatime shared:1 - ext4 /dev/root rw\n'
         f'268 45 0:50 /dev {real_root} rw,noatime shared:232 - btrfs /dev/nvme0n1p1 rw,nodatasum\n',
@@ -3736,13 +3737,13 @@ def test_build_cache_noatime_mount_and_unreadable_mountinfo_fail_closed(cluster,
     assert res_noatime['status'] == 'ok'
     assert [c['rel'] for c in res_noatime['candidates']] == ['sccache']
     assert res_noatime['candidates'][0]['meta']['atime_mode'] == 'noatime_mtime_fallback'
-    assert res_noatime['candidates'][0]['meta']['min_age_hours'] == 24.0
+    assert res_noatime['candidates'][0]['meta']['min_age_hours'] == 72.0
     kept_map = {k['rel']: k for k in res_noatime['kept'] if k['kind'] == 'build_cache'}
     assert set(kept_map.keys()) == {'export-cache'}
     assert 'within_grace_window' in kept_map['export-cache']['reason_keys']
     assert all(agent.REASON_KEY_RE.fullmatch(rk) for rk in kept_map['export-cache']['reason_keys'])
 
-    # 2. noatime in mountinfo field 10 super-options also activates noatime mtime fallback (24h floor)!
+    # 2. noatime in mountinfo field 10 super-options also activates noatime mtime fallback (72h floor)!
     fake_mi.write_text(
         f'268 45 0:50 / {real_root} rw,relatime shared:232 - ext4 /dev/sda1 rw,noatime\n',
         encoding='utf-8',
@@ -3750,12 +3751,13 @@ def test_build_cache_noatime_mount_and_unreadable_mountinfo_fail_closed(cluster,
     res_super = _run_agent('plan', older_than_hours=3.0)
     assert [c['rel'] for c in res_super['candidates']] == ['sccache']
     assert res_super['candidates'][0]['meta']['atime_mode'] == 'noatime_mtime_fallback'
+    assert res_super['candidates'][0]['meta']['min_age_hours'] == 72.0
     assert any(
         k['rel'] == 'export-cache' and 'within_grace_window' in k['reason_keys']
         for k in res_super['kept'] if k['kind'] == 'build_cache'
     )
 
-    # 3. Missing mountinfo -> fallback to /proc/mounts with noatime -> same 24h mtime fallback!
+    # 3. Missing mountinfo -> fallback to /proc/mounts with noatime -> same 72h mtime fallback!
     fake_mi.unlink()
     fake_mounts.write_text(
         f'/dev/root / ext4 rw,relatime 0 0\n'
@@ -3765,13 +3767,14 @@ def test_build_cache_noatime_mount_and_unreadable_mountinfo_fail_closed(cluster,
     res_fb_noatime = _run_agent('plan', older_than_hours=3.0)
     assert [c['rel'] for c in res_fb_noatime['candidates']] == ['sccache']
     assert res_fb_noatime['candidates'][0]['meta']['atime_mode'] == 'noatime_mtime_fallback'
+    assert res_fb_noatime['candidates'][0]['meta']['min_age_hours'] == 72.0
     assert any(
         k['rel'] == 'export-cache' and 'within_grace_window' in k['reason_keys']
         for k in res_fb_noatime['kept'] if k['kind'] == 'build_cache'
     )
 
     # 4. Missing mountinfo -> fallback to /proc/mounts with relatime -> both idle caches reclaimable when old!
-    _backdate_tree(root / 'export-cache', age=OLD_TS)
+    _backdate_tree(root / 'export-cache', age=ts_80h)
     fake_mounts.write_text(
         f'/dev/nvme0n1p1 {real_root} btrfs rw,relatime,ssd 0 0\n',
         encoding='utf-8',
@@ -3788,12 +3791,11 @@ def test_build_cache_noatime_mount_and_unreadable_mountinfo_fail_closed(cluster,
         for k in res_unreadable['kept'] if k['kind'] == 'build_cache'
     )
 
-    # 6. Phase-3 apply recheck catches a remount to noatime right before clearing when mtime < 24h!
-    #    Under relatime with older_than_hours=3.0, mtime=12h & atime=30h (< now - 27h) passes plan,
-    #    then remounting to noatime enforces the 24h mtime floor and rejects with rechecked_used_again!
-    ts_30h = NOW_TS - 30.0 * 3600.0
-    _backdate_tree(root / 'sccache', age=ts_30h)
-    os.utime(sc_file, (ts_30h, ts_12h), follow_symlinks=False)
+    # 6. Phase-3 apply recheck catches a remount to noatime right before clearing when mtime < 72h!
+    #    Under relatime with older_than_hours=3.0, mtime=48h & atime=48h (< now - 27h) passes plan,
+    #    then remounting to noatime enforces the 72h mtime floor and rejects with rechecked_used_again!
+    _backdate_tree(root / 'sccache', age=ts_48h)
+    os.utime(sc_file, (ts_48h, ts_48h), follow_symlinks=False)
     st_sc = os.lstat(root / 'sccache')
     fake_mi.write_text(
         f'268 45 0:50 / {real_root} rw,relatime shared:232 - ext4 /dev/sda1 rw\n',
@@ -15347,44 +15349,44 @@ def test_g11_remote_var_tmp_sweep_72h_uid_symlink_fd_and_content_markers(cluster
         assert (remote_var_tmp / dname / rel_m).is_file(), dname
 
 
-def test_g12_noatime_build_cache_mtime_fallback_flock_mount_fd_and_24h_floor(cluster, monkeypatch):
-    """#1050 G12: On a noatime mount (like maxq:/home btrfs), `--class build-caches`:
-    - Clears stale (>=24h mtime) `cargo-home` and `sccache` while preserving `.package-cache` inode;
-    - Protects recently-written (<24h mtime even with `older_than_hours=3`), locked Cargo
+def test_g12_noatime_build_cache_mtime_fallback_flock_mount_fd_and_72h_floor(cluster, monkeypatch):
+    """#1050 G12 (Review #3663 NIT 3): On a noatime mount (like maxq:/home btrfs), `--class build-caches`:
+    - Clears stale (>=72h mtime) `cargo-home` while preserving `.package-cache` inode;
+    - Protects stores <72h mtime (e.g. 48h even with `older_than_hours=3`), locked Cargo
       `.package-cache`, running-container-mounted, and `/proc`-open-fd build caches;
     - Never touches `kache` when `--no-kache` is set."""
     root = cluster['raptor_cache']
     real_root = agent.real(root)
-    age_36h = NOW_TS - 36.0 * 3600.0
-    age_10h = NOW_TS - 10.0 * 3600.0
+    age_80h = NOW_TS - 80.0 * 3600.0
+    age_48h = NOW_TS - 48.0 * 3600.0
 
-    # 1. Stale cargo-home (36h mtime, idle) -> reclaimable, .package-cache inode preserved!
-    ch_lock = _make_file(root / 'cargo-home/x86_64/.package-cache', age=age_36h, content=b'')
-    ch_crate = _make_file(root / 'cargo-home/x86_64/registry/cache/a.crate', age=age_36h, content=b'A' * 8192)
-    _backdate_tree(root / 'cargo-home', age=age_36h)
+    # 1. Stale cargo-home (80h mtime, idle) -> reclaimable, .package-cache inode preserved!
+    ch_lock = _make_file(root / 'cargo-home/x86_64/.package-cache', age=age_80h, content=b'')
+    ch_crate = _make_file(root / 'cargo-home/x86_64/registry/cache/a.crate', age=age_80h, content=b'A' * 8192)
+    _backdate_tree(root / 'cargo-home', age=age_80h)
     ch_lock_ino_before = (os.lstat(ch_lock).st_dev, os.lstat(ch_lock).st_ino)
 
     # 2. Stale cargo-home-x86_64 WITH active flock on .package-cache -> strictly protected!
-    chx_lock = _make_file(root / 'cargo-home-x86_64/.package-cache', age=age_36h, content=b'')
-    chx_crate = _make_file(root / 'cargo-home-x86_64/registry/cache/b.crate', age=age_36h, content=b'B' * 8192)
-    _backdate_tree(root / 'cargo-home-x86_64', age=age_36h)
+    chx_lock = _make_file(root / 'cargo-home-x86_64/.package-cache', age=age_80h, content=b'')
+    chx_crate = _make_file(root / 'cargo-home-x86_64/registry/cache/b.crate', age=age_80h, content=b'B' * 8192)
+    _backdate_tree(root / 'cargo-home-x86_64', age=age_80h)
 
-    # 3. Fresh sccache (10h mtime < 24h noatime floor, even under older_than_hours=3.0!) -> protected!
-    sc_fresh = _make_file(root / 'sccache/recent.o', age=age_10h)
-    _backdate_tree(root / 'sccache', age=age_10h)
+    # 3. 48h sccache (< 72h noatime floor, even under older_than_hours=3.0!) -> protected!
+    sc_fresh = _make_file(root / 'sccache/recent.o', age=age_48h)
+    _backdate_tree(root / 'sccache', age=age_48h)
 
     # 4. Stale jit mounted by a RUNNING container -> protected!
-    jit_mnt = _make_file(root / 'jit/cubin.bin', age=age_36h)
-    _backdate_tree(root / 'jit', age=age_36h)
+    jit_mnt = _make_file(root / 'jit/cubin.bin', age=age_80h)
+    _backdate_tree(root / 'jit', age=age_80h)
 
     # 5. Stale export-cache held open by a live process fd -> protected!
-    exp_fd = _make_file(root / 'export-cache/open.bin', age=age_36h)
-    _backdate_tree(root / 'export-cache', age=age_36h)
+    exp_fd = _make_file(root / 'export-cache/open.bin', age=age_80h)
+    _backdate_tree(root / 'export-cache', age=age_80h)
 
     # 6. kache present -> skipped via --no-kache!
     arch = agent._host_arch()
-    kache_blob = _make_file(root / f'kache/{arch}/blob.zst', age=age_36h)
-    _backdate_tree(root / 'kache', age=age_36h)
+    kache_blob = _make_file(root / f'kache/{arch}/blob.zst', age=age_80h)
+    _backdate_tree(root / 'kache', age=age_80h)
 
     fake_mi = cluster['tmp'] / 'mi_g12_noatime'
     fake_mi.write_text(
@@ -15420,6 +15422,7 @@ def test_g12_noatime_build_cache_mtime_fallback_flock_mount_fd_and_24h_floor(clu
         h0 = rep_p['hosts'][0]
         assert [c['rel'] for c in h0['candidates']] == ['cargo-home']
         assert h0['candidates'][0]['meta']['atime_mode'] == 'noatime_mtime_fallback'
+        assert h0['candidates'][0]['meta']['min_age_hours'] == 72.0
         kept_bc = {k['rel']: k for k in h0['kept']}
         assert 'cargo_package_cache_locked' in kept_bc['cargo-home-x86_64']['reason_keys']
         assert 'within_grace_window' in kept_bc['sccache']['reason_keys']
@@ -15454,11 +15457,12 @@ def test_g12_noatime_build_cache_mtime_fallback_flock_mount_fd_and_24h_floor(clu
 
 
 def test_g13_remote_worktree_extra_roots_and_remote_units_14d_ttl(cluster):
-    """#1050 G13:
-    - Remote `worktrees.extra_roots` configured in `peerswarm.toml` wires to remote hosts ONLY
-      (never local), sweeps stale NOGIT dirs >=72h (closed item ID or safe NOGIT), and protects
-      `.git` worktrees, <72h dirs, open/in-progress item IDs, symlinks, open fds, and protected
-      content markers (`*.safetensors`, SparkNest seals, `pyvenv.cfg`, depth > 4) at plan & apply.
+    """#1050 G13 (Review #3663 IMPORTANT 1):
+    - Explicit `[worktrees].remote_nogit_gc_roots` configured in `peerswarm.toml` wires to remote
+      hosts ONLY (never local; monitoring-only `extra_roots` is NEVER a delete scope), sweeps stale
+      CuteAFD snapshot NOGIT dirs (`peerswarm.toml` regular file + `scripts/` dir) >=72h with a
+      CLOSED item ID, and protects missing/unknown/open item IDs, non-CuteAFD dirs, top-level &
+      nested `.git`, <72h dirs, symlinks, open fds, and protected content markers at plan & apply.
     - `work/data/remote-units` sweeps finished-job `.log`/`.exit`/`.exit.ephemeral`/`.exit.tmp`/
       `.sh`/`.claim` entries >=14 days (336h) old while strictly protecting <14d (335h), active
       running/queued PeerSwarm jobs in SQLite, open `/proc` fds, flocked `.claim/launch.lock`,
@@ -15466,14 +15470,17 @@ def test_g13_remote_worktree_extra_roots_and_remote_units_14d_ttl(cluster):
     tmp = cluster['tmp']
     wt_extra = tmp / 'cute-worktrees'
     wt_extra.mkdir(parents=True, exist_ok=True)
-    # Wire [worktrees].extra_roots directly in peerswarm.toml to verify config loading!
+    # Wire explicit [worktrees].remote_nogit_gc_roots in peerswarm.toml (and separate extra_roots)!
+    monitor_only = tmp / 'monitor-only-data'
+    monitor_only.mkdir(parents=True, exist_ok=True)
     cfg_text = cluster['config'].read_text(encoding='utf-8')
     cluster['config'].write_text(
-        cfg_text + f'\n[worktrees]\nextra_roots = ["{wt_extra}"]\n',
+        cfg_text
+        + f'\n[worktrees]\nextra_roots = ["{monitor_only}"]\nremote_nogit_gc_roots = ["{wt_extra}"]\n',
         encoding='utf-8',
     )
     inv = mh.load_cluster_inventory(cluster['config'])
-    assert inv.worktree_extra_roots == [str(wt_extra)]
+    assert inv.remote_nogit_gc_roots == [str(wt_extra)]
 
     remote_state = tmp / 'remote_maxq_repo' / 'peerswarm.state'
     remote_cache = remote_state / 'caches'
@@ -15486,28 +15493,47 @@ def test_g13_remote_worktree_extra_roots_and_remote_units_14d_ttl(cluster):
     age_15d = FIXED_NOW.timestamp() - 360.0 * 3600.0
     age_13d = FIXED_NOW.timestamp() - 335.0 * 3600.0
 
-    # --- G13a: remote worktrees.extra_roots ---
-    # Reclaimable: closed item #592 NOGIT + safe NOGIT bench dir (with repo README.md like G6!)
-    _make_file(wt_extra / 'claude-quant592/src.rs', age=age_80h)
+    def _make_cuteafd_snap(d: Path, *, age: float = age_80h) -> Path:
+        _make_file(d / 'peerswarm.toml', age=age, content=b'[project]\nname = "cuteafd"\n')
+        _make_file(d / 'scripts/tool.py', age=age, content=b'print("ok")\n')
+        return d
+
+    # --- G13a: remote_nogit_gc_roots (explicit opt-in) ---
+    # Reclaimable: closed item #592 CuteAFD snapshot NOGIT >=72h (repo README.md allowed!)
+    _make_cuteafd_snap(wt_extra / 'claude-quant592')
     _make_file(wt_extra / 'claude-quant592/README.md', age=age_80h)
     _backdate_tree(wt_extra / 'claude-quant592', age=age_80h)
-    _make_file(wt_extra / 'claude-fitq-enc-bench/bench.py', age=age_80h)
+
+    # Monitoring-only extra_roots dir (even if it looks like a closed CuteAFD snapshot!) MUST NEVER be scanned/deleted!
+    _make_cuteafd_snap(monitor_only / 'claude-quant592')
+    _backdate_tree(monitor_only / 'claude-quant592', age=age_80h)
+
+    # Protected: no item ID (even with CuteAFD snapshot!), unknown item ID, not CuteAFD snapshot,
+    # top-level .git, nested .git, <72h, open item #1050, weights, depth>4, symlink, mid-apply marker
+    _make_cuteafd_snap(wt_extra / 'claude-fitq-enc-bench')
     _backdate_tree(wt_extra / 'claude-fitq-enc-bench', age=age_80h)
-    # Protected: .git worktree, <72h, open item #1050, weights, depth>4, symlink, mid-apply marker
-    _make_file(wt_extra / 'live-git-wt/.git', age=age_80h, content=b'gitdir: /x\n')
-    _make_file(wt_extra / 'live-git-wt/src.rs', age=age_80h)
-    _backdate_tree(wt_extra / 'live-git-wt', age=age_80h)
-    _make_file(wt_extra / 'young-71h-wt/src.rs', age=age_71h)
-    _backdate_tree(wt_extra / 'young-71h-wt', age=age_71h)
-    _make_file(wt_extra / 'agy-gc-1050-open/src.rs', age=age_80h)
+    _make_cuteafd_snap(wt_extra / 'claude-unknown-9999')
+    _backdate_tree(wt_extra / 'claude-unknown-9999', age=age_80h)
+    _make_file(wt_extra / 'non-snapshot-592/corpus.txt', age=age_80h)
+    _backdate_tree(wt_extra / 'non-snapshot-592', age=age_80h)
+    _make_cuteafd_snap(wt_extra / 'live-git-592')
+    _make_file(wt_extra / 'live-git-592/.git', age=age_80h, content=b'gitdir: /x\n')
+    _backdate_tree(wt_extra / 'live-git-592', age=age_80h)
+    _make_cuteafd_snap(wt_extra / 'nested-git-592')
+    _make_file(wt_extra / 'nested-git-592/sub/.git/HEAD', age=age_80h, content=b'ref: refs/heads/main\n')
+    _backdate_tree(wt_extra / 'nested-git-592', age=age_80h)
+    _make_cuteafd_snap(wt_extra / 'young-71h-592', age=age_71h)
+    _backdate_tree(wt_extra / 'young-71h-592', age=age_71h)
+    _make_cuteafd_snap(wt_extra / 'agy-gc-1050-open')
     _backdate_tree(wt_extra / 'agy-gc-1050-open', age=age_80h)
-    _make_file(wt_extra / 'weights-wt/m.safetensors', age=age_80h)
-    _backdate_tree(wt_extra / 'weights-wt', age=age_80h)
-    _make_file(wt_extra / 'deep-wt/a/b/c/d/e/f/x.bin', age=age_80h)
-    _backdate_tree(wt_extra / 'deep-wt', age=age_80h)
-    os.symlink(wt_extra / 'live-git-wt', wt_extra / 'symlink-wt')
-    mid_wt = wt_extra / 'mid-inject-wt'
-    _make_file(mid_wt / 'tmp.rs', age=age_80h)
+    _make_cuteafd_snap(wt_extra / 'weights-592')
+    _make_file(wt_extra / 'weights-592/m.safetensors', age=age_80h)
+    _backdate_tree(wt_extra / 'weights-592', age=age_80h)
+    _make_cuteafd_snap(wt_extra / 'deep-592')
+    _make_file(wt_extra / 'deep-592/a/b/c/d/e/f/x.bin', age=age_80h)
+    _backdate_tree(wt_extra / 'deep-592', age=age_80h)
+    os.symlink(wt_extra / 'live-git-592', wt_extra / 'symlink-592')
+    mid_wt = _make_cuteafd_snap(wt_extra / 'mid-inject-592')
     _backdate_tree(mid_wt, age=age_80h)
 
     # --- G13b: work/data/remote-units (14-day = 336h TTL) ---
@@ -15597,8 +15623,7 @@ def test_g13_remote_worktree_extra_roots_and_remote_units_14d_ttl(cluster):
         cand_rels = {c['rel'] for c in h_maxq['candidates']}
         assert {
             'worktree-extra/cute-worktrees/claude-quant592',
-            'worktree-extra/cute-worktrees/claude-fitq-enc-bench',
-            'worktree-extra/cute-worktrees/mid-inject-wt',
+            'worktree-extra/cute-worktrees/mid-inject-592',
             f'state/work/data/remote-units/{old_u}.log',
             f'state/work/data/remote-units/{old_u}.exit',
             f'state/work/data/remote-units/{old_u}.exit.ephemeral',
@@ -15608,11 +15633,15 @@ def test_g13_remote_worktree_extra_roots_and_remote_units_14d_ttl(cluster):
         } == cand_rels, cand_rels
 
         kept_by_rel = {k['rel']: k for k in h_maxq['kept']}
-        assert 'has_git_metadata' in kept_by_rel['worktree-extra/cute-worktrees/live-git-wt']['reason_keys']
-        assert 'within_grace_window' in kept_by_rel['worktree-extra/cute-worktrees/young-71h-wt']['reason_keys']
+        assert 'protected_worktree_extra_requires_closed_item_id' in kept_by_rel['worktree-extra/cute-worktrees/claude-fitq-enc-bench']['reason_keys']
+        assert 'protected_worktree_extra_requires_closed_item_id' in kept_by_rel['worktree-extra/cute-worktrees/claude-unknown-9999']['reason_keys']
+        assert 'not_cuteafd_snapshot' in kept_by_rel['worktree-extra/cute-worktrees/non-snapshot-592']['reason_keys']
+        assert 'has_git_metadata' in kept_by_rel['worktree-extra/cute-worktrees/live-git-592']['reason_keys']
+        assert 'protected_nested_git_metadata_git' in kept_by_rel['worktree-extra/cute-worktrees/nested-git-592']['reason_keys']
+        assert 'within_grace_window' in kept_by_rel['worktree-extra/cute-worktrees/young-71h-592']['reason_keys']
         assert 'active_open_item' in kept_by_rel['worktree-extra/cute-worktrees/agy-gc-1050-open']['reason_keys']
-        assert any(rk.startswith('protected_model_weight_file') for rk in kept_by_rel['worktree-extra/cute-worktrees/weights-wt']['reason_keys'])
-        assert 'protected_content_marker_scan_depth_exceeded' in kept_by_rel['worktree-extra/cute-worktrees/deep-wt']['reason_keys']
+        assert any(rk.startswith('protected_model_weight_file') for rk in kept_by_rel['worktree-extra/cute-worktrees/weights-592']['reason_keys'])
+        assert 'protected_content_marker_scan_depth_exceeded' in kept_by_rel['worktree-extra/cute-worktrees/deep-592']['reason_keys']
         assert 'within_grace_window' in kept_by_rel[f'state/work/data/remote-units/{young_u}.log']['reason_keys']
         assert 'within_grace_window' in kept_by_rel[f'state/work/data/remote-units/{young_u}.claim']['reason_keys']
         assert 'active_job_unit' in kept_by_rel[f'state/work/data/remote-units/{run_u}.log']['reason_keys']
@@ -15621,7 +15650,7 @@ def test_g13_remote_worktree_extra_roots_and_remote_units_14d_ttl(cluster):
         assert 'in_use_by_process' in kept_by_rel[f'state/work/data/remote-units/{fd_u}.log']['reason_keys']
         assert 'locked_by_active_remote_launcher' in kept_by_rel[f'state/work/data/remote-units/{flock_u}.claim']['reason_keys']
 
-        # Inject protected seal into `mid-inject-wt` between plan and apply!
+        # Inject protected seal into `mid-inject-592` between plan and apply!
         _make_file(mid_wt / 'PROGRAMS.json', age=age_80h)
         _backdate_tree(mid_wt, age=age_80h)
 
@@ -15641,17 +15670,21 @@ def test_g13_remote_worktree_extra_roots_and_remote_units_14d_ttl(cluster):
 
     # Removed:
     assert not (wt_extra / 'claude-quant592').exists()
-    assert not (wt_extra / 'claude-fitq-enc-bench').exists()
     for sfx in ('.log', '.exit', '.exit.ephemeral', '.exit.tmp', '.sh', '.claim'):
         assert not (ru_dir / f'{old_u}{sfx}').exists(), sfx
     # Protected:
+    assert (monitor_only / 'claude-quant592/peerswarm.toml').is_file()
     assert (mid_wt / 'PROGRAMS.json').is_file()
-    assert (wt_extra / 'live-git-wt/src.rs').is_file()
-    assert (wt_extra / 'young-71h-wt/src.rs').is_file()
-    assert (wt_extra / 'agy-gc-1050-open/src.rs').is_file()
-    assert (wt_extra / 'weights-wt/m.safetensors').is_file()
-    assert (wt_extra / 'deep-wt/a/b/c/d/e/f/x.bin').is_file()
-    assert (wt_extra / 'symlink-wt').is_symlink()
+    assert (wt_extra / 'claude-fitq-enc-bench/peerswarm.toml').is_file()
+    assert (wt_extra / 'claude-unknown-9999/peerswarm.toml').is_file()
+    assert (wt_extra / 'non-snapshot-592/corpus.txt').is_file()
+    assert (wt_extra / 'live-git-592/peerswarm.toml').is_file()
+    assert (wt_extra / 'nested-git-592/sub/.git/HEAD').is_file()
+    assert (wt_extra / 'young-71h-592/peerswarm.toml').is_file()
+    assert (wt_extra / 'agy-gc-1050-open/peerswarm.toml').is_file()
+    assert (wt_extra / 'weights-592/m.safetensors').is_file()
+    assert (wt_extra / 'deep-592/a/b/c/d/e/f/x.bin').is_file()
+    assert (wt_extra / 'symlink-592').is_symlink()
     assert (ru_dir / f'{young_u}.log').is_file()
     assert (ru_dir / f'{young_u}.claim/fenced').is_file()
     assert (ru_dir / f'{run_u}.log').is_file()
@@ -15813,3 +15846,483 @@ def test_g15_readonly_0555_owned_frozen_kit_removal_and_foreign_uid_symlink_refu
                     p.chmod(0o755)
                 except OSError:
                     pass
+
+
+def test_g13a_extra_roots_monitoring_only_cuteafd_snapshot_nested_git_and_closed_item_guards(cluster):
+    """Review #3663 IMPORTANT 1 (G13a):
+    - `[worktrees].extra_roots` alone is strictly monitoring-only and NEVER triggers GC deletion.
+    - `[worktrees].remote_nogit_gc_roots` enables scanning on remote hosts ONLY (empty on local).
+    - Every candidate child MUST directly contain BOTH `peerswarm.toml` (regular file, O_NOFOLLOW)
+      AND `scripts` (directory, O_NOFOLLOW); missing, wrong-type, or symlinked markers refuse with
+      `not_cuteafd_snapshot` at both plan and apply (incl. mid-apply removal of `peerswarm.toml`!).
+    - Any nested `.git` (file OR directory) at depth 1..4 refuses with `protected_nested_git_metadata_git`,
+      and depth > 4 fails closed with `protected_content_marker_scan_depth_exceeded`, at both plan & apply
+      (incl. mid-apply injection of nested `.git` file/dir!).
+    - Closed item ID in dir name is mandatory (missing/open/unknown item ID refuses)."""
+    tmp = cluster['tmp']
+    age_80h = FIXED_NOW.timestamp() - 80.0 * 3600.0
+    fake_dk = _make_fake_docker(tmp / 'dk_g13a_strict', tmp / 'dk_g13a_strict.json', [])
+    remote_state = tmp / 'remote_g13a_repo' / 'peerswarm.state'
+    remote_cache = remote_state / 'caches'
+    remote_cache.mkdir(parents=True, exist_ok=True)
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (612, 't612', 'done', '', 'work/agy/t612')")
+    conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (613, 't613', 'open', '', 'work/agy/t613')")
+    conn.commit()
+    conn.close()
+
+    def _make_snap(d: Path) -> Path:
+        _make_file(d / 'peerswarm.toml', age=age_80h, content=b'[project]\nname = "cuteafd"\n')
+        _make_file(d / 'scripts/check.py', age=age_80h, content=b'pass\n')
+        return d
+
+    # 1. [worktrees].extra_roots ONLY -> monitoring-only, NEVER forwarded to remote_worktree_extra_roots!
+    extra_only_root = tmp / 'extra-only-monitor'
+    _make_snap(extra_only_root / 'closed-612')
+    _backdate_tree(extra_only_root / 'closed-612', age=age_80h)
+    base_cfg_text = cluster['config'].read_text(encoding='utf-8')
+    cluster['config'].write_text(
+        base_cfg_text + f'\n[worktrees]\nextra_roots = ["{extra_only_root}"]\n',
+        encoding='utf-8',
+    )
+    inv_mon = mh.load_cluster_inventory(cluster['config'])
+    assert inv_mon.remote_nogit_gc_roots == []
+    seen_remote_payload: dict = {}
+
+    def run_maxq_capture(host: str, payload: dict, timeout: int) -> dict:
+        seen_remote_payload.clear()
+        seen_remote_payload.update(payload)
+        return agent.run_host_agent({
+            **payload, 'cache_root': str(remote_cache), 'docker_bin': str(fake_dk),
+        })
+
+    ec_mon, rep_mon = mh.run_multihost_gc(
+        cache_root=cluster['raptor_cache'], config_path=cluster['config'], hosts_spec='maxq',
+        older_than_hours=3.0, allow_busy=True, apply=False, now_utc=FIXED_NOW,
+        remote_runner=run_maxq_capture,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_mon == 0, rep_mon
+    assert seen_remote_payload['remote_worktree_extra_roots'] == []
+    assert rep_mon['hosts'][0]['candidates'] == []
+    assert (extra_only_root / 'closed-612/peerswarm.toml').is_file()
+
+    # 2. Explicit [worktrees].remote_nogit_gc_roots opts in gc_root on remote hosts ONLY (not local)!
+    gc_root = tmp / 'explicit-nogit-gc-root'
+    gc_root.mkdir(parents=True, exist_ok=True)
+    cluster['config'].write_text(
+        base_cfg_text
+        + f'\n[worktrees]\nextra_roots = ["{extra_only_root}"]\nremote_nogit_gc_roots = ["{gc_root}"]\n',
+        encoding='utf-8',
+    )
+    inv_opt = mh.load_cluster_inventory(cluster['config'])
+    assert inv_opt.remote_nogit_gc_roots == [str(gc_root)]
+
+    # Valid closed-item CuteAFD snapshot -> qualifies & removes!
+    _make_snap(gc_root / 'valid-closed-612')
+    _backdate_tree(gc_root / 'valid-closed-612', age=age_80h)
+
+    # Snapshot marker failures (`not_cuteafd_snapshot`):
+    # (a) missing peerswarm.toml
+    _make_file(gc_root / 'no-toml-612/scripts/a.py', age=age_80h)
+    _backdate_tree(gc_root / 'no-toml-612', age=age_80h)
+    # (b) missing scripts/
+    _make_file(gc_root / 'no-scripts-612/peerswarm.toml', age=age_80h)
+    _backdate_tree(gc_root / 'no-scripts-612', age=age_80h)
+    # (c) symlink peerswarm.toml (O_NOFOLLOW refusal!)
+    ext_toml = _make_file(tmp / 'ext_peerswarm.toml', age=age_80h, content=b'[project]\n')
+    _make_file(gc_root / 'sym-toml-612/scripts/a.py', age=age_80h)
+    os.symlink(ext_toml, gc_root / 'sym-toml-612/peerswarm.toml')
+    _backdate_tree(gc_root / 'sym-toml-612', age=age_80h)
+    # (d) peerswarm.toml is a directory
+    _make_file(gc_root / 'dir-toml-612/peerswarm.toml/sub.txt', age=age_80h)
+    _make_file(gc_root / 'dir-toml-612/scripts/a.py', age=age_80h)
+    _backdate_tree(gc_root / 'dir-toml-612', age=age_80h)
+    # (e) scripts is a regular file
+    _make_file(gc_root / 'file-scripts-612/peerswarm.toml', age=age_80h)
+    _make_file(gc_root / 'file-scripts-612/scripts', age=age_80h)
+    _backdate_tree(gc_root / 'file-scripts-612', age=age_80h)
+    # (f) scripts is a symlink to a directory (O_NOFOLLOW refusal!)
+    ext_scripts = tmp / 'ext_scripts_dir'
+    _make_file(ext_scripts / 'a.py', age=age_80h)
+    _make_file(gc_root / 'sym-scripts-612/peerswarm.toml', age=age_80h)
+    os.symlink(ext_scripts, gc_root / 'sym-scripts-612/scripts')
+    _backdate_tree(gc_root / 'sym-scripts-612', age=age_80h)
+
+    # Nested `.git` failures at depths 1 and 4 (both file AND directory) + depth > 4 fail-closed:
+    _make_snap(gc_root / 'nested-git-file-d1-612')
+    _make_file(gc_root / 'nested-git-file-d1-612/sub/.git', age=age_80h, content=b'gitdir: /x\n')
+    _backdate_tree(gc_root / 'nested-git-file-d1-612', age=age_80h)
+
+    _make_snap(gc_root / 'nested-git-dir-d1-612')
+    _make_file(gc_root / 'nested-git-dir-d1-612/sub/.git/HEAD', age=age_80h, content=b'ref: refs/heads/dev\n')
+    _backdate_tree(gc_root / 'nested-git-dir-d1-612', age=age_80h)
+
+    _make_snap(gc_root / 'nested-git-file-d4-612')
+    _make_file(gc_root / 'nested-git-file-d4-612/a/b/c/d/.git', age=age_80h, content=b'gitdir: /x\n')
+    _backdate_tree(gc_root / 'nested-git-file-d4-612', age=age_80h)
+
+    _make_snap(gc_root / 'nested-git-dir-d4-612')
+    _make_file(gc_root / 'nested-git-dir-d4-612/a/b/c/d/.git/HEAD', age=age_80h, content=b'ref: refs/heads/dev\n')
+    _backdate_tree(gc_root / 'nested-git-dir-d4-612', age=age_80h)
+
+    _make_snap(gc_root / 'depth-gt4-612')
+    _make_file(gc_root / 'depth-gt4-612/a/b/c/d/e/leaf.txt', age=age_80h)
+    _backdate_tree(gc_root / 'depth-gt4-612', age=age_80h)
+
+    # Item-ID policy failures: missing item ID, open item ID (#613), unknown item ID (#7777)
+    for bad_item_name in ('no-item-id-snap', 'open-item-613', 'unknown-item-7777'):
+        _make_snap(gc_root / bad_item_name)
+        _backdate_tree(gc_root / bad_item_name, age=age_80h)
+
+    # Mid-apply mutation traps (valid at plan, mutated before apply while preserving old mtime!):
+    mid_rm_toml = _make_snap(gc_root / 'mid-rm-toml-612')
+    _backdate_tree(mid_rm_toml, age=age_80h)
+    mid_add_git_file = _make_snap(gc_root / 'mid-add-gitfile-612')
+    _backdate_tree(mid_add_git_file, age=age_80h)
+    mid_add_git_dir = _make_snap(gc_root / 'mid-add-gitdir-612')
+    _backdate_tree(mid_add_git_dir, age=age_80h)
+
+    local_payload: dict = {}
+
+    def capture_local(payload: dict) -> dict:
+        local_payload.update(payload)
+        return agent.run_host_agent({**payload, 'docker_bin': str(fake_dk)})
+
+    plan_file = tmp / 'g13a_strict_plan.json'
+    ec_p, rep_p = mh.run_multihost_gc(
+        cache_root=cluster['raptor_cache'], config_path=cluster['config'], hosts_spec='raptor,maxq',
+        older_than_hours=3.0, allow_busy=True, apply=False, plan_out=plan_file, now_utc=FIXED_NOW,
+        local_runner=capture_local, remote_runner=run_maxq_capture,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_p == 0, rep_p
+    assert local_payload['remote_worktree_extra_roots'] == []
+    assert seen_remote_payload['remote_worktree_extra_roots'] == [str(gc_root)]
+
+    h_maxq = [h for h in rep_p['hosts'] if h['host'] == 'maxq'][0]
+    pref = f'worktree-extra/{gc_root.name}'
+    cand_rels = {c['rel'] for c in h_maxq['candidates']}
+    assert cand_rels == {
+        f'{pref}/valid-closed-612',
+        f'{pref}/mid-rm-toml-612',
+        f'{pref}/mid-add-gitfile-612',
+        f'{pref}/mid-add-gitdir-612',
+    }, cand_rels
+
+    kept_by_rel = {k['rel']: k for k in h_maxq['kept']}
+    for snap_bad in ('no-toml-612', 'no-scripts-612', 'sym-toml-612', 'dir-toml-612', 'file-scripts-612', 'sym-scripts-612'):
+        assert 'not_cuteafd_snapshot' in kept_by_rel[f'{pref}/{snap_bad}']['reason_keys'], snap_bad
+    for ng in ('nested-git-file-d1-612', 'nested-git-dir-d1-612', 'nested-git-file-d4-612', 'nested-git-dir-d4-612'):
+        assert 'protected_nested_git_metadata_git' in kept_by_rel[f'{pref}/{ng}']['reason_keys'], ng
+    assert 'protected_content_marker_scan_depth_exceeded' in kept_by_rel[f'{pref}/depth-gt4-612']['reason_keys']
+    assert 'protected_worktree_extra_requires_closed_item_id' in kept_by_rel[f'{pref}/no-item-id-snap']['reason_keys']
+    assert 'protected_worktree_extra_requires_closed_item_id' in kept_by_rel[f'{pref}/unknown-item-7777']['reason_keys']
+    assert 'active_open_item' in kept_by_rel[f'{pref}/open-item-613']['reason_keys']
+
+    # Apply-time mutations (preserving 80h mtime!):
+    (mid_rm_toml / 'peerswarm.toml').unlink()
+    _backdate_tree(mid_rm_toml, age=age_80h)
+    _make_file(mid_add_git_file / 'nested/.git', age=age_80h, content=b'gitdir: /late\n')
+    _backdate_tree(mid_add_git_file, age=age_80h)
+    _make_file(mid_add_git_dir / 'nested/.git/HEAD', age=age_80h, content=b'ref: refs/heads/late\n')
+    _backdate_tree(mid_add_git_dir, age=age_80h)
+
+    ec_a, rep_a = mh.run_multihost_gc(
+        cache_root=cluster['raptor_cache'], config_path=cluster['config'], hosts_spec='maxq',
+        older_than_hours=3.0, allow_busy=True, apply=True, actor='agy', plan_in=plan_file,
+        now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+        remote_runner=run_maxq_capture,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_a == 0, rep_a
+    assert rep_a['hosts'][0]['errors'] == []
+
+    # Only valid-closed-612 was deleted; ALL guarded & mid-mutated dirs survived!
+    assert not (gc_root / 'valid-closed-612').exists()
+    assert (extra_only_root / 'closed-612/peerswarm.toml').is_file()
+    assert (mid_rm_toml / 'scripts/check.py').is_file()
+    assert (mid_add_git_file / 'nested/.git').is_file()
+    assert (mid_add_git_dir / 'nested/.git/HEAD').is_file()
+    for surviving in (
+        'no-toml-612', 'no-scripts-612', 'sym-toml-612', 'dir-toml-612',
+        'file-scripts-612', 'sym-scripts-612', 'nested-git-file-d1-612',
+        'nested-git-dir-d1-612', 'nested-git-file-d4-612', 'nested-git-dir-d4-612',
+        'depth-gt4-612', 'no-item-id-snap', 'open-item-613', 'unknown-item-7777',
+    ):
+        assert (gc_root / surviving).is_dir(), surviving
+
+    # Direct apply-loop descriptor check: `_open_secondary_candidate_fd` refuses non-snapshot too!
+    gfd = os.open(gc_root, agent._ROOT_OPEN_FLAGS)
+    try:
+        opened = agent._open_secondary_candidate_fd(gfd, gc_root, mid_rm_toml, 'remote_worktree_extra')
+        assert opened[-1] == 'not_cuteafd_snapshot', opened
+    finally:
+        os.close(gfd)
+
+
+def test_g11_and_remote_tmp_proc_net_unix_live_socket_guard_plan_and_apply(cluster, monkeypatch):
+    """Review #3663 IMPORTANT 2:
+    - `_load_live_unix_socket_paths(proc_root=...)` parses `/proc/net/unix` field 8+ (incl. paths
+      with spaces), ignores empty paths and abstract `@...` sockets, resolves paths safely, and
+      fails closed when `/proc/net/unix` is unreadable.
+    - Both `/var/tmp` (`remote_var_tmp`) AND `/tmp` (`remote_tmp`) sweeps refuse candidates holding
+      any live filesystem unix socket at BOTH plan and apply (incl. mid-apply socket appearance),
+      ignore abstract `@foo` sockets, and fail closed with `unix_sockets_unreadable` when
+      `/proc/net/unix` cannot be read."""
+    tmp = cluster['tmp']
+    age_80h = FIXED_NOW.timestamp() - 80.0 * 3600.0
+
+    # 1. Direct helper unit test (`proc_root=...`)
+    fake_proc = tmp / 'fake_proc_unix'
+    (fake_proc / 'net').mkdir(parents=True)
+    sym_alias = tmp / 'sock_alias_dir'
+    real_sock_dir = tmp / 'sock_real_dir'
+    real_sock_dir.mkdir(parents=True)
+    os.symlink(real_sock_dir, sym_alias)
+    (fake_proc / 'net' / 'unix').write_text(
+        'Num       RefCount Protocol Flags    Type St Inode Path\n'
+        '0000000000000000: 00000003 00000000 00000000 0001 03 1001\n'
+        '0000000000000000: 00000002 00000000 00010000 0001 01 1002 @abstract_daemon\n'
+        '0000000000000000: 00000002 00000000 00010000 0001 01 1003 @/var/tmp/cuteafd-abs/sock\n'
+        '0000000000000000: 00000002 00000000 00010000 0001 01 1004 relative/ignored.sock\n'
+        f'0000000000000000: 00000002 00000000 00010000 0001 01 1005 {sym_alias}/my daemon.sock\n',
+        encoding='utf-8',
+    )
+    socks, err = agent._load_live_unix_socket_paths(proc_root=fake_proc)
+    assert err == ''
+    assert socks is not None
+    assert (sym_alias / 'my daemon.sock') in socks
+    assert (real_sock_dir / 'my daemon.sock') in socks
+    assert not any(str(p).startswith('@') for p in socks)
+    assert agent._find_live_unix_socket_reason(real_sock_dir, socks, err).startswith('live_unix_socket_in_use:')
+
+    # Missing/unreadable `/proc/net/unix` -> fail closed!
+    socks_bad, err_bad = agent._load_live_unix_socket_paths(proc_root=tmp / 'no_such_proc')
+    assert socks_bad is None
+    assert err_bad.startswith('unix_sockets_unreadable:')
+
+    # 2. End-to-end plan & apply on BOTH `/var/tmp` AND `/tmp`!
+    remote_tmp = tmp / 'fake_rtmp_unix'
+    remote_var_tmp = tmp / 'fake_rvtmp_unix'
+    remote_tmp.mkdir(parents=True)
+    remote_var_tmp.mkdir(parents=True)
+
+    # `/var/tmp`: live-sock dir (kept), mid-apply-sock dir (planned, refused at apply), idle+abstract dir (removed)
+    vt_live = remote_var_tmp / 'cuteafd-vt-live'
+    vt_mid = remote_var_tmp / 'cuteafd-vt-mid'
+    vt_idle = remote_var_tmp / 'cuteafd-vt-idle'
+    # `/tmp`: live-sock dir (kept), mid-apply-sock dir (planned, refused at apply), idle+abstract dir (removed)
+    t_live = remote_tmp / 'cuteafd-tmp-live'
+    t_mid = remote_tmp / 'cuteafd-tmp-mid'
+    t_idle = remote_tmp / 'cuteafd-tmp-idle'
+    for d in (vt_live, vt_mid, vt_idle, t_live, t_mid, t_idle):
+        _make_file(d / 'state.dat', age=age_80h)
+        _backdate_tree(d, age=age_80h)
+
+    proc_unix_file = tmp / 'proc_net_unix_live'
+    proc_unix_file.write_text(
+        'Num       RefCount Protocol Flags    Type St Inode Path\n'
+        '0000000000000000: 00000002 00000000 00010000 0001 01 2001 @foo\n'
+        f'0000000000000000: 00000002 00000000 00010000 0001 01 2002 @{vt_idle}/sock\n'
+        f'0000000000000000: 00000002 00000000 00010000 0001 01 2003 @{t_idle}/sock\n'
+        f'0000000000000000: 00000002 00000000 00010000 0001 01 2004 {vt_live}/daemon.sock\n'
+        f'0000000000000000: 00000002 00000000 00010000 0001 01 2005 {t_live}/sub/daemon.sock\n',
+        encoding='utf-8',
+    )
+    monkeypatch.setattr(agent, '_PROC_NET_UNIX_PATH', str(proc_unix_file))
+
+    fake_dk = _make_fake_docker(tmp / 'dk_unix_sock', tmp / 'dk_unix_sock.json', [])
+    plan_file = tmp / 'unix_sock_plan.json'
+
+    def run_maxq(host: str, payload: dict, timeout: int) -> dict:
+        return agent.run_host_agent({
+            **payload, 'cache_root': str(cluster['remote_caches']['maxq']), 'docker_bin': str(fake_dk),
+        })
+
+    ec_p, rep_p = mh.run_multihost_gc(
+        cache_root=cluster['raptor_cache'], config_path=cluster['config'], hosts_spec='maxq',
+        older_than_hours=3.0, allow_busy=True, apply=False, plan_out=plan_file, now_utc=FIXED_NOW,
+        remote_runner=run_maxq, remote_tmp_root=remote_tmp, remote_var_tmp_root=remote_var_tmp,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_p == 0, rep_p
+    h0 = rep_p['hosts'][0]
+    cand_rels = {c['rel'] for c in h0['candidates']}
+    assert cand_rels == {
+        'var-tmp-root/cuteafd-vt-mid',
+        'var-tmp-root/cuteafd-vt-idle',
+        'tmp-root/cuteafd-tmp-mid',
+        'tmp-root/cuteafd-tmp-idle',
+    }, cand_rels
+    kept_by_rel = {k['rel']: k for k in h0['kept']}
+    assert 'live_unix_socket_in_use' in kept_by_rel['var-tmp-root/cuteafd-vt-live']['reason_keys']
+    assert 'live_unix_socket_in_use' in kept_by_rel['tmp-root/cuteafd-tmp-live']['reason_keys']
+
+    # Exercise direct per-candidate re-check during apply: inject mid-apply sockets ONLY AFTER
+    # apply's fresh `_plan_host_filesystem` completes (simulating a daemon binding right before unlink!).
+    orig_load_socks = agent._load_live_unix_socket_paths
+    load_calls = {'n': 0}
+
+    def _inject_socket_on_recheck(proc_root=None):
+        load_calls['n'] += 1
+        # Call 1 = fresh `_plan_host_filesystem` inside apply; call >= 2 = per-candidate apply recheck!
+        if load_calls['n'] >= 2:
+            proc_unix_file.write_text(
+                'Num       RefCount Protocol Flags    Type St Inode Path\n'
+                f'0000000000000000: 00000002 00000000 00010000 0001 01 2004 {vt_live}/daemon.sock\n'
+                f'0000000000000000: 00000002 00000000 00010000 0001 01 2005 {t_live}/sub/daemon.sock\n'
+                f'0000000000000000: 00000002 00000000 00010000 0001 01 2006 {vt_mid}/late.sock\n'
+                f'0000000000000000: 00000002 00000000 00010000 0001 01 2007 {t_mid}/late.sock\n',
+                encoding='utf-8',
+            )
+        return orig_load_socks(proc_root=proc_root)
+
+    monkeypatch.setattr(agent, '_load_live_unix_socket_paths', _inject_socket_on_recheck)
+    ec_a, rep_a = mh.run_multihost_gc(
+        cache_root=cluster['raptor_cache'], config_path=cluster['config'], hosts_spec='maxq',
+        older_than_hours=3.0, allow_busy=True, apply=True, actor='agy', plan_in=plan_file,
+        now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+        remote_runner=run_maxq, remote_tmp_root=remote_tmp, remote_var_tmp_root=remote_var_tmp,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_a == 0, rep_a
+    assert rep_a['hosts'][0]['errors'] == []
+    assert not vt_idle.exists()
+    assert not t_idle.exists()
+    assert (vt_live / 'state.dat').is_file()
+    assert (t_live / 'state.dat').is_file()
+    assert (vt_mid / 'state.dat').is_file()
+    assert (t_mid / 'state.dat').is_file()
+    kept_a = {k['rel']: k for k in rep_a['hosts'][0]['kept']}
+    assert 'rechecked_live_unix_socket_in_use' in kept_a['var-tmp-root/cuteafd-vt-mid']['reason_keys']
+    assert 'rechecked_live_unix_socket_in_use' in kept_a['tmp-root/cuteafd-tmp-mid']['reason_keys']
+
+    # 3. Unreadable `/proc/net/unix` -> fails closed at BOTH plan AND apply for both `/tmp` and `/var/tmp`!
+    monkeypatch.setattr(agent, '_load_live_unix_socket_paths', orig_load_socks)
+    _make_file(remote_var_tmp / 'cuteafd-vt-unreadable/a.bin', age=age_80h)
+    _backdate_tree(remote_var_tmp / 'cuteafd-vt-unreadable', age=age_80h)
+    _make_file(remote_tmp / 'cuteafd-tmp-unreadable/a.bin', age=age_80h)
+    _backdate_tree(remote_tmp / 'cuteafd-tmp-unreadable', age=age_80h)
+    proc_unix_file.unlink()
+
+    ec_u, rep_u = mh.run_multihost_gc(
+        cache_root=cluster['raptor_cache'], config_path=cluster['config'], hosts_spec='maxq',
+        older_than_hours=3.0, allow_busy=True, apply=False, now_utc=FIXED_NOW,
+        remote_runner=run_maxq, remote_tmp_root=remote_tmp, remote_var_tmp_root=remote_var_tmp,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_u == 0, rep_u
+    assert rep_u['hosts'][0]['candidates'] == []
+    kept_u = {k['rel']: k for k in rep_u['hosts'][0]['kept']}
+    assert 'unix_sockets_unreadable' in kept_u['var-tmp-root/cuteafd-vt-unreadable']['reason_keys']
+    assert 'unix_sockets_unreadable' in kept_u['tmp-root/cuteafd-tmp-unreadable']['reason_keys']
+
+
+def test_g13b_active_job_unit_bases_none_propagation_on_missing_jobs_columns_or_table(cluster):
+    """Review #3663 NIT 4:
+    - When `jobs` is missing any unit-tracking column (`unit_name`, `log_path`, or `exit_file`),
+      `load_peerswarm_liveness` returns `active_job_unit_bases = None` (NOT an empty set/list),
+      `run_multihost_gc` forwards `None` in the host payload (NOT `[]`), and the host agent refuses
+      `remote_unit` sweeping with `protected_active_job_units_unavailable` at BOTH plan and apply.
+    - When the `jobs` table itself is missing, `load_peerswarm_liveness` raises `LivenessError`."""
+    tmp = cluster['tmp']
+    inv = mh.load_cluster_inventory(cluster['config'])
+
+    # 1. Missing `jobs` table -> fail-closed LivenessError!
+    db_no_jobs = tmp / 'no_jobs_table.db'
+    c0 = _init_peerswarm_db(db_no_jobs)
+    c0.execute('DROP TABLE jobs')
+    c0.commit()
+    c0.close()
+    with pytest.raises(mh.LivenessError, match="missing required table 'jobs'"):
+        mh.load_peerswarm_liveness(db_no_jobs, inv)
+
+    # 2. Missing each unit-tracking column -> `load_peerswarm_liveness` returns `active_job_unit_bases = None`!
+    for omit_col in ('unit_name', 'log_path', 'exit_file'):
+        db_part = tmp / f'jobs_missing_{omit_col}.db'
+        cols = [
+            'id INTEGER PRIMARY KEY AUTOINCREMENT',
+            'name TEXT NOT NULL',
+            'host TEXT NOT NULL DEFAULT "local"',
+            'peer_id TEXT',
+            'workdir TEXT NOT NULL DEFAULT ""',
+            'locks_json TEXT NOT NULL DEFAULT "[]"',
+            'command TEXT NOT NULL DEFAULT ""',
+            'status TEXT NOT NULL DEFAULT "running"',
+        ]
+        if omit_col != 'unit_name':
+            cols.append('unit_name TEXT NOT NULL DEFAULT ""')
+        if omit_col != 'log_path':
+            cols.append('log_path TEXT NOT NULL DEFAULT ""')
+        if omit_col != 'exit_file':
+            cols.append('exit_file TEXT NOT NULL DEFAULT ""')
+        cp = _init_peerswarm_db(db_part)
+        cp.execute('DROP TABLE jobs')
+        cp.execute(f"CREATE TABLE jobs ({', '.join(cols)})")
+        cp.commit()
+        cp.close()
+        liv_p = mh.load_peerswarm_liveness(db_part, inv)
+        assert liv_p.active_job_unit_bases is None, f'expected None when {omit_col} missing'
+
+    # 3. End-to-end multihost -> host agent: replace cluster DB `jobs` without `unit_name`/`log_path`/`exit_file`,
+    #    verify multihost sends `active_job_unit_bases=None` and host agent refuses 15-day-old remote-units!
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute('DROP TABLE jobs')
+    conn.execute("""
+        CREATE TABLE jobs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            host TEXT NOT NULL DEFAULT 'local',
+            peer_id TEXT,
+            workdir TEXT NOT NULL DEFAULT '',
+            locks_json TEXT NOT NULL DEFAULT '[]',
+            command TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'running'
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+    remote_state = tmp / 'remote_nit4_repo' / 'peerswarm.state'
+    remote_cache = remote_state / 'caches'
+    remote_cache.mkdir(parents=True, exist_ok=True)
+    ru_dir = remote_state / 'work' / 'data' / 'remote-units'
+    age_15d = FIXED_NOW.timestamp() - 360.0 * 3600.0
+    stale_log = _make_file(ru_dir / 'peerswarm-cuteafd-old-20261201-000000.log', age=age_15d, content=b'old\n')
+
+    fake_dk = _make_fake_docker(tmp / 'dk_nit4', tmp / 'dk_nit4.json', [])
+    captured_payload: dict = {}
+
+    def run_maxq_nit4(host: str, payload: dict, timeout: int) -> dict:
+        captured_payload.clear()
+        captured_payload.update(payload)
+        return agent.run_host_agent({
+            **payload, 'cache_root': str(remote_cache), 'docker_bin': str(fake_dk),
+        })
+
+    ec_p, rep_p = mh.run_multihost_gc(
+        cache_root=cluster['raptor_cache'], config_path=cluster['config'], hosts_spec='maxq',
+        older_than_hours=3.0, allow_busy=True, apply=False, now_utc=FIXED_NOW,
+        remote_runner=run_maxq_nit4,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_p == 0, rep_p
+    assert 'active_job_unit_bases' in captured_payload
+    assert captured_payload['active_job_unit_bases'] is None
+    assert rep_p['hosts'][0]['candidates'] == []
+    kept_ru = [k for k in rep_p['hosts'][0]['kept'] if k['rel'].endswith('peerswarm-cuteafd-old-20261201-000000.log')]
+    assert kept_ru and 'protected_active_job_units_unavailable' in kept_ru[0]['reason_keys']
+
+    # Apply also refuses to delete stale_log when active_job_unit_bases is None!
+    ec_a, rep_a = mh.run_multihost_gc(
+        cache_root=cluster['raptor_cache'], config_path=cluster['config'], hosts_spec='maxq',
+        older_than_hours=3.0, allow_busy=True, apply=True, actor='agy', now_utc=FIXED_NOW,
+        remote_runner=run_maxq_nit4,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_a == 0, rep_a
+    assert captured_payload['active_job_unit_bases'] is None
+    assert stale_log.is_file()
+

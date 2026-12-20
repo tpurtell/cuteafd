@@ -149,7 +149,7 @@ class ClusterInventory:
     resource_capacities: dict[str, int] = field(default_factory=dict)
     pressure_checked_resources: set[str] = field(default_factory=set)
     serving_exclusive_resources: set[str] = field(default_factory=set)
-    worktree_extra_roots: list[str] = field(default_factory=list)
+    remote_nogit_gc_roots: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -187,7 +187,7 @@ class PeerswarmLiveness:
     active_jobs_count: int = 0
     active_item_ids: set[int] = field(default_factory=set)
     active_job_workdirs: set[str] = field(default_factory=set)
-    active_job_unit_bases: set[str] = field(default_factory=set)
+    active_job_unit_bases: set[str] | None = None
     worktree_item_ids: dict[str, int | None] = field(default_factory=dict)
     script_scan_failures: list[dict] = field(default_factory=list)
     remote_script_jobs_by_host: dict[str, list[dict]] = field(default_factory=dict)
@@ -1035,12 +1035,14 @@ def load_cluster_inventory(config_path: Path) -> ClusterInventory:
             host_exclusive_build_lock[hname] = mapped[0]
 
     worktrees_cfg = data.get('worktrees') or {}
-    worktree_extra_roots: list[str] = []
-    for raw_er in (worktrees_cfg.get('extra_roots') or ()):
+    # [worktrees].extra_roots is monitoring-only (`peerswarm disk`/`gc` visibility);
+    # ONLY explicit [worktrees].remote_nogit_gc_roots opts a root into remote NOGIT snapshot GC.
+    remote_nogit_gc_roots: list[str] = []
+    for raw_er in (worktrees_cfg.get('remote_nogit_gc_roots') or ()):
         if isinstance(raw_er, str) and raw_er.strip():
             er_s = raw_er.strip()
-            if er_s not in worktree_extra_roots:
-                worktree_extra_roots.append(er_s)
+            if er_s not in remote_nogit_gc_roots:
+                remote_nogit_gc_roots.append(er_s)
 
     return ClusterInventory(
         repo_root=repo_root,
@@ -1056,7 +1058,7 @@ def load_cluster_inventory(config_path: Path) -> ClusterInventory:
         resource_capacities=resource_capacities,
         pressure_checked_resources=pressure_checked_resources,
         serving_exclusive_resources=serving_exclusive_resources,
-        worktree_extra_roots=worktree_extra_roots,
+        remote_nogit_gc_roots=remote_nogit_gc_roots,
     )
 
 
@@ -1883,6 +1885,13 @@ def load_peerswarm_liveness(
         except sqlite3.Error as error:
             raise LivenessError(f'failed querying jobs table: {error}') from error
 
+        # Only populate active_job_unit_bases when all unit-tracking columns exist;
+        # leave as None otherwise so the host agent fails closed on remote-unit sweeping.
+        if has_unit_name and has_log_path and has_exit_file:
+            liveness.active_job_unit_bases = set()
+        else:
+            liveness.active_job_unit_bases = None
+
         def _record_job_builds_attr(path_or_cmd: str, item_id_val: int, peer_val: str, *, is_path: bool) -> None:
             if not path_or_cmd:
                 return
@@ -1906,13 +1915,15 @@ def load_peerswarm_liveness(
             found_bases: list[str] = []
             u_clean = raw_unit.strip()
             if u_clean:
-                liveness.active_job_unit_bases.add(u_clean)
+                if liveness.active_job_unit_bases is not None:
+                    liveness.active_job_unit_bases.add(u_clean)
                 u_base = u_clean
                 for sfx in ('.service', '.timer'):
                     if u_base.endswith(sfx):
                         u_base = u_base[:-len(sfx)]
                 if u_base:
-                    liveness.active_job_unit_bases.add(u_base)
+                    if liveness.active_job_unit_bases is not None:
+                        liveness.active_job_unit_bases.add(u_base)
                     found_bases.append(u_base)
             for raw_p in (raw_log, raw_exit):
                 p_clean = raw_p.strip()
@@ -1923,11 +1934,13 @@ def load_peerswarm_liveness(
                 fname = Path(p_clean).name
                 if not fname:
                     continue
-                liveness.active_job_unit_bases.add(fname)
+                if liveness.active_job_unit_bases is not None:
+                    liveness.active_job_unit_bases.add(fname)
                 for is_d in (False, True):
                     ok_u, stem_u = host_agent._parse_remote_unit_entry(fname, is_dir=is_d)
                     if ok_u and stem_u:
-                        liveness.active_job_unit_bases.add(stem_u)
+                        if liveness.active_job_unit_bases is not None:
+                            liveness.active_job_unit_bases.add(stem_u)
                         if stem_u not in found_bases:
                             found_bases.append(stem_u)
                         break
@@ -4523,6 +4536,7 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
                             'noatime_mount_cannot_verify_usage', 'mount_options_unreadable',
                             'active_job_unit', 'locked_by_active_remote_launcher',
                             'different_owner_uid', 'active_open_item', 'active_item',
+                            'not_cuteafd_snapshot', 'live_unix_socket_in_use', 'unix_sockets_unreadable',
                             'wip_liveness_incomplete', 'container_removed_this_run',
                             'active_script_scan_incomplete', 'protected:',
                             'locked by active wip-cards',
@@ -5144,7 +5158,7 @@ def run_multihost_gc(
                     str(p).strip() for p in remote_worktree_extra_roots if str(p).strip()
                 ]
             else:
-                eff_remote_wt_extra_roots = list(inventory.worktree_extra_roots)
+                eff_remote_wt_extra_roots = list(inventory.remote_nogit_gc_roots)
         return {
             'host': spec.name,
             'role': spec.role,
@@ -5166,7 +5180,11 @@ def run_multihost_gc(
             'remote_tmp_root': eff_remote_tmp_root,
             'remote_var_tmp_root': eff_remote_var_tmp_root,
             'remote_worktree_extra_roots': eff_remote_wt_extra_roots,
-            'active_job_unit_bases': sorted(cur_liveness.active_job_unit_bases),
+            'active_job_unit_bases': (
+                sorted(cur_liveness.active_job_unit_bases)
+                if cur_liveness.active_job_unit_bases is not None
+                else None
+            ),
             'work_gc_lock_path': str(inventory.state_dir / 'work' / 'gc.lock') if spec.is_local else None,
             'expected_cache_root': expected_cache_root,
             'coordinator_pins': coordinator_pins_payload,
