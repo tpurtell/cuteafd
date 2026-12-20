@@ -372,10 +372,13 @@ impl Tables {
     }
 
     /// Each table's workspace plane and its little-endian bytes.
-    fn encoded(&self) -> [(&'static str, Vec<u8>); 7] {
+    fn encoded(&self, packed_prefill: bool) -> [(&'static str, Vec<u8>); 7] {
         let i32s = |v: &[i32]| le_bytes(v, i32::to_le_bytes);
         let i64s = |v: &[i64]| le_bytes(v, i64::to_le_bytes);
-        [("kda.slots", i32s(&self.kda_slots)), ("kda.first", i32s(&self.kda_first)), ("mla.slots", i64s(&self.mla_slots)),
+        // Each packed prefill member launches as a separate sequence. Its first row
+        // is zero relative to its own projected inputs, even for a restored slot.
+        let first = if packed_prefill { vec![0; self.rows() * 4] } else { i32s(&self.kda_first) };
+        [("kda.slots", i32s(&self.kda_slots)), ("kda.first", first), ("mla.slots", i64s(&self.mla_slots)),
             ("positions", i64s(&self.positions)), ("page_table", i32s(&self.page_table)), ("seqlens", i32s(&self.seqlens)),
             ("cu_seqlens", i32s(&self.cu_seqlens))]
     }
@@ -729,6 +732,10 @@ impl<'a> LingExecution<'a> {
             for index in chunk.range.clone() {
                 let entry = core.plan.ranks[chunk.rank][index];
                 match entry.op {
+                    Op::Local(Local::Kda) if !unit.segments.is_empty() => {
+                        let step = core.layer(chunk.rank, scope, entry.layer)?;
+                        core.ranks[chunk.rank].stream.device.run(|| step.kda(entry.layer, &unit.segments))?;
+                    }
                     Op::Local(Local::Mla) if core.resolved.record.is_bms() => {
                         let rank = &core.ranks[chunk.rank];
                         let launch = super::bms::PrefillLaunch {
@@ -896,7 +903,7 @@ impl<'a> Core<'a> {
         } else { None };
         let lib = self.library;
         // Encoded once and shared by every rank's upload.
-        let encoded = tables.encoded();
+        let encoded = tables.encoded(scope.unit.is_some() && scope.sequences > 1);
         if scope.unit.is_some() {
             for index in 0..self.ranks.len() {
                 let ws = self.workspace(index, scope)?;
@@ -1444,7 +1451,7 @@ mod tests {
     #[test]
     fn packed_tables_fit_only_the_admitted_member_and_page_extents() -> Result<()> {
         let cfg = super::super::options::tests::config();
-        let encoded = Tables::build(&[(2, 126, &[7, 9, 11], 3), (5, 0, &[3], 1)])?.encoded();
+        let encoded = Tables::build(&[(2, 126, &[7, 9, 11], 3), (5, 0, &[3], 1)])?.encoded(true);
         for ranks in [1, 2] {
             let step = RankStep { cfg: &cfg, kda: KdaLayout::new(&cfg, ranks,
                 cuteafd_loader_ling3::families::ling3::cache::KdaState::F32)?, ranks: ranks as u64,
@@ -1568,6 +1575,10 @@ mod tests {
         let scope = Scope::packed(&unit, &tables, 2)?;
         assert_eq!((scope.rows, scope.batch, scope.sequences, scope.width), (64, 2, 2, 2));
         assert_eq!(tables.fresh, [5]);
+        let encoded = tables.encoded(true);
+        assert_eq!(encoded[1].1, vec![0; 64 * 4]);
+        assert_eq!(&encoded[0].1[63 * 4..], &5i32.to_le_bytes());
+        assert_eq!(tables.kda_first[63], 63);
         unit.segments[0].head = true;
         assert!(Scope::packed(&unit, &tables, 2).is_err());
         unit.segments[0].head = false;
@@ -1718,7 +1729,7 @@ mod tests {
     fn tables_encode_little_endian_per_plane() -> Result<()> {
         let (a, b) = ([7u32, 9, 11], [3u32]);
         let t = Tables::decode(&[(2, 126, &a, 2), (5, 0, &b, 1)], 2048, 4096)?;
-        let encoded = t.encoded();
+        let encoded = t.encoded(false);
         assert_eq!(encoded.iter().map(|(plane, _)| *plane).collect::<Vec<_>>(),
             ["kda.slots", "kda.first", "mla.slots", "positions", "page_table", "seqlens", "cu_seqlens"]);
         assert_eq!(encoded[0].1, [2, 0, 0, 0, 2, 0, 0, 0, 5, 0, 0, 0]);
@@ -1733,8 +1744,8 @@ mod tests {
         // Every cell is its element's own `to_le_bytes`, negatives (masked rows) included.
         let padded = t.padded(4)?;
         let cells: Vec<u8> = padded.mla_slots.iter().flat_map(|slot| slot.to_le_bytes()).collect();
-        assert_eq!(padded.encoded()[2].1, cells);
-        assert_eq!(padded.encoded()[2].1[24..], [0xff; 8]);
+        assert_eq!(padded.encoded(false)[2].1, cells);
+        assert_eq!(padded.encoded(false)[2].1[24..], [0xff; 8]);
         assert_eq!(le_bytes(&[1.5f32, -2.0], f32::to_le_bytes), [0, 0, 0xc0, 0x3f, 0, 0, 0, 0xc0]);
         Ok(())
     }

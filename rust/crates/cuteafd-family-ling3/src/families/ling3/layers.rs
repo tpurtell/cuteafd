@@ -488,13 +488,29 @@ impl<'a> Layer<'_, 'a> {
     }
 }
 
+/// Slice only row-indexed operands. State and convolution remain full banks indexed
+/// by physical slot, and the upload has rebased each member's first-row table.
+fn kda_member(core: projected_kda::Batch, rows: std::ops::Range<usize>, d: usize, heads: usize)
+    -> Result<projected_kda::Batch> {
+    ensure!(!rows.is_empty() && rows.end <= core.rows && !core.speculative,
+        "Ling KDA member outside prefill rows");
+    let slice = |b, stride| crate::shared::prefix::view(b, rows.start * stride, rows.len() * stride);
+    Ok(projected_kda::Batch {
+        rows: rows.len(), sequences: 1,
+        q: slice(core.q, d * 2)?, k: slice(core.k, d * 2)?, v: slice(core.v, d * 2)?,
+        decay: slice(core.decay, d * 2)?, gate: slice(core.gate, d * 2)?, beta: slice(core.beta, heads * 2)?,
+        slots: slice(core.slots, 4)?, first: slice(core.first, 4)?, output: slice(core.output, d * 2)?,
+        ..core
+    })
+}
+
 /// The device launches of [`Local`] (the routed experts' owners are host joins).
 impl Layer<'_, '_> {
     pub fn run(&self, layer: usize, local: Local) -> Result<()> {
         match local {
             Local::AdoptHidden => self.adopt(self.peer()?.ffn, "hidden"),
             Local::NormIn => self.norm(Norm::Input(layer)),
-            Local::Kda => self.kda(layer),
+            Local::Kda => self.kda(layer, &[]),
             Local::Mla => self.mla(layer, None),
             Local::ReduceDelta(slot) => {
                 let peer = self.peer()?;
@@ -533,7 +549,7 @@ impl Layer<'_, '_> {
     }
 
     /// The KDA mixer over this rank's heads: `delta`, or this rank's F32 `partial` on a pair.
-    pub fn kda(&self, layer: usize) -> Result<()> {
+    pub fn kda(&self, layer: usize, segments: &[crate::shared::prefill_pipeline::UnitSegment]) -> Result<()> {
         let KdaWeights { members, o, beta, conv, a_log, dt_bias, norm } = self.w.kda(self.cfg, layer)?;
         let batch = self.kda.context("Ling KDA step lacks its state tables")?;
         let ranks = self.k.ranks;
@@ -554,7 +570,16 @@ impl Layer<'_, '_> {
         // SAFETY: the step's slot/first tables address admitted, disjoint state slots of this
         // rank's bank (a masked row addresses none); every operand outlives the queued work.
         unsafe {
-            if self.live.is_null() { self.k.kda.launch(weights, core, self.stream)?; }
+            if !segments.is_empty() {
+                ensure!(self.live.is_null() && self.k.kda.layout.chunked_all_rows
+                    && segments.len() == core.sequences, "Ling packed KDA needs one segment per prefill sequence");
+                // The active unit checked the complete partition before upload. Serialize on
+                // this rank stream so each member can reuse the full scratch and replay planes.
+                for segment in segments {
+                    let member = kda_member(core, segment.rows.clone(), d, heads)?;
+                    self.k.kda.launch(weights, member, self.stream)?;
+                }
+            } else if self.live.is_null() { self.k.kda.launch(weights, core, self.stream)?; }
             else { self.k.kda.launch_live(weights, core, self.live, self.stream)?; }
         }
         self.project_output(s[5], o, self.hidden("delta")?, d)
@@ -714,6 +739,30 @@ fn require_chunked_kda(name: &str, geometry: &serde_json::Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_kda_slices_projected_rows_and_retains_slot_banks() -> Result<()> {
+        for ranks in [1, 2] {
+            let (heads, d) = (64 / ranks, 8192 / ranks);
+            let plane = |index: usize| Buffer { ptr: (index * 0x200000) as *mut _, bytes: 0x200000,
+                device_id: 0, flags: 0 };
+            let core = projected_kda::Batch { rows: 64, sequences: 2, state_slots: 6, speculative: false,
+                q: plane(1), k: plane(2), v: plane(3), decay: plane(4), gate: plane(5), beta: plane(6),
+                slots: plane(7), first: plane(8), output: plane(9), state: plane(10), conv_state: plane(11),
+                replay: plane(12), scratch: plane(13) };
+            let m = kda_member(core, 63..64, d, heads)?;
+            assert_eq!((m.rows, m.sequences, m.state_slots), (1, 1, 6));
+            for (i, b) in [m.q, m.k, m.v, m.decay, m.gate, m.beta, m.slots, m.first, m.output].into_iter().enumerate() {
+                let stride = match i { 5 => heads * 2, 6 | 7 => 4, _ => d * 2 };
+                assert_eq!((b.ptr as usize, b.bytes), (plane(i + 1).ptr as usize + 63 * stride, stride));
+            }
+            for (i, b) in [m.state, m.conv_state, m.replay, m.scratch].into_iter().enumerate() {
+                assert_eq!((b.ptr, b.bytes), (plane(i + 10).ptr, plane(i + 10).bytes));
+            }
+            assert!(kda_member(core, 64..65, d, heads).is_err());
+        }
+        Ok(())
+    }
 
     /// #1023 review #3643: the prefill KDA core binds only with `chunked_all_rows: true`; an exact
     /// row cap with the flag missing or false is refused by name.
