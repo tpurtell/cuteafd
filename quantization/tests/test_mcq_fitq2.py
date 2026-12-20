@@ -527,3 +527,173 @@ def test_verify_fitq2_command(tmp_path, capsys):
     cli.main(["verify-fitq2", str(output), "--name", "Model-FITQ-K4", "--sample", "1"])
     report = json.loads(capsys.readouterr().out)
     assert report["status"] == "passed" and report["name"] == "Model-FITQ-K4"
+
+
+# Review #3620's refusals.
+def remanifest(output, mutate):
+    """Rewrite the manifest after ``mutate(meta, tensors)``, its digests and signature recomputed: only the change
+    under test is wrong."""
+    root = json.loads((output / fitq2.MANIFEST).read_text())
+    meta, tensors = root["meta"], root["tensors"]
+    mutate(meta, tensors)
+    meta["weights_sha256"] = fitq2.weights_sha256(meta["tensor_sha256"], tensors)
+    (output / fitq2.MANIFEST).write_bytes(fitq2.manifest_bytes(meta, tensors))
+
+
+def test_release_refuses_a_fitq2_addendum_without_a_source(tmp_path):
+    output, _, _ = write(tmp_path, small_plan(), directory="Model-FITQ-K4")
+    card = tmp_path / "card.md"
+    card.write_text("---\nlibrary_name: cuteafd\nbase_model: org/Model-BF16\nlicense: apache-2.0\ntags:\n- exl3\n"
+                    "- mixture-of-experts\n---\n")
+    path = output / fitq2.ADDENDUM
+    document = json.loads(path.read_text())
+    for source in (None, "org/Model-BF16", {}, dict(revision=SOURCE[1]), dict(repo=""), dict(repo=["org/Model"])):
+        path.write_text(json.dumps(dict(document, source=source)))
+        with pytest.raises(release.Refused, match="no source.repo"):
+            release.check_card(card, output, "Model-FITQ-K4")
+    path.write_text(json.dumps({k: v for k, v in document.items() if k != "source"}))
+    with pytest.raises(release.Refused, match="no source.repo"):
+        release.fitq2_source(output)
+    path.write_text("{not json")
+    with pytest.raises(release.Refused, match="not JSON"):
+        release.fitq2_source(output)
+
+
+def test_recipe_refuses_a_core_code_that_is_not_a_string(tmp_path):
+    from mcq import cli
+    for value in ('["fq6"]', "{ code = \"fq6\" }", "6"):
+        with pytest.raises(ValueError, match="core_code is one of"):
+            cli.Recipe.load(recipe(tmp_path, extra=f"core_code = {value}"))
+
+
+def test_headers_are_read_bounded(tmp_path):
+    output, _, _ = write(tmp_path, small_plan())
+    shard = sorted(output.glob("model-*.safetensors"))[0]
+    original = shard.read_bytes()
+    for damaged, match in ((original[:5], "shorter than the 8-byte"),
+                           (struct.pack("<Q", 2 ** 62) + original[8:], "does not fit"),
+                           (struct.pack("<Q", len(original)) + original[8:], "does not fit"),
+                           (struct.pack("<Q", fitq2_verify.MAX_HEADER + 1) + original[8:], "does not fit")):
+        shard.write_bytes(damaged)
+        with pytest.raises(fitq2_verify.Problems, match=match):
+            fitq2_verify.read_header(shard)
+        with pytest.raises(fitq2_verify.Problems, match=match):
+            fitq2_verify.verify(output)
+    shard.write_bytes(original)
+    sidecar = tmp_path / "sidecar.safetensors"
+    sidecar.write_bytes(struct.pack("<Q", 2 ** 40) + b"{}")
+    check = fitq2_verify.Check()
+    with pytest.raises(fitq2_verify.Problems, match="does not fit"):
+        fitq2_verify._reply_ref_header(check, sidecar, {})
+    sidecar.write_bytes(b"\x01\x00")
+    with pytest.raises(fitq2_verify.Problems, match="shorter than the 8-byte"):
+        fitq2_verify._reply_ref_header(check, sidecar, {})
+
+
+def test_decode_sample_reads_only_the_sampled_tiles(tmp_path, monkeypatch):
+    output, _, _ = write(tmp_path, small_plan())
+    whole, real = [], fitq2_verify._read_part
+    monkeypatch.setattr(fitq2_verify, "_read_part", lambda out, shard, name: whole.append(name) or real(out, shard,
+                                                                                                        name))
+    assert fitq2_verify.verify(output)["status"] == "passed"
+    assert whole and not [name for name in whole if name.endswith(".streams")]
+    # The fork's comparison alone reads whole matrices.
+
+    class Seen(Exception):
+        pass
+
+    def fork(streams, s_row, code):
+        assert streams.ndim == 3 and streams.shape[2] == fitq2.CODES[code]["words"]
+        raise Seen
+
+    with pytest.raises(Seen):
+        fitq2_verify.verify(output, fork_decode=fork)
+    assert [name for name in whole if name.endswith(".streams")]
+    # A streams extent shorter than its declared tiles is refused, not read past.
+    manifest = json.loads((output / fitq2.MANIFEST).read_text())
+    record = manifest["tensors"]["lm_head.weight"]
+    shard = manifest["meta"]["shards"][record["shard"]]
+    n, k = record["shape"]
+    last = (k // 16) * (n // 16) - 1
+    with pytest.raises(fitq2_verify.Problems, match="past its extent"):
+        fitq2_verify._read_tiles(output, shard, record["parts"]["streams"], [last + 1], fitq2.CODES["fq6"]["words"])
+
+
+def test_verify_holds_each_shard_to_its_own_parts(tmp_path):
+    output, _, _ = write(tmp_path, small_plan())
+    text = (output / fitq2.MANIFEST).read_bytes()
+    name = "model.layers.1.mlp.experts.0.gate_proj.weight"
+    home = json.loads(text)["tensors"][name]["shard"]
+    other = json.loads(text)["tensors"]["model.layers.0.self_attn.q_proj.weight"]["shard"]
+    assert home != other
+
+    def move(meta, tensors):
+        tensors[name]["shard"] = other
+
+    remanifest(output, move)
+    with pytest.raises(fitq2_verify.Problems, match="whose manifest shard is another file"):
+        fitq2_verify.verify(output)
+    count = len(json.loads(text)["meta"]["shards"])
+    for bad in (count, -1, "0", 1.0):
+        (output / fitq2.MANIFEST).write_bytes(text)
+
+        def invalid(meta, tensors, bad=bad):
+            tensors[name]["shard"] = bad
+
+        remanifest(output, invalid)
+        with pytest.raises(fitq2_verify.Problems, match="is not 0.."):
+            fitq2_verify.verify(output)
+    (output / fitq2.MANIFEST).write_bytes(text)
+    linear = "model.layers.0.self_attn.q_proj.weight"
+
+    def duplicate(meta, tensors):
+        scale = tensors[linear]["parts"]["s_row"]
+        tensors[scale] = dict(kind="exact", dtype="F32", shape=[HIDDEN], layer=0, role="native",
+                              parts={"data": scale}, shard=tensors[linear]["shard"])
+        meta["tensor_sha256"][scale] = "0" * 64
+
+    remanifest(output, duplicate)
+    with pytest.raises(fitq2_verify.Problems, match="is named by both"):
+        fitq2_verify.verify(output)
+
+
+def test_plan_refuses_repeated_physical_names():
+    rows = items()
+    rows.insert(1, Exact("model.layers.0.self_attn.q_proj.weight.s_row", "F32", (HIDDEN,), "layer-00", 0))
+    with pytest.raises(ValueError, match="repeats a part"):
+        fitq2.Plan(rows, names=NAMES, model_type="qwen4_moe", min_bytes=1, max_bytes=200_000)
+
+
+def test_reply_ref_sidecar_extents_cover_the_payload(tmp_path):
+    import torch
+    from mcq import reply_ref
+    from mcq.mc_package import mc_manifest
+    source = dict(repo=SOURCE[0], revision=SOURCE[1])
+    tensors = {}
+    for layer in (0, 1, 2):
+        mean, rows = mc_manifest.reply_ref_tensors(layer)
+        tensors[mean], tensors[rows] = torch.zeros(4, INNER), torch.ones(4, dtype=torch.int32)
+    data = reply_ref._safetensors_bytes(tensors, mc_manifest.reply_ref_metadata(source))
+    entry = reply_ref.manifest_entry(hashlib.sha256(data).hexdigest(), source=source, layers=[0, 1, 2], experts=4,
+                                     intermediate=INNER, dataset=dict(repo_id="org/panel", revision="r",
+                                                                      sha256sums_sha256="1" * 64),
+                                     tokens=10, commit="a" * 40)
+    output, _, _ = write(tmp_path, small_plan())
+    sidecar = tmp_path / reply_ref.SIDECAR
+    length = struct.unpack("<Q", data[:8])[0]
+    header = json.loads(data[8:8 + length])
+    first = min((k for k in header if k != "__metadata__"), key=lambda k: header[k]["data_offsets"][0])
+    gap = dict(header, **{first: dict(header[first], data_offsets=[16, header[first]["data_offsets"][1]])})
+    text = json.dumps(gap).encode()
+    for damaged, match in ((data[:8 + length], "tensors end at"), (data[:-4], "tensors end at"),
+                           (data + b"\0" * 8, "tensors end at"),
+                           (struct.pack("<Q", len(text)) + text + data[8 + length:], "gap or overlaps")):
+        sidecar.write_bytes(damaged)
+        with pytest.raises(fitq2_verify.Problems, match=match):
+            fitq2.attach_reply_ref(output, entry, sidecar)
+    assert not (output / reply_ref.SIDECAR).exists()
+    sidecar.write_bytes(data)
+    assert fitq2.attach_reply_ref(output, entry, sidecar)["layers"] == 3
+    (output / reply_ref.SIDECAR).write_bytes(data[:-4])
+    with pytest.raises(fitq2_verify.Problems, match="tensors end at"):
+        fitq2_verify.verify(output)

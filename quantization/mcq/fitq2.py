@@ -291,6 +291,9 @@ class Plan:
             self.pads[filename] = {slot.offset: slot for slot in slots if slot.record is None}
             for slot in slots:
                 if slot.record is not None:
+                    if slot.name in self.entries:
+                        raise ValueError(f"FITQ 2.0 tensor {slot.name!r} of {slot.record!r} repeats a part of "
+                                         f"{self.entries[slot.name][1].record!r}: physical names must be unique")
                     self.entries[slot.name] = (filename, slot)
                     if slot.tail:
                         self.tails.setdefault((filename, slot.unit), []).append(slot)

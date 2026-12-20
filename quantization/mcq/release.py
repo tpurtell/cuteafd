@@ -148,12 +148,21 @@ def front_matter(text):
 
 
 def fitq2_source(package):
-    """A FITQ 2.0 package's source ``{repo, revision}`` from its ``cuteafd.json``; None for any other package."""
+    """A FITQ 2.0 package's source ``{repo, revision}`` from its ``cuteafd.json``; None for any other package.
+    Once the addendum names the FITQ 2.0 schema, a missing or malformed source is refused, never read as legacy."""
     path = Path(package) / "cuteafd.json"
     if not path.is_file():
         return None
-    document = json.loads(path.read_text())
-    return document.get("source") if document.get("schema") == "cuteafd-fitq-v1" else None
+    try:
+        document = json.loads(path.read_text())
+    except ValueError as error:
+        raise Refused(f"{path} is not JSON: {error}") from None
+    if not isinstance(document, dict) or document.get("schema") != "cuteafd-fitq-v1":
+        return None
+    source = document.get("source")
+    if not isinstance(source, dict) or not isinstance(source.get("repo"), str) or not source["repo"]:
+        raise Refused(f"{path} names the FITQ 2.0 schema but no source.repo: {source!r}")
+    return source
 
 
 def check_card(card, package=None, name=None):

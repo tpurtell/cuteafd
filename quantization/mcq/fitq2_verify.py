@@ -34,6 +34,7 @@ KIND_KEYS = {"packed": {"code", "effort", "unit", "rot_in", "rot_out", "sign_in"
              "plain8": {"rot_in", "rot_out", "sign_in"}, "exact": {"dtype"}, "signs": {"n", "block"}}
 COMMON = {"kind", "layer", "role", "shape", "parts", "shard"}
 SAMPLE_TILES = 8
+MAX_HEADER = 100 << 20  # bytes: a safetensors header claiming more is refused before it is read
 ORACLE_CODES = {"fq2": "fitq_fq2", "fq2p5": "fitq_q3k2p5", "fq3": "fitq_fq3", "fq3p5": "fitq_q2k3p5",
                 "fq4": "fitq_t4", "fq4p5": "fitq_q3k4p5", "fq5": "fitq_q3k5", "fq5p5": "fitq_q3k5p5", "fq6": "fitq_q4k6"}
 
@@ -55,6 +56,53 @@ def _json(data, what):
             ValueError(f"{what}: {c} is not JSON")))
     except ValueError as error:
         raise Problems(f"{what}: {error}") from error
+
+
+def read_header(path):
+    """``(header, raw, data_offset, size)`` of one safetensors file (a shard or a reply-ref sidecar), bounded: the
+    8-byte length prefix must be whole and the header must fit inside the file and under ``MAX_HEADER`` before any
+    of it is read. Every tensor entry is ``{dtype, shape, data_offsets}`` with a known dtype and integer geometry."""
+    path = Path(path)
+    size = path.stat().st_size
+    with path.open("rb") as file:
+        prefix = file.read(8)
+        if len(prefix) != 8:
+            raise Problems(f"{path.name}: {size} bytes, shorter than the 8-byte header length")
+        length = struct.unpack("<Q", prefix)[0]
+        if length < 2 or length > MAX_HEADER or 8 + length > size:
+            raise Problems(f"{path.name}: header length {length} does not fit the {size}-byte file "
+                           f"(limit {MAX_HEADER})")
+        raw = file.read(length)
+    if len(raw) != length:
+        raise Problems(f"{path.name}: header truncated at {len(raw)} of {length} bytes")
+    header = _json(raw, f"{path.name} header")
+    if not isinstance(header, dict):
+        raise Problems(f"{path.name}: the header is not a JSON object")
+    for key, entry in header.items():
+        if key == "__metadata__":
+            continue
+        if not (isinstance(entry, dict) and set(entry) == {"dtype", "shape", "data_offsets"}
+                and entry["dtype"] in fitq2.ITEM_BYTES and isinstance(entry["shape"], list)
+                and all(type(d) is int and d >= 0 for d in entry["shape"])
+                and isinstance(entry["data_offsets"], list) and len(entry["data_offsets"]) == 2
+                and all(type(o) is int and o >= 0 for o in entry["data_offsets"])):
+            raise Problems(f"{path.name}: tensor {key!r} is not {{dtype, shape, data_offsets}} with integer geometry")
+    return header, raw, 8 + length, size
+
+
+def extents(check, label, header, data_size):
+    """The tensors' extents tile the data exactly: from 0 in offset order, each exactly its dtype x shape bytes, no
+    gap, no overlap, ending at the file's end. Geometry only: no byte is read. Returns the entries in offset order."""
+    rows = sorted(((k, v) for k, v in header.items() if k != "__metadata__"), key=lambda kv: kv[1]["data_offsets"])
+    cursor = 0
+    for key, entry in rows:
+        start, end = entry["data_offsets"]
+        check(start == cursor, f"{label}: {key} leaves a gap or overlaps")
+        check(end - start == math.prod(entry["shape"]) * fitq2.ITEM_BYTES[entry["dtype"]],
+              f"{label}: {key} spans {end - start} bytes, not its {entry['dtype']} {entry['shape']}")
+        cursor = max(cursor, end)
+    check(cursor == data_size, f"{label}: tensors end at {cursor}, data is {data_size} bytes")
+    return rows
 
 
 class Check:
@@ -142,26 +190,25 @@ def _meta(check, meta, tensors):
           "meta.tensor_sha256 must name every record with 64 hex digits")
 
 
-def _shard(check, path, row, index):
-    """One shard's header against its records; returns ``{(group, layer unit)}`` of the records it holds."""
+def _shard(check, path, row, assigned, index):
+    """One shard's header against the parts the manifest assigns to it (``assigned``; ``index`` names every part's
+    record, to report a moved one); returns the parts it holds."""
+    if not check(path.is_file(), f"{path.name} is missing"):
+        return set()
+    header, raw, data_offset, size = read_header(path)
+    check(size == row["bytes"] and size % fitq2.SHARD_ALIGN == 0, f"{path.name}: size {size}")
+    check(data_offset == row["data_offset"] and data_offset % fitq2.ALIGN == 0 and data_offset < size,
+          f"{path.name}: data_offset")
+    text = raw.rstrip(b" ")
+    check(text[:1] == b"{" and text[-1:] == b"}" and len(raw) - len(text) < fitq2.ALIGN,
+          f"{path.name}: header padding")
+    check(header.pop("__metadata__", None) == fitq2.SHARD_METADATA, f"{path.name}: __metadata__")
+    data_size = size - data_offset
+    claimed = set()
     with path.open("rb") as file:
-        size = path.stat().st_size
-        check(size == row["bytes"] and size % fitq2.SHARD_ALIGN == 0, f"{path.name}: size {size}")
-        length = struct.unpack("<Q", file.read(8))[0]
-        check(8 + length == row["data_offset"] and row["data_offset"] % fitq2.ALIGN == 0
-              and row["data_offset"] < size, f"{path.name}: data_offset")
-        raw = file.read(length)
-        text = raw.rstrip(b" ")
-        check(text[:1] == b"{" and text[-1:] == b"}" and len(raw) - len(text) < fitq2.ALIGN,
-              f"{path.name}: header padding")
-        header = _json(text, f"{path.name} header")
-        check(header.pop("__metadata__", None) == fitq2.SHARD_METADATA, f"{path.name}: __metadata__")
-        data_size = size - row["data_offset"]
-        cursor, claimed = 0, set()
-        for key, entry in sorted(header.items(), key=lambda kv: kv[1]["data_offsets"][0]):
+        for key, entry in extents(check, path.name, header, data_size):
             start, end = entry["data_offsets"]
-            check(start == cursor and end > start, f"{path.name}: {key} leaves a gap or overlaps")
-            cursor = end
+            check(end > start, f"{path.name}: {key} is empty")
             nbytes = end - start
             if key.startswith("__fitq_"):
                 ok = entry["dtype"] == "U8" and entry["shape"] == [nbytes]
@@ -170,11 +217,13 @@ def _shard(check, path, row, index):
                 else:
                     check(ok and re.fullmatch(r"__fitq_pad_\d+", key) and nbytes < fitq2.ALIGN
                           and end % fitq2.ALIGN == 0, f"{path.name}: pad {key}")
-                file.seek(row["data_offset"] + start)
+                file.seek(data_offset + start)
                 check(not any(file.read(nbytes)), f"{path.name}: pad {key} is not zero")
                 continue
-            owner = index.get(key)
-            if not check(owner is not None, f"{path.name}: {key} belongs to no record"):
+            owner = assigned.get(key)
+            if owner is None:
+                check(False, f"{path.name}: {key} belongs to {index[key][0]!r}, whose manifest shard is another file"
+                      if key in index else f"{path.name}: {key} belongs to no record")
                 continue
             name, field, dtype, shape = owner
             claimed.add(key)
@@ -182,7 +231,6 @@ def _shard(check, path, row, index):
                   and nbytes == math.prod(shape) * fitq2.ITEM_BYTES[dtype], f"{path.name}: {key} extent")
             if nbytes >= fitq2.ALIGN or field in ("streams", "u8", "s_row"):
                 check(start % fitq2.ALIGN == 0, f"{path.name}: {key} is not 256-byte aligned")
-        check(cursor == data_size, f"{path.name}: tensors end at {cursor}, data is {data_size}")
     return claimed
 
 
@@ -221,15 +269,21 @@ def verify(output, *, sample=2, fork_decode=None, oracle=True, name=None):
     check(all(set(row) == {"file", "bytes", "data_offset", "sha256", "group"} and row["group"] in fitq2.STACKS
               for row in shards), "meta.shards rows (file, bytes, data_offset, sha256, group)")
     check.done("manifest metadata")
-    index, weight_map = {}, {}
-    for rname, r in tensors.items():
+    # Every part once, in the shard its record names; each shard is checked against its own parts only.
+    index, weight_map, assigned = {}, {}, [{} for _ in shards]
+    for rname, r in sorted(tensors.items()):
+        shard = r["shard"]
+        if not check(type(shard) is int and 0 <= shard < count, f"{rname}: shard {shard!r} is not 0..{count - 1}"):
+            continue
         for f, (st, dtype, shape) in _part_spec(rname, r).items():
-            index[st] = (rname, f, dtype, shape)
-            weight_map[st] = shards[r["shard"]]["file"]
-    claimed = set()
-    for row in shards:
-        claimed |= _shard(check, output / row["file"], row, index)
-    check(claimed == set(index), f"parts missing from their shards: {sorted(set(index) - claimed)[:3]}")
+            if not check(st not in index, f"part {st!r} is named by both {index.get(st, ('',))[0]!r} and {rname!r}"):
+                continue
+            index[st] = assigned[shard][st] = (rname, f, dtype, shape)
+            weight_map[st] = shards[shard]["file"]
+    check.done("record parts")
+    for row, parts in zip(shards, assigned):
+        claimed = _shard(check, output / row["file"], row, parts, index)
+        check(claimed == set(parts), f"{row['file']}: parts missing: {sorted(set(parts) - claimed)[:3]}")
     document = _json((output / fitq2.INDEX).read_bytes(), fitq2.INDEX)
     check(document.get("weight_map") == weight_map, "the index weight_map differs from the manifest")
     check.done("shards")
@@ -287,13 +341,12 @@ def _addendum(check, output, weights, weight_map):
 
 
 def _reply_ref_header(check, path, entry):
-    """The sidecar's header against its entry: schema metadata and each tensor's geometry. No byte is hashed."""
+    """The sidecar's header against its entry: schema metadata, each tensor's geometry, and extents that cover the
+    payload exactly (no gap, overlap or truncation). No byte is hashed."""
     from .mc_package import mc_manifest
     if not check(path.is_file(), f"reply_ref sidecar {path.name} is missing"):
         return None
-    with path.open("rb") as file:
-        length = struct.unpack("<Q", file.read(8))[0]
-        header = _json(file.read(length), path.name)
+    header, _, data_offset, size = read_header(path)
     check(header.pop("__metadata__", None) == mc_manifest.reply_ref_metadata(entry["source"]),
           "reply_ref sidecar schema or source metadata")
     want = {}
@@ -301,6 +354,7 @@ def _reply_ref_header(check, path, entry):
         mean, rows = mc_manifest.reply_ref_tensors(layer)
         want[mean], want[rows] = ("F32", [entry["experts"], entry["intermediate"]]), ("I32", [entry["experts"]])
     check({k: (v["dtype"], v["shape"]) for k, v in header.items()} == want, "reply_ref sidecar tensors")
+    extents(check, f"reply_ref sidecar {path.name}", header, size - data_offset)
     return dict(file=path.name, layers=len(entry["layers"]))
 
 
@@ -313,10 +367,10 @@ def _name(check, name, source_repo):
 
 
 # The decode sample.
-def _tiles(streams, sample_count):
-    tiles = streams.shape[0] * streams.shape[1]
-    picks = sorted({0, tiles - 1, *(i * (tiles - 1) // (sample_count - 1) for i in range(sample_count))})
-    return picks
+def _tiles(input_tiles, output_tiles, sample_count):
+    """Spread tile indices (input-major: ``kt * output_tiles + nt``), first and last included."""
+    tiles = input_tiles * output_tiles
+    return sorted({0, tiles - 1, *(i * (tiles - 1) // (sample_count - 1) for i in range(sample_count))})
 
 
 def _decode_sample(output, tensors, shards, *, sample, fork_decode, oracle):
@@ -334,15 +388,19 @@ def _decode_sample(output, tensors, shards, *, sample, fork_decode, oracle):
         for rname in names:
             r = tensors[rname]
             n, k = r["shape"]
-            part = lambda field: _read_part(output, shards[r["shard"]], r["parts"][field])
-            s_row = np.frombuffer(part("s_row"), "<f4")
+            shard = shards[r["shard"]]
             if code == "plain8":
                 rows.append(dict(record=rname, code=code, comparison="plain8 has no stream to decode"))
                 continue
+            s_row = np.frombuffer(_read_part(output, shard, r["parts"]["s_row"]), "<f4")
             words = fitq2.CODES[code]["words"]
-            streams = np.frombuffer(part("streams"), "<u4").reshape(k // 16, n // 16, words)
-            picks = _tiles(streams, SAMPLE_TILES)
-            flat = streams.reshape(-1, words)[picks]
+            picks = _tiles(k // 16, n // 16, SAMPLE_TILES)
+            if fork_decode is None:
+                flat = _read_tiles(output, shard, r["parts"]["streams"], picks, words)
+            else:
+                streams = np.frombuffer(_read_part(output, shard, r["parts"]["streams"]), "<u4").reshape(
+                    k // 16, n // 16, words)
+                flat = streams.reshape(-1, words)[picks]
             ours = reference.v2_values(flat, code)
             row = dict(record=rname, code=code, tiles=picks)
             comparisons = ["mcq-reference"]
@@ -371,13 +429,41 @@ def _decode_sample(output, tensors, shards, *, sample, fork_decode, oracle):
     return rows
 
 
+def _part_extent(output, shard, name):
+    """``(path, absolute start, end)`` of one part, from the shard's bounded header."""
+    path = output / shard["file"]
+    header, _, data_offset, _ = read_header(path)
+    start, end = header[name]["data_offsets"]
+    return path, data_offset + start, data_offset + end
+
+
 def _read_part(output, shard, name):
-    with (output / shard["file"]).open("rb") as file:
-        length = struct.unpack("<Q", file.read(8))[0]
-        header = json.loads(file.read(length))
-        start, end = header[name]["data_offsets"]
-        file.seek(shard["data_offset"] + start)
-        return file.read(end - start)
+    path, start, end = _part_extent(output, shard, name)
+    with path.open("rb") as file:
+        file.seek(start)
+        data = file.read(end - start)
+    if len(data) != end - start:
+        raise Problems(f"{path.name}: {name} is truncated")
+    return data
+
+
+def _read_tiles(output, shard, name, picks, words):
+    """The sampled tiles of a streams part, each read at its own offset (``index * words * 4``): the declared
+    geometry places them, so the rest of the matrix is never read."""
+    path, start, end = _part_extent(output, shard, name)
+    size = words * 4
+    out = np.empty((len(picks), words), np.uint32)
+    with path.open("rb") as file:
+        for row, tile in enumerate(picks):
+            offset = start + tile * size
+            if offset + size > end:
+                raise Problems(f"{path.name}: tile {tile} of {name} lies past its extent")
+            file.seek(offset)
+            data = file.read(size)
+            if len(data) != size:
+                raise Problems(f"{path.name}: {name} is truncated at tile {tile}")
+            out[row] = np.frombuffer(data, "<u4")
+    return out
 
 
 def _oracle():

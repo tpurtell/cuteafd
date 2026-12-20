@@ -186,7 +186,7 @@ def _core_code(codebooks, core_code, widths, rotation, refit):
         raise ValueError(f"a {fitq2.CODEBOOK} recipe keeps core_widths = [], rotation 128 and no refit_scales: the "
                          "core takes core_code, every rotation is 128 x 128 and FITQ always refits")
     core_code = fitq2.DEFAULT_CORE_CODE if core_code is None else core_code
-    if core_code not in fitq2.CORE_CODES:
+    if not isinstance(core_code, str) or core_code not in fitq2.CORE_CODES:
         raise ValueError(f"core_code is one of {', '.join(fitq2.CORE_CODES)}")
     return core_code
 
