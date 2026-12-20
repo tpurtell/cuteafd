@@ -213,14 +213,14 @@ def test_a_ladder_meets_its_target_exactly_in_every_layer(widths, target, expert
 
 
 def test_three_widths_are_chosen_by_error_drop_per_bit():
-    """Louder experts never take less; with equal scores every unit takes its first step before any takes a second (a
-    unit's next step is worth less per bit than its last, 2^-2b)."""
+    """Louder experts never take less (an expert at the edge between two widths may raise its down alone: the exact
+    packing); with equal scores every unit takes its first step before any takes a second (a unit's next step is worth
+    less per bit than its last: the measured constants are convex in the bits)."""
     matrices = rows(layers=1, experts=32)
     _, got = laddered(matrices, lambda row: 2.0 ** (row.expert / 4), (1.25, 1.75, 2), 1.5)
-    by_expert = {expert: {got[row.name] for row in matrices if row.expert == expert} for expert in range(32)}
-    assert all(len(widths) == 1 for widths in by_expert.values())         # the score is the expert's: one width each
-    order = [next(iter(by_expert[expert])) for expert in range(32)]
-    assert order == sorted(order) and {1.25, 1.75, 2} == set(order)        # louder experts never take less
+    by_expert = [{got[row.name] for row in matrices if row.expert == expert} for expert in range(32)]
+    assert all(max(quiet) <= min(loud) for quiet, loud in zip(by_expert, by_expert[1:]))   # louder never take less
+    assert set().union(*by_expert) == {1.25, 1.75, 2} and sum(len(widths) > 1 for widths in by_expert) <= 2
     _, flat = laddered(matrices, lambda row: 1.0, (1.25, 1.75, 2), 1.5)
     assert sorted(flat.values()) == [1.25] * 48 + [1.75] * 48              # 0.25 bits over 96 matrices: 48 half steps
 
@@ -348,3 +348,43 @@ def test_ladder_widths_are_held_to_the_target():
                     flat | {name(0, "down_proj"): 3}):                     # not a ladder width
         with pytest.raises(ValueError, match="at a mean of 3.5"):
             ladder.check(unit(1), changed)
+
+
+@pytest.mark.parametrize("widths, target", [((2.5, 3.5), 3), ((3.5, 4.5), 4), ((0.5, 1), 0.75), ((1.25, 2), 1.5)])
+def test_two_widths_choose_alike_for_any_constants(widths, target, monkeypatch):
+    """With two widths the constants cancel: a layer of Qwen4-35B-A3B's size (256 experts) chooses the same with the
+    measured table as with the 2^-2b law it replaced (#1058), so run 1's choices are unchanged."""
+    import random
+    generator = random.Random(1058)
+    matrices = rows(layers=1, experts=256)
+    relative = {row.name: generator.lognormvariate(0, 1) for row in matrices}
+    uses = {expert: generator.randrange(1, 4000) for expert in range(256)}
+    energy = {expert: generator.lognormvariate(0, 1) for expert in range(256)}
+
+    def choice():
+        ladder = Ladder(widths, target, matrices, book(*widths))
+        return ladder.check(unit(0), ladder.choose(unit(0), relative, energy, uses))
+
+    measured = choice()
+    monkeypatch.setattr(allocate, "distortion", lambda bits: 2.0 ** (-2 * float(bits)))
+    assert choice() == measured and len(set(measured.values())) == 2
+
+
+def test_three_widths_follow_the_measured_constants(monkeypatch):
+    """With three widths the ratios of the constants decide how many units take each width, at the same bits."""
+    import collections
+    from mcq import distortion
+    matrices = rows(layers=1, experts=256)
+    relative = {row.name: 1.0 + (row.expert * 37 % 101) / 10 for row in matrices}
+
+    def counts():
+        ladder = Ladder((1.25, 1.75, 2), 1.5, matrices, book(1.25, 1.75, 2))
+        chosen = ladder.check(unit(0), ladder.choose(unit(0), relative, dict.fromkeys(range(256), 1.0),
+                                                     dict.fromkeys(range(256), 10 ** 9)))
+        return collections.Counter(chosen.values())
+
+    table = distortion.load()
+    assert [allocate.distortion(bits) for bits in (1.25, 1.75, 2)] == [table["fq1p25"], table["fq1p75"], table["fq2"]]
+    measured = counts()
+    monkeypatch.setattr(allocate, "distortion", lambda bits: {1.25: 1.0, 1.75: 0.9, 2: 0.1}[bits])
+    assert counts() != measured

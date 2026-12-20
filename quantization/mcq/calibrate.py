@@ -1066,6 +1066,8 @@ class CausalPass:
                 evidence["expert_encodes"] = encodes = mix.encodes()
                 journal.event("widths", unit=unit, encodes=encodes, kept=mix.kept, rebuilt=mix.rebuilt)
                 evidence["predicted_errors"] = mix.predicted
+                # What ``allocate.scores`` weighs them with, so a layer's choice can be replayed from its evidence.
+                evidence["expert_energy"], evidence["expert_uses"] = mix.energy(), mix.uses()
                 evidence["hessians_kept"], evidence["hessians_rebuilt"] = mix.kept, mix.rebuilt
                 timing.mark("predict_ns")
                 if not self.beside_encode:      # written at once: the watchdog times it as replay, not as a group

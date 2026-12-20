@@ -9,7 +9,8 @@ share of its matrices, and a target that does not give each of them a whole numb
 is known before its first encode.
 
 A FITQ 2.0 package (``Ladder``) takes one to three widths, each layer at exactly its target: the choice of least predicted
-error (``scores`` times the code's ``distortion``) at exactly the layer's bits, freely over the whole layer.
+error (``scores`` times the code's ``distortion``, measured once from the fork's encoder) at exactly the layer's bits,
+freely over the whole layer. With two widths the constants cancel: the choice is the same for any pair.
 """
 from __future__ import annotations
 
@@ -186,16 +187,19 @@ def _gcd(values):
 
 
 def distortion(bits):
-    """A code's relative error per unit of predicted error (``predict``): the Gaussian rate-distortion law, 2^(-2 bits). A
-    trellis code keeps a near-constant gap to it, which cancels between the codes of one layer."""
-    return 2.0 ** (-2 * float(bits))
+    """The relative error per unit of predicted error (``predict``) of the FITQ 2.0 code at ``bits``: its noise over the
+    mean square of what it encodes, measured once from the pinned fork's encoder on rotated-basis Gaussian tiles at the
+    run's beam (``distortion.TABLE``, #1058). With two widths in a layer any constants give the same choice (the
+    difference of the two multiplies every unit's score alike); with three their ratios decide."""
+    from . import distortion as measured, fitq2
+    return measured.load()[fitq2.code_for_width(bits)]
 
 
 class Ladder:
     """One model's routed experts at one, two or three widths of a codebook (FITQ 2.0, ``expert_widths``), each layer at
     exactly ``target`` bits per weight. Every unit (gate with up, or down) takes one of the widths; the layer's choice is
-    the one of least predicted error (each matrix's ``scores`` times its width's ``distortion``, the error the greedy rise
-    by error drop per bit spends its bits against) among those whose bits sum to the target exactly. An exact dynamic
+    the one of least predicted error (each matrix's ``scores`` times its width's measured ``distortion``) among those
+    whose bits sum to the target exactly. An exact dynamic
     program over the layer's bits above the lowest width, in steps of their common divisor, decides it: free over the
     whole layer, no share fixed per width, no special rule. A target is refused only where no choice meets it. On equal
     predicted error the earlier unit keeps the lower width. One width is a plain package: nothing to choose."""

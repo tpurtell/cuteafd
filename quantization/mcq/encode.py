@@ -36,7 +36,10 @@ from . import fork, profiles, rotation as rotating
 # layer 1 expert 174 down_proj; the other five sampled projections 4.8e-3 .. 8.7e-3). K3 is raised for GLM Flash, which reaches
 # 2.1e-2: four times FITQ's 5.3e-3 at K4 there (layer 4 expert 56 down_proj, #861). 3.5 is twice the 1.1e-2
 # that FITQ's error ratio of 3.5 to 4 bits on Qwen4 gives for that matrix.
-ERROR_BARS = {8: 1e-4, 6: 1e-3, 5.5: 1e-2, 5: 1e-2, 4.5: 1e-2, 4: 1e-2, 3.5: 2.2e-2, 3: 4e-2, 2.5: 4e-2, 2: 8e-2}
+# The codes below 2 bits (#1058) take the 2-bit bar scaled by their measured distortion over fq2's
+# (``fitq2_distortion.json``), rounded up: no held-out error of theirs had been measured.
+ERROR_BARS = {8: 1e-4, 6: 1e-3, 5.5: 1e-2, 5: 1e-2, 4.5: 1e-2, 4: 1e-2, 3.5: 2.2e-2, 3: 4e-2, 2.5: 4e-2, 2: 8e-2,
+              1.75: .12, 1.5: .16, 1.25: .23, 1: .33, .75: .44, .5: .62}
 # 4.5, 5 and 5.5 (#921): no bar of their own was set; they take the 4-bit bar, which a wider code must also meet.
 SEED, SIGMA = 787, .025
 EXPERT_BATCH = 32          # routed projections per batched encode: one two-part stage of a 16-expert group

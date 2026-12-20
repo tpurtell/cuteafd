@@ -226,29 +226,36 @@ def test_an_interrupted_pass_resumes_to_byte_identical_packages(reference, snaps
             assert path.read_bytes() == (second / path.name).read_bytes(), (name, path.name)
 
 
-def test_a_three_code_mix_in_one_pass(snapshot, tmp_path):
-    """Three widths in one package, beside a plain one (run 2's shape on codes that exist today). The tiny model routes a
-    few rows per expert, which the prior pulls to the layer's median: with a prior of one use the stand-in's spread reaches the
-    ladder."""
+def test_run_2_in_one_pass(snapshot, tmp_path):
+    """Run 2's four packages (#1058) on the codes below 2 bits: a three-code mix and a two-code mix, each beside a plain
+    package at its lowest code, from one pass. The tiny model routes a few rows per expert, which the prior pulls to the
+    layer's median: with a prior of one use the stand-in's spread reaches the ladder."""
     path = tmp_path / "recipe.toml"
     path.write_text(RECIPE.format(snapshot=snapshot, panel=tiny.PANEL, output=tmp_path / "output").replace(
+        "expert_bits = 3.5", "expert_bits = 1.25").replace(
         "expert_widths = [[2.5, 3.5], [3.5, 4.5], [3.5]]\nexpert_target = [3, 4, 3.5]",
-        "expert_widths = [[2.5, 3.5, 4.5], [4.5]]\nexpert_target = [3.25, 4.5]"))
+        "expert_widths = [[1.25, 1.75, 2], [1.25], [0.5, 1], [0.5]]\nexpert_target = [1.5, 1.25, 0.75, 0.5]"))
     with pytest.MonkeyPatch.context() as patch:
         prepare(patch, tmp_path / "root")
         patch.setattr(allocate, "scores", functools.partial(allocate.scores, prior=1))
         ENCODES.clear()
         result = cli.run(cli.Recipe.load(path), tmp_path / "root", device="cpu", workers=1, budgets=tiny.BUDGETS)
         encodes = dict(ENCODES)
-    assert sorted(result["packages"]) == ["glm5-flash-tiny-FITQ2-3.25bpw", "glm5-flash-tiny-FITQ2-K4.5"]
+    assert sorted(result["packages"]) == ["glm5-flash-tiny-FITQ2-0.75bpw", "glm5-flash-tiny-FITQ2-1.5bpw",
+                                          "glm5-flash-tiny-FITQ2-K0.5", "glm5-flash-tiny-FITQ2-K1.25"]
     assert all(row["verify_fitq2"] == "passed" for row in result["packages"].values()) and set(encodes.values()) == {1}
-    tensors = manifest(result["packages"]["glm5-flash-tiny-FITQ2-3.25bpw"]["output"])["tensors"]
-    layers = {}
-    for name, record in tensors.items():
-        if record["kind"] == "packed" and record["role"] == "expert":
-            layers.setdefault(record["layer"], []).append(Fraction(str(bits_of(record))))
-    assert all(sum(chosen) == Fraction(13, 4) * len(chosen) for chosen in layers.values())
-    assert any({float(bits) for bits in chosen} == {2.5, 3.5, 4.5} for chosen in layers.values())
+    for name, target, codes in (("glm5-flash-tiny-FITQ2-1.5bpw", Fraction(3, 2), {1.25, 1.75, 2}),
+                                ("glm5-flash-tiny-FITQ2-0.75bpw", Fraction(3, 4), {0.5, 1}),
+                                ("glm5-flash-tiny-FITQ2-K0.5", Fraction(1, 2), {0.5})):
+        layers = {}
+        for record in manifest(result["packages"][name]["output"])["tensors"].values():
+            if record["kind"] == "packed" and record["role"] == "expert":
+                layers.setdefault(record["layer"], []).append(Fraction(str(bits_of(record))))
+        assert all(sum(chosen) == target * len(chosen) for chosen in layers.values()), name
+        assert any({float(bits) for bits in chosen} == codes for chosen in layers.values()), name
+    # One encode per (matrix, code): the flat packages' encodes serve the mixes.
+    widths = collections.Counter(bits for _, bits in encodes)
+    assert set(widths) <= {0.5, 1, 1.25, 1.75, 2, 6} and {0.5, 1.25} <= set(widths)
 
 
 def test_fitq2_recipes_name_their_packages_and_refuse_what_cannot_be(tmp_path):

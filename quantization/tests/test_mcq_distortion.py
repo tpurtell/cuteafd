@@ -1,0 +1,77 @@
+"""The FITQ 2.0 codes' distortion constants (#1058): the checked-in table against the script that measured it.
+
+The table (``mcq/fitq2_distortion.json``) was measured on a GPU by ``python3 -m mcq.distortion``. The fork's CUDA tile
+encoders are bit-identical to its CPU search, so each code's first tile, encoded here on CPU at the run's beam,
+reproduces the table's ``probe_nmse`` exactly. The whole table is measured again on a GPU by the dev-tier test
+(``test_mcq_distortion_dev.py``)."""
+import json
+import math
+from pathlib import Path
+import sys
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from mcq import allocate, distortion, encode, fitq2, fork  # noqa: E402
+
+DOCUMENT = json.loads(distortion.TABLE.read_text())
+
+
+def test_the_table_has_every_trellis_code_measured_at_the_runs_beam():
+    codes = DOCUMENT["codes"]
+    assert list(codes) == distortion.trellis_codes() and len(codes) == 15 and "plain8" not in codes
+    measured = DOCUMENT["measured"]
+    assert (measured["seed"], measured["inputs"], measured["blocks"], measured["keep"], measured["probe_tiles"]) == (
+        distortion.SEED, distortion.INPUTS, distortion.BLOCKS, encode.FITQ_BEAM, distortion.PROBE_TILES)
+    assert len(DOCUMENT["fork_revision"]) == 40 and DOCUMENT["schema"] == distortion.SCHEMA
+    constants = [codes[code]["nmse"] for code in codes]
+    assert constants == sorted(constants, reverse=True)                       # a wider code never loses more
+    for code, row in codes.items():
+        assert row["bits"] == fitq2.CODES[code]["bits"]
+        # No code beats the Gaussian rate-distortion bound; the refit never adds error.
+        assert 2.0 ** (-2 * row["bits"]) < row["nmse"] <= row["plain_nmse"] < 1
+    assert distortion.load() == {code: row["nmse"] for code, row in codes.items()}
+    assert allocate.distortion(1.25) == codes["fq1p25"]["nmse"] and allocate.distortion(4) == codes["fq4"]["nmse"]
+
+
+@pytest.mark.parametrize("code", distortion.trellis_codes())
+def test_the_first_tile_of_every_code_reproduces_on_cpu(code):
+    assert distortion.probe(code, device="cpu") == DOCUMENT["codes"][code]["probe_nmse"]
+
+
+def test_the_targets_are_one_fixed_stream():
+    two = distortion.blocks(2)
+    assert np.array_equal(two[:1], distortion.blocks(1)) and two.dtype == np.float32
+    rms = np.sqrt(np.square(two.astype(np.float64)).mean(-1))
+    assert np.allclose(rms, 1, atol=1e-6)
+    assert np.array_equal(distortion.untile(distortion.tiles(two), 2), two)
+    tile = distortion.tiles(two)[1]                                          # input tile 1 of block 0
+    assert tile[16 * 3 + 5] == two[0, 3, 16 + 5]                              # value p = 16 n + k
+
+
+def test_a_table_without_every_code_is_refused(tmp_path):
+    document = json.loads(json.dumps(DOCUMENT))
+    del document["codes"]["fq0p75"]
+    (tmp_path / "t.json").write_text(json.dumps(document))
+    with pytest.raises(ValueError, match=r"missing \['fq0p75'\]"):
+        distortion.load(tmp_path / "t.json")
+    document = json.loads(json.dumps(DOCUMENT))
+    document["codes"]["fq2"]["nmse"] = math.inf
+    (tmp_path / "t.json").write_text(json.dumps(document))
+    with pytest.raises(ValueError, match="in \\(0, 1\\)"):
+        distortion.load(tmp_path / "t.json")
+
+
+def test_the_table_names_the_fork_it_was_measured_with():
+    """The constants come from the fork's encoders: re-measure (``python3 -m mcq.distortion``) when they change. The
+    low-bit encoders (#1051) are on the pinned fork; the revision is provenance, not a gate on later pins."""
+    assert DOCUMENT["fork_revision"] in (fork.pin()["revision"], "bc982122b6f787bc1579e30c86780741a9597f91")
+
+
+def test_the_codes_below_2_bits_have_held_out_bars_scaled_from_the_2_bit_bar():
+    constants = distortion.load()
+    for code in ("fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75"):
+        bits = fitq2.CODES[code]["bits"]
+        scaled = encode.ERROR_BARS[2] * constants[code] / constants["fq2"]
+        assert scaled <= encode.ERROR_BARS[bits] <= scaled * 1.1, code

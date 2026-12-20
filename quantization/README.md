@@ -98,9 +98,13 @@ matrices is refused, with the nearest valid ones. The package is named by both w
 A `fitq2` recipe writes several packages from one pass: each `expert_widths` entry is one to three FITQ 2.0 widths and
 makes one package, and `expert_target` is one number or one per entry. Run 1 for Qwen4 is
 `expert_widths = [[2.5, 3.5], [3.5, 4.5], [3.5]]` with `expert_target = [3, 4, 3.5]`: `-FITQ2-3bpw`, `-FITQ2-4bpw` and
-`-FITQ2-K3.5`, each with the fq6 core. Each mix meets its target exactly in every layer (`allocate.Ladder`): units rise
-one width at a time by predicted error drop per bit (the prediction times `2^-2b`), freely over the whole layer. A
-plain entry rides along at its one width. Every (matrix, code) and every core matrix is encoded once and written into
+`-FITQ2-K3.5`, each with the fq6 core. Run 2 is `expert_widths = [[1.25, 1.75, 2], [1.25], [0.5, 1], [0.5]]` with
+`expert_target = [1.5, 1.25, 0.75, 0.5]`: `-FITQ2-1.5bpw`, `-FITQ2-K1.25`, `-FITQ2-0.75bpw` and `-FITQ2-K0.5`, on the codes
+below 2 bits (fq0p5 .. fq1p75, #1051). Each mix meets its target exactly in every layer (`allocate.Ladder`): the choice
+of least predicted error, each matrix's prediction times its code's distortion constant, freely over the whole layer.
+The constants (`mcq/fitq2_distortion.json`) are measured once from the fork's encoder on rotated-basis Gaussian tiles
+at the run's beam (`python3 -m mcq.distortion`, from `quantization/`); with two widths they cancel, with three their
+ratios decide. A plain entry rides along at its one width. Every (matrix, code) and every core matrix is encoded once and written into
 every package that takes it, and the run ends with `verify-fitq2` on each package (receipt
 `RUN_ROOT/packages/<name>/verify-fitq2.json`); `mcq verify` does not take fitq2 recipes.
 

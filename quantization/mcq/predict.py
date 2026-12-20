@@ -126,6 +126,14 @@ class Mix:
         self.predicted = {name: self.predicted[name] for name in next(iter(self.widths.values()))}
         return self.widths
 
+    def energy(self):
+        """``{expert: output energy per use}`` of the layer's experts, as ``choose`` weighed them."""
+        return {str(expert): value for expert, value in sorted(self._energy.items())}
+
+    def uses(self):
+        """``{expert: calibration uses}``, as ``choose`` weighed them."""
+        return {str(expert): value for expert, value in sorted(self._uses.items())}
+
     def encodes(self):
         """How many matrices of the layer are encoded at each width: one at every width that any package gives it."""
         distinct = {(name, bits) for widths in self.widths.values() for name, bits in widths.items()}

@@ -467,12 +467,13 @@ def _package_plans(recipe, adapter_class, source, adapter, units, rows, codecs):
 def _identity(recipe, root, source, adapter, **scope):
     """Everything that decides the numbers: source, corpus, recipe, contract, the fork and the
     adapter's vendor pins, and the numeric source files. ``scope`` adds a run's unit list."""
-    from . import calibrate, encode, fork, journal as journaling, predict
+    from . import calibrate, distortion, encode, fork, journal as journaling, predict
     return journaling.numeric_identity(
         source=source.identity(), corpus=journaling.file_digest(Path(root) / "corpus/manifest.json"),
         recipe=dict(recipe.identity(), pins=adapter.pins(), **scope), fork_pin=fork.pin(),
         numeric_files=[calibrate.__file__, encode.__file__, rotating.__file__, *adapter.numeric_files,
-                       *([] if recipe.expert_widths is None else [allocate.__file__, predict.__file__])],
+                       *([] if recipe.expert_widths is None else [allocate.__file__, predict.__file__])
+                       + ([distortion.TABLE] if recipe.core_code is not None and recipe.expert_widths else [])],
         contract=recipe.contract().identity())
 
 

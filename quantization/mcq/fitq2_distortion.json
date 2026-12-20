@@ -1,0 +1,122 @@
+{
+ "schema": "mcq-fitq2-distortion-v1",
+ "fork_revision": "bc982122b6f787bc1579e30c86780741a9597f91",
+ "measured": {
+  "seed": 1058,
+  "inputs": 512,
+  "blocks": 128,
+  "tiles": 4096,
+  "probe_tiles": 1,
+  "keep": 1024,
+  "device": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+  "targets": "standard normal rows at unit RMS (FP64, then FP32), 2.0 tile placement",
+  "nmse": "after each row's least-squares scale refit; plain_nmse at the unit scale"
+ },
+ "codes": {
+  "fq0p5": {
+   "bits": 0.5,
+   "nmse": 0.536983480692879,
+   "plain_nmse": 0.5551253621013997,
+   "probe_nmse": 0.5410984569188563,
+   "seconds": 2.3
+  },
+  "fq0p75": {
+   "bits": 0.75,
+   "nmse": 0.3810678474824569,
+   "plain_nmse": 0.38628993880597967,
+   "probe_nmse": 0.386181717402588,
+   "seconds": 77.8
+  },
+  "fq1": {
+   "bits": 1,
+   "nmse": 0.28002551012410615,
+   "plain_nmse": 0.28319210270153977,
+   "probe_nmse": 0.2812019644686565,
+   "seconds": 0.7
+  },
+  "fq1p25": {
+   "bits": 1.25,
+   "nmse": 0.19352074563260604,
+   "plain_nmse": 0.19400596821494,
+   "probe_nmse": 0.1899493260184319,
+   "seconds": 0.2
+  },
+  "fq1p5": {
+   "bits": 1.5,
+   "nmse": 0.13804739220375856,
+   "plain_nmse": 0.13825504030296756,
+   "probe_nmse": 0.1381071996997924,
+   "seconds": 0.2
+  },
+  "fq1p75": {
+   "bits": 1.75,
+   "nmse": 0.10151647615574567,
+   "plain_nmse": 0.10179101033408489,
+   "probe_nmse": 0.09327582156028039,
+   "seconds": 2.0
+  },
+  "fq2": {
+   "bits": 2,
+   "nmse": 0.06953681387118661,
+   "plain_nmse": 0.06966896764764378,
+   "probe_nmse": 0.06917351399680663,
+   "seconds": 2.7
+  },
+  "fq2p5": {
+   "bits": 2.5,
+   "nmse": 0.03529577494760465,
+   "plain_nmse": 0.035367902657483956,
+   "probe_nmse": 0.03559523906378519,
+   "seconds": 0.8
+  },
+  "fq3": {
+   "bits": 3,
+   "nmse": 0.018307302134453016,
+   "plain_nmse": 0.01835040741915235,
+   "probe_nmse": 0.017396305510754245,
+   "seconds": 0.1
+  },
+  "fq3p5": {
+   "bits": 3.5,
+   "nmse": 0.009150863583288421,
+   "plain_nmse": 0.009173648525037688,
+   "probe_nmse": 0.008803835491642098,
+   "seconds": 0.5
+  },
+  "fq4": {
+   "bits": 4,
+   "nmse": 0.004470587117034867,
+   "plain_nmse": 0.004481525899911219,
+   "probe_nmse": 0.004222152429744192,
+   "seconds": 1.5
+  },
+  "fq4p5": {
+   "bits": 4.5,
+   "nmse": 0.0022836855550657114,
+   "plain_nmse": 0.0022895408160454084,
+   "probe_nmse": 0.0021829133446601917,
+   "seconds": 0.2
+  },
+  "fq5": {
+   "bits": 5,
+   "nmse": 0.0011489618507724592,
+   "plain_nmse": 0.0011519658822205148,
+   "probe_nmse": 0.0011136107987614085,
+   "seconds": 0.1
+  },
+  "fq5p5": {
+   "bits": 5.5,
+   "nmse": 0.0005827176500409185,
+   "plain_nmse": 0.0005844222915175672,
+   "probe_nmse": 0.0005557327373823907,
+   "seconds": 0.1
+  },
+  "fq6": {
+   "bits": 6,
+   "nmse": 0.0002872518642698151,
+   "plain_nmse": 0.0002879647235397559,
+   "probe_nmse": 0.00027851180267823936,
+   "seconds": 1.6
+  }
+ }
+}
