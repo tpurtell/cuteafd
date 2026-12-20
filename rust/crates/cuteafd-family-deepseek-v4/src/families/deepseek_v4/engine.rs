@@ -327,7 +327,9 @@ struct GraphKey {
 }
 
 impl GraphKey {
-    // Attribute one bank refusal, not one per logical segment or layer. Group
+    // Attribute one eager fallback per bank lookup. Includes failed captures
+    // and all ticket refusals (even permanently eager or in-flight keys).
+    // A variant alone cannot diagnose reserve exhaustion or a prewarm gap. Group
     // by the startup geometry and actual attention path. C4 alone cannot tell
     // the two class-1 steps apart. Experts and tail never use bucket rows.
     fn note_spanning_miss(self, site: crate::shared::decode_graph::MissSite, tables: Option<&StepTables>) {
@@ -1572,24 +1574,24 @@ impl<'a> Engine<'a> {
             // SAFETY: the graph's pointers are persistent engine buffers of that rank.
             return self.on(rank, || unsafe { crate::shared::decode_graph::launch(&self.library, raw, stream, graphs.borrow().launch_tally()) });
         }
+        let eager = |reason: &'static str| {
+            // Warming captures only: running the body here would execute
+            // uninitialized routes or wait for peer work nobody queued.
+            if self.capture_only.get() { return Ok(()); }
+            // Cycle tracking starts after warmup only for enabled reserves.
+            if self.decode_buckets.get() && self.graph_spans() && self.graph_cycles.borrow().is_some() {
+                if let Some(site) = graphs.borrow().miss_site() {
+                    key.note_spanning_miss(site, tables);
+                }
+            }
+            self.coverage_legacy(rank, key, crate::shared::decode_graph::census::Launch::Eager, reason);
+            segment()
+        };
         let pinned = self.graph_pinned(&key);
         let ticket = graphs.borrow_mut().cache_ticket(&key, pinned, None);
-        let mut ticket = match ticket {
-            Some(ticket) => ticket,
-            None => {
-                self.graph_eager.set(self.graph_eager.get() + 1);
-                // Warming captures only: running the body here would execute
-                // uninitialized routes or wait for peer work nobody queued.
-                if self.capture_only.get() { return Ok(()); }
-                // Cycle tracking starts after warmup only for enabled reserves.
-                if self.decode_buckets.get() && self.graph_spans() && self.graph_cycles.borrow().is_some() {
-                    if let Some(site) = graphs.borrow().miss_site() {
-                        key.note_spanning_miss(site, tables);
-                    }
-                }
-                self.coverage_legacy(rank, key, crate::shared::decode_graph::census::Launch::Eager, "no-room");
-                return segment();
-            }
+        let Some(mut ticket) = ticket else {
+            self.graph_eager.set(self.graph_eager.get() + 1);
+            return eager("no-room");
         };
         // No synchronization here: peer segments may not yet have been queued.
         // SAFETY: capture records launches on this rank's persistent stream.
@@ -1597,8 +1599,7 @@ impl<'a> Engine<'a> {
             if graphs.borrow_mut().cache_ticket_failed(ticket, &error) {
                 tracing::warn!(%error, "graph capture unavailable; running eagerly");
             }
-            if self.capture_only.get() { return Ok(()); }
-            return segment();
+            return eager("begin-capture-failed");
         }
         let captured = segment();
         let exec = self.on(rank, || unsafe { crate::shared::decode_graph::end_capture(&self.library, stream, &mut ticket) });
@@ -1613,8 +1614,7 @@ impl<'a> Engine<'a> {
                 if graphs.borrow_mut().cache_ticket_failed(ticket, &error) {
                     tracing::warn!(%error, "graph instantiation unavailable; running eagerly");
                 }
-                if self.capture_only.get() { return Ok(()); }
-                return segment();
+                return eager("end-capture-failed");
             }
         };
         if let Some(error) = inspection_error {
@@ -2915,6 +2915,7 @@ mod coverage_tests {
             table_width: 1, table_stride: 1, previous: 1, tp2_broadcast: false, exchange_f32: false };
         for end in [metadata::prewarm_window_position(), metadata::prewarm_last_position(1)] {
             let tables = metadata::prewarm_step(&pool, 16, 1, end, 2048, 1024)?;
+            site.cycle = Cycle::Decode;
             key.note_spanning_miss(site, Some(&tables));
             site.cycle = Cycle::Verify;
             GraphKey { layer: 4, ..key }.note_spanning_miss(site, Some(&tables));
@@ -2923,14 +2924,17 @@ mod coverage_tests {
         tail.note_spanning_miss(site, None);
         site.cycle = Cycle::Other;
         tail.note_spanning_miss(site, None);
-        let variants: Vec<_> = missing_variants().into_iter().filter(|v| v.device == Some(site.device)).collect();
-        assert_eq!(variants.len(), 3);
-        assert_eq!(variants[0].shape, "bucket=16 c4_width_class=1 end=win attention=c4");
-        assert_eq!(variants[0].cycles, [(Cycle::Decode, 1), (Cycle::Verify, 1)]);
-        assert_eq!(variants[1].shape, "bucket=16 c4_width_class=1 end=last attention=c4");
-        assert_eq!(variants[1].runs, 2);
-        assert_eq!(variants[2].shape, "exact_rows=13 kind=tail");
-        assert_eq!(variants[2].runs, 1);
+        let variants = missing_variants();
+        let find = |shape: &str| variants.iter().find(|v| v.family == "deepseek_v4"
+            && v.site == Some(site.site) && v.device == Some(site.device) && v.shape == shape).unwrap();
+        for end in ["win", "last"] {
+            let variant = find(&format!("bucket=16 c4_width_class=1 end={end} attention=c4"));
+            assert_eq!(variant.runs, 2);
+            assert_eq!(variant.cycles, [(Cycle::Decode, 1), (Cycle::Verify, 1)]);
+        }
+        let tail = find("exact_rows=13 kind=tail");
+        assert_eq!(tail.runs, 1);
+        assert_eq!(tail.cycles, [(Cycle::Verify, 1)]);
         Ok(())
     }
 

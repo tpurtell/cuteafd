@@ -32,8 +32,15 @@ fn the_capture_pass_runs_no_eager_peer_operation() {
     let replay = body(engine, "fn replay_on(", "fn peer_segment(");
     let peer_experts = body(engine, "fn peer_experts(", "fn expert_key(");
     assert!(peer_experts.contains("self.replay_on(1, self.tp2_key(layer, t, index), None, run)"));
-    // A capture pass never runs a body it recorded.
-    assert_eq!(replay.matches("if self.capture_only.get() { return Ok(()); }").count(), 5);
+    // A hit, an eager fallback and a successful capture each guard execution.
+    let guard = "if self.capture_only.get() { return Ok(()); }";
+    assert_eq!(replay.matches(guard).count(), 3);
+    let eager = body(replay, "let eager = |", "let pinned =");
+    let after_guard = eager.split_once(guard).unwrap().1;
+    assert!(body(after_guard, "key.note_spanning_miss(site, tables);", "segment()").contains("Launch::Eager"));
+    for reason in ["no-room", "begin-capture-failed", "end-capture-failed"] {
+        assert!(replay.contains(&format!("return eager(\"{reason}\");")));
+    }
     // The warm expert dispatch posts no Spark request and lands no wave.
     let experts = body(engine, "fn decode_experts(", "/// Logits of the last `n` of `t` rows");
     let warm = body(experts, "if self.graph_warming.get() || self.capture_only.get() {", "if self.skip_routed {");
