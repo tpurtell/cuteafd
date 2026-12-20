@@ -785,6 +785,8 @@ def _build_cluster_at(base_dir: Path, monkeypatch) -> dict:
     hermetic_legacy.mkdir(exist_ok=True)
     hermetic_remote_tmp = base_dir / 'hermetic_remote_tmp'
     hermetic_remote_tmp.mkdir(exist_ok=True)
+    hermetic_remote_var_tmp = base_dir / 'hermetic_remote_var_tmp'
+    hermetic_remote_var_tmp.mkdir(exist_ok=True)
 
     monkeypatch.setattr(agent, '_scan_processes_detailed', _hermetic_scan_procs)
     monkeypatch.setattr(agent, '_proc_check_target', _hermetic_proc_check)
@@ -795,6 +797,7 @@ def _build_cluster_at(base_dir: Path, monkeypatch) -> dict:
     monkeypatch.setattr(mh, '_collect_coordinator_live_pids', _hermetic_live_pids)
     monkeypatch.setattr(mh, 'DEFAULT_LEGACY_CACHE_ROOT', str(hermetic_legacy))
     monkeypatch.setattr(mh, 'DEFAULT_REMOTE_TMP_ROOT', str(hermetic_remote_tmp))
+    monkeypatch.setattr(mh, 'DEFAULT_REMOTE_VAR_TMP_ROOT', str(hermetic_remote_var_tmp))
     monkeypatch.setattr(mh, 'run_local_host_agent_subprocess', _hermetic_local_subproc)
 
     remote_caches = {}
@@ -3681,12 +3684,15 @@ def test_build_cache_atime_readonly_hit_container_mount_and_live_process(relatim
 
 
 def test_build_cache_noatime_mount_and_unreadable_mountinfo_fail_closed(cluster, monkeypatch):
-    """Review #1808 I-A (b):
+    """Review #1808 I-A (b) + #1050 G12:
     - noatime in /proc/self/mountinfo (field 6 OR field 10 super-opts, incl. Btrfs subvol st_dev mismatch)
-      keeps directory build caches fail-closed with reason_key `noatime_mount_cannot_verify_usage`;
+      or /proc/mounts falls back cleanly to directory-tree max mtime with conservative >=24h floor
+      (`atime_mode == 'noatime_mtime_fallback'`), keeping fresh stores (<24h mtime even at
+      `older_than_hours=3`) while allowing stale idle stores (>=24h mtime) to clear safely;
     - Missing /proc/self/mountinfo falls back to /proc/mounts (both noatime and relatime);
-    - Both unreadable fails closed with `mount_options_unreadable`;
-    - Phase-3 apply recheck catches a remount to noatime with `rechecked_noatime_mount_cannot_verify_usage`."""
+    - Both unreadable STILL fails closed with `mount_options_unreadable`;
+    - Phase-3 apply recheck catches a remount to noatime for a store <24h old (valid under
+      relatime 3h cutoff with old atime, rejected under noatime 24h mtime floor with `rechecked_used_again`)."""
     root = cluster['raptor_cache']
     real_root = agent.real(root)
     sc_file = _make_file(root / 'sccache/a/obj.o', age=OLD_TS)
@@ -3695,7 +3701,7 @@ def test_build_cache_noatime_mount_and_unreadable_mountinfo_fail_closed(cluster,
     _backdate_tree(root / 'export-cache', age=OLD_TS)
     fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_noatime', cluster['tmp'] / 'dk_noatime.json', [])
 
-    def _run_agent(mode: str, *, approved_paths=None, approved_inodes=None) -> dict:
+    def _run_agent(mode: str, *, older_than_hours: float = 24.0, approved_paths=None, approved_inodes=None) -> dict:
         return agent.run_host_agent({
             'host': 'raptor',
             'role': 'coordinator',
@@ -3704,7 +3710,7 @@ def test_build_cache_noatime_mount_and_unreadable_mountinfo_fail_closed(cluster,
             'no_kache': True,
             'actor': 'agy',
             'now_utc': FIXED_NOW.strftime('%Y-%m-%dT%H:%M:%SZ'),
-            'older_than_hours': 24.0,
+            'older_than_hours': older_than_hours,
             'cache_root': str(root),
             'require_docker': True,
             'docker_bin': str(fake_dk),
@@ -3717,49 +3723,55 @@ def test_build_cache_noatime_mount_and_unreadable_mountinfo_fail_closed(cluster,
     monkeypatch.setattr(agent, '_PROC_MOUNTINFO_PATH', str(fake_mi))
     monkeypatch.setattr(agent, '_PROC_MOUNTS_PATH', str(fake_mounts))
 
-    # 1. noatime in mountinfo field 6 with Btrfs-style mismatched dev (0:50 vs actual st_dev)
-    #    and longer mount point overriding a relatime '/' mount!
+    # 1. noatime in mountinfo field 6 (Btrfs subvol mismatched dev) with stale mtime (>=24h):
+    #    reclaimable via `noatime_mtime_fallback`, while a fresh store (<24h mtime) is kept even at 3h!
+    ts_12h = NOW_TS - 12.0 * 3600.0
+    os.utime(exp_file, (OLD_TS, ts_12h), follow_symlinks=False)
     fake_mi.write_text(
         f'45 1 0:35 / / rw,relatime shared:1 - ext4 /dev/root rw\n'
         f'268 45 0:50 /dev {real_root} rw,noatime shared:232 - btrfs /dev/nvme0n1p1 rw,nodatasum\n',
         encoding='utf-8',
     )
-    res_noatime = _run_agent('plan')
+    res_noatime = _run_agent('plan', older_than_hours=3.0)
     assert res_noatime['status'] == 'ok'
-    assert res_noatime['candidates'] == []
+    assert [c['rel'] for c in res_noatime['candidates']] == ['sccache']
+    assert res_noatime['candidates'][0]['meta']['atime_mode'] == 'noatime_mtime_fallback'
+    assert res_noatime['candidates'][0]['meta']['min_age_hours'] == 24.0
     kept_map = {k['rel']: k for k in res_noatime['kept'] if k['kind'] == 'build_cache'}
-    assert set(kept_map.keys()) == {'sccache', 'export-cache'}
-    for k in kept_map.values():
-        assert 'noatime_mount_cannot_verify_usage' in k['reason_keys']
-        assert all(agent.REASON_KEY_RE.fullmatch(rk) for rk in k['reason_keys'])
+    assert set(kept_map.keys()) == {'export-cache'}
+    assert 'within_grace_window' in kept_map['export-cache']['reason_keys']
+    assert all(agent.REASON_KEY_RE.fullmatch(rk) for rk in kept_map['export-cache']['reason_keys'])
 
-    # 2. noatime in mountinfo field 10 super-options also fails closed!
+    # 2. noatime in mountinfo field 10 super-options also activates noatime mtime fallback (24h floor)!
     fake_mi.write_text(
         f'268 45 0:50 / {real_root} rw,relatime shared:232 - ext4 /dev/sda1 rw,noatime\n',
         encoding='utf-8',
     )
-    res_super = _run_agent('plan')
-    assert res_super['candidates'] == []
-    assert all(
-        'noatime_mount_cannot_verify_usage' in k['reason_keys']
+    res_super = _run_agent('plan', older_than_hours=3.0)
+    assert [c['rel'] for c in res_super['candidates']] == ['sccache']
+    assert res_super['candidates'][0]['meta']['atime_mode'] == 'noatime_mtime_fallback'
+    assert any(
+        k['rel'] == 'export-cache' and 'within_grace_window' in k['reason_keys']
         for k in res_super['kept'] if k['kind'] == 'build_cache'
     )
 
-    # 3. Missing mountinfo -> fallback to /proc/mounts with noatime -> kept fail-closed!
+    # 3. Missing mountinfo -> fallback to /proc/mounts with noatime -> same 24h mtime fallback!
     fake_mi.unlink()
     fake_mounts.write_text(
         f'/dev/root / ext4 rw,relatime 0 0\n'
         f'/dev/nvme0n1p1 {real_root} btrfs rw,noatime,ssd 0 0\n',
         encoding='utf-8',
     )
-    res_fb_noatime = _run_agent('plan')
-    assert res_fb_noatime['candidates'] == []
-    assert all(
-        'noatime_mount_cannot_verify_usage' in k['reason_keys']
+    res_fb_noatime = _run_agent('plan', older_than_hours=3.0)
+    assert [c['rel'] for c in res_fb_noatime['candidates']] == ['sccache']
+    assert res_fb_noatime['candidates'][0]['meta']['atime_mode'] == 'noatime_mtime_fallback'
+    assert any(
+        k['rel'] == 'export-cache' and 'within_grace_window' in k['reason_keys']
         for k in res_fb_noatime['kept'] if k['kind'] == 'build_cache'
     )
 
-    # 4. Missing mountinfo -> fallback to /proc/mounts with relatime -> idle caches ARE reclaimable!
+    # 4. Missing mountinfo -> fallback to /proc/mounts with relatime -> both idle caches reclaimable when old!
+    _backdate_tree(root / 'export-cache', age=OLD_TS)
     fake_mounts.write_text(
         f'/dev/nvme0n1p1 {real_root} btrfs rw,relatime,ssd 0 0\n',
         encoding='utf-8',
@@ -3767,7 +3779,7 @@ def test_build_cache_noatime_mount_and_unreadable_mountinfo_fail_closed(cluster,
     res_fb_ok = _run_agent('plan')
     assert {c['rel'] for c in res_fb_ok['candidates']} == {'sccache', 'export-cache'}
 
-    # 5. Both mountinfo AND /proc/mounts missing/unreadable -> fail closed!
+    # 5. Both mountinfo AND /proc/mounts missing/unreadable -> STILL fail closed!
     fake_mounts.unlink()
     res_unreadable = _run_agent('plan')
     assert res_unreadable['candidates'] == []
@@ -3776,7 +3788,12 @@ def test_build_cache_noatime_mount_and_unreadable_mountinfo_fail_closed(cluster,
         for k in res_unreadable['kept'] if k['kind'] == 'build_cache'
     )
 
-    # 6. Phase-3 apply recheck catches a remount to noatime right before clearing!
+    # 6. Phase-3 apply recheck catches a remount to noatime right before clearing when mtime < 24h!
+    #    Under relatime with older_than_hours=3.0, mtime=12h & atime=30h (< now - 27h) passes plan,
+    #    then remounting to noatime enforces the 24h mtime floor and rejects with rechecked_used_again!
+    ts_30h = NOW_TS - 30.0 * 3600.0
+    _backdate_tree(root / 'sccache', age=ts_30h)
+    os.utime(sc_file, (ts_30h, ts_12h), follow_symlinks=False)
     st_sc = os.lstat(root / 'sccache')
     fake_mi.write_text(
         f'268 45 0:50 / {real_root} rw,relatime shared:232 - ext4 /dev/sda1 rw\n',
@@ -3797,6 +3814,7 @@ def test_build_cache_noatime_mount_and_unreadable_mountinfo_fail_closed(cluster,
     monkeypatch.setattr(agent, '_inspect_build_cache_mount_atime', flip_to_noatime_on_recheck)
     res_remount = _run_agent(
         'apply',
+        older_than_hours=3.0,
         approved_paths=[str(real_root / 'sccache')],
         approved_inodes={str(real_root / 'sccache'): [st_sc.st_dev, st_sc.st_ino]},
     )
@@ -3805,7 +3823,7 @@ def test_build_cache_noatime_mount_and_unreadable_mountinfo_fail_closed(cluster,
     assert sc_file.is_file()
     assert exp_file.is_file()
     sc_kept = [k for k in res_remount['kept'] if k['rel'] == 'sccache']
-    assert sc_kept and 'rechecked_noatime_mount_cannot_verify_usage' in sc_kept[0]['reason_keys']
+    assert sc_kept and 'rechecked_used_again' in sc_kept[0]['reason_keys']
 
 
 def test_build_cache_relatime_24h_lag_boundary_vs_strictatime(cluster, monkeypatch):
@@ -14993,6 +15011,7 @@ def test_nit10_remote_tmp_and_legacy_defaults_wire_even_with_remote_runner(clust
     # Restore real production defaults for this non-mutating payload-capture test.
     monkeypatch.setattr(mh, 'DEFAULT_LEGACY_CACHE_ROOT', '~/.cache/cuteafd')
     monkeypatch.setattr(mh, 'DEFAULT_REMOTE_TMP_ROOT', '/tmp')
+    monkeypatch.setattr(mh, 'DEFAULT_REMOTE_VAR_TMP_ROOT', '/var/tmp')
     captured: dict[str, dict] = {}
 
     def capture_local(payload: dict) -> dict:
@@ -15019,8 +15038,10 @@ def test_nit10_remote_tmp_and_legacy_defaults_wire_even_with_remote_runner(clust
     assert ec == 0
     assert captured['local']['legacy_cache_root'] is None
     assert captured['local']['remote_tmp_root'] is None
+    assert captured['local']['remote_var_tmp_root'] is None
     assert captured['cassowary']['legacy_cache_root'] == '~/.cache/cuteafd'
     assert captured['cassowary']['remote_tmp_root'] == '/tmp'
+    assert captured['cassowary']['remote_var_tmp_root'] == '/var/tmp'
 
     # Explicit overrides (including empty string to disable) are honored.
     captured.clear()
@@ -15031,11 +15052,13 @@ def test_nit10_remote_tmp_and_legacy_defaults_wire_even_with_remote_runner(clust
         remote_runner=capture_remote,
         legacy_cache_root='/custom/legacy',
         remote_tmp_root='',
+        remote_var_tmp_root='',
         pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
     )
     assert ec2 == 0
     assert captured['cassowary']['legacy_cache_root'] == '/custom/legacy'
     assert captured['cassowary']['remote_tmp_root'] is None
+    assert captured['cassowary']['remote_var_tmp_root'] is None
 
 
 def test_g9_stopped_container_does_not_block_build_caches_and_kept_bytes_are_measured(relatime_cluster):
@@ -15157,3 +15180,636 @@ def test_content_marker_scan_fails_closed_at_max_depth_with_depth6_weights(tmp_p
     (shallow / 'carry').mkdir(parents=True)
     (shallow / 'carry' / 'observer.py').write_text('print("ok")\n', encoding='utf-8')
     assert agent._scan_protected_content_markers(shallow, kind='ad_hoc_cache') == ''
+
+
+def test_g11_remote_var_tmp_sweep_72h_uid_symlink_fd_and_content_markers(cluster, monkeypatch):
+    """#1050 G11: Remote /var/tmp PeerSwarm/CuteAFD sweep:
+    - Sweeps tj-owned matching prefixes (`psg*`, `psg134*`, `claude-sweep*`, `duel*`, `cuteafd*`,
+      `mcqcpu*`) >=72h old even under Clean All (`older_than_hours=3`).
+    - Protects <72h (71h), unrelated dirs (`systemd-private-*`, `user-stuff`), symlinks,
+      foreign-UID (uid 0) dirs, open `/proc` fds, open-item IDs, and protected content markers
+      (`*.safetensors`, `README.md`, `PROGRAMS.json`, `pyvenv.cfg`, `job-*.exit`, depth > 4)
+      at BOTH plan and apply (including mid-apply marker injection!)."""
+    tmp = cluster['tmp']
+    remote_var_tmp = tmp / 'fake_remote_var_tmp'
+    remote_var_tmp.mkdir(parents=True, exist_ok=True)
+    age_80h = FIXED_NOW.timestamp() - 80.0 * 3600.0
+    age_71h = FIXED_NOW.timestamp() - 71.0 * 3600.0
+
+    # Reclaimable prefixes (>=72h, benign content)
+    reclaimable_names = (
+        'psg.abc123',
+        'psg134.old',
+        'psg-log.xyz',
+        'claude-sweep-copy-1',
+        'duel-898-old',
+        'cuteafd-scratch-1',
+        'mcqcpu.OfJy',
+    )
+    for name in reclaimable_names:
+        _make_file(remote_var_tmp / name / 'scratch.bin', age=age_80h)
+        _backdate_tree(remote_var_tmp / name, age=age_80h)
+
+    # Protected: <72h (71h even under Clean All 3h!)
+    _make_file(remote_var_tmp / 'psg.young71h' / 'a.bin', age=age_71h)
+    _backdate_tree(remote_var_tmp / 'psg.young71h', age=age_71h)
+
+    # Protected: non-matching names + symlink
+    _make_file(remote_var_tmp / 'systemd-private-abc' / 'sock.dat', age=age_80h)
+    _backdate_tree(remote_var_tmp / 'systemd-private-abc', age=age_80h)
+    _make_file(remote_var_tmp / 'unrelated-dir' / 'keep.dat', age=age_80h)
+    _backdate_tree(remote_var_tmp / 'unrelated-dir', age=age_80h)
+    os.symlink(remote_var_tmp / 'unrelated-dir', remote_var_tmp / 'psg.symlink-trap')
+
+    # Protected: open item ID (#925 in_progress)
+    _make_file(remote_var_tmp / 'duel925-active' / 'trace.bin', age=age_80h)
+    _backdate_tree(remote_var_tmp / 'duel925-active', age=age_80h)
+
+    # Protected: content markers + depth > 4
+    marker_cases = {
+        'psg.weights': 'model.safetensors',
+        'psg.card': 'README.md',
+        'psg.seal': 'PROGRAMS.json',
+        'psg.venv': 'pyvenv.cfg',
+        'psg.job': 'job-999.exit',
+        'psg.deep': 'a/b/c/d/e/f/blob.bin',
+    }
+    for dname, rel_m in marker_cases.items():
+        _make_file(remote_var_tmp / dname / rel_m, age=age_80h)
+        _backdate_tree(remote_var_tmp / dname, age=age_80h)
+
+    # Protected: open /proc fd
+    open_fd_dir = remote_var_tmp / 'duel-open-fd'
+    open_fd_file = _make_file(open_fd_dir / 'live.log', age=age_80h)
+    _backdate_tree(open_fd_dir, age=age_80h)
+
+    # Protected: mid-apply marker injection (reclaimable at plan, injected before apply!)
+    mid_inject_dir = remote_var_tmp / 'cuteafd-mid-inject'
+    _make_file(mid_inject_dir / 'tmp.bin', age=age_80h)
+    _backdate_tree(mid_inject_dir, age=age_80h)
+
+    # Protected: foreign UID (simulated uid 0 on one matching dir)
+    foreign_dir = remote_var_tmp / 'psg.foreign-root'
+    _make_file(foreign_dir / 'root.bin', age=age_80h)
+    _backdate_tree(foreign_dir, age=age_80h)
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (925, 't925', 'in_progress', '', 'work/agy/duel925')")
+    conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (134, 't134', 'done', '', 'work/agy/psg134')")
+    conn.commit()
+    conn.close()
+
+    # Hold open fd via live helper subprocess exposed in fake_proc
+    fd_holder = subprocess.Popen(
+        [sys.executable, '-c', f'import time; f = open({str(open_fd_file)!r}, "rb"); time.sleep(60)'],
+    )
+    cluster['expose_pid'](fd_holder.pid)
+    time.sleep(0.15)
+
+    real_lstat = os.lstat
+
+    def _fake_uid0_stat(st):
+        return os.stat_result(
+            (st.st_mode, st.st_ino, st.st_dev, st.st_nlink, 0, 0, st.st_size, st.st_atime, st.st_mtime, st.st_ctime),
+            {'st_blocks': st.st_blocks, 'st_blksize': st.st_blksize, 'st_rdev': st.st_rdev},
+        )
+
+    def _mock_lstat(path, *args, **kwargs):
+        st = real_lstat(path, *args, **kwargs)
+        p_str = os.fspath(path) if not isinstance(path, int) else ''
+        if isinstance(p_str, str) and (p_str == str(foreign_dir) or p_str.endswith('/psg.foreign-root') or p_str == 'psg.foreign-root'):
+            return _fake_uid0_stat(st)
+        return st
+
+    fake_dk = _make_fake_docker(tmp / 'dk_g11', tmp / 'dk_g11.json', [])
+    plan_g11 = tmp / 'g11_plan.json'
+
+    def run_maxq(host: str, payload: dict, timeout: int) -> dict:
+        return agent.run_host_agent({
+            **payload,
+            'cache_root': str(cluster['remote_caches']['maxq']),
+            'docker_bin': str(fake_dk),
+        })
+
+    try:
+        monkeypatch.setattr(os, 'lstat', _mock_lstat)
+        ec_p, rep_p = mh.run_multihost_gc(
+            cache_root=cluster['raptor_cache'], config_path=cluster['config'], hosts_spec='maxq',
+            older_than_hours=3.0, allow_busy=True, apply=False, plan_out=plan_g11, now_utc=FIXED_NOW,
+            remote_runner=run_maxq, remote_var_tmp_root=remote_var_tmp,
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+        )
+        assert ec_p == 0, rep_p
+        cand_rels = {c['rel'] for c in rep_p['hosts'][0]['candidates']}
+        expected_cands = {f'var-tmp-root/{n}' for n in (*reclaimable_names, 'cuteafd-mid-inject')}
+        assert cand_rels == expected_cands, cand_rels
+        kept_by_rel = {k['rel']: k for k in rep_p['hosts'][0]['kept']}
+        assert 'within_grace_window' in kept_by_rel['var-tmp-root/psg.young71h']['reason_keys']
+        assert 'active_open_item' in kept_by_rel['var-tmp-root/duel925-active']['reason_keys']
+        assert 'different_owner_uid' in kept_by_rel['var-tmp-root/psg.foreign-root']['reason_keys']
+        assert 'in_use_by_process' in kept_by_rel['var-tmp-root/duel-open-fd']['reason_keys']
+        assert 'protected_content_marker_scan_depth_exceeded' in kept_by_rel['var-tmp-root/psg.deep']['reason_keys']
+        assert any(rk.startswith('protected_model_weight_file') for rk in kept_by_rel['var-tmp-root/psg.weights']['reason_keys'])
+        assert any(rk.startswith('protected_model_card_or_readme') for rk in kept_by_rel['var-tmp-root/psg.card']['reason_keys'])
+        assert any(rk.startswith('protected_sparknest_seal') for rk in kept_by_rel['var-tmp-root/psg.seal']['reason_keys'])
+        assert any(rk.startswith('protected_python_venv') for rk in kept_by_rel['var-tmp-root/psg.venv']['reason_keys'])
+        assert any(rk.startswith('protected_active_job_artifact') for rk in kept_by_rel['var-tmp-root/psg.job']['reason_keys'])
+
+        # Inject a protected marker into `cuteafd-mid-inject` (preserving old mtime!) between plan and apply!
+        _make_file(mid_inject_dir / 'late.safetensors', age=age_80h)
+        _backdate_tree(mid_inject_dir, age=age_80h)
+
+        ec_a, rep_a = mh.run_multihost_gc(
+            cache_root=cluster['raptor_cache'], config_path=cluster['config'], hosts_spec='maxq',
+            older_than_hours=3.0, allow_busy=True, apply=True, actor='agy', plan_in=plan_g11,
+            now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+            remote_runner=run_maxq, remote_var_tmp_root=remote_var_tmp,
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+        )
+        assert ec_a == 0, rep_a
+        assert rep_a['hosts'][0]['errors'] == []
+    finally:
+        monkeypatch.setattr(os, 'lstat', real_lstat)
+        fd_holder.terminate()
+        fd_holder.wait(timeout=5)
+
+    for name in reclaimable_names:
+        assert not (remote_var_tmp / name).exists(), name
+    assert (mid_inject_dir / 'late.safetensors').is_file()
+    assert (remote_var_tmp / 'psg.young71h/a.bin').is_file()
+    assert (remote_var_tmp / 'systemd-private-abc/sock.dat').is_file()
+    assert (remote_var_tmp / 'unrelated-dir/keep.dat').is_file()
+    assert (remote_var_tmp / 'psg.symlink-trap').is_symlink()
+    assert (remote_var_tmp / 'duel925-active/trace.bin').is_file()
+    assert (open_fd_dir / 'live.log').is_file()
+    assert (foreign_dir / 'root.bin').is_file()
+    for dname, rel_m in marker_cases.items():
+        assert (remote_var_tmp / dname / rel_m).is_file(), dname
+
+
+def test_g12_noatime_build_cache_mtime_fallback_flock_mount_fd_and_24h_floor(cluster, monkeypatch):
+    """#1050 G12: On a noatime mount (like maxq:/home btrfs), `--class build-caches`:
+    - Clears stale (>=24h mtime) `cargo-home` and `sccache` while preserving `.package-cache` inode;
+    - Protects recently-written (<24h mtime even with `older_than_hours=3`), locked Cargo
+      `.package-cache`, running-container-mounted, and `/proc`-open-fd build caches;
+    - Never touches `kache` when `--no-kache` is set."""
+    root = cluster['raptor_cache']
+    real_root = agent.real(root)
+    age_36h = NOW_TS - 36.0 * 3600.0
+    age_10h = NOW_TS - 10.0 * 3600.0
+
+    # 1. Stale cargo-home (36h mtime, idle) -> reclaimable, .package-cache inode preserved!
+    ch_lock = _make_file(root / 'cargo-home/x86_64/.package-cache', age=age_36h, content=b'')
+    ch_crate = _make_file(root / 'cargo-home/x86_64/registry/cache/a.crate', age=age_36h, content=b'A' * 8192)
+    _backdate_tree(root / 'cargo-home', age=age_36h)
+    ch_lock_ino_before = (os.lstat(ch_lock).st_dev, os.lstat(ch_lock).st_ino)
+
+    # 2. Stale cargo-home-x86_64 WITH active flock on .package-cache -> strictly protected!
+    chx_lock = _make_file(root / 'cargo-home-x86_64/.package-cache', age=age_36h, content=b'')
+    chx_crate = _make_file(root / 'cargo-home-x86_64/registry/cache/b.crate', age=age_36h, content=b'B' * 8192)
+    _backdate_tree(root / 'cargo-home-x86_64', age=age_36h)
+
+    # 3. Fresh sccache (10h mtime < 24h noatime floor, even under older_than_hours=3.0!) -> protected!
+    sc_fresh = _make_file(root / 'sccache/recent.o', age=age_10h)
+    _backdate_tree(root / 'sccache', age=age_10h)
+
+    # 4. Stale jit mounted by a RUNNING container -> protected!
+    jit_mnt = _make_file(root / 'jit/cubin.bin', age=age_36h)
+    _backdate_tree(root / 'jit', age=age_36h)
+
+    # 5. Stale export-cache held open by a live process fd -> protected!
+    exp_fd = _make_file(root / 'export-cache/open.bin', age=age_36h)
+    _backdate_tree(root / 'export-cache', age=age_36h)
+
+    # 6. kache present -> skipped via --no-kache!
+    arch = agent._host_arch()
+    kache_blob = _make_file(root / f'kache/{arch}/blob.zst', age=age_36h)
+    _backdate_tree(root / 'kache', age=age_36h)
+
+    fake_mi = cluster['tmp'] / 'mi_g12_noatime'
+    fake_mi.write_text(
+        f'176 85 0:79 /home {real_root} rw,noatime - btrfs /dev/sdd1 rw,nodatasum,ssd\n',
+        encoding='utf-8',
+    )
+    monkeypatch.setattr(agent, '_PROC_MOUNTINFO_PATH', str(fake_mi))
+
+    c_running = _container_obj(
+        'f' * 64, 'active-jit-box', running=True, status='running',
+        extra_mounts=[(agent.real(root / 'jit'), '/jit')],
+    )
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_g12', cluster['tmp'] / 'dk_g12.json', [c_running])
+
+    lock_fd = os.open(chx_lock, os.O_RDWR)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    fd_holder = subprocess.Popen(
+        [sys.executable, '-c', f'import time; f = open({str(exp_fd)!r}, "rb"); time.sleep(60)'],
+    )
+    cluster['expose_pid'](fd_holder.pid)
+    time.sleep(0.15)
+    plan_g12 = cluster['tmp'] / 'g12_plan.json'
+    try:
+        ec_p, rep_p = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec='local',
+            cleanup_class='build-caches', no_kache=True, older_than_hours=3.0,
+            allow_busy=True, apply=False, plan_out=plan_g12, now_utc=FIXED_NOW,
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+            local_runner=agent.run_host_agent,
+        )
+        assert ec_p == 0, rep_p
+        h0 = rep_p['hosts'][0]
+        assert [c['rel'] for c in h0['candidates']] == ['cargo-home']
+        assert h0['candidates'][0]['meta']['atime_mode'] == 'noatime_mtime_fallback'
+        kept_bc = {k['rel']: k for k in h0['kept']}
+        assert 'cargo_package_cache_locked' in kept_bc['cargo-home-x86_64']['reason_keys']
+        assert 'within_grace_window' in kept_bc['sccache']['reason_keys']
+        assert 'mounted_by_container' in kept_bc['jit']['reason_keys']
+        assert 'in_use_by_process' in kept_bc['export-cache']['reason_keys']
+        assert 'skipped_no_kache' in kept_bc[f'kache/{arch}']['reason_keys']
+
+        ec_a, rep_a = mh.run_multihost_gc(
+            cache_root=root, config_path=cluster['config'], hosts_spec='local',
+            cleanup_class='build-caches', no_kache=True, older_than_hours=3.0,
+            allow_busy=True, apply=True, actor='agy', plan_in=plan_g12,
+            now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+            systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+            local_runner=agent.run_host_agent,
+        )
+        assert ec_a == 0, rep_a
+        assert rep_a['hosts'][0]['errors'] == []
+    finally:
+        os.close(lock_fd)
+        fd_holder.terminate()
+        fd_holder.wait(timeout=5)
+
+    assert not ch_crate.exists()
+    assert ch_lock.is_file()
+    assert (os.lstat(ch_lock).st_dev, os.lstat(ch_lock).st_ino) == ch_lock_ino_before
+    assert chx_crate.is_file()
+    assert sc_fresh.is_file()
+    assert jit_mnt.is_file()
+    assert exp_fd.is_file()
+    assert kache_blob.is_file()
+
+
+def test_g13_remote_worktree_extra_roots_and_remote_units_14d_ttl(cluster):
+    """#1050 G13:
+    - Remote `worktrees.extra_roots` configured in `peerswarm.toml` wires to remote hosts ONLY
+      (never local), sweeps stale NOGIT dirs >=72h (closed item ID or safe NOGIT), and protects
+      `.git` worktrees, <72h dirs, open/in-progress item IDs, symlinks, open fds, and protected
+      content markers (`*.safetensors`, SparkNest seals, `pyvenv.cfg`, depth > 4) at plan & apply.
+    - `work/data/remote-units` sweeps finished-job `.log`/`.exit`/`.exit.ephemeral`/`.exit.tmp`/
+      `.sh`/`.claim` entries >=14 days (336h) old while strictly protecting <14d (335h), active
+      running/queued PeerSwarm jobs in SQLite, open `/proc` fds, flocked `.claim/launch.lock`,
+      symlinks, and omitting `active_job_unit_bases` (fail closed)."""
+    tmp = cluster['tmp']
+    wt_extra = tmp / 'cute-worktrees'
+    wt_extra.mkdir(parents=True, exist_ok=True)
+    # Wire [worktrees].extra_roots directly in peerswarm.toml to verify config loading!
+    cfg_text = cluster['config'].read_text(encoding='utf-8')
+    cluster['config'].write_text(
+        cfg_text + f'\n[worktrees]\nextra_roots = ["{wt_extra}"]\n',
+        encoding='utf-8',
+    )
+    inv = mh.load_cluster_inventory(cluster['config'])
+    assert inv.worktree_extra_roots == [str(wt_extra)]
+
+    remote_state = tmp / 'remote_maxq_repo' / 'peerswarm.state'
+    remote_cache = remote_state / 'caches'
+    remote_cache.mkdir(parents=True, exist_ok=True)
+    ru_dir = remote_state / 'work' / 'data' / 'remote-units'
+    ru_dir.mkdir(parents=True, exist_ok=True)
+
+    age_80h = FIXED_NOW.timestamp() - 80.0 * 3600.0
+    age_71h = FIXED_NOW.timestamp() - 71.0 * 3600.0
+    age_15d = FIXED_NOW.timestamp() - 360.0 * 3600.0
+    age_13d = FIXED_NOW.timestamp() - 335.0 * 3600.0
+
+    # --- G13a: remote worktrees.extra_roots ---
+    # Reclaimable: closed item #592 NOGIT + safe NOGIT bench dir (with repo README.md like G6!)
+    _make_file(wt_extra / 'claude-quant592/src.rs', age=age_80h)
+    _make_file(wt_extra / 'claude-quant592/README.md', age=age_80h)
+    _backdate_tree(wt_extra / 'claude-quant592', age=age_80h)
+    _make_file(wt_extra / 'claude-fitq-enc-bench/bench.py', age=age_80h)
+    _backdate_tree(wt_extra / 'claude-fitq-enc-bench', age=age_80h)
+    # Protected: .git worktree, <72h, open item #1050, weights, depth>4, symlink, mid-apply marker
+    _make_file(wt_extra / 'live-git-wt/.git', age=age_80h, content=b'gitdir: /x\n')
+    _make_file(wt_extra / 'live-git-wt/src.rs', age=age_80h)
+    _backdate_tree(wt_extra / 'live-git-wt', age=age_80h)
+    _make_file(wt_extra / 'young-71h-wt/src.rs', age=age_71h)
+    _backdate_tree(wt_extra / 'young-71h-wt', age=age_71h)
+    _make_file(wt_extra / 'agy-gc-1050-open/src.rs', age=age_80h)
+    _backdate_tree(wt_extra / 'agy-gc-1050-open', age=age_80h)
+    _make_file(wt_extra / 'weights-wt/m.safetensors', age=age_80h)
+    _backdate_tree(wt_extra / 'weights-wt', age=age_80h)
+    _make_file(wt_extra / 'deep-wt/a/b/c/d/e/f/x.bin', age=age_80h)
+    _backdate_tree(wt_extra / 'deep-wt', age=age_80h)
+    os.symlink(wt_extra / 'live-git-wt', wt_extra / 'symlink-wt')
+    mid_wt = wt_extra / 'mid-inject-wt'
+    _make_file(mid_wt / 'tmp.rs', age=age_80h)
+    _backdate_tree(mid_wt, age=age_80h)
+
+    # --- G13b: work/data/remote-units (14-day = 336h TTL) ---
+    old_u = 'peerswarm-cuteafd-done-job-20261201-000000'
+    for sfx in ('.log', '.exit', '.exit.ephemeral', '.exit.tmp', '.sh'):
+        _make_file(ru_dir / f'{old_u}{sfx}', age=age_15d, content=b'done\n')
+    _make_file(ru_dir / f'{old_u}.claim/launch.lock', age=age_15d, content=b'')
+    _make_file(ru_dir / f'{old_u}.claim/fenced', age=age_15d, content=b'1\n')
+    _backdate_tree(ru_dir / f'{old_u}.claim', age=age_15d)
+
+    # Protected <14d (335h even under older_than_hours=3!)
+    young_u = 'peerswarm-cuteafd-young-job-20261207-000000'
+    _make_file(ru_dir / f'{young_u}.log', age=age_13d, content=b'recent\n')
+    _make_file(ru_dir / f'{young_u}.claim/fenced', age=age_13d, content=b'1\n')
+    _backdate_tree(ru_dir / f'{young_u}.claim', age=age_13d)
+
+    # Protected >14d BUT still running/queued in SQLite!
+    run_u = 'peerswarm-cuteafd-long-running-20261201-010000'
+    _make_file(ru_dir / f'{run_u}.log', age=age_15d, content=b'running\n')
+    _make_file(ru_dir / f'{run_u}.claim/launch.lock', age=age_15d, content=b'')
+    _backdate_tree(ru_dir / f'{run_u}.claim', age=age_15d)
+    q_u = 'peerswarm-cuteafd-long-queued-20261201-020000'
+    _make_file(ru_dir / f'{q_u}.exit', age=age_15d, content=b'0\n')
+    _make_file(ru_dir / f'{q_u}.sh', age=age_15d, content=b'#!/bin/sh\n')
+
+    # Protected >14d with open /proc fd
+    fd_u = 'peerswarm-cuteafd-open-fd-20261201-030000'
+    fd_log = _make_file(ru_dir / f'{fd_u}.log', age=age_15d, content=b'tailing\n')
+
+    # Protected >14d with flocked .claim/launch.lock
+    flock_u = 'peerswarm-cuteafd-flocked-20261201-040000'
+    flock_file = _make_file(ru_dir / f'{flock_u}.claim/launch.lock', age=age_15d, content=b'')
+    _backdate_tree(ru_dir / f'{flock_u}.claim', age=age_15d)
+
+    # Protected symlink in remote-units
+    os.symlink(ru_dir / f'{young_u}.log', ru_dir / 'peerswarm-cuteafd-sym.log')
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (592, 't592', 'done', '', 'work/claude/quant592')")
+    conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (1050, 't1050', 'in_progress', '', 'work/agy/gc-1050')")
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, workdir, command, locks_json, status, peer_id) "
+        "VALUES (9001, 'long-run', ?, 'maxq', '', 'true', '[]', 'running', 'agy')",
+        (f'{run_u}.service',),
+    )
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, workdir, command, locks_json, status, peer_id) "
+        "VALUES (9002, 'long-q', ?, 'maxq', '', 'true', '[]', 'queued', 'claude')",
+        (q_u,),
+    )
+    conn.commit()
+    conn.close()
+
+    fake_dk = _make_fake_docker(tmp / 'dk_g13', tmp / 'dk_g13.json', [])
+    captured_local_payload: dict = {}
+
+    def capture_local(payload: dict) -> dict:
+        captured_local_payload.update(payload)
+        return agent.run_host_agent({**payload, 'docker_bin': str(fake_dk)})
+
+    def run_maxq(host: str, payload: dict, timeout: int) -> dict:
+        return agent.run_host_agent({
+            **payload,
+            'cache_root': str(remote_cache),
+            'docker_bin': str(fake_dk),
+        })
+
+    lock_fd = os.open(flock_file, os.O_RDWR)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    fd_holder = subprocess.Popen(
+        [sys.executable, '-c', f'import time; f = open({str(fd_log)!r}, "rb"); time.sleep(60)'],
+    )
+    cluster['expose_pid'](fd_holder.pid)
+    time.sleep(0.15)
+    plan_g13 = tmp / 'g13_plan.json'
+    try:
+        # Verify local host does NOT receive remote_worktree_extra_roots!
+        ec_p, rep_p = mh.run_multihost_gc(
+            cache_root=cluster['raptor_cache'], config_path=cluster['config'], hosts_spec='raptor,maxq',
+            older_than_hours=3.0, allow_busy=True, apply=False, plan_out=plan_g13, now_utc=FIXED_NOW,
+            local_runner=capture_local, remote_runner=run_maxq,
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+        )
+        assert ec_p == 0, rep_p
+        assert captured_local_payload['remote_worktree_extra_roots'] == []
+        h_maxq = [h for h in rep_p['hosts'] if h['host'] == 'maxq'][0]
+        cand_rels = {c['rel'] for c in h_maxq['candidates']}
+        assert {
+            'worktree-extra/cute-worktrees/claude-quant592',
+            'worktree-extra/cute-worktrees/claude-fitq-enc-bench',
+            'worktree-extra/cute-worktrees/mid-inject-wt',
+            f'state/work/data/remote-units/{old_u}.log',
+            f'state/work/data/remote-units/{old_u}.exit',
+            f'state/work/data/remote-units/{old_u}.exit.ephemeral',
+            f'state/work/data/remote-units/{old_u}.exit.tmp',
+            f'state/work/data/remote-units/{old_u}.sh',
+            f'state/work/data/remote-units/{old_u}.claim',
+        } == cand_rels, cand_rels
+
+        kept_by_rel = {k['rel']: k for k in h_maxq['kept']}
+        assert 'has_git_metadata' in kept_by_rel['worktree-extra/cute-worktrees/live-git-wt']['reason_keys']
+        assert 'within_grace_window' in kept_by_rel['worktree-extra/cute-worktrees/young-71h-wt']['reason_keys']
+        assert 'active_open_item' in kept_by_rel['worktree-extra/cute-worktrees/agy-gc-1050-open']['reason_keys']
+        assert any(rk.startswith('protected_model_weight_file') for rk in kept_by_rel['worktree-extra/cute-worktrees/weights-wt']['reason_keys'])
+        assert 'protected_content_marker_scan_depth_exceeded' in kept_by_rel['worktree-extra/cute-worktrees/deep-wt']['reason_keys']
+        assert 'within_grace_window' in kept_by_rel[f'state/work/data/remote-units/{young_u}.log']['reason_keys']
+        assert 'within_grace_window' in kept_by_rel[f'state/work/data/remote-units/{young_u}.claim']['reason_keys']
+        assert 'active_job_unit' in kept_by_rel[f'state/work/data/remote-units/{run_u}.log']['reason_keys']
+        assert 'active_job_unit' in kept_by_rel[f'state/work/data/remote-units/{run_u}.claim']['reason_keys']
+        assert 'active_job_unit' in kept_by_rel[f'state/work/data/remote-units/{q_u}.exit']['reason_keys']
+        assert 'in_use_by_process' in kept_by_rel[f'state/work/data/remote-units/{fd_u}.log']['reason_keys']
+        assert 'locked_by_active_remote_launcher' in kept_by_rel[f'state/work/data/remote-units/{flock_u}.claim']['reason_keys']
+
+        # Inject protected seal into `mid-inject-wt` between plan and apply!
+        _make_file(mid_wt / 'PROGRAMS.json', age=age_80h)
+        _backdate_tree(mid_wt, age=age_80h)
+
+        ec_a, rep_a = mh.run_multihost_gc(
+            cache_root=cluster['raptor_cache'], config_path=cluster['config'], hosts_spec='maxq',
+            older_than_hours=3.0, allow_busy=True, apply=True, actor='agy', plan_in=plan_g13,
+            now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+            remote_runner=run_maxq,
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+        )
+        assert ec_a == 0, rep_a
+        assert rep_a['hosts'][0]['errors'] == []
+    finally:
+        os.close(lock_fd)
+        fd_holder.terminate()
+        fd_holder.wait(timeout=5)
+
+    # Removed:
+    assert not (wt_extra / 'claude-quant592').exists()
+    assert not (wt_extra / 'claude-fitq-enc-bench').exists()
+    for sfx in ('.log', '.exit', '.exit.ephemeral', '.exit.tmp', '.sh', '.claim'):
+        assert not (ru_dir / f'{old_u}{sfx}').exists(), sfx
+    # Protected:
+    assert (mid_wt / 'PROGRAMS.json').is_file()
+    assert (wt_extra / 'live-git-wt/src.rs').is_file()
+    assert (wt_extra / 'young-71h-wt/src.rs').is_file()
+    assert (wt_extra / 'agy-gc-1050-open/src.rs').is_file()
+    assert (wt_extra / 'weights-wt/m.safetensors').is_file()
+    assert (wt_extra / 'deep-wt/a/b/c/d/e/f/x.bin').is_file()
+    assert (wt_extra / 'symlink-wt').is_symlink()
+    assert (ru_dir / f'{young_u}.log').is_file()
+    assert (ru_dir / f'{young_u}.claim/fenced').is_file()
+    assert (ru_dir / f'{run_u}.log').is_file()
+    assert (ru_dir / f'{run_u}.claim/launch.lock').is_file()
+    assert (ru_dir / f'{q_u}.exit').is_file()
+    assert (ru_dir / f'{q_u}.sh').is_file()
+    assert (ru_dir / f'{fd_u}.log').is_file()
+    assert (ru_dir / f'{flock_u}.claim/launch.lock').is_file()
+    assert (ru_dir / 'peerswarm-cuteafd-sym.log').is_symlink()
+
+    # Fail closed when direct host-agent call omits `active_job_unit_bases`!
+    _make_file(ru_dir / 'peerswarm-cuteafd-orphan.log', age=age_15d)
+    res_no_units = agent.run_host_agent({
+        'host': 'maxq', 'role': 'quant-and-cpu-gate', 'is_remote': True, 'mode': 'plan',
+        'cleanup_class': 'scraps', 'older_than_hours': 3.0, 'now_utc': FIXED_NOW.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'cache_root': str(remote_cache), 'require_docker': True, 'docker_bin': str(fake_dk),
+    })
+    assert res_no_units['candidates'] == []
+    kept_ru = [k for k in res_no_units['kept'] if k['rel'].endswith('peerswarm-cuteafd-orphan.log')]
+    assert kept_ru and 'protected_active_job_units_unavailable' in kept_ru[0]['reason_keys']
+
+
+def test_g15_readonly_0555_owned_frozen_kit_removal_and_foreign_uid_symlink_refusal(cluster, monkeypatch):
+    """#1050 G15:
+    - A read-only `0555` owned nested directory tree (`work/scratch/fitq-half/kit-k3p5-1/sub` with
+      `0444` files and a `0555` parent `fitq-half`) removes cleanly during apply by restoring
+      `S_IRWXU` (incl. `S_IWUSR | S_IXUSR`) strictly on `st_uid == os.getuid()` non-symlink dirs.
+    - A symlinked directory target (and a symlink inside a dir pointing to an external dir) NEVER
+      follows or chmods the target.
+    - A foreign-owned (`uid 0`) directory (even `0555` or `0777`) or file fails closed in BOTH
+      `scan()`/`scan_fd()` AND `_clear_dir_fd()` / `_remove_opened_entry()`."""
+    if os.getuid() == 0:
+        pytest.skip('root bypasses 0555 mode checks')
+
+    tmp = cluster['tmp']
+    remote_state = tmp / 'remote_g15_repo' / 'peerswarm.state'
+    remote_cache = remote_state / 'caches'
+    remote_cache.mkdir(parents=True, exist_ok=True)
+    age_80h = FIXED_NOW.timestamp() - 80.0 * 3600.0
+
+    # 1. Nested 0555 owned frozen kit directory (`fitq-half/kit-k3p5-1/nested/frozen.bin` mode 0444)
+    #    PLUS an internal symlink pointing to an external read-only dir (must NEVER chmod or delete target!).
+    external_ro = tmp / 'external_ro_target'
+    ext_file = _make_file(external_ro / 'keep.bin', age=age_80h)
+    _backdate_tree(external_ro, age=age_80h)
+    external_ro.chmod(0o555)
+
+    fitq_half = remote_state / 'work' / 'scratch' / 'fitq-half'
+    kit_dir = fitq_half / 'kit-k3p5-1'
+    nested_dir = kit_dir / 'nested'
+    frozen_file = _make_file(nested_dir / 'frozen.bin', age=age_80h)
+    os.symlink(external_ro, kit_dir / 'ext-link')
+    _backdate_tree(fitq_half, age=age_80h)
+    frozen_file.chmod(0o444)
+    nested_dir.chmod(0o555)
+    kit_dir.chmod(0o555)
+    fitq_half.chmod(0o555)
+
+    # 2. Top-level symlinked dir in work/scratch -> refused!
+    os.symlink(external_ro, remote_state / 'work' / 'scratch' / 'sym-kit')
+
+    fake_dk = _make_fake_docker(tmp / 'dk_g15', tmp / 'dk_g15.json', [])
+    try:
+        ec_a, rep_a = mh.run_multihost_gc(
+            cache_root=cluster['raptor_cache'], config_path=cluster['config'], hosts_spec='maxq',
+            older_than_hours=3.0, allow_busy=True, apply=True, actor='agy', now_utc=FIXED_NOW,
+            remote_runner=lambda h, p, _t: agent.run_host_agent({
+                **p, 'cache_root': str(remote_cache), 'docker_bin': str(fake_dk),
+            }),
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+        )
+        assert ec_a == 0, rep_a
+        assert rep_a['hosts'][0]['errors'] == []
+        assert not fitq_half.exists()
+        # External symlink target MUST remain untouched and still mode 0555!
+        assert ext_file.is_file()
+        assert agent.stat.S_IMODE(os.lstat(external_ro).st_mode) == 0o555
+        assert (remote_state / 'work' / 'scratch' / 'sym-kit').is_symlink()
+
+        # 3. Direct removal helper refuses symlinked dir target!
+        sym_direct = tmp / 'sym_direct_kit'
+        os.symlink(external_ro, sym_direct)
+        pfd = os.open(tmp, agent._ROOT_OPEN_FLAGS)
+        try:
+            with pytest.raises(PermissionError, match='refusing symlink'):
+                agent._remove_entry_at(pfd, 'sym_direct_kit', allow_symlink=False)
+        finally:
+            os.close(pfd)
+        assert ext_file.is_file()
+        assert agent.stat.S_IMODE(os.lstat(external_ro).st_mode) == 0o555
+
+        # 4. Foreign-owned (uid 0) directory (even 0555/0777) AND foreign-owned file fail closed
+        #    in BOTH scan()/scan_fd() AND _clear_dir_fd()!
+        foreign_tree = tmp / 'foreign_tree'
+        foreign_sub = foreign_tree / 'root_owned_dir'
+        foreign_leaf = _make_file(foreign_sub / 'leaf.bin', age=age_80h)
+        foreign_file_tree = tmp / 'foreign_file_tree'
+        foreign_file = _make_file(foreign_file_tree / 'root_file.bin', age=age_80h)
+        foreign_sub.chmod(0o555)
+
+        real_lstat = os.lstat
+        real_fstat = os.fstat
+        target_inodes = {
+            (real_lstat(foreign_sub).st_dev, real_lstat(foreign_sub).st_ino),
+            (real_lstat(foreign_file).st_dev, real_lstat(foreign_file).st_ino),
+        }
+
+        def _fake_uid0_st(st):
+            if (st.st_dev, st.st_ino) in target_inodes:
+                return os.stat_result(
+                    (st.st_mode, st.st_ino, st.st_dev, st.st_nlink, 0, 0, st.st_size, st.st_atime, st.st_mtime, st.st_ctime),
+                    {'st_blocks': st.st_blocks, 'st_blksize': st.st_blksize, 'st_rdev': st.st_rdev},
+                )
+            return st
+
+        monkeypatch.setattr(os, 'lstat', lambda p, *a, **kw: _fake_uid0_st(real_lstat(p, *a, **kw)))
+        monkeypatch.setattr(os, 'fstat', lambda fd: _fake_uid0_st(real_fstat(fd)))
+
+        # _clear_dir_fd refuses uid-0 child dir AND does NOT chmod it!
+        tfd = os.open(foreign_tree, agent._ROOT_OPEN_FLAGS)
+        try:
+            with pytest.raises(PermissionError, match='owned by uid 0'):
+                agent._clear_dir_fd(tfd, os.getuid())
+        finally:
+            os.close(tfd)
+        assert foreign_leaf.is_file()
+        assert agent.stat.S_IMODE(real_lstat(foreign_sub).st_mode) == 0o555
+
+        # _clear_dir_fd refuses uid-0 regular file inside owned dir!
+        ffd = os.open(foreign_file_tree, agent._ROOT_OPEN_FLAGS)
+        try:
+            with pytest.raises(PermissionError, match='owned by uid 0'):
+                agent._clear_dir_fd(ffd, os.getuid())
+        finally:
+            os.close(ffd)
+        assert foreign_file.is_file()
+
+        # scan_fd refuses both uid-0 dir and uid-0 file fail-closed!
+        c_dir = agent.Candidate(foreign_tree, 'work_scratch')
+        tfd2 = os.open(foreign_tree, agent._ROOT_OPEN_FLAGS)
+        try:
+            agent.scan_fd(c_dir, NOW_TS, target_fd=tfd2, target_stat=os.fstat(tfd2), stop_early=False)
+        finally:
+            os.close(tfd2)
+        assert 'owned by uid 0' in c_dir.reason, c_dir.reason
+
+        c_file = agent.Candidate(foreign_file_tree, 'work_scratch')
+        ffd2 = os.open(foreign_file_tree, agent._ROOT_OPEN_FLAGS)
+        try:
+            agent.scan_fd(c_file, NOW_TS, target_fd=ffd2, target_stat=os.fstat(ffd2), stop_early=False)
+        finally:
+            os.close(ffd2)
+        assert 'different_owner_uid:0' in c_file.reason, c_file.reason
+    finally:
+        monkeypatch.undo()
+        for p in (external_ro, fitq_half, kit_dir, nested_dir, tmp / 'foreign_tree' / 'root_owned_dir'):
+            if p.exists() and not p.is_symlink():
+                try:
+                    p.chmod(0o755)
+                except OSError:
+                    pass

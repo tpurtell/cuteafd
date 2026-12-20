@@ -160,6 +160,10 @@ AD_HOC_CACHE_MIN_AGE_HOURS = 72.0
 REMOTE_TASK_SNAPSHOT_MIN_AGE_HOURS = 72.0
 LEGACY_BUILD_MIN_AGE_HOURS = 72.0
 REMOTE_TMP_MIN_AGE_HOURS = 48.0
+REMOTE_VAR_TMP_MIN_AGE_HOURS = 72.0
+REMOTE_WORKTREE_EXTRA_MIN_AGE_HOURS = 72.0
+REMOTE_UNIT_MIN_AGE_HOURS = 336.0  # 14 days
+BUILD_CACHE_NOATIME_MIN_AGE_HOURS = 24.0
 WORK_SCRATCH_MIN_AGE_HOURS = 24.0
 WIP_SLOT_META_MIN_AGE_HOURS = 48.0
 REMOTE_TMP_ALLOWED_RE = re.compile(
@@ -169,7 +173,24 @@ REMOTE_TMP_ALLOWED_RE = re.compile(
     r'|nemochonk-[A-Za-z0-9._-]+'
     r'|sparkinfer-[A-Za-z0-9._-]+)$'
 )
-SECONDARY_ROOT_KINDS = frozenset({'legacy_build', 'work_scratch', 'remote_task_snapshot', 'remote_tmp'})
+REMOTE_VAR_TMP_ALLOWED_RE = re.compile(
+    r'^(?:psg(?:[-_.0-9][A-Za-z0-9._-]*)?'
+    r'|claude-sweep[A-Za-z0-9._-]*'
+    r'|duel(?:[-_.0-9][A-Za-z0-9._-]*)?'
+    r'|cuteafd(?:[-_.0-9][A-Za-z0-9._-]*)?'
+    r'|mcqcpu(?:[-_.0-9][A-Za-z0-9._-]*)?)$'
+)
+REMOTE_UNIT_FILE_SUFFIXES = ('.exit.ephemeral', '.exit.tmp', '.exit', '.log', '.sh')
+REMOTE_UNIT_DIR_SUFFIXES = ('.claim',)
+SECONDARY_ROOT_KINDS = frozenset({
+    'legacy_build',
+    'work_scratch',
+    'remote_task_snapshot',
+    'remote_tmp',
+    'remote_var_tmp',
+    'remote_worktree_extra',
+    'remote_unit',
+})
 _NON_ITEM_DIGIT_PREFIXES = ('sm', 'cu', 'gb', 'fp', 'bf', 'int', 'sha', 'py', 'v', 'rht', 'cuda', 'rocm', 'port', 'pid')
 _EMBEDDED_ITEM_DIGIT_RE = re.compile(r'([a-z]*)([1-9][0-9]{2,4})(?=$|[^0-9])')
 _WEIGHT_FILE_SUFFIXES = ('.safetensors', '.safetensors.index.json', '.gguf')
@@ -5943,11 +5964,14 @@ def _inspect_build_cache_mount_atime(
     st_dev: int | None = None,
     mountinfo_path: str | Path | None = None,
     mounts_path: str | Path | None = None,
-) -> tuple[str, float]:
-    """Check mount atime semantics for a directory build cache (I-A, I-R4-1).
+) -> tuple[str, float | None]:
+    """Check mount atime semantics for a directory build cache (I-A, I-R4-1, #1050 G12).
 
     Returns ``(error_reason, atime_lag_secs)``:
-    - ``noatime`` or unreadable mount options -> fail-closed non-empty error reason.
+    - Unreadable ``lstat`` or unreadable mount options -> fail-closed non-empty error reason.
+    - ``noatime`` -> ``('', None)`` signaling ``mtime``-only fallback with conservative floor
+      ``BUILD_CACHE_NOATIME_MIN_AGE_HOURS`` (24h) plus full ``/proc``, running-container mount,
+      Cargo ``.package-cache*`` flock, and active PeerSwarm job/lease checks.
     - Explicit ``strictatime`` (without ``relatime`` or ``lazytime``) -> ``('', 0.0)``.
     - ``relatime``, ``lazytime``, or unspecified/default Linux mount options ->
       ``('', RELATIME_ATIME_LAG_SECS)`` so atime comparison guards against up to 24h relatime lag.
@@ -5963,7 +5987,7 @@ def _inspect_build_cache_mount_atime(
     if opts is None:
         return f'mount_options_unreadable: {err}', RELATIME_ATIME_LAG_SECS
     if 'noatime' in opts:
-        return f'noatime_mount_cannot_verify_usage: {mp} ({",".join(sorted(opts))})', RELATIME_ATIME_LAG_SECS
+        return '', None
     if 'strictatime' in opts and 'relatime' not in opts and 'lazytime' not in opts:
         return '', 0.0
     return '', RELATIME_ATIME_LAG_SECS
@@ -5976,11 +6000,15 @@ def _check_build_cache_mount_atime(
     mountinfo_path: str | Path | None = None,
     mounts_path: str | Path | None = None,
 ) -> str:
-    """Fail closed for directory build caches on noatime mounts or when mount options are unreadable (I-A)."""
-    err, _lag = _inspect_build_cache_mount_atime(
+    """Return non-empty reason when ``path`` sits on a noatime mount or mount options are unreadable."""
+    err, lag = _inspect_build_cache_mount_atime(
         path, st_dev=st_dev, mountinfo_path=mountinfo_path, mounts_path=mounts_path,
     )
-    return err
+    if err:
+        return err
+    if lag is None:
+        return 'noatime_mount'
+    return ''
 
 
 def _is_candidate_recent(
@@ -6177,12 +6205,17 @@ def scan(
         )
         else None
     )
+    if root_info.st_uid != me:
+        if not root_is_dir:
+            candidate.reason = f'different_owner_uid:{root_info.st_uid}:{root_str}'
+        elif not os.access(root_str, os.W_OK | os.X_OK):
+            candidate.reason = f'directory owned by uid {root_info.st_uid} and not writable: {root_str}'
+        else:
+            candidate.reason = f'directory owned by uid {root_info.st_uid}: {root_str}'
+        return
     if record_stat(root_info, root_subtree):
         return
     if not root_is_dir:
-        return
-    if root_info.st_uid != me and not os.access(root_str, os.W_OK | os.X_OK):
-        candidate.reason = f'directory owned by uid {root_info.st_uid} and not writable: {root_str}'
         return
 
     stack: list[tuple[str | None, list | None]] = []
@@ -6209,6 +6242,15 @@ def scan(
                         candidate.reason = f'crosses_filesystem_mount: {entry.path} (dev {info.st_dev} != {root_dev})'
                         return
                     is_dir = stat.S_ISDIR(info.st_mode)
+                    if info.st_uid != me:
+                        if is_dir:
+                            if not os.access(entry.path, os.W_OK | os.X_OK):
+                                candidate.reason = f'directory owned by uid {info.st_uid} and not writable: {entry.path}'
+                            else:
+                                candidate.reason = f'directory owned by uid {info.st_uid}: {entry.path}'
+                        else:
+                            candidate.reason = f'different_owner_uid:{info.st_uid}:{entry.path}'
+                        return
                     started_subtree = False
                     if cur_subtree is not None:
                         entry_subtree = cur_subtree
@@ -6224,9 +6266,6 @@ def scan(
                     if record_stat(info, entry_subtree):
                         return
                     if is_dir:
-                        if info.st_uid != me and not os.access(entry.path, os.W_OK | os.X_OK):
-                            candidate.reason = f'directory owned by uid {info.st_uid} and not writable: {entry.path}'
-                            return
                         if started_subtree and entry_subtree is not None:
                             stack.append((None, entry_subtree))
                         stack.append((entry.path, entry_subtree))
@@ -6342,10 +6381,15 @@ def scan_fd(
         )
         else None
     )
-    if record(target_stat, root_subtree) or target_fd is None:
+    if target_stat.st_uid != me:
+        if target_fd is None:
+            candidate.reason = f'different_owner_uid:{target_stat.st_uid}:{candidate.path}'
+        elif not os.access('.', os.W_OK | os.X_OK, dir_fd=target_fd):
+            candidate.reason = f'directory owned by uid {target_stat.st_uid} and not writable: {candidate.path}'
+        else:
+            candidate.reason = f'directory owned by uid {target_stat.st_uid}: {candidate.path}'
         return
-    if target_stat.st_uid != me and not os.access('.', os.W_OK | os.X_OK, dir_fd=target_fd):
-        candidate.reason = f'directory owned by uid {target_stat.st_uid} and not writable: {candidate.path}'
+    if record(target_stat, root_subtree) or target_fd is None:
         return
 
     def walk(cur_fd: int, cur_path: Path, cur_subtree: list | None):
@@ -6367,6 +6411,15 @@ def scan_fd(
                 candidate.reason = f'crosses_filesystem_mount: {cur_path / name} (dev {info.st_dev} != {root_dev})'
                 return
             is_dir = stat.S_ISDIR(info.st_mode)
+            if info.st_uid != me:
+                if is_dir:
+                    if not os.access(name, os.W_OK | os.X_OK, dir_fd=cur_fd):
+                        candidate.reason = f'directory owned by uid {info.st_uid} and not writable: {cur_path / name}'
+                    else:
+                        candidate.reason = f'directory owned by uid {info.st_uid}: {cur_path / name}'
+                else:
+                    candidate.reason = f'different_owner_uid:{info.st_uid}:{cur_path / name}'
+                return
             if cur_subtree is not None:
                 entry_subtree, started_here = cur_subtree, False
             elif (
@@ -6382,9 +6435,6 @@ def scan_fd(
             if is_dir:
                 child_dirs.append((name, info, entry_subtree, started_here))
         for name, info, child_subtree, started_here in child_dirs:
-            if info.st_uid != me and not os.access(name, os.W_OK | os.X_OK, dir_fd=cur_fd):
-                candidate.reason = f'directory owned by uid {info.st_uid} and not writable: {cur_path / name}'
-                return
             try:
                 child_fd = _open_dir_nofollow(cur_fd, name, context='traversal', noatime=use_atime)
             except PermissionError as error:
@@ -6397,6 +6447,9 @@ def scan_fd(
                 child_stat = os.fstat(child_fd)
                 if child_stat.st_dev != root_dev:
                     candidate.reason = f'crosses_filesystem_mount: {cur_path / name} (dev {child_stat.st_dev} != {root_dev})'
+                    return
+                if child_stat.st_uid != me:
+                    candidate.reason = f'directory owned by uid {child_stat.st_uid}: {cur_path / name}'
                     return
                 walk(child_fd, cur_path / name, child_subtree)
             finally:
@@ -6592,8 +6645,8 @@ def _scan_protected_content_markers(
     except OSError as error:
         return f'protected: content_marker_unreadable:{error}'
 
-    is_ad_hoc = kind == 'ad_hoc_cache'
-    is_task_snap = kind == 'remote_task_snapshot'
+    is_ad_hoc = kind in ('ad_hoc_cache', 'remote_var_tmp')
+    is_task_snap = kind in ('remote_task_snapshot', 'remote_worktree_extra', 'remote_var_tmp')
     visited = 0
     stack: list[tuple[int, int]] = [(root_fd, 0)]
     try:
@@ -6772,8 +6825,28 @@ def _relative_candidate_parts(path: Path, root: Path, *, allow_multihost_roots: 
     return parts
 
 
+def _parse_remote_unit_entry(name: str, *, is_dir: bool) -> tuple[bool, str]:
+    """Validate a ``work/data/remote-units`` entry name and return ``(ok, unit_base)`` (G13)."""
+    if not name or name.startswith('.') or '/' in name:
+        return False, ''
+    if is_dir:
+        for sfx in REMOTE_UNIT_DIR_SUFFIXES:
+            if name.endswith(sfx):
+                stem = name[:-len(sfx)]
+                return (bool(stem), stem)
+        return False, ''
+    if '.exit.ephemeral.tmp.' in name:
+        stem, suffix = name.rsplit('.exit.ephemeral.tmp.', 1)
+        return (bool(stem and suffix), stem)
+    for sfx in REMOTE_UNIT_FILE_SUFFIXES:
+        if name.endswith(sfx):
+            stem = name[:-len(sfx)]
+            return (bool(stem), stem)
+    return False, ''
+
+
 def _secondary_relative_parts(path: Path, root: Path, kind: str) -> tuple[str, ...]:
-    """Validate lexical candidate path under an allowed secondary root (G5/G6/G8)."""
+    """Validate lexical candidate path under an allowed secondary root (G5/G6/G8/G11/G13)."""
     path = Path(path)
     root = Path(root)
     real_root = Path(os.path.realpath(root))
@@ -6820,6 +6893,27 @@ def _secondary_relative_parts(path: Path, root: Path, kind: str) -> tuple[str, .
         if len(parts) == 1 and REMOTE_TMP_ALLOWED_RE.fullmatch(parts[0]):
             return parts
         raise PermissionError(f'path outside allowed remote /tmp patterns: {path}')
+    if kind == 'remote_var_tmp':
+        if len(parts) == 1 and REMOTE_VAR_TMP_ALLOWED_RE.fullmatch(parts[0]):
+            return parts
+        raise PermissionError(f'path outside allowed remote /var/tmp patterns: {path}')
+    if kind == 'remote_worktree_extra':
+        if len(parts) == 1 and not parts[0].startswith('.'):
+            return parts
+        raise PermissionError(f'path outside remote worktrees extra root: {path}')
+    if kind == 'remote_unit':
+        if (
+            len(parts) == 4
+            and parts[0] == 'work'
+            and parts[1] == 'data'
+            and parts[2] == 'remote-units'
+            and (
+                _parse_remote_unit_entry(parts[3], is_dir=False)[0]
+                or _parse_remote_unit_entry(parts[3], is_dir=True)[0]
+            )
+        ):
+            return parts
+        raise PermissionError(f'path outside allowed work/data/remote-units entries: {path}')
     raise PermissionError(f'unsupported secondary candidate kind: {kind!r}')
 
 
@@ -6858,7 +6952,7 @@ def _secondary_containment_error(path: Path, root: Path, kind: str) -> str:
 
 
 def _open_secondary_candidate_fd(root_fd: int, root: Path, path: Path, kind: str):
-    """Descriptor-bound open for a secondary-root candidate (O_NOFOLLOW, same-UID for tmp/scratch)."""
+    """Descriptor-bound open for a secondary-root candidate (O_NOFOLLOW, strict same-UID, NOGIT/lock checks)."""
     parts = _secondary_relative_parts(path, root, kind)
     parent_fd, ancestor_inodes = _open_rel_dir_fd(
         root_fd, parts[:-1], enum_leaf=False, collect_inodes=True,
@@ -6867,22 +6961,31 @@ def _open_secondary_candidate_fd(root_fd: int, root: Path, path: Path, kind: str
         ancestor_inodes = []
     child_name = parts[-1]
     target_fd = None
+    lock_fds: list[int] = []
+    me = os.getuid()
     try:
         info = os.lstat(child_name, dir_fd=parent_fd)
         if stat.S_ISLNK(info.st_mode):
             raise PermissionError(f'refusing symlink target: {child_name!r}')
-        if kind in ('remote_tmp', 'remote_task_snapshot') and not stat.S_ISDIR(info.st_mode):
+        is_dir = stat.S_ISDIR(info.st_mode)
+        if kind in ('remote_tmp', 'remote_var_tmp', 'remote_task_snapshot', 'remote_worktree_extra') and not is_dir:
             raise PermissionError(f'refusing non-directory {kind}: {child_name!r}')
-        if kind in ('remote_tmp', 'work_scratch') and info.st_uid != os.getuid():
+        if kind == 'remote_unit':
+            if not (is_dir or stat.S_ISREG(info.st_mode)):
+                raise PermissionError(f'refusing special remote_unit entry: {child_name!r}')
+            if not _parse_remote_unit_entry(child_name, is_dir=is_dir)[0]:
+                raise PermissionError(f'invalid remote_unit entry type for {child_name!r}')
+        if info.st_uid != me:
+            os.close(parent_fd)
             return None, child_name, None, None, ancestor_inodes, [], set(), {}, f'different_owner_uid:{info.st_uid}'
-        if stat.S_ISDIR(info.st_mode):
+        if is_dir:
             target_fd = _open_dir_nofollow(parent_fd, child_name, context=kind)
             target_stat = os.fstat(target_fd)
-            if kind in ('remote_tmp', 'work_scratch') and target_stat.st_uid != os.getuid():
+            if target_stat.st_uid != me:
                 os.close(target_fd)
                 os.close(parent_fd)
                 return None, child_name, None, None, ancestor_inodes, [], set(), {}, f'different_owner_uid:{target_stat.st_uid}'
-            if kind == 'remote_task_snapshot':
+            if kind in ('remote_task_snapshot', 'remote_worktree_extra'):
                 try:
                     os.lstat('.git', dir_fd=target_fd)
                     os.close(target_fd)
@@ -6894,10 +6997,23 @@ def _open_secondary_candidate_fd(root_fd: int, root: Path, path: Path, kind: str
                     os.close(target_fd)
                     os.close(parent_fd)
                     return None, child_name, None, None, ancestor_inodes, [], set(), {}, f'cannot_stat_git:{error}'
+            if kind == 'remote_unit':
+                lfd, _, lreason = _acquire_flock_at(
+                    target_fd, 'launch.lock', create_if_missing=False, label=f'{child_name}/launch.lock',
+                )
+                if lreason:
+                    os.close(target_fd)
+                    os.close(parent_fd)
+                    norm_lr = lreason.replace('locked by active cpu-gate', 'locked_by_active_remote_launcher')
+                    return None, child_name, None, None, ancestor_inodes, [], set(), {}, norm_lr
+                if lfd is not None:
+                    lock_fds.append(lfd)
         else:
             target_stat = info
-        return parent_fd, child_name, target_fd, target_stat, ancestor_inodes, [], set(), {}, ''
+        return parent_fd, child_name, target_fd, target_stat, ancestor_inodes, lock_fds, set(), {}, ''
     except BaseException:
+        for lfd in lock_fds:
+            os.close(lfd)
         if target_fd is not None:
             os.close(target_fd)
         os.close(parent_fd)
@@ -7203,7 +7319,14 @@ def _open_dir_nofollow(
         raise
 
 
-def _open_dir_for_remove(parent_fd: int, name: str, me: int, *, context: str) -> int:
+def _open_dir_for_remove(
+    parent_fd: int,
+    name: str,
+    me: int,
+    *,
+    context: str,
+    expected_dev: int | None = None,
+) -> int:
     try:
         return _open_dir_nofollow(parent_fd, name, context=context)
     except PermissionError as open_err:
@@ -7212,6 +7335,11 @@ def _open_dir_for_remove(parent_fd: int, name: str, me: int, *, context: str) ->
         path_fd = _open_dir_nofollow(parent_fd, name, context=context, flags=_PATH_DIR_OPEN_FLAGS)
         try:
             info = os.fstat(path_fd)
+            if expected_dev is not None and info.st_dev != expected_dev:
+                raise PermissionError(
+                    f'refusing to cross filesystem mount during permission repair at {name!r} '
+                    f'(dev {info.st_dev} != {expected_dev})'
+                )
             if info.st_uid != me:
                 raise open_err
             os.chmod(f'/proc/self/fd/{path_fd}', stat.S_IMODE(info.st_mode) | stat.S_IRWXU)
@@ -7249,12 +7377,18 @@ def _open_rel_dir_fd(base_fd: int, parts, *, enum_leaf: bool = False, collect_in
 
 
 def _clear_dir_fd(dir_fd: int, me: int, *, expected_dev: int | None = None) -> None:
-    """Recursively empty dir_fd using only descriptor-relative O_NOFOLLOW ops without crossing st_dev (N1)."""
+    """Recursively empty dir_fd using only descriptor-relative O_NOFOLLOW ops without crossing st_dev (N1, G15).
+
+    Restores ``S_IRWXU`` (including ``S_IWUSR | S_IXUSR``) ONLY on read-only directories owned by
+    ``me`` (never following symlinks), while failing closed on any ``st_uid != me`` directory or file.
+    """
     info = os.fstat(dir_fd)
     dev = info.st_dev if expected_dev is None else expected_dev
     if info.st_dev != dev:
         raise PermissionError(f'refusing to cross filesystem mount during removal (dev {info.st_dev} != {dev})')
-    if info.st_uid == me and (stat.S_IMODE(info.st_mode) & stat.S_IRWXU) != stat.S_IRWXU:
+    if info.st_uid != me:
+        raise PermissionError(f'refusing to clear directory owned by uid {info.st_uid} (expected {me})')
+    if (stat.S_IMODE(info.st_mode) & stat.S_IRWXU) != stat.S_IRWXU:
         os.fchmod(dir_fd, stat.S_IMODE(info.st_mode) | stat.S_IRWXU)
     names = os.listdir(dir_fd)
     deferred_locks = [n for n in (CPU_GATE_TASK_LOCK, WIP_BUILD_LOCK) if n in names]
@@ -7264,14 +7398,24 @@ def _clear_dir_fd(dir_fd: int, me: int, *, expected_dev: int | None = None) -> N
         child_info = os.lstat(name, dir_fd=dir_fd)
         if child_info.st_dev != dev:
             raise PermissionError(f'refusing to cross filesystem mount at {name!r} (dev {child_info.st_dev} != {dev})')
+        if child_info.st_uid != me:
+            raise PermissionError(
+                f'refusing to remove entry owned by uid {child_info.st_uid} (expected {me}): {name!r}'
+            )
         if stat.S_ISDIR(child_info.st_mode):
-            child_fd = _open_dir_for_remove(dir_fd, name, me, context='traversal')
+            child_fd = _open_dir_for_remove(dir_fd, name, me, context='traversal', expected_dev=dev)
             try:
                 child_stat = os.fstat(child_fd)
                 if child_stat.st_dev != dev:
                     raise PermissionError(
                         f'refusing to cross filesystem mount at {name!r} (dev {child_stat.st_dev} != {dev})'
                     )
+                if child_stat.st_uid != me:
+                    raise PermissionError(
+                        f'refusing to remove directory owned by uid {child_stat.st_uid} (expected {me}): {name!r}'
+                    )
+                if not _same_inode(child_stat, child_info):
+                    raise PermissionError(f'directory replaced during open: {name!r}')
                 _clear_dir_fd(child_fd, me, expected_dev=dev)
                 cur_child = os.lstat(name, dir_fd=dir_fd)
                 if not stat.S_ISDIR(cur_child.st_mode) or not _same_inode(cur_child, child_stat):
@@ -7438,6 +7582,9 @@ def _acquire_cargo_package_cache_locks(
             except OSError as error:
                 _close_all()
                 return [], set(), f'unreadable: {bc_name}/{child} ({error})'
+            if stat.S_ISLNK(child_st.st_mode) and child in CARGO_HOME_ARCH_DIRS:
+                _close_all()
+                return [], set(), f'refusing symlink cargo_home_subdir at {bc_name}/{child}'
             if not stat.S_ISDIR(child_st.st_mode):
                 continue
             if child_st.st_dev != dev:
@@ -8028,15 +8175,24 @@ def _remove_opened_entry(
     *,
     allow_symlink: bool = False,
 ) -> None:
-    """Delete an already-opened/verified entry, confirming inode identity before final unlink/rmdir."""
+    """Delete an already-opened/verified entry, confirming inode and owner identity before final unlink/rmdir."""
+    me = os.getuid()
     if target_fd is not None:
+        if target_stat.st_uid != me:
+            raise PermissionError(
+                f'refusing to remove directory owned by uid {target_stat.st_uid} (expected {me}): {name!r}'
+            )
         if _clear_dir_fd is _DEFAULT_CLEAR_DIR_FD:
-            _clear_dir_fd(target_fd, os.getuid(), expected_dev=target_stat.st_dev)
+            _clear_dir_fd(target_fd, me, expected_dev=target_stat.st_dev)
         else:
-            _clear_dir_fd(target_fd, os.getuid())
+            _clear_dir_fd(target_fd, me)
         cur_entry = os.lstat(name, dir_fd=parent_fd)
         if not stat.S_ISDIR(cur_entry.st_mode) or not _same_inode(cur_entry, target_stat):
             raise PermissionError(f'entry replaced during removal: {name!r}')
+        if cur_entry.st_uid != me:
+            raise PermissionError(
+                f'refusing to remove directory owned by uid {cur_entry.st_uid} (expected {me}): {name!r}'
+            )
         try:
             os.rmdir(name, dir_fd=parent_fd)
         except OSError as error:
@@ -8054,6 +8210,10 @@ def _remove_opened_entry(
         raise PermissionError(f'refusing symlink target: {name!r}')
     if stat.S_ISDIR(cur_entry.st_mode) or not _same_inode(cur_entry, target_stat):
         raise PermissionError(f'entry replaced before unlink: {name!r}')
+    if cur_entry.st_uid != me:
+        raise PermissionError(
+            f'refusing to unlink entry owned by uid {cur_entry.st_uid} (expected {me}): {name!r}'
+        )
     os.unlink(name, dir_fd=parent_fd)
 
 
@@ -10826,6 +10986,45 @@ def _deferred_container_reason(
     return ''
 
 
+def _resolve_remote_worktree_extra_roots(
+    raw_roots: tuple[Path, ...] | list[Path],
+    *,
+    real_root: Path,
+    state_root: Path | None = None,
+    real_tmp_root: Path | None = None,
+    real_var_tmp_root: Path | None = None,
+) -> list[Path]:
+    """Validate and resolve remote worktrees.extra_roots (G13) without aliasing system/cache/state roots."""
+    forbidden_exact: set[Path] = {Path('/'), Path('/tmp'), Path('/var/tmp')}
+    try:
+        forbidden_exact.add(real(Path.home()))
+    except OSError:
+        pass
+    for extra_forbid in (real_tmp_root, real_var_tmp_root):
+        if extra_forbid is not None:
+            forbidden_exact.add(extra_forbid)
+    resolved: list[Path] = []
+    seen: set[Path] = set()
+    for raw in raw_roots:
+        if raw is None:
+            continue
+        p = Path(raw).expanduser()
+        if not p.is_absolute() or '..' in p.parts:
+            continue
+        if not _is_real_dir(p):
+            continue
+        rw = real(p)
+        if rw in seen or rw in forbidden_exact:
+            continue
+        if rw == real_root or related(rw, real_root):
+            continue
+        if state_root is not None and (rw == state_root or related(rw, state_root)):
+            continue
+        seen.add(rw)
+        resolved.append(rw)
+    return resolved
+
+
 def _plan_host_filesystem(
     cache_root: Path,
     *,
@@ -10866,6 +11065,9 @@ def _plan_host_filesystem(
     role: str = 'unknown',
     legacy_cache_root: Path | None = None,
     remote_tmp_root: Path | None = None,
+    remote_var_tmp_root: Path | None = None,
+    remote_worktree_extra_roots: tuple[Path, ...] = (),
+    active_job_unit_bases: set[str] | frozenset[str] | None = None,
     older_hours: float = 24.0,
     surviving_container_instances: set[str] | frozenset[str] = frozenset(),
     superseded_wip_slots: list[dict] | None = None,
@@ -10890,16 +11092,16 @@ def _plan_host_filesystem(
 
     real_root = real(cache_root)
     broad_roots = _broad_mount_roots(real_root)
-    state_root: Path | None = (
+    peerswarm_state_dir: Path | None = (
         real_root.parent
         if (
-            is_remote
-            and real_root.name == 'caches'
+            real_root.name == 'caches'
             and real_root.parent.name == 'peerswarm.state'
             and _is_real_dir(real_root.parent)
         )
         else None
     )
+    state_root: Path | None = peerswarm_state_dir if is_remote else None
     real_legacy_root: Path | None = None
     if legacy_cache_root is not None and _is_real_dir(legacy_cache_root):
         rlr = real(legacy_cache_root)
@@ -10910,7 +11112,38 @@ def _plan_host_filesystem(
         rtr = real(remote_tmp_root)
         if rtr != real_root and not related(rtr, real_root):
             real_tmp_root = rtr
-    extra_roots = tuple(r for r in (state_root, real_legacy_root, real_tmp_root) if r is not None)
+    real_var_tmp_root: Path | None = None
+    if is_remote and remote_var_tmp_root is not None and _is_real_dir(remote_var_tmp_root):
+        rvtr = real(remote_var_tmp_root)
+        if rvtr != real_root and not related(rvtr, real_root) and rvtr != real_tmp_root:
+            real_var_tmp_root = rvtr
+    real_wt_extra_roots: list[Path] = (
+        _resolve_remote_worktree_extra_roots(
+            remote_worktree_extra_roots,
+            real_root=real_root,
+            state_root=peerswarm_state_dir,
+            real_tmp_root=real_tmp_root,
+            real_var_tmp_root=real_var_tmp_root,
+        )
+        if is_remote and remote_worktree_extra_roots
+        else []
+    )
+    remote_units_dir: Path | None = (
+        (peerswarm_state_dir / 'work' / 'data' / 'remote-units')
+        if (peerswarm_state_dir is not None and _is_real_dir(peerswarm_state_dir / 'work' / 'data' / 'remote-units'))
+        else None
+    )
+    extra_roots = tuple(dict.fromkeys(
+        r for r in (
+            state_root,
+            real_legacy_root,
+            real_tmp_root,
+            real_var_tmp_root,
+            *real_wt_extra_roots,
+            (remote_units_dir if state_root is None else None),
+        )
+        if r is not None
+    ))
     filtered_mounts = _filter_mounts_for_cache_root(surviving_mounts, real_root, extra_roots=extra_roots)
     open_item_ids: set[int] = {
         int(x) for x in ((item_policy or {}).get('open_item_ids') or ())
@@ -11869,7 +12102,13 @@ def _plan_host_filesystem(
                 kept.append(cand_m)
 
     # 10. G5 / G6 / G8: Strictly guarded secondary roots (legacy ~/.cache/cuteafd, remote work/scratch,
-    #     remote NOGIT peers/*/tasks/*, and remote /tmp CuteAFD/duel scratch).
+    #     remote NOGIT peers/*/tasks/*, remote /tmp + /var/tmp scratch, remote worktrees.extra_roots,
+    #     and work/data/remote-units TTL).
+    live_remote_unit_refs = [
+        r for r in active_refs
+        if not str(r.get('label') or '').startswith(('wip_slot:', 'active_item:', 'active_review:', 'active_merge:'))
+    ]
+
     def eval_secondary_candidate(
         entry: Path,
         sec_root: Path,
@@ -11879,12 +12118,17 @@ def _plan_host_filesystem(
         check_pmul: bool = False,
         wip_instance: str = '',
     ) -> FsCandidate:
-        rel_prefix = {
-            'legacy_build': 'legacy-cache',
-            'work_scratch': 'state',
-            'remote_task_snapshot': 'state',
-            'remote_tmp': 'tmp-root',
-        }[kind]
+        if kind == 'remote_worktree_extra':
+            rel_prefix = f'worktree-extra/{sec_root.name}'
+        else:
+            rel_prefix = {
+                'legacy_build': 'legacy-cache',
+                'work_scratch': 'state',
+                'remote_task_snapshot': 'state',
+                'remote_tmp': 'tmp-root',
+                'remote_var_tmp': 'var-tmp-root',
+                'remote_unit': 'state',
+            }[kind]
         rel_sub = entry.relative_to(sec_root).as_posix()
         rel = f'{rel_prefix}/{rel_sub}'
         eff_min_hours = max(float(older_hours), float(min_age_hours)) if min_age_hours > 0 else float(older_hours)
@@ -11905,12 +12149,24 @@ def _plan_host_filesystem(
         except OSError as error:
             cand.reasons.append(f'unreadable:{error}')
             return cand
-        if kind in ('remote_tmp', 'work_scratch') and st_e.st_uid != os.getuid():
+        is_entry_dir = stat.S_ISDIR(st_e.st_mode)
+        if st_e.st_uid != os.getuid():
             cand.reasons.append(f'different_owner_uid:{st_e.st_uid}')
-        if kind == 'remote_task_snapshot':
+        if kind in ('remote_task_snapshot', 'remote_worktree_extra'):
             gmode = _lstat_mode(entry / '.git')
             if gmode is not None:
                 cand.reasons.append('has_git_metadata')
+        if kind == 'remote_unit':
+            unit_ok, unit_base = _parse_remote_unit_entry(entry.name, is_dir=is_entry_dir)
+            if not unit_ok or not (is_entry_dir or stat.S_ISREG(st_e.st_mode)):
+                cand.reasons.append(f'invalid_remote_unit_entry:{entry.name}')
+                cand.newest = st_e.st_mtime
+                return cand
+            sec_meta['unit_base'] = unit_base
+            if active_job_unit_bases is None:
+                cand.reasons.append('protected: active_job_units_unavailable')
+            elif unit_base in active_job_unit_bases or entry.name in active_job_unit_bases:
+                cand.reasons.append(f'active_job_unit:{unit_base}')
         if partial_block_reason:
             cand.reasons.append(partial_block_reason)
         if wip_instance:
@@ -11954,9 +12210,76 @@ def _plan_host_filesystem(
         bpath = _find_busy_path(entry, busy_paths, ignore_pids=ignore_busy_pids)
         if bpath is not None:
             cand.reasons.append(f'in_use_by_process:{bpath}')
+
+        if kind == 'remote_unit':
+            if is_entry_dir:
+                try:
+                    claim_fd = os.open(entry, _PATH_DIR_OPEN_FLAGS)
+                except OSError as error:
+                    cand.reasons.append(f'unreadable:{error}')
+                else:
+                    try:
+                        l_reason = _probe_flock_at(
+                            claim_fd, 'launch.lock', held_inodes, label=f'{entry.name}/launch.lock',
+                        )
+                        if l_reason:
+                            cand.reasons.append(
+                                l_reason.replace('locked by active cpu-gate', 'locked_by_active_remote_launcher')
+                            )
+                    finally:
+                        os.close(claim_fd)
+            elif st_e.st_ino in held_inodes:
+                cand.reasons.append('holds_locked_file')
+            if st_e.st_mtime >= sec_cutoff:
+                cand.reasons.append('within_grace_window')
+            if cand.reasons:
+                cand.newest = st_e.st_mtime
+                if not is_entry_dir:
+                    cand.allocated = st_e.st_blocks * 512
+                return cand
+            u_base = str(sec_meta.get('unit_base') or '')
+            unit_tokens = tuple(dict.fromkeys(t for t in (entry.name, u_base) if t))
+            cand.reasons.extend(_active_ref_reasons(
+                live_remote_unit_refs, full_path=str(entry), rel_path=rel_sub, tokens=unit_tokens,
+                ignore_pids=ignore_busy_pids,
+            ))
+            if is_entry_dir and not cand.reasons:
+                cm_r = _scan_protected_content_markers(entry, kind='remote_unit')
+                if cm_r:
+                    cand.reasons.append(cm_r)
+            if cand.reasons:
+                cand.newest = st_e.st_mtime
+                if not is_entry_dir:
+                    cand.allocated = st_e.st_blocks * 512
+                return cand
+            newest, alloc, inodes, scan_err = _scan_tree(entry, sec_cutoff, stop_early=True)
+            cand.newest, cand.allocated, cand.inodes = newest, alloc, inodes
+            if scan_err:
+                cand.reasons.append(scan_err)
+            elif newest >= sec_cutoff:
+                cand.reasons.append('within_grace_window')
+            if inodes & held_inodes:
+                cand.reasons.append('holds_locked_file')
+            if not cand.reasons:
+                cand.reason = 'idle_remote_unit'
+            return cand
+
+        cand_ids = _extract_candidate_item_ids(entry.name)
         open_r = _matching_open_item_reason(entry.name, open_item_ids)
         if open_r:
             cand.reasons.append(open_r)
+        active_hits = sorted(cand_ids & active_item_ids)
+        if active_hits:
+            active_tag = f'active_item:#{active_hits[0]}'
+            if active_tag not in cand.reasons:
+                cand.reasons.append(active_tag)
+        if kind in ('remote_worktree_extra', 'remote_var_tmp') and cand_ids:
+            if item_policy is None:
+                cand.reasons.append('protected: item_policy_unavailable')
+            else:
+                closed_hits = sorted(cand_ids & closed_item_ids)
+                if closed_hits:
+                    sec_meta['item_id'] = closed_hits[0]
         if wip_instance:
             open_wi = _matching_open_item_reason(wip_instance, open_item_ids)
             if open_wi and open_wi not in cand.reasons:
@@ -11970,8 +12293,8 @@ def _plan_host_filesystem(
             active_refs, full_path=str(entry), rel_path=rel_sub, tokens=sec_tokens,
             ignore_pids=ignore_busy_pids,
         ))
-        if kind == 'remote_task_snapshot' and not cand.reasons:
-            cm_r = _scan_protected_content_markers(entry, kind='remote_task_snapshot')
+        if kind in ('remote_task_snapshot', 'remote_var_tmp', 'remote_worktree_extra') and not cand.reasons:
+            cm_r = _scan_protected_content_markers(entry, kind=kind)
             if cm_r:
                 cand.reasons.append(cm_r)
         if check_pmul and not cand.reasons:
@@ -12094,9 +12417,70 @@ def _plan_host_filesystem(
             )
             (kept if cand.reasons else reclaimable).append(cand)
 
+    # 10e. G11: Remote /var/tmp PeerSwarm/CuteAFD scratch directories (same-UID, >=72h, content-guarded).
+    if real_var_tmp_root is not None:
+        try:
+            var_tmp_top = sorted(real_var_tmp_root.iterdir())
+        except OSError:
+            var_tmp_top = []
+        for child in var_tmp_top:
+            if not REMOTE_VAR_TMP_ALLOWED_RE.fullmatch(child.name):
+                continue
+            cmode = _lstat_mode(child)
+            if cmode is None or stat.S_ISLNK(cmode) or not stat.S_ISDIR(cmode):
+                continue
+            cand = eval_secondary_candidate(
+                child, real_var_tmp_root, 'remote_var_tmp',
+                min_age_hours=REMOTE_VAR_TMP_MIN_AGE_HOURS, check_pmul=True,
+            )
+            (kept if cand.reasons else reclaimable).append(cand)
+
+    # 10f. G13a: Remote worktrees.extra_roots (NOGIT, same-UID, >=72h, content-guarded).
+    for wt_extra_root in real_wt_extra_roots:
+        try:
+            wt_entries = sorted(wt_extra_root.iterdir())
+        except OSError:
+            wt_entries = []
+        for child in wt_entries:
+            if child.name.startswith('.'):
+                continue
+            cmode = _lstat_mode(child)
+            if cmode is None or stat.S_ISLNK(cmode) or not stat.S_ISDIR(cmode):
+                continue
+            cand = eval_secondary_candidate(
+                child, wt_extra_root, 'remote_worktree_extra',
+                min_age_hours=REMOTE_WORKTREE_EXTRA_MIN_AGE_HOURS, check_pmul=True,
+            )
+            (kept if cand.reasons else reclaimable).append(cand)
+
+    # 10g. G13b: work/data/remote-units TTL (>=14d / 336h, finished jobs only, zero open fds / locks).
+    if remote_units_dir is not None and peerswarm_state_dir is not None:
+        try:
+            ru_entries = sorted(remote_units_dir.iterdir())
+        except OSError:
+            ru_entries = []
+        for child in ru_entries:
+            if child.name.startswith('.'):
+                continue
+            cmode = _lstat_mode(child)
+            if cmode is None or stat.S_ISLNK(cmode):
+                continue
+            is_cdir = stat.S_ISDIR(cmode)
+            if not (is_cdir or stat.S_ISREG(cmode)):
+                continue
+            if not _parse_remote_unit_entry(child.name, is_dir=is_cdir)[0]:
+                continue
+            cand = eval_secondary_candidate(
+                child, peerswarm_state_dir, 'remote_unit',
+                min_age_hours=REMOTE_UNIT_MIN_AGE_HOURS,
+            )
+            (kept if cand.reasons else reclaimable).append(cand)
+
     # 11. G9b: Populate real allocated bytes for kept candidates in plan mode so operators see where space sits.
     if measure_kept:
         for cand in kept:
+            if cand.kind == 'remote_unit' and cand.allocated > 0:
+                continue
             if cand.allocated == 0 or 'within_grace_window' in cand.reasons:
                 cand.allocated = _measure_kept_bytes(cand.path, deadline=measure_deadline)
 
@@ -12461,6 +12845,15 @@ def _plan_host_build_caches(
         atime_err, atime_lag_secs = _inspect_build_cache_mount_atime(bc_dir)
         if atime_err:
             bc_reasons.append(atime_err)
+        is_noatime_fallback = (not atime_err and atime_lag_secs is None)
+        bc_use_atime = not is_noatime_fallback
+        bc_atime_lag = 0.0 if is_noatime_fallback else float(atime_lag_secs)
+        bc_min_hours = (
+            max(float(older_hours), BUILD_CACHE_NOATIME_MIN_AGE_HOURS)
+            if is_noatime_fallback
+            else float(older_hours)
+        )
+        bc_cutoff = min(cutoff, now - bc_min_hours * 3600.0) if is_noatime_fallback else cutoff
 
         newest = 0.0
         allocated = 0
@@ -12498,10 +12891,10 @@ def _plan_host_build_caches(
                     if not bc_reasons:
                         cand_bc = Candidate(bc_dir, 'build_cache')
                         scan_fd(
-                            cand_bc, cutoff,
+                            cand_bc, bc_cutoff,
                             target_fd=bc_fd, target_stat=bc_stat,
-                            stop_early=True, use_atime=True,
-                            atime_lag_secs=atime_lag_secs,
+                            stop_early=True, use_atime=bc_use_atime,
+                            atime_lag_secs=bc_atime_lag,
                             include_dir_mtime=True,
                         )
                         newest, allocated, inodes, scan_err = (
@@ -12510,7 +12903,7 @@ def _plan_host_build_caches(
                         if scan_err:
                             bc_reasons.append(scan_err)
                         elif _is_candidate_recent(
-                            cand_bc, cutoff, use_atime=True, atime_lag_secs=atime_lag_secs,
+                            cand_bc, bc_cutoff, use_atime=bc_use_atime, atime_lag_secs=bc_atime_lag,
                         ):
                             bc_reasons.append('within_grace_window')
                         if inodes & held_inodes:
@@ -12520,10 +12913,14 @@ def _plan_host_build_caches(
         else:
             try:
                 st_bc = os.lstat(bc_dir)
-                newest = max(st_bc.st_atime, st_bc.st_mtime)
+                newest = st_bc.st_mtime if is_noatime_fallback else max(st_bc.st_atime, st_bc.st_mtime)
             except OSError:
                 pass
 
+        bc_meta: dict = {'cache_name': bc_name}
+        if is_noatime_fallback:
+            bc_meta['atime_mode'] = 'noatime_mtime_fallback'
+            bc_meta['min_age_hours'] = bc_min_hours
         item = {
             'kind': 'build_cache',
             'cleanup_class': 'build-caches',
@@ -12531,7 +12928,7 @@ def _plan_host_build_caches(
             'rel': bc_name,
             'bytes': allocated,
             'age_hours': round(max(0.0, (now - newest) / 3600.0), 2) if newest > 0 else 0.0,
-            'meta': {'cache_name': bc_name},
+            'meta': bc_meta,
         }
         ino = _entry_inode_dict(bc_dir)
         if ino is not None:
@@ -13588,6 +13985,8 @@ def _candidate_driver_tokens(cand: FsCandidate, builds_dir: Path, wip_slots_map:
         return tuple(t for t in (slot_name, f'{wip_inst}:{slot_name}' if wip_inst else '') if t and t != 'tmp')
     if cand.kind == 'source_checkout':
         return tuple(t for t in (cand.path.name, str(cand.meta.get('sha12') or ''), str(cand.meta.get('head_sha') or '')) if t)
+    if cand.kind == 'remote_unit':
+        return tuple(dict.fromkeys(t for t in (cand.path.name, str(cand.meta.get('unit_base') or '')) if t))
     return tuple(t for t in (cand.path.name, wip_inst, f'wip-{wip_inst}' if wip_inst else '', *slot_tokens) if t and t != 'tmp')
 
 
@@ -13788,6 +14187,28 @@ def run_host_agent(payload: dict) -> dict:
         if isinstance(raw_tmp_root, str) and raw_tmp_root.strip()
         else None
     )
+    raw_var_tmp_root = payload.get('remote_var_tmp_root')
+    remote_var_tmp_root: Path | None = (
+        Path(str(raw_var_tmp_root)).expanduser()
+        if isinstance(raw_var_tmp_root, str) and raw_var_tmp_root.strip()
+        else None
+    )
+    raw_wt_extra_roots = payload.get('remote_worktree_extra_roots') or ()
+    remote_worktree_extra_roots: tuple[Path, ...] = tuple(
+        Path(str(p)).expanduser()
+        for p in raw_wt_extra_roots
+        if isinstance(p, str) and p.strip()
+    )
+    raw_active_unit_bases = payload.get('active_job_unit_bases')
+    active_job_unit_bases: set[str] | None = (
+        {
+            str(u).strip()
+            for u in raw_active_unit_bases
+            if isinstance(u, str) and str(u).strip()
+        }
+        if isinstance(raw_active_unit_bases, (list, tuple))
+        else None
+    )
     raw_approved_image_tags = payload.get('approved_image_tags')
     approved_image_tags: dict[str, str] | None = None
     if isinstance(raw_approved_image_tags, dict):
@@ -13825,16 +14246,41 @@ def run_host_agent(payload: dict) -> dict:
     agent_extra_roots_list: list[Path] = []
     if cache_root.exists() and not cache_root.is_symlink() and cache_root.is_dir():
         rr_init = real(cache_root)
-        if is_remote and rr_init.name == 'caches' and rr_init.parent.name == 'peerswarm.state' and _is_real_dir(rr_init.parent):
-            agent_extra_roots_list.append(real(rr_init.parent))
+        ps_state_init: Path | None = (
+            real(rr_init.parent)
+            if (rr_init.name == 'caches' and rr_init.parent.name == 'peerswarm.state' and _is_real_dir(rr_init.parent))
+            else None
+        )
+        if is_remote and ps_state_init is not None:
+            agent_extra_roots_list.append(ps_state_init)
+        elif ps_state_init is not None:
+            ru_init = ps_state_init / 'work' / 'data' / 'remote-units'
+            if _is_real_dir(ru_init):
+                agent_extra_roots_list.append(real(ru_init))
         if legacy_cache_root is not None and _is_real_dir(legacy_cache_root):
             rlr_init = real(legacy_cache_root)
             if rlr_init != rr_init and not related(rlr_init, rr_init):
                 agent_extra_roots_list.append(rlr_init)
+        rtr_init: Path | None = None
         if is_remote and remote_tmp_root is not None and _is_real_dir(remote_tmp_root):
-            rtr_init = real(remote_tmp_root)
-            if rtr_init != rr_init and not related(rtr_init, rr_init):
+            rtr_cand = real(remote_tmp_root)
+            if rtr_cand != rr_init and not related(rtr_cand, rr_init):
+                rtr_init = rtr_cand
                 agent_extra_roots_list.append(rtr_init)
+        rvtr_init: Path | None = None
+        if is_remote and remote_var_tmp_root is not None and _is_real_dir(remote_var_tmp_root):
+            rvtr_cand = real(remote_var_tmp_root)
+            if rvtr_cand != rr_init and not related(rvtr_cand, rr_init) and rvtr_cand != rtr_init:
+                rvtr_init = rvtr_cand
+                agent_extra_roots_list.append(rvtr_init)
+        if is_remote and remote_worktree_extra_roots:
+            agent_extra_roots_list.extend(_resolve_remote_worktree_extra_roots(
+                remote_worktree_extra_roots,
+                real_root=rr_init,
+                state_root=ps_state_init,
+                real_tmp_root=rtr_init,
+                real_var_tmp_root=rvtr_init,
+            ))
     agent_extra_roots: tuple[Path, ...] = tuple(dict.fromkeys(agent_extra_roots_list))
     open_item_ids: set[int] = {
         int(x) for x in ((item_policy or {}).get('open_item_ids') or ())
@@ -14224,6 +14670,9 @@ def run_host_agent(payload: dict) -> dict:
                     role=role,
                     legacy_cache_root=legacy_cache_root,
                     remote_tmp_root=remote_tmp_root,
+                    remote_var_tmp_root=remote_var_tmp_root,
+                    remote_worktree_extra_roots=remote_worktree_extra_roots,
+                    active_job_unit_bases=active_job_unit_bases,
                     older_hours=older_hours,
                     surviving_container_instances=set(surviving_wip_instances.keys()),
                     superseded_wip_slots=superseded_wip_slots,
@@ -14968,6 +15417,9 @@ def run_host_agent(payload: dict) -> dict:
                     role=role,
                     legacy_cache_root=legacy_cache_root,
                     remote_tmp_root=remote_tmp_root,
+                    remote_var_tmp_root=remote_var_tmp_root,
+                    remote_worktree_extra_roots=remote_worktree_extra_roots,
+                    active_job_unit_bases=active_job_unit_bases,
                     older_hours=older_hours,
                     surviving_container_instances=set(post_wip_instances.keys()),
                     superseded_wip_slots=superseded_wip_slots,
@@ -15082,7 +15534,10 @@ def run_host_agent(payload: dict) -> dict:
                             if p.rel and (p.rel == rel_sub_p or p.rel == cand.path.name or rel_sub_p.endswith('/' + p.rel)):
                                 pin_r = f'evidence_pin:{p.owner}'
                                 break
-                    if not pin_r and cand.kind in ('build', 'ad_hoc_cache', 'legacy_build', 'work_scratch', 'remote_task_snapshot'):
+                    if not pin_r and cand.kind in (
+                        'build', 'ad_hoc_cache', 'legacy_build', 'work_scratch',
+                        'remote_task_snapshot', 'remote_var_tmp', 'remote_worktree_extra',
+                    ):
                         try:
                             _, revision, pmul = parity_references()
                         except LivenessError as error:
@@ -15288,7 +15743,9 @@ def run_host_agent(payload: dict) -> dict:
 
                         # Re-verify clone-base, sealed-successor, content markers, wip-slots, and git-checkout invariants right before removal.
                         re_extra_reason = ''
-                        if cand.kind in ('ad_hoc_cache', 'remote_task_snapshot'):
+                        if cand.kind in (
+                            'ad_hoc_cache', 'remote_task_snapshot', 'remote_var_tmp', 'remote_worktree_extra',
+                        ) or (cand.kind == 'remote_unit' and target_fd is not None):
                             re_extra_reason = _scan_protected_content_markers(cand.path, kind=cand.kind)
                         elif cand.kind == 'wip_slot_meta':
                             c_slot_m = str(cand.meta.get('slot') or '')
@@ -16042,6 +16499,15 @@ def run_host_agent(payload: dict) -> dict:
                         if atime_err:
                             kept_out.append({**bc_item, 'reasons': [f'rechecked:{atime_err}']})
                             continue
+                        is_noatime_fallback = (atime_lag_secs is None)
+                        bc_use_atime = not is_noatime_fallback
+                        bc_atime_lag = 0.0 if is_noatime_fallback else float(atime_lag_secs)
+                        bc_min_hours = (
+                            max(float(older_hours), BUILD_CACHE_NOATIME_MIN_AGE_HOURS)
+                            if is_noatime_fallback
+                            else float(older_hours)
+                        )
+                        bc_cutoff = min(cutoff, now - bc_min_hours * 3600.0) if is_noatime_fallback else cutoff
                         own_cargo_lock_inodes: set[int] = set()
                         if _is_cargo_home_store(bc_name):
                             cargo_lock_fds, own_cargo_lock_inodes, cargo_lock_reason = (
@@ -16054,17 +16520,17 @@ def run_host_agent(payload: dict) -> dict:
                                 continue
                         fresh_bc = Candidate(bc_target, 'build_cache')
                         scan_fd(
-                            fresh_bc, cutoff,
+                            fresh_bc, bc_cutoff,
                             target_fd=bc_fd, target_stat=bc_stat,
-                            stop_early=True, use_atime=True,
-                            atime_lag_secs=atime_lag_secs,
+                            stop_early=True, use_atime=bc_use_atime,
+                            atime_lag_secs=bc_atime_lag,
                             include_dir_mtime=True,
                         )
                         if fresh_bc.reason:
                             kept_out.append({**bc_item, 'reasons': [f'rechecked:{fresh_bc.reason}']})
                             continue
                         if _is_candidate_recent(
-                            fresh_bc, cutoff, use_atime=True, atime_lag_secs=atime_lag_secs,
+                            fresh_bc, bc_cutoff, use_atime=bc_use_atime, atime_lag_secs=bc_atime_lag,
                         ):
                             kept_out.append({**bc_item, 'reasons': ['rechecked:used_again']})
                             continue

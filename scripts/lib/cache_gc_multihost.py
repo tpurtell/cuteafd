@@ -72,6 +72,7 @@ DEFAULT_APPLY_TIMEOUT = 1800
 DEFAULT_PLAN_MAX_AGE_MINUTES = 60.0
 DEFAULT_LEGACY_CACHE_ROOT = '~/.cache/cuteafd'
 DEFAULT_REMOTE_TMP_ROOT = '/tmp'
+DEFAULT_REMOTE_VAR_TMP_ROOT = '/var/tmp'
 WIP_SLOT_MIN_RECENT_SECS = 24.0 * 3600.0
 CLOSED_ITEM_STATUSES = frozenset({'done', 'closed', 'cancelled'})
 _BUILDS_TASK_PATH_RE = re.compile(r'/builds/([A-Za-z0-9][A-Za-z0-9_.-]*)(?=/|$)')
@@ -148,6 +149,7 @@ class ClusterInventory:
     resource_capacities: dict[str, int] = field(default_factory=dict)
     pressure_checked_resources: set[str] = field(default_factory=set)
     serving_exclusive_resources: set[str] = field(default_factory=set)
+    worktree_extra_roots: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -185,6 +187,7 @@ class PeerswarmLiveness:
     active_jobs_count: int = 0
     active_item_ids: set[int] = field(default_factory=set)
     active_job_workdirs: set[str] = field(default_factory=set)
+    active_job_unit_bases: set[str] = field(default_factory=set)
     worktree_item_ids: dict[str, int | None] = field(default_factory=dict)
     script_scan_failures: list[dict] = field(default_factory=list)
     remote_script_jobs_by_host: dict[str, list[dict]] = field(default_factory=dict)
@@ -1031,6 +1034,14 @@ def load_cluster_inventory(config_path: Path) -> ClusterInventory:
             host_shared_lock[hname] = mapped[0]
             host_exclusive_build_lock[hname] = mapped[0]
 
+    worktrees_cfg = data.get('worktrees') or {}
+    worktree_extra_roots: list[str] = []
+    for raw_er in (worktrees_cfg.get('extra_roots') or ()):
+        if isinstance(raw_er, str) and raw_er.strip():
+            er_s = raw_er.strip()
+            if er_s not in worktree_extra_roots:
+                worktree_extra_roots.append(er_s)
+
     return ClusterInventory(
         repo_root=repo_root,
         state_dir=state_dir,
@@ -1045,6 +1056,7 @@ def load_cluster_inventory(config_path: Path) -> ClusterInventory:
         resource_capacities=resource_capacities,
         pressure_checked_resources=pressure_checked_resources,
         serving_exclusive_resources=serving_exclusive_resources,
+        worktree_extra_roots=worktree_extra_roots,
     )
 
 
@@ -1850,12 +1862,16 @@ def load_peerswarm_liveness(
         has_finished_at = 'finished_at' in job_cols
         has_last_checked_at = 'last_checked_at' in job_cols
         has_ticket_seq = 'ticket_seq' in job_cols
+        has_unit_name = 'unit_name' in job_cols
+        has_log_path = 'log_path' in job_cols
+        has_exit_file = 'exit_file' in job_cols
         liveness.has_job_item_id = has_item_id
         liveness.has_job_finished_at = has_finished_at
         for opt_col, present in (
             ('peer_id', has_peer_id), ('item_id', has_item_id),
             ('finished_at', has_finished_at), ('last_checked_at', has_last_checked_at),
-            ('ticket_seq', has_ticket_seq),
+            ('ticket_seq', has_ticket_seq), ('unit_name', has_unit_name),
+            ('log_path', has_log_path), ('exit_file', has_exit_file),
         ):
             if present:
                 job_select.append(opt_col)
@@ -1886,6 +1902,37 @@ def load_peerswarm_liveness(
                     if peer_val:
                         pb['owners'].add(peer_val.strip().lower())
 
+        def _record_active_unit_refs(raw_unit: str, raw_log: str, raw_exit: str) -> list[str]:
+            found_bases: list[str] = []
+            u_clean = raw_unit.strip()
+            if u_clean:
+                liveness.active_job_unit_bases.add(u_clean)
+                u_base = u_clean
+                for sfx in ('.service', '.timer'):
+                    if u_base.endswith(sfx):
+                        u_base = u_base[:-len(sfx)]
+                if u_base:
+                    liveness.active_job_unit_bases.add(u_base)
+                    found_bases.append(u_base)
+            for raw_p in (raw_log, raw_exit):
+                p_clean = raw_p.strip()
+                if not p_clean:
+                    continue
+                if ':' in p_clean and not p_clean.startswith('/'):
+                    _h, _, p_clean = p_clean.partition(':')
+                fname = Path(p_clean).name
+                if not fname:
+                    continue
+                liveness.active_job_unit_bases.add(fname)
+                for is_d in (False, True):
+                    ok_u, stem_u = host_agent._parse_remote_unit_entry(fname, is_dir=is_d)
+                    if ok_u and stem_u:
+                        liveness.active_job_unit_bases.add(stem_u)
+                        if stem_u not in found_bases:
+                            found_bases.append(stem_u)
+                        break
+            return found_bases
+
         for row in rows:
             rec_j = dict(zip(job_select, row))
             jid = int(rec_j['id'])
@@ -1897,11 +1944,15 @@ def load_peerswarm_liveness(
             jcmd = str(rec_j['command'] or '')
             jstatus = str(rec_j['status'] or '')
             jpeer = str(rec_j.get('peer_id') or '') if has_peer_id else ''
+            junit_name = str(rec_j.get('unit_name') or '') if has_unit_name else ''
+            jlog_path = str(rec_j.get('log_path') or '') if has_log_path else ''
+            jexit_file = str(rec_j.get('exit_file') or '') if has_exit_file else ''
             raw_item = rec_j.get('item_id') if has_item_id else None
             jitem_id = int(raw_item) if (raw_item is not None and str(raw_item).strip().isdigit()) else None
             all_jobs_by_id[jid] = {
                 'id': jid, 'name': jname, 'host': jhost, 'raw_host': raw_jhost, 'workdir': jworkdir,
                 'command': jcmd, 'status': jstatus, 'peer_id': jpeer, 'item_id': jitem_id,
+                'unit_name': junit_name,
             }
             if has_ticket_seq and rec_j.get('ticket_seq') is not None:
                 try:
@@ -1928,6 +1979,7 @@ def load_peerswarm_liveness(
                             if prev is None or end_ts > prev:
                                 liveness.item_last_job_end_ts[jitem_id] = end_ts
                 continue
+            active_unit_tokens = _record_active_unit_refs(junit_name, jlog_path, jexit_file)
             if jid in excluded_job_ids:
                 continue
             liveness.active_jobs_count += 1
@@ -2025,7 +2077,7 @@ def load_peerswarm_liveness(
                     scope_hosts=scope_hosts,
                 )
             ref_paths = list(dict.fromkeys(([jworkdir] if jworkdir else []) + script_paths))
-            ref_tokens = list(dict.fromkeys(([jname] if jname else []) + script_tokens))
+            ref_tokens = list(dict.fromkeys(([jname] if jname else []) + active_unit_tokens + script_tokens))
             ref = {
                 'label': f'active_job:#{jid}({jname})',
                 'paths': ref_paths,
@@ -4469,6 +4521,8 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
                             'in_use_by_process', 'live_driver_process', 'hard_protected',
                             'invalid_current_symlink', 'crosses_filesystem_mount', 'unreadable_user_procs',
                             'noatime_mount_cannot_verify_usage', 'mount_options_unreadable',
+                            'active_job_unit', 'locked_by_active_remote_launcher',
+                            'different_owner_uid', 'active_open_item', 'active_item',
                             'wip_liveness_incomplete', 'container_removed_this_run',
                             'active_script_scan_incomplete', 'protected:',
                             'locked by active wip-cards',
@@ -4620,6 +4674,8 @@ def run_multihost_gc(
     kache_bin: str | None = None,
     legacy_cache_root: str | Path | None = None,
     remote_tmp_root: str | Path | None = None,
+    remote_var_tmp_root: str | Path | None = None,
+    remote_worktree_extra_roots: Iterable[str | Path] | None = None,
 ) -> tuple[int, dict]:
     """Run read-only --plan (default) or explicit --apply across selected CuteAFD build hosts."""
     now_dt = (now_utc or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
@@ -5070,12 +5126,25 @@ def run_multihost_gc(
         elif not spec.is_local:
             eff_legacy_root = DEFAULT_LEGACY_CACHE_ROOT
         eff_remote_tmp_root: str | None = None
+        eff_remote_var_tmp_root: str | None = None
+        eff_remote_wt_extra_roots: list[str] = []
         if not spec.is_local:
             if remote_tmp_root is not None:
                 raw_rtmp = str(remote_tmp_root).strip()
                 eff_remote_tmp_root = raw_rtmp if raw_rtmp else None
             else:
                 eff_remote_tmp_root = DEFAULT_REMOTE_TMP_ROOT
+            if remote_var_tmp_root is not None:
+                raw_rvtmp = str(remote_var_tmp_root).strip()
+                eff_remote_var_tmp_root = raw_rvtmp if raw_rvtmp else None
+            else:
+                eff_remote_var_tmp_root = DEFAULT_REMOTE_VAR_TMP_ROOT
+            if remote_worktree_extra_roots is not None:
+                eff_remote_wt_extra_roots = [
+                    str(p).strip() for p in remote_worktree_extra_roots if str(p).strip()
+                ]
+            else:
+                eff_remote_wt_extra_roots = list(inventory.worktree_extra_roots)
         return {
             'host': spec.name,
             'role': spec.role,
@@ -5095,6 +5164,9 @@ def run_multihost_gc(
             'cache_root': host_cache_root,
             'legacy_cache_root': eff_legacy_root,
             'remote_tmp_root': eff_remote_tmp_root,
+            'remote_var_tmp_root': eff_remote_var_tmp_root,
+            'remote_worktree_extra_roots': eff_remote_wt_extra_roots,
+            'active_job_unit_bases': sorted(cur_liveness.active_job_unit_bases),
             'work_gc_lock_path': str(inventory.state_dir / 'work' / 'gc.lock') if spec.is_local else None,
             'expected_cache_root': expected_cache_root,
             'coordinator_pins': coordinator_pins_payload,
