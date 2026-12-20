@@ -608,6 +608,7 @@ impl<'a> Programs<'a> {
                 .and_then(|()| crate::qwen4_moe::validate_record_entry(name, entry))
                 .and_then(|()| crate::inkling2::records::validate_entry(name, entry))
                 .and_then(|()| crate::lfm3::validate_record_entry(name, entry))
+                .and_then(|()| crate::nemochonk::bms::validate_bms_writer(name, entry))
                 .and_then(|()| crate::families::mimo_v2::validate_record_entry(name, entry)) {
                 self.record_abi_errors.insert(name.to_owned(), error.to_string());
             }

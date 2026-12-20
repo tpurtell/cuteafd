@@ -42,6 +42,13 @@ FAMILY = "nemochonk"
 
 SUPPORTED_GEOMETRIES: tuple[str, ...] = ("nano", "nano2", "flash", "flash2")
 K1_FORMATS = ("i8", "i8:i4", "i4")
+BMS_FORMATS = ("i8:i4m", "i4m")
+# Same three builders as the pinned _nemochonk_k1._compile_bms_writers.
+BMS_WRITERS = {
+    "bms_open_pack": "compile_gqa_bms_open_pack_aot",
+    "bms_seal": "compile_gqa_bms_seal_aot",
+    "bms_seal_from": "compile_gqa_bms_seal_from_launch_rows_aot",
+}
 SUPPORTED_KV_FORMATS: tuple[str, ...] = ("bf16", "fp8")
 SUPPORTED_CORE_VIEWS: tuple[str, ...] = ("original", "fp8-compact")
 SUPPORTED_DECODE_ROWS: tuple[int, ...] = (64, 128)
@@ -818,6 +825,7 @@ def plan_programs(
     include_gdp_full: bool = False,
     include_dense_mqa: bool = False,
     k1_only: bool = False,
+    bms_writers_only: bool = False,
 ) -> list[ProgramDescriptor]:
     """Build the complete, deduplicated, deterministically sorted program descriptor plan.
 
@@ -831,6 +839,20 @@ def plan_programs(
         prefill_rows=prefill_rows,
         max_context=max_context,
     )
+    if bms_writers_only:
+        if (k1_only or selected_kv != SUPPORTED_KV_FORMATS or include_dense_mqa or include_gdp_full
+                or core_view != "original" or prefill_rows != PREFILL_ROWS):
+            raise ValueError("BMS writer export requires default KV, core and prefill settings")
+        if DECODE_ROWS not in caps:
+            raise ValueError("BMS staging requires 64-row decode")
+        writers: dict[str, ProgramDescriptor] = {}
+        for fmt in BMS_FORMATS:
+            for op in BMS_WRITERS:
+                _add_descriptor(
+                    writers, f"{op}_{fmt.replace(':', '_')}_p{PAGE_SIZE}", op,
+                    {"kv_format": fmt, "page_size": PAGE_SIZE, "max_rows": PREFILL_ROWS},
+                )
+        return [writers[name] for name in sorted(writers)]
     if k1_only:
         if prefill_rows != PREFILL_ROWS:
             raise ValueError(f"K1 requires {PREFILL_ROWS} prefill rows")
@@ -1259,9 +1281,12 @@ K1_BUILDERS = {
 
 
 def _builder_symbol(desc: ProgramDescriptor) -> tuple[str, str]:
-    if desc.params.get("kv_format") in K1_FORMATS:
-        return K1_BUILDERS[desc.op]
-    return OP_BUILDER_SYMBOLS[desc.op]
+    if desc.op in BMS_WRITERS:
+        return "b12x.integration.cuteafd.gqa_bms_seal", BMS_WRITERS[desc.op]
+    builders = K1_BUILDERS if desc.params.get("kv_format") in K1_FORMATS else OP_BUILDER_SYMBOLS
+    if desc.op not in builders:
+        raise ValueError(f"unrecognized NemoChonk op {desc.op!r} for {desc.name!r}")
+    return builders[desc.op]
 
 
 def required_builder_symbols(
@@ -1274,8 +1299,6 @@ def required_builder_symbols(
         symbols.add(("b12x.integration.cuteafd", "NemoChonkGeometry"))
     else:
         for desc in plan:
-            if desc.op not in OP_BUILDER_SYMBOLS:
-                raise ValueError(f"unrecognized NemoChonk op {desc.op!r} for {desc.name!r}")
             symbols.add(_builder_symbol(desc))
             if desc.op in GDP_OPS:
                 symbols.add(("b12x.integration.cuteafd", "NemoChonkGeometry"))
@@ -1315,9 +1338,6 @@ def require_nemochonk_kernels(plan: Sequence[ProgramDescriptor] | None = None) -
 
 
 def _resolve_builder(desc: ProgramDescriptor):
-    op = desc.op
-    if op not in OP_BUILDER_SYMBOLS:
-        raise ValueError(f"unrecognized NemoChonk op {op!r}")
     mod_name, attr_name = _builder_symbol(desc)
     mod = importlib.import_module(mod_name)
     fn = getattr(mod, attr_name, None)
@@ -1359,9 +1379,10 @@ def factory_for_descriptor(desc: ProgramDescriptor) -> partial:
     p = desc.params
     live = bool(p.get("live_rows", False))
 
-    if op not in OP_BUILDER_SYMBOLS:
-        raise ValueError(f"unrecognized NemoChonk op {op!r} for {desc.name!r}")
     builder = _resolve_builder(desc)
+
+    if op in BMS_WRITERS:
+        return partial(builder, kv_heads=MQA_KV_HEADS, head_dim=MQA_HEAD_DIM, kv_format=p["kv_format"])
 
     if op == "gdp_core":
         g = _make_gdp_geometry(p)
@@ -1770,6 +1791,10 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="export only the offline i8, i8:i4 and i4 DSA writers and sparse readers (no serving support)",
     )
     selection.add_argument(
+        "--bms-writers-only", action="store_true",
+        help="export only the target i4m and i8:i4m open and seal writers (no reader or serving support)",
+    )
+    selection.add_argument(
         "--kv-format",
         default="all",
         help="KV cache formats: bf16, fp8, all, or comma-separated (default: all)",
@@ -1844,9 +1869,13 @@ def main(argv: Sequence[str] | None = None) -> None:
             include_gdp_full=args.include_gdp_full,
             include_dense_mqa=args.include_dense_mqa,
             k1_only=args.k1_only,
+            bms_writers_only=args.bms_writers_only,
         )
         if args.k1_only:
             kv_formats = K1_FORMATS
+        elif args.bms_writers_only:
+            kv_formats = BMS_FORMATS
+            decode_caps = (DECODE_ROWS,)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
 

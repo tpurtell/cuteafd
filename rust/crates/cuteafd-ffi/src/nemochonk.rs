@@ -21,6 +21,8 @@ use cuteafd_core::GqaRowIntKvLayout;
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 
+pub mod bms;
+
 pub const FAMILY: &str = "nemochonk";
 
 pub const PAGE_SIZE: usize = 64;

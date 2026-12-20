@@ -4,6 +4,7 @@
 //! Core View (`original` BF16 default / opt-in `fp8-compact` MXFP8 W8A8 on Nano), native 1-layer
 //! MoE MTP drafter (`depth=1..=3`), exact `shared::qwen` Rank-3 GDP verify-by-replay commit, and
 //! exact prefix-cache restore (`ReuseRule::EXACT`) with Native Tekken v15 tokenization.
+pub mod bms;
 pub mod execution;
 pub mod experts;
 pub mod golden;

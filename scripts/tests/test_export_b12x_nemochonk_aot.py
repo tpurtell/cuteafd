@@ -1274,3 +1274,21 @@ def test_k1_export_cli_is_separate_from_serving(tmp_path):
     ):
         with pytest.raises(SystemExit):
             exporter.main([*args, *incompatible])
+
+
+def test_target_bms_writer_export_matches_compiled_contract(tmp_path):
+    path = tmp_path / "writers.json"
+    args = ["--all", "--bms-writers-only", "--dry-run", "--manifest", str(path)]
+    exporter.main(args)
+    manifest = json.loads(path.read_text())
+    assert manifest["capacities"]["decode_rows"] == 64
+    assert all(f["kv_formats"] == ["i8:i4m", "i4m"] for f in manifest["families"].values())
+    fixture = ROOT / "rust/crates/cuteafd-family-nemochonk/src/families/nemochonk/bms/writers.json"
+    fields = ("name", "op", "params", "capacity_rows")
+    expected = json.loads(fixture.read_text())
+    assert len(expected) == 6
+    assert [[p[k] for k in fields] for p in manifest["programs"]] == [[p[k] for k in fields] for p in expected]
+    assert not any(p.op in exporter.BMS_WRITERS for p in exporter.plan_programs())
+    for incompatible in (["--k1-only"], ["--kv-format", "i4"], ["--decode-rows", "128"], ["--include-dense-mqa"]):
+        with pytest.raises(SystemExit):
+            exporter.main([*args, *incompatible])
