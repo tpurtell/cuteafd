@@ -24,7 +24,13 @@ fn exl3_drafter_owns_what_the_planner_charges() -> Result<()> {
     let width = cuteafd_core::MAX_DSPARK_PROPOSALS;
     let mut differing = Vec::new();
     use cuteafd_loader_deepseek::serving_capacity::v41_routes::Precision;
-    use crate::families::deepseek_v41::v41_core_matrix::set_dense_prefill;
+    use crate::families::deepseek_v41::v41_core_matrix::{dense_prefill, set_dense_prefill};
+
+    struct RestoreDensePrefill(Precision);
+    impl Drop for RestoreDensePrefill {
+        fn drop(&mut self) { set_dense_prefill(self.0); }
+    }
+    let _restore = RestoreDensePrefill(dense_prefill());
     for (quant, precision) in [V41_EXL3_MIN, V41_EXL3_MAX].into_iter()
         .flat_map(|quant| [(quant, Precision::A8), (quant, Precision::A16)]) {
         set_dense_prefill(precision);
