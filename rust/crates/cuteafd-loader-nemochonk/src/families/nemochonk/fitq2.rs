@@ -1746,6 +1746,12 @@ fn verify_elf64_shared_object(path: &Path, label: &str, expected_machine: u16) -
         );
         u64::from(ext_phnum)
     };
+    const MAX_ELF64_PHDRS: u64 = 1024;
+    ensure!(
+        ph_count <= MAX_ELF64_PHDRS,
+        "runtime-required NemoChonk FITQ 2.0 {label} at {} has excessive ELF64 program header count {ph_count} (limit {MAX_ELF64_PHDRS})",
+        path.display()
+    );
     let ph_bytes = ph_count
         .checked_mul(ELF64_PHDR_SIZE)
         .context("ELF64 program header table size overflow")?;
@@ -1775,7 +1781,7 @@ fn verify_elf64_shared_object(path: &Path, label: &str, expected_machine: u16) -
     let mut phdr = [0u8; ELF64_PHDR_SIZE as usize];
     let mut has_pt_load = false;
     let mut load_segments: Vec<Elf64Segment> = Vec::new();
-    let mut dynamic_segments: Vec<Elf64Segment> = Vec::new();
+    let mut dynamic_segment: Option<Elf64Segment> = None;
     for idx in 0..ph_count {
         reader.read_exact(&mut phdr).with_context(|| {
             format!(
@@ -1838,6 +1844,11 @@ fn verify_elf64_shared_object(path: &Path, label: &str, expected_machine: u16) -
         }
         if p_type == PT_DYNAMIC {
             ensure!(
+                dynamic_segment.is_none(),
+                "runtime-required NemoChonk FITQ 2.0 {label} at {} has multiple ELF64 PT_DYNAMIC segments (duplicate at index {idx})",
+                path.display()
+            );
+            ensure!(
                 p_filesz >= ELF64_DYN_SIZE && p_filesz % ELF64_DYN_SIZE == 0,
                 "runtime-required NemoChonk FITQ 2.0 {label} at {} has invalid ELF64 PT_DYNAMIC segment {idx} size {p_filesz} B (expected positive multiple of {ELF64_DYN_SIZE} B)",
                 path.display()
@@ -1859,7 +1870,7 @@ fn verify_elf64_shared_object(path: &Path, label: &str, expected_machine: u16) -
                     path.display()
                 )
             })?;
-            dynamic_segments.push(Elf64Segment {
+            dynamic_segment = Some(Elf64Segment {
                 idx,
                 p_offset,
                 p_vaddr,
@@ -1876,33 +1887,32 @@ fn verify_elf64_shared_object(path: &Path, label: &str, expected_machine: u16) -
         "runtime-required NemoChonk FITQ 2.0 {label} at {} is not a loadable ELF64 shared object (no nonempty PT_LOAD segment)",
         path.display()
     );
+    let dyn_seg = dynamic_segment.with_context(|| {
+        format!(
+            "runtime-required NemoChonk FITQ 2.0 {label} at {} is not a valid ELF64 shared object (no nonempty PT_DYNAMIC segment)",
+            path.display()
+        )
+    })?;
+    let mapped = load_segments.iter().any(|load| {
+        load.p_filesz > 0
+            && dyn_seg.p_offset >= load.p_offset
+            && dyn_seg.file_end <= load.file_end
+            && dyn_seg.p_vaddr >= load.p_vaddr
+            && dyn_seg.vaddr_file_end <= load.vaddr_file_end
+            && (dyn_seg.p_vaddr - load.p_vaddr) == (dyn_seg.p_offset - load.p_offset)
+            && dyn_seg.vaddr_mem_end <= load.vaddr_mem_end
+    });
     ensure!(
-        !dynamic_segments.is_empty(),
-        "runtime-required NemoChonk FITQ 2.0 {label} at {} is not a valid ELF64 shared object (no nonempty PT_DYNAMIC segment)",
-        path.display()
+        mapped,
+        "runtime-required NemoChonk FITQ 2.0 {label} at {} has unmapped ELF64 PT_DYNAMIC segment {} \
+         (p_offset={}, p_vaddr={:#x}, p_filesz={}, p_memsz={}) not covered by any file-backed PT_LOAD segment",
+        path.display(),
+        dyn_seg.idx,
+        dyn_seg.p_offset,
+        dyn_seg.p_vaddr,
+        dyn_seg.p_filesz,
+        dyn_seg.p_memsz,
     );
-    for dyn_seg in &dynamic_segments {
-        let mapped = load_segments.iter().any(|load| {
-            load.p_filesz > 0
-                && dyn_seg.p_offset >= load.p_offset
-                && dyn_seg.file_end <= load.file_end
-                && dyn_seg.p_vaddr >= load.p_vaddr
-                && dyn_seg.vaddr_file_end <= load.vaddr_file_end
-                && (dyn_seg.p_vaddr - load.p_vaddr) == (dyn_seg.p_offset - load.p_offset)
-                && dyn_seg.vaddr_mem_end <= load.vaddr_mem_end
-        });
-        ensure!(
-            mapped,
-            "runtime-required NemoChonk FITQ 2.0 {label} at {} has unmapped ELF64 PT_DYNAMIC segment {} \
-             (p_offset={}, p_vaddr={:#x}, p_filesz={}, p_memsz={}) not covered by any file-backed PT_LOAD segment",
-            path.display(),
-            dyn_seg.idx,
-            dyn_seg.p_offset,
-            dyn_seg.p_vaddr,
-            dyn_seg.p_filesz,
-            dyn_seg.p_memsz,
-        );
-    }
     Ok(())
 }
 
