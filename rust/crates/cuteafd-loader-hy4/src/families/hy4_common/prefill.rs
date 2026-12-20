@@ -103,7 +103,6 @@ impl TargetPrefill {
 }
 
 #[test]
-#[ignore = "reads installed Hy4 and Hy4 Flash MC headers and the corresponding SM120 AOT manifest"]
 fn installed_hy4_mul1_prefill_uses_the_rank_and_wave_tp2_outputs() -> Result<()> {
     use cuteafd_loader_placement::placement::AttentionPlacement;
     use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};

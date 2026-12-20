@@ -972,7 +972,6 @@ mod tests {
 }
 
 #[test]
-#[ignore = "reads installed Ergo MC K6/K8 headers and the corresponding SM120 AOT manifest"]
 fn installed_ergo_mul1_prefill_is_tp1_body_only() -> Result<()> {
     use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
     use mul1_prefill::{COUNTERS, ROUTE_MIN_ROWS, SCRATCH};

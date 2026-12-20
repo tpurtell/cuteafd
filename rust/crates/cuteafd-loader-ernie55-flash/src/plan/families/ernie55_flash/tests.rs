@@ -1765,7 +1765,6 @@ fn ernie55_retained_prefix_host_slabs_are_not_double_charged_for_page_tables() -
 }
 
 #[test]
-#[ignore = "reads installed ERNIE Flash K6/K8 MC headers and the corresponding SM120 AOT manifest"]
 fn installed_ernie55_mul1_prefill_target_only() -> anyhow::Result<()> {
     use crate::families::ernie55_flash::projections::{TargetPrefill, WeightPlan};
     use cuteafd_loader_placement::formats::mul1_prefill::{COUNTERS, Precision, ROUTE_MIN_ROWS, SCRATCH};
