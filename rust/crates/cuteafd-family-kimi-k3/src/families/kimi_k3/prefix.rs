@@ -107,11 +107,24 @@ impl<'a> KimiPrefix<'a> {
             cfg, &resident, mla[0].format(), parity)?;
         let page_bytes: usize = geometry.ranks.iter().map(|rank| rank.persistent_unit_bytes as usize).sum();
         let mark_bytes = geometry.ranks.iter().map(|rank| rank.retained_mark_bytes as usize).sum();
-        ensure!(mark_bytes == kda.iter().map(|bank| bank.mark_bytes()).sum::<usize>(), "Kimi prefix KDA shard geometry differs");
+        for (rank, bank) in mla.iter().enumerate() {
+            ensure!(!parity || bank.owns_page(rank as u32), "Kimi prefix parity rank mismatch");
+            let mut bytes = kda[rank].mark_bytes();
+            if let Some(open) = &bank.open {
+                ensure!(open.layout.slots == kda[rank].slots() && open.count == kda[rank].marks(),
+                    "Kimi prefix staging and KDA capacities differ");
+                let (offset, total) = open.layout.mark_segment().extend(bytes).context("Kimi prefix mark overflow")?;
+                ensure!(offset == bytes, "Kimi prefix KDA mark requires uncharged padding");
+                bytes = total;
+            }
+            ensure!(bytes == geometry.ranks[rank].retained_mark_bytes as usize,
+                "Kimi prefix rank {rank} mark geometry differs");
+        }
         ensure!(page_bytes > 0, "Kimi prefix has no resident MLA pages");
         let copies = PrefixCopies::new(kda[0].stream.device.library, kda.iter().map(|bank| bank.readers().iter()
             .map(|reader| Reader { device: reader.device.id, stream: reader.raw }).collect()).collect())?;
-        let layout = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: MLA_PAGE_ROWS, pages: mla[0].pages(), page_bytes,
+        let layout = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(mla[0].format().is_bms(), kda[0].marks() > 0),
+            page_rows: MLA_PAGE_ROWS, pages: mla[0].pages(), page_bytes,
             mark_bytes, draft_bytes: 0,
             rule: PREFIX_REUSE, mark_store: MarkStore::Arena,
             page_owners: if parity { cuteafd_engine::prefix::PageOwners::Parity } else { Default::default() }, draft_page_bytes: 0 };
@@ -138,6 +151,7 @@ impl<'a> KimiPrefix<'a> {
 
     pub fn snapshot_owners(&self) -> Vec<Rc<Allocation<'a>>> {
         self.0.mla.iter().flat_map(|bank| bank.owners())
+            .chain(self.0.mla.iter().filter_map(|bank| bank.open.as_ref()?.marks.clone()))
             .chain(self.0.kda.iter().filter_map(|bank| bank.mark_owner()))
             .chain(self.0.draft.iter().flat_map(|draft| draft.mark_owners())).collect()
     }
@@ -190,7 +204,7 @@ impl<'a> KimiPrefix<'a> {
         let mut digest = Sha256::new();
         for rank in 0..self.0.kda.len() {
             let stream = &self.0.kda[rank].stream;
-            let mut buffers = self.state_buffers(rank, placement.slot)?;
+            let mut buffers = self.live_buffers(rank, placement.slot)?;
             for (index, &page) in placement.units.iter().enumerate() {
                 let rows = placement.len.saturating_sub(index * MLA_PAGE_ROWS).min(MLA_PAGE_ROWS);
                 if rows > 0 { buffers.extend(self.page_buffers(rank, page, rows)?); }
@@ -234,6 +248,12 @@ impl<'a> KimiPrefix<'a> {
         }).collect()
     }
 
+    fn live_buffers(&self, rank: usize, slot: usize) -> Result<Vec<CuteafdDeviceBuffer>> {
+        let mut buffers = self.state_buffers(rank, slot)?;
+        if let Some(open) = &self.0.mla[rank].open { buffers.push(open.slot(slot)?); }
+        Ok(buffers)
+    }
+
     fn state_buffers(&self, rank: usize, slot: usize) -> Result<Vec<CuteafdDeviceBuffer>> {
         self.0.cfg.attention.iter().enumerate().filter(|(_, kind)| **kind == KimiAttention::Kda)
             .map(|(layer, _)| self.0.kda[rank].slot(layer, slot)).collect::<Result<Vec<_>>>()
@@ -258,7 +278,7 @@ impl<'a> KimiPrefix<'a> {
         Ok(segments)
     }
 
-    fn move_mark(&self, mark: MarkSlot, slot: usize, capture: bool) -> Result<()> {
+    fn move_mark(&self, mark: MarkSlot, slot: usize, len: usize, capture: bool) -> Result<()> {
         let plans = (0..self.0.kda.len()).map(|rank| Ok((self.state_buffers(rank, slot)?, self.mark_buffers(rank, mark)?)))
             .collect::<Result<Vec<_>>>()?;
         let copies: Vec<_> = plans.into_iter().enumerate().flat_map(|(rank, (state, marks))| state.into_iter()
@@ -266,6 +286,15 @@ impl<'a> KimiPrefix<'a> {
             .collect();
         // SAFETY: both exact views are retained by this prefix owner through drain.
         unsafe { self.0.copies.copy_d2d(&copies)?; }
+        for (rank, bank) in self.0.mla.iter().enumerate() {
+            if let Some(open) = &bank.open {
+                let live = super::bms::rank_mark_live_len(len, rank, bank.parity());
+                // SAFETY: the bank retains both views through drain. PrefixCopies
+                // fences every lane before and after each rank's staging copy.
+                unsafe { crate::shared::bms_kernels::copy_open_page(&self.0.copies, bank.stream.device.library,
+                    rank, open.layout.mark_segment(), open.slot(slot)?, open.mark(mark.0 as usize)?, live, capture)?; }
+            }
+        }
         if let Some(draft) = &self.0.draft { draft.move_mark(mark.0 as usize, slot, capture)?; }
         Ok(())
     }
@@ -390,7 +419,7 @@ impl PrefixFamily<SnapshotMeta> for KimiPrefix<'_> {
         self.validate(placement, 0)?;
         // The scheduler recycles slots only after releasing/draining their pages.
         for rank in 0..self.0.kda.len() {
-            let regions = self.state_buffers(rank, placement.slot)?;
+            let regions = self.live_buffers(rank, placement.slot)?;
             let library = self.0.kda[rank].stream.device.library;
             self.0.copies.ordered(rank, |stream| {
                 for region in regions {
@@ -420,7 +449,7 @@ impl PrefixFamily<SnapshotMeta> for KimiPrefix<'_> {
             && self.commit_point(placement) == len) {
             return Err("Kimi prefix capture requires exact committed frontier".into());
         }
-        Ok(self.move_mark(mark, placement.slot, true)?)
+        Ok(self.move_mark(mark, placement.slot, len, true)?)
     }
     fn restore(&self, mark: Option<MarkSlot>, placement: &mut Placement, len: usize) -> Result<(), BoxError> {
         self.validate(placement, len)?;
@@ -429,7 +458,7 @@ impl PrefixFamily<SnapshotMeta> for KimiPrefix<'_> {
             .is_some_and(|frontier| frontier.units == placement.units && frontier.len == 0)) {
             return Err("Kimi prefix restore requires a fresh bound placement".into());
         }
-        self.move_mark(mark, placement.slot, false)?;
+        self.move_mark(mark, placement.slot, len, false)?;
         self.0.live.borrow_mut()[placement.slot] = Some(Frontier { units: placement.units.clone(), len });
         placement.len = len;
         placement.state_len = len;
@@ -458,7 +487,14 @@ impl PrefixFamily<SnapshotMeta> for KimiPrefix<'_> {
         (0..self.0.kda.len()).flat_map(|rank| self.page_buffers(rank, page, MLA_PAGE_ROWS).unwrap_or_default()).map(range).collect()
     }
     fn mark_segments(&self, mark: MarkSlot) -> Vec<DeviceRange> {
-        (0..self.0.kda.len()).flat_map(|rank| self.mark_buffers(rank, mark).unwrap_or_default())
+        if mark.0 as usize >= self.slots() { return Vec::new(); }
+        (0..self.0.kda.len()).flat_map(|rank| {
+            let mut buffers = self.mark_buffers(rank, mark).expect("validated Kimi KDA mark");
+            if let Some(open) = &self.0.mla[rank].open {
+                buffers.push(open.mark(mark.0 as usize).expect("validated Kimi open-page mark"));
+            }
+            buffers
+        })
             .chain(self.0.draft.iter().flat_map(|draft| draft.mark_segments(mark.0 as usize).unwrap_or_default()))
             .map(range).collect()
     }
@@ -918,7 +954,9 @@ mod tests {
         for (attention, cache_format) in [AttentionPlacement::Layers, AttentionPlacement::Heads,
             AttentionPlacement::Context].into_iter()
             .flat_map(|attention| [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8]
-                .map(|format| (attention, format))) {
+                .map(|format| (attention, format)))
+            .chain([cuteafd_core::MlaKvLayout::I4m, cuteafd_core::MlaKvLayout::I4mRopeI8]
+                .map(|format| (AttentionPlacement::Context, format))) {
             let fixture = if indexer { Fixture::build_for_tests()? } else { Fixture::build()? };
             let library = fixture.load()?;
             fixture.immediate_copies(&library)?;
@@ -928,7 +966,7 @@ mod tests {
             cfg.dense.truncate(3);
             let mut inputs = super::super::admission::tests::inputs(&cfg);
             inputs.attention = Some(AttentionPlacement::Heads);
-            inputs.cache_format = cache_format;
+            if !cache_format.is_bms() { inputs.cache_format = cache_format; }
             let mut placement = super::super::admission::admit(inputs)?.placement;
             placement.pool_tokens = 256;
             placement.attention_placement = attention;
@@ -950,7 +988,11 @@ mod tests {
                 let device = Device { library: &library, id: rank as i32 };
                 let readers = (0..2).map(|_| Stream::new(device).map(Rc::new)).collect::<Result<Vec<_>>>()?;
                 let kda = super::super::state::KdaLayout::new(&cfg, 2, 1, 2)?.allocate(device, readers.clone())?;
-                let mla = super::super::mla::CacheLayout::new(&cfg, &placement, rank, cache_format)?.allocate(device, readers)?;
+                let layout = super::super::mla::CacheLayout::new(&cfg, &placement, rank, cache_format)?;
+                let mla = if let Some(plan) = layout.bms_owners(2, 1, 64, 4096, 2)? {
+                    assert!(layout.allocate(device, readers.clone()).is_err());
+                    layout.allocate_planned(device, readers, Some(&plan))?
+                } else { layout.allocate(device, readers)? };
                 Ok((Rc::new(kda), Rc::new(mla)))
             };
             let (k0, m0) = bank(0)?;
@@ -973,6 +1015,62 @@ mod tests {
             };
             let boxed = |error: BoxError| anyhow::anyhow!("Kimi prefix fixture: {error}");
             let mut original = Placement { media_spans: Vec::new(), units: vec![0, 1], slot: 0, len: 0, state_len: 0 };
+            if cache_format.is_bms() {
+                assert_eq!(family.layout().open_page, cuteafd_core::prefix::OpenPageRows::CarriedByMark);
+                assert_eq!(family.mark_segments(MarkSlot(0)).iter().map(|s| s.bytes).sum::<usize>(), family.layout().mark_bytes);
+                let registered = family.snapshot_owners();
+                for len in [13, 77, 128] {
+                    family.bind(&mut original).map_err(boxed)?;
+                    let mut restored = Placement { slot: 1, units: vec![2, 3], ..original.clone() };
+                    family.bind(&mut restored).map_err(boxed)?;
+                    let mut expected = Vec::new();
+                    for (rank, bank) in family.0.mla.iter().enumerate() {
+                        let open = bank.open.as_ref().unwrap();
+                        assert_eq!(registered.iter().filter(|owner| Rc::ptr_eq(owner, open.marks.as_ref().unwrap())).count(), 1);
+                        assert!(read(open.slot(0)?)?.iter().all(|&byte| byte == 0));
+                        let mut bytes = fill(open.slot(0)?, rank + 3)?;
+                        fill(open.slot(1)?, 222)?;
+                        let rows = if rank == len / 64 % 2 { len % 64 } else { 0 };
+                        for layer in bytes.chunks_exact_mut(65536) { layer[rows * 1024..].fill(0); }
+                        expected.push(bytes);
+                    }
+                    family.commit(&mut original, 0, len)?;
+                    family.capture(MarkSlot(0), &original, len).map_err(boxed)?;
+                    family.restore(Some(MarkSlot(0)), &mut restored, len).map_err(boxed)?;
+                    family.drain().map_err(boxed)?;
+                    for (rank, bank) in family.0.mla.iter().enumerate() {
+                        let open = bank.open.as_ref().unwrap();
+                        assert_eq!(read(open.mark(0)?)?, expected[rank]);
+                        assert_eq!(read(open.slot(1)?)?, expected[rank]);
+                    }
+                    family.discard(&mut restored).map_err(boxed)?;
+                    family.discard(&mut original).map_err(boxed)?;
+                }
+                for (rank, bank) in family.0.mla.iter().enumerate() {
+                    let from = rank as u32;
+                    let to = from + 2;
+                    for src in family.page_buffers(rank, from, 64)? { fill(src, 11)?; }
+                    for dst in family.page_buffers(rank, to, 64)? { fill(dst, 199)?; }
+                    family.copy_rows(TailCopy { from, to, rows: 13, owner: Some(rank as u8) }).map_err(boxed)?;
+                    family.drain().map_err(boxed)?;
+                    for layer in [1, 2] {
+                        let src = read(bank.page(layer, rank, 64)?)?;
+                        let dst = read(bank.page(layer, rank + 2, 64)?)?;
+                        let stride = cache_format.record_bytes();
+                        assert_eq!(src[..13 * stride], dst[..13 * stride]);
+                        assert_ne!(src[13 * stride], dst[13 * stride]);
+                        assert_eq!(src[64 * stride..], dst[64 * stride..]);
+                        if indexer {
+                            let parts = bank.page_segments(layer, rank + 2, 13)?;
+                            assert_eq!((parts[2].bytes, parts[3].bytes), (13 * 128, 13 * 4));
+                            for (src, dst) in bank.page_segments(layer, rank, 13)?.into_iter().zip(parts) {
+                                assert_eq!(read(src)?, read(dst)?);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             family.bind(&mut original).map_err(boxed)?;
             family.check_append(&original, 65)?;
             assert!(family.check_append(&original, 0).is_err());

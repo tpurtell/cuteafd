@@ -306,20 +306,33 @@ impl CacheLayout {
         // A partial-page BMS COW requires header initialization and separate
         // BF16 staging in the positional mark; neither is a row-only copy.
         ensure!(!self.format.is_bms() || rows == MLA_PAGE_ROWS,
-            "Kimi BMS partial-page copy requires open-page staging rollout");
+            "Kimi BMS partial-page copy requires separate record and header segments");
         let bytes = if rows == MLA_PAGE_ROWS { stride } else { rows * self.format.record_bytes() };
         Ok((local_page * stride, bytes))
     }
 
     pub(super) fn allocate<'a>(&self, device: Device<'a>, readers: Vec<Rc<Stream<'a>>>) -> Result<CacheBank<'a>> {
         ensure!(!self.format.is_bms(), "Kimi BMS cache allocation requires writer, sealer and staging rollout");
+        self.allocate_planned(device, readers, None)
+    }
+
+    pub(super) fn allocate_planned<'a>(&self, device: Device<'a>, readers: Vec<Rc<Stream<'a>>>,
+        plan: Option<&cuteafd_loader_kimi_k3::families::kimi_k3::bms::KimiBmsOwners>) -> Result<CacheBank<'a>> {
+        let count = self.layers.iter().flatten().count();
+        ensure!(plan.is_some() == (self.format.is_bms() && count > 0), "Kimi MLA staging plan presence differs");
+        if let Some(plan) = plan {
+            ensure!(plan.rank == self.rank && plan.layout == self.format && plan.staging.layers == count
+                && plan.staging.channels == cuteafd_core::KV_BMS_MLA_CHANNELS && plan.staging.slots > 0
+                && plan.layers.iter().copied().eq(self.layers.iter().enumerate()
+                    .filter_map(|(layer, owner)| owner.is_some().then_some(layer))),
+                "Kimi MLA staging plan differs from resident cache");
+        }
         ensure!(!readers.is_empty() && readers.len() <= 2 && readers.iter().all(|stream|
             stream.device.id == device.id && std::ptr::eq(stream.device.library, device.library)),
             "Kimi MLA cache readers differ from admitted device/lanes");
         ensure!(readers.iter().enumerate().all(|(i, stream)| readers[..i].iter()
             .all(|previous| !Rc::ptr_eq(previous, stream))), "Kimi MLA lanes share a stream owner");
         let stream = Stream::new(device)?;
-        let count = self.layers.iter().flatten().count();
         let allocate = |stride, name| -> Result<_> {
             let bytes = count * stride; // bounded by the checked total in for_ranks
             if bytes == 0 { return Ok(None); }
@@ -344,7 +357,36 @@ impl CacheLayout {
             next += 1;
             Ok(Some(layer))
         }).collect::<Result<Vec<_>>>()?;
-        Ok(CacheBank { stream, readers, layers, owners: [records, indices], layout: self.clone() })
+        let open = plan.map(|plan| -> Result<_> {
+            let slots = Allocation::bms(device, crate::shared::memory::BmsOwner::OpenPages,
+                usize::try_from(plan.staging.bytes()?)?, Tag::kv("kimi/kv-bms-open-pages"))?;
+            let bytes = usize::try_from(plan.mark_bytes()?)?;
+            let marks = (bytes > 0).then(|| Allocation::new(device, bytes, Tag::prefix("kimi/open-page-marks")))
+                .transpose()?.map(Rc::new);
+            Ok(OpenPages { slots, marks, layout: plan.staging, count: plan.marks })
+        }).transpose()?;
+        Ok(CacheBank { stream, readers, layers, open, owners: [records, indices], layout: self.clone() })
+    }
+}
+
+pub(super) struct OpenPages<'a> {
+    slots: Allocation<'a>,
+    pub(super) marks: Option<Rc<Allocation<'a>>>,
+    pub(super) layout: cuteafd_core::BmsStaging,
+    pub(super) count: usize,
+}
+
+impl OpenPages<'_> {
+    pub(super) fn slot(&self, slot: usize) -> Result<CuteafdDeviceBuffer> {
+        let offset = self.layout.offset(slot, 0).context("Kimi open-page slot outside admission")?;
+        view(self.slots.buffer, offset, self.layout.slot_bytes()?)
+    }
+
+    pub(super) fn mark(&self, mark: usize) -> Result<CuteafdDeviceBuffer> {
+        ensure!(mark < self.count, "Kimi open-page mark outside admission");
+        let storage = self.marks.as_ref().context("Kimi open-page marks disabled")?;
+        let stride = self.layout.slot_bytes()?;
+        view(storage.buffer, mark * stride, stride)
     }
 }
 
@@ -357,6 +399,7 @@ struct CacheLayer {
 /// all compute readers and the cache-copy stream drain before bank destruction.
 pub struct CacheBank<'a> {
     pub stream: Stream<'a>,
+    pub(super) open: Option<OpenPages<'a>>,
     readers: Vec<Rc<Stream<'a>>>,
     layers: Vec<Option<CacheLayer>>,
     owners: [Option<Rc<Allocation<'a>>>; 2],
@@ -397,7 +440,17 @@ impl<'a> CacheBank<'a> {
     pub fn page_segments(&self, layer: usize, page: usize, rows: usize) -> Result<Vec<CuteafdDeviceBuffer>> {
         ensure!(page < self.layout.pages && (1..=MLA_PAGE_ROWS).contains(&rows), "Kimi index prefix page/rows outside admission");
         let mut segments = Vec::new();
-        if self.owns_page(page as u32) { segments.push(self.page(layer, page, rows)?); }
+        if self.owns_page(page as u32) {
+            if let Some(layout) = self.format().bms_page(64, MLA_PAGE_ROWS).filter(|_| rows < MLA_PAGE_ROWS) {
+                // The four mean headers follow all 64 records, even on a partial COW.
+                let full = self.page(layer, page, MLA_PAGE_ROWS)?;
+                let header = layout.header_offset(0);
+                segments.push(view(full, 0, rows * layout.record)?);
+                segments.push(view(full, header, full.bytes - header)?);
+            } else {
+                segments.push(self.page(layer, page, rows)?);
+            }
+        }
         if self.layout.index_layer_bytes != 0 && self.owns_page(page as u32) {
             let cache = self.index(layer)?;
             let local_page = if self.layout.parity { page >> 1 } else { page };

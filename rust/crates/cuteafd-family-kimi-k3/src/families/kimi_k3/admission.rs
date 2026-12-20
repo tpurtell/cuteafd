@@ -921,10 +921,11 @@ impl<'a> Admission<'a> {
 
 /// The serving family layout of the shared host geometry (`KimiPrefix::layout`): parity-owned
 /// units under Context attention.
-fn host_prefix_layout(host: cuteafd_core::prefix::HostCacheGeometry, context: bool)
+fn host_prefix_layout(host: cuteafd_core::prefix::HostCacheGeometry, context: bool,
+    open_page: cuteafd_core::prefix::OpenPageRows)
     -> Result<cuteafd_engine::prefix::FamilyLayout> {
     ensure!(host.unit_rows == MLA_PAGE_ROWS as u64, "Kimi host prefix unit rows");
-    Ok(cuteafd_engine::prefix::FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: MLA_PAGE_ROWS, pages: 0,
+    Ok(cuteafd_engine::prefix::FamilyLayout { open_page, page_rows: MLA_PAGE_ROWS, pages: 0,
         page_bytes: usize::try_from(host.page_bytes)?, mark_bytes: usize::try_from(host.mark_bytes)?,
         draft_bytes: 0, rule: super::mla::PREFIX_REUSE, mark_store: cuteafd_engine::prefix::MarkStore::Arena,
         page_owners: if context { cuteafd_engine::prefix::PageOwners::Parity } else { Default::default() },
@@ -1127,7 +1128,8 @@ pub fn admit<'a, const RANKS: usize>(mut inputs: Inputs<'_, RANKS>) -> Result<Ad
     let (host_total, host_available) = cuteafd_loader_io::formats::mapped_preload::host_memory()?;
     let host = host_geometry(cfg, &modes, RANKS, cache_format, placement_mode == AttentionPlacement::Context, draft.as_ref())?;
     let host_prefix = prefix_args.map(|args| args.resolve_host_config(host_prefix_layout(host,
-        placement_mode == AttentionPlacement::Context)?, usize::try_from(request.pool.compiled_context())?, graph_slots))
+        placement_mode == AttentionPlacement::Context, cuteafd_core::prefix::OpenPageRows::of(cache_format.is_bms(), legacy_marks > 0))?,
+        usize::try_from(request.pool.compiled_context())?, graph_slots))
         .transpose()?.flatten();
     recipe.owners.push(kimi::host_prefix_owner(host_prefix.as_ref().map_or(0, |config| config.bytes), maximum_pages));
     let rows = lane_layouts[0][0].rows();
@@ -1499,7 +1501,7 @@ pub(super) mod tests {
             assert!(KvFormats::new(format, DraftKv::Absent).is_err(), "public BMS must remain refused");
             let geometry = cache_geometry_for_ranks(&cfg, &[layers, layers], format, true)?;
             let host = host_geometry(&cfg, &modes, 2, format, true, None)?;
-            let mut layout = host_prefix_layout(host, true)?;
+            let mut layout = host_prefix_layout(host, true, cuteafd_core::prefix::OpenPageRows::of(format.is_bms(), true))?;
             layout.pages = (layout_placement.pool_tokens / 64) as usize;
             let page = format.bms_page(64, 64).context("BMS page")?;
             assert_eq!((page.record, page.header, page.stride()), (record, 272, stride));
@@ -1536,7 +1538,7 @@ pub(super) mod tests {
                 for id in [rank, rank + 2, layout.pages - 2 + rank] {
                     assert_eq!(bank.page_range(first_mla, id, 64)?, (id / 2 * stride, stride));
                     assert!(bank.page_range(first_mla, id ^ 1, 64).is_err());
-                    assert!(bank.page_range(first_mla, id, 63).is_err(), "partial BMS COW remains unwired");
+                    assert!(bank.page_range(first_mla, id, 63).is_err(), "partial BMS COW requires separate records and headers");
                 }
                 for len in [1, 63, 64, 65, 128, 129, 4096] {
                     // Re-check the authentic sealed token prefix used for this
@@ -2202,7 +2204,7 @@ pub(super) mod tests {
         assert!(drafted.draft_page_bytes > 0, "the fixture keeps a full-context layer");
         assert_eq!(drafted.mark_bytes, marks + draft.window_mark_bytes()? as u64);
         for context in [false, true] {
-            let layout = super::host_prefix_layout(drafted, context)?;
+            let layout = super::host_prefix_layout(drafted, context, cuteafd_core::prefix::OpenPageRows::NoBmsPages)?;
             assert_eq!(layout.host_geometry(), drafted, "serving and offline admission share every class");
             assert_eq!(layout.draft_page_bytes, mla.paged_cache().page_bytes());
         }
