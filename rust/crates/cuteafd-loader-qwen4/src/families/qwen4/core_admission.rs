@@ -162,13 +162,14 @@ impl CoreRankLayout {
         let mut out = Vec::new();
         for (phase, (stages, projection)) in ["decode", "prefill"].into_iter()
             .zip(self.stages.iter().zip(&self.projections)) {
-            if let Some(chain) = projection.chain() {
+            if let Some(owner) = projection.mul1() {
+                for (name, bytes) in owner.slot(projection.chain())?.owners {
+                    out.push((format!("{phase}.{name}"), bytes as u64));
+                }
+            } else if let Some(chain) = projection.chain() {
                 for (owner, bytes) in chain.storage()?.owners {
                     out.push((format!("{phase}.projection.{}", owner.replace(' ', "-")), bytes as u64));
                 }
-            }
-            if let Some(owner) = projection.mul1() {
-                for (owner, bytes) in owner.bytes()? { out.push((format!("{phase}.{owner}"), bytes as u64)); }
             }
             for (&stage, &bytes) in &stages.extents {
                 out.push((format!("{phase}.stage.{stage}"), bytes as u64));
@@ -670,9 +671,11 @@ mod tests {
             assert!(!after.programs.iter().any(|name| name.contains("_a8_")), "A16 binds no INT8 program");
             let bytes = |charges: &CoreCharges| charges.ranks[0].requests().map(|requests| requests.iter()
                 .filter(|(name, _)| name.starts_with("prefill.") && !name.starts_with("prefill.stage")).map(|(_, bytes)| *bytes).sum::<u64>());
-            // The owner comes on top of the chain.
+            // One aligned slot serves both paths. Only counters are independent.
             let (chain_bytes, route_bytes) = (bytes(&before)?, bytes(&after)?);
-            assert!(route_bytes > chain_bytes, "{prefill_rows} rows: route {route_bytes} B, chain {chain_bytes} B");
+            let separate = owner.bytes()?.iter().map(|(_, b)| *b as u64).sum::<u64>();
+            assert_eq!(route_bytes, owner.slot(rest.as_ref())?.owners.iter().map(|(_, b)| *b as u64).sum::<u64>());
+            assert!(route_bytes < chain_bytes + separate, "{prefill_rows} rows: route {route_bytes} B, chain {chain_bytes} B");
             assert!(after.ranks[0].requests()?.iter().any(|(name, _)| name == "prefill.mul1-prefill.counters"));
             // INT8 on the dense core only, as the cards report it; exact keeps the 16-bit route.
             let a8 = charge(&routed, "core:int8,rtx:exact".parse().map_err(anyhow::Error::msg)?, prefill_rows)?;

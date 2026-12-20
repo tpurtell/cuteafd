@@ -8,6 +8,8 @@
 //! card, the same GEMM over weights unpacked per band. The output transform runs inside the GEMM, so nothing beside the
 //! caller's output and the owner's scratch holds a row. What has to survive a launch lies outside the scratch: the
 //! split-K counters ([`counter_bytes`]), zeroed once and zero again after every launch list.
+use super::trellis_core::ProjectionScratchLayout;
+use crate::serving_capacity::PackedWeightRegions;
 use anyhow::{ensure, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -229,7 +231,12 @@ pub const RESULT: &str = "mul1-prefill.result";
 /// An owner's device allocations by receipt name: its 64 KiB-aligned scratch, its zeroed counters and, with a
 /// [`Output::RawF32`] matrix, the result rows.
 pub fn owner_bytes(matrices: &[Dense], capacity: usize, sms: usize, precision: Precision) -> Result<Vec<(&'static str, usize)>> {
-    let mut owners = vec![(SCRATCH, cuteafd_core::aligned_device::aligned_64k_raw_bytes(scratch_bytes(matrices, capacity, sms, precision)?)?),
+    let scratch = scratch_bytes(matrices, capacity, sms, precision)?;
+    allocations(matrices, capacity, sms, scratch)
+}
+
+fn allocations(matrices: &[Dense], capacity: usize, sms: usize, scratch: usize) -> Result<Vec<(&'static str, usize)>> {
+    let mut owners = vec![(SCRATCH, cuteafd_core::aligned_device::aligned_64k_raw_bytes(scratch)?),
         (COUNTERS, counter_bytes(sms))];
     let result = result_bytes(matrices, capacity)?;
     if result > 0 { owners.push((RESULT, result)); }
@@ -261,12 +268,44 @@ impl OwnerLayout {
     }
     /// The owner's allocations by receipt name, in physical bytes ([`owner_bytes`]).
     pub fn bytes(&self) -> Result<Vec<(&'static str, usize)>> { owner_bytes(&self.matrices, self.capacity, self.sms, self.precision) }
+    /// A16 alternates between the exact chain and the route on one stream. Both families
+    /// forget the previous rotation at a route boundary. The chain pointer table alone
+    /// persists across routes, so place it after *both* transient extents.
+    pub fn slot(&self, chain: Option<&ProjectionScratchLayout>) -> Result<SlotStorage> {
+        let route = scratch_bytes(&self.matrices, self.capacity, self.sms, self.precision)?;
+        let packed = chain.map(|chain| -> Result<_> {
+            ensure!(self.precision == Precision::A16 && chain.rows == self.capacity,
+                "MUL1 prefill chain precision or row capacity mismatch");
+            let (_, ordered) = chain.rotated_first_owners()?;
+            ensure!(ordered.first().is_some_and(|p| p.0 == "rotated")
+                && ordered.last() == Some(&("table", 8)), "expected standalone MUL1 chain pointer table");
+            let mut packed = chain.packed_rotated_first()?;
+            let table = packed.regions.last_mut().context("missing chain pointer table")?;
+            let offset = table.start.max(route).checked_next_multiple_of(ALIGN).context("MUL1 table alignment")?;
+            packed.bytes = offset.checked_add(table.len()).context("MUL1 table extent")?;
+            *table = offset..packed.bytes;
+            Ok(packed)
+        }).transpose()?;
+        let bytes = packed.as_ref().map_or(route, |p| p.bytes);
+        let owners = allocations(&self.matrices, self.capacity, self.sms, bytes)?;
+        Ok(SlotStorage { route, bytes, packed, owners })
+    }
+
     /// The programs the owner binds.
     pub fn programs(&self) -> BTreeSet<String> { programs(&self.matrices, self.capacity, self.sms, self.precision) }
     /// Whether the owner runs `matrix` in a prefill unit of `rows` rows ([`Dense::routes`]); the exact chain otherwise.
     pub fn runs(&self, matrix: Dense, rows: usize) -> bool {
         self.matrices.binary_search(&matrix).is_ok() && matrix.routes(self.precision, rows)
     }
+}
+
+/// One physical scratch backing (logical length `bytes`), its bounded route
+/// prefix and optional chain regions. Counters and raw TP results stay separate.
+pub struct SlotStorage {
+    pub route: usize,
+    pub bytes: usize,
+    pub packed: Option<PackedWeightRegions>,
+    pub owners: Vec<(&'static str, usize)>,
 }
 
 /// The V4.1-ABI core programs a dense trellis package states (`families.dense_trellis_k6.v41_programs`).

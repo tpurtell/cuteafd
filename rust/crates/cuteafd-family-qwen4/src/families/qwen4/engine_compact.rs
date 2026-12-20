@@ -90,7 +90,7 @@ struct Slot<'a> {
 
 impl<'a> Slot<'a> {
     fn projection(&self) -> Result<&ProjectionScratch<'a>> {
-        self.projection.as_ref().context("this compact slot runs the MUL1 prefill programs, not the exact chain")
+        self.projection.as_ref().or_else(|| self.mul1.as_ref()?.chain()).context("this compact slot runs the MUL1 prefill programs, not the exact chain")
     }
     fn stage(&self, name: &str) -> Result<*mut c_void> {
         Ok(self.stages.get(name).with_context(|| format!("compact stage plane {name} not admitted"))?.buffer.ptr)
@@ -304,8 +304,6 @@ impl<'a> Qwen4Engine<'a> {
             let routes = |&(k, n, _, bits, _): &Key| owner.is_some_and(|owner|
                 Dense::new(k, n, bits, 1, Output::Bf16).is_ok_and(|matrix| matrix.routes(owner.precision, rows)));
             let chain = owner.is_none_or(|owner| owner.precision == Precision::A16);
-            let mul1 = owner.map(|owner| self.compact_mul1(rank, device, programs, rows,
-                projections.keys().filter(|key| routes(key)), owner)).transpose()?;
             let mut actual: Option<ProjectionScratchLayout> = None;
             for (&(k, n, book, bits, _), projection) in projections.iter().filter(|_| chain) {
                 let program = &projection.program;
@@ -316,9 +314,11 @@ impl<'a> Qwen4Engine<'a> {
                 };
                 match &mut actual { Some(actual) => actual.merge(&next)?, None => actual = Some(next) }
             }
-            ensure!(actual.is_some() || mul1.is_some(), "Qwen4 MoE compact rank without projections");
+            ensure!(actual.is_some() || owner.is_some(), "Qwen4 MoE compact rank without projections");
             ensure!(admitted.projections[index].chain() == actual.as_ref(),
                 "Qwen4 MoE rank {rank} loaded/admitted compact projection scratch differs");
+            let mul1 = owner.map(|owner| self.compact_mul1(rank, device, programs, rows,
+                projections.keys().filter(|key| routes(key)), owner, actual.as_ref())).transpose()?;
             self.compact_slot_alloc(rank, device, admitted, index, rows, actual, mul1)
         };
         // Compared as stored, never assumed: packages with input scales keep one input step per matrix.
@@ -379,7 +379,7 @@ impl<'a> Qwen4Engine<'a> {
     /// A prefill slot's shared MUL1 prefill owner: the one its routed matrices, this GPU's SM count and the admitted
     /// activations make must be the admitted one, byte for byte; then its scratch and counters.
     fn compact_mul1<'k>(&self, rank: usize, device: Device<'a>, programs: &'a Programs<'a>, rows: usize,
-        keys: impl Iterator<Item = &'k Key>, owner: &OwnerLayout) -> Result<Mul1Prefill<'a>> {
+        keys: impl Iterator<Item = &'k Key>, owner: &OwnerLayout, chain: Option<&ProjectionScratchLayout>) -> Result<Mul1Prefill<'a>> {
         let matrices = keys.map(|&(k, n, book, bits, rotation)| {
             ensure!(book == Exl3Codebook::Mul1.native_name(bits) && rotation == 128,
                 "Qwen4 MoE rank {rank}: a {book} K{k} N{n} projection in a MUL1 prefill slot");
@@ -387,7 +387,7 @@ impl<'a> Qwen4Engine<'a> {
         }).collect::<Result<Vec<_>>>()?;
         let actual = OwnerLayout::new(matrices, rows, device.run(|| device.library.sm_count())?, owner.precision)?;
         ensure!(actual == *owner, "Qwen4 MoE rank {rank} loaded/admitted MUL1 prefill owner differs: {actual:?} vs {owner:?}");
-        let scratch = Mul1PrefillScratch::allocate(device, &actual, Tag::workspace("qwen4moe/compact-mul1-prefill"))?;
+        let scratch = Mul1PrefillScratch::allocate(device, &actual, chain, Tag::workspace("qwen4moe/compact-mul1-prefill"))?;
         Mul1Prefill::new(programs, scratch)
     }
 
@@ -406,7 +406,7 @@ impl<'a> Qwen4Engine<'a> {
     fn compact_slot_alloc(&self, rank: usize, device: Device<'a>,
         admitted: &cuteafd_loader_qwen4::families::qwen4::core_admission::CoreRankLayout, index: usize, rows: usize,
         projection: Option<ProjectionScratchLayout>, mul1: Option<Mul1Prefill<'a>>) -> Result<Slot<'a>> {
-        let projection = projection.map(|projection| {
+        let projection = projection.filter(|_| mul1.is_none()).map(|projection| {
             let fp8 = projection.extents.contains_key("fp8");
             let projection = ProjectionLayout { rows: projection.rows, extents: projection.extents };
             let tag = Tag::workspace("qwen4moe/compact-projection");

@@ -58,7 +58,10 @@ fn on_mul1(owner: Option<&OwnerLayout>, matrix: Option<Dense>, rows: usize) -> b
 /// A slot's projection scratch: the exact chain's, and for a prefill slot on the shared MUL1 programs their owner.
 struct Scratch<'a> { projection: Option<ProjectionScratch<'a>>, mul1: Option<Mul1Prefill<'a>>, rows: usize,
     stages: BTreeMap<&'static str, Allocation<'a>> }
-impl Scratch<'_> {
+impl<'a> Scratch<'a> {
+    fn chain(&self) -> Result<&ProjectionScratch<'a>> {
+        self.projection.as_ref().or_else(|| self.mul1.as_ref()?.chain()).context("Flash trellis scratch absent")
+    }
     fn stage(&self, name: &str) -> Result<Buffer> { Ok(self.stages.get(name).context("Flash K6 stage")?.buffer) }
 }
 pub(super) struct Rank<'a> {
@@ -109,16 +112,6 @@ impl<'a> Rank<'a> {
             // no matrix under INT8.
             let routed = |weights: &CoreWeights<'_>| owner.and_then(|owner| route_matrix(weights).filter(|m| m.routes(owner.precision, rows)));
             let chain = owner.is_none_or(|owner| owner.precision != Precision::A8);
-            let mul1 = owner.map(|owner| -> Result<Mul1Prefill<'a>> {
-                // The matrices, this GPU's SM count and the activations must make the admitted owner, byte for byte.
-                ensure!(layers.iter().flat_map(|l| l.core.values()).all(|weights| route_matrix(weights).is_some()),
-                    "Flash MUL1 prefill slot holds a matrix of another codebook");
-                let matrices = layers.iter().flat_map(|l| l.core.values()).filter_map(|weights| routed(weights)).collect::<Vec<Dense>>();
-                let actual = OwnerLayout::new(matrices, rows, device.run(|| engine.library.sm_count())?, owner.precision)?;
-                ensure!(actual == *owner, "Flash loaded/admitted MUL1 prefill owner differs: {actual:?} vs {owner:?}");
-                Mul1Prefill::new(engine.programs, Mul1PrefillScratch::allocate(device, &actual,
-                    Tag::workspace("glmf/mul1-prefill"))?)
-            }).transpose()?;
             let expected = if index == 0 { admission.decode.as_ref() } else { admission.prefill.as_ref() };
             let mut actual: Option<cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout> = None;
             for weights in layers.iter().flat_map(|l| l.core.values()).filter(|_| chain) {
@@ -136,7 +129,17 @@ impl<'a> Rank<'a> {
                 if let Some(actual) = &mut actual { actual.merge(&next)?; } else { actual = Some(next); }
             }
             ensure!(actual.as_ref() == expected, "Flash loaded/admitted projection scratch mismatch");
-            let projection = expected.map(|layout| ProjectionLayout { rows: layout.rows, extents: layout.extents.clone() }
+            let mul1 = owner.map(|owner| -> Result<Mul1Prefill<'a>> {
+                // The matrices, this GPU's SM count and the activations must make the admitted owner, byte for byte.
+                ensure!(layers.iter().flat_map(|l| l.core.values()).all(|weights| route_matrix(weights).is_some()),
+                    "Flash MUL1 prefill slot holds a matrix of another codebook");
+                let matrices = layers.iter().flat_map(|l| l.core.values()).filter_map(|weights| routed(weights)).collect::<Vec<Dense>>();
+                let actual = OwnerLayout::new(matrices, rows, device.run(|| engine.library.sm_count())?, owner.precision)?;
+                ensure!(actual == *owner, "Flash loaded/admitted MUL1 prefill owner differs: {actual:?} vs {owner:?}");
+                Mul1Prefill::new(engine.programs, Mul1PrefillScratch::allocate(device, &actual, expected,
+                    Tag::workspace("glmf/mul1-prefill"))?)
+            }).transpose()?;
+            let projection = expected.filter(|_| mul1.is_none()).map(|layout| ProjectionLayout { rows: layout.rows, extents: layout.extents.clone() }
                 .allocate(device, crate::shared::memory::Tag::workspace("glmf/native-projection"))).transpose()?;
             let whole = engine.weights.layers.iter().chain(engine.peer.iter().flat_map(|p| p.layers.iter()))
                 .any(|l| l.attention == GlmNextAttention::Mla && !l.attention_share.split());
@@ -576,19 +579,19 @@ impl<'a> GlmfEngine<'a> {
                 let bytes = retained_bytes(rows, self.cfg.hidden)?;
                 ensure!(bytes <= slot.retained[plane].buffer.bytes, "Flash K6 retained rows exceed slot");
                 if let Some(header) = step_header {
-                    let result = projection.core_live(rows, input, weights, slot.scratch.projection.as_ref().context("Flash trellis scratch absent")?, Some(header), self.stream_of(rank))?;
+                    let result = projection.core_live(rows, input, weights, slot.scratch.chain()?, Some(header), self.stream_of(rank))?;
                     // SAFETY: result and retained slot are checked disjoint rank-local buffers; header is live on this stream.
                     unsafe { self.core_rank(rank)?.narrow.launch_live(result.ptr, slot.retained[plane].buffer.ptr,
                         rows, self.cfg.hidden, header.live_rows_ptr(), self.stream_of(rank)) }
                 } else {
-                    let scratch = slot.scratch.projection.as_ref().context("Flash trellis scratch absent")?;
+                    let scratch = slot.scratch.chain()?;
                     let result = if a8 { projection.core_a8(rows, input, weights, scratch, self.stream_of(rank))? }
                         else { projection.core(rows, input, weights, scratch, self.stream_of(rank))? };
                     retain_partial(&self.core_rank(rank)?.narrow, result, slot.retained[plane].buffer,
                         rows * self.cfg.hidden, self.stream_of(rank))
                 }
             } else {
-                let scratch = slot.scratch.projection.as_ref().context("Flash trellis scratch absent")?;
+                let scratch = slot.scratch.chain()?;
                 ensure!(!a8 || !matches!(step, InputStep::RotateAndMix(_)), "{name}: INT8 prefill stores no input mix");
                 let reuse = matches!(step, InputStep::Reuse);
                 let dispatch = if is_decode(cap) { DispatchStep::Decode } else { DispatchStep::Prefill };

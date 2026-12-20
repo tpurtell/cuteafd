@@ -5,7 +5,9 @@
 //! 64 KiB-aligned scratch, sized by the plan's rule for its row capacity, and one zeroed counter buffer the GEMMs leave
 //! zero. Nothing of a launch outlives it but the caller's output, so a route launch leaves no rotated rows behind for the
 //! next matrix to reuse.
-use super::CoreWeights;
+use super::{CoreWeights, ProjectionLayout, ProjectionScratch};
+use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
+use std::rc::Rc;
 use crate::shared::memory::{device::{Allocation, Device}, receipts::Inventory, Tag};
 use crate::shared::prefix;
 use anyhow::{ensure, Context, Result};
@@ -55,7 +57,9 @@ pub fn matrix(weights: &CoreWeights<'_>, output: Output) -> Option<Dense> {
 /// The device memory one owner's matrices share: exactly the plan's [`OwnerLayout`].
 pub struct Mul1PrefillScratch<'a> {
     device: Device<'a>,
-    scratch: Allocation<'a>,
+    arena: Rc<Allocation<'a>>,
+    scratch: Buffer,
+    chain: Option<ProjectionScratch<'a>>,
     counters: Allocation<'a>,
     /// The F32 rows of the owner's [`Output::RawF32`] matrices.
     result: Option<Allocation<'a>>,
@@ -64,28 +68,43 @@ pub struct Mul1PrefillScratch<'a> {
 
 impl<'a> Mul1PrefillScratch<'a> {
     /// The admitted `layout` on `device`, whose SM count must be the one the plan sized it for.
-    pub fn allocate(device: Device<'a>, layout: &OwnerLayout, tag: Tag) -> Result<Self> {
+    pub fn allocate(device: Device<'a>, layout: &OwnerLayout, chain: Option<&ProjectionScratchLayout>, tag: Tag) -> Result<Self> {
         let sms = device.run(|| device.library.sm_count())?;
         ensure!(sms == layout.sms, "MUL1 prefill owner admitted for {} SMs on a GPU of {sms}", layout.sms);
-        let bytes = layout.bytes()?;
-        let size = |name| bytes.iter().find(|(owner, _)| *owner == name).map(|&(_, bytes)| bytes);
-        let scratch = Allocation::aligned_64k(device,
-            mul1_prefill::scratch_bytes(&layout.matrices, layout.capacity, sms, layout.precision)?, tag.clone())?;
-        ensure!(size(mul1_prefill::SCRATCH) == Some(cuteafd_core::aligned_device::aligned_64k_raw_bytes(scratch.buffer.bytes)?),
+        let slot = layout.slot(chain)?;
+        let size = |name| slot.owners.iter().find(|(owner, _)| *owner == name).map(|&(_, bytes)| bytes);
+        let arena = Rc::new(Allocation::aligned_64k(device, slot.bytes, tag.clone())?);
+        ensure!(size(mul1_prefill::SCRATCH) == Some(arena.raw_buffer().bytes),
             "MUL1 prefill scratch differs from its admission");
+        // Bound all route operands to the transient prefix. The chain table at
+        // the end is initialized once and must survive every routed launch.
+        let scratch = prefix::view(arena.buffer, 0, slot.route)?;
+        let chain = chain.map(|layout| -> Result<_> {
+            let (storage, owners) = layout.rotated_first_owners()?;
+            let ordered = owners.into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+            let projection = ProjectionLayout { rows: layout.rows, extents: layout.extents.clone() };
+            projection.bind_packed_regions(device, Allocation::view(&arena, 0, slot.bytes)?, &storage, &ordered,
+                slot.packed.context("missing MUL1 prefill chain layout")?, false)
+        }).transpose()?;
         let counters = Allocation::new(device, size(mul1_prefill::COUNTERS).context("MUL1 prefill counters")?, tag.clone())?;
         // The GEMMs find their split-K counters zero and leave them so.
         let zeros = vec![0u8; counters.buffer.bytes];
         device.run(|| device.library.copy_h2d(counters.buffer, &zeros))?;
         let result = size(mul1_prefill::RESULT).map(|bytes| Allocation::new(device, bytes, tag)).transpose()?;
-        Ok(Self { device, scratch, counters, result, layout: layout.clone() })
+        Ok(Self { device, arena, scratch, chain, counters, result, layout: layout.clone() })
     }
 
     pub fn layout(&self) -> &OwnerLayout { &self.layout }
 
     /// Receipts `{prefix_id}.mul1-prefill.{scratch,counters,result}`, the names the plan charges.
     pub fn inventory(&self, inventory: &mut Inventory<'_>, prefix_id: &str) -> Result<()> {
-        self.scratch.inventory(inventory, &format!("{prefix_id}.{}", mul1_prefill::SCRATCH))?;
+        let backing = format!("{prefix_id}.{}", mul1_prefill::SCRATCH);
+        self.arena.inventory(inventory, &backing)?;
+        if let Some(chain) = &self.chain {
+            for (name, &buffer) in &chain.buffers {
+                inventory.view(&format!("{backing}.chain.{name}"), buffer, &backing, self.arena.raw_buffer())?;
+            }
+        }
         self.counters.inventory(inventory, &format!("{prefix_id}.{}", mul1_prefill::COUNTERS))?;
         if let Some(result) = &self.result { result.inventory(inventory, &format!("{prefix_id}.{}", mul1_prefill::RESULT))?; }
         Ok(())
@@ -115,6 +134,9 @@ impl<'a> Mul1Prefill<'a> {
     }
 
     pub fn scratch(&self) -> &Mul1PrefillScratch<'a> { &self.scratch }
+    /// Shares the route arena. Callers must order the chain and route on the same
+    /// stream, invalidating any held rotation when a matrix uses the route.
+    pub fn chain(&self) -> Option<&ProjectionScratch<'a>> { self.scratch.chain.as_ref() }
     pub fn precision(&self) -> Precision { self.scratch.layout.precision }
     pub fn layout(&self) -> &OwnerLayout { &self.scratch.layout }
 
@@ -158,7 +180,7 @@ impl<'a> Mul1Prefill<'a> {
 
     unsafe fn run(&self, launches: &[Launch], input: Buffer, weights: &CoreWeights<'_>, output: Buffer,
         stream: *mut c_void) -> Result<()> {
-        let scratch = self.scratch.scratch.buffer;
+        let scratch = self.scratch.scratch;
         for launch in launches {
             let program = self.programs.get(&launch.program).with_context(|| format!("{} is not bound", launch.program))?;
             let pointers = program.spec().pointers.iter().map(|name| {
@@ -186,6 +208,36 @@ impl<'a> Mul1Prefill<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mul1_slot_reuses_chain_and_protects_rotated_pointer() -> Result<()> {
+        use cuteafd_loader_placement::placement::planner::{CoordinatorDevices, Lifetime};
+        use cuteafd_core::memory_layout::Category;
+        let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        let device = Device { library: &library, id: 0 };
+        let rows = 1536;
+        let matrix = Dense::new(256, 512, 6, 1, Output::Bf16)?;
+        let owner = OwnerLayout::new(vec![matrix], rows, library.sm_count()?, Precision::A16)?;
+        let layout = ProjectionScratchLayout::new(256, 512, rows)?;
+        let slot = owner.slot(Some(&layout))?;
+        let scratch = Mul1PrefillScratch::allocate(device, &owner, Some(&layout), Tag::workspace("test/mul1-prefill"))?;
+        let chain = scratch.chain.as_ref().unwrap();
+        assert_eq!(chain.buffers["rotated"].ptr, scratch.scratch.ptr);
+        assert_eq!(scratch.scratch.ptr as usize % 65536, 0);
+        assert!(scratch.scratch.ptr as usize + scratch.scratch.bytes <= chain.buffers["table"].ptr as usize);
+        device.run(|| library.copy_h2d(scratch.scratch, &vec![0x5a; slot.route]))?;
+        let mut address = [0u8; 8];
+        device.run(|| library.copy_d2h_quiescent(&mut address, chain.buffers["table"]))?;
+        assert_eq!(u64::from_le_bytes(address), chain.buffers["rotated"].ptr as u64);
+        let mut inventory = Inventory::new(CoordinatorDevices::new(&[0])?, "test", Lifetime::TARGET,
+            Category::Workspace, "projection");
+        scratch.inventory(&mut inventory, "body")?;
+        let backing = inventory.receipts.iter().filter(|r| r.allocation.view.is_none()).count();
+        assert_eq!(backing, slot.owners.len());
+        assert_eq!(scratch.arena.raw_buffer().bytes, slot.owners[0].1);
+        Ok(())
+    }
 
     /// Every launch of every precision names only operands this runtime places, its programs are in the ABI table, and
     /// they run every generic program of it (V4.1's own wo_a ones are its test's).

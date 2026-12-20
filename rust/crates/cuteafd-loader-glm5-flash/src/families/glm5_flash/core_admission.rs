@@ -61,11 +61,11 @@ impl CoreRankLayout {
 
     pub fn bytes(&self, hidden: usize) -> Result<u64> {
         let mut bytes = self.receive_suffix;
-        for layout in self.decode.iter().chain(&self.prefill).chain(&self.target_head).chain(&self.draft_head) {
+        for layout in self.decode.iter().chain(self.prefill.iter().filter(|_| self.mul1_prefill.is_none())).chain(&self.target_head).chain(&self.draft_head) {
             bytes = bytes.checked_add(layout.bytes()?).context("Flash K6 scratch sum overflow")?;
         }
         if let Some(owner) = &self.mul1_prefill {
-            for (_, owned) in owner.bytes()? { bytes = bytes.checked_add(owned).context("Flash K6 scratch sum overflow")?; }
+            for (_, owned) in owner.slot(self.prefill.as_ref())?.owners { bytes = bytes.checked_add(owned).context("Flash K6 scratch sum overflow")?; }
         }
         if let Some(stages) = &self.stages { for stage in stages {
             bytes = bytes.checked_add(stage.bytes()?).context("Flash K6 stage sum overflow")?;
@@ -298,11 +298,11 @@ impl CoreCharges {
             let target_head = if rank == 0 { head_scratch(decode_rows)? } else { None };
             let draft_head = if rank == 0 { draft_rows.map(head_scratch).transpose()?.flatten() } else { None };
             let mut allocations = Vec::new();
-            for layout in decode.iter().chain(&prefill).chain(&target_head).chain(&draft_head) {
+            for layout in decode.iter().chain(prefill.iter().filter(|_| mul1_prefill.is_none())).chain(&target_head).chain(&draft_head) {
                 allocations.extend(layout.storage()?.owners.values().map(|&bytes| bytes as u64));
             }
             if let Some(owner) = &mul1_prefill {
-                allocations.extend(owner.bytes()?.into_iter().map(|(_, bytes)| bytes as u64));
+                allocations.extend(owner.slot(prefill.as_ref())?.owners.into_iter().map(|(_, bytes)| bytes as u64));
             }
             if let Some(stages) = &stages {
                 allocations.extend(stages.iter().flat_map(|stage|
