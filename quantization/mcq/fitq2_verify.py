@@ -26,6 +26,7 @@ import math
 from pathlib import Path
 import re
 import struct
+import subprocess
 
 import numpy as np
 
@@ -263,7 +264,35 @@ def _shard(check, path, row, assigned, index):
     return claimed
 
 
-def verify(output, *, sample=2, fork_decode=None, oracle=True, name=None):
+def _loader_inventory(output, planner, stored_bytes):
+    """Check the native loader on one local rank, independent of deployment and runtime readiness."""
+    snapshot = str(output.resolve())
+    command = [str(planner), "plan", snapshot, "--spark-ranks", "0", "--json"]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=600)
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as error:
+        raise Problems(f"FITQ 2.0 planner failed: {error}") from error
+    if result.returncode:
+        raise Problems(f"FITQ 2.0 planner exited {result.returncode}: {result.stderr.strip()[-2000:]}")
+    plan = _json(result.stdout, "FITQ 2.0 planner output")
+    if not isinstance(plan, dict) or plan.get("quantization") != "FITQ 2.0" or not isinstance(plan.get("fitq2"), dict):
+        raise Problems("planner did not return a native FITQ 2.0 inventory")
+    if plan.get("snapshot") != snapshot:
+        raise Problems("FITQ 2.0 planner returned a different snapshot")
+    if plan.get("missing_shards") != [] or plan.get("config_error", True) is not None:
+        raise Problems(f"invalid FITQ 2.0 plan: missing_shards={plan.get('missing_shards')!r}, "
+                       f"config_error={plan.get('config_error')!r}")
+    inv = plan["fitq2"]
+    buckets = ("exact_bytes", "dense_bytes", "routed_bytes", "input_sign_bytes", "inactive_bytes")
+    if any(type(inv.get(key)) is not int or inv[key] < 0 for key in (*buckets, "stored_bytes")):
+        raise Problems("invalid FITQ 2.0 planner inventory byte counts")
+    if (inv["stored_bytes"] != stored_bytes or sum(inv[key] for key in buckets) != stored_bytes
+            or inv["inactive_bytes"] == stored_bytes):
+        raise Problems(f"FITQ 2.0 planner inventory disagrees with {stored_bytes} stored tensor bytes")
+    return dict(check="inventory_only", stored_bytes=stored_bytes)
+
+
+def verify(output, *, sample=2, fork_decode=None, oracle=True, name=None, planner=None):
     """Check one FITQ 2.0 package directory; return the report, or raise ``Problems`` naming what fails."""
     output = Path(output)
     check = Check()
@@ -334,6 +363,10 @@ def verify(output, *, sample=2, fork_decode=None, oracle=True, name=None):
     if name is not None:
         report["name"] = _name(check, name, report["addendum"]["source"]["repo"])
         check.done("package name")
+    if planner is not None:
+        # Use validated part extents. Shard file sizes include headers and padding.
+        stored = sum(math.prod(shape) * fitq2.ITEM_BYTES[dtype] for _, _, dtype, shape in index.values())
+        report["loader"] = _loader_inventory(output, planner, stored)
     report["decode"] = _decode_sample(output, tensors, shards, sample=sample, fork_decode=fork_decode, oracle=oracle)
     return report
 

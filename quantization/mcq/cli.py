@@ -4,8 +4,8 @@ and ``python -m quantization.mcq postpublish-inputs --root RUN_ROOT/packages/NAM
 that ``mc_postpublish stage`` takes; see ``postpublish_inputs.py``)
 and ``python -m quantization.mcq release --recipe RECIPE --root RUN_ROOT --package NAME --repo ORG/NAME --card CARD``
 (a finished package to a public, verified, imported, pinned and cleaned-up release in one resumable command; ``release.py``)
-and ``python -m quantization.mcq verify-fitq2 PACKAGE [--name NAME] [--sample N]`` (a FITQ 2.0 package from its files
-alone: structure, metadata, layout, addendum, a decode sample; ``fitq2_verify.py``)
+and ``python -m quantization.mcq verify-fitq2 PACKAGE [--name NAME] [--sample N] [--planner BIN]``
+(check the files and a decode sample, optionally checking native loader inventory without testing serving readiness)
 
 One recipe file names everything that decides the output: the adapter, the
 source snapshot path, the codebooks, the expert width, the core widths, the
@@ -817,7 +817,8 @@ def main(argv=None):
                                            "names more than one)")
     parser.add_argument("--witness", action="store_true",
                         help="run: record raw Hessian, route and boundary digests per layer (determinism matrix)")
-    parser.add_argument("--planner", type=Path, help="verify: the cuteafd binary for the loader check")
+    parser.add_argument("--planner", type=Path, help="cuteafd binary for verify (readiness) or "
+                        "verify-fitq2 (local loader inventory only, no serving readiness check)")
     parser.add_argument("--plan-args", default="", help="verify: layout arguments passed to cuteafd plan")
     parser.add_argument("--exhaustive", action="store_true",
                         help="verify: compare every native byte with the source, not its first and last "
@@ -838,9 +839,11 @@ def main(argv=None):
     if args.command == "verify-fitq2":
         if args.output is None:
             parser.error("verify-fitq2 needs PACKAGE")
+        if args.plan_args:
+            parser.error("--plan-args applies to verify only; verify-fitq2 checks the local inventory")
         from . import fitq2_verify
-        print(json.dumps(fitq2_verify.verify(args.output, sample=args.sample, name=args.name), sort_keys=True),
-              flush=True)
+        report = fitq2_verify.verify(args.output, sample=args.sample, name=args.name, planner=args.planner)
+        print(json.dumps(report, sort_keys=True), flush=True)
         return
     if args.root is None:
         parser.error(f"{args.command} needs --root")

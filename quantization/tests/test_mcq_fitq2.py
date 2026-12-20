@@ -5,6 +5,7 @@ The encoder side (the fork's 2.0 writer, C2 #1035) does not exist yet: these tes
 """
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
 import sys
@@ -539,6 +540,33 @@ def test_verify_fitq2_command(tmp_path, capsys):
     cli.main(["verify-fitq2", str(output), "--name", "Model-FITQ-K4", "--sample", "1"])
     report = json.loads(capsys.readouterr().out)
     assert report["status"] == "passed" and report["name"] == "Model-FITQ-K4"
+
+
+def test_verify_fitq2_requires_requested_loader(tmp_path):
+    from mcq import cli
+    output, _, _ = write(tmp_path, small_plan())
+    command = ["verify-fitq2", str(output), "--planner"]
+    with pytest.raises(fitq2_verify.Problems, match="planner failed"):
+        cli.main([*command, str(tmp_path / "missing-cuteafd")])
+    with pytest.raises(fitq2_verify.Problems, match="planner output"):
+        cli.main([*command, "true"])  # A successful process without a report proves nothing.
+    with pytest.raises(SystemExit):
+        cli.main([*command, "cuteafd", "--plan-args=--require-ready"])
+
+
+def test_verify_fitq2_native_inventory(tmp_path, capsys):
+    from mcq import cli
+    planner = os.environ.get("CUTEAFD_TEST_FITQ2_PLANNER")
+    if not planner:
+        pytest.skip("set CUTEAFD_TEST_FITQ2_PLANNER to a native FITQ 2.0 cuteafd binary")
+    output, _, _ = write(tmp_path, small_plan())
+    cli.main(["verify-fitq2", str(output), "--planner", planner])
+    report = json.loads(capsys.readouterr().out)
+    stored = json.loads((output / fitq2.INDEX).read_text())["metadata"]["total_size"]
+    assert report["loader"] == {"check": "inventory_only", "stored_bytes": stored}
+    assert stored < report["bytes"]
+    with pytest.raises(fitq2_verify.Problems, match="inventory disagrees"):
+        fitq2_verify._loader_inventory(output, planner, report["bytes"])
 
 
 # Review #3620's refusals.
