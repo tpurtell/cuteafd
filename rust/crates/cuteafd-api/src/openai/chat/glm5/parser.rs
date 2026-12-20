@@ -457,10 +457,12 @@ impl GlmOutputParser {
         for (index, _) in tail.match_indices(ARG_VALUE_END) {
             let end = base + index;
             state.consume(&self.pending[*offset..end]);
-            if !matches!(state, JsonString::Quoted) {
+            if matches!(state, JsonString::Outside) {
                 call.container = None;
                 return Some(end);
             }
+            // A preceding backslash escapes the first byte of this tag.
+            state.consume(ARG_VALUE_END);
             *offset = end + ARG_VALUE_END.len();
         }
         let rest = &self.pending[*offset..];

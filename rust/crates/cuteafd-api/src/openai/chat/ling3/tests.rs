@@ -188,19 +188,29 @@ fn archived_container_xml_keeps_reasoning_and_terminal_deltas_separate() {
     // invocation. Only the outer close can commit this argument.
     expected["tags"] = json!([original["tags"], {"quoted":xml, "escaped":xml.to_string() + "\\"}]);
     let call = xml.replace(r#"["x", "y"]"#, &expected["tags"].to_string());
+    check_container_splits(case, reason, &call, &expected, r#"中文 \""#);
+
+    // An invalid JSON escape falls back to the full raw value. The quote
+    // directly after the embedded tag must still close the nested string.
+    let malformed = r#"["\</arg_value>"]"#;
+    expected["tags"] = json!(malformed);
+    let call = xml.replace(r#"["x", "y"]"#, malformed);
+    check_container_splits(case, reason, &call, &expected, r#"\</arg_val"#);
+}
+
+fn check_container_splits(case: &Value, reason: &str, call: &str, expected: &Value, nested_cut: &str) {
     let tool = ToolDefinition { name: "lookup".into(), description: None, strict: None,
         parameters: case["tools"][0]["function"]["parameters"].clone() };
     for stream in [false, true] {
         for close in ["", "</think>"] {
             let start = format!("{reason}{close}");
             let wire = format!("{start}{call}<|role_end|>");
-            let mut cuts = vec![wire.len()];
-            for partial in [r#"中文 \""#, "</arg_val", "</tool_ca"] {
-                // The raw query uses quotes without JSON escaping. The
-                // escaped query occurs only inside the nested array.
-                let at = if partial.starts_with('中') { call.find(partial) } else { call.rfind(partial) };
-                cuts.push(start.len() + at.unwrap() + partial.len());
-            }
+            let cuts = [
+                wire.len(),
+                start.len() + call.find(nested_cut).unwrap() + nested_cut.len(),
+                start.len() + call.rfind("</arg_val").unwrap() + "</arg_val".len(),
+                start.len() + call.rfind("</tool_ca").unwrap() + "</tool_ca".len(),
+            ];
             for end in cuts {
                 let text = &wire[..end];
                 for split in text.char_indices().map(|(i, _)| i).chain([end]) {
