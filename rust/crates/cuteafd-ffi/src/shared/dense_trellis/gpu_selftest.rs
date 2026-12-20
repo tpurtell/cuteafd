@@ -1617,10 +1617,7 @@ fn dense_trellis_two_stripe_gpu_selftest() -> AnyResult<()> {
         {
             *name = format!("dense_trellis_k6_{name}");
         }
-        for name in [&mut policy.input_mix_program, &mut policy.a8_program, &mut policy.a8_input_program]
-            .into_iter()
-            .flatten()
-        {
+        if let Some(name) = &mut policy.a8_program {
             *name = format!("dense_trellis_k6_{name}");
         }
 
