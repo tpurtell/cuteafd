@@ -415,6 +415,20 @@ V41_PROGRAMS = {
 }
 
 
+# The two specialised INT8 programs take all eight inverse-RoPE slices together.
+# MTP wo_a (K3/K4) and the F32 vocabulary run decode only.
+V41_A8_PROGRAMS = {
+    "v41_wo_a_quant_a8": ("_v41_prefill_a8", "compile_v41_wo_a_quant_a8_aot", {}),
+    "v41_prefill_a8_k5_wo_a": ("_v41_prefill_a8", "compile_v41_prefill_a8_aot",
+                              dict(bits=5, side=1, out_f32=False, wo_a_mode=True)),
+}
+
+
+def v41_a8_program_names():
+    return [*V41_A8_PROGRAMS, "v41_h128_quant_a8",
+            *(f"v41_prefill_a8_k{bits}_s{side}_bf16" for bits, side in ((3, 1), (4, 1), (5, 1), (5, 2), (6, 1)))]
+
+
 # The same programs prefill the plain MUL1 matrices of other families on SM120 (#912 Track 2, #1025): they take K and N
 # as scalars, so one per (bits, side, output) serves every geometry, 16-bit (A16) or INT8 (A8) activations. Side-1
 # matrices write BF16 rows with the output transform applied; the input half of a TP2 split writes the raw F32
@@ -428,6 +442,8 @@ def _mul1_prefill_program(name):
     """`(module, function, arguments)` of a generic MUL1 prefill program stem, or None."""
     if name in V41_PROGRAMS:
         return V41_PROGRAMS[name]
+    if name in V41_A8_PROGRAMS:
+        return V41_A8_PROGRAMS[name]
     if name == "v41_h128_quant_a8":
         return ("_v41_prefill_a8", "compile_v41_h128_quant_a8_aot", {})
     output = lambda dtype: {"f32": dict(out_f32=True), "raw_f32": dict(out_raw_f32=True)}.get(dtype, dict(out_f32=False))
@@ -478,6 +494,8 @@ def v41_program_names(families, arch):
         names += [*(V41_PROGRAMS if _probed("supports_v41_core") else ()),
                   *(v41_mul1_decode_stem(*spec) for spec in (_v41_mul1_decode_specs() if _v41_mul1_decode() else ()))]
     if _probed("supports_mul1_prefill"):
+        if "v41" in families and _probed("supports_v41_core"):
+            names += v41_a8_program_names()
         names += [name for name in mul1_prefill_program_names(families) if name not in names]
     return names
 

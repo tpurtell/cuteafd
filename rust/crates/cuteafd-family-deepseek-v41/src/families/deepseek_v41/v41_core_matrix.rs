@@ -654,7 +654,7 @@ impl<'a> CoreMatrix<'a> {
                 else { projection.local(rows, input, weights, scratch, output, stream) }
             });
         }
-        unsafe { self.run(rows, &Operands { input, output, frequencies: None, weights: planes, slices: None }, stream) }
+        unsafe { self.run(step, rows, &Operands { input, output, frequencies: None, weights: planes, slices: None }, stream) }
     }
     /// The inverse RoPE of `input` (`[rows, 32768]`), then the eight slices, concatenated into `output` (`[rows, 8192]`).
     /// `input` stays as it is, so a replay over it repeats the result.
@@ -670,7 +670,7 @@ impl<'a> CoreMatrix<'a> {
         let tables = [table(0)?, table(1)?, table(2)?];
         let slices = weights.slices.each_ref().map(|slice| slice.payload.buffer);
         let launch = |rows, [input, frequencies, output]: [CuteafdDeviceBuffer; 3]| unsafe {
-            self.run(rows, &Operands { input, output, frequencies: Some(frequencies), weights: tables, slices: Some(slices) }, stream)
+            self.run(step, rows, &Operands { input, output, frequencies: Some(frequencies), weights: tables, slices: Some(slices) }, stream)
         };
         if step == Step::Prefill { return launch(rows, [input, frequencies, output]); }
         pieces(rows, self.matrix.piece(self.shared.rows), [(input, 65536), (frequencies, 256), (output, 16384)], launch)
@@ -686,8 +686,11 @@ impl<'a> CoreMatrix<'a> {
             .all(|plane| plane.device_id == self.shared.device.id), "{:?}: input or output too small for {rows} rows, or on another GPU", self.matrix);
         Ok(step)
     }
-    unsafe fn run(&self, rows: usize, operands: &Operands, stream: *mut c_void) -> Result<()> {
-        let launches = self.matrix.launches(rows, self.shared.sms);
+    unsafe fn run(&self, step: Step, rows: usize, operands: &Operands, stream: *mut c_void) -> Result<()> {
+        let launches = match step {
+            Step::Decode => self.matrix.launches(rows, self.shared.sms),
+            Step::Prefill => self.matrix.prefill_launches(rows, self.shared.sms, self.shared.rows.prefill_precision),
+        };
         unsafe { self.run_launches(&launches, operands, stream) }
     }
     unsafe fn run_launches(&self, launches: &[v41_routes::Launch], operands: &Operands, stream: *mut c_void) -> Result<()> {
@@ -795,7 +798,7 @@ pub(crate) mod tests {
         let (abi, both) = (core_abi(), Rows { prefill: 4096, ..Rows::of(128, Step::Decode, DecodePrograms::Exact) });
         let drafts = [3, 4].map(|bits| (Matrix::WoA { bits }, Rows { prefill: 0, ..Rows::of(128, Step::Decode, DecodePrograms::Exact) }));
         let mut seen = BTreeSet::new();
-        for (matrix, rows) in matrices.map(|matrix| (matrix, both)).into_iter().chain(drafts) {
+        for (matrix, rows) in matrices.into_iter().flat_map(|m| [(m, both), (m, both.with_prefill_precision(v41_routes::Precision::A8))]).chain(drafts) {
             for launch in [170, 188].into_iter().flat_map(|sms| matrix.all_launches(rows, sms)) {
                 let program = abi.get(&launch.program).unwrap_or_else(|| panic!("{} is not exported", launch.program));
                 let pointers: Vec<&str> = program.pointers.iter().map(String::as_str).collect();
@@ -839,6 +842,11 @@ pub(crate) mod tests {
     /// One scratch for two matrices is only safe on one stream: a matrix that moves to a stream of its own must fail here.
     #[test]
     fn matrices_of_one_owner_run_on_the_stream_their_step_began_on() -> Result<()> {
+        check_wo_a_steps(v41_routes::Precision::A16)?;
+        check_wo_a_steps(v41_routes::Precision::A8)
+    }
+
+    fn check_wo_a_steps(precision: v41_routes::Precision) -> Result<()> {
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.configure_memory(&library, 0, 1 << 30)?;
@@ -851,7 +859,7 @@ pub(crate) mod tests {
             Allocation::new(device, WO_A_TABLE_BYTES, crate::shared::memory::TEST)?)?;
         let matrix = wo_a.matrix()?;
         let rows = 200;
-        let both = Rows { prefill: rows, ..Rows::lane(rows, Step::Decode) };
+        let both = Rows { prefill: rows, ..Rows::lane(rows, Step::Decode) }.with_prefill_precision(precision);
         let entries = entries(&[matrix], both, sms);
         fixture.register_programs(&library, &entries)?;
         let home = tempfile::tempdir()?;
@@ -884,7 +892,7 @@ pub(crate) mod tests {
             fixture.record_program_launches(&library)?;
             first.begin_step(streams[0], if decode { Step::Decode } else { Step::Prefill });
             launch(&first, rows, 0)?;
-            let wanted = if !decode { matrix.launches(rows, sms).into_iter().map(|launch| (0, launch)).collect::<Vec<_>>() }
+            let wanted = if !decode { matrix.prefill_launches(rows, sms, precision).into_iter().map(|launch| (0, launch)).collect::<Vec<_>>() }
                 else { (0..rows).step_by(128).flat_map(|at| matrix.launches(128.min(rows - at), sms).into_iter().map(move |launch| (at, launch))).collect() };
             let recorded = fixture.program_launches(&library)?;
             assert_eq!(recorded.len(), wanted.len());
@@ -1537,11 +1545,11 @@ pub(crate) mod tests {
         // Full real manifest passes manifest-level V4.1 validation verbatim.
         validate_manifest_v41_programs(&manifest)?;
 
-        // V4.1's 44 (25 fused decode, 19 core) and the 12 MUL1 prefill programs only GLM Flash and Qwen4 MoE bind (#1025).
+        // V4.1 adds six INT8 programs beyond #1025 (H128 and K6 side 1 already shared).
         let stated = cuteafd_ffi::v41_core::only_v41(&manifest["families"]["dense_trellis_k6"])?;
         ensure!(
-            stated.len() == 56,
-            "expected 56 real v41_programs in {}, got {}",
+            stated.len() == 62,
+            "expected 62 real v41_programs in {}, got {}",
             path.display(),
             stated.len(),
         );
@@ -1553,8 +1561,8 @@ pub(crate) mod tests {
             .cloned()
             .collect();
         ensure!(
-            real_entries.len() == 56,
-            "expected 56 real dense_trellis_k6_v41_* program entries in {}, got {}",
+            real_entries.len() == 62,
+            "expected 62 real dense_trellis_k6_v41_* program entries in {}, got {}",
             path.display(),
             real_entries.len(),
         );
@@ -1569,7 +1577,7 @@ pub(crate) mod tests {
             })
             .collect();
         assert_eq!(real_fused_entries.len(), 25, "expected 25 real exported fused-decode entries");
-        assert_eq!(real_entries.len() - real_fused_entries.len(), 31, "expected 31 real exported core entries");
+        assert_eq!(real_entries.len() - real_fused_entries.len(), 37, "expected 37 real exported core entries");
 
         let real_stems: Vec<String> = manifest["families"]["dense_trellis_k6"]["v41_programs"]
             .as_array()

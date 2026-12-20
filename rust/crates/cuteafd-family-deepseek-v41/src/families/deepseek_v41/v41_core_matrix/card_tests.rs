@@ -146,7 +146,7 @@ fn check_shape<'a>(card: &'a Card<'a>, programs: &'a Programs<'a>, shape: (usize
     let prefill = if f32 { 0 } else { PREFILL };
     let bench = |kind| -> Result<Bench<'a>> {
         let weights = card.weights(shape)?;
-        let rows = Rows { decode: DECODE, prefill, programs: kind };
+        let rows = Rows { prefill, ..Rows::of(DECODE, Step::Decode, kind) };
         let stem = if f32 { "head" } else { "" };
         let shared = CoreScratch::with_sms(card.library, &[matrix(stem, &weights)?], rows, sms, TEST)?;
         card.library.copy_h2d(shared.scratch(), &vec![0xa5; shared.scratch().bytes])?;
@@ -220,7 +220,7 @@ fn a_prefill_unit_is_right_and_repeats() -> Result<()> {
     let mut failed = Vec::new();
     let (loaded, busy) = ((8192, 5120, 5, 1, false), 1024);
     let weights = card.weights(loaded)?;
-    let shared = CoreScratch::with_sms(&library, &[matrix("", &weights)?], Rows { decode: 0, prefill: busy, programs: DecodePrograms::Exact }, sms, TEST)?;
+    let shared = CoreScratch::with_sms(&library, &[matrix("", &weights)?], Rows::of(busy, Step::Prefill, DecodePrograms::Exact), sms, TEST)?;
     let load = Bench { card: &card, input: card.rows(5, busy, loaded.0)?, output: Allocation::new(card.device, busy * loaded.1 * 2, TEST)?,
         matrix: CoreMatrix::new(&programs, "", &weights, &shared)?, weights, shared, stream: library.cuda_stream_create()?,
         input_row: loaded.0 * 2, output_row: loaded.1 * 2 };
@@ -231,7 +231,7 @@ fn a_prefill_unit_is_right_and_repeats() -> Result<()> {
         let (k, n) = (shape.0, shape.1);
         let weights = card.weights(shape)?;
         let owner = matrix("", &weights)?;
-        let shared = CoreScratch::with_sms(&library, &[owner], Rows { decode: widest, prefill: 4096, programs: DecodePrograms::Exact }, sms, TEST)?;
+        let shared = CoreScratch::with_sms(&library, &[owner], Rows { prefill: 4096, ..Rows::of(widest, Step::Decode, DecodePrograms::Exact) }, sms, TEST)?;
         let bench = Bench { card: &card, input: card.rows(3, widest, k)?, output: Allocation::new(card.device, (widest + 1) * n * 2, TEST)?,
             matrix: CoreMatrix::new(&programs, "", &weights, &shared)?, weights, shared, stream: library.cuda_stream_create()?,
             input_row: k * 2, output_row: n * 2 };
@@ -289,6 +289,16 @@ fn a_prefill_unit_is_right_and_repeats() -> Result<()> {
 #[test]
 #[ignore = "requires an SM120 GPU with V4.1's own dense-trellis programs, its rtx-tp1 expert package and an EXL3 CUTEAFD_SNAPSHOT"]
 fn a_prefill_unit_repeats_beside_the_routed_experts() -> Result<()> {
+    check_prefill_beside_experts(v41_routes::Precision::A16)
+}
+
+#[test]
+#[ignore = "requires SM120 V4.1 A8 programs, rtx-tp1 experts and an EXL3 CUTEAFD_SNAPSHOT"]
+fn a_dense_int8_prefill_unit_repeats_beside_the_routed_experts() -> Result<()> {
+    check_prefill_beside_experts(v41_routes::Precision::A8)
+}
+
+fn check_prefill_beside_experts(precision: v41_routes::Precision) -> Result<()> {
     use crate::families::deepseek_v41::v41_experts::{exl3::execution::Exl3Prefill, exl3_package, local::LocalExpertWave};
     use crate::shared::{experts::rtx::{ExpertInput, Routes, RtxExpertLayer}, memory::LoadStream};
     const REPEATS: usize = 400;
@@ -318,7 +328,8 @@ fn a_prefill_unit_repeats_beside_the_routed_experts() -> Result<()> {
         if shape.1 == 512 { units.push(3008); }
         let widest = *units.iter().max().unwrap();
         let weights = card.weights(shape)?;
-        let shared = CoreScratch::with_sms(&library, &[matrix("", &weights)?], Rows { decode: 0, prefill: 4096, programs: DecodePrograms::Exact }, sms, TEST)?;
+        let rows = Rows::of(4096, Step::Prefill, DecodePrograms::Exact).with_prefill_precision(precision);
+        let shared = CoreScratch::with_sms(&library, &[matrix("", &weights)?], rows, sms, TEST)?;
         let bench = Bench { card: &card, input: card.rows(3, widest, shape.0)?, output: Allocation::new(card.device, (widest + 1) * shape.1 * 2, TEST)?,
             matrix: CoreMatrix::new(&programs, "", &weights, &shared)?, weights, shared, stream: library.cuda_stream_create()?,
             input_row: shape.0 * 2, output_row: shape.1 * 2 };

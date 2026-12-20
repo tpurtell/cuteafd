@@ -15,8 +15,8 @@ pub const DECODE_ROWS: usize = 128;
 /// The widest launch of a fused decode program (`v41_mul1_decode`, ABI v16): up to here a row does not depend on the rows
 /// beside it; wider decode steps (`129..=256`) run in bounded `<=128`-row pieces.
 pub const FUSED_DECODE_ROWS: usize = 128;
-pub use cuteafd_loader_placement::formats::mul1_prefill::{Launch, MAX_ROWS};
-use cuteafd_loader_placement::formats::mul1_prefill::{self, align, gemm as prefill, launch, pack, prefill_tiles, Dense, Output, Precision, ALIGN};
+pub use cuteafd_loader_placement::formats::mul1_prefill::{Launch, Precision, MAX_ROWS};
+use cuteafd_loader_placement::formats::mul1_prefill::{self, align, gemm as prefill, launch, pack, prefill_tiles, Dense, Output, ALIGN};
 /// V4.1's plain matrices take unpacked weights from here (`_v41_routes.UNPACKED_MIN_ROWS`); the cross-family cores wait
 /// for 4096 ([`mul1_prefill::UNPACKED_MIN_ROWS`]).
 const UNPACKED_MIN_ROWS: usize = 1024;
@@ -137,13 +137,17 @@ pub use cuteafd_loader_placement::families::deepseek_v41::Step;
 /// A decoded row must not depend on how many rows ran with it. So decode keeps to one program per matrix, and a wider step
 /// launches it piece by piece. Prefill has no such rule and takes the route of its row count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Rows { pub decode: usize, pub prefill: usize, pub programs: DecodePrograms }
+pub struct Rows { pub decode: usize, pub prefill: usize, pub programs: DecodePrograms, pub prefill_precision: Precision }
 impl Rows {
     pub fn of(rows: usize, step: Step, programs: DecodePrograms) -> Self {
         match step {
-            Step::Decode => Self { decode: rows, prefill: 0, programs },
-            Step::Prefill => Self { decode: 0, prefill: rows, programs },
+            Step::Decode => Self { decode: rows, prefill: 0, programs, prefill_precision: Precision::A16 },
+            Step::Prefill => Self { decode: 0, prefill: rows, programs, prefill_precision: Precision::A16 },
         }
+    }
+    /// Select prefill independently of decode, including for owners serving both steps.
+    pub fn with_prefill_precision(self, prefill_precision: Precision) -> Self {
+        Self { prefill_precision, ..self }
     }
     /// An owner as wide as its server's decode steps, or one that only prefills.
     pub fn lane(rows: usize, step: Step) -> Self { Self::of(rows, step, DecodePrograms::of_server(rows)) }
@@ -252,11 +256,22 @@ impl Matrix {
         ))
     }
 
-    /// The launches of a prefill unit of `rows` rows, in order. Those of `wo_a` up to [`DECODE_ROWS`] also decode.
+    /// The launches of an A16 prefill unit of `rows` rows, in order. Those of `wo_a` up to [`DECODE_ROWS`] also decode.
     pub fn launches(self, rows: usize, sms: usize) -> Vec<Launch> {
         match self {
             Self::WoA { bits } => wo_a_launches(bits, rows, sms),
             Self::Dense { k, n, bits, side, f32 } => dense_launches(k, n, bits, side, rows, sms, f32),
+        }
+    }
+    /// A8 quantizes every prefill unit, even one narrow enough to fit a decode program.
+    pub fn prefill_launches(self, rows: usize, sms: usize, precision: Precision) -> Vec<Launch> {
+        if precision == Precision::A16 { return self.launches(rows, sms); }
+        match self {
+            Self::WoA { bits } => wo_a_launches_a8(bits, rows, sms),
+            Self::Dense { k, n, bits, side, f32 } => {
+                let output = if f32 { Output::F32 } else { Output::Bf16 };
+                Dense { k, n, bits, side, output }.launches(rows, sms, precision)
+            }
         }
     }
     /// The widest decode launch of an owner of `rows`.
@@ -265,11 +280,14 @@ impl Matrix {
     }
     /// Every V4.1-own launch of an owner of `rows`: its decode pieces, unless the exact programs run them, and its units.
     pub fn all_launches(self, rows: Rows, sms: usize) -> impl Iterator<Item = Launch> {
-        let prefill_max = if matches!(self, Self::WoA { .. }) { rows.prefill.max(self.piece(rows)) } else { rows.prefill };
+        let prefill = (1..=rows.prefill).flat_map(move |r| self.prefill_launches(r, sms, rows.prefill_precision));
+        let wo_a_max = if matches!(self, Self::WoA { .. }) { self.piece(rows) } else { 0 };
         let fused_max = if self.uses_fused_decode(rows) { self.piece(rows) } else { 0 };
-        let prefill = (1..=prefill_max).flat_map(move |r| self.launches(r, sms));
+        // A16 prefill already covers narrow wo_a launches up to its own capacity.
+        let covered = if rows.prefill_precision == Precision::A16 { rows.prefill } else { 0 };
+        let wo_a = (covered + 1..=wo_a_max).flat_map(move |r| self.launches(r, sms));
         let fused = (1..=fused_max).flat_map(move |r| self.fused_decode_launch(r, sms));
-        prefill.chain(fused)
+        prefill.chain(wo_a).chain(fused)
     }
 
     /// Every V4.1-own program an owner of `rows` binds.
@@ -306,8 +324,7 @@ impl Matrix {
     pub fn scratch_bytes(self, rows: Rows, sms: usize) -> Result<usize> {
         ensure!((1..=MAX_ROWS).contains(&rows.decode.max(rows.prefill)) && sms > 0, "{self:?}: scratch for {rows:?} on {sms} SMs");
         // Plans ask for the same few owners over and over. Key includes every parameter that alters
-        // the launch list (`Matrix`, `Rows` including `DecodePrograms`, `sms`; extend with resolved
-        // prefill precision if dense INT8 changes the launch list in later stages, `#3280`).
+        // the launch list, including the owner’s prefill precision and decode programs.
         static SEEN: Mutex<BTreeMap<(Matrix, Rows, usize), usize>> = Mutex::new(BTreeMap::new());
         let key = (self, rows, sms);
         if let Some(&bytes) = SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key) { return Ok(bytes); }
@@ -387,6 +404,23 @@ fn wo_a_launches(bits: usize, rows: usize, sms: usize) -> Vec<Launch> {
     out
 }
 
+/// SparkInfer `_v41_routes.wo_a_launches_a8`: a chunk owns all eight slices, with
+/// one FP32 scale per row and 128 input channels. Reuse its scratch after each GEMM.
+fn wo_a_launches_a8(bits: usize, rows: usize, sms: usize) -> Vec<Launch> {
+    const CHUNK: usize = 1024;
+    let [n, k] = SLICE;
+    let mut out = Vec::with_capacity(2 * rows.div_ceil(CHUNK));
+    for first in (0..rows).step_by(CHUNK) {
+        let count = CHUNK.min(rows - first);
+        let tiles = mul1_prefill::prefill_tiles_a8(k, SLICES * n / 128, count, bits, sms, true);
+        let inputs = SLICES * count * k;
+        let scratch = pack([("aq", inputs), ("asc", inputs / 128 * 4), ("partial", tiles.2)]);
+        out.push(launch("v41_wo_a_quant_a8", &[first, count, 4 * sms], scratch[..2].to_vec()));
+        out.push(prefill(format!("v41_prefill_a8_k{bits}_wo_a"), [k, SLICES * n], first, count, sms, tiles, scratch));
+    }
+    out
+}
+
 fn dense_launches(k: usize, n: usize, bits: usize, side: usize, rows: usize, sms: usize, f32: bool) -> Vec<Launch> {
     Dense { k, n, bits, side, output: if f32 { Output::F32 } else { Output::Bf16 } }.launches_a16(rows, sms, UNPACKED_MIN_ROWS)
 }
@@ -420,6 +454,25 @@ mod tests {
             }
         }
         assert_eq!((lines, digest), (1_789_386, 0xdaef_1957_0486_9b73));
+    }
+
+    #[test]
+    fn a8_wo_a_matches_sparkinfer_at_every_prefill_width() {
+        // Same launch encoding as the A16 digest above, from wo_a_launches_a8(5, rows, sms).
+        let (mut digest, mut lines) = (0xcbf2_9ce4_8422_2325u64, 0);
+        for sms in [188, 170] {
+            for rows in 1..=MAX_ROWS {
+                for launch in wo_a_launches_a8(5, rows, sms) {
+                    let mut line = launch.program;
+                    for scalar in launch.scalars { line += &format!(" {scalar}"); }
+                    for (name, at, bytes) in launch.scratch { line += &format!(" {name}@{at}+{bytes}"); }
+                    line += " None\n";
+                    for byte in line.bytes() { digest = (digest ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3); }
+                    lines += 1;
+                }
+            }
+        }
+        assert_eq!((lines, digest), (40_960, 0x754c_4fce_3197_9df1));
     }
 
     /// What every launch tells the 16-bit prefill GEMM, whichever rule chose it.

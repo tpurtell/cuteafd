@@ -968,7 +968,7 @@ def test_v41s_abi_tables_are_what_the_engines_tests_run_on(monkeypatch):
     kernels = (Path(os.environ.get("CUTEAFD_SPARKINFER_SOURCE_DIR", ROOT / "third_party/sparkinfer"))
                / "b12x/gemm/trellis_linear")
     exporter = load_exporter(monkeypatch)
-    names = [*exporter["V41_PROGRAMS"], *exporter["mul1_prefill_abi_names"]()]
+    names = [*exporter["V41_PROGRAMS"], *exporter["v41_a8_program_names"](), *exporter["mul1_prefill_abi_names"]()]
     assert sorted(table) == sorted(set(names))
     if not (kernels / "_v41_routes.py").is_file():
         pytest.skip("the pinned SparkInfer has no V4.1 core programs yet")
@@ -998,7 +998,10 @@ def test_mul1_prefill_programs_cover_every_plain_matrix_of_the_wired_families(mo
             "v41_mul1_unpack_k8_s2"} <= glmf and not any("_f32" in name and "raw" not in name for name in glmf)
     both = names(("v41", "glmf", "qwen4moe"), 120)
     assert both[:len(module["V41_PROGRAMS"])] == list(module["V41_PROGRAMS"]) and len(both) == len(set(both))
-    assert set(both) == set(module["V41_PROGRAMS"]) | glmf | set(qwen)
+    v41_a8 = {"v41_wo_a_quant_a8", "v41_prefill_a8_k5_wo_a", "v41_h128_quant_a8",
+              *(f"v41_prefill_a8_k{bits}_s{side}_bf16" for bits, side in ((3, 1), (4, 1), (5, 1), (5, 2), (6, 1)))}
+    assert set(names(("v41",), 120)) == set(module["V41_PROGRAMS"]) | v41_a8
+    assert set(both) == set(module["V41_PROGRAMS"]) | glmf | set(qwen) | v41_a8
     assert all(module["_mul1_prefill_program"](name) is not None for name in both)
 
 

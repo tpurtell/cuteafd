@@ -60,6 +60,7 @@
   "v41_prefill_a8_k5_s2_bf16": {"pointers": ["aq", "asc", "payload", "svh", "output", "partial", "counter"], "scalars": ["rows", "k", "n", "out_m_off", "sms", "cta_limit", "tile_mode", "swizzle_cfg"]},
   "v41_prefill_a8_k5_s2_f32": {"pointers": ["aq", "asc", "payload", "svh", "output", "partial", "counter"], "scalars": ["rows", "k", "n", "out_m_off", "sms", "cta_limit", "tile_mode", "swizzle_cfg"]},
   "v41_prefill_a8_k5_s2_raw_f32": {"pointers": ["aq", "asc", "payload", "output", "partial", "counter"], "scalars": ["rows", "k", "n", "out_m_off", "sms", "cta_limit", "tile_mode", "swizzle_cfg"]},
+  "v41_prefill_a8_k5_wo_a": {"pointers": ["aq", "asc", "payload_ptrs", "svh_ptrs", "output", "partial", "counter"], "scalars": ["rows", "k", "n", "out_m_off", "sms", "cta_limit", "tile_mode", "swizzle_cfg"]},
   "v41_prefill_a8_k6_s1_bf16": {"pointers": ["aq", "asc", "payload", "svh", "output", "partial", "counter"], "scalars": ["rows", "k", "n", "out_m_off", "sms", "cta_limit", "tile_mode", "swizzle_cfg"]},
   "v41_prefill_a8_k6_s1_f32": {"pointers": ["aq", "asc", "payload", "svh", "output", "partial", "counter"], "scalars": ["rows", "k", "n", "out_m_off", "sms", "cta_limit", "tile_mode", "swizzle_cfg"]},
   "v41_prefill_a8_k6_s1_raw_f32": {"pointers": ["aq", "asc", "payload", "output", "partial", "counter"], "scalars": ["rows", "k", "n", "out_m_off", "sms", "cta_limit", "tile_mode", "swizzle_cfg"]},
@@ -80,5 +81,6 @@
   "v41_wo_a_decode_k4_s8": {"pointers": ["x", "frequencies", "payload_ptrs", "suh_ptrs", "svh_ptrs", "output", "rot", "partial", "counter"], "scalars": ["rows", "cta_limit"]},
   "v41_wo_a_decode_k5_s8": {"pointers": ["x", "frequencies", "payload_ptrs", "suh_ptrs", "svh_ptrs", "output", "rot", "partial", "counter"], "scalars": ["rows", "cta_limit"]},
   "v41_wo_a_ingress_bf16": {"pointers": ["x", "frequencies", "suh_ptrs", "rot"], "scalars": ["m_off", "cur_rows", "cta_limit"]},
+  "v41_wo_a_quant_a8": {"pointers": ["x", "frequencies", "suh_ptrs", "aq", "asc"], "scalars": ["m_off", "cur_rows", "cta_limit"]},
   "v41_wo_a_staged_ingress": {"pointers": ["x", "frequencies", "suh_ptrs", "svh_ptrs", "a", "svh_cat"], "scalars": ["rows", "first_slice", "slices", "slabs", "cta_limit"]}
 }

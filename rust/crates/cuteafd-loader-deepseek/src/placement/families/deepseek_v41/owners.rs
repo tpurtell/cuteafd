@@ -292,12 +292,14 @@ pub struct NativePrograms<'a> {
     trellis: std::collections::BTreeMap<(u64, u64), Vec<CoreWeightLayout>>,
     /// What the EXL3 matrices of every owner decode with.
     decode: DecodePrograms,
+    prefill_precision: v41_routes::Precision,
 }
 
 impl<'a> NativePrograms<'a> {
     pub fn new(manifest: &'a Value, sms: u32) -> Result<Self> {
         ensure!(sms > 0, "V4.1 native plans require physical SM count");
-        Ok(Self { manifest, sms, trellis: Default::default(), decode: DecodePrograms::of_server(0) })
+        Ok(Self { manifest, sms, trellis: Default::default(), decode: DecodePrograms::of_server(0),
+            prefill_precision: v41_routes::Precision::A16 })
     }
 
     /// Run the matrices in `core` as EXL3; every other projection stays FP8. Without the `drafter` its modules
@@ -352,7 +354,16 @@ impl<'a> NativePrograms<'a> {
         Ok(v41_routes::owner_bytes(&exl3, rows, self.sms as usize)?.map(|bytes| bytes as u64).to_vec())
     }
 
-    fn rows(&self, rows: usize, step: Step) -> Rows { Rows::of(rows, step, self.decode) }
+    /// Resolve both package requirements and scratch against the same dense prefill mode.
+    /// Routed-expert precision alone never changes a dense owner.
+    pub fn with_prefill_precision(mut self, precision: v41_routes::Precision) -> Self {
+        self.prefill_precision = precision;
+        self
+    }
+
+    fn rows(&self, rows: usize, step: Step) -> Rows {
+        Rows::of(rows, step, self.decode).with_prefill_precision(self.prefill_precision)
+    }
 
     /// Refuse to plan owners for another server than [`Self::with_core`] chose the decode programs of.
     fn check_server(&self, decode_rows: u64) -> Result<()> {
@@ -386,7 +397,7 @@ impl<'a> NativePrograms<'a> {
                 stem if stem.starts_with("mtp.") && !stem.ends_with(".main_proj") && !stem.ends_with(".attn.wkv") => 0,
                 _ => v41_routes::MAX_ROWS,
             };
-            own.extend(Matrix::of(layout)?.package_programs(Rows { decode: cuteafd_core::V41_VOCAB_ROWS, prefill, programs: self.decode }, self.sms as usize));
+            own.extend(Matrix::of(layout)?.package_programs(Rows { prefill, ..self.rows(cuteafd_core::V41_VOCAB_ROWS, Step::Decode) }, self.sms as usize));
         }
         Ok(own)
     }
@@ -1230,8 +1241,36 @@ pub(super) mod tests {
         Ok(())
     }
 
+    #[test]
+    fn dense_int8_prices_its_own_programs_and_keeps_decode_unchanged() -> Result<()> {
+        let manifest = manifest();
+        let mut a8 = std::collections::BTreeSet::new();
+        for (sms, bits) in [(170, 3), (188, 4)] {
+            let mut core = exl3_core();
+            for (_, module) in core.iter_mut().filter(|(stem, _)| stem.starts_with("mtp.")) { module.bits = bits; }
+            let base = NativePrograms::new(&manifest, sms)?.with_core(&core, true, 64)?;
+            let decode = base.attention_output(64, 64, Step::Decode)?;
+            let a16 = base.attention_output(2048, 2048, Step::Prefill)?;
+            let int8 = base.with_prefill_precision(v41_routes::Precision::A8);
+            assert_eq!(decode, int8.attention_output(64, 64, Step::Decode)?);
+            let planned = int8.attention_output(2048, 2048, Step::Prefill)?;
+            assert_ne!(planned[..2], a16[..2]);
+            assert_eq!(planned[2..], a16[2..]);
+            let matrices = [Matrix::WoA { bits: 5 }, Matrix::Dense { k: 8192, n: 5120, bits: 5, side: 1, f32: false }];
+            let rows = Rows::lane(2048, Step::Prefill).with_prefill_precision(v41_routes::Precision::A8);
+            assert_eq!(planned[..2], v41_routes::owner_bytes(&matrices, rows, sms as usize)?.map(|v| v as u64));
+            let names = int8.own_programs()?;
+            assert!(!names.iter().any(|name| name.contains("_a16_") || name.contains("unpacked")));
+            a8.extend(names.into_iter().filter(|name| name.contains("_a8")));
+        }
+        assert_eq!(a8, "v41_h128_quant_a8 v41_wo_a_quant_a8 v41_prefill_a8_k5_wo_a
+            v41_prefill_a8_k3_s1_bf16 v41_prefill_a8_k4_s1_bf16 v41_prefill_a8_k5_s1_bf16
+            v41_prefill_a8_k5_s2_bf16 v41_prefill_a8_k6_s1_bf16".split_whitespace().map(String::from).collect());
+        Ok(())
+    }
+
     /// What the two checkpoints (K4 and K3 drafter) need together is what the dense exporter states, name by name:
-    /// `test_v41s_own_programs_are_stated_and_compiled_on_sm120_only` holds the same two lists. No INT8 program is among them.
+    /// `test_v41s_own_programs_are_stated_and_compiled_on_sm120_only` holds the same two lists. The default stays A16.
     #[test]
     fn the_checkpoints_need_exactly_the_exported_programs() -> Result<()> {
         let manifest = manifest();
