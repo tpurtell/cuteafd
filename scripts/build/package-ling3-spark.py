@@ -122,9 +122,10 @@ def read_rtx_pin(manifest: Path):
     lock = json.loads((ROOT / "third_party/sparkinfer.lock.json").read_text())
     if (not isinstance(programs, dict) or type(programs.get("schema")) is not int or programs["schema"] != 1
             or programs.get("capability") != [12, 0] or programs.get("sparkinfer_revision") != lock["revision"]
-            or not isinstance(programs.get("programs"), list)
-            or not any(isinstance(p, dict) and p.get("family") == "ling3" for p in programs["programs"])):
+            or not isinstance(programs.get("programs"), list)):
         raise ValueError("expected an SM120 Ling PROGRAMS.json at the pinned SparkInfer revision")
+    if not any(isinstance(p, dict) and p.get("family") == "ling3" for p in programs["programs"]):
+        raise ValueError("SM120 Ling PROGRAMS.json requires at least one ling3 family program")
     return lock["revision"], lock["source_tree_sha256"]
 
 

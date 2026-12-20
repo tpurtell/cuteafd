@@ -363,11 +363,16 @@ def test_rtx_kit_installs_all_rtx_banks_and_the_slot_check_verifies_it(tmp_path,
     assert len(expected_dirs) == 8
     assert [(b["directory"], b["key"]["role"]) for b in kit["banks"]] == [(d, "rtx") for d in expected_dirs]
     scopes.check_programs("ling3", path)
-    for mismatch in (dict(sparkinfer_revision="1" * 40), dict(capability=[12, 1]), dict(programs=[])):
+    for mismatch, reason in (
+        (dict(sparkinfer_revision="1" * 40), "pinned SparkInfer revision"),
+        (dict(capability=[12, 1]), "SM120 Ling PROGRAMS"),
+        (dict(programs=[]), "at least one ling3 family program"),
+        (dict(programs=[dict(family="ling32")]), "at least one ling3 family program"),
+    ):
         write_json(path, dict(manifest, **mismatch))
-        with pytest.raises(ValueError, match="SM120 Ling PROGRAMS"):
+        with pytest.raises(ValueError, match=reason):
             package.verify_rtx(path)
-        with pytest.raises(ValueError, match="SM120 Ling PROGRAMS"):
+        with pytest.raises(ValueError, match=reason):
             package.package_rtx(path, tmp_path)
     write_json(path, manifest)
     assert package.verify_rtx(path) == kit

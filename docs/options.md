@@ -19,7 +19,10 @@ K4 and two-RTX FP8 inventories. Select `--scope ling3-export` or
 The coordinator checks that its SM120 `PROGRAMS.json` and RTX banks use the
 same pinned SparkInfer revision. Ling remains planned pending release qualification.
 Use `RTX_GPUS=2` for TP2. The official FP8 golden passed on one and two RTX
-with four Sparks, and the EXL3 K4 golden passed on one RTX with four Sparks.
+with four Sparks. On one RTX with four Sparks, EXL3 K4 passed the 1,000-row
+golden check with a prefill split at row 448. Splitting an 8,300-row prompt
+at row 4,096 produced different logits and recurrent state from a single
+prefill call (#1023). SparkInfer `0698703c9bed` lacks the fix for this case.
 
 `CUTEAFD_EXPORT_MEMORY` (unset by default; no behavior change when unset outside managed durable jobs) is an
 opt-in coordinator-only hard memory cap for `./build.sh`'s CPU-only AOT export
