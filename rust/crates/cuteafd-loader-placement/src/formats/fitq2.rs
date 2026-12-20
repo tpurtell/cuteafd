@@ -22,7 +22,7 @@ use cuteafd_loader_io::{
         },
         fitq2::{
             check_n64_major_geometry, check_slice, fitq2_marker_tile_bytes, is_low_fitq2_marker,
-            is_packed_fitq2_marker, sign_bitset_bytes, tile_word_transform, Kind, Manifest, Record,
+            is_packed_fitq2_marker, tile_word_transform, Kind, Manifest, Record,
             TileWordTransform,
         },
     },
@@ -333,7 +333,12 @@ pub struct DenseProjectionStaging {
     pub input_signs_bytes: usize,
     pub output_signs_bytes: usize,
     pub resident_bytes: usize,
-    /// Peak bounded host buffer needed while streaming this projection (not resident).
+    /// Staged-order peak transient host staging bytes when streaming this projection alone
+    /// (monotonic scratch watermarks + `sign_in` evicted before tile scratch; not resident).
+    /// Under allocator-exact `Vec` heap capacities (`reserve_exact` on cleared scratch buffers
+    /// and exact-sized `vec![0u8; 2 * k]` sign vectors), runtime `peak_transient_bytes` stays
+    /// `<=` this staged-order bound. For a multi-projection batch sharing `sign_in` records,
+    /// use [`dense_batch_peak_transient_bytes`].
     pub transient_staging_bytes: usize,
 }
 
@@ -479,31 +484,11 @@ pub fn plan_dense_projection(
         .and_then(|v| v.checked_add(output_signs_bytes))
         .context("FITQ 2.0 dense resident extent overflow")?;
 
-    // Bounded per-block streaming scratch plus one live unpacked `sign_in` entry:
-    // never a full-matrix host copy.
-    let (read_scratch, work_scratch) = dense_projection_scratch_bounds(
-        tile_transform,
-        side,
-        local_k,
-        tbytes,
-        row_scales_bytes,
-        output_signs_bytes,
-        sign_bitset_bytes(k)?,
-        sign_bitset_bytes(n)?,
-    )?;
-    let sign_cache_entry = k
-        .checked_mul(2)
-        .context("FITQ 2.0 dense sign cache extent overflow")?;
-    let transient_staging_bytes = read_scratch
-        .checked_add(work_scratch)
-        .and_then(|v| v.checked_add(sign_cache_entry))
-        .context("FITQ 2.0 dense transient staging overflow")?;
-
     let stem = record_name
         .strip_suffix(".weight")
         .unwrap_or(record_name)
         .to_owned();
-    Ok(DenseProjectionStaging {
+    let mut plan = DenseProjectionStaging {
         record_name: record_name.to_owned(),
         stem,
         marker: *marker,
@@ -527,8 +512,13 @@ pub fn plan_dense_projection(
         input_signs_bytes,
         output_signs_bytes,
         resident_bytes,
-        transient_staging_bytes,
-    })
+        transient_staging_bytes: 0,
+    };
+    plan.transient_staging_bytes = usize::try_from(dense_batch_peak_transient_bytes(
+        std::slice::from_ref(&plan),
+    )?)
+    .context("FITQ 2.0 dense transient staging overflow")?;
+    Ok(plan)
 }
 
 /// Plan staged dense FITQ 2.0 descriptors for every active core projection on `rank` of `ranks`.
@@ -707,7 +697,10 @@ pub struct RoutedLayerStaging {
     pub descriptor_bytes: u64,
     pub arena_alignment_bytes: u64,
     pub arena_bytes: u64,
-    /// Peak transient host buffer for streaming one expert projection (not resident).
+    /// Staged-order peak transient host staging bytes across this routed layer's projection
+    /// sequence (monotonic scratch watermarks + `SignUnpackCache` insertion and post-last-use
+    /// eviction in `stage_routed_layer` order; not resident). Under allocator-exact `Vec` heap
+    /// capacities, runtime `peak_transient_bytes` stays `<=` this staged-order bound.
     pub transient_expert_staging_bytes: u64,
 }
 
@@ -758,29 +751,116 @@ impl RoutedLayerStaging {
 /// runtime streaming loader (`cuteafd_daemon_shared::shared::fitq2_staging`).
 pub const EXACT_STREAM_CHUNK_BYTES: usize = 4 << 20;
 
-fn dense_projection_scratch_bounds(
+/// Simulates monotonic `(read_buf, work_buf)` scratch watermarks alongside `SignUnpackCache`
+/// insertion and immediate post-last-use eviction in the exact execution order of
+/// `cuteafd_daemon_shared::shared::fitq2_staging::{stage_dense_projections, stage_routed_layer}`.
+///
+/// Under allocator-exact `Vec` heap capacities (`reserve_exact` on cleared scratch buffers and
+/// exact-sized `vec![0u8; 2 * k]` sign buffers), runtime `peak_transient_bytes` stays `<=` this
+/// staged-order bound (and matches it whenever `Vec::capacity()` equals requested lengths).
+#[derive(Default)]
+struct StagingPeakSimulator<'a> {
+    remaining_signs: BTreeMap<&'a str, usize>,
+    live_signs: BTreeMap<&'a str, usize>,
+    read_cap: usize,
+    work_cap: usize,
+    live_sign_bytes: usize,
+    peak_bytes: usize,
+}
+
+impl<'a> StagingPeakSimulator<'a> {
+    fn new(sign_keys: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut remaining_signs = BTreeMap::<&'a str, usize>::new();
+        for key in sign_keys {
+            *remaining_signs.entry(key).or_default() += 1;
+        }
+        Self {
+            remaining_signs,
+            ..Self::default()
+        }
+    }
+
+    fn record_live(&mut self) -> Result<()> {
+        let live = self
+            .read_cap
+            .checked_add(self.work_cap)
+            .and_then(|v| v.checked_add(self.live_sign_bytes))
+            .context("FITQ 2.0 transient staging peak overflow")?;
+        self.peak_bytes = self.peak_bytes.max(live);
+        Ok(())
+    }
+
+    fn request_buffers(&mut self, read_len: usize, work_len: usize) -> Result<()> {
+        self.read_cap = self.read_cap.max(read_len);
+        self.work_cap = self.work_cap.max(work_len);
+        self.record_live()
+    }
+
+    fn use_and_maybe_evict_sign(
+        &mut self,
+        sign_key: &'a str,
+        global_k: usize,
+        in_bits_len: usize,
+    ) -> Result<()> {
+        let entry_bytes = global_k
+            .checked_mul(2)
+            .context("FITQ 2.0 sign cache extent overflow")?;
+        if let Some(&existing) = self.live_signs.get(sign_key) {
+            ensure!(
+                existing == entry_bytes,
+                "FITQ 2.0 sign record {sign_key} extent mismatch ({existing} vs {entry_bytes})"
+            );
+        } else {
+            self.request_buffers(in_bits_len, 0)?;
+            self.live_signs.insert(sign_key, entry_bytes);
+            self.live_sign_bytes = self
+                .live_sign_bytes
+                .checked_add(entry_bytes)
+                .context("FITQ 2.0 live sign cache bytes overflow")?;
+        }
+        self.record_live()?;
+        let rem = self
+            .remaining_signs
+            .get_mut(sign_key)
+            .with_context(|| format!("FITQ 2.0 missing precomputed sign count for {sign_key}"))?;
+        *rem -= 1;
+        if *rem == 0 {
+            if let Some(removed) = self.live_signs.remove(sign_key) {
+                self.live_sign_bytes -= removed;
+            }
+            self.record_live()?;
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<u64> {
+        ensure!(
+            self.live_signs.is_empty() && self.live_sign_bytes == 0,
+            "FITQ 2.0 transient simulator ended with unreleased sign cache entries"
+        );
+        Ok(self.peak_bytes as u64)
+    }
+}
+
+fn dense_tile_scratch_extents(
     tile_transform: DenseTileTransform,
     side: TrellisSide,
     local_k: usize,
     tile_bytes: usize,
-    row_scales_bytes: usize,
-    output_signs_bytes: usize,
-    in_bits_bytes: usize,
-    out_bits_bytes: usize,
 ) -> Result<(usize, usize)> {
-    let (tile_read_bytes, tile_work_bytes) = match tile_transform {
+    match tile_transform {
         DenseTileTransform::Plain8LaneOrder => match side {
             // One N128 strip (`128 * local_k`) assembled from 16-row reads (`16 * local_k`).
-            TrellisSide::Output => (
+            TrellisSide::Output => Ok((
                 16usize
                     .checked_mul(local_k)
                     .context("FITQ 2.0 plain8 read strip overflow")?,
                 128usize
                     .checked_mul(local_k)
                     .context("FITQ 2.0 plain8 work strip overflow")?,
-            ),
+            )),
             // One (K128, N128) block (`128 * 128`) + 16-row x 128-col read strip (`2048`).
-            TrellisSide::Input => (16 * 128, 128 * 128),
+            TrellisSide::Input => Ok((16 * 128, 64 * 256)),
         },
         DenseTileTransform::Planar
         | DenseTileTransform::Fq4StagedOrder
@@ -794,80 +874,90 @@ fn dense_projection_scratch_bounds(
                     .checked_mul(tile_bytes)
                     .context("FITQ 2.0 packed work block overflow")?,
             };
-            (eight_tiles, work_tiles)
-        }
-    };
-    let read_scratch = tile_read_bytes
-        .max(row_scales_bytes)
-        .max(in_bits_bytes)
-        .max(out_bits_bytes);
-    let work_scratch = tile_work_bytes.max(output_signs_bytes);
-    Ok((read_scratch, work_scratch))
-}
-
-fn peak_live_sign_cache_bytes<'a>(records: &[(&'a str, usize)]) -> Result<usize> {
-    let mut remaining = BTreeMap::<&'a str, usize>::new();
-    for &(key, _) in records {
-        *remaining.entry(key).or_default() += 1;
-    }
-    let mut live = BTreeMap::<&'a str, usize>::new();
-    let mut live_bytes = 0usize;
-    let mut peak_bytes = 0usize;
-    for &(key, global_k) in records {
-        if !live.contains_key(key) {
-            let entry_bytes = global_k
-                .checked_mul(2)
-                .context("FITQ 2.0 sign cache extent overflow")?;
-            live.insert(key, entry_bytes);
-            live_bytes = live_bytes
-                .checked_add(entry_bytes)
-                .context("FITQ 2.0 live sign cache bytes overflow")?;
-            peak_bytes = peak_bytes.max(live_bytes);
-        }
-        let rem = remaining.get_mut(key).expect("counted sign_in key");
-        *rem -= 1;
-        if *rem == 0 {
-            if let Some(entry_bytes) = live.remove(key) {
-                live_bytes -= entry_bytes;
-            }
+            Ok((eight_tiles, work_tiles))
         }
     }
-    Ok(peak_bytes)
 }
 
-/// Exact peak transient host staging bytes across a batch of dense projections sharing
-/// one bounded scratch (`max_read + max_work`) and one post-last-use-evicting sign cache.
+/// Staged-order peak transient host staging bytes across a batch of dense projections
+/// executed in slice order by `stage_dense_projections`.
+///
+/// Faithfully simulates monotonic `(read_buf, work_buf)` scratch watermarks alongside
+/// `SignUnpackCache` insertion and immediate post-last-use eviction in the exact order
+/// `stage_dense_projections` runs (`suh` + last-use evict -> `svh` -> tile blocks ->
+/// per-band `s_row`). Under allocator-exact `Vec` heap capacities, runtime
+/// `peak_transient_bytes` stays `<=` this staged-order bound.
 pub fn dense_batch_peak_transient_bytes(dense: &[DenseProjectionStaging]) -> Result<u64> {
     if dense.is_empty() {
         return Ok(0);
     }
-    let mut max_read = 0usize;
-    let mut max_work = 0usize;
-    let mut sign_uses = Vec::with_capacity(dense.len());
+    let mut sim = StagingPeakSimulator::new(dense.iter().map(|d| d.sign_in_record.as_str()));
     for d in dense {
         let in_bits = usize::try_from(d.in_signs_part.byte_length)
             .context("FITQ 2.0 dense in_signs extent overflow")?;
         let out_bits = usize::try_from(d.out_signs_part.byte_length)
             .context("FITQ 2.0 dense out_signs extent overflow")?;
-        let (read_scratch, work_scratch) = dense_projection_scratch_bounds(
-            d.tile_transform,
-            d.side,
-            d.local_shape[1],
-            d.tile_bytes,
-            d.row_scales_bytes,
-            d.output_signs_bytes,
-            in_bits,
-            out_bits,
-        )?;
-        max_read = max_read.max(read_scratch);
-        max_work = max_work.max(work_scratch);
-        sign_uses.push((d.sign_in_record.as_str(), d.global_shape[1]));
+        // Step 1: input signs (`suh`), evicted immediately after last planned use.
+        sim.use_and_maybe_evict_sign(&d.sign_in_record, d.global_shape[1], in_bits)?;
+        // Step 2: output signs (`svh`).
+        sim.request_buffers(out_bits, d.output_signs_bytes)?;
+        // Step 3: weight tiles (per output band).
+        if !d.output_bands.is_empty() {
+            let (tile_read, tile_work) = dense_tile_scratch_extents(
+                d.tile_transform,
+                d.side,
+                d.local_shape[1],
+                d.tile_bytes,
+            )?;
+            sim.request_buffers(tile_read, tile_work)?;
+        }
+        // Step 4: tail FP32 `s_row` streamed per output band.
+        for band in &d.output_bands {
+            let band_bytes = band
+                .len()
+                .checked_mul(4)
+                .context("FITQ 2.0 dense s_row band extent overflow")?;
+            sim.request_buffers(band_bytes, 0)?;
+        }
     }
-    let peak_signs = peak_live_sign_cache_bytes(&sign_uses)?;
-    Ok(max_read
-        .checked_add(max_work)
-        .and_then(|v| v.checked_add(peak_signs))
-        .context("FITQ 2.0 dense batch transient staging overflow")? as u64)
+    sim.finish()
+}
+
+/// Staged-order peak transient host staging bytes across routed expert projections
+/// executed in slice order by `stage_routed_layer`.
+///
+/// Faithfully simulates monotonic `(read_buf, work_buf)` scratch watermarks alongside
+/// `SignUnpackCache` insertion and immediate post-last-use eviction in the exact order
+/// `stage_routed_layer` runs (weight tiles -> `s_row` -> `sign_in` + last-use evict ->
+/// `out_signs`). Under allocator-exact `Vec` heap capacities, runtime
+/// `peak_transient_bytes` stays `<=` this staged-order bound.
+pub fn routed_projections_peak_transient_bytes(
+    projections: &[RoutedProjectionSource],
+) -> Result<u64> {
+    if projections.is_empty() {
+        return Ok(0);
+    }
+    let mut sim = StagingPeakSimulator::new(projections.iter().map(|p| p.sign_in_record.as_str()));
+    for proj in projections {
+        let row_bytes = proj
+            .n_tile_range
+            .len()
+            .checked_mul(proj.tile_bytes)
+            .context("FITQ 2.0 routed tile row extent overflow")?;
+        let in_bits = usize::try_from(proj.in_signs_part.byte_length)
+            .context("FITQ 2.0 routed in_signs extent overflow")?;
+        let out_bits = usize::try_from(proj.out_signs_part.byte_length)
+            .context("FITQ 2.0 routed out_signs extent overflow")?;
+        // 3a. Weight tiles (one k16 row read + one expert projection work buffer).
+        sim.request_buffers(row_bytes, proj.tiles_bytes)?;
+        // 3b. FP32 row scales (`s_row`).
+        sim.request_buffers(proj.row_scales_bytes, 0)?;
+        // 3c. Input signs (`sign_in`), evicted immediately after last planned use.
+        sim.use_and_maybe_evict_sign(&proj.sign_in_record, proj.global_shape[1], in_bits)?;
+        // 3d. Output signs (`out_signs`).
+        sim.request_buffers(out_bits, proj.output_signs_bytes)?;
+    }
+    sim.finish()
 }
 
 /// Active non-quantized (`Kind::Exact`) tensor staged zero-copy into device/host storage.
@@ -1510,31 +1600,9 @@ pub fn plan_routed_layer_staging(
         }
     }
 
-    // Exact peak transient staging: bounded shared scratch (`max_read + max_work`)
-    // plus peak simultaneously live `SignUnpackCache` entries under post-last-use eviction.
-    let mut max_read = 0usize;
-    let mut max_work = 0usize;
-    let mut sign_uses = Vec::with_capacity(projections.len());
-    for proj in &projections {
-        let one_row = (proj.local_shape[0] / 16) * proj.tile_bytes;
-        let in_bits = usize::try_from(proj.in_signs_part.byte_length)
-            .context("FITQ 2.0 routed in_signs extent overflow")?;
-        let out_bits = usize::try_from(proj.out_signs_part.byte_length)
-            .context("FITQ 2.0 routed out_signs extent overflow")?;
-        max_read = max_read
-            .max(one_row)
-            .max(proj.row_scales_bytes)
-            .max(in_bits)
-            .max(out_bits);
-        max_work = max_work.max(proj.tiles_bytes).max(proj.output_signs_bytes);
-        sign_uses.push((proj.sign_in_record.as_str(), proj.global_shape[1]));
-    }
-    let peak_sign_bytes = peak_live_sign_cache_bytes(&sign_uses)?;
-    let transient_expert_staging_bytes = max_read
-        .checked_add(max_work)
-        .and_then(|v| v.checked_add(peak_sign_bytes))
-        .context("FITQ 2.0 routed transient staging overflow")?
-        as u64;
+    // Staged-order peak transient staging simulating monotonic scratch watermarks plus
+    // `SignUnpackCache` insertion and post-last-use eviction in `stage_routed_layer` order.
+    let transient_expert_staging_bytes = routed_projections_peak_transient_bytes(&projections)?;
 
     let total_rotation_arena_bytes =
         (gate_suh_bytes + up_suh_bytes + down_svh_bytes + inter_rot_bytes) as u64;
@@ -1630,7 +1698,9 @@ pub struct ResidentAccounting {
     /// Strictly zero: no unattributed resident bytes are allowed.
     pub other_bytes: u64,
     pub total_resident_bytes: u64,
-    /// Peak transient host staging buffer across dense and routed loads (excluded from resident).
+    /// Staged-order peak transient host staging bytes across exact, dense, and routed passes
+    /// (excluded from resident). Under allocator-exact `Vec` heap capacities, runtime
+    /// `peak_transient_bytes` stays `<=` this staged-order bound.
     pub peak_transient_staging_bytes: u64,
 }
 
@@ -1677,9 +1747,6 @@ pub fn resident_accounting(
         let layout = dense_staging_arena_layout("fitq2/dense", dense)?;
         for d in dense {
             acc.dense_matrix_bytes.accumulate(&d.matrix_bytes())?;
-            acc.peak_transient_staging_bytes = acc
-                .peak_transient_staging_bytes
-                .max(d.transient_staging_bytes as u64);
         }
         acc.peak_transient_staging_bytes = acc
             .peak_transient_staging_bytes
@@ -2383,6 +2450,133 @@ mod tests {
         assert_eq!(
             large_acc.peak_transient_staging_bytes,
             EXACT_STREAM_CHUNK_BYTES as u64
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn staged_order_transient_peak_simulates_eviction_before_tiles_and_batch_order() -> Result<()> {
+        use cuteafd_loader_io::formats::fitq2::fixture::{
+            generate_custom_checkpoint, FixtureLinearSpec,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let signs = [
+            ("s.large_k", 1024usize, 0i64, 0usize),
+            ("s.shared", 256, 0, 0),
+            ("s.routed_mlp", 128, 1, 0),
+            ("s.routed_e0_down", 256, 1, 0),
+            ("s.routed_e1_down", 256, 1, 0),
+        ];
+        let lin = |record_name: &str, layer: i64, shape: [usize; 2], code: &str, sign_in: &str| {
+            FixtureLinearSpec {
+                record_name: record_name.into(),
+                layer,
+                role: "proj".into(),
+                shape,
+                code: code.into(),
+                sign_in: sign_in.into(),
+                shard: 0,
+            }
+        };
+        let linears = vec![
+            // Single-projection case A (sign-unpack dominated): fq4 [128, 1024]
+            // Step 1: in_bits (128) + sign_in (2048) = 2176 -> evict sign_in ->
+            // Step 3: tile_read (1024) + tile_work (1024) = 2048 (never 2048 + 2048 = 4096!).
+            lin("model.layers.0.self_attn.solo_fq4.weight", 0, [128, 1024], "fq4", "s.large_k"),
+            // Shared-sign pair: plain8 [128, 256] (read=4096, work=32768) + fq4 [128, 256] (read=1024, work=1024).
+            lin("model.layers.0.self_attn.p8.weight", 0, [128, 256], "plain8", "s.shared"),
+            lin("model.layers.0.self_attn.q4.weight", 0, [128, 256], "fq4", "s.shared"),
+            // Mixed-tier routed layer: e0=fq4, e1=fq6 (hidden=128, intermediate=256).
+            // `s.routed_mlp` (256B) is evicted at `e1.up` BEFORE `e1.down` allocates `s.routed_e1_down` (512B),
+            // so `e1`'s larger fq6 scratch (3072 + 24576) never coexists with BOTH sign records (256 + 512 = 768)!
+            lin("model.layers.1.mlp.experts.0.gate_proj.weight", 1, [256, 128], "fq4", "s.routed_mlp"),
+            lin("model.layers.1.mlp.experts.0.up_proj.weight", 1, [256, 128], "fq4", "s.routed_mlp"),
+            lin("model.layers.1.mlp.experts.0.down_proj.weight", 1, [128, 256], "fq4", "s.routed_e0_down"),
+            lin("model.layers.1.mlp.experts.1.gate_proj.weight", 1, [256, 128], "fq6", "s.routed_mlp"),
+            lin("model.layers.1.mlp.experts.1.up_proj.weight", 1, [256, 128], "fq6", "s.routed_mlp"),
+            lin("model.layers.1.mlp.experts.1.down_proj.weight", 1, [128, 256], "fq6", "s.routed_e1_down"),
+        ];
+        generate_custom_checkpoint(d, 1, 2, Some(Some(128)), &signs, &linears, &[]);
+        let view = CheckpointView::select(d, CoreView::Original)?;
+        let manifest = view.fitq2().unwrap();
+
+        let solo_fq4 = plan_dense_projection(
+            manifest,
+            "model.layers.0.self_attn.solo_fq4.weight",
+            TrellisSide::Output,
+            0,
+            1,
+            None,
+        )?;
+        assert_eq!(solo_fq4.transient_staging_bytes, 128 + 2048);
+        assert_eq!(
+            dense_batch_peak_transient_bytes(std::slice::from_ref(&solo_fq4))?,
+            128 + 2048
+        );
+        assert_eq!(
+            resident_accounting(&[], std::slice::from_ref(&solo_fq4), &[])?
+                .peak_transient_staging_bytes,
+            128 + 2048
+        );
+
+        let p8 = plan_dense_projection(
+            manifest,
+            "model.layers.0.self_attn.p8.weight",
+            TrellisSide::Output,
+            0,
+            1,
+            None,
+        )?;
+        let q4 = plan_dense_projection(
+            manifest,
+            "model.layers.0.self_attn.q4.weight",
+            TrellisSide::Output,
+            0,
+            1,
+            None,
+        )?;
+        // Single plain8 projection evicts `s.shared` (512B) before allocating 4096 + 32768 tiles.
+        assert_eq!(p8.transient_staging_bytes, 4096 + 32768);
+        assert_eq!(
+            dense_batch_peak_transient_bytes(std::slice::from_ref(&p8))?,
+            4096 + 32768
+        );
+        assert_eq!(
+            resident_accounting(&[], std::slice::from_ref(&p8), &[])?
+                .peak_transient_staging_bytes,
+            4096 + 32768
+        );
+
+        // Shared-sign order sensitivity:
+        // - [p8, q4]: `s.shared` (512B) stays live across p8's 4096 + 32768 tiles -> 37376.
+        // - [q4, p8]: `s.shared` is evicted at p8 step 1 BEFORE p8 allocates 4096 + 32768 tiles -> 36864.
+        let p8_first = [p8.clone(), q4.clone()];
+        let q4_first = [q4, p8];
+        assert_eq!(
+            dense_batch_peak_transient_bytes(&p8_first)?,
+            4096 + 32768 + 512
+        );
+        assert_eq!(
+            resident_accounting(&[], &p8_first, &[])?.peak_transient_staging_bytes,
+            4096 + 32768 + 512
+        );
+        assert_eq!(dense_batch_peak_transient_bytes(&q4_first)?, 4096 + 32768);
+        assert_eq!(
+            resident_accounting(&[], &q4_first, &[])?.peak_transient_staging_bytes,
+            4096 + 32768
+        );
+
+        // Mixed-tier routed layer: e0=fq4 (max row 2048, tiles 16384), e1=fq6 (max row 3072, tiles 24576).
+        // `e1.down` runs after `s.routed_mlp` (256B) was evicted at `e1.up`, so peak is
+        // `3072 + 24576 + 512 = 28160` (NOT `3072 + 24576 + 256 + 512 = 28416`!).
+        let routed = plan_routed_staging(&view, 1, 0, false, true, ExpertTileOrder::InputMajor)?;
+        let l1 = &routed["model.layers.1.mlp"];
+        assert_eq!(l1.transient_expert_staging_bytes, 3072 + 24576 + 512);
+        assert_eq!(
+            resident_accounting(&[], &[], &[l1])?.peak_transient_staging_bytes,
+            3072 + 24576 + 512
         );
         Ok(())
     }

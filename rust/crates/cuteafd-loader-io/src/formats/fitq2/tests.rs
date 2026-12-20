@@ -855,4 +855,87 @@ fn sign_unpack_cache_eviction_and_live_capacity_accounting() {
     assert_eq!(cache.cached_records(), 0);
     assert_eq!(cache.live_bytes(), 0);
     assert_eq!(cache.peak_live_bytes(), 1536);
+    cache.assert_running_counters_match_entries();
+}
+
+#[test]
+fn sign_unpack_cache_running_counters_match_entries_across_insert_overwrite_evict_clear() {
+    let mut cache = SignUnpackCache::new();
+    cache.assert_running_counters_match_entries();
+
+    // 1. Insert via `get_or_unpack` + cache hit.
+    let bits_a = vec![0x11u8; 32]; // 256 signs -> 512B
+    let bits_b = vec![0x22u8; 64]; // 512 signs -> 1024B
+    cache.get_or_unpack("a", 256, || Ok(bits_a.as_slice())).unwrap();
+    cache.assert_running_counters_match_entries();
+    cache.get_or_unpack("a", 256, || -> anyhow::Result<&[u8]> { unreachable!() }).unwrap();
+    cache.assert_running_counters_match_entries();
+    cache.get_or_unpack("b", 512, || Ok(bits_b.as_slice())).unwrap();
+    cache.assert_running_counters_match_entries();
+    assert_eq!(cache.cached_bytes(), 1536);
+    assert_eq!(cache.live_capacity_bytes(), 1536);
+
+    // 2. Insert a vector with excess heap capacity (capacity > len) to verify len vs capacity tracking.
+    let mut oversized = Vec::with_capacity(2048);
+    oversized.resize(512, 0x3C);
+    let oversized_cap = oversized.capacity();
+    assert!(oversized_cap >= 2048);
+    cache.insert_raw_for_test("c", oversized).unwrap();
+    cache.assert_running_counters_match_entries();
+    assert_eq!(cache.cached_bytes(), 1536 + 512);
+    assert_eq!(cache.live_capacity_bytes(), 1536 + oversized_cap);
+    assert_eq!(cache.live_bytes(), 1536 + oversized_cap);
+    assert_eq!(cache.peak_live_bytes(), 1536 + oversized_cap);
+
+    // 3. Overwrite existing key with a smaller vector (and then with a larger vector).
+    let mut smaller = Vec::with_capacity(256);
+    smaller.resize(128, 0x00);
+    let smaller_cap = smaller.capacity();
+    cache.insert_raw_for_test("c", smaller).unwrap();
+    cache.assert_running_counters_match_entries();
+    assert_eq!(cache.cached_bytes(), 1536 + 128);
+    assert_eq!(cache.live_capacity_bytes(), 1536 + smaller_cap);
+    assert_eq!(cache.peak_live_bytes(), 1536 + oversized_cap);
+
+    let mut larger = Vec::with_capacity(4096);
+    larger.resize(1024, 0xBC);
+    let larger_cap = larger.capacity();
+    cache.insert_raw_for_test("b", larger).unwrap();
+    cache.assert_running_counters_match_entries();
+    assert_eq!(cache.cached_bytes(), 512 + 1024 + 128);
+    assert_eq!(cache.live_capacity_bytes(), 512 + larger_cap + smaller_cap);
+    assert_eq!(cache.peak_live_bytes(), 512 + larger_cap + smaller_cap);
+
+    // 4. Evict present & absent keys, re-insert after evict, then clear().
+    assert!(cache.evict("b"));
+    cache.assert_running_counters_match_entries();
+    assert!(!cache.evict("b"));
+    assert!(!cache.evict("missing"));
+    cache.assert_running_counters_match_entries();
+    cache.get_or_unpack("b", 512, || Ok(bits_b.as_slice())).unwrap();
+    cache.assert_running_counters_match_entries();
+    cache.clear();
+    cache.assert_running_counters_match_entries();
+    assert_eq!(cache.cached_records(), 0);
+    assert_eq!(cache.cached_bytes(), 0);
+    assert_eq!(cache.live_capacity_bytes(), 0);
+    assert_eq!(cache.live_bytes(), 0);
+    assert_eq!(cache.peak_live_bytes(), 512 + larger_cap + smaller_cap);
+
+    // 5. Many-record sequence verifying O(1) incremental counters stay exact across 1024 records.
+    let bits_small = vec![0x5Au8; 16]; // 128 signs -> 256B
+    let mut bulk = SignUnpackCache::new();
+    for i in 0..1024usize {
+        let key = format!("shared.{i}");
+        bulk.get_or_unpack(&key, 128, || Ok(bits_small.as_slice())).unwrap();
+        assert_eq!(bulk.live_capacity_bytes(), (i + 1) * 256);
+    }
+    bulk.assert_running_counters_match_entries();
+    for i in 0..1024usize {
+        let key = format!("shared.{i}");
+        assert!(bulk.evict(&key));
+        assert_eq!(bulk.live_capacity_bytes(), (1023 - i) * 256);
+    }
+    bulk.assert_running_counters_match_entries();
+    assert_eq!(bulk.peak_live_bytes(), 1024 * 256);
 }

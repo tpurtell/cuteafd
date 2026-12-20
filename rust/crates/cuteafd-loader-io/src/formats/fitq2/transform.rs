@@ -393,12 +393,40 @@ pub struct SignUnpackCache {
     entries: BTreeMap<String, Vec<u8>>,
     unique_unpacks: usize,
     cache_hits: usize,
+    cached_bytes: usize,
+    live_capacity_bytes: usize,
     peak_live_bytes: usize,
 }
 
 impl SignUnpackCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn insert_entry(
+        &mut self,
+        record_key: String,
+        unpacked: Vec<u8>,
+    ) -> Result<(), Fitq2TransformError> {
+        let new_len = unpacked.len();
+        let new_cap = unpacked.capacity();
+        let (prev_len, prev_cap) = self
+            .entries
+            .get(&record_key)
+            .map_or((0, 0), |v| (v.len(), v.capacity()));
+        let next_cached = (self.cached_bytes - prev_len)
+            .checked_add(new_len)
+            .ok_or(Fitq2TransformError::Overflow("cached sign bytes"))?;
+        let next_cap = (self.live_capacity_bytes - prev_cap)
+            .checked_add(new_cap)
+            .ok_or(Fitq2TransformError::Overflow("live sign capacity bytes"))?;
+        self.entries.insert(record_key, unpacked);
+        self.cached_bytes = next_cached;
+        self.live_capacity_bytes = next_cap;
+        self.peak_live_bytes = self.peak_live_bytes.max(self.live_capacity_bytes);
+        debug_assert!(self.cached_bytes <= self.live_capacity_bytes);
+        debug_assert!(self.peak_live_bytes >= self.live_capacity_bytes);
+        Ok(())
     }
 
     /// Whether `record_key` is currently retained in the cache.
@@ -429,9 +457,8 @@ impl SignUnpackCache {
         }
         let bits = load_bits()?;
         let unpacked = unpack_signs_f16(bits.as_ref(), n)?;
+        self.insert_entry(record_key.to_owned(), unpacked)?;
         self.unique_unpacks += 1;
-        self.entries.insert(record_key.to_owned(), unpacked);
-        self.peak_live_bytes = self.peak_live_bytes.max(self.live_capacity_bytes());
         Ok(self.entries[record_key].as_slice())
     }
 
@@ -457,7 +484,18 @@ impl SignUnpackCache {
 
     /// Evict `record_key` immediately after its last planned use, freeing its unpacked vector.
     pub fn evict(&mut self, record_key: &str) -> bool {
-        self.entries.remove(record_key).is_some()
+        if let Some(removed) = self.entries.remove(record_key) {
+            self.cached_bytes -= removed.len();
+            self.live_capacity_bytes -= removed.capacity();
+            debug_assert!(self.cached_bytes <= self.live_capacity_bytes);
+            if self.entries.is_empty() {
+                debug_assert_eq!(self.cached_bytes, 0);
+                debug_assert_eq!(self.live_capacity_bytes, 0);
+            }
+            true
+        } else {
+            false
+        }
     }
 
     pub fn unique_unpacks(&self) -> usize {
@@ -472,18 +510,19 @@ impl SignUnpackCache {
         self.entries.len()
     }
 
+    /// Total logical F16 byte length across all currently live cached sign vectors (O(1)).
     pub fn cached_bytes(&self) -> usize {
-        self.entries.values().map(Vec::len).sum()
+        self.cached_bytes
     }
 
-    /// Total allocated heap capacity across all currently live cached sign vectors.
+    /// Total allocated heap capacity across all currently live cached sign vectors (O(1)).
     pub fn live_capacity_bytes(&self) -> usize {
-        self.entries.values().map(Vec::capacity).sum()
+        self.live_capacity_bytes
     }
 
-    /// Alias for [`Self::live_capacity_bytes`]: real live transient bytes held by this cache.
+    /// Alias for [`Self::live_capacity_bytes`]: real live transient bytes held by this cache (O(1)).
     pub fn live_bytes(&self) -> usize {
-        self.live_capacity_bytes()
+        self.live_capacity_bytes
     }
 
     /// Peak live heap byte capacity observed across this cache's lifetime.
@@ -494,6 +533,29 @@ impl SignUnpackCache {
     /// Explicitly release all transient unpacked sign vectors.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.cached_bytes = 0;
+        self.live_capacity_bytes = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_raw_for_test(
+        &mut self,
+        record_key: impl Into<String>,
+        unpacked: Vec<u8>,
+    ) -> Result<(), Fitq2TransformError> {
+        self.insert_entry(record_key.into(), unpacked)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_running_counters_match_entries(&self) {
+        let sum_len: usize = self.entries.values().map(Vec::len).sum();
+        let sum_cap: usize = self.entries.values().map(Vec::capacity).sum();
+        assert_eq!(self.cached_bytes, sum_len);
+        assert_eq!(self.live_capacity_bytes, sum_cap);
+        assert_eq!(self.cached_bytes(), sum_len);
+        assert_eq!(self.live_capacity_bytes(), sum_cap);
+        assert_eq!(self.live_bytes(), sum_cap);
+        assert!(self.peak_live_bytes >= sum_cap);
     }
 }
 

@@ -1087,8 +1087,9 @@ mod tests {
     use cuteafd_loader_placement::{
         formats::{
             fitq2::{
-                dense_batch_peak_transient_bytes, dense_staging_arena_layout, plan_dense_staging,
-                plan_exact_staging, plan_routed_staging, resident_accounting, RoutedWordTransform,
+                dense_batch_peak_transient_bytes, dense_staging_arena_layout,
+                plan_dense_projection, plan_dense_staging, plan_exact_staging, plan_routed_staging,
+                resident_accounting, RoutedWordTransform,
             },
             trellis_core::CoreSplit,
         },
@@ -1182,16 +1183,13 @@ mod tests {
                     // All 3 dense projections share `L0.in.attn`: unpacked ONCE, 2 cache hits!
                     assert_eq!(stats.unique_sign_unpacks, 1);
                     assert_eq!(stats.sign_cache_hits, 2);
-                    let max_planned_transient = plans
-                        .iter()
-                        .map(|p| p.transient_staging_bytes)
-                        .max()
-                        .unwrap();
+                    let planned_transient = dense_batch_peak_transient_bytes(&plans)?;
                     assert!(
-                        stats.peak_transient_bytes <= max_planned_transient,
-                        "dense transient {} exceeded planned bound {max_planned_transient}",
+                        stats.peak_transient_bytes as u64 <= planned_transient,
+                        "dense transient {} exceeded planned bound {planned_transient}",
                         stats.peak_transient_bytes
                     );
+                    assert_eq!(stats.peak_transient_bytes as u64, planned_transient);
 
                     for p in &plans {
                         let staged_trellis = sink.view_bytes(&format!("{}.trellis", p.stem))?;
@@ -1285,6 +1283,11 @@ mod tests {
                         "{prefix}: transient {} exceeded bound {}",
                         stats.peak_transient_bytes,
                         layer_plan.transient_expert_staging_bytes
+                    );
+                    assert_eq!(
+                        stats.peak_transient_bytes as u64,
+                        layer_plan.transient_expert_staging_bytes,
+                        "{prefix}: routed transient peak differed from staged-order plan"
                     );
                     if prefix == "model.layers.0.mlp" {
                         // 6 projections sharing 3 distinct sign_in records (L0.in.mlp x4, e0.down, e1.down).
@@ -1741,6 +1744,144 @@ mod tests {
             routed_stats.peak_transient_bytes as u64,
             layer_plan.transient_expert_staging_bytes
         );
+        Ok(())
+    }
+
+    #[test]
+    fn single_projection_eviction_before_tiles_and_shared_sign_order_match_runtime_peak()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let signs = [
+            ("s.large_k", 1024usize, 0i64, 0usize),
+            ("s.shared", 256, 0, 0),
+            ("s.routed_mlp", 128, 1, 0),
+            ("s.routed_e0_down", 256, 1, 0),
+            ("s.routed_e1_down", 256, 1, 0),
+        ];
+        let linears = vec![
+            // Single dense projection where Step 1 sign unpack (128 + 2048 = 2176) dominates
+            // and sign_in is evicted BEFORE Step 3 tiles (1024 + 1024 = 2048).
+            lin("model.layers.0.self_attn.solo_fq4.weight", 0, "solo", [128, 1024], "fq4", "s.large_k", 0),
+            // Shared-sign pair with asymmetric tile scratch sizes:
+            // plain8 [128, 256] (read=4096, work=32768) vs fq4 [128, 256] (read=1024, work=1024).
+            lin("model.layers.0.self_attn.p8.weight", 0, "p8", [128, 256], "plain8", "s.shared", 0),
+            lin("model.layers.0.self_attn.q4.weight", 0, "q4", [128, 256], "fq4", "s.shared", 0),
+            // Mixed-tier routed layer: e0=fq4 (2048 + 16384), e1=fq6 (3072 + 24576).
+            // `s.routed_mlp` (256B) is evicted at `e1.up` BEFORE `e1.down` unpacks `s.routed_e1_down` (512B).
+            lin("model.layers.1.mlp.experts.0.gate_proj.weight", 1, "gate", [256, 128], "fq4", "s.routed_mlp", 0),
+            lin("model.layers.1.mlp.experts.0.up_proj.weight", 1, "up", [256, 128], "fq4", "s.routed_mlp", 0),
+            lin("model.layers.1.mlp.experts.0.down_proj.weight", 1, "down", [128, 256], "fq4", "s.routed_e0_down", 0),
+            lin("model.layers.1.mlp.experts.1.gate_proj.weight", 1, "gate", [256, 128], "fq6", "s.routed_mlp", 0),
+            lin("model.layers.1.mlp.experts.1.up_proj.weight", 1, "up", [256, 128], "fq6", "s.routed_mlp", 0),
+            lin("model.layers.1.mlp.experts.1.down_proj.weight", 1, "down", [128, 256], "fq6", "s.routed_e1_down", 0),
+        ];
+        generate_custom_checkpoint(d, 1, 2, Some(Some(128)), &signs, &linears, &[]);
+        let view = CheckpointView::select(d, CoreView::Original)?;
+        let manifest = view.fitq2().unwrap();
+
+        let solo_fq4 = plan_dense_projection(
+            manifest,
+            "model.layers.0.self_attn.solo_fq4.weight",
+            TrellisSide::Output,
+            0,
+            1,
+            None,
+        )?;
+        let p8 = plan_dense_projection(
+            manifest,
+            "model.layers.0.self_attn.p8.weight",
+            TrellisSide::Output,
+            0,
+            1,
+            None,
+        )?;
+        let q4 = plan_dense_projection(
+            manifest,
+            "model.layers.0.self_attn.q4.weight",
+            TrellisSide::Output,
+            0,
+            1,
+            None,
+        )?;
+
+        // 1a. Single dense projection (sign-dominated): sign_in evicted before tiles -> 2176 (not 4096).
+        {
+            let batch = [solo_fq4.clone()];
+            let mut sink = HostArenaSink::new(dense_staging_arena_layout("solo_fq4", &batch)?);
+            let stats = stage_dense_projections(d, &batch, &mut sink)?;
+            sink.verify_complete()?;
+            let planned = dense_batch_peak_transient_bytes(&batch)?;
+            let acc = resident_accounting(&[], &batch, &[])?;
+            assert_eq!(stats.peak_transient_bytes, 128 + 2048);
+            assert_eq!(solo_fq4.transient_staging_bytes, stats.peak_transient_bytes);
+            assert_eq!(planned, stats.peak_transient_bytes as u64);
+            assert_eq!(acc.peak_transient_staging_bytes, stats.peak_transient_bytes as u64);
+        }
+
+        // 1b. Single dense projection (tile-dominated): sign_in evicted before 4096+32768 tiles -> 36864 (not 37376).
+        {
+            let batch = [p8.clone()];
+            let mut sink = HostArenaSink::new(dense_staging_arena_layout("solo_p8", &batch)?);
+            let stats = stage_dense_projections(d, &batch, &mut sink)?;
+            sink.verify_complete()?;
+            let planned = dense_batch_peak_transient_bytes(&batch)?;
+            let acc = resident_accounting(&[], &batch, &[])?;
+            assert_eq!(stats.peak_transient_bytes, 4096 + 32768);
+            assert_eq!(p8.transient_staging_bytes, stats.peak_transient_bytes);
+            assert_eq!(planned, stats.peak_transient_bytes as u64);
+            assert_eq!(acc.peak_transient_staging_bytes, stats.peak_transient_bytes as u64);
+        }
+
+        // 2a. Multi-projection shared-sign batch [p8, q4]: shared sign stays live during p8 tiles -> 37376.
+        {
+            let batch = [p8.clone(), q4.clone()];
+            let mut sink = HostArenaSink::new(dense_staging_arena_layout("p8_first", &batch)?);
+            let stats = stage_dense_projections(d, &batch, &mut sink)?;
+            sink.verify_complete()?;
+            let planned = dense_batch_peak_transient_bytes(&batch)?;
+            let acc = resident_accounting(&[], &batch, &[])?;
+            assert_eq!(stats.unique_sign_unpacks, 1);
+            assert_eq!(stats.sign_cache_hits, 1);
+            assert_eq!(stats.peak_transient_bytes, 4096 + 32768 + 512);
+            assert_eq!(planned, stats.peak_transient_bytes as u64);
+            assert_eq!(acc.peak_transient_staging_bytes, stats.peak_transient_bytes as u64);
+        }
+
+        // 2b. Multi-projection shared-sign batch [q4, p8]: shared sign evicted at p8 step 1 BEFORE p8 tiles -> 36864.
+        {
+            let batch = [q4, p8];
+            let mut sink = HostArenaSink::new(dense_staging_arena_layout("q4_first", &batch)?);
+            let stats = stage_dense_projections(d, &batch, &mut sink)?;
+            sink.verify_complete()?;
+            let planned = dense_batch_peak_transient_bytes(&batch)?;
+            let acc = resident_accounting(&[], &batch, &[])?;
+            assert_eq!(stats.unique_sign_unpacks, 1);
+            assert_eq!(stats.sign_cache_hits, 1);
+            assert_eq!(stats.peak_transient_bytes, 4096 + 32768);
+            assert_eq!(planned, stats.peak_transient_bytes as u64);
+            assert_eq!(acc.peak_transient_staging_bytes, stats.peak_transient_bytes as u64);
+        }
+
+        // 3. Mixed-tier routed layer (e0=fq4, e1=fq6): runtime peak matches staged-order plan & resident_accounting
+        //    at 3072 + 24576 + 512 = 28160 (strictly below naive max_read+max_work+peak_signs = 28416).
+        {
+            let routed = plan_routed_staging(&view, 1, 0, false, true, ExpertTileOrder::InputMajor)?;
+            let layer_plan = &routed["model.layers.1.mlp"];
+            let mut sink = HostArenaSink::new(layer_plan.arena_layout("routed/l1")?);
+            let stats = stage_routed_layer(d, layer_plan, &mut sink)?;
+            sink.verify_complete()?;
+            let acc = resident_accounting(&[], &[], &[layer_plan])?;
+            assert_eq!(stats.peak_transient_bytes, 3072 + 24576 + 512);
+            assert_eq!(
+                layer_plan.transient_expert_staging_bytes,
+                stats.peak_transient_bytes as u64
+            );
+            assert_eq!(
+                acc.peak_transient_staging_bytes,
+                stats.peak_transient_bytes as u64
+            );
+        }
         Ok(())
     }
 
