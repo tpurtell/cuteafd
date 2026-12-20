@@ -6471,6 +6471,209 @@ mod fitq2_native_tests {
                 );
             }
 
+            // Scan-bound regression coverage (Review #3779):
+            // (a) valid ELF64 with 1,024 program headers (at the MAX_ELF64_PHDRS cap) MUST pass;
+            // (b) 1,025 program headers and an oversized PN_XNUM count (sh0.sh_info=1025) MUST
+            //     fail with the count-limit diagnostic;
+            // (c) a second otherwise valid PT_DYNAMIC segment MUST fail with the duplicate
+            //     diagnostic.
+            {
+                let build_phdr_elf = |ph_count: usize, second_dynamic: bool, use_pn_xnum: bool| -> Vec<u8> {
+                    let ph_off: u64 = 64;
+                    let ph_bytes = ph_count * 56;
+                    let dyn_off = (ph_off as usize) + ph_bytes;
+                    let dyn_size: usize = 16;
+                    let sh_off = dyn_off + dyn_size;
+                    let file_len = if use_pn_xnum { sh_off + 64 } else { sh_off };
+                    let mut buf = vec![0u8; file_len];
+                    buf[0..4].copy_from_slice(b"\x7fELF");
+                    buf[4] = 2; // ELFCLASS64
+                    buf[5] = 1; // ELFDATA2LSB
+                    buf[6] = 1; // EV_CURRENT
+                    buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+                    buf[18..20].copy_from_slice(&HOST_ELF_MACHINE.to_le_bytes());
+                    buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+                    buf[32..40].copy_from_slice(&ph_off.to_le_bytes());
+                    if use_pn_xnum {
+                        buf[40..48].copy_from_slice(&(sh_off as u64).to_le_bytes());
+                    }
+                    buf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+                    buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+                    let e_phnum: u16 = if use_pn_xnum { 0xffff } else { ph_count as u16 };
+                    buf[56..58].copy_from_slice(&e_phnum.to_le_bytes());
+                    if use_pn_xnum {
+                        buf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+                        buf[60..62].copy_from_slice(&1u16.to_le_bytes()); // e_shnum
+                        // sh0.sh_info (offset 44..48 of section header 0) holds extended phnum.
+                        buf[sh_off + 44..sh_off + 48]
+                            .copy_from_slice(&(ph_count as u32).to_le_bytes());
+                    }
+                    let write_phdr = |b: &mut [u8], idx: usize, p_type: u32, p_flags: u32, off: u64, vaddr: u64, fsz: u64, msz: u64| {
+                        let base = (ph_off as usize) + idx * 56;
+                        b[base..base + 4].copy_from_slice(&p_type.to_le_bytes());
+                        b[base + 4..base + 8].copy_from_slice(&p_flags.to_le_bytes());
+                        b[base + 8..base + 16].copy_from_slice(&off.to_le_bytes());
+                        b[base + 16..base + 24].copy_from_slice(&vaddr.to_le_bytes());
+                        b[base + 24..base + 32].copy_from_slice(&vaddr.to_le_bytes());
+                        b[base + 32..base + 40].copy_from_slice(&fsz.to_le_bytes());
+                        b[base + 40..base + 48].copy_from_slice(&msz.to_le_bytes());
+                        b[base + 48..base + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+                    };
+                    // PT_LOAD covering [0, file_len)
+                    write_phdr(&mut buf, 0, 1, 5, 0, 0, file_len as u64, file_len as u64);
+                    // PT_DYNAMIC mapped cleanly at dyn_off inside PT_LOAD
+                    write_phdr(
+                        &mut buf,
+                        1,
+                        2,
+                        6,
+                        dyn_off as u64,
+                        dyn_off as u64,
+                        dyn_size as u64,
+                        dyn_size as u64,
+                    );
+                    if second_dynamic {
+                        write_phdr(
+                            &mut buf,
+                            2,
+                            2,
+                            6,
+                            dyn_off as u64,
+                            dyn_off as u64,
+                            dyn_size as u64,
+                            dyn_size as u64,
+                        );
+                    }
+                    // Remaining entries stay PT_NULL (0).
+                    buf
+                };
+
+                // (a) Positive control: 1,024 program headers passes both bank verify and plan.
+                let elf_1024 = build_phdr_elf(1024, false, false);
+                let bank_dir = tempfile::tempdir().unwrap();
+                let bank_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+                    bank_dir.path(),
+                    &nano_cfg,
+                    &nano_cat,
+                    &Fitq2BankFixtureOpts {
+                        rtx_worlds: vec![1],
+                        spark_worlds: vec![],
+                        include_mtp: true,
+                        ..Default::default()
+                    },
+                );
+                for rel_path in [
+                    "rtx-tp1/m4096/libcuteafd_exl3.so",
+                    "rtx-tp1/m4096/routes/libv41_exl3_routes.so",
+                ] {
+                    std::fs::write(
+                        bank_dir
+                            .path()
+                            .join("share/exl3")
+                            .join(&nano_pkg)
+                            .join(rel_path),
+                        &elf_1024,
+                    )
+                    .unwrap();
+                }
+                let req = Fitq2ProgramBankRequest {
+                    manifest_path: &bank_manifest,
+                    rtx_gpus: 1,
+                    sparks: 0,
+                    onboard_layers: nano_cfg.moe_blocks().len(),
+                    mtp: true,
+                    decode_rows: 64,
+                    prefill_rows: 4096,
+                    prefill_waves: 1,
+                    fitq_prefill: fitq_prefill::Request::Auto,
+                };
+                verify_fitq2_program_bank(&nano_cfg, &nano_cat, &req)
+                    .expect("valid 1024-phdr ELF64 DSO must pass verify_fitq2_program_bank");
+                let report = nano_input
+                    .plan(&make_plan_opts(1, 0, bank_manifest))
+                    .unwrap();
+                assert!(
+                    report.executable(),
+                    "valid 1024-phdr ELF64 DSO must produce executable plan, hints={:?}",
+                    report.hints
+                );
+
+                // (b)-(c) Negative cases: 1,025 phdrs, PN_XNUM=1,025 phdrs, duplicate PT_DYNAMIC.
+                let scan_bound_cases = [
+                    (
+                        "1025 program headers exceeds MAX_ELF64_PHDRS",
+                        build_phdr_elf(1025, false, false),
+                        "excessive ELF64 program header count 1025 (limit 1024)",
+                    ),
+                    (
+                        "PN_XNUM sh0.sh_info=1025 exceeds MAX_ELF64_PHDRS",
+                        build_phdr_elf(1025, false, true),
+                        "excessive ELF64 program header count 1025 (limit 1024)",
+                    ),
+                    (
+                        "duplicate valid PT_DYNAMIC segment",
+                        build_phdr_elf(3, true, false),
+                        "multiple ELF64 PT_DYNAMIC segments",
+                    ),
+                ];
+                for (lib_tag, rel_path) in [
+                    ("core libcuteafd_exl3.so", "rtx-tp1/m4096/libcuteafd_exl3.so"),
+                    (
+                        "packed routes/libv41_exl3_routes.so",
+                        "rtx-tp1/m4096/routes/libv41_exl3_routes.so",
+                    ),
+                ] {
+                    for (case_tag, payload, want_substr) in &scan_bound_cases {
+                        let bank_dir = tempfile::tempdir().unwrap();
+                        let bank_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+                            bank_dir.path(),
+                            &nano_cfg,
+                            &nano_cat,
+                            &Fitq2BankFixtureOpts {
+                                rtx_worlds: vec![1],
+                                spark_worlds: vec![],
+                                include_mtp: true,
+                                ..Default::default()
+                            },
+                        );
+                        std::fs::write(
+                            bank_dir
+                                .path()
+                                .join("share/exl3")
+                                .join(&nano_pkg)
+                                .join(rel_path),
+                            payload,
+                        )
+                        .unwrap();
+                        let req = Fitq2ProgramBankRequest {
+                            manifest_path: &bank_manifest,
+                            rtx_gpus: 1,
+                            sparks: 0,
+                            onboard_layers: nano_cfg.moe_blocks().len(),
+                            mtp: true,
+                            decode_rows: 64,
+                            prefill_rows: 4096,
+                            prefill_waves: 1,
+                            fitq_prefill: fitq_prefill::Request::Auto,
+                        };
+                        let tag = format!("{lib_tag}: {case_tag}");
+                        let err = verify_fitq2_program_bank(&nano_cfg, &nano_cat, &req)
+                            .expect_err(&format!("{tag}: verify_fitq2_program_bank must refuse"));
+                        let err_str = format!("{err:#}");
+                        assert!(
+                            err_str.contains(want_substr),
+                            "{tag}: expected {want_substr:?} in error, got {err_str}"
+                        );
+                        assert_plan_refused(
+                            &nano_input,
+                            &make_plan_opts(1, 0, bank_manifest),
+                            want_substr,
+                            &tag,
+                        );
+                    }
+                }
+            }
+
             // MTP export (`Nano 2xRTX`, where ONLY MTP loads `rtx-tp1/`): DSO built for the
             // other supported architecture (`EM_AARCH64` on x86-64) MUST fail closed on both
             // `libcuteafd_exl3.so` and `routes/libv41_exl3_routes.so`.
