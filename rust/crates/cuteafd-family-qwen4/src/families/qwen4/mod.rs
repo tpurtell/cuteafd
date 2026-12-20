@@ -13,6 +13,7 @@ pub mod engine;
 mod admission;
 mod engram;
 pub mod fitq2_startup;
+pub mod fitq2_weights;
 mod hybrid;
 mod programs;
 pub use programs::validate_manifest_packing_inventory;
@@ -1611,7 +1612,7 @@ pub fn open(args: &EngineArgs) -> Result<Opened> {
                 cuteafd_core::spark_reply::requested().prefill,
                 false,
             );
-            cuteafd_loader_qwen4::families::qwen4::fitq2::verify_program_bank(
+            let bank = cuteafd_loader_qwen4::families::qwen4::fitq2::verify_program_bank(
                 &catalog,
                 &topology,
                 &args.manifest,
@@ -1619,11 +1620,24 @@ pub fn open(args: &EngineArgs) -> Result<Opened> {
                 spark_reply,
                 &[],
             )?;
+            let staging = cuteafd_loader_qwen4::families::qwen4::fitq2::Qwen4Fitq2StagingPlan::build(
+                &view,
+                &catalog,
+                &topology,
+                None,
+                bank.resolved_prefill,
+                cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor,
+            )?;
+            staging.accounting.validate()?;
             anyhow::bail!(
-                "Qwen4 MoE native FITQ 2.0 CLI/catalog and {} Spark/RTX program-bank checks \
-                 passed (no MC fallback); memory-table admission, physical device budgets, and \
-                 native FITQ 2.0 weight staging/CUDA executor remain gated on #1061",
-                catalog.package_name()
+                "Qwen4 MoE native FITQ 2.0 CLI/catalog and {} Spark/RTX program-bank checks passed \
+                 (fitq_srow_bytes=4; #1061 streaming staging plan verified: {} resident, {} other, \
+                 {} transient peak; no MC fallback); memory-table admission, physical device budgets, \
+                 and live C5/C6/#1056 CUDA executor remain gated on pinning SparkInfer C5/C6/#1056 AOT kernels",
+                catalog.package_name(),
+                staging.accounting.total_resident_bytes,
+                staging.accounting.other_bytes,
+                staging.accounting.peak_transient_staging_bytes,
             );
         }
     }

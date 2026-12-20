@@ -28,6 +28,10 @@
 //! - Zero `"other"` memory bucket on every RTX and Spark rank, strict batch-invariant
 //!   decode (`decode_rows == 64`, decode capacities `<= 128` strictly A16).
 
+#[path = "fitq2_plan.rs"]
+mod plan;
+pub use plan::*;
+
 use super::{
     core::{compact_core_shape, expected as keep_list_expected},
     core_admission::{CoreCharges, CoreStageLayout, SplitCore},
@@ -205,12 +209,14 @@ pub struct Qwen4Fitq2CoreProjection {
 }
 
 impl Qwen4Fitq2CoreProjection {
-    /// Convert an `fq6` dense projection into the shared `CoreProjection` descriptor
+    /// Convert an `fq6` or `plain8` dense projection into the shared `CoreProjection` descriptor
     /// consumed by `CoreWeightLayout` and `CoreCharges::from_package`.
     pub fn as_trellis_core_projection(&self) -> Result<CoreProjection> {
+        let bits = self.marker as usize;
         ensure!(
-            self.marker as usize == FITQ_Q4K6,
-            "{}: dense core marker {} is not fq6 ({FITQ_Q4K6}); trellis core requires fq6",
+            FITQ2_DENSE_CORE_CODES.contains(&bits),
+            "{}: dense core marker {} unsupported; Qwen4 MoE FITQ 2.0 dense core requires fq6 \
+             ({FITQ_Q4K6}) or plain8 (8)",
             self.stem,
             self.marker
         );
@@ -221,7 +227,7 @@ impl Qwen4Fitq2CoreProjection {
             .context("dense core source bytes overflow")?;
         Ok(CoreProjection {
             stem: self.stem.clone(),
-            bits: FITQ_Q4K6,
+            bits,
             codebook: Exl3Codebook::FitqF32,
             shape: self.shape,
             stored_outputs: self.shape[0],
@@ -230,31 +236,35 @@ impl Qwen4Fitq2CoreProjection {
         })
     }
 
+    /// Exact 3-view arena region list (`{stem}.trellis`, `{stem}.suh`, `{stem}.svh`) matching
+    /// `#1061`'s `DenseProjectionStaging::arena_regions()` byte-for-byte.
+    pub fn arena_regions(&self) -> Result<Vec<(String, usize)>> {
+        let proj = self.as_trellis_core_projection()?;
+        let layout = CoreWeightLayout::new(&proj, TrellisSide::Output, 0, 1)?;
+        let [payload, suh, svh] = layout.allocation_extents();
+        Ok(vec![
+            (
+                format!("{}.trellis", self.stem),
+                usize::try_from(payload).context("dense core payload extent overflow")?,
+            ),
+            (
+                format!("{}.suh", self.stem),
+                usize::try_from(suh).context("dense core suh extent overflow")?,
+            ),
+            (
+                format!("{}.svh", self.stem),
+                usize::try_from(svh).context("dense core svh extent overflow")?,
+            ),
+        ])
+    }
+
     /// Exact resident device weight bytes for this dense keep-list projection
     /// (`tiles/u8 + F32 s_row + unpacked F16 suh + unpacked F16 svh`), matching
-    /// `CoreWeightLayout::new` for `fq6` and dense plain8 storage for `plain8`.
+    /// `CoreWeightLayout::new` and `#1061` `DenseProjectionStaging::resident_bytes`.
     pub fn resident_bytes(&self) -> Result<usize> {
-        let [n, k] = self.shape;
-        if self.marker as usize == FITQ_Q4K6 {
-            let proj = self.as_trellis_core_projection()?;
-            let layout = CoreWeightLayout::new(&proj, TrellisSide::Output, 0, 1)?;
-            return Ok(layout.bytes);
-        }
-        ensure!(
-            self.marker == 8,
-            "{}: unsupported FITQ 2.0 dense core marker {}",
-            self.stem,
-            self.marker
-        );
-        let u8_bytes = n.checked_mul(k).context("plain8 u8 bytes overflow")?;
-        let srow = n.checked_mul(4).context("plain8 s_row bytes overflow")?;
-        let suh = k.checked_mul(2).context("plain8 suh bytes overflow")?;
-        let svh = n.checked_mul(2).context("plain8 svh bytes overflow")?;
-        u8_bytes
-            .checked_add(srow)
-            .and_then(|v| v.checked_add(suh))
-            .and_then(|v| v.checked_add(svh))
-            .context("plain8 resident bytes overflow")
+        let proj = self.as_trellis_core_projection()?;
+        let layout = CoreWeightLayout::new(&proj, TrellisSide::Output, 0, 1)?;
+        Ok(layout.bytes)
     }
 }
 
@@ -305,7 +315,7 @@ fn exact_name_layer(name: &str) -> Result<Option<usize>> {
     Ok(Some(layer))
 }
 
-fn resolve_exact_tensor_layer(
+pub(super) fn resolve_exact_tensor_layer(
     name: &str,
     rec_layer: i64,
     num_hidden_layers: usize,
@@ -1092,6 +1102,7 @@ impl Qwen4Fitq2CoreMemory {
             "invalid Qwen4 MoE FITQ 2.0 layer ownership vector"
         );
         let mut per_rank_regions: Vec<Vec<(String, usize)>> = vec![Vec::new(); topology.rtx_ranks];
+        let mut projection_counts = vec![0usize; topology.rtx_ranks];
         let mut staged_input_sign_bytes = 0u64;
         for (stem, proj) in &catalog.core_projections {
             let owner = match super::core_admission::stem_layer(stem) {
@@ -1101,11 +1112,12 @@ impl Qwen4Fitq2CoreMemory {
                     0
                 }
             };
-            let bytes = proj.resident_bytes()?;
+            let regions = proj.arena_regions()?;
             staged_input_sign_bytes = staged_input_sign_bytes
                 .checked_add((proj.shape[1] as u64) * 2)
                 .context("staged input sign bytes overflow")?;
-            per_rank_regions[owner].push((stem.clone(), bytes));
+            per_rank_regions[owner].extend(regions);
+            projection_counts[owner] += 1;
         }
 
         let decode_stage = CoreStageLayout::new(&catalog.geometry, topology.decode_rows)?.bytes()? as u64;
@@ -1115,7 +1127,7 @@ impl Qwen4Fitq2CoreMemory {
         let mut total_weight_arena_bytes = 0u64;
         for (rank, regions) in per_rank_regions.into_iter().enumerate() {
             ensure!(!regions.is_empty(), "RTX rank {rank} owns zero dense core projections");
-            let projection_count = regions.len();
+            let projection_count = projection_counts[rank];
             let weight_arena = WeightArenaLayout::new(
                 format!("qwen4moe:fitq2.core.rtx{rank}.weights"),
                 regions,
@@ -1476,7 +1488,7 @@ fn layout_ships_a8(layout_root: &Path, prefill_caps: &[u32]) -> bool {
 /// consistently resolve to A16 in Auto mode and refuse forced Int8 in both verification
 /// and memory sizing). When no installed package directory is present on disk, offline
 /// census capabilities are used.
-fn resolve_bank_prefill_policy(
+pub(super) fn resolve_bank_prefill_policy(
     catalog: &Qwen4Fitq2Catalog,
     topology: &Qwen4Fitq2Topology,
     pkg_root: Option<&Path>,
@@ -1878,6 +1890,8 @@ pub struct ProgramBankVerification {
     pub dense_core_programs: Vec<String>,
     pub compact_stage_programs: Vec<String>,
     pub resolved_prefill: ResolvedFitq2Prefill,
+    /// Verified dense-core projection/head scratch and stage charges from `PROGRAMS.json`.
+    pub core_charges: CoreCharges,
 }
 
 fn validate_exl3_manifest_entry(
@@ -2045,8 +2059,18 @@ pub fn verify_program_bank(
         spark_reply,
     )?;
 
-    // 3. Verify dense `fq6` core programs in `PROGRAMS.json` (including `fitq_srow_bytes == 4`).
-    let dense_core_programs = if catalog.is_uniform_fq6_core() {
+    // 3. Verify dense `fq6` / `plain8` core programs in `PROGRAMS.json` (including `fitq_srow_bytes == 4`).
+    let core_charges = {
+        ensure!(
+            !catalog.core_codes_present.is_empty()
+                && catalog
+                    .core_codes_present
+                    .iter()
+                    .all(|code| FITQ2_DENSE_CORE_CODES.contains(code)),
+            "Qwen4 MoE FITQ 2.0 dense core program verification requires fq6 or plain8 core \
+             (found codes {:?})",
+            catalog.core_codes_present
+        );
         let core_projs = catalog.dense_core_projections()?;
         let owners = topology.layer_owners(None)?;
         let sms = if rank_sms.is_empty() {
@@ -2054,7 +2078,7 @@ pub fn verify_program_bank(
         } else {
             rank_sms.to_vec()
         };
-        let charges = CoreCharges::from_package(
+        CoreCharges::from_package(
             &catalog.geometry,
             SplitCore::Trellis(&core_projs),
             &owners,
@@ -2069,15 +2093,9 @@ pub fn verify_program_bank(
             &sms,
             &manifest,
         )
-        .context("Qwen4 MoE FITQ 2.0 dense fq6 core program verification")?;
-        charges.programs
-    } else {
-        bail!(
-            "Qwen4 MoE FITQ 2.0 dense core program verification currently requires uniform fq6 core \
-             (found codes {:?})",
-            catalog.core_codes_present
-        );
+        .context("Qwen4 MoE FITQ 2.0 dense core program verification")?
     };
+    let dense_core_programs = core_charges.programs.clone();
 
     // 4. Verify RTX routed program bank when any layers are onboarded.
     let mut rtx_layouts = Vec::new();
@@ -2194,6 +2212,7 @@ pub fn verify_program_bank(
         dense_core_programs,
         compact_stage_programs,
         resolved_prefill,
+        core_charges,
     })
 }
 
@@ -2824,8 +2843,36 @@ pub mod test_fixture {
         dense_srow_bytes: u64,
         dense_ship_a8: bool,
     ) -> Result<PathBuf> {
+        install_fitq2_program_bank_for_core(
+            root,
+            pair,
+            "fq6",
+            rtx_ship_a8,
+            spark_ship_a8,
+            dense_srow_bytes,
+            dense_ship_a8,
+        )
+    }
+
+    /// Install a complete synthetic `PROGRAMS.json` for either `"fq6"` (`fitq_q4k6`, bits 6)
+    /// or `"plain8"` (`fitq_plain8`, bits 8) dense core, plus `exl3/exl3-qwen4moe-k<tag>-fitq/`
+    /// across `rtx-tp1`, `rtx-tp2`, and `1, 2, 4, 8` Sparks.
+    pub fn install_fitq2_program_bank_for_core(
+        root: &Path,
+        pair: [usize; 2],
+        core_code: &str,
+        rtx_ship_a8: bool,
+        spark_ship_a8: bool,
+        dense_srow_bytes: u64,
+        dense_ship_a8: bool,
+    ) -> Result<PathBuf> {
         fs::create_dir_all(root)?;
         let manifest_path = root.join("PROGRAMS.json");
+        let (core_bits, core_book) = match core_code {
+            "fq6" => (6usize, "fitq_q4k6"),
+            "plain8" => (8usize, "fitq_plain8"),
+            other => bail!("unsupported synthetic program bank core_code {other}"),
+        };
 
         // Unique (shape_name, K, N, out_dt, is_head) geometries for Qwen4-35B-A3B keep-list.
         let dense_shapes = [
@@ -2858,7 +2905,7 @@ pub mod test_fixture {
         let mut row_policies = Vec::new();
         let mut emitted_io = BTreeSet::new();
         for (shape, k, n, out_dt, is_head) in dense_shapes {
-            let core_name = format!("trellis_{shape}_fitq_q4k6");
+            let core_name = format!("trellis_{shape}_{core_book}");
             let in_name = format!("trellis_input_k{k}_bf16");
             let out_name = format!("trellis_output_n{n}_{out_dt}");
             let mut policy = json!({
@@ -2866,8 +2913,8 @@ pub mod test_fixture {
                 "input_features": k,
                 "output_features": n,
                 "sharded_side": 1,
-                "bits": 6,
-                "codebook": "fitq_q4k6",
+                "bits": core_bits,
+                "codebook": core_book,
                 "native_program": core_name,
                 "native_input": in_name,
                 "output_program": out_name,
@@ -2879,8 +2926,8 @@ pub mod test_fixture {
                     "abi_version": 1,
                     "input_features": k,
                     "output_features": n,
-                    "bits": 6,
-                    "codebook": "fitq_q4k6",
+                    "bits": core_bits,
+                    "codebook": core_book,
                     "sharded_side": 1,
                     "rotation_count": 1,
                     "max_rows": 4096,
@@ -2914,7 +2961,7 @@ pub mod test_fixture {
                 }));
             }
             if dense_ship_a8 && !is_head {
-                let a8_name = format!("trellis_{shape}_fitq_q4k6_a8");
+                let a8_name = format!("trellis_{shape}_{core_book}_a8");
                 policy["a8_program"] = json!(a8_name);
                 let a8_scratch = cuteafd_ffi::dense_trellis::fitq_a8_scratch_bytes(4096, k)?;
                 progs.push(json!({
@@ -2927,8 +2974,8 @@ pub mod test_fixture {
                         "input_dtype": "bf16",
                         "input_features": k,
                         "output_features": n,
-                        "bits": 6,
-                        "codebook": "fitq_q4k6",
+                        "bits": core_bits,
+                        "codebook": core_book,
                         "sharded_side": 1,
                         "rotation_count": 1,
                         "max_rows": 4096,
@@ -3073,6 +3120,472 @@ pub mod test_fixture {
             }
         }
         Ok(())
+    }
+
+    /// Compact `qwen4_moe` `config.json` preserving H128 alignment across all dense keep-list
+    /// projections and across `1/2` RTX + `1/2/4/8` Sparks (`moe_intermediate = 512`,
+    /// `hidden = 256`, `experts` divisible by 2 for EP2 x TP4).
+    pub fn compact_qwen4_fitq2_config_json(layers: usize, experts: usize) -> Result<Value> {
+        ensure!(layers >= 2, "compact Qwen4 FITQ 2.0 config requires >= 2 layers (GDN + Full)");
+        ensure!(
+            experts >= 2 && experts % 2 == 0,
+            "compact Qwen4 FITQ 2.0 config requires even experts >= 2 (for 8-Spark EP2 x TP4)"
+        );
+        let mut config = qwen4_moe_fitq2_config();
+        let text = config["text_config"]
+            .as_object_mut()
+            .context("qwen4_moe config missing text_config")?;
+        text.insert("num_hidden_layers".into(), json!(layers));
+        text.insert("hidden_size".into(), json!(256));
+        text.insert("vocab_size".into(), json!(256));
+        text.insert("num_experts".into(), json!(experts));
+        text.insert("num_experts_per_tok".into(), json!(experts.min(2)));
+        text.insert("moe_intermediate_size".into(), json!(512));
+        text.insert("shared_expert_intermediate_size".into(), json!(128));
+        text.insert("num_attention_heads".into(), json!(2));
+        text.insert("num_key_value_heads".into(), json!(1));
+        text.insert("head_dim".into(), json!(128));
+        text.insert("linear_num_key_heads".into(), json!(1));
+        text.insert("linear_num_value_heads".into(), json!(2));
+        text.insert("linear_key_head_dim".into(), json!(128));
+        text.insert("linear_value_head_dim".into(), json!(128));
+        text.insert("index_n_heads".into(), json!(1));
+        text.insert("index_head_dim".into(), json!(128));
+        let layer_types: Vec<Value> = (0..layers)
+            .map(|l| {
+                json!(if l % 2 == 0 {
+                    "linear_attention"
+                } else {
+                    "full_attention"
+                })
+            })
+            .collect();
+        text.insert("layer_types".into(), Value::Array(layer_types));
+        Ok(config)
+    }
+
+    /// Write a compact, multi-shard Qwen4 MoE native FITQ 2.0 snapshot populated with real,
+    /// deterministic non-zero patterned bytes (including negative FP32 `s_row` scales per R8),
+    /// returning `(Qwen4Config, physical_part_name -> raw_bytes)`.
+    pub fn write_compact_qwen4_fitq2_patterned_snapshot(
+        dir: &Path,
+        layers: usize,
+        experts: usize,
+        total_shards: usize,
+        spec: &Qwen4Fitq2FixtureSpec,
+    ) -> Result<(Qwen4Config, BTreeMap<String, Vec<u8>>)> {
+        fs::create_dir_all(dir)?;
+        ensure!(total_shards >= 1, "total_shards must be >= 1");
+        ensure!(
+            !spec.routed_codes.is_empty(),
+            "Qwen4Fitq2FixtureSpec.routed_codes must be non-empty"
+        );
+        let config = compact_qwen4_fitq2_config_json(layers, experts)?;
+        let cfg = Qwen4Config::from_moe_hf(&config)?;
+        fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&config)?)?;
+
+        let mut shards: Vec<ShardBuilder> = (0..total_shards)
+            .map(|i| ShardBuilder::new(i, total_shards))
+            .collect();
+        let mut weight_map = serde_json::Map::new();
+        let mut tensors = serde_json::Map::new();
+        let mut part_id = 0usize;
+
+        let add_signs = |part_id: &mut usize,
+                         shard_idx: usize,
+                         name: &str,
+                         n: usize,
+                         layer: i64,
+                         shards: &mut [ShardBuilder],
+                         weight_map: &mut serde_json::Map<String, Value>,
+                         tensors: &mut serde_json::Map<String, Value>| {
+            let key = format!("p{}", *part_id);
+            *part_id += 1;
+            let len = (n / 8) as u64;
+            shards[shard_idx].push(key.clone(), "U32", vec![n / 32], len, false, weight_map);
+            tensors.insert(
+                name.to_owned(),
+                json!({
+                    "kind": "signs",
+                    "n": n,
+                    "block": 128,
+                    "shape": [n],
+                    "layer": layer,
+                    "role": "signs",
+                    "shard": shard_idx,
+                    "parts": {"bits": key},
+                }),
+            );
+        };
+
+        let add_packed = |part_id: &mut usize,
+                          shard_idx: usize,
+                          name: String,
+                          n: usize,
+                          k: usize,
+                          layer: i64,
+                          role: &str,
+                          sign_in: &str,
+                          code_name: &str,
+                          words_per_tile: usize,
+                          unit_bits: u32,
+                          shards: &mut [ShardBuilder],
+                          weight_map: &mut serde_json::Map<String, Value>,
+                          tensors: &mut serde_json::Map<String, Value>| {
+            let k_streams = format!("p{}", *part_id);
+            *part_id += 1;
+            let k_srow = format!("p{}", *part_id);
+            *part_id += 1;
+            let k_out = format!("p{}", *part_id);
+            *part_id += 1;
+            let streams_len = ((k / 16) * (n / 16) * words_per_tile * 4) as u64;
+            let srow_len = (n * 4) as u64;
+            let out_len = (n / 8) as u64;
+            shards[shard_idx].push(
+                k_streams.clone(),
+                "U32",
+                vec![k / 16, n / 16, words_per_tile],
+                streams_len,
+                true,
+                weight_map,
+            );
+            shards[shard_idx].push(k_srow.clone(), "F32", vec![n], srow_len, true, weight_map);
+            shards[shard_idx].push(k_out.clone(), "U32", vec![n / 32], out_len, false, weight_map);
+            tensors.insert(
+                name,
+                json!({
+                    "kind": "packed",
+                    "layer": layer,
+                    "role": role,
+                    "shape": [n, k],
+                    "shard": shard_idx,
+                    "parts": {"streams": k_streams, "s_row": k_srow, "out_signs": k_out},
+                    "rot_in": 128,
+                    "rot_out": 128,
+                    "sign_in": sign_in,
+                    "tile_order": "input_major",
+                    "code": code_name,
+                    "effort": "default",
+                    "unit": f32::from_bits(unit_bits) as f64,
+                }),
+            );
+        };
+
+        let add_plain8 = |part_id: &mut usize,
+                          shard_idx: usize,
+                          name: String,
+                          n: usize,
+                          k: usize,
+                          layer: i64,
+                          role: &str,
+                          sign_in: &str,
+                          shards: &mut [ShardBuilder],
+                          weight_map: &mut serde_json::Map<String, Value>,
+                          tensors: &mut serde_json::Map<String, Value>| {
+            let k_u8 = format!("p{}", *part_id);
+            *part_id += 1;
+            let k_srow = format!("p{}", *part_id);
+            *part_id += 1;
+            let k_out = format!("p{}", *part_id);
+            *part_id += 1;
+            shards[shard_idx].push(k_u8.clone(), "U8", vec![n, k], (n * k) as u64, true, weight_map);
+            shards[shard_idx].push(k_srow.clone(), "F32", vec![n], (n * 4) as u64, true, weight_map);
+            shards[shard_idx].push(k_out.clone(), "U32", vec![n / 32], (n / 8) as u64, false, weight_map);
+            tensors.insert(
+                name,
+                json!({
+                    "kind": "plain8",
+                    "layer": layer,
+                    "role": role,
+                    "shape": [n, k],
+                    "shard": shard_idx,
+                    "parts": {"u8": k_u8, "s_row": k_srow, "out_signs": k_out},
+                    "rot_in": 128,
+                    "rot_out": 128,
+                    "sign_in": sign_in,
+                }),
+            );
+        };
+
+        // Shared deduplicated input sign vectors for compact config:
+        // K = 256 (hidden, gdn_value_width, attention width), K = 128 (shared_intermediate), K = 512 (moe_intermediate).
+        add_signs(&mut part_id, 0, "signs.hidden.256", cfg.hidden, -1, &mut shards, &mut weight_map, &mut tensors);
+        add_signs(&mut part_id, 0, "signs.shared.128", cfg.shared_intermediate, -1, &mut shards, &mut weight_map, &mut tensors);
+        add_signs(&mut part_id, total_shards - 1, "signs.inter.512", cfg.moe_intermediate, -1, &mut shards, &mut weight_map, &mut tensors);
+
+        // Exact tensors: embedding + final norm (rank 0) + per-layer input_layernorm & router gate.
+        {
+            let emb_key = format!("p{part_id}");
+            part_id += 1;
+            shards[0].push(
+                emb_key.clone(),
+                "BF16",
+                vec![cfg.vocab_size, cfg.hidden],
+                (cfg.vocab_size * cfg.hidden * 2) as u64,
+                true,
+                &mut weight_map,
+            );
+            tensors.insert(
+                "model.language_model.embed_tokens.weight".into(),
+                json!({
+                    "kind": "exact",
+                    "dtype": "BF16",
+                    "shape": [cfg.vocab_size, cfg.hidden],
+                    "layer": -1,
+                    "role": "embedding",
+                    "shard": 0,
+                    "parts": {"data": emb_key},
+                }),
+            );
+            let norm_key = format!("p{part_id}");
+            part_id += 1;
+            shards[0].push(
+                norm_key.clone(),
+                "BF16",
+                vec![cfg.hidden],
+                (cfg.hidden * 2) as u64,
+                true,
+                &mut weight_map,
+            );
+            tensors.insert(
+                "model.language_model.norm.weight".into(),
+                json!({
+                    "kind": "exact",
+                    "dtype": "BF16",
+                    "shape": [cfg.hidden],
+                    "layer": -1,
+                    "role": "norm",
+                    "shard": 0,
+                    "parts": {"data": norm_key},
+                }),
+            );
+            for layer in 0..cfg.layers {
+                let shard_idx = layer % total_shards;
+                let ln_key = format!("p{part_id}");
+                part_id += 1;
+                shards[shard_idx].push(
+                    ln_key.clone(),
+                    "BF16",
+                    vec![cfg.hidden],
+                    (cfg.hidden * 2) as u64,
+                    true,
+                    &mut weight_map,
+                );
+                tensors.insert(
+                    format!("model.language_model.layers.{layer}.input_layernorm.weight"),
+                    json!({
+                        "kind": "exact",
+                        "dtype": "BF16",
+                        "shape": [cfg.hidden],
+                        "layer": layer as i64,
+                        "role": "norm",
+                        "shard": shard_idx,
+                        "parts": {"data": ln_key},
+                    }),
+                );
+                let gate_key = format!("p{part_id}");
+                part_id += 1;
+                shards[shard_idx].push(
+                    gate_key.clone(),
+                    "BF16",
+                    vec![cfg.experts, cfg.hidden],
+                    (cfg.experts * cfg.hidden * 2) as u64,
+                    true,
+                    &mut weight_map,
+                );
+                tensors.insert(
+                    format!("model.language_model.layers.{layer}.mlp.gate.weight"),
+                    json!({
+                        "kind": "exact",
+                        "dtype": "BF16",
+                        "shape": [cfg.experts, cfg.hidden],
+                        "layer": layer as i64,
+                        "role": "router",
+                        "shard": shard_idx,
+                        "parts": {"data": gate_key},
+                    }),
+                );
+            }
+        }
+
+        // Dense core keep-list.
+        let (core_w, core_unit) = match spec.core_code {
+            "fq6" => (48usize, 0x3d11_6618u32),
+            "plain8" => (0, 0),
+            other => bail!("unsupported compact fixture core_code {other}"),
+        };
+        for (name, shape) in keep_list_expected(&cfg) {
+            let [n, k] = [shape[0], shape[1]];
+            let stem = name.strip_suffix(".weight").unwrap_or(&name);
+            let layer = super::super::core_admission::stem_layer(stem)
+                .map(|l| l as i64)
+                .unwrap_or(-1);
+            let shard_idx = if layer < 0 { 0 } else { (layer as usize) % total_shards };
+            let sign_in = match k {
+                256 => "signs.hidden.256",
+                128 => "signs.shared.128",
+                512 => "signs.inter.512",
+                other => bail!("unexpected compact dense keep-list K={other}"),
+            };
+            if spec.core_code == "plain8" {
+                add_plain8(&mut part_id, shard_idx, name, n, k, layer, "dense_core", sign_in, &mut shards, &mut weight_map, &mut tensors);
+            } else {
+                add_packed(
+                    &mut part_id, shard_idx, name, n, k, layer, "dense_core", sign_in, spec.core_code,
+                    core_w, core_unit, &mut shards, &mut weight_map, &mut tensors,
+                );
+            }
+        }
+
+        // Routed experts across all layers x experts.
+        let routed_specs: Vec<(&'static str, usize, u32)> = spec
+            .routed_codes
+            .iter()
+            .map(|&c| code_spec(c))
+            .collect::<Result<_>>()?;
+        for layer in 0..cfg.layers {
+            for expert in 0..cfg.experts {
+                let shard_idx = (layer + expert) % total_shards;
+                let (cname, words, unit) = routed_specs[expert % routed_specs.len()];
+                let base = format!("model.language_model.layers.{layer}.mlp.experts.{expert}");
+                if spec.fused_gate_up {
+                    add_packed(
+                        &mut part_id,
+                        shard_idx,
+                        format!("{base}.gate_up_proj.weight"),
+                        2 * cfg.moe_intermediate,
+                        cfg.hidden,
+                        layer as i64,
+                        "gate_up_proj",
+                        "signs.hidden.256",
+                        cname,
+                        words,
+                        unit,
+                        &mut shards,
+                        &mut weight_map,
+                        &mut tensors,
+                    );
+                } else {
+                    add_packed(
+                        &mut part_id,
+                        shard_idx,
+                        format!("{base}.gate_proj.weight"),
+                        cfg.moe_intermediate,
+                        cfg.hidden,
+                        layer as i64,
+                        "gate_proj",
+                        "signs.hidden.256",
+                        cname,
+                        words,
+                        unit,
+                        &mut shards,
+                        &mut weight_map,
+                        &mut tensors,
+                    );
+                    add_packed(
+                        &mut part_id,
+                        shard_idx,
+                        format!("{base}.up_proj.weight"),
+                        cfg.moe_intermediate,
+                        cfg.hidden,
+                        layer as i64,
+                        "up_proj",
+                        "signs.hidden.256",
+                        cname,
+                        words,
+                        unit,
+                        &mut shards,
+                        &mut weight_map,
+                        &mut tensors,
+                    );
+                }
+                add_packed(
+                    &mut part_id,
+                    (shard_idx + 1) % total_shards,
+                    format!("{base}.down_proj.weight"),
+                    cfg.hidden,
+                    cfg.moe_intermediate,
+                    layer as i64,
+                    "down_proj",
+                    "signs.inter.512",
+                    cname,
+                    words,
+                    unit,
+                    &mut shards,
+                    &mut weight_map,
+                    &mut tensors,
+                );
+            }
+        }
+
+        if spec.include_mtp {
+            let (cname, words, unit) = routed_specs[0];
+            add_packed(
+                &mut part_id,
+                0,
+                "mtp.layers.0.mlp.experts.0.down_proj.weight".into(),
+                cfg.hidden,
+                cfg.moe_intermediate,
+                0,
+                "down_proj",
+                "signs.inter.512",
+                cname,
+                words,
+                unit,
+                &mut shards,
+                &mut weight_map,
+                &mut tensors,
+            );
+        }
+
+        let shard_meta: Vec<Value> = shards
+            .into_iter()
+            .map(|builder| builder.finish(dir))
+            .collect::<Result<_>>()?;
+        let mut meta = serde_json::Map::new();
+        meta.insert("snapshot".into(), json!("2.0"));
+        meta.insert("partial".into(), Value::Null);
+        meta.insert(
+            "names".into(),
+            json!({
+                "embedding": "model.language_model.embed_tokens",
+                "head": "lm_head",
+                "layers": "model.language_model.layers",
+                "experts": "experts",
+            }),
+        );
+        meta.insert("shards".into(), Value::Array(shard_meta));
+        meta.insert("weights_sha256".into(), json!("qwen4-fitq2-compact-patterned"));
+        if let Some(a8_opt) = spec.a8_block_size {
+            meta.insert(
+                "a8_block_size".into(),
+                match a8_opt {
+                    None => Value::Null,
+                    Some(n) => json!(n),
+                },
+            );
+        }
+        let manifest_doc = json!({
+            "format": "FITQ",
+            "version": 2,
+            "tile_order": "input_major",
+            "meta": Value::Object(meta),
+            "tensors": Value::Object(tensors),
+        });
+        {
+            let file = fs::File::create(dir.join(MANIFEST))?;
+            let mut writer = BufWriter::new(file);
+            serde_json::to_writer(&mut writer, &manifest_doc)?;
+            writer.flush()?;
+        }
+        {
+            let file = fs::File::create(dir.join(INDEX))?;
+            let mut writer = BufWriter::new(file);
+            serde_json::to_writer(&mut writer, &json!({"metadata": {}, "weight_map": Value::Object(weight_map)}))?;
+            writer.flush()?;
+        }
+        let raw_parts = cuteafd_loader_io::formats::fitq2::fixture::populate_patterned_fixture(dir);
+        Ok((cfg, raw_parts))
     }
 }
 

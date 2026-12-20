@@ -807,4 +807,65 @@ mod tests {
         assert_eq!(asym.memory.resolved_prefill.spark_routed, Some(Policy::Exact));
         Ok(())
     }
+
+    #[test]
+    fn qwen4_open_fitq2_refuses_pre_c5_c6_program_banks_before_executor_gate() -> Result<()> {
+        let snap_dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(
+            snap_dir.path(),
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let peers2 = spark_peers(2);
+
+        // 1. Pre-C5/C6 dense `fitq_srow_bytes = 2` bank must fail in `verify_program_bank`
+        //    BEFORE reaching the live C5/C6 executor gate.
+        let old_dense_bank = tempfile::tempdir()?;
+        let old_dense_manifest = install_fitq2_program_bank(
+            old_dense_bank.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            2,
+            true,
+        )?;
+        let args_old_dense = make_args(snap_dir.path(), &old_dense_manifest, &["--peers", &peers2])?;
+        let err = match crate::families::qwen4::open(&args_old_dense) {
+            Ok(_) => anyhow::bail!("pre-C5/C6 dense bank must fail closed"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            err.contains("row-scale width") && !err.contains("program-bank checks passed"),
+            "expected pre-C5/C6 dense bank refusal, got: {err}"
+        );
+
+        // 2. Pre-C5/C6 routed `v41_exl3.json` with `fitq_srow_bytes = 2` must fail closed.
+        let old_routed_bank = tempfile::tempdir()?;
+        let old_routed_manifest = install_fitq2_program_bank(
+            old_routed_bank.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+        let pkg = cuteafd_loader_qwen4::families::qwen4::fitq2::package_name(QWEN4_FITQ2_3BPW_PAIR);
+        let routed_path = old_routed_bank
+            .path()
+            .join("exl3")
+            .join(&pkg)
+            .join("tp2-rank0/m128/v41_exl3.json");
+        let mut doc: serde_json::Value = serde_json::from_slice(&fs::read(&routed_path)?)?;
+        doc["fitq_srow_bytes"] = serde_json::json!(2);
+        fs::write(&routed_path, serde_json::to_vec(&doc)?)?;
+        let args_old_routed = make_args(snap_dir.path(), &old_routed_manifest, &["--peers", &peers2])?;
+        let err = match crate::families::qwen4::open(&args_old_routed) {
+            Ok(_) => anyhow::bail!("pre-C5/C6 routed bank must fail closed"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            err.contains("FitqF32") && !err.contains("program-bank checks passed"),
+            "expected pre-C5/C6 routed bank refusal, got: {err}"
+        );
+        Ok(())
+    }
 }

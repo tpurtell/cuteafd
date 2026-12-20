@@ -57,6 +57,13 @@ impl Family for Qwen4Moe {
         dense_slices(view, ranks, &expected(&cfg), |_| Some(CoreSplit::Whole)).map(Some)
     }
 
+    fn fitq2_executable_plan(
+        &self,
+        ctx: &cuteafd_loader_plan::plan::fitq2::Fitq2PlanContext<'_>,
+    ) -> anyhow::Result<Option<cuteafd_loader_plan::plan::fitq2::ExecutablePlan>> {
+        crate::families::qwen4::fitq2::executable_plan(ctx)
+    }
+
     fn launch_description(&self, config: &serde_json::Value) -> anyhow::Result<cuteafd_loader_plan::plan::spec::LaunchDescription> {
         let model_type = config.get("model_type").and_then(serde_json::Value::as_str).unwrap_or("?");
         if model_type != "qwen4_moe" { anyhow::bail!("not qwen4_moe"); }
