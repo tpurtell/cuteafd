@@ -419,7 +419,10 @@ V41_PROGRAMS = {
 # matrices write BF16 rows with the output transform applied; the input half of a TP2 split writes the raw F32
 # accumulator its peers reduce before the output transform. The LM heads prefill in decode-width spans through the
 # fused decode programs and take none of these.
-MUL1_PREFILL_FAMILIES = ("glmf", "qwen4moe")
+# Resolve isolated WIP builds independently of the release union. The Hy4 DFly2
+# and ERNIE dSpark projections use the same stems as their target matrices.
+# Ergo retains the static chain until its separate prefill owner is admitted.
+MUL1_PREFILL_FAMILIES = ("glmf", "qwen4moe", "hy4", "hy4f", "ernie55f", "ergo")
 MUL1_PREFILL_BITS = (3, 4, 5, 6, 8)
 _MUL1_BIT_PATTERN = "|".join(map(str, MUL1_PREFILL_BITS))
 

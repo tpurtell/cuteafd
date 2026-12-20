@@ -909,7 +909,7 @@ def test_mul1_prefill_programs_cover_every_plain_matrix_of_the_wired_families(mo
     assert names(("glmf", "qwen4moe"), 120) == [] and names(("v41", "glmf"), 120) == list(module["V41_PROGRAMS"])
     monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities",
                         capability_stub(supports_v41_core=True, supports_mul1_prefill=True))
-    assert names(("glmf",), 121) == names(("kimik3", "hy4f"), 120) == []
+    assert names(("glmf",), 121) == names(("kimik3", "step5"), 120) == []
     qwen = names(("qwen4moe",), 120)
     assert qwen == module["mul1_prefill_program_names"](("qwen4moe",))
     assert set(qwen) == {"v41_h128_ingress_bf16", "v41_staged_ingress", "v41_h128_quant_a8", "v41_prefill_unpacked_bf16",
@@ -922,6 +922,31 @@ def test_mul1_prefill_programs_cover_every_plain_matrix_of_the_wired_families(mo
     assert both[:len(module["V41_PROGRAMS"])] == list(module["V41_PROGRAMS"]) and len(both) == len(set(both))
     assert set(both) == set(module["V41_PROGRAMS"]) | glmf | set(qwen)
     assert all(module["_mul1_prefill_program"](name) is not None for name in both)
+
+
+def test_mul1_prefill_isolated_target_and_drafter_exports(monkeypatch):
+    """A family-only kit needs both output forms even without GLM Flash in the build."""
+    module = load_exporter(monkeypatch)
+    names = module["v41_program_names"]
+    families = ("hy4", "hy4f", "ernie55f", "ergo")
+    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", capability_stub(supports_v41_core=True))
+    assert not names(families, 120)
+    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities",
+                        capability_stub(supports_v41_core=True, supports_mul1_prefill=True))
+    expected = {"v41_h128_ingress_bf16", "v41_staged_ingress", "v41_h128_quant_a8"}
+    for side, output in ((1, "bf16"), (2, "raw_f32")):
+        expected.add(f"v41_prefill_unpacked_{output}")
+        for bits in (6, 8):
+            expected.add(f"v41_mul1_unpack_k{bits}_s{side}")
+            for precision in ("a16", "a8"):
+                expected.add(f"v41_prefill_{precision}_k{bits}_s{side}_{output}")
+    for family in families:
+        assert not names((family,), 121)
+        isolated = names((family,), 120)
+        assert len(isolated) == len(expected) and set(isolated) == expected, family
+    # Shared geometry must not duplicate program records or change the release order.
+    release = ("v41", "glmf", "qwen4moe")
+    assert names((*release, *families), 120) == names(release, 120)
 
 
 def test_v41_fused_decode_source_abi_matches_engine_contract():
