@@ -122,6 +122,23 @@ pub struct Batch {
     pub launch_rows: Buffer,
 }
 
+/// BF16 slot stride and layer-local byte extent shared by the writer and reader.
+pub(super) fn staging_view(bank: BmsStaging, channels: usize) -> Result<(i64, usize)> {
+    ensure!(
+        (1..=64).contains(&bank.slots) && bank.layers > 0 && bank.channels == channels,
+        "invalid Ergo BMS staging bank"
+    );
+    // Kernel strides count BF16 elements. The base already points at this
+    // layer in slot zero, so only one layer is touched in the last slot.
+    let stride = i64::try_from(bank.slot_bytes()? / 2)?;
+    let layer = bank.layer_bytes()?;
+    let staged = bank
+        .offset(bank.slots - 1, 0)
+        .and_then(|offset| offset.checked_add(layer))
+        .context("Ergo BMS staging extent overflow")?;
+    Ok((stride, staged))
+}
+
 impl Batch {
     /// Preflight all writer destinations before issuing any staging uploads.
     pub fn validate(&self) -> Result<()> {
@@ -132,25 +149,15 @@ impl Batch {
         let b = &self.post;
         let rows = b.rows;
         let channels = self.layout.channels(8, 128, 128);
-        let bank = self.bank;
+
         ensure!(
             !self.layout.rotated()
-                && (1..=64).contains(&bank.slots)
-                && bank.layers > 0
-                && bank.channels == channels
                 && (1..=i32::MAX as usize).contains(&self.pages)
                 && (1..=i32::MAX as usize).contains(&rows)
                 && (self.phase == Phase::Prefill || rows <= KV_BMS_SEAL_ROWS),
             "invalid Ergo exact-row BMS writer shape"
         );
-        // Kernel strides count BF16 elements. The base already points at this
-        // layer in slot zero, so only one layer is touched in the last slot.
-        let stride = i64::try_from(bank.slot_bytes()? / 2)?;
-        let layer = bank.layer_bytes()?;
-        let staged = bank
-            .offset(bank.slots - 1, 0)
-            .and_then(|offset| offset.checked_add(layer))
-            .context("Ergo BMS staging extent overflow")?;
+        let (stride, staged) = staging_view(self.bank, channels)?;
         let pool = self
             .pages
             .checked_mul(page(self.layout).stride())

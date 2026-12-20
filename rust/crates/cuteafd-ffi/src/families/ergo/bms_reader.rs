@@ -1,11 +1,11 @@
 //! Exact-row qualification ABI. The serving selector remains restricted to ordinary KV.
-use super::bms_post::{geometry, page};
+use super::bms_post::{geometry, page, staging_view};
 use super::{
     check_program_abi, validate_operands, validate_program_operands, Buffer, OperandCheck, Program,
     ProgramSpec, Programs, Scalar,
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{BmsStaging, GqaBmsKvLayout, KV_BMS_SEAL_ROWS};
+use cuteafd_core::{BmsStaging, GqaBmsKvLayout};
 use std::ffi::c_void;
 
 const POINTERS: &[&str] = &[
@@ -29,12 +29,6 @@ pub(crate) fn candidate(name: &str) -> bool {
     )
 }
 
-// _ErgoFullReader embeds the slot pitch in its address arithmetic. Unlike
-// the writer, it takes no runtime stride scalar. Both count BF16 elements.
-fn slot_stride(channels: usize) -> usize {
-    16 * KV_BMS_SEAL_ROWS * channels
-}
-
 pub(crate) fn validate_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> Result<()> {
     let layout = match spec.geometry["kv_format"].as_str() {
         Some("i4m") => GqaBmsKvLayout::I4m,
@@ -51,7 +45,7 @@ pub(crate) fn validate_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> R
     );
     Reader::validate_manifest(spec, layout)?;
     let c = layout.channels(8, 128, 128);
-    crate::programs::validate_integer_record_operands(
+    crate::programs::validate_typed_record_operands(
         &spec.name,
         entry,
         &[
@@ -74,7 +68,11 @@ pub(crate) fn validate_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> R
             ("staging_slots", "int32", "[rows]", "in"),
             ("launch_rows", "bfloat16", &format!("[rows,{c}]"), "in"),
         ],
-        &["rows", "table_stride"],
+        &[
+            ("rows", "int32"),
+            ("table_stride", "int32"),
+            ("staging_slot_stride", "int64"),
+        ],
     )
 }
 
@@ -101,7 +99,7 @@ pub struct Batch {
 }
 
 impl Batch {
-    fn check(&self, program: Option<&Program<'_>>) -> Result<[Scalar; 2]> {
+    fn check(&self, program: Option<&Program<'_>>) -> Result<[Scalar; 3]> {
         let Shape {
             layout,
             rows,
@@ -111,7 +109,6 @@ impl Batch {
         } = self.shape;
         ensure!(
             !layout.rotated()
-                && (1..=64).contains(&bank.slots)
                 && (1..=i32::MAX as usize).contains(&rows)
                 && (1..=i32::MAX as usize).contains(&pages)
                 && (1..=pages).contains(&table_stride),
@@ -126,17 +123,8 @@ impl Batch {
             .checked_mul(page(layout).stride())
             .context("pool overflow")?;
         let channels = layout.channels(8, 128, 128);
-        ensure!(
-            bank.channels == channels && bank.slot_bytes()? / 2 == slot_stride(channels),
-            "Ergo BMS reader staging bank disagrees with the compiled slot stride"
-        );
+        let (stride, staged) = staging_view(bank, channels)?;
         let row = channels * 2;
-        // The base already points to this layer within slot zero.
-        let layer = bank.layer_bytes()?;
-        let staged = bank
-            .offset(bank.slots - 1, 0)
-            .and_then(|offset| offset.checked_add(layer))
-            .context("Ergo BMS staging extent overflow")?;
         let ops = [
             OperandCheck::read(self.q, q, 16),
             OperandCheck::dyn_read(self.kv, pool, 16),
@@ -155,7 +143,11 @@ impl Batch {
             Some(p) => validate_program_operands(p, PREFIX, &ops)?,
             None => validate_operands(PREFIX, &ops)?,
         }
-        Ok([Scalar::I32(rows as i32), Scalar::I32(table_stride as i32)])
+        Ok([
+            Scalar::I32(rows as i32),
+            Scalar::I32(table_stride as i32),
+            Scalar::I64(stride),
+        ])
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -172,7 +164,7 @@ impl<'a> Reader<'a> {
     pub fn validate_manifest(spec: &ProgramSpec, layout: GqaBmsKvLayout) -> Result<()> {
         ensure!(!layout.rotated(), "Ergo P1 has no rotated reader");
         let name = format!("{PREFIX}{}", layout.program_tag());
-        check_program_abi(spec, &name, POINTERS, b"ii")?;
+        check_program_abi(spec, &name, POINTERS, b"iil")?;
         let c = layout.channels(8, 128, 128);
         let g = &spec.geometry;
         ensure!(
@@ -183,7 +175,7 @@ impl<'a> Reader<'a> {
                 .all(|(k, v)| g[k] == *v)
                 && g["mode"] == "attention"
                 && g["rows_per_cta"] == 1
-                && g["staging_slot_stride"] == slot_stride(c)
+                && g.get("staging_slot_stride").is_none()
                 && g["launch_rows_stride"] == c
                 && g.get("live_rows").is_none()
                 && g.get("rht_layout_version").is_none()
@@ -242,14 +234,15 @@ mod tests {
     }
 
     #[test]
-    fn exact_extents_and_aliases() -> Result<()> {
-        // SM120 reader descriptors from the archived TP1 export (job 20044).
+    fn reader_launch_uses_admitted_bank_and_checks_extents() -> Result<()> {
+        // SM120 reader descriptors from TP1 export job 29700.
         let entries: Vec<serde_json::Value> = serde_json::from_str(include_str!(
             "../../../tests/fixtures/ergo_bms_reader_sm120.json"
         ))?;
         let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.register_programs(&library, &entries)?;
+        fixture.accept_program_launches(&library)?;
         let attach = |entries: &[serde_json::Value]| {
             library
                 .programs()?
@@ -273,34 +266,45 @@ mod tests {
                 positions: buf(0x3000000, 65 * 8),
                 page_table: buf(0x4000000, 65 * 2 * 4),
                 out: buf(0x5000000, size),
-                staging: buf(0x6000000, 33 * 64 * c * 2),
+                staging: buf(0x6000000, 0),
                 staging_slots: buf(0x7000000, 65 * 4),
                 launch_rows: buf(0x8000000, 65 * c * 2),
             };
-            assert!(matches!(
-                batch.check(None)?,
-                [Scalar::I32(65), Scalar::I32(2)]
-            ));
-            reader.validate(&batch)?;
+            // Reuse one bound program for different admitted banks. The staging
+            // view starts at this layer in slot zero and ends after it in slot two.
+            for layers in [2, 16] {
+                batch.shape.bank = BmsStaging::new(3, layers, c, 64)?;
+                batch.staging.bytes = (2 * layers + 1) * 64 * c * 2;
+                fixture.record_program_launches(&library)?;
+                reader.validate(&batch)?;
+                // SAFETY: the CPU fixture only records arguments, without accessing buffers.
+                unsafe { reader.launch(&batch, std::ptr::null_mut())? };
+                let launches = fixture.program_launches(&library)?;
+                assert_eq!(launches.len(), 1);
+                assert_eq!(launches[0].scalars, [65, 2, (layers * 64 * c) as u64]);
+                batch.staging.bytes -= 1;
+                assert!(reader.validate(&batch).is_err());
+                batch.staging.bytes += 1;
+            }
             let bank = batch.shape.bank;
-            // Even a single-slot view with ample storage must reject a mismatched bank.
-            // The last pair preserves the slot pitch but changes the BF16 row width.
-            for (layers, channels) in [(15, c), (17, c), (32, c), (8, c * 2)] {
+            for (layers, channels) in [(0, c), (8, c * 2)] {
                 batch.shape.bank = BmsStaging::new(1, layers, channels, 64)?;
                 assert!(reader.validate(&batch).is_err());
                 assert!(batch.validate().is_err());
             }
             batch.shape.bank = bank;
             let mut bad = entries.clone();
-            let entry = bad
-                .iter_mut()
-                .find(|e| e["name"] == reader.program.spec().name)
+            let index = entries
+                .iter()
+                .position(|e| e["name"] == reader.program.spec().name)
                 .unwrap();
-            entry["geometry"]["staging_slot_stride"] = bank.slot_bytes()?.into();
-            assert!(
-                attach(&bad).is_err(),
-                "byte stride accepted as BF16 elements"
-            );
+            bad[index]["geometry"]["staging_slot_stride"] = (bank.slot_bytes()? / 2).into();
+            assert!(attach(&bad).is_err(), "static staging stride accepted");
+            bad[index] = entries[index].clone();
+            bad[index]["scalars"][2]["type"] = "int32".into();
+            assert!(attach(&bad).is_err(), "narrow stride accepted");
+            bad[index]["scalars"].as_array_mut().unwrap().pop();
+            assert!(attach(&bad).is_err(), "missing stride accepted");
             let fields: [fn(&mut Batch) -> &mut Buffer; 8] = [
                 |b| &mut b.q,
                 |b| &mut b.kv,
