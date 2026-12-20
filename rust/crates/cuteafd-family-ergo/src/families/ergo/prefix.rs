@@ -3,7 +3,7 @@
 //! the sole authority for byte counts, record format and positional copies.
 use crate::shared::{
     memory::{
-        Tag,
+        BmsOwner, Tag,
         device::{Allocation, Device},
     },
     prefix::{self, HostCopyEngine, PrefixArgs, Reader, Toggle},
@@ -65,8 +65,7 @@ fn extents(
     );
     let state = ErgoStateLayout::new(cfg, layout, sequences as u64)?;
     let full_bytes = pages
-        .checked_mul(PAGE_ROWS as usize)
-        .and_then(|v| v.checked_mul(layout.record_bytes as usize))
+        .checked_mul(layout.page_bytes)
         .context("Ergo full layer bytes overflow")?;
     let ring_bytes = sequences
         .checked_mul(layout.ring.rows as usize)
@@ -106,12 +105,33 @@ fn extents(
     Ok((layers, full, ring))
 }
 
-/// Exactly the two admitted device backings. `layer()` returns the same record
-/// plane to attention and prefix restoration; there is no independent cache.
+fn staging_offset(layers: &[LayerExtent], bank: cuteafd_core::BmsStaging, layer: usize) -> Result<usize> {
+    ensure!(!layers.get(layer).context("Ergo KV layer index")?.sliding, "Ergo SWA layer has no open page");
+    let ordinal = layers[..layer].iter().filter(|e| !e.sliding).count();
+    bank.offset(0, ordinal).context("Ergo writer outside admitted staging")
+}
+
+/// A partial fork copies just the committed records and the separate header
+/// plane. The mark carries the BF16 open rows, never the uncommitted records.
+fn tail_ranges(layout: &ErgoCacheLayout, rows: usize) -> [std::ops::Range<usize>; 2] {
+    let record = layout.record_bytes as usize;
+    let records = PAGE_ROWS as usize * record;
+    if rows == 0 {
+        [0..0, 0..0]
+    } else if rows == PAGE_ROWS as usize {
+        [0..layout.page_bytes, 0..0]
+    } else {
+        [0..rows * record, records..layout.page_bytes]
+    }
+}
+
+/// Attention and prefix restoration share the same page, ring and optional
+/// full-attention open-page allocations.
 pub struct RankCache<'a> {
     pub device: Device<'a>,
     pub pool: Rc<Allocation<'a>>,
     pub rings: Rc<Allocation<'a>>,
+    staging: Option<Allocation<'a>>,
     layout: ErgoCacheLayout,
     layers: Vec<LayerExtent>,
     sequences: usize,
@@ -126,17 +146,47 @@ impl<'a> RankCache<'a> {
         pages: usize,
     ) -> Result<Self> {
         let (layers, full, ring) = extents(cfg, layout, sequences, pages)?;
+        let staging = layout.staging.map(|bank| -> Result<_> {
+            let owner = bank.owner()?;
+            ensure!(owner.name == BmsOwner::OpenPages.name(), "unexpected Ergo staging owner");
+            Allocation::bms(device, BmsOwner::OpenPages, usize::try_from(owner.bytes)?,
+                Tag::kv("ergo/kv-bms-open-pages"))
+        }).transpose()?;
         let pool = Rc::new(Allocation::new(device, full, Tag::kv("ergo/kv-records"))?);
         let rings = Rc::new(Allocation::new(device, ring, Tag::kv("ergo/kv-rings"))?);
         Ok(Self {
             device,
             pool,
             rings,
+            staging,
             layout: layout.clone(),
             layers,
             sequences,
             pages,
         })
+    }
+    /// Prepare the exact writer against this rank's page and open-page owners.
+    /// Caller supplies lane-local inputs and workspaces. A sliding layer never
+    /// indexes the dense list of full-attention staging planes.
+    pub fn bms_post_batch(
+        &self,
+        layer: usize,
+        mut post: cuteafd_ffi::ergo::QkvPostBatch,
+        phase: cuteafd_ffi::ergo::bms_post::Phase,
+        staging_slots: Buffer,
+        launch_rows: Buffer,
+    ) -> Result<cuteafd_ffi::ergo::bms_post::Batch> {
+        let bank = self.layout.staging.context("Ergo open pages disabled")?;
+        let owner = self.staging.as_ref().context("Ergo staging absent")?.buffer;
+        let offset = staging_offset(&self.layers, bank, layer)?;
+        post.cache = self.layer(layer)?;
+        let batch = cuteafd_ffi::ergo::bms_post::Batch {
+            post, bank, phase, pages: self.pages, staging_slots, launch_rows,
+            staging: prefix::view(owner, offset, owner.bytes.checked_sub(offset).context("Ergo staging extent")?)?,
+            layout: self.layout.full_format.bms_layout().context("Ergo BMS format absent")?,
+        };
+        batch.validate()?;
+        Ok(batch)
     }
     pub fn layout_ring_rows(&self) -> usize { self.layout.ring.rows as usize }
     pub fn layer(&self, index: usize) -> Result<Buffer> {
@@ -448,6 +498,7 @@ impl<'r, 'a> ErgoPrefix<'r, 'a> {
                 .restore(p.slot as u64, len as u64, mark.0 as u64)?
         };
         let mut copy = Vec::new();
+        let mut open = Vec::new();
         for (rank, cache) in self.ranks.iter().enumerate() {
             let at = |at: StateAt, bytes| -> Result<Buffer> {
                 let (owner, offset) = match at {
@@ -459,10 +510,29 @@ impl<'r, 'a> ErgoPrefix<'r, 'a> {
             for c in &plan {
                 copy.push((rank, at(c.destination, c.bytes)?, at(c.source, c.bytes)?));
             }
+            if let Some(bank) = self.state.staging {
+                let live = cache.staging.as_ref().context("Ergo prefix staging absent")?.buffer;
+                let slot = bank.offset(p.slot, 0).context("Ergo prefix staging slot")?;
+                let sliding = usize::try_from(self.state.sliding_mark_bytes()?)?;
+                let offset = (mark.0 as usize).checked_mul(self.mark_bytes)
+                    .and_then(|v| v.checked_add(sliding))
+                    .context("Ergo open-page mark offset")?;
+                open.push((rank, cache.device.library, bank.mark_segment(),
+                    prefix::view(live, slot, bank.slot_bytes()?)?,
+                    prefix::view(self.marks[rank].buffer, offset, bank.slot_bytes()?)?));
+            }
         }
         // SAFETY: the views are checked against retained rank owners and the
         // copy engine fences every reader stream before and after the copies.
-        unsafe { self.copies.copy_d2d(&copy) }
+        unsafe { self.copies.copy_d2d(&copy)? };
+        for (rank, library, segment, live, saved) in open {
+            // SAFETY: the same readers protect the rank's staging and retained
+            // mark arena. Capture zeroes stale rows before publishing the mark.
+            unsafe { crate::shared::bms_kernels::copy_open_page(
+                &self.copies, library, rank, segment, live, saved, len, capture,
+            )? };
+        }
+        Ok(())
     }
     fn snapshot_owners(&self) -> Vec<Rc<Allocation<'a>>> {
         self.ranks
@@ -590,7 +660,7 @@ impl PrefixFamily for ErgoPrefix<'_, '_> {
         self.draft.drain()
     }
     fn layout(&self) -> FamilyLayout {
-        FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages,
+        FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(self.state.staging.is_some(), self.mark_slots > 0),
             page_rows: PAGE_ROWS as usize,
             pages: self.ranks[0].pages,
             page_bytes: self.page_bytes * self.ranks.len(),
@@ -640,6 +710,7 @@ impl PrefixFamily for ErgoPrefix<'_, '_> {
     }
     fn copy_rows(&self, tail: TailCopy) -> Result<(), BoxError> {
         if tail.rows > PAGE_ROWS as usize
+            || (tail.rows != 0 && tail.from == tail.to)
             || (tail.from as usize) >= self.ranks[0].pages
             || (tail.to as usize) >= self.ranks[0].pages
         {
@@ -647,16 +718,18 @@ impl PrefixFamily for ErgoPrefix<'_, '_> {
         }
         let mut copy = Vec::new();
         for (rank, r) in self.ranks.iter().enumerate() {
-            let record = r.layout.record_bytes as usize;
-            let page = record * PAGE_ROWS as usize;
+            let page = r.layout.page_bytes;
+            let ranges = tail_ranges(&r.layout, tail.rows);
             for (layer, e) in r.layers.iter().enumerate().filter(|(_, e)| !e.sliding) {
                 let b = r.layer(layer)?;
                 debug_assert_eq!(b.bytes, e.bytes);
-                copy.push((
-                    rank,
-                    prefix::view(b, tail.to as usize * page, tail.rows * record)?,
-                    prefix::view(b, tail.from as usize * page, tail.rows * record)?,
-                ));
+                for range in ranges.iter().filter(|range| !range.is_empty()) {
+                    copy.push((
+                        rank,
+                        prefix::view(b, tail.to as usize * page + range.start, range.len())?,
+                        prefix::view(b, tail.from as usize * page + range.start, range.len())?,
+                    ));
+                }
             }
         }
         // SAFETY: every view belongs to its rank and all reads are fenced.
@@ -668,7 +741,7 @@ impl PrefixFamily for ErgoPrefix<'_, '_> {
     fn page_segments(&self, page: u32) -> Vec<DeviceRange> {
         let mut out = Vec::new();
         for r in self.ranks {
-            let bytes = PAGE_ROWS as usize * r.layout.record_bytes as usize;
+            let bytes = r.layout.page_bytes;
             for e in r.layers.iter().filter(|e| !e.sliding) {
                 out.push(DeviceRange {
                     addr: r.pool.buffer.ptr as u64 + (e.offset + page as usize * bytes) as u64,
@@ -692,6 +765,97 @@ impl PrefixFamily for ErgoPrefix<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bms_restore_moves_open_rows_and_headers_between_slots() -> Result<(), BoxError> {
+        use crate::shared::memory::device::Stream;
+        use cuteafd_core::GqaRowServingLayout::*;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        fixture.configure_device_flags(&library, 0)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let mut cfg = ErgoConfig::from_hf(&cuteafd_loader_placement::plan::testing::ergo_config())?;
+        cfg.layers = 8;
+        cfg.attention.truncate(cfg.layers);
+        let read = |view: Buffer| -> Result<Vec<u8>> {
+            let mut bytes = vec![0; view.bytes];
+            stream.copy_d2h(&mut bytes, view)?;
+            Ok(bytes)
+        };
+        for full in [I4m, I8I4m] {
+            let layout = ErgoCacheLayout::for_bms_writer(&cfg, full, I8, 2, 64)?;
+            let bank = layout.staging.unwrap();
+            let ranks = [RankCache::allocate(device, &cfg, &layout, 2, 4)?];
+            let rank = &ranks[0];
+            let readers = vec![vec![Reader { device: 0, stream: stream.raw }]];
+            let family = ErgoPrefix::new(&cfg, &ranks, readers, 2, PrefixDraft::new(None))?;
+            assert_eq!(family.layout().open_page, cuteafd_core::prefix::OpenPageRows::CarriedByMark);
+            assert_eq!(family.layout().mark_bytes, layout.total_mark_bytes as usize);
+            assert_eq!(family.page_segments(1).iter().map(|s| s.bytes).sum::<usize>(), family.layout().page_bytes);
+            let staging = rank.staging.as_ref().unwrap().buffer;
+            let original = prefix::view(staging, 0, bank.slot_bytes()?)?;
+            let destination = prefix::view(staging, bank.slot_bytes()?, bank.slot_bytes()?)?;
+            let bytes = (0..original.bytes).map(|v| (v % 251 + 1) as u8).collect::<Vec<_>>();
+            let poison = vec![0xff; destination.bytes];
+            let full_layers: Vec<_> = rank.layers.iter().enumerate().filter(|(_, e)| !e.sliding)
+                .map(|(index, _)| index).collect();
+            assert_eq!(staging_offset(&rank.layers, bank, full_layers[1])?, bank.layer_bytes()?);
+            let swa = rank.layers.iter().position(|e| e.sliding).unwrap();
+            assert!(staging_offset(&rank.layers, bank, swa).is_err());
+            let lane = Allocation::new(device, 6 * 32768, Tag::workspace("ergo/writer-test"))?;
+            let input = |i: usize| prefix::view(lane.buffer, i * 32768, 32768);
+            let post = cuteafd_ffi::ergo::QkvPostBatch {
+                rows: 1, qkv: input(0)?, q_weight: input(1)?, k_weight: input(1)?,
+                positions: input(2)?, slots: input(2)?, cos: input(2)?, sin: input(2)?,
+                query: input(3)?, cache: Buffer::default(),
+            };
+            let phase = cuteafd_ffi::ergo::bms_post::Phase::Prefill;
+            let batch = rank.bms_post_batch(full_layers[1], post, phase, input(4)?, input(5)?)?;
+            assert_eq!(batch.post.cache.ptr, rank.layer(full_layers[1])?.ptr);
+            assert_eq!(batch.staging.ptr, staging.ptr.wrapping_byte_add(bank.layer_bytes()?));
+            assert!(rank.bms_post_batch(swa, post, phase, input(4)?, input(5)?).is_err());
+            let swa_plane = rank.layer(swa)?;
+            let swa_source = prefix::view(swa_plane, 0, layout.sliding_record_bytes as usize)?;
+            let swa_target = prefix::view(swa_plane, swa_plane.bytes / 2, swa_source.bytes)?;
+            for len in [64, 65, 77, 127] {
+                library.copy_h2d(swa_source, &bytes[..swa_source.bytes])?;
+                library.cuda_zero_bytes(swa_target, swa_target.bytes)?;
+                library.copy_h2d(original, &bytes)?;
+                library.copy_h2d(destination, &poison)?;
+                let source = Placement { slot: 0, pages: vec![0, 1], len };
+                let mut restored = Placement { slot: 1, pages: vec![2, 3], len: 0 };
+                family.capture(MarkSlot(1), &source, len)?;
+                family.drain()?;
+                library.cuda_zero_bytes(original, original.bytes)?;
+                family.restore(Some(MarkSlot(1)), &mut restored, len)?;
+                family.drain()?;
+                assert_eq!(restored.len, len);
+                assert_eq!(read(swa_target)?, &bytes[..swa_source.bytes]);
+                let mut expected = bytes.clone();
+                for layer in expected.chunks_exact_mut(bank.layer_bytes()?) {
+                    layer[len % 64 * bank.channels * 2..].fill(0);
+                }
+                assert_eq!(read(destination)?, expected);
+            }
+            let pool = rank.layer(full_layers[1])?;
+            let source = prefix::view(pool, layout.page_bytes, layout.page_bytes)?;
+            let target = prefix::view(pool, 3 * layout.page_bytes, layout.page_bytes)?;
+            let records = 64 * layout.record_bytes as usize;
+            assert!(records < layout.page_bytes);
+            library.copy_h2d(source, &bytes[..source.bytes])?;
+            for rows in [1, 63, 64] {
+                library.cuda_zero_bytes(target, target.bytes)?;
+                family.copy_rows(TailCopy { from: 1, to: 3, rows, owner: None })?;
+                family.drain()?;
+                let mut expected = bytes[..source.bytes].to_vec();
+                expected[rows * layout.record_bytes as usize..records].fill(0);
+                assert_eq!(read(target)?, expected);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn rank_extents_match_planner_for_mixed_records() -> Result<()> {
         use cuteafd_core::GqaRowServingLayout::*;

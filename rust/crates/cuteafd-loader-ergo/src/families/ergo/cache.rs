@@ -4,7 +4,7 @@
 //! SWA-512 sliding layers keep per-sequence rings (`ring=576`, `window=512`, `step=64`).
 use super::{ErgoAttention, ErgoConfig};
 use cuteafd_loader_placement::{serving_capacity::CacheGeometryError, serving_capacity::FamilyCacheGeometry, serving_capacity::KvPlacement, serving_capacity::RankCacheGeometry};
-use cuteafd_core::{GqaRowKvLayout, GqaRowServingLayout};
+use cuteafd_core::{BmsStaging, GqaRowKvLayout, GqaRowServingLayout};
 
 /// Full and sliding KV record layouts. Ergo defaults both to `i8` (`2144/1072` B/tok).
 pub use cuteafd_loader_placement::{family_options::ErgoKvFormats, family_options::ERGO_DEFAULT_KV as DEFAULT_KV};
@@ -33,7 +33,11 @@ pub struct ErgoCacheLayout {
     pub sliding_format: GqaRowServingLayout,
     pub record_bytes: u64,
     pub sliding_record_bytes: u64,
-    /// SWA payload across all ranks for one prefix mark, excluding per-rank bookkeeping.
+    /// Physical layer page stride, including the trailing BMS headers.
+    pub page_bytes: usize,
+    /// Admitted full-attention open pages, separate from the SWA rings.
+    pub staging: Option<BmsStaging>,
+    /// SWA and open-page payload across all ranks, excluding per-rank bookkeeping.
     pub total_mark_bytes: u64,
     pub ring: cuteafd_core::prefix::AppendRing,
     pub geometry: FamilyCacheGeometry,
@@ -61,6 +65,39 @@ impl ErgoCacheLayout {
         if ErgoKvFormats::native_label(full_format).is_none() {
             return Err(invalid("full-attention records support only bf16, fp8, i8"));
         }
+        Self::storage(cfg, ranks, full_format, sliding_format, None)
+    }
+
+    /// Storage for the TP1 exact-row writer and prefix cache only. Launch and
+    /// placement still require a complete native set through `with_formats`.
+    pub fn for_bms_writer(
+        cfg: &ErgoConfig,
+        full_format: GqaRowServingLayout,
+        sliding_format: GqaRowServingLayout,
+        slots: usize,
+        decode_rows: usize,
+    ) -> Result<Self, CacheGeometryError> {
+        let layout = full_format.bms_layout().filter(|v| !v.rotated())
+            .ok_or_else(|| invalid("expected unrotated BMS full-attention pages"))?;
+        if (cfg.heads, cfg.kv_heads, cfg.head_dim) != (64, 8, 128)
+            || cfg.attention.len() != cfg.layers || cfg.full_layers() == 0
+            || !(1..=64).contains(&slots) || decode_rows == 0
+        {
+            return Err(invalid("unsupported Ergo TP1 BMS writer geometry"));
+        }
+        let channels = layout.channels(cfg.kv_heads, cfg.head_dim, cfg.head_dim);
+        let bank = BmsStaging::new(slots, cfg.full_layers(), channels, decode_rows)
+            .map_err(|_| invalid("invalid Ergo staging or decode crosses a seal"))?;
+        Self::storage(cfg, 1, full_format, sliding_format, Some(bank))
+    }
+
+    fn storage(
+        cfg: &ErgoConfig,
+        ranks: usize,
+        full_format: GqaRowServingLayout,
+        sliding_format: GqaRowServingLayout,
+        staging: Option<BmsStaging>,
+    ) -> Result<Self, CacheGeometryError> {
         if ErgoKvFormats::native_label(sliding_format).is_none() {
             return Err(invalid("sliding-window records support only bf16, fp8, i8"));
         }
@@ -78,17 +115,20 @@ impl ErgoCacheLayout {
             return Err(invalid("KV record must be 16-byte aligned"));
         }
         let ring = swa_ring(cfg)?;
-        let full = cfg
-            .attention
-            .iter()
-            .filter(|kind| **kind == ErgoAttention::Full)
-            .count() as u64;
-        let sliding = cfg.layers as u64 - full;
+        if cfg.layers != cfg.attention.len() {
+            return Err(invalid("Ergo attention layer count differs from configuration"));
+        }
+        let full = cfg.full_layers() as u64;
+        let sliding = cfg.sliding_layers() as u64;
         let overflow = || CacheGeometryError::Overflow("Ergo cache storage");
-        let unit = full
-            .checked_mul(record_bytes)
-            .and_then(|b| b.checked_mul(PAGE_ROWS))
-            .ok_or_else(overflow)?;
+        let page_bytes = if staging.is_some() {
+            full_format.page_bytes(cfg.kv_heads / ranks, cfg.head_dim, PAGE_ROWS as usize)
+        } else {
+            (record_bytes as usize).checked_mul(PAGE_ROWS as usize).ok_or_else(overflow)?
+        };
+        let unit = full.checked_mul(page_bytes as u64).ok_or_else(overflow)?;
+        let open_bytes = staging.map(|bank| bank.slot_bytes()).transpose()
+            .map_err(|_| overflow())?.unwrap_or(0) as u64;
         let rings = sliding
             .checked_mul(ring.rows)
             .and_then(|b| b.checked_mul(sliding_record_bytes))
@@ -97,9 +137,10 @@ impl ErgoCacheLayout {
             .checked_mul(cfg.window as u64)
             .and_then(|b| b.checked_mul(sliding_record_bytes))
             .ok_or_else(overflow)?;
+        let marks = marks.checked_add(open_bytes).ok_or_else(overflow)?;
         let rank = RankCacheGeometry {
             persistent_unit_bytes: unit,
-            active_state_per_sequence_bytes: rings.checked_add(16).ok_or_else(overflow)?,
+            active_state_per_sequence_bytes: rings.checked_add(open_bytes).and_then(|v| v.checked_add(16)).ok_or_else(overflow)?,
             retained_mark_bytes: marks.checked_add(16).ok_or_else(overflow)?,
             ..Default::default()
         };
@@ -109,6 +150,8 @@ impl ErgoCacheLayout {
             sliding_format,
             record_bytes,
             sliding_record_bytes,
+            page_bytes,
+            staging,
             total_mark_bytes: marks.checked_mul(ranks as u64).ok_or_else(overflow)?,
             ring,
             geometry: FamilyCacheGeometry {
@@ -142,6 +185,7 @@ pub struct ErgoStateLayout {
     pub row_bytes: u64,
     pub sliding: Vec<usize>,
     pub sequences: u64,
+    pub staging: Option<BmsStaging>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +210,11 @@ impl ErgoStateLayout {
         if sequences == 0 {
             return Err(invalid("no sequence slots"));
         }
+        if cache.staging.is_some() != cache.full_format.bms_layout().is_some()
+            || cache.staging.is_some_and(|bank| bank.slots as u64 != sequences || bank.layers != cfg.full_layers())
+        {
+            return Err(invalid("Ergo open pages differ from admitted slots or layers"));
+        }
         let sliding = cfg
             .attention
             .iter()
@@ -177,9 +226,12 @@ impl ErgoStateLayout {
             row_bytes: cache.sliding_record_bytes,
             sliding,
             sequences,
+            staging: cache.staging,
         };
         layout.active_bytes()?;
-        layout.mark_bytes()?;
+        if layout.mark_bytes()?.checked_mul(cache.ranks as u64) != Some(cache.total_mark_bytes) {
+            return Err(invalid("Ergo mark size differs from admitted layout"));
+        }
         Ok(layout)
     }
 
@@ -190,6 +242,7 @@ impl ErgoStateLayout {
             .ok_or(CacheGeometryError::Overflow("Ergo sliding ring"))
     }
 
+    /// SWA ring allocation only. The named BMS owner charges its own staging.
     pub fn active_bytes(&self) -> Result<u64, CacheGeometryError> {
         let ring = self.ring_bytes()?;
         (self.sliding.len() as u64)
@@ -199,6 +252,13 @@ impl ErgoStateLayout {
     }
 
     pub fn mark_bytes(&self) -> Result<u64, CacheGeometryError> {
+        let open = self.staging.map(|bank| bank.slot_bytes()).transpose()
+            .map_err(|_| CacheGeometryError::Overflow("Ergo open-page mark"))?.unwrap_or(0);
+        self.sliding_mark_bytes()?.checked_add(open as u64)
+            .ok_or(CacheGeometryError::Overflow("Ergo positional mark"))
+    }
+
+    pub fn sliding_mark_bytes(&self) -> Result<u64, CacheGeometryError> {
         (self.sliding.len() as u64)
             .checked_mul(self.ring.window)
             .and_then(|rows| rows.checked_mul(self.row_bytes))
@@ -385,6 +445,33 @@ mod tests {
             ErgoKvFormats::resolve(ErgoKvFormats::DEFAULT, None, Some(cuteafd_core::KvPrecision::I4))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn exact_writer_charges_open_pages_and_marks_separately() {
+        use GqaRowServingLayout::*;
+        let cfg = ErgoConfig::from_hf(&crate::plan::testing::ergo_config()).unwrap();
+        let ordinary = ErgoCacheLayout::new(&cfg, 1).unwrap();
+        let writer = |format, sliding, slots, rows| ErgoCacheLayout::for_bms_writer(&cfg, format, sliding, slots, rows);
+        for (format, channels) in [(I4m, 2048), (I8I4m, 1024)] {
+            let cache = writer(format, I8, 3, 64).unwrap();
+            let state = ErgoStateLayout::new(&cfg, &cache, 3).unwrap();
+            let rank = &cache.geometry.ranks[0];
+            let open = cfg.full_layers() as u64 * PAGE_ROWS * channels * 2;
+            assert_eq!(state.staging.unwrap().owner().unwrap().bytes, 3 * open);
+            assert_eq!(state.mark_bytes().unwrap(), ordinary.total_mark_bytes + open);
+            assert_eq!(rank.retained_mark_bytes, cache.total_mark_bytes + 16);
+            assert_eq!(rank.active_state_per_sequence_bytes, state.active_bytes().unwrap() / 3 + open + 16);
+            assert_eq!(rank.persistent_unit_bytes, cfg.full_layers() as u64 * cache.page_bytes as u64);
+            assert_ne!(cache.prefix_identity(&cfg), ordinary.prefix_identity(&cfg));
+            assert!(ErgoStateLayout::new(&cfg, &cache, 4).is_err());
+            assert!(writer(format, I4m, 3, 64).is_err());
+            assert!(writer(format, I8, 3, 65).is_err());
+            assert!(writer(format, I8, 0, 64).is_err());
+        }
+        for format in [Bf16, I8, I4, I8I4, I4mr, I8I4mr] {
+            assert!(writer(format, I8, 3, 64).is_err());
+        }
     }
 
     #[test]
