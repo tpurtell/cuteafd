@@ -7,7 +7,7 @@
 use crate::families::hy4_common::golden::{
     check_target_logits, digest_f32, exact_rows, load_published_reference, read_u32_bin, score_window_direct_tail, target_diff,
 };
-use super::execution::Hy4Engine;
+use super::execution::{EnginePlacement, Hy4Engine};
 use crate::shared::golden_scores::{scored_nll, ReferenceRows};
 use crate::shared::memory::device::Device;
 use anyhow::{ensure, Context, Result};
@@ -338,8 +338,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
         );
     }
     let (_, attention) = super::serve::resolve_attention_placement(devices.len(), args.attention_placement.as_str())?;
-    formats.check_attention_placement(devices.len(), attention)?;
-    let context_split = attention == cuteafd_loader_placement::placement::AttentionPlacement::Context;
+    let context_split = EnginePlacement::Golden(attention).context_split(devices.len(), formats)?;
     let local_pages = if context_split { max_pages.div_ceil(2).max(16) } else { max_pages };
     let draft_tp = if args.resume_dfly2 && args.tp2_dflash { 2 } else { 1 };
     ensure!(
@@ -353,7 +352,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
         } else {
             0
         };
-        Hy4Engine::new_serving(
+        Hy4Engine::new_multi_golden(
             &devices,
             &programs,
             None,
@@ -375,7 +374,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
             Default::default(),
         )?
     } else {
-        Hy4Engine::new(
+        Hy4Engine::new_golden(
             &devices,
             &programs,
             &checkpoint,
@@ -1113,6 +1112,26 @@ mod tests {
     }
 
     use clap::Parser;
+
+    #[test]
+    fn golden_i8_heads_exception_is_limited_to_matched_flash_tp2() -> anyhow::Result<()> {
+        use super::{EnginePlacement::{Golden, Serving}, KvFormats, MlaKvLayout::*};
+        use cuteafd_loader_placement::placement::AttentionPlacement::{Context, Heads, Layers};
+
+        let i8 = KvFormats::launch(I8, None)?;
+        assert!(!Golden(Heads).context_split(2, i8)?);
+        assert!(Serving(Heads).context_split(2, i8).is_err());
+        assert!(Golden(Context).context_split(2, i8)?);
+        assert!(Golden(Layers).context_split(2, i8).is_err());
+        assert!(Golden(Heads).context_split(3, i8).is_err());
+        assert!(i8.check_tp2_dflash(2, true, false).is_err());
+        for dsa in [I4, I8RopeI8, I4RopeI8] {
+            let pair = KvFormats::launch(dsa, Some(cuteafd_core::KvPrecision::I8))?;
+            assert!(Golden(Heads).context_split(2, pair).is_err());
+        }
+        assert!(Golden(Heads).context_split(2, KvFormats { dsa: I8, swa: Fp8 }).is_err());
+        Ok(())
+    }
 
     #[test]
     fn default_prefill_unit_rounds_down_to_page_size_for_a00() -> anyhow::Result<()> {

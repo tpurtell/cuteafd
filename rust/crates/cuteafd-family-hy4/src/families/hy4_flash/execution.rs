@@ -2257,10 +2257,35 @@ pub struct Hy4Engine<'a> {
     bms: Option<Rc<BmsRanks<'a>>>,
 }
 
+/// Only the private golden runner can exercise the unqualified i8 heads path.
+/// Serving always uses the same placement policy as admission.
+#[derive(Clone, Copy)]
+pub(super) enum EnginePlacement {
+    Serving(AttentionPlacement),
+    Golden(AttentionPlacement),
+}
+
+impl EnginePlacement {
+    pub(super) fn context_split(self, gpus: usize, formats: KvFormats) -> Result<bool> {
+        formats.validate()?;
+        let attention = match self {
+            Self::Golden(AttentionPlacement::Heads) if gpus == 2
+                && formats.dsa == MlaKvLayout::I8 && formats.swa == MlaKvLayout::I8 => return Ok(false),
+            Self::Serving(p) | Self::Golden(p) => p,
+        };
+        formats.check_attention_placement(gpus, attention)?;
+        match (gpus, attention) {
+            (1 | 2, AttentionPlacement::Heads) => Ok(false),
+            (2, AttentionPlacement::Context) => Ok(true),
+            _ => anyhow::bail!("Hy4Engine does not support attention placement {attention:?} on {gpus} GPU(s)"),
+        }
+    }
+}
+
 impl<'a> Hy4Engine<'a> {
     /// Single-sequence constructor used by `hy4f-golden`.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub(super) fn new_golden(
         devices: &[Device<'a>],
         programs: &'a Programs<'a>,
         checkpoint: &Checkpoint,
@@ -2277,7 +2302,7 @@ impl<'a> Hy4Engine<'a> {
         let context_split = devices.len() == 2 && attention == AttentionPlacement::Context;
         let max_context = crate::families::hy4_common::served_context_tokens(
             max_pages, if context_split { devices.len() } else { 1 });
-        Self::new_serving(
+        Self::new_multi_golden(
             devices,
             programs,
             None,
@@ -2300,10 +2325,10 @@ impl<'a> Hy4Engine<'a> {
         )
     }
 
-    /// Serving & multi-sequence constructor with exact prefix mark slots, COW page pool,
+    /// Multi-sequence golden constructor with exact prefix mark slots, COW page pool,
     /// and packed per-wave scratch arenas matching `Hy4Inputs` admission (local Engram, warm off).
     #[allow(clippy::too_many_arguments)]
-    pub fn new_serving(
+    pub(super) fn new_multi_golden(
         devices: &[Device<'a>],
         programs: &'a Programs<'a>,
         preloaded_programs: Option<Vec<Hy4Programs<'a>>>,
@@ -2331,7 +2356,7 @@ impl<'a> Hy4Engine<'a> {
             checkpoint,
             cfg,
             formats,
-            attention,
+            EnginePlacement::Golden(attention),
             unit_rows,
             decode_rows,
             prefill_waves,
@@ -2352,14 +2377,14 @@ impl<'a> Hy4Engine<'a> {
     /// Serving & multi-sequence constructor supporting optional Spark RemoteArena Engram serving
     /// (`engram_session`) or local `ENGRAM_WARM=on` background page-cache warming (`engram_warm`).
     #[allow(clippy::too_many_arguments)]
-    pub fn new_serving_with_engram(
+    pub(super) fn new_serving_with_engram(
         devices: &[Device<'a>],
         programs: &'a Programs<'a>,
         mut preloaded_programs: Option<Vec<Hy4Programs<'a>>>,
         checkpoint: &Checkpoint,
         cfg: Hy4FlashConfig,
         formats: KvFormats,
-        attention: AttentionPlacement,
+        placement: EnginePlacement,
         unit_rows: usize,
         decode_rows: usize,
         prefill_waves: usize,
@@ -2380,14 +2405,7 @@ impl<'a> Hy4Engine<'a> {
         let max_rows = unit_rows.max(decode_rows);
         let gpus = devices.len();
         ensure!(matches!(gpus, 1 | 2), "Hy4Engine supports 1 or 2 GPUs, got {gpus}");
-        formats.validate()?;
-        formats.check_attention_placement(gpus, attention)?;
-        let context_split = match (gpus, attention) {
-            (1, AttentionPlacement::Heads) => false,
-            (2, AttentionPlacement::Heads) => false,
-            (2, AttentionPlacement::Context) => true,
-            _ => anyhow::bail!("Hy4Engine does not support attention placement {attention:?} on {gpus} GPU(s)"),
-        };
+        let context_split = placement.context_split(gpus, formats)?;
         ensure!(onboarded_experts.len() == gpus, "onboarded_experts rank count mismatch");
         ensure!(
             max_sequences > 0 && max_pages > 0 && unit_rows > 0 && (1..=4).contains(&prefill_waves),

@@ -997,7 +997,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 &checkpoint,
                 cfg.clone(),
                 formats,
-                attention_placement,
+                super::execution::EnginePlacement::Serving(attention_placement),
                 unit_rows,
                 decode_rows,
                 prefill_waves,
