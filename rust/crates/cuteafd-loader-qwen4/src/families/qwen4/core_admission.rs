@@ -196,6 +196,22 @@ pub struct CoreCharges {
 }
 
 impl CoreCharges {
+    /// The projection programs every rank loads: all of `core`'s geometries, and the MUL1 prefill programs of the whole
+    /// body on a GPU of each SM count in `sms` (the routes depend on it), so that the owner of any rank binds from them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn loaded_programs(cfg: &Qwen4Config, core: SplitCore<'_>, decode_rows: usize, prefill_rows: usize,
+        draft_rows: Option<usize>, prefill: CorePrefill, sms: &[usize], manifest: &serde_json::Value) -> Result<Vec<String>> {
+        ensure!(!sms.is_empty(), "Qwen4 MoE split core needs each rank's SM count");
+        let mut programs = Vec::new();
+        for &gpu in sms {
+            for name in Self::from_package(cfg, core, &vec![0; cfg.layers], 1, decode_rows, prefill_rows, draft_rows, prefill,
+                &[gpu], manifest)?.programs {
+                if !programs.contains(&name) { programs.push(name); }
+            }
+        }
+        Ok(programs)
+    }
+
     /// `core` is the view's split keep-list (`super::core::compact_projections` or
     /// `super::core::fp8_projections`), `owners` the whole-layer owner of each loaded target
     /// layer. Decode slots hold `decode_rows`, prefill slots `prefill_rows`; `draft_rows` is
@@ -667,6 +683,23 @@ mod tests {
             let refused = charge(&chain, "core:int8".parse().map_err(anyhow::Error::msg)?, prefill_rows).unwrap_err();
             assert!(format!("{refused:#}").contains("no MUL1 A8 prefill programs"), "{refused:#}");
         }
+        // Every rank binds its owner's programs from the one loaded list: at 4096 rows the unpacked route's fill test
+        // depends on the GPU's SM count, so the list holds the routes of each coordinator GPU.
+        let programs = |sms: usize| CoreCharges::from_package(&cfg, SplitCore::Trellis(&core), &[0], 1, 64, 4096, None,
+            Request::Auto.core_prefill(), &[sms], &routed).map(|charges| charges.programs);
+        let full = programs(188)?;
+        let (other, theirs) = (1..188).rev().find_map(|sms| programs(sms).ok().filter(|p| *p != full).map(|p| (sms, p)))
+            .expect("a GPU whose SM count changes the routes");
+        let loaded = |sms: &[usize]| CoreCharges::loaded_programs(&cfg, SplitCore::Trellis(&core), 64, 4096, None,
+            Request::Auto.core_prefill(), sms, &routed);
+        // With rank 0 on the smaller GPU, rank 0's routes alone leave out a program of rank 1's.
+        let lacks = |list: &[String], of: &[String]| of.iter().any(|name| !list.contains(name));
+        assert!(lacks(&theirs, &full) || lacks(&full, &theirs), "{other} SMs");
+        let both = loaded(&[other, 188])?;
+        assert!(!lacks(&both, &full) && !lacks(&both, &theirs), "{other} and 188 SMs");
+        assert_eq!(both.len(), both.iter().collect::<std::collections::BTreeSet<_>>().len());
+        assert_eq!(loaded(&[188, 188])?, full);
+        assert!(loaded(&[]).is_err());
         // A package that misses one program the routes name keeps the chain.
         let mut partial = routed.clone();
         partial["families"]["dense_trellis_k6"]["v41_programs"] =

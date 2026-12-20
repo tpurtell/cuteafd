@@ -26,8 +26,9 @@ pub enum Request {
     Auto,
     Int8,
     Exact,
-    /// The dense core and the routed experts asked for apart. Never two equal modes: those are the plain request
-    /// ([`Request::of`]).
+    /// The dense core and the routed experts asked for apart. Two equal modes only for an explicit `core:int8`,
+    /// which also needs a dense int8 path ([`Request::check_checkpoint`]) where plain `int8` does not; any other
+    /// equal pair is the plain request ([`Request::of`]).
     Parts { core: Mode, routed: Mode },
 }
 
@@ -76,7 +77,8 @@ impl FromStr for Request {
                 differ, and the routed experts on RTX and Sparks run one mode"))),
             _ => {}
         }
-        Ok(Self::of(core.unwrap_or(Mode::Auto), rtx.or(sparks).unwrap_or(Mode::Auto)))
+        let (core, routed) = (core.unwrap_or(Mode::Auto), rtx.or(sparks).unwrap_or(Mode::Auto));
+        Ok(if core == Mode::Int8 { Self::Parts { core, routed } } else { Self::of(core, routed) })
     }
 }
 impl fmt::Display for Request {
@@ -430,7 +432,7 @@ mod tests {
     }
 
     /// `EXL3_PREFILL` takes the per-part grammar that servers report: a part not named is `auto`, `rtx` and `sparks`
-    /// set the one routed mode, and equal modes are the plain request.
+    /// set the one routed mode, and equal modes are the plain request, except an explicit `core:int8`.
     #[test]
     fn parts_parse_display_and_resolve_each_part() {
         use Mode as M;
@@ -443,7 +445,8 @@ mod tests {
             ("core:int8", Request::Parts { core: M::Int8, routed: M::Auto }, "core:int8,rtx:auto"),
             ("rtx:int8", Request::Parts { core: M::Auto, routed: M::Int8 }, "core:auto,rtx:int8"),
             ("core:exact,rtx:auto", Request::Parts { core: M::Exact, routed: M::Auto }, "core:exact,rtx:auto"),
-            ("core:int8,rtx:int8", Request::Int8, "int8"),
+            ("core:int8,rtx:int8", Request::Parts { core: M::Int8, routed: M::Int8 }, "core:int8,rtx:int8"),
+            ("sparks:int8,core:int8", Request::Parts { core: M::Int8, routed: M::Int8 }, "core:int8,rtx:int8"),
             ("core:exact,sparks:exact", Request::Exact, "exact"),
             ("core:auto", Request::Auto, "auto"),
             ("sparks:auto", Request::Auto, "auto"),
@@ -514,6 +517,14 @@ mod tests {
                     assert!(error.starts_with(&format!("org/Model: EXL3_PREFILL=core:int8,rtx:{routed} needs an int8 dense core"))
                         && error.contains(&format!("of {family}")) && error.contains("leave the core part at auto"), "{error}");
                     Request::Parts { core: M::Exact, routed }.check_checkpoint(snapshot, family, codebook).unwrap();
+                }
+                // An explicit core:int8 with int8 experts takes both checks; plain int8 never needed a dense path.
+                let both = Request::Parts { core: M::Int8, routed: M::Int8 }.check_checkpoint(snapshot, family, codebook);
+                match Request::Int8.check_checkpoint(snapshot, family, codebook) {
+                    Err(plain) => assert_eq!(both.unwrap_err().to_string(), plain.to_string(), "{family} {codebook:?}"),
+                    Ok(()) if dense => both.unwrap(),
+                    Ok(()) => assert!(both.unwrap_err().to_string().starts_with(
+                        "org/Model: EXL3_PREFILL=core:int8,rtx:int8 needs an int8 dense core"), "{family} {codebook:?}"),
                 }
                 // The routed part answers as the plain request does.
                 for core in [M::Auto, M::Exact] {

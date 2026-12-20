@@ -2910,7 +2910,7 @@ impl<'a> GlmfEngine<'a> {
 
     #[allow(clippy::too_many_arguments)]
     fn tp2_rank(&self, rank: usize, layer: usize, lane: usize, w: &Workspace<'_>, rows: usize, out: *mut c_void, cap: &str) -> Result<()> {
-        let premixed = self.core_premix(rank, layer, rows, cap)?;
+        let premixed = self.core_premix(rank, Some(w), layer, rows, cap)?;
         let tp2 = self.tp2.as_ref().context("TP2 experts")?;
         self.collect_tp2_routes(rank, layer, lane, w, rows)?;
         self.on(rank, || {
@@ -5400,7 +5400,7 @@ impl<'a> GlmfEngine<'a> {
                 }
             }
         })?;
-        if !matches!(experts, Some(Experts::Local(_))) && !self.spark_bf16 && self.core_premix(0, index, t, cap)?.is_none() {
+        if !matches!(experts, Some(Experts::Local(_))) && !self.spark_bf16 && self.core_premix(0, Some(w), index, t, cap)?.is_none() {
             let grid = self.quantize_grid.blocks(t, h);
             self.run("expert_input_quant", &[("source_ptr", w.x.buffer.ptr), ("values_ptr", w.wire.buffer.ptr),
                 // SAFETY: the scale rows follow the payload inside each wire row.
@@ -5492,7 +5492,7 @@ impl<'a> GlmfEngine<'a> {
         let experts = self.routed_experts(index).context("MoE layer without experts")?;
         // The front asked the same: it left out the FP8 rows where the shared expert's gate stores the mix.
         let local_input = || -> Result<ExpertInput> {
-            Ok(self.core_premix(0, index, t, cap)?.map_or(ExpertInput::Fp8K32(w.wire.buffer.ptr), |mixed| ExpertInput::Mixed(mixed.ptr)))
+            Ok(self.core_premix(0, Some(w), index, t, cap)?.map_or(ExpertInput::Fp8K32(w.wire.buffer.ptr), |mixed| ExpertInput::Mixed(mixed.ptr)))
         };
         let shared = || {
             self.ffn(w, layer, self.cfg.moe_intermediate, cap, w.shared.buffer.ptr, rows)?;

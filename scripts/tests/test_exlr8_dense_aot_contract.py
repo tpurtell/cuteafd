@@ -1265,7 +1265,7 @@ def test_nemochonk_dense_and_fp8_aot_cmake_placement_and_filtered_worklist(tmp_p
     for probe in ("supports_dense_fitq", "supports_dense_fitq_q4k6", "supports_fused_fitq",
                   "supports_fitq_a8", "supports_wide_rotation"):
         setattr(caps, probe, lambda: True)
-    for probe in ("supports_v41_core", "supports_v41_mul1_decode"):
+    for probe in ("supports_v41_core", "supports_v41_mul1_decode", "supports_mul1_prefill"):
         setattr(caps, probe, lambda: False)
     monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", caps)
 

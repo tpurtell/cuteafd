@@ -249,6 +249,25 @@ def supports_v41_core(source: Path | None = None) -> bool:
     return (_default_source(source) / "b12x" / "gemm" / "trellis_linear" / "_v41_routes.py").is_file()
 
 
+def supports_mul1_prefill(source: Path | None = None) -> bool:
+    """True when the verified SparkInfer tree compiles the generic MUL1 prefill programs other families' plain matrices
+    run on SM120 (#912 Track 2, #1025): the INT8 H128 quantizer, and A16, A8 and unpacked GEMMs that also write the raw
+    F32 accumulator of a TP2 input half. A pin with V4.1's own programs alone has none of the A8 or raw F32 forms."""
+    kernels = _default_source(source) / "b12x" / "gemm" / "trellis_linear"
+    wanted = {"_v41_prefill_a8": {"compile_v41_h128_quant_a8_aot": None, "compile_v41_prefill_a8_aot": "out_raw_f32"},
+              "_v41_prefill_a16": {"compile_v41_prefill_a16_aot": "out_raw_f32"},
+              "_v41_prefill_unpacked": {"compile_v41_prefill_unpacked_aot": "out_raw_f32"}}
+    for module, functions in wanted.items():
+        path = kernels / f"{module}.py"
+        if not path.is_file():
+            return False
+        defined = {node.name: {arg.arg for arg in (*node.args.args, *node.args.kwonlyargs)}
+                   for node in ast.parse(path.read_text(encoding="utf-8")).body if isinstance(node, ast.FunctionDef)}
+        if not all(name in defined and (arg is None or arg in defined[name]) for name, arg in functions.items()):
+            return False
+    return True
+
+
 def supports_v41_mul1_decode(source: Path | None = None) -> bool:
     """True when the verified SparkInfer tree exports SM120 adaptive fused V4.1 MUL1 decode
     programs (ABI v16)."""

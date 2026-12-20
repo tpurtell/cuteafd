@@ -1453,6 +1453,16 @@ def check_exl3_prefill(request):
     if request == "int8" and (checkpoint.get("quantization_config") or {}).get("codebook") != codebook:
         print("Error: test/model: EXL3_PREFILL=int8 needs int8 prefill programs", file=sys.stderr)
         sys.exit(2)
+    # Request::from_str: a part given twice, and rtx and sparks apart, are refused.
+    items = [item.split(":", 1) for item in (request or "").split(",") if ":" in item]
+    names = [part for part, _ in items]
+    modes = dict(items)
+    refused = next((f"{part} given twice" for part in names if names.count(part) > 1), None)
+    if refused is None and modes.get("rtx", modes.get("sparks")) != modes.get("sparks", modes.get("rtx")):
+        refused = f"rtx:{modes['rtx']} and sparks:{modes['sparks']} differ"
+    if refused:
+        print(f"Error: EXL3_PREFILL must be auto, int8 or exact, or part:mode items separated by commas, got {request!r}: {refused}", file=sys.stderr)
+        sys.exit(2)
 if "--resolve-settings-only" in args:
     from pathlib import Path
     if "--exl3-prefill" in args:
@@ -3111,6 +3121,18 @@ def test_int8_prefill_is_refused_before_anything_starts(tmp_path, value, dry_run
         return
     assert result.returncode != 0 and "EXL3_PREFILL=int8 needs int8 prefill programs" in result.stderr, result.stderr
     assert "cuteafd serve-glmf" not in result.stderr and "expertd-native" not in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("value,why", [("core:exact,core:auto", "core given twice"),
+                                       ("rtx:exact,sparks:auto", "rtx:exact and sparks:auto differ")])
+def test_parts_the_plan_refuses_are_refused_before_a_restart_stops_anything(tmp_path, value, why):
+    # The launcher checks only the shape of part:mode items; the plan's refusal must come before --restart stops a
+    # healthy deployment, also when no part asks for int8.
+    result = _family_launch_result(tmp_path, GLMF_FITQ_CONFIG, "test/glmf", EXL3_PREFILL_KEYS + f"EXL3_PREFILL={value}\n",
+                                   restart=True)
+    assert result.returncode != 0 and f"EXL3_PREFILL={value}: refused by the plan above; nothing was stopped" in result.stderr, result.stderr
+    assert why in result.stderr, result.stderr
+    assert "rm -f" not in result.stderr and not _deployment_plans(result), result.stderr
 
 
 def test_int8_prefill_is_refused_before_a_restart_stops_anything(tmp_path):

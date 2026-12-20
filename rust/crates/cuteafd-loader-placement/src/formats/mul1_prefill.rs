@@ -263,6 +263,10 @@ impl OwnerLayout {
     pub fn bytes(&self) -> Result<Vec<(&'static str, usize)>> { owner_bytes(&self.matrices, self.capacity, self.sms, self.precision) }
     /// The programs the owner binds.
     pub fn programs(&self) -> BTreeSet<String> { programs(&self.matrices, self.capacity, self.sms, self.precision) }
+    /// Whether the owner runs `matrix` in a prefill unit of `rows` rows ([`Dense::routes`]); the exact chain otherwise.
+    pub fn runs(&self, matrix: Dense, rows: usize) -> bool {
+        self.matrices.binary_search(&matrix).is_ok() && matrix.routes(self.precision, rows)
+    }
 }
 
 /// The V4.1-ABI core programs a dense trellis package states (`families.dense_trellis_k6.v41_programs`).

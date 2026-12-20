@@ -64,7 +64,7 @@ impl CoreRankLayout {
         for layout in self.decode.iter().chain(&self.prefill).chain(&self.target_head).chain(&self.draft_head) {
             bytes = bytes.checked_add(layout.bytes()?).context("Flash K6 scratch sum overflow")?;
         }
-        for owner in &self.mul1_prefill {
+        if let Some(owner) = &self.mul1_prefill {
             for (_, owned) in owner.bytes()? { bytes = bytes.checked_add(owned).context("Flash K6 scratch sum overflow")?; }
         }
         if let Some(stages) = &self.stages { for stage in stages {
@@ -301,7 +301,7 @@ impl CoreCharges {
             for layout in decode.iter().chain(&prefill).chain(&target_head).chain(&draft_head) {
                 allocations.extend(layout.storage()?.owners.values().map(|&bytes| bytes as u64));
             }
-            for owner in &mul1_prefill {
+            if let Some(owner) = &mul1_prefill {
                 allocations.extend(owner.bytes()?.into_iter().map(|(_, bytes)| bytes as u64));
             }
             if let Some(stages) = &stages {

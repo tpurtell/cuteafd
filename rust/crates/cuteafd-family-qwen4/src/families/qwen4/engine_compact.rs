@@ -31,7 +31,7 @@ use crate::shared::dense_trellis::{codebook, CoreHead, CoreWeights, Projection, 
 use crate::families::qwen4::weights::SplitWeights;
 use cuteafd_ffi::{dense_trellis::{DispatchStep, InputStep, TrellisDType}, draft_projection::ProjectionOutput,
     native_attention::Fp8Projections, CuteafdDeviceBuffer as Buffer};
-use cuteafd_loader_qwen4::{families::qwen4::core_admission::fp8_scratch, families::qwen4::core_admission::CoreCharges, families::qwen4::core_admission::CoreStageLayout, families::qwen4::core_admission::CoreWeight, families::qwen4::core_admission::SlotScratch};
+use cuteafd_loader_qwen4::{families::qwen4::core_admission::fp8_scratch, families::qwen4::core_admission::CoreCharges, families::qwen4::core_admission::CoreStageLayout, families::qwen4::core_admission::CoreWeight};
 use crate::shared::dense_trellis::mul1_prefill::{self, Mul1Prefill, Mul1PrefillScratch};
 use cuteafd_loader_placement::formats::mul1_prefill::{Dense, OwnerLayout, Output, Precision};
 use cuteafd_loader_placement::plan::fitq_prefill::CorePrefill;

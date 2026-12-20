@@ -49,6 +49,12 @@ fn route_matrix(weights: &CoreWeights<'_>) -> Option<Dense> {
         { Output::RawF32 } else { Output::Bf16 })
 }
 
+/// Whether a prefill slot whose MUL1 owner is `owner` runs `matrix` on it at `rows` ([`OwnerLayout::runs`]). Such a
+/// matrix rotates its own rows: it leaves none for a neighbour and stores no routed experts' mix.
+fn on_mul1(owner: Option<&OwnerLayout>, matrix: Option<Dense>, rows: usize) -> bool {
+    owner.zip(matrix).is_some_and(|(owner, matrix)| owner.runs(matrix, rows))
+}
+
 /// A slot's projection scratch: the exact chain's, and for a prefill slot on the shared MUL1 programs their owner.
 struct Scratch<'a> { projection: Option<ProjectionScratch<'a>>, mul1: Option<Mul1Prefill<'a>>, rows: usize,
     stages: BTreeMap<&'static str, Allocation<'a>> }
@@ -286,7 +292,7 @@ impl<'a> GlmfEngine<'a> {
         let mut shared = std::collections::BTreeSet::new();
         for (rank, bound) in self.core.iter().enumerate() {
             for &index in bound.iter().flat_map(|core| core.premixed.values()) {
-                if self.core_premix(rank, index, 1, "m64")?.is_some() { shared.insert(index); }
+                if self.core_premix(rank, None, index, 1, "m64")?.is_some() { shared.insert(index); }
             }
         }
         let wide = |widths: &[usize]| widths.iter().filter(|&&w| w > 128).count();
@@ -406,14 +412,24 @@ impl<'a> GlmfEngine<'a> {
         }
         Ok(())
     }
+    /// Whether slot `w` runs `weights` on its shared MUL1 prefill programs at `rows` ([`on_mul1`]); never in a live graph.
+    fn mul1_runs(&self, rank: usize, w: &Workspace<'_>, weights: &CoreWeights<'_>, rows: usize) -> bool {
+        self.active_step_header(rank).is_none() && on_mul1(w.core.as_ref().and_then(|slot| slot.scratch.mul1.as_ref())
+            .map(Mul1Prefill::layout), route_matrix(weights), rows)
+    }
     /// Where the shared expert's gate stores the routed experts' input mix of layer `index` at `rows` rows, for that
     /// launch, the experts after it and the FP8 rounding they then skip. `None` where the experts mix for themselves.
-    pub(super) fn core_premix(&self, rank: usize, index: usize, rows: usize, cap: &str) -> Result<Option<Buffer>> {
+    /// `w`: the slot of the step, whose MUL1 owner may run the gate (`None` only for decode, where no slot has one).
+    pub(super) fn core_premix(&self, rank: usize, w: Option<&Workspace<'_>>, index: usize, rows: usize, cap: &str)
+        -> Result<Option<Buffer>> {
         let Some(Some(core)) = self.core.get(rank) else { return Ok(None) };
         if core.premixed.is_empty() { return Ok(None); }
+        ensure!(w.is_some() || is_decode(cap), "Flash premix of a prefill step needs its slot");
         let layer = if rank == 0 { &self.weights.layers[index] } else { &self.peer()?.layers[index] };
         let Some(gate) = layer.core.get(&ffn_key(layer, "gate")) else { return Ok(None) };
         if core.premixed.get(&(gate.suh.buffer.ptr as usize)) != Some(&index) { return Ok(None); }
+        // A gate on the MUL1 prefill programs rotates for itself and stores no mix, so the experts mix their own rows.
+        if w.is_some_and(|w| self.mul1_runs(rank, w, gate, rows)) { return Ok(None); }
         let projection = core.projections.get(&key(gate)).context("Flash K6 unbound geometry")?;
         let live = self.active_step_header(rank).is_some();
         let dispatch = if is_decode(cap) { DispatchStep::Decode } else { DispatchStep::Prefill };
@@ -425,7 +441,7 @@ impl<'a> GlmfEngine<'a> {
         cap: &str) -> Result<()> {
         let gate_key = ffn_key(layer, "gate");
         let index = layer.core.get(&gate_key).and_then(|w| self.core.get(rank)?.as_ref()?.premixed.get(&(w.suh.buffer.ptr as usize)));
-        let mix = index.map(|&index| self.core_premix(rank, index, rows, cap)).transpose()?.flatten();
+        let mix = index.map(|&index| self.core_premix(rank, Some(w), index, rows, cap)).transpose()?.flatten();
         self.core_linears(rank, w, layer, &[(&gate_key, gate), (&ffn_key(layer, "up"), up)], w.x.buffer, rows, 1, cap, mix)
     }
     /// The input step (its class and program) whose rows matrix `name` leaves in the slot's scratch at `rows`. `None`
@@ -450,8 +466,7 @@ impl<'a> GlmfEngine<'a> {
         let mut held = None;
         for &(name, output) in matrices {
             // A matrix on the MUL1 prefill programs rotates its own rows and leaves none for a neighbour.
-            let routed = self.active_step_header(rank).is_none() && w.core.as_ref().and_then(|slot| slot.scratch.mul1.as_ref())
-                .zip(layer.core.get(name).and_then(route_matrix)).is_some_and(|(mul1, matrix)| mul1.runs(matrix, rows));
+            let routed = layer.core.get(name).is_some_and(|weights| self.mul1_runs(rank, w, weights, rows));
             let class = if routed { None } else { self.rotated_class(rank, layer, name, rows, cap)? };
             let step = match mix.take() {
                 Some(mix) => InputStep::RotateAndMix(mix),
@@ -532,8 +547,7 @@ impl<'a> GlmfEngine<'a> {
         let a8 = !is_decode(cap) && step_header.is_none() && projection.has_a8();
         // The shared MUL1 prefill programs, by phase too: the prefill slot holds their owner. They rotate for themselves
         // and leave no rows behind for the next matrix.
-        let routed = slot.scratch.mul1.as_ref().filter(|_| step_header.is_none())
-            .filter(|mul1| route_matrix(weights).is_some_and(|matrix| mul1.runs(matrix, rows)));
+        let routed = slot.scratch.mul1.as_ref().filter(|_| self.mul1_runs(rank, w, weights, rows));
         if let Some(mul1) = routed {
             ensure!(!matches!(step, InputStep::RotateAndMix(_)), "{name}: MUL1 prefill stores no input mix");
             return self.on(rank, || {
@@ -814,6 +828,39 @@ mod tests {
         assert_ne!(lossy, reference, "fixture must detect premature BF16 egress");
         assert_eq!(retained_bytes(4096,4096)?, 4096*4096*2);
         assert!(retained_bytes(usize::MAX,4096).is_err());
+        Ok(())
+    }
+
+    /// A gate the prefill slot runs on the MUL1 programs stores no routed experts' mix: [`GlmfEngine::core_premix`] asks
+    /// [`on_mul1`] as [`GlmfEngine::core_linear`] does, before it looks for the experts' mix. Under INT8 that is every gate
+    /// at every width; at 16 bits a gate with N >= K from 1536 rows. GLM Flash's shared gate (4096 to 2048, 1024 on two
+    /// GPUs) keeps its 16-bit chain and its mix.
+    #[test]
+    fn gates_on_the_mul1_prefill_programs_store_no_mix() -> Result<()> {
+        let dense = |k, n| Dense::new(k, n, 6, 1, Output::Bf16);
+        let wide = dense(4096, 12288)?;
+        for n in [2048, 1024, 12288] {
+            let gate = dense(4096, n)?;
+            for (precision, rows, runs) in [(Precision::A8, 64, true), (Precision::A8, 1024, true), (Precision::A8, 4096, true),
+                (Precision::A16, 1024, false), (Precision::A16, 1535, false), (Precision::A16, 1536, n >= 4096),
+                (Precision::A16, 4096, n >= 4096)] {
+                let owner = OwnerLayout::new(vec![gate, wide], 4096, 188, precision)?;
+                assert_eq!(on_mul1(Some(&owner), Some(gate), rows), runs, "4096 to {n}, {precision:?}, {rows} rows");
+                assert!(!on_mul1(None, Some(gate), rows) && !on_mul1(Some(&owner), None, rows));
+            }
+            // A matrix the owner does not hold keeps its chain.
+            let other = OwnerLayout::new(vec![dense(2048, 4096)?], 4096, 188, Precision::A8)?;
+            assert!(!on_mul1(Some(&other), Some(gate), 4096), "4096 to {n}");
+        }
+        // The producer and its consumers ask the one predicate, the producer before the experts' mix.
+        let source = include_str!("core.rs").split("mod tests {").next().unwrap();
+        let premix = source.split("fn core_premix(").nth(1).unwrap().split("fn core_gate_up(").next().unwrap();
+        let asked = premix.find("self.mul1_runs(rank, w, gate, rows)").expect("core_premix asks the slot's MUL1 owner");
+        assert!(asked < premix.find("self.routed_premix(").unwrap());
+        assert_eq!(source.matches("self.mul1_runs(rank, w, weights, rows)").count(), 2, "core_linear and core_linears");
+        assert_eq!(include_str!("../engine.rs").matches("self.core_premix(").count(),
+            include_str!("../engine.rs").matches("self.core_premix(rank, Some(w),").count()
+                + include_str!("../engine.rs").matches("self.core_premix(0, Some(w),").count(), "every consumer passes its slot");
         Ok(())
     }
 

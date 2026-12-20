@@ -470,14 +470,14 @@ def mul1_prefill_abi_names():
 def v41_program_names(families, arch):
     """The stems `families.dense_trellis_k6.v41_programs` states: V4.1's prefill and `wo_a` programs, then its fused
     decode ones, then the MUL1 prefill programs other families' matrices need. Empty on other GPUs; an older pin
-    states those it has."""
+    states those it has, so a pin without the generic prefill programs leaves those matrices on their 16-bit chain."""
     if arch != V41_ARCH:
         return []
     names = []
     if "v41" in families:
         names += [*(V41_PROGRAMS if _probed("supports_v41_core") else ()),
                   *(v41_mul1_decode_stem(*spec) for spec in (_v41_mul1_decode_specs() if _v41_mul1_decode() else ()))]
-    if _probed("supports_v41_core"):
+    if _probed("supports_mul1_prefill"):
         names += [name for name in mul1_prefill_program_names(families) if name not in names]
     return names
 

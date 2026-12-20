@@ -85,10 +85,11 @@ impl CompactCore {
             self.prefill, &self.sms, &self.manifest)
     }
 
-    /// The projection programs every rank loads (all of the view's geometries).
+    /// The projection programs every rank loads ([`CoreCharges::loaded_programs`]): all of the view's geometries, and
+    /// the MUL1 prefill programs of every coordinator GPU's routes.
     pub fn programs(&self, cfg: &Qwen4Config, s: &Shape) -> Result<Vec<String>> {
-        Ok(CoreCharges::from_package(cfg, self.split(), &vec![0; cfg.layers], 1, s.decode_rows, s.prefill_rows,
-            self.draft_rows, self.prefill, &self.sms, &self.manifest)?.programs)
+        CoreCharges::loaded_programs(cfg, self.split(), s.decode_rows, s.prefill_rows, self.draft_rows, self.prefill,
+            &self.sms[..s.rtx.min(self.sms.len())], &self.manifest)
     }
 
     fn id(rank: usize, name: &str) -> String {

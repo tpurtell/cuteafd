@@ -1047,9 +1047,10 @@ done
 ((${#deployment_peers[@]} == 0)) || count_args+=(--deployment-peers "$(IFS=,; echo "${deployment_peers[*]}")")
 spark_memory_samples=""
 restart_stopped=""
-# A checkpoint without int8 prefill for a part asked int8 is refused before --restart stops anything. The full
-# plan below, which needs the old workers gone, refuses a package without the programs.
-if ((restart)) && [[ "$fitq_prefill" == *int8* ]]; then
+# A checkpoint without int8 prefill for a part asked int8, and part:mode items the plan refuses (a part given twice,
+# rtx and sparks apart), are refused before --restart stops anything. The full plan below, which needs the old
+# workers gone, refuses a package without the programs.
+if ((restart)) && [[ "$fitq_prefill" == *int8* || "$fitq_prefill" == *:* ]]; then
   docker run --rm --network none "${count_mounts[@]}" "$COORDINATOR_DOCKER_INFERENCE" "${count_command[@]}" plan "$v41_snapshot" \
     --resolve-settings-only --speculator off "${exl3_prefill_plan_args[@]}" >/dev/null ||
     release_die "EXL3_PREFILL=$fitq_prefill: refused by the plan above; nothing was stopped"
@@ -3714,9 +3715,10 @@ audio_encoder_hash=""
   ((${#deployment_peers[@]} == 0)) || deployment_args+=(--deployment-peers "$(IFS=,; printf '%s' "${deployment_peers[*]}")")
   restart_stopped=""
   previous_csv=""
-  # A checkpoint without int8 prefill for a part asked int8 is refused before --restart stops anything. The full
-  # plan below, which needs the old workers gone, refuses a package without the programs.
-  if ((restart)) && [[ "$fitq_prefill" == *int8* ]]; then release_kv_record_check "EXL3_PREFILL=$fitq_prefill"; fi
+  # A checkpoint without int8 prefill for a part asked int8, and part:mode items the plan refuses (a part given
+  # twice, rtx and sparks apart), are refused before --restart stops anything. The full plan below, which needs the
+  # old workers gone, refuses a package without the programs.
+  if ((restart)) && [[ "$fitq_prefill" == *int8* || "$fitq_prefill" == *:* ]]; then release_kv_record_check "EXL3_PREFILL=$fitq_prefill"; fi
   if ((restart && !dry_run)); then
     if ((configured_ranks > 0)); then
       # Capture the previous coordinator's --peers and --engram-peers BEFORE removing the

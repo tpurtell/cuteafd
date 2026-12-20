@@ -688,7 +688,7 @@ def test_the_exporter_asks_only_for_probes_that_exist():
              if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_probed"}
     probes = ast.parse((ROOT / "python/tools/lib/_sparkinfer_capabilities.py").read_text(encoding="utf-8"))
     assert asked == {"supports_dense_fitq", "supports_dense_fitq_q4k6", "supports_fused_fitq", "supports_fitq_a8",
-                     "supports_wide_rotation", "supports_v41_core", "supports_v41_mul1_decode"}
+                     "supports_wide_rotation", "supports_v41_core", "supports_v41_mul1_decode", "supports_mul1_prefill"}
     assert asked <= {node.name for node in probes.body if isinstance(node, ast.FunctionDef)}
 
 
@@ -982,7 +982,11 @@ def test_mul1_prefill_programs_cover_every_plain_matrix_of_the_wired_families(mo
     LM heads take the fused decode programs), on SM120 only; V4.1's own list keeps its order in front."""
     module = load_exporter(monkeypatch)
     names, build = module["v41_program_names"], module["v41_programs"]
+    # A pin with V4.1's own programs alone has no generic A8 or raw F32 forms: those matrices keep their 16-bit chain.
     monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", capability_stub(supports_v41_core=True))
+    assert names(("glmf", "qwen4moe"), 120) == [] and names(("v41", "glmf"), 120) == list(module["V41_PROGRAMS"])
+    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities",
+                        capability_stub(supports_v41_core=True, supports_mul1_prefill=True))
     assert names(("glmf",), 121) == names(("kimik3", "hy4f"), 120) == []
     qwen = names(("qwen4moe",), 120)
     assert qwen == module["mul1_prefill_program_names"](("qwen4moe",))

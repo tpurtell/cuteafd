@@ -1599,7 +1599,9 @@ To set the dense core and the routed experts apart, give `part:mode` items separ
 `exact`. A part not named is `auto`. `rtx` and `sparks` set the one mode of the routed experts, so giving them different
 modes is refused. Unknown parts and modes are refused, and so is an `int8` part without INT8 programs, as with `int8`.
 Plain `int8` keeps its meaning. `core:int8` is how the MUL1 dense cores of GLM 5.3 Flash and Qwen4 MoE run INT8
-prefill: `auto` keeps them at 16 bits.
+prefill: `auto` keeps them at 16 bits. A checkpoint without an INT8 dense core refuses a named `core:int8`, also as
+`core:int8,rtx:int8`, which plain `int8` is not. With `--restart`, the plan checks every `part:mode` value before the
+running deployment is stopped.
 
 On the RTX (SM120), a GLM 5.3 Flash or Qwen4 MoE dense core that is all MUL1 over 128-wide rotations prefills on the
 shared V4.1 MUL1 programs when its dense trellis package lists them (`v41_programs`; #912, #1025). At 16 bits a prefill

@@ -116,11 +116,10 @@ impl<'a> Mul1Prefill<'a> {
 
     pub fn scratch(&self) -> &Mul1PrefillScratch<'a> { &self.scratch }
     pub fn precision(&self) -> Precision { self.scratch.layout.precision }
+    pub fn layout(&self) -> &OwnerLayout { &self.scratch.layout }
 
-    /// Whether this owner runs `matrix` in a prefill unit of `rows` rows ([`Dense::routes`]); the exact chain otherwise.
-    pub fn runs(&self, matrix: Dense, rows: usize) -> bool {
-        self.scratch.layout.matrices.binary_search(&matrix).is_ok() && matrix.routes(self.scratch.layout.precision, rows)
-    }
+    /// Whether this owner runs `matrix` in a prefill unit of `rows` rows ([`OwnerLayout::runs`]); the exact chain otherwise.
+    pub fn runs(&self, matrix: Dense, rows: usize) -> bool { self.scratch.layout.runs(matrix, rows) }
 
     /// A prefill unit of `rows` rows of `input` through `weights` into `output`: rows with the output transform applied
     /// for [`Output::Bf16`]/[`Output::F32`], this rank's raw F32 partial for [`Output::RawF32`]. Enqueues only.
