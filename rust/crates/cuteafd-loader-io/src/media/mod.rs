@@ -156,6 +156,8 @@ impl EncoderId {
 pub enum ImageFamily {
     Mimo,
     Qwen,
+    /// BailingMM2ImageProcessor, still images only.
+    LingStill,
     GlmFlash,
     Muse,
     /// Mistral Large 4's Pixtral processor: longest edge 1540, 28-pixel merged
@@ -219,6 +221,7 @@ pub struct ProcessorConfig {
 }
 /// Largest Qwen merged image admitted by the calibrated BF16 tower.
 pub const QWEN_MAX_IMAGE_TOKENS: usize = 1024;
+pub const LING_STILL_MAX_IMAGE_TOKENS: usize = 4096;
 /// Mistral Large 4's processor `size.longest_edge` (= params.json `max_image_size`).
 pub const MISTRAL_LONGEST_EDGE: u64 = 1540;
 /// Mistral's LM span at the longest edge: 55 merged rows of 55 `[IMG]` plus a
@@ -233,6 +236,7 @@ impl ProcessorConfig {
     /// keep their existing policy-derived capacity rather than inventing one.
     pub fn architectural_span_ceiling(&self) -> Option<usize> {
         match self.family {
+            ImageFamily::LingStill=>Some(LING_STILL_MAX_IMAGE_TOKENS),
             ImageFamily::Qwen=>Some(QWEN_MAX_IMAGE_TOKENS),
             ImageFamily::Mistral=>Some(self.max_image_tokens.min(MISTRAL_MAX_IMAGE_TOKENS)),
             ImageFamily::MiniMax=>Some(vision_contracts::minimax::MAX_IMAGE_TOKENS),
@@ -263,6 +267,7 @@ impl ProcessorConfig {
     pub fn for_family(family: ImageFamily) -> Self {
         let (patch, min_pixels, max_pixels, mean, std) = match family {
             ImageFamily::Mimo => (16, 3136, 12_845_056, CLIP_MEAN, CLIP_STD),
+            ImageFamily::LingStill => (16, 4096, 4_194_304, CLIP_MEAN, CLIP_STD),
             ImageFamily::Qwen => (16, 65_536, 16_777_216, [0.5; 3], [0.5; 3]),
             ImageFamily::GlmFlash => (14, 16, 8000, CLIP_MEAN, CLIP_STD),
             ImageFamily::Muse => (14, 1, 4096, [0.5; 3], [0.5; 3]),
@@ -286,6 +291,7 @@ impl ProcessorConfig {
             min_pixels,
             max_pixels,
             max_image_tokens: match family {
+                ImageFamily::LingStill => LING_STILL_MAX_IMAGE_TOKENS,
                 ImageFamily::Qwen => QWEN_MAX_IMAGE_TOKENS,
                 ImageFamily::Mistral => MISTRAL_MAX_IMAGE_TOKENS,
                 ImageFamily::Kimi => vision_contracts::kimi::MAX_IMAGE_TOKENS as usize,
@@ -361,6 +367,25 @@ impl ProcessorConfig {
         } else {
             &document
         };
+        if family == ImageFamily::LingStill {
+            if value["image_processor_type"] != "BailingMM2ImageProcessor" {
+                return Err(MediaError::Config("Ling requires BailingMM2ImageProcessor".into()));
+            }
+            for name in ["patch_size", "merge_size", "temporal_patch_size", "image_mean",
+                         "image_std", "min_pixels", "max_pixels"] {
+                if value.get(name).is_none() {
+                    return Err(MediaError::Config(format!("missing Ling processor {name}")));
+                }
+            }
+            for name in ["do_convert_rgb", "do_normalize", "do_rescale", "do_resize"] {
+                if value.get(name).is_some_and(|v| v.as_bool() != Some(true)) {
+                    return Err(MediaError::Config(format!("Ling requires {name}=true")));
+                }
+            }
+            if value.get("rescale_factor").is_some_and(|v| v.as_f64() != Some(1.0 / 255.0)) {
+                return Err(MediaError::Config("Ling requires rescale_factor=1/255".into()));
+            }
+        }
         let mut config = Self::for_family(family);
         if family == ImageFamily::Mistral {
             return Self::mistral_from(&document, value, config);
@@ -521,6 +546,16 @@ impl ProcessorConfig {
             return Err(MediaError::Config(
                 "invalid processor geometry, budget or normalization".into(),
             ));
+        }
+        if self.family == ImageFamily::LingStill {
+            let expected = Self::for_family(self.family);
+            if self.patch != expected.patch || self.merge != expected.merge
+                || self.min_pixels != expected.min_pixels || self.max_pixels != expected.max_pixels
+                || self.mean != expected.mean || self.std != expected.std
+                || self.resample != expected.resample || self.max_image_tokens > expected.max_image_tokens
+            {
+                return Err(MediaError::Config("unsupported Ling still-image processor".into()));
+            }
         }
         if matches!(self.family,ImageFamily::Inkling2|ImageFamily::Step5) {
             let expected=Self::for_family(self.family);

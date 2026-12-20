@@ -65,6 +65,55 @@ mod tests {
     use cuteafd_loader_placement::plan::testing::{t, write_safetensors};
 
     #[test]
+    fn ling_processor_requires_official_still_image_contract() -> anyhow::Result<()> {
+        use cuteafd_loader_io::media::{ImageFamily, ProcessorConfig};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("preprocessor_config.json");
+        let load = || ProcessorConfig::from_snapshot(dir.path(), ImageFamily::LingStill);
+        assert!(load().is_err());
+        let official = include_bytes!(
+            "../../../../cuteafd-loader/src/families/ling3/fixtures/preprocessor_config.json"
+        );
+        std::fs::write(&path, official)?;
+        let processor = load()?;
+        assert_eq!(processor.resize_shape(32, 32)?, (64, 64));
+        assert_eq!(processor.resize_shape(3072, 3072)?, (2048, 2048));
+        assert_eq!(processor.resolved_span_cap(Some(8192))?, 4096);
+        assert_ne!(
+            processor.id(),
+            ProcessorConfig::for_family(ImageFamily::Qwen).id()
+        );
+        assert_eq!(
+            processor.id(),
+            ProcessorConfig::for_family(ImageFamily::LingStill).id()
+        );
+        let original: serde_json::Value = serde_json::from_slice(official)?;
+        for name in [
+            "image_processor_type",
+            "image_mean",
+            "max_pixels",
+            "temporal_patch_size",
+        ] {
+            let mut cfg = original.clone();
+            cfg.as_object_mut().unwrap().remove(name).unwrap();
+            std::fs::write(&path, serde_json::to_vec(&cfg)?)?;
+            assert!(load().is_err(), "{name}");
+        }
+        for (name, value) in [
+            ("image_std", serde_json::json!([0.5, 0.5, 0.5])),
+            ("patch_size", 14.into()),
+            ("resample", 1.into()),
+            ("do_normalize", false.into()),
+        ] {
+            let mut cfg = original.clone();
+            cfg[name] = value;
+            std::fs::write(&path, serde_json::to_vec(&cfg)?)?;
+            assert!(load().is_err(), "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn ling_push_uses_projector_and_tower_shards_without_text() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
@@ -103,11 +152,26 @@ mod tests {
             root.join("model.safetensors.index.json"),
             serde_json::to_vec(&serde_json::json!({"weight_map":index}))?,
         )?;
+        let limited = TowerSpec::ling_still(root, 256)?;
+        assert!(limited.processor_from_snapshot(root).is_err());
+        std::fs::write(
+            root.join("preprocessor_config.json"),
+            include_bytes!(
+                "../../../../cuteafd-loader/src/families/ling3/fixtures/preprocessor_config.json"
+            ),
+        )?;
+        let processor = limited.processor_from_snapshot(root)?;
+        assert_eq!(processor.resize_shape(2048, 2048)?, (512, 512));
+        assert!(
+            TowerSpec::ling_still(root, 1)?
+                .processor_from_snapshot(root)
+                .is_err()
+        );
         let spec = TowerSpec::ling_still(root, 4096)?;
         assert_eq!(spec.reads.len(), 333);
         assert_eq!(
             spec.image_family(),
-            cuteafd_loader_io::media::ImageFamily::Qwen
+            cuteafd_loader_io::media::ImageFamily::LingStill
         );
         let reads: BTreeMap<_, _> = spec
             .reads
@@ -139,6 +203,11 @@ mod tests {
         let root = PathBuf::from(std::env::var("CUTEAFD_LING_VISION_SNAPSHOT")?);
         let library = PathBuf::from(std::env::var("CUTEAFD_VISION_LIBRARY")?);
         let spec = TowerSpec::ling_still(&root, 4096)?;
+        let processor = spec.processor_from_snapshot(&root)?;
+        assert_eq!(processor.max_image_tokens, spec.native.max_tokens as usize);
+        let lut = normalization_lut(&processor);
+        assert_eq!(lut[0], -0.48145466_f32 / 0.26862954_f32);
+        assert_eq!(lut[767], (1.0 - 0.40821073_f32) / 0.27577711_f32);
         let ledger = NativeVision::required(&library, &spec.native)?;
         assert_eq!(ledger.total_bytes(), 1_695_081_800);
         let mut reads = spec.reads.iter();

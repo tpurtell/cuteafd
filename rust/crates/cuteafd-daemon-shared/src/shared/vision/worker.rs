@@ -88,7 +88,7 @@ fn start_view(
         "vision tower admission needs {} bytes, budget {budget}",
         ledger.total_bytes()
     );
-    let processor = ProcessorConfig::from_snapshot(snapshot, spec.image_family())?;
+    let processor = spec.processor_from_snapshot(snapshot)?;
     let handshake = image_handshake(&spec, &processor, id, config.plan_hash);
     let service = EncoderService::start(spec, library, 0, ledger.total_bytes())?;
     let server = EncoderServer::start(
@@ -188,7 +188,7 @@ pub fn start_encoders(
         let sm = architecture(&library)?;
         ensure!(sm == 121, "Spark audio worker requires SM121, got SM{sm}");
         let image_spec = TowerSpec::from_view(view, image_config.max_tokens)?;
-        let processor = ProcessorConfig::from_snapshot(snapshot, image_spec.image_family())?;
+        let processor = image_spec.processor_from_snapshot(snapshot)?;
         let image_handshake = image_handshake(
             &image_spec,
             &processor,

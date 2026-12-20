@@ -66,8 +66,26 @@ fn keys_cover_pixels_geometry_policy_revision_numerics_and_arch() {
     );
 }
 #[test]
+fn ling_still_matches_bailingmm2_pil_patch_bytes() {
+    // inclusionAI/Ling-3.2-flash e3042e5f, BailingMM2ImageProcessor._preprocess
+    // on rgb(95, 65), Pillow 12.3 bicubic and pinned Transformers normalization.
+    let config = ProcessorConfig::for_family(ImageFamily::LingStill);
+    let image = config.prepare_rgb(rgb(95, 65), EncoderId([0; 32])).unwrap();
+    assert_eq!((image.grid.t, image.grid.h, image.grid.w), (1, 4, 6));
+    assert_eq!(image.tokens, 6);
+    let mut hash = Sha256::new();
+    for value in image.patches(&config).unwrap() {
+        hash.update(value.to_le_bytes());
+    }
+    assert_eq!(
+        format!("{:x}", hash.finalize()),
+        "10821f15536537afb9b111ed91a69d8a46b3e12dd2845aa557aa6149f5e66808"
+    );
+}
+
+#[test]
 fn official_budgets_caps_and_patch_layout() {
-    for family in [ImageFamily::Mimo, ImageFamily::Qwen, ImageFamily::GlmFlash] {
+    for family in [ImageFamily::Mimo, ImageFamily::Qwen, ImageFamily::LingStill, ImageFamily::GlmFlash] {
         let config = ProcessorConfig::for_family(family);
         let image = config
             .prepare_rgb(rgb(6000, 4000), EncoderId([0; 32]))
@@ -473,6 +491,7 @@ fn mistral_expansion_refuses_bare_markers_and_mismatched_spans() {
 fn every_family_resolves_default_and_explicit_span_without_raising_ceiling() {
     for (family,default,ceiling) in [
         (ImageFamily::Mimo,4096,None),(ImageFamily::Qwen,1024,Some(1024)),
+        (ImageFamily::LingStill,4096,Some(4096)),
         (ImageFamily::GlmFlash,4096,None),(ImageFamily::Muse,4096,None),
         (ImageFamily::Mistral,3080,Some(3080)),(ImageFamily::Inkling2,4096,None),
         (ImageFamily::Step5,4096,None),(ImageFamily::MiniMax,576,Some(576)),
@@ -515,7 +534,7 @@ fn pe_normalization_identity_keys_both_inkling_round_boundaries() {
 #[test]
 fn every_family_has_one_span_geometry_for_serving_and_probes() {
     use ImageFamily::*;
-    for family in [Mimo, Qwen, GlmFlash, Muse, Mistral, Inkling2, Step5, Kimi, MiniMax, Hy4Flash] {
+    for family in [Mimo, Qwen, LingStill, GlmFlash, Muse, Mistral, Inkling2, Step5, Kimi, MiniMax, Hy4Flash] {
         let geometry = family.token_geometry();
         assert_eq!(ProcessorConfig::for_family(family).token_geometry(), geometry, "{family:?}");
         assert_eq!(geometry.row_markers == 1, matches!(family, Mistral | Hy4Flash), "{family:?}");

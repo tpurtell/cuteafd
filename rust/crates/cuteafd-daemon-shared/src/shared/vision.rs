@@ -310,7 +310,8 @@ impl TowerSpec {
         use cuteafd_loader_io::media::ImageFamily;
         if let Some(family)=self.family {return family;}
         match self.native.reserved {
-            2 | LING_STILL => ImageFamily::Qwen,
+            2 => ImageFamily::Qwen,
+            LING_STILL => ImageFamily::LingStill,
             3 => ImageFamily::GlmFlash,
             5 => ImageFamily::Muse,
             6 => ImageFamily::Inkling2,
@@ -318,6 +319,21 @@ impl TowerSpec {
             mistral::RESERVED => ImageFamily::Mistral,
             _ => ImageFamily::Mimo,
         }
+    }
+    /// Bind the snapshot processor to the admitted tower. A Ling still consumes
+    /// one output row per merged cell, with no extra LM row markers.
+    pub fn processor_from_snapshot(
+        &self,
+        snapshot: &Path,
+    ) -> Result<cuteafd_loader_io::media::ProcessorConfig> {
+        use cuteafd_loader_io::media::{ImageFamily, ProcessorConfig};
+        let mut processor = ProcessorConfig::from_snapshot(snapshot, self.image_family())
+            .map_err(|e| VisionError::Unsupported(e.to_string()))?;
+        if processor.family == ImageFamily::LingStill {
+            processor.max_image_tokens = self.native.max_tokens as usize;
+            processor.validate().map_err(|e| VisionError::Unsupported(e.to_string()))?;
+        }
+        Ok(processor)
     }
     pub fn mimo(snapshot: &Path, max_tokens: usize) -> Result<Self> {
         let cfg: MimoConfig = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
@@ -434,7 +450,7 @@ impl TowerSpec {
         }).collect();
         let family = match self.image_family() {
             cuteafd_loader_io::media::ImageFamily::Mimo => "mimo_v2",
-            cuteafd_loader_io::media::ImageFamily::Qwen if self.native.reserved == LING_STILL => "ling3",
+            cuteafd_loader_io::media::ImageFamily::LingStill => "ling3",
             cuteafd_loader_io::media::ImageFamily::Qwen => "qwen4",
             cuteafd_loader_io::media::ImageFamily::GlmFlash => "glm5_flash",
             cuteafd_loader_io::media::ImageFamily::Muse => "muse_spark",
