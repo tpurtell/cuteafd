@@ -20,9 +20,6 @@ pub struct CoreProjection {
     pub stored_outputs: usize,
     pub split: CoreSplit,
     pub source_bytes: u64,
-    /// The width of the input's Hadamard blocks, as the checkpoint states it per matrix (FITQ) or
-    /// its layout implies (128). Outputs rotate in 128.
-    pub rotation: usize,
 }
 
 impl CoreProjection {
@@ -72,8 +69,6 @@ pub struct CoreWeightLayout {
     pub stem: String, pub side: cuteafd_loader_io::formats::dense_trellis::TrellisSide, pub rank: usize, pub ranks: usize,
     pub shape: [usize;2], pub bytes: usize, pub bits: usize,
     pub codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook,
-    /// The input's Hadamard block width ([`CoreProjection::rotation`]).
-    pub rotation: usize,
 }
 impl CoreWeightLayout {
     /// Dense program selector: [`CoreProjection::width`].
@@ -135,16 +130,13 @@ impl CoreWeightLayout {
                 && n > 0 && k > 0 && n % 128 == 0 && k % 128 == 0,
             "supported dense trellis with local H128 geometry"
         );
-        ensure!(projection.rotation == 128 || k == projection.shape[1],
-            "{}: an input split would cut its {}-wide rotation blocks", projection.stem, projection.rotation);
         let payload=(n / 16).checked_mul(k / 16).and_then(|v| v.checked_mul(tile_bytes(projection.bits)))
             .and_then(|tiles|tiles.checked_add(projection.codebook.row_scale_bytes(n)))
             .context("dense trellis payload extent overflow")?;
         let vectors=n.checked_add(k).and_then(|v|v.checked_mul(2))
             .context("dense trellis vector extent overflow")?;
         let bytes=payload.checked_add(vectors).context("dense trellis resident extent overflow")?;
-        Ok(Self{stem:projection.stem.clone(),side,rank,ranks,shape:[n,k],bytes,bits:projection.bits,codebook:projection.codebook,
-            rotation:projection.rotation})
+        Ok(Self{stem:projection.stem.clone(),side,rank,ranks,shape:[n,k],bytes,bits:projection.bits,codebook:projection.codebook})
     }
 }
 
@@ -393,8 +385,6 @@ pub struct CoreContract {
     pub padded_outputs: bool,
     /// Only target-core widths follow CORE_VIEW; shared fixed-width drafts do not.
     pub view_varying: bool,
-    /// Whether the family's programs rotate inputs in the wider blocks a FITQ matrix may state.
-    pub wide_inputs: bool,
 }
 
 impl CoreContract {
@@ -484,8 +474,6 @@ pub fn read_projections(
         }
         cuteafd_loader_io::formats::exl3_storage::check_fitq_format(&checkpoint.config["quantization_config"], [(&stem, &module)])
             .map_err(anyhow::Error::msg)?;
-        ensure!(module.rotation() == [128, 128] || contract.wide_inputs,
-            "{stem}: {} runs 128-wide rotations only; this matrix states {:?} (input, output)", contract.family, module.rotation());
         if contract.view_varying && checkpoint.view.as_ref().is_some_and(|view| view.is_mc()) {
             let expected_bits = match checkpoint.core_view() {
                 crate::plan::checkpoint::CoreView::K6Compact => 6,
@@ -505,7 +493,7 @@ pub fn read_projections(
             "{stem}: checkpoint contains both native and EXL3 storage");
         let projection = CoreProjection { stem: stem.clone(), bits: module.bits, codebook: module.codebook,
             shape: [shape[0], shape[1]], stored_outputs: module.output_features, split: contract.split,
-            source_bytes: members.values().map(|t| t.meta.byte_length).sum(), rotation: module.rotation()[0] };
+            source_bytes: members.values().map(|t| t.meta.byte_length).sum() };
         projection.resident_bytes(1)?;
         projections.insert(stem, projection);
     }
@@ -518,7 +506,7 @@ mod tests {
     use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
 
     fn projection(n: usize, k: usize, split: CoreSplit) -> CoreProjection {
-        CoreProjection { rotation: 128, stem: "model.projection".into(), bits: 6, codebook: Exl3Codebook::Mcg,
+        CoreProjection { stem: "model.projection".into(), bits: 6, codebook: Exl3Codebook::Mcg,
             shape: [n, k], stored_outputs: n, split, source_bytes: 0 }
     }
 
@@ -609,7 +597,7 @@ mod tests {
     #[test]
     fn family_shipping_contracts_refuse_nonshipping_widths() -> Result<()> {
         for family in ["GLM 5.3", "GLM Flash", "Muse", "Mistral Large 4", "Step-5"] {
-            let contract = CoreContract { wide_inputs: false, family, widths: &[6], split: CoreSplit::Whole, view_varying: true, padded_outputs: false };
+            let contract = CoreContract { family, widths: &[6], split: CoreSplit::Whole, view_varying: true, padded_outputs: false };
             contract.validate_width("model.q_proj", 6)?;
             for bits in [4, 5, 8] {
                 let error = contract.validate_width("model.q_proj", bits).unwrap_err().to_string();
@@ -746,21 +734,18 @@ mod tests {
     fn fused_k8_scratch_charges_route_arena_once_and_leaves_k6_and_hy4_head_unchanged() -> Result<()> {
         let unfused = ProjectionScratchLayout::new(6144, 120832, 64)?;
         let hy4_head_k8 = CoreWeightLayout {
-            rotation: 128,
             stem: "lm_head".into(), side: TrellisSide::Output, rank: 0, ranks: 1,
             shape: [120832, 6144], bytes: 0, bits: 8, codebook: Exl3Codebook::Mul1,
         };
         assert_eq!(ProjectionScratchLayout::for_weight(&hy4_head_k8, 64)?, unfused);
         let unfused_tp2 = ProjectionScratchLayout::new(6144, 60416, 64)?;
         let hy4_head_tp2_k8 = CoreWeightLayout {
-            rotation: 128,
             stem: "lm_head".into(), side: TrellisSide::Output, rank: 0, ranks: 2,
             shape: [60416, 6144], bytes: 0, bits: 8, codebook: Exl3Codebook::Mul1,
         };
         assert_eq!(ProjectionScratchLayout::for_weight(&hy4_head_tp2_k8, 64)?, unfused_tp2);
         assert!(!ProjectionScratchLayout::has_fused_k8_route(6144, 60416, 1, 8));
         let k6_body = CoreWeightLayout {
-            rotation: 128,
             stem: "q_a".into(), side: TrellisSide::Output, rank: 0, ranks: 1,
             shape: [2048, 6144], bytes: 0, bits: 6, codebook: Exl3Codebook::Mul1,
         };

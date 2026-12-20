@@ -25,7 +25,7 @@ pub const PAGE_ROWS: usize = 64;
 /// programs (`families.dense_trellis_k6.mul1_programs`) for every coordinator rank's MUL1 `lm_head`.
 ///
 /// - Returns `Ok(false)` when `manifest_path` is `None` (no-manifest offline estimation), when no
-///   rank carries a MUL1 `lm_head` (`rotation == 128`, `side == Output`), or when the manifest omits
+///   rank carries a MUL1 `lm_head` (`side == Output`), or when the manifest omits
 ///   the LM head stem (SM121 / pre-Stage-2 manifest).
 /// - Fails closed (`Err`) if the manifest cannot be read/parsed, if any rank's MUL1 `lm_head` stem
 ///   fails ABI v16 validation (malformed or undeclared entry), or if ranks disagree on availability.
@@ -39,7 +39,6 @@ pub fn manifest_supports_mul1_head<'a>(
             w.stem == HEAD_STEM
                 && w.side == TrellisSide::Output
                 && w.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1
-                && w.rotation == 128
         })
         .collect();
     if mul1_heads.is_empty() {
@@ -489,11 +488,6 @@ pub fn live_twins_proof(manifest: Option<&std::path::Path>, geometry: &str) -> s
         if ["lm_head", "draft_", "kv_b_"].iter().any(|skip| rest.starts_with(skip)) {
             continue;
         }
-        // Families share geometries under the first one's name: another family's wide input rotation, exact-row
-        // only, can be listed under this architecture.
-        let rotation = policy.get("rotation").map_or(Ok(128), |rotation| rotation.as_u64()
-            .ok_or_else(|| format!("row policy {shape} has rotation {rotation}, not a width")))?;
-        if rotation != 128 { continue; }
         for key in ["native_input", "output_program"] {
             let program = policy[key].as_str().ok_or_else(|| format!("row policy {shape} has no {key}"))?;
             let exact_name = format!("dense_trellis_k6_{program}");
@@ -642,21 +636,6 @@ mod bucket_census_tests {
         let missing_output = write(full_set().into_iter()
             .filter(|p| p["name"] != "dense_trellis_k6_trellis_output_n2048_bf16_live").collect(), trellis.clone());
         assert!(live_twins_proof(Some(&missing_output), "hy4").unwrap_err().contains("trellis_output_n2048_bf16_live missing"));
-        // Another family's wide rotation of a shared geometry is exact-row only: it needs no twins and proves none.
-        let wide = serde_json::json!({"shape": "hy4_q_a_r2048", "rotation": 2048, "native_input": "trellis_input_k2048_r2048_bf16",
-            "output_program": "trellis_output_n2048_bf16"});
-        let union = write(full_set(), serde_json::json!({"row_policies": [none["row_policies"][0].clone(), wide.clone()]}));
-        assert_eq!(live_twins_proof(Some(&union), "hy4"), Ok(()));
-        for (rotation, proof) in [(serde_json::json!(128), None), (serde_json::json!("2048"), Some("hy4_q_a has rotation")),
-            (serde_json::Value::Null, Some("hy4_q_a has rotation"))] {
-            let mut policy = none["row_policies"][0].clone();
-            policy["rotation"] = rotation.clone();
-            let error = live_twins_proof(Some(&write(full_set(), serde_json::json!({"row_policies": [policy]}))), "hy4").err();
-            assert_eq!(error.as_ref().map(|error| proof.is_some_and(|needle| error.contains(needle))), proof.map(|_| true),
-                "{rotation}: {error:?}");
-        }
-        let only_wide = write(full_set(), serde_json::json!({"row_policies": [wide]}));
-        assert!(live_twins_proof(Some(&only_wide), "hy4").unwrap_err().contains("no hy4 target projection"));
         // The row-policy table is required, must be an array and must list a target projection
         // of the launch architecture; a policy missing a field it is read for is not proven.
         for (trellis, needle) in [
@@ -728,7 +707,6 @@ mod bucket_census_tests {
                     stored_outputs: n,
                     split: CoreSplit::Output,
                     source_bytes: 0,
-                    rotation: 128,
                 },
                 TrellisSide::Output,
                 0,

@@ -218,8 +218,7 @@ fn flat_experts() -> Result<()> {
         let fields = headers.iter().map(|h| (h.name.as_str(), h)).collect();
         assert_eq!(map.len(), count);
         let mut worst = 0f64;
-        for (stem, module) in map {
-            assert_eq!(module.rotation(), [128, 128]);
+        for stem in map.into_keys() {
             worst = worst.max(projection(
                 &mut file,
                 &fields,

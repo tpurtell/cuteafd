@@ -1,6 +1,6 @@
 //! Run with cargo test -p cuteafd-loader-placement --test fitq_package -- --include-ignored.
 //! HF_HOME contains the pinned Qwen4 snapshots. FITQ_3P5_SAMPLES contains the
-//! encoder's matrix and pkg-* samples. The default tile tests use raw decode
+//! encoder's matrix and pkg-* samples, encoded with 128-wide input and output rotations. The default tile tests use raw decode
 //! fields from GPTQModel 01bd662a2 (Q3 streams) and 81a86d202 (Q2 3.5).
 //! The 2.5-bit projection is extracted byte
 //! for byte from pkg-flat-2p5 with only the shard offsets rebased.
@@ -69,7 +69,7 @@ fn decode_stored_matrix() -> Result<()> {
                 "codebook":"fitq","bits":3.5,"fitq_format":2,
                 "tensor_storage":{(STEM):{
                     "quant_format":"exl3","bits_per_weight":3.5,"codebook":index["code"],
-                    "rotation":{"input":256,"output":128},"stored_tensors":stored
+                    "rotation":{"input":128,"output":128},"stored_tensors":stored
                 }}
             }))?,
         )?;
@@ -98,7 +98,7 @@ fn decode_stored_matrix() -> Result<()> {
         reference::check_matrix(
             module.input_features,
             module.output_features,
-            module.rotation(),
+            [128, 128],
             |suffix| file[range(suffix)].to_vec(),
         );
 

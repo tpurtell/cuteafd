@@ -229,7 +229,6 @@ fn write_qwen4_moe_mc_snapshot_inner(
         config["quantization_config"][cuteafd_loader_io::formats::exl3_storage::FITQ_FORMAT_KEY] = json!(fmt);
     }
     let f32_srow = fitq_format == Some(cuteafd_loader_io::formats::exl3_storage::FITQ_FORMAT_F32);
-    let wide = codebook == "fitq-wide";
     let codebook = config["quantization_config"]["codebook"].as_str().unwrap();
     let cfg = Qwen4Config::from_moe_hf(&config).expect("qwen4_moe geometry");
     let (h, i, hc, shared) = (cfg.hidden, cfg.moe_intermediate, cfg.hc_width(), cfg.shared_intermediate);
@@ -345,7 +344,7 @@ fn write_qwen4_moe_mc_snapshot_inner(
             tensors.push(t(format!("{root}.{norm}.bias"), "BF16", &[1152]));
         }
     }
-    write_mc_views_rotated(dir, &config, &tensors, &core, &Default::default(), &native_draft, &compact_draft, wide);
+    write_mc_views(dir, &config, &tensors, &core, &Default::default(), &native_draft, &compact_draft);
     // The manifest's codebook declaration (#607 contract 5.1): MCG/MUL1 name their multiplier,
     // FITQ requires its feature and declares none.
     let path = dir.join(cuteafd_loader_placement::plan::checkpoint::mc::MC_MANIFEST);

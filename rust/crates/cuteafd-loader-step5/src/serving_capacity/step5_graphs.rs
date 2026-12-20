@@ -172,7 +172,7 @@ mod tests {
         use cuteafd_loader_placement::{formats::trellis_core::CoreProjection, formats::trellis_core::CoreSplit};
         use crate::plan::families::step5::exl3::CoreInventory;
         use Step5GraphLayout::*;
-        let projection = |stem: &str, bits| CoreProjection { rotation: 128, stem: stem.into(), bits,
+        let projection = |stem: &str, bits| CoreProjection { stem: stem.into(), bits,
             codebook: Exl3Codebook::Mcg, shape: [16, 16], stored_outputs: 16,
             split: CoreSplit::Whole, source_bytes: 256 };
         let mut core = CoreInventory::default();

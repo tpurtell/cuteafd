@@ -2566,21 +2566,8 @@ pub fn write_mc_fitqp_snapshot_with_sha(
     };
     use crate::families::nemochonk::core as nemochonk_core;
 
-    let fitq_input_rotation = |cfg: &NemoChonkConfig, stem: &str, k: usize| -> usize {
-        if stem.contains(".experts.") && stem.ends_with(".w1") {
-            match cfg.moe.expert_latent_dim {
-                1536 => 512,
-                768 => 256,
-                _ => 128,
-            }
-        } else if stem.ends_with(".attention.wo") && k == cfg.n_heads * cfg.head_dim && k % 4096 == 0 {
-            4096
-        } else if stem.ends_with(".attention.wo") && k == cfg.gdp.out_dim() && k % 512 == 0 {
-            512
-        } else {
-            128
-        }
-    };
+    // FITQ format 2: every sign record in rows of 128.
+    let fitq_input_rotation = |_: &NemoChonkConfig, _: &str, _: usize| -> usize { 128 };
     let fitq_module_tensors = |stem: &str, n: usize, k: usize, bits_key: usize, in_rot: usize| -> Vec<Tensor> {
         vec![
             t(format!("{stem}.trellis"), "I16", &[k / 16, n / 16, trellis_width(bits_key)]),
@@ -2875,7 +2862,7 @@ pub fn write_mc_fitqp_snapshot_with_sha(
 }
 
 /// Write a synthetic SM121 NemoChonk EXL3/FITQ package (`exl3-<family>-k<tiers>-fitq/<layout>/m<cap>/v41_exl3.json`)
-/// beside a synthetic `PROGRAMS.json` declaring the required wide input-mix program.
+/// beside an empty synthetic `PROGRAMS.json`.
 /// Returns `(programs_json_path, package_root_dir)`.
 #[cfg(any(test, feature = "test-support"))]
 pub fn write_synthetic_nemochonk_sm121_exl3_package(
@@ -2904,20 +2891,10 @@ pub fn write_synthetic_nemochonk_sm121_exl3_package_with_srow(
     let share = kit_root.join("share");
     let pkg_root = share.join("exl3").join(&stem);
     std::fs::create_dir_all(&share).unwrap();
-    let mix_rot = match cfg.moe.expert_latent_dim {
-        1536 => 512usize,
-        768 => 256usize,
-        _ => 128usize,
-    };
     let programs_json = share.join("PROGRAMS.json");
-    let programs = if mix_rot > 128 {
-        vec![json!({ "name": cuteafd_loader_placement::input_mix_program(cfg.moe.expert_latent_dim, mix_rot) })]
-    } else {
-        Vec::new()
-    };
     std::fs::write(
         &programs_json,
-        serde_json::to_vec_pretty(&json!({ "programs": programs })).unwrap(),
+        serde_json::to_vec_pretty(&json!({ "programs": [] })).unwrap(),
     )
     .unwrap();
 
@@ -3078,7 +3055,6 @@ mod mc_fitqp_tests {
         let backend = RoutedBackend::Exl3 {
             codebook: Exl3Codebook::Fitq,
             tiers: tiers.to_vec(),
-            input_rotation: 512,
         };
         let executions = recipe::spark_executions_for(&flash_cfg, &backend, 64, 2752, 3).unwrap();
         let geometry = recipe::geometry(&flash_cfg);
@@ -3320,7 +3296,6 @@ mod mc_fitqp_tests {
         let fitqp = RoutedBackend::Exl3 {
             codebook: Exl3Codebook::Fitq,
             tiers: vec![FITQ_Q3K2P5, FITQ_Q2K3P5],
-            input_rotation: 512,
         };
         assert_eq!(
             recipe::check_exl3_prefill(fitq_prefill::Request::Auto, &fitqp).unwrap(),

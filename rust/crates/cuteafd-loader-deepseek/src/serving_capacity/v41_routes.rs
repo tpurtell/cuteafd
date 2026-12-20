@@ -223,12 +223,11 @@ pub enum Matrix {
 impl Matrix {
     /// The matrix `weight` is a shard of.
     pub fn of(weight: &CoreWeightLayout) -> Result<Self> {
-        Self::new(&weight.stem, weight.shape, weight.side, weight.bits, weight.codebook, weight.rotation)
+        Self::new(&weight.stem, weight.shape, weight.side, weight.bits, weight.codebook)
     }
-    pub fn new(stem: &str, shape: [usize; 2], side: TrellisSide, bits: usize, codebook: Exl3Codebook, rotation: usize)
+    pub fn new(stem: &str, shape: [usize; 2], side: TrellisSide, bits: usize, codebook: Exl3Codebook)
         -> Result<Self> {
-        ensure!(codebook == Exl3Codebook::Mul1 && rotation == 128,
-            "{stem}: V4.1's dense programs run MUL1 over 128-wide rotations, not {} over {rotation}", codebook.marker());
+        ensure!(codebook == Exl3Codebook::Mul1, "{stem}: V4.1's dense programs run MUL1, not {}", codebook.marker());
         let [n, k] = shape;
         if stem.contains(".slice.") {
             ensure!(shape == SLICE && side == TrellisSide::Output, "{stem}: a wo_a slice of {shape:?}");
@@ -799,11 +798,10 @@ mod tests {
         assert_eq!(names(Matrix::WoA { bits: 3 }, Rows::lane(256, Step::Decode)), ["v41_wo_a_decode_k3_s8"]);
         assert_eq!(names(Matrix::WoA { bits: 5 }, Rows::lane(4096, Step::Prefill)), ["v41_mul1_unpack_k5_s1", "v41_prefill_a16_k5_wo_a",
             "v41_prefill_unpacked_bf16", "v41_wo_a_decode_k5_s8", "v41_wo_a_ingress_bf16", "v41_wo_a_staged_ingress"]);
-        let matrix = |stem, shape, codebook, rotation| Matrix::new(stem, shape, TrellisSide::Output, 5, codebook, rotation);
-        assert_eq!(matrix("layers.0.attn.wo_a.slice.3", SLICE, Exl3Codebook::Mul1, 128)?, Matrix::WoA { bits: 5 });
-        for bad in [matrix("layers.0.attn.wq_a", [1280, 5120], Exl3Codebook::Mcg, 128),
-            matrix("layers.0.attn.wq_a", [1280, 5120], Exl3Codebook::Mul1, 4096),
-            matrix("layers.0.attn.wo_a.slice.3", [4096, 1024], Exl3Codebook::Mul1, 128)] { assert!(bad.is_err()); }
+        let matrix = |stem, shape, codebook| Matrix::new(stem, shape, TrellisSide::Output, 5, codebook);
+        assert_eq!(matrix("layers.0.attn.wo_a.slice.3", SLICE, Exl3Codebook::Mul1)?, Matrix::WoA { bits: 5 });
+        for bad in [matrix("layers.0.attn.wq_a", [1280, 5120], Exl3Codebook::Mcg),
+            matrix("layers.0.attn.wo_a.slice.3", [4096, 1024], Exl3Codebook::Mul1)] { assert!(bad.is_err()); }
         Ok(())
     }
 }

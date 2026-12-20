@@ -209,7 +209,7 @@ impl CoreCharges {
             cuteafd_ffi::dense_trellis::validate_fitq_srow(manifest, weight.codebook.row_scale_bytes(1))?;
             let book = weight.codebook.native_name(weight.bits);
             let [n, k] = weight.shape;
-            if is_head && weight.codebook == Exl3Codebook::Mul1 && weight.rotation == 128 {
+            if is_head && weight.codebook == Exl3Codebook::Mul1 {
                 if let Some(full) = cuteafd_ffi::mul1_dense::manifest_has_mul1_decode(
                     manifest,
                     k,
@@ -223,35 +223,32 @@ impl CoreCharges {
                     continue;
                 }
             }
-            let resolved = cuteafd_ffi::dense_trellis::validate_package_rotated(manifest, k, n, 1,
-                weight.width(), book, weight.rotation, if is_head { head_rows } else { body_rows },
+            let resolved = cuteafd_ffi::dense_trellis::validate_package_geometry_bits(manifest, k, n, 1,
+                weight.width(), book, if is_head { head_rows } else { body_rows },
                 if is_head { cuteafd_ffi::dense_trellis::TrellisDType::F32 }
                 else { cuteafd_ffi::dense_trellis::TrellisDType::Bf16 })
-                .with_context(|| format!("{}: no installed dense trellis program ({book} K{k} N{n}, input rotation {})",
-                    weight.stem, weight.rotation))?;
-            if resolved.len() == 4 { fused.insert((k, n, weight.width(), book, weight.rotation, is_head)); }
+                .with_context(|| format!("{}: no installed dense trellis program ({book} K{k} N{n})", weight.stem))?;
+            if resolved.len() == 4 { fused.insert((k, n, weight.width(), book, is_head)); }
             programs.extend(resolved);
-            programs.extend(cuteafd_ffi::dense_trellis::validate_package_input_mix(manifest, k, n, 1, weight.width(), book,
-                weight.rotation)?);
             // FITQ A8 prefill: a separate bundle, never part of the exact chain (the head never runs A8).
             if fitq_prefill.dense() && !is_head && weight.codebook.is_fitq() {
-                let bundle = cuteafd_ffi::dense_trellis::validate_package_a8_rotated(manifest, k, n, 1, weight.width(),
-                    book, weight.rotation, body_rows)?.with_context(|| format!("int8 prefill: the package has no FITQ A8 prefill \
+                let bundle = cuteafd_ffi::dense_trellis::validate_package_a8(manifest, k, n, 1, weight.width(),
+                    book, body_rows)?.with_context(|| format!("int8 prefill: the package has no FITQ A8 prefill \
                         program for {} ({book} K{k} N{n}); use placement inputs exported with the A8 ABI or set \
                         EXL3_PREFILL=exact", weight.stem))?;
-                a8.insert((k, n, weight.width(), book, weight.rotation), bundle.scratch);
+                a8.insert((k, n, weight.width(), book), bundle.scratch);
                 programs.extend(bundle.programs);
             }
         }
         let has_fused = |w: &CoreWeightLayout, is_head: bool|
-            fused.contains(&(w.shape[1], w.shape[0], w.width(), w.codebook.native_name(w.bits), w.rotation, is_head));
+            fused.contains(&(w.shape[1], w.shape[0], w.width(), w.codebook.native_name(w.bits), is_head));
         let projection = |body: &[CoreWeightLayout], rows: usize, prefill: bool| -> Result<ProjectionScratchLayout> {
             let mut result: Option<ProjectionScratchLayout> = None;
             for w in body {
                 let book = w.codebook.native_name(w.bits);
                 // The A8 scratch serves prefill only; where the A8 program replaces the exact
                 // core, prefill never runs that core.
-                let layout = match a8.get(&(w.shape[1], w.shape[0], w.width(), book, w.rotation)).filter(|_| prefill) {
+                let layout = match a8.get(&(w.shape[1], w.shape[0], w.width(), book)).filter(|_| prefill) {
                     Some(&bytes) => ProjectionScratchLayout::new_with_fused(w.shape[1], w.shape[0], rows,
                         has_fused(w, false))?.with_a8(bytes)?,
                     None => ProjectionScratchLayout::for_exact_core(w.shape[1], w.shape[0], rows,
@@ -424,12 +421,12 @@ mod tests {
                 (body_stem.to_owned(), CoreProjection {
                     stem: body_stem.to_owned(), bits, codebook: Exl3Codebook::Mul1,
                     shape: [bn, bk], stored_outputs: bn, split: CoreSplit::Whole,
-                    source_bytes: 0, rotation: 128,
+                    source_bytes: 0,
                 }),
                 ("lm_head".to_owned(), CoreProjection {
                     stem: "lm_head".to_owned(), bits, codebook: head_book,
                     shape: [n, k], stored_outputs: n, split: CoreSplit::Whole,
-                    source_bytes: 0, rotation: 128,
+                    source_bytes: 0,
                 }),
             ])
         };

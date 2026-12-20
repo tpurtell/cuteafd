@@ -87,7 +87,7 @@ impl RecurrentSource {
                     let mut projections = cuteafd_loader_placement::formats::trellis_core::read_projections(&self.checkpoint,
                         &BTreeMap::from([(name.clone(), vec![rows, columns])]),
                         |member| member.strip_prefix(stem).is_some_and(|tail| tail.starts_with('.')),
-                        |candidate| (candidate == stem).then_some(CoreContract { wide_inputs: false, family: "recurrent block drafter", widths: &[6, 8],
+                        |candidate| (candidate == stem).then_some(CoreContract { family: "recurrent block drafter", widths: &[6, 8],
                             split, padded_outputs: false, view_varying: true }))?;
                     let projection = projections.remove(stem).context("draft compact headers missing")?;
                     let local = CoreWeightLayout::new(&projection, side,

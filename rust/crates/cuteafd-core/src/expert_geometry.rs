@@ -762,22 +762,6 @@ impl ExpertGeometry {
             || self.same_shape(&Self::NEMOCHONK_FLASH)
     }
 
-    /// The families whose routed gate / up inputs may rotate in blocks wider than 128 (FITQ format 2), with those
-    /// widths. Each needs the program `expert_reply_exl3_input_mix_h<hidden>_r<width>` (`EXL3_INPUT_MIXES` of
-    /// `export_b12x_dsv4_aot.py`); every other family refuses such a package by name. A planner that charges
-    /// Sparks without looking up their package asks `rtx_onboard::require_input_mixes` for that program.
-    const WIDE_ROUTED_INPUTS: &[(Self, &'static [usize])] = &[
-        (Self::NEMOCHONK_NANO, &[256]),
-        (Self::NEMOCHONK_FLASH, &[512]),
-        (Self::QWEN4_MOE, &[2048]),
-        (Self::GLM5_FLASH, &[4096]),
-    ];
-
-    /// The routed input rotations above 128 this family runs ([`Self::WIDE_ROUTED_INPUTS`]).
-    pub fn wide_routed_inputs(&self) -> &'static [usize] {
-        Self::WIDE_ROUTED_INPUTS.iter().find(|(family, _)| self.same_shape(family)).map_or(&[], |&(_, widths)| widths)
-    }
-
     /// A short stable key for artifact and symbol names.
     pub fn key(&self) -> String {
         format!("h{}e{}k{}i{}l{}", self.hidden, self.experts, self.topk, self.intermediate, self.layers)

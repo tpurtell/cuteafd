@@ -1111,145 +1111,18 @@ fn mc_native_mtp_rejects_incomplete_packed_experts() -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(super) fn check_mc_fitq_wide_inputs(bits: usize, tiers: [usize; 2], views: &[CoreView]) -> anyhow::Result<()> {
-    use crate::placement::families::qwen4::moe_plan::tests::{build_union_program_kit_with, build_union_program_kit_without};
-    use cuteafd_loader_placement::{V41Exl3Layer, INPUT_MIX_SIGNS};
-    let (wide, narrow) = (snapshot("fitq-wide", bits), snapshot("fitq", bits));
-    for &view in views {
-        let narrow_input = PlanInput::open_view_with_families(&CheckpointView::select(narrow.path(), view)?, crate::FAMILIES)?;
-        let wide_input = PlanInput::open_view_with_families(&CheckpointView::select(wide.path(), view)?, crate::FAMILIES)?;
-        let mut programs = Vec::new();
-        for (input, rotation) in [(&narrow_input, 128), (&wide_input, 2048)] {
-            let mc = Qwen4MoeMc::from_checkpoint(input.checkpoint())?;
-            let core = &mc.core;
-            assert!(!core.is_empty());
-            assert!(core.values().all(|p| p.rotation == if p.shape[1] == 2048 { rotation } else { 128 }));
-            assert_eq!(core.values().filter(|p| p.rotation == 2048).count(), if rotation == 128 { 0 } else { 261 - 80 });
-            programs.push(testing::qwen4_moe_compact_programs(core));
-            let catalog = input.expert_catalog()?;
-            let exl3 = catalog.exl3().unwrap();
-            let layer = exl3.residency(V41Exl3Layer::Backbone(3), 1, 0)?;
-            let mix = layer.buffers.iter().position(|buffer| buffer.name == INPUT_MIX_SIGNS);
-            assert_eq!((layer.input_rotation, mix.is_some()), (rotation, rotation != 128));
-            if let Some(mix) = mix {
-                assert_eq!(layer.buffers[mix].bytes, 2048 * 2);
-                let sources = layer.loads.iter().filter(|load| load.destinations.iter().any(|&(buffer, _)| buffer == mix))
-                    .map(|load| load.tensor.as_str()).collect::<Vec<_>>();
-                assert_eq!(sources, ["model.language_model.layers.3.mlp.experts.0.gate_proj.suh"]);
-            }
-            // Every rank of two RTX and of 1, 2 or 4 Sparks holds the same signs: each mixes the whole rows.
-            for (world, rank) in [(1, 0), (2, 0), (2, 1), (4, 0), (4, 3)] {
-                for (index, width) in [(3, rotation), (testing::FITQ_WIDE_NARROW_LAYER, 128)] {
-                    let layer = V41Exl3Layer::Backbone(index);
-                    for part in [exl3.residency(layer, world, rank)?, exl3.balanced_residency(layer, world, rank)?] {
-                        let signs = part.buffers.iter().filter(|buffer| buffer.name == INPUT_MIX_SIGNS)
-                            .map(|buffer| buffer.bytes).collect::<Vec<_>>();
-                        assert_eq!((part.input_rotation, signs), (width, vec![2048 * 2; usize::from(width != 128)]),
-                            "layer {index} TP{world} rank {rank}");
-                    }
-                }
-            }
-        }
-        for (input, kit_programs, fits) in [(&narrow_input, &programs[0], true), (&wide_input, &programs[1], true), (&wide_input, &programs[0], false)] {
-            let kit = tempfile::tempdir()?;
-            let (manifest, _) = build_union_program_kit_with(kit.path(), false, Some(kit_programs))?;
-            testing::install_qwen4_moe_exl3_rtx_package(&manifest, "fitq", tiers);
-            for rtx in [1, 2] {
-                let plan = input.plan(&mtp_layout_options(rtx, &manifest, false));
-                let served = plan.as_ref().is_ok_and(|plan| plan.fits && plan.placement_supported && plan.native_serving_admitted);
-                assert_eq!(served, fits, "K{bits} {view} {rtx} RTX: {:?}", plan.map(|plan| plan.hints));
-            }
-        }
-        // A kit with the wide core but without the routed input mix is refused when planning, by the
-        // program's name; 128-wide inputs do not ask for it.
-        let name = cuteafd_loader_placement::input_mix_program(2048, 2048);
-        for (input, kit_programs, wide) in [(&narrow_input, &programs[0], false), (&wide_input, &programs[1], true)] {
-            let kit = tempfile::tempdir()?;
-            let (manifest, _) = build_union_program_kit_without(kit.path(), false, Some(kit_programs), Some(&name))?;
-            testing::install_qwen4_moe_exl3_rtx_package(&manifest, "fitq", tiers);
-            let catalog = input.expert_catalog()?;
-            for tp in [1, 2] {
-                let found = cuteafd_loader_placement::placement::rtx_onboard::exl3_rank_package(&catalog, Some(&manifest), tp);
-                assert_eq!(found.as_ref().err().map(|error| error.to_string().contains(&name)), wide.then_some(true), "{found:?}");
-            }
-            for rtx in [1, 2] {
-                let reason = match input.plan(&mtp_layout_options(rtx, &manifest, false)) {
-                    Ok(plan) => { assert!(!wide || !plan.native_serving_admitted); format!("{:?}", plan.hints) }
-                    Err(error) => format!("{error:#}"),
-                };
-                assert_eq!(reason.contains(&name), wide, "K{bits} {view} {rtx} RTX: {reason}");
-            }
-        }
-    }
-    Ok(())
-}
-
-/// FITQ format 2 (#843): the core's 2048-wide inputs and the routed gate / up inputs rotate in one block.
-/// The core plan takes each matrix's width from the package and asks for that width's programs; a whole
-/// routed layer carries its mix signs on every rank of every layout, and a 128-wide layer beside it none; a
-/// kit without the wide programs is refused; and the same package in rows of 128 plans as before.
-#[test]
-fn mc_fitq_wide_inputs_plan_on_one_and_two_rtx_with_their_own_programs() -> anyhow::Result<()> {
-    check_mc_fitq_wide_inputs(4, [4, 1046], &[CoreView::K8Compact, CoreView::K6Compact])
-}
-
-/// Without an explicit manifest the packages come from the installed image, and so does the kit whose programs are
-/// checked: a wide package is refused there too, for RTX and Spark layouts. Only the installed manifest may be
-/// missing; one that was named must be readable.
-#[test]
-fn mc_fitq_wide_inputs_check_the_installed_kit_without_an_explicit_manifest() -> anyhow::Result<()> {
-    use crate::placement::families::qwen4::moe_plan::tests::build_union_program_kit_without;
-    use cuteafd_loader_placement::placement::rtx_onboard::exl3_layout_package_in;
-    let name = cuteafd_loader_placement::input_mix_program(2048, 2048);
-    for (codebook, wide) in [("fitq", false), ("fitq-wide", true)] {
-        let dir = snapshot(codebook, 4);
-        let input = PlanInput::open_view_with_families(&CheckpointView::select(dir.path(), CoreView::Original)?, crate::FAMILIES)?;
-        let catalog = input.expert_catalog()?;
-        for omitted in [None, Some(name.as_str())] {
-            let kit = tempfile::tempdir()?;
-            let (installed, _) = build_union_program_kit_without(kit.path(), false, None, omitted)?;
-            testing::install_qwen4_moe_exl3_rtx_package(&installed, "fitq", [4, 1046]);
-            let asked = cuteafd_loader_placement::placement::rtx_onboard::require_input_mixes(&catalog, Some(&installed));
-            assert_eq!(asked.is_err(), wide && omitted.is_some(), "{codebook}: {asked:?}");
-            // Only the RTX package is installed: the Spark layout is absent, never found.
-            for (layout, present) in [("rtx-tp1", true), ("rtx-tp2", true), ("tp2-rank0", false)] {
-                let found = exl3_layout_package_in(&catalog, None, &installed, layout);
-                if wide && omitted.is_some() {
-                    assert!(found.unwrap_err().to_string().contains(&name), "{layout}");
-                } else {
-                    assert_eq!(found?.is_some(), present, "{codebook} {layout}");
-                }
-            }
-            std::fs::remove_file(&installed)?;
-            assert!(exl3_layout_package_in(&catalog, None, &installed, "rtx-tp1")?.is_some());
-            let named = exl3_layout_package_in(&catalog, Some(&installed), &installed, "rtx-tp1");
-            assert_eq!(named.as_ref().err().map(|error| error.to_string().contains(&format!("read {}", installed.display()))),
-                wide.then_some(true), "{codebook}: {named:?}");
-            assert_eq!(cuteafd_loader_placement::placement::rtx_onboard::require_input_mixes(&catalog, Some(&installed)).is_err(), wide);
-        }
-    }
-    Ok(())
-}
-
-/// Installed FITQ packages in both formats: `CUTEAFD_TEST_FITQ_SNAPSHOTS` lists `<input rotation>=<snapshot>`,
-/// 128 for a 1.0 package. Every stored core matrix and every routed layer states that width.
+/// Installed FITQ packages: `CUTEAFD_TEST_FITQ_SNAPSHOTS` lists their snapshots, every matrix rotating in 128.
 #[test]
 #[ignore = "reads installed packages named by CUTEAFD_TEST_FITQ_SNAPSHOTS"]
-fn installed_fitq_packages_state_their_input_rotation() -> anyhow::Result<()> {
-    use cuteafd_loader_placement::V41Exl3Layer;
-    for item in std::env::var("CUTEAFD_TEST_FITQ_SNAPSHOTS")?.split(',') {
-        let (rotation, path) = item.split_once('=').unwrap();
-        let (rotation, path) = (rotation.parse::<usize>()?, std::path::Path::new(path));
+fn installed_fitq_packages_plan() -> anyhow::Result<()> {
+    for path in std::env::var("CUTEAFD_TEST_FITQ_SNAPSHOTS")?.split(',') {
+        let path = std::path::Path::new(path);
         for view in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact] {
             let selected = CheckpointView::select(path, view)?;
             let mc = Qwen4MoeMc::from_checkpoint(&Checkpoint::open_view(&selected)?)?;
-            assert!(mc.core.values().all(|p| p.rotation == if p.shape[1] == 2048 { rotation } else { 128 }));
             let input = PlanInput::open_view_with_families(&selected, crate::FAMILIES)?;
             let catalog = input.expert_catalog()?;
             let exl3 = catalog.exl3().unwrap();
-            let widths = (0..40).map(|layer| Ok(exl3.residency(V41Exl3Layer::Backbone(layer), 1, 0)?.input_rotation))
-                .collect::<anyhow::Result<std::collections::BTreeSet<_>>>()?;
-            assert_eq!(widths, [rotation].into(), "{}", path.display());
             println!("{} {view}: {} core matrices, routed tiers {:?}", path.display(), mc.core.len(), exl3.decoder_tiers());
             // A kit with the programs of exactly this core takes the package on one RTX.
             if view == CoreView::Original { continue; }

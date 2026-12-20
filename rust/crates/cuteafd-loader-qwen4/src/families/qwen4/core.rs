@@ -77,7 +77,7 @@ pub fn compact_projections(cfg: &Qwen4Config, checkpoint: &Checkpoint, codebook:
         .is_some_and(|(layer, leaf)| layer.parse::<usize>().is_ok_and(|layer| layer < cfg.layers)
             && !leaf.contains(".experts."));
     let projections = read_projections(checkpoint, &expected, selected, |stem| {
-        compact_core_shape(cfg, stem).map(|_| CoreContract { wide_inputs: true, family: "Qwen4 MoE", widths: COMPACT_CORE_WIDTHS,
+        compact_core_shape(cfg, stem).map(|_| CoreContract { family: "Qwen4 MoE", widths: COMPACT_CORE_WIDTHS,
             split: CoreSplit::Whole, padded_outputs: false, view_varying: true })
     })?;
     let mut core_codebook = None;

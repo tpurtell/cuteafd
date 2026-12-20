@@ -1218,7 +1218,7 @@ mod tests {
             let mut core = CoreInventory::default();
             if compact {
                 let stem = "language_model.lm_head";
-                core.projections.insert(stem.into(), CoreProjection { rotation: 128, stem: stem.into(), bits: 6,
+                core.projections.insert(stem.into(), CoreProjection { stem: stem.into(), bits: 6,
                     shape: [cfg.vocab_size, cfg.hidden], stored_outputs: cfg.vocab_size.div_ceil(128) * 128,
                     split: CoreSplit::Whole, codebook: Exl3Codebook::Mcg, source_bytes: 0 });
             }

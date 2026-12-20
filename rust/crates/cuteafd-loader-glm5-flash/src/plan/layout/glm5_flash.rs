@@ -225,8 +225,6 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             notes.push("embedding placement: host (single pinned mapped copy)".into());
         }
         let catalog = input.expert_catalog()?;
-        // Also where Sparks hold every routed layer and no RTX expert package is looked up.
-        cuteafd_loader_placement::placement::rtx_onboard::require_input_mixes(&catalog, options.workspace_manifest.as_deref())?;
         let shape = catalog.routed_experts();
         let onboard = options.resolve_onboard(shape.routed_layers())
             .unwrap_or_else(glmf::default_onboard);

@@ -64,7 +64,7 @@ pub fn core_split(stem: &str) -> CoreSplit {
 /// Core projections eligible for K8/K6 EXL3 compact views in Hy4-flash.
 pub fn core_contract(stem: &str) -> Option<CoreContract> {
     if stem == HEAD_STEM {
-        return Some(CoreContract { wide_inputs: false,
+        return Some(CoreContract {
             family: "Hy4-flash",
             widths: &[6, 8],
             split: CoreSplit::Output,
@@ -84,7 +84,7 @@ pub fn core_contract(stem: &str) -> Option<CoreContract> {
             "o_proj" | "down_proj" => CoreSplit::Input,
             _ => CoreSplit::Whole,
         };
-        return eligible.then_some(CoreContract { wide_inputs: false,
+        return eligible.then_some(CoreContract {
             family: "Hy4-flash DFly2 drafter",
             widths: &[6, 8],
             split,
@@ -111,7 +111,7 @@ pub fn core_contract(stem: &str) -> Option<CoreContract> {
             | "mlp.routed_expert_down_proj"
             | "mlp.routed_expert_up_proj"
     );
-    eligible.then(|| CoreContract { wide_inputs: false,
+    eligible.then(|| CoreContract {
         family: "Hy4-flash",
         widths: &[6, 8],
         split: core_split(stem),
@@ -214,7 +214,6 @@ impl CoordinatorWeights {
             if fused_mul1
                 && layout.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output
                 && layout.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1
-                && layout.rotation == 128
             {
                 return Ok(Some(
                     cuteafd_loader_placement::formats::mul1_routes::Mul1DenseMatrix {

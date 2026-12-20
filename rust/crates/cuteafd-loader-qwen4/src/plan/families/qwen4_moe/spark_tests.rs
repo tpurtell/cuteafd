@@ -76,7 +76,7 @@ pub(super) fn check_spark_layout_snapshot(
     check_rtx_only: bool,
 ) -> anyhow::Result<()> {
     use crate::placement::families::qwen4::moe_plan::tests::build_union_program_kit;
-    let codebook = snapshot.trim_end_matches("-wide");
+    let codebook = snapshot;
     let dir = tempfile::tempdir()?;
     testing::write_qwen4_moe_mc_snapshot(dir.path(), snapshot, 4);
     let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
@@ -84,18 +84,6 @@ pub(super) fn check_spark_layout_snapshot(
     // No SM121 FP8 role in the kit: MC Spark ranks run their own EXL3 package.
     let (manifest, _) = build_union_program_kit(kit.path(), false)?;
     testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, k4_tiers(codebook));
-    if snapshot == "fitq-wide" {
-        // Routed layers on Sparks alone still need the mix program of the build.
-        use crate::placement::families::qwen4::moe_plan::tests::build_union_program_kit_without;
-        let (name, kit) = (cuteafd_loader_placement::input_mix_program(2048, 2048), tempfile::tempdir()?);
-        let (manifest, _) = build_union_program_kit_without(kit.path(), false, None, Some(&name))?;
-        testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, k4_tiers(codebook));
-        let reason = match input.plan(&options(1, 2, Some(0), &manifest)) {
-            Ok(plan) => { assert!(!plan.native_serving_admitted); format!("{:?}", plan.hints) }
-            Err(error) => format!("{error:#}"),
-        };
-        assert!(reason.contains(&name), "{reason}");
-    }
     let catalog = input.expert_catalog()?;
     for &(rtx, sparks) in topologies {
         for &onboard in onboards {
@@ -293,11 +281,9 @@ fn mc_spark_layouts_admit_and_price_fitq() -> anyhow::Result<()> {
 }
 
 #[test]
-fn mc_spark_layouts_admit_and_price_mul1_and_fitq_wide() -> anyhow::Result<()> {
-    // MUL1 verifies exact ostrich parity + A8==Exact; fitq-wide verifies wide-rotation input-mix program requirement (#843).
-    check_spark_layout_snapshot("mul1", &[(1, 2)], &[0], &[], false)?;
-    check_spark_layout_snapshot("fitq-wide", &[(1, 2)], &[0], &[], false)?;
-    Ok(())
+fn mc_spark_layouts_admit_and_price_mul1() -> anyhow::Result<()> {
+    // MUL1 verifies exact ostrich parity + A8==Exact.
+    check_spark_layout_snapshot("mul1", &[(1, 2)], &[0], &[], false)
 }
 
 /// Undersized Spark budgets now actually constrain admission: pinning all 40 layers onto Sparks

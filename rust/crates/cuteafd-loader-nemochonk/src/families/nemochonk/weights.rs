@@ -87,7 +87,6 @@ pub enum RoutedBackend {
     Exl3 {
         codebook: Exl3Codebook,
         tiers: Vec<usize>,
-        input_rotation: usize,
     },
 }
 
@@ -120,7 +119,6 @@ pub enum MtpExpertBackend {
     Exl3 {
         codebook: Exl3Codebook,
         tiers: Vec<usize>,
-        input_rotation: usize,
     },
 }
 
@@ -1140,13 +1138,9 @@ pub fn mtp_arenas_with_compact(
                 usize::try_from(bytes).context("NemoChonk MTP EXL3 expert arena size")?,
             )],
         )?;
-        let input_rotation = manifest
-            .residency(V41Exl3Layer::Dspark(0), 1, 0)?
-            .input_rotation;
         let backend = MtpExpertBackend::Exl3 {
             codebook: manifest.codebook(),
             tiers: manifest.draft_decoder_tiers().to_vec(),
-            input_rotation,
         };
         return Ok(Some((core_arena, expert_arena, backend)));
     }

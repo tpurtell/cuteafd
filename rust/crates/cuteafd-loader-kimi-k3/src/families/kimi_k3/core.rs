@@ -569,7 +569,7 @@ impl CoreInventory {
         let projections = cuteafd_loader_placement::formats::trellis_core::read_projections(checkpoint, expected,
             |name| !name.contains(".experts.")
                 && (name.starts_with("language_model.model.") || name.starts_with("language_model.lm_head.")),
-            |stem| split(stem).map(|split| cuteafd_loader_placement::formats::trellis_core::CoreContract { wide_inputs: false,
+            |stem| split(stem).map(|split| cuteafd_loader_placement::formats::trellis_core::CoreContract {
                 family: "Kimi", widths: NATIVE_CORE_WIDTHS, split, view_varying: true, padded_outputs: stem.ends_with(".self_attn.kv_a_proj_with_mqa")
                     && expected.get(&format!("{stem}.weight")).is_some_and(|shape|
                         shape.first() == Some(&(cfg.kv_lora_rank + cfg.qk_rope_dim))),
@@ -657,7 +657,7 @@ mod tests {
         for view in [CoreView::Original, CoreView::K6Compact, CoreView::K8Compact, CoreView::Fp8Compact] {
             core.selected_core_view = Some(view);
             for bits in [6, 8] {
-                core.projections.insert("head".into(), CoreProjection { rotation: 128, stem: "head".into(), bits,
+                core.projections.insert("head".into(), CoreProjection { stem: "head".into(), bits,
                     codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mcg,
                     shape: [128, 128], stored_outputs: 128, split: CoreSplit::Whole, source_bytes: 0 });
                 core.validate_runtime_groups(&cfg)?;
@@ -686,7 +686,6 @@ mod tests {
         let kda = "language_model.model.layers.0.self_attn";
         let qa = format!("{mla}.q_a_proj");
         let core = CoreInventory { projections: BTreeMap::from([(qa.clone(), CoreProjection {
-            rotation: 128,
             stem: qa, shape: [1536, 7168], stored_outputs: 1536, bits: 6,
             codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mcg,
             split: CoreSplit::Whole, source_bytes: 0 })]),
@@ -773,7 +772,7 @@ mod tests {
         core.validate_runtime_groups(&cfg)?;
         let mut add=|leaf:&str| {
             let stem=format!("language_model.model.layers.1.{leaf}");
-            core.projections.insert(stem.clone(),CoreProjection { rotation: 128,stem:stem.clone(),bits:6,
+            core.projections.insert(stem.clone(),CoreProjection {stem:stem.clone(),bits:6,
                 codebook:cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mcg,shape:[128,128],stored_outputs:128,
                 split:split(&stem).unwrap(),source_bytes:0});
         };
@@ -786,7 +785,7 @@ mod tests {
             (2,vec!["block_sparse_moe.routed_expert_down_proj"])] {
             let mut partial=core.clone();
             let stem=format!("language_model.model.layers.{layer}.{}",leaves[0]);
-            partial.projections.insert(stem.clone(),CoreProjection { rotation: 128,stem:stem.clone(),bits:6,
+            partial.projections.insert(stem.clone(),CoreProjection {stem:stem.clone(),bits:6,
                 codebook:cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mcg,shape:[128,128],stored_outputs:128,
                 split:split(&stem).unwrap(),source_bytes:0});
             let error=partial.validate_runtime_groups(&cfg).unwrap_err().to_string();
@@ -802,7 +801,7 @@ mod tests {
     #[test]
     fn tp_bytes_include_the_replicated_opposite_rotation() {
         for split in [CoreSplit::Output, CoreSplit::Input, CoreSplit::Whole] {
-            let p = CoreProjection { rotation: 128, stem: "test".into(), bits: 6, codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mcg, shape: [12288,7168], stored_outputs: 12288,
+            let p = CoreProjection { stem: "test".into(), bits: 6, codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mcg, shape: [12288,7168], stored_outputs: 12288,
                 split, source_bytes: 66099204 };
             let (s, r) = p.residency();
             assert_eq!(p.resident_bytes(2).unwrap(), s / 2 + r);

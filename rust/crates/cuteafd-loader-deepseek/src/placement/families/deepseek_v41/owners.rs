@@ -1066,7 +1066,7 @@ pub(super) mod tests {
             .map(|(stem, shape, split)| {
                 let bits = if stem == "head" || stem.contains(".indexer.") { 6 } else if stem.starts_with("mtp.") { 4 } else { 5 };
                 (stem.clone(), CoreProjection { stem, shape, stored_outputs: shape[0], bits,
-                    codebook: cuteafd_loader_io::Exl3Codebook::Mul1, rotation: 128, split, source_bytes: 0 })
+                    codebook: cuteafd_loader_io::Exl3Codebook::Mul1, split, source_bytes: 0 })
             }).collect()
     }
 

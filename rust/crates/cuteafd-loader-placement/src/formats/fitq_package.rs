@@ -190,7 +190,6 @@ mod tests {
                     bits: m.bits,
                     input_features: m.input_features,
                     output_features: m.output_features,
-                    input_rotation: m.rotation()[0],
                 };
                 (name, projection)
             })

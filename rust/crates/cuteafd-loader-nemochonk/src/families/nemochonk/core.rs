@@ -3,8 +3,7 @@
 //! Matches `quantization/mcq/adapters/nemochonk.py` 1-for-1:
 //! - GDP (`layers.{m}.attention.*`): `wq`, `wk`, `wv`, `wo_gate`, `wo` (independently calibrated;
 //!   never concatenated into `wqkv.weight` when trellis or block-128 FP8).
-//! - DSA (`layers.{m}.attention.*`): `wq`, `wk`, `wv`, `wo` (whole on owning GPU; `wo` uses
-//!   wide input rotation `4096` on FITQ format 2).
+//! - DSA (`layers.{m}.attention.*`): `wq`, `wk`, `wv`, `wo` (whole on owning GPU).
 //! - Dense FFN (`layers.{m+1}.ffn.ffn.*`): `w1`, `w2`.
 //! - Shared Experts (`layers.{m}.shared_experts.*`): `w1`, `w2`.
 //! - LM Head: `output` (`Whole`, F32 logits).
@@ -194,7 +193,6 @@ pub fn compact_projections(
     };
     let projections = read_projections(checkpoint, &expected, selected, |stem| {
         compact_core_shape_and_split(cfg, stem, ranks).map(|(_, split)| CoreContract {
-            wide_inputs: true,
             family: "NemoChonk",
             widths: COMPACT_CORE_WIDTHS,
             split,

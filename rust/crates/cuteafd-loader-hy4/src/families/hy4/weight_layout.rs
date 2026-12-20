@@ -39,7 +39,7 @@ pub fn target_mount_load(
 /// (`quantization/hy4/recipe.py::reviewed_core_modules` at f7d709ce88; the legacy pipeline was deleted in #451).
 pub fn core_contract(stem: &str) -> Option<CoreContract> {
     if stem == HEAD_STEM {
-        return Some(CoreContract { wide_inputs: false,
+        return Some(CoreContract {
             family: "Hy4",
             widths: &[6, 8],
             split: CoreSplit::Output,
@@ -61,7 +61,7 @@ pub fn core_contract(stem: &str) -> Option<CoreContract> {
                 | "up_proj"
                 | "down_proj"
         );
-        return eligible.then_some(CoreContract { wide_inputs: false,
+        return eligible.then_some(CoreContract {
             family: "Hy4 DFly2 drafter",
             widths: &[6, 8],
             split: CoreSplit::Whole,
@@ -86,7 +86,7 @@ pub fn core_contract(stem: &str) -> Option<CoreContract> {
             | "mlp.shared_experts.up_proj"
             | "mlp.shared_experts.down_proj"
     );
-    eligible.then(|| CoreContract { wide_inputs: false,
+    eligible.then(|| CoreContract {
         family: "Hy4",
         widths: &[6, 8],
         split: core_split(stem),
@@ -186,7 +186,6 @@ impl CoordinatorWeights {
             if fused_mul1
                 && layout.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output
                 && layout.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1
-                && layout.rotation == 128
             {
                 return Ok(Some(
                     cuteafd_loader_placement::formats::mul1_routes::Mul1DenseMatrix {

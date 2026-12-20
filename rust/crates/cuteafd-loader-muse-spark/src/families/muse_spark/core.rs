@@ -71,7 +71,7 @@ impl CoreInventory {
         // logical 202,048 vocabulary); the engine trims logits before the softcap.
         checkpoint.validate_fp8_roles("Muse", |name| fp8_role(cfg, name))?;
         let projections = read_projections(checkpoint, &expected(cfg), selected,
-            |stem| split(cfg, stem).map(|split| CoreContract { wide_inputs: false, family: "Muse", widths: &[4, 6, 8], split, view_varying: true, padded_outputs: stem == HEAD }))?;
+            |stem| split(cfg, stem).map(|split| CoreContract { family: "Muse", widths: &[4, 6, 8], split, view_varying: true, padded_outputs: stem == HEAD }))?;
         if let Some(head) = projections.get(HEAD) {
             ensure!(matches!(head.bits, 6 | 8), "Muse {HEAD}: target head requires K6/K8 trellis or BF16");
         } else {

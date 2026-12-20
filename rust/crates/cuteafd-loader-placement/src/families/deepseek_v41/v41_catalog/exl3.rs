@@ -276,7 +276,7 @@ fn module_contract(stem: &str) -> CoreContract {
     let split = if !stem.contains(".ffn.shared_experts.") { CoreSplit::Whole }
         else if stem.ends_with(".w2") { CoreSplit::Input } else { CoreSplit::Output };
     CoreContract { family: "DeepSeek V4.1", widths: &[3, 4, 5, 6, 8], split, padded_outputs: false,
-        view_varying: false, wide_inputs: false }
+        view_varying: false }
 }
 
 /// What the loader converts F16 tensor `name` to: router biases to F32, matrices to BF16. Nothing converts the

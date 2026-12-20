@@ -3312,12 +3312,6 @@ pub mod fixture {
     /// trellis package `compact` (`families` and `programs` merged into PROGRAMS.json).
     pub fn build_union_program_kit_with(dir: &Path, attach_spark: bool, compact: Option<&Value>)
         -> Result<(PathBuf, PathBuf)> {
-        build_union_program_kit_without(dir, attach_spark, compact, None)
-    }
-
-    /// [`build_union_program_kit_with`] of a build that never exported the program `omitted`.
-    pub fn build_union_program_kit_without(dir: &Path, attach_spark: bool, compact: Option<&Value>, omitted: Option<&str>)
-        -> Result<(PathBuf, PathBuf)> {
         let mut coord_lib = vec![0u8; 64];
         coord_lib[..6].copy_from_slice(b"\x7fELF\x02\x01");
         coord_lib[16..18].copy_from_slice(&3u16.to_le_bytes());
@@ -3446,13 +3440,6 @@ pub mod fixture {
             manifest_programs.push(rec);
             coord_bindings.push(bind);
         }
-        // Every build links the routed input mixes beside its expert wire programs.
-        let mix = cuteafd_loader_placement::input_mix_program(2048, 2048);
-        manifest_programs.push(json!({"name": mix, "family": "expert_reply", "op": "trellis_input_mix",
-            "capacity_rows": 4096, "geometry": {"features": 2048, "rotation": 2048, "max_rows": 4096},
-            "pointers": [{"name": "input"}, {"name": "suh"}, {"name": "mixed"}],
-            "scalars": [{"type": "int32"}, {"type": "int32"}], "scratch_bytes_at_capacity": {}}));
-        manifest_programs.retain(|program| omitted.is_none_or(|name| program["name"] != name));
         let manifest_path = dir.join("PROGRAMS.json");
         let mut manifest = json!({"schema": 1, "programs": manifest_programs});
         if let Some(dense) = compact {
@@ -3576,7 +3563,7 @@ pub mod tests {
         assert!(err.to_string().contains("SparkNest draft push is unsupported"));
     }
 
-    pub use super::fixture::{build_union_program_kit, build_union_program_kit_with, build_union_program_kit_without,
+    pub use super::fixture::{build_union_program_kit, build_union_program_kit_with,
         synthetic_qwen4_moe_checkpoint};
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     use cuteafd_core::{DType, PhysicalKvLayout as _};

@@ -9,7 +9,7 @@ use cuteafd_loader_placement::plan::checkpoint::CoreView;
 #[test]
 #[ignore = "dev-tier: exhaustive 4-snapshot x 4-topology x 2-onboard x 2-compact-view Qwen4 Spark matrix"]
 fn mc_spark_layouts_admit_and_price_all_snapshots_dev() -> anyhow::Result<()> {
-    for snapshot in CODEBOOKS.into_iter().chain(["fitq-wide"]) {
+    for snapshot in CODEBOOKS {
         check_spark_layout_snapshot(
             snapshot,
             &[(1, 2), (1, 1), (2, 4), (1, 4)],

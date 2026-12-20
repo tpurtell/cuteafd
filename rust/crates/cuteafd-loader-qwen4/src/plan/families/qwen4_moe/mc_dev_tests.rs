@@ -4,7 +4,7 @@
 //! Run these on demand when modifying Qwen4 MC storage/layout logic:
 //!   `scripts/dev/cpu-gate --task <slug> --dev cuteafd-loader-qwen4::mc_dev_tests`
 use super::mc_tests::{
-    QUANTS, check_mc_compact_layout_for_quant, check_mc_fitq_wide_inputs,
+    QUANTS, check_mc_compact_layout_for_quant,
     check_mc_layout_admits_exl3_owners, check_mc_native_mtp_compact,
     check_mc_plan_routes_experts, check_mc_routed_int8_prefill, check_mc_views_classified,
 };
@@ -53,12 +53,6 @@ fn mc_native_mtp_compact_all_quants_dev() -> anyhow::Result<()> {
         check_mc_native_mtp_compact(quant, &[CoreView::K6Compact, CoreView::K8Compact])?;
     }
     Ok(())
-}
-
-#[test]
-#[ignore = "dev-tier: exhaustive Qwen4 FITQ wide-input view matrix"]
-fn mc_fitq_wide_inputs_all_widths_and_views_dev() -> anyhow::Result<()> {
-    check_mc_fitq_wide_inputs(4, [4, 1046], &[CoreView::K8Compact, CoreView::K6Compact])
 }
 
 #[test]

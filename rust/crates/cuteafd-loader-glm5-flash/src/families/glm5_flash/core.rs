@@ -125,7 +125,7 @@ impl CoreInventory {
                 && !leaf.contains(".experts."));
         let expected = expected(cfg);
         let projections = read_projections(checkpoint, &expected, selected,
-            |stem| split(cfg, stem).map(|split| CoreContract { wide_inputs: true, family: "GLM Flash", widths: NATIVE_CORE_WIDTHS, split, view_varying: true, padded_outputs: false }))?;
+            |stem| split(cfg, stem).map(|split| CoreContract { family: "GLM Flash", widths: NATIVE_CORE_WIDTHS, split, view_varying: true, padded_outputs: false }))?;
         let mut inventory = Self { projections, native: BTreeMap::new() };
         // Stage complete native MLA/FFN groups whenever a member is BF16.
         // KDA's packed BF16 path already preserves its source precision.
@@ -1433,8 +1433,8 @@ mod tests {
     }
 
     /// A GLM Flash FITQ K4 package (format 2) with a compact core of width key `key` in `root`, its signs in rows of
-    /// `rotation` (128 without one), with its program kit and a DFlash drafter: `(PROGRAMS.json, drafter)`.
-    fn write_fitq_package(root: &std::path::Path, key: usize, rotation: Option<fn(&str) -> usize>)
+    /// 128, with its program kit and a DFlash drafter: `(PROGRAMS.json, drafter)`.
+    fn write_fitq_package(root: &std::path::Path, key: usize)
         -> Result<(std::path::PathBuf, std::path::PathBuf)> {
         use crate::plan::testing;
         use cuteafd_loader_io::formats::exl3_storage::{core_width, Exl3Codebook};
@@ -1472,8 +1472,7 @@ mod tests {
         checkpoint.weight_map = checkpoint.tensors.iter()
             .map(|t| (t.meta.name.clone(), t.shard.clone())).collect();
 
-        let rotation: fn(&str) -> usize = rotation.unwrap_or(|_| 128);
-        checkpoint = with_signs_in_rows(checkpoint, rotation);
+        checkpoint = with_signs_in_rows(checkpoint, |_| 128);
         // The storage map beside the headers names each code, and each rotation the sign records state.
         let mut storage = serde_json::Map::new();
         for tensor in &checkpoint.tensors {
@@ -1484,7 +1483,7 @@ mod tests {
                 let key = if core { key } else { tensor.meta.shape[2] / 16 };
                 entry["bits_per_weight"] = json!(core_width(key));
                 entry["codebook"] = json!(Exl3Codebook::Fitq.native_name(key));
-                entry["rotation"] = json!({"input": rotation(stem), "output": 128});
+                entry["rotation"] = json!({"input": 128, "output": 128});
             }
             let dtype = match tensor.meta.dtype { DType::F16 => "float16", DType::I16 => "int16", _ => "int32" };
             entry["stored_tensors"][&tensor.meta.name] = json!({"torch_dtype": dtype, "shape": tensor.meta.shape});
@@ -1514,7 +1513,6 @@ mod tests {
         std::fs::create_dir_all(&share)?;
         let core_inv = CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
         let mut manifest = with_a8(codebook_manifest(&cfg, &core_inv, bits, &[Exl3Codebook::Fitq.native_name(key)], None)?);
-        if core_inv.projections.values().any(|p| p.rotation > 128) { manifest = with_wide_inputs(manifest); }
         let programs = manifest["programs"].as_array_mut().unwrap();
         for name in [
             "glmf_scored_index_topk_decode_m64", "glmf_dsa_candidate_merge",
@@ -1527,8 +1525,6 @@ mod tests {
                 programs.push(json!({"name": name, "scratch_bytes_at_capacity": {"scratch": 4096}}));
             }
         }
-        // Every build links the routed input mixes beside its expert wire programs.
-        programs.push(json!({"name": cuteafd_loader_placement::input_mix_program(4096, 4096), "scratch_bytes_at_capacity": {}}));
         let manifest_path = share.join("PROGRAMS.json");
         std::fs::write(&manifest_path, manifest.to_string())?;
 
@@ -1557,86 +1553,6 @@ mod tests {
         Ok((manifest_path, draft))
     }
 
-    /// FITQ format 2 (#843) with Sparks: a package whose core and routed gate / up inputs rotate in 4096 and 512
-    /// plans on one and two RTX beside 2 and 4 Sparks like the same package in rows of 128, with the same placement
-    /// and the same planned bytes. The only new bytes are each routed layer's own mix signs, and a kit without the program that mixes is refused.
-    #[test]
-    fn dense_and_routed_fitq_wide_inputs_plan_beside_sparks() -> Result<()> {
-        use crate::plan::testing;
-        use cuteafd_loader_placement::{placement::OnboardSetting, plan::fitq_prefill::Request, V41Exl3Layer, INPUT_MIX_SIGNS};
-        use cuteafd_loader_plan::plan::{layout::LayoutOptions, ExpertPlacement, MediaMode, PlanOptions};
-        let roots = [tempfile::tempdir()?, tempfile::tempdir()?];
-        let (mut inputs, mut arenas) = (Vec::new(), Vec::new());
-        for (root, rotation) in roots.iter().zip([None, Some(wide_width as fn(&str) -> usize)]) {
-            let wide = rotation.is_some();
-            let kit = write_fitq_package(root.path(), 8, rotation)?;
-            let input = testing::BudgetedPlanInput::open_with_families(root.path(), crate::FAMILIES)?;
-            let catalog = input.expert_catalog()?;
-            for (world, rank) in [(1, 0), (2, 1), (4, 3)] {
-                let part = catalog.exl3_spark_residency(V41Exl3Layer::Backbone(3), world, rank)?;
-                assert_eq!((part.input_rotation, part.buffers.iter().any(|b| b.name == INPUT_MIX_SIGNS)),
-                    (if wide { 4096 } else { 128 }, wide), "TP{world} rank {rank}");
-            }
-            // Per routed layer and owner: the buffers' end inside the arena, and the whole pages the planner charges.
-            let exl3 = catalog.exl3().unwrap();
-            let layers = exl3.target_input_rotations().len();
-            assert_eq!(layers, 42);
-            let mut bytes = Vec::new();
-            for layer in (3..3 + layers).map(V41Exl3Layer::Backbone) { for world in [1usize, 2, 4] { for rank in 0..world {
-                let part = exl3.residency(layer, world, rank)?;
-                let (offsets, arena) = part.device_arena_layout()?;
-                assert_eq!(exl3.resident_arena_bytes(layer, world, rank, false)?, arena as u64);
-                bytes.push((offsets.last().unwrap() + part.buffers.last().unwrap().bytes, arena));
-            } } }
-            arenas.push(bytes);
-            inputs.push((input, kit));
-        }
-        // Every owner of a routed layer holds one more vector, 4096 signs of two bytes, which the arena's last 2 MiB page takes.
-        for (flat, wide) in arenas[0].iter().zip(&arenas[1]) {
-            assert_eq!((wide.0 - flat.0, wide.1), (8192, flat.1));
-            assert_eq!(wide.1, wide.0.next_multiple_of(2 << 20));
-        }
-        let options = |rtx, sparks, onboard, policy, manifest: &std::path::Path, draft: &std::path::Path| PlanOptions {
-            placement: ExpertPlacement::from_spark_ranks(sparks), vision: MediaMode::Off, audio: MediaMode::Off,
-            layout: Some(LayoutOptions {
-                rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; rtx], head_split: rtx == 2,
-                host_memory: Some(testing::SimulatedHost::raptor().host_ram), workspace_manifest: Some(manifest.to_owned()),
-                glmf_drafter_snapshot: Some(draft.to_owned()), onboard: Some(OnboardSetting::Layers(onboard)),
-                fitq_prefill: policy, ..Default::default() }),
-            ..Default::default() };
-        let (input, (manifest, draft)) = &inputs[1];
-        let mix = cuteafd_loader_placement::input_mix_program(4096, 4096);
-        let mut kit: serde_json::Value = serde_json::from_slice(&std::fs::read(manifest)?)?;
-        kit["programs"].as_array_mut().unwrap().retain(|program| program["name"] != mix);
-        let without = manifest.with_file_name("PROGRAMS-without-mix.json");
-        std::fs::write(&without, kit.to_string())?;
-        for rtx in [1, 2] {
-            let reason = match input.plan(&options(rtx, 2, 0, Request::Exact, &without, draft)) {
-                Ok(report) => { assert!(!report.executable()); format!("{:?}", report.hints) }
-                Err(error) => format!("{error:#}"),
-            };
-            assert!(reason.contains(&mix), "{rtx} RTX: {reason}");
-        }
-        for rtx in [1usize, 2] { for sparks in [1usize, 2, 4] { for onboard in [0usize, 12] { for policy in [Request::Exact, Request::Auto] {
-            let mut plans = Vec::new();
-            for (input, (manifest, draft)) in &inputs {
-                let report = input.plan(&options(rtx, sparks, onboard, policy, manifest, draft))?;
-                // GLM Flash's expert packages exist for 2 to 8 Sparks, in either format.
-                assert_eq!(report.executable(), sparks > 1, "{rtx} RTX + {sparks} Sparks, onboard {onboard}, {policy:?}: {}",
-                    cuteafd_loader_plan::plan::render(&report));
-                if sparks == 1 { continue; }
-                assert_eq!((report.onboard_layers, report.spark_expert_world()), (Some(onboard), sparks));
-                let placement = report.solver_placement.as_ref().unwrap();
-                assert!(placement.items.len() == rtx && placement.items.iter().all(|items| !items.is_empty()));
-                plans.push((report.prefill_unit_rows, report.prefill_waves, placement.pool_tokens, format!("{:?}", placement.items),
-                    placement.layers.iter().map(|l| format!("{:?}", l.experts)).collect::<Vec<_>>()));
-            }
-            // So both plans charge the same bytes for every item of every GPU.
-            assert!(plans.windows(2).all(|p| p[0] == p[1]), "{rtx} RTX + {sparks} Sparks, onboard {onboard}, {policy:?}");
-        } } } }
-        Ok(())
-    }
-
     /// Item #840: GLM 5.3 Flash FITQ K4 + K8-compact core on 2 RTX + 2 Sparks with
     /// `VISION=auto`, `AUDIO=auto`, `POOL_TOKENS=auto`, and `RTX_EXPERT_LAYERS` unset.
     /// All 42 routed layers fit on the 2 RTX GPUs (`spark_expert_world == 0`) while
@@ -1656,7 +1572,7 @@ mod tests {
         use serde_json::json;
 
         let root = tempfile::tempdir()?;
-        let (manifest_path, draft) = write_fitq_package(root.path(), 8, None)?;
+        let (manifest_path, draft) = write_fitq_package(root.path(), 8)?;
         let packages = manifest_path.with_file_name("exl3").join("exl3-glmf-k4q4k6-fitq");
 
         let input = testing::BudgetedPlanInput::open_with_families(root.path(), crate::FAMILIES)?;
@@ -1860,94 +1776,19 @@ mod tests {
         Ok(())
     }
 
-    /// The input rotation of a FITQ format 2 core matrix: the hidden state in one 4096-wide block, the
-    /// 1536-wide `q_b_proj` input in 512, every input the second card splits in 128.
-    fn wide_width(stem: &str) -> usize {
-        match stem.rsplit('.').next().unwrap() { "o_proj" | "down_proj" => 128, "q_b_proj" => 512, _ => 4096 }
-    }
-
-    /// `manifest` plus a policy with each FITQ geometry's wide input (and fused and A8) programs.
-    fn with_wide_inputs(mut manifest: serde_json::Value) -> serde_json::Value {
-        use serde_json::json;
-        let programs = manifest["programs"].as_array().unwrap().iter()
-            .map(|p| (p["name"].as_str().unwrap().to_owned(), p.clone())).collect::<BTreeMap<_, _>>();
-        let (mut policies, mut entries) = (Vec::new(), Vec::new());
-        for policy in manifest["families"]["dense_trellis_k6"]["row_policies"].as_array().unwrap() {
-            let rotation = match policy["input_features"].as_u64().unwrap() { 4096 => 4096, 1536 => 512, _ => continue };
-            if policy["sharded_side"] != 1 || !policy["codebook"].as_str().unwrap().starts_with("fitq") { continue; }
-            let mut wide = policy.clone();
-            wide["rotation"] = json!(rotation);
-            for key in ["shape", "native_input", "fused_program", "a8_program"] {
-                let Some(name) = policy[key].as_str() else { continue };
-                wide[key] = json!(format!("{name}_r{rotation}"));
-                if key == "shape" { continue; }
-                let mut program = programs[&format!("dense_trellis_k6_{name}")].clone();
-                program["name"] = json!(format!("dense_trellis_k6_{name}_r{rotation}"));
-                program["geometry"]["rotation"] = json!(rotation);
-                entries.push(program);
-            }
-            policies.push(wide);
-        }
-        manifest["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().unwrap().extend(policies);
-        manifest["programs"].as_array_mut().unwrap().extend(entries);
-        manifest
-    }
-
-    /// FITQ format 2 (#843): every core matrix runs the input program of the width its signs state, on one and
-    /// two RTX, exact and INT8; nothing else of the admission moves. A kit without those programs is refused,
-    /// and so is a wide input the second card would split.
+    /// FITQ format 2: a core matrix whose sign records state an input rotation other than 128 is refused by name, as a
+    /// technical limit, before any admission.
     #[test]
-    fn dense_core_fitq_wide_inputs_admit_with_their_own_programs() -> Result<()> {
-        use super::super::core_admission::CoreCharges;
-        use cuteafd_loader_io::{formats::exl3_storage::{core_width, FITQ_Q4K6}};
-        let int8 = cuteafd_loader_placement::plan::fitq_prefill::Policy::Int8;
-        for (key, code, fused) in [(FITQ_Q4K6, "fitq_q4k6", false), (8, "fitq_plain8", false), (8, "fitq_plain8", true)] {
-            let (cfg, flat) = fitq_checkpoint(key);
-            let rotated = |width| with_signs_in_rows(fitq_checkpoint(key).1, width);
-            let (narrow, wide) = (CoreInventory::from_checkpoint(&cfg, &flat)?,
-                CoreInventory::from_checkpoint(&cfg, &rotated(wide_width))?);
-            assert!(narrow.projections.values().all(|p| p.rotation == 128));
-            assert!(wide.projections.iter().all(|(stem, p)| p.rotation == wide_width(stem)));
-            let mut kit = with_a8(codebook_manifest(&cfg, &narrow, core_width(key), &[code], None)?);
-            if fused { kit = with_fused(kit, cfg.vocab_size); }
-            let wide_kit = with_wide_inputs(kit.clone());
-            for (ranks, policy) in [(1usize, EXACT), (1, int8), (2, EXACT), (2, int8)] {
-                let charge = |core: &CoreInventory, kit: &serde_json::Value|
-                    CoreCharges::from_package(&cfg, core, cfg.layers, ranks, None, 4096, 1, 64, None, false, policy, kit);
-                let (base, got) = (charge(&narrow, &kit)?, charge(&wide, &wide_kit)?);
-                // The wide kit changes nothing for 128-wide inputs, and the width changes no byte.
-                assert_eq!(charge(&narrow, &wide_kit)?, base);
-                assert_eq!(got.bytes(cfg.hidden)?, base.bytes(cfg.hidden)?, "{code} {ranks} RTX");
-                let own = got.programs.iter().filter(|n| !base.programs.contains(n)).collect::<Vec<_>>();
-                assert!(own.iter().all(|n| n.ends_with("_r4096") || n.ends_with("_r512")), "{own:?}");
-                for rotation in ["_r4096", "_r512"] {
-                    assert!(own.iter().any(|n| n.contains("input_k") && n.ends_with(rotation)), "{own:?}");
-                    assert_eq!(own.iter().any(|n| n.ends_with(&format!("_a8{rotation}"))), policy == int8, "{own:?}");
-                    assert_eq!(own.iter().any(|n| n.ends_with(&format!("_fused{rotation}"))), fused, "{own:?}");
-                }
-                // The LM head's fused program too, whose scratch the target head holds.
-                let head = own.iter().any(|n| n.contains(&format!("_n{}_", cfg.vocab_size)) && n.ends_with("_fused_r4096"));
-                assert_eq!((head, got.ranks[0].target_head.as_ref().unwrap().extents.contains_key("fused")), (fused, fused), "{own:?}");
-                let error = format!("{:#}", charge(&wide, &kit).unwrap_err());
-                assert!(error.contains("input rotation"), "{error}");
-                // A program that rotates in another width than its policy states is refused before any weight loads.
-                for kind in ["input_k4096_n", "_fused_r4096"].iter().take(1 + usize::from(fused)) {
-                    let mut other = wide_kit.clone();
-                    for program in other["programs"].as_array_mut().unwrap().iter_mut()
-                        .filter(|p| p["name"].as_str().unwrap().contains(kind) && p["geometry"]["rotation"] == 4096) {
-                        program["geometry"]["rotation"] = serde_json::json!(2048);
-                    }
-                    let error = format!("{:#}", charge(&wide, &other).unwrap_err());
-                    assert!(error.contains("program input rotation differs from its row policy"), "{kind}: {error}");
-                }
-            }
-            let split = CoreInventory::from_checkpoint(&cfg, &rotated(|stem|
-                if stem.ends_with("down_proj") { 1024 } else { wide_width(stem) }))?;
-            let error = format!("{:#}", CoreCharges::from_package(&cfg, &split, cfg.layers, 2, None, 4096, 1, 64, None, false,
-                EXACT, &wide_kit).unwrap_err());
-            assert!(error.contains("would cut its 1024-wide rotation blocks"), "{error}");
+    fn dense_core_fitq_wide_input_rotations_are_refused() {
+        use cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6;
+        for key in [FITQ_Q4K6, 8] {
+            let (cfg, checkpoint) = fitq_checkpoint(key);
+            CoreInventory::from_checkpoint(&cfg, &with_signs_in_rows(checkpoint.clone(), |_| 128)).unwrap();
+            let wide = with_signs_in_rows(checkpoint, |stem| if stem.ends_with("q_b_proj") { 512 } else { 128 });
+            let error = format!("{:#}", CoreInventory::from_checkpoint(&cfg, &wide).unwrap_err());
+            assert!(error.contains("q_b_proj") && error.contains("FITQ input rotation of 512")
+                && error.contains("128-wide input rotations only (technical limit)"), "{error}");
         }
-        Ok(())
     }
 
     #[test]

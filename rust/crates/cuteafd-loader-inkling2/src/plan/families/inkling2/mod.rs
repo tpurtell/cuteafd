@@ -183,7 +183,7 @@ impl Model {
             |stem| {
                 let selected = stem == "model.llm.unembed" || ["wq_du", "wr_du", "wk_dv", "wv_dv", "gate_attn", "wo_ud"]
                     .iter().any(|name| stem.ends_with(&format!(".attn.{name}")));
-                selected.then_some(cuteafd_loader_placement::formats::trellis_core::CoreContract { wide_inputs: false, family: "Inkling 2", widths: &[6, 8],
+                selected.then_some(cuteafd_loader_placement::formats::trellis_core::CoreContract { family: "Inkling 2", widths: &[6, 8],
                     split: cuteafd_loader_placement::formats::trellis_core::CoreSplit::Whole,
                     padded_outputs: stem == "model.llm.unembed", view_varying: true })
             })?;
@@ -198,7 +198,7 @@ impl Model {
                 (draft_shapes.get(&weight).is_some_and(|shape| shape.len() == 2)
                     && !draft_shapes.contains_key(&format!("{stem}.bias"))
                     && stem != "mtp.markov_head.markov_w1").then_some(
-                        cuteafd_loader_placement::formats::trellis_core::CoreContract { wide_inputs: false, family: "Inkling recurrent drafter", widths: &[6,8],
+                        cuteafd_loader_placement::formats::trellis_core::CoreContract { family: "Inkling recurrent drafter", widths: &[6,8],
                             split: cuteafd_loader_placement::formats::trellis_core::CoreSplit::Whole, padded_outputs: false, view_varying: true })
             })?);
         let model = Self { spec: spec(&cfg, vision.is_some(), mtp.as_ref(), &expert_storage, checkpoint), cfg, contracts,

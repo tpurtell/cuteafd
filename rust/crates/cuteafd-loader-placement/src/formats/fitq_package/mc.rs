@@ -236,12 +236,6 @@ fn check_experts(config: &Value, modules: &Exl3StorageMap, compact: bool) -> Res
                         (m.input_features as u64, m.output_features as u64) == dims,
                         "wrong expert geometry at {name}"
                     );
-                    // Gate/up may use a full-hidden rotation. Down projections always use 128.
-                    let rotation = m.rotation()[0];
-                    ensure!(
-                        rotation == 128 || (projection != "down_proj" && rotation as u64 == hidden),
-                        "invalid expert input rotation {rotation} at {name}"
-                    );
                     count += 1;
                 }
             }
@@ -380,45 +374,6 @@ mod tests {
             .to_string()
             .contains("missing tensor"));
         assert!(plan_view(&dir, "fp8-compact").is_err());
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "requires the published FITQp K4 metadata"]
-    fn wide_published_rotations() -> Result<()> {
-        use cuteafd_loader_io::formats::exl3_storage::{check_fitq_format, parse_storage_map};
-        let hub =
-            std::path::PathBuf::from(std::env::var_os("HF_HOME").context("HF_HOME")?).join("hub");
-        for (k, revision, key) in [(4, "7a2c9992eb056754df4e73177d2b74fa3ebc054f", 4)] {
-            let root = hub.join(format!(
-                "models--wrldsuksgo2mars--Qwen4-35B-A3B-FITQp-K{k}-MC/snapshots/{revision}"
-            ));
-            let config: Value = serde_json::from_slice(&std::fs::read(root.join("config.json"))?)?;
-            let mut quant: Value =
-                serde_json::from_slice(&std::fs::read(root.join("quantize_config.json"))?)?;
-            let modules = parse_storage_map("quantize_config.json", &quant["tensor_storage"])?;
-            check_fitq_format(&quant, &modules).map_err(anyhow::Error::msg)?;
-            check_experts(&config, &modules, false)?;
-            let mut counts = [0; 2];
-            for (name, m) in &modules {
-                assert_eq!(m.bits, key);
-                let down = name.ends_with(".down_proj");
-                assert_eq!(m.rotation(), [if down { 128 } else { 2048 }, 128]);
-                counts[usize::from(down)] += 1;
-            }
-            assert_eq!(counts, [20480, 10240]);
-            println!(
-                "published K{k} input rotations 2048={} 128={}",
-                counts[0], counts[1]
-            );
-            let name = modules
-                .keys()
-                .find(|name| name.ends_with(".gate_proj"))
-                .unwrap();
-            let mut entry = quant["tensor_storage"][name].take();
-            entry["rotation"]["input"] = 128.into();
-            assert!(parse_storage_map("changed", &serde_json::json!({(name):entry})).is_err());
-        }
         Ok(())
     }
 }

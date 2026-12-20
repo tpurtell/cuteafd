@@ -52,8 +52,6 @@ pub struct V41Exl3Projection {
     pub bits: usize,
     pub input_features: usize,
     pub output_features: usize,
-    /// The width of the input's Hadamard blocks: 128, or the wider one a FITQ gate / up matrix states.
-    pub input_rotation: usize,
 }
 
 impl V41Exl3Projection {
@@ -97,11 +95,11 @@ impl V41Exl3Projection {
                 self.trellis_shape().to_vec(),
                 self.trellis_bytes(),
             ),
-            // FITQ signs carry their rotation width in their shape ([`Exl3Module::rotation`]); only MCG and
-            // MUL1 take the flat arms below (flat FITQ signs were format 1.0, retired).
+            // FITQ signs carry their 128-wide rotation in their shape; only MCG and MUL1 take the flat arms
+            // below (flat FITQ signs were format 1.0, retired).
             "suh" if tensor.shape.len() == 2 && self.codebook.is_fitq() => (
                 DType::F16,
-                vec![self.input_features / self.input_rotation, self.input_rotation],
+                vec![self.input_features / 128, 128],
                 self.input_features * 2,
             ),
             "svh" if tensor.shape.len() == 2 && self.codebook.is_fitq() => (
@@ -109,12 +107,12 @@ impl V41Exl3Projection {
                 vec![self.output_features / 128, 128],
                 self.output_features * 2,
             ),
-            "suh" if self.input_rotation == 128 && !self.codebook.is_fitq() => (
+            "suh" if !self.codebook.is_fitq() => (
                 DType::F16,
                 vec![self.input_features],
                 self.input_features * 2,
             ),
-            "svh" if self.input_rotation == 128 && !self.codebook.is_fitq() => (
+            "svh" if !self.codebook.is_fitq() => (
                 DType::F16,
                 vec![self.output_features],
                 self.output_features * 2,
@@ -315,21 +313,6 @@ impl V41Exl3Manifest {
     /// Decoder tiers for `draft` (`false` = backbone, `true` = draft/MTP).
     pub fn tiers_for(&self, draft: bool) -> &[usize] {
         if draft { self.draft_decoder_tiers() } else { self.decoder_tiers() }
-    }
-
-    /// The input rotation width of every target layer's gate and up matrices. Above 128, the layer's owner
-    /// mixes its rows before the routed launch.
-    pub fn target_input_rotations(&self) -> Vec<usize> {
-        let up = V41Exl3ProjectionKind::Up;
-        (0..self.experts.layers).filter_map(|layer| self.naming.projection(false, layer, 0, up))
-            .filter_map(|name| self.projections.get(&name)).map(|p| p.input_rotation).collect()
-    }
-
-    /// The programs that mix the rows of this package's wide gate / up inputs, target and draft; empty for a
-    /// package that rotates in 128.
-    pub fn input_mix_programs(&self) -> std::collections::BTreeSet<String> {
-        self.projections.values().filter(|p| p.input_rotation != 128)
-            .map(|p| crate::input_mix_program(p.input_features, p.input_rotation)).collect()
     }
 
     pub fn package_name(&self, family: &str) -> String {
@@ -821,19 +804,6 @@ enum TierScope {
     BackboneAndDraft,
 }
 
-/// Refuses a routed input rotation the model's family does not run ([`cuteafd_core::ExpertGeometry::wide_routed_inputs`]).
-/// Every model runs 128; a wider one needs the `geometry` that names the family, so the refusal states why there is none.
-fn check_routed_input(name: &str, rotation: usize, geometry: &Result<cuteafd_core::ExpertGeometry>) -> Result<()> {
-    if rotation == 128 { return Ok(()); }
-    let geometry = geometry.as_ref().map_err(|error| anyhow::anyhow!("projection {name} states a {rotation}-wide input rotation; \
-        the geometry that names the model's widths is unknown: {error:#}"))?;
-    let wide = geometry.wide_routed_inputs();
-    ensure!(wide.contains(&rotation), "projection {name} states a {rotation}-wide input rotation; \
-        the routed experts of {} run {}", geometry.family().unwrap_or("this model"),
-        if wide.is_empty() { "128 only".to_owned() } else { format!("128 and {wide:?}") });
-    Ok(())
-}
-
 fn build_deepseek_v4_manifest(
     storage: Exl3StorageSource,
     derived: &Exl3StorageMap,
@@ -932,7 +902,6 @@ fn build_deepseek_v4_manifest(
         (stages, experts)
     };
     let (hidden, intermediate) = (backbone.hidden, backbone.intermediate);
-    let geometry = backbone.geometry();
     let mut projections = BTreeMap::new();
     let mut target = BTreeMap::new();
     let mut draft_projections = BTreeMap::new();
@@ -980,14 +949,7 @@ fn build_deepseek_v4_manifest(
                         input % 128 == 0 && output % 128 == 0,
                         "projection {name} requires H128-aligned geometry"
                     );
-                    ensure!(
-                        module.rotation()[0] == 128 || kind != V41Exl3ProjectionKind::Down,
-                        "projection {name} states a {}-wide input rotation; the down kernels rotate in 128",
-                        module.rotation()[0]
-                    );
-                    check_routed_input(&name, module.rotation()[0], &geometry)?;
                     let projection = V41Exl3Projection {
-                        input_rotation: module.rotation()[0],
                         name: name.clone(),
                         kind,
                         codebook: module.codebook,
@@ -1476,8 +1438,8 @@ mod tests {
         }).collect()
     }
 
-    /// FITQ sign records state their rotation width in their shape: the tensor contract of a FITQ projection takes
-    /// no flat `suh` or `svh` (format 1.0, retired), whatever its input rotation.
+    /// FITQ sign records state their 128-wide rotation in their shape: the tensor contract of a FITQ projection takes
+    /// no flat `suh` or `svh` (format 1.0, retired) and no other width.
     #[test]
     fn fitq_projections_take_no_flat_sign_record() {
         let (_, _, _, headers) = deepseek_v4_publication_with(|_| 4, &[]);
@@ -1487,46 +1449,24 @@ mod tests {
             tensor
         };
         let name = header("suh", &[256]).name.trim_end_matches(".suh").to_owned();
-        let flat = V41Exl3Projection { name, kind: V41Exl3ProjectionKind::Gate, input_features: 256, output_features: 384,
-            bits: 4, input_rotation: 128, codebook: cuteafd_loader_io::Exl3Codebook::Fitq };
-        let wide = V41Exl3Projection { input_rotation: 256, ..flat.clone() };
-        for (suffix, shape, takes) in [("suh", &[256][..], [false, false]), ("svh", &[384], [false, false]),
-            ("suh", &[1, 256], [false, true]), ("suh", &[2, 128], [true, false]), ("svh", &[3, 128], [true, true])] {
+        let projection = V41Exl3Projection { name, kind: V41Exl3ProjectionKind::Gate, input_features: 256, output_features: 384,
+            bits: 4, codebook: cuteafd_loader_io::Exl3Codebook::Fitq };
+        for (suffix, shape, takes) in [("suh", &[256][..], false), ("svh", &[384], false),
+            ("suh", &[1, 256], false), ("suh", &[2, 128], true), ("svh", &[3, 128], true)] {
             let tensor = header(suffix, shape);
-            assert_eq!([flat.validate_tensor(&tensor).is_ok(), wide.validate_tensor(&tensor).is_ok()], takes, "{suffix} {shape:?}");
+            assert_eq!(projection.validate_tensor(&tensor).is_ok(), takes, "{suffix} {shape:?}");
         }
     }
 
-    /// Only the families that name a wide routed input take one, each its own widths; the refusal names the family.
+    /// A routed FITQ package whose gate / up signs state a 256-wide input rotation is refused as a technical limit:
+    /// CuteAFD runs 128-wide input rotations only.
     #[test]
-    fn wide_routed_inputs_are_refused_by_family_name() {
-        use cuteafd_core::ExpertGeometry as G;
-        assert_eq!((G::QWEN4_MOE.wide_routed_inputs(), G::GLM5_FLASH.wide_routed_inputs()), (&[2048][..], &[4096][..]));
-        for (family, _) in G::FAMILIES {
-            for &width in family.wide_routed_inputs() {
-                assert!(width.is_power_of_two() && width > 128 && family.hidden as usize % width == 0, "{family:?}");
-            }
-        }
-        check_routed_input("m.up_proj", 2048, &Ok(G::QWEN4_MOE)).unwrap();
-        for (family, _) in G::FAMILIES { check_routed_input("m.up_proj", 128, &Ok(family)).unwrap(); }
-        let unnamed = G { hidden: 2176, ..G::QWEN4_MOE };
-        for (width, family, reason) in [(1024, G::QWEN4_MOE, "qwen4moe run 128 and [2048]"), (2048, G::GLM5_FLASH, "glmf run 128 and [4096]"),
-            (4096, G::MIMO_V26_PRO, "mimop run 128 only"), (2048, G::HY4_FLASH, "hy4f run 128 only"), (2048, unnamed, "this model run 128 only")] {
-            let error = check_routed_input("m.up_proj", width, &Ok(family)).unwrap_err().to_string();
-            assert!(error.contains("m.up_proj") && error.contains(reason), "{error}");
-        }
-    }
-
-    /// A wide input of a model whose extents give no geometry is refused with the geometry's own error; the same
-    /// model in 128 still reads, since only a wide input asks for the family.
-    #[test]
-    fn a_wide_routed_input_without_a_geometry_is_refused_with_its_error() {
+    fn a_wide_routed_fitq_input_is_refused_as_a_technical_limit() {
         use cuteafd_loader_io::formats::exl3_storage::{FITQ_FORMAT_KEY, FITQ_FORMAT_ROTATION};
         let config = serde_json::json!({"quantization_config": {"quant_method": "exl3", "version": "0.0.43", "bits": 4,
             "head_bits": 16, "codebook": "fitq", "scope": "routed_experts_only", (FITQ_FORMAT_KEY): FITQ_FORMAT_ROTATION}});
         let (_, _, shape, headers) = deepseek_v4_publication_with(|_| 4, &[1]);
-        let overflow = cuteafd_loader_io::RoutedExpertShape { topk: 1 << 32, ..shape };
-        let read = |shape, width: usize| {
+        let read = |width: usize| {
             let mut headers = fitq_headers(&headers);
             for header in &mut headers {
                 let Some((stem, suffix @ ("suh" | "svh"))) = header.name.rsplit_once('.') else { continue };
@@ -1535,11 +1475,10 @@ mod tests {
             }
             read_publication(&config, &[], shape, &headers, &[4, 6]).map_err(|error| format!("{error:#}"))
         };
-        read(overflow, 128).unwrap();
-        let error = read(overflow, 256).unwrap_err();
-        assert!(error.contains("256-wide input rotation") && error.contains("routed expert extent overflow"), "{error}");
-        let error = read(shape, 256).unwrap_err();
-        assert!(error.contains("256-wide input rotation") && error.contains("this model run 128 only"), "{error}");
+        read(128).unwrap();
+        let error = read(256).unwrap_err();
+        assert!(error.contains("FITQ input rotation of 256: CuteAFD runs 128-wide input rotations only (technical limit)"),
+            "{error}");
     }
 
     /// FITQ routed experts load their row scales and always resolve the (4,1046)
@@ -1718,7 +1657,6 @@ mod tests {
         for kind in [V41Exl3ProjectionKind::Gate, V41Exl3ProjectionKind::Down] {
             let (input, output) = if kind == V41Exl3ProjectionKind::Down { (3072, 7168) } else { (7168, 3072) };
             let p = V41Exl3Projection {
-                input_rotation: 128,
                 name: "test".into(),
                 kind,
                 codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mcg,
@@ -1743,7 +1681,7 @@ mod tests {
                 } else {
                     (5120, intermediate)
                 };
-                let p = V41Exl3Projection { input_rotation: 128, name: "test".into(), kind,
+                let p = V41Exl3Projection { name: "test".into(), kind,
                     codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mcg, bits: 4,
                     input_features, output_features };
                 for world in [1, 5] {
@@ -1775,7 +1713,7 @@ mod tests {
         // GLM 5.3 / GLM 5.3 Flash / MiMo: 16 H128 blocks -> 3, 3, 3, 3, 2, 2.
         for kind in [V41Exl3ProjectionKind::Up, V41Exl3ProjectionKind::Down] {
             let (input, output) = if kind == V41Exl3ProjectionKind::Down { (2048, 6144) } else { (6144, 2048) };
-            let p = V41Exl3Projection { input_rotation: 128, name: "test".into(), kind,
+            let p = V41Exl3Projection { name: "test".into(), kind,
                 codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mcg, bits: 4, input_features: input, output_features: output };
             let mut cursor = 0;
             for (rank, width) in [384, 384, 384, 384, 256, 256].into_iter().enumerate() {
@@ -1799,7 +1737,6 @@ mod tests {
                 (5120, 2304)
             };
             let p = V41Exl3Projection {
-                input_rotation: 128,
                 name: "test".into(),
                 kind,
                 codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mcg,
@@ -2071,7 +2008,6 @@ mod tests {
         use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, EXL3_K2P5};
         // 1. Direct decoder_family sorting: effective bits 2.5 < 3.0 ([25, 3], never [3, 25] or [25, 26]).
         let proj = |name: &str, codebook: Exl3Codebook, bits: usize| (name.to_owned(), V41Exl3Projection {
-            input_rotation: 128,
             name: name.to_owned(),
             kind: V41Exl3ProjectionKind::Gate,
             codebook,

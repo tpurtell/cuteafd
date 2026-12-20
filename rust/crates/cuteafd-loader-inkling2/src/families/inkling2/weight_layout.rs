@@ -303,7 +303,7 @@ fn preload_trellis_projections(
             contracts.contains_key(stem)
         },
         |candidate| {
-            contracts.get(candidate).map(|&split| CoreContract { wide_inputs: false,
+            contracts.get(candidate).map(|&split| CoreContract {
                 family: "Inkling 2",
                 widths: &[6, 8],
                 split,

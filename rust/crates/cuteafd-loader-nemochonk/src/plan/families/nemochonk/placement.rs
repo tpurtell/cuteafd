@@ -157,15 +157,9 @@ pub fn header_inventory_for(
             super::NEMOCHONK_EXL3_PREFERRED_TIERS,
         )?;
         let routed = weights::routed_layers_exl3(cfg, &manifest, gpus, sparks)?;
-        let input_rotation = manifest
-            .target_input_rotations()
-            .into_iter()
-            .next()
-            .unwrap_or(128);
         let backend = RoutedBackend::Exl3 {
             codebook: manifest.codebook(),
             tiers: manifest.decoder_tiers().to_vec(),
-            input_rotation,
         };
         (routed, backend, Some(manifest))
     } else {
