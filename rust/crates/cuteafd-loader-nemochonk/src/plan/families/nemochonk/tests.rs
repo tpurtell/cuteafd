@@ -1666,7 +1666,10 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
         ok.hints
     );
 
-    // MXFP4 uses the shared combined-reply producer. Each phase can
+    let nano_dir = tempfile::tempdir().unwrap();
+    write_consolidated_snapshot(nano_dir.path(), &nano_params_json());
+    let nano = BudgetedPlanInput::open_with_families(nano_dir.path(), crate::FAMILIES).unwrap();
+    // Nano MXFP4 uses the shared combined-reply producer. Each phase can
     // independently request compression, including short decode waves.
     for (prefill, decode) in [
         (Some(SparkReplyFormat::Fp8), None),
@@ -1675,8 +1678,11 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
     ] {
         let mut opts = serveable_opts();
         opts.layout.as_mut().unwrap().spark_reply_formats = SparkReplyFormats { prefill, decode };
-        let report = input.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
+        let report = nano.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
         assert!(report.native_serving_admitted, "{prefill:?}/{decode:?}: {:?}", report.hints);
+        let flash = input.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
+        assert!(!flash.wip_launchable());
+        assert!(flash.hints.iter().any(|h| h.what.contains("Nano MXFP4 package")), "{:?}", flash.hints);
     }
 
     // Every unsupported capability must mark `native_serving_admitted = false` & `wip_launchable = false`.
@@ -1772,7 +1778,12 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
     for (label, mutate) in cases {
         let mut opts = serveable_opts();
         mutate(&mut opts);
-        let report = input.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
+        let model = if opts.layout.as_ref().unwrap().spark_reply_formats.can_compress() {
+            &nano
+        } else {
+            &input
+        };
+        let report = model.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
         assert!(
             !report.native_serving_admitted && !report.wip_launchable(),
             "{label}: planner must refuse serving admission (native={}, wip={})",
@@ -3103,13 +3114,13 @@ mod mc_fitqp_tests {
             tiers: tiers.to_vec(),
             input_rotation: 512,
         };
-        recipe::check_spark_reply_backend(&backend, SparkReplyFormats::default()).unwrap();
+        recipe::check_spark_reply_backend(&flash_cfg, &backend, SparkReplyFormats::default()).unwrap();
         for replies in [
             SparkReplyFormats { prefill: Some(cuteafd_core::SparkReplyFormat::Fp8), decode: None },
             SparkReplyFormats { prefill: None, decode: Some(cuteafd_core::SparkReplyFormat::Nvfp4) },
         ] {
             assert_eq!(
-                recipe::check_spark_reply_backend(&backend, replies),
+                recipe::check_spark_reply_backend(&flash_cfg, &backend, replies),
                 Err(recipe::ServingRefusal::Exl3SparkReplies)
             );
         }
@@ -3268,6 +3279,17 @@ mod mc_fitqp_tests {
                 layout.spark_reply_formats = SparkReplyFormats::default();
                 layout.nemochonk_kv = NemoChonkKvFormats::DEFAULT;
 
+                if view_mode == CoreView::Original && !mtp_on {
+                    let mut compressed = opts.clone();
+                    compressed.layout.as_mut().unwrap().spark_reply_formats.decode =
+                        Some(cuteafd_core::SparkReplyFormat::Fp8);
+                    let refused = input.plan_with_cpu_limit(&compressed, CPU_30S).unwrap();
+                    assert!(!refused.wip_launchable());
+                    assert!(
+                        refused.hints.iter().any(|h| h.what.contains("EXL3/FITQ Spark experts require BF16")),
+                        "{:?}", refused.hints
+                    );
+                }
                 let label = format!("Flash MC {} mtp={mtp_on}", view_mode.name());
                 let report = input
                     .plan_with_cpu_limit(&opts, CPU_30S)

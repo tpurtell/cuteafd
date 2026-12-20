@@ -645,11 +645,17 @@ mod tests {
         for rows in [0, 4097] { assert!(module.reply_sources(source_scratch.buffer, rows, false).is_err()); }
         assert!(module.reply_sources(CuteafdDeviceBuffer { bytes: 1024, ..source_scratch.buffer }, 2, false).is_err());
         assert!(module.reply_sources(CuteafdDeviceBuffer { ptr: std::ptr::null_mut(), ..source_scratch.buffer }, 2, false).is_err());
-        let weights = Rc::new(Fp8Weights {
-            layers: vec![super::super::Fp8Layer { layer: 3,
+        let layer = if ungated {
+            let plane = || DeviceAllocation::new(&library, 256, crate::shared::memory::TEST);
+            super::super::Fp8Layer::from_test_up_down(3, width, [plane()?, plane()?, plane()?, plane()?])
+        } else {
+            super::super::Fp8Layer { layer: 3,
                 slice: cuteafd_core::SparkSlice { unit_map: None, layer: 3, first: 0,
                     width, stored_width: width, tiers: vec![], projection_counts: vec![] },
-                regions: (0..if ungated { 4 } else { 6 }).map(|_| None).collect() }],
+                regions: vec![None, None, None, None, None, None] }
+        };
+        let weights = Rc::new(Fp8Weights {
+            layers: vec![layer],
             module, bf16_module: None, tp: 2, rank: 0, weight_read_bytes: 256, explicit_capacity: None,
         });
         for (format, flag) in [EXPERT_PROTOCOL_V2_FLAG_RESPONSE_FP8_E4M3_UE8M0_K32,

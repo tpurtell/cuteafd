@@ -446,7 +446,7 @@ pub fn resolve_for_checkpoint(
     let has_vision = vision != MediaMode::Off;
     let spark_replies = cuteafd_core::spark_reply::requested();
     if spark_ranks > 0 {
-        recipe::check_spark_reply_backend(routed, spark_replies)?;
+        recipe::check_spark_reply_backend(cfg, routed, spark_replies)?;
     }
     check_serving_capabilities(&ServingRequest {
         gpus: devices.len(),
@@ -523,6 +523,39 @@ pub(super) mod tests {
 
     fn try_parse(flags: &[&str]) -> Result<Args, clap::Error> {
         Cli::try_parse_from(std::iter::once("nemochonk").chain(flags.iter().copied())).map(|c| c.args)
+    }
+
+    #[test]
+    fn compressed_replies_resolve_only_for_packaged_nano_mxfp4() {
+        use cuteafd_core::spark_reply::{set_requested, SparkReplyFormat, SparkReplyFormats};
+        // Reply settings are process-global. Keep other options tests on their defaults.
+        const CHILD: &str = "CUTEAFD_TEST_NEMOCHONK_REPLY_OPTIONS";
+        if std::env::var_os(CHILD).is_none() {
+            let name = format!(
+                "{}::compressed_replies_resolve_only_for_packaged_nano_mxfp4",
+                module_path!().split_once("::").unwrap().1
+            );
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        set_requested(SparkReplyFormats {
+            prefill: Some(SparkReplyFormat::Fp8),
+            decode: Some(SparkReplyFormat::Nvfp4),
+        }).unwrap();
+        let args = parse(&["--host-cache-bytes", "0"]);
+        let resolve = |cfg: &NemoChonkConfig| {
+            resolve_for_checkpoint(&args, cfg, false, true, 2, &RoutedBackend::Mxfp4)
+        };
+        resolve(&nano_config()).unwrap();
+        assert!(matches!(
+            resolve(&flash_config()),
+            Err(OptionError::Capability(ServingRefusal::UnpackagedSparkReplies))
+        ));
     }
 
     #[test]

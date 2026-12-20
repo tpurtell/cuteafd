@@ -36,7 +36,7 @@ use crate::shared::{
     },
     prefill_pipeline::ReplyOrigins,
     spark_intake::SparkLink,
-    spark_waves::{RequestPlane, WaveTicket, IN_PLACE_MIN_BYTES},
+    spark_waves::{single_reply_eligible, RequestPlane, WaveTicket, IN_PLACE_MIN_BYTES},
 };
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{ExpertGeometry, SparkIngress};
@@ -596,6 +596,10 @@ impl<'a> SparkExperts<'a> {
         } else {
             self.decode_rows
         };
+        let combined_reply = origins.as_ref().map_or_else(
+            || single_reply_eligible(rows, kind),
+            ReplyOrigins::combined_reply_eligible,
+        );
         let build = Box::new(move |routes, wire| {
             let mut request = geom.build_request_with_dtype(
                 version,
@@ -630,7 +634,7 @@ impl<'a> SparkExperts<'a> {
                     send_latent_wave(
                         exchange,
                         rows,
-                        kind,
+                        combined_reply,
                         layout,
                         [ids_slice, weights_slice],
                         LatentSparkSource::InPlace(plane),
@@ -660,7 +664,7 @@ impl<'a> SparkExperts<'a> {
                     send_latent_wave(
                         exchange,
                         rows,
-                        kind,
+                        combined_reply,
                         layout,
                         [ids_slice, weights_slice],
                         LatentSparkSource::Staged(staged_source),

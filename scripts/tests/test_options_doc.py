@@ -567,6 +567,11 @@ def test_optional_levers_are_default_off_and_documented():
                 assert default.startswith(("off", "unset")), \
                     f"lever {key} default is {default!r}, not off/unset"
             for family in lever["families"]:
+                if family == "NemoChonk Nano MXFP4":
+                    # No NemoChonk column yet. Verify both phase keys against the launcher directly.
+                    assert key in {"SPARK_PREFILL_REPLY_FORMAT", "SPARK_DECODE_REPLY_FORMAT"}
+                    assert key in family_keys("nemochonk")
+                    continue
                 assert family in COLUMNS, f"lever {key} names unknown family column {family}"
                 assert MATRIX[key][family], f"lever {key} is not accepted by {family}"
     assert seen

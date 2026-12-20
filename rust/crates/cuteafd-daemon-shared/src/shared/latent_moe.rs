@@ -37,7 +37,7 @@
 use crate::shared::{
     experts::staging::RouteStaging,
     prefix::view,
-    spark_waves::{single_reply_eligible, BuildRequest, RequestPlane, WaveTicket, Waves},
+    spark_waves::{BuildRequest, RequestPlane, WaveTicket, Waves},
 };
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::SparkIngress;
@@ -351,6 +351,7 @@ pub enum LatentSparkSource<'a> {
 
 /// Queue a latent-dim Spark expert wave on `exchange` using either host staging
 /// ([`Waves::send`]) or GPUDirect in-place reads ([`Waves::send_from`]).
+/// `combined_reply` must reflect the row origins applied by `build`.
 ///
 /// # Safety
 /// Same lifetime and stream-ordering preconditions as [`Waves::send`] and
@@ -361,7 +362,7 @@ pub enum LatentSparkSource<'a> {
 pub unsafe fn send_latent_wave(
     exchange: &mut Waves<'_>,
     rows: usize,
-    kind: ExpertV2SourceKind,
+    combined_reply: bool,
     layout: RouteStaging,
     routes: [CuteafdDeviceBuffer; 2],
     source: LatentSparkSource<'_>,
@@ -369,7 +370,6 @@ pub unsafe fn send_latent_wave(
     build: BuildRequest,
 ) -> Result<WaveTicket> {
     let payload_bytes = exchange.compact_payload(rows);
-    let combined_reply = single_reply_eligible(rows, kind);
     match source {
         LatentSparkSource::Staged(wire) => {
             // SAFETY: caller upholds `Waves::send` buffer lifetime & stream ordering.

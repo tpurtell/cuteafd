@@ -90,6 +90,8 @@ pub enum ServingRefusal {
     CompressedSparkReplies,
     #[error("NemoChonk EXL3/FITQ Spark experts require BF16 prefill and decode replies")]
     Exl3SparkReplies,
+    #[error("NemoChonk compressed Spark replies require a Nano MXFP4 package with release reply producers")]
+    UnpackagedSparkReplies,
     #[error("NemoChonk admits 1..=3 prefill waves, not {waves}")]
     PrefillWaves { waves: u64 },
 }
@@ -146,14 +148,21 @@ pub fn check_serving_capabilities(req: &ServingRequest) -> Result<(), ServingRef
     Ok(())
 }
 
-/// Only release MXFP4 workers have combined-reply producers for both
-/// latent widths at top-k 10. EXL3/FITQ uses a different FC2 layout.
+/// Only Nano has an MXFP4 Spark package target. The worker also checks
+/// that the selected release producers are installed before loading weights.
 pub fn check_spark_reply_backend(
+    cfg: &NemoChonkConfig,
     routed: &RoutedBackend,
     replies: cuteafd_core::spark_reply::SparkReplyFormats,
 ) -> Result<(), ServingRefusal> {
-    if routed.is_exl3() && replies.can_compress() {
+    if !replies.can_compress() {
+        return Ok(());
+    }
+    if routed.is_exl3() {
         return Err(ServingRefusal::Exl3SparkReplies);
+    }
+    if geometry(cfg) != cuteafd_core::ExpertGeometry::NEMOCHONK_NANO {
+        return Err(ServingRefusal::UnpackagedSparkReplies);
     }
     Ok(())
 }
@@ -996,7 +1005,7 @@ pub fn contract(
     // Validate EXL3_PREFILL contract (#31367) before pricing Spark or RTX experts.
     let _ = check_exl3_prefill(s.fitq_prefill, &inv.routed_backend).map_err(refusal)?;
     if inv.sparks > 0 {
-        check_spark_reply_backend(&inv.routed_backend, s.replies)
+        check_spark_reply_backend(cfg, &inv.routed_backend, s.replies)
             .map_err(|error| invalid(error.to_string()))?;
         fitq_prefill::check_spark_replies(
             s.fitq_prefill,

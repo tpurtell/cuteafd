@@ -356,6 +356,19 @@ fn budgets(
     out
 }
 
+/// Every rank loads the model programs. Only GPU 0 owns the Spark link
+/// and its combined-reply reducer. Use this same set for the manifest
+/// check and the PreWeight sample so bootstrap cannot add a late module.
+fn rank_program_names(
+    common: &BTreeSet<String>,
+    rank: usize,
+    sparks: usize,
+    replies: spark_reply::SparkReplyFormats,
+) -> BTreeSet<&str> {
+    let reducer = (rank == 0 && sparks > 0 && replies.can_compress()).then_some("expert_reply_reduce");
+    common.iter().map(String::as_str).chain(reducer).collect()
+}
+
 pub(super) fn with_runtime<T>(
     request: Request<'_>,
     run: impl for<'r, 'a> FnOnce(Runtime<'r, 'a>) -> Result<T>,
@@ -429,9 +442,12 @@ pub(super) fn with_runtime<T>(
     let (compact_names, trellis_plan) =
         programs::compact_core_plan(&progs[0], cfg, checkpoint, &resolved, drafting)?;
     names.extend(compact_names);
-    let missing: Vec<&str> = names
+    let rank_names: Vec<_> = (0..ranks)
+        .map(|rank| rank_program_names(&names, rank, peers.len(), spark_reply::requested()))
+        .collect();
+    let missing: Vec<&str> = rank_names[0]
         .iter()
-        .map(String::as_str)
+        .copied()
         .filter(|name| !progs[0].contains(name))
         .collect();
     ensure!(
@@ -630,7 +646,7 @@ pub(super) fn with_runtime<T>(
                 .iter()
                 .position(|&d| d == id)
                 .context("NemoChonk PreWeight sample device missing")?;
-            progs[rank].load_matching(|name| names.contains(name))?;
+            progs[rank].load_matching(|name| rank_names[rank].contains(name))?;
             if ranks == 2 {
                 let other = physical[1 - rank];
                 library.cuda_enable_peer(other)?;
@@ -1242,6 +1258,28 @@ mod tests {
     struct Cli {
         #[command(flatten)]
         args: options::Args,
+    }
+
+    #[test]
+    fn compressed_reply_reducer_is_required_and_preloaded_only_on_the_link_owner() {
+        use cuteafd_core::spark_reply::{SparkReplyFormat::*, SparkReplyFormats};
+        let common = BTreeSet::from(["model".to_owned()]);
+        for (prefill, decode, compressed) in [
+            (None, None, false),
+            (Some(Bf16), Some(Bf16), false),
+            (Some(Fp8), None, true),
+            (None, Some(Nvfp4), true),
+        ] {
+            let replies = SparkReplyFormats { prefill, decode };
+            for (rank, sparks) in [(0, 0), (0, 2), (1, 2)] {
+                let names = rank_program_names(&common, rank, sparks, replies);
+                assert!(names.contains("model"));
+                assert_eq!(
+                    names.contains("expert_reply_reduce"),
+                    compressed && rank == 0 && sparks > 0
+                );
+            }
+        }
     }
 
     fn resolved_default() -> Resolved {
