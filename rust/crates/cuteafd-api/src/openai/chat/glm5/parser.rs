@@ -75,8 +75,8 @@ enum Mode { Reasoning, Content, Name, Key, ValueStart, Value, KeyOrEnd, Skip, Lo
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Marker { ThinkOpen, ThinkClose, Call, Stop, Sequence }
 
-// Track only decoded answer text. Delimiters in reasoning or XML tool
-// arguments have their own parser modes. A backslash can end a chunk.
+// Answer text and Ling tool containers track quotes independently.
+// A backslash can end a chunk.
 #[derive(Debug, Clone, Copy)]
 enum JsonString { Outside, Quoted, Escape }
 
@@ -104,6 +104,8 @@ struct Call {
     /// The pieces of the argument being read.
     value: Vec<String>,
     string_open: bool,
+    /// Cursor into the buffered Ling JSON container, reset for each key.
+    container: Option<(usize, JsonString)>,
     /// The current value repeats a key already read: it is consumed but not
     /// emitted, so the first value is kept (streaming only).
     skip_value: bool,
@@ -439,10 +441,39 @@ impl GlmOutputParser {
         true
     }
 
+    // Ling emits arrays and objects as JSON inside XML. A quoted tag in a
+    // nested string is ordinary data. Declared raw strings still use the
+    // first closing tag even when their contents look like JSON.
+    fn value_end(&mut self) -> Option<usize> {
+        let call = self.call.as_mut().expect("a call is open");
+        if !self.ling_roles || call.string_open
+            || (call.container.is_none() && !self.pending.trim_start().starts_with(['[', '{']))
+        {
+            return self.pending.find(ARG_VALUE_END);
+        }
+        let (offset, state) = call.container.get_or_insert((0, JsonString::Outside));
+        let base = *offset;
+        let tail = &self.pending[base..];
+        for (index, _) in tail.match_indices(ARG_VALUE_END) {
+            let end = base + index;
+            state.consume(&self.pending[*offset..end]);
+            if !matches!(state, JsonString::Quoted) {
+                call.container = None;
+                return Some(end);
+            }
+            *offset = end + ARG_VALUE_END.len();
+        }
+        let rest = &self.pending[*offset..];
+        let next = self.pending.len() - held_prefix(rest, ARG_VALUE_END);
+        state.consume(&self.pending[*offset..next]);
+        *offset = next;
+        None
+    }
+
     fn step_value(&mut self, out: &mut Vec<OutputChunk>) -> bool {
         let string_open = self.call.as_ref().expect("a call is open").string_open;
         let skip = self.call.as_ref().expect("a call is open").skip_value;
-        let Some(end) = self.pending.find(ARG_VALUE_END) else {
+        let Some(end) = self.value_end() else {
             if !string_open { return false; }
             let emit = self.pending.len() - held_prefix(&self.pending, ARG_VALUE_END);
             if emit == 0 { return false; }

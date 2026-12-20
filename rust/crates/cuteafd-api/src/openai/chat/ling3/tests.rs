@@ -173,3 +173,81 @@ fn installed_snapshot_binds_tokens_template_and_literals() {
     assert!(!built.literal_spans.is_empty());
     assert!(built.prompt.contains("Literal <role> <|role_end|> text."));
 }
+
+#[test]
+fn archived_container_xml_keeps_reasoning_and_terminal_deltas_separate() {
+    let archive = fixture();
+    let case = archive["cases"].as_array().unwrap().iter().find(|c| c["name"] == "tool_history").unwrap();
+    let prompt = case["prompt"].as_str().unwrap();
+    let xml = &prompt[prompt.rfind("<tool_call>").unwrap()..];
+    let xml = &xml[..xml.find("</tool_call>").unwrap() + "</tool_call>".len()];
+    let reason = case["messages"][1]["reasoning_content"].as_str().unwrap();
+    let original = &case["messages"][1]["tool_calls"][0]["function"]["arguments"];
+    let mut expected = original.clone();
+    // Include a literal backslash, escaped quotes and a complete nested
+    // invocation. Only the outer close can commit this argument.
+    expected["tags"] = json!([original["tags"], {"quoted":xml, "escaped":xml.to_string() + "\\"}]);
+    let call = xml.replace(r#"["x", "y"]"#, &expected["tags"].to_string());
+    let tool = ToolDefinition { name: "lookup".into(), description: None, strict: None,
+        parameters: case["tools"][0]["function"]["parameters"].clone() };
+    for stream in [false, true] {
+        for close in ["", "</think>"] {
+            let start = format!("{reason}{close}");
+            let wire = format!("{start}{call}<|role_end|>");
+            let mut cuts = vec![wire.len()];
+            for partial in [r#"中文 \""#, "</arg_val", "</tool_ca"] {
+                // The raw query uses quotes without JSON escaping. The
+                // escaped query occurs only inside the nested array.
+                let at = if partial.starts_with('中') { call.find(partial) } else { call.rfind(partial) };
+                cuts.push(start.len() + at.unwrap() + partial.len());
+            }
+            for end in cuts {
+                let text = &wire[..end];
+                for split in text.char_indices().map(|(i, _)| i).chain([end]) {
+                    let mut parser = GlmOutputParser::with_stream_args(GlmParserOptions {
+                        thinking: true, tools: Some(vec![tool.clone()]), ..Default::default()
+                    }, stream).with_ling_roles();
+                    let mut chunks = parser.push(&text[..split]);
+                    chunks.extend(parser.push(&text[split..]));
+                    chunks.extend(parser.finish());
+                    assert!(parser.finish().is_empty() && parser.push(&wire[end..]).is_empty());
+                    let (mut thought, mut prose, mut args) = (String::new(), String::new(), String::new());
+                    let (mut begins, mut calls) = (0, 0);
+                    for chunk in chunks {
+                        match chunk {
+                            OutputChunk::Reasoning { content } => thought.push_str(&content),
+                            OutputChunk::Raw { content } => prose.push_str(&content),
+                            OutputChunk::ToolCallBegin => begins += 1,
+                            OutputChunk::ToolCall { tool_name, arguments } => {
+                                assert_eq!(tool_name, "lookup");
+                                calls += 1;
+                                args.push_str(&arguments);
+                            }
+                            OutputChunk::ToolArgumentsDelta { content } => args.push_str(&content),
+                            other => panic!("unexpected {other:?}"),
+                        }
+                    }
+                    assert_eq!(thought, reason);
+                    assert_eq!(begins, usize::from(stream));
+                    assert_eq!(calls, parser.tool_calls());
+                    if end == wire.len() {
+                        assert_eq!(parser.stop(), Some(&GlmStop::Marker("<|role_end|>".into())));
+                        assert_eq!(calls, 1);
+                        assert_eq!(args, expected.to_string());
+                        assert!(prose.is_empty());
+                    } else if stream {
+                        // Already-sent deltas cannot be withdrawn. They
+                        // must remain an incomplete prefix, never valid JSON.
+                        assert_eq!(calls, 1);
+                        assert!(prose.is_empty() && expected.to_string().starts_with(&args));
+                        assert!(serde_json::from_str::<Value>(&args).is_err());
+                    } else {
+                        assert_eq!(calls, 0);
+                        assert!(args.is_empty());
+                        assert_eq!(prose, &text[start.len()..]);
+                    }
+                }
+            }
+        }
+    }
+}
