@@ -1140,7 +1140,7 @@ impl Exl3Tp2<'_> {
             ensure!(execution.capacity() == 80, "noncanonical Hy4 m80 launch");
             self.device.run(|| {
                 // SAFETY: caller owns the stream and every bucket-sized operand.
-                unsafe { execution.launch_rows_into(index, inputs, false, bucket, stream, output, Some((rows, step))) }
+                unsafe { execution.launch_rows_into(index, inputs, bucket, stream, output, Some((rows, step))) }
             })
         })();
         // Reuse the exact path's completion marker, including partial errors.

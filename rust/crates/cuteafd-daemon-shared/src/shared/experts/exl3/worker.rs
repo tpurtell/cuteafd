@@ -336,7 +336,7 @@ fn launch_exl3_wave<'a>(executions: &mut [Exl3Execution<'a>], segments: &mut Opt
                 let program = segments.as_mut().context("EXL3 merged wave without its row-addressed program")?;
                 if program.decoded_plane().is_some() {
                     for member in wave.members {
-                        program.decode_member(wave.layer, member.input, member.plane_row, member.identity.2 as usize, stream)?;
+                        program.decode_member(member.input, member.plane_row, member.identity.2 as usize, stream)?;
                     }
                 }
                 program.launch_layer_segments_core(wave.layer, inputs, wave.rows, stream)?
@@ -361,7 +361,7 @@ fn launch_exl3_wave<'a>(executions: &mut [Exl3Execution<'a>], segments: &mut Opt
                 let program = segments.as_mut().context("EXL3 merged wave without its row-addressed program")?;
                 if program.decoded_plane().is_some() {
                     for member in wave.members {
-                        program.decode_member(wave.layer, member.input, member.plane_row, member.identity.2 as usize, stream)?;
+                        program.decode_member(member.input, member.plane_row, member.identity.2 as usize, stream)?;
                     }
                 }
                 program.launch_layer_segments_core(wave.layer, inputs, wave.rows, stream)?
@@ -382,7 +382,7 @@ fn launch_exl3_wave<'a>(executions: &mut [Exl3Execution<'a>], segments: &mut Opt
                 // FITQ (#659): each member's FP8 K32 rows decode to the BF16 rows its
                 // singleton launch reads, at the plane rows its addresses name.
                 for member in wave.members {
-                    program.decode_member(wave.layer, member.input, member.plane_row, member.identity.2 as usize, stream)?;
+                    program.decode_member(member.input, member.plane_row, member.identity.2 as usize, stream)?;
                 }
             }
             program.launch_layer_segments(wave.layer, [wave.input, wave.ids, wave.weights], wave.output, wave.rows, stream)?;
@@ -723,7 +723,7 @@ impl<'a> Exl3Worker<'a> {
                 None => unsafe { Exl3Modules::load(library, &exports.directory(directory, c), input_format)? },
             };
             // SAFETY: this worker serializes all executions sharing the arena.
-            let mut execution = unsafe {
+            let execution = unsafe {
                 Exl3Execution::with_modules(library, weights.clone(), module, epilogue, Some(arena.clone()))?
             };
             ensure!(

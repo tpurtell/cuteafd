@@ -1783,8 +1783,8 @@ mod tests {
         use cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6;
         for key in [FITQ_Q4K6, 8] {
             let (cfg, checkpoint) = fitq_checkpoint(key);
-            CoreInventory::from_checkpoint(&cfg, &with_signs_in_rows(checkpoint.clone(), |_| 128)).unwrap();
-            let wide = with_signs_in_rows(checkpoint, |stem| if stem.ends_with("q_b_proj") { 512 } else { 128 });
+            CoreInventory::from_checkpoint(&cfg, &with_signs_in_rows(checkpoint, |_| 128)).unwrap();
+            let wide = with_signs_in_rows(fitq_checkpoint(key).1, |stem| if stem.ends_with("q_b_proj") { 512 } else { 128 });
             let error = format!("{:#}", CoreInventory::from_checkpoint(&cfg, &wide).unwrap_err());
             assert!(error.contains("q_b_proj") && error.contains("FITQ input rotation of 512")
                 && error.contains("128-wide input rotations only (technical limit)"), "{error}");

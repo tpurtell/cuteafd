@@ -1978,6 +1978,7 @@ impl<'a> Exl3Execution<'a> {
         library.copy_h2d(lut_buffer.buffer, &lut)?;
         pointers.insert("trellis_lut_ptr".into(), lut_buffer.buffer);
         storage.push(lut_buffer);
+        let gated = meta.is_gated();
         let mut layers = Vec::with_capacity(members.len());
         for weight in bound() {
             let mut pointers = pointers.clone();

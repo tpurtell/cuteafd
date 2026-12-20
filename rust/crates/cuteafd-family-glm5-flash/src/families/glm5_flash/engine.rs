@@ -5346,7 +5346,7 @@ impl<'a> GlmfEngine<'a> {
     /// GEMV up to 160 rows, run over each of `spans` (each packed sequence's rows, or the whole
     /// step); the rest over every row.
     #[allow(clippy::too_many_arguments)]
-    fn moe_front(&self, w: &Workspace<'_>, index: usize, layer: &GlmfLayer<'_>, t: usize, rows: Scalar, cap: &str,
+    fn moe_front(&self, w: &Workspace<'_>, index: usize, layer: &GlmfLayer<'_>, t: usize, rows: Scalar, _cap: &str,
         spans: &[Span]) -> Result<()> {
         let (h, topk) = (self.cfg.hidden, self.cfg.topk);
         let experts = self.routed_experts(index);
