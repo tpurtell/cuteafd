@@ -23,9 +23,12 @@ prompts in every session; C1 and C4 by default), e.g. prefix cache on vs off on 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import importlib.util
 import json
 import math
 import shlex
+import signal
 import statistics
 import subprocess
 import sys
@@ -33,6 +36,17 @@ import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+
+
+def _load_rtx_power_lock():
+    spec = importlib.util.spec_from_file_location("rtx_power_lock", REPO / "scripts/hw/rtx_power_lock.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+rtx_power_lock = _load_rtx_power_lock()
 TOKENIZER_DEFAULT = (
     "/mnt/sparknest/hf-home/hub/models--deepseek-ai--DeepSeek-V4.1-Flash/snapshots/"
     "dba1be0a40aa45a94ad051997016db3960a90277/tokenizer.json"
@@ -143,6 +157,8 @@ def main() -> None:
     parser.add_argument("--agentic-recording", type=Path, help="bench-agentic-session.py record output (--battery agentic)")
     parser.add_argument("--agentic-arg", action="append", default=[],
                         help="extra bench-agentic-session.py replay argument (repeatable), e.g. --model=ID")
+    parser.add_argument("--power-lock", action="store_true",
+                        help="hold the shared reference-counted 425 W RTX power lock (scripts/hw/rtx_power_lock.py) for the run")
     args = parser.parse_args()
     if args.battery == "agentic":
         if args.agentic_recording is None:
@@ -160,15 +176,26 @@ def main() -> None:
     order = [names[0], names[1], names[1], names[0]]
     rows: list[dict] = []
     results = root / "sessions.jsonl"
-    for rtx in args.layouts:
-        for index in range(args.sessions):
-            arm = order[index % 4]
-            row = session(arm, arms[arm], arms, rtx, root / f"rtx{rtx}-s{index}-{arm}", args)
-            rows.append(row)
-            with results.open("a") as handle:
-                handle.write(json.dumps(row) + "\n")
-            print(json.dumps(row), flush=True)
-    stop_all(arms, root / "stop.log")
+    def _on_sigterm(_signum: int, _frame: object) -> None:
+        raise SystemExit(143)
+
+    prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+    power_ctx = rtx_power_lock.hold(reason=f"bench-ab {args.label}") if args.power_lock else contextlib.nullcontext()
+    try:
+        with power_ctx:
+            try:
+                for rtx in args.layouts:
+                    for index in range(args.sessions):
+                        arm = order[index % 4]
+                        row = session(arm, arms[arm], arms, rtx, root / f"rtx{rtx}-s{index}-{arm}", args)
+                        rows.append(row)
+                        with results.open("a") as handle:
+                            handle.write(json.dumps(row) + "\n")
+                        print(json.dumps(row), flush=True)
+            finally:
+                stop_all(arms, root / "stop.log")
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
     table = summarize(rows, names)
     (root / "summary.txt").write_text(table + "\n")
     print(table)

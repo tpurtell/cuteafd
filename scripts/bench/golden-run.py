@@ -113,6 +113,7 @@ table names the row carrying the largest KL.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -204,6 +205,7 @@ def _load(name, path):
 
 
 hwlock = _load('hwlock', REPO / 'scripts/hw/peerswarm_resource.py')
+rtx_power_lock = _load('rtx_power_lock', REPO / 'scripts/hw/rtx_power_lock.py')
 cards = _load('wip_cards', REPO / 'scripts/bench/wip-cards.py')
 spark_plan = _load('golden_spark_plan', REPO / 'scripts/bench/golden_spark_plan.py')
 
@@ -2291,7 +2293,7 @@ def build_state(args, arms):
                  golden=golden, extra_mounts=extra_mounts,
                  mode=mode, native_test=native_test, native_test_sha256=native_digest, fixtures=fixtures,
                  fixtures_writable=bool(args.fixtures_writable), sparks=sparks,
-                 rdma=bool(args.rdma))
+                 rdma=bool(args.rdma), power_lock=bool(args.power_lock))
     state['locks'] = locks_for(state['gpus'], sparks['hosts'] if sparks else ())
     state['vocab'] = args.vocab or (vocab_size(snapshot) if args.compare_logits else None)
     values = placeholder_values(state)
@@ -2323,7 +2325,7 @@ def build_sm121_state(args, arms, task_root, snapshot, container_path, hub, mode
     if mode == 'golden':
         raise ValueError('--sm121-host runs --native-test or --command (family goldens need the coordinator)')
     raptor_only = ('gpus', 'spark_hosts', 'rdma', 'fixtures', 'expert_layers', 'worker_env', 'arm_worker_env',
-                   'worker_arg', 'worker_memory_bytes')
+                   'worker_arg', 'worker_memory_bytes', 'power_lock')
     conflicts = ['--' + key.replace('_', '-') for key in raptor_only if getattr(args, key) not in (None, False, [])]
     if conflicts:
         raise ValueError(f'--sm121-host runs on one Spark GPU alone: drop {", ".join(conflicts)}')
@@ -2370,6 +2372,8 @@ def main(argv=None):
                         help='one extra argv token appended for that arm only (repeatable, in order)')
     parser.add_argument('--env', action='append', default=[], metavar='KEY=VALUE', help='environment for every arm')
     parser.add_argument('--gpus', help='raptor GPUs, locked gpu0 then gpu1 (default 0,1)')
+    parser.add_argument('--power-lock', action='store_true',
+                        help='hold the shared reference-counted 425 W RTX power lock (scripts/hw/rtx_power_lock.py) across the raptor run')
     parser.add_argument('--sm121-host', metavar='HOST', help='run --native-test/--command on this Spark\'s GB10 GPU '
                         '(SM121) from the arm\'s sealed Spark leg instead of raptor: kakapo or cassowary (their build '
                         'lease and export turn), or a pool Spark (its serving lock)')
@@ -2468,6 +2472,8 @@ def main(argv=None):
         if args.dry_run:
             print(f"# locks (fair queue, in order): {','.join(state['locks'])}; "
                   f"--max-run {turn_max_run(state, len(order), args):.0f}")
+            if state.get('power_lock'):
+                print('# power lock: shared refcounted 425 W (scripts/hw/rtx_power_lock.py)')
             if state.get('sparks'):
                 for name in arms:
                     view = core_view_arg([*state['sparks']['resolved_args'], *state['sparks']['core_view_args'][name]])
@@ -2500,13 +2506,19 @@ def main(argv=None):
     records = []
     previous = {signum: signal.signal(signum, _interrupt) for signum in (signal.SIGTERM, signal.SIGHUP)}
 
-    def body():
+    def body(grant=None):
         # At grant: the slots are still what was checked at enqueue.
         state['slots'] = preflight_sm121(state, arms) if state.get('sm121') else preflight(state, arms)
         print(f"golden-run: locks {','.join(state['locks'])} held; {len(order)} runs", flush=True)
+        ticket_seq = grant.get('ticket_seq') if isinstance(grant, dict) else None
+        power_ctx = (
+            rtx_power_lock.hold(reason=f'golden-run {args.task}', ticket_seq=ticket_seq)
+            if state.get('power_lock') else contextlib.nullcontext()
+        )
         try:
-            for name, repeat in order:
-                records.append((run_arm_sm121 if state.get('sm121') else run_arm)(state, name, repeat, arms))
+            with power_ctx:
+                for name, repeat in order:
+                    records.append((run_arm_sm121 if state.get('sm121') else run_arm)(state, name, repeat, arms))
         finally:
             if state.get('sm121'):
                 remove_sm121_scratch(state)
@@ -2519,8 +2531,8 @@ def main(argv=None):
             with hwlock.hold(state['locks'], args.wait, f'golden-run {args.task}', preflight=args.preflight,
                              preflight_timeout=args.preflight_timeout,
                              preflight_at_grant_only=args.preflight_at_grant,
-                             max_run=turn_max_run(state, len(order), args)):
-                body()
+                             max_run=turn_max_run(state, len(order), args)) as grant:
+                body(grant)
     except hwlock.PreflightFailed as error:
         print(f'golden-run: {error}', file=sys.stderr)
         code = 78
@@ -2535,7 +2547,7 @@ def main(argv=None):
         else:
             print(f'golden-run: interrupted ({error}); containers removed, locks released', file=sys.stderr)
             code = 130
-    except (ValueError, OSError, subprocess.SubprocessError) as error:
+    except (ValueError, OSError, subprocess.SubprocessError, rtx_power_lock.PowerLockError) as error:
         message = 'sealed CLI/container check failed' if isinstance(error, subprocess.SubprocessError) else str(error)
         print(f'golden-run: {message}', file=sys.stderr)
         code = 2

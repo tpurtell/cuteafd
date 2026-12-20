@@ -19,6 +19,7 @@ from hermetic_env import minimal_env  # noqa: E402
 # them (#1048: a script-test run held the real gpu1.lock while a hardware job
 # waited). Resolved at import, before any test can point HOME elsewhere.
 REAL_LOCK_DIR = Path.home() / "Developer/cuteafd/peerswarm.state/caches"
+REAL_POWER_LOCK_DIR = Path(os.path.realpath(Path.home() / "Developer/cuteafd/peerswarm.state/work/rtx-power-lock"))
 LOCK_DIR_ATTRIBUTES = ("LOCK_DIR", "LOCKS_DIR", "LOCK_ROOT")
 
 # Startup files a shell runs before its first command: every non-interactive bash runs
@@ -37,7 +38,7 @@ HOME_CACHES = "Developer/cuteafd/peerswarm.state/caches"
 SCRIPTS = Path(__file__).resolve().parents[1]
 # What `peerswarm resource exec/hold` exports to the command it runs.
 LEASE_VARIABLES = ("CUTEAFD_HW_LOCKS_HELD", "PEERSWARM_LOCKS_HELD", "PEERSWARM_RESOURCE_TICKET",
-                   "PEERSWARM_GATE_TICKETS", "CUTEAFD_HW_GATE_TICKETS")
+                   "PEERSWARM_LEASE_TICKET", "PEERSWARM_GATE_TICKETS", "CUTEAFD_HW_GATE_TICKETS")
 
 
 def _bind_repo_scripts_package() -> None:
@@ -66,6 +67,9 @@ def _is_real_lock_path(path) -> bool:
     if isinstance(name, bytes):
         name = os.fsdecode(name)
     real = os.path.realpath(name)
+    power_root = str(REAL_POWER_LOCK_DIR)
+    if real == power_root or real.startswith(power_root + os.sep):
+        return True
     root = str(REAL_LOCK_DIR)
     queue = os.path.join(root, "hwq")
     if real == queue or real.startswith(queue + os.sep):
@@ -134,6 +138,7 @@ def isolated_lock_dir(tmp_path_factory, no_live_cache):
         patch.setenv("PEERSWARM_BIN", ps_bin)
     patch.setenv("PEERSWARM_ROOT", str(ws_root))
     patch.setenv("CUTEAFD_LOCK_DIR", str(lock_dir))
+    patch.setenv("CUTEAFD_RTX_POWER_LOCK_DIR", str(lock_dir / "rtx-power-lock"))
     patch.setenv("PEERSWARM_STATE_DIR", str(lock_dir))
     patch.delenv("PEERSWARM_HOST_ROLE", raising=False)
     # A run launched under a held lease (cpu-gate holds `cpu-gate`) must not hand that
