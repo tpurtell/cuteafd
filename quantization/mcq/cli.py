@@ -4,6 +4,8 @@ and ``python -m quantization.mcq postpublish-inputs --root RUN_ROOT/packages/NAM
 that ``mc_postpublish stage`` takes; see ``postpublish_inputs.py``)
 and ``python -m quantization.mcq release --recipe RECIPE --root RUN_ROOT --package NAME --repo ORG/NAME --card CARD``
 (a finished package to a public, verified, imported, pinned and cleaned-up release in one resumable command; ``release.py``)
+and ``python -m quantization.mcq fitq2-card --recipe RECIPE --root RUN_ROOT --package NAME --card OUT.md [--fidelity FILE]``
+(a FITQ 2.0 package's model card for ``release``; ``fitq2_card.py``)
 and ``python -m quantization.mcq verify-fitq2 PACKAGE [--name NAME] [--sample N] [--planner BIN]``
 (check the files and a decode sample, optionally checking native loader inventory without testing serving readiness)
 
@@ -917,8 +919,8 @@ def _verify(recipe, root, device, layers, codebook, planner, plan_arguments, exh
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m quantization.mcq", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("audit", "corpus", "postpublish-inputs", "probe", "publish", "release",
-                                            "run", "verify", "verify-fitq2"))
+    parser.add_argument("command", choices=("audit", "corpus", "fitq2-card", "postpublish-inputs", "probe", "publish",
+                                            "release", "run", "verify", "verify-fitq2"))
     parser.add_argument("--recipe", type=Path, help="every command but publish and postpublish-inputs")
     parser.add_argument("--root", type=Path, help="this run's journal, scratch, corpus and receipts (every command but "
                                                   "verify-fitq2)")
@@ -950,7 +952,10 @@ def main(argv=None):
                              help="publish: print files, sizes and batches only; release: print the plan only")
     hub_lfs.add_arguments(publication)
     publication.add_argument("--package", help="release: the package to release, by name (run.json)")
-    publication.add_argument("--card", type=Path, help="release: the approved model card, installed as README.md")
+    publication.add_argument("--card", type=Path, help="release: the approved model card, installed as README.md; "
+                                                       "fitq2-card: where the card is written")
+    publication.add_argument("--fidelity", type=Path, help="fitq2-card: the engine fidelity receipt of this package "
+                                                           "(else the card says fidelity is not measured yet)")
     publication.add_argument("--discard", action="append", default=[],
                              help="release: another package of the run that is removed unpublished (repeat)")
     args = parser.parse_args(argv)
@@ -970,6 +975,12 @@ def main(argv=None):
         return
     if args.root is None:
         parser.error(f"{args.command} needs --root")
+    if args.command == "fitq2-card":
+        if not (args.recipe and args.package and args.card):
+            parser.error("fitq2-card needs --recipe, --root, --package and --card")
+        from . import fitq2_card
+        print(json.dumps(fitq2_card.main(args), sort_keys=True), flush=True)
+        return
     if args.command == "release":
         if not (args.recipe and args.package and args.repo and args.card):
             parser.error("release needs --recipe, --package, --repo and --card")

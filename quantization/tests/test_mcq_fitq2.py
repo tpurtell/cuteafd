@@ -1140,3 +1140,40 @@ def test_verify_refuses_malformed_json_shapes(tmp_path):
 
     for mutate in (kind, dtype, code, signs, shards, group):
         damage(mutate)
+
+
+def test_release_takes_a_real_verify_fitq2_report_as_the_verification_and_cards_the_package(tmp_path):
+    """#1065: a package from the real writer, its real verify-fitq2 report and the run.json row the MCQ run writes
+    satisfy ``publish.require_verified``; a later change to a weight file fails it; the card reads the package."""
+    from mcq import fitq2_card, publish
+    name = "Model-FITQ2-K4"
+    output, result, _ = write(tmp_path, small_plan(), directory=name)
+    report = fitq2_verify.verify(output, name=name)
+    receipts = tmp_path / "root/packages" / name
+    receipts.mkdir(parents=True)
+    journaling.atomic_json(receipts / "verify-fitq2.json", report)
+    row = dict(result, codebook="fitq2", expert_bits=4, repo="org/" + name, receipts=str(receipts), verify_fitq2="passed")
+    (tmp_path / "root/run.json").write_text(json.dumps(dict(status="complete", output=str(output.parent),
+                                                            packages={name: row})))
+    baseline = receipts / f"{name}.sha256"
+    baseline.write_text("".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {n}\n"
+                                for n, p in sorted(publish.package_files(output).items())))
+    verification = publish.require_verified(receipts, output, baseline)
+    assert verification["check"] == "verify-fitq2" and verification["status"] == "passed"
+    shard = output / report_shard(output)
+    data = shard.read_bytes()
+    shard.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    with pytest.raises(ValueError, match="changed after it|not the one the manifest records"):
+        publish.require_verified(receipts, output, baseline)
+    shard.write_bytes(data)
+    readme = tmp_path / "source/README.md"
+    readme.write_text("---\nlicense: apache-2.0\n---\n")
+    text = fitq2_card.render(output, name=name, siblings={}, source_readme=readme)
+    assert "base_model: org/Model-BF16" in text and "every expert matrix in the one code `fq4`" in text
+    assert "one FITQ 2.0 `fq6` core" in text and "CuteAFD's FITQ 2.0 loader" in text and "not measured yet" in text
+    for code, row in fitq2.CODES.items():           # the card reads widths from the code names
+        assert fitq2_card.code_bits(code) == row["bits"], code
+
+
+def report_shard(output):
+    return json.loads((output / fitq2.MANIFEST).read_text())["meta"]["shards"][-1]["file"]

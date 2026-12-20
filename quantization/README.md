@@ -144,7 +144,8 @@ What each command does:
 | `verify --baseline SHA256FILE --planner CUTEAFD --plan-args '...'` | The same plus the real loader on every view (status `passed`). Required before serving, optional for publishing (see Publishing) | GPU |
 | `publish OUTPUT/NAME --repo ORG/NAME --baseline SHA256FILE --root RUN_ROOT/packages/NAME [--dry-run]` | Verified, resumable HTTP LFS upload with a receipt | network, no GPU |
 | `postpublish-inputs --root RUN_ROOT/packages/NAME` | The packet and the token-free Hub audit that `mc_postpublish stage` takes | network, no GPU |
-| `release --package NAME --repo ORG/NAME --card CARD [--discard OTHER] [--dry-run]` | Everything from the card to the SparkNest import and the removal of what the run owns, resumable (see Publishing). Runs `verify`, `publish` and `postpublish-inputs` itself | network, the host's GPU for the verify step |
+| `release --package NAME --repo ORG/NAME --card CARD [--discard OTHER] [--dry-run]` | Everything from the card to the SparkNest import and the removal of what the run owns, resumable (see Publishing). Runs `verify`, `publish` and `postpublish-inputs` itself | network, the host's GPU for the verify step (none for FITQ 2.0) |
+| `fitq2-card --package NAME --card OUT.md [--fidelity RECEIPT]` | A FITQ 2.0 package's model card for `release`, from the package, `run.json` and the source README (see Publishing) | no GPU, no network |
 
 `probe`, `run` and `verify` take `--gpu-share S` (default 0.80; see GPU memory). Other `run` options: `--workers N` (expert slot workers; the default is the host class's: 1 on `gb10`, 4 on `rtx`; it does not change the output), `--witness` (records raw Hessian, route and boundary digests per layer, for determinism comparisons). `verify --exhaustive` compares every native byte with the source.
 
@@ -307,11 +308,28 @@ step checks its receipt and runs only when that fails, so the same command resum
 | `hub` | Every snapshot file's size and sha256 through the mount, every blob in the hub, sealed on a host and written by none, the keep ref on the published commit | The SparkNest verification of this import |
 | cleanup | The removals below | The record says `released` |
 
+**FITQ 2.0 packages** (`cuteafd.json` schema `cuteafd-fitq-v1`, #1065). The `verify` step takes the run's passed
+`packages/NAME/verify-fitq2.json` instead of a `verification.json`, starts nothing and needs no GPU lock. It fails
+closed unless the report names this package (name and path), the index and the manifest's `meta.shards` name the same
+weight files at the sizes the manifest records and their count and bytes are the report's, `weights_sha256` agrees
+between the report, the manifest, `cuteafd.json` and `run.json` (whose row names these receipts and says
+`verify_fitq2: passed`), no package file but the card is newer than the report, and the baseline's sha256 of each
+weight file is the one the manifest records. The card comes from
+`python -m quantization.mcq fitq2-card --recipe RECIPE --root RUN_ROOT --package NAME --card CARD.md`: `base_model` from
+`cuteafd.json`, the FITQ 2.0 format, the expert codes with the exact mean bpw, the one core code, the file layout, the
+FITQ 2.0 loader it needs, and "Engine fidelity is not measured yet" unless `--fidelity` gives a receipt of exactly this
+package (`package`, `weights_sha256`, a one-line `summary`); it is the card of the #1040 Qwen4 publish. The card step
+refuses a FITQ 2.0 card without the `fitq2` tag, the loader or the fidelity statement, or with `FITQp` or `-MC` in it.
+A FITQ 2.0 run under `peerswarm.state/work/data/<YYYY>/<MM>/<DD>/<run>/` (`out/` and the run root beside it) is
+cleaned there: its packages in `out/`, `out/` once empty and this package's stage go, and the run root, with its
+receipts, sha256 lists and logs, stays.
+
 The loader check is not a step: publishing does not wait for it (TJ ask #204). `verify --planner` is still required
 before the package is served; a `passed` verification of the same inventory also satisfies the `verify` step.
 
 **Removal.** Only after every step's check holds and the SparkNest snapshot is hashed again in the same run (on a
-resume too), and only exact paths the run owns inside `peerswarm.state/work/scratch`: the package, the stage, the
+resume too), and only exact paths the run owns inside `peerswarm.state/work/scratch` (or a FITQ 2.0 run's `out/` and
+stage under `work/data`, above): the package, the stage, the
 outputs of packages named with `--discard`, the run root once every other package of the run is discarded or
 released from this same run root with its output gone, then the output directory if it is empty (`rmdir`). Every
 path's checks pass before the first one goes (its inventory, one device and no mount point, no unexpected symlink or

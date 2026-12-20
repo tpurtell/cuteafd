@@ -7,7 +7,9 @@ resumes after a crash at any point:
 
 1. ``card``: the approved card becomes the package's ``README.md`` (front matter: ``library_name: cuteafd``,
    ``base_model``, ``license``, tags ``exl3`` and ``mixture-of-experts``, or for a FITQ 2.0 package (``cuteafd.json``)
-   ``fitq`` and ``mixture-of-experts`` with ``base_model`` its source repository and a ``<Model>-FITQ2-K<width>`` or ``<Model>-FITQ2-<bpw>bpw`` name;
+   ``fitq``, ``fitq2`` and ``mixture-of-experts`` with ``base_model`` its source repository, a ``<Model>-FITQ2-K<width>``
+   or ``<Model>-FITQ2-<bpw>bpw`` name, no ``FITQp`` or ``-MC`` in the card, the FITQ 2.0 loader named and the engine
+   fidelity stated (``python -m quantization.mcq fitq2-card`` writes such a card, ``fitq2_card.py``);
    the source's license file, ``LICENSE`` or
    ``LICENSE.<ext>`` such as NemoChonk's ``LICENSE.md``, is a regular, non-empty package file). A different
    ``README.md`` already there is refused.
@@ -16,6 +18,9 @@ resumes after a crash at any point:
 3. ``verify``: ``mcq verify --baseline`` in the dev container, until the verification of exactly this package
    passes (``publish.require_verified``). It needs the job to hold this host's GPU lock (``GPU_LOCKS``); a job that
    holds it stops once ``verify`` is done, and the same command, run again as a job without locks, does the rest.
+   A FITQ 2.0 package's verification is its run's passed ``verify-fitq2.json``, checked against the package
+   (``publish.require_fitq2_verified``: name, path, weight files and bytes, ``weights_sha256``, nothing changed
+   since); nothing is started and no lock is needed, and a check that fails stops the release.
 4. ``publish``: public HTTP LFS with its receipt; an interrupted upload never sends a committed file again.
 5. ``inputs``: ``postpublish-inputs``, the token-free Hub audit of this repository.
 6. ``stage``: hard links into an HF cache under ``RUN_ROOT/packages/NAME/stage`` with ``refs/keep/cuteafd-<sha8>``.
@@ -30,8 +35,10 @@ resumes after a crash at any point:
    the output directory when it is empty (``rmdir``). Before any of them, steps 1-8 hold again and the SparkNest
    snapshot is hashed again in this same run; right before each one, under the package directory's fence for a
    package, its inventory, a single device without mount points, and no job or process using it are checked again.
-   Nothing outside ``peerswarm.state/work/scratch`` and nothing else is removed. A failed check stops the release
-   with nothing removed by that step.
+   Nothing outside ``peerswarm.state/work/scratch`` and nothing else is removed, except for a FITQ 2.0 run under
+   ``peerswarm.state/work/data/<YYYY>/<MM>/<DD>/<run>`` (``out/`` and a run root beside it): there its packages in
+   ``out/``, ``out/`` once empty and this package's stage under the run root go, and the run root itself, with its
+   receipts, sha256 lists and logs, stays. A failed check stops the release with nothing removed by that step.
 
 The record (``peerswarm.state/work/data/mcq-releases/NAME``) holds ``release.json`` (each step, each removal and
 its plan) and the copied evidence; it outlives the run root. ``--dry-run`` prints the steps' states, the GPU lock
@@ -46,6 +53,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import socket
@@ -62,7 +70,9 @@ STEPS = ("card", "baseline", "verify", "publish", "inputs", "stage", "import", "
 KINDS = ("package", "stage", "discarded", "run-root", "empty-dir")
 STATUSES = ("planned", "renamed", "removed")
 CARD_TAGS = ("exl3", "mixture-of-experts")
-FITQ2_CARD_TAGS = ("fitq", "mixture-of-experts")
+FITQ2_CARD_TAGS = ("fitq", "fitq2", "mixture-of-experts")
+FITQ2_LOADER = "FITQ 2.0 loader"          # a FITQ 2.0 card says the package needs CuteAFD's FITQ 2.0 loader
+FITQ2_FIDELITY = "Engine fidelity"         # and states the engine fidelity, "not measured yet" without a receipt
 FORK_LOADER_LIBRARIES = ("pypcre==0.6.6", "logbar==0.4.16")   # The fork's extension loader; not in the dev images.
 VERIFY_MAX_RUN = 4 * 3600
 # The PeerSwarm locks a verify on each quant host takes (peerswarm.toml [resources]); the last one is its GPU. A
@@ -74,6 +84,7 @@ GPU_LOCKS = {"maxq": ("maxq",), "kakapo": ("kakapo", "kakapo-gpu"), "cassowary":
 RUN_EVIDENCE = ("run.json", "probe.json", "attempts.jsonl", "journal/identity.json", "journal/frontier.json",
                 "journal/progress.json", "journal/events.jsonl")
 PACKAGE_EVIDENCE = ("per-module-errors.csv", "README.md")
+FITQ2_EVIDENCE = (*PACKAGE_EVIDENCE, "cuteafd.json")
 
 
 class Refused(ValueError):
@@ -90,6 +101,21 @@ def records_root():
 
 def scratch_root():
     return state_root() / "work/scratch"
+
+
+def data_root():
+    return state_root() / "work/data"
+
+
+def data_run(path):
+    """The dated run directory ``work/data/<YYYY>/<MM>/<DD>/<run>`` strictly holding ``path``, else None."""
+    data, path = data_root(), Path(path)
+    if not post.contained(path, data):
+        return None
+    parts = path.relative_to(data).parts
+    if len(parts) < 5 or not all(re.fullmatch(rf"\d{{{width}}}", part) for part, width in zip(parts, (4, 2, 2))):
+        return None
+    return data.joinpath(*parts[:4])
 
 
 def log(message):
@@ -182,9 +208,15 @@ def check_card(card, package=None, name=None):
         raise Refused(f"the card's base_model {keys['base_model']!r} is not the package's source {source['repo']!r}")
     if name is not None:
         from . import naming
-        import re
         if not re.fullmatch(naming.fitq2_name_pattern(naming.model_name(source["repo"])), name):
             raise Refused(f"a FITQ 2.0 package is named <Model>-FITQ2-K<width> or <Model>-FITQ2-<bpw>bpw (no -MC): {name!r}")
+    text = Path(card).read_text()
+    wrong = sorted(set(re.findall(r"FITQp|-MC\b", text)))
+    if wrong:
+        raise Refused(f"a FITQ 2.0 card names its packages FITQ2 only, never {' or '.join(wrong)}")
+    if FITQ2_LOADER not in text or FITQ2_FIDELITY not in text:
+        raise Refused(f"a FITQ 2.0 card says the package needs CuteAFD's {FITQ2_LOADER} and states the engine fidelity "
+                      f"({FITQ2_FIDELITY!r}; 'not measured yet' without a fidelity receipt)")
 
 
 def tree(path):
@@ -317,6 +349,8 @@ class Release:
         self.output, self.output_dir = Path(self.record["output"]), Path(self.record["output_dir"])
         self.receipts, self.baseline = Path(self.record["receipts"]), Path(self.record["baseline"])
         self.post = self.receipts / "postpublish"
+        if "fitq2" not in self.record:        # a record from before FITQ 2.0 releases: read from the package
+            self.record["fitq2"] = self.output.is_dir() and fitq2_source(self.output) is not None
         if post.contained(self.baseline, self.output):
             raise Refused(f"the baseline {self.baseline} is inside the package")
         unknown = sorted(set(self.discard) - set(self.record["run_packages"]) | ({name} & set(self.discard)))
@@ -333,7 +367,8 @@ class Release:
                           f"{run.get('status')!r}, packages {sorted(packages)})")
         row = packages[self.name]
         receipts = Path(row["receipts"])
-        return dict(schema=SCHEMA, status="running", package=self.name, repo=self.repo, root=str(self.root),
+        fitq2 = fitq2_source(row["output"]) is not None if Path(row["output"]).is_dir() else False
+        return dict(schema=SCHEMA, status="running", package=self.name, repo=self.repo, root=str(self.root), fitq2=fitq2,
                     recipe=str(self.recipe), card=str(self.card), output=row["output"], output_dir=run["output"],
                     receipts=str(receipts),
                     baseline=str(Path(baseline).resolve() if baseline else receipts / f"{self.name}.sha256"),
@@ -343,6 +378,25 @@ class Release:
 
     def save(self):
         post.atomic_json(self.record_path, self.record)
+
+    @property
+    def fitq2(self):
+        return self.record.get("fitq2") is True
+
+    def data_layout(self):
+        """For a FITQ 2.0 release of a run under ``work/data``: ``(run, stage)``, the dated run directory whose
+        ``out/`` is the output directory and which holds the run root beside it, and the stage (under the run root);
+        else None. Only these paths are ever removed there."""
+        run = data_run(self.output_dir)
+        if (not self.fitq2 or run is None or self.output_dir != run / "out" or data_run(self.root) != run
+                or post.contained(self.root, self.output_dir) or self.output.parent != self.output_dir):
+            return None
+        stage = self.stage_dir()
+        return run, (stage if post.contained(stage, self.root) and stage != self.root else None)
+
+    def keeps_run_root(self):
+        """A run root under ``work/data`` is never removed: its receipts, sha256 lists and logs stay there."""
+        return post.contained(self.root, data_root())
 
     def check_record(self):
         """The record's own paths agree with each other, and each logged removal is one this release plans: a known
@@ -418,6 +472,10 @@ class Release:
         return None
 
     def do_verify(self):
+        if self.fitq2:
+            raise Refused(f"a FITQ 2.0 package's verification is its run's passed {publishing.FITQ2_RECEIPT}, checked "
+                          f"against the package, and it does not hold: {self.check_verify()}; mcq verify does not "
+                          f"cover FITQ 2.0 and is not started (rerun verify-fitq2 in the MCQ run)")
         self.run_verify(self)
 
     def check_publish(self):
@@ -603,9 +661,12 @@ class Release:
             return dict(self.summary(), status="dry-run: released")
         steps = self.states() if not self.record["removals"] else {step: "done" for step in STEPS}
         host = quant_host()
+        locks = [] if self.fitq2 else list(GPU_LOCKS.get(host, ()))
         result = dict(status="dry-run", package=self.name, repo=self.repo, output=str(self.output),
                       record=str(self.record_path), steps=steps,
-                      verify_locks=dict(host=host, locks=list(GPU_LOCKS.get(host, ())), held=sorted(held_locks())))
+                      verify_locks=dict(host=host, locks=locks, held=sorted(held_locks())))
+        if self.fitq2:
+            result["verify_locks"]["check"] = publishing.FITQ2_RECEIPT
         if steps["publish"] != "done" and steps["baseline"] == "done":
             plan = publishing.plan(self.output, self.baseline, self.options)[0]
             result["upload"] = dict(files=len(plan["files"]), total_bytes=plan["total_bytes"],
@@ -646,6 +707,9 @@ class Release:
         kinds = {row["kind"] for row in planned} | {row["kind"] for row in self.record["removals"]}
         if "run-root" in kinds or not self.root.exists():
             return []
+        if self.keeps_run_root():
+            return [dict(path=str(self.root), reason="the run root under work/data stays: its receipts, sha256 lists "
+                                                     "and logs")]
         return [dict(path=str(self.root), reason=f"packages of the run not released or discarded: "
                                                  f"{self.pending_packages()}")]
 
@@ -664,7 +728,7 @@ class Release:
         add("stage", stage)
         for name in self.discard:
             add("discarded", Path(self.record["run_packages"][name]["output"]))
-        if not self.pending_packages():
+        if not self.keeps_run_root() and not self.pending_packages():
             add("run-root", self.root)
         if self.output_dir.is_dir() and str(self.output_dir) not in logged:
             entries = set(self.output_dir.iterdir())
@@ -676,12 +740,29 @@ class Release:
         return rows
 
     def owned(self, path):
-        """A removal path (or its trash name) must be canonical, inside the scratch root and not the scratch root
-        itself, and hold neither the record nor the scratch root."""
+        """A removal path (or its trash name) must be canonical, hold neither the record nor the scratch root, and
+        be inside the scratch root and not the scratch root itself; or, for a FITQ 2.0 run under ``work/data``
+        (``data_layout``), be its ``out/``, a package directly in it, or this package's stage under the run root,
+        or one of their trash names."""
         scratch = scratch_root()
-        if (path.is_symlink() or path.resolve() != path or path == scratch or not post.contained(path, scratch)
-                or post.contained(self.record_dir, path)):
-            raise Refused(f"not a path this run owns inside {scratch}: {path}")
+        if not path.is_symlink() and path.resolve() == path and not post.contained(self.record_dir, path):
+            if path != scratch and post.contained(path, scratch):
+                return
+            layout = self.data_layout()
+            if layout is not None:
+                run, stage = layout
+                out = run / "out"
+                stages = {stage, trash_of(stage)} if stage is not None else set()
+                if path == out or (path.parent == out and path.name not in ("", ".", "..")) or path in stages:
+                    return
+        raise Refused(f"not a path this run owns inside {scratch} (or, for a FITQ 2.0 run, its out/ or stage under "
+                      f"{data_root()}/<YYYY>/<MM>/<DD>/<run>): {path}")
+
+    def boundary(self, path):
+        """The directory below which every parent of ``path`` counts as the path for the job check: the scratch
+        root, or the dated directory of a FITQ 2.0 run under ``work/data`` (so the run directory itself counts)."""
+        run = data_run(path)
+        return run.parent if run is not None and not post.contained(path, scratch_root()) else scratch_root()
 
     def prove_published(self):
         """Steps 1-8 hold now (from ``publish`` on once the package is renamed or removed), and the SparkNest
@@ -749,7 +830,7 @@ class Release:
 
     def no_users(self, path):
         """No active job and no visible process references the path, and none holds one of its files open."""
-        post.check_jobs(path, scratch_root())
+        post.check_jobs(path, self.boundary(path))
         inodes = set(tree(path)[0]) if path.is_dir() else set()
         post.check_processes([path], inodes)
 
@@ -829,7 +910,8 @@ class Release:
                 self.no_users(path)
         if any(row["kind"] == "package" for row in candidates):
             evidence = self.record_dir / "evidence"
-            self.keep_evidence("evidence_package", self.output, PACKAGE_EVIDENCE, evidence / "package")
+            self.keep_evidence("evidence_package", self.output, FITQ2_EVIDENCE if self.fitq2 else PACKAGE_EVIDENCE,
+                               evidence / "package")
             self.keep_evidence("evidence_baseline", self.baseline.parent, (self.baseline.name,), evidence / "baseline")
             self.keep_evidence("evidence_card", self.card.parent, (self.card.name,), evidence / "card")
         while candidates := self.cleanup_candidates(planned=False):

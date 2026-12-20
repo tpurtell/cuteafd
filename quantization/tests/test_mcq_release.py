@@ -5,9 +5,11 @@ import importlib.metadata
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -158,6 +160,33 @@ class Crash(BaseException):
     """The process dies here (BaseException: nothing in the code under test catches it)."""
 
 
+def fake_tools(tmp_path, monkeypatch):
+    """The fake ``nest`` (a shell wrapper, dispatched in process) and its SparkNest hub."""
+    bin_dir, hub = tmp_path / "bin", tmp_path / "sparknest/hub"
+    bin_dir.mkdir()
+    hub.mkdir(parents=True)
+    script = bin_dir / "fake_nest.py"
+    script.write_text(FAKE_NEST)
+    nest = bin_dir / "nest"
+    nest.write_text(f"#!/bin/sh\nexec {sys.executable} -I {script} \"$@\"\n")
+    nest.chmod(0o755)
+    monkeypatch.setenv("FAKE_NEST_HUB", str(hub))
+    monkeypatch.setenv("FAKE_NEST_STATE", str(tmp_path / "fake-nest.json"))
+    real_subprocess_run = subprocess.run
+
+    def dispatch_subprocess(command, *args, **kwargs):
+        if isinstance(command, (list, tuple)) and command and str(command[0]) == str(nest):
+            env = kwargs.get("env") or os.environ
+            rc, out, err = _run_fake_nest([str(part) for part in command[1:]], env)
+            if kwargs.get("check") and rc != 0:
+                raise subprocess.CalledProcessError(rc, command, output=out, stderr=err)
+            return subprocess.CompletedProcess(command, rc, stdout=out, stderr=err)
+        return real_subprocess_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", dispatch_subprocess)
+    return nest, hub, real_subprocess_run
+
+
 @pytest.fixture
 def world(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -187,16 +216,7 @@ def world(tmp_path, monkeypatch):
     kit.mkdir(parents=True)
     (kit / "README.md").write_text(CARD)
     (kit / "recipe.toml").write_text('output = "%s"\n[numerics]\nhost_class = "rtx"\n' % output)
-    bin_dir, hub = tmp_path / "bin", tmp_path / "sparknest/hub"
-    bin_dir.mkdir()
-    hub.mkdir(parents=True)
-    script = bin_dir / "fake_nest.py"
-    script.write_text(FAKE_NEST)
-    nest = bin_dir / "nest"
-    nest.write_text(f"#!/bin/sh\nexec {sys.executable} -I {script} \"$@\"\n")
-    nest.chmod(0o755)
-    monkeypatch.setenv("FAKE_NEST_HUB", str(hub))
-    monkeypatch.setenv("FAKE_NEST_STATE", str(tmp_path / "fake-nest.json"))
+    nest, hub, real_subprocess_run = fake_tools(tmp_path, monkeypatch)
     verifies = []
 
     def run_verify(subject):
@@ -207,18 +227,6 @@ def world(tmp_path, monkeypatch):
         subject.receipts.mkdir(parents=True, exist_ok=True)
         (subject.receipts / "verification.json").write_text(json.dumps(report))
 
-    real_subprocess_run = subprocess.run
-
-    def dispatch_subprocess(command, *args, **kwargs):
-        if isinstance(command, (list, tuple)) and command and str(command[0]) == str(nest):
-            env = kwargs.get("env") or os.environ
-            rc, out, err = _run_fake_nest([str(part) for part in command[1:]], env)
-            if kwargs.get("check") and rc != 0:
-                raise subprocess.CalledProcessError(rc, command, output=out, stderr=err)
-            return subprocess.CompletedProcess(command, rc, stdout=out, stderr=err)
-        return real_subprocess_run(command, *args, **kwargs)
-
-    monkeypatch.setattr(subprocess, "run", dispatch_subprocess)
     hub_api = FakeHub()
     ns = SimpleNamespace(tmp=tmp_path, scratch=scratch, output=output, root=root, package=package, other=other,
                          card=kit / "README.md", recipe=kit / "recipe.toml", nest=str(nest), hub=hub, api=hub_api,
@@ -725,3 +733,304 @@ def test_the_container_verify_runs_under_the_held_lock_and_stops_its_container(w
     with pytest.raises(release.Refused, match="outside it"):
         release.container_verify(release.Release(outside, world.root, NAME, REPO, world.card, discard=[OTHER]))
     assert calls == []
+
+
+# ---- FITQ 2.0 packages (#1065): the run's verify-fitq2 report is the verification, and the run lives under
+# work/data/<YYYY>/<MM>/<DD>/<run>, where only out/ and the stage go and the run root stays.
+
+F2REPO, F2NAME, F2OTHER = "org/Model-FITQ2-3bpw", "Model-FITQ2-3bpw", "Model-FITQ2-K3.5"
+F2SOURCE = dict(repo="org/Model-BF16", revision="0123456789abcdef0123456789abcdef01234567")
+F2CARD = """---
+library_name: cuteafd
+license: apache-2.0
+base_model: org/Model-BF16
+base_model_relation: quantized
+tags:
+- fitq
+- fitq2
+- quantized
+- mixture-of-experts
+---
+
+# Model FITQ2 3bpw
+
+Built for cuteafd. **Loading it needs CuteAFD's FITQ 2.0 loader.**
+
+**Engine fidelity is not measured yet.** This card makes no quality claim.
+"""
+F2RUN = "Developer/cuteafd/peerswarm.state/work/data/2026/12/20/fitq2-run-test"
+
+
+def fitq2_package(package, weights="ab" * 32):
+    """A FITQ 2.0 package as release reads it: addendum, manifest shards (with each file's sha256), index, weights."""
+    package.mkdir(parents=True)
+    (package / "config.json").write_text('{"model_type": "qwen4_moe"}\n')
+    (package / "LICENSE").write_text("Apache 2.0\n")
+    (package / "per-module-errors.csv").write_text("module,error\nlayers.0,0.01\n")
+    shards, weight_map = [], {}
+    for i in range(3):
+        file = f"model-{i + 1:05d}-of-00003.safetensors"
+        data = bytes([i + 7]) * (2048 + 512 * i)
+        (package / file).write_bytes(data)
+        shards.append(dict(file=file, bytes=len(data), data_offset=256, sha256=hashlib.sha256(data).hexdigest(),
+                           group=("core", "experts", "mtp")[i]))
+        weight_map[f"tensor.{i}"] = file
+    (package / "fitq_manifest.json").write_text(json.dumps(dict(
+        format="FITQ", version=2, tile_order="input_major", tensors={},
+        meta=dict(shards=shards, weights_sha256=weights))))
+    (package / "model.safetensors.index.json").write_text(json.dumps(dict(weight_map=weight_map)))
+    (package / "cuteafd.json").write_text(json.dumps(dict(schema="cuteafd-fitq-v1", source=F2SOURCE,
+                                                          base=dict(weights_sha256=weights), provenance={})))
+    return dict(shards=len(shards), bytes=sum(row["bytes"] for row in shards), weights=weights)
+
+
+def write_verify_fitq2(package, receipts, facts, **changes):
+    """The run's verify-fitq2 report, written after every package file (older mtimes than the report)."""
+    old = time.time() - 600
+    for path in package.rglob("*"):
+        os.utime(path, (old, old))
+    report = dict(status="passed", name=package.name, output=str(package), shards=facts["shards"],
+                  bytes=facts["bytes"], weights_sha256=facts["weights"], records=3, codes=["fq2p5", "fq3p5", "fq6"])
+    report.update(changes)
+    receipts.mkdir(parents=True, exist_ok=True)
+    (receipts / "verify-fitq2.json").write_text(json.dumps(report))
+
+
+def build_fitq2_world(tmp_path, monkeypatch, run=F2RUN):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(post, "current_jobs", lambda: [])
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    run_dir = tmp_path / run
+    output, root = run_dir / "out", run_dir / "root"
+    package, other = output / F2NAME, output / F2OTHER
+    facts = {name: fitq2_package(output / name, weights=digit * 64) for name, digit in ((F2NAME, "a"), (F2OTHER, "b"))}
+    rows = {}
+    for name in (F2NAME, F2OTHER):
+        receipts = root / "packages" / name
+        write_verify_fitq2(output / name, receipts, facts[name])
+        rows[name] = dict(output=str(output / name), receipts=str(receipts), repo="org/" + name, status="complete",
+                          kind="fitq2", verify_fitq2="passed", weight_files=facts[name]["shards"],
+                          weight_bytes=facts[name]["bytes"], weights_sha256=facts[name]["weights"])
+    (root / "journal").mkdir(parents=True)
+    (root / "journal/events.jsonl").write_text('{"event": "sealed"}\n')
+    (run_dir / "sha256").mkdir()
+    (run_dir / "sha256" / f"{F2NAME}.sha256").write_text("export list\n")
+    (root / "run.json").write_text(json.dumps(dict(status="complete", output=str(output), packages=rows)))
+    kit = run_dir / "kit"
+    kit.mkdir()
+    (kit / "README.md").write_text(F2CARD)
+    (kit / "recipe.toml").write_text('output = "%s"\n[numerics]\nhost_class = "rtx"\n' % output)
+    nest, hub, _ = fake_tools(tmp_path, monkeypatch)
+    ns = SimpleNamespace(tmp=tmp_path, run=run_dir, output=output, root=root, package=package, other=other,
+                         receipts=root / "packages" / F2NAME, facts=facts, card=kit / "README.md",
+                         recipe=kit / "recipe.toml", nest=str(nest), hub=hub, api=FakeHub(),
+                         record=tmp_path / f"Developer/cuteafd/peerswarm.state/work/data/mcq-releases/{F2NAME}")
+
+    def make(**changes):
+        arguments = dict(discard=[F2OTHER], api=ns.api, fetch=lambda repo, revision: ATTRIBUTES,
+                         run_verify=lambda subject: pytest.fail("mcq verify started for a FITQ 2.0 package"),
+                         nest=ns.nest, hub=ns.hub, options=hub_lfs.UploadOptions(workers=4, batch_files=3))
+        arguments.update(changes)
+        return release.Release(ns.recipe, ns.root, F2NAME, F2REPO, ns.card, **arguments)
+
+    ns.make = make
+    ns.files = sorted(path.name for path in package.iterdir()) + ["README.md"]
+    return ns
+
+
+@pytest.fixture
+def fitq2_world(tmp_path, monkeypatch):
+    return build_fitq2_world(tmp_path, monkeypatch)
+
+
+def test_a_fitq2_package_is_released_from_its_verify_fitq2_report_and_its_run_outputs_removed(fitq2_world, monkeypatch):
+    w = fitq2_world
+    monkeypatch.setenv("PEERSWARM_REMOTE_HOST", "maxq")     # no GPU lock held or needed
+    plan = w.make().dry_run()
+    assert plan["verify_locks"] == dict(host="maxq", locks=[], held=[], check="verify-fitq2.json")
+    assert [(row["kind"], row["path"]) for row in plan["removals"]] == [
+        ("package", str(w.package)), ("discarded", str(w.other)), ("empty-dir", str(w.output))]
+    assert plan["kept"] == [dict(path=str(w.root), reason="the run root under work/data stays: its receipts, sha256 "
+                                                          "lists and logs")]
+    result = w.make().run()
+    assert result["status"] == "released" and result["kept"][0]["path"] == str(w.root)
+    record = json.loads((w.record / "release.json").read_text())
+    assert record["fitq2"] is True and set(record["steps"]) == set(release.STEPS)
+    assert [(row["kind"], row["status"]) for row in record["removals"]] == [
+        ("package", "removed"), ("stage", "removed"), ("discarded", "removed"), ("empty-dir", "removed")]
+    receipt = json.loads((w.receipts / "publish-receipt.json").read_text())
+    report = w.receipts / "verify-fitq2.json"
+    assert receipt["verification"] == dict(status="passed", loader="not run", check="verify-fitq2", report=str(report),
+                                           report_sha256=hashlib.sha256(report.read_bytes()).hexdigest())
+    assert sorted(w.api.adds) == sorted(w.files) and w.api.private is False
+    # out/ is gone; the run root, its receipts, the baseline (sha256 list), the logs and the run's other files stay.
+    assert not w.output.exists() and w.root.is_dir()
+    for kept in (report, w.receipts / f"{F2NAME}.sha256", w.receipts / "postpublish/verify-receipt.json",
+                 w.root / "run.json", w.root / "journal/events.jsonl", w.run / "sha256" / f"{F2NAME}.sha256",
+                 w.root / f"packages/{F2OTHER}/verify-fitq2.json"):
+        assert kept.is_file(), kept
+    assert not (w.receipts / "stage").exists()
+    assert (w.record / "evidence/package/cuteafd.json").is_file()
+    # A rerun changes nothing.
+    assert w.make().run()["status"] == "released"
+
+
+def corrupt(w, failure):
+    """One mismatch between the verify-fitq2 report, the package, run.json and the baseline."""
+    report_path = w.receipts / "verify-fitq2.json"
+    report = json.loads(report_path.read_text())
+    run_path = w.root / "run.json"
+    run = json.loads(run_path.read_text())
+    row = run["packages"][F2NAME]
+    facts = w.facts[F2NAME]
+    weight = w.package / "model-00002-of-00003.safetensors"
+    if failure == "absent":
+        report_path.unlink()
+    elif failure == "status":
+        write_verify_fitq2(w.package, w.receipts, facts, status="failed")
+    elif failure == "name":
+        write_verify_fitq2(w.package, w.receipts, facts, name=F2OTHER)
+    elif failure == "path":
+        write_verify_fitq2(w.package, w.receipts, facts, output=str(w.other))
+    elif failure == "shard-count":
+        write_verify_fitq2(w.package, w.receipts, facts, shards=facts["shards"] + 1)
+    elif failure == "weight-bytes":
+        write_verify_fitq2(w.package, w.receipts, facts, bytes=facts["bytes"] - 1)
+    elif failure == "report-sha":
+        write_verify_fitq2(w.package, w.receipts, facts, weights_sha256="c" * 64)
+    elif failure in ("run-sha", "run-verify", "run-receipts", "run-files"):
+        key, value = dict(zip(("run-sha", "run-verify", "run-receipts", "run-files"),
+                              (("weights_sha256", "c" * 64), ("verify_fitq2", "failed"),
+                               ("receipts", str(w.root / "packages" / F2OTHER)), ("weight_files", 2))))[failure]
+        row[key] = value
+        run_path.write_text(json.dumps(run))
+    elif failure == "addendum-sha":
+        addendum = w.package / "cuteafd.json"
+        document = json.loads(addendum.read_text())
+        document["base"]["weights_sha256"] = "c" * 64
+        addendum.write_text(json.dumps(document))
+        write_verify_fitq2(w.package, w.receipts, facts)
+    elif failure == "file-size":
+        weight.write_bytes(weight.read_bytes() + b"\0")
+        write_verify_fitq2(w.package, w.receipts, facts)
+    elif failure == "changed-after":
+        os.utime(weight, (time.time() + 60, time.time() + 60))
+    elif failure == "file-added":
+        (w.package / "notes.txt").write_text("written after verify-fitq2")
+    elif failure == "baseline-sha":
+        data = weight.read_bytes()
+        weight.write_bytes(bytes([data[0] ^ 1]) + data[1:])            # same size, other bytes than the manifest's
+        write_verify_fitq2(w.package, w.receipts, facts)
+    elif failure == "index":
+        index = w.package / "model.safetensors.index.json"
+        index.write_text(json.dumps(dict(weight_map={"tensor.0": "model-00001-of-00003.safetensors"})))
+        write_verify_fitq2(w.package, w.receipts, facts)
+    else:
+        raise AssertionError(failure)
+
+
+FITQ2_MISMATCHES = {
+    "absent": "no report", "status": "status 'failed'", "name": "names the package", "path": "it verified",
+    "shard-count": "weight files of", "weight-bytes": "weight files of", "report-sha": "weights_sha256 differs",
+    "run-sha": "weights_sha256 differs", "addendum-sha": "weights_sha256 differs", "run-verify": "row for",
+    "run-receipts": "row for|names the package", "run-files": "row for", "file-size": "bytes the manifest records",
+    "changed-after": "changed after it", "file-added": "changed after it|other files than the package",
+    "baseline-sha": "not the one the manifest records", "index": "index and the manifest"}
+
+
+@pytest.mark.parametrize("failure", sorted(FITQ2_MISMATCHES))
+def test_a_fitq2_verify_mismatch_fails_closed_before_anything_is_published(fitq2_world, failure):
+    w = fitq2_world
+    corrupt(w, failure)
+    with pytest.raises(release.Refused, match="FITQ 2.0 package's verification") as error:
+        w.make().run()
+    assert re.search(FITQ2_MISMATCHES[failure], str(error.value)), str(error.value)
+    assert not w.api.adds and w.package.is_dir() and w.other.is_dir() and w.root.is_dir()
+    assert not (w.receipts / "publish-receipt.json").exists()
+    # mcq publish refuses it on its own as well, for the same reason (release reads the receipts run.json names).
+    with pytest.raises(ValueError, match="verify-fitq2") as direct:
+        publish.require_verified(w.receipts, w.package, w.receipts / f"{F2NAME}.sha256")
+    assert re.search(FITQ2_MISMATCHES[failure].replace("|names the package", ""), str(direct.value)), str(direct.value)
+
+
+def test_a_fitq2_package_changed_after_publication_is_not_removed(fitq2_world):
+    w = fitq2_world
+    with pytest.raises(Crash):
+        crash_after_on(w, "hub")
+    weight = w.package / "model-00002-of-00003.safetensors"
+    os.utime(weight, (time.time() + 60, time.time() + 60))
+    with pytest.raises(ValueError, match="changed after it"):
+        w.make().run()
+    assert w.package.is_dir() and w.other.is_dir() and (w.receipts / "stage").is_dir()
+
+
+def crash_after_on(w, step):
+    subject = w.make()
+    original = getattr(subject, "do_" + step)
+
+    def crash():
+        original()
+        raise Crash(step)
+
+    setattr(subject, "do_" + step, crash)
+    subject.run()
+
+
+@pytest.mark.parametrize("failure", ["active-job", "run-root-row", "outside-out", "undated"])
+def test_fitq2_cleanup_removes_only_out_and_the_stage_and_nothing_a_job_reads(tmp_path, monkeypatch, failure):
+    run = F2RUN if failure != "undated" else "Developer/cuteafd/peerswarm.state/work/data/fitq2-run-test"
+    w = build_fitq2_world(tmp_path, monkeypatch, run=run)
+    with pytest.raises(Crash):
+        crash_after_on(w, "hub")
+    if failure == "active-job":
+        monkeypatch.setattr(post, "current_jobs", lambda: [dict(
+            id=7, status="running", unit_name="other.service", command=f"reader {w.run}/root/journal")])
+        reason = "active job"
+    elif failure in ("run-root-row", "outside-out"):
+        path = w.record / "release.json"
+        record = json.loads(path.read_text())
+        target = w.root if failure == "run-root-row" else w.run / "sha256"
+        kind = "run-root" if failure == "run-root-row" else "package"
+        if failure == "outside-out":
+            record["output"] = record["run_packages"][F2NAME]["output"] = str(target)
+        record["removals"] = [dict(kind=kind, path=str(target), trash=str(release.trash_of(target)), status="planned",
+                                   entries=0, bytes=0)]
+        path.write_text(json.dumps(record))
+        reason = "not a path this run owns|does not name this package"
+    else:
+        reason = "not a path this run owns"
+    with pytest.raises(ValueError, match=reason):
+        w.make().run()
+    assert w.package.is_dir() and w.other.is_dir() and w.root.is_dir() and (w.run / "sha256").is_dir()
+
+
+def test_a_package_that_is_not_fitq2_is_still_never_removed_from_work_data(tmp_path, monkeypatch):
+    w = build_fitq2_world(tmp_path, monkeypatch)
+    (w.package / "cuteafd.json").write_text('{"schema": "cuteafd-mc-v1"}\n')
+    w.card.write_text(F2CARD.replace("- fitq\n", "- exl3\n- fitq\n"))
+
+    def run_verify(subject):
+        report = dict(status="loader-pending", loader="not run", output=str(subject.output), heldout=[{"ok": 1}],
+                      package={"ok": 1}, golden_decode=[{"ok": 1}],
+                      inventory=publish.inventory(subject.output, subject.baseline))
+        (subject.receipts / "verification.json").write_text(json.dumps(report))
+
+    with pytest.raises(release.Refused, match="not a path this run owns"):
+        w.make(run_verify=run_verify).run()
+    assert json.loads((w.record / "release.json").read_text())["fitq2"] is False
+    assert w.package.is_dir() and w.other.is_dir() and w.root.is_dir()
+
+
+@pytest.mark.parametrize("card", ["no-fitq2-tag", "fitqp", "mc-suffix", "no-loader", "no-fidelity"])
+def test_a_fitq2_card_without_the_fitq2_fields_is_refused(fitq2_world, card):
+    w = fitq2_world
+    text = {"no-fitq2-tag": F2CARD.replace("- fitq2\n", ""),
+            "fitqp": F2CARD + "\nSiblings: Model-FITQp-K3-4M3P25-MC.\n",
+            "mc-suffix": F2CARD.replace("# Model FITQ2 3bpw", "# Model-FITQ2-3bpw-MC"),
+            "no-loader": F2CARD.replace("CuteAFD's FITQ 2.0 loader", "a loader"),
+            "no-fidelity": F2CARD.replace("Engine fidelity is not measured yet.", "")}[card]
+    w.card.write_text(text)
+    with pytest.raises(release.Refused, match={"no-fitq2-tag": "fitq2", "fitqp": "never.*FITQp", "mc-suffix": "never -MC",
+                                               "no-loader": "FITQ 2.0 loader", "no-fidelity": "FITQ 2.0 loader"}[card]):
+        w.make().run()
+    assert not (w.package / "README.md").exists() and not w.api.adds

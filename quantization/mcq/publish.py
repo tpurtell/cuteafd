@@ -22,6 +22,9 @@ checkout root, with the gate venv, which has the pinned hub::
 Repositories are public: a repository that exists and is private is refused.
 ``python -m quantization.mcq release`` runs this step with the rest of the release.
 
+A FITQ 2.0 package (``cuteafd.json`` schema ``cuteafd-fitq-v1``) is verified by the run's ``verify-fitq2.json``
+instead (``require_fitq2_verified``): ``mcq verify`` does not cover FITQ 2.0, and no GPU is needed.
+
 --root is the MCQ run root: it must hold the verification.json of this package with every package check passed; the loader check (``verify --planner``) is not required, and the receipt records whether it ran (run verify with --baseline FILE: it records every file's size and sha256, weights from the baseline; publish recomputes them and refuses any added, missing or changed file; a report without an inventory needs verify re-run) (publish state and receipt go under root/publish). Run it detached (``peerswarm job run --host maxq``), and repeat the same command
 to resume; ``HF_HUB_OFFLINE`` must be unset.
 """
@@ -134,7 +137,10 @@ def require_verified(root, output, baseline, ignore=IGNORE_PATTERNS):
     """The run root holds a verification of exactly this package with every package check passed:
     the same files, sizes, non-weight sha256s and weight baseline sha256s. The loader check is not
     required; a report that says a loader ran must also say it passed. Returns the verification
-    status and the loader's state for the receipt."""
+    status and the loader's state for the receipt. A FITQ 2.0 package is held to its run's
+    ``verify-fitq2.json`` instead (``require_fitq2_verified``), never to a ``verification.json``."""
+    if fitq2_package(output):
+        return require_fitq2_verified(root, output, baseline, ignore)
     path = Path(root) / "verification.json"
     report = json.loads(path.read_text()) if path.is_file() else {}
     status, loader = report.get("status"), report.get("loader", "not run")
@@ -152,6 +158,106 @@ def require_verified(root, output, baseline, ignore=IGNORE_PATTERNS):
         raise ValueError("the package differs from the one verified (re-run verify with --baseline): "
                          f"{changed[:4] or 'no recorded inventory'}")
     return dict(status=status, loader="passed" if status == "passed" else "not run")
+
+
+FITQ2_SCHEMA = "cuteafd-fitq-v1"         # ``fitq2.ADDENDUM_SCHEMA`` (fitq2 imports numpy; publish does not)
+FITQ2_RECEIPT = "verify-fitq2.json"      # ``cli.FITQ2_RECEIPT``: under the package's receipts, written by the MCQ run
+FITQ2_MANIFEST, FITQ2_ADDENDUM, INDEX = "fitq_manifest.json", "cuteafd.json", "model.safetensors.index.json"
+CARD = "README.md"                       # written by ``release``'s card step after the run's verify
+
+
+def _document(path, what):
+    try:
+        document = json.loads(Path(path).read_text())
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{what} {path} is not readable JSON: {error}") from None
+    if not isinstance(document, dict):
+        raise ValueError(f"{what} {path} is not a JSON object")
+    return document
+
+
+def fitq2_package(output):
+    """The package is a FITQ 2.0 checkpoint: its ``cuteafd.json`` names the FITQ 2.0 addendum schema."""
+    path = Path(output) / FITQ2_ADDENDUM
+    return path.is_file() and _document(path, "the addendum").get("schema") == FITQ2_SCHEMA
+
+
+def require_fitq2_verified(root, output, baseline, ignore=IGNORE_PATTERNS):
+    """The receipts root ``root`` (``RUN_ROOT/packages/NAME``) holds the run's passed ``verify-fitq2.json`` of exactly
+    this package, and nothing in the package changed since. Fails closed on any of:
+
+    - the report: status ``passed``, its ``name`` the package directory's name, its ``output`` this package;
+    - the weights: the index and the manifest's ``meta.shards`` name the same files, each the size the manifest
+      records, and their count and total are the report's ``shards`` and ``bytes``;
+    - ``weights_sha256``: the report, the manifest, ``cuteafd.json`` (``base``) and ``run.json`` agree;
+    - ``run.json`` (``RUN_ROOT/run.json``): a complete run whose row for this package names these receipts and this
+      output, says ``verify_fitq2: passed`` and records the same weight file count and bytes;
+    - no package file but ``README.md`` (the release's card) is newer than the report;
+    - the baseline (the LFS ids ``publish`` uploads by) names exactly the package's files, and each weight file's
+      sha256 there is the one the writer recorded in the manifest.
+
+    Returns the verification for the publish receipt."""
+    root, output = Path(root).resolve(), Path(output).resolve()
+    path = root / FITQ2_RECEIPT
+
+    def refuse(why):
+        raise ValueError(f"publish needs the run's passed verify-fitq2 of exactly this FITQ 2.0 package ({path}): {why}")
+
+    if not path.is_file():
+        refuse("no report")
+    report = _document(path, "the verify-fitq2 report")
+    if report.get("status") != "passed":
+        refuse(f"status {report.get('status')!r}")
+    if report.get("name") != output.name:
+        refuse(f"it names the package {report.get('name')!r}, not {output.name!r}")
+    if not isinstance(report.get("output"), str) or Path(report["output"]).resolve() != output:
+        refuse(f"it verified {report.get('output')!r}, not {output}")
+    meta = _document(output / FITQ2_MANIFEST, "the manifest").get("meta")
+    shards = meta.get("shards") if isinstance(meta, dict) else None
+    if not (isinstance(shards, list) and shards and all(isinstance(row, dict) and isinstance(row.get("file"), str)
+                                                        and type(row.get("bytes")) is int for row in shards)):
+        refuse("the manifest has no meta.shards with file and bytes")
+    weight_map = _document(output / INDEX, "the index").get("weight_map")
+    files = [row["file"] for row in shards]
+    if not isinstance(weight_map, dict) or sorted(set(weight_map.values())) != sorted(files) or len(set(files)) != len(files):
+        refuse(f"the index and the manifest name other weight files: {sorted(set(files) ^ set((weight_map or {}).values()))[:4]}")
+    for row in shards:
+        weight = output / row["file"]
+        if weight.is_symlink() or not weight.is_file() or weight.stat().st_size != row["bytes"]:
+            refuse(f"{row['file']} is not a regular file of the {row['bytes']} bytes the manifest records")
+    count, total = len(shards), sum(row["bytes"] for row in shards)
+    if count != report.get("shards") or total != report.get("bytes"):
+        refuse(f"the package has {count} weight files of {total} bytes, the report {report.get('shards')!r} of "
+               f"{report.get('bytes')!r}")
+    addendum = _document(output / FITQ2_ADDENDUM, "the addendum")
+    run_path = root.parent.parent / "run.json"
+    run = _document(run_path, "the run result") if run_path.is_file() else {}
+    row = (run.get("packages") or {}).get(output.name)
+    if run.get("status") != "complete" or not isinstance(row, dict):
+        refuse(f"{run_path} is not a complete run with this package")
+    digests = (report.get("weights_sha256"), meta.get("weights_sha256"),
+               (addendum.get("base") or {}).get("weights_sha256"), row.get("weights_sha256"))
+    if len(set(digests)) != 1 or not re.fullmatch(r"[0-9a-f]{64}", str(digests[0])):
+        refuse(f"weights_sha256 differs between the report, the manifest, cuteafd.json and run.json: {digests}")
+    if (row.get("verify_fitq2") != "passed" or not isinstance(row.get("receipts"), str)
+            or Path(row["receipts"]).resolve() != root or not isinstance(row.get("output"), str)
+            or Path(row["output"]).resolve() != output or row.get("weight_files") != count
+            or row.get("weight_bytes") != total):
+        refuse(f"run.json's row for {output.name} is not this package's passed verify-fitq2 ({count} files, {total} bytes)")
+    verified_at = path.stat().st_mtime_ns
+    present = package_files(output, ignore)
+    newer = sorted(name for name, entry in present.items() if name != CARD and entry.stat().st_mtime_ns > verified_at)
+    if newer:
+        refuse(f"package files changed after it: {newer[:4]}")
+    recorded = read_baseline(baseline)
+    if set(recorded) != set(present):
+        refuse(f"the baseline {baseline} names other files than the package: {sorted(set(recorded) ^ set(present))[:4]}")
+    differ = [row["file"] for row in shards if recorded.get(row["file"]) != row.get("sha256")]
+    if differ:
+        refuse(f"the baseline's sha256 of {differ[:4]} is not the one the manifest records")
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    return dict(status="passed", loader="not run", check="verify-fitq2", report=str(path), report_sha256=digest)
 
 
 def publish(output, repo, baseline, root, *, options=None, api=None, ignore=IGNORE_PATTERNS):
