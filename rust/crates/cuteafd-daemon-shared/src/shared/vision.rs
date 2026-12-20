@@ -14,6 +14,7 @@ mod read_transform;
 pub use read_transform::ReadTransform;
 pub mod mistral;
 mod qwen;
+mod ling;
 pub mod local;
 pub mod still;
 pub mod remote;
@@ -23,6 +24,7 @@ pub mod pcm_audio;
 pub mod push;
 
 use cuteafd_core::DType;
+use cuteafd_loader_ling3::families::ling3::vision::LING_STILL;
 use cuteafd_ffi::vision::{NativeVision, VisionBlock, VisionLedger, VisionSpec, NO_VISION_OFFSET};
 use cuteafd_loader_io::{read_safetensors_metadata, SafetensorsTensorMetadata};
 use serde::Deserialize;
@@ -205,6 +207,10 @@ impl TowerSpec {
     }
 }
 fn tower_catalog(snapshot: &Path, prefix: &str) -> Result<BTreeMap<String, (PathBuf, SafetensorsTensorMetadata)>> {
+    tower_catalog_matching(snapshot, |name| name.starts_with(prefix))
+}
+fn tower_catalog_matching(snapshot: &Path, owns: impl Fn(&str) -> bool)
+    -> Result<BTreeMap<String, (PathBuf, SafetensorsTensorMetadata)>> {
     let mut files = BTreeSet::new();
     let index_path = snapshot.join("model.safetensors.index.json");
     if index_path.exists() {
@@ -213,7 +219,7 @@ fn tower_catalog(snapshot: &Path, prefix: &str) -> Result<BTreeMap<String, (Path
         .as_object()
         .ok_or_else(|| VisionError::Unsupported("safetensors weight_map absent".into()))?;
         for (name, file) in map {
-        if name.starts_with(prefix) {
+        if owns(name) {
             let file = file.as_str().ok_or_else(|| {
             VisionError::Unsupported(format!("invalid file for {name}"))
             })?;
@@ -243,7 +249,7 @@ fn tower_catalog(snapshot: &Path, prefix: &str) -> Result<BTreeMap<String, (Path
         for metadata in read_safetensors_metadata(&path)
         .map_err(|e| VisionError::Unsupported(e.to_string()))?
         {
-        if metadata.name.starts_with(prefix) {
+        if owns(&metadata.name) {
             let name = metadata.name.clone();
             if tensors
             .insert(name.clone(), (path.clone(), metadata))
@@ -304,7 +310,7 @@ impl TowerSpec {
         use cuteafd_loader_io::media::ImageFamily;
         if let Some(family)=self.family {return family;}
         match self.native.reserved {
-            2 => ImageFamily::Qwen,
+            2 | LING_STILL => ImageFamily::Qwen,
             3 => ImageFamily::GlmFlash,
             5 => ImageFamily::Muse,
             6 => ImageFamily::Inkling2,
@@ -428,6 +434,7 @@ impl TowerSpec {
         }).collect();
         let family = match self.image_family() {
             cuteafd_loader_io::media::ImageFamily::Mimo => "mimo_v2",
+            cuteafd_loader_io::media::ImageFamily::Qwen if self.native.reserved == LING_STILL => "ling3",
             cuteafd_loader_io::media::ImageFamily::Qwen => "qwen4",
             cuteafd_loader_io::media::ImageFamily::GlmFlash => "glm5_flash",
             cuteafd_loader_io::media::ImageFamily::Muse => "muse_spark",

@@ -1,0 +1,188 @@
+//! Ling's still-image tower has a separate top-level projector. Mount and
+//! push use the same packed offsets for both prefixes and the rotary table.
+use super::*;
+use cuteafd_loader_ling3::families::ling3::vision::{
+    LingVisionPlan, VisionReadTransform, is_vision_tensor,
+};
+
+impl TowerSpec {
+    /// Explicit qualification path for VitRuntime::load and push::Contribution.
+    /// Keep out of from_snapshot until Ling positions and serving are qualified.
+    pub fn ling_still(snapshot: &Path, max_tokens: usize) -> Result<Self> {
+        let cfg = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
+        let mut tensors = tower_catalog_matching(snapshot, is_vision_tensor)?;
+        let plan = LingVisionPlan::from_headers(&cfg, tensors.values().map(|(_, m)| m), max_tokens)
+            .map_err(|e| VisionError::Unsupported(format!("{e:#}")))?;
+        let native = plan
+            .descriptor()
+            .map_err(|e| VisionError::Unsupported(format!("{e:#}")))?;
+        let mut reads = Vec::with_capacity(plan.reads.len());
+        for read in plan.reads {
+            let name = &read.metadata.name;
+            let (path, _) = tensors.remove(name).ok_or_else(|| {
+                VisionError::Unsupported(format!("missing Ling source for {name}"))
+            })?;
+            let view = plan.weights.view(name).ok_or_else(|| {
+                VisionError::Unsupported(format!("missing Ling arena view for {name}"))
+            })?;
+            let transform = match read.transform {
+                VisionReadTransform::DirectBf16 => ReadTransform::Direct,
+                VisionReadTransform::VectorF32 => ReadTransform::Bf16ToF32,
+            };
+            if transform.resident_bytes(&read.metadata)? != view.bytes() {
+                return Err(VisionError::Unsupported(format!(
+                    "Ling resident extent mismatch for {name}"
+                )));
+            }
+            reads.push(TensorRead {
+                path,
+                metadata: read.metadata,
+                destination: view.offset(),
+                transform,
+            });
+        }
+        // Read each shard once, even if the projector is stored separately.
+        reads.sort_unstable_by(|a, b| {
+            a.path
+                .cmp(&b.path)
+                .then(a.metadata.byte_offset.cmp(&b.metadata.byte_offset))
+        });
+        let frequencies = native.head_dim as usize / 4;
+        let table = ConstantRegion::fp32(
+            "rotary.inv_freq",
+            native.inv_freq,
+            (0..frequencies).map(|i| axial_frequency(i, frequencies)),
+            "f32 reciprocal pow(theta=10000,index/18)",
+            "Ling still vision rotary inverse frequencies",
+        );
+        Self::from_parts_with_constants(native, reads, vec![table])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuteafd_loader_placement::plan::testing::{t, write_safetensors};
+
+    #[test]
+    fn ling_push_uses_projector_and_tower_shards_without_text() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        std::fs::write(
+            root.join("config.json"),
+            include_bytes!("../../../../cuteafd-loader/src/families/ling3/fixtures/config.json"),
+        )?;
+        let header: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/src/families/ling3/fixtures/official-vision-headers.json"
+        ))?;
+        let regions = header["regions"].as_array().unwrap();
+        let mut shards = BTreeMap::<&str, Vec<_>>::new();
+        let mut index = BTreeMap::new();
+        index.insert(
+            "model.language_model.embed_tokens.weight",
+            "unavailable-text.safetensors",
+        );
+        for r in regions {
+            let name = r["name"].as_str().unwrap();
+            let shape: Vec<usize> = serde_json::from_value(r["shape"].clone())?;
+            let file = if name.starts_with("linear_proj.") {
+                "external.safetensors"
+            } else {
+                "vision.safetensors"
+            };
+            index.insert(name, file);
+            shards
+                .entry(file)
+                .or_default()
+                .push(t(name, "BF16", &shape));
+        }
+        for (file, tensors) in shards {
+            write_safetensors(&root.join(file), &tensors);
+        }
+        std::fs::write(
+            root.join("model.safetensors.index.json"),
+            serde_json::to_vec(&serde_json::json!({"weight_map":index}))?,
+        )?;
+        let spec = TowerSpec::ling_still(root, 4096)?;
+        assert_eq!(spec.reads.len(), 333);
+        assert_eq!(
+            spec.image_family(),
+            cuteafd_loader_io::media::ImageFamily::Qwen
+        );
+        let reads: BTreeMap<_, _> = spec
+            .reads
+            .iter()
+            .map(|r| (r.metadata.name.as_str(), r))
+            .collect();
+        for r in regions {
+            let read = reads[r["name"].as_str().unwrap()];
+            assert_eq!(
+                read.destination,
+                r["proposed_offset"].as_u64().unwrap() as usize
+            );
+            assert_eq!(
+                read.transform.resident_bytes(&read.metadata)?,
+                r["proposed_resident_bytes"].as_u64().unwrap() as usize
+            );
+        }
+        assert_eq!(spec.native.weight_bytes, 903_927_880);
+        super::super::constants::assert_original_table(&spec);
+        super::super::push::tests::assert_vision_plan(root, &spec);
+        assert!(TowerSpec::from_snapshot(root, 4096).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUTEAFD_LING_VISION_SNAPSHOT and CUTEAFD_VISION_LIBRARY, no GPU"]
+    fn ling_mount_streams_official_weights_into_native_offsets() -> anyhow::Result<()> {
+        use std::os::unix::fs::FileExt;
+        let root = PathBuf::from(std::env::var("CUTEAFD_LING_VISION_SNAPSHOT")?);
+        let library = PathBuf::from(std::env::var("CUTEAFD_VISION_LIBRARY")?);
+        let spec = TowerSpec::ling_still(&root, 4096)?;
+        let ledger = NativeVision::required(&library, &spec.native)?;
+        assert_eq!(ledger.total_bytes(), 1_695_081_800);
+        let mut reads = spec.reads.iter();
+        let mut consumed = 0;
+        let mut current = reads.next();
+        let mut table_uploaded = false;
+        spec.stream_weights(TowerSpec::UPLOAD_CHUNK_BYTES, |offset, bytes| {
+            assert!(bytes.len() <= TowerSpec::UPLOAD_CHUNK_BYTES);
+            let Some(read) = current else {
+                assert!(!table_uploaded);
+                assert_eq!(offset, spec.native.inv_freq);
+                assert_eq!(bytes, &*spec.constant_regions()[0].bytes);
+                table_uploaded = true;
+                return Ok(());
+            };
+            assert_eq!(offset as usize, read.destination + consumed);
+            let file = File::open(&read.path)?;
+            let mut source = [0u8; 2];
+            let vector = read.metadata.shape.len() == 1;
+            let stride = if vector { 4 } else { 2 };
+            for at in [0, bytes.len() - stride] {
+                file.read_exact_at(
+                    &mut source,
+                    read.metadata.byte_offset + ((consumed + at) / stride * 2) as u64,
+                )?;
+                if vector {
+                    assert_eq!(&bytes[at..at + 4], &[0, 0, source[0], source[1]]);
+                } else {
+                    assert_eq!(&bytes[at..at + 2], &source);
+                }
+            }
+            consumed += bytes.len();
+            if consumed == read.transform.resident_bytes(&read.metadata)? {
+                current = reads.next();
+                consumed = 0;
+            }
+            Ok(())
+        })?;
+        assert!(table_uploaded);
+        // Refuse insufficient admission before preparing a CUDA owner.
+        assert!(
+            matches!(VitRuntime::load(spec, &library, 0, ledger.total_bytes() - 1),
+            Err(VisionError::Unsupported(reason)) if reason.contains("tower admission needs"))
+        );
+        Ok(())
+    }
+}

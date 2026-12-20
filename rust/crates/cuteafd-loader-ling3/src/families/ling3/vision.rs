@@ -12,10 +12,13 @@ use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+/// Native profile ID shared with LING_STILL in vision_qwen.cuh.
+pub const LING_STILL: u32 = 8;
 pub const MAX_MERGED_ROWS: usize = 4096;
 const HIDDEN: usize = 1152;
 const INTERMEDIATE: usize = 4304;
 const MERGE_WIDTH: usize = 4 * HIDDEN;
+const PROJECTOR_HIDDEN: usize = 4096;
 const OUTPUT_WIDTH: usize = 4096;
 const CHUNK: usize = 4096;
 const BLAS_BYTES: usize = 4 * 1024 * 1024;
@@ -72,14 +75,18 @@ impl LingVisionPlan {
         Ok(spec)
     }
 
-    fn descriptor(&self) -> Result<VisionSpec> {
+    /// Header-only descriptor for planning mounted and pushed uploads.
+    /// Device owners must still query the native library before allocation.
+    pub fn descriptor(&self) -> Result<VisionSpec> {
         // The fixed native profile implies these operations without a generic
         // tower extension. Reject a plan whose semantics would be lost.
         ensure!(
             self.merger_norm.kind == 1
                 && self.projector.kind == 1
                 && self.projector.activation == 1
-                && self.projector.hidden_width == OUTPUT_WIDTH as u32
+                && self.projector.input_width == MERGE_WIDTH as u32
+                && self.projector.hidden_width == PROJECTOR_HIDDEN as u32
+                && self.projector.output_width == OUTPUT_WIDTH as u32
                 && self.projector.reserved == 0,
             "Ling still tower requires LayerNorm and a 4096-wide exact GELU projector"
         );
@@ -92,7 +99,7 @@ impl LingVisionPlan {
         };
         let mut spec = VisionSpec {
             abi_version: 2,
-            reserved: 8, // LING_STILL in vision_qwen.cuh
+            reserved: LING_STILL,
             max_tokens: u32::try_from(self.max_output_rows)?,
             output_width: self.projector.output_width,
             weight_bytes: u64::try_from(self.weights.bytes())?,
@@ -252,7 +259,7 @@ impl LingVisionPlan {
             activation: 1,
             reserved: 0,
             input_width: MERGE_WIDTH as u32,
-            hidden_width: OUTPUT_WIDTH as u32,
+            hidden_width: PROJECTOR_HIDDEN as u32,
             output_width: OUTPUT_WIDTH as u32,
             fc1: offset("linear_proj.0.weight")?,
             fc1_bias: offset("linear_proj.0.bias")?,
@@ -309,12 +316,12 @@ fn tensor_shapes() -> Vec<(String, Vec<usize>)> {
         ("model.visual.merger.norm.bias".into(), vec![HIDDEN]),
         (
             "linear_proj.0.weight".into(),
-            vec![OUTPUT_WIDTH, MERGE_WIDTH],
+            vec![PROJECTOR_HIDDEN, MERGE_WIDTH],
         ),
-        ("linear_proj.0.bias".into(), vec![OUTPUT_WIDTH]),
+        ("linear_proj.0.bias".into(), vec![PROJECTOR_HIDDEN]),
         (
             "linear_proj.2.weight".into(),
-            vec![OUTPUT_WIDTH, OUTPUT_WIDTH],
+            vec![OUTPUT_WIDTH, PROJECTOR_HIDDEN],
         ),
         ("linear_proj.2.bias".into(), vec![OUTPUT_WIDTH]),
     ]);
@@ -344,8 +351,8 @@ fn tower_scratch(rows: usize) -> Result<WeightArenaLayout> {
         ("proj", CHUNK * HIDDEN * 4),
         ("gu", CHUNK * INTERMEDIATE * 4),
         ("mlp", CHUNK * INTERMEDIATE * 2),
-        ("fc1", CHUNK * OUTPUT_WIDTH * 4),
-        ("gelu", CHUNK * OUTPUT_WIDTH * 2),
+        ("fc1", CHUNK * PROJECTOR_HIDDEN * 4),
+        ("gelu", CHUNK * PROJECTOR_HIDDEN * 2),
         ("fc2", CHUNK * OUTPUT_WIDTH * 4),
         ("rgb", n * 16 * 16 * 3),
         ("lut", 3 * 256 * 4),
@@ -614,6 +621,12 @@ mod tests {
         assert!(unsupported.descriptor().is_err());
         unsupported.projector.activation = 1;
         unsupported.projector.hidden_width = 4608;
+        assert!(unsupported.descriptor().is_err());
+        unsupported.projector.hidden_width = PROJECTOR_HIDDEN as u32;
+        unsupported.projector.input_width = 4096;
+        assert!(unsupported.descriptor().is_err());
+        unsupported.projector.input_width = MERGE_WIDTH as u32;
+        unsupported.projector.output_width = 2560;
         assert!(unsupported.descriptor().is_err());
         // Independent tower tensors never appear in the text target arena.
         use crate::families::ling3::weights;
