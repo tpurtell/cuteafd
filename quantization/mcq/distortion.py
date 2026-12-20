@@ -137,8 +137,10 @@ def table(device, *, count=BLOCKS, keep=None, codes=None):
 
 def load(path=TABLE):
     """The checked-in table: ``{code: nmse}`` for every trellis code. Refused if a code is missing or not a positive
-    finite number below 1, or if it was measured with another encoder than the one a run uses: another pinned fork
-    revision or another beam (``encode.FITQ_BEAM``). Re-measure then: ``python3 -m mcq.distortion``."""
+    finite number below 1, if it was measured with another encoder than the one a run uses (another pinned fork
+    revision or another beam, ``encode.FITQ_BEAM``), or on fewer tiles than the production sample (``BLOCKS`` blocks of
+    ``INPUTS`` inputs: 4096 tiles a code). Re-measure then: ``python3 -m mcq.distortion``. A smaller run is a
+    diagnostic: it writes elsewhere and allocation never reads it."""
     from . import encode, fork
     path = Path(path)
     document = json.loads(path.read_text())
@@ -149,6 +151,14 @@ def load(path=TABLE):
     if measured != pinned:
         raise ValueError(f"{path} was measured with GPTQModel {measured[0]} at beam {measured[1]}, but this checkout "
                          f"encodes with GPTQModel {pinned[0]} at beam {pinned[1]}: re-measure it with "
+                         "python3 -m mcq.distortion --device cuda:0 --out " + str(path) + " (from quantization/)")
+    sample = document.get("measured", {})
+    size = (sample.get("blocks"), sample.get("inputs"), sample.get("tiles"))
+    production = (BLOCKS, INPUTS, BLOCKS * INPUTS // 16)
+    if not (type(size[0]) is int and size[0] >= BLOCKS and size[1] == INPUTS and size[2] == size[0] * INPUTS // 16):
+        raise ValueError(f"{path} was measured on {size[0]} blocks of {size[1]} inputs ({size[2]} tiles a code); "
+                         f"allocation needs the production sample of at least {production[0]} blocks of "
+                         f"{production[1]} inputs ({production[2]} tiles a code): re-measure it with "
                          "python3 -m mcq.distortion --device cuda:0 --out " + str(path) + " (from quantization/)")
     constants = {code: row["nmse"] for code, row in document["codes"].items()}
     missing = sorted(set(trellis_codes()) - set(constants))
@@ -172,6 +182,9 @@ def main(argv=None):
     parser.add_argument("--codes", nargs="*")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
+    if args.blocks < BLOCKS and args.out.resolve() == TABLE.resolve():
+        parser.error(f"--blocks {args.blocks} is a diagnostic run: the checked-in table needs at least {BLOCKS} "
+                     "blocks; write it elsewhere with --out")
     document = table(args.device, count=args.blocks, codes=args.codes)
     args.out.write_text(json.dumps(document, indent=1, sort_keys=False) + "\n")
     print(json.dumps({code: row["nmse"] for code, row in document["codes"].items()}, indent=1))

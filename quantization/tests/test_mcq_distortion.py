@@ -85,6 +85,33 @@ def test_a_table_from_another_encoder_is_refused(tmp_path, monkeypatch):
         distortion.load(path)
 
 
+def test_a_table_below_the_production_sample_is_refused(tmp_path, monkeypatch, capsys):
+    """Review #3811: a diagnostic run (``--blocks 1``) never drives allocation, and never overwrites the checked-in
+    table; it still writes elsewhere."""
+    for measured, match in ((dict(blocks=1, tiles=32), r"measured on 1 blocks of 512 inputs \(32 tiles a code\); "
+                                                       r"allocation needs the production sample of at least 128 "
+                                                       r"blocks of 512 inputs \(4096 tiles a code\): re-measure"),
+                            (dict(inputs=256), "at least 128 blocks of 512 inputs"),
+                            (dict(tiles=4095), "4095 tiles a code"), (dict(blocks=None), "measured on None blocks")):
+        document = json.loads(distortion.TABLE.read_text())
+        document["measured"].update(measured)
+        (tmp_path / "t.json").write_text(json.dumps(document))
+        with pytest.raises(ValueError, match=match):
+            distortion.load(tmp_path / "t.json")
+    document = json.loads(distortion.TABLE.read_text())
+    document["measured"].update(blocks=256, tiles=8192)                       # a larger sample is fine
+    (tmp_path / "t.json").write_text(json.dumps(document))
+    assert distortion.load(tmp_path / "t.json") == distortion.load()
+    monkeypatch.setattr(distortion, "table", lambda *args, **kwargs: pytest.fail("measured"))
+    with pytest.raises(SystemExit) as stopped:
+        distortion.main(["--device", "cpu", "--blocks", "1", "--out", str(distortion.TABLE)])
+    assert stopped.value.code == 2 and "diagnostic run" in capsys.readouterr().err
+    small = dict(json.loads(distortion.TABLE.read_text()), measured=dict(blocks=1))
+    monkeypatch.setattr(distortion, "table", lambda device, count, codes: small)
+    distortion.main(["--device", "cpu", "--blocks", "1", "--out", str(tmp_path / "small.json")])
+    assert json.loads((tmp_path / "small.json").read_text())["measured"] == {"blocks": 1}
+
+
 def test_a_count_that_is_not_positive_is_refused_before_any_encode(tmp_path, monkeypatch, capsys):
     """Review #3808: no empty sample, no NaN table, no backend error: an argument error first."""
     def never(*args, **kwargs):
