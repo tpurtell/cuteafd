@@ -671,6 +671,8 @@ pub struct RoutedTierStaging {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RoutedLayerStaging {
     pub layer_prefix: String,
+    /// True when planned for an SM121 Spark worker rank, false when planned for an SM120 RTX rank.
+    pub spark: bool,
     pub world: usize,
     pub rank: usize,
     pub experts: usize,
@@ -1002,13 +1004,44 @@ pub fn plan_routed_layer_staging(
     layer_prefix: &str,
     world: usize,
     rank: usize,
-    _spark: bool,
+    spark: bool,
+    a8: bool,
+    tile_order: ExpertTileOrder,
+) -> Result<RoutedLayerStaging> {
+    plan_routed_layer_staging_ep(
+        view,
+        layer_prefix,
+        world,
+        rank,
+        1,
+        0,
+        spark,
+        a8,
+        tile_order,
+    )
+}
+
+/// Plan the exact executable resident layout for one routed FITQ 2.0 MoE layer on an
+/// `EP × TP` partition (`routed_tp = world`, `tp_rank = rank`, `ep_groups`, `ep_rank`).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_routed_layer_staging_ep(
+    view: &CheckpointView,
+    layer_prefix: &str,
+    world: usize,
+    rank: usize,
+    ep_groups: usize,
+    ep_rank: usize,
+    spark: bool,
     a8: bool,
     tile_order: ExpertTileOrder,
 ) -> Result<RoutedLayerStaging> {
     ensure!(
         world > 0 && rank < world,
         "invalid FITQ 2.0 routed rank {rank} for world {world}"
+    );
+    ensure!(
+        ep_groups > 0 && ep_rank < ep_groups,
+        "invalid FITQ 2.0 routed EP rank {ep_rank} for ep_groups {ep_groups}"
     );
     let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
     if a8 {
@@ -1092,11 +1125,18 @@ pub fn plan_routed_layer_staging(
         !by_expert.is_empty(),
         "no active FITQ 2.0 routed experts found for layer {layer_prefix}"
     );
-    let experts = by_expert.len();
+    let total_experts = by_expert.len();
     ensure!(
-        (1..=1024).contains(&experts) && by_expert.keys().copied().eq(0..experts),
-        "{layer_prefix}: routed experts must be contiguous 0..{experts}"
+        (1..=1024).contains(&total_experts) && by_expert.keys().copied().eq(0..total_experts),
+        "{layer_prefix}: routed experts must be contiguous 0..{total_experts}"
     );
+    ensure!(
+        total_experts % ep_groups == 0,
+        "{layer_prefix}: routed experts {total_experts} does not divide ep_groups {ep_groups}"
+    );
+    let experts = total_experts / ep_groups;
+    let expert_start = ep_rank * experts;
+    let expert_end = expert_start + experts;
 
     let pair = fitq2_routed_pair(&codes_seen)?;
     let tiers_markers: Vec<usize> = pair.to_vec();
@@ -1183,7 +1223,9 @@ pub fn plan_routed_layer_staging(
         } else {
             expected_dims = Some((hidden, global_intermediate));
         }
-        parsed_experts.push((expert, fc1, down));
+        if (expert_start..expert_end).contains(&expert) {
+            parsed_experts.push((expert - expert_start, fc1, down));
+        }
     }
 
     let gated = expected_gated.unwrap();
@@ -1625,6 +1667,7 @@ pub fn plan_routed_layer_staging(
 
     let plan = RoutedLayerStaging {
         layer_prefix: layer_prefix.to_owned(),
+        spark,
         world,
         rank,
         experts,
@@ -2640,6 +2683,7 @@ mod tests {
                 plan_routed_staging(&view, 2, 1, true, false, ExpertTileOrder::InputMajor)?;
             assert_eq!(staged.len(), 1);
             let l0 = &staged["layers.0"];
+            assert!(l0.spark);
             assert!(!l0.gated);
             assert!(!l0.arena_regions.iter().any(|(n, _)| n == "gate_suh"));
             assert_eq!(l0.tiers.len(), 2);
@@ -2649,6 +2693,40 @@ mod tests {
             assert_eq!(l0.tiers[1].srow_header_bytes, FITQ_Q_SROW_HEADER_BYTES);
             assert_eq!(l0.matrix_bytes, spark_slices["layers.0"]);
             l0.verify_accounting()?;
+
+            // EP2 x TP2 partitions the 2 experts across 2 EP groups while keeping the layer's canonical pair.
+            let ep0 = plan_routed_layer_staging_ep(
+                &view,
+                "layers.0",
+                2,
+                1,
+                2,
+                0,
+                true,
+                false,
+                ExpertTileOrder::InputMajor,
+            )?;
+            let ep1 = plan_routed_layer_staging_ep(
+                &view,
+                "layers.0",
+                2,
+                1,
+                2,
+                1,
+                true,
+                false,
+                ExpertTileOrder::InputMajor,
+            )?;
+            assert!(ep0.spark && ep1.spark);
+            assert_eq!((ep0.experts, ep1.experts), (1, 1));
+            assert_eq!((ep0.tiers[0].marker, ep0.tiers[1].marker), (FITQ_Q3K2P5 as u32, FITQ_Q2K3P5 as u32));
+            assert_eq!((ep1.tiers[0].marker, ep1.tiers[1].marker), (FITQ_Q3K2P5 as u32, FITQ_Q2K3P5 as u32));
+            assert!(ep0.projections.iter().all(|p| p.record_name.contains(".experts.0.")));
+            assert!(ep1.projections.iter().all(|p| p.record_name.contains(".experts.1.")));
+            ep0.verify_accounting()?;
+            ep1.verify_accounting()?;
+            assert!(plan_routed_layer_staging_ep(&view, "layers.0", 2, 1, 3, 0, true, false, ExpertTileOrder::InputMajor).is_err());
+            assert!(plan_routed_layer_staging_ep(&view, "layers.0", 2, 1, 2, 2, true, false, ExpertTileOrder::InputMajor).is_err());
 
             // Explicit MTP `layer_prefix = "mtp_layers.0"` succeeds while `plan_routed_staging` skipped it.
             let mtp = plan_routed_layer_staging(
@@ -2660,6 +2738,7 @@ mod tests {
                 false,
                 ExpertTileOrder::InputMajor,
             )?;
+            assert!(!mtp.spark);
             assert!(!mtp.gated);
             assert_eq!(mtp.experts, 2);
             assert_eq!(mtp.local_intermediate, 256);

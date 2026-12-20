@@ -1,4 +1,5 @@
 use super::*;
+use cuteafd_core::SparkSlice;
 
 #[test]
 fn changed_worker_placement_is_rejected_before_plan_upload() -> Result<()> {
@@ -277,7 +278,7 @@ pub fn coordinator_suffix(
 fn fitq2_rank_plan_seals_exact_arena_and_rejects_tampering_or_oversize() -> Result<()> {
     use cuteafd_loader_io::formats::fitq2::fixture::{FixtureLinearSpec, generate_custom_checkpoint};
     use cuteafd_loader_placement::{
-        formats::fitq2::{ExpertTileOrder, plan_routed_layer_staging},
+        formats::fitq2::{ExpertTileOrder, plan_routed_layer_staging, plan_routed_layer_staging_ep},
         plan::checkpoint::{CheckpointView, CoreView},
     };
 
@@ -295,34 +296,71 @@ fn fitq2_rank_plan_seals_exact_arena_and_rejects_tampering_or_oversize() -> Resu
     let dir = tempfile::tempdir()?;
     let signs = [
         ("L0.in", 256usize, 0i64, 0usize),
-        ("L0.e0.d", 256, 0, 0),
-        ("L0.e1.d", 256, 0, 0),
+        ("L0.e0.d", 512, 0, 0),
+        ("L0.e1.d", 512, 0, 0),
+        ("L0.e2.d", 512, 0, 0),
+        ("L0.e3.d", 512, 0, 0),
         ("L1.in", 256, 1, 0),
-        ("L1.e0.d", 256, 1, 0),
-        ("L1.e1.d", 256, 1, 0),
+        ("L1.e0.d", 512, 1, 0),
+        ("L1.e1.d", 512, 1, 0),
+        ("L1.e2.d", 512, 1, 0),
+        ("L1.e3.d", 512, 1, 0),
+        ("L2.in", 256, 2, 0),
+        ("L2.e0.d", 256, 2, 0),
+        ("L2.e1.d", 256, 2, 0),
     ];
     let linears = vec![
-        // Layer 0: gated fq4+fq6
-        lin("model.layers.0.mlp.experts.0.gate_proj.weight", 0, "gate", [256, 256], "fq4", "L0.in"),
-        lin("model.layers.0.mlp.experts.0.up_proj.weight", 0, "up", [256, 256], "fq4", "L0.in"),
-        lin("model.layers.0.mlp.experts.0.down_proj.weight", 0, "down", [256, 256], "fq4", "L0.e0.d"),
-        lin("model.layers.0.mlp.experts.1.gate_proj.weight", 0, "gate", [256, 256], "fq6", "L0.in"),
-        lin("model.layers.0.mlp.experts.1.up_proj.weight", 0, "up", [256, 256], "fq6", "L0.in"),
-        lin("model.layers.0.mlp.experts.1.down_proj.weight", 0, "down", [256, 256], "fq6", "L0.e1.d"),
-        // Layer 1: ungated fq2p5+fq3p5
-        lin("layers.1.experts.0.up_proj.weight", 1, "up", [256, 256], "fq2p5", "L1.in"),
-        lin("layers.1.experts.0.down_proj.weight", 1, "down", [256, 256], "fq2p5", "L1.e0.d"),
-        lin("layers.1.experts.1.up_proj.weight", 1, "up", [256, 256], "fq3p5", "L1.in"),
-        lin("layers.1.experts.1.down_proj.weight", 1, "down", [256, 256], "fq3p5", "L1.e1.d"),
+        // Layer 0: gated fq4+fq6 (4 experts, I=512 -> supports TP2, TP4, and EP2xTP4)
+        lin("model.layers.0.mlp.experts.0.gate_proj.weight", 0, "gate", [512, 256], "fq4", "L0.in"),
+        lin("model.layers.0.mlp.experts.0.up_proj.weight", 0, "up", [512, 256], "fq4", "L0.in"),
+        lin("model.layers.0.mlp.experts.0.down_proj.weight", 0, "down", [256, 512], "fq4", "L0.e0.d"),
+        lin("model.layers.0.mlp.experts.1.gate_proj.weight", 0, "gate", [512, 256], "fq6", "L0.in"),
+        lin("model.layers.0.mlp.experts.1.up_proj.weight", 0, "up", [512, 256], "fq6", "L0.in"),
+        lin("model.layers.0.mlp.experts.1.down_proj.weight", 0, "down", [256, 512], "fq6", "L0.e1.d"),
+        lin("model.layers.0.mlp.experts.2.gate_proj.weight", 0, "gate", [512, 256], "fq4", "L0.in"),
+        lin("model.layers.0.mlp.experts.2.up_proj.weight", 0, "up", [512, 256], "fq4", "L0.in"),
+        lin("model.layers.0.mlp.experts.2.down_proj.weight", 0, "down", [256, 512], "fq4", "L0.e2.d"),
+        lin("model.layers.0.mlp.experts.3.gate_proj.weight", 0, "gate", [512, 256], "fq6", "L0.in"),
+        lin("model.layers.0.mlp.experts.3.up_proj.weight", 0, "up", [512, 256], "fq6", "L0.in"),
+        lin("model.layers.0.mlp.experts.3.down_proj.weight", 0, "down", [256, 512], "fq6", "L0.e3.d"),
+        // Layer 1: matching gated fq4+fq6 (for multi-layer & swapped-layer tests)
+        lin("model.layers.1.mlp.experts.0.gate_proj.weight", 1, "gate", [512, 256], "fq4", "L1.in"),
+        lin("model.layers.1.mlp.experts.0.up_proj.weight", 1, "up", [512, 256], "fq4", "L1.in"),
+        lin("model.layers.1.mlp.experts.0.down_proj.weight", 1, "down", [256, 512], "fq4", "L1.e0.d"),
+        lin("model.layers.1.mlp.experts.1.gate_proj.weight", 1, "gate", [512, 256], "fq6", "L1.in"),
+        lin("model.layers.1.mlp.experts.1.up_proj.weight", 1, "up", [512, 256], "fq6", "L1.in"),
+        lin("model.layers.1.mlp.experts.1.down_proj.weight", 1, "down", [256, 512], "fq6", "L1.e1.d"),
+        lin("model.layers.1.mlp.experts.2.gate_proj.weight", 1, "gate", [512, 256], "fq4", "L1.in"),
+        lin("model.layers.1.mlp.experts.2.up_proj.weight", 1, "up", [512, 256], "fq4", "L1.in"),
+        lin("model.layers.1.mlp.experts.2.down_proj.weight", 1, "down", [256, 512], "fq4", "L1.e2.d"),
+        lin("model.layers.1.mlp.experts.3.gate_proj.weight", 1, "gate", [512, 256], "fq6", "L1.in"),
+        lin("model.layers.1.mlp.experts.3.up_proj.weight", 1, "up", [512, 256], "fq6", "L1.in"),
+        lin("model.layers.1.mlp.experts.3.down_proj.weight", 1, "down", [256, 512], "fq6", "L1.e3.d"),
+        // Layer 2: ungated fq2p5+fq3p5
+        lin("layers.2.experts.0.up_proj.weight", 2, "up", [256, 256], "fq2p5", "L2.in"),
+        lin("layers.2.experts.0.down_proj.weight", 2, "down", [256, 256], "fq2p5", "L2.e0.d"),
+        lin("layers.2.experts.1.up_proj.weight", 2, "up", [256, 256], "fq3p5", "L2.in"),
+        lin("layers.2.experts.1.down_proj.weight", 2, "down", [256, 256], "fq3p5", "L2.e1.d"),
     ];
-    generate_custom_checkpoint(dir.path(), 1, 2, Some(Some(128)), &signs, &linears, &[]);
+    generate_custom_checkpoint(dir.path(), 1, 3, Some(Some(128)), &signs, &linears, &[]);
     let view = CheckpointView::select(dir.path(), CoreView::Original)?;
 
-    for (layer, prefix, ungated) in [(0usize, "model.layers.0.mlp", false), (1usize, "layers.1", true)] {
-        let p_in = plan_routed_layer_staging(&view, prefix, 2, 0, false, true, ExpertTileOrder::InputMajor)?;
-        let p_n64 = plan_routed_layer_staging(&view, prefix, 2, 0, false, true, ExpertTileOrder::N64Major)?;
+    for (layer, prefix, ungated, expected_width) in [
+        (0usize, "model.layers.0.mlp", false, 256u32),
+        (2usize, "layers.2", true, 128u32),
+    ] {
+        // BLOCKER 1: Spark plans MUST carry spark=true; spark=false fails closed!
+        let p_rtx = plan_routed_layer_staging(&view, prefix, 2, 0, false, true, ExpertTileOrder::InputMajor)?;
+        assert!(
+            Fitq2RankPlan::new(&[(layer, &p_rtx)], 2, 0, usize::MAX).is_err(),
+            "Fitq2RankPlan::new must reject spark=false plans fail-closed"
+        );
+
+        let p_in = plan_routed_layer_staging(&view, prefix, 2, 0, true, true, ExpertTileOrder::InputMajor)?;
+        let p_n64 = plan_routed_layer_staging(&view, prefix, 2, 0, true, true, ExpertTileOrder::N64Major)?;
         let rp_in = Fitq2RankPlan::new(&[(layer, &p_in)], 2, 0, usize::MAX)?;
         let rp_n64 = Fitq2RankPlan::new(&[(layer, &p_n64)], 2, 0, usize::MAX)?;
+        assert_eq!((rp_in.routed_tp, rp_in.ep_groups), (2, 1));
 
         // Same byte footprint (zero resident growth for N64Major), distinct seal fingerprints!
         assert_eq!(rp_in.resident_bytes, rp_n64.resident_bytes);
@@ -331,11 +369,11 @@ fn fitq2_rank_plan_seals_exact_arena_and_rejects_tampering_or_oversize() -> Resu
 
         let slice = rp_in.placement[0].slice.legacy().unwrap();
         assert_eq!(slice.layer, layer as u32);
-        assert_eq!(slice.width, 128);
+        assert_eq!(slice.width, expected_width);
         if ungated {
             assert!(slice.projection_counts.iter().all(|c| c[0] == 0));
         } else {
-            assert_eq!(slice.projection_counts, vec![[1, 1, 1], [1, 1, 1]]);
+            assert_eq!(slice.projection_counts, vec![[2, 2, 2], [2, 2, 2]]);
         }
 
         let assignment = rp_in.spark_assignment(0, Default::default())?;
@@ -353,5 +391,46 @@ fn fitq2_rank_plan_seals_exact_arena_and_rejects_tampering_or_oversize() -> Resu
         // Wrong rank fails closed.
         assert!(Fitq2RankPlan::new(&[(layer, &p_in)], 2, 1, usize::MAX).is_err());
     }
+
+    // IMPORTANT 3: Swapping layer 0 and layer 1 plans while keeping outer layer IDs MUST fail closed!
+    let p_l0 = plan_routed_layer_staging(&view, "model.layers.0.mlp", 2, 0, true, true, ExpertTileOrder::InputMajor)?;
+    let p_l1 = plan_routed_layer_staging(&view, "model.layers.1.mlp", 2, 0, true, true, ExpertTileOrder::InputMajor)?;
+    assert!(Fitq2RankPlan::new(&[(0, &p_l0), (1, &p_l1)], 2, 0, usize::MAX).is_ok());
+    assert!(
+        Fitq2RankPlan::new(&[(0, &p_l1), (1, &p_l0)], 2, 0, usize::MAX).is_err(),
+        "Fitq2RankPlan::new must reject swapped layer 0 / layer 1 plans fail-closed"
+    );
+
+    // IMPORTANT 2: EP2 x TP4 (`world=8, routed_tp=4, ep_groups=2`) admits all 8 ranks,
+    // produces distinct seals across EP groups, and rejects non-divisor routed_tp / wrong tp_rank.
+    let mut ep_fingerprints = Vec::new();
+    for spark_rank in 0..8usize {
+        let ep_rank = spark_rank / 4;
+        let tp_rank = spark_rank % 4;
+        let p_ep = plan_routed_layer_staging_ep(
+            &view,
+            "model.layers.0.mlp",
+            4,
+            tp_rank,
+            2,
+            ep_rank,
+            true,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?;
+        let rp = Fitq2RankPlan::new(&[(0, &p_ep)], 8, spark_rank, usize::MAX)?;
+        assert_eq!((rp.routed_tp, rp.ep_groups), (4, 2));
+        assert_eq!(rp.residencies[0].experts, 2);
+        assert_eq!(rp.residencies[0].intermediate, 128);
+        assert_eq!(rp.residencies[0].intermediate_start, tp_rank * 128);
+        ep_fingerprints.push(rp.placement[0].fingerprint.clone());
+        // Non-divisor world (world=6 with routed_tp=4) fails closed!
+        assert!(Fitq2RankPlan::new(&[(0, &p_ep)], 6, spark_rank % 6, usize::MAX).is_err());
+        // Wrong spark_rank for tp_rank fails closed!
+        assert!(Fitq2RankPlan::new(&[(0, &p_ep)], 8, (spark_rank + 1) % 8, usize::MAX).is_err());
+    }
+    // Same tp_rank in different EP groups (rank 0 vs rank 4) have distinct seals!
+    assert_ne!(ep_fingerprints[0], ep_fingerprints[4]);
+
     Ok(())
 }

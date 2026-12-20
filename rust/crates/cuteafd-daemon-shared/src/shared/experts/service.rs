@@ -437,20 +437,20 @@ fn load_weights<'a>(
 }
 
 /// Known explicit-topology peak bytes for the two live phases.
-struct SparkAdmissionBudget {
-    exchange: usize,
-    row_indices: usize,
-    endpoint_staging: usize,
-    rings: usize,
-    headroom: usize,
+pub(crate) struct SparkAdmissionBudget {
+    pub(crate) exchange: usize,
+    pub(crate) row_indices: usize,
+    pub(crate) endpoint_staging: usize,
+    pub(crate) rings: usize,
+    pub(crate) headroom: usize,
     /// Execution workspace plus serving I/O: everything but the arena and headroom.
-    serve_owners: usize,
+    pub(crate) serve_owners: usize,
     /// The most held above the resident weights between their load and the coordinator's
     /// release of the reply-direction arena, when the loader's own staging is gone: the
     /// derivation, or the serving owners plus that arena. Zero without reply directions.
-    startup_owners: usize,
-    load_peak: usize,
-    serve_peak: usize,
+    pub(crate) startup_owners: usize,
+    pub(crate) load_peak: usize,
+    pub(crate) serve_peak: usize,
 }
 
 impl SparkAdmissionBudget {
@@ -575,16 +575,27 @@ fn worker_ring_budget(config: &NativeExpertServiceConfig, geometry: cuteafd_core
     Ok(cuteafd_transport::RingBudget::new(limit))
 }
 
+fn spark_runtime_headroom_bytes(
+    geometry: cuteafd_core::ExpertGeometry,
+    world: usize,
+    compiled_capacity: u32,
+    resident: usize,
+) -> Result<usize> {
+    let bytes = cuteafd_core::memory_layout::spark_worker_future_bytes(
+        Some((geometry, world, compiled_capacity)),
+        u64::try_from(resident)?,
+    )
+    .context("Spark runtime reserve overflow")?;
+    Ok(usize::try_from(bytes)?)
+}
+
 /// Future arena metadata and staging only. Process/context occupancy already
 /// reduced the live MemAvailable sample and must not be charged a second time.
 fn spark_runtime_headroom(config: &NativeExpertServiceConfig,
     geometry: cuteafd_core::ExpertGeometry, resident: usize) -> Result<usize> {
     let executions = &config.model_admission.as_ref()
         .context("Spark runtime allowance requires typed execution admission")?.executions;
-    let bytes = cuteafd_core::memory_layout::spark_worker_future_bytes(Some((geometry, config.world,
-        executions.compiled_capacity())), u64::try_from(resident)?)
-        .context("Spark runtime reserve overflow")?;
-    Ok(usize::try_from(bytes)?)
+    spark_runtime_headroom_bytes(geometry, config.world, executions.compiled_capacity(), resident)
 }
 
 /// Query installed packages at each owner's live/export extent. The tuple is
@@ -614,14 +625,29 @@ fn spark_admission_budget(
         resident, staging, pinned_host, read_scratch, workspace)
 }
 
-fn spark_admission_budget_for_geometry(config: &NativeExpertServiceConfig,
-    geometry: cuteafd_core::ExpertGeometry, resident: usize, staging: usize,
-    pinned_host: usize, read_scratch: usize, workspace: usize) -> Result<SparkAdmissionBudget> {
-    let io = selected_spark_io(config, geometry, worker_ring_geometry(config)?)?;
+/// Shared Spark load/serve admission peak calculation used identically by Spark
+/// worker preflight (`spark_admission_budget_for_geometry`) and coordinator
+/// admission (`SparkAdmission::plan_fitq2`).
+///
+/// Includes `MemoryPolicy::current().spark_reserve` + SM121 driver overhead via
+/// `spark_worker_future_bytes`, and keeps load-only staging/read scratch
+/// separate from serve-time transport I/O and execution workspaces.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_spark_admission_budget(
+    geometry: cuteafd_core::ExpertGeometry,
+    world: usize,
+    compiled_capacity: u32,
+    io: cuteafd_loader_placement::placement::SparkIoBytes,
+    resident: usize,
+    staging: usize,
+    pinned_host: usize,
+    read_scratch: usize,
+    workspace: usize,
+) -> Result<SparkAdmissionBudget> {
     let (exchange, row_indices) = (usize::try_from(io.host_exchange)?, usize::try_from(io.row_indices)?);
     let rings = usize::try_from(io.mapped_rings)?;
     let endpoint_staging = usize::try_from(io.endpoint_staging)?;
-    let headroom = spark_runtime_headroom(config, geometry, resident)?;
+    let headroom = spark_runtime_headroom_bytes(geometry, world, compiled_capacity, resident)?;
     // Backend preflight already sums capacity-specific execution owners,
     // including retained pinned staging; weights and rings stay shared.
     // The loader's pinned buffers and read scratch live only for one layer load;
@@ -644,6 +670,25 @@ fn spark_admission_budget_for_geometry(config: &NativeExpertServiceConfig,
         .context("Spark serve peak overflow")?;
     Ok(SparkAdmissionBudget { exchange, row_indices, endpoint_staging, rings, headroom, serve_owners,
         startup_owners: 0, load_peak, serve_peak })
+}
+
+fn spark_admission_budget_for_geometry(config: &NativeExpertServiceConfig,
+    geometry: cuteafd_core::ExpertGeometry, resident: usize, staging: usize,
+    pinned_host: usize, read_scratch: usize, workspace: usize) -> Result<SparkAdmissionBudget> {
+    let io = selected_spark_io(config, geometry, worker_ring_geometry(config)?)?;
+    let executions = &config.model_admission.as_ref()
+        .context("Spark runtime allowance requires typed execution admission")?.executions;
+    compute_spark_admission_budget(
+        geometry,
+        config.world,
+        executions.compiled_capacity(),
+        io,
+        resident,
+        staging,
+        pinned_host,
+        read_scratch,
+        workspace,
+    )
 }
 
 /// Startup/load/serve-milestone memory diagnostics: the actual CUDA free/total

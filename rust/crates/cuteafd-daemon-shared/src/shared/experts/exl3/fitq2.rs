@@ -36,6 +36,7 @@ use cuteafd_loader_placement::{
     plan::checkpoint::CheckpointView,
     serving_capacity::WeightArenaLayout,
 };
+use std::collections::BTreeSet;
 
 /// Canonical Option-C `fitq2_routed_layout` manifest tag for `tile_order`.
 pub const fn routed_layout_name(tile_order: ExpertTileOrder) -> &'static str {
@@ -45,17 +46,188 @@ pub const fn routed_layout_name(tile_order: ExpertTileOrder) -> &'static str {
     }
 }
 
+fn strip_routed_module_suffix(prefix: &str) -> &str {
+    for suffix in [".mlp", ".ffn", ".block_sparse_moe"] {
+        if let Some(stem) = prefix.strip_suffix(suffix) {
+            return stem;
+        }
+    }
+    prefix
+}
+
+/// Parse a FITQ 2.0 routed `layer_prefix` into its canonical [`V41Exl3Layer`]
+/// identity (`Backbone(layer)` or `Dspark(stage)`).
+///
+/// Fails closed on ambiguous, malformed, or unrecognized prefixes so callers
+/// never rely on slice position to bind a [`RoutedLayerStaging`] to a layer.
+pub fn parse_fitq2_layer_prefix(prefix: &str) -> Result<V41Exl3Layer> {
+    let stem = strip_routed_module_suffix(prefix);
+    // Check MTP/draft prefixes before backbone so `mtp.layers.0` never parses as Backbone(0).
+    for mtp_head in [
+        "mtp_layers.",
+        "mtp.layers.",
+        "model.mtp.layers.",
+        "mtp_dspark.backbone.layers.",
+        "model.dfly_layers.",
+        "mtp.",
+        "model.mtp.",
+    ] {
+        if let Some(rest) = stem.strip_prefix(mtp_head) {
+            let stage: usize = rest.parse().with_context(|| {
+                format!("{prefix}: invalid FITQ 2.0 draft/MTP stage index {rest:?}")
+            })?;
+            return Ok(V41Exl3Layer::Dspark(stage));
+        }
+    }
+    ensure!(
+        !prefix.contains("mtp") && !prefix.contains("dfly"),
+        "{prefix}: unrecognized FITQ 2.0 draft/MTP routed layer prefix"
+    );
+    if let Some(rest) = stem.strip_prefix("layers.") {
+        let layer: usize = rest.parse().with_context(|| {
+            format!("{prefix}: invalid FITQ 2.0 backbone layer index {rest:?}")
+        })?;
+        return Ok(V41Exl3Layer::Backbone(layer));
+    }
+    if let Some((head, rest)) = stem.rsplit_once(".layers.") {
+        ensure!(
+            matches!(head, "model" | "model.language_model" | "language_model.model"),
+            "{prefix}: unrecognized FITQ 2.0 backbone root {head:?}"
+        );
+        let layer: usize = rest.parse().with_context(|| {
+            format!("{prefix}: invalid FITQ 2.0 backbone layer index {rest:?}")
+        })?;
+        return Ok(V41Exl3Layer::Backbone(layer));
+    }
+    anyhow::bail!("{prefix}: unrecognized FITQ 2.0 routed layer prefix")
+}
+
+/// Extract and validate the set of global expert IDs referenced by `plan.projections`.
+pub fn fitq2_plan_global_experts(plan: &RoutedLayerStaging) -> Result<BTreeSet<usize>> {
+    let expected_prefix = format!("{}.experts.", plan.layer_prefix);
+    let expected_projections = plan
+        .experts
+        .checked_mul(if plan.gated { 3 } else { 2 })
+        .context("FITQ 2.0 projection count overflow")?;
+    ensure!(
+        plan.projections.len() == expected_projections,
+        "{}: FITQ 2.0 plan has {} projections, expected {expected_projections}",
+        plan.layer_prefix,
+        plan.projections.len()
+    );
+    let mut global_experts = BTreeSet::new();
+    for proj in &plan.projections {
+        ensure!(
+            proj.expert < plan.experts,
+            "{}: FITQ 2.0 projection {} local expert {} >= {}",
+            plan.layer_prefix,
+            proj.record_name,
+            proj.expert,
+            plan.experts
+        );
+        let tail = proj.record_name.strip_prefix(&expected_prefix).with_context(|| {
+            format!(
+                "{}: FITQ 2.0 projection record {} does not belong to layer prefix {}",
+                plan.layer_prefix, proj.record_name, plan.layer_prefix
+            )
+        })?;
+        let (exp_str, _) = tail.split_once('.').with_context(|| {
+            format!(
+                "{}: FITQ 2.0 projection record {} lacks expert suffix",
+                plan.layer_prefix, proj.record_name
+            )
+        })?;
+        let global_expert: usize = exp_str.parse().with_context(|| {
+            format!(
+                "{}: FITQ 2.0 projection record {} has invalid global expert index {exp_str:?}",
+                plan.layer_prefix, proj.record_name
+            )
+        })?;
+        global_experts.insert(global_expert);
+    }
+    ensure!(
+        global_experts.len() == plan.experts,
+        "{}: FITQ 2.0 plan references {} distinct global experts, expected {}",
+        plan.layer_prefix,
+        global_experts.len(),
+        plan.experts
+    );
+    Ok(global_experts)
+}
+
+/// Verify that `plan` (its `layer_prefix`, every `RoutedProjectionSource::record_name`,
+/// and — when `view` is supplied — every manifest record in `view.fitq2()`) belongs
+/// strictly to `expected`.
+pub fn verify_fitq2_layer_identity(
+    expected: V41Exl3Layer,
+    plan: &RoutedLayerStaging,
+    view: Option<&CheckpointView>,
+) -> Result<()> {
+    let parsed = parse_fitq2_layer_prefix(&plan.layer_prefix)?;
+    ensure!(
+        matches!(
+            (parsed, expected),
+            (V41Exl3Layer::Backbone(a), V41Exl3Layer::Backbone(b))
+                | (V41Exl3Layer::Dspark(a), V41Exl3Layer::Dspark(b))
+                if a == b
+        ),
+        "{}: FITQ 2.0 routed plan identity {:?} disagrees with expected layer {:?}",
+        plan.layer_prefix,
+        parsed,
+        expected
+    );
+    fitq2_plan_global_experts(plan)?;
+    if let Some(view) = view {
+        let manifest = view
+            .fitq2()
+            .context("FITQ 2.0 layer verification requires a FITQ 2.0 checkpoint view")?;
+        let backbone_layers = cuteafd_loader_placement::formats::fitq2::layers(view).ok();
+        for proj in &plan.projections {
+            let rec = manifest.records.get(&proj.record_name).with_context(|| {
+                format!(
+                    "{}: FITQ 2.0 projection record {} missing from checkpoint manifest",
+                    plan.layer_prefix, proj.record_name
+                )
+            })?;
+            match expected {
+                V41Exl3Layer::Backbone(layer) => {
+                    ensure!(
+                        rec.layer == layer as i64,
+                        "{}: FITQ 2.0 manifest record {} declares layer {}, expected backbone layer {layer}",
+                        plan.layer_prefix,
+                        proj.record_name,
+                        rec.layer
+                    );
+                }
+                V41Exl3Layer::Dspark(stage) => {
+                    let matches_stage = rec.layer == stage as i64
+                        || backbone_layers.is_some_and(|n| rec.layer == (n + stage) as i64);
+                    ensure!(
+                        matches_stage,
+                        "{}: FITQ 2.0 manifest record {} declares layer {}, expected draft/MTP stage {stage}",
+                        plan.layer_prefix,
+                        proj.record_name,
+                        rec.layer
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Build the exact executable [`V41Exl3Residency`] for one staged FITQ 2.0 routed
 /// layer (zero legacy `Exl3Catalog`, zero repacking).
 ///
-/// Validates exact accounting (`other_bytes == 0`), packed FITQ 2.0 tier markers,
-/// Q-tier row-scale header factors, gated vs ungated `projection_counts` and
-/// `gate_suh` presence, and initializes descriptor/scale/header words through the
+/// Validates layer identity, exact accounting (`other_bytes == 0`), packed FITQ 2.0
+/// tier markers, Q-tier row-scale header factors, gated vs ungated `projection_counts`
+/// and `gate_suh` presence, and initializes descriptor/scale/header words through the
 /// shared [`routed_initial_words`] helper.
 pub fn residency_for_fitq2_layer(
     layer: V41Exl3Layer,
     plan: &RoutedLayerStaging,
 ) -> Result<V41Exl3Residency> {
+    verify_fitq2_layer_identity(layer, plan, None)?;
     plan.verify_accounting()?;
     ensure!(
         plan.world > 0 && plan.rank < plan.world,
@@ -68,13 +240,16 @@ pub fn residency_for_fitq2_layer(
         (1..=1024).contains(&plan.experts)
             && plan.hidden > 0
             && plan.local_intermediate > 0
-            && plan.global_intermediate == plan.local_intermediate * plan.world,
-        "{}: invalid FITQ 2.0 routed geometry (experts={}, hidden={}, local_intermediate={}, global_intermediate={}, world={})",
+            && plan.local_intermediate.checked_mul(plan.world) == Some(plan.global_intermediate)
+            && plan.rank.checked_mul(plan.local_intermediate) == Some(plan.intermediate_start),
+        "{}: invalid FITQ 2.0 routed geometry (experts={}, hidden={}, local_intermediate={}, global_intermediate={}, intermediate_start={}, rank={}, world={})",
         plan.layer_prefix,
         plan.experts,
         plan.hidden,
         plan.local_intermediate,
         plan.global_intermediate,
+        plan.intermediate_start,
+        plan.rank,
         plan.world
     );
     ensure!(
@@ -236,14 +411,10 @@ pub fn residency_for_fitq2_layer(
     })
 }
 
-/// Exact [`SparkSlice`] descriptor for a backbone FITQ 2.0 [`V41Exl3Residency`],
-/// matching both coordinator Spark admission and Spark worker reporting.
-pub fn spark_slice_for_fitq2(residency: &V41Exl3Residency) -> Result<SparkSlice> {
-    ensure!(
-        residency.codebook == Exl3Codebook::FitqF32,
-        "FITQ 2.0 Spark slice requires FitqF32 codebook, got {:?}",
-        residency.codebook
-    );
+/// Build a [`SparkSlice`] from any backbone [`V41Exl3Residency`].
+///
+/// Shared between legacy EXL3 `RankPlan::new` and native FITQ 2.0 `spark_slice_for_fitq2`.
+pub(crate) fn spark_slice_from_residency(residency: &V41Exl3Residency) -> Result<SparkSlice> {
     let V41Exl3Layer::Backbone(layer) = residency.layer else {
         anyhow::bail!("draft/MTP layer cannot be placed in a Spark backbone slice");
     };
@@ -271,6 +442,17 @@ pub fn spark_slice_for_fitq2(residency: &V41Exl3Residency) -> Result<SparkSlice>
             })
             .collect::<Result<_, std::num::TryFromIntError>>()?,
     })
+}
+
+/// Exact [`SparkSlice`] descriptor for a backbone FITQ 2.0 [`V41Exl3Residency`],
+/// matching both coordinator Spark admission and Spark worker reporting.
+pub fn spark_slice_for_fitq2(residency: &V41Exl3Residency) -> Result<SparkSlice> {
+    ensure!(
+        residency.codebook == Exl3Codebook::FitqF32,
+        "FITQ 2.0 Spark slice requires FitqF32 codebook, got {:?}",
+        residency.codebook
+    );
+    spark_slice_from_residency(residency)
 }
 
 /// Qualified `(layer_prefix.buffer_name, bytes)` region list for one rank-wide FITQ 2.0 arena.
@@ -302,14 +484,17 @@ pub fn rank_arena_layout(
     for plan in plans {
         plan.verify_accounting()?;
         ensure!(
-            plan.world == first.world
+            plan.spark == first.spark
+                && plan.world == first.world
                 && plan.rank == first.rank
                 && plan.tile_order == first.tile_order,
-            "{}: FITQ 2.0 rank layers must share world/rank/tile_order ({}/{}/{:?} vs {}/{}/{:?})",
+            "{}: FITQ 2.0 rank layers must share spark/world/rank/tile_order ({}/{}/{}/{:?} vs {}/{}/{}/{:?})",
             plan.layer_prefix,
+            plan.spark,
             plan.world,
             plan.rank,
             plan.tile_order,
+            first.spark,
             first.world,
             first.rank,
             first.tile_order
@@ -347,6 +532,13 @@ pub fn mount_fitq2_layers<'a>(
     workspace: usize,
     budget: usize,
 ) -> Result<Vec<Exl3Weights<'a>>> {
+    for (p, _) in &plans {
+        ensure!(
+            !p.spark,
+            "{}: RTX FITQ 2.0 mount rejects spark=true staging plan",
+            p.layer_prefix
+        );
+    }
     mount_fitq2_layers_with_tag(
         device,
         view,
@@ -367,6 +559,13 @@ pub fn mount_fitq2_spark_layers<'a>(
     workspace: usize,
     budget: usize,
 ) -> Result<Vec<Exl3Weights<'a>>> {
+    for (p, _) in &plans {
+        ensure!(
+            p.spark,
+            "{}: Spark FITQ 2.0 mount rejects spark=false staging plan",
+            p.layer_prefix
+        );
+    }
     mount_fitq2_layers_with_tag(
         device,
         view,
@@ -397,7 +596,19 @@ pub fn mount_fitq2_layers_with_tag<'a>(
         "FITQ 2.0 routed mount requires a FITQ 2.0 checkpoint view"
     );
 
+    let mut seen_layers = BTreeSet::new();
     for (p, layout) in &plans {
+        verify_fitq2_layer_identity(layout.layer, p, Some(view))?;
+        let layer_key = match layout.layer {
+            V41Exl3Layer::Backbone(id) => (0u8, id),
+            V41Exl3Layer::Dspark(stage) => (1u8, stage),
+        };
+        ensure!(
+            seen_layers.insert(layer_key),
+            "{}: duplicate FITQ 2.0 routed layer {:?} in rank mount",
+            p.layer_prefix,
+            layout.layer
+        );
         p.verify_accounting()?;
         ensure!(
             layout.codebook == Exl3Codebook::FitqF32
@@ -483,6 +694,7 @@ pub fn mount_fitq2_layers_with_tag<'a>(
             _arena: ArenaOwner::Fitq2 {
                 views,
                 tile_order: p.tile_order,
+                spark: p.spark,
             },
             budget: ExpertLoadBudget {
                 resident_bytes: end - start,
@@ -559,6 +771,9 @@ mod tests {
             ("L3.e1.d", 256, 3, 0),
             ("L4.in", 256, 4, 0),
             ("L4.e0.d", 256, 4, 0),
+            ("M0.in", 256, 5, 0),
+            ("M0.e0.d", 256, 5, 0),
+            ("M0.e1.d", 256, 5, 0),
         ];
         let linears = vec![
             // L0: Qwen4-style gated fq4 + fq6
@@ -591,6 +806,11 @@ mod tests {
             lin("model.layers.4.mlp.experts.0.gate_proj.weight", 4, "gate", [256, 256], "fq6", "L4.in", 0),
             lin("model.layers.4.mlp.experts.0.up_proj.weight", 4, "up", [256, 256], "fq6", "L4.in", 0),
             lin("model.layers.4.mlp.experts.0.down_proj.weight", 4, "down", [256, 256], "fq6", "L4.e0.d", 0),
+            // MTP stage 0: NemoChonk-style ungated w1/w2 fq2p5 + fq3p5
+            lin("mtp_layers.0.experts.0.w1.weight", 5, "w1", [256, 256], "fq2p5", "M0.in", 0),
+            lin("mtp_layers.0.experts.0.w2.weight", 5, "w2", [256, 256], "fq2p5", "M0.e0.d", 0),
+            lin("mtp_layers.0.experts.1.w1.weight", 5, "w1", [256, 256], "fq3p5", "M0.in", 0),
+            lin("mtp_layers.0.experts.1.w2.weight", 5, "w2", [256, 256], "fq3p5", "M0.e1.d", 0),
         ];
         generate_custom_checkpoint(d, 1, 5, Some(Some(128)), &signs, &linears, &[]);
         let view = CheckpointView::select(d, CoreView::Original)?;
@@ -632,23 +852,33 @@ mod tests {
             assert_eq!(r_glmf.tiers, [FITQ_FQ2, FITQ_FQ3]);
             assert_eq!(r_glmf.projection_counts, vec![[1, 1, 1], [1, 1, 1]]);
 
-            // NemoChonk ungated fq2p5 + fq3p5 on BOTH Backbone(3) AND Dspark(0) (MTP)
+            // NemoChonk ungated fq2p5 + fq3p5 backbone (`layers.3`) AND real MTP (`mtp_layers.0`).
             let nemo = plan_routed_layer_staging(&view, "layers.3", 2, 0, false, true, tile_order)?;
             assert!(!nemo.gated);
-            for layer in [V41Exl3Layer::Backbone(3), V41Exl3Layer::Dspark(0)] {
-                let r_nemo = residency_for_fitq2_layer(layer, &nemo)?;
-                assert_eq!(r_nemo.tiers, [FITQ_Q3K2P5, FITQ_Q2K3P5]);
-                assert_eq!(r_nemo.projection_counts, vec![[0, 1, 1], [0, 1, 1]]);
-                assert!(r_nemo.buffers.iter().all(|b| b.name != "gate_suh"));
-                if matches!(layer, V41Exl3Layer::Backbone(3)) {
-                    let slice = spark_slice_for_fitq2(&r_nemo)?;
-                    assert_eq!(slice.layer, 3);
-                    assert_eq!(slice.width, 128);
-                    assert_eq!(slice.projection_counts, vec![[0, 1, 1], [0, 1, 1]]);
-                } else {
-                    assert!(spark_slice_for_fitq2(&r_nemo).is_err());
-                }
-            }
+            verify_fitq2_layer_identity(V41Exl3Layer::Backbone(3), &nemo, Some(&view))?;
+            let r_nemo = residency_for_fitq2_layer(V41Exl3Layer::Backbone(3), &nemo)?;
+            assert_eq!(r_nemo.tiers, [FITQ_Q3K2P5, FITQ_Q2K3P5]);
+            assert_eq!(r_nemo.projection_counts, vec![[0, 1, 1], [0, 1, 1]]);
+            assert!(r_nemo.buffers.iter().all(|b| b.name != "gate_suh"));
+            let slice = spark_slice_for_fitq2(&r_nemo)?;
+            assert_eq!(slice.layer, 3);
+            assert_eq!(slice.width, 128);
+            assert_eq!(slice.projection_counts, vec![[0, 1, 1], [0, 1, 1]]);
+
+            let mtp = plan_routed_layer_staging(&view, "mtp_layers.0", 2, 0, false, true, tile_order)?;
+            assert!(!mtp.gated);
+            verify_fitq2_layer_identity(V41Exl3Layer::Dspark(0), &mtp, Some(&view))?;
+            let r_mtp = residency_for_fitq2_layer(V41Exl3Layer::Dspark(0), &mtp)?;
+            assert_eq!(r_mtp.tiers, [FITQ_Q3K2P5, FITQ_Q2K3P5]);
+            assert_eq!(r_mtp.projection_counts, vec![[0, 1, 1], [0, 1, 1]]);
+            assert!(r_mtp.buffers.iter().all(|b| b.name != "gate_suh"));
+            assert!(spark_slice_for_fitq2(&r_mtp).is_err());
+
+            // Cross-binding backbone <-> MTP or wrong numeric layer index MUST fail closed!
+            assert!(residency_for_fitq2_layer(V41Exl3Layer::Dspark(0), &nemo).is_err());
+            assert!(residency_for_fitq2_layer(V41Exl3Layer::Backbone(0), &mtp).is_err());
+            assert!(residency_for_fitq2_layer(V41Exl3Layer::Backbone(4), &nemo).is_err());
+            assert!(residency_for_fitq2_layer(V41Exl3Layer::Dspark(1), &mtp).is_err());
 
             // Flat gated fq6 (empty tier 0 guard)
             let flat6 = plan_routed_layer_staging(&view, "model.layers.4.mlp", 1, 0, false, false, tile_order)?;
@@ -661,7 +891,7 @@ mod tests {
             low.tiers[0].marker = FITQ2_FQ1_MARKER;
             low.tiers[0].srow_header_bytes = 0;
             low.tiers[0].srow_fixed_factor_bits = None;
-            let r_low = residency_for_fitq2_layer(V41Exl3Layer::Backbone(5), &low)?;
+            let r_low = residency_for_fitq2_layer(V41Exl3Layer::Backbone(0), &low)?;
             assert_eq!(r_low.tiers, [FITQ2_FQ1_MARKER as usize, FITQ_Q4K6]);
             assert_eq!(r_low.projection_counts, vec![[1, 1, 1], [1, 1, 1]]);
         }
@@ -702,6 +932,33 @@ mod tests {
         )?;
         bad_order.tiers[0].tile_order = ExpertTileOrder::N64Major;
         assert!(residency_for_fitq2_layer(V41Exl3Layer::Backbone(0), &bad_order).is_err());
+
+        // NIT 9: intermediate_start != rank * local_intermediate fails closed.
+        let mut bad_offset = plan_routed_layer_staging(
+            &view,
+            "model.layers.0.mlp",
+            2,
+            1,
+            false,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?;
+        bad_offset.intermediate_start = 0;
+        assert!(residency_for_fitq2_layer(V41Exl3Layer::Backbone(0), &bad_offset).is_err());
+
+        // IMPORTANT 3: tampered projection record belonging to another layer fails closed.
+        let mut bad_proj = plan_routed_layer_staging(
+            &view,
+            "model.layers.0.mlp",
+            1,
+            0,
+            false,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?;
+        bad_proj.projections[0].record_name =
+            "model.layers.1.mlp.experts.0.gate_proj.weight".to_owned();
+        assert!(residency_for_fitq2_layer(V41Exl3Layer::Backbone(0), &bad_proj).is_err());
 
         Ok(())
     }
@@ -752,8 +1009,45 @@ mod tests {
             let r1 = residency_for_fitq2_layer(V41Exl3Layer::Backbone(1), &p1)?;
 
             let layout = rank_arena_layout(device.id, "fitq2", &[&p0, &p1])?;
-            // Undersized budget fails closed before any device allocation.
+            // BLOCKER 1: RTX mount rejects spark=true plans; Spark mount rejects spark=false plans.
+            let p0_spark = plan_routed_layer_staging(&view, "model.layers.0.mlp", 2, 0, true, true, tile_order)?;
             let allocs_before = fixture.events()?.matches('D').count();
+            assert!(
+                mount_fitq2_layers(
+                    device,
+                    &view,
+                    vec![(p0_spark.clone(), residency_for_fitq2_layer(V41Exl3Layer::Backbone(0), &p0_spark)?)],
+                    4096,
+                    layout.bytes() + 4096,
+                )
+                .is_err()
+            );
+            assert!(
+                mount_fitq2_spark_layers(
+                    device,
+                    &view,
+                    vec![(p0.clone(), residency_for_fitq2_layer(V41Exl3Layer::Backbone(0), &p0)?)],
+                    4096,
+                    layout.bytes() + 4096,
+                )
+                .is_err()
+            );
+            assert_eq!(fixture.events()?.matches('D').count(), allocs_before);
+
+            // Spark mount accepts spark=true cleanly.
+            let r0_spark = residency_for_fitq2_layer(V41Exl3Layer::Backbone(0), &p0_spark)?;
+            let mounted_spark = mount_fitq2_spark_layers(
+                device,
+                &view,
+                vec![(p0_spark, r0_spark)],
+                4096,
+                layout.bytes() + 4096,
+            )?;
+            assert_eq!(mounted_spark.len(), 1);
+            drop(mounted_spark);
+            let allocs_before = fixture.events()?.matches('D').count();
+
+            // Undersized budget fails closed before any device allocation.
             assert!(
                 mount_fitq2_layers(
                     device,

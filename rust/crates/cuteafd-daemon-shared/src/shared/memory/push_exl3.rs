@@ -4,7 +4,6 @@
 pub mod tests;
 use super::{weight_arena::ArenaLayout, weight_validation::ValidationLayout};
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::SparkSlice;
 use cuteafd_loader_placement::{push_load::builder::Builder, push_load::builder::CheckedPlan, push_load::builder::Destination, push_load::PushClient, push_load::PushGroup, OfficialV41Catalog, V41Exl3Layer, V41Exl3Residency};
 use cuteafd_transport::worker_selection::push::{Offer, Placement};
 use sha2::{Digest, Sha256};
@@ -30,16 +29,7 @@ impl RankPlan {
         let validation = ValidationLayout::exl3(&residencies, layout.bytes() as u64, usize::MAX)?;
         let layout = layout.with_validation(validation.bytes(), validation.bytes())?;
         let placement = residencies.iter().map(|r| {
-            let V41Exl3Layer::Backbone(layer) = r.layer else { anyhow::bail!("draft in Spark rank plan") };
-            let slice = SparkSlice {
-                unit_map: r.unit_map.as_ref().map(|map| map.fingerprint()),
-                layer: u32::try_from(layer)?, first: u32::try_from(r.intermediate_start)?,
-                width: u32::try_from(r.intermediate)?, stored_width: u32::try_from(r.intermediate)?,
-                tiers: r.tiers.iter().copied().map(u32::try_from).collect::<Result<_, _>>()?,
-                projection_counts: r.projection_counts.iter().map(|v| Ok([
-                    u32::try_from(v[0])?, u32::try_from(v[1])?, u32::try_from(v[2])?]))
-                    .collect::<Result<_, std::num::TryFromIntError>>()?,
-            };
+            let slice = crate::shared::experts::exl3::fitq2::spark_slice_from_residency(r)?;
             // Include the source-unit seal: the public residency JSON omits it.
             let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&(r, &slice))?));
             Ok(Placement { slice: slice.into(), fingerprint })
@@ -175,6 +165,8 @@ pub struct Fitq2RankPlan {
     pub arena: cuteafd_loader_placement::serving_capacity::WeightArenaLayout,
     pub placement: Vec<Placement>,
     pub tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+    pub routed_tp: usize,
+    pub ep_groups: usize,
     pub resident_bytes: u64,
     pub transient_staging_bytes: u64,
 }
@@ -182,6 +174,10 @@ pub struct Fitq2RankPlan {
 impl Fitq2RankPlan {
     /// Plan and verify one Spark rank's FITQ 2.0 residency across `plans`
     /// (`(absolute_layer_id, &RoutedLayerStaging)` pairs in ascending layer order).
+    ///
+    /// Supports both pure-TP (`routed_tp == world`, `ep_groups == 1`) and `EP × TP`
+    /// (`routed_tp` divides `world`, `ep_groups = world / routed_tp >= 1`,
+    /// `plan.rank == rank % routed_tp`).
     pub fn new(
         plans: &[(usize, &cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging)],
         world: usize,
@@ -205,13 +201,27 @@ impl Fitq2RankPlan {
         );
 
         let first = plans[0].1;
+        let routed_tp = first.world;
+        ensure!(
+            routed_tp > 0 && world % routed_tp == 0,
+            "{}: FITQ 2.0 Spark routed_tp {routed_tp} must evenly divide world {world}",
+            first.layer_prefix
+        );
+        let ep_groups = world / routed_tp;
+        let expected_tp_rank = rank % routed_tp;
         let tile_order = first.tile_order;
         let mut residencies = Vec::with_capacity(plans.len());
         let mut plan_refs = Vec::with_capacity(plans.len());
         for &(layer, plan) in plans {
             ensure!(
-                plan.world == world && plan.rank == rank,
-                "{}: FITQ 2.0 plan rank {}/{} differs from Spark rank {rank}/{world}",
+                plan.spark,
+                "{}: FITQ 2.0 Spark rank plan requires spark=true staging plan",
+                plan.layer_prefix
+            );
+            ensure!(
+                plan.world == routed_tp && plan.rank == expected_tp_rank,
+                "{}: FITQ 2.0 plan TP rank {}/{} disagrees with Spark rank {rank}/{world} \
+                 (expected {expected_tp_rank}/{routed_tp})",
                 plan.layer_prefix,
                 plan.rank,
                 plan.world
@@ -220,6 +230,7 @@ impl Fitq2RankPlan {
                 plan.tile_order == tile_order
                     && plan.experts == first.experts
                     && plan.hidden == first.hidden
+                    && plan.global_intermediate == first.global_intermediate
                     && plan.local_intermediate == first.local_intermediate
                     && plan.intermediate_start == first.intermediate_start
                     && plan.gated == first.gated
@@ -231,6 +242,7 @@ impl Fitq2RankPlan {
                 "{}: FITQ 2.0 Spark rank layers must share tile order, geometry, gatedness, and tiers",
                 plan.layer_prefix
             );
+            fitq2::verify_fitq2_layer_identity(V41Exl3Layer::Backbone(layer), plan, None)?;
             residencies.push(fitq2::residency_for_fitq2_layer(
                 V41Exl3Layer::Backbone(layer),
                 plan,
@@ -266,7 +278,19 @@ impl Fitq2RankPlan {
         for ((_, plan), residency) in plans.iter().zip(&residencies) {
             let slice = fitq2::spark_slice_for_fitq2(residency)?;
             let mut hash = Sha256::new();
-            hash.update(serde_json::to_vec(&(residency, &slice, tile_order))?);
+            hash.update(serde_json::to_vec(&(
+                residency,
+                &slice,
+                tile_order,
+                world,
+                rank,
+                routed_tp,
+                ep_groups,
+            ))?);
+            for proj in &plan.projections {
+                hash.update(proj.record_name.as_bytes());
+                hash.update(b";");
+            }
             for (name, bytes) in &plan.arena_regions {
                 let key = format!("{}.{name}", plan.layer_prefix);
                 let view = arena
@@ -290,6 +314,8 @@ impl Fitq2RankPlan {
             arena,
             placement,
             tile_order,
+            routed_tp,
+            ep_groups,
             transient_staging_bytes: acc.peak_transient_staging_bytes,
         })
     }

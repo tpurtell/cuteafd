@@ -48,14 +48,9 @@ pub fn fitq2_rtx_workspace_bytes(
     let mut paths = Vec::new();
     for capacity in row_policy.capacities(rows)? {
         let meta = routed_capacity_manifest(package, Exl3Codebook::FitqF32, capacity, policy)?;
-        Exl3Execution::validate_fitq2_manifest(&meta, geometry, capacity, tp, tile_order)?;
+        Exl3Execution::validate_fitq2_manifest(&meta, geometry, capacity, tp, 1, tile_order, [12, 0])?;
         ensure!(
-            meta.get("compute") == Some(&serde_json::json!([12, 0]))
-                && !meta
-                    .get("row_addresses")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false)
-                && meta.get("output_dtype").and_then(serde_json::Value::as_str) == Some("fp32"),
+            meta.get("output_dtype").and_then(serde_json::Value::as_str) == Some("fp32"),
             "RTX FITQ 2.0 {} m{capacity} TP{tp} requires SM120 non-segment FP32-output Option-C export",
             geometry.key()
         );
@@ -82,7 +77,7 @@ fn extract_rtx_layer_ids(
     let first = plans
         .first()
         .context("FITQ 2.0 RTX routed load requires at least one layer")?;
-    match first.0 {
+    let mapped_layers = match first.0 {
         V41Exl3Layer::Backbone(_) => {
             let mut layers = Vec::with_capacity(plans.len());
             for (layer, _) in plans {
@@ -91,36 +86,33 @@ fn extract_rtx_layer_ids(
                         "FITQ 2.0 RTX routed mount cannot mix backbone and draft/MTP layers in one arena"
                     );
                 };
+                ensure!(
+                    id < geometry.layers as usize,
+                    "FITQ 2.0 RTX backbone layer {id} outside geometry ({} layers)",
+                    geometry.layers
+                );
                 layers.push(id);
             }
-            validate_layers(&layers, rank)?;
-            Ok(layers)
+            layers
         }
         V41Exl3Layer::Dspark(_) => {
-            ensure!(rank < 2, "invalid RTX FITQ 2.0 draft rank {rank}");
-            let mut stages = Vec::with_capacity(plans.len());
+            let mut mapped = Vec::with_capacity(plans.len());
             for (layer, _) in plans {
                 let V41Exl3Layer::Dspark(stage) = *layer else {
                     anyhow::bail!(
                         "FITQ 2.0 RTX routed mount cannot mix draft/MTP and backbone layers in one arena"
                     );
                 };
-                stages.push(stage);
+                let abs = (geometry.layers as usize)
+                    .checked_add(stage)
+                    .context("FITQ 2.0 draft/MTP layer ID overflow")?;
+                mapped.push(abs);
             }
-            ensure!(
-                stages.windows(2).all(|pair| pair[0] < pair[1]),
-                "FITQ 2.0 RTX draft/MTP stages must be strictly ascending: {stages:?}"
-            );
-            stages
-                .into_iter()
-                .map(|stage| {
-                    (geometry.layers as usize)
-                        .checked_add(stage)
-                        .context("FITQ 2.0 draft/MTP layer ID overflow")
-                })
-                .collect()
+            mapped
         }
-    }
+    };
+    validate_layers(&mapped_layers, rank)?;
+    Ok(mapped_layers)
 }
 
 impl<'a> Exl3Tp2Weights<'a> {
@@ -162,6 +154,12 @@ impl<'a> Exl3Tp2Weights<'a> {
 
         let mut staged = Vec::with_capacity(plans.len());
         for (layer, plan) in plans {
+            ensure!(
+                !plan.spark,
+                "{}: RTX FITQ 2.0 loader rejects spark=true staging plan",
+                plan.layer_prefix
+            );
+            staging::verify_fitq2_layer_identity(layer, &plan, Some(view))?;
             ensure!(
                 plan.world == world && plan.rank == rank as usize,
                 "{}: FITQ 2.0 plan rank {}/{} differs from requested RTX shard {rank}/{world}",
@@ -402,12 +400,44 @@ mod tests {
 
     #[test]
     fn extract_rtx_layer_ids_handles_backbone_mtp_and_rejects_mixed() -> Result<()> {
+        const CHILD: &str = "CUTEAFD_FITQ2_RTX_STAGE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "shared::experts::rtx::exl3::fitq2::tests::extract_rtx_layer_ids_handles_backbone_mtp_and_rejects_mixed",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()?;
+            ensure!(
+                output.status.success(),
+                "extract_rtx_layer_ids child failed: status={}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
         use cuteafd_loader_io::formats::fitq2::fixture::{FixtureLinearSpec, generate_custom_checkpoint};
         use cuteafd_loader_placement::formats::fitq2::plan_routed_layer_staging;
         use cuteafd_loader_placement::plan::checkpoint::CoreView;
 
+        let nemo = ExpertGeometry::NEMOCHONK_NANO;
+        cuteafd_core::set_expert_geometry(nemo).map_err(|_| anyhow::anyhow!("geometry set"))?;
+
         let dir = tempfile::tempdir()?;
-        let signs = [("L0.in", 128usize, 0i64, 0usize), ("L0.d", 128, 0, 0)];
+        let signs = [
+            ("L0.in", 128usize, 0i64, 0usize),
+            ("L0.d", 128, 0, 0),
+            ("M0.in", 128, 1, 0),
+            ("M0.d", 128, 1, 0),
+            ("M1.in", 128, 2, 0),
+            ("M1.d", 128, 2, 0),
+            ("M2.in", 128, 3, 0),
+            ("M2.d", 128, 3, 0),
+        ];
         let linears = vec![
             FixtureLinearSpec {
                 record_name: "layers.0.experts.0.up_proj.weight".into(),
@@ -427,35 +457,106 @@ mod tests {
                 sign_in: "L0.d".into(),
                 shard: 0,
             },
+            FixtureLinearSpec {
+                record_name: "mtp_layers.0.experts.0.w1.weight".into(),
+                layer: 1,
+                role: "w1".into(),
+                shape: [128, 128],
+                code: "fq2p5".into(),
+                sign_in: "M0.in".into(),
+                shard: 0,
+            },
+            FixtureLinearSpec {
+                record_name: "mtp_layers.0.experts.0.w2.weight".into(),
+                layer: 1,
+                role: "w2".into(),
+                shape: [128, 128],
+                code: "fq2p5".into(),
+                sign_in: "M0.d".into(),
+                shard: 0,
+            },
+            FixtureLinearSpec {
+                record_name: "mtp_layers.1.experts.0.w1.weight".into(),
+                layer: 2,
+                role: "w1".into(),
+                shape: [128, 128],
+                code: "fq2p5".into(),
+                sign_in: "M1.in".into(),
+                shard: 0,
+            },
+            FixtureLinearSpec {
+                record_name: "mtp_layers.1.experts.0.w2.weight".into(),
+                layer: 2,
+                role: "w2".into(),
+                shape: [128, 128],
+                code: "fq2p5".into(),
+                sign_in: "M1.d".into(),
+                shard: 0,
+            },
+            FixtureLinearSpec {
+                record_name: "mtp_layers.2.experts.0.w1.weight".into(),
+                layer: 3,
+                role: "w1".into(),
+                shape: [128, 128],
+                code: "fq2p5".into(),
+                sign_in: "M2.in".into(),
+                shard: 0,
+            },
+            FixtureLinearSpec {
+                record_name: "mtp_layers.2.experts.0.w2.weight".into(),
+                layer: 3,
+                role: "w2".into(),
+                shape: [128, 128],
+                code: "fq2p5".into(),
+                sign_in: "M2.d".into(),
+                shard: 0,
+            },
         ];
         generate_custom_checkpoint(dir.path(), 1, 1, Some(Some(128)), &signs, &linears, &[]);
         let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-        let p = plan_routed_layer_staging(&view, "layers.0", 1, 0, false, false, ExpertTileOrder::InputMajor)?;
-        let nemo = ExpertGeometry::NEMOCHONK_NANO;
+        let p_b0 = plan_routed_layer_staging(&view, "layers.0", 1, 0, false, false, ExpertTileOrder::InputMajor)?;
+        let p_m0 = plan_routed_layer_staging(&view, "mtp_layers.0", 1, 0, false, false, ExpertTileOrder::InputMajor)?;
+        let p_m1 = plan_routed_layer_staging(&view, "mtp_layers.1", 1, 0, false, false, ExpertTileOrder::InputMajor)?;
+        let p_m2 = plan_routed_layer_staging(&view, "mtp_layers.2", 1, 0, false, false, ExpertTileOrder::InputMajor)?;
 
-        // MTP / draft stage maps to `geometry.layers + stage`.
+        // Backbone passes before stage inventory registration; unregistered Dspark(0) MUST fail closed!
         assert_eq!(
-            extract_rtx_layer_ids(nemo, &[(V41Exl3Layer::Dspark(0), p.clone())], 0)?,
+            extract_rtx_layer_ids(nemo, &[(V41Exl3Layer::Backbone(0), p_b0.clone())], 0)?,
+            vec![0]
+        );
+        assert!(
+            extract_rtx_layer_ids(nemo, &[(V41Exl3Layer::Dspark(0), p_m0.clone())], 0).is_err(),
+            "unregistered Dspark stage must fail closed against rtx/native stage inventory"
+        );
+
+        // Register 2 MTP stages for nemochonk_nano -> stages 0 and 1 are admitted, stage 2 fails closed!
+        crate::shared::experts::rtx::native::register_stage_inventory(&["nemochonk_nano"], 2)?;
+        assert_eq!(
+            extract_rtx_layer_ids(nemo, &[(V41Exl3Layer::Dspark(0), p_m0.clone())], 0)?,
             vec![nemo.layers as usize]
         );
         assert_eq!(
             extract_rtx_layer_ids(
                 nemo,
                 &[
-                    (V41Exl3Layer::Dspark(0), p.clone()),
-                    (V41Exl3Layer::Dspark(1), p.clone()),
+                    (V41Exl3Layer::Dspark(0), p_m0.clone()),
+                    (V41Exl3Layer::Dspark(1), p_m1.clone()),
                 ],
                 0,
             )?,
             vec![nemo.layers as usize, nemo.layers as usize + 1]
+        );
+        assert!(
+            extract_rtx_layer_ids(nemo, &[(V41Exl3Layer::Dspark(2), p_m2)], 0).is_err(),
+            "Dspark stage beyond registered stage inventory must fail closed"
         );
         // Non-ascending stages fail closed.
         assert!(
             extract_rtx_layer_ids(
                 nemo,
                 &[
-                    (V41Exl3Layer::Dspark(1), p.clone()),
-                    (V41Exl3Layer::Dspark(0), p.clone()),
+                    (V41Exl3Layer::Dspark(1), p_m1),
+                    (V41Exl3Layer::Dspark(0), p_m0.clone()),
                 ],
                 0,
             )
@@ -466,8 +567,8 @@ mod tests {
             extract_rtx_layer_ids(
                 nemo,
                 &[
-                    (V41Exl3Layer::Backbone(0), p.clone()),
-                    (V41Exl3Layer::Dspark(0), p),
+                    (V41Exl3Layer::Backbone(0), p_b0),
+                    (V41Exl3Layer::Dspark(0), p_m0),
                 ],
                 0,
             )
@@ -513,7 +614,7 @@ mod tests {
             id: 0,
         };
 
-        // Write a minimal 1-layer sparse GLM5_FLASH FITQ 2.0 snapshot (fq2+fq3).
+        // Write a minimal 2-layer sparse GLM5_FLASH FITQ 2.0 snapshot (layers 1 & 2, fq2+fq3).
         let snap = tempfile::tempdir_in(fixture.directory())?;
         let hidden = geom.hidden as usize;
         let inter = geom.intermediate as usize;
@@ -544,49 +645,55 @@ mod tests {
             );
             weight_map.insert(key, serde_json::json!(shard_name));
         };
-        push_part("s_in".into(), "U32", vec![hidden / 32], false);
-        manifest_tensors.insert(
-            "L1.in".into(),
-            serde_json::json!({
-                "kind": "signs", "block": 128, "n": hidden, "shape": [hidden],
-                "layer": 1, "role": "in_signs", "shard": 0, "parts": { "bits": "s_in" }
-            }),
-        );
-        push_part("s_dn".into(), "U32", vec![inter / 32], false);
-        manifest_tensors.insert(
-            "L1.dn".into(),
-            serde_json::json!({
-                "kind": "signs", "block": 128, "n": inter, "shape": [inter],
-                "layer": 1, "role": "down_in_signs", "shard": 0, "parts": { "bits": "s_dn" }
-            }),
-        );
-        for e in 0..experts {
-            let (c, words, unit_bits) = if e % 2 == 0 {
-                ("fq2", 16usize, 0x3e004030u32)
-            } else {
-                ("fq3", 24usize, 0x3e18a01cu32)
-            };
-            for (leaf, [n, k], sin) in [
-                ("gate_proj", [inter, hidden], "L1.in"),
-                ("up_proj", [inter, hidden], "L1.in"),
-                ("down_proj", [hidden, inter], "L1.dn"),
-            ] {
-                let sk = format!("e{e}_{leaf}_s");
-                let rk = format!("e{e}_{leaf}_r");
-                let ok = format!("e{e}_{leaf}_o");
-                push_part(sk.clone(), "U32", vec![k / 16, n / 16, words], true);
-                push_part(rk.clone(), "F32", vec![n], true);
-                push_part(ok.clone(), "U32", vec![n / 32], false);
-                manifest_tensors.insert(
-                    format!("model.layers.1.mlp.experts.{e}.{leaf}.weight"),
-                    serde_json::json!({
-                        "kind": "packed", "code": c, "shape": [n, k], "layer": 1, "role": leaf,
-                        "shard": 0, "rot_in": 128, "rot_out": 128, "sign_in": sin,
-                        "tile_order": "input_major", "effort": "default",
-                        "unit": f32::from_bits(unit_bits) as f64,
-                        "parts": { "streams": sk, "s_row": rk, "out_signs": ok }
-                    }),
-                );
+        for layer in [1usize, 2usize] {
+            let s_in_key = format!("l{layer}_s_in");
+            let s_dn_key = format!("l{layer}_s_dn");
+            let s_in_name = format!("L{layer}.in");
+            let s_dn_name = format!("L{layer}.dn");
+            push_part(s_in_key.clone(), "U32", vec![hidden / 32], false);
+            manifest_tensors.insert(
+                s_in_name.clone(),
+                serde_json::json!({
+                    "kind": "signs", "block": 128, "n": hidden, "shape": [hidden],
+                    "layer": layer as i64, "role": "in_signs", "shard": 0, "parts": { "bits": s_in_key }
+                }),
+            );
+            push_part(s_dn_key.clone(), "U32", vec![inter / 32], false);
+            manifest_tensors.insert(
+                s_dn_name.clone(),
+                serde_json::json!({
+                    "kind": "signs", "block": 128, "n": inter, "shape": [inter],
+                    "layer": layer as i64, "role": "down_in_signs", "shard": 0, "parts": { "bits": s_dn_key }
+                }),
+            );
+            for e in 0..experts {
+                let (c, words, unit_bits) = if e % 2 == 0 {
+                    ("fq2", 16usize, 0x3e004030u32)
+                } else {
+                    ("fq3", 24usize, 0x3e18a01cu32)
+                };
+                for (leaf, [n, k], sin) in [
+                    ("gate_proj", [inter, hidden], s_in_name.as_str()),
+                    ("up_proj", [inter, hidden], s_in_name.as_str()),
+                    ("down_proj", [hidden, inter], s_dn_name.as_str()),
+                ] {
+                    let sk = format!("l{layer}_e{e}_{leaf}_s");
+                    let rk = format!("l{layer}_e{e}_{leaf}_r");
+                    let ok = format!("l{layer}_e{e}_{leaf}_o");
+                    push_part(sk.clone(), "U32", vec![k / 16, n / 16, words], true);
+                    push_part(rk.clone(), "F32", vec![n], true);
+                    push_part(ok.clone(), "U32", vec![n / 32], false);
+                    manifest_tensors.insert(
+                        format!("model.layers.{layer}.mlp.experts.{e}.{leaf}.weight"),
+                        serde_json::json!({
+                            "kind": "packed", "code": c, "shape": [n, k], "layer": layer as i64, "role": leaf,
+                            "shard": 0, "rot_in": 128, "rot_out": 128, "sign_in": sin,
+                            "tile_order": "input_major", "effort": "default",
+                            "unit": f32::from_bits(unit_bits) as f64,
+                            "parts": { "streams": sk, "s_row": rk, "out_signs": ok }
+                        }),
+                    );
+                }
             }
         }
         st_header.insert(
@@ -652,8 +759,71 @@ mod tests {
             true,
         )?;
         let view = CheckpointView::select(snap.path(), CoreView::Original)?;
-        // 1. Undersized budget fails closed inside `load_fitq2` admission BEFORE any CUDA alloc.
+        // 0. BLOCKER 1 & IMPORTANT 3: spark=true plan AND swapped layer plans fail closed before any alloc.
         let allocs_before = fixture.events()?.matches('D').count();
+        let spark_plan = cuteafd_loader_placement::formats::fitq2::plan_routed_layer_staging(
+            &view,
+            "model.layers.1.mlp",
+            2,
+            0,
+            true,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?;
+        assert!(
+            Exl3Tp2Weights::load_fitq2(
+                device,
+                geom,
+                &view,
+                pkg.path(),
+                RtxShard::Tp2 { rank: 0 },
+                vec![(V41Exl3Layer::Backbone(1), spark_plan)],
+                128,
+                2 << 30,
+                Policy::Exact,
+            )
+            .is_err(),
+            "Exl3Tp2Weights::load_fitq2 must reject spark=true plans fail-closed"
+        );
+        let p_l1 = cuteafd_loader_placement::formats::fitq2::plan_routed_layer_staging(
+            &view,
+            "model.layers.1.mlp",
+            2,
+            0,
+            false,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?;
+        let p_l2 = cuteafd_loader_placement::formats::fitq2::plan_routed_layer_staging(
+            &view,
+            "model.layers.2.mlp",
+            2,
+            0,
+            false,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?;
+        assert!(
+            Exl3Tp2Weights::load_fitq2(
+                device,
+                geom,
+                &view,
+                pkg.path(),
+                RtxShard::Tp2 { rank: 0 },
+                vec![
+                    (V41Exl3Layer::Backbone(1), p_l2),
+                    (V41Exl3Layer::Backbone(2), p_l1),
+                ],
+                128,
+                4 << 30,
+                Policy::Exact,
+            )
+            .is_err(),
+            "Exl3Tp2Weights::load_fitq2 must reject swapped layer plans fail-closed"
+        );
+        assert_eq!(fixture.events()?.matches('D').count(), allocs_before);
+
+        // 1. Undersized budget fails closed inside `load_fitq2` admission BEFORE any CUDA alloc.
         let budget_err = Exl3Tp2Weights::load_glmf_fitq2(
             device,
             &view,

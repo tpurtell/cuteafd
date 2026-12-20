@@ -237,6 +237,7 @@ pub fn plan_qwen4_routed_layer_staging(
     let layer_rec = index
         .get(&layer)
         .with_context(|| format!("missing FITQ 2.0 routed records for layer {layer}"))?;
+    let spark = !part.layout_name.starts_with("rtx-");
     // When this partition owns all experts (`ep_world == 1`) and the layer's own code set
     // resolves to `catalog.routed_pair`, delegate directly to `#1061`'s shared
     // `plan_routed_layer_staging`.
@@ -250,12 +251,14 @@ pub fn plan_qwen4_routed_layer_staging(
             &layer_rec.prefix,
             part.tp_world,
             part.tp_rank,
-            false,
+            spark,
             a8,
             tile_order,
         );
     }
-    build_routed_layer_staging_from_indexed(manifest, catalog, layer_rec, part, a8, tile_order)
+    build_routed_layer_staging_from_indexed(
+        manifest, catalog, layer_rec, part, spark, a8, tile_order,
+    )
 }
 
 fn build_routed_layer_staging_from_indexed(
@@ -263,6 +266,7 @@ fn build_routed_layer_staging_from_indexed(
     catalog: &Qwen4Fitq2Catalog,
     layer_rec: &LayerRoutedRecords<'_>,
     part: &Qwen4Fitq2RankPartition,
+    spark: bool,
     a8: bool,
     tile_order: ExpertTileOrder,
 ) -> Result<RoutedLayerStaging> {
@@ -740,6 +744,7 @@ fn build_routed_layer_staging_from_indexed(
 
     let plan = RoutedLayerStaging {
         layer_prefix: layer_prefix.clone(),
+        spark,
         world: part.tp_world,
         rank: part.tp_rank,
         experts,
@@ -845,6 +850,7 @@ impl Qwen4Fitq2StagingPlan {
                     catalog,
                     layer_rec,
                     &part,
+                    false,
                     rtx_a8,
                     tile_order,
                 )?;
@@ -866,6 +872,7 @@ impl Qwen4Fitq2StagingPlan {
                         catalog,
                         layer_rec,
                         &part,
+                        true,
                         spark_a8,
                         tile_order,
                     )?;
@@ -2295,6 +2302,7 @@ mod tests {
                             &catalog,
                             &index[&layer],
                             &part,
+                            true,
                             false,
                             tile_order,
                         )?;
@@ -2303,7 +2311,7 @@ mod tests {
                             &index[&layer].prefix,
                             part.tp_world,
                             part.tp_rank,
-                            false,
+                            true,
                             false,
                             tile_order,
                         )?;

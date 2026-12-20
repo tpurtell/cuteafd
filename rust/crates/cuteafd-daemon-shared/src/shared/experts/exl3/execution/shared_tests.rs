@@ -488,15 +488,17 @@ fn validate_fitq2_manifest_enforces_option_c_srow_geometry_and_glmf_delegation()
     use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
 
     let make_manifest = |geometry: ExpertGeometry,
-                         compute: [u32; 2],
+                         compute: [i32; 2],
                          cap: u32,
                          tp: usize,
+                         ep: usize,
                          bits: [usize; 2],
                          output_dtype: &str,
                          layout: Option<&str>,
                          srow: Option<u64>|
      -> serde_json::Value {
         let width = geometry.intermediate as usize / tp;
+        let experts = geometry.experts as usize / ep;
         let hidden = geometry.hidden as usize;
         let routed = cap as usize * geometry.topk as usize;
         let activation = match geometry.activation() {
@@ -512,7 +514,7 @@ fn validate_fitq2_manifest_enforces_option_c_srow_geometry_and_glmf_delegation()
             "decode_capacity": cap <= Exl3Prefill::DECODE_ROWS,
             "hidden": hidden,
             "intermediate": width,
-            "experts": geometry.experts,
+            "experts": experts,
             "top_k": geometry.topk,
             "output_dtype": output_dtype,
             "activation": activation,
@@ -544,45 +546,60 @@ fn validate_fitq2_manifest_enforces_option_c_srow_geometry_and_glmf_delegation()
         doc
     };
 
-    // Valid matrices: Qwen4 (fq4+fq6, SM120 & SM121, InputMajor & N64Major),
+    // Valid matrices: Qwen4 (fq4+fq6 SM120, SM121 TP4 & EP2xTP4, InputMajor & N64Major),
     // GLM Flash (fq2+fq3, SM120 InputMajor), NemoChonk Flash ungated (fq2p5+fq3p5, SM120 & SM121).
-    for (geom, compute, cap, tp, bits, out, order) in [
-        (ExpertGeometry::QWEN4_MOE, [12, 0], 1, 1, [4, FITQ_Q4K6], "fp32", ExpertTileOrder::InputMajor),
-        (ExpertGeometry::QWEN4_MOE, [12, 0], 1024, 2, [4, FITQ_Q4K6], "fp32", ExpertTileOrder::N64Major),
-        (ExpertGeometry::QWEN4_MOE, [12, 1], 256, 4, [FITQ_Q3K2P5, FITQ_Q2K3P5], "bf16", ExpertTileOrder::InputMajor),
-        (ExpertGeometry::GLM5_FLASH, [12, 0], 80, 2, [FITQ_FQ2, FITQ_FQ3], "fp32", ExpertTileOrder::InputMajor),
-        (ExpertGeometry::NEMOCHONK_FLASH, [12, 0], 128, 2, [FITQ_Q3K2P5, FITQ_Q2K3P5], "fp32", ExpertTileOrder::InputMajor),
-        (ExpertGeometry::NEMOCHONK_FLASH, [12, 1], 1024, 4, [FITQ_Q3K2P5, FITQ_Q2K3P5], "bf16", ExpertTileOrder::N64Major),
-        (ExpertGeometry::NEMOCHONK_NANO, [12, 0], 16, 1, [FITQ_Q3K2P5, FITQ_Q2K3P5], "fp32", ExpertTileOrder::InputMajor),
+    for (geom, compute, cap, tp, ep, bits, out, order) in [
+        (ExpertGeometry::QWEN4_MOE, [12, 0], 1, 1, 1, [4, FITQ_Q4K6], "fp32", ExpertTileOrder::InputMajor),
+        (ExpertGeometry::QWEN4_MOE, [12, 0], 1024, 2, 1, [4, FITQ_Q4K6], "fp32", ExpertTileOrder::N64Major),
+        (ExpertGeometry::QWEN4_MOE, [12, 1], 256, 4, 1, [FITQ_Q3K2P5, FITQ_Q2K3P5], "bf16", ExpertTileOrder::InputMajor),
+        (ExpertGeometry::QWEN4_MOE, [12, 1], 256, 4, 2, [4, FITQ_Q4K6], "bf16", ExpertTileOrder::InputMajor),
+        (ExpertGeometry::GLM5_FLASH, [12, 0], 80, 2, 1, [FITQ_FQ2, FITQ_FQ3], "fp32", ExpertTileOrder::InputMajor),
+        (ExpertGeometry::NEMOCHONK_FLASH, [12, 0], 128, 2, 1, [FITQ_Q3K2P5, FITQ_Q2K3P5], "fp32", ExpertTileOrder::InputMajor),
+        (ExpertGeometry::NEMOCHONK_FLASH, [12, 1], 1024, 4, 1, [FITQ_Q3K2P5, FITQ_Q2K3P5], "bf16", ExpertTileOrder::N64Major),
+        (ExpertGeometry::NEMOCHONK_NANO, [12, 0], 16, 1, 1, [FITQ_Q3K2P5, FITQ_Q2K3P5], "fp32", ExpertTileOrder::InputMajor),
     ] {
         let doc = make_manifest(
             geom,
             compute,
             cap,
             tp,
+            ep,
             bits,
             out,
             Some(super::super::fitq2::routed_layout_name(order)),
             Some(4),
         );
-        Exl3Execution::validate_fitq2_manifest(&doc, geom, cap, tp, order)?;
+        Exl3Execution::validate_fitq2_manifest(&doc, geom, cap, tp, ep, order, compute)?;
         // Mismatched tile order must fail closed with Option-C diagnostic.
         let other = match order {
             ExpertTileOrder::InputMajor => ExpertTileOrder::N64Major,
             ExpertTileOrder::N64Major => ExpertTileOrder::InputMajor,
         };
-        let err = Exl3Execution::validate_fitq2_manifest(&doc, geom, cap, tp, other)
+        let err = Exl3Execution::validate_fitq2_manifest(&doc, geom, cap, tp, ep, other, compute)
             .unwrap_err()
             .to_string();
         assert!(err.contains("Option-C"), "{err}");
+        // Cross-device compute mismatch MUST fail closed (SM121 refused for RTX [12,0],
+        // SM120 refused for Spark [12,1]).
+        let wrong_compute = if compute == [12, 0] { [12, 1] } else { [12, 0] };
+        assert!(
+            Exl3Execution::validate_fitq2_manifest(&doc, geom, cap, tp, ep, order, wrong_compute)
+                .is_err(),
+            "manifest for {compute:?} must be refused for target device {wrong_compute:?}"
+        );
+        let parsed: Manifest = serde_json::from_value(doc)?;
+        parsed.check_fitq2_layout(order, compute)?;
+        assert!(parsed.check_fitq2_layout(order, wrong_compute).is_err());
+        assert!(parsed.check_fitq2_layout(order, [9, 0]).is_err());
     }
 
-    // Fail-closed matrix on Qwen4 MoE TP2 InputMajor.
+    // Fail-closed matrix on Qwen4 MoE TP2 InputMajor (SM120 RTX).
     let base = make_manifest(
         ExpertGeometry::QWEN4_MOE,
         [12, 0],
         128,
         2,
+        1,
         [4, FITQ_Q4K6],
         "fp32",
         Some("option_c_input_major"),
@@ -597,7 +614,9 @@ fn validate_fitq2_manifest_enforces_option_c_srow_geometry_and_glmf_delegation()
             ExpertGeometry::QWEN4_MOE,
             128,
             2,
+            1,
             ExpertTileOrder::InputMajor,
+            [12, 0],
         )
         .unwrap_err()
         .to_string()
@@ -611,7 +630,9 @@ fn validate_fitq2_manifest_enforces_option_c_srow_geometry_and_glmf_delegation()
         ExpertGeometry::QWEN4_MOE,
         128,
         2,
+        1,
         ExpertTileOrder::InputMajor,
+        [12, 0],
     )
     .is_err());
     let mut srow2 = base.clone();
@@ -621,7 +642,9 @@ fn validate_fitq2_manifest_enforces_option_c_srow_geometry_and_glmf_delegation()
         ExpertGeometry::QWEN4_MOE,
         128,
         2,
+        1,
         ExpertTileOrder::InputMajor,
+        [12, 0],
     )
     .is_err());
     // 3. Non-fitq codebook
@@ -632,21 +655,51 @@ fn validate_fitq2_manifest_enforces_option_c_srow_geometry_and_glmf_delegation()
         ExpertGeometry::QWEN4_MOE,
         128,
         2,
+        1,
         ExpertTileOrder::InputMajor,
+        [12, 0],
     )
     .is_err());
-    // 4. Wrong tp, capacity, geometry, tp=0
-    assert!(Exl3Execution::validate_fitq2_manifest(&base, ExpertGeometry::QWEN4_MOE, 128, 1, ExpertTileOrder::InputMajor).is_err());
-    assert!(Exl3Execution::validate_fitq2_manifest(&base, ExpertGeometry::QWEN4_MOE, 128, 0, ExpertTileOrder::InputMajor).is_err());
-    assert!(Exl3Execution::validate_fitq2_manifest(&base, ExpertGeometry::QWEN4_MOE, 256, 2, ExpertTileOrder::InputMajor).is_err());
-    assert!(Exl3Execution::validate_fitq2_manifest(&base, ExpertGeometry::GLM5_FLASH, 128, 2, ExpertTileOrder::InputMajor).is_err());
+    // 4. Row-addressed / segments manifest claiming `option_c_input_major` MUST be refused!
+    let mut segments = base.clone();
+    segments["row_addresses"] = serde_json::json!(true);
+    segments["decode_capacity"] = serde_json::json!(false);
+    assert!(
+        Exl3Execution::validate_fitq2_manifest(
+            &segments,
+            ExpertGeometry::QWEN4_MOE,
+            128,
+            2,
+            1,
+            ExpertTileOrder::InputMajor,
+            [12, 0],
+        )
+        .is_err(),
+        "row-addressed / segments manifest claiming option_c_input_major must fail closed"
+    );
+    let parsed_segments: Manifest = serde_json::from_value(segments)?;
+    assert!(
+        parsed_segments
+            .check_fitq2_layout(ExpertTileOrder::InputMajor, [12, 0])
+            .is_err()
+    );
+    // 5. Wrong tp, ep, capacity, geometry, tp=0, ep=0, cross-device compute.
+    assert!(Exl3Execution::validate_fitq2_manifest(&base, ExpertGeometry::QWEN4_MOE, 128, 1, 1, ExpertTileOrder::InputMajor, [12, 0]).is_err());
+    assert!(Exl3Execution::validate_fitq2_manifest(&base, ExpertGeometry::QWEN4_MOE, 128, 0, 1, ExpertTileOrder::InputMajor, [12, 0]).is_err());
+    assert!(Exl3Execution::validate_fitq2_manifest(&base, ExpertGeometry::QWEN4_MOE, 128, 2, 0, ExpertTileOrder::InputMajor, [12, 0]).is_err());
+    assert!(Exl3Execution::validate_fitq2_manifest(&base, ExpertGeometry::QWEN4_MOE, 128, 2, 2, ExpertTileOrder::InputMajor, [12, 0]).is_err());
+    assert!(Exl3Execution::validate_fitq2_manifest(&base, ExpertGeometry::QWEN4_MOE, 256, 2, 1, ExpertTileOrder::InputMajor, [12, 0]).is_err());
+    assert!(Exl3Execution::validate_fitq2_manifest(&base, ExpertGeometry::GLM5_FLASH, 128, 2, 1, ExpertTileOrder::InputMajor, [12, 0]).is_err());
+    assert!(Exl3Execution::validate_fitq2_manifest(&base, ExpertGeometry::QWEN4_MOE, 128, 2, 1, ExpertTileOrder::InputMajor, [12, 1]).is_err());
 
-    // GLM Flash validate_glmf_fitq2 delegates cleanly and preserves Option-C error and Q2/Q3 tier check.
+    // GLM Flash validate_glmf_fitq2 delegates cleanly and preserves Option-C error, SM120 compute,
+    // non-segment guard, and Q2/Q3 tier check.
     let glmf = make_manifest(
         ExpertGeometry::GLM5_FLASH,
         [12, 0],
         1024,
         2,
+        1,
         [FITQ_FQ2, FITQ_FQ3],
         "fp32",
         Some("option_c_input_major"),
@@ -661,6 +714,9 @@ fn validate_fitq2_manifest_enforces_option_c_srow_geometry_and_glmf_delegation()
             .to_string()
             .contains("Option-C")
     );
+    let mut glmf_sm121 = glmf.clone();
+    glmf_sm121["compute"] = serde_json::json!([12, 1]);
+    assert!(Exl3Execution::validate_glmf_fitq2(glmf_sm121, 1024, 2).is_err());
     let mut glmf_wrong_tiers = glmf;
     glmf_wrong_tiers["bits"] = serde_json::json!([4, FITQ_Q4K6]);
     assert!(Exl3Execution::validate_glmf_fitq2(glmf_wrong_tiers, 1024, 2).is_err());

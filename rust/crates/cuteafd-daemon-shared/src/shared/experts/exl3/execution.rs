@@ -728,8 +728,14 @@ impl Manifest {
     fn check_fitq2_layout(
         &self,
         tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+        expected_compute: [i32; 2],
     ) -> Result<()> {
         let expected = super::fitq2::routed_layout_name(tile_order);
+        ensure!(
+            matches!(expected_compute, [12, 0 | 1]),
+            "native FITQ 2.0 routed export requires SM120 or SM121 target device \
+             (got compute={expected_compute:?})"
+        );
         ensure!(
             self.codebook.as_deref() == Some("fitq") && self.fitq_srow_bytes == 4,
             "native FITQ 2.0 routed export requires codebook=\"fitq\" and fitq_srow_bytes == 4 \
@@ -743,10 +749,11 @@ impl Manifest {
             self.fitq2_routed_layout
         );
         ensure!(
-            matches!(self.compute, Some([12, 0 | 1])) && !self.wire_input()?,
-            "native FITQ 2.0 routed export requires SM120/SM121 BF16-core Option-C programs \
-             (got compute={:?}, input_format={:?})",
+            self.compute == Some(expected_compute) && !self.row_addresses && !self.wire_input()?,
+            "native FITQ 2.0 routed export requires non-segment BF16-core Option-C programs \
+             matching device compute {expected_compute:?} (got compute={:?}, row_addresses={}, input_format={:?})",
             self.compute,
+            self.row_addresses,
             self.input_format
         );
         Ok(())
@@ -1712,23 +1719,33 @@ impl<'a> Exl3Execution<'a> {
     }
 
     /// Validate one native FITQ 2.0 routed AOT manifest against `geometry`, `capacity`,
-    /// `tp`, and `tile_order`.
+    /// `routed_tp`, `ep_groups`, `tile_order`, and exact target `expected_compute`
+    /// (`[12, 0]` for SM120 RTX, `[12, 1]` for SM121 Spark).
     ///
     /// Enforces `codebook == "fitq"`, explicit `fitq_srow_bytes == 4` (rejecting `2`
     /// or omitted), Option-C `fitq2_routed_layout` matching `tile_order`
-    /// (`"option_c_input_major"` or `"option_c_n64_major"`), SM120/SM121 compute,
-    /// exact geometry/capacity/TP/activation/`swiglu_limit`, and native contract/dispatch.
+    /// (`"option_c_input_major"` or `"option_c_n64_major"`), non-segment BF16-core
+    /// contract (`!row_addresses`, `!wire_input`), exact compute match, exact
+    /// geometry/capacity/EP×TP/activation/`swiglu_limit`, and native contract/dispatch.
+    #[allow(clippy::too_many_arguments)]
     pub fn validate_fitq2_manifest(
         meta: &serde_json::Value,
         geometry: cuteafd_core::ExpertGeometry,
         capacity: u32,
-        tp: usize,
+        routed_tp: usize,
+        ep_groups: usize,
         tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+        expected_compute: [i32; 2],
     ) -> Result<()> {
         ensure!(
-            tp > 0 && (geometry.intermediate as usize) % tp == 0,
-            "invalid FITQ 2.0 routed TP{tp} for intermediate {}",
+            routed_tp > 0 && (geometry.intermediate as usize) % routed_tp == 0,
+            "invalid FITQ 2.0 routed TP{routed_tp} for intermediate {}",
             geometry.intermediate
+        );
+        ensure!(
+            ep_groups > 0 && (geometry.experts as usize) % ep_groups == 0,
+            "invalid FITQ 2.0 routed EP{ep_groups} for experts {}",
+            geometry.experts
         );
         ensure!(
             meta.get("fitq_srow_bytes").and_then(|v| v.as_u64()) == Some(4),
@@ -1736,7 +1753,7 @@ impl<'a> Exl3Execution<'a> {
             meta.get("fitq_srow_bytes")
         );
         let parsed: Manifest = serde::Deserialize::deserialize(meta)?;
-        parsed.check_fitq2_layout(tile_order)?;
+        parsed.check_fitq2_layout(tile_order, expected_compute)?;
         parsed.validate_native_contract()?;
         let epilogue = if geometry.partial_replies() {
             Exl3Epilogue::PartialReplies
@@ -1745,18 +1762,18 @@ impl<'a> Exl3Execution<'a> {
         };
         parsed.dispatch(epilogue)?;
         let expected_activation = exl3_activation(geometry.activation())?;
-        let expected_decode = !parsed.row_addresses && capacity <= Exl3Prefill::DECODE_ROWS;
+        let expected_decode = capacity <= Exl3Prefill::DECODE_ROWS;
         ensure!(
             parsed.capacity == capacity as usize
                 && parsed.hidden == geometry.hidden as usize
-                && parsed.intermediate == geometry.intermediate as usize / tp
-                && parsed.experts == geometry.experts as usize
+                && parsed.intermediate == geometry.intermediate as usize / routed_tp
+                && parsed.experts == geometry.experts as usize / ep_groups
                 && parsed.top_k == geometry.topk as usize
                 && parsed.swiglu_limit == geometry.swiglu_limit()
                 && parsed.activation.as_deref().unwrap_or("silu") == expected_activation
                 && parsed.decode_capacity == Some(expected_decode)
                 && matches!(parsed.output_dtype.as_str(), "fp32" | "bf16"),
-            "FITQ 2.0 m{capacity} TP{tp} manifest disagrees with {} geometry or Option-C contract",
+            "FITQ 2.0 m{capacity} EP{ep_groups}xTP{routed_tp} manifest disagrees with {} geometry or Option-C contract",
             geometry.key()
         );
         Ok(())
@@ -1769,13 +1786,13 @@ impl<'a> Exl3Execution<'a> {
             geometry,
             capacity,
             tp,
+            1,
             cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor,
+            [12, 0],
         )?;
         let meta: Manifest = serde_json::from_value(value)?;
         ensure!(
-            meta.compute == Some([12, 0])
-                && !meta.row_addresses
-                && meta.bits == cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS
+            meta.bits == cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS
                 && meta.output_dtype == "fp32",
             "GLM Flash m{capacity} needs the native SM120 FITQ 2.0 Q2/Q3 TP{tp} export"
         );
@@ -1992,8 +2009,16 @@ impl<'a> Exl3Execution<'a> {
         let lead = &weights[members[0]];
         for weight in bound() {
             meta.validate_residency(&weight.layout, geometry)?;
-            if let super::ArenaOwner::Fitq2 { tile_order, .. } = &weight._arena {
-                meta.check_fitq2_layout(*tile_order)?;
+            if let super::ArenaOwner::Fitq2 { tile_order, spark, .. } = &weight._arena {
+                let info = library.cuda_device_info(device)?;
+                let device_compute = [info.compute_capability_major, info.compute_capability_minor];
+                let expected_compute = if *spark { [12, 1] } else { [12, 0] };
+                ensure!(
+                    device_compute == expected_compute,
+                    "native FITQ 2.0 routed weights (spark={spark}) require compute {expected_compute:?}, \
+                     bound device is {device_compute:?}"
+                );
+                meta.check_fitq2_layout(*tile_order, device_compute)?;
             }
             ensure!(
                 weight.layout.world == lead.layout.world

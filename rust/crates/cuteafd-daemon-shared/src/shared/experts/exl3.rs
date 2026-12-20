@@ -123,6 +123,7 @@ enum ArenaOwner<'a> {
     Fitq2 {
         views: Vec<crate::shared::memory::device::Allocation<'a>>,
         tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+        spark: bool,
     },
     Mount(DeviceAllocation<'a>),
     Push { _rank: std::rc::Rc<crate::shared::memory::weight_arena::ReadyArena<'a>> },
