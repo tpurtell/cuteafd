@@ -112,17 +112,24 @@ def verified_payloads(root, token):
     """Host-local hint from the serialized installer, never supplied by a bundle.
 
     As for ACTIVE, trust the local store writer and filesystem change tracking.
-    A missing or stale hint costs a rehash. Always verify the release, all
+    Missing, stale or malformed hints cost a rehash. Always verify the release, all
     receipt digests and exact tree shape. Resume and Rust consumption verify
     bytes independently, including changes invisible to filesystem metadata.
     """
     try:
-        record = read(directory(root, "placement-sets/verified") / token)
+        folder = directory(root, "placement-sets/verified")
     except FileNotFoundError:
         return set()
-    if record["schema"] != 1 or record["release"] != token or type(record["files"]) is not list:
-        raise ValueError("invalid placement verification record")
-    return {hexdigest(stamp) for stamp in record["files"]}
+    try:
+        record = read(folder / token)
+        if (type(record) is not dict or type(record.get("schema")) is not int
+                or record["schema"] != 1 or record.get("release") != token
+                or type(record.get("files")) is not list):
+            return set()
+        return {hexdigest(stamp) for stamp in record["files"]}
+    except (FileNotFoundError, ValueError):
+        # Discard the entire hint, including any valid stamps before a bad one.
+        return set()
 
 
 def inventory(path, marker, digest, durable=False, *, verified=None, observed=None):

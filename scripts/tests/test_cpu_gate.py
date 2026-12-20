@@ -2896,6 +2896,18 @@ def test_relaxed_summary_says_no_placement_publication_matches():
     assert 'No placement publication matches inputs key kkkk' not in gate.render(record)
 
 
+def test_relaxed_summary_explains_unmatched_grouped_inputs():
+    placement = {kind: {'key': 'k' * 64, 'how': 'unmatched', 'path': None}
+                 for kind in gate.PLACEMENT_VARIABLES}
+    record = {'task': 't', 'verdict': 'failed', 'head': 'a' * 40, 'dirty': False, 'suites': [
+        {'suite': 'cargo', 'status': 'failed', 'failed': 1, 'placement_inputs': placement}]}
+    text = gate.render(record)
+    for path in gate.NO_MATCHING_INPUTS.values():
+        assert f'This relaxed run used {path}' in text
+    assert 'are expected until a matching pair is staged' in text
+    assert '--stage-placement-only' in text and '--placement-release' in text
+
+
 def test_parse_locks_held_matches_peerswarm_csv_format():
     assert gate.parse_locks_held({}) == []
     assert gate.parse_locks_held({'PEERSWARM_LOCKS_HELD': ''}) == []

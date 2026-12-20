@@ -4597,6 +4597,8 @@ def render(record):
             elif entry and entry.get('key') and entry.get('matches') is not False:
                 if entry.get('how') == 'unmatched':
                     lines.append(f"\nNo grouped placement matches {kind} key {entry['key'][:16]}. "
+                                 f"This relaxed run used {NO_MATCHING_INPUTS[kind]}, so failures in tests "
+                                 "that read these inputs are expected until a matching pair is staged. "
                                  "Stage a verified pair with land-pr --stage-placement-only and rerun "
                                  "with --placement-release.")
                     continue

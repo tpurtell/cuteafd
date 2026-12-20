@@ -393,6 +393,17 @@ def test_placement_receipts_reuse_only_unchanged_payloads(hosts, production, mon
     assert switch.host_op(root, "verify", token) == doc
     assert set(opened) == payloads
     opened.clear()
+    # A broken hint cannot short-circuit even a single payload check.
+    saved = switch.read(stamps)
+    for raw in (b"{", b"[]", b"{}", identity.canonical(dict(saved, schema=True)),
+                identity.canonical(dict(saved, release="0" * 32)),
+                identity.canonical(dict(saved, files=[*saved["files"], "invalid"]))):
+        stamps.write_bytes(raw)
+        assert switch.host_op(root, "check", token) == doc
+        assert set(opened) == payloads
+        assert stamps.read_bytes() == raw
+        opened.clear()
+    switch.replace(stamps, saved)
     # A same-size write with mtime restored must invalidate the cached evidence.
     before = target.stat()
     target.write_bytes(original[::-1])
@@ -402,7 +413,7 @@ def test_placement_receipts_reuse_only_unchanged_payloads(hosts, production, mon
         switch.install(root, token)
     assert opened == [target]
     switch.replace(stamps, dict(schema=1, release=token, files=["invalid"]))
-    with pytest.raises(ValueError, match="invalid"):
+    with pytest.raises(ValueError, match="corrupt placement file"):
         switch.install(root, token)
     stamps.unlink()
     with pytest.raises(ValueError, match="corrupt placement file"):
