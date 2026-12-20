@@ -321,7 +321,8 @@ def _records(root, recipe, split):
 def _options(recipe, expert_bits=None):
     """The adapter's options. A FITQ 2.0 recipe quantizes the core the old compact view at its core code's width did."""
     from . import fitq2
-    core = (fitq2.CORE_CODES[recipe.core_code],) if recipe.core_code else recipe.core_widths
+    code = getattr(recipe, "core_code", None)
+    core = (fitq2.CORE_CODES[code],) if code else recipe.core_widths
     return dict(core_widths=core,
                 expert_bits=recipe.expert_bits if expert_bits is None else expert_bits)
 
