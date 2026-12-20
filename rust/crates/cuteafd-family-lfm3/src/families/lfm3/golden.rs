@@ -8,7 +8,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::{GqaKvFormat, KvPrecision};
 use cuteafd_engine::prefix::PrefixFamily;
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader_lfm3::families::lfm3::cache::KvFormats;
+use cuteafd_loader_lfm3::families::lfm3::cache::{KvFormats, PAGE_ROWS};
 use cuteafd_loader_placement::plan::Checkpoint;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -123,6 +123,19 @@ fn read<T: serde::de::DeserializeOwned>(p: &Path) -> Result<T> {
     )?)
 }
 
+// Align workspace geometry only. Forward and score exactly the requested tokens.
+fn unit_capacity(chunk: usize, control_rows: usize, compiled_rows: usize) -> Result<usize> {
+    let rows = chunk
+        .max(control_rows)
+        .checked_next_multiple_of(PAGE_ROWS as usize)
+        .context("LFM3 golden unit capacity overflow")?;
+    ensure!(
+        rows > 0 && rows <= compiled_rows,
+        "LFM3 golden unit rows ({rows}) must be positive and within exported capacity {compiled_rows}"
+    );
+    Ok(rows)
+}
+
 fn check_head_capacity(rows: usize, compiled_heads: usize, graphs: bool, bms: bool) -> Result<()> {
     ensure!(rows <= compiled_heads, "LFM3 head rows exceed the exported decode capacity {compiled_heads}");
     if rows > 64 {
@@ -197,7 +210,7 @@ pub fn run(args: Args) -> Result<()> {
     let formats = KvFormats::resolve(Some(args.gqa_kv_cache), Some(args.swa_kv_cache))?;
     let checkpoint = Checkpoint::open(&args.snapshot)?;
     let manifest = super::programs::manifest(&args.manifest)?;
-    let (_, compiled_heads) = super::programs::capacities(&manifest["families"]["lfm3"])?;
+    let (compiled_rows, compiled_heads) = super::programs::capacities(&manifest["families"]["lfm3"])?;
     check_head_capacity(args.head_rows, compiled_heads, args.check_decode_graphs, formats.full.bms_layout().is_some())?;
     // SAFETY: explicitly selected native coordinator library from the reviewed development build.
     let library = unsafe { NativeLibrary::load(&args.native_lib) }?;
@@ -209,7 +222,7 @@ pub fn run(args: Args) -> Result<()> {
     let chunk = args.prefill_chunk.min(context);
     ensure!(args.head_rows <= chunk, "LFM3 golden head rows exceed the reference window");
     let cap = Capacity {
-        rows: chunk.max(control.as_ref().map_or(0, |c| c.rows())),
+        rows: unit_capacity(chunk, control.as_ref().map_or(0, |c| c.rows()), compiled_rows)?,
         pages: context.div_ceil(64) * if args.prefix_check_at.is_some() { 2 } else { 1 },
         sequences: if args.prefix_check_at.is_some() { 2 } else { 1 },
         marks: if args.prefix_check_at.is_some() { 2 } else { 0 },
@@ -309,6 +322,23 @@ pub fn run(args: Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn golden_unit_alignment_keeps_logical_tail_and_singletons() -> Result<()> {
+        use super::super::prefix_probe::prefill_steps;
+
+        // Vendor window a00 ends at position 1870 within a 4096-row chunk.
+        let rows = unit_capacity(1870, 0, 4096)?;
+        assert_eq!(rows, 1920);
+        assert_eq!(prefill_steps(false, 1870, 1870, rows)?, [0..1870]);
+        let rows = unit_capacity(1, 0, 4096)?;
+        assert_eq!(rows, 64);
+        assert_eq!(prefill_steps(false, 3, 1, rows)?, [0..1, 1..2, 2..3]);
+        assert_eq!(unit_capacity(1, 128, 128)?, 128);
+        assert!(unit_capacity(65, 0, 96).is_err());
+        assert!(unit_capacity(1, 129, 128).is_err());
+        Ok(())
+    }
 
     #[test]
     fn wide_verify_requires_matching_eager_role() -> Result<()> {
