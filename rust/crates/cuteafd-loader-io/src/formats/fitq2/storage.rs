@@ -36,7 +36,16 @@ fn headers(dir: &Path, shard: &Shard) -> Result<Vec<(String, Header)>> {
     );
     let mut buf = vec![0; len as usize];
     file.read_exact(&mut buf)?;
-    let mut raw = unique_json(&buf)?;
+    let json_len = buf
+        .iter()
+        .rposition(|b| *b != b' ')
+        .context("empty FITQ header")?
+        + 1;
+    ensure!(
+        buf.first() == Some(&b'{') && buf[json_len - 1] == b'}' && buf.len() - json_len < 256,
+        "invalid FITQ header padding"
+    );
+    let mut raw = unique_json(&buf[..json_len])?;
     let meta = &raw["__metadata__"];
     ensure!(
         meta["format"] == "fitq"

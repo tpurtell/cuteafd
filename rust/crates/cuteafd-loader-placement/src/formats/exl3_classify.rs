@@ -10,6 +10,10 @@ pub fn classify_routed_exl3_codebook(
     family: &str,
     is_routed_expert_tensor: impl Fn(&str) -> bool,
 ) -> anyhow::Result<Option<Exl3Codebook>> {
+    if let Some(view) = checkpoint.view.as_ref().filter(|v| v.fitq2().is_some()) {
+        let plan = super::fitq2::routed_plan(view, 1, false, false)?;
+        return Ok((!plan.is_empty()).then_some(Exl3Codebook::FitqF32));
+    }
     #[derive(Default)]
     struct StemState {
         trellis: bool,

@@ -325,6 +325,19 @@ mod tests {
         let view = CheckpointView::select(d, CoreView::Original)?;
         assert!(routed_plan(&view, 1, false, true).is_err());
         assert!(routed_plan(&view, 3, true, false).is_err());
+        let checkpoint = Checkpoint::inventory_view(&view)?;
+        assert_eq!(
+            crate::plan::experts_core::checkpoint_fitq_pair(&checkpoint, 1)?,
+            Some(FITQ_SPLIT_TIERS)
+        );
+        assert_eq!(
+            crate::formats::exl3_classify::classify_routed_exl3_codebook(
+                &checkpoint,
+                "qwen4moe",
+                routed
+            )?,
+            Some(Exl3Codebook::FitqF32)
+        );
         let plan = routed_plan(&view, 2, true, false)?;
         assert_eq!(plan.len(), 1);
         let layer = &plan["model.layers.0.mlp"];

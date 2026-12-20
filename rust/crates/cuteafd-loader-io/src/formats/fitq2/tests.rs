@@ -194,3 +194,70 @@ fn lsb_signs_and_plain8_inverse() {
         assert_eq!(tiled[tile * 256 + lane * 8 + slot], *b);
     }
 }
+
+#[test]
+fn independently_calculated_logical_digest() {
+    // Python hashlib over sorted, compact ensure_ascii JSON. This checks that
+    // layout fields disappear and the unit round-trips as exactly 3d116618.
+    let root = json!({"meta":{"tensor_sha256":{"β":"a".repeat(64)}},"tensors":{
+        "β":{"kind":"packed","unit":f32::from_bits(0x3d116618) as f64,"shard":7,"parts":{"streams":"physical"}}
+    }});
+    assert_eq!(
+        integrity::weights(&root).unwrap(),
+        "23c7185738a83b9f0a33dabc056e2b93c2223df29be5e9beee25206774bbca7f"
+    );
+}
+
+#[test]
+fn check_every_program_and_version_guard() {
+    use crate::formats::exl3_storage::tile_bytes;
+    let cfg = json!({"quantization_config":{"quant_method":"fitq","version":VERSION,"tile_order":"input_major","manifest":MANIFEST}});
+    check_config(&cfg).unwrap();
+    for field in ["quant_method", "version", "tile_order", "manifest"] {
+        let mut invalid = cfg.clone();
+        invalid["quantization_config"][field] = "invalid".into();
+        assert!(check_config(&invalid).is_err());
+    }
+    for name in [
+        "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6",
+    ] {
+        let (marker, w, _) = code(name).unwrap();
+        assert_eq!(tile_bytes(marker as usize), w * 4);
+    }
+    for name in [
+        "fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "t2", "t3", "t4", "t5", "t6",
+    ] {
+        assert!(code(name).is_err(), "{name}");
+    }
+}
+
+#[test]
+fn reject_ambiguous_json_and_invalid_padding() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut root = generate(d, false);
+    let mut bytes = seal(&mut root);
+    bytes.push(b' ');
+    assert!(load(d, &bytes).is_err());
+    root["meta"].as_object_mut().unwrap().remove("partial");
+    assert!(load(d, &seal(&mut root)).is_err());
+    let mut root = generate(d, false);
+    root["meta"]["optional_extensions"] = json!({"signature":"0".repeat(64)});
+    load(d, &seal(&mut root)).unwrap();
+    let index = fs::read_to_string(d.join(INDEX)).unwrap();
+    let duplicate = index.replacen(
+        r#""a":"model.safetensors""#,
+        r#""a":"model.safetensors","a":"model.safetensors""#,
+        1,
+    );
+    assert!(Manifest::read(d, &seal(&mut root), duplicate.as_bytes(), None).is_err());
+    generate_with(d, false, |h| {
+        let pad = h
+            .as_object_mut()
+            .unwrap()
+            .remove("__fitq_shard_pad")
+            .unwrap();
+        h["__fitq_pad_bad"] = pad;
+    });
+    assert!(load(d, &fs::read(d.join(MANIFEST)).unwrap()).is_err());
+}

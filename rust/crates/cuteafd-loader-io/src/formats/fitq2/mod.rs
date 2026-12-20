@@ -26,6 +26,14 @@ pub fn check_config(config: &Value) -> Result<()> {
             && q["manifest"] == MANIFEST,
         "expected FITQ 2.0-dev input_major with {MANIFEST}"
     );
+    if let Some(nested) = config.pointer("/text_config/quantization_config") {
+        for field in ["quant_method", "version", "tile_order", "manifest"] {
+            ensure!(
+                nested[field] == q[field],
+                "conflicting FITQ text config {field}"
+            );
+        }
+    }
     Ok(())
 }
 
