@@ -586,15 +586,25 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
             self.submit(|e| {
                 if e.drafter() > 0 && !catchups.is_empty() { e.mtp_update(Source::Verify, &catchups)?; }
                 e.accept(&kept)?;
-                if self.shape.record.is_bms() {
-                    for v in verified.iter() {
-                        let accepted = v.kept.map_or(0, |(rows, _)| rows);
-                        if accepted < v.rows.len() {
-                            e.discard_staged(v.placement.slot, v.start + accepted, v.rows.len() - accepted)?;
-                        }
+                if !self.shape.record.is_bms() { return e.complete(); }
+                // The verify and KDA commit are queued. Attempt every rejected suffix
+                // before closing the graph cycle, even if one discard fails. complete()
+                // orders the step but need not drain it. Any error escapes submit, which
+                // retires and drains the engine before we can publish lengths or anchors.
+                let mut failures = Vec::new();
+                for v in verified.iter() {
+                    let accepted = v.kept.map_or(0, |(rows, _)| rows);
+                    if accepted == v.rows.len() { continue; }
+                    let slot = v.placement.slot;
+                    if let Err(error) = e.discard_staged(slot, v.start + accepted, v.rows.len() - accepted) {
+                        failures.push(format!("discard slot {slot} failed ({error:#})"));
                     }
                 }
-                e.complete()
+                if let Err(error) = e.complete() {
+                    failures.push(format!("complete failed ({error:#})"));
+                }
+                ensure!(failures.is_empty(), "Ling BMS acceptance failed ({})", failures.join(", "));
+                Ok(())
             })?;
         }
         for v in verified.iter_mut() {
@@ -665,6 +675,7 @@ mod tests {
         Verify(Step, Vec<(usize, usize, usize)>),
         Accept(Vec<Kept>),
         Discard(usize, usize, usize),
+        Shutdown,
         Seal(Vec<BmsSeal>),
         Cancel(usize),
         Complete,
@@ -686,6 +697,9 @@ mod tests {
         library: &'a NativeLibrary,
         dense: usize,
         calls: Vec<Call>,
+        fail_discard: Option<usize>,
+        fail_complete: bool,
+        retired: bool,
         mtp: Option<HostMtp>,
         /// What each row of the prefill capture and of the last verify's hidden plane holds:
         /// `(slot, position)` of the target row, as the device planes would.
@@ -700,8 +714,15 @@ mod tests {
     impl<'a> NextnExecution<'a, Placement> for Recorder<'a> {
         type Ticket = (usize, usize);
         fn library(&self) -> &'a NativeLibrary { self.library }
-        fn require_live(&self) -> Result<()> { Ok(()) }
-        fn shutdown(&mut self) -> Result<()> { Ok(()) }
+        fn require_live(&self) -> Result<()> {
+            ensure!(!self.retired, "Ling recorder retired");
+            Ok(())
+        }
+        fn shutdown(&mut self) -> Result<()> {
+            self.retired = true;
+            self.calls.push(Call::Shutdown);
+            Ok(())
+        }
         fn selector_ready(&mut self, _: &mut TokenSelector<'a>) -> Result<()> { Ok(()) }
         fn route(&self, layer: usize) -> FfnRoute { if layer < self.dense { FfnRoute::Local } else { FfnRoute::Spark } }
         fn verify_bucket_rows(&self, rows: usize) -> usize { rows }
@@ -746,6 +767,7 @@ mod tests {
         }
         fn complete(&mut self) -> Result<()> {
             self.calls.push(Call::Complete);
+            ensure!(!self.fail_complete, "injected completion error");
             Ok(())
         }
         fn drafter(&self) -> usize { if self.mtp.is_some() { super::super::mtp::DRAFTS } else { 0 } }
@@ -772,6 +794,7 @@ mod tests {
         }
         fn discard_staged(&mut self, slot: usize, start: usize, rows: usize) -> Result<()> {
             self.calls.push(Call::Discard(slot, start, rows));
+            ensure!(self.fail_discard != Some(slot), "injected discard error");
             Ok(())
         }
         fn poll_idle(&mut self) -> Result<()> { self.calls.push(Call::PollIdle); Ok(()) }
@@ -835,6 +858,8 @@ mod tests {
             assert!(adapter.propose(&[], &mut |_, _| unreachable!()).unwrap_err().to_string().contains("NextN"));
             let mut pool = RefPagePool::new(64, 64);
             let mut p = placement(&mut pool, 2, 2)?;
+            // The recorder bypasses Shape::validate at a chosen frontier to exercise
+            // scheduling only. Public BMS launches remain refused and unqualified.
             p.len = 61;
             assert!(adapter.verify_device(&mut [(&mut p, &[1, 2, 3, 4])], true, &pool).is_err());
             let mut alias = placement(&mut pool, 2, 1)?;
@@ -854,6 +879,36 @@ mod tests {
                 }
             }
             assert_eq!(p.len, 64);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn bms_discard_failure_finishes_cleanup_then_retires_without_publication() -> Result<()> {
+        with_record(4, 1, false, cuteafd_core::MlaKvLayout::I4m, |adapter| {
+            let mut pool = RefPagePool::new(64, 64);
+            let mut a = placement(&mut pool, 2, 1)?;
+            let mut b = placement(&mut pool, 7, 1)?;
+            let (mut da, mut db) = (LingDraft::default(), LingDraft::default());
+            adapter.verify_device(&mut [(&mut a, &[1, 2]), (&mut b, &[3])], true, &pool)?;
+            {
+                let mut recorder = adapter.execution.borrow_mut();
+                recorder.fail_discard = Some(2);
+                recorder.fail_complete = true;
+            }
+            let error = adapter.accept(&mut [
+                common::Verified { placement: &mut a, seq: &mut da, start: 0, history: (), rows: &[1, 2],
+                    first_row: 0, kept: Some((1, 9)), finished: false, neural: false },
+                common::Verified { placement: &mut b, seq: &mut db, start: 0, history: (), rows: &[3],
+                    first_row: 2, kept: None, finished: false, neural: false },
+            ], true).unwrap_err();
+            assert!(error.to_string().contains("discard slot 2 failed"));
+            assert!(error.to_string().contains("injected completion error"));
+            assert_eq!(&calls(adapter)[2..], [Call::Discard(2, 1, 1), Call::Discard(7, 0, 1),
+                Call::Complete, Call::Shutdown]);
+            assert_eq!((a.len, b.len, da.anchor, db.anchor), (0, 0, None, None));
+            assert!(adapter.verify_device(&mut [(&mut a, &[4])], true, &pool).is_err());
+            assert!(calls(adapter).is_empty());
             Ok(())
         })
     }
@@ -890,7 +945,7 @@ mod tests {
         }).transpose()?;
         let adapter = Adapter { cfg: &cfg, owners: Owners { kda: vec![], mla: vec![], readers: vec![], mtp: None },
             execution: RefCell::new(Recorder { library: &library, dense, calls: vec![], mtp, prefill_plane: vec![],
-                verify_plane: vec![] }), library: &library,
+                verify_plane: vec![], fail_discard: None, fail_complete: false, retired: false }), library: &library,
             shape: Shape { record, ..SHAPE }, profile: RefCell::new([0.; 2]) };
         test(&adapter)
     }

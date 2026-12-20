@@ -44,7 +44,11 @@ pub(super) fn commit_list(seals: &[BmsSeal], slots: usize, pages: usize) -> Resu
             "Ling BMS commit aliases a slot or destination");
         bytes.extend(seal.slot.to_le_bytes());
     }
-    for seal in seals { bytes.extend(i32::try_from(seal.unit)?.to_le_bytes()); }
+    for (index, seal) in seals.iter().enumerate() {
+        let page = i32::try_from(seal.unit)
+            .with_context(|| format!("Ling BMS commit seal {index} page {} exceeds i32", seal.unit))?;
+        bytes.extend(page.to_le_bytes());
+    }
     Ok(bytes)
 }
 
@@ -153,6 +157,9 @@ mod tests {
         assert_eq!(commit_list(&seals, 3, 8)?, [2i32, 0, 7, 3].map(i32::to_le_bytes).concat());
         assert!(commit_list(&seals, 2, 8).is_err());
         assert!(commit_list(&seals, 3, 7).is_err());
+        let large = BmsSeal { unit: i32::MAX as u32 + 1, ..seals[1] };
+        let error = commit_list(&[seals[0], large], 3, large.unit as usize + 1).unwrap_err();
+        assert!(error.to_string().contains("seal 1 page 2147483648 exceeds i32"));
         for bad in [BmsSeal { slot: 2, ..seals[1] }, BmsSeal { unit: 7, ..seals[1] },
             BmsSeal { start: 0, ..seals[1] }, BmsSeal { row: 1, ..seals[1] }] {
             assert!(commit_list(&[seals[0], bad], 3, 8).is_err());
