@@ -237,9 +237,9 @@ pub unsafe fn with_resident_pair<T>(
         }).transpose())?;
     let weights = [
         diagnostics.observe(&physical, Site::TargetWeights { rank: 0 }, ||
-            RankWeights::load(devices[0], &programs[0], checkpoint, &cfg, 0, 2, rows, head_rows, left.context, left.static_weights, request.attention))?,
+            RankWeights::load(devices[0], &programs[0], checkpoint, &cfg, 0, 2, rows, head_rows, left.context, left.static_weights, request.attention, request.target_prefill))?,
         diagnostics.observe(&physical, Site::TargetWeights { rank: 1 }, ||
-            RankWeights::load(devices[1], &programs[1], checkpoint, &cfg, 1, 2, rows, head_rows, right.context, right.static_weights, request.attention))?,
+            RankWeights::load(devices[1], &programs[1], checkpoint, &cfg, 1, 2, rows, head_rows, right.context, right.static_weights, request.attention, request.target_prefill))?,
     ];
     let mut ranks = [
         diagnostics.observe(&physical, Site::TargetExecution { rank: 0 }, ||
@@ -704,7 +704,7 @@ pub unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitRequest,
         experts::open(&library, gpu, peers, input, &solved))?;
     let weights = diagnostics.observe(&[gpu], Site::TargetWeights { rank: 0 }, ||
         RankWeights::load(device, &programs, checkpoint, &cfg, 0, 1, request.stage_rows,
-            request.decode_rows as usize, target.context, target.static_weights, request.attention))?;
+            request.decode_rows as usize, target.context, target.static_weights, request.attention, request.target_prefill))?;
     let mut rank = diagnostics.observe(&[gpu], Site::TargetExecution { rank: 0 }, ||
         RankExecutor::new(&weights, &programs, &cfg, target.cache, request.decode_rows as usize, target.workspace, &diagnostics))?;
     rank.configure_decode_buckets(&programs, bucket_mode, decode_graph_state(&request),
@@ -907,7 +907,7 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
         })?;
         let mut pool = PoolFacts::new(Context::resolve(cfg.max_position, Some(32768)), Some(2 << 20), UNIT_TOKENS);
         pool.target = Some(3 << 20);
-        let raw = fit::FitRequest { attention: cuteafd_loader_placement::placement::AttentionPlacement::Layers, gpu_bytes: vec![96 << 30; gpus], spark_bytes: vec![115 << 30; sparks],
+        let raw = fit::FitRequest { target_prefill: None, attention: cuteafd_loader_placement::placement::AttentionPlacement::Layers, gpu_bytes: vec![96 << 30; gpus], spark_bytes: vec![115 << 30; sparks],
             resident_weight_limit: cuteafd_loader_placement::placement::ResidentWeights(73 << 30),
             drafter, draft_tp2, formats: KvFormats::DEFAULT, pool, onboard: if gpus == 2 && sparks > 0 { Onboard::Layers(12) } else { Onboard::Auto }, decode_rows,
             state_slots: 8, device_sampling: None, prefill_waves: waves, stage_rows: unit_rows as usize,

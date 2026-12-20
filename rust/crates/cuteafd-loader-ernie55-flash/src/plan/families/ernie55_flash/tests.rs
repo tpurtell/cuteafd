@@ -1763,3 +1763,47 @@ fn ernie55_retained_prefix_host_slabs_are_not_double_charged_for_page_tables() -
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "reads installed ERNIE Flash K6/K8 MC headers via CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
+fn installed_ernie55_mul1_prefill_target_only() -> anyhow::Result<()> {
+    use crate::families::ernie55_flash::projections::{TargetPrefill, WeightPlan};
+    use cuteafd_loader_placement::formats::mul1_prefill::{COUNTERS, Precision, ROUTE_MIN_ROWS, SCRATCH};
+    use cuteafd_loader_placement::placement::AttentionPlacement;
+
+    let rows = ROUTE_MIN_ROWS;
+    let decode = 128;
+    for view in [CoreView::K8Compact, CoreView::K6Compact] {
+        let checkpoint = Checkpoint::open_view(&CheckpointView::select(&snapshot(), view)?)?;
+        let cfg = Model::open(&checkpoint)?.cfg;
+        let target = |ranks| WeightPlan::target(&cfg, &checkpoint, 0, ranks, AttentionPlacement::Layers);
+        let plan = target(1)?;
+        let config = TargetPrefill { sms: 188, precision: Precision::A8 };
+        assert!(target(2)?.prefill_layout(config, rows).is_err());
+        let a8 = plan.prefill_layout(config, rows)?;
+        let a16 = plan.prefill_layout(TargetPrefill { precision: Precision::A16, ..config }, rows)?;
+        assert_eq!(a8.chain_rows(decode), decode);
+        assert_eq!(a16.chain_rows(decode), rows);
+        assert_eq!(a8.receipts()?.map(|(name, _)| name), [SCRATCH, COUNTERS]);
+        assert!(plan.projection_scratch(a8.chain_rows(decode))?.unwrap().packed_bytes()?
+            < plan.projection_scratch(a16.chain_rows(decode))?.unwrap().packed_bytes()?);
+        for &matrix in &a8.owner().matrices {
+            assert!(a8.owner().runs(matrix, 1));
+            assert!(!a16.owner().runs(matrix, 1));
+            assert_eq!(a16.owner().runs(matrix, rows), matrix.n >= matrix.k);
+        }
+        let abi: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../cuteafd-daemon-shared/src/shared/dense_trellis/v41_core_abi.json"
+        ))?;
+        let names = abi.as_object().unwrap().keys().collect::<Vec<_>>();
+        let mut manifest = serde_json::json!({
+            "families": {"dense_trellis_k6": {"v41_programs": names}},
+            "programs": names.iter().map(|name| serde_json::json!({"name":format!("dense_trellis_k6_{name}")})).collect::<Vec<_>>()
+        });
+        assert!(!a8.program_names(&manifest)?.is_empty());
+        assert!(!a16.program_names(&manifest)?.is_empty());
+        manifest["programs"] = serde_json::json!([]);
+        assert!(a8.program_names(&manifest).is_err());
+    }
+    Ok(())
+}

@@ -1,7 +1,8 @@
 //! Three bundled dSpark transformer blocks over one up-to-16-member wave.
+use super::projections::ProjectionScratch;
 use super::{block::{self, BlockOps}, draft::DraftWeights, draft_context::DraftContext,
     forward::{F32Meet, FfnBuffers, HcaOutput, RouteViews}, native::NativeTarget, projections::RankProjections};
-use crate::shared::{dense_trellis::ProjectionScratch, experts::rtx::{ExpertInput, Routes, RtxExpertLayer, RtxShard},
+use crate::shared::{experts::rtx::{ExpertInput, Routes, RtxExpertLayer, RtxShard},
     memory::{device::{Device, Stream}, weight_arena::{DeviceArena, workspace_arena}}, peer_split::PeerExchange};
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::memory_layout::{ArenaTag, arena_class};

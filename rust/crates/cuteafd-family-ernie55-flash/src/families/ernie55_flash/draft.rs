@@ -1,7 +1,7 @@
 //! Independently retired draft weights and one serialized expert lane per RTX.
+use super::projections::ProjectionScratch;
 use super::{experts, projections::RankProjections};
 use crate::shared::{
-    dense_trellis::ProjectionScratch,
     experts::rtx::exl3::{Exl3Tp2, Exl3Tp2Weights},
     memory::device::Device,
 };
@@ -47,7 +47,7 @@ impl<'a> DraftWeights<'a> {
         let stages = super::stage::Stages::new(device, programs, &cfg, rank, ranks, admitted)?;
         let proposal = super::proposal::Proposal::load(device, programs, rank, ranks, &admitted.proposal, diagnostics)?;
         let attention = device.run(|| device.library.ernie_draft_attention(64 / ranks, admitted.ring_layout))?;
-        let projections = RankProjections::load(device, programs, checkpoint, &plan, admitted.tap_rows, 64, admitted.arena.bytes())?;
+        let projections = RankProjections::load(device, programs, checkpoint, &plan, admitted.tap_rows, 64, admitted.arena.bytes(), None)?;
         let regions: Vec<_> = (0..cfg.dspark_stages()).map(|stage| format!("expert.{stage}")).collect();
         // Pin draft waves (`1..=DRAFT_EXPERT_ROWS`) to one static compiled capacity so live
         // member count never crosses reduction buckets (e.g. m80 -> m256 at 11 -> 12).

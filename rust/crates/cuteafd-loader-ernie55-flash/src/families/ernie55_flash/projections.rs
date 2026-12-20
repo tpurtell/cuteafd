@@ -112,7 +112,63 @@ fn rect(
     })
 }
 
+use cuteafd_loader_placement::formats::mul1_prefill::{self, Dense, Output, OwnerLayout, Precision};
+
+/// Explicit TP1 qualification only. No serving default selects this owner.
+#[derive(Debug, Clone, Copy)]
+pub struct TargetPrefill {
+    pub sms: usize,
+    pub precision: Precision,
+}
+
+#[derive(Debug, Clone)]
+pub struct PrefillLayout(OwnerLayout);
+
+impl PrefillLayout {
+    pub fn owner(&self) -> &OwnerLayout { &self.0 }
+
+    pub fn receipts(&self) -> Result<[(&'static str, usize); 2]> {
+        self.0.bytes()?.try_into().map_err(|_| anyhow::anyhow!("ERNIE TP1 has no raw result plane"))
+    }
+
+    /// Only A8 can release the legacy chain's prefill capacity. A16 falls
+    /// back for short units and projections with fewer outputs than inputs.
+    pub fn chain_rows(&self, decode: usize) -> usize {
+        if self.0.precision == Precision::A8 { decode } else { self.0.capacity }
+    }
+
+    pub fn program_names(&self, manifest: &serde_json::Value) -> Result<Vec<String>> {
+        ensure!(mul1_prefill::package_has(manifest, &self.0), "ERNIE requires SM120 MUL1 target prefill exports");
+        let names = self.0.programs().into_iter().map(|name| format!("dense_trellis_k6_{name}")).collect::<Vec<_>>();
+        let listed: std::collections::BTreeSet<_> = manifest["programs"].as_array().context("ERNIE program inventory")?
+            .iter().filter_map(|p| p["name"].as_str()).collect();
+        for name in &names {
+            ensure!(listed.contains(name.as_str()), "ERNIE missing target prefill program {name}");
+        }
+        Ok(names)
+    }
+}
+
 impl WeightPlan {
+    pub fn prefill_layout(&self, config: TargetPrefill, rows: usize) -> Result<PrefillLayout> {
+        ensure!(self.ranks == 1 && self.markov_lookup_source.is_none(), "ERNIE MUL1 prefill requires a TP1 target");
+        let mut matrices = Vec::new();
+        for (stem, linear) in &self.linears {
+            let w = match &linear.storage {
+                LinearStorage::Trellis(w) => w,
+                LinearStorage::Bf16(_) => continue,
+                LinearStorage::Fp8 { .. } => anyhow::bail!("ERNIE MUL1 prefill cannot bind an FP8 target"),
+            };
+            ensure!(!linear.partial && w.side == TrellisSide::Output && w.ranks == 1 && w.rotation == 128
+                && w.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1
+                && matches!(w.width(), 6 | 8) && stem != weights::HEAD_STEM && !stem.starts_with(weights::MTP_PREFIX),
+                "{stem}: ERNIE target prefill requires TP1 H128 MUL1 K6/K8 body projections");
+            matrices.push(Dense::new(w.shape[1], w.shape[0], w.width(), 1, Output::Bf16)?);
+        }
+        Ok(PrefillLayout(OwnerLayout::new(matrices, rows, config.sms, config.precision)?))
+    }
+
+
     /// Per-plane maxima for the programs that can execute on this rank's one
     /// serialized target stream. BF16 projections require no external scratch.
     pub fn projection_scratch(&self, rows: usize) -> Result<Option<cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout>> {
@@ -159,6 +215,12 @@ impl WeightPlan {
         rows: usize,
         decode_rows: usize,
     ) -> Result<std::collections::BTreeSet<String>> {
+        self.selected_projection_programs_with_chain(manifest, rows, decode_rows, rows)
+    }
+
+    pub(super) fn selected_projection_programs_with_chain(
+        &self, manifest: &serde_json::Value, rows: usize, decode_rows: usize, chain_rows: usize,
+    ) -> Result<std::collections::BTreeSet<String>> {
         use cuteafd_ffi::{
             draft_projection::{ProjectionOutput, validate_package_geometry_with_output},
             dense_trellis::{TrellisDType, validate_package_geometry_bits},
@@ -196,7 +258,7 @@ impl WeightPlan {
                         "{stem}: ERNIE target expects MUL1");
                     if seen.insert((2, weight.shape[1], weight.shape[0], linear.partial, weight.bits)) {
                         names.extend(validate_package_geometry_bits(manifest, weight.shape[1], weight.shape[0],
-                            if linear.partial { 2 } else { 1 }, weight.bits, "mul1", rows, TrellisDType::Bf16)
+                            if linear.partial { 2 } else { 1 }, weight.bits, "mul1", chain_rows, TrellisDType::Bf16)
                             .with_context(|| format!("ERNIE trellis projection {stem}"))?);
                     }
                 }

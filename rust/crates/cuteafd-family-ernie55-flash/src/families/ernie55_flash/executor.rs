@@ -1,6 +1,7 @@
 //! Persistent rank-local target owners and the ordinary forward stage order.
 //! Expert execution and multi-rank completion are supplied by the engine;
 //! this module does not create either a backend or an alternative model path.
+use super::projections::ProjectionScratch;
 use super::{
     StepPhase,
     cache::{CacheRank, TargetPrefix},
@@ -11,7 +12,6 @@ use super::{
     request::{BatchLimits, DecodeAppend, PendingOrdinaryDecode, PrefillSubmission, UnitInput},
 };
 use crate::shared::{
-    dense_trellis::ProjectionScratch,
     distributed_head::Handoff,
     memory::device::{Device, DeviceOwner, Event, Stream},
     peer_split::{self, PeerExchange, RankDevice},
@@ -50,6 +50,7 @@ impl<'a> RankWeights<'a> {
         context: usize,
         admitted: usize,
         attention: cuteafd_loader_placement::placement::AttentionPlacement,
+        target_prefill: Option<cuteafd_loader_ernie55_flash::families::ernie55_flash::projections::TargetPrefill>,
     ) -> Result<Self> {
         ensure!(
             matches!(ranks, 1 | 2)
@@ -64,7 +65,7 @@ impl<'a> RankWeights<'a> {
         let plan = WeightPlan::target(cfg, checkpoint, rank, ranks, attention)?;
         let native = device.run(|| NativeTarget::load(programs, ranks, rows, decode_rows, context))?;
         let projections =
-            RankProjections::load(device, programs, checkpoint, &plan, rows, decode_rows, admitted)?;
+            RankProjections::load(device, programs, checkpoint, &plan, rows, decode_rows, admitted, target_prefill)?;
         Ok(Self {
             projections,
             native,
@@ -103,7 +104,7 @@ impl<'a> RankWeights<'a> {
             ))?
             .shape[0];
         let context = self.native.context();
-        WorkspaceAdmission::new(
+        let mut workspace = WorkspaceAdmission::new(
             self.rows,
             head_rows,
             self.rank,
@@ -115,7 +116,9 @@ impl<'a> RankWeights<'a> {
             state_slots,
             context_mla,
             bms,
-        )
+        )?;
+        workspace.mul1_prefill = self.projections.prefill.as_ref().map(|layout| layout.receipts()).transpose()?;
+        Ok(workspace)
     }
 }
 

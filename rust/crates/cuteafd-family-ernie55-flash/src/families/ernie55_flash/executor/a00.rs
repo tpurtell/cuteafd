@@ -67,6 +67,7 @@ fn check_window(w: &Window) -> Result<()> {
 fn pilot_request(cfg: &Ernie55FlashConfig, budgets: Vec<u64>, formats: KvFormats, concurrency: u32) -> Result<FitRequest> {
     let capacity = cuteafd_core::serving_capacity::CapacityPolicy { concurrency, ..Default::default() };
     Ok(FitRequest {
+        target_prefill: None,
         attention: cuteafd_loader_placement::placement::AttentionPlacement::Layers,
         device_sampling: None,
         gpu_bytes: budgets,

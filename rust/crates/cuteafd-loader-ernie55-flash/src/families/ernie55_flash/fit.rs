@@ -489,6 +489,8 @@ fn granularity_item(bytes: u64) -> Item {
 /// A layout request.
 #[derive(Debug, Clone)]
 pub struct FitRequest {
+    /// Qualification only. Independent of dSpark and exact decode.
+    pub target_prefill: Option<super::projections::TargetPrefill>,
     /// Per-device total memory ceilings, not post-context free bytes.
     pub gpu_bytes: Vec<u64>,
     pub resident_weight_limit: cuteafd_loader_placement::placement::ResidentWeights,
@@ -811,6 +813,7 @@ pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, view: CoreView, opts:
     let routed = cfg.routed_layers().len();
 
     let request = FitRequest {
+        target_prefill: None,
         gpu_bytes: opts.rtx_bytes.clone(),
         resident_weight_limit: cuteafd_loader_placement::placement::ResidentWeights(opts.weight_budget_bytes),
         spark_bytes: (0..ranks).map(|rank| opts.spark_capacity(rank)).collect(),
@@ -891,7 +894,7 @@ impl TargetRank {
         let k = self.cache.kv;
         let slots = self.cache.slots as u64;
         let w = self.workspace;
-        Ok(vec![
+        let mut owners = vec![
             backing("target weight arena", [self.static_weights as u64]),
             backing("HCA SWA rings and unit staging", [slots * k.swa_ring_bytes() + self.cache.swa_stage_bytes(rows)]),
             backing("HCA compressor pending planes", [slots * k.pending_bytes() / 2; 2]),
@@ -905,7 +908,11 @@ impl TargetRank {
             backing("target vocabulary projection", [w.vocabulary_workspace as u64]),
             backing("target projection scratch", [w.projection as u64]),
             backing("target ordinary units", std::iter::repeat_n(w.ordinary as u64, w.ordinary_slots)),
-        ])
+        ];
+        if let Some(prefill) = w.mul1_prefill {
+            owners.extend(prefill.map(|(name, bytes)| backing(name, [bytes as u64])));
+        }
+        Ok(owners)
     }
 }
 
@@ -1118,8 +1125,10 @@ pub fn prepare_fit(cfg: &Ernie55FlashConfig, input: &cuteafd_loader_plan::plan::
         "checkpoint routed-expert layers {:?} differ from the configured routed layers {}..{}",
         experts.target.keys().collect::<Vec<_>>(), cfg.first_dense, cfg.layers);
 
-    let weights = coordinator_weights(cfg, checkpoint, gpus, request.stage_rows, request.attention)?;
-    let programs = super::programs::active_programs(cfg, input, request, manifest)?.ranks;
+    let active = super::programs::active_programs(cfg, input, request, manifest)?;
+    let chain_rows = active.target_prefill.as_ref().map_or(request.stage_rows, |layout| layout.chain_rows(request.decode_rows as usize));
+    let weights = coordinator_weights(cfg, checkpoint, gpus, chain_rows, request.attention)?;
+    let programs = active.ranks;
     let draft_world = request.draft_world();
     ensure!(draft_world <= gpus, "ERNIE dSpark rank count");
     let whole_outer = gpus == 2 && draft_world == 1;
@@ -1173,10 +1182,11 @@ pub fn prepare_fit(cfg: &Ernie55FlashConfig, input: &cuteafd_loader_plan::plan::
         let arch = cuteafd_loader_placement::placement::ArchContext::coordinator(request.gpu_bytes[gpu], None);
         let w = weights[gpu];
         let context = request.program_context()?;
-        let work = super::execution::WorkspaceAdmission::new(request.stage_rows, request.decode_rows as usize,
+        let mut work = super::execution::WorkspaceAdmission::new(request.stage_rows, request.decode_rows as usize,
             gpu, gpus, context, w.mla_stride, w.projection_scratch, usize::try_from(request.prefill_waves)?, request.state_slots,
             (request.attention == cuteafd_loader_placement::placement::AttentionPlacement::Context).then_some(request.formats.mla),
             request.formats.mla.is_bms())?;
+        work.mul1_prefill = active.target_prefill.as_ref().map(|layout| layout.receipts()).transpose()?;
         target_pinned.push(super::execution::ordered_h2d_pinned_bytes(request.stage_rows, context,
             w.mla_stride, gpus, work.ordinary_slots, request.state_slots, request.formats.mla.is_bms(),
             (request.attention == cuteafd_loader_placement::placement::AttentionPlacement::Context)
@@ -1209,6 +1219,9 @@ pub fn prepare_fit(cfg: &Ernie55FlashConfig, input: &cuteafd_loader_plan::plan::
             Item::new(Category::Workspace, "target ordinary units", "rank-local packed activations per slot", ordinary, Basis::Exact),
             Item::new(Category::Workspace, "target projection scratch", "packed native route planes", work.projection as u64, Basis::Exact),
         ];
+        if let Some(prefill) = work.mul1_prefill {
+            items.extend(prefill.map(|(name, bytes)| Item::new(Category::Workspace, name, "TP1 target prefill", bytes as u64, Basis::Exact)));
+        }
         if let Some(samples) = &request.preweight {
             let (context, modules) = samples[gpu].owners(request.gpu_bytes[gpu])?;
             items.extend([context, modules]);
@@ -1612,6 +1625,7 @@ fn two_rank_marks_keep_one_rank_retention_within_the_budget() -> Result<()> {
     use super::execution::TargetCacheGeometry;
     let cfg = Ernie55FlashConfig::from_hf(&crate::families::ernie55_flash::tests::published())?;
     let min = FitRequest {
+        target_prefill: None,
         resident_weight_limit: cuteafd_loader_placement::placement::ResidentWeights(u64::MAX),
         gpu_bytes: vec![100 << 30], spark_bytes: vec![120 << 30; 2],
         drafter: true, draft_tp2: false, attention: AttentionPlacement::Layers, formats: KvFormats::DEFAULT,
@@ -1646,6 +1660,7 @@ fn two_rank_marks_keep_one_rank_retention_within_the_budget() -> Result<()> {
 fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
     let cfg = Ernie55FlashConfig::from_hf(&crate::families::ernie55_flash::tests::published())?;
     let request = FitRequest {
+        target_prefill: None,
         resident_weight_limit: cuteafd_loader_placement::placement::ResidentWeights(u64::MAX),
         gpu_bytes: vec![100 << 30], spark_bytes: vec![120 << 30; 2],
         drafter: true, draft_tp2: false, attention: AttentionPlacement::Layers, formats: KvFormats::DEFAULT,
@@ -1719,7 +1734,7 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         let policies = (0..gpus).map(|rank|
             resolve(Some("gpu0=67108864,gpu1=100663296"), rank, false, 0, 0))
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let mut graph = FitRequest { gpu_bytes: vec![100 << 30; gpus], spark_bytes: vec![120 << 30; sparks],
+        let mut graph = FitRequest { target_prefill: None, gpu_bytes: vec![100 << 30; gpus], spark_bytes: vec![120 << 30; sparks],
             graph_reserve: policies.clone(), onboard: Onboard::Layers(if gpus == 1 { 19 } else { 42 }), draft_tp2: gpus == 2,
             ..request.clone() };
         graph.pool.requested = Some(2 << 20);

@@ -3,7 +3,8 @@
 use super::StepPhase;
 use crate::shared::{
     dense_trellis::{
-        CoreWeightLayout, CoreWeights, Projection, ProjectionLayout, ProjectionScratch, codebook,
+        CoreWeightLayout, CoreWeights, Projection, ProjectionLayout, ProjectionScratch as ChainScratch, codebook,
+        mul1_prefill::{self, Mul1Prefill, Mul1PrefillScratch},
     },
     experts::rtx::dense::{DenseLoad, Job, Operand, Rect, Step},
     fp8_linear::Fp8Scales,
@@ -38,7 +39,17 @@ enum Resident<'a> {
     Trellis(CoreWeights<'a>),
 }
 
+use cuteafd_loader_ernie55_flash::families::ernie55_flash::projections::{PrefillLayout, TargetPrefill};
+
+/// The chain and prefill owner are private to one serialized executor lane.
+pub struct ProjectionScratch<'a> {
+    chain: ChainScratch<'a>,
+    prefill: Option<Mul1Prefill<'a>>,
+}
+
 pub struct RankProjections<'a> {
+    pub(super) prefill: Option<PrefillLayout>,
+    package: &'a Programs<'a>,
     device: Device<'a>,
     rows: usize,
     step_header: std::cell::Cell<Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>>,
@@ -63,11 +74,14 @@ impl<'a> RankProjections<'a> {
         rows: usize,
         decode_rows: usize,
         admitted_arena: usize,
+        target_prefill: Option<TargetPrefill>,
     ) -> Result<Self> {
         ensure!(
             plan.arena.bytes() == admitted_arena && rows > 0 && decode_rows > 0,
             "ERNIE target arena/capacity differs from admission"
         );
+        let prefill = target_prefill.map(|config| plan.prefill_layout(config, rows)).transpose()?;
+        let chain_rows = prefill.as_ref().map_or(rows, |layout| layout.chain_rows(decode_rows));
         let draft = plan.markov_lookup_source.is_some();
         let shapes = |fp8: bool, partial: bool| {
             plan.linears
@@ -127,7 +141,7 @@ impl<'a> RankProjections<'a> {
             };
             let mut bound = BTreeMap::new();
             let mut scratch_layout = ProjectionLayout {
-                rows,
+                rows: chain_rows,
                 extents: BTreeMap::new(),
             };
             for (stem, layout) in &plan.linears {
@@ -143,10 +157,10 @@ impl<'a> RankProjections<'a> {
                         if layout.partial { 2 } else { 1 },
                         w.bits,
                         book,
-                        rows,
+                        chain_rows,
                         TrellisDType::Bf16,
                     )?;
-                    let l = ProjectionLayout::new(&p.program, rows)?;
+                    let l = ProjectionLayout::new(&p.program, chain_rows)?;
                     scratch_layout.merge(&l)?;
                     Some(p)
                 } else {
@@ -170,7 +184,7 @@ impl<'a> RankProjections<'a> {
                     },
                 );
             }
-            let expected = plan.projection_scratch(rows)?;
+            let expected = plan.projection_scratch(chain_rows)?;
             ensure!(expected.as_ref().map(|layout| &layout.extents)
                 == (!scratch_layout.extents.is_empty()).then_some(&scratch_layout.extents),
                 "ERNIE bound projection scratch differs from checkpoint admission");
@@ -362,6 +376,8 @@ impl<'a> RankProjections<'a> {
                 fp8,
                 fp8_decode,
                 scratch_layout,
+                prefill,
+                package: programs,
                 arena,
             })
         })
@@ -469,12 +485,17 @@ impl<'a> RankProjections<'a> {
         if self.scratch_layout.extents.is_empty() {
             return Ok(None);
         }
-        Ok(Some(self.scratch_layout.allocate_packed(
+        let chain = self.scratch_layout.allocate_packed(
             self.device,
             if self.arena.tag().kind == cuteafd_core::memory_layout::MemoryKind::DrafterWeights {
                 Tag::drafter_workspace("ernie55_flash/dspark-projection")
             } else { Tag::workspace("ernie55_flash/projection") },
-        )?))
+        )?;
+        let prefill = self.prefill.as_ref().map(|layout| {
+            let owner = Mul1PrefillScratch::allocate(self.device, layout.owner(), Tag::workspace("ernie55_flash/mul1-prefill"))?;
+            Mul1Prefill::new(self.package, owner)
+        }).transpose()?;
+        Ok(Some(ProjectionScratch { chain, prefill }))
     }
 
     /// # Safety
@@ -530,7 +551,7 @@ impl<'a> RankProjections<'a> {
                         output,
                         *scratch
                             .context("FP8 projection scratch owner")?
-                            .buffers
+                            .chain.buffers
                             .get("fp8")
                             .context("FP8 projection scratch")?,
                         rows,
@@ -544,6 +565,19 @@ impl<'a> RankProjections<'a> {
                     let program = p.trellis.as_ref().context("trellis program")?;
                     ensure!(codebook(w) == "mul1", "ERNIE target MUL1");
                     let step_header = self.step_header.get();
+                    let scratch = scratch.context("EXL3 projection scratch")?;
+                    if let (StepPhase::Prefill, Some(owner)) = (phase, &scratch.prefill) {
+                        use cuteafd_loader_placement::formats::mul1_prefill::{Output, Precision};
+                        ensure!(step_header.is_none() && !p.layout.partial, "ERNIE target prefill requires exact TP1 rows");
+                        let dense = mul1_prefill::matrix(w, Output::Bf16).context("ERNIE MUL1 target geometry")?;
+                        if owner.runs(dense, rows) {
+                            // SAFETY: the caller retains this lane's disjoint operands and
+                            // scratch until the serialized target stream drains.
+                            return unsafe { owner.launch(dense, rows, input, w, output, stream.raw) };
+                        }
+                        ensure!(owner.precision() == Precision::A16, "ERNIE A8 prefill cannot fall back to the chain");
+                    }
+                    ensure!(rows <= self.scratch_layout.rows, "ERNIE projection exceeds chain capacity");
                     if step_header.is_some() {
                         let route = if p.layout.partial {
                             cuteafd_ffi::dense_trellis::TrellisRoute::Core
@@ -558,7 +592,7 @@ impl<'a> RankProjections<'a> {
                             rows,
                             input,
                             w,
-                            scratch.context("EXL3 projection scratch")?,
+                            &scratch.chain,
                             output,
                             step_header,
                             stream.raw,
@@ -568,7 +602,7 @@ impl<'a> RankProjections<'a> {
                             rows,
                             input,
                             w,
-                            scratch.context("EXL3 projection scratch")?,
+                            &scratch.chain,
                             output,
                             step_header,
                             stream.raw,

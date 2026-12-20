@@ -1,6 +1,7 @@
 //! Native HCA, mHC and latent-MoE producers shared by target layers and bundled draft stages.
+use super::projections::ProjectionScratch;
 use super::{StepPhase, forward::{FfnBuffers, HcaOutput, view}, native::NativeTarget, projections::RankProjections};
-use crate::shared::{dense_trellis::ProjectionScratch, memory::device::{Device, Stream}};
+use crate::shared::{memory::device::{Device, Stream}};
 use anyhow::{Result, ensure};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, ernie55_flash::ErnieTargetOps, programs::{BoundProgram, Programs}};
 

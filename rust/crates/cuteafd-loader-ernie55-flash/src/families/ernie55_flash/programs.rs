@@ -473,7 +473,7 @@ fn add_target(manifest: &serde_json::Value, names: &mut BTreeSet<String>, rank: 
             names.insert(contract.name);
         }
     }
-    names.extend(plan.selected_projection_programs_for_rows(manifest, rows, decode_rows)?);
+
     Ok(())
 }
 
@@ -543,6 +543,7 @@ fn preloads_live_twins(attention: cuteafd_loader_placement::placement::Attention
 pub struct ActivePrograms {
     pub manifest: std::sync::Arc<serde_json::Value>,
     pub ranks: Vec<cuteafd_loader_placement::placement::inventory::ProgramSet>,
+    pub target_prefill: Option<super::projections::PrefillLayout>,
 }
 
 pub fn active_programs(cfg: &super::Ernie55FlashConfig, input: &cuteafd_loader_plan::plan::PlanInput,
@@ -556,6 +557,7 @@ pub fn active_programs(cfg: &super::Ernie55FlashConfig, input: &cuteafd_loader_p
     let draft = if request.drafter { Some(input.expert_catalog()?.exl3()
         .context("ERNIE dSpark requires EXL3 expert inventory")?) } else { None };
     let mut selected = Vec::with_capacity(ranks);
+    let mut target_prefill = None;
     require_bms_kernels(&manifest, cfg, checkpoint, request)?;
     for rank in 0..ranks {
         let target = super::projections::WeightPlan::target(cfg, checkpoint, rank, ranks, request.attention)?;
@@ -574,7 +576,14 @@ pub fn active_programs(cfg: &super::Ernie55FlashConfig, input: &cuteafd_loader_p
                 }
             }
         }
+        target_prefill = request.target_prefill.map(|config| target.prefill_layout(config, request.stage_rows)).transpose()?;
+        let chain_rows = target_prefill.as_ref().map_or(request.stage_rows, |layout| layout.chain_rows(decode_rows));
+        names.extend(target.selected_projection_programs_with_chain(&manifest, request.stage_rows, decode_rows, chain_rows)?);
         let target_names = names.clone();
+        // Prefill-only programs never participate in live decode capture.
+        if let Some(layout) = &target_prefill {
+            names.extend(layout.program_names(&manifest)?);
+        }
         if let Some(draft) = draft.filter(|_| rank < request.draft_world()) {
             let world = request.draft_world();
             let plan = super::projections::WeightPlan::draft_with_outer(cfg, checkpoint, rank, world, draft, ranks == 2 && world == 1)?;
@@ -609,7 +618,7 @@ pub fn active_programs(cfg: &super::Ernie55FlashConfig, input: &cuteafd_loader_p
             families: vec!["ernie55_flash".into()], names: names.into_iter().collect(), scratch: Vec::new(),
         });
     }
-    Ok(ActivePrograms { manifest, ranks: selected })
+    Ok(ActivePrograms { manifest, ranks: selected, target_prefill })
 }
 
 #[cfg(test)]

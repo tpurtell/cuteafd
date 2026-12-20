@@ -1,5 +1,6 @@
 //! Ordinary target projection chains. No DSA substitute and no scheduler
 //! registration. Per-unit owners must retain scratch across asynchronous calls.
+use super::projections::ProjectionScratch;
 use super::{
     StepPhase,
     cache::{CacheRank, HcaBatch},
@@ -8,7 +9,6 @@ use super::{
     projections::RankProjections,
 };
 use crate::shared::{
-    dense_trellis::ProjectionScratch,
     memory::device::{Device, Stream},
     peer_split::PeerExchange,
 };
