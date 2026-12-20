@@ -26,12 +26,17 @@ use crate::shared::{
             ExpertInput, Routes, RtxExpertLayer, RtxSelectionPolicy,
         },
     },
+    fitq2_staging::{
+        stage_routed_layer, stage_routed_layer_to_device_arena, Fitq2ArenaSink, StagedRoutedLayer,
+        StagingStats,
+    },
     latent_moe::{
         abort_latent_wave, handoff_chunks, land_and_reduce_latent_wave, row_view, send_latent_wave,
         LatentExpertRoute, LatentMoeGeometry, LatentNormMode, LatentSparkSource,
     },
     memory::{
         device::{copy_device_ordered, Allocation, Device, DeviceOwner},
+        weight_arena::DeviceWeightArena,
         Tag,
     },
     prefill_pipeline::ReplyOrigins,
@@ -99,13 +104,8 @@ pub fn exl3_package_directory(
 }
 
 /// Fail-closed pure-CPU validation of an exported `v41_exl3.json` manifest for NemoChonk
-/// native FITQ 2.0 ungated `clamped_relu2` routed experts:
-/// - `codebook == "fitq"` and `fitq_srow_bytes == 4` (FP32 `s_row`, zero BF16/FP16 fallback)
-/// - `activation == "clamped_relu2"` with positive finite `swiglu_limit == cfg.squared_relu_tanh_clamp_scale`
-/// - `hidden == expert_latent_dim`, `experts == num_experts`, `topk == num_experts_per_tok`
-/// - `bits == tiers` in kernel order
-/// - `#31367` + `a8_block_size` enforcement (Spark A16 auto, forced A8 refused, A8 manifests refused).
-#[cfg(test)]
+/// native FITQ 2.0 ungated `clamped_relu2` routed experts (delegating to the single shared
+/// validator in `cuteafd-loader-nemochonk`).
 pub fn validate_fitq2_routed_manifest(
     manifest: &serde_json::Value,
     cfg: &NemoChonkConfig,
@@ -113,81 +113,64 @@ pub fn validate_fitq2_routed_manifest(
     a8_block: Option<cuteafd_loader_io::formats::fitq2::A8Block>,
     requested: cuteafd_loader_placement::plan::fitq_prefill::Request,
 ) -> Result<cuteafd_loader_placement::plan::fitq_prefill::Policy> {
-    use cuteafd_loader_nemochonk::{
-        families::nemochonk::weights::RoutedBackend,
-        placement::families::nemochonk as recipe,
-    };
-    use cuteafd_loader_placement::plan::fitq_prefill;
+    cuteafd_loader_nemochonk::families::nemochonk::fitq2::verify_fitq2_routed_manifest(
+        manifest, cfg, tiers, None, None, a8_block, requested,
+    )
+}
 
-    let routed = RoutedBackend::Exl3 {
-        codebook: Exl3Codebook::FitqF32,
-        tiers: tiers.to_vec(),
+/// Allocate one immutable [`DeviceWeightArena`] sized byte-for-byte to a `#1061`
+/// [`RoutedLayerStaging`] descriptor (`other_bytes == 0`) for an ungated NemoChonk trunk or
+/// MTP FITQ 2.0 routed layer.
+pub fn allocate_fitq2_routed_arena<'a>(
+    device: Device<'a>,
+    plan: &cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging,
+    arena_id: impl Into<String>,
+    is_mtp: bool,
+) -> Result<DeviceWeightArena<'a>> {
+    ensure!(
+        !plan.gated,
+        "{}: NemoChonk FITQ 2.0 routed arena requires ungated clamped_relu2 experts",
+        plan.layer_prefix
+    );
+    let layout = plan.arena_layout(arena_id)?;
+    let tag = if is_mtp {
+        cuteafd_core::memory_layout::ArenaTag::drafter_weights("nemochonk/mtp-experts")
+    } else {
+        cuteafd_core::memory_layout::ArenaTag::weights("nemochonk/experts")
     };
-    let policy = recipe::check_fitq2_prefill(requested, &routed, a8_block)?;
-    Exl3Codebook::FitqF32.check_aot_manifest(manifest)?;
-    fitq_prefill::check_a8_form(manifest)?;
-    let is_a8 = fitq_prefill::manifest_a8(manifest)?;
+    DeviceWeightArena::new(device, layout, tag)
+}
+
+/// Stream one ungated NemoChonk FITQ 2.0 routed layer into any [`Fitq2ArenaSink`]
+/// exclusively via shared `#1061` [`stage_routed_layer`] (single-owner `fq6`/`fq4`/N64-major
+/// transforms, zero whole-layer host copies, zero `s_row` scanning).
+pub fn stage_fitq2_routed_layer_to_sink(
+    snapshot: &Path,
+    plan: &cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging,
+    sink: &mut dyn Fitq2ArenaSink,
+) -> Result<StagingStats> {
     ensure!(
-        !is_a8,
-        "NemoChonk native FITQ 2.0 ungated clamped_relu2 routed experts run A16 only; refusing A8 manifest"
+        !plan.gated,
+        "{}: NemoChonk FITQ 2.0 routed staging requires ungated clamped_relu2 experts",
+        plan.layer_prefix
     );
-    let act = manifest
-        .get("activation")
-        .and_then(serde_json::Value::as_str)
-        .context("NemoChonk FITQ 2.0 routed manifest lacks activation")?;
+    stage_routed_layer(snapshot, plan, sink)
+}
+
+/// Stream one ungated NemoChonk FITQ 2.0 routed layer directly into a preplanned
+/// [`DeviceWeightArena`] exclusively via shared `#1061` [`stage_routed_layer_to_device_arena`].
+pub fn stage_fitq2_routed_layer_into_arena<'a>(
+    device: Device<'a>,
+    snapshot: &Path,
+    arena: &'a DeviceWeightArena<'a>,
+    plan: &cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging,
+) -> Result<StagedRoutedLayer<'a>> {
     ensure!(
-        act == "clamped_relu2",
-        "NemoChonk FITQ 2.0 routed manifest activation {act:?}; expected \"clamped_relu2\""
+        !plan.gated,
+        "{}: NemoChonk FITQ 2.0 routed staging requires ungated clamped_relu2 experts",
+        plan.layer_prefix
     );
-    let limit = manifest
-        .get("swiglu_limit")
-        .and_then(serde_json::Value::as_f64)
-        .context("NemoChonk FITQ 2.0 routed manifest lacks swiglu_limit")?;
-    ensure!(
-        limit.is_finite()
-            && limit > 0.0
-            && (limit - cfg.squared_relu_tanh_clamp_scale).abs() < 1e-6,
-        "NemoChonk FITQ 2.0 routed manifest swiglu_limit={limit} differs from config {}",
-        cfg.squared_relu_tanh_clamp_scale
-    );
-    let hidden = manifest
-        .get("hidden")
-        .and_then(serde_json::Value::as_u64)
-        .context("NemoChonk FITQ 2.0 routed manifest lacks hidden")?;
-    let experts = manifest
-        .get("experts")
-        .and_then(serde_json::Value::as_u64)
-        .context("NemoChonk FITQ 2.0 routed manifest lacks experts")?;
-    let topk = manifest
-        .get("top_k")
-        .and_then(serde_json::Value::as_u64)
-        .context("NemoChonk FITQ 2.0 routed manifest lacks top_k")?;
-    ensure!(
-        hidden == cfg.moe.expert_latent_dim as u64
-            && experts == cfg.moe.num_experts as u64
-            && topk == cfg.moe.num_experts_per_tok as u64,
-        "NemoChonk FITQ 2.0 routed manifest geometry (hidden={hidden}, experts={experts}, topk={topk}) \
-         differs from config ({}, {}, {})",
-        cfg.moe.expert_latent_dim,
-        cfg.moe.num_experts,
-        cfg.moe.num_experts_per_tok
-    );
-    let bits: Vec<usize> = manifest
-        .get("bits")
-        .and_then(serde_json::Value::as_array)
-        .context("NemoChonk FITQ 2.0 routed manifest lacks bits array")?
-        .iter()
-        .map(|v| {
-            v.as_u64()
-                .and_then(|n| usize::try_from(n).ok())
-                .context("invalid bits entry in FITQ 2.0 routed manifest")
-        })
-        .collect::<Result<Vec<_>>>()?;
-    ensure!(
-        bits.as_slice() == tiers,
-        "NemoChonk FITQ 2.0 routed manifest tiers {bits:?} differ from checkpoint {tiers:?}"
-    );
-    Ok(policy)
+    stage_routed_layer_to_device_arena(device, snapshot, arena, plan)
 }
 
 /// Preload the exact compiled MXFP4 expert package for `(layer, tp, rank)` inside
@@ -1948,5 +1931,218 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn fitq2_native_ungated_routed_streaming_host_and_device_arena_parity_and_double_staging_guard()
+    -> Result<()> {
+        use crate::shared::fitq2_staging::{Fitq2SourceReader, HostArenaSink};
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader_io::formats::{
+            exl3_storage::{fitq_fixed_factor, FITQ_Q4K6, FITQ_Q_SROW_HEADER_BYTES},
+            fitq2::{stage_fq6_tiles_into, unstage_fq6_tiles_into, FITQ2_FQ6_TILE_BYTES},
+        };
+        use cuteafd_loader_nemochonk::{
+            families::nemochonk::fitq2::{
+                plan_mtp_routed_staging, plan_trunk_routed_staging, Fitq2Catalog,
+            },
+            plan::families::nemochonk::tests::{
+                tiny_params_json, write_fitq2_nemochonk_snapshot_with_sha, Fitq2FixtureOpts,
+            },
+        };
+        use cuteafd_loader_placement::{
+            formats::fitq2::ExpertTileOrder,
+            plan::checkpoint::{CheckpointView, CoreView},
+        };
+        use sha2::{Digest, Sha256};
+
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device {
+            library: &library,
+            id: 0,
+        };
+
+        // 1. Default NemoChonk ungated `fq2p5+fq3p5` (trunk + MTP, RTX world=1 & Spark world=2,
+        //    both InputMajor and N64Major) + flat `fq6` + mixed `fq4+fq6` (double-staging guard!).
+        for (label, routed_codes, worlds_and_orders) in [
+            (
+                "fq2p5+fq3p5",
+                vec!["fq2p5", "fq3p5"],
+                vec![
+                    (1usize, 0usize, false, ExpertTileOrder::InputMajor),
+                    (2, 0, true, ExpertTileOrder::InputMajor),
+                    (2, 1, true, ExpertTileOrder::N64Major),
+                ],
+            ),
+            (
+                "flat-fq6",
+                vec!["fq6"],
+                vec![(1usize, 0usize, false, ExpertTileOrder::InputMajor)],
+            ),
+            (
+                "mixed-fq4+fq6",
+                vec!["fq4", "fq6"],
+                vec![(2usize, 1usize, true, ExpertTileOrder::InputMajor)],
+            ),
+        ] {
+            let dir = tempfile::tempdir_in(fixture.directory())?;
+            let cfg = write_fitq2_nemochonk_snapshot_with_sha(
+                dir.path(),
+                &tiny_params_json(),
+                &Fitq2FixtureOpts {
+                    routed_codes,
+                    include_mtp: true,
+                    mtp_routed_fitq2: true,
+                    populate_payloads: true,
+                    ..Default::default()
+                },
+                &sha,
+            );
+            let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+            let catalog = Fitq2Catalog::open(&cfg, &view, 1)?;
+
+            for &(world, rank, spark, tile_order) in &worlds_and_orders {
+                let trunk_plans = plan_trunk_routed_staging(
+                    &cfg, &catalog, &view, world, rank, spark, tile_order,
+                )?;
+                assert_eq!(trunk_plans.len(), cfg.moe_blocks().len());
+                let (&sublayer, layer_plan) = trunk_plans.iter().next().unwrap();
+                assert!(!layer_plan.gated, "{label}: NemoChonk must be ungated");
+                assert!(
+                    !layer_plan
+                        .arena_regions
+                        .iter()
+                        .any(|(n, _)| n == "gate_suh"),
+                    "{label}: ungated NemoChonk must not allocate gate_suh"
+                );
+
+                // Stream into HostArenaSink + verify 100% coverage & bounded transient peak.
+                let host_layout = layer_plan.arena_layout(format!("host/r{sublayer}"))?;
+                let mut host_sink = HostArenaSink::new(host_layout);
+                let host_stats = stage_fitq2_routed_layer_to_sink(
+                    dir.path(),
+                    layer_plan,
+                    &mut host_sink,
+                )?;
+                host_sink.verify_complete()?;
+                assert!(
+                    host_stats.peak_transient_bytes as u64
+                        <= layer_plan.transient_expert_staging_bytes,
+                    "{label} w={world} r={rank}: transient {} > planned {}",
+                    host_stats.peak_transient_bytes,
+                    layer_plan.transient_expert_staging_bytes
+                );
+
+                // Stream straight into DeviceWeightArena via `#1061` `stage_routed_layer_to_device_arena`!
+                let dev_arena = allocate_fitq2_routed_arena(
+                    device,
+                    layer_plan,
+                    format!("dev/r{sublayer}"),
+                    false,
+                )?;
+                let staged = stage_fitq2_routed_layer_into_arena(
+                    device,
+                    dir.path(),
+                    &dev_arena,
+                    layer_plan,
+                )?;
+                assert_eq!(staged.buffers.len(), layer_plan.arena_regions.len());
+                assert!(
+                    staged.stats.peak_transient_bytes as u64
+                        <= layer_plan.transient_expert_staging_bytes
+                );
+                for (name, _) in &layer_plan.arena_regions {
+                    let buf = staged.buffer(name)?;
+                    let mut got = vec![0u8; buf.bytes];
+                    library.copy_d2h_quiescent(&mut got, buf)?;
+                    assert_eq!(
+                        got.as_slice(),
+                        host_sink.view_bytes(name)?,
+                        "{label} w={world} r={rank}: device vs host mismatch on {name}"
+                    );
+                }
+
+                // Verify Q-code 16-byte `s_row` headers and negative finite FP32 `s_row` preservation.
+                for tier in &layer_plan.tiers {
+                    let srow_name = format!("tier{}_w13_srow", tier.tier_index);
+                    let bytes = host_sink.view_bytes(&srow_name)?;
+                    if tier.srow_header_bytes > 0 {
+                        assert_eq!(tier.srow_header_bytes, FITQ_Q_SROW_HEADER_BYTES);
+                        let expected_factor = fitq_fixed_factor(tier.marker as usize).unwrap();
+                        let got_factor = u32::from_le_bytes(
+                            bytes[tier.srow_header_bytes - 4..tier.srow_header_bytes]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        assert_eq!(got_factor, expected_factor, "{label}: wrong Q-tier fixed factor");
+                    }
+                    if tier.up_count > 0 {
+                        let rows = &bytes[tier.srow_header_bytes..];
+                        assert!(
+                            rows.chunks_exact(4)
+                                .any(|c| f32::from_le_bytes(c.try_into().unwrap()) < 0.0),
+                            "{label}: expected negative finite FP32 s_row preserved in {srow_name}"
+                        );
+                    }
+                }
+
+                // Single-owner `fq6` double-staging guard on routed `fq6` tiers!
+                if tile_order == ExpertTileOrder::InputMajor {
+                    if let Some(fq6_proj) = layer_plan
+                        .projections
+                        .iter()
+                        .find(|p| p.marker == FITQ_Q4K6 as u32)
+                    {
+                        let mut raw_reader = Fitq2SourceReader::new(dir.path());
+                        let n_tiles_global = fq6_proj.global_shape[0] / 16;
+                        let src_off = ((fq6_proj.k_tile_range.start * n_tiles_global
+                            + fq6_proj.n_tile_range.start)
+                            * FITQ2_FQ6_TILE_BYTES) as u64;
+                        let mut raw_tile = [0u8; FITQ2_FQ6_TILE_BYTES];
+                        raw_reader.read_exact_at(&fq6_proj.weights_part, src_off, &mut raw_tile)?;
+
+                        let staged_buf = host_sink.view_bytes(&fq6_proj.tiles_buffer)?;
+                        let got_tile = &staged_buf
+                            [fq6_proj.tiles_offset..fq6_proj.tiles_offset + FITQ2_FQ6_TILE_BYTES];
+                        let mut expected_tile = [0u8; FITQ2_FQ6_TILE_BYTES];
+                        stage_fq6_tiles_into(&raw_tile, &mut expected_tile)?;
+                        assert_eq!(got_tile, &expected_tile[..], "{label}: routed fq6 tile mismatch");
+                        assert_ne!(got_tile, &raw_tile[..], "{label}: routed fq6 left planar");
+                        let mut unstaged = [0u8; FITQ2_FQ6_TILE_BYTES];
+                        unstage_fq6_tiles_into(got_tile, &mut unstaged)?;
+                        assert_eq!(&unstaged[..], &raw_tile[..], "{label}: routed fq6 double-staged!");
+                    }
+                }
+            }
+
+            // MTP ungated FITQ 2.0 routed layer (`mtp_layers.0`) into Host & DeviceWeightArena!
+            let mtp_plan = plan_mtp_routed_staging(&catalog, &view, ExpertTileOrder::InputMajor)?
+                .expect("MTP FITQ 2.0 routed layer");
+            let mut mtp_host = HostArenaSink::new(mtp_plan.arena_layout("host/mtp")?);
+            let mtp_host_stats =
+                stage_fitq2_routed_layer_to_sink(dir.path(), &mtp_plan, &mut mtp_host)?;
+            mtp_host.verify_complete()?;
+            assert!(
+                mtp_host_stats.peak_transient_bytes as u64 <= mtp_plan.transient_expert_staging_bytes
+            );
+            let mtp_arena = allocate_fitq2_routed_arena(device, &mtp_plan, "dev/mtp", true)?;
+            let mtp_staged =
+                stage_fitq2_routed_layer_into_arena(device, dir.path(), &mtp_arena, &mtp_plan)?;
+            for (name, _) in &mtp_plan.arena_regions {
+                let buf = mtp_staged.buffer(name)?;
+                let mut got = vec![0u8; buf.bytes];
+                library.copy_d2h_quiescent(&mut got, buf)?;
+                assert_eq!(
+                    got.as_slice(),
+                    mtp_host.view_bytes(name)?,
+                    "{label}: MTP routed device vs host mismatch on {name}"
+                );
+            }
+        }
+        Ok(())
     }
 }

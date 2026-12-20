@@ -725,3 +725,360 @@ fn solve(
         notes,
     })
 }
+
+/// Solved memory-admission outcome for [`super::NemoChonk`]'s native FITQ 2.0 executable plan seam.
+pub(super) struct Fitq2SolveOutcome {
+    pub memory_layout: MemoryLayout,
+    pub onboard_layers: usize,
+    pub prefill_rows: u64,
+    pub prefill_waves: u64,
+    pub decode_rows: usize,
+    pub mtp: bool,
+    pub capability: std::result::Result<(), recipe::ServingRefusal>,
+}
+
+/// Run the shared NemoChonk contract placement solver (`recipe::solve`) for a native FITQ 2.0
+/// checkpoint, producing a real `MemoryLayout` with `other_bytes == 0` across all RTX and Spark
+/// devices without touching legacy HF/MC classification paths.
+pub(super) fn solve_fitq2(
+    cfg: &NemoChonkConfig,
+    catalog: &fitq2::Fitq2Catalog,
+    ctx: &cuteafd_loader_plan::plan::fitq2::Fitq2PlanContext<'_>,
+    opts: &LayoutOptions,
+    effective_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
+) -> Result<Fitq2SolveOutcome> {
+    let gpus = opts.rtx_bytes.len();
+    let sparks = ctx.options.placement.spark_ranks();
+    ensure!(
+        matches!(gpus, 1 | 2),
+        "NemoChonk FITQ 2.0 runs on 1 or 2 RTX coordinators, not {gpus}"
+    );
+    let h128_blocks = cfg.moe.expert_hidden_dim / fitq2::FITQ2_ROTATION_WIDTH;
+    let max_sparks = h128_blocks.min(8);
+    ensure!(
+        sparks <= max_sparks && sparks <= 8,
+        "{sparks} Spark ranks exceed the supported FITQ 2.0 H128 slice capacity ({max_sparks}, transport max 8)"
+    );
+    if sparks > 0 {
+        ensure!(
+            h128_blocks > 0 && h128_blocks % sparks == 0,
+            "NemoChonk FITQ 2.0 requires an even H128 Spark world; {sparks} Sparks do not divide {h128_blocks} H128 blocks evenly"
+        );
+    }
+    ensure!(
+        !opts.host_embedding,
+        "NemoChonk keeps its BF16 embedding on the coordinator GPU"
+    );
+
+    let attention = ctx.options.attention_placement;
+    ensure!(
+        attention.is_none_or(|a| a != AttentionPlacement::Context),
+        "NemoChonk has no context-split DSA executor (2 RTX split GDP heads and alternate whole DSA owners)"
+    );
+    ensure!(
+        gpus == 1 || attention != Some(AttentionPlacement::Heads),
+        "NemoChonk on 2 RTX assigns DSA in alternating whole layers; ATTENTION_PLACEMENT=heads is not an executor (use auto or layers)"
+    );
+    ensure!(
+        gpus == 2 || attention != Some(AttentionPlacement::Layers),
+        "NemoChonk on 1 RTX keeps all blocks on GPU 0; ATTENTION_PLACEMENT=layers requires 2 RTX GPUs (use auto or heads)"
+    );
+
+    let mut limits = super::prefill_limits();
+    let manifest_path = opts.workspace_manifest.as_deref();
+    let manifest_for_limits = manifest_path
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            let p = std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json");
+            p.is_file().then_some(p)
+        });
+    if let Some(mpath) = manifest_for_limits {
+        if let Ok(manifest) = ctx.input.manifest(mpath) {
+            if let Some(rows) = manifest["capacities"]["prefill_rows"].as_u64() {
+                limits.max_unit_rows = limits.max_unit_rows.min(rows);
+            }
+        }
+    }
+    let waves = cuteafd_loader_plan::plan::layout::requested_prefill_waves(opts);
+    let unit_rows = (opts.prefill_rows > 0)
+        .then_some(opts.prefill_rows)
+        .or(opts.prefill_unit_rows);
+    let prefill = cuteafd_loader_placement::serving_capacity::prefill_waves::prefill_shape(
+        sparks,
+        limits,
+        cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillOverrides {
+            unit_rows,
+            waves,
+            span_rows: opts.prefill_span_rows,
+            reserve_rows: opts.prefill_reserve_rows,
+        },
+    )?;
+    let shape = p::PrefillShape {
+        rows: prefill.unit_rows,
+        waves: prefill.waves,
+    };
+
+    let decode_rows = u64::from(opts.decode_rows.max(1));
+    cache::check_decode_rows(decode_rows)?;
+    let slots = opts.resolved_concurrency("nemochonk");
+    cuteafd_core::concurrency::validate("nemochonk", slots)?;
+    ensure!(
+        opts.state_slots.is_none_or(|n| n == slots),
+        "NemoChonk GDP state slots follow CONCURRENCY ({slots})"
+    );
+
+    let mtp = opts.native_mtp_layers > 0 && catalog.has_mtp;
+    let inv = header_inventory_for(cfg, ctx.input, catalog.core_mode, mtp, gpus, sparks)?;
+    let kv = opts.nemochonk_kv;
+
+    let ceiling = cfg.max_position_embeddings as u64;
+    ensure!(
+        opts.context_tokens <= ceiling,
+        "requested context {} exceeds NemoChonk max_position_embeddings {ceiling}",
+        opts.context_tokens
+    );
+    let context = if opts.context_tokens == 0 {
+        ceiling
+    } else {
+        opts.context_tokens
+    };
+
+    let host_geom = cache::prefix_geometry(cfg, gpus, kv, mtp, decode_rows)?;
+    let slot_bytes = host_geom.mark_bytes;
+    let (total, free) = cuteafd_loader_plan::plan::layout::recipe_host_memory(opts)?;
+    let entries = opts.prefix_entries("nemochonk");
+    let host_prefix_req = recipe::host_prefix_enabled(opts.host_cache_bytes, entries);
+    let prefix = cache::prefix_budget(
+        host_geom,
+        total,
+        cache::PrefixRequest {
+            context,
+            slots,
+            entries,
+            mark_budget: opts.mimo_prefix_mark_bytes,
+            host_bytes: opts.host_cache_bytes,
+            placement: opts.host_cache_placement,
+        },
+    )?;
+    let host_prefix = prefix.host_prefix;
+    let marks = opts.prefix_slots.unwrap_or(prefix.marks);
+    ensure!(
+        host_prefix.is_none() || marks == prefix.marks,
+        "NemoChonk host retention requires {} device staging marks",
+        prefix.marks
+    );
+
+    let mut budgets: Vec<p::Budget> = opts
+        .rtx_bytes
+        .iter()
+        .enumerate()
+        .map(|(gpu, &bytes)| recipe::planned_budget(gpu as u8, bytes))
+        .collect();
+    budgets.extend(
+        (0..sparks).map(|rank| recipe::spark_budget(rank as u8, opts.spark_capacity(rank))),
+    );
+    let host_headroom = placement::reserve::host(total, placement::reserve::DEFAULT_HOST_FLOOR);
+    budgets.push(p::Budget {
+        id: "host".into(),
+        locations: vec![p::Location::HOST, p::Location::PINNED],
+        physical_bytes: total,
+        logical_bytes: total,
+        headroom: host_headroom,
+        baseline: p::Baseline::Sampled {
+            free,
+            phase: p::Phase::Load,
+            source: "host/cgroup MemAvailable".into(),
+        },
+    });
+
+    let onboard = match opts.resolve_onboard(inv.routed.len()) {
+        Some(placement::Onboard::Layers(count)) => p::Pin::Exact(count as u64),
+        _ => p::Pin::Auto,
+    };
+    let vision_mode = if inv.vision.is_some() {
+        ctx.options.vision
+    } else if ctx.options.vision == MediaMode::Auto {
+        MediaMode::Off
+    } else {
+        ctx.options.vision
+    };
+    let media_cache_bytes = opts.media_cache_bytes.unwrap_or((8u64 << 30).min(total / 20));
+    let spark_exl3_workspaces = if sparks > 0 {
+        let executions = recipe::spark_executions_for(
+            cfg,
+            &inv.routed_backend,
+            decode_rows,
+            shape.rows,
+            shape.waves,
+        )?;
+        let RoutedBackend::Exl3 { codebook, tiers } = &inv.routed_backend else {
+            unreachable!("FITQ 2.0 routed backend is always Exl3(FitqF32)")
+        };
+        workspace::spark_exl3_workspaces_from_fitq2_if_installed(
+            cfg,
+            *codebook,
+            tiers,
+            sparks,
+            &executions,
+            effective_prefill,
+            inv.a8_block,
+            manifest_path,
+        )?
+    } else {
+        None
+    };
+
+    let settings = recipe::Settings {
+        device_sampling: true,
+        context: p::Context::resolve(context, (opts.context_tokens > 0).then_some(context)),
+        pool: opts.pool_tokens,
+        target: opts.target_pool_tokens,
+        slots,
+        marks,
+        decode_rows,
+        prefill: shape,
+        kv,
+        onboard,
+        mtp,
+        vision: vision_mode,
+        vision_replicas: opts.vision_replicas,
+        vision_peer_ranks: None,
+        media_cache_bytes,
+        graphs: opts.decode_graphs,
+        host_prefix,
+        replies: opts.spark_reply_formats,
+        weight_limit: (opts.weight_budget_bytes > 0)
+            .then_some(placement::ResidentWeights(opts.weight_budget_bytes)),
+        peer_diagnostics: cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics(),
+        rtx_expert_workspace: None,
+        mtp_expert_workspace: None,
+        fitq_prefill: effective_prefill,
+        trellis_scratch: None,
+        head_trellis_scratch: None,
+        mtp_trellis_scratch: None,
+        spark_exl3_workspaces,
+    };
+
+    let (plan, no_onboard, encoder) =
+        recipe::solve(cfg, &inv, &settings, budgets).map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+    let _exec = recipe::execution(cfg, &inv, &settings, &plan, no_onboard)
+        .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+
+    let onboarded = plan
+        .decisions
+        .onboard_layers
+        .iter()
+        .flatten()
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+
+    let mut devices = Vec::with_capacity(gpus + sparks);
+    for gpu in 0..gpus {
+        let mut items = plan.items(p::Location::coordinator(gpu as u8))?;
+        ensure!(
+            !items.iter().any(|i| i.group.eq_ignore_ascii_case("other")),
+            "NemoChonk FITQ 2.0 rtx{gpu} layout contains forbidden \"other\" bytes"
+        );
+        items.push(Item::new(
+            Category::Runtime,
+            "CUDA context",
+            "sm_120",
+            placement::ArchContext::coordinator(opts.rtx_bytes[gpu], None).context_bytes,
+            Basis::Estimated,
+        ));
+        items.extend(placement::reserve::gpu_item("nemochonk"));
+        devices.push(DeviceLayout {
+            kind: DeviceKind::Rtx,
+            index: gpu as u32,
+            capacity_bytes: opts.rtx_bytes[gpu],
+            worker_budget_bytes: 0,
+            kv_tokens: plan.pool_tokens,
+            items,
+        });
+    }
+    let mut widest = 0u64;
+    for rank in 0..sparks {
+        let location = p::Location {
+            device: p::Device::Spark(rank as u8),
+            domain: p::Domain::Managed,
+        };
+        let items = plan.items(location)?;
+        ensure!(
+            !items.iter().any(|i| i.group.eq_ignore_ascii_case("other")),
+            "NemoChonk FITQ 2.0 spark{rank} layout contains forbidden \"other\" bytes"
+        );
+        widest = widest.max(
+            items
+                .iter()
+                .filter(|i| i.category == Category::Experts)
+                .map(|i| i.bytes)
+                .sum(),
+        );
+        devices.push(DeviceLayout {
+            kind: DeviceKind::Spark,
+            index: rank as u32,
+            capacity_bytes: opts.spark_capacity(rank),
+            worker_budget_bytes: opts.spark_capacity(rank),
+            kv_tokens: 0,
+            items,
+        });
+    }
+
+    let vision_active = encoder.as_ref().is_some_and(EncoderPlacement::vision_on);
+    let capability = recipe::check_serving_capabilities(&recipe::ServingRequest {
+        gpus,
+        sparks,
+        has_vision: vision_active,
+        kv,
+        decode_rows,
+        decode_graphs: opts.decode_graphs,
+        host_prefix_enabled: host_prefix_req,
+        spark_replies: opts.spark_reply_formats,
+        prefill_waves: shape.waves,
+    });
+
+    let bpt = cache::total_kv_bytes_per_token(cfg, kv, mtp)?;
+    let notes = vec![
+        format!(
+            "NemoChonk native FITQ 2.0 (#993/#1061): {gpus} RTX ({}), {sparks} Spark ranks; core={}; \
+             pool {} tokens ({bpt} B/tok, GQA_KV_CACHE={}, DRAFT_KV_CACHE={}); C{slots} GDP slots + {marks} device marks \
+             ({} B/slot); DECODE_ROWS {decode_rows}; {onboarded} of {} routed MoE blocks onboarded ({})",
+            if gpus == 1 {
+                "every block on rtx0"
+            } else {
+                "GDP heads split, DSA blocks alternate whole owners, dense/shared FFN TP2"
+            },
+            inv.core_mode.label(),
+            plan.pool_tokens,
+            kv.dsa.label(),
+            kv.draft.label(),
+            slot_bytes,
+            inv.routed.len(),
+            if gpus == 1 { "whole blocks" } else { "TP2 halves" },
+        ),
+        if sparks > 0 {
+            format!(
+                "Spark: LayerShard FITQ 2.0 slices of {} remote MoE blocks; widest rank {:.2} GiB",
+                inv.routed.len().saturating_sub(onboarded),
+                widest as f64 / GIB
+            )
+        } else {
+            "0 Sparks: all routed FITQ 2.0 expert blocks resident on coordinator RTX GPU(s)".into()
+        },
+    ];
+
+    Ok(Fitq2SolveOutcome {
+        memory_layout: MemoryLayout {
+            devices,
+            pool_tokens: plan.pool_tokens,
+            waste: Vec::new(),
+            notes,
+        },
+        onboard_layers: onboarded,
+        prefill_rows: shape.rows,
+        prefill_waves: shape.waves,
+        decode_rows: usize::try_from(decode_rows)?,
+        mtp,
+        capability,
+    })
+}

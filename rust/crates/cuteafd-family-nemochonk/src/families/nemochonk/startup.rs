@@ -9,7 +9,7 @@ use super::{
     programs, ready, scheduler,
     serve::ServeArgs,
     state::{DsaPageLayout, GdpStateLayout},
-    weights::{check_fitq2_weight_staging_supported, RankWeights},
+    weights::RankWeights,
 };
 use crate::shared::{
     experts::{
@@ -918,6 +918,26 @@ pub(super) fn with_runtime<T>(
                 .context("NemoChonk placement has no Spark link")?,
         )
     };
+    // Verify native FITQ 2.0 C5/C6 AOT program bank (`fitq_srow_bytes == 4` dense policies and
+    // ungated clamped_relu2 routed packages) BEFORE connecting to Sparks or mounting weights.
+    if let Some(fitq2) = fitq2_catalog.as_ref() {
+        cuteafd_loader_nemochonk::families::nemochonk::fitq2::verify_fitq2_program_bank(
+            cfg,
+            fitq2,
+            &cuteafd_loader_nemochonk::families::nemochonk::fitq2::Fitq2ProgramBankRequest {
+                manifest_path: &args.manifest,
+                rtx_gpus: ranks,
+                sparks: peers.len(),
+                onboard_layers: onboard,
+                mtp: drafting,
+                decode_rows: resolved.decode_rows,
+                prefill_rows: resolved.prefill.unit_rows,
+                prefill_waves: resolved.prefill.waves,
+                fitq_prefill: resolved.fitq_prefill,
+            },
+        )?;
+    }
+
     let pending = if let Some(layout) = &spark_link_layout {
         let view = checkpoint
             .view
@@ -938,7 +958,9 @@ pub(super) fn with_runtime<T>(
             executions,
         )?;
         let catalog = catalog.context(
-            "NemoChonk native FITQ 2.0 Spark admission requires shared streaming FITQ 2.0 staging (#1061)",
+            "NemoChonk native FITQ 2.0 Spark admission requires shared SparkAdmission::plan_fitq2 \
+             follow-up (core and routed #1061 streaming staging is wired; Spark execution admission \
+             pending C5/C6 bank & shared SparkAdmission FITQ 2.0 seam)",
         )?;
         let admission = SparkAdmission::plan_view(
             view,
@@ -959,11 +981,8 @@ pub(super) fn with_runtime<T>(
         None
     };
 
-    // Fail closed before mounting any dense or routed native FITQ 2.0 weights until shared
-    // streaming load-time restaging (#1061) lands (no family-local host staging).
-    check_fitq2_weight_staging_supported(checkpoint, resolved.core_mode)?;
-
-    // Mount trunk core arenas on all coordinator GPUs concurrently while Sparks admit & load their shards.
+    // Mount trunk core arenas on all coordinator GPUs concurrently while Sparks admit & load their shards
+    // (native FITQ 2.0 streams directly into `DeviceWeightArena` through `#1061` `shared::fitq2_staging`).
     let rank_weights: Vec<RankWeights<'_>> = load_while_admitting(pending, || {
         (0..ranks)
             .map(|rank| {
@@ -1049,7 +1068,9 @@ pub(super) fn with_runtime<T>(
                     "NemoChonk EXL3/FITQ RTX onboarding currently supports 1 GPU (got {ranks})"
                 );
                 let catalog = catalog.context(
-                    "NemoChonk native FITQ 2.0 RTX routed-expert loading requires shared streaming FITQ 2.0 staging (#1061)",
+                    "NemoChonk native FITQ 2.0 RTX routed-expert execution requires shared \
+                     Exl3Weights::from_fitq2_staged adapter (routed #1061 staging into \
+                     DeviceWeightArena is wired; execution binding pending C5/C6 bank & shared adapter)",
                 )?;
                 let pkg = exl3_pkg.as_deref().expect("resolved exl3 package");
                 RoutedExperts::load_trunk_exl3(
@@ -1084,7 +1105,9 @@ pub(super) fn with_runtime<T>(
         let mtp_budget = head_device.run(|| library.cuda_allocatable_memory_info())?.0;
         let mtp_exp = if mtp_is_exl3 {
             let catalog = catalog.context(
-                "NemoChonk native FITQ 2.0 MTP routed-expert loading requires shared streaming FITQ 2.0 staging (#1061)",
+                "NemoChonk native FITQ 2.0 MTP routed-expert execution requires shared \
+                 Exl3Weights::from_fitq2_staged adapter (routed #1061 staging into \
+                 DeviceWeightArena is wired; execution binding pending C5/C6 bank & shared adapter)",
             )?;
             let pkg = exl3_pkg.as_deref().expect("resolved exl3 package");
             MtpExpertsBackend::load_exl3(
@@ -2323,5 +2346,112 @@ mod tests {
                 LayoutError::Capability(plan::ServingRefusal::Exl3SparkReplies)
             );
         }
+    }
+
+    #[test]
+    fn fitq2_native_startup_bank_verification_accepts_c5_c6_and_refuses_pre_c5_c6() -> Result<()> {
+        use cuteafd_loader_nemochonk::{
+            families::nemochonk::fitq2::{
+                verify_fitq2_program_bank, Fitq2Catalog, Fitq2ProgramBankRequest,
+            },
+            plan::families::nemochonk::tests::{
+                flash_params_json, nano_params_json, write_fitq2_nemochonk_snapshot_with_sha,
+                write_synthetic_nemochonk_fitq2_program_bank, Fitq2BankFixtureOpts,
+                Fitq2FixtureOpts,
+            },
+        };
+        use cuteafd_loader_placement::plan::{
+            checkpoint::{CheckpointView, CoreView},
+            fitq_prefill,
+        };
+        use sha2::{Digest, Sha256};
+
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+
+        for (label, params, rtx_gpus, sparks, onboard_layers) in [
+            ("Nano 1xRTX+0Sparks", nano_params_json(), 1usize, 0usize, 18usize),
+            ("Flash 1xRTX+2Sparks", flash_params_json(), 1usize, 2usize, 2usize),
+        ] {
+            let ckpt_dir = tempfile::tempdir()?;
+            let cfg = write_fitq2_nemochonk_snapshot_with_sha(
+                ckpt_dir.path(),
+                &params,
+                &Fitq2FixtureOpts::default(),
+                &sha,
+            );
+            let view = CheckpointView::select(ckpt_dir.path(), CoreView::Original)?;
+            let catalog = Fitq2Catalog::open(&cfg, &view, rtx_gpus)?;
+
+            let ok_bank_dir = tempfile::tempdir()?;
+            let ok_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+                ok_bank_dir.path(),
+                &cfg,
+                &catalog,
+                &Fitq2BankFixtureOpts {
+                    rtx_worlds: vec![rtx_gpus],
+                    spark_worlds: if sparks > 0 { vec![sparks] } else { vec![] },
+                    include_mtp: true,
+                    dense_family_srow_bytes: Some(4),
+                    dense_program_srow_bytes: Some(4),
+                    routed_srow_bytes: Some(4),
+                },
+            );
+            let req = Fitq2ProgramBankRequest {
+                manifest_path: &ok_manifest,
+                rtx_gpus,
+                sparks,
+                onboard_layers,
+                mtp: true,
+                decode_rows: 64,
+                prefill_rows: if sparks > 0 { 2752 } else { 4096 },
+                prefill_waves: if sparks > 0 { 3 } else { 1 },
+                fitq_prefill: fitq_prefill::Request::Auto,
+            };
+            let report = verify_fitq2_program_bank(&cfg, &catalog, &req)?;
+            assert!(report.dense_policies_verified > 0, "{label}");
+            assert!(report.dense_programs_verified > 0, "{label}");
+            assert!(report.rtx_routed_manifests_verified > 0, "{label}");
+            assert!(report.mtp_routed_manifests_verified > 0, "{label}");
+            assert_eq!(report.spark_routed_manifests_verified > 0, sparks > 0, "{label}");
+
+            // Pre-C5/C6 MC-FITQ bank (`fitq_srow_bytes = 2` on dense or routed) MUST fail closed!
+            for (tag, bad_opts) in [
+                (
+                    "pre-C5/C6 dense family srow=2",
+                    Fitq2BankFixtureOpts {
+                        rtx_worlds: vec![rtx_gpus],
+                        spark_worlds: if sparks > 0 { vec![sparks] } else { vec![] },
+                        dense_family_srow_bytes: Some(2),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "pre-C5/C6 routed srow=2",
+                    Fitq2BankFixtureOpts {
+                        rtx_worlds: vec![rtx_gpus],
+                        spark_worlds: if sparks > 0 { vec![sparks] } else { vec![] },
+                        routed_srow_bytes: Some(2),
+                        ..Default::default()
+                    },
+                ),
+            ] {
+                let bad_dir = tempfile::tempdir()?;
+                let bad_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+                    bad_dir.path(),
+                    &cfg,
+                    &catalog,
+                    &bad_opts,
+                );
+                let bad_req = Fitq2ProgramBankRequest {
+                    manifest_path: &bad_manifest,
+                    ..req.clone()
+                };
+                assert!(
+                    verify_fitq2_program_bank(&cfg, &catalog, &bad_req).is_err(),
+                    "{label} ({tag}): pre-C5/C6 bank must fail closed"
+                );
+            }
+        }
+        Ok(())
     }
 }

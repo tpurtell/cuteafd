@@ -356,6 +356,20 @@ pub fn compact_core_plan_for_rank(
             Ok((names, None))
         }
         CoreNumericsMode::Exl3Compact { .. } | CoreNumericsMode::Fitq2Native { .. } => {
+            if resolved.core_mode.is_fitq2_native() {
+                let family_meta = programs.family_metadata("dense_trellis_k6").context(
+                    "PROGRAMS.json lacks families.dense_trellis_k6 metadata required for FITQ 2.0",
+                )?;
+                let family_srow = family_meta
+                    .get("fitq_srow_bytes")
+                    .and_then(serde_json::Value::as_u64);
+                ensure!(
+                    family_srow == Some(4),
+                    "NemoChonk FITQ 2.0 dense core requires FP32 row-scale C5/C6 AOT bank \
+                     (families.dense_trellis_k6.fitq_srow_bytes == 4, found {family_srow:?}); \
+                     refusing pre-C5/C6 MC-FITQ program bank"
+                );
+            }
             let codebook = fitq_prefill::declared_codebook(&checkpoint.config).unwrap_or(
                 if resolved.core_mode.is_fitq2_native() {
                     Exl3Codebook::FitqF32
@@ -435,6 +449,40 @@ pub fn compact_core_plan_for_rank(
                         "PROGRAMS.json lacks NemoChonk fused dense trellis program {f} for {stem}"
                     );
                     names.insert(f.to_owned());
+                }
+                if resolved.core_mode.is_fitq2_native() {
+                    let native_spec = programs.spec(&policy.native).with_context(|| {
+                        format!(
+                            "PROGRAMS.json lacks spec for NemoChonk FITQ 2.0 dense program {}",
+                            policy.native
+                        )
+                    })?;
+                    let native_srow = native_spec
+                        .geometry
+                        .get("fitq_srow_bytes")
+                        .and_then(serde_json::Value::as_u64);
+                    ensure!(
+                        native_srow == Some(4),
+                        "NemoChonk FITQ 2.0 dense program {} has geometry.fitq_srow_bytes={native_srow:?}; \
+                         expected 4 (FP32 s_row), refusing pre-C5/C6 MC-FITQ program bank",
+                        policy.native
+                    );
+                    if let Some(f) = fused {
+                        let fused_spec = programs.spec(f).with_context(|| {
+                            format!(
+                                "PROGRAMS.json lacks spec for NemoChonk FITQ 2.0 fused program {f}"
+                            )
+                        })?;
+                        let fused_srow = fused_spec
+                            .geometry
+                            .get("fitq_srow_bytes")
+                            .and_then(serde_json::Value::as_u64);
+                        ensure!(
+                            fused_srow == Some(4),
+                            "NemoChonk FITQ 2.0 fused program {f} has geometry.fitq_srow_bytes={fused_srow:?}; \
+                             expected 4 (FP32 s_row), refusing pre-C5/C6 MC-FITQ program bank"
+                        );
+                    }
                 }
                 let rows = if is_mtp || is_head {
                     decode_rows
@@ -1584,6 +1632,68 @@ mod tests {
                 err.to_string().contains("PROGRAMS.json lacks"),
                 "{label}: expected missing-program refusal, got {err:#}"
             );
+
+            // Fail-closed refusal on pre-C5/C6 MC-FITQ program banks (`fitq_srow_bytes == 2` or
+            // omitted on either `families.dense_trellis_k6` or an individual native program spec)!
+            for (tag, mutate_family, mutate_prog) in [
+                ("family fitq_srow_bytes=2", Some(Some(2u64)), None),
+                ("family fitq_srow_bytes omitted", Some(None), None),
+                ("program fitq_srow_bytes=2", None, Some(Some(2u64))),
+                ("program fitq_srow_bytes omitted", None, Some(None)),
+            ] {
+                let mut pre_manifest = manifest.clone();
+                let mut pre_entries = entries.clone();
+                if let Some(fam_val) = mutate_family {
+                    let obj = pre_manifest["families"]["dense_trellis_k6"]
+                        .as_object_mut()
+                        .unwrap();
+                    match fam_val {
+                        Some(v) => {
+                            obj.insert("fitq_srow_bytes".into(), json!(v));
+                        }
+                        None => {
+                            obj.remove("fitq_srow_bytes");
+                        }
+                    }
+                }
+                if let Some(prog_val) = mutate_prog {
+                    for entry in &mut pre_entries {
+                        if entry["name"]
+                            .as_str()
+                            .is_some_and(|n| n.contains(book))
+                        {
+                            let geom = entry["geometry"].as_object_mut().unwrap();
+                            match prog_val {
+                                Some(v) => {
+                                    geom.insert("fitq_srow_bytes".into(), json!(v));
+                                }
+                                None => {
+                                    geom.remove("fitq_srow_bytes");
+                                }
+                            }
+                        }
+                    }
+                    pre_manifest["programs"] = json!(pre_entries);
+                }
+                let pre_fixture = Fixture::build_for_tests()?;
+                let pre_library = pre_fixture.load()?;
+                pre_fixture.register_programs(&pre_library, &pre_entries)?;
+                let pre_programs = pre_library.programs()?.with_manifest_value(pre_manifest)?;
+                let err = compact_core_plan_for_rank(
+                    &pre_programs,
+                    &cfg,
+                    &checkpoint,
+                    &resolved,
+                    head_gpu,
+                    true,
+                )
+                .unwrap_err();
+                assert!(
+                    err.to_string().contains("fitq_srow_bytes")
+                        && err.to_string().contains("pre-C5/C6"),
+                    "{label} ({tag}): expected pre-C5/C6 fitq_srow_bytes refusal, got {err:#}"
+                );
+            }
         }
         Ok(())
     }

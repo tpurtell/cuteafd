@@ -1041,6 +1041,235 @@ impl Family for NemoChonk {
         .map(Some)
     }
 
+    fn fitq2_executable_plan(
+        &self,
+        ctx: &cuteafd_loader_plan::plan::fitq2::Fitq2PlanContext<'_>,
+    ) -> anyhow::Result<Option<cuteafd_loader_plan::plan::fitq2::ExecutablePlan>> {
+        use cuteafd_loader_placement::formats::fitq2::{
+            plan_dense_staging, plan_exact_staging, resident_accounting, ExpertTileOrder,
+            MatrixBytes, RoutedLayerStaging,
+        };
+        use cuteafd_loader_plan::plan::fitq2::ExecutablePlan;
+
+        let checkpoint = ctx.input.checkpoint();
+        if !checkpoint.missing_shards.is_empty() {
+            return Ok(None);
+        }
+        let cfg = NemoChonkConfig::from_params(&checkpoint.config)?;
+        let catalog = fitq2::Fitq2Catalog::open(&cfg, ctx.view, ctx.rtx_gpus)?;
+
+        let exact = plan_exact_staging(ctx.view)?;
+        let expected_trunk = core::expected(&cfg, false);
+        let dense = plan_dense_staging(ctx.view, &expected_trunk, 0, ctx.rtx_gpus, |stem| {
+            core::compact_core_shape_and_split(&cfg, stem, ctx.rtx_gpus).map(|(_, split)| split)
+        })?;
+        let sparks = ctx.options.placement.spark_ranks();
+        let tile_order = ExpertTileOrder::InputMajor;
+        let routed_by_sub = fitq2::plan_trunk_routed_staging(
+            &cfg,
+            &catalog,
+            ctx.view,
+            ctx.inventory.routed_tp,
+            0,
+            sparks != 0,
+            tile_order,
+        )?;
+        let routed_refs: Vec<&RoutedLayerStaging> = routed_by_sub.values().collect();
+        let accounting = resident_accounting(&exact, &dense, &routed_refs)?;
+        ensure!(
+            accounting.other_bytes == 0,
+            "NemoChonk FITQ 2.0 resident accounting forbids nonzero other_bytes"
+        );
+        ensure!(
+            accounting.exact_bytes == ctx.inventory.exact_bytes,
+            "NemoChonk FITQ 2.0 exact staging bytes ({}) differ from inventory ({})",
+            accounting.exact_bytes,
+            ctx.inventory.exact_bytes
+        );
+        let sum_matrix = |dst: &mut MatrixBytes, src: &MatrixBytes| -> Result<()> {
+            dst.tiles = dst
+                .tiles
+                .checked_add(src.tiles)
+                .context("FITQ 2.0 matrix tiles sum overflow")?;
+            dst.row_scales = dst
+                .row_scales
+                .checked_add(src.row_scales)
+                .context("FITQ 2.0 matrix row_scales sum overflow")?;
+            dst.input_signs = dst
+                .input_signs
+                .checked_add(src.input_signs)
+                .context("FITQ 2.0 matrix input_signs sum overflow")?;
+            dst.output_signs = dst
+                .output_signs
+                .checked_add(src.output_signs)
+                .context("FITQ 2.0 matrix output_signs sum overflow")?;
+            Ok(())
+        };
+        if let Some(slices) = &ctx.inventory.dense_slices {
+            let mut inv_dense = MatrixBytes::default();
+            for slice in slices.values() {
+                sum_matrix(&mut inv_dense, &slice.bytes)?;
+            }
+            ensure!(
+                inv_dense == accounting.dense_matrix_bytes,
+                "NemoChonk FITQ 2.0 dense staging matrix bytes differ from inventory dense_slices"
+            );
+        }
+        let mut inv_routed = MatrixBytes::default();
+        for layer_bytes in ctx.inventory.routed_per_rank.values() {
+            sum_matrix(&mut inv_routed, layer_bytes)?;
+        }
+        ensure!(
+            inv_routed == accounting.routed_matrix_bytes,
+            "NemoChonk FITQ 2.0 routed staging matrix bytes differ from inventory routed_per_rank"
+        );
+
+        let routed_backend = catalog.routed_backend();
+        let layout_prefill = ctx.options.layout.as_ref().map(|l| l.fitq_prefill);
+        for req in [Some(ctx.options.fitq_prefill), layout_prefill]
+            .into_iter()
+            .flatten()
+        {
+            if let Err(err) = crate::placement::families::nemochonk::check_fitq2_prefill(
+                req,
+                &routed_backend,
+                Some(catalog.a8_block),
+            ) {
+                return Ok(Some(ExecutablePlan {
+                    runtime: RuntimeStatus::Planned,
+                    accounting,
+                    expert_tile_order: tile_order,
+                    memory_layout: None,
+                    placement_supported: false,
+                    fits: false,
+                    hints: vec![Hint {
+                        what: format!("NemoChonk FITQ 2.0 prefill refused: {err}"),
+                        how: "NemoChonk ungated clamped_relu2 FITQ 2.0 routed experts and dense core run A16 only; set EXL3_PREFILL=auto or exact.".into(),
+                    }],
+                }));
+            }
+        }
+        let effective_prefill = match layout_prefill {
+            Some(req) if req != fitq_prefill::Request::Auto => req,
+            _ => ctx.options.fitq_prefill,
+        };
+
+        let Some(layout_opts) = ctx.options.layout.as_ref().filter(|l| !l.inventory) else {
+            return Ok(Some(ExecutablePlan {
+                runtime: RuntimeStatus::Planned,
+                accounting,
+                expert_tile_order: tile_order,
+                memory_layout: None,
+                placement_supported: false,
+                fits: false,
+                hints: vec![Hint {
+                    what: "NemoChonk FITQ 2.0 inventory: pass --layout for the joint owner solve".into(),
+                    how: "Run cuteafd plan --layout with RTX and optional Spark budgets.".into(),
+                }],
+            }));
+        };
+
+        let outcome = match placement::solve_fitq2(
+            &cfg,
+            &catalog,
+            ctx,
+            layout_opts,
+            effective_prefill,
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                return Ok(Some(ExecutablePlan {
+                    runtime: RuntimeStatus::Planned,
+                    accounting,
+                    expert_tile_order: tile_order,
+                    memory_layout: None,
+                    placement_supported: false,
+                    fits: false,
+                    hints: vec![Hint {
+                        what: format!("NemoChonk FITQ 2.0 placement refused: {error:#}"),
+                        how: "Use an even H128 Spark world (Nano: 0/1/2/4/8, Flash: 0/1/2/4/7/8), automatic RTX onboarding, a smaller KV format, or more device memory.".into(),
+                    }],
+                }));
+            }
+        };
+
+        let mut hints = Vec::new();
+        if let Err(refusal) = &outcome.capability {
+            hints.push(Hint {
+                what: format!("NemoChonk serving capability refusal: {refusal}"),
+                how: "Adjust launch options to the admitted NemoChonk serving surface (1x/2x RTX, fp8/bf16 KV, DECODE_ROWS=64|128, HOST_CACHE_BYTES=0, BF16 Spark replies, 1..=3 prefill waves).".into(),
+            });
+        }
+        let within_capacity = outcome
+            .memory_layout
+            .devices
+            .iter()
+            .all(|device| device.used_bytes() <= device.capacity_bytes);
+        if !within_capacity {
+            hints.push(Hint {
+                what: "NemoChonk FITQ 2.0 solved layout exceeds device memory capacity".into(),
+                how: "Add Spark ranks, reduce KV pool/context, or increase device memory budget.".into(),
+            });
+        }
+
+        let manifest_path = layout_opts
+            .workspace_manifest
+            .as_deref()
+            .or_else(|| {
+                let path = std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json");
+                path.is_file().then_some(path)
+            });
+        let bank_check = match manifest_path {
+            Some(path) => fitq2::verify_fitq2_program_bank(
+                &cfg,
+                &catalog,
+                &fitq2::Fitq2ProgramBankRequest {
+                    manifest_path: path,
+                    rtx_gpus: ctx.rtx_gpus,
+                    sparks,
+                    onboard_layers: outcome.onboard_layers,
+                    mtp: outcome.mtp,
+                    decode_rows: outcome.decode_rows,
+                    prefill_rows: outcome.prefill_rows,
+                    prefill_waves: outcome.prefill_waves,
+                    fitq_prefill: effective_prefill,
+                },
+            ),
+            None => Err(anyhow::anyhow!(
+                "no verified FITQ 2.0 C5/C6 PROGRAMS.json program bank found \
+                 (requires fitq_srow_bytes == 4 dense policies and ungated clamped_relu2 routed packages)"
+            )),
+        };
+        if let Err(err) = bank_check {
+            hints.push(Hint {
+                what: format!("NemoChonk FITQ 2.0 verified AOT program bank unavailable: {err:#}"),
+                how: "Install a verified FITQ 2.0 C5/C6 program bank (`fitq_srow_bytes == 4` dense policies and ungated clamped_relu2 routed packages) and pass its PROGRAMS.json.".into(),
+            });
+        }
+
+        if hints.is_empty() {
+            Ok(Some(ExecutablePlan {
+                runtime: RuntimeStatus::Serving,
+                accounting,
+                expert_tile_order: tile_order,
+                memory_layout: Some(outcome.memory_layout),
+                placement_supported: true,
+                fits: true,
+                hints: Vec::new(),
+            }))
+        } else {
+            Ok(Some(ExecutablePlan {
+                runtime: RuntimeStatus::Planned,
+                accounting,
+                expert_tile_order: tile_order,
+                memory_layout: Some(outcome.memory_layout),
+                placement_supported: false,
+                fits: false,
+                hints,
+            }))
+        }
+    }
+
     fn launch_description(&self, config: &serde_json::Value) -> Result<LaunchDescription> {
         if !is_nemochonk_config(config) {
             bail!("not nemochonk");

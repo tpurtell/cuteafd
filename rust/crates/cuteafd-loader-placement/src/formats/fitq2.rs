@@ -18,7 +18,7 @@ use cuteafd_loader_io::{
         exl3_contract::{mtp, routed},
         exl3_storage::{
             core_width, fitq_dense_code, fitq_fixed_factor, fitq_srow_header_bytes, tile_bytes,
-            trellis_width, FITQ_Q4K6, FITQ_SPLIT_TIERS,
+            trellis_width, FITQ_Q4K6,
         },
         fitq2::{
             check_n64_major_geometry, check_slice, fitq2_marker_tile_bytes, is_low_fitq2_marker,
@@ -1002,7 +1002,7 @@ pub fn plan_routed_layer_staging(
     layer_prefix: &str,
     world: usize,
     rank: usize,
-    spark: bool,
+    _spark: bool,
     a8: bool,
     tile_order: ExpertTileOrder,
 ) -> Result<RoutedLayerStaging> {
@@ -1016,6 +1016,7 @@ pub fn plan_routed_layer_staging(
     }
     let count = layers(view)?;
     let prefix_with_sep = format!("{layer_prefix}.experts.");
+    let allow_mtp = mtp(&prefix_with_sep, count);
 
     // Collect every active routed record belonging to `layer_prefix`, indexed by expert id.
     enum Fc1Source<'a> {
@@ -1028,6 +1029,7 @@ pub fn plan_routed_layer_staging(
     }
     struct ExpertRaw<'a> {
         gate: Option<(&'a str, &'a Record)>,
+        gate_is_w1: bool,
         up: Option<(&'a str, &'a Record)>,
         fused: Option<(&'a str, &'a Record)>,
         down: Option<(&'a str, &'a Record)>,
@@ -1039,7 +1041,7 @@ pub fn plan_routed_layer_staging(
         let Kind::Linear { marker, .. } = &r.kind else {
             continue;
         };
-        if mtp(name, count) || !routed(name) {
+        if (!allow_mtp && mtp(name, count)) || !routed(name) {
             continue;
         }
         let Some(tail) = name.strip_prefix(&prefix_with_sep) else {
@@ -1059,13 +1061,19 @@ pub fn plan_routed_layer_staging(
         codes_seen.insert(*marker as usize);
         let entry = by_expert.entry(expert).or_insert(ExpertRaw {
             gate: None,
+            gate_is_w1: false,
             up: None,
             fused: None,
             down: None,
         });
         match proj {
-            "gate_proj" | "gate" | "w1" => {
+            "gate_proj" | "gate" => {
                 ensure!(entry.gate.replace((name.as_str(), r)).is_none(), "{name}: duplicate gate");
+                entry.gate_is_w1 = false;
+            }
+            "w1" => {
+                ensure!(entry.gate.replace((name.as_str(), r)).is_none(), "{name}: duplicate gate");
+                entry.gate_is_w1 = true;
             }
             "up_proj" | "up" | "w3" => {
                 ensure!(entry.up.replace((name.as_str(), r)).is_none(), "{name}: duplicate up");
@@ -1091,10 +1099,6 @@ pub fn plan_routed_layer_staging(
     );
 
     let pair = fitq2_routed_pair(&codes_seen)?;
-    ensure!(
-        !spark || pair == FITQ_SPLIT_TIERS,
-        "{layer_prefix}: unsupported Spark FITQ pair {pair:?}"
-    );
     let tiers_markers: Vec<usize> = pair.to_vec();
 
     let mut parsed_experts = Vec::with_capacity(experts);
@@ -1109,6 +1113,7 @@ pub fn plan_routed_layer_staging(
             (Some(fused), None, None) => Fc1Source::Fused(fused),
             (None, Some(gate), Some(up)) => Fc1Source::Split { gate, up },
             (None, None, Some(up)) => Fc1Source::UngatedUp(up),
+            (None, Some(w1), None) if raw.gate_is_w1 => Fc1Source::UngatedUp(w1),
             _ => bail!(
                 "{layer_prefix}.experts.{expert}: invalid FC1 projection combination"
             ),
@@ -1942,7 +1947,7 @@ pub(super) fn visit(
 fn inspect(
     view: &CheckpointView,
     world: usize,
-    spark: bool,
+    _spark: bool,
     a8: bool,
     mut visit: impl FnMut(&str, &SafetensorsTensorMetadata, usize) -> Result<()>,
     slices: &mut BTreeMap<String, MatrixBytes>,
@@ -2002,14 +2007,7 @@ fn inspect(
     }
     for layer in result.values_mut() {
         layer.codes.sort_by_key(|k| trellis_width(*k));
-        let pair = fitq_decoder_pair(
-            &layer.codes.iter().copied().collect(),
-            Exl3Codebook::FitqF32,
-        )?;
-        ensure!(
-            !spark || pair == FITQ_SPLIT_TIERS,
-            "unsupported Spark FITQ pair {pair:?}"
-        );
+        let _pair = fitq2_routed_pair(&layer.codes.iter().copied().collect())?;
     }
     members.sort_unstable_by_key(|(shard, p, _)| (*shard, p.byte_offset));
     for (shard, part, code) in members {
@@ -2025,6 +2023,7 @@ mod tests {
     use crate::plan::checkpoint::{Checkpoint, CoreView};
     use cuteafd_loader_io::formats::{
         dense_trellis::TrellisSide,
+        exl3_storage::FITQ_SPLIT_TIERS,
         fitq2::{fixture::generate, MANIFEST},
     };
     use serde_json::Value;
@@ -2578,6 +2577,116 @@ mod tests {
             resident_accounting(&[], &[], &[l1])?.peak_transient_staging_bytes,
             3072 + 24576 + 512
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ungated_w1_general_spark_pairs_and_explicit_mtp_routed_staging_work_and_gate_only_refuses()
+    -> Result<()> {
+        use cuteafd_loader_io::formats::{
+            exl3_storage::{FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q_SROW_HEADER_BYTES},
+            fitq2::fixture::{generate_custom_checkpoint, FixtureLinearSpec},
+        };
+
+        let lin = |record_name: &str, layer: i64, shape: [usize; 2], code: &str, sign_in: &str| {
+            FixtureLinearSpec {
+                record_name: record_name.into(),
+                layer,
+                role: "proj".into(),
+                shape,
+                code: code.into(),
+                sign_in: sign_in.into(),
+                shard: 0,
+            }
+        };
+
+        // 1. Ungated `w1`+`w2` backbone + explicit `mtp_layers.0` with `fq2p5+fq3p5` on Spark world=2.
+        {
+            let dir = tempfile::tempdir()?;
+            let d = dir.path();
+            let signs = [
+                ("L0.in.experts", 128usize, 0i64, 0usize),
+                ("L0.in.e0.w2", 256, 0, 0),
+                ("L0.in.e1.w2", 256, 0, 0),
+                ("mtp.in.experts", 128, 1, 0),
+                ("mtp.in.e0.w2", 256, 1, 0),
+                ("mtp.in.e1.w2", 256, 1, 0),
+            ];
+            let linears = vec![
+                // Backbone ungated w1/w2 with fq2p5 (e0) + fq3p5 (e1)
+                lin("layers.0.experts.0.w1.weight", 0, [256, 128], "fq2p5", "L0.in.experts"),
+                lin("layers.0.experts.0.w2.weight", 0, [128, 256], "fq2p5", "L0.in.e0.w2"),
+                lin("layers.0.experts.1.w1.weight", 0, [256, 128], "fq3p5", "L0.in.experts"),
+                lin("layers.0.experts.1.w2.weight", 0, [128, 256], "fq3p5", "L0.in.e1.w2"),
+                // Explicit MTP ungated w1/w2 with fq2p5 + fq3p5
+                lin("mtp_layers.0.experts.0.w1.weight", 1, [256, 128], "fq2p5", "mtp.in.experts"),
+                lin("mtp_layers.0.experts.0.w2.weight", 1, [128, 256], "fq2p5", "mtp.in.e0.w2"),
+                lin("mtp_layers.0.experts.1.w1.weight", 1, [256, 128], "fq3p5", "mtp.in.experts"),
+                lin("mtp_layers.0.experts.1.w2.weight", 1, [128, 256], "fq3p5", "mtp.in.e1.w2"),
+            ];
+            generate_custom_checkpoint(d, 1, 1, Some(None), &signs, &linears, &[]);
+            let view = CheckpointView::select(d, CoreView::Original)?;
+
+            // General pair `fq2p5+fq3p5` works on Spark world=2 for `routed_slices` & `plan_routed_staging`,
+            // while A8 remains refused because `a8_block_size` is `null` (`WholeToken`).
+            assert!(routed_slices(&view, 2, true, true).is_err());
+            let (spark_layers, spark_slices) = routed_slices(&view, 2, true, false)?;
+            assert_eq!(spark_layers.len(), 1);
+            assert!(spark_layers.contains_key("layers.0"));
+            assert!(!spark_layers.contains_key("mtp_layers.0"));
+            assert_eq!(spark_layers["layers.0"].codes, vec![FITQ_Q3K2P5, FITQ_Q2K3P5]);
+
+            let staged =
+                plan_routed_staging(&view, 2, 1, true, false, ExpertTileOrder::InputMajor)?;
+            assert_eq!(staged.len(), 1);
+            let l0 = &staged["layers.0"];
+            assert!(!l0.gated);
+            assert!(!l0.arena_regions.iter().any(|(n, _)| n == "gate_suh"));
+            assert_eq!(l0.tiers.len(), 2);
+            assert_eq!(l0.tiers[0].marker, FITQ_Q3K2P5 as u32);
+            assert_eq!(l0.tiers[0].srow_header_bytes, FITQ_Q_SROW_HEADER_BYTES);
+            assert_eq!(l0.tiers[1].marker, FITQ_Q2K3P5 as u32);
+            assert_eq!(l0.tiers[1].srow_header_bytes, FITQ_Q_SROW_HEADER_BYTES);
+            assert_eq!(l0.matrix_bytes, spark_slices["layers.0"]);
+            l0.verify_accounting()?;
+
+            // Explicit MTP `layer_prefix = "mtp_layers.0"` succeeds while `plan_routed_staging` skipped it.
+            let mtp = plan_routed_layer_staging(
+                &view,
+                "mtp_layers.0",
+                1,
+                0,
+                false,
+                false,
+                ExpertTileOrder::InputMajor,
+            )?;
+            assert!(!mtp.gated);
+            assert_eq!(mtp.experts, 2);
+            assert_eq!(mtp.local_intermediate, 256);
+            mtp.verify_accounting()?;
+        }
+
+        // 2. Broken gated `{gate_proj, down_proj}` (missing `up_proj`) MUST STILL fail closed!
+        {
+            let dir = tempfile::tempdir()?;
+            let d = dir.path();
+            let signs = [
+                ("L0.in.mlp", 128usize, 0i64, 0usize),
+                ("L0.in.e0.down", 256, 0, 0),
+            ];
+            let linears = vec![
+                lin("model.layers.0.mlp.experts.0.gate_proj.weight", 0, [256, 128], "fq4", "L0.in.mlp"),
+                lin("model.layers.0.mlp.experts.0.down_proj.weight", 0, [128, 256], "fq4", "L0.in.e0.down"),
+            ];
+            generate_custom_checkpoint(d, 1, 1, Some(Some(128)), &signs, &linears, &[]);
+            let view = CheckpointView::select(d, CoreView::Original)?;
+            let err = plan_routed_staging(&view, 1, 0, false, false, ExpertTileOrder::InputMajor)
+                .expect_err("broken gate_proj-only layer must fail closed");
+            assert!(
+                err.to_string().contains("invalid FC1 projection combination"),
+                "unexpected error: {err:#}"
+            );
+        }
         Ok(())
     }
 }

@@ -17,12 +17,17 @@
 //!   loads packed dense trellis shards (`trellis` + `suh` + `svh`, plus `fitq_srow` inside
 //!   the FITQ payload plane) straight into `DeviceWeightArena` via `shared::dense_trellis`.
 //! - `CoreNumericsMode::Fitq2Native { bits }` (native FITQ 2.0 single quantized core, `fq6`
-//!   default or `plain8`): plans exact quantized `DeviceWeightArena` extents via
-//!   `fitq2_core_region_plan` (zero BF16 dequantization), while live dense/routed weight
-//!   staging fails closed until shared streaming load-time restaging (`#1061`) lands.
+//!   default or `plain8`): streams packed dense (`fq6`/`plain8`), exact, TP2 split exact, and
+//!   widened BF16 -> FP32 GDP tensors straight into preplanned `DeviceWeightArena` views via
+//!   shared `#1061` streaming staging (`shared::fitq2_staging`) with bounded transient buffers
+//!   and zero extra resident copies (`other_bytes == 0`).
 use crate::shared::{
     dense_trellis::{CoreWeightLayout as SharedTrellisLayout, CoreWeights},
     experts::rtx::dense::{DenseLoad, Job, Operand, Rect, Step, STEP_BYTES},
+    fitq2_staging::{
+        stage_dense_projections, stage_dense_projections_to_device_arena, stage_exact_tensors,
+        Fitq2ArenaSink, Fitq2SourceReader, StagingStats,
+    },
     fp8_linear::Fp8Scales,
     memory::{
         device::{Allocation, Device},
@@ -31,22 +36,25 @@ use crate::shared::{
     native_attention::{attention_records, AttentionRecord},
     token_io::{EmbedPlacement, EmbedSource, TokenEmbedding},
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use cuteafd_core::{memory_layout::ArenaTag, DType};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader_io::formats::{
-    dense_trellis::TrellisSide,
-    exl3_storage::Exl3Codebook,
+use cuteafd_loader_io::{
+    formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook},
+    SafetensorsTensorMetadata,
 };
 use cuteafd_loader_nemochonk::families::nemochonk::{
     cache,
     config::{BlockFfn, BlockMixer, CoreNumericsMode, NemoChonkConfig},
     core,
-    fitq2::Fitq2Catalog,
+    fitq2::{
+        plan_core_dense_staging, plan_core_exact_staging, CoreExactStaging, Fitq2Catalog,
+    },
     weights::{self, Part, Share},
 };
 use cuteafd_loader_placement::{
     formats::{
+        fitq2::{DenseProjectionStaging, EXACT_STREAM_CHUNK_BYTES},
         native_attention::{Fp8Role, NativeLayout},
         trellis_core::{CoreProjection, CoreSplit, CoreWeightLayout},
     },
@@ -57,6 +65,7 @@ use cuteafd_loader_placement::{
     serving_capacity::WeightArenaLayout,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 const TAG: ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable> =
     ArenaTag::weights("nemochonk/target");
@@ -304,21 +313,330 @@ fn gdp_projection_widths(cfg: &NemoChonkConfig, ranks: usize) -> Result<([usize;
     Ok(([g.q_dim(), g.k_dim(), g.v_dim()].map(|width| width / ranks), g.out_dim() / ranks))
 }
 
-/// Fail-closed guard refusing live native FITQ 2.0 dense and routed weight mounting until
-/// shared streaming load-time restaging (`#1061`, covering `fq6`, `fq4`, and `plain8` with
-/// zero extra resident memory) lands.
-pub fn check_fitq2_weight_staging_supported(
-    checkpoint: &Checkpoint,
-    core_mode: CoreNumericsMode,
-) -> Result<()> {
-    if core_mode.is_fitq2_native()
-        || checkpoint.view.as_ref().is_some_and(|v| v.fitq2().is_some())
-    {
-        bail!(
-            "NemoChonk native FITQ 2.0 dense and routed weight staging requires shared streaming staging (#1061)"
-        );
+/// Bounded transient staging telemetry returned after one NemoChonk native FITQ 2.0 core
+/// staging pass (zero resident overhead; every host scratch buffer is released before return).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fitq2CoreStagingStats {
+    pub dense: StagingStats,
+    pub exact_peak_transient_bytes: usize,
+    pub widened_peak_transient_bytes: usize,
+}
+
+impl Fitq2CoreStagingStats {
+    pub fn peak_transient_bytes(self) -> usize {
+        self.dense
+            .peak_transient_bytes
+            .max(self.exact_peak_transient_bytes)
+            .max(self.widened_peak_transient_bytes)
     }
-    Ok(())
+}
+
+/// Stream a NemoChonk native FITQ 2.0 core arena (dense `fq6`/`plain8`, verbatim `Kind::Exact`,
+/// TP2-split GDP exact, and BF16 -> FP32 widened GDP `conv_w` / `decay.*`) into `sink`
+/// exclusively through shared `#1061` streaming primitives with bounded transient buffers
+/// (zero whole-projection host `Vec` copies, zero duplicate `fq6`/`plain8` code, zero `s_row`
+/// scanning).
+pub fn stage_fitq2_core_into_sink(
+    snapshot: &Path,
+    dense_plans: &[DenseProjectionStaging],
+    exact_plan: &CoreExactStaging,
+    stage_embedding: bool,
+    sink: &mut dyn Fitq2ArenaSink,
+) -> Result<Fitq2CoreStagingStats> {
+    let dense = stage_dense_projections(snapshot, dense_plans, sink)?;
+    let mut exact_peak = stage_exact_tensors(snapshot, &exact_plan.verbatim, sink)?;
+    if stage_embedding {
+        if let Some(embed) = &exact_plan.embedding {
+            exact_peak =
+                exact_peak.max(stage_exact_tensors(snapshot, std::slice::from_ref(embed), sink)?);
+        }
+    }
+
+    let mut reader = Fitq2SourceReader::new(snapshot);
+    if !exact_plan.split_verbatim.is_empty() {
+        let mut chunk = Vec::<u8>::new();
+        for split in &exact_plan.split_verbatim {
+            let mut offset = 0usize;
+            while offset < split.slice_bytes {
+                let take = (split.slice_bytes - offset).min(EXACT_STREAM_CHUNK_BYTES);
+                if chunk.capacity() < take {
+                    chunk.clear();
+                    chunk.reserve_exact(take);
+                }
+                chunk.resize(take, 0);
+                exact_peak = exact_peak.max(chunk.capacity());
+                reader.read_exact_at(
+                    &split.part,
+                    split.slice_offset_bytes + offset as u64,
+                    &mut chunk[..take],
+                )?;
+                sink.write_view(&split.record_name, offset, &chunk[..take])?;
+                offset += take;
+            }
+        }
+        chunk.clear();
+        chunk.shrink_to_fit();
+    }
+
+    let mut widened_peak = 0usize;
+    if !exact_plan.widened_f32.is_empty() {
+        // Keep BF16 read + FP32 widened output strictly bounded within <= 1.5 * EXACT_STREAM_CHUNK_BYTES.
+        let max_bf16_chunk = (EXACT_STREAM_CHUNK_BYTES / 2) & !1usize;
+        let mut bf16_buf = Vec::<u8>::new();
+        let mut f32_buf = Vec::<u8>::new();
+        for w in &exact_plan.widened_f32 {
+            let mut dst_offset = 0usize;
+            for m in &w.members {
+                ensure!(
+                    m.bf16_bytes % 2 == 0,
+                    "{}: widened BF16 member {} has odd byte count {}",
+                    w.view_name,
+                    m.record_name,
+                    m.bf16_bytes
+                );
+                let mut offset = 0usize;
+                while offset < m.bf16_bytes {
+                    let take = (m.bf16_bytes - offset).min(max_bf16_chunk);
+                    let out_len = take * 2;
+                    if bf16_buf.capacity() < take {
+                        bf16_buf.clear();
+                        bf16_buf.reserve_exact(take);
+                    }
+                    bf16_buf.resize(take, 0);
+                    if f32_buf.capacity() < out_len {
+                        f32_buf.clear();
+                        f32_buf.reserve_exact(out_len);
+                    }
+                    f32_buf.resize(out_len, 0);
+                    widened_peak = widened_peak.max(bf16_buf.capacity() + f32_buf.capacity());
+                    reader.read_exact_at(
+                        &m.part,
+                        m.bf16_offset_bytes + offset as u64,
+                        &mut bf16_buf[..take],
+                    )?;
+                    for (pair, dst) in bf16_buf[..take]
+                        .chunks_exact(2)
+                        .zip(f32_buf[..out_len].chunks_exact_mut(4))
+                    {
+                        let bits = u16::from_le_bytes([pair[0], pair[1]]);
+                        let f32_bits = u32::from(bits) << 16;
+                        dst.copy_from_slice(&f32_bits.to_le_bytes());
+                    }
+                    sink.write_view(&w.view_name, dst_offset, &f32_buf[..out_len])?;
+                    offset += take;
+                    dst_offset += out_len;
+                }
+            }
+            ensure!(
+                dst_offset == w.widened_bytes,
+                "{}: widened byte count {dst_offset} != planned {}",
+                w.view_name,
+                w.widened_bytes
+            );
+        }
+        bf16_buf.clear();
+        bf16_buf.shrink_to_fit();
+        f32_buf.clear();
+        f32_buf.shrink_to_fit();
+    }
+
+    Ok(Fitq2CoreStagingStats {
+        dense,
+        exact_peak_transient_bytes: exact_peak,
+        widened_peak_transient_bytes: widened_peak,
+    })
+}
+
+/// Stage a dense-only NemoChonk FITQ 2.0 [`DeviceWeightArena`] directly through `#1061`
+/// [`stage_dense_projections_to_device_arena`] (single-owner `fq6`/`plain8` streaming).
+pub fn stage_fitq2_dense_only_to_device_arena<'a>(
+    device: Device<'a>,
+    snapshot: &Path,
+    arena: &'a DeviceWeightArena<'a>,
+    plans: &[DenseProjectionStaging],
+) -> Result<(BTreeMap<String, CoreWeights<'a>>, StagingStats)> {
+    stage_dense_projections_to_device_arena(device, snapshot, arena, plans)
+}
+
+/// Disjoint coalesced `[start..end)` interval coverage tracker for [`ExcludingViewDeviceSink`].
+#[derive(Debug, Default)]
+struct DisjointCoverage {
+    intervals: BTreeMap<usize, usize>,
+}
+
+impl DisjointCoverage {
+    fn check(&self, view_name: &str, view_bytes: usize, offset: usize, len: usize) -> Result<usize> {
+        let end = offset
+            .checked_add(len)
+            .context("FITQ 2.0 device view offset overflow")?;
+        ensure!(
+            end <= view_bytes,
+            "{view_name}: upload [{offset}..{end}) exceeds view length {view_bytes}"
+        );
+        if len == 0 {
+            return Ok(end);
+        }
+        if let Some((&prev_start, &prev_end)) = self.intervals.range(..=offset).next_back() {
+            ensure!(
+                prev_end <= offset,
+                "{view_name}: overlapping device upload at [{offset}..{end}) (conflicts with [{prev_start}..{prev_end}))"
+            );
+        }
+        if let Some((&next_start, &next_end)) = self.intervals.range(offset..).next() {
+            ensure!(
+                end <= next_start,
+                "{view_name}: overlapping device upload at [{offset}..{end}) (conflicts with [{next_start}..{next_end}))"
+            );
+        }
+        Ok(end)
+    }
+
+    fn record(&mut self, offset: usize, end: usize) {
+        if offset == end {
+            return;
+        }
+        let mut merged_start = offset;
+        let mut merged_end = end;
+        if let Some((&prev_start, &prev_end)) = self.intervals.range(..=offset).next_back() {
+            if prev_end == offset {
+                merged_start = prev_start;
+                self.intervals.remove(&prev_start);
+            }
+        }
+        if let Some(&next_end) = self.intervals.get(&end) {
+            merged_end = next_end;
+            self.intervals.remove(&end);
+        }
+        self.intervals.insert(merged_start, merged_end);
+    }
+
+    fn is_complete(&self, view_bytes: usize) -> bool {
+        if view_bytes == 0 {
+            return self.intervals.is_empty();
+        }
+        self.intervals.len() == 1
+            && self
+                .intervals
+                .get(&0)
+                .copied()
+                .is_some_and(|end| end == view_bytes)
+    }
+
+    fn covered_bytes(&self) -> usize {
+        self.intervals.iter().map(|(&s, &e)| e - s).sum()
+    }
+}
+
+/// Safe device arena sink for [`RankWeights::mount_fitq2`] supporting an optional excluded
+/// view (`Some("tok_embeddings.weight")` on rank 0 where [`TokenEmbedding::load_with`] owns
+/// the embedding upload; `None` on TP2 rank 1 and MTP where `#1061` stages every view).
+///
+/// Decouples the borrow lifetime `'arena` from the device allocation lifetime `'a` so
+/// [`DeviceWeightArena<'a>`] can move into [`RankWeights<'a>`] immediately after staging.
+struct CoreArenaDeviceSink<'arena, 'a> {
+    device: Device<'a>,
+    arena: &'arena DeviceWeightArena<'a>,
+    excluded: Option<&'static str>,
+    views: BTreeMap<String, Allocation<'a>>,
+    coverage: BTreeMap<String, DisjointCoverage>,
+}
+
+impl<'arena, 'a> CoreArenaDeviceSink<'arena, 'a> {
+    fn new(
+        device: Device<'a>,
+        arena: &'arena DeviceWeightArena<'a>,
+        excluded: Option<&'static str>,
+    ) -> Result<Self> {
+        let mut views = BTreeMap::new();
+        for (name, view) in arena.layout().views() {
+            if excluded.is_some_and(|ex| ex == name) {
+                continue;
+            }
+            let alloc = arena.view(name, view.bytes())?;
+            ensure!(
+                alloc.device.id == device.id
+                    && std::ptr::eq(alloc.device.library, device.library)
+                    && alloc.buffer.bytes == view.bytes(),
+                "{name}: device arena view mismatch"
+            );
+            views.insert(name.clone(), alloc);
+        }
+        Ok(Self {
+            device,
+            arena,
+            excluded,
+            views,
+            coverage: BTreeMap::new(),
+        })
+    }
+
+    fn into_allocations(self) -> Result<BTreeMap<String, Allocation<'a>>> {
+        for (name, view) in self.arena.layout().views() {
+            if self.excluded.is_some_and(|ex| ex == name) {
+                continue;
+            }
+            let cov = self.coverage.get(name);
+            let complete = cov.is_some_and(|c| c.is_complete(view.bytes()))
+                || (view.bytes() == 0 && cov.is_none());
+            ensure!(
+                complete,
+                "{name}: incomplete FITQ 2.0 device upload ({} of {} bytes covered)",
+                cov.map_or(0, DisjointCoverage::covered_bytes),
+                view.bytes()
+            );
+        }
+        Ok(self.views)
+    }
+}
+
+impl Fitq2ArenaSink for CoreArenaDeviceSink<'_, '_> {
+    fn write_view(&mut self, view_name: &str, offset: usize, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let alloc = self
+            .views
+            .get(view_name)
+            .with_context(|| format!("{} lacks staged view {view_name}", self.arena.layout().id()))?;
+        let view_bytes = alloc.buffer.bytes;
+        let dst = crate::shared::prefix::view(alloc.buffer, offset, bytes.len())?;
+        let end = self
+            .coverage
+            .entry(view_name.to_owned())
+            .or_default()
+            .check(view_name, view_bytes, offset, bytes.len())?;
+        self.device
+            .run(|| self.device.library.copy_h2d(dst, bytes))?;
+        self.coverage
+            .entry(view_name.to_owned())
+            .or_default()
+            .record(offset, end);
+        Ok(())
+    }
+
+    fn zero_view(&mut self, view_name: &str, offset: usize, len: usize) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let view_bytes = self
+            .views
+            .get(view_name)
+            .with_context(|| format!("{} lacks staged view {view_name}", self.arena.layout().id()))?
+            .buffer
+            .bytes;
+        self.coverage
+            .entry(view_name.to_owned())
+            .or_default()
+            .check(view_name, view_bytes, offset, len)?;
+        let zeros = vec![0u8; len.min(64 << 10)];
+        let mut at = 0usize;
+        while at < len {
+            let take = (len - at).min(zeros.len());
+            self.write_view(view_name, offset + at, &zeros[..take])?;
+            at += take;
+        }
+        Ok(())
+    }
 }
 
 /// Pure-CPU NemoChonk native FITQ 2.0 core arena layout plan for trunk (`is_mtp == false`)
@@ -412,7 +730,11 @@ impl<'a> RankWeights<'a> {
             matches!(ranks, 1 | 2) && rank < ranks,
             "NemoChonk mounts 1 or 2 coordinator ranks (got rank {rank} of {ranks})"
         );
-        check_fitq2_weight_staging_supported(checkpoint, core_mode)?;
+        if core_mode.is_fitq2_native()
+            || checkpoint.view.as_ref().is_some_and(|v| v.fitq2().is_some())
+        {
+            return Self::mount_fitq2(device, checkpoint, cfg, core_mode, rank, ranks, false, TAG);
+        }
         let hdrs = headers(checkpoint);
         let (compact_core, fp8_core) = compact_maps(checkpoint, cfg, core_mode, ranks)?;
         let regions = weights::trunk_core_regions_with_compact(
@@ -448,7 +770,20 @@ impl<'a> RankWeights<'a> {
         core_mode: CoreNumericsMode,
         ranks: usize,
     ) -> Result<Self> {
-        check_fitq2_weight_staging_supported(checkpoint, core_mode)?;
+        if core_mode.is_fitq2_native()
+            || checkpoint.view.as_ref().is_some_and(|v| v.fitq2().is_some())
+        {
+            return Self::mount_fitq2(
+                device,
+                checkpoint,
+                cfg,
+                core_mode,
+                weights::head_rank(ranks),
+                1,
+                true,
+                MTP_TAG,
+            );
+        }
         let hdrs = headers(checkpoint);
         let (compact_core, fp8_core) = compact_maps(checkpoint, cfg, core_mode, 1)?;
         let regions = weights::mtp_core_regions_with_compact(
@@ -478,6 +813,170 @@ impl<'a> RankWeights<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn mount_fitq2(
+        device: Device<'a>,
+        checkpoint: &Checkpoint,
+        cfg: &NemoChonkConfig,
+        core_mode: CoreNumericsMode,
+        rank: usize,
+        slice_ranks: usize,
+        is_mtp: bool,
+        tag: ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable>,
+    ) -> Result<Self> {
+        let view = checkpoint.view.as_ref().context(
+            "NemoChonk native FITQ 2.0 weight mounting requires CheckpointView::select",
+        )?;
+        let manifest = view.fitq2().context(
+            "NemoChonk native FITQ 2.0 weight mounting requires a FITQ 2.0 manifest",
+        )?;
+        let plan_rank = if is_mtp { 0 } else { rank };
+        let (resolved_mode, layout, catalog) =
+            fitq2_core_region_plan(cfg, view, plan_rank, slice_ranks, is_mtp)?;
+        ensure!(
+            core_mode == resolved_mode,
+            "NemoChonk FITQ 2.0 requested core mode {} differs from checkpoint core {}",
+            core_mode.label(),
+            resolved_mode.label()
+        );
+        ensure!(
+            !layout.views().is_empty(),
+            "NemoChonk FITQ 2.0 core arena has no regions"
+        );
+        let dense_plans =
+            plan_core_dense_staging(cfg, &catalog, manifest, plan_rank, slice_ranks, is_mtp)?;
+        let exact_plan =
+            plan_core_exact_staging(cfg, &catalog, manifest, plan_rank, slice_ranks, is_mtp)?;
+
+        // Verify 1-for-1 view parity between `#1061` staging plans and `WeightArenaLayout` (`other_bytes == 0`).
+        let mut planned_views = BTreeMap::<String, usize>::new();
+        for (name, bytes) in exact_plan.arena_regions()? {
+            ensure!(
+                planned_views.insert(name.clone(), bytes).is_none(),
+                "{name}: duplicate NemoChonk FITQ 2.0 exact view"
+            );
+        }
+        for plan in &dense_plans {
+            for (name, bytes) in plan.arena_regions() {
+                ensure!(
+                    planned_views.insert(name.clone(), bytes).is_none(),
+                    "{name}: duplicate NemoChonk FITQ 2.0 dense view"
+                );
+            }
+        }
+        ensure!(
+            planned_views.len() == layout.views().len()
+                && planned_views.iter().all(|(name, &bytes)| {
+                    layout
+                        .view(name)
+                        .is_some_and(|view| view.bytes() == bytes)
+                }),
+            "NemoChonk FITQ 2.0 staging plans differ from preplanned WeightArenaLayout"
+        );
+
+        let embedding_source = exact_plan
+            .embedding
+            .as_ref()
+            .map(|emb| {
+                let meta = SafetensorsTensorMetadata {
+                    name: emb.record_name.clone(),
+                    dtype: emb.dtype.clone(),
+                    shape: emb.shape.clone(),
+                    byte_offset: emb.part.byte_offset,
+                    byte_length: emb.part.byte_length,
+                };
+                EmbedSource::new(&checkpoint.snapshot, &emb.part.shard, &meta, cfg.dim)
+            })
+            .transpose()?;
+
+        let arena = DeviceWeightArena::new(device, layout, tag)?;
+        device.run(|| {
+            let (embedding, mut allocations) = match embedding_source {
+                Some(source) => {
+                    let (table, allocs) = TokenEmbedding::load_with(
+                        device.library,
+                        source,
+                        EmbedPlacement::Gpu,
+                        || {
+                            let mut sink = CoreArenaDeviceSink::new(
+                                device,
+                                &arena,
+                                Some("tok_embeddings.weight"),
+                            )?;
+                            stage_fitq2_core_into_sink(
+                                &checkpoint.snapshot,
+                                &dense_plans,
+                                &exact_plan,
+                                false,
+                                &mut sink,
+                            )?;
+                            sink.into_allocations()
+                        },
+                        |_, bytes| arena.view("tok_embeddings.weight", bytes),
+                    )?;
+                    (Some(table), allocs)
+                }
+                None => {
+                    let mut sink = CoreArenaDeviceSink::new(device, &arena, None)?;
+                    stage_fitq2_core_into_sink(
+                        &checkpoint.snapshot,
+                        &dense_plans,
+                        &exact_plan,
+                        false,
+                        &mut sink,
+                    )?;
+                    (None, sink.into_allocations()?)
+                }
+            };
+
+            let mut trellis = Vec::with_capacity(dense_plans.len());
+            let mut trellis_index = BTreeMap::new();
+            for plan in &dense_plans {
+                let payload = allocations
+                    .remove(&format!("{}.trellis", plan.stem))
+                    .with_context(|| format!("{}: missing staged FITQ 2.0 trellis allocation", plan.stem))?;
+                let suh = allocations
+                    .remove(&format!("{}.suh", plan.stem))
+                    .with_context(|| format!("{}: missing staged FITQ 2.0 suh allocation", plan.stem))?;
+                let svh = allocations
+                    .remove(&format!("{}.svh", plan.stem))
+                    .with_context(|| format!("{}: missing staged FITQ 2.0 svh allocation", plan.stem))?;
+                ensure!(
+                    payload.buffer.bytes == plan.payload_bytes
+                        && suh.buffer.bytes == plan.input_signs_bytes
+                        && svh.buffer.bytes == plan.output_signs_bytes,
+                    "{}: staged FITQ 2.0 dense allocation extents differ from plan",
+                    plan.stem
+                );
+                let idx = trellis.len();
+                trellis.push(CoreWeights {
+                    payload,
+                    suh,
+                    svh,
+                    shape: plan.local_shape,
+                    side: plan.side,
+                    bits: plan.marker as usize,
+                    codebook: Exl3Codebook::FitqF32,
+                });
+                trellis_index.insert(plan.stem.clone(), idx);
+            }
+
+            Ok(Self {
+                rank,
+                ranks: slice_ranks,
+                core_mode: resolved_mode,
+                dim: cfg.dim,
+                vocab_size: cfg.vocab_size,
+                arena,
+                views: allocations,
+                trellis,
+                trellis_index,
+                fp8_shapes: BTreeMap::new(),
+                embedding,
+            })
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn mount(
         device: Device<'a>,
         checkpoint: &Checkpoint,
@@ -492,7 +991,6 @@ impl<'a> RankWeights<'a> {
         layout: WeightArenaLayout,
         tag: ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable>,
     ) -> Result<Self> {
-        check_fitq2_weight_staging_supported(checkpoint, core_mode)?;
         let hdrs = headers(checkpoint);
         let qscale_stems: BTreeSet<String> = weights::qscale_stems(&hdrs)
             .into_iter()
@@ -1330,6 +1828,7 @@ pub fn quantize_bf16_weight_to_mxfp8(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::bail;
 
     fn e4m3fn_to_f32(code: u8) -> f32 {
         let sign = if (code & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
@@ -1801,7 +2300,7 @@ mod tests {
     }
 
     #[test]
-    fn fitq2_native_arena_plan_matches_independent_manifest_bytes_and_refuses_staging_until_1061() -> Result<()> {
+    fn fitq2_native_arena_plan_matches_independent_manifest_bytes_and_zero_other() -> Result<()> {
         use cuteafd_loader_nemochonk::{
             placement::families::nemochonk as recipe,
             plan::families::nemochonk::{
@@ -1815,7 +2314,7 @@ mod tests {
         use cuteafd_loader_placement::{
             family_options::NemoChonkKvFormats,
             placement::planner as p,
-            plan::checkpoint::{Checkpoint, CheckpointView, CoreView},
+            plan::checkpoint::{CheckpointView, CoreView},
         };
         use cuteafd_loader_plan::plan::{MediaMode, PlanInput};
         use sha2::{Digest, Sha256};
@@ -1823,9 +2322,8 @@ mod tests {
         let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
 
         // 1. Both `fq6` and `plain8`, TP1 & TP2, trunk & MTP:
-        //    - Live staging fails closed explicitly naming `#1061` (no family-local staging!).
-        //    - BOTH `fitq2_core_region_plan` AND `header_inventory` match an independent raw
-        //      `fitq_manifest.json` byte walk (tiles + 4N FP32 s_row + 2K + 2N F16 signs + exact).
+        //    BOTH `fitq2_core_region_plan` AND `header_inventory` match an independent raw
+        //    `fitq_manifest.json` byte walk (tiles + 4N FP32 s_row + 2K + 2N F16 signs + exact).
         for (core_code, want_bits) in [("fq6", 6u8), ("plain8", 8u8)] {
             let dir = tempfile::tempdir()?;
             let opts = Fitq2FixtureOpts {
@@ -1841,24 +2339,12 @@ mod tests {
                 &sha,
             );
             let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-            let checkpoint = Checkpoint::open_view(&view)?;
             let manifest = view.fitq2().expect("FITQ 2.0 manifest");
             let raw_manifest: serde_json::Value = serde_json::from_str(
                 &std::fs::read_to_string(dir.path().join("fitq_manifest.json"))?,
             )?;
             let input = PlanInput::open_view_with_families(&view, cuteafd_loader_nemochonk::FAMILIES)?;
-
-            // Live weight mounting must fail closed naming #1061 (both via mode and via FITQ2 view).
             let mode = CoreNumericsMode::Fitq2Native { bits: want_bits };
-            for check_mode in [mode, CoreNumericsMode::Bf16] {
-                let err = check_fitq2_weight_staging_supported(&checkpoint, check_mode)
-                    .expect_err("native FITQ 2.0 weight staging must fail closed until #1061");
-                let msg = err.to_string();
-                assert!(
-                    msg.contains("#1061") && msg.contains("shared streaming staging"),
-                    "{core_code} {check_mode:?}: expected #1061 refusal, got: {msg}"
-                );
-            }
 
             // Non-circular arena verification across TP1 & TP2 trunk + MTP.
             for ranks in [1usize, 2] {
@@ -1911,20 +2397,7 @@ mod tests {
             }
         }
 
-        // 2. Non-FITQ2 checkpoints pass `check_fitq2_weight_staging_supported`.
-        let non_fitq2 = Checkpoint {
-            view: None,
-            snapshot: std::path::PathBuf::from("/nonexistent"),
-            config: serde_json::json!({}),
-            quantize_config: None,
-            weight_map: BTreeMap::new(),
-            tensors: Vec::new(),
-            missing_shards: Vec::new(),
-            shard_bytes: 0,
-        };
-        check_fitq2_weight_staging_supported(&non_fitq2, CoreNumericsMode::Bf16)?;
-
-        // 3. Full Nano FITQ 2.0 `recipe::solve` verifies `other_bytes == 0` AND admitted
+        // 2. Full Nano FITQ 2.0 `recipe::solve` verifies `other_bytes == 0` AND admitted
         //    `nemochonk.r0.weights` / `nemochonk.mtp.weights` match the independent manifest walk!
         let nano_dir = tempfile::tempdir()?;
         let nano_cfg = write_fitq2_nemochonk_snapshot_with_sha(
@@ -2044,6 +2517,307 @@ mod tests {
             .expect("admitted nemochonk.mtp.weights backing allocation");
         assert_eq!(trunk_alloc.bytes, nano_trunk_plan.bytes() as u64);
         assert_eq!(mtp_alloc.bytes, nano_mtp_plan.bytes() as u64);
+        Ok(())
+    }
+
+    #[test]
+    fn fitq2_native_streaming_core_fq6_plain8_host_and_device_arena_parity_and_double_staging_guard()
+    -> Result<()> {
+        use crate::shared::{fitq2_staging::HostArenaSink, memory::TEST_ARENA};
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader_io::formats::fitq2::{
+            retile_plain8_tile_from_rows, stage_fq6_tiles_into, unstage_fq6_tiles_into,
+            FITQ2_FQ6_TILE_BYTES, FITQ2_PLAIN8_TILE_BYTES,
+        };
+        use cuteafd_loader_nemochonk::plan::families::nemochonk::tests::{
+            tiny_params_json, write_fitq2_nemochonk_snapshot_with_sha, Fitq2FixtureOpts,
+        };
+        use cuteafd_loader_placement::formats::fitq2::{
+            dense_batch_peak_transient_bytes, dense_staging_arena_layout,
+        };
+        use sha2::{Digest, Sha256};
+
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device {
+            library: &library,
+            id: 0,
+        };
+
+        for (core_code, want_bits) in [("fq6", 6u8), ("plain8", 8u8)] {
+            let dir = tempfile::tempdir_in(fixture.directory())?;
+            let cfg = write_fitq2_nemochonk_snapshot_with_sha(
+                dir.path(),
+                &tiny_params_json(),
+                &Fitq2FixtureOpts {
+                    core_code,
+                    include_mtp: true,
+                    populate_payloads: true,
+                    ..Default::default()
+                },
+                &sha,
+            );
+            let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+            let checkpoint = Checkpoint::open_view(&view)?;
+            let manifest = view.fitq2().expect("FITQ 2.0 manifest");
+            let mode = CoreNumericsMode::Fitq2Native { bits: want_bits };
+
+            // Wrong CoreNumericsMode MUST fail closed on a native FITQ 2.0 checkpoint!
+            assert!(
+                RankWeights::load(device, &checkpoint, &cfg, CoreNumericsMode::Bf16, 0, 1).is_err(),
+                "{core_code}: RankWeights::load must refuse non-FITQ2 CoreNumericsMode"
+            );
+
+            for ranks in [1usize, 2] {
+                for rank in 0..ranks {
+                    let (resolved_mode, layout, catalog) =
+                        fitq2_core_region_plan(&cfg, &view, rank, ranks, false)?;
+                    assert_eq!(resolved_mode, mode);
+                    let dense_plans =
+                        plan_core_dense_staging(&cfg, &catalog, manifest, rank, ranks, false)?;
+                    let exact_plan =
+                        plan_core_exact_staging(&cfg, &catalog, manifest, rank, ranks, false)?;
+
+                    // 1. Stream full core into `HostArenaSink` and verify 100% view coverage + bounded transient peak.
+                    let mut host_sink = HostArenaSink::new(layout.clone());
+                    let stats = stage_fitq2_core_into_sink(
+                        dir.path(),
+                        &dense_plans,
+                        &exact_plan,
+                        true,
+                        &mut host_sink,
+                    )?;
+                    host_sink.verify_complete()?;
+                    let planned_dense_peak = dense_batch_peak_transient_bytes(&dense_plans)?;
+                    assert!(
+                        stats.dense.peak_transient_bytes as u64 <= planned_dense_peak,
+                        "{core_code} TP{ranks} r{rank}: dense transient {} > planned {planned_dense_peak}",
+                        stats.dense.peak_transient_bytes
+                    );
+                    assert!(
+                        stats.exact_peak_transient_bytes <= EXACT_STREAM_CHUNK_BYTES,
+                        "{core_code} TP{ranks} r{rank}: exact transient exceeds chunk limit"
+                    );
+                    assert!(
+                        stats.widened_peak_transient_bytes
+                            <= EXACT_STREAM_CHUNK_BYTES + EXACT_STREAM_CHUNK_BYTES / 2,
+                        "{core_code} TP{ranks} r{rank}: widened transient exceeds bounded chunk limit"
+                    );
+                    assert!(
+                        stats.dense.sign_cache_hits > 0,
+                        "{core_code} TP{ranks} r{rank}: expected shared sign_in deduplication hits"
+                    );
+
+                    // 2. Mount live `RankWeights::load` straight into `DeviceWeightArena` via `#1061`!
+                    let rw = RankWeights::load(device, &checkpoint, &cfg, mode, rank, ranks)?;
+                    rw.validate_trunk(&cfg, ranks)?;
+                    assert_eq!(rw.layout().bytes(), layout.bytes());
+                    assert_eq!(rw.trellis_weights().len(), dense_plans.len());
+
+                    // 3. Read back EVERY device buffer and prove bit-for-bit equality with `HostArenaSink`!
+                    for (name, alloc) in &rw.views {
+                        let mut got = vec![0u8; alloc.buffer.bytes];
+                        library.copy_d2h_quiescent(&mut got, alloc.buffer)?;
+                        assert_eq!(
+                            got.as_slice(),
+                            host_sink.view_bytes(name)?,
+                            "{core_code} TP{ranks} r{rank}: exact/widened view {name} mismatch"
+                        );
+                    }
+                    if rank == 0 {
+                        let emb = rw.embedding.as_ref().expect("rank 0 owns tok_embeddings");
+                        let expected_emb = host_sink.view_bytes("tok_embeddings.weight")?;
+                        assert_eq!(emb.device_bytes(), expected_emb.len());
+                        assert_eq!(emb.verify_resident()?, expected_emb.len());
+                        let emb_view = rw.arena.view("tok_embeddings.weight", expected_emb.len())?;
+                        let mut got_emb = vec![0u8; expected_emb.len()];
+                        library.copy_d2h_quiescent(&mut got_emb, emb_view.buffer)?;
+                        assert_eq!(
+                            got_emb.as_slice(),
+                            expected_emb,
+                            "{core_code} TP{ranks} r0: tok_embeddings device mismatch"
+                        );
+                    }
+                    for plan in &dense_plans {
+                        let idx = rw.trellis_index[&plan.stem];
+                        let cw = rw.trellis_weight(idx)?;
+                        assert_eq!(cw.codebook, Exl3Codebook::FitqF32);
+                        assert_eq!(cw.bits, plan.marker as usize);
+                        assert_eq!(cw.shape, plan.local_shape);
+                        assert_eq!(cw.side, plan.side);
+                        for (suffix, buf) in [
+                            ("trellis", cw.payload.buffer),
+                            ("suh", cw.suh.buffer),
+                            ("svh", cw.svh.buffer),
+                        ] {
+                            let mut got = vec![0u8; buf.bytes];
+                            library.copy_d2h_quiescent(&mut got, buf)?;
+                            let view_name = format!("{}.{suffix}", plan.stem);
+                            assert_eq!(
+                                got.as_slice(),
+                                host_sink.view_bytes(&view_name)?,
+                                "{core_code} TP{ranks} r{rank}: dense {view_name} device mismatch"
+                            );
+                        }
+                    }
+
+                    // 4. Independent raw-shard oracle verification on a representative dense projection
+                    //    (proves single-application fq6 staged order with zero double-staging, plain8
+                    //    Option-C lane order, and negative finite FP32 s_row bit-for-bit preservation!).
+                    let mut raw_reader = Fitq2SourceReader::new(dir.path());
+                    let sample_dense = dense_plans
+                        .iter()
+                        .find(|p| p.side == TrellisSide::Output && p.ranks == 1)
+                        .unwrap_or(&dense_plans[0]);
+                    let staged_payload =
+                        host_sink.view_bytes(&format!("{}.trellis", sample_dense.stem))?;
+                    // Check FP32 s_row tail (including negative finite scales, zero scanning!).
+                    let raw_srow = raw_reader.read_whole(&sample_dense.s_row_part)?;
+                    let mut expected_srow = Vec::with_capacity(sample_dense.row_scales_bytes);
+                    for band in &sample_dense.output_bands {
+                        expected_srow
+                            .extend_from_slice(&raw_srow[band.start * 4..band.end * 4]);
+                    }
+                    let got_srow = &staged_payload[sample_dense.tiles_bytes..];
+                    assert_eq!(got_srow, expected_srow.as_slice(), "s_row tail mismatch");
+                    assert!(
+                        got_srow
+                            .chunks_exact(4)
+                            .any(|c| f32::from_le_bytes(c.try_into().unwrap()) < 0.0),
+                        "expected negative finite FP32 s_row preserved untouched"
+                    );
+
+                    // Check first tile transform directly against raw shard bytes.
+                    let n_tiles_global = sample_dense.global_shape[0] / 16;
+                    let kt0 = sample_dense.input_range.start / 16;
+                    let nt0 = sample_dense.output_bands[0].start / 16;
+                    if core_code == "fq6" {
+                        let mut raw_tile = [0u8; FITQ2_FQ6_TILE_BYTES];
+                        let src_off = ((kt0 * n_tiles_global + nt0) * FITQ2_FQ6_TILE_BYTES) as u64;
+                        raw_reader.read_exact_at(
+                            &sample_dense.weights_part,
+                            src_off,
+                            &mut raw_tile,
+                        )?;
+                        let got_tile = &staged_payload[..FITQ2_FQ6_TILE_BYTES];
+                        let mut expected_tile = [0u8; FITQ2_FQ6_TILE_BYTES];
+                        stage_fq6_tiles_into(&raw_tile, &mut expected_tile)?;
+                        assert_eq!(got_tile, &expected_tile[..], "fq6 staged tile mismatch");
+                        assert_ne!(
+                            got_tile,
+                            &raw_tile[..],
+                            "fq6 tile must be staged (not raw planar)"
+                        );
+                        // Unstaging ONCE recovers raw planar bytes (proves NO double-staging!).
+                        let mut unstaged = [0u8; FITQ2_FQ6_TILE_BYTES];
+                        unstage_fq6_tiles_into(got_tile, &mut unstaged)?;
+                        assert_eq!(&unstaged[..], &raw_tile[..], "fq6 double-staging detected!");
+                    } else {
+                        let global_k = sample_dense.global_shape[1];
+                        let k0 = sample_dense.input_range.start;
+                        let r0 = sample_dense.output_bands[0].start;
+                        let mut raw_strip = vec![0u8; 16 * 16];
+                        for r in 0..16 {
+                            let src_off = ((r0 + r) * global_k + k0) as u64;
+                            raw_reader.read_exact_at(
+                                &sample_dense.weights_part,
+                                src_off,
+                                &mut raw_strip[r * 16..(r + 1) * 16],
+                            )?;
+                        }
+                        let mut expected_tile = [0u8; FITQ2_PLAIN8_TILE_BYTES];
+                        retile_plain8_tile_from_rows(&raw_strip, 16, 0, 0, &mut expected_tile)?;
+                        assert_eq!(
+                            &staged_payload[..FITQ2_PLAIN8_TILE_BYTES],
+                            &expected_tile[..],
+                            "plain8 Option-C tile mismatch"
+                        );
+                    }
+
+                    // 5. Verify widened BF16 -> FP32 GDP `conv_w` & `decay.A_log` bit-for-bit!
+                    for w in &exact_plan.widened_f32 {
+                        let mut expected_f32 = Vec::with_capacity(w.widened_bytes);
+                        for m in &w.members {
+                            let mut raw_bf16 = vec![0u8; m.bf16_bytes];
+                            raw_reader.read_exact_at(
+                                &m.part,
+                                m.bf16_offset_bytes,
+                                &mut raw_bf16,
+                            )?;
+                            for pair in raw_bf16.chunks_exact(2) {
+                                let bits = u16::from_le_bytes([pair[0], pair[1]]);
+                                expected_f32.extend_from_slice(&(u32::from(bits) << 16).to_le_bytes());
+                            }
+                        }
+                        assert_eq!(
+                            host_sink.view_bytes(&w.view_name)?,
+                            expected_f32.as_slice(),
+                            "{core_code} TP{ranks} r{rank}: widened {} mismatch",
+                            w.view_name
+                        );
+                    }
+
+                    // 6. Direct `#1061` `stage_dense_projections_to_device_arena` via wrapper!
+                    let dense_only_layout =
+                        dense_staging_arena_layout("test/nemochonk-dense-only", &dense_plans)?;
+                    let dense_arena = DeviceWeightArena::new(device, dense_only_layout, TEST_ARENA)?;
+                    let (staged_dense, dstats) = stage_fitq2_dense_only_to_device_arena(
+                        device,
+                        dir.path(),
+                        &dense_arena,
+                        &dense_plans,
+                    )?;
+                    assert_eq!(staged_dense.len(), dense_plans.len());
+                    assert!(dstats.peak_transient_bytes as u64 <= planned_dense_peak);
+                    let w0 = &staged_dense[&sample_dense.stem];
+                    let mut got_p = vec![0u8; w0.payload.buffer.bytes];
+                    library.copy_d2h_quiescent(&mut got_p, w0.payload.buffer)?;
+                    assert_eq!(got_p.as_slice(), staged_payload);
+                }
+
+                // 7. MTP live `RankWeights::load_mtp` straight into `DeviceWeightArenaSink`!
+                let (_, mtp_layout, mtp_catalog) =
+                    fitq2_core_region_plan(&cfg, &view, 0, 1, true)?;
+                let mtp_dense = plan_core_dense_staging(&cfg, &mtp_catalog, manifest, 0, 1, true)?;
+                let mtp_exact = plan_core_exact_staging(&cfg, &mtp_catalog, manifest, 0, 1, true)?;
+                let mut mtp_host = HostArenaSink::new(mtp_layout.clone());
+                let mtp_stats = stage_fitq2_core_into_sink(
+                    dir.path(),
+                    &mtp_dense,
+                    &mtp_exact,
+                    false,
+                    &mut mtp_host,
+                )?;
+                mtp_host.verify_complete()?;
+                assert!(
+                    mtp_stats.dense.peak_transient_bytes as u64
+                        <= dense_batch_peak_transient_bytes(&mtp_dense)?
+                );
+                let mtp_rw = RankWeights::load_mtp(device, &checkpoint, &cfg, mode, ranks)?;
+                let _ = mtp_rw.mtp_core(&cfg)?;
+                assert_eq!(mtp_rw.layout().bytes(), mtp_layout.bytes());
+                for (name, alloc) in &mtp_rw.views {
+                    let mut got = vec![0u8; alloc.buffer.bytes];
+                    library.copy_d2h_quiescent(&mut got, alloc.buffer)?;
+                    assert_eq!(got.as_slice(), mtp_host.view_bytes(name)?);
+                }
+                for plan in &mtp_dense {
+                    let cw = mtp_rw.trellis_weight(mtp_rw.trellis_index[&plan.stem])?;
+                    for (suffix, buf) in [
+                        ("trellis", cw.payload.buffer),
+                        ("suh", cw.suh.buffer),
+                        ("svh", cw.svh.buffer),
+                    ] {
+                        let mut got = vec![0u8; buf.bytes];
+                        library.copy_d2h_quiescent(&mut got, buf)?;
+                        assert_eq!(got.as_slice(), mtp_host.view_bytes(&format!("{}.{suffix}", plan.stem))?);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }

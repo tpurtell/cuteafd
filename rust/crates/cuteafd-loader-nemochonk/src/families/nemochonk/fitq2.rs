@@ -17,25 +17,42 @@
 //! - Three-state `a8_block_size` (`Default`, `WholeToken`, `Block(n)`) exposed for `#31367`
 //!   Spark A16 auto / forced-A8 refusal.
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{DType, ExpertActivation};
+use cuteafd_ffi::dense_trellis::{validate_fitq_srow, DenseTrellisPolicy, TrellisDType};
 use cuteafd_loader_io::{
     formats::{
+        dense_trellis::TrellisSide,
         exl3_storage::{
             core_width, tile_bytes, trellis_bytes, Exl3Codebook, Exl3StorageSource, FITQ_Q4K6,
         },
         fitq2::{self as io_fitq2, A8Block, Kind, Manifest, Record},
     },
-    RoutedExpertShape, SafetensorsTensorMetadata,
+    read_json_file, RoutedExpertShape, SafetensorsTensorMetadata,
 };
 use cuteafd_loader_placement::{
-    families::deepseek_v41::v41_exl3::{
-        decoder_family, V41Exl3Manifest, V41Exl3Naming, V41Exl3Projection, V41Exl3ProjectionKind,
+    families::deepseek_v41::{
+        v41_exl3::{
+            decoder_family, V41Exl3Manifest, V41Exl3Naming, V41Exl3Projection,
+            V41Exl3ProjectionKind,
+        },
+        v41_exl3_residency::V41Exl3Layer,
     },
-    formats::trellis_core::{CoreProjection, CoreSplit},
+    formats::{
+        fitq2::{
+            plan_dense_projection, plan_routed_layer_staging, plan_routed_staging,
+            DenseProjectionStaging, ExactTensorStaging, ExpertTileOrder, PhysicalPart,
+            RoutedLayerStaging,
+        },
+        trellis_core::{CoreProjection, CoreSplit, CoreWeightLayout},
+    },
     media::still_tower::{StillTowerInventory, StillTowerKind},
-    plan::checkpoint::{Checkpoint, CheckpointView, CoreView},
+    plan::{
+        checkpoint::{Checkpoint, CheckpointView, CoreView},
+        fitq_prefill,
+    },
     serving_capacity::WeightArenaLayout,
 };
 use serde_json::Value;
@@ -44,7 +61,7 @@ use super::{
     config::{is_nemochonk_fitq2_config, BlockFfn, BlockMixer, CoreNumericsMode, NemoChonkConfig},
     core,
     reply_ref::{self, NemoChonkReplyRefLayer},
-    weights::{MtpExpertBackend, RoutedBackend},
+    weights::{self, MtpExpertBackend, Part, RoutedBackend, Share},
 };
 
 /// Mandatory Hadamard rotation width for every matrix in FITQ 2.0 (`rot_in = rot_out = 128`, C11 `#1033`).
@@ -894,4 +911,856 @@ impl Fitq2Catalog {
             max_output_rows,
         }))
     }
+}
+
+/// Contiguous TP2 slice of a verbatim `Kind::Exact` GDP tensor (`o_norm`, `w_beta`, `w_decay`)
+/// inside its physical FITQ 2.0 shard part.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitExactStaging {
+    pub record_name: String,
+    pub part: PhysicalPart,
+    pub slice_offset_bytes: u64,
+    pub slice_bytes: usize,
+}
+
+/// One BF16 source slice concatenated and widened to FP32 at load time (GDP `conv_w` or `decay.*`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WidenedF32Member {
+    pub record_name: String,
+    pub part: PhysicalPart,
+    pub bf16_offset_bytes: u64,
+    pub bf16_bytes: usize,
+}
+
+/// Destination arena view populated by streaming BF16 -> FP32 widening across one or more
+/// physical FITQ 2.0 `Kind::Exact` parts (`layers.{m}.attention.{conv_w,decay.A_log,decay.dt_bias}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WidenedF32Staging {
+    pub view_name: String,
+    pub members: Vec<WidenedF32Member>,
+    pub widened_bytes: usize,
+}
+
+/// Exact non-trellis (`Kind::Exact`) streaming staging plan for one coordinator rank's trunk
+/// or MTP core arena (`other_bytes == 0`), matching `trunk_core_regions_with_compact` /
+/// `mtp_core_regions_with_compact` view-for-view.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CoreExactStaging {
+    /// `tok_embeddings.weight` when owned by this rank (rank 0 trunk).
+    pub embedding: Option<ExactTensorStaging>,
+    /// Whole verbatim `Kind::Exact` tensors owned by this rank (staged via `#1061` `stage_exact_tensors`).
+    pub verbatim: Vec<ExactTensorStaging>,
+    /// Contiguous TP2-split verbatim `Kind::Exact` GDP tensors (`o_norm`, `w_beta`, `w_decay`).
+    pub split_verbatim: Vec<SplitExactStaging>,
+    /// BF16 -> FP32 widened GDP tensors (`conv_w`, `decay.A_log`, `decay.dt_bias`).
+    pub widened_f32: Vec<WidenedF32Staging>,
+}
+
+impl CoreExactStaging {
+    /// Ordered `(view_name, bytes)` regions covered by this exact staging plan.
+    pub fn arena_regions(&self) -> Result<Vec<(String, usize)>> {
+        let mut out = Vec::with_capacity(
+            usize::from(self.embedding.is_some())
+                + self.verbatim.len()
+                + self.split_verbatim.len()
+                + self.widened_f32.len(),
+        );
+        if let Some(emb) = &self.embedding {
+            out.push((
+                emb.record_name.clone(),
+                usize::try_from(emb.part.byte_length)
+                    .context("NemoChonk FITQ 2.0 embedding size overflow")?,
+            ));
+        }
+        for t in &self.verbatim {
+            out.push((
+                t.record_name.clone(),
+                usize::try_from(t.part.byte_length)
+                    .context("NemoChonk FITQ 2.0 exact tensor size overflow")?,
+            ));
+        }
+        for s in &self.split_verbatim {
+            out.push((s.record_name.clone(), s.slice_bytes));
+        }
+        for w in &self.widened_f32 {
+            out.push((w.view_name.clone(), w.widened_bytes));
+        }
+        Ok(out)
+    }
+}
+
+/// Plan `#1061` [`DenseProjectionStaging`] descriptors for every compact keep-list projection
+/// owned by `(rank, ranks)` (trunk when `!is_mtp`, MTP core when `is_mtp`), validating every
+/// descriptor against [`CoreWeightLayout`] byte-for-byte.
+pub fn plan_core_dense_staging(
+    cfg: &NemoChonkConfig,
+    catalog: &Fitq2Catalog,
+    manifest: &Manifest,
+    rank: usize,
+    ranks: usize,
+    is_mtp: bool,
+) -> Result<Vec<DenseProjectionStaging>> {
+    ensure!(
+        matches!(ranks, 1 | 2) && rank < ranks,
+        "NemoChonk FITQ 2.0 dense staging supports TP1 or TP2 (rank {rank}, world {ranks})"
+    );
+    let mut out = Vec::new();
+    for (stem, proj) in &catalog.core_projections {
+        let record_name = format!("{stem}.weight");
+        let Some(p) = weights::part(cfg, &record_name) else {
+            continue;
+        };
+        if is_mtp {
+            if p != Part::MtpCore {
+                continue;
+            }
+        } else if !weights::is_trunk_core(p) {
+            continue;
+        }
+        let (side, eff_rank, eff_ranks) = if is_mtp {
+            (TrellisSide::Output, 0, 1)
+        } else {
+            let Some(sh) = weights::share_for_mode(cfg, p, ranks, catalog.core_mode) else {
+                continue;
+            };
+            match sh {
+                Share::Whole(owner) if owner != rank => continue,
+                Share::Whole(_) | Share::Replicated => (TrellisSide::Output, 0, 1),
+                Share::Split => match proj.split {
+                    CoreSplit::Whole => (TrellisSide::Output, 0, 1),
+                    CoreSplit::Output => (TrellisSide::Output, rank, ranks),
+                    CoreSplit::Input => (TrellisSide::Input, rank, ranks),
+                },
+            }
+        };
+        let plan =
+            plan_dense_projection(manifest, &record_name, side, eff_rank, eff_ranks, None)
+                .with_context(|| format!("planning NemoChonk FITQ 2.0 dense projection {stem}"))?;
+        let layout = CoreWeightLayout::new(proj, side, eff_rank, eff_ranks)?;
+        plan.validate_against_core_layout(&layout)?;
+        out.push(plan);
+    }
+    Ok(out)
+}
+
+/// Plan `#1061` exact, TP2-split exact, and BF16 -> FP32 widened GDP staging descriptors for
+/// one coordinator rank's trunk (`!is_mtp`) or MTP (`is_mtp`) core arena.
+pub fn plan_core_exact_staging(
+    cfg: &NemoChonkConfig,
+    catalog: &Fitq2Catalog,
+    manifest: &Manifest,
+    rank: usize,
+    ranks: usize,
+    is_mtp: bool,
+) -> Result<CoreExactStaging> {
+    ensure!(
+        matches!(ranks, 1 | 2) && rank < ranks,
+        "NemoChonk FITQ 2.0 exact staging supports TP1 or TP2 (rank {rank}, world {ranks})"
+    );
+    let mut plan = CoreExactStaging::default();
+    let mut gdp_conv: BTreeMap<usize, BTreeMap<&'static str, WidenedF32Member>> = BTreeMap::new();
+
+    for (name, _, _) in &catalog.exact_tensors {
+        let Some(p) = weights::part(cfg, name) else {
+            continue;
+        };
+        if is_mtp {
+            if p != Part::MtpCore {
+                continue;
+            }
+        } else if !weights::is_trunk_core(p) {
+            continue;
+        }
+        let sh = if is_mtp {
+            Share::Whole(rank)
+        } else {
+            let Some(sh) = weights::share_for_mode(cfg, p, ranks, catalog.core_mode) else {
+                continue;
+            };
+            sh
+        };
+        if let Share::Whole(owner) = sh {
+            if owner != rank {
+                continue;
+            }
+        }
+        let rec = manifest
+            .records
+            .get(name)
+            .with_context(|| format!("{name}: missing FITQ 2.0 exact record in manifest"))?;
+        ensure!(
+            rec.kind == Kind::Exact,
+            "{name}: expected FITQ 2.0 Exact record, found {:?}",
+            rec.kind
+        );
+        let part = PhysicalPart::from_record(rec, "data")?;
+        let data_meta = rec
+            .parts
+            .get("data")
+            .with_context(|| format!("{name}: missing FITQ 2.0 exact data part"))?;
+
+        let slice_range = |raw_bytes: u64| -> Result<(u64, usize)> {
+            if sh == Share::Split && ranks > 1 {
+                ensure!(
+                    raw_bytes % ranks as u64 == 0,
+                    "{name}: {raw_bytes} B cannot split evenly across {ranks} ranks"
+                );
+                let len = raw_bytes / ranks as u64;
+                let off = (rank as u64)
+                    .checked_mul(len)
+                    .context("NemoChonk FITQ 2.0 split offset overflow")?;
+                Ok((off, usize::try_from(len).context("split slice overflow")?))
+            } else {
+                Ok((0, usize::try_from(raw_bytes).context("exact slice overflow")?))
+            }
+        };
+
+        if let Part::Gdp { block } = p {
+            let sub = cfg.blocks[block].mixer_sublayer;
+            if let Some(tail) = name.strip_prefix(&format!("layers.{sub}.attention.")) {
+                match tail {
+                    "q_conv1d.weight" | "k_conv1d.weight" | "v_conv1d.weight" => {
+                        ensure!(
+                            data_meta.dtype == DType::Bf16,
+                            "{name}: expected BF16 GDP conv1d for FP32 widening, found {:?}",
+                            data_meta.dtype
+                        );
+                        let (off, bf16_bytes) = slice_range(part.byte_length)?;
+                        ensure!(bf16_bytes % 2 == 0, "{name}: odd BF16 byte slice {bf16_bytes}");
+                        let key: &'static str = match tail {
+                            "q_conv1d.weight" => "q_conv1d.weight",
+                            "k_conv1d.weight" => "k_conv1d.weight",
+                            _ => "v_conv1d.weight",
+                        };
+                        gdp_conv.entry(sub).or_default().insert(
+                            key,
+                            WidenedF32Member {
+                                record_name: name.clone(),
+                                part,
+                                bf16_offset_bytes: off,
+                                bf16_bytes,
+                            },
+                        );
+                        continue;
+                    }
+                    "decay.A_log" | "decay.dt_bias" => {
+                        ensure!(
+                            data_meta.dtype == DType::Bf16,
+                            "{name}: expected BF16 GDP decay param for FP32 widening, found {:?}",
+                            data_meta.dtype
+                        );
+                        let (off, bf16_bytes) = slice_range(part.byte_length)?;
+                        ensure!(bf16_bytes % 2 == 0, "{name}: odd BF16 byte slice {bf16_bytes}");
+                        let widened_bytes = bf16_bytes
+                            .checked_mul(2)
+                            .context("NemoChonk widened GDP decay overflow")?;
+                        plan.widened_f32.push(WidenedF32Staging {
+                            view_name: name.clone(),
+                            members: vec![WidenedF32Member {
+                                record_name: name.clone(),
+                                part,
+                                bf16_offset_bytes: off,
+                                bf16_bytes,
+                            }],
+                            widened_bytes,
+                        });
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if sh == Share::Split && ranks > 1 {
+            let (slice_offset_bytes, slice_bytes) = slice_range(part.byte_length)?;
+            plan.split_verbatim.push(SplitExactStaging {
+                record_name: name.clone(),
+                part,
+                slice_offset_bytes,
+                slice_bytes,
+            });
+            continue;
+        }
+
+        let staging = ExactTensorStaging {
+            record_name: name.clone(),
+            layer: rec.layer,
+            role: rec.role.clone(),
+            dtype: data_meta.dtype.clone(),
+            shape: rec.shape.clone(),
+            part,
+        };
+        if name == "tok_embeddings.weight" {
+            ensure!(
+                plan.embedding.replace(staging).is_none(),
+                "duplicate tok_embeddings.weight in NemoChonk FITQ 2.0 exact plan"
+            );
+        } else {
+            plan.verbatim.push(staging);
+        }
+    }
+
+    for (sub, mut by_leaf) in gdp_conv {
+        let mut members = Vec::with_capacity(3);
+        let mut widened_bytes = 0usize;
+        for leaf in ["q_conv1d.weight", "k_conv1d.weight", "v_conv1d.weight"] {
+            let m = by_leaf.remove(leaf).with_context(|| {
+                format!("layers.{sub}.attention.conv_w: missing FITQ 2.0 {leaf}")
+            })?;
+            let w = m
+                .bf16_bytes
+                .checked_mul(2)
+                .context("NemoChonk widened GDP conv_w overflow")?;
+            widened_bytes = widened_bytes
+                .checked_add(w)
+                .context("NemoChonk widened GDP conv_w total overflow")?;
+            members.push(m);
+        }
+        plan.widened_f32.push(WidenedF32Staging {
+            view_name: format!("layers.{sub}.attention.conv_w"),
+            members,
+            widened_bytes,
+        });
+    }
+
+    Ok(plan)
+}
+
+/// Plan `#1061` [`RoutedLayerStaging`] descriptors for every NemoChonk trunk routed MoE sublayer
+/// on `(rank, world)` and verify exact byte parity against `catalog.routed_manifest`.
+pub fn plan_trunk_routed_staging(
+    cfg: &NemoChonkConfig,
+    catalog: &Fitq2Catalog,
+    view: &CheckpointView,
+    world: usize,
+    rank: usize,
+    spark: bool,
+    tile_order: ExpertTileOrder,
+) -> Result<BTreeMap<usize, RoutedLayerStaging>> {
+    let raw = plan_routed_staging(view, world, rank, spark, false, tile_order)?;
+    let expected_sublayers: BTreeSet<usize> = cfg
+        .moe_blocks()
+        .into_iter()
+        .map(|b| cfg.blocks[b].mixer_sublayer)
+        .collect();
+    let mut by_sublayer = BTreeMap::new();
+    for (prefix, layer) in raw {
+        let sub_str = prefix
+            .strip_prefix("layers.")
+            .with_context(|| format!("unexpected NemoChonk routed layer prefix {prefix:?}"))?;
+        let sublayer: usize = sub_str
+            .parse()
+            .with_context(|| format!("invalid NemoChonk routed sublayer in {prefix:?}"))?;
+        ensure!(
+            expected_sublayers.contains(&sublayer),
+            "unexpected NemoChonk routed sublayer {sublayer} outside config MoE blocks"
+        );
+        ensure!(
+            !layer.gated,
+            "NemoChonk routed layer {prefix} must be ungated clamped_relu2"
+        );
+        const CUDA_PAGE_BYTES: u64 = 2 << 20;
+        let expected_arena = catalog.routed_manifest.resident_arena_bytes(
+            V41Exl3Layer::Backbone(sublayer),
+            world,
+            rank,
+            spark,
+        )?;
+        let rounded_arena = layer
+            .arena_bytes
+            .checked_next_multiple_of(CUDA_PAGE_BYTES)
+            .context("NemoChonk FITQ 2.0 routed arena 2 MiB rounding overflow")?;
+        ensure!(
+            rounded_arena == expected_arena,
+            "{prefix}: #1061 routed arena {} B (2 MiB rounded {rounded_arena} B) differs from V41Exl3Manifest {expected_arena} B",
+            layer.arena_bytes,
+        );
+        by_sublayer.insert(sublayer, layer);
+    }
+    ensure!(
+        by_sublayer.len() == expected_sublayers.len(),
+        "NemoChonk routed staging covered {} of {} MoE sublayers",
+        by_sublayer.len(),
+        expected_sublayers.len()
+    );
+    Ok(by_sublayer)
+}
+
+/// Plan the `#1061` [`RoutedLayerStaging`] descriptor for `mtp_layers.0` when the checkpoint
+/// stores native FITQ 2.0 MTP routed experts (`Ok(None)` when MTP is absent or native MXFP4).
+pub fn plan_mtp_routed_staging(
+    catalog: &Fitq2Catalog,
+    view: &CheckpointView,
+    tile_order: ExpertTileOrder,
+) -> Result<Option<RoutedLayerStaging>> {
+    if !catalog.has_mtp || !catalog.mtp_routed_is_fitq2 {
+        return Ok(None);
+    }
+    let layer = plan_routed_layer_staging(view, "mtp_layers.0", 1, 0, false, false, tile_order)?;
+    ensure!(
+        !layer.gated,
+        "NemoChonk MTP routed layer must be ungated clamped_relu2"
+    );
+    const CUDA_PAGE_BYTES: u64 = 2 << 20;
+    let expected_arena =
+        catalog
+            .routed_manifest
+            .resident_arena_bytes(V41Exl3Layer::Dspark(0), 1, 0, false)?;
+    let rounded_arena = layer
+        .arena_bytes
+        .checked_next_multiple_of(CUDA_PAGE_BYTES)
+        .context("NemoChonk FITQ 2.0 MTP routed arena 2 MiB rounding overflow")?;
+    ensure!(
+        rounded_arena == expected_arena,
+        "mtp_layers.0: #1061 routed arena {} B (2 MiB rounded {rounded_arena} B) differs from V41Exl3Manifest {expected_arena} B",
+        layer.arena_bytes,
+    );
+    Ok(Some(layer))
+}
+
+/// Fail-closed pure-CPU validation of an exported `v41_exl3.json` manifest for NemoChonk
+/// native FITQ 2.0 ungated `clamped_relu2` routed experts:
+/// - `codebook == "fitq"` and `fitq_srow_bytes == 4` (FP32 `s_row`, refusing pre-C5/C6 FP16)
+/// - `activation == "clamped_relu2"` with positive finite `swiglu_limit == cfg.squared_relu_tanh_clamp_scale`
+/// - `hidden == expert_latent_dim`, `experts == num_experts`, `top_k == num_experts_per_tok`
+/// - optional exact `intermediate` and `compute` (`[12, 0]` RTX / `[12, 1]` Spark)
+/// - `bits == tiers` in kernel order
+/// - `#31367` + `a8_block_size` enforcement (Spark A16 auto, forced A8 refused, A8 manifests refused).
+pub fn verify_fitq2_routed_manifest(
+    manifest: &Value,
+    cfg: &NemoChonkConfig,
+    tiers: &[usize],
+    expected_intermediate: Option<usize>,
+    expected_compute: Option<[u64; 2]>,
+    a8_block: Option<A8Block>,
+    requested: fitq_prefill::Request,
+) -> Result<fitq_prefill::Policy> {
+    let routed = RoutedBackend::Exl3 {
+        codebook: Exl3Codebook::FitqF32,
+        tiers: tiers.to_vec(),
+    };
+    let policy =
+        crate::placement::families::nemochonk::check_fitq2_prefill(requested, &routed, a8_block)?;
+    Exl3Codebook::FitqF32.check_aot_manifest(manifest)?;
+    fitq_prefill::check_a8_form(manifest)?;
+    let is_a8 = fitq_prefill::manifest_a8(manifest)?;
+    ensure!(
+        !is_a8,
+        "NemoChonk native FITQ 2.0 ungated clamped_relu2 routed experts run A16 only; refusing A8 manifest"
+    );
+    let act = manifest
+        .get("activation")
+        .and_then(Value::as_str)
+        .context("NemoChonk FITQ 2.0 routed manifest lacks activation")?;
+    ensure!(
+        act == "clamped_relu2",
+        "NemoChonk FITQ 2.0 routed manifest activation {act:?}; expected \"clamped_relu2\""
+    );
+    let limit = manifest
+        .get("swiglu_limit")
+        .and_then(Value::as_f64)
+        .context("NemoChonk FITQ 2.0 routed manifest lacks swiglu_limit")?;
+    ensure!(
+        limit.is_finite()
+            && limit > 0.0
+            && (limit - cfg.squared_relu_tanh_clamp_scale).abs() < 1e-6,
+        "NemoChonk FITQ 2.0 routed manifest swiglu_limit={limit} differs from config {}",
+        cfg.squared_relu_tanh_clamp_scale
+    );
+    let hidden = manifest
+        .get("hidden")
+        .and_then(Value::as_u64)
+        .context("NemoChonk FITQ 2.0 routed manifest lacks hidden")?;
+    let experts = manifest
+        .get("experts")
+        .and_then(Value::as_u64)
+        .context("NemoChonk FITQ 2.0 routed manifest lacks experts")?;
+    let topk = manifest
+        .get("top_k")
+        .and_then(Value::as_u64)
+        .context("NemoChonk FITQ 2.0 routed manifest lacks top_k")?;
+    ensure!(
+        hidden == cfg.moe.expert_latent_dim as u64
+            && experts == cfg.moe.num_experts as u64
+            && topk == cfg.moe.num_experts_per_tok as u64,
+        "NemoChonk FITQ 2.0 routed manifest geometry (hidden={hidden}, experts={experts}, topk={topk}) \
+         differs from config ({}, {}, {})",
+        cfg.moe.expert_latent_dim,
+        cfg.moe.num_experts,
+        cfg.moe.num_experts_per_tok
+    );
+    if let Some(want_inter) = expected_intermediate {
+        let inter = manifest
+            .get("intermediate")
+            .and_then(Value::as_u64)
+            .context("NemoChonk FITQ 2.0 routed manifest lacks intermediate")?;
+        ensure!(
+            inter == want_inter as u64,
+            "NemoChonk FITQ 2.0 routed manifest intermediate={inter} differs from expected {want_inter}"
+        );
+    }
+    if let Some([want_maj, want_min]) = expected_compute {
+        let compute = manifest
+            .get("compute")
+            .and_then(Value::as_array)
+            .context("NemoChonk FITQ 2.0 routed manifest lacks compute")?;
+        ensure!(
+            compute.len() == 2
+                && compute[0].as_u64() == Some(want_maj)
+                && compute[1].as_u64() == Some(want_min),
+            "NemoChonk FITQ 2.0 routed manifest compute={compute:?} differs from expected [{want_maj}, {want_min}]"
+        );
+    }
+    let bits: Vec<usize> = manifest
+        .get("bits")
+        .and_then(Value::as_array)
+        .context("NemoChonk FITQ 2.0 routed manifest lacks bits array")?
+        .iter()
+        .map(|v| {
+            v.as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .context("invalid bits entry in FITQ 2.0 routed manifest")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        bits.as_slice() == tiers,
+        "NemoChonk FITQ 2.0 routed manifest tiers {bits:?} differ from checkpoint {tiers:?}"
+    );
+    Ok(policy)
+}
+
+/// Request parameters for verifying that an installed AOT program bank (`PROGRAMS.json` +
+/// adjacent `exl3/exl3-nemochonk_{nano,flash}-k<tiers>-fitq/` packages) satisfies the native
+/// FITQ 2.0 C5/C6 ABI (`fitq_srow_bytes == 4` on both dense and routed programs).
+#[derive(Debug, Clone)]
+pub struct Fitq2ProgramBankRequest<'a> {
+    pub manifest_path: &'a Path,
+    pub rtx_gpus: usize,
+    pub sparks: usize,
+    pub onboard_layers: usize,
+    pub mtp: bool,
+    pub decode_rows: usize,
+    pub prefill_rows: u64,
+    pub prefill_waves: u64,
+    pub fitq_prefill: fitq_prefill::Request,
+}
+
+/// Summary of verified native FITQ 2.0 C5/C6 AOT bank artifacts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fitq2ProgramBankReport {
+    pub dense_policies_verified: usize,
+    pub dense_programs_verified: usize,
+    pub rtx_routed_manifests_verified: usize,
+    pub mtp_routed_manifests_verified: usize,
+    pub spark_routed_manifests_verified: usize,
+}
+
+/// Verify fail-closed that `req.manifest_path` (`PROGRAMS.json`) and adjacent routed packages
+/// provide verified FITQ 2.0 C5/C6 AOT binaries (`fitq_srow_bytes == 4`, all rank-owned dense
+/// `fitq_q4k6` / `fitq_plain8` row policies + programs, and all required RTX / MTP / Spark
+/// ungated `clamped_relu2` `v41_exl3.json` manifests). Refuses missing or pre-C5/C6 MC-FITQ
+/// (`fitq_srow_bytes == 2` or omitted) program banks cleanly.
+pub fn verify_fitq2_program_bank(
+    cfg: &NemoChonkConfig,
+    catalog: &Fitq2Catalog,
+    req: &Fitq2ProgramBankRequest<'_>,
+) -> Result<Fitq2ProgramBankReport> {
+    ensure!(
+        matches!(req.rtx_gpus, 1 | 2),
+        "NemoChonk FITQ 2.0 program bank requires 1 or 2 RTX GPUs (got {})",
+        req.rtx_gpus
+    );
+    let policy = crate::placement::families::nemochonk::check_fitq2_prefill(
+        req.fitq_prefill,
+        &catalog.routed_backend(),
+        Some(catalog.a8_block),
+    )?;
+    ensure!(
+        req.manifest_path.is_file(),
+        "NemoChonk FITQ 2.0 requires a verified C5/C6 PROGRAMS.json program bank (missing {})",
+        req.manifest_path.display()
+    );
+    let manifest: Value = read_json_file(req.manifest_path).with_context(|| {
+        format!(
+            "reading NemoChonk FITQ 2.0 program bank {}",
+            req.manifest_path.display()
+        )
+    })?;
+
+    // 1. Verify dense_trellis_k6 family metadata enforces FP32 row scales (`fitq_srow_bytes == 4`).
+    validate_fitq_srow(&manifest, 4).map_err(|err| {
+        anyhow::anyhow!(
+            "NemoChonk FITQ 2.0 requires C5/C6 FP32 dense program bank \
+             (families.dense_trellis_k6.fitq_srow_bytes == 4): {err}"
+        )
+    })?;
+    let dense_family = manifest
+        .pointer("/families/dense_trellis_k6")
+        .context("PROGRAMS.json lacks families.dense_trellis_k6 metadata")?;
+    ensure!(
+        dense_family.get("abi_version").and_then(Value::as_u64) == Some(1),
+        "PROGRAMS.json families.dense_trellis_k6 requires abi_version == 1"
+    );
+    let row_policies = dense_family
+        .get("row_policies")
+        .and_then(Value::as_array)
+        .context("PROGRAMS.json families.dense_trellis_k6 lacks row_policies array")?;
+    let programs_arr = manifest
+        .get("programs")
+        .and_then(Value::as_array)
+        .context("PROGRAMS.json lacks programs array")?;
+    let mut programs_by_name = BTreeMap::<&str, &Value>::new();
+    for entry in programs_arr {
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .context("PROGRAMS.json program entry lacks name")?;
+        ensure!(
+            programs_by_name.insert(name, entry).is_none(),
+            "PROGRAMS.json contains duplicate program {name:?}"
+        );
+    }
+
+    // Collect every required rank-owned dense projection geometry across all RTX coordinator ranks.
+    let head_gpu = weights::head_rank(req.rtx_gpus);
+    let mut required_dense = BTreeSet::<(usize, usize, usize, usize, &'static str, bool)>::new();
+    for rank in 0..req.rtx_gpus {
+        for (stem, proj) in &catalog.core_projections {
+            let Some(p) = weights::part(cfg, &format!("{stem}.weight")) else {
+                continue;
+            };
+            let is_mtp = p == Part::MtpCore;
+            let is_head = stem == "output";
+            if is_mtp && (!req.mtp || !catalog.has_mtp) {
+                continue;
+            }
+            if !is_mtp && !weights::is_trunk_core(p) {
+                continue;
+            }
+            if (is_mtp || is_head) && rank != head_gpu {
+                continue;
+            }
+            let (k, n, side) = if is_mtp || is_head {
+                (proj.shape[1], proj.stored_outputs, 1usize)
+            } else {
+                let Some(sh) = weights::share_for_mode(cfg, p, req.rtx_gpus, catalog.core_mode)
+                else {
+                    continue;
+                };
+                match sh {
+                    Share::Whole(owner) if owner != rank => continue,
+                    Share::Whole(_) | Share::Replicated => {
+                        (proj.shape[1], proj.stored_outputs, 1usize)
+                    }
+                    Share::Split => {
+                        let wl = core::weight_layout(proj, rank, req.rtx_gpus)?;
+                        let side = if wl.side == TrellisSide::Input { 2 } else { 1 };
+                        (wl.shape[1], wl.shape[0], side)
+                    }
+                }
+            };
+            let width = proj.width();
+            let book = proj.codebook.native_name(proj.bits);
+            required_dense.insert((k, n, side, width, book, is_head));
+        }
+    }
+
+    let mut verified_dense_programs = BTreeSet::<String>::new();
+    for &(k, n, side, width, book, is_head) in &required_dense {
+        let mut matches = row_policies.iter().filter(|row| {
+            row["input_features"].as_u64() == Some(k as u64)
+                && row["output_features"].as_u64() == Some(n as u64)
+                && row["sharded_side"].as_u64() == Some(side as u64)
+                && row["codebook"].as_str() == Some(book)
+                && row.get("bits").map_or(Some(6), Value::as_u64) == Some(width as u64)
+        });
+        let selected = matches.next().with_context(|| {
+            format!(
+                "PROGRAMS.json lacks NemoChonk FITQ 2.0 dense row_policy for \
+                 [N={n}, K={k}], side={side}, K{width}, codebook={book}"
+            )
+        })?;
+        ensure!(
+            matches.next().is_none(),
+            "PROGRAMS.json has duplicate dense row_policy for [N={n}, K={k}], side={side}, K{width}, {book}"
+        );
+        let parsed = DenseTrellisPolicy::parse(selected).map_err(|err| {
+            anyhow::anyhow!(
+                "invalid NemoChonk FITQ 2.0 dense row_policy for [N={n}, K={k}], side={side}, {book}: {err}"
+            )
+        })?;
+        let native_name = format!("dense_trellis_k6_{}", parsed.native);
+        let input_name = format!("dense_trellis_k6_{}", parsed.native_input);
+        let output_name = format!("dense_trellis_k6_{}", parsed.output_program);
+        for req_name in [&input_name, &native_name, &output_name] {
+            ensure!(
+                programs_by_name.contains_key(req_name.as_str()),
+                "PROGRAMS.json lacks NemoChonk FITQ 2.0 dense program {req_name}"
+            );
+            verified_dense_programs.insert(req_name.clone());
+        }
+        let native_spec = programs_by_name[native_name.as_str()];
+        let native_srow = native_spec.pointer("/geometry/fitq_srow_bytes").and_then(Value::as_u64);
+        ensure!(
+            native_srow == Some(4),
+            "NemoChonk FITQ 2.0 dense program {native_name} has geometry.fitq_srow_bytes={native_srow:?}; \
+             expected 4 (FP32 s_row), refusing pre-C5/C6 MC-FITQ program bank"
+        );
+        let dtype = if is_head {
+            TrellisDType::F32
+        } else {
+            TrellisDType::Bf16
+        };
+        if let Some(fused) = parsed.fused_program_for(dtype) {
+            let fused_name = format!("dense_trellis_k6_{fused}");
+            let fused_spec = programs_by_name.get(fused_name.as_str()).with_context(|| {
+                format!("PROGRAMS.json lacks NemoChonk FITQ 2.0 fused dense program {fused_name}")
+            })?;
+            let fused_srow = fused_spec.pointer("/geometry/fitq_srow_bytes").and_then(Value::as_u64);
+            ensure!(
+                fused_srow == Some(4),
+                "NemoChonk FITQ 2.0 fused program {fused_name} has geometry.fitq_srow_bytes={fused_srow:?}; \
+                 expected 4 (FP32 s_row), refusing pre-C5/C6 MC-FITQ program bank"
+            );
+            verified_dense_programs.insert(fused_name);
+        }
+    }
+
+    // 2. Verify ungated `clamped_relu2` routed FITQ 2.0 packages beside `PROGRAMS.json`.
+    let family = crate::plan::families::nemochonk::exl3_package_family(cfg).with_context(|| {
+        format!(
+            "NemoChonk FITQ 2.0 verified AOT bank requires Nano or Flash geometry \
+             (dim={}, latent={}, inter={})",
+            cfg.dim, cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim
+        )
+    })?;
+    let root = req.manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let geom = crate::placement::families::nemochonk::geometry(cfg);
+    let row_policy = cuteafd_core::Exl3RowPolicy::for_geometry(geom);
+    let trunk_tiers = catalog.routed_manifest.decoder_tiers();
+    let trunk_pkg = Exl3Codebook::FitqF32.package_name(family, trunk_tiers);
+    let trunk_pkg_dir = root.join("exl3").join(&trunk_pkg);
+
+    let mut rtx_routed_manifests_verified = 0usize;
+    if req.onboard_layers > 0 {
+        ensure!(
+            cfg.moe.expert_hidden_dim % req.rtx_gpus == 0,
+            "NemoChonk expert_hidden_dim {} does not divide {} RTX GPUs",
+            cfg.moe.expert_hidden_dim,
+            req.rtx_gpus
+        );
+        let expected_inter = cfg.moe.expert_hidden_dim / req.rtx_gpus;
+        let max_rows = usize::try_from(req.prefill_rows)
+            .context("NemoChonk prefill_rows overflow")?
+            .max(req.decode_rows);
+        let layout_dir = trunk_pkg_dir.join(format!("rtx-tp{}", req.rtx_gpus));
+        for cap in row_policy.capacities(max_rows)? {
+            let path = layout_dir.join(policy.routed_export(cap)).join("v41_exl3.json");
+            let doc: Value = read_json_file(&path).with_context(|| {
+                format!(
+                    "missing NemoChonk FITQ 2.0 RTX routed AOT manifest {}",
+                    path.display()
+                )
+            })?;
+            verify_fitq2_routed_manifest(
+                &doc,
+                cfg,
+                trunk_tiers,
+                Some(expected_inter),
+                Some([12, 0]),
+                Some(catalog.a8_block),
+                req.fitq_prefill,
+            )
+            .with_context(|| format!("verifying {}", path.display()))?;
+            rtx_routed_manifests_verified += 1;
+        }
+    }
+
+    let mut mtp_routed_manifests_verified = 0usize;
+    if req.mtp && catalog.has_mtp && catalog.mtp_routed_is_fitq2 {
+        let draft_tiers = catalog.routed_manifest.draft_decoder_tiers();
+        let draft_pkg = Exl3Codebook::FitqF32.package_name(family, draft_tiers);
+        let layout_dir = root.join("exl3").join(&draft_pkg).join("rtx-tp1");
+        for cap in row_policy.capacities(req.decode_rows)? {
+            let path = layout_dir.join(policy.routed_export(cap)).join("v41_exl3.json");
+            let doc: Value = read_json_file(&path).with_context(|| {
+                format!(
+                    "missing NemoChonk FITQ 2.0 MTP routed AOT manifest {}",
+                    path.display()
+                )
+            })?;
+            verify_fitq2_routed_manifest(
+                &doc,
+                cfg,
+                draft_tiers,
+                Some(cfg.moe.expert_hidden_dim),
+                Some([12, 0]),
+                Some(catalog.a8_block),
+                req.fitq_prefill,
+            )
+            .with_context(|| format!("verifying {}", path.display()))?;
+            mtp_routed_manifests_verified += 1;
+        }
+    }
+
+    let mut spark_routed_manifests_verified = 0usize;
+    let moe_layers = cfg.moe_blocks().len();
+    if req.sparks > 0 && req.onboard_layers < moe_layers {
+        let h128_blocks = cfg.moe.expert_hidden_dim / FITQ2_ROTATION_WIDTH;
+        ensure!(
+            h128_blocks > 0 && h128_blocks % req.sparks == 0,
+            "NemoChonk FITQ 2.0 requires an even H128 Spark world ({} Sparks do not divide {h128_blocks})",
+            req.sparks
+        );
+        let expected_inter = cfg.moe.expert_hidden_dim / req.sparks;
+        let executions = crate::placement::families::nemochonk::spark_executions_for(
+            cfg,
+            &catalog.routed_backend(),
+            req.decode_rows as u64,
+            req.prefill_rows,
+            req.prefill_waves,
+        )?;
+        let mut caps = BTreeSet::new();
+        let _ = executions.workspace_bytes(|extent| {
+            for cap in row_policy.capacities(extent.capacity as usize)? {
+                caps.insert(cap);
+            }
+            Ok::<_, anyhow::Error>(cuteafd_core::OwnerBytes {
+                scratch: 0,
+                io: 0,
+                pinned_staging: 0,
+            })
+        })?;
+        for rank in 0..req.sparks {
+            let layout_dir = trunk_pkg_dir.join(format!("tp{}-rank{rank}", req.sparks));
+            for &cap in &caps {
+                let path = layout_dir.join(policy.routed_export(cap)).join("v41_exl3.json");
+                let doc: Value = read_json_file(&path).with_context(|| {
+                    format!(
+                        "missing NemoChonk FITQ 2.0 Spark routed AOT manifest {}",
+                        path.display()
+                    )
+                })?;
+                verify_fitq2_routed_manifest(
+                    &doc,
+                    cfg,
+                    trunk_tiers,
+                    Some(expected_inter),
+                    Some([12, 1]),
+                    Some(catalog.a8_block),
+                    req.fitq_prefill,
+                )
+                .with_context(|| format!("verifying {}", path.display()))?;
+                spark_routed_manifests_verified += 1;
+            }
+        }
+    }
+
+    Ok(Fitq2ProgramBankReport {
+        dense_policies_verified: required_dense.len(),
+        dense_programs_verified: verified_dense_programs.len(),
+        rtx_routed_manifests_verified,
+        mtp_routed_manifests_verified,
+        spark_routed_manifests_verified,
+    })
 }

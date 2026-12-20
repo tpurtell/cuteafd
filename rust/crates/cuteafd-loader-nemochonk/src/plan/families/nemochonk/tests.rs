@@ -4195,6 +4195,298 @@ pub fn write_fitq2_nemochonk_snapshot_with_sha(
     cfg
 }
 
+/// Options controlling a synthetic NemoChonk FITQ 2.0 AOT program bank (`PROGRAMS.json` +
+/// adjacent `exl3/exl3-nemochonk_{nano,flash}-k<tiers>-fitq/` RTX and Spark manifests).
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone)]
+pub struct Fitq2BankFixtureOpts {
+    pub rtx_worlds: Vec<usize>,
+    pub spark_worlds: Vec<usize>,
+    pub include_mtp: bool,
+    /// `families.dense_trellis_k6.fitq_srow_bytes` (`Some(4)` for C5/C6 FP32, `Some(2)` or `None` for pre-C5/C6).
+    pub dense_family_srow_bytes: Option<u64>,
+    /// Per-program `geometry.fitq_srow_bytes` on native dense programs.
+    pub dense_program_srow_bytes: Option<u64>,
+    /// `fitq_srow_bytes` on routed `v41_exl3.json` manifests (`Some(4)` for C5/C6 FP32, `Some(2)` or `None` for pre-C5/C6).
+    pub routed_srow_bytes: Option<u64>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Default for Fitq2BankFixtureOpts {
+    fn default() -> Self {
+        Self {
+            rtx_worlds: vec![1],
+            spark_worlds: Vec::new(),
+            include_mtp: true,
+            dense_family_srow_bytes: Some(4),
+            dense_program_srow_bytes: Some(4),
+            routed_srow_bytes: Some(4),
+        }
+    }
+}
+
+/// Write a complete synthetic NemoChonk FITQ 2.0 AOT program bank (`share/PROGRAMS.json` +
+/// `share/exl3/exl3-nemochonk_{nano,flash}-k<tiers>-fitq/{rtx-tp*,tp*-rank*}/m*/v41_exl3.json`)
+/// for testing C5/C6 bank verification and pre-C5/C6 fail-closed refusal.
+#[cfg(any(test, feature = "test-support"))]
+pub fn write_synthetic_nemochonk_fitq2_program_bank(
+    kit_root: &Path,
+    cfg: &NemoChonkConfig,
+    catalog: &crate::families::nemochonk::fitq2::Fitq2Catalog,
+    opts: &Fitq2BankFixtureOpts,
+) -> std::path::PathBuf {
+    use cuteafd_loader_io::formats::{
+        dense_trellis::TrellisSide, exl3_storage::Exl3Codebook,
+    };
+    use std::collections::BTreeSet;
+
+    let share = kit_root.join("share");
+    std::fs::create_dir_all(&share).unwrap();
+
+    // 1. Collect every unique dense core projection geometry across requested RTX TP worlds.
+    let mut dense_shapes = BTreeSet::<(usize, usize, usize, usize, &'static str, bool)>::new();
+    for &ranks in &opts.rtx_worlds {
+        let head_gpu = crate::families::nemochonk::weights::head_rank(ranks);
+        for rank in 0..ranks {
+            for (stem, proj) in &catalog.core_projections {
+                let Some(p) =
+                    crate::families::nemochonk::weights::part(cfg, &format!("{stem}.weight"))
+                else {
+                    continue;
+                };
+                let is_mtp = p == crate::families::nemochonk::weights::Part::MtpCore;
+                let is_head = stem == "output";
+                if is_mtp && (!opts.include_mtp || !catalog.has_mtp) {
+                    continue;
+                }
+                if !is_mtp && !crate::families::nemochonk::weights::is_trunk_core(p) {
+                    continue;
+                }
+                if (is_mtp || is_head) && rank != head_gpu {
+                    continue;
+                }
+                let (k, n, side) = if is_mtp || is_head {
+                    (proj.shape[1], proj.stored_outputs, 1usize)
+                } else {
+                    let Some(sh) = crate::families::nemochonk::weights::share_for_mode(
+                        cfg,
+                        p,
+                        ranks,
+                        catalog.core_mode,
+                    ) else {
+                        continue;
+                    };
+                    match sh {
+                        crate::families::nemochonk::weights::Share::Whole(owner)
+                            if owner != rank =>
+                        {
+                            continue;
+                        }
+                        crate::families::nemochonk::weights::Share::Whole(_)
+                        | crate::families::nemochonk::weights::Share::Replicated => {
+                            (proj.shape[1], proj.stored_outputs, 1usize)
+                        }
+                        crate::families::nemochonk::weights::Share::Split => {
+                            let wl = crate::families::nemochonk::core::weight_layout(
+                                proj, rank, ranks,
+                            )
+                            .unwrap();
+                            let side = if wl.side == TrellisSide::Input { 2 } else { 1 };
+                            (wl.shape[1], wl.shape[0], side)
+                        }
+                    }
+                };
+                let width = proj.width();
+                let book = proj.codebook.native_name(proj.bits);
+                dense_shapes.insert((k, n, side, width, book, is_head));
+            }
+        }
+    }
+
+    let mut row_policies = Vec::new();
+    let mut programs = Vec::new();
+    let mut seen_programs = BTreeSet::new();
+    let mut push_program = |name: String, cap: usize, srow: Option<u64>| {
+        if seen_programs.insert(name.clone()) {
+            let mut geom = serde_json::Map::new();
+            if let Some(bytes) = srow {
+                geom.insert("fitq_srow_bytes".into(), json!(bytes));
+            }
+            programs.push(json!({
+                "name": name,
+                "capacity_rows": cap,
+                "pointers": [{"name": "a"}],
+                "scalars": [{"type": "int32"}],
+                "scratch_bytes_at_capacity": {},
+                "geometry": Value::Object(geom),
+            }));
+        }
+    };
+    for &(k, n, side, width, book, is_head) in &dense_shapes {
+        let out_dt = if is_head { "f32" } else { "bf16" };
+        let native = format!("trellis_nemochonk_k{k}_n{n}_s{side}_{book}");
+        let native_input = format!("trellis_input_k{k}_bf16");
+        let output_program = format!("trellis_output_n{n}_{out_dt}");
+        row_policies.push(json!({
+            "shape": format!("nemochonk_k{k}_n{n}_s{side}"),
+            "input_features": k,
+            "output_features": n,
+            "sharded_side": side,
+            "bits": width,
+            "codebook": book,
+            "native_program": native,
+            "native_input": native_input,
+            "output_program": output_program,
+        }));
+        push_program(
+            format!("dense_trellis_k6_{native}"),
+            4096,
+            opts.dense_program_srow_bytes,
+        );
+        push_program(format!("dense_trellis_k6_{native_input}"), 4096, None);
+        push_program(format!("dense_trellis_k6_{output_program}"), 4096, None);
+    }
+
+    let mut dense_family = serde_json::Map::new();
+    dense_family.insert("abi_version".into(), json!(1));
+    if let Some(bytes) = opts.dense_family_srow_bytes {
+        dense_family.insert("fitq_srow_bytes".into(), json!(bytes));
+    }
+    dense_family.insert("row_policies".into(), Value::Array(row_policies));
+    let programs_json = share.join("PROGRAMS.json");
+    std::fs::write(
+        &programs_json,
+        serde_json::to_vec_pretty(&json!({
+            "families": {
+                "dense_trellis_k6": Value::Object(dense_family),
+            },
+            "programs": programs,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 2. Write routed ungated clamped_relu2 `v41_exl3.json` manifests (RTX + Spark).
+    let family = super::exl3_package_family(cfg).expect("Nano or Flash geometry for bank fixture");
+    let hidden = cfg.moe.expert_latent_dim;
+    let inter = cfg.moe.expert_hidden_dim;
+    let experts = cfg.moe.num_experts;
+    let topk = cfg.moe.num_experts_per_tok;
+
+    let write_routed_layout = |pkg_tiers: &[usize], layout_name: &str, width: usize, compute: [u64; 2]| {
+        let pkg_name = Exl3Codebook::FitqF32.package_name(family, pkg_tiers);
+        let pkg_root = share.join("exl3").join(&pkg_name);
+        for &cap in &cuteafd_core::EXL3_CAPACITIES {
+            let cap_usize = cap as usize;
+            let routed = cap_usize * topk;
+            let dir = pkg_root.join(layout_name).join(format!("m{cap}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut doc = json!({
+                "schema": "cuteafd.v41-exl3-aot.v1",
+                "compute": compute,
+                "sms": if compute == [12, 1] { 48 } else { 188 },
+                "physical_sms": if compute == [12, 1] { 48 } else { 188 },
+                "capacity": cap,
+                "decode_capacity": cap <= 128,
+                "hidden": hidden,
+                "intermediate": width,
+                "experts": experts,
+                "top_k": topk,
+                "output_dtype": "bf16",
+                "input_format": "bf16",
+                "activation": "clamped_relu2",
+                "codebook": "fitq",
+                "bits": pkg_tiers,
+                "swiglu_limit": cfg.squared_relu_tanh_clamp_scale,
+                "sparkinfer_revision": "test",
+                "direct": false,
+                "descriptor_rows": 3,
+                "row_addresses": false,
+                "tile": [64, 256, 64, 256],
+                "blocks_per_sm": 1,
+                "trellis_lut": { "file": "trellis_lut.bin", "bytes": 4096 },
+                "buffers": {
+                    "rotation_gate": {
+                        "shape": [routed, hidden],
+                        "dtype": "torch.float16",
+                        "bytes": routed * hidden * 2,
+                        "allocation": "rotation_gate",
+                        "zero_on_create": false
+                    },
+                    "rotation_up": {
+                        "shape": [routed, hidden],
+                        "dtype": "torch.float16",
+                        "bytes": routed * hidden * 2,
+                        "allocation": "rotation_gate",
+                        "zero_on_create": false
+                    },
+                    "fc1": {
+                        "shape": [routed, width],
+                        "dtype": "torch.float16",
+                        "bytes": routed * width * 2,
+                        "allocation": "fc1",
+                        "zero_on_create": false
+                    },
+                    "activated": {
+                        "shape": [routed, width],
+                        "dtype": "torch.float16",
+                        "bytes": routed * width * 2,
+                        "allocation": "activated",
+                        "zero_on_create": false
+                    },
+                    "fc2": {
+                        "shape": [routed, hidden],
+                        "dtype": "torch.float16",
+                        "bytes": routed * hidden * 2,
+                        "allocation": "rotation_gate",
+                        "zero_on_create": false
+                    },
+                    "output": {
+                        "shape": [cap_usize, hidden],
+                        "dtype": "torch.bfloat16",
+                        "bytes": cap_usize * hidden * 2,
+                        "allocation": "output",
+                        "zero_on_create": true
+                    }
+                }
+            });
+            if let Some(bytes) = opts.routed_srow_bytes {
+                doc["fitq_srow_bytes"] = json!(bytes);
+            }
+            std::fs::write(
+                dir.join("v41_exl3.json"),
+                serde_json::to_vec_pretty(&doc).unwrap(),
+            )
+            .unwrap();
+        }
+    };
+
+    let trunk_tiers = catalog.routed_manifest.decoder_tiers();
+    for &rtx in &opts.rtx_worlds {
+        write_routed_layout(trunk_tiers, &format!("rtx-tp{rtx}"), inter / rtx, [12, 0]);
+    }
+    if opts.include_mtp && catalog.has_mtp && catalog.mtp_routed_is_fitq2 {
+        let draft_tiers = catalog.routed_manifest.draft_decoder_tiers();
+        write_routed_layout(draft_tiers, "rtx-tp1", inter, [12, 0]);
+    }
+    for &sparks in &opts.spark_worlds {
+        if sparks == 0 {
+            continue;
+        }
+        assert_eq!(inter % sparks, 0, "synthetic bank requires even Spark world");
+        for rank in 0..sparks {
+            write_routed_layout(
+                trunk_tiers,
+                &format!("tp{sparks}-rank{rank}"),
+                inter / sparks,
+                [12, 1],
+            );
+        }
+    }
+
+    programs_json
+}
+
 #[cfg(test)]
 mod fitq2_native_tests {
     use super::*;
@@ -4982,5 +5274,401 @@ mod fitq2_native_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fitq2_executable_plan_nano_and_flash_solved_accounting_and_bank_gate() {
+        use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
+        use cuteafd_loader_plan::plan::{render, RuntimeStatus};
+        use std::collections::BTreeMap;
+
+        let make_plan_opts = |rtx: usize, sparks: usize, manifest: Option<PathBuf>| {
+            let mut opts = plan_options(rtx, sparks, 16, 64);
+            opts.vision = MediaMode::Off;
+            let layout = opts.layout.as_mut().unwrap();
+            layout.spark_rank_bytes = vec![115u64 << 30; sparks];
+            layout.native_mtp_layers = 3;
+            layout.decode_graphs = false;
+            layout.host_cache_bytes = Some(0);
+            layout.workspace_manifest = manifest;
+            opts
+        };
+
+        // 1. Nano (`fq6` & `plain8`) across TP1/TP2 and valid even H128 Spark worlds (0/1/2/4/8).
+        for core_code in ["fq6", "plain8"] {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = write_fitq2(
+                dir.path(),
+                &nano_params_json(),
+                &Fitq2FixtureOpts {
+                    core_code,
+                    include_mtp: true,
+                    ..Default::default()
+                },
+            );
+            let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+            let catalog = Fitq2Catalog::open(&cfg, &view, 1).unwrap();
+            let bank_dir = tempfile::tempdir().unwrap();
+            let bank_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+                bank_dir.path(),
+                &cfg,
+                &catalog,
+                &Fitq2BankFixtureOpts {
+                    rtx_worlds: vec![1, 2],
+                    spark_worlds: vec![1, 2, 4, 8],
+                    include_mtp: true,
+                    dense_family_srow_bytes: Some(4),
+                    dense_program_srow_bytes: Some(4),
+                    routed_srow_bytes: Some(4),
+                },
+            );
+            let input = PlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
+
+            for (rtx, sparks) in [(1, 0), (2, 0), (1, 1), (1, 2), (1, 4), (1, 8)] {
+                let opts = make_plan_opts(rtx, sparks, Some(bank_manifest.clone()));
+                let report = input.plan(&opts).unwrap_or_else(|e| {
+                    panic!("Nano {core_code} {rtx}xRTX+{sparks}Sparks plan failed: {e:#}")
+                });
+                let label = format!("Nano {core_code} {rtx}xRTX+{sparks}Sparks");
+                assert!(
+                    report.fits && report.placement_supported && report.executable(),
+                    "{label}: expected executable Serving plan, hints={:?}",
+                    report.hints
+                );
+                assert_eq!(report.runtime, Some(RuntimeStatus::Serving), "{label}");
+                let mem = report.memory_layout.as_ref().expect("solved memory_layout");
+                assert_eq!(mem.devices.len(), rtx + sparks, "{label}");
+                for dev in &mem.devices {
+                    assert!(
+                        dev.used_bytes() <= dev.capacity_bytes,
+                        "{label}: {:?}{} exceeded capacity",
+                        dev.kind,
+                        dev.index
+                    );
+                    assert!(
+                        !dev.items.iter().any(|i| i.group.eq_ignore_ascii_case("other")),
+                        "{label}: forbidden other item on {:?}{}",
+                        dev.kind,
+                        dev.index
+                    );
+                }
+                let inv = report.fitq2.as_ref().expect("fitq2 inventory");
+                assert_eq!(inv.expert_tile_order, Some(ExpertTileOrder::InputMajor));
+                let acc = inv.resident_accounting.as_ref().expect("resident_accounting");
+                assert_eq!(acc.other_bytes, 0, "{label}: nonzero other_bytes");
+                assert_eq!(acc.exact_bytes, inv.exact_bytes, "{label}: exact mismatch");
+                assert!(acc.peak_transient_staging_bytes > 0, "{label}: zero transient peak");
+                assert!(
+                    render(&report).contains("native FITQ executable"),
+                    "{label}: render must report native FITQ executable"
+                );
+            }
+
+            // Pre-C5/C6 banks (fitq_srow_bytes = 2 or omitted on dense family, dense prog, or routed)
+            // MUST fail closed (`fits=false`, `placement_supported=false`, `executable()=false`),
+            // while still reporting exact `ResidentAccounting` (`other_bytes == 0`) & solved layout!
+            for (bad_label, bad_opts) in [
+                (
+                    "dense family fitq_srow_bytes=2",
+                    Fitq2BankFixtureOpts {
+                        dense_family_srow_bytes: Some(2),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "dense family fitq_srow_bytes omitted",
+                    Fitq2BankFixtureOpts {
+                        dense_family_srow_bytes: None,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "dense program fitq_srow_bytes=2",
+                    Fitq2BankFixtureOpts {
+                        dense_program_srow_bytes: Some(2),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "routed fitq_srow_bytes=2",
+                    Fitq2BankFixtureOpts {
+                        routed_srow_bytes: Some(2),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "routed fitq_srow_bytes omitted",
+                    Fitq2BankFixtureOpts {
+                        routed_srow_bytes: None,
+                        ..Default::default()
+                    },
+                ),
+            ] {
+                let bad_dir = tempfile::tempdir().unwrap();
+                let bad_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+                    bad_dir.path(),
+                    &cfg,
+                    &catalog,
+                    &bad_opts,
+                );
+                let report = input
+                    .plan(&make_plan_opts(1, 0, Some(bad_manifest)))
+                    .unwrap();
+                assert!(
+                    !report.fits && !report.placement_supported && !report.executable() && !report.wip_launchable(),
+                    "Nano {core_code} {bad_label}: pre-C5/C6 bank MUST fail closed"
+                );
+                assert_eq!(report.runtime, Some(RuntimeStatus::Planned));
+                assert!(!report.hints.is_empty(), "{bad_label}: expected refusal hint");
+                assert!(report.memory_layout.is_some(), "{bad_label}: solved layout preserved");
+                assert_eq!(
+                    report
+                        .fitq2
+                        .as_ref()
+                        .unwrap()
+                        .resident_accounting
+                        .as_ref()
+                        .unwrap()
+                        .other_bytes,
+                    0
+                );
+            }
+
+            // Missing program bank also fails closed cleanly.
+            let missing_report = input
+                .plan(&make_plan_opts(
+                    1,
+                    0,
+                    Some(bank_dir.path().join("nonexistent-PROGRAMS.json")),
+                ))
+                .unwrap();
+            assert!(!missing_report.fits && !missing_report.placement_supported && !missing_report.executable());
+            assert_eq!(missing_report.runtime, Some(RuntimeStatus::Planned));
+
+            // Uneven Nano Spark worlds (`3/5/6/7`) fail closed!
+            for bad_sparks in [3usize, 5, 6, 7] {
+                let opts = make_plan_opts(1, bad_sparks, Some(bank_manifest.clone()));
+                let res = input.plan(&opts);
+                let refused = match res {
+                    Err(_) => true,
+                    Ok(r) => !r.fits && !r.placement_supported && !r.executable(),
+                };
+                assert!(refused, "Nano {core_code} {bad_sparks} Sparks must fail closed");
+            }
+
+            // Verify 1-for-1 parity between `#1061` dense+exact staging regions and
+            // `trunk_core_regions_with_compact` / `mtp_core_regions_with_compact` at TP1 & TP2.
+            let manifest = view.fitq2().unwrap();
+            for ranks in [1usize, 2] {
+                let cat_r = Fitq2Catalog::open(&cfg, &view, ranks).unwrap();
+                for rank in 0..ranks {
+                    let dense_plans =
+                        fitq2::plan_core_dense_staging(&cfg, &cat_r, manifest, rank, ranks, false)
+                            .unwrap();
+                    let exact_plan =
+                        fitq2::plan_core_exact_staging(&cfg, &cat_r, manifest, rank, ranks, false)
+                            .unwrap();
+                    let mut staged_regions: BTreeMap<String, usize> = exact_plan
+                        .arena_regions()
+                        .unwrap()
+                        .into_iter()
+                        .collect();
+                    for p in &dense_plans {
+                        for (k, v) in p.arena_regions() {
+                            assert!(
+                                staged_regions.insert(k.clone(), v).is_none(),
+                                "duplicate region {k}"
+                            );
+                        }
+                    }
+                    let expected_regions: BTreeMap<String, usize> =
+                        crate::families::nemochonk::weights::trunk_core_regions_with_compact(
+                            &cfg,
+                            &cat_r.exact_tensors,
+                            cat_r.core_mode,
+                            rank,
+                            ranks,
+                            &cat_r.core_projections,
+                            &BTreeMap::new(),
+                        )
+                        .unwrap()
+                        .into_iter()
+                        .collect();
+                    assert_eq!(
+                        staged_regions, expected_regions,
+                        "Nano {core_code} TP{ranks} r{rank}: #1061 core regions != trunk_core_regions_with_compact"
+                    );
+                }
+                let mtp_dense =
+                    fitq2::plan_core_dense_staging(&cfg, &cat_r, manifest, 0, 1, true).unwrap();
+                let mtp_exact =
+                    fitq2::plan_core_exact_staging(&cfg, &cat_r, manifest, 0, 1, true).unwrap();
+                let mut mtp_staged: BTreeMap<String, usize> =
+                    mtp_exact.arena_regions().unwrap().into_iter().collect();
+                for p in &mtp_dense {
+                    for (k, v) in p.arena_regions() {
+                        assert!(mtp_staged.insert(k.clone(), v).is_none());
+                    }
+                }
+                let mtp_expected: BTreeMap<String, usize> =
+                    crate::families::nemochonk::weights::mtp_core_regions_with_compact(
+                        &cfg,
+                        &cat_r.exact_tensors,
+                        cat_r.core_mode,
+                        &cat_r.core_projections,
+                        &BTreeMap::new(),
+                    )
+                    .unwrap()
+                    .into_iter()
+                    .collect();
+                assert_eq!(mtp_staged, mtp_expected, "Nano {core_code} MTP regions mismatch");
+                let mtp_routed = fitq2::plan_mtp_routed_staging(
+                    &cat_r,
+                    &view,
+                    ExpertTileOrder::InputMajor,
+                )
+                .unwrap()
+                .expect("MTP FITQ 2.0 routed staging");
+                assert!(!mtp_routed.gated);
+            }
+        }
+
+        // 2. Flash (`fq6` & `plain8`) across TP1/TP2 and valid even H128 Spark worlds (`1/2/4/7/8`).
+        for core_code in ["fq6", "plain8"] {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = write_fitq2(
+                dir.path(),
+                &flash_params_json(),
+                &Fitq2FixtureOpts {
+                    core_code,
+                    include_mtp: true,
+                    ..Default::default()
+                },
+            );
+            let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+            let catalog = Fitq2Catalog::open(&cfg, &view, 1).unwrap();
+            let bank_dir = tempfile::tempdir().unwrap();
+            let bank_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+                bank_dir.path(),
+                &cfg,
+                &catalog,
+                &Fitq2BankFixtureOpts {
+                    rtx_worlds: vec![1, 2],
+                    spark_worlds: vec![1, 2, 4, 7, 8],
+                    include_mtp: true,
+                    dense_family_srow_bytes: Some(4),
+                    dense_program_srow_bytes: Some(4),
+                    routed_srow_bytes: Some(4),
+                },
+            );
+            let input = PlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
+
+            for (rtx, sparks) in [(1, 2), (1, 4), (1, 7), (1, 8), (2, 2), (2, 4), (2, 8)] {
+                let opts = make_plan_opts(rtx, sparks, Some(bank_manifest.clone()));
+                let report = input.plan(&opts).unwrap_or_else(|e| {
+                    panic!("Flash {core_code} {rtx}xRTX+{sparks}Sparks plan failed: {e:#}")
+                });
+                let label = format!("Flash {core_code} {rtx}xRTX+{sparks}Sparks");
+                assert!(
+                    report.fits && report.placement_supported && report.executable(),
+                    "{label}: expected executable Serving plan, hints={:?}",
+                    report.hints
+                );
+                assert_eq!(report.runtime, Some(RuntimeStatus::Serving), "{label}");
+                let acc = report
+                    .fitq2
+                    .as_ref()
+                    .unwrap()
+                    .resident_accounting
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(acc.other_bytes, 0, "{label}");
+                let mem = report.memory_layout.as_ref().unwrap();
+                for dev in &mem.devices {
+                    assert!(dev.used_bytes() <= dev.capacity_bytes, "{label}");
+                    assert!(
+                        !dev.items.iter().any(|i| i.group.eq_ignore_ascii_case("other")),
+                        "{label}"
+                    );
+                }
+            }
+            // Inventory-only call (`options.layout == None`) reports exact `ResidentAccounting`
+            // (`other_bytes == 0`) while staying fail-closed (`Planned`, `fits=false`, `executable()=false`).
+            let inv_only_opts = PlanOptions {
+                placement: ExpertPlacement::from_spark_ranks(2),
+                vision: MediaMode::Off,
+                layout: None,
+                ..Default::default()
+            };
+            let inv_only = input.plan(&inv_only_opts).unwrap();
+            assert!(!inv_only.fits && !inv_only.placement_supported && !inv_only.executable());
+            assert_eq!(inv_only.runtime, Some(RuntimeStatus::Planned));
+            assert!(inv_only.memory_layout.is_none());
+            assert_eq!(
+                inv_only
+                    .fitq2
+                    .as_ref()
+                    .unwrap()
+                    .resident_accounting
+                    .as_ref()
+                    .unwrap()
+                    .other_bytes,
+                0
+            );
+
+            // Flash 1xRTX + 1 Spark (even H128=56 % 1 == 0): verifies clean capacity refusal or fit
+            // with zero panic and exact accounting, and uneven Spark worlds (`3/5/6`) MUST fail closed!
+            let flash_1s = input.plan(&make_plan_opts(1, 1, Some(bank_manifest.clone()))).unwrap();
+            assert_eq!(
+                flash_1s
+                    .fitq2
+                    .as_ref()
+                    .unwrap()
+                    .resident_accounting
+                    .as_ref()
+                    .unwrap()
+                    .other_bytes,
+                0
+            );
+            for bad_sparks in [3usize, 5, 6] {
+                let opts = make_plan_opts(1, bad_sparks, Some(bank_manifest.clone()));
+                let refused = match input.plan(&opts) {
+                    Err(_) => true,
+                    Ok(r) => !r.fits && !r.placement_supported && !r.executable(),
+                };
+                assert!(refused, "Flash {core_code} {bad_sparks} Sparks must fail closed");
+            }
+        }
+
+        // 3. Minimal/tiny synthetic geometry (outside Nano/Flash AOT geometries) MUST stay
+        //    fail-closed (`Planned`, `executable() == false`) even when solved layout fits!
+        let tiny_dir = tempfile::tempdir().unwrap();
+        let _tiny_cfg = write_fitq2(
+            tiny_dir.path(),
+            &tiny_params_json(),
+            &Fitq2FixtureOpts::default(),
+        );
+        let tiny_view = CheckpointView::select(tiny_dir.path(), CoreView::Original).unwrap();
+        let tiny_input = PlanInput::open_view_with_families(&tiny_view, crate::FAMILIES).unwrap();
+        let tiny_report = tiny_input.plan(&make_plan_opts(1, 0, None)).unwrap();
+        assert!(
+            !tiny_report.fits
+                && !tiny_report.placement_supported
+                && !tiny_report.executable()
+                && !tiny_report.wip_launchable(),
+            "tiny synthetic fixture without Nano/Flash AOT bank must fail closed"
+        );
+        assert_eq!(tiny_report.runtime, Some(RuntimeStatus::Planned));
+        assert_eq!(
+            tiny_report
+                .fitq2
+                .as_ref()
+                .unwrap()
+                .resident_accounting
+                .as_ref()
+                .unwrap()
+                .other_bytes,
+            0
+        );
     }
 }
