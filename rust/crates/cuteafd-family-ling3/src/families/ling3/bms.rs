@@ -1,5 +1,5 @@
 //! Device owners and commit lists for Ling MLA block-mean subtraction.
-//! Prefill sealing and prefix restore still gate public launches.
+//! Prefill sealing still gates public launches.
 use crate::shared::{bms_seal::{BmsSeal, FROM_STAGING}, memory::{device::{Allocation, Device}, BmsOwner, Tag}, prefix::view};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{MlaKvLayout, KV_BMS_SEAL_ROWS};
@@ -195,7 +195,7 @@ mod tests {
                 for rank in 0..2 {
                     let device = Device { library: &library, id: rank as i32 };
                     let pages = PageLayout::new(&cfg, rank, 2, record, 64)?;
-                    let target = pages.allocate(rank, device, shape)?;
+                    let target = pages.allocate(rank, device, shape, 0)?;
                     let layers = MlaPages::new(&cfg, rank, 2, record).layers;
                     check(target.bms.as_ref(), &format!("ling3.r{rank}"), record, layers, (3 * unit_rows) as u64)?;
                     if !record.is_bms() { continue; }

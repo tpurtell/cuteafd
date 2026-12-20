@@ -42,7 +42,7 @@ use cuteafd_core::{memory_policy::MemoryPolicy, prefix::{mark_slots_with_host, H
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_ling3::{
     families::ling3::{
-        cache::{self, KdaLayout},
+        cache,
         routed::{LingRoutedFormat, LingRoutedRole},
         workspace, Ling3Config,
     },
@@ -129,12 +129,12 @@ impl PrefixOwners {
     fn resolve(cfg: &Ling3Config, resolved: &Resolved, prefix: &PrefixArgs, host_total: u64) -> Result<Self> {
         let ranks = resolved.ranks();
         let slots = resolved.concurrency as u64;
-        let slot_bytes = KdaLayout::new(cfg, ranks, resolved.kda_state)?.slot_bytes()? * ranks as u64;
+        let mark_bytes = cache::prefix_mark_bytes(cfg, ranks, resolved.kda_state, resolved.record)?;
         let rule = prefix.mark_rule(resolved.concurrency);
-        let marks = mark_slots_with_host(slots, rule.entries as u64, slot_bytes, rule.budget_bytes, rule.host);
+        let marks = mark_slots_with_host(slots, rule.entries as u64, mark_bytes, rule.budget_bytes, rule.host);
         let page_bytes = (0..ranks).map(|gpu| cache::MlaPages::new(cfg, gpu, ranks, resolved.record).page_bytes()).sum();
         let geometry = HostCacheGeometry { unit_rows: cache::PAGE_ROWS, page_bytes,
-            mark_bytes: slot_bytes, draft_bytes: 0,
+            mark_bytes, draft_bytes: 0,
             draft_page_bytes: if resolved.mtp > 0 { cache::mtp_page_bytes(cfg, resolved.record) } else { 0 } };
         let explicit = match prefix.host_cache_bytes { HostBudget::Auto => None, HostBudget::Bytes(bytes) => Some(bytes) };
         let host = if rule.entries == 0 || !rule.host { None } else {
@@ -549,7 +549,7 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
         let stream = Rc::new(Stream::new(device)?);
         let (state, cache) = &layouts[rank];
         let kda = Rc::new(state.allocate(rank, device, vec![Rc::clone(&stream)])?);
-        let mla = Rc::new(cache.allocate(rank, device, shape)?);
+        let mla = Rc::new(cache.allocate(rank, device, shape, state.marks())?);
         mounts.push(Mount { programs: &programs[rank], weights, kda: Rc::clone(&kda), mla: Rc::clone(&mla),
             stream: Rc::clone(&stream), graph_reserve: reserve });
         readers.push(vec![Reader { device: device.id, stream: stream.raw }]);

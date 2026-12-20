@@ -90,7 +90,7 @@ const PAGE: usize = PAGE_ROWS as usize;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExecutionError {
-    #[error("Ling MLA_KV_CACHE {0} (BMS) needs prefill BMS page writers and prefix restore")]
+    #[error("Ling MLA_KV_CACHE {0} (BMS) needs prefill BMS page writers")]
     BmsWriters(MlaKvLayout),
     #[error(transparent)]
     Mtp(#[from] mtp::MtpError),

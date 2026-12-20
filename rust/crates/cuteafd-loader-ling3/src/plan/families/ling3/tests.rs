@@ -1112,6 +1112,7 @@ fn bms_interleaved_prefill_charges_every_live_wave() {
                 assert_eq!(bytes(cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER), prefill.span_rows * 512 * 2);
                 assert_eq!(bytes(cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER), (64 + prefill.span_rows) * 4);
                 assert_eq!(bytes(cuteafd_core::KV_BMS_SEAL_LIST_OWNER), (16 + prefill.span_rows / 64) * 16);
+                assert_eq!(owner(&plan, &format!("ling3.r{gpu}.mla.open_marks")), 2 * 64 * 512 * 2);
                 // Open pages belong to requests, regardless of wave depth.
                 assert_eq!(bytes(cuteafd_core::KV_BMS_STAGING_OWNER), 16 * 64 * 512 * 2);
             }

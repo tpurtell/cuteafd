@@ -153,8 +153,20 @@ impl MlaPages {
         self.record.page_bytes(cuteafd_core::MLA_ROPE_DIMS, PAGE_ROWS as usize) as u64
     }
 
+    /// One open BF16 latent page per owned layer in each retained prefix mark.
+    pub fn mark_bytes(&self) -> u64 {
+        if !self.record.is_bms() { return 0; }
+        self.layers * PAGE_ROWS * cuteafd_core::KV_BMS_MLA_CHANNELS as u64 * 2
+    }
+
     /// This rank's bytes per pool page: one backing per owned layer.
     pub fn page_bytes(&self) -> u64 { self.layers * self.layer_page_bytes() }
+}
+
+/// Total host and device mark size across the KDA head split and whole MLA owners.
+pub fn prefix_mark_bytes(cfg: &Ling3Config, ranks: usize, state: KdaState, record: MlaKvLayout) -> Result<u64> {
+    let kda = KdaLayout::new(cfg, ranks, state)?.slot_bytes()?;
+    Ok(kda * ranks as u64 + MlaPages::new(cfg, 0, 1, record).mark_bytes())
 }
 
 /// The BF16 hidden sidecar of one NextN draft page: the target hidden of the page's pending
@@ -188,7 +200,7 @@ pub fn rank_geometry(cfg: &Ling3Config, rank: usize, ranks: usize, record: MlaKv
         persistent_unit_bytes: mla.page_bytes(),
         pool_metadata_unit_bytes: 0,
         active_state_per_sequence_bytes: slot,
-        retained_mark_bytes: slot,
+        retained_mark_bytes: slot + mla.mark_bytes(),
         speculative_replay_bytes: kda.replay_bytes(decode_rows)?,
         fixed_state_bytes: 0,
         context_table_bytes_per_token: 0,

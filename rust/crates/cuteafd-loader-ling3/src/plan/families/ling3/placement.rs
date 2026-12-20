@@ -7,7 +7,7 @@ use cuteafd_core::memory_layout::{Basis, Category, DeviceKind, DeviceLayout, Hos
 
 use super::Model;
 use crate::{families::ling3::routed::LingRoutedFormat, plan::experts::ling::LingRoutedCatalog};
-use crate::{families::ling3::cache, families::ling3::cache::KdaLayout, families::ling3::cache::KdaState, families::ling3::weights, families::ling3::Ling3Config};
+use crate::{families::ling3::cache, families::ling3::cache::KdaState, families::ling3::weights, families::ling3::Ling3Config};
 use cuteafd_loader_placement::{placement, placement::planner as p, placement::AttentionPlacement};
 use crate::placement::families::ling3 as recipe;
 use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::MediaMode, plan::ExpertPlacement, plan::PlanInput, plan::PlanReport, plan::SolvedPhaseLedger};
@@ -137,17 +137,16 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
     let ceiling = cfg.max_position;
     ensure!(opts.context_tokens <= ceiling, "requested context {} exceeds Ling's {ceiling}", opts.context_tokens);
     let context = if opts.context_tokens == 0 { ceiling } else { opts.context_tokens };
-    let kda = KdaLayout::new(cfg, gpus, state)?;
-    let slot_bytes = kda.slot_bytes()? * gpus as u64;
+    let mark_bytes = cache::prefix_mark_bytes(cfg, gpus, state, opts.mla_kv)?;
     let host_geom = cuteafd_core::prefix::HostCacheGeometry { unit_rows: cache::PAGE_ROWS,
         page_bytes: (0..gpus).map(|gpu| cache::MlaPages::new(cfg, gpu, gpus, opts.mla_kv).page_bytes()).sum(),
-        mark_bytes: slot_bytes, draft_bytes: 0,
+        mark_bytes, draft_bytes: 0,
         draft_page_bytes: if mtp { cache::mtp_page_bytes(cfg, opts.mla_kv) } else { 0 } };
     let (total, free) = cuteafd_loader_plan::plan::layout::recipe_host_memory(opts)?;
     let entries = opts.prefix_entries("ling3");
     let host_tier = opts.host_cache_bytes != Some(0);
     let marks = opts.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(slots, entries,
-        slot_bytes, opts.mimo_prefix_mark_bytes, host_tier));
+        mark_bytes, opts.mimo_prefix_mark_bytes, host_tier));
     let host_prefix = if entries == 0 || !host_tier { None } else {
         let chunk = host_geom.chunk_bytes();
         let quota = host_geom.resolve(opts.host_cache_bytes, context, slots, total, chunk)
@@ -248,7 +247,7 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
             C{slots} KDA slots + {marks} device marks ({} each); DECODE_ROWS {decode_rows}; MLA_KV_CACHE {}; \
             {onboarded} of {} routed layers onboarded ({})", if gpus == 1 { "every layer on rtx0" }
             else { "KDA heads split, MLA layers alternate whole owners, dense/shared FFN TP2" },
-            plan.pool_tokens, slot_bytes, opts.mla_kv.label(), inv.routed.len(),
+            plan.pool_tokens, mark_bytes, opts.mla_kv.label(), inv.routed.len(),
             if gpus == 1 { "whole layers" } else { "TP2 halves" }),
         format!("Spark: LayerShard slices of routed layers {}..={}; widest rank {:.1} GiB",
             inv.routed.get(onboarded).map_or(cfg.layers, |l| l.layer), cfg.layers - 1, widest as f64 / GIB),

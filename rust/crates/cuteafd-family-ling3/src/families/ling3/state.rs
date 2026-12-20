@@ -253,6 +253,11 @@ impl PageLayout {
     /// This rank's bytes per pool page, over every owned layer.
     pub fn page_bytes(&self) -> usize { self.owned_layers().count() * self.page_bytes }
 
+    pub(super) fn open_mark_bytes(&self) -> Result<usize> {
+        let pages = MlaPages { layers: self.owned_layers().count() as u64, record: self.record };
+        Ok(usize::try_from(pages.mark_bytes())?)
+    }
+
     fn layer_bytes(&self) -> Result<usize> {
         self.pages.checked_mul(self.page_bytes).context("Ling MLA page backing exceeds the address space")
     }
@@ -268,7 +273,8 @@ impl PageLayout {
         Ok((page * self.page_bytes, if whole { self.page_bytes } else { rows * self.record.record_bytes() }))
     }
 
-    pub fn allocate<'a>(&self, rank: usize, device: Device<'a>, shape: super::scheduler::Shape) -> Result<MlaBank<'a>> {
+    pub fn allocate<'a>(&self, rank: usize, device: Device<'a>, shape: super::scheduler::Shape,
+        marks: usize) -> Result<MlaBank<'a>> {
         ensure!(shape.record == self.record, "Ling MLA rank format differs from launch");
         let bms = super::bms::Bank::target(device, rank, self.owned_layers().count(), shape)?;
         let bytes = self.layer_bytes()?;
@@ -278,7 +284,14 @@ impl PageLayout {
                 "Ling MLA page backing differs from its admitted extent");
             Ok(Rc::new(allocation))
         }).collect::<Result<Vec<_>>>()?;
-        Ok(MlaBank { backings, bms, layout: self.clone() })
+        let mark_bytes = self.open_mark_bytes()?.checked_mul(marks).context("Ling MLA marks overflow")?;
+        let open_marks = if mark_bytes == 0 { None } else {
+            let storage = Allocation::new(device, mark_bytes, Tag::prefix(owner(rank, "mla.open_marks")))?;
+            ensure!(storage.buffer.bytes == mark_bytes && storage.buffer.device_id == device.id,
+                "Ling MLA open marks differ from admission");
+            Some(Rc::new(storage))
+        };
+        Ok(MlaBank { backings, bms, open_marks, layout: self.clone() })
     }
 }
 
@@ -286,6 +299,7 @@ impl PageLayout {
 pub struct MlaBank<'a> {
     backings: Vec<Rc<Allocation<'a>>>,
     pub(super) bms: Option<super::bms::Bank<'a>>,
+    open_marks: Option<Rc<Allocation<'a>>>,
     layout: PageLayout,
 }
 
@@ -309,7 +323,16 @@ impl<'a> MlaBank<'a> {
         view(self.layer(layer)?, offset, bytes)
     }
 
-    pub fn owners(&self) -> Vec<Rc<Allocation<'a>>> { self.backings.clone() }
+    pub(super) fn open_mark(&self, mark: usize) -> Result<CuteafdDeviceBuffer> {
+        let storage = self.open_marks.as_ref().context("Ling MLA retained marks absent")?;
+        let bytes = self.layout.open_mark_bytes()?;
+        ensure!(bytes > 0 && mark < storage.buffer.bytes / bytes, "Ling MLA mark outside arena");
+        view(storage.buffer, mark * bytes, bytes)
+    }
+
+    pub fn owners(&self) -> Vec<Rc<Allocation<'a>>> {
+        self.backings.iter().chain(&self.open_marks).cloned().collect()
+    }
 }
 
 #[cfg(test)]

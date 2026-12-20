@@ -196,6 +196,8 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
             (at("kda.conv"), mul(s.slots, kda.conv_slot_bytes().map_err(refusal)?, "KDA conv")?, Category::Kv,
                 "KDA short-conv state (CONCURRENCY slots)"),
             (at("kda.marks"), mul(s.marks, slot, "KDA marks")?, Category::Prefix, "KDA retained prefix marks"),
+            (at("mla.open_marks"), mul(s.marks, mla.mark_bytes(), "MLA open marks")?, Category::Prefix,
+                "MLA retained open-page rows"),
             (at("kda.scratch"), kda.decode_scratch_bytes(s.decode_rows).map_err(refusal)?, Category::Workspace,
                 "KDA decode core scratch"),
             (at("decode"), step.decode_bytes(s.decode_rows).map_err(refusal)?, Category::Workspace,
