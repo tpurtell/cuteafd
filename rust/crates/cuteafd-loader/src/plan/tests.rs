@@ -2556,11 +2556,9 @@ fn v41_tp3_tp6_layout_charges_packed_residency_and_bf16_rings() {
                         };
                         let mut endpoints = vec![decode; usize::from(report.decode_lanes)];
                         endpoints.push(prefill);
+                        let configured = layout::configured_spark_rings().unwrap();
                         assert_eq!(rings.bytes, endpoints.iter().map(|endpoint| endpoint.ring_bytes(
-                            cuteafd_core::ExpertGeometry::DEEPSEEK_V41, cuteafd_core::SparkRings {
-                                max_frame_bytes: 64 << 20, depth: 8, slot_bytes: 8 << 20,
-                                alignment: 4096,
-                            }).unwrap() as u64).sum::<u64>());
+                            cuteafd_core::ExpertGeometry::DEEPSEEK_V41, configured).unwrap() as u64).sum::<u64>());
                     }
                     DeviceKind::Rtx => {
                         let local = device.items.iter().find(|item| item.group == "routed experts").unwrap();

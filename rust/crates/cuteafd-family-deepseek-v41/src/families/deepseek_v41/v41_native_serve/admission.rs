@@ -3,7 +3,9 @@ pub use crate::shared::memory::budget::LocalLayers;
 use anyhow::{Context, Result, ensure};
 use cuteafd_loader_placement::placement::*;
 use cuteafd_loader_deepseek::placement::families;
+pub(super) use families::deepseek_v41::admission::spark_expert_layers;
 
+#[cfg(test)]
 fn spark_model(catalog: &cuteafd_loader_placement::OfficialV41Catalog, capacity: u32, waves: u8, lanes: u8, decode: u32, bf16: bool, world: usize)
     -> Result<cuteafd_transport::worker_selection::ModelAdmission> {
     spark_model_for_links(catalog, capacity, waves, families::deepseek_v41::admission::V41SparkLinks {
@@ -54,7 +56,7 @@ pub(super) fn plan_sparks(args: &crate::cli::NativeServeArgs,
     let geometry = catalog.routed_experts().geometry()?;
     ensure!(local_layers <= geometry.layers as usize, "V4.1 local boundary exceeds checkpoint");
     let needs_sparks =
-        local_layers < geometry.layers as usize || spark_engram_active || spark_host_cache_active;
+        !spark_expert_layers(catalog, local_layers).is_empty() || spark_engram_active || spark_host_cache_active;
     if !needs_sparks { return Ok(None); }
     if args.peers.is_empty() {
         ensure!(
@@ -87,11 +89,11 @@ pub(super) fn plan_sparks(args: &crate::cli::NativeServeArgs,
 pub fn spark_admission(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     local_layers: usize, ranks: usize, capacity: u32, slots: usize, lanes: u8, decode_rows: u32) -> Result<crate::shared::placement::SparkAdmission> {
     let geometry = catalog.routed_experts().geometry()?;
-    let working = SparkWorkingSet { spark_layers: (local_layers..geometry.layers as usize).collect(),
+    let working = SparkWorkingSet { spark_layers: spark_expert_layers(catalog, local_layers).collect(),
         rtx_layers: (0..local_layers).collect(), spark_ranks: ranks, prefill_lanes: slots as u64 };
+    let links = families::deepseek_v41::admission::V41SparkLinks::for_placement(catalog, local_layers, lanes, decode_rows);
     crate::shared::placement::SparkAdmission::plan_view(view, geometry, Some(catalog), &working, ranks,
-        spark_model_for_links(catalog, capacity, u8::try_from(slots)?, families::deepseek_v41::admission::V41SparkLinks {
-            active: !working.spark_layers.is_empty(), decode_lanes: lanes, decode_rows, bf16: catalog.nvfp4().is_some() }, ranks)?, None)
+        spark_model_for_links(catalog, capacity, u8::try_from(slots)?, links, ranks)?, None)
 }
 
 #[cfg(test)]
@@ -172,12 +174,16 @@ mod spark_tests {
         cuteafd_loader_placement::plan::testing::write_v41_snapshot(root.path());
         let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(
             root.path(), cuteafd_loader_deepseek::FAMILIES)?;
-        let links = families::deepseek_v41::admission::V41SparkLinks {
-            active: false, decode_lanes: 1, decode_rows: 64, bf16: false };
-        let idle = spark_model_for_links(&catalog, 256, 2, links, 4)?;
-        assert_eq!(idle.rings, cuteafd_loader_placement::serving_capacity::DEFAULT_SPARK_RINGS);
-        let err = spark_model(&catalog, 256, 2, 1, 64, false, 4).unwrap_err();
-        assert!(format!("{err:#}").contains(&invalid));
+        let routed = catalog.routed_experts().layers;
+        for lanes in [1, 2] {
+            let links = |onboard| families::deepseek_v41::admission::V41SparkLinks::for_placement(
+                &catalog, onboard, lanes, 64);
+            // The same four peers may serve only Engram, or also the final expert layer.
+            let idle = spark_model_for_links(&catalog, 256, 2, links(routed), 4)?;
+            assert_eq!(idle.rings, cuteafd_loader_placement::serving_capacity::DEFAULT_SPARK_RINGS);
+            let err = spark_model_for_links(&catalog, 256, 2, links(routed - 1), 4).unwrap_err();
+            assert!(format!("{err:#}").contains(&invalid));
+        }
         Ok(())
     }
 
@@ -1281,25 +1287,19 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
         }
     }
 
-    let total_routed_layers = catalog.routed_experts().layers;
+    let links = |onboard| admission::V41SparkLinks::for_placement(
+        catalog, onboard, args.resolved_decode_lanes(), args.resolved_decode_rows());
     let compute_spark_leftovers = |onboard_layers: usize| -> Result<Vec<u64>> {
         if spark_parts.is_empty() {
             return Ok(Vec::new());
         }
-        let spark_layers: Vec<usize> = (onboard_layers..total_routed_layers).collect();
+        let spark_layers: Vec<usize> = spark_expert_layers(catalog, onboard_layers).collect();
         let spark_io_bytes = if spark_layers.is_empty() {
             0
         } else {
             let geometry = catalog.routed_experts().geometry()?;
-            spark_model(
-                &catalog,
-                prefill.rows as u32,
-                u8::try_from(prefill.waves)?,
-                args.resolved_decode_lanes(),
-                args.resolved_decode_rows(),
-                catalog.nvfp4().is_some(),
-                args.peers.len(),
-            )?
+            spark_model_for_links(catalog, prefill.rows as u32, u8::try_from(prefill.waves)?,
+                links(onboard_layers), args.peers.len())?
             .ring_bytes(geometry)? as u64
         };
         admission::v41_spark_leftover_bytes(
@@ -1338,8 +1338,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
             &config,
             &headers,
             prefill,
-            admission::V41SparkLinks { active: onboard_layers < total_routed_layers, decode_lanes: args.resolved_decode_lanes(),
-                decode_rows: args.resolved_decode_rows(), bf16: catalog.nvfp4().is_some() },
+            links(onboard_layers),
             ranks,
             min_rtx_bytes,
             args.peers.len(),
@@ -1502,8 +1501,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
                 &config,
                 &headers,
                 prefill,
-                admission::V41SparkLinks { active: true, decode_lanes: args.resolved_decode_lanes(),
-                    decode_rows: args.resolved_decode_rows(), bf16: catalog.nvfp4().is_some() },
+                links(0),
                 ranks,
                 args.peers.len(),
                 context,

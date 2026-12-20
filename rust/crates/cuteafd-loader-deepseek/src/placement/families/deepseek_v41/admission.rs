@@ -1380,6 +1380,15 @@ pub fn map_vision_peers_to_spark_ranks(
     Ok(ranks)
 }
 
+/// V4.1 puts an ordered prefix of routed layers on RTX. RemoteArena and
+/// vision peers can remain connected even when the expert suffix is empty.
+pub fn spark_expert_layers(
+    catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+    onboard_layers: usize,
+) -> std::ops::Range<usize> {
+    onboard_layers..catalog.routed_experts().layers
+}
+
 /// The admitted ingress and decode links used by the host, Spark worker and RemoteArena.
 #[derive(Clone, Copy, Debug)]
 pub struct V41SparkLinks {
@@ -1391,6 +1400,20 @@ pub struct V41SparkLinks {
 }
 
 impl V41SparkLinks {
+    pub fn for_placement(
+        catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+        onboard_layers: usize,
+        decode_lanes: u8,
+        decode_rows: u32,
+    ) -> Self {
+        Self {
+            active: !spark_expert_layers(catalog, onboard_layers).is_empty(),
+            decode_lanes,
+            decode_rows,
+            bf16: catalog.nvfp4().is_some(),
+        }
+    }
+
     pub fn endpoints(self, prefill_rows: u32) -> Vec<cuteafd_core::SparkEndpoint> {
         use cuteafd_core::{SparkEndpoint, SparkIngress};
         let prefill = SparkEndpoint { ring_depth: None, capacity: prefill_rows, partial_reply_bytes: None,

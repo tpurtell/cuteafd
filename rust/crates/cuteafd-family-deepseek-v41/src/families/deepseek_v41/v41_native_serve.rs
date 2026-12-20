@@ -664,12 +664,12 @@ fn worker(
     admission::publish_engram_placement(&pool.host.engram_decision);
     cuteafd_bench::context::set_resolved("kv-pool-size", &pool.global_bytes.to_string());
     let usage = expert_usage(&lib, &args, pool.expert_usage.as_ref())?;
-    let remote_experts = pool.placement.onboard_layers < catalog.routed_experts().layers;
+    let remote_layers = admission::spark_expert_layers(&catalog, pool.placement.onboard_layers);
+    let remote_experts = !remote_layers.is_empty();
     let expert_world = if remote_experts { args.peers.len() } else { 0 };
     let spark_world = if remote_experts {
         let world = crate::shared::spark_topology::world(expert_world)?;
-        crate::shared::spark_topology::require_world(world, &catalog,
-            &(pool.placement.onboard_layers..catalog.routed_experts().layers).collect::<Vec<_>>())?;
+        crate::shared::spark_topology::require_world(world, &catalog, &remote_layers.collect::<Vec<_>>())?;
         lib.v41_compact_reducer()?.require_rank_count(world.topology().world_size() as u32)?;
         Some(world)
     } else { None };
@@ -1063,7 +1063,7 @@ fn worker(
         let completed = pending.wait_with_engram_admission()?;
         ensure_inactive_spark_engram_admission(&args.peers, completed)?;
     }
-    if local_layers < 40 {
+    if remote_experts {
         // The workers serve their layers now: open the sessions and start each
         // link's exchange worker using its admitted geometry.
         transport.bootstrap(catalog.nvfp4().is_some())?;

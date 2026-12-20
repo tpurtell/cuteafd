@@ -192,13 +192,15 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     let pool = cuteafd_loader_placement::placement::prepare_pool(facts)?;
     pool.validate_explicit()?;
     let context = shape.context_tokens;
-    let onboard = if spark_ranks == 0 { Onboard::Layers(40) }
-        else { options.resolve_onboard(40).unwrap_or(Onboard::Auto) };
-    let active = !matches!(onboard, Onboard::Layers(40));
+    let routed = catalog.routed_experts().layers;
+    let onboard = if spark_ranks == 0 { Onboard::Layers(routed) }
+        else { options.resolve_onboard(routed).unwrap_or(Onboard::Auto) };
+    // Probe Auto with every expert remote, then price the solved suffix below.
+    let probe_layers = onboard.layers(routed).unwrap_or(0);
     let mut working = SparkWorkingSet { rtx_layers: Vec::new(),
-        spark_layers: if active { (0..40).collect() } else { Vec::new() },
+        spark_layers: admission::spark_expert_layers(catalog, probe_layers).collect(),
         spark_ranks, prefill_lanes: slots as u64 };
-    let links = admission::V41SparkLinks { active, decode_lanes: lanes, decode_rows: options.decode_rows, bf16: catalog.nvfp4().is_some() };
+    let links = admission::V41SparkLinks::for_placement(catalog, probe_layers, lanes, options.decode_rows);
     let endpoints = match links.endpoints(u32::try_from(rows)?).as_slice() {
         [d, p] => SparkLinks::Split([*d, *p]),
         [d, e, p] => SparkLinks::DualDecode([*d, *e, *p]),
@@ -345,7 +347,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
             replicated: false,
             spark_ranks,
             onboard_minimum,
-            onboard_counts: onboard.layers(40).map(|layers| vec![layers]),
+            onboard_counts: onboard.layers(routed).map(|layers| vec![layers]),
             experts: experts.clone(),
             workspace: workspace.clone(),
             owners: owners_vec,
@@ -424,7 +426,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         if spark_ranks == 0 {
             return Ok(Vec::new());
         }
-        let spark_layers: Vec<usize> = (onboard_layers..40).collect();
+        let spark_layers: Vec<usize> = admission::spark_expert_layers(catalog, onboard_layers).collect();
         let spark_capacity_parts = options.spark_capacity_parts(spark_ranks);
         let spark_io_bytes = if spark_layers.is_empty() {
             0
@@ -465,7 +467,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
             &checkpoint.config,
             &header_refs,
             prefill_shape,
-            admission::V41SparkLinks { active: onboard_layers < 40, ..links },
+            admission::V41SparkLinks::for_placement(catalog, onboard_layers, lanes, options.decode_rows),
             ranks,
             min_rtx_bytes,
             spark_ranks,
