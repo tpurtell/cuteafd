@@ -173,3 +173,103 @@ def test_a_drafter_takes_the_mix_under_its_own_unit_name_and_roles_come_from_the
     assert {row.part for row in matrices if row.unit == "layer-01"} == {"up_proj", "down_proj"}
     split = Split((3, 4), 3.5, matrices, WHOLE)
     assert list(split.layers) == ["layer-00", "mtp", "layer-01"] and split.raised("mtp") == 6
+
+
+# FITQ 2.0: one to three widths, each layer at exactly its target (``allocate.Ladder``).
+from fractions import Fraction  # noqa: E402
+
+from mcq.allocate import Ladder  # noqa: E402
+
+
+def laddered(matrices, relative, widths, target, energy=lambda layer, expert: 1.0,
+             uses=lambda layer, expert: 10 ** 9):
+    """Every layer's widths, each from its own numbers only, read back through ``check``."""
+    ladder, out = Ladder(widths, target, matrices, book(*widths)), {}
+    for layer, members in ladder.layers.items():
+        experts = {row.expert for row in members}
+        out |= ladder.check(layer, ladder.choose(layer, {row.name: relative(row) for row in members},
+                                                 {expert: energy(layer, expert) for expert in experts},
+                                                 {expert: uses(layer, expert) for expert in experts}))
+    return ladder, out
+
+
+def uneven(row):
+    return 1.0 + (7 * row.expert + 13 * len(row.part) + 3 * int(row.unit[-2:])) % 97
+
+
+@pytest.mark.parametrize("widths, target", [((1.25, 1.75, 2), 1.5), ((2.5, 3.5, 4.5), 3.25), ((2.5, 3.5, 4.5), 3.5),
+                                            ((2.5, 3.5, 4.5), 4), ((3, 3.5, 4), 3.625), ((0.5, 1), 0.75),
+                                            ((2.5, 3.5), 3), ((3.5, 4.5), 4)])
+@pytest.mark.parametrize("experts, parts", [(16, PARTS), (20, PARTS), (32, PARTS), (16, ("up_proj", "down_proj"))])
+def test_a_ladder_meets_its_target_exactly_in_every_layer(widths, target, experts, parts):
+    matrices = rows(experts=experts, parts=parts)
+    ladder, got = laddered(matrices, uneven, widths, target)
+    for layer in range(2):
+        members = [row for row in matrices if row.unit == unit(layer)]
+        assert sum(Fraction(str(got[row.name])) for row in members) == Fraction(str(target)) * len(members)
+    assert all(got[row.name] == got[row.name.replace("gate_proj", "up_proj")] for row in matrices
+               if row.part == "gate_proj")
+    assert ladder.layout().keys() == got.keys()
+
+
+def test_three_widths_are_chosen_by_error_drop_per_bit():
+    """Louder experts never take less; with equal scores every unit takes its first step before any takes a second (a
+    unit's next step is worth less per bit than its last, 2^-2b)."""
+    matrices = rows(layers=1, experts=32)
+    _, got = laddered(matrices, lambda row: 2.0 ** (row.expert / 4), (1.25, 1.75, 2), 1.5)
+    by_expert = {expert: {got[row.name] for row in matrices if row.expert == expert} for expert in range(32)}
+    assert all(len(widths) == 1 for widths in by_expert.values())         # the score is the expert's: one width each
+    order = [next(iter(by_expert[expert])) for expert in range(32)]
+    assert order == sorted(order) and {1.25, 1.75, 2} == set(order)        # louder experts never take less
+    _, flat = laddered(matrices, lambda row: 1.0, (1.25, 1.75, 2), 1.5)
+    assert sorted(flat.values()) == [1.25] * 48 + [1.75] * 48              # 0.25 bits over 96 matrices: 48 half steps
+
+
+def test_two_widths_choose_what_the_split_chooses():
+    """The ladder with two widths is the two-width rule: the same matrices take the upper width."""
+    for experts, target in ((16, 3.5), (18, 3.5), (256, 3.25), (2, 3.5)):
+        matrices = rows(experts=experts)
+        _, got = laddered(matrices, uneven, (3, 4), target)
+        assert {name for name, bits in got.items() if bits == 4} == raised(matrices, uneven, target=target)
+
+
+def test_a_ladder_repairs_a_layer_greedy_leaves_short():
+    """Pairs first by score fill all but one matrix of the budget while every down is taken: one down gives its step back
+    and the best pair takes its own."""
+    matrices = rows(layers=1, experts=2)                                   # six matrices, three bits above 3
+    names = lambda got: sorted(name.split("experts.")[1] for name, bits in got.items() if bits == 4)
+    _, got = laddered(matrices, lambda row: 3.0 + row.expert if row.part == "down_proj" else 1.0, (3, 4), 3.5)
+    assert names(got) == ["0.gate_proj", "0.up_proj", "1.down_proj"]
+
+
+def test_one_width_takes_it_everywhere_and_needs_no_score():
+    ladder = Ladder((3.5,), 3.5, rows(), book(3.5))
+    assert set(ladder.choose(unit(0), {}, {}, {}).values()) == {3.5} and set(ladder.layout().values()) == {3.5}
+
+
+def test_impossible_ladders_are_refused():
+    for widths, target, match in (((2, 3, 4, 5), 3.5, "one to 3"), ((3, 2.5), 2.75, "lowest first"),
+                                  ((3, 3), 3, "lowest first"), ((3, 4), 3, "does not lie between"),
+                                  ((3.5,), 3, "does not lie between"), ((2.5, 3.5, 4.5), 4.5, "does not lie between")):
+        with pytest.raises(ValueError, match=match):
+            Ladder(widths, target, rows(), book(2, 2.5, 3, 3.5, 4, 4.5, 5))
+    with pytest.raises(ValueError, match="no widths"):
+        Ladder((3, 4), 3.5, rows(), book(3))
+    with pytest.raises(ValueError, match="whole number of steps"):
+        Ladder((3, 4), 3.5, rows(experts=1, parts=PARTS[:2]), WHOLE)          # one pair: one bit or none
+    with pytest.raises(ValueError, match="whole number of steps"):
+        Ladder((3, 4), 3.01, rows(experts=16), WHOLE)
+
+
+def test_ladder_widths_are_held_to_the_target():
+    ladder = Ladder((2.5, 3.5, 4.5), 3.5, rows(), book(2.5, 3.5, 4.5))
+    widths = {name: bits for name, bits in ladder.layout().items() if ".layers.1." in name}
+    assert ladder.check(unit(1), widths) == widths
+    name = lambda expert, part: f"model.layers.1.mlp.experts.{expert}.{part}"
+    flat = {key: 3.5 for key in widths}
+    assert ladder.check(unit(1), flat) == flat                             # one width at the target is a valid choice
+    for changed in (flat | {name(0, "down_proj"): 4.5},                    # over the target
+                    flat | {name(0, "gate_proj"): 2.5, name(0, "down_proj"): 4.5},    # gate and up apart
+                    flat | {name(0, "down_proj"): 3}):                     # not a ladder width
+        with pytest.raises(ValueError, match="at a mean of 3.5"):
+            ladder.check(unit(1), changed)

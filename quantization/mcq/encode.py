@@ -24,6 +24,7 @@ import threading
 import time
 from typing import Any, Protocol
 
+import numpy
 import torch
 
 from . import fork, profiles, rotation as rotating
@@ -212,6 +213,110 @@ class ForkCodec:
             valid.logical_and_(torch.isfinite(chunk).all())
         torch._assert_async(valid, f"nonfinite serialized {self.name} reconstruction")
         return restored
+
+
+class Fitq2Codec:
+    """The FITQ 2.0 codebook (``fitq2``, #1030) through the pinned fork's 2.0 encoder (C2 #1035): every matrix at 128 x 128
+    rotations, the row scales always refit, beam ``FITQ_BEAM``. ``packed`` holds the fork's ``LinearRecord`` as tensors
+    (``streams`` or ``q``, ``s_row``, ``sign_in``, ``out_signs`` as int32 bit views of their uint32 words, and
+    ``dead_outputs`` when there are any), so the pass shares and records it like any encode; ``fitq2.Writer`` reads it back.
+
+    Input signs come from the matrix's sign group (``L<l>.in.<stack>.k<K>``, ``bind``): every matrix of a group draws the
+    same vector from the group's name, so an encode depends on no package and serves every package that takes its code.
+    ``codebook`` is the fork's FITQ registry entry, for ``predict``, which prepares a matrix as that codebook does."""
+
+    name = "fitq2"
+    fork_codebook = "fitq"
+
+    def __init__(self, *, seed=SEED, sigma=SIGMA):
+        from . import fitq2
+        self.seed, self.sigma = seed, sigma
+        self.codebook = fork.codebook(self.fork_codebook)
+        self.options = {"fitq_keep": FITQ_BEAM}
+        self.rotation = rotating.NARROW
+        self._widths = {**{row["bits"]: name for name, row in fitq2.CODES.items()},
+                        fitq2.CORE_CODES["plain8"]: "plain8"}
+        self._groups = {}
+
+    def bind(self, plans):
+        """The sign group of every planned matrix, by module name; every package's plan must agree."""
+        groups = {}
+        for plan in plans:
+            for record, group in plan.sign_of.items():
+                if groups.setdefault(record.removesuffix(".weight"), group) != group:
+                    raise ValueError(f"{record}: the packages of one pass put it in different sign groups")
+        self._groups = groups
+
+    def supports(self, bits):
+        return bits in self._widths
+
+    def code(self, bits):
+        if bits not in self._widths:
+            raise ValueError(f"FITQ 2.0 has no code at {bits} bits: {sorted(self._widths)}")
+        return self._widths[bits]
+
+    def widths(self, name, weight):
+        return (rotating.BASE, rotating.BASE)
+
+    def _spec(self, weight, raw, bits, name):
+        # A matrix outside the bound plans (the layer probe's, beyond a pilot) writes nothing: its own name serves.
+        return dict(weight=weight, H_data=raw, code=self.code(bits), seed=self.seed, sigma_reg=self.sigma,
+                    keep=FITQ_BEAM, sign_in_key=self._groups.get(name, name))
+
+    def _result(self, name, raw, bits, record, metrics):
+        """``(packed, record)`` of one encode, held to the same calibrated contract as every other codebook's."""
+        if (metrics.get("quantizer_path") != "hessian_ldlq" or metrics.get("hessian_metric_status") != "ok"
+                or metrics.get("hessian_sample_count") != raw["count"]
+                or metrics.get("hessian_transform_compute_dtype") != "torch.float64"):
+            raise ValueError(f"{name}: the FITQ 2.0 encode did not use calibrated FP64-congruence LDLQ")
+        error = metrics.get("hessian_weighted_relative_error")
+        if isinstance(error, bool) or not isinstance(error, (int, float)):
+            raise ValueError(f"{name}: the FITQ 2.0 encode reports no relative error")
+        if record.code != self.code(bits):
+            raise ValueError(f"{name}: the fork encoded {record.code}, not {self.code(bits)}")
+
+        def words(value):
+            return torch.from_numpy(numpy.ascontiguousarray(value, dtype="<u4").view(numpy.int32).copy())
+
+        packed = dict(s_row=torch.from_numpy(numpy.ascontiguousarray(record.s_row, dtype="<f4").copy()),
+                      sign_in=words(record.sign_in), out_signs=words(record.out_signs))
+        if record.code == "plain8":
+            packed["q"] = torch.from_numpy(numpy.ascontiguousarray(record.q, dtype=numpy.uint8).copy())
+        else:
+            packed["streams"] = words(record.streams)
+        if record.dead_outputs:
+            packed["dead_outputs"] = torch.tensor(record.dead_outputs, dtype=torch.int64)
+        metrics = {key: value for key, value in metrics.items() if key != "reconstruction"}
+        return packed, dict(metrics, side=1, codebook=self.name, code=record.code, effort=record.effort,
+                            hessian_rows=raw["count"], identity_rows=raw.get("identity_rows", 0))
+
+    def encode(self, weight, raw, bits, device, *, name=None):
+        encoder = fork.fork_module("exllamav3.modules.quant.exl3_lib.fitq2")
+        with _open_encode([name], bits):
+            spec = self._spec(weight, raw, bits, name)
+            record, metrics = encoder.encode_projection(spec.pop("weight"), spec.pop("H_data"), spec.pop("code"),
+                                                        device=str(device), **spec)
+        return self._result(name, raw, bits, record, metrics)
+
+    def encode_many(self, items, bits, device, *, names=None):
+        """The fork's ``encode_projections``: bit-identical to ``encode`` in order, same-shape projections in lockstep."""
+        items = list(items)
+        names = [None] * len(items) if names is None else list(names)
+        if len(names) != len(items):
+            raise ValueError(f"{len(names)} names for {len(items)} projections")
+        encoder = fork.fork_module("exllamav3.modules.quant.exl3_lib.fitq2")
+        kind = (self.name, 0, tuple(sorted({tuple(weight.shape) for weight, _ in items})))
+        with _open_encode(names, bits, batch=len(items), kind=kind):
+            results = encoder.encode_projections([self._spec(weight, raw, bits, name)
+                                                  for (weight, raw), name in zip(items, names)],
+                                                 device=str(device), max_batch=EXPERT_BATCH)
+        if len(results) != len(items):
+            raise ValueError(f"the FITQ 2.0 encoder returned {len(results)} encodes for {len(items)}")
+        return [self._result(name, raw, bits, record, metrics)
+                for (_, raw), name, (record, metrics) in zip(items, names, results)]
+
+    def reconstruct(self, packed, shape, device):
+        raise ValueError("a FITQ 2.0 matrix is read back from its package (verify.heldout_fitq2)")
 
 
 @dataclass

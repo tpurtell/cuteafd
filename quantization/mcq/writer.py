@@ -544,6 +544,10 @@ class Writer:
                 raise ValueError(f"{name}.{suffix} is {actual}{list(tensor.shape)}, planned {dtype}{shape}")
             self._append(unit, self.plan.entries[kind, f"{name}.{suffix}"], tensor_bytes(tensor))
 
+    def decide(self, widths):
+        """A mix's widths of one layer (``{module: bits}``)."""
+        self.plan.decide(widths)
+
     def core(self, unit, name, packed, metrics):
         if tuple(packed) != self.plan.modules[name].bits:
             raise ValueError(f"{name} was encoded at {tuple(packed)}, planned {self.plan.modules[name].bits}")

@@ -574,8 +574,7 @@ def test_recipe_core_code_and_package_names(tmp_path):
     source = SimpleNamespace(repo="Qwen/Qwen4-35B-A3B", revision="r")
     rows = cli.packages(loaded, source, tmp_path / "root")
     assert [row.name for row in rows] == ["Qwen4-35B-A3B-FITQ2-K4"]
-    with pytest.raises(RuntimeError, match="FITQ 2.0 encoder"):
-        rows[0].codec()
+    assert rows[0].codec().name == "fitq2" and rows[0].codec().supports(3.5) and not rows[0].codec().supports(3.25)
     for bad, match in ((dict(widths="[6]"), "core_widths"), (dict(extra='rotation = "wide"'), "rotation 128"),
                        (dict(extra="refit_scales = 1"), "refit"), (dict(codebooks='["fitq2", "mul1"]'), "no other"),
                        (dict(extra='core_code = "fq4"'), "core_code is one of"),

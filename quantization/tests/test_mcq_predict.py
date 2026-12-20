@@ -70,6 +70,15 @@ def test_the_prediction_is_the_error_of_noise_through_the_factor(name, mode):
     assert all(.6 < ratio < 1.05 for ratio in found) and max(found) / min(found) < 1.1, found
 
 
+def test_fitq2_predicts_as_the_forks_fitq_at_128():
+    """The FITQ 2.0 codec prepares a matrix as the fork's FITQ registry entry at 128 x 128: the same prediction."""
+    weight, raw = problem(0)
+    fitq = encode.ForkCodec("fitq")
+    assert encode.Fitq2Codec().widths("experts.0.up_proj", weight) == fitq.widths("experts.0.up_proj", weight)
+    assert predict.predict(encode.Fitq2Codec(), weight, raw, 3, "cpu", name="experts.0.up_proj") == predict.predict(
+        fitq, weight, raw, 3, "cpu", name="experts.0.up_proj")
+
+
 def test_a_hessian_without_energy_is_refused():
     weight, raw = problem(0)
     with pytest.raises(ValueError):

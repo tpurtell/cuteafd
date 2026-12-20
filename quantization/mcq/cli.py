@@ -62,7 +62,11 @@ RECIPE_KEYS = ("adapter", "source", "codebooks", "expert_bits", "core_widths", "
 # mean; a matrix is encoded once per width that any of them gives it.
 # And ``core_code`` (#1030), for the ``fitq2`` codebook only: the FITQ 2.0 code of the quantized core, ``fq6`` (the
 # default) or ``plain8``. A FITQ 2.0 package has no MC views: ``core_widths`` stays ``[]``, rotations are 128 x 128,
-# and FITQ always refits; the recipe names no other codebook.
+# and FITQ always refits; the recipe names no other codebook. Its ``expert_widths`` entries take one to three widths and
+# make one package each from the one pass, ``expert_target`` one number or one per entry, for example
+# ``expert_widths = [[2.5, 3.5], [3.5, 4.5], [3.5]]`` with ``expert_target = [3, 4, 3.5]``: -FITQ2-3bpw, -FITQ2-4bpw and
+# -FITQ2-K3.5. Each mix is chosen in every layer at exactly its target (``allocate.Ladder``); each (matrix, code) and the
+# core are encoded once for every package that takes them; every finished package runs ``verify-fitq2``.
 OPTIONAL_KEYS = ("refit_scales", "long_context", "rotation", "expert_widths", "expert_target", "core_code")
 LONG_CONTEXT = ("full", "windowed")
 
@@ -130,7 +134,9 @@ class Recipe:
         allowed = {field.name for field in fields(NumericContract)}
         if not isinstance(numerics, dict) or not {"covariance", "host_class"} <= numerics.keys() <= allowed:
             raise ValueError(f"[numerics] pins covariance and host_class, and may pin {sorted(allowed)}")
-        if mix is not None:
+        if core_code is not None:
+            mix, target = _fitq2_outputs(mix, target)
+        elif mix is not None:
             pairs = mix if isinstance(mix, list) and mix and all(isinstance(pair, list) for pair in mix) else [mix]
             if (not all(isinstance(pair, list) and len(pair) == 2 and all(map(naming.is_width, pair))
                         and pair[0] < pair[1] for pair in pairs) or len({tuple(pair) for pair in pairs}) != len(pairs)
@@ -156,7 +162,8 @@ class Recipe:
         return NumericContract(**self.numerics)
 
     def variants(self):
-        """(codebook, expert width) of each package, in recipe order; two widths count as their target."""
+        """(codebook, expert width) of each package, in recipe order; two widths count as their target. A FITQ 2.0
+        recipe's ``expert_widths`` name its packages (``packages``)."""
         bits = self.expert_bits if self.expert_widths is None else self.expert_target
         return [_variant(entry, bits) for entry in self.codebooks]
 
@@ -169,8 +176,9 @@ class Recipe:
                     **({"refit_scales": self.refit_scales} if self.refit_scales else {}),
                     **({"rotation": self.rotation} if self.rotation != "128" else {}),
                     **({"core_code": self.core_code} if self.core_code else {}),
-                    **({"expert_widths": list(map(list, self.expert_widths)), "expert_target": self.expert_target}
-                       if self.expert_widths else {}))
+                    **({"expert_widths": list(map(list, self.expert_widths)),
+                        "expert_target": list(self.expert_target) if isinstance(self.expert_target, tuple)
+                        else self.expert_target} if self.expert_widths else {}))
 
 
 def _core_code(codebooks, core_code, widths, rotation, refit):
@@ -189,6 +197,49 @@ def _core_code(codebooks, core_code, widths, rotation, refit):
     if not isinstance(core_code, str) or core_code not in fitq2.CORE_CODES:
         raise ValueError(f"core_code is one of {', '.join(fitq2.CORE_CODES)}")
     return core_code
+
+
+def _fitq2_outputs(mix, target):
+    """A FITQ 2.0 recipe's packages from ``expert_widths`` and ``expert_target``: each entry is one to three widths, the
+    lowest first, and makes one package; ``expert_target`` is one number for every entry of several widths, or a list
+    with one per entry. One width is a plain package at that width (its target is its width, ``-FITQ2-K<width>``);
+    several are a mix at exactly the target in every layer (``-FITQ2-<bpw>bpw``). Two widths without a target take the
+    mean of the two. Returns (entries, targets) as tuples."""
+    if mix is None:
+        if target is not None:
+            raise ValueError("expert_target needs expert_widths")
+        return None, None
+    entries = mix if isinstance(mix, list) and mix and all(isinstance(entry, list) for entry in mix) else [mix]
+    if not all(isinstance(entry, list) and 1 <= len(entry) <= allocate.MAX_CODES and all(map(naming.is_width, entry))
+               and entry == sorted(set(entry)) for entry in entries):
+        raise ValueError(f"expert_widths of a fitq2 recipe: one to {allocate.MAX_CODES} widths, the lowest first, or a "
+                         "list of such entries, one package each")
+    if isinstance(target, list):
+        if len(target) != len(entries):
+            raise ValueError(f"expert_target has {len(target)} numbers for {len(entries)} entries of expert_widths")
+        targets = list(target)
+    elif target is None:
+        if any(len(entry) > 2 for entry in entries):
+            raise ValueError("expert_widths of three widths need an expert_target")
+        targets = [None] * len(entries)
+    else:
+        targets = [target] * len(entries)
+    out = []
+    for entry, bits in zip(entries, targets):
+        if len(entry) == 1:
+            bits = entry[0] if bits is None or not isinstance(target, list) else bits
+            if bits != entry[0]:
+                raise ValueError(f"a package of one width takes that width: {entry} at {bits!r}")
+        else:
+            bits = sum(entry) / 2 if bits is None else bits
+            if type(bits) not in (int, float) or not entry[0] < bits < entry[-1]:
+                raise ValueError(f"expert_target is a number between the widths of {entry}, not {bits!r}")
+        out.append(int(bits) if bits == int(bits) else float(bits))
+    names = [(len(entry) > 1, bits) for entry, bits in zip(entries, out)]
+    if len(set(names)) != len(names):
+        raise ValueError("two entries of expert_widths name the same package: one mix per target, one plain package "
+                         "per width")
+    return tuple(map(tuple, entries)), tuple(out)
 
 
 def _variant(entry, bits):
@@ -212,8 +263,7 @@ class Package:
     def codec(self, refit_scales=0):
         from . import encode, fitq2
         if self.codebook == fitq2.CODEBOOK:
-            raise RuntimeError("the fitq2 codebook needs the fork's FITQ 2.0 encoder and its LinearRecord hand-over "
-                               "(#1035); MCQ's package writer is quantization/mcq/fitq2.py")
+            return encode.Fitq2Codec()
         return encode.ForkCodec(self.codebook, refit_scales=0 if self.refit is None else refit_scales,
                                 rotation=self.rotation)
 
@@ -231,6 +281,14 @@ def packages(recipe, source, root):
     policy = rotating.NARROW if recipe.rotation == rotating.NARROW.mode else rotating.for_recipe(
         recipe.rotation, adapters.load(recipe.adapter)(source, [], **_options(recipe)))
     rows = []
+    if recipe.core_code is not None and recipe.expert_widths is not None:
+        codebook = recipe.codebooks[0]
+        for widths, bits in zip(recipe.expert_widths, recipe.expert_target):
+            mixed = widths if len(widths) > 1 else None
+            name = naming.package_name(source.repo, codebook, bits, mc=False, widths=mixed)
+            rows.append(Package(codebook, bits, name, recipe.output / name, Path(root) / "packages" / name, None,
+                                policy, mixed))
+        return rows
     for codebook, bits in recipe.variants():
         if policy != rotating.NARROW and not fork.codebook(codebook).states_rotation:
             raise ValueError(f"rotation = \"{recipe.rotation}\" needs a codebook that states its rotation; "
@@ -344,6 +402,10 @@ def _output_key(recipe, package):
     when that differs from the recipe's (two packages of one codebook) or the widths of a mix, and ``-refit`` for the
     refitted one of a pair."""
     key = package.codebook
+    if recipe.core_code is not None and recipe.expert_widths is not None:
+        # Every package of a FITQ 2.0 pass by its widths, and a mix by its target too (mixes of the same widths).
+        key += f"-k{'-'.join(map(naming.width_tag, package.widths or (package.expert_bits,)))}"
+        return key + (f"m{naming.width_tag(package.expert_bits)}" if package.widths else "")
     if package.widths is not None:
         key += f"-k{'-'.join(map(naming.width_tag, package.widths))}"
     elif package.expert_bits != recipe.expert_bits:
@@ -371,6 +433,30 @@ def _plan(recipe, adapter, codebook, widths=None):
         raise ValueError(f"core widths {list(recipe.core_widths)} but the adapter plans "
                          f"{'no' if plan.plain else 'a'} quantized core")
     return plan
+
+
+def _package_plans(recipe, adapter_class, source, adapter, units, rows, codecs):
+    """Every package's file plan, and its split of routed-expert widths (None: one width), by package name. A FITQ 2.0
+    pass with any mix gives every package a ``Ladder``, a plain one too (one width): the pass then chooses and encodes
+    every layer once for all of them."""
+    from . import fitq2
+    if recipe.core_code is None:
+        plans = {row.name: _plan(recipe, _planned(adapter_class, source, recipe, adapter, units, row.expert_bits),
+                                 codecs[row.codebook].codebook, row.widths) for row in rows}
+        return plans, {name: plan.mix for name, plan in plans.items()}
+    mixed = any(row.widths for row in rows)
+    matrices = allocate.matrices(adapter) if mixed else None
+    plans, splits = {}, {}
+    for row in rows:
+        codec = codecs[row.codebook]
+        splits[row.name] = allocate.Ladder(row.widths or (row.expert_bits,), row.expert_bits, matrices, codec) \
+            if mixed else None
+        subject = adapter if row.widths or row.expert_bits == recipe.expert_bits else adapter_class(
+            source, [], units=units, **_options(recipe, row.expert_bits))
+        plans[row.name] = fitq2.Plan.from_adapter(subject, core_code=recipe.core_code,
+                                                  mix=splits[row.name] if row.widths else None)
+    codecs[fitq2.CODEBOOK].bind(plans.values())
+    return plans, splits
 
 
 def _identity(recipe, root, source, adapter, **scope):
@@ -415,18 +501,21 @@ def audit(recipe, root, *, layers=None):
     adapter = adapter_class(source, prompts, units=scope, **_options(recipe))
     report = adapter.audit()
     rows = {}
-    for package in packages(recipe, source, root):
-        plan = _plan(recipe, _planned(adapter_class, source, recipe, adapter, scope, package.expert_bits),
-                     package.codec().codebook, package.widths)
+    listed = packages(recipe, source, root)
+    plans, _ = _package_plans(recipe, adapter_class, source, adapter, scope, listed,
+                              {package.codebook: package.codec() for package in listed})
+    for package in listed:
+        plan = plans[package.name]
         stacks = {}
         for filename in plan.files:
-            row = stacks.setdefault(plan.stacks[filename], dict(files=0, bytes=0))
+            row = stacks.setdefault((plan.group if recipe.core_code else plan.stacks)[filename], dict(files=0, bytes=0))
             row["files"] += 1
             row["bytes"] += plan.sizes[filename]
         rows[package.name] = dict(codebook=package.codebook, expert_bits=package.expert_bits,
                                   output=str(package.output), repo=package.repo,
                                   output_bytes=plan.total_bytes, stacks=stacks)
-    report.update(kind="plain" if plan.plain else "mc", views=list(plan.views), packages=rows,
+    kind = "fitq2" if recipe.core_code else "plain" if plan.plain else "mc"
+    report.update(kind=kind, views=[] if recipe.core_code else list(plan.views), packages=rows,
                   output_bytes=sum(row["output_bytes"] for row in rows.values()),
                   working_set=adapter.working_set(profiles.profile(recipe.contract().host_class).workers)
                   if prompts else None)
@@ -452,15 +541,17 @@ def _pass(recipe, root, source, scope):
     return records, manifest, rows, codecs, adapter
 
 
-def _outputs(recipe, rows, codecs, sinks):
-    """The pass's outputs. Only one with a sink is a mix: the probe writes nothing and runs every layer at one width."""
+def _outputs(recipe, rows, codecs, sinks, splits=None):
+    """The pass's outputs. Only one with a sink is a mix (``splits``, by package name): the probe writes nothing and runs
+    every layer at one width."""
     from . import calibrate
     if not sinks and recipe.expert_widths is not None:
         rows = rows[:1]
     return [calibrate.Output(codecs[row.codebook], sinks.get(row.name),
-                             expert_bits=row.expert_bits if recipe.expert_widths is None else recipe.expert_bits,
+                             expert_bits=row.expert_bits if recipe.expert_widths is None or not row.widths and sinks
+                             else recipe.expert_bits,
                              name=_output_key(recipe, row), scales={None: None, False: "plain", True: "refit"}[row.refit],
-                             mix=sinks[row.name].plan.mix if row.name in sinks else None)
+                             mix=(splits or {}).get(row.name) if row.name in sinks else None)
             for row in rows]
 
 
@@ -544,6 +635,7 @@ def _admit(journal, adapter, plans, read_plan, profile, workers, recipe, root, d
     return room - boundary * beside, in_memory, beside
 
 
+FITQ2_RECEIPT = "verify-fitq2.json"      # under a package's receipts: the run's verify-fitq2 report
 BOUNDARY_RECORDS = 6       # device bytes of one record's way through ``finish``, in its own size at the boundary
 # Twice the 5.8 GiB by which real Qwen4 layers peaked above the plan (30.2 GiB allocated, 24.4 planned; one width, 4 workers,
 # 2026-12-17): the plan counts the bank, the Hessians and the weights, not what an encode needs while it runs. The other half is
@@ -653,7 +745,8 @@ def _code_record(codec, plan):
 
 def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_memory, acquire):
     import torch
-    from . import adapters, calibrate, encode, heldout, journal as journaling, reply_ref, verify as verifying, writer
+    from . import (adapters, calibrate, encode, fitq2, fitq2_verify, heldout, journal as journaling, reply_ref,
+                   verify as verifying, writer)
     root = Path(root).resolve()
     adapter_class, source = adapters.load(recipe.adapter), _source(recipe)
     scope = _pilot(adapter_class, source, recipe, layers)
@@ -661,8 +754,8 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
     adapter.audit()
     contract = recipe.contract()
     profile = profiles.profile(contract.host_class)
-    plans = {row.name: _plan(recipe, _planned(adapter_class, source, recipe, adapter, scope, row.expert_bits),
-                             codecs[row.codebook].codebook, row.widths) for row in rows}
+    plans, splits = _package_plans(recipe, adapter_class, source, adapter, scope, rows, codecs)
+    fitq = recipe.core_code is not None
     identity = _identity(recipe, root, source, adapter, units=adapter.units())
     provenance = dict(schema="cuteafd-mcq-v1", identity=journaling.digest(identity),
                       source=dict(repo=source.repo, revision=source.revision), fork=identity["fork"],
@@ -670,22 +763,29 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
                       components=manifest["components"], corpus_manifest_xxh3_128=identity["corpus"],
                       activations=calibrate.ACTIVATIONS, tool=tool_commit(),
                       **({} if gpu_memory is None else {"gpu_memory": gpu_memory}))
-    sums = None if plans[rows[0].name].plain else reply_ref.LayerSums(root / "reply-ref/layers",
-                                                                      reply_ref.decoder_units(adapter))
+    sums = None if not fitq and plans[rows[0].name].plain else reply_ref.LayerSums(root / "reply-ref/layers",
+                                                                                   reply_ref.decoder_units(adapter))
     # Resolved before layer 0: the sidecar of a complete pass names its producer.
     commit = reply_ref.producer_commit((provenance["tool"] or {}).get("commit")) if sums and adapter.complete else None
     acquire(create=True)
     files = [f"{row.name}/{filename}" for row in rows for filename in plans[row.name].files]
     journal = journaling.Journal(root / "journal", recipe.output, identity, files)
-    sinks = {row.name: writer.Writer(journal, plans[row.name], adapter,
-                                     codecs[row.codebook].codebook, directory=row.name,
-                                     provenance=dict(provenance, codebook=row.codebook, expert_bits=row.expert_bits,
-                                                     **_code_record(codecs[row.codebook], plans[row.name]),
-                                                     **({} if row.refit is None else {"scale_refit": row.refit}),
-                                                     **({k: v for k, v in codecs[row.codebook].options.items()
-                                                         if k == "fitq_keep"})))
-             for row in rows}
-    mix = plans[rows[0].name].mix
+    if fitq:
+        sinks = {row.name: fitq2.Writer(journal, plans[row.name], adapter, directory=row.name,
+                                        provenance=dict(provenance, codebook=row.codebook, expert_bits=row.expert_bits,
+                                                        fitq_keep=codecs[row.codebook].options["fitq_keep"],
+                                                        **({"expert_widths": list(row.widths)} if row.widths else {})))
+                 for row in rows}
+    else:
+        sinks = {row.name: writer.Writer(journal, plans[row.name], adapter,
+                                         codecs[row.codebook].codebook, directory=row.name,
+                                         provenance=dict(provenance, codebook=row.codebook, expert_bits=row.expert_bits,
+                                                         **_code_record(codecs[row.codebook], plans[row.name]),
+                                                         **({} if row.refit is None else {"scale_refit": row.refit}),
+                                                         **({k: v for k, v in codecs[row.codebook].options.items()
+                                                             if k == "fitq_keep"})))
+                 for row in rows}
+    mix = next((split for split in splits.values() if split is not None), None)
     read_plan = [group for unit in adapter.units() if unit not in journal.sealed
                  for group in calibrate.read_plan(adapter, unit, mix=mix)]
     workers = profile.workers if workers is None else workers
@@ -701,8 +801,10 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
         if unit in carried.first:
             # A miss ends the run with the unit still open.
             journal.event("heldout", unit=unit, rows={
-                row.name: verifying.heldout(adapter, plans[row.name], codecs[row.codebook], row.output, root / "heldout",
-                                            device=device, units=[unit]) for row in rows})
+                row.name: verifying.heldout_fitq2(adapter, plans[row.name], row.output, root / "heldout", device=device,
+                                                  units=[unit]) if fitq else
+                verifying.heldout(adapter, plans[row.name], codecs[row.codebook], row.output, root / "heldout",
+                                  device=device, units=[unit]) for row in rows})
 
     try:
         if sums is not None:
@@ -717,7 +819,7 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
                 lambda progress: _stop_stalled(journal, progress), overdue=encode.overdue,
                 on_overdue=lambda progress, late: _stop_overdue(journal, progress, late))
             with source.open(read_plan, root / "prefetch", pin=profile.pin) as prefetcher:
-                calibrate.CausalPass(adapter, prefetcher, journal, _outputs(recipe, rows, codecs, sinks),
+                calibrate.CausalPass(adapter, prefetcher, journal, _outputs(recipe, rows, codecs, sinks, splits),
                                      contract=contract, profile=profile, device=device, workers=workers,
                                      witness=witness, hooks=dict(hooks or {}, seal=seal),
                                      reply_ref=sums, carried=carried, mix_room=room,
@@ -734,6 +836,13 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
                                                    expert_bits=row.expert_bits,
                                                    repo=row.repo, receipts=str(row.receipts))
                                     for row in rows})
+            if fitq:
+                # Fail closed: a package that does not verify ends the run before run.json says it is complete.
+                for row in rows:
+                    report = fitq2_verify.verify(row.output, name=row.name, fork_decode=fitq2_verify.fork_decoder())
+                    row.receipts.mkdir(parents=True, exist_ok=True)
+                    journaling.atomic_json(row.receipts / FITQ2_RECEIPT, report)
+                    result["packages"][row.name]["verify_fitq2"] = report["status"]
         journaling.atomic_json(root / "run.json", dict(result, identity=journal.key, provenance=provenance))
         return result
     finally:
@@ -758,6 +867,9 @@ def _verify(recipe, root, device, layers, codebook, planner, plan_arguments, exh
     root = Path(root).resolve()
     adapter_class, source = adapters.load(recipe.adapter), _source(recipe)
     package = _package(recipe, source, root, codebook)
+    if recipe.core_code is not None:
+        raise ValueError("a fitq2 package is verified by its run (verify-fitq2 on every package it finishes); check it "
+                         "again with python -m quantization.mcq verify-fitq2 PACKAGE")
     codec = package.codec()
     options = _options(recipe, None if recipe.expert_widths is not None else package.expert_bits)
     subject = adapter_class(source, [], units=_pilot(adapter_class, source, recipe, layers), **options)

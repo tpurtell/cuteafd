@@ -39,7 +39,8 @@ def predict(codec, weight, raw, bits, device, *, name=None):
     q = fork.fork_module("exllamav3.modules.quant.exl3_lib.quantize")
     fitq = codec.codebook.marker_suffix == "fitq"
     working, owned, args, *_ = core._projection_inputs(
-        weight, raw, bits=bits, seed=codec.seed, sigma=codec.sigma, device=str(device), codebook=codec.name,
+        weight, raw, bits=bits, seed=codec.seed, sigma=codec.sigma, device=str(device),
+        codebook=getattr(codec, "fork_codebook", codec.name),               # FITQ 2.0 prepares as the fork's FITQ
         apply_out_scales=None, fitq_keep=None, rotation=codec.widths(name, weight))
     reference = output_energy(weight, raw)
     if fitq:

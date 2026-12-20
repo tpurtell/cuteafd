@@ -128,6 +128,74 @@ def heldout(adapter, plan, codec, output, directory, *, device, units=None):
     return rows
 
 
+FITQ2_ROWS = 4096          # output rows decoded at once on the way back from a FITQ 2.0 package (a multiple of 128)
+
+
+def _hadamard(width, device):
+    """The normalized Sylvester Hadamard matrix of ``width`` (FP32, symmetric)."""
+    matrix = torch.ones((1, 1), dtype=torch.float32, device=device)
+    while len(matrix) < width:
+        matrix = torch.cat([torch.cat([matrix, matrix], 1), torch.cat([matrix, -matrix], 1)], 0)
+    return matrix / math.sqrt(width)
+
+
+def fitq2_matrix(plan, output, name, device):
+    """One matrix of a FITQ 2.0 package (``fitq2.Plan``) read back from its sealed bytes: the fork's 2.0 decoder, then
+    ``diag(s_out) H W~ H diag(s_in)`` with 128-wide blocks, in FP32 on ``device``, ``FITQ2_ROWS`` outputs at a time."""
+    from . import fitq2
+    record = plan.linear(name)
+    n, k = record["shape"]
+
+    def part(part_name, dtype):
+        filename, slot = plan.entries[part_name]
+        with open(Path(output) / filename, "rb") as file:
+            raw = _pread(file.fileno(), plan.data_offsets[filename] + slot.offset, slot.nbytes)
+        return torch.frombuffer(raw, dtype=dtype).reshape(slot.shape).to(device)
+
+    def signs(words, count):
+        index = torch.arange(count, device=device)
+        flips = (words.to(torch.int64)[index // 32] >> (index % 32)) & 1
+        return 1 - 2 * flips.to(torch.float32)
+
+    decode = fork_module("exllamav3.modules.quant.exl3_lib.fitq2").reconstruct_rotated
+    code = record["code"]
+    body = part(name + (".q" if code == "plain8" else ".streams"), torch.uint8 if code == "plain8" else torch.int32)
+    s_row = part(name + ".s_row", torch.float32)
+    s_in = signs(part(plan.sign_of[name] + ".signs", torch.int32), k)
+    s_out = signs(part(name + ".out_signs", torch.int32), n)
+    rotation, restored = _hadamard(fitq2.ROTATION, device), []
+    for start in range(0, n, FITQ2_ROWS):
+        stop = min(n, start + FITQ2_ROWS)
+        rows = body[start:stop] if code == "plain8" else body[:, start // 16:stop // 16]
+        x = decode(rows.contiguous(), s_row[start:stop].contiguous(), code).to(torch.float32)
+        x = (x.reshape(stop - start, k // fitq2.ROTATION, fitq2.ROTATION) @ rotation).reshape(stop - start, k) * s_in
+        x = (rotation @ x.reshape((stop - start) // fitq2.ROTATION, fitq2.ROTATION, k)).reshape(stop - start, k)
+        restored.append(x * s_out[start:stop, None])
+    return torch.cat(restored)
+
+
+@torch.inference_mode()
+def heldout_fitq2(adapter, plan, output, directory, *, device, units=None):
+    """``heldout`` for a FITQ 2.0 package: every module with saved held-out inputs, read back from the package's bytes
+    and held to the bar of its code's width."""
+    from . import fitq2
+    device, rows = torch.device(device), []
+    for unit in first_units(adapter) if units is None else units:
+        for inputs, weights in Captures.load(Path(directory) / unit, device):
+            for name, native in weights.items():
+                record = plan.records.get(name + ".weight")
+                if record is None or record["kind"] not in ("packed", "plain8"):
+                    continue
+                bits = fitq2.CORE_CODES["plain8"] if record["code"] == "plain8" else fitq2.CODES[record["code"]]["bits"]
+                restored = fitq2_matrix(plan, output, name + ".weight", device)
+                error, bar = projection_nmse(inputs, native, restored), encode.ERROR_BARS[bits]
+                rows.append(dict(module=name, bits=bits, code=record["code"], heldout_nmse=error, heldout_bar=bar,
+                                 heldout_rows=len(inputs)))
+                if not 0 <= error <= bar:
+                    raise ValueError(f"{name} {record['code']} held-out NMSE {error} exceeds {bar}")
+    return rows
+
+
 def _converted_bytes(adapter, package, entry, kept, exhaustive):
     """A converted native tensor against its conversion of the source rows: every row, or the first
     and last rows of about a megabyte each."""

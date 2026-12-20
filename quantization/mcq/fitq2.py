@@ -761,20 +761,51 @@ class Writer:
         for f, (suffix, _, _) in PARTS[r["kind"]].items():
             self._put(unit, name + suffix, parts[f])
 
+    def _record(self, name, bits, packed):
+        """A ``LinearRecord`` as given, or from an encode's tensors (``encode.Fitq2Codec``) at ``bits``."""
+        if isinstance(packed, LinearRecord):
+            return packed
+        extra = set(packed) - {"streams", "q", "s_row", "sign_in", "out_signs", "dead_outputs"}
+        if extra:
+            raise ValueError(f"{name}: an encode with unknown tensors {sorted(extra)}")
+        dead = packed.get("dead_outputs")
+        return LinearRecord("plain8" if bits == CORE_CODES["plain8"] else code_for_width(bits),
+                            tuple(self.plan.linear(name)["shape"]), packed["s_row"], packed["sign_in"],
+                            packed["out_signs"], streams=packed.get("streams"), q=packed.get("q"),
+                            dead_outputs=() if dead is None else tuple(int(row) for row in dead.tolist()))
+
+    def decide(self, widths):
+        """A mix's widths of one layer (``{module: bits}``): the codes of its open matrices; every other matrix must
+        already stand at its width (a plain package in a pass of mixes)."""
+        codes, open_names = {}, self.plan.undecided
+        for module, bits in widths.items():
+            name = module + ".weight"
+            code = code_for_width(bits)
+            if name in open_names:
+                codes[name] = code
+            elif self.plan.linear(name)["code"] != code:
+                raise ValueError(f"{name} stands at {self.plan.linear(name)['code']}, not {code}")
+        if codes:
+            self.plan.decide(codes)
+
     def core(self, unit, name, packed, metrics):
-        """``packed`` = ``{bits: LinearRecord}`` of one core module (one entry: the package has one core)."""
+        """``packed`` = ``{bits: LinearRecord or encode tensors}`` of one core module (one entry: one core)."""
         if len(packed) != 1:
             raise ValueError(f"{name}: a FITQ 2.0 package stores one core code, got {sorted(packed)}")
         (bits, record), = packed.items()
-        self.linear(unit, name + ".weight", record)
+        self.linear(unit, name + ".weight", self._record(name + ".weight", bits, record))
         self._rows.setdefault(unit, []).append(metrics[bits])
 
     def experts(self, unit, group, packed, metrics):
-        """``packed`` = ``{module: LinearRecord}`` of one expert group."""
+        """``packed`` = ``{module: LinearRecord or encode tensors}`` of one expert group; ``metrics`` its rows, which
+        give each module its width."""
+        widths = {row["module"]: row["bits"] for row in metrics if "module" in row}
         for name, record in packed.items():
             if self.plan.linear(name + ".weight")["role"] != "expert":
                 raise ValueError(f"{name} is not a routed expert")
-            self.linear(unit, name + ".weight", record)
+            if not isinstance(record, LinearRecord) and name not in widths:
+                raise ValueError(f"{name}: an encode without its width")
+            self.linear(unit, name + ".weight", self._record(name + ".weight", widths.get(name), record))
         contract = getattr(self.adapter, "candidate_gamma_contract", None)
         if contract is not None:
             metrics = [dict(row, candidate_gamma_contract=contract) for row in metrics]

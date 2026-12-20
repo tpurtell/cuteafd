@@ -1060,7 +1060,7 @@ class CausalPass:
                 combined, reducer = routed_sum(), None
                 widths = mix.choose()
                 for output in self.outputs:
-                    output.sink.plan.decide(widths[output.key])
+                    output.sink.decide(widths[output.key])
                 targets = tuple(encoding.ExpertTarget(output.key, output.codec, widths=widths[output.key])
                                 for output in self.outputs)
                 evidence["expert_encodes"] = encodes = mix.encodes()
