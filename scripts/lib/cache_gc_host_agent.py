@@ -84,6 +84,7 @@ WIP_CONTAINER_SEARCH_RE = re.compile(
 )
 SERVING_CONTAINER_RE = re.compile(r'^cuteafd-(coordinator|spark-expert)-')
 GOLDEN_CONTAINER_RE = re.compile(r'^golden-([A-Za-z0-9][A-Za-z0-9._-]*)$')
+GOLDEN_RUN_LABEL = 'cuteafd.golden-run'
 GOLDEN_CONTAINER_MIN_AGE_HOURS = 48.0
 WIP_HELPER_RE = re.compile(r'^kache-helper-[A-Za-z0-9][A-Za-z0-9._-]*$')
 SLEEP_INF_RE = re.compile(r'^(?:/(?:usr/)?bin/)?sleep\s+(?:infinity|inf)$')
@@ -153,7 +154,11 @@ TARGET_CONTAINERS = ('targets', 'cargo-targets', 'cargo-target')
 MULTIHOST_ALLOWED_TOP_DIRS = frozenset({'builds', 'wip-run', 'targets', 'cargo-targets', 'cargo-target', 'tmp'})
 CLEANUP_CLASSES = ('scraps', 'build-caches', 'docker', 'all')
 DOCKER_GC_MIN_AGE_HOURS = 48.0
+QUAL_IMAGE_MIN_AGE_HOURS = 168.0
 DOCKER_GC_MAX_UNTIL_HOURS = 2_000_000  # ~228y: pre-1970 epoch & safely below Go time.Duration int64 max (~2,562,047h)
+AD_HOC_CACHE_MIN_AGE_HOURS = 72.0
+REMOTE_TASK_SNAPSHOT_MIN_AGE_HOURS = 72.0
+LEGACY_BUILD_MIN_AGE_HOURS = 72.0
 REMOTE_TMP_MIN_AGE_HOURS = 48.0
 WORK_SCRATCH_MIN_AGE_HOURS = 24.0
 WIP_SLOT_META_MIN_AGE_HOURS = 48.0
@@ -165,8 +170,28 @@ REMOTE_TMP_ALLOWED_RE = re.compile(
     r'|sparkinfer-[A-Za-z0-9._-]+)$'
 )
 SECONDARY_ROOT_KINDS = frozenset({'legacy_build', 'work_scratch', 'remote_task_snapshot', 'remote_tmp'})
-_NON_ITEM_DIGIT_PREFIXES = ('sm', 'cu', 'gb', 'fp', 'bf', 'int', 'sha', 'py', 'v')
+_NON_ITEM_DIGIT_PREFIXES = ('sm', 'cu', 'gb', 'fp', 'bf', 'int', 'sha', 'py', 'v', 'rht', 'cuda', 'rocm', 'port', 'pid')
 _EMBEDDED_ITEM_DIGIT_RE = re.compile(r'([a-z]*)([1-9][0-9]{2,4})(?=$|[^0-9])')
+_WEIGHT_FILE_SUFFIXES = ('.safetensors', '.safetensors.index.json', '.gguf')
+_MODEL_CHECKPOINT_NAMES = frozenset({
+    'config.json',
+    'cuteafd.json',
+    'tokenizer.json',
+    'tokenizer_config.json',
+    'generation_config.json',
+    'quantize_config.json',
+    'model.safetensors.index.json',
+})
+_MODEL_CARD_NAMES = frozenset({'README.md', 'readme.md'})
+_SPARKNEST_SEAL_NAMES = frozenset({
+    'PROGRAMS.json',
+    'PROGRAMS.spark.json',
+    'INPUTS.json',
+    'ACTIVE.json',
+})
+_TASK_JOB_ARTIFACT_SUFFIXES = ('.exit', '.exit.ephemeral')
+_CONTENT_MARKER_SCAN_MAX_DEPTH = 4
+_CONTENT_MARKER_SCAN_MAX_ENTRIES = 200_000
 KEPT_MEASURE_BUDGET_SECS = 20.0
 KEPT_MEASURE_MAX_ENTRIES = 200_000
 BUILD_CACHE_DIR_NAMES = ('sccache', 'jit', 'cargo-home', 'cargo-home-x86_64', 'export-cache')
@@ -444,6 +469,7 @@ class ContainerInfo:
     working_dir: str = ''
     image_id: str = ''
     image_ref: str = ''
+    labels: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -2030,7 +2056,14 @@ def _parse_container_inspect_item(item: dict) -> ContainerInfo:
     if wip_match:
         wip_instance = wip_match.group(2) or env_map.get('WIP_INSTANCE', '')
     is_serving = (not is_wip) and (SERVING_CONTAINER_RE.match(name) is not None)
-    golden_match = None if (is_wip or is_serving) else GOLDEN_CONTAINER_RE.match(name)
+    raw_labels = config.get('Labels')
+    labels: dict[str, str] = (
+        {str(k): str(v) for k, v in raw_labels.items() if isinstance(k, str)}
+        if isinstance(raw_labels, dict)
+        else {}
+    )
+    has_golden_label = bool(labels.get(GOLDEN_RUN_LABEL, '').strip())
+    golden_match = None if (is_wip or is_serving or not has_golden_label) else GOLDEN_CONTAINER_RE.match(name)
     is_golden = golden_match is not None
     golden_slug = golden_match.group(1) if golden_match else ''
     image_id = str(item.get('Image') or '').strip()
@@ -2059,6 +2092,7 @@ def _parse_container_inspect_item(item: dict) -> ContainerInfo:
         working_dir=working_dir,
         image_id=image_id,
         image_ref=image_ref,
+        labels=labels,
     )
 
 
@@ -4406,6 +4440,7 @@ def _extract_wip_tokens_and_paths_from_job(
         inline_depth: int = 0,
         require_path_sep_for_py: bool = False,
         missing_ok: bool = False,
+        scoped_missing: bool = False,
         quiet: bool = False,
         positional: dict[str, str] | None = None,
         extra_search_dirs: tuple[Path, ...] = (),
@@ -4415,17 +4450,20 @@ def _extract_wip_tokens_and_paths_from_job(
 
         ``missing_ok`` follows the ref only when it exists (best-effort refs, e.g. a bare file name
         in a Python string): it never fails as missing/unresolved, but every other failure stands.
+        ``scoped_missing`` records a ``missing_scoped_py`` failure (scoped to the job's item/host,
+        never silently dropped and never triggering a cluster-wide wipeout when host locks bound
+        the job) when a relative ``.py`` ref cannot be found locally.
         ``quiet`` (refs found in data, e.g. a ``cat > notes <<EOF`` body) never records a failure.
         ``positional`` binds ``$1..$9`` for the queued script.
         """
-        def fail(script_str: str, reason: str, detail: str) -> None:
+        def fail(script_str: str, reason: str, detail: str, *, is_top_level: bool | None = None) -> None:
             # Best-effort refs drop only "not found here"; a ref outside the roots, an unreadable
             # file or a depth/file cap still fails closed.
             if quiet or (missing_ok and reason in ('missing', 'unresolved_relative')):
                 return
             record_failure(
                 script_str, reason, detail,
-                is_top_level=(hop == 0 and from_command),
+                is_top_level=(hop == 0 and from_command) if is_top_level is None else is_top_level,
             )
 
         raw_unquoted = raw_tok.strip().strip('"\'`')
@@ -4558,6 +4596,14 @@ def _extract_wip_tokens_and_paths_from_job(
                 if missing_ok:
                     return True
                 cleaned_raw = raw_tok.strip().strip('"\'`,;:') if var_fallback else tok
+                if scoped_missing:
+                    fail(
+                        cleaned_raw,
+                        'missing_scoped_py',
+                        f'cannot resolve scoped relative .py script after unresolved cd: {cleaned_raw}',
+                        is_top_level=False,
+                    )
+                    return True
                 fail(
                     cleaned_raw,
                     'unresolved_relative',
@@ -4615,6 +4661,13 @@ def _extract_wip_tokens_and_paths_from_job(
                     fail(str(outside_hit), 'outside_allowed_roots', f'script outside allowed roots: {outside_hit}')
                 elif stat_err is not None:
                     fail(tok, stat_err[0], stat_err[1])
+                elif scoped_missing and not var_fallback:
+                    fail(
+                        str(search_dirs[0] / p),
+                        'missing_scoped_py',
+                        f'scoped relative .py script {tok} not found under {[str(d) for d in search_dirs]}',
+                        is_top_level=False,
+                    )
                 elif var_fallback:
                     cleaned_raw = raw_tok.strip().strip('"\'`,;:')
                     fail(
@@ -4980,7 +5033,7 @@ def _extract_wip_tokens_and_paths_from_job(
                 dir_vars=cmd_vars,
                 ephemeral_vars=ephemeral_vars,
                 inline_depth=inline_depth,
-                missing_ok=is_wrapper_bare_py_arg,
+                scoped_missing=is_wrapper_bare_py_arg,
                 extra_search_dirs=cmd_extra_tuple if tok_idx != script_pos else (),
                 positional=(
                     _bind_positional_args(stripped[tok_idx + 1:], cmd_vars)
@@ -5020,13 +5073,13 @@ def _extract_wip_tokens_and_paths_from_job(
                 ephemeral_vars=ephemeral_vars,
                 inline_depth=inline_depth,
                 extra_search_dirs=cmd_extra_tuple,
-                # `BENCH=bench_x.py` or bare `.py` positional arg to a resolved `.sh` wrapper:
-                # followed when present, never poisons unrelated WIP/Docker GC if container-only.
+                # `BENCH=bench_x.py` is env data; bare `.py` args to a resolved `.sh` wrapper
+                # record a scoped `missing_scoped_py` block when unresolved rather than dropping.
                 missing_ok=(
                     ref_tok in prose_refs
-                    or (wrapper_resolved_ok and ref_tok.endswith('.py') and '/' not in ref_tok)
                     or ('/' not in ref_tok and _ENV_VALUE_PREFIX_RE.search(raw_subcmd, 0, m.start(1)) is not None)
                 ),
+                scoped_missing=(wrapper_resolved_ok and ref_tok.endswith('.py') and '/' not in ref_tok),
             )
 
     def _process_python_text(
@@ -5119,7 +5172,12 @@ def _extract_wip_tokens_and_paths_from_job(
                     dir_vars=dir_vars,
                     ephemeral_vars=ephemeral_vars,
                     inline_depth=inline_depth,
-                    missing_ok=(ref_tok.endswith('.py') and not ref_tok.startswith(('/', './', '../'))),
+                    missing_ok=(ref_tok.endswith('.py') and '/' not in ref_tok),
+                    scoped_missing=(
+                        ref_tok.endswith('.py')
+                        and '/' in ref_tok
+                        and not ref_tok.startswith(('/', './', '../'))
+                    ),
                     extra_search_dirs=py_extra_tuple,
                     allow_repo_roots=True,
                 )
@@ -6507,13 +6565,158 @@ def _measure_kept_bytes(
     return total
 
 
+def _scan_protected_content_markers(
+    entry: Path,
+    *,
+    kind: str,
+    max_depth: int = _CONTENT_MARKER_SCAN_MAX_DEPTH,
+    max_entries: int = _CONTENT_MARKER_SCAN_MAX_ENTRIES,
+) -> str:
+    """Refuse directories holding model weights/cards, SparkNest seals, venvs, or active job artifacts.
+
+    Uses ``O_NOFOLLOW`` descriptor-bound traversal bounded to ``entry``'s ``st_dev`` and fails
+    closed on unreadable directories or entry-cap overflow so checkpoints/seals are never missed.
+    """
+    try:
+        top_st = os.lstat(entry)
+    except OSError as error:
+        return f'protected: content_marker_stat_failed:{error}'
+    if stat.S_ISLNK(top_st.st_mode):
+        return 'protected: refusing_symlink'
+    if not stat.S_ISDIR(top_st.st_mode):
+        return ''
+
+    root_dev = top_st.st_dev
+    try:
+        root_fd = os.open(entry, _DIR_OPEN_FLAGS)
+    except OSError as error:
+        return f'protected: content_marker_unreadable:{error}'
+
+    is_ad_hoc = kind == 'ad_hoc_cache'
+    is_task_snap = kind == 'remote_task_snapshot'
+    visited = 0
+    stack: list[tuple[int, int]] = [(root_fd, 0)]
+    try:
+        while stack:
+            cur_fd, depth = stack.pop()
+            try:
+                try:
+                    sc_entries = list(os.scandir(cur_fd))
+                except OSError as error:
+                    return f'protected: content_marker_unreadable:{error}'
+                for de in sc_entries:
+                    visited += 1
+                    if visited > max_entries:
+                        return 'protected: content_marker_scan_limit_exceeded'
+                    name = de.name
+                    low = name.lower()
+                    # Weights / checkpoints at any scanned depth.
+                    if low.endswith(_WEIGHT_FILE_SUFFIXES) or (low.startswith('pytorch_model') and low.endswith('.bin')):
+                        return f'protected: model_weight_file:{name}'
+                    # SparkNest seals (depth <= 3).
+                    if depth <= 3 and (low.startswith('.sparknest') or name in _SPARKNEST_SEAL_NAMES):
+                        return f'protected: sparknest_seal:{name}'
+                    # Python venvs (depth <= 2).
+                    if depth <= 2 and name == 'pyvenv.cfg':
+                        return 'protected: python_venv:pyvenv.cfg'
+                    # HF / CuteAFD checkpoint metadata (depth <= 2).
+                    if depth <= 2 and name in _MODEL_CHECKPOINT_NAMES:
+                        return f'protected: model_checkpoint_metadata:{name}'
+                    # Model cards / repo READMEs in ad-hoc caches/* (depth <= 2).
+                    if is_ad_hoc and depth <= 2 and name in _MODEL_CARD_NAMES:
+                        return f'protected: model_card_or_readme:{name}'
+                    # Active / unpulled job artifacts in remote NOGIT peers/*/tasks/* (depth <= 2).
+                    if is_task_snap and depth <= 2 and (
+                        low.endswith(_TASK_JOB_ARTIFACT_SUFFIXES)
+                        or low.startswith(('.peerswarm-active', '.peerswarm-job'))
+                        or (low.startswith('job-') and low.endswith(('.log', '.sh')))
+                    ):
+                        return f'protected: active_job_artifact:{name}'
+                    try:
+                        is_link = de.is_symlink()
+                        is_dir = (not is_link) and de.is_dir(follow_symlinks=False)
+                    except OSError as error:
+                        return f'protected: content_marker_unreadable:{error}'
+                    if is_dir and depth < max_depth:
+                        try:
+                            child_fd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+                        except OSError as error:
+                            return f'protected: content_marker_unreadable:{error}'
+                        try:
+                            cst = os.fstat(child_fd)
+                        except OSError as error:
+                            os.close(child_fd)
+                            return f'protected: content_marker_unreadable:{error}'
+                        if cst.st_dev != root_dev:
+                            os.close(child_fd)
+                            continue
+                        stack.append((child_fd, depth + 1))
+            finally:
+                os.close(cur_fd)
+    finally:
+        for rem_fd, _ in stack:
+            try:
+                os.close(rem_fd)
+            except OSError:
+                pass
+    return ''
+
+
+def _collect_present_wip_instances(
+    cache_root: Path,
+    containers: list[ContainerInfo],
+    *,
+    legacy_cache_root: Path | None = None,
+) -> list[str]:
+    """Return sorted WIP instance names currently present on this host (Docker or disk)."""
+    present: set[str] = set()
+    for c in containers:
+        if c.is_wip and c.wip_instance:
+            present.add(c.wip_instance)
+    roots_to_check: list[Path] = []
+    if cache_root.exists() and not cache_root.is_symlink() and cache_root.is_dir():
+        roots_to_check.append(real(cache_root))
+    if legacy_cache_root is not None and _is_real_dir(legacy_cache_root):
+        rlr = real(legacy_cache_root)
+        if rlr not in roots_to_check:
+            roots_to_check.append(rlr)
+    for root in roots_to_check:
+        bdir = root / 'builds'
+        if _is_real_dir(bdir):
+            try:
+                for entry in bdir.iterdir():
+                    if entry.name.startswith('wip-') and not _is_wip_instance_lock_file(entry.name):
+                        inst = _wip_instance_from_build_name(entry.name)
+                        if inst:
+                            present.add(inst)
+            except OSError:
+                pass
+        wrdir = root / 'wip-run'
+        if _is_real_dir(wrdir):
+            try:
+                for entry in wrdir.iterdir():
+                    if not entry.name.startswith('.') and _is_real_dir(entry):
+                        present.add(entry.name)
+            except OSError:
+                pass
+        try:
+            for entry in root.iterdir():
+                if WIP_HELPER_RE.fullmatch(entry.name):
+                    inst = _wip_instance_from_build_name(entry.name)
+                    if inst:
+                        present.add(inst)
+        except OSError:
+            pass
+    return sorted(present)
+
+
 def _is_ad_hoc_top_dir_name(name: str) -> bool:
     """True when ``name`` is a non-shared, non-protected ad-hoc top-level dir under caches/ (G3)."""
     if not name or name.startswith('.'):
         return False
     if name in SHARED_CACHE_STORES or name in PROTECTED_BUILD_STORES or name in HARD_PROTECTED_NAMES:
         return False
-    if name.startswith(('pmul399-', 'placement-', 'kache')):
+    if name.startswith(('pmul399-', 'placement-', 'kache', 'tmp.', 'venv')):
         return False
     if WIP_HELPER_RE.fullmatch(name):
         return False
@@ -6588,7 +6791,11 @@ def _secondary_relative_parts(path: Path, root: Path, kind: str) -> tuple[str, .
         raise PermissionError(f'hard_protected: {rel.as_posix()}')
     if kind == 'legacy_build':
         if parts[0] == 'builds' and len(parts) == 2:
-            if parts[1] in PROTECTED_BUILD_STORES or parts[1].startswith('pmul399-'):
+            if (
+                parts[1] in PROTECTED_BUILD_STORES
+                or parts[1].startswith(('pmul399-', 'wip-'))
+                or _is_wip_instance_lock_file(parts[1])
+            ):
                 raise PermissionError(f'hard_protected: {rel.as_posix()}')
             return parts
         if parts[0] == 'wip-run' and len(parts) >= 2:
@@ -9758,6 +9965,7 @@ def _verify_sealed_successor(
 def _evaluate_host_superseded_state(
     builds_dir: Path, superseded_wip_slots: list[dict], wip_slots_map: dict[str, list[str]], clone_refs: tuple,
     *, now: float, extra_block_reason: str = '',
+    extra_clone_ignore: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[dict[tuple[str, str], dict], dict[str, dict]]:
     """Combine coordinator superseded-slot policy with local successor seal, clone-base, and sibling checks."""
     slot_eval: dict[tuple[str, str], dict] = {}
@@ -9778,11 +9986,12 @@ def _evaluate_host_superseded_state(
         if rec.get('slot_active_reason'):
             ev['slot_active_reason'] = str(rec['slot_active_reason'])
         if clone_r := _clone_base_reason(inst, slot, clone_refs):
-            ext_clone_r = _clone_base_reason(inst, slot, clone_refs, ignore_instances=(inst,) if inst else ())
+            ignore_for_root = ({inst} if inst else set()) | set(extra_clone_ignore)
+            ext_clone_r = _clone_base_reason(inst, slot, clone_refs, ignore_instances=ignore_for_root)
             ev.update(protect_reason=clone_r, hard_protect=True)
             if inst and not ext_clone_r:
-                # G2: Only an intra-root sibling clones this slot; keep individual slot protected,
-                # but record whole-root eligibility so dead multi-slot roots do not self-deadlock.
+                # G2: Only an intra-root sibling (or exempted dead mutual-clone cycle member) clones
+                # this slot; keep individual slot protected, while computing whole-root eligibility.
                 ev['clone_intra_only'] = True
                 if extra_block_reason:
                     ev.update(whole_root_protect_reason=f'protected: {extra_block_reason}', whole_root_hard_protect=True)
@@ -9846,7 +10055,10 @@ def _evaluate_host_superseded_state(
                     hard.append(ev_r['whole_root_protect_reason'])
             elif ev_r['hard_protect'] and ev_r['protect_reason']:
                 hard.append(ev_r['protect_reason'])
-        if rc := _root_clone_base_reason(builds_dir, inst, wip_slots_map, clone_refs):
+        if rc := _root_clone_base_reason(
+            builds_dir, inst, wip_slots_map, clone_refs,
+            extra_ignore_instances=extra_clone_ignore,
+        ):
             hard.insert(0, rc)
         if hard:
             res.update(protect_reason=hard[0], hard_protect=True)
@@ -10649,10 +10861,15 @@ def _plan_host_filesystem(
     item_policy: dict | None = None,
     source_checkout_attribution: dict | None = None,
     is_remote: bool = False,
+    role: str = 'unknown',
     legacy_cache_root: Path | None = None,
     remote_tmp_root: Path | None = None,
     older_hours: float = 24.0,
     surviving_container_instances: set[str] | frozenset[str] = frozenset(),
+    superseded_wip_slots: list[dict] | None = None,
+    wip_cards_lock_err: str = '',
+    fleet_wip_slots_prune_allowed: bool = False,
+    fleet_present_wip_instances: set[str] | frozenset[str] = frozenset(),
     measure_kept: bool = False,
     measure_deadline: float | None = None,
 ) -> tuple[list[FsCandidate], list[FsCandidate], dict[str, dict], list[str]]:
@@ -10980,6 +11197,7 @@ def _plan_host_filesystem(
         check_pmul: bool = False,
         sup_info: dict | None = None,
         extra_clone_ignore: set[str] | frozenset[str] = frozenset(),
+        min_age_hours: float = 0.0,
     ) -> FsCandidate:
         rel = entry.relative_to(real_root).as_posix()
         meta: dict = {}
@@ -10987,6 +11205,10 @@ def _plan_host_filesystem(
             meta['wip_instance'] = wip_instance
         if slot_name:
             meta['slot'] = slot_name
+        eff_min_hours = max(float(older_hours), float(min_age_hours)) if min_age_hours > 0 else float(older_hours)
+        eff_cutoff = min(cutoff, now - eff_min_hours * 3600.0) if min_age_hours > 0 else cutoff
+        if min_age_hours > 0:
+            meta['min_age_hours'] = eff_min_hours
         early_reclaim = bool(sup_info and sup_info.get('eligible'))
         cand = FsCandidate(path=entry, rel=rel, kind=kind, inode_id=_entry_inode(entry), meta=meta)
         cont_err = _containment_error(entry, real_root, allow_multihost_roots=True)
@@ -11007,9 +11229,25 @@ def _plan_host_filesystem(
             if cb_r and cb_r not in cand.reasons:
                 cand.reasons.append(cb_r)
         if kind == 'ad_hoc_cache':
-            open_r = _matching_open_item_reason(entry.name, open_item_ids)
-            if open_r:
-                cand.reasons.append(open_r)
+            if item_policy is None:
+                cand.reasons.append('protected: ad_hoc_item_policy_unavailable')
+            else:
+                cand_ids = _extract_candidate_item_ids(entry.name)
+                open_hits = sorted(cand_ids & open_item_ids)
+                active_hits = sorted(cand_ids & active_item_ids)
+                closed_hits = sorted(cand_ids & closed_item_ids)
+                if open_hits:
+                    cand.reasons.append(f'active_open_item:#{open_hits[0]}')
+                if active_hits:
+                    cand.reasons.append(f'active_item:#{active_hits[0]}')
+                if not closed_hits:
+                    cand.reasons.append('protected: ad_hoc_requires_closed_item_id')
+                else:
+                    meta['item_id'] = closed_hits[0]
+            if not cand.reasons:
+                cm_r = _scan_protected_content_markers(entry, kind='ad_hoc_cache')
+                if cm_r:
+                    cand.reasons.append(cm_r)
         if partial_block_reason:
             cand.reasons.append(partial_block_reason)
         if effective_blocks and (
@@ -11121,16 +11359,17 @@ def _plan_host_filesystem(
             except OSError:
                 pass
             return cand
-        if scan_cache is not None and entry in scan_cache and not early_reclaim:
+        use_scan_cache = scan_cache is not None and not early_reclaim and eff_cutoff == cutoff
+        if use_scan_cache and entry in scan_cache:
             newest, alloc, inodes, scan_err = scan_cache[entry]
         else:
-            newest, alloc, inodes, scan_err = _scan_tree(entry, cutoff, stop_early=not early_reclaim)
-            if scan_cache is not None and not early_reclaim:
+            newest, alloc, inodes, scan_err = _scan_tree(entry, eff_cutoff, stop_early=not early_reclaim)
+            if use_scan_cache:
                 scan_cache[entry] = (newest, alloc, inodes, scan_err)
         cand.newest, cand.allocated, cand.inodes = newest, alloc, inodes
         if scan_err:
             cand.reasons.append(scan_err)
-        elif not early_reclaim and newest >= cutoff:
+        elif not early_reclaim and newest >= eff_cutoff:
             cand.reasons.append('within_grace_window')
         elif early_reclaim and sup_info and not sup_info.get('item_closed') and (age := now - newest) < SUPERSEDED_ITEM_QUIET_SECS:
             cand.reasons.append(f'protected: slot modified <12h ago ({max(0.0, age) / 3600.0:.1f}h)')
@@ -11362,6 +11601,11 @@ def _plan_host_filesystem(
 
     # 7. Scan orphaned per-instance kache-helper-<instance> dirs AND G3 ad-hoc top-level dirs
     # (NEVER bare kache, kache-helper, SHARED_CACHE_STORES, placement-*, or pmul399-*).
+    # G3 policy: explicitly excluded on the coordinator (`raptor`, is_remote=False) and quant
+    # workstation (`maxq`, role='quant-and-cpu-gate') so Clean All never touches controller
+    # scratch/venv/export directories; scoped strictly to remote Spark/non-controller hosts
+    # with >=72h age floor, verified closed embedded item ID, and checkpoint/seal refusal.
+    allow_ad_hoc_cache = is_remote and role not in ('coordinator', 'quant-and-cpu-gate')
     try:
         top_entries = sorted(real_root.iterdir())
     except OSError:
@@ -11376,15 +11620,18 @@ def _plan_host_filesystem(
             inst = _wip_instance_from_build_name(child.name)
             cand = eval_fs_candidate(child, 'wip_helper', wip_instance=inst, sup_info=inst_eval_map.get(inst))
             (kept if cand.reasons else reclaimable).append(cand)
-        elif _is_ad_hoc_top_dir_name(child.name):
-            cand = eval_fs_candidate(child, 'ad_hoc_cache', check_pmul=True)
+        elif allow_ad_hoc_cache and _is_ad_hoc_top_dir_name(child.name):
+            cand = eval_fs_candidate(
+                child, 'ad_hoc_cache', check_pmul=True, min_age_hours=AD_HOC_CACHE_MIN_AGE_HOURS,
+            )
             (kept if cand.reasons else reclaimable).append(cand)
 
     # 8. G2: Break pure dead cross-root clone-base cycles among wip_root candidates.
     #    A dead cycle is reclaimed ONLY if EVERY member is kept solely for `protected: clone base`,
     #    has no external referrer outside the cycle (and no unscoped/errored clone scan), AND
-    #    passes full re-evaluation (including age/grace window and flock checks) once internal
-    #    cycle edges are ignored. Any live/recent/locked member removes its entire dependency chain.
+    #    passes full re-evaluation (including age/grace window, superseded-successor verification
+    #    recomputed with the cycle exemption, and flock checks) once internal cycle edges are
+    #    ignored. Any live/recent/locked/unsealed member removes its entire dependency chain.
     clone_only_by_inst: dict[str, FsCandidate] = {}
     for c_kept in kept:
         c_inst = str(c_kept.meta.get('wip_instance') or '')
@@ -11392,9 +11639,18 @@ def _plan_host_filesystem(
             c_kept.kind == 'wip_root'
             and c_inst
             and c_kept.reasons
-            and all(r.startswith('protected: clone base (cloned_from:') for r in c_kept.reasons)
+            and any(r.startswith('protected: clone base (cloned_from:') for r in c_kept.reasons)
         ):
-            clone_only_by_inst[c_inst] = c_kept
+            sup_exempt_reasons = (
+                {f'recent_wip_slot:{c_inst}', f'referenced_by_wip_slot:recent({c_inst})'}
+                if c_inst in inst_eval_map
+                else set()
+            )
+            if all(
+                r.startswith('protected: clone base (cloned_from:') or r in sup_exempt_reasons
+                for r in c_kept.reasons
+            ):
+                clone_only_by_inst[c_inst] = c_kept
     if clone_only_by_inst:
         cand_set = set(clone_only_by_inst.keys())
         ext_refs_map: dict[str, tuple[set[str], bool]] = {
@@ -11414,13 +11670,24 @@ def _plan_host_filesystem(
                         changed = True
             if not cand_set:
                 break
+            cycle_inst_eval_map = inst_eval_map
+            if superseded_wip_slots and any(inst in inst_eval_map for inst in cand_set):
+                _, cycle_inst_eval_map = _evaluate_host_superseded_state(
+                    builds_dir,
+                    superseded_wip_slots,
+                    wip_slots_map,
+                    clone_refs,
+                    now=now,
+                    extra_block_reason=wip_cards_lock_err,
+                    extra_clone_ignore=cand_set,
+                )
             re_evals: dict[str, FsCandidate] = {}
             still_alive: set[str] = set()
             for inst in sorted(cand_set):
                 orig = clone_only_by_inst[inst]
                 re_cand = eval_fs_candidate(
                     orig.path, 'wip_root', wip_instance=inst,
-                    sup_info=inst_eval_map.get(inst),
+                    sup_info=cycle_inst_eval_map.get(inst),
                     extra_clone_ignore=cand_set,
                 )
                 re_evals[inst] = re_cand
@@ -11535,6 +11802,10 @@ def _plan_host_filesystem(
             )
             if iid_val is not None:
                 cand_m.meta['item_id'] = iid_val
+            if not fleet_wip_slots_prune_allowed:
+                cand_m.reasons.append('protected: wip_slot_meta_requires_fleet_plan')
+            elif inst_m and inst_m in fleet_present_wip_instances:
+                cand_m.reasons.append(f'protected: remote_host_wip_exists:{inst_m}')
             if iid_val is None or iid_val not in closed_item_ids:
                 cand_m.reasons.append('protected: wip_slot_meta_item_not_closed')
             elif iid_val in active_item_ids:
@@ -11604,6 +11875,7 @@ def _plan_host_filesystem(
         *,
         min_age_hours: float = 0.0,
         check_pmul: bool = False,
+        wip_instance: str = '',
     ) -> FsCandidate:
         rel_prefix = {
             'legacy_build': 'legacy-cache',
@@ -11615,9 +11887,12 @@ def _plan_host_filesystem(
         rel = f'{rel_prefix}/{rel_sub}'
         eff_min_hours = max(float(older_hours), float(min_age_hours)) if min_age_hours > 0 else float(older_hours)
         sec_cutoff = min(cutoff, now - eff_min_hours * 3600.0)
+        sec_meta: dict = {'secondary_root': str(sec_root), 'min_age_hours': eff_min_hours}
+        if wip_instance:
+            sec_meta['wip_instance'] = wip_instance
         cand = FsCandidate(
             path=entry, rel=rel, kind=kind, inode_id=_entry_inode(entry), root_path=sec_root,
-            meta={'secondary_root': str(sec_root), 'min_age_hours': eff_min_hours},
+            meta=sec_meta,
         )
         cont_err = _secondary_containment_error(entry, sec_root, kind)
         if cont_err:
@@ -11636,6 +11911,33 @@ def _plan_host_filesystem(
                 cand.reasons.append('has_git_metadata')
         if partial_block_reason:
             cand.reasons.append(partial_block_reason)
+        if wip_instance:
+            if effective_blocks:
+                cand.reasons.extend(_wip_liveness_blocks_for_instance(
+                    wip_instance,
+                    effective_blocks,
+                    wip_slot_item_ids=wip_slot_item_ids,
+                    active_item_ids=active_item_ids,
+                ))
+            if wip_instance in recent_wip_instances:
+                cand.reasons.append(f'recent_wip_slot:{wip_instance}')
+            if wip_instance in active_wip_instances:
+                cand.reasons.append(f'active_wip_slot:{wip_instance}')
+            defer_r = _deferred_container_reason(
+                entry, 'wip_run', wip_instance, deferred_wip_instances, deferred_wip_mounts,
+                broad_roots=broad_roots,
+            )
+            if defer_r:
+                cand.reasons.append(defer_r)
+            surv_inst_r = _surviving_wip_instance_reason('wip_run', wip_instance, surviving_wip_instances)
+            if surv_inst_r:
+                cand.reasons.append(surv_inst_r)
+            wip_lock_r = _probe_wip_build_locks(
+                builds_dir, (builds_dir / f'wip-{wip_instance}'), wip_instance, held_inodes, sec_cutoff,
+                check_mtime=True,
+            )
+            if wip_lock_r:
+                cand.reasons.append(wip_lock_r)
         pin_r = _pin_reason_for_path(entry, pins)
         if not pin_r:
             for p in pins:
@@ -11653,10 +11955,23 @@ def _plan_host_filesystem(
         open_r = _matching_open_item_reason(entry.name, open_item_ids)
         if open_r:
             cand.reasons.append(open_r)
+        if wip_instance:
+            open_wi = _matching_open_item_reason(wip_instance, open_item_ids)
+            if open_wi and open_wi not in cand.reasons:
+                cand.reasons.append(open_wi)
+        slot_tokens = tuple(wip_slots_map.get(wip_instance, ())) if wip_instance else ()
+        sec_tokens = tuple(dict.fromkeys(
+            t for t in (entry.name, wip_instance, f'wip-{wip_instance}' if wip_instance else '', *slot_tokens)
+            if t
+        ))
         cand.reasons.extend(_active_ref_reasons(
-            active_refs, full_path=str(entry), rel_path=rel_sub, tokens=(entry.name,),
+            active_refs, full_path=str(entry), rel_path=rel_sub, tokens=sec_tokens,
             ignore_pids=ignore_busy_pids,
         ))
+        if kind == 'remote_task_snapshot' and not cand.reasons:
+            cm_r = _scan_protected_content_markers(entry, kind='remote_task_snapshot')
+            if cm_r:
+                cand.reasons.append(cm_r)
         if check_pmul and not cand.reasons:
             pmul_r = _match_pmul_or_sparkinfer(entry, host_sparkinfer_revs, host_pmul_shas)
             if pmul_r:
@@ -11676,7 +11991,7 @@ def _plan_host_filesystem(
             cand.reason = f'idle_{kind}'
         return cand
 
-    # 10a. G8a: Legacy ~/.cache/cuteafd/{builds,wip-run} (NEVER fidelity/).
+    # 10a. G8a: Legacy ~/.cache/cuteafd/{builds,wip-run} (NEVER fidelity/ or builds/wip-* owner dirs).
     if real_legacy_root is not None:
         leg_builds = real_legacy_root / 'builds'
         if _is_real_dir(leg_builds):
@@ -11685,17 +12000,30 @@ def _plan_host_filesystem(
             except OSError:
                 lb_entries = []
             for child in lb_entries:
-                if child.name.startswith('.') or child.name in PROTECTED_BUILD_STORES or child.name.startswith('pmul399-'):
+                if (
+                    child.name.startswith('.')
+                    or child.name in PROTECTED_BUILD_STORES
+                    or child.name.startswith(('pmul399-', 'wip-'))
+                    or _is_wip_instance_lock_file(child.name)
+                ):
                     continue
                 cmode = _lstat_mode(child)
                 if cmode is None or stat.S_ISLNK(cmode):
                     continue
-                cand = eval_secondary_candidate(child, real_legacy_root, 'legacy_build', check_pmul=True)
+                cand = eval_secondary_candidate(
+                    child, real_legacy_root, 'legacy_build',
+                    min_age_hours=LEGACY_BUILD_MIN_AGE_HOURS, check_pmul=True,
+                )
                 (kept if cand.reasons else reclaimable).append(cand)
         leg_wip_run = real_legacy_root / 'wip-run'
         if _is_real_dir(leg_wip_run):
             for layout in layouts(leg_wip_run):
-                cand = eval_secondary_candidate(layout, real_legacy_root, 'legacy_build')
+                rel_parts = layout.relative_to(leg_wip_run).parts
+                leg_inst = rel_parts[0] if len(rel_parts) >= 2 else ''
+                cand = eval_secondary_candidate(
+                    layout, real_legacy_root, 'legacy_build',
+                    min_age_hours=LEGACY_BUILD_MIN_AGE_HOURS, wip_instance=leg_inst,
+                )
                 (kept if cand.reasons else reclaimable).append(cand)
 
     # 10b. G8b: Remote peerswarm.state/work/scratch/*.
@@ -11718,7 +12046,7 @@ def _plan_host_filesystem(
                 )
                 (kept if cand.reasons else reclaimable).append(cand)
 
-        # 10c. G6: Remote orphaned NOGIT peers/*/tasks/* snapshot directories.
+        # 10c. G6: Remote orphaned NOGIT peers/*/tasks/* snapshot directories (>=72h, no checkpoints/artifacts).
         peers_dir = state_root / 'peers'
         if _is_real_dir(peers_dir):
             try:
@@ -11742,7 +12070,8 @@ def _plan_host_filesystem(
                     if tmode is None or stat.S_ISLNK(tmode) or not stat.S_ISDIR(tmode):
                         continue
                     cand = eval_secondary_candidate(
-                        t_child, state_root, 'remote_task_snapshot', check_pmul=True,
+                        t_child, state_root, 'remote_task_snapshot',
+                        min_age_hours=REMOTE_TASK_SNAPSHOT_MIN_AGE_HOURS, check_pmul=True,
                     )
                     (kept if cand.reasons else reclaimable).append(cand)
 
@@ -12557,12 +12886,65 @@ def _image_matches_active_refs(
     return reasons
 
 
-def _pid_alive(pid: int, live_pids: set[int] | frozenset[int] | None = None) -> bool:
-    """Return True if ``pid`` is currently alive on this host (fail-closed on EPERM)."""
+def _has_cuteafd_image_label(labels: dict | None) -> bool:
+    """Return True iff Docker image labels explicitly mark this image as CuteAFD-owned."""
+    if not isinstance(labels, dict):
+        return False
+    for k, v in labels.items():
+        if not isinstance(k, str):
+            continue
+        k_low = k.strip().lower()
+        v_str = str(v or '').strip()
+        if k_low.startswith('cuteafd.') and v_str:
+            return True
+        if k_low == 'org.opencontainers.image.source' and 'cuteafd' in v_str.lower():
+            return True
+    return False
+
+
+def _active_local_wip_sh_pids(proc_root: Path = Path('/proc')) -> list[str]:
+    """Detect any live local ``wip.sh`` process (used when running directly on the controller)."""
+    hits: list[str] = []
+    if not proc_root.is_dir():
+        return hits
+    my_pid = os.getpid()
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return hits
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == my_pid:
+            continue
+        try:
+            raw = (proc_root / name / 'cmdline').read_bytes()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        parts = [p.decode('utf-8', errors='replace') for p in raw.split(b'\0') if p]
+        if not parts:
+            continue
+        if any(Path(tok).name == 'wip.sh' or tok.endswith('/wip.sh') for tok in parts[:4]):
+            hits.append(f'{pid}:wip.sh')
+    return hits
+
+
+def _pid_alive(
+    pid: int,
+    live_pids: set[int] | frozenset[int] | None = None,
+    *,
+    fail_closed_if_none: bool = False,
+) -> bool:
+    """Return True if ``pid`` is currently alive (fail-closed when ``live_pids`` is unavailable on remote)."""
     if pid <= 0:
         return True
     if live_pids is not None:
         return pid in live_pids
+    if fail_closed_if_none:
+        return True
     if Path(f'/proc/{pid}').exists():
         return True
     try:
@@ -12576,8 +12958,19 @@ def _pid_alive(pid: int, live_pids: set[int] | frozenset[int] | None = None) -> 
         return True
 
 
-def _is_dead_pinned_dev_tag(full_tag: str, live_pids: set[int] | frozenset[int] | None = None) -> tuple[bool, int | None]:
-    """Return ``(is_dead_pinned_tag, pid)`` for CuteAFD dev ``:pinned-<sha>-<pid>`` tags."""
+def _is_dead_pinned_dev_tag(
+    full_tag: str,
+    live_pids: set[int] | frozenset[int] | None = None,
+    *,
+    controller_wip_sh_active: bool = False,
+    fail_closed_if_none: bool = False,
+) -> tuple[bool, int | None]:
+    """Return ``(is_dead_pinned_tag, pid)`` for CuteAFD dev ``:pinned-<sha>-<pid>`` tags.
+
+    The ``<pid>`` in ``:pinned-<sha>-<pid>`` is the controller's (``raptor``) ``wip.sh``
+    ``$BASHPID`` (``wip.sh:1231``), NOT a remote Spark PID. Fails closed (returns ``False``)
+    whenever any ``wip.sh`` runs on the controller or controller ``live_pids`` is unavailable.
+    """
     repo, tag = _split_image_repo_tag(full_tag)
     if repo not in _CUTEAFD_DEV_REPOS:
         return False, None
@@ -12585,7 +12978,9 @@ def _is_dead_pinned_dev_tag(full_tag: str, live_pids: set[int] | frozenset[int] 
     if m is None:
         return False, None
     pid = int(m.group(2))
-    return (not _pid_alive(pid, live_pids)), pid
+    if controller_wip_sh_active:
+        return False, pid
+    return (not _pid_alive(pid, live_pids, fail_closed_if_none=fail_closed_if_none)), pid
 
 
 def _is_managed_cuteafd_digest_repo(repo: str) -> bool:
@@ -12634,6 +13029,14 @@ def _classify_docker_image_tags(
     current_release_tag: str,
     newest_release_by_repo: dict[str, tuple[int, int, int]],
     live_pids: set[int] | frozenset[int] | None = None,
+    controller_wip_sh_active: bool = False,
+    fail_closed_live_pids: bool = False,
+    img_labels: dict | None = None,
+    created_ts: float = 0.0,
+    now: float = 0.0,
+    older_hours: float = DOCKER_GC_MIN_AGE_HOURS,
+    newest_created_by_repo: dict[str, float] | None = None,
+    open_item_ids: set[int] | frozenset[int] = frozenset(),
 ) -> tuple[str | None, list[str]]:
     """Classify a Docker image into ``(stale_reason_or_None, protect_reasons)``.
 
@@ -12676,6 +13079,9 @@ def _classify_docker_image_tags(
         return None, list(dict.fromkeys(protect))
 
     cur_rel_ver = _parse_semver_tag(current_release_tag) if current_release_tag else None
+    has_cuteafd_label = _has_cuteafd_image_label(img_labels)
+    qual_min_hours = max(float(older_hours), QUAL_IMAGE_MIN_AGE_HOURS)
+    qual_age_ok = bool(created_ts > 0 and now > 0 and (now - created_ts) >= qual_min_hours * 3600.0)
     for full_tag in clean_tags:
         repo, tag = _split_image_repo_tag(full_tag)
         if tag == 'latest':
@@ -12718,7 +13124,11 @@ def _classify_docker_image_tags(
             pin_m = _DEV_PINNED_TAG_RE.fullmatch(tag)
             if pin_m is not None:
                 pin_pid = int(pin_m.group(2))
-                if _pid_alive(pin_pid, live_pids):
+                if controller_wip_sh_active:
+                    protect.append(f'protected_active_wip_sh_on_controller:{full_tag}')
+                elif fail_closed_live_pids and live_pids is None:
+                    protect.append(f'protected_controller_live_pids_unavailable:{full_tag}')
+                elif _pid_alive(pin_pid, live_pids, fail_closed_if_none=fail_closed_live_pids):
                     protect.append(f'protected_live_pinned_dev_tag:{full_tag}')
                 else:
                     stale_reasons.append('stale_orphaned_pinned_dev_image')
@@ -12729,10 +13139,34 @@ def _classify_docker_image_tags(
             stale_reasons.append('stale_ergo_image')
             continue
         if _CUTEAFD_QUAL_REPO_RE.fullmatch(repo):
-            stale_reasons.append('stale_qualification_image')
+            open_r = _matching_open_item_reason(full_tag, open_item_ids)
+            if open_r:
+                protect.append(open_r)
+                continue
+            if not qual_age_ok:
+                protect.append(f'within_qualification_grace_window:min_{qual_min_hours:g}h')
+                continue
+            newest_repo_ts = (newest_created_by_repo or {}).get(repo, 0.0)
+            is_superseded_in_repo = bool(created_ts > 0 and newest_repo_ts > created_ts)
+            if has_cuteafd_label or is_superseded_in_repo:
+                stale_reasons.append('stale_qualification_image')
+            else:
+                protect.append(f'protected_unlabeled_newest_qualification_image:{full_tag}')
             continue
         if _DS41RT_REPO_RE.fullmatch(repo):
-            stale_reasons.append('stale_ds41rt_image')
+            open_r = _matching_open_item_reason(full_tag, open_item_ids)
+            if open_r:
+                protect.append(open_r)
+                continue
+            if not qual_age_ok:
+                protect.append(f'within_qualification_grace_window:min_{qual_min_hours:g}h')
+                continue
+            newest_repo_ts = (newest_created_by_repo or {}).get(repo, 0.0)
+            is_superseded_in_repo = bool(created_ts > 0 and newest_repo_ts > created_ts)
+            if has_cuteafd_label and is_superseded_in_repo:
+                stale_reasons.append('stale_ds41rt_image')
+            else:
+                protect.append(f'protected_ds41rt_image_requires_label_and_newer:{full_tag}')
             continue
         protect.append(f'unmanaged_non_cuteafd_image:{full_tag}')
 
@@ -12764,6 +13198,9 @@ def _plan_host_docker_gc(
     wip_liveness_block_reasons: list[str] | None = None,
     wip_liveness_blocks: list[dict] | None = None,
     live_pids: set[int] | frozenset[int] | None = None,
+    controller_wip_sh_active: bool = False,
+    fail_closed_live_pids: bool = False,
+    open_item_ids: set[int] | frozenset[int] = frozenset(),
 ) -> tuple[list[dict], list[dict], list[str]]:
     """Plan safe, age-gated (>=48h) unused Docker image and Docker build-cache GC."""
     older_hours_f, _ = _validate_positive_age(
@@ -12827,13 +13264,17 @@ def _plan_host_docker_gc(
 
     base_digests_set = {_normalize_image_id(d) for d in current_base_digests if d}
 
-    # Discover highest semver release tag per CuteAFD release repo present on this host.
+    # Discover highest semver release tag and newest Created timestamp per repo present on this host.
     newest_release_by_repo: dict[str, tuple[int, int, int]] = {}
+    newest_created_by_repo: dict[str, float] = {}
     for img in images:
+        img_cts = _parse_docker_ts(img.get('Created'))
         for full_tag in (img.get('RepoTags') or ()):
             if not isinstance(full_tag, str) or full_tag == '<none>:<none>':
                 continue
             repo, tag = _split_image_repo_tag(full_tag)
+            if img_cts > newest_created_by_repo.get(repo, 0.0):
+                newest_created_by_repo[repo] = img_cts
             if repo in _CUTEAFD_RELEASE_REPOS:
                 ver = _parse_semver_tag(tag)
                 if ver is not None:
@@ -12856,6 +13297,8 @@ def _plan_host_docker_gc(
         raw_tags = [str(t) for t in (img.get('RepoTags') or ()) if isinstance(t, str)]
         clean_tags = [t for t in raw_tags if t and t != '<none>:<none>']
         raw_digests = [str(d) for d in (img.get('RepoDigests') or ()) if isinstance(d, str) and d]
+        img_cfg = img.get('Config') if isinstance(img.get('Config'), dict) else {}
+        img_labels = img_cfg.get('Labels') if isinstance(img_cfg.get('Labels'), dict) else {}
         created_ts = _parse_docker_ts(img.get('Created'))
         age_hours = round(max(0.0, (now - created_ts) / 3600.0), 2) if created_ts > 0 else 0.0
         est_bytes = unique_size_by_id.get(img_id)
@@ -12883,19 +13326,25 @@ def _plan_host_docker_gc(
             reasons.append(f'used_by_container:{",".join(sorted(using_cnames))}')
 
         # 2. Age gate (>=48h minimum, even when --older-than-hours < 48).
+        img_age_reason = ''
         if created_ts <= 0:
-            reasons.append('unparseable_image_timestamp')
+            img_age_reason = 'unparseable_image_timestamp'
+            reasons.append(img_age_reason)
         elif created_ts >= docker_cutoff:
-            reasons.append(f'within_docker_grace_window:age_{age_hours:g}h_lt_{docker_older_hours:g}h')
+            img_age_reason = f'within_docker_grace_window:age_{age_hours:g}h_lt_{docker_older_hours:g}h'
+            reasons.append(img_age_reason)
 
         # 3. Active PeerSwarm jobs/leases/drivers/systemd references.
-        reasons.extend(_image_matches_active_refs(img_id, clean_tags, raw_digests, active_refs))
+        img_active_ref_reasons = _image_matches_active_refs(img_id, clean_tags, raw_digests, active_refs)
+        reasons.extend(img_active_ref_reasons)
 
         # 4. Evidence pins mentioning image ID or tag.
+        img_pin_reason = ''
         for pin in pins:
             hay = f'{pin.rel} {pin.reason}'
             if (hex_part and hex_part[:12] in hay) or any(t in hay for t in clean_tags):
-                reasons.append(f'evidence_pin:{pin.owner}')
+                img_pin_reason = f'evidence_pin:{pin.owner}'
+                reasons.append(img_pin_reason)
                 break
 
         # 5. Tag/digest policy classification (fail-closed allowlist).
@@ -12908,6 +13357,14 @@ def _plan_host_docker_gc(
             current_release_tag=current_release_tag,
             newest_release_by_repo=newest_release_by_repo,
             live_pids=live_pids,
+            controller_wip_sh_active=controller_wip_sh_active,
+            fail_closed_live_pids=fail_closed_live_pids,
+            img_labels=img_labels,
+            created_ts=created_ts,
+            now=now,
+            older_hours=docker_older_hours,
+            newest_created_by_repo=newest_created_by_repo,
+            open_item_ids=open_item_ids,
         )
         reasons.extend(tag_protect)
         if not clean_tags and 'dangling_requires_writer_exclusion' not in reasons:
@@ -12917,23 +13374,47 @@ def _plan_host_docker_gc(
 
         # G4: Emit safe alias-only untag candidates for orphaned `:pinned-<sha>-<dead_pid>` tags
         # on multi-tag images (`len(clean_tags) >= 2`). Untagging ONLY removes the dead alias tag
-        # while keeping at least one surviving tag on the image (never deleting the image itself).
+        # while keeping at least one surviving tag on the image (never deleting the image itself),
+        # and honors ALL image-level protections (age >= 48h, surviving container usage, image pins,
+        # image active_refs, base/unmanaged digest protection, active controller wip.sh, and
+        # controller live_pids availability).
         if len(clean_tags) >= 2:
+            img_level_untag_blocks: list[str] = []
+            if partial_reason:
+                img_level_untag_blocks.append(partial_reason)
+            if liveness_block_reasons:
+                img_level_untag_blocks.extend(liveness_block_reasons)
+            if build_procs:
+                img_level_untag_blocks.append(f'active_docker_build_process:{",".join(build_procs[:4])}')
+            if controller_wip_sh_active:
+                img_level_untag_blocks.append('protected_active_wip_sh_on_controller')
+            if fail_closed_live_pids and live_pids is None:
+                img_level_untag_blocks.append('protected_controller_live_pids_unavailable')
+            if img_age_reason:
+                img_level_untag_blocks.append(img_age_reason)
+            if using_cnames:
+                img_level_untag_blocks.append(f'used_by_container:{",".join(sorted(using_cnames))}')
+            img_level_untag_blocks.extend(img_active_ref_reasons)
+            if img_pin_reason:
+                img_level_untag_blocks.append(img_pin_reason)
+            for tp in tag_protect:
+                if tp.startswith(('protected_base_image', 'unmanaged_')):
+                    img_level_untag_blocks.append(tp)
+
             dead_pinned_tags: list[tuple[str, int]] = []
             for ft in clean_tags:
-                is_dead_pin, pin_pid = _is_dead_pinned_dev_tag(ft, live_pids)
+                is_dead_pin, pin_pid = _is_dead_pinned_dev_tag(
+                    ft,
+                    live_pids,
+                    controller_wip_sh_active=controller_wip_sh_active,
+                    fail_closed_if_none=fail_closed_live_pids,
+                )
                 if is_dead_pin and pin_pid is not None:
                     dead_pinned_tags.append((ft, pin_pid))
             # Never emit untags for ALL tags on an image — leave at least 1 tag so untag stays alias-only.
             max_untags = len(clean_tags) - 1
             for ft, pin_pid in dead_pinned_tags[:max_untags]:
-                tag_reasons: list[str] = []
-                if partial_reason:
-                    tag_reasons.append(partial_reason)
-                if liveness_block_reasons:
-                    tag_reasons.extend(liveness_block_reasons)
-                if build_procs:
-                    tag_reasons.append(f'active_docker_build_process:{",".join(build_procs[:4])}')
+                tag_reasons: list[str] = list(img_level_untag_blocks)
                 tag_ctrs = sorted(set(surv_by_ref.get(ft) or ()))
                 if tag_ctrs:
                     tag_reasons.append(f'used_by_container:{",".join(tag_ctrs)}')
@@ -13324,6 +13805,15 @@ def run_host_agent(payload: dict) -> dict:
         if isinstance(raw_live_pids, list)
         else None
     )
+    if 'controller_wip_sh_active' in payload:
+        controller_wip_sh_active = bool(payload.get('controller_wip_sh_active'))
+    else:
+        controller_wip_sh_active = (not is_remote) and bool(_active_local_wip_sh_pids())
+    fleet_wip_slots_prune_allowed = bool(payload.get('fleet_wip_slots_prune_allowed', False))
+    fleet_present_wip_instances: set[str] = {
+        str(x) for x in (payload.get('fleet_present_wip_instances') or ())
+        if isinstance(x, str) and x
+    }
     raw_approved_inodes = payload.get('approved_inodes') or {}
     approved_inodes: dict[str, tuple[int, int]] = {}
     for k, v in raw_approved_inodes.items():
@@ -13729,10 +14219,15 @@ def run_host_agent(payload: dict) -> dict:
                     item_policy=item_policy,
                     source_checkout_attribution=source_checkout_attribution,
                     is_remote=is_remote,
+                    role=role,
                     legacy_cache_root=legacy_cache_root,
                     remote_tmp_root=remote_tmp_root,
                     older_hours=older_hours,
                     surviving_container_instances=set(surviving_wip_instances.keys()),
+                    superseded_wip_slots=superseded_wip_slots,
+                    wip_cards_lock_err=wip_cards_lock_err,
+                    fleet_wip_slots_prune_allowed=fleet_wip_slots_prune_allowed,
+                    fleet_present_wip_instances=fleet_present_wip_instances,
                     measure_kept=True,
                     measure_deadline=measure_deadline,
                 )
@@ -13811,6 +14306,9 @@ def run_host_agent(payload: dict) -> dict:
                 wip_liveness_block_reasons=wip_liveness_block_reasons,
                 wip_liveness_blocks=wip_liveness_blocks,
                 live_pids=live_pids,
+                controller_wip_sh_active=controller_wip_sh_active,
+                fail_closed_live_pids=is_remote,
+                open_item_ids=open_item_ids,
             )
             warnings.extend(dk_warnings)
 
@@ -13881,6 +14379,9 @@ def run_host_agent(payload: dict) -> dict:
             'cleanup_class': cleanup_class,
             'applicable_classes': applicable_classes,
             'present_build_caches': present_build_caches,
+            'present_wip_instances': _collect_present_wip_instances(
+                cache_root, containers, legacy_cache_root=legacy_cache_root,
+            ),
             'kache_status': kache_status,
             'cache_root': str(real(cache_root)) if cache_root.exists() else str(cache_root),
             'docker_present': docker_present,
@@ -14462,10 +14963,15 @@ def run_host_agent(payload: dict) -> dict:
                     item_policy=item_policy,
                     source_checkout_attribution=source_checkout_attribution,
                     is_remote=is_remote,
+                    role=role,
                     legacy_cache_root=legacy_cache_root,
                     remote_tmp_root=remote_tmp_root,
                     older_hours=older_hours,
                     surviving_container_instances=set(post_wip_instances.keys()),
+                    superseded_wip_slots=superseded_wip_slots,
+                    wip_cards_lock_err=wip_cards_lock_err,
+                    fleet_wip_slots_prune_allowed=fleet_wip_slots_prune_allowed,
+                    fleet_present_wip_instances=fleet_present_wip_instances,
                     measure_kept=False,
                 )
             except LivenessError as error:
@@ -14481,6 +14987,12 @@ def run_host_agent(payload: dict) -> dict:
         emptied_wip_inodes: set[tuple[int, int]] = set()
         emptied_wip_slots_parents: set[Path] = set()
         skipped_cycle_insts: set[str] = set()
+        # Process wip_slot_meta strictly AFTER wip_root/wip_run removals so meta pruning
+        # can verify on-disk root deletion actually succeeded before unlinking metadata.
+        fs_reclaimable = (
+            [c for c in fs_reclaimable if c.kind != 'wip_slot_meta']
+            + [c for c in fs_reclaimable if c.kind == 'wip_slot_meta']
+        )
         if cache_root.is_dir() and fs_reclaimable:
             real_root = real(cache_root)
             builds_dir = real_root / 'builds'
@@ -14659,8 +15171,9 @@ def run_host_agent(payload: dict) -> dict:
                             broad_roots=_broad_mount_roots(real_root),
                         )
                         if not mnt_r:
+                            eff_surv_kind = 'wip_run' if (cand.kind == 'legacy_build' and c_inst_p) else cand.kind
                             mnt_r = _surviving_wip_instance_reason(
-                                cand.kind, c_inst_p, fresh_wip_insts,
+                                eff_surv_kind, c_inst_p, fresh_wip_insts,
                             )
                         if not mnt_r and fresh_c_refs:
                             c_ref_r = _active_ref_reasons(fresh_c_refs, full_path=str(cand.path))
@@ -14771,16 +15284,34 @@ def run_host_agent(payload: dict) -> dict:
                                 })
                                 continue
 
-                        # Re-verify clone-base, sealed-successor, and git-checkout invariants right before removal.
+                        # Re-verify clone-base, sealed-successor, content markers, wip-slots, and git-checkout invariants right before removal.
                         re_extra_reason = ''
-                        if cand.kind in ('wip_root', 'wip_slot', 'wip_run', 'wip_helper'):
+                        if cand.kind in ('ad_hoc_cache', 'remote_task_snapshot'):
+                            re_extra_reason = _scan_protected_content_markers(cand.path, kind=cand.kind)
+                        elif cand.kind == 'wip_slot_meta':
+                            c_slot_m = str(cand.meta.get('slot') or '')
+                            if not fleet_wip_slots_prune_allowed:
+                                re_extra_reason = 'protected: wip_slot_meta_requires_fleet_plan'
+                            elif c_inst_p and c_inst_p in fleet_present_wip_instances:
+                                re_extra_reason = f'protected: remote_host_wip_exists:{c_inst_p}'
+                            elif c_inst_p and c_inst_p in skipped_cycle_insts:
+                                re_extra_reason = f'local_wip_root_deletion_skipped:wip-{c_inst_p}'
+                            elif c_inst_p and c_inst_p in fresh_wip_insts:
+                                re_extra_reason = f'surviving_wip_container:{c_inst_p}'
+                            elif c_inst_p and _lstat_mode(builds_dir / f'wip-{c_inst_p}') is not None:
+                                re_extra_reason = f'local_wip_root_exists:wip-{c_inst_p}'
+                            elif c_inst_p and _lstat_mode(real_root / 'wip-run' / c_inst_p) is not None:
+                                re_extra_reason = f'local_wip_run_exists:{c_inst_p}'
+                            elif not c_inst_p and c_slot_m and _lstat_mode(builds_dir / 'wip' / 'slots' / c_slot_m) is not None:
+                                re_extra_reason = f'local_wip_slot_exists:{c_slot_m}'
+                        elif cand.kind in ('wip_root', 'wip_slot', 'wip_run', 'wip_helper'):
                             fresh_clones = _collect_clone_base_refs(builds_dir)
                             c_inst = c_inst_p
                             c_slot = str(cand.meta.get('slot') or '')
+                            cycle_ign = set(cand.meta.get('dead_clone_cycle') or ()) - skipped_cycle_insts
                             if cand.kind == 'wip_slot':
                                 re_extra_reason = _clone_base_reason(c_inst, c_slot, fresh_clones)
                             elif c_inst:
-                                cycle_ign = set(cand.meta.get('dead_clone_cycle') or ()) - skipped_cycle_insts
                                 re_extra_reason = _root_clone_base_reason(
                                     builds_dir, c_inst, wip_slots_map, fresh_clones,
                                     extra_ignore_instances=cycle_ign,
@@ -14790,6 +15321,7 @@ def run_host_agent(payload: dict) -> dict:
                                 fresh_se, fresh_ie = _evaluate_host_superseded_state(
                                     builds_dir, superseded_wip_slots, wip_slots_map, fresh_clones,
                                     extra_block_reason=fresh_wc_err, now=now,
+                                    extra_clone_ignore=cycle_ign if cand.kind == 'wip_root' else frozenset(),
                                 )
                                 ev_now = fresh_se.get((c_inst, c_slot)) if cand.kind == 'wip_slot' else fresh_ie.get(c_inst)
                                 if not ev_now or not ev_now.get('eligible'):
@@ -15723,6 +16255,9 @@ def run_host_agent(payload: dict) -> dict:
                 wip_liveness_block_reasons=wip_liveness_block_reasons,
                 wip_liveness_blocks=wip_liveness_blocks,
                 live_pids=live_pids,
+                controller_wip_sh_active=controller_wip_sh_active,
+                fail_closed_live_pids=is_remote,
+                open_item_ids=open_item_ids,
             )
             warnings.extend(dk_warnings)
             kept_out.extend(docker_kept)
@@ -15747,11 +16282,17 @@ def run_host_agent(payload: dict) -> dict:
             untagged_by_img_id: dict[str, set[str]] = {}
             base_digests_set_dk = {_normalize_image_id(d) for d in current_base_digests if d}
             newest_release_by_repo_dk: dict[str, tuple[int, int, int]] = {}
+            newest_created_by_repo_dk: dict[str, float] = {}
+            docker_older_hours_dk = max(float(older_hours), DOCKER_GC_MIN_AGE_HOURS)
+            docker_cutoff_dk = now - docker_older_hours_dk * 3600.0
             for img_rec in post_dk_images:
+                img_cts_r = _parse_docker_ts(img_rec.get('Created'))
                 for full_tag in (img_rec.get('RepoTags') or ()):
                     if not isinstance(full_tag, str) or full_tag == '<none>:<none>':
                         continue
                     repo_r, tag_r = _split_image_repo_tag(full_tag)
+                    if img_cts_r > newest_created_by_repo_dk.get(repo_r, 0.0):
+                        newest_created_by_repo_dk[repo_r] = img_cts_r
                     if repo_r in _CUTEAFD_RELEASE_REPOS:
                         ver_r = _parse_semver_tag(tag_r)
                         if ver_r is not None:
@@ -15791,7 +16332,16 @@ def run_host_agent(payload: dict) -> dict:
                         return _abort_result(f'invalid evidence pin manifest mid-docker-tag-phase: {error}')
 
                     tag_re_reasons: list[str] = []
-                    is_dead_pin_now, pin_pid_now = _is_dead_pinned_dev_tag(full_tag, live_pids)
+                    if controller_wip_sh_active:
+                        tag_re_reasons.append('protected_active_wip_sh_on_controller')
+                    if is_remote and live_pids is None:
+                        tag_re_reasons.append('protected_controller_live_pids_unavailable')
+                    is_dead_pin_now, pin_pid_now = _is_dead_pinned_dev_tag(
+                        full_tag,
+                        live_pids,
+                        controller_wip_sh_active=controller_wip_sh_active,
+                        fail_closed_if_none=is_remote,
+                    )
                     if not is_dead_pin_now:
                         tag_re_reasons.append(f'pinned_dev_tag_pid_alive:{pin_pid_now}')
                     live_img_t, img_t_err = _inspect_single_docker_image(img_id, docker_bin=docker_bin)
@@ -15803,19 +16353,54 @@ def run_host_agent(payload: dict) -> dict:
                         str(t) for t in (live_img_t.get('RepoTags') or ())
                         if isinstance(t, str) and t and t != '<none>:<none>'
                     ]
+                    live_digests_t = [
+                        str(d) for d in (live_img_t.get('RepoDigests') or ())
+                        if isinstance(d, str) and d
+                    ]
                     if full_tag not in live_tags_t:
                         continue
                     # Strict alias-only invariant: NEVER untag the sole remaining tag on an image!
                     if len(live_tags_t) < 2:
                         tag_re_reasons.append('untag_requires_at_least_two_tags')
+                    # Honor all image-level protections (age >= 48h, base/unmanaged digest, active refs, pins, containers).
+                    live_t_cts = _parse_docker_ts(live_img_t.get('Created'))
+                    if live_t_cts <= 0:
+                        tag_re_reasons.append('unparseable_image_timestamp')
+                    elif live_t_cts >= docker_cutoff_dk:
+                        tag_re_reasons.append(f'within_docker_grace_window:min_{docker_older_hours_dk:g}h')
+                    live_t_cfg = live_img_t.get('Config') if isinstance(live_img_t.get('Config'), dict) else {}
+                    live_t_labels = live_t_cfg.get('Labels') if isinstance(live_t_cfg.get('Labels'), dict) else {}
+                    _, live_t_prot = _classify_docker_image_tags(
+                        img_id,
+                        live_tags_t,
+                        live_digests_t,
+                        current_dev_toolchain=current_dev_toolchain,
+                        current_base_digests=base_digests_set_dk,
+                        current_release_tag=current_release_tag,
+                        newest_release_by_repo=newest_release_by_repo_dk,
+                        live_pids=live_pids,
+                        controller_wip_sh_active=controller_wip_sh_active,
+                        fail_closed_live_pids=is_remote,
+                        img_labels=live_t_labels,
+                        created_ts=live_t_cts,
+                        now=now,
+                        older_hours=docker_older_hours_dk,
+                        newest_created_by_repo=newest_created_by_repo_dk,
+                        open_item_ids=open_item_ids,
+                    )
+                    for tp in live_t_prot:
+                        if tp.startswith(('protected_base_image', 'unmanaged_')):
+                            tag_re_reasons.append(tp)
                     live_t_bpids = _active_docker_build_pids()
                     if live_t_bpids:
                         tag_re_reasons.append(f'active_docker_build_process:{",".join(live_t_bpids[:4])}')
                     tag_re_reasons.extend(
-                        _image_matches_active_refs('', [full_tag], [], combined_active_refs + post_dk_refs)
+                        _image_matches_active_refs(img_id, live_tags_t, live_digests_t, combined_active_refs + post_dk_refs)
                     )
+                    hex_t = img_id.removeprefix('sha256:')
                     for pin in pins:
-                        if full_tag in f'{pin.rel} {pin.reason}':
+                        hay_t = f'{pin.rel} {pin.reason}'
+                        if (hex_t and hex_t[:12] in hay_t) or any(t in hay_t for t in live_tags_t):
                             tag_re_reasons.append(f'evidence_pin:{pin.owner}')
                             break
                     _, cur_ctrs_t, cur_ctrs_t_err = _inspect_containers(
@@ -15823,9 +16408,18 @@ def run_host_agent(payload: dict) -> dict:
                     )
                     if cur_ctrs_t is None:
                         return _abort_result(f'docker_unavailable_mid_docker_tag_phase: {cur_ctrs_t_err}')
-                    ctrs_using_tag = sorted({c.name for c in cur_ctrs_t if c.image_ref == full_tag})
-                    if ctrs_using_tag:
-                        tag_re_reasons.append(f'used_by_container:{",".join(ctrs_using_tag)}')
+                    ctrs_using_img_t: list[str] = []
+                    for cur_ct in cur_ctrs_t:
+                        ct_nid = _normalize_image_id(cur_ct.image_id)
+                        ct_ref_hex = cur_ct.image_ref.lower().removeprefix('sha256:') if cur_ct.image_ref else ''
+                        if (
+                            ct_nid == img_id
+                            or (cur_ct.image_ref and (cur_ct.image_ref in live_tags_t or cur_ct.image_ref in live_digests_t))
+                            or (hex_t and len(ct_ref_hex) >= 12 and hex_t.startswith(ct_ref_hex))
+                        ):
+                            ctrs_using_img_t.append(cur_ct.name)
+                    if ctrs_using_img_t:
+                        tag_re_reasons.append(f'used_by_container:{",".join(sorted(set(ctrs_using_img_t)))}')
                     if tag_re_reasons:
                         kept_out.append({
                             **d_item,
@@ -15957,6 +16551,9 @@ def run_host_agent(payload: dict) -> dict:
                     re_reasons: list[str] = []
                     if not live_tags:
                         re_reasons.append('dangling_requires_writer_exclusion')
+                    live_cfg_dk = live_img.get('Config') if isinstance(live_img.get('Config'), dict) else {}
+                    live_labels_dk = live_cfg_dk.get('Labels') if isinstance(live_cfg_dk.get('Labels'), dict) else {}
+                    live_cts_dk = _parse_docker_ts(live_img.get('Created'))
                     stale_r, prot_r = _classify_docker_image_tags(
                         img_id,
                         live_tags,
@@ -15966,6 +16563,14 @@ def run_host_agent(payload: dict) -> dict:
                         current_release_tag=current_release_tag,
                         newest_release_by_repo=newest_release_by_repo_dk,
                         live_pids=live_pids,
+                        controller_wip_sh_active=controller_wip_sh_active,
+                        fail_closed_live_pids=is_remote,
+                        img_labels=live_labels_dk,
+                        created_ts=live_cts_dk,
+                        now=now,
+                        older_hours=docker_older_hours_dk,
+                        newest_created_by_repo=newest_created_by_repo_dk,
+                        open_item_ids=open_item_ids,
                     )
                     re_reasons.extend(prot_r)
                     if not stale_r and not re_reasons:
@@ -16268,6 +16873,9 @@ def run_host_agent(payload: dict) -> dict:
             'cleanup_class': cleanup_class,
             'applicable_classes': applicable_classes,
             'present_build_caches': present_build_caches,
+            'present_wip_instances': _collect_present_wip_instances(
+                cache_root, post_containers, legacy_cache_root=legacy_cache_root,
+            ),
             'kache_status': kache_status,
             'cache_root': str(real(cache_root)) if cache_root.exists() else str(cache_root),
             'docker_present': docker_present,

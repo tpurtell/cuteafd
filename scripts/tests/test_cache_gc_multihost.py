@@ -5,7 +5,7 @@ with mocked SSH/Docker/PeerSwarm/SQLite state — never against live hosts.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import datetime as dt
 import errno
 import fcntl
@@ -38,6 +38,8 @@ _REAL_PROC_CHECK_TARGET = agent._proc_check_target
 _REAL_SCAN_LIVE_DRIVER_REFS = agent.scan_live_driver_refs
 _REAL_KACHE_DAEMON_PIDS = agent._kache_daemon_pids
 _REAL_GPU_COMPUTE_PIDS = agent._gpu_compute_pids
+_REAL_ACTIVE_LOCAL_WIP_SH_PIDS = agent._active_local_wip_sh_pids
+_REAL_COLLECT_COORDINATOR_LIVE_PIDS = mh._collect_coordinator_live_pids
 _REAL_RUN_LOCAL_SUBPROC = mh.run_local_host_agent_subprocess
 
 FIXED_NOW = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.timezone.utc)
@@ -629,6 +631,7 @@ def _container_obj(
     status: str | None = None,
     image_id: str = '',
     image_ref: str = '',
+    labels: dict[str, str] | None = None,
 ) -> dict:
     mounts = []
     if wip_mount is not None:
@@ -645,6 +648,8 @@ def _container_obj(
         cfg['WorkingDir'] = working_dir
     if image_ref:
         cfg['Image'] = image_ref
+    if labels:
+        cfg['Labels'] = dict(labels)
     effective_status = status if status is not None else ('running' if running else 'exited')
     obj = {
         'Id': cid,
@@ -770,11 +775,26 @@ def _build_cluster_at(base_dir: Path, monkeypatch) -> dict:
             )
         return agent.run_host_agent(dict(payload))
 
+    def _hermetic_live_pids(proc_root=None):
+        return _REAL_COLLECT_COORDINATOR_LIVE_PIDS(fake_proc if proc_root is None else proc_root)
+
+    def _hermetic_local_wip_sh(proc_root=None):
+        return _REAL_ACTIVE_LOCAL_WIP_SH_PIDS(fake_proc if proc_root is None else proc_root)
+
+    hermetic_legacy = base_dir / 'hermetic_legacy_cache'
+    hermetic_legacy.mkdir(exist_ok=True)
+    hermetic_remote_tmp = base_dir / 'hermetic_remote_tmp'
+    hermetic_remote_tmp.mkdir(exist_ok=True)
+
     monkeypatch.setattr(agent, '_scan_processes_detailed', _hermetic_scan_procs)
     monkeypatch.setattr(agent, '_proc_check_target', _hermetic_proc_check)
     monkeypatch.setattr(agent, 'scan_live_driver_refs', _hermetic_live_drivers)
     monkeypatch.setattr(agent, '_kache_daemon_pids', _hermetic_kache_pids)
     monkeypatch.setattr(agent, '_gpu_compute_pids', _hermetic_gpu_pids)
+    monkeypatch.setattr(agent, '_active_local_wip_sh_pids', _hermetic_local_wip_sh)
+    monkeypatch.setattr(mh, '_collect_coordinator_live_pids', _hermetic_live_pids)
+    monkeypatch.setattr(mh, 'DEFAULT_LEGACY_CACHE_ROOT', str(hermetic_legacy))
+    monkeypatch.setattr(mh, 'DEFAULT_REMOTE_TMP_ROOT', str(hermetic_remote_tmp))
     monkeypatch.setattr(mh, 'run_local_host_agent_subprocess', _hermetic_local_subproc)
 
     remote_caches = {}
@@ -13849,14 +13869,18 @@ def test_docker_dangling_deferred_and_delete_intent_latest_tag_race_safe(cluster
 
 
 def test_g1_script_scanner_docstrings_multivar_remote_docker_and_bare_py_args(cluster):
-    """#1048 G1:
-    - Python docstrings & external-tree relative `.py` refs do NOT trigger script scan failures.
+    """#1048 G1 + Review #3633 IMPORTANT 6:
+    - Python docstrings do NOT trigger script scan failures.
     - Multi-variable shell paths (`$J/$K/spark2-card.sh`) expand and scan cleanly.
     - Remote SSH `docker run -v $R/kits/$KIT:/h:ro ... python3 /h/mem-spark.py` does not fail on
       missing remote host path while skipping the container mount cleanly.
     - Space-joined `env TREES=a b /.../card2.sh 0 3000 gate_bits2.py` & `pytest-gpu.sh <snap> tests/...py`
-      resolve their scripts cleanly with 0 failures.
-    - Real unreadable FIFOs and real missing `.sh` wrappers STILL fail closed!"""
+      resolve their existing scripts cleanly.
+    - Missing bare `.py` args after a resolved `.sh` wrapper AND missing slash-relative `.py`
+      string literals are NEVER silently dropped: they record `missing_scoped_py`, which scopes
+      to the job's host/item (protecting the job's item & unattributed slots on its host without
+      poisoning unrelated Sparks or unrelated closed items!).
+    - Real unreadable FIFOs and real missing `.sh` wrappers STILL fail closed cluster-wide!"""
     state_dir = cluster['raptor_cache'].parent
     work_dir = state_dir / 'work/data/2026/12/20/g1-test'
     kit_dir = work_dir / 'kit-v1'
@@ -13864,13 +13888,20 @@ def test_g1_script_scanner_docstrings_multivar_remote_docker_and_bare_py_args(cl
     (snap_dir / 'tests/gemm').mkdir(parents=True, exist_ok=True)
     kit_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Python script with docstrings + os.path.join external ref + real WIP token.
+    # 1. Python script with docstrings + real WIP token (0 failures when no missing slash-relative .py literal).
     gate_py = work_dir / 'gate_bits2.py'
     gate_py.write_text(
         '"""Gate helper referencing frozen-card-7/mem.py and tests/_reference/fitq_trellis.py."""\n'
+        'def run():\n'
+        '    """Docstring mentioning other/missing.py."""\n'
+        '    return "wip-g1-py-alive"\n',
+        encoding='utf-8',
+    )
+    # Python script with a missing slash-relative .py literal -> MUST record `missing_scoped_py`!
+    gate_missing_lit_py = work_dir / 'gate_missing_lit.py'
+    gate_missing_lit_py.write_text(
         'import os\n'
         'def run(a):\n'
-        '    """Docstring mentioning other/missing.py."""\n'
         '    p = os.path.join(a.ref, "tests/_reference/fitq_trellis.py")\n'
         '    return "wip-g1-py-alive", p\n',
         encoding='utf-8',
@@ -13906,6 +13937,87 @@ def test_g1_script_scanner_docstrings_multivar_remote_docker_and_bare_py_args(cl
     assert fails1 == [], fails1
     assert 'wip-g1-py-alive' in toks1
 
+    # Missing bare .py arg after resolved wrapper -> recorded as `missing_scoped_py` (NOT dropped!)
+    _t_m1, _p_m1, fails_m1 = agent._extract_wip_tokens_and_paths_from_job(
+        f'bash {card2_sh} 0 3000 missing_helper.py', str(work_dir), roots, allow_agent_scratch=True,
+    )
+    assert len(fails_m1) == 1 and fails_m1[0]['reason'] == 'missing_scoped_py', fails_m1
+
+    # Missing slash-relative .py literal inside Python -> recorded as `missing_scoped_py` (NOT dropped!)
+    toks_m2, _p_m2, fails_m2 = agent._extract_wip_tokens_and_paths_from_job(
+        f'bash {card2_sh} 0 3000 gate_missing_lit.py', str(work_dir), roots, allow_agent_scratch=True,
+    )
+    assert 'wip-g1-py-alive' in toks_m2
+    assert len(fails_m2) == 1 and fails_m2[0]['reason'] == 'missing_scoped_py', fails_m2
+
+    # Scoped host inference: explicit single-host lock (`gpu0` -> raptor) narrows `missing_scoped_py` to ['raptor']
+    # without poisoning Sparks, while multi-host cues (`--sparks ostrich`) stay cluster-wide!
+    inv = mh.load_cluster_inventory(cluster['config'])
+    assert mh._infer_coordinator_job_scope_hosts(
+        inv, jlocks=['gpu0'], command=f'bash {card2_sh} 0 3000 missing_helper.py',
+        workdir=str(work_dir), failures=fails_m1,
+    ) == ['raptor']
+    assert mh._infer_coordinator_job_scope_hosts(
+        inv, jlocks=['gpu0'], command=f'bash {card2_sh} --sparks ostrich missing_helper.py',
+        workdir=str(work_dir), failures=fails_m1,
+    ) is None
+
+    # End-to-end DB scoping: job on raptor (gpu0, item #925) with missing_scoped_py protects
+    # item #925's slot AND unattributed legacy slots on raptor, does NOT block closed item #863's
+    # attributed slot on raptor, and does NOT poison ostrich!
+    age_80h = FIXED_NOW.timestamp() - 80.0 * 3600.0
+    root = cluster['raptor_cache']
+    _make_file(root / 'builds/wip-item925/blob', age=age_80h)
+    _backdate_tree(root / 'builds/wip-item925', age=age_80h)
+    _make_file(root / 'builds/wip-unattr/blob', age=age_80h)
+    _backdate_tree(root / 'builds/wip-unattr', age=age_80h)
+    _make_file(root / 'builds/wip-closed863/blob', age=age_80h)
+    _backdate_tree(root / 'builds/wip-closed863', age=age_80h)
+    _make_file(
+        root / 'wip-slots/item925/s_925.json', age=age_80h,
+        content=json.dumps({'wip_instance': 'item925', 'slot': 's_925', 'item_id': 925}).encode(),
+    )
+    _make_file(
+        root / 'wip-slots/closed863/s_863.json', age=age_80h,
+        content=json.dumps({'wip_instance': 'closed863', 'slot': 's_863', 'item_id': 863}).encode(),
+    )
+    ostrich_cache = cluster['remote_caches']['ostrich']
+    _make_file(ostrich_cache / 'builds/wip-ostrich-dead/blob', age=age_80h)
+    _backdate_tree(ostrich_cache / 'builds/wip-ostrich-dead', age=age_80h)
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (925, 't925', 'in_progress', '', 'work/agy/t925')")
+    conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (863, 't863', 'done', '', 'work/agy/t863')")
+    jcols = {r[1] for r in conn.execute('PRAGMA table_info(jobs)').fetchall()}
+    if 'item_id' not in jcols:
+        conn.execute('ALTER TABLE jobs ADD COLUMN item_id INTEGER')
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, workdir, command, locks_json, status, peer_id, item_id) "
+        "VALUES (9001, 'duel925', 'peerswarm-job-9001.service', 'raptor', ?, ?, '[\"gpu0\"]', 'running', 'agy', 925)",
+        (str(work_dir), f'bash {card2_sh} 0 3000 missing_helper.py'),
+    )
+    conn.commit()
+    conn.close()
+
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_g1_scope', cluster['tmp'] / 'dk_g1_scope.json', [])
+    ec_p, rep_p = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='raptor,ostrich',
+        older_than_hours=24.0, allow_busy=True, apply=False, now_utc=FIXED_NOW,
+        remote_runner=lambda h, p, _t: agent.run_host_agent({**p, 'cache_root': str(cluster['remote_caches'][h]), 'docker_bin': str(fake_dk)}),
+        local_runner=agent.run_host_agent, docker_bin=str(fake_dk),
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_p == 0, rep_p
+    by_h = {h['host']: h for h in rep_p['hosts']}
+    raptor_cands = {c['rel'] for c in by_h['raptor']['candidates']}
+    raptor_kept = {k['rel']: k['reasons'] for k in by_h['raptor']['kept']}
+    assert 'builds/wip-closed863' in raptor_cands
+    assert 'builds/wip-item925' in raptor_kept
+    assert 'builds/wip-unattr' in raptor_kept
+    assert any('missing_scoped_py' in r for r in raptor_kept['builds/wip-unattr'])
+    ostrich_cands = {c['rel'] for c in by_h['ostrich']['candidates']}
+    assert 'builds/wip-ostrich-dead' in ostrich_cands
+
     _toks2, _p2, fails2 = agent._extract_wip_tokens_and_paths_from_job(
         f'bash {outer_sh}', str(work_dir), roots, allow_agent_scratch=True,
     )
@@ -13922,6 +14034,10 @@ def test_g1_script_scanner_docstrings_multivar_remote_docker_and_bare_py_args(cl
         f'bash {work_dir}/definitely-missing.sh', str(work_dir), roots, allow_agent_scratch=True,
     )
     assert len(fails4) == 1 and fails4[0]['reason'] == 'missing', fails4
+    assert mh._infer_coordinator_job_scope_hosts(
+        inv, jlocks=['gpu0'], command=f'bash {work_dir}/definitely-missing.sh',
+        workdir=str(work_dir), failures=fails4,
+    ) is None
 
     fifo_sh = work_dir / 'unreadable.sh'
     os.mkfifo(fifo_sh)
@@ -13931,63 +14047,77 @@ def test_g1_script_scanner_docstrings_multivar_remote_docker_and_bare_py_args(cl
     assert len(fails5) == 1 and fails5[0]['reason'] == 'non_regular', fails5
 
 
-def test_g2_clone_base_self_deadlock_dead_cycles_closed_reviews_and_stale_wip_slots_meta(cluster):
-    """#1048 G2:
+def test_g2_clone_base_self_deadlock_dead_cycles_closed_reviews_and_fleet_wip_slots_meta(cluster):
+    """#1048 G2 + Review #3633 IMPORTANT 4:
     - Intra-root `cloned_from` does not self-deadlock a dead `wip-<inst>` root.
     - Pure dead cross-root clone cycles (`cycA <-> cycB`, both >48h) are broken and reclaimed,
       while a cycle touching any live/recent root (`cycLive <1h <-> cycOld >48h`) stays protected!
     - Stale `changes_requested` reviews on `done` items no longer keep dead WIP roots alive,
       while reviews on open items still protect!
-    - Stale `wip-slots/<inst>/<slot>.json` (>48h, closed item, no local root/container) are pruned
-      along with empty `<inst>` subdirs, while open-item / recent / live-superseded metadata stay."""
+    - Single-host (`--hosts local`) REFUSES to prune fleet-wide `wip-slots/*.json` metadata
+      (`protected: wip_slot_meta_requires_fleet_plan`).
+    - Fleet-wide (`--hosts all`) prunes `wip-slots/deadmeta/s1.json` + empty subdir ONLY when ALL
+      hosts succeed AND NO Spark has `wip-deadmeta`, while keeping `wip-slots/remote1/s1.json` when
+      a Spark still has `builds/wip-remote1` or a stopped container for `remote1`, and refusing to
+      prune if any Spark is skipped/busy!
+    - Apply-time re-check skips deleting `wip-slots/<inst>/*.json` when local `builds/wip-<inst>`
+      deletion was skipped or failed!"""
     root = cluster['raptor_cache']
-    age_72h = FIXED_NOW.timestamp() - 72.0 * 3600.0
+    age_80h = FIXED_NOW.timestamp() - 80.0 * 3600.0
     age_1h = FIXED_NOW.timestamp() - 1.0 * 3600.0
 
     # 1. Intra-root self-clone deadlock: wip-self/slots/s2 clones self:s1.
-    _make_file(root / 'builds/wip-self/slots/s1/coordinator/META.json', age=age_72h, content=b'{"slot":"s1"}')
-    _make_file(root / 'builds/wip-self/slots/s2/coordinator/META.json', age=age_72h, content=b'{"slot":"s2","cloned_from":"self:s1"}')
-    _backdate_tree(root / 'builds/wip-self', age=age_72h)
+    _make_file(root / 'builds/wip-self/slots/s1/coordinator/META.json', age=age_80h, content=b'{"slot":"s1"}')
+    _make_file(root / 'builds/wip-self/slots/s2/coordinator/META.json', age=age_80h, content=b'{"slot":"s2","cloned_from":"self:s1"}')
+    _backdate_tree(root / 'builds/wip-self', age=age_80h)
 
     # 2. Pure dead cross-root clone cycle: cycA <-> cycB (both >72h).
-    _make_file(root / 'builds/wip-cyca/slots/sa/coordinator/META.json', age=age_72h, content=b'{"slot":"sa","cloned_from":"cycb:sb"}')
-    _make_file(root / 'builds/wip-cycb/slots/sb/coordinator/META.json', age=age_72h, content=b'{"slot":"sb","cloned_from":"cyca:sa"}')
-    _backdate_tree(root / 'builds/wip-cyca', age=age_72h)
-    _backdate_tree(root / 'builds/wip-cycb', age=age_72h)
+    _make_file(root / 'builds/wip-cyca/slots/sa/coordinator/META.json', age=age_80h, content=b'{"slot":"sa","cloned_from":"cycb:sb"}')
+    _make_file(root / 'builds/wip-cycb/slots/sb/coordinator/META.json', age=age_80h, content=b'{"slot":"sb","cloned_from":"cyca:sa"}')
+    _backdate_tree(root / 'builds/wip-cyca', age=age_80h)
+    _backdate_tree(root / 'builds/wip-cycb', age=age_80h)
 
     # 3. Live cross-root clone dependency: cycLive (<1h) clones cycOld (>72h) -> BOTH stay protected!
-    _make_file(root / 'builds/wip-cycold/slots/so/coordinator/META.json', age=age_72h, content=b'{"slot":"so","cloned_from":"cyclive:sl"}')
+    _make_file(root / 'builds/wip-cycold/slots/so/coordinator/META.json', age=age_80h, content=b'{"slot":"so","cloned_from":"cyclive:sl"}')
     _make_file(root / 'builds/wip-cyclive/slots/sl/coordinator/META.json', age=age_1h, content=b'{"slot":"sl","cloned_from":"cycold:so"}')
-    _backdate_tree(root / 'builds/wip-cycold', age=age_72h)
+    _backdate_tree(root / 'builds/wip-cycold', age=age_80h)
     _backdate_tree(root / 'builds/wip-cyclive', age=age_1h)
 
     # 4. Dead WIP root referenced ONLY by a stale changes_requested review on a DONE item (#852),
     #    vs one referenced by a changes_requested review on an OPEN item (#853).
-    _make_file(root / 'builds/wip-done852/blob', age=age_72h)
-    _backdate_tree(root / 'builds/wip-done852', age=age_72h)
-    _make_file(root / 'builds/wip-open853/blob', age=age_72h)
-    _backdate_tree(root / 'builds/wip-open853', age=age_72h)
+    _make_file(root / 'builds/wip-done852/blob', age=age_80h)
+    _backdate_tree(root / 'builds/wip-done852', age=age_80h)
+    _make_file(root / 'builds/wip-open853/blob', age=age_80h)
+    _backdate_tree(root / 'builds/wip-open853', age=age_80h)
 
-    # 5. Stale vs protected wip-slots/*.json metadata files.
+    # 5. Stale vs protected wip-slots/*.json metadata files (distinct slot names).
     _make_file(
-        root / 'wip-slots/deadmeta/s1.json', age=age_72h,
-        content=json.dumps({'wip_instance': 'deadmeta', 'slot': 's1', 'item_id': 852}).encode(),
+        root / 'wip-slots/deadmeta/s_dead.json', age=age_80h,
+        content=json.dumps({'wip_instance': 'deadmeta', 'slot': 's_dead', 'item_id': 852}).encode(),
     )
     _make_file(
-        root / 'wip-slots/recentmeta/s1.json', age=age_1h,
-        content=json.dumps({'wip_instance': 'recentmeta', 'slot': 's1', 'item_id': 852}).encode(),
+        root / 'wip-slots/remote1/s_rem1.json', age=age_80h,
+        content=json.dumps({'wip_instance': 'remote1', 'slot': 's_rem1', 'item_id': 852}).encode(),
     )
     _make_file(
-        root / 'wip-slots/openmeta/s1.json', age=age_72h,
-        content=json.dumps({'wip_instance': 'openmeta', 'slot': 's1', 'item_id': 853}).encode(),
+        root / 'wip-slots/recentmeta/s_rec.json', age=age_1h,
+        content=json.dumps({'wip_instance': 'recentmeta', 'slot': 's_rec', 'item_id': 852}).encode(),
     )
-    _backdate_tree(root / 'wip-slots/deadmeta', age=age_72h)
-    _backdate_tree(root / 'wip-slots/openmeta', age=age_72h)
+    _make_file(
+        root / 'wip-slots/openmeta/s_open.json', age=age_80h,
+        content=json.dumps({'wip_instance': 'openmeta', 'slot': 's_open', 'item_id': 853}).encode(),
+    )
+    _backdate_tree(root / 'wip-slots/deadmeta', age=age_80h)
+    _backdate_tree(root / 'wip-slots/remote1', age=age_80h)
+    _backdate_tree(root / 'wip-slots/openmeta', age=age_80h)
+
+    # Put builds/wip-remote1 on ostrich so remote1 MUST NOT have its wip-slots metadata pruned on raptor!
+    _make_file(cluster['remote_caches']['ostrich'] / 'builds/wip-remote1/slots/s_rem1/blob', age=age_80h)
+    _backdate_tree(cluster['remote_caches']['ostrich'] / 'builds/wip-remote1', age=age_80h)
 
     conn = sqlite3.connect(str(cluster['db']))
     conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (852, 't852', 'done', '', 'work/agy/done852')")
     conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (853, 't853', 'in_progress', '', 'work/agy/open853')")
-    # Ensure reviews table has item_id column (matches production schema).
     rcols = {r[1] for r in conn.execute('PRAGMA table_info(reviews)').fetchall()}
     if 'item_id' not in rcols:
         conn.execute('ALTER TABLE reviews ADD COLUMN item_id INTEGER')
@@ -14003,6 +14133,163 @@ def test_g2_clone_base_self_deadlock_dead_cycles_closed_reviews_and_stale_wip_sl
     conn.close()
 
     fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_g2', cluster['tmp'] / 'dk_g2.json', [])
+    # Part A: Single-host (`hosts_spec='local'`) reclaims local dead WIP roots, but REFUSES to prune wip-slots!
+    ec_loc, rep_loc = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='local',
+        older_than_hours=24.0, allow_busy=True, apply=True, actor='agy', now_utc=FIXED_NOW,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+        local_runner=agent.run_host_agent,
+    )
+    assert ec_loc == 0, rep_loc
+    assert rep_loc['hosts'][0]['errors'] == []
+    assert not (root / 'builds/wip-self').exists()
+    assert not (root / 'builds/wip-cyca').exists()
+    assert not (root / 'builds/wip-cycb').exists()
+    assert not (root / 'builds/wip-done852').exists()
+    assert (root / 'builds/wip-cycold').is_dir()
+    assert (root / 'builds/wip-cyclive').is_dir()
+    assert (root / 'builds/wip-open853').is_dir()
+    # wip-slots MUST NOT be pruned on a single-host run!
+    assert (root / 'wip-slots/deadmeta/s_dead.json').is_file()
+    assert (root / 'wip-slots/remote1/s_rem1.json').is_file()
+    kept_loc = {k['rel']: k['reasons'] for k in rep_loc['hosts'][0]['kept']}
+    assert 'protected: wip_slot_meta_requires_fleet_plan' in kept_loc['wip-slots/deadmeta/s_dead.json']
+
+    # Part B: Fleet-wide (`hosts_spec='all'`) with one unreachable/error Spark MUST still fail closed!
+    inv = mh.load_cluster_inventory(cluster['config'])
+    all_remote_caches = dict(cluster['remote_caches'])
+    for h in inv.host_order:
+        if h != 'raptor' and h not in all_remote_caches:
+            rc = cluster['tmp'] / f'remote_{h}' / 'caches'
+            rc.mkdir(parents=True, exist_ok=True)
+            all_remote_caches[h] = rc
+
+    def run_fleet_one_error(host: str, payload: dict, timeout: int) -> dict:
+        if host == 'emu':
+            return {'host': host, 'role': payload['role'], 'status': 'unreachable', 'exit_code': 1, 'error': 'ssh down'}
+        return agent.run_host_agent({**payload, 'cache_root': str(all_remote_caches[host]), 'docker_bin': str(fake_dk)})
+
+    ec_part, rep_part = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='all',
+        older_than_hours=24.0, allow_busy=True, apply=False, now_utc=FIXED_NOW,
+        remote_runner=run_fleet_one_error, local_runner=agent.run_host_agent,
+        docker_bin=str(fake_dk), pr_commits_loader=lambda: {},
+        driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    raptor_part = next(h for h in rep_part['hosts'] if h['host'] == 'raptor')
+    assert not any(c['rel'] == 'wip-slots/deadmeta/s_dead.json' for c in raptor_part['candidates'])
+
+    # Part C: Complete fleet-wide (`hosts_spec='all'`) where all hosts succeed:
+    # - `deadmeta` (absent everywhere) IS pruned + empty subdir removed!
+    # - `remote1` (still present on ostrich!) STAYS protected on raptor!
+    # - `skiproot` (present on raptor, touched between plan & apply) -> root skipped AND meta NOT deleted!
+    _make_file(root / 'builds/wip-skiproot/blob', age=age_80h)
+    _backdate_tree(root / 'builds/wip-skiproot', age=age_80h)
+    _make_file(
+        root / 'wip-slots/skiproot/s_skip.json', age=age_80h,
+        content=json.dumps({'wip_instance': 'skiproot', 'slot': 's_skip', 'item_id': 852}).encode(),
+    )
+    _backdate_tree(root / 'wip-slots/skiproot', age=age_80h)
+
+    def run_fleet_ok(host: str, payload: dict, timeout: int) -> dict:
+        return agent.run_host_agent({**payload, 'cache_root': str(all_remote_caches[host]), 'docker_bin': str(fake_dk)})
+
+    plan_fleet = cluster['tmp'] / 'g2_fleet_plan.json'
+    ec_fp, rep_fp = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='all',
+        older_than_hours=24.0, allow_busy=True, apply=False, plan_out=plan_fleet, now_utc=FIXED_NOW,
+        remote_runner=run_fleet_ok, local_runner=agent.run_host_agent,
+        docker_bin=str(fake_dk), pr_commits_loader=lambda: {},
+        driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_fp == 0, rep_fp
+    raptor_fp = next(h for h in rep_fp['hosts'] if h['host'] == 'raptor')
+    fp_cands = {c['rel'] for c in raptor_fp['candidates']}
+    fp_kept = {k['rel']: k['reasons'] for k in raptor_fp['kept']}
+    assert 'wip-slots/deadmeta/s_dead.json' in fp_cands
+    assert 'wip-slots/skiproot/s_skip.json' in fp_cands
+    assert 'protected: remote_host_wip_exists:remote1' in fp_kept['wip-slots/remote1/s_rem1.json']
+
+    # Touch builds/wip-skiproot right before apply so its deletion is skipped at apply time!
+    _make_file(root / 'builds/wip-skiproot/fresh-touch', age=age_1h)
+    ec_fa, rep_fa = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='all',
+        older_than_hours=24.0, allow_busy=True, apply=True, actor='agy', plan_in=plan_fleet,
+        now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+        remote_runner=run_fleet_ok, local_runner=agent.run_host_agent,
+        docker_bin=str(fake_dk), pr_commits_loader=lambda: {},
+        driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_fa == 0, rep_fa
+    assert not (root / 'wip-slots/deadmeta/s_dead.json').exists()
+    assert not (root / 'wip-slots/deadmeta').exists()
+    assert (root / 'wip-slots').is_dir()
+    assert (root / 'wip-slots/remote1/s_rem1.json').is_file()
+    assert (root / 'builds/wip-skiproot/fresh-touch').is_file()
+    assert (root / 'wip-slots/skiproot/s_skip.json').is_file()
+    assert (root / 'wip-slots/recentmeta/s_rec.json').is_file()
+    assert (root / 'wip-slots/openmeta/s_open.json').is_file()
+
+
+def test_g2_superseded_mutual_clone_cycle_breaks_safely_and_preserves_unsealed(cluster):
+    """Review #3633 IMPORTANT 8: Superseded mutual-clone roots (`supcyca <-> supcycb`, both <24h
+    old so ONLY superseded early-reclaim applies) recompute `sup_info` with the cycle exemption
+    and break cleanly in plan & apply, while a cycle with one unsealed successor stays protected!"""
+    root = cluster['raptor_cache']
+    age_2h = FIXED_NOW.timestamp() - 2.0 * 3600.0
+    rev = 'a' * 40
+
+    def _seal_slot(root_name: str, slot_name: str, *, inst_name: str, cloned_from: str = '', seal: bool = True) -> None:
+        rdir = root / 'builds' / root_name / 'slots' / slot_name / 'coordinator'
+        rdir.mkdir(parents=True, exist_ok=True)
+        meta = {'slot': slot_name, 'wip_instance': inst_name, 'revision': rev}
+        if cloned_from:
+            meta['cloned_from'] = cloned_from
+        raw = json.dumps(meta).encode()
+        _make_file(rdir / 'META.json', age=age_2h, content=raw)
+        if seal:
+            _make_file(rdir / 'FINGERPRINT', age=age_2h, content=(hashlib.sha256(raw).hexdigest() + '\n').encode())
+            _make_file(rdir / 'workspace/.cuteafd-source-revision', age=age_2h, content=(rev + '\n').encode())
+
+    # Validly sealed successor slot for the eligible superseded cycle.
+    _seal_slot('wip-succ', 'snew', inst_name='succ', seal=True)
+    _seal_slot('wip-supcyca', 'sa', inst_name='supcyca', cloned_from='supcycb:sb', seal=True)
+    _seal_slot('wip-supcycb', 'sb', inst_name='supcycb', cloned_from='supcyca:sa', seal=True)
+    # Ineligible superseded cycle: badcycb's successor `wip-unsealed:sbad` is NOT sealed!
+    _seal_slot('wip-unsealed', 'sbad', inst_name='unsealed', seal=False)
+    _seal_slot('wip-badcyca', 'ba', inst_name='badcyca', cloned_from='badcycb:bb', seal=True)
+    _seal_slot('wip-badcycb', 'bb', inst_name='badcycb', cloned_from='badcyca:ba', seal=True)
+    for d in ('wip-succ', 'wip-supcyca', 'wip-supcycb', 'wip-unsealed', 'wip-badcyca', 'wip-badcycb'):
+        _backdate_tree(root / 'builds' / d, age=age_2h)
+
+    for inst, slot, s_inst, s_slot in (
+        ('supcyca', 'sa', 'succ', 'snew'),
+        ('supcycb', 'sb', 'succ', 'snew'),
+        ('badcyca', 'ba', 'succ', 'snew'),
+        ('badcycb', 'bb', 'unsealed', 'sbad'),
+    ):
+        _make_file(
+            root / 'wip-slots' / inst / f'{slot}.json', age=age_2h,
+            content=json.dumps({
+                'wip_instance': inst, 'slot': slot, 'item_id': 852,
+                'superseded_by': {'wip_instance': s_inst, 'slot': s_slot, 'revision': rev},
+            }).encode(),
+        )
+    _make_file(
+        root / 'wip-slots/succ/snew.json', age=age_2h,
+        content=json.dumps({'wip_instance': 'succ', 'slot': 'snew', 'item_id': 852}).encode(),
+    )
+
+    conn = sqlite3.connect(str(cluster['db']))
+    jcols = {r[1] for r in conn.execute('PRAGMA table_info(jobs)').fetchall()}
+    if 'item_id' not in jcols:
+        conn.execute('ALTER TABLE jobs ADD COLUMN item_id INTEGER')
+    conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (852, 't852', 'done', '', 'work/agy/done852')")
+    conn.commit()
+    conn.close()
+
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_g2_sup', cluster['tmp'] / 'dk_g2_sup.json', [])
     ec_a, rep_a = mh.run_multihost_gc(
         cache_root=root, config_path=cluster['config'], hosts_spec='local',
         older_than_hours=24.0, allow_busy=True, apply=True, actor='agy', now_utc=FIXED_NOW,
@@ -14012,94 +14299,150 @@ def test_g2_clone_base_self_deadlock_dead_cycles_closed_reviews_and_stale_wip_sl
     )
     assert ec_a == 0, rep_a
     assert rep_a['hosts'][0]['errors'] == []
-
-    # Reclaimed: intra-root self-clone, dead cross-root cycle, done-item review target, stale metadata!
-    assert not (root / 'builds/wip-self').exists()
-    assert not (root / 'builds/wip-cyca').exists()
-    assert not (root / 'builds/wip-cycb').exists()
-    assert not (root / 'builds/wip-done852').exists()
-    assert not (root / 'wip-slots/deadmeta/s1.json').exists()
-    assert not (root / 'wip-slots/deadmeta').exists()
-    assert (root / 'wip-slots').is_dir()
-
-    # Protected: live/recent clone cycle pair, open-item review target, recent/open metadata!
-    assert (root / 'builds/wip-cycold').is_dir()
-    assert (root / 'builds/wip-cyclive').is_dir()
-    assert (root / 'builds/wip-open853').is_dir()
-    assert (root / 'wip-slots/recentmeta/s1.json').is_file()
-    assert (root / 'wip-slots/openmeta/s1.json').is_file()
+    # Eligible superseded mutual-clone cycle broke and was reclaimed cleanly!
+    assert not (root / 'builds/wip-supcyca').exists()
+    assert not (root / 'builds/wip-supcycb').exists()
+    # Successor and one-side-unsealed cycle stayed protected!
+    assert (root / 'builds/wip-succ').is_dir()
+    assert (root / 'builds/wip-badcyca').is_dir()
+    assert (root / 'builds/wip-badcycb').is_dir()
 
 
-def test_g3_ad_hoc_top_level_cache_dirs_swept_while_protected_stores_and_open_items_kept(cluster):
-    """#1048 G3: Ad-hoc top-level directories under caches/ are swept safely while protected
-    shared stores (`kache`, `ruff`, `uv`, `placement-sets`, `pmul399-*`), open items, pins, and
-    recent dirs remain protected."""
-    root = cluster['raptor_cache']
-    age_72h = FIXED_NOW.timestamp() - 72.0 * 3600.0
-    age_1h = FIXED_NOW.timestamp() - 1.0 * 3600.0
+def test_g3_ad_hoc_top_level_cache_dirs_scoped_to_sparks_72h_closed_item_and_content_guards(cluster):
+    """#1048 G3 + Review #3633 BLOCKER 1:
+    - Excluded on coordinator (`raptor`) and quant host (`maxq`) so controller scratch/venv/exports
+      are NEVER touched by Clean All (`--older-than-hours 3`).
+    - On remote Sparks (`cassowary`), enforces hard `>= 72h` minimum (71h kept even at `older_than_hours=3`),
+      requires an embedded verified closed item ID (names without one like `codex-old-run`, `tmp.26060`,
+      `venv-ml` are kept), and refuses directories containing `*.safetensors`, model cards/metadata
+      (`README.md`, `config.json`, `cuteafd.json`, `tokenizer.json`), venvs (`pyvenv.cfg`), or
+      SparkNest seals (`.sparknest*`, `PROGRAMS.json`, `INPUTS.json`, `ACTIVE.json`) even with a closed ID!"""
+    age_80h = FIXED_NOW.timestamp() - 80.0 * 3600.0
+    age_71h = FIXED_NOW.timestamp() - 71.0 * 3600.0
+    raptor_root = cluster['raptor_cache']
+    spark_root = cluster['remote_caches']['cassowary']
+    maxq_root = cluster['remote_caches']['maxq']
 
-    # Reclaimable ad-hoc top-level dirs.
-    _make_file(root / 'claude-qwen863-arm/weights.bin', age=age_72h, content=b'x' * 8192)
-    _backdate_tree(root / 'claude-qwen863-arm', age=age_72h)
-    _make_file(root / 'codex-old-run/out.bin', age=age_72h, content=b'y' * 8192)
-    _backdate_tree(root / 'codex-old-run', age=age_72h)
+    # Raptor and maxq ad-hoc dir with closed item ID >72h -> MUST STILL BE EXCLUDED!
+    for host_root in (raptor_root, maxq_root):
+        _make_file(host_root / 'claude-qwen863-arm/out.bin', age=age_80h, content=b'x' * 4096)
+        _backdate_tree(host_root / 'claude-qwen863-arm', age=age_80h)
 
-    # Protected top-level dirs.
+    # Spark reclaimable ad-hoc dir: closed item #863, >72h, plain build scratch.
+    _make_file(spark_root / 'claude-qwen863-arm/out.bin', age=age_80h, content=b'x' * 8192)
+    _backdate_tree(spark_root / 'claude-qwen863-arm', age=age_80h)
+
+    # Spark protected ad-hoc dirs:
+    # - 71h old (< 72h floor even with Clean All older_than_hours=3!)
+    _make_file(spark_root / 'claude-qwen863-too-young/out.bin', age=age_71h)
+    _backdate_tree(spark_root / 'claude-qwen863-too-young', age=age_71h)
+    # - No closed item ID (`codex-old-run`, `tmp.26060`, `venv-312`)
+    for no_id in ('codex-old-run', 'tmp.26060', 'venv-312', 'unknown-99999'):
+        _make_file(spark_root / no_id / 'out.bin', age=age_80h)
+        _backdate_tree(spark_root / no_id, age=age_80h)
+    # - Closed item ID #287 / #863 BUT holding model weights, model card, checkpoint metadata, venv, or SparkNest seal!
+    guarded_markers = {
+        'exl3-trellis-opt-287': 'sub/model-00001-of-00002.safetensors',
+        'qwen863-card': 'README.md',
+        'qwen863-cfg': 'config.json',
+        'qwen863-cuteafd': 'cuteafd.json',
+        'qwen863-tok': 'tokenizer.json',
+        'qwen863-seal': '.sparknest-seal',
+        'qwen863-programs': 'PROGRAMS.json',
+        'qwen863-inputs': 'INPUTS.json',
+        'qwen863-active': 'ACTIVE.json',
+        'qwen863-venv': 'pyvenv.cfg',
+    }
+    for dname, rel_marker in guarded_markers.items():
+        _make_file(spark_root / dname / rel_marker, age=age_80h, content=b'keep')
+        _backdate_tree(spark_root / dname, age=age_80h)
+    # - Shared stores & open item #1017
     for protected_name in ('ruff', 'uv', 'placement-sets', 'pmul399-active', 'kache', 'nemo1017-sm121'):
-        _make_file(root / protected_name / 'keep.bin', age=age_72h)
-        _backdate_tree(root / protected_name, age=age_72h)
-    _make_file(root / 'ad-hoc-fresh/new.bin', age=age_1h)
-    _backdate_tree(root / 'ad-hoc-fresh', age=age_1h)
+        _make_file(spark_root / protected_name / 'keep.bin', age=age_80h)
+        _backdate_tree(spark_root / protected_name, age=age_80h)
 
     conn = sqlite3.connect(str(cluster['db']))
     conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (1017, 't1017', 'in_progress', '', 'work/claude/nemo1017')")
     conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (863, 't863', 'done', '', 'work/claude/qwen863')")
+    conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (287, 't287', 'done', '', 'work/claude/exl3-287')")
     conn.commit()
     conn.close()
 
     fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_g3', cluster['tmp'] / 'dk_g3.json', [])
     ec_a, rep_a = mh.run_multihost_gc(
-        cache_root=root, config_path=cluster['config'], hosts_spec='local',
-        older_than_hours=24.0, allow_busy=True, apply=True, actor='agy', now_utc=FIXED_NOW,
+        cache_root=raptor_root, config_path=cluster['config'], hosts_spec='raptor,maxq,cassowary',
+        older_than_hours=3.0, allow_busy=True, apply=True, actor='agy', now_utc=FIXED_NOW,
+        remote_runner=lambda h, p, _t: agent.run_host_agent({
+            **p, 'cache_root': str(cluster['remote_caches'][h]), 'docker_bin': str(fake_dk),
+        }),
+        local_runner=agent.run_host_agent, docker_bin=str(fake_dk),
         pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
-        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
-        local_runner=agent.run_host_agent,
+        systemd_refs_loader=lambda: [],
     )
     assert ec_a == 0, rep_a
-    assert not (root / 'claude-qwen863-arm').exists()
-    assert not (root / 'codex-old-run').exists()
-    for protected_name in ('ruff', 'uv', 'placement-sets', 'pmul399-active', 'kache', 'nemo1017-sm121', 'ad-hoc-fresh'):
-        assert (root / protected_name / 'keep.bin').is_file() or (root / protected_name / 'new.bin').is_file(), protected_name
+    # Reclaimed ONLY on Spark for closed item #863 >72h without protected markers!
+    assert not (spark_root / 'claude-qwen863-arm').exists()
+    # Raptor and maxq untouched!
+    assert (raptor_root / 'claude-qwen863-arm/out.bin').is_file()
+    assert (maxq_root / 'claude-qwen863-arm/out.bin').is_file()
+    # All guarded Spark dirs untouched!
+    assert (spark_root / 'claude-qwen863-too-young/out.bin').is_file()
+    for no_id in ('codex-old-run', 'tmp.26060', 'venv-312', 'unknown-99999'):
+        assert (spark_root / no_id / 'out.bin').is_file(), no_id
+    for dname, rel_marker in guarded_markers.items():
+        assert (spark_root / dname / rel_marker).is_file(), dname
+    for protected_name in ('ruff', 'uv', 'placement-sets', 'pmul399-active', 'kache', 'nemo1017-sm121'):
+        assert (spark_root / protected_name / 'keep.bin').is_file(), protected_name
 
 
 @pytest.mark.usefixtures("isolated_docker_build_scan")
-def test_g4_golden_containers_qual_ds41rt_images_and_orphaned_pinned_dev_tags(cluster):
-    """#1048 G4:
-    - Exited `golden-*` containers (>=48h) are removed and unlock their dead images in `--class all`,
-      while running/recent/open-item `golden-*` containers stay protected.
-    - `cuteafd-*-qualification:*` and `ds41rt-*:*` non-latest tags (>48h) are reclaimed while `:latest`
-      and base images stay protected.
-    - Orphaned `:pinned-<sha>-<dead_pid>` alias tags on multi-tag images are untagged safely (keeping
-      `:latest` + live-PID `:pinned-*` tags intact), and stale multi-tag images drop dead `:pinned-*`
-      tags before removing the image by immutable ID in one pass!"""
+def test_g4_golden_labels_qual_ds41rt_guards_controller_pids_and_untag_image_protections(cluster):
+    """#1048 G4 + Review #3633 IMPORTANT 5 & NIT 9:
+    - `golden-*` containers MUST carry the `cuteafd.golden-run` Docker label; unlabeled `golden-*`
+      containers are never classified or touched.
+    - `cuteafd-*-qualification` and `ds41rt-*` are NOT marked stale wholesale: they enforce >=168h
+      (7d) age + CuteAFD label / superseded-by-newer checks.
+    - `:pinned-<sha>-<pid>` uses controller (`raptor`) `live_pids` (failing closed on remote hosts
+      when `live_pids` is unavailable OR whenever any `wip.sh` runs on `raptor`).
+    - Alias-only `:pinned-*` untagging honors image-level protections (age >= 48h, surviving
+      containers using the image by ID, image-level pins, image-level active_refs)."""
     root = cluster['raptor_cache']
+    old_8d = (FIXED_NOW - dt.timedelta(days=8)).strftime('%Y-%m-%dT%H:%M:%SZ')
     old_72h = (FIXED_NOW - dt.timedelta(hours=72)).strftime('%Y-%m-%dT%H:%M:%SZ')
     fresh_6h = (FIXED_NOW - dt.timedelta(hours=6)).strftime('%Y-%m-%dT%H:%M:%SZ')
 
     img_golden_dead = {
         'Id': 'sha256:' + '41' * 32,
         'RepoTags': ['cuteafd-dsv41-qualification:20261201'],
-        'RepoDigests': [], 'Created': old_72h, 'Parent': '', 'Size': 25_000_000_000,
+        'RepoDigests': [], 'Created': old_8d, 'Parent': '', 'Size': 25_000_000_000,
+        'Config': {'Labels': {'cuteafd.qualification': 'dsv41'}},
     }
-    img_ds41rt_old = {
+    img_qual_unlabeled_sole = {
+        'Id': 'sha256:' + '46' * 32,
+        'RepoTags': ['cuteafd-solo-qualification:v1'],
+        'RepoDigests': [], 'Created': old_8d, 'Parent': '', 'Size': 5_000_000_000,
+    }
+    img_qual_young_3d = {
+        'Id': 'sha256:' + '47' * 32,
+        'RepoTags': ['cuteafd-dsv41-qualification:20261207'],
+        'RepoDigests': [], 'Created': old_72h, 'Parent': '', 'Size': 5_000_000_000,
+        'Config': {'Labels': {'cuteafd.qualification': 'dsv41'}},
+    }
+    img_ds41rt_old_labeled = {
         'Id': 'sha256:' + '42' * 32,
         'RepoTags': ['ds41rt-spark-expert:old-sha'],
-        'RepoDigests': [], 'Created': old_72h, 'Parent': '', 'Size': 8_000_000_000,
+        'RepoDigests': [], 'Created': old_8d, 'Parent': '', 'Size': 8_000_000_000,
+        'Config': {'Labels': {'cuteafd.runtime': 'ds41rt'}},
     }
     img_ds41rt_latest = {
         'Id': 'sha256:' + '43' * 32,
         'RepoTags': ['ds41rt-spark-expert:latest'],
         'RepoDigests': [], 'Created': old_72h, 'Parent': '', 'Size': 8_000_000_000,
+    }
+    img_ds41rt_unlabeled = {
+        'Id': 'sha256:' + '48' * 32,
+        'RepoTags': ['ds41rt-external:v1'],
+        'RepoDigests': [], 'Created': old_8d, 'Parent': '', 'Size': 4_000_000_000,
     }
     img_dev_latest_with_pins = {
         'Id': 'sha256:' + '44' * 32,
@@ -14118,38 +14461,84 @@ def test_g4_golden_containers_qual_ds41rt_images_and_orphaned_pinned_dev_tags(cl
         ],
         'RepoDigests': [], 'Created': old_72h, 'Parent': '', 'Size': 10_000_000_000,
     }
+    # Image-level protected multi-tag images: young (<48h) AND container-mounted (by ID)!
+    img_dev_young_with_dead_pin = {
+        'Id': 'sha256:' + '49' * 32,
+        'RepoTags': [
+            'cuteafd-spark-expert-dev:latest',
+            'cuteafd-spark-expert-dev:pinned-11223344-999999',
+        ],
+        'RepoDigests': [], 'Created': fresh_6h, 'Parent': '', 'Size': 12_000_000_000,
+    }
+    img_dev_inuse_with_dead_pin = {
+        'Id': 'sha256:' + '4a' * 32,
+        'RepoTags': [
+            'cuteafd-spark-expert-dev:tc-ffffffffffff',
+            'cuteafd-spark-expert-dev:pinned-55667788-999999',
+        ],
+        'RepoDigests': [], 'Created': old_72h, 'Parent': '', 'Size': 12_000_000_000,
+    }
 
     c_golden_old = _container_obj(
         'a' * 64, 'golden-old-eval', running=False, status='exited',
-        created=old_72h, started=old_72h, finished=old_72h,
+        created=old_8d, started=old_8d, finished=old_8d,
         image_id=img_golden_dead['Id'], image_ref='cuteafd-dsv41-qualification:20261201',
+        labels={'cuteafd.golden-run': 'old-eval/arm'},
+    )
+    c_golden_unlabeled = _container_obj(
+        'd' * 64, 'golden-unlabeled-user', running=False, status='exited',
+        created=old_8d, started=old_8d, finished=old_8d,
     )
     c_golden_fresh = _container_obj(
         'b' * 64, 'golden-fresh-eval', running=False, status='exited',
         created=fresh_6h, started=fresh_6h, finished=fresh_6h,
+        labels={'cuteafd.golden-run': 'fresh-eval/arm'},
     )
     c_golden_running = _container_obj(
         'c' * 64, 'golden-live-eval', running=True, status='running',
         created=old_72h, started=old_72h,
+        image_id=img_dev_inuse_with_dead_pin['Id'],
+        labels={'cuteafd.golden-run': 'live-eval/arm'},
     )
 
     dk_state = cluster['tmp'] / 'dk_g4.json'
     fake_dk = _make_fake_docker(
         cluster['tmp'] / 'dk_g4_bin', dk_state,
-        [c_golden_old, c_golden_fresh, c_golden_running],
+        [c_golden_old, c_golden_unlabeled, c_golden_fresh, c_golden_running],
         images=[
-            img_golden_dead, img_ds41rt_old, img_ds41rt_latest,
+            img_golden_dead, img_qual_unlabeled_sole, img_qual_young_3d,
+            img_ds41rt_old_labeled, img_ds41rt_latest, img_ds41rt_unlabeled,
             img_dev_latest_with_pins, img_dev_stale_with_dead_pin,
+            img_dev_young_with_dead_pin, img_dev_inuse_with_dead_pin,
         ],
     )
 
-    # Inject live_pids=[111111] via wrapper local_runner so PID 111111 is alive and 888888/999999 are dead.
-    def run_with_pids(payload: dict) -> dict:
-        return agent.run_host_agent({
-            **payload,
-            'current_dev_toolchain': 'ffffffffffff',
-            'live_pids': [111111],
-        })
+    # 1. Verify controller wip.sh active OR missing remote live_pids fails closed on ALL :pinned-* tags!
+    res_wip_active = agent.run_host_agent({
+        'host': 'ostrich', 'role': 'spark-rank-0', 'is_remote': True,
+        'mode': 'plan', 'cleanup_class': 'docker', 'older_than_hours': 48.0,
+        'now_utc': FIXED_NOW.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'cache_root': str(cluster['remote_caches']['ostrich']),
+        'docker_bin': str(fake_dk), 'current_dev_toolchain': 'ffffffffffff',
+        'live_pids': [111111], 'controller_wip_sh_active': True,
+    })
+    assert res_wip_active['status'] == 'ok'
+    assert not any(c['kind'] == 'docker_image_tag' for c in res_wip_active['candidates'])
+
+    res_no_pids = agent.run_host_agent({
+        'host': 'ostrich', 'role': 'spark-rank-0', 'is_remote': True,
+        'mode': 'plan', 'cleanup_class': 'docker', 'older_than_hours': 48.0,
+        'now_utc': FIXED_NOW.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'cache_root': str(cluster['remote_caches']['ostrich']),
+        'docker_bin': str(fake_dk), 'current_dev_toolchain': 'ffffffffffff',
+        'live_pids': None, 'controller_wip_sh_active': False,
+    })
+    assert res_no_pids['status'] == 'ok'
+    assert not any(c['kind'] == 'docker_image_tag' for c in res_no_pids['candidates'])
+
+    # 2. Normal multi-host run passing controller live_pids=[111111] via live_pids_loader.
+    def run_with_tc(payload: dict) -> dict:
+        return agent.run_host_agent({**payload, 'current_dev_toolchain': 'ffffffffffff'})
 
     plan_path = cluster['tmp'] / 'g4_plan.json'
     ec_p, rep_p = mh.run_multihost_gc(
@@ -14157,46 +14546,63 @@ def test_g4_golden_containers_qual_ds41rt_images_and_orphaned_pinned_dev_tags(cl
         cleanup_class='all', no_kache=True, older_than_hours=48.0, allow_busy=True,
         apply=False, plan_out=plan_path, now_utc=FIXED_NOW,
         pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
-        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
-        local_runner=run_with_pids,
+        systemd_refs_loader=lambda: [], live_pids_loader=lambda: ([111111], []),
+        docker_bin=str(fake_dk), local_runner=run_with_tc,
     )
     assert ec_p == 0, rep_p
     cands = rep_p['hosts'][0]['candidates']
     assert any(c['kind'] == 'wip_container' and c['target'] == 'golden-old-eval' for c in cands)
+    assert not any(c['target'] == 'golden-unlabeled-user' for c in cands)
     assert any(c['kind'] == 'docker_image_tag' and c['target'] == 'cuteafd-coordinator-dev:pinned-abc12345-999999' for c in cands)
     assert any(c['kind'] == 'docker_image_tag' and c['target'] == 'cuteafd-coordinator-dev:pinned-deadbeef-888888' for c in cands)
     assert not any(c['target'] == 'cuteafd-coordinator-dev:pinned-def67890-111111' for c in cands)
+    # Image-level protected images (<48h AND used-by-container) MUST NOT have their :pinned-* tags untagged!
+    assert not any(c['target'] == 'cuteafd-spark-expert-dev:pinned-11223344-999999' for c in cands)
+    assert not any(c['target'] == 'cuteafd-spark-expert-dev:pinned-55667788-999999' for c in cands)
 
     ec_a, rep_a = mh.run_multihost_gc(
         cache_root=root, config_path=cluster['config'], hosts_spec='local',
         cleanup_class='all', no_kache=True, older_than_hours=48.0, allow_busy=True,
         apply=True, actor='agy', plan_in=plan_path, now_utc=FIXED_NOW,
         pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
-        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
-        local_runner=run_with_pids,
+        systemd_refs_loader=lambda: [], live_pids_loader=lambda: ([111111], []),
+        docker_bin=str(fake_dk), local_runner=run_with_tc,
     )
     assert ec_a == 0, rep_a
     assert rep_a['hosts'][0]['errors'] == []
 
     st = json.loads(dk_state.read_text(encoding='utf-8'))
     assert st['removed'] == ['a' * 64]
-    assert {c['Id'] for c in st['containers']} == {'b' * 64, 'c' * 64}
+    assert {c['Id'] for c in st['containers']} == {'b' * 64, 'c' * 64, 'd' * 64}
     assert set(st['removed_images']) == {
-        img_golden_dead['Id'], img_ds41rt_old['Id'], img_dev_stale_with_dead_pin['Id'],
+        img_golden_dead['Id'], img_ds41rt_old_labeled['Id'], img_dev_stale_with_dead_pin['Id'],
     }
     remaining_imgs = {i['Id']: i for i in st['images']}
-    assert set(remaining_imgs.keys()) == {img_ds41rt_latest['Id'], img_dev_latest_with_pins['Id']}
+    assert set(remaining_imgs.keys()) == {
+        img_qual_unlabeled_sole['Id'], img_qual_young_3d['Id'],
+        img_ds41rt_latest['Id'], img_ds41rt_unlabeled['Id'],
+        img_dev_latest_with_pins['Id'],
+        img_dev_young_with_dead_pin['Id'], img_dev_inuse_with_dead_pin['Id'],
+    }
     # `:latest` and live-PID `:pinned-*` survived while dead `:pinned-abc12345-999999` was untagged!
     assert remaining_imgs[img_dev_latest_with_pins['Id']]['RepoTags'] == [
         'cuteafd-coordinator-dev:latest',
         'cuteafd-coordinator-dev:pinned-def67890-111111',
     ]
+    # Protected young & container-in-use images kept their `:pinned-*` tags intact!
+    assert 'cuteafd-spark-expert-dev:pinned-11223344-999999' in remaining_imgs[img_dev_young_with_dead_pin['Id']]['RepoTags']
+    assert 'cuteafd-spark-expert-dev:pinned-55667788-999999' in remaining_imgs[img_dev_inuse_with_dead_pin['Id']]['RepoTags']
 
 
 def test_g5_g6_g8_remote_tmp_nogit_tasks_work_scratch_and_legacy_cache_sweep(cluster):
-    """#1048 G5/G6/G8: Strictly guarded remote sweeps for `/tmp` CuteAFD/duel scratch, remote NOGIT
-    `peers/*/tasks/*`, remote `work/scratch/*`, and legacy `~/.cache/cuteafd/{builds,wip-run}`
-    (NEVER touching `fidelity/`, `.git` worktrees, open-item dirs, non-CuteAFD `/tmp`, or symlinks)."""
+    """#1048 G5/G6/G8 + Review #3633 BLOCKER 1 & IMPORTANT 7:
+    - Enforces hard >=72h class minimum on G6 remote NOGIT `peers/*/tasks/*` and G8 legacy
+      `~/.cache/cuteafd/{builds,wip-run}` even under Clean All (`older_than_hours=3`).
+    - Refuses G6 remote NOGIT task snapshots containing `*.safetensors`, model checkpoint files,
+      SparkNest seals, or active/unpulled job artifacts (`*.exit`, `job-*.log`).
+    - Excludes legacy `builds/wip-*` owner dirs from generic `legacy_build` (both scan and
+      containment) and enforces surviving-container checks on legacy `wip-run/<inst>`.
+    - Never touches `fidelity/`, `.git` worktrees, open-item dirs, non-CuteAFD `/tmp`, or symlinks."""
     tmp = cluster['tmp']
     remote_state = tmp / 'remote_spark_repo' / 'peerswarm.state'
     remote_cache = remote_state / 'caches'
@@ -14206,44 +14612,62 @@ def test_g5_g6_g8_remote_tmp_nogit_tasks_work_scratch_and_legacy_cache_sweep(clu
     legacy_root = tmp / 'fake_legacy_cache'
     legacy_root.mkdir(parents=True, exist_ok=True)
 
-    age_72h = FIXED_NOW.timestamp() - 72.0 * 3600.0
+    age_80h = FIXED_NOW.timestamp() - 80.0 * 3600.0
+    age_71h = FIXED_NOW.timestamp() - 71.0 * 3600.0
     age_12h = FIXED_NOW.timestamp() - 12.0 * 3600.0
 
     # G5: /tmp scratch
-    _make_file(remote_tmp / 'duel-898-old/a.bin', age=age_72h)
-    _backdate_tree(remote_tmp / 'duel-898-old', age=age_72h)
-    _make_file(remote_tmp / 'nemochonk-aot-old/b.bin', age=age_72h)
-    _backdate_tree(remote_tmp / 'nemochonk-aot-old', age=age_72h)
+    _make_file(remote_tmp / 'duel-898-old/a.bin', age=age_80h)
+    _backdate_tree(remote_tmp / 'duel-898-old', age=age_80h)
+    _make_file(remote_tmp / 'nemochonk-aot-old/b.bin', age=age_80h)
+    _backdate_tree(remote_tmp / 'nemochonk-aot-old', age=age_80h)
     _make_file(remote_tmp / 'duel-fresh-30h/c.bin', age=age_12h)
     _backdate_tree(remote_tmp / 'duel-fresh-30h', age=age_12h)
-    _make_file(remote_tmp / 'unrelated-user-dir/d.bin', age=age_72h)
-    _backdate_tree(remote_tmp / 'unrelated-user-dir', age=age_72h)
+    _make_file(remote_tmp / 'unrelated-user-dir/d.bin', age=age_80h)
+    _backdate_tree(remote_tmp / 'unrelated-user-dir', age=age_80h)
     os.symlink(remote_tmp / 'unrelated-user-dir', remote_tmp / 'duel-symlink-trap')
 
-    # G6: remote NOGIT peers/*/tasks/*
-    _make_file(remote_state / 'peers/claude/tasks/old-snapshot/src.rs', age=age_72h)
-    _backdate_tree(remote_state / 'peers/claude/tasks/old-snapshot', age=age_72h)
-    _make_file(remote_state / 'peers/claude/tasks/real-git-wt/.git', age=age_72h, content=b'gitdir: /x\n')
-    _make_file(remote_state / 'peers/claude/tasks/real-git-wt/src.rs', age=age_72h)
-    _backdate_tree(remote_state / 'peers/claude/tasks/real-git-wt', age=age_72h)
-    _make_file(remote_state / 'peers/claude/tasks/nemo1017-active/src.rs', age=age_72h)
-    _backdate_tree(remote_state / 'peers/claude/tasks/nemo1017-active', age=age_72h)
+    # G6: remote NOGIT peers/*/tasks/* (>=72h, no checkpoints/seals/job artifacts!)
+    _make_file(remote_state / 'peers/claude/tasks/old-snapshot/src.rs', age=age_80h)
+    _make_file(remote_state / 'peers/claude/tasks/old-snapshot/README.md', age=age_80h)
+    _backdate_tree(remote_state / 'peers/claude/tasks/old-snapshot', age=age_80h)
+    _make_file(remote_state / 'peers/claude/tasks/young-71h-snap/src.rs', age=age_71h)
+    _backdate_tree(remote_state / 'peers/claude/tasks/young-71h-snap', age=age_71h)
+    _make_file(remote_state / 'peers/claude/tasks/weights-snap/model.safetensors', age=age_80h)
+    _backdate_tree(remote_state / 'peers/claude/tasks/weights-snap', age=age_80h)
+    _make_file(remote_state / 'peers/claude/tasks/unpulled-job-snap/job-123.exit', age=age_80h)
+    _backdate_tree(remote_state / 'peers/claude/tasks/unpulled-job-snap', age=age_80h)
+    _make_file(remote_state / 'peers/claude/tasks/real-git-wt/.git', age=age_80h, content=b'gitdir: /x\n')
+    _make_file(remote_state / 'peers/claude/tasks/real-git-wt/src.rs', age=age_80h)
+    _backdate_tree(remote_state / 'peers/claude/tasks/real-git-wt', age=age_80h)
+    _make_file(remote_state / 'peers/claude/tasks/nemo1017-active/src.rs', age=age_80h)
+    _backdate_tree(remote_state / 'peers/claude/tasks/nemo1017-active', age=age_80h)
 
     # G8b: remote work/scratch/*
-    _make_file(remote_state / 'work/scratch/old-duel-scratch/out.bin', age=age_72h)
-    _backdate_tree(remote_state / 'work/scratch/old-duel-scratch', age=age_72h)
-    _make_file(remote_state / 'work/scratch/agy-duel926-r1/live.bin', age=age_72h)
-    _backdate_tree(remote_state / 'work/scratch/agy-duel926-r1', age=age_72h)
+    _make_file(remote_state / 'work/scratch/old-duel-scratch/out.bin', age=age_80h)
+    _backdate_tree(remote_state / 'work/scratch/old-duel-scratch', age=age_80h)
+    _make_file(remote_state / 'work/scratch/agy-duel926-r1/live.bin', age=age_80h)
+    _backdate_tree(remote_state / 'work/scratch/agy-duel926-r1', age=age_80h)
     _make_file(remote_state / 'work/scratch/fresh-scratch/new.bin', age=age_12h)
     _backdate_tree(remote_state / 'work/scratch/fresh-scratch', age=age_12h)
 
-    # G8a: legacy ~/.cache/cuteafd/{builds,wip-run} (NEVER fidelity/)
-    _make_file(legacy_root / 'builds/old-legacy-build/out.so', age=age_72h)
-    _backdate_tree(legacy_root / 'builds/old-legacy-build', age=age_72h)
-    _make_file(legacy_root / 'wip-run/old/lay/bin/run', age=age_72h)
-    _backdate_tree(legacy_root / 'wip-run/old/lay', age=age_72h)
-    _make_file(legacy_root / 'fidelity/golden-prompts.json', age=age_72h)
-    _backdate_tree(legacy_root / 'fidelity', age=age_72h)
+    # G8a: legacy ~/.cache/cuteafd/{builds,wip-run} (NEVER fidelity/, NEVER builds/wip-*, >=72h!)
+    _make_file(legacy_root / 'builds/old-legacy-build/out.so', age=age_80h)
+    _backdate_tree(legacy_root / 'builds/old-legacy-build', age=age_80h)
+    _make_file(legacy_root / 'builds/young-71h-build/out.so', age=age_71h)
+    _backdate_tree(legacy_root / 'builds/young-71h-build', age=age_71h)
+    _make_file(legacy_root / 'builds/wip-legacy1/owner.json', age=age_80h)
+    _backdate_tree(legacy_root / 'builds/wip-legacy1', age=age_80h)
+    _make_file(legacy_root / 'wip-run/old/lay/bin/run', age=age_80h)
+    _backdate_tree(legacy_root / 'wip-run/old/lay', age=age_80h)
+    _make_file(legacy_root / 'wip-run/liveinst/lay/bin/run', age=age_80h)
+    _backdate_tree(legacy_root / 'wip-run/liveinst/lay', age=age_80h)
+    _make_file(legacy_root / 'fidelity/golden-prompts.json', age=age_80h)
+    _backdate_tree(legacy_root / 'fidelity', age=age_80h)
+
+    # Verify containment also refuses legacy builds/wip-* directly!
+    with pytest.raises(PermissionError):
+        agent._secondary_relative_parts(legacy_root / 'builds/wip-legacy1', legacy_root, 'legacy_build')
 
     conn = sqlite3.connect(str(cluster['db']))
     conn.execute("INSERT INTO items (id, title, status, worktree_path, branch) VALUES (926, 't926', 'in_progress', '', 'work/agy/duel926')")
@@ -14251,7 +14675,11 @@ def test_g5_g6_g8_remote_tmp_nogit_tasks_work_scratch_and_legacy_cache_sweep(clu
     conn.commit()
     conn.close()
 
-    fake_dk = _make_fake_docker(tmp / 'dk_g568', tmp / 'dk_g568.json', [])
+    c_live_inst = _container_obj(
+        'e' * 64, 'cuteafd-spark-expert-wip-liveinst', running=True, status='running',
+        cmd=['./serve'], wip_instance='liveinst',
+    )
+    fake_dk = _make_fake_docker(tmp / 'dk_g568', tmp / 'dk_g568.json', [c_live_inst])
 
     def run_remote_spark(host: str, payload: dict, timeout: int) -> dict:
         return agent.run_host_agent({
@@ -14260,9 +14688,10 @@ def test_g5_g6_g8_remote_tmp_nogit_tasks_work_scratch_and_legacy_cache_sweep(clu
             'docker_bin': str(fake_dk),
         })
 
+    # Run with Clean All older_than_hours=3.0 to prove class minimums (>=72h) hold!
     ec_a, rep_a = mh.run_multihost_gc(
         cache_root=cluster['raptor_cache'], config_path=cluster['config'], hosts_spec='cassowary',
-        older_than_hours=24.0, allow_busy=True, apply=True, actor='agy', now_utc=FIXED_NOW,
+        older_than_hours=3.0, allow_busy=True, apply=True, actor='agy', now_utc=FIXED_NOW,
         remote_runner=run_remote_spark,
         legacy_cache_root=legacy_root,
         remote_tmp_root=remote_tmp,
@@ -14284,28 +14713,131 @@ def test_g5_g6_g8_remote_tmp_nogit_tasks_work_scratch_and_legacy_cache_sweep(clu
     assert (remote_tmp / 'duel-fresh-30h/c.bin').is_file()
     assert (remote_tmp / 'unrelated-user-dir/d.bin').is_file()
     assert (remote_tmp / 'duel-symlink-trap').is_symlink()
+    assert (remote_state / 'peers/claude/tasks/young-71h-snap/src.rs').is_file()
+    assert (remote_state / 'peers/claude/tasks/weights-snap/model.safetensors').is_file()
+    assert (remote_state / 'peers/claude/tasks/unpulled-job-snap/job-123.exit').is_file()
     assert (remote_state / 'peers/claude/tasks/real-git-wt/src.rs').is_file()
     assert (remote_state / 'peers/claude/tasks/nemo1017-active/src.rs').is_file()
     assert (remote_state / 'work/scratch/agy-duel926-r1/live.bin').is_file()
     assert (remote_state / 'work/scratch/fresh-scratch/new.bin').is_file()
+    assert (legacy_root / 'builds/young-71h-build/out.so').is_file()
+    assert (legacy_root / 'builds/wip-legacy1/owner.json').is_file()
+    assert (legacy_root / 'wip-run/liveinst/lay/bin/run').is_file()
     assert (legacy_root / 'fidelity/golden-prompts.json').is_file()
 
 
-def test_g7_narrowed_sparks_serving_lock_cleans_idle_sparks_while_skipping_targeted_ones(cluster):
-    """#1048 G7: A non-exclusive `sparks` lock whose command explicitly targets a strict subset
-    (`SPARK_HOSTS=ostrich`) skips ONLY `ostrich` with 0 SSH, while allowing idle untargeted Sparks
-    (`dodo`) to plan & apply `scraps` cleanly without `--allow-busy`. An unspecified `sparks` lock
-    (`./run.sh`) still fails closed across ALL Sparks!"""
-    age_72h = FIXED_NOW.timestamp() - 72.0 * 3600.0
+def test_g7_narrowed_sparks_serving_lock_single_cmd_parser_and_apply_reverify(cluster):
+    """#1048 G7 + Review #3633 BLOCKER 2 & IMPORTANT 3:
+    - Single-simple-command parser narrows unambiguous single commands and fails closed to None
+      on compound chains (`;`, `&&`, `||`, `|`), subshells, `bash -c`/`sh -c`/`python -c`, `echo`,
+      `#` comments, `$` expansions, and mixed opaque ticket+job commands.
+    - Untargeted Sparks plan & apply `scraps` cleanly WITHOUT `--allow-busy` while targeted Sparks
+      skip with 0 SSH.
+    - Apply re-verifies live DB + API: if a full `sparks` ticket, an exclusive ticket on `dodo`, or
+      an active job on `dodo` appears between `--plan` and `--apply --plan-in`, apply skips `dodo`
+      with 0 SSH; if the narrowed ticket is released, apply acquires a normal lease!"""
+    sparks = ['ostrich', 'dodo', 'emu', 'kiwi', 'rhea', 'moa']
+    repo = cluster['repo']
+    trusted_roots = mh._TrustedRepoRoots(repo, cluster['raptor_cache'].parent)
+    # Create regular trusted launcher files so workdir-bound canonicalization checks pass for real paths
+    (repo / 'run.sh').write_text('#!/usr/bin/env bash\n', encoding='utf-8')
+    (repo / 'scripts/launch').mkdir(parents=True, exist_ok=True)
+    (repo / 'scripts/launch/run-family.sh').write_text('#!/usr/bin/env bash\n', encoding='utf-8')
+    (repo / 'scripts/bench').mkdir(parents=True, exist_ok=True)
+    (repo / 'scripts/bench/golden-run.py').write_text('#!/usr/bin/env python3\n', encoding='utf-8')
+    t1_dir = cluster['raptor_cache'].parent / 'peers/agy/tasks/t1'
+    t1_dir.mkdir(parents=True, exist_ok=True)
+    (t1_dir / 'run.sh').write_text('#!/usr/bin/env bash\n', encoding='utf-8')
+    # Verified launcher allowlist + workdir-bound canonicalization (matches peerswarm/src/exclusive_hosts.rs af7f641c0b21):
+    assert mh._extract_explicit_spark_targets([('SPARK_HOSTS=ostrich ./run.sh', repo)], sparks, trusted_roots=trusted_roots) == ['ostrich']
+    assert mh._extract_explicit_spark_targets([('bash ./run.sh --set SPARK_HOSTS=ostrich,dodo --set SPARK_COUNT=2', repo)], sparks, trusted_roots=trusted_roots) == ['ostrich', 'dodo']
+    assert mh._extract_explicit_spark_targets([("env 'SPARK_HOSTS=ostrich,dodo' scripts/launch/run-family.sh", repo)], sparks, trusted_roots=trusted_roots) == ['ostrich', 'dodo']
+    assert mh._extract_explicit_spark_targets([('python3 -u scripts/bench/golden-run.py --spark-hosts emu,kiwi', repo)], sparks, trusted_roots=trusted_roots) == ['emu', 'kiwi']
+    assert mh._extract_explicit_spark_targets([("python3 scripts/bench/golden-run.py '--spark-hosts=emu,kiwi'", repo)], sparks, trusted_roots=trusted_roots) == ['emu', 'kiwi']
+    assert mh._extract_explicit_spark_targets([(f'SPARK_HOSTS=ostrich {repo}/run.sh', None)], sparks, trusted_roots=trusted_roots) == ['ostrich']
+    assert mh._extract_explicit_spark_targets([(f'SPARK_HOSTS=ostrich {t1_dir}/run.sh', None)], sparks, trusted_roots=trusted_roots) == ['ostrich']
+    assert mh._extract_explicit_spark_targets([('SPARK_HOSTS=ostrich ./run.sh # trailing comment', repo)], sparks, trusted_roots=trusted_roots) == ['ostrich']
+    # Relative launcher WITHOUT workdir context MUST fail closed!
+    assert mh._extract_explicit_spark_targets([('SPARK_HOSTS=ostrich ./run.sh', None)], sparks, trusted_roots=trusted_roots) is None
+    assert mh._extract_explicit_spark_targets([('python3 scripts/bench/golden-run.py --spark-hosts ostrich', None)], sparks, trusted_roots=trusted_roots) is None
+    # Mixed explicit+opaque MUST fail closed!
+    assert mh._extract_explicit_spark_targets([('SPARK_HOSTS=ostrich ./run.sh', repo), ('./all-sparks.sh', repo)], sparks, trusted_roots=trusted_roots) is None
+    assert mh._extract_explicit_spark_targets([('peerswarm resource hold', None), ('SPARK_HOSTS=ostrich ./run.sh', repo)], sparks, trusted_roots=trusted_roots) is None
+    # Empty ticket + explicit job narrows cleanly!
+    assert mh._extract_explicit_spark_targets([('', None), ('SPARK_HOSTS=ostrich ./run.sh', repo)], sparks, trusted_roots=trusted_roots) == ['ostrich']
+    # Symlinked task dir or symlinked launcher file escaping outside trusted roots MUST fail closed!
+    evil_dir = cluster['tmp'] / 'evil_repo'
+    evil_dir.mkdir(parents=True, exist_ok=True)
+    evil_script = evil_dir / 'run.sh'
+    evil_script.write_text('#!/usr/bin/env bash\n', encoding='utf-8')
+    evil_link = cluster['raptor_cache'].parent / 'peers/agy/tasks/evil_link'
+    evil_link.symlink_to(evil_dir)
+    t_sym_dir = cluster['raptor_cache'].parent / 'peers/agy/tasks/t_sym'
+    t_sym_dir.mkdir(parents=True, exist_ok=True)
+    (t_sym_dir / 'run.sh').symlink_to(evil_script)
+    t_missing_launcher_dir = cluster['raptor_cache'].parent / 'peers/agy/tasks/t_empty'
+    t_missing_launcher_dir.mkdir(parents=True, exist_ok=True)
+    assert trusted_roots.resolve_trusted_local_workdir('local', str(evil_link)) is None
+    assert trusted_roots.resolve_trusted_local_workdir('local', '/tmp') is None
+    assert trusted_roots.resolve_trusted_local_workdir('local', '') is None
+    assert trusted_roots.resolve_trusted_local_workdir('local', '   ') is None
+    assert trusted_roots.resolve_trusted_local_workdir('local', '.') is None
+    assert trusted_roots.resolve_trusted_local_workdir('ostrich', str(repo)) is None
+    assert trusted_roots.resolve_trusted_local_workdir('raptor', str(repo)) is None
+    assert trusted_roots.resolve_trusted_local_workdir('local', str(repo)) == repo
+    # Relative launcher inside workdir whose `run.sh` is a symlink escape or missing MUST fail closed!
+    assert mh._extract_explicit_spark_targets([('SPARK_HOSTS=ostrich ./run.sh', t_sym_dir)], sparks, trusted_roots=trusted_roots) is None
+    assert mh._extract_explicit_spark_targets([('SPARK_HOSTS=ostrich ./run.sh', t_missing_launcher_dir)], sparks, trusted_roots=trusted_roots) is None
+    # Bare run.sh, missing/symlink-escaped abs paths, env -C/--chdir, unverified scripts/binaries,
+    # mechanism mismatches, path traversal, compound chains, shell wrappers, echo, comments, expansions MUST fail closed!
+    for bad_cmd in (
+        'SPARK_HOSTS=ostrich run.sh',
+        'bash run.sh --set SPARK_HOSTS=ostrich',
+        'SPARK_HOSTS=ostrich /tmp/run.sh',
+        f'SPARK_HOSTS=ostrich {evil_link}/run.sh',
+        f'SPARK_HOSTS=ostrich {t_sym_dir}/run.sh',
+        f'SPARK_HOSTS=ostrich {cluster["raptor_cache"].parent}/peers/agy/tasks/missing_task/run.sh',
+        'env -C /tmp SPARK_HOSTS=ostrich ./run.sh',
+        'env --chdir=/tmp SPARK_HOSTS=ostrich ./run.sh',
+        'SPARK_HOSTS=ostrich ./bench.sh',
+        'python3 ./script.py --spark-hosts ostrich',
+        './scripts/bench/other.sh --spark-hosts ostrich',
+        'cuteafd --spark-hosts ostrich',
+        'SPARK_HOSTS=ostrich ../run.sh',
+        'SPARK_HOSTS=ostrich python3 scripts/bench/golden-run.py',
+        'python3 scripts/bench/golden-run.py --sparks ostrich',
+        'python3 scripts/bench/golden-run.py --spark-hosts ostrich --spark-hosts dodo',
+        './run.sh --spark-hosts ostrich',
+        './run.sh --sparks ostrich',
+        'SPARK_HOSTS=ostrich ./run.sh --set SPARK_HOSTS=dodo',
+        'SPARK_HOSTS=ostrich SPARK_COUNT=2 ./run.sh',
+        'SPARK_HOSTS=ostrich,dodo ./run.sh && ./serve-max.sh',
+        'python3 scripts/bench/golden-run.py --spark-hosts ostrich; ./scripts/launch/run-family.sh',
+        'SPARK_HOSTS=ostrich ./run.sh | tee /tmp/out.log',
+        'SPARK_HOSTS=ostrich ./run.sh || ./fallback.sh',
+        '(SPARK_HOSTS=ostrich ./run.sh)',
+        "bash -c 'SPARK_HOSTS=ostrich ./run.sh'",
+        "sh -c 'SPARK_HOSTS=ostrich ./run.sh'",
+        "python3 -c 'print(\"--spark-hosts ostrich\")'",
+        'echo SPARK_HOSTS=ostrich',
+        './run.sh # SPARK_HOSTS=ostrich',
+        '# comment\nSPARK_HOSTS=ostrich ./run.sh',
+        'SPARK_HOSTS=$TARGET ./run.sh',
+    ):
+        assert mh._extract_explicit_spark_targets([(bad_cmd, repo)], sparks, trusted_roots=trusted_roots) is None, bad_cmd
+
+    age_80h = FIXED_NOW.timestamp() - 80.0 * 3600.0
     for h in ('ostrich', 'dodo'):
         c = cluster['remote_caches'][h]
-        _make_file(c / f'builds/stale-{h}/blob', age=age_72h)
-        _backdate_tree(c / f'builds/stale-{h}', age=age_72h)
+        _make_file(c / f'builds/stale-{h}/blob', age=age_80h)
+        _backdate_tree(c / f'builds/stale-{h}', age=age_80h)
 
+    verified_ticket_cmd = f'SPARK_HOSTS=ostrich {repo}/run.sh'
     conn = sqlite3.connect(str(cluster['db']))
     conn.execute(
         "INSERT INTO resource_tickets (seq, resources_json, exclusive, state, owner, command, task) "
-        "VALUES (501, '[\"sparks\"]', 0, 'held', 'claude', 'SPARK_HOSTS=ostrich ./bench.sh', '1spark-bench')"
+        "VALUES (501, '[\"sparks\"]', 0, 'held', 'claude', ?, '1spark-bench')",
+        (verified_ticket_cmd,),
     )
     conn.commit()
     conn.close()
@@ -14321,23 +14853,119 @@ def test_g7_narrowed_sparks_serving_lock_cleans_idle_sparks_while_skipping_targe
             'docker_bin': str(fake_dk),
         })
 
-    # Also prove no `sparks` lease is requested for untargeted Sparks (which would fail on held sparks lock).
     def fail_if_lease_called(spec, lock_name, **kw):
         raise AssertionError(f'should not request coarse sparks lease for {spec.name} ({lock_name})')
 
-    ec_a, rep_a = mh.run_multihost_gc(
+    # Plan cleanly for dodo while ostrich is skipped with 0 SSH!
+    plan_g7 = cluster['tmp'] / 'g7_plan.json'
+    ec_p, rep_p = mh.run_multihost_gc(
         cache_root=cluster['raptor_cache'], config_path=cluster['config'],
         hosts_spec='ostrich,dodo',
-        older_than_hours=24.0, allow_busy=False, apply=True, actor='agy', now_utc=FIXED_NOW,
-        remote_runner=run_spark,
-        lease_manager=fail_if_lease_called,
-        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
-        systemd_refs_loader=lambda: [],
+        older_than_hours=24.0, allow_busy=False, apply=False, plan_out=plan_g7, now_utc=FIXED_NOW,
+        remote_runner=run_spark, lease_manager=fail_if_lease_called,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
     )
-    assert ec_a == 0, rep_a
-    by_h = {h['host']: h for h in rep_a['hosts']}
-    assert by_h['ostrich']['status'] == 'skipped' and by_h['ostrich']['skip_reason'] == 'serving_lease_held'
-    assert by_h['dodo']['status'] == 'ok' and not (cluster['remote_caches']['dodo'] / 'builds/stale-dodo').exists()
+    assert ec_p == 0, rep_p
+    by_hp = {h['host']: h for h in rep_p['hosts']}
+    assert by_hp['ostrich']['status'] == 'skipped' and by_hp['ostrich']['skip_reason'] == 'serving_lease_held'
+    assert by_hp['dodo']['status'] == 'ok' and 'ostrich' not in ssh_touched and 'dodo' in ssh_touched
+
+    # Apply re-verification 1: a full `sparks` ticket appears before apply -> dodo skipped with 0 SSH!
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute(
+        "INSERT INTO resource_tickets (seq, resources_json, exclusive, state, owner, command, task) "
+        "VALUES (502, '[\"sparks\"]', 0, 'queued', 'codex', './run.sh --all-sparks', 'full-sparks')"
+    )
+    conn.commit()
+    conn.close()
+    ssh_touched.clear()
+    ec_a1, rep_a1 = mh.run_multihost_gc(
+        cache_root=cluster['raptor_cache'], config_path=cluster['config'],
+        hosts_spec='ostrich,dodo',
+        older_than_hours=24.0, allow_busy=False, apply=True, actor='agy', plan_in=plan_g7,
+        now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+        remote_runner=run_spark, lease_manager=fail_if_lease_called,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_a1 == 0, rep_a1
+    assert ssh_touched == []
+    assert {h['host']: h['status'] for h in rep_a1['hosts']}['dodo'] == 'skipped'
+    assert (cluster['remote_caches']['dodo'] / 'builds/stale-dodo/blob').is_file()
+
+    # Apply re-verification 2: remove #502, add active job targeting `dodo` -> dodo skipped with 0 SSH!
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute("DELETE FROM resource_tickets WHERE seq = 502")
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, workdir, command, locks_json, status, peer_id) "
+        "VALUES (5502, 'dodo-job', 'peerswarm-job-5502.service', 'dodo', '', 'true', '[]', 'running', 'codex')"
+    )
+    conn.commit()
+    conn.close()
+    ssh_touched.clear()
+    ec_a2, rep_a2 = mh.run_multihost_gc(
+        cache_root=cluster['raptor_cache'], config_path=cluster['config'],
+        hosts_spec='ostrich,dodo',
+        older_than_hours=24.0, allow_busy=False, apply=True, actor='agy', plan_in=plan_g7,
+        now_utc=FIXED_NOW + dt.timedelta(minutes=2),
+        remote_runner=run_spark, lease_manager=fail_if_lease_called,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_a2 == 0, rep_a2
+    assert ssh_touched == []
+    by_h2 = {h['host']: h for h in rep_a2['hosts']}
+    assert by_h2['dodo']['status'] == 'skipped' and by_h2['dodo']['skip_reason'] == 'active_job_on_host'
+    assert (cluster['remote_caches']['dodo'] / 'builds/stale-dodo/blob').is_file()
+
+    # Apply re-verification 3: if narrowed ticket #501 is released before apply, apply MUST fall back
+    # to normal lease acquisition (never skip lease acquisition when no narrowed sparks ticket exists!).
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute("DELETE FROM jobs WHERE id = 5502")
+    conn.execute("DELETE FROM resource_tickets WHERE seq = 501")
+    conn.commit()
+    conn.close()
+    lease_calls: list[tuple[str, str]] = []
+
+    def track_lease(spec, lock_name, **kw):
+        lease_calls.append((spec.name, lock_name))
+        return nullcontext(
+            mh.LeaseGrant(acquired=False, lock=lock_name, status='lock_busy', skip_reason='lock_busy', detail='simulated busy')
+        )
+
+    ssh_touched.clear()
+    ec_a_rel, rep_a_rel = mh.run_multihost_gc(
+        cache_root=cluster['raptor_cache'], config_path=cluster['config'],
+        hosts_spec='dodo',
+        older_than_hours=24.0, allow_busy=False, apply=True, actor='agy', plan_in=plan_g7,
+        now_utc=FIXED_NOW + dt.timedelta(minutes=2, seconds=30),
+        remote_runner=run_spark, lease_manager=track_lease,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_a_rel == 0, rep_a_rel
+    assert lease_calls == [('dodo', 'sparks')] and ssh_touched == []
+    assert (cluster['remote_caches']['dodo'] / 'builds/stale-dodo/blob').is_file()
+
+    # Apply re-verification 4: restore narrowed ticket #501 alone -> dodo cleans cleanly without --allow-busy!
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute(
+        "INSERT INTO resource_tickets (seq, resources_json, exclusive, state, owner, command, task) "
+        "VALUES (501, '[\"sparks\"]', 0, 'held', 'claude', ?, '1spark-bench')",
+        (verified_ticket_cmd,),
+    )
+    conn.commit()
+    conn.close()
+    ssh_touched.clear()
+    ec_a3, rep_a3 = mh.run_multihost_gc(
+        cache_root=cluster['raptor_cache'], config_path=cluster['config'],
+        hosts_spec='ostrich,dodo',
+        older_than_hours=24.0, allow_busy=False, apply=True, actor='agy', plan_in=plan_g7,
+        now_utc=FIXED_NOW + dt.timedelta(minutes=3),
+        remote_runner=run_spark, lease_manager=fail_if_lease_called,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_a3 == 0, rep_a3
+    by_h3 = {h['host']: h for h in rep_a3['hosts']}
+    assert by_h3['ostrich']['status'] == 'skipped'
+    assert by_h3['dodo']['status'] == 'ok' and not (cluster['remote_caches']['dodo'] / 'builds/stale-dodo').exists()
     assert 'ostrich' not in ssh_touched and 'dodo' in ssh_touched
     assert (cluster['remote_caches']['ostrich'] / 'builds/stale-ostrich/blob').is_file()
 
@@ -14351,14 +14979,63 @@ def test_g7_narrowed_sparks_serving_lock_cleans_idle_sparks_while_skipping_targe
         cache_root=cluster['raptor_cache'], config_path=cluster['config'],
         hosts_spec='ostrich,dodo',
         older_than_hours=24.0, allow_busy=False, apply=False, now_utc=FIXED_NOW,
-        remote_runner=run_spark,
-        lease_manager=fail_if_lease_called,
-        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
-        systemd_refs_loader=lambda: [],
+        remote_runner=run_spark, lease_manager=fail_if_lease_called,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
     )
     assert ec_p2 == 0, rep_p2
     assert ssh_touched == []
     assert all(h['status'] == 'skipped' for h in rep_p2['hosts'])
+
+
+def test_nit10_remote_tmp_and_legacy_defaults_wire_even_with_remote_runner(cluster, monkeypatch):
+    """Review #3633 NIT 10: `/tmp` and `~/.cache/cuteafd` defaults apply for remote hosts even
+    when `remote_runner` is supplied (unless explicitly overridden), and remain `None` on local."""
+    # Restore real production defaults for this non-mutating payload-capture test.
+    monkeypatch.setattr(mh, 'DEFAULT_LEGACY_CACHE_ROOT', '~/.cache/cuteafd')
+    monkeypatch.setattr(mh, 'DEFAULT_REMOTE_TMP_ROOT', '/tmp')
+    captured: dict[str, dict] = {}
+
+    def capture_local(payload: dict) -> dict:
+        captured['local'] = dict(payload)
+        return {
+            'host': payload['host'], 'role': payload['role'], 'status': 'ok', 'exit_code': 0,
+            'candidates': [], 'kept': [], 'removed': [], 'errors': [], 'totals': mh._empty_host_totals(),
+        }
+
+    def capture_remote(host: str, payload: dict, timeout: int) -> dict:
+        captured[host] = dict(payload)
+        return {
+            'host': host, 'role': payload['role'], 'status': 'ok', 'exit_code': 0,
+            'candidates': [], 'kept': [], 'removed': [], 'errors': [], 'totals': mh._empty_host_totals(),
+        }
+
+    ec, _rep = mh.run_multihost_gc(
+        cache_root=cluster['raptor_cache'], config_path=cluster['config'],
+        hosts_spec='raptor,cassowary',
+        older_than_hours=24.0, allow_busy=True, apply=False, now_utc=FIXED_NOW,
+        local_runner=capture_local, remote_runner=capture_remote,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec == 0
+    assert captured['local']['legacy_cache_root'] is None
+    assert captured['local']['remote_tmp_root'] is None
+    assert captured['cassowary']['legacy_cache_root'] == '~/.cache/cuteafd'
+    assert captured['cassowary']['remote_tmp_root'] == '/tmp'
+
+    # Explicit overrides (including empty string to disable) are honored.
+    captured.clear()
+    ec2, _rep2 = mh.run_multihost_gc(
+        cache_root=cluster['raptor_cache'], config_path=cluster['config'],
+        hosts_spec='cassowary',
+        older_than_hours=24.0, allow_busy=True, apply=False, now_utc=FIXED_NOW,
+        remote_runner=capture_remote,
+        legacy_cache_root='/custom/legacy',
+        remote_tmp_root='',
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec2 == 0
+    assert captured['cassowary']['legacy_cache_root'] == '/custom/legacy'
+    assert captured['cassowary']['remote_tmp_root'] is None
 
 
 def test_g9_stopped_container_does_not_block_build_caches_and_kept_bytes_are_measured(relatime_cluster):

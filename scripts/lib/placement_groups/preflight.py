@@ -59,8 +59,8 @@ PACKAGE_DIRS = tuple(map(Path, ('/usr/bin', '/usr/sbin', '/usr/lib', '/usr/libex
 GC_SCRIPTS = {
     'scripts/dev/cache-gc': 'e70b4fb28024278e00eeb2ebba2b3a1bc99afe1b4fdcc96e170765ecf09cbd26',
     'scripts/dev/prune-placement-inputs': '36ada459272220996d7a32c52d6ede10bf7b8e257bfa78ec2b8c259c20107442',
-    'scripts/lib/cache_gc_multihost.py': '221bbe2a7623fc8e9dd5237a4e4232f83d89da8d87943610fdb2e9f970e852d0',
-    'scripts/lib/cache_gc_host_agent.py': '7e9c95b1f11e73e2d956e2abf969297df8d0f205044c1d5a9421f223b77ac1a3',
+    'scripts/lib/cache_gc_multihost.py': 'd95de83306f2b9bcbd34719b905b24b166b45146574e6a0f04db7e5df2938513',
+    'scripts/lib/cache_gc_host_agent.py': '35b33ad3d33b6cf0044d61ad68519b6c22cf7b033e65a4bece215b71f71a54b1',
 }
 
 # Roll this pin with the archive pair. The manifest is data, never a launcher.

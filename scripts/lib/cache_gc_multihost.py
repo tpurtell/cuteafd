@@ -70,6 +70,8 @@ DEFAULT_SSH_CONNECT_TIMEOUT = 8
 DEFAULT_PLAN_TIMEOUT = 420
 DEFAULT_APPLY_TIMEOUT = 1800
 DEFAULT_PLAN_MAX_AGE_MINUTES = 60.0
+DEFAULT_LEGACY_CACHE_ROOT = '~/.cache/cuteafd'
+DEFAULT_REMOTE_TMP_ROOT = '/tmp'
 WIP_SLOT_MIN_RECENT_SECS = 24.0 * 3600.0
 CLOSED_ITEM_STATUSES = frozenset({'done', 'closed', 'cancelled'})
 _BUILDS_TASK_PATH_RE = re.compile(r'/builds/([A-Za-z0-9][A-Za-z0-9_.-]*)(?=/|$)')
@@ -190,6 +192,7 @@ class PeerswarmLiveness:
     closed_item_ids: set[int] = field(default_factory=set)
     narrowed_sparks_lock_held: bool = False
     narrowed_sparks_ticket_seqs: set[int] = field(default_factory=set)
+    unnarrowed_sparks_ticket_seqs: set[int] = field(default_factory=set)
     item_owner_by_id: dict[int, str] = field(default_factory=dict)
     item_last_job_end_ts: dict[int, float] = field(default_factory=dict)
     item_unparseable_job_ts: set[int] = field(default_factory=set)
@@ -201,50 +204,583 @@ class PeerswarmLiveness:
     job_path_attribution: dict[str, dict[str, set]] = field(default_factory=dict)
 
 
-_EXPLICIT_SPARK_ENV_RE = re.compile(
-    r'(?:^|[\s;&|()])(?:SPARK_HOSTS|EXPERT_HOSTS|CUTEAFD_SPARK_HOSTS)=[\'"]?([A-Za-z0-9_.,:-]+)[\'"]?'
-)
-_EXPLICIT_SPARK_FLAG_RE = re.compile(
-    r'(?:^|[\s;&|()])--(?:sparks|spark-hosts)(?:=|\s+)[\'"]?([A-Za-z0-9_.,:-]+)[\'"]?'
-)
+@dataclass(frozen=True)
+class _ShellWord:
+    text: str
+    unquoted_assign_prefix: bool
+    whole_single_quoted: bool
+    any_quoted: bool
+    unquoted_flag_eq_prefix: bool
+
+
+_SPARK_ENV_KEYS = frozenset({'SPARK_HOSTS'})
+_PYTHON_SAFE_NOARG_FLAGS = frozenset({
+    '-u', '-B', '-E', '-I', '-O', '-OO', '-P', '-s', '-S', '-v', '-q', '-b', '-bb', '-d',
+})
+
+
+class _TrustedRepoRoots:
+    """Trusted repo/worktree roots for G7 verified-launcher resolution (mirrors peerswarm exclusive_hosts.rs)."""
+
+    def __init__(self, repo_root: Path, state_dir: Path) -> None:
+        self.repo_roots: list[Path] = [repo_root]
+        try:
+            canon_repo = repo_root.resolve(strict=True)
+            if canon_repo not in self.repo_roots:
+                self.repo_roots.append(canon_repo)
+        except OSError:
+            pass
+        peers = state_dir / 'peers'
+        self.peers_dirs: list[Path] = [peers]
+        try:
+            canon_peers = peers.resolve(strict=True)
+            if canon_peers not in self.peers_dirs:
+                self.peers_dirs.append(canon_peers)
+        except OSError:
+            pass
+
+    def is_trusted_root_lexical(self, dir_path: Path) -> bool:
+        raw = str(dir_path)
+        if not dir_path.is_absolute() or any(seg in ('..', '.') for seg in raw.split('/')):
+            return False
+        if any(r == dir_path for r in self.repo_roots):
+            return True
+        for peers_dir in self.peers_dirs:
+            try:
+                rel = dir_path.relative_to(peers_dir)
+            except ValueError:
+                continue
+            comps = rel.parts
+            if (len(comps) == 2 and comps[1] == 'main') or (len(comps) == 3 and comps[1] == 'tasks'):
+                return True
+        return False
+
+    def is_trusted_root(self, dir_path: Path) -> bool:
+        if not self.is_trusted_root_lexical(dir_path):
+            return False
+        try:
+            canon = dir_path.resolve(strict=True)
+        except OSError:
+            return True
+        return self.is_trusted_root_lexical(canon)
+
+    def resolve_trusted_local_workdir(self, host: str, workdir: str) -> Path | None:
+        if host.strip() != 'local':
+            return None
+        trimmed = workdir.strip()
+        if not trimmed:
+            return None
+        if not trimmed.startswith('/') or any(seg in ('..', '.') for seg in trimmed.split('/')):
+            return None
+        p = Path(trimmed)
+        return p if self.is_trusted_root(p) else None
+
+    def strip_trusted_launcher_rel_lexical(self, abs_path: str) -> str | None:
+        if not abs_path.startswith('/') or any(seg in ('..', '.') for seg in abs_path.split('/')):
+            return None
+        for rel in ('run.sh', 'scripts/launch/run-family.sh', 'scripts/bench/golden-run.py'):
+            suffix = f'/{rel}'
+            if abs_path.endswith(suffix):
+                root_str = abs_path[:-len(suffix)]
+                if root_str and self.is_trusted_root(Path(root_str)):
+                    return rel
+        return None
+
+    def verify_trusted_absolute_launcher(self, abs_path: str) -> str | None:
+        """Verify launcher path lexically AND by canonicalizing the launcher file itself."""
+        rel = self.strip_trusted_launcher_rel_lexical(abs_path)
+        if rel is None:
+            return None
+        try:
+            canon = Path(abs_path).resolve(strict=True)
+        except OSError:
+            return None
+        if not canon.is_file():
+            return None
+        canon_rel = self.strip_trusted_launcher_rel_lexical(str(canon))
+        return rel if canon_rel == rel else None
+
+    def verify_trusted_relative_launcher(self, workdir: Path, rel: str) -> bool:
+        """Resolve a relative launcher against its trusted workdir and canonicalize on disk."""
+        if not self.is_trusted_root(workdir):
+            return False
+        return self.verify_trusted_absolute_launcher(str(workdir / rel)) == rel
+
+
+def _classify_verified_spark_launcher(
+    path: str,
+    workdir: Path | None,
+    trusted_roots: _TrustedRepoRoots,
+) -> str | None:
+    """Allowlist of verified launchers with proven Spark target-bounding semantics (mirrors peerswarm exclusive_hosts.rs).
+
+    - ``'run_family'``: ``./run.sh``, ``scripts/launch/run-family.sh``, or a canonicalized regular
+      file at an absolute path to one of those rooted in a trusted repo/worktree root.
+    - ``'golden_run'``: ``scripts/bench/golden-run.py`` or a trusted canonicalized absolute path.
+    - Relative launchers are resolved against ``workdir`` and canonicalized on disk (failing closed
+      when ``workdir`` is unavailable, untrusted, missing the launcher, or symlink-escaping).
+    - Bare ``run.sh`` (PATH lookup), untrusted/missing/symlink-escaped paths, ``..`` segments, and
+      any other script or binary return ``None`` (fail closed to all Sparks).
+    """
+    if not path or path.startswith('-') or '..' in path.split('/'):
+        return None
+    if path.startswith('/'):
+        rel = trusted_roots.verify_trusted_absolute_launcher(path)
+        if rel in ('run.sh', 'scripts/launch/run-family.sh'):
+            return 'run_family'
+        if rel == 'scripts/bench/golden-run.py':
+            return 'golden_run'
+        return None
+    # Reject bare `run.sh` (which resolves via `PATH`); require explicit `./run.sh` or exact repo-relative path.
+    if path == './run.sh':
+        rel, launcher = 'run.sh', 'run_family'
+    else:
+        rel_cand = path[2:] if path.startswith('./') else path
+        if rel_cand == 'scripts/launch/run-family.sh':
+            rel, launcher = 'scripts/launch/run-family.sh', 'run_family'
+        elif rel_cand == 'scripts/bench/golden-run.py':
+            rel, launcher = 'scripts/bench/golden-run.py', 'golden_run'
+        else:
+            return None
+    if workdir is None or not trusted_roots.verify_trusted_relative_launcher(workdir, rel):
+        return None
+    return launcher
+
+
+def _is_shell_ident(s: str) -> bool:
+    if not s:
+        return False
+    first = s[0]
+    if not ((first.isascii() and first.isalpha()) or first == '_'):
+        return False
+    return all((c.isascii() and c.isalnum()) or c == '_' for c in s[1:])
+
+
+def _split_env_assignment(s: str) -> tuple[str, str] | None:
+    if '=' not in s:
+        return None
+    k, v = s.split('=', 1)
+    return (k, v) if _is_shell_ident(k) else None
+
+
+def _is_python_cmd(base: str) -> bool:
+    if base in ('python', 'python3'):
+        return True
+    if base.startswith('python3.'):
+        rest = base[len('python3.'):]
+        return bool(rest) and all(c.isascii() and c.isdigit() for c in rest)
+    return False
+
+
+def _lex_simple_command(cmd: str) -> list[_ShellWord] | None:
+    """Lex a single simple POSIX-like command fail-closed (mirrors peerswarm exclusive_hosts.rs).
+
+    Strips trailing `#` comments at unquoted word boundaries. Rejects compound chains (`;`, `&&`,
+    `||`, `|`), backgrounding (`&`), multi-line scripts (`\\n`), subshells (`(`, `)`),
+    redirections/heredocs (`<`, `>`), command/variable expansions (`$`, `` ` ``), and unclosed
+    quotes or dangling escapes.
+    """
+    trimmed = cmd.strip()
+    if not trimmed or '\x00' in trimmed:
+        return None
+    words: list[_ShellWord] = []
+    i = 0
+    n = len(trimmed)
+    while i < n:
+        ch = trimmed[i]
+        if ch in (' ', '\t', '\r'):
+            i += 1
+            continue
+        if ch == '#':
+            nl = trimmed.find('\n', i)
+            if nl != -1 and any(not c.isspace() for c in trimmed[nl + 1:]):
+                return None
+            break
+        if ch in ('\n', ';', '&', '|', '(', ')', '<', '>', '`', '$'):
+            return None
+
+        text_parts: list[str] = []
+        any_quoted = False
+        saw_unquoted_eq = False
+        saw_quoted_before_eq = False
+        single_quote_spans = 0
+        other_spans = 0
+
+        while i < n:
+            c = trimmed[i]
+            if c in (' ', '\t', '\r'):
+                break
+            if c in ('\n', ';', '&', '|', '(', ')', '<', '>', '`', '$'):
+                return None
+            if c == "'":
+                i += 1
+                any_quoted = True
+                single_quote_spans += 1
+                if not saw_unquoted_eq:
+                    saw_quoted_before_eq = True
+                end_q = trimmed.find("'", i)
+                if end_q == -1:
+                    return None
+                text_parts.append(trimmed[i:end_q])
+                i = end_q + 1
+            elif c == '"':
+                i += 1
+                any_quoted = True
+                other_spans += 1
+                if not saw_unquoted_eq:
+                    saw_quoted_before_eq = True
+                closed = False
+                while i < n:
+                    qc = trimmed[i]
+                    i += 1
+                    if qc == '"':
+                        closed = True
+                        break
+                    if qc in ('$', '`'):
+                        return None
+                    if qc == '\\':
+                        if i >= n:
+                            return None
+                        nxt = trimmed[i]
+                        i += 1
+                        if nxt in ('"', '\\', '$', '`'):
+                            text_parts.append(nxt)
+                        elif nxt == '\n':
+                            pass
+                        else:
+                            text_parts.append('\\')
+                            text_parts.append(nxt)
+                    else:
+                        text_parts.append(qc)
+                if not closed:
+                    return None
+            elif c == '\\':
+                i += 1
+                any_quoted = True
+                other_spans += 1
+                if not saw_unquoted_eq:
+                    saw_quoted_before_eq = True
+                if i >= n:
+                    return None
+                nxt = trimmed[i]
+                i += 1
+                if nxt != '\n':
+                    text_parts.append(nxt)
+            else:
+                i += 1
+                other_spans += 1
+                if c == '=' and not saw_unquoted_eq:
+                    saw_unquoted_eq = True
+                text_parts.append(c)
+
+        text = ''.join(text_parts)
+        unquoted_assign_prefix = (
+            saw_unquoted_eq
+            and not saw_quoted_before_eq
+            and '=' in text
+            and _is_shell_ident(text.split('=', 1)[0])
+        )
+        unquoted_flag_eq_prefix = saw_unquoted_eq and not saw_quoted_before_eq and text.startswith('--')
+        whole_single_quoted = single_quote_spans == 1 and other_spans == 0
+        words.append(_ShellWord(
+            text=text,
+            unquoted_assign_prefix=unquoted_assign_prefix,
+            whole_single_quoted=whole_single_quoted,
+            any_quoted=any_quoted,
+            unquoted_flag_eq_prefix=unquoted_flag_eq_prefix,
+        ))
+    return words if words else None
+
+
+def _parse_spark_host_list(raw: str, spark_set: set[str]) -> list[str] | None:
+    trimmed = raw.strip()
+    if not trimmed or '$' in trimmed:
+        return None
+    out: list[str] = []
+    for part in trimmed.split(','):
+        part = part.strip()
+        if not part:
+            return None
+        if '@' in part:
+            user, rest = part.split('@', 1)
+            if not user or not all((c.isascii() and c.isalnum()) or c in ('_', '-', '.') for c in user):
+                return None
+            host_port = rest
+        else:
+            host_port = part
+        if ':' in host_port:
+            host, port = host_port.split(':', 1)
+            if not port or not all(c.isascii() and c.isdigit() for c in port):
+                return None
+            base = host
+        else:
+            base = host_port
+        if base not in spark_set:
+            return None
+        if base not in out:
+            out.append(base)
+    return out if out else None
+
+
+def _parse_single_command_spark_targets(
+    cmd: str,
+    workdir: Path | None,
+    spark_set: set[str],
+    *,
+    trusted_roots: _TrustedRepoRoots,
+) -> list[str] | None:
+    """Extract explicit Spark targets from a SINGLE unambiguous simple command invoking a verified
+    launcher (`./run.sh`, `scripts/launch/run-family.sh`, or `scripts/bench/golden-run.py`).
+
+    Mirrors ``peerswarm/src/exclusive_hosts.rs`` (`parse_single_command_spark_targets`) 1-to-1:
+    fails closed (`None`) on arbitrary scripts/binaries, bare `run.sh`, untrusted absolute paths,
+    `env -C`/`--chdir`, compound chains, comments-only, shell/code wrappers (`bash -c`, `sh -c`,
+    `python -c`), dynamic variables (`$`), mismatched env/flag mechanisms (e.g. `SPARK_HOSTS=...`
+    on `golden-run.py`), or conflicting/unknown target values.
+    """
+    words = _lex_simple_command(cmd)
+    if not words:
+        return None
+    idx = 0
+    env_spark_hosts: list[str] | None = None
+    env_spark_count: int | None = None
+
+    # 1. Leading shell env assignments (`KEY=VAL` before the command word).
+    while idx < len(words) and words[idx].unquoted_assign_prefix:
+        key, val = words[idx].text.split('=', 1)
+        if key in _SPARK_ENV_KEYS:
+            parsed = _parse_spark_host_list(val, spark_set)
+            if parsed is None:
+                return None
+            env_spark_hosts = parsed
+        elif key == 'SPARK_COUNT':
+            s_val = val.strip()
+            if not (s_val.isascii() and s_val.isdigit()):
+                return None
+            env_spark_count = int(s_val)
+        idx += 1
+    if idx >= len(words):
+        return None
+
+    # 2. Unwrap `env [opts] [KEY=VAL ...] CMD ...` (bounded).
+    for _ in range(4):
+        if idx >= len(words) or words[idx].text.rsplit('/', 1)[-1] != 'env':
+            break
+        idx += 1
+        while idx < len(words):
+            w = words[idx].text
+            if w == '--':
+                idx += 1
+                break
+            if w in ('-i', '--ignore-environment'):
+                env_spark_hosts = None
+                env_spark_count = None
+                idx += 1
+            elif w in ('-0', '--null', '-v', '--debug'):
+                idx += 1
+            elif w in ('-u', '--unset'):
+                if idx + 1 >= len(words):
+                    return None
+                nxt_k = words[idx + 1].text
+                if nxt_k in _SPARK_ENV_KEYS or nxt_k == 'SPARK_COUNT':
+                    return None
+                idx += 2
+            elif w.startswith('--unset='):
+                k_un = w[len('--unset='):]
+                if k_un in _SPARK_ENV_KEYS or k_un == 'SPARK_COUNT':
+                    return None
+                idx += 1
+            elif w.startswith('-'):
+                # Reject `-C`/`--chdir`, `-S`/`--split-string`, and any unknown `env` flag fail-closed.
+                return None
+            else:
+                break
+        while idx < len(words):
+            kv = _split_env_assignment(words[idx].text)
+            if kv is None:
+                break
+            key, val = kv
+            if key in _SPARK_ENV_KEYS:
+                parsed = _parse_spark_host_list(val, spark_set)
+                if parsed is None:
+                    return None
+                env_spark_hosts = parsed
+            elif key == 'SPARK_COUNT':
+                s_val = val.strip()
+                if not (s_val.isascii() and s_val.isdigit()):
+                    return None
+                env_spark_count = int(s_val)
+            idx += 1
+    if idx >= len(words):
+        return None
+
+    # 3. Require a verified launcher with known target-bounding semantics; fail closed otherwise.
+    cmd_word = words[idx].text
+    if not cmd_word:
+        return None
+    base = cmd_word.rsplit('/', 1)[-1]
+    if _is_python_cmd(base):
+        a = idx + 1
+        while a < len(words):
+            opt = words[a].text
+            if opt in _PYTHON_SAFE_NOARG_FLAGS:
+                a += 1
+            elif opt in ('-W', '-X'):
+                if a + 1 >= len(words):
+                    return None
+                a += 2
+            elif opt.startswith('-'):
+                # Reject `-c`, `-m`, `-`, `-i`, and unknown interpreter flags fail-closed.
+                return None
+            else:
+                break
+        if a >= len(words):
+            return None
+        if _classify_verified_spark_launcher(words[a].text, workdir, trusted_roots) != 'golden_run':
+            return None
+        launcher = 'golden_run'
+        args_start = a + 1
+    elif base in ('bash', 'sh'):
+        # Only allow direct execution of a verified shell launcher (`bash ./run.sh`); reject `-c`, `-lc`, etc.
+        if idx + 1 >= len(words):
+            return None
+        if _classify_verified_spark_launcher(words[idx + 1].text, workdir, trusted_roots) != 'run_family':
+            return None
+        launcher = 'run_family'
+        args_start = idx + 2
+    else:
+        launcher = _classify_verified_spark_launcher(cmd_word, workdir, trusted_roots)
+        if launcher is None:
+            return None
+        args_start = idx + 1
+
+    # 4. Parse only the verified target mechanism owned by this launcher.
+    if launcher == 'run_family':
+        set_spark_hosts: list[str] | None = None
+        set_spark_count: int | None = None
+        a = args_start
+        while a < len(words):
+            w = words[a]
+            if not w.any_quoted and w.text == '--':
+                return None
+            if w.text in ('--sparks', '--spark-hosts') or w.text.startswith(('--sparks=', '--spark-hosts=')):
+                return None
+            set_kv: str | None = None
+            if not w.any_quoted and w.text == '--set':
+                if a + 1 >= len(words):
+                    return None
+                set_kv = words[a + 1].text
+                a += 2
+            elif w.unquoted_flag_eq_prefix and w.text.startswith('--set='):
+                set_kv = w.text[len('--set='):]
+                a += 1
+            else:
+                a += 1
+            if set_kv is not None:
+                if '=' not in set_kv:
+                    return None
+                key, val = set_kv.split('=', 1)
+                if key == 'SPARK_HOSTS':
+                    parsed = _parse_spark_host_list(val, spark_set)
+                    if parsed is None:
+                        return None
+                    if set_spark_hosts is not None and set(set_spark_hosts) != set(parsed):
+                        return None
+                    set_spark_hosts = parsed
+                elif key == 'SPARK_COUNT':
+                    s_val = val.strip()
+                    if not (s_val.isascii() and s_val.isdigit()):
+                        return None
+                    n = int(s_val)
+                    if set_spark_count is not None and set_spark_count != n:
+                        return None
+                    set_spark_count = n
+        if env_spark_hosts is not None and set_spark_hosts is not None:
+            if set(env_spark_hosts) != set(set_spark_hosts):
+                return None
+            found = env_spark_hosts
+        elif env_spark_hosts is not None:
+            found = env_spark_hosts
+        elif set_spark_hosts is not None:
+            found = set_spark_hosts
+        else:
+            return None
+        if env_spark_count is not None and set_spark_count is not None and env_spark_count != set_spark_count:
+            return None
+        count = env_spark_count if env_spark_count is not None else set_spark_count
+        if count is not None and (count == 0 or count != len(found)):
+            return None
+        return found
+
+    # launcher == 'golden_run': strictly uses CLI `--spark-hosts` before `--` (ignores SPARK_HOSTS env).
+    found_gr: list[str] | None = None
+    a = args_start
+    while a < len(words):
+        w = words[a]
+        if not w.any_quoted and w.text == '--':
+            if any(
+                t.text in ('--sparks', '--spark-hosts')
+                or t.text.startswith(('--sparks=', '--spark-hosts='))
+                for t in words[a + 1:]
+            ):
+                return None
+            break
+        if w.text == '--sparks' or w.text.startswith('--sparks='):
+            return None
+        allow_flag_eq = w.unquoted_flag_eq_prefix or (w.whole_single_quoted and ',' in w.text)
+        if allow_flag_eq and w.text.startswith('--spark-hosts='):
+            if found_gr is not None:
+                return None
+            parsed = _parse_spark_host_list(w.text[len('--spark-hosts='):], spark_set)
+            if parsed is None:
+                return None
+            found_gr = parsed
+            a += 1
+            continue
+        if not w.any_quoted and w.text == '--spark-hosts':
+            if found_gr is not None or a + 1 >= len(words):
+                return None
+            parsed = _parse_spark_host_list(words[a + 1].text, spark_set)
+            if parsed is None:
+                return None
+            found_gr = parsed
+            a += 2
+            continue
+        a += 1
+    return found_gr
 
 
 def _extract_explicit_spark_targets(
-    commands: Iterable[str],
+    commands: Iterable[tuple[str, Path | None]],
     spark_hosts: Iterable[str],
+    *,
+    trusted_roots: _TrustedRepoRoots,
 ) -> list[str] | None:
-    """Extract an explicit strict subset of serving Spark hostnames from a command (G7).
+    """Extract an explicit strict subset of serving Spark hostnames across command sources (G7).
 
-    Returns an ordered list ONLY when a command explicitly restricts execution to a valid
-    non-empty strict subset of ``spark_hosts`` (e.g. ``SPARK_HOSTS=ostrich,dodo`` or
-    ``--sparks ostrich,dodo``). Returns ``None`` (failing closed to all Sparks) whenever
-    unspecified, variable-substituted, unrecognized, or covering all Sparks.
+    Each item in ``commands`` is ``(command_str, trusted_workdir_or_none)``. Every non-empty command
+    MUST be a single unambiguous simple command invoking a verified launcher (``./run.sh``,
+    ``scripts/launch/run-family.sh``, or ``scripts/bench/golden-run.py``, resolved and canonicalized
+    against ``trusted_roots`` and its ``workdir``) with its verified target option. Fails closed to
+    ``None`` (all Sparks) if ANY non-empty command source is opaque, missing workdir context for a
+    relative launcher, compound (`;`, `&&`, `||`, `|`), shell-wrapped (`bash -c`, `sh -c`,
+    `python -c`), dynamic (`$`), uses `env -C`/`--chdir`, non-launcher (`echo`), or covers all Sparks.
     """
     spark_list = list(dict.fromkeys(str(h) for h in spark_hosts if h))
     spark_set = set(spark_list)
     if len(spark_set) < 2:
         return None
     found: set[str] = set()
-    saw_explicit = False
-    for cmd in commands:
-        if not cmd:
+    saw_nonempty = False
+    for cmd, workdir in commands:
+        if not cmd or not cmd.strip():
             continue
-        for rx in (_EXPLICIT_SPARK_ENV_RE, _EXPLICIT_SPARK_FLAG_RE):
-            for m in rx.finditer(cmd):
-                raw_val = m.group(1).strip()
-                if not raw_val or '$' in raw_val:
-                    return None
-                parts = [p.strip() for p in raw_val.split(',') if p.strip()]
-                if not parts:
-                    return None
-                for p in parts:
-                    # Strip optional :port or user@host qualifiers only if base hostname is a known Spark.
-                    base = p.rsplit('@', 1)[-1].split(':', 1)[0].strip()
-                    if base not in spark_set:
-                        return None
-                    found.add(base)
-                saw_explicit = True
-    if not saw_explicit or not found or len(found) >= len(spark_set):
+        saw_nonempty = True
+        targets = _parse_single_command_spark_targets(cmd, workdir, spark_set, trusted_roots=trusted_roots)
+        if targets is None:
+            return None
+        found.update(targets)
+    if not saw_nonempty or not found or len(found) >= len(spark_set):
         return None
     return [h for h in spark_list if h in found]
 
@@ -875,6 +1411,7 @@ _UNINSPECTED_EXEC_SCAN_REASONS = frozenset({
 
 
 _KNOWN_COMPLETE_SCAN_FAILURE_REASONS: frozenset[str] = frozenset()
+_SCOPED_PY_SCAN_FAILURE_REASONS: frozenset[str] = frozenset({'missing_scoped_py'})
 
 
 def _scan_failure_leaves_exec_uninspected(
@@ -1021,7 +1558,15 @@ def _infer_coordinator_job_scope_hosts(
       drivers and non-coordinator ``jobs.host`` workers) or when no executable content was left
       uninspected AND explicit mappable locks + zero remote/multi-host cues hold.
     """
-    if _scan_failure_leaves_exec_uninspected(failures, scan_meta):
+    all_scoped_py = (
+        bool(failures)
+        and not (isinstance(scan_meta, dict) and scan_meta.get('top_level_failure'))
+        and all(
+            isinstance(sf, dict) and str(sf.get('reason') or '').strip() in _SCOPED_PY_SCAN_FAILURE_REASONS
+            for sf in failures
+        )
+    )
+    if not all_scoped_py and _scan_failure_leaves_exec_uninspected(failures, scan_meta):
         return None
 
     explicit_locks: list[str] = [str(x).strip() for x in jlocks if str(x).strip()]
@@ -1304,15 +1849,19 @@ def load_peerswarm_liveness(
         has_item_id = 'item_id' in job_cols
         has_finished_at = 'finished_at' in job_cols
         has_last_checked_at = 'last_checked_at' in job_cols
+        has_ticket_seq = 'ticket_seq' in job_cols
         liveness.has_job_item_id = has_item_id
         liveness.has_job_finished_at = has_finished_at
         for opt_col, present in (
             ('peer_id', has_peer_id), ('item_id', has_item_id),
             ('finished_at', has_finished_at), ('last_checked_at', has_last_checked_at),
+            ('ticket_seq', has_ticket_seq),
         ):
             if present:
                 job_select.append(opt_col)
         all_jobs_by_id: dict[int, dict] = {}
+        jobs_by_ticket_seq: dict[int, list[dict]] = {}
+        trusted_repo_roots = _TrustedRepoRoots(inventory.repo_root, inventory.state_dir)
         try:
             rows = conn.execute(f'SELECT {", ".join(job_select)} FROM jobs').fetchall()
         except sqlite3.Error as error:
@@ -1341,7 +1890,8 @@ def load_peerswarm_liveness(
             rec_j = dict(zip(job_select, row))
             jid = int(rec_j['id'])
             jname = str(rec_j['name'] or '')
-            jhost = normalize_host(rec_j['host'])
+            raw_jhost = str(rec_j['host'] or '')
+            jhost = normalize_host(raw_jhost)
             jworkdir = str(rec_j['workdir'] or '')
             jlocks_raw = str(rec_j['locks_json'] or '[]')
             jcmd = str(rec_j['command'] or '')
@@ -1350,9 +1900,16 @@ def load_peerswarm_liveness(
             raw_item = rec_j.get('item_id') if has_item_id else None
             jitem_id = int(raw_item) if (raw_item is not None and str(raw_item).strip().isdigit()) else None
             all_jobs_by_id[jid] = {
-                'id': jid, 'name': jname, 'host': jhost, 'workdir': jworkdir,
+                'id': jid, 'name': jname, 'host': jhost, 'raw_host': raw_jhost, 'workdir': jworkdir,
                 'command': jcmd, 'status': jstatus, 'peer_id': jpeer, 'item_id': jitem_id,
             }
+            if has_ticket_seq and rec_j.get('ticket_seq') is not None:
+                try:
+                    tseq_val = int(rec_j['ticket_seq'])
+                except (TypeError, ValueError):
+                    pass
+                else:
+                    jobs_by_ticket_seq.setdefault(tseq_val, []).append(all_jobs_by_id[jid])
             if jitem_id is not None:
                 _record_job_builds_attr(jworkdir, jitem_id, jpeer, is_path=True)
                 _record_job_builds_attr(jcmd, jitem_id, jpeer, is_path=False)
@@ -1583,12 +2140,36 @@ def load_peerswarm_liveness(
             hosts = map_resources_to_hosts(res_list)
 
             linked_jobs: list[dict] = []
+            missing_linked_job = False
             for jkey in ('job_id', 'fenced_job_id'):
                 jid_val = rec.get(jkey)
-                if jid_val is not None and int(jid_val) in all_jobs_by_id:
-                    linked = all_jobs_by_id[int(jid_val)]
-                    if linked not in linked_jobs:
-                        linked_jobs.append(linked)
+                if jid_val is not None:
+                    if int(jid_val) in all_jobs_by_id:
+                        linked = all_jobs_by_id[int(jid_val)]
+                        if linked not in linked_jobs:
+                            linked_jobs.append(linked)
+                    else:
+                        missing_linked_job = True
+            for linked in jobs_by_ticket_seq.get(seq, ()):
+                if linked not in linked_jobs:
+                    linked_jobs.append(linked)
+            job_workdirs: list[Path] = []
+            cmd_sources: list[tuple[str, Path | None]] = []
+            untrusted_linked_workdir = False
+            for lj in linked_jobs:
+                wd_resolved = trusted_repo_roots.resolve_trusted_local_workdir(
+                    str(lj.get('raw_host') or ''), str(lj.get('workdir') or ''),
+                )
+                if wd_resolved is None:
+                    untrusted_linked_workdir = True
+                else:
+                    if wd_resolved not in job_workdirs:
+                        job_workdirs.append(wd_resolved)
+                    cmd_sources.append((str(lj.get('command') or ''), wd_resolved))
+            # Only inherit a workdir onto `resource_tickets.command` when all linked jobs share a
+            # single unambiguous trusted workdir; otherwise keep `None` (requires verified abs path).
+            ticket_wd = job_workdirs[0] if len(job_workdirs) == 1 else None
+            cmd_sources.insert(0, (command, ticket_wd))
 
             ticket_summary = {
                 'seq': seq,
@@ -1606,9 +2187,12 @@ def load_peerswarm_liveness(
             #    Unmapped exclusive tickets conservatively fail closed across ALL hosts.
             # 2) ANY held OR queued capacity=1 serving lock (sparks, rhea, moa) skips its
             #    host(s) with 0 SSH even when exclusive=0. For coarse `sparks` locks whose
-            #    command explicitly targets a strict subset of Sparks (e.g. SPARK_HOSTS=ostrich,dodo),
-            #    narrow the skip strictly to the targeted Sparks so idle serving Sparks can still be cleaned.
+            #    associated command(s) are all single simple commands explicitly targeting a
+            #    strict subset of Sparks, narrow the skip strictly to the targeted Sparks so
+            #    idle untargeted Sparks can still be cleaned without `--allow-busy`.
             if state in ('held', 'queued') and exclusive:
+                if 'sparks' in res_list:
+                    liveness.unnarrowed_sparks_ticket_seqs.add(seq)
                 lease = ExclusiveLease(
                     seq=seq,
                     state=state,
@@ -1625,9 +2209,15 @@ def load_peerswarm_liveness(
                 serving_res = [r for r in res_list if r in inventory.serving_exclusive_resources]
                 if serving_res:
                     narrowed_sparks: list[str] | None = None
-                    if 'sparks' in serving_res and inventory.sparks:
-                        cmd_candidates = [command, *(lj.get('command') or '' for lj in linked_jobs)]
-                        narrowed_sparks = _extract_explicit_spark_targets(cmd_candidates, inventory.sparks)
+                    if (
+                        'sparks' in serving_res
+                        and inventory.sparks
+                        and not missing_linked_job
+                        and not untrusted_linked_workdir
+                    ):
+                        narrowed_sparks = _extract_explicit_spark_targets(
+                            cmd_sources, inventory.sparks, trusted_roots=trusted_repo_roots,
+                        )
                     if narrowed_sparks is not None:
                         other_serving_res = [r for r in serving_res if r != 'sparks']
                         serving_hosts = list(dict.fromkeys(
@@ -1636,6 +2226,8 @@ def load_peerswarm_liveness(
                         liveness.narrowed_sparks_lock_held = True
                         liveness.narrowed_sparks_ticket_seqs.add(seq)
                     else:
+                        if 'sparks' in serving_res:
+                            liveness.unnarrowed_sparks_ticket_seqs.add(seq)
                         serving_hosts = map_resources_to_hosts(serving_res)
                     lease = ExclusiveLease(
                         seq=seq,
@@ -2862,11 +3454,13 @@ def _merge_exclusive_hosts_api(liveness: PeerswarmLiveness, api_data: dict) -> N
         raw_res = info.get('blocking_resources') or []
         res_tuple = tuple(str(r) for r in raw_res if isinstance(r, str))
         # G7: If SQLite liveness already narrowed a coarse `sparks` serving_lock ticket to an
-        # explicit subset of Sparks, do not re-widen it onto untargeted Sparks from an older binary.
+        # explicit subset of Sparks (with zero unnarrowed sparks tickets), do not re-widen it
+        # onto untargeted Sparks from an older binary.
         if (
             lease_kind == 'serving_lock'
             and seq
             and seq in liveness.narrowed_sparks_ticket_seqs
+            and not liveness.unnarrowed_sparks_ticket_seqs
             and res_tuple == ('sparks',)
         ):
             continue
@@ -3042,6 +3636,12 @@ def load_and_validate_plan_in(
             'approved_image_refs': approved_image_refs,
             'approved_image_tags': approved_image_tags,
             'approved_docker_build_cache': approved_docker_build_cache,
+            'present_wip_instances': (
+                [str(x) for x in ph['present_wip_instances'] if isinstance(x, str) and x]
+                if isinstance(ph.get('present_wip_instances'), list)
+                else None
+            ),
+            'host_lease': ph.get('host_lease') if isinstance(ph.get('host_lease'), dict) else {},
             'plan_entry': ph,
         }
     return reviewed
@@ -3928,6 +4528,58 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
     return '\n'.join(lines) + '\n'
 
 
+def _collect_coordinator_live_pids(proc_root: Path = Path('/proc')) -> tuple[list[int] | None, list[str]]:
+    """Collect live PIDs and any active ``wip.sh`` processes on the coordinator host (``raptor``).
+
+    Returns ``(sorted_pids_or_None, active_wip_sh_procs)``. Returns ``(None, [])`` when
+    ``proc_root`` cannot be read so remote hosts fail closed and keep ``:pinned-<sha>-<pid>`` tags.
+    """
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return None, []
+    my_pid = os.getpid()
+    pids: list[int] = []
+    wip_sh_procs: list[str] = []
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        pids.append(pid)
+        if pid == my_pid:
+            continue
+        try:
+            raw = (proc_root / name / 'cmdline').read_bytes()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        parts = [p.decode('utf-8', errors='replace') for p in raw.split(b'\0') if p]
+        if not parts:
+            continue
+        if any(Path(tok).name == 'wip.sh' or tok.endswith('/wip.sh') for tok in parts[:4]):
+            wip_sh_procs.append(f'{pid}:wip.sh')
+    pids.sort()
+    return pids, wip_sh_procs
+
+
+def _liveness_has_active_wip_sh(cur_liveness: PeerswarmLiveness) -> bool:
+    """Return True when PeerSwarm active jobs, live drivers, or systemd units indicate an active ``wip.sh``."""
+    for ref in cur_liveness.global_active_refs:
+        if not isinstance(ref, dict):
+            continue
+        label = str(ref.get('label') or '')
+        if not label.startswith(('active_job:', 'live_driver:', 'systemd_unit:')):
+            continue
+        txt = str(ref.get('text') or '')
+        if 'wip.sh' in txt:
+            return True
+        for tok in (ref.get('tokens') or ()):
+            if isinstance(tok, str) and (Path(tok).name == 'wip.sh' or tok.endswith('/wip.sh')):
+                return True
+    return False
+
+
 # ------------------------- Main Multi-Host Orchestrator -------------------------
 
 
@@ -3961,6 +4613,7 @@ def run_multihost_gc(
     lease_manager=None,
     driver_refs_loader=None,
     systemd_refs_loader=None,
+    live_pids_loader=None,
     docker_bin: str = 'docker',
     nvidia_smi_bin: str = 'nvidia-smi',
     peerswarm_bin: str | None = None,
@@ -4339,6 +4992,25 @@ def run_multihost_gc(
                 )
         return reasons
 
+    _load_live_pids = live_pids_loader or _collect_coordinator_live_pids
+    all_fleet_targeted = (
+        {s.name for s in target_hosts} == set(inventory.host_order)
+        and cleanup_class in ('scraps', 'all')
+    )
+    fleet_wip_slots_prune_allowed = False
+    fleet_present_wip_instances: list[str] = []
+
+    def _is_untargeted_narrowed_spark(spec: HostSpec, liv: PeerswarmLiveness) -> bool:
+        return (
+            not allow_busy
+            and cleanup_class == 'scraps'
+            and inventory.host_shared_lock.get(spec.name) == 'sparks'
+            and bool(liv.narrowed_sparks_ticket_seqs)
+            and not liv.unnarrowed_sparks_ticket_seqs
+            and not liv.exclusive_hosts.get(spec.name)
+            and not liv.active_jobs_by_host.get(spec.name)
+        )
+
     def build_host_payload(
         spec: HostSpec,
         mode: str,
@@ -4389,17 +5061,21 @@ def run_multihost_gc(
         ]
         wip_block_entries = _wip_liveness_block_entries(host_scan_failures)
         wip_blocks = [b['reason'] for b in wip_block_entries]
+        coord_live_pids, coord_wip_sh_procs = _load_live_pids()
+        coord_wip_sh_active = bool(coord_wip_sh_procs) or _liveness_has_active_wip_sh(cur_liveness)
         eff_legacy_root: str | None = None
         if legacy_cache_root is not None:
-            eff_legacy_root = str(legacy_cache_root)
-        elif not spec.is_local and remote_runner is None:
-            eff_legacy_root = '~/.cache/cuteafd'
+            raw_leg = str(legacy_cache_root).strip()
+            eff_legacy_root = raw_leg if raw_leg else None
+        elif not spec.is_local:
+            eff_legacy_root = DEFAULT_LEGACY_CACHE_ROOT
         eff_remote_tmp_root: str | None = None
         if not spec.is_local:
             if remote_tmp_root is not None:
-                eff_remote_tmp_root = str(remote_tmp_root)
-            elif remote_runner is None:
-                eff_remote_tmp_root = '/tmp'
+                raw_rtmp = str(remote_tmp_root).strip()
+                eff_remote_tmp_root = raw_rtmp if raw_rtmp else None
+            else:
+                eff_remote_tmp_root = DEFAULT_REMOTE_TMP_ROOT
         return {
             'host': spec.name,
             'role': spec.role,
@@ -4442,6 +5118,11 @@ def run_multihost_gc(
             'current_dev_toolchain': current_dev_toolchain,
             'current_base_digests': current_base_digests,
             'current_release_tag': current_release_tag,
+            'live_pids': coord_live_pids,
+            'controller_wip_sh_active': coord_wip_sh_active,
+            'controller_wip_sh_procs': coord_wip_sh_procs,
+            'fleet_wip_slots_prune_allowed': bool(spec.is_local and fleet_wip_slots_prune_allowed),
+            'fleet_present_wip_instances': list(fleet_present_wip_instances) if spec.is_local else [],
             'open_pr_commits': open_pr_commits,
             'approved_container_ids': approved_cids,
             'approved_paths': approved_paths,
@@ -4465,28 +5146,26 @@ def run_multihost_gc(
         # run sequentially without self-contention while distinct locks run concurrently (I7).
         # Under --allow-busy, host leases and host-level exclusive skips are bypassed, so each host
         # plans independently while still reading PeerSwarm DB for per-entry/per-store protection.
+        # G2 fleet-wide wip-slots gate: when planning the entire fleet, run remote hosts first so
+        # the coordinator receives the complete remote `present_wip_instances` union before deciding
+        # whether any `wip-slots/*.json` metadata file can safely be pruned.
         groups_by_lock: dict[str, list[tuple[int, HostSpec]]] = {}
+        deferred_coord_plan: list[tuple[int, HostSpec]] = []
         for idx, spec in enumerate(target_hosts):
             if not allow_busy:
                 excl = liveness.exclusive_hosts.get(spec.name)
                 if excl:
                     planned_by_idx[idx] = _skipped_exclusive_host_report(spec, excl)
                     continue
+            if all_fleet_targeted and spec.is_local:
+                deferred_coord_plan.append((idx, spec))
+                continue
             lock_key = (
                 f'__allow_busy_{spec.name}'
                 if allow_busy
                 else inventory.host_shared_lock.get(spec.name, f'__unmapped_{spec.name}')
             )
             groups_by_lock.setdefault(lock_key, []).append((idx, spec))
-
-        def _is_untargeted_narrowed_spark(spec: HostSpec, liv: PeerswarmLiveness) -> bool:
-            return (
-                not allow_busy
-                and cleanup_class == 'scraps'
-                and liv.narrowed_sparks_lock_held
-                and inventory.host_shared_lock.get(spec.name) == 'sparks'
-                and not liv.exclusive_hosts.get(spec.name)
-            )
 
         def _run_plan_group(group: list[tuple[int, HostSpec]]) -> list[tuple[int, dict]]:
             results: list[tuple[int, dict]] = []
@@ -4509,13 +5188,31 @@ def run_multihost_gc(
                     if post_excl:
                         results.append((idx, _skipped_exclusive_host_report(spec, post_excl)))
                         continue
-                    payload = build_host_payload(spec, 'plan', post_liv)
-                    res = exec_remote(spec.name, payload, plan_timeout) if not spec.is_local else exec_local(payload, plan_timeout)
-                    _record_observed_scan_failure_list(res.get('remote_script_scan_failures') or [])
-                    res['active_peerswarm_jobs'] = post_liv.active_jobs_by_host.get(spec.name, [])
-                    res['host_lease'] = {'bypassed_narrowed_sparks_lock': True}
-                    results.append((idx, res))
-                    continue
+                    if _is_untargeted_narrowed_spark(spec, post_liv):
+                        payload = build_host_payload(spec, 'plan', post_liv)
+                        res = exec_remote(spec.name, payload, plan_timeout) if not spec.is_local else exec_local(payload, plan_timeout)
+                        _record_observed_scan_failure_list(res.get('remote_script_scan_failures') or [])
+                        res['active_peerswarm_jobs'] = post_liv.active_jobs_by_host.get(spec.name, [])
+                        res['host_lease'] = {
+                            'bypassed_narrowed_sparks_lock': True,
+                            'narrowed_sparks_ticket_seqs': sorted(post_liv.narrowed_sparks_ticket_seqs),
+                        }
+                        results.append((idx, res))
+                        continue
+                    if post_liv.narrowed_sparks_ticket_seqs and post_liv.active_jobs_by_host.get(spec.name):
+                        results.append((idx, _lease_unavailable_host_report(
+                            spec,
+                            LeaseGrant(
+                                acquired=False,
+                                lock='sparks',
+                                exclusive=False,
+                                status='lock_busy',
+                                skip_reason='active_job_on_host',
+                                detail=f'active PeerSwarm job targeting {spec.name} prevents narrowed sparks bypass',
+                            ),
+                        )))
+                        continue
+                    # Narrowed sparks ticket was released; fall through to acquire normal lease.
                 with _acquire_lease(
                     spec, mode='plan', max_run_secs=plan_timeout + LEASE_MAX_RUN_MARGIN_SECS,
                 ) as grant:
@@ -4549,6 +5246,43 @@ def run_multihost_gc(
                 for grp_results in pool.map(_run_plan_group, list(groups_by_lock.values())):
                     for idx, res in grp_results:
                         planned_by_idx[idx] = res
+
+        if deferred_coord_plan:
+            remote_indices = [
+                i for i, sp in enumerate(target_hosts) if not sp.is_local
+            ]
+            all_remote_ok = all(
+                i in planned_by_idx
+                and planned_by_idx[i].get('status') == 'ok'
+                and isinstance(planned_by_idx[i].get('present_wip_instances'), list)
+                for i in remote_indices
+            )
+            if all_remote_ok:
+                fleet_wip_slots_prune_allowed = True
+                fleet_present_wip_instances = sorted({
+                    str(inst)
+                    for i in remote_indices
+                    for inst in (planned_by_idx[i].get('present_wip_instances') or ())
+                    if isinstance(inst, str) and inst
+                })
+            for idx, res in _run_plan_group(deferred_coord_plan):
+                planned_by_idx[idx] = res
+    elif all_fleet_targeted:
+        remote_names = [h for h in inventory.host_order if h != inventory.coordinator_host]
+        all_rev_remote_ok = all(
+            h in reviewed_plan_by_host
+            and reviewed_plan_by_host[h].get('status') == 'ok'
+            and isinstance(reviewed_plan_by_host[h].get('present_wip_instances'), list)
+            for h in remote_names
+        )
+        if all_rev_remote_ok:
+            fleet_wip_slots_prune_allowed = True
+            fleet_present_wip_instances = sorted({
+                str(inst)
+                for h in remote_names
+                for inst in (reviewed_plan_by_host[h].get('present_wip_instances') or ())
+                if isinstance(inst, str) and inst
+            })
 
     # -------------------- APPLY PHASE (SEQUENTIAL PER HOST, IMMEDIATE FSYNCED AUDIT, SIGNAL SAFE) --------------------
     host_results: list[dict] = []
@@ -4836,14 +5570,10 @@ def run_multihost_gc(
                     completed_hosts.append(spec.name)
                     continue
 
-                # G7: If a coarse `sparks` lock is held exclusively for an explicit subset of Sparks
-                # and this Spark is NOT in that subset, run `scraps` directly under per-entry guards
-                # instead of failing `resource hold --locks sparks --wait 0`.
-                if (
-                    not apply_exclusive
-                    and pre_liveness.narrowed_sparks_lock_held
-                    and inventory.host_shared_lock.get(spec.name) == 'sparks'
-                ):
+                # G7: Re-verify right before apply that a coarse `sparks` lock is STILL held solely
+                # by narrowed non-exclusive serving ticket(s) excluding this Spark, with zero
+                # exclusive/serving/full-sparks tickets and zero active jobs targeting this host.
+                if not apply_exclusive and _is_untargeted_narrowed_spark(spec, pre_liveness):
                     _execute_host_apply(
                         spec,
                         pre_liveness,
@@ -4857,9 +5587,38 @@ def run_multihost_gc(
                         approved_image_tags=approved_image_tags,
                         approved_docker_build_cache=approved_docker_build_cache,
                         expected_cr=expected_cr,
-                        lease_info={'bypassed_narrowed_sparks_lock': True},
+                        lease_info={
+                            'bypassed_narrowed_sparks_lock': True,
+                            'narrowed_sparks_ticket_seqs': sorted(pre_liveness.narrowed_sparks_ticket_seqs),
+                        },
                         lease_log_label='narrowed_sparks_lock=True',
                     )
+                    continue
+                if (
+                    not apply_exclusive
+                    and inventory.host_shared_lock.get(spec.name) == 'sparks'
+                    and pre_liveness.narrowed_sparks_ticket_seqs
+                    and pre_liveness.active_jobs_by_host.get(spec.name)
+                ):
+                    res = _lease_unavailable_host_report(
+                        spec,
+                        LeaseGrant(
+                            acquired=False,
+                            lock='sparks',
+                            exclusive=False,
+                            status='lock_busy',
+                            skip_reason='active_job_on_host',
+                            detail=f'active PeerSwarm job targeting {spec.name} prevents narrowed sparks bypass',
+                        ),
+                    )
+                    host_results.append(res)
+                    _append_host_audit_fsync(
+                        cache_root, res, ts=now_iso, run_id=run_id,
+                        actor=actor_name, actor_source=actor_source, is_local=spec.is_local,
+                        session_id=validated_session, cleanup_class=cleanup_class,
+                        allow_busy=allow_busy,
+                    )
+                    completed_hosts.append(spec.name)
                     continue
 
                 # Add LEASE_MAX_RUN_MARGIN_SECS headroom so the lease outlives post-grant checks & remote timeout (N-R4-2).
