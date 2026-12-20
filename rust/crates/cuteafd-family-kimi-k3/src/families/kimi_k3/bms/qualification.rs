@@ -1,6 +1,7 @@
-//! Private, one-layer, one-fresh-prefill qualification runner. This is a
-//! native execution harness, not a serving admission: no scheduler, graph,
-//! prefix-cache, draft, or resumed-page path can enter it.
+//! Private one-layer native replay of a fresh call and a two-call continuation.
+//! The second call resumes from the compact owner and live staging. No host
+//! offload, prefix mark restore, graph or serving admission is exercised.
+use crate::shared::{prefill_pipeline::{FfnRoute, PrefillHooks, Unit, run_prefill_units}, prefix::view};
 use super::*;
 use crate::shared::memory::{BmsOwner, Tag, device::{Allocation, Device, Event, Stream}};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, programs::{BoundProgram, Programs, Scalar}};
@@ -51,37 +52,71 @@ impl Capture {
     }
 }
 
+struct Call {
+    units: Vec<Unit>,
+    contexts: Vec<ContextUnit>,
+}
+
+impl Call {
+    fn run(&self, mut submit: impl FnMut(usize, &ContextUnit) -> Result<()>) -> Result<()> {
+        // Only the captured attention layer exists in this diagnostic.
+        struct Layer<F>(F);
+        impl<F: FnMut(&Unit) -> Result<()>> PrefillHooks for Layer<F> {
+            type Ticket = ();
+            fn route(&self, _: usize) -> FfnRoute { FfnRoute::Local }
+            fn begin_unit(&mut self, _: &Unit) -> Result<()> { Ok(()) }
+            fn attention(&mut self, _: usize, unit: &Unit) -> Result<()> { (self.0)(unit) }
+            fn local_ffn(&mut self, _: usize, _: &Unit) -> Result<()> { Ok(()) }
+            fn send_experts(&mut self, _: usize, _: &Unit) -> Result<()> { unreachable!() }
+            fn land_experts(&mut self, _: usize, _: &Unit, _: ()) -> Result<()> { unreachable!() }
+            fn end_unit(&mut self, _: &Unit) -> Result<()> { Ok(()) }
+            fn commit_unit(&mut self, _: &Unit) -> Result<()> { Ok(()) }
+        }
+        let mut layer = Layer(|unit: &Unit| submit(unit.index, &self.contexts[unit.index]));
+        run_prefill_units(&mut layer, &self.units, 1)
+    }
+}
+
 struct UnitPlan {
     owners: [KimiBmsOwners; 2],
-    context: ContextUnit,
+    calls: Vec<Call>,
     rows: usize,
     pages: Vec<u32>,
     gathered_pages: usize,
 }
 impl UnitPlan {
-    fn new(format: MlaKvLayout, rows: usize) -> Result<Self> {
-        ensure!((1..=4096).contains(&rows), "Kimi BMS qualification requires one fresh unit");
+    fn new(format: MlaKvLayout, rows: usize, resume: Option<usize>) -> Result<Self> {
+        ensure!((1..=4096).contains(&rows), "Kimi BMS qualification capture extent");
         let logical = rows.div_ceil(PAGE);
         let physical = logical.next_multiple_of(2);
         let mut pool = RefPagePool::parity(physical, PAGE, 0);
         // RefPagePool consumes logical page positions, not token positions.
         let pages = pool.alloc_for(0..logical)?;
+        let mut ranges = vec![0..rows];
+        let mut banks = 1;
+        if let Some(start) = resume {
+            ensure!(start < rows && start % PAGE != 0, "Kimi BMS expected a mid-page continuation");
+            ranges = vec![0..start, start..rows];
+            banks += usize::from(start.next_multiple_of(PAGE) < rows);
+        }
         let owner = |rank| KimiBmsOwners::new(format, rank, vec![0], 1, 0, 64,
-            rows.max(64), 1, true)?.context("Kimi BMS private owner");
+            rows.max(64), banks, true)?.context("Kimi BMS private owner");
         let owners = [owner(0)?, owner(1)?];
-        let sequence = SequenceRows { slot: 0, start: 0, rows, pages: &pages };
-        let mut call = ContextUnit::plan_call(format, [&owners[0], &owners[1]], &sequence, &pool, 1, 1)?;
-        ensure!(call.len() == 1, "Kimi BMS capture must fit one fresh unit");
-        let (_, context) = call.pop().context("missing Kimi BMS capture unit")?;
-        Ok(Self { owners, context, rows, pages, gathered_pages: logical })
+        let calls = ranges.into_iter().map(|range| {
+            let sequence = SequenceRows { slot: 0, start: range.start, rows: range.len(), pages: &pages };
+            let call = ContextUnit::plan_call(format, [&owners[0], &owners[1]], &sequence, &pool, 1, 1)?;
+            let (units, contexts) = call.into_iter().unzip();
+            Ok(Call { units, contexts })
+        }).collect::<Result<_>>()?;
+        Ok(Self { owners, calls, rows, pages, gathered_pages: logical })
     }
     fn extents(&self, rank: usize, sparse: bool, scratch: usize) -> Result<Vec<(&'static str, Tag, usize)>> {
         let o = &self.owners[rank];
         let r = self.rows;
         let stride = o.layout.page_bytes(64, PAGE);
-        let n = o.commit_entries*4;
+        let n = o.commit_entries*4*o.metadata_banks;
         let mut out = vec![
-            ("pool", Tag::kv("kimi-bms-qual/pool"), self.context.pool_pages_per_rank*stride),
+            ("pool", Tag::kv("kimi-bms-qual/pool"), self.calls[0].contexts[0].pool_pages_per_rank*stride),
             ("gathered", Tag::workspace("kimi-bms-qual/gathered"), self.gathered_pages*stride),
             ("before_logical",Tag::workspace("kimi-bms-qual/commit.before.logical"),n),
             ("before_physical",Tag::workspace("kimi-bms-qual/commit.before.physical"),n),
@@ -103,7 +138,7 @@ impl UnitPlan {
         out.extend([(staging.0, staging.2, o.staging.bytes()? as usize),
             (launch_rows.0, launch_rows.2, o.launch_rows.bytes()? as usize),
             (seal_list.0, seal_list.2, o.seals.bytes()? as usize),
-            (stage_slots.0, stage_slots.2, o.launch_rows.rows*4)]);
+            (stage_slots.0, stage_slots.2, o.launch_rows.rows*4*o.metadata_banks)]);
         // A dense extend has zero native scratch bytes but still takes the
         // ABI pointer. Alias to a live input for that unused pointer.
         if scratch > 0 {out.push(("scratch",Tag::workspace("kimi-bms-qual/attention_scratch"),scratch));}
@@ -120,7 +155,7 @@ const BMS_EXTENTS: [(&str, BmsOwner, Tag); 4] = [
 ];
 
 /// Owned layer-local physical allocations and a fixed stream for the entire
-/// one-shot unit. On failure both ranks retain storage until stream drain.
+/// capture replay. On failure both ranks retain storage until stream drain.
 struct Rank<'a> {
     stream: Stream<'a>,
     buffers: BTreeMap<&'static str, Allocation<'a>>,
@@ -133,15 +168,34 @@ impl Drop for Rank<'_> {
 impl<'a> Rank<'a> {
     fn b(&self, key: &str) -> Buffer { self.buffers[key].buffer }
     fn upload(&self, key: &str, bytes: &[u8]) -> Result<()> {
-        let b = self.b(key);
-        ensure!(bytes.len() <= b.bytes, "Kimi BMS private upload extent {key}");
-        if bytes.is_empty() { return Ok(()); }
-        self.stream.device.run(|| self.stream.device.library.copy_h2d(b, bytes))
+        self.upload_view(self.b(key), bytes)
     }
-    fn commit_metadata(&self, phase: bool, list: &[PageCopy]) -> Result<()> {
-        let [logical, physical] = RankUnit::commit_metadata(list);
-        self.upload(if phase {"before_logical"} else {"after_logical"}, &logical)?;
-        self.upload(if phase {"before_physical"} else {"after_physical"}, &physical)
+    fn upload_view(&self, b: Buffer, bytes: &[u8]) -> Result<()> {
+        ensure!(bytes.len() <= b.bytes, "Kimi BMS private upload extent");
+        if bytes.is_empty() { return Ok(()); }
+        // SAFETY: the paired guard retains every allocation until both streams
+        // drain. Reuse of diagnostic upload scratch follows its prior reader
+        // on this rank's stream, including across the resumed page boundary.
+        self.stream.device.run(|| unsafe {
+            self.stream.device.library.copy_h2d_ordered(b, bytes, self.stream.raw)
+        })
+    }
+    fn stage_metadata(&self, inputs: &mut WriterInputs, unit: &RankUnit, bank: usize, banks: usize) -> Result<()> {
+        // A unit keeps its metadata bank even after its wave slot is recycled.
+        // Across calls, ordered uploads wait for the previous bank's readers.
+        ensure!(bank < banks, "Kimi BMS metadata bank exceeds admission");
+        let upload = |target: &mut Buffer, bytes: &[u8]| {
+            let stride = target.bytes / banks;
+            *target = view(*target, bank * stride, stride)?;
+            self.upload_view(*target, bytes)
+        };
+        upload(&mut inputs.staging_slots, &i32_bytes(unit.staging_slots.iter().copied()))?;
+        for (pair, list) in [(&mut inputs.before, &unit.commit_before), (&mut inputs.after, &unit.commit_after)] {
+            for (target, bytes) in pair.iter_mut().zip(RankUnit::commit_metadata(list)) {
+                upload(target, &bytes)?;
+            }
+        }
+        Ok(())
     }
     fn writer_inputs(&self) -> WriterInputs { writer_inputs(|name| self.b(name)) }
     fn read(&self, name: &str) -> Result<Vec<u8>> {
@@ -159,17 +213,21 @@ fn writer_inputs(b: impl Fn(&str) -> Buffer) -> WriterInputs {
         after: [b("after_logical"), b("after_physical")] }
 }
 
-/// Actual full-arity native packed writer + reader path. Fresh pages start
-/// zero, so no history gather or midpage mark restoration is claimed. Both
-/// readers await all before-seals/publications; final page is committed
-/// only after its read, then sealed from the owner's persistent staging.
+/// Compare persistent bytes only. Rows in the seed see an open page even
+/// when the uninterrupted call would have sealed it before attention.
+#[derive(PartialEq)]
+struct State {
+    banks: [Vec<u8>; 2],
+    live_staging: Vec<u8>,
+}
+
 fn run<'a>(programs: &Programs<'a>, role: &KimiBmsCandidateRole, format: MlaKvLayout,
-    capture: &Capture, devices: [i32;2]) -> Result<()> {
+    capture: &Capture, devices: [i32;2], resume: Option<usize>) -> Result<State> {
     capture.validate()?;
     role.check_linked(programs)?;
     ensure!(devices[0] != devices[1] && role.arch==120, "private Kimi BMS harness requires separate SM120 devices");
     let sparse = capture.selected.is_some();
-    let plan = UnitPlan::new(format, capture.rows)?;
+    let plan = UnitPlan::new(format, capture.rows, resume)?;
     let tag = format.program_suffix();
     let reader = if sparse {format!("kimik31_sparse_mla_h96{tag}_m4096")}
         else {format!("kimik3_dense_mla_extend_h96{tag}_m4096")};
@@ -220,50 +278,66 @@ fn run<'a>(programs: &Programs<'a>, role: &KimiBmsCandidateRole, format: MlaKvLa
         fn drop(&mut self) { for stream in self.0 {stream.drain_or_abort("Kimi private peer BMS qualification");} }
     }
     let _both=Both([&ranks[0].stream,&ranks[1].stream]);
-    let row=plan.rows as i32;
-    for (r,rank) in ranks.iter().enumerate() {
-        let unit=&plan.context.ranks[r];
-        // Initialization, NOT synthetic numerical evidence: no stale page,
-        // scale header, tail row or persistent staging is legal.
+    for rank in &ranks {
         for name in ["pool","gathered","staging"] {
             rank.upload(name,&vec![0;rank.b(name).bytes])?;
         }
-        rank.upload("qkv",&capture.qkv)?;
         rank.upload("q_norm",&capture.q_norm)?;
         rank.upload("kv_norm",&capture.kv_norm)?;
-        rank.upload("query",&capture.query)?;
-        rank.upload("slots",&i64_bytes(0..i64::from(row)))?;
-        rank.upload("stage_slots",&i32_bytes(unit.staging_slots.iter().copied()))?;
-        if let Some((indices,lengths))=&capture.selected {
-            rank.upload("table",&i32_bytes(indices.iter().copied()))?;
-            rank.upload("lengths",&i32_bytes(lengths.iter().copied()))?;
-            rank.upload("offsets",&i32_bytes(0..=row))?;
-        } else {
-            rank.upload("table",&i32_bytes(0..plan.gathered_pages as i32))?;
-            rank.upload("lengths",&i32_bytes([row]))?;
-            rank.upload("offsets",&i32_bytes([0,row]))?;
-        }
-        rank.commit_metadata(true,&unit.commit_before)?;
-        rank.commit_metadata(false,&unit.commit_after)?;
     }
-    let attend = |r: usize| -> Result<()> {
-        let rank = &ranks[r];
-        let unused = if scratch>0 {rank.b("scratch")} else {rank.b("query")};
-        let args=["query","gathered","table","lengths","offsets","attn","lse"];
-        let ptrs=args.into_iter().map(|k|rank.b(k).ptr).chain([unused.ptr]).collect::<Vec<_>>();
-        let (batch,width,splits)=if sparse {(row,2048,16)}else{(1,plan.gathered_pages as i64,1)};
-        // SAFETY: fixed prefill reader for this family, causal table validated,
-        // exact pointer and scalar ABI, ordered publications.
-        rank.stream.device.run(||unsafe {rank.reader.launch(&ptrs,&[Scalar::I32(row),Scalar::I32(batch),
-            Scalar::I64(width),Scalar::I32(splits)],rank.stream.raw)})?;
-        Ok(())
-    };
-    // SAFETY: the fresh planes and uploaded slot tables above match the plan.
-    // Both ranks retain their own buffers and the paired guard drains both
-    // streams before either rank releases any publication storage.
-    unsafe { plan.context.execute_layer(0, ranks.each_ref().map(|r| &r.writer),
-        ranks.each_ref().map(|r| &r.stream), ranks.each_ref().map(Rank::writer_inputs),
-        &mut sealed, &mut published, attend)?; }
+    for call in &plan.calls {
+        call.run(|bank, context| {
+            let rows = &context.rows;
+            let row = i32::try_from(rows.len())?;
+            let mut inputs = ranks.each_ref().map(Rank::writer_inputs);
+            for (r,rank) in ranks.iter().enumerate() {
+                let unit = &context.ranks[r];
+                if rows.start % PAGE != 0 {
+                    // Discard both gathered copies of the open page. A stale
+                    // seed buffer must not mask a missing owner transfer.
+                    let stride = format.page_bytes(64, PAGE);
+                    let page = view(rank.b("gathered"), rows.start / PAGE * stride, stride)?;
+                    // SAFETY: ordered after seed use and before both ranks'
+                    // page copies. The paired guard retains the backing.
+                    rank.stream.device.run(|| unsafe {
+                        library.cuda_zero_bytes_async(page, stride, rank.stream.raw)
+                    })?;
+                }
+                let slice = |width| rows.start * width..rows.end * width;
+                rank.upload("qkv", &capture.qkv[slice(2112*2)])?;
+                rank.upload("query", &capture.query[slice(96*576*2)])?;
+                rank.upload("slots", &i64_bytes(rows.start as i64..rows.end as i64))?;
+                rank.stage_metadata(&mut inputs[r], unit, bank, plan.owners[r].metadata_banks)?;
+                if let Some((indices,lengths)) = &capture.selected {
+                    rank.upload("table", &i32_bytes(indices[slice(2048)].iter().copied()))?;
+                    rank.upload("lengths", &i32_bytes(lengths[rows.clone()].iter().copied()))?;
+                    rank.upload("offsets", &i32_bytes(0..=row))?;
+                } else {
+                    rank.upload("table", &i32_bytes(0..plan.gathered_pages as i32))?;
+                    rank.upload("lengths", &i32_bytes([i32::try_from(rows.end)?]))?;
+                    rank.upload("offsets", &i32_bytes([0,row]))?;
+                }
+                inputs[r].q_resid = view(rank.b("q_resid"), rows.start*1536*2, rows.len()*1536*2)?;
+            }
+            let attend = |r: usize| -> Result<()> {
+                let rank = &ranks[r];
+                let unused = if scratch>0 {rank.b("scratch")} else {rank.b("query")};
+                let output = |name, width| view(rank.b(name), rows.start*width, rows.len()*width);
+                let ptrs = [rank.b("query"),rank.b("gathered"),rank.b("table"),rank.b("lengths"),
+                    rank.b("offsets"),output("attn",96*512*2)?,output("lse",96*4)?,unused].map(|b| b.ptr);
+                let (batch,width,splits)=if sparse {(row,2048,16)}else{(1,plan.gathered_pages as i64,1)};
+                // SAFETY: causal tables retain absolute key positions while
+                // query offsets and output views describe only this launch.
+                rank.stream.device.run(||unsafe {rank.reader.launch(&ptrs,&[Scalar::I32(row),Scalar::I32(batch),
+                    Scalar::I64(width),Scalar::I32(splits)],rank.stream.raw)})?;
+                Ok(())
+            };
+            // SAFETY: sealed history remains in the same gathered planes.
+            // The paired guard drains both streams before releasing storage.
+            unsafe { context.execute_layer(0, ranks.each_ref().map(|r| &r.writer),
+                ranks.each_ref().map(|r| &r.stream), inputs, &mut sealed, &mut published, attend) }
+        })?;
+    }
     for rank in &ranks {rank.stream.drain()?;}
     for name in ["attn","lse","q_resid","gathered"] {
         let a=ranks[0].read(name)?;
@@ -276,8 +350,10 @@ fn run<'a>(programs: &Programs<'a>, role: &KimiBmsCandidateRole, format: MlaKvLa
     // owner storage; final staged seal happens after read and is distinct.
     let gathered=ranks[0].read("gathered")?;
     let banks=[ranks[0].read("pool")?,ranks[1].read("pool")?];
-    for (r,from,to,n) in plan.context.publication_spans(banks.each_ref().map(Vec::len),[gathered.len();2])? {
-        ensure!(banks[r][from..from+n]==gathered[to..to+n],"Kimi BMS private sealed page differs from publication");
+    for context in plan.calls.iter().flat_map(|call| &call.contexts) {
+        for (r,from,to,n) in context.publication_spans(banks.each_ref().map(Vec::len),[gathered.len();2])? {
+            ensure!(banks[r][from..from+n]==gathered[to..to+n],"Kimi BMS private sealed page differs from publication");
+        }
     }
     // The final page was read open on BOTH ranks. A partial final page
     // must be committed whole, including untouched zero tail and headers.
@@ -303,6 +379,43 @@ fn run<'a>(programs: &Programs<'a>, role: &KimiBmsCandidateRole, format: MlaKvLa
             }
         }
     }
+    let mut live_staging = ranks[id%2].read("staging")?;
+    live_staging.truncate(plan.rows % PAGE * plan.owners[id%2].staging.channels * 2);
+    Ok(State { banks, live_staging })
+}
+
+#[test]
+fn private_continuation_dispatches_absolute_capture_rows_on_each_owner() -> Result<()> {
+    for &format in MlaKvLayout::BMS {
+        for rank in 0..2 {
+            let end = (rank+1)*PAGE;
+            let start = end-1;
+            for rows in [end, end+1] {
+                let plan = UnitPlan::new(format, rows, Some(start))?;
+                let banks = 1 + usize::from(rows > end);
+                let extents = plan.extents(rank, true, 0)?;
+                let size = |key| extents.iter().find(|e| e.0 == key).unwrap().2;
+                assert_eq!(size("stage_slots"), rows * 4 * banks);
+                assert_eq!(size("before_logical"), plan.owners[rank].commit_entries * 4 * banks);
+                let mut dispatched = Vec::new();
+                for call in &plan.calls {
+                    call.run(|_, context| {
+                        dispatched.push(context.rows.clone());
+                        if context.rows.start == start {
+                            let owner = context.rank(rank)?;
+                            assert_eq!(owner.staging_slots, [0]);
+                            assert_eq!(owner.before.staged.len(), usize::from(rows > end));
+                            assert_eq!(owner.after.staged.len(), usize::from(rows == end));
+                        }
+                        Ok(())
+                    })?;
+                }
+                let mut expected = vec![0..start, start..end];
+                if rows > end { expected.push(end..rows); }
+                assert_eq!(dispatched, expected);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -311,14 +424,14 @@ fn private_unit_writer_checks_live_operands_before_dispatch() -> Result<()> {
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
     let library = fixture.load()?;
     for &format in MlaKvLayout::BMS {
-        let plan = UnitPlan::new(format, 129)?;
+        let plan = UnitPlan::new(format, 129, None)?;
         let device = Device { library: &library, id: 0 };
         let buffers = plan.extents(0, false, 0)?.into_iter()
             .filter(|(name, _, _)| !BMS_EXTENTS.iter().any(|&e| e.0 == *name))
             .map(|(name, tag, bytes)| Ok((name, Allocation::new(device, bytes, tag)?)))
             .collect::<Result<BTreeMap<_, _>>>()?;
         let bank = buffers["pool"].buffer;
-        let validate = |inputs| plan.context.check_inputs(0, 0, bank, inputs);
+        let validate = |inputs| plan.calls[0].contexts[0].check_inputs(0, 0, bank, inputs);
         // The staging-slot array is separately owned in an actual lane.
         let slots = Allocation::bms(device, BmsOwner::StagingSlots, 129*4, BMS_EXTENTS[3].2)?;
         let inputs = writer_inputs(|name| if name == "stage_slots" { slots.buffer } else { buffers[name].buffer });
@@ -332,7 +445,7 @@ fn private_unit_writer_checks_live_operands_before_dispatch() -> Result<()> {
         short = inputs;
         short.after[1].bytes = 0;
         assert!(validate(short).is_err());
-        assert!(plan.context.check_inputs(0, 1, bank, inputs).is_err());
+        assert!(plan.calls[0].contexts[0].check_inputs(0, 1, bank, inputs).is_err());
     }
     Ok(())
 }
@@ -341,7 +454,7 @@ fn private_unit_writer_checks_live_operands_before_dispatch() -> Result<()> {
 fn private_unit_allocates_exact_named_staging_and_full_pages() -> Result<()> {
     for &format in MlaKvLayout::BMS {
         for rows in [1,64,65,128,129,4096] {
-            let p=UnitPlan::new(format,rows)?;
+            let p=UnitPlan::new(format, rows, None)?;
             let stride=format.page_bytes(64,64);
             assert_eq!(p.pages.len(),rows.div_ceil(64));
             let expected=p.pages.len().next_multiple_of(2)/2;
@@ -357,13 +470,13 @@ fn private_unit_allocates_exact_named_staging_and_full_pages() -> Result<()> {
                 assert_eq!(sizes["stage_slots"],p.owners[rank].metadata.view("staging_slots.0").unwrap().bytes());
                 assert_eq!(sizes["before_logical"],p.owners[rank].metadata.view("commit.before.logical.0").unwrap().bytes());
                 assert!(sizes.values().all(|&n|n>0));
-                assert_eq!(p.context.ranks[rank].commit_before.len()+p.context.ranks[rank].commit_after.len(),
+                assert_eq!(p.calls[0].contexts[0].ranks[rank].commit_before.len()+p.calls[0].contexts[0].ranks[rank].commit_after.len(),
                     (0..p.pages.len()).filter(|i|i%2==rank).count());
             }
         }
     }
-    assert!(UnitPlan::new(MlaKvLayout::Fp8,64).is_err());
-    assert!(UnitPlan::new(MlaKvLayout::I4m,4097).is_err());
+    assert!(UnitPlan::new(MlaKvLayout::Fp8, 64, None).is_err());
+    assert!(UnitPlan::new(MlaKvLayout::I4m, 4097, None).is_err());
     Ok(())
 }
 
@@ -416,6 +529,12 @@ fn native_private_fresh_bms_prefill() -> Result<()> {
     let lib_path=PathBuf::from(std::env::var("CUTEAFD_KIMI_BMS_CANONICAL_LIBRARY")?);
     let library=cuteafd_ffi::test_support::load_sealed_library(&lib_path)?;
     let programs=library.programs()?.with_manifest(&manifest_path)?;
-    for &format in MlaKvLayout::BMS {run(&programs,&role,format,&capture,[0,1])?;}
+    for &format in MlaKvLayout::BMS {
+        let fresh = run(&programs,&role,format,&capture,[0,1],None)?;
+        for start in [PAGE-1, 2*PAGE-1].into_iter().filter(|&start| start < capture.rows) {
+            let resumed = run(&programs,&role,format,&capture,[0,1],Some(start))?;
+            ensure!(fresh == resumed, "Kimi BMS {format:?} compact or live staging bytes differ after row {start}");
+        }
+    }
     Ok(())
 }
