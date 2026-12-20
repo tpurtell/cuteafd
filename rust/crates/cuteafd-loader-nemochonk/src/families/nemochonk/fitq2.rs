@@ -1470,9 +1470,37 @@ const EM_AARCH64: u16 = 183;
 const ELF64_EHDR_SIZE: u64 = 64;
 const ELF64_PHDR_SIZE: u64 = 56;
 const ELF64_SHDR_SIZE: u64 = 64;
+const ELF64_DYN_SIZE: u64 = 16;
 const PN_XNUM: u16 = 0xffff;
 const PT_NULL: u32 = 0;
 const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+
+fn host_elf_machine() -> Result<u16> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        Ok(EM_X86_64)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        Ok(EM_AARCH64)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        bail!(
+            "unsupported runtime target architecture {:?} for NemoChonk FITQ 2.0 ELF64 shared objects",
+            std::env::consts::ARCH
+        )
+    }
+}
+
+fn elf_machine_name(e_machine: u16) -> &'static str {
+    match e_machine {
+        EM_X86_64 => "EM_X86_64",
+        EM_AARCH64 => "EM_AARCH64",
+        _ => "unknown",
+    }
+}
 
 fn resolve_exl3_package_dir(manifest_dir: &Path, package_name: &str) -> PathBuf {
     let beside = manifest_dir.join("exl3").join(package_name);
@@ -1524,19 +1552,21 @@ fn require_nonempty_regular_file(path: &Path, label: &str) -> Result<u64> {
 }
 
 /// Statically verify that `path` is a structurally valid, non-truncated Linux ELF64
-/// little-endian shared object (`ET_DYN`, `EM_X86_64` or `EM_AARCH64`) without `dlopen`ing
+/// little-endian shared object (`ET_DYN`, exact `expected_machine`) without `dlopen`ing
 /// or executing native code during preflight.
 ///
 /// Checks:
 /// - Regular non-empty file of at least 64 bytes (`Elf64_Ehdr`)
-/// - ELF magic `\x7fELF`, `ELFCLASS64`, `ELFDATA2LSB`, `EV_CURRENT`, `ET_DYN`, supported
-///   `e_machine` (`EM_X86_64` / `EM_AARCH64`), and valid `e_ehsize`
-/// - Section header table bounds (`e_shoff`, `e_shentsize`, `e_shnum`, including ELF extended
-///   section numbering) fit within the file when present
-/// - Program header table (`e_phoff`, `e_phentsize`, `e_phnum`, including `PN_XNUM`) fits
-///   within the file, contains at least one `PT_LOAD` segment, and every non-null segment's
-///   `p_offset + p_filesz` fits within the file size.
-fn verify_elf64_shared_object(path: &Path, label: &str) -> Result<()> {
+/// - ELF magic `\x7fELF`, `ELFCLASS64`, `ELFDATA2LSB`, `EV_CURRENT`, `ET_DYN`, exact
+///   `e_machine == expected_machine` (runtime host target for RTX/MTP exports; `EM_AARCH64`
+///   for GB10 Spark `[12, 1]` exports), and exact `e_ehsize == 64`
+/// - Section header table bounds (`e_shoff`, exact `e_shentsize == 64`, `e_shnum`, including
+///   ELF extended section numbering) fit within the file when present
+/// - Program header table (`e_phoff`, exact `e_phentsize == 56`, `e_phnum`, including
+///   `PN_XNUM`) fits within the file, contains at least one nonempty `PT_LOAD` segment and
+///   at least one nonempty `PT_DYNAMIC` segment (`p_filesz >= 16`, multiple of 16 bytes),
+///   and every non-null segment's `p_offset + p_filesz` fits within the file size.
+fn verify_elf64_shared_object(path: &Path, label: &str, expected_machine: u16) -> Result<()> {
     let file_len = require_nonempty_regular_file(path, label)?;
     ensure!(
         file_len >= ELF64_EHDR_SIZE,
@@ -1599,9 +1629,12 @@ fn verify_elf64_shared_object(path: &Path, label: &str) -> Result<()> {
         path.display()
     );
     ensure!(
-        matches!(e_machine, EM_X86_64 | EM_AARCH64),
-        "runtime-required NemoChonk FITQ 2.0 {label} at {} has unsupported ELF64 e_machine={e_machine} (expected EM_X86_64={EM_X86_64} or EM_AARCH64={EM_AARCH64})",
-        path.display()
+        e_machine == expected_machine,
+        "runtime-required NemoChonk FITQ 2.0 {label} at {} has ELF64 e_machine={e_machine} ({}) \
+         (expected {expected_machine} / {})",
+        path.display(),
+        elf_machine_name(e_machine),
+        elf_machine_name(expected_machine),
     );
     ensure!(
         e_version == EV_CURRENT_U32,
@@ -1609,8 +1642,8 @@ fn verify_elf64_shared_object(path: &Path, label: &str) -> Result<()> {
         path.display()
     );
     ensure!(
-        u64::from(e_ehsize) >= ELF64_EHDR_SIZE && u64::from(e_ehsize) <= file_len,
-        "runtime-required NemoChonk FITQ 2.0 {label} at {} has invalid ELF64 e_ehsize={e_ehsize} for file size {file_len} B",
+        u64::from(e_ehsize) == ELF64_EHDR_SIZE,
+        "runtime-required NemoChonk FITQ 2.0 {label} at {} has invalid ELF64 e_ehsize={e_ehsize} (expected {ELF64_EHDR_SIZE})",
         path.display()
     );
 
@@ -1624,17 +1657,17 @@ fn verify_elf64_shared_object(path: &Path, label: &str) -> Result<()> {
         );
     } else {
         ensure!(
-            e_shoff >= u64::from(e_ehsize),
-            "runtime-required NemoChonk FITQ 2.0 {label} at {} has invalid ELF64 e_shoff={e_shoff} < e_ehsize={e_ehsize}",
+            e_shoff >= ELF64_EHDR_SIZE,
+            "runtime-required NemoChonk FITQ 2.0 {label} at {} has invalid ELF64 e_shoff={e_shoff} < {ELF64_EHDR_SIZE}",
             path.display()
         );
         ensure!(
-            u64::from(e_shentsize) >= ELF64_SHDR_SIZE,
-            "runtime-required NemoChonk FITQ 2.0 {label} at {} has invalid ELF64 e_shentsize={e_shentsize} < {ELF64_SHDR_SIZE}",
+            u64::from(e_shentsize) == ELF64_SHDR_SIZE,
+            "runtime-required NemoChonk FITQ 2.0 {label} at {} has invalid ELF64 e_shentsize={e_shentsize} (expected {ELF64_SHDR_SIZE})",
             path.display()
         );
         let sh0_end = e_shoff
-            .checked_add(u64::from(e_shentsize))
+            .checked_add(ELF64_SHDR_SIZE)
             .context("ELF64 section header 0 offset overflow")?;
         ensure!(
             sh0_end <= file_len,
@@ -1657,7 +1690,7 @@ fn verify_elf64_shared_object(path: &Path, label: &str) -> Result<()> {
             ext_shnum
         };
         let sh_bytes = sh_count
-            .checked_mul(u64::from(e_shentsize))
+            .checked_mul(ELF64_SHDR_SIZE)
             .context("ELF64 section header table size overflow")?;
         let sh_end = e_shoff
             .checked_add(sh_bytes)
@@ -1669,15 +1702,16 @@ fn verify_elf64_shared_object(path: &Path, label: &str) -> Result<()> {
         );
     }
 
-    // Program header table bounds + loadable segment file bounds (`dlopen` requires PT_LOAD).
+    // Program header table bounds + loadable/dynamic segment checks (`dlopen` requires exact
+    // 56-byte `Elf64_Phdr` entries, nonempty `PT_LOAD`, and nonempty `PT_DYNAMIC`).
     ensure!(
-        e_phoff >= u64::from(e_ehsize) && e_phnum > 0,
+        e_phoff >= ELF64_EHDR_SIZE && e_phnum > 0,
         "runtime-required NemoChonk FITQ 2.0 {label} at {} lacks a valid ELF64 program header table (e_phoff={e_phoff}, e_phnum={e_phnum})",
         path.display()
     );
     ensure!(
-        u64::from(e_phentsize) >= ELF64_PHDR_SIZE,
-        "runtime-required NemoChonk FITQ 2.0 {label} at {} has invalid ELF64 e_phentsize={e_phentsize} < {ELF64_PHDR_SIZE}",
+        u64::from(e_phentsize) == ELF64_PHDR_SIZE,
+        "runtime-required NemoChonk FITQ 2.0 {label} at {} has invalid ELF64 e_phentsize={e_phentsize} (expected {ELF64_PHDR_SIZE})",
         path.display()
     );
     let ph_count = if e_phnum < PN_XNUM {
@@ -1711,7 +1745,7 @@ fn verify_elf64_shared_object(path: &Path, label: &str) -> Result<()> {
         u64::from(ext_phnum)
     };
     let ph_bytes = ph_count
-        .checked_mul(u64::from(e_phentsize))
+        .checked_mul(ELF64_PHDR_SIZE)
         .context("ELF64 program header table size overflow")?;
     let ph_end = e_phoff
         .checked_add(ph_bytes)
@@ -1725,8 +1759,8 @@ fn verify_elf64_shared_object(path: &Path, label: &str) -> Result<()> {
     file.seek(SeekFrom::Start(e_phoff))?;
     let mut reader = BufReader::new(&file);
     let mut phdr = [0u8; ELF64_PHDR_SIZE as usize];
-    let skip = i64::from(e_phentsize) - ELF64_PHDR_SIZE as i64;
     let mut has_pt_load = false;
+    let mut has_pt_dynamic = false;
     for idx in 0..ph_count {
         reader.read_exact(&mut phdr).with_context(|| {
             format!(
@@ -1734,15 +1768,10 @@ fn verify_elf64_shared_object(path: &Path, label: &str) -> Result<()> {
                 path.display()
             )
         })?;
-        if skip > 0 {
-            reader.seek_relative(skip)?;
-        }
         let p_type = u32::from_le_bytes([phdr[0], phdr[1], phdr[2], phdr[3]]);
         let p_offset = u64::from_le_bytes(phdr[8..16].try_into().unwrap());
         let p_filesz = u64::from_le_bytes(phdr[32..40].try_into().unwrap());
-        if p_type == PT_LOAD {
-            has_pt_load = true;
-        }
+        let p_memsz = u64::from_le_bytes(phdr[40..48].try_into().unwrap());
         if p_type != PT_NULL && p_filesz > 0 {
             let seg_end = p_offset.checked_add(p_filesz).with_context(|| {
                 format!(
@@ -1756,10 +1785,33 @@ fn verify_elf64_shared_object(path: &Path, label: &str) -> Result<()> {
                 path.display()
             );
         }
+        if p_type == PT_LOAD {
+            ensure!(
+                p_filesz <= p_memsz,
+                "runtime-required NemoChonk FITQ 2.0 {label} at {} has invalid ELF64 PT_LOAD segment {idx} (p_filesz={p_filesz} > p_memsz={p_memsz})",
+                path.display()
+            );
+            if p_filesz > 0 || p_memsz > 0 {
+                has_pt_load = true;
+            }
+        }
+        if p_type == PT_DYNAMIC {
+            ensure!(
+                p_filesz >= ELF64_DYN_SIZE && p_filesz % ELF64_DYN_SIZE == 0,
+                "runtime-required NemoChonk FITQ 2.0 {label} at {} has invalid ELF64 PT_DYNAMIC segment {idx} size {p_filesz} B (expected positive multiple of {ELF64_DYN_SIZE} B)",
+                path.display()
+            );
+            has_pt_dynamic = true;
+        }
     }
     ensure!(
         has_pt_load,
-        "runtime-required NemoChonk FITQ 2.0 {label} at {} is not a loadable ELF64 shared object (no PT_LOAD segment)",
+        "runtime-required NemoChonk FITQ 2.0 {label} at {} is not a loadable ELF64 shared object (no nonempty PT_LOAD segment)",
+        path.display()
+    );
+    ensure!(
+        has_pt_dynamic,
+        "runtime-required NemoChonk FITQ 2.0 {label} at {} is not a valid ELF64 shared object (no nonempty PT_DYNAMIC segment)",
         path.display()
     );
     Ok(())
@@ -1777,6 +1829,7 @@ fn verify_fitq2_routed_export_artifacts(
     export_dir: &Path,
     manifest: &Value,
     expected_capacity: u32,
+    expected_machine: u16,
 ) -> Result<()> {
     let cap = manifest
         .get("capacity")
@@ -1788,7 +1841,11 @@ fn verify_fitq2_routed_export_artifacts(
     );
 
     // 1. Core expert kernel shared library (`V41Exl3Kernel::load`).
-    verify_elf64_shared_object(&export_dir.join(EXL3_CORE_LIBRARY), "core expert library")?;
+    verify_elf64_shared_object(
+        &export_dir.join(EXL3_CORE_LIBRARY),
+        "core expert library",
+        expected_machine,
+    )?;
 
     // 2. Trellis LUT asset (`Exl3Execution::bind` reads `trellis_lut.file`, checks `bytes` + `sha256`).
     let lut = manifest
@@ -1873,7 +1930,7 @@ fn verify_fitq2_routed_export_artifacts(
             .parent()
             .context("NemoChonk FITQ 2.0 route_preparation.manifest has no parent directory")?
             .join(EXL3_ROUTES_LIBRARY);
-        verify_elf64_shared_object(&route_lib_path, "packed route library")?;
+        verify_elf64_shared_object(&route_lib_path, "packed route library", expected_machine)?;
     }
 
     Ok(())
@@ -2068,6 +2125,7 @@ pub fn verify_fitq2_program_bank(
 
     let mut rtx_routed_manifests_verified = 0usize;
     if req.onboard_layers > 0 {
+        let host_machine = host_elf_machine()?;
         ensure!(
             cfg.moe.expert_hidden_dim % req.rtx_gpus == 0,
             "NemoChonk expert_hidden_dim {} does not divide {} RTX GPUs",
@@ -2098,7 +2156,7 @@ pub fn verify_fitq2_program_bank(
                 req.fitq_prefill,
             )
             .with_context(|| format!("verifying {}", path.display()))?;
-            verify_fitq2_routed_export_artifacts(&export_dir, &doc, cap)
+            verify_fitq2_routed_export_artifacts(&export_dir, &doc, cap, host_machine)
                 .with_context(|| format!("verifying RTX routed export {}", export_dir.display()))?;
             rtx_routed_manifests_verified += 1;
         }
@@ -2106,6 +2164,7 @@ pub fn verify_fitq2_program_bank(
 
     let mut mtp_routed_manifests_verified = 0usize;
     if req.mtp && catalog.has_mtp && catalog.mtp_routed_is_fitq2 {
+        let host_machine = host_elf_machine()?;
         let draft_tiers = catalog.routed_manifest.draft_decoder_tiers();
         let draft_pkg = Exl3Codebook::FitqF32.package_name(family, draft_tiers);
         let layout_dir = resolve_exl3_package_dir(root, &draft_pkg).join("rtx-tp1");
@@ -2128,7 +2187,7 @@ pub fn verify_fitq2_program_bank(
                 req.fitq_prefill,
             )
             .with_context(|| format!("verifying {}", path.display()))?;
-            verify_fitq2_routed_export_artifacts(&export_dir, &doc, cap)
+            verify_fitq2_routed_export_artifacts(&export_dir, &doc, cap, host_machine)
                 .with_context(|| format!("verifying MTP routed export {}", export_dir.display()))?;
             mtp_routed_manifests_verified += 1;
         }
@@ -2183,9 +2242,10 @@ pub fn verify_fitq2_program_bank(
                     req.fitq_prefill,
                 )
                 .with_context(|| format!("verifying {}", path.display()))?;
-                verify_fitq2_routed_export_artifacts(&export_dir, &doc, cap).with_context(|| {
-                    format!("verifying Spark routed export {}", export_dir.display())
-                })?;
+                verify_fitq2_routed_export_artifacts(&export_dir, &doc, cap, EM_AARCH64)
+                    .with_context(|| {
+                        format!("verifying Spark routed export {}", export_dir.display())
+                    })?;
                 spark_routed_manifests_verified += 1;
             }
         }

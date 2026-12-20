@@ -4225,12 +4225,26 @@ impl Default for Fitq2BankFixtureOpts {
     }
 }
 
+/// Runtime host ELF64 `e_machine` constant (`62 = EM_X86_64`, `183 = EM_AARCH64`).
+#[cfg(any(test, feature = "test-support"))]
+pub const HOST_ELF_MACHINE: u16 = {
+    #[cfg(target_arch = "x86_64")]
+    {
+        62
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        183
+    }
+};
+
 /// Build a minimal structurally valid Linux ELF64 little-endian `ET_DYN` shared object
-/// (64-byte `Elf64_Ehdr` + one 56-byte `PT_LOAD` `Elf64_Phdr` covering bytes `0..120`) for
-/// `e_machine` (`62 = EM_X86_64`, `183 = EM_AARCH64`).
+/// (64-byte `Elf64_Ehdr` + 56-byte `PT_LOAD` `Elf64_Phdr` covering bytes `0..192` +
+/// 56-byte `PT_DYNAMIC` `Elf64_Phdr` pointing to a 16-byte `DT_NULL` entry at `176..192`)
+/// for `e_machine` (`62 = EM_X86_64`, `183 = EM_AARCH64`).
 #[cfg(any(test, feature = "test-support"))]
 pub fn synthetic_elf64_shared_object(e_machine: u16) -> Vec<u8> {
-    let mut bytes = vec![0u8; 120];
+    let mut bytes = vec![0u8; 192];
     // e_ident: \x7fELF, ELFCLASS64 (2), ELFDATA2LSB (1), EV_CURRENT (1)
     bytes[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
     bytes[4] = 2;
@@ -4240,17 +4254,27 @@ pub fn synthetic_elf64_shared_object(e_machine: u16) -> Vec<u8> {
     bytes[16..18].copy_from_slice(&3u16.to_le_bytes());
     bytes[18..20].copy_from_slice(&e_machine.to_le_bytes());
     bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
-    // e_phoff = 64, e_shoff = 0, e_ehsize = 64, e_phentsize = 56, e_phnum = 1
+    // e_phoff = 64, e_shoff = 0, e_ehsize = 64, e_phentsize = 56, e_phnum = 2
     bytes[32..40].copy_from_slice(&64u64.to_le_bytes());
     bytes[52..54].copy_from_slice(&64u16.to_le_bytes());
     bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
-    bytes[56..58].copy_from_slice(&1u16.to_le_bytes());
-    // Program header 0 at 64..120: PT_LOAD (1), PF_R|PF_X (5), p_offset=0, p_filesz=120, p_memsz=120, p_align=4096
+    bytes[56..58].copy_from_slice(&2u16.to_le_bytes());
+    // Program header 0 at 64..120: PT_LOAD (1), PF_R|PF_X (5), p_offset=0, p_filesz=192, p_memsz=192, p_align=4096
     bytes[64..68].copy_from_slice(&1u32.to_le_bytes());
     bytes[68..72].copy_from_slice(&5u32.to_le_bytes());
-    bytes[96..104].copy_from_slice(&120u64.to_le_bytes());
-    bytes[104..112].copy_from_slice(&120u64.to_le_bytes());
+    bytes[96..104].copy_from_slice(&192u64.to_le_bytes());
+    bytes[104..112].copy_from_slice(&192u64.to_le_bytes());
     bytes[112..120].copy_from_slice(&4096u64.to_le_bytes());
+    // Program header 1 at 120..176: PT_DYNAMIC (2), PF_R|PF_W (6), p_offset=176, p_vaddr=176,
+    // p_paddr=176, p_filesz=16, p_memsz=16, p_align=8 (pointing to 16-byte DT_NULL at 176..192)
+    bytes[120..124].copy_from_slice(&2u32.to_le_bytes());
+    bytes[124..128].copy_from_slice(&6u32.to_le_bytes());
+    bytes[128..136].copy_from_slice(&176u64.to_le_bytes());
+    bytes[136..144].copy_from_slice(&176u64.to_le_bytes());
+    bytes[144..152].copy_from_slice(&176u64.to_le_bytes());
+    bytes[152..160].copy_from_slice(&16u64.to_le_bytes());
+    bytes[160..168].copy_from_slice(&16u64.to_le_bytes());
+    bytes[168..176].copy_from_slice(&8u64.to_le_bytes());
     bytes
 }
 
@@ -4409,7 +4433,8 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
     let write_routed_layout = |pkg_tiers: &[usize], layout_name: &str, width: usize, compute: [u64; 2]| {
         let pkg_name = Exl3Codebook::FitqF32.package_name(family, pkg_tiers);
         let pkg_root = share.join("exl3").join(&pkg_name);
-        let elf_bytes = synthetic_elf64_shared_object(if compute == [12, 1] { 183 } else { 62 });
+        let elf_bytes =
+            synthetic_elf64_shared_object(if compute == [12, 1] { 183 } else { HOST_ELF_MACHINE });
         for &cap in &cuteafd_core::EXL3_CAPACITIES {
             let cap_usize = cap as usize;
             let routed = cap_usize * topk;
@@ -6147,11 +6172,14 @@ mod fitq2_native_tests {
 
         // 6. Static ELF64 shared-object validation on BOTH `libcuteafd_exl3.so` and
         //    `routes/libv41_exl3_routes.so`: nonempty invalid bytes, truncated headers,
-        //    wrong ELF type (`ET_EXEC`), wrong class/endianness, truncated program headers,
-        //    truncated `PT_LOAD` segment, and truncated section headers MUST all fail closed
+        //    wrong ELF type (`ET_EXEC`), wrong class/endianness, oversized header/entry sizes
+        //    (`e_ehsize != 64`, `e_phentsize != 56`, `e_shentsize != 64`), missing/empty/malformed
+        //    `PT_DYNAMIC`, truncated headers/segments, and wrong target `e_machine` (AArch64 on
+        //    x86-64 RTX/MTP exports and x86-64 on Spark `[12, 1]` exports) MUST all fail closed
         //    in both `verify_fitq2_program_bank` and `fitq2_executable_plan`.
         {
-            let valid_elf = synthetic_elf64_shared_object(62);
+            const WRONG_HOST_ELF_MACHINE: u16 = if HOST_ELF_MACHINE == 62 { 183 } else { 62 };
+            let valid_elf = synthetic_elf64_shared_object(HOST_ELF_MACHINE);
             let mut non_elf_128 = vec![b'X'; 128];
             non_elf_128[..10].copy_from_slice(b"not-an-elf");
 
@@ -6167,19 +6195,75 @@ mod fitq2_native_tests {
             big_endian[5] = 2; // ELFDATA2MSB
 
             let mut phdr_past_eof = valid_elf.clone();
-            phdr_past_eof[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum=2 needs 176 B > 120 B
+            phdr_past_eof[56..58].copy_from_slice(&3u16.to_le_bytes()); // e_phnum=3 needs 232 B > 192 B
 
             let truncated_mid_phdr = valid_elf[..80].to_vec();
 
             let mut pt_load_past_eof = valid_elf.clone();
-            pt_load_past_eof[96..104].copy_from_slice(&4096u64.to_le_bytes()); // p_filesz > 120 B
+            pt_load_past_eof[96..104].copy_from_slice(&4096u64.to_le_bytes()); // p_filesz > 192 B
 
             let mut shdr_past_eof = valid_elf.clone();
-            shdr_past_eof[40..48].copy_from_slice(&120u64.to_le_bytes()); // e_shoff=120
+            shdr_past_eof[40..48].copy_from_slice(&192u64.to_le_bytes()); // e_shoff=192
             shdr_past_eof[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize=64
-            shdr_past_eof[60..62].copy_from_slice(&1u16.to_le_bytes()); // e_shnum=1 -> ends at 184 B > 120 B
+            shdr_past_eof[60..62].copy_from_slice(&1u16.to_le_bytes()); // e_shnum=1 -> ends at 256 B > 192 B
 
-            let bad_elf_cases: [(&str, Vec<u8>, &str); 9] = [
+            // Oversized e_phentsize=64 with completely in-bounds headers + PT_LOAD + PT_DYNAMIC.
+            let mut oversized_phentsize = vec![0u8; 208];
+            oversized_phentsize[..64].copy_from_slice(&valid_elf[..64]);
+            oversized_phentsize[54..56].copy_from_slice(&64u16.to_le_bytes());
+            oversized_phentsize[64..120].copy_from_slice(&valid_elf[64..120]);
+            oversized_phentsize[96..104].copy_from_slice(&208u64.to_le_bytes());
+            oversized_phentsize[104..112].copy_from_slice(&208u64.to_le_bytes());
+            oversized_phentsize[128..184].copy_from_slice(&valid_elf[120..176]);
+            oversized_phentsize[136..144].copy_from_slice(&192u64.to_le_bytes());
+            oversized_phentsize[144..152].copy_from_slice(&192u64.to_le_bytes());
+            oversized_phentsize[152..160].copy_from_slice(&192u64.to_le_bytes());
+
+            // Oversized e_ehsize=72 with completely in-bounds headers + PT_LOAD + PT_DYNAMIC.
+            let mut oversized_ehsize = vec![0u8; 200];
+            oversized_ehsize[..64].copy_from_slice(&valid_elf[..64]);
+            oversized_ehsize[32..40].copy_from_slice(&72u64.to_le_bytes());
+            oversized_ehsize[52..54].copy_from_slice(&72u16.to_le_bytes());
+            oversized_ehsize[72..128].copy_from_slice(&valid_elf[64..120]);
+            oversized_ehsize[104..112].copy_from_slice(&200u64.to_le_bytes());
+            oversized_ehsize[112..120].copy_from_slice(&200u64.to_le_bytes());
+            oversized_ehsize[128..184].copy_from_slice(&valid_elf[120..176]);
+            oversized_ehsize[136..144].copy_from_slice(&184u64.to_le_bytes());
+            oversized_ehsize[144..152].copy_from_slice(&184u64.to_le_bytes());
+            oversized_ehsize[152..160].copy_from_slice(&184u64.to_le_bytes());
+
+            // Oversized e_shentsize=72 with completely in-bounds section header table (192..264).
+            let mut oversized_shentsize = valid_elf.clone();
+            oversized_shentsize.resize(264, 0);
+            oversized_shentsize[40..48].copy_from_slice(&192u64.to_le_bytes());
+            oversized_shentsize[58..60].copy_from_slice(&72u16.to_le_bytes());
+            oversized_shentsize[60..62].copy_from_slice(&1u16.to_le_bytes());
+
+            // Valid in-bounds ET_DYN with PT_LOAD covering 0..120, but NO PT_DYNAMIC segment.
+            let mut no_pt_dynamic = valid_elf[..120].to_vec();
+            no_pt_dynamic[56..58].copy_from_slice(&1u16.to_le_bytes());
+            no_pt_dynamic[96..104].copy_from_slice(&120u64.to_le_bytes());
+            no_pt_dynamic[104..112].copy_from_slice(&120u64.to_le_bytes());
+
+            // In-bounds ET_DYN with empty PT_DYNAMIC (p_filesz=0, p_memsz=0).
+            let mut empty_pt_dynamic = valid_elf.clone();
+            empty_pt_dynamic[152..160].copy_from_slice(&0u64.to_le_bytes());
+            empty_pt_dynamic[160..168].copy_from_slice(&0u64.to_le_bytes());
+
+            // In-bounds ET_DYN with undersized/misaligned PT_DYNAMIC (p_filesz=8 < 16).
+            let mut misaligned_pt_dynamic = valid_elf.clone();
+            misaligned_pt_dynamic[152..160].copy_from_slice(&8u64.to_le_bytes());
+            misaligned_pt_dynamic[160..168].copy_from_slice(&8u64.to_le_bytes());
+
+            // PT_DYNAMIC segment past EOF (176 + 32 = 208 > 192).
+            let mut pt_dynamic_past_eof = valid_elf.clone();
+            pt_dynamic_past_eof[152..160].copy_from_slice(&32u64.to_le_bytes());
+            pt_dynamic_past_eof[160..168].copy_from_slice(&32u64.to_le_bytes());
+
+            // Valid DSO built for the OTHER supported arch (EM_AARCH64 on x86-64 host).
+            let wrong_host_arch = synthetic_elf64_shared_object(WRONG_HOST_ELF_MACHINE);
+
+            let bad_elf_cases: [(&str, Vec<u8>, &str); 18] = [
                 ("nonempty short non-ELF", b"not-an-elf".to_vec(), "truncated"),
                 ("nonempty 128B non-ELF", non_elf_128, "ELF magic"),
                 ("truncated 16B ELF header", truncated_16, "truncated"),
@@ -6189,6 +6273,23 @@ mod fitq2_native_tests {
                 ("program header table past EOF", phdr_past_eof, "program header table"),
                 ("truncated mid-program-header", truncated_mid_phdr, "program header table"),
                 ("PT_LOAD segment past EOF", pt_load_past_eof, "segment 0"),
+                ("section header table past EOF", shdr_past_eof, "section header table"),
+                ("oversized in-bounds e_phentsize=64", oversized_phentsize, "e_phentsize"),
+                ("oversized in-bounds e_ehsize=72", oversized_ehsize, "e_ehsize"),
+                ("oversized in-bounds e_shentsize=72", oversized_shentsize, "e_shentsize"),
+                ("in-bounds ET_DYN missing PT_DYNAMIC", no_pt_dynamic, "PT_DYNAMIC"),
+                ("in-bounds ET_DYN empty PT_DYNAMIC", empty_pt_dynamic, "PT_DYNAMIC"),
+                (
+                    "in-bounds ET_DYN misaligned PT_DYNAMIC",
+                    misaligned_pt_dynamic,
+                    "PT_DYNAMIC",
+                ),
+                ("PT_DYNAMIC segment past EOF", pt_dynamic_past_eof, "segment 1"),
+                (
+                    "wrong host e_machine (other supported arch)",
+                    wrong_host_arch.clone(),
+                    "e_machine",
+                ),
             ];
 
             for (lib_tag, rel_path) in [
@@ -6198,15 +6299,7 @@ mod fitq2_native_tests {
                     "rtx-tp1/m4096/routes/libv41_exl3_routes.so",
                 ),
             ] {
-                for (case_tag, payload, want_substr) in bad_elf_cases
-                    .iter()
-                    .map(|(t, b, w)| (*t, b.as_slice(), *w))
-                    .chain(std::iter::once((
-                        "section header table past EOF",
-                        shdr_past_eof.as_slice(),
-                        "section header table",
-                    )))
-                {
+                for (case_tag, payload, want_substr) in &bad_elf_cases {
                     let bank_dir = tempfile::tempdir().unwrap();
                     let bank_manifest = write_synthetic_nemochonk_fitq2_program_bank(
                         bank_dir.path(),
@@ -6260,6 +6353,125 @@ mod fitq2_native_tests {
                         &tag,
                     );
                 }
+            }
+
+            // MTP export (`Nano 2xRTX`, where ONLY MTP loads `rtx-tp1/`): DSO built for the
+            // other supported architecture (`EM_AARCH64` on x86-64) MUST fail closed on both
+            // `libcuteafd_exl3.so` and `routes/libv41_exl3_routes.so`.
+            for (tag, rel_path) in [
+                (
+                    "MTP wrong host arch libcuteafd_exl3.so",
+                    "rtx-tp1/m80/libcuteafd_exl3.so",
+                ),
+                (
+                    "MTP wrong host arch routes/libv41_exl3_routes.so",
+                    "rtx-tp1/m80/routes/libv41_exl3_routes.so",
+                ),
+            ] {
+                let bank_dir = tempfile::tempdir().unwrap();
+                let bank_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+                    bank_dir.path(),
+                    &nano_cfg,
+                    &nano_cat_tp2,
+                    &Fitq2BankFixtureOpts {
+                        rtx_worlds: vec![2],
+                        spark_worlds: vec![],
+                        include_mtp: true,
+                        ..Default::default()
+                    },
+                );
+                let target = bank_dir
+                    .path()
+                    .join("share/exl3")
+                    .join(&nano_pkg)
+                    .join(rel_path);
+                std::fs::write(&target, &wrong_host_arch).unwrap();
+
+                let req = Fitq2ProgramBankRequest {
+                    manifest_path: &bank_manifest,
+                    rtx_gpus: 2,
+                    sparks: 0,
+                    onboard_layers: nano_cfg.moe_blocks().len(),
+                    mtp: true,
+                    decode_rows: 64,
+                    prefill_rows: 4096,
+                    prefill_waves: 1,
+                    fitq_prefill: fitq_prefill::Request::Auto,
+                };
+                let err = verify_fitq2_program_bank(&nano_cfg, &nano_cat_tp2, &req)
+                    .expect_err(&format!("{tag}: verify_fitq2_program_bank must refuse"));
+                let err_str = format!("{err:#}");
+                assert!(
+                    err_str.contains("MTP") && err_str.contains("e_machine"),
+                    "{tag}: expected MTP + e_machine, got {err_str}"
+                );
+                assert_plan_refused(
+                    &nano_input,
+                    &make_plan_opts(2, 0, bank_manifest),
+                    "e_machine",
+                    tag,
+                );
+            }
+
+            // Spark `[12, 1]` export (`Flash 1xRTX + 2 Sparks`): an `EM_X86_64` DSO placed in
+            // a Spark rank export MUST fail closed (Spark always requires `EM_AARCH64`) on both
+            // `libcuteafd_exl3.so` and `routes/libv41_exl3_routes.so`.
+            let x86_64_elf = synthetic_elf64_shared_object(62);
+            for (tag, rel_path) in [
+                (
+                    "Spark EM_X86_64 libcuteafd_exl3.so",
+                    "tp2-rank1/m80/libcuteafd_exl3.so",
+                ),
+                (
+                    "Spark EM_X86_64 routes/libv41_exl3_routes.so",
+                    "tp2-rank0/m256/routes/libv41_exl3_routes.so",
+                ),
+            ] {
+                let bank_dir = tempfile::tempdir().unwrap();
+                let bank_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+                    bank_dir.path(),
+                    &flash_cfg,
+                    &flash_cat,
+                    &Fitq2BankFixtureOpts {
+                        rtx_worlds: vec![1],
+                        spark_worlds: vec![2],
+                        include_mtp: true,
+                        ..Default::default()
+                    },
+                );
+                let target = bank_dir
+                    .path()
+                    .join("share/exl3")
+                    .join(&flash_pkg)
+                    .join(rel_path);
+                std::fs::write(&target, &x86_64_elf).unwrap();
+
+                let req = Fitq2ProgramBankRequest {
+                    manifest_path: &bank_manifest,
+                    rtx_gpus: 1,
+                    sparks: 2,
+                    onboard_layers: 2,
+                    mtp: true,
+                    decode_rows: 64,
+                    prefill_rows: 2752,
+                    prefill_waves: 3,
+                    fitq_prefill: fitq_prefill::Request::Auto,
+                };
+                let err = verify_fitq2_program_bank(&flash_cfg, &flash_cat, &req)
+                    .expect_err(&format!("{tag}: verify_fitq2_program_bank must refuse"));
+                let err_str = format!("{err:#}");
+                assert!(
+                    err_str.contains("Spark")
+                        && err_str.contains("e_machine")
+                        && err_str.contains("EM_AARCH64"),
+                    "{tag}: expected Spark + e_machine + EM_AARCH64, got {err_str}"
+                );
+                assert_plan_refused(
+                    &flash_input,
+                    &make_plan_opts(1, 2, bank_manifest),
+                    "EM_AARCH64",
+                    tag,
+                );
             }
         }
 
@@ -6344,9 +6556,17 @@ mod fitq2_native_tests {
                 manifest_path: &no_mtp_manifest,
                 ..req.clone()
             };
+            let missing_mtp_err = format!(
+                "{:#}",
+                verify_fitq2_program_bank(&hybrid_cfg, &hybrid_cat, &missing_mtp_req).expect_err(
+                    "hybrid-MTP Flash 2xRTX bank lacking MTP dense core policies must fail when mtp=true"
+                )
+            );
             assert!(
-                verify_fitq2_program_bank(&hybrid_cfg, &hybrid_cat, &missing_mtp_req).is_err(),
-                "hybrid-MTP Flash 2xRTX bank lacking MTP dense core policies must fail when mtp=true"
+                missing_mtp_err.contains("dense row_policy")
+                    && (missing_mtp_err.contains("[N=7168, K=5632]")
+                        || missing_mtp_err.contains("[N=5632, K=7168]")),
+                "hybrid-MTP Flash 2xRTX missing MTP dense core policies must identify an MTP-only shape: {missing_mtp_err}"
             );
             let mtp_off_req = Fitq2ProgramBankRequest {
                 manifest_path: &no_mtp_manifest,

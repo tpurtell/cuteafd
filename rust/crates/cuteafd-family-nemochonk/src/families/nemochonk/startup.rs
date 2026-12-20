@@ -2622,9 +2622,10 @@ mod tests {
                 verify_fitq2_program_bank, Fitq2Catalog, Fitq2ProgramBankRequest,
             },
             plan::families::nemochonk::tests::{
-                flash_params_json, nano_params_json, write_fitq2_nemochonk_snapshot_with_sha,
+                flash_params_json, nano_params_json, synthetic_elf64_shared_object,
+                write_fitq2_nemochonk_snapshot_with_sha,
                 write_synthetic_nemochonk_fitq2_program_bank, Fitq2BankFixtureOpts,
-                Fitq2FixtureOpts,
+                Fitq2FixtureOpts, HOST_ELF_MACHINE,
             },
         };
         use cuteafd_loader_placement::plan::{
@@ -2778,6 +2779,8 @@ mod tests {
             prefill_waves: 1,
             fitq_prefill: fitq_prefill::Request::Auto,
         };
+        const WRONG_HOST_ELF_MACHINE: u16 = if HOST_ELF_MACHINE == 62 { 183 } else { 62 };
+        let wrong_arch_elf = synthetic_elf64_shared_object(WRONG_HOST_ELF_MACHINE);
         enum BankFault<'a> {
             None,
             Remove(&'a str),
@@ -2838,6 +2841,16 @@ mod tests {
                     b"\x7fELF\x02\x01\x01truncated",
                 ),
                 "libv41_exl3_routes.so",
+            ),
+            (
+                "wrong host architecture libcuteafd_exl3.so",
+                Fitq2BankFixtureOpts {
+                    rtx_worlds: vec![1],
+                    spark_worlds: vec![],
+                    ..Default::default()
+                },
+                BankFault::WriteBytes("rtx-tp1/m80/libcuteafd_exl3.so", &wrong_arch_elf),
+                "e_machine",
             ),
         ] {
             let pre_bank_dir = tempfile::tempdir()?;
@@ -3124,8 +3137,10 @@ mod tests {
             let incomplete_msg = format!("{:#}", incomplete_res.unwrap_err());
             assert!(
                 !incomplete_msg.contains("C5/C6 program bank verified")
-                    && incomplete_msg.contains("dense row_policy"),
-                "hybrid Flash 2xRTX missing MTP dense core policies must fail bank verification first: {incomplete_msg}"
+                    && incomplete_msg.contains("dense row_policy")
+                    && (incomplete_msg.contains("[N=7168, K=5632]")
+                        || incomplete_msg.contains("[N=5632, K=7168]")),
+                "hybrid Flash 2xRTX missing MTP dense core policies must fail bank verification for an MTP-only shape first: {incomplete_msg}"
             );
             assert!(incomplete_events.is_empty());
         }
