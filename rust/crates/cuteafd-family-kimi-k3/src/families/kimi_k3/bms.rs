@@ -2,6 +2,7 @@
 //! bind this path. Public serving remains disabled.
 mod writer;
 pub use writer::{ContextWriter, WriterInputs};
+use super::device::SequenceRows;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{MlaKvLayout, KV_BMS_SEAL_ROWS};
 use cuteafd_loader_kimi_k3::families::kimi_k3::bms::KimiBmsOwners;
@@ -161,6 +162,34 @@ impl BmsPageSealer for CollectSeals {
 }
 
 impl ContextUnit {
+    /// Plan the entire private ContextSplit call before either rank writes.
+    /// Pipeline rows are call-relative, while page ownership and seals use
+    /// absolute positions. The lead unit must see the *whole* call end so a
+    /// completed resumed page is published before attention on both ranks.
+    pub fn plan_call(format: MlaKvLayout, owners: [&KimiBmsOwners; 2],
+        sequence: &SequenceRows<'_>, pool: &RefPagePool, waves: usize, layers: usize)
+        -> Result<Vec<(crate::shared::prefill_pipeline::Unit, Self)>> {
+        let end = sequence.start.checked_add(sequence.rows).context("Kimi BMS call overflow")?;
+        let capacity = owners[0].launch_rows.rows;
+        ensure!(sequence.rows > 0 && end <= 1_048_576 && waves > 0 && layers > 0
+            && (PAGE..=4096).contains(&capacity) && owners[1].launch_rows.rows == capacity,
+            "Kimi BMS call or rank geometry");
+        // Private captures can own exactly a short, non-aligned tail. Only
+        // round the scheduler width up when the entire call fits that owner.
+        let width = if sequence.rows <= capacity { capacity.next_multiple_of(PAGE) }
+            else { capacity / PAGE * PAGE };
+        let units = crate::shared::bms_seal::call_units(true, sequence.start, sequence.rows,
+            width, waves, layers)?;
+        // A wave slot may be recycled. An immutable metadata bank may not.
+        ensure!(owners.iter().all(|owner| units.len() <= owner.metadata_banks),
+            "Kimi BMS call exceeds admitted metadata banks");
+        units.into_iter().map(|unit| {
+            let rows = sequence.start + unit.rows.start..sequence.start + unit.rows.end;
+            let context = Self::plan(format, owners, sequence.slot, sequence.pages, pool, rows, end)?;
+            Ok((unit, context))
+        }).collect()
+    }
+
     /// A gathered prefill unit. Both ranks'
     /// fused writers populate logical gathered scratch; only the parity
     /// owner stages each tail row. Before seals require the owner to first
@@ -188,7 +217,7 @@ impl ContextUnit {
         ensure!(owners[0].layers == owners[1].layers && owners[0].staging == owners[1].staging,
             "Kimi parity BMS ranks differ in staging/layer geometry");
         super::device::validate_sequence_pages_with_limit(
-            &[super::device::SequenceRows { slot, start: unit.start, rows: unit.len(), pages }],
+            &[SequenceRows { slot, start: unit.start, rows: unit.len(), pages }],
             owners[0].launch_rows.rows, owners[0].staging.slots, call_end, 64, pool)?;
         let mut seals = PrefillSealer::default();
         seals.member(i32::try_from(slot)?, pages, PAGE, unit.clone(), call_end, 0)?;
@@ -408,7 +437,7 @@ pub fn decode_staging_slots(slot: usize, start: usize, rows: usize, rank: usize,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_core::BmsMarkSegment;
+    use cuteafd_core::{BmsMarkSegment, PhysicalKvLayout};
 
     fn owners(format: MlaKvLayout) -> [KimiBmsOwners; 2] {
         let cfg = cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config::from_hf(
@@ -416,6 +445,36 @@ mod tests {
         let resident = cfg.attention.iter().enumerate().filter_map(|(layer, kind)|
             (*kind == cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiAttention::Mla).then_some(layer)).collect::<Vec<_>>();
         [0, 1].map(|rank| KimiBmsOwners::new(format, rank, resident.clone(), 8, 3, 64, 4096, 2, true).unwrap().unwrap())
+    }
+
+    #[test]
+    fn resumed_call_preflights_all_parity_units_before_dispatch() -> Result<()> {
+        let mut pool = RefPagePool::parity(8, PAGE, 0);
+        pool.alloc_for(0..8)?;
+        let pages = [6, 5, 0, 3];
+        for &format in MlaKvLayout::BMS {
+            let owner = |rank, banks| KimiBmsOwners::new(format, rank, vec![1], 2, 1, 64, 128,
+                banks, true)?.context("Kimi BMS test owner");
+            let owners = [owner(0, 3)?, owner(1, 3)?];
+            let seq = SequenceRows { slot: 1, start: 63, rows: 130, pages: &pages };
+            let plan = |right, seq: &SequenceRows, pool: &RefPagePool|
+                ContextUnit::plan_call(format, [&owners[0], right], seq, pool, 2, 2);
+            let units = plan(&owners[1], &seq, &pool)?;
+            assert_eq!(units.iter().map(|(u,c)| (u.index, u.slot, u.rows.clone(), c.rows.clone()))
+                .collect::<Vec<_>>(), [(0,0,0..1,63..64), (1,1,1..129,64..192), (2,0,129..130,192..193)]);
+            assert_eq!(units[0].1.ranks[0].before.staged, [3]);
+            assert!(units[0].1.after.is_empty());
+            assert!(units[1].1.ranks.iter().all(|r| r.before.launched == 1));
+            assert_eq!(units[2].1.ranks[1].staging_slots, [1]);
+            let short = owner(1, 2)?;
+            assert!(plan(&short, &seq, &pool).is_err());
+            let last = SequenceRows { rows: 1, ..seq };
+            assert_eq!(plan(&owners[1], &last, &pool)?[0].1.ranks[0].after.staged, [3]);
+            pool.share(&pages[3..]);
+            assert!(plan(&owners[1], &seq, &pool).is_err(), "final page needs COW before any writer");
+            pool.release(&pages[3..]);
+        }
+        Ok(())
     }
 
     #[test]

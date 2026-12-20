@@ -69,7 +69,10 @@ impl UnitPlan {
         let owner = |rank| KimiBmsOwners::new(format, rank, vec![0], 1, 0, 64,
             rows.max(64), 1, true)?.context("Kimi BMS private owner");
         let owners = [owner(0)?, owner(1)?];
-        let context = ContextUnit::plan(format, [&owners[0], &owners[1]], 0, &pages, &pool, 0..rows, rows)?;
+        let sequence = SequenceRows { slot: 0, start: 0, rows, pages: &pages };
+        let mut call = ContextUnit::plan_call(format, [&owners[0], &owners[1]], &sequence, &pool, 1, 1)?;
+        ensure!(call.len() == 1, "Kimi BMS capture must fit one fresh unit");
+        let (_, context) = call.pop().context("missing Kimi BMS capture unit")?;
         Ok(Self { owners, context, rows, pages, gathered_pages: logical })
     }
     fn extents(&self, rank: usize, sparse: bool, scratch: usize) -> Result<Vec<(&'static str, Tag, usize)>> {

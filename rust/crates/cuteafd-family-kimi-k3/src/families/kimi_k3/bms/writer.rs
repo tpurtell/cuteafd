@@ -257,9 +257,9 @@ mod tests {
         let mut done = [Event::new(devices[0])?, Event::new(devices[1])?];
         let mut pool = RefPagePool::parity(8, PAGE, 0);
         pool.alloc_for(0..8)?;
-        let pages = [6, 5];
+        let pages = [6, 5, 0];
         for &format in MlaKvLayout::BMS {
-            let owner = |rank| KimiBmsOwners::new(format, rank, vec![1], 2, 1, 64, 64, 1, true)?
+            let owner = |rank| KimiBmsOwners::new(format, rank, vec![1], 2, 1, 64, 64, 2, true)?
                 .context("Kimi BMS test rank owner");
             let owners = [owner(0)?, owner(1)?];
             let stride = format.page_bytes(64, PAGE);
@@ -275,7 +275,12 @@ mod tests {
                 let end = (rank + 1) * PAGE;
                 let plan = |unit, call_end| ContextUnit::plan(format, [&owners[0], &owners[1]],
                     1, &pages, &pool, unit, call_end);
-                let unit = plan(start..end, end + 1)?;
+                let sequence = SequenceRows {
+                    slot: 1, start, rows: end + 1 - start, pages: &pages };
+                let call = ContextUnit::plan_call(format, [&owners[0], &owners[1]], &sequence, &pool, 1, 2)?;
+                assert_eq!(call.len(), 2);
+                assert_eq!(call[1].1.rows, end..end+1);
+                let unit = &call[0].1;
                 let page = pages[rank] as usize / 2;
                 assert_eq!(unit.ranks[rank].before.staged, [page as i32]);
                 assert_eq!(unit.ranks[rank].staging_slots, [1; 51]);

@@ -20,6 +20,7 @@ pub struct KimiBmsOwners {
     pub staging: BmsStaging,
     pub launch_rows: BmsLaunchRows,
     pub seals: BmsSealList,
+    pub metadata_banks: usize,
     pub metadata: WeightArenaLayout,
     pub uploads: WeightArenaLayout,
     pub marks: usize,
@@ -61,7 +62,7 @@ impl KimiBmsOwners {
         }
         let metadata = WeightArenaLayout::new(format!("kimi_k3.bms.{rank}.metadata"), operands.iter().cloned())?;
         let uploads = WeightArenaLayout::new(format!("kimi_k3.bms.{rank}.uploads"), operands)?;
-        let value = Self { layout, rank, layers, staging, launch_rows, seals, metadata, uploads, marks, commit_entries };
+        let value = Self { layout, rank, layers, staging, launch_rows, seals, metadata_banks, metadata, uploads, marks, commit_entries };
         value.mark_bytes()?;
         value.launch_rows.bytes()?;
         value.seals.bytes()?;
