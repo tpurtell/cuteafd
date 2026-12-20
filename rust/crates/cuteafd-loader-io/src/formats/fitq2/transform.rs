@@ -331,7 +331,10 @@ pub fn unpack_signs_f16_into(
 }
 
 /// Convenience allocating wrapper around [`unpack_signs_f16_into`].
+///
+/// Validates the source bitset and output extent before allocating the `2 * n` byte buffer.
 pub fn unpack_signs_f16(bits: &[u8], n: usize) -> Result<Vec<u8>, Fitq2TransformError> {
+    validate_sign_bitset(bits, n)?;
     let len = n
         .checked_mul(2)
         .ok_or(Fitq2TransformError::Overflow("unpacked F16 sign bytes"))?;
@@ -383,13 +386,14 @@ pub fn pack_signs_f16_into(
 /// `sign_in` manifest record identity (never by value comparison).
 ///
 /// Projections sharing a `sign_in` record (e.g., Q/K/V or gate/up) read and unpack
-/// its bitset once. Drop this cache as soon as staging completes; never retain it
-/// after loading finishes.
+/// its bitset once. Callers should evict each record via [`Self::evict`] immediately
+/// after its last planned use and drop the cache as soon as staging completes.
 #[derive(Debug, Default)]
 pub struct SignUnpackCache {
     entries: BTreeMap<String, Vec<u8>>,
     unique_unpacks: usize,
     cache_hits: usize,
+    peak_live_bytes: usize,
 }
 
 impl SignUnpackCache {
@@ -397,13 +401,18 @@ impl SignUnpackCache {
         Self::default()
     }
 
+    /// Whether `record_key` is currently retained in the cache.
+    pub fn contains(&self, record_key: &str) -> bool {
+        self.entries.contains_key(record_key)
+    }
+
     /// Return the unpacked F16 bytes for `record_key`, invoking `load_bits` and
     /// unpacking only on the first request for this record identity.
-    pub fn get_or_unpack(
+    pub fn get_or_unpack<B: AsRef<[u8]>>(
         &mut self,
         record_key: &str,
         n: usize,
-        load_bits: impl FnOnce() -> anyhow::Result<Vec<u8>>,
+        load_bits: impl FnOnce() -> anyhow::Result<B>,
     ) -> anyhow::Result<&[u8]> {
         let expected_bytes = n
             .checked_mul(2)
@@ -419,22 +428,20 @@ impl SignUnpackCache {
             return Ok(self.entries[record_key].as_slice());
         }
         let bits = load_bits()?;
-        let unpacked = unpack_signs_f16(&bits, n)?;
+        let unpacked = unpack_signs_f16(bits.as_ref(), n)?;
         self.unique_unpacks += 1;
-        Ok(self
-            .entries
-            .entry(record_key.to_owned())
-            .or_insert(unpacked)
-            .as_slice())
+        self.entries.insert(record_key.to_owned(), unpacked);
+        self.peak_live_bytes = self.peak_live_bytes.max(self.live_capacity_bytes());
+        Ok(self.entries[record_key].as_slice())
     }
 
     /// Return the unpacked F16 slice covering `range` of `record_key`.
-    pub fn get_or_unpack_range(
+    pub fn get_or_unpack_range<B: AsRef<[u8]>>(
         &mut self,
         record_key: &str,
         total_n: usize,
         range: Range<usize>,
-        load_bits: impl FnOnce() -> anyhow::Result<Vec<u8>>,
+        load_bits: impl FnOnce() -> anyhow::Result<B>,
     ) -> anyhow::Result<&[u8]> {
         if range.start > range.end || range.end > total_n {
             return Err(Fitq2TransformError::RangeOutOfBounds {
@@ -446,6 +453,11 @@ impl SignUnpackCache {
         }
         let full = self.get_or_unpack(record_key, total_n, load_bits)?;
         Ok(&full[range.start * 2..range.end * 2])
+    }
+
+    /// Evict `record_key` immediately after its last planned use, freeing its unpacked vector.
+    pub fn evict(&mut self, record_key: &str) -> bool {
+        self.entries.remove(record_key).is_some()
     }
 
     pub fn unique_unpacks(&self) -> usize {
@@ -462,6 +474,21 @@ impl SignUnpackCache {
 
     pub fn cached_bytes(&self) -> usize {
         self.entries.values().map(Vec::len).sum()
+    }
+
+    /// Total allocated heap capacity across all currently live cached sign vectors.
+    pub fn live_capacity_bytes(&self) -> usize {
+        self.entries.values().map(Vec::capacity).sum()
+    }
+
+    /// Alias for [`Self::live_capacity_bytes`]: real live transient bytes held by this cache.
+    pub fn live_bytes(&self) -> usize {
+        self.live_capacity_bytes()
+    }
+
+    /// Peak live heap byte capacity observed across this cache's lifetime.
+    pub fn peak_live_bytes(&self) -> usize {
+        self.peak_live_bytes
     }
 
     /// Explicitly release all transient unpacked sign vectors.
@@ -767,7 +794,8 @@ pub fn retile_plain8_tile_from_rows(
     Ok(())
 }
 
-fn check_plain8_geometry(n: usize, k: usize) -> Result<usize, Fitq2TransformError> {
+/// Validate `plain8` geometry (`n > 0`, `k > 0`, both multiples of 16, checked product).
+pub fn check_plain8_geometry(n: usize, k: usize) -> Result<usize, Fitq2TransformError> {
     if n == 0 || n % 16 != 0 {
         return Err(Fitq2TransformError::MisalignedDimension {
             axis: "N",

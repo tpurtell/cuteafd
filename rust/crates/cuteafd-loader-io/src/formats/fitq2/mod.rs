@@ -4,7 +4,7 @@ pub use integrity::parse as unique_json;
 mod storage;
 pub mod transform;
 pub use transform::{
-    check_n64_major_geometry, fitq2_code_tile_bytes, fitq2_low_code_marker,
+    check_n64_major_geometry, check_plain8_geometry, fitq2_code_tile_bytes, fitq2_low_code_marker,
     fitq2_marker_tile_bytes, is_low_fitq2_marker, is_packed_fitq2_marker, pack_signs_f16_into,
     restage_expert_k16_row_n64_major_into, restage_expert_n64_major_into,
     restage_expert_n64_major_to_input_major_into, retile_plain8_into, retile_plain8_tile_from_rows,
@@ -338,9 +338,19 @@ pub fn unpack_signs(bits: &[u8], n: usize) -> Result<Vec<i8>> {
 }
 
 /// Row-major `[N, K]` unsigned bytes to K-major 16x16 Option-C lane-order tiles.
-/// Requires positive `N % 16 == 0` and `K % 16 == 0`.
+/// Requires positive `N % 16 == 0`, `K % 16 == 0`, and `rows.len() == N * K`.
+/// Validates geometry and input extent before allocating the output buffer.
 pub fn retile_plain8(rows: &[u8], n: usize, k: usize) -> Result<Vec<u8>> {
-    let mut out = vec![0u8; rows.len()];
+    let expected = transform::check_plain8_geometry(n, k)?;
+    if rows.len() != expected {
+        return Err(Fitq2TransformError::ExtentMismatch {
+            what: "plain8 row-major input",
+            expected,
+            actual: rows.len(),
+        }
+        .into());
+    }
+    let mut out = vec![0u8; expected];
     transform::retile_plain8_into(rows, n, k, &mut out)?;
     Ok(out)
 }

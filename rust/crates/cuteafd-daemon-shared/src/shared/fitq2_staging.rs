@@ -27,7 +27,7 @@ use cuteafd_loader_io::formats::{
 use cuteafd_loader_placement::{
     formats::fitq2::{
         DenseProjectionStaging, DenseTileTransform, ExactTensorStaging, ExpertTileOrder,
-        PhysicalPart, RoutedLayerStaging,
+        PhysicalPart, RoutedLayerStaging, EXACT_STREAM_CHUNK_BYTES,
     },
     serving_capacity::WeightArenaLayout,
 };
@@ -37,9 +37,6 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
-
-/// Maximum single chunk size when streaming zero-copy `Kind::Exact` tensors.
-const EXACT_STREAM_CHUNK_BYTES: usize = 4 << 20;
 
 /// Destination abstraction for preplanned FITQ 2.0 arena views.
 ///
@@ -150,13 +147,88 @@ impl Fitq2ArenaSink for HostArenaSink {
     }
 }
 
+/// Disjoint coalesced `[start..end)` byte coverage tracker for one device arena view.
+///
+/// Rejects out-of-bounds or overlapping writes immediately in O(log ranges) time with
+/// O(ranges) host memory (1 interval during sequential streaming, never O(view_bytes)).
+#[derive(Debug, Default)]
+struct ViewCoverage {
+    intervals: BTreeMap<usize, usize>,
+}
+
+impl ViewCoverage {
+    fn check(&self, view_name: &str, view_bytes: usize, offset: usize, len: usize) -> Result<usize> {
+        let end = offset
+            .checked_add(len)
+            .context("FITQ 2.0 device view offset overflow")?;
+        ensure!(
+            end <= view_bytes,
+            "{view_name}: upload [{offset}..{end}) exceeds view length {view_bytes}"
+        );
+        if len == 0 {
+            return Ok(end);
+        }
+        if let Some((&prev_start, &prev_end)) = self.intervals.range(..=offset).next_back() {
+            ensure!(
+                prev_end <= offset,
+                "{view_name}: overlapping device upload at [{offset}..{end}) (conflicts with [{prev_start}..{prev_end}))"
+            );
+        }
+        if let Some((&next_start, &next_end)) = self.intervals.range(offset..).next() {
+            ensure!(
+                end <= next_start,
+                "{view_name}: overlapping device upload at [{offset}..{end}) (conflicts with [{next_start}..{next_end}))"
+            );
+        }
+        Ok(end)
+    }
+
+    fn record(&mut self, offset: usize, end: usize) {
+        if offset == end {
+            return;
+        }
+        let mut merged_start = offset;
+        let mut merged_end = end;
+        if let Some((&prev_start, &prev_end)) = self.intervals.range(..=offset).next_back() {
+            if prev_end == offset {
+                merged_start = prev_start;
+                self.intervals.remove(&prev_start);
+            }
+        }
+        if let Some(&next_end) = self.intervals.get(&end) {
+            merged_end = next_end;
+            self.intervals.remove(&end);
+        }
+        self.intervals.insert(merged_start, merged_end);
+    }
+
+    fn is_complete(&self, view_bytes: usize) -> bool {
+        if view_bytes == 0 {
+            return self.intervals.is_empty();
+        }
+        self.intervals.len() == 1
+            && self
+                .intervals
+                .get(&0)
+                .copied()
+                .is_some_and(|end| end == view_bytes)
+    }
+
+    fn covered_bytes(&self) -> usize {
+        self.intervals.iter().map(|(&s, &e)| e - s).sum()
+    }
+}
+
 /// Real device arena sink uploading bounded chunks directly into preplanned
 /// [`DeviceWeightArena`] views with zero extra resident copies.
+///
+/// Tracks exact non-overlapping byte intervals per view, rejecting overlapping writes
+/// immediately on upload and requiring complete `[0..view_bytes)` coverage on finalization.
 pub struct DeviceWeightArenaSink<'a> {
     device: Device<'a>,
     arena: &'a DeviceWeightArena<'a>,
     views: BTreeMap<String, Allocation<'a>>,
-    written_bytes: BTreeMap<String, usize>,
+    coverage: BTreeMap<String, ViewCoverage>,
 }
 
 impl<'a> DeviceWeightArenaSink<'a> {
@@ -176,7 +248,7 @@ impl<'a> DeviceWeightArenaSink<'a> {
             device,
             arena,
             views,
-            written_bytes: BTreeMap::new(),
+            coverage: BTreeMap::new(),
         })
     }
 
@@ -201,13 +273,17 @@ impl<'a> DeviceWeightArenaSink<'a> {
         })
     }
 
-    /// Verify every view's exact byte count was written and return the owned immutable views.
+    /// Verify every view has complete non-overlapping `[0..view.bytes())` coverage
+    /// and return the owned immutable views.
     pub fn into_allocations(self) -> Result<BTreeMap<String, Allocation<'a>>> {
         for (name, view) in self.arena.layout().views() {
-            let written = self.written_bytes.get(name).copied().unwrap_or(0);
+            let cov = self.coverage.get(name);
+            let complete = cov.is_some_and(|c| c.is_complete(view.bytes()))
+                || (view.bytes() == 0 && cov.is_none());
             ensure!(
-                written == view.bytes(),
-                "{name}: incomplete FITQ 2.0 device upload ({written} of {} bytes)",
+                complete,
+                "{name}: incomplete FITQ 2.0 device upload ({} of {} bytes covered)",
+                cov.map_or(0, ViewCoverage::covered_bytes),
                 view.bytes()
             );
         }
@@ -221,9 +297,18 @@ impl Fitq2ArenaSink for DeviceWeightArenaSink<'_> {
             return Ok(());
         }
         let dst = self.slice_view(view_name, offset, bytes.len())?;
+        let view_bytes = self.views[view_name].buffer.bytes;
+        let end = self
+            .coverage
+            .entry(view_name.to_owned())
+            .or_default()
+            .check(view_name, view_bytes, offset, bytes.len())?;
         self.device
             .run(|| self.device.library.copy_h2d(dst, bytes))?;
-        *self.written_bytes.entry(view_name.to_owned()).or_default() += bytes.len();
+        self.coverage
+            .entry(view_name.to_owned())
+            .or_default()
+            .record(offset, end);
         Ok(())
     }
 
@@ -231,6 +316,16 @@ impl Fitq2ArenaSink for DeviceWeightArenaSink<'_> {
         if len == 0 {
             return Ok(());
         }
+        let view_bytes = self
+            .views
+            .get(view_name)
+            .with_context(|| format!("{} lacks view {view_name}", self.arena.layout().id()))?
+            .buffer
+            .bytes;
+        self.coverage
+            .entry(view_name.to_owned())
+            .or_default()
+            .check(view_name, view_bytes, offset, len)?;
         let zeros = vec![0u8; len.min(64 << 10)];
         let mut at = 0usize;
         while at < len {
@@ -244,7 +339,9 @@ impl Fitq2ArenaSink for DeviceWeightArenaSink<'_> {
 
 /// Bounded reusable host scratch shared across a FITQ 2.0 staging pass.
 ///
-/// Tracks the peak combined transient byte footprint and releases all memory on drop.
+/// Tracks the peak combined transient byte capacity (including any live
+/// [`SignUnpackCache`] entries recorded via [`Self::record_live`]) and releases
+/// all memory on [`Self::release`] or drop.
 #[derive(Debug, Default)]
 pub struct Fitq2StagingScratch {
     read_buf: Vec<u8>,
@@ -257,16 +354,42 @@ impl Fitq2StagingScratch {
         Self::default()
     }
 
-    fn update_peak(&mut self) {
-        self.peak_bytes = self
-            .peak_bytes
-            .max(self.read_buf.len() + self.work_buf.len());
+    /// Real live allocated heap byte capacity across this scratch's buffers.
+    pub fn live_capacity_bytes(&self) -> usize {
+        self.read_buf.capacity() + self.work_buf.capacity()
+    }
+
+    fn resize_exact(buf: &mut Vec<u8>, len: usize) {
+        if buf.capacity() < len {
+            buf.clear();
+            buf.reserve_exact(len);
+        }
+        buf.resize(len, 0);
+    }
+
+    /// Update `peak_bytes` using this scratch's live capacity plus any live external
+    /// transient byte capacity (such as [`SignUnpackCache::live_capacity_bytes`]).
+    pub fn record_live(&mut self, external_live_bytes: usize) {
+        let live = self.live_capacity_bytes().saturating_add(external_live_bytes);
+        self.peak_bytes = self.peak_bytes.max(live);
+    }
+
+    fn buffers_with_cache(
+        &mut self,
+        read_len: usize,
+        work_len: usize,
+        sign_cache: &SignUnpackCache,
+    ) -> (&mut [u8], &mut [u8]) {
+        Self::resize_exact(&mut self.read_buf, read_len);
+        Self::resize_exact(&mut self.work_buf, work_len);
+        self.record_live(sign_cache.live_capacity_bytes());
+        (&mut self.read_buf[..read_len], &mut self.work_buf[..work_len])
     }
 
     fn buffers(&mut self, read_len: usize, work_len: usize) -> (&mut [u8], &mut [u8]) {
-        self.read_buf.resize(read_len, 0);
-        self.work_buf.resize(work_len, 0);
-        self.update_peak();
+        Self::resize_exact(&mut self.read_buf, read_len);
+        Self::resize_exact(&mut self.work_buf, work_len);
+        self.record_live(0);
         (&mut self.read_buf[..read_len], &mut self.work_buf[..work_len])
     }
 
@@ -346,23 +469,61 @@ pub fn stage_dense_projection(
     sink: &mut dyn Fitq2ArenaSink,
     scratch: &mut Fitq2StagingScratch,
 ) -> Result<()> {
+    stage_dense_projection_inner(reader, plan, sign_cache, None, sink, scratch)
+}
+
+fn stage_dense_projection_inner(
+    reader: &mut Fitq2SourceReader,
+    plan: &DenseProjectionStaging,
+    sign_cache: &mut SignUnpackCache,
+    mut remaining_sign_uses: Option<&mut BTreeMap<&str, usize>>,
+    sink: &mut dyn Fitq2ArenaSink,
+    scratch: &mut Fitq2StagingScratch,
+) -> Result<()> {
     // 1. Input signs (`{stem}.suh`) — deduplicated by logical `sign_in` record identity.
-    let suh_slice = sign_cache.get_or_unpack_range(
-        &plan.sign_in_record,
-        plan.global_shape[1],
-        plan.input_range.clone(),
-        || reader.read_whole(&plan.in_signs_part),
-    )?;
-    ensure!(
-        suh_slice.len() == plan.input_signs_bytes,
-        "{}: unpacked suh byte mismatch",
-        plan.stem
-    );
-    sink.write_view(&format!("{}.suh", plan.stem), 0, suh_slice)?;
+    {
+        let suh_slice = if sign_cache.contains(&plan.sign_in_record) {
+            sign_cache.get_or_unpack_range(
+                &plan.sign_in_record,
+                plan.global_shape[1],
+                plan.input_range.clone(),
+                || -> Result<&[u8]> { unreachable!("sign record present in cache") },
+            )?
+        } else {
+            let in_bits_len = usize::try_from(plan.in_signs_part.byte_length)?;
+            let (read_buf, _) = scratch.buffers_with_cache(in_bits_len, 0, sign_cache);
+            reader.read_exact_at(&plan.in_signs_part, 0, read_buf)?;
+            let bits: &[u8] = &*read_buf;
+            sign_cache.get_or_unpack_range(
+                &plan.sign_in_record,
+                plan.global_shape[1],
+                plan.input_range.clone(),
+                || Ok(bits),
+            )?
+        };
+        ensure!(
+            suh_slice.len() == plan.input_signs_bytes,
+            "{}: unpacked suh byte mismatch",
+            plan.stem
+        );
+        sink.write_view(&format!("{}.suh", plan.stem), 0, suh_slice)?;
+    }
+    scratch.record_live(sign_cache.live_capacity_bytes());
+    if let Some(remaining) = remaining_sign_uses.as_deref_mut() {
+        let rem = remaining
+            .get_mut(plan.sign_in_record.as_str())
+            .with_context(|| format!("{}: missing precomputed sign_in count", plan.stem))?;
+        *rem -= 1;
+        if *rem == 0 {
+            sign_cache.evict(&plan.sign_in_record);
+            scratch.record_live(sign_cache.live_capacity_bytes());
+        }
+    }
 
     // 2. Output signs (`{stem}.svh`) — validate full bitset, unpack only selected bands.
     let out_bits_len = usize::try_from(plan.out_signs_part.byte_length)?;
-    let (read_buf, work_buf) = scratch.buffers(out_bits_len, plan.output_signs_bytes);
+    let (read_buf, work_buf) =
+        scratch.buffers_with_cache(out_bits_len, plan.output_signs_bytes, sign_cache);
     reader.read_exact_at(&plan.out_signs_part, 0, read_buf)?;
     let mut svh_cursor = 0usize;
     for band in &plan.output_bands {
@@ -396,7 +557,8 @@ pub fn stage_dense_projection(
                 let band_nt0 = band.start / 16;
                 match plan.side {
                     TrellisSide::Output => {
-                        let (read_buf, work_buf) = scratch.buffers(eight_tiles, eight_tiles);
+                        let (read_buf, work_buf) =
+                            scratch.buffers_with_cache(eight_tiles, eight_tiles, sign_cache);
                         for nb in 0..band_n_blocks {
                             for kt in 0..local_k_tiles {
                                 let src_off = ((k_tile_start + kt) * n_tiles_global
@@ -420,7 +582,8 @@ pub fn stage_dense_projection(
                     }
                     TrellisSide::Input => {
                         let block_bytes = 64 * tbytes;
-                        let (read_buf, work_buf) = scratch.buffers(eight_tiles, block_bytes);
+                        let (read_buf, work_buf) =
+                            scratch.buffers_with_cache(eight_tiles, block_bytes, sign_cache);
                         for kb in 0..local_k_tiles / 8 {
                             for nb in 0..band_n_blocks {
                                 for ki in 0..8 {
@@ -461,7 +624,8 @@ pub fn stage_dense_projection(
                     TrellisSide::Output => {
                         let strip_read = 16 * local_k;
                         let block_out = 128 * local_k;
-                        let (read_buf, work_buf) = scratch.buffers(strip_read, block_out);
+                        let (read_buf, work_buf) =
+                            scratch.buffers_with_cache(strip_read, block_out, sign_cache);
                         for nb in 0..band_n_blocks {
                             for ni in 0..8 {
                                 let row_base = band.start + nb * 128 + ni * 16;
@@ -497,7 +661,8 @@ pub fn stage_dense_projection(
                     TrellisSide::Input => {
                         let strip_read = 16 * 128;
                         let block_out = 64 * FITQ2_PLAIN8_TILE_BYTES;
-                        let (read_buf, work_buf) = scratch.buffers(strip_read, block_out);
+                        let (read_buf, work_buf) =
+                            scratch.buffers_with_cache(strip_read, block_out, sign_cache);
                         for kb in 0..local_k_tiles / 8 {
                             let col_base = k0 + kb * 128;
                             for nb in 0..band_n_blocks {
@@ -545,7 +710,7 @@ pub fn stage_dense_projection(
     let mut srow_dst = plan.tiles_bytes;
     for band in &plan.output_bands {
         let band_bytes = band.len() * 4;
-        let (read_buf, _) = scratch.buffers(band_bytes, 0);
+        let (read_buf, _) = scratch.buffers_with_cache(band_bytes, 0, sign_cache);
         reader.read_exact_at(&plan.s_row_part, (band.start * 4) as u64, read_buf)?;
         sink.write_view(&trellis_view, srow_dst, read_buf)?;
         srow_dst += band_bytes;
@@ -555,7 +720,9 @@ pub fn stage_dense_projection(
 }
 
 /// Stream a batch of dense FITQ 2.0 projections sharing one transient [`SignUnpackCache`]
-/// and one bounded [`Fitq2StagingScratch`]. Both caches drop before returning.
+/// and one bounded [`Fitq2StagingScratch`]. Each `sign_in` record is evicted immediately
+/// after its last planned use, and `peak_transient_bytes` accounts for combined live
+/// scratch + sign-cache heap capacities.
 pub fn stage_dense_projections(
     snapshot: &Path,
     plans: &[DenseProjectionStaging],
@@ -564,9 +731,27 @@ pub fn stage_dense_projections(
     let mut reader = Fitq2SourceReader::new(snapshot);
     let mut sign_cache = SignUnpackCache::new();
     let mut scratch = Fitq2StagingScratch::new();
+    let mut remaining_sign_uses = BTreeMap::<&str, usize>::new();
     for plan in plans {
-        stage_dense_projection(&mut reader, plan, &mut sign_cache, sink, &mut scratch)?;
+        *remaining_sign_uses
+            .entry(plan.sign_in_record.as_str())
+            .or_default() += 1;
     }
+    for plan in plans {
+        stage_dense_projection_inner(
+            &mut reader,
+            plan,
+            &mut sign_cache,
+            Some(&mut remaining_sign_uses),
+            sink,
+            &mut scratch,
+        )?;
+    }
+    ensure!(
+        sign_cache.cached_records() == 0 && sign_cache.live_capacity_bytes() == 0,
+        "dense staging left {} unreleased sign cache entries",
+        sign_cache.cached_records()
+    );
     let stats = StagingStats {
         unique_sign_unpacks: sign_cache.unique_unpacks(),
         sign_cache_hits: sign_cache.cache_hits(),
@@ -698,7 +883,14 @@ pub fn stage_routed_layer(
         }
     }
 
-    // 3. Stream each expert projection through ONE bounded per-projection transient buffer.
+    // 3. Stream each expert projection through ONE bounded per-projection transient buffer,
+    //    evicting every `sign_in` record immediately after its last planned use.
+    let mut remaining_sign_uses = BTreeMap::<&str, usize>::new();
+    for proj in &plan.projections {
+        *remaining_sign_uses
+            .entry(proj.sign_in_record.as_str())
+            .or_default() += 1;
+    }
     for proj in &plan.projections {
         let n_tiles_global = proj.global_shape[0] / 16;
         let local_k_tiles = proj.k_tile_range.len();
@@ -706,8 +898,9 @@ pub fn stage_routed_layer(
         let tbytes = proj.tile_bytes;
         let row_bytes = local_n_tiles * tbytes;
 
-        // 3a. Weight tiles (single-pass slice + optional fq6 interleave + optional N64-major).
-        let (read_buf, work_buf) = scratch.buffers(row_bytes, proj.tiles_bytes);
+        // 3a. Weight tiles (single-pass slice + optional fq6/fq4 interleave + optional N64-major).
+        let (read_buf, work_buf) =
+            scratch.buffers_with_cache(row_bytes, proj.tiles_bytes, &sign_cache);
         for (kt_local, kt_global) in proj.k_tile_range.clone().enumerate() {
             let src_off = (kt_global * n_tiles_global + proj.n_tile_range.start) as u64
                 * tbytes as u64;
@@ -741,7 +934,7 @@ pub fn stage_routed_layer(
         sink.write_view(&proj.tiles_buffer, proj.tiles_offset, work_buf)?;
 
         // 3b. FP32 row scales (`s_row`, values not scanned; negative allowed per R8).
-        let (read_buf, _) = scratch.buffers(proj.row_scales_bytes, 0);
+        let (read_buf, _) = scratch.buffers_with_cache(proj.row_scales_bytes, 0, &sign_cache);
         reader.read_exact_at(
             &proj.s_row_part,
             (proj.s_row_range.start * 4) as u64,
@@ -749,21 +942,46 @@ pub fn stage_routed_layer(
         )?;
         sink.write_view(&proj.srow_buffer, proj.srow_offset, read_buf)?;
 
-        // 3c. Input signs — identity-deduplicated by `sign_in` record key.
-        let in_slice = sign_cache.get_or_unpack_range(
-            &proj.sign_in_record,
-            proj.global_shape[1],
-            proj.in_sign_range.clone(),
-            || reader.read_whole(&proj.in_signs_part),
-        )?;
-        ensure!(in_slice.len() == proj.input_signs_bytes);
-        for (buf_name, offset) in &proj.in_signs_destinations {
-            sink.write_view(buf_name, *offset, in_slice)?;
+        // 3c. Input signs — identity-deduplicated by `sign_in` record key and evicted on last use.
+        {
+            let in_slice = if sign_cache.contains(&proj.sign_in_record) {
+                sign_cache.get_or_unpack_range(
+                    &proj.sign_in_record,
+                    proj.global_shape[1],
+                    proj.in_sign_range.clone(),
+                    || -> Result<&[u8]> { unreachable!("sign record present in cache") },
+                )?
+            } else {
+                let in_bits_len = usize::try_from(proj.in_signs_part.byte_length)?;
+                let (read_buf, _) = scratch.buffers_with_cache(in_bits_len, 0, &sign_cache);
+                reader.read_exact_at(&proj.in_signs_part, 0, read_buf)?;
+                let bits: &[u8] = &*read_buf;
+                sign_cache.get_or_unpack_range(
+                    &proj.sign_in_record,
+                    proj.global_shape[1],
+                    proj.in_sign_range.clone(),
+                    || Ok(bits),
+                )?
+            };
+            ensure!(in_slice.len() == proj.input_signs_bytes);
+            for (buf_name, offset) in &proj.in_signs_destinations {
+                sink.write_view(buf_name, *offset, in_slice)?;
+            }
+        }
+        scratch.record_live(sign_cache.live_capacity_bytes());
+        let rem = remaining_sign_uses
+            .get_mut(proj.sign_in_record.as_str())
+            .with_context(|| format!("{}: missing precomputed sign_in count", proj.record_name))?;
+        *rem -= 1;
+        if *rem == 0 {
+            sign_cache.evict(&proj.sign_in_record);
+            scratch.record_live(sign_cache.live_capacity_bytes());
         }
 
         // 3d. Output signs — validate full bitset, unpack selected slice.
         let out_bits_len = usize::try_from(proj.out_signs_part.byte_length)?;
-        let (read_buf, work_buf) = scratch.buffers(out_bits_len, proj.output_signs_bytes);
+        let (read_buf, work_buf) =
+            scratch.buffers_with_cache(out_bits_len, proj.output_signs_bytes, &sign_cache);
         reader.read_exact_at(&proj.out_signs_part, 0, read_buf)?;
         unpack_signs_f16_range_into(
             read_buf,
@@ -776,6 +994,12 @@ pub fn stage_routed_layer(
         }
     }
 
+    ensure!(
+        sign_cache.cached_records() == 0 && sign_cache.live_capacity_bytes() == 0,
+        "{}: routed staging left {} unreleased sign cache entries",
+        plan.layer_prefix,
+        sign_cache.cached_records()
+    );
     let stats = StagingStats {
         unique_sign_unpacks: sign_cache.unique_unpacks(),
         sign_cache_hits: sign_cache.cache_hits(),
@@ -863,8 +1087,8 @@ mod tests {
     use cuteafd_loader_placement::{
         formats::{
             fitq2::{
-                dense_staging_arena_layout, plan_dense_staging, plan_exact_staging,
-                plan_routed_staging, RoutedWordTransform,
+                dense_batch_peak_transient_bytes, dense_staging_arena_layout, plan_dense_staging,
+                plan_exact_staging, plan_routed_staging, resident_accounting, RoutedWordTransform,
             },
             trellis_core::CoreSplit,
         },
@@ -1179,8 +1403,11 @@ mod tests {
                     .map(|e| (e.record_name.clone(), e.part.byte_length as usize)),
             )?;
             let mut exact_sink = HostArenaSink::new(exact_layout);
-            stage_exact_tensors(d, &exacts, &mut exact_sink)?;
+            let exact_peak = stage_exact_tensors(d, &exacts, &mut exact_sink)?;
             exact_sink.verify_complete()?;
+            let exact_acc = resident_accounting(&exacts, &[], &[])?;
+            assert!(exact_peak > 0);
+            assert_eq!(exact_peak as u64, exact_acc.peak_transient_staging_bytes);
             assert_eq!(
                 exact_sink.view_bytes("model.norm.weight")?,
                 raw_parts[&exacts[0].part.tensor_name].as_slice()
@@ -1377,6 +1604,218 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn sign_cache_eviction_and_peak_transient_capacity_accounting_dense_and_routed() -> Result<()> {
+        // 1. Scratch tracks live *capacities* (not just `.len()`) plus live sign-cache capacity.
+        let mut scratch = Fitq2StagingScratch::new();
+        {
+            let _ = scratch.buffers(256, 8192);
+        }
+        assert_eq!(scratch.live_capacity_bytes(), 256 + 8192);
+        assert_eq!(scratch.peak_bytes(), 256 + 8192);
+        {
+            // Shrink requested work_len to 128 while `work_buf` still retains 8192 capacity.
+            let _ = scratch.buffers(256, 128);
+        }
+        scratch.record_live(512);
+        assert_eq!(scratch.live_capacity_bytes(), 256 + 8192);
+        assert_eq!(
+            scratch.peak_bytes(),
+            256 + 8192 + 512,
+            "peak must reflect retained scratch capacity + live sign cache, not smaller .len()"
+        );
+        scratch.release();
+        assert_eq!(scratch.live_capacity_bytes(), 0);
+
+        // 2. Dense staging with 4 distinct `sign_in` records (2 shared, 2 unique; each 2048B F16):
+        //    verifies immediate eviction after last use + exact live cache + scratch capacity peak.
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let signs = [
+            ("dense.s0", 1024usize, 0i64, 0usize),
+            ("dense.s1", 1024, 0, 0),
+            ("dense.s2", 1024, 1, 0),
+            ("dense.s3", 1024, 1, 0),
+            ("routed.in.mlp", 128, 0, 0),
+            ("routed.e0.down", 1024, 0, 0),
+            ("routed.e1.down", 1024, 0, 0),
+            ("routed.e2.down", 1024, 0, 0),
+            ("routed.e3.down", 1024, 0, 0),
+            ("routed.e4.down", 1024, 0, 0),
+            ("routed.e5.down", 1024, 0, 0),
+        ];
+        // Dense stems are ordered alphabetically by BTreeMap:
+        //   layers.0: a_proj (s0), b_proj (s0 -> evict s0), c_proj (s1 -> evict s1)
+        //   layers.1: a_proj (s2), b_proj (s2 -> evict s2), c_proj (s3 -> evict s3)
+        // Only ONE sign record (2048B) is ever live at any instant!
+        let mut linears = vec![
+            lin("model.layers.0.self_attn.a_proj.weight", 0, "a", [128, 1024], "fq4", "dense.s0", 0),
+            lin("model.layers.0.self_attn.b_proj.weight", 0, "b", [128, 1024], "fq4", "dense.s0", 0),
+            lin("model.layers.0.self_attn.c_proj.weight", 0, "c", [128, 1024], "fq4", "dense.s1", 0),
+            lin("model.layers.1.self_attn.a_proj.weight", 1, "a", [128, 1024], "fq4", "dense.s2", 0),
+            lin("model.layers.1.self_attn.b_proj.weight", 1, "b", [128, 1024], "fq4", "dense.s2", 0),
+            lin("model.layers.1.self_attn.c_proj.weight", 1, "c", [128, 1024], "fq4", "dense.s3", 0),
+        ];
+        // Routed layer 0: 6 experts (hidden=128, intermediate=1024, fq2):
+        // 1 shared `routed.in.mlp` (256B) + 6 distinct `routed.e{0..5}.down` (2048B each = 12288B total).
+        for e in 0..6 {
+            let down_sign = format!("routed.e{e}.down");
+            linears.push(lin(
+                &format!("model.layers.0.mlp.experts.{e}.gate_proj.weight"),
+                0,
+                "gate",
+                [1024, 128],
+                "fq2",
+                "routed.in.mlp",
+                0,
+            ));
+            linears.push(lin(
+                &format!("model.layers.0.mlp.experts.{e}.up_proj.weight"),
+                0,
+                "up",
+                [1024, 128],
+                "fq2",
+                "routed.in.mlp",
+                0,
+            ));
+            linears.push(lin(
+                &format!("model.layers.0.mlp.experts.{e}.down_proj.weight"),
+                0,
+                "down",
+                [128, 1024],
+                "fq2",
+                &down_sign,
+                0,
+            ));
+        }
+        generate_custom_checkpoint(d, 1, 2, Some(Some(128)), &signs, &linears, &[]);
+        let view = CheckpointView::select(d, CoreView::Original)?;
+
+        let expected = BTreeMap::from([
+            ("model.layers.0.self_attn.a_proj.weight".into(), vec![128, 1024]),
+            ("model.layers.0.self_attn.b_proj.weight".into(), vec![128, 1024]),
+            ("model.layers.0.self_attn.c_proj.weight".into(), vec![128, 1024]),
+            ("model.layers.1.self_attn.a_proj.weight".into(), vec![128, 1024]),
+            ("model.layers.1.self_attn.b_proj.weight".into(), vec![128, 1024]),
+            ("model.layers.1.self_attn.c_proj.weight".into(), vec![128, 1024]),
+        ]);
+        let dense_plans = plan_dense_staging(&view, &expected, 0, 1, |_| Some(CoreSplit::Whole))?;
+        let mut dense_sink = HostArenaSink::new(dense_staging_arena_layout("dense", &dense_plans)?);
+        let dense_stats = stage_dense_projections(d, &dense_plans, &mut dense_sink)?;
+        dense_sink.verify_complete()?;
+        assert_eq!(dense_stats.unique_sign_unpacks, 4);
+        assert_eq!(dense_stats.sign_cache_hits, 2);
+        // Each fq4 Output projection uses read=8*128=1024, work=8*128=1024 (scratch_cap=2048),
+        // and each sign_in record is 2048B. Immediate eviction keeps peak at 2048 + 2048 = 4096,
+        // proving BOTH that live sign cache is included (> 2048) AND that all 4 records do NOT
+        // accumulate (< 2048 + 4 * 2048 = 10240).
+        let scratch_only_dense = 8 * 128 + 8 * 128;
+        assert_eq!(dense_stats.peak_transient_bytes, scratch_only_dense + 2048);
+        assert!(dense_stats.peak_transient_bytes > scratch_only_dense);
+        assert!(dense_stats.peak_transient_bytes < scratch_only_dense + 4 * 2048);
+        assert_eq!(
+            dense_stats.peak_transient_bytes as u64,
+            dense_batch_peak_transient_bytes(&dense_plans)?
+        );
+
+        // 3. Routed layer with 6 experts: `e0..e5.down` evicted right after each expert's down proj!
+        let routed = plan_routed_staging(&view, 1, 0, false, true, ExpertTileOrder::InputMajor)?;
+        let layer_plan = &routed["model.layers.0.mlp"];
+        let mut routed_sink = HostArenaSink::new(layer_plan.arena_layout("routed/l0")?);
+        let routed_stats = stage_routed_layer(d, layer_plan, &mut routed_sink)?;
+        routed_sink.verify_complete()?;
+        assert_eq!(routed_stats.unique_sign_unpacks, 7);
+        assert_eq!(routed_stats.sign_cache_hits, 11);
+        // Scratch capacities: max_read = 64 * 64 = 4096 (also == s_row 1024*4), max_work = 64*8*64 = 32768.
+        // Live sign cache peaks at `routed.in.mlp` (256B) + ONE `e{i}.down` (2048B) = 2304B
+        // (NEVER accumulating all 6 down sign records = 12288B!).
+        let scratch_only_routed = 4096 + 32768;
+        let expected_routed_peak = scratch_only_routed + 256 + 2048;
+        assert_eq!(routed_stats.peak_transient_bytes, expected_routed_peak);
+        assert!(routed_stats.peak_transient_bytes > scratch_only_routed);
+        assert!(routed_stats.peak_transient_bytes < scratch_only_routed + 256 + 6 * 2048);
+        assert_eq!(
+            routed_stats.peak_transient_bytes as u64,
+            layer_plan.transient_expert_staging_bytes
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn device_weight_arena_sink_rejects_overlapping_writes_and_incomplete_coverage() -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 28)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device {
+            library: &library,
+            id: 0,
+        };
+
+        // 1. Regression: writing twice to the first half [0..128) of a 256-byte view
+        //    (total attempted == 256, second half unwritten) MUST be rejected immediately
+        //    on the overlapping write AND rejected on `into_allocations()`.
+        let layout = WeightArenaLayout::new("test/overlap", [("v".to_owned(), 256usize)])?;
+        let arena = DeviceWeightArena::new(device, layout.clone(), TEST_ARENA)?;
+        let mut sink = DeviceWeightArenaSink::new(device, &arena)?;
+        let first_half = vec![0xA5u8; 128];
+        sink.write_view("v", 0, &first_half)?;
+        let dup_err = sink.write_view("v", 0, &first_half).unwrap_err();
+        assert!(
+            dup_err.to_string().contains("overlapping"),
+            "expected overlapping upload error, got: {dup_err:#}"
+        );
+        // Partial overlap straddling the boundary must also be rejected immediately.
+        let partial_err = sink.write_view("v", 64, &vec![0x5Au8; 128]).unwrap_err();
+        assert!(
+            partial_err.to_string().contains("overlapping"),
+            "expected partial overlapping upload error, got: {partial_err:#}"
+        );
+        // Overlapping `zero_view` must also fail atomically before mutating device memory.
+        let zero_err = sink.zero_view("v", 64, 128).unwrap_err();
+        assert!(
+            zero_err.to_string().contains("overlapping"),
+            "expected overlapping zero_view error, got: {zero_err:#}"
+        );
+        // Finalization must fail because [128..256) was never covered.
+        let fin_err = sink
+            .into_allocations()
+            .err()
+            .expect("incomplete device upload must fail");
+        assert!(
+            fin_err.to_string().contains("incomplete"),
+            "expected incomplete coverage error, got: {fin_err:#}"
+        );
+
+        // 2. Interior gap: [0..64) + [128..256) leaves [64..128) unwritten -> rejected.
+        let arena2 = DeviceWeightArena::new(device, layout.clone(), TEST_ARENA)?;
+        let mut sink2 = DeviceWeightArenaSink::new(device, &arena2)?;
+        sink2.write_view("v", 0, &[0x11u8; 64])?;
+        sink2.write_view("v", 128, &[0x33u8; 128])?;
+        let gap_err = sink2
+            .into_allocations()
+            .err()
+            .expect("interior gap upload must fail");
+        assert!(
+            gap_err.to_string().contains("incomplete"),
+            "expected incomplete gap error, got: {gap_err:#}"
+        );
+
+        // 3. Out-of-order disjoint intervals covering [0..256) completely -> succeeds!
+        let arena3 = DeviceWeightArena::new(device, layout, TEST_ARENA)?;
+        let mut sink3 = DeviceWeightArenaSink::new(device, &arena3)?;
+        sink3.write_view("v", 128, &[0x33u8; 128])?;
+        sink3.write_view("v", 0, &[0x11u8; 64])?;
+        sink3.write_view("v", 64, &[0x22u8; 64])?;
+        let allocs = sink3.into_allocations()?;
+        let mut readback = vec![0u8; 256];
+        library.copy_d2h_quiescent(&mut readback, allocs["v"].buffer)?;
+        assert_eq!(&readback[..64], &[0x11u8; 64]);
+        assert_eq!(&readback[64..128], &[0x22u8; 64]);
+        assert_eq!(&readback[128..256], &[0x33u8; 128]);
         Ok(())
     }
 }

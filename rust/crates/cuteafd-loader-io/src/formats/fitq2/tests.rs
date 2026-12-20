@@ -770,3 +770,89 @@ fn dense_shard_staging_matches_dense_trellis_outer_order_with_fitq2_transforms()
         }
     }
 }
+
+#[test]
+fn unpack_signs_f16_validates_bitset_before_allocating_huge_counts() {
+    // Empty or short bitsets with huge `n` (including `usize::MAX / 2` where `2 * n` does not
+    // overflow `usize`) MUST fail closed on extent validation BEFORE attempting allocation.
+    for huge_n in [usize::MAX / 2, usize::MAX, 1usize << 50, 1usize << 40] {
+        assert!(
+            matches!(
+                unpack_signs_f16(&[], huge_n),
+                Err(Fitq2TransformError::ExtentMismatch {
+                    what: "sign bitset",
+                    actual: 0,
+                    ..
+                })
+            ),
+            "empty bitset with huge n={huge_n} must return ExtentMismatch without allocating"
+        );
+        assert!(
+            matches!(
+                unpack_signs_f16(&[0u8; 4], huge_n),
+                Err(Fitq2TransformError::ExtentMismatch {
+                    what: "sign bitset",
+                    actual: 4,
+                    ..
+                })
+            ),
+            "short bitset with huge n={huge_n} must return ExtentMismatch without allocating"
+        );
+    }
+}
+
+#[test]
+fn retile_plain8_validates_geometry_and_extent_before_allocating() {
+    let short = [0u8; 16];
+    // Overflowing checked_mul(n, k) with valid mod-16 huge dimensions.
+    assert!(retile_plain8(&[], usize::MAX & !15, 32).is_err());
+    assert!(retile_plain8(&short, usize::MAX & !15, 32).is_err());
+    // Non-overflowing huge valid mod-16 dimensions with empty/short `rows`: must fail on extent
+    // check BEFORE allocating `n * k` bytes.
+    assert!(retile_plain8(&[], 1usize << 30, 1usize << 20).is_err());
+    assert!(retile_plain8(&short, 1usize << 30, 1usize << 20).is_err());
+    // Misaligned huge dimensions with empty/short `rows`.
+    assert!(retile_plain8(&[], (1usize << 40) + 1, 16).is_err());
+    assert!(retile_plain8(&short, 16, (1usize << 40) + 7).is_err());
+    // Mismatched non-empty `rows` vs smaller valid dimensions.
+    let mismatch = vec![0u8; 1024];
+    assert!(retile_plain8(&mismatch, 16, 16).is_err());
+    assert!(retile_plain8(&mismatch, 15, 16).is_err());
+}
+
+#[test]
+fn sign_unpack_cache_eviction_and_live_capacity_accounting() {
+    let mut cache = SignUnpackCache::new();
+    let bits_a = vec![0u8; 32]; // n=256 -> 512 F16 bytes
+    let bits_b = vec![0xAAu8; 64]; // n=512 -> 1024 F16 bytes
+    let bits_c = vec![0x55u8; 32]; // n=256 -> 512 F16 bytes
+
+    cache.get_or_unpack("rec_a", 256, || Ok(bits_a.as_slice())).unwrap();
+    assert!(cache.contains("rec_a"));
+    assert_eq!(cache.live_bytes(), 512);
+    assert_eq!(cache.live_capacity_bytes(), 512);
+    assert_eq!(cache.peak_live_bytes(), 512);
+
+    cache.get_or_unpack("rec_b", 512, || Ok(bits_b.as_slice())).unwrap();
+    assert_eq!(cache.live_bytes(), 1536);
+    assert_eq!(cache.peak_live_bytes(), 1536);
+
+    // Evict rec_a immediately after last use -> live bytes drop while peak stays 1536.
+    assert!(cache.evict("rec_a"));
+    assert!(!cache.evict("rec_a"));
+    assert!(!cache.contains("rec_a"));
+    assert_eq!(cache.cached_records(), 1);
+    assert_eq!(cache.live_bytes(), 1024);
+    assert_eq!(cache.peak_live_bytes(), 1536);
+
+    // Loading rec_c after evicting rec_a stays within 1536 (never accumulates to 2048).
+    cache.get_or_unpack("rec_c", 256, || Ok(bits_c.as_slice())).unwrap();
+    assert_eq!(cache.live_bytes(), 1536);
+    assert_eq!(cache.peak_live_bytes(), 1536);
+
+    assert!(cache.evict("rec_b"));
+    assert!(cache.evict("rec_c"));
+    assert_eq!(cache.cached_records(), 0);
+    assert_eq!(cache.live_bytes(), 0);
+    assert_eq!(cache.peak_live_bytes(), 1536);
+}

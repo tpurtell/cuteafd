@@ -154,13 +154,19 @@ pub(super) fn apply_executable(
     executable: ExecutablePlan,
 ) -> anyhow::Result<()> {
     executable.accounting.validate()?;
-    if let Some(layout) = &executable.memory_layout {
+    if executable.fits {
+        let layout = executable.memory_layout.as_ref().context(
+            "FITQ 2.0 executable plan claims fits=true without a solved memory_layout",
+        )?;
         ensure!(
-            !executable.fits
-                || layout
-                    .devices
-                    .iter()
-                    .all(|device| device.used_bytes() <= device.capacity_bytes),
+            !layout.devices.is_empty(),
+            "FITQ 2.0 executable plan claims fits=true with an empty memory_layout"
+        );
+        ensure!(
+            layout
+                .devices
+                .iter()
+                .all(|device| device.used_bytes() <= device.capacity_bytes),
             "FITQ 2.0 executable plan claims fits=true while exceeding device capacity"
         );
     }
@@ -187,6 +193,7 @@ mod tests {
         spec::{Component, ModelSpec, TensorRole},
         PlanOptions,
     };
+    use cuteafd_core::memory_layout::{Basis, Category, DeviceKind, DeviceLayout, Item};
     use cuteafd_loader_io::formats::fitq2::fixture::{
         generate_custom_checkpoint, FixtureLinearSpec,
     };
@@ -200,9 +207,18 @@ mod tests {
         plan::checkpoint::Checkpoint,
     };
 
+    #[derive(Clone, Copy)]
+    enum LayoutMode {
+        Solved,
+        Missing,
+        EmptyDevices,
+        OverCapacity,
+    }
+
     struct TestFitq2Family {
         opt_in: bool,
         tamper_other_bytes: bool,
+        layout_mode: LayoutMode,
         tile_order: ExpertTileOrder,
     }
 
@@ -257,11 +273,79 @@ mod tests {
             if self.tamper_other_bytes {
                 accounting.other_bytes = 64;
             }
+            let dense_resident = accounting.exact_bytes
+                + accounting.dense_matrix_bytes.total()?
+                + accounting.dense_arena_alignment_bytes;
+            let routed_resident = accounting.total_resident_bytes - dense_resident;
+            let memory_layout = match self.layout_mode {
+                LayoutMode::Missing => None,
+                LayoutMode::EmptyDevices => Some(MemoryLayout {
+                    devices: Vec::new(),
+                    pool_tokens: 0,
+                    waste: Vec::new(),
+                    notes: Vec::new(),
+                }),
+                LayoutMode::Solved | LayoutMode::OverCapacity => {
+                    let cap = if matches!(self.layout_mode, LayoutMode::OverCapacity) {
+                        dense_resident.saturating_sub(1)
+                    } else {
+                        1 << 30
+                    };
+                    let mut devices = vec![DeviceLayout {
+                        kind: DeviceKind::Rtx,
+                        index: 0,
+                        capacity_bytes: cap,
+                        worker_budget_bytes: 0,
+                        items: vec![Item::new(
+                            Category::Weights,
+                            "fitq2_core",
+                            "fitq2",
+                            dense_resident,
+                            Basis::Exact,
+                        )],
+                        kv_tokens: 0,
+                    }];
+                    let sparks = ctx.options.placement.spark_ranks();
+                    if sparks == 0 {
+                        devices[0].items.push(Item::new(
+                            Category::Experts,
+                            "fitq2_routed",
+                            "fitq2",
+                            routed_resident,
+                            Basis::Exact,
+                        ));
+                    } else {
+                        let spark_cap = ctx.options.spark_budget_bytes.unwrap_or(1 << 30);
+                        for rank in 0..sparks {
+                            devices.push(DeviceLayout {
+                                kind: DeviceKind::Spark,
+                                index: rank as u32,
+                                capacity_bytes: spark_cap,
+                                worker_budget_bytes: spark_cap,
+                                items: vec![Item::new(
+                                    Category::Experts,
+                                    "fitq2_routed",
+                                    "fitq2",
+                                    routed_resident,
+                                    Basis::Exact,
+                                )],
+                                kv_tokens: 0,
+                            });
+                        }
+                    }
+                    Some(MemoryLayout {
+                        devices,
+                        pool_tokens: 0,
+                        waste: Vec::new(),
+                        notes: Vec::new(),
+                    })
+                }
+            };
             Ok(Some(ExecutablePlan {
                 runtime: RuntimeStatus::Serving,
                 accounting,
                 expert_tile_order: self.tile_order,
-                memory_layout: None,
+                memory_layout,
                 placement_supported: true,
                 fits: true,
                 hints: Vec::new(),
@@ -311,6 +395,7 @@ mod tests {
         static CLOSED: TestFitq2Family = TestFitq2Family {
             opt_in: false,
             tamper_other_bytes: false,
+            layout_mode: LayoutMode::Solved,
             tile_order: ExpertTileOrder::InputMajor,
         };
         static CLOSED_REG: [&dyn Family; 1] = [&CLOSED];
@@ -324,16 +409,18 @@ mod tests {
         assert!(inv.expert_tile_order.is_none());
         assert!(crate::plan::render(&report).contains("native FITQ inventory only"));
 
-        // 2. Opting-in family with N64Major: executable plan with exact other_bytes == 0.
+        // 2. Opting-in family with N64Major + solved memory_layout: executable plan with other_bytes == 0.
         static OPEN: TestFitq2Family = TestFitq2Family {
             opt_in: true,
             tamper_other_bytes: false,
+            layout_mode: LayoutMode::Solved,
             tile_order: ExpertTileOrder::N64Major,
         };
         static OPEN_REG: [&dyn Family; 1] = [&OPEN];
         let input = PlanInput::open_with_families(dir.path(), &OPEN_REG)?;
         let report = input.plan_spark_count(&options, 2, Some(0))?;
         assert!(report.fits && report.placement_supported);
+        assert!(report.memory_layout.is_some());
         assert_eq!(report.runtime, Some(RuntimeStatus::Serving));
         assert!(!report.hints.iter().any(|h| h.what == UNAVAILABLE_HINT));
         let inv = report.fitq2.as_ref().unwrap();
@@ -347,6 +434,7 @@ mod tests {
         static BAD: TestFitq2Family = TestFitq2Family {
             opt_in: true,
             tamper_other_bytes: true,
+            layout_mode: LayoutMode::Solved,
             tile_order: ExpertTileOrder::InputMajor,
         };
         static BAD_REG: [&dyn Family; 1] = [&BAD];
@@ -356,6 +444,63 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("other_bytes"));
+        Ok(())
+    }
+
+    #[test]
+    fn executable_plan_rejects_fits_true_without_solved_memory_layout() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        write_fixture(dir.path());
+        let options = PlanOptions {
+            spark_budget_bytes: Some(1 << 30),
+            inventory_host_memory: Some((16 << 30, 8 << 30)),
+            ..Default::default()
+        };
+
+        // 1. fits=true with memory_layout=None MUST fail closed so launchable() cannot authorize.
+        static NO_LAYOUT: TestFitq2Family = TestFitq2Family {
+            opt_in: true,
+            tamper_other_bytes: false,
+            layout_mode: LayoutMode::Missing,
+            tile_order: ExpertTileOrder::N64Major,
+        };
+        static NO_LAYOUT_REG: [&dyn Family; 1] = [&NO_LAYOUT];
+        let input = PlanInput::open_with_families(dir.path(), &NO_LAYOUT_REG)?;
+        let err = input.plan_spark_count(&options, 2, Some(0)).unwrap_err();
+        assert!(
+            err.to_string().contains("without a solved memory_layout"),
+            "unexpected error: {err:#}"
+        );
+
+        // 2. fits=true with an empty devices list MUST fail closed.
+        static EMPTY_LAYOUT: TestFitq2Family = TestFitq2Family {
+            opt_in: true,
+            tamper_other_bytes: false,
+            layout_mode: LayoutMode::EmptyDevices,
+            tile_order: ExpertTileOrder::N64Major,
+        };
+        static EMPTY_LAYOUT_REG: [&dyn Family; 1] = [&EMPTY_LAYOUT];
+        let input = PlanInput::open_with_families(dir.path(), &EMPTY_LAYOUT_REG)?;
+        let err = input.plan_spark_count(&options, 2, Some(0)).unwrap_err();
+        assert!(
+            err.to_string().contains("empty memory_layout"),
+            "unexpected error: {err:#}"
+        );
+
+        // 3. fits=true exceeding device capacity MUST fail closed.
+        static OVER_CAP: TestFitq2Family = TestFitq2Family {
+            opt_in: true,
+            tamper_other_bytes: false,
+            layout_mode: LayoutMode::OverCapacity,
+            tile_order: ExpertTileOrder::N64Major,
+        };
+        static OVER_CAP_REG: [&dyn Family; 1] = [&OVER_CAP];
+        let input = PlanInput::open_with_families(dir.path(), &OVER_CAP_REG)?;
+        let err = input.plan_spark_count(&options, 2, Some(0)).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeding device capacity"),
+            "unexpected error: {err:#}"
+        );
         Ok(())
     }
 }

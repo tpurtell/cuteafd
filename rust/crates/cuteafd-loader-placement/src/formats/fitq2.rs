@@ -18,7 +18,7 @@ use cuteafd_loader_io::{
         exl3_contract::{mtp, routed},
         exl3_storage::{
             core_width, fitq_dense_code, fitq_fixed_factor, fitq_srow_header_bytes, tile_bytes,
-            trellis_bytes, trellis_width, FITQ_Q4K6, FITQ_SPLIT_TIERS,
+            trellis_width, FITQ_Q4K6, FITQ_SPLIT_TIERS,
         },
         fitq2::{
             check_n64_major_geometry, check_slice, fitq2_marker_tile_bytes, is_low_fitq2_marker,
@@ -479,32 +479,25 @@ pub fn plan_dense_projection(
         .and_then(|v| v.checked_add(output_signs_bytes))
         .context("FITQ 2.0 dense resident extent overflow")?;
 
-    // Bounded per-block streaming scratch: never a full-matrix host copy.
-    let tile_block_scratch = match tile_transform {
-        DenseTileTransform::Plain8LaneOrder => match side {
-            // One N128 strip (`128 * local_k`) assembled from 16-row reads (`16 * local_k`).
-            TrellisSide::Output => 128usize
-                .checked_mul(local_k)
-                .and_then(|dst| dst.checked_add(16usize.checked_mul(local_k)?))
-                .context("FITQ 2.0 plain8 strip scratch overflow")?,
-            // One (K128, N128) block (`128 * 128`) + 16-row x 128-col read strip (`2048`).
-            TrellisSide::Input => 128 * 128 + 16 * 128,
-        },
-        DenseTileTransform::Planar
-        | DenseTileTransform::Fq4StagedOrder
-        | DenseTileTransform::Fq6StagedOrder => {
-            // One 64-tile (K128 x N128) or 8-tile row read + transform buffer (`<= 24 KiB`).
-            64usize
-                .checked_mul(tbytes)
-                .and_then(|b| b.checked_mul(2))
-                .context("FITQ 2.0 packed strip scratch overflow")?
-        }
-    };
-    let sign_scratch = sign_bitset_bytes(n)?
-        .max(sign_bitset_bytes(k)?)
-        .checked_add(output_signs_bytes.max(input_signs_bytes))
-        .context("FITQ 2.0 sign scratch overflow")?;
-    let transient_staging_bytes = tile_block_scratch.max(sign_scratch).max(row_scales_bytes);
+    // Bounded per-block streaming scratch plus one live unpacked `sign_in` entry:
+    // never a full-matrix host copy.
+    let (read_scratch, work_scratch) = dense_projection_scratch_bounds(
+        tile_transform,
+        side,
+        local_k,
+        tbytes,
+        row_scales_bytes,
+        output_signs_bytes,
+        sign_bitset_bytes(k)?,
+        sign_bitset_bytes(n)?,
+    )?;
+    let sign_cache_entry = k
+        .checked_mul(2)
+        .context("FITQ 2.0 dense sign cache extent overflow")?;
+    let transient_staging_bytes = read_scratch
+        .checked_add(work_scratch)
+        .and_then(|v| v.checked_add(sign_cache_entry))
+        .context("FITQ 2.0 dense transient staging overflow")?;
 
     let stem = record_name
         .strip_suffix(".weight")
@@ -757,6 +750,124 @@ impl RoutedLayerStaging {
         );
         Ok(())
     }
+}
+
+/// Canonical maximum single chunk size when streaming zero-copy `Kind::Exact` tensors.
+///
+/// Shared between planner transient accounting ([`resident_accounting`]) and the
+/// runtime streaming loader (`cuteafd_daemon_shared::shared::fitq2_staging`).
+pub const EXACT_STREAM_CHUNK_BYTES: usize = 4 << 20;
+
+fn dense_projection_scratch_bounds(
+    tile_transform: DenseTileTransform,
+    side: TrellisSide,
+    local_k: usize,
+    tile_bytes: usize,
+    row_scales_bytes: usize,
+    output_signs_bytes: usize,
+    in_bits_bytes: usize,
+    out_bits_bytes: usize,
+) -> Result<(usize, usize)> {
+    let (tile_read_bytes, tile_work_bytes) = match tile_transform {
+        DenseTileTransform::Plain8LaneOrder => match side {
+            // One N128 strip (`128 * local_k`) assembled from 16-row reads (`16 * local_k`).
+            TrellisSide::Output => (
+                16usize
+                    .checked_mul(local_k)
+                    .context("FITQ 2.0 plain8 read strip overflow")?,
+                128usize
+                    .checked_mul(local_k)
+                    .context("FITQ 2.0 plain8 work strip overflow")?,
+            ),
+            // One (K128, N128) block (`128 * 128`) + 16-row x 128-col read strip (`2048`).
+            TrellisSide::Input => (16 * 128, 128 * 128),
+        },
+        DenseTileTransform::Planar
+        | DenseTileTransform::Fq4StagedOrder
+        | DenseTileTransform::Fq6StagedOrder => {
+            let eight_tiles = 8usize
+                .checked_mul(tile_bytes)
+                .context("FITQ 2.0 packed read strip overflow")?;
+            let work_tiles = match side {
+                TrellisSide::Output => eight_tiles,
+                TrellisSide::Input => 64usize
+                    .checked_mul(tile_bytes)
+                    .context("FITQ 2.0 packed work block overflow")?,
+            };
+            (eight_tiles, work_tiles)
+        }
+    };
+    let read_scratch = tile_read_bytes
+        .max(row_scales_bytes)
+        .max(in_bits_bytes)
+        .max(out_bits_bytes);
+    let work_scratch = tile_work_bytes.max(output_signs_bytes);
+    Ok((read_scratch, work_scratch))
+}
+
+fn peak_live_sign_cache_bytes<'a>(records: &[(&'a str, usize)]) -> Result<usize> {
+    let mut remaining = BTreeMap::<&'a str, usize>::new();
+    for &(key, _) in records {
+        *remaining.entry(key).or_default() += 1;
+    }
+    let mut live = BTreeMap::<&'a str, usize>::new();
+    let mut live_bytes = 0usize;
+    let mut peak_bytes = 0usize;
+    for &(key, global_k) in records {
+        if !live.contains_key(key) {
+            let entry_bytes = global_k
+                .checked_mul(2)
+                .context("FITQ 2.0 sign cache extent overflow")?;
+            live.insert(key, entry_bytes);
+            live_bytes = live_bytes
+                .checked_add(entry_bytes)
+                .context("FITQ 2.0 live sign cache bytes overflow")?;
+            peak_bytes = peak_bytes.max(live_bytes);
+        }
+        let rem = remaining.get_mut(key).expect("counted sign_in key");
+        *rem -= 1;
+        if *rem == 0 {
+            if let Some(entry_bytes) = live.remove(key) {
+                live_bytes -= entry_bytes;
+            }
+        }
+    }
+    Ok(peak_bytes)
+}
+
+/// Exact peak transient host staging bytes across a batch of dense projections sharing
+/// one bounded scratch (`max_read + max_work`) and one post-last-use-evicting sign cache.
+pub fn dense_batch_peak_transient_bytes(dense: &[DenseProjectionStaging]) -> Result<u64> {
+    if dense.is_empty() {
+        return Ok(0);
+    }
+    let mut max_read = 0usize;
+    let mut max_work = 0usize;
+    let mut sign_uses = Vec::with_capacity(dense.len());
+    for d in dense {
+        let in_bits = usize::try_from(d.in_signs_part.byte_length)
+            .context("FITQ 2.0 dense in_signs extent overflow")?;
+        let out_bits = usize::try_from(d.out_signs_part.byte_length)
+            .context("FITQ 2.0 dense out_signs extent overflow")?;
+        let (read_scratch, work_scratch) = dense_projection_scratch_bounds(
+            d.tile_transform,
+            d.side,
+            d.local_shape[1],
+            d.tile_bytes,
+            d.row_scales_bytes,
+            d.output_signs_bytes,
+            in_bits,
+            out_bits,
+        )?;
+        max_read = max_read.max(read_scratch);
+        max_work = max_work.max(work_scratch);
+        sign_uses.push((d.sign_in_record.as_str(), d.global_shape[1]));
+    }
+    let peak_signs = peak_live_sign_cache_bytes(&sign_uses)?;
+    Ok(max_read
+        .checked_add(max_work)
+        .and_then(|v| v.checked_add(peak_signs))
+        .context("FITQ 2.0 dense batch transient staging overflow")? as u64)
 }
 
 /// Active non-quantized (`Kind::Exact`) tensor staged zero-copy into device/host storage.
@@ -1186,7 +1297,6 @@ pub fn plan_routed_layer_staging(
     // Pass 2: build per-projection streaming source -> arena destination descriptors.
     let mut projections = Vec::with_capacity(experts * kinds_len);
     let mut matrix_bytes = MatrixBytes::default();
-    let mut transient_expert_staging_bytes = 0u64;
 
     let mut push_proj = |expert: usize,
                          kind: RoutedProjectionKind,
@@ -1263,10 +1373,6 @@ pub fn plan_routed_layer_staging(
             input_signs: input_signs_bytes as u64,
             output_signs: output_signs_bytes as u64,
         })?;
-        // Bounded transient staging for one projection: expert tile buffer + 1 k16 row read strip.
-        let one_row = (local_n / 16) * tier.tile_bytes;
-        let proj_transient = (tiles_bytes + one_row) as u64;
-        transient_expert_staging_bytes = transient_expert_staging_bytes.max(proj_transient);
 
         projections.push(RoutedProjectionSource {
             record_name: record_name.to_owned(),
@@ -1404,6 +1510,32 @@ pub fn plan_routed_layer_staging(
         }
     }
 
+    // Exact peak transient staging: bounded shared scratch (`max_read + max_work`)
+    // plus peak simultaneously live `SignUnpackCache` entries under post-last-use eviction.
+    let mut max_read = 0usize;
+    let mut max_work = 0usize;
+    let mut sign_uses = Vec::with_capacity(projections.len());
+    for proj in &projections {
+        let one_row = (proj.local_shape[0] / 16) * proj.tile_bytes;
+        let in_bits = usize::try_from(proj.in_signs_part.byte_length)
+            .context("FITQ 2.0 routed in_signs extent overflow")?;
+        let out_bits = usize::try_from(proj.out_signs_part.byte_length)
+            .context("FITQ 2.0 routed out_signs extent overflow")?;
+        max_read = max_read
+            .max(one_row)
+            .max(proj.row_scales_bytes)
+            .max(in_bits)
+            .max(out_bits);
+        max_work = max_work.max(proj.tiles_bytes).max(proj.output_signs_bytes);
+        sign_uses.push((proj.sign_in_record.as_str(), proj.global_shape[1]));
+    }
+    let peak_sign_bytes = peak_live_sign_cache_bytes(&sign_uses)?;
+    let transient_expert_staging_bytes = max_read
+        .checked_add(max_work)
+        .and_then(|v| v.checked_add(peak_sign_bytes))
+        .context("FITQ 2.0 routed transient staging overflow")?
+        as u64;
+
     let total_rotation_arena_bytes =
         (gate_suh_bytes + up_suh_bytes + down_svh_bytes + inter_rot_bytes) as u64;
     let unique_rotation_bytes = matrix_bytes
@@ -1537,6 +1669,9 @@ pub fn resident_accounting(
     let mut acc = ResidentAccounting::default();
     for t in exact {
         add(&mut acc.exact_bytes, t.part.byte_length)?;
+        acc.peak_transient_staging_bytes = acc
+            .peak_transient_staging_bytes
+            .max(t.part.byte_length.min(EXACT_STREAM_CHUNK_BYTES as u64));
     }
     if !dense.is_empty() {
         let layout = dense_staging_arena_layout("fitq2/dense", dense)?;
@@ -1546,6 +1681,9 @@ pub fn resident_accounting(
                 .peak_transient_staging_bytes
                 .max(d.transient_staging_bytes as u64);
         }
+        acc.peak_transient_staging_bytes = acc
+            .peak_transient_staging_bytes
+            .max(dense_batch_peak_transient_bytes(dense)?);
         acc.dense_arena_alignment_bytes = layout.padding_bytes() as u64;
         ensure!(
             layout.payload_bytes() as u64 == acc.dense_matrix_bytes.total()?,
@@ -2202,6 +2340,50 @@ mod tests {
         ]))
         .is_err());
         assert!(fitq2_routed_pair(&BTreeSet::from([FITQ_FQ2, 4])).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn exact_only_resident_accounting_tracks_bounded_stream_chunk_peak() -> Result<()> {
+        let make_exact = |name: &str, bytes: u64| ExactTensorStaging {
+            record_name: name.to_owned(),
+            layer: -1,
+            role: "norm".to_owned(),
+            dtype: DType::Bf16,
+            shape: vec![(bytes / 2) as usize],
+            part: PhysicalPart {
+                shard: "model.safetensors".to_owned(),
+                tensor_name: name.to_owned(),
+                byte_offset: 0,
+                byte_length: bytes,
+            },
+        };
+
+        // 1. Small exact-only plan: peak transient equals largest exact tensor (never 0!).
+        let small = [
+            make_exact("model.norm.weight", 512),
+            make_exact("model.embed_scale", 4096),
+        ];
+        let small_acc = resident_accounting(&small, &[], &[])?;
+        assert_eq!(small_acc.exact_bytes, 512 + 4096);
+        assert_eq!(small_acc.total_resident_bytes, 512 + 4096);
+        assert_eq!(small_acc.other_bytes, 0);
+        assert_eq!(small_acc.peak_transient_staging_bytes, 4096);
+
+        // 2. Large exact-only plan exceeding `EXACT_STREAM_CHUNK_BYTES`: capped at canonical 4 MiB.
+        let large_bytes = EXACT_STREAM_CHUNK_BYTES as u64 + 8192;
+        let large = [
+            make_exact("model.norm.weight", 512),
+            make_exact("model.embed_tokens.weight", large_bytes),
+        ];
+        let large_acc = resident_accounting(&large, &[], &[])?;
+        assert_eq!(large_acc.exact_bytes, 512 + large_bytes);
+        assert_eq!(large_acc.total_resident_bytes, 512 + large_bytes);
+        assert_eq!(large_acc.other_bytes, 0);
+        assert_eq!(
+            large_acc.peak_transient_staging_bytes,
+            EXACT_STREAM_CHUNK_BYTES as u64
+        );
         Ok(())
     }
 }
