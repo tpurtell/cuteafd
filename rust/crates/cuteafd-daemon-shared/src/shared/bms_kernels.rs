@@ -800,6 +800,46 @@ fn compact_list(
     Ok(PreparedList { offsets, staged: i32::try_from(staged)?, launched: i32::try_from(launched)? })
 }
 
+/// Single-rank prefill with a separate immutable metadata bank per wave.
+/// The step owner uploads both groups once alongside its other row tables.
+/// No copy, reservation or host fence is needed at the per-layer sites.
+pub struct WaveSeals {
+    bank: Buffer,
+    groups: [PreparedList; 2],
+}
+
+impl WaveSeals {
+    pub fn prepare(plan: &PrefillSealer, bank: Buffer, slots: usize, pool_pages: usize,
+        rows: usize) -> Result<(Self, Vec<u8>)> {
+        ensure!(!bank.ptr.is_null() && (bank.ptr as usize) % std::mem::align_of::<i32>() == 0,
+            "BMS wave seal bank null or misaligned");
+        let pages = SealPages::Whole { pool_rows: KV_BMS_SEAL_ROWS };
+        let mut bytes = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let [before, after] = plan.lists();
+        let mut group = |list: &[BmsSeal]| compact_list(&mut bytes, list, bank.bytes, &pages, slots,
+            Some(i64::try_from(pool_pages)?), rows, &mut seen);
+        Ok((Self { bank, groups: [group(before)?, group(after)?] }, bytes))
+    }
+
+    /// # Safety
+    /// Upload the exact bytes returned by prepare to the reserved bank before
+    /// any layer. Keep it immutable through the last layer on this stream.
+    /// The planes must match the programs, slots, pool and launch bounds used
+    /// at preparation and stay live through execution on the same device.
+    pub unsafe fn around_attention(&self, programs: &SealPrograms<'_>, planes: Vec<SealPlane>,
+        stride: i64, stream: *mut c_void, attention: impl FnOnce() -> Result<()>) -> Result<()> {
+        let launch = |list: PreparedList| {
+            // SAFETY: compact_list checked the arrays, caller owns the ordered bank and planes.
+            unsafe { launch_seal_planes(&programs.staging, &programs.from_rows,
+                std::slice::from_ref(&planes), list.arrays(self.bank), list.staged, list.launched, stride, stream) }
+        };
+        launch(self.groups[0])?;
+        attention()?;
+        launch(self.groups[1])
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreparedState { Idle, Issuing, Poisoned }
 

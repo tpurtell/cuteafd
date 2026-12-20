@@ -13,6 +13,7 @@ use super::{
     weights::RankWeights,
 };
 use crate::shared::{
+    bms_kernels::{bind_seals, staging_slot_stride, SealOwner, SealPrograms},
     launch_grid::Fp8QuantizeGrid,
     memory::{
         Tag,
@@ -189,19 +190,22 @@ struct PackedSegment {
 struct BmsAttention<'a> {
     writer: bms_post::Writer<'a>,
     reader: bms_reader::Reader<'a>,
+    seals: SealPrograms<'a>,
 }
 
 impl<'a> BmsAttention<'a> {
-    fn load(programs: &'a Programs<'a>, layout: cuteafd_core::GqaBmsKvLayout) -> Result<Self> {
+    fn load(device: Device<'a>, programs: &'a Programs<'a>, layout: cuteafd_core::GqaBmsKvLayout) -> Result<Self> {
         Ok(Self {
             writer: bms_post::Writer::load(programs, layout)?,
             reader: bms_reader::Reader::load(programs, layout)?,
+            seals: bind_seals(device, programs, "ergo", layout.program_suffix(),
+                SealOwner::Rows { layout, kv_heads: 8, k_dim: 128, v_dim: 128 })?,
         })
     }
 
     /// # Safety
     /// Keep the rank, cache, wave and uploaded bank alive on this stream
-    /// until both launches finish. The step must belong to this writer.
+    /// until all launches finish. The step must belong to this writer.
     unsafe fn launch(
         &self,
         writer: &bms_post::Batch,
@@ -228,11 +232,21 @@ impl<'a> BmsAttention<'a> {
         };
         // Check even the reader's device and output before mutating KV.
         self.reader.validate(&reader)?;
-        // SAFETY: upload rejects seal-dependent steps and aliased pages.
-        // The reader consumes exactly the preceding writer's open rows.
+        ensure!(writer.pages == step.pool_pages, "Ergo BMS seal pool differs from step");
+        let prepared = step.seals.as_ref().map(|seals| -> Result<_> {
+            let planes = self.seals.owner.layer_planes(writer.staging.ptr, writer.launch_rows.ptr, &[writer.post.cache])?;
+            Ok((seals, planes, staging_slot_stride(writer.bank)?))
+        }).transpose()?;
+        // SAFETY: upload checked unique writable pages and both seal groups.
+        // The validated writer owns this layer's staging, pool and packed
+        // rows through the reader and final seal, all on one rank stream.
         unsafe {
             self.writer.launch(writer, stream)?;
-            self.reader.launch(&reader, stream)
+            match prepared {
+                Some((seals, planes, stride)) => seals.around_attention(&self.seals, planes, stride,
+                    stream, || self.reader.launch(&reader, stream)),
+                None => self.reader.launch(&reader, stream),
+            }
         }
     }
 }
@@ -349,7 +363,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
                     && step.decode_rows <= cuteafd_core::KV_BMS_SEAL_ROWS
                     && step.stride <= physical_pages,
                     "Ergo BMS requires eager exact TP1 attention without speculation");
-                Some(ranks[0].device().run(|| BmsAttention::load(&programs[0], layout))?)
+                Some(ranks[0].device().run(|| BmsAttention::load(ranks[0].stream.device, &programs[0], layout))?)
             }
             None => {
                 if ranks.len() == 2 {
@@ -2447,7 +2461,7 @@ mod tests {
     use cuteafd_transport::ExpertV2SourceKind;
 
     #[test]
-    fn bms_open_page_attention_uses_uploaded_packed_and_decode_tables() -> anyhow::Result<()> {
+    fn bms_attention_orders_packed_seals_and_guards_decode() -> anyhow::Result<()> {
         use super::*;
         use cuteafd_core::GqaRowServingLayout::{I4m, I8, I8I4m};
         use cuteafd_loader_ergo::families::ergo::{cache::ErgoCacheLayout, lane::LanePlanes};
@@ -2459,6 +2473,8 @@ mod tests {
             "../../../../cuteafd-ffi/tests/fixtures/ergo_bms_post_sm120.json"))?;
         entries.extend(serde_json::from_str::<Vec<serde_json::Value>>(include_str!(
             "../../../../cuteafd-ffi/tests/fixtures/ergo_bms_reader_sm120.json"))?);
+        entries.extend(serde_json::from_str::<Vec<serde_json::Value>>(include_str!(
+            "../../../../cuteafd-ffi/tests/fixtures/ergo_bms_seal_sm120.json"))?);
         fixture.register_programs(&library, &entries)?;
         fixture.accept_program_launches(&library)?;
         let programs = library.programs()?.with_manifest_value(serde_json::json!({"programs":entries}))?;
@@ -2474,14 +2490,14 @@ mod tests {
             let cache = RankCache::allocate(device, &cfg, &layout, 2, 4)?;
             let tables = cuteafd_loader_ergo::placement::families::ergo::step_tables(128, 64, 256, 1, &layout)?;
             let storage = StepStorage::allocate(device, tables, stream.raw)?;
-            let kernels = BmsAttention::load(&programs, cache.bms_layout(tables.staging, 4)?.unwrap())?;
+            let kernels = BmsAttention::load(device, &programs, cache.bms_layout(tables.staging, 4)?.unwrap())?;
             let a = Sequence { slot: 1, start: 0, rows: 2, pages: &[3], call_end: None };
             let b = Sequence { slot: 0, rows: 1, pages: &[1], ..a };
             let build = |seqs: &[Sequence<'_>], prefill| {
                 Metadata::build(&tables, seqs, cache.layout_ring_rows(), 2, 4, 256, prefill)
             };
             for invalid in [
-                build(&[Sequence { rows: 64, ..a }], true)?,
+                build(&[Sequence { rows: 65, pages: &[3, 2], ..a }], true)?,
                 build(&[a, Sequence { pages: a.pages, ..b }], true)?,
                 build(&[Sequence { start: 64, pages: &[0, 3], ..a }], true)?,
             ] {
@@ -2489,14 +2505,31 @@ mod tests {
             }
             let completing = build(&[Sequence { start: 63, ..b }], false)?;
             assert!(storage.upload(tables.decode_bank(), &completing, stream.raw).is_err());
-            for prefill in [true, false] {
+            // A resumed member finishes from staging. The second member
+            // seals its interior page from launch rows starting at row one.
+            let interior = Sequence { rows: 64, call_end: Some(65), ..b };
+            let final_page = Sequence { start: 63, rows: 1, ..a };
+            for (prefill, members, order) in [
+                (true, [a, b], vec![0, 2]),
+                (false, [a, b], vec![0, 2]),
+                (true, [final_page, interior], vec![0, 5, 2, 4]),
+                (true, [Sequence { call_end: Some(96), ..final_page }, interior], vec![0, 4, 5, 2]),
+            ] {
                 let bank = if prefill { 0 } else { tables.decode_bank() };
-                let metadata = build(&[a, b], prefill)?;
+                let metadata = build(&members, prefill)?;
                 let step = storage.upload(bank, &metadata, stream.raw)?.unwrap();
-                let mut data = [0u8; 48];
-                stream.copy_d2h(&mut data, view(step.page_table, 0, 48)?)?;
-                assert_eq!(data, [3i32,-1,-1,-1,3,-1,-1,-1,1,-1,-1,-1]
-                    .into_iter().flat_map(i32::to_ne_bytes).collect::<Vec<_>>().as_slice());
+                let rows = metadata.rows() as u64;
+                if step.seals.is_none() {
+                    let mut data = [0u8; 48];
+                    stream.copy_d2h(&mut data, view(step.page_table, 0, 48)?)?;
+                    assert_eq!(data, [3i32,-1,-1,-1,3,-1,-1,-1,1,-1,-1,-1]
+                        .into_iter().flat_map(i32::to_ne_bytes).collect::<Vec<_>>().as_slice());
+                } else {
+                    let mut data = [0u8; 16];
+                    stream.copy_d2h(&mut data, view(storage.plane(bank, "prefill_seals")?, 0, 16)?)?;
+                    let pairs = if order[1] == 5 { [1i32, 1, 1, 3] } else { [1, 3, 1, 1] };
+                    assert_eq!(data, pairs.into_iter().flat_map(i32::to_le_bytes).collect::<Vec<_>>().as_slice());
+                }
                 let post = cuteafd_ffi::ergo::QkvPostBatch {
                     rows: metadata.rows(), qkv: lane.plane("qkv", 0)?,
                     q_weight: lane.plane("hidden", 0)?, k_weight: lane.plane("residual", 0)?,
@@ -2513,13 +2546,19 @@ mod tests {
                     kernels.launch(&writer, &step, lane.plane("attention", 0)?, stream.raw)?;
                 }
                 let launches = fixture.program_launches(&library)?;
-                assert_eq!(launches.len(), 2);
-                let (post, read) = (&launches[0], &launches[1]);
-                let bank_stride = layout.staging.unwrap().slot_bytes()? as u64 / 2;
                 let index = u32::from(full == I8I4m);
-                assert_eq!((post.index, read.index), (index, index + 2));
-                assert_eq!(post.scalars, [3, bank_stride, if prefill { writer.bank.channels as u64 } else { 0 }]);
-                assert_eq!(read.scalars, [3, 4, bank_stride]);
+                let expected = order.iter().map(|&op| op + if op < 4 { index } else { 2 * index }).collect::<Vec<_>>();
+                assert_eq!(launches.iter().map(|p| p.index).collect::<Vec<_>>(), expected);
+                let post = &launches[0];
+                let read = &launches[order.iter().position(|&op| op == 2).unwrap()];
+                let bank_stride = layout.staging.unwrap().slot_bytes()? as u64 / 2;
+                assert_eq!(post.scalars, [rows, bank_stride, if prefill { writer.bank.channels as u64 } else { 0 }]);
+                assert_eq!(read.scalars, [rows, 4, bank_stride]);
+                for (offset, (&op, seal)) in order.iter().zip(&launches).filter(|(op, _)| **op >= 4).enumerate() {
+                    let list = storage.plane(bank, "prefill_seals")?.ptr as usize + offset * 8;
+                    assert_eq!(seal.ptrs, [post.ptrs[if op == 4 { 9 } else { 11 }], post.ptrs[8], list, list + 4]);
+                    assert_eq!(seal.scalars, if op == 4 { vec![bank_stride, 4, 1] } else { vec![4, 1] });
+                }
                 assert_eq!(read.ptrs[3], storage.plane(bank, "page_table")?.ptr as usize);
                 for (write, query) in [(7,0), (8,1), (3,2), (9,5), (10,6), (11,7)] {
                     assert_eq!(post.ptrs[write], read.ptrs[query]);
