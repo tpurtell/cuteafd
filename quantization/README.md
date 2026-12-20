@@ -26,7 +26,7 @@ Everything is in `quantization/mcq/`; tests are `quantization/tests/test_mcq_*.p
 | `writer.py`, `file_layout.py`, `mc_package.py`, `plain.py`, `naming.py` | Package files and layout, MC format records, plain packages, names |
 | `reply_ref.py` | The reply-reference sidecar (encode-side sums and the stand-alone pass) |
 | `verify.py`, `fitq_reference.py` | Verification from the packed bytes |
-| `fitq2.py`, `fitq2_verify.py` | FITQ 2.0 packages (`codebook = "fitq2"`, `core_code = "fq6"`): the upstream safetensors container plus `cuteafd.json`, written from the encoder's 2.0 records; `verify-fitq2` |
+| `fitq2.py`, `fitq2_verify.py` | FITQ 2.0 packages (`codebook = "fitq2"`, `core_code = "fq6"`): the upstream safetensors container plus `cuteafd.json`, written from the encoder's 2.0 records; `verify-fitq2`. Named `<Model>-FITQ2-<bpw>bpw` for a mix of codes (mean expert bits, `3bpw`, `2.75bpw`, `1.5bpw`) or `<Model>-FITQ2-K<width>` for one code (`K4`, `K1.25`, `K0.5`); never `-MC` or `-REFIT` |
 | `publish.py`, `hub_lfs.py`, `hub_requirements.py`, `postpublish_inputs.py`, `mc_postpublish.py`, `release.py` | HTTP LFS publication, SparkNest stage and import, the one-command release |
 
 ## The recipe

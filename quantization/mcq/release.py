@@ -7,7 +7,7 @@ resumes after a crash at any point:
 
 1. ``card``: the approved card becomes the package's ``README.md`` (front matter: ``library_name: cuteafd``,
    ``base_model``, ``license``, tags ``exl3`` and ``mixture-of-experts``, or for a FITQ 2.0 package (``cuteafd.json``)
-   ``fitq`` and ``mixture-of-experts`` with ``base_model`` its source repository and a ``<Model>-FITQ-K<width>`` name;
+   ``fitq`` and ``mixture-of-experts`` with ``base_model`` its source repository and a ``<Model>-FITQ2-K<width>`` or ``<Model>-FITQ2-<bpw>bpw`` name;
    the source's license file, ``LICENSE`` or
    ``LICENSE.<ext>`` such as NemoChonk's ``LICENSE.md``, is a regular, non-empty package file). A different
    ``README.md`` already there is refused.
@@ -183,9 +183,8 @@ def check_card(card, package=None, name=None):
     if name is not None:
         from . import naming
         import re
-        if not re.fullmatch(re.escape(naming.model_name(source["repo"])) + r"-FITQ-K[0-9P]+(?:-[0-9P]+M[0-9P]+)?",
-                            name):
-            raise Refused(f"a FITQ 2.0 package is named <Model>-FITQ-K<width> (no -MC): {name!r}")
+        if not re.fullmatch(naming.fitq2_name_pattern(naming.model_name(source["repo"])), name):
+            raise Refused(f"a FITQ 2.0 package is named <Model>-FITQ2-K<width> or <Model>-FITQ2-<bpw>bpw (no -MC): {name!r}")
 
 
 def tree(path):

@@ -804,7 +804,7 @@ def main(argv=None):
     parser.add_argument("--recipe", type=Path, help="every command but publish and postpublish-inputs")
     parser.add_argument("--root", type=Path, help="this run's journal, scratch, corpus and receipts (every command but "
                                                   "verify-fitq2)")
-    parser.add_argument("--name", help="verify-fitq2: the package's expected name (<Model>-FITQ-K<width>)")
+    parser.add_argument("--name", help="verify-fitq2: the package's expected name (<Model>-FITQ2-K<width> or <Model>-FITQ2-<bpw>bpw)")
     parser.add_argument("--sample", type=int, default=2, help="verify-fitq2: records decoded per code")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--gpu-share", type=float, default=profiles.GPU_SHARE,

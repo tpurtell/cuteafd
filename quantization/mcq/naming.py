@@ -9,8 +9,12 @@ codebook is FITQp, spelled ``FITQp`` (TJ, CuteAFD #797): ``Qwen4-35B-A3B-FITQp-K
 ``<Model>`` is the source repository's name without a ``-BF16`` suffix. A package whose scales were refitted to its
 codes (#780, a pass with ``refit_scales``) adds ``-REFIT`` after the width: ``Qwen4-35B-A3B-MUL1-K2-REFIT-MC``. FITQ
 always refits and says nothing.
-A FITQ 2.0 package (codebook ``fitq2``, #1030) is a plain FITQ 2.0 checkpoint with its core quantized in place: no MC
-views, so no ``-MC``, and the token ``FITQ`` (TJ #33515): ``Qwen4-35B-A3B-FITQ-K4``, a mix ``-FITQ-K3-4M3P25``.
+A FITQ 2.0 package (codebook ``fitq2``, #1030) is a plain FITQ 2.0 checkpoint with its core quantized in place: one
+fq6 core, no MC views and no refit pair, so never ``-MC`` and never ``-REFIT``, and the token ``FITQ2`` (TJ #34195,
+#34217, replacing #33515). A package that mixes codes is named by its mean expert bits per weight, ``<Model>-FITQ2-<bpw>bpw``
+(``Qwen4-35B-A3B-FITQ2-3bpw``, ``-FITQ2-1.5bpw``, ``-FITQ2-0.75bpw``, ``NemoChonk-Flash-422B-A24B-Preview-FITQ2-2.75bpw``);
+a single-code package is ``<Model>-FITQ2-K<width>`` (``-FITQ2-K4``, ``-FITQ2-K1.25``, ``-FITQ2-K0.5``). Both use the decimal
+form (``.``, no ``P``, no trailing zeros). The older codebooks keep their names.
 The same name is the package directory under the recipe's ``output`` and the repository under
 ``ORGANIZATION``.
 """
@@ -22,7 +26,7 @@ import re
 ORGANIZATION = "wrldsuksgo2mars"
 _PRECISION = re.compile(r"-bf16$", re.IGNORECASE)
 _SAFE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-_TOKENS = {"fitq": "FITQp", "fitq2": "FITQ"}   # a codebook's name token where it is not the upper-cased codebook
+_TOKENS = {"fitq": "FITQp", "fitq2": "FITQ2"}   # a codebook's name token where it is not the upper-cased codebook
 _PLAIN_ONLY = {"fitq2"}       # codebooks whose packages are never MC and never a refit pair
 
 
@@ -55,8 +59,33 @@ def width_tag(bits):
     return str(bits) if type(bits) is int else str(bits).replace(".", "p")
 
 
+# A FITQ 2.0 number in a name: decimal, no trailing zeros, not zero.
+_NUMBER = r"(?=[0-9.]*[1-9])[0-9]+(?:\.[0-9]*[1-9])?"
+FITQ2_SUFFIX = rf"-FITQ2-(?:K{_NUMBER}|{_NUMBER}bpw)"
+
+
+def fitq2_name_pattern(model):
+    """The regex of a FITQ 2.0 package name for ``model``: ``-FITQ2-K<width>`` or ``-FITQ2-<bpw>bpw``."""
+    return re.escape(model) + FITQ2_SUFFIX
+
+
+def _decimal(bits):
+    """``bits`` as a name states it: ``3`` -> ``"3"``, ``2.75`` -> ``"2.75"``, ``1.5`` -> ``"1.5"``."""
+    if type(bits) not in (int, float) or not 0 < bits < math.inf:
+        raise ValueError(f"invalid codebook or expert width {bits!r}")
+    text = str(int(bits)) if float(bits).is_integer() else repr(float(bits))
+    if "e" in text:
+        raise ValueError(f"invalid codebook or expert width {bits!r}")
+    return text
+
+
 def package_name(source_repo, codebook, expert_bits, *, mc, refit=False, widths=None):
     """``expert_bits``: the width, or with ``widths`` (the lower, the upper) the mean."""
+    if codebook == "fitq2":
+        if mc or refit:
+            raise ValueError("a fitq2 package has no MC views and no refit pair")
+        number = _decimal(expert_bits)
+        return f"{model_name(source_repo)}-FITQ2-" + (f"K{number}" if widths is None else f"{number}bpw")
     if not re.fullmatch(r"[a-z0-9]+", codebook) or not is_mean(expert_bits):
         raise ValueError(f"invalid codebook {codebook!r} or expert width {expert_bits!r}")
     if codebook in _PLAIN_ONLY and (mc or refit):

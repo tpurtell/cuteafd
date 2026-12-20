@@ -4,6 +4,7 @@ The encoder side (the fork's 2.0 writer, C2 #1035) does not exist yet: these tes
 ``LinearRecord``s in 2.0 layout (random streams, which every code decodes) and check what lands on disk.
 """
 import hashlib
+import re
 import json
 from pathlib import Path
 import struct
@@ -385,24 +386,49 @@ def test_reply_ref_goes_in_the_addendum(tmp_path):
 
 
 def test_names_and_release_checks(tmp_path):
-    assert naming.package_name("Qwen/Qwen4-35B-A3B", "fitq2", 4, mc=False) == "Qwen4-35B-A3B-FITQ-K4"
-    assert naming.package_name("zai-org/GLM-5.3-Flash-BF16", "fitq2", 3.25, mc=False,
-                               widths=(3, 4)) == "GLM-5.3-Flash-FITQ-K3-4M3P25"
+    for repo, bits, widths, name in (
+            ("Qwen/Qwen4-35B-A3B", 4, None, "Qwen4-35B-A3B-FITQ2-K4"),
+            ("Qwen/Qwen4-35B-A3B", 1.25, None, "Qwen4-35B-A3B-FITQ2-K1.25"),
+            ("Qwen/Qwen4-35B-A3B", 0.5, None, "Qwen4-35B-A3B-FITQ2-K0.5"),
+            ("Qwen/Qwen4-35B-A3B", 3, (2, 4), "Qwen4-35B-A3B-FITQ2-3bpw"),
+            ("Qwen/Qwen4-35B-A3B", 1.5, (1, 2), "Qwen4-35B-A3B-FITQ2-1.5bpw"),
+            ("Qwen/Qwen4-35B-A3B", 0.75, (0.5, 1), "Qwen4-35B-A3B-FITQ2-0.75bpw"),
+            ("org/NemoChonk-Flash-422B-A24B-Preview-BF16", 2.75, (2, 3),
+             "NemoChonk-Flash-422B-A24B-Preview-FITQ2-2.75bpw")):
+        assert naming.package_name(repo, "fitq2", bits, mc=False, widths=widths) == name
     with pytest.raises(ValueError, match="no MC views"):
         naming.package_name("Qwen/Qwen4-35B-A3B", "fitq2", 4, mc=True)
-    output, _, _ = write(tmp_path, small_plan(), directory="Model-FITQ-K4")
-    assert fitq2_verify.verify(output, name="Model-FITQ-K4")["name"] == "Model-FITQ-K4"
-    with pytest.raises(fitq2_verify.Problems, match="package name"):
-        fitq2_verify.verify(output, name="Model-FITQ-K4-MC")
+    with pytest.raises(ValueError, match="no MC views"):
+        naming.package_name("Qwen/Qwen4-35B-A3B", "fitq2", 4, mc=False, refit=True)
+    for bad in (0, -1, float("nan"), float("inf"), True, "2.5", None, 1e-7):
+        with pytest.raises(ValueError, match="invalid codebook or expert width"):
+            naming.package_name("Qwen/Qwen4-35B-A3B", "fitq2", bad, mc=False, widths=(1, 2))
+    good = ("Model-FITQ2-K4", "Model-FITQ2-K1.25", "Model-FITQ2-K0.5", "Model-FITQ2-3bpw", "Model-FITQ2-2.75bpw",
+            "Model-FITQ2-1.5bpw", "Model-FITQ2-0.75bpw")
+    refused = ("Model-FITQ2-K4-MC", "Model-FITQ2-3bpw-MC", "Model-FITQ2-K4-REFIT", "Model-FITQ-K4", "Model-FITQ-K3-4M3P25",
+               "Model-FITQ2-K2P5", "Model-FITQ2-K1.50", "Model-FITQ2-2.50bpw", "Model-FITQ2-3.bpw", "Model-FITQ2-.5bpw",
+               "Model-FITQ2-0bpw", "Model-FITQ2-K0", "Model-FITQ2-bpw", "Model-FITQ2-3", "Model-FITQ2-3BPW",
+               "Model-FITQ2-1.5.5bpw", "Model-FITQp-K4")
+    output, _, _ = write(tmp_path, small_plan(), directory="Model-FITQ2-K4")
+    for name in good:
+        assert re.fullmatch(naming.fitq2_name_pattern("Model"), name), name
+    for name in refused:
+        assert not re.fullmatch(naming.fitq2_name_pattern("Model"), name), name
+        with pytest.raises(fitq2_verify.Problems, match="package name"):
+            fitq2_verify.verify(output, name=name)
+    assert fitq2_verify.verify(output, name="Model-FITQ2-K4")["name"] == "Model-FITQ2-K4"
+    assert fitq2_verify.verify(output, name="Model-FITQ2-2.75bpw")["name"] == "Model-FITQ2-2.75bpw"
     card = tmp_path / "card.md"
     front = "---\nlibrary_name: cuteafd\nbase_model: {base}\nlicense: apache-2.0\ntags:\n{tags}---\n"
     card.write_text(front.format(base=SOURCE[0], tags="- fitq\n- mixture-of-experts\n"))
-    release.check_card(card, output, "Model-FITQ-K4")
-    with pytest.raises(release.Refused, match="no -MC"):
-        release.check_card(card, output, "Model-FITQ-K4-MC")
+    release.check_card(card, output, "Model-FITQ2-K4")
+    release.check_card(card, output, "Model-FITQ2-0.75bpw")
+    for name in refused:
+        with pytest.raises(release.Refused, match="no -MC"):
+            release.check_card(card, output, name)
     card.write_text(front.format(base="org/Other", tags="- fitq\n- mixture-of-experts\n"))
     with pytest.raises(release.Refused, match="base_model"):
-        release.check_card(card, output, "Model-FITQ-K4")
+        release.check_card(card, output, "Model-FITQ2-K4")
     card.write_text(front.format(base=SOURCE[0], tags="- exl3\n- mixture-of-experts\n"))
     with pytest.raises(release.Refused, match="fitq"):
         release.check_card(card, output)
@@ -520,7 +546,7 @@ def test_recipe_core_code_and_package_names(tmp_path):
     assert cli.Recipe.load(recipe(tmp_path, extra='core_code = "plain8"')).core_code == "plain8"
     source = SimpleNamespace(repo="Qwen/Qwen4-35B-A3B", revision="r")
     rows = cli.packages(loaded, source, tmp_path / "root")
-    assert [row.name for row in rows] == ["Qwen4-35B-A3B-FITQ-K4"]
+    assert [row.name for row in rows] == ["Qwen4-35B-A3B-FITQ2-K4"]
     with pytest.raises(RuntimeError, match="FITQ 2.0 encoder"):
         rows[0].codec()
     for bad, match in ((dict(widths="[6]"), "core_widths"), (dict(extra='rotation = "wide"'), "rotation 128"),
@@ -530,15 +556,15 @@ def test_recipe_core_code_and_package_names(tmp_path):
         with pytest.raises(ValueError, match=match):
             cli.Recipe.load(recipe(tmp_path, **bad))
     mixed = cli.Recipe.load(recipe(tmp_path, extra="expert_widths = [3, 4]\nexpert_target = 3.25"))
-    assert [row.name for row in cli.packages(mixed, source, tmp_path / "root")] == ["Qwen4-35B-A3B-FITQ-K3-4M3P25"]
+    assert [row.name for row in cli.packages(mixed, source, tmp_path / "root")] == ["Qwen4-35B-A3B-FITQ2-3.25bpw"]
 
 
 def test_verify_fitq2_command(tmp_path, capsys):
     from mcq import cli
-    output, _, _ = write(tmp_path, small_plan(), directory="Model-FITQ-K4")
-    cli.main(["verify-fitq2", str(output), "--name", "Model-FITQ-K4", "--sample", "1"])
+    output, _, _ = write(tmp_path, small_plan(), directory="Model-FITQ2-K4")
+    cli.main(["verify-fitq2", str(output), "--name", "Model-FITQ2-K4", "--sample", "1"])
     report = json.loads(capsys.readouterr().out)
-    assert report["status"] == "passed" and report["name"] == "Model-FITQ-K4"
+    assert report["status"] == "passed" and report["name"] == "Model-FITQ2-K4"
 
 
 # Review #3620's refusals.
@@ -553,7 +579,7 @@ def remanifest(output, mutate):
 
 
 def test_release_refuses_a_fitq2_addendum_without_a_source(tmp_path):
-    output, _, _ = write(tmp_path, small_plan(), directory="Model-FITQ-K4")
+    output, _, _ = write(tmp_path, small_plan(), directory="Model-FITQ2-K4")
     card = tmp_path / "card.md"
     card.write_text("---\nlibrary_name: cuteafd\nbase_model: org/Model-BF16\nlicense: apache-2.0\ntags:\n- exl3\n"
                     "- mixture-of-experts\n---\n")
@@ -564,7 +590,7 @@ def test_release_refuses_a_fitq2_addendum_without_a_source(tmp_path):
                    dict(repo=SOURCE[0], revision=""), dict(repo=SOURCE[0], revision=7)):
         path.write_text(json.dumps(dict(document, source=source)))
         with pytest.raises(release.Refused, match="no source.repo"):
-            release.check_card(card, output, "Model-FITQ-K4")
+            release.check_card(card, output, "Model-FITQ2-K4")
     path.write_text(json.dumps({k: v for k, v in document.items() if k != "source"}))
     with pytest.raises(release.Refused, match="no source.repo"):
         release.fitq2_source(output)

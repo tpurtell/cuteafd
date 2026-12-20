@@ -393,10 +393,10 @@ def _reply_ref_header(check, path, entry):
 
 
 def _name(check, name, source_repo):
-    """``<Model>-FITQ-K<width>`` or a mix's ``<Model>-FITQ-K<lo>-<hi>M<mean>``; no ``-MC``, no ``-REFIT``."""
+    """``<Model>-FITQ2-K<width>`` or a mix's ``<Model>-FITQ2-<bpw>bpw``; no ``-MC``, no ``-REFIT``."""
     model = naming.model_name(source_repo)
-    match = re.fullmatch(re.escape(model) + r"-FITQ-K([0-9P]+(?:-[0-9P]+M[0-9P]+)?)", name)
-    check(match is not None, f"package name {name!r} is not {model}-FITQ-K<width> (or a mix's -K<lo>-<hi>M<mean>)")
+    match = re.fullmatch(naming.fitq2_name_pattern(model), name)
+    check(match is not None, f"package name {name!r} is not {model}-FITQ2-K<width> (or a mix's -FITQ2-<bpw>bpw)")
     return name
 
 
