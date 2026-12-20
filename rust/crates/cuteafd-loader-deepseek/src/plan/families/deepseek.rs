@@ -440,7 +440,7 @@ fn exl3_target_tiers(checkpoint: &Checkpoint) -> Option<Vec<usize>> {
                 Some("w3" | "up_proj") => V41Exl3ProjectionKind::Up,
                 _ => V41Exl3ProjectionKind::Gate,
             },
-            bits: module.bits, codebook: module.codebook, 
+            bits: module.bits, codebook: module.codebook,
             input_features: module.input_features, output_features: module.output_features });
     }
     if modules.is_empty() { return None; }

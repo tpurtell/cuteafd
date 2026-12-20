@@ -1041,6 +1041,9 @@ fn validate_manifest(specs: [&ProgramSpec; 3], g: DenseTrellisGeometry, codebook
     let input = &specs[0].geometry;
     let core = &specs[1].geometry;
     let output = &specs[2].geometry;
+    if ![input, core, output].into_iter().all(rotates_in_128) {
+        return Err(DenseTrellisError::Invalid(ROTATION_REFUSED));
+    }
     if !matching_rotated_dtype(input, core)
         || input["features"].as_u64() != Some(g.input as u64) || input["input_dtype"].as_str() != Some(g.input_dtype.name())
         || output["features"].as_u64() != Some(g.output as u64) || output["output_dtype"].as_str() != Some(g.output_dtype.name())
@@ -1078,6 +1081,9 @@ pub fn validate_static_manifest(specs: [&ProgramSpec; 3], g: DenseTrellisGeometr
     let input = &specs[0].geometry;
     let core = &specs[1].geometry;
     let output = &specs[2].geometry;
+    if ![input, core, output].into_iter().all(rotates_in_128) {
+        return Err(DenseTrellisError::Invalid(ROTATION_REFUSED));
+    }
     if !matching_rotated_dtype(input, core)
         || core["input_dtype"].as_str() != Some("bf16")
         || input["features"].as_u64() != Some(g.input as u64)
@@ -1106,6 +1112,9 @@ fn validate_fused_manifest(spec: &ProgramSpec, g: DenseTrellisGeometry, codebook
     if g.bits != 8 || !(matches!(codebook, "mcg" | "mul1") || fitq_codebook(codebook, 8))
         || g.input_dtype != TrellisDType::Bf16 {
         return Err(DenseTrellisError::Invalid("fused K8 geometry/codebook"));
+    }
+    if !rotates_in_128(&spec.geometry) || spec.geometry.get("prerotated_input").is_some() {
+        return Err(DenseTrellisError::Invalid(ROTATION_REFUSED));
     }
     let compiled_rows = spec.capacity_rows as usize;
     if !(1..=TRELLIS_PARTIAL_ROWS).contains(&compiled_rows) {
@@ -2130,6 +2139,71 @@ mod tests {
         assert!(validate_manifest([&s[0], &s[1], &s[2]], g, "mcg", g.workspace().unwrap()).is_err());
     }
     #[test]
+    fn input_rotations_other_than_128_are_refused_on_selected_programs() {
+        let g = geometry();
+        let refused = |r: Result<()>| matches!(r, Err(DenseTrellisError::Invalid(m)) if m == ROTATION_REFUSED);
+        for index in 0..3 {
+            let mut s = specs(g);
+            s[index].geometry["rotation"] = json!(128);
+            assert!(validate_manifest([&s[0], &s[1], &s[2]], g, "mcg", g.workspace().unwrap()).is_ok(), "{index}");
+            for rotation in [json!(2048), json!(256), json!("128"), json!(-1)] {
+                s[index].geometry["rotation"] = rotation.clone();
+                assert!(refused(validate_manifest([&s[0], &s[1], &s[2]], g, "mcg", g.workspace().unwrap())),
+                    "{index} {rotation}");
+            }
+        }
+        // A wide fused K8 program has the 128 program's ABI; its geometry alone tells them apart.
+        let g8 = DenseTrellisGeometry { input: 4096, output: 512, bits: 8, side: 1, rows: 64,
+            input_dtype: TrellisDType::Bf16, output_dtype: TrellisDType::Bf16 };
+        let cap = TRELLIS_PARTIAL_ROWS;
+        let mut fused = ProgramSpec {
+            name: "dense_trellis_k6_trellis_fixture_fitq_plain8_k8_fused".into(),
+            pointers: FUSED_EGRESS.iter().map(|s| s.to_string()).collect(), scalar_kinds: b"ii".to_vec(),
+            scratch: HashMap::from([("scratch".into(), fused_scratch_bytes(cap, 4096, 512).unwrap() as u64)]),
+            capacity_rows: cap as u32,
+            geometry: json!({"abi_version": 1, "fused_transform": true, "input_features": 4096, "output_features": 512,
+                "bits": 8, "codebook": "fitq_plain8", "sharded_side": 1, "max_rows": cap, "split_k_blocks": 8,
+                "splits": 4, "input_dtype": "bf16", "output_dtype": "bf16", "ctas_per_sm": 4, "exact_row_cap": cap,
+                "decode_route_thresholds": []}),
+        };
+        assert_eq!(validate_fused_manifest(&fused, g8, "fitq_plain8").unwrap(), cap);
+        for (key, value) in [("rotation", json!(4096)), ("rotation", json!(null)), ("prerotated_input", json!(true))] {
+            let mut wide = fused.clone();
+            wide.geometry[key] = value.clone();
+            assert!(matches!(validate_fused_manifest(&wide, g8, "fitq_plain8"),
+                Err(DenseTrellisError::Invalid(m)) if m == ROTATION_REFUSED), "{key} {value}");
+        }
+        fused.geometry["rotation"] = json!(128);
+        assert_eq!(validate_fused_manifest(&fused, g8, "fitq_plain8").unwrap(), cap);
+    }
+    #[test]
+    fn wide_only_row_policies_are_refused_not_matched() {
+        let row = |rotation: Option<serde_json::Value>, native_input: &str| {
+            let mut p = json!({"shape": "glmf_kda_o", "input_features": 4096, "output_features": 4096,
+                "sharded_side": 1, "bits": 8, "codebook": "fitq_plain8",
+                "native_program": "trellis_glmf_kda_o_fitq_plain8_k8", "native_input": native_input,
+                "output_program": "trellis_output_n4096_bf16",
+                "fused_program": "trellis_glmf_kda_o_fitq_plain8_k8_fused"});
+            if let Some(rotation) = rotation { p["rotation"] = rotation; }
+            p
+        };
+        let select = |rows: Vec<serde_json::Value>| DenseTrellisPolicy::from_geometry_metadata(
+            &json!({"abi_version": 1, "row_policies": rows}), 4096, 4096, 1, 8, "fitq_plain8");
+        // Omitted means 128, as does an explicit 128.
+        assert!(select(vec![row(None, "trellis_input_k4096_bf16")]).is_ok());
+        assert!(select(vec![row(Some(json!(128)), "trellis_input_k4096_bf16")]).is_ok());
+        // An otherwise valid policy of a wide input is refused when a 128 request selects it.
+        for rotation in [json!(4096), json!(2048), json!(512), json!("4096"), json!(null)] {
+            let lone = select(vec![row(Some(rotation.clone()), "trellis_input_k4096_r4096_bf16")]);
+            assert!(matches!(lone, Err(DenseTrellisError::Invalid(m)) if m == ROTATION_REFUSED), "{rotation}");
+            assert!(matches!(DenseTrellisPolicy::parse(&row(Some(rotation.clone()), "in")),
+                Err(DenseTrellisError::Invalid(m)) if m == ROTATION_REFUSED), "{rotation}");
+        }
+        // Beside its 128 twin a wide policy is never silently skipped.
+        assert!(select(vec![row(None, "trellis_input_k4096_bf16"),
+            row(Some(json!(4096)), "trellis_input_k4096_r4096_bf16")]).is_err());
+    }
+    #[test]
     fn stale_packages_and_bad_geometry_fail_before_launch() {
         let g = geometry();
         for key in ["abi_version", "bits", "rotation_count", "splits", "sharded_side"] {
@@ -2267,6 +2341,14 @@ mod tests {
     }
 }
 
+/// Whether a row policy or program geometry rotates its input in 128-wide blocks: no `rotation` key (the default)
+/// or `rotation: 128`. CuteAFD runs 128-wide input rotations only; any other width, or a malformed one, is refused
+/// (a wider input program has the same pointer and scalar ABI but computes another rotation).
+fn rotates_in_128(geometry: &serde_json::Value) -> bool {
+    geometry.get("rotation").is_none_or(|value| value.as_u64() == Some(128))
+}
+const ROTATION_REFUSED: &str = "input rotation other than 128 (CuteAFD runs 128-wide input rotations only; technical limit)";
+
 /// Validated package policy, not a model-name-based routing heuristic.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DenseTrellisPolicy {
@@ -2299,6 +2381,7 @@ impl DenseTrellisPolicy {
             fused_program: opt_text("fused_program")?,
             fused_f32_program: opt_text("fused_f32_program")?,
             a8_program: opt_text("a8_program")? };
+        if !rotates_in_128(value) { return Err(DenseTrellisError::Invalid(ROTATION_REFUSED)); }
         policy.validate()?;
         Ok(policy)
     }
@@ -2448,6 +2531,7 @@ struct A8Route<'a> { program: Program<'a>, max_rows: usize, scratch: usize }
 fn validate_a8_manifest(spec: &ProgramSpec, policy: &DenseTrellisPolicy) -> Result<usize> {
     let geom = &spec.geometry;
     let rows = spec.capacity_rows as usize;
+    if !rotates_in_128(geom) { return Err(DenseTrellisError::Invalid(ROTATION_REFUSED)); }
     if !(1..=4096).contains(&rows)
         || !fitq_codebook(&policy.codebook, policy.bits)
         || spec.scalar_kinds.as_slice() != b"ii"
@@ -4710,6 +4794,20 @@ mod a8_tests {
         let mut empty = row("fitq_q4k6", 6, 1, false);
         empty["a8_program"] = json!("");
         assert!(DenseTrellisPolicy::parse(&empty).is_err());
+    }
+
+    #[test]
+    fn package_a8_refuses_a_program_rotating_other_than_128() {
+        let policy = row("fitq_q4k6", 6, 1, true);
+        let mut entry = a8_entry(&policy, 4096);
+        entry["geometry"]["rotation"] = json!(128);
+        assert!(validate_package_a8(&manifest(policy.clone(), vec![entry.clone()]), 4096, 1024, 1, 6, "fitq_q4k6", 64)
+            .unwrap().is_some());
+        for rotation in [json!(4096), json!(256), json!("128")] {
+            entry["geometry"]["rotation"] = rotation.clone();
+            assert!(matches!(validate_package_a8(&manifest(policy.clone(), vec![entry.clone()]), 4096, 1024, 1, 6,
+                "fitq_q4k6", 64), Err(DenseTrellisError::Invalid(m)) if m == ROTATION_REFUSED), "{rotation}");
+        }
     }
 
     #[test]
