@@ -1,6 +1,8 @@
 //! Rank-local projection and mathematical chain. The shared scheduler owns
 //! transport, rank-ordered reductions, cache slots and row workspaces; this
 //! object never resolves a new program or allocates a new buffer in a round.
+use crate::shared::dense_trellis::mul1_prefill::{self, Mul1Prefill, Mul1PrefillScratch};
+use cuteafd_transport::ExpertV2SourceKind;
 use super::weights::{Layer, Projection as Weight, RankWeights};
 use crate::shared::{
     dense_trellis::{self, CoreWeights, Projection, ProjectionLayout, ProjectionScratch},
@@ -171,6 +173,7 @@ pub struct RankCore<'a> {
     narrow: F32Bf16Narrow<'a>,
     trellis: BTreeMap<(ProjectionKey, ProjectionOutput), Projection<'a>>,
     projection_scratch: Option<ProjectionScratch<'a>>,
+    prefill: Option<Mul1Prefill<'a>>,
     fp8: Fp8Projections<'a>,
     fp8_f32: Fp8Projections<'a>,
     fp8_head: Option<Fp8Projections<'a>>,
@@ -322,7 +325,7 @@ impl<'a> RankCore<'a> {
                 "Ergo compact projection ({k},{n},{side},{bits}) requires a native row-independent route"
             );
             let mut layout = ProjectionLayout::new(&program.program, capacity)?;
-            layout.rows = rows;
+            layout.rows = admitted.chain_rows();
             match &mut projection_layout {
                 Some(layouts) => layouts.merge(&layout)?,
                 None => projection_layout = Some(layout),
@@ -363,6 +366,7 @@ impl<'a> RankCore<'a> {
                 narrow,
                 trellis,
                 projection_scratch: None,
+                prefill: None,
                 fp8,
                 fp8_f32,
                 fp8_head,
@@ -387,6 +391,14 @@ impl<'a> RankCore<'a> {
         sliding: KvLayout,
     ) -> Result<()> {
         device.run(|| {
+            if let Some(owner) = admitted.prefill() {
+                ensure!(ranks == 1 && owner.sms == device.library.sm_count()?,
+                    "Ergo prefill owner does not match the physical TP1 device");
+                let names = owner.programs();
+                let (loaded, _) = programs.load_matching(|name| name.strip_prefix(mul1_prefill::PREFIX)
+                    .is_some_and(|stem| names.contains(stem)))?;
+                ensure!(loaded == names.len(), "Ergo target MUL1 prefill package incomplete");
+            }
             Self::bind(
                 programs, device, cfg, global, rank, ranks, admitted, full, sliding,
             )
@@ -422,6 +434,11 @@ impl<'a> RankCore<'a> {
             core.projection_scratch = layout
                 .map(|s| s.allocate(device, Tag::workspace("ergo/native-projection")))
                 .transpose()?;
+            core.prefill = admitted.prefill().map(|owner| {
+                ensure!(ranks == 1 && owner.capacity == core.rows, "Ergo target prefill rank geometry");
+                let scratch = Mul1PrefillScratch::allocate(device, owner, Tag::workspace("ergo/mul1-prefill"))?;
+                Mul1Prefill::new(programs, scratch)
+            }).transpose()?;
             core.fp8_scratch = (fp8_bytes > 0)
                 .then(|| Allocation::new(device, fp8_bytes, Tag::workspace("ergo/native-fp8")))
                 .transpose()?;
@@ -517,8 +534,10 @@ impl<'a> RankCore<'a> {
 
     /// The last rank's head uses F32 output. TP2 K-split projection IDs yield raw
     /// F32 partials. No H128/svh or narrowing occurs until reduce() has both.
+    #[allow(clippy::too_many_arguments)]
     pub fn project(
         &self,
+        kind: ExpertV2SourceKind,
         weights: &RankWeights<'_>,
         layer: usize,
         id: ProjectionId,
@@ -612,6 +631,18 @@ impl<'a> RankCore<'a> {
             Weight::Trellis(w) => {
                 ensure!(w.shape == [n, k], "Ergo trellis weight geometry");
                 ensure!(live.is_null(), "Ergo static trellis core has no zero-waste route (refusing exact-row fallback)");
+                if let (ExpertV2SourceKind::Prefill, Some(owner)) = (kind, &self.prefill) {
+                    use cuteafd_loader_placement::formats::mul1_prefill::{Output, Precision};
+                    ensure!(id != ProjectionId::Head && dtype == ProjectionOutput::Bf16,
+                        "Ergo prefill requires a TP1 body projection");
+                    let dense = mul1_prefill::matrix(w, Output::Bf16).context("Ergo MUL1 prefill geometry")?;
+                    if owner.runs(dense, rows) {
+                        // SAFETY: bound_stream serializes all waves using this rank's
+                        // owner. Lane activations and weights live until the drain.
+                        return unsafe { owner.launch(dense, rows, x, w, out, stream) };
+                    }
+                    ensure!(owner.precision() == Precision::A16, "Ergo A8 prefill cannot fall back to the chain");
+                }
                 let (p, scratch) = self.trellis(w, dtype)?;
                 if id.partial(self.ranks) {
                     p.core_into(rows, x, w, scratch, out, stream)

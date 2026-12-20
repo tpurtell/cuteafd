@@ -837,6 +837,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
     #[allow(clippy::too_many_arguments)]
     fn enqueue_attention(
         r: &Rank<'a>,
+        kind: ExpertV2SourceKind,
         cache: &RankCache<'a>,
         layer: usize,
         wave: usize,
@@ -862,7 +863,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
             r.raw(),
         )?;
         r.core
-            .project(&r.weights, layer, ProjectionId::Qkv, rows, norm, qkv, r.raw())?;
+            .project(kind, &r.weights, layer, ProjectionId::Qkv, rows, norm, qkv, r.raw())?;
         let kv = cache.layer(layer)?;
         let post = r.core.qkv_post(
             &r.weights,
@@ -957,9 +958,9 @@ impl<'r, 'a> Mounted<'r, 'a> {
         draft.taps.cast(self.library, plane, index, r.p("residual", wave)?, rows, r.raw())
     }
     fn attn(&mut self, layer: usize, wave: usize) -> Result<()> {
-        let (rows, bank, shared, segments) = {
+        let (rows, bank, shared, segments, kind) = {
             let work = self.work(wave)?;
-            (work.rows, work.bank, work.shared_table, work.segments.clone())
+            (work.rows, work.bank, work.shared_table, work.segments.clone(), work.kind)
         };
         let decode_bank = self.step.decode_bank();
         let home = self.ranks.len() - 1;
@@ -971,6 +972,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
                 self.tap(r, layer, wave, rows, bank)?;
                 Self::enqueue_attention(
                     r,
+                    kind,
                     &self.caches[0],
                     layer,
                     wave,
@@ -984,6 +986,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
                     full,
                 )?;
                 r.core.project(
+                    kind,
                     &r.weights,
                     layer,
                     ProjectionId::AttentionOut,
@@ -1011,6 +1014,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
                 }
                 Self::enqueue_attention(
                     r,
+                    kind,
                     &self.caches[i],
                     layer,
                     wave,
@@ -1024,6 +1028,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
                     full,
                 )?;
                 r.core.project(
+                    kind,
                     &r.weights,
                     layer,
                     ProjectionId::AttentionOut,
@@ -1130,7 +1135,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
     /// `normed_ready`: this rank's `send` wrote the FFN pre-norm of this wave's residual into
     /// `normed` (the router input) and no section ran since ([`FfnPreNorm::reusable`]), so the
     /// shared expert reads it as is. Otherwise recompute it: `normed` is shared by every wave.
-    fn enqueue_ffn_frontend(r: &Rank<'a>, layer: usize, wave: usize, rows: usize, up: ProjectionId,
+    fn enqueue_ffn_frontend(r: &Rank<'a>, kind: ExpertV2SourceKind, layer: usize, wave: usize, rows: usize, up: ProjectionId,
         normed_ready: bool) -> Result<()> {
         let normed = r.p("normed", wave)?;
         let act = r.p("shared_up", wave)?;
@@ -1138,20 +1143,22 @@ impl<'r, 'a> Mounted<'r, 'a> {
             normed_ready,
             || r.core.pre_norm(&r.weights, layer, Branch::Ffn, rows, r.p("residual", wave)?, normed, r.raw()),
             || {
-                r.core.project(&r.weights, layer, up, rows, normed, act, r.raw())?;
+                r.core.project(kind, &r.weights, layer, up, rows, normed, act, r.raw())?;
                 r.core.relu_squared(rows, up, act, r.raw())
             },
         )
     }
 
     fn dense(&mut self, layer: usize, wave: usize) -> Result<()> {
-        let rows = self.work(wave)?.rows;
+        let work = self.work(wave)?;
+        let (rows, kind) = (work.rows, work.kind);
         if self.ranks.len() == 1 {
             let r = &self.ranks[0];
             return self.segment(0, layer, wave, Section::DenseFfn, || {
-                Self::enqueue_ffn_frontend(r, layer, wave, rows, ProjectionId::DenseUp, false)?;
+                Self::enqueue_ffn_frontend(r, kind, layer, wave, rows, ProjectionId::DenseUp, false)?;
                 let out = r.p("shared_out", wave)?;
                 r.core.project(
+                    kind,
                     &r.weights,
                     layer,
                     ProjectionId::DenseDown,
@@ -1174,8 +1181,9 @@ impl<'r, 'a> Mounted<'r, 'a> {
         }
         for (i, r) in self.ranks.iter().enumerate() {
             self.segment(i, layer, wave, Section::DenseProduce, || {
-                Self::enqueue_ffn_frontend(r, layer, wave, rows, ProjectionId::DenseUp, false)?;
+                Self::enqueue_ffn_frontend(r, kind, layer, wave, rows, ProjectionId::DenseUp, false)?;
                 r.core.project(
+                    kind,
                     &r.weights,
                     layer,
                     ProjectionId::DenseDown,
@@ -1349,8 +1357,9 @@ impl<'r, 'a> Mounted<'r, 'a> {
         let shared = if self.ranks.len() == 1 {
             let r = &self.ranks[0];
             self.segment(0, layer, wave, Section::SharedFfn, || {
-                Self::enqueue_ffn_frontend(r, layer, wave, rows, ProjectionId::SharedUp, normed_ready)?;
+                Self::enqueue_ffn_frontend(r, kind, layer, wave, rows, ProjectionId::SharedUp, normed_ready)?;
                 r.core.project(
+                    kind,
                     &r.weights,
                     layer,
                     ProjectionId::SharedDown,
@@ -1364,9 +1373,10 @@ impl<'r, 'a> Mounted<'r, 'a> {
         } else {
             for (i, r) in self.ranks.iter().enumerate() {
                 self.segment(i, layer, wave, Section::SharedProduce, || {
-                    Self::enqueue_ffn_frontend(r, layer, wave, rows, ProjectionId::SharedUp,
+                    Self::enqueue_ffn_frontend(r, kind, layer, wave, rows, ProjectionId::SharedUp,
                         normed_ready && i == self.spark)?;
                     r.core.project(
+                        kind,
                         &r.weights,
                         layer,
                         ProjectionId::SharedDown,
@@ -1466,7 +1476,8 @@ impl<'r, 'a> Mounted<'r, 'a> {
             (1..=self.onboarded).contains(&layer),
             "Ergo local routed layer outside mounted arena"
         );
-        let rows = self.work(wave)?.rows;
+        let work = self.work(wave)?;
+        let (rows, kind) = (work.rows, work.kind);
         if self.ranks.len() == 1 {
             let r = &self.ranks[0];
             let (rank_regions, row_map) = self.local_tables().local_tables(rows, 1, 0)?;
@@ -1484,8 +1495,9 @@ impl<'r, 'a> Mounted<'r, 'a> {
                 .as_ref()
                 .context("Ergo local combine absent")?;
             return self.segment(0, layer, wave, Section::LocalMoe, || {
-                Self::enqueue_ffn_frontend(r, layer, wave, rows, ProjectionId::SharedUp, false)?;
+                Self::enqueue_ffn_frontend(r, kind, layer, wave, rows, ProjectionId::SharedUp, false)?;
                 r.core.project(
+                    kind,
                     &r.weights,
                     layer,
                     ProjectionId::SharedDown,
@@ -1532,8 +1544,9 @@ impl<'r, 'a> Mounted<'r, 'a> {
 
         for (i, r) in self.ranks.iter().enumerate() {
             self.segment(i, layer, wave, Section::SharedProduce, || {
-                Self::enqueue_ffn_frontend(r, layer, wave, rows, ProjectionId::SharedUp, false)?;
+                Self::enqueue_ffn_frontend(r, kind, layer, wave, rows, ProjectionId::SharedUp, false)?;
                 r.core.project(
+                    kind,
                     &r.weights,
                     layer,
                     ProjectionId::SharedDown,
@@ -1762,6 +1775,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
             r.core
                 .final_norm(&r.weights, compute_rows, residual, norm, r.raw())?;
             r.core.project(
+                ExpertV2SourceKind::Decode,
                 &r.weights,
                 0,
                 ProjectionId::Head,
@@ -2177,7 +2191,7 @@ impl<'a> Execution<'a> for Mounted<'_, 'a> {
                 device_id,
                 ..Default::default()
             };
-            r.core.project(&r.weights, 0, ProjectionId::Head, count, x, out, r.raw())?;
+            r.core.project(ExpertV2SourceKind::Decode, &r.weights, 0, ProjectionId::Head, count, x, out, r.raw())?;
         }
         Ok(())
     }

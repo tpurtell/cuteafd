@@ -1009,6 +1009,7 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
     let (max_sequences, prefix) = golden_prefix_setup(!args.resume_at.is_empty());
 
     let req = RuntimeRequest {
+        target_prefill: None,
         snapshot: &args.snapshot,
         native_lib: &native_lib,
         manifest: &args.manifest,

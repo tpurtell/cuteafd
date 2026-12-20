@@ -882,6 +882,11 @@ impl<'a> ProductionInput<'a> {
                 })
                 .collect::<Vec<_>>();
             admitted.validate_native_owners(&actual, unit_rows)?;
+            if let Some(owner) = admitted.prefill() {
+                if gpus != 1 || owner.capacity != unit_rows || admitted.head_rows != decode_rows_usize {
+                    return Err(invalid("Ergo MUL1 prefill differs from TP1 unit or decode capacity"));
+                }
+            }
         }
         let exchange = if pair {
             Some(tp2_exchange_bytes(cfg, unit_rows).map_err(anyhow_refusal)? as u64)
@@ -1088,6 +1093,14 @@ impl<'a> ProductionInput<'a> {
                     .owners.values().map(|&b| b as u64).collect();
                 components.extend(request_list_tail(&format!("ergo.projections.{gpu}"), location,
                     Lifetime::RESIDENT, requests, maximum_pages)?);
+            }
+            if let Some(owner) = projections[gpu].prefill() {
+                for (name, bytes) in owner.bytes().map_err(anyhow_refusal)? {
+                    components.extend(device_buffer(
+                        format!("ergo.projections.{gpu}.{name}"), location, bytes as u64,
+                        Lifetime::RESIDENT, Category::Workspace, "Ergo MUL1 target prefill", maximum_pages,
+                    )?);
+                }
             }
             let native = &projections[gpu].native_programs;
             if native.fp8_scratch_bytes > 0 {

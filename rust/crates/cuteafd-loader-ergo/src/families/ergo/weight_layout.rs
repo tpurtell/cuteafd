@@ -11,7 +11,10 @@ use super::{
     ErgoConfig,
 };
 use cuteafd_loader_io::{formats::dense_trellis::TrellisSide};
-use cuteafd_loader_placement::{formats::trellis_core::CoreWeightLayout};
+use cuteafd_loader_placement::formats::{
+    trellis_core::CoreWeightLayout,
+    mul1_prefill::{self, Dense, Output, OwnerLayout, Precision},
+};
 use cuteafd_loader_placement::placement::planner::EmbeddingHome;
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
@@ -494,6 +497,7 @@ impl NativeRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RankProjections {
+    prefill: Option<OwnerLayout>,
     pub programs: BTreeMap<(ProjectionKey, ProjectionOutput), usize>,
     pub scratch: Option<cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout>,
     pub trellis_programs: Vec<String>,
@@ -505,9 +509,22 @@ pub struct RankProjections {
 }
 
 impl RankProjections {
+    pub fn prefill(&self) -> Option<&OwnerLayout> { self.prefill.as_ref() }
+
+    pub fn chain_rows(&self) -> usize {
+        match self.prefill.as_ref().map(|owner| owner.precision) {
+            Some(Precision::A8) => self.head_rows,
+            _ => self.native_rows,
+        }
+    }
+
+
     pub fn include_native_programs(&self, programs: &mut cuteafd_loader_placement::placement::inventory::ProgramSet) {
         programs.names.extend(self.native_programs.programs.iter().cloned());
         programs.names.extend(self.trellis_programs.iter().cloned());
+        if let Some(owner) = &self.prefill {
+            programs.names.extend(owner.programs().into_iter().map(|name| format!("dense_trellis_k6_{name}")));
+        }
         programs.names.sort();
         programs.names.dedup();
     }
@@ -572,6 +589,26 @@ pub fn projections_with_manifest_for_decode_rows(
     decode_rows: usize,
     manifest: Option<&cuteafd_loader_placement::placement::inventory::ProgramsManifest>,
 ) -> Result<Vec<RankProjections>> {
+    projections_for_target(cfg, core, ranks, rows, decode_rows, manifest, None)
+}
+
+/// The private qualification path uses the installed package and the actual
+/// rank's SM count. No default launch or decode policy selects this owner.
+pub struct TargetPrefill<'a> {
+    pub sms: usize,
+    pub precision: Precision,
+    pub package: &'a serde_json::Value,
+}
+
+pub fn projections_for_target(
+    cfg: &ErgoConfig,
+    core: &CoreInventory,
+    ranks: usize,
+    rows: usize,
+    decode_rows: usize,
+    manifest: Option<&cuteafd_loader_placement::placement::inventory::ProgramsManifest>,
+    target: Option<TargetPrefill<'_>>,
+) -> Result<Vec<RankProjections>> {
     use cuteafd_loader_placement::{placement::planner::native_attention::NativeProgram, placement::planner::native_attention::NativePrograms};
     ensure!(
         rows > 0 && rows <= i32::MAX as usize,
@@ -583,8 +620,13 @@ pub fn projections_with_manifest_for_decode_rows(
         super::lane::MAX_DECODE_ROWS
     );
     let head_rows = rows.min(decode_rows);
+    let mut body = Vec::new();
+    if target.is_some() {
+        ensure!(ranks == 1 && core.complete(cfg), "Ergo MUL1 prefill requires a compact TP1 target");
+    }
     let mut out = vec![
         RankProjections {
+            prefill: None,
             programs: BTreeMap::new(),
             scratch: None,
             trellis_programs: Vec::new(),
@@ -605,6 +647,12 @@ pub fn projections_with_manifest_for_decode_rows(
                 out[rank].native.push(NativeRequest::new(weight.clone()));
             }
             for weight in layout.core.values() {
+                if target.is_some() {
+                    ensure!(weight.codebook == cuteafd_loader_io::Exl3Codebook::Mul1 && weight.rotation == 128
+                        && matches!(weight.bits, 6 | 8) && weight.side == TrellisSide::Output && weight.ranks == 1,
+                        "{}: Ergo target prefill requires TP1 MUL1 K6/K8 over H128", weight.stem);
+                    body.push(Dense::new(weight.shape[1], weight.shape[0], weight.bits, 1, Output::Bf16)?);
+                }
                 let dtype = if weight.side == TrellisSide::Input {
                     ProjectionOutput::F32
                 } else {
@@ -618,6 +666,15 @@ pub fn projections_with_manifest_for_decode_rows(
         }
     }
     let global = GlobalLayout::new(cfg, core)?;
+    if let Some(target) = target {
+        let owner = OwnerLayout::new(body, rows, target.sms, target.precision)?;
+        ensure!(mul1_prefill::package_has(target.package, &owner), "Ergo target requires SM120 MUL1 prefill exports");
+        out[0].prefill = Some(owner);
+        // The head is added separately below. Only A8 covers every body
+        // prefill row. A16 still needs full capacity on the static chain.
+        let chain_rows = out[0].chain_rows();
+        for capacity in out[0].programs.values_mut() { *capacity = chain_rows; }
+    }
     // Plain official BF16 heads use the global.head arena slot. Their execution
     // still requires the same ordered BF16->F32 projection on the last rank.
     let plain_head = (global.head_bf16 != 0).then(|| NativeLayout {
@@ -684,7 +741,7 @@ pub fn projections_with_manifest_for_decode_rows(
             }
             let mut layout =
                 cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout::new_static(k, n, program_rows)?;
-            layout.rows = rows;
+            layout.rows = rank.chain_rows();
             match &mut merged {
                 Some(m) => m.merge(&layout)?,
                 None => merged = Some(layout),
@@ -912,4 +969,47 @@ mod tests {
         assert!(LayerLayout::ranks_with_spark_home(&cfg, routed, 1, &core, 1).is_err());
         Ok(())
     }
+}
+
+#[test]
+#[ignore = "reads installed Ergo MC K6/K8 headers via CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
+fn installed_ergo_mul1_prefill_is_tp1_body_only() -> Result<()> {
+    use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
+    use mul1_prefill::{COUNTERS, ROUTE_MIN_ROWS, SCRATCH};
+    let snapshot = std::path::PathBuf::from(std::env::var("CUTEAFD_DEPLOYMENT_TEST_HF_HOME")?)
+        .join("hub/models--wrldsuksgo2mars--Ergo-EXL3-K4-MC/snapshots/d3406adb334406347a1360670d5501c3f89fb84d");
+    let abi: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../cuteafd-daemon-shared/src/shared/dense_trellis/v41_core_abi.json"
+    ))?;
+    let package = serde_json::json!({"families": {"dense_trellis_k6": {
+        "v41_programs": abi.as_object().unwrap().keys().collect::<Vec<_>>()
+    }}});
+    for view in [CoreView::K6Compact, CoreView::K8Compact] {
+        let checkpoint = Checkpoint::open_view(&CheckpointView::select(&snapshot, view)?)?;
+        let cfg = ErgoConfig::from_hf(&checkpoint.config)?;
+        let core = CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
+        let rows = ROUTE_MIN_ROWS;
+        let decode = 64;
+        let qualified = |ranks, precision, package| projections_for_target(&cfg, &core,
+            ranks, rows, decode, None, Some(TargetPrefill { sms: 188, precision, package }));
+        let base = projections_with_manifest_for_decode_rows(&cfg, &core, 1, rows, decode, None)?.remove(0);
+        let a8 = qualified(1, Precision::A8, &package)?.remove(0);
+        let a16 = qualified(1, Precision::A16, &package)?.remove(0);
+        assert!(qualified(2, Precision::A8, &package).is_err());
+        assert!(qualified(1, Precision::A8, &serde_json::Value::Null).is_err());
+        assert!(base.prefill().is_none());
+        assert_eq!(a16.programs, base.programs);
+        assert_eq!(a16.scratch, base.scratch);
+        assert_eq!(a8.chain_rows(), decode);
+        assert!(a8.programs.values().all(|&capacity| capacity == decode));
+        assert!(a8.scratch.as_ref().unwrap().bytes()? < base.scratch.as_ref().unwrap().bytes()?);
+        let owner = a8.prefill().unwrap();
+        assert_eq!(owner.bytes()?.iter().map(|item| item.0).collect::<Vec<_>>(), [SCRATCH, COUNTERS]);
+        for &matrix in &owner.matrices {
+            assert_ne!(matrix.n, cfg.vocab_size);
+            assert!(owner.runs(matrix, 1));
+            assert!(!a16.prefill().unwrap().runs(matrix, 1));
+        }
+    }
+    Ok(())
 }

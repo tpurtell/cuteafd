@@ -519,6 +519,8 @@ pub(super) fn link_spark_for_backend<'a>(
 }
 
 pub(super) struct RuntimeRequest<'a> {
+    /// Internal qualification only, independent of the public serving policy.
+    pub target_prefill: Option<cuteafd_loader_placement::formats::mul1_prefill::Precision>,
     pub snapshot: &'a Path,
     pub native_lib: &'a Path,
     pub manifest: &'a Path,
@@ -569,6 +571,7 @@ fn start(
     prefix.resolve_entries(args.max_sequences);
     let graphs = args.decode_graphs();
     let req = RuntimeRequest {
+        target_prefill: None,
         snapshot: &args.snapshot,
         native_lib: &args.native_lib,
         manifest: &args.manifest,
@@ -753,14 +756,6 @@ pub(super) fn with_runtime<T>(
         .map(|draft| fit::draft::DraftPrograms::resolve(draft.snapshot, req.max_sequences, draft.fp8, &manifest))
         .transpose()
         .context("Ergo dSpark drafter refused (SPECULATOR=off serves without it)")?;
-    let projections = weight_layout::projections_with_manifest_for_decode_rows(
-        &cfg,
-        &core,
-        gpus,
-        unit,
-        decode as usize,
-        Some(&manifest),
-    )?;
     let local_package = if req.rtx_expert_layers == OnboardSetting::Layers(0) {
         fit::LocalPackage::Missing("explicitly disabled routed RTX experts".into())
     } else {
@@ -798,6 +793,21 @@ pub(super) fn with_runtime<T>(
             id,
         })
         .collect();
+    let package = req.target_prefill.map(|_| input.manifest(req.manifest)).transpose()?;
+    let target_prefill = if let (Some(precision), Some(package)) = (req.target_prefill, package.as_deref()) {
+        ensure!(gpus == 1, "Ergo MUL1 prefill requires TP1");
+        let sms = devices[0].run(|| library.sm_count())?;
+        Some(weight_layout::TargetPrefill { sms, precision, package })
+    } else { None };
+    let projections = weight_layout::projections_for_target(
+        &cfg,
+        &core,
+        gpus,
+        unit,
+        decode as usize,
+        Some(&manifest),
+        target_prefill,
+    )?;
     let programs: Vec<Programs<'_>> = devices
         .iter()
         .map(|device| device.run(|| library.programs()?.with_manifest(req.manifest)))
