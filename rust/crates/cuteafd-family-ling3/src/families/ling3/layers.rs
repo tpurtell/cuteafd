@@ -203,6 +203,7 @@ impl<'a> Kernels<'a> {
             let exact = projections.program_names().chain(partials.iter().flat_map(Fp8Projections::program_names))
                 .chain([names.kda_core.name()]).chain(mla.is_some().then(|| names.mla_qkv_a.name()));
             crate::shared::decode_graph::require_exact_prefill_rows(programs, exact, capacity)?;
+            require_chunked_kda(names.kda_core.name(), &programs.spec(names.kda_core.name())?.geometry)?;
         }
         let library = programs.library();
         Ok(Self {
@@ -688,9 +689,33 @@ impl Layer<'_, '_> {
     }
 }
 
+/// Ling's prefill KDA core must attest the chunked recurrence at every row count (#1023). An
+/// exact row cap alone does not prove the route: the FFI keeps the 64-row token-sequential
+/// switch for other KDA callers, so Ling refuses a core without the flag where it binds it.
+fn require_chunked_kda(name: &str, geometry: &serde_json::Value) -> Result<()> {
+    ensure!(geometry.get("chunked_all_rows").and_then(serde_json::Value::as_bool) == Some(true),
+        "{name} does not attest chunked_all_rows: true: its short prefill units would take the token-sequential \
+         KDA route (re-export it with the chunked recurrence at every row count)");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1023 review #3643: the prefill KDA core binds only with `chunked_all_rows: true`; an exact
+    /// row cap with the flag missing or false is refused by name.
+    #[test]
+    fn prefill_kda_core_requires_the_chunked_route_flag() {
+        use serde_json::json;
+        let name = "ling3_kda_core_m4096";
+        require_chunked_kda(name, &json!({"exact_row_cap": 4096, "chunked_all_rows": true})).unwrap();
+        for geometry in [json!({"exact_row_cap": 4096}), json!({"exact_row_cap": 4096, "chunked_all_rows": false}),
+            json!({"exact_row_cap": 4096, "chunked_all_rows": "true"})] {
+            let error = require_chunked_kda(name, &geometry).unwrap_err().to_string();
+            assert!(error.contains(name) && error.contains("chunked_all_rows"), "{error}");
+        }
+    }
 
     #[test]
     fn stage_widths_match_the_kernel_operands() {
