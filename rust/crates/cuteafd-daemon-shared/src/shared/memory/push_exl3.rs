@@ -163,3 +163,149 @@ pub fn validate_offer(offer: &Offer, rank: usize,
         "worker-reported push placement differs from admitted balanced residency");
     Ok(())
 }
+
+/// Catalog-free native FITQ 2.0 Spark rank residency plan, exact single rank-wide
+/// [`WeightArenaLayout`], and deterministic per-layer [`Placement`] seals.
+///
+/// Built strictly from `#1061` [`RoutedLayerStaging`] plans via
+/// [`crate::shared::experts::exl3::fitq2::residency_for_fitq2_layer`] with zero
+/// legacy `Exl3Catalog` dependency and verified `other_bytes == 0`.
+pub struct Fitq2RankPlan {
+    pub residencies: Vec<V41Exl3Residency>,
+    pub arena: cuteafd_loader_placement::serving_capacity::WeightArenaLayout,
+    pub placement: Vec<Placement>,
+    pub tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+    pub resident_bytes: u64,
+    pub transient_staging_bytes: u64,
+}
+
+impl Fitq2RankPlan {
+    /// Plan and verify one Spark rank's FITQ 2.0 residency across `plans`
+    /// (`(absolute_layer_id, &RoutedLayerStaging)` pairs in ascending layer order).
+    pub fn new(
+        plans: &[(usize, &cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging)],
+        world: usize,
+        rank: usize,
+        admitted: usize,
+    ) -> Result<Self> {
+        use crate::shared::experts::exl3::fitq2;
+        use cuteafd_loader_placement::formats::fitq2::resident_accounting;
+
+        ensure!(
+            !plans.is_empty(),
+            "FITQ 2.0 Spark rank plan requires at least one layer"
+        );
+        ensure!(
+            (1..=cuteafd_core::MAX_SPARK_WORLD).contains(&world) && rank < world,
+            "FITQ 2.0 Spark rank {rank} outside supported world {world}"
+        );
+        ensure!(
+            plans.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            "FITQ 2.0 Spark rank layers must be strictly ascending and unique"
+        );
+
+        let first = plans[0].1;
+        let tile_order = first.tile_order;
+        let mut residencies = Vec::with_capacity(plans.len());
+        let mut plan_refs = Vec::with_capacity(plans.len());
+        for &(layer, plan) in plans {
+            ensure!(
+                plan.world == world && plan.rank == rank,
+                "{}: FITQ 2.0 plan rank {}/{} differs from Spark rank {rank}/{world}",
+                plan.layer_prefix,
+                plan.rank,
+                plan.world
+            );
+            ensure!(
+                plan.tile_order == tile_order
+                    && plan.experts == first.experts
+                    && plan.hidden == first.hidden
+                    && plan.local_intermediate == first.local_intermediate
+                    && plan.intermediate_start == first.intermediate_start
+                    && plan.gated == first.gated
+                    && plan
+                        .tiers
+                        .iter()
+                        .map(|t| t.marker)
+                        .eq(first.tiers.iter().map(|t| t.marker)),
+                "{}: FITQ 2.0 Spark rank layers must share tile order, geometry, gatedness, and tiers",
+                plan.layer_prefix
+            );
+            residencies.push(fitq2::residency_for_fitq2_layer(
+                V41Exl3Layer::Backbone(layer),
+                plan,
+            )?);
+            plan_refs.push(plan);
+        }
+
+        // Enforce exact named accounting with zero unattributed `other_bytes`.
+        let acc = resident_accounting(&[], &[], &plan_refs)?;
+        ensure!(
+            acc.other_bytes == 0,
+            "FITQ 2.0 Spark rank {rank} forbids non-zero other_bytes ({})",
+            acc.other_bytes
+        );
+        let named_payload = acc
+            .total_resident_bytes
+            .checked_sub(acc.routed_arena_alignment_bytes)
+            .context("FITQ 2.0 Spark named payload underflow")?;
+
+        let arena = fitq2::rank_arena_layout(0, "spark-fitq2", &plan_refs)?;
+        ensure!(
+            arena.payload_bytes() as u64 == named_payload,
+            "FITQ 2.0 Spark rank {rank} arena payload ({}) differs from named accounting ({named_payload})",
+            arena.payload_bytes()
+        );
+        ensure!(
+            arena.bytes() <= admitted,
+            "FITQ 2.0 Spark rank {rank} arena needs {} bytes, admitted {admitted}",
+            arena.bytes()
+        );
+
+        let mut placement = Vec::with_capacity(plans.len());
+        for ((_, plan), residency) in plans.iter().zip(&residencies) {
+            let slice = fitq2::spark_slice_for_fitq2(residency)?;
+            let mut hash = Sha256::new();
+            hash.update(serde_json::to_vec(&(residency, &slice, tile_order))?);
+            for (name, bytes) in &plan.arena_regions {
+                let key = format!("{}.{name}", plan.layer_prefix);
+                let view = arena
+                    .view(&key)
+                    .with_context(|| format!("missing FITQ 2.0 Spark arena view {key}"))?;
+                ensure!(
+                    view.bytes() == *bytes,
+                    "{key}: FITQ 2.0 Spark arena view extent mismatch"
+                );
+                hash.update(format!("{key}:{}+{};", view.offset(), view.bytes()));
+            }
+            placement.push(Placement {
+                slice: slice.into(),
+                fingerprint: format!("{:x}", hash.finalize()),
+            });
+        }
+
+        Ok(Self {
+            residencies,
+            resident_bytes: u64::try_from(arena.bytes())?,
+            arena,
+            placement,
+            tile_order,
+            transient_staging_bytes: acc.peak_transient_staging_bytes,
+        })
+    }
+
+    /// Build the exact [`SparkAssignment`] for `rank` combining this plan's
+    /// verified arena residency, per-layer slices, and endpoint transport I/O.
+    pub fn spark_assignment(
+        &self,
+        rank: usize,
+        io: cuteafd_loader_placement::placement::SparkIoBytes,
+    ) -> Result<cuteafd_loader_placement::placement::SparkAssignment> {
+        Ok(cuteafd_loader_placement::placement::SparkAssignment {
+            rank: u32::try_from(rank)?,
+            resident_bytes: self.resident_bytes,
+            slices: self.placement.iter().map(|p| p.slice.clone()).collect(),
+            io,
+        })
+    }
+}

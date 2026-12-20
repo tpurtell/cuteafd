@@ -1,9 +1,12 @@
 //! Native GLM Flash FITQ 2.0 coordinator rank. The caller supplies the admitted
 //! rank and explicit routed policy. Public launch selection is unchanged.
-use super::{Exl3Tp2, Exl3Tp2Weights, RtxSelectionPolicy, RtxShard, validate_layers};
+//!
+//! Delegates manifest validation, aligned workspace sizing, and rank-wide arena
+//! mounting through the generalized [`super::fitq2`] loader.
+use super::{Exl3Tp2Weights, RtxShard, fitq2, validate_layers};
 use crate::shared::{
     experts::exl3::{
-        execution::{Exl3Execution, Exl3Prefill, Exl3ReductionPlan, Exl3RowPolicy, Exl3WorkspaceAlign},
+        execution::{Exl3Execution, Exl3RowPolicy},
         glmf_fitq2 as staging,
     },
     memory::device::Device,
@@ -12,31 +15,27 @@ use anyhow::{Result, ensure};
 use cuteafd_core::{ExpertGeometry, expert_geometry};
 use cuteafd_loader_io::Exl3Codebook;
 use cuteafd_loader_placement::{
+    V41Exl3Layer,
+    formats::fitq2::ExpertTileOrder,
     placement::rtx_onboard::routed_capacity_manifest,
     plan::{checkpoint::CheckpointView, fitq_prefill::Policy},
 };
-use std::{path::Path, rc::Rc};
+use std::path::Path;
 
 fn workspace(package: &Path, tp: usize, rows: usize, policy: Policy) -> Result<usize> {
     let geometry = ExpertGeometry::GLM5_FLASH;
     let row_policy = Exl3RowPolicy::for_geometry(geometry);
-    let prefill = Exl3Prefill::from(policy);
-    let mut paths = Vec::new();
     for capacity in row_policy.capacities(rows)? {
         let meta = routed_capacity_manifest(package, Exl3Codebook::FitqF32, capacity, policy)?;
         Exl3Execution::validate_glmf_fitq2(meta, capacity, tp)?;
-        paths.push(prefill.directory(package, capacity));
     }
-    Exl3ReductionPlan::new(&paths)?;
-    Exl3Tp2::workspace_bytes_for_selection_aligned(
+    fitq2::fitq2_rtx_workspace_bytes(
+        geometry,
         package,
-        geometry.hidden as usize,
+        tp,
         rows,
-        row_policy,
-        RtxSelectionPolicy::CanonicalDecode,
-        Exl3Tp2::input_format_for(geometry),
-        prefill,
-        Exl3WorkspaceAlign::for_rtx_geometry(geometry),
+        policy,
+        ExpertTileOrder::InputMajor,
     )
 }
 
@@ -64,33 +63,27 @@ impl<'a> Exl3Tp2Weights<'a> {
             RtxShard::Tp2 { rank } => (2, rank),
         };
         validate_layers(&layers, rank)?;
-        let row_policy = Exl3RowPolicy::for_geometry(geometry);
-        let prefill = Exl3Prefill::from(policy);
-        let workspace_bytes = workspace(package, world, max_rows, policy)?;
+        // Enforce GLM Flash's Q2/Q3 tier restriction before delegating to the
+        // generalized FITQ 2.0 RTX loader.
+        let _ = workspace(package, world, max_rows, policy)?;
         let plans = layers
             .iter()
-            .map(|&layer| staging::plan(view, layer, world, rank as usize, policy.routed()))
+            .map(|&layer| {
+                let (plan, _) = staging::plan(view, layer, world, rank as usize, policy.routed())?;
+                Ok((V41Exl3Layer::Backbone(layer), plan))
+            })
             .collect::<Result<Vec<_>>>()?;
-        // All layers have the same geometry, tier order and descriptor extent.
-        // Execution rechecks each mounted layer, including empty-tier guards.
-        for capacity in row_policy.capacities(max_rows)? {
-            Exl3Execution::validate_planned_residency(&prefill.directory(package, capacity), &plans[0].1, geometry)?;
-        }
-        let weights = device.own(|| Ok(Rc::new(staging::mount(device, view, plans, workspace_bytes, budget)?)))?;
-        Ok(Self {
+        Self::load_fitq2(
             device,
-            rank,
-            shard,
-            layers,
             geometry,
-            row_policy,
-            selection: RtxSelectionPolicy::CanonicalDecode,
-            package: package.to_owned(),
-            prefill,
+            view,
+            package,
+            shard,
+            plans,
             max_rows,
-            workspace_bytes,
-            weights: Rc::new(weights),
-        })
+            budget,
+            policy,
+        )
     }
 }
 

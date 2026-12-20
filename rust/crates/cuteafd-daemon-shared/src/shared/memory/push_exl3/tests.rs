@@ -272,3 +272,86 @@ pub fn coordinator_suffix(
     assert_eq!(calls.load(Ordering::SeqCst), 1, "bad worlds fail before append");
     Ok(())
 }
+
+#[test]
+fn fitq2_rank_plan_seals_exact_arena_and_rejects_tampering_or_oversize() -> Result<()> {
+    use cuteafd_loader_io::formats::fitq2::fixture::{FixtureLinearSpec, generate_custom_checkpoint};
+    use cuteafd_loader_placement::{
+        formats::fitq2::{ExpertTileOrder, plan_routed_layer_staging},
+        plan::checkpoint::{CheckpointView, CoreView},
+    };
+
+    let lin = |record_name: &str, layer: i64, role: &str, shape: [usize; 2], code: &str, sign_in: &str| {
+        FixtureLinearSpec {
+            record_name: record_name.into(),
+            layer,
+            role: role.into(),
+            shape,
+            code: code.into(),
+            sign_in: sign_in.into(),
+            shard: 0,
+        }
+    };
+    let dir = tempfile::tempdir()?;
+    let signs = [
+        ("L0.in", 256usize, 0i64, 0usize),
+        ("L0.e0.d", 256, 0, 0),
+        ("L0.e1.d", 256, 0, 0),
+        ("L1.in", 256, 1, 0),
+        ("L1.e0.d", 256, 1, 0),
+        ("L1.e1.d", 256, 1, 0),
+    ];
+    let linears = vec![
+        // Layer 0: gated fq4+fq6
+        lin("model.layers.0.mlp.experts.0.gate_proj.weight", 0, "gate", [256, 256], "fq4", "L0.in"),
+        lin("model.layers.0.mlp.experts.0.up_proj.weight", 0, "up", [256, 256], "fq4", "L0.in"),
+        lin("model.layers.0.mlp.experts.0.down_proj.weight", 0, "down", [256, 256], "fq4", "L0.e0.d"),
+        lin("model.layers.0.mlp.experts.1.gate_proj.weight", 0, "gate", [256, 256], "fq6", "L0.in"),
+        lin("model.layers.0.mlp.experts.1.up_proj.weight", 0, "up", [256, 256], "fq6", "L0.in"),
+        lin("model.layers.0.mlp.experts.1.down_proj.weight", 0, "down", [256, 256], "fq6", "L0.e1.d"),
+        // Layer 1: ungated fq2p5+fq3p5
+        lin("layers.1.experts.0.up_proj.weight", 1, "up", [256, 256], "fq2p5", "L1.in"),
+        lin("layers.1.experts.0.down_proj.weight", 1, "down", [256, 256], "fq2p5", "L1.e0.d"),
+        lin("layers.1.experts.1.up_proj.weight", 1, "up", [256, 256], "fq3p5", "L1.in"),
+        lin("layers.1.experts.1.down_proj.weight", 1, "down", [256, 256], "fq3p5", "L1.e1.d"),
+    ];
+    generate_custom_checkpoint(dir.path(), 1, 2, Some(Some(128)), &signs, &linears, &[]);
+    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+
+    for (layer, prefix, ungated) in [(0usize, "model.layers.0.mlp", false), (1usize, "layers.1", true)] {
+        let p_in = plan_routed_layer_staging(&view, prefix, 2, 0, false, true, ExpertTileOrder::InputMajor)?;
+        let p_n64 = plan_routed_layer_staging(&view, prefix, 2, 0, false, true, ExpertTileOrder::N64Major)?;
+        let rp_in = Fitq2RankPlan::new(&[(layer, &p_in)], 2, 0, usize::MAX)?;
+        let rp_n64 = Fitq2RankPlan::new(&[(layer, &p_n64)], 2, 0, usize::MAX)?;
+
+        // Same byte footprint (zero resident growth for N64Major), distinct seal fingerprints!
+        assert_eq!(rp_in.resident_bytes, rp_n64.resident_bytes);
+        assert_eq!(rp_in.resident_bytes, p_in.arena_bytes);
+        assert_ne!(rp_in.placement[0].fingerprint, rp_n64.placement[0].fingerprint);
+
+        let slice = rp_in.placement[0].slice.legacy().unwrap();
+        assert_eq!(slice.layer, layer as u32);
+        assert_eq!(slice.width, 128);
+        if ungated {
+            assert!(slice.projection_counts.iter().all(|c| c[0] == 0));
+        } else {
+            assert_eq!(slice.projection_counts, vec![[1, 1, 1], [1, 1, 1]]);
+        }
+
+        let assignment = rp_in.spark_assignment(0, Default::default())?;
+        let offer = Offer {
+            rank: 0,
+            host: "spark-0".into(),
+            arena_bytes: rp_in.resident_bytes,
+            placement: rp_in.placement.clone(),
+        };
+        validate_offer(&offer, 0, &assignment, &rp_in.placement, rp_in.resident_bytes)?;
+        // Mismatched tile-order placement fails offer validation immediately.
+        assert!(validate_offer(&offer, 0, &assignment, &rp_n64.placement, rp_n64.resident_bytes).is_err());
+        // Undersized budget fails closed.
+        assert!(Fitq2RankPlan::new(&[(layer, &p_in)], 2, 0, rp_in.arena.bytes() - 1).is_err());
+        // Wrong rank fails closed.
+        assert!(Fitq2RankPlan::new(&[(layer, &p_in)], 2, 1, usize::MAX).is_err());
+    }
+    Ok(())
+}

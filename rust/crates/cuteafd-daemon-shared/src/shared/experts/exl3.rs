@@ -15,6 +15,7 @@ fn jobs_per_expert(plan: &V41Exl3Residency) -> usize {
 }
 use cuteafd_loader_io::EXL3_READ_BANKS as BANKS;
 pub mod execution;
+pub mod fitq2;
 mod fitq_ws_a8;
 pub(super) mod glmf_fitq2;
 pub mod partial;
@@ -119,7 +120,10 @@ pub struct Exl3Weights<'a> {
 }
 
 enum ArenaOwner<'a> {
-    GlmfFitq2(Vec<crate::shared::memory::device::Allocation<'a>>),
+    Fitq2 {
+        views: Vec<crate::shared::memory::device::Allocation<'a>>,
+        tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+    },
     Mount(DeviceAllocation<'a>),
     Push { _rank: std::rc::Rc<crate::shared::memory::weight_arena::ReadyArena<'a>> },
 }
@@ -252,7 +256,7 @@ impl<'a> Exl3Weights<'a> {
             }
         }
         let owner = match &self._arena {
-            ArenaOwner::GlmfFitq2(views) => {
+            ArenaOwner::Fitq2 { views, .. } => {
                 for (index, view) in views.iter().enumerate() {
                     view.inventory(inventory, &format!("{name}.{index}"))?;
                 }
@@ -270,7 +274,16 @@ impl<'a> Exl3Weights<'a> {
     pub fn resident_bytes(&self) -> usize {
         match &self._arena {
             ArenaOwner::Mount(arena) => arena.buffer.bytes,
-            ArenaOwner::Push { .. } | ArenaOwner::GlmfFitq2(_) => self.budget.resident_bytes,
+            ArenaOwner::Push { .. } | ArenaOwner::Fitq2 { .. } => self.budget.resident_bytes,
+        }
+    }
+
+    /// Routed tile storage order if these weights were mounted via the native
+    /// FITQ 2.0 streaming path (`exl3::fitq2`).
+    pub fn fitq2_tile_order(&self) -> Option<cuteafd_loader_placement::formats::fitq2::ExpertTileOrder> {
+        match &self._arena {
+            ArenaOwner::Fitq2 { tile_order, .. } => Some(*tile_order),
+            ArenaOwner::Mount(_) | ArenaOwner::Push { .. } => None,
         }
     }
 

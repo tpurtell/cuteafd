@@ -725,10 +725,30 @@ impl Manifest {
         }
         Ok(())
     }
-    fn check_glmf_fitq2_layout(&self) -> Result<()> {
-        ensure!(self.fitq2_routed_layout.as_deref() == Some("option_c_input_major")
-            && self.compute == Some([12, 0]) && !self.row_addresses && !self.wire_input()?,
-            "native GLM Flash FITQ 2.0 requires SM120 Option-C input-major routed programs");
+    fn check_fitq2_layout(
+        &self,
+        tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+    ) -> Result<()> {
+        let expected = super::fitq2::routed_layout_name(tile_order);
+        ensure!(
+            self.codebook.as_deref() == Some("fitq") && self.fitq_srow_bytes == 4,
+            "native FITQ 2.0 routed export requires codebook=\"fitq\" and fitq_srow_bytes == 4 \
+             (got codebook={:?}, fitq_srow_bytes={})",
+            self.codebook,
+            self.fitq_srow_bytes
+        );
+        ensure!(
+            self.fitq2_routed_layout.as_deref() == Some(expected),
+            "native FITQ 2.0 routed export requires Option-C layout {expected:?}, got {:?}",
+            self.fitq2_routed_layout
+        );
+        ensure!(
+            matches!(self.compute, Some([12, 0 | 1])) && !self.wire_input()?,
+            "native FITQ 2.0 routed export requires SM120/SM121 BF16-core Option-C programs \
+             (got compute={:?}, input_format={:?})",
+            self.compute,
+            self.input_format
+        );
         Ok(())
     }
     fn validate_native_contract(&self) -> Result<()> {
@@ -1691,17 +1711,74 @@ impl<'a> Exl3Execution<'a> {
         Ok(Self::segment_program(directory)?.1)
     }
 
+    /// Validate one native FITQ 2.0 routed AOT manifest against `geometry`, `capacity`,
+    /// `tp`, and `tile_order`.
+    ///
+    /// Enforces `codebook == "fitq"`, explicit `fitq_srow_bytes == 4` (rejecting `2`
+    /// or omitted), Option-C `fitq2_routed_layout` matching `tile_order`
+    /// (`"option_c_input_major"` or `"option_c_n64_major"`), SM120/SM121 compute,
+    /// exact geometry/capacity/TP/activation/`swiglu_limit`, and native contract/dispatch.
+    pub fn validate_fitq2_manifest(
+        meta: &serde_json::Value,
+        geometry: cuteafd_core::ExpertGeometry,
+        capacity: u32,
+        tp: usize,
+        tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+    ) -> Result<()> {
+        ensure!(
+            tp > 0 && (geometry.intermediate as usize) % tp == 0,
+            "invalid FITQ 2.0 routed TP{tp} for intermediate {}",
+            geometry.intermediate
+        );
+        ensure!(
+            meta.get("fitq_srow_bytes").and_then(|v| v.as_u64()) == Some(4),
+            "native FITQ 2.0 routed export requires explicit fitq_srow_bytes == 4 (got {:?})",
+            meta.get("fitq_srow_bytes")
+        );
+        let parsed: Manifest = serde::Deserialize::deserialize(meta)?;
+        parsed.check_fitq2_layout(tile_order)?;
+        parsed.validate_native_contract()?;
+        let epilogue = if geometry.partial_replies() {
+            Exl3Epilogue::PartialReplies
+        } else {
+            Exl3Epilogue::Sum
+        };
+        parsed.dispatch(epilogue)?;
+        let expected_activation = exl3_activation(geometry.activation())?;
+        let expected_decode = !parsed.row_addresses && capacity <= Exl3Prefill::DECODE_ROWS;
+        ensure!(
+            parsed.capacity == capacity as usize
+                && parsed.hidden == geometry.hidden as usize
+                && parsed.intermediate == geometry.intermediate as usize / tp
+                && parsed.experts == geometry.experts as usize
+                && parsed.top_k == geometry.topk as usize
+                && parsed.swiglu_limit == geometry.swiglu_limit()
+                && parsed.activation.as_deref().unwrap_or("silu") == expected_activation
+                && parsed.decode_capacity == Some(expected_decode)
+                && matches!(parsed.output_dtype.as_str(), "fp32" | "bf16"),
+            "FITQ 2.0 m{capacity} TP{tp} manifest disagrees with {} geometry or Option-C contract",
+            geometry.key()
+        );
+        Ok(())
+    }
+
     pub(in crate::shared::experts) fn validate_glmf_fitq2(value: serde_json::Value, capacity: u32, tp: usize) -> Result<()> {
-        let meta: Manifest = serde_json::from_value(value)?;
         let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
-        meta.check_glmf_fitq2_layout()?;
-        meta.validate_native_contract()?;
-        meta.dispatch(Exl3Epilogue::Sum)?;
-        ensure!(meta.capacity == capacity as usize && meta.intermediate == geometry.intermediate as usize / tp
-            && meta.decode_capacity == Some(capacity <= Exl3Prefill::DECODE_ROWS)
-            && meta.bits == cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS
-            && meta.output_dtype == "fp32" && meta.swiglu_limit == geometry.swiglu_limit(),
-            "GLM Flash m{capacity} needs the native SM120 FITQ 2.0 Q2/Q3 TP{tp} export");
+        Self::validate_fitq2_manifest(
+            &value,
+            geometry,
+            capacity,
+            tp,
+            cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor,
+        )?;
+        let meta: Manifest = serde_json::from_value(value)?;
+        ensure!(
+            meta.compute == Some([12, 0])
+                && !meta.row_addresses
+                && meta.bits == cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS
+                && meta.output_dtype == "fp32",
+            "GLM Flash m{capacity} needs the native SM120 FITQ 2.0 Q2/Q3 TP{tp} export"
+        );
         Ok(())
     }
 
@@ -1715,8 +1792,27 @@ impl<'a> Exl3Execution<'a> {
     pub fn validate_planned_residency(directory: &Path,
         layout: &cuteafd_loader_placement::V41Exl3Residency,
         geometry: cuteafd_core::ExpertGeometry) -> Result<()> {
-        let meta: Manifest = serde_json::from_slice(&super::read_export_manifest_bytes(directory, Some(layout.codebook))?)?;
-        meta.validate_residency(layout, geometry)
+        Self::validate_planned_residencies(directory, &[layout], geometry)
+    }
+
+    /// Compare one capacity directory against multiple planned residencies
+    /// (reading `v41_exl3.json` once).
+    pub fn validate_planned_residencies(
+        directory: &Path,
+        layouts: &[&cuteafd_loader_placement::V41Exl3Residency],
+        geometry: cuteafd_core::ExpertGeometry,
+    ) -> Result<()> {
+        let first = layouts
+            .first()
+            .context("EXL3 planned residency validation requires at least one layer")?;
+        let meta: Manifest = serde_json::from_slice(&super::read_export_manifest_bytes(
+            directory,
+            Some(first.codebook),
+        )?)?;
+        for layout in layouts {
+            meta.validate_residency(layout, geometry)?;
+        }
+        Ok(())
     }
 
     /// Device allocation payload per lane, including aliases and optional wire
@@ -1896,8 +1992,8 @@ impl<'a> Exl3Execution<'a> {
         let lead = &weights[members[0]];
         for weight in bound() {
             meta.validate_residency(&weight.layout, geometry)?;
-            if matches!(weight._arena, super::ArenaOwner::GlmfFitq2(_)) {
-                meta.check_glmf_fitq2_layout()?;
+            if let super::ArenaOwner::Fitq2 { tile_order, .. } = &weight._arena {
+                meta.check_fitq2_layout(*tile_order)?;
             }
             ensure!(
                 weight.layout.world == lead.layout.world

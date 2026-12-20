@@ -1,0 +1,693 @@
+//! Generalized native FITQ 2.0 RTX coordinator rank loader (`Whole` and `Tp2`).
+//!
+//! Binds preplanned `#1061` [`RoutedLayerStaging`] descriptors directly into one
+//! admitted rank-wide [`DeviceWeightArena`] with zero legacy `Exl3Catalog`, zero
+//! repacking, and explicit Option-C + `fitq_srow_bytes == 4` manifest enforcement.
+//!
+//! Shared across gated (Qwen4 MoE, GLM Flash, etc.) and ungated (NemoChonk trunk
+//! & MTP) geometries, both `InputMajor` and `N64Major` tile layouts, and both
+//! `Exact` (A16) and `Int8` (WS-A8 prefill) routed policies.
+use super::{Exl3Tp2, Exl3Tp2Weights, RtxSelectionPolicy, RtxShard, validate_layers};
+use crate::shared::{
+    experts::exl3::{
+        execution::{Exl3Execution, Exl3Prefill, Exl3ReductionPlan, Exl3RowPolicy, Exl3WorkspaceAlign},
+        fitq2 as staging,
+    },
+    memory::device::Device,
+};
+use anyhow::{Context, Result, ensure};
+use cuteafd_core::{ExpertGeometry, expert_geometry};
+use cuteafd_loader_io::Exl3Codebook;
+use cuteafd_loader_placement::{
+    V41Exl3Layer,
+    formats::fitq2::{ExpertTileOrder, RoutedLayerStaging},
+    placement::rtx_onboard::routed_capacity_manifest,
+    plan::{checkpoint::CheckpointView, fitq_prefill::Policy},
+};
+use std::{path::Path, rc::Rc};
+
+/// Validate every required capacity manifest in `package` against `(geometry, tp,
+/// policy, tile_order)` (SM120, FP32 sums, Option-C `fitq2_routed_layout`,
+/// `fitq_srow_bytes == 4`, canonical decode reduction) and return the aligned RTX
+/// workspace byte budget.
+pub fn fitq2_rtx_workspace_bytes(
+    geometry: ExpertGeometry,
+    package: &Path,
+    tp: usize,
+    rows: usize,
+    policy: Policy,
+    tile_order: ExpertTileOrder,
+) -> Result<usize> {
+    ensure!(
+        matches!(tp, 1 | 2) && (geometry.intermediate as usize) % tp == 0,
+        "RTX FITQ 2.0 routed package requires TP1 or TP2 dividing intermediate {}",
+        geometry.intermediate
+    );
+    let row_policy = Exl3RowPolicy::for_geometry(geometry);
+    let prefill = Exl3Prefill::from(policy);
+    let mut paths = Vec::new();
+    for capacity in row_policy.capacities(rows)? {
+        let meta = routed_capacity_manifest(package, Exl3Codebook::FitqF32, capacity, policy)?;
+        Exl3Execution::validate_fitq2_manifest(&meta, geometry, capacity, tp, tile_order)?;
+        ensure!(
+            meta.get("compute") == Some(&serde_json::json!([12, 0]))
+                && !meta
+                    .get("row_addresses")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+                && meta.get("output_dtype").and_then(serde_json::Value::as_str) == Some("fp32"),
+            "RTX FITQ 2.0 {} m{capacity} TP{tp} requires SM120 non-segment FP32-output Option-C export",
+            geometry.key()
+        );
+        paths.push(prefill.directory(package, capacity));
+    }
+    Exl3ReductionPlan::new(&paths)?;
+    Exl3Tp2::workspace_bytes_for_selection_aligned(
+        package,
+        geometry.hidden as usize,
+        rows,
+        row_policy,
+        RtxSelectionPolicy::CanonicalDecode,
+        Exl3Tp2::input_format_for(geometry),
+        prefill,
+        Exl3WorkspaceAlign::for_rtx_geometry(geometry),
+    )
+}
+
+fn extract_rtx_layer_ids(
+    geometry: ExpertGeometry,
+    plans: &[(V41Exl3Layer, RoutedLayerStaging)],
+    rank: u8,
+) -> Result<Vec<usize>> {
+    let first = plans
+        .first()
+        .context("FITQ 2.0 RTX routed load requires at least one layer")?;
+    match first.0 {
+        V41Exl3Layer::Backbone(_) => {
+            let mut layers = Vec::with_capacity(plans.len());
+            for (layer, _) in plans {
+                let V41Exl3Layer::Backbone(id) = *layer else {
+                    anyhow::bail!(
+                        "FITQ 2.0 RTX routed mount cannot mix backbone and draft/MTP layers in one arena"
+                    );
+                };
+                layers.push(id);
+            }
+            validate_layers(&layers, rank)?;
+            Ok(layers)
+        }
+        V41Exl3Layer::Dspark(_) => {
+            ensure!(rank < 2, "invalid RTX FITQ 2.0 draft rank {rank}");
+            let mut stages = Vec::with_capacity(plans.len());
+            for (layer, _) in plans {
+                let V41Exl3Layer::Dspark(stage) = *layer else {
+                    anyhow::bail!(
+                        "FITQ 2.0 RTX routed mount cannot mix draft/MTP and backbone layers in one arena"
+                    );
+                };
+                stages.push(stage);
+            }
+            ensure!(
+                stages.windows(2).all(|pair| pair[0] < pair[1]),
+                "FITQ 2.0 RTX draft/MTP stages must be strictly ascending: {stages:?}"
+            );
+            stages
+                .into_iter()
+                .map(|stage| {
+                    (geometry.layers as usize)
+                        .checked_add(stage)
+                        .context("FITQ 2.0 draft/MTP layer ID overflow")
+                })
+                .collect()
+        }
+    }
+}
+
+impl<'a> Exl3Tp2Weights<'a> {
+    /// Load a selected RTX rank (`Whole` or `Tp2 { rank }`) directly from preplanned
+    /// `#1061` FITQ 2.0 [`RoutedLayerStaging`] descriptors into one admitted rank-wide
+    /// `DeviceWeightArena` (zero legacy `Exl3Catalog`, zero repacking).
+    ///
+    /// Supports both gated (Qwen4 MoE, GLM Flash, etc.) and ungated (NemoChonk trunk
+    /// & MTP) geometries, both `InputMajor` and `N64Major` Option-C layouts, and
+    /// both `Exact` and `Int8` prefill policies.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_fitq2(
+        device: Device<'a>,
+        geometry: ExpertGeometry,
+        view: &CheckpointView,
+        package: &Path,
+        shard: RtxShard,
+        plans: Vec<(V41Exl3Layer, RoutedLayerStaging)>,
+        max_rows: usize,
+        budget: usize,
+        policy: Policy,
+    ) -> Result<Self> {
+        ensure!(
+            geometry == expert_geometry(),
+            "FITQ 2.0 routed geometry {} differs from native process geometry {}",
+            geometry.key(),
+            expert_geometry().key()
+        );
+        let (world, rank) = match shard {
+            RtxShard::Whole => (1usize, 0u8),
+            RtxShard::Tp2 { rank } => (2usize, rank),
+        };
+        ensure!(
+            (rank as usize) < world,
+            "invalid RTX FITQ 2.0 rank {rank} for world {world}"
+        );
+        let layers = extract_rtx_layer_ids(geometry, &plans, rank)?;
+        let tile_order = plans[0].1.tile_order;
+
+        let mut staged = Vec::with_capacity(plans.len());
+        for (layer, plan) in plans {
+            ensure!(
+                plan.world == world && plan.rank == rank as usize,
+                "{}: FITQ 2.0 plan rank {}/{} differs from requested RTX shard {rank}/{world}",
+                plan.layer_prefix,
+                plan.rank,
+                plan.world
+            );
+            ensure!(
+                plan.tile_order == tile_order,
+                "{}: FITQ 2.0 plan tile order {:?} differs from rank tile order {:?}",
+                plan.layer_prefix,
+                plan.tile_order,
+                tile_order
+            );
+            ensure!(
+                plan.hidden == geometry.hidden as usize
+                    && plan.experts == geometry.experts as usize
+                    && plan.global_intermediate == geometry.intermediate as usize
+                    && plan.gated == geometry.activation.is_gated(),
+                "{}: FITQ 2.0 plan geometry/gatedness disagrees with {}",
+                plan.layer_prefix,
+                geometry.key()
+            );
+            let residency = staging::residency_for_fitq2_layer(layer, &plan)?;
+            staged.push((plan, residency));
+        }
+
+        let row_policy = Exl3RowPolicy::for_geometry(geometry);
+        let prefill = Exl3Prefill::from(policy);
+        let workspace_bytes =
+            fitq2_rtx_workspace_bytes(geometry, package, world, max_rows, policy, tile_order)?;
+        let residencies: Vec<&_> = staged.iter().map(|(_, r)| r).collect();
+        for capacity in row_policy.capacities(max_rows)? {
+            Exl3Execution::validate_planned_residencies(
+                &prefill.directory(package, capacity),
+                &residencies,
+                geometry,
+            )?;
+        }
+        let weights = device.own(|| {
+            Ok(Rc::new(staging::mount_fitq2_layers(
+                device,
+                view,
+                staged,
+                workspace_bytes,
+                budget,
+            )?))
+        })?;
+        Ok(Self {
+            device,
+            rank,
+            shard,
+            layers,
+            geometry,
+            row_policy,
+            selection: RtxSelectionPolicy::CanonicalDecode,
+            package: package.to_owned(),
+            prefill,
+            max_rows,
+            workspace_bytes,
+            weights: Rc::new(weights),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q4K6};
+
+    fn write_rtx_package(
+        root: &Path,
+        geometry: ExpertGeometry,
+        tp: usize,
+        bits: [usize; 2],
+        tile_order: ExpertTileOrder,
+        compute: [u32; 2],
+        output_dtype: &str,
+        with_a8: bool,
+    ) -> Result<()> {
+        let row_policy = Exl3RowPolicy::for_geometry(geometry);
+        let hidden = geometry.hidden as usize;
+        let width = geometry.intermediate as usize / tp;
+        let activation = match geometry.activation() {
+            cuteafd_core::FfnActivation::ClampedRelu2 { .. } => "clamped_relu2",
+            _ => "silu",
+        };
+        let layout_tag = staging::routed_layout_name(tile_order);
+        let write_one = |dir_name: &str, cap: u32, a8: bool| -> Result<()> {
+            let dir = root.join(dir_name);
+            std::fs::create_dir_all(&dir)?;
+            let routed = cap as usize * geometry.topk as usize;
+            let ws_words = if a8 { 4_195_712usize } else { 194usize };
+            let mut doc = serde_json::json!({
+                "schema": "cuteafd.v41-exl3-aot.v1",
+                "sparkinfer_revision": "test-rev",
+                "compute": compute,
+                "sms": if compute == [12, 1] { 48 } else { 188 },
+                "capacity": cap,
+                "decode_capacity": cap <= Exl3Prefill::DECODE_ROWS,
+                "hidden": hidden,
+                "intermediate": width,
+                "experts": geometry.experts,
+                "top_k": geometry.topk,
+                "output_dtype": output_dtype,
+                "activation": activation,
+                "codebook": "fitq",
+                "fitq_srow_bytes": 4,
+                "fitq2_routed_layout": layout_tag,
+                "bits": bits,
+                "swiglu_limit": geometry.swiglu_limit(),
+                "direct": false,
+                "route_block": if a8 { 64 } else { 8 },
+                "warp_specialized": a8,
+                "tile": [64, 256, 64, 256],
+                "blocks_per_sm": 1,
+                "trellis_lut": { "file": "trellis_lut.bin", "bytes": 4096, "sha256": "00" },
+                "objects": [
+                    {
+                        "label": "v41_exl3_core",
+                        "pointer_slots": if a8 {
+                            vec!["up_suh_ptr", "down_svh_ptr", "output_ptr"]
+                        } else {
+                            vec!["up_suh_ptr"]
+                        },
+                        "scalar_slots": if a8 { vec!["active_m", "accum_shift"] } else { vec!["active_m"] }
+                    },
+                    {
+                        "label": "v41_exl3_sum",
+                        "pointer_slots": ["fc2_ptr", "output_ptr"],
+                        "scalar_slots": ["active_m"]
+                    }
+                ],
+                "buffers": {
+                    "fc2": { "bytes": routed * hidden * 2, "dtype": "torch.float16", "allocation": "fc2", "zero_on_create": false },
+                    "output": {
+                        "bytes": cap as usize * hidden * if output_dtype == "fp32" { 4 } else { 2 },
+                        "dtype": if output_dtype == "fp32" { "torch.float32" } else { "torch.bfloat16" },
+                        "allocation": "output",
+                        "zero_on_create": false
+                    },
+                    "workspace": {
+                        "bytes": ws_words * 4,
+                        "dtype": "torch.int32",
+                        "allocation": "workspace",
+                        "zero_on_create": true
+                    }
+                }
+            });
+            if a8 {
+                let act_stride = (width + width / 16 + 15) & !15;
+                doc["activations"] = serde_json::json!("a8");
+                doc["fitq_ws_a8"] = serde_json::json!({
+                    "abi_version": 315,
+                    "schedule": "fused",
+                    "accum_bits": 32,
+                    "workspace_words": ws_words,
+                    "tok_exp_off": 16_778_752,
+                    "in_kernel_finalize": false,
+                    "activated_stride_bytes": act_stride,
+                    "sum_input": { "buffer": "workspace", "offset_bytes": 1536 },
+                    "zero_initialized": true,
+                    "exclusive_owner": true,
+                    "prefill_only": true,
+                    "prerotate": true,
+                    "broadcast_suh": true,
+                    "shared_fc1_rotation": false
+                });
+            }
+            std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec_pretty(&doc)?)?;
+            Ok(())
+        };
+        for cap in row_policy.capacities(1024)? {
+            write_one(&format!("m{cap}"), cap, false)?;
+            if with_a8 && cap > Exl3Prefill::DECODE_ROWS {
+                write_one(&format!("m{cap}-a8"), cap, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fitq2_rtx_workspace_validates_qwen4_nemochonk_glmf_and_rejects_mismatches() -> Result<()> {
+        for (geom, tp, bits, order, with_a8) in [
+            (ExpertGeometry::QWEN4_MOE, 1, [4, FITQ_Q4K6], ExpertTileOrder::InputMajor, false),
+            (ExpertGeometry::QWEN4_MOE, 2, [4, FITQ_Q4K6], ExpertTileOrder::N64Major, false),
+            (ExpertGeometry::GLM5_FLASH, 2, [FITQ_FQ2, FITQ_FQ3], ExpertTileOrder::InputMajor, true),
+            (ExpertGeometry::NEMOCHONK_FLASH, 2, [FITQ_Q3K2P5, FITQ_Q2K3P5], ExpertTileOrder::InputMajor, true),
+            (ExpertGeometry::NEMOCHONK_NANO, 1, [FITQ_Q3K2P5, FITQ_Q2K3P5], ExpertTileOrder::N64Major, true),
+        ] {
+            let tmp = tempfile::tempdir()?;
+            write_rtx_package(tmp.path(), geom, tp, bits, order, [12, 0], "fp32", with_a8)?;
+            let exact = fitq2_rtx_workspace_bytes(geom, tmp.path(), tp, 1024, Policy::Exact, order)?;
+            assert!(exact > 0);
+            if with_a8 {
+                let a8 = fitq2_rtx_workspace_bytes(geom, tmp.path(), tp, 1024, Policy::Int8, order)?;
+                assert!(a8 > 0);
+                // Decode-only capacity (<= 128) selects identical A16 exports under both policies.
+                assert_eq!(
+                    fitq2_rtx_workspace_bytes(geom, tmp.path(), tp, 128, Policy::Exact, order)?,
+                    fitq2_rtx_workspace_bytes(geom, tmp.path(), tp, 128, Policy::Int8, order)?
+                );
+            }
+            // Wrong TP or wrong tile order fails closed.
+            assert!(fitq2_rtx_workspace_bytes(geom, tmp.path(), 3 - tp, 1024, Policy::Exact, order).is_err());
+            let other = match order {
+                ExpertTileOrder::InputMajor => ExpertTileOrder::N64Major,
+                ExpertTileOrder::N64Major => ExpertTileOrder::InputMajor,
+            };
+            assert!(fitq2_rtx_workspace_bytes(geom, tmp.path(), tp, 1024, Policy::Exact, other).is_err());
+        }
+
+        // SM121 BF16 Spark package must be rejected by RTX coordinator workspace planner.
+        let spark_tmp = tempfile::tempdir()?;
+        write_rtx_package(
+            spark_tmp.path(),
+            ExpertGeometry::QWEN4_MOE,
+            2,
+            [4, FITQ_Q4K6],
+            ExpertTileOrder::InputMajor,
+            [12, 1],
+            "bf16",
+            false,
+        )?;
+        assert!(
+            fitq2_rtx_workspace_bytes(
+                ExpertGeometry::QWEN4_MOE,
+                spark_tmp.path(),
+                2,
+                1024,
+                Policy::Exact,
+                ExpertTileOrder::InputMajor,
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn extract_rtx_layer_ids_handles_backbone_mtp_and_rejects_mixed() -> Result<()> {
+        use cuteafd_loader_io::formats::fitq2::fixture::{FixtureLinearSpec, generate_custom_checkpoint};
+        use cuteafd_loader_placement::formats::fitq2::plan_routed_layer_staging;
+        use cuteafd_loader_placement::plan::checkpoint::CoreView;
+
+        let dir = tempfile::tempdir()?;
+        let signs = [("L0.in", 128usize, 0i64, 0usize), ("L0.d", 128, 0, 0)];
+        let linears = vec![
+            FixtureLinearSpec {
+                record_name: "layers.0.experts.0.up_proj.weight".into(),
+                layer: 0,
+                role: "up".into(),
+                shape: [128, 128],
+                code: "fq2p5".into(),
+                sign_in: "L0.in".into(),
+                shard: 0,
+            },
+            FixtureLinearSpec {
+                record_name: "layers.0.experts.0.down_proj.weight".into(),
+                layer: 0,
+                role: "down".into(),
+                shape: [128, 128],
+                code: "fq2p5".into(),
+                sign_in: "L0.d".into(),
+                shard: 0,
+            },
+        ];
+        generate_custom_checkpoint(dir.path(), 1, 1, Some(Some(128)), &signs, &linears, &[]);
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let p = plan_routed_layer_staging(&view, "layers.0", 1, 0, false, false, ExpertTileOrder::InputMajor)?;
+        let nemo = ExpertGeometry::NEMOCHONK_NANO;
+
+        // MTP / draft stage maps to `geometry.layers + stage`.
+        assert_eq!(
+            extract_rtx_layer_ids(nemo, &[(V41Exl3Layer::Dspark(0), p.clone())], 0)?,
+            vec![nemo.layers as usize]
+        );
+        assert_eq!(
+            extract_rtx_layer_ids(
+                nemo,
+                &[
+                    (V41Exl3Layer::Dspark(0), p.clone()),
+                    (V41Exl3Layer::Dspark(1), p.clone()),
+                ],
+                0,
+            )?,
+            vec![nemo.layers as usize, nemo.layers as usize + 1]
+        );
+        // Non-ascending stages fail closed.
+        assert!(
+            extract_rtx_layer_ids(
+                nemo,
+                &[
+                    (V41Exl3Layer::Dspark(1), p.clone()),
+                    (V41Exl3Layer::Dspark(0), p.clone()),
+                ],
+                0,
+            )
+            .is_err()
+        );
+        // Mixing Backbone and Dspark in one arena fails closed.
+        assert!(
+            extract_rtx_layer_ids(
+                nemo,
+                &[
+                    (V41Exl3Layer::Backbone(0), p.clone()),
+                    (V41Exl3Layer::Dspark(0), p),
+                ],
+                0,
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn load_fitq2_and_glmf_delegation_mount_real_weights_via_cpu_lifetime_fixture() -> Result<()> {
+        const CHILD: &str = "CUTEAFD_FITQ2_RTX_LOAD_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "shared::experts::rtx::exl3::fitq2::tests::load_fitq2_and_glmf_delegation_mount_real_weights_via_cpu_lifetime_fixture",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()?;
+            ensure!(
+                output.status.success(),
+                "load_fitq2 child failed: status={}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        use cuteafd_loader_placement::plan::checkpoint::CoreView;
+        use std::io::Write;
+
+        let geom = ExpertGeometry::GLM5_FLASH;
+        cuteafd_core::set_expert_geometry(geom).map_err(|_| anyhow::anyhow!("geometry set"))?;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        fixture.strict_device_free(&library, true)?;
+        let device = Device {
+            library: &library,
+            id: 0,
+        };
+
+        // Write a minimal 1-layer sparse GLM5_FLASH FITQ 2.0 snapshot (fq2+fq3).
+        let snap = tempfile::tempdir_in(fixture.directory())?;
+        let hidden = geom.hidden as usize;
+        let inter = geom.intermediate as usize;
+        let experts = geom.experts as usize;
+        let mut st_header = serde_json::Map::new();
+        let mut weight_map = serde_json::Map::new();
+        let mut manifest_tensors = serde_json::Map::new();
+        let mut cursor = 0u64;
+        let mut pad_idx = 0usize;
+        let shard_name = "model.safetensors";
+        let mut push_part = |key: String, dtype: &str, shape: Vec<usize>, align: bool| {
+            let elem: u64 = if dtype == "U8" { 1 } else { 4 };
+            let len = shape.iter().fold(elem, |acc, &d| acc * d as u64);
+            if (align || len >= 256) && cursor % 256 != 0 {
+                let pad = 256 - (cursor % 256);
+                st_header.insert(
+                    format!("__fitq_pad_{pad_idx}"),
+                    serde_json::json!({ "dtype": "U8", "shape": [pad], "data_offsets": [cursor, cursor + pad] }),
+                );
+                pad_idx += 1;
+                cursor += pad;
+            }
+            let start = cursor;
+            cursor += len;
+            st_header.insert(
+                key.clone(),
+                serde_json::json!({ "dtype": dtype, "shape": shape, "data_offsets": [start, cursor] }),
+            );
+            weight_map.insert(key, serde_json::json!(shard_name));
+        };
+        push_part("s_in".into(), "U32", vec![hidden / 32], false);
+        manifest_tensors.insert(
+            "L1.in".into(),
+            serde_json::json!({
+                "kind": "signs", "block": 128, "n": hidden, "shape": [hidden],
+                "layer": 1, "role": "in_signs", "shard": 0, "parts": { "bits": "s_in" }
+            }),
+        );
+        push_part("s_dn".into(), "U32", vec![inter / 32], false);
+        manifest_tensors.insert(
+            "L1.dn".into(),
+            serde_json::json!({
+                "kind": "signs", "block": 128, "n": inter, "shape": [inter],
+                "layer": 1, "role": "down_in_signs", "shard": 0, "parts": { "bits": "s_dn" }
+            }),
+        );
+        for e in 0..experts {
+            let (c, words, unit_bits) = if e % 2 == 0 {
+                ("fq2", 16usize, 0x3e004030u32)
+            } else {
+                ("fq3", 24usize, 0x3e18a01cu32)
+            };
+            for (leaf, [n, k], sin) in [
+                ("gate_proj", [inter, hidden], "L1.in"),
+                ("up_proj", [inter, hidden], "L1.in"),
+                ("down_proj", [hidden, inter], "L1.dn"),
+            ] {
+                let sk = format!("e{e}_{leaf}_s");
+                let rk = format!("e{e}_{leaf}_r");
+                let ok = format!("e{e}_{leaf}_o");
+                push_part(sk.clone(), "U32", vec![k / 16, n / 16, words], true);
+                push_part(rk.clone(), "F32", vec![n], true);
+                push_part(ok.clone(), "U32", vec![n / 32], false);
+                manifest_tensors.insert(
+                    format!("model.layers.1.mlp.experts.{e}.{leaf}.weight"),
+                    serde_json::json!({
+                        "kind": "packed", "code": c, "shape": [n, k], "layer": 1, "role": leaf,
+                        "shard": 0, "rot_in": 128, "rot_out": 128, "sign_in": sin,
+                        "tile_order": "input_major", "effort": "default",
+                        "unit": f32::from_bits(unit_bits) as f64,
+                        "parts": { "streams": sk, "s_row": rk, "out_signs": ok }
+                    }),
+                );
+            }
+        }
+        st_header.insert(
+            "__metadata__".into(),
+            serde_json::json!({
+                "format": "fitq", "version": "2.0", "tile_order": "input_major",
+                "manifest": "fitq_manifest.json"
+            }),
+        );
+        let base_hdr = serde_json::to_vec(&st_header)?;
+        let data_offset = ((8 + base_hdr.len() + 128) as u64).next_multiple_of(256);
+        let total_bytes = (data_offset + cursor).next_multiple_of(16384);
+        let final_pad = total_bytes - data_offset - cursor;
+        if final_pad > 0 {
+            st_header.insert(
+                "__fitq_shard_pad".into(),
+                serde_json::json!({ "dtype": "U8", "shape": [final_pad], "data_offsets": [cursor, cursor + final_pad] }),
+            );
+        }
+        let mut hdr = serde_json::to_vec(&st_header)?;
+        hdr.resize(data_offset as usize - 8, b' ');
+        let mut f = std::fs::File::create(snap.path().join(shard_name))?;
+        f.write_all(&(hdr.len() as u64).to_le_bytes())?;
+        f.write_all(&hdr)?;
+        f.set_len(total_bytes)?;
+        std::fs::write(
+            snap.path().join("fitq_manifest.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "format": "FITQ", "version": 2, "tile_order": "input_major",
+                "meta": {
+                    "snapshot": "test-glmf", "partial": null, "trim": null,
+                    "names": { "embedding": "e", "experts": "x", "head": "h", "layers": "l" },
+                    "weights_sha256": "0".repeat(64),
+                    "shards": [{ "file": shard_name, "bytes": total_bytes, "data_offset": data_offset }]
+                },
+                "tensors": manifest_tensors
+            }))?,
+        )?;
+        std::fs::write(
+            snap.path().join("model.safetensors.index.json"),
+            serde_json::to_vec(&serde_json::json!({ "weight_map": weight_map }))?,
+        )?;
+        std::fs::write(
+            snap.path().join("config.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "num_hidden_layers": geom.layers,
+                "quantization_config": {
+                    "quant_method": "fitq", "version": "2.0",
+                    "tile_order": "input_major", "manifest": "fitq_manifest.json"
+                }
+            }))?,
+        )?;
+
+        let pkg = tempfile::tempdir_in(fixture.directory())?;
+        write_rtx_package(
+            pkg.path(),
+            geom,
+            2,
+            [FITQ_FQ2, FITQ_FQ3],
+            ExpertTileOrder::InputMajor,
+            [12, 0],
+            "fp32",
+            true,
+        )?;
+        let view = CheckpointView::select(snap.path(), CoreView::Original)?;
+        // 1. Undersized budget fails closed inside `load_fitq2` admission BEFORE any CUDA alloc.
+        let allocs_before = fixture.events()?.matches('D').count();
+        let budget_err = Exl3Tp2Weights::load_glmf_fitq2(
+            device,
+            &view,
+            pkg.path(),
+            RtxShard::Tp2 { rank: 0 },
+            vec![1],
+            1024,
+            1 << 30,
+            Policy::Exact,
+        )
+        .err()
+        .expect("1 GiB budget must reject 1.15 GiB GLM Flash TP2 layer before allocation")
+        .to_string();
+        assert!(budget_err.contains("resident"), "{budget_err}");
+        assert_eq!(fixture.events()?.matches('D').count(), allocs_before);
+
+        // 2. Full budget mounts GLM Flash TP2 cleanly through `load_glmf_fitq2 -> load_fitq2`.
+        fixture.configure_memory(&library, 0, 2 << 30)?;
+        let weights = Exl3Tp2Weights::load_glmf_fitq2(
+            device,
+            &view,
+            pkg.path(),
+            RtxShard::Tp2 { rank: 0 },
+            vec![1],
+            128,
+            2 << 30,
+            Policy::Exact,
+        )?;
+        assert_eq!(weights.layers(), &[1]);
+        assert_eq!(weights.max_rows(), 128);
+        assert_eq!(weights.prefill(), Exl3Prefill::A16);
+        assert_eq!(fixture.events()?.matches('D').count() - allocs_before, 1);
+        drop(weights);
+        assert_eq!(fixture.device_free_mismatch(&library)?.0, 0);
+        Ok(())
+    }
+}

@@ -480,3 +480,190 @@ fn nemochonk_ungated_clamped_relu2_fitq2_format3_manifest_and_residency_contract
 
     Ok(())
 }
+
+#[test]
+fn validate_fitq2_manifest_enforces_option_c_srow_geometry_and_glmf_delegation() -> Result<()> {
+    use cuteafd_core::ExpertGeometry;
+    use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q4K6};
+    use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
+
+    let make_manifest = |geometry: ExpertGeometry,
+                         compute: [u32; 2],
+                         cap: u32,
+                         tp: usize,
+                         bits: [usize; 2],
+                         output_dtype: &str,
+                         layout: Option<&str>,
+                         srow: Option<u64>|
+     -> serde_json::Value {
+        let width = geometry.intermediate as usize / tp;
+        let hidden = geometry.hidden as usize;
+        let routed = cap as usize * geometry.topk as usize;
+        let activation = match geometry.activation() {
+            cuteafd_core::FfnActivation::ClampedRelu2 { .. } => "clamped_relu2",
+            _ => "silu",
+        };
+        let mut doc = serde_json::json!({
+            "schema": "cuteafd.v41-exl3-aot.v1",
+            "sparkinfer_revision": "test-rev",
+            "compute": compute,
+            "sms": if compute == [12, 1] { 48 } else { 188 },
+            "capacity": cap,
+            "decode_capacity": cap <= Exl3Prefill::DECODE_ROWS,
+            "hidden": hidden,
+            "intermediate": width,
+            "experts": geometry.experts,
+            "top_k": geometry.topk,
+            "output_dtype": output_dtype,
+            "activation": activation,
+            "codebook": "fitq",
+            "bits": bits,
+            "swiglu_limit": geometry.swiglu_limit(),
+            "direct": false,
+            "route_block": 8,
+            "tile": [64, 256, 64, 256],
+            "blocks_per_sm": 1,
+            "trellis_lut": { "file": "trellis_lut.bin", "bytes": 4096, "sha256": "00" },
+            "objects": [
+                { "label": "v41_exl3_core", "pointer_slots": ["up_suh_ptr"], "scalar_slots": ["active_m"] },
+                { "label": "v41_exl3_sum", "pointer_slots": ["fc2_ptr", "output_ptr"], "scalar_slots": ["active_m"] }
+            ],
+            "buffers": {
+                "fc2": { "bytes": routed * hidden * 2, "dtype": "torch.float16", "allocation": "fc2", "zero_on_create": false },
+                "output": { "bytes": cap as usize * hidden * if output_dtype == "fp32" { 4 } else { 2 },
+                            "dtype": if output_dtype == "fp32" { "torch.float32" } else { "torch.bfloat16" },
+                            "allocation": "output", "zero_on_create": false }
+            }
+        });
+        if let Some(tag) = layout {
+            doc["fitq2_routed_layout"] = serde_json::json!(tag);
+        }
+        if let Some(bytes) = srow {
+            doc["fitq_srow_bytes"] = serde_json::json!(bytes);
+        }
+        doc
+    };
+
+    // Valid matrices: Qwen4 (fq4+fq6, SM120 & SM121, InputMajor & N64Major),
+    // GLM Flash (fq2+fq3, SM120 InputMajor), NemoChonk Flash ungated (fq2p5+fq3p5, SM120 & SM121).
+    for (geom, compute, cap, tp, bits, out, order) in [
+        (ExpertGeometry::QWEN4_MOE, [12, 0], 1, 1, [4, FITQ_Q4K6], "fp32", ExpertTileOrder::InputMajor),
+        (ExpertGeometry::QWEN4_MOE, [12, 0], 1024, 2, [4, FITQ_Q4K6], "fp32", ExpertTileOrder::N64Major),
+        (ExpertGeometry::QWEN4_MOE, [12, 1], 256, 4, [FITQ_Q3K2P5, FITQ_Q2K3P5], "bf16", ExpertTileOrder::InputMajor),
+        (ExpertGeometry::GLM5_FLASH, [12, 0], 80, 2, [FITQ_FQ2, FITQ_FQ3], "fp32", ExpertTileOrder::InputMajor),
+        (ExpertGeometry::NEMOCHONK_FLASH, [12, 0], 128, 2, [FITQ_Q3K2P5, FITQ_Q2K3P5], "fp32", ExpertTileOrder::InputMajor),
+        (ExpertGeometry::NEMOCHONK_FLASH, [12, 1], 1024, 4, [FITQ_Q3K2P5, FITQ_Q2K3P5], "bf16", ExpertTileOrder::N64Major),
+        (ExpertGeometry::NEMOCHONK_NANO, [12, 0], 16, 1, [FITQ_Q3K2P5, FITQ_Q2K3P5], "fp32", ExpertTileOrder::InputMajor),
+    ] {
+        let doc = make_manifest(
+            geom,
+            compute,
+            cap,
+            tp,
+            bits,
+            out,
+            Some(super::super::fitq2::routed_layout_name(order)),
+            Some(4),
+        );
+        Exl3Execution::validate_fitq2_manifest(&doc, geom, cap, tp, order)?;
+        // Mismatched tile order must fail closed with Option-C diagnostic.
+        let other = match order {
+            ExpertTileOrder::InputMajor => ExpertTileOrder::N64Major,
+            ExpertTileOrder::N64Major => ExpertTileOrder::InputMajor,
+        };
+        let err = Exl3Execution::validate_fitq2_manifest(&doc, geom, cap, tp, other)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Option-C"), "{err}");
+    }
+
+    // Fail-closed matrix on Qwen4 MoE TP2 InputMajor.
+    let base = make_manifest(
+        ExpertGeometry::QWEN4_MOE,
+        [12, 0],
+        128,
+        2,
+        [4, FITQ_Q4K6],
+        "fp32",
+        Some("option_c_input_major"),
+        Some(4),
+    );
+    // 1. Missing fitq2_routed_layout (pre-C6)
+    let mut missing_layout = base.clone();
+    missing_layout.as_object_mut().unwrap().remove("fitq2_routed_layout");
+    assert!(
+        Exl3Execution::validate_fitq2_manifest(
+            &missing_layout,
+            ExpertGeometry::QWEN4_MOE,
+            128,
+            2,
+            ExpertTileOrder::InputMajor,
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("Option-C")
+    );
+    // 2. Omitted fitq_srow_bytes and fitq_srow_bytes == 2
+    let mut omitted_srow = base.clone();
+    omitted_srow.as_object_mut().unwrap().remove("fitq_srow_bytes");
+    assert!(Exl3Execution::validate_fitq2_manifest(
+        &omitted_srow,
+        ExpertGeometry::QWEN4_MOE,
+        128,
+        2,
+        ExpertTileOrder::InputMajor,
+    )
+    .is_err());
+    let mut srow2 = base.clone();
+    srow2["fitq_srow_bytes"] = serde_json::json!(2);
+    assert!(Exl3Execution::validate_fitq2_manifest(
+        &srow2,
+        ExpertGeometry::QWEN4_MOE,
+        128,
+        2,
+        ExpertTileOrder::InputMajor,
+    )
+    .is_err());
+    // 3. Non-fitq codebook
+    let mut non_fitq = base.clone();
+    non_fitq["codebook"] = serde_json::json!("mul1");
+    assert!(Exl3Execution::validate_fitq2_manifest(
+        &non_fitq,
+        ExpertGeometry::QWEN4_MOE,
+        128,
+        2,
+        ExpertTileOrder::InputMajor,
+    )
+    .is_err());
+    // 4. Wrong tp, capacity, geometry, tp=0
+    assert!(Exl3Execution::validate_fitq2_manifest(&base, ExpertGeometry::QWEN4_MOE, 128, 1, ExpertTileOrder::InputMajor).is_err());
+    assert!(Exl3Execution::validate_fitq2_manifest(&base, ExpertGeometry::QWEN4_MOE, 128, 0, ExpertTileOrder::InputMajor).is_err());
+    assert!(Exl3Execution::validate_fitq2_manifest(&base, ExpertGeometry::QWEN4_MOE, 256, 2, ExpertTileOrder::InputMajor).is_err());
+    assert!(Exl3Execution::validate_fitq2_manifest(&base, ExpertGeometry::GLM5_FLASH, 128, 2, ExpertTileOrder::InputMajor).is_err());
+
+    // GLM Flash validate_glmf_fitq2 delegates cleanly and preserves Option-C error and Q2/Q3 tier check.
+    let glmf = make_manifest(
+        ExpertGeometry::GLM5_FLASH,
+        [12, 0],
+        1024,
+        2,
+        [FITQ_FQ2, FITQ_FQ3],
+        "fp32",
+        Some("option_c_input_major"),
+        Some(4),
+    );
+    Exl3Execution::validate_glmf_fitq2(glmf.clone(), 1024, 2)?;
+    let mut glmf_unmarked = glmf.clone();
+    glmf_unmarked.as_object_mut().unwrap().remove("fitq2_routed_layout");
+    assert!(
+        Exl3Execution::validate_glmf_fitq2(glmf_unmarked, 1024, 2)
+            .unwrap_err()
+            .to_string()
+            .contains("Option-C")
+    );
+    let mut glmf_wrong_tiers = glmf;
+    glmf_wrong_tiers["bits"] = serde_json::json!([4, FITQ_Q4K6]);
+    assert!(Exl3Execution::validate_glmf_fitq2(glmf_wrong_tiers, 1024, 2).is_err());
+
+    Ok(())
+}

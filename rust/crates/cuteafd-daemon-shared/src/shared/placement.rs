@@ -21,6 +21,16 @@ fn admission_timeout(value: Option<&str>) -> Result<Duration> {
     Ok(Duration::from_secs(seconds))
 }
 
+/// Per-rank input for [`SparkAdmission::plan_fitq2`]: preplanned `#1061`
+/// [`RoutedLayerStaging`](cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging)
+/// descriptors (1:1 with `working.spark_layers`), the rank's installed Option-C
+/// AOT package directory, and the rank's admitted device budget ceiling.
+pub struct Fitq2SparkRankInput<'a> {
+    pub plans: &'a [cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging],
+    pub package: &'a std::path::Path,
+    pub device_budget: usize,
+}
+
 /// Header-derived expectations exist before workers load or coordinator owners allocate.
 pub struct SparkAdmission {
     selection: WorkerSelection,
@@ -268,6 +278,401 @@ impl SparkAdmission {
         let selection = if push_snapshot.is_some() { selection.with_push_weights() } else { selection };
         Ok(Self { selection, assignments, execution_owners: None, push_snapshot, push_manifest: None,
             qwen4moe: layers, engram_load: None, engram_prepopulated_map: None, engram_is_local_mount: false, push_view: view.clone() })
+    }
+
+    /// Native FITQ 2.0 Spark rank admission built directly from `#1061`
+    /// [`RoutedLayerStaging`](cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging)
+    /// plans and installed Option-C AOT packages, with zero legacy `Exl3Catalog` dependency.
+    ///
+    /// Enforces:
+    /// - `residency_for_fitq2_layer` + `Fitq2RankPlan` exact rank-wide arena layout
+    ///   (`other_bytes == 0`).
+    /// - `Exl3Execution::validate_fitq2_manifest` (`codebook == "fitq"`,
+    ///   `fitq_srow_bytes == 4`, Option-C `fitq2_routed_layout` matching `tile_order`,
+    ///   exact geometry/capacity/TP, and Spark output precision) and
+    ///   `Exl3Execution::validate_planned_residencies` on every required capacity.
+    /// - Exact SM121 Spark execution workspace pricing (`execution_owners`) and
+    ///   per-rank steady serve & transient load peaks within `device_budget`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_fitq2(
+        view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+        geometry: ExpertGeometry,
+        working: &SparkWorkingSet,
+        world: usize,
+        model: ModelAdmission,
+        prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+        ranks: &[Fitq2SparkRankInput<'_>],
+    ) -> Result<Self> {
+        use super::{
+            experts::exl3::{
+                execution::{
+                    Exl3Epilogue, Exl3Execution, Exl3InputFormat, Exl3Prefill, Exl3ReductionPlan,
+                    Exl3RowPolicy,
+                },
+                worker::Exl3Worker,
+            },
+            memory::push_exl3::Fitq2RankPlan,
+        };
+        use cuteafd_core::{OwnerBytes, memory_layout::spark_arena_driver_overhead_bytes};
+        use cuteafd_loader_io::Exl3Codebook;
+        use cuteafd_loader_placement::{
+            placement::rtx_onboard::routed_capacity_manifest,
+            plan::checkpoint::CoreView,
+            serving_capacity::Exl3WorkspaceLayout,
+        };
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let manifest = view
+            .fitq2()
+            .context("FITQ 2.0 Spark admission requires a FITQ 2.0 checkpoint view")?;
+        ensure!(
+            !view.is_mc() && view.mode() == CoreView::Original,
+            "FITQ 2.0 Spark admission requires original FITQ 2.0 view, got {}",
+            view.mode().name()
+        );
+        if prefill.routed() {
+            manifest
+                .a8
+                .require_a8()
+                .context("FITQ 2.0 Spark A8 prefill rejected by checkpoint manifest")?;
+        }
+        model.validate(geometry)?;
+        let selection = Self::selection(view, geometry, working, world, &model, None, None)?
+            .with_fitq_prefill(prefill);
+
+        if working.spark_layers.is_empty() {
+            ensure!(
+                ranks.is_empty()
+                    || (ranks.len() == world && ranks.iter().all(|r| r.plans.is_empty())),
+                "idle FITQ 2.0 Spark admission cannot accept non-empty rank layer plans"
+            );
+            return Ok(Self {
+                selection,
+                assignments: Self::idle(world)?,
+                execution_owners: None,
+                push_snapshot: None,
+                push_manifest: None,
+                qwen4moe: None,
+                engram_load: None,
+                engram_prepopulated_map: None,
+                engram_is_local_mount: false,
+                push_view: view.clone(),
+            });
+        }
+
+        ensure!(
+            working.spark_layers.windows(2).all(|pair| pair[0] < pair[1]),
+            "FITQ 2.0 Spark layers must be strictly ascending and unique"
+        );
+        ensure!(
+            working
+                .spark_layers
+                .iter()
+                .all(|&layer| layer < geometry.layers as usize),
+            "FITQ 2.0 Spark layer outside backbone geometry ({} layers)",
+            geometry.layers
+        );
+        ensure!(
+            ranks.len() == world,
+            "FITQ 2.0 Spark rank inputs ({}) differ from world ({world})",
+            ranks.len()
+        );
+        ensure!(
+            (geometry.intermediate as usize) % world == 0,
+            "FITQ 2.0 Spark world {world} must evenly divide intermediate {}",
+            geometry.intermediate
+        );
+
+        let expected_width = geometry.intermediate as usize / world;
+        let input_format = Exl3Worker::input_format(Some(&model))?;
+        let fp8_wire = input_format == Exl3InputFormat::Fp8K32;
+        let epilogue = if geometry.partial_replies() {
+            Exl3Epilogue::PartialReplies
+        } else {
+            Exl3Epilogue::Sum
+        };
+        let expected_output_dtype = if geometry.fp32_combined_reply() {
+            "fp32"
+        } else {
+            "bf16"
+        };
+        let row_policy = Exl3RowPolicy::for_geometry(geometry);
+        let exl3_prefill = Exl3Prefill::from(prefill);
+        let hidden = u64::from(geometry.hidden);
+        let input_row = if fp8_wire {
+            hidden
+                .checked_mul(33)
+                .map(|v| v / 32)
+                .context("FITQ 2.0 Spark FP8 wire row overflow")?
+        } else {
+            hidden
+                .checked_mul(2)
+                .context("FITQ 2.0 Spark BF16 row overflow")?
+        };
+        let topk_route_row = u64::from(geometry.topk)
+            .checked_mul(8)
+            .context("FITQ 2.0 Spark route row overflow")?;
+
+        let mut required_capacities = BTreeSet::new();
+        for extent in model.executions.owners() {
+            for cap in row_policy.capacities(extent.capacity as usize)? {
+                required_capacities.insert(cap);
+            }
+        }
+        ensure!(
+            !required_capacities.is_empty(),
+            "FITQ 2.0 Spark admission resolved zero required capacities"
+        );
+
+        let mut assignments = Vec::with_capacity(world);
+        let mut workspaces = Vec::with_capacity(world);
+        for (rank, input) in ranks.iter().enumerate() {
+            ensure!(
+                input.plans.len() == working.spark_layers.len(),
+                "FITQ 2.0 Spark rank {rank} supplied {} layer plans for {} assigned layers",
+                input.plans.len(),
+                working.spark_layers.len()
+            );
+            let mut layer_plans = Vec::with_capacity(input.plans.len());
+            for (&layer, plan) in working.spark_layers.iter().zip(input.plans.iter()) {
+                ensure!(
+                    plan.world == world
+                        && plan.rank == rank
+                        && plan.hidden == geometry.hidden as usize
+                        && plan.experts == geometry.experts as usize
+                        && plan.global_intermediate == geometry.intermediate as usize
+                        && plan.local_intermediate == expected_width
+                        && plan.gated == geometry.activation.is_gated(),
+                    "FITQ 2.0 Spark rank {rank} layer {layer} ({}) disagrees with {} TP{world} geometry/gatedness",
+                    plan.layer_prefix,
+                    geometry.key()
+                );
+                layer_plans.push((layer, plan));
+            }
+
+            let rank_plan = Fitq2RankPlan::new(&layer_plans, world, rank, input.device_budget)?;
+            let residency_refs: Vec<&_> = rank_plan.residencies.iter().collect();
+
+            let mut manifests = BTreeMap::<u32, serde_json::Value>::new();
+            let mut reduction_dirs = Vec::with_capacity(required_capacities.len());
+            for &cap in &required_capacities {
+                let meta = routed_capacity_manifest(
+                    input.package,
+                    Exl3Codebook::FitqF32,
+                    cap,
+                    prefill,
+                )?;
+                Exl3Execution::validate_fitq2_manifest(
+                    &meta,
+                    geometry,
+                    cap,
+                    world,
+                    rank_plan.tile_order,
+                )?;
+                ensure!(
+                    meta.get("compute") == Some(&serde_json::json!([12, 1]))
+                        && !meta
+                            .get("row_addresses")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false)
+                        && meta.get("output_dtype").and_then(serde_json::Value::as_str)
+                            == Some(expected_output_dtype),
+                    "FITQ 2.0 Spark rank {rank} m{cap} requires SM121 non-segment {expected_output_dtype}-output Option-C export (got compute={:?}, output_dtype={:?})",
+                    meta.get("compute"),
+                    meta.get("output_dtype")
+                );
+                let dir = exl3_prefill.directory(input.package, cap);
+                Exl3Execution::validate_planned_residencies(&dir, &residency_refs, geometry)?;
+                reduction_dirs.push(dir);
+                manifests.insert(cap, meta);
+            }
+            Exl3ReductionPlan::new(&reduction_dirs)?;
+
+            // Validate optional merged-wave segments program if installed beside this rank's package.
+            let segments_info = if let Some(seg_dir) = Exl3Worker::segments_directory_for_input(
+                input.package,
+                epilogue,
+                input_format,
+                exl3_prefill,
+            ) {
+                let seg_meta: serde_json::Value = serde_json::from_slice(
+                    &super::experts::exl3::read_export_manifest_bytes(
+                        &seg_dir,
+                        Some(Exl3Codebook::FitqF32),
+                    )?,
+                )?;
+                let seg_cap = u32::try_from(
+                    seg_meta["capacity"]
+                        .as_u64()
+                        .context("FITQ 2.0 segments manifest missing capacity")?,
+                )?;
+                Exl3Execution::validate_fitq2_manifest(
+                    &seg_meta,
+                    geometry,
+                    seg_cap,
+                    world,
+                    rank_plan.tile_order,
+                )?;
+                ensure!(
+                    seg_meta.get("compute") == Some(&serde_json::json!([12, 1])),
+                    "FITQ 2.0 Spark rank {rank} segments requires SM121 Option-C export (got compute={:?})",
+                    seg_meta.get("compute")
+                );
+                let (seg_geom, seg_ingress, decoded_bf16) =
+                    Exl3Execution::segment_program_shared(&seg_dir)?;
+                ensure!(
+                    seg_ingress == input_format,
+                    "FITQ 2.0 Spark rank {rank} segments ingress disagrees with ModelAdmission"
+                );
+                Some((seg_geom, decoded_bf16))
+            } else {
+                None
+            };
+
+            let workspace = model
+                .executions
+                .workspace_bytes(|extent| -> Result<OwnerBytes> {
+                    let caps = row_policy.capacities(extent.capacity as usize)?;
+                    let owner_manifests: Vec<serde_json::Value> = caps
+                        .iter()
+                        .map(|c| {
+                            manifests
+                                .get(c)
+                                .cloned()
+                                .with_context(|| format!("missing validated FITQ 2.0 m{c} manifest"))
+                        })
+                        .collect::<Result<_>>()?;
+                    let layout =
+                        Exl3WorkspaceLayout::from_manifests(&owner_manifests, fp8_wire, epilogue)?;
+                    let route_io = u64::from(extent.capacity)
+                        .checked_mul(topk_route_row)
+                        .context("FITQ 2.0 Spark route I/O overflow")?;
+                    let pinned_routes = u64::from(extent.staging_rows)
+                        .checked_mul(topk_route_row)
+                        .context("FITQ 2.0 Spark route staging overflow")?;
+                    if let (Some((seg_geom, decoded_bf16)), Some(seg_rows), Some(staged)) =
+                        (segments_info, extent.segment_rows(), extent.staged_rows())
+                    {
+                        let (seg_layout, seg_total) = seg_geom
+                            .named_layout(seg_rows)
+                            .context("FITQ 2.0 Spark merged rows exceed segments program")?;
+                        let scratch = layout
+                            .combined_with_segment(&seg_layout, seg_total)?
+                            .checked_add(
+                                cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES,
+                            )
+                            .context("FITQ 2.0 Spark combined workspace overflow")?;
+                        let input_io = u64::from(staged.max(extent.capacity))
+                            .checked_mul(input_row)
+                            .context("FITQ 2.0 Spark staged input I/O overflow")?;
+                        let tables = u64::try_from(
+                            super::experts::execution::waves::WaveStaging::table_bytes(
+                                extent,
+                                geometry.topk as usize,
+                            )
+                            .context("FITQ 2.0 Spark wave tables overflow")?,
+                        )?;
+                        let decoded = if decoded_bf16 {
+                            u64::from(seg_rows)
+                                .checked_mul(hidden * 2)
+                                .context("FITQ 2.0 Spark decoded plane overflow")?
+                        } else {
+                            0
+                        };
+                        let io = input_io
+                            .checked_add(route_io)
+                            .and_then(|v| v.checked_add(tables))
+                            .and_then(|v| v.checked_add(decoded))
+                            .context("FITQ 2.0 Spark merged-wave I/O overflow")?;
+                        let desc = u64::try_from(
+                            super::experts::execution::waves::WaveStaging::pinned_bytes(extent),
+                        )?;
+                        let pinned_staging = pinned_routes
+                            .checked_add(desc)
+                            .context("FITQ 2.0 Spark pinned descriptor overflow")?;
+                        return Ok(OwnerBytes {
+                            scratch,
+                            io,
+                            pinned_staging,
+                        });
+                    }
+                    let scratch = layout.bytes()?;
+                    let io = u64::from(extent.capacity)
+                        .checked_mul(input_row)
+                        .and_then(|v| v.checked_add(route_io))
+                        .context("FITQ 2.0 Spark singleton owner I/O overflow")?;
+                    Ok(OwnerBytes {
+                        scratch,
+                        io,
+                        pinned_staging: pinned_routes,
+                    })
+                })?
+                .context("FITQ 2.0 Spark execution workspace overflow")?;
+
+            let io = working.rank_endpoints_io(rank, geometry, &model.endpoints, model.rings)?;
+            ensure!(
+                workspace.device_bytes >= io.intake,
+                "FITQ 2.0 Spark rank {rank} execution workspace {} omits intake {}",
+                workspace.device_bytes,
+                io.intake
+            );
+
+            let driver = spark_arena_driver_overhead_bytes(rank_plan.resident_bytes);
+            let io_total = io
+                .mapped_rings
+                .checked_add(io.host_exchange)
+                .and_then(|v| v.checked_add(io.row_indices))
+                .and_then(|v| v.checked_add(io.endpoint_staging))
+                .context("FITQ 2.0 Spark transport I/O total overflow")?;
+            let ws_total = workspace
+                .device_bytes
+                .checked_add(workspace.pinned_bytes)
+                .context("FITQ 2.0 Spark workspace total overflow")?;
+            let serve_total = rank_plan
+                .resident_bytes
+                .checked_add(driver)
+                .and_then(|v| v.checked_add(io_total))
+                .and_then(|v| v.checked_add(ws_total))
+                .context("FITQ 2.0 Spark steady serve byte total overflow")?;
+            let load_total = rank_plan
+                .resident_bytes
+                .checked_add(driver)
+                .and_then(|v| v.checked_add(io_total))
+                .and_then(|v| v.checked_add(rank_plan.transient_staging_bytes))
+                .context("FITQ 2.0 Spark load peak byte total overflow")?;
+            let budget_u64 = u64::try_from(input.device_budget)?;
+            ensure!(
+                serve_total <= budget_u64,
+                "FITQ 2.0 Spark rank {rank} steady serve bytes {serve_total} (resident={}, driver={driver}, io={io_total}, workspace={ws_total}) exceed budget {budget_u64}",
+                rank_plan.resident_bytes
+            );
+            ensure!(
+                load_total <= budget_u64,
+                "FITQ 2.0 Spark rank {rank} load peak bytes {load_total} (resident={}, driver={driver}, io={io_total}, transient={}) exceed budget {budget_u64}",
+                rank_plan.resident_bytes,
+                rank_plan.transient_staging_bytes
+            );
+
+            assignments.push(rank_plan.spark_assignment(rank, io)?);
+            workspaces.push(workspace);
+        }
+
+        Ok(Self {
+            selection,
+            assignments,
+            execution_owners: Some(workspaces),
+            push_snapshot: None,
+            push_manifest: None,
+            qwen4moe: None,
+            engram_load: None,
+            engram_prepopulated_map: None,
+            engram_is_local_mount: false,
+            push_view: view.clone(),
+        })
+    }
+
+    pub fn execution_owners(&self) -> Option<&[cuteafd_core::expert_geometry::SparkWorkspaceBytes]> {
+        self.execution_owners.as_deref()
     }
 
     fn selection(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView, geometry: ExpertGeometry,
@@ -2653,6 +3058,702 @@ mod tests {
             );
             drop(s0);
         }
+
+        Ok(())
+    }
+
+    /// Write a sparse, header-valid FITQ 2.0 snapshot with exact real-geometry routed layers
+    /// (zero payload disk I/O via `File::set_len`) so `plan_routed_layer_staging` and
+    /// `SparkAdmission::plan_fitq2` exercise genuine production shapes in milliseconds.
+    fn write_sparse_fitq2_routed_snapshot(
+        dir: &Path,
+        geometry: ExpertGeometry,
+        layer_ids: &[usize],
+        prefix_fn: impl Fn(usize) -> String,
+        codes: (&str, &str),
+        a8_block_size: Option<Option<u64>>,
+    ) -> Result<()> {
+        use std::io::Write;
+        let hidden = geometry.hidden as usize;
+        let inter = geometry.intermediate as usize;
+        let experts = geometry.experts as usize;
+        let gated = geometry.activation.is_gated();
+        let code_meta = |c: &str| -> (usize, u32) {
+            match c {
+                "fq2" => (16, 0x3e004030),
+                "fq2p5" => (20, 0x3e05617a),
+                "fq3" => (24, 0x3e18a01c),
+                "fq3p5" => (28, 0x3e14f4b8),
+                "fq4" => (32, 0x3df62acf),
+                "fq6" => (48, 0x3d116618),
+                other => panic!("unsupported test FITQ code {other}"),
+            }
+        };
+
+        let mut st_header = serde_json::Map::new();
+        let mut weight_map = serde_json::Map::new();
+        let mut manifest_tensors = serde_json::Map::new();
+        let mut cursor = 0u64;
+        let mut pad_idx = 0usize;
+        let shard_name = "model.safetensors";
+
+        let mut push_part = |key: String, dtype: &str, shape: Vec<usize>, align: bool| {
+            let elem: u64 = match dtype {
+                "U8" => 1,
+                "U32" | "F32" => 4,
+                other => panic!("unexpected dtype {other}"),
+            };
+            let len = shape.iter().fold(elem, |acc, &d| acc * d as u64);
+            if (align || len >= 256) && cursor % 256 != 0 {
+                let pad = 256 - (cursor % 256);
+                let pk = format!("__fitq_pad_{pad_idx}");
+                pad_idx += 1;
+                st_header.insert(
+                    pk,
+                    serde_json::json!({
+                        "dtype": "U8",
+                        "shape": [pad],
+                        "data_offsets": [cursor, cursor + pad],
+                    }),
+                );
+                cursor += pad;
+            }
+            let start = cursor;
+            let end = start + len;
+            cursor = end;
+            st_header.insert(
+                key.clone(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [start, end],
+                }),
+            );
+            weight_map.insert(key, serde_json::json!(shard_name));
+        };
+
+        for &layer in layer_ids {
+            let prefix = prefix_fn(layer);
+            let sign_in_name = format!("L{layer}.in");
+            let sign_bits_key = format!("p_s_{layer}_in");
+            push_part(sign_bits_key.clone(), "U32", vec![hidden / 32], false);
+            manifest_tensors.insert(
+                sign_in_name.clone(),
+                serde_json::json!({
+                    "kind": "signs",
+                    "block": 128,
+                    "n": hidden,
+                    "shape": [hidden],
+                    "layer": layer as i64,
+                    "role": "in_signs",
+                    "shard": 0,
+                    "parts": { "bits": sign_bits_key },
+                }),
+            );
+            let down_sign_name = format!("L{layer}.down.in");
+            let down_bits_key = format!("p_s_{layer}_down");
+            push_part(down_bits_key.clone(), "U32", vec![inter / 32], false);
+            manifest_tensors.insert(
+                down_sign_name.clone(),
+                serde_json::json!({
+                    "kind": "signs",
+                    "block": 128,
+                    "n": inter,
+                    "shape": [inter],
+                    "layer": layer as i64,
+                    "role": "down_in_signs",
+                    "shard": 0,
+                    "parts": { "bits": down_bits_key },
+                }),
+            );
+
+            for e in 0..experts {
+                let c = if e % 2 == 0 { codes.0 } else { codes.1 };
+                let (words, unit_bits) = code_meta(c);
+                let mut projs: Vec<(&str, [usize; 2], &str)> = Vec::new();
+                if gated {
+                    projs.push(("gate_proj", [inter, hidden], sign_in_name.as_str()));
+                }
+                projs.push(("up_proj", [inter, hidden], sign_in_name.as_str()));
+                projs.push(("down_proj", [hidden, inter], down_sign_name.as_str()));
+                for (leaf, [n, k], sin) in projs {
+                    let rec_name = format!("{prefix}.experts.{e}.{leaf}.weight");
+                    let sk = format!("p_{layer}_{e}_{leaf}_st");
+                    let rk = format!("p_{layer}_{e}_{leaf}_sr");
+                    let ok = format!("p_{layer}_{e}_{leaf}_os");
+                    push_part(sk.clone(), "U32", vec![k / 16, n / 16, words], true);
+                    push_part(rk.clone(), "F32", vec![n], true);
+                    push_part(ok.clone(), "U32", vec![n / 32], false);
+                    let entry = serde_json::json!({
+                        "kind": "packed",
+                        "code": c,
+                        "shape": [n, k],
+                        "layer": layer as i64,
+                        "role": leaf,
+                        "shard": 0,
+                        "rot_in": 128,
+                        "rot_out": 128,
+                        "sign_in": sin,
+                        "tile_order": "input_major",
+                        "effort": "default",
+                        "unit": f32::from_bits(unit_bits) as f64,
+                        "parts": { "streams": sk, "s_row": rk, "out_signs": ok },
+                    });
+                    manifest_tensors.insert(rec_name, entry);
+                }
+            }
+        }
+
+        // Write safetensors header with 256B-aligned data_offset and 16KiB-aligned sparse file length.
+        st_header.insert(
+            "__metadata__".into(),
+            serde_json::json!({
+                "format": "fitq",
+                "version": "2.0",
+                "tile_order": "input_major",
+                "manifest": "fitq_manifest.json",
+            }),
+        );
+        // Reserve final shard pad key after computing data_offset.
+        let base_header = serde_json::to_vec(&st_header)?;
+        // Account for up to 128 extra bytes for optional `__fitq_shard_pad`.
+        let est_data_offset = ((8 + base_header.len() + 128) as u64).next_multiple_of(256);
+        let total_bytes = (est_data_offset + cursor).next_multiple_of(16384);
+        let final_pad = total_bytes - est_data_offset - cursor;
+        if final_pad > 0 {
+            st_header.insert(
+                "__fitq_shard_pad".into(),
+                serde_json::json!({
+                    "dtype": "U8",
+                    "shape": [final_pad],
+                    "data_offsets": [cursor, cursor + final_pad],
+                }),
+            );
+        }
+        let mut header_bytes = serde_json::to_vec(&st_header)?;
+        let header_pad = (est_data_offset as usize)
+            .checked_sub(8 + header_bytes.len())
+            .context("sparse header pad underflow")?;
+        header_bytes.resize(header_bytes.len() + header_pad, b' ');
+        let mut file = std::fs::File::create(dir.join(shard_name))?;
+        file.write_all(&(header_bytes.len() as u64).to_le_bytes())?;
+        file.write_all(&header_bytes)?;
+        file.set_len(total_bytes)?;
+
+        let mut meta = serde_json::json!({
+            "snapshot": "test-fitq2",
+            "partial": null,
+            "trim": null,
+            "names": {
+                "embedding": "model.embed_tokens",
+                "experts": "experts",
+                "head": "lm_head",
+                "layers": "layers",
+            },
+            "weights_sha256": "0".repeat(64),
+            "shards": [{ "file": shard_name, "bytes": total_bytes, "data_offset": est_data_offset }],
+        });
+        if let Some(blk) = a8_block_size {
+            meta["a8_block_size"] = match blk {
+                Some(n) => serde_json::json!(n),
+                None => serde_json::Value::Null,
+            };
+        }
+        std::fs::write(
+            dir.join("fitq_manifest.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "format": "FITQ",
+                "version": 2,
+                "tile_order": "input_major",
+                "meta": meta,
+                "tensors": manifest_tensors,
+            }))?,
+        )?;
+        std::fs::write(
+            dir.join("model.safetensors.index.json"),
+            serde_json::to_vec(&serde_json::json!({ "weight_map": weight_map }))?,
+        )?;
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "num_hidden_layers": geometry.layers,
+                "quantization_config": {
+                    "quant_method": "fitq",
+                    "version": "2.0",
+                    "tile_order": "input_major",
+                    "manifest": "fitq_manifest.json",
+                }
+            }))?,
+        )?;
+        Ok(())
+    }
+
+    fn write_spark_fitq2_package(
+        root: &Path,
+        geometry: ExpertGeometry,
+        tp: usize,
+        bits: [usize; 2],
+        tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+        capacities: &[u32],
+        output_dtype: &str,
+        layout_override: Option<Option<&str>>,
+        srow_override: Option<Option<u64>>,
+    ) -> Result<()> {
+        let hidden = geometry.hidden as usize;
+        let width = geometry.intermediate as usize / tp;
+        let activation = match geometry.activation() {
+            cuteafd_core::FfnActivation::ClampedRelu2 { .. } => "clamped_relu2",
+            _ => "silu",
+        };
+        let layout_val = layout_override.unwrap_or(Some(
+            crate::shared::experts::exl3::fitq2::routed_layout_name(tile_order),
+        ));
+        let srow_val = srow_override.unwrap_or(Some(4));
+        for &cap in capacities {
+            let dir = root.join(format!("m{cap}"));
+            std::fs::create_dir_all(&dir)?;
+            let routed = cap as usize * geometry.topk as usize;
+            let mut doc = serde_json::json!({
+                "schema": "cuteafd.v41-exl3-aot.v1",
+                "sparkinfer_revision": "test-rev",
+                "compute": [12, 1],
+                "sms": 48,
+                "capacity": cap,
+                "decode_capacity": cap <= crate::shared::experts::exl3::execution::Exl3Prefill::DECODE_ROWS,
+                "hidden": hidden,
+                "intermediate": width,
+                "experts": geometry.experts,
+                "top_k": geometry.topk,
+                "output_dtype": output_dtype,
+                "activation": activation,
+                "codebook": "fitq",
+                "bits": bits,
+                "swiglu_limit": geometry.swiglu_limit(),
+                "direct": false,
+                "route_block": 8,
+                "tile": [64, 256, 64, 256],
+                "blocks_per_sm": 1,
+                "trellis_lut": { "file": "trellis_lut.bin", "bytes": 4096, "sha256": "00" },
+                "objects": [
+                    { "label": "v41_exl3_core", "pointer_slots": ["up_suh_ptr"], "scalar_slots": ["active_m"] },
+                    { "label": "v41_exl3_sum", "pointer_slots": ["fc2_ptr", "output_ptr"], "scalar_slots": ["active_m"] }
+                ],
+                "buffers": {
+                    "fc2": { "bytes": routed * hidden * 2, "dtype": "torch.float16", "allocation": "fc2", "zero_on_create": false },
+                    "output": {
+                        "bytes": cap as usize * hidden * if output_dtype == "fp32" { 4 } else { 2 },
+                        "dtype": if output_dtype == "fp32" { "torch.float32" } else { "torch.bfloat16" },
+                        "allocation": "output",
+                        "zero_on_create": false
+                    },
+                    "workspace": { "bytes": 1024, "dtype": "torch.int32", "allocation": "workspace", "zero_on_create": true }
+                }
+            });
+            if let Some(tag) = layout_val {
+                doc["fitq2_routed_layout"] = serde_json::json!(tag);
+            }
+            if let Some(srow) = srow_val {
+                doc["fitq_srow_bytes"] = serde_json::json!(srow);
+            }
+            std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec_pretty(&doc)?)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn plan_fitq2_admits_qwen4_nemochonk_glmf_exact_accounting_and_fails_closed() -> Result<()> {
+        use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q4K6};
+        use cuteafd_loader_placement::{
+            formats::fitq2::{ExpertTileOrder, plan_routed_layer_staging},
+            plan::{
+                checkpoint::{CheckpointView, CoreView},
+                fitq_prefill::Policy,
+            },
+        };
+
+        let make_model = |ingress: SparkIngress, capacity: u32| -> Result<ModelAdmission> {
+            let executions = cuteafd_core::SparkExecutions::admit(
+                &[16],
+                capacity,
+                capacity,
+                1,
+                &cuteafd_core::EXL3_CAPACITIES,
+            )?;
+            ModelAdmission::new(
+                vec![SparkEndpoint {
+                    ring_depth: None,
+                    capacity,
+                    ingress,
+                    partial_reply_bytes: None,
+                }],
+                SparkRings {
+                    max_frame_bytes: 64 << 20,
+                    depth: 2,
+                    slot_bytes: 2 << 20,
+                    alignment: 4096,
+                },
+                executions,
+            )
+        };
+
+        // 1. Qwen4 MoE (gated fq4+fq6, BF16 ingress, TP2, both InputMajor and N64Major) +
+        //    NemoChonk Flash (ungated clamped_relu2 fq2p5+fq3p5, BF16 ingress, TP2) +
+        //    GLM Flash (gated fq2+fq3, FP8-K32 ingress, TP2).
+        for (geom, layers, codes, bits, ingress, order, prefix_kind) in [
+            (
+                ExpertGeometry::QWEN4_MOE,
+                vec![2usize, 5usize],
+                ("fq4", "fq6"),
+                [4, FITQ_Q4K6],
+                SparkIngress::Bf16,
+                ExpertTileOrder::InputMajor,
+                "mlp",
+            ),
+            (
+                ExpertGeometry::QWEN4_MOE,
+                vec![3usize],
+                ("fq4", "fq6"),
+                [4, FITQ_Q4K6],
+                SparkIngress::Bf16,
+                ExpertTileOrder::N64Major,
+                "mlp",
+            ),
+            (
+                ExpertGeometry::NEMOCHONK_FLASH,
+                vec![1usize, 4usize],
+                ("fq2p5", "fq3p5"),
+                [FITQ_Q3K2P5, FITQ_Q2K3P5],
+                SparkIngress::Bf16,
+                ExpertTileOrder::InputMajor,
+                "layers",
+            ),
+            (
+                ExpertGeometry::GLM5_FLASH,
+                vec![1usize],
+                ("fq2", "fq3"),
+                [FITQ_FQ2, FITQ_FQ3],
+                SparkIngress::Fp8K32,
+                ExpertTileOrder::InputMajor,
+                "mlp",
+            ),
+        ] {
+            let snap = tempfile::tempdir()?;
+            write_sparse_fitq2_routed_snapshot(
+                snap.path(),
+                geom,
+                &layers,
+                |l| {
+                    if prefix_kind == "layers" {
+                        format!("layers.{l}")
+                    } else {
+                        format!("model.layers.{l}.mlp")
+                    }
+                },
+                codes,
+                Some(Some(128)),
+            )?;
+            let view = CheckpointView::select(snap.path(), CoreView::Original)?;
+            let world = 2usize;
+            let cap = 256u32;
+            let model = make_model(ingress, cap)?;
+            let working = SparkWorkingSet {
+                rtx_layers: vec![],
+                spark_layers: layers.clone(),
+                spark_ranks: world,
+                prefill_lanes: 1,
+            };
+            let caps = crate::shared::experts::exl3::execution::Exl3RowPolicy::for_geometry(geom)
+                .capacities(cap as usize)?;
+
+            let mut rank_pkgs = Vec::new();
+            let mut rank_staged = Vec::new();
+            for rank in 0..world {
+                let pkg = tempfile::tempdir()?;
+                write_spark_fitq2_package(
+                    pkg.path(),
+                    geom,
+                    world,
+                    bits,
+                    order,
+                    &caps,
+                    "bf16",
+                    None,
+                    None,
+                )?;
+                let mut staged = Vec::new();
+                for &l in &layers {
+                    let prefix = if prefix_kind == "layers" {
+                        format!("layers.{l}")
+                    } else {
+                        format!("model.layers.{l}.mlp")
+                    };
+                    staged.push(plan_routed_layer_staging(
+                        &view, &prefix, world, rank, false, false, order,
+                    )?);
+                }
+                rank_pkgs.push(pkg);
+                rank_staged.push(staged);
+            }
+
+            let inputs: Vec<Fitq2SparkRankInput<'_>> = (0..world)
+                .map(|r| Fitq2SparkRankInput {
+                    plans: &rank_staged[r],
+                    package: rank_pkgs[r].path(),
+                    device_budget: 64 << 30,
+                })
+                .collect();
+
+            let admission = SparkAdmission::plan_fitq2(
+                &view,
+                geom,
+                &working,
+                world,
+                model.clone(),
+                Policy::Exact,
+                &inputs,
+            )?;
+            assert!(!admission.pushes());
+            assert_eq!(admission.selection.fitq_prefill(), Some(Policy::Exact));
+            assert_eq!(admission.assignments.len(), world);
+            let owners = admission
+                .execution_owners()
+                .context("plan_fitq2 must record priced SM121 workspace owners")?;
+            assert_eq!(owners.len(), world);
+
+            let planned_totals = admission.planned_rank_bytes();
+            let mut reports = Vec::with_capacity(world);
+            for rank in 0..world {
+                let plan_refs: Vec<&_> = rank_staged[rank].iter().collect();
+                let expected_arena = crate::shared::experts::exl3::fitq2::rank_arena_layout(
+                    0,
+                    "spark-fitq2",
+                    &plan_refs,
+                )?;
+                assert_eq!(
+                    admission.assignments[rank].resident_bytes,
+                    expected_arena.bytes() as u64
+                );
+                assert_eq!(admission.assignments[rank].slices.len(), layers.len());
+                if !geom.activation.is_gated() {
+                    for s in &admission.assignments[rank].slices {
+                        assert!(s.legacy().unwrap().projection_counts.iter().all(|c| c[0] == 0));
+                    }
+                }
+                let mut report = idle_report(rank as u32);
+                report.resident_bytes = admission.assignments[rank].resident_bytes;
+                report.slices = admission.assignments[rank].slices.clone();
+                report.runtime.workspace_bytes = owners[rank].device_bytes;
+                report.runtime.pinned_workspace_bytes = owners[rank].pinned_bytes;
+                report.mapped_ring_bytes = admission.assignments[rank].io.mapped_rings;
+                report.host_exchange_bytes = admission.assignments[rank].io.host_exchange;
+                report.row_indices_bytes = admission.assignments[rank].io.row_indices;
+                reports.push(report);
+            }
+            admission.reconcile(&reports)?;
+
+            // Tampering with workspace bytes or resident bytes fails reconciliation cleanly.
+            let mut bad_ws = reports.clone();
+            bad_ws[0].runtime.workspace_bytes += 4096;
+            assert!(admission.reconcile(&bad_ws).is_err());
+
+            // Exact budget boundary: planned_rank_bytes[0] succeeds (when >= load peak),
+            // planned_rank_bytes[0] - 1 fails closed!
+            let exact_budget = usize::try_from(planned_totals[0])?;
+            let mut tight_inputs: Vec<Fitq2SparkRankInput<'_>> = (0..world)
+                .map(|r| Fitq2SparkRankInput {
+                    plans: &rank_staged[r],
+                    package: rank_pkgs[r].path(),
+                    device_budget: usize::try_from(planned_totals[r]).unwrap(),
+                })
+                .collect();
+            tight_inputs[0].device_budget = exact_budget - 1;
+            assert!(
+                SparkAdmission::plan_fitq2(
+                    &view,
+                    geom,
+                    &working,
+                    world,
+                    model.clone(),
+                    Policy::Exact,
+                    &tight_inputs,
+                )
+                .is_err()
+            );
+
+            // Idle working set admits cleanly with 0 resident bytes and seals prefill policy.
+            let idle = SparkAdmission::plan_fitq2(
+                &view,
+                geom,
+                &SparkWorkingSet::default(),
+                world,
+                model,
+                Policy::Exact,
+                &[],
+            )?;
+            assert!(idle.assignments.iter().all(|a| a.resident_bytes == 0 && a.slices.is_empty()));
+            assert_eq!(idle.selection.fitq_prefill(), Some(Policy::Exact));
+        }
+
+        // 2. Fail-closed checks on pre-C6 / bad srow / mismatched tile order / wrong output_dtype /
+        //    A8-disabled manifest / non-FITQ2 checkpoint view.
+        let snap = tempfile::tempdir()?;
+        let geom = ExpertGeometry::QWEN4_MOE;
+        let layers = vec![0usize];
+        write_sparse_fitq2_routed_snapshot(
+            snap.path(),
+            geom,
+            &layers,
+            |l| format!("model.layers.{l}.mlp"),
+            ("fq4", "fq6"),
+            Some(None), // a8_block_size: null (WholeToken) -> A8 forbidden!
+        )?;
+        let view = CheckpointView::select(snap.path(), CoreView::Original)?;
+        let world = 2usize;
+        let cap = 256u32;
+        let model = make_model(SparkIngress::Bf16, cap)?;
+        let working = SparkWorkingSet {
+            rtx_layers: vec![],
+            spark_layers: layers.clone(),
+            spark_ranks: world,
+            prefill_lanes: 1,
+        };
+        let caps = crate::shared::experts::exl3::execution::Exl3RowPolicy::for_geometry(geom)
+            .capacities(cap as usize)?;
+        let plans_r0 = vec![plan_routed_layer_staging(
+            &view,
+            "model.layers.0.mlp",
+            world,
+            0,
+            false,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?];
+        let plans_r1 = vec![plan_routed_layer_staging(
+            &view,
+            "model.layers.0.mlp",
+            world,
+            1,
+            false,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?];
+
+        let run_with_pkg = |layout_ov: Option<Option<&str>>,
+                            srow_ov: Option<Option<u64>>,
+                            out_dtype: &str,
+                            policy: Policy|
+         -> Result<SparkAdmission> {
+            let pkg = tempfile::tempdir()?;
+            write_spark_fitq2_package(
+                pkg.path(),
+                geom,
+                world,
+                [4, FITQ_Q4K6],
+                ExpertTileOrder::InputMajor,
+                &caps,
+                out_dtype,
+                layout_ov,
+                srow_ov,
+            )?;
+            let inputs = [
+                Fitq2SparkRankInput {
+                    plans: &plans_r0,
+                    package: pkg.path(),
+                    device_budget: 64 << 30,
+                },
+                Fitq2SparkRankInput {
+                    plans: &plans_r1,
+                    package: pkg.path(),
+                    device_budget: 64 << 30,
+                },
+            ];
+            SparkAdmission::plan_fitq2(&view, geom, &working, world, model.clone(), policy, &inputs)
+        };
+
+        // Pre-C6 (missing fitq2_routed_layout) -> fails with Option-C error.
+        let pre_c6 = run_with_pkg(Some(None), None, "bf16", Policy::Exact)
+            .err()
+            .expect("pre-C6 manifest must fail")
+            .to_string();
+        assert!(pre_c6.contains("Option-C"), "{pre_c6}");
+        // Mismatched layout (N64Major package for InputMajor plan) -> fails with Option-C error.
+        let wrong_order = run_with_pkg(Some(Some("option_c_n64_major")), None, "bf16", Policy::Exact)
+            .err()
+            .expect("mismatched layout must fail")
+            .to_string();
+        assert!(wrong_order.contains("Option-C"), "{wrong_order}");
+        // fitq_srow_bytes == 2 and omitted -> fail closed.
+        assert!(run_with_pkg(None, Some(Some(2)), "bf16", Policy::Exact).is_err());
+        assert!(run_with_pkg(None, Some(None), "bf16", Policy::Exact).is_err());
+        // FP32 output package on BF16 Spark family -> fail closed.
+        assert!(run_with_pkg(None, None, "fp32", Policy::Exact).is_err());
+        // Policy::Int8 on a8_block_size: null checkpoint -> fail closed.
+        assert!(run_with_pkg(None, None, "bf16", Policy::Int8).is_err());
+
+        // SM120 RTX package must fail closed on Spark admission.
+        let rtx_pkg = tempfile::tempdir()?;
+        write_spark_fitq2_package(
+            rtx_pkg.path(),
+            geom,
+            world,
+            [4, FITQ_Q4K6],
+            ExpertTileOrder::InputMajor,
+            &caps,
+            "bf16",
+            None,
+            None,
+        )?;
+        for &cap_id in &caps {
+            let path = rtx_pkg.path().join(format!("m{cap_id}/v41_exl3.json"));
+            let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+            doc["compute"] = serde_json::json!([12, 0]);
+            std::fs::write(&path, serde_json::to_vec_pretty(&doc)?)?;
+        }
+        let rtx_inputs = [
+            Fitq2SparkRankInput {
+                plans: &plans_r0,
+                package: rtx_pkg.path(),
+                device_budget: 64 << 30,
+            },
+            Fitq2SparkRankInput {
+                plans: &plans_r1,
+                package: rtx_pkg.path(),
+                device_budget: 64 << 30,
+            },
+        ];
+        assert!(
+            SparkAdmission::plan_fitq2(
+                &view,
+                geom,
+                &working,
+                world,
+                model.clone(),
+                Policy::Exact,
+                &rtx_inputs,
+            )
+            .is_err()
+        );
+
+        // Non-FITQ2 checkpoint view fails closed.
+        let plain_dir = tempfile::tempdir()?;
+        std::fs::write(plain_dir.path().join("config.json"), b"{}")?;
+        std::fs::write(
+            plain_dir.path().join("model.safetensors.index.json"),
+            br#"{"weight_map":{}}"#,
+        )?;
+        let plain_view = CheckpointView::select(plain_dir.path(), CoreView::Original)?;
+        assert!(
+            SparkAdmission::plan_fitq2(
+                &plain_view,
+                geom,
+                &SparkWorkingSet::default(),
+                world,
+                model,
+                Policy::Exact,
+                &[],
+            )
+            .is_err()
+        );
 
         Ok(())
     }
