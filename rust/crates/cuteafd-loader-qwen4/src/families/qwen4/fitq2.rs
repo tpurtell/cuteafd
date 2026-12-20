@@ -949,9 +949,9 @@ pub fn layer_routed_arena_layout(
         let one = trellis_bytes(hidden, width, bit);
         raw.push((
             format!("tier{tier}_w13"),
-            (counts[tier][0] + counts[tier][1]) * one,
+            ((counts[tier][0] + counts[tier][1]) * one).max(16),
         ));
-        raw.push((format!("tier{tier}_w2"), counts[tier][2] * one));
+        raw.push((format!("tier{tier}_w2"), (counts[tier][2] * one).max(16)));
     }
     raw.push(("gate_suh".into(), stride * hidden * 2));
     raw.push(("up_suh".into(), stride * hidden * 2));
@@ -963,7 +963,7 @@ pub fn layer_routed_arena_layout(
     raw.push(("unit_scales".into(), experts * 4));
     for (tier, &bit) in pair.iter().enumerate() {
         let header = fitq_srow_header_bytes(bit);
-        let table = |rows: usize| header + if header > 0 && rows == 0 { 16 } else { rows };
+        let table = |rows: usize| if rows == 0 { header + 16 } else { header + rows };
         raw.push((
             format!("tier{tier}_w13_srow"),
             table((counts[tier][0] + counts[tier][1]) * width * 4),
@@ -977,11 +977,10 @@ pub fn layer_routed_arena_layout(
     let mut layout = Vec::with_capacity(raw.len());
     let mut offset = 0usize;
     for (name, bytes) in raw {
-        let size = bytes.max(16);
         offset = offset.next_multiple_of(256);
-        layout.push((name, offset, size));
+        layout.push((name, offset, bytes));
         offset = offset
-            .checked_add(size)
+            .checked_add(bytes.max(16))
             .context("FITQ 2.0 routed arena layout overflow")?;
     }
     let page = 2 * 1024 * 1024;

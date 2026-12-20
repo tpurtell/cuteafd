@@ -18,6 +18,7 @@ use crate::{
     families::qwen4::{
         core::expected as keep_list_expected,
         core_admission::stem_layer,
+        Qwen4Config,
     },
     placement::families::qwen4::moe_plan::{is_public_rht128_i4mr, MountMode},
     serving_capacity::{
@@ -78,6 +79,20 @@ const INSTALLED_MANIFEST: &str = "/opt/cuteafd/share/PROGRAMS.json";
 /// coordinator ranks and `0/1/2/4/8` Spark ranks.
 #[derive(Debug, Clone)]
 pub struct Qwen4Fitq2StagingPlan {
+    /// Model geometry from which this staging plan was constructed.
+    pub geometry: Qwen4Config,
+    /// Cluster topology (`rtx_ranks`, `spark_ranks`, `onboard_layers`, `total_layers`, etc.).
+    pub topology: Qwen4Fitq2Topology,
+    /// Optional 2-RTX contiguous layer split cut (`None` = default midpoint split).
+    pub split_cut: Option<usize>,
+    /// Checkpoint identity hash (`catalog.weights_sha256`).
+    pub weights_sha256: String,
+    /// Canonical two-tier routed code pair (`catalog.routed_pair`).
+    pub routed_pair: [usize; 2],
+    /// Active dense keep-list core code markers (`catalog.core_codes_present`).
+    pub core_codes_present: BTreeSet<usize>,
+    /// Resolved FITQ 2.0 prefill policy used to build this staging plan.
+    pub resolved_prefill: ResolvedFitq2Prefill,
     /// Active non-quantized (`Kind::Exact`) checkpoint tensors owned by each RTX rank.
     pub rtx_exact: Vec<Vec<ExactTensorStaging>>,
     /// Dense keep-list projections (`fq6` / `plain8`, `CoreSplit::Whole`) owned by each RTX rank.
@@ -888,6 +903,13 @@ impl Qwen4Fitq2StagingPlan {
         let accounting = resident_accounting(&all_exact, &all_dense, &all_routed_refs)?;
 
         Ok(Self {
+            geometry: catalog.geometry.clone(),
+            topology: topology.clone(),
+            split_cut,
+            weights_sha256: catalog.weights_sha256.clone(),
+            routed_pair: catalog.routed_pair,
+            core_codes_present: catalog.core_codes_present.clone(),
+            resolved_prefill,
             rtx_exact,
             rtx_dense,
             rtx_routed,
@@ -899,6 +921,237 @@ impl Qwen4Fitq2StagingPlan {
         })
     }
 
+    /// Validate that all per-rank vectors on this staging plan have consistent lengths matching
+    /// `self.topology`.
+    pub fn validate_rank_vectors(&self) -> Result<()> {
+        ensure!(
+            self.rtx_exact.len() == self.topology.rtx_ranks
+                && self.rtx_dense.len() == self.topology.rtx_ranks
+                && self.rtx_routed.len() == self.topology.rtx_ranks
+                && self.rtx_accounting.len() == self.topology.rtx_ranks,
+            "FITQ 2.0 staging plan RTX vector lengths disagree with topology \
+             (topology.rtx_ranks={}, exact={}, dense={}, routed={}, accounting={})",
+            self.topology.rtx_ranks,
+            self.rtx_exact.len(),
+            self.rtx_dense.len(),
+            self.rtx_routed.len(),
+            self.rtx_accounting.len()
+        );
+        ensure!(
+            self.spark_routed.len() == self.topology.spark_ranks
+                && self.spark_accounting.len() == self.topology.spark_ranks,
+            "FITQ 2.0 staging plan Spark vector lengths disagree with topology \
+             (topology.spark_ranks={}, routed={}, accounting={})",
+            self.topology.spark_ranks,
+            self.spark_routed.len(),
+            self.spark_accounting.len()
+        );
+        Ok(())
+    }
+
+    /// Verify strict binding between this staging plan and a verified `(catalog, topology, bank)`
+    /// tuple before any device upload is authorized.
+    pub fn verify_binding(
+        &self,
+        catalog: &Qwen4Fitq2Catalog,
+        topology: &Qwen4Fitq2Topology,
+        bank: &ProgramBankVerification,
+    ) -> Result<()> {
+        self.validate_rank_vectors()?;
+        self.accounting.validate()?;
+        ensure!(
+            self.topology == *topology,
+            "FITQ 2.0 staging plan topology ({:?}) differs from verified topology ({:?})",
+            self.topology,
+            topology
+        );
+        ensure!(
+            self.topology.total_layers == catalog.geometry.layers,
+            "FITQ 2.0 verified topology total_layers ({}) != catalog layers ({})",
+            self.topology.total_layers,
+            catalog.geometry.layers
+        );
+        ensure!(
+            self.geometry == catalog.geometry,
+            "FITQ 2.0 staging plan model geometry (layers={}, hidden={}, experts={}, intermediate={}) \
+             differs from verified catalog (layers={}, hidden={}, experts={}, intermediate={})",
+            self.geometry.layers,
+            self.geometry.hidden,
+            self.geometry.experts,
+            self.geometry.moe_intermediate,
+            catalog.geometry.layers,
+            catalog.geometry.hidden,
+            catalog.geometry.experts,
+            catalog.geometry.moe_intermediate
+        );
+        ensure!(
+            self.split_cut.is_none(),
+            "FITQ 2.0 staging plan split_cut ({:?}) differs from verified bank default layer split (None)",
+            self.split_cut
+        );
+        ensure!(
+            self.weights_sha256 == catalog.weights_sha256,
+            "FITQ 2.0 staging plan checkpoint identity ({}) differs from verified catalog ({})",
+            self.weights_sha256,
+            catalog.weights_sha256
+        );
+        ensure!(
+            self.core_codes_present == catalog.core_codes_present,
+            "FITQ 2.0 staging plan dense core codes ({:?}) differ from verified catalog ({:?})",
+            self.core_codes_present,
+            catalog.core_codes_present
+        );
+        ensure!(
+            self.routed_pair == catalog.routed_pair,
+            "FITQ 2.0 staging plan routed pair ({:?}) differs from verified catalog ({:?})",
+            self.routed_pair,
+            catalog.routed_pair
+        );
+        ensure!(
+            bank.package_name == catalog.package_name(),
+            "FITQ 2.0 verified program bank package ({}) differs from catalog package ({})",
+            bank.package_name,
+            catalog.package_name()
+        );
+        ensure!(
+            self.resolved_prefill == bank.resolved_prefill,
+            "FITQ 2.0 staging plan resolved prefill policy ({:?}) differs from verified program bank ({:?})",
+            self.resolved_prefill,
+            bank.resolved_prefill
+        );
+        ensure!(
+            self.accounting.exact_bytes == catalog.stored_exact_bytes,
+            "FITQ 2.0 staging plan exact bytes ({}) differ from verified catalog ({})",
+            self.accounting.exact_bytes,
+            catalog.stored_exact_bytes
+        );
+
+        let owners = topology.layer_owners(None)?;
+        let mut seen_dense = BTreeSet::new();
+        let mut sum_resident = 0u64;
+        for rank in 0..topology.rtx_ranks {
+            let acc = self
+                .rtx_accounting
+                .get(rank)
+                .with_context(|| format!("missing RTX rank {rank} accounting"))?;
+            acc.validate()?;
+            sum_resident = sum_resident
+                .checked_add(acc.total_resident_bytes)
+                .context("FITQ 2.0 RTX resident sum overflow")?;
+
+            let dense = self
+                .rtx_dense
+                .get(rank)
+                .with_context(|| format!("missing RTX rank {rank} dense plan"))?;
+            for proj in dense {
+                ensure!(
+                    seen_dense.insert(proj.stem.as_str()),
+                    "duplicate dense projection {} in FITQ 2.0 staging plan",
+                    proj.stem
+                );
+                let cat_proj = catalog
+                    .core_projections
+                    .get(&proj.stem)
+                    .with_context(|| {
+                        format!(
+                            "staging plan dense projection {} absent from verified catalog",
+                            proj.stem
+                        )
+                    })?;
+                let expected_owner = match stem_layer(&proj.stem) {
+                    Some(layer) => *owners.get(layer).with_context(|| {
+                        format!("dense stem {} layer {layer} out of range", proj.stem)
+                    })?,
+                    None => 0,
+                };
+                ensure!(
+                    expected_owner == rank,
+                    "dense projection {} assigned to RTX rank {rank}, expected rank {expected_owner}",
+                    proj.stem
+                );
+                ensure!(
+                    proj.global_shape == cat_proj.shape && proj.marker == cat_proj.marker,
+                    "dense projection {} shape/marker ({:?}, {}) differs from verified catalog ({:?}, {})",
+                    proj.stem,
+                    proj.global_shape,
+                    proj.marker,
+                    cat_proj.shape,
+                    cat_proj.marker
+                );
+            }
+
+            let part = topology.rtx_partition(&catalog.geometry, rank)?;
+            let routed = self
+                .rtx_routed
+                .get(rank)
+                .with_context(|| format!("missing RTX rank {rank} routed plan"))?;
+            ensure!(
+                routed.len() == topology.onboard_layers,
+                "RTX rank {rank} routed layer count ({}) != verified topology onboard_layers ({})",
+                routed.len(),
+                topology.onboard_layers
+            );
+            for (expected_layer, (layer, staged)) in (0..topology.onboard_layers).zip(routed) {
+                ensure!(
+                    *layer == expected_layer,
+                    "RTX rank {rank} routed layer {layer} != expected layer {expected_layer}"
+                );
+                verify_staged_routed_layer_binding(catalog, &part, *layer, staged)?;
+            }
+        }
+        ensure!(
+            seen_dense.len() == catalog.core_projections.len(),
+            "FITQ 2.0 staging plan dense projection count ({}) != verified catalog ({})",
+            seen_dense.len(),
+            catalog.core_projections.len()
+        );
+
+        let expected_spark_layers = if topology.has_spark_layers() {
+            topology.onboard_layers..topology.total_layers
+        } else {
+            0..0
+        };
+        for rank in 0..topology.spark_ranks {
+            let acc = self
+                .spark_accounting
+                .get(rank)
+                .with_context(|| format!("missing Spark rank {rank} accounting"))?;
+            acc.validate()?;
+            sum_resident = sum_resident
+                .checked_add(acc.total_resident_bytes)
+                .context("FITQ 2.0 Spark resident sum overflow")?;
+
+            let routed = self
+                .spark_routed
+                .get(rank)
+                .with_context(|| format!("missing Spark rank {rank} routed plan"))?;
+            ensure!(
+                routed.len() == expected_spark_layers.len(),
+                "Spark rank {rank} routed layer count ({}) != expected ({})",
+                routed.len(),
+                expected_spark_layers.len()
+            );
+            if topology.has_spark_layers() {
+                let part = topology.spark_partition(&catalog.geometry, rank)?;
+                for (expected_layer, (layer, staged)) in
+                    expected_spark_layers.clone().zip(routed)
+                {
+                    ensure!(
+                        *layer == expected_layer,
+                        "Spark rank {rank} routed layer {layer} != expected layer {expected_layer}"
+                    );
+                    verify_staged_routed_layer_binding(catalog, &part, *layer, staged)?;
+                }
+            }
+        }
+        ensure!(
+            sum_resident == self.accounting.total_resident_bytes,
+            "FITQ 2.0 staging plan per-rank resident sum ({sum_resident}) != cluster total ({})",
+            self.accounting.total_resident_bytes
+        );
+        Ok(())
+    }
+
     /// Assert exact byte-for-byte, offset-for-offset parity between this `#1061` staging plan
     /// and a [`Qwen4Fitq2MemoryTable`].
     pub fn verify_memory_table_parity(
@@ -906,16 +1159,33 @@ impl Qwen4Fitq2StagingPlan {
         catalog: &Qwen4Fitq2Catalog,
         table: &Qwen4Fitq2MemoryTable,
     ) -> Result<()> {
+        self.validate_rank_vectors()?;
         self.accounting.validate()?;
+        let expected_table_sparks = if self.topology.has_spark_layers() {
+            self.topology.spark_ranks
+        } else {
+            0
+        };
         ensure!(
-            self.rtx_accounting.len() == table.rtx_ranks.len()
-                && self.spark_accounting.len() == table.spark_ranks.len(),
+            self.topology.rtx_ranks == table.rtx_ranks.len()
+                && expected_table_sparks == table.spark_ranks.len(),
             "FITQ 2.0 staging plan rank counts differ from memory table"
         );
 
         let mut sum_resident = 0u64;
         for (rank, rtx_mem) in table.rtx_ranks.iter().enumerate() {
-            let acc = &self.rtx_accounting[rank];
+            let acc = self
+                .rtx_accounting
+                .get(rank)
+                .with_context(|| format!("missing RTX rank {rank} accounting"))?;
+            let dense = self
+                .rtx_dense
+                .get(rank)
+                .with_context(|| format!("missing RTX rank {rank} dense plan"))?;
+            let routed = self
+                .rtx_routed
+                .get(rank)
+                .with_context(|| format!("missing RTX rank {rank} routed plan"))?;
             acc.validate()?;
             sum_resident = sum_resident
                 .checked_add(acc.total_resident_bytes)
@@ -928,7 +1198,7 @@ impl Qwen4Fitq2StagingPlan {
             );
             let staged_dense_arena = dense_staging_arena_layout(
                 format!("qwen4moe:fitq2.core.rtx{rank}.weights"),
-                &self.rtx_dense[rank],
+                dense,
             )?;
             ensure!(
                 staged_dense_arena == rtx_mem.core.weight_arena,
@@ -940,10 +1210,10 @@ impl Qwen4Fitq2StagingPlan {
                 rtx_mem.core.weight_arena.views().len()
             );
             ensure!(
-                self.rtx_routed[rank].len() == rtx_mem.onboard_layers.len(),
+                routed.len() == rtx_mem.onboard_layers.len(),
                 "RTX rank {rank} routed layer count mismatch"
             );
-            for ((layer, staged), (&mem_layer, &mem_bytes)) in self.rtx_routed[rank]
+            for ((layer, staged), (&mem_layer, &mem_bytes)) in routed
                 .iter()
                 .zip(
                     rtx_mem
@@ -957,27 +1227,58 @@ impl Qwen4Fitq2StagingPlan {
             }
         }
 
-        for (rank, spark_mem) in table.spark_ranks.iter().enumerate() {
-            let acc = &self.spark_accounting[rank];
-            acc.validate()?;
-            sum_resident = sum_resident
-                .checked_add(acc.total_resident_bytes)
-                .context("FITQ 2.0 Spark resident sum overflow")?;
-            ensure!(
-                self.spark_routed[rank].len() == spark_mem.layers.len(),
-                "Spark rank {rank} routed layer count mismatch"
-            );
-            for ((layer, staged), (&mem_layer, &mem_bytes)) in self.spark_routed[rank]
-                .iter()
-                .zip(
-                    spark_mem
-                        .layers
-                        .iter()
-                        .zip(&spark_mem.per_layer_arena_bytes),
-                )
-            {
-                ensure!(*layer == mem_layer, "Spark rank {rank} routed layer order mismatch");
-                verify_routed_layer_parity(catalog, *layer, &spark_mem.partition, staged, mem_bytes)?;
+        if table.spark_ranks.is_empty() {
+            for rank in 0..self.topology.spark_ranks {
+                let acc = self
+                    .spark_accounting
+                    .get(rank)
+                    .with_context(|| format!("missing Spark rank {rank} accounting"))?;
+                let routed = self
+                    .spark_routed
+                    .get(rank)
+                    .with_context(|| format!("missing Spark rank {rank} routed plan"))?;
+                acc.validate()?;
+                ensure!(
+                    routed.is_empty() && acc.total_resident_bytes == 0,
+                    "Spark rank {rank} has unexpected routed weights with zero Spark table ranks"
+                );
+            }
+        } else {
+            for (rank, spark_mem) in table.spark_ranks.iter().enumerate() {
+                let acc = self
+                    .spark_accounting
+                    .get(rank)
+                    .with_context(|| format!("missing Spark rank {rank} accounting"))?;
+                let routed = self
+                    .spark_routed
+                    .get(rank)
+                    .with_context(|| format!("missing Spark rank {rank} routed plan"))?;
+                acc.validate()?;
+                sum_resident = sum_resident
+                    .checked_add(acc.total_resident_bytes)
+                    .context("FITQ 2.0 Spark resident sum overflow")?;
+                ensure!(
+                    routed.len() == spark_mem.layers.len(),
+                    "Spark rank {rank} routed layer count mismatch"
+                );
+                for ((layer, staged), (&mem_layer, &mem_bytes)) in routed
+                    .iter()
+                    .zip(
+                        spark_mem
+                            .layers
+                            .iter()
+                            .zip(&spark_mem.per_layer_arena_bytes),
+                    )
+                {
+                    ensure!(*layer == mem_layer, "Spark rank {rank} routed layer order mismatch");
+                    verify_routed_layer_parity(
+                        catalog,
+                        *layer,
+                        &spark_mem.partition,
+                        staged,
+                        mem_bytes,
+                    )?;
+                }
             }
         }
 
@@ -988,6 +1289,32 @@ impl Qwen4Fitq2StagingPlan {
         );
         Ok(())
     }
+}
+
+fn verify_staged_routed_layer_binding(
+    catalog: &Qwen4Fitq2Catalog,
+    part: &Qwen4Fitq2RankPartition,
+    layer: usize,
+    staged: &RoutedLayerStaging,
+) -> Result<()> {
+    staged.verify_accounting()?;
+    ensure!(
+        staged.world == part.tp_world
+            && staged.rank == part.tp_rank
+            && staged.experts == part.expert_count
+            && staged.hidden == catalog.geometry.hidden
+            && staged.global_intermediate == catalog.geometry.moe_intermediate
+            && staged.local_intermediate == part.width
+            && staged.intermediate_start == part.intermediate_start,
+        "routed layer {layer} staging geometry/partition differs from verified catalog/topology"
+    );
+    let tier_markers: Vec<usize> = staged.tiers.iter().map(|t| t.marker as usize).collect();
+    ensure!(
+        tier_markers.as_slice() == catalog.routed_pair.as_slice(),
+        "routed layer {layer} tier markers ({tier_markers:?}) differ from verified catalog pair ({:?})",
+        catalog.routed_pair
+    );
+    Ok(())
 }
 
 fn verify_routed_layer_parity(
@@ -1010,7 +1337,7 @@ fn verify_routed_layer_parity(
         table_bufs.len(),
         staged.arena_regions.len()
     );
-    for (name, table_off, _) in &table_bufs {
+    for (name, table_off, table_bytes) in &table_bufs {
         let view = arena
             .view(name)
             .with_context(|| format!("layer {layer}: staged arena missing view {name}"))?;
@@ -1018,6 +1345,11 @@ fn verify_routed_layer_parity(
             view.offset() == *table_off,
             "layer {layer} view {name}: offset {} != table offset {table_off}",
             view.offset()
+        );
+        ensure!(
+            view.bytes() == *table_bytes,
+            "layer {layer} view {name}: size {} != table size {table_bytes}",
+            view.bytes()
         );
     }
     let page = 2usize * 1024 * 1024;
@@ -1663,7 +1995,8 @@ fn solve_fitq2_memory_layout(
     }
 
     let target_tokens = layout.target_pool_tokens.unwrap_or(2_000_000);
-    let chosen_units = if let Some(pin) = layout.pool_tokens.filter(|&t| t > 0) {
+    let pinned_pool = layout.pool_tokens.filter(|&t| t > 0);
+    let chosen_units = if let Some(pin) = pinned_pool {
         let req_units = pin.div_ceil(unit_rows);
         if req_units > max_units {
             fits = false;
@@ -1680,33 +2013,43 @@ fn solve_fitq2_memory_layout(
         }
     } else {
         let target_units = target_tokens.div_ceil(unit_rows);
-        let chosen = max_units.min(target_units);
-        if layout.context_tokens > 0 {
-            let min_units = layout.context_tokens.div_ceil(unit_rows);
-            if chosen < min_units {
-                fits = false;
-                hints.push(Hint {
-                    what: format!(
-                        "Qwen4 MoE FITQ 2.0 available KV pool ({} tokens) cannot hold requested \
-                         context ({} tokens)",
-                        chosen * unit_rows,
-                        layout.context_tokens
-                    ),
-                    how: "Lower --context-tokens or add RTX/Spark memory.".into(),
-                });
-            }
-        }
-        if chosen == 0 && fits {
-            fits = false;
-            hints.push(Hint {
-                what: "Qwen4 MoE FITQ 2.0 leaves zero room for GQA KV pool on RTX".into(),
-                how: "Add RTX memory or offload routed experts to 1/2/4/8 Sparks.".into(),
-            });
-        }
-        chosen
+        max_units.min(target_units)
     };
 
-    let pool_tokens = chosen_units * unit_rows;
+    let pool_tokens = chosen_units
+        .checked_mul(unit_rows)
+        .context("FITQ 2.0 KV pool token count overflow")?;
+    let selected_kv_tokens = pinned_pool.map_or(pool_tokens, |pin| pin.min(pool_tokens));
+    if layout.context_tokens > 0 && selected_kv_tokens < layout.context_tokens {
+        fits = false;
+        hints.push(Hint {
+            what: match pinned_pool {
+                Some(pin) => format!(
+                    "Qwen4 MoE FITQ 2.0 pinned KV pool ({pin} tokens, admitted {pool_tokens} \
+                     tokens) cannot hold requested context ({} tokens)",
+                    layout.context_tokens
+                ),
+                None => format!(
+                    "Qwen4 MoE FITQ 2.0 available KV pool ({pool_tokens} tokens) cannot hold \
+                     requested context ({} tokens)",
+                    layout.context_tokens
+                ),
+            },
+            how: if pinned_pool.is_some() {
+                "Raise --pool-tokens to at least --context-tokens or lower --context-tokens."
+                    .into()
+            } else {
+                "Lower --context-tokens or add RTX/Spark memory.".into()
+            },
+        });
+    }
+    if chosen_units == 0 && fits {
+        fits = false;
+        hints.push(Hint {
+            what: "Qwen4 MoE FITQ 2.0 leaves zero room for GQA KV pool on RTX".into(),
+            how: "Add RTX memory or offload routed experts to 1/2/4/8 Sparks.".into(),
+        });
+    }
     let mut devices = Vec::with_capacity(rtx + sparks);
     for rank in 0..rtx {
         let mut items = std::mem::take(&mut rtx_fixed_items[rank]);
@@ -1775,9 +2118,14 @@ fn solve_fitq2_memory_layout(
             .load_peak_bytes()
             .checked_add(spark_reserve)
             .context("FITQ 2.0 Spark load peak overflow")?;
+        let spark_staging_transient = staging
+            .spark_accounting
+            .get(rank)
+            .with_context(|| format!("missing FITQ 2.0 Spark rank {rank} staging accounting"))?
+            .peak_transient_staging_bytes;
         let staging_peak_total = (spark_mem.weight_arena.bytes() as u64)
             .checked_add(spark_mem.driver_page_table_bytes)
-            .and_then(|v| v.checked_add(staging.spark_accounting[rank].peak_transient_staging_bytes))
+            .and_then(|v| v.checked_add(spark_staging_transient))
             .and_then(|v| v.checked_add(spark_mem.process_resident_bytes))
             .and_then(|v| v.checked_add(spark_reserve))
             .context("FITQ 2.0 Spark staging peak overflow")?;
@@ -1787,10 +2135,9 @@ fn solve_fitq2_memory_layout(
             hints.push(Hint {
                 what: format!(
                     "Qwen4 MoE FITQ 2.0 Spark rank {rank} ({}) requires {peak_need} bytes \
-                     (serving {serving_total}, load peak {load_peak_total}, #1061 transient peak {}) \
+                     (serving {serving_total}, load peak {load_peak_total}, #1061 transient peak {spark_staging_transient}) \
                      > budget {effective_cap} bytes",
-                    spark_mem.partition.layout_name,
-                    staging.spark_accounting[rank].peak_transient_staging_bytes
+                    spark_mem.partition.layout_name
                 ),
                 how: "Use more Spark ranks (1, 2, 4, or 8) or increase Spark memory budget.".into(),
             });
@@ -2309,6 +2656,146 @@ mod tests {
                 old_exec.hints
             );
         }
+        Ok(())
+    }
+
+    /// Review #3758 Finding 2: `verify_memory_table_parity` must check every view's exact
+    /// unpadded size (`view.bytes() == table_bytes`), not only offsets and 2 MiB rounded totals.
+    #[test]
+    fn verify_memory_table_parity_rejects_unequal_view_size_with_same_aligned_offsets() -> Result<()>
+    {
+        let snap_dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(
+            snap_dir.path(),
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+        let catalog = Qwen4Fitq2Catalog::open(&view)?;
+        let topo = Qwen4Fitq2Topology::new(1, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?;
+        let table = Qwen4Fitq2MemoryTable::build(
+            &catalog,
+            &topo,
+            None,
+            Request::Exact,
+            None,
+            SparkReplyFormat::Bf16,
+        )?;
+        let mut staging = Qwen4Fitq2StagingPlan::build(
+            &view,
+            &catalog,
+            &topo,
+            None,
+            table.resolved_prefill,
+            ExpertTileOrder::InputMajor,
+        )?;
+        staging.verify_memory_table_parity(&catalog, &table)?;
+
+        // Grow `dummy_scales` from 4 -> 8 bytes (+4 bytes) while reducing `arena_alignment_bytes`
+        // by 4 bytes so `staged.verify_accounting()`, every 256-byte-aligned subsequent view
+        // offset, and the 2 MiB rounded arena total all remain identical!
+        let (_, layer0) = &mut staging.rtx_routed[0][0];
+        let dummy = layer0
+            .arena_regions
+            .iter_mut()
+            .find(|(name, _)| name == "dummy_scales")
+            .context("missing dummy_scales region")?;
+        assert_eq!(dummy.1, 4);
+        dummy.1 = 8;
+        layer0.descriptor_bytes += 4;
+        layer0.arena_alignment_bytes -= 4;
+        layer0.verify_accounting()?;
+
+        let err = staging
+            .verify_memory_table_parity(&catalog, &table)
+            .expect_err("unequal view size with identical aligned offsets must fail parity");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("dummy_scales") && msg.contains("size 8 != table size 4"),
+            "expected explicit view size mismatch diagnostic, got: {msg}"
+        );
+        Ok(())
+    }
+
+    /// Review #3758 Finding 4: a pinned KV pool smaller than `layout.context_tokens` (even when
+    /// it fits in RTX VRAM, and even when rounding up to `QWEN_UNIT_ROWS` would reach context)
+    /// must fail closed (`!fits` / `!executable`).
+    #[test]
+    fn pinned_kv_pool_smaller_than_context_tokens_fails_closed() -> Result<()> {
+        let snap_dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(
+            snap_dir.path(),
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let bank_dir = tempfile::tempdir()?;
+        let manifest = install_fitq2_program_bank(
+            bank_dir.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+        let input = PlanInput::open_with_families(snap_dir.path(), crate::FAMILIES)?;
+
+        // 1. Pinned pool (4096 tokens) fits comfortably in 96 GiB VRAM but < context (32768).
+        let mut small_pin_layout = make_layout_options(vec![96 << 30], 128 << 30, Some(manifest.clone()));
+        small_pin_layout.context_tokens = 32_768;
+        small_pin_layout.pool_tokens = Some(4_096);
+        let small_pin_opts = PlanOptions {
+            layout: Some(small_pin_layout),
+            inventory_host_memory: Some((256 << 30, 128 << 30)),
+            ..Default::default()
+        };
+        let small_pin_report = input.plan_spark_count(&small_pin_opts, 0, Some(0))?;
+        assert!(
+            !small_pin_report.fits && !small_pin_report.executable(),
+            "pinned KV pool < context_tokens must fail closed: hints={:?}",
+            small_pin_report.hints
+        );
+        assert!(
+            small_pin_report
+                .hints
+                .iter()
+                .any(|h| h.what.contains("pinned KV pool") && h.what.contains("requested context")),
+            "expected clear pinned-pool-vs-context hint, got: {:?}",
+            small_pin_report.hints
+        );
+
+        // 2. Raw pin (200 tokens) < context (250 tokens) must NOT round up to 256 into validity.
+        let mut sub_unit_layout = make_layout_options(vec![96 << 30], 128 << 30, Some(manifest.clone()));
+        sub_unit_layout.context_tokens = 250;
+        sub_unit_layout.pool_tokens = Some(200);
+        let sub_unit_opts = PlanOptions {
+            layout: Some(sub_unit_layout),
+            inventory_host_memory: Some((256 << 30, 128 << 30)),
+            ..Default::default()
+        };
+        let sub_unit_report = input.plan_spark_count(&sub_unit_opts, 0, Some(0))?;
+        assert!(
+            !sub_unit_report.fits && !sub_unit_report.executable(),
+            "raw pinned KV pool < context_tokens must not round into validity: hints={:?}",
+            sub_unit_report.hints
+        );
+
+        // 3. Matching pinned pool (32768 tokens) == context (32768 tokens) admits cleanly.
+        let mut ok_pin_layout = make_layout_options(vec![96 << 30], 128 << 30, Some(manifest));
+        ok_pin_layout.context_tokens = 32_768;
+        ok_pin_layout.pool_tokens = Some(32_768);
+        let ok_pin_opts = PlanOptions {
+            layout: Some(ok_pin_layout),
+            inventory_host_memory: Some((256 << 30, 128 << 30)),
+            ..Default::default()
+        };
+        let ok_pin_report = input.plan_spark_count(&ok_pin_opts, 0, Some(0))?;
+        assert!(
+            ok_pin_report.fits && ok_pin_report.executable(),
+            "pinned KV pool == context_tokens must succeed: hints={:?}",
+            ok_pin_report.hints
+        );
+        assert_eq!(
+            ok_pin_report.memory_layout.as_ref().unwrap().pool_tokens,
+            32_768
+        );
         Ok(())
     }
 }

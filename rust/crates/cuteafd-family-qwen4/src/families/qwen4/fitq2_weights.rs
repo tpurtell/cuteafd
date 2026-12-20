@@ -24,10 +24,13 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::{memory_layout::ArenaTag, SparkReplyFormat};
 use cuteafd_loader_placement::{
     formats::fitq2::{
-        dense_batch_peak_transient_bytes, dense_staging_arena_layout, ExactTensorStaging,
-        EXACT_STREAM_CHUNK_BYTES,
+        dense_batch_peak_transient_bytes, dense_staging_arena_layout, DenseProjectionStaging,
+        ExactTensorStaging, ResidentAccounting, RoutedLayerStaging, EXACT_STREAM_CHUNK_BYTES,
     },
-    plan::fitq_prefill::Request,
+    plan::{
+        checkpoint::{CheckpointView, CoreView},
+        fitq_prefill::Request,
+    },
     serving_capacity::WeightArenaLayout,
 };
 use cuteafd_loader_qwen4::families::qwen4::fitq2::{
@@ -72,26 +75,89 @@ pub struct Qwen4Fitq2SparkArenaLayouts {
     pub routed: BTreeMap<usize, WeightArenaLayout>,
 }
 
-/// Derive all preplanned [`WeightArenaLayout`]s for RTX coordinator `rank` from `plan`.
-pub fn rtx_rank_arena_layouts(
-    plan: &Qwen4Fitq2StagingPlan,
+struct ValidatedRtxRankPlan<'a> {
+    exact: &'a [ExactTensorStaging],
+    dense: &'a [DenseProjectionStaging],
+    routed: &'a [(usize, RoutedLayerStaging)],
+    accounting: &'a ResidentAccounting,
+}
+
+struct ValidatedSparkRankPlan<'a> {
+    routed: &'a [(usize, RoutedLayerStaging)],
+    accounting: &'a ResidentAccounting,
+}
+
+fn resolve_rtx_rank_plan<'a>(
+    plan: &'a Qwen4Fitq2StagingPlan,
     rank: usize,
+) -> Result<ValidatedRtxRankPlan<'a>> {
+    plan.validate_rank_vectors()?;
+    let exact = plan.rtx_exact.get(rank).with_context(|| {
+        format!(
+            "Qwen4 FITQ 2.0 RTX rank {rank} out of bounds for rtx_exact (len {})",
+            plan.rtx_exact.len()
+        )
+    })?;
+    let dense = plan.rtx_dense.get(rank).with_context(|| {
+        format!(
+            "Qwen4 FITQ 2.0 RTX rank {rank} out of bounds for rtx_dense (len {})",
+            plan.rtx_dense.len()
+        )
+    })?;
+    let routed = plan.rtx_routed.get(rank).with_context(|| {
+        format!(
+            "Qwen4 FITQ 2.0 RTX rank {rank} out of bounds for rtx_routed (len {})",
+            plan.rtx_routed.len()
+        )
+    })?;
+    let accounting = plan.rtx_accounting.get(rank).with_context(|| {
+        format!(
+            "Qwen4 FITQ 2.0 RTX rank {rank} out of bounds for rtx_accounting (len {})",
+            plan.rtx_accounting.len()
+        )
+    })?;
+    Ok(ValidatedRtxRankPlan {
+        exact,
+        dense,
+        routed,
+        accounting,
+    })
+}
+
+fn resolve_spark_rank_plan<'a>(
+    plan: &'a Qwen4Fitq2StagingPlan,
+    rank: usize,
+) -> Result<ValidatedSparkRankPlan<'a>> {
+    plan.validate_rank_vectors()?;
+    let routed = plan.spark_routed.get(rank).with_context(|| {
+        format!(
+            "Qwen4 FITQ 2.0 Spark rank {rank} out of bounds for spark_routed (len {})",
+            plan.spark_routed.len()
+        )
+    })?;
+    let accounting = plan.spark_accounting.get(rank).with_context(|| {
+        format!(
+            "Qwen4 FITQ 2.0 Spark rank {rank} out of bounds for spark_accounting (len {})",
+            plan.spark_accounting.len()
+        )
+    })?;
+    Ok(ValidatedSparkRankPlan { routed, accounting })
+}
+
+fn build_rtx_rank_arena_layouts(
+    rank: usize,
+    rp: &ValidatedRtxRankPlan<'_>,
 ) -> Result<Qwen4Fitq2RtxArenaLayouts> {
-    ensure!(
-        rank < plan.rtx_dense.len(),
-        "Qwen4 FITQ 2.0 RTX rank {rank} out of bounds ({} ranks)",
-        plan.rtx_dense.len()
-    );
     let exact = exact_arena_layout(
         format!("qwen4moe:fitq2.exact.rtx{rank}.weights"),
-        &plan.rtx_exact[rank],
+        rp.exact,
     )?;
     let dense = dense_staging_arena_layout(
         format!("qwen4moe:fitq2.core.rtx{rank}.weights"),
-        &plan.rtx_dense[rank],
+        rp.dense,
     )?;
     let mut routed = BTreeMap::new();
-    for (layer, layer_plan) in &plan.rtx_routed[rank] {
+    for (layer, layer_plan) in rp.routed {
         let layout =
             layer_plan.arena_layout(format!("qwen4moe:fitq2.routed.rtx{rank}.layer{layer}"))?;
         ensure!(
@@ -107,18 +173,12 @@ pub fn rtx_rank_arena_layouts(
     })
 }
 
-/// Derive all preplanned [`WeightArenaLayout`]s for Spark `rank` from `plan`.
-pub fn spark_rank_arena_layouts(
-    plan: &Qwen4Fitq2StagingPlan,
+fn build_spark_rank_arena_layouts(
     rank: usize,
+    sp: &ValidatedSparkRankPlan<'_>,
 ) -> Result<Qwen4Fitq2SparkArenaLayouts> {
-    ensure!(
-        rank < plan.spark_routed.len(),
-        "Qwen4 FITQ 2.0 Spark rank {rank} out of bounds ({} ranks)",
-        plan.spark_routed.len()
-    );
     let mut routed = BTreeMap::new();
-    for (layer, layer_plan) in &plan.spark_routed[rank] {
+    for (layer, layer_plan) in sp.routed {
         let layout =
             layer_plan.arena_layout(format!("qwen4moe:fitq2.routed.spark{rank}.layer{layer}"))?;
         ensure!(
@@ -127,6 +187,24 @@ pub fn spark_rank_arena_layouts(
         );
     }
     Ok(Qwen4Fitq2SparkArenaLayouts { rank, routed })
+}
+
+/// Derive all preplanned [`WeightArenaLayout`]s for RTX coordinator `rank` from `plan`.
+pub fn rtx_rank_arena_layouts(
+    plan: &Qwen4Fitq2StagingPlan,
+    rank: usize,
+) -> Result<Qwen4Fitq2RtxArenaLayouts> {
+    let rp = resolve_rtx_rank_plan(plan, rank)?;
+    build_rtx_rank_arena_layouts(rank, &rp)
+}
+
+/// Derive all preplanned [`WeightArenaLayout`]s for Spark `rank` from `plan`.
+pub fn spark_rank_arena_layouts(
+    plan: &Qwen4Fitq2StagingPlan,
+    rank: usize,
+) -> Result<Qwen4Fitq2SparkArenaLayouts> {
+    let sp = resolve_spark_rank_plan(plan, rank)?;
+    build_spark_rank_arena_layouts(rank, &sp)
 }
 
 fn planned_exact_transient_bytes(exacts: &[ExactTensorStaging]) -> u64 {
@@ -164,17 +242,17 @@ pub fn stage_rtx_rank_to_host(
     plan: &Qwen4Fitq2StagingPlan,
     rank: usize,
 ) -> Result<StagedQwen4Fitq2RtxHost> {
-    let layouts = rtx_rank_arena_layouts(plan, rank)?;
-    let acc = &plan.rtx_accounting[rank];
-    acc.validate()?;
+    let rp = resolve_rtx_rank_plan(plan, rank)?;
+    rp.accounting.validate()?;
+    let layouts = build_rtx_rank_arena_layouts(rank, &rp)?;
 
     // 1. Exact tensors (`stage_exact_tensors`).
     let (exact_sink, exact_peak_transient_bytes) = match layouts.exact {
         Some(layout) => {
             let mut sink = HostArenaSink::new(layout);
-            let peak = stage_exact_tensors(snapshot, &plan.rtx_exact[rank], &mut sink)?;
+            let peak = stage_exact_tensors(snapshot, rp.exact, &mut sink)?;
             sink.verify_complete()?;
-            let bound = planned_exact_transient_bytes(&plan.rtx_exact[rank]);
+            let bound = planned_exact_transient_bytes(rp.exact);
             ensure!(
                 peak as u64 <= bound,
                 "RTX rank {rank} exact staging transient peak ({peak}) exceeded planned bound ({bound})"
@@ -186,9 +264,9 @@ pub fn stage_rtx_rank_to_host(
 
     // 2. Dense keep-list projections (`stage_dense_projections`).
     let mut dense_sink = HostArenaSink::new(layouts.dense);
-    let dense_stats = stage_dense_projections(snapshot, &plan.rtx_dense[rank], &mut dense_sink)?;
+    let dense_stats = stage_dense_projections(snapshot, rp.dense, &mut dense_sink)?;
     dense_sink.verify_complete()?;
-    let dense_bound = dense_batch_peak_transient_bytes(&plan.rtx_dense[rank])?;
+    let dense_bound = dense_batch_peak_transient_bytes(rp.dense)?;
     ensure!(
         dense_stats.peak_transient_bytes as u64 <= dense_bound,
         "RTX rank {rank} dense staging transient peak ({}) exceeded planned bound ({dense_bound})",
@@ -199,7 +277,7 @@ pub fn stage_rtx_rank_to_host(
     let mut routed_sinks = BTreeMap::new();
     let mut routed_stats = BTreeMap::new();
     let mut peak_transient_bytes = exact_peak_transient_bytes.max(dense_stats.peak_transient_bytes);
-    for (layer, layer_plan) in &plan.rtx_routed[rank] {
+    for (layer, layer_plan) in rp.routed {
         let layout = layouts
             .routed
             .get(layer)
@@ -220,9 +298,9 @@ pub fn stage_rtx_rank_to_host(
     }
 
     ensure!(
-        peak_transient_bytes as u64 <= acc.peak_transient_staging_bytes,
+        peak_transient_bytes as u64 <= rp.accounting.peak_transient_staging_bytes,
         "RTX rank {rank} overall transient peak ({peak_transient_bytes}) exceeded planned accounting ({})",
-        acc.peak_transient_staging_bytes
+        rp.accounting.peak_transient_staging_bytes
     );
 
     Ok(StagedQwen4Fitq2RtxHost {
@@ -244,14 +322,14 @@ pub fn stage_spark_rank_to_host(
     plan: &Qwen4Fitq2StagingPlan,
     rank: usize,
 ) -> Result<StagedQwen4Fitq2SparkHost> {
-    let layouts = spark_rank_arena_layouts(plan, rank)?;
-    let acc = &plan.spark_accounting[rank];
-    acc.validate()?;
+    let sp = resolve_spark_rank_plan(plan, rank)?;
+    sp.accounting.validate()?;
+    let layouts = build_spark_rank_arena_layouts(rank, &sp)?;
 
     let mut routed_sinks = BTreeMap::new();
     let mut routed_stats = BTreeMap::new();
     let mut peak_transient_bytes = 0usize;
-    for (layer, layer_plan) in &plan.spark_routed[rank] {
+    for (layer, layer_plan) in sp.routed {
         let layout = layouts
             .routed
             .get(layer)
@@ -272,9 +350,9 @@ pub fn stage_spark_rank_to_host(
     }
 
     ensure!(
-        peak_transient_bytes as u64 <= acc.peak_transient_staging_bytes,
+        peak_transient_bytes as u64 <= sp.accounting.peak_transient_staging_bytes,
         "Spark rank {rank} overall transient peak ({peak_transient_bytes}) exceeded planned accounting ({})",
-        acc.peak_transient_staging_bytes
+        sp.accounting.peak_transient_staging_bytes
     );
 
     Ok(StagedQwen4Fitq2SparkHost {
@@ -389,20 +467,20 @@ pub fn stage_rtx_rank_to_device_arenas<'a>(
     rank: usize,
 ) -> Result<StagedQwen4Fitq2RtxDevice<'a>> {
     ensure!(
-        arenas.rank == rank && rank < plan.rtx_accounting.len(),
+        arenas.rank == rank,
         "RTX device arenas rank ({}) disagrees with staging rank {rank}",
         arenas.rank
     );
-    let acc = &plan.rtx_accounting[rank];
-    acc.validate()?;
+    let rp = resolve_rtx_rank_plan(plan, rank)?;
+    rp.accounting.validate()?;
 
     // 1. Exact tensors straight into preplanned exact DeviceWeightArena.
     let (exact_allocations, exact_peak_transient_bytes) = match &arenas.exact {
         Some(arena) => {
             let mut sink = DeviceWeightArenaSink::new(device, arena)?;
-            let peak = stage_exact_tensors(snapshot, &plan.rtx_exact[rank], &mut sink)?;
+            let peak = stage_exact_tensors(snapshot, rp.exact, &mut sink)?;
             let allocs = sink.into_allocations()?;
-            let bound = planned_exact_transient_bytes(&plan.rtx_exact[rank]);
+            let bound = planned_exact_transient_bytes(rp.exact);
             ensure!(
                 peak as u64 <= bound,
                 "RTX rank {rank} exact device upload transient peak ({peak}) exceeded planned bound ({bound})"
@@ -411,9 +489,9 @@ pub fn stage_rtx_rank_to_device_arenas<'a>(
         }
         None => {
             ensure!(
-                plan.rtx_exact[rank].is_empty(),
+                rp.exact.is_empty(),
                 "RTX rank {rank} missing exact DeviceWeightArena for {} exact tensors",
-                plan.rtx_exact[rank].len()
+                rp.exact.len()
             );
             (BTreeMap::new(), 0)
         }
@@ -424,9 +502,9 @@ pub fn stage_rtx_rank_to_device_arenas<'a>(
         device,
         snapshot,
         &arenas.dense,
-        &plan.rtx_dense[rank],
+        rp.dense,
     )?;
-    let dense_bound = dense_batch_peak_transient_bytes(&plan.rtx_dense[rank])?;
+    let dense_bound = dense_batch_peak_transient_bytes(rp.dense)?;
     ensure!(
         dense_stats.peak_transient_bytes as u64 <= dense_bound,
         "RTX rank {rank} dense device upload transient peak ({}) exceeded planned bound ({dense_bound})",
@@ -436,7 +514,7 @@ pub fn stage_rtx_rank_to_device_arenas<'a>(
     // 3. Onboarded routed MoE layers straight into per-layer routed DeviceWeightArenas.
     let mut routed_layers = BTreeMap::new();
     let mut peak_transient_bytes = exact_peak_transient_bytes.max(dense_stats.peak_transient_bytes);
-    for (layer, layer_plan) in &plan.rtx_routed[rank] {
+    for (layer, layer_plan) in rp.routed {
         let arena = arenas
             .routed
             .get(layer)
@@ -453,9 +531,9 @@ pub fn stage_rtx_rank_to_device_arenas<'a>(
     }
 
     ensure!(
-        peak_transient_bytes as u64 <= acc.peak_transient_staging_bytes,
+        peak_transient_bytes as u64 <= rp.accounting.peak_transient_staging_bytes,
         "RTX rank {rank} overall device upload transient peak ({peak_transient_bytes}) exceeded planned accounting ({})",
-        acc.peak_transient_staging_bytes
+        rp.accounting.peak_transient_staging_bytes
     );
 
     Ok(StagedQwen4Fitq2RtxDevice {
@@ -479,16 +557,16 @@ pub fn stage_spark_rank_to_device_arenas<'a>(
     rank: usize,
 ) -> Result<StagedQwen4Fitq2SparkDevice<'a>> {
     ensure!(
-        arenas.rank == rank && rank < plan.spark_accounting.len(),
+        arenas.rank == rank,
         "Spark device arenas rank ({}) disagrees with staging rank {rank}",
         arenas.rank
     );
-    let acc = &plan.spark_accounting[rank];
-    acc.validate()?;
+    let sp = resolve_spark_rank_plan(plan, rank)?;
+    sp.accounting.validate()?;
 
     let mut routed_layers = BTreeMap::new();
     let mut peak_transient_bytes = 0usize;
-    for (layer, layer_plan) in &plan.spark_routed[rank] {
+    for (layer, layer_plan) in sp.routed {
         let arena = arenas
             .routed
             .get(layer)
@@ -505,9 +583,9 @@ pub fn stage_spark_rank_to_device_arenas<'a>(
     }
 
     ensure!(
-        peak_transient_bytes as u64 <= acc.peak_transient_staging_bytes,
+        peak_transient_bytes as u64 <= sp.accounting.peak_transient_staging_bytes,
         "Spark rank {rank} overall device upload transient peak ({peak_transient_bytes}) exceeded planned accounting ({})",
-        acc.peak_transient_staging_bytes
+        sp.accounting.peak_transient_staging_bytes
     );
 
     Ok(StagedQwen4Fitq2SparkDevice {
@@ -519,10 +597,12 @@ pub fn stage_spark_rank_to_device_arenas<'a>(
 
 /// Fail-closed ABI-guarded staging entrypoint: verifies the installed C5/C6 FITQ 2.0
 /// program bank (`fitq_srow_bytes == 4`, all 7 compact-core stage programs, and RTX/Spark
-/// `v41_exl3.json` manifests) BEFORE staging FITQ 2.0 weights into device arenas.
+/// `v41_exl3.json` manifests), verifies strict binding between `plan`, `catalog`, `topology`,
+/// `snapshot`, and the verified program bank, and ONLY then stages FITQ 2.0 weights into device
+/// arenas.
 ///
 /// Guarantees FITQ 2.0 staged weights can NEVER be loaded against pre-C5/C6 MC-FITQ kernels
-/// (`fitq_srow_bytes == 2` / omitted).
+/// (`fitq_srow_bytes == 2` / omitted) or against a mismatched staging plan / checkpoint.
 #[allow(clippy::too_many_arguments)]
 pub fn stage_rtx_rank_with_verified_bank<'a>(
     device: Device<'a>,
@@ -546,6 +626,19 @@ pub fn stage_rtx_rank_with_verified_bank<'a>(
         rank_sms,
     )
     .context("refusing to stage FITQ 2.0 weights without verified C5/C6 (fitq_srow_bytes=4) program bank")?;
+    plan.verify_binding(catalog, topology, &bank)
+        .context("refusing to stage FITQ 2.0 weights: staging plan does not match verified catalog/topology/program bank")?;
+    let snap_view = CheckpointView::select(snapshot, CoreView::Original)
+        .with_context(|| format!("refusing to stage FITQ 2.0 weights from invalid snapshot {}", snapshot.display()))?;
+    let snap_manifest = snap_view
+        .fitq2()
+        .context("refusing to stage FITQ 2.0 weights: snapshot missing FITQ 2.0 manifest")?;
+    ensure!(
+        snap_manifest.weights_sha256 == catalog.weights_sha256,
+        "refusing to stage FITQ 2.0 weights: snapshot checkpoint identity ({}) differs from verified catalog ({})",
+        snap_manifest.weights_sha256,
+        catalog.weights_sha256
+    );
     let staged = stage_rtx_rank_to_device_arenas(device, snapshot, arenas, plan, rank)?;
     Ok((bank, staged))
 }
@@ -564,10 +657,7 @@ mod tests {
     };
     use cuteafd_loader_placement::{
         formats::fitq2::{DenseTileTransform, ExpertTileOrder, RoutedWordTransform},
-        plan::{
-            checkpoint::{CheckpointView, CoreView},
-            fitq_prefill::Policy,
-        },
+        plan::fitq_prefill::Policy,
     };
     use cuteafd_loader_qwen4::{
         families::qwen4::fitq2::{
@@ -985,48 +1075,37 @@ mod tests {
     fn verified_bank_guard_refuses_pre_c5_c6_mc_fitq_program_bank_before_staging() -> Result<()> {
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
-        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.configure_memory(&library, 0, 2 << 30)?;
         fixture.immediate_copies(&library)?;
         let device = Device {
             library: &library,
             id: 0,
         };
 
-        // Full 40-layer catalog for program-bank validation + compact arenas for device handle.
-        let full_snap = tempfile::tempdir()?;
+        // Real 40-layer Qwen4-35B-A3B checkpoint, catalog, topology, staging plan, and arenas
+        // (2x RTX + 2 Sparks, onboard=0; rank 1 holds layers 20..40 dense core + exact norms,
+        // keeping the verified bank and staged plan on the exact same 40-layer geometry).
+        let full_snap = tempfile::tempdir_in(fixture.directory())?;
         write_qwen4_fitq2_snapshot(
             full_snap.path(),
             &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
         )?;
         let full_view = CheckpointView::select(full_snap.path(), CoreView::Original)?;
         let full_catalog = Qwen4Fitq2Catalog::open(&full_view)?;
-        let topo = Qwen4Fitq2Topology::new(1, 2, 0, 40, 2752, 3, 64, MountMode::DirectMount)?;
-
-        // Compact staging arenas (keeps fixture memory small; bank refusal fires BEFORE staging!).
-        let compact_dir = tempfile::tempdir_in(fixture.directory())?;
-        let (cfg, _) = write_compact_qwen4_fitq2_patterned_snapshot(
-            compact_dir.path(),
-            2,
-            4,
-            1,
-            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
-        )?;
-        let compact_view = CheckpointView::select(compact_dir.path(), CoreView::Original)?;
-        let compact_cat = Qwen4Fitq2Catalog::open_with_config(&compact_view, cfg)?;
-        let compact_topo = Qwen4Fitq2Topology::new(1, 2, 0, 2, 2048, 1, 64, MountMode::DirectMount)?;
-        let compact_plan = Qwen4Fitq2StagingPlan::build(
-            &compact_view,
-            &compact_cat,
-            &compact_topo,
+        let topo = Qwen4Fitq2Topology::new(2, 2, 0, 40, 2752, 3, 64, MountMode::DirectMount)?;
+        let full_plan = Qwen4Fitq2StagingPlan::build(
+            &full_view,
+            &full_catalog,
+            &topo,
             None,
             ResolvedFitq2Prefill {
-                core: Policy::Exact,
+                core: Policy::Int8,
                 rtx_routed: Policy::Exact,
                 spark_routed: Some(Policy::Exact),
             },
             ExpertTileOrder::InputMajor,
         )?;
-        let arenas = Qwen4Fitq2RtxDeviceArenas::allocate(device, &compact_plan, 0)?;
+        let arenas = Qwen4Fitq2RtxDeviceArenas::allocate(device, &full_plan, 1)?;
 
         // 1. Pre-C5/C6 dense `fitq_srow_bytes = 2` bank -> MUST refuse fail-closed!
         let old_dense_bank = tempfile::tempdir()?;
@@ -1040,16 +1119,16 @@ mod tests {
         )?;
         let err = stage_rtx_rank_with_verified_bank(
             device,
-            compact_dir.path(),
+            full_snap.path(),
             &old_dense_manifest,
             &full_catalog,
             &topo,
             Request::Auto,
             SparkReplyFormat::Bf16,
-            &[188],
+            &[188, 188],
             &arenas,
-            &compact_plan,
-            0,
+            &full_plan,
+            1,
         )
         .err()
         .context("pre-C5/C6 fitq_srow_bytes=2 bank must be refused")?;
@@ -1080,16 +1159,16 @@ mod tests {
         std::fs::write(&routed_json_path, serde_json::to_vec(&doc)?)?;
         let err = stage_rtx_rank_with_verified_bank(
             device,
-            compact_dir.path(),
+            full_snap.path(),
             &old_routed_manifest,
             &full_catalog,
             &topo,
             Request::Auto,
             SparkReplyFormat::Bf16,
-            &[188],
+            &[188, 188],
             &arenas,
-            &compact_plan,
-            0,
+            &full_plan,
+            1,
         )
         .err()
         .context("pre-C5/C6 routed fitq_srow_bytes=2 bank must be refused")?;
@@ -1099,7 +1178,7 @@ mod tests {
             "unexpected error for pre-C5/C6 routed bank: {msg}"
         );
 
-        // 3. Verified `fitq_srow_bytes = 4` bank passes the gate and stages cleanly!
+        // 3. Verified `fitq_srow_bytes = 4` bank passes the gate and stages the SAME 40-layer plan cleanly!
         let good_bank = tempfile::tempdir()?;
         let good_manifest = install_fitq2_program_bank(
             good_bank.path(),
@@ -1111,19 +1190,282 @@ mod tests {
         )?;
         let (verified, staged) = stage_rtx_rank_with_verified_bank(
             device,
-            compact_dir.path(),
+            full_snap.path(),
             &good_manifest,
             &full_catalog,
             &topo,
             Request::Auto,
             SparkReplyFormat::Bf16,
-            &[188],
+            &[188, 188],
             &arenas,
-            &compact_plan,
-            0,
+            &full_plan,
+            1,
         )?;
         assert_eq!(verified.package_name, pkg);
-        assert_eq!(staged.dense_weights.len(), compact_plan.rtx_dense[0].len());
+        assert_eq!(staged.rank, 1);
+        assert_eq!(staged.dense_weights.len(), full_plan.rtx_dense[1].len());
+        assert_eq!(staged.exact_allocations.len(), full_plan.rtx_exact[1].len());
+        Ok(())
+    }
+
+    /// Review #3758 Finding 3: a verified 40-layer program bank must refuse a mismatched 2-layer
+    /// staging plan, a plan with a mismatched resolved prefill policy, a mismatched topology, or a
+    /// mismatched on-disk snapshot directory.
+    #[test]
+    fn verified_bank_guard_refuses_mismatched_plan_geometry_and_policy() -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 2 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device {
+            library: &library,
+            id: 0,
+        };
+
+        let full_snap = tempfile::tempdir_in(fixture.directory())?;
+        write_qwen4_fitq2_snapshot(
+            full_snap.path(),
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let full_view = CheckpointView::select(full_snap.path(), CoreView::Original)?;
+        let full_catalog = Qwen4Fitq2Catalog::open(&full_view)?;
+        let full_topo_1rtx =
+            Qwen4Fitq2Topology::new(1, 2, 0, 40, 2752, 3, 64, MountMode::DirectMount)?;
+        let full_topo_2rtx =
+            Qwen4Fitq2Topology::new(2, 2, 0, 40, 2752, 3, 64, MountMode::DirectMount)?;
+
+        let good_bank = tempfile::tempdir()?;
+        let good_manifest = install_fitq2_program_bank(
+            good_bank.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+
+        // 1. Verified 40-layer bank MUST refuse a mismatched 2-layer staging plan!
+        let compact_dir = tempfile::tempdir_in(fixture.directory())?;
+        let (cfg, _) = write_compact_qwen4_fitq2_patterned_snapshot(
+            compact_dir.path(),
+            2,
+            4,
+            1,
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let compact_view = CheckpointView::select(compact_dir.path(), CoreView::Original)?;
+        let compact_cat = Qwen4Fitq2Catalog::open_with_config(&compact_view, cfg)?;
+        let compact_topo =
+            Qwen4Fitq2Topology::new(1, 2, 0, 2, 2048, 1, 64, MountMode::DirectMount)?;
+        let compact_plan = Qwen4Fitq2StagingPlan::build(
+            &compact_view,
+            &compact_cat,
+            &compact_topo,
+            None,
+            ResolvedFitq2Prefill {
+                core: Policy::Int8,
+                rtx_routed: Policy::Exact,
+                spark_routed: Some(Policy::Exact),
+            },
+            ExpertTileOrder::InputMajor,
+        )?;
+        let compact_arenas = Qwen4Fitq2RtxDeviceArenas::allocate(device, &compact_plan, 0)?;
+
+        let err = stage_rtx_rank_with_verified_bank(
+            device,
+            compact_dir.path(),
+            &good_manifest,
+            &full_catalog,
+            &full_topo_1rtx,
+            Request::Auto,
+            SparkReplyFormat::Bf16,
+            &[188],
+            &compact_arenas,
+            &compact_plan,
+            0,
+        )
+        .err()
+        .context("40-layer verified bank must refuse mismatched 2-layer plan")?;
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("staging plan does not match verified catalog/topology/program bank"),
+            "unexpected mismatch error: {msg}"
+        );
+
+        // 2. Verified 40-layer bank (Request::Auto -> core Policy::Int8) MUST refuse a 40-layer
+        //    plan built with mismatched resolved_prefill (core Policy::Exact).
+        let exact_prefill_plan = Qwen4Fitq2StagingPlan::build(
+            &full_view,
+            &full_catalog,
+            &full_topo_2rtx,
+            None,
+            ResolvedFitq2Prefill {
+                core: Policy::Exact,
+                rtx_routed: Policy::Exact,
+                spark_routed: Some(Policy::Exact),
+            },
+            ExpertTileOrder::InputMajor,
+        )?;
+        let arenas_r1 = Qwen4Fitq2RtxDeviceArenas::allocate(device, &exact_prefill_plan, 1)?;
+        let err = stage_rtx_rank_with_verified_bank(
+            device,
+            full_snap.path(),
+            &good_manifest,
+            &full_catalog,
+            &full_topo_2rtx,
+            Request::Auto,
+            SparkReplyFormat::Bf16,
+            &[188, 188],
+            &arenas_r1,
+            &exact_prefill_plan,
+            1,
+        )
+        .err()
+        .context("mismatched resolved_prefill must be refused")?;
+        assert!(
+            format!("{err:#}").contains("resolved prefill policy"),
+            "unexpected prefill mismatch error: {err:#}"
+        );
+
+        // 3. Valid 40-layer plan MUST still refuse a mismatched on-disk snapshot directory.
+        let matched_plan = Qwen4Fitq2StagingPlan::build(
+            &full_view,
+            &full_catalog,
+            &full_topo_2rtx,
+            None,
+            ResolvedFitq2Prefill {
+                core: Policy::Int8,
+                rtx_routed: Policy::Exact,
+                spark_routed: Some(Policy::Exact),
+            },
+            ExpertTileOrder::InputMajor,
+        )?;
+        let err = stage_rtx_rank_with_verified_bank(
+            device,
+            compact_dir.path(),
+            &good_manifest,
+            &full_catalog,
+            &full_topo_2rtx,
+            Request::Auto,
+            SparkReplyFormat::Bf16,
+            &[188, 188],
+            &arenas_r1,
+            &matched_plan,
+            1,
+        )
+        .err()
+        .context("mismatched on-disk snapshot directory must be refused")?;
+        assert!(
+            format!("{err:#}").contains("snapshot checkpoint identity"),
+            "unexpected snapshot identity error: {err:#}"
+        );
+        Ok(())
+    }
+
+    /// Review #3758 Finding 1: truncated or mismatched per-rank vectors on `Qwen4Fitq2StagingPlan`
+    /// must return clean `Err` across ALL RTX & Spark layout, host-staging, device-arena
+    /// allocation, and device-upload entrypoints without panicking.
+    #[test]
+    fn truncated_or_mismatched_per_rank_plan_vectors_return_err_without_panicking() -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device {
+            library: &library,
+            id: 0,
+        };
+
+        let dir = tempfile::tempdir_in(fixture.directory())?;
+        let (cfg, _) = write_compact_qwen4_fitq2_patterned_snapshot(
+            dir.path(),
+            2,
+            4,
+            1,
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let catalog = Qwen4Fitq2Catalog::open_with_config(&view, cfg)?;
+        let topo = Qwen4Fitq2Topology::new(2, 2, 1, 2, 2048, 1, 64, MountMode::DirectMount)?;
+        let prefill = ResolvedFitq2Prefill {
+            core: Policy::Exact,
+            rtx_routed: Policy::Exact,
+            spark_routed: Some(Policy::Exact),
+        };
+        let valid_plan = Qwen4Fitq2StagingPlan::build(
+            &view,
+            &catalog,
+            &topo,
+            None,
+            prefill,
+            ExpertTileOrder::InputMajor,
+        )?;
+        let valid_rtx_arenas_r1 = Qwen4Fitq2RtxDeviceArenas::allocate(device, &valid_plan, 1)?;
+        let valid_spark_arenas_r1 = Qwen4Fitq2SparkDeviceArenas::allocate(device, &valid_plan, 1)?;
+
+        // Truncate each RTX per-rank vector independently while keeping the others at len 2.
+        for (label, mutate) in [
+            ("rtx_exact truncated", Box::new(|p: &mut Qwen4Fitq2StagingPlan| { p.rtx_exact.pop(); }) as Box<dyn Fn(&mut Qwen4Fitq2StagingPlan)>),
+            ("rtx_dense truncated", Box::new(|p: &mut Qwen4Fitq2StagingPlan| { p.rtx_dense.pop(); })),
+            ("rtx_routed truncated", Box::new(|p: &mut Qwen4Fitq2StagingPlan| { p.rtx_routed.pop(); })),
+            ("rtx_accounting truncated", Box::new(|p: &mut Qwen4Fitq2StagingPlan| { p.rtx_accounting.pop(); })),
+        ] {
+            let mut bad = valid_plan.clone();
+            mutate(&mut bad);
+            for rank in [0usize, 1] {
+                assert!(
+                    rtx_rank_arena_layouts(&bad, rank).is_err(),
+                    "{label} rank={rank}: rtx_rank_arena_layouts must return Err"
+                );
+                assert!(
+                    stage_rtx_rank_to_host(dir.path(), &bad, rank).is_err(),
+                    "{label} rank={rank}: stage_rtx_rank_to_host must return Err"
+                );
+                assert!(
+                    Qwen4Fitq2RtxDeviceArenas::allocate(device, &bad, rank).is_err(),
+                    "{label} rank={rank}: Qwen4Fitq2RtxDeviceArenas::allocate must return Err"
+                );
+            }
+            assert!(
+                stage_rtx_rank_to_device_arenas(device, dir.path(), &valid_rtx_arenas_r1, &bad, 1)
+                    .is_err(),
+                "{label}: stage_rtx_rank_to_device_arenas must return Err"
+            );
+        }
+
+        // Truncate each Spark per-rank vector independently while keeping the other at len 2.
+        for (label, mutate) in [
+            ("spark_routed truncated", Box::new(|p: &mut Qwen4Fitq2StagingPlan| { p.spark_routed.pop(); }) as Box<dyn Fn(&mut Qwen4Fitq2StagingPlan)>),
+            ("spark_accounting truncated", Box::new(|p: &mut Qwen4Fitq2StagingPlan| { p.spark_accounting.pop(); })),
+        ] {
+            let mut bad = valid_plan.clone();
+            mutate(&mut bad);
+            for rank in [0usize, 1] {
+                assert!(
+                    spark_rank_arena_layouts(&bad, rank).is_err(),
+                    "{label} rank={rank}: spark_rank_arena_layouts must return Err"
+                );
+                assert!(
+                    stage_spark_rank_to_host(dir.path(), &bad, rank).is_err(),
+                    "{label} rank={rank}: stage_spark_rank_to_host must return Err"
+                );
+                assert!(
+                    Qwen4Fitq2SparkDeviceArenas::allocate(device, &bad, rank).is_err(),
+                    "{label} rank={rank}: Qwen4Fitq2SparkDeviceArenas::allocate must return Err"
+                );
+            }
+            assert!(
+                stage_spark_rank_to_device_arenas(
+                    device,
+                    dir.path(),
+                    &valid_spark_arenas_r1,
+                    &bad,
+                    1,
+                )
+                .is_err(),
+                "{label}: stage_spark_rank_to_device_arenas must return Err"
+            );
+        }
         Ok(())
     }
 }
