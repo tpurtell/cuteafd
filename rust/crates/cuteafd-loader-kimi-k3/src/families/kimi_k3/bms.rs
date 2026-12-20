@@ -40,7 +40,7 @@ impl KimiBmsOwners {
         let staging = BmsStaging::new(sequences, layers.len(), KV_BMS_MLA_CHANNELS, decode_rows)?;
         let launch_rows = BmsLaunchRows { rows, channels: KV_BMS_MLA_CHANNELS };
         let seals = BmsSealList::new(sequences, rows)?;
-        // A ContextSplit unit starts on a page boundary until sync is wired.
+        // A resumed unit ends within its first page. Aligned units touch at most ceil(rows / 64).
         // At most ceil(touched pages / 2) belong to a physical parity rank.
         let commit_entries = if context_split { rows.div_ceil(KV_BMS_SEAL_ROWS).div_ceil(2) } else { 0 };
         let slots = rows.checked_mul(4).context("Kimi BMS metadata slot bytes overflow")?;

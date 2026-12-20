@@ -1,5 +1,7 @@
 //! Native packed rank-norm writer and shared MLA seal dispatch for parity prefill.
 use super::*;
+use std::{cell::Cell, rc::Rc};
+use crate::shared::bms_kernels::SplitPageSync;
 use crate::shared::{bms_kernels::{MlaSealLayer, ProgramSealer, RankSealer, staging_slot_stride, writer_scalars},
     memory::device::{Event, Stream}, prefix::view};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, programs::Scalar};
@@ -18,7 +20,34 @@ pub struct WriterInputs {
     pub after: [Buffer; 2],
 }
 
+/// A mid-page unit cannot straddle its first page. The owner's seal
+/// enqueues that single compact page for publication. The paired executor
+/// consumes the notification immediately but launches the copies only
+/// after both writers enqueue, so the peer cannot overwrite the result.
+#[derive(Clone, Default)]
+struct ResumeQueue(Rc<Cell<Option<(usize, i32)>>>);
+
+impl SplitPageSync for ResumeQueue {
+    fn sync(&self, layer: usize, pages: &[i32]) -> Result<()> {
+        ensure!(pages.len() == 1 && pages[0] >= 0 && self.0.get().is_none(),
+            "Kimi BMS expected one outstanding resumed page");
+        self.0.set(Some((layer, pages[0])));
+        Ok(())
+    }
+}
+
+impl ResumeQueue {
+    fn take(&self, layer: usize, expected: &[i32]) -> Result<Option<usize>> {
+        match (self.0.take(), expected) {
+            (None, []) => Ok(None),
+            (Some((sealed, page)), [physical]) if sealed == layer && page == *physical => Ok(Some(usize::try_from(page)?)),
+            _ => anyhow::bail!("Kimi BMS resumed page publication differs from the staged seal"),
+        }
+    }
+}
+
 pub struct ContextWriter<'a> {
+    resumed: ResumeQueue,
     programs: ParityPrograms<'a>,
     sealer: ProgramSealer<'a>,
     stream: *mut std::ffi::c_void,
@@ -71,14 +100,15 @@ impl<'a> ParityBinding<'a> {
             check(device.id, bank, owner.layout.page_bytes(64, PAGE))?;
             Ok((layer, MlaSealLayer { staging: base.ptr, rows: launch.ptr, bank }))
         }).collect::<Result<Vec<_>>>()?;
+        let resumed = ResumeQueue::default();
         let mapping = SealPages::Parity { pool_rows: PAGE, rank: owner.rank, ranks: 2,
-            family: "kimi_k3", layout: owner.layout, sync: None };
+            family: "kimi_k3", layout: owner.layout, sync: Some(Box::new(resumed.clone())) };
         // SAFETY: owner views above span every slot and resident layer. The
         // caller retains their storage and stream for this sealer's lifetime.
         let rank = unsafe { RankSealer::mla(device, stream.raw, self.seals, list,
             staging_slot_stride(owner.staging)?, layers.iter().map(|&(_, layer)| Some(layer)).collect(), mapping)? }
             .with_launch_rows(owner.launch_rows.rows)?;
-        Ok(ContextWriter { programs: self.programs, sealer: ProgramSealer::new(vec![rank]),
+        Ok(ContextWriter { resumed, programs: self.programs, sealer: ProgramSealer::new(vec![rank]),
             stream: stream.raw, rank: owner.rank, staging: owner.staging, launch,
             capacity: owner.launch_rows.rows, layers })
     }
@@ -121,8 +151,10 @@ impl ContextUnit {
     /// Run one prefill layer around the caller's already-bound attention.
     ///
     /// # Safety
-    /// Both ranks own distinct live storage with peer access enabled. History
-    /// has been gathered, new pages initialized, and slots point to the unit's
+    /// Both ranks own distinct live storage with peer access enabled. Sealed
+    /// history has been gathered and new pages initialized. A resumed slot
+    /// holds its restored staging and private tail on the owner, ordered on
+    /// the supplied streams. Slots point to the unit's
     /// consecutive gathered rows. The stage and commit tables are immutable
     /// uploads from this plan. The reader queues on the given rank's stream.
     /// Retain all views and distinct events until both streams drain, including
@@ -135,7 +167,14 @@ impl ContextUnit {
         let banks = layers.map(|(_, target)| target.bank);
         let gathered = inputs.map(|input| input.gathered);
         ensure!(writers[0].programs.sparse == writers[1].programs.sparse, "Kimi BMS writer family differs between ranks");
-        self.check_publication(streams, banks, gathered, sealed, published)?;
+        let spans = self.check_publication(streams, banks, gathered, sealed, published)?;
+        let resumed = self.resumed_span(gathered[0].bytes)?;
+        if let Some(span) = resumed {
+            // SAFETY: matching checked compact and gathered extents. The
+            // paired join protects the owner page until its peer finishes
+            // reading the original bytes, before the owner's new commit.
+            unsafe { self.copy_pages(&[span], streams, banks, gathered, sealed, published)?; }
+        }
         for r in 0..2 {
             let (ordinal, target) = layers[r];
             let (w, i, stream) = (writers[r], inputs[r], streams[r]);
@@ -151,10 +190,17 @@ impl ContextUnit {
             if !self.before.is_empty() {
                 w.sealer.seal(SealSite::PrefillBefore { layer: ordinal }, &self.before)?;
             }
+            // Consume immediately so a later peer launch failure cannot leave
+            // a stale transfer pending on the successful owner.
+            if let Some(physical) = w.resumed.take(ordinal, &self.ranks[r].before.staged)? {
+                let span = resumed.context("Kimi BMS staged seal on an aligned unit")?;
+                ensure!(span.0 == r && span.1 == physical * span.3 && spans == [span],
+                    "Kimi BMS staged seal lacks exact paired transfer");
+            }
         }
-        // SAFETY: both compact owners' commits and direct seals precede the
-        // publication events. The reader runs only after both stream joins.
-        unsafe { self.publish_before(streams, banks, gathered, sealed, published)?; }
+        // SAFETY: both commits and every staged or direct seal precede
+        // these events. Each peer waits for both full-page copies.
+        unsafe { self.copy_pages(&spans, streams, banks, gathered, sealed, published)?; }
         for r in 0..2 { attend(r)?; }
         for r in 0..2 {
             let (ordinal, target) = layers[r];
@@ -171,6 +217,99 @@ impl ContextUnit {
             unsafe { w.programs.commit(stream, i.gathered, target.bank, i.after[0], i.after[1], &unit.commit_after)?; }
             if !self.after.is_empty() {
                 w.sealer.seal(SealSite::PrefillAfter { layer: ordinal }, &self.after)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::memory::{device::{Allocation, Device}, Tag};
+    use cuteafd_core::PhysicalKvLayout;
+
+    #[test]
+    fn resumed_seal_requires_the_matching_owner_page_and_layer() -> Result<()> {
+        let queue = ResumeQueue::default();
+        assert!(queue.take(3, &[2]).is_err());
+        assert!(queue.sync(3, &[2, 4]).is_err());
+        queue.sync(3, &[2])?;
+        assert!(queue.sync(3, &[2]).is_err());
+        assert!(queue.take(4, &[2]).is_err());
+        queue.sync(3, &[2])?;
+        assert!(queue.take(3, &[1]).is_err());
+        queue.sync(3, &[2])?;
+        assert_eq!(queue.take(3, &[2])?, Some(2));
+        assert_eq!(queue.take(3, &[])?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn resumed_parity_copies_whole_owner_pages_before_write_and_after_seal() -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.peer_ordering_model(&library)?;
+        let devices = [0, 1].map(|id| Device { library: &library, id });
+        let streams = [Stream::new(devices[0])?, Stream::new(devices[1])?];
+        let streams = [&streams[0], &streams[1]];
+        let mut ready = [Event::new(devices[0])?, Event::new(devices[1])?];
+        let mut done = [Event::new(devices[0])?, Event::new(devices[1])?];
+        let mut pool = RefPagePool::parity(8, PAGE, 0);
+        pool.alloc_for(0..8)?;
+        let pages = [6, 5];
+        for &format in MlaKvLayout::BMS {
+            let owner = |rank| KimiBmsOwners::new(format, rank, vec![1], 2, 1, 64, 64, 1, true)?
+                .context("Kimi BMS test rank owner");
+            let owners = [owner(0)?, owner(1)?];
+            let stride = format.page_bytes(64, PAGE);
+            let allocate = |device| -> Result<_> {
+                Ok((Allocation::new(device, 4 * stride, Tag::kv("kimi/mla-pages"))?,
+                    Allocation::new(device, 2 * stride, Tag::workspace("kimi/gathered"))?))
+            };
+            let storage = [allocate(devices[0])?, allocate(devices[1])?];
+            let banks = storage.each_ref().map(|(bank, _)| bank.buffer);
+            let gathered = storage.each_ref().map(|(_, plane)| plane.buffer);
+            for rank in 0..2 {
+                let start = rank * PAGE + 13;
+                let end = (rank + 1) * PAGE;
+                let plan = |unit, call_end| ContextUnit::plan(format, [&owners[0], &owners[1]],
+                    1, &pages, &pool, unit, call_end);
+                let unit = plan(start..end, end + 1)?;
+                let page = pages[rank] as usize / 2;
+                assert_eq!(unit.ranks[rank].before.staged, [page as i32]);
+                assert_eq!(unit.ranks[rank].staging_slots, [1; 51]);
+                assert_eq!(unit.ranks[1-rank].staging_slots, [-1; 51]);
+                let spans = unit.check_publication(streams, banks, gathered, &ready, &done)?;
+                let source = unit.resumed_span(gathered[0].bytes)?.unwrap();
+                assert_eq!(source, (rank, page * stride, rank * stride, stride));
+                assert_eq!(spans, [source]);
+                let last = plan(start..end, end)?;
+                assert!(last.ranks[rank].before.staged.is_empty());
+                assert_eq!(last.ranks[rank].after.staged, [page as i32]);
+                let partial = plan(start..start+1, start+1)?;
+                assert!(partial.before.is_empty() && partial.after.is_empty());
+                assert_eq!(partial.resumed_span(2 * stride)?, Some(source));
+                assert!(plan(start..end+1, end+1).is_err());
+                for (phase, transfers) in [[source].as_slice(), spans.as_slice()].into_iter().enumerate() {
+                    // Opaque byte patterns exercise the complete transfer,
+                    // including all four headers, without simulating sealing.
+                    let bytes = (0..stride).map(|i| (i * 31 + rank * 17 + phase) as u8).collect::<Vec<_>>();
+                    let src = view(banks[rank], page * stride, stride)?;
+                    devices[rank].run(|| library.copy_h2d(src, &bytes))?;
+                    let before = fixture.events()?.len();
+                    // SAFETY: full checked fixture views survive both drains.
+                    unsafe { unit.copy_pages(transfers, streams, banks, gathered, &mut ready, &mut done)?; }
+                    for stream in streams { stream.drain()?; }
+                    let events = fixture.events()?;
+                    assert_eq!(events[before..].matches('W').count(), 8);
+                    for (device, plane) in devices.into_iter().zip(gathered) {
+                        let dst = view(plane, rank * stride, stride)?;
+                        let mut actual = vec![0; stride];
+                        device.run(|| library.copy_d2h_quiescent(&mut actual, dst))?;
+                        assert_eq!(actual, bytes);
+                    }
+                }
             }
         }
         Ok(())

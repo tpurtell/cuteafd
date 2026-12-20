@@ -1,9 +1,9 @@
 //! Kimi ContextSplit BMS prefill. Only the checked private native role may
-//! bind this path. Serving and mid-page split resumes remain disabled.
+//! bind this path. Public serving remains disabled.
 mod writer;
 pub use writer::{ContextWriter, WriterInputs};
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{MlaKvLayout, KV_BMS_SEAL_ROWS, require_bms_split_resume_sync};
+use cuteafd_core::{MlaKvLayout, KV_BMS_SEAL_ROWS};
 use cuteafd_loader_kimi_k3::families::kimi_k3::bms::KimiBmsOwners;
 use crate::shared::bms_kernels::{encode_checked, mla_staging_slots, SealLists, SealPages};
 use crate::shared::bms_seal::{BmsPageSealer, BmsSeal, PrefillSealer, SealSite};
@@ -129,6 +129,7 @@ impl<'a> ParityPrograms<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnitAction {
     GatherHistory,
+    RestoreOpenPage,
     WriteOpenRows,
     CommitBefore,
     SealBefore,
@@ -160,18 +161,18 @@ impl BmsPageSealer for CollectSeals {
 }
 
 impl ContextUnit {
-    /// A gathered prefill unit starting on a page boundary. Both ranks'
+    /// A gathered prefill unit. Both ranks'
     /// fused writers populate logical gathered scratch; only the parity
     /// owner stages each tail row. Before seals require the owner to first
     /// commit the new K1 rows (including RoPE) to its compact bank, seal the
     /// latent there, then publish the FULL sealed page back to both logical
     /// gathered planes. Otherwise peers would see stale open records. A
     /// final full page remains open for its 64th query and seals after
-    /// attention and commit. No staged-resume sync is wired: reject eagerly.
+    /// attention and commit. A resumed unit ends by the first boundary:
+    /// its owner alone has the restored BF16 rows needed for that seal.
     pub fn plan(format: MlaKvLayout, owners: [&KimiBmsOwners; 2], slot: usize,
         pages: &[u32], pool: &RefPagePool, unit: Range<usize>, call_end: usize) -> Result<Self> {
         ensure!(format.is_bms(), "Kimi ContextSplit BMS plan requires BMS layout");
-        require_bms_split_resume_sync("kimi_k3", format, true, false, unit.start)?;
         ensure!(pool.is_parity() && pool.page_rows() == PAGE
             && !unit.is_empty() && unit.len() <= 4096 && unit.end <= call_end && call_end <= 1_048_576,
             "Kimi BMS unit/page extent");
@@ -196,8 +197,13 @@ impl ContextUnit {
         seals.before_attention(&before, 0)?;
         seals.after_attention(&after, 0)?;
         let (before, after) = (before.0.into_inner(), after.0.into_inner());
-        ensure!(before.iter().all(|s| s.start >= 0),
-            "Kimi BMS staged resume requires exact split synchronization");
+        // The shared sealer forbids straddling a resumed page. Its completed
+        // prefix therefore needs at most one staged transfer, never a mix of
+        // staged and launch-row seals.
+        if seals.resumes_page() {
+            ensure!(unit.start % PAGE != 0 && before.len() == 1
+                && before[0].unit == pages[unit.start / PAGE], "Kimi BMS resumed seal differs from writable page");
+        }
         let before_ids = before.iter().map(|s| s.unit).collect::<BTreeSet<_>>();
         let slots = mla_staging_slots([(slot, unit.clone(), Some(call_end))])?;
         let rank_plan = |rank: usize| -> Result<RankUnit> {
@@ -216,8 +222,8 @@ impl ContextUnit {
                 else { commit_after.push(copy); }
             }
             ensure!(commit_before.len() + commit_after.len() <= owner.commit_entries
-                && commit_before.len() == before_seals.launched
-                && before_seals.staged.is_empty() && after_seals.launched == 0
+                && commit_before.len() == before_seals.launched + before_seals.staged.len()
+                && after_seals.launched == 0
                 && after_seals.staged.len() <= commit_after.len(), "Kimi BMS commit/seal metadata differs");
             let staging_slots = unit.clone().zip(&slots).map(|(position, &stage)|
                 if position / PAGE % 2 == rank { stage } else { -1 }).collect();
@@ -249,8 +255,10 @@ impl ContextUnit {
         let mut seen = BTreeSet::new();
         let mut spans = Vec::new();
         for (rank, unit) in self.ranks.iter().enumerate() {
-            ensure!(unit.before.staged.is_empty() && unit.before.launched == unit.commit_before.len(),
-                "Kimi BMS publish requires direct owner seals");
+            ensure!(unit.before.launched + unit.before.staged.len() == unit.commit_before.len()
+                && (unit.before.staged.is_empty() || (unit.commit_before.len() == 1
+                    && unit.before.staged == [unit.commit_before[0].physical] && self.rows.start % PAGE != 0)),
+                "Kimi BMS publish differs from owner seals");
             for page in &unit.commit_before {
                 let logical = usize::try_from(page.logical)?;
                 let physical = usize::try_from(page.physical)?;
@@ -260,6 +268,23 @@ impl ContextUnit {
             }
         }
         Ok(spans)
+    }
+
+    /// A resumed writer updates only the suffix. Seed both gathered planes
+    /// from the private compact page, preserving all committed K1/RoPE bytes.
+    fn resumed_span(&self, gathered: usize) -> Result<Option<(usize, usize, usize, usize)>> {
+        if self.rows.start % PAGE == 0 { return Ok(None); }
+        let logical = self.rows.start / PAGE;
+        let rank = logical % 2;
+        let unit = &self.ranks[rank];
+        let mut copies = unit.commit_before.iter().chain(&unit.commit_after);
+        let page = copies.next().context("Kimi BMS resumed page has no commit")?;
+        let stride = self.format.page_bytes(64, PAGE);
+        let physical = usize::try_from(page.physical)?;
+        ensure!(copies.next().is_none() && usize::try_from(page.logical)? == logical
+            && physical < self.pool_pages_per_rank && logical < gathered / stride,
+            "Kimi BMS resumed page differs from private commit");
+        Ok(Some((rank, physical * stride, logical * stride, stride)))
     }
 
     fn check_publication<'a>(&self,
@@ -293,26 +318,24 @@ impl ContextUnit {
         self.publication_spans(banks.map(|b| b.bytes), gathered.map(|b| b.bytes))
     }
 
-    /// After both owners enqueue compact commits and direct seals, publish each entire
-    /// rewritten page to both logical gathered planes, then order both
-    /// reader streams against both publication completions.
+    /// Copy each owner page to both logical planes and join both streams
+    /// before a writer can replace the source or a reader consume the result.
     ///
     /// # Safety
-    /// The caller must have run the matching plan's commits and seals on
-    /// exactly these streams/banks, with the same layer/metadata generation.
+    /// Spans must be from check_publication or resumed_span for these exact
+    /// streams/banks and layer. Both owners have queued their source writes.
     /// All buffers/events/streams are real admitted, live, same-library
     /// owners; no conflicting write/read or event reuse until these readers
     /// complete. Events are distinct preallocated rank-local events; peer
     /// access is enabled. On error, the caller must abort attention and
     /// drain both streams before reusing/dropping any owners.
-    pub unsafe fn publish_before<'a>(&self,
+    unsafe fn copy_pages<'a>(&self, spans: &[(usize, usize, usize, usize)],
         streams: [&crate::shared::memory::device::Stream<'a>; 2],
         banks: [cuteafd_ffi::CuteafdDeviceBuffer; 2],
         gathered: [cuteafd_ffi::CuteafdDeviceBuffer; 2],
         sealed: &mut [crate::shared::memory::device::Event<'a>; 2],
         published: &mut [crate::shared::memory::device::Event<'a>; 2]) -> Result<()> {
         let library = streams[0].device.library;
-        let spans = self.check_publication(streams, banks, gathered, sealed, published)?;
         if spans.is_empty() { return Ok(()); }
         for r in 0..2 { sealed[r].record(streams[r])?; }
         for r in 0..2 {
@@ -323,7 +346,7 @@ impl ContextUnit {
                     // were recorded above, before any consumer waits.
                     unsafe { library.cuda_stream_wait_event(stream.raw, event.raw)?; }
                 }
-                for &(owner, src, dst, bytes) in &spans {
+                for &(owner, src, dst, bytes) in spans {
                     // SAFETY: publication_spans checked full page extents; the
                     // caller retains both allocations through reader completion.
                     let source = cuteafd_ffi::CuteafdDeviceBuffer {
@@ -354,7 +377,9 @@ impl ContextUnit {
 
     pub fn actions(&self) -> Vec<UnitAction> {
         use UnitAction::*;
-        let mut out = vec![GatherHistory, WriteOpenRows];
+        let mut out = vec![GatherHistory];
+        if self.rows.start % PAGE != 0 { out.push(RestoreOpenPage); }
+        out.push(WriteOpenRows);
         if self.ranks.iter().any(|r| !r.commit_before.is_empty()) {
             out.extend([CommitBefore, SealBefore, PublishBefore]);
         }
@@ -383,7 +408,7 @@ pub fn decode_staging_slots(slot: usize, start: usize, rows: usize, rank: usize,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_core::{BmsSplitResumeNotSynced, BmsMarkSegment};
+    use cuteafd_core::BmsMarkSegment;
 
     fn owners(format: MlaKvLayout) -> [KimiBmsOwners; 2] {
         let cfg = cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config::from_hf(
@@ -445,8 +470,7 @@ mod tests {
             let mid = ContextUnit::plan(format, [&o[0], &o[1]], 3, &pages, &pool, 0..128, 256)?;
             assert!(mid.ranks.iter().all(|r| r.commit_after.is_empty()));
             assert_eq!(mid.actions(), [GatherHistory, WriteOpenRows, CommitBefore, SealBefore, PublishBefore, Attend]);
-            let err = ContextUnit::plan(format, [&o[0], &o[1]], 3, &pages, &pool, 63..64, 128).unwrap_err();
-            assert!(err.downcast_ref::<BmsSplitResumeNotSynced>().is_some());
+            assert!(ContextUnit::plan(format, [&o[0], &o[1]], 3, &pages, &pool, 63..65, 128).is_err());
             assert!(ContextUnit::plan(format, [&o[0], &o[1]], 3, &[20, 100], &pool, 0..128, 128).is_err());
             assert!(ContextUnit::plan(format, [&o[0], &o[1]], 3, &[20,101,20], &pool, 0..129, 129).is_err());
             pool.share(&pages[..1]);
