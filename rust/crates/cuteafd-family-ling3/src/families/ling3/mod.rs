@@ -22,6 +22,7 @@ pub mod golden;
 pub mod graphs;
 pub mod layers;
 pub mod live_rows;
+pub mod media;
 pub mod mtp;
 pub mod options;
 pub mod plan;

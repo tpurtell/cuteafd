@@ -236,7 +236,7 @@ impl ProcessorConfig {
     /// keep their existing policy-derived capacity rather than inventing one.
     pub fn architectural_span_ceiling(&self) -> Option<usize> {
         match self.family {
-            ImageFamily::LingStill=>Some(LING_STILL_MAX_IMAGE_TOKENS),
+            ImageFamily::LingStill=>Some(self.max_image_tokens.min(LING_STILL_MAX_IMAGE_TOKENS)),
             ImageFamily::Qwen=>Some(QWEN_MAX_IMAGE_TOKENS),
             ImageFamily::Mistral=>Some(self.max_image_tokens.min(MISTRAL_MAX_IMAGE_TOKENS)),
             ImageFamily::MiniMax=>Some(vision_contracts::minimax::MAX_IMAGE_TOKENS),
