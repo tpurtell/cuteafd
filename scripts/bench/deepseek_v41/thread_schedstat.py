@@ -2,6 +2,8 @@
 
 Linux comm names may be truncated (e.g. table-read-reac). Match threads by
 TID and start ticks. Only threads present at both boundaries have deltas.
+A thread that exits or changes identity during a snapshot is omitted from
+that boundary. Threads missed at both boundaries do not appear in the report.
 """
 from pathlib import Path
 import time
@@ -28,6 +30,8 @@ class Coordinator:
         self.root = Path('/proc') / str(pid)
         self.pid = pid
         self.start, self.comm = _identity(self.root)
+        # Reject missing or unusable counters before any warm-up requests.
+        self._snapshot()
 
     def _snapshot(self):
         tasks = {}
@@ -37,6 +41,7 @@ class Coordinator:
                 counters = tuple(map(int, (task / 'schedstat').read_text().split()))
                 if len(counters) != 3:
                     raise ValueError(f'unexpected schedstat for {task}')
+                # Recheck after reading counters to avoid attributing a reused TID.
                 if _identity(task)[0] == start:
                     tasks[int(task.name), start] = (name, time.monotonic_ns(), counters)
             except (FileNotFoundError, ProcessLookupError):
