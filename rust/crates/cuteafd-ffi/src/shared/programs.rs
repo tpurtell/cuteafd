@@ -676,6 +676,9 @@ impl<'a> Programs<'a> {
                 validator.validate(spec, entry)?;
             } else if name.starts_with("minimax_") {
                 crate::minimax_m3::validate_entry(spec, entry)?;
+            } else if crate::ergo::bms_reader::candidate(name) {
+                // The private reader requires an exact row count. Reject twins before stripping _live.
+                crate::ergo::bms_reader::validate_entry(spec, entry)?;
             } else if name.starts_with("ergo_") {
                 // An Ergo `*_live` twin (#320) validates as its exact form; its binding
                 // re-checks it against the exact program (`validate_live_twin`).

@@ -15,6 +15,7 @@ use cuteafd_core::{reply_ref::ReferenceFormat, ErgoSparkExl3Mode, GqaRowServingL
 use std::ffi::c_void;
 
 pub mod bms_post;
+pub mod bms_reader;
 pub mod core_ops;
 
 /// Every Ergo-native zero-waste entry point a bucketed decode graph dispatches,

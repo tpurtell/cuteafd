@@ -11,11 +11,11 @@ use cuteafd_core::{
 };
 use std::ffi::c_void;
 
-fn page(layout: GqaBmsKvLayout) -> BmsPageLayout {
+pub(super) fn page(layout: GqaBmsKvLayout) -> BmsPageLayout {
     BmsPageLayout::gqa_rows(layout, 8, 128, 128, KV_BMS_SEAL_ROWS)
 }
 
-fn geometry(layout: GqaBmsKvLayout) -> serde_json::Value {
+pub(super) fn geometry(layout: GqaBmsKvLayout) -> serde_json::Value {
     let p = page(layout);
     let c = layout.channels(8, 128, 128);
 
