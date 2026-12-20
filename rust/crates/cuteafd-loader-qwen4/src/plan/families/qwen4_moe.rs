@@ -112,10 +112,17 @@ impl Family for Qwen4Moe {
     fn open(&self, checkpoint: &Checkpoint) -> Result<Box<dyn FamilyModel>, ConfigError> {
         let cfg = Qwen4MoeFp8::geometry(&checkpoint.config).map_err(|e| ConfigError(e.to_string()))?;
         let publication = Qwen4MoeFp8::publication(&checkpoint.config).map_err(|e| ConfigError(e.to_string()))?;
+        if publication == Publication::Fitq2 {
+            return Err(ConfigError(
+                "Qwen4 MoE native FITQ 2.0 checkpoints are validated via Qwen4Fitq2Catalog::open \
+                 (fitq_manifest.json), not the generic HF/MC Family::open path (no MC views or \
+                 fp8-compact fallback)".into(),
+            ));
+        }
         let codebook = match publication {
             Publication::Exl3 => Some(Qwen4MoeFp8::mc_codebook(&checkpoint.config).map_err(|e| ConfigError(e.to_string()))?),
-            Publication::Fitq2 => Some(cuteafd_loader_io::Exl3Codebook::FitqF32),
             Publication::Fp8 => None,
+            Publication::Fitq2 => unreachable!("Publication::Fitq2 rejected above"),
         };
         let layers = (0..cfg.layers)
             .map(|layer| match cfg.attention[layer] {
@@ -390,8 +397,9 @@ impl FamilyModel for Model {
                 let bits = cuteafd_loader_io::formats::exl3_storage::core_width(bits);
                 let shape = compact_core_shape(&self.cfg, stem)
                     .ok_or_else(|| format!("{stem}: outside the Qwen4 MoE trellis core keep-list"))?;
-                let declared = self.codebook.ok_or_else(|| format!(
-                    "{stem}: a trellis core needs an MC EXL3 checkpoint (the official FP8 core is BF16)"))?;
+                let declared = self.codebook.filter(|_| self.publication == Publication::Exl3).ok_or_else(|| format!(
+                    "{stem}: a trellis core needs an MC EXL3 checkpoint (the official FP8 core is BF16; \
+                     native FITQ 2.0 uses Qwen4Fitq2Catalog / fitq_manifest.json with no MC views)"))?;
                 require(COMPACT_CORE_WIDTHS.contains(&bits), || format!(
                     "{stem}: Qwen4 MoE compact cores store K6 or K8 trellis; found K{bits}"))?;
                 let width = self.compact_width().ok_or_else(|| format!("{stem}: CORE_VIEW={} stores the Qwen4 MoE \
@@ -408,8 +416,9 @@ impl FamilyModel for Model {
             _ if self.core_view == cuteafd_loader_placement::plan::checkpoint::CoreView::Fp8Compact
                 && crate::families::qwen4::core::compact_core_shape(&self.cfg, stem).is_some() => {
                 let shape = crate::families::qwen4::core::compact_core_shape(&self.cfg, stem).expect("keep-list stem");
-                require(self.codebook.is_some(), || format!("{stem}: CORE_VIEW=fp8-compact needs an MC EXL3 \
-                    checkpoint (the official FP8 publication has no fp8-compact view)"))?;
+                require(self.publication == Publication::Exl3 && self.codebook.is_some(), || format!(
+                    "{stem}: CORE_VIEW=fp8-compact needs an MC EXL3 checkpoint (the official FP8 \
+                     publication and native FITQ 2.0 have no fp8-compact view)"))?;
                 require(operand.is_plain(&[Encoding::Bf16]) && operand.logical == shape, || format!(
                     "{stem}: CORE_VIEW=fp8-compact converts the BF16 {shape:?} keep-list projection to block FP8; \
                      found {}", describe(operand)))
@@ -417,9 +426,18 @@ impl FamilyModel for Model {
             // A compact view stores the whole keep-list as trellis: a native operand there is
             // not the view the engine would select.
             _ if self.compact_width().is_some()
-                && crate::families::qwen4::core::compact_core_shape(&self.cfg, stem).is_some() => Err(format!(
-                "{stem}: CORE_VIEW={} stores this Qwen4 MoE keep-list projection as K{} trellis; found {}",
-                self.core_view.name(), self.compact_width().unwrap_or_default(), describe(operand))),
+                && crate::families::qwen4::core::compact_core_shape(&self.cfg, stem).is_some() => {
+                if self.publication != Publication::Exl3 {
+                    return Err(format!(
+                        "{stem}: CORE_VIEW={} needs an MC EXL3 checkpoint (official FP8 and native FITQ 2.0 \
+                         have no MC compact views)",
+                        self.core_view.name()
+                    ));
+                }
+                Err(format!(
+                    "{stem}: CORE_VIEW={} stores this Qwen4 MoE keep-list projection as K{} trellis; found {}",
+                    self.core_view.name(), self.compact_width().unwrap_or_default(), describe(operand)))
+            }
             // Unscaled E4M3 table shards with one BF16 scale, and the integer hash parameters.
             Component::MappedTable => require(
                 operand.is_plain(&[Encoding::E4m3, Encoding::Bf16]) || matches!(operand.encoding, Encoding::Int { .. }),

@@ -1,4 +1,4 @@
-//! Qwen4 MoE native FITQ 2.0 daemon startup checks and Spark/RTX package contract
+//! Qwen4 MoE native FITQ 2.0 daemon preflight checks and Spark/RTX package contract
 //! verification (#930).
 //!
 //! Enforces fail-closed before CUDA library load or allocation:
@@ -10,7 +10,10 @@
 //!   decode capacities `<= 128` strictly A16).
 //! - Installed Spark (`1, 2, 4, 8` Sparks) and RTX (`1, 2` RTX) EXL3 program bank keys +
 //!   `PROGRAMS.json` compact-core stages + dense `fq6` `fitq_srow_bytes=4` programs.
-//! - Zero `"other"` arena bytes and physical device budget admission on every RTX & Spark rank.
+//! - Zero `"other"` arena bytes and an **arena/weight-and-workspace lower-bound estimate**
+//!   (quantized core/routed arenas + `Kind::Exact` checkpoint tensors + listed workspaces;
+//!   excludes KV-cache capacity and coordinator serving overhead, which remain gated on
+//!   `#1061` and coordinator KV-pool admission).
 
 use super::{engine, EngineArgs};
 use anyhow::{ensure, Result};
@@ -31,8 +34,13 @@ use cuteafd_loader_qwen4::{
     placement::families::qwen4::moe_plan::MountMode,
 };
 
-/// Pure-CPU startup validation inputs for a Qwen4 MoE native FITQ 2.0 launch.
-pub struct Fitq2StartupRequest<'a> {
+/// Pure-CPU preflight validation and arena/weight-and-workspace lower-bound estimate inputs
+/// for a Qwen4 MoE native FITQ 2.0 launch.
+///
+/// `rtx_budgets` and `spark_budgets` are checked against the weight-and-workspace lower-bound
+/// estimate (including quantized core/routed arenas, `Kind::Exact` checkpoint tensors, and
+/// listed workspaces); full KV-cache and coordinator serving admission remains gated on `#1061`.
+pub struct Fitq2PreflightEstimateRequest<'a> {
     pub args: &'a EngineArgs,
     pub rtx_budgets: &'a [u64],
     pub spark_budgets: &'a [u64],
@@ -41,9 +49,10 @@ pub struct Fitq2StartupRequest<'a> {
     pub rank_sms: &'a [usize],
 }
 
-/// Complete validated startup state produced without touching CUDA.
+/// Validated preflight state and arena/weight-and-workspace lower-bound table produced
+/// without touching CUDA.
 #[derive(Debug)]
-pub struct ValidatedFitq2Startup {
+pub struct ValidatedFitq2PreflightEstimate {
     pub catalog: Qwen4Fitq2Catalog,
     pub topology: Qwen4Fitq2Topology,
     pub bank: ProgramBankVerification,
@@ -144,13 +153,16 @@ pub fn validate_qwen4_fitq2_cli_and_catalog(
     Ok((catalog, topology))
 }
 
-/// Complete fail-closed pure-CPU startup validation for Qwen4 MoE native FITQ 2.0:
-/// validates `CORE_VIEW`, checkpoint catalog, Spark/RTX topology (`1/2/4/8` Sparks, `1/2` RTX),
-/// `PROGRAMS.json` compact-core + dense `fq6` (`fitq_srow_bytes=4`) + EXL3 program bank keys,
-/// `#31367` + `a8_block_size` prefill policy, zero `"other"` arena bytes, and device budgets.
-pub fn validate_qwen4_fitq2_startup(
-    req: &Fitq2StartupRequest<'_>,
-) -> Result<ValidatedFitq2Startup> {
+/// Fail-closed pure-CPU preflight validation and **arena/weight-and-workspace lower-bound
+/// estimate** for Qwen4 MoE native FITQ 2.0: validates `CORE_VIEW`, checkpoint catalog,
+/// Spark/RTX topology (`1/2/4/8` Sparks, `1/2` RTX), `PROGRAMS.json` compact-core + dense
+/// `fq6` (`fitq_srow_bytes=4`) + EXL3 program bank keys, `#31367` + `a8_block_size` prefill
+/// policy, zero `"other"` arena bytes, and the RTX/Spark weight-and-workspace lower-bound
+/// budget check (including `Kind::Exact` checkpoint tensors; NOT full physical KV-cache +
+/// coordinator serving admission, which awaits `#1061` and coordinator KV-pool admission).
+pub fn validate_qwen4_fitq2_preflight_estimate(
+    req: &Fitq2PreflightEstimateRequest<'_>,
+) -> Result<ValidatedFitq2PreflightEstimate> {
     ensure!(
         req.args.core_view == CoreView::Original,
         "Qwen4 MoE FITQ 2.0 checkpoints have one quantized core; CORE_VIEW={} is not accepted (no MC views)",
@@ -192,8 +204,8 @@ pub fn validate_qwen4_fitq2_startup(
             rank.other_bytes()
         );
     }
-    memory.check_budgets(req.rtx_budgets, req.spark_budgets)?;
-    Ok(ValidatedFitq2Startup {
+    memory.check_weight_and_workspace_lower_bound_budgets(req.rtx_budgets, req.spark_budgets)?;
+    Ok(ValidatedFitq2PreflightEstimate {
         catalog,
         topology,
         bank,
@@ -362,7 +374,7 @@ mod tests {
                     vec!["--local-experts", "--split-device", "1"]
                 };
                 let args = make_args(snap_dir.path(), &manifest, &extra)?;
-                let validated = validate_qwen4_fitq2_startup(&Fitq2StartupRequest {
+                let validated = validate_qwen4_fitq2_preflight_estimate(&Fitq2PreflightEstimateRequest {
                     args: &args,
                     rtx_budgets: &vec![96 << 30; rtx],
                     spark_budgets: &[],
@@ -386,7 +398,7 @@ mod tests {
             for sparks in [1usize, 2, 4, 8] {
                 let peers = spark_peers(sparks);
                 let args = make_args(snap_dir.path(), &manifest, &["--peers", &peers])?;
-                let validated = validate_qwen4_fitq2_startup(&Fitq2StartupRequest {
+                let validated = validate_qwen4_fitq2_preflight_estimate(&Fitq2PreflightEstimateRequest {
                     args: &args,
                     rtx_budgets: &[96 << 30],
                     spark_budgets: &vec![128 << 30; sparks],
@@ -436,7 +448,7 @@ mod tests {
             &manifest,
             &["--peers", &peers2, "--exl3-prefill", "int8"],
         )?;
-        let err = validate_qwen4_fitq2_startup(&Fitq2StartupRequest {
+        let err = validate_qwen4_fitq2_preflight_estimate(&Fitq2PreflightEstimateRequest {
             args: &forced_a8,
             rtx_budgets: &[96 << 30],
             spark_budgets: &[128 << 30; 2],
@@ -455,7 +467,7 @@ mod tests {
                 &manifest,
                 &["--peers", &peers2, "--core-view", view_name],
             )?;
-            let err = validate_qwen4_fitq2_startup(&Fitq2StartupRequest {
+            let err = validate_qwen4_fitq2_preflight_estimate(&Fitq2PreflightEstimateRequest {
                 args: &cv_args,
                 rtx_budgets: &[96 << 30],
                 spark_budgets: &[128 << 30; 2],
@@ -473,7 +485,7 @@ mod tests {
             let peers = spark_peers(bad_sparks);
             let args = make_args(snap_dir.path(), &manifest, &["--peers", &peers])?;
             assert!(
-                validate_qwen4_fitq2_startup(&Fitq2StartupRequest {
+                validate_qwen4_fitq2_preflight_estimate(&Fitq2PreflightEstimateRequest {
                     args: &args,
                     rtx_budgets: &[96 << 30],
                     spark_budgets: &vec![128 << 30; bad_sparks],
@@ -492,7 +504,7 @@ mod tests {
             &manifest,
             &["--peers", &peers2, "--decode-graph-buckets", "on"],
         )?;
-        assert!(validate_qwen4_fitq2_startup(&Fitq2StartupRequest {
+        assert!(validate_qwen4_fitq2_preflight_estimate(&Fitq2PreflightEstimateRequest {
             args: &live_args,
             rtx_budgets: &[96 << 30],
             spark_budgets: &[128 << 30; 2],
@@ -503,7 +515,7 @@ mod tests {
         .is_err());
 
         let mtp_args = make_args(snap_dir.path(), &manifest, &["--peers", &peers2, "--mtp", "3"])?;
-        assert!(validate_qwen4_fitq2_startup(&Fitq2StartupRequest {
+        assert!(validate_qwen4_fitq2_preflight_estimate(&Fitq2PreflightEstimateRequest {
             args: &mtp_args,
             rtx_budgets: &[96 << 30],
             spark_budgets: &[128 << 30; 2],
@@ -515,7 +527,7 @@ mod tests {
 
         // 5. Compressed SparkReplyFormat::Fp8 refused for FITQ 2.0.
         let ok_args = make_args(snap_dir.path(), &manifest, &["--peers", &peers2])?;
-        assert!(validate_qwen4_fitq2_startup(&Fitq2StartupRequest {
+        assert!(validate_qwen4_fitq2_preflight_estimate(&Fitq2PreflightEstimateRequest {
             args: &ok_args,
             rtx_budgets: &[96 << 30],
             spark_budgets: &[128 << 30; 2],
@@ -526,7 +538,7 @@ mod tests {
         .is_err());
 
         // 6. Insufficient Spark budget fails closed.
-        assert!(validate_qwen4_fitq2_startup(&Fitq2StartupRequest {
+        assert!(validate_qwen4_fitq2_preflight_estimate(&Fitq2PreflightEstimateRequest {
             args: &ok_args,
             rtx_budgets: &[96 << 30],
             spark_budgets: &[1 << 30; 2],
@@ -549,7 +561,7 @@ mod tests {
         let pkg = cuteafd_loader_qwen4::families::qwen4::fitq2::package_name(QWEN4_FITQ2_3BPW_PAIR);
         fs::remove_dir_all(missing_dir.path().join("exl3").join(&pkg).join("tp8-rank7/m2752"))?;
         let args8 = make_args(snap_dir.path(), &missing_manifest, &["--peers", &peers8])?;
-        let err = validate_qwen4_fitq2_startup(&Fitq2StartupRequest {
+        let err = validate_qwen4_fitq2_preflight_estimate(&Fitq2PreflightEstimateRequest {
             args: &args8,
             rtx_budgets: &[96 << 30],
             spark_budgets: &[128 << 30; 8],
@@ -576,7 +588,7 @@ mod tests {
         m1["experts"] = serde_json::json!(256);
         fs::write(&m1_path, serde_json::to_vec(&m1)?)?;
         let args8_bad = make_args(snap_dir.path(), &bad_ep_manifest, &["--peers", &peers8])?;
-        assert!(validate_qwen4_fitq2_startup(&Fitq2StartupRequest {
+        assert!(validate_qwen4_fitq2_preflight_estimate(&Fitq2PreflightEstimateRequest {
             args: &args8_bad,
             rtx_budgets: &[96 << 30],
             spark_budgets: &[128 << 30; 8],
@@ -602,7 +614,7 @@ mod tests {
             true,
         )?;
         let auto_null = make_args(legacy_null_dir.path(), &legacy_manifest, &["--peers", &peers2])?;
-        let validated_null = validate_qwen4_fitq2_startup(&Fitq2StartupRequest {
+        let validated_null = validate_qwen4_fitq2_preflight_estimate(&Fitq2PreflightEstimateRequest {
             args: &auto_null,
             rtx_budgets: &[96 << 30],
             spark_budgets: &[128 << 30; 2],
@@ -618,7 +630,7 @@ mod tests {
             &legacy_manifest,
             &["--peers", &peers2, "--exl3-prefill", "int8"],
         )?;
-        let err = validate_qwen4_fitq2_startup(&Fitq2StartupRequest {
+        let err = validate_qwen4_fitq2_preflight_estimate(&Fitq2PreflightEstimateRequest {
             args: &forced_null,
             rtx_budgets: &[96 << 30],
             spark_budgets: &[128 << 30; 2],
@@ -636,7 +648,7 @@ mod tests {
         three_spec.routed_codes = vec![FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K4P5];
         write_qwen4_fitq2_snapshot(three_dir.path(), &three_spec)?;
         let args_three = make_args(three_dir.path(), &manifest, &["--peers", &peers2])?;
-        let err = validate_qwen4_fitq2_startup(&Fitq2StartupRequest {
+        let err = validate_qwen4_fitq2_preflight_estimate(&Fitq2PreflightEstimateRequest {
             args: &args_three,
             rtx_budgets: &[96 << 30],
             spark_budgets: &[128 << 30; 2],
@@ -647,6 +659,152 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("#1053"), "{err}");
+        Ok(())
+    }
+
+    /// Review #3727 Finding 2: `qwen4::open` on a native FITQ 2.0 checkpoint runs CLI/catalog
+    /// and program-bank verification without entering HF/MC `Family::open`, and reports ONLY
+    /// the checks that actually ran (narrowed diagnostic; no misleading "startup checks passed").
+    #[test]
+    fn qwen4_open_fitq2_reports_only_cli_catalog_and_program_bank_checks() -> Result<()> {
+        let snap_dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(
+            snap_dir.path(),
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let bank_dir = tempfile::tempdir()?;
+        let manifest = install_fitq2_program_bank(
+            bank_dir.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+        let peers2 = spark_peers(2);
+        let args = make_args(snap_dir.path(), &manifest, &["--peers", &peers2])?;
+        let err = match crate::families::qwen4::open(&args) {
+            Ok(_) => anyhow::bail!("expected qwen4::open to remain gated on #1061 for native FITQ 2.0"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("CLI/catalog")
+                && err.contains("program-bank checks passed")
+                && err.contains("memory-table admission")
+                && err.contains("physical device budgets")
+                && err.contains("#1061"),
+            "expected narrowed CLI/catalog + program-bank diagnostic, got: {err}"
+        );
+        assert!(
+            !err.contains("startup checks"),
+            "diagnostic must not falsely claim full startup checks passed: {err}"
+        );
+        Ok(())
+    }
+
+    /// Review #3727 Findings 3 & 4: preflight lower-bound estimate accounts for `Kind::Exact`
+    /// checkpoint tensors on RTX (rejecting a quantized-only RTX budget with an explicit
+    /// lower-bound diagnostic) and handles asymmetric Spark A8 banks consistently in Auto mode.
+    #[test]
+    fn qwen4_fitq2_preflight_charges_exact_tensors_and_handles_asymmetric_spark_a8() -> Result<()> {
+        // 1. Exact checkpoint tensors are charged on RTX; a quantized-only budget fails closed.
+        let snap_dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(
+            snap_dir.path(),
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let bank_dir = tempfile::tempdir()?;
+        let manifest = install_fitq2_program_bank(
+            bank_dir.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+        let peers2 = spark_peers(2);
+        let args = make_args(snap_dir.path(), &manifest, &["--peers", &peers2])?;
+        let baseline = validate_qwen4_fitq2_preflight_estimate(&Fitq2PreflightEstimateRequest {
+            args: &args,
+            rtx_budgets: &[96 << 30],
+            spark_budgets: &[128 << 30; 2],
+            spark_reply: SparkReplyFormat::Bf16,
+            mount_mode: MountMode::DirectMount,
+            rank_sms: &[188],
+        })?;
+        let r0 = &baseline.memory.rtx_ranks[0];
+        assert!(r0.exact_weight_bytes > 0);
+        assert_eq!(r0.exact_weight_bytes, baseline.catalog.stored_exact_bytes);
+
+        let quantized_only_budget =
+            r0.weight_and_workspace_lower_bound_bytes() - r0.exact_weight_bytes;
+        let err = validate_qwen4_fitq2_preflight_estimate(&Fitq2PreflightEstimateRequest {
+            args: &args,
+            rtx_budgets: &[quantized_only_budget],
+            spark_budgets: &[128 << 30; 2],
+            spark_reply: SparkReplyFormat::Bf16,
+            mount_mode: MountMode::DirectMount,
+            rank_sms: &[188],
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("weight-and-workspace lower-bound estimate")
+                && err.contains("exact checkpoint tensor bytes")
+                && err.contains("excludes KV cache")
+                && err.contains("#1061"),
+            "expected explicit lower-bound diagnostic, got: {err}"
+        );
+
+        // Exact lower-bound budget passes the lower-bound preflight check.
+        validate_qwen4_fitq2_preflight_estimate(&Fitq2PreflightEstimateRequest {
+            args: &args,
+            rtx_budgets: &[r0.weight_and_workspace_lower_bound_bytes()],
+            spark_budgets: &[128 << 30; 2],
+            spark_reply: SparkReplyFormat::Bf16,
+            mount_mode: MountMode::DirectMount,
+            rank_sms: &[188],
+        })?;
+
+        // 2. Asymmetric Spark ranks (rank 0 ships A8 + A16, rank 1 ships A16-only) on legacy
+        //    fq2+fq3 pass Auto mode consistently with A16 in both bank verification & memory sizing.
+        let legacy_snap = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(
+            legacy_snap.path(),
+            &Qwen4Fitq2FixtureSpec::for_pair([FITQ_FQ2, FITQ_FQ3]),
+        )?;
+        let asym_bank = tempfile::tempdir()?;
+        let asym_manifest = install_fitq2_program_bank(
+            asym_bank.path(),
+            [FITQ_FQ2, FITQ_FQ3],
+            true,
+            true,
+            4,
+            true,
+        )?;
+        let pkg = cuteafd_loader_qwen4::families::qwen4::fitq2::package_name([FITQ_FQ2, FITQ_FQ3]);
+        let rank1_dir = asym_bank.path().join("exl3").join(&pkg).join("tp2-rank1");
+        for entry in fs::read_dir(&rank1_dir)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.ends_with("-a8"))
+            {
+                fs::remove_dir_all(entry.path())?;
+            }
+        }
+        let asym_args = make_args(legacy_snap.path(), &asym_manifest, &["--peers", &peers2])?;
+        let asym = validate_qwen4_fitq2_preflight_estimate(&Fitq2PreflightEstimateRequest {
+            args: &asym_args,
+            rtx_budgets: &[96 << 30],
+            spark_budgets: &[128 << 30; 2],
+            spark_reply: SparkReplyFormat::Bf16,
+            mount_mode: MountMode::DirectMount,
+            rank_sms: &[188],
+        })?;
+        assert_eq!(asym.bank.resolved_prefill.spark_routed, Some(Policy::Exact));
+        assert_eq!(asym.memory.resolved_prefill.spark_routed, Some(Policy::Exact));
         Ok(())
     }
 }

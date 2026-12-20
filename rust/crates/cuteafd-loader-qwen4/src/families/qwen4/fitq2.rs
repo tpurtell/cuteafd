@@ -275,8 +275,22 @@ pub struct Qwen4Fitq2Catalog {
     pub stored_routed_bytes: u64,
     pub stored_dense_bytes: u64,
     pub stored_exact_bytes: u64,
+    /// Non-layer `Kind::Exact` checkpoint tensor bytes (e.g., embeddings, final norm),
+    /// charged to RTX coordinator rank 0.
+    pub exact_non_layer_bytes: u64,
+    /// Per-layer `Kind::Exact` checkpoint tensor bytes (`len == geometry.layers`),
+    /// charged to the RTX coordinator rank owning each layer.
+    pub exact_layer_bytes: Vec<u64>,
     pub stored_sign_bytes: u64,
     pub stored_inactive_bytes: u64,
+}
+
+fn exact_tensor_layer(name: &str, layers: usize) -> Option<usize> {
+    let rest = name
+        .strip_prefix("model.language_model.layers.")
+        .or_else(|| name.strip_prefix("model.layers."))?;
+    let layer = rest.split_once('.')?.0.parse::<usize>().ok()?;
+    (layer < layers).then_some(layer)
 }
 
 fn record_total_bytes(record: &Record) -> Result<u64> {
@@ -375,6 +389,8 @@ impl Qwen4Fitq2Catalog {
         let mut stored_routed_bytes = 0u64;
         let mut stored_dense_bytes = 0u64;
         let mut stored_exact_bytes = 0u64;
+        let mut exact_non_layer_bytes = 0u64;
+        let mut exact_layer_bytes = vec![0u64; cfg.layers];
         let mut stored_inactive_bytes = 0u64;
 
         let expected_core = keep_list_expected(&cfg);
@@ -391,9 +407,19 @@ impl Qwen4Fitq2Catalog {
             match &rec.kind {
                 Kind::Signs => {}
                 Kind::Exact => {
+                    let rec_bytes = record_total_bytes(rec)?;
                     stored_exact_bytes = stored_exact_bytes
-                        .checked_add(record_total_bytes(rec)?)
+                        .checked_add(rec_bytes)
                         .context("FITQ 2.0 exact bytes overflow")?;
+                    if let Some(layer) = exact_tensor_layer(name, cfg.layers) {
+                        exact_layer_bytes[layer] = exact_layer_bytes[layer]
+                            .checked_add(rec_bytes)
+                            .context("FITQ 2.0 layer exact bytes overflow")?;
+                    } else {
+                        exact_non_layer_bytes = exact_non_layer_bytes
+                            .checked_add(rec_bytes)
+                            .context("FITQ 2.0 non-layer exact bytes overflow")?;
+                    }
                 }
                 Kind::Linear { marker, sign_in } => {
                     let &[n, k] = rec.shape.as_slice() else {
@@ -608,6 +634,8 @@ impl Qwen4Fitq2Catalog {
             stored_routed_bytes,
             stored_dense_bytes,
             stored_exact_bytes,
+            exact_non_layer_bytes,
+            exact_layer_bytes,
             stored_sign_bytes,
             stored_inactive_bytes,
         })
@@ -1179,11 +1207,19 @@ impl Qwen4Fitq2SparkRankMemory {
     }
 }
 
-/// Exact named memory breakdown for one RTX coordinator rank (zero `"other"` bytes).
+/// Named weight-and-workspace lower-bound memory breakdown for one RTX coordinator rank
+/// (zero `"other"` bytes).
+///
+/// Covers the quantized dense core arena, `Kind::Exact` checkpoint tensors owned by this
+/// rank, compact-core decode/prefill stage workspaces, and any onboarded RTX routed arena
+/// and workspace. Explicitly excludes KV-cache capacity and other coordinator serving
+/// overhead, which require full coordinator physical admission (`#1061`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Qwen4Fitq2RtxRankMemory {
     pub partition: Qwen4Fitq2RankPartition,
     pub core: Qwen4Fitq2CoreRankMemory,
+    /// `Kind::Exact` checkpoint tensor bytes owned by this RTX rank.
+    pub exact_weight_bytes: u64,
     pub onboard_layers: Vec<usize>,
     pub per_layer_routed_bytes: Vec<usize>,
     pub routed_arena: Option<WeightArenaLayout>,
@@ -1202,23 +1238,33 @@ impl Qwen4Fitq2RtxRankMemory {
                 basis: Basis::Exact,
                 lifetime: ItemLifetime::ReadyResident,
             },
-            MemoryItem {
-                category: Category::Workspace,
-                group: "FITQ2 compact-core decode stages".into(),
-                format: "bf16".into(),
-                bytes: self.core.decode_stage_bytes,
-                basis: Basis::Exact,
-                lifetime: ItemLifetime::ReadyResident,
-            },
-            MemoryItem {
-                category: Category::Workspace,
-                group: "FITQ2 compact-core prefill stages".into(),
-                format: "bf16".into(),
-                bytes: self.core.prefill_stage_bytes,
-                basis: Basis::Exact,
-                lifetime: ItemLifetime::ReadyResident,
-            },
         ];
+        if self.exact_weight_bytes > 0 {
+            items.push(MemoryItem {
+                category: Category::Weights,
+                group: "FITQ2 exact checkpoint tensors".into(),
+                format: "exact".into(),
+                bytes: self.exact_weight_bytes,
+                basis: Basis::Exact,
+                lifetime: ItemLifetime::ReadyResident,
+            });
+        }
+        items.push(MemoryItem {
+            category: Category::Workspace,
+            group: "FITQ2 compact-core decode stages".into(),
+            format: "bf16".into(),
+            bytes: self.core.decode_stage_bytes,
+            basis: Basis::Exact,
+            lifetime: ItemLifetime::ReadyResident,
+        });
+        items.push(MemoryItem {
+            category: Category::Workspace,
+            group: "FITQ2 compact-core prefill stages".into(),
+            format: "bf16".into(),
+            bytes: self.core.prefill_stage_bytes,
+            basis: Basis::Exact,
+            lifetime: ItemLifetime::ReadyResident,
+        });
         if let Some(arena) = &self.routed_arena {
             items.push(MemoryItem {
                 category: Category::Experts,
@@ -1242,7 +1288,11 @@ impl Qwen4Fitq2RtxRankMemory {
         items
     }
 
-    pub fn serving_bytes(&self) -> u64 {
+    /// Arena/weight-and-workspace lower-bound estimate for this RTX coordinator rank
+    /// (quantized core arena + exact checkpoint tensors + compact-core stage workspaces +
+    /// any onboarded RTX routed arena/workspace). Does NOT include KV-cache capacity or
+    /// coordinator serving runtime overhead (gated on `#1061`).
+    pub fn weight_and_workspace_lower_bound_bytes(&self) -> u64 {
         self.memory_items().iter().map(|i| i.bytes).sum()
     }
 
@@ -1365,6 +1415,76 @@ fn layout_ships_a8(layout_root: &Path, prefill_caps: &[u32]) -> bool {
             .all(|&c| layout_root.join(format!("m{c}-a8/v41_exl3.json")).is_file())
 }
 
+/// Shared all-rank A8 availability and prefill policy resolver used identically by BOTH
+/// [`verify_program_bank`] and [`Qwen4Fitq2MemoryTable::build`].
+///
+/// When `pkg_root` is `Some(root)` and exists on disk, A8 prefill is considered available
+/// only when EVERY active RTX/Spark rank ships all required `m<cap>-a8/v41_exl3.json`
+/// manifests (so asymmetric Spark banks where rank 0 has A8 and rank 1 is A16-only
+/// consistently resolve to A16 in Auto mode and refuse forced Int8 in both verification
+/// and memory sizing). When no installed package directory is present on disk, offline
+/// census capabilities are used.
+fn resolve_bank_prefill_policy(
+    catalog: &Qwen4Fitq2Catalog,
+    topology: &Qwen4Fitq2Topology,
+    pkg_root: Option<&Path>,
+    capacities: &[u32],
+    request: Request,
+    spark_reply: SparkReplyFormat,
+) -> Result<ResolvedFitq2Prefill> {
+    let installed_root = pkg_root.filter(|root| root.is_dir());
+
+    let rtx_ships_a8 = if topology.onboard_layers > 0 {
+        match installed_root {
+            Some(root) => {
+                let mut all_have_a8 = true;
+                for rank in 0..topology.rtx_ranks {
+                    let part = topology.rtx_partition(&catalog.geometry, rank)?;
+                    if !layout_ships_a8(&root.join(&part.layout_name), capacities) {
+                        all_have_a8 = false;
+                        break;
+                    }
+                }
+                all_have_a8
+            }
+            None => true,
+        }
+    } else {
+        false
+    };
+
+    let spark_ships_a8 = if topology.has_spark_layers() {
+        match installed_root {
+            Some(root) => {
+                let mut all_have_a8 = true;
+                for rank in 0..topology.spark_ranks {
+                    let part = topology.spark_partition(&catalog.geometry, rank)?;
+                    if !layout_ships_a8(&root.join(&part.layout_name), capacities) {
+                        all_have_a8 = false;
+                        break;
+                    }
+                }
+                all_have_a8
+            }
+            // Offline census carries SM121 A8 manifests only for legacy eligible pairs.
+            None => cuteafd_loader_io::formats::exl3_storage::fitq_supports_spark_a8(
+                &catalog.routed_pair,
+            ),
+        }
+    } else {
+        false
+    };
+
+    resolve_prefill_policy(
+        catalog,
+        topology,
+        request,
+        rtx_ships_a8,
+        spark_ships_a8,
+        spark_reply,
+    )
+}
+
 impl Qwen4Fitq2MemoryTable {
     /// Compute the complete RTX + Spark memory table for `catalog` and `topology`.
     ///
@@ -1398,46 +1518,40 @@ impl Qwen4Fitq2MemoryTable {
         let bound_rows = topology.bound_rows();
         let bound_caps = Exl3RowPolicy::for_geometry(geometry).capacities(bound_rows)?;
 
-        let rtx_part0 = topology.rtx_partition(&catalog.geometry, 0)?;
-        let rtx_layout_root = pkg_root
-            .as_ref()
-            .map(|root| root.join(&rtx_part0.layout_name))
-            .filter(|p| p.is_dir());
-        let rtx_ships_a8 = rtx_layout_root
-            .as_ref()
-            .map(|root| layout_ships_a8(root, &bound_caps))
-            .unwrap_or(true);
-
-        let spark_ships_a8 = if topology.has_spark_layers() {
-            let spark_part0 = topology.spark_partition(&catalog.geometry, 0)?;
-            let spark_layout_root = pkg_root
-                .as_ref()
-                .map(|root| root.join(&spark_part0.layout_name))
-                .filter(|p| p.is_dir());
-            match spark_layout_root {
-                Some(root) => layout_ships_a8(&root, &bound_caps),
-                // Offline census carries SM121 A8 manifests only for legacy eligible pairs.
-                None => cuteafd_loader_io::formats::exl3_storage::fitq_supports_spark_a8(
-                    &catalog.routed_pair,
-                ),
-            }
-        } else {
-            false
-        };
-
-        let resolved_prefill = resolve_prefill_policy(
+        let resolved_prefill = resolve_bank_prefill_policy(
             catalog,
             topology,
+            pkg_root.as_deref(),
+            &bound_caps,
             request,
-            rtx_ships_a8,
-            spark_ships_a8,
             spark_reply,
         )?;
+
+        // Distribute `Kind::Exact` checkpoint tensor bytes across owning RTX ranks
+        // (non-layer exact tensors on rank 0; layer-owned exact tensors on `owners[layer]`).
+        let mut rtx_exact_bytes = vec![0u64; topology.rtx_ranks];
+        rtx_exact_bytes[0] = catalog.exact_non_layer_bytes;
+        for (layer, &layer_bytes) in catalog.exact_layer_bytes.iter().enumerate() {
+            let owner = owners[layer];
+            rtx_exact_bytes[owner] = rtx_exact_bytes[owner]
+                .checked_add(layer_bytes)
+                .context("FITQ 2.0 RTX exact tensor bytes overflow")?;
+        }
+        let distributed_exact: u64 = rtx_exact_bytes.iter().copied().sum();
+        ensure!(
+            distributed_exact == catalog.stored_exact_bytes,
+            "FITQ 2.0 RTX exact tensor distribution mismatch ({distributed_exact} != {})",
+            catalog.stored_exact_bytes
+        );
 
         // Price RTX coordinator ranks.
         let mut rtx_ranks = Vec::with_capacity(topology.rtx_ranks);
         for rank in 0..topology.rtx_ranks {
             let part = topology.rtx_partition(&catalog.geometry, rank)?;
+            let rtx_layout_root = pkg_root
+                .as_ref()
+                .map(|root| root.join(&part.layout_name))
+                .filter(|p| p.is_dir());
             let onboard_layers: Vec<usize> = (0..topology.onboard_layers).collect();
             let mut per_layer_routed_bytes = Vec::with_capacity(onboard_layers.len());
             let mut regions = Vec::with_capacity(onboard_layers.len());
@@ -1481,6 +1595,7 @@ impl Qwen4Fitq2MemoryTable {
             rtx_ranks.push(Qwen4Fitq2RtxRankMemory {
                 partition: part,
                 core: core.ranks[rank].clone(),
+                exact_weight_bytes: rtx_exact_bytes[rank],
                 onboard_layers,
                 per_layer_routed_bytes,
                 routed_arena,
@@ -1648,8 +1763,19 @@ impl Qwen4Fitq2MemoryTable {
         Ok(table)
     }
 
-    /// Check every RTX and Spark rank against its physical memory budget.
-    pub fn check_budgets(&self, rtx_budgets: &[u64], spark_budgets: &[u64]) -> Result<()> {
+    /// Check every RTX and Spark rank against an **arena/weight-and-workspace lower-bound
+    /// estimate** (not full physical KV-cache + coordinator serving admission, which awaits
+    /// `#1061` and coordinator KV-pool admission).
+    ///
+    /// RTX lower bounds include the quantized dense core arena, `Kind::Exact` checkpoint
+    /// tensors, compact-core stage workspaces, and any onboarded routed arena/workspace.
+    /// Spark lower bounds include the weight arena, driver page tables, execution owners,
+    /// transport I/O, load staging, and worker process resident bytes.
+    pub fn check_weight_and_workspace_lower_bound_budgets(
+        &self,
+        rtx_budgets: &[u64],
+        spark_budgets: &[u64],
+    ) -> Result<()> {
         ensure!(
             rtx_budgets.len() == self.rtx_ranks.len(),
             "expected {} RTX budgets, got {}",
@@ -1663,12 +1789,15 @@ impl Qwen4Fitq2MemoryTable {
             spark_budgets.len()
         );
         for (rank, &budget) in self.rtx_ranks.iter().zip(rtx_budgets) {
-            let need = rank.serving_bytes();
+            let need = rank.weight_and_workspace_lower_bound_bytes();
             ensure!(
                 need <= budget,
-                "Qwen4 MoE FITQ 2.0 RTX rank {} requires {} bytes (> budget {} bytes)",
+                "Qwen4 MoE FITQ 2.0 RTX rank {} weight-and-workspace lower-bound estimate requires \
+                 {} bytes (includes {} exact checkpoint tensor bytes; excludes KV cache and \
+                 coordinator serving overhead pending #1061) > budget {} bytes",
                 rank.partition.rank,
                 need,
+                rank.exact_weight_bytes,
                 budget
             );
         }
@@ -1676,7 +1805,8 @@ impl Qwen4Fitq2MemoryTable {
             let need = rank.serving_bytes().max(rank.load_peak_bytes());
             ensure!(
                 need <= budget,
-                "Qwen4 MoE FITQ 2.0 Spark rank {} ({}) requires {} bytes (> budget {} bytes)",
+                "Qwen4 MoE FITQ 2.0 Spark rank {} ({}) weight-and-workspace lower-bound estimate \
+                 requires {} bytes (> budget {} bytes)",
                 rank.partition.rank,
                 rank.partition.layout_name,
                 need,
@@ -1853,24 +1983,13 @@ pub fn verify_program_bank(
     let capacities = Exl3RowPolicy::for_geometry(geometry).capacities(topology.bound_rows())?;
     let rtx_part0 = topology.rtx_partition(&catalog.geometry, 0)?;
     let rtx_dir = pkg_root.join(&rtx_part0.layout_name);
-    let rtx_ships_a8 = topology.onboard_layers > 0 && layout_ships_a8(&rtx_dir, &capacities);
-    let spark_ships_a8 = if topology.has_spark_layers() {
-        (0..topology.spark_ranks).all(|rank| {
-            topology
-                .spark_partition(&catalog.geometry, rank)
-                .map(|part| layout_ships_a8(&pkg_root.join(&part.layout_name), &capacities))
-                .unwrap_or(false)
-        })
-    } else {
-        false
-    };
 
-    let resolved_prefill = resolve_prefill_policy(
+    let resolved_prefill = resolve_bank_prefill_policy(
         catalog,
         topology,
+        Some(&pkg_root),
+        &capacities,
         request,
-        rtx_ships_a8,
-        spark_ships_a8,
         spark_reply,
     )?;
 
@@ -2384,12 +2503,36 @@ pub mod test_fixture {
         add_signs(&mut part_id, 0, "signs.value.4096", 4096, -1, &mut shards, &mut weight_map, &mut tensors);
         add_signs(&mut part_id, 0, "signs.inter.512", cfg.moe_intermediate, -1, &mut shards, &mut weight_map, &mut tensors);
 
-        // One exact BF16 norm tensor so exact_bytes > 0.
+        // Exact BF16 checkpoint tensors: non-layer embedding + final norm (rank 0) and
+        // per-layer input norms (distributed by coordinator layer owner on 2x RTX).
         {
-            let key = format!("p{part_id}");
+            let emb_key = format!("p{part_id}");
             part_id += 1;
             shards[0].push(
-                key.clone(),
+                emb_key.clone(),
+                "BF16",
+                vec![cfg.vocab_size, cfg.hidden],
+                (cfg.vocab_size * cfg.hidden * 2) as u64,
+                true,
+                &mut weight_map,
+            );
+            tensors.insert(
+                "model.language_model.embed_tokens.weight".into(),
+                json!({
+                    "kind": "exact",
+                    "dtype": "BF16",
+                    "shape": [cfg.vocab_size, cfg.hidden],
+                    "layer": -1,
+                    "role": "embedding",
+                    "shard": 0,
+                    "parts": {"data": emb_key},
+                }),
+            );
+
+            let norm_key = format!("p{part_id}");
+            part_id += 1;
+            shards[0].push(
+                norm_key.clone(),
                 "BF16",
                 vec![cfg.hidden],
                 (cfg.hidden * 2) as u64,
@@ -2405,9 +2548,35 @@ pub mod test_fixture {
                     "layer": -1,
                     "role": "norm",
                     "shard": 0,
-                    "parts": {"data": key},
+                    "parts": {"data": norm_key},
                 }),
             );
+
+            for layer in 0..cfg.layers {
+                let shard_idx = (layer / 10).min(total_shards - 1);
+                let layer_norm_key = format!("p{part_id}");
+                part_id += 1;
+                shards[shard_idx].push(
+                    layer_norm_key.clone(),
+                    "BF16",
+                    vec![cfg.hidden],
+                    (cfg.hidden * 2) as u64,
+                    true,
+                    &mut weight_map,
+                );
+                tensors.insert(
+                    format!("model.language_model.layers.{layer}.input_layernorm.weight"),
+                    json!({
+                        "kind": "exact",
+                        "dtype": "BF16",
+                        "shape": [cfg.hidden],
+                        "layer": layer as i64,
+                        "role": "norm",
+                        "shard": shard_idx,
+                        "parts": {"data": layer_norm_key},
+                    }),
+                );
+            }
         }
 
         // Dense core keep-list (all 261 projections: lm_head + 40 layers).
@@ -3049,7 +3218,7 @@ mod tests {
             for r in &table.rtx_ranks {
                 assert_eq!(r.other_bytes(), 0);
                 assert!(r.routed_arena.is_some());
-                assert!(r.serving_bytes() > 0);
+                assert!(r.weight_and_workspace_lower_bound_bytes() > 0);
             }
             let verified = verify_program_bank(
                 &catalog,
@@ -3103,7 +3272,7 @@ mod tests {
             )?;
             assert_eq!(verified.spark_layouts.len(), sparks);
             assert_eq!(verified.resolved_prefill.spark_routed, Some(Policy::Exact));
-            table.check_budgets(&[96 << 30], &vec![128 << 30; sparks])?;
+            table.check_weight_and_workspace_lower_bound_budgets(&[96 << 30], &vec![128 << 30; sparks])?;
         }
 
         // Strict monotonic arena reduction across 1 -> 2 -> 4 -> 8 Sparks (8 Sparks ~ half of 4 Sparks!).
@@ -3248,6 +3417,193 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("batch-invariant decode"), "{err}");
+        Ok(())
+    }
+
+    /// Review #3727 Finding 3: asymmetric Spark ranks (rank 0 ships A8 + A16, another active
+    /// rank ships A16-only) on an eligible legacy pair (`fq2+fq3`) must consistently select A16
+    /// in BOTH `verify_program_bank` and `Qwen4Fitq2MemoryTable::build` in Auto mode, and refuse
+    /// forced `Int8` in both.
+    #[test]
+    fn asymmetric_spark_a8_ranks_consistently_select_a16_in_auto_mode() -> Result<()> {
+        let snap_dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(
+            snap_dir.path(),
+            &Qwen4Fitq2FixtureSpec::for_pair([FITQ_FQ2, FITQ_FQ3]),
+        )?;
+        let catalog =
+            Qwen4Fitq2Catalog::open(&CheckpointView::select(snap_dir.path(), CoreView::Original)?)?;
+
+        for (sparks, stripped_rank) in [(2usize, 1usize), (4usize, 3usize)] {
+            let bank_dir = tempfile::tempdir()?;
+            let manifest = install_fitq2_program_bank(
+                bank_dir.path(),
+                [FITQ_FQ2, FITQ_FQ3],
+                true,
+                true,
+                4,
+                true,
+            )?;
+
+            // Strip all `m*-a8` directories from `stripped_rank` only (rank 0 still ships A8!).
+            let pkg_root = bank_dir.path().join("exl3").join(catalog.package_name());
+            let rank_dir = pkg_root.join(format!("tp{sparks}-rank{stripped_rank}"));
+            for entry in fs::read_dir(&rank_dir)? {
+                let entry = entry?;
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.ends_with("-a8"))
+                {
+                    fs::remove_dir_all(entry.path())?;
+                }
+            }
+
+            let topo =
+                Qwen4Fitq2Topology::new(1, sparks, 0, 40, 2752, 3, 64, MountMode::DirectMount)?;
+
+            // Auto mode: BOTH verification and memory sizing succeed and select A16 (`Policy::Exact`).
+            let verified = verify_program_bank(
+                &catalog,
+                &topo,
+                &manifest,
+                Request::Auto,
+                SparkReplyFormat::Bf16,
+                &[188],
+            )?;
+            let table = Qwen4Fitq2MemoryTable::build(
+                &catalog,
+                &topo,
+                None,
+                Request::Auto,
+                Some(&manifest),
+                SparkReplyFormat::Bf16,
+            )?;
+            assert_eq!(
+                verified.resolved_prefill.spark_routed,
+                Some(Policy::Exact),
+                "sparks={sparks}: verify_program_bank must fall back to A16 on asymmetric bank"
+            );
+            assert_eq!(
+                table.resolved_prefill.spark_routed,
+                Some(Policy::Exact),
+                "sparks={sparks}: memory table must match verify_program_bank A16 fallback"
+            );
+            assert_eq!(verified.resolved_prefill, table.resolved_prefill);
+            for s in &table.spark_ranks {
+                assert_eq!(s.prefill_policy, Policy::Exact);
+            }
+
+            // Forced Int8: BOTH verification and memory sizing refuse the asymmetric bank.
+            assert!(
+                verify_program_bank(
+                    &catalog,
+                    &topo,
+                    &manifest,
+                    Request::Int8,
+                    SparkReplyFormat::Bf16,
+                    &[188],
+                )
+                .is_err(),
+                "sparks={sparks}: verify_program_bank must refuse forced Int8 when rank {stripped_rank} lacks A8"
+            );
+            assert!(
+                Qwen4Fitq2MemoryTable::build(
+                    &catalog,
+                    &topo,
+                    None,
+                    Request::Int8,
+                    Some(&manifest),
+                    SparkReplyFormat::Bf16,
+                )
+                .is_err(),
+                "sparks={sparks}: memory table must refuse forced Int8 when rank {stripped_rank} lacks A8"
+            );
+        }
+        Ok(())
+    }
+
+    /// Review #3727 Finding 4: RTX memory accounting includes `Kind::Exact` checkpoint tensors
+    /// (`stored_exact_bytes` conserved across 1 and 2 RTX ranks) and enforces the budget check
+    /// explicitly as a weight-and-workspace lower-bound estimate (not full KV+serving admission).
+    #[test]
+    fn rtx_exact_checkpoint_tensors_charged_and_lower_bound_budget_enforced() -> Result<()> {
+        let snap_dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(
+            snap_dir.path(),
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let catalog =
+            Qwen4Fitq2Catalog::open(&CheckpointView::select(snap_dir.path(), CoreView::Original)?)?;
+        assert!(catalog.stored_exact_bytes > 0);
+        assert!(catalog.exact_non_layer_bytes > 0);
+        assert_eq!(catalog.exact_layer_bytes.len(), catalog.geometry.layers);
+
+        let bank_dir = tempfile::tempdir()?;
+        let manifest = install_fitq2_program_bank(
+            bank_dir.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+
+        for rtx in [1usize, 2] {
+            let topo =
+                Qwen4Fitq2Topology::new(rtx, 0, 40, 40, 2048, 1, 64, MountMode::DirectMount)?;
+            let table = Qwen4Fitq2MemoryTable::build(
+                &catalog,
+                &topo,
+                None,
+                Request::Auto,
+                Some(&manifest),
+                SparkReplyFormat::Bf16,
+            )?;
+            let total_exact: u64 = table.rtx_ranks.iter().map(|r| r.exact_weight_bytes).sum();
+            assert_eq!(total_exact, catalog.stored_exact_bytes, "rtx={rtx}");
+            for r in &table.rtx_ranks {
+                assert!(r.exact_weight_bytes > 0, "rtx={rtx} rank {}", r.partition.rank);
+                assert_eq!(r.other_bytes(), 0);
+                assert!(
+                    r.memory_items()
+                        .iter()
+                        .any(|i| i.group == "FITQ2 exact checkpoint tensors" && i.bytes == r.exact_weight_bytes),
+                    "missing exact checkpoint tensors item on rtx={rtx} rank {}",
+                    r.partition.rank
+                );
+            }
+
+            // Budget equal ONLY to quantized arenas + workspaces (omitting exact tensors) MUST fail!
+            let r0 = &table.rtx_ranks[0];
+            let quantized_only_r0 =
+                r0.weight_and_workspace_lower_bound_bytes() - r0.exact_weight_bytes;
+            let mut tight_budgets: Vec<u64> = table
+                .rtx_ranks
+                .iter()
+                .map(|r| r.weight_and_workspace_lower_bound_bytes())
+                .collect();
+            tight_budgets[0] = quantized_only_r0;
+            let err = table
+                .check_weight_and_workspace_lower_bound_budgets(&tight_budgets, &[])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("weight-and-workspace lower-bound estimate")
+                    && err.contains("exact checkpoint tensor bytes")
+                    && err.contains("excludes KV cache")
+                    && err.contains("#1061"),
+                "expected explicit lower-bound diagnostic, got: {err}"
+            );
+
+            // Budget matching full weight-and-workspace lower bound passes.
+            let exact_budgets: Vec<u64> = table
+                .rtx_ranks
+                .iter()
+                .map(|r| r.weight_and_workspace_lower_bound_bytes())
+                .collect();
+            table.check_weight_and_workspace_lower_bound_budgets(&exact_budgets, &[])?;
+        }
         Ok(())
     }
 }

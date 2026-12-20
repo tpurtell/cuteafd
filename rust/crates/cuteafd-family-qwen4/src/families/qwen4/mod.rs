@@ -1594,6 +1594,39 @@ pub fn open(args: &EngineArgs) -> Result<Opened> {
                 "{}", cuteafd_core::BmsError::DecodeRows(usize::try_from(rows)?));
         }
     }
+    if cfg.architecture == Qwen4Architecture::Moe {
+        let view = CheckpointView::select(&args.snapshot, args.core_view)?;
+        if cuteafd_loader_qwen4::families::qwen4::moe_fp8::Qwen4MoeFp8::publication(&view.config()?)?
+            == cuteafd_loader_qwen4::families::qwen4::moe_fp8::Publication::Fitq2
+        {
+            cuteafd_bench::context::set_family(cfg.family_id());
+            crate::cli::publish_core_view(&view);
+            let (catalog, topology) = fitq2_startup::validate_qwen4_fitq2_cli_and_catalog(
+                args,
+                &cfg,
+                &view,
+                cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::MountMode::DirectMount,
+            )?;
+            let spark_reply = cuteafd_core::SparkReplyFormat::resolve(
+                cuteafd_core::spark_reply::requested().prefill,
+                false,
+            );
+            cuteafd_loader_qwen4::families::qwen4::fitq2::verify_program_bank(
+                &catalog,
+                &topology,
+                &args.manifest,
+                args.fitq_prefill,
+                spark_reply,
+                &[],
+            )?;
+            anyhow::bail!(
+                "Qwen4 MoE native FITQ 2.0 CLI/catalog and {} Spark/RTX program-bank checks \
+                 passed (no MC fallback); memory-table admission, physical device budgets, and \
+                 native FITQ 2.0 weight staging/CUDA executor remain gated on #1061",
+                catalog.package_name()
+            );
+        }
+    }
     let (view, checkpoint) = open_coordinator(args, &cfg)?;
     cuteafd_bench::context::set_family(cfg.family_id());
     let (geometry, moe) = match cfg.architecture {
@@ -1624,29 +1657,7 @@ pub fn open(args: &EngineArgs) -> Result<Opened> {
                     (cuteafd_core::ExpertGeometry::QWEN4_MOE, None)
                 }
                 cuteafd_loader_qwen4::families::qwen4::moe_fp8::Publication::Fitq2 => {
-                    let (catalog, topology) = fitq2_startup::validate_qwen4_fitq2_cli_and_catalog(
-                        args,
-                        &cfg,
-                        &view,
-                        cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::MountMode::DirectMount,
-                    )?;
-                    let spark_reply = cuteafd_core::SparkReplyFormat::resolve(
-                        cuteafd_core::spark_reply::requested().prefill,
-                        false,
-                    );
-                    cuteafd_loader_qwen4::families::qwen4::fitq2::verify_program_bank(
-                        &catalog,
-                        &topology,
-                        &args.manifest,
-                        args.fitq_prefill,
-                        spark_reply,
-                        &[],
-                    )?;
-                    anyhow::bail!(
-                        "Qwen4 MoE native FITQ 2.0 startup checks and {} program bank passed (no MC fallback); \
-                         top-level FITQ 2.0 CUDA executor admission is gated on #1061",
-                        catalog.package_name()
-                    );
+                    unreachable!("native FITQ 2.0 checkpoints return before HF/MC open_coordinator")
                 }
             }
         }

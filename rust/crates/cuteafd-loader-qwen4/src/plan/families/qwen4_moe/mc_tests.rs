@@ -1716,3 +1716,121 @@ fn mc_fitq2_f32_compact_cores_kv_dflash2_flat_4p5() -> anyhow::Result<()> {
     use cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K4P5;
     check_mc_fitq2_f32_full_matrix([FITQ_Q3K4P5, FITQ_Q3K4P5], [4, FITQ_Q3K4P5], 4.5)
 }
+
+/// #930 (Review #3727 Finding 1): native FITQ 2.0 (`Publication::Fitq2`) is rejected by the
+/// generic HF/MC `Family::open` path (directing callers to `Qwen4Fitq2Catalog::open` /
+/// `fitq_manifest.json`), and MC compact-core branches (`fp8-compact`, `k6-compact`, `k8-compact`)
+/// are explicitly gated on `Publication::Exl3` so `Publication::Fitq2` never accepts MC views.
+#[test]
+fn fitq2_refuses_generic_open_and_mc_compact_core_views() -> anyhow::Result<()> {
+    use crate::families::qwen4::fitq2::{
+        test_fixture::{qwen4_moe_fitq2_config, write_qwen4_fitq2_snapshot, Qwen4Fitq2FixtureSpec},
+        QWEN4_FITQ2_3BPW_PAIR,
+    };
+    use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
+
+    let config = qwen4_moe_fitq2_config();
+    assert_eq!(Qwen4MoeFp8::publication(&config)?, Publication::Fitq2);
+
+    // 1. Generic `Family::open` rejects native FITQ 2.0 and directs callers to `Qwen4Fitq2Catalog`.
+    let cp = Checkpoint {
+        view: None,
+        snapshot: "/model".into(),
+        config: config.clone(),
+        quantize_config: None,
+        weight_map: Default::default(),
+        tensors: Vec::new(),
+        missing_shards: Vec::new(),
+        shard_bytes: 0,
+    };
+    let err = match QWEN4_MOE.open(&cp) {
+        Ok(_) => anyhow::bail!("expected QWEN4_MOE.open to refuse Publication::Fitq2"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("Qwen4Fitq2Catalog::open") && err.contains("fitq_manifest.json"),
+        "expected manifest catalog guidance, got: {err}"
+    );
+
+    // 2. Defense-in-depth: even if a `Model` carries `Publication::Fitq2` (and even with
+    //    `codebook: Some(FitqF32)`), every MC core view branch refuses keep-list operands.
+    let cfg = Qwen4MoeFp8::geometry(&config)?;
+    let spec = ModelSpec {
+        family: "qwen4_moe",
+        architecture: "Qwen4MoeForConditionalGeneration".into(),
+        hidden: cfg.hidden,
+        vocab: cfg.vocab_size,
+        layers: Vec::new(),
+        moe: None,
+        speculator: None,
+        tables: Vec::new(),
+        vision: false,
+        notes: Vec::new(),
+    };
+    let head_role = TensorRole::new(Component::LmHead);
+    let make_bf16_head = || QuantOperand {
+        logical: vec![cfg.vocab_size, cfg.hidden],
+        stored: vec![cfg.vocab_size, cfg.hidden],
+        encoding: Encoding::Bf16,
+        container: "BF16".into(),
+        scale: None,
+        global_scale: None,
+        input_scale: None,
+        companions: Vec::new(),
+        expert_scale: None,
+    };
+    let make_trellis_head = |bits: usize| QuantOperand {
+        logical: vec![cfg.vocab_size, cfg.hidden],
+        stored: vec![cfg.vocab_size / 16, cfg.hidden / 16, bits * 16],
+        encoding: Encoding::Exl3 { bits },
+        container: "U16".into(),
+        scale: None,
+        global_scale: None,
+        input_scale: None,
+        companions: vec!["suh".into(), "svh".into(), "fitq".into()],
+        expert_scale: None,
+    };
+
+    for core_view in [CoreView::Fp8Compact, CoreView::K6Compact, CoreView::K8Compact] {
+        let model = Model {
+            fitq_pair: Ok(Some(QWEN4_FITQ2_3BPW_PAIR)),
+            cfg: cfg.clone(),
+            spec: spec.clone(),
+            publication: Publication::Fitq2,
+            codebook: Some(Exl3Codebook::FitqF32),
+            core_view,
+        };
+        let bf16_err = model.accepts(&head_role, "lm_head", &mut make_bf16_head()).unwrap_err();
+        assert!(
+            bf16_err.contains("MC EXL3") && bf16_err.contains(core_view.name()),
+            "{core_view:?} BF16 keep-list should fail on Fitq2, got: {bf16_err}"
+        );
+        let trellis_bits = if core_view == CoreView::K8Compact { 8 } else { 6 };
+        let trellis_err = model
+            .accepts(&head_role, "lm_head", &mut make_trellis_head(trellis_bits))
+            .unwrap_err();
+        assert!(
+            trellis_err.contains("MC EXL3") && trellis_err.contains("fitq_manifest.json"),
+            "{core_view:?} trellis keep-list should fail on Fitq2, got: {trellis_err}"
+        );
+    }
+
+    // 3. Planner `PlanInput::plan` still inspects native FITQ 2.0 via `fitq2_dense_slices`
+    //    without entering `Family::open`.
+    let fitq_dir = tempfile::tempdir()?;
+    write_qwen4_fitq2_snapshot(
+        fitq_dir.path(),
+        &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+    )?;
+    let input = PlanInput::open_view_with_families(
+        &CheckpointView::select(fitq_dir.path(), CoreView::Original)?,
+        crate::FAMILIES,
+    )?;
+    let report = input.plan(&PlanOptions {
+        placement: cuteafd_loader_plan::plan::ExpertPlacement::Local,
+        ..PlanOptions::default()
+    })?;
+    let fitq_inv = report.fitq2.expect("native FITQ 2.0 inventory present in PlanReport");
+    assert!(fitq_inv.dense_slices.is_some());
+    Ok(())
+}
