@@ -405,10 +405,10 @@ impl<'a> Binding<'a> {
         }
         Ok(())
     }
-    pub fn mark_buffers(&self, mark: usize) -> Vec<Buffer> {
-        let mut buffers = self.marks.iter().filter_map(|m| m.mark(mark).ok()).collect::<Vec<_>>();
-        if let Some(m) = self.dflash.as_ref().and_then(|g| g.marks.as_ref()) { buffers.extend(m.mark(mark).ok()); }
-        buffers
+    pub(super) fn mark_buffers(&self, mark: usize) -> impl Iterator<Item = Result<Buffer>> + use<'_, 'a> {
+        let recurrent = self.marks.iter().map(move |m| m.mark(mark));
+        let dflash = self.dflash.iter().map(move |g| g.marks.as_ref().context("DFlash mark absent")?.mark(mark));
+        recurrent.chain(dflash)
     }
     pub fn drain(&self) -> Result<()> {
         for mark in &self.marks { mark.drain()?; }

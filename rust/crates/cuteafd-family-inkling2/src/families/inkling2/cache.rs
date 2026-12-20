@@ -238,6 +238,14 @@ impl crate::shared::qwen::scheduler::Placement for Placement {
     fn spans(&self) -> &[cuteafd_core::MediaSpan] { self.media.as_ref().map_or(&[], |media| media.spans()) }
 }
 
+/// The host tier accepts nonempty ranges up to the slab capacity. Never
+/// compact a failed lookup out of a page or mark: later planes would shift.
+/// An empty list rejects the entire store or restore through the host API.
+pub(in crate::families) fn host_segments(buffers: impl Iterator<Item = Result<Buffer>>) -> Vec<cuteafd_hostcache::copy::DeviceRange> {
+    buffers.map(|buffer| buffer.map(crate::shared::prefix::cuda_copy::range))
+        .collect::<Result<Vec<_>>>().unwrap_or_default()
+}
+
 #[derive(Clone)]
 pub struct InklingPrefix<'a> { bank:Rc<CacheBank<'a>>, peer:Option<Rc<CacheBank<'a>>>, draft:Option<Rc<super::draft::Binding<'a>>> }
 impl<'a> InklingPrefix<'a> {
@@ -393,13 +401,13 @@ impl cuteafd_engine::prefix::PrefixFamily for InklingPrefix<'_> {
         Ok(())
     }
     fn page_segments(&self, page: u32) -> Vec<cuteafd_hostcache::copy::DeviceRange> {
-        self.banks().flat_map(|bank| bank.layout.global_layers.iter().filter_map(move |&layer| bank.page(layer, page as usize).ok()))
-            .map(crate::shared::prefix::cuda_copy::range).collect()
+        host_segments(self.banks().flat_map(|bank| bank.layout.global_layers.iter()
+            .map(move |&layer| bank.page(layer, page as usize))))
     }
     fn mark_segments(&self, slot: cuteafd_engine::prefix::MarkSlot) -> Vec<cuteafd_hostcache::copy::DeviceRange> {
-        let mut segments=self.banks().filter_map(|bank| bank.mark(slot.0 as usize).ok()).map(crate::shared::prefix::cuda_copy::range).collect::<Vec<_>>();
-        if let Some(draft)=&self.draft{segments.extend(draft.marks.iter().filter_map(|marks|marks.mark(slot.0 as usize).ok()).map(crate::shared::prefix::cuda_copy::range));}
-        segments
+        let target = self.banks().map(|bank| bank.mark(slot.0 as usize));
+        let draft = self.draft.iter().flat_map(|d| d.marks.iter()).map(|marks| marks.mark(slot.0 as usize));
+        host_segments(target.chain(draft))
     }
 }
 
@@ -409,6 +417,28 @@ mod tests {
     use crate::shared::memory::device::Device;
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
     use cuteafd_loader_inkling2::{families::inkling2::execution::UnitLayout, families::inkling2::Inkling2Config};
+
+    #[test]
+    fn host_ranges_reject_partial_rank_pages_and_marks() -> Result<()> {
+        use cuteafd_engine::prefix::{MarkSlot, PrefixFamily};
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        let mut cfg = Inkling2Config::from_hf(&serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/src/families/inkling2/fixtures/config.json"))?)?;
+        cfg.layers = 2;
+        cfg.local = vec![true, false];
+        let bank = |id, pages, marks| -> Result<_> {
+            let reader = Rc::new(Stream::new(Device { library: &library, id })?);
+            Ok(Rc::new(CacheBank::new(vec![reader], CacheLayout::new(&cfg, 2, pages)?, marks)?))
+        };
+        let family = InklingPrefix { bank: bank(0, 3, 2)?, peer: Some(bank(1, 2, 1)?), draft: None };
+        assert_eq!(family.page_segments(1).len(), 2);
+        assert_eq!(family.mark_segments(MarkSlot(0)).len(), 2);
+        assert!(family.page_segments(2).is_empty());
+        assert!(family.mark_segments(MarkSlot(1)).is_empty());
+        Ok(())
+    }
 
     #[test]
     fn shared_cache_restores_prompt_and_turn_marks_without_reconstruction() -> Result<()> {

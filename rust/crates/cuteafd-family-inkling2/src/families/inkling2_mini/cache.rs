@@ -631,26 +631,14 @@ impl cuteafd_engine::prefix::PrefixFamily for MiniPrefix<'_> {
     }
 
     fn page_segments(&self, page: u32) -> Vec<cuteafd_hostcache::copy::DeviceRange> {
-        self.bank
-            .layout
-            .global_slots
-            .iter()
-            .filter_map(|&slot| self.bank.page(slot, page as usize).ok())
-            .map(crate::shared::prefix::cuda_copy::range)
-            .collect()
+        super::super::inkling2::cache::host_segments(
+            self.bank.layout.global_slots.iter().map(|&slot| self.bank.page(slot, page as usize)),
+        )
     }
 
     fn mark_segments(&self, slot: cuteafd_engine::prefix::MarkSlot) -> Vec<cuteafd_hostcache::copy::DeviceRange> {
-        let mut segments = self
-            .bank
-            .mark(slot.0 as usize)
-            .ok()
-            .into_iter()
-            .map(crate::shared::prefix::cuda_copy::range)
-            .collect::<Vec<_>>();
-        if let Some(draft) = &self.draft {
-            segments.extend(draft.mark_buffers(slot.0 as usize).into_iter().map(crate::shared::prefix::cuda_copy::range));
-        }
-        segments
+        let target = std::iter::once(self.bank.mark(slot.0 as usize));
+        let draft = self.draft.iter().flat_map(|d| d.mark_buffers(slot.0 as usize));
+        super::super::inkling2::cache::host_segments(target.chain(draft))
     }
 }
