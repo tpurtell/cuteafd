@@ -4225,6 +4225,35 @@ impl Default for Fitq2BankFixtureOpts {
     }
 }
 
+/// Build a minimal structurally valid Linux ELF64 little-endian `ET_DYN` shared object
+/// (64-byte `Elf64_Ehdr` + one 56-byte `PT_LOAD` `Elf64_Phdr` covering bytes `0..120`) for
+/// `e_machine` (`62 = EM_X86_64`, `183 = EM_AARCH64`).
+#[cfg(any(test, feature = "test-support"))]
+pub fn synthetic_elf64_shared_object(e_machine: u16) -> Vec<u8> {
+    let mut bytes = vec![0u8; 120];
+    // e_ident: \x7fELF, ELFCLASS64 (2), ELFDATA2LSB (1), EV_CURRENT (1)
+    bytes[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+    bytes[4] = 2;
+    bytes[5] = 1;
+    bytes[6] = 1;
+    // e_type = ET_DYN (3), e_machine, e_version = EV_CURRENT (1)
+    bytes[16..18].copy_from_slice(&3u16.to_le_bytes());
+    bytes[18..20].copy_from_slice(&e_machine.to_le_bytes());
+    bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
+    // e_phoff = 64, e_shoff = 0, e_ehsize = 64, e_phentsize = 56, e_phnum = 1
+    bytes[32..40].copy_from_slice(&64u64.to_le_bytes());
+    bytes[52..54].copy_from_slice(&64u16.to_le_bytes());
+    bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
+    bytes[56..58].copy_from_slice(&1u16.to_le_bytes());
+    // Program header 0 at 64..120: PT_LOAD (1), PF_R|PF_X (5), p_offset=0, p_filesz=120, p_memsz=120, p_align=4096
+    bytes[64..68].copy_from_slice(&1u32.to_le_bytes());
+    bytes[68..72].copy_from_slice(&5u32.to_le_bytes());
+    bytes[96..104].copy_from_slice(&120u64.to_le_bytes());
+    bytes[104..112].copy_from_slice(&120u64.to_le_bytes());
+    bytes[112..120].copy_from_slice(&4096u64.to_le_bytes());
+    bytes
+}
+
 /// Write a complete synthetic NemoChonk FITQ 2.0 AOT program bank (`share/PROGRAMS.json` +
 /// `share/exl3/exl3-nemochonk_{nano,flash}-k<tiers>-fitq/{rtx-tp*,tp*-rank*}/m*/v41_exl3.json`)
 /// for testing C5/C6 bank verification and pre-C5/C6 fail-closed refusal.
@@ -4380,14 +4409,14 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
     let write_routed_layout = |pkg_tiers: &[usize], layout_name: &str, width: usize, compute: [u64; 2]| {
         let pkg_name = Exl3Codebook::FitqF32.package_name(family, pkg_tiers);
         let pkg_root = share.join("exl3").join(&pkg_name);
+        let elf_bytes = synthetic_elf64_shared_object(if compute == [12, 1] { 183 } else { 62 });
         for &cap in &cuteafd_core::EXL3_CAPACITIES {
             let cap_usize = cap as usize;
             let routed = cap_usize * topk;
             let dir = pkg_root.join(layout_name).join(format!("m{cap}"));
             let routes_dir = dir.join("routes");
             std::fs::create_dir_all(&routes_dir).unwrap();
-            std::fs::write(dir.join("libcuteafd_exl3.so"), b"synthetic-fitq2-exl3-core-so")
-                .unwrap();
+            std::fs::write(dir.join("libcuteafd_exl3.so"), &elf_bytes).unwrap();
             std::fs::write(dir.join("trellis_lut.bin"), &lut_bytes).unwrap();
             let route_manifest_bytes = serde_json::to_vec_pretty(&json!({
                 "schema": "cuteafd.v41-exl3-routes.v1",
@@ -4398,11 +4427,7 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
                 cuteafd_core::reply_ref_table::table_sha256_hex(&route_manifest_bytes);
             std::fs::write(routes_dir.join("v41_exl3_routes.json"), &route_manifest_bytes)
                 .unwrap();
-            std::fs::write(
-                routes_dir.join("libv41_exl3_routes.so"),
-                b"synthetic-fitq2-exl3-routes-so",
-            )
-            .unwrap();
+            std::fs::write(routes_dir.join("libv41_exl3_routes.so"), &elf_bytes).unwrap();
             let mut doc = json!({
                 "schema": "cuteafd.v41-exl3-aot.v1",
                 "compute": compute,
@@ -6118,6 +6143,218 @@ mod fitq2_native_tests {
                 verify_fitq2_program_bank(&nano_cfg, &nano_cat, &req).is_err(),
                 "../lib/exl3 missing libcuteafd_exl3.so must refuse"
             );
+        }
+
+        // 6. Static ELF64 shared-object validation on BOTH `libcuteafd_exl3.so` and
+        //    `routes/libv41_exl3_routes.so`: nonempty invalid bytes, truncated headers,
+        //    wrong ELF type (`ET_EXEC`), wrong class/endianness, truncated program headers,
+        //    truncated `PT_LOAD` segment, and truncated section headers MUST all fail closed
+        //    in both `verify_fitq2_program_bank` and `fitq2_executable_plan`.
+        {
+            let valid_elf = synthetic_elf64_shared_object(62);
+            let mut non_elf_128 = vec![b'X'; 128];
+            non_elf_128[..10].copy_from_slice(b"not-an-elf");
+
+            let truncated_16 = valid_elf[..16].to_vec();
+
+            let mut et_exec = valid_elf.clone();
+            et_exec[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC instead of ET_DYN
+
+            let mut elf32 = valid_elf.clone();
+            elf32[4] = 1; // ELFCLASS32
+
+            let mut big_endian = valid_elf.clone();
+            big_endian[5] = 2; // ELFDATA2MSB
+
+            let mut phdr_past_eof = valid_elf.clone();
+            phdr_past_eof[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum=2 needs 176 B > 120 B
+
+            let truncated_mid_phdr = valid_elf[..80].to_vec();
+
+            let mut pt_load_past_eof = valid_elf.clone();
+            pt_load_past_eof[96..104].copy_from_slice(&4096u64.to_le_bytes()); // p_filesz > 120 B
+
+            let mut shdr_past_eof = valid_elf.clone();
+            shdr_past_eof[40..48].copy_from_slice(&120u64.to_le_bytes()); // e_shoff=120
+            shdr_past_eof[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize=64
+            shdr_past_eof[60..62].copy_from_slice(&1u16.to_le_bytes()); // e_shnum=1 -> ends at 184 B > 120 B
+
+            let bad_elf_cases: [(&str, Vec<u8>, &str); 9] = [
+                ("nonempty short non-ELF", b"not-an-elf".to_vec(), "truncated"),
+                ("nonempty 128B non-ELF", non_elf_128, "ELF magic"),
+                ("truncated 16B ELF header", truncated_16, "truncated"),
+                ("ET_EXEC instead of ET_DYN", et_exec, "ET_DYN"),
+                ("ELFCLASS32", elf32, "ELFCLASS64"),
+                ("big-endian ELFDATA2MSB", big_endian, "ELFDATA2LSB"),
+                ("program header table past EOF", phdr_past_eof, "program header table"),
+                ("truncated mid-program-header", truncated_mid_phdr, "program header table"),
+                ("PT_LOAD segment past EOF", pt_load_past_eof, "segment 0"),
+            ];
+
+            for (lib_tag, rel_path) in [
+                ("core libcuteafd_exl3.so", "rtx-tp1/m4096/libcuteafd_exl3.so"),
+                (
+                    "packed routes/libv41_exl3_routes.so",
+                    "rtx-tp1/m4096/routes/libv41_exl3_routes.so",
+                ),
+            ] {
+                for (case_tag, payload, want_substr) in bad_elf_cases
+                    .iter()
+                    .map(|(t, b, w)| (*t, b.as_slice(), *w))
+                    .chain(std::iter::once((
+                        "section header table past EOF",
+                        shdr_past_eof.as_slice(),
+                        "section header table",
+                    )))
+                {
+                    let bank_dir = tempfile::tempdir().unwrap();
+                    let bank_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+                        bank_dir.path(),
+                        &nano_cfg,
+                        &nano_cat,
+                        &Fitq2BankFixtureOpts {
+                            rtx_worlds: vec![1],
+                            spark_worlds: vec![],
+                            include_mtp: true,
+                            ..Default::default()
+                        },
+                    );
+                    let target = bank_dir
+                        .path()
+                        .join("share/exl3")
+                        .join(&nano_pkg)
+                        .join(rel_path);
+                    std::fs::write(&target, payload).unwrap();
+                    assert!(
+                        bank_dir
+                            .path()
+                            .join("share/exl3")
+                            .join(&nano_pkg)
+                            .join("rtx-tp1/m4096/v41_exl3.json")
+                            .is_file()
+                    );
+
+                    let req = Fitq2ProgramBankRequest {
+                        manifest_path: &bank_manifest,
+                        rtx_gpus: 1,
+                        sparks: 0,
+                        onboard_layers: nano_cfg.moe_blocks().len(),
+                        mtp: true,
+                        decode_rows: 64,
+                        prefill_rows: 4096,
+                        prefill_waves: 1,
+                        fitq_prefill: fitq_prefill::Request::Auto,
+                    };
+                    let tag = format!("{lib_tag}: {case_tag}");
+                    let err = verify_fitq2_program_bank(&nano_cfg, &nano_cat, &req)
+                        .expect_err(&format!("{tag}: verify_fitq2_program_bank must refuse"));
+                    let err_str = format!("{err:#}");
+                    assert!(
+                        err_str.contains(want_substr),
+                        "{tag}: expected {want_substr:?} in error, got {err_str}"
+                    );
+                    assert_plan_refused(
+                        &nano_input,
+                        &make_plan_opts(1, 0, bank_manifest),
+                        want_substr,
+                        &tag,
+                    );
+                }
+            }
+        }
+
+        // 7. Hybrid MXFP4 MTP catalog (`mtp_routed_is_fitq2 == false`, `has_mtp == true`):
+        //    On Flash 2xRTX, trunk `shared_experts` splits to `[3584, 5632]`/`[5632, 3584]`,
+        //    whereas MTP `shared_experts` stays whole (`[7168, 5632]`/`[5632, 7168]`), AND trunk
+        //    routed exports live in `rtx-tp2/` (`rtx-tp1/` does not exist). `verify_fitq2_program_bank`
+        //    with `mtp: true` must verify MTP dense core policies while NOT demanding FITQ 2.0
+        //    MTP `rtx-tp1` routed exports, and must fail closed if MTP dense core policies are absent.
+        {
+            let hybrid_dir = tempfile::tempdir().unwrap();
+            let hybrid_cfg = write_fitq2(
+                hybrid_dir.path(),
+                &flash_params_json(),
+                &Fitq2FixtureOpts {
+                    core_code: "fq6",
+                    include_mtp: true,
+                    mtp_routed_fitq2: false,
+                    ..Default::default()
+                },
+            );
+            let hybrid_view = CheckpointView::select(hybrid_dir.path(), CoreView::Original).unwrap();
+            let hybrid_cat = Fitq2Catalog::open(&hybrid_cfg, &hybrid_view, 2).unwrap();
+            assert!(hybrid_cat.has_mtp && !hybrid_cat.mtp_routed_is_fitq2);
+
+            let bank_dir = tempfile::tempdir().unwrap();
+            let bank_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+                bank_dir.path(),
+                &hybrid_cfg,
+                &hybrid_cat,
+                &Fitq2BankFixtureOpts {
+                    rtx_worlds: vec![2],
+                    spark_worlds: vec![],
+                    include_mtp: true,
+                    ..Default::default()
+                },
+            );
+            let hybrid_pkg = Exl3Codebook::FitqF32
+                .package_name("nemochonk_flash", hybrid_cat.routed_manifest.decoder_tiers());
+            assert!(
+                !bank_dir
+                    .path()
+                    .join("share/exl3")
+                    .join(&hybrid_pkg)
+                    .join("rtx-tp1")
+                    .exists(),
+                "hybrid 2xRTX bank must not emit rtx-tp1 FITQ 2.0 MTP routed exports"
+            );
+
+            let req = Fitq2ProgramBankRequest {
+                manifest_path: &bank_manifest,
+                rtx_gpus: 2,
+                sparks: 0,
+                onboard_layers: hybrid_cfg.moe_blocks().len(),
+                mtp: true,
+                decode_rows: 64,
+                prefill_rows: 4096,
+                prefill_waves: 1,
+                fitq_prefill: fitq_prefill::Request::Auto,
+            };
+            let report = verify_fitq2_program_bank(&hybrid_cfg, &hybrid_cat, &req)
+                .expect("valid hybrid-MTP 2xRTX bank with mtp=true must verify cleanly");
+            assert!(report.dense_policies_verified > 0);
+            assert!(report.rtx_routed_manifests_verified > 0);
+            assert_eq!(report.mtp_routed_manifests_verified, 0);
+
+            // Omitting MTP dense core policies (`[7168, 5632]`/`[5632, 7168]`) from the bank
+            // while `mtp: true` must fail closed, whereas `mtp: false` passes on that same bank.
+            let no_mtp_bank_dir = tempfile::tempdir().unwrap();
+            let no_mtp_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+                no_mtp_bank_dir.path(),
+                &hybrid_cfg,
+                &hybrid_cat,
+                &Fitq2BankFixtureOpts {
+                    rtx_worlds: vec![2],
+                    spark_worlds: vec![],
+                    include_mtp: false,
+                    ..Default::default()
+                },
+            );
+            let missing_mtp_req = Fitq2ProgramBankRequest {
+                manifest_path: &no_mtp_manifest,
+                ..req.clone()
+            };
+            assert!(
+                verify_fitq2_program_bank(&hybrid_cfg, &hybrid_cat, &missing_mtp_req).is_err(),
+                "hybrid-MTP Flash 2xRTX bank lacking MTP dense core policies must fail when mtp=true"
+            );
+            let mtp_off_req = Fitq2ProgramBankRequest {
+                manifest_path: &no_mtp_manifest,
+                mtp: false,
+                ..req
+            };
+            verify_fitq2_program_bank(&hybrid_cfg, &hybrid_cat, &mtp_off_req)
+                .expect("hybrid-MTP Flash 2xRTX bank without MTP policies passes when mtp=false");
         }
     }
 }
