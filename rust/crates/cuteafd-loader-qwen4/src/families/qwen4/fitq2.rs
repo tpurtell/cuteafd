@@ -285,16 +285,24 @@ pub struct Qwen4Fitq2Catalog {
     pub stored_inactive_bytes: u64,
 }
 
-fn exact_name_layer(name: &str) -> Option<usize> {
-    let rest = name
+fn exact_name_layer(name: &str) -> Result<Option<usize>> {
+    let Some(rest) = name
         .strip_prefix("model.language_model.layers.")
         .or_else(|| name.strip_prefix("model.layers."))
-        .or_else(|| name.strip_prefix("layers."))?;
-    let token = rest.split('.').next()?;
+        .or_else(|| name.strip_prefix("layers."))
+    else {
+        return Ok(None);
+    };
+    let Some(token) = rest.split('.').next() else {
+        return Ok(None);
+    };
     if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+        return Ok(None);
     }
-    token.parse::<usize>().ok()
+    let layer = token
+        .parse::<usize>()
+        .with_context(|| format!("{name}: FITQ 2.0 exact tensor name layer index {token} overflows usize"))?;
+    Ok(Some(layer))
 }
 
 fn resolve_exact_tensor_layer(
@@ -320,7 +328,7 @@ fn resolve_exact_tensor_layer(
         );
     };
 
-    if let Some(name_layer) = exact_name_layer(name) {
+    if let Some(name_layer) = exact_name_layer(name)? {
         match declared_layer {
             Some(layer) => ensure!(
                 layer == name_layer,
@@ -3874,6 +3882,29 @@ mod tests {
         assert!(
             err.contains("invalid negative") && err.contains("-2"),
             "expected invalid negative layer error, got: {err}"
+        );
+
+        // 8. Overflowing decimal layer index in recognized layer prefix -> rejected fail-closed.
+        write_mutated_manifest(&|doc| {
+            let tensors = doc["tensors"].as_object_mut().unwrap();
+            let mut rec = tensors
+                .remove("model.language_model.norm.weight")
+                .expect("norm exact record");
+            rec["layer"] = serde_json::json!(-1);
+            tensors.insert(
+                "model.layers.99999999999999999999999999999.input_layernorm.weight".into(),
+                rec,
+            );
+        })?;
+        let err = Qwen4Fitq2Catalog::open(&CheckpointView::select(
+            snap_dir.path(),
+            CoreView::Original,
+        )?)
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("overflows usize") && err.contains("99999999999999999999999999999"),
+            "expected usize overflow error for overflowing name layer index, got: {err}"
         );
 
         Ok(())
