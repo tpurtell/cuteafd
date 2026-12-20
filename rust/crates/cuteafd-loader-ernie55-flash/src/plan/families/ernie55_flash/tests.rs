@@ -1765,12 +1765,17 @@ fn ernie55_retained_prefix_host_slabs_are_not_double_charged_for_page_tables() -
 }
 
 #[test]
-#[ignore = "reads installed ERNIE Flash K6/K8 MC headers via CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
+#[ignore = "reads installed ERNIE Flash K6/K8 MC headers and the corresponding SM120 AOT manifest"]
 fn installed_ernie55_mul1_prefill_target_only() -> anyhow::Result<()> {
     use crate::families::ernie55_flash::projections::{TargetPrefill, WeightPlan};
     use cuteafd_loader_placement::formats::mul1_prefill::{COUNTERS, Precision, ROUTE_MIN_ROWS, SCRATCH};
     use cuteafd_loader_placement::placement::AttentionPlacement;
 
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(std::env::var("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")?)?,
+    )?;
+    let mut missing = manifest.clone();
+    missing["programs"] = serde_json::json!([]);
     let rows = ROUTE_MIN_ROWS;
     let decode = 128;
     for view in [CoreView::K8Compact, CoreView::K6Compact] {
@@ -1792,18 +1797,11 @@ fn installed_ernie55_mul1_prefill_target_only() -> anyhow::Result<()> {
             assert!(!a16.owner().runs(matrix, 1));
             assert_eq!(a16.owner().runs(matrix, rows), matrix.n >= matrix.k);
         }
-        let abi: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../../cuteafd-daemon-shared/src/shared/dense_trellis/v41_core_abi.json"
-        ))?;
-        let names = abi.as_object().unwrap().keys().collect::<Vec<_>>();
-        let mut manifest = serde_json::json!({
-            "families": {"dense_trellis_k6": {"v41_programs": names}},
-            "programs": names.iter().map(|name| serde_json::json!({"name":format!("dense_trellis_k6_{name}")})).collect::<Vec<_>>()
-        });
-        assert!(!a8.program_names(&manifest)?.is_empty());
-        assert!(!a16.program_names(&manifest)?.is_empty());
-        manifest["programs"] = serde_json::json!([]);
-        assert!(a8.program_names(&manifest).is_err());
+        for route in [&a8, &a16] {
+            assert!(!route.program_names(&manifest)?.is_empty());
+            assert!(!plan.selected_projection_programs_for_rows(&manifest, route.chain_rows(decode), decode)?.is_empty());
+        }
+        assert!(a8.program_names(&missing).is_err());
     }
     Ok(())
 }

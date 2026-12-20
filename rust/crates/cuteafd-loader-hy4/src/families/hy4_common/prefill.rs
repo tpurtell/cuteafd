@@ -89,24 +89,31 @@ impl TargetPrefill {
 }
 
 #[test]
-#[ignore = "reads installed Hy4 and Hy4 Flash MC headers via CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
+#[ignore = "reads installed Hy4 and Hy4 Flash MC headers and the corresponding SM120 AOT manifest"]
 fn installed_hy4_mul1_prefill_uses_the_rank_and_wave_tp2_outputs() -> Result<()> {
     use cuteafd_loader_placement::placement::AttentionPlacement;
     use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
     let home = std::path::PathBuf::from(std::env::var("CUTEAFD_DEPLOYMENT_TEST_HF_HOME")?).join("hub");
-    let abi: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../cuteafd-daemon-shared/src/shared/dense_trellis/v41_core_abi.json"
-    ))?;
-    let package = serde_json::json!({"families": {"dense_trellis_k6": {
-        "v41_programs": abi.as_object().unwrap().keys().collect::<Vec<_>>()
-    }}});
-    let verify = |a: &BTreeMap<String, CoreWeightLayout>, b: &BTreeMap<String, CoreWeightLayout>| -> Result<()> {
+    let package: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(std::env::var("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")?)?,
+    )?;
+    let names: std::collections::BTreeSet<_> = package["programs"].as_array().unwrap().iter()
+        .map(|entry| entry["name"].as_str().unwrap()).collect();
+    let verify = |tp: usize, a: &BTreeMap<String, CoreWeightLayout>, b: &BTreeMap<String, CoreWeightLayout>| -> Result<()> {
         for precision in [Precision::A8, Precision::A16] {
             let plan = TargetPrefill::qualify(a, 2048, 188, precision, &package)?;
             plan.check_target(b)?;
-            assert_eq!(plan.chain_rows(2, 2048, 128)?, if precision == Precision::A8 { 128 } else { 2048 });
+            assert_eq!(plan.chain_rows(tp, 2048, 128)?, if precision == Precision::A8 { 128 } else { 2048 });
             assert_eq!(plan.owner().bytes()?.iter().map(|item| item.0).collect::<Vec<_>>(),
                 [mul1_prefill::SCRATCH, mul1_prefill::COUNTERS]);
+            for stem in plan.owner().programs() {
+                assert!(names.contains(format!("dense_trellis_k6_{stem}").as_str()), "{stem}");
+            }
+            for m in &plan.owner().matrices {
+                use cuteafd_ffi::dense_trellis::{TrellisDType, validate_package_geometry_bits};
+                validate_package_geometry_bits(&package, m.k, m.n, m.side, m.bits, "mul1", 2048, TrellisDType::Bf16)?;
+            }
+            if tp == 1 { continue; }
             for stem in [
                 "model.layers.0.self_attn.o_proj",
                 "model.layers.0.mlp.down_proj",
@@ -124,16 +131,20 @@ fn installed_hy4_mul1_prefill_uses_the_rank_and_wave_tp2_outputs() -> Result<()>
         let snapshot = home.join("models--wrldsuksgo2mars--Hy4-EXL3-K4-MC/snapshots/67346c4bdee2d8694606b4b4db9a96442e8667b7");
         let cp = Checkpoint::open_view(&CheckpointView::select(&snapshot, view)?)?;
         let model = crate::plan::families::hy4::Model::open(&cp)?;
-        let modes = crate::placement::families::hy4::layer_modes(&model.cfg, 2, AttentionPlacement::Context);
-        let ranks = crate::families::hy4::weight_layout::target_arenas(&cp, &model.cfg, &model.core, &modes, 2)?;
-        verify(&ranks[0].core, &ranks[1].core)?;
+        for tp in [1, 2] {
+            let modes = crate::placement::families::hy4::layer_modes(&model.cfg, tp, AttentionPlacement::Context);
+            let ranks = crate::families::hy4::weight_layout::target_arenas(&cp, &model.cfg, &model.core, &modes, tp)?;
+            verify(tp, &ranks[0].core, &ranks[tp - 1].core)?;
+        }
 
         let snapshot = home.join("models--wrldsuksgo2mars--Hy4-flash-EXL3-K4-MC/snapshots/cc72179113573d751ed3245e3e58d3640694378d");
         let cp = Checkpoint::open_view(&CheckpointView::select(&snapshot, view)?)?;
         let model = crate::plan::families::hy4_flash::Model::open(&cp)?;
-        let modes = crate::placement::families::hy4_flash::layer_modes(&model.cfg, 2, AttentionPlacement::Context);
-        let ranks = crate::families::hy4_flash::weight_layout::target_arenas(&cp, &model.cfg, &model.core, &modes, 2)?;
-        verify(&ranks[0].core, &ranks[1].core)?;
+        for tp in [1, 2] {
+            let modes = crate::placement::families::hy4_flash::layer_modes(&model.cfg, tp, AttentionPlacement::Context);
+            let ranks = crate::families::hy4_flash::weight_layout::target_arenas(&cp, &model.cfg, &model.core, &modes, tp)?;
+            verify(tp, &ranks[0].core, &ranks[tp - 1].core)?;
+        }
     }
     Ok(())
 }

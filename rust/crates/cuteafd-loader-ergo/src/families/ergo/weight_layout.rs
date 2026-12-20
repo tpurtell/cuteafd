@@ -972,18 +972,18 @@ mod tests {
 }
 
 #[test]
-#[ignore = "reads installed Ergo MC K6/K8 headers via CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
+#[ignore = "reads installed Ergo MC K6/K8 headers and the corresponding SM120 AOT manifest"]
 fn installed_ergo_mul1_prefill_is_tp1_body_only() -> Result<()> {
     use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
     use mul1_prefill::{COUNTERS, ROUTE_MIN_ROWS, SCRATCH};
     let snapshot = std::path::PathBuf::from(std::env::var("CUTEAFD_DEPLOYMENT_TEST_HF_HOME")?)
         .join("hub/models--wrldsuksgo2mars--Ergo-EXL3-K4-MC/snapshots/d3406adb334406347a1360670d5501c3f89fb84d");
-    let abi: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../cuteafd-daemon-shared/src/shared/dense_trellis/v41_core_abi.json"
-    ))?;
-    let package = serde_json::json!({"families": {"dense_trellis_k6": {
-        "v41_programs": abi.as_object().unwrap().keys().collect::<Vec<_>>()
-    }}});
+    let package: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(std::env::var("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")?)?,
+    )?;
+    let names: std::collections::BTreeSet<_> = package["programs"].as_array().unwrap().iter()
+        .map(|entry| entry["name"].as_str().unwrap()).collect();
+    let manifest = cuteafd_loader_placement::placement::inventory::ProgramsManifest::from_manifest(&package)?;
     for view in [CoreView::K6Compact, CoreView::K8Compact] {
         let checkpoint = Checkpoint::open_view(&CheckpointView::select(&snapshot, view)?)?;
         let cfg = ErgoConfig::from_hf(&checkpoint.config)?;
@@ -991,12 +991,21 @@ fn installed_ergo_mul1_prefill_is_tp1_body_only() -> Result<()> {
         let rows = ROUTE_MIN_ROWS;
         let decode = 64;
         let qualified = |ranks, precision, package| projections_for_target(&cfg, &core,
-            ranks, rows, decode, None, Some(TargetPrefill { sms: 188, precision, package }));
-        let base = projections_with_manifest_for_decode_rows(&cfg, &core, 1, rows, decode, None)?.remove(0);
+            ranks, rows, decode, Some(&manifest), Some(TargetPrefill { sms: 188, precision, package }));
+        let base = projections_with_manifest_for_decode_rows(&cfg, &core, 1, rows, decode, Some(&manifest))?.remove(0);
         let a8 = qualified(1, Precision::A8, &package)?.remove(0);
         let a16 = qualified(1, Precision::A16, &package)?.remove(0);
         assert!(qualified(2, Precision::A8, &package).is_err());
         assert!(qualified(1, Precision::A8, &serde_json::Value::Null).is_err());
+        for plan in [&a8, &a16] {
+            assert_eq!(plan.native_programs.resolution,
+                cuteafd_loader_placement::placement::planner::native_attention::NativeResolution::Exact);
+            assert!(plan.native_programs.programs.iter().any(|name| name == "draft_bf16_k8192_n256_f32_static"));
+            assert!(!plan.trellis_programs.is_empty());
+            for stem in plan.prefill().unwrap().programs() {
+                assert!(names.contains(format!("dense_trellis_k6_{stem}").as_str()), "{stem}");
+            }
+        }
         assert!(base.prefill().is_none());
         assert_eq!(a16.programs, base.programs);
         assert_eq!(a16.scratch, base.scratch);
