@@ -6,7 +6,7 @@
 //! replay. On a pair the KDA mark is head-split and every MLA layer's pages
 //! live only on its `cache::mla_owner`; the byte geometry is the loader's
 //! `cache::rank_geometry`, checked at construction.
-use super::{mtp::MtpPages, state::{KdaBank, MlaBank, PageLayout, StateLayout}};
+use super::{media::Positions, mtp::MtpPages, state::{KdaBank, MlaBank, PageLayout, StateLayout}};
 use crate::shared::{
     memory::device::Allocation,
     prefix::{cuda_copy::range, HostCopyEngine, PrefixArgs, PrefixCopies, Reader, Toggle},
@@ -14,6 +14,7 @@ use crate::shared::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{prefix::OpenPageRows, KvRecords, KvSplit, PrefixIdentity};
+use cuteafd_engine::media::{RequestMedia, round_frontier};
 use cuteafd_engine::prefix::{BoxError, DraftPageAttachment, DraftPageId, FamilyLayout, MarkSlot, MarkStore, PrefixCache,
     PrefixConfig, PrefixFamily, ReuseRule, TailCopy};
 use cuteafd_ffi::CuteafdDeviceBuffer;
@@ -29,7 +30,26 @@ pub struct Placement {
     pub slot: usize,
     pub pages: Vec<u32>,
     pub len: usize,
-    pub media_spans: Vec<cuteafd_core::MediaSpan>,
+    pub(super) images: Option<Box<BoundImages>>,
+}
+
+/// The shared prefix cache restores pages, never image coordinates. Rebind
+/// the complete request after restore so skipped images still shift decode.
+#[derive(Clone, Debug)]
+pub(super) struct BoundImages {
+    pub positions: Positions,
+    pub media: RequestMedia,
+}
+
+impl Placement {
+    pub(super) fn bind(&mut self, positions: Positions, media: RequestMedia, prompt: usize, resume: usize)
+        -> Result<()> {
+        ensure!(self.len == resume && resume <= prompt && prompt == media.prompt_len()
+            && round_frontier(resume, media.spans()) == resume && media.ready(resume, prompt)
+            && positions.matches(&media), "Ling prefix bind frontier or media mismatch");
+        self.images = (!media.spans().is_empty()).then(|| Box::new(BoundImages { positions, media }));
+        Ok(())
+    }
 }
 
 impl scheduler::Placement for Placement {
@@ -37,7 +57,7 @@ impl scheduler::Placement for Placement {
     fn set_len(&mut self, len: usize) { self.len = len; }
     fn units(&self) -> &[u32] { &self.pages }
     fn slot(&self) -> i32 { self.slot as i32 }
-    fn spans(&self) -> &[cuteafd_core::MediaSpan] { &self.media_spans }
+    fn spans(&self) -> &[cuteafd_core::MediaSpan] { self.images.as_ref().map_or(&[], |i| i.media.spans()) }
 }
 
 /// The snapshot geometry of one launch's rank layouts, checked against the loader.

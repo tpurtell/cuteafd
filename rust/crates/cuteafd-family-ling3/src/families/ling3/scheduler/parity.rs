@@ -229,7 +229,7 @@ impl<'a> NextnExecution<'a, Placement> for HostLing<'a> {
 
 impl<'a> Execution<'a> for HostLing<'a> {
     fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32], _: usize) -> Result<()> {
-        let tables = Tables::build(&[(p.slot, p.len + unit.rows.start, &p.pages, tokens.len())])?;
+        let tables = Tables::for_unit(p, unit.rows.start, tokens.len())?;
         let x = self.run(&tables, tokens, false);
         self.capture.resize(self.capture.len().max(unit.rows.end), 0);
         self.capture[unit.rows.clone()].copy_from_slice(&x);
@@ -242,8 +242,7 @@ impl<'a> Execution<'a> for HostLing<'a> {
         Ok(())
     }
     fn verify(&mut self, sequences: &[(&mut Placement, &[u32])], step: Step) -> Result<DeviceLogits> {
-        let rows: Vec<_> = sequences.iter().map(|(p, t)| (p.slot, p.len, p.pages.as_slice(), t.len())).collect();
-        let mut tables = Tables::decode(&rows, PAGES, SHAPE.context.div_ceil(64))?;
+        let mut tables = Tables::for_verify(sequences, PAGES, SHAPE.context.div_ceil(64))?;
         if self.graphs { tables = tables.padded(graphs::bucket_rows(step.rows, &live_rows::ladder(step.capacity)))?; }
         let tokens: Vec<u32> = sequences.iter().flat_map(|(_, t)| t.iter().copied()).collect();
         let speculative = step.mode == VerifyMode::Verify;

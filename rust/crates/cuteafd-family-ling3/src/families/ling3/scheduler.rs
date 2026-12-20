@@ -414,7 +414,7 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
     type Placement = Placement;
     type Draft = LingDraft;
     type History = ();
-    type Coordinates = ();
+    type Coordinates = super::media::Positions;
     type Encoder = Encoder;
     type Meta = ();
     type Prefix = LingPrefix<'a>;
@@ -445,17 +445,16 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
             "Ling has no media feature scorer");
         Ok(())
     }
-    fn coordinates(&self, _: &[u32], _: &NativeRequest, media: &RequestMedia) -> Result<()> {
-        ensure!(media.spans().is_empty(), "Ling text coordinates cannot contain media");
-        Ok(())
+    fn coordinates(&self, tokens: &[u32], job: &NativeRequest, media: &RequestMedia) -> Result<Self::Coordinates> {
+        super::media::Positions::from_request(tokens, job, media)
     }
     fn placement(&self, pages: Vec<u32>, slot: i32) -> Placement {
-        Placement { slot: slot as usize, pages, len: 0, media_spans: Vec::new() }
+        Placement { slot: slot as usize, pages, len: 0, images: None }
     }
-    fn bind_request(&self, p: &mut Placement, _: (), media: RequestMedia, tokens: &[u32], resume: usize) -> Result<()> {
-        ensure!(media.spans().is_empty() && p.len == resume && resume <= tokens.len(),
-            "Ling prefix bind frontier or media mismatch");
-        Ok(())
+    fn bind_request(&self, p: &mut Placement, positions: Self::Coordinates, media: RequestMedia,
+        tokens: &[u32], resume: usize) -> Result<()> {
+        ensure!(media.spans().is_empty() || self.shape.mtp == 0, "Ling NextN requires text positions");
+        p.bind(positions, media, tokens.len(), resume)
     }
     fn history(&self, _: &Placement) {}
     fn require_live(&self) -> Result<()> { self.execution.borrow().require_live() }
@@ -502,7 +501,7 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
             let end = s.start + s.tokens.len();
             ensure!(p.len == s.start && (s.next.is_none() || end < limits.max_context),
                 "Ling packed member has a stale frontier or continuation beyond context");
-            ensure!(!s.neural && p.media_spans.is_empty(), "Ling packing requires text without a drafter");
+            ensure!(!s.neural && p.images.is_none(), "Ling packing requires text without a drafter");
             ensure!(p.slot < self.shape.slots && slots.insert(p.slot), "Ling packed KDA slot invalid or repeated");
             validate_append(pool, p, s.tokens.len())?;
             let first = s.start / PAGE_ROWS;
@@ -955,7 +954,7 @@ mod tests {
     }
 
     fn placement(pool: &mut RefPagePool, slot: usize, pages: usize) -> Result<Placement> {
-        Ok(Placement { slot, pages: pool.alloc(pages)?, len: 0, media_spans: vec![] })
+        Ok(Placement { slot, pages: pool.alloc(pages)?, len: 0, images: None })
     }
 
     #[test]

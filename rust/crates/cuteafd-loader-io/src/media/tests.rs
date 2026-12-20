@@ -506,6 +506,16 @@ fn every_family_resolves_default_and_explicit_span_without_raising_ceiling() {
 }
 
 #[test]
+fn ling_span_policy_cannot_raise_the_admitted_tower_capacity() {
+    let mut config = ProcessorConfig::for_family(ImageFamily::LingStill);
+    config.max_image_tokens = 64;
+    assert_eq!(config.architectural_span_ceiling(), Some(64));
+    assert_eq!(config.resolved_span_cap(None).unwrap(), 64);
+    assert_eq!(config.resolved_span_cap(Some(4096)).unwrap(), 64);
+    assert_eq!(config.resolved_span_cap(Some(32)).unwrap(), 32);
+}
+
+#[test]
 fn pe_normalization_identity_keys_both_inkling_round_boundaries() {
     let inkling=ProcessorConfig::for_family(ImageFamily::Inkling2);
     let parameters=inkling.normalization_parameters();

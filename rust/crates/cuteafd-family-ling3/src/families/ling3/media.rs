@@ -143,11 +143,12 @@ impl StillProcessor {
         probe::image_echo(&job, media.spans())?;
         Ok((Prompt { job, tokens, keys }, media, jobs))
     }
+}
 
+impl Positions {
     /// Called at the shared scheduler's ready boundary, after the async waiter
     /// has reconciled prefix coverage. Restored spans still shift later rows.
-    pub fn coordinates(
-        &self,
+    pub fn from_request(
         tokens: &[u32],
         job: &NativeRequest,
         media: &RequestMedia,
@@ -159,10 +160,7 @@ impl StillProcessor {
         let mut positions = Positions::default();
         let mut skipped = 0;
         for (span, image) in media.spans().iter().zip(&job.media) {
-            let (height, width, len) = self
-                .preparer
-                .config()
-                .token_geometry()
+            let (height, width, len) = cuteafd_core::media::ImageTokenGeometry::MERGED
                 .extent([image.grid.t, image.grid.h, image.grid.w])
                 .context("Ling still grid")?;
             ensure!(
@@ -172,6 +170,7 @@ impl StillProcessor {
             let base = span.start - skipped;
             skipped += span.len - height.max(width);
             positions.0.push(Grid {
+                key: span.key,
                 start: span.start,
                 end: span.checked_end().context("image end")?,
                 base,
@@ -185,11 +184,12 @@ impl StillProcessor {
 
 /// Sparse Bailing get_rope_index. A still advances the text cursor by the
 /// longer merged edge. KV slots always use the uncompressed token offset.
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Positions(Vec<Grid>);
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Grid {
+    key: cuteafd_core::media::MediaKey,
     start: usize,
     end: usize,
     base: usize,
@@ -198,6 +198,15 @@ struct Grid {
 }
 
 impl Positions {
+    pub(super) fn matches(&self, media: &RequestMedia) -> bool {
+        self.0.len() == media.spans().len()
+            && self.0.iter().zip(media.spans()).all(|(grid, span)| {
+                grid.key == span.key
+                    && grid.start == span.start
+                    && Some(grid.end) == span.checked_end()
+            })
+    }
+
     /// Signed row-major (T,H,W) for any prefill slice or continuation.
     pub fn rows(&self, start: usize, rows: usize) -> Result<Vec<i64>> {
         let end = start.checked_add(rows).context("Ling position range")?;
@@ -335,7 +344,7 @@ mod tests {
         let mut chunk = MediaChunk::default();
         media.write_chunk(5, 12, &mut chunk)?;
         assert_eq!(chunk.indices, [0, 1, 5, 6]);
-        let positions = processor.coordinates(&prompt.tokens, &prompt.job, &media)?;
+        let positions = Positions::from_request(&prompt.tokens, &prompt.job, &media)?;
         assert_eq!(
             positions.rows(5, 7)?,
             [
@@ -352,6 +361,51 @@ mod tests {
             ]
             .concat()
         );
+
+        use super::super::{execution::Tables, prefix::Placement};
+        let mut placed = Placement {
+            slot: 2,
+            pages: vec![3],
+            len: 4,
+            ..Default::default()
+        };
+        // Prefix reuse cannot stop inside an image. Unit boundaries can.
+        assert!(
+            placed
+                .bind(positions.clone(), media.clone(), 18, 4)
+                .is_err()
+        );
+        placed.len = 1;
+        placed.bind(positions.clone(), media.clone(), 18, 1)?;
+        let unit = Tables::for_unit(&placed, 4, 7)?;
+        assert_eq!(unit.positions, positions.rows(5, 7)?);
+        assert_eq!(unit.seqlens, [12]);
+        assert_eq!(unit.mla_slots, (197..204).collect::<Vec<_>>());
+        let restored = RequestMedia::new(media.spans().to_vec(), processor.hidden, 18)?;
+        placed.len = 16;
+        assert!(
+            placed
+                .bind(Positions::default(), restored.clone(), 18, 16)
+                .is_err()
+        );
+        placed.bind(positions, restored, 18, 16)?;
+        let tail = Tables::for_unit(&placed, 0, 2)?;
+        assert_eq!(tail.positions, [10, 10, 10, 11, 11, 11]);
+        assert_eq!(tail.seqlens, [18]);
+        placed.len = 18;
+        let mut text = Placement {
+            slot: 0,
+            pages: vec![4],
+            len: 18,
+            ..Default::default()
+        };
+        let decoded = Tables::for_verify(&[(&mut text, &[10]), (&mut placed, &[11, 12])], 8, 8)?;
+        assert_eq!(decoded.positions, [18, 18, 18, 12, 12, 12, 13, 13, 13]);
+        assert_eq!(decoded.seqlens, [19, 19, 20]);
+        assert_eq!(decoded.mla_slots, [274, 210, 211]);
+        let padded = decoded.padded(4)?;
+        assert_eq!(&padded.positions[..9], decoded.positions.as_slice());
+        assert_eq!(&padded.positions[9..], &[-1, -1, -1]);
         Ok(())
     }
 }

@@ -53,6 +53,7 @@ use super::{
     graphs::{self, JoinedGraphs},
     layers::{Ffn, KdaBatch, Kernels, Layer, MlaBatch, PeerView},
     live_rows,
+    media::Positions,
     options::Resolved,
     plan::{self, Chunk, Join, Local, Op, Payload, Plan, Slot},
     programs,
@@ -172,15 +173,44 @@ pub struct Tables {
     pub fresh: Vec<usize>,
 }
 
+/// Physical row addressing is independent of the optional image M-RoPE map.
+struct SequenceRows<'a> {
+    slot: usize,
+    start: usize,
+    pages: &'a [u32],
+    rows: usize,
+    positions: Option<&'a Positions>,
+}
+
+impl<'a> SequenceRows<'a> {
+    fn placed(p: &'a Placement, start: usize, rows: usize) -> Self {
+        Self { slot: p.slot, start, pages: &p.pages, rows, positions: p.images.as_ref().map(|i| &i.positions) }
+    }
+
+    fn text(&(slot, start, pages, rows): &(usize, usize, &'a [u32], usize)) -> Self {
+        Self { slot, start, pages, rows, positions: None }
+    }
+}
+
 impl Tables {
     /// A prefill unit's tables: `sequences` (`(slot, frontier, pages, rows)`), rows packed in
     /// order, one MLA batch entry per sequence at its used page count.
     pub fn build(sequences: &[(usize, usize, &[u32], usize)]) -> Result<Self> {
+        Self::prefill(sequences.iter().map(SequenceRows::text))
+    }
+
+    pub(super) fn for_unit(p: &Placement, offset: usize, rows: usize) -> Result<Self> {
+        let start = p.len.checked_add(offset).context("Ling unit frontier overflow")?;
+        Self::prefill(std::iter::once(SequenceRows::placed(p, start, rows)))
+    }
+
+    fn prefill<'a>(sequences: impl Iterator<Item=SequenceRows<'a>>) -> Result<Self> {
         let mut t = Self::default();
         let mut tables = Vec::new();
         t.cu_seqlens.push(0);
-        for &(slot, start, pages, rows) in sequences {
-            let used = t.sequence(slot, start, pages, rows)?;
+        for sequence in sequences {
+            let SequenceRows { start, pages, rows, .. } = sequence;
+            let used = t.sequence(sequence)?;
             t.seqlens.push(i32::try_from(start + rows)?);
             t.cu_seqlens.push(i32::try_from(t.rows())?);
             tables.push(&pages[..used]);
@@ -211,16 +241,29 @@ impl Tables {
         Ok(())
     }
 
+    pub(super) fn for_verify(sequences: &[(&mut Placement, &[u32])], pool_pages: usize, table_pages: usize)
+        -> Result<Self> {
+        Self::decode_rows(sequences.iter().map(|(p, tokens)| SequenceRows::placed(p, p.len, tokens.len())),
+            pool_pages, table_pages)
+    }
+
+    #[cfg(test)]
+    fn decode(sequences: &[(usize, usize, &[u32], usize)], pool_pages: usize, table_pages: usize)
+        -> Result<Self> {
+        Self::decode_rows(sequences.iter().map(SequenceRows::text), pool_pages, table_pages)
+    }
+
     /// A decode/verify step's tables: every row is its own MLA batch entry (its sequence's
     /// pages and its own cache length `position + 1`), at the power-of-two page stride of the
     /// longest row. A row's operands therefore never depend on the rows sharing its step.
-    pub fn decode(sequences: &[(usize, usize, &[u32], usize)], pool_pages: usize, table_pages: usize)
+    fn decode_rows<'a>(sequences: impl Iterator<Item=SequenceRows<'a>>, pool_pages: usize, table_pages: usize)
         -> Result<Self> {
         let mut t = Self::default();
         let mut entries = Vec::new();
         t.cu_seqlens.push(0);
-        for &(slot, start, pages, rows) in sequences {
-            t.sequence(slot, start, pages, rows)?;
+        for sequence in sequences {
+            let SequenceRows { start, pages, rows, .. } = sequence;
+            t.sequence(sequence)?;
             for position in start..start + rows {
                 let used = (position + 1).div_ceil(PAGE);
                 t.seqlens.push(i32::try_from(position + 1)?);
@@ -237,7 +280,8 @@ impl Tables {
     }
 
     /// The per-row KDA, record and position tables of one sequence; returns its used pages.
-    fn sequence(&mut self, slot: usize, start: usize, pages: &[u32], rows: usize) -> Result<usize> {
+    fn sequence(&mut self, sequence: SequenceRows<'_>) -> Result<usize> {
+        let SequenceRows { slot, start, pages, rows, positions } = sequence;
         ensure!(rows > 0, "Ling step sequence without rows");
         let end = start.checked_add(rows).context("Ling frontier overflow")?;
         let used = end.div_ceil(PAGE);
@@ -248,7 +292,10 @@ impl Tables {
             self.kda_first.push(i32::try_from(first)?);
             self.mla_slots.push(i64::from(pages[position / PAGE]) * PAGE as i64 + (position % PAGE) as i64);
         }
-        self.positions.extend(rope::text_positions(start, rows)?);
+        self.positions.extend(match positions {
+            Some(map) => map.rows(start, rows)?,
+            None => rope::text_positions(start, rows)?,
+        });
         if start == 0 { self.fresh.push(slot); }
         Ok(used)
     }
@@ -1209,8 +1256,11 @@ impl<'a> Execution<'a> for LingExecution<'a> {
     fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32], end: usize) -> Result<()> {
         self.check_unit_slot(unit, tokens)?;
         ensure!(unit.segments.is_empty(), "Ling singleton prefill cannot accept packed segments");
-        let start = p.len.checked_add(unit.rows.start).context("Ling unit frontier overflow")?;
-        let tables = Tables::build(&[(p.slot, start, &p.pages, tokens.len())])?;
+        // Check the entire call before the first wave can write KV. A restored
+        // image needs no scatter, but still shifts every following text row.
+        ensure!(p.images.as_ref().is_none_or(|i| self.mtp.is_none() && i.media.needed(p.len, end).next().is_none()),
+            "Ling image prefill requires qualified feature injection and no NextN");
+        let tables = Tables::for_unit(p, unit.rows.start, tokens.len())?;
         self.start_unit(unit, Scope::prefill(unit, &tables)?, &tables, tokens, Some(end))
     }
 
@@ -1228,10 +1278,10 @@ impl<'a> Execution<'a> for LingExecution<'a> {
         ensure!(!self.graph_active, "Ling verify before the previous step completed");
         let speculative = step.mode == VerifyMode::Verify;
         ensure!(!speculative || self.core.ranks.iter().all(|rank| rank.commit.is_some()), ExecutionError::NoReplay);
-        let rows: Vec<(usize, usize, &[u32], usize)> = sequences.iter()
-            .map(|(p, tokens)| (p.slot, p.len, p.pages.as_slice(), tokens.len())).collect();
+        ensure!(sequences.iter().all(|(p, _)| p.images.as_ref().is_none_or(|i|
+            self.mtp.is_none() && p.len >= i.media.prompt_len())), "Ling image decode requires a complete prompt without NextN");
         let pool = self.core.ranks.iter().map(|rank| rank.mla.layout().pages()).min().unwrap_or(0);
-        let tables = Tables::decode(&rows, pool, self.core.resolved.context.div_ceil(PAGE))?;
+        let tables = Tables::for_verify(sequences, pool, self.core.resolved.context.div_ceil(PAGE))?;
         ensure!(tables.rows() == step.rows, "Ling verify rows differ from the step");
         let tokens: Vec<u32> = sequences.iter().flat_map(|(_, tokens)| tokens.iter().copied()).collect();
         let cycle = step.mode.graph_cycle(self.graphs.as_ref().is_some_and(JoinedGraphs::attached));
