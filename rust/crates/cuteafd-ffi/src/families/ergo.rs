@@ -14,6 +14,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::{reply_ref::ReferenceFormat, ErgoSparkExl3Mode, GqaRowServingLayout as KvLayout, SparkReplyFormat};
 use std::ffi::c_void;
 
+pub mod bms_post;
 pub mod core_ops;
 
 /// Every Ergo-native zero-waste entry point a bucketed decode graph dispatches,
@@ -3640,6 +3641,32 @@ mod tests {
     }
 
     #[test]
+    fn exact_bms_post_matches_export_and_refuses_drift() {
+        // Generated TP1 Ergo post entries from the SM120 Design B export.
+        let entries: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../tests/fixtures/ergo_bms_post_sm120.json")).unwrap();
+        assert_eq!(entries.len(), 2);
+        for mut entry in entries {
+            entry["scratch_bytes_at_capacity"] = serde_json::json!({});
+            let check = |v: &serde_json::Value| bms_post::validate_entry(&spec_from_entry(v), v);
+            check(&entry).unwrap();
+            for field in ["page_stride_bytes", "header_bytes", "staging_channels", "block_rows", "kv_heads"] {
+                let mut bad = entry.clone();
+                bad["geometry"][field] = 0.into();
+                assert!(check(&bad).is_err(), "{field}");
+            }
+            let mut live = entry.clone();
+            live["geometry"]["live_rows"] = true.into();
+            assert!(check(&live).is_err());
+            let mut short = entry.clone();
+            short["scalars"][1]["type"] = "int32".into();
+            assert!(check(&short).is_err());
+            entry["pointers"][9]["role"] = "in".into();
+            assert!(check(&entry).is_err());
+        }
+    }
+
+    #[test]
     fn validate_entry_dispatches_all_ergo_ops_and_rejects_drift() {
         let entry = serde_json::json!({
             "name": "ergo_tp_combine_nvfp4",
@@ -3731,6 +3758,32 @@ mod tests {
         };
         assert!(validate_qkv_post_launch(heads, kv_heads, AttentionKind::Swa, record_bytes, &make_qkv_post(tail_query)).is_err());
         validate_qkv_post_launch(heads, kv_heads, AttentionKind::Swa, record_bytes, &make_qkv_post(disjoint_query)).unwrap();
+        // Same post fixture with full TP1 BMS page and slot backings.
+        for layout in [cuteafd_core::GqaBmsKvLayout::I4m, cuteafd_core::GqaBmsKvLayout::I8I4m] {
+            let channels = layout.channels(kv_heads, HEAD_DIM, HEAD_DIM);
+            let page = cuteafd_core::BmsPageLayout::gqa_rows(layout, kv_heads, HEAD_DIM, HEAD_DIM, PAGE_ROWS);
+            let mut batch = bms_post::Batch {
+                post: QkvPostBatch { cache: buf(cache.ptr as usize, 4 * page.stride()), ..make_qkv_post(disjoint_query) },
+                layout, phase: bms_post::Phase::Prefill, pages: 4, slots: 2,
+                staging: buf(0x400_0000, 17 * PAGE_ROWS * channels * 2),
+                staging_slots: buf(0x500_0000, rows * 4),
+                launch_rows: buf(0x600_0000, rows * channels * 2),
+            };
+            batch.validate().unwrap();
+            batch.post.cache.bytes -= 1;
+            assert!(batch.validate().is_err());
+            batch.post.cache.bytes += 1;
+            batch.staging.bytes -= 1;
+            assert!(batch.validate().is_err());
+            batch.staging.bytes += 1;
+            batch.launch_rows.bytes -= 1;
+            assert!(batch.validate().is_err());
+            batch.phase = bms_post::Phase::Decode;
+            batch.validate().unwrap();
+            batch.staging_slots.ptr = batch.staging.ptr;
+            assert!(batch.validate().is_err());
+        }
+
         // SWA cos/sin tables are positions-indexed; writer aliases past row 0 must fail too.
         let big_cos = buf(0x380_0000, 16 * ROTARY_PAIRS * 4);
         let big_sin = buf(0x390_0000, 16 * ROTARY_PAIRS * 4);

@@ -675,6 +675,9 @@ impl<'a> Programs<'a> {
                 validator.validate(spec, entry)?;
             } else if name.starts_with("minimax_") {
                 crate::minimax_m3::validate_entry(spec, entry)?;
+            } else if crate::ergo::bms_post::candidate(name) {
+                // Validate before _live normalization. The BMS writer is exact-row only.
+                crate::ergo::bms_post::validate_entry(spec, entry)?;
             } else if name.starts_with("ergo_") {
                 // An Ergo `*_live` twin (#320) validates as its exact form; its binding
                 // re-checks it against the exact program (`validate_live_twin`).
