@@ -2,7 +2,7 @@
 //! Physical part names are opaque and cannot be classified as HF module suffixes.
 //! Families stay fail-closed (inventory-only) until they explicitly opt into
 //! executable native FITQ 2.0 staging via [`super::family::Family::fitq2_executable_plan`].
-use super::{Hint, PlanInput, PlanOptions, PlanReport, RuntimeStatus};
+use super::{Family, Hint, PlanInput, PlanOptions, PlanReport, RuntimeStatus};
 use anyhow::{ensure, Context};
 use cuteafd_core::memory_layout::MemoryLayout;
 use cuteafd_loader_io::formats::{
@@ -71,7 +71,11 @@ pub struct ExecutablePlan {
     pub hints: Vec<Hint>,
 }
 
-fn inventory(view: &CheckpointView, options: &PlanOptions) -> anyhow::Result<Inventory> {
+fn inventory(
+    view: &CheckpointView,
+    options: &PlanOptions,
+    family: Option<&dyn Family>,
+) -> anyhow::Result<Inventory> {
     let manifest = view.fitq2().context("missing native FITQ inventory")?;
     let sparks = options.placement.spark_ranks();
     let prefill = options
@@ -87,7 +91,22 @@ fn inventory(view: &CheckpointView, options: &PlanOptions) -> anyhow::Result<Inv
         matches!(rtx, 1 | 2),
         "FITQ expects one or two local RTX devices"
     );
-    let routed_tp = if sparks == 0 { rtx } else { sparks };
+    let routed_world = if sparks == 0 { rtx } else { sparks };
+    let routed_tp = family.map_or(routed_world, |family| family.fitq2_routed_tp(sparks, rtx));
+    ensure!(
+        routed_tp > 0,
+        "invalid FITQ routed_tp 0 for sparks={sparks}, rtx={rtx}: must be positive"
+    );
+    ensure!(
+        routed_tp <= routed_world,
+        "invalid FITQ routed_tp {routed_tp} for sparks={sparks}, rtx={rtx}: \
+         exceeds routed world {routed_world}"
+    );
+    ensure!(
+        routed_world % routed_tp == 0,
+        "invalid FITQ routed_tp {routed_tp} for sparks={sparks}, rtx={rtx}: \
+         must divide routed world {routed_world}"
+    );
     let (routed_layers, routed_per_rank) =
         routed_slices(view, routed_tp, sparks != 0, prefill == Request::Int8)?;
     let count = cuteafd_loader_placement::formats::fitq2::layers(view)?;
@@ -136,12 +155,13 @@ pub(super) fn inspect(
     report: &mut PlanReport,
     view: &CheckpointView,
     options: &PlanOptions,
+    family: Option<&dyn Family>,
 ) -> anyhow::Result<()> {
     report.quantization = Some("FITQ 2.0".into());
     report.runtime = Some(RuntimeStatus::Planned);
     report.placement_supported = false;
     report.fits = false;
-    report.fitq2 = Some(inventory(view, options)?);
+    report.fitq2 = Some(inventory(view, options, family)?);
     report.hints.push(Hint {
         what: UNAVAILABLE_HINT.into(),
         how: "Serving requires native dense and routed loaders. Matrix slices exclude arena alignment, decoder tables and workspaces.".into(),
@@ -353,11 +373,11 @@ mod tests {
         }
     }
 
-    fn write_fixture(dir: &std::path::Path) {
+    fn write_fixture_with_intermediate(dir: &std::path::Path, moe_intermediate: usize) {
         let signs = [
             ("L0.in.attn", 256usize, 0i64, 0usize),
             ("L0.in.mlp", 256, 0, 0),
-            ("L0.in.e0.down", 256, 0, 0),
+            ("L0.in.e0.down", moe_intermediate, 0, 0),
         ];
         let lin = |record_name: &str, shape: [usize; 2], code: &str, sign_in: &str| {
             FixtureLinearSpec {
@@ -372,12 +392,66 @@ mod tests {
         };
         let linears = vec![
             lin("model.layers.0.self_attn.q_proj.weight", [256, 256], "fq6", "L0.in.attn"),
-            lin("model.layers.0.mlp.experts.0.gate_proj.weight", [256, 256], "fq6", "L0.in.mlp"),
-            lin("model.layers.0.mlp.experts.0.up_proj.weight", [256, 256], "fq6", "L0.in.mlp"),
-            lin("model.layers.0.mlp.experts.0.down_proj.weight", [256, 256], "fq6", "L0.in.e0.down"),
+            lin(
+                "model.layers.0.mlp.experts.0.gate_proj.weight",
+                [moe_intermediate, 256],
+                "fq6",
+                "L0.in.mlp",
+            ),
+            lin(
+                "model.layers.0.mlp.experts.0.up_proj.weight",
+                [moe_intermediate, 256],
+                "fq6",
+                "L0.in.mlp",
+            ),
+            lin(
+                "model.layers.0.mlp.experts.0.down_proj.weight",
+                [256, moe_intermediate],
+                "fq6",
+                "L0.in.e0.down",
+            ),
         ];
         let exacts = [("model.norm.weight", "BF16", vec![256], -1i64, "norm", 0usize)];
         generate_custom_checkpoint(dir, 1, 1, Some(Some(128)), &signs, &linears, &exacts);
+    }
+
+    fn write_fixture(dir: &std::path::Path) {
+        write_fixture_with_intermediate(dir, 256);
+    }
+
+    struct RoutedTpOverrideFamily {
+        inner: TestFitq2Family,
+        routed_tp: fn(usize, usize) -> usize,
+    }
+
+    impl Family for RoutedTpOverrideFamily {
+        fn id(&self) -> &'static str {
+            self.inner.id()
+        }
+        fn detect(&self, checkpoint: &Checkpoint) -> bool {
+            self.inner.detect(checkpoint)
+        }
+        fn runtime(&self) -> RuntimeStatus {
+            self.inner.runtime()
+        }
+        fn open(&self, checkpoint: &Checkpoint) -> Result<Box<dyn FamilyModel>, ConfigError> {
+            self.inner.open(checkpoint)
+        }
+        fn classify(&self, spec: &ModelSpec, name: &str) -> Option<TensorRole> {
+            self.inner.classify(spec, name)
+        }
+        fn component_hint(&self, component: Component) -> Option<Hint> {
+            self.inner.component_hint(component)
+        }
+        fn fitq2_routed_tp(&self, sparks: usize, rtx: usize) -> usize {
+            (self.routed_tp)(sparks, rtx)
+        }
+        fn fitq2_executable_plan(
+            &self,
+            ctx: &Fitq2PlanContext<'_>,
+        ) -> anyhow::Result<Option<ExecutablePlan>> {
+            self.inner.fitq2_executable_plan(ctx)
+        }
     }
 
     #[test]
@@ -501,6 +575,253 @@ mod tests {
             err.to_string().contains("exceeding device capacity"),
             "unexpected error: {err:#}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn default_fitq2_routed_tp_preserves_existing_behavior() -> anyhow::Result<()> {
+        static DEFAULT: TestFitq2Family = TestFitq2Family {
+            opt_in: false,
+            tamper_other_bytes: false,
+            layout_mode: LayoutMode::Solved,
+            tile_order: ExpertTileOrder::InputMajor,
+        };
+        assert_eq!(DEFAULT.fitq2_routed_tp(0, 1), 1);
+        assert_eq!(DEFAULT.fitq2_routed_tp(0, 2), 2);
+        assert_eq!(DEFAULT.fitq2_routed_tp(1, 1), 1);
+        assert_eq!(DEFAULT.fitq2_routed_tp(2, 2), 2);
+        assert_eq!(DEFAULT.fitq2_routed_tp(4, 2), 4);
+        assert_eq!(DEFAULT.fitq2_routed_tp(8, 2), 8);
+
+        let dir = tempfile::tempdir()?;
+        write_fixture_with_intermediate(dir.path(), 512);
+        static DEFAULT_REG: [&dyn Family; 1] = [&DEFAULT];
+        let input = PlanInput::open_with_families(dir.path(), &DEFAULT_REG)?;
+        let view = input.checkpoint().view.as_ref().expect("FITQ 2.0 view");
+
+        let mut layout_2rtx = crate::plan::testing::SimulatedHost::raptor().layout();
+        layout_2rtx.fitq_prefill = Request::Exact;
+        let mut layout_1rtx = layout_2rtx.clone();
+        layout_1rtx.rtx_bytes.truncate(1);
+
+        for (sparks, layout, expected_tp) in [
+            (0usize, layout_1rtx, 1usize),
+            (0, layout_2rtx.clone(), 2),
+            (4, layout_2rtx, 4),
+        ] {
+            let options = PlanOptions {
+                placement: crate::plan::ExpertPlacement::from_spark_ranks(sparks),
+                spark_budget_bytes: Some(1 << 30),
+                inventory_host_memory: Some((16 << 30, 8 << 30)),
+                layout: Some(layout),
+                ..Default::default()
+            };
+            let mut none_report = crate::plan::empty_report(&input, &options)?;
+            inspect(&mut none_report, view, &options, None)?;
+            assert_eq!(none_report.fitq2.as_ref().unwrap().routed_tp, expected_tp);
+
+            let planned = input.plan(&options)?;
+            assert_eq!(planned.fitq2.as_ref().unwrap().routed_tp, expected_tp);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn custom_fitq2_routed_tp_override_unblocks_ep2_tp4_on_8_sparks() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        write_fixture_with_intermediate(dir.path(), 512);
+
+        let mut layout = crate::plan::testing::SimulatedHost::raptor().layout();
+        layout.fitq_prefill = Request::Exact;
+        let options_8 = PlanOptions {
+            placement: crate::plan::ExpertPlacement::Sparks { ranks: 8 },
+            spark_budget_bytes: Some(1 << 30),
+            inventory_host_memory: Some((16 << 30, 8 << 30)),
+            layout: Some(layout.clone()),
+            ..Default::default()
+        };
+        let options_4 = PlanOptions {
+            placement: crate::plan::ExpertPlacement::Sparks { ranks: 4 },
+            ..options_8.clone()
+        };
+
+        // 1. Default Family (`routed_tp = 8`, `width = 512 / 8 = 64`) refuses cleanly on check_slice.
+        static DEFAULT_OPEN: TestFitq2Family = TestFitq2Family {
+            opt_in: true,
+            tamper_other_bytes: false,
+            layout_mode: LayoutMode::Solved,
+            tile_order: ExpertTileOrder::N64Major,
+        };
+        static DEFAULT_OPEN_REG: [&dyn Family; 1] = [&DEFAULT_OPEN];
+        let default_input = PlanInput::open_with_families(dir.path(), &DEFAULT_OPEN_REG)?;
+        let view = default_input
+            .checkpoint()
+            .view
+            .as_ref()
+            .expect("FITQ 2.0 view");
+
+        let mut direct_default = crate::plan::empty_report(&default_input, &options_8)?;
+        let direct_err = inspect(&mut direct_default, view, &options_8, Some(&DEFAULT_OPEN))
+            .expect_err("default routed_tp=8 on moe_intermediate=512 must fail check_slice");
+        let direct_msg = format!("{direct_err:#}");
+        assert!(
+            direct_msg.contains("64") && direct_msg.contains("positive multiple of 128"),
+            "unexpected check_slice error: {direct_msg}"
+        );
+        let plan_err = default_input
+            .plan(&options_8)
+            .expect_err("plan with default routed_tp=8 must fail check_slice");
+        let plan_msg = format!("{plan_err:#}");
+        assert!(
+            plan_msg.contains("64") && plan_msg.contains("positive multiple of 128"),
+            "unexpected plan error: {plan_msg}"
+        );
+        assert!(default_input
+            .plan_spark_count(&options_8, 8, Some(8))
+            .is_err());
+
+        // Reference TP4 slice on 4 Sparks (width = 128) to compare against 8-Spark EP2xTP4.
+        let baseline_tp4 = default_input.plan(&options_4)?;
+        let tp4_inv = baseline_tp4.fitq2.as_ref().unwrap();
+        assert_eq!(tp4_inv.routed_tp, 4);
+
+        // 2. Custom Family overriding `fitq2_routed_tp(8, 2) -> 4` passes inspect and full plan.
+        fn ep2_tp4(sparks: usize, rtx: usize) -> usize {
+            match sparks {
+                0 => rtx,
+                8 => 4,
+                n => n,
+            }
+        }
+        static EP2_TP4: RoutedTpOverrideFamily = RoutedTpOverrideFamily {
+            inner: TestFitq2Family {
+                opt_in: true,
+                tamper_other_bytes: false,
+                layout_mode: LayoutMode::Solved,
+                tile_order: ExpertTileOrder::N64Major,
+            },
+            routed_tp: ep2_tp4,
+        };
+        static EP2_TP4_REG: [&dyn Family; 1] = [&EP2_TP4];
+        assert_eq!(EP2_TP4.fitq2_routed_tp(8, 2), 4);
+        assert_eq!(EP2_TP4.fitq2_routed_tp(4, 2), 4);
+        assert_eq!(EP2_TP4.fitq2_routed_tp(0, 2), 2);
+
+        let override_input = PlanInput::open_with_families(dir.path(), &EP2_TP4_REG)?;
+        let override_view = override_input
+            .checkpoint()
+            .view
+            .as_ref()
+            .expect("FITQ 2.0 view");
+
+        let mut direct_override = crate::plan::empty_report(&override_input, &options_8)?;
+        inspect(&mut direct_override, override_view, &options_8, Some(&EP2_TP4))?;
+        let direct_inv = direct_override.fitq2.as_ref().unwrap();
+        assert_eq!(direct_inv.routed_tp, 4);
+        assert_eq!(direct_inv.routed_per_rank, tp4_inv.routed_per_rank);
+
+        let planned = override_input.plan(&options_8)?;
+        assert!(planned.fits && planned.placement_supported);
+        assert_eq!(planned.runtime, Some(RuntimeStatus::Serving));
+        let inv = planned.fitq2.as_ref().unwrap();
+        assert_eq!(inv.routed_tp, 4);
+        assert_eq!(inv.routed_per_rank, tp4_inv.routed_per_rank);
+        assert_eq!(inv.resident_accounting.as_ref().unwrap().other_bytes, 0);
+        let spark_devices = planned
+            .memory_layout
+            .as_ref()
+            .unwrap()
+            .devices
+            .iter()
+            .filter(|d| d.kind == DeviceKind::Spark)
+            .count();
+        assert_eq!(spark_devices, 8);
+
+        let spark_count_planned = override_input.plan_spark_count(&options_8, 8, Some(8))?;
+        assert!(spark_count_planned.fits && spark_count_planned.placement_supported);
+        assert_eq!(spark_count_planned.fitq2.as_ref().unwrap().routed_tp, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_fitq2_routed_tp_overrides_fail_closed() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        write_fixture_with_intermediate(dir.path(), 512);
+
+        let mut layout_2rtx = crate::plan::testing::SimulatedHost::raptor().layout();
+        layout_2rtx.fitq_prefill = Request::Exact;
+        let mut layout_1rtx = layout_2rtx.clone();
+        layout_1rtx.rtx_bytes.truncate(1);
+
+        let make_options = |sparks: usize, layout: crate::plan::layout::LayoutOptions| PlanOptions {
+            placement: crate::plan::ExpertPlacement::from_spark_ranks(sparks),
+            spark_budget_bytes: Some(1 << 30),
+            inventory_host_memory: Some((16 << 30, 8 << 30)),
+            layout: Some(layout),
+            ..Default::default()
+        };
+
+        fn ret_zero(_: usize, _: usize) -> usize { 0 }
+        fn ret_three(_: usize, _: usize) -> usize { 3 }
+        fn ret_sixteen(_: usize, _: usize) -> usize { 16 }
+        fn ret_two(_: usize, _: usize) -> usize { 2 }
+        fn ret_four(_: usize, _: usize) -> usize { 4 }
+        fn ret_one(_: usize, _: usize) -> usize { 1 }
+
+        const BASE_INNER: TestFitq2Family = TestFitq2Family {
+            opt_in: false,
+            tamper_other_bytes: false,
+            layout_mode: LayoutMode::Solved,
+            tile_order: ExpertTileOrder::InputMajor,
+        };
+        static ZERO: RoutedTpOverrideFamily = RoutedTpOverrideFamily { inner: BASE_INNER, routed_tp: ret_zero };
+        static NON_DIVISOR: RoutedTpOverrideFamily = RoutedTpOverrideFamily { inner: BASE_INNER, routed_tp: ret_three };
+        static TOO_LARGE_SPARK: RoutedTpOverrideFamily = RoutedTpOverrideFamily { inner: BASE_INNER, routed_tp: ret_sixteen };
+        static TOO_LARGE_RTX1: RoutedTpOverrideFamily = RoutedTpOverrideFamily { inner: BASE_INNER, routed_tp: ret_two };
+        static TOO_LARGE_RTX2: RoutedTpOverrideFamily = RoutedTpOverrideFamily { inner: BASE_INNER, routed_tp: ret_four };
+        static LOCAL_EP2_TP1: RoutedTpOverrideFamily = RoutedTpOverrideFamily { inner: BASE_INNER, routed_tp: ret_one };
+
+        static ZERO_REG: [&dyn Family; 1] = [&ZERO];
+        static NON_DIVISOR_REG: [&dyn Family; 1] = [&NON_DIVISOR];
+        static TOO_LARGE_SPARK_REG: [&dyn Family; 1] = [&TOO_LARGE_SPARK];
+        static TOO_LARGE_RTX1_REG: [&dyn Family; 1] = [&TOO_LARGE_RTX1];
+        static TOO_LARGE_RTX2_REG: [&dyn Family; 1] = [&TOO_LARGE_RTX2];
+        static LOCAL_EP2_TP1_REG: [&dyn Family; 1] = [&LOCAL_EP2_TP1];
+
+        let cases: &[(&'static [&'static dyn Family], usize, crate::plan::layout::LayoutOptions, &str)] = &[
+            (&ZERO_REG, 8, layout_2rtx.clone(), "must be positive"),
+            (&ZERO_REG, 0, layout_2rtx.clone(), "must be positive"),
+            (&NON_DIVISOR_REG, 8, layout_2rtx.clone(), "must divide routed world 8"),
+            (&TOO_LARGE_SPARK_REG, 8, layout_2rtx.clone(), "exceeds routed world 8"),
+            (&TOO_LARGE_RTX1_REG, 0, layout_1rtx, "exceeds routed world 1"),
+            (&TOO_LARGE_RTX2_REG, 0, layout_2rtx.clone(), "exceeds routed world 2"),
+        ];
+        for (reg, sparks, layout, expected_substr) in cases {
+            let input = PlanInput::open_with_families(dir.path(), reg)?;
+            let view = input.checkpoint().view.as_ref().expect("FITQ 2.0 view");
+            let options = make_options(*sparks, layout.clone());
+
+            let mut report = crate::plan::empty_report(&input, &options)?;
+            let err = inspect(&mut report, view, &options, Some(reg[0]))
+                .expect_err("invalid routed_tp override must fail inspect");
+            assert!(
+                err.to_string().contains(expected_substr),
+                "sparks={sparks}: expected `{expected_substr}` in `{err:#}`"
+            );
+
+            let plan_err = input
+                .plan(&options)
+                .expect_err("invalid routed_tp override must fail plan");
+            assert!(
+                plan_err.to_string().contains(expected_substr),
+                "sparks={sparks}: expected `{expected_substr}` in `{plan_err:#}`"
+            );
+        }
+
+        // Valid divisor on local 2xRTX (`sparks=0, rtx=2, routed_tp=1` -> EP2xTP1) succeeds cleanly.
+        let local_input = PlanInput::open_with_families(dir.path(), &LOCAL_EP2_TP1_REG)?;
+        let local_report = local_input.plan(&make_options(0, layout_2rtx))?;
+        assert_eq!(local_report.fitq2.as_ref().unwrap().routed_tp, 1);
         Ok(())
     }
 }

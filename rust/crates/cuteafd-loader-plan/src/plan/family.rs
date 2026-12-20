@@ -274,6 +274,13 @@ pub trait Family: Sync {
     fn spark_decode(&self) -> Option<super::spark_executions::SparkDecode> { None }
     /// How the executor feeds the single Spark prefill owner.
     fn detect(&self, checkpoint: &Checkpoint) -> bool;
+    /// Routed expert TP width used by `plan::fitq2::inspect` for `(sparks, rtx)`.
+    /// Defaults to `rtx` when `sparks == 0` and `sparks` when `sparks > 0`;
+    /// families using EP×TP sharding on Sparks (e.g. 8-Spark EP2×TP4) may override
+    /// this to return the per-group TP width (e.g. `4`).
+    fn fitq2_routed_tp(&self, sparks: usize, rtx: usize) -> usize {
+        if sparks == 0 { rtx } else { sparks }
+    }
     /// Dense FITQ weights use each family's existing shape and partition rules.
     /// None leaves the layout unpriced when the family has no such rules.
     fn fitq2_dense_slices(&self, _view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,

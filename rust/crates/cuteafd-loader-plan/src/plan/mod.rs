@@ -1539,12 +1539,13 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
             return Ok(report);
         }
     };
+    let family = input.family();
     if let Some(view) = native_fitq {
-        fitq2::inspect(&mut report, view, options)?;
+        fitq2::inspect(&mut report, view, options, family)?;
     } else {
         report.quantization = modelopt.as_ref().map(|m| m.summary());
     }
-    let Some(family) = input.family() else {
+    let Some(family) = family else {
         // No tensor contract or residency model was evaluated. An empty
         // inventory is not evidence that an unknown architecture fits.
         report.fits = false;
