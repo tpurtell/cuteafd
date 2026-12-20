@@ -964,12 +964,16 @@ def test_ling_release_installed_coordinator(ling_release, ling3_env, tmp_path, m
     work = exporter.programs(tp=1) + exporter.programs(tp=2, include_shared_mla=False)
     exporter.append_ling3_native_fp8_projections(work, tps=(1, 2), compile_fp8=lambda: None)
     symbols, programs = set(), []
-    for family, suffix, *_ in work:
+    for family, suffix, op, _, factory in work:
         name = f"{family}_{suffix}"
         prefix = f"_mlir_cuteafd_{name}_"
         entry = prefix + "_mlir_ciface_cutlass"
         symbols.update((entry, prefix + "cuda_init", prefix + "cuda_load_to_device"))
-        programs.append(dict(family=family, name=name, entry=entry))
+        program = dict(family=family, name=name, entry=entry)
+        if op == "kda_core" and not factory.keywords["decode"]:
+            program["geometry"] = dict(chunked_all_rows=factory.keywords["chunked_all_rows"],
+                                       exact_row_cap=factory.keywords["max_rows"])
+        programs.append(program)
     assert {p["name"] for p in programs} == release.ling_coordinator_names(dual=True)
     from test_ling3_routed_decode_worklist import REV, _script, ling, sealed_banks
 
@@ -996,6 +1000,15 @@ def test_ling_release_installed_coordinator(ling_release, ling3_env, tmp_path, m
     release.check_inventory(tmp_path, "coordinator", wanted)
     wanted_2x = release.requirements(ROOT, matrix, "ling3-fp8-2x-export")
     release.check_inventory(tmp_path, "coordinator", wanted_2x)
+    for name in ("ling3_kda_core_m4096", "ling32_kda_core_m4096_bf16"):
+        core = next(p for p in programs if p["name"] == name)
+        geometry = core["geometry"]
+        for bad in ({}, dict(geometry, chunked_all_rows=False), dict(geometry, chunked_all_rows=1),
+                    dict(geometry, exact_row_cap=64)):
+            core["geometry"] = bad
+            with pytest.raises(ValueError, match=name + " requires chunked_all_rows"):
+                release.check_ling_coordinator(coordinator, symbols, dual=True)
+        core["geometry"] = geometry
     manifest.write_text(json.dumps(dict(coordinator, sparkinfer_revision="1" * 40)))
     with pytest.raises(ValueError, match="pinned SparkInfer revision"):
         release.check_inventory(tmp_path, "coordinator", wanted)

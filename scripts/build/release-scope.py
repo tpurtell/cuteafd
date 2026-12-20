@@ -611,6 +611,12 @@ def check_ling_coordinator(manifest, symbols, *, dual=False):
                            else 'ling3' if name.startswith('ling3_')
                            else 'native_attention')
         require(program['family'] == expected_family, f'wrong family for {name}')
+        # Pre-#1023 cores have the same names and symbols but fail the Ling prefill bind.
+        if re.fullmatch(r'ling32?_kda_core_m4096(?:_bf16)?', name):
+            geometry = program.get('geometry')
+            require(isinstance(geometry, dict) and geometry.get('chunked_all_rows') is True
+                    and geometry.get('exact_row_cap') == 4096,
+                    f'{name} requires chunked_all_rows=true and exact_row_cap=4096')
         missing.discard(name)
         plans = program.get('card_plans', [program])
         require(plans, f'empty card plans for {name}')
