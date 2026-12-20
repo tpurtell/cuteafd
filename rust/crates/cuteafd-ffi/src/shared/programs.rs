@@ -675,15 +675,23 @@ impl<'a> Programs<'a> {
                 validator.validate(spec, entry)?;
             } else if name.starts_with("minimax_") {
                 crate::minimax_m3::validate_entry(spec, entry)?;
-            } else if crate::ergo::bms_post::candidate(name) {
-                // Validate before _live normalization. The BMS writer is exact-row only.
-                crate::ergo::bms_post::validate_entry(spec, entry)?;
             } else if name.starts_with("ergo_") {
                 // An Ergo `*_live` twin (#320) validates as its exact form; its binding
                 // re-checks it against the exact program (`validate_live_twin`).
                 let exact = live_twin_exact_form(spec, entry)?;
-                let (spec, entry) = exact.as_ref().map_or((&*spec, entry), |(spec, entry)| (spec, entry));
-                crate::ergo::validate_entry(spec, entry)?;
+                let (spec, base) = exact.as_ref().map_or((&*spec, entry), |(spec, entry)| (spec, entry));
+                if crate::ergo::bms_post::candidate(&spec.name) {
+                    // A valid twin may coexist with the exact export. The BMS
+                    // writer binds only the exact name and its 12-pointer ABI.
+                    if exact.is_some() {
+                        ensure!(entry["pointers"].as_array().and_then(|p| p.last()).is_some_and(|p|
+                            p["dtype"] == "int32" && p["shape"] == "[1]" && p["role"] == "in"),
+                            "{name}: invalid Ergo BMS live_rows_ptr");
+                    }
+                    crate::ergo::bms_post::validate_entry(spec, base)?;
+                } else {
+                    crate::ergo::validate_entry(spec, base)?;
+                }
             }
         }
         self.attached = true;

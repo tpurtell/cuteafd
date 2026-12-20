@@ -3667,6 +3667,36 @@ mod tests {
     }
 
     #[test]
+    fn bms_manifest_accepts_twins_but_writer_requires_exact_export() -> Result<()> {
+        use serde_json::json;
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let entries: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../tests/fixtures/ergo_bms_post_sm120.json"))?;
+        let mut live = entries[0].clone();
+        live["name"] = json!(format!("{}_live", live["name"].as_str().unwrap()));
+        live["geometry"]["live_rows"] = true.into();
+        live["pointers"].as_array_mut().unwrap().push(json!({
+            "name": crate::LIVE_ROWS_POINTER, "dtype": "int32", "shape": "[1]", "role": "in"
+        }));
+        let library = fixture.load()?;
+        let attach = |programs: &[serde_json::Value]| {
+            fixture.register_programs(&library, programs)?;
+            library.programs()?.with_manifest_value(json!({"programs": programs}))
+        };
+        let layout = cuteafd_core::GqaBmsKvLayout::I4m;
+        let only_live = attach(std::slice::from_ref(&live))?;
+        assert!(bms_post::Writer::load(&only_live, layout).is_err());
+        let both = attach(&[entries[0].clone(), live.clone()])?;
+        bms_post::Writer::load(&both, layout)?;
+        let mut malformed = live.clone();
+        malformed["pointers"][12]["dtype"] = "int64".into();
+        assert!(attach(&[entries[0].clone(), malformed]).is_err());
+        live["geometry"]["staging_channels"] = 0.into();
+        assert!(attach(&[entries[0].clone(), live]).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn validate_entry_dispatches_all_ergo_ops_and_rejects_drift() {
         let entry = serde_json::json!({
             "name": "ergo_tp_combine_nvfp4",
@@ -3764,7 +3794,8 @@ mod tests {
             let page = cuteafd_core::BmsPageLayout::gqa_rows(layout, kv_heads, HEAD_DIM, HEAD_DIM, PAGE_ROWS);
             let mut batch = bms_post::Batch {
                 post: QkvPostBatch { cache: buf(cache.ptr as usize, 4 * page.stride()), ..make_qkv_post(disjoint_query) },
-                layout, phase: bms_post::Phase::Prefill, pages: 4, slots: 2,
+                layout, phase: bms_post::Phase::Prefill, pages: 4,
+                bank: cuteafd_core::BmsStaging::new(2, 16, channels, rows).unwrap(),
                 staging: buf(0x400_0000, 17 * PAGE_ROWS * channels * 2),
                 staging_slots: buf(0x500_0000, rows * 4),
                 launch_rows: buf(0x600_0000, rows * channels * 2),
@@ -3775,7 +3806,19 @@ mod tests {
             batch.post.cache.bytes += 1;
             batch.staging.bytes -= 1;
             assert!(batch.validate().is_err());
-            batch.staging.bytes += 1;
+            // A smaller bank has a shorter stride. Keep the layer-local
+            // pointer at the final layer, with exactly one page in slot 2.
+            batch.bank = cuteafd_core::BmsStaging::new(3, 5, channels, rows).unwrap();
+            batch.staging.bytes = 11 * PAGE_ROWS * channels * 2;
+            batch.validate().unwrap();
+            for layers in [0, 6, usize::MAX] {
+                batch.bank.layers = layers;
+                assert!(batch.validate().is_err());
+            }
+            batch.bank.layers = 5;
+            batch.bank.channels /= 2;
+            assert!(batch.validate().is_err());
+            batch.bank.channels = channels;
             batch.launch_rows.bytes -= 1;
             assert!(batch.validate().is_err());
             batch.phase = bms_post::Phase::Decode;

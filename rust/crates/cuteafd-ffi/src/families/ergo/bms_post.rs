@@ -6,8 +6,8 @@ use super::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{
-    BmsPageLayout, GqaBmsKvLayout, KV_BMS_BLOCK_ROWS, KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS,
-    KV_INT_LAYOUT_VERSION,
+    BmsPageLayout, BmsStaging, GqaBmsKvLayout, KV_BMS_BLOCK_ROWS, KV_BMS_PAGE_VERSION,
+    KV_BMS_SEAL_ROWS, KV_INT_LAYOUT_VERSION,
 };
 use std::ffi::c_void;
 
@@ -48,12 +48,7 @@ const POINTERS: &[&str] = &[
 ];
 
 pub(crate) fn candidate(name: &str) -> bool {
-    matches!(
-        name.strip_suffix("_live")
-            .unwrap_or(name)
-            .strip_prefix(PREFIX),
-        Some("i4m" | "i8_i4m")
-    )
+    matches!(name.strip_prefix(PREFIX), Some("i4m" | "i8_i4m"))
 }
 
 pub(crate) fn validate_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> Result<()> {
@@ -120,7 +115,8 @@ pub struct Batch {
     pub layout: GqaBmsKvLayout,
     pub phase: Phase,
     pub pages: usize,
-    pub slots: usize,
+    /// Admitted full-attention staging bank on this rank.
+    pub bank: BmsStaging,
     pub staging: Buffer,
     pub staging_slots: Buffer,
     pub launch_rows: Buffer,
@@ -135,18 +131,26 @@ impl Batch {
     fn operands(&self) -> Result<([OperandCheck; 12], [Scalar; 3])> {
         let b = &self.post;
         let rows = b.rows;
+        let channels = self.layout.channels(8, 128, 128);
+        let bank = self.bank;
         ensure!(
             !self.layout.rotated()
-                && (1..=64).contains(&self.slots)
+                && (1..=64).contains(&bank.slots)
+                && bank.layers > 0
+                && bank.channels == channels
                 && (1..=i32::MAX as usize).contains(&self.pages)
                 && (1..=i32::MAX as usize).contains(&rows)
                 && (self.phase == Phase::Prefill || rows <= KV_BMS_SEAL_ROWS),
             "invalid Ergo exact-row BMS writer shape"
         );
-        let channels = self.layout.channels(8, 128, 128);
-        let stride = 16 * KV_BMS_SEAL_ROWS * channels;
-        // Include only this layer's page in the last slot, not another 16 layers.
-        let staged = ((self.slots - 1) * stride + KV_BMS_SEAL_ROWS * channels) * 2;
+        // Kernel strides count BF16 elements. The base already points at this
+        // layer in slot zero, so only one layer is touched in the last slot.
+        let stride = i64::try_from(bank.slot_bytes()? / 2)?;
+        let layer = bank.layer_bytes()?;
+        let staged = bank
+            .offset(bank.slots - 1, 0)
+            .and_then(|offset| offset.checked_add(layer))
+            .context("Ergo BMS staging extent overflow")?;
         let pool = self
             .pages
             .checked_mul(page(self.layout).stride())
@@ -178,7 +182,7 @@ impl Batch {
             ops,
             [
                 Scalar::I32(rows as i32),
-                Scalar::I64(stride as i64),
+                Scalar::I64(stride),
                 Scalar::I64(launch_stride as i64),
             ],
         ))
