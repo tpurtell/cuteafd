@@ -482,6 +482,20 @@ A launch reads one plain `KEY=VALUE` config file (`cuteafd.config` by default):
 - `CONCURRENCY` unset is a boot-time memory derivation; all C-dependent sizes
   follow it. Set it only to pin a value.
 
+### Ling tool arguments
+
+Ling uses GLM-style XML for tool calls. To preserve a numeric-looking ID as
+text, declare it directly in the tool's `parameters.properties`, for example
+`"id": {"type": "string"}`. The parser then reads `<arg_value>123</arg_value>`
+as `"123"` and preserves whitespace and literal quotes inside the tags.
+
+The parser also recognizes string declarations through local references such
+as `{"$ref":"#/$defs/id"}` and single-branch `allOf`. It does not follow
+remote references or combine multiple `allOf` branches. If those are the
+only indication that a value is a string, the parser trims the value and
+tries JSON first. In that case, `123` becomes a number and `true` a boolean.
+Only invalid JSON falls back to a string.
+
 ### Kimi Request Reasoning
 
 Kimi thinking-off is simulated with an empty, preclosed native XTML `think`
