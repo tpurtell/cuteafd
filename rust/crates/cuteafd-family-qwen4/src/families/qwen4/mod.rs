@@ -27,7 +27,7 @@ pub mod weights;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_placement::formats::fp8_experts::Fp8ExpertTensors;
-use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView};
 use cuteafd_loader_qwen4::{families::qwen4::config::Qwen4Architecture, families::qwen4::Qwen4Config};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
@@ -907,6 +907,25 @@ mod weight_representation_tests {
     }
 
     #[test]
+    fn compact_mtp_coordinator_does_not_require_original_weight_shards() -> Result<()> {
+        use cuteafd_loader_qwen4::plan::testing::write_qwen4_moe_mc_snapshot_with_drafter;
+        for (codebook, bits, core) in [("mcg", 4, "k8-compact"), ("mul1", 2, "k6-compact")] {
+            let root = tempfile::tempdir()?;
+            write_qwen4_moe_mc_snapshot_with_drafter(root.path(), codebook, bits);
+            std::fs::remove_file(root.path().join("core.safetensors"))?;
+            let mut launch = args(&["--core-view", core, "--mtp", "3"])?;
+            launch.snapshot = root.path().to_owned();
+            let cfg = Qwen4Config::read(root.path())?;
+            let (_, checkpoint) = open_coordinator(&launch, &cfg)?;
+            assert_eq!(checkpoint.core_view(), launch.core_view);
+            let experts = checkpoint.tensors.iter().filter(|t|
+                t.meta.name.starts_with("mtp.layers.0.mlp.experts.") && t.meta.name.ends_with(".trellis"));
+            assert_eq!(experts.count(), 3 * cfg.experts);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn remote_catalog_keeps_complete_backbone_without_mtp() -> Result<()> {
         use cuteafd_loader_placement::{plan::testing::qwen4_config, plan::testing::qwen4_exl3, plan::testing::write_snapshot};
         let root = tempfile::tempdir()?;
@@ -1494,6 +1513,19 @@ fn parse_qwen4_kv_layout(value: &str) -> std::result::Result<cuteafd_core::GqaRo
     Ok(layout)
 }
 
+// Compact MC deployments can omit the original BF16 core and MTP stacks.
+// Bind both the coordinator and the routed catalog to the same selected view.
+fn open_coordinator(args: &EngineArgs, cfg: &Qwen4Config) -> Result<(CheckpointView, Checkpoint)> {
+    if cfg.architecture == Qwen4Architecture::FlashNext {
+        ensure!(args.core_view == cuteafd_loader_placement::plan::checkpoint::CoreView::Original,
+            "CORE_VIEW={} is unsupported for {}", args.core_view.name(), cfg.family_id());
+    }
+    let view = CheckpointView::select(&args.snapshot, args.core_view)?;
+    let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(
+        cuteafd_loader_qwen4::FAMILIES, &view, args.local_experts, args.mtp > 0)?;
+    Ok((view, checkpoint))
+}
+
 pub fn open(args: &EngineArgs) -> Result<Opened> {
     let cfg = Qwen4Config::read(&args.snapshot)?;
     let rtx = 1 + usize::from(args.split_device.is_some());
@@ -1515,17 +1547,14 @@ pub fn open(args: &EngineArgs) -> Result<Opened> {
                 "{}", cuteafd_core::BmsError::DecodeRows(usize::try_from(rows)?));
         }
     }
-    let mut checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_qwen4::FAMILIES, &args.snapshot, args.local_experts, args.mtp > 0)?;
+    let (view, checkpoint) = open_coordinator(args, &cfg)?;
     cuteafd_bench::context::set_family(cfg.family_id());
     let (geometry, moe) = match cfg.architecture {
         Qwen4Architecture::FlashNext => {
-            ensure!(args.core_view == cuteafd_loader_placement::plan::checkpoint::CoreView::Original,
-                "CORE_VIEW={} is unsupported for {}", args.core_view.name(), cfg.family_id());
             cfg.check_programs()?;
             (cuteafd_core::ExpertGeometry::QWEN4, None)
         }
         Qwen4Architecture::Moe => {
-            let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(&args.snapshot, args.core_view)?;
             crate::cli::publish_core_view(&view);
             match cuteafd_loader_qwen4::families::qwen4::moe_fp8::Qwen4MoeFp8::publication(&view.config()?)? {
                 cuteafd_loader_qwen4::families::qwen4::moe_fp8::Publication::Fp8 => {
@@ -1545,9 +1574,6 @@ pub fn open(args: &EngineArgs) -> Result<Opened> {
                         cuteafd_loader_placement::plan::checkpoint::CoreView::K8Compact |
                         cuteafd_loader_placement::plan::checkpoint::CoreView::K6Compact),
                         "Qwen4 MoE native MTP needs quantized MTP experts in a compact view; BF16 fused stacks require DFlash2 or off");
-                    checkpoint = cuteafd_loader_plan::plan::files::open_role_view_with_families(cuteafd_loader_qwen4::FAMILIES, &view,
-                        cuteafd_loader_plan::plan::files::ReadRole::Coordinator { local_experts: args.local_experts,
-                            speculator: args.mtp > 0 })?;
                     (cuteafd_core::ExpertGeometry::QWEN4_MOE, None)
                 }
             }
@@ -1565,7 +1591,7 @@ pub fn open(args: &EngineArgs) -> Result<Opened> {
         Qwen4Architecture::FlashNext => expert_catalog(args)?,
         Qwen4Architecture::Moe if moe.is_some() => None,
         Qwen4Architecture::Moe => Some(cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(
-            &cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(&args.snapshot, args.core_view)?, cuteafd_loader_qwen4::FAMILIES)?),
+            &view, cuteafd_loader_qwen4::FAMILIES)?),
     };
     args.fitq_prefill.check_checkpoint(&args.snapshot, cfg.family_id(),
         experts.as_ref().and_then(|catalog| catalog.exl3()).map(|exl3| exl3.codebook()))?;
