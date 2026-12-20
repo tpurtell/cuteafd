@@ -77,6 +77,8 @@ impl<'a> RetainedUploads<'a> {
 
     /// Passive inventory: the mapped address describes the pinned backing, not
     /// a second device allocation. Event handles are host diagnostics only.
+    /// SM-only uploads run on the consumer stream, so there is no copy-engine
+    /// event to report as `{name}.previous-reader`. The source fences remain in `{name}.events`.
     pub fn allocation_receipts(&self, inventory: &mut super::memory::receipts::Inventory<'_>, name: &str) -> Result<()> {
         inventory.pinned(name, self.storage.buffer)?;
         inventory.host(&format!("{name}.events"), &self.events)?;
