@@ -239,6 +239,22 @@ def test_stall_is_phase_aware_and_the_watchdog_alerts_then_stops(tmp_path):
     assert calls == ["alert", "stop", j.STALLED]
 
 
+def test_a_boundary_record_restarts_the_stall_clock_outside_the_expert_phases(tmp_path):
+    """A large boundary on a slow host (NemoChonk's layer-00 on a GB10, #986) is written record by record under the core
+    or replay limit: each record is progress. Beside the expert groups it is not, so it cannot hide a stalled group."""
+    journal = open_journal(tmp_path)
+    for phase in ("core", "replay", "seal"):
+        journal.progress(phase=phase, unit="a")
+        journal._beat -= 899
+        journal.beat()
+        assert journal.stall(journal._beat + 1) is None
+    journal.progress(phase="experts", groups_done=0)
+    journal._beat -= 901
+    before = journal._beat
+    journal.beat()
+    assert journal._beat == before and journal.stall() == "stop"
+
+
 def test_a_run_that_waits_for_a_hung_kernel_ends():
     """The main thread waits for a lock that nobody releases: an interrupt does not reach it, the watchdog ends the process."""
     child = subprocess.run([sys.executable, "-c", textwrap.dedent(f"""

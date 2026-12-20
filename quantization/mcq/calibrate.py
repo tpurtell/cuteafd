@@ -872,6 +872,7 @@ class CausalPass:
                     if self.witness:
                         state.update(tensor_digest(value).encode())
                 edge.append(record)
+                self.journal.beat()
             edge.drain()
             if self.witness:
                 evidence["frontier"] = state.hexdigest()

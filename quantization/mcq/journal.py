@@ -820,6 +820,13 @@ class Journal:
         atomic_json(self.root / "progress.json", dict(self._progress, time=started_at), timing=timing)
         return timing
 
+    def beat(self):
+        """Work advanced without a step of its own: a unit's boundary write, once per record. Outside the expert phases it
+        restarts the stall clock (a slow host's large boundary is not a hang; a record that never comes still is). In an
+        expert phase the groups keep their own pace: a boundary written beside them does not hide a stalled group."""
+        if self._progress["phase"] not in GROUP_PHASES:
+            self._beat = time.monotonic()
+
     def stall(self, now=None):
         """``None``, ``"alert"`` or ``"stop"``, by phase: expert groups are held to this run's own pace in their phase,
         everything else (a run's first group of a phase, core encodes, replay, seal) to 15 minutes."""
