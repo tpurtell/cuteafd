@@ -187,15 +187,12 @@ impl SparkAdmission {
             // Ling ranks hold class banks over each layer's own slice: EXL3 K4
             // uses BF16 endpoints and official FP8 uses FP8-K32 wire endpoints
             // with whole 128-row exact LayerShard blocks.
-            let ling_banks = crate::shared::spark_topology::ling_spark_banks(catalog, tp, &working.spark_layers)?;
-            let recipe = if ling_banks.is_some() {
-                if catalog.exl3().is_some() {
-                    ensure!(model.endpoints.iter().all(|endpoint| endpoint.ingress == cuteafd_core::SparkIngress::Bf16),
-                        "Ling EXL3 Spark class banks require BF16 endpoints");
-                } else {
-                    ensure!(model.endpoints.iter().all(|endpoint| endpoint.ingress == cuteafd_core::SparkIngress::Fp8K32),
-                        "Ling FP8 Spark class banks require FP8 K32 endpoints");
-                }
+            let class_banks = cuteafd_loader_ling3::plan::experts::ling::LingRoutedCatalog::from_catalog(catalog);
+            let recipe = if let Some(routed) = class_banks {
+                routed.spark_banks(tp, &working.spark_layers)?;
+                let ingress = routed.format().spark_ingress();
+                ensure!(model.endpoints.iter().all(|endpoint| endpoint.ingress == ingress),
+                    "Ling {} Spark class banks require {ingress:?} endpoints", routed.format().tag());
                 None
             } else if geometry.family() == Some("ergo") {
                 Some(cuteafd_loader::plan::experts::checkpoint_ergo_native_recipe(&headers, tp, &working.spark_layers)?)
@@ -208,7 +205,7 @@ impl SparkAdmission {
                 let layout = if catalog.exl3().is_some() {
                     SparkResidentLayout::Exl3 { world: tp, rank: shard }
                 } else if catalog.fp8().is_some() {
-                    let slicing = if ling_banks.is_some() {
+                    let slicing = if class_banks.is_some() {
                         cuteafd_loader_placement::formats::fp8_experts::Slicing::Blocks(128)
                     } else {
                         recipe()?.slicing

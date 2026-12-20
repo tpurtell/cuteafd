@@ -47,7 +47,7 @@ use cuteafd_loader_ling3::{
         workspace, Ling3Config,
     },
     placement::families::ling3 as recipe,
-    plan::{experts::ling::{ling_bank_recipe, ling_nextn_banks, ling_rank_banks_meta, LingHome}, families::ling3 as plan},
+    plan::{experts::ling::{ling_bank_recipe, ling_nextn_banks, ling_rank_banks_meta, LingHome, LingRoutedCatalog}, families::ling3 as plan},
 };
 use cuteafd_loader_placement::{placement, placement::graph_reserve, placement::planner as p, placement::OnboardSetting, placement::SparkWorkingSet, OfficialV41Catalog};
 use cuteafd_loader_plan::plan::PlanInput;
@@ -60,21 +60,16 @@ const PLACEMENT_VERSION: u64 = 1;
 
 /// Detect the Ling routed-expert format from the checkpoint catalog.
 pub(super) fn routed_format(catalog: &OfficialV41Catalog) -> Option<LingRoutedFormat> {
-    if catalog.exl3().is_some_and(|manifest| manifest.ling3().is_some()) {
-        Some(LingRoutedFormat::Exl3K45Mul1)
-    } else if catalog.fp8().is_some_and(|tensors| tensors.ling3().is_some()) {
-        Some(LingRoutedFormat::Fp8)
-    } else {
-        None
-    }
+    LingRoutedCatalog::from_catalog(catalog).map(LingRoutedCatalog::format)
 }
 
 /// Wire ingress and fixed class-bank decode row ceiling for Spark-hosted routed layers.
 fn spark_format_contract(format: LingRoutedFormat) -> (SparkIngress, ExpertV2Dtype, usize) {
-    match format {
-        LingRoutedFormat::Exl3K45Mul1 => (SparkIngress::Bf16, ExpertV2Dtype::Bf16, SPARK_ROWS),
-        LingRoutedFormat::Fp8 => (SparkIngress::Fp8K32, ExpertV2Dtype::Fp8E4m3Ue8m0K32, SPARK_FP8_ROWS),
-    }
+    let (dtype, rows) = match format {
+        LingRoutedFormat::Exl3K45Mul1 => (ExpertV2Dtype::Bf16, SPARK_ROWS),
+        LingRoutedFormat::Fp8 => (ExpertV2Dtype::Fp8E4m3Ue8m0K32, SPARK_FP8_ROWS),
+    };
+    (format.spark_ingress(), dtype, rows)
 }
 
 /// A layout whose owners are not bound yet, refused before any device use.
@@ -910,10 +905,12 @@ mod tests {
         assert_eq!(routed_format(catalog), Some(LingRoutedFormat::Exl3K45Mul1));
         let expert_geometry = geometry(&cfg, catalog)?;
         let layers = cfg.routed_layers();
-        let banks = crate::shared::spark_topology::ling_spark_banks(catalog, 4, &layers)?.context("Ling class banks")?;
+        let routed = LingRoutedCatalog::from_catalog(catalog).context("Ling class banks")?;
+        assert_eq!(routed.format().spark_ingress(), SparkIngress::Bf16);
+        let banks = routed.spark_banks(4, &layers)?;
         assert_eq!(banks.len(), 4);
         assert!(banks.iter().all(|rank| rank.required().len() == 4), "every rank holds both widths in both classes");
-        let suffix_banks = crate::shared::spark_topology::ling_spark_banks(catalog, 4, &layers[1..])?.context("suffix")?;
+        let suffix_banks = routed.spark_banks(4, &layers[1..])?;
         assert_eq!(suffix_banks[0].layers().count(), layers.len() - 1);
         let (args, resolved) = launch(&["--rtx-expert-layers", "0"], 4)?;
         // Admission expects of each rank exactly the layers and bytes its worker loads.

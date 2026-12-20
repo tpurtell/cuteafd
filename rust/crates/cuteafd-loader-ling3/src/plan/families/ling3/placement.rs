@@ -6,6 +6,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{Basis, Category, DeviceKind, DeviceLayout, HostLayout, Item, ItemLifetime, MemoryLayout};
 
 use super::Model;
+use crate::{families::ling3::routed::LingRoutedFormat, plan::experts::ling::LingRoutedCatalog};
 use crate::{families::ling3::cache, families::ling3::cache::KdaLayout, families::ling3::cache::KdaState, families::ling3::weights, families::ling3::Ling3Config};
 use cuteafd_loader_placement::{placement, placement::planner as p, placement::AttentionPlacement};
 use crate::placement::families::ling3 as recipe;
@@ -115,8 +116,10 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
     if opts.inventory {
         return Ok(empty(vec!["Ling-3.2-flash inventory: run --layout for the joint owner solve".into()]));
     }
-    let is_fp8 = report.experts.as_ref().is_some_and(|experts| experts.package == super::PACKAGE_FP8);
-    let limits = super::prefill_limits_for(sparks, is_fp8);
+    // Use the same catalog as the arena inventory and worker, independent of report labels.
+    let format = LingRoutedCatalog::from_catalog(input.expert_catalog()?)
+        .context("Ling placement requires routed class-bank metadata")?.format();
+    let limits = super::prefill_limits_for(sparks, format == LingRoutedFormat::Fp8);
     let prefill = cuteafd_loader_plan::plan::layout::resolve_prefill(input, report, opts, sparks, limits)?;
     report.prefill_reserve_rows = Some(prefill.span_rows);
     let shape = p::PrefillShape { rows: prefill.unit_rows, waves: prefill.waves };
@@ -164,17 +167,12 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
         Some(placement::Onboard::Layers(count)) => p::Pin::Exact(count as u64),
         _ => p::Pin::Auto,
     };
-    let spark_ingress = if is_fp8 {
-        cuteafd_core::SparkIngress::Fp8K32
-    } else {
-        cuteafd_core::SparkIngress::Bf16
-    };
     let settings = recipe::Settings {
         device_sampling: true, target_head: opts.bf16_target_head,
         context: p::Context::resolve(context, (opts.context_tokens > 0).then_some(context)),
         pool: opts.pool_tokens, target: opts.target_pool_tokens, slots, marks, decode_rows, prefill: shape,
         record: opts.mla_kv, state, onboard, mtp, vision: inv.vision.is_some(),
-        graphs: opts.decode_graphs, graph_buckets: opts.decode_graph_buckets, host_prefix, replies: opts.spark_reply_formats, spark_ingress,
+        graphs: opts.decode_graphs, graph_buckets: opts.decode_graph_buckets, host_prefix, replies: opts.spark_reply_formats, spark_ingress: format.spark_ingress(),
         weight_limit: (opts.weight_budget_bytes > 0).then_some(placement::ResidentWeights(opts.weight_budget_bytes)),
         peer_diagnostics: cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics(),
     };

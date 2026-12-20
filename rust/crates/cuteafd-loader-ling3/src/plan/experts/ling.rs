@@ -6,6 +6,30 @@ use crate::{families::ling3::Ling3Config, families::ling3::routed::LingBankKey, 
 use anyhow::{Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// A validated class-bank capability. Keep format detection and bank planning
+/// tied to the same routed metadata for coordinator admission and Spark loading.
+#[derive(Clone, Copy)]
+pub struct LingRoutedCatalog<'a> {
+    meta: &'a cuteafd_loader_placement::family_options::LingRoutedMeta,
+    format: LingRoutedFormat,
+}
+
+impl<'a> LingRoutedCatalog<'a> {
+    pub fn from_catalog(catalog: &'a cuteafd_loader_placement::OfficialV41Catalog) -> Option<Self> {
+        if let Some(meta) = catalog.exl3().and_then(|manifest| manifest.ling3()) {
+            Some(Self { meta, format: LingRoutedFormat::Exl3K45Mul1 })
+        } else {
+            catalog.fp8()?.ling3().map(|meta| Self { meta, format: LingRoutedFormat::Fp8 })
+        }
+    }
+
+    pub fn format(self) -> LingRoutedFormat { self.format }
+
+    pub fn spark_banks(self, world: usize, layers: &[usize]) -> Result<Vec<LingRankBanks>> {
+        ling_rank_banks_meta(self.meta, LingRoutedRole::Spark, self.format, world, layers)
+    }
+}
+
 /// One placement's absolute target layers. An absent home has world zero.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LingHome<'a> {

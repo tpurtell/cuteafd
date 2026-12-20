@@ -1204,6 +1204,14 @@ pub enum LingRoutedFormat {
 }
 
 impl LingRoutedFormat {
+    /// Wire format of the Spark class banks, independent of rank width.
+    pub fn spark_ingress(self) -> cuteafd_core::SparkIngress {
+        match self {
+            Self::Exl3K45Mul1 => cuteafd_core::SparkIngress::Bf16,
+            Self::Fp8 => cuteafd_core::SparkIngress::Fp8K32,
+        }
+    }
+
     pub fn tag(self) -> &'static str {
         match self {
             Self::Exl3K45Mul1 => "exl3-k45-mul1",

@@ -6,7 +6,10 @@ use crate::shared::experts::{
     fp8::{self, Fp8Modules},
     ling_banks::{self, Fp8Bank, LingBankStore},
 };
-use cuteafd_loader_ling3::{families::ling3::routed::LingRoutedRole, plan::experts::ling::LingRankBanks};
+use cuteafd_loader_ling3::{
+    families::ling3::routed::{LingRoutedFormat, LingRoutedRole},
+    plan::experts::ling::{LingRankBanks, LingRoutedCatalog},
+};
 
 pub(super) enum WarmModules<'a> {
     Native { _kernels: Vec<cuteafd_ffi::V41ExpertKernel<'a>> },
@@ -294,13 +297,14 @@ impl<'a> WarmModules<'a> {
             )?;
             return Ok(Self::ErgoMxfp4(programs));
         }
-        if let Some(banks) = crate::shared::spark_topology::ling_spark_banks(catalog, config.world,
-            &config.resident_layers(catalog.routed_experts().layers)?)? {
-            let banks = banks.into_iter().nth(config.rank).context("Ling bank table has no such rank")?;
-            if catalog.exl3().is_some() {
-                return Ok(Self::LingExl3(LingModules::load(library, config, banks)?));
-            }
-            return Ok(Self::Fp8(Some(Fp8Group::plan_ling_spark(catalog, config, banks)?)));
+        let layers = config.resident_layers(catalog.routed_experts().layers)?;
+        if let Some(routed) = LingRoutedCatalog::from_catalog(catalog) {
+            let banks = routed.spark_banks(config.world, &layers)?.into_iter()
+                .nth(config.rank).context("Ling bank table has no such rank")?;
+            return match routed.format() {
+                LingRoutedFormat::Exl3K45Mul1 => Ok(Self::LingExl3(LingModules::load(library, config, banks)?)),
+                LingRoutedFormat::Fp8 => Ok(Self::Fp8(Some(Fp8Group::plan_ling_spark(catalog, config, banks)?))),
+            };
         }
         let partial_replies = Exl3Epilogue::for_catalog(catalog) == Exl3Epilogue::PartialReplies;
         if partial_replies {
@@ -755,8 +759,8 @@ mod tests {
         let snapshot = sandbox.path().join("ling3-fp8");
         write_snapshot(&snapshot, &cfg_json, &tensors, None);
         let catalog = cuteafd_loader::read_expert_catalog(&snapshot)?;
-        let banks = crate::shared::spark_topology::ling_spark_banks(&catalog, 2, &[1, 2, 3])?
-            .context("Ling FP8 Spark banks")?;
+        let banks = cuteafd_loader_ling3::plan::experts::ling::LingRoutedCatalog::from_catalog(&catalog)
+            .context("Ling FP8 Spark banks")?.spark_banks(2, &[1, 2, 3])?;
         assert!(!super::requires_programs(&catalog)?);
         let rank0_banks = &banks[0];
 

@@ -8,6 +8,7 @@
 use cuteafd_loader_placement::plan::checkpoint::Exlr8Codec;
 use anyhow::{ensure, Result};
 use cuteafd_loader_placement::OfficialV41Catalog;
+use cuteafd_loader_ling3::plan::experts::ling::LingRoutedCatalog;
 use cuteafd_transport::expert::SparkWorld;
 
 /// The canonical world for the launched physical rank count (coordinator
@@ -59,25 +60,6 @@ pub fn require_wire(world: SparkWorld, catalog: &OfficialV41Catalog) -> Result<(
     Ok(())
 }
 
-/// Each rank's Ling class banks when `tp` Sparks host `layers`; `None` for every
-/// other checkpoint. Supports both EXL3 K4 and official FP8 checkpoints and any
-/// valid routed-layer suffix (including when RTX onboarding hosts a prefix).
-pub fn ling_spark_banks(catalog: &OfficialV41Catalog, tp: usize, layers: &[usize])
-    -> Result<Option<Vec<cuteafd_loader_ling3::plan::experts::ling::LingRankBanks>>> {
-    use cuteafd_loader_ling3::{
-        families::ling3::routed::{LingRoutedFormat, LingRoutedRole},
-        plan::experts::ling::ling_rank_banks_meta,
-    };
-    let (cfg, format) = if let Some(cfg) = catalog.exl3().and_then(|manifest| manifest.ling3()) {
-        (cfg, LingRoutedFormat::Exl3K45Mul1)
-    } else if let Some(cfg) = catalog.fp8().and_then(|tensors| tensors.ling3()) {
-        (cfg, LingRoutedFormat::Fp8)
-    } else {
-        return Ok(None);
-    };
-    Ok(Some(ling_rank_banks_meta(cfg, LingRoutedRole::Spark, format, tp, layers)?))
-}
-
 pub fn require_world(world: SparkWorld, catalog: &OfficialV41Catalog, layers: &[usize]) -> Result<()> {
     require_wire(world, catalog)?;
     if catalog.exlr8_codec().is_some() {
@@ -88,7 +70,10 @@ pub fn require_world(world: SparkWorld, catalog: &OfficialV41Catalog, layers: &[
         return Ok(());
     }
     let tp = world.topology().tp() as usize;
-    if ling_spark_banks(catalog, tp, layers)?.is_some() { return Ok(()); }
+    if let Some(routed) = LingRoutedCatalog::from_catalog(catalog) {
+        routed.spark_banks(tp, layers)?;
+        return Ok(());
+    }
     let headers = cuteafd_loader::plan::files::open_role(catalog.snapshot(),
         cuteafd_loader_plan::plan::files::ReadRole::Spark { rank: 0, world: tp })?;
     cuteafd_loader::plan::experts::checkpoint_spark_recipe(&headers, tp, layers)?;
@@ -875,10 +860,11 @@ pub mod tests {
         let root = tempfile::tempdir()?;
         write_snapshot(root.path(), &config, &tensors, None);
         let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
-        assert!(catalog.fp8().and_then(|f| f.ling3()).is_some());
+        let banks = LingRoutedCatalog::from_catalog(&catalog).expect("Ling FP8 Spark banks");
+        assert_eq!(banks.format().spark_ingress(), cuteafd_core::SparkIngress::Fp8K32);
         let routed = cfg.routed_layers();
         for ranks in [1, 2, 4, 6, 8] {
-            let full = ling_spark_banks(&catalog, ranks, &routed)?.expect("Ling FP8 Spark banks");
+            let full = banks.spark_banks(ranks, &routed)?;
             assert_eq!(full.len(), ranks);
             assert!(full.iter().all(|rank| rank.required().iter().all(|k| {
                 k.role() == LingRoutedRole::Spark && k.format() == LingRoutedFormat::Fp8 && k.world() == ranks
@@ -887,13 +873,13 @@ pub mod tests {
             assert_eq!(full[0].layer(1).unwrap().key.class(), LingRoutedClass::Once0);
             assert_eq!(full[0].layer(3).unwrap().key.class(), LingRoutedClass::Post10);
             // Partial routed suffix when RTX onboarding hosts layer 1.
-            let suffix = ling_spark_banks(&catalog, ranks, &routed[1..])?.expect("partial suffix");
+            let suffix = banks.spark_banks(ranks, &routed[1..])?;
             assert_eq!(suffix[0].layers().count(), routed.len() - 1);
             super::require_world(SparkWorld::canonical(ranks)?, &catalog, &routed[1..])?;
         }
         // Empty layer list or non-routed dense layer 0 is refused.
-        assert!(ling_spark_banks(&catalog, 2, &[]).is_err());
-        assert!(ling_spark_banks(&catalog, 2, &[0, 1]).is_err());
+        assert!(banks.spark_banks(2, &[]).is_err());
+        assert!(banks.spark_banks(2, &[0, 1]).is_err());
         Ok(())
     }
 }

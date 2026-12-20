@@ -1533,8 +1533,8 @@ fn installed_ling_k4_class_banks_match_residency_and_workspace() -> Result<()> {
     let executions = cuteafd_loader_ling3::plan::families::ling3::spark_executions(64, 64, 3)?;
     for world in [2, 4] {
         let root = std::env::var(format!("CUTEAFD_LING3_BANK_TP{world}"))?;
-        let ranks = crate::shared::spark_topology::ling_spark_banks(catalog, world, &cfg.routed_layers())?
-            .context("Ling Spark banks")?;
+        let ranks = cuteafd_loader_ling3::plan::experts::ling::LingRoutedCatalog::from_catalog(catalog)
+            .context("Ling Spark banks")?.spark_banks(world, &cfg.routed_layers())?;
         for (rank, banks) in ranks.iter().enumerate() {
             let mut manifests = Vec::new();
             for key in banks.required() {
