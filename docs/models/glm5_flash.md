@@ -88,34 +88,11 @@ routers, embeddings, the vision tower and routed experts unchanged.
 The v6 original max comparison used FP8-QK MLA attention. The v7 study
 compares every view with the same attention settings as the K8 base.
 
-FITQ packages may rotate a matrix's input in blocks wider than 128 (#871). Such a package states
-`"fitq_format": 2` and stores every matrix's widths ([format](../mc-checkpoints.md)). GLM Flash runs the
-4096-wide hidden state as one block for the attention projections that read it, the dense, shared and
-routed gate / up and the LM head, and the 1536-wide `q_b_proj` input in blocks of 512. Inputs that two RTX
-split (`o_proj`, `down_proj`) and all outputs rotate in 128. A width without an installed program is refused
-by name.
-
-- Core: only the input step differs. The wide programs (`trellis_input_k4096_r4096_bf16`,
-  `trellis_input_k1536_r512_bf16` and the INT8 prefill form `trellis_input_k4096_r4096_<code>_a8`) stand
-  beside the 128-wide ones and share their core and output programs. The fused K8 programs named
-  `..._k8_fused_prerotated` read the rows they leave; `..._r512_..._k8_fused` (`q_b`) and the head's
-  `..._r4096_..._k8_fused` rotate their own. Live graphs use the `_live` twins of the same programs.
-- Routed experts: the owner of a layer, an RTX or a Spark, mixes the layer's rows once with
-  `expert_reply_exl3_input_mix_h4096_r4096`, then runs the unchanged expert kernels. The expert packages are
-  the same for both formats.
-- Matrices that read the same rows with equal stored signs (KDA `q`, `k` and `v`; MLA `q_a` and `kv_a`; the
-  dense or shared gate and up) rotate them once in the K6 chain, in either format, and in format 2 also in
-  INT8 prefill and in fused K8 decode. The 128-wide fused K8 programs rotate inside the launch and do not share.
-- Where a layer's routed experts run on an RTX and use the signs of its shared expert, the shared gate's
-  launch also writes their mix in decode and exact prefill (`trellis_input_k4096_r4096_mix_bf16`). These experts
-  then read the BF16 rows directly. Experts on a Spark, in INT8 prefill or beside the `original` core read the
-  rows rounded to FP8 first, so the same expert gets slightly different input depending on the core view, where
-  it runs and in which phase.
-  Within decode, the input of a row never depends on the number of rows or on graph capture.
-
-Nothing here has an option. Each launch logs one line, `GLM Flash trellis input rotations`, with the widths
-in use, the core matrices of all GPUs (a split matrix counts on each), the routed layers with a mix,
-whether a rotation is shared, and how many layers take their mix from the shared expert.
+FITQ packages state `"fitq_format": 2` or `3` ([format](../mc-checkpoints.md)). Every matrix's input and output
+rotate in blocks of 128; a FITQ input rotation other than 128 is refused as a technical limit.
+Matrices that read the same rows with equal stored signs (KDA `q`, `k` and `v`; MLA `q_a` and `kv_a`; the
+dense or shared gate and up) rotate them once in the K6 chain. The fused K8 programs rotate inside the launch
+and do not share.
 
 ## FITQp K4 fidelity
 

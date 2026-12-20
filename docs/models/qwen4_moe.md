@@ -268,33 +268,12 @@ and the FITQ loaders refuse any other value. INT8 prefill shares the FC1 rotatio
 experts in a layer. Use `EXL3_PREFILL=exact` when gate and up projections require different
 rotations across experts.
 
-FITQ packages may rotate a matrix's input in blocks wider than 128 (#843). Such a package states
-`"fitq_format": 2` for FP16 row scales or `"fitq_format": 3` for FP32 row scales.
-Without that key, rotations use blocks of 128 and scales are FP16. In formats 2 and 3 each matrix
-states its own widths. The checkpoint stores
-`suh` as `[K / R, R]`, `svh` as `[N / 128, 128]`, and the storage map repeats both as `rotation`. Qwen4 MoE runs
-2048-wide inputs, the whole hidden state in one block, for `qkv`, `z`, `q`, `k`, `v`, `index_qk`, the
-shared and routed gate / up and the LM head. Their other inputs (`o_proj`, `out_proj`, `down_proj`) and
-all outputs rotate in 128. A width without an installed program is refused by name.
-
-- Core: only the input step differs. The wide programs (`trellis_input_k2048_r2048_bf16` and its INT8 prefill
-  form `trellis_input_k2048_r2048_<code>_a8`) stand beside the 128-wide ones and share their core and output
-  programs. The fused K8 programs named `..._k8_fused_prerotated` read the rows they leave; the head's
-  `..._r2048_..._k8_fused` rotates its own.
-- Routed experts: the owner of a layer, an RTX or a Spark, mixes the layer's rows once with
-  `expert_reply_exl3_input_mix_h2048_r2048`, then runs the unchanged expert kernels. The expert packages
-  are the same for both formats.
-- Matrices that read the same rows with equal stored signs (`qkv` and `z`; `q`, `k`, `v` and `index_qk`;
-  the shared gate and up) rotate them once in the split decode chain, in either format, and in formats 2 and 3 also
-  in INT8 prefill and in fused K8 decode. The 128-wide fused K8 programs rotate inside the launch and do not
-  share.
-- Where a layer's routed experts run on an RTX and use the signs of its shared expert, the shared gate's
-  launch also writes their mix (`trellis_input_k2048_r2048_mix_bf16`), so the owner launches none of its own.
-  Layers on Sparks and INT8 prefill keep the separate mix.
-
-Nothing here has an option. Each launch logs one line, `Qwen4 trellis input rotations`, with the widths in
-use, the number of wide core matrices, the routed layers with a mix, whether the rotation is shared, and how
-many layers take their mix from the shared expert.
+FITQ packages state `"fitq_format": 2` for FP16 row scales or `"fitq_format": 3` for FP32 row scales. The
+checkpoint stores `suh` as `[K / 128, 128]` and `svh` as `[N / 128, 128]`, and the storage map repeats both as
+`rotation`: every input and output rotates in blocks of 128. A FITQ input rotation other than 128 is refused as a
+technical limit. Matrices that read the same rows with equal stored signs (`qkv` and `z`; `q`, `k`, `v` and
+`index_qk`; the shared gate and up) rotate them once in the split decode chain. The fused K8 programs rotate
+inside the launch and do not share.
 
 ## Changelog
 

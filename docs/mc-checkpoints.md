@@ -128,12 +128,10 @@ scale) and `exlr8-pmul1x-f16-k1p5` (EXLR8 pmul routed-expert codec). Breaking ch
 Every FITQ package declares `"fitq_format": 2` or `3` in
 `quantization_config` and in each view's quantization metadata; the two must agree. Format 3 stores every
 `fitq_srow` as F32 `[N]` (FITQ 2.0's FP32 row scale; MCQ writes format 3), format 2 as F16 `[N]`. Both store every
-`suh` as `[K / R, R]` and `svh` as `[N / R, R]`, with R a power of two from 128 to 4096 (outputs: 128),
-and repeats the widths in the matrix's `tensor_storage` entry as
-`"rotation": {"input": R, "output": 128}`. Format 1.0 (no key, flat sign vectors) is retired (#874): an
-engine refuses a FITQ package without the key, flat FITQ signs, other values and widths
-the model's family does not run (routed experts: `ExpertGeometry::wide_routed_inputs`). Which widths a
-model runs is on its model page.
+`suh` as `[K / 128, 128]` and `svh` as `[N / 128, 128]`: inputs and outputs rotate in blocks of 128, and the
+matrix's `tensor_storage` entry repeats this as `"rotation": {"input": 128, "output": 128}`. Format 1.0 (no key,
+flat sign vectors) is retired (#874): an engine refuses a FITQ package without the key, flat FITQ signs and other
+values. A FITQ input or output rotation other than 128 is refused as a technical limit of CuteAFD.
 
 The optional top-level `exl3_codebook` object records the uniform EXL3
 codebook used by a direct MC package. Its fields are `name` and `multiplier`.
