@@ -862,7 +862,7 @@ impl<'a> ProductionInput<'a> {
         )
         .and_then(|planes| planes.bytes())
         .map_err(anyhow_refusal)? as u64;
-        let step_layout = step_tables(unit_rows, decode_rows_usize, context, waves)
+        let step_layout = step_tables(unit_rows, decode_rows_usize, context, waves, &cache)
             .map_err(anyhow_refusal)?;
         let tables = step_layout.bytes() as u64;
         let step_upload_bytes = step_layout.ordered_upload_bytes() as u64;

@@ -149,8 +149,11 @@ pub fn step_tables(
     decode_rows: usize,
     context: u64,
     waves: usize,
+    cache: &crate::families::ergo::cache::ErgoCacheLayout,
 ) -> Result<crate::families::ergo::lane::StepTables> {
-    crate::families::ergo::lane::StepTables::new(unit_rows, decode_rows, context, waves)
+    let mut tables = crate::families::ergo::lane::StepTables::new(unit_rows, decode_rows, context, waves)?;
+    tables.staging = cache.staging;
+    Ok(tables)
 }
 
 /// The F32 cos/sin planes `ergo_qkv_post` reads, one row per context position.

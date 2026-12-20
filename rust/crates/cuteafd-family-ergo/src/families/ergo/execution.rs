@@ -737,6 +737,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
         );
         let rows = pad_to.unwrap_or(live_rows);
         ensure!(rows >= live_rows, "Ergo bucket rows below live rows");
+        ensure!(self.step.staging.is_none() || pad_to.is_none(), "Ergo BMS requires exact rows");
         // A bucketed live step embeds, ships and reads only its live rows; the
         // padded metadata stays as a second guard behind the live kernels.
         let live = pad_to.is_some() && self.live_step();
@@ -1868,8 +1869,9 @@ impl<'a> Execution<'a> for Mounted<'_, 'a> {
             FfnRoute::Spark
         }
     }
-    fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()> {
+    fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32], end: usize) -> Result<()> {
         let s = Sequence {
+            call_end: Some(end),
             slot: p.slot,
             start: p.len + unit.rows.start,
             rows: tokens.len(),
@@ -1953,6 +1955,7 @@ impl<'a> Execution<'a> for Mounted<'_, 'a> {
             let metadata_seqs: Vec<_> = sequences
                 .iter()
                 .map(|s| Sequence {
+                    call_end: None,
                     slot: s.placement.slot,
                     start: s.start,
                     rows: s.tokens.len(),
@@ -2022,6 +2025,7 @@ impl<'a> Execution<'a> for Mounted<'_, 'a> {
         let metadata: Vec<_> = sequences
             .iter()
             .map(|(p, t)| Sequence {
+                call_end: None,
                 slot: p.slot,
                 start: p.len,
                 rows: t.len(),

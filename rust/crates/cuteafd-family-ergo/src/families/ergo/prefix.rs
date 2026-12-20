@@ -168,17 +168,17 @@ impl<'a> RankCache<'a> {
     /// Prepare the exact writer against this rank's page and open-page owners.
     /// Caller supplies lane-local inputs and workspaces. A sliding layer never
     /// indexes the dense list of full-attention staging planes.
-    pub fn bms_post_batch(
+    pub(super) fn bms_post_batch(
         &self,
         layer: usize,
         mut post: cuteafd_ffi::ergo::QkvPostBatch,
-        phase: cuteafd_ffi::ergo::bms_post::Phase,
-        staging_slots: Buffer,
+        step: &super::storage::BmsStep,
         launch_rows: Buffer,
     ) -> Result<cuteafd_ffi::ergo::bms_post::Batch> {
         let bank = self.layout.staging.context("Ergo open pages disabled")?;
         let owner = self.staging.as_ref().context("Ergo staging absent")?.buffer;
         let offset = staging_offset(&self.layers, bank, layer)?;
+        let (phase, staging_slots) = step.bind(bank, &mut post)?;
         post.cache = self.layer(layer)?;
         let batch = cuteafd_ffi::ergo::bms_post::Batch {
             post, bank, phase, pages: self.pages, staging_slots, launch_rows,
@@ -824,11 +824,22 @@ mod tests {
                 positions: input(2)?, slots: input(2)?, cos: input(2)?, sin: input(2)?,
                 query: input(3)?, cache: Buffer::default(),
             };
-            let phase = cuteafd_ffi::ergo::bms_post::Phase::Prefill;
-            let batch = rank.bms_post_batch(full_layers[1], post, phase, input(4)?, input(5)?)?;
+            use super::super::storage::{Metadata, Sequence, StepStorage};
+            let tables = cuteafd_loader_ergo::placement::families::ergo::step_tables(128, 64, 256, 1, &layout)?;
+            let storage = StepStorage::allocate(device, tables, stream.raw)?;
+            let sequence = Sequence { slot: 1, start: 0, rows: 1, pages: &[0], call_end: None };
+            let metadata = Metadata::build(&tables, &[sequence], rank.layout_ring_rows(), 2, 4, 256, true)?;
+            let step = storage.upload(0, &metadata, stream.raw)?.unwrap();
+            let batch = rank.bms_post_batch(full_layers[1], post, &step, input(5)?)?;
+            assert_eq!(batch.staging_slots.ptr, storage.plane(0, "staging_slots")?.ptr);
+            assert_eq!(read(prefix::view(batch.staging_slots, 0, 4)?)?, 1i32.to_ne_bytes());
+            let longer = cuteafd_ffi::ergo::QkvPostBatch { rows: 2, ..post };
+            assert!(rank.bms_post_batch(full_layers[1], longer, &step, input(5)?).is_err());
+            assert_eq!(batch.post.positions.ptr, storage.plane(0, "positions")?.ptr);
+            assert_eq!(batch.post.slots.ptr, storage.plane(0, "page_slots")?.ptr);
             assert_eq!(batch.post.cache.ptr, rank.layer(full_layers[1])?.ptr);
             assert_eq!(batch.staging.ptr, staging.ptr.wrapping_byte_add(bank.layer_bytes()?));
-            assert!(rank.bms_post_batch(swa, post, phase, input(4)?, input(5)?).is_err());
+            assert!(rank.bms_post_batch(swa, post, &step, input(5)?).is_err());
             let swa_plane = rank.layer(swa)?;
             let swa_source = prefix::view(swa_plane, 0, layout.sliding_record_bytes as usize)?;
             let swa_target = prefix::view(swa_plane, swa_plane.bytes / 2, swa_source.bytes)?;

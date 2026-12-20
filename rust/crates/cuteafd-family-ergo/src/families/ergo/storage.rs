@@ -9,7 +9,7 @@ use crate::shared::{
     prefix::view,
 };
 use anyhow::{Context, Result, ensure};
-use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
+use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, ergo::bms_post::Phase};
 use cuteafd_loader_ergo::{families::ergo::cache::PAGE_ROWS, families::ergo::cache::SWA_RING_STEP, families::ergo::lane::ALIGN, families::ergo::lane::LanePlanes, families::ergo::lane::STEP_HEADER_BYTES, families::ergo::lane::STEP_HEADER_PLANE, families::ergo::lane::StepTables};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -74,6 +74,8 @@ impl<'a> LaneStorage<'a> {
 /// cache before scheduling (COW already resolved). No allocation or policy here.
 #[derive(Clone, Copy, Debug)]
 pub struct Sequence<'p> {
+    /// Whole prefill call end for a pipelined unit. Packed members end in this launch.
+    pub call_end: Option<usize>,
     pub slot: usize,
     pub start: usize,
     pub rows: usize,
@@ -81,6 +83,7 @@ pub struct Sequence<'p> {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Metadata {
+    staging_slots: Option<Vec<i32>>,
     pub positions: Vec<i64>,
     pub ring_slots: Vec<i64>,
     pub seq_first: Vec<i32>,
@@ -122,6 +125,7 @@ impl Metadata {
             "Ergo step exceeds admitted rows"
         );
         let mut out = Self {
+            staging_slots: layout.staging.map(|_| Vec::with_capacity(count)),
             positions: Vec::with_capacity(count),
             ring_slots: Vec::with_capacity(count),
             seq_first: Vec::with_capacity(count),
@@ -152,6 +156,25 @@ impl Metadata {
                     && s.pages.iter().all(|&p| (p as usize) < pages),
                 "Ergo step extends past admitted page table/context"
             );
+            if let (Some(bank), Some(ids)) = (layout.staging, &mut out.staging_slots) {
+                ensure!(s.slot < bank.slots, "Ergo BMS slot outside admitted bank");
+                let slot = i32::try_from(s.slot)?;
+                let unit = s.start..end;
+                if prefill {
+                    let call_end = s.call_end.unwrap_or(end);
+                    // The reader subtracts position % 64 from the launch row for -1.
+                    // Validate each member independently. Only whole interior pages
+                    // can use launch rows, never a neighbour's prefix or suffix.
+                    cuteafd_core::prefill_seals(unit.clone(), call_end)?;
+                    ids.extend(unit.clone().map(|p| {
+                        if cuteafd_core::prefill_stages(p, &unit, call_end) { slot } else { -1 }
+                    }));
+                } else {
+                    ensure!(cuteafd_core::seal_page(s.start) == cuteafd_core::seal_page(end - 1),
+                        "Ergo BMS verify crosses an open page");
+                    ids.resize(ids.len() + s.rows, slot);
+                }
+            }
             let base = s
                 .slot
                 .checked_mul(ring_rows)
@@ -185,6 +208,36 @@ impl Metadata {
         }
         Ok(out)
     }
+    /// Validate against the destination bank before the first ordered copy.
+    /// A packed page starts at launch row r - position % 64, which need not
+    /// be a multiple of 64 when another request precedes this one.
+    fn check_staging(&self, staging: Option<cuteafd_core::BmsStaging>) -> Result<()> {
+        let (Some(bank), Some(ids)) = (staging, &self.staging_slots) else {
+            ensure!(staging.is_none() && self.staging_slots.is_none(), "Ergo BMS bank mismatch");
+            return Ok(());
+        };
+        ensure!((1..=64).contains(&bank.slots), "Ergo BMS staging bank outside writer ABI");
+        let page = cuteafd_core::KV_BMS_SEAL_ROWS;
+        ensure!(ids.len() == self.rows() && self.seq_first.len() == self.rows(),
+            "Ergo BMS staging row count mismatch");
+        let mut row = 0;
+        while row < ids.len() {
+            let slot = ids[row];
+            if slot != -1 {
+                ensure!(slot >= 0 && (slot as usize) < bank.slots, "Ergo BMS slot outside admitted bank");
+                row += 1;
+                continue;
+            }
+            let first = self.positions[row];
+            ensure!(self.shared && first >= 0 && first as usize % page == 0 && ids.len() - row >= page
+                && (row..row + page).all(|r| ids[r] == -1 && self.seq_first[r] == self.seq_first[row]
+                    && self.positions[r] == first + (r - row) as i64),
+                "Ergo BMS launch rows must cover one complete page of one sequence");
+            row += page;
+        }
+        Ok(())
+    }
+
     pub fn rows(&self) -> usize {
         self.positions.len()
     }
@@ -195,7 +248,7 @@ impl Metadata {
     pub fn pad_to(&mut self, target_rows: usize) -> Result<()> {
         let live = self.positions.len();
         ensure!(
-            !self.shared && target_rows >= live && live > 0,
+            self.staging_slots.is_none() && !self.shared && target_rows >= live && live > 0,
             "Ergo decode metadata pad extent invalid"
         );
         if target_rows == live {
@@ -211,6 +264,29 @@ impl Metadata {
         self.page_table
             .resize(target_rows * self.table_stride, -1);
         Ok(())
+    }
+}
+
+/// The writer takes all row addresses from one successful scheduler upload.
+pub(super) struct BmsStep {
+    staging: cuteafd_core::BmsStaging,
+    phase: Phase,
+    rows: usize,
+    positions: Buffer,
+    page_slots: Buffer,
+    staging_slots: Buffer,
+}
+
+impl BmsStep {
+    pub(super) fn bind(
+        &self,
+        bank: cuteafd_core::BmsStaging,
+        post: &mut cuteafd_ffi::ergo::QkvPostBatch,
+    ) -> Result<(Phase, Buffer)> {
+        ensure!(bank == self.staging && self.rows == post.rows, "Ergo BMS step/cache mismatch");
+        post.positions = self.positions;
+        post.slots = self.page_slots;
+        Ok((self.phase, self.staging_slots))
     }
 }
 
@@ -296,11 +372,12 @@ impl<'a> StepStorage<'a> {
     }
     /// The ordered helper retains source until completion; all device readers
     /// see the table before compute. No new device backing per request.
-    pub fn upload(&self, bank: usize, m: &Metadata, stream: *mut c_void) -> Result<()> {
+    pub(super) fn upload(&self, bank: usize, m: &Metadata, stream: *mut c_void) -> Result<Option<BmsStep>> {
         ensure!(
             stream == self.stream && m.shared == (bank != self.layout.decode_bank()),
             "Ergo metadata bank/phase mismatch"
         );
+        m.check_staging(self.layout.staging)?;
         let device = self.backing.device;
         device.run(|| {
             let mut i64_bytes = Vec::new();
@@ -333,7 +410,7 @@ impl<'a> StepStorage<'a> {
             for (name, target_bank, values) in [
                 ("seq_first", bank, &m.seq_first),
                 ("page_table", page_table_bank, &m.page_table),
-            ] {
+            ].into_iter().chain(m.staging_slots.as_ref().map(|ids| ("staging_slots", bank, ids))) {
                 i32_bytes.clear();
                 i32_bytes.extend(values.iter().flat_map(|v| v.to_ne_bytes()));
                 let buffer = self.plane(target_bank, name)?;
@@ -348,7 +425,14 @@ impl<'a> StepStorage<'a> {
                         .copy_h2d_reserved(buffer, &i32_bytes, stream)?;
                 }
             }
-            Ok(())
+            self.layout.staging.map(|staging| Ok(BmsStep {
+                staging,
+                phase: if m.shared { Phase::Prefill } else { Phase::Decode },
+                rows: m.rows(),
+                positions: self.plane(bank, "positions")?,
+                page_slots: self.plane(bank, "page_slots")?,
+                staging_slots: self.plane(bank, "staging_slots")?,
+            })).transpose()
         })
     }
 }
@@ -405,7 +489,7 @@ mod tests {
             let sequences=(0..slots)
                 .map(|slot| {
                     let rows = decode_rows / slots + usize::from(slot < decode_rows % slots);
-                    Sequence { slot, start: context as usize - rows, rows, pages: &pages }
+                    Sequence { call_end: None, slot, start: context as usize - rows, rows, pages: &pages }
                 })
                 .collect::<Vec<_>>();
             let meta=Metadata::build(&layout,&sequences,576,slots,layout.stride,context as usize,false)?;
@@ -416,13 +500,51 @@ mod tests {
         }
         // Single sequence past per-sequence SWA rollback tail (64) still fails closed even at decode_rows=128.
         let wide=StepTables::new(2752,MAX_DECODE_ROWS,context,3)?;
-        assert!(Metadata::build(&wide,&[Sequence{slot:0,start:0,rows:65,pages:&pages}],576,slots,wide.stride,context as usize,false).is_err());
+        assert!(Metadata::build(&wide,&[Sequence{call_end:None,slot:0,start:0,rows:65,pages:&pages}],576,slots,wide.stride,context as usize,false).is_err());
         assert!(StepTables::new(2752,MAX_DECODE_ROWS+1,context,3).is_err());
         // Reduced resolved scheduler capacity reduces every decode plane.
         let smaller=StepTables::new(2752,32,context,3)?;
         assert_eq!(smaller.planes(smaller.decode_bank()).iter().find(|(n,_,_)|*n=="page_table").unwrap().2,2<<20);
-        let sixty_four=(0..slots).map(|slot|Sequence{slot,start:context as usize-4,rows:4,pages:&pages}).collect::<Vec<_>>();
+        let sixty_four=(0..slots).map(|slot|Sequence{call_end:None,slot,start:context as usize-4,rows:4,pages:&pages}).collect::<Vec<_>>();
         assert!(Metadata::build(&smaller,&sixty_four,576,slots,smaller.stride,context as usize,false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn bms_upload_checks_each_packed_member_against_the_destination_bank() -> Result<()> {
+        use cuteafd_core::GqaRowServingLayout::{I4m, I8};
+        use cuteafd_loader_ergo::families::ergo::{ErgoConfig, cache::ErgoCacheLayout};
+        let cfg = ErgoConfig::from_hf(&cuteafd_loader_placement::plan::testing::ergo_config())?;
+        let cache = ErgoCacheLayout::for_bms_writer(&cfg, I4m, I8, 2, 64)?;
+        let layout = cuteafd_loader_ergo::placement::families::ergo::step_tables(128, 64, 256, 2, &cache)?;
+        let build = |seqs: &[Sequence<'_>], prefill| {
+            Metadata::build(&layout, seqs, cache.ring.rows as usize, 3, 4, 256, prefill)
+        };
+        let a = Sequence { slot: 1, start: 63, rows: 1, pages: &[0, 1], call_end: None };
+        let b = Sequence { slot: 0, start: 64, rows: 65, pages: &[1, 2, 3], call_end: None };
+        let packed = build(&[a, b], true)?;
+        packed.check_staging(cache.staging)?;
+        let ids = packed.staging_slots.as_ref().unwrap();
+        assert_eq!(ids[0], 1);
+        assert_eq!(ids[1..65], [-1; 64]);
+        assert_eq!(ids[65], 0);
+        for (row, invalid) in [(0, -1), (1, -2), (64, 0), (65, -1), (65, 2)] {
+            let mut bad = packed.clone();
+            bad.staging_slots.as_mut().unwrap()[row] = invalid;
+            assert!(bad.check_staging(cache.staging).is_err());
+        }
+        let mut split = packed.clone();
+        split.seq_first[64] = 64;
+        assert!(split.check_staging(cache.staging).is_err());
+        let intermediate = build(&[Sequence { rows: 64, call_end: Some(129), ..b }], true)?;
+        assert_eq!(intermediate.staging_slots.unwrap(), [-1; 64]);
+        assert!(build(&[Sequence { slot: 2, ..a }], true).is_err());
+        assert!(build(&[Sequence { rows: 2, ..a }], true).is_err());
+        assert!(build(&[Sequence { rows: 2, ..a }], false).is_err());
+        let mut decode = build(&[Sequence { rows: 64, ..b }], false)?;
+        assert_eq!(decode.staging_slots.as_ref().unwrap(), &[0; 64]);
+        decode.staging_slots.as_mut().unwrap().fill(-1);
+        assert!(decode.check_staging(cache.staging).is_err());
         Ok(())
     }
 
@@ -439,12 +561,14 @@ mod tests {
             &layout,
             &[
                 Sequence {
+                    call_end: None,
                     slot: 1,
                     start: 575,
                     rows: 4,
                     pages: &a,
                 },
                 Sequence {
+                    call_end: None,
                     slot: 3,
                     start: 63,
                     rows: 2,
@@ -481,6 +605,7 @@ mod tests {
         let single = Metadata::build(
             &layout,
             &[Sequence {
+                call_end: None,
                 slot: 1,
                 start: 575,
                 rows: 4,
@@ -500,6 +625,7 @@ mod tests {
             Metadata::build(
                 &layout,
                 &[Sequence {
+                    call_end: None,
                     slot: 2,
                     start: 0,
                     rows: 65,
@@ -517,6 +643,7 @@ mod tests {
             Metadata::build(
                 &layout,
                 &[Sequence {
+                    call_end: None,
                     slot: 2,
                     start: 0,
                     rows: 1,
@@ -535,12 +662,14 @@ mod tests {
             &layout,
             &[
                 Sequence {
+                    call_end: None,
                     slot: 0,
                     start: 10,
                     rows: 100,
                     pages: &a,
                 },
                 Sequence {
+                    call_end: None,
                     slot: 2,
                     start: 511,
                     rows: 70,

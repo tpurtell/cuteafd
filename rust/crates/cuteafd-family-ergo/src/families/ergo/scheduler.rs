@@ -76,7 +76,7 @@ pub trait Execution<'a> {
     fn verify_bucket_rows(&self, rows: usize) -> usize;
     fn verify_explore_bucket(&self, rows: usize) -> Option<usize>;
     fn coverage(&self) -> Option<std::rc::Rc<crate::shared::decode_graph::census::LaunchCoverage>>;
-    fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()>;
+    fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32], end: usize) -> Result<()>;
     fn attention(&mut self, layer: usize, unit: &Unit) -> Result<()>;
     fn local_ffn(&mut self, layer: usize, unit: &Unit) -> Result<()>;
     fn send_experts(&mut self, layer: usize, unit: &Unit) -> Result<Self::Ticket>;
@@ -266,7 +266,8 @@ impl<'a, E: Execution<'a>> PrefillHooks for Hooks<'a, '_, '_, '_, E> {
     }
     fn begin_unit(&mut self, unit: &Unit) -> Result<()> {
         self.execution
-            .begin_prefill_unit(unit, self.placement, &self.tokens[unit.rows.clone()])
+            .begin_prefill_unit(unit, self.placement, &self.tokens[unit.rows.clone()],
+                self.placement.len.checked_add(self.tokens.len()).context("Ergo prefill end overflow")?)
     }
     fn attention(&mut self, layer: usize, unit: &Unit) -> Result<()> {
         self.execution.attention(layer, unit)
@@ -1293,7 +1294,7 @@ mod tests {
         ) -> Option<std::rc::Rc<crate::shared::decode_graph::census::LaunchCoverage>> {
             None
         }
-        fn begin_prefill_unit(&mut self, _: &Unit, _: &Placement, _: &[u32]) -> Result<()> {
+        fn begin_prefill_unit(&mut self, _: &Unit, _: &Placement, _: &[u32], _: usize) -> Result<()> {
             unreachable!()
         }
         fn attention(&mut self, _: usize, _: &Unit) -> Result<()> {
@@ -1555,7 +1556,7 @@ mod tests {
         fn verify_bucket_rows(&self, rows: usize) -> usize { rows }
         fn verify_explore_bucket(&self, _: usize) -> Option<usize> { None }
         fn coverage(&self) -> Option<std::rc::Rc<crate::shared::decode_graph::census::LaunchCoverage>> { None }
-        fn begin_prefill_unit(&mut self, _: &Unit, _: &Placement, _: &[u32]) -> Result<()> { unreachable!() }
+        fn begin_prefill_unit(&mut self, _: &Unit, _: &Placement, _: &[u32], _: usize) -> Result<()> { unreachable!() }
         fn attention(&mut self, _: usize, _: &Unit) -> Result<()> { unreachable!() }
         fn local_ffn(&mut self, _: usize, _: &Unit) -> Result<()> { unreachable!() }
         fn send_experts(&mut self, _: usize, _: &Unit) -> Result<()> { unreachable!() }

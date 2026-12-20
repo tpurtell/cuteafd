@@ -1026,7 +1026,7 @@ pub(super) fn with_runtime<T>(
         decode_rows: decode as usize,
         host_prefix_bytes: admitted.host.prefix_bytes,
     };
-    let step = fit::step_tables(unit, shape.decode_rows, context as u64, waves)?;
+    let step = fit::step_tables(unit, shape.decode_rows, context as u64, waves, &cache)?;
     let policies = admitted.graph_policies.clone();
     on_admitted(
         &library,

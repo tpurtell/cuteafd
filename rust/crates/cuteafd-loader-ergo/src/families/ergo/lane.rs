@@ -9,6 +9,7 @@ pub struct StepTables {
     pub decode_rows: usize,
     pub stride: usize,
     pub waves: usize,
+    pub staging: Option<cuteafd_core::BmsStaging>,
 }
 
 pub const STEP_PLANES: [&str; 6] = [
@@ -39,6 +40,7 @@ impl StepTables {
             decode_rows,
             stride,
             waves,
+            staging: None,
         })
     }
 
@@ -67,6 +69,7 @@ impl StepTables {
             .iter()
             .copied()
             .zip(extents)
+            .chain(self.staging.map(|_| ("staging_slots", rows * 4)))
             .chain(decode.then_some((STEP_HEADER_PLANE, STEP_HEADER_BYTES)))
             .map(|(name, bytes)| {
                 let plane = (name, at, bytes);
