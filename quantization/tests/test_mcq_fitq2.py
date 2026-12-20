@@ -3,6 +3,7 @@
 These tests hand the writer synthetic ``LinearRecord``s in 2.0 layout (random streams, which every code decodes) and
 check what lands on disk; the pinned fork's 2.0 decoder (C2 #1035) decodes them as MCQ's reference does.
 """
+import dataclasses
 import hashlib
 import re
 import json
@@ -240,6 +241,57 @@ def test_package_end_to_end(tmp_path):
         length = struct.unpack("<Q", raw[:8])[0]
         assert (8 + length) % 256 == 0 and len(raw) % 16384 == 0
         assert len(raw[8:8 + length]) - len(raw[8:8 + length].rstrip(b" ")) < 256
+
+
+# #1053 ticket (a): run 2's 1.5 bpw layer (fq1p25 + fq1p75 + fq2) in one layer, an expert whose FC1 and FC2 differ,
+# a low + standard pair layer and a flat low layer. The Rust planner, pricing and binder read the checked-in copy.
+THREE_CODE_LAYERS = (
+    (("fq1p25", "fq1p25"), ("fq1p75", "fq1p75"), ("fq2", "fq2"), ("fq2", "fq1p75")),
+    (("fq1p25", "fq1p25"), ("fq2", "fq2"), ("fq1p25", "fq1p25"), ("fq2", "fq2")),
+    (("fq1p25", "fq1p25"),) * 4,
+)
+THREE_CODE_FIXTURE = ROOT / "rust/crates/cuteafd-loader-placement/tests/fixtures/fitq2_writer_3code"
+THREE_CODE_FILES = ("config.json", "fitq_manifest.json", "model.safetensors.index.json", "cuteafd.json")
+
+
+def three_code_package(tmp_path):
+    """Write the tiny 3-code Qwen4-like package through the real plan and writer, and return its directory and the
+    shard headers the Rust fixture rebuilds its shards from."""
+    rows = items(layers=len(THREE_CODE_LAYERS), experts=len(THREE_CODE_LAYERS[0]))
+    for i, row in enumerate(rows):
+        if isinstance(row, Linear) and ".mlp.experts." in row.name:
+            layer, rest = row.name.removeprefix("model.layers.").split(".mlp.experts.")
+            expert, part = rest.split(".")[:2]
+            fc1, fc2 = THREE_CODE_LAYERS[int(layer)][int(expert)]
+            rows[i] = dataclasses.replace(row, code=fc2 if part == "down_proj" else fc1)
+    plan = fitq2.Plan(rows, names=NAMES, model_type="qwen4_moe", min_bytes=1, max_bytes=200_000)
+    output, _, _ = write(tmp_path, plan, directory="three-code")
+    shard_headers = {}
+    for name in plan.files:
+        raw = (output / name).read_bytes()
+        length = struct.unpack("<Q", raw[:8])[0]
+        shard_headers[name] = dict(bytes=len(raw), data_offset=8 + length, header=raw[8:8 + length].decode("ascii"))
+    return output, (json.dumps(shard_headers, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+
+
+def test_three_code_rust_fixture_is_in_sync(tmp_path):
+    """The Rust fixture is this writer's output byte for byte (regenerate with ``CUTEAFD_REGEN_FIXTURES=1``)."""
+    output, shard_headers = three_code_package(tmp_path)
+    report = fitq2_verify.verify(output)
+    assert report["status"] == "passed" and report["codes"] == ["fq1p25", "fq1p75", "fq2", "fq6"]
+    manifest = json.loads((output / fitq2.MANIFEST).read_text())
+    codes = {name: rec["code"] for name, rec in manifest["tensors"].items() if rec["kind"] == "packed"}
+    assert {codes[f"model.layers.0.mlp.experts.{e}.down_proj.weight"] for e in range(4)} == {"fq1p25", "fq1p75", "fq2"}
+    assert codes["model.layers.0.mlp.experts.3.up_proj.weight"] == "fq2"
+    assert codes["model.layers.0.mlp.experts.3.down_proj.weight"] == "fq1p75"
+    if os.environ.get("CUTEAFD_REGEN_FIXTURES") == "1":
+        THREE_CODE_FIXTURE.mkdir(parents=True, exist_ok=True)
+        for name in THREE_CODE_FILES:
+            (THREE_CODE_FIXTURE / name).write_bytes((output / name).read_bytes())
+        (THREE_CODE_FIXTURE / "shard_headers.json").write_bytes(shard_headers)
+    for name in THREE_CODE_FILES:
+        assert (output / name).read_bytes() == (THREE_CODE_FIXTURE / name).read_bytes(), f"{name} drifted"
+    assert shard_headers == (THREE_CODE_FIXTURE / "shard_headers.json").read_bytes(), "shard_headers.json drifted"
 
 
 @pytest.mark.parametrize("code", sorted(fitq2.CODES))

@@ -53,7 +53,7 @@ use cuteafd_core::{
 use cuteafd_loader_io::formats::{
     dense_trellis::TrellisSide,
     exl3_storage::{
-        bits_tag, fitq_routed_code, fitq_srow_header_bytes, tier_tag, trellis_bytes, trellis_width,
+        bits_tag, fitq_routed_code, fitq_srow_header_bytes, tier_tag, tile_bytes, trellis_bytes, trellis_width,
         Exl3Codebook, FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K4P5, FITQ_Q3K5,
         FITQ_Q4K6,
     },
@@ -144,10 +144,15 @@ pub fn resolve_routed_pair(codes: &BTreeSet<usize>) -> Result<[usize; 2]> {
     }
     ensure!(
         codes.len() <= 2,
-        "Qwen4 MoE FITQ 2.0 checkpoint uses {} routed codes ({:?}); 3+ routed codes per \
-         checkpoint are refused fail-closed until #1053 general multi-code routed kernels land",
+        "Qwen4 MoE FITQ 2.0 checkpoint uses {} routed codes ({}); no routed kernel program decodes \
+         3+ codes yet (#1053 slot kernels), so this package can be planned and priced by the shared \
+         FITQ 2.0 planner but not served",
         codes.len(),
-        codes
+        {
+            let mut by_width: Vec<usize> = codes.iter().copied().collect();
+            by_width.sort_by_key(|&code| (tile_bytes(code), code));
+            by_width.into_iter().map(bits_tag).collect::<Vec<_>>().join(" + ")
+        }
     );
     let list: Vec<usize> = codes.iter().copied().collect();
     if list.len() == 1 {
@@ -177,6 +182,17 @@ pub fn resolve_routed_pair(codes: &BTreeSet<usize>) -> Result<[usize; 2]> {
                 bits_tag(b)
             )
         })
+}
+
+/// The routed tier with the largest 16x16 tile, which sizes the largest single trellis read.
+/// Code markers are not ordered by size (`fq2p5` = 10325 is narrower than `fq3p5` = 10235, and
+/// `fq4` = 4 is wider than `fq3` = 2030), so compare tile bytes, never marker numbers.
+pub fn widest_routed_code(tiers: &[usize]) -> Result<usize> {
+    tiers
+        .iter()
+        .copied()
+        .max_by_key(|&code| tile_bytes(code))
+        .context("Qwen4 MoE FITQ 2.0 routed layer has no tiers")
 }
 
 /// On-disk EXL3 routed package directory name (`exl3-qwen4moe-k<tag>-fitq`).
@@ -1808,7 +1824,7 @@ impl Qwen4Fitq2MemoryTable {
                     };
                     regions.push((name, arena_bytes));
                     // Largest single trellis slice read during direct mount staging.
-                    let max_code = catalog.routed_pair[0].max(catalog.routed_pair[1]);
+                    let max_code = widest_routed_code(&catalog.routed_pair)?;
                     let one_proj = trellis_bytes(catalog.geometry.hidden, part.width, max_code) as u64;
                     max_layer_stream_bytes = max_layer_stream_bytes.max(one_proj);
                 }
@@ -3913,6 +3929,33 @@ mod tests {
         let three: BTreeSet<usize> = [FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K4P5].into_iter().collect();
         let err = resolve_routed_pair(&three).unwrap_err().to_string();
         assert!(err.contains("#1053"), "{err}");
+        // Run 2's 1.5 bpw layer names its low codes; low flats and low pairs have no exported program yet.
+        use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ0P5, FITQ_FQ1, FITQ_FQ1P25, FITQ_FQ1P75};
+        let run2: BTreeSet<usize> = [FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2].into_iter().collect();
+        let err = resolve_routed_pair(&run2).unwrap_err().to_string();
+        assert!(err.contains("#1053") && err.contains("fq1p25 + fq1p75 + fq2"), "{err}");
+        for low in [vec![FITQ_FQ1P25], vec![FITQ_FQ0P5], vec![FITQ_FQ0P5, FITQ_FQ1]] {
+            assert!(resolve_routed_pair(&low.into_iter().collect()).is_err());
+        }
+        Ok(())
+    }
+
+    /// The largest trellis read is the widest tile, not the largest marker number (the bug was
+    /// `routed_pair[0].max(routed_pair[1])`, which picked fq2p5 = 10325 over fq3p5 = 10235).
+    #[test]
+    fn widest_routed_code_compares_tile_bytes_not_markers() -> Result<()> {
+        assert_eq!(widest_routed_code(&QWEN4_FITQ2_3BPW_PAIR)?, FITQ_Q2K3P5);
+        assert_eq!(widest_routed_code(&[FITQ_Q3K2P5, FITQ_Q2K3P5])?, FITQ_Q2K3P5);
+        assert_eq!(widest_routed_code(&[FITQ_FQ3, 4])?, 4);
+        assert_eq!(widest_routed_code(&[4, FITQ_Q3K5])?, FITQ_Q3K5);
+        assert_eq!(widest_routed_code(&[4, FITQ_Q4K6])?, FITQ_Q4K6);
+        use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ1P25, FITQ_FQ1P75};
+        assert_eq!(widest_routed_code(&[FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2])?, FITQ_FQ2);
+        for pair in cuteafd_ffi::FITQ_ROUTED_PAIRS {
+            let widest = widest_routed_code(pair)?;
+            assert!(pair.iter().all(|&code| tile_bytes(code) <= tile_bytes(widest)), "{pair:?}");
+        }
+        assert!(widest_routed_code(&[]).is_err());
         Ok(())
     }
 

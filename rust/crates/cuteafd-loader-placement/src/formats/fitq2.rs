@@ -229,25 +229,28 @@ impl RoutedWordTransform {
     }
 }
 
-/// Resolve the ordered two-tier routed decoder pair for a set of FITQ 2.0 markers.
+/// Most distinct FITQ 2.0 codes one routed layer may plan (the slot ABI's four slots, #1053).
+pub const FITQ2_MAX_ROUTED_TIERS: usize = 4;
+
+/// Resolve the ordered routed decoder tiers for one layer's set of FITQ 2.0 markers.
 ///
-/// - When the layer contains only standard `fq2..fq6` codes, preserves the existing
-///   `fitq_decoder_pair` rules (including 1-bit-apart spacing).
-/// - When the layer includes any sub-2-bit low code (`20050..20175`, `#1051`/`#1052`),
-///   lifts the 1-bit-apart restriction so any low code may pair with any routed FITQ 2.0
-///   code (e.g. `fq0p5+fq2`, `fq0p75+fq3`, `fq1+fq2p5`, `fq1p25+fq3`, `fq1p5+fq4`),
-///   ordered ascending by tile width.
-pub fn fitq2_routed_pair(codes: &BTreeSet<usize>) -> Result<[usize; 2]> {
+/// - One or two standard `fq2..fq6` codes keep the exported `fitq_decoder_pair` rules (including
+///   1-bit-apart spacing and the canonical empty sibling of a flat layer).
+/// - One or two codes including a sub-2-bit low code (`20050..20175`, `#1051`/`#1052`) lift the
+///   1-bit-apart restriction and order ascending by tile bytes; a single low code is the canonical
+///   flat form `[x, x]`.
+/// - Three or four codes (#1053) extend the same ascending tile-byte order. They plan and price,
+///   but no routed kernel decodes them yet: the EXL3 executor refuses such layers at bind.
+pub fn fitq2_routed_tiers(codes: &BTreeSet<usize>) -> Result<Vec<usize>> {
     ensure!(
-        !codes.is_empty() && codes.len() <= 2,
-        "FITQ 2.0 routed layers support 1 or 2 distinct codes (got {:?})",
-        codes
+        !codes.is_empty() && codes.len() <= FITQ2_MAX_ROUTED_TIERS,
+        "FITQ 2.0 routed layers support 1 to {FITQ2_MAX_ROUTED_TIERS} distinct codes (got {codes:?})"
     );
     let has_low = codes
         .iter()
         .any(|&c| u32::try_from(c).is_ok_and(is_low_fitq2_marker));
-    if !has_low {
-        return fitq_decoder_pair(codes, Exl3Codebook::FitqF32);
+    if codes.len() <= 2 && !has_low {
+        return Ok(fitq_decoder_pair(codes, Exl3Codebook::FitqF32)?.to_vec());
     }
     let mut ordered = Vec::with_capacity(codes.len());
     for &c in codes {
@@ -262,9 +265,8 @@ pub fn fitq2_routed_pair(codes: &BTreeSet<usize>) -> Result<[usize; 2]> {
     }
     ordered.sort_unstable();
     Ok(match ordered.as_slice() {
-        [(_, only)] => [*only, *only],
-        [(_, lo), (_, hi)] => [*lo, *hi],
-        _ => unreachable!(),
+        [(_, only)] => vec![*only, *only],
+        _ => ordered.into_iter().map(|(_, code)| code).collect(),
     })
 }
 
@@ -1138,8 +1140,7 @@ pub fn plan_routed_layer_staging_ep(
     let expert_start = ep_rank * experts;
     let expert_end = expert_start + experts;
 
-    let pair = fitq2_routed_pair(&codes_seen)?;
-    let tiers_markers: Vec<usize> = pair.to_vec();
+    let tiers_markers = fitq2_routed_tiers(&codes_seen)?;
 
     let mut parsed_experts = Vec::with_capacity(experts);
     let mut expected_gated: Option<bool> = None;
@@ -2050,7 +2051,7 @@ fn inspect(
     }
     for layer in result.values_mut() {
         layer.codes.sort_by_key(|k| trellis_width(*k));
-        let _pair = fitq2_routed_pair(&layer.codes.iter().copied().collect())?;
+        fitq2_routed_tiers(&layer.codes.iter().copied().collect())?;
     }
     members.sort_unstable_by_key(|(shard, p, _)| (*shard, p.byte_offset));
     for (shard, part, code) in members {
@@ -2430,25 +2431,46 @@ mod tests {
             (FITQ2_FQ0P5_MARKER as usize, FITQ_Q4K6),
         ] {
             let set = BTreeSet::from([hi, lo]);
-            assert_eq!(fitq2_routed_pair(&set)?, [lo, hi]);
+            assert_eq!(fitq2_routed_tiers(&set)?, [lo, hi]);
             assert_eq!(
                 RoutedWordTransform::from_marker(lo as u32)?,
                 RoutedWordTransform::Planar
             );
         }
-        // Single low code resolves cleanly.
+        // Single low code resolves to the canonical flat form.
         assert_eq!(
-            fitq2_routed_pair(&BTreeSet::from([FITQ2_FQ1P25_MARKER as usize]))?,
+            fitq2_routed_tiers(&BTreeSet::from([FITQ2_FQ1P25_MARKER as usize]))?,
             [FITQ2_FQ1P25_MARKER as usize, FITQ2_FQ1P25_MARKER as usize]
         );
-        // Three codes or unsupported non-low wide gap (fq2 + fq4) still refuse.
-        assert!(fitq2_routed_pair(&BTreeSet::from([
-            FITQ2_FQ0P5_MARKER as usize,
-            FITQ_FQ2,
-            FITQ_FQ3
-        ]))
-        .is_err());
-        assert!(fitq2_routed_pair(&BTreeSet::from([FITQ_FQ2, 4])).is_err());
+        // Unsupported non-low wide gap (fq2 + fq4) still refuses; standard pairs and flats keep
+        // their exported decoder pair exactly.
+        assert!(fitq2_routed_tiers(&BTreeSet::from([FITQ_FQ2, 4])).is_err());
+        assert_eq!(fitq2_routed_tiers(&BTreeSet::from([FITQ_FQ3, FITQ_FQ2]))?, [FITQ_FQ2, FITQ_FQ3]);
+        assert_eq!(fitq2_routed_tiers(&BTreeSet::from([FITQ_FQ2]))?, [FITQ_FQ2, FITQ_FQ3]);
+        assert_eq!(fitq2_routed_tiers(&BTreeSet::from([FITQ_Q4K6, 4]))?, [4, FITQ_Q4K6]);
+        Ok(())
+    }
+
+    /// #1053: three and four codes per layer plan in ascending tile bytes (run 2's
+    /// fq1p25 + fq1p75 + fq2; the design's T4 and T5 sets); five codes, plain8 and unknown markers refuse.
+    #[test]
+    fn three_and_four_code_layers_order_by_tile_bytes() -> Result<()> {
+        use cuteafd_loader_io::formats::exl3_storage::{
+            FITQ_FQ0P5, FITQ_FQ0P75, FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5,
+            FITQ_Q4K6,
+        };
+        let tiers = |codes: &[usize]| fitq2_routed_tiers(&codes.iter().copied().collect());
+        assert_eq!(tiers(&[FITQ_FQ2, FITQ_FQ1P75, FITQ_FQ1P25])?, [FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2]);
+        assert_eq!(tiers(&[4, FITQ_FQ2, FITQ_FQ0P75])?, [FITQ_FQ0P75, FITQ_FQ2, 4]);
+        assert_eq!(tiers(&[FITQ_FQ3, FITQ_FQ2, FITQ_FQ1P25, FITQ_FQ0P5])?,
+            [FITQ_FQ0P5, FITQ_FQ1P25, FITQ_FQ2, FITQ_FQ3]);
+        // Marker order is not tile order: fq2p5 (10325, 80 B) sorts before fq3p5 (10235, 112 B).
+        assert_eq!(tiers(&[FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_FQ2])?, [FITQ_FQ2, FITQ_Q3K2P5, FITQ_Q2K3P5]);
+        assert_eq!(tiers(&[FITQ_FQ1P75, FITQ_FQ3, FITQ_Q4K6])?, [FITQ_FQ1P75, FITQ_FQ3, FITQ_Q4K6]);
+        assert!(tiers(&[FITQ_FQ0P5, FITQ_FQ0P75, FITQ_FQ1P25, FITQ_FQ2, FITQ_FQ3]).is_err());
+        assert!(tiers(&[FITQ_FQ1P25, FITQ_FQ2, 8]).is_err());
+        assert!(tiers(&[FITQ_FQ1P25, FITQ_FQ2, 20_200]).is_err());
+        assert!(tiers(&[]).is_err());
         Ok(())
     }
 

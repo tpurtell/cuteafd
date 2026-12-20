@@ -372,8 +372,12 @@ pub(crate) fn fitq_decoder_pair(keys: &BTreeSet<usize>, book: cuteafd_loader_io:
             ensure!(candidates.next().is_none(), "ambiguous FITQ routed marker set {keys:?}");
             pair
         }
-        _ => anyhow::bail!(
-            "unsupported or ambiguous FITQ routed marker set {keys:?}: expected one exported decoder pair"
+        0 => anyhow::bail!("empty FITQ routed marker set: expected one exported decoder pair"),
+        codes => anyhow::bail!(
+            "FITQ routed marker set {keys:?} uses {codes} codes ({}): exported decoder programs carry \
+             2 tiers, and 3+ codes per layer need the #1053 slot kernels",
+            keys.iter().map(|&key| cuteafd_loader_io::formats::exl3_storage::bits_tag(key))
+                .collect::<Vec<_>>().join(" + ")
         ),
     };
     ensure!(

@@ -423,6 +423,39 @@ mod tests {
         plan::checkpoint::Checkpoint,
     };
 
+    /// #1053 ticket (a): Inventory prices the real writer's 3-code package per layer (run 2's
+    /// fq1p25 + fq1p75 + fq2, a low pair and a flat low layer); the executor refuses the 3-code layer at bind.
+    #[test]
+    fn inventory_prices_the_writer_three_code_package() -> anyhow::Result<()> {
+        use cuteafd_loader_io::formats::exl3_storage::{tile_bytes, FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2};
+        use cuteafd_loader_placement::plan::checkpoint::CoreView;
+        let dir = tempfile::tempdir()?;
+        cuteafd_loader_placement::formats::fitq2_writer_fixture::materialize_fitq2_writer_3code(dir.path())?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        for (sparks, world) in [(0, 1), (2, 2)] {
+            let options = PlanOptions {
+                placement: crate::plan::ExpertPlacement::from_spark_ranks(sparks),
+                ..Default::default()
+            };
+            let inventory = inventory(&view, &options, None)?;
+            assert_eq!((inventory.routed_tp, inventory.routed_ep), (world, 1));
+            assert_eq!(inventory.routed_codes["model.layers.0.mlp"], [FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2]);
+            assert_eq!(inventory.routed_codes["model.layers.1.mlp"], [FITQ_FQ1P25, FITQ_FQ2]);
+            assert_eq!(inventory.routed_codes["model.layers.2.mlp"], [FITQ_FQ1P25]);
+            // 256 / world tiles per rank of a 256 x 256 matrix; layer 0 FC1 codes fq1p25/fq1p75/fq2/fq2,
+            // FC2 fq1p25/fq1p75/fq2/fq1p75.
+            let tiles = |fc1: &[usize], fc2: &[usize]| -> u64 {
+                (256 / world * (fc1.iter().map(|&c| 2 * tile_bytes(c)).sum::<usize>()
+                    + fc2.iter().map(|&c| tile_bytes(c)).sum::<usize>())) as u64
+            };
+            let (a, b, c) = (FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2);
+            assert_eq!(inventory.routed_per_rank["model.layers.0.mlp"].tiles, tiles(&[a, b, c, c], &[a, b, c, b]));
+            assert_eq!(inventory.routed_per_rank["model.layers.1.mlp"].tiles, tiles(&[a, c, a, c], &[a, c, a, c]));
+            assert_eq!(inventory.routed_per_rank["model.layers.2.mlp"].tiles, tiles(&[a; 4], &[a; 4]));
+        }
+        Ok(())
+    }
+
     #[derive(Clone, Copy)]
     enum LayoutMode {
         Solved,

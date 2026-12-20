@@ -82,6 +82,12 @@ impl Exl3Codebook {
             (Self::Fitq, 4) => "fitq_t4",
             (Self::Fitq, 8) => "fitq_plain8",
             (Self::Fitq, FITQ_Q4K6) => "fitq_q4k6",
+            (Self::Fitq, FITQ_FQ0P5) => "fitq_fq0p5",
+            (Self::Fitq, FITQ_FQ0P75) => "fitq_fq0p75",
+            (Self::Fitq, FITQ_FQ1) => "fitq_fq1",
+            (Self::Fitq, FITQ_FQ1P25) => "fitq_fq1p25",
+            (Self::Fitq, FITQ_FQ1P5) => "fitq_fq1p5",
+            (Self::Fitq, FITQ_FQ1P75) => "fitq_fq1p75",
             _ => self.marker(),
         }
     }
@@ -183,6 +189,21 @@ pub(super) const FITQ_STREAMS: [usize; 7] =
     [FITQ_FQ2, FITQ_FQ3, FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5];
 /// The 96-int16 tile code uses a constant unit in the kernel.
 pub const FITQ_Q4K6: usize = 1046;
+/// FITQ 2.0 codes below 2 bits (#1051/#1052): marker `20000 + 100K`, `16 K` int16 per tile,
+/// planar coarse rings and the Q row-scale header like the half-step codes.
+pub const FITQ_FQ0P5: usize = super::fitq2::FITQ2_FQ0P5_MARKER as usize;
+pub const FITQ_FQ0P75: usize = super::fitq2::FITQ2_FQ0P75_MARKER as usize;
+pub const FITQ_FQ1: usize = super::fitq2::FITQ2_FQ1_MARKER as usize;
+pub const FITQ_FQ1P25: usize = super::fitq2::FITQ2_FQ1P25_MARKER as usize;
+pub const FITQ_FQ1P5: usize = super::fitq2::FITQ2_FQ1P5_MARKER as usize;
+pub const FITQ_FQ1P75: usize = super::fitq2::FITQ2_FQ1P75_MARKER as usize;
+pub const FITQ_LOW_CODES: [usize; 6] =
+    [FITQ_FQ0P5, FITQ_FQ0P75, FITQ_FQ1, FITQ_FQ1P25, FITQ_FQ1P5, FITQ_FQ1P75];
+
+/// Whether `bits` is one of the six FITQ 2.0 codes below 2 bits.
+pub const fn fitq_low_code(bits: usize) -> bool {
+    matches!(bits, FITQ_FQ0P5 | FITQ_FQ0P75 | FITQ_FQ1 | FITQ_FQ1P25 | FITQ_FQ1P5 | FITQ_FQ1P75)
+}
 /// Mixed half-step FITQp pair (2.5 + 3.5 = 2.75 bpw effective, e.g. NemoChonk Flash FITQp-K2.75-MC).
 pub const FITQ_Q3K2P5_Q2K3P5_TIERS: [usize; 2] = [FITQ_Q3K2P5, FITQ_Q2K3P5];
 
@@ -231,6 +252,13 @@ pub const fn fitq_fixed_factor(bits: usize) -> Option<u32> {
         FITQ_Q2K3P5 => 0x3e14_f4b8,
         FITQ_Q3K4P5 => 0x3dfc_e181,
         FITQ_Q3K5 => 0x3d07_3d59,
+        // Codes below 2 bits (#1052): SparkInfer `fitq_q_default_unit`.
+        FITQ_FQ0P5 => 0x3f40_bff2,
+        FITQ_FQ0P75 => 0x3fa4_3882,
+        FITQ_FQ1 => 0x3e56_958a,
+        FITQ_FQ1P25 => 0x3e18_ad25,
+        FITQ_FQ1P5 => 0x3e19_eed5,
+        FITQ_FQ1P75 => 0x3e24_ed9b,
         _ => return None,
     };
     Some((f32::from_bits(unit) * 0.5).to_bits())
@@ -252,6 +280,8 @@ pub const fn trellis_width(bits: usize) -> usize {
         FITQ_Q3K4P5 => 72,
         FITQ_Q3K5 => 80,
         FITQ_Q3K5P5 => 88,
+        // 16 x K for marker 20000 + 100K: 8, 12, 16, 20, 24, 28 (16 to 56 bytes a tile).
+        _ if fitq_low_code(bits) => 16 * (bits - 20_000) / 100,
         _ if fitq_shares_width(bits) => 16 * (bits % 10),
         _ => 16 * bits,
     }
@@ -294,7 +324,9 @@ pub fn bits_per_weight(bits: usize) -> f64 {
 /// A width key as a package and label tag: `2p5` for half-rate K=2.5, `fq2` for FITQ marker 2020,
 /// `q4k6` for the second 6-bit code, the integer otherwise.
 pub fn bits_tag(bits: usize) -> String {
-    if FITQ_STREAMS.contains(&bits) { Exl3Codebook::Fitq.native_name(bits).trim_start_matches("fitq_").into() }
+    if FITQ_STREAMS.contains(&bits) || fitq_low_code(bits) {
+        Exl3Codebook::Fitq.native_name(bits).trim_start_matches("fitq_").into()
+    }
     else if bits == EXL3_K2P5 { "2p5".into() }
     else if fitq_shares_width(bits) { format!("q{}k{}", bits / 10 % 10, bits % 10) }
     else { bits.to_string() }
@@ -303,7 +335,9 @@ pub fn bits_tag(bits: usize) -> String {
 /// Whether a JSON `bits_per_weight` (or base `bits`) declares the width key `bits`: the
 /// numeric rate, independent of the code id.
 pub fn declares_bits(value: &Value, bits: usize) -> bool {
-    if FITQ_STREAMS.contains(&bits) || bits == EXL3_K2P5 { value.as_f64() == Some(bits_per_weight(bits)) }
+    if FITQ_STREAMS.contains(&bits) || fitq_low_code(bits) || bits == EXL3_K2P5 {
+        value.as_f64() == Some(bits_per_weight(bits))
+    }
     else if fitq_shares_width(bits) { value.as_u64() == Some((bits % 10) as u64) }
     else { value.as_u64() == Some(bits as u64) }
 }
@@ -1086,6 +1120,32 @@ mod tests {
             header(&format!("{stem}.svh"), DType::F16, &[n]),
             header(&format!("{stem}.mcg"), DType::I32, mcg),
         ]
+    }
+
+    /// The six FITQ 2.0 codes below 2 bits (#1052) size, name and header like SparkInfer's
+    /// `FITQ_LOW_LAYOUTS` / `fitq_q_default_unit`: 8 x K words a tile, a 16-byte Q row-scale header.
+    #[test]
+    fn fitq_low_codes_have_tile_bytes_tags_and_a_unit_header() {
+        let expected = [(FITQ_FQ0P5, "fq0p5", 0.5, 16usize, 0x3f40_bff2u32), (FITQ_FQ0P75, "fq0p75", 0.75, 24, 0x3fa4_3882),
+            (FITQ_FQ1, "fq1", 1.0, 32, 0x3e56_958a), (FITQ_FQ1P25, "fq1p25", 1.25, 40, 0x3e18_ad25),
+            (FITQ_FQ1P5, "fq1p5", 1.5, 48, 0x3e19_eed5), (FITQ_FQ1P75, "fq1p75", 1.75, 56, 0x3e24_ed9b)];
+        assert_eq!(expected.map(|row| row.0), FITQ_LOW_CODES);
+        for (marker, tag, bpw, bytes, unit) in expected {
+            assert!(fitq_low_code(marker) && fitq_routed_code(marker) && Exl3Codebook::FitqF32.supports_routed_code(marker));
+            assert_eq!(tile_bytes(marker), bytes, "{tag}");
+            assert_eq!(Some(bytes), super::super::fitq2::fitq2_marker_tile_bytes(marker as u32), "{tag}");
+            assert_eq!(trellis_bytes(256, 128, marker), 16 * 8 * bytes, "{tag}");
+            assert_eq!(bits_per_weight(marker), bpw, "{tag}");
+            assert_eq!(bits_tag(marker), tag);
+            assert_eq!(Exl3Codebook::Fitq.native_name(marker), format!("fitq_{tag}"));
+            assert!(declares_bits(&serde_json::json!(bpw), marker) && !declares_bits(&serde_json::json!(2.0), marker));
+            assert_eq!(fitq_srow_header_bytes(marker), FITQ_Q_SROW_HEADER_BYTES, "{tag}");
+            assert_eq!(fitq_fixed_factor(marker), Some((f32::from_bits(unit) * 0.5).to_bits()), "{tag}");
+        }
+        assert_eq!(tier_tag(&[FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2]), "fq1p25fq1p75fq2");
+        // Integer EXL3 keys and the K2.5 key keep their meaning.
+        assert!(!fitq_low_code(1) && !fitq_low_code(EXL3_K2P5) && !fitq_low_code(FITQ_FQ2));
+        assert_eq!((tile_bytes(1), tile_bytes(2), bits_tag(3)), (32, 64, "3".into()));
     }
 
     #[test]

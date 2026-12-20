@@ -117,6 +117,14 @@ struct Descriptor {
 // SparkInfer program markers. The tile_bytes test checks the EXL3 storage mapping.
 fn code(name: &str) -> Result<(u32, usize, u32)> {
     Ok(match name {
+        // Codes below 2 bits (#1051/#1052): planar coarse rings, 8 x bits words per tile, units from
+        // SparkInfer `fitq2_lowbit.FITQ2_LOW_CODES` (FORMAT_2_DEV section 2).
+        "fq0p5" => (FITQ2_FQ0P5_MARKER, 4, 0x3f40bff2),
+        "fq0p75" => (FITQ2_FQ0P75_MARKER, 6, 0x3fa43882),
+        "fq1" => (FITQ2_FQ1_MARKER, 8, 0x3e56958a),
+        "fq1p25" => (FITQ2_FQ1P25_MARKER, 10, 0x3e18ad25),
+        "fq1p5" => (FITQ2_FQ1P5_MARKER, 12, 0x3e19eed5),
+        "fq1p75" => (FITQ2_FQ1P75_MARKER, 14, 0x3e24ed9b),
         "fq2" => (2020, 16, 0x3e004030),
         "fq2p5" => (10325, 20, 0x3e05617a),
         "fq3" => (2030, 24, 0x3e18a01c),

@@ -791,6 +791,7 @@ impl Manifest {
     fn validate_residency(&self, layout: &cuteafd_loader_placement::V41Exl3Residency,
         geometry: cuteafd_core::ExpertGeometry) -> Result<()> {
         ensure!(!layout.ergo_unit_major, "Ergo exact unit-major weights require the Ergo rank program, not the legacy EXL3 executor");
+        refuse_multi_code_fitq(layout)?;
         self.validate_native_contract()?;
         let fc2_dtype = self.fc2_dtype()?;
         if geometry.family() == Some("ergo") {
@@ -1280,6 +1281,23 @@ struct Table {
     fc2_rows: Option<usize>,
     inputs: Vec<(usize, usize)>,
 }
+/// FITQ 2.0 layers with 3 or 4 routed codes plan and price (the shared planner's ordered tiers),
+/// but no routed kernel decodes them until the #1053 slot kernels land: binding refuses them here,
+/// naming the codes, before any export/residency comparison.
+fn refuse_multi_code_fitq(layout: &cuteafd_loader_placement::V41Exl3Residency) -> Result<()> {
+    use cuteafd_loader_io::formats::exl3_storage::bits_tag;
+    if !layout.codebook.is_fitq() || layout.tiers.len() <= 2 {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "FITQ 2.0 layer {:?} uses {} routed codes ({}): the routed kernels decode at most 2 codes per \
+         layer until the #1053 slot kernels land, so this layer cannot be bound",
+        layout.layer,
+        layout.tiers.len(),
+        layout.tiers.iter().map(|&code| bits_tag(code)).collect::<Vec<_>>().join(" + ")
+    )
+}
+
 impl Table {
     fn build(
         object: &Object,
@@ -4295,6 +4313,45 @@ mod tests {
         "descriptor_map_ptr", "global_to_combined_ptr", "topk_weights_ptr", "fc1_scratch", "fc2_scratch", "workspace",
         "intermediate_rotations_ptr", "gate_suh_ptr", "up_suh_ptr", "trellis_lut_ptr", "down_svh_ptr"];
     const SUM_SLOTS: [&str; 6] = ["fc2_ptr", "output_ptr", "topk_weights_ptr", "route_expert_ids_ptr", "expert_map_ptr", "svh_ptr"];
+
+    /// #1053 ticket (a): the real writer's 3-code package plans per layer (3 tiers, a pair, a flat
+    /// layer) and builds its residencies, but binding refuses the 3-code layer with its codes named,
+    /// before any export/residency comparison; the 1- and 2-code layers pass the refusal.
+    #[test]
+    fn three_code_fitq2_layers_plan_but_refuse_at_bind() -> Result<()> {
+        use cuteafd_loader_placement::{
+            formats::{
+                fitq2::{plan_routed_staging, ExpertTileOrder},
+                fitq2_writer_fixture::materialize_fitq2_writer_3code,
+            },
+            plan::checkpoint::{CheckpointView, CoreView},
+            V41Exl3Layer,
+        };
+        let root = tempfile::tempdir()?;
+        materialize_fitq2_writer_3code(root.path())?;
+        let view = CheckpointView::select(root.path(), CoreView::Original)?;
+        for world in [1, 2] {
+            let plan = plan_routed_staging(&view, world, world - 1, false, false, ExpertTileOrder::InputMajor)?;
+            for (layer, tiers) in [(0, 3), (1, 2), (2, 2)] {
+                let staged = &plan[&format!("model.layers.{layer}.mlp")];
+                let residency = super::super::fitq2::residency_for_fitq2_layer(V41Exl3Layer::Backbone(layer), staged)?;
+                assert_eq!(residency.tiers.len(), tiers);
+                let refused = refuse_multi_code_fitq(&residency);
+                if tiers == 2 {
+                    refused?;
+                    continue;
+                }
+                let error = format!("{:#}", refused.unwrap_err());
+                assert!(error.contains("3 routed codes (fq1p25 + fq1p75 + fq2)") && error.contains("#1053"), "{error}");
+                // Through the bind-time check, with any parsed FITQ export: the refusal comes first.
+                let error = serde_json::from_value::<Manifest>(glmf_fitq_manifest(false))?
+                    .validate_residency(&residency, cuteafd_core::expert_geometry())
+                    .unwrap_err();
+                assert!(format!("{error:#}").contains("3 routed codes (fq1p25 + fq1p75 + fq2)"), "{error:#}");
+            }
+        }
+        Ok(())
+    }
 
     fn glmf_fitq_manifest(fused: bool) -> serde_json::Value {
         let core = FUSED_CORE_SLOTS.iter().copied().take(if fused { 33 } else { 32 })

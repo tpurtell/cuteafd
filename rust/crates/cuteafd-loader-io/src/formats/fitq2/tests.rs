@@ -206,14 +206,24 @@ fn check_every_program_and_version_guard() {
         assert!(check_config(&invalid).is_err());
     }
     for name in [
-        "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6",
+        "fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4",
+        "fq4p5", "fq5", "fq5p5", "fq6",
     ] {
-        let (marker, w, _) = code(name).unwrap();
-        assert_eq!(tile_bytes(marker as usize), w * 4);
+        let (marker, w, unit) = code(name).unwrap();
+        assert_eq!(tile_bytes(marker as usize), w * 4, "{name}");
+        assert_eq!(fitq2_code_tile_bytes(name), Some(w * 4), "{name}");
+        assert_eq!(fitq2_marker_tile_bytes(marker), Some(w * 4), "{name}");
+        // The routed kernels read fp32(unit) / 2 from the Q row-scale header (#1052).
+        if let Some(factor) = crate::formats::exl3_storage::fitq_fixed_factor(marker as usize) {
+            assert_eq!(factor, (f32::from_bits(unit) * 0.5).to_bits(), "{name}");
+        }
     }
-    for name in [
-        "fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "t2", "t3", "t4", "t5", "t6",
-    ] {
+    for (name, marker) in [("fq0p5", 20050), ("fq0p75", 20075), ("fq1", 20100), ("fq1p25", 20125),
+        ("fq1p5", 20150), ("fq1p75", 20175)] {
+        assert_eq!(code(name).unwrap().0, marker);
+        assert_eq!(fitq2_low_code_marker(name).map(|(m, w)| (m, w)), Some((marker, code(name).unwrap().1)));
+    }
+    for name in ["t2", "t3", "t4", "t5", "t6", "fq7", "fq0p25"] {
         assert!(code(name).is_err(), "{name}");
     }
 }

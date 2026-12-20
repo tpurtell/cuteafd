@@ -1037,14 +1037,19 @@ mod tests {
             assert_eq!(r_flat6.tiers, [4, FITQ_Q4K6]);
             assert_eq!(r_flat6.projection_counts, vec![[0, 0, 0], [1, 1, 1]]);
 
-            // Low-bit fq1 + fq6 (exercising sub-2-bit marker acceptance on non-Q tier 0)
+            // Low-bit fq1 + fq6: codes below 2 bits are Q codes with the 16-byte unit header
+            // (SparkInfer `fitq_q_default_unit`, #1052), so tier 0 carries fp32(unit) / 2.
             let mut low = plan_routed_layer_staging(&view, "model.layers.0.mlp", 1, 0, false, false, tile_order)?;
+            let fq1 = FITQ2_FQ1_MARKER as usize;
             low.tiers[0].marker = FITQ2_FQ1_MARKER;
-            low.tiers[0].srow_header_bytes = 0;
-            low.tiers[0].srow_fixed_factor_bits = None;
+            assert!(low.tiers[0].srow_header_bytes == 0 && residency_for_fitq2_layer(V41Exl3Layer::Backbone(0), &low).is_err());
+            low.tiers[0].srow_header_bytes = FITQ_Q_SROW_HEADER_BYTES;
+            low.tiers[0].srow_fixed_factor_bits = fitq_fixed_factor(fq1);
             let r_low = residency_for_fitq2_layer(V41Exl3Layer::Backbone(0), &low)?;
-            assert_eq!(r_low.tiers, [FITQ2_FQ1_MARKER as usize, FITQ_Q4K6]);
+            assert_eq!(r_low.tiers, [fq1, FITQ_Q4K6]);
             assert_eq!(r_low.projection_counts, vec![[1, 1, 1], [1, 1, 1]]);
+            let srow = r_low.buffers.iter().find(|b| b.name == "tier0_w2_srow").unwrap();
+            assert_eq!(srow.initial_words, vec![0, 0, 0, fitq_fixed_factor(fq1).unwrap() as i32]);
         }
 
         // Fail-closed checks on corrupted staging plans.
