@@ -456,6 +456,23 @@ def collect_buffer_layouts(buffers, *, fc2_dtype: str = "fp16") -> dict:
     return layouts
 
 
+def mul1_decode_override(compute, *, sm120: bool, sm121: bool, compiler) -> dict:
+    """The two persistent kernels have distinct, mutually exclusive overrides."""
+    if not (sm120 or sm121):
+        return {}
+    if sm120:
+        if compute != (12, 0):
+            raise ValueError("SM120 persistent MUL1 routed decode requires SM120")
+        return {"_mul1_routed_decode_override": True}
+    if compute != (12, 1):
+        raise ValueError("SM121 MUL1 decode qualification requires SM121")
+    import inspect
+    key = "_sm121_mul1_routed_decode_override"
+    if key not in inspect.signature(compiler).parameters:
+        raise ValueError(f"SM121 MUL1 decode qualification requires a SparkInfer pin with {key}")
+    return {key: True}
+
+
 def export(output: Path, intermediate: int, experts: int, capacity: int,
            bits: tuple[int, ...], routing: str, topk: int = 6, output_dtype: str = "bf16",
            blocks_per_sm: int | None = None,
@@ -470,7 +487,14 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
            fitq_srow_bytes: int | None = None, ling_identity=None, fc2_dtype: str = "fp16",
            shared_fc1_rotation: bool = False, broadcast_suh: bool = False,
            mul1_routed_decode: bool = False, live_sum: bool = False, live_core: bool = False,
-           fitq_q_geometry: str | None = None) -> dict:
+           fitq_q_geometry: str | None = None, qualify_sm121_mul1_routed_decode: bool = False) -> dict:
+    if mul1_routed_decode and qualify_sm121_mul1_routed_decode:
+        raise ValueError("choose only one persistent MUL1 routed decode target")
+    persistent = mul1_routed_decode or qualify_sm121_mul1_routed_decode
+    if qualify_sm121_mul1_routed_decode and (
+            routing != "packed" or any(bit not in (2, 25, 3, 4, 5) for bit in bits)
+            or blocks_per_sm is not None or live_core or live_sum):
+        raise ValueError("SM121 MUL1 decode qualification requires packed K2..5 routes and native residency")
     validate_srow(codebook, bits, fitq_srow_bytes)
     if ling_identity is not None:
         from ling3_decode_package import LingDecodeIdentity
@@ -482,7 +506,7 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
                       swiglu_limit=swiglu_limit, codebook=codebook,
                       warp_specialized=warp_specialized, ws_dynamic_tiles=ws_dynamic_tiles)
         if (actual != ling_identity.exl3_options() or activations != "a16" or fc2_dtype != "fp16" or any((token_major_rotation,
-                wire_input, compact_weights, row_addresses, shared_fc1_rotation, broadcast_suh, mul1_routed_decode))
+                wire_input, compact_weights, row_addresses, shared_fc1_rotation, broadcast_suh, persistent))
                 or ws_input_stages is not None or decode_schedule is not None
                 or blocks_per_sm is not None):
             raise ValueError("Ling EXL3 options differ from explicit class")
@@ -493,7 +517,7 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     if activations not in ("a16", "a8"):
         raise ValueError("EXL3 activations must be a16 or a8")
     caps = None
-    if (activations == "a8" or shared_fc1_rotation or mul1_routed_decode
+    if (activations == "a8" or shared_fc1_rotation or persistent
             or codebook in ("mul1", "fitq") or activation == "clamped_relu2"):
         import _sparkinfer_capabilities as caps
     if activations == "a8":
@@ -519,16 +543,17 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     # its own INT8 row per token (the SM120 producer), rotated with row 0 of its table.
     if broadcast_suh and activations != "a8":
         raise ValueError("the broadcast SUH is a FITQ WS A8 export option")
-    if mul1_routed_decode:
+    if persistent:
         if (codebook != "mul1" or activations != "a16" or warp_specialized or compact_weights
                 or row_addresses or token_major_rotation or wire_input or shared_fc1_rotation
                 or broadcast_suh or activation not in ("silu", "silu_post_clamp", "situ")
                 or fc2_dtype != "fp16" or route_block != 8 or not 1 <= capacity <= 128):
             raise ValueError(
-                "SM120 persistent MUL1 routed decode requires non-compact gated A16 BF16-input "
+                "persistent MUL1 routed decode requires non-compact gated A16 BF16-input "
                 "MUL1 decode (capacity 1..128, route_block 8, fp16 fc2)"
             )
-        caps.require_routed_mul1_sm120_decode()
+        if mul1_routed_decode:
+            caps.require_routed_mul1_sm120_decode()
     if codebook == "mul1" and hasattr(caps, "require_routed_mul1"):
         caps.require_routed_mul1()
     mul1_k2p5 = codebook == "mul1" and list(bits) == MUL1_K2P5_BITS
@@ -697,8 +722,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         raise ValueError("V4.1 export requires native SM120 or SM121")
     if fitq_q and activations == "a8" and not shared_fc1_rotation and (props.major, props.minor) != (12, 0):
         raise ValueError("FITQ Q WS A8 with separate FC1 rows requires SM120")
-    if mul1_routed_decode and (props.major, props.minor) != (12, 0):
-        raise ValueError("SM120 persistent MUL1 routed decode requires SM120")
+    override = mul1_decode_override((props.major, props.minor), sm120=mul1_routed_decode,
+                                    sm121=qualify_sm121_mul1_routed_decode, compiler=compile_mixed_trellis)
     if ling_identity is not None and [props.major, props.minor] != ling_identity.compute:
         raise ValueError("Ling EXL3 target does not match package role")
     workspace_sms = EXL3_AOT_MAX_SMS[(props.major, props.minor)]
@@ -711,8 +736,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         direct = False
     if activation in ("relu2", "clamped_relu2") and direct:
         raise ValueError(f"{activation} EXL3 exports forbid direct top-k routing; use packed routing")
-    if mul1_routed_decode and direct:
-        raise ValueError("SM120 persistent MUL1 routed decode requires packed routing")
+    if persistent and direct:
+        raise ValueError("persistent MUL1 routed decode requires packed routing")
     block_m = 8 if direct else route_block
     route_slots = capacity * topk if direct else route_pack_capacity(capacity * topk, block_m, experts, topk=topk)[1]
     route_blocks = route_slots if direct else (route_slots + block_m - 1) // block_m
@@ -759,13 +784,13 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         elif broadcast_suh:
             rotation.update(broadcast_suh=True)
     schedule = {} if decode_schedule is None else {"decode_schedule": decode_schedule}
-    if mul1_routed_decode:
-        schedule["_mul1_routed_decode_override"] = True
+    schedule.update(override)
     launch = compile_mixed_trellis(**options, direct_topk_routes=direct,
                                   force_blocks_per_sm=blocks_per_sm, **rotation, **schedule)
-    if mul1_routed_decode and not getattr(launch, "v41_mul1_inline_route_pack", False):
+    if persistent and not getattr(launch, "v41_mul1_inline_route_pack", False):
+        target = "SM121" if qualify_sm121_mul1_routed_decode else "SM120"
         raise ValueError(
-            "SM120 persistent MUL1 routed decode compiler did not bind W4A16MixedTrellisV41Mul1SM120Decode"
+            f"{target} persistent MUL1 routed decode compiler did not bind W4A16MixedTrellisV41Mul1{target}Decode"
         )
     if codebook == "fitq" and getattr(launch, "fitq_srow_bytes", 2) != (fitq_srow_bytes or 2):
         raise ValueError("FITQ compiler did not bind the requested fitq_srow_bytes")
@@ -922,7 +947,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         manifest["token_major_rotation"] = True
     if getattr(launch, "decode_schedule", None) is not None:
         manifest["decode_schedule"] = launch.decode_schedule
-    if mul1_routed_decode:
+    if persistent:
+        # The release packager rejects this marker on SM121. Only raw exports qualify.
         manifest["mul1_routed_decode"] = True
     if ling_identity is not None:
         manifest["ling_class"] = ling_identity.identity()
@@ -1003,8 +1029,11 @@ def main() -> None:
     parser.add_argument("--fitq-q-geometry", help="FITQ Q coordinator A8 geometry (glmf requires the SiLU clamp at 10)")
     parser.add_argument("--broadcast-suh", action="store_true",
                         help="A8: one INT8 row per token and FC1 projection (needs one SUH for every expert)")
-    parser.add_argument("--mul1-routed-decode", action="store_true",
+    decode = parser.add_mutually_exclusive_group()
+    decode.add_argument("--mul1-routed-decode", action="store_true",
                         help="Opt in to SM120 persistent MUL1 routed decode (W4A16MixedTrellisV41Mul1SM120Decode)")
+    decode.add_argument("--qualify-sm121-mul1-routed-decode", action="store_true",
+                        help="Private SM121 persistent MUL1 decode export (--capability 121 --routing packed)")
     parser.add_argument("--capability", type=int, choices=(120, 121), default=120,
                         help="Target CUDA compute capability (default: 120)")
     args = parser.parse_args()
@@ -1023,7 +1052,8 @@ def main() -> None:
            row_addresses=args.row_addresses, codebook=args.codebook, fitq_srow_bytes=args.fitq_srow_bytes,
            activations=args.activations, fc2_dtype=args.fc2_dtype,
            shared_fc1_rotation=args.shared_fc1_rotation, broadcast_suh=args.broadcast_suh,
-           mul1_routed_decode=args.mul1_routed_decode, fitq_q_geometry=args.fitq_q_geometry)
+           mul1_routed_decode=args.mul1_routed_decode, fitq_q_geometry=args.fitq_q_geometry,
+           qualify_sm121_mul1_routed_decode=args.qualify_sm121_mul1_routed_decode)
     if torch.cuda.is_initialized():
         raise RuntimeError("offline EXL3 export initialized CUDA")
 

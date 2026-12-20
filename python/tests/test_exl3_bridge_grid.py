@@ -1,6 +1,7 @@
 """Compile the generated bridge against CPU-only CUDA stubs; no GPU access."""
 import ctypes as ct
 import importlib.util
+import inspect
 import os
 from pathlib import Path
 import shutil
@@ -123,6 +124,39 @@ class FitqQExportTests(unittest.TestCase):
             compile_core.assert_called_once()
             self.assertTrue(compile_core.call_args.kwargs['_mul1_routed_decode_override'])
             caps.require_routed_mul1_sm120_decode.assert_called()
+            self.assertNotIn('_sm121_mul1_routed_decode_override', compile_core.call_args.kwargs)
+
+            spark = dict(base, mul1_routed_decode=False, qualify_sm121_mul1_routed_decode=True, routing='packed')
+            compile_core.reset_mock()
+            caps.reset_mock()
+            with self.assertRaisesRegex(ValueError, 'requires SM121'):
+                tool.export(**spark)
+            with patch.object(props, 'minor', 1):
+                for change, error in [
+                    (dict(mul1_routed_decode=True), 'only one'),
+                    (dict(routing='direct'), 'packed'),
+                    (dict(bits=(5, 6)), 'packed'),
+                    (dict(capacity=129), 'requires non-compact'),
+                    (dict(compact_weights=True), 'requires non-compact'),
+                    (dict(blocks_per_sm=1), 'native residency'),
+                    ({}, 'SparkInfer pin'),
+                ]:
+                    with self.subTest(change=change), self.assertRaisesRegex(ValueError, error):
+                        tool.export(**{**spark, **change})
+                compile_core.assert_not_called()
+                compile_core.__signature__ = inspect.signature(
+                    lambda *, _sm121_mul1_routed_decode_override=None, **kwargs: None)
+                with self.assertRaisesRegex(ValueError, 'did not bind W4A16MixedTrellisV41Mul1SM121Decode'):
+                    tool.export(**spark)
+                compile_core.assert_called_once()
+                self.assertTrue(compile_core.call_args.kwargs['_sm121_mul1_routed_decode_override'])
+                self.assertNotIn('_mul1_routed_decode_override', compile_core.call_args.kwargs)
+                caps.require_routed_mul1_sm120_decode.assert_not_called()
+                compile_core.side_effect = RuntimeError("ordinary Spark export")
+                with self.assertRaisesRegex(RuntimeError, "ordinary Spark export"):
+                    tool.export(**{k: v for k, v in spark.items() if k != 'qualify_sm121_mul1_routed_decode'})
+                self.assertNotIn('_mul1_routed_decode_override', compile_core.call_args.kwargs)
+                self.assertNotIn('_sm121_mul1_routed_decode_override', compile_core.call_args.kwargs)
 
 
 @unittest.skipUnless(shutil.which('c++'), 'requires a host C++ compiler')
