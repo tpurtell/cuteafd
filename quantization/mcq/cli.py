@@ -473,7 +473,7 @@ def _identity(recipe, root, source, adapter, **scope):
         recipe=dict(recipe.identity(), pins=adapter.pins(), **scope), fork_pin=fork.pin(),
         numeric_files=[calibrate.__file__, encode.__file__, rotating.__file__, *adapter.numeric_files,
                        *([] if recipe.expert_widths is None else [allocate.__file__, predict.__file__])
-                       + ([distortion.TABLE] if recipe.core_code is not None and recipe.expert_widths else [])],
+                       + ([distortion.__file__, distortion.TABLE] if recipe.core_code is not None and recipe.expert_widths else [])],
         contract=recipe.contract().identity())
 
 

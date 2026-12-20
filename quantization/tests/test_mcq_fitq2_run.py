@@ -146,6 +146,9 @@ def bits_of(record):
 
 def test_one_pass_writes_three_packages_that_each_verify(reference):
     loaded, root, result, _ = reference
+    # Review #3808: a mixed run's identity holds the distortion table and the code that reads it.
+    files = json.loads((root / "journal/identity.json").read_text())["identity"]["numeric_files"]
+    assert {"distortion.py", "fitq2_distortion.json", "allocate.py", "predict.py"} <= set(files)
     assert result["status"] == "complete" and sorted(result["packages"]) == sorted(TARGETS)
     for name, row in result["packages"].items():
         assert row["kind"] == "fitq2" and row["verify_fitq2"] == "passed"

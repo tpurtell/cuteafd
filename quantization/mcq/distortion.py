@@ -38,10 +38,18 @@ BLOCKS = 128                    # 4096 tiles (1 Mi values) per code
 PROBE_TILES = 1                 # the prefix the CPU test reproduces, per code
 
 
+def _count(count):
+    """A number of blocks: a positive integer, refused before anything is encoded (no empty sample, no NaN)."""
+    if type(count) is not int or count < 1:
+        raise ValueError(f"the number of blocks is a positive integer, not {count!r}")
+    return count
+
+
 def blocks(count, seed=SEED):
     """FP32 ``[count, 16, INPUTS]``: standard normal rows, each at unit RMS (FP64, rounded once to FP32). The stream of
     blocks is fixed by ``seed``: ``count`` blocks are the first ``count`` of any longer run."""
     rng = np.random.default_rng(seed)
+    count = _count(count)
     rows = rng.standard_normal((count, 16, INPUTS))
     return (rows / np.sqrt(np.square(rows).mean(-1, keepdims=True))).astype(np.float32)
 
@@ -109,6 +117,9 @@ def trellis_codes():
 def table(device, *, count=BLOCKS, keep=None, codes=None):
     from . import encode, fitq2, fork
     import torch
+    _count(count)
+    if keep is not None and (type(keep) is not int or keep < 1):
+        raise ValueError(f"the beam is a positive integer, not {keep!r}")
     rows = {}
     for code in codes or trellis_codes():
         begun = time.monotonic()
@@ -124,32 +135,40 @@ def table(device, *, count=BLOCKS, keep=None, codes=None):
                 codes=rows)
 
 
-_LOADED = None
-
-
 def load(path=TABLE):
-    """The checked-in table: ``{code: nmse}`` for every trellis code, refused if a code is missing or not a positive
-    finite number below 1."""
-    global _LOADED
-    if path == TABLE and _LOADED is not None:
-        return _LOADED
-    document = json.loads(Path(path).read_text())
+    """The checked-in table: ``{code: nmse}`` for every trellis code. Refused if a code is missing or not a positive
+    finite number below 1, or if it was measured with another encoder than the one a run uses: another pinned fork
+    revision or another beam (``encode.FITQ_BEAM``). Re-measure then: ``python3 -m mcq.distortion``."""
+    from . import encode, fork
+    path = Path(path)
+    document = json.loads(path.read_text())
     if document.get("schema") != SCHEMA:
         raise ValueError(f"{path}: not a {SCHEMA} table")
+    measured, pinned = (document.get("fork_revision"), document.get("measured", {}).get("keep")), (
+        fork.pin()["revision"], encode.FITQ_BEAM)
+    if measured != pinned:
+        raise ValueError(f"{path} was measured with GPTQModel {measured[0]} at beam {measured[1]}, but this checkout "
+                         f"encodes with GPTQModel {pinned[0]} at beam {pinned[1]}: re-measure it with "
+                         "python3 -m mcq.distortion --device cuda:0 --out " + str(path) + " (from quantization/)")
     constants = {code: row["nmse"] for code, row in document["codes"].items()}
     missing = sorted(set(trellis_codes()) - set(constants))
     if missing or not all(isinstance(v, float) and math.isfinite(v) and 0 < v < 1 for v in constants.values()):
         raise ValueError(f"{path}: the distortion table needs a constant in (0, 1) for every trellis code; "
                          f"missing {missing}")
-    if path == TABLE:
-        _LOADED = constants
     return constants
+
+
+def _positive(text):
+    try:
+        return _count(int(text))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--device", default="cuda:0")
-    parser.add_argument("--blocks", type=int, default=BLOCKS)
+    parser.add_argument("--blocks", type=_positive, default=BLOCKS, help="blocks of 16 x INPUTS values per code")
     parser.add_argument("--codes", nargs="*")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)

@@ -63,10 +63,46 @@ def test_a_table_without_every_code_is_refused(tmp_path):
         distortion.load(tmp_path / "t.json")
 
 
-def test_the_table_names_the_fork_it_was_measured_with():
-    """The constants come from the fork's encoders: re-measure (``python3 -m mcq.distortion``) when they change. The
-    low-bit encoders (#1051) are on the pinned fork; the revision is provenance, not a gate on later pins."""
-    assert DOCUMENT["fork_revision"] in (fork.pin()["revision"], "bc982122b6f787bc1579e30c86780741a9597f91")
+def test_the_table_was_measured_with_the_pinned_encoder():
+    assert DOCUMENT["fork_revision"] == fork.pin()["revision"] and DOCUMENT["measured"]["keep"] == encode.FITQ_BEAM
+
+
+def test_a_table_from_another_encoder_is_refused(tmp_path, monkeypatch):
+    """Review #3808: another pinned fork revision or another beam than the run's refuses the table, naming the fix."""
+    path = tmp_path / "t.json"
+    path.write_text(distortion.TABLE.read_text())
+    assert distortion.load(path) == distortion.load()
+    monkeypatch.setattr(fork, "pin", lambda: dict(revision="f" * 40, source_tree_sha256="0" * 64))
+    with pytest.raises(ValueError, match=r"measured with GPTQModel bc982122\w+ at beam 1024, but this checkout "
+                                         r"encodes with GPTQModel f{40} at beam 1024: re-measure it with "
+                                         r"python3 -m mcq.distortion"):
+        distortion.load(path)
+    with pytest.raises(ValueError, match="re-measure"):
+        allocate.distortion(2)
+    monkeypatch.undo()
+    monkeypatch.setattr(encode, "FITQ_BEAM", 512)
+    with pytest.raises(ValueError, match=r"at beam 1024, but this checkout encodes with GPTQModel \w+ at beam 512"):
+        distortion.load(path)
+
+
+def test_a_count_that_is_not_positive_is_refused_before_any_encode(tmp_path, monkeypatch, capsys):
+    """Review #3808: no empty sample, no NaN table, no backend error: an argument error first."""
+    def never(*args, **kwargs):
+        raise AssertionError("encoded")
+    monkeypatch.setattr(distortion, "encode_tiles", never)
+    for bad in (0, -1, 1.5, True):
+        with pytest.raises(ValueError, match="number of blocks is a positive integer"):
+            distortion.measure("fq2", count=bad)
+        with pytest.raises(ValueError, match="number of blocks is a positive integer"):
+            distortion.table("cpu", count=bad)
+    with pytest.raises(ValueError, match="beam is a positive integer"):
+        distortion.table("cpu", count=1, keep=0)
+    out = tmp_path / "table.json"
+    for argument in ("0", "-3", "x"):
+        with pytest.raises(SystemExit) as stopped:
+            distortion.main(["--device", "cpu", "--blocks", argument, "--out", str(out)])
+        assert stopped.value.code == 2 and not out.exists()
+    assert "--blocks" in capsys.readouterr().err
 
 
 def test_the_codes_below_2_bits_have_held_out_bars_scaled_from_the_2_bit_bar():
