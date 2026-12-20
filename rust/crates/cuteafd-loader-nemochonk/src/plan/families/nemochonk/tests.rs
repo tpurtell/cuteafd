@@ -6174,9 +6174,10 @@ mod fitq2_native_tests {
         //    `routes/libv41_exl3_routes.so`: nonempty invalid bytes, truncated headers,
         //    wrong ELF type (`ET_EXEC`), wrong class/endianness, oversized header/entry sizes
         //    (`e_ehsize != 64`, `e_phentsize != 56`, `e_shentsize != 64`), missing/empty/malformed
-        //    `PT_DYNAMIC`, truncated headers/segments, and wrong target `e_machine` (AArch64 on
-        //    x86-64 RTX/MTP exports and x86-64 on Spark `[12, 1]` exports) MUST all fail closed
-        //    in both `verify_fitq2_program_bank` and `fitq2_executable_plan`.
+        //    or unmapped/offset-mismatched `PT_DYNAMIC`, truncated headers/segments, and wrong
+        //    target `e_machine` (AArch64 on x86-64 RTX/MTP exports and x86-64 on Spark `[12, 1]`
+        //    exports) MUST all fail closed in both `verify_fitq2_program_bank` and
+        //    `fitq2_executable_plan`.
         {
             const WRONG_HOST_ELF_MACHINE: u16 = if HOST_ELF_MACHINE == 62 { 183 } else { 62 };
             let valid_elf = synthetic_elf64_shared_object(HOST_ELF_MACHINE);
@@ -6260,10 +6261,37 @@ mod fitq2_native_tests {
             pt_dynamic_past_eof[152..160].copy_from_slice(&32u64.to_le_bytes());
             pt_dynamic_past_eof[160..168].copy_from_slice(&32u64.to_le_bytes());
 
+            // In-bounds PT_DYNAMIC (file 176..192) whose p_vaddr lies completely outside any
+            // PT_LOAD virtual mapping (PT_LOAD maps vaddr 0..192, PT_DYNAMIC claims 0x4000..0x4010).
+            let mut unmapped_pt_dynamic_vaddr = valid_elf.clone();
+            unmapped_pt_dynamic_vaddr[136..144].copy_from_slice(&0x4000u64.to_le_bytes());
+            unmapped_pt_dynamic_vaddr[144..152].copy_from_slice(&0x4000u64.to_le_bytes());
+
+            // In-bounds PT_DYNAMIC whose p_vaddr (160..176) falls inside PT_LOAD's virtual range
+            // (0..192) and p_offset (176..192) falls inside PT_LOAD's file range (0..192), but
+            // (dyn.p_vaddr - load.p_vaddr) != (dyn.p_offset - load.p_offset).
+            let mut mismatched_pt_dynamic_vaddr_offset = valid_elf.clone();
+            mismatched_pt_dynamic_vaddr_offset[136..144].copy_from_slice(&160u64.to_le_bytes());
+            mismatched_pt_dynamic_vaddr_offset[144..152].copy_from_slice(&160u64.to_le_bytes());
+
+            // In-bounds PT_DYNAMIC (file 176..192, vaddr 176..192) that lands only in PT_LOAD's
+            // zero-filled BSS tail (PT_LOAD p_filesz=176, p_memsz=192) rather than file-backed bytes.
+            let mut bss_only_pt_dynamic = valid_elf.clone();
+            bss_only_pt_dynamic[96..104].copy_from_slice(&176u64.to_le_bytes());
+
+            // In-bounds PT_DYNAMIC with p_memsz < p_filesz (0 < 16).
+            let mut pt_dynamic_memsz_lt_filesz = valid_elf.clone();
+            pt_dynamic_memsz_lt_filesz[160..168].copy_from_slice(&0u64.to_le_bytes());
+
+            // In-bounds PT_DYNAMIC whose virtual memory range extends past PT_LOAD.p_memsz
+            // (176 + 32 = 208 > 192).
+            let mut pt_dynamic_memsz_past_load = valid_elf.clone();
+            pt_dynamic_memsz_past_load[160..168].copy_from_slice(&32u64.to_le_bytes());
+
             // Valid DSO built for the OTHER supported arch (EM_AARCH64 on x86-64 host).
             let wrong_host_arch = synthetic_elf64_shared_object(WRONG_HOST_ELF_MACHINE);
 
-            let bad_elf_cases: [(&str, Vec<u8>, &str); 18] = [
+            let bad_elf_cases: [(&str, Vec<u8>, &str); 23] = [
                 ("nonempty short non-ELF", b"not-an-elf".to_vec(), "truncated"),
                 ("nonempty 128B non-ELF", non_elf_128, "ELF magic"),
                 ("truncated 16B ELF header", truncated_16, "truncated"),
@@ -6285,6 +6313,31 @@ mod fitq2_native_tests {
                     "PT_DYNAMIC",
                 ),
                 ("PT_DYNAMIC segment past EOF", pt_dynamic_past_eof, "segment 1"),
+                (
+                    "in-bounds PT_DYNAMIC with unmapped p_vaddr outside PT_LOAD",
+                    unmapped_pt_dynamic_vaddr,
+                    "unmapped ELF64 PT_DYNAMIC",
+                ),
+                (
+                    "in-bounds PT_DYNAMIC with p_vaddr inside PT_LOAD but mismatched file offset",
+                    mismatched_pt_dynamic_vaddr_offset,
+                    "unmapped ELF64 PT_DYNAMIC",
+                ),
+                (
+                    "in-bounds PT_DYNAMIC covered only by PT_LOAD BSS tail (not file-backed)",
+                    bss_only_pt_dynamic,
+                    "unmapped ELF64 PT_DYNAMIC",
+                ),
+                (
+                    "in-bounds PT_DYNAMIC with p_memsz < p_filesz",
+                    pt_dynamic_memsz_lt_filesz,
+                    "p_memsz=0 < p_filesz=16",
+                ),
+                (
+                    "in-bounds PT_DYNAMIC whose p_memsz extends past PT_LOAD p_memsz",
+                    pt_dynamic_memsz_past_load,
+                    "unmapped ELF64 PT_DYNAMIC",
+                ),
                 (
                     "wrong host e_machine (other supported arch)",
                     wrong_host_arch.clone(),
@@ -6353,6 +6406,69 @@ mod fitq2_native_tests {
                         &tag,
                     );
                 }
+            }
+
+            // Positive control: a valid ELF64 DSO whose PT_LOAD/PT_DYNAMIC share a nonzero
+            // virtual-to-file bias (`p_vaddr - p_offset = 0x1000`, as in real linker-produced
+            // `.dynamic` segments) MUST pass both `verify_fitq2_program_bank` and
+            // `fitq2_executable_plan` on both `libcuteafd_exl3.so` and
+            // `routes/libv41_exl3_routes.so`.
+            {
+                let mut biased_valid_elf = valid_elf.clone();
+                // PT_LOAD: p_offset=0, p_vaddr=0x1000, p_paddr=0x1000, p_filesz=192, p_memsz=192
+                biased_valid_elf[80..88].copy_from_slice(&0x1000u64.to_le_bytes());
+                biased_valid_elf[88..96].copy_from_slice(&0x1000u64.to_le_bytes());
+                // PT_DYNAMIC: p_offset=176, p_vaddr=0x10b0, p_paddr=0x10b0, p_filesz=16, p_memsz=16
+                biased_valid_elf[136..144].copy_from_slice(&(0x1000u64 + 176).to_le_bytes());
+                biased_valid_elf[144..152].copy_from_slice(&(0x1000u64 + 176).to_le_bytes());
+
+                let bank_dir = tempfile::tempdir().unwrap();
+                let bank_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+                    bank_dir.path(),
+                    &nano_cfg,
+                    &nano_cat,
+                    &Fitq2BankFixtureOpts {
+                        rtx_worlds: vec![1],
+                        spark_worlds: vec![],
+                        include_mtp: true,
+                        ..Default::default()
+                    },
+                );
+                for rel_path in [
+                    "rtx-tp1/m4096/libcuteafd_exl3.so",
+                    "rtx-tp1/m4096/routes/libv41_exl3_routes.so",
+                ] {
+                    std::fs::write(
+                        bank_dir
+                            .path()
+                            .join("share/exl3")
+                            .join(&nano_pkg)
+                            .join(rel_path),
+                        &biased_valid_elf,
+                    )
+                    .unwrap();
+                }
+                let req = Fitq2ProgramBankRequest {
+                    manifest_path: &bank_manifest,
+                    rtx_gpus: 1,
+                    sparks: 0,
+                    onboard_layers: nano_cfg.moe_blocks().len(),
+                    mtp: true,
+                    decode_rows: 64,
+                    prefill_rows: 4096,
+                    prefill_waves: 1,
+                    fitq_prefill: fitq_prefill::Request::Auto,
+                };
+                verify_fitq2_program_bank(&nano_cfg, &nano_cat, &req)
+                    .expect("biased PT_LOAD/PT_DYNAMIC DSO must pass verify_fitq2_program_bank");
+                let report = nano_input
+                    .plan(&make_plan_opts(1, 0, bank_manifest))
+                    .unwrap();
+                assert!(
+                    report.executable(),
+                    "biased PT_LOAD/PT_DYNAMIC DSO must produce executable plan, hints={:?}",
+                    report.hints
+                );
             }
 
             // MTP export (`Nano 2xRTX`, where ONLY MTP loads `rtx-tp1/`): DSO built for the
