@@ -23,13 +23,18 @@ fn exl3_drafter_owns_what_the_planner_charges() -> Result<()> {
     let manifest = serde_json::json!({});
     let width = cuteafd_core::MAX_DSPARK_PROPOSALS;
     let mut differing = Vec::new();
-    for quant in [V41_EXL3_MIN, V41_EXL3_MAX] {
+    use cuteafd_loader_deepseek::serving_capacity::v41_routes::Precision;
+    use crate::families::deepseek_v41::v41_core_matrix::set_dense_prefill;
+    for (quant, precision) in [V41_EXL3_MIN, V41_EXL3_MAX].into_iter()
+        .flat_map(|quant| [(quant, Precision::A8), (quant, Precision::A16)]) {
+        set_dense_prefill(precision);
         let home = tempfile::tempdir()?;
         let catalog = read_official_v41_catalog(&write_v41_exl3_hub(home.path(), quant))?;
         for (context, decode_rows, requests, lanes) in [(2048u32, 64u32, 16u32, 1u8), (4096, 128, 64, 2)] {
-            let case = format!("{} context {context} C{requests} lanes {lanes}", quant.name);
+            let case = format!("{precision:?} {} context {context} C{requests} lanes {lanes}", quant.name);
             let _server = crate::families::deepseek_v41::graph_policy::server_rows_for_test(decode_rows);
-            let programs = NativePrograms::new(&manifest, 188)?.with_core(catalog.exl3_core(), true, decode_rows.into())?;
+            let programs = NativePrograms::new(&manifest, 188)?.with_core(catalog.exl3_core(), true, decode_rows.into())?
+                .with_prefill_precision(precision);
             let capacity = draft_capacity(requests.into(), lanes.into(), width as u64)?;
             let arenas = deepseek_v41::exl3_draft_arenas(&catalog, &root.join("V41_FP8_AOT.json"), capacity, true)?;
             let (rows, decode, concurrency, wide) = (u64::from(context), u64::from(decode_rows), u64::from(requests), width as u64);

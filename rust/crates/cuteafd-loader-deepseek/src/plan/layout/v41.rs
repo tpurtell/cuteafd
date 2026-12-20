@@ -83,7 +83,10 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     let sms = options.coordinator_sms(0);
     let catalog = input.expert_catalog()?;
     let exl3 = catalog.exl3().is_some();
-    let programs = v41::owners::NativePrograms::new(&fp8, sms)?.with_core(catalog.exl3_core(), dspark, options.decode_rows.into())?;
+    let spark_ranks = report.placement.spark_ranks();
+    let launch = v41::launch_prefill(catalog, options.fitq_prefill, options.decode_rows, spark_ranks)?;
+    let programs = v41::owners::NativePrograms::new(&fp8, sms)?.with_core(catalog.exl3_core(), dspark, options.decode_rows.into())?
+        .with_prefill_precision(v41::dense_precision(launch));
     let mode = Fp8Head::for_catalog(catalog);
     let window_batch = ranks == 1 && std::env::var("CUTEAFD_WINDOW_BATCH").map_or(true, |v| v != "0");
     // The prefill slots, one storage set over their units; the resolved
@@ -126,7 +129,6 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     if ranks == 1 {
         startup.push(Owner::from_demand(&v41::owners::vocabulary_load_phase(&target_layout.ranks[0], mode)?));
     }
-    let spark_ranks = report.placement.spark_ranks();
     // The decode lanes' links, further slots' reduce outputs and the one prefill link.
     let transport = v41::owners::transports(decode_rows, u64::from(lanes),
         rows, spark_ranks, slots, options.resolved_spark_reply_format(false))?;
@@ -137,7 +139,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     }
     let owners = v41::owners::TargetOwners::new(fixed, target, ranks, transport, marks)?;
     let (experts, workspace) = v41::expert_inventory(catalog, manifest, rows, ranks, sms, slots, span,
-        decode_rows, lanes, options.fitq_prefill.for_v41_sparks(spark_ranks)?)?;
+        decode_rows, lanes, launch)?;
     let draft = dspark.then(|| -> Result<DraftInventory> {
         let resident = catalog_drafter_weights(catalog, &checkpoint.config, ranks)?;
         let bytes = resident.iter().flatten().try_fold(0u64, |sum, owner|

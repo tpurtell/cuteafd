@@ -52,14 +52,13 @@ pub fn routed_prefill(args: &crate::cli::NativeServeArgs, catalog: &cuteafd_load
 /// `request` as the decode lanes and the Sparks of this launch leave it: what the lanes and the plan are priced with.
 pub fn launch_prefill(args: &crate::cli::NativeServeArgs, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     request: cuteafd_loader_placement::plan::fitq_prefill::Request) -> Result<cuteafd_loader_placement::plan::fitq_prefill::Request> {
-    request.for_decode_rows(args.resolved_decode_rows())?.for_v41_sparks(args.peers.len())
+    cuteafd_loader_deepseek::placement::families::deepseek_v41::launch_prefill(catalog, request, args.resolved_decode_rows(), args.peers.len())
         .with_context(|| catalog.model_name())
 }
 
 fn routed_prefill_for(args: &crate::cli::NativeServeArgs, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     request: cuteafd_loader_placement::plan::fitq_prefill::Request) -> Result<cuteafd_loader_placement::plan::fitq_prefill::Policy> {
-    request.check_checkpoint(catalog.snapshot(), "deepseek_v41", catalog.exl3().map(|exl3| exl3.codebook()))?;
-    let request = launch_prefill(args, catalog, request)?;
+    let request = launch_prefill(args, catalog, request)?.routed();
     if catalog.exl3().is_none() { return catalog.routed_prefill(request, false); }
     cuteafd_loader_placement::placement::rtx_onboard::exl3_routed_prefill(catalog, Some(&args.native_lib),
         args.rtx_gpus as usize, request)

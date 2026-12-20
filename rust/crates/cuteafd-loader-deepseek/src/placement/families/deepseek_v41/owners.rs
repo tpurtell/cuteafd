@@ -1241,6 +1241,34 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// A real export missing just the V4.1 inverse-RoPE quantizer still serves A16.
+    /// Generic MUL1 INT8 programs alone must never qualify that package for A8.
+    #[test]
+    fn real_export_requires_the_dense_int8_wo_a_quantizer() -> Result<()> {
+        let Some(path) = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").filter(|p| !p.is_empty()) else {
+            return Ok(());
+        };
+        let mut package: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        let quant = "v41_wo_a_quant_a8";
+        let full = format!("{}{quant}", cuteafd_ffi::v41_core::PREFIX);
+        let manifest = manifest();
+        let core = exl3_core();
+        let owners = NativePrograms::new(&manifest, 188)?.with_core(&core, true, 64)?;
+        let int8 = NativePrograms::new(&manifest, 188)?.with_core(&core, true, 64)?
+            .with_prefill_precision(v41_routes::Precision::A8);
+        let entries = package["programs"].as_array().context("programs")?;
+        if entries.iter().any(|entry| entry["name"] == full) {
+            int8.require_trellis_programs(&package)?;
+        }
+        package["programs"].as_array_mut().unwrap().retain(|entry| entry["name"] != full);
+        package["families"]["dense_trellis_k6"]["v41_programs"].as_array_mut().context("v41_programs")?
+            .retain(|stem| stem != quant);
+        owners.require_trellis_programs(&package)?;
+        let refused = int8.require_trellis_programs(&package).unwrap_err();
+        assert!(format!("{refused:#}").contains(quant), "{refused:#}");
+        Ok(())
+    }
+
     #[test]
     fn dense_int8_prices_its_own_programs_and_keeps_decode_unchanged() -> Result<()> {
         let manifest = manifest();

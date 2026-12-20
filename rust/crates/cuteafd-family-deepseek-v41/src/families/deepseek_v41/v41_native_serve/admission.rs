@@ -4,6 +4,7 @@ use anyhow::{Context, Result, ensure};
 use cuteafd_loader_placement::placement::*;
 use cuteafd_loader_deepseek::placement::families;
 pub(super) use families::deepseek_v41::admission::spark_expert_layers;
+use crate::families::deepseek_v41::v41_core_matrix;
 
 #[cfg(test)]
 fn spark_model(catalog: &cuteafd_loader_placement::OfficialV41Catalog, capacity: u32, waves: u8, lanes: u8, decode: u32, bf16: bool, world: usize)
@@ -337,7 +338,8 @@ pub(super) fn verify_target_charges(lib: &cuteafd_ffi::NativeLibrary, catalog: &
     use cuteafd_ffi::memory_ledger::{snapshot, Space};
     let manifest = families::deepseek_v41::owners::native_manifest(native_lib, "V41_FP8_AOT.json")?;
     let programs = families::deepseek_v41::owners::NativePrograms::new(&manifest, u32::try_from(lib.sm_count()?)?)?
-        .with_core(catalog.exl3_core(), false, u64::from(decode_rows))?;
+        .with_core(catalog.exl3_core(), false, u64::from(decode_rows))?
+        .with_prefill_precision(v41_core_matrix::dense_prefill());
     let head_mode = crate::families::deepseek_v41::v41_tensors::head_mode(catalog);
     let window_batch = gpus.len() == 1 && super::BackboneExecution::window_batch_enabled();
     let ranks = gpus.len();
@@ -438,7 +440,16 @@ pub(super) fn admit_startup(
     let weights = owners::target_arena_demands(&target_layout);
     let manifest = owners::native_manifest(&args.native_lib, "V41_FP8_AOT.json")?;
     let sms = u32::try_from(lib.sm_count()?)?;
-    let programs = owners::NativePrograms::new(&manifest, sms)?.with_core(catalog.exl3_core(), args.dspark, u64::from(args.resolved_decode_rows()))?;
+    let launch = crate::families::deepseek_v41::v41_experts::launch_prefill(args, catalog, args.fitq_prefill)?;
+    let precision = families::deepseek_v41::dense_precision(launch);
+    let programs = owners::NativePrograms::new(&manifest, sms)?
+        .with_core(catalog.exl3_core(), args.dspark, u64::from(args.resolved_decode_rows()))?
+        .with_prefill_precision(precision);
+    if precision == cuteafd_loader_deepseek::serving_capacity::v41_routes::Precision::A8 {
+        programs.require_trellis_programs(&owners::native_manifest(&args.native_lib, "PROGRAMS.json")?)?;
+    }
+    // One and two RTX workers both enter here before TP2 and dSpark size their owners.
+    v41_core_matrix::set_dense_prefill(precision);
     // The plan's recipes read the program list and what is installed beside it.
     let recipes = owners::native_manifest_path(&args.native_lib, "PROGRAMS.json")?;
     // Every owner serve allocates: the resolved decode lanes, the prefill slots' storage.
@@ -522,7 +533,7 @@ pub(super) fn admit_startup(
     };
     let workspace = if workspace == 0 { Vec::new() } else {
         verify_expert_charges(catalog, &args.native_lib, sms, ranks, capacity, passes, shape.reserve_rows() as u64,
-            decode_rows, lanes, crate::families::deepseek_v41::v41_experts::launch_prefill(args, catalog, args.fitq_prefill)?, workspace)?
+            decode_rows, lanes, launch, workspace)?
     };
     // Native geometry queries may initialize modules. Observe that CUDA cost
     // only after every query, still before payloads or retained device owners.

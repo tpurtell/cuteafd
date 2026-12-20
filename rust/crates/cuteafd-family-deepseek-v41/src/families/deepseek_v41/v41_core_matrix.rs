@@ -51,10 +51,20 @@ impl<'a> WoAWeights<'a> {
     pub fn tables(&self) -> &Allocation<'a> { &self.tables }
 }
 
+thread_local! {
+    // The dedicated CUDA worker constructs both ranks' owners. Each owner copies
+    // this once at construction, so graph replay never reads mutable policy.
+    static DENSE_PREFILL: Cell<v41_routes::Precision> = const { Cell::new(v41_routes::Precision::A16) };
+}
+
+pub(super) fn set_dense_prefill(precision: v41_routes::Precision) { DENSE_PREFILL.set(precision); }
+pub(super) fn dense_prefill() -> v41_routes::Precision { DENSE_PREFILL.get() }
+
 /// An owner of this server: `rows` of decode steps or of prefill units. What it decodes with follows from the server's decode
 /// rows, so every owner, however wide, runs the same programs.
 pub fn owner_rows(rows: usize, step: Step) -> Rows {
     Rows::of(rows, step, DecodePrograms::of_server(super::graph_policy::max_decode_rows() as usize))
+        .with_prefill_precision(dense_prefill())
 }
 
 pub use cuteafd_loader_deepseek::serving_capacity::v41_routes::Step;

@@ -1,5 +1,6 @@
 //! V4.1 CED ownership stays fixed; pool and local experts use shared admission.
-use crate::serving_capacity::v41_routes::Step;
+use crate::serving_capacity::v41_routes::{Precision, Step};
+use cuteafd_loader_placement::plan::fitq_prefill::{Mode, Request};
 use cuteafd_core::memory_layout::{Basis, Category};
 use cuteafd_loader_placement::placement::*;
 pub mod admission;
@@ -170,6 +171,35 @@ pub fn expert_cost(
     Ok(Bytes2 { resident, staging: staging as u64 })
 }
 
+/// Plain `int8` on V4.1 has always selected only routed experts. Only an explicit
+/// dense request can change the target, TP2 shared halves and dSpark main context.
+pub fn dense_precision(prefill: Request) -> Precision {
+    match prefill {
+        Request::Parts { core: Mode::Int8, .. } => Precision::A8,
+        _ => Precision::A16,
+    }
+}
+
+/// Keep the checkpoint qualification gate ahead of both planner and worker selection.
+pub fn launch_prefill(catalog: &cuteafd_loader_placement::OfficialV41Catalog, request: Request, decode: u32, sparks: usize)
+    -> anyhow::Result<Request> {
+    request.check_checkpoint(catalog.snapshot(), "deepseek_v41", catalog.exl3().map(|e| e.codebook()))?;
+    layout_prefill(request, decode, sparks)
+}
+
+fn layout_prefill(request: Request, decode: u32, sparks: usize) -> anyhow::Result<Request> {
+    let routed = request.for_decode_rows(decode)?.for_v41_sparks(sparks)?;
+    if dense_precision(request) == Precision::A16 { return Ok(routed); }
+    // Preserve an explicit pair even when both modes are INT8.
+    let routed = match routed {
+        Request::Int8 => Mode::Int8,
+        Request::Exact => Mode::Exact,
+        Request::Auto => Mode::Auto,
+        Request::Parts { .. } => anyhow::bail!("expected a resolved routed mode"),
+    };
+    Ok(Request::Parts { core: Mode::Int8, routed })
+}
+
 /// Exact conditional expert owners: immutable checkpoint residency and two
 /// independent serving lanes. Fixed target lanes stay in the baseline.
 /// Expert costs per layer and the RTX expert workspace for `lanes` target
@@ -242,7 +272,7 @@ fn expert_workspace(
     // A compiled capacity on one RTX (the caller covers live rows); TP2 rows.
     let capacity = rows;
     let (stored, routed) = if catalog.exl3().is_some() {
-        let owners = rtx_onboard::exl3_workspace(catalog, Some(programs), capacity, gpus, prefill)?;
+        let owners = rtx_onboard::exl3_workspace(catalog, Some(programs), capacity, gpus, prefill.routed())?;
         let mut requests = owners.into_iter().map(|(_, bytes)| bytes).collect::<Vec<_>>();
         // The package's owners and FP32 sums, then one RTX's BF16 output, or the shared pair's reducer: its BF16
         // output and one FP32 staging plane, as each card replies one sum per token (`PartialLayout::Tokens`).
@@ -250,7 +280,7 @@ fn expert_workspace(
         else { requests.extend(owner_workspace(capacity, shape.hidden as u64, 1)?); }
         (0, requests)
     } else {
-        catalog.routed_prefill(prefill, false)?;
+        catalog.routed_prefill(prefill.routed(), false)?;
         let format = if catalog.nvfp4().is_some() {
             "nvfp4"
         } else {
@@ -290,7 +320,8 @@ fn expert_workspace(
             serde_json::from_slice(&std::fs::read(parent.join("V41_FP8_AOT.json"))?)?;
         // Shared TP2 (its sums a plane at the reserve) and the peer inputs
         // and final output planes at the reserve (WP7 `tp2_ffn::Storage`).
-        let programs = owners::NativePrograms::new(&fp8, sms)?.with_core(catalog.exl3_core(), false, decode_rows)?;
+        let programs = owners::NativePrograms::new(&fp8, sms)?.with_core(catalog.exl3_core(), false, decode_rows)?
+            .with_prefill_precision(dense_precision(prefill));
         let mut routed = routed;
         routed.extend(programs.shared_half_workspace(reserve, rows, step)?);
         routed.extend([
@@ -502,6 +533,24 @@ mod tests {
     use super::*;
     use cuteafd_loader_placement::{placement::planner::Lifetime, placement::planner::Location, placement::planner::Operation, placement::planner::Phase, placement::planner::PrefillShape, placement::planner::Refusal};
     use admission::{production_request, AdmittedV41, ProductionInput};
+
+    #[test]
+    fn dense_prefill_is_independent_of_the_spark_expert_mode() -> anyhow::Result<()> {
+        for sparks in [0, 2] {
+            for request in ["auto", "exact", "int8", "rtx:int8", "core:exact,rtx:int8"] {
+                assert_eq!(dense_precision(layout_prefill(request.parse().unwrap(), 64, sparks)?), Precision::A16);
+            }
+            for routed in [Mode::Auto, Mode::Exact, Mode::Int8] {
+                let request = Request::Parts { core: Mode::Int8, routed };
+                let effective = layout_prefill(request, 64, sparks)?;
+                assert_eq!(dense_precision(effective), Precision::A8);
+                assert_eq!(effective.routed(), request.for_v41_sparks(sparks)?);
+                assert!(layout_prefill(request, 256, sparks).is_err());
+            }
+        }
+        assert!(layout_prefill("core:int8,rtx:int8".parse().unwrap(), 64, 4).is_err());
+        Ok(())
+    }
 
     fn config() -> serde_json::Value {
         serde_json::from_str(include_str!("../../../../cuteafd-loader/src/families/deepseek_v41/official-v41-config.json")).unwrap()

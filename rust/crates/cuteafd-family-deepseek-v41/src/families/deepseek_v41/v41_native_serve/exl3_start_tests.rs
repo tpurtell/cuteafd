@@ -1506,6 +1506,9 @@ fn int8_prefill_on_sparks_without_its_kernels_is_refused_before_loading() -> Res
                 || admission::admit_startup(&library, &catalog, &args, &[650 << 20]),
             ))
     };
+    // Explicit dense INT8 stays gated until qualified, even without Sparks.
+    let refused = start(0, "core:int8".parse().unwrap()).err().context("unqualified dense INT8 started")?;
+    assert!(format!("{refused:#}").contains("needs an int8 dense core"), "{refused:#}");
     for sparks in 2..=8 {
         for request in [Request::Auto, Request::Exact] { start(sparks, request).with_context(|| format!("{request} on {sparks} Sparks"))?; }
         let int8 = start(sparks, Request::Int8);
