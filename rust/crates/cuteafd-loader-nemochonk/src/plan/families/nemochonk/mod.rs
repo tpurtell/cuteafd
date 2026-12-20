@@ -893,6 +893,12 @@ impl FamilyModel for Model {
                 what: "only 1 or 2 coordinator ranks are supported",
             });
         }
+        if options.nemochonk_kv.dsa.bms_layout().is_some() {
+            return Err(CacheGeometryError::Unsupported {
+                family: "nemochonk",
+                what: "BMS DSA writer and reader programs are not available",
+            });
+        }
         let mtp = options.native_mtp_layers > 0 && self.mtp;
         let per_rank = (0..ranks)
             .map(|rank| {

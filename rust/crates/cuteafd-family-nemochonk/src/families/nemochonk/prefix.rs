@@ -91,16 +91,18 @@ pub fn family_layout(
             false,
             gdp.decode_rows() as u64,
         )?;
+        let open = dsa.staging(gdp)?.map(|s| s.slot_bytes()).transpose()?.unwrap_or(0);
+        let rank_mark = gdp.mark_bytes()?.checked_add(open).context("NemoChonk rank mark overflow")?;
         ensure!(
             dsa.page_bytes() as u64 == planned.persistent_unit_bytes
-                && gdp.mark_bytes()? as u64 == planned.retained_mark_bytes,
+                && rank_mark as u64 == planned.retained_mark_bytes,
             "NemoChonk rank {rank} prefix owners differ from planned cache geometry"
         );
         page_bytes += dsa.page_bytes();
-        mark_bytes += gdp.mark_bytes()?;
+        mark_bytes += rank_mark;
     }
     let layout = FamilyLayout {
-        open_page: OpenPageRows::of(false, false),
+        open_page: OpenPageRows::of(dsa_kv.bms_layout().is_some(), true),
         page_rows: PAGE_ROWS,
         pages,
         page_bytes,
@@ -222,6 +224,14 @@ impl<'a> NemoChonkPrefix<'a> {
             gdp.len() == dsa.len(),
             "NemoChonk prefix GDP and DSA rank counts differ"
         );
+        for (g, d) in gdp.iter().zip(&dsa) {
+            if let Some(open) = &d.open {
+                ensure!(
+                    open.layout.slots == g.layout().slots() && open.mark_count == g.layout().marks(),
+                    "NemoChonk BMS and GDP slot or mark counts differ"
+                );
+            }
+        }
         let layouts: Vec<_> = gdp
             .iter()
             .zip(&dsa)
@@ -321,7 +331,7 @@ impl<'a> NemoChonkPrefix<'a> {
         Ok(buffers)
     }
 
-    fn move_mark(&self, mark: MarkSlot, slot: usize, capture: bool) -> Result<()> {
+    fn move_mark(&self, mark: MarkSlot, slot: usize, len: usize, capture: bool) -> Result<()> {
         ensure!(
             (mark.0 as usize) < self.mark_slots(),
             "NemoChonk prefix mark outside arena"
@@ -342,7 +352,19 @@ impl<'a> NemoChonkPrefix<'a> {
         }
         // SAFETY: live and mark views are retained by `GdpBank` through drain; copy stream
         // fences every reader on each rank.
-        unsafe { self.copies.copy_d2d(&copies) }
+        unsafe { self.copies.copy_d2d(&copies) }?;
+        for (rank, bank) in self.dsa.iter().enumerate() {
+            if let Some(open) = &bank.open {
+                // SAFETY: the bank retains both slot-sized views through drain on this rank.
+                unsafe {
+                    crate::shared::bms_kernels::copy_open_page(
+                        &self.copies, self.gdp[rank].stream.device.library, rank,
+                        open.layout.mark_segment(), open.slot(slot)?, open.mark(mark.0 as usize)?, len, capture,
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -454,7 +476,10 @@ impl PrefixFamily for NemoChonkPrefix<'_> {
             mtp.reset(placement.slot)?;
         }
         for rank in 0..self.gdp.len() {
-            let regions = self.state_buffers(rank, placement.slot)?;
+            let mut regions = self.state_buffers(rank, placement.slot)?;
+            if let Some(open) = &self.dsa[rank].open {
+                regions.push(open.slot(placement.slot)?);
+            }
             let library = self.gdp[rank].stream.device.library;
             self.copies.ordered(rank, |stream| {
                 for region in regions {
@@ -479,7 +504,7 @@ impl PrefixFamily for NemoChonkPrefix<'_> {
         if len == 0 || len != placement.len {
             return Err("NemoChonk prefix capture requires exact committed frontier".into());
         }
-        Ok(self.move_mark(mark, placement.slot, true)?)
+        Ok(self.move_mark(mark, placement.slot, len, true)?)
     }
     fn restore(
         &self,
@@ -489,7 +514,7 @@ impl PrefixFamily for NemoChonkPrefix<'_> {
     ) -> Result<(), BoxError> {
         self.validate(placement, len)?;
         match mark {
-            Some(mark) => self.move_mark(mark, placement.slot, false)?,
+            Some(mark) => self.move_mark(mark, placement.slot, len, false)?,
             None if len == 0 => {}
             None => return Err("NemoChonk prefix restores exact GDP marks only".into()),
         }
@@ -524,7 +549,13 @@ impl PrefixFamily for NemoChonkPrefix<'_> {
     }
     fn mark_segments(&self, mark: MarkSlot) -> Vec<DeviceRange> {
         (0..self.gdp.len())
-            .flat_map(|rank| self.mark_buffers(rank, mark).unwrap_or_default())
+            .flat_map(|rank| {
+                let mut segments = self.mark_buffers(rank, mark).unwrap_or_default();
+                if let Some(open) = &self.dsa[rank].open {
+                    segments.extend(open.mark(mark.0 as usize).ok());
+                }
+                segments
+            })
             .map(range)
             .collect()
     }
@@ -537,11 +568,75 @@ mod tests {
     use cuteafd_core::{GqaPlaneKvLayout, GqaRowServingLayout};
 
     #[test]
+    fn bms_prefix_carries_committed_rows_across_slots_and_clears_uncommitted_rows() -> Result<()> {
+        use crate::shared::memory::device::{Device, Stream};
+        let cfg = nano_config();
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Rc::new(Stream::new(device)?);
+        let state = GdpStateLayout::new(&cfg, 1, 2, 1, 64, false)?;
+        let gdp = Rc::new(state.allocate(0, device, vec![stream.clone()])?);
+        for (format, record, channels) in [
+            (GqaRowServingLayout::I8I4m, 416, 256),
+            (GqaRowServingLayout::I4m, 288, 512),
+        ] {
+            let kv = NemoChonkKvFormats { dsa: format, draft: GqaPlaneKvLayout::Bf16 };
+            let plan = DsaPageLayout::new(&cfg, 0, 1, format, 3)?;
+            let (layout, identity) = family_layout(&cfg, CoreNumericsMode::Bf16, kv, &[(&state, &plan)])?;
+            assert_eq!(layout.open_page, OpenPageRows::CarriedByMark);
+            assert_eq!(layout.mark_bytes, state.mark_bytes()? + 8 * 64 * channels * 2);
+            assert!(cache::rank_geometry(&cfg, 0, 1, kv, true, 128).is_err());
+            let pool = Rc::new(plan.allocate(0, device, &state)?);
+            assert!(pool.layer(plan.owned_kv_blocks().next().unwrap()).is_err());
+            let tail = pool.page_copy_views(1, 13)?;
+            assert_eq!(tail[0].bytes, 13 * record);
+            assert_eq!(tail[1].ptr as usize, tail[0].ptr as usize + 64 * record);
+            assert_eq!(tail[1].bytes, plan.kv_page_bytes() - 64 * record);
+            assert!(tail[1].bytes > 0);
+            let family = NemoChonkPrefix {
+                gdp_blocks: cfg.gdp_blocks(), mtp: None, gdp: vec![gdp.clone()], dsa: vec![pool.clone()],
+                context: 192, layout, identity,
+                copies: PrefixCopies::new(&library, vec![vec![Reader { device: 0, stream: stream.raw }]])?,
+            };
+            assert_eq!(family.page_segments(1).iter().map(|v| v.bytes).sum::<usize>(), layout.page_bytes);
+            assert_eq!(family.mark_segments(MarkSlot(0)).iter().map(|v| v.bytes).sum::<usize>(), layout.mark_bytes);
+            let open = pool.open.as_ref().unwrap();
+            assert!(open.slot(2).is_err());
+            assert!(open.mark(1).is_err());
+            let src = open.slot(0)?;
+            let dst = open.slot(1)?;
+            let data: Vec<u8> = (0..src.bytes).map(|i| (i % 251 + 1) as u8).collect();
+            // SAFETY: fixture copies immediately. Both views stay live through the drain.
+            unsafe { library.copy_h2d_async(src, &data, stream.raw)? };
+            for len in [77, 127, 128] {
+                let source = Placement { slot: 0, pages: vec![0, 1], len, ..Default::default() };
+                let mut resumed = Placement { slot: 1, pages: vec![0, 2], ..Default::default() };
+                family.capture(MarkSlot(0), &source, len).unwrap();
+                family.restore(Some(MarkSlot(0)), &mut resumed, len).unwrap();
+                assert_eq!(resumed.len, len);
+                family.copies.drain()?;
+                let mut got = vec![0; dst.bytes];
+                // SAFETY: the rank reader is fenced and the full slot is allocated.
+                unsafe { library.copy_d2h(&mut got, dst, stream.raw)? };
+                let live = (len % 64) * channels * 2;
+                for (row, source) in got.chunks_exact(64 * channels * 2).zip(data.chunks_exact(64 * channels * 2)) {
+                    assert_eq!(&row[..live], &source[..live]);
+                    assert!(row[live..].iter().all(|&v| v == 0));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn family_layout_matches_planned_rank_geometry() -> Result<()> {
         let cfg = nano_config();
         for dsa_kv in [
             GqaRowServingLayout::Fp8, GqaRowServingLayout::Bf16, GqaRowServingLayout::I8,
             GqaRowServingLayout::I8I4, GqaRowServingLayout::I4,
+            GqaRowServingLayout::I8I4m, GqaRowServingLayout::I4m,
         ] {
             let kv = NemoChonkKvFormats {
                 dsa: dsa_kv,

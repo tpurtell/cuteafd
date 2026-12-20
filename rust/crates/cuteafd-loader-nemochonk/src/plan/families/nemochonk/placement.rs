@@ -18,7 +18,7 @@ use cuteafd_loader_plan::plan::{
 
 use super::{measured::ServingCell, Model};
 use crate::families::nemochonk::{
-    cache::{self, DsaPages, GdpLayout, MtpPages},
+    cache::{self, MtpPages},
     config::{is_nemochonk_exl3_config, CoreNumericsMode, NemoChonkConfig},
     core,
     weights::{self, MtpExpertBackend, RoutedBackend},
@@ -313,17 +313,15 @@ fn solve(
         opts.context_tokens
     };
 
-    let gdp = GdpLayout::new(cfg, gpus)?;
-    let slot_bytes = gdp
-        .slot_bytes()?
-        .checked_mul(gpus as u64)
-        .context("NemoChonk aggregate GDP slot bytes overflow")?;
-    let total_dsa_page_bytes: u64 = (0..gpus)
-        .map(|gpu| DsaPages::new(cfg, gpu, gpus, kv.dsa).map(|p| p.page_bytes()))
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .try_fold(0u64, |sum, b| sum.checked_add(b))
-        .context("NemoChonk total DSA page bytes overflow")?;
+    let mut slot_bytes = 0u64;
+    let mut total_dsa_page_bytes = 0u64;
+    for gpu in 0..gpus {
+        let geom = cache::rank_geometry(cfg, gpu, gpus, kv, false, decode_rows)?;
+        slot_bytes = slot_bytes.checked_add(geom.retained_mark_bytes)
+            .context("NemoChonk aggregate mark bytes overflow")?;
+        total_dsa_page_bytes = total_dsa_page_bytes.checked_add(geom.persistent_unit_bytes)
+            .context("NemoChonk total DSA page bytes overflow")?;
+    }
     let draft_page_bytes = if mtp {
         MtpPages::new(cfg, kv.draft)?.map_or(0, |p| p.page_bytes())
     } else {

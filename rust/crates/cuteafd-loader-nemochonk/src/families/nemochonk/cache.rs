@@ -12,7 +12,7 @@
 //! | DSA FP8 indexer key cache | pool pages of [`PAGE_ROWS`] tokens | owned indexer layers: `idx_head_dim + 4` = 132 B/tok |
 //! | MTP drafter DSA KV + indexer | pool pages of [`PAGE_ROWS`] tokens | 1 layer on head GPU: BF16 default (1024 B) / FP8 (528 B) / I8 (544 B) + 132 B indexer |
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{GqaPlaneKvLayout, GqaRowIntKvLayout, GqaRowServingLayout};
+use cuteafd_core::{BmsPageLayout, GqaPlaneKvLayout, GqaRowIntKvLayout, GqaRowServingLayout};
 use cuteafd_loader_placement::family_options::NemoChonkKvFormats;
 use cuteafd_loader_placement::serving_capacity::RankCacheGeometry;
 
@@ -101,7 +101,7 @@ pub fn dsa_owner(cfg: &NemoChonkConfig, block_idx: usize, ranks: usize) -> Optio
     Some(ordinal % ranks.max(1))
 }
 
-/// Bytes per token of one DSA trunk KV row (excluding the FP8 indexer key).
+/// Bytes of one DSA trunk KV record (excluding BMS headers and the FP8 indexer key).
 ///
 /// - `fp8` (default): `K_e4m3 (kv_heads*head_dim) + V_e4m3 (kv_heads*head_dim) +
 ///   FP32 block-128 scales (2 * kv_heads * (head_dim/128) * 4)` = **528 B** for `1 x 256`.
@@ -112,11 +112,6 @@ pub fn dsa_kv_record_bytes(
     kv_heads: usize,
     head_dim: usize,
 ) -> Result<u64> {
-    ensure!(
-        layout.bms_layout().is_none(),
-        "NemoChonk DSA KV does not support BMS layout {}. Use fp8 or bf16",
-        layout.label()
-    );
     ensure!(kv_heads > 0, "NemoChonk DSA kv_heads must be positive");
     ensure!(
         head_dim > 0 && head_dim % 128 == 0,
@@ -135,11 +130,10 @@ pub fn dsa_kv_record_bytes(
                 .checked_add(scales)
                 .context("NemoChonk DSA FP8 KV record overflows")
         }
-        GqaRowServingLayout::I8 | GqaRowServingLayout::I8I4 | GqaRowServingLayout::I4 => {
-            let int_layout = layout.integer().expect("integer GQA layout");
+        _ => {
+            let int_layout = layout.integer().context("unknown NemoChonk DSA KV record layout")?;
             checked_gqa_row_int_record_bytes(int_layout, kv_heads, head_dim)
         }
-        _ => unreachable!("BMS layouts rejected above"),
     }
 }
 
@@ -329,11 +323,15 @@ pub struct DsaPages {
     pub layers: u64,
     pub indexer_layers: u64,
     pub kv_record_bytes: u64,
+    /// One owned layer, including all block headers after the token records.
+    pub kv_page_stride: u64,
+    bms_channels: Option<usize>,
     pub indexer_record_bytes: u64,
 }
 
 impl DsaPages {
     pub fn new(cfg: &NemoChonkConfig, rank: usize, ranks: usize, kv: GqaRowServingLayout) -> Result<Self> {
+        ensure!(matches!(ranks, 1 | 2) && rank < ranks, "NemoChonk DSA rank {rank} of {ranks}");
         let mut layers = 0u64;
         let mut indexer_layers = 0u64;
         for block in &cfg.blocks {
@@ -348,17 +346,29 @@ impl DsaPages {
         }
         let kv_record_bytes = dsa_kv_record_bytes(kv, cfg.n_kv_heads, cfg.head_dim)?;
         let indexer_record_bytes = indexer_record_bytes(&cfg.dsa)?;
-        let kv_bpt = layers
-            .checked_mul(kv_record_bytes)
-            .context("NemoChonk DSA KV bytes/token overflows")?;
-        let idx_bpt = indexer_layers
-            .checked_mul(indexer_record_bytes)
-            .context("NemoChonk DSA indexer bytes/token overflows")?;
-        let bpt = kv_bpt
-            .checked_add(idx_bpt)
-            .context("NemoChonk DSA total bytes/token overflows")?;
-        bpt.checked_mul(PAGE_ROWS)
-            .context("NemoChonk DSA page bytes overflow")?;
+        let kv_page_stride = if let Some(bms) = kv.bms_layout() {
+            // Core const layout arithmetic assumes validated dimensions. Both NemoChonk
+            // families have a single 256-wide MQA head, including on TP2.
+            ensure!(
+                (cfg.n_kv_heads, cfg.head_dim) == (1, 256),
+                "NemoChonk BMS requires one 256-wide KV head"
+            );
+            let page = BmsPageLayout::gqa_rows(bms, cfg.n_kv_heads, cfg.head_dim, cfg.head_dim, PAGE_ROWS as usize);
+            ensure!(
+                page.record as u64 == kv_record_bytes,
+                "NemoChonk BMS page and DSA record sizes disagree"
+            );
+            page.stride() as u64
+        } else {
+            product("DSA KV page", &[kv_record_bytes, PAGE_ROWS])?
+        };
+        ensure!(
+            kv_page_stride % PAGE_ROWS == 0,
+            "NemoChonk DSA page stride does not yield integral bytes per token"
+        );
+        let kv_bytes = product("DSA KV pages", &[layers, kv_page_stride])?;
+        let idx_bytes = product("DSA indexer pages", &[indexer_layers, indexer_record_bytes, PAGE_ROWS])?;
+        kv_bytes.checked_add(idx_bytes).context("NemoChonk DSA page bytes overflow")?;
         layers
             .checked_add(indexer_layers)
             .context("NemoChonk DSA backing count overflows")?;
@@ -366,12 +376,24 @@ impl DsaPages {
             layers,
             indexer_layers,
             kv_record_bytes,
+            kv_page_stride,
+            bms_channels: kv.bms_layout().map(|b| b.channels(cfg.n_kv_heads, cfg.head_dim, cfg.head_dim)),
             indexer_record_bytes,
         })
     }
 
+    /// One BF16 open page per owned layer and request slot, independent of the pool.
+    pub fn staging(&self, slots: u64, decode_rows: u64) -> Result<Option<cuteafd_core::BmsStaging>> {
+        let Some(channels) = self.bms_channels.filter(|_| self.layers != 0) else {
+            return Ok(None);
+        };
+        Ok(Some(cuteafd_core::BmsStaging::new(
+            slots.try_into()?, self.layers.try_into()?, channels, decode_rows.try_into()?,
+        )?))
+    }
+
     pub const fn kv_bytes_per_token(&self) -> u64 {
-        self.layers * self.kv_record_bytes
+        self.kv_page_bytes() / PAGE_ROWS
     }
 
     pub const fn indexer_bytes_per_token(&self) -> u64 {
@@ -383,7 +405,7 @@ impl DsaPages {
     }
 
     pub const fn kv_page_bytes(&self) -> u64 {
-        self.kv_bytes_per_token() * PAGE_ROWS
+        self.layers * self.kv_page_stride
     }
 
     pub const fn indexer_page_bytes(&self) -> u64 {
@@ -391,7 +413,7 @@ impl DsaPages {
     }
 
     pub const fn page_bytes(&self) -> u64 {
-        self.bytes_per_token() * PAGE_ROWS
+        self.kv_page_bytes() + self.indexer_page_bytes()
     }
 
     /// Separate device backings: one per owned DSA KV layer plus one per owned indexer layer.
@@ -495,7 +517,8 @@ pub fn rank_geometry(
     } else {
         0
     };
-    let slot = gdp.slot_bytes()?;
+    let open = dsa.staging(1, decode_rows)?.map(|s| s.bytes()).transpose()?.unwrap_or(0);
+    let slot = gdp.slot_bytes()?.checked_add(open).context("NemoChonk slot bytes overflow")?;
     let persistent_unit_bytes = dsa
         .page_bytes()
         .checked_add(mtp_page)

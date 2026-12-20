@@ -434,7 +434,8 @@ pub struct DsaPageLayout {
     owned_idx: Vec<Option<usize>>,
     pages: usize,
     kv_layout: GqaRowServingLayout,
-    program: NemoChonkKvFormat,
+    program: Option<NemoChonkKvFormat>,
+    dsa: DsaPages,
     kv_page_bytes: usize,
     idx_page_bytes: usize,
     total_page_bytes: usize,
@@ -453,14 +454,19 @@ impl DsaPageLayout {
             "NemoChonk DSA pages: rank {rank} of {ranks}, {pages} pages"
         );
         let dsa = DsaPages::new(cfg, rank, ranks, kv_layout)?;
-        let kv_row_bytes = usize::try_from(dsa.kv_record_bytes)?;
-        let program = super::programs::kv_format_dsa(kv_layout)?;
-        ensure!(
-            kv_row_bytes == program.row_bytes(),
-            "NemoChonk DSA loader row {kv_row_bytes} B differs from {} writer/reader ABI",
-            program.as_str()
-        );
-        let kv_page_bytes = program.page_bytes(PAGE_SIZE)?;
+        let kv_page_bytes = usize::try_from(dsa.kv_page_stride)?;
+        // The BMS pool includes a header plane. Never expose it to a row-only K1 program.
+        let program = if kv_layout.bms_layout().is_some() {
+            None
+        } else {
+            let format = super::programs::kv_format_dsa(kv_layout)?;
+            ensure!(
+                dsa.kv_record_bytes == format.row_bytes() as u64 && kv_page_bytes == format.page_bytes(PAGE_SIZE)?,
+                "NemoChonk DSA loader geometry differs from {} writer/reader ABI",
+                format.as_str()
+            );
+            Some(format)
+        };
         let idx_page_bytes = usize::try_from(dsa.indexer_record_bytes)? * PAGE_SIZE;
         ensure!(
             idx_page_bytes == INDEX_PAGE_BYTES,
@@ -496,6 +502,7 @@ impl DsaPageLayout {
             owned_idx,
             pages,
             kv_layout,
+            dsa,
             program,
             kv_page_bytes,
             idx_page_bytes,
@@ -549,7 +556,25 @@ impl DsaPageLayout {
             .context("NemoChonk DSA indexer backing overflow")
     }
 
-    pub fn allocate<'a>(&self, rank: usize, device: Device<'a>) -> Result<DsaBank<'a>> {
+    pub(super) fn staging(&self, gdp: &GdpStateLayout) -> Result<Option<cuteafd_core::BmsStaging>> {
+        self.dsa.staging(gdp.slots() as u64, gdp.decode_rows() as u64)
+    }
+
+    pub fn allocate<'a>(&self, rank: usize, device: Device<'a>, gdp: &GdpStateLayout) -> Result<DsaBank<'a>> {
+        let open = self.staging(gdp)?.map(|layout| -> Result<_> {
+            let bytes = layout.slot_bytes()?.checked_mul(gdp.marks())
+                .context("NemoChonk BMS mark arena overflow")?;
+            let marks = (bytes > 0).then(|| {
+                Allocation::new(device, bytes, Tag::prefix(owner(rank, "dsa.bms.marks"))).map(Rc::new)
+            }).transpose()?;
+            let live = Allocation::bms(
+                device,
+                crate::shared::memory::BmsOwner::OpenPages,
+                usize::try_from(layout.bytes()?)?,
+                Tag::kv(owner(rank, "dsa.bms.open_pages")),
+            )?;
+            Ok(OpenPages { layout, live, marks, mark_count: gdp.marks() })
+        }).transpose()?;
         let kv_tag = Tag::kv(owner(rank, "dsa.kv"));
         let idx_tag = Tag::kv(owner(rank, "dsa.indexer"));
         let kv_bytes = self.kv_backing_bytes()?;
@@ -558,7 +583,7 @@ impl DsaPageLayout {
             .owned_kv_blocks()
             .map(|_| {
                 let allocation = Rc::new(Allocation::new(device, kv_bytes, kv_tag)?);
-                let rows = KvRows::new(self.program, self.pages, allocation.buffer)?;
+                let rows = self.program.map(|p| KvRows::new(p, self.pages, allocation.buffer)).transpose()?;
                 Ok((allocation, rows))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -567,6 +592,7 @@ impl DsaPageLayout {
             .map(|_| Ok(Rc::new(Allocation::new(device, idx_bytes, idx_tag)?)))
             .collect::<Result<Vec<_>>>()?;
         Ok(DsaBank {
+            open,
             kv_backings,
             idx_backings,
             layout: self.clone(),
@@ -580,8 +606,29 @@ pub struct DsaLayerPages {
     pub indexer: Option<Buffer>,
 }
 
+pub(super) struct OpenPages<'a> {
+    pub layout: cuteafd_core::BmsStaging,
+    live: Allocation<'a>,
+    pub mark_count: usize,
+    marks: Option<Rc<Allocation<'a>>>,
+}
+
+impl OpenPages<'_> {
+    pub fn slot(&self, slot: usize) -> Result<Buffer> {
+        let offset = self.layout.offset(slot, 0).context("NemoChonk BMS slot outside arena")?;
+        view(self.live.buffer, offset, self.layout.slot_bytes()?)
+    }
+
+    pub fn mark(&self, mark: usize) -> Result<Buffer> {
+        let marks = self.marks.as_ref().context("NemoChonk BMS marks disabled")?;
+        let width = self.layout.slot_bytes()?;
+        view(marks.buffer, mark.checked_mul(width).context("BMS mark offset overflow")?, width)
+    }
+}
+
 pub struct DsaBank<'a> {
-    kv_backings: Vec<(Rc<Allocation<'a>>, KvRows)>,
+    pub(super) open: Option<OpenPages<'a>>,
+    kv_backings: Vec<(Rc<Allocation<'a>>, Option<KvRows>)>,
     idx_backings: Vec<Rc<Allocation<'a>>>,
     layout: DsaPageLayout,
 }
@@ -611,7 +658,7 @@ impl<'a> DsaBank<'a> {
             .copied()
             .flatten()
             .with_context(|| format!("NemoChonk DSA KV block {block} not owned here"))?;
-        Ok(self.kv_backings[ord].1)
+        self.kv_backings[ord].1.context("NemoChonk BMS requires a header-aware DSA program")
     }
 
     pub fn indexer_layer(&self, block: usize) -> Result<Buffer> {
@@ -633,8 +680,22 @@ impl<'a> DsaBank<'a> {
             "NemoChonk DSA page {page} rows {rows} outside pool"
         );
         let mut out = Vec::with_capacity(self.kv_backings.len() + self.idx_backings.len() * 2);
-        for (_, kv) in &self.kv_backings {
-            out.push(kv.prefix(page, rows)?);
+        for (allocation, kv) in &self.kv_backings {
+            if let Some(kv) = kv {
+                out.push(kv.prefix(page, rows)?);
+            } else {
+                let stride = self.layout.kv_page_bytes;
+                let whole = view(allocation.buffer, page * stride, stride)?;
+                if rows == PAGE_SIZE {
+                    out.push(whole);
+                } else {
+                    // The header plane always follows all 64 records, even on a short tail.
+                    let record = usize::try_from(self.layout.dsa.kv_record_bytes)?;
+                    let headers = PAGE_SIZE * record;
+                    out.push(view(whole, 0, rows * record)?);
+                    out.push(view(whole, headers, stride - headers)?);
+                }
+            }
         }
         let idx_offset = page * self.layout.idx_page_bytes;
         for b in &self.idx_backings {
@@ -649,6 +710,7 @@ impl<'a> DsaBank<'a> {
             .iter()
             .map(|(allocation, _)| allocation)
             .chain(&self.idx_backings)
+            .chain(self.open.iter().filter_map(|o| o.marks.as_ref()))
             .cloned()
             .collect()
     }
@@ -671,7 +733,7 @@ mod tests {
             (GqaRowServingLayout::I4, NemoChonkKvFormat::I4, 288),
         ] {
             let plan = DsaPageLayout::new(&cfg, 0, 1, layout, 3)?;
-            let pool = plan.allocate(0, device)?;
+            let pool = plan.allocate(0, device, &GdpStateLayout::new(&cfg, 1, 2, 1, 64, true)?)?;
             let layer = pool.layer(plan.owned_kv_blocks().next().unwrap())?;
             let cache = layer.kv.operand(fmt, Some(fmt))?;
             assert_eq!(cache.bytes, 3 * PAGE_SIZE * row);

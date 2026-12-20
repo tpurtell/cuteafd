@@ -35,7 +35,7 @@ use cuteafd_core::{
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_nemochonk::{
     families::nemochonk::{
-        cache::{self, GdpLayout},
+        cache,
         config::NemoChonkConfig,
         weights::{head_rank, RoutedBackend},
         workspace,
@@ -200,7 +200,10 @@ fn geometry(cfg: &NemoChonkConfig, catalog: &OfficialV41Catalog) -> Result<Exper
 
 fn device_marks(cfg: &NemoChonkConfig, resolved: &Resolved, prefix: &PrefixArgs) -> Result<u64> {
     let slots = resolved.concurrency as u64;
-    let slot_bytes = GdpLayout::new(cfg, resolved.ranks())?.slot_bytes()?;
+    // Rank zero owns the first DSA layer and therefore the largest rank-local mark.
+    let slot_bytes = cache::rank_geometry(
+        cfg, 0, resolved.ranks(), resolved.kv, false, resolved.decode_rows as u64,
+    )?.retained_mark_bytes;
     let rule = prefix.mark_rule(resolved.concurrency);
     // Device-resident exact GDP marks only (`host = false`); host prefix offload follows in #990.
     Ok(mark_slots_with_host(
@@ -1007,7 +1010,7 @@ pub(super) fn with_runtime<T>(
         })
         .collect::<Result<_>>()?;
     let dsa_banks: Vec<Rc<super::state::DsaBank<'_>>> = (0..ranks)
-        .map(|rank| Ok(Rc::new(dsa_layouts[rank].allocate(rank, devices[rank])?)))
+        .map(|rank| Ok(Rc::new(dsa_layouts[rank].allocate(rank, devices[rank], &gdp_layout)?)))
         .collect::<Result<_>>()?;
     let readers: Vec<Vec<Reader>> = (0..ranks)
         .map(|rank| {

@@ -799,6 +799,30 @@ fn params_parser_captures_all_nano_and_flash_deltas() {
 }
 
 #[test]
+fn bms_target_charges_only_owned_layers_and_keeps_native_mtp_separate() {
+    let cfg = NemoChonkConfig::from_params(&nano_params_json()).unwrap();
+    for (dsa, channels) in [(GqaRowServingLayout::I4m, 512), (GqaRowServingLayout::I8I4m, 256)] {
+        let kv = NemoChonkKvFormats { dsa, ..NemoChonkKvFormats::DEFAULT };
+        let page = cuteafd_core::BmsPageLayout::gqa_rows(dsa.bms_layout().unwrap(), 1, 256, 256, 64);
+        let mut total = 0;
+        for rank in 0..2 {
+            let pages = DsaPages::new(&cfg, rank, 2, dsa).unwrap();
+            assert_eq!(pages.page_bytes(), 4 * (page.stride() as u64 + 132 * PAGE_ROWS));
+            let staging = pages.staging(3, 64).unwrap().unwrap();
+            assert_eq!(staging.bytes().unwrap(), 3 * 4 * PAGE_ROWS * channels * 2);
+            assert!(pages.staging(u64::MAX, 64).is_err());
+            let geom = cache::rank_geometry(&cfg, rank, 2, kv, true, 64).unwrap();
+            let slot = GdpLayout::new(&cfg, 2).unwrap().slot_bytes().unwrap() + 4 * PAGE_ROWS * channels * 2;
+            assert_eq!(geom.active_state_per_sequence_bytes, slot);
+            assert_eq!(geom.retained_mark_bytes, slot);
+            total += geom.persistent_unit_bytes;
+        }
+        let draft = MtpPages::new(&cfg, kv.draft).unwrap().unwrap();
+        assert_eq!(total, 8 * (page.stride() as u64 + 132 * PAGE_ROWS) + draft.page_bytes());
+    }
+}
+
+#[test]
 fn exact_rfc_42b_kv_indexer_and_gdp_state_math() {
     let nano = NemoChonkConfig::from_params(&nano_params_json()).unwrap();
     let flash = NemoChonkConfig::from_params(&flash_params_json()).unwrap();

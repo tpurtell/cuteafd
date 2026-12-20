@@ -604,6 +604,17 @@ pub fn contract(
                 "decode/verify step planes and program scratch",
             ),
         ];
+        if let Some(stage) = dsa.staging(s.slots, s.decode_rows).map_err(refusal)? {
+            let live = stage.bytes().map_err(|e| refusal(e.into()))?;
+            let mark = stage.slot_bytes().map_err(|e| refusal(e.into()))? as u64;
+            owners.push((at("dsa.bms.open_pages"), live, Category::Kv, cuteafd_core::KV_BMS_STAGING_OWNER));
+            owners.push((
+                at("dsa.bms.marks"),
+                mul(s.marks, mark, "DSA open-page marks")?,
+                Category::Prefix,
+                "DSA retained open-page marks",
+            ));
+        }
         if s.mtp {
             owners.push((
                 at("gdp.replay"),
