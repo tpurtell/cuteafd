@@ -186,7 +186,10 @@ class PeerswarmLiveness:
     worktree_item_ids: dict[str, int | None] = field(default_factory=dict)
     script_scan_failures: list[dict] = field(default_factory=list)
     remote_script_jobs_by_host: dict[str, list[dict]] = field(default_factory=dict)
+    open_item_ids: set[int] = field(default_factory=set)
     closed_item_ids: set[int] = field(default_factory=set)
+    narrowed_sparks_lock_held: bool = False
+    narrowed_sparks_ticket_seqs: set[int] = field(default_factory=set)
     item_owner_by_id: dict[int, str] = field(default_factory=dict)
     item_last_job_end_ts: dict[int, float] = field(default_factory=dict)
     item_unparseable_job_ts: set[int] = field(default_factory=set)
@@ -196,6 +199,54 @@ class PeerswarmLiveness:
     has_job_finished_at: bool = False
     job_task_attribution: dict[str, dict[str, set]] = field(default_factory=dict)
     job_path_attribution: dict[str, dict[str, set]] = field(default_factory=dict)
+
+
+_EXPLICIT_SPARK_ENV_RE = re.compile(
+    r'(?:^|[\s;&|()])(?:SPARK_HOSTS|EXPERT_HOSTS|CUTEAFD_SPARK_HOSTS)=[\'"]?([A-Za-z0-9_.,:-]+)[\'"]?'
+)
+_EXPLICIT_SPARK_FLAG_RE = re.compile(
+    r'(?:^|[\s;&|()])--(?:sparks|spark-hosts)(?:=|\s+)[\'"]?([A-Za-z0-9_.,:-]+)[\'"]?'
+)
+
+
+def _extract_explicit_spark_targets(
+    commands: Iterable[str],
+    spark_hosts: Iterable[str],
+) -> list[str] | None:
+    """Extract an explicit strict subset of serving Spark hostnames from a command (G7).
+
+    Returns an ordered list ONLY when a command explicitly restricts execution to a valid
+    non-empty strict subset of ``spark_hosts`` (e.g. ``SPARK_HOSTS=ostrich,dodo`` or
+    ``--sparks ostrich,dodo``). Returns ``None`` (failing closed to all Sparks) whenever
+    unspecified, variable-substituted, unrecognized, or covering all Sparks.
+    """
+    spark_list = list(dict.fromkeys(str(h) for h in spark_hosts if h))
+    spark_set = set(spark_list)
+    if len(spark_set) < 2:
+        return None
+    found: set[str] = set()
+    saw_explicit = False
+    for cmd in commands:
+        if not cmd:
+            continue
+        for rx in (_EXPLICIT_SPARK_ENV_RE, _EXPLICIT_SPARK_FLAG_RE):
+            for m in rx.finditer(cmd):
+                raw_val = m.group(1).strip()
+                if not raw_val or '$' in raw_val:
+                    return None
+                parts = [p.strip() for p in raw_val.split(',') if p.strip()]
+                if not parts:
+                    return None
+                for p in parts:
+                    # Strip optional :port or user@host qualifiers only if base hostname is a known Spark.
+                    base = p.rsplit('@', 1)[-1].split(':', 1)[0].strip()
+                    if base not in spark_set:
+                        return None
+                    found.add(base)
+                saw_explicit = True
+    if not saw_explicit or not found or len(found) >= len(spark_set):
+        return None
+    return [h for h in spark_list if h in found]
 
 
 def validate_session_id(raw: str | None) -> str | None:
@@ -1460,7 +1511,7 @@ def load_peerswarm_liveness(
 
         # 2. Active resource tickets (held AND queued).
         t_cols = ['seq', 'resources_json', 'exclusive', 'state', 'owner', 'command']
-        opt_t_cols = ['task', 'branch', 'job_id', 'fenced_job_id', 'item_id']
+        opt_t_cols = ['task', 'branch', 'job_id', 'fenced_job_id', 'item_id', 'pid']
         present_opt = [c for c in opt_t_cols if c in ticket_cols]
         query_cols = t_cols + present_opt
         try:
@@ -1469,6 +1520,40 @@ def load_peerswarm_liveness(
             ).fetchall()
         except sqlite3.Error as error:
             raise LivenessError(f'failed querying resource_tickets table: {error}') from error
+
+        # G1 snapshot-skew fix: if a ticket started while we were scanning active job scripts,
+        # look up its linked job row on demand so relative ticket paths resolve from the job's real workdir!
+        missing_linked_jids: set[int] = set()
+        for row in t_rows:
+            rec_pre = dict(zip(query_cols, row))
+            for jkey in ('job_id', 'fenced_job_id'):
+                jv = rec_pre.get(jkey)
+                if jv is not None and int(jv) not in all_jobs_by_id:
+                    missing_linked_jids.add(int(jv))
+        if missing_linked_jids:
+            placeholders = ', '.join('?' for _ in missing_linked_jids)
+            try:
+                extra_j_rows = conn.execute(
+                    f'SELECT {", ".join(job_select)} FROM jobs WHERE id IN ({placeholders})',
+                    sorted(missing_linked_jids),
+                ).fetchall()
+            except sqlite3.Error:
+                extra_j_rows = []
+            for erow in extra_j_rows:
+                rec_ej = dict(zip(job_select, erow))
+                ejid = int(rec_ej['id'])
+                raw_ei = rec_ej.get('item_id') if has_item_id else None
+                ej_item = int(raw_ei) if (raw_ei is not None and str(raw_ei).strip().isdigit()) else None
+                all_jobs_by_id[ejid] = {
+                    'id': ejid,
+                    'name': str(rec_ej['name'] or ''),
+                    'host': normalize_host(rec_ej['host']),
+                    'workdir': str(rec_ej['workdir'] or ''),
+                    'command': str(rec_ej['command'] or ''),
+                    'status': str(rec_ej['status'] or ''),
+                    'peer_id': str(rec_ej.get('peer_id') or '') if has_peer_id else '',
+                    'item_id': ej_item,
+                }
 
         for row in t_rows:
             rec = dict(zip(query_cols, row))
@@ -1497,6 +1582,14 @@ def load_peerswarm_liveness(
             liveness.active_tickets_count += 1
             hosts = map_resources_to_hosts(res_list)
 
+            linked_jobs: list[dict] = []
+            for jkey in ('job_id', 'fenced_job_id'):
+                jid_val = rec.get(jkey)
+                if jid_val is not None and int(jid_val) in all_jobs_by_id:
+                    linked = all_jobs_by_id[int(jid_val)]
+                    if linked not in linked_jobs:
+                        linked_jobs.append(linked)
+
             ticket_summary = {
                 'seq': seq,
                 'state': state,
@@ -1508,11 +1601,13 @@ def load_peerswarm_liveness(
             for h in (hosts if hosts else list(inventory.host_order)):
                 liveness.active_tickets_by_host.setdefault(h, []).append(ticket_summary)
 
-            # I7 + N5 + Catch #3:
+            # I7 + N5 + Catch #3 + G7:
             # 1) ANY held OR queued --exclusive ticket skips its host(s) with 0 SSH!
             #    Unmapped exclusive tickets conservatively fail closed across ALL hosts.
             # 2) ANY held OR queued capacity=1 serving lock (sparks, rhea, moa) skips its
-            #    host(s) with 0 SSH even when exclusive=0!
+            #    host(s) with 0 SSH even when exclusive=0. For coarse `sparks` locks whose
+            #    command explicitly targets a strict subset of Sparks (e.g. SPARK_HOSTS=ostrich,dodo),
+            #    narrow the skip strictly to the targeted Sparks so idle serving Sparks can still be cleaned.
             if state in ('held', 'queued') and exclusive:
                 lease = ExclusiveLease(
                     seq=seq,
@@ -1529,7 +1624,19 @@ def load_peerswarm_liveness(
             elif state in ('held', 'queued'):
                 serving_res = [r for r in res_list if r in inventory.serving_exclusive_resources]
                 if serving_res:
-                    serving_hosts = map_resources_to_hosts(serving_res)
+                    narrowed_sparks: list[str] | None = None
+                    if 'sparks' in serving_res and inventory.sparks:
+                        cmd_candidates = [command, *(lj.get('command') or '' for lj in linked_jobs)]
+                        narrowed_sparks = _extract_explicit_spark_targets(cmd_candidates, inventory.sparks)
+                    if narrowed_sparks is not None:
+                        other_serving_res = [r for r in serving_res if r != 'sparks']
+                        serving_hosts = list(dict.fromkeys(
+                            narrowed_sparks + map_resources_to_hosts(other_serving_res)
+                        ))
+                        liveness.narrowed_sparks_lock_held = True
+                        liveness.narrowed_sparks_ticket_seqs.add(seq)
+                    else:
+                        serving_hosts = map_resources_to_hosts(serving_res)
                     lease = ExclusiveLease(
                         seq=seq,
                         state=state,
@@ -1545,14 +1652,16 @@ def load_peerswarm_liveness(
             paths: list[str] = []
             tokens: list[str] = [t for t in (task, branch) if t]
             extra_text = [command]
-            linked_jobs: list[dict] = []
-            for jkey in ('job_id', 'fenced_job_id'):
-                jid_val = rec.get(jkey)
-                if jid_val is not None and int(jid_val) in all_jobs_by_id:
-                    linked = all_jobs_by_id[int(jid_val)]
-                    if linked not in linked_jobs:
-                        linked_jobs.append(linked)
             ticket_workdir = next((lj['workdir'] for lj in linked_jobs if lj.get('workdir')), '')
+            if not ticket_workdir and rec.get('pid') is not None:
+                try:
+                    t_pid = int(rec['pid'])
+                    if t_pid > 0:
+                        proc_cwd = os.readlink(f'/proc/{t_pid}/cwd')
+                        if proc_cwd and Path(proc_cwd).is_dir():
+                            ticket_workdir = proc_cwd
+                except (OSError, ValueError, TypeError):
+                    pass
             effective_ticket_workdir = ticket_workdir or str(inventory.repo_root)
             ticket_item_id = _parse_positive_item_id(rec.get('item_id'))
             if ticket_item_id is None:
@@ -1726,6 +1835,7 @@ def load_peerswarm_liveness(
                 if str(istatus or '').strip().lower() in CLOSED_ITEM_STATUSES:
                     liveness.closed_item_ids.add(iid_int)
                     continue
+                liveness.open_item_ids.add(iid_int)
                 paths = [str(wp)] if wp else []
                 tokens = [str(br)] if br else []
                 if paths or tokens:
@@ -1759,14 +1869,22 @@ def load_peerswarm_liveness(
                 raise LivenessError(
                     f'PeerSwarm reviews table missing required columns {sorted(req_r - rcols)}: {db_path}'
                 )
+            has_review_item_id = 'item_id' in rcols
+            r_select = 'id, artifact_path, branch' + (', item_id' if has_review_item_id else '')
             try:
                 r_rows = conn.execute(
-                    "SELECT id, artifact_path, branch FROM reviews "
+                    f"SELECT {r_select} FROM reviews "
                     "WHERE status IN ('pending', 'in_progress', 'changes_requested')"
                 ).fetchall()
             except sqlite3.Error as error:
                 raise LivenessError(f'failed querying reviews table: {error}') from error
-            for rid, ap, br in r_rows:
+            for row_r in r_rows:
+                rid, ap, br = row_r[0], row_r[1], row_r[2]
+                # G2: Ignore stale reviews attached to done/closed/cancelled items (matches peerswarm/src/gc.rs #1016).
+                if has_review_item_id and row_r[3] is not None:
+                    r_iid = _parse_positive_item_id(row_r[3])
+                    if r_iid is not None and r_iid in liveness.closed_item_ids:
+                        continue
                 paths = [str(ap)] if ap else []
                 tokens = [str(br)] if br else []
                 if paths or tokens:
@@ -2347,6 +2465,7 @@ def _build_item_policy_payload(liveness: PeerswarmLiveness) -> dict:
         'has_job_item_id': liveness.has_job_item_id,
         'has_job_finished_at': liveness.has_job_finished_at,
         'active_item_ids': sorted(liveness.active_item_ids),
+        'open_item_ids': sorted(liveness.open_item_ids),
         'closed_item_ids': sorted(liveness.closed_item_ids),
         'item_last_job_end_ts': {str(k): v for k, v in liveness.item_last_job_end_ts.items()},
         'item_unparseable_job_ts': sorted(liveness.item_unparseable_job_ts),
@@ -2742,6 +2861,15 @@ def _merge_exclusive_hosts_api(liveness: PeerswarmLiveness, api_data: dict) -> N
         lease_kind = 'serving_lock' if 'serving' in reason else 'exclusive'
         raw_res = info.get('blocking_resources') or []
         res_tuple = tuple(str(r) for r in raw_res if isinstance(r, str))
+        # G7: If SQLite liveness already narrowed a coarse `sparks` serving_lock ticket to an
+        # explicit subset of Sparks, do not re-widen it onto untargeted Sparks from an older binary.
+        if (
+            lease_kind == 'serving_lock'
+            and seq
+            and seq in liveness.narrowed_sparks_ticket_seqs
+            and res_tuple == ('sparks',)
+        ):
+            continue
         holder = str(info.get('holder') or '')
         existing = liveness.exclusive_hosts.get(hname, [])
         if seq and any(e.seq == seq for e in existing):
@@ -2853,6 +2981,7 @@ def load_and_validate_plan_in(
         approved_image_ids: list[str] = []
         approved_image_deps: dict[str, list[str]] = {}
         approved_image_refs: dict[str, dict[str, list[str]]] = {}
+        approved_image_tags: dict[str, str] = {}
         approved_docker_build_cache = False
         for c in cands:
             if not isinstance(c, dict):
@@ -2867,6 +2996,11 @@ def load_and_validate_plan_in(
                 cid = c.get('id')
                 if isinstance(cid, str) and cid:
                     approved_cids.append(cid)
+            elif kind == 'docker_image_tag':
+                tag_tgt = c.get('target')
+                tag_iid = c.get('id') or meta.get('image_id')
+                if isinstance(tag_tgt, str) and tag_tgt and isinstance(tag_iid, str) and tag_iid:
+                    approved_image_tags[tag_tgt] = host_agent._normalize_image_id(tag_iid)
             elif kind == 'docker_image':
                 iid = c.get('id')
                 if isinstance(iid, str) and iid:
@@ -2906,6 +3040,7 @@ def load_and_validate_plan_in(
             'approved_image_ids': approved_image_ids,
             'approved_image_deps': approved_image_deps,
             'approved_image_refs': approved_image_refs,
+            'approved_image_tags': approved_image_tags,
             'approved_docker_build_cache': approved_docker_build_cache,
             'plan_entry': ph,
         }
@@ -3335,6 +3470,7 @@ def _empty_host_totals() -> dict:
         'kept_containers': 0,
         'kept_paths': 0,
         'kept_docker_images': 0,
+        'kept_bytes': 0,
         'removed_containers': 0,
         'removed_paths': 0,
         'removed_build_caches': 0,
@@ -3661,9 +3797,11 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
                 if (report.get('cleanup_class') in ('docker', 'all') or t.get('kept_docker_images', 0))
                 else ''
             )
+            kept_bytes_val = int(t.get('kept_bytes', 0)) or sum(int(k.get('bytes', 0)) for k in (h.get('kept') or ()))
+            kept_bytes_str = f" allocated={_gib(kept_bytes_val)}" if kept_bytes_val > 0 else ''
             lines.append(
                 f"  reclaimable: containers={t['reclaimable_containers']} paths={t['reclaimable_paths']}{dk_plan_str} "
-                f"allocated={_gib(t['reclaimable_bytes'])} | kept: containers={t['kept_containers']} paths={t['kept_paths']}{dk_kept_str}"
+                f"allocated={_gib(t['reclaimable_bytes'])} | kept: containers={t['kept_containers']} paths={t['kept_paths']}{dk_kept_str}{kept_bytes_str}"
             )
             for item in h.get('candidates', ()):
                 if item['kind'] == 'wip_container':
@@ -3674,6 +3812,11 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
                 elif item['kind'] == 'docker_image':
                     lines.append(
                         f"    [PLAN REMOVE] docker_image          {_gib(item.get('bytes', 0)):>10}  "
+                        f"age={item.get('age_hours', 0):.1f}h  {item['target']} ({item.get('short_id')})  reason={item.get('reason')}"
+                    )
+                elif item['kind'] == 'docker_image_tag':
+                    lines.append(
+                        f"    [PLAN UNTAG]  docker_image_tag      {_gib(0):>10}  "
                         f"age={item.get('age_hours', 0):.1f}h  {item['target']} ({item.get('short_id')})  reason={item.get('reason')}"
                     )
                 else:
@@ -3704,8 +3847,10 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
         if kept_items:
             if verbose:
                 for k in kept_items:
+                    kb = int(k.get('bytes', 0))
+                    sz_str = f'{_gib(kb):>10}  ' if kb > 0 else ''
                     lines.append(
-                        f"    [KEPT] {k['kind']:21} {k.get('rel') or k['target']}: {'; '.join(k.get('reasons', ()))}"
+                        f"    [KEPT] {k['kind']:21} {sz_str}{k.get('rel') or k['target']}: {'; '.join(k.get('reasons', ()))}"
                     )
             else:
                 reason_counts: dict[str, int] = {}
@@ -3739,8 +3884,10 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
                 summary_str = ', '.join(f'{k}={v}' for k, v in sorted(reason_counts.items()))
                 lines.append(f"  kept breakdown ({len(kept_items)} items): {summary_str}")
                 for k in notable[:25]:
+                    kb = int(k.get('bytes', 0))
+                    sz_str = f'{_gib(kb):>10}  ' if kb > 0 else ''
                     lines.append(
-                        f"    [PROTECTED] {k['kind']:21} {k.get('rel') or k['target']}: {'; '.join(k.get('reasons', ()))}"
+                        f"    [PROTECTED] {k['kind']:21} {sz_str}{k.get('rel') or k['target']}: {'; '.join(k.get('reasons', ()))}"
                     )
                 if len(notable) > 25:
                     lines.append(f"    ... and {len(notable) - 25} more protected items (pass --verbose for full list)")
@@ -3818,6 +3965,8 @@ def run_multihost_gc(
     nvidia_smi_bin: str = 'nvidia-smi',
     peerswarm_bin: str | None = None,
     kache_bin: str | None = None,
+    legacy_cache_root: str | Path | None = None,
+    remote_tmp_root: str | Path | None = None,
 ) -> tuple[int, dict]:
     """Run read-only --plan (default) or explicit --apply across selected CuteAFD build hosts."""
     now_dt = (now_utc or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
@@ -3874,6 +4023,7 @@ def run_multihost_gc(
             'reclaimable_docker_images': 0,
             'reclaimable_docker_bytes': 0,
             'reclaimable_bytes': 0,
+            'kept_bytes': 0,
             'removed_containers': 0,
             'removed_paths': 0,
             'removed_build_caches': 0,
@@ -3916,6 +4066,9 @@ def run_multihost_gc(
             totals['reclaimable_docker_images'] += int(ht.get('reclaimable_docker_images', 0))
             totals['reclaimable_docker_bytes'] += int(ht.get('reclaimable_docker_bytes', 0))
             totals['reclaimable_bytes'] += int(ht.get('reclaimable_bytes', 0))
+            totals['kept_bytes'] += int(ht.get('kept_bytes', 0)) or sum(
+                int(k.get('bytes', 0)) for k in (h.get('kept') or ())
+            )
             totals['removed_containers'] += int(ht.get('removed_containers', 0))
             totals['removed_paths'] += int(ht.get('removed_paths', 0))
             totals['removed_build_caches'] += int(ht.get('removed_build_caches', 0))
@@ -4198,6 +4351,7 @@ def run_multihost_gc(
         approved_image_ids=None,
         approved_image_deps=None,
         approved_image_refs=None,
+        approved_image_tags=None,
         approved_docker_build_cache=None,
         expected_cache_root=None,
     ) -> dict:
@@ -4235,9 +4389,21 @@ def run_multihost_gc(
         ]
         wip_block_entries = _wip_liveness_block_entries(host_scan_failures)
         wip_blocks = [b['reason'] for b in wip_block_entries]
+        eff_legacy_root: str | None = None
+        if legacy_cache_root is not None:
+            eff_legacy_root = str(legacy_cache_root)
+        elif not spec.is_local and remote_runner is None:
+            eff_legacy_root = '~/.cache/cuteafd'
+        eff_remote_tmp_root: str | None = None
+        if not spec.is_local:
+            if remote_tmp_root is not None:
+                eff_remote_tmp_root = str(remote_tmp_root)
+            elif remote_runner is None:
+                eff_remote_tmp_root = '/tmp'
         return {
             'host': spec.name,
             'role': spec.role,
+            'is_remote': not spec.is_local,
             'mode': mode,
             'cleanup_class': cleanup_class,
             'no_kache': no_kache,
@@ -4251,6 +4417,8 @@ def run_multihost_gc(
             'keep_newest_placements': keep_newest_placements,
             'no_placement_prune': host_agent.PLACEMENT_MIGRATION_FREEZE or no_placement_prune,
             'cache_root': host_cache_root,
+            'legacy_cache_root': eff_legacy_root,
+            'remote_tmp_root': eff_remote_tmp_root,
             'work_gc_lock_path': str(inventory.state_dir / 'work' / 'gc.lock') if spec.is_local else None,
             'expected_cache_root': expected_cache_root,
             'coordinator_pins': coordinator_pins_payload,
@@ -4282,6 +4450,7 @@ def run_multihost_gc(
             'approved_image_ids': approved_image_ids,
             'approved_image_deps': approved_image_deps or {},
             'approved_image_refs': approved_image_refs or {},
+            'approved_image_tags': approved_image_tags,
             'approved_docker_build_cache': approved_docker_build_cache,
             'require_docker': True,
             'docker_bin': docker_bin,
@@ -4310,6 +4479,15 @@ def run_multihost_gc(
             )
             groups_by_lock.setdefault(lock_key, []).append((idx, spec))
 
+        def _is_untargeted_narrowed_spark(spec: HostSpec, liv: PeerswarmLiveness) -> bool:
+            return (
+                not allow_busy
+                and cleanup_class == 'scraps'
+                and liv.narrowed_sparks_lock_held
+                and inventory.host_shared_lock.get(spec.name) == 'sparks'
+                and not liv.exclusive_hosts.get(spec.name)
+            )
+
         def _run_plan_group(group: list[tuple[int, HostSpec]]) -> list[tuple[int, dict]]:
             results: list[tuple[int, dict]] = []
             for idx, spec in group:
@@ -4323,6 +4501,19 @@ def run_multihost_gc(
                     _record_observed_scan_failure_list(res.get('remote_script_scan_failures') or [])
                     res['active_peerswarm_jobs'] = post_liv.active_jobs_by_host.get(spec.name, [])
                     res['host_lease'] = {'skipped_allow_busy': True}
+                    results.append((idx, res))
+                    continue
+                if _is_untargeted_narrowed_spark(spec, liveness):
+                    post_liv = load_full_liveness()
+                    post_excl = post_liv.exclusive_hosts.get(spec.name)
+                    if post_excl:
+                        results.append((idx, _skipped_exclusive_host_report(spec, post_excl)))
+                        continue
+                    payload = build_host_payload(spec, 'plan', post_liv)
+                    res = exec_remote(spec.name, payload, plan_timeout) if not spec.is_local else exec_local(payload, plan_timeout)
+                    _record_observed_scan_failure_list(res.get('remote_script_scan_failures') or [])
+                    res['active_peerswarm_jobs'] = post_liv.active_jobs_by_host.get(spec.name, [])
+                    res['host_lease'] = {'bypassed_narrowed_sparks_lock': True}
                     results.append((idx, res))
                     continue
                 with _acquire_lease(
@@ -4378,6 +4569,7 @@ def run_multihost_gc(
             approved_image_ids: list[str],
             approved_image_deps: dict[str, list[str]],
             approved_image_refs: dict[str, dict[str, list[str]]],
+            approved_image_tags: dict[str, str],
             approved_docker_build_cache: bool,
             expected_cr: str | None,
             lease_info: dict,
@@ -4408,6 +4600,7 @@ def run_multihost_gc(
                 approved_image_ids=approved_image_ids,
                 approved_image_deps=approved_image_deps,
                 approved_image_refs=approved_image_refs,
+                approved_image_tags=approved_image_tags,
                 approved_docker_build_cache=approved_docker_build_cache,
                 expected_cache_root=expected_cr,
             )
@@ -4480,12 +4673,14 @@ def run_multihost_gc(
                     approved_image_ids = rev.get('approved_image_ids') or []
                     approved_image_deps = rev.get('approved_image_deps') or {}
                     approved_image_refs = rev.get('approved_image_refs') or {}
+                    approved_image_tags = rev.get('approved_image_tags') or {}
                     approved_docker_build_cache = bool(rev.get('approved_docker_build_cache', False))
                     expected_cr = rev['cache_root']
                     if (
                         not approved_cids
                         and not approved_paths
                         and not approved_image_ids
+                        and not approved_image_tags
                         and not approved_docker_build_cache
                     ):
                         res = {
@@ -4557,14 +4752,20 @@ def run_multihost_gc(
                         and isinstance(c.get('meta'), dict)
                         and ('repo_tags' in c['meta'] or 'repo_digests' in c['meta'])
                     }
+                    approved_image_tags = {
+                        str(c['target']): host_agent._normalize_image_id(str(c.get('id') or (c.get('meta') or {}).get('image_id') or ''))
+                        for c in plan_cands
+                        if c.get('kind') == 'docker_image_tag' and c.get('target')
+                        and (c.get('id') or (c.get('meta') or {}).get('image_id'))
+                    }
                     approved_paths = [
                         c['target'] for c in plan_cands
-                        if c.get('kind') not in ('wip_container', 'docker_image', 'docker_build_cache') and c.get('target')
+                        if c.get('kind') not in ('wip_container', 'docker_image', 'docker_image_tag', 'docker_build_cache') and c.get('target')
                     ]
                     approved_inodes = {
                         c['target']: [int(c['inode']['dev']), int(c['inode']['ino'])]
                         for c in plan_cands
-                        if c.get('kind') not in ('wip_container', 'docker_image', 'docker_build_cache')
+                        if c.get('kind') not in ('wip_container', 'docker_image', 'docker_image_tag', 'docker_build_cache')
                         and c.get('target') and isinstance(c.get('inode'), dict)
                     }
                     approved_path_deps = {
@@ -4572,7 +4773,7 @@ def run_multihost_gc(
                             str(x) for x in (c.get('meta') or {}).get('depends_on_container_ids', ()) if isinstance(x, str) and x
                         ]
                         for c in plan_cands
-                        if c.get('kind') not in ('wip_container', 'docker_image', 'docker_build_cache')
+                        if c.get('kind') not in ('wip_container', 'docker_image', 'docker_image_tag', 'docker_build_cache')
                         and c.get('target')
                         and (c.get('meta') or {}).get('depends_on_container_ids')
                     }
@@ -4592,6 +4793,7 @@ def run_multihost_gc(
                         approved_image_ids=approved_image_ids,
                         approved_image_deps=approved_image_deps,
                         approved_image_refs=approved_image_refs,
+                        approved_image_tags=approved_image_tags,
                         approved_docker_build_cache=approved_docker_build_cache,
                         expected_cr=expected_cr,
                         lease_info={'skipped_allow_busy': True},
@@ -4632,6 +4834,32 @@ def run_multihost_gc(
                         allow_busy=allow_busy,
                     )
                     completed_hosts.append(spec.name)
+                    continue
+
+                # G7: If a coarse `sparks` lock is held exclusively for an explicit subset of Sparks
+                # and this Spark is NOT in that subset, run `scraps` directly under per-entry guards
+                # instead of failing `resource hold --locks sparks --wait 0`.
+                if (
+                    not apply_exclusive
+                    and pre_liveness.narrowed_sparks_lock_held
+                    and inventory.host_shared_lock.get(spec.name) == 'sparks'
+                ):
+                    _execute_host_apply(
+                        spec,
+                        pre_liveness,
+                        approved_cids=approved_cids,
+                        approved_paths=approved_paths,
+                        approved_inodes=approved_inodes,
+                        approved_path_deps=approved_path_deps,
+                        approved_image_ids=approved_image_ids,
+                        approved_image_deps=approved_image_deps,
+                        approved_image_refs=approved_image_refs,
+                        approved_image_tags=approved_image_tags,
+                        approved_docker_build_cache=approved_docker_build_cache,
+                        expected_cr=expected_cr,
+                        lease_info={'bypassed_narrowed_sparks_lock': True},
+                        lease_log_label='narrowed_sparks_lock=True',
+                    )
                     continue
 
                 # Add LEASE_MAX_RUN_MARGIN_SECS headroom so the lease outlives post-grant checks & remote timeout (N-R4-2).
@@ -4712,6 +4940,7 @@ def run_multihost_gc(
                         approved_image_ids=approved_image_ids,
                         approved_image_deps=approved_image_deps,
                         approved_image_refs=approved_image_refs,
+                        approved_image_tags=approved_image_tags,
                         approved_docker_build_cache=approved_docker_build_cache,
                         expected_cr=expected_cr,
                         lease_info={

@@ -89,7 +89,8 @@ build_arm() { # build_arm NAME REV
   python3 "$repo/scripts/build/assert-build-filesystem.py" "$art" "$root"
   echo "== $name ($rev): coordinator release artifacts"
   cuteafd_cdi_gpu_args "${BUILD_GPU:-0}" || exit 2
-  docker run --rm "${CUTEAFD_CDI_ARGS[@]}" --ipc=host --ulimit memlock=-1:-1 \
+  docker run --rm --user "$(id -u):$(id -g)" "${CUTEAFD_CDI_ARGS[@]}" --ipc=host --ulimit memlock=-1:-1 \
+    -e HOME="$root/home" -e CARGO_HOME="$root/cargo" -e USER="$(id -un)" \
     -e CUTEAFD_RELEASE_BUILD_ROOT="$root" -v "$root:$root" \
     -e CUTEAFD_RELEASE_EXPERT_FAMILIES -e CUTEAFD_RELEASE_DSV4_AOT -e CUTEAFD_RELEASE_GLM_AOT \
     -e CUTEAFD_RELEASE_MIMO_AOT -e CUTEAFD_RELEASE_MIMO_GEOMETRIES -e CUTEAFD_RELEASE_GLMF_AOT \
