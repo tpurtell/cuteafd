@@ -1850,7 +1850,7 @@ mod tests {
 
         // 2b. Multi-projection shared-sign batch [q4, p8]: shared sign evicted at p8 step 1 BEFORE p8 tiles -> 36864.
         {
-            let batch = [q4, p8];
+            let batch = [q4, p8.clone()];
             let mut sink = HostArenaSink::new(dense_staging_arena_layout("q4_first", &batch)?);
             let stats = stage_dense_projections(d, &batch, &mut sink)?;
             sink.verify_complete()?;
@@ -1859,6 +1859,22 @@ mod tests {
             assert_eq!(stats.unique_sign_unpacks, 1);
             assert_eq!(stats.sign_cache_hits, 1);
             assert_eq!(stats.peak_transient_bytes, 4096 + 32768);
+            assert_eq!(planned, stats.peak_transient_bytes as u64);
+            assert_eq!(acc.peak_transient_staging_bytes, stats.peak_transient_bytes as u64);
+        }
+
+        // 2c. Scratch-retention guard [p8, solo_fq4]: unpacking solo_fq4's distinct 2048-byte sign_in overlaps
+        // with p8's retained 4096 + 32768 scratch -> 38912 (catches any planner that drops scratch between projections).
+        {
+            let batch = [p8, solo_fq4];
+            let mut sink = HostArenaSink::new(dense_staging_arena_layout("p8_then_solo_fq4", &batch)?);
+            let stats = stage_dense_projections(d, &batch, &mut sink)?;
+            sink.verify_complete()?;
+            let planned = dense_batch_peak_transient_bytes(&batch)?;
+            let acc = resident_accounting(&[], &batch, &[])?;
+            assert_eq!(stats.unique_sign_unpacks, 2);
+            assert_eq!(stats.sign_cache_hits, 0);
+            assert_eq!(stats.peak_transient_bytes, 4096 + 32768 + 2048);
             assert_eq!(planned, stats.peak_transient_bytes as u64);
             assert_eq!(acc.peak_transient_staging_bytes, stats.peak_transient_bytes as u64);
         }
