@@ -71,8 +71,8 @@ The staging launcher detects `muse_glimmer` from the checkpoint and runs
 `serve-muse-glimmer`. Set `MODEL_ID=meta-models/Muse-Glimmer-1.5-30B`,
 `SPARK_COUNT=0` and `RTX_GPUS=1` or `2`. Automatic selection uses one RTX.
 Two GPUs split attention heads (`ATTENTION_PLACEMENT=auto` or `heads`).
-`VISION=auto` uses the planner's placement for the bundled image and video
-tower. Select `VISION=rtx:0` explicitly or use `VISION=off` for text only.
+`VISION=auto` uses the planner's placement for the bundled image tower.
+Video input is unavailable. Select `VISION=rtx:0` explicitly or use `VISION=off` for text only.
 Audio and speculative drafting resolve to off. Prefix snapshots and host
 offload use `PREFIX_CACHE_ENTRIES` and `HOST_CACHE_BYTES` (both `auto`).
 Hardware qualification is pending. The Muse column in the release tables
@@ -358,8 +358,10 @@ at the automatic prefill shape graph mode charges the same reserve as host off
 ## Optional performance levers
 
 For Muse-Glimmer staging builds, `GQA_KV_CACHE` (full attention) and
-`SWA_KV_CACHE` (sliding attention) each default to `bf16`. Set either to
-`fp8` or `i8` for smaller KV records. Keep `ATTENTION_PRECISION=bf16`.
+`SWA_KV_CACHE` (sliding attention) each default to `bf16` during staging.
+M6 qualification will compare `i8` and `fp8` against `bf16` before choosing
+the shipping default. Set either cache to `fp8` or `i8` for smaller KV
+records. Keep `ATTENTION_PRECISION=bf16`.
 Concurrency defaults to 16 and supports up to 64 sequences.
 The default is one lane and 64 decode rows. `DECODE_ROWS=128` requests a
 larger row budget. Graphs use masked rows at a fixed width, so leave
