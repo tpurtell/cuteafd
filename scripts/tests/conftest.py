@@ -4,6 +4,7 @@ from __future__ import annotations
 import builtins
 import fcntl
 import os
+import pwd
 import sys
 from pathlib import Path
 
@@ -18,8 +19,15 @@ from hermetic_env import minimal_env  # noqa: E402
 # and its fair-queue tickets (hwq/) exclude the cluster's jobs. No test may touch
 # them (#1048: a script-test run held the real gpu1.lock while a hardware job
 # waited). Resolved at import, before any test can point HOME elsewhere.
+def _canonical_user_home() -> Path:
+    try:
+        return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    except (KeyError, OSError):
+        return Path.home().resolve()
+
+
 REAL_LOCK_DIR = Path.home() / "Developer/cuteafd/peerswarm.state/caches"
-REAL_POWER_LOCK_DIR = Path(os.path.realpath(Path.home() / "Developer/cuteafd/peerswarm.state/work/rtx-power-lock"))
+REAL_POWER_LOCK_DIR = Path(os.path.realpath(_canonical_user_home() / ".local" / "state" / "cuteafd" / "rtx-power-lock"))
 LOCK_DIR_ATTRIBUTES = ("LOCK_DIR", "LOCKS_DIR", "LOCK_ROOT")
 
 # Startup files a shell runs before its first command: every non-interactive bash runs
@@ -138,7 +146,7 @@ def isolated_lock_dir(tmp_path_factory, no_live_cache):
         patch.setenv("PEERSWARM_BIN", ps_bin)
     patch.setenv("PEERSWARM_ROOT", str(ws_root))
     patch.setenv("CUTEAFD_LOCK_DIR", str(lock_dir))
-    patch.setenv("CUTEAFD_RTX_POWER_LOCK_DIR", str(lock_dir / "rtx-power-lock"))
+    patch.setenv("CUTEAFD_RTX_POWER_LOCK_TEST_STATE_DIR", str(lock_dir / "rtx-power-lock"))
     patch.setenv("PEERSWARM_STATE_DIR", str(lock_dir))
     patch.delenv("PEERSWARM_HOST_ROLE", raising=False)
     # A run launched under a held lease (cpu-gate holds `cpu-gate`) must not hand that
@@ -233,6 +241,21 @@ def hermetic_launcher_host(tmp_path_factory):
     hostname = tools / "hostname"
     hostname.write_text("#!/bin/sh\nprintf 'coordinator-test\\n'\n")
     hostname.chmod(0o755)
+    # Hermetic gpu-powerd stub: floating 600 W read-only status, hard-refuse any set.
+    gpu_powerd = tools / "gpu-powerd"
+    gpu_powerd.write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" = "status" ] && [ "$2" = "--json" ]; then\n'
+        '  printf \'{"running":true,"config_error":null,"budget_w":850.0,"gpus":'
+        '[{"index":0,"max_w":600.0,"limit_w":425.0,"reading":{"limit_w":425.0},"plan":{"bound":"budget","reason":"ok"}},'
+        '{"index":1,"max_w":600.0,"limit_w":425.0,"reading":{"limit_w":425.0},"plan":{"bound":"budget","reason":"ok"}}]}\'\n'
+        '  printf \'\\n\'\n'
+        '  exit 0\n'
+        'fi\n'
+        'echo "conftest: refusing real gpu-powerd invocation: $*" >&2\n'
+        'exit 99\n'
+    )
+    gpu_powerd.chmod(0o755)
     patch.setenv("PATH", str(tools) + os.pathsep + os.environ["PATH"])
     yield
     patch.undo()

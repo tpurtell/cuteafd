@@ -1,0 +1,8 @@
+[Unit]
+Description=Reap dead CuteAFD RTX 425 W power-lock holders and restore floating 600 W
+After=default.target
+
+[Service]
+Type=oneshot
+Environment=PATH=/home/linuxbrew/.linuxbrew/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:%h/.local/bin
+ExecStart=/usr/bin/env python3 %h/Developer/cuteafd/scripts/hw/rtx_power_lock.py reap

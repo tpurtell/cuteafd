@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodically reap dead CuteAFD RTX 425 W power-lock holders
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=cuteafd-rtx-power-lock-reap.service
+
+[Install]
+WantedBy=timers.target

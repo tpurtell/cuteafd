@@ -176,10 +176,16 @@ def main() -> None:
     order = [names[0], names[1], names[1], names[0]]
     rows: list[dict] = []
     results = root / "sessions.jsonl"
-    def _on_sigterm(_signum: int, _frame: object) -> None:
-        raise SystemExit(143)
+    if not args.power_lock:
+        try:
+            rtx_power_lock.ensure_floating()
+        except rtx_power_lock.PowerLockError as exc:
+            raise SystemExit(f"bench-ab: {exc}") from exc
 
-    prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+    def _on_signal(signum: int, _frame: object) -> None:
+        raise SystemExit(128 + signum)
+
+    prev_handlers = {sig: signal.signal(sig, _on_signal) for sig in (signal.SIGTERM, signal.SIGHUP)}
     power_ctx = rtx_power_lock.hold(reason=f"bench-ab {args.label}") if args.power_lock else contextlib.nullcontext()
     try:
         with power_ctx:
@@ -194,11 +200,15 @@ def main() -> None:
                         print(json.dumps(row), flush=True)
             finally:
                 stop_all(arms, root / "stop.log")
+    except rtx_power_lock.PowerLockError as exc:
+        raise SystemExit(f"bench-ab: {exc}") from exc
     finally:
-        signal.signal(signal.SIGTERM, prev_sigterm)
-    table = summarize(rows, names)
-    (root / "summary.txt").write_text(table + "\n")
-    print(table)
+        for sig, handler in prev_handlers.items():
+            signal.signal(sig, handler)
+        if rows:
+            table = summarize(rows, names)
+            (root / "summary.txt").write_text(table + "\n")
+            print(table)
 
 
 if __name__ == "__main__":

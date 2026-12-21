@@ -2511,6 +2511,8 @@ def main(argv=None):
         state['slots'] = preflight_sm121(state, arms) if state.get('sm121') else preflight(state, arms)
         print(f"golden-run: locks {','.join(state['locks'])} held; {len(order)} runs", flush=True)
         ticket_seq = grant.get('ticket_seq') if isinstance(grant, dict) else None
+        if not state.get('sm121') and not state.get('power_lock'):
+            rtx_power_lock.ensure_floating()
         power_ctx = (
             rtx_power_lock.hold(reason=f'golden-run {args.task}', ticket_seq=ticket_seq)
             if state.get('power_lock') else contextlib.nullcontext()
