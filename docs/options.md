@@ -72,7 +72,11 @@ The staging launcher detects `muse_glimmer` from the checkpoint and runs
 `SPARK_COUNT=0` and `RTX_GPUS=1` or `2`. Automatic selection uses one RTX.
 Two GPUs split attention heads (`ATTENTION_PLACEMENT=auto` or `heads`).
 `VISION=auto` uses the planner's placement for the bundled image tower.
-Video input is unavailable. Select `VISION=rtx:0` explicitly or use `VISION=off` for text only.
+A local RTX tower accepts `video_url` parts with MP4 or WebM clips via
+`data:video/…` or the image URL fetch policy. FFmpeg samples up to 600 frames
+at a target of 2 fps. Each temporal pair contributes up to 256 vision tokens.
+Resized frame pairs share the 64 MiB decoded request limit with images.
+Select `VISION=rtx:0` explicitly or use `VISION=off` for text only.
 Audio and speculative drafting resolve to off. Prefix snapshots and host
 offload use `PREFIX_CACHE_ENTRIES` and `HOST_CACHE_BYTES` (both `auto`).
 Hardware qualification is pending. The Muse column in the release tables

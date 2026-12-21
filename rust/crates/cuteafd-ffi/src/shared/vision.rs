@@ -416,6 +416,7 @@ pub struct NativeVision {
     /// [IMG_BREAK]/[IMG_END] row after each merged row of [IMG] rows.
     span_markers: bool,
     source_pixels: bool,
+    muse_pairs: bool,
     /// Towers accepting several stills per owner turn (`cuteafd_vision_encode_batch`).
     batch: bool,
     merge: usize,
@@ -545,6 +546,8 @@ impl NativeVision {
                     || spec.tower.is_some_and(|tower| tower.projection_order == 3),
                 batch: spec.tower.is_some_and(|tower| tower.projection_order == 3),
                 source_pixels: spec.supports_source_pixels(),
+                muse_pairs: spec.abi_version == 2 && spec.reserved == 5 && spec.geometry_reserved & 1 != 0
+                    && spec.tower.is_none() && spec.perception.is_none(),
                 merge: if spec
                     .perception
                     .as_ref()
@@ -611,7 +614,8 @@ impl NativeVision {
             || h % 2 != 0
             || w % 2 != 0
             || patches > self.max_tokens * 4
-            || rgb.len() != patches * self.patch_size * self.patch_size * 3
+            || (rgb.len() != patches * self.patch_size * self.patch_size * 3
+                && !(self.muse_pairs && rgb.len() == patches * 14 * 14 * 6))
             || output.len() != output_rows(grid, self.span_markers) * self.output_width
         {
             return Err(VisionError::InvalidInput(
@@ -645,7 +649,17 @@ impl NativeVision {
         parameters: &[f32; 768],
         output: &mut [u16],
     ) -> Result<(), VisionError> {
-        validate_pixel_geometry(grid, pixels, self.patch_size, self.source_pixels)?;
+        // Video groups carry two complete RGB rasters stacked vertically.
+        // The model grid, RoPE and output span describe just one temporal group.
+        let mut canvas_grid = grid;
+        if self.muse_pairs {
+            let area = grid[0].checked_mul(grid[1]).and_then(|n| n.checked_mul(14 * 14 * 6));
+            if area == Some(rgb.len()) {
+                canvas_grid[0] = grid[0].checked_mul(2)
+                    .ok_or(VisionError::InvalidInput("video canvas overflow"))?;
+            }
+        }
+        validate_pixel_geometry(canvas_grid, pixels, self.patch_size, self.source_pixels)?;
         if !self.source_pixels {
             return self.encode_into(rgb, grid, parameters, output);
         }

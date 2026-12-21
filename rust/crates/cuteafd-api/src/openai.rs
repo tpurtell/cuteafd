@@ -172,6 +172,7 @@ pub struct ModelProfile {
     /// Fidelity feature overrides only; never advertises a loaded vision encoder.
     pub probe_media_preparer: Option<Arc<media::MediaPreparer>>,
     pub grouped_images: bool,
+    glimmer_video: bool,
     pub audio_preparer: Option<Arc<media::audio::AudioPreparer>>,
     pub audio_health: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Loaded encoder capabilities, not checkpoint metadata or requested placement.
@@ -215,7 +216,7 @@ impl ModelProfile {
     pub fn new(id: impl Into<String>, encoding: ModelEncoding) -> Self {
         let eos_token_ids = encoding.eos_token_ids();
         let capabilities = MediaCapabilities { vision: matches!(encoding, ModelEncoding::DeepseekV41), audio: false };
-        Self { trace_prefill: false, stats_diagnostics: None, expert_usage: Default::default(), id: id.into(), encoding, eos_token_ids, capabilities, engine_health: None, media_preparer: None, probe_media_preparer: None, grouped_images: false, vision_health: None,
+        Self { trace_prefill: false, stats_diagnostics: None, expert_usage: Default::default(), id: id.into(), encoding, eos_token_ids, capabilities, engine_health: None, media_preparer: None, probe_media_preparer: None, grouped_images: false, glimmer_video: false, vision_health: None,
             audio_preparer: None, audio_health: None, gateway: None, v41_turns: V41Turns::default(), tokenizer_snapshot: None,
             literal_tokens: Arc::new(cuteafd_loader_io::LiteralTokens::new([
                 "<｜deepseek_image｜>", "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>",
@@ -242,9 +243,21 @@ impl ModelProfile {
     /// Install only after the matching encoder is loaded and ready. A processor
     /// alone must never be advertised as a vision deployment.
     pub fn with_loaded_vision(mut self, preparer: Arc<media::MediaPreparer>) -> Self {
+        self.glimmer_video = false;
         self.media_preparer = Some(preparer);
         self.capabilities.vision = true;
         self
+    }
+
+    /// Opt in only after loading a tower that accepts temporal pairs.
+    pub fn with_glimmer_video(mut self, snapshot: &std::path::Path) -> anyhow::Result<Self> {
+        anyhow::ensure!(self.capabilities.vision && !self.grouped_images
+            && matches!(&self.encoding, ModelEncoding::Muse(encoding) if encoding.is_glimmer())
+            && self.media_preparer.as_ref().is_some_and(|p| p.config().family == cuteafd_loader_io::media::ImageFamily::Muse),
+            "Glimmer video requires a loaded Muse-Glimmer vision encoder");
+        media::glimmer::validate_processor(snapshot)?;
+        self.glimmer_video = true;
+        Ok(self)
     }
 
     pub fn with_grouped_vision(mut self, preparer: Arc<media::MediaPreparer>) -> Self {
@@ -901,6 +914,7 @@ struct MediaWork {
     images: Vec<deepseek_recipe_core::multimodal::ImageSource>,
     /// Generic-family images, in template order.
     media: Vec<media::MediaSource>,
+    videos: Vec<usize>,
     audio: Vec<(String, cuteafd_loader_io::media::audio::AudioFormat)>,
 }
 
@@ -961,7 +975,7 @@ fn build_with_receipt(profile: &ModelProfile, limits: NativeLimits, headers: &ax
                 "message":message,"type":"invalid_request_error","param":"max_pixels"}}))).into_response()),
         })?;
     }
-    images::guard_content(&mut body, profile.capabilities).map_err(Rejection::bad)?;
+    images::guard_media(profile.glimmer_video, &mut body, profile.capabilities).map_err(Rejection::bad)?;
     let probe = headers.get(probe::HEADER).and_then(|v| v.to_str().ok()).and_then(|id| probe::registry().claim(id));
     let probe_preparer = probe.as_ref().filter(|p| p.spec.feature_scoring())
         .and(profile.probe_media_preparer.as_ref());
@@ -1043,9 +1057,9 @@ fn build_shielded(
     if !audio_sources.is_empty() && profile.audio_health.as_ref().is_none_or(|h| !h.load(Ordering::Acquire)) {
         return Err(Rejection::unavailable("audio encoder unavailable"));
     }
-    let media_sources = match &profile.media_preparer {
-        Some(preparer) => media::extract_image_sources(&body, preparer.limits.images).map_err(Rejection::bad)?,
-        None => Vec::new(),
+    let (media_sources, videos) = match &profile.media_preparer {
+        Some(preparer) => media::extract_sources(&body, preparer.limits.images, profile.glimmer_video).map_err(Rejection::bad)?,
+        None => (Vec::new(), Vec::new()),
     };
     if (!media_sources.is_empty() || probe.as_ref().is_some_and(|p| !p.spec.media.is_empty()))
         && profile.vision_health.as_ref().is_some_and(|h| !h.load(Ordering::Acquire)) {
@@ -1140,6 +1154,10 @@ fn build_shielded(
         Some((Ok(thinking), encoding)) => Some((encoding, body.clone(), thinking)),
         Some((Err(message), _)) => return Err(Rejection::bad(message)),
     };
+    if !videos.is_empty() {
+        // The native template retained the original parts. The text adapter only validates the envelope.
+        media::glimmer::strip_adapter_video(&mut body);
+    }
     // Clients written for vLLM/SGLang send `enable_thinking` (top level or in
     // `chat_template_kwargs`) instead of `thinking.type`; honour it for every
     // template when `thinking` itself is absent.
@@ -1592,12 +1610,13 @@ fn build_shielded(
     let (prompt, literal_spans) = if let Some(spans) = direct_literals { (prompt, spans) }
         else { shield.finish(prompt, matches!(profile.encoding, ModelEncoding::DeepseekV41)) };
     Ok(Built { receipt, prompt, literal_spans, constraint, max_tokens, sampling, stop_token_ids, processor, validator,
-        work: MediaWork { images: image_sources, media: media_sources, audio: audio_sources },
+        work: MediaWork { images: image_sources, media: media_sources, videos, audio: audio_sources },
         probe, streaming, include_usage, id, model, stop_sequences, tap, finish_detail })
 }
 
 /// Prepared media for one request (decoded on blocking threads).
 struct Prepared {
+    video_prompts: Vec<String>,
     image_groups: Vec<cuteafd_loader_io::media::PreparedImageGroup>,
     images: Vec<cuteafd_loader_io::V41Image>,
     media: Vec<Arc<cuteafd_loader_io::media::PreparedImage>>,
@@ -1613,7 +1632,7 @@ impl Prepared {
 /// (when held) bounds waiters while the decoders run.
 async fn prepare_media(profile: &ModelProfile, decoder: &images::ImageDecoder, work: MediaWork,
     probe: Option<&Arc<probe::Probe>>) -> Result<Prepared, Rejection> {
-    let MediaWork { images: image_sources, media: media_sources, audio: audio_sources } = work;
+    let MediaWork { images: image_sources, media: media_sources, videos, audio: audio_sources } = work;
     let images = if image_sources.is_empty() { Vec::new() } else {
         // A C16 burst should wait here instead of imposing a hidden C4 image limit.
         let slot = decoder.slots.clone().acquire_owned().await
@@ -1629,7 +1648,7 @@ async fn prepare_media(profile: &ModelProfile, decoder: &images::ImageDecoder, w
         }
     };
     let grouped=profile.grouped_images && probe.is_none_or(|p|p.spec.media.is_empty());
-    let (media,image_groups) = if media_sources.is_empty() { (Vec::new(),Vec::new()) } else {
+    let (media,image_groups,video_prompts) = if media_sources.is_empty() { (Vec::new(),Vec::new(),Vec::new()) } else {
         let preparer = profile.media_preparer.as_ref().or_else(|| probe.filter(|p| p.spec.feature_scoring())
             .and(profile.probe_media_preparer.as_ref())).expect("validated media preparer").clone();
         let slot = preparer.slots.clone().acquire_owned().await
@@ -1641,8 +1660,11 @@ async fn prepare_media(profile: &ModelProfile, decoder: &images::ImageDecoder, w
             if grouped {
                 let groups=preparer.prepare_groups(&media_sources)?;
                 let images=groups.iter().flat_map(|g|g.images.iter().cloned()).collect();
-                Ok::<_,anyhow::Error>((images,groups))
-            }else {Ok((preparer.prepare_verified(&media_sources, &hashes)?.images,Vec::new()))}
+                Ok::<_,anyhow::Error>((images,groups,Vec::new()))
+            } else {
+                let (prepared, prompts) = preparer.prepare_visual(&media_sources, &hashes, &videos)?;
+                Ok((prepared.images, Vec::new(), prompts))
+            }
         }).await {
             Ok(Ok(prepared)) => prepared,
             Ok(Err(message)) => return Err(Rejection::bad(message)),
@@ -1663,7 +1685,7 @@ async fn prepare_media(profile: &ModelProfile, decoder: &images::ImageDecoder, w
             Err(message) => return Err(Rejection::new(StatusCode::INTERNAL_SERVER_ERROR, message)),
         }
     };
-    Ok(Prepared { image_groups, images, media, audio })
+    Ok(Prepared { image_groups, images, media, audio, video_prompts })
 }
 
 /// Shared engine-facing state the chat route and the gateway backend submit through.
@@ -1761,6 +1783,8 @@ impl Submitter {
         if let Some(reason) = self.recorded_health.reason() {
             return Err(Rejection::terminal_unavailable(reason));
         }
+        let (prompt, literal_spans) = media::glimmer::expand(prompt, literal_spans, &prepared.video_prompts)
+            .map_err(Rejection::bad)?;
         let (image_tokens, audio_tokens) = (prepared.image_tokens(), prepared.audio_tokens());
         // Unbounded on purpose: inference threads send without ever blocking, so a
         // client that stops reading cannot stall the shared scheduler. A request's

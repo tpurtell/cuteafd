@@ -14,7 +14,7 @@ ENV PATH=/opt/cargo/bin:${PATH}
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-      bash ca-certificates curl git git-lfs jq ripgrep pkg-config \
+      bash ca-certificates curl ffmpeg git git-lfs jq ripgrep pkg-config \
       build-essential clang cmake ninja-build nasm python3-venv libpcre2-dev \
       rdma-core ibverbs-providers libibverbs-dev perftest \
       openssh-client netcat-openbsd iproute2 pciutils && \
