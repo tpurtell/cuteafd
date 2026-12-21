@@ -322,6 +322,7 @@ pub fn lm_head_stems(config: &Value) -> Option<&'static [&'static str]> {
         || model_type(config) == Some("qwen3_5")
         || has_arch(config, "Lfm3ForCausalLM")
         || model_type(config) == Some("lfm3")
+        || model_type(config) == Some("muse_glimmer")
         || has_arch(config, "Step5ForConditionalGeneration")
         || has_arch(config, "Step5ForCausalLM")
         || matches!(model_type(config), Some("step5_vl" | "step5"))
@@ -396,6 +397,7 @@ pub fn detect_family_id(config: &Value) -> Option<&'static str> {
     if has_arch(config, "Qwen3_5ForConditionalGeneration") || model_type(config) == Some("qwen3_5") {
         return Some("qwen3_5");
     }
+    if model_type(config) == Some("muse_glimmer") { return Some("muse_glimmer"); }
     if model_type(config) == Some("lfm3") || has_arch(config, "Lfm3ForCausalLM") {
         return Some("lfm3");
     }

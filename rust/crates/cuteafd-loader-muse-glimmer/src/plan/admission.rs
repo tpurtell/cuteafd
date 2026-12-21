@@ -60,10 +60,11 @@ pub fn solve(
         opts.context_tokens <= cfg.max_position_embeddings as u64,
         "requested context exceeds Glimmer checkpoint"
     );
-    let context = p::Context::resolve(
-        cfg.max_position_embeddings as u64,
-        (opts.context_tokens > 0).then_some(opts.context_tokens),
-    );
+    let context = if opts.context_tokens == 0 {
+        p::Context::automatic(cfg.max_position_embeddings as u64)
+    } else {
+        p::Context::pinned(opts.context_tokens)
+    };
     let slots = opts.resolved_concurrency(ID);
     cuteafd_core::concurrency::validate(ID, slots)?;
     ensure!(
@@ -71,6 +72,10 @@ pub fn solve(
         "Glimmer state slots follow concurrency and positional marks follow the prefix budget"
     );
     let rows = u64::from(opts.decode_rows);
+    ensure!(
+        slots <= rows,
+        "Glimmer needs at least one decode row per active sequence"
+    );
     let kv = KvLayout::new(&cfg, world, opts.glimmer_kv, rows)?;
     let rank_geometry = &kv.geometry.ranks[0];
     let page = rank_geometry.persistent_unit_bytes;
@@ -520,7 +525,16 @@ pub(super) fn layout(
     report.phase_ledger = Some(SolvedPhaseLedger::from(&plan));
     report.encoder = Some(admitted.encoder);
     report.max_image_tokens = Some(muse_vision::MAX_TOKENS as usize);
-    Ok(MemoryLayout{devices,pool_tokens:plan.pool_tokens,waste:vec![],notes:vec![
-    format!("Glimmer {} token context, {} active rings and {} prefix marks.",plan.served_context(),admitted.slots,admitted.marks),
-    "Offline SM120 module and graph forecasts require reconciliation against startup measurements.".into()]})
+    let extent = format!(
+        "Glimmer {} token context, {} active rings and {} prefix marks.",
+        plan.served_context(),
+        admitted.slots,
+        admitted.marks,
+    );
+    Ok(MemoryLayout {
+        devices,
+        pool_tokens: plan.pool_tokens,
+        waste: vec![],
+        notes: vec![extent, "Offline SM120 module and graph forecasts require reconciliation against startup measurements.".into()],
+    })
 }
