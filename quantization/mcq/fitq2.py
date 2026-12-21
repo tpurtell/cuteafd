@@ -190,7 +190,7 @@ class Plan:
     """
 
     def __init__(self, items, *, names, model_type, min_bytes=file_layout.MIN_FILE_BYTES,
-                 max_bytes=file_layout.MAX_FILE_BYTES):
+                 max_bytes=file_layout.MAX_FILE_BYTES, split_outer_vision=False):
         if set(names) != set(NAME_KEYS) or not all(isinstance(v, str) and v for v in names.values()):
             raise ValueError(f"meta.names needs non-empty {', '.join(NAME_KEYS)}")
         if not isinstance(model_type, str) or not model_type:
@@ -243,7 +243,7 @@ class Plan:
                 keys[name] = ("table", name)
             elif r["layer"] >= 0:
                 keys[name] = ("layer", ("", r["layer"]))
-            elif r["kind"] == "exact" and _OUTER_VISION.search(name):
+            elif split_outer_vision and r["kind"] == "exact" and _OUTER_VISION.search(name):
                 keys[name] = ("outer", f"{r['unit']}:vision")
             else:
                 keys[name] = ("outer", r["unit"])
@@ -446,11 +446,12 @@ class Plan:
         return tensors
 
     @classmethod
-    def from_adapter(cls, adapter, *, core_code=DEFAULT_CORE_CODE, mix=None, **bounds):
+    def from_adapter(cls, adapter, *, core_code=DEFAULT_CORE_CODE, mix=None, split_outer_vision=None, **bounds):
         """The plan of one adapter's pass: its native tensors exact, its core modules at ``core_code``, its routed
         experts at their width (a drafter's in the ``mtp`` stack), or with ``mix`` (``allocate.Split``) at the widths
         it lays out until ``decide``. MoE adapters take ``CORE_CODES`` (``fq6`` or ``plain8``); dense-only adapters
-        (zero routed experts) take any single code in ``DENSE_CORE_CODES`` and no ``mix``."""
+        (zero routed experts) take any single code in ``DENSE_CORE_CODES`` and no ``mix``. Outer vision exact tensors
+        stay in their unit unless the adapter explicitly opts in with ``split_outer_vision = True``."""
         routed = has_routed_experts(adapter)
         allowed_codes = CORE_CODES if routed else DENSE_CORE_CODES
         if core_code not in allowed_codes:
@@ -520,7 +521,10 @@ class Plan:
         document = adapter.document
         model_type = (document.get("model_type") or document.get("text_config", {}).get("model_type")
                       or getattr(adapter, "name", None))
-        return cls(items, names=names_for(adapter, items), model_type=model_type, **bounds)
+        if split_outer_vision is None:
+            split_outer_vision = bool(getattr(adapter, "split_outer_vision", False))
+        return cls(items, names=names_for(adapter, items), model_type=model_type,
+                   split_outer_vision=split_outer_vision, **bounds)
 
 
 def unit_layer(adapter, unit, drafter_units=()):

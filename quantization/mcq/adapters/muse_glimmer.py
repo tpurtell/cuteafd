@@ -178,6 +178,9 @@ class _Layer:
 class Adapter:
     name = "muse_glimmer"
     dense_only = True
+    # The bundled 50-layer vision tower (~3.7 GB) and embed_tokens (~2.7 GB) both belong to unit "embed";
+    # opting into outer-vision splitting keeps every FITQ 2.0 shard inside the 2..5 GB file-layout bounds.
+    split_outer_vision = True
     assets = ASSETS
     chat = CHAT
     original_core_dtype = ORIGINAL_CORE_DTYPE
@@ -193,13 +196,15 @@ class Adapter:
         return (__file__, *(module.__file__ for module in _vendor()))
 
     def pins(self):
-        """The pinned Transformers source whose decoder and masking arithmetic this adapter runs."""
+        """The pinned Transformers source whose decoder and masking arithmetic this adapter runs, plus the pinned
+        chat-template options (``current_date`` and ``reasoning_effort``) so calibration rendering is reproducible."""
         lock = json.loads((REPOSITORY / "third_party/transformers.lock.json").read_text())
         tree = (REPOSITORY / "third_party/transformers").resolve()
         for module in _vendor():
             if not Path(module.__file__).resolve().is_relative_to(tree):
                 raise ValueError(f"{module.__name__} is not imported from the pinned Transformers source")
-        return dict(transformers=dict(revision=lock["revision"], source_tree_sha256=lock["source_tree_sha256"]))
+        return dict(transformers=dict(revision=lock["revision"], source_tree_sha256=lock["source_tree_sha256"]),
+                    chat=dict(self.chat))
 
     def __init__(self, source, prompts, *, core_widths=(6,), expert_bits=6, units=None):
         self.source, self.inventory = source, source.inventory()
@@ -326,7 +331,7 @@ class Adapter:
             sizes[role] = sizes.get(role, 0) + self.inventory[name].nbytes
         return dict(adapter=self.name, dense_only=True, layers=self.layers, units=len(self._all),
                     tensors=counts, source_bytes=sizes, prompts=len(self.prompts),
-                    tokens=sum(ids.numel() for ids in self.prompts))
+                    tokens=sum(ids.numel() for ids in self.prompts), chat=dict(self.chat))
 
     def working_set(self, workers):
         """Peak device and local disk owners from geometry (dense-only: resident layer, four FP64 Hessians,
