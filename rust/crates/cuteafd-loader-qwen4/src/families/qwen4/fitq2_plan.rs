@@ -8538,11 +8538,10 @@ mod tests {
     /// - a class H package whose layers use 3, 2, 1 and 4 codes and a flat `fq6` layer.
     /// Every staged layer holds exactly the partition's own codes over one expert stride, its
     /// arena equals the memory table's per-layer layout, the bank check accepts the complete slot
-    /// bank of the package's class, and the planner's warning names the measured-slower `fq6` cells.
+    /// bank of the package's class.
     #[test]
     fn slot_packages_plan_price_and_verify_on_rtx_and_sparks() -> Result<()> {
         use crate::families::qwen4::fitq2::test_fixture::install_fitq2_slot_program_bank;
-        use cuteafd_loader_placement::formats::fitq2::fitq2_slot_dispatch_gaps;
         use cuteafd_loader_io::formats::{
             exl3_storage::{FITQ_FQ1, FITQ_FQ1P25, FITQ_FQ1P75, FITQ_Q3K2P5, FITQ_Q3K4P5},
             fitq2::slots::SlotClass,
@@ -8604,16 +8603,6 @@ mod tests {
                 assert!(table.rtx_ranks.iter().all(|rank| rank.other_bytes() == 0));
                 assert!(table.spark_ranks.iter().all(|rank| rank.other_bytes() == 0));
             }
-            // TJ Ask #336: the planner's (a3) warning names the flat fq6 slot layer at Qwen4's whole
-            // width on SM120, the only measured-slower cell these layers hit.
-            let gaps = fitq2_slot_dispatch_gaps(&view, [12, 0], 1, 1)?;
-            let expected: &[(&str, usize)] = if class == SlotClass::H {
-                &[("model.language_model.layers.5.mlp", 8), ("model.language_model.layers.5.mlp", 16)]
-            } else {
-                &[]
-            };
-            assert_eq!(gaps.iter().map(|gap| (gap.layer.as_str(), gap.capacity)).collect::<Vec<_>>(), expected);
-            assert!(fitq2_slot_dispatch_gaps(&view, [12, 0], 2, 1)?.is_empty());
             // The per-layer code sets the fixtures wrote.
             if class == SlotClass::H {
                 let part = Qwen4Fitq2Topology::new(1, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?

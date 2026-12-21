@@ -401,31 +401,6 @@ pub fn fitq2_shared_routed_programs(
     }
 }
 
-/// A slot-ABI layer whose code set hits a measured cell of the default dispatch table: the table
-/// keeps the flat or paired program there (TJ Ask #336, never slower), but that program needs the
-/// paired layout, so the slot plan runs the general kernel at this capacity, measured slower. A gap
-/// for the switch-over (#1053 ticket (g)) to close, reported by the planner, never fatal.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct SlotDispatchGap {
-    pub layer: String,
-    pub ep_rank: usize,
-    pub kinds: Vec<&'static str>,
-    pub capacity: usize,
-    pub program: cuteafd_loader_io::formats::fitq2::slots::SlotProgram,
-    /// The table's measured ratio (general over base).
-    pub evidence: &'static str,
-}
-
-impl SlotDispatchGap {
-    pub fn describe(&self) -> String {
-        format!(
-            "{} (EP group {}, codes {}) runs the FITQ 2.0 general kernel at capacity {} where the default dispatch \
-             keeps the {:?} program, measured slower ({}); the slot layout cannot bind that program (gap for #1053 (g))",
-            self.layer, self.ep_rank, self.kinds.join(" + "), self.capacity, self.program, self.evidence
-        )
-    }
-}
-
 /// Canonical Option-C `fitq2_routed_layout` manifest tag for `tile_order`.
 pub const fn routed_layout_name(tile_order: ExpertTileOrder) -> &'static str {
     match tile_order {
@@ -603,77 +578,6 @@ impl Fitq2RoutedPrograms {
             package", found.name(), class.name());
         Ok(Some(record.tile_order))
     }
-}
-
-/// The [`SlotDispatchGap`]s of a slot-ABI checkpoint on `compute` (`[12, 0]` RTX, `[12, 1]` Spark),
-/// with each layer's experts split over `ep_groups` and its intermediate over `routed_tp`. Empty for
-/// a paired checkpoint, which keeps today's programs.
-pub fn fitq2_slot_dispatch_gaps(
-    view: &CheckpointView,
-    compute: [i32; 2],
-    routed_tp: usize,
-    ep_groups: usize,
-) -> Result<Vec<SlotDispatchGap>> {
-    use cuteafd_loader_io::formats::fitq2::slots::{code_kind, FITQ2_SLOTS_BASE_CELLS};
-    if fitq2_routed_abi(view)? == Fitq2RoutedAbi::Paired {
-        return Ok(Vec::new());
-    }
-    ensure!(routed_tp > 0 && ep_groups > 0, "invalid FITQ 2.0 routed EP{ep_groups} x TP{routed_tp}");
-    let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
-    let count = layers(view)?;
-    // (layer, ep rank) -> codes, and layer -> (experts, hidden, intermediate).
-    let mut groups = BTreeMap::<(String, usize), BTreeSet<usize>>::new();
-    let mut shapes = BTreeMap::<String, (usize, usize, usize)>::new();
-    for (name, record) in &manifest.records {
-        let Kind::Linear { marker, .. } = &record.kind else {
-            continue;
-        };
-        if mtp(name, count) || !routed(name) {
-            continue;
-        }
-        let (prefix, tail) = name.split_once(".experts.").with_context(|| format!("{name}: missing .experts."))?;
-        let (expert, projection) = tail.split_once('.').with_context(|| format!("{name}: missing projection"))?;
-        let expert: usize = expert.parse().with_context(|| format!("{name}: invalid expert"))?;
-        groups.entry((prefix.to_owned(), expert)).or_default().insert(*marker as usize);
-        if matches!(projection.strip_suffix(".weight").unwrap_or(projection), "down_proj" | "down" | "w2") {
-            let [hidden, intermediate] = record.shape.as_slice() else { bail!("{name}: invalid down shape") };
-            let shape = shapes.entry(prefix.to_owned()).or_insert((0, *hidden, *intermediate));
-            shape.0 += 1;
-        }
-    }
-    let mut by_group = BTreeMap::<(String, usize), BTreeSet<usize>>::new();
-    for ((prefix, expert), codes) in groups {
-        let &(experts, _, _) = shapes.get(&prefix)
-            .with_context(|| format!("{prefix}: routed experts without a down projection"))?;
-        ensure!(expert < experts, "{prefix}: expert {expert} lies outside its {experts} down projections");
-        ensure!(experts % ep_groups == 0, "{prefix}: {experts} experts do not divide EP{ep_groups}");
-        by_group.entry((prefix, expert / (experts / ep_groups))).or_default().extend(codes);
-    }
-    let mut gaps = Vec::new();
-    for ((layer, ep_rank), codes) in by_group {
-        let (_, hidden, intermediate) = shapes[&layer]; // every group's prefix was looked up above
-        let mut kinds = codes.iter().map(|&code| code_kind(code)
-            .with_context(|| format!("{layer}: {code} is not a FITQ 2.0 routed marker")))
-            .collect::<Result<Vec<_>>>()?;
-        kinds.sort_by_key(|kind| cuteafd_loader_io::formats::fitq2::slots::FITQ2_CODE_LADDER
-            .iter().position(|(name, _)| name == kind));
-        for cell in FITQ2_SLOTS_BASE_CELLS.iter().filter(|cell| cell.compute == compute
-            && cell.kinds == kinds.as_slice() && cell.hidden == hidden && intermediate % routed_tp == 0
-            && cell.intermediate == intermediate / routed_tp)
-        {
-            let (program, _) = cuteafd_loader_io::formats::fitq2::slots::default_program(
-                compute, &codes.iter().copied().collect::<Vec<_>>(), hidden, intermediate / routed_tp, cell.capacity)?;
-            gaps.push(SlotDispatchGap {
-                layer: layer.clone(),
-                ep_rank,
-                kinds: kinds.clone(),
-                capacity: cell.capacity,
-                program,
-                evidence: cell.evidence,
-            });
-        }
-    }
-    Ok(gaps)
 }
 
 /// Exact physical byte range of one manifest part inside its shard file.
@@ -3617,33 +3521,10 @@ mod tests {
         Ok(())
     }
 
-    /// #1053 (a3), TJ Ask #336: a mixed slot plan with one layer on a measured-slower cell (sm_120,
-    /// Qwen4 2048 x 512, fq6 alone at capacities 8 and 16) reports that layer, its capacities and
-    /// the table's ratio as gaps; other arches, splits and paired checkpoints report none.
+    /// #1053 (a3): a malformed slot checkpoint is refused by name, never a panic.
     #[test]
-    fn mixed_slot_plan_reports_layers_on_measured_slower_cells() -> Result<()> {
-        use crate::formats::fitq2_writer_fixture::write_routed_code_fixture;
+    fn slot_staging_refuses_an_expert_without_a_down_projection() -> Result<()> {
         use cuteafd_loader_io::formats::fitq2::fixture::{generate_custom_checkpoint, FixtureLinearSpec};
-        use cuteafd_loader_io::formats::fitq2::slots::SlotProgram;
-        let dir = tempfile::tempdir()?;
-        write_routed_code_fixture(dir.path(), 2048, 512, &[
-            &[("fq6", "fq6"); 2],
-            &[("fq1", "fq1"), ("fq2", "fq2"), ("fq3", "fq3"), ("fq3", "fq2")],
-        ])?;
-        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-        assert_eq!(fitq2_routed_abi(&view)?, Fitq2RoutedAbi::Slots);
-        let gaps = fitq2_slot_dispatch_gaps(&view, [12, 0], 1, 1)?;
-        assert_eq!(gaps.iter().map(|gap| (gap.layer.as_str(), gap.capacity, gap.program)).collect::<Vec<_>>(),
-            [("model.layers.0.mlp", 8, SlotProgram::Flat), ("model.layers.0.mlp", 16, SlotProgram::Flat)]);
-        let text = gaps[0].describe();
-        assert!(text.contains("main 1.0480, swapped 1.0460") && text.contains("capacity 8")
-            && text.contains("#1053 (g)"), "{text}");
-        // Both EP groups of layer 0 hold only fq6.
-        assert_eq!(fitq2_slot_dispatch_gaps(&view, [12, 0], 1, 2)?.len(), 4);
-        assert!(fitq2_slot_dispatch_gaps(&view, [12, 1], 1, 1)?.is_empty());
-        assert!(fitq2_slot_dispatch_gaps(&view, [12, 0], 2, 1)?.is_empty());
-
-        // A malformed slot checkpoint (expert 2 has no down projection) fails by name, never panics.
         let broken = tempfile::tempdir()?;
         let lin = |name: String, shape: [usize; 2], code: &str, sign: &str| FixtureLinearSpec {
             record_name: name, layer: 0, role: "proj".into(), shape, code: code.into(), sign_in: sign.into(), shard: 0 };
@@ -3661,13 +3542,9 @@ mod tests {
             &[("L0.in", 256, 0, 0), ("L0.e0.d", 256, 0, 0), ("L0.e1.d", 256, 0, 0)], &linears,
             &[("model.norm.weight", "BF16", vec![256], -1i64, "norm", 0usize)]);
         let view = CheckpointView::select(broken.path(), CoreView::Original)?;
-        let error = format!("{:#}", fitq2_slot_dispatch_gaps(&view, [12, 0], 1, 1).unwrap_err());
-        assert!(error.contains("expert 2 lies outside its 2 down projections"), "{error}");
-
-        let paired = tempfile::tempdir()?;
-        write_routed_code_fixture(paired.path(), 2048, 512, &[&[("fq6", "fq6"); 2]])?;
-        let view = CheckpointView::select(paired.path(), CoreView::Original)?;
-        assert!(fitq2_slot_dispatch_gaps(&view, [12, 0], 1, 1)?.is_empty());
+        let error = format!("{:#}", plan_routed_staging_abi(&view, 1, 0, false, false, ExpertTileOrder::InputMajor,
+            Fitq2RoutedAbi::Slots).unwrap_err());
+        assert!(error.contains("experts.2") && error.contains("down"), "{error}");
         Ok(())
     }
 }

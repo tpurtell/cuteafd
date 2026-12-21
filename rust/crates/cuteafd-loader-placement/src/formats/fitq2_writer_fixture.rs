@@ -213,13 +213,11 @@ mod tests {
     #[test]
     fn slot_abi_plans_per_layer_slots_over_one_expert_stride() -> Result<()> {
         use crate::formats::fitq2::{
-            fitq2_routed_abi, fitq2_slot_dispatch_gaps, plan_routed_layer_staging_abi, plan_routed_staging_abi,
+            fitq2_routed_abi, plan_routed_layer_staging_abi, plan_routed_staging_abi,
             Fitq2RoutedAbi,
         };
         let (_dir, view) = view()?;
         assert_eq!(fitq2_routed_abi(&view)?, Fitq2RoutedAbi::Slots);
-        // L-class codes hit no measured slower cell.
-        assert!(fitq2_slot_dispatch_gaps(&view, [12, 0], 1, 1)?.is_empty());
         let expected: [&[usize]; 3] = [&[FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2], &[FITQ_FQ1P25, FITQ_FQ2], &[FITQ_FQ1P25]];
         for world in [1, 2] {
             let slots = plan_routed_staging_abi(&view, world, 0, false, false, ExpertTileOrder::InputMajor,
