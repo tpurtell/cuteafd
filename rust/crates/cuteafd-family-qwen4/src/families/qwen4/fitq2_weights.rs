@@ -27,10 +27,6 @@ use crate::shared::{
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{memory_layout::ArenaTag, DType, SparkReplyFormat};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader_io::formats::{
-    exl3_contract::mtp,
-    fitq2::{Kind, Record},
-};
 use cuteafd_loader_placement::{
     formats::fitq2::{
         dense_batch_peak_transient_bytes, dense_staging_arena_layout, resident_accounting,
@@ -45,7 +41,8 @@ use cuteafd_loader_placement::{
 };
 use cuteafd_loader_qwen4::families::qwen4::{
     fitq2::{
-        verify_program_bank, ProgramBankVerification, Qwen4Fitq2Catalog, Qwen4Fitq2StagingPlan,
+        fitq2_exact_view_key, plan_fitq2_exact_coordinator_arenas, verify_program_bank,
+        Fitq2ExactIndex, ProgramBankVerification, Qwen4Fitq2Catalog, Qwen4Fitq2StagingPlan,
         Qwen4Fitq2Topology,
     },
     resident, Qwen4Attention, Qwen4Config,
@@ -261,7 +258,7 @@ pub fn stage_rtx_rank_to_host(
     rank: usize,
 ) -> Result<StagedQwen4Fitq2RtxHost> {
     let rp = resolve_rtx_rank_plan(plan, rank)?;
-    preflight_rtx_rank_accounting(rank, &rp)?;
+    preflight_rtx_rank_accounting(plan, rank, &rp)?;
     let layouts = build_rtx_rank_arena_layouts(rank, &rp)?;
 
     // 1. Exact tensors (`stage_exact_tensors`).
@@ -474,10 +471,13 @@ pub struct StagedQwen4Fitq2SparkDevice<'a> {
     pub peak_transient_bytes: usize,
 }
 
-fn preflight_rtx_rank_accounting(rank: usize, rp: &ValidatedRtxRankPlan<'_>) -> Result<()> {
+fn preflight_rtx_rank_accounting(
+    plan: &Qwen4Fitq2StagingPlan,
+    rank: usize,
+    rp: &ValidatedRtxRankPlan<'_>,
+) -> Result<()> {
     rp.accounting.validate()?;
-    let routed_refs: Vec<&RoutedLayerStaging> = rp.routed.iter().map(|(_, l)| l).collect();
-    let expected = resident_accounting(rp.exact, rp.dense, &routed_refs)?;
+    let expected = plan.recompute_rtx_accounting(rank)?;
     ensure!(
         *rp.accounting == expected,
         "RTX rank {rank} resident/transient accounting ({:?}) disagrees with recomputed descriptor \
@@ -541,6 +541,7 @@ fn verify_device_arena_matches_layout(
 fn preflight_rtx_device_arenas(
     device: Device<'_>,
     arenas: &Qwen4Fitq2RtxDeviceArenas<'_>,
+    plan: &Qwen4Fitq2StagingPlan,
     rank: usize,
     rp: &ValidatedRtxRankPlan<'_>,
 ) -> Result<()> {
@@ -549,7 +550,7 @@ fn preflight_rtx_device_arenas(
         "RTX device arenas rank ({}) disagrees with staging rank {rank}",
         arenas.rank
     );
-    preflight_rtx_rank_accounting(rank, rp)?;
+    preflight_rtx_rank_accounting(plan, rank, rp)?;
     let expected = build_rtx_rank_arena_layouts(rank, rp)?;
 
     match (&arenas.exact, &expected.exact) {
@@ -655,7 +656,7 @@ pub fn stage_rtx_rank_to_device_arenas<'a>(
     rank: usize,
 ) -> Result<StagedQwen4Fitq2RtxDevice<'a>> {
     let rp = resolve_rtx_rank_plan(plan, rank)?;
-    preflight_rtx_device_arenas(device, arenas, rank, &rp)?;
+    preflight_rtx_device_arenas(device, arenas, plan, rank, &rp)?;
 
     // 1. Exact tensors straight into preplanned exact DeviceWeightArena.
     let (exact_allocations, exact_peak_transient_bytes) = match &arenas.exact {
@@ -825,376 +826,6 @@ pub fn stage_rtx_rank_with_verified_bank<'a>(
     Ok((bank, staged))
 }
 
-struct ExactIndex<'a> {
-    records: HashMap<&'a str, (&'a Record, &'a DType, &'a [usize], PhysicalPart)>,
-}
-
-impl<'a> ExactIndex<'a> {
-    fn from_view(view: &'a CheckpointView, num_layers: usize) -> Result<Self> {
-        let manifest = view
-            .fitq2()
-            .context("Qwen4 FITQ 2.0 core mount requires a native FITQ 2.0 CheckpointView")?;
-        let mut records = HashMap::new();
-        for (name, record) in &manifest.records {
-            if record.kind != Kind::Exact || mtp(name, num_layers) {
-                continue;
-            }
-            let meta = record
-                .parts
-                .get("data")
-                .with_context(|| format!("{name}: FITQ 2.0 exact record missing data part"))?;
-            let part = PhysicalPart::from_record(record, "data")
-                .with_context(|| format!("{name}: FITQ 2.0 exact record missing data part"))?;
-            records.insert(
-                name.as_str(),
-                (record, &meta.dtype, meta.shape.as_slice(), part),
-            );
-        }
-        Ok(Self { records })
-    }
-
-    fn get(&self, name: &str) -> Result<(&'a Record, &'a DType, &'a [usize], &PhysicalPart)> {
-        self.records
-            .get(name)
-            .map(|(r, dt, shape, p)| (*r, *dt, *shape, p))
-            .with_context(|| format!("Qwen4 FITQ 2.0 exact coordinator tensor missing: {name}"))
-    }
-
-    fn get_opt(&self, name: &str) -> Option<(&'a Record, &'a DType, &'a [usize], &PhysicalPart)> {
-        self.records
-            .get(name)
-            .map(|(r, dt, shape, p)| (*r, *dt, *shape, p))
-    }
-
-    fn expected_byte_len(name: &str, expected_shape: &[usize], elem_bytes: usize) -> Result<usize> {
-        let elems = expected_shape
-            .iter()
-            .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
-            .with_context(|| format!("{name}: expected shape {expected_shape:?} element count overflow"))?;
-        ensure!(
-            elems > 0,
-            "{name}: expected non-empty shape, got {expected_shape:?}"
-        );
-        elems
-            .checked_mul(elem_bytes)
-            .with_context(|| format!("{name}: expected byte length overflow for {expected_shape:?}"))
-    }
-
-    fn check_shape_and_bytes(
-        name: &str,
-        rec: &Record,
-        meta_shape: &[usize],
-        part: &PhysicalPart,
-        expected_shape: &[usize],
-        elem_bytes: usize,
-        dtype_label: &str,
-    ) -> Result<usize> {
-        ensure!(
-            rec.shape.as_slice() == expected_shape && meta_shape == expected_shape,
-            "{name}: expected {dtype_label} shape {expected_shape:?}, found record {:?} / part {meta_shape:?}",
-            rec.shape
-        );
-        let expected_bytes = Self::expected_byte_len(name, expected_shape, elem_bytes)?;
-        let expected_u64 = u64::try_from(expected_bytes)
-            .with_context(|| format!("{name}: expected byte length overflow"))?;
-        ensure!(
-            part.byte_length == expected_u64,
-            "{name}: expected {expected_bytes} bytes for {dtype_label} {expected_shape:?}, found {} bytes",
-            part.byte_length
-        );
-        Ok(expected_bytes)
-    }
-
-    fn bf16_exact(&self, name: &str, expected_shape: &[usize]) -> Result<(&PhysicalPart, usize)> {
-        let (rec, dtype, meta_shape, part) = self.get(name)?;
-        ensure!(
-            *dtype == DType::Bf16,
-            "{name}: expected BF16 exact operand {expected_shape:?}, found {dtype:?} {:?}",
-            rec.shape
-        );
-        let bytes =
-            Self::check_shape_and_bytes(name, rec, meta_shape, part, expected_shape, 2, "BF16")?;
-        Ok((part, bytes))
-    }
-
-    fn bf16_bytes(&self, name: &str, expected_shape: &[usize]) -> Result<usize> {
-        Ok(self.bf16_exact(name, expected_shape)?.1)
-    }
-
-    fn rows_bf16_bytes(&self, specs: &[(String, [usize; 2])]) -> Result<usize> {
-        ensure!(!specs.is_empty(), "empty FITQ 2.0 packed exact row list");
-        let mut total = 0usize;
-        let mut cols = None;
-        for (name, expected_shape) in specs {
-            ensure!(
-                cols.is_none_or(|c| c == expected_shape[1]),
-                "{name}: inconsistent expected packed row columns ({:?} vs {:?})",
-                expected_shape[1],
-                cols
-            );
-            cols = Some(expected_shape[1]);
-            let len = self.bf16_bytes(name, expected_shape)?;
-            total = total
-                .checked_add(len)
-                .with_context(|| format!("{name}: packed row byte length overflow"))?;
-        }
-        Ok(total)
-    }
-
-    fn f32_exact(
-        &self,
-        name: &str,
-        expected_shape: &[usize],
-    ) -> Result<(&'a DType, &PhysicalPart, usize, usize)> {
-        let (rec, dtype, meta_shape, part) = self.get(name)?;
-        let (elem_bytes, dtype_label) = match dtype {
-            DType::F32 => (4usize, "F32"),
-            DType::Bf16 => (2usize, "BF16"),
-            other => bail!(
-                "{name}: expected BF16 or F32 exact operand {expected_shape:?}, found {other:?} {:?}",
-                rec.shape
-            ),
-        };
-        let raw_len = Self::check_shape_and_bytes(
-            name,
-            rec,
-            meta_shape,
-            part,
-            expected_shape,
-            elem_bytes,
-            dtype_label,
-        )?;
-        let f32_len = match dtype {
-            DType::F32 => raw_len,
-            DType::Bf16 => raw_len
-                .checked_mul(2)
-                .with_context(|| format!("{name}: BF16->F32 operand overflow"))?,
-            _ => unreachable!(),
-        };
-        Ok((dtype, part, raw_len, f32_len))
-    }
-
-    fn f32_operand_bytes(&self, name: &str, expected_shape: &[usize]) -> Result<usize> {
-        let (_, _, _, f32_len) = self.f32_exact(name, expected_shape)?;
-        Ok(resident::native_operand_bytes(f32_len))
-    }
-
-    fn ple_scale_exact(&self, p: &str) -> Result<Option<(&'a DType, &PhysicalPart)>> {
-        let scale_name = format!("{p}.ple.ple_embedding.ngram_embedding.weight_scale");
-        if let Some((rec, dtype, meta_shape, part)) = self.get_opt(&scale_name) {
-            let expected_bytes: u64 = match dtype {
-                DType::F32 => 4,
-                DType::Bf16 => 2,
-                other => bail!("{scale_name}: expected F32 or BF16 scalar, found {other:?}"),
-            };
-            let elems = rec
-                .shape
-                .iter()
-                .try_fold(1usize, |acc, &dim| acc.checked_mul(dim));
-            ensure!(
-                elems == Some(1) && meta_shape == rec.shape.as_slice() && part.byte_length == expected_bytes,
-                "{scale_name}: expected scalar {dtype:?} ({expected_bytes} bytes), found record {:?} / \
-                 part {meta_shape:?} ({} bytes)",
-                rec.shape,
-                part.byte_length
-            );
-            return Ok(Some((dtype, part)));
-        }
-        let shard0 = format!("{p}.ple.ple_embedding.ngram_embedding.shard_0.weight");
-        if let Some((_, shard_dtype, _, _)) = self.get_opt(&shard0) {
-            ensure!(
-                *shard_dtype != DType::F8E4M3,
-                "{scale_name}: missing PLE weight_scale for E4M3 n-gram table"
-            );
-        }
-        Ok(None)
-    }
-}
-
-fn fitq2_exact_view_key(specs: &[(String, [usize; 2])]) -> String {
-    specs
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect::<Vec<_>>()
-        .join("+")
-}
-
-/// Plan the preplanned exact-coordinator [`WeightArenaLayout`] for each RTX rank
-/// (`0..rtx_ranks`), holding all engine-consumed exact coordinator operands
-/// (`embed_tokens` on rank 0 when `include_gpu_embedding`, final `hyper_connection_mixer`
-/// on rank 0, per-layer hyper-connection sites, GDN `w_ba` / F32-widened `conv_w` / `a_log`
-/// / `dt_bias` / `norm_w`, Full attention norms, router `gate`, `shared.w_gate`, and
-/// optional PLE exact operands) while keeping host-mapped PLE n-gram table shards and CPU
-/// `NgramHasher` tables off GPU VRAM.
-///
-/// Validates the exact dtype, shape, and byte length of every consumed exact operand
-/// (including every component of packed row operands) against `cfg` strictly before sizing
-/// any arena view.
-pub fn plan_fitq2_exact_coordinator_arenas(
-    view: &CheckpointView,
-    cfg: &Qwen4Config,
-    owners: &[usize],
-    rtx_ranks: usize,
-    include_gpu_embedding: bool,
-) -> Result<(Vec<WeightArenaLayout>, usize)> {
-    ensure!(
-        rtx_ranks > 0 && owners.len() == cfg.layers && owners.iter().all(|&o| o < rtx_ranks),
-        "Qwen4 FITQ 2.0 exact coordinator arena planning received invalid rank/owner map"
-    );
-    let exact = ExactIndex::from_view(view, cfg.layers)?;
-    let mut regions: Vec<Vec<(String, usize)>> = vec![Vec::new(); rtx_ranks];
-
-    let h = cfg.hidden;
-    let hc = cfg.hc_width();
-    let hc_lowrank = cfg.hc_lowrank;
-
-    let embedding_bytes = if include_gpu_embedding {
-        let emb_name = format!("{PREFIX}embed_tokens.weight");
-        let bytes = exact.bf16_bytes(&emb_name, &[cfg.vocab_size, h])?;
-        regions[0].push(("embedding.table".into(), bytes));
-        bytes
-    } else {
-        0
-    };
-
-    // Rank 0 owns the final hyper-connection mixer (`norm`, `w_down`, `w_up`).
-    let mixer_prefix = format!("{PREFIX}hyper_connection_mixer");
-    for (suffix, shape) in [
-        ("hc_norm.weight", vec![hc]),
-        ("input_mix_weight_down.weight", vec![hc_lowrank, hc]),
-        ("input_mix_weight_up.weight", vec![hc, hc_lowrank]),
-    ] {
-        let name = format!("{mixer_prefix}.{suffix}");
-        let bytes = resident::native_operand_bytes(exact.bf16_bytes(&name, &shape)?);
-        regions[0].push((name, bytes));
-    }
-
-    for (layer, &owner) in owners.iter().enumerate() {
-        let p = format!("{PREFIX}layers.{layer}");
-        let rank_regions = &mut regions[owner];
-
-        for site in ["attn_hyper_connection", "mlp_hyper_connection"] {
-            let sp = format!("{p}.{site}");
-            let norm = format!("{sp}.hc_norm.weight");
-            let down = format!("{sp}.input_mix_weight_down.weight");
-            let inject = format!("{sp}.block_inject_weight.weight");
-            let up = format!("{sp}.input_mix_weight_up.weight");
-            rank_regions.push((
-                norm.clone(),
-                resident::native_operand_bytes(exact.bf16_bytes(&norm, &[hc])?),
-            ));
-            let di = [
-                (down, [hc_lowrank, hc]),
-                (inject, [cfg.hc_count, hc]),
-            ];
-            rank_regions.push((
-                fitq2_exact_view_key(&di),
-                resident::native_operand_bytes(exact.rows_bf16_bytes(&di)?),
-            ));
-            rank_regions.push((
-                up.clone(),
-                resident::native_operand_bytes(exact.bf16_bytes(&up, &[hc, hc_lowrank])?),
-            ));
-        }
-
-        match cfg.attention[layer] {
-            Qwen4Attention::Gdn => {
-                let a = |leaf: &str| format!("{p}.linear_attn.{leaf}");
-                let ba = [
-                    (a("in_proj_b.weight"), [cfg.gdn_value_heads, h]),
-                    (a("in_proj_a.weight"), [cfg.gdn_value_heads, h]),
-                ];
-                rank_regions.push((
-                    fitq2_exact_view_key(&ba),
-                    resident::native_operand_bytes(exact.rows_bf16_bytes(&ba)?),
-                ));
-                let conv = a("conv1d.weight");
-                rank_regions.push((
-                    conv.clone(),
-                    exact.f32_operand_bytes(&conv, &[cfg.gdn_conv_width(), 1, cfg.conv_kernel])?,
-                ));
-                for leaf in ["A_log", "dt_bias"] {
-                    let name = a(leaf);
-                    rank_regions.push((
-                        name.clone(),
-                        exact.f32_operand_bytes(&name, &[cfg.gdn_value_heads])?,
-                    ));
-                }
-                let norm = a("norm.weight");
-                rank_regions.push((
-                    norm.clone(),
-                    resident::native_operand_bytes(exact.bf16_bytes(&norm, &[cfg.gdn_head_dim])?),
-                ));
-            }
-            Qwen4Attention::Full => {
-                let a = |leaf: &str| format!("{p}.self_attn.{leaf}");
-                for (leaf, dim) in [
-                    ("q_norm.weight", cfg.head_dim),
-                    ("k_norm.weight", cfg.head_dim),
-                    ("indexer.q_layernorm.weight", cfg.index_head_dim),
-                    ("indexer.k_layernorm.weight", cfg.index_head_dim),
-                ] {
-                    let name = a(leaf);
-                    rank_regions.push((
-                        name.clone(),
-                        resident::native_operand_bytes(exact.bf16_bytes(&name, &[dim])?),
-                    ));
-                }
-            }
-        }
-
-        let gate = format!("{p}.mlp.gate.weight");
-        rank_regions.push((
-            gate.clone(),
-            resident::native_operand_bytes(exact.bf16_bytes(&gate, &[cfg.experts, h])?),
-        ));
-        let shared_gate = format!("{p}.mlp.shared_expert_gate.weight");
-        rank_regions.push((
-            shared_gate.clone(),
-            resident::native_operand_bytes(exact.bf16_bytes(&shared_gate, &[1, h])?),
-        ));
-
-        if cfg.ple_layers.contains(&layer) {
-            let e = |leaf: &str| format!("{p}.ple.{leaf}");
-            let kv = [
-                (e("key_proj.weight"), [hc, cfg.ple_dim]),
-                (e("value_proj.weight"), [h, cfg.ple_dim]),
-            ];
-            rank_regions.push((
-                fitq2_exact_view_key(&kv),
-                resident::native_operand_bytes(exact.rows_bf16_bytes(&kv)?),
-            ));
-            for leaf in ["norm_key.weight", "norm_query.weight", "norm_conv.weight"] {
-                let name = e(leaf);
-                rank_regions.push((
-                    name.clone(),
-                    resident::native_operand_bytes(exact.bf16_bytes(&name, &[hc])?),
-                ));
-            }
-            let conv = e("conv1d.weight");
-            rank_regions.push((
-                conv.clone(),
-                exact.f32_operand_bytes(&conv, &[hc, 1, cfg.ple_conv])?,
-            ));
-            exact.ple_scale_exact(&p)?;
-            rank_regions.push((format!("{p}.ple.scale"), 256));
-        }
-    }
-
-    let layouts = regions
-        .into_iter()
-        .enumerate()
-        .map(|(rank, rank_regions)| {
-            WeightArenaLayout::new(
-                format!("qwen4moe:fitq2.exact.rtx{rank}.coordinator"),
-                rank_regions,
-            )
-            .map_err(anyhow::Error::from)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok((layouts, embedding_bytes))
-}
-
 /// Preplanned per-RTX-rank dense (`fq6` / `plain8`) and exact coordinator [`DeviceWeightArena`]s
 /// allocated once BEFORE any FITQ 2.0 H2D weight streaming begins.
 pub struct Qwen4Fitq2CoreArenas<'a> {
@@ -1331,7 +962,7 @@ impl<'a> ExactStreamUploader<'a> {
         &mut self,
         device: Device<'b>,
         arena: &DeviceWeightArena<'b>,
-        exact: &ExactIndex<'_>,
+        exact: &Fitq2ExactIndex<'_>,
         name: &str,
         expected_shape: &[usize],
     ) -> Result<Allocation<'b>> {
@@ -1349,7 +980,7 @@ impl<'a> ExactStreamUploader<'a> {
         &mut self,
         device: Device<'b>,
         arena: &DeviceWeightArena<'b>,
-        exact: &ExactIndex<'_>,
+        exact: &Fitq2ExactIndex<'_>,
         specs: &[(String, [usize; 2])],
     ) -> Result<Allocation<'b>> {
         let raw_len = exact.rows_bf16_bytes(specs)?;
@@ -1372,7 +1003,7 @@ impl<'a> ExactStreamUploader<'a> {
         &mut self,
         device: Device<'b>,
         arena: &DeviceWeightArena<'b>,
-        exact: &ExactIndex<'_>,
+        exact: &Fitq2ExactIndex<'_>,
         name: &str,
         expected_shape: &[usize],
     ) -> Result<Allocation<'b>> {
@@ -1423,7 +1054,7 @@ impl<'a> ExactStreamUploader<'a> {
         &mut self,
         device: Device<'b>,
         arena: &DeviceWeightArena<'b>,
-        exact: &ExactIndex<'_>,
+        exact: &Fitq2ExactIndex<'_>,
         p: &str,
     ) -> Result<Allocation<'b>> {
         let alloc = arena.view(&format!("{p}.ple.scale"), 256)?;
@@ -1474,7 +1105,7 @@ pub fn mount_fitq2_core_and_exact<'a>(
             && owners.len() == cfg.layers,
         "Qwen4 FITQ 2.0 core mount rank/owner mismatch"
     );
-    let exact = ExactIndex::from_view(view, cfg.layers)?;
+    let exact = Fitq2ExactIndex::from_view(view, cfg.layers)?;
     let h = cfg.hidden;
     let hc = cfg.hc_width();
     let hc_lowrank = cfg.hc_lowrank;
@@ -2865,7 +2496,19 @@ mod tests {
         // --- Finding #3: swapped same-sized exact source tensor leaves arenas untouched ---
         {
             let mut swapped_exact = valid_plan.clone();
-            swapped_exact.rtx_exact[1][0].part = swapped_exact.rtx_exact[1][1].part.clone();
+            let i0 = swapped_exact.rtx_exact[1]
+                .iter()
+                .position(|t| t.record_name == "model.language_model.layers.20.attn_hyper_connection.hc_norm.weight")
+                .context("missing layer 20 hc_norm exact staging entry")?;
+            let i1 = swapped_exact.rtx_exact[1]
+                .iter()
+                .position(|t| t.record_name == "model.language_model.layers.21.attn_hyper_connection.hc_norm.weight")
+                .context("missing layer 21 hc_norm exact staging entry")?;
+            assert_eq!(
+                swapped_exact.rtx_exact[1][i0].part.byte_length,
+                swapped_exact.rtx_exact[1][i1].part.byte_length
+            );
+            swapped_exact.rtx_exact[1][i0].part = swapped_exact.rtx_exact[1][i1].part.clone();
             let err = stage_rtx_rank_with_verified_bank(
                 device,
                 full_snap.path(),
@@ -2972,8 +2615,8 @@ mod tests {
                 }
             }
             let orig_manifest = full_view.fitq2().unwrap();
-            let l0 = &orig_manifest.records["model.language_model.layers.0.input_layernorm.weight"];
-            let l1 = &orig_manifest.records["model.language_model.layers.1.input_layernorm.weight"];
+            let l0 = &orig_manifest.records["model.language_model.layers.0.attn_hyper_connection.hc_norm.weight"];
+            let l1 = &orig_manifest.records["model.language_model.layers.1.attn_hyper_connection.hc_norm.weight"];
             let k0 = &l0.parts["data"].name;
             let k1 = &l1.parts["data"].name;
             let shard_path = drifted_snap.path().join(&l0.shard);
@@ -4184,6 +3827,19 @@ mod tests {
             spark_routed: None,
         };
 
+        let good_dir = tempfile::tempdir_in(fixture.directory())?;
+        let (good_cfg, _) = write_full_coordinator_fitq2_snapshot(good_dir.path())?;
+        let good_view = CheckpointView::select(good_dir.path(), CoreView::Original)?;
+        let good_catalog = Qwen4Fitq2Catalog::open_with_config(&good_view, good_cfg)?;
+        let good_plan = Qwen4Fitq2StagingPlan::build(
+            &good_view,
+            &good_catalog,
+            &topo,
+            None,
+            prefill,
+            ExpertTileOrder::InputMajor,
+        )?;
+
         for (label, record_name, dtype, bad_shape) in cases {
             let dir = tempfile::tempdir_in(fixture.directory())?;
             let mut overrides = HashMap::new();
@@ -4191,22 +3847,23 @@ mod tests {
             let (cfg, _) =
                 write_full_coordinator_fitq2_snapshot_with_overrides(dir.path(), &overrides)?;
 
-            // Snapshot is self-consistent and passes CheckpointView, catalog, and staging plan.
+            // Both `Qwen4Fitq2Catalog::open_with_config` AND `Qwen4Fitq2CoreArenas::allocate`
+            // must reject every malformed exact coordinator operand fail-closed BEFORE any GPU
+            // arena allocation.
             let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-            let catalog = Qwen4Fitq2Catalog::open_with_config(&view, cfg.clone())?;
-            let plan = Qwen4Fitq2StagingPlan::build(
-                &view,
-                &catalog,
-                &topo,
-                None,
-                prefill,
-                ExpertTileOrder::InputMajor,
-            )?;
+            let cat_err = Qwen4Fitq2Catalog::open_with_config(&view, cfg.clone())
+                .err()
+                .with_context(|| format!("{label}: expected catalog open validation refusal"))?;
+            assert!(
+                format!("{cat_err:#}").contains(&record_name),
+                "{label}: catalog error must name offending tensor {record_name}, got: {cat_err:#}"
+            );
 
             let allocs_before = fixture.events()?.matches('D').count();
-            let err = Qwen4Fitq2CoreArenas::allocate(&devices, &view, &cfg, &plan, &owners, true)
-                .err()
-                .with_context(|| format!("{label}: expected shape validation refusal"))?;
+            let err =
+                Qwen4Fitq2CoreArenas::allocate(&devices, &view, &cfg, &good_plan, &owners, true)
+                    .err()
+                    .with_context(|| format!("{label}: expected shape validation refusal"))?;
             let msg = format!("{err:#}");
             assert!(
                 msg.contains(&record_name),

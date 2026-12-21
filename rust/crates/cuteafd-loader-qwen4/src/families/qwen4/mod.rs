@@ -495,6 +495,208 @@ pub const fn decode_capacity(decode_rows: usize) -> usize {
     cuteafd_loader_plan::plan::spark_executions::flash_program_decode_rows(decode_rows as u64) as usize
 }
 
+/// Family namespace prefix for compiled Qwen4 / Qwen4 MoE native programs.
+pub const fn program_prefix(arch: config::Qwen4Architecture) -> &'static str {
+    match arch {
+        config::Qwen4Architecture::FlashNext => "qwen4_",
+        config::Qwen4Architecture::Moe => "qwen4moe_",
+    }
+}
+
+/// Compiled decode row capacity suffix (`m64` or `m128`) covering `decode_rows` live rows.
+pub const fn decode_cap_suffix(decode_rows: usize) -> &'static str {
+    if decode_capacity(decode_rows) <= VERIFY_ROWS {
+        "m64"
+    } else {
+        "m128"
+    }
+}
+
+/// Which layers run in a Qwen4 step workspace: their programs share its scratch,
+/// and their planes set its widths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceStepLayers {
+    Whole,
+    /// The head split's target layers (`Qwen4Layer::half`).
+    Half,
+    /// Those and the whole MTP layer.
+    HalfAndMtp,
+}
+
+/// Base fixed program ops sharing step workspace scratch across Qwen4 architectures.
+pub const WORKSPACE_SCRATCH_BASE_OPS: [&str; 5] = [
+    "hc_pre",
+    "hc_post_pre",
+    "head",
+    "shared",
+    "mtp_feedback",
+];
+/// Additional Qwen4 MoE decode-only fixed ops sharing step scratch (#552 stage 3).
+pub const WORKSPACE_SCRATCH_MOE_DECODE_OPS: [&str; 2] = ["router_partials", "hc_normed"];
+/// Whole-layer row-specialized ops sharing step scratch.
+pub const WORKSPACE_SCRATCH_WHOLE_OPS: [&str; 3] = ["gdn", "attn_projection", "attn_o"];
+/// Compact-core stage ops sharing step scratch on Qwen4 MoE.
+pub const WORKSPACE_SCRATCH_COMPACT_OPS: [&str; 4] =
+    ["attn_pack", "attn_gate", "shared_act", "shared_gate"];
+
+/// Authoritative program names whose scratch shares one Qwen4 / Qwen4 MoE step workspace
+/// (plus the optional PLE program name). Shared by the runtime engine (`engine.rs`) and
+/// offline/live admission planners so planner scratch sizing and runtime allocation cannot drift.
+#[allow(clippy::too_many_arguments)]
+pub fn workspace_scratch_programs(
+    arch: config::Qwen4Architecture,
+    decode: bool,
+    decode_rows: usize,
+    kv_format: cuteafd_core::GqaRowServingLayout,
+    ple_fp8: Option<bool>,
+    mtp_only: bool,
+    compact: bool,
+    layers: WorkspaceStepLayers,
+) -> anyhow::Result<(Vec<String>, Option<&'static str>)> {
+    let cap = if !decode { "m4096" } else { decode_cap_suffix(decode_rows) };
+    let namespace = program_prefix(arch);
+    let mut names: Vec<String> = WORKSPACE_SCRATCH_BASE_OPS
+        .iter()
+        .map(|op| format!("{namespace}{op}"))
+        .collect();
+    if arch == config::Qwen4Architecture::Moe {
+        names.push(format!("{namespace}router_scores"));
+        // Decode's router parts and c1 site rest share these scratch extents (#552 stage 3).
+        if decode {
+            names.extend(
+                WORKSPACE_SCRATCH_MOE_DECODE_OPS
+                    .iter()
+                    .map(|op| format!("{namespace}{op}")),
+            );
+        }
+    }
+    anyhow::ensure!(
+        !mtp_only || ple_fp8.is_none(),
+        "MTP-only prefill workspace must omit PLE gather storage"
+    );
+    let ple_program = match (arch, ple_fp8) {
+        (config::Qwen4Architecture::FlashNext, Some(fp8)) => Some(flash_ple_program(fp8, decode)),
+        (config::Qwen4Architecture::Moe, Some(fp8)) => {
+            anyhow::ensure!(fp8, "Qwen4 MoE requires the checkpoint FP8 PLE table");
+            Some("qwen4moe_ple_fp8")
+        }
+        (_, None) => None,
+    };
+    if let Some(name) = ple_program {
+        names.push(name.to_owned());
+    }
+    if layers != WorkspaceStepLayers::Whole {
+        names.extend(
+            head_split::programs(kv_format)
+                .into_iter()
+                .filter(|name| !name.ends_with(if decode { "_m4096" } else { "_m64" })),
+        );
+    }
+    if layers == WorkspaceStepLayers::Half {
+        let shared = format!("{namespace}shared");
+        names.retain(|name| name != &shared);
+        return Ok((names, ple_program));
+    }
+    for stem in WORKSPACE_SCRATCH_WHOLE_OPS {
+        names.push(format!("{namespace}{stem}_{cap}"));
+        if arch == config::Qwen4Architecture::FlashNext {
+            names.push(format!("{namespace}{stem}_w8_{cap}"));
+        }
+    }
+    names.push(format!(
+        "{namespace}sparse_gqa{}_{cap}",
+        kv_format.program_suffix()
+    ));
+    // An MC compact view's stages share the step scratch (`attn_pack` writes its prefix).
+    if compact {
+        anyhow::ensure!(
+            arch == config::Qwen4Architecture::Moe,
+            "compact core stages are Qwen4 MoE programs"
+        );
+        names.extend(
+            WORKSPACE_SCRATCH_COMPACT_OPS
+                .iter()
+                .map(|op| format!("{namespace}{op}")),
+        );
+        names.push(format!("{namespace}gdn_projected_{cap}"));
+    }
+    Ok((names, ple_program))
+}
+
+/// Independent index top-k program name for a Qwen4 / Qwen4 MoE step workspace.
+pub fn workspace_index_topk_program(
+    arch: config::Qwen4Architecture,
+    decode: bool,
+    decode_rows: usize,
+) -> String {
+    let cap = if !decode { "m4096" } else { decode_cap_suffix(decode_rows) };
+    format!("{}index_topk_{cap}", program_prefix(arch))
+}
+
+/// Fail-closed general step scratch and independent index top-k scratch for Qwen4 MoE
+/// read directly from `PROGRAMS.json` over the exact runtime [`workspace_scratch_programs`]
+/// list. Refuses any missing program or insufficient `capacity_rows` (matching
+/// `CorePrograms::workspace` and `WorkspaceFactory::create`).
+#[allow(clippy::too_many_arguments)]
+pub fn qwen4_moe_step_scratch_from_manifest(
+    manifest: &serde_json::Value,
+    decode: bool,
+    decode_rows: usize,
+    required_rows: usize,
+    kv_format: cuteafd_core::GqaRowServingLayout,
+    ple_fp8: Option<bool>,
+    mtp_only: bool,
+    compact: bool,
+) -> anyhow::Result<(u64, u64)> {
+    use anyhow::Context;
+    let programs = manifest["programs"]
+        .as_array()
+        .context("PROGRAMS.json missing programs array")?;
+    let by_name: std::collections::HashMap<&str, &serde_json::Value> = programs
+        .iter()
+        .filter_map(|p| Some((p["name"].as_str()?, p)))
+        .collect();
+    let read_scratch = |name: &str| -> anyhow::Result<u64> {
+        let entry = by_name
+            .get(name)
+            .copied()
+            .with_context(|| format!("PROGRAMS.json missing required Qwen4 MoE step program {name}"))?;
+        let cap = entry["capacity_rows"]
+            .as_u64()
+            .with_context(|| format!("{name}: missing capacity_rows in PROGRAMS.json"))?;
+        anyhow::ensure!(
+            cap >= required_rows as u64,
+            "{name}: program capacity_rows {cap} below required {required_rows}"
+        );
+        let map = entry["scratch_bytes_at_capacity"]
+            .as_object()
+            .with_context(|| format!("{name}: missing scratch_bytes_at_capacity object"))?;
+        match map.get("scratch") {
+            Some(val) => val
+                .as_u64()
+                .with_context(|| format!("{name}: non-integer scratch_bytes_at_capacity.scratch")),
+            None => Ok(0),
+        }
+    };
+    let (names, _) = workspace_scratch_programs(
+        config::Qwen4Architecture::Moe,
+        decode,
+        decode_rows,
+        kv_format,
+        ple_fp8,
+        mtp_only,
+        compact,
+        WorkspaceStepLayers::Whole,
+    )?;
+    let mut general = 0u64;
+    for name in &names {
+        general = general.max(read_scratch(name)?);
+    }
+    let topk_name = workspace_index_topk_program(config::Qwen4Architecture::Moe, decode, decode_rows);
+    let topk = read_scratch(&topk_name)?;
+    Ok((general, topk))
+}
+
 /// The one predicate for packed prefill (#340 D), shared by host pricing, the
 /// offline plan, runtime admission and the engine's packing limits: whether
 /// every attention owner leases its decode page/pool tables for packs. One

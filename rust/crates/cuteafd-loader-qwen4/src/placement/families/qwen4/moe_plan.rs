@@ -52,7 +52,7 @@ const UNIT: u64 = QWEN_UNIT_ROWS as u64;
 pub const DECODE_ROWS: usize = 64;
 const DRAFT: Lifetime = Lifetime { first: Phase::DraftLoad, last: Phase::Growth };
 /// The shared step allocator's smallest device buffer.
-const STEP_BUFFER_MINIMUM: u64 = 256;
+pub(crate) const STEP_BUFFER_MINIMUM: u64 = 256;
 /// SparkNest push receive ring staging (4 slots x 32 MiB) plus 256 x i16 `first_unit` lookup window.
 /// Matches `shared/experts/service/qwen4_moe.rs::load_inventory()` (`DEFAULT_SLOTS * DEFAULT_SLOT_BYTES + LOOKUP_BYTES`).
 pub const PUSH_RING_STAGING_BYTES: u64 = 4 * (32 << 20);
@@ -366,6 +366,321 @@ impl Inventory {
     }
 }
 
+/// FP8 E4M3 PLE row byte width (`1 byte/elem`) enforced by `Qwen4MoeFp8`.
+pub(crate) fn moe_fp8_ple_row_bytes(cfg: &Qwen4Config) -> u64 {
+    (cfg.ple_dim / cfg.ple_rows()) as u64
+}
+
+/// Shared `TokenSelector::new` allocations on rank 0 (`shared/token-out` device output
+/// + pinned landing, plus optional device sampler if ever enabled).
+pub(crate) fn qwen4_moe_selector_allocations(
+    decode_rows: usize,
+    vocab: usize,
+) -> Result<Vec<Allocation>> {
+    Ok((SelectorOwners {
+        location: Location::coordinator(0),
+        capacity: crate::families::qwen4::decode_capacity(decode_rows),
+        vocab,
+        device_sampling: false,
+    })
+    .allocations("qwen4moe.rtx0.selector", ServingOwners::LIFETIME)?)
+}
+
+/// `GdnBank` commit staging bytes (`3 * decode_capacity(decode_rows) * 4`) per coordinator rank.
+pub(crate) fn qwen4_moe_gdn_commit_bytes(decode_rows: usize) -> Result<u64> {
+    3u64.checked_mul(crate::families::qwen4::decode_capacity(decode_rows) as u64)
+        .and_then(|v| v.checked_mul(4))
+        .context("Qwen4 MoE GDN commit staging bytes overflow")
+}
+
+/// Exact physical device allocations for one coordinator rank's GDN/PLE/index state and
+/// replay banks (matching `GdnBank`, `PleBank`, and `IndexTailBank`).
+pub(crate) struct Qwen4MoeRankStateRequests {
+    pub sequence_state: Vec<u64>,
+    pub state_replay: Vec<u64>,
+}
+
+/// Compute the individual device allocation extents behind one rank's GDN/PLE/index active
+/// sequence state and speculative replay pools.
+pub(crate) fn qwen4_moe_rank_state_requests(
+    cfg: &Qwen4Config,
+    owners: &[usize],
+    rank: usize,
+    sequences: u64,
+    decode_rows: usize,
+) -> Result<Qwen4MoeRankStateRequests> {
+    let g = cfg.gdn_geometry();
+    let gdn = owners
+        .iter()
+        .zip(&cfg.attention)
+        .filter(|(r, a)| **r == rank && **a == Qwen4Attention::Gdn)
+        .count() as u64;
+    let full = owners
+        .iter()
+        .zip(&cfg.attention)
+        .filter(|(r, a)| **r == rank && **a == Qwen4Attention::Full)
+        .count() as u64;
+    let ple_state = cfg
+        .ple_layers
+        .first()
+        .is_some_and(|&layer| layer < owners.len() && owners[layer] == rank);
+    let conv = ((g.conv_kernel - 1) * g.conv_width() * 2) as u64;
+    let recurrent = (g.value_width() * g.key_dim * 4) as u64;
+    let ple = if ple_state {
+        ((cfg.ple_conv - 1) * cfg.ngram_size * cfg.hc_width() * 2) as u64
+    } else {
+        0
+    };
+    let replay_row = (g.key_heads * g.key_dim * 4
+        + g.value_width() * 4
+        + g.value_heads * 8
+        + g.conv_width() * 2) as u64;
+    let cap = crate::families::qwen4::decode_capacity(decode_rows) as u64;
+    let gdn_replay = replay_row
+        .checked_mul(cap)
+        .context("Qwen GDN replay row overflow")?
+        .div_ceil(1024)
+        .checked_mul(1024)
+        .and_then(|v| v.checked_mul(gdn))
+        .context("Qwen GDN replay bytes overflow")?;
+    let ple_replay = if ple_state {
+        cap.checked_mul((cfg.hc_width() * 2) as u64)
+            .context("Qwen PLE replay bytes overflow")?
+    } else {
+        0
+    };
+    let [tails, tail_replay] =
+        crate::serving_capacity::qwen_index_tail_requests(full, sequences, cap)
+            .context("Qwen index tails overflow")?;
+    let gdn_conv_bytes = gdn
+        .checked_mul(conv)
+        .and_then(|v| v.checked_mul(sequences))
+        .context("Qwen GDN conv state overflow")?;
+    let gdn_rec_bytes = gdn
+        .checked_mul(recurrent)
+        .and_then(|v| v.checked_mul(sequences))
+        .context("Qwen GDN recurrent state overflow")?;
+    let ple_seq_bytes = ple
+        .checked_mul(sequences)
+        .context("Qwen PLE sequence state overflow")?;
+    let mut sequence_state = vec![gdn_conv_bytes, gdn_rec_bytes, ple_seq_bytes, tails];
+    sequence_state.retain(|&bytes| bytes != 0);
+    let mut state_replay = vec![gdn_replay, ple_replay, tail_replay];
+    state_replay.retain(|&bytes| bytes != 0);
+    Ok(Qwen4MoeRankStateRequests {
+        sequence_state,
+        state_replay,
+    })
+}
+
+/// Shared step workspace page-map physical request sizes (`[dec_rec, dec_pool, pre_rec, pre_pool]`)
+/// derived directly from [`StepTableBytes`] and [`STEP_BUFFER_MINIMUM`].
+pub(crate) fn qwen4_moe_step_page_map_requests(
+    decode_rows: usize,
+    units: u64,
+) -> Result<[u64; 4]> {
+    let decode_cap = crate::families::qwen4::decode_capacity(decode_rows);
+    let dec = StepTableBytes::new(decode_cap, true, QWEN_UNIT_PAGES, 1, 0)?;
+    let pre = StepTableBytes::new(1, false, QWEN_UNIT_PAGES, 1, 0)?;
+    let scale = |per_unit: usize, label: &str| -> Result<u64> {
+        Ok(units
+            .checked_mul(per_unit as u64)
+            .with_context(|| format!("Qwen4 MoE {label} page map overflow"))?
+            .max(STEP_BUFFER_MINIMUM))
+    };
+    Ok([
+        scale(dec.page_table, "decode record")?,
+        scale(dec.pool_table, "decode pool")?,
+        scale(pre.page_table, "prefill record")?,
+        scale(pre.pool_table, "prefill pool")?,
+    ])
+}
+
+/// Per-pool-unit linear byte slope of the four step workspace page maps from [`StepTableBytes`].
+pub(crate) fn qwen4_moe_step_page_map_slope(decode_rows: usize) -> Result<u64> {
+    let decode_cap = crate::families::qwen4::decode_capacity(decode_rows);
+    let dec = StepTableBytes::new(decode_cap, true, QWEN_UNIT_PAGES, 1, 0)?;
+    let pre = StepTableBytes::new(1, false, QWEN_UNIT_PAGES, 1, 0)?;
+    (dec.page_table as u64)
+        .checked_add(dec.pool_table as u64)
+        .and_then(|v| v.checked_add(pre.page_table as u64))
+        .and_then(|v| v.checked_add(pre.pool_table as u64))
+        .context("Qwen4 MoE step page map slope overflow")
+}
+
+/// Shared 2-RTX residual hop spec for Qwen4 MoE whole-layer coordinator splits.
+pub(crate) fn qwen4_moe_hop_spec(cfg: &Qwen4Config, bound_rows: u64) -> HopSpec {
+    HopSpec {
+        storage: HopStorage::ReceiveSlots,
+        row_bytes: cfg.hc_width() as u64 * 2,
+        rows: bound_rows,
+        lanes: 1,
+        entry_gpu: 0,
+        head_gpu: 0,
+        terminal: TerminalHome::AttentionOwner,
+    }
+}
+
+/// Shared 2-RTX residual hop layout over whole-layer coordinator owners.
+pub(crate) fn qwen4_moe_hop_layout(
+    cfg: &Qwen4Config,
+    owners: &[usize],
+    bound_rows: u64,
+) -> Result<HopLinkLayout> {
+    let hop_spec = qwen4_moe_hop_spec(cfg, bound_rows);
+    let modes: Vec<_> = owners
+        .iter()
+        .map(|&gpu| LayerMode::Whole {
+            gpu: gpu as u8,
+            ffn: FfnMode::Owner,
+        })
+        .collect();
+    let hops = plan_hops(&modes, &hop_spec)?;
+    HopLinkLayout::new(&hops, &hop_spec).context("Qwen4 MoE hop control overflow")
+}
+
+/// One physical demand in dual-RTX local routed TP2 peer exchange.
+pub(crate) struct Qwen4MoeTp2Demand {
+    pub gpu: u8,
+    pub group: String,
+    pub category: Category,
+    pub bytes: u64,
+    pub copies: u64,
+}
+
+/// Shared dual-RTX TP2 exchange owners: either local routed TP2 demands or minimal terminal
+/// `PeerExchange` owners when zero target routed layers are onboarded.
+pub(crate) enum Qwen4MoeTp2Owners {
+    Local(Vec<Qwen4MoeTp2Demand>),
+    Terminal(Vec<Allocation>),
+}
+
+pub(crate) fn qwen4_moe_tp2_owners(
+    cfg: &Qwen4Config,
+    local_routed: bool,
+    bound_rows: u64,
+    partial_bytes: u64,
+) -> Result<Qwen4MoeTp2Owners> {
+    if !local_routed {
+        return Ok(Qwen4MoeTp2Owners::Terminal(QwenExperts::terminal_owners()));
+    }
+    let tp2 = OwnerTp2Rows::with_partial(
+        cfg.hidden as u64,
+        cfg.topk as u64,
+        bound_rows,
+        false,
+        partial_bytes,
+    )?;
+    let demands = tp2
+        .demands()?
+        .into_iter()
+        .chain(super::dual_peer_diagnostics(peer_wait_diagnostics()))
+        .map(|demand| {
+            let copies = if demand.group == "expert receive" { 2 } else { 1 };
+            Qwen4MoeTp2Demand {
+                gpu: demand.gpu,
+                group: demand.group,
+                category: demand.category,
+                bytes: demand.bytes,
+                copies,
+            }
+        })
+        .collect();
+    Ok(Qwen4MoeTp2Owners::Local(demands))
+}
+
+/// Shared coordinator RTX 0 Spark intake return-plane owner.
+pub(crate) struct Qwen4MoeSparkIntakeOwner {
+    pub group: &'static str,
+    pub category: Category,
+    pub bytes: u64,
+    pub requests: Vec<u64>,
+}
+
+pub(crate) fn qwen4_moe_spark_intake_owner(
+    waves: u64,
+    bound_rows: u64,
+    sparks: u64,
+    hidden: u64,
+) -> Result<Qwen4MoeSparkIntakeOwner> {
+    let requests = prefill_return_requests_with_format(
+        waves,
+        bound_rows,
+        sparks,
+        hidden,
+        SparkReplyFormat::Bf16,
+    )?;
+    let bytes: u64 = requests.iter().copied().sum();
+    Ok(Qwen4MoeSparkIntakeOwner {
+        group: "Spark intake planes",
+        category: Category::Transport,
+        bytes,
+        requests,
+    })
+}
+
+/// Shared BMS KV owners for one coordinator rank (`staging`, `launch-rows`, `seal-list`,
+/// `staging-slots`, optional RHT-128 sign tables, and pinned upload components).
+pub(crate) struct Qwen4MoeBmsRankOwners {
+    pub device: Vec<(&'static str, &'static str, Category, u64)>,
+    pub rht128_bytes: u64,
+    pub pinned_uploads: Vec<(&'static str, &'static str, u64)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn qwen4_moe_bms_rank_owners(
+    cfg: &Qwen4Config,
+    owners: &[usize],
+    rank: usize,
+    sequences: usize,
+    prefill_rows: usize,
+    prefill_shape: UnitPrefillShape,
+    decode_rows: usize,
+    kv_format: GqaRowServingLayout,
+) -> Result<Option<Qwen4MoeBmsRankOwners>> {
+    let bms_rows = crate::families::qwen4::bms_launch_rows(prefill_rows, Some(prefill_shape));
+    let Some(bms) = crate::families::qwen4::Qwen4BmsRank::for_owners(
+        cfg,
+        owners,
+        rank,
+        sequences,
+        bms_rows,
+        usize::try_from(prefill_shape.slot_rows())?,
+        decode_rows,
+        kv_format,
+    )?
+    else {
+        return Ok(None);
+    };
+    let device = vec![
+        ("staging", cuteafd_core::KV_BMS_STAGING_OWNER, Category::Kv, bms.staging_bytes()?),
+        (
+            "launch-rows",
+            cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER,
+            Category::Workspace,
+            bms.launch_rows_bytes()?,
+        ),
+        (
+            "seal-list",
+            cuteafd_core::KV_BMS_SEAL_LIST_OWNER,
+            Category::Workspace,
+            bms.seal_list_bytes()?,
+        ),
+        (
+            "staging-slots",
+            cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER,
+            Category::Workspace,
+            bms.staging_slots_bytes(),
+        ),
+    ];
+    let pinned_uploads = bms.pinned_upload_components()?;
+    Ok(Some(Qwen4MoeBmsRankOwners {
+        device,
+        rht128_bytes: bms.rht128_bytes,
+        pinned_uploads,
+    }))
+}
+
 /// Peak simultaneous CUDA stream handles one coordinator rank holds, from the stream
 /// owners startup creates on that device. Load: the rank stream (`load_moe_owners`),
 /// the PLE stream on the PLE owner only, and the push consumer's `COPY_STREAMS` (4)
@@ -373,11 +688,20 @@ impl Inventory {
 /// two retained-upload streams and one `PrefixCopies` stream per attention owner, and the
 /// host tier's `CudaCopyEngine` (two transfer + probe stream pairs) when it is enabled.
 /// The 2-RTX `HopLink` and `PeerExchange` reuse the rank streams and create none.
-fn rank_stream_peak(mount: MountMode, ple_here: bool, host_cache: bool) -> u64 {
+pub(crate) fn rank_stream_peak_with_prefix(
+    mount: MountMode,
+    ple_here: bool,
+    prefix_enabled: bool,
+    host_cache: bool,
+) -> u64 {
     let ple = u64::from(ple_here);
     let load = 1 + ple + match mount { MountMode::PushGroup => 4, MountMode::DirectMount => 0 };
-    let ready = 1 + ple + 2 + 1 + if host_cache { 2 * 2 } else { 0 };
+    let ready = 1 + ple + 2 + u64::from(prefix_enabled) + if host_cache { 2 * 2 } else { 0 };
     load.max(ready)
+}
+
+fn rank_stream_peak(mount: MountMode, ple_here: bool, host_cache: bool) -> u64 {
+    rank_stream_peak_with_prefix(mount, ple_here, true, host_cache)
 }
 
 /// A page map grows with the pool above the step allocator's buffer minimum.
@@ -934,7 +1258,7 @@ fn host_owners_inner(
         cfg,
         s.prefill_rows as u64,
         waves as u64,
-        (cfg.ple_dim / cfg.ple_rows()) as u64,
+        moe_fp8_ple_row_bytes(cfg),
         s.decode_rows,
         super::host::QWEN4_ENGRAM_DECODE_LANES,
         spark_engram,
@@ -1792,16 +2116,10 @@ impl<'a> QwenMoe<'a> {
     }
 
     fn hop_spec(&self) -> HopSpec {
-        let cfg = &self.model.model.geometry;
-        HopSpec {
-            storage: HopStorage::ReceiveSlots,
-            row_bytes: cfg.hc_width() as u64 * 2,
-            rows: self.shape.prefill_rows.max(self.shape.decode_rows) as u64,
-            lanes: 1,
-            entry_gpu: 0,
-            head_gpu: 0,
-            terminal: TerminalHome::AttentionOwner,
-        }
+        qwen4_moe_hop_spec(
+            &self.model.model.geometry,
+            self.shape.prefill_rows.max(self.shape.decode_rows) as u64,
+        )
     }
 
     fn contract(&self) -> Result<Contract> {
@@ -1907,14 +2225,7 @@ impl<'a> QwenMoe<'a> {
 
         // `TokenSelector::new` allocates `decode_rows * 12` B on rank 0 and pinned host at
         // readiness (`shared/token-out`); Qwen4 does not eagerly reserve the device sampler.
-        for allocation in (SelectorOwners {
-            location: Location::coordinator(0),
-            capacity: crate::families::qwen4::decode_capacity(s.decode_rows),
-            vocab: cfg.vocab_size,
-            device_sampling: false,
-        })
-        .allocations("qwen4moe.rtx0.selector", ServingOwners::LIFETIME)?
-        {
+        for allocation in qwen4_moe_selector_allocations(s.decode_rows, cfg.vocab_size)? {
             let bytes = allocation.bytes;
             c.components.push(Component::allocation(allocation, ByteCurve::fixed(bytes, max), false, max));
         }
@@ -1994,10 +2305,7 @@ impl<'a> QwenMoe<'a> {
                 });
             }
             if s.rtx == 2 {
-                let modes: Vec<_> =
-                    owners.iter().map(|&gpu| LayerMode::Whole { gpu: gpu as u8, ffn: FfnMode::Owner }).collect();
-                let hops = plan_hops(&modes, &hop_spec)?;
-                let hop_layout = HopLinkLayout::new(&hops, &hop_spec).context("Qwen4 MoE hop control overflow")?;
+                let hop_layout = qwen4_moe_hop_layout(cfg, owners, hop_spec.rows)?;
                 for (gpu, receive) in hop_layout.receive.iter().enumerate() {
                     let bytes: u64 = receive.iter().copied().sum();
                     let id = format!("qwen4moe.rtx{gpu}.residual-hops");
@@ -2038,77 +2346,71 @@ impl<'a> QwenMoe<'a> {
             // or minimal terminal PeerExchange (when 0 local target experts, independent of
             // Whole rank-0 MTP).
             if s.rtx == 2 {
-                let local_routed = prefix > 0;
-                if local_routed {
-                    // BF16 token rows in; the EXL3 executor returns FP32 partials, FP8 sets BF16.
-                    let partial = if self.exl3.is_some() { 4 } else { 2 };
-                    let tp2 = OwnerTp2Rows::with_partial(cfg.hidden as u64, cfg.topk as u64, tp2_rows, false, partial)?;
-                    let demands = tp2
-                        .demands()?
-                        .into_iter()
-                        .chain(super::dual_peer_diagnostics(peer_wait_diagnostics()));
-                    for demand in demands {
-                        let copies = if demand.group == "expert receive" { 2 } else { 1 };
-                        let bytes = demand.bytes / copies;
-                        for index in 0..copies {
-                            let id = format!("qwen4moe.tp2.rtx{}.{}.{index}", demand.gpu, demand.group);
-                            let loc = Location::coordinator(demand.gpu);
-                            add_grouped(
-                                &mut c,
-                                id.clone(),
-                                demand.group.clone(),
-                                loc,
-                                demand.category,
-                                Lifetime::TARGET,
-                                ByteCurve::fixed(bytes, max),
-                                &act,
-                            )?;
-                            if let Some(mut tail) = exact_owner_tail(
-                                format!("{id}.tail"),
-                                id,
-                                loc,
-                                Lifetime::TARGET,
-                                vec![bytes],
-                                max,
-                            )? {
-                                tail.activation = act.clone();
-                                c.components.push(tail);
+                // BF16 token rows in; the EXL3 executor returns FP32 partials, FP8 sets BF16.
+                let partial = if self.exl3.is_some() { 4 } else { 2 };
+                match qwen4_moe_tp2_owners(cfg, prefix > 0, tp2_rows, partial)? {
+                    Qwen4MoeTp2Owners::Local(demands) => {
+                        for demand in demands {
+                            let bytes = demand.bytes / demand.copies;
+                            for index in 0..demand.copies {
+                                let id = format!("qwen4moe.tp2.rtx{}.{}.{index}", demand.gpu, demand.group);
+                                let loc = Location::coordinator(demand.gpu);
+                                add_grouped(
+                                    &mut c,
+                                    id.clone(),
+                                    demand.group.clone(),
+                                    loc,
+                                    demand.category,
+                                    Lifetime::TARGET,
+                                    ByteCurve::fixed(bytes, max),
+                                    &act,
+                                )?;
+                                if let Some(mut tail) = exact_owner_tail(
+                                    format!("{id}.tail"),
+                                    id,
+                                    loc,
+                                    Lifetime::TARGET,
+                                    vec![bytes],
+                                    max,
+                                )? {
+                                    tail.activation = act.clone();
+                                    c.components.push(tail);
+                                }
                             }
                         }
                     }
-                } else {
-                    for alloc in QwenExperts::terminal_owners() {
-                        let bytes = alloc.bytes;
-                        let mut comp = Component::allocation(alloc, ByteCurve::fixed(bytes, max), false, max);
-                        comp.activation = act.clone();
-                        c.components.push(comp);
+                    Qwen4MoeTp2Owners::Terminal(owners) => {
+                        for alloc in owners {
+                            let bytes = alloc.bytes;
+                            let mut comp = Component::allocation(alloc, ByteCurve::fixed(bytes, max), false, max);
+                            comp.activation = act.clone();
+                            c.components.push(comp);
+                        }
                     }
                 }
             }
 
             // Coordinator RTX 0 Spark intake return planes when remote Spark routing is active.
             if remote {
-                let intake_requests = prefill_return_requests_with_format(
+                let intake = qwen4_moe_spark_intake_owner(
                     s.prefill_waves as u64,
                     tp2_rows,
                     s.sparks as u64,
                     cfg.hidden as u64,
-                    SparkReplyFormat::Bf16,
                 )?;
-                let intake: u64 = intake_requests.iter().copied().sum();
                 let id = "qwen4moe.rtx0.spark-intake";
                 let loc = Location::coordinator(0);
                 add_grouped(
                     &mut c,
                     id.into(),
-                    "Spark intake planes".into(),
+                    intake.group.into(),
                     loc,
-                    Category::Transport,
+                    intake.category,
                     Lifetime::TARGET,
-                    ByteCurve::fixed(intake, max),
+                    ByteCurve::fixed(intake.bytes, max),
                     &act,
                 )?;
-                if let Some(mut tail) = request_list_tail(id, loc, Lifetime::TARGET, intake_requests, max)? {
+                if let Some(mut tail) = request_list_tail(id, loc, Lifetime::TARGET, intake.requests, max)? {
                     tail.activation = act.clone();
                     c.components.push(tail);
                 }
@@ -2781,7 +3083,7 @@ impl Model {
             let host = prefix_geometry(cfg, cfg.layers, false, s.kv_format)?;
             Ok((layout, host.mark_bytes))
         }).transpose()?;
-        let commit_bytes = 3 * crate::families::qwen4::decode_capacity(s.decode_rows) as u64 * 4;
+        let commit_bytes = qwen4_moe_gdn_commit_bytes(s.decode_rows)?;
         for (rank, (a, b)) in target.ranks.iter().zip(&total.ranks).enumerate() {
             let loc = Location::coordinator(rank as u8);
             // `Qwen4Prefix::new` allocates one combined `MarkLayout` arena per device:
@@ -2849,20 +3151,17 @@ impl Model {
                     )?;
                 }
             }
-            let bms_rows = crate::families::qwen4::bms_launch_rows(s.prefill_rows, Some(prefill_shape));
-            if let Some(bms) = crate::families::qwen4::Qwen4BmsRank::for_owners(
-                cfg, owners, rank, s.sequences as usize, bms_rows, usize::try_from(prefill_shape.slot_rows())?, s.decode_rows, s.kv_format,
+            if let Some(bms) = qwen4_moe_bms_rank_owners(
+                cfg,
+                owners,
+                rank,
+                s.sequences as usize,
+                s.prefill_rows,
+                prefill_shape,
+                s.decode_rows,
+                s.kv_format,
             )? {
-                let staging = bms.staging_bytes()?;
-                let launch_rows = bms.launch_rows_bytes()?;
-                let seal_list = bms.seal_list_bytes()?;
-                let staging_slots = bms.staging_slots_bytes();
-                for (suffix, group, cat, bytes) in [
-                    ("staging", cuteafd_core::KV_BMS_STAGING_OWNER, Category::Kv, staging),
-                    ("launch-rows", cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER, Category::Workspace, launch_rows),
-                    ("seal-list", cuteafd_core::KV_BMS_SEAL_LIST_OWNER, Category::Workspace, seal_list),
-                    ("staging-slots", cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER, Category::Workspace, staging_slots),
-                ] {
+                for (suffix, group, cat, bytes) in bms.device {
                     let id = format!("qwen4moe.rtx{rank}.target.bms.{suffix}");
                     add_grouped(c, id.clone(), group.into(), loc, cat, Lifetime::TARGET, ByteCurve::fixed(bytes, max), act)?;
                     if let Some(mut tail) = exact_owner_tail(format!("{id}.tail"), id, loc, Lifetime::TARGET, vec![bytes], max)? {
@@ -2904,7 +3203,7 @@ impl Model {
                         act,
                     )?;
                 }
-                for (suffix, group, bytes) in bms.pinned_upload_components()? {
+                for (suffix, group, bytes) in bms.pinned_uploads {
                     add_grouped(c, format!("qwen4moe.rtx{rank}.target.bms.{suffix}"), group.into(),
                         Location::PINNED, Category::Staging, Lifetime::TARGET, ByteCurve::fixed(bytes, max), act)?;
                 }
@@ -2913,30 +3212,16 @@ impl Model {
             // layers it owns (two state pools, one replay pool) and the PLE state/replay on
             // the owner of the first PLE layer only. `MarkLayout` packs one arena per device.
             {
-                let g = cfg.gdn_geometry();
-                let gdn = owners.iter().zip(&cfg.attention)
-                    .filter(|(r, a)| **r == rank && **a == Qwen4Attention::Gdn).count() as u64;
-                let ple_state = cfg.ple_layers.first().is_some_and(|&layer| layer < owners.len() && owners[layer] == rank);
-                let conv = ((g.conv_kernel - 1) * g.conv_width() * 2) as u64;
-                let recurrent = (g.value_width() * g.key_dim * 4) as u64;
-                let ple = if ple_state { ((cfg.ple_conv - 1) * cfg.ngram_size * cfg.hc_width() * 2) as u64 } else { 0 };
-                let replay_row = (g.key_heads * g.key_dim * 4 + g.value_width() * 4
-                    + g.value_heads * 8 + g.conv_width() * 2) as u64;
-                let gdn_replay = (replay_row * s.decode_rows as u64).div_ceil(1024) * 1024 * gdn;
-                let ple_replay = if ple_state { (s.decode_rows * cfg.hc_width() * 2) as u64 } else { 0 };
                 let sequences = u64::from(s.sequences);
                 let marks = u64::from(s.retained_marks);
-                let full = owners.iter().zip(&cfg.attention)
-                    .filter(|(r, a)| **r == rank && **a == Qwen4Attention::Full).count() as u64;
-                let [tails, tail_replay] = crate::serving_capacity::qwen_index_tail_requests(full, sequences,
-                    crate::families::qwen4::decode_capacity(s.decode_rows) as u64).context("Qwen index tails overflow")?;
+                let state_reqs = qwen4_moe_rank_state_requests(cfg, owners, rank, sequences, s.decode_rows)?;
+                let mark_bytes = target_mark.checked_mul(marks).context("Qwen combined prefix mark arena overflow")?;
                 let groups = [
-                    ("sequence-state", vec![gdn * conv * sequences, gdn * recurrent * sequences, ple * sequences, tails]),
-                    ("prefix-marks", vec![target_mark.checked_mul(marks).context("Qwen combined prefix mark arena overflow")?]),
-                    ("state-replay", vec![gdn_replay, ple_replay, tail_replay]),
+                    ("sequence-state", state_reqs.sequence_state),
+                    ("prefix-marks", if mark_bytes > 0 { vec![mark_bytes] } else { Vec::new() }),
+                    ("state-replay", state_reqs.state_replay),
                 ];
-                for (name, mut requests) in groups {
-                    requests.retain(|&bytes| bytes != 0);
+                for (name, requests) in groups {
                     if requests.is_empty() { continue; }
                     let id = format!("qwen4moe.rtx{rank}.target.{name}");
                     if let Some(mut tail) = request_list_tail(&id, loc, Lifetime::TARGET, requests, max)? {
@@ -2971,7 +3256,7 @@ impl Model {
             }
             let has = |kind| owners.iter().zip(&cfg.attention).any(|(&r, &a)| r == rank && a == kind);
             let ple = cfg.ple_layers.iter().any(|&layer| owners[layer] == rank);
-            let mapped = ple.then_some((cfg.ple_dim / cfg.ple_rows()) as u64);
+            let mapped = ple.then_some(moe_fp8_ple_row_bytes(cfg));
             for (slot, rows) in s.slots() {
                 let decode = slot != "prefill";
                 // The shared serial slot uses the larger rectangular decode map.

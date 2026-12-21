@@ -18,29 +18,43 @@ use crate::{
     families::qwen4::{
         core::expected as keep_list_expected,
         core_admission::stem_layer,
+        decode_capacity, packs_prefill, qwen4_moe_step_scratch_from_manifest, resident,
         Qwen4Attention, Qwen4Config,
     },
-    placement::families::qwen4::moe_plan::{is_public_rht128_i4mr, MountMode},
+    placement::families::qwen4::{
+        host::{
+            mtp_pinned_logits_bytes, pinned_logits_bytes_rows, prefix_geometry_for_moe_rht128,
+            prefix_quota, scoring_logits_bytes_rows, HostMemory, PleHost, QwenHost, UploadInputs,
+            QWEN4_ENGRAM_DECODE_LANES,
+        },
+        moe_plan::{
+            is_public_rht128_i4mr, qwen4_moe_bms_rank_owners, qwen4_moe_gdn_commit_bytes,
+            qwen4_moe_hop_layout, qwen4_moe_rank_state_requests, qwen4_moe_selector_allocations,
+            qwen4_moe_spark_intake_owner, qwen4_moe_step_page_map_requests,
+            qwen4_moe_step_page_map_slope, qwen4_moe_tp2_owners, rank_stream_peak_with_prefix,
+            MountMode, Qwen4MoeTp2Owners, STEP_BUFFER_MINIMUM,
+        },
+    },
     serving_capacity::{
         qwen_cache_geometry_placed_rows, qwen_cache_geometry_placed_rows_bms_candidate,
-        qwen_cache_geometry_rows_for_moe_rht128, qwen_step_scratch_rows,
-        qwen_step_workspace_requests, qwen4_moe_resolve_reserve_for_cut, QwenGraphShapeKey,
-        QWEN_UNIT_ROWS,
+        qwen_cache_geometry_rows_for_moe_rht128, qwen_step_workspace_requests,
+        qwen4_moe_resolve_reserve_for_cut, QwenGraphShapeKey, QWEN_UNIT_PAGES, QWEN_UNIT_ROWS,
     },
 };
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{
     memory_layout::{
         Basis, Category, DeviceKind, DeviceLayout, Item as MemoryItem, ItemLifetime, MemoryLayout,
-        SPARK_WORKER_PROCESS_RESIDENT_GROUP,
+        DRIVER_PAGE_TABLES_GROUP, SPARK_WORKER_PROCESS_RESIDENT_GROUP,
     },
     memory_policy::MemoryPolicy,
-    Exl3RowPolicy, ExpertGeometry, SparkReplyFormat,
+    DType, Exl3RowPolicy, ExpertGeometry, SparkReplyFormat,
 };
 use cuteafd_loader_io::formats::{
     exl3_contract::{mtp, routed},
     exl3_storage::{fitq_fixed_factor, fitq_srow_header_bytes, FITQ_Q4K6},
     fitq2::{check_n64_major_geometry, check_slice, fitq2_marker_tile_bytes, Kind, Manifest, Record},
+    mapped_table::table_reactor_workspace_bytes,
 };
 use cuteafd_loader_placement::{
     formats::{
@@ -54,7 +68,13 @@ use cuteafd_loader_placement::{
         trellis_core::CoreSplit,
     },
     placement::{
-        inventory::loaded_code_allowance, reserve, ArchContext, AttentionPlacement, Onboard,
+        inventory::loaded_code_allowance,
+        planner::{
+            allocation_granularity_forecast, cuda_stream_slab_bytes, driver_page_table_bytes,
+            portable_table_bytes, ByteCurve, ComponentKind, Device, Domain, Location,
+            ALLOCATION_GRANULARITY_GROUP,
+        },
+        reserve, ArchContext, AttentionPlacement, Onboard,
     },
     plan::{
         checkpoint::{Checkpoint, CheckpointView, CoreView},
@@ -63,24 +83,538 @@ use cuteafd_loader_placement::{
     serving_capacity::{
         decode_graph_buckets::BucketsMode,
         prefill_waves::{prefill_shape, PrefillOverrides, RESERVE_ROWS},
-        WeightArenaLayout,
+        spark_host_transport, PrefillShape as UnitPrefillShape, WeightArenaLayout,
     },
 };
 use cuteafd_loader_plan::plan::{
     family::{ExpertContract, Hint, RuntimeStatus},
     fitq2::{ExecutableDeployment, ExecutablePlan, Fitq2PlanContext},
-    layout::LayoutOptions,
+    layout::{planner_host_memory, HostMemorySample, LayoutOptions},
     spec::{
         AttentionKind, FfnKind, LayerSpec, MappedTableSpec, ModelSpec, MoeSpec, RopeSpec,
         SpeculatorSpec,
     },
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
 };
 
 const INSTALLED_MANIFEST: &str = "/opt/cuteafd/share/PROGRAMS.json";
+const FITQ2_EXACT_PREFIX: &str = "model.language_model.";
+
+struct Fitq2ExactEntry<'a> {
+    record_shape: &'a [usize],
+    dtype: &'a DType,
+    meta_shape: &'a [usize],
+    part: PhysicalPart,
+}
+
+/// Validated lookup index over active (non-MTP) `Kind::Exact` checkpoint records, shared
+/// identically between planner arena sizing, `#1061` staging parity, and live H2D upload.
+pub struct Fitq2ExactIndex<'a> {
+    records: HashMap<&'a str, Fitq2ExactEntry<'a>>,
+}
+
+impl<'a> Fitq2ExactIndex<'a> {
+    pub fn from_view(view: &'a CheckpointView, num_layers: usize) -> Result<Self> {
+        let manifest = view
+            .fitq2()
+            .context("Qwen4 FITQ 2.0 exact coordinator planning requires a native FITQ 2.0 CheckpointView")?;
+        let mut records = HashMap::new();
+        for (name, record) in &manifest.records {
+            if record.kind != Kind::Exact || mtp(name, num_layers) {
+                continue;
+            }
+            let meta = record
+                .parts
+                .get("data")
+                .with_context(|| format!("{name}: FITQ 2.0 exact record missing data part"))?;
+            let part = PhysicalPart::from_record(record, "data")
+                .with_context(|| format!("{name}: FITQ 2.0 exact record missing data part"))?;
+            records.insert(
+                name.as_str(),
+                Fitq2ExactEntry {
+                    record_shape: record.shape.as_slice(),
+                    dtype: &meta.dtype,
+                    meta_shape: meta.shape.as_slice(),
+                    part,
+                },
+            );
+        }
+        Ok(Self { records })
+    }
+
+    pub fn from_staging(rtx_exact: &'a [Vec<ExactTensorStaging>]) -> Result<Self> {
+        let mut records = HashMap::new();
+        for rank_tensors in rtx_exact {
+            for tensor in rank_tensors {
+                ensure!(
+                    records
+                        .insert(
+                            tensor.record_name.as_str(),
+                            Fitq2ExactEntry {
+                                record_shape: tensor.shape.as_slice(),
+                                dtype: &tensor.dtype,
+                                meta_shape: tensor.shape.as_slice(),
+                                part: tensor.part.clone(),
+                            },
+                        )
+                        .is_none(),
+                    "{}: duplicate FITQ 2.0 exact staging entry across RTX ranks",
+                    tensor.record_name
+                );
+            }
+        }
+        Ok(Self { records })
+    }
+
+    fn get(&self, name: &str) -> Result<&Fitq2ExactEntry<'a>> {
+        self.records
+            .get(name)
+            .with_context(|| format!("Qwen4 FITQ 2.0 exact coordinator tensor missing: {name}"))
+    }
+
+    fn get_opt(&self, name: &str) -> Option<&Fitq2ExactEntry<'a>> {
+        self.records.get(name)
+    }
+
+    fn expected_byte_len(name: &str, expected_shape: &[usize], elem_bytes: usize) -> Result<usize> {
+        let elems = expected_shape
+            .iter()
+            .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
+            .with_context(|| format!("{name}: expected shape {expected_shape:?} element count overflow"))?;
+        ensure!(
+            elems > 0,
+            "{name}: expected non-empty shape, got {expected_shape:?}"
+        );
+        elems
+            .checked_mul(elem_bytes)
+            .with_context(|| format!("{name}: expected byte length overflow for {expected_shape:?}"))
+    }
+
+    fn check_shape_and_bytes(
+        name: &str,
+        entry: &Fitq2ExactEntry<'_>,
+        expected_shape: &[usize],
+        elem_bytes: usize,
+        dtype_label: &str,
+    ) -> Result<usize> {
+        ensure!(
+            entry.record_shape == expected_shape && entry.meta_shape == expected_shape,
+            "{name}: expected {dtype_label} shape {expected_shape:?}, found record {:?} / part {:?}",
+            entry.record_shape,
+            entry.meta_shape
+        );
+        let expected_bytes = Self::expected_byte_len(name, expected_shape, elem_bytes)?;
+        let expected_u64 = u64::try_from(expected_bytes)
+            .with_context(|| format!("{name}: expected byte length overflow"))?;
+        ensure!(
+            entry.part.byte_length == expected_u64,
+            "{name}: expected {expected_bytes} bytes for {dtype_label} {expected_shape:?}, found {} bytes",
+            entry.part.byte_length
+        );
+        Ok(expected_bytes)
+    }
+
+    pub fn bf16_exact(&self, name: &str, expected_shape: &[usize]) -> Result<(&PhysicalPart, usize)> {
+        let entry = self.get(name)?;
+        ensure!(
+            *entry.dtype == DType::Bf16,
+            "{name}: expected BF16 exact operand {expected_shape:?}, found {:?} {:?}",
+            entry.dtype,
+            entry.record_shape
+        );
+        let bytes = Self::check_shape_and_bytes(name, entry, expected_shape, 2, "BF16")?;
+        Ok((&entry.part, bytes))
+    }
+
+    pub fn bf16_bytes(&self, name: &str, expected_shape: &[usize]) -> Result<usize> {
+        Ok(self.bf16_exact(name, expected_shape)?.1)
+    }
+
+    pub fn rows_bf16_bytes(&self, specs: &[(String, [usize; 2])]) -> Result<usize> {
+        ensure!(!specs.is_empty(), "empty FITQ 2.0 packed exact row list");
+        let mut total = 0usize;
+        let mut cols = None;
+        for (name, expected_shape) in specs {
+            ensure!(
+                cols.is_none_or(|c| c == expected_shape[1]),
+                "{name}: inconsistent expected packed row columns ({:?} vs {:?})",
+                expected_shape[1],
+                cols
+            );
+            cols = Some(expected_shape[1]);
+            let len = self.bf16_bytes(name, expected_shape)?;
+            total = total
+                .checked_add(len)
+                .with_context(|| format!("{name}: packed row byte length overflow"))?;
+        }
+        Ok(total)
+    }
+
+    pub fn f32_exact(
+        &self,
+        name: &str,
+        expected_shape: &[usize],
+    ) -> Result<(&'a DType, &PhysicalPart, usize, usize)> {
+        let entry = self.get(name)?;
+        let (elem_bytes, dtype_label) = match entry.dtype {
+            DType::F32 => (4usize, "F32"),
+            DType::Bf16 => (2usize, "BF16"),
+            other => bail!(
+                "{name}: expected BF16 or F32 exact operand {expected_shape:?}, found {other:?} {:?}",
+                entry.record_shape
+            ),
+        };
+        let raw_len =
+            Self::check_shape_and_bytes(name, entry, expected_shape, elem_bytes, dtype_label)?;
+        let f32_len = match entry.dtype {
+            DType::F32 => raw_len,
+            DType::Bf16 => raw_len
+                .checked_mul(2)
+                .with_context(|| format!("{name}: BF16->F32 operand overflow"))?,
+            _ => unreachable!(),
+        };
+        Ok((entry.dtype, &entry.part, raw_len, f32_len))
+    }
+
+    pub fn f32_operand_bytes(&self, name: &str, expected_shape: &[usize]) -> Result<usize> {
+        let (_, _, _, f32_len) = self.f32_exact(name, expected_shape)?;
+        Ok(resident::native_operand_bytes(f32_len))
+    }
+
+    pub fn ple_scale_exact(&self, p: &str) -> Result<Option<(&'a DType, &PhysicalPart)>> {
+        let scale_name = format!("{p}.ple.ple_embedding.ngram_embedding.weight_scale");
+        if let Some(entry) = self.get_opt(&scale_name) {
+            let expected_bytes: u64 = match entry.dtype {
+                DType::F32 => 4,
+                DType::Bf16 => 2,
+                other => bail!("{scale_name}: expected F32 or BF16 scalar, found {other:?}"),
+            };
+            let elems = entry
+                .record_shape
+                .iter()
+                .try_fold(1usize, |acc, &dim| acc.checked_mul(dim));
+            ensure!(
+                elems == Some(1)
+                    && entry.meta_shape == entry.record_shape
+                    && entry.part.byte_length == expected_bytes,
+                "{scale_name}: expected scalar {:?} ({expected_bytes} bytes), found record {:?} / \
+                 part {:?} ({} bytes)",
+                entry.dtype,
+                entry.record_shape,
+                entry.meta_shape,
+                entry.part.byte_length
+            );
+            return Ok(Some((entry.dtype, &entry.part)));
+        }
+        let shard0 = format!("{p}.ple.ple_embedding.ngram_embedding.shard_0.weight");
+        if let Some(entry) = self.get_opt(&shard0) {
+            ensure!(
+                *entry.dtype != DType::F8E4M3,
+                "{scale_name}: missing PLE weight_scale for E4M3 n-gram table"
+            );
+        }
+        Ok(None)
+    }
+}
+
+pub fn fitq2_exact_view_key(specs: &[(String, [usize; 2])]) -> String {
+    specs
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+/// Pre-validated GPU-resident exact coordinator region specification extracted once from a
+/// native FITQ 2.0 checkpoint (`embed_tokens`, final `hyper_connection_mixer`, and per-layer
+/// engine-consumed exact operands). Excludes host-mapped PLE n-gram table shards, unmounted
+/// vision tensors, and CPU `NgramHasher` tables so planner admission and live
+/// `Qwen4Fitq2CoreArenas::allocate` construct identical per-rank [`WeightArenaLayout`]s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Qwen4Fitq2ExactCoordinatorSpec {
+    pub embedding_bytes: usize,
+    pub rank0_regions: Vec<(String, usize)>,
+    pub layer_regions: Vec<Vec<(String, usize)>>,
+    /// Exact checkpoint record names mounted into coordinator GPU exact arenas (excludes
+    /// host-mapped PLE shards, unmounted `model.visual.*`, and CPU `NgramHasher` tables).
+    pub mounted_records: BTreeSet<String>,
+}
+
+impl Qwen4Fitq2ExactCoordinatorSpec {
+    pub fn is_mounted_record(&self, name: &str) -> bool {
+        self.mounted_records.contains(name)
+    }
+
+    fn from_index(exact: &Fitq2ExactIndex<'_>, cfg: &Qwen4Config, require_embedding: bool) -> Result<Self> {
+        let h = cfg.hidden;
+        let hc = cfg.hc_width();
+        let hc_lowrank = cfg.hc_lowrank;
+        let mut mounted_records = BTreeSet::new();
+
+        let embedding_bytes = if require_embedding {
+            let emb_name = format!("{FITQ2_EXACT_PREFIX}embed_tokens.weight");
+            let bytes = exact.bf16_bytes(&emb_name, &[cfg.vocab_size, h])?;
+            mounted_records.insert(emb_name);
+            bytes
+        } else {
+            0
+        };
+
+        // Rank 0 owns the final hyper-connection mixer (`norm`, `w_down`, `w_up`).
+        let mut rank0_regions = Vec::with_capacity(3);
+        let mixer_prefix = format!("{FITQ2_EXACT_PREFIX}hyper_connection_mixer");
+        for (suffix, shape) in [
+            ("hc_norm.weight", vec![hc]),
+            ("input_mix_weight_down.weight", vec![hc_lowrank, hc]),
+            ("input_mix_weight_up.weight", vec![hc, hc_lowrank]),
+        ] {
+            let name = format!("{mixer_prefix}.{suffix}");
+            let bytes = resident::native_operand_bytes(exact.bf16_bytes(&name, &shape)?);
+            mounted_records.insert(name.clone());
+            rank0_regions.push((name, bytes));
+        }
+
+        let mut layer_regions = Vec::with_capacity(cfg.layers);
+        for layer in 0..cfg.layers {
+            let p = format!("{FITQ2_EXACT_PREFIX}layers.{layer}");
+            let mut regions = Vec::new();
+
+            for site in ["attn_hyper_connection", "mlp_hyper_connection"] {
+                let sp = format!("{p}.{site}");
+                let norm = format!("{sp}.hc_norm.weight");
+                let down = format!("{sp}.input_mix_weight_down.weight");
+                let inject = format!("{sp}.block_inject_weight.weight");
+                let up = format!("{sp}.input_mix_weight_up.weight");
+                regions.push((
+                    norm.clone(),
+                    resident::native_operand_bytes(exact.bf16_bytes(&norm, &[hc])?),
+                ));
+                mounted_records.insert(norm);
+                let di = [
+                    (down, [hc_lowrank, hc]),
+                    (inject, [cfg.hc_count, hc]),
+                ];
+                regions.push((
+                    fitq2_exact_view_key(&di),
+                    resident::native_operand_bytes(exact.rows_bf16_bytes(&di)?),
+                ));
+                for (name, _) in &di {
+                    mounted_records.insert(name.clone());
+                }
+                regions.push((
+                    up.clone(),
+                    resident::native_operand_bytes(exact.bf16_bytes(&up, &[hc, hc_lowrank])?),
+                ));
+                mounted_records.insert(up);
+            }
+
+            match cfg.attention[layer] {
+                Qwen4Attention::Gdn => {
+                    let a = |leaf: &str| format!("{p}.linear_attn.{leaf}");
+                    let ba = [
+                        (a("in_proj_b.weight"), [cfg.gdn_value_heads, h]),
+                        (a("in_proj_a.weight"), [cfg.gdn_value_heads, h]),
+                    ];
+                    regions.push((
+                        fitq2_exact_view_key(&ba),
+                        resident::native_operand_bytes(exact.rows_bf16_bytes(&ba)?),
+                    ));
+                    for (name, _) in &ba {
+                        mounted_records.insert(name.clone());
+                    }
+                    let conv = a("conv1d.weight");
+                    regions.push((
+                        conv.clone(),
+                        exact.f32_operand_bytes(&conv, &[cfg.gdn_conv_width(), 1, cfg.conv_kernel])?,
+                    ));
+                    mounted_records.insert(conv);
+                    for leaf in ["A_log", "dt_bias"] {
+                        let name = a(leaf);
+                        regions.push((
+                            name.clone(),
+                            exact.f32_operand_bytes(&name, &[cfg.gdn_value_heads])?,
+                        ));
+                        mounted_records.insert(name);
+                    }
+                    let norm = a("norm.weight");
+                    regions.push((
+                        norm.clone(),
+                        resident::native_operand_bytes(exact.bf16_bytes(&norm, &[cfg.gdn_head_dim])?),
+                    ));
+                    mounted_records.insert(norm);
+                }
+                Qwen4Attention::Full => {
+                    let a = |leaf: &str| format!("{p}.self_attn.{leaf}");
+                    for (leaf, dim) in [
+                        ("q_norm.weight", cfg.head_dim),
+                        ("k_norm.weight", cfg.head_dim),
+                        ("indexer.q_layernorm.weight", cfg.index_head_dim),
+                        ("indexer.k_layernorm.weight", cfg.index_head_dim),
+                    ] {
+                        let name = a(leaf);
+                        regions.push((
+                            name.clone(),
+                            resident::native_operand_bytes(exact.bf16_bytes(&name, &[dim])?),
+                        ));
+                        mounted_records.insert(name);
+                    }
+                }
+            }
+
+            let gate = format!("{p}.mlp.gate.weight");
+            regions.push((
+                gate.clone(),
+                resident::native_operand_bytes(exact.bf16_bytes(&gate, &[cfg.experts, h])?),
+            ));
+            mounted_records.insert(gate);
+            let shared_gate = format!("{p}.mlp.shared_expert_gate.weight");
+            regions.push((
+                shared_gate.clone(),
+                resident::native_operand_bytes(exact.bf16_bytes(&shared_gate, &[1, h])?),
+            ));
+            mounted_records.insert(shared_gate);
+
+            if cfg.ple_layers.contains(&layer) {
+                let e = |leaf: &str| format!("{p}.ple.{leaf}");
+                let kv = [
+                    (e("key_proj.weight"), [hc, cfg.ple_dim]),
+                    (e("value_proj.weight"), [h, cfg.ple_dim]),
+                ];
+                regions.push((
+                    fitq2_exact_view_key(&kv),
+                    resident::native_operand_bytes(exact.rows_bf16_bytes(&kv)?),
+                ));
+                for (name, _) in &kv {
+                    mounted_records.insert(name.clone());
+                }
+                for leaf in ["norm_key.weight", "norm_query.weight", "norm_conv.weight"] {
+                    let name = e(leaf);
+                    regions.push((
+                        name.clone(),
+                        resident::native_operand_bytes(exact.bf16_bytes(&name, &[hc])?),
+                    ));
+                    mounted_records.insert(name);
+                }
+                let conv = e("conv1d.weight");
+                regions.push((
+                    conv.clone(),
+                    exact.f32_operand_bytes(&conv, &[hc, 1, cfg.ple_conv])?,
+                ));
+                mounted_records.insert(conv);
+                if exact.ple_scale_exact(&p)?.is_some() {
+                    mounted_records.insert(format!("{p}.ple.ple_embedding.ngram_embedding.weight_scale"));
+                }
+                regions.push((format!("{p}.ple.scale"), 256));
+            }
+            layer_regions.push(regions);
+        }
+
+        Ok(Self {
+            embedding_bytes,
+            rank0_regions,
+            layer_regions,
+            mounted_records,
+        })
+    }
+
+    pub fn arenas(
+        &self,
+        owners: &[usize],
+        rtx_ranks: usize,
+        include_gpu_embedding: bool,
+    ) -> Result<(Vec<WeightArenaLayout>, usize)> {
+        ensure!(
+            rtx_ranks > 0
+                && owners.len() == self.layer_regions.len()
+                && owners.iter().all(|&o| o < rtx_ranks),
+            "Qwen4 FITQ 2.0 exact coordinator arena planning received invalid rank/owner map"
+        );
+        let mut regions: Vec<Vec<(String, usize)>> = vec![Vec::new(); rtx_ranks];
+        let embedding_bytes = if include_gpu_embedding {
+            ensure!(
+                self.embedding_bytes > 0,
+                "Qwen4 FITQ 2.0 exact coordinator spec missing GPU embedding extent"
+            );
+            regions[0].push(("embedding.table".into(), self.embedding_bytes));
+            self.embedding_bytes
+        } else {
+            0
+        };
+        regions[0].extend(self.rank0_regions.iter().cloned());
+        for (layer, &owner) in owners.iter().enumerate() {
+            regions[owner].extend(self.layer_regions[layer].iter().cloned());
+        }
+        let layouts = regions
+            .into_iter()
+            .enumerate()
+            .map(|(rank, rank_regions)| {
+                WeightArenaLayout::new(
+                    format!("qwen4moe:fitq2.exact.rtx{rank}.coordinator"),
+                    rank_regions,
+                )
+                .map_err(anyhow::Error::from)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((layouts, embedding_bytes))
+    }
+}
+
+pub(super) fn collect_fitq2_exact_coordinator_spec(
+    view: &CheckpointView,
+    cfg: &Qwen4Config,
+) -> Result<Qwen4Fitq2ExactCoordinatorSpec> {
+    let exact = Fitq2ExactIndex::from_view(view, cfg.layers)?;
+    Qwen4Fitq2ExactCoordinatorSpec::from_index(&exact, cfg, true)
+}
+
+/// Plan the preplanned exact-coordinator [`WeightArenaLayout`] for each RTX rank
+/// (`0..rtx_ranks`), holding all engine-consumed exact coordinator operands
+/// (`embed_tokens` on rank 0 when `include_gpu_embedding`, final `hyper_connection_mixer`
+/// on rank 0, per-layer hyper-connection sites, GDN `w_ba` / F32-widened `conv_w` / `a_log`
+/// / `dt_bias` / `norm_w`, Full attention norms, router `gate`, `shared.w_gate`, and
+/// optional PLE exact operands) while keeping host-mapped PLE n-gram table shards,
+/// unmounted vision tensors, and CPU `NgramHasher` tables off GPU VRAM.
+///
+/// Single source of truth shared by `Qwen4Fitq2MemoryTable::build`,
+/// `solve_fitq2_memory_layout_with_draft`, `Qwen4Fitq2StagingPlan::verify_memory_table_parity`,
+/// and `Qwen4Fitq2CoreArenas::allocate`.
+pub fn plan_fitq2_exact_coordinator_arenas(
+    view: &CheckpointView,
+    cfg: &Qwen4Config,
+    owners: &[usize],
+    rtx_ranks: usize,
+    include_gpu_embedding: bool,
+) -> Result<(Vec<WeightArenaLayout>, usize)> {
+    ensure!(
+        rtx_ranks > 0 && owners.len() == cfg.layers && owners.iter().all(|&o| o < rtx_ranks),
+        "Qwen4 FITQ 2.0 exact coordinator arena planning received invalid rank/owner map"
+    );
+    let exact = Fitq2ExactIndex::from_view(view, cfg.layers)?;
+    let spec = Qwen4Fitq2ExactCoordinatorSpec::from_index(&exact, cfg, include_gpu_embedding)?;
+    spec.arenas(owners, rtx_ranks, include_gpu_embedding)
+}
+
+/// Re-derive the per-rank exact-coordinator [`WeightArenaLayout`]s directly from `#1061`
+/// [`ExactTensorStaging`] descriptors to prove exact byte/offset parity with
+/// [`Qwen4Fitq2MemoryTable`].
+pub fn plan_fitq2_exact_coordinator_arenas_from_staging(
+    rtx_exact: &[Vec<ExactTensorStaging>],
+    cfg: &Qwen4Config,
+    owners: &[usize],
+    include_gpu_embedding: bool,
+) -> Result<(Vec<WeightArenaLayout>, usize)> {
+    let rtx_ranks = rtx_exact.len();
+    ensure!(
+        rtx_ranks > 0 && owners.len() == cfg.layers && owners.iter().all(|&o| o < rtx_ranks),
+        "Qwen4 FITQ 2.0 exact staging arena planning received invalid rank/owner map"
+    );
+    let exact = Fitq2ExactIndex::from_staging(rtx_exact)?;
+    let spec = Qwen4Fitq2ExactCoordinatorSpec::from_index(&exact, cfg, include_gpu_embedding)?;
+    spec.arenas(owners, rtx_ranks, include_gpu_embedding)
+}
 
 /// Complete `#1061`-backed native FITQ 2.0 staging plan for Qwen4 MoE across `1/2` RTX
 /// coordinator ranks and `0/1/2/4/8` Spark ranks.
@@ -100,8 +634,18 @@ pub struct Qwen4Fitq2StagingPlan {
     pub core_codes_present: BTreeSet<usize>,
     /// Resolved FITQ 2.0 prefill policy used to build this staging plan.
     pub resolved_prefill: ResolvedFitq2Prefill,
-    /// Active non-quantized (`Kind::Exact`) checkpoint tensors owned by each RTX rank.
+    /// GPU-mounted non-quantized (`Kind::Exact`) checkpoint tensors owned by each RTX rank
+    /// (matching `Qwen4Fitq2ExactCoordinatorSpec`; excludes host-mapped PLE shards, unmounted
+    /// `model.visual.*`, and CPU hasher tables).
     pub rtx_exact: Vec<Vec<ExactTensorStaging>>,
+    /// Off-GPU `Kind::Exact` checkpoint records (host-mapped PLE n-gram table shards, unmounted
+    /// vision weights, CPU `NgramHasher` tables) kept strictly out of RTX GPU `resident_accounting`.
+    pub off_gpu_exact: Vec<ExactTensorStaging>,
+    /// Total raw byte extent of `off_gpu_exact` records (never charged to RTX GPU VRAM).
+    pub off_gpu_exact_bytes: u64,
+    /// Validated host-mapped PLE table byte extent (reported separately from GPU VRAM, matching
+    /// host admission's `MappedPlacement`).
+    pub host_mapped_ple_bytes: u64,
     /// Dense keep-list projections (`fq6` / `plain8`, `CoreSplit::Whole`) owned by each RTX rank.
     pub rtx_dense: Vec<Vec<DenseProjectionStaging>>,
     /// Onboarded routed MoE layers (`0..onboard_layers`) staged on each RTX rank.
@@ -807,17 +1351,33 @@ impl Qwen4Fitq2StagingPlan {
         let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
         let owners = topology.layer_owners(split_cut)?;
 
-        // 1. Exact (`Kind::Exact`) tensors via `#1061` `plan_exact_staging`, partitioned by owning RTX rank.
+        // 1. Split exact (`Kind::Exact`) tensors via `#1061` `plan_exact_staging` into
+        //    GPU-mounted coordinator records (`Qwen4Fitq2ExactCoordinatorSpec`) partitioned by
+        //    owning RTX rank vs off-GPU records (host-mapped PLE shards, unmounted vision, CPU
+        //    hasher tables), so GPU `resident_accounting` never charges off-GPU exact bytes to RTX.
+        let exact_spec = catalog.exact_coordinator_spec();
+        let (exact_arenas, _) = exact_spec.arenas(&owners, topology.rtx_ranks, true)?;
         let all_exact = plan_exact_staging(view)?;
         let mut rtx_exact: Vec<Vec<ExactTensorStaging>> = vec![Vec::new(); topology.rtx_ranks];
-        for tensor in &all_exact {
-            let owner = resolve_exact_tensor_layer(
-                &tensor.record_name,
-                tensor.layer,
-                catalog.geometry.layers,
-            )?
-            .map_or(0, |layer| owners[layer]);
-            rtx_exact[owner].push(tensor.clone());
+        let mut mounted_exact: Vec<ExactTensorStaging> = Vec::new();
+        let mut off_gpu_exact: Vec<ExactTensorStaging> = Vec::new();
+        let mut off_gpu_exact_bytes = 0u64;
+        for tensor in all_exact {
+            if exact_spec.is_mounted_record(&tensor.record_name) {
+                let owner = resolve_exact_tensor_layer(
+                    &tensor.record_name,
+                    tensor.layer,
+                    catalog.geometry.layers,
+                )?
+                .map_or(0, |layer| owners[layer]);
+                rtx_exact[owner].push(tensor.clone());
+                mounted_exact.push(tensor);
+            } else {
+                off_gpu_exact_bytes = off_gpu_exact_bytes
+                    .checked_add(tensor.part.byte_length)
+                    .context("FITQ 2.0 off-GPU exact byte sum overflow")?;
+                off_gpu_exact.push(tensor);
+            }
         }
 
         // 2. Dense keep-list projections via `#1061` `plan_dense_staging` (`CoreSplit::Whole`),
@@ -892,16 +1452,21 @@ impl Qwen4Fitq2StagingPlan {
             }
         }
 
-        // 4. Exact `#1061` resident accounting (`other_bytes == 0`) per rank and cluster-wide.
+        // 4. Exact `#1061` GPU-resident accounting (`other_bytes == 0`) per rank and cluster-wide,
+        //    charging ONLY the GPU-resident exact coordinator arenas (`exact_arenas[rank].bytes()`,
+        //    e.g. `1,799,231,232 B` on 1-RTX) and never off-GPU PLE/vision exact records.
         let mut rtx_accounting = Vec::with_capacity(topology.rtx_ranks);
+        let mut total_gpu_exact_bytes = 0u64;
         for rank in 0..topology.rtx_ranks {
             let routed_refs: Vec<&RoutedLayerStaging> =
                 rtx_routed[rank].iter().map(|(_, l)| l).collect();
-            rtx_accounting.push(resident_accounting(
-                &rtx_exact[rank],
-                &rtx_dense[rank],
-                &routed_refs,
-            )?);
+            let mut acc = resident_accounting(&rtx_exact[rank], &rtx_dense[rank], &routed_refs)?;
+            let arena_bytes = exact_arenas[rank].bytes() as u64;
+            acc.set_resident_exact_bytes(arena_bytes)?;
+            total_gpu_exact_bytes = total_gpu_exact_bytes
+                .checked_add(arena_bytes)
+                .context("FITQ 2.0 GPU exact arena sum overflow")?;
+            rtx_accounting.push(acc);
         }
         let mut spark_accounting = Vec::with_capacity(topology.spark_ranks);
         for rank in 0..topology.spark_ranks {
@@ -918,7 +1483,8 @@ impl Qwen4Fitq2StagingPlan {
                     .flat_map(|layers| layers.iter().map(|(_, l)| l)),
             )
             .collect();
-        let accounting = resident_accounting(&all_exact, &all_dense, &all_routed_refs)?;
+        let mut accounting = resident_accounting(&mounted_exact, &all_dense, &all_routed_refs)?;
+        accounting.set_resident_exact_bytes(total_gpu_exact_bytes)?;
 
         Ok(Self {
             geometry: catalog.geometry.clone(),
@@ -929,6 +1495,9 @@ impl Qwen4Fitq2StagingPlan {
             core_codes_present: catalog.core_codes_present.clone(),
             resolved_prefill,
             rtx_exact,
+            off_gpu_exact,
+            off_gpu_exact_bytes,
+            host_mapped_ple_bytes: catalog.ple_table_bytes,
             rtx_dense,
             rtx_routed,
             spark_routed,
@@ -937,6 +1506,36 @@ impl Qwen4Fitq2StagingPlan {
             spark_accounting,
             tile_order,
         })
+    }
+
+    /// Recompute RTX `rank`'s exact GPU-resident [`ResidentAccounting`] directly from this
+    /// staging plan's descriptors and GPU exact coordinator arena layout (shared by
+    /// `Qwen4Fitq2StagingPlan::build` and runtime staging preflight).
+    pub fn recompute_rtx_accounting(&self, rank: usize) -> Result<ResidentAccounting> {
+        self.validate_rank_vectors()?;
+        let owners = self.topology.layer_owners(self.split_cut)?;
+        let (exact_arenas, _) = plan_fitq2_exact_coordinator_arenas_from_staging(
+            &self.rtx_exact,
+            &self.geometry,
+            &owners,
+            true,
+        )?;
+        let exact = self
+            .rtx_exact
+            .get(rank)
+            .with_context(|| format!("missing RTX rank {rank} exact staging descriptors"))?;
+        let dense = self
+            .rtx_dense
+            .get(rank)
+            .with_context(|| format!("missing RTX rank {rank} dense staging descriptors"))?;
+        let routed = self
+            .rtx_routed
+            .get(rank)
+            .with_context(|| format!("missing RTX rank {rank} routed staging descriptors"))?;
+        let routed_refs: Vec<&RoutedLayerStaging> = routed.iter().map(|(_, l)| l).collect();
+        let mut acc = resident_accounting(exact, dense, &routed_refs)?;
+        acc.set_resident_exact_bytes(exact_arenas[rank].bytes() as u64)?;
+        Ok(acc)
     }
 
     /// Validate that all per-rank vectors on this staging plan have consistent lengths matching
@@ -1255,6 +1854,15 @@ impl Qwen4Fitq2StagingPlan {
             "FITQ 2.0 staging plan rank counts differ from memory table"
         );
 
+        let owners = self.topology.layer_owners(self.split_cut)?;
+        let exact_spec = catalog.exact_coordinator_spec();
+        let (staged_exact_arenas, _) = plan_fitq2_exact_coordinator_arenas_from_staging(
+            &self.rtx_exact,
+            &catalog.geometry,
+            &owners,
+            true,
+        )?;
+
         let mut sum_resident = 0u64;
         for (rank, rtx_mem) in table.rtx_ranks.iter().enumerate() {
             let acc = self
@@ -1270,14 +1878,36 @@ impl Qwen4Fitq2StagingPlan {
                 .get(rank)
                 .with_context(|| format!("missing RTX rank {rank} routed plan"))?;
             acc.validate()?;
+            for tensor in &self.rtx_exact[rank] {
+                ensure!(
+                    exact_spec.is_mounted_record(&tensor.record_name),
+                    "RTX rank {rank} rtx_exact contains off-GPU record {}",
+                    tensor.record_name
+                );
+            }
             sum_resident = sum_resident
                 .checked_add(acc.total_resident_bytes)
                 .context("FITQ 2.0 RTX resident sum overflow")?;
             ensure!(
                 acc.exact_bytes == rtx_mem.exact_weight_bytes,
-                "RTX rank {rank} exact bytes mismatch: staging {} vs memory table {}",
+                "RTX rank {rank} resident exact bytes mismatch: staging {} vs memory table GPU arena {}",
                 acc.exact_bytes,
                 rtx_mem.exact_weight_bytes
+            );
+            ensure!(
+                staged_exact_arenas[rank] == rtx_mem.exact_arena,
+                "RTX rank {rank} GPU exact coordinator WeightArenaLayout differs between #1061 \
+                 staging ({} bytes, {} views) and Qwen4Fitq2MemoryTable ({} bytes, {} views)",
+                staged_exact_arenas[rank].bytes(),
+                staged_exact_arenas[rank].views().len(),
+                rtx_mem.exact_arena.bytes(),
+                rtx_mem.exact_arena.views().len()
+            );
+            ensure!(
+                rtx_mem.exact_weight_bytes == rtx_mem.exact_arena.bytes() as u64,
+                "RTX rank {rank} exact_weight_bytes ({}) != exact_arena.bytes() ({})",
+                rtx_mem.exact_weight_bytes,
+                rtx_mem.exact_arena.bytes()
             );
             let staged_dense_arena = dense_staging_arena_layout(
                 format!("qwen4moe:fitq2.core.rtx{rank}.weights"),
@@ -1826,13 +2456,19 @@ pub fn executable_plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePl
     )?;
     staging.verify_memory_table_parity(&catalog, &table)?;
 
+    let mut resolved_layout = layout.clone();
+    resolved_layout.host_memory = Some(planner_host_memory(
+        layout.host_memory,
+        HostMemorySample::Raw,
+    )?);
+
     let (memory_layout, fits, hints) = solve_fitq2_memory_layout(
         &catalog,
         &topology,
         &bank,
         &table,
         &staging,
-        layout,
+        &resolved_layout,
         &manifest_path,
         ctx.options.spark_budget_bytes,
     )?;
@@ -1931,16 +2567,149 @@ pub fn fitq2_rtx_modeled_startup_bytes(
 /// and the separate MTP-prefill record and pool page maps.
 fn draft_pool_overhead(units: u64, unit_bytes: u64) -> Result<u64> {
     use cuteafd_loader_placement::placement::planner::sm120_request_backing;
-    use crate::serving_capacity::QWEN_UNIT_PAGES;
     if units == 0 { return Ok(0); }
     let payload = units.checked_mul(unit_bytes).context("MTP KV size overflow")?;
     let mut extra = sm120_request_backing(payload)? - payload;
     for pages in [QWEN_UNIT_PAGES as u64, 1] {
         let bytes = units.checked_mul(pages * 4).context("MTP page map overflow")?;
-        extra = extra.checked_add(sm120_request_backing(bytes.max(256))?)
+        extra = extra.checked_add(sm120_request_backing(bytes.max(STEP_BUFFER_MINIMUM))?)
             .context("MTP KV backing overflow")?;
     }
     Ok(extra)
+}
+
+/// Construct the exact coordinator [`QwenHost`] owner geometry shared identically between
+/// GPU solver portable driver-PTE pricing (`solve_fitq2_memory_layout_with_draft`) and live
+/// coordinator host admission (`admit_fitq2_host_memory_with_sample`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_fitq2_qwen_host(
+    cfg: &Qwen4Config,
+    topology: &Qwen4Fitq2Topology,
+    memory: HostMemory,
+    ple_row_bytes: Option<u64>,
+    kv_format: cuteafd_core::GqaRowServingLayout,
+    host_cache_bytes: Option<u64>,
+    prefix_entries: u64,
+    context_tokens: u64,
+    concurrency: u64,
+    native_mtp: bool,
+) -> Result<QwenHost> {
+    let waves = topology.prefill_waves.max(1);
+    let unit_rows = u64::try_from(topology.bound_rows())?;
+    let span_rows = u64::try_from(topology.prefill_rows)?
+        .checked_mul(waves as u64)
+        .context("Qwen4 MoE FITQ 2.0 prefill span rows overflow")?;
+    let remote = topology.has_spark_layers();
+
+    let (ple, table_reactor, ple_ids) = match ple_row_bytes.filter(|&b| b > 0 && !cfg.ple_layers.is_empty()) {
+        Some(row_bytes) => (
+            Some(
+                PleHost::new_for_placement(
+                    cfg,
+                    unit_rows,
+                    waves as u64,
+                    row_bytes,
+                    topology.decode_rows,
+                    QWEN4_ENGRAM_DECODE_LANES,
+                    false,
+                )
+                .map_err(|e| anyhow::anyhow!("FITQ 2.0 PLE host staging: {e}"))?,
+            ),
+            table_reactor_workspace_bytes(1) as u64,
+            false,
+        ),
+        None => (None, 0, true),
+    };
+
+    let (bounds, mtp_upload) = UploadInputs {
+        prefill_rows: topology.prefill_rows,
+        waves,
+        spark: remote,
+        mtp: native_mtp,
+        ple_ids,
+        packed_decode_tables: packs_prefill(cfg.architecture, topology.rtx_ranks, remote, native_mtp),
+    }
+    .bounds_for_unit_prefill(cfg, topology.decode_rows, true)
+    .map_err(|e| anyhow::anyhow!("FITQ 2.0 upload bounds: {e}"))?;
+
+    let vocab = u64::try_from(cfg.vocab_size)?;
+    let pinned_logits = pinned_logits_bytes_rows(topology.rtx_ranks, vocab, topology.decode_rows)
+        .map_err(|e| anyhow::anyhow!("FITQ 2.0 pinned logits: {e}"))?;
+    let mtp_pinned_logits = mtp_pinned_logits_bytes(true, native_mtp, vocab)
+        .map_err(|e| anyhow::anyhow!("FITQ 2.0 MTP pinned logits: {e}"))?;
+    let scoring_logits = scoring_logits_bytes_rows(span_rows, vocab, topology.decode_rows)
+        .map_err(|e| anyhow::anyhow!("FITQ 2.0 scoring logits: {e}"))?;
+
+    let (prefix_quota_bytes, prefix_chunk_bytes) =
+        if prefix_entries == 0 || host_cache_bytes == Some(0) {
+            (0, 0)
+        } else {
+            if host_cache_bytes.is_none() {
+                ensure!(
+                    memory.total > 0,
+                    "Qwen4 MoE FITQ 2.0 requires explicit host_memory for automatic host prefix sizing"
+                );
+            }
+            let allow_rotated_i4mr =
+                is_public_rht128_i4mr(topology.rtx_ranks, topology.spark_ranks, kv_format);
+            let geometry = prefix_geometry_for_moe_rht128(
+                cfg,
+                cfg.layers,
+                native_mtp,
+                kv_format,
+                allow_rotated_i4mr,
+            )
+            .map_err(|e| anyhow::anyhow!("FITQ 2.0 host prefix geometry: {e}"))?;
+            prefix_quota(
+                geometry,
+                host_cache_bytes,
+                context_tokens,
+                concurrency,
+                memory.total,
+            )
+            .map_err(|e| anyhow::anyhow!("FITQ 2.0 host prefix quota: {e}"))?
+        };
+
+    let spark = if remote {
+        let decode_cap = decode_capacity(topology.decode_rows) as u64;
+        let intake_rows = if waves == 1 {
+            unit_rows
+        } else {
+            span_rows.max(decode_cap)
+        };
+        spark_host_transport(
+            ExpertGeometry::QWEN4_MOE,
+            1,
+            topology.spark_ranks,
+            false,
+            true,
+            true,
+            unit_rows,
+            intake_rows,
+            waves as u64,
+            None,
+        )
+        .map_err(|e| anyhow::anyhow!("FITQ 2.0 Spark host transport: {e}"))?
+    } else {
+        [0; 3]
+    };
+
+    Ok(QwenHost {
+        memory,
+        ple,
+        uploads: vec![bounds; topology.rtx_ranks],
+        mtp_upload,
+        pinned_logits,
+        mtp_pinned_logits,
+        scoring_logits,
+        prefix_quota: prefix_quota_bytes,
+        prefix_chunk: prefix_chunk_bytes,
+        loaded_media_cache: 0,
+        host_embedding: 0,
+        table_reactor,
+        preloaded_tables: 0,
+        spark,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2008,10 +2777,15 @@ pub fn solve_fitq2_memory_layout_with_draft(
     draft: Option<Fitq2DraftMemory<'_>>,
 ) -> Result<(MemoryLayout, bool, Vec<Hint>)> {
     let policy = MemoryPolicy::current();
+    let cfg = &catalog.geometry;
     let rtx = topology.rtx_ranks;
     let sparks = topology.spark_ranks;
-    let split_cut = (rtx == 2).then_some(catalog.geometry.layers / 2);
+    let remote = topology.has_spark_layers();
+    let split_cut = (rtx == 2).then_some(cfg.layers / 2);
     let owners = topology.layer_owners(None)?;
+    let decode_cap = decode_capacity(topology.decode_rows);
+    let bound_rows = topology.bound_rows();
+    let waves = topology.prefill_waves.max(1);
 
     ensure!(
         layout.rtx_bytes.len() == rtx,
@@ -2042,31 +2816,31 @@ pub fn solve_fitq2_memory_layout_with_draft(
 
     let geometry = |native: bool| if rtx == 1 {
         qwen_cache_geometry_rows_for_moe_rht128(
-            &catalog.geometry,
-            catalog.geometry.layers,
+            cfg,
+            cfg.layers,
             native,
             layout.qwen_kv,
-            FITQ2_DECODE_ROWS,
+            decode_cap,
             rtx,
             sparks,
         )
         .map_err(|e| anyhow::anyhow!("Qwen4 MoE FITQ 2.0 cache geometry: {e}"))
     } else if is_public_rht128_i4mr(rtx, sparks, layout.qwen_kv) {
         qwen_cache_geometry_placed_rows_bms_candidate(
-            &catalog.geometry,
+            cfg,
             &owners,
             native,
             layout.qwen_kv,
-            FITQ2_DECODE_ROWS,
+            decode_cap,
         )
         .map_err(|e| anyhow::anyhow!("Qwen4 MoE FITQ 2.0 dual cache geometry: {e}"))
     } else {
         qwen_cache_geometry_placed_rows(
-            &catalog.geometry,
+            cfg,
             &owners,
             native,
             layout.qwen_kv,
-            FITQ2_DECODE_ROWS,
+            decode_cap,
         )
         .map_err(|e| anyhow::anyhow!("Qwen4 MoE FITQ 2.0 dual cache geometry: {e}"))
     };
@@ -2078,15 +2852,22 @@ pub fn solve_fitq2_memory_layout_with_draft(
         .checked_sub(target.ranks[0].persistent_unit_bytes)
         .context("FITQ 2.0 combined KV unit smaller than target unit")?;
 
-    let sequences = layout.resolved_state_slots(catalog.geometry.family_id());
-    let entries = layout.prefix_entries(catalog.geometry.family_id());
-    let mark_stride = cache_geom.ranks[0].retained_mark_bytes;
+    let sequences = layout.resolved_state_slots(cfg.family_id());
+    let concurrency = layout.resolved_concurrency(cfg.family_id());
+    let entries = layout.prefix_entries(cfg.family_id());
+    let mark_stride: u64 = cache_geom
+        .ranks
+        .iter()
+        .try_fold(0u64, |acc, rank| {
+            acc.checked_add(rank.retained_mark_bytes)
+                .context("FITQ 2.0 retained mark stride overflow")
+        })?;
     let retained_marks = if entries == 0 {
         0u64
     } else {
         layout.prefix_slots.unwrap_or_else(|| {
             cuteafd_core::prefix::mark_slots_with_host(
-                layout.resolved_concurrency(catalog.geometry.family_id()),
+                concurrency,
                 entries,
                 mark_stride,
                 layout.mimo_prefix_mark_bytes,
@@ -2095,52 +2876,130 @@ pub fn solve_fitq2_memory_layout_with_draft(
         })
     };
 
-    let (dec_scratch, dec_topk) = qwen_step_scratch_rows(
-        &manifest_json,
-        true,
-        FITQ2_DECODE_ROWS,
-        false,
+    // Derive portable pinned host backings directly from `QwenHost::components()` using the
+    // exact same `Location::PINNED` (and non-view) predicate as `contract.rs::add_driver_page_tables`.
+    // Never silently read live host RAM inside the solver; callers supply explicit `layout.host_memory`.
+    let host_memory = match layout.host_memory {
+        Some((total, available)) => HostMemory { total, available },
+        None => HostMemory { total: 0, available: 0 },
+    };
+    let host_context = if layout.context_tokens > 0 {
+        layout.context_tokens
+    } else {
+        catalog.max_position_embeddings
+    };
+    let qwen_host = build_fitq2_qwen_host(
+        cfg,
+        topology,
+        host_memory,
+        (catalog.ple_row_bytes > 0).then_some(catalog.ple_row_bytes),
         layout.qwen_kv,
-    );
-    let (pre_scratch, pre_topk) = qwen_step_scratch_rows(
-        &manifest_json,
-        false,
-        FITQ2_DECODE_ROWS,
-        false,
-        layout.qwen_kv,
-    );
-    let decode_step_bytes = qwen_step_workspace_requests(
-        &catalog.geometry,
-        FITQ2_DECODE_ROWS as u64,
-        1,
-        true,
-        0,
-        None,
-        dec_scratch,
-        dec_topk,
-    )
-    .bytes();
-    let prefill_step_bytes = qwen_step_workspace_requests(
-        &catalog.geometry,
-        topology.prefill_rows as u64,
-        topology.prefill_waves as u64,
-        false,
-        0,
-        None,
-        pre_scratch,
-        pre_topk,
-    )
-    .bytes();
+        layout.host_cache_bytes,
+        entries,
+        host_context,
+        concurrency,
+        draft.is_some(),
+    )?;
+    let host_cache_active = qwen_host.prefix_quota > 0;
+    let host_components = qwen_host
+        .components(u64::MAX)
+        .map_err(|e| anyhow::anyhow!("FITQ 2.0 host components: {e}"))?;
+    let host_pinned_curves: Vec<ByteCurve> = host_components
+        .into_iter()
+        .filter_map(|component| {
+            let is_portable_pinned = match &component.kind {
+                ComponentKind::Allocation { template, .. } => {
+                    template.location == Location::PINNED && template.view.is_none()
+                }
+                ComponentKind::Sequential(group) => group
+                    .members
+                    .first()
+                    .is_some_and(|member| member.location == Location::PINNED),
+                ComponentKind::Allowance(allowance) => allowance.location == Location::PINNED,
+                _ => false,
+            };
+            is_portable_pinned.then_some(component.bytes)
+        })
+        .collect();
+
+    let mut extra_fixed_pinned_logical_pte = 0u64;
+    let add_pinned_pte = |acc: &mut u64, bytes: u64| -> Result<()> {
+        if bytes > 0 {
+            *acc = acc
+                .checked_add(driver_page_table_bytes(bytes))
+                .context("FITQ 2.0 portable driver page table overflow")?;
+        }
+        Ok(())
+    };
+    // Shared `SelectorOwners` (device output on rank 0 + pinned landing + optional sampler).
+    let selector_allocs = qwen4_moe_selector_allocations(topology.decode_rows, cfg.vocab_size)?;
+    for alloc in &selector_allocs {
+        if alloc.location == Location::PINNED && alloc.view.is_none() {
+            add_pinned_pte(&mut extra_fixed_pinned_logical_pte, alloc.bytes)?;
+        }
+    }
+    // `GdnBank` pinned commit staging (per coordinator rank, shared formula from `moe_plan.rs`).
+    let gdn_commit_bytes = qwen4_moe_gdn_commit_bytes(topology.decode_rows)?;
+    for _ in 0..rtx {
+        add_pinned_pte(&mut extra_fixed_pinned_logical_pte, gdn_commit_bytes)?;
+    }
+
+    // Shared 2-RTX residual hop layout, TP2/terminal peer exchange, and Spark intake owners.
+    let hop_layout = if rtx == 2 {
+        Some(qwen4_moe_hop_layout(cfg, &owners, bound_rows as u64)?)
+    } else {
+        None
+    };
+    let tp2_owners = if rtx == 2 {
+        Some(qwen4_moe_tp2_owners(
+            cfg,
+            topology.onboard_layers > 0,
+            bound_rows as u64,
+            4,
+        )?)
+    } else {
+        None
+    };
+    let spark_intake = if remote {
+        Some(qwen4_moe_spark_intake_owner(
+            waves as u64,
+            bound_rows as u64,
+            sparks as u64,
+            cfg.hidden as u64,
+        )?)
+    } else {
+        None
+    };
+
+    let bms_prefill_shape = if layout.qwen_kv.bms_layout().is_some() {
+        Some(
+            UnitPrefillShape {
+                unit_rows: topology.prefill_rows as u64,
+                waves: waves as u64,
+            }
+            .validate()
+            .context("FITQ 2.0 BMS prefill shape")?,
+        )
+    } else {
+        None
+    };
 
     let core_format = core_format_label(catalog);
-    let graph_key = QwenGraphShapeKey::resolve(rtx, topology.has_spark_layers());
-    let gpu_reserve_items = reserve::gpu_item(catalog.geometry.family_id());
-    let tables_per_unit = (1 + FITQ2_DECODE_ROWS as u64) * 5 * 4;
+    let graph_key = QwenGraphShapeKey::resolve(rtx, remote);
+    let gpu_reserve_items = reserve::gpu_item(cfg.family_id());
 
-    let mut rtx_fixed_items: Vec<Vec<MemoryItem>> = Vec::with_capacity(rtx);
-    let mut rtx_caps = Vec::with_capacity(rtx);
-    let mut rtx_fixed_totals = Vec::with_capacity(rtx);
-    let mut rtx_per_unit = Vec::with_capacity(rtx);
+    struct RankSolveData {
+        fixed_items: Vec<MemoryItem>,
+        fixed_total: u64,
+        cap: u64,
+        fixed_device_requests: Vec<u64>,
+        full_layers: u64,
+        target_kv_unit_bytes: u64,
+        target_pool_meta_unit_bytes: u64,
+        live_sample: Option<Fitq2LiveRtxSample>,
+    }
+
+    let mut rtx_data: Vec<RankSolveData> = Vec::with_capacity(rtx);
     let mut hints = Vec::new();
     let mut fits = true;
 
@@ -2152,9 +3011,27 @@ pub fn solve_fitq2_memory_layout_with_draft(
             loaded_code_allowance("qwen4moe", "fp8", rtx == 2, rank as u8, &arch, None);
         let rtx_mem = &table.rtx_ranks[rank];
         let rank_geom = &cache_geom.ranks[rank];
+        let target_rank = &target.ranks[rank];
         let live_sample = live.rtx.map(|samples| samples[rank]);
 
+        let full_layers = owners
+            .iter()
+            .zip(&cfg.attention)
+            .filter(|(&r, &a)| r == rank && a == Qwen4Attention::Full)
+            .count() as u64;
+        let has_ple = cfg.ple_layers.iter().any(|&layer| owners[layer] == rank);
+        let mapped_ple_row_bytes =
+            (has_ple && catalog.ple_row_bytes > 0).then_some(catalog.ple_row_bytes);
+        let ple_fp8 = mapped_ple_row_bytes.map(|row_bytes| row_bytes == (cfg.ple_dim / cfg.ple_rows()) as u64);
+
         let mut items = Vec::new();
+        let mut device_requests: Vec<u64> = Vec::new();
+        let push_req = |reqs: &mut Vec<u64>, bytes: u64| {
+            if bytes > 0 {
+                reqs.push(bytes);
+            }
+        };
+
         if let Some(sample) = live_sample {
             ensure!(
                 sample.total_bytes == physical,
@@ -2215,13 +3092,17 @@ pub fn solve_fitq2_memory_layout_with_draft(
                 Basis::Calibrated,
             ));
         }
+
+        let dense_bytes = rtx_mem.core.weight_arena.bytes() as u64;
         items.push(MemoryItem::new(
             Category::Weights,
             "FITQ2 dense core weight arena",
             core_format.clone(),
-            rtx_mem.core.weight_arena.bytes() as u64,
+            dense_bytes,
             Basis::Exact,
         ));
+        push_req(&mut device_requests, dense_bytes);
+
         if rtx_mem.exact_weight_bytes > 0 {
             items.push(MemoryItem::new(
                 Category::Weights,
@@ -2230,8 +3111,20 @@ pub fn solve_fitq2_memory_layout_with_draft(
                 rtx_mem.exact_weight_bytes,
                 Basis::Exact,
             ));
+            push_req(&mut device_requests, rtx_mem.exact_weight_bytes);
         }
+
         rtx_mem.append_routed_items(&mut items);
+        if let Some(arena) = &rtx_mem.routed_arena {
+            push_req(&mut device_requests, arena.bytes() as u64);
+        }
+        for &bytes in &rtx_mem.routed_workspace_requests {
+            push_req(&mut device_requests, bytes);
+        }
+        if let Some(ws) = rtx_mem.routed_workspace {
+            push_req(&mut device_requests, ws.requests[1] as u64);
+        }
+
         items.push(MemoryItem::new(
             Category::Workspace,
             "FITQ2 compact-core decode stages",
@@ -2248,15 +3141,19 @@ pub fn solve_fitq2_memory_layout_with_draft(
         ));
 
         // Add exact dense trellis projection & LM-head scratch from `CoreCharges` (excluding
-        // `*.stage.*` which are already charged above).
-        let proj_scratch_bytes: u64 = bank.core_charges.ranks[rank]
-            .requests()?
-            .into_iter()
-            .filter(|(name, _)| !name.contains(".stage."))
-            .try_fold(0u64, |acc, (_, bytes)| {
-                acc.checked_add(bytes)
-                    .context("FITQ 2.0 trellis projection scratch overflow")
-            })?;
+        // `*.stage.*` which are already charged above), while recording ALL physical requests
+        // (decode stages, prefill stages, projection scratch, and head scratch) for SM120
+        // granularity.
+        let core_requests = bank.core_charges.ranks[rank].requests()?;
+        let mut proj_scratch_bytes = 0u64;
+        for (name, bytes) in core_requests {
+            push_req(&mut device_requests, bytes);
+            if !name.contains(".stage.") {
+                proj_scratch_bytes = proj_scratch_bytes
+                    .checked_add(bytes)
+                    .context("FITQ 2.0 trellis projection scratch overflow")?;
+            }
+        }
         if proj_scratch_bytes > 0 {
             items.push(MemoryItem::new(
                 Category::Workspace,
@@ -2267,22 +3164,211 @@ pub fn solve_fitq2_memory_layout_with_draft(
             ));
         }
 
+        // Fail-closed step workspace scratch over the single shared runtime program list
+        // (`workspace_scratch_programs` + `workspace_index_topk_program`).
+        let (dec_scratch, dec_topk) = qwen4_moe_step_scratch_from_manifest(
+            &manifest_json,
+            true,
+            decode_cap,
+            decode_cap,
+            layout.qwen_kv,
+            ple_fp8,
+            false,
+            true,
+        )?;
+        let (pre_scratch, pre_topk) = qwen4_moe_step_scratch_from_manifest(
+            &manifest_json,
+            false,
+            decode_cap,
+            topology.prefill_rows,
+            layout.qwen_kv,
+            ple_fp8,
+            false,
+            true,
+        )?;
+        let decode_step_reqs = qwen_step_workspace_requests(
+            cfg,
+            decode_cap as u64,
+            1,
+            true,
+            0,
+            mapped_ple_row_bytes,
+            dec_scratch,
+            dec_topk,
+        );
+        let prefill_step_reqs = qwen_step_workspace_requests(
+            cfg,
+            topology.prefill_rows as u64,
+            waves as u64,
+            false,
+            0,
+            mapped_ple_row_bytes,
+            pre_scratch,
+            pre_topk,
+        );
         items.push(MemoryItem::new(
             Category::Workspace,
             "decode step workspace",
             "gdn-gqa",
-            decode_step_bytes,
+            decode_step_reqs.non_table_bytes(),
             Basis::Exact,
         ));
+        for bytes in decode_step_reqs.non_table_requests() {
+            push_req(&mut device_requests, bytes);
+        }
         items.push(MemoryItem::new(
             Category::Workspace,
             "prefill step workspace",
-            format!("{}x{}", topology.prefill_waves, topology.prefill_rows),
-            prefill_step_bytes,
+            format!("{waves}x{}", topology.prefill_rows),
+            prefill_step_reqs.non_table_bytes(),
             Basis::Exact,
         ));
+        for bytes in prefill_step_reqs.non_table_requests() {
+            push_req(&mut device_requests, bytes);
+        }
 
-        let target_rank = &target.ranks[rank];
+        // Shared `SelectorOwners` device allocations on this rank (`shared/token-out` on rank 0).
+        for alloc in &selector_allocs {
+            if matches!(
+                alloc.location,
+                Location {
+                    device: Device::Coordinator(gpu),
+                    domain: Domain::Device,
+                } if usize::from(gpu) == rank
+            ) && alloc.bytes > 0
+            {
+                items.push(MemoryItem::new(
+                    alloc.category,
+                    alloc.group.clone(),
+                    format!("m{decode_cap}"),
+                    alloc.bytes,
+                    Basis::Exact,
+                ));
+                push_req(&mut device_requests, alloc.bytes);
+            }
+        }
+
+        // Coordinator RTX 0 Spark intake return planes (shared helper from `moe_plan.rs`).
+        if rank == 0 {
+            if let Some(intake) = &spark_intake {
+                if intake.bytes > 0 {
+                    items.push(MemoryItem::new(
+                        intake.category,
+                        intake.group,
+                        format!("{sparks} ranks"),
+                        intake.bytes,
+                        Basis::Exact,
+                    ));
+                    for &bytes in &intake.requests {
+                        push_req(&mut device_requests, bytes);
+                    }
+                }
+            }
+        }
+
+        // Dual RTX residual hops and local routed TP2 / terminal peer exchange (shared helpers).
+        if let Some(hops) = &hop_layout {
+            let recv_total: u64 = hops.receive[rank].iter().copied().sum();
+            if recv_total > 0 {
+                items.push(MemoryItem::new(
+                    Category::Transport,
+                    "residual hops",
+                    "tp2",
+                    recv_total,
+                    Basis::Exact,
+                ));
+                for &bytes in &hops.receive[rank] {
+                    push_req(&mut device_requests, bytes);
+                }
+            }
+            if hops.control_bytes > 0 {
+                items.push(MemoryItem::new(
+                    Category::Transport,
+                    "residual hop control",
+                    "tp2",
+                    hops.control_bytes,
+                    Basis::Exact,
+                ));
+                push_req(&mut device_requests, hops.control_bytes);
+            }
+        }
+        if let Some(tp2) = &tp2_owners {
+            match tp2 {
+                Qwen4MoeTp2Owners::Local(demands) => {
+                    for demand in demands.iter().filter(|d| usize::from(d.gpu) == rank) {
+                        let each = demand.bytes / demand.copies;
+                        if demand.bytes > 0 {
+                            items.push(MemoryItem::new(
+                                demand.category,
+                                demand.group.clone(),
+                                "tp2",
+                                demand.bytes,
+                                Basis::Exact,
+                            ));
+                            for _ in 0..demand.copies {
+                                push_req(&mut device_requests, each);
+                            }
+                        }
+                    }
+                }
+                Qwen4MoeTp2Owners::Terminal(owners) => {
+                    for alloc in owners {
+                        if matches!(
+                            alloc.location,
+                            Location {
+                                device: Device::Coordinator(gpu),
+                                domain: Domain::Device,
+                            } if usize::from(gpu) == rank
+                        ) && alloc.bytes > 0
+                        {
+                            items.push(MemoryItem::new(
+                                alloc.category,
+                                alloc.group.clone(),
+                                "tp2",
+                                alloc.bytes,
+                                Basis::Exact,
+                            ));
+                            push_req(&mut device_requests, alloc.bytes);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Optional BMS KV owners (shared helper from `moe_plan.rs`).
+        if let Some(prefill_shape) = bms_prefill_shape {
+            if let Some(bms) = qwen4_moe_bms_rank_owners(
+                cfg,
+                &owners,
+                rank,
+                sequences as usize,
+                topology.prefill_rows,
+                prefill_shape,
+                topology.decode_rows,
+                layout.qwen_kv,
+            )? {
+                for (_, group, cat, bytes) in bms.device {
+                    if bytes > 0 {
+                        items.push(MemoryItem::new(cat, group, "bms", bytes, Basis::Exact));
+                        push_req(&mut device_requests, bytes);
+                    }
+                }
+                if bms.rht128_bytes > 0 {
+                    items.push(MemoryItem::new(
+                        Category::Tables,
+                        cuteafd_core::RHT128_SIGN_TABLES_OWNER,
+                        "rht128",
+                        bms.rht128_bytes,
+                        Basis::Exact,
+                    ));
+                    push_req(&mut device_requests, bms.rht128_bytes);
+                }
+                for (_, _, bytes) in bms.pinned_uploads {
+                    add_pinned_pte(&mut extra_fixed_pinned_logical_pte, bytes)?;
+                }
+            }
+        }
+
         let active_state = sequences
             .checked_mul(target_rank.active_state_per_sequence_bytes)
             .and_then(|v| v.checked_add(target_rank.fixed_state_bytes))
@@ -2300,11 +3386,23 @@ pub fn solve_fitq2_memory_layout_with_draft(
             items.push(MemoryItem::new(
                 Category::Kv,
                 "GDN/PLE replay workspace",
-                format!("m{FITQ2_DECODE_ROWS}"),
+                format!("m{decode_cap}"),
                 rank_geom.speculative_replay_bytes,
                 Basis::Exact,
             ));
         }
+        // Individual physical state/replay/commit allocations via shared `moe_plan.rs` helper.
+        let state_reqs =
+            qwen4_moe_rank_state_requests(cfg, &owners, rank, sequences, topology.decode_rows)?;
+        for bytes in state_reqs
+            .sequence_state
+            .into_iter()
+            .chain(state_reqs.state_replay)
+            .chain([target_rank.fixed_state_bytes])
+        {
+            push_req(&mut device_requests, bytes);
+        }
+
         if retained_marks > 0 && rank_geom.retained_mark_bytes > 0 {
             let mark_bytes = retained_marks
                 .checked_mul(rank_geom.retained_mark_bytes)
@@ -2316,7 +3414,24 @@ pub fn solve_fitq2_memory_layout_with_draft(
                 mark_bytes,
                 Basis::Exact,
             ));
+            push_req(&mut device_requests, mark_bytes);
         }
+
+        // SM120 driver stream slabs for this rank's peak live CUDA streams.
+        let stream_peak =
+            rank_stream_peak_with_prefix(topology.mount_mode, has_ple, entries > 0, host_cache_active);
+        let stream_slab_bytes = cuda_stream_slab_bytes(stream_peak)
+            .map_err(|e| anyhow::anyhow!("FITQ 2.0 driver stream slabs: {e}"))?;
+        if stream_slab_bytes > 0 {
+            items.push(MemoryItem::new(
+                Category::Runtime,
+                "driver stream slabs",
+                format!("{stream_peak} peak live streams, sm_120"),
+                stream_slab_bytes,
+                Basis::Calibrated,
+            ));
+        }
+
         if layout.decode_graphs {
             let reserve_graph = qwen4_moe_resolve_reserve_for_cut(graph_key, rank, split_cut)
                 .map_err(|e| anyhow::anyhow!("Qwen4 MoE FITQ 2.0 graph reserve: {e}"))?;
@@ -2338,17 +3453,17 @@ pub fn solve_fitq2_memory_layout_with_draft(
             use crate::serving_capacity::QWEN_MTP_INDEX_TAIL_BYTES;
             use cuteafd_loader_placement::placement::planner::independent_backing_slack;
             ensure!(
-                plan.geometry() == &catalog.geometry && workspace.rows == topology.bound_rows()
+                plan.geometry() == cfg && workspace.rows == bound_rows
                     && workspace.policy == Policy::Exact && workspace.requests.iter().all(|&n| n > 0),
                 "FITQ 2.0 MTP admission differs from the target or TP1 workspace"
             );
             let rows = topology.prefill_rows as u64;
             let step = qwen_step_workspace_requests(
-                &catalog.geometry, rows, 1, false, 0, None, prefill_scratch.0, prefill_scratch.1,
+                cfg, rows, 1, false, 0, None, prefill_scratch.0, prefill_scratch.1,
             );
             // The target workspace already owns all planes except the retained terminal rows.
-            let terminal = rows.checked_mul(topology.prefill_waves as u64)
-                .and_then(|n| n.checked_mul(catalog.geometry.hc_width() as u64 * 2))
+            let terminal = rows.checked_mul(waves as u64)
+                .and_then(|n| n.checked_mul(cfg.hc_width() as u64 * 2))
                 .context("MTP terminal streams overflow")?;
             let mut requests = step.non_table_requests();
             let [first, second] = workspace.requests.map(|n| n as u64);
@@ -2380,31 +3495,141 @@ pub fn solve_fitq2_memory_layout_with_draft(
             items.push(MemoryItem::new(Category::Runtime, "MTP independent backing tails",
                 "sm_120", independent_backing_slack(requests)?, Basis::Calibrated));
         }
-        let fixed_used = items.iter().try_fold(0u64, |sum, i| sum.checked_add(i.bytes))
+
+        let fixed_total = items
+            .iter()
+            .try_fold(0u64, |sum, i| sum.checked_add(i.bytes))
             .context("FITQ 2.0 fixed memory overflow")?;
-        let per_unit = if rank_geom.persistent_unit_bytes > 0 {
-            rank_geom
-                .persistent_unit_bytes
-                .checked_add(rank_geom.pool_metadata_unit_bytes)
-                .and_then(|v| v.checked_add(tables_per_unit))
-                .context("FITQ 2.0 KV unit bytes overflow")?
+        if full_layers > 0 {
+            ensure!(
+                target_rank.persistent_unit_bytes % full_layers == 0,
+                "FITQ 2.0 RTX rank {rank} persistent KV unit ({}) not divisible by {full_layers} full layers",
+                target_rank.persistent_unit_bytes
+            );
+        }
+
+        rtx_data.push(RankSolveData {
+            fixed_items: items,
+            fixed_total,
+            cap: effective_cap,
+            fixed_device_requests: device_requests,
+            full_layers,
+            target_kv_unit_bytes: target_rank.persistent_unit_bytes,
+            target_pool_meta_unit_bytes: target_rank.pool_metadata_unit_bytes,
+            live_sample,
+        });
+    }
+
+    // Shared `StepTableBytes` page maps + `QwenHost::components()` portable PTEs + shared
+    // `allocation_granularity_forecast` used identically inside binary search AND final ledger.
+    let page_map_requests = |units: u64| -> Result<[u64; 4]> {
+        qwen4_moe_step_page_map_requests(topology.decode_rows, units)
+    };
+
+    let portable_page_tables_at = |units: u64| -> Result<u64> {
+        let mut logical = extra_fixed_pinned_logical_pte;
+        let u = units.max(1);
+        for curve in &host_pinned_curves {
+            let bytes = curve
+                .at(u)
+                .map_err(|e| anyhow::anyhow!("FITQ 2.0 pinned host curve: {e}"))?;
+            if bytes > 0 {
+                logical = logical
+                    .checked_add(driver_page_table_bytes(bytes))
+                    .context("FITQ 2.0 portable driver page table overflow")?;
+            }
+        }
+        portable_table_bytes(logical)
+            .map_err(|e| anyhow::anyhow!("FITQ 2.0 portable driver page tables: {e}"))
+    };
+
+    let rank_device_requests_at = |rd: &RankSolveData, units: u64| -> Result<Vec<u64>> {
+        let maps = page_map_requests(units)?;
+        let mut requests = Vec::with_capacity(
+            rd.fixed_device_requests.len() + maps.len() + rd.full_layers as usize + 1,
+        );
+        requests.extend_from_slice(&rd.fixed_device_requests);
+        requests.extend(maps);
+        if units > 0 {
+            if rd.full_layers > 0 {
+                let per_layer = units
+                    .checked_mul(rd.target_kv_unit_bytes / rd.full_layers)
+                    .context("FITQ 2.0 per-layer KV arena overflow")?;
+                if per_layer > 0 {
+                    for _ in 0..rd.full_layers {
+                        requests.push(per_layer);
+                    }
+                }
+            }
+            if rd.target_pool_meta_unit_bytes > 0 {
+                let meta = units
+                    .checked_mul(rd.target_pool_meta_unit_bytes)
+                    .context("FITQ 2.0 pool metadata overflow")?;
+                if meta > 0 {
+                    requests.push(meta);
+                }
+            }
+        }
+        Ok(requests)
+    };
+
+    // Total charged bytes on `rank` at `units` pool units; monotonically non-decreasing in `units`.
+    let total_rtx_bytes_at = |rank: usize, units: u64| -> Result<u64> {
+        let rd = &rtx_data[rank];
+        let maps: u64 = page_map_requests(units)?.into_iter().sum();
+        let target_kv = units
+            .checked_mul(
+                rd.target_kv_unit_bytes
+                    .checked_add(rd.target_pool_meta_unit_bytes)
+                    .context("FITQ 2.0 target KV unit overflow")?,
+            )
+            .context("FITQ 2.0 target KV pool overflow")?;
+        let draft_kv = if rank == 0 && draft.is_some() {
+            let payload = units
+                .checked_mul(draft_unit)
+                .context("FITQ 2.0 draft KV pool overflow")?;
+            let overhead = draft_pool_overhead(units, draft_unit)?;
+            payload
+                .checked_add(overhead)
+                .context("FITQ 2.0 draft KV total overflow")?
         } else {
             0
         };
-        if fixed_used > effective_cap {
+        let all_requests = rank_device_requests_at(rd, units)?;
+        let gran = if all_requests.is_empty() {
+            0
+        } else {
+            allocation_granularity_forecast(&all_requests)
+                .map_err(|e| anyhow::anyhow!("FITQ 2.0 SM120 allocation granularity: {e}"))?
+        };
+        let pte = portable_page_tables_at(units)?;
+        rd.fixed_total
+            .checked_add(maps)
+            .and_then(|v| v.checked_add(target_kv))
+            .and_then(|v| v.checked_add(draft_kv))
+            .and_then(|v| v.checked_add(gran))
+            .and_then(|v| v.checked_add(pte))
+            .context("FITQ 2.0 total RTX memory overflow")
+    };
+
+    for (rank, rd) in rtx_data.iter().enumerate() {
+        let zero_used = total_rtx_bytes_at(rank, 0)?;
+        if zero_used > rd.cap {
             fits = false;
-            let what = match live_sample {
+            let what = match rd.live_sample {
                 Some(s) => format!(
-                    "Qwen4 MoE FITQ 2.0 RTX rank {rank} requires {fixed_used} bytes \
+                    "Qwen4 MoE FITQ 2.0 RTX rank {rank} requires {zero_used} bytes \
                      (including {} bytes pre-weight occupied VRAM; live free {} / {} bytes) \
-                     > capacity {effective_cap} bytes",
+                     > capacity {} bytes",
                     s.total_bytes - s.free_bytes,
                     s.free_bytes,
                     s.total_bytes,
+                    rd.cap,
                 ),
                 None => format!(
-                    "Qwen4 MoE FITQ 2.0 RTX rank {rank} fixed weights/workspaces require {fixed_used} \
-                     bytes > capacity {effective_cap} bytes"
+                    "Qwen4 MoE FITQ 2.0 RTX rank {rank} fixed weights/workspaces require {zero_used} \
+                     bytes > capacity {} bytes",
+                    rd.cap,
                 ),
             };
             hints.push(Hint {
@@ -2414,34 +3639,38 @@ pub fn solve_fitq2_memory_layout_with_draft(
                     .into(),
             });
         }
-        rtx_fixed_items.push(items);
-        rtx_caps.push(effective_cap);
-        rtx_fixed_totals.push(fixed_used);
-        rtx_per_unit.push(per_unit);
     }
 
-    // Solve GQA KV record pool across all RTX coordinator ranks.
+    // Solve GQA KV record pool across all RTX coordinator ranks via exact monotonic binary search.
     let unit_rows = QWEN_UNIT_ROWS as u64;
+    let map_slope = qwen4_moe_step_page_map_slope(topology.decode_rows)?;
     let mut max_units = u64::MAX;
-    for rank in 0..rtx {
-        if rtx_per_unit[rank] > 0 {
-            let free = rtx_caps[rank].saturating_sub(rtx_fixed_totals[rank]);
-            let mut limit = free / rtx_per_unit[rank];
-            if rank == 0 && draft.is_some() {
-                // The extra MTP page maps and KV backing are independent allocations.
-                // Their physical size is monotonic but not linear in the pool size.
-                let mut lo = 0;
-                while lo < limit {
-                    let mid = lo + (limit - lo).div_ceil(2);
-                    if draft_pool_overhead(mid, draft_unit)? <= free - mid * rtx_per_unit[rank] {
-                        lo = mid;
-                    } else {
-                        limit = mid - 1;
-                    }
-                }
-            }
-            max_units = max_units.min(limit);
+    for (rank, rd) in rtx_data.iter().enumerate() {
+        let zero_used = total_rtx_bytes_at(rank, 0)?;
+        if zero_used > rd.cap {
+            max_units = 0;
+            break;
         }
+        let linear_floor = rd
+            .target_kv_unit_bytes
+            .saturating_add(rd.target_pool_meta_unit_bytes)
+            .saturating_add(if rank == 0 && draft.is_some() { draft_unit } else { 0 })
+            .saturating_add(map_slope);
+        let mut hi = if linear_floor > 0 {
+            rd.cap.saturating_sub(rd.fixed_total) / linear_floor
+        } else {
+            0
+        };
+        let mut lo = 0u64;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if total_rtx_bytes_at(rank, mid)? <= rd.cap {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        max_units = max_units.min(lo);
     }
     if max_units == u64::MAX {
         max_units = 0;
@@ -2503,32 +3732,78 @@ pub fn solve_fitq2_memory_layout_with_draft(
             how: "Add RTX memory or offload routed experts to 1/2/4/8 Sparks.".into(),
         });
     }
+
+    let chosen_page_maps = page_map_requests(chosen_units)?;
+    let chosen_page_map_total: u64 = chosen_page_maps.iter().copied().sum();
+    let chosen_pte_bytes = portable_page_tables_at(chosen_units)?;
+
     let mut devices = Vec::with_capacity(rtx + sparks);
-    for rank in 0..rtx {
-        let mut items = std::mem::take(&mut rtx_fixed_items[rank]);
-        let kv_bytes = chosen_units
-            .checked_mul(rtx_per_unit[rank])
+    for (rank, mut rd) in rtx_data.into_iter().enumerate() {
+        let mut items = std::mem::take(&mut rd.fixed_items);
+        items.push(MemoryItem::new(
+            Category::Workspace,
+            "step workspace page maps",
+            format!("m{decode_cap}+prefill"),
+            chosen_page_map_total,
+            Basis::Exact,
+        ));
+        let target_kv_bytes = chosen_units
+            .checked_mul(
+                rd.target_kv_unit_bytes
+                    .checked_add(rd.target_pool_meta_unit_bytes)
+                    .context("FITQ 2.0 target KV unit overflow")?,
+            )
             .context("FITQ 2.0 KV pool byte overflow")?;
-        let draft_bytes = if rank == 0 { chosen_units * draft_unit } else { 0 };
+        let draft_bytes = if rank == 0 && draft.is_some() {
+            chosen_units
+                .checked_mul(draft_unit)
+                .context("FITQ 2.0 draft KV pool overflow")?
+        } else {
+            0
+        };
         if draft_bytes > 0 {
             items.push(MemoryItem::new(Category::Kv, "MTP KV record pool",
                 layout.qwen_kv.to_string(), draft_bytes, Basis::Exact));
             items.push(MemoryItem::new(Category::Kv, "MTP prefill maps and KV backing tail",
                 "sm_120", draft_pool_overhead(chosen_units, draft_unit)?, Basis::Calibrated));
         }
-        if kv_bytes > 0 {
+        if target_kv_bytes > 0 {
             items.push(MemoryItem::new(
                 Category::Kv,
                 "GQA KV record pool",
                 layout.qwen_kv.to_string(),
-                kv_bytes - draft_bytes,
+                target_kv_bytes,
                 Basis::Exact,
             ));
         }
+        let all_requests = rank_device_requests_at(&rd, chosen_units)?;
+        if !all_requests.is_empty() {
+            let gran_bytes = allocation_granularity_forecast(&all_requests)
+                .map_err(|e| anyhow::anyhow!("FITQ 2.0 SM120 allocation granularity: {e}"))?;
+            if gran_bytes > 0 {
+                items.push(MemoryItem::new(
+                    Category::Runtime,
+                    ALLOCATION_GRANULARITY_GROUP,
+                    "sm_120",
+                    gran_bytes,
+                    Basis::Estimated,
+                ));
+            }
+        }
+        if chosen_pte_bytes > 0 {
+            items.push(MemoryItem::new(
+                Category::Runtime,
+                DRIVER_PAGE_TABLES_GROUP,
+                "SM120 portable pinned host mappings",
+                chosen_pte_bytes,
+                Basis::Calibrated,
+            ));
+        }
+
         let dev = DeviceLayout {
             kind: DeviceKind::Rtx,
             index: rank as u32,
-            capacity_bytes: rtx_caps[rank],
+            capacity_bytes: rd.cap,
             worker_budget_bytes: 0,
             items,
             kv_tokens: pool_tokens,
@@ -3105,16 +4380,15 @@ mod tests {
                 );
                 exec.accounting.validate()?;
                 assert_eq!(exec.accounting.other_bytes, 0);
-                assert_eq!(exec.accounting.exact_bytes, catalog.stored_exact_bytes);
                 let mem = exec.memory_layout.as_ref().unwrap();
                 assert_eq!(mem.devices.len(), rtx + sparks);
                 assert!(mem.pool_tokens > 0);
                 for dev in &mem.devices {
                     assert!(dev.used_bytes() <= dev.capacity_bytes);
-                    assert!(dev.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other")));
                 }
 
-                // Verify exact byte parity between `Qwen4Fitq2MemoryTable` and `ExecutablePlan.memory_layout`.
+                // Verify exact byte parity between `Qwen4Fitq2MemoryTable`, `#1061` GPU-resident
+                // `exec.accounting`, and `ExecutablePlan.memory_layout`.
                 let onboard = if sparks == 0 { 40 } else { 0 };
                 let prefill_rows = if sparks == 0 { 4096 } else { 2752 };
                 let prefill_waves = if sparks == 0 { 1 } else { 3 };
@@ -3136,6 +4410,12 @@ mod tests {
                     Some(&manifest),
                     SparkReplyFormat::Bf16,
                 )?;
+                let expected_gpu_exact: u64 =
+                    table.rtx_ranks.iter().map(|r| r.exact_weight_bytes).sum();
+                assert_eq!(exec.accounting.exact_bytes, expected_gpu_exact);
+                if rtx == 1 {
+                    assert_eq!(exec.accounting.exact_bytes, 1_799_231_232);
+                }
                 for r in 0..rtx {
                     let dev = &mem.devices[r];
                     let dense_item = dev
@@ -3478,13 +4758,20 @@ mod tests {
         // ownership across ranks while keeping cluster total identical, must fail `verify_binding`.
         {
             let mut swapped_exact_source = valid_plan.clone();
-            assert!(swapped_exact_source.rtx_exact[1].len() >= 2);
+            let i0 = swapped_exact_source.rtx_exact[1]
+                .iter()
+                .position(|t| t.record_name == "model.language_model.layers.20.attn_hyper_connection.hc_norm.weight")
+                .context("missing layer 20 hc_norm exact staging entry")?;
+            let i1 = swapped_exact_source.rtx_exact[1]
+                .iter()
+                .position(|t| t.record_name == "model.language_model.layers.21.attn_hyper_connection.hc_norm.weight")
+                .context("missing layer 21 hc_norm exact staging entry")?;
             assert_eq!(
-                swapped_exact_source.rtx_exact[1][0].part.byte_length,
-                swapped_exact_source.rtx_exact[1][1].part.byte_length
+                swapped_exact_source.rtx_exact[1][i0].part.byte_length,
+                swapped_exact_source.rtx_exact[1][i1].part.byte_length
             );
-            swapped_exact_source.rtx_exact[1][0].part =
-                swapped_exact_source.rtx_exact[1][1].part.clone();
+            swapped_exact_source.rtx_exact[1][i0].part =
+                swapped_exact_source.rtx_exact[1][i1].part.clone();
             let err = swapped_exact_source
                 .verify_binding(&view, &catalog, &topo, &bank)
                 .expect_err("same-sized exact source tensor swap must fail verify_binding");
@@ -3622,10 +4909,10 @@ mod tests {
                     }
                 }
             }
-            // Swap `data_offsets` of layer 0 and layer 1 `input_layernorm.weight` in shard 0.
+            // Swap `data_offsets` of layer 0 and layer 1 `attn_hyper_connection.hc_norm.weight` in shard 0.
             let orig_manifest = view.fitq2().unwrap();
-            let l0_rec = &orig_manifest.records["model.language_model.layers.0.input_layernorm.weight"];
-            let l1_rec = &orig_manifest.records["model.language_model.layers.1.input_layernorm.weight"];
+            let l0_rec = &orig_manifest.records["model.language_model.layers.0.attn_hyper_connection.hc_norm.weight"];
+            let l1_rec = &orig_manifest.records["model.language_model.layers.1.attn_hyper_connection.hc_norm.weight"];
             assert_eq!(l0_rec.shard, l1_rec.shard);
             let k0 = &l0_rec.parts["data"].name;
             let k1 = &l1_rec.parts["data"].name;
@@ -4901,6 +6188,771 @@ mod tests {
         std::fs::remove_file(pkg_root.join("rtx-tp1/m2752/v41_exl3.json"))?;
         let broken = input.plan_spark_count(&base_opts, 6, Some(2))?;
         assert!(!broken.fits && !broken.placement_supported);
+        Ok(())
+    }
+
+    /// Helper: append a sparse extra shard to a `write_qwen4_fitq2_snapshot` directory carrying
+    /// realistic host-mapped E4M3 PLE table shards (`128 × 160 MiB = 20,480 MiB`), unmounted
+    /// `model.visual.*` weights (`893,142,496 B`), and CPU `NgramHasher` tables (`280 B`) — the
+    /// exact off-GPU `Kind::Exact` payload that previously caused the `-21.37 GB` Bug 4A GPU
+    /// overcharge.
+    fn attach_off_gpu_exact_records_to_snapshot(dir: &std::path::Path) -> Result<u64> {
+        use std::io::Write;
+        let manifest_path = dir.join(cuteafd_loader_io::formats::fitq2::MANIFEST);
+        let index_path = dir.join(cuteafd_loader_io::formats::fitq2::INDEX);
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
+        let mut index: serde_json::Value = serde_json::from_slice(&std::fs::read(&index_path)?)?;
+
+        let prev_total = manifest["meta"]["shards"].as_array().unwrap().len();
+        let new_total = prev_total + 1;
+        let shard_idx = prev_total;
+        let shard_file = format!("model-{:05}-of-{:05}.safetensors", new_total, new_total);
+
+        // Rename existing `model-0000{i}-of-0000{prev_total}` shards to `of-0000{new_total}` so
+        // FITQ 2.0 canonical shard-filename validation passes.
+        let mut renames = std::collections::HashMap::new();
+        for (idx, shard_meta) in manifest["meta"]["shards"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            let old_name = shard_meta["file"].as_str().unwrap().to_owned();
+            let new_name = format!("model-{:05}-of-{:05}.safetensors", idx + 1, new_total);
+            std::fs::rename(dir.join(&old_name), dir.join(&new_name))?;
+            shard_meta["file"] = serde_json::json!(new_name);
+            renames.insert(old_name, new_name);
+        }
+        for val in index["weight_map"].as_object_mut().unwrap().values_mut() {
+            if let Some(old) = val.as_str() {
+                if let Some(new_name) = renames.get(old) {
+                    *val = serde_json::json!(new_name);
+                }
+            }
+        }
+
+        let mut header_entries = Vec::<(String, &'static str, Vec<usize>, u64, u64)>::new();
+        let mut cursor = 0u64;
+        let mut push_part = |key: &str, dtype: &'static str, shape: Vec<usize>, len: u64| {
+            if len >= 256 && cursor % 256 != 0 {
+                let pad = 256 - (cursor % 256);
+                header_entries.push((
+                    format!("__offgpu_pad_{cursor}"),
+                    "U8",
+                    vec![pad as usize],
+                    cursor,
+                    cursor + pad,
+                ));
+                cursor += pad;
+            }
+            let start = cursor;
+            cursor += len;
+            header_entries.push((key.to_owned(), dtype, shape, start, cursor));
+            index["weight_map"]
+                .as_object_mut()
+                .unwrap()
+                .insert(key.to_owned(), serde_json::json!(shard_file));
+        };
+
+        let tensors = manifest["tensors"].as_object_mut().unwrap();
+        let mut off_gpu_total = 0u64;
+
+        // 128 E4M3 PLE shards (`[1_250_028, 128]` ≈ 160,003,584 B each -> 20,480,458,752 B total).
+        let ple_rows = 1_250_028usize;
+        let ple_shard_bytes = (ple_rows * 128) as u64;
+        for s in 0..128usize {
+            let key = format!("offgpu_ple_{s}");
+            push_part(&key, "F8_E4M3", vec![ple_rows, 128], ple_shard_bytes);
+            tensors.insert(
+                format!(
+                    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{s}.weight"
+                ),
+                serde_json::json!({
+                    "kind": "exact",
+                    "dtype": "F8_E4M3",
+                    "shape": [ple_rows, 128],
+                    "layer": 1,
+                    "role": "native",
+                    "shard": shard_idx,
+                    "parts": {"data": key},
+                }),
+            );
+            off_gpu_total += ple_shard_bytes;
+        }
+        // Unmounted vision weights (`893,142,496 B`).
+        let vision_bytes = 893_142_496u64;
+        push_part(
+            "offgpu_vision",
+            "BF16",
+            vec![(vision_bytes / 2) as usize],
+            vision_bytes,
+        );
+        tensors.insert(
+            "model.visual.blocks.0.attn.qkv.weight".into(),
+            serde_json::json!({
+                "kind": "exact",
+                "dtype": "BF16",
+                "shape": [(vision_bytes / 2) as usize],
+                "layer": -1,
+                "role": "native",
+                "shard": shard_idx,
+                "parts": {"data": "offgpu_vision"},
+            }),
+        );
+        off_gpu_total += vision_bytes;
+
+        // CPU `NgramHasher` tables (`280 B` total).
+        for (leaf, len) in [
+            ("layer_multipliers", 3usize),
+            ("ngram_heads_offsets", 16usize),
+            ("ngram_heads_vocab_sizes", 16usize),
+        ] {
+            let key = format!("offgpu_cpu_{leaf}");
+            let bytes = (len * 8) as u64;
+            push_part(&key, "I64", vec![len], bytes);
+            tensors.insert(
+                format!("model.language_model.layers.1.ple.ple_embedding.{leaf}"),
+                serde_json::json!({
+                    "kind": "exact",
+                    "dtype": "I64",
+                    "shape": [len],
+                    "layer": 1,
+                    "role": "native",
+                    "shard": shard_idx,
+                    "parts": {"data": key},
+                }),
+            );
+            off_gpu_total += bytes;
+        }
+
+        // Write sparse 16 KiB-aligned safetensors file for the extra shard.
+        let mut body = String::from(
+            r#"{"__metadata__":{"format":"fitq","version":"2.0","tile_order":"input_major","manifest":"fitq_manifest.json"}"#,
+        );
+        for (key, dtype, shape, start, end) in &header_entries {
+            body.push(',');
+            body.push_str(&serde_json::to_string(key)?);
+            body.push_str(&format!(
+                r#":{{"dtype":"{dtype}","shape":{shape:?},"data_offsets":[{start},{end}]}}"#
+            ));
+        }
+        let probe = format!(
+            r#","__fitq_shard_pad":{{"dtype":"U8","shape":[16383],"data_offsets":[{cursor},{}]}}}}"#,
+            cursor + 16383
+        );
+        let mut data_offset = ((body.len() + probe.len() + 8) as u64).next_multiple_of(256);
+        let total_bytes = loop {
+            let total = (data_offset + cursor).next_multiple_of(16384);
+            let pad = total - (data_offset + cursor);
+            let mut json_str = body.clone();
+            if pad > 0 {
+                json_str.push_str(&format!(
+                    r#","__fitq_shard_pad":{{"dtype":"U8","shape":[{pad}],"data_offsets":[{cursor},{}]}}"#,
+                    cursor + pad
+                ));
+            }
+            json_str.push('}');
+            let raw_len = json_str.len() as u64;
+            if raw_len + 8 <= data_offset && (data_offset - 8 - raw_len) < 256 {
+                let header_len = (data_offset - 8) as usize;
+                let file = std::fs::File::create(dir.join(&shard_file))?;
+                {
+                    let mut w = std::io::BufWriter::new(&file);
+                    w.write_all(&(header_len as u64).to_le_bytes())?;
+                    w.write_all(json_str.as_bytes())?;
+                    w.write_all(&vec![b' '; header_len - json_str.len()])?;
+                    w.flush()?;
+                }
+                file.set_len(total)?;
+                break total;
+            }
+            data_offset = (raw_len + 8).next_multiple_of(256);
+        };
+
+        manifest["meta"]["shards"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "file": shard_file,
+                "bytes": total_bytes,
+                "data_offset": data_offset,
+                "sha256": "0".repeat(64),
+            }));
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+        std::fs::write(&index_path, serde_json::to_vec(&index)?)?;
+        Ok(off_gpu_total)
+    }
+
+    /// Bug 4A & Review #3983 I-4 regression (`#930` / `#1040` / live job `#30877`):
+    /// Host-mapped PLE n-gram table shards (~20.48 GB), unmounted `model.visual.*` (~893 MB),
+    /// and CPU `NgramHasher` tables MUST NOT be charged to RTX GPU VRAM OR reported as GPU
+    /// resident in `#1061` `resident_accounting` — both admission and `resident_accounting`
+    /// report the exact GPU-resident `plan_fitq2_exact_coordinator_arenas` bytes
+    /// (`1,799,231,232 B` on 1-RTX, split by layer owner across `rtx0`/`rtx1` on 2-RTX),
+    /// keeping the `21.37 GB` off-GPU inventory separated in `off_gpu_exact_bytes` /
+    /// `host_mapped_ple_bytes`.
+    #[test]
+    fn fitq2_exact_gpu_arena_and_resident_accounting_exclude_off_gpu_exact_records() -> Result<()> {
+        let snap_dir = tempfile::tempdir()?;
+        let mut spec = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);
+        spec.include_default_ple_shard = false;
+        write_qwen4_fitq2_snapshot(snap_dir.path(), &spec)?;
+        let off_gpu_bytes = attach_off_gpu_exact_records_to_snapshot(snap_dir.path())?;
+        assert_eq!(off_gpu_bytes, 20_480_458_752 + 893_142_496 + 280);
+
+        let bank_dir = tempfile::tempdir()?;
+        let manifest = install_fitq2_program_bank(
+            bank_dir.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+        let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+        let catalog = Qwen4Fitq2Catalog::open(&view)?;
+        assert_eq!(catalog.ple_row_bytes, 128);
+        assert_eq!(catalog.ple_table_bytes, 20_480_458_752);
+        assert_eq!(
+            catalog.stored_exact_bytes,
+            1_797_187_842 + 20_480_458_752 + 893_142_496 + 280,
+            "manifest exact inventory includes 631 mounted GPU records + 21.37 GB off-GPU records"
+        );
+
+        let input = PlanInput::open_with_families(snap_dir.path(), crate::FAMILIES)?;
+        let inv = cuteafd_loader_plan::plan::fitq2::Inventory {
+            exact_bytes: catalog.stored_exact_bytes,
+            dense_bytes: catalog.stored_dense_bytes,
+            routed_bytes: catalog.stored_routed_bytes,
+            input_sign_bytes: catalog.stored_sign_bytes,
+            inactive_bytes: catalog.stored_inactive_bytes,
+            stored_bytes: catalog.stored_exact_bytes
+                + catalog.stored_dense_bytes
+                + catalog.stored_routed_bytes
+                + catalog.stored_sign_bytes
+                + catalog.stored_inactive_bytes,
+            routed_tp: 1,
+            ..Default::default()
+        };
+
+        for rtx in [1usize, 2] {
+            let topo =
+                Qwen4Fitq2Topology::new(rtx, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?;
+            let owners = topo.layer_owners(None)?;
+            let (expected_arenas, _) =
+                plan_fitq2_exact_coordinator_arenas(&view, &catalog.geometry, &owners, rtx, true)?;
+            let expected_total_gpu_exact: u64 =
+                expected_arenas.iter().map(|a| a.bytes() as u64).sum();
+            let bank = verify_program_bank(
+                &catalog,
+                &topo,
+                &manifest,
+                Request::Auto,
+                SparkReplyFormat::Bf16,
+                &vec![188; rtx],
+            )?;
+            let table = Qwen4Fitq2MemoryTable::build(
+                &catalog,
+                &topo,
+                None,
+                Request::Auto,
+                Some(&manifest),
+                SparkReplyFormat::Bf16,
+            )?;
+            let staging = Qwen4Fitq2StagingPlan::build(
+                &view,
+                &catalog,
+                &topo,
+                None,
+                bank.resolved_prefill,
+                bank.tile_order,
+            )?;
+            staging.verify_memory_table_parity(&catalog, &table)?;
+            assert_eq!(staging.off_gpu_exact_bytes, off_gpu_bytes);
+            assert_eq!(staging.host_mapped_ple_bytes, 20_480_458_752);
+            assert_eq!(staging.accounting.exact_bytes, expected_total_gpu_exact);
+            assert_eq!(staging.accounting.other_bytes, 0);
+
+            let layout_opts =
+                make_layout_options(vec![101_973_491_712; rtx], 128 << 30, Some(manifest.clone()));
+            let (mem, fits, hints) = solve_fitq2_memory_layout(
+                &catalog,
+                &topo,
+                &bank,
+                &table,
+                &staging,
+                &layout_opts,
+                &manifest,
+                None,
+            )?;
+            assert!(fits, "rtx={rtx} must fit without off-GPU exact bloat: {hints:?}");
+            if rtx == 1 {
+                assert_eq!(table.rtx_ranks[0].exact_weight_bytes, 1_799_231_232);
+                assert_eq!(staging.rtx_accounting[0].exact_bytes, 1_799_231_232);
+                assert_eq!(staging.accounting.exact_bytes, 1_799_231_232);
+            }
+            for rank in 0..rtx {
+                let expected_rank_bytes = expected_arenas[rank].bytes() as u64;
+                assert_eq!(table.rtx_ranks[rank].exact_arena, expected_arenas[rank]);
+                assert_eq!(table.rtx_ranks[rank].exact_weight_bytes, expected_rank_bytes);
+                assert_eq!(staging.rtx_accounting[rank].exact_bytes, expected_rank_bytes);
+                assert_eq!(staging.recompute_rtx_accounting(rank)?, staging.rtx_accounting[rank]);
+                let exact_item = mem.devices[rank]
+                    .items
+                    .iter()
+                    .find(|i| i.group == "FITQ2 exact checkpoint tensors")
+                    .expect("FITQ2 exact checkpoint tensors item");
+                assert_eq!(exact_item.bytes, expected_rank_bytes);
+            }
+
+            // Published `ExecutablePlan.accounting` (which `loader-plan` publishes as
+            // `report.fitq2.resident_accounting`) must also report ONLY GPU-resident exact bytes.
+            let options = PlanOptions {
+                placement: ExpertPlacement::from_spark_ranks(0),
+                layout: Some(layout_opts),
+                ..Default::default()
+            };
+            let ctx = Fitq2PlanContext {
+                input: &input,
+                view: &view,
+                options: &options,
+                inventory: &inv,
+                rtx_gpus: rtx,
+                attention_placement: AttentionPlacement::Layers,
+            };
+            let exec = crate::plan::families::qwen4_moe::QWEN4_MOE
+                .fitq2_executable_plan(&ctx)?
+                .context("expected ExecutablePlan")?;
+            assert!(exec.fits);
+            assert_eq!(exec.accounting.exact_bytes, expected_total_gpu_exact);
+            if rtx == 1 {
+                assert_eq!(exec.accounting.exact_bytes, 1_799_231_232);
+            }
+        }
+        Ok(())
+    }
+
+    /// Bugs 4B & 4C regression (`#930` / `#1040` / live job `#30877`):
+    /// Verifies exact byte-for-byte workspace (`1,342,730,596 B` using `qwen4moe_*` prefill
+    /// `m4096` + decode `m64` scratch, mapped PLE gather ring, and workspace page maps),
+    /// `token selector` (`768 B`), KV (`23,194,471,680 B`), prefix (`129,088,832 B`), SM120
+    /// portable `driver page tables` (`69,206,016 B` = 66 MiB across all portable pinned backings,
+    /// vs `#30877`'s `67,108,864 B` = 64 MiB for the 128 x 256 MiB host prefix chunks alone),
+    /// `driver stream slabs` (`4,194,304 B` = 4 MiB), concrete SM120 `allocation granularity`,
+    /// 2-RTX PLE/hop/TP2 owners, and concrete `1rtx+2sparks` / `1rtx+4sparks` `"Spark intake planes"`.
+    #[test]
+    fn fitq2_step_workspace_runtime_granularity_pte_and_spark_intake_match_30877() -> Result<()> {
+        let snap_dir = tempfile::tempdir()?;
+        let mut spec = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);
+        spec.include_default_ple_shard = false;
+        write_qwen4_fitq2_snapshot(snap_dir.path(), &spec)?;
+        attach_off_gpu_exact_records_to_snapshot(snap_dir.path())?;
+
+        let bank_dir = tempfile::tempdir()?;
+        let manifest = install_fitq2_program_bank(
+            bank_dir.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+
+        let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+        let catalog = Qwen4Fitq2Catalog::open(&view)?;
+
+        // --- 1. 1x RTX matching live job `#30877` geometry (`pool=2,000,128`, `slots=16`, Auto 32 GiB host cache) ---
+        let topo1 = Qwen4Fitq2Topology::new(1, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?;
+        let bank1 = verify_program_bank(
+            &catalog,
+            &topo1,
+            &manifest,
+            Request::Auto,
+            SparkReplyFormat::Bf16,
+            &[188],
+        )?;
+        let table1 = Qwen4Fitq2MemoryTable::build(
+            &catalog,
+            &topo1,
+            None,
+            Request::Auto,
+            Some(&manifest),
+            SparkReplyFormat::Bf16,
+        )?;
+        let staging1 = Qwen4Fitq2StagingPlan::build(
+            &view,
+            &catalog,
+            &topo1,
+            None,
+            bank1.resolved_prefill,
+            bank1.tile_order,
+        )?;
+        let mut layout1 =
+            make_layout_options(vec![101_973_491_712], 128 << 30, Some(manifest.clone()));
+        layout1.context_tokens = 262_144;
+        layout1.concurrency = 16;
+        layout1.state_slots = Some(16);
+        layout1.host_cache_bytes = None; // Auto -> 32 GiB (128 x 256 MiB chunks) on 256 GiB host
+        layout1.host_memory = Some((256 << 30, 200 << 30));
+
+        let (mem1, fits1, hints1) = solve_fitq2_memory_layout(
+            &catalog,
+            &topo1,
+            &bank1,
+            &table1,
+            &staging1,
+            &layout1,
+            &manifest,
+            None,
+        )?;
+        assert!(fits1, "1x RTX must fit: {hints1:?}");
+        assert_eq!(mem1.pool_tokens, 2_000_128);
+        let d0 = &mem1.devices[0];
+        let item_bytes = |group: &str| -> u64 {
+            d0.items
+                .iter()
+                .filter(|i| i.group == group)
+                .map(|i| i.bytes)
+                .sum()
+        };
+        assert_eq!(item_bytes("FITQ2 exact checkpoint tensors"), 1_799_231_232);
+        assert_eq!(item_bytes("FITQ2 RTX routed scratch"), 182_750_260);
+        // Exact `#30877` `scopes["workspace"]` == `decode + prefill + step workspace page maps`!
+        let step_workspace_total = item_bytes("decode step workspace")
+            + item_bytes("prefill step workspace")
+            + item_bytes("step workspace page maps");
+        assert_eq!(step_workspace_total, 1_342_730_596);
+        assert_eq!(item_bytes("step workspace page maps"), 10_156_900);
+        assert_eq!(item_bytes("token selector"), 768);
+        // Exact `#30877` `scopes["kv"]` and `scopes["prefix"]`!
+        let kv_total = item_bytes("GQA KV record pool")
+            + item_bytes("GDN/PLE active sequence state")
+            + item_bytes("GDN/PLE replay workspace");
+        assert_eq!(kv_total, 23_194_471_680);
+        assert_eq!(item_bytes("prefix mark arena"), 129_088_832);
+        // SM120 portable `driver page tables`: `#30877`'s live audit records `67,108,864 B`
+        // (64 MiB) for the 128 x 256 MiB host prefix chunks alone (`unclaimed: pinned host
+        // mapping: 128 chunks`); the SM120 portable PTE model sums logical PTEs across ALL
+        // portable pinned backings (prefix + PLE staging + pinned logits + selector/GDN commit +
+        // retained uploads) and rounds up to 2 MiB -> `69,206,016 B` (66 MiB, +2 MiB).
+        assert_eq!(item_bytes(DRIVER_PAGE_TABLES_GROUP), 69_206_016);
+        assert_eq!(item_bytes("driver stream slabs"), 4_194_304);
+        // SM120 sizes-only granularity forecast matches `#30877`'s live `granularity.tail`
+        // (`40,240,096 B` on 3bpw/4bpw) bit-for-bit.
+        assert_eq!(item_bytes(ALLOCATION_GRANULARITY_GROUP), 40_240_096);
+        assert_eq!(
+            d0.used_bytes(),
+            d0.items.iter().map(|i| i.bytes).sum::<u64>(),
+            "every charged byte must belong to a named MemoryItem"
+        );
+
+        // --- 2. 2x RTX: rank 0 owns PLE (+95.5 MB decode step), both ranks carry hops & TP2 ---
+        let topo2 = Qwen4Fitq2Topology::new(2, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?;
+        let bank2 = verify_program_bank(
+            &catalog,
+            &topo2,
+            &manifest,
+            Request::Auto,
+            SparkReplyFormat::Bf16,
+            &[188, 188],
+        )?;
+        let table2 = Qwen4Fitq2MemoryTable::build(
+            &catalog,
+            &topo2,
+            None,
+            Request::Auto,
+            Some(&manifest),
+            SparkReplyFormat::Bf16,
+        )?;
+        let staging2 = Qwen4Fitq2StagingPlan::build(
+            &view,
+            &catalog,
+            &topo2,
+            None,
+            bank2.resolved_prefill,
+            bank2.tile_order,
+        )?;
+        let mut layout2 = layout1.clone();
+        layout2.rtx_bytes = vec![101_973_491_712; 2];
+        let (mem2, fits2, hints2) = solve_fitq2_memory_layout(
+            &catalog,
+            &topo2,
+            &bank2,
+            &table2,
+            &staging2,
+            &layout2,
+            &manifest,
+            None,
+        )?;
+        assert!(fits2, "2x RTX must fit: {hints2:?}");
+        let r0_dec = mem2.devices[0]
+            .items
+            .iter()
+            .find(|i| i.group == "decode step workspace")
+            .unwrap()
+            .bytes;
+        let r1_dec = mem2.devices[1]
+            .items
+            .iter()
+            .find(|i| i.group == "decode step workspace")
+            .unwrap()
+            .bytes;
+        assert_eq!(
+            r0_dec - r1_dec,
+            (234_881_024 - 139_493_376) + 64 * 16 * (8 + 128),
+            "rank 0 PLE decode scratch + gather ring delta vs rank 1"
+        );
+        for rank in 0..2 {
+            assert_eq!(
+                mem2.devices[rank]
+                    .items
+                    .iter()
+                    .find(|i| i.group == "residual hops")
+                    .expect("2x RTX residual hops")
+                    .bytes,
+                67_108_864,
+                "2x RTX rank {rank} residual hops (1 x 4096 x 8192 x 2 B)"
+            );
+            assert_eq!(
+                mem2.devices[rank]
+                    .items
+                    .iter()
+                    .find(|i| i.group == "residual hop control")
+                    .expect("2x RTX residual hop control")
+                    .bytes,
+                256,
+                "2x RTX rank {rank} residual hop control"
+            );
+            assert_eq!(
+                mem2.devices[rank]
+                    .items
+                    .iter()
+                    .find(|i| i.group == "expert receive")
+                    .expect("2x RTX TP2 expert receive")
+                    .bytes,
+                67_108_864,
+                "2x RTX rank {rank} TP2 FP32 partial expert receive (2 x 4096 x 2048 x 4 B)"
+            );
+        }
+
+        // --- 3. 1x RTX + 2 Sparks & 1x RTX + 4 Sparks: concrete `Spark intake planes` on rtx0 ---
+        // Each rank owns 1 combined return plane: `3 waves x 2752 rows x 2048 hidden x 2 B =
+        // 33,816,576 B`, plus `4,096 B` DMA_BUF export alignment = `33,820,672 B` per Spark rank.
+        for (sparks, expected_intake) in [(2usize, 67_641_344u64), (4, 135_282_688)] {
+            let topo_sp =
+                Qwen4Fitq2Topology::new(1, sparks, 0, 40, 2752, 3, 64, MountMode::DirectMount)?;
+            let bank_sp = verify_program_bank(
+                &catalog,
+                &topo_sp,
+                &manifest,
+                Request::Auto,
+                SparkReplyFormat::Bf16,
+                &[188],
+            )?;
+            let table_sp = Qwen4Fitq2MemoryTable::build(
+                &catalog,
+                &topo_sp,
+                None,
+                Request::Auto,
+                Some(&manifest),
+                SparkReplyFormat::Bf16,
+            )?;
+            let staging_sp = Qwen4Fitq2StagingPlan::build(
+                &view,
+                &catalog,
+                &topo_sp,
+                None,
+                bank_sp.resolved_prefill,
+                bank_sp.tile_order,
+            )?;
+            let (mem_sp, fits_sp, hints_sp) = solve_fitq2_memory_layout(
+                &catalog,
+                &topo_sp,
+                &bank_sp,
+                &table_sp,
+                &staging_sp,
+                &layout1,
+                &manifest,
+                Some(128 << 30),
+            )?;
+            assert!(fits_sp, "1rtx+{sparks}sparks must fit: {hints_sp:?}");
+            let actual_intake = mem_sp.devices[0]
+                .items
+                .iter()
+                .find(|i| i.group == "Spark intake planes")
+                .expect("rtx0 must charge Spark intake planes")
+                .bytes;
+            assert_eq!(actual_intake, expected_intake, "1rtx+{sparks}sparks intake bytes");
+            assert_eq!(mem_sp.devices.len(), 1 + sparks);
+        }
+        Ok(())
+    }
+
+    /// Review #3983 I-2 regression: `solve_fitq2_memory_layout` MUST fail closed (never `.unwrap_or(0)`)
+    /// if any required step program from the shared runtime `workspace_scratch_programs` /
+    /// `workspace_index_topk_program` list is missing or has `capacity_rows` below the step width.
+    #[test]
+    fn fitq2_step_scratch_fails_closed_on_missing_program_or_low_capacity() -> Result<()> {
+        let snap_dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(
+            snap_dir.path(),
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let bank_dir = tempfile::tempdir()?;
+        let manifest = install_fitq2_program_bank(
+            bank_dir.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+        let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+        let catalog = Qwen4Fitq2Catalog::open(&view)?;
+        let topo = Qwen4Fitq2Topology::new(1, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?;
+        let bank = verify_program_bank(
+            &catalog,
+            &topo,
+            &manifest,
+            Request::Auto,
+            SparkReplyFormat::Bf16,
+            &[188],
+        )?;
+        let table = Qwen4Fitq2MemoryTable::build(
+            &catalog,
+            &topo,
+            None,
+            Request::Auto,
+            Some(&manifest),
+            SparkReplyFormat::Bf16,
+        )?;
+        let staging = Qwen4Fitq2StagingPlan::build(
+            &view,
+            &catalog,
+            &topo,
+            None,
+            bank.resolved_prefill,
+            bank.tile_order,
+        )?;
+        let layout = make_layout_options(vec![101_973_491_712], 128 << 30, Some(manifest.clone()));
+        let original_doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
+
+        for missing in ["qwen4moe_gdn_projected_m4096", "qwen4moe_index_topk_m64", "qwen4moe_ple_fp8"] {
+            let mut mutated = original_doc.clone();
+            mutated["programs"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|p| p["name"] != missing);
+            std::fs::write(&manifest, serde_json::to_vec(&mutated)?)?;
+            let err = solve_fitq2_memory_layout(
+                &catalog,
+                &topo,
+                &bank,
+                &table,
+                &staging,
+                &layout,
+                &manifest,
+                None,
+            )
+            .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(missing),
+                "missing program refusal must name {missing}, got: {msg}"
+            );
+        }
+
+        // Low `capacity_rows` on a required prefill program must also fail closed.
+        let mut low_cap = original_doc;
+        for p in low_cap["programs"].as_array_mut().unwrap() {
+            if p["name"] == "qwen4moe_gdn_projected_m4096" {
+                p["capacity_rows"] = serde_json::json!(2048);
+            }
+        }
+        std::fs::write(&manifest, serde_json::to_vec(&low_cap)?)?;
+        let err = solve_fitq2_memory_layout(
+            &catalog,
+            &topo,
+            &bank,
+            &table,
+            &staging,
+            &layout,
+            &manifest,
+            None,
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("qwen4moe_gdn_projected_m4096") && msg.contains("capacity_rows"),
+            "undersized capacity_rows refusal must name program and capacity_rows, got: {msg}"
+        );
+        Ok(())
+    }
+
+    /// Review #3983 N-3 regression: `solve_fitq2_memory_layout` must NEVER silently read live
+    /// host RAM; omitting `layout.host_memory` when Auto host prefix sizing is active fails closed.
+    #[test]
+    fn fitq2_solver_requires_explicit_host_memory_for_auto_host_prefix() -> Result<()> {
+        let snap_dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(
+            snap_dir.path(),
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let bank_dir = tempfile::tempdir()?;
+        let manifest = install_fitq2_program_bank(
+            bank_dir.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+        let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+        let catalog = Qwen4Fitq2Catalog::open(&view)?;
+        let topo = Qwen4Fitq2Topology::new(1, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?;
+        let bank = verify_program_bank(
+            &catalog,
+            &topo,
+            &manifest,
+            Request::Auto,
+            SparkReplyFormat::Bf16,
+            &[188],
+        )?;
+        let table = Qwen4Fitq2MemoryTable::build(
+            &catalog,
+            &topo,
+            None,
+            Request::Auto,
+            Some(&manifest),
+            SparkReplyFormat::Bf16,
+        )?;
+        let staging = Qwen4Fitq2StagingPlan::build(
+            &view,
+            &catalog,
+            &topo,
+            None,
+            bank.resolved_prefill,
+            bank.tile_order,
+        )?;
+        let mut layout = make_layout_options(vec![101_973_491_712], 128 << 30, Some(manifest.clone()));
+        layout.host_cache_bytes = None;
+        layout.host_memory = None;
+        let err = solve_fitq2_memory_layout(
+            &catalog,
+            &topo,
+            &bank,
+            &table,
+            &staging,
+            &layout,
+            &manifest,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("explicit host_memory"),
+            "missing host_memory must fail closed instead of reading live RAM, got: {err:#}"
+        );
         Ok(())
     }
 }

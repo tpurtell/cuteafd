@@ -2033,6 +2033,22 @@ impl ResidentAccounting {
         );
         Ok(())
     }
+
+    /// Replace `exact_bytes` with the exact preplanned GPU-resident exact arena byte extent
+    /// (for families whose exact GPU coordinator arena differs from raw manifest disk bytes due to
+    /// F32 widening, 256-byte arena alignment, or off-GPU host-mapped records) and recompute
+    /// `total_resident_bytes`.
+    pub fn set_resident_exact_bytes(&mut self, exact_bytes: u64) -> Result<()> {
+        let non_exact = self
+            .total_resident_bytes
+            .checked_sub(self.exact_bytes)
+            .context("FITQ 2.0 resident accounting exact_bytes exceeds total_resident_bytes")?;
+        self.exact_bytes = exact_bytes;
+        self.total_resident_bytes = non_exact
+            .checked_add(exact_bytes)
+            .context("FITQ 2.0 resident accounting total_resident_bytes overflow")?;
+        self.validate()
+    }
 }
 
 /// Compute exact named resident byte accounting (`other_bytes == 0`) from staged descriptors.

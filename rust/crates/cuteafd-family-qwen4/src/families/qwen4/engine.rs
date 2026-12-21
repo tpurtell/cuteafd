@@ -1368,15 +1368,7 @@ fn validate_rank_ple_access(
     Ok(())
 }
 
-/// Which layers run in a workspace: their programs share its scratch, and their planes set its widths.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StepLayers {
-    Whole,
-    /// The head split's target layers ([`Qwen4Layer::half`]).
-    Half,
-    /// Those and the whole MTP layer.
-    HalfAndMtp,
-}
+use cuteafd_loader_qwen4::families::qwen4::WorkspaceStepLayers as StepLayers;
 
 fn workspace_scratch_programs(
     arch: Qwen4Architecture,
@@ -1388,47 +1380,16 @@ fn workspace_scratch_programs(
     compact: bool,
     layers: StepLayers,
 ) -> Result<(Vec<String>, Option<&'static str>)> {
-    let cap = if !decode { "m4096" } else { decode_cap_for(decode_rows) };
-    let namespace = prefix(arch);
-    let mut names: Vec<_> = [FixedProgram::HcPre, FixedProgram::HcPostPre, FixedProgram::Head,
-        FixedProgram::Shared, FixedProgram::Feedback].into_iter().map(|program| program.name(arch).to_owned()).collect();
-    if arch == Qwen4Architecture::Moe {
-        names.push(FixedProgram::Scores.name(arch).to_owned());
-        // Decode's router parts and c1 site rest share these scratch extents (#552 stage 3).
-        if decode { names.extend([FixedProgram::RouterPartials, FixedProgram::HcNormed].map(|p| p.name(arch).to_owned())); }
-    }
-    ensure!(!mtp_only || ple.is_none(), "MTP-only prefill workspace must omit PLE gather storage");
-    let ple_program = match (arch, ple) {
-        (Qwen4Architecture::FlashNext, Some(ple)) => Some(cuteafd_loader_qwen4::families::qwen4::flash_ple_program(ple.fp8, decode)),
-        (Qwen4Architecture::Moe, Some(ple)) => {
-            ensure!(ple.fp8, "Qwen4 MoE requires the checkpoint FP8 PLE table");
-            Some(FixedProgram::PleFp8.name(arch))
-        }
-        (_, None) => None,
-    };
-    if let Some(name) = ple_program { names.push(name.to_owned()); }
-    if layers != StepLayers::Whole {
-        names.extend(cuteafd_loader_qwen4::families::qwen4::head_split::programs(kv_format).into_iter()
-            .filter(|name| !name.ends_with(if decode { "_m4096" } else { "_m64" })));
-    }
-    if layers == StepLayers::Half {
-        names.retain(|name| name != FixedProgram::Shared.name(arch));
-        return Ok((names, ple_program));
-    }
-    for stem in ["gdn", "attn_projection", "attn_o"] {
-        names.push(format!("{namespace}{stem}_{cap}"));
-        if arch == Qwen4Architecture::FlashNext {
-            names.push(format!("{namespace}{stem}_w8_{cap}"));
-        }
-    }
-    names.push(format!("{namespace}sparse_gqa{}_{cap}", kv_format.program_suffix()));
-    // An MC compact view's stages share the step scratch (`attn_pack` writes its prefix).
-    if compact {
-        ensure!(arch == Qwen4Architecture::Moe, "compact core stages are Qwen4 MoE programs");
-        names.extend(["attn_pack", "attn_gate", "shared_act", "shared_gate"].map(|op| format!("{namespace}{op}")));
-        names.push(format!("{namespace}gdn_projected_{cap}"));
-    }
-    Ok((names, ple_program))
+    cuteafd_loader_qwen4::families::qwen4::workspace_scratch_programs(
+        arch,
+        decode,
+        decode_rows,
+        kv_format,
+        ple.map(|p| p.fp8),
+        mtp_only,
+        compact,
+        layers,
+    )
 }
 
 /// Resolve the same scratch planes as the dedicated, whole-rank MTP prefill slot.
@@ -1447,7 +1408,12 @@ pub(super) fn fitq2_mtp_scratch(
     for name in names {
         general = general.max(scratch(&name)?);
     }
-    Ok((general, scratch("qwen4moe_index_topk_m4096")?))
+    let topk_name = cuteafd_loader_qwen4::families::qwen4::workspace_index_topk_program(
+        Qwen4Architecture::Moe,
+        false,
+        decode_rows,
+    );
+    Ok((general, scratch(&topk_name)?))
 }
 
 struct WorkspaceFactory<'a, 'b> {
@@ -1515,9 +1481,7 @@ impl<'a> WorkspaceFactory<'a, '_> {
         -> Result<Workspace<'a>> {
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("workspace");
         let h = self.cfg.hidden;
-        let cap = if !decode { "m4096" } else { decode_cap_for(self.decode_rows) };
         let arch = self.cfg.architecture;
-        let namespace = prefix(arch);
         let (names, ple_program) = workspace_scratch_programs(arch, decode, self.decode_rows, self.kv_format, self.ple, self.mtp_only,
             self.compact, self.layers)?;
         let half = self.layers != StepLayers::Whole;
@@ -1529,7 +1493,12 @@ impl<'a> WorkspaceFactory<'a, '_> {
                 bytes?
             } else { bytes.unwrap_or(0) });
         }
-        let topk = self.scratch(&format!("{namespace}index_topk_{cap}"));
+        let topk_name = cuteafd_loader_qwen4::families::qwen4::workspace_index_topk_program(
+            arch,
+            decode,
+            self.decode_rows,
+        );
+        let topk = self.scratch(&topk_name);
         let topk_scratch = if arch == Qwen4Architecture::Moe {
             topk?
         } else { topk.unwrap_or(0) };

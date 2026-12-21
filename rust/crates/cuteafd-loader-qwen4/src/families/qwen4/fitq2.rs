@@ -70,7 +70,8 @@ use cuteafd_loader_placement::{
         fitq_prefill::{self, CorePrefill, Mode, Policy, Request, ROUTED_DECODE_ROWS},
     },
     serving_capacity::{
-        exl3_rtx_output_bytes, exl3_workspace_bytes, Exl3Epilogue, PackedWeightRegions, WeightArenaLayout,
+        exl3_rtx_output_bytes, exl3_workspace_bytes, Exl3Epilogue, Exl3WorkspaceAlign,
+        Exl3WorkspaceLayout, PackedWeightRegions, WeightArenaLayout,
     },
 };
 use serde_json::Value;
@@ -394,14 +395,129 @@ pub struct Qwen4Fitq2Catalog {
     pub stored_routed_bytes: u64,
     pub stored_dense_bytes: u64,
     pub stored_exact_bytes: u64,
-    /// Non-layer `Kind::Exact` checkpoint tensor bytes (e.g., embeddings, final norm),
-    /// charged to RTX coordinator rank 0.
+    /// Non-layer `Kind::Exact` checkpoint tensor bytes (e.g., embeddings, final HC mixer,
+    /// unmounted vision weights) in the manifest inventory.
     pub exact_non_layer_bytes: u64,
-    /// Per-layer `Kind::Exact` checkpoint tensor bytes (`len == geometry.layers`),
-    /// charged to the RTX coordinator rank owning each layer.
+    /// Per-layer `Kind::Exact` checkpoint tensor bytes (`len == geometry.layers`, including
+    /// host-mapped PLE shards) in the manifest inventory.
     pub exact_layer_bytes: Vec<u64>,
     pub stored_sign_bytes: u64,
     pub stored_inactive_bytes: u64,
+    /// Maximum model context from `config.json` (`max_position_embeddings`, default 262_144).
+    pub max_position_embeddings: u64,
+    /// Validated mapped PLE row byte width (`128` for FP8 E4M3, `256` for BF16, `0` when no PLE layers).
+    pub ple_row_bytes: u64,
+    /// Validated total mapped PLE shard extent across `ngram_embedding.shard_{0..}.weight` (`0` when no PLE layers).
+    pub ple_table_bytes: u64,
+    /// Validated GPU-resident exact coordinator region specification (`plan_fitq2_exact_coordinator_arenas`).
+    exact_coordinator: Qwen4Fitq2ExactCoordinatorSpec,
+}
+
+const FITQ2_PLE_PREFIX: &str = "model.language_model.";
+
+fn validate_fitq2_ple_shards<'a>(
+    cfg: &Qwen4Config,
+    mut lookup: impl FnMut(&str) -> Option<(&'a cuteafd_core::DType, &'a [usize], u64)>,
+) -> Result<Option<(u64, u64)>> {
+    let Some(&layer) = cfg.ple_layers.first().filter(|&&layer| layer < cfg.layers) else {
+        return Ok(None);
+    };
+    let prefix = format!(
+        "{FITQ2_PLE_PREFIX}layers.{layer}.ple.ple_embedding.ngram_embedding.shard_"
+    );
+    let mut expected_header: Option<(cuteafd_core::DType, usize, u64)> = None;
+    let mut total_bytes = 0u64;
+    let mut total_rows = 0u64;
+    for shard in 0.. {
+        let name = format!("{prefix}{shard}.weight");
+        let Some((dtype, shape, byte_length)) = lookup(&name) else {
+            break;
+        };
+        let elem_bytes: u64 = match dtype {
+            cuteafd_core::DType::Bf16 => 2,
+            cuteafd_core::DType::F8E4M3 => 1,
+            other => bail!(
+                "Qwen4 MoE FITQ 2.0 PLE table {name} dtype {other:?} is not BF16 or E4M3"
+            ),
+        };
+        ensure!(
+            shape.len() == 2,
+            "Qwen4 MoE FITQ 2.0 PLE table {name} requires rank-2 shards, got {shape:?}"
+        );
+        let rows = u64::try_from(shape[0])?;
+        let width = shape[1];
+        ensure!(rows > 0, "Qwen4 MoE FITQ 2.0 PLE table {name} has zero rows");
+        ensure!(
+            width * cfg.ple_rows() == cfg.ple_dim,
+            "Qwen4 MoE FITQ 2.0 PLE table {name} width {width} does not tile ple_dim {}",
+            cfg.ple_dim
+        );
+        let row_bytes = u64::try_from(width)?
+            .checked_mul(elem_bytes)
+            .context("Qwen4 MoE FITQ 2.0 PLE row bytes overflow")?;
+        let expected_len = rows
+            .checked_mul(row_bytes)
+            .context("Qwen4 MoE FITQ 2.0 PLE shard byte length overflow")?;
+        ensure!(
+            byte_length == expected_len,
+            "Qwen4 MoE FITQ 2.0 PLE table {name} byte_length {byte_length} != expected {expected_len}"
+        );
+        if let Some((ref first_dtype, first_width, _)) = expected_header {
+            ensure!(
+                *dtype == *first_dtype && width == first_width,
+                "Qwen4 MoE FITQ 2.0 PLE shard {name} ({dtype:?}, width {width}) disagrees with shard_0 ({first_dtype:?}, width {first_width})"
+            );
+        } else {
+            expected_header = Some((dtype.clone(), width, row_bytes));
+        }
+        total_rows = total_rows
+            .checked_add(rows)
+            .context("Qwen4 MoE FITQ 2.0 PLE row count overflow")?;
+        total_bytes = total_bytes
+            .checked_add(expected_len)
+            .context("Qwen4 MoE FITQ 2.0 PLE table byte sum overflow")?;
+    }
+    let (_, _, row_bytes) = expected_header.with_context(|| {
+        format!("Qwen4 MoE FITQ 2.0 mapped PLE layer {layer} missing {prefix}0.weight")
+    })?;
+    ensure!(
+        total_rows > 0 && total_bytes > 0,
+        "Qwen4 MoE FITQ 2.0 mapped PLE layer {layer} has empty table extent"
+    );
+    Ok(Some((row_bytes, total_bytes)))
+}
+
+/// Inspect exact mapped PLE shard headers (`ngram_embedding.shard_{0..}.weight`) on a
+/// native FITQ 2.0 [`Checkpoint`] without touching payload bytes, returning
+/// `Ok(Some((row_bytes, total_table_bytes)))` when an active PLE layer is configured.
+pub fn fitq2_ple_table_info_from_checkpoint(
+    checkpoint: &cuteafd_loader_placement::plan::checkpoint::Checkpoint,
+    cfg: &Qwen4Config,
+) -> Result<Option<(u64, u64)>> {
+    validate_fitq2_ple_shards(cfg, |name| {
+        checkpoint
+            .tensors
+            .iter()
+            .find(|t| t.meta.name == name)
+            .map(|t| (&t.meta.dtype, t.meta.shape.as_slice(), t.meta.byte_length))
+    })
+}
+
+/// Inspect exact mapped PLE shard headers (`ngram_embedding.shard_{0..}.weight`) directly
+/// from a validated FITQ 2.0 manifest, returning `Ok(Some((row_bytes, total_table_bytes)))`
+/// when an active PLE layer is configured.
+pub fn fitq2_ple_table_info_from_manifest(
+    manifest: &cuteafd_loader_io::formats::fitq2::Manifest,
+    cfg: &Qwen4Config,
+) -> Result<Option<(u64, u64)>> {
+    validate_fitq2_ple_shards(cfg, |name| {
+        let rec = manifest.records.get(name)?;
+        if rec.kind != Kind::Exact {
+            return None;
+        }
+        let part = rec.parts.get("data")?;
+        Some((&part.dtype, part.shape.as_slice(), part.byte_length))
+    })
 }
 
 fn exact_name_layer(name: &str) -> Result<Option<usize>> {
@@ -791,6 +907,16 @@ impl Qwen4Fitq2Catalog {
             total_bits_sum / total_projections as f64
         };
 
+        let max_position_embeddings = config
+            .get("text_config")
+            .unwrap_or(&config)
+            .get("max_position_embeddings")
+            .and_then(Value::as_u64)
+            .unwrap_or(262_144);
+        let (ple_row_bytes, ple_table_bytes) =
+            fitq2_ple_table_info_from_manifest(manifest, &cfg)?.unwrap_or((0, 0));
+        let exact_coordinator = collect_fitq2_exact_coordinator_spec(view, &cfg)?;
+
         let shard_inventory_sha256 = manifest_shard_inventory_sha256(manifest);
         Ok(Self {
             geometry: cfg,
@@ -812,7 +938,25 @@ impl Qwen4Fitq2Catalog {
             exact_layer_bytes,
             stored_sign_bytes,
             stored_inactive_bytes,
+            max_position_embeddings,
+            ple_row_bytes,
+            ple_table_bytes,
+            exact_coordinator,
         })
+    }
+
+    pub fn exact_coordinator_spec(&self) -> &Qwen4Fitq2ExactCoordinatorSpec {
+        &self.exact_coordinator
+    }
+
+    pub fn exact_coordinator_arenas(
+        &self,
+        owners: &[usize],
+        rtx_ranks: usize,
+        include_gpu_embedding: bool,
+    ) -> Result<(Vec<WeightArenaLayout>, usize)> {
+        self.exact_coordinator
+            .arenas(owners, rtx_ranks, include_gpu_embedding)
     }
 
     pub fn package_name(&self) -> String {
@@ -1393,12 +1537,18 @@ impl Qwen4Fitq2SparkRankMemory {
 pub struct Qwen4Fitq2RtxRankMemory {
     pub partition: Qwen4Fitq2RankPartition,
     pub core: Qwen4Fitq2CoreRankMemory,
-    /// `Kind::Exact` checkpoint tensor bytes owned by this RTX rank.
+    /// Preplanned GPU-resident exact coordinator arena (`plan_fitq2_exact_coordinator_arenas`),
+    /// excluding host-mapped PLE table shards, unmounted vision weights, and CPU hasher tables.
+    pub exact_arena: WeightArenaLayout,
+    /// Resident GPU bytes of [`Self::exact_arena`] (`exact_arena.bytes() as u64`).
     pub exact_weight_bytes: u64,
     pub onboard_layers: Vec<usize>,
     pub per_layer_routed_bytes: Vec<usize>,
     pub routed_arena: Option<WeightArenaLayout>,
     pub routed_workspace: Option<RtxWorkspace>,
+    /// Individual physical `cudaMalloc` request sizes inside `routed_workspace` scratch/LUTs
+    /// (for exact SM120 allocation granularity forecasting).
+    pub routed_workspace_requests: Vec<u64>,
 }
 
 impl Qwen4Fitq2RtxRankMemory {
@@ -1806,22 +1956,10 @@ impl Qwen4Fitq2MemoryTable {
             spark_reply,
         )?;
 
-        // Distribute `Kind::Exact` checkpoint tensor bytes across owning RTX ranks
-        // (non-layer exact tensors on rank 0; layer-owned exact tensors on `owners[layer]`).
-        let mut rtx_exact_bytes = vec![0u64; topology.rtx_ranks];
-        rtx_exact_bytes[0] = catalog.exact_non_layer_bytes;
-        for (layer, &layer_bytes) in catalog.exact_layer_bytes.iter().enumerate() {
-            let owner = owners[layer];
-            rtx_exact_bytes[owner] = rtx_exact_bytes[owner]
-                .checked_add(layer_bytes)
-                .context("FITQ 2.0 RTX exact tensor bytes overflow")?;
-        }
-        let distributed_exact: u64 = rtx_exact_bytes.iter().copied().sum();
-        ensure!(
-            distributed_exact == catalog.stored_exact_bytes,
-            "FITQ 2.0 RTX exact tensor distribution mismatch ({distributed_exact} != {})",
-            catalog.stored_exact_bytes
-        );
+        // Plan GPU-resident exact coordinator arenas via the single shared planner
+        // (`plan_fitq2_exact_coordinator_arenas`), charging ONLY GPU-resident coordinator
+        // operands (excluding host-mapped PLE shards, unmounted vision weights, and CPU tables).
+        let (exact_arenas, _) = catalog.exact_coordinator_arenas(&owners, topology.rtx_ranks, true)?;
 
         // Price RTX coordinator ranks.
         let mut rtx_ranks = Vec::with_capacity(topology.rtx_ranks);
@@ -1851,8 +1989,8 @@ impl Qwen4Fitq2MemoryTable {
                     regions,
                 )?)
             };
-            let routed_workspace = if onboard_layers.is_empty() {
-                None
+            let (routed_workspace, routed_workspace_requests) = if onboard_layers.is_empty() {
+                (None, Vec::new())
             } else {
                 let policy = resolved_prefill.rtx_routed;
                 let manifests = if let Some(root) = &rtx_layout_root {
@@ -1872,23 +2010,39 @@ impl Qwen4Fitq2MemoryTable {
                     }
                     census
                 };
-                let scratch = exl3_workspace_bytes(&manifests, false, Exl3Epilogue::Sum)
+                let ws_layout = Exl3WorkspaceLayout::from_manifests_with_align(
+                    &manifests,
+                    false,
+                    Exl3Epilogue::Sum,
+                    Exl3WorkspaceAlign::for_rtx_geometry(geometry),
+                )
+                .map_err(|e| anyhow::anyhow!("RTX workspace layout: {e}"))?;
+                let scratch = ws_layout
+                    .bytes()
                     .map_err(|e| anyhow::anyhow!("RTX workspace layout: {e}"))?;
+                let requests: Vec<u64> = ws_layout.owners.iter().map(|o| o.bytes).collect();
                 let output = exl3_rtx_output_bytes(bound_rows as u64, catalog.geometry.hidden as u64)?;
-                Some(RtxWorkspace {
-                    rows: bound_rows,
-                    policy,
-                    requests: [usize::try_from(scratch)?, usize::try_from(output)?],
-                })
+                (
+                    Some(RtxWorkspace {
+                        rows: bound_rows,
+                        policy,
+                        requests: [usize::try_from(scratch)?, usize::try_from(output)?],
+                    }),
+                    requests,
+                )
             };
+            let exact_arena = exact_arenas[rank].clone();
+            let exact_weight_bytes = u64::try_from(exact_arena.bytes())?;
             rtx_ranks.push(Qwen4Fitq2RtxRankMemory {
                 partition: part,
                 core: core.ranks[rank].clone(),
-                exact_weight_bytes: rtx_exact_bytes[rank],
+                exact_arena,
+                exact_weight_bytes,
                 onboard_layers,
                 per_layer_routed_bytes,
                 routed_arena,
                 routed_workspace,
+                routed_workspace_requests,
             });
         }
 
@@ -2570,6 +2724,7 @@ pub fn verify_program_bank(
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_fixture {
     use super::*;
+    use cuteafd_core::PhysicalKvLayout;
     use cuteafd_loader_io::formats::fitq2::{INDEX, MANIFEST};
     use serde_json::json;
     use std::io::{BufWriter, Write};
@@ -2593,6 +2748,10 @@ pub mod test_fixture {
         /// lower half `0..E/2` (EP group 0) and `routed_codes[1]` to `E/2..E` (EP group 1)
         /// instead of alternating `expert % 2` (for testing asymmetric EP group pricing).
         pub routed_codes_by_contiguous_ep_half: bool,
+        /// Emit a minimal valid mapped PLE `ngram_embedding.shard_0.weight` (`[16, width]`,
+        /// `F8_E4M3`) on each active PLE layer (set `false` only when attaching a custom
+        /// multi-shard PLE table immediately after writing the snapshot).
+        pub include_default_ple_shard: bool,
     }
 
     impl Qwen4Fitq2FixtureSpec {
@@ -2604,6 +2763,7 @@ pub mod test_fixture {
                 fused_gate_up: false,
                 include_mtp: true,
                 routed_codes_by_contiguous_ep_half: false,
+                include_default_ple_shard: true,
             }
         }
 
@@ -2615,6 +2775,7 @@ pub mod test_fixture {
                 fused_gate_up: false,
                 include_mtp: true,
                 routed_codes_by_contiguous_ep_half: false,
+                include_default_ple_shard: true,
             }
         }
     }
@@ -2928,79 +3089,143 @@ pub mod test_fixture {
         add_signs(&mut part_id, 0, "signs.value.4096", 4096, -1, &mut shards, &mut weight_map, &mut tensors);
         add_signs(&mut part_id, 0, "signs.inter.512", cfg.moe_intermediate, -1, &mut shards, &mut weight_map, &mut tensors);
 
-        // Exact BF16 checkpoint tensors: non-layer embedding + final norm (rank 0) and
-        // per-layer input norms (distributed by coordinator layer owner on 2x RTX).
+        // Real Qwen4 MoE exact coordinator tensors matching `plan_fitq2_exact_coordinator_arenas`
+        // (1,799,231,232 B GPU-resident arena on 1x RTX for 40-layer Qwen4-35B-A3B).
         {
-            let emb_key = format!("p{part_id}");
-            part_id += 1;
-            shards[0].push(
-                emb_key.clone(),
-                "BF16",
-                vec![cfg.vocab_size, cfg.hidden],
-                (cfg.vocab_size * cfg.hidden * 2) as u64,
-                true,
-                &mut weight_map,
-            );
-            tensors.insert(
-                "model.language_model.embed_tokens.weight".into(),
-                json!({
-                    "kind": "exact",
-                    "dtype": "BF16",
-                    "shape": [cfg.vocab_size, cfg.hidden],
-                    "layer": -1,
-                    "role": "embedding",
-                    "shard": 0,
-                    "parts": {"data": emb_key},
-                }),
-            );
+            let mut add_exact_typed = |shard_idx: usize,
+                                       name: String,
+                                       dtype: &'static str,
+                                       elem_bytes: usize,
+                                       shape: Vec<usize>,
+                                       layer: i64,
+                                       role: &str| {
+                let key = format!("p{part_id}");
+                part_id += 1;
+                let elems: usize = shape.iter().product();
+                let len = (elems * elem_bytes) as u64;
+                shards[shard_idx].push(key.clone(), dtype, shape.clone(), len, true, &mut weight_map);
+                tensors.insert(
+                    name,
+                    json!({
+                        "kind": "exact",
+                        "dtype": dtype,
+                        "shape": shape,
+                        "layer": layer,
+                        "role": role,
+                        "shard": shard_idx,
+                        "parts": {"data": key},
+                    }),
+                );
+            };
+            let mut add_exact = |shard_idx: usize, name: String, shape: Vec<usize>, layer: i64, role: &str| {
+                add_exact_typed(shard_idx, name, "BF16", 2, shape, layer, role);
+            };
 
-            let norm_key = format!("p{part_id}");
-            part_id += 1;
-            shards[0].push(
-                norm_key.clone(),
-                "BF16",
-                vec![cfg.hidden],
-                (cfg.hidden * 2) as u64,
-                true,
-                &mut weight_map,
+            let h = cfg.hidden;
+            let hc = cfg.hc_width();
+            let hc_lowrank = cfg.hc_lowrank;
+            add_exact(
+                0,
+                "model.language_model.embed_tokens.weight".into(),
+                vec![cfg.vocab_size, h],
+                -1,
+                "embedding",
             );
-            tensors.insert(
-                "model.language_model.norm.weight".into(),
-                json!({
-                    "kind": "exact",
-                    "dtype": "BF16",
-                    "shape": [cfg.hidden],
-                    "layer": -1,
-                    "role": "norm",
-                    "shard": 0,
-                    "parts": {"data": norm_key},
-                }),
-            );
+            for (suffix, shape) in [
+                ("hc_norm.weight", vec![hc]),
+                ("input_mix_weight_down.weight", vec![hc_lowrank, hc]),
+                ("input_mix_weight_up.weight", vec![hc, hc_lowrank]),
+            ] {
+                add_exact(
+                    0,
+                    format!("model.language_model.hyper_connection_mixer.{suffix}"),
+                    shape,
+                    -1,
+                    "native",
+                );
+            }
 
             for layer in 0..cfg.layers {
                 let shard_idx = (layer / 10).min(total_shards - 1);
-                let layer_norm_key = format!("p{part_id}");
-                part_id += 1;
-                shards[shard_idx].push(
-                    layer_norm_key.clone(),
-                    "BF16",
-                    vec![cfg.hidden],
-                    (cfg.hidden * 2) as u64,
-                    true,
-                    &mut weight_map,
+                let l = layer as i64;
+                let p = format!("model.language_model.layers.{layer}");
+                for site in ["attn_hyper_connection", "mlp_hyper_connection"] {
+                    let sp = format!("{p}.{site}");
+                    for (suffix, shape) in [
+                        ("hc_norm.weight", vec![hc]),
+                        ("input_mix_weight_down.weight", vec![hc_lowrank, hc]),
+                        ("block_inject_weight.weight", vec![cfg.hc_count, hc]),
+                        ("input_mix_weight_up.weight", vec![hc, hc_lowrank]),
+                    ] {
+                        add_exact(shard_idx, format!("{sp}.{suffix}"), shape, l, "native");
+                    }
+                }
+                match cfg.attention[layer] {
+                    super::super::Qwen4Attention::Gdn => {
+                        for (leaf, shape) in [
+                            ("in_proj_b.weight", vec![cfg.gdn_value_heads, h]),
+                            ("in_proj_a.weight", vec![cfg.gdn_value_heads, h]),
+                            ("conv1d.weight", vec![cfg.gdn_conv_width(), 1, cfg.conv_kernel]),
+                            ("A_log", vec![cfg.gdn_value_heads]),
+                            ("dt_bias", vec![cfg.gdn_value_heads]),
+                            ("norm.weight", vec![cfg.gdn_head_dim]),
+                        ] {
+                            add_exact(shard_idx, format!("{p}.linear_attn.{leaf}"), shape, l, "native");
+                        }
+                    }
+                    super::super::Qwen4Attention::Full => {
+                        for (leaf, dim) in [
+                            ("q_norm.weight", cfg.head_dim),
+                            ("k_norm.weight", cfg.head_dim),
+                            ("indexer.q_layernorm.weight", cfg.index_head_dim),
+                            ("indexer.k_layernorm.weight", cfg.index_head_dim),
+                        ] {
+                            add_exact(shard_idx, format!("{p}.self_attn.{leaf}"), vec![dim], l, "native");
+                        }
+                    }
+                }
+                add_exact(shard_idx, format!("{p}.mlp.gate.weight"), vec![cfg.experts, h], l, "native");
+                add_exact(
+                    shard_idx,
+                    format!("{p}.mlp.shared_expert_gate.weight"),
+                    vec![1, h],
+                    l,
+                    "native",
                 );
-                tensors.insert(
-                    format!("model.language_model.layers.{layer}.input_layernorm.weight"),
-                    json!({
-                        "kind": "exact",
-                        "dtype": "BF16",
-                        "shape": [cfg.hidden],
-                        "layer": layer as i64,
-                        "role": "norm",
-                        "shard": shard_idx,
-                        "parts": {"data": layer_norm_key},
-                    }),
-                );
+                if cfg.ple_layers.contains(&layer) {
+                    for (leaf, shape) in [
+                        ("key_proj.weight", vec![hc, cfg.ple_dim]),
+                        ("value_proj.weight", vec![h, cfg.ple_dim]),
+                        ("norm_key.weight", vec![hc]),
+                        ("norm_query.weight", vec![hc]),
+                        ("norm_conv.weight", vec![hc]),
+                        ("conv1d.weight", vec![hc, 1, cfg.ple_conv]),
+                        ("ple_embedding.ngram_embedding.weight_scale", vec![1]),
+                    ] {
+                        add_exact(shard_idx, format!("{p}.ple.{leaf}"), shape, l, "native");
+                    }
+                }
+            }
+            drop(add_exact);
+            if spec.include_default_ple_shard {
+                let ple_width = cfg.ple_dim / cfg.ple_rows();
+                let ple_rows = 16usize;
+                for &layer in &cfg.ple_layers {
+                    if layer < cfg.layers {
+                        let shard_idx = (layer / 10).min(total_shards - 1);
+                        add_exact_typed(
+                            shard_idx,
+                            format!(
+                                "model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding.shard_0.weight"
+                            ),
+                            "F8_E4M3",
+                            1,
+                            vec![ple_rows, ple_width],
+                            layer as i64,
+                            "native",
+                        );
+                    }
+                }
             }
         }
 
@@ -3275,18 +3500,95 @@ pub mod test_fixture {
             .iter()
             .chain(["qwen4moe_mtp_norm"].iter())
             .map(|&name| {
+                let (cap, scratch) = match name {
+                    "qwen4moe_gdn_projected_m64" => (64u64, json!({"scratch": 3_678_208u64})),
+                    "qwen4moe_gdn_projected_m128" => (128, json!({"scratch": 7_356_416u64})),
+                    "qwen4moe_gdn_projected_m4096" => (4096, json!({"scratch": 310_230_016u64})),
+                    "qwen4moe_shared_act" => (4096, json!({"scratch": 8_388_608u64})),
+                    _ => (4096, json!({})),
+                };
                 json!({
                     "name": name,
                     "family": "qwen4moe",
                     "op": name.trim_start_matches("qwen4moe_"),
-                    "capacity_rows": 4096,
+                    "capacity_rows": cap,
                     "geometry": {},
                     "pointers": [{"name": "x", "dtype": "bfloat16", "shape": "[rows,2048]", "role": "in"}],
                     "scalars": [{"name": "rows", "type": "int32"}],
-                    "scratch_bytes_at_capacity": {},
+                    "scratch_bytes_at_capacity": scratch,
                 })
             })
             .collect();
+
+        // Required Qwen4 MoE step workspace programs (matching `workspace_scratch_programs` +
+        // `workspace_index_topk_program` with measured SM120 `#30877` scratch extents).
+        let step_programs: &[(&str, u64, Option<u64>)] = &[
+            ("qwen4moe_hc_pre", 4096, Some(139_493_376)),
+            ("qwen4moe_hc_post_pre", 4096, Some(139_493_376)),
+            ("qwen4moe_hc_normed", 4096, Some(139_493_376)),
+            ("qwen4moe_head", 4096, Some(138_412_032)),
+            ("qwen4moe_shared", 4096, Some(96_550_912)),
+            ("qwen4moe_mtp_feedback", 4096, Some(83_886_080)),
+            ("qwen4moe_router_scores", 4096, Some(16_777_216)),
+            ("qwen4moe_router_partials", 4096, Some(16_777_216)),
+            ("qwen4moe_ple_fp8", 4096, Some(234_881_024)),
+            ("qwen4moe_gdn_m64", 64, Some(3_678_208)),
+            ("qwen4moe_gdn_m128", 128, Some(7_356_416)),
+            ("qwen4moe_gdn_m4096", 4096, Some(310_230_016)),
+            ("qwen4moe_attn_projection_m64", 64, Some(1_261_568)),
+            ("qwen4moe_attn_projection_m128", 128, Some(2_523_136)),
+            ("qwen4moe_attn_projection_m4096", 4096, Some(80_740_352)),
+            ("qwen4moe_attn_o_m64", 64, Some(524_288)),
+            ("qwen4moe_attn_o_m128", 128, Some(1_048_576)),
+            ("qwen4moe_attn_o_m4096", 4096, Some(33_554_432)),
+            ("qwen4moe_index_topk_m64", 64, Some(67_112_960)),
+            ("qwen4moe_index_topk_m128", 128, Some(134_221_824)),
+            ("qwen4moe_index_topk_m4096", 4096, Some(268_470_272)),
+        ];
+        for &(name, cap, scratch) in step_programs {
+            let scratch_obj = match scratch {
+                Some(bytes) => json!({"scratch": bytes}),
+                None => json!({}),
+            };
+            progs.push(json!({
+                "name": name,
+                "family": "qwen4moe",
+                "op": name.trim_start_matches("qwen4moe_"),
+                "capacity_rows": cap,
+                "geometry": {},
+                "pointers": [],
+                "scalars": [],
+                "scratch_bytes_at_capacity": scratch_obj,
+            }));
+        }
+        let mut emitted_gqa = BTreeSet::new();
+        for kv_layout in cuteafd_core::GqaRowServingLayout::ALL
+            .iter()
+            .copied()
+            .chain([
+                cuteafd_core::GqaRowServingLayout::I4m,
+                cuteafd_core::GqaRowServingLayout::I8I4m,
+                cuteafd_core::GqaRowServingLayout::I4mr,
+            ])
+        {
+            let suffix = kv_layout.program_suffix();
+            if !emitted_gqa.insert(suffix) {
+                continue;
+            }
+            for (cap, scratch) in [(64u64, 2_048u64), (128, 2_048), (4096, 32_768)] {
+                let name = format!("qwen4moe_sparse_gqa{suffix}_m{cap}");
+                progs.push(json!({
+                    "name": name,
+                    "family": "qwen4moe",
+                    "op": format!("sparse_gqa{suffix}_m{cap}"),
+                    "capacity_rows": cap,
+                    "geometry": {},
+                    "pointers": [],
+                    "scalars": [],
+                    "scratch_bytes_at_capacity": {"scratch": scratch},
+                }));
+            }
+        }
 
         let mut row_policies = Vec::new();
         let mut emitted_io = BTreeSet::new();
@@ -3477,13 +3779,102 @@ pub mod test_fixture {
                 let path = dir.join(subdir);
                 fs::create_dir_all(&path)?;
                 let routed = cap as usize * 8;
-                let ws_words = if is_a8 { 4_195_712usize } else { 194usize };
+                let (ws_bytes, tok_exp_off) = if is_a8 {
+                    match cap {
+                        0..=256 => (2_099_712usize, 1_572_864usize),
+                        257..=1024 => (8_394_240, 6_291_456),
+                        1025..=2048 => (16_786_944, 12_582_912),
+                        2049..=2752 => (22_556_928, 16_778_752),
+                        _ => (33_572_352, 16_778_752),
+                    }
+                } else {
+                    (sms_val as usize * 16 + 8, 0)
+                };
+                let ws_words = ws_bytes / 4;
                 let out_elem_bytes = if output_dtype == "fp32" { 4usize } else { 2usize };
                 let out_torch_dtype = if output_dtype == "fp32" {
                     "torch.float32"
                 } else {
                     "torch.bfloat16"
                 };
+                let packed_route_indices = if is_a8 {
+                    if cap >= 4096 { 195_584 } else { (routed + 64 * experts) * 4 }
+                } else {
+                    (routed + 8 * experts) * 4
+                };
+                let block_expert_ids = if is_a8 {
+                    packed_route_indices / 64
+                } else {
+                    packed_route_indices / 8
+                };
+                let mut buffers = serde_json::Map::new();
+                let mut push_buf = |name: &str, bytes: usize, dtype: &str, alloc: &str, zero: bool| {
+                    buffers.insert(
+                        name.into(),
+                        json!({
+                            "bytes": bytes,
+                            "dtype": dtype,
+                            "allocation": alloc,
+                            "zero_on_create": zero,
+                        }),
+                    );
+                };
+                push_buf(
+                    "activated",
+                    if is_a8 { cap as usize * 4352 } else { routed * width * 2 },
+                    "torch.float16",
+                    "activated",
+                    false,
+                );
+                push_buf("block_expert_ids", block_expert_ids, "torch.int32", "block_expert_ids", false);
+                push_buf("expert_counts", experts * 4, "torch.int32", "expert_counts", false);
+                push_buf("expert_offsets", (experts + 1) * 4, "torch.int32", "expert_offsets", false);
+                push_buf(
+                    "fc1",
+                    if is_a8 { cap as usize * 128 } else { routed * width * 4 },
+                    "torch.float16",
+                    "fc1",
+                    false,
+                );
+                push_buf(
+                    "fc1_scratch",
+                    if is_a8 { 16 } else { sms_val as usize * 65_536 },
+                    "torch.float32",
+                    "fc1_scratch",
+                    false,
+                );
+                push_buf(
+                    "fc2",
+                    if is_a8 { 16 } else { routed * 2048 * 2 },
+                    "torch.float16",
+                    if is_a8 { "fc2" } else { "rotation_gate" },
+                    false,
+                );
+                push_buf(
+                    "fc2_scratch",
+                    if is_a8 { 16 } else { sms_val as usize * 65_536 },
+                    "torch.float32",
+                    "fc2_scratch",
+                    false,
+                );
+                push_buf("output", cap as usize * 2048 * out_elem_bytes, out_torch_dtype, "output", false);
+                push_buf("packed_route_count", 4, "torch.int32", "packed_route_count", false);
+                push_buf("packed_route_indices", packed_route_indices, "torch.int32", "packed_route_indices", false);
+                push_buf(
+                    "rotation_gate",
+                    if is_a8 { cap as usize * 4096 } else { routed * 2048 * 2 },
+                    "torch.float16",
+                    "rotation_gate",
+                    false,
+                );
+                push_buf(
+                    "rotation_up",
+                    if is_a8 { cap as usize * 4096 } else { routed * 2048 * 2 },
+                    "torch.float16",
+                    if is_a8 { "rotation_gate" } else { "rotation_up" },
+                    false,
+                );
+                push_buf("workspace", ws_bytes, "torch.int32", "workspace", true);
                 let mut doc = json!({
                     "schema": "cuteafd.v41-exl3-aot.v1",
                     "sparkinfer_revision": "fitq2-test-rev",
@@ -3530,26 +3921,7 @@ pub mod test_fixture {
                             "scalar_slots": ["active_m"],
                         }
                     ],
-                    "buffers": {
-                        "fc2": {
-                            "bytes": routed * 2048 * 2,
-                            "dtype": "torch.float16",
-                            "allocation": "fc2",
-                            "zero_on_create": false,
-                        },
-                        "output": {
-                            "bytes": cap as usize * 2048 * out_elem_bytes,
-                            "dtype": out_torch_dtype,
-                            "allocation": "output",
-                            "zero_on_create": false,
-                        },
-                        "workspace": {
-                            "bytes": ws_words * 4,
-                            "dtype": "torch.int32",
-                            "allocation": "workspace",
-                            "zero_on_create": true,
-                        },
-                    },
+                    "buffers": Value::Object(buffers),
                 });
                 if let Some(s) = sms {
                     doc["physical_sms"] = json!(s);
@@ -3562,7 +3934,7 @@ pub mod test_fixture {
                         "schedule": "fused",
                         "accum_bits": 32,
                         "workspace_words": ws_words,
-                        "tok_exp_off": 16_778_752,
+                        "tok_exp_off": tok_exp_off,
                         "in_kernel_finalize": false,
                         "activated_stride_bytes": act_stride,
                         "sum_input": { "buffer": "workspace", "offset_bytes": 1536 },
@@ -3771,98 +4143,133 @@ pub mod test_fixture {
         add_signs(&mut part_id, 0, "signs.shared.128", cfg.shared_intermediate, -1, &mut shards, &mut weight_map, &mut tensors);
         add_signs(&mut part_id, total_shards - 1, "signs.inter.512", cfg.moe_intermediate, -1, &mut shards, &mut weight_map, &mut tensors);
 
-        // Exact tensors: embedding + final norm (rank 0) + per-layer input_layernorm & router gate.
+        // Real Qwen4 MoE exact coordinator tensors + valid mapped PLE shard_0 matching
+        // `plan_fitq2_exact_coordinator_arenas` and `fitq2_ple_table_info_from_manifest`.
         {
-            let emb_key = format!("p{part_id}");
-            part_id += 1;
-            shards[0].push(
-                emb_key.clone(),
-                "BF16",
-                vec![cfg.vocab_size, cfg.hidden],
-                (cfg.vocab_size * cfg.hidden * 2) as u64,
-                true,
-                &mut weight_map,
-            );
-            tensors.insert(
+            let mut add_exact = |shard_idx: usize, name: String, dtype: &'static str, shape: Vec<usize>, layer: i64, role: &str| {
+                let key = format!("p{part_id}");
+                part_id += 1;
+                let elem_bytes: usize = match dtype {
+                    "BF16" => 2,
+                    "F32" => 4,
+                    "F8_E4M3" => 1,
+                    other => panic!("unsupported exact fixture dtype {other}"),
+                };
+                let elems: usize = shape.iter().product();
+                let len = (elems * elem_bytes) as u64;
+                shards[shard_idx].push(key.clone(), dtype, shape.clone(), len, true, &mut weight_map);
+                tensors.insert(
+                    name,
+                    json!({
+                        "kind": "exact",
+                        "dtype": dtype,
+                        "shape": shape,
+                        "layer": layer,
+                        "role": role,
+                        "shard": shard_idx,
+                        "parts": {"data": key},
+                    }),
+                );
+            };
+
+            let h = cfg.hidden;
+            let hc = cfg.hc_width();
+            let hc_lowrank = cfg.hc_lowrank;
+            add_exact(
+                0,
                 "model.language_model.embed_tokens.weight".into(),
-                json!({
-                    "kind": "exact",
-                    "dtype": "BF16",
-                    "shape": [cfg.vocab_size, cfg.hidden],
-                    "layer": -1,
-                    "role": "embedding",
-                    "shard": 0,
-                    "parts": {"data": emb_key},
-                }),
-            );
-            let norm_key = format!("p{part_id}");
-            part_id += 1;
-            shards[0].push(
-                norm_key.clone(),
                 "BF16",
-                vec![cfg.hidden],
-                (cfg.hidden * 2) as u64,
-                true,
-                &mut weight_map,
+                vec![cfg.vocab_size, h],
+                -1,
+                "embedding",
             );
-            tensors.insert(
-                "model.language_model.norm.weight".into(),
-                json!({
-                    "kind": "exact",
-                    "dtype": "BF16",
-                    "shape": [cfg.hidden],
-                    "layer": -1,
-                    "role": "norm",
-                    "shard": 0,
-                    "parts": {"data": norm_key},
-                }),
-            );
+            for (suffix, shape) in [
+                ("hc_norm.weight", vec![hc]),
+                ("input_mix_weight_down.weight", vec![hc_lowrank, hc]),
+                ("input_mix_weight_up.weight", vec![hc, hc_lowrank]),
+            ] {
+                add_exact(
+                    0,
+                    format!("model.language_model.hyper_connection_mixer.{suffix}"),
+                    "BF16",
+                    shape,
+                    -1,
+                    "native",
+                );
+            }
+
             for layer in 0..cfg.layers {
                 let shard_idx = layer % total_shards;
-                let ln_key = format!("p{part_id}");
-                part_id += 1;
-                shards[shard_idx].push(
-                    ln_key.clone(),
+                let l = layer as i64;
+                let p = format!("model.language_model.layers.{layer}");
+                for site in ["attn_hyper_connection", "mlp_hyper_connection"] {
+                    let sp = format!("{p}.{site}");
+                    for (suffix, shape) in [
+                        ("hc_norm.weight", vec![hc]),
+                        ("input_mix_weight_down.weight", vec![hc_lowrank, hc]),
+                        ("block_inject_weight.weight", vec![cfg.hc_count, hc]),
+                        ("input_mix_weight_up.weight", vec![hc, hc_lowrank]),
+                    ] {
+                        add_exact(shard_idx, format!("{sp}.{suffix}"), "BF16", shape, l, "native");
+                    }
+                }
+                match cfg.attention[layer] {
+                    super::super::Qwen4Attention::Gdn => {
+                        for (leaf, shape) in [
+                            ("in_proj_b.weight", vec![cfg.gdn_value_heads, h]),
+                            ("in_proj_a.weight", vec![cfg.gdn_value_heads, h]),
+                            ("conv1d.weight", vec![cfg.gdn_conv_width(), 1, cfg.conv_kernel]),
+                            ("A_log", vec![cfg.gdn_value_heads]),
+                            ("dt_bias", vec![cfg.gdn_value_heads]),
+                            ("norm.weight", vec![cfg.gdn_head_dim]),
+                        ] {
+                            add_exact(shard_idx, format!("{p}.linear_attn.{leaf}"), "BF16", shape, l, "native");
+                        }
+                    }
+                    super::super::Qwen4Attention::Full => {
+                        for (leaf, dim) in [
+                            ("q_norm.weight", cfg.head_dim),
+                            ("k_norm.weight", cfg.head_dim),
+                            ("indexer.q_layernorm.weight", cfg.index_head_dim),
+                            ("indexer.k_layernorm.weight", cfg.index_head_dim),
+                        ] {
+                            add_exact(shard_idx, format!("{p}.self_attn.{leaf}"), "BF16", vec![dim], l, "native");
+                        }
+                    }
+                }
+                add_exact(shard_idx, format!("{p}.mlp.gate.weight"), "BF16", vec![cfg.experts, h], l, "router");
+                add_exact(
+                    shard_idx,
+                    format!("{p}.mlp.shared_expert_gate.weight"),
                     "BF16",
-                    vec![cfg.hidden],
-                    (cfg.hidden * 2) as u64,
-                    true,
-                    &mut weight_map,
+                    vec![1, h],
+                    l,
+                    "native",
                 );
-                tensors.insert(
-                    format!("model.language_model.layers.{layer}.input_layernorm.weight"),
-                    json!({
-                        "kind": "exact",
-                        "dtype": "BF16",
-                        "shape": [cfg.hidden],
-                        "layer": layer as i64,
-                        "role": "norm",
-                        "shard": shard_idx,
-                        "parts": {"data": ln_key},
-                    }),
-                );
-                let gate_key = format!("p{part_id}");
-                part_id += 1;
-                shards[shard_idx].push(
-                    gate_key.clone(),
-                    "BF16",
-                    vec![cfg.experts, cfg.hidden],
-                    (cfg.experts * cfg.hidden * 2) as u64,
-                    true,
-                    &mut weight_map,
-                );
-                tensors.insert(
-                    format!("model.language_model.layers.{layer}.mlp.gate.weight"),
-                    json!({
-                        "kind": "exact",
-                        "dtype": "BF16",
-                        "shape": [cfg.experts, cfg.hidden],
-                        "layer": layer as i64,
-                        "role": "router",
-                        "shard": shard_idx,
-                        "parts": {"data": gate_key},
-                    }),
-                );
+                if cfg.ple_layers.contains(&layer) {
+                    for (leaf, shape) in [
+                        ("key_proj.weight", vec![hc, cfg.ple_dim]),
+                        ("value_proj.weight", vec![h, cfg.ple_dim]),
+                        ("norm_key.weight", vec![hc]),
+                        ("norm_query.weight", vec![hc]),
+                        ("norm_conv.weight", vec![hc]),
+                        ("conv1d.weight", vec![hc, 1, cfg.ple_conv]),
+                        ("ple_embedding.ngram_embedding.weight_scale", vec![1]),
+                    ] {
+                        add_exact(shard_idx, format!("{p}.ple.{leaf}"), "BF16", shape, l, "native");
+                    }
+                    if spec.include_default_ple_shard {
+                        let ple_width = cfg.ple_dim / cfg.ple_rows();
+                        add_exact(
+                            shard_idx,
+                            format!("{p}.ple.ple_embedding.ngram_embedding.shard_0.weight"),
+                            "F8_E4M3",
+                            vec![16, ple_width],
+                            l,
+                            "native",
+                        );
+                    }
+                }
             }
         }
 
@@ -4637,16 +5044,20 @@ mod tests {
             snap_dir.path(),
             &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
         )?;
-        let catalog =
-            Qwen4Fitq2Catalog::open(&CheckpointView::select(snap_dir.path(), CoreView::Original)?)?;
-        let embed_bytes = (catalog.geometry.vocab_size * catalog.geometry.hidden * 2) as u64;
-        let norm_bytes = (catalog.geometry.hidden * 2) as u64;
-        let expected_non_layer = embed_bytes + norm_bytes;
-        let expected_total_exact =
-            expected_non_layer + norm_bytes * (catalog.geometry.layers as u64);
-        assert_eq!(catalog.exact_non_layer_bytes, expected_non_layer);
-        assert_eq!(catalog.exact_layer_bytes, vec![norm_bytes; catalog.geometry.layers]);
-        assert_eq!(catalog.stored_exact_bytes, expected_total_exact);
+        let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+        let catalog = Qwen4Fitq2Catalog::open(&view)?;
+        // Pin real concrete byte totals instead of a tautological field-sum identity:
+        // - `embed_tokens` (`1,017,118,720 B`) + final `hyper_connection_mixer` (`8,404,992 B`)
+        //   = `1,025,523,712 B` non-layer exact bytes.
+        // - 631 GPU-consumed exact records (`1,797,187,842 B` raw on disk -> `1,799,231,232 B`
+        //   in GPU exact arena after F32 widening + 256-byte alignment, matching live `#30877`)
+        //   + default off-GPU E4M3 PLE shard_0 (`[16, 128]` = `2,048 B`) = `1,797,189,890 B`.
+        assert_eq!(catalog.exact_non_layer_bytes, 1_025_523_712);
+        assert_eq!(catalog.ple_row_bytes, 128);
+        assert_eq!(catalog.ple_table_bytes, 2_048);
+        assert_eq!(catalog.stored_exact_bytes, 1_797_189_890);
+        assert_eq!(catalog.exact_layer_bytes.len(), 40);
+        assert!(catalog.exact_layer_bytes.iter().all(|&b| b > 0));
 
         let bank_dir = tempfile::tempdir()?;
         let manifest = install_fitq2_program_bank(
@@ -4661,6 +5072,9 @@ mod tests {
         for rtx in [1usize, 2] {
             let topo =
                 Qwen4Fitq2Topology::new(rtx, 0, 40, 40, 2048, 1, 64, MountMode::DirectMount)?;
+            let owners = topo.layer_owners(None)?;
+            let (expected_arenas, _) =
+                plan_fitq2_exact_coordinator_arenas(&view, &catalog.geometry, &owners, rtx, true)?;
             let table = Qwen4Fitq2MemoryTable::build(
                 &catalog,
                 &topo,
@@ -4669,28 +5083,19 @@ mod tests {
                 Some(&manifest),
                 SparkReplyFormat::Bf16,
             )?;
-            let total_exact: u64 = table.rtx_ranks.iter().map(|r| r.exact_weight_bytes).sum();
-            assert_eq!(total_exact, catalog.stored_exact_bytes, "rtx={rtx}");
             if rtx == 1 {
                 assert_eq!(
-                    table.rtx_ranks[0].exact_weight_bytes, expected_total_exact,
-                    "1-RTX rank 0 exact_weight_bytes"
-                );
-            } else {
-                // Default 2-RTX split cut is `layers / 2 = 20`:
-                // rank 0 owns non-layer exact tensors + layers 0..20; rank 1 owns layers 20..40.
-                assert_eq!(
-                    table.rtx_ranks[0].exact_weight_bytes,
-                    expected_non_layer + 20 * norm_bytes,
-                    "2-RTX rank 0 exact_weight_bytes"
-                );
-                assert_eq!(
-                    table.rtx_ranks[1].exact_weight_bytes,
-                    20 * norm_bytes,
-                    "2-RTX rank 1 exact_weight_bytes"
+                    table.rtx_ranks[0].exact_weight_bytes, 1_799_231_232,
+                    "1-RTX rank 0 GPU exact coordinator arena bytes"
                 );
             }
-            for r in &table.rtx_ranks {
+            for (rank, r) in table.rtx_ranks.iter().enumerate() {
+                assert_eq!(r.exact_arena, expected_arenas[rank], "rtx={rtx} rank={rank}");
+                assert_eq!(
+                    r.exact_weight_bytes,
+                    expected_arenas[rank].bytes() as u64,
+                    "rtx={rtx} rank={rank} exact_weight_bytes"
+                );
                 assert!(r.exact_weight_bytes > 0, "rtx={rtx} rank {}", r.partition.rank);
                 assert_eq!(r.other_bytes(), 0);
                 assert!(
@@ -4739,9 +5144,10 @@ mod tests {
     }
 
     /// Review #3737 R1: `Kind::Exact` records honor declared `record.layer` (including
-    /// non-`model.layers.<idx>` names assigned to a rank-1 layer), reject name-vs-metadata
-    /// layer conflicts (including missing `-1` metadata when the name encodes a layer), and
-    /// fail closed on out-of-range (`>= num_hidden_layers`) or invalid negative (`< -1`) layers.
+    /// non-`model.layers.<idx>` names assigned to a rank-1 layer) in manifest inventory while
+    /// keeping unmounted exact records off GPU VRAM, reject name-vs-metadata layer conflicts
+    /// (including missing `-1` metadata when the name encodes a layer), and fail closed on
+    /// out-of-range (`>= num_hidden_layers`) or invalid negative (`< -1`) layers.
     #[test]
     fn exact_tensor_declared_layer_routing_and_conflict_validation() -> Result<()> {
         let snap_dir = tempfile::tempdir()?;
@@ -4759,33 +5165,133 @@ mod tests {
             true,
         )?;
         let manifest_file = snap_dir.path().join(cuteafd_loader_io::formats::fitq2::MANIFEST);
+        let index_file = snap_dir.path().join(cuteafd_loader_io::formats::fitq2::INDEX);
         let original_manifest: Value = serde_json::from_slice(&fs::read(&manifest_file)?)?;
+        let base_view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+        let base_catalog = Qwen4Fitq2Catalog::open(&base_view)?;
+        let topo2 = Qwen4Fitq2Topology::new(2, 0, 40, 40, 2048, 1, 64, MountMode::DirectMount)?;
+        let base_table2 = Qwen4Fitq2MemoryTable::build(
+            &base_catalog,
+            &topo2,
+            None,
+            Request::Auto,
+            Some(&manifest),
+            SparkReplyFormat::Bf16,
+        )?;
+
+        // Add one dedicated unaliased safetensors part (`p_aux_test`) on shard 5/5 so
+        // mutations can insert new exact records without aliasing any existing part key.
+        let aux_bytes = 2048u64; // 1024 BF16 elements
+        let mut base_manifest = original_manifest.clone();
+        let old_total = base_manifest["meta"]["shards"].as_array().unwrap().len();
+        let new_total = old_total + 1;
+        let aux_shard_idx = old_total;
+        let aux_shard_file = format!("model-{:05}-of-{:05}.safetensors", new_total, new_total);
+        {
+            use std::io::Write;
+            let mut renames = BTreeMap::new();
+            for (idx, shard_meta) in base_manifest["meta"]["shards"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .enumerate()
+            {
+                let old_name = shard_meta["file"].as_str().unwrap().to_owned();
+                let new_name = format!("model-{:05}-of-{:05}.safetensors", idx + 1, new_total);
+                fs::rename(snap_dir.path().join(&old_name), snap_dir.path().join(&new_name))?;
+                shard_meta["file"] = serde_json::json!(new_name);
+                renames.insert(old_name, new_name);
+            }
+            let mut idx: Value = serde_json::from_slice(&fs::read(&index_file)?)?;
+            for val in idx["weight_map"].as_object_mut().unwrap().values_mut() {
+                if let Some(old) = val.as_str() {
+                    if let Some(new_name) = renames.get(old) {
+                        *val = serde_json::json!(new_name);
+                    }
+                }
+            }
+            let data_offset = 512u64;
+            let total_bytes = 16384u64;
+            let pad = total_bytes - data_offset - aux_bytes;
+            let header = format!(
+                r#"{{"__metadata__":{{"format":"fitq","version":"2.0","tile_order":"input_major","manifest":"fitq_manifest.json"}},"p_aux_test":{{"dtype":"BF16","shape":[1024],"data_offsets":[0,{aux_bytes}]}},"__fitq_shard_pad":{{"dtype":"U8","shape":[{pad}],"data_offsets":[{aux_bytes},{}]}}}}"#,
+                aux_bytes + pad
+            );
+            let header_len = (data_offset - 8) as usize;
+            let file = fs::File::create(snap_dir.path().join(&aux_shard_file))?;
+            {
+                let mut w = std::io::BufWriter::new(&file);
+                w.write_all(&(header_len as u64).to_le_bytes())?;
+                w.write_all(header.as_bytes())?;
+                w.write_all(&vec![b' '; header_len - header.len()])?;
+                w.flush()?;
+            }
+            file.set_len(total_bytes)?;
+            idx["weight_map"]
+                .as_object_mut()
+                .unwrap()
+                .insert("p_aux_test".into(), serde_json::json!(aux_shard_file));
+            fs::write(&index_file, serde_json::to_vec(&idx)?)?;
+            base_manifest["meta"]["shards"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "file": aux_shard_file,
+                    "bytes": total_bytes,
+                    "data_offset": data_offset,
+                    "sha256": "0".repeat(64),
+                }));
+        }
+        let aux_record = |layer: i64| {
+            serde_json::json!({
+                "kind": "exact",
+                "dtype": "BF16",
+                "shape": [1024],
+                "layer": layer,
+                "role": "native",
+                "shard": aux_shard_idx,
+                "parts": {"data": "p_aux_test"},
+            })
+        };
+        let aux_base_name = "aux.unmounted_test.weight";
+        base_manifest["tensors"]
+            .as_object_mut()
+            .unwrap()
+            .insert(aux_base_name.into(), aux_record(-1));
 
         let write_mutated_manifest = |edit: &dyn Fn(&mut Value)| -> Result<()> {
-            let mut doc = original_manifest.clone();
+            let mut doc = base_manifest.clone();
             edit(&mut doc);
             fs::write(&manifest_file, serde_json::to_vec(&doc)?)?;
             Ok(())
         };
 
-        // 1. Exact record without `model.layers.<idx>` in its name whose declared `layer: 25`
-        //    assigns it to a rank-1 layer MUST be charged to rank 1 (not rank 0 non-layer).
+        let layer25_norm = "model.language_model.layers.25.attn_hyper_connection.hc_norm.weight";
+        let hc_norm_bytes = (base_catalog.geometry.hc_width() * 2) as u64;
+
+        // 1. Extra unmounted exact record without `model.layers.<idx>` in its name whose declared
+        //    `layer: 25` assigns it to layer 25 is routed into `exact_layer_bytes[25]` in the
+        //    manifest inventory while staying OFF GPU VRAM (`table2.rtx_ranks[*].exact_weight_bytes`
+        //    unchanged from `plan_fitq2_exact_coordinator_arenas`).
         write_mutated_manifest(&|doc| {
             let tensors = doc["tensors"].as_object_mut().unwrap();
-            let mut rec = tensors
-                .remove("model.language_model.norm.weight")
-                .expect("norm exact record");
+            let mut rec = tensors.remove(aux_base_name).unwrap();
             rec["layer"] = serde_json::json!(25);
             tensors.insert("custom.rank1_layer_aux.weight".into(), rec);
         })?;
         let catalog =
             Qwen4Fitq2Catalog::open(&CheckpointView::select(snap_dir.path(), CoreView::Original)?)?;
-        let embed_bytes = (catalog.geometry.vocab_size * catalog.geometry.hidden * 2) as u64;
-        let norm_bytes = (catalog.geometry.hidden * 2) as u64;
-        assert_eq!(catalog.exact_non_layer_bytes, embed_bytes);
-        assert_eq!(catalog.exact_layer_bytes[25], 2 * norm_bytes);
+        assert_eq!(catalog.exact_non_layer_bytes, base_catalog.exact_non_layer_bytes);
+        assert_eq!(catalog.exact_layer_bytes[1], base_catalog.exact_layer_bytes[1]);
+        assert_eq!(
+            catalog.exact_layer_bytes[25],
+            base_catalog.exact_layer_bytes[25] + aux_bytes
+        );
+        assert_eq!(
+            catalog.stored_exact_bytes,
+            base_catalog.stored_exact_bytes + aux_bytes
+        );
 
-        let topo2 = Qwen4Fitq2Topology::new(2, 0, 40, 40, 2048, 1, 64, MountMode::DirectMount)?;
         let table2 = Qwen4Fitq2MemoryTable::build(
             &catalog,
             &topo2,
@@ -4796,23 +5302,19 @@ mod tests {
         )?;
         assert_eq!(
             table2.rtx_ranks[0].exact_weight_bytes,
-            embed_bytes + 20 * norm_bytes,
-            "rank 0 must NOT absorb custom rank-1 exact record into non-layer bucket"
+            base_table2.rtx_ranks[0].exact_weight_bytes,
+            "unmounted custom exact record must not inflate rank 0 GPU exact arena"
         );
         assert_eq!(
             table2.rtx_ranks[1].exact_weight_bytes,
-            21 * norm_bytes,
-            "rank 1 must be charged for custom exact record with declared layer=25"
-        );
-        assert_eq!(
-            table2.rtx_ranks[0].exact_weight_bytes + table2.rtx_ranks[1].exact_weight_bytes,
-            catalog.stored_exact_bytes
+            base_table2.rtx_ranks[1].exact_weight_bytes,
+            "unmounted custom exact record must not inflate rank 1 GPU exact arena"
         );
 
-        // An understated rank-1 budget (omitting the non-layer-named rank-1 record) fails closed.
+        // An understated rank-1 budget (below GPU exact coordinator arena) still fails closed.
         let understated_budgets = [
             table2.rtx_ranks[0].weight_and_workspace_lower_bound_bytes(),
-            table2.rtx_ranks[1].weight_and_workspace_lower_bound_bytes() - norm_bytes,
+            table2.rtx_ranks[1].weight_and_workspace_lower_bound_bytes() - hc_norm_bytes,
         ];
         assert!(
             table2
@@ -4825,25 +5327,32 @@ mod tests {
         //    `stored_inactive_bytes` and does not trip backbone range validation.
         write_mutated_manifest(&|doc| {
             let tensors = doc["tensors"].as_object_mut().unwrap();
-            let mut rec = tensors
-                .remove("model.language_model.norm.weight")
-                .expect("norm exact record");
+            let mut rec = tensors.remove(aux_base_name).unwrap();
             rec["layer"] = serde_json::json!(40);
-            tensors.insert("mtp.layers.0.input_layernorm.weight".into(), rec);
+            tensors.insert(
+                "mtp.layers.0.attn_hyper_connection.hc_norm.weight".into(),
+                rec,
+            );
         })?;
         let mtp_catalog =
             Qwen4Fitq2Catalog::open(&CheckpointView::select(snap_dir.path(), CoreView::Original)?)?;
-        assert_eq!(mtp_catalog.exact_non_layer_bytes, embed_bytes);
-        assert!(mtp_catalog.stored_inactive_bytes >= norm_bytes);
+        assert_eq!(
+            mtp_catalog.exact_non_layer_bytes,
+            base_catalog.exact_non_layer_bytes
+        );
+        assert_eq!(
+            mtp_catalog.stored_inactive_bytes,
+            base_catalog.stored_inactive_bytes + aux_bytes
+        );
 
         // 3. Conflicting `record.layer` vs `model.layers.<idx>.*` name -> rejected fail-closed.
         write_mutated_manifest(&|doc| {
             let tensors = doc["tensors"].as_object_mut().unwrap();
             let mut rec = tensors
-                .remove("model.language_model.layers.25.input_layernorm.weight")
+                .remove(layer25_norm)
                 .expect("layer 25 exact record");
             rec["layer"] = serde_json::json!(5);
-            tensors.insert("model.layers.25.input_layernorm.weight".into(), rec);
+            tensors.insert("model.layers.25.attn_hyper_connection.hc_norm.weight".into(), rec);
         })?;
         let err = Qwen4Fitq2Catalog::open(&CheckpointView::select(
             snap_dir.path(),
@@ -4859,8 +5368,7 @@ mod tests {
         // 4. Conflicting `record.layer` vs `model.language_model.layers.<idx>.*` name -> rejected.
         write_mutated_manifest(&|doc| {
             let tensors = doc["tensors"].as_object_mut().unwrap();
-            tensors["model.language_model.layers.25.input_layernorm.weight"]["layer"] =
-                serde_json::json!(5);
+            tensors[layer25_norm]["layer"] = serde_json::json!(5);
         })?;
         let err = Qwen4Fitq2Catalog::open(&CheckpointView::select(
             snap_dir.path(),
@@ -4877,10 +5385,10 @@ mod tests {
         write_mutated_manifest(&|doc| {
             let tensors = doc["tensors"].as_object_mut().unwrap();
             let mut rec = tensors
-                .remove("model.language_model.layers.25.input_layernorm.weight")
+                .remove(layer25_norm)
                 .expect("layer 25 exact record");
             rec["layer"] = serde_json::json!(-1);
-            tensors.insert("model.layers.25.input_layernorm.weight".into(), rec);
+            tensors.insert("model.layers.25.attn_hyper_connection.hc_norm.weight".into(), rec);
         })?;
         let err = Qwen4Fitq2Catalog::open(&CheckpointView::select(
             snap_dir.path(),
@@ -4896,14 +5404,12 @@ mod tests {
         // 6. Out-of-range `record.layer >= num_hidden_layers` -> rejected fail-closed.
         for (tensor_name, bad_layer) in [
             ("custom.out_of_range.weight", 40i64),
-            ("model.layers.40.input_layernorm.weight", 40i64),
+            ("model.layers.40.attn_hyper_connection.hc_norm.weight", 40i64),
             ("custom.out_of_range.weight", 99i64),
         ] {
             write_mutated_manifest(&|doc| {
                 let tensors = doc["tensors"].as_object_mut().unwrap();
-                let mut rec = tensors
-                    .remove("model.language_model.norm.weight")
-                    .expect("norm exact record");
+                let mut rec = tensors.remove(aux_base_name).unwrap();
                 rec["layer"] = serde_json::json!(bad_layer);
                 tensors.insert(tensor_name.into(), rec);
             })?;
@@ -4922,7 +5428,7 @@ mod tests {
         // 7. Invalid negative `record.layer < -1` -> rejected fail-closed.
         write_mutated_manifest(&|doc| {
             let tensors = doc["tensors"].as_object_mut().unwrap();
-            tensors["model.language_model.norm.weight"]["layer"] = serde_json::json!(-2);
+            tensors[layer25_norm]["layer"] = serde_json::json!(-2);
         })?;
         let err = Qwen4Fitq2Catalog::open(&CheckpointView::select(
             snap_dir.path(),
@@ -4938,12 +5444,11 @@ mod tests {
         // 8. Overflowing decimal layer index in recognized layer prefix -> rejected fail-closed.
         write_mutated_manifest(&|doc| {
             let tensors = doc["tensors"].as_object_mut().unwrap();
-            let mut rec = tensors
-                .remove("model.language_model.norm.weight")
-                .expect("norm exact record");
+            let mut rec = tensors.remove(aux_base_name).unwrap();
             rec["layer"] = serde_json::json!(-1);
             tensors.insert(
-                "model.layers.99999999999999999999999999999.input_layernorm.weight".into(),
+                "model.layers.99999999999999999999999999999.attn_hyper_connection.hc_norm.weight"
+                    .into(),
                 rec,
             );
         })?;
