@@ -1008,6 +1008,7 @@ mod tests {
         ))?)?;
         for width in [1, 16, 63, 64, 128] {
             let ring = KvLayout::new(&cfg, 2, GLIMMER_DEFAULT_KV, width)?.ring;
+            assert_eq!(ring.step as usize, width as usize);
             let stride = ring.rows as usize;
             let mut records = vec![None; 2 * stride];
             let mut history = [Vec::new(), Vec::new()];
