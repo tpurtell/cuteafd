@@ -147,19 +147,463 @@ impl NativeSparkRoles {
     }
 }
 
+/// Native FITQ 2.0 routed-expert Spark worker source (Qwen4 MoE and NemoChonk).
+/// Reads directly from `fitq_manifest.json` + `.fitq` shards and stages via `#1061`
+/// into one `ArenaOwner::Fitq2` rank arena (`experts/spark-mount`).
+pub(super) struct Fitq2SparkSource {
+    pub family: &'static str,
+    pub view: cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+    pub geometry: cuteafd_core::ExpertGeometry,
+    /// Valid routed backbone layer/sublayer IDs -> FITQ 2.0 `layer_prefix`.
+    pub layer_prefixes: std::collections::BTreeMap<usize, String>,
+    /// Canonical ordered decoder tier markers (`[low, high]`).
+    pub tiers: Vec<usize>,
+    /// Supported Spark world counts (`1..=8`).
+    pub supported_worlds: Vec<usize>,
+    /// Pre-validated Qwen4 MoE catalog when `family == "qwen4_moe"`.
+    pub qwen4_catalog: Option<cuteafd_loader_qwen4::families::qwen4::fitq2::Qwen4Fitq2Catalog>,
+}
+
+impl Fitq2SparkSource {
+    pub(super) fn open(
+        view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+        family: &str,
+    ) -> Result<Self> {
+        use cuteafd_core::{ExpertActivation, ExpertGeometry};
+        use cuteafd_loader_io::{
+            formats::fitq2::{check_config, Kind},
+            Exl3Codebook,
+        };
+        use cuteafd_loader_placement::{
+            families::deepseek_v41::v41_exl3::{
+                decoder_family, V41Exl3Projection, V41Exl3ProjectionKind,
+            },
+            plan::checkpoint::CoreView,
+        };
+        use std::collections::BTreeMap;
+
+        let manifest = view
+            .fitq2()
+            .context("FITQ 2.0 Spark worker requires a FITQ 2.0 checkpoint view")?;
+        ensure!(
+            !view.is_mc() && view.mode() == CoreView::Original,
+            "FITQ 2.0 Spark worker requires original view without MC overlays, got {}",
+            view.mode().name()
+        );
+        let cfg_json = view.config()?;
+        check_config(&cfg_json)?;
+
+        match family {
+            "qwen4_moe" => {
+                let catalog =
+                    cuteafd_loader_qwen4::families::qwen4::fitq2::Qwen4Fitq2Catalog::open(view)?;
+                let cfg = &catalog.geometry;
+                let geometry = ExpertGeometry::QWEN4_MOE;
+                ensure!(
+                    geometry.hidden as usize == cfg.hidden
+                        && geometry.experts as usize == cfg.experts
+                        && geometry.topk as usize == cfg.topk
+                        && geometry.intermediate as usize == cfg.moe_intermediate
+                        && geometry.layers as usize == cfg.layers,
+                    "Qwen4 MoE FITQ 2.0 catalog geometry differs from ExpertGeometry::QWEN4_MOE"
+                );
+                let mut layer_prefixes = BTreeMap::new();
+                for (name, rec) in &manifest.records {
+                    if !matches!(rec.kind, Kind::Linear { .. }) {
+                        continue;
+                    }
+                    let Some((prefix, _)) = name.split_once(".experts.") else {
+                        continue;
+                    };
+                    if let Ok(cuteafd_loader_placement::V41Exl3Layer::Backbone(layer)) =
+                        crate::shared::experts::exl3::fitq2::parse_fitq2_layer_prefix(prefix)
+                    {
+                        if layer < cfg.layers {
+                            if let Some(prev) = layer_prefixes.insert(layer, prefix.to_owned()) {
+                                ensure!(
+                                    prev == prefix,
+                                    "Qwen4 MoE FITQ 2.0 layer {layer} has conflicting prefixes {prev:?} vs {prefix:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+                ensure!(
+                    layer_prefixes.len() == cfg.layers,
+                    "Qwen4 MoE FITQ 2.0 manifest routed prefixes cover {} of {} layers",
+                    layer_prefixes.len(),
+                    cfg.layers
+                );
+                let tiers = catalog.routed_pair.to_vec();
+                let supported_worlds =
+                    cuteafd_loader_qwen4::families::qwen4::fitq2::FITQ2_SPARK_WORLDS.to_vec();
+                Ok(Self {
+                    family: "qwen4_moe",
+                    view: view.clone(),
+                    geometry,
+                    layer_prefixes,
+                    tiers,
+                    supported_worlds,
+                    qwen4_catalog: Some(catalog),
+                })
+            }
+            "nemochonk" => {
+                let n_layers = cfg_json
+                    .get("n_layers")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .context("NemoChonk FITQ 2.0 config missing n_layers")?;
+                let moe = cfg_json
+                    .get("moe")
+                    .and_then(serde_json::Value::as_object)
+                    .context("NemoChonk FITQ 2.0 config missing moe object")?;
+                let req = |key: &str| -> Result<usize> {
+                    moe.get(key)
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|n| usize::try_from(n).ok())
+                        .with_context(|| format!("NemoChonk FITQ 2.0 config missing moe.{key}"))
+                };
+                let num_experts = req("num_experts")?;
+                let topk = req("num_experts_per_tok")?;
+                let latent = req("expert_latent_dim")?;
+                let inter = req("expert_hidden_dim")?;
+                ensure!(
+                    n_layers > 0 && num_experts > 0 && topk > 0 && latent > 0 && inter > 0,
+                    "NemoChonk FITQ 2.0 config has invalid zero MoE geometry"
+                );
+                let geometry = ExpertGeometry {
+                    hidden: u32::try_from(latent)?,
+                    experts: u32::try_from(num_experts)?,
+                    topk: u32::try_from(topk)?,
+                    intermediate: u32::try_from(inter)?,
+                    layers: u32::try_from(n_layers)?,
+                    activation: ExpertActivation::ClampedRelu2,
+                };
+                ensure!(
+                    geometry.same_shape(&ExpertGeometry::NEMOCHONK_NANO)
+                        || geometry.same_shape(&ExpertGeometry::NEMOCHONK_FLASH),
+                    "NemoChonk FITQ 2.0 Spark worker requires Nano or Flash geometry, got {geometry:?}"
+                );
+                let mut layer_prefixes = BTreeMap::new();
+                let mut counts_by_sub: BTreeMap<usize, usize> = BTreeMap::new();
+                let mut projections = BTreeMap::new();
+                for (name, rec) in &manifest.records {
+                    let Some(rest) = name.strip_prefix("layers.") else {
+                        continue;
+                    };
+                    let Some((sub_str, tail)) = rest.split_once(".experts.") else {
+                        continue;
+                    };
+                    let sub: usize = sub_str.parse().with_context(|| {
+                        format!("NemoChonk FITQ 2.0 invalid routed sublayer in {name:?}")
+                    })?;
+                    ensure!(
+                        sub < n_layers,
+                        "NemoChonk FITQ 2.0 routed sublayer {sub} >= n_layers {n_layers}"
+                    );
+                    let Some((exp_str, leaf)) = tail.split_once('.') else {
+                        anyhow::bail!("NemoChonk FITQ 2.0 malformed routed tensor name {name:?}");
+                    };
+                    let exp: usize = exp_str.parse().with_context(|| {
+                        format!("NemoChonk FITQ 2.0 invalid expert index in {name:?}")
+                    })?;
+                    ensure!(
+                        exp < num_experts,
+                        "NemoChonk FITQ 2.0 routed expert {exp} >= num_experts {num_experts}"
+                    );
+                    let (kind, out_f, in_f) = match leaf {
+                        "w1.weight" => (V41Exl3ProjectionKind::Up, inter, latent),
+                        "w2.weight" => (V41Exl3ProjectionKind::Down, latent, inter),
+                        other => anyhow::bail!(
+                            "NemoChonk FITQ 2.0 unexpected routed projection leaf {other:?} in {name:?}"
+                        ),
+                    };
+                    let Kind::Linear { marker, .. } = rec.kind else {
+                        anyhow::bail!(
+                            "{name}: NemoChonk FITQ 2.0 routed expert forbids non-linear storage {:?}",
+                            rec.kind
+                        );
+                    };
+                    ensure!(
+                        rec.shape == [out_f, in_f],
+                        "{name}: NemoChonk FITQ 2.0 routed shape {:?} != [{out_f}, {in_f}]",
+                        rec.shape
+                    );
+                    let bits = marker as usize;
+                    ensure!(
+                        Exl3Codebook::FitqF32.supports_routed_code(bits),
+                        "{name}: unsupported NemoChonk FITQ 2.0 routed marker {marker}"
+                    );
+                    layer_prefixes.insert(sub, format!("layers.{sub}"));
+                    *counts_by_sub.entry(sub).or_default() += 1;
+                    let stem = name.strip_suffix(".weight").unwrap_or(name).to_owned();
+                    projections.insert(
+                        stem.clone(),
+                        V41Exl3Projection {
+                            name: stem,
+                            kind,
+                            codebook: Exl3Codebook::FitqF32,
+                            bits,
+                            input_features: in_f,
+                            output_features: out_f,
+                        },
+                    );
+                }
+                ensure!(
+                    !layer_prefixes.is_empty(),
+                    "NemoChonk FITQ 2.0 manifest contains zero routed MoE sublayers"
+                );
+                let expected_per_sub = num_experts
+                    .checked_mul(2)
+                    .context("NemoChonk FITQ 2.0 expert projection count overflow")?;
+                for (&sub, &count) in &counts_by_sub {
+                    ensure!(
+                        count == expected_per_sub,
+                        "NemoChonk FITQ 2.0 sublayer {sub} has {count} routed projections, expected {expected_per_sub}"
+                    );
+                }
+                let tiers = decoder_family(&projections)?;
+                let h128_blocks = inter / 128;
+                let supported_worlds: Vec<usize> = (1..=8)
+                    .filter(|&w| h128_blocks > 0 && h128_blocks % w == 0)
+                    .collect();
+                ensure!(
+                    !supported_worlds.is_empty(),
+                    "NemoChonk FITQ 2.0 intermediate {inter} has no even H128 Spark world"
+                );
+                Ok(Self {
+                    family: "nemochonk",
+                    view: view.clone(),
+                    geometry,
+                    layer_prefixes,
+                    tiers,
+                    supported_worlds,
+                    qwen4_catalog: None,
+                })
+            }
+            other => anyhow::bail!(
+                "native FITQ 2.0 Spark expert worker does not support family {other:?} \
+                 (supported: qwen4_moe, nemochonk)"
+            ),
+        }
+    }
+
+    /// `(ep_groups, routed_tp)` split for `world` Spark ranks.
+    pub(super) fn ep_tp(&self, world: usize) -> Result<(usize, usize)> {
+        ensure!(
+            self.supported_worlds.contains(&world),
+            "{} native FITQ 2.0 Spark worker does not support world={world} (supported: {:?})",
+            self.family,
+            self.supported_worlds
+        );
+        if self.family == "qwen4_moe" && world == 8 {
+            Ok((2, 4))
+        } else {
+            Ok((1, world))
+        }
+    }
+
+    /// Resolve this rank's local SM121 FITQ 2.0 package layout directory (`tp{world}-rank{rank}`).
+    pub(super) fn package_directory(&self, config: &NativeExpertServiceConfig) -> Result<PathBuf> {
+        if let Some(dir) = &config.exl3_aot_dir {
+            return Ok(dir.clone());
+        }
+        let pkg_family = self.geometry.family().with_context(|| {
+            format!(
+                "{} FITQ 2.0 geometry {:?} has no registered EXL3 package family",
+                self.family, self.geometry
+            )
+        })?;
+        let pkg = crate::shared::experts::exl3::package_name_for(
+            pkg_family,
+            &self.tiers,
+            cuteafd_loader_io::Exl3Codebook::FitqF32,
+        );
+        let layout = format!("tp{}-rank{}", config.world, config.rank);
+        Ok(crate::shared::experts::exl3::aot_package_layout(
+            config.library.parent().unwrap_or(std::path::Path::new(".")),
+            &pkg,
+            &layout,
+        ))
+    }
+
+    /// Validate every required capacity manifest inside `directory` against SM121 `[12, 1]`,
+    /// Option-C `fitq2_routed_layout`, `fitq_srow_bytes == 4`, `output_dtype == "bf16"`, and
+    /// no row-addressed segments, returning the single consistent `ExpertTileOrder`.
+    pub(super) fn validate_package_and_tile_order(
+        &self,
+        config: &NativeExpertServiceConfig,
+        directory: &std::path::Path,
+    ) -> Result<cuteafd_loader_placement::formats::fitq2::ExpertTileOrder> {
+        use crate::shared::experts::exl3::{
+            execution::{Exl3Epilogue, Exl3Execution, Exl3RowPolicy},
+            worker::Exl3Worker,
+        };
+        use cuteafd_loader_io::Exl3Codebook;
+        use cuteafd_loader_placement::{
+            formats::fitq2::ExpertTileOrder, placement::rtx_onboard::routed_capacity_manifest,
+        };
+
+        let (ep_groups, routed_tp) = self.ep_tp(config.world)?;
+        let exports = config.exl3_exports(Exl3Codebook::FitqF32)?;
+        let prefill = config
+            .fitq_prefill
+            .context("FITQ 2.0 Spark worker requires coordinator-sealed FITQ prefill policy")?;
+        ensure!(
+            Exl3Worker::segments_directory(directory, Exl3Epilogue::Sum, exports.prefill).is_none(),
+            "FITQ 2.0 Spark rank {} package {} contains unsupported row-addressed segments; \
+             native Option-C FITQ 2.0 supports non-segment programs only",
+            config.rank,
+            directory.display()
+        );
+        let expected_output = if self.geometry.fp32_combined_reply() {
+            "fp32"
+        } else {
+            "bf16"
+        };
+        let row_policy = Exl3RowPolicy::for_geometry(self.geometry);
+        let caps = row_policy.capacities(config.capacity as usize)?;
+        ensure!(
+            !caps.is_empty(),
+            "FITQ 2.0 Spark worker resolved zero capacities for capacity={}",
+            config.capacity
+        );
+
+        let mut tile_order: Option<ExpertTileOrder> = None;
+        for cap in caps {
+            let meta = routed_capacity_manifest(directory, Exl3Codebook::FitqF32, cap, prefill)?;
+            let order = match meta.get("fitq2_routed_layout").and_then(serde_json::Value::as_str) {
+                Some("option_c_input_major") => ExpertTileOrder::InputMajor,
+                Some("option_c_n64_major") => ExpertTileOrder::N64Major,
+                other => anyhow::bail!(
+                    "FITQ 2.0 Spark rank {} m{cap} requires Option-C fitq2_routed_layout \
+                     (\"option_c_input_major\" or \"option_c_n64_major\"), got {other:?}",
+                    config.rank
+                ),
+            };
+            if let Some(prev) = tile_order {
+                ensure!(
+                    prev == order,
+                    "FITQ 2.0 Spark rank {} m{cap} Option-C tile order {order:?} disagrees with {prev:?}",
+                    config.rank
+                );
+            } else {
+                tile_order = Some(order);
+            }
+            Exl3Execution::validate_fitq2_manifest(
+                &meta,
+                self.geometry,
+                cap,
+                routed_tp,
+                ep_groups,
+                order,
+                [12, 1],
+            )?;
+            ensure!(
+                meta.get("output_dtype").and_then(serde_json::Value::as_str)
+                    == Some(expected_output),
+                "FITQ 2.0 Spark rank {} m{cap} output_dtype={:?}; expected {expected_output:?}",
+                config.rank,
+                meta.get("output_dtype")
+            );
+        }
+        tile_order.context("FITQ 2.0 Spark package resolved no tile order")
+    }
+
+    /// Build `#1061` [`RoutedLayerStaging`] descriptors and validated [`Fitq2RankPlan`]
+    /// (`other_bytes == 0`) for this worker's selected layers.
+    pub(super) fn plan_rank_staging(
+        &self,
+        config: &NativeExpertServiceConfig,
+        tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+    ) -> Result<(
+        Vec<(usize, cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging)>,
+        crate::shared::memory::push_exl3::Fitq2RankPlan,
+    )> {
+        let (ep_groups, routed_tp) = self.ep_tp(config.world)?;
+        let ep_rank = config.rank / routed_tp;
+        let tp_rank = config.rank % routed_tp;
+        let prefill = config
+            .fitq_prefill
+            .context("FITQ 2.0 Spark worker requires coordinator-sealed FITQ prefill policy")?;
+        let a8 = prefill.routed();
+        let layers = config.resident_layers(self.geometry.layers as usize)?;
+        ensure!(
+            !layers.is_empty(),
+            "FITQ 2.0 Spark worker has no selected layers to stage"
+        );
+        let mut owned_plans = Vec::with_capacity(layers.len());
+        for &layer in &layers {
+            let prefix = self.layer_prefixes.get(&layer).with_context(|| {
+                format!(
+                    "{} FITQ 2.0 Spark worker selected non-routed layer {layer}",
+                    self.family
+                )
+            })?;
+            let staged = if let Some(catalog) = &self.qwen4_catalog {
+                let width = self.geometry.intermediate as usize / routed_tp;
+                let expert_count = self.geometry.experts as usize / ep_groups;
+                let part = cuteafd_loader_qwen4::families::qwen4::fitq2::Qwen4Fitq2RankPartition {
+                    rank: config.rank,
+                    ep_world: ep_groups,
+                    ep_rank,
+                    tp_world: routed_tp,
+                    tp_rank,
+                    width,
+                    intermediate_start: tp_rank * width,
+                    expert_count,
+                    expert_start: ep_rank * expert_count,
+                    layout_name: format!("tp{}-rank{}", config.world, config.rank),
+                };
+                cuteafd_loader_qwen4::families::qwen4::fitq2::plan_qwen4_routed_layer_staging(
+                    &self.view, catalog, layer, &part, true, a8, tile_order,
+                )?
+            } else {
+                cuteafd_loader_placement::formats::fitq2::plan_routed_layer_staging_ep(
+                    &self.view,
+                    prefix,
+                    routed_tp,
+                    tp_rank,
+                    ep_groups,
+                    ep_rank,
+                    true,
+                    a8,
+                    tile_order,
+                )?
+            };
+            owned_plans.push((layer, staged));
+        }
+        let plan_refs: Vec<(usize, &_)> = owned_plans.iter().map(|(l, p)| (*l, p)).collect();
+        let rank_plan = crate::shared::memory::push_exl3::Fitq2RankPlan::new(
+            &plan_refs,
+            config.world,
+            config.rank,
+            self.geometry.experts as usize,
+            config.device_budget,
+        )?;
+        Ok((owned_plans, rank_plan))
+    }
+}
+
 /// Where a Spark worker reads its routed experts from.
 pub(super) enum Experts {
     /// Every catalog-backed format: EXL3, FP8, EXLR8 and native MXFP4/NVFP4.
     Catalog(OfficialV41Catalog),
     /// Qwen4 MoE's own unit-major FP8 inventory. It has no expert catalog.
     Qwen4Moe(cuteafd_loader_qwen4::placement::families::qwen4::moe_experts::mount::ExpertSources),
+    /// Native FITQ 2.0 checkpoints (`fitq_manifest.json` + `.fitq` shards, Qwen4 MoE & NemoChonk).
+    Fitq2(Fitq2SparkSource),
 }
 
 impl Experts {
-    /// The detected family selects the source; only the official Qwen4 MoE FP8 publication
-    /// starts without a catalog (its MC EXL3 quants read theirs, #614).
+    /// The detected family selects the source; native FITQ 2.0 reads `fitq_manifest.json`
+    /// directly, while official Qwen4 MoE FP8 opens its unit-major inventory (its MC EXL3
+    /// quants read their catalog, #614).
     fn open(config: &NativeExpertServiceConfig, view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
         family: &str) -> Result<Self> {
+        if view.fitq2().is_some() {
+            return Ok(Self::Fitq2(Fitq2SparkSource::open(view, family)?));
+        }
         let mut catalog = match family {
             "qwen4_moe" if cuteafd_loader_qwen4::families::qwen4::moe_fp8::Qwen4MoeFp8::publication(&view.config()?)?
                 == cuteafd_loader_qwen4::families::qwen4::moe_fp8::Publication::Exl3 =>
@@ -186,7 +630,7 @@ impl Experts {
     fn catalog(&self) -> Option<&OfficialV41Catalog> {
         match self {
             Self::Catalog(catalog) => Some(catalog),
-            Self::Qwen4Moe(_) => None,
+            Self::Qwen4Moe(_) | Self::Fitq2(_) => None,
         }
     }
 
@@ -194,6 +638,7 @@ impl Experts {
         match self {
             Self::Catalog(catalog) => catalog.routed_experts().geometry(),
             Self::Qwen4Moe(_) => Ok(cuteafd_core::ExpertGeometry::QWEN4_MOE),
+            Self::Fitq2(source) => Ok(source.geometry),
         }
     }
 
@@ -204,6 +649,11 @@ impl Experts {
             // Every rank derives its own unit map (`ExpertHome::Spark`, 1..=8 ranks).
             Self::Qwen4Moe(_) => {
                 ensure!((1..=8).contains(&world.topology().world_size()), "Qwen4 MoE Spark experts need 1..=8 ranks");
+                Ok(())
+            }
+            Self::Fitq2(source) => {
+                let size = world.topology().world_size();
+                let _ = source.ep_tp(size)?;
                 Ok(())
             }
         }
@@ -231,6 +681,53 @@ impl Experts {
                     "Spark worker rank/world differs from its declared topology");
                 ensure!(config.exlr8_prefill_activations == crate::shared::experts::exlr8::Exlr8PrefillActivations::A16,
                     "EXLR8 prefill activations require an EXLR8 checkpoint");
+                Ok(())
+            }
+            Self::Fitq2(source) => {
+                let layers = selection.layers();
+                for &layer in &layers {
+                    ensure!(
+                        source.layer_prefixes.contains_key(&layer),
+                        "{} FITQ 2.0 Spark worker selection layer {layer} is not a routed backbone layer",
+                        source.family
+                    );
+                }
+                local::apply_worker_selection(
+                    config,
+                    selection,
+                    0,
+                    source.geometry.layers as usize,
+                )?;
+                let world = config.spark_world()?;
+                self.require_wire(world)?;
+                ensure!(
+                    config.world == world.topology().world_size() && config.rank < config.world,
+                    "Spark worker rank/world differs from its declared topology"
+                );
+                ensure!(
+                    config.exlr8_manifest.is_none()
+                        && config.exlr8_prefill_activations
+                            == crate::shared::experts::exlr8::Exlr8PrefillActivations::A16,
+                    "FITQ 2.0 Spark worker forbids EXLR8 options"
+                );
+                if !layers.is_empty() {
+                    let prefill = config.fitq_prefill.context(
+                        "FITQ 2.0 Spark selection must seal FITQ routed prefill policy",
+                    )?;
+                    if prefill.routed() {
+                        ensure!(
+                            source.family != "nemochonk",
+                            "NemoChonk native FITQ 2.0 routed experts run A16 only; refusing A8 prefill"
+                        );
+                        source
+                            .view
+                            .fitq2()
+                            .context("FITQ 2.0 manifest missing")?
+                            .a8
+                            .require_a8()
+                            .context("FITQ 2.0 Spark A8 prefill rejected by checkpoint manifest")?;
+                    }
+                }
                 Ok(())
             }
         }
@@ -2271,4 +2768,413 @@ pub fn assert_push_peak(resident: usize, validation: usize, scratch: usize,
     check_worker_peaks(0, LoadPath::Push, peak, 0, peak)?;
     assert!(check_worker_peaks(0, LoadPath::Push, peak, 0, peak - 1).is_err());
     Ok(())
+}
+
+#[cfg(test)]
+mod fitq2_service_tests {
+    use super::*;
+    use cuteafd_core::{ExpertActivation, ExpertGeometry, Exl3RowPolicy, SparkEndpoint, SparkIngress};
+    use cuteafd_loader_io::{
+        formats::exl3_storage::{FITQ_Q2K3P5, FITQ_Q3K2P5},
+        Exl3Codebook,
+    };
+    use cuteafd_loader_placement::plan::{
+        checkpoint::{CheckpointView, CoreView},
+        fitq_prefill::Policy,
+    };
+    use cuteafd_transport::worker_selection::{ModelAdmission, WorkerIdentity, WorkerSelection};
+
+    fn test_service_config(
+        snapshot: PathBuf,
+        library: PathBuf,
+        exl3_aot_dir: Option<PathBuf>,
+        world: usize,
+        rank: usize,
+    ) -> Result<NativeExpertServiceConfig> {
+        Ok(NativeExpertServiceConfig {
+            attention: crate::cli::CoreViewArgs {
+                core_view: CoreView::Original,
+                ..Default::default()
+            },
+            encoder: None,
+            audio_encoder: None,
+            library,
+            exl3_aot_dir,
+            exl3_schedule: crate::shared::experts::exl3::execution::Exl3Schedule::Default,
+            fitq_prefill: None,
+            fp8_package: None,
+            snapshot,
+            exlr8_manifest: None,
+            exlr8_prefill_activations: crate::shared::experts::exlr8::Exlr8PrefillActivations::A16,
+            rank,
+            world,
+            model_admission: None,
+            selected_layers: None,
+            capacity: 64,
+            device_budget: 128usize << 30,
+            max_frame_bytes: 0,
+            rdma_endpoints: 0,
+            declared_world: crate::shared::spark_topology::world(world)?,
+            native_spark_roles: NativeSparkRoles::None,
+            bf16_ingress: true,
+            ergo_replies: None,
+        })
+    }
+
+    fn write_sm121_fitq2_manifests(
+        dir: &std::path::Path,
+        geometry: ExpertGeometry,
+        tiers: &[usize],
+        intermediate: usize,
+        experts: usize,
+        srow_bytes: u64,
+        compute: [u64; 2],
+        tile_order: &str,
+    ) -> Result<()> {
+        let caps = Exl3RowPolicy::for_geometry(geometry).capacities(64)?;
+        let activation = match geometry.activation {
+            ExpertActivation::SiluUnclamped => "silu",
+            ExpertActivation::ClampedRelu2 => "clamped_relu2",
+            _ => "silu",
+        };
+        for cap in caps {
+            let cap_dir = dir.join(format!("m{cap}"));
+            std::fs::create_dir_all(&cap_dir)?;
+            let routed = cap as usize * geometry.topk as usize;
+            let hidden = geometry.hidden as usize;
+            let doc = serde_json::json!({
+                "schema": "cuteafd.v41-exl3-aot.v1",
+                "sparkinfer_revision": "test-rev",
+                "compute": compute,
+                "sms": 48,
+                "capacity": cap,
+                "decode_capacity": cap <= crate::shared::experts::exl3::execution::Exl3Prefill::DECODE_ROWS,
+                "hidden": hidden,
+                "intermediate": intermediate,
+                "experts": experts,
+                "top_k": geometry.topk,
+                "output_dtype": "bf16",
+                "activation": activation,
+                "codebook": "fitq",
+                "fitq_srow_bytes": srow_bytes,
+                "fitq2_routed_layout": tile_order,
+                "bits": tiers,
+                "swiglu_limit": geometry.swiglu_limit(),
+                "direct": false,
+                "route_block": 8,
+                "tile": [64, 256, 64, 256],
+                "blocks_per_sm": 1,
+                "trellis_lut": { "file": "trellis_lut.bin", "bytes": 4096, "sha256": "00" },
+                "objects": [
+                    { "label": "v41_exl3_core", "pointer_slots": ["up_suh_ptr"], "scalar_slots": ["active_m"] },
+                    { "label": "v41_exl3_sum", "pointer_slots": ["fc2_ptr", "output_ptr"], "scalar_slots": ["active_m"] }
+                ],
+                "buffers": {
+                    "fc2": { "bytes": routed * hidden * 2, "dtype": "torch.float16", "allocation": "fc2", "zero_on_create": false },
+                    "output": { "bytes": cap as usize * hidden * 2, "dtype": "torch.bfloat16", "allocation": "output", "zero_on_create": false },
+                    "workspace": { "bytes": 1024, "dtype": "torch.int32", "allocation": "workspace", "zero_on_create": true }
+                }
+            });
+            std::fs::write(cap_dir.join("v41_exl3.json"), serde_json::to_vec_pretty(&doc)?)?;
+        }
+        Ok(())
+    }
+
+    fn write_nemochonk_nano_fitq2_snapshot(dir: &std::path::Path) -> Result<()> {
+        use cuteafd_loader_io::formats::fitq2::fixture::{
+            generate_custom_checkpoint, FixtureLinearSpec,
+        };
+        let geom = ExpertGeometry::NEMOCHONK_NANO;
+        let latent = geom.hidden as usize;
+        let inter = geom.intermediate as usize;
+        let experts = geom.experts as usize;
+        let mut linears = Vec::with_capacity(2 * experts * 2);
+        for sub in [1usize, 3usize] {
+            for e in 0..experts {
+                let code = if e % 2 == 0 { "fq2p5" } else { "fq3p5" };
+                linears.push(FixtureLinearSpec {
+                    record_name: format!("layers.{sub}.experts.{e}.w1.weight"),
+                    layer: sub as i64,
+                    role: "routed_up".into(),
+                    shape: [inter, latent],
+                    code: code.into(),
+                    sign_in: format!("s_{sub}_{e}_in"),
+                    shard: 0,
+                });
+                linears.push(FixtureLinearSpec {
+                    record_name: format!("layers.{sub}.experts.{e}.w2.weight"),
+                    layer: sub as i64,
+                    role: "routed_down".into(),
+                    shape: [latent, inter],
+                    code: code.into(),
+                    sign_in: format!("s_{sub}_{e}_mid"),
+                    shard: 0,
+                });
+            }
+        }
+        let mut signs = Vec::with_capacity(2 * experts * 2);
+        for sub in [1usize, 3usize] {
+            for e in 0..experts {
+                signs.push((format!("s_{sub}_{e}_in"), latent, sub as i64, 0usize));
+                signs.push((format!("s_{sub}_{e}_mid"), inter, sub as i64, 0usize));
+            }
+        }
+        let sign_refs: Vec<(&str, usize, i64, usize)> = signs
+            .iter()
+            .map(|(n, l, s, o)| (n.as_str(), *l, *s, *o))
+            .collect();
+        let _ = generate_custom_checkpoint(
+            dir,
+            1,
+            geom.layers as usize,
+            Some(Some(128)),
+            &sign_refs,
+            &linears,
+            &[],
+        );
+        let mut cfg: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
+        let obj = cfg.as_object_mut().context("config.json must be object")?;
+        obj.insert("n_layers".into(), serde_json::json!(geom.layers));
+        obj.insert("dim".into(), serde_json::json!(3072));
+        obj.insert("vocab_size".into(), serde_json::json!(131072));
+        obj.insert(
+            "moe".into(),
+            serde_json::json!({
+                "num_experts": experts,
+                "num_experts_per_tok": geom.topk,
+                "expert_latent_dim": latent,
+                "expert_hidden_dim": inter
+            }),
+        );
+        std::fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&cfg)?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn fitq2_spark_worker_opens_admits_and_plans_qwen4_and_nemochonk_and_fails_closed() -> Result<()>
+    {
+        use cuteafd_loader_qwen4::families::qwen4::fitq2::{
+            test_fixture::{write_qwen4_fitq2_snapshot, Qwen4Fitq2FixtureSpec},
+            QWEN4_FITQ2_3BPW_PAIR,
+        };
+
+        // 1. Qwen4 MoE native FITQ 2.0 (3bpw): open, require_wire, admit_selection, tp2 & tp8 EP2xTP4.
+        let q_dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(
+            q_dir.path(),
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let q_view = CheckpointView::select(q_dir.path(), CoreView::Original)?;
+        let q_lib = q_dir.path().join("libcuteafd_native.so");
+        let mut q_cfg2 = test_service_config(q_dir.path().to_path_buf(), q_lib.clone(), None, 2, 0)?;
+        let q_experts = Experts::open(&q_cfg2, &q_view, "qwen4_moe")?;
+        let Experts::Fitq2(q_src) = &q_experts else {
+            anyhow::bail!("expected Experts::Fitq2 for Qwen4 MoE FITQ 2.0");
+        };
+        assert_eq!(q_experts.geometry()?, ExpertGeometry::QWEN4_MOE);
+        assert_eq!(q_experts.native_spark_roles(), NativeSparkRoles::None);
+        assert_eq!(
+            q_experts.epilogue(),
+            crate::shared::experts::exl3::execution::Exl3Epilogue::Sum
+        );
+        for ok_w in [1usize, 2, 4, 8] {
+            q_experts.require_wire(crate::shared::spark_topology::world(ok_w)?)?;
+        }
+        for bad_w in [3usize, 5, 6, 7] {
+            assert!(q_experts.require_wire(crate::shared::spark_topology::world(bad_w)?).is_err());
+        }
+
+        let rings = cuteafd_loader_plan::plan::layout::configured_spark_rings()?;
+        let q_exec = cuteafd_core::SparkExecutions::admit(
+            &[64],
+            64,
+            64,
+            1,
+            &cuteafd_core::EXL3_CAPACITIES,
+        )?;
+        let q_model = ModelAdmission::new(
+            vec![SparkEndpoint {
+                ring_depth: None,
+                capacity: 64,
+                ingress: SparkIngress::Bf16,
+                partial_reply_bytes: None,
+            }],
+            rings,
+            q_exec,
+        )?;
+        let id2 = WorkerIdentity::from_view_programs(
+            &q_view,
+            ExpertGeometry::QWEN4_MOE,
+            crate::shared::spark_topology::world(2)?,
+            None,
+            None,
+        )?;
+        let sel2 = WorkerSelection::new(id2.clone(), &[0, 1])?
+            .with_model(q_model.clone())?
+            .with_fitq_prefill(Policy::Exact);
+        q_experts.admit_selection(&mut q_cfg2, &sel2)?;
+
+        // Missing sealed FITQ prefill fails closed.
+        let sel_no_prefill = WorkerSelection::new(id2.clone(), &[0])?.with_model(q_model.clone())?;
+        let mut q_cfg_bad = test_service_config(q_dir.path().to_path_buf(), q_lib.clone(), None, 2, 0)?;
+        assert!(q_experts.admit_selection(&mut q_cfg_bad, &sel_no_prefill).is_err());
+
+        // Invalid layer ID fails closed at selection construction.
+        assert!(WorkerSelection::new(id2, &[40]).is_err());
+
+        // Validate SM121 tp2-rank0 package and stage layers with other_bytes == 0.
+        let tp2_dir = q_src.package_directory(&q_cfg2)?;
+        assert!(tp2_dir.ends_with("exl3/exl3-qwen4moe-kq3k2p5q2k3p5-fitq/tp2-rank0"));
+        write_sm121_fitq2_manifests(
+            &tp2_dir,
+            ExpertGeometry::QWEN4_MOE,
+            &[FITQ_Q3K2P5, FITQ_Q2K3P5],
+            256,
+            256,
+            4,
+            [12, 1],
+            "option_c_input_major",
+        )?;
+        let order2 = q_src.validate_package_and_tile_order(&q_cfg2, &tp2_dir)?;
+        let (staged2, plan2) = q_src.plan_rank_staging(&q_cfg2, order2)?;
+        assert_eq!(staged2.len(), 2);
+        assert_eq!(plan2.routed_tp, 2);
+        assert_eq!(plan2.ep_groups, 1);
+        assert!(plan2.resident_bytes > 0);
+
+        // Validate SM121 tp8-rank5 (EP2 x TP4: ep_rank=1, tp_rank=1, experts=128, width=128).
+        let mut q_cfg8 = test_service_config(q_dir.path().to_path_buf(), q_lib.clone(), None, 8, 5)?;
+        let id8 = WorkerIdentity::from_view_programs(
+            &q_view,
+            ExpertGeometry::QWEN4_MOE,
+            crate::shared::spark_topology::world(8)?,
+            None,
+            None,
+        )?;
+        let sel8 = WorkerSelection::new(id8, &[0, 1])?
+            .with_model(q_model)?
+            .with_fitq_prefill(Policy::Exact);
+        q_experts.admit_selection(&mut q_cfg8, &sel8)?;
+        let tp8_dir = q_src.package_directory(&q_cfg8)?;
+        assert!(tp8_dir.ends_with("exl3/exl3-qwen4moe-kq3k2p5q2k3p5-fitq/tp8-rank5"));
+        write_sm121_fitq2_manifests(
+            &tp8_dir,
+            ExpertGeometry::QWEN4_MOE,
+            &[FITQ_Q3K2P5, FITQ_Q2K3P5],
+            128,
+            128,
+            4,
+            [12, 1],
+            "option_c_input_major",
+        )?;
+        let order8 = q_src.validate_package_and_tile_order(&q_cfg8, &tp8_dir)?;
+        let (staged8, plan8) = q_src.plan_rank_staging(&q_cfg8, order8)?;
+        assert_eq!(staged8.len(), 2);
+        assert_eq!((plan8.ep_groups, plan8.routed_tp), (2, 4));
+        assert!(plan8.resident_bytes < plan2.resident_bytes);
+
+        // Tampered pre-C5/C6 srow=2 or SM120 compute=[12,0] or segments dir MUST fail closed.
+        let bad_pkg = tempfile::tempdir()?;
+        write_sm121_fitq2_manifests(
+            bad_pkg.path(),
+            ExpertGeometry::QWEN4_MOE,
+            &[FITQ_Q3K2P5, FITQ_Q2K3P5],
+            256,
+            256,
+            2,
+            [12, 1],
+            "option_c_input_major",
+        )?;
+        assert!(q_src.validate_package_and_tile_order(&q_cfg2, bad_pkg.path()).is_err());
+
+        let sm120_pkg = tempfile::tempdir()?;
+        write_sm121_fitq2_manifests(
+            sm120_pkg.path(),
+            ExpertGeometry::QWEN4_MOE,
+            &[FITQ_Q3K2P5, FITQ_Q2K3P5],
+            256,
+            256,
+            4,
+            [12, 0],
+            "option_c_input_major",
+        )?;
+        assert!(q_src.validate_package_and_tile_order(&q_cfg2, sm120_pkg.path()).is_err());
+
+        let seg_dir = tp2_dir.join(format!("m{}-segments", cuteafd_core::spark_executions::SEGMENT_MAX_ROWS));
+        std::fs::create_dir_all(&seg_dir)?;
+        std::fs::write(seg_dir.join("v41_exl3.json"), b"{}")?;
+        assert!(q_src.validate_package_and_tile_order(&q_cfg2, &tp2_dir).is_err());
+
+        // 2. NemoChonk Nano native FITQ 2.0: sparse sublayers [1, 3], A16-only, fail-closed on non-MoE sublayer & A8.
+        let n_dir = tempfile::tempdir()?;
+        write_nemochonk_nano_fitq2_snapshot(n_dir.path())?;
+        let n_view = CheckpointView::select(n_dir.path(), CoreView::Original)?;
+        let n_lib = n_dir.path().join("libcuteafd_native.so");
+        let mut n_cfg = test_service_config(n_dir.path().to_path_buf(), n_lib, None, 2, 0)?;
+        let n_experts = Experts::open(&n_cfg, &n_view, "nemochonk")?;
+        let Experts::Fitq2(n_src) = &n_experts else {
+            anyhow::bail!("expected Experts::Fitq2 for NemoChonk FITQ 2.0");
+        };
+        assert_eq!(n_experts.geometry()?, ExpertGeometry::NEMOCHONK_NANO);
+        let n_exec = cuteafd_core::SparkExecutions::admit(
+            &[64],
+            64,
+            64,
+            1,
+            &cuteafd_core::EXL3_CAPACITIES,
+        )?;
+        let n_model = ModelAdmission::new(
+            vec![SparkEndpoint {
+                ring_depth: None,
+                capacity: 64,
+                ingress: SparkIngress::Bf16,
+                partial_reply_bytes: None,
+            }],
+            rings,
+            n_exec,
+        )?;
+        let n_id = WorkerIdentity::from_view_programs(
+            &n_view,
+            ExpertGeometry::NEMOCHONK_NANO,
+            crate::shared::spark_topology::world(2)?,
+            None,
+            None,
+        )?;
+        let n_sel = WorkerSelection::new(n_id.clone(), &[1, 3])?
+            .with_model(n_model.clone())?
+            .with_fitq_prefill(Policy::Exact);
+        n_experts.admit_selection(&mut n_cfg, &n_sel)?;
+        // Non-MoE sublayer 0 and forced Int8 must both fail closed.
+        let n_sel_bad_sub = WorkerSelection::new(n_id.clone(), &[0])?
+            .with_model(n_model.clone())?
+            .with_fitq_prefill(Policy::Exact);
+        assert!(n_experts.admit_selection(&mut n_cfg.clone(), &n_sel_bad_sub).is_err());
+        let n_sel_a8 = WorkerSelection::new(n_id, &[1])?
+            .with_model(n_model)?
+            .with_fitq_prefill(Policy::Int8);
+        assert!(n_experts.admit_selection(&mut n_cfg.clone(), &n_sel_a8).is_err());
+
+        let n_pkg_dir = n_src.package_directory(&n_cfg)?;
+        assert!(n_pkg_dir.ends_with("exl3/exl3-nemochonk_nano-kq3k2p5q2k3p5-fitq/tp2-rank0"));
+        write_sm121_fitq2_manifests(
+            &n_pkg_dir,
+            ExpertGeometry::NEMOCHONK_NANO,
+            &[FITQ_Q3K2P5, FITQ_Q2K3P5],
+            (ExpertGeometry::NEMOCHONK_NANO.intermediate as usize) / 2,
+            ExpertGeometry::NEMOCHONK_NANO.experts as usize,
+            4,
+            [12, 1],
+            "option_c_input_major",
+        )?;
+        let n_order = n_src.validate_package_and_tile_order(&n_cfg, &n_pkg_dir)?;
+        let (n_staged, n_plan) = n_src.plan_rank_staging(&n_cfg, n_order)?;
+        assert_eq!(n_staged.len(), 2);
+        assert!(n_plan.resident_bytes > 0);
+        assert_eq!(Exl3Codebook::FitqF32.marker(), "fitq");
+
+        // 3. Unsupported family with FITQ 2.0 manifest fails closed in Experts::open.
+        assert!(Experts::open(&q_cfg2, &q_view, "unknown_family").is_err());
+        Ok(())
+    }
 }

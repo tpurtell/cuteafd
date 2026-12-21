@@ -18,7 +18,7 @@ use crate::{
     families::qwen4::{
         core::expected as keep_list_expected,
         core_admission::stem_layer,
-        Qwen4Config,
+        Qwen4Attention, Qwen4Config,
     },
     placement::families::qwen4::moe_plan::{is_public_rht128_i4mr, MountMode},
     serving_capacity::{
@@ -57,7 +57,7 @@ use cuteafd_loader_placement::{
         inventory::loaded_code_allowance, reserve, ArchContext, AttentionPlacement, Onboard,
     },
     plan::{
-        checkpoint::{CheckpointView, CoreView},
+        checkpoint::{Checkpoint, CheckpointView, CoreView},
         fitq_prefill::{Policy, Request},
     },
     serving_capacity::{
@@ -67,9 +67,13 @@ use cuteafd_loader_placement::{
     },
 };
 use cuteafd_loader_plan::plan::{
-    family::{Hint, RuntimeStatus},
-    fitq2::{ExecutablePlan, Fitq2PlanContext},
+    family::{ExpertContract, Hint, RuntimeStatus},
+    fitq2::{ExecutableDeployment, ExecutablePlan, Fitq2PlanContext},
     layout::LayoutOptions,
+    spec::{
+        AttentionKind, FfnKind, LayerSpec, MappedTableSpec, ModelSpec, MoeSpec, RopeSpec,
+        SpeculatorSpec,
+    },
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1435,6 +1439,96 @@ fn core_format_label(catalog: &Qwen4Fitq2Catalog) -> String {
     "fitq2-dense".into()
 }
 
+fn qwen4_fitq2_model_spec(cfg: &Qwen4Config, checkpoint: &Checkpoint) -> ModelSpec {
+    let layers = (0..cfg.layers)
+        .map(|layer| match cfg.attention[layer] {
+            Qwen4Attention::Gdn => LayerSpec {
+                attention: AttentionKind::GatedDeltaNet,
+                ffn: FfnKind::Moe,
+                rope: None,
+            },
+            Qwen4Attention::Full => LayerSpec {
+                attention: AttentionKind::Gqa {
+                    heads: cfg.heads,
+                    kv_heads: cfg.kv_heads,
+                    head_dim: cfg.head_dim,
+                },
+                ffn: FfnKind::Moe,
+                rope: Some(RopeSpec {
+                    dims: cfg.rope_dim,
+                    theta: cfg.rope_theta,
+                }),
+            },
+        })
+        .collect();
+    ModelSpec {
+        family: "qwen4_moe",
+        architecture: checkpoint.architectures().first().cloned().unwrap_or_default(),
+        hidden: cfg.hidden,
+        vocab: cfg.vocab_size,
+        layers,
+        moe: Some(MoeSpec {
+            experts: cfg.experts,
+            top_k: cfg.topk,
+            intermediate: cfg.moe_intermediate,
+            shared_experts: 1,
+            shared_intermediate: cfg.shared_intermediate,
+            scoring: "softmax".into(),
+            routed_scaling: None,
+            groups: None,
+        }),
+        speculator: (cfg.mtp_layers > 0).then_some(SpeculatorSpec::NativeMtp {
+            layers: cfg.mtp_layers,
+        }),
+        tables: vec![MappedTableSpec {
+            name: "ple-ngram".into(),
+            layers: cfg.ple_layers.clone(),
+        }],
+        vision: checkpoint.config.get("vision_config").is_some(),
+        notes: vec![format!(
+            "hyper-connections {} (low rank {}), indexer budget {}; routed experts native FITQ 2.0 \
+             (fitq_manifest.json, single fq6/plain8 core, rot_in=rot_out=128, FP32 row scales)",
+            cfg.hc_count, cfg.hc_lowrank, cfg.index_budget
+        )],
+    }
+}
+
+fn qwen4_fitq2_deployment(
+    catalog: &Qwen4Fitq2Catalog,
+    checkpoint: &Checkpoint,
+    prefill_unit_rows: u64,
+    prefill_waves: u64,
+    prefill_span_rows: u64,
+    onboard_layers: usize,
+    sparks: usize,
+) -> ExecutableDeployment {
+    let solved_spark_expert_layers = if sparks > 0 {
+        (onboard_layers..catalog.geometry.layers)
+            .map(|l| l as u32)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let has_remote_experts = !solved_spark_expert_layers.is_empty();
+    ExecutableDeployment {
+        prefill_unit_rows: Some(prefill_unit_rows),
+        prefill_waves: Some(prefill_waves),
+        prefill_span_rows: Some(prefill_span_rows),
+        prefill_reserve_rows: Some(prefill_span_rows),
+        prefill_transports: Some(u64::from(has_remote_experts)),
+        onboard_layers: Some(onboard_layers),
+        solved_spark_expert_layers: Some(solved_spark_expert_layers),
+        experts: Some(ExpertContract {
+            package: catalog.planner_package_key(),
+            block: 128,
+            spark_worlds: FITQ2_SPARK_WORLDS.to_vec(),
+            local: Ok("serve-qwen4 (native FITQ 2.0 Option-C RTX executor)".into()),
+        }),
+        spec: Some(qwen4_fitq2_model_spec(&catalog.geometry, checkpoint)),
+        speculator: None,
+    }
+}
+
 /// Resolve `Family::fitq2_executable_plan` for `Qwen4Moe` (`#930` Part 2).
 ///
 /// - Returns `Ok(None)` for incomplete/minimal inventory fixtures (preserving
@@ -1507,6 +1601,7 @@ pub fn executable_plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePl
         });
         let staging =
             Qwen4Fitq2StagingPlan::build(ctx.view, &catalog, &topology, None, prefill, tile_order)?;
+        let span_rows = (prefill_rows as u64).saturating_mul(prefill_waves as u64);
         return Ok(Some(ExecutablePlan {
             runtime: RuntimeStatus::Planned,
             accounting: staging.accounting,
@@ -1525,6 +1620,15 @@ pub fn executable_plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePl
                     catalog.package_name()
                 ),
             }],
+            deployment: qwen4_fitq2_deployment(
+                &catalog,
+                ctx.input.checkpoint(),
+                prefill_rows as u64,
+                prefill_waves as u64,
+                span_rows,
+                onboard,
+                sparks,
+            ),
         }));
     };
 
@@ -1606,6 +1710,15 @@ pub fn executable_plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePl
             placement_supported: false,
             fits: false,
             hints: vec![Hint { what, how }],
+            deployment: qwen4_fitq2_deployment(
+                &catalog,
+                ctx.input.checkpoint(),
+                resolved_prefill_shape.unit_rows,
+                resolved_prefill_shape.waves,
+                resolved_prefill_shape.span_rows,
+                onboard_layers,
+                sparks,
+            ),
         }))
     };
 
@@ -1729,6 +1842,15 @@ pub fn executable_plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePl
         placement_supported: true,
         fits,
         hints,
+        deployment: qwen4_fitq2_deployment(
+            &catalog,
+            ctx.input.checkpoint(),
+            resolved_prefill_shape.unit_rows,
+            resolved_prefill_shape.waves,
+            resolved_prefill_shape.span_rows,
+            onboard_layers,
+            sparks,
+        ),
     }))
 }
 
@@ -4403,6 +4525,105 @@ mod tests {
             .is_err(),
             "mismatched RTX live sample count must fail closed"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn fitq2_deployment_spec_coordinator_only_bank_and_auto_spark_fallback() -> Result<()> {
+        use cuteafd_loader_plan::plan::deployment::{DeploymentOptions, DeploymentSpec};
+
+        let snap_dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(
+            snap_dir.path(),
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+
+        // Build a separated SM120-only coordinator bank (only rtx-tp1/rtx-tp2; zero tp*-rank*).
+        let bank_dir = tempfile::tempdir()?;
+        let manifest = install_fitq2_program_bank(
+            bank_dir.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+        let pkg = super::super::package_name(QWEN4_FITQ2_3BPW_PAIR);
+        let pkg_root = bank_dir.path().join("exl3").join(&pkg);
+        for entry in std::fs::read_dir(&pkg_root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("tp") {
+                std::fs::remove_dir_all(entry.path())?;
+            }
+        }
+        assert!(!super::super::pkg_root_has_spark_layouts(&pkg_root));
+
+        static FAMILIES: [&dyn Family; 1] = [&crate::plan::families::qwen4_moe::QWEN4_MOE];
+        let input = PlanInput::open_with_families(snap_dir.path(), &FAMILIES)?;
+        let base_layout = make_layout_options(vec![96 << 30], 128 << 30, Some(manifest.clone()));
+        let base_opts = PlanOptions {
+            spark_budget_bytes: Some(128 << 30),
+            inventory_host_memory: Some((256 << 30, 192 << 30)),
+            layout: Some(base_layout),
+            ..Default::default()
+        };
+
+        // 1. 1x RTX (0 Sparks) + 1x RTX + 2 Sparks + 1x RTX + 4 Sparks all build valid DeploymentSpecs.
+        for (sparks, expected_unit, expected_waves, expected_span) in [
+            (0usize, 4096u64, 1u64, 4096u64),
+            (2, 2752, 3, 8256),
+            (4, 2752, 3, 8256),
+        ] {
+            let report = input.plan_spark_count(&base_opts, 6, Some(sparks))?;
+            assert!(report.fits && report.placement_supported && report.executable(), "sparks={sparks}: {:?}", report.hints);
+            assert_eq!(report.max_image_tokens, Some(1024));
+            assert_eq!(report.encoder_plan_hash.len(), 64);
+            assert!(report.encoder_plan_hash.bytes().all(|b| b.is_ascii_hexdigit()));
+            let deploy_opts = DeploymentOptions {
+                rtx_gpus: 1,
+                speculator: "off".into(),
+                ..Default::default()
+            };
+            let deploy = DeploymentSpec::from_report(&report, &deploy_opts)?;
+            assert_eq!(deploy.family, "qwen4_moe");
+            assert_eq!(deploy.prefill_unit_rows, expected_unit);
+            assert_eq!(deploy.prefill_waves, expected_waves);
+            assert_eq!(deploy.prefill_span_rows, expected_span);
+            assert_eq!(deploy.prefill_reserve_rows, expected_span);
+            assert_eq!(deploy.spark_expert_world, sparks);
+            assert_eq!(deploy.spark_roles.len(), sparks);
+            if sparks == 0 {
+                assert!(deploy.artifact_requirements.spark_packages.is_empty());
+            } else {
+                assert_eq!(deploy.spark_roles[0].layers.len(), 40);
+                let expected_layouts: Vec<String> =
+                    (0..sparks).map(|r| format!("tp{sparks}-rank{r}/m1")).collect();
+                assert_eq!(
+                    deploy.artifact_requirements.spark_packages.get(&format!("exl3/{pkg}")),
+                    Some(&expected_layouts)
+                );
+            }
+        }
+
+        // 2. Auto Spark selection with --available-sparks 6 skips non-dividing 6 & 5 and lands on 4 Sparks!
+        let auto = input.plan_spark_count(&base_opts, 6, None)?;
+        assert_eq!(auto.spark_ranks, 4);
+        assert!(auto.fits && auto.placement_supported && auto.executable(), "{:?}", auto.hints);
+        assert!(auto.spark_count_warning.is_some());
+
+        // 3. Explicit non-dividing Spark counts (3 and 6) fail closed.
+        for bad in [3usize, 6] {
+            assert!(
+                input.plan_spark_count(&base_opts, 6, Some(bad)).is_err(),
+                "explicit --sparks {bad} must fail closed"
+            );
+        }
+
+        // 4. Coordinator-only bank still fails closed if coordinator rtx-tp1 manifest is missing!
+        std::fs::remove_file(pkg_root.join("rtx-tp1/m2752/v41_exl3.json"))?;
+        let broken = input.plan_spark_count(&base_opts, 6, Some(2))?;
+        assert!(!broken.fits && !broken.placement_supported);
         Ok(())
     }
 }

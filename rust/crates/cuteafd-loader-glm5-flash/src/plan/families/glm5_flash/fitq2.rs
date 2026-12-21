@@ -630,6 +630,7 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
             what: "GLM Flash FITQ staging covers active exact tensors, one dense slice and one routed shard before placement".into(),
             how: "Serving requires the native dense arena, validated kernel packages and a solved device layout".into(),
         }],
+        deployment: Default::default(),
     }))
 }
 

@@ -1635,11 +1635,18 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
         let request = options.layout.as_ref().map_or(options.fitq_prefill, |l| l.fitq_prefill);
         request.check_checkpoint(&checkpoint.snapshot, family.id(),
             cuteafd_loader_placement::plan::fitq_prefill::declared_codebook(&checkpoint.config))?;
+        let mut resolved = options.clone();
+        if let Some(layout) = &mut resolved.layout {
+            layout.decode_lanes = report.decode_lanes;
+            layout.decode_rows = report.decode_rows;
+        }
+        resolved.apply_spark_budget();
+        report.spark_budget_bytes = resolved.maximum_spark_capacity();
         let executable = {
             let ctx = fitq2::Fitq2PlanContext {
                 input,
                 view,
-                options,
+                options: &resolved,
                 inventory,
                 rtx_gpus,
                 attention_placement: report.attention_placement,
@@ -1648,6 +1655,9 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
         };
         if let Some(executable) = executable {
             fitq2::apply_executable(&mut report, executable)?;
+        }
+        if let Some(spec) = report.spec.clone() {
+            finalize_media_report(&mut report, checkpoint, family, &spec)?;
         }
         return Ok(report);
     }
@@ -2241,23 +2251,57 @@ pub fn plan_spark_count_with(input: &PlanInput, options: &PlanOptions, available
         });
         Ok(refused)
     };
-    let mut requested = candidate(count)?;
-    if count > available {
-        requested.placement_supported = false;
-        requested.hints.push(Hint {
-            what: format!("requested {count} Sparks but only {available} are available"),
-            how: "Choose a count within the available inventory.".into(),
-        });
-    }
-    // An inventory-only FITQ plan cannot become executable by retrying other Spark counts.
-    if requested.fitq2.as_ref().is_some_and(|f| f.resident_accounting.is_none()) || requested.wip_launchable() { return Ok(requested); }
-    let reason = requested.hints.iter().map(|hint| hint.what.as_str()).collect::<Vec<_>>().join("; ");
-    let reason = if reason.is_empty() { requested.config_error.clone().unwrap_or_else(||
-        "checkpoint tensors or required package artifacts unavailable".into()) } else { reason };
+    let is_infeasible_fitq2_spark_world = |error: &PlanError| -> bool {
+        matches!(
+            error,
+            PlanError::Checkpoint(inner)
+                if inner
+                    .chain()
+                    .any(|cause| cause.is::<fitq2::InfeasibleFitq2SparkWorld>())
+        )
+    };
+    let requested = match candidate(count) {
+        Ok(mut requested) => {
+            if count > available {
+                requested.placement_supported = false;
+                requested.hints.push(Hint {
+                    what: format!("requested {count} Sparks but only {available} are available"),
+                    how: "Choose a count within the available inventory.".into(),
+                });
+            }
+            // An inventory-only FITQ plan cannot become executable by retrying other Spark counts.
+            if requested.fitq2.as_ref().is_some_and(|f| f.resident_accounting.is_none()) || requested.wip_launchable() {
+                return Ok(requested);
+            }
+            Ok(requested)
+        }
+        Err(error) if explicit.is_none() && is_infeasible_fitq2_spark_world(&error) => Err(error),
+        Err(error) => return Err(error),
+    };
+    let reason = match &requested {
+        Ok(report) => {
+            let joined = report.hints.iter().map(|hint| hint.what.as_str()).collect::<Vec<_>>().join("; ");
+            if joined.is_empty() {
+                report.config_error.clone().unwrap_or_else(||
+                    "checkpoint tensors or required package artifacts unavailable".into())
+            } else {
+                joined
+            }
+        }
+        Err(error) => error.to_string(),
+    };
     let mut working = Vec::new();
     let mut best = None;
+    let mut first_valid = None;
     for ranks in (0..=available).rev().filter(|&ranks| ranks != count) {
-        let report = candidate(ranks)?;
+        let report = match candidate(ranks) {
+            Ok(report) => report,
+            Err(error) if is_infeasible_fitq2_spark_world(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        if first_valid.is_none() {
+            first_valid = Some(report.clone());
+        }
         if report.wip_launchable() {
             working.push(ranks);
             if best.is_none() { best = Some(report); }
@@ -2269,7 +2313,15 @@ pub fn plan_spark_count_with(input: &PlanInput, options: &PlanOptions, available
                 "requested all {available} available Sparks: {reason}; using {} Sparks", report.spark_ranks));
             return Ok(report);
         }
+        if requested.is_err() {
+            if let Some(mut report) = first_valid {
+                report.spark_count_warning = Some(format!(
+                    "requested all {available} available Sparks: {reason}; using {} Sparks", report.spark_ranks));
+                return Ok(report);
+            }
+        }
     }
+    let mut requested = requested?;
     working.sort_unstable();
     requested.hints.push(Hint {
         what: format!("Spark count {count} refused: {reason}; counts that work: {working:?}"),
@@ -2386,9 +2438,21 @@ pub fn render(report: &PlanReport) -> String {
     }
     match (&report.family, &report.spec) {
         (Some(family), Some(spec)) => {
-            let runtime = match report.runtime {
-                Some(RuntimeStatus::Serving) => "serving",
-                _ => "planned (execution path not written yet)",
+            let runtime = if let Some(fitq2) = &report.fitq2 {
+                if fitq2.resident_accounting.is_some() {
+                    if report.runtime == Some(RuntimeStatus::Serving) {
+                        "native FITQ executable"
+                    } else {
+                        "native FITQ staging only"
+                    }
+                } else {
+                    "native FITQ inventory only"
+                }
+            } else {
+                match report.runtime {
+                    Some(RuntimeStatus::Serving) => "serving",
+                    _ => "planned (execution path not written yet)",
+                }
             };
             let _ = writeln!(out, "family     {family}: {runtime}");
             let moe_layers = spec.moe_layers();

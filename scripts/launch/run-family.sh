@@ -1739,8 +1739,8 @@ esac
   { echo "--family $family does not match the checkpoint ($detected, model_type $model_type)" >&2; exit 2; }
 family="$detected"
 if [[ "$family" == qwen4_moe && ${#ring_profile_env[@]} -gt 0 ]]; then
-  jq -e '.quantization_config.quant_method == "exl3"' "$snapshot/$selected_config" >/dev/null ||
-    release_die "Spark ring overrides require a Qwen4 MoE EXL3 checkpoint"
+  jq -e '.quantization_config.quant_method == "exl3" or .quantization_config.quant_method == "fitq"' "$snapshot/$selected_config" >/dev/null ||
+    release_die "Spark ring overrides require a Qwen4 MoE EXL3 or FITQ checkpoint"
 fi
 # The checkpoint's own family names its deployment plan; Mistral Large 4 runs
 # the GLM 5.3 engine (serve-glm, its keys and lanes) as the engine's ml4 variant. Two GPUs:

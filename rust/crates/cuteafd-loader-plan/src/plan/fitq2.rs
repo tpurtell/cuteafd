@@ -82,6 +82,30 @@ pub struct Fitq2PlanContext<'a> {
     pub attention_placement: AttentionPlacement,
 }
 
+/// Typed error indicating that a candidate Spark count cannot evenly partition
+/// a FITQ 2.0 checkpoint's active routed experts (e.g. `I=512` across 3 or 6
+/// Sparks), as opposed to a malformed checkpoint or invalid family override.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct InfeasibleFitq2SparkWorld(pub String);
+
+/// Deployment metadata populated by an executable native FITQ 2.0 plan so
+/// `PlanReport` and `DeploymentSpec::build` observe the exact resolved prefill
+/// shape, onboarding cut, routed contract, and model geometry.
+#[derive(Clone, Debug, Default)]
+pub struct ExecutableDeployment {
+    pub prefill_unit_rows: Option<u64>,
+    pub prefill_waves: Option<u64>,
+    pub prefill_span_rows: Option<u64>,
+    pub prefill_reserve_rows: Option<u64>,
+    pub prefill_transports: Option<u64>,
+    pub onboard_layers: Option<usize>,
+    pub solved_spark_expert_layers: Option<Vec<u32>>,
+    pub experts: Option<super::ExpertContract>,
+    pub spec: Option<super::spec::ModelSpec>,
+    pub speculator: Option<&'static str>,
+}
+
 /// Executable native FITQ 2.0 staging and memory admission plan returned by an opting-in family.
 #[derive(Clone, Debug)]
 pub struct ExecutablePlan {
@@ -94,6 +118,7 @@ pub struct ExecutablePlan {
     pub placement_supported: bool,
     pub fits: bool,
     pub hints: Vec<Hint>,
+    pub deployment: ExecutableDeployment,
 }
 
 fn add_bytes(total: &mut u64, n: u64) -> anyhow::Result<()> {
@@ -254,6 +279,91 @@ fn ep_routed_per_rank(
     Ok(per_rank)
 }
 
+fn check_spark_routed_divisibility(
+    manifest: &Manifest,
+    layers: usize,
+    sparks: usize,
+    routed_tp: usize,
+    routed_ep: usize,
+) -> anyhow::Result<()> {
+    let mut experts_per_layer: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    for (name, r) in &manifest.records {
+        if !matches!(r.kind, Kind::Linear { .. }) || mtp(name, layers) || !routed(name) {
+            continue;
+        }
+        let [n, k] = r.shape.as_slice() else {
+            anyhow::bail!("{name}: expected routed matrix");
+        };
+        // Validate unsplit checkpoint geometry first so corrupt checkpoints stay hard errors.
+        check_slice(*n, *k).with_context(|| name.clone())?;
+        let (layer, tail) = name
+            .split_once(".experts.")
+            .with_context(|| format!("{name}: missing FITQ expert layer"))?;
+        let (expert_str, proj_raw) = tail
+            .split_once('.')
+            .with_context(|| format!("{name}: missing FITQ projection"))?;
+        let expert: usize = expert_str.parse().with_context(|| {
+            format!("{name}: invalid FITQ routed expert index {expert_str:?}")
+        })?;
+        let proj = proj_raw.strip_suffix(".weight").unwrap_or(proj_raw);
+        let down = match proj {
+            "down_proj" | "down" | "w2" => true,
+            "gate_proj" | "up_proj" | "gate_up_proj" | "gate" | "up" | "gate_up" | "w1" | "w3" => {
+                false
+            }
+            _ => anyhow::bail!("{name}: unknown routed projection {proj}"),
+        };
+        let halves = if matches!(proj, "gate_up_proj" | "gate_up") {
+            2
+        } else {
+            1
+        };
+        let divisor = routed_tp
+            .checked_mul(halves)
+            .context("invalid FITQ routed_tp")?;
+        if down {
+            if *k % routed_tp != 0 {
+                return Err(anyhow::Error::new(InfeasibleFitq2SparkWorld(format!(
+                    "{name}: uneven routed K split for {sparks} Sparks (K={k}, routed_tp={routed_tp})"
+                ))));
+            }
+            let local_k = *k / routed_tp;
+            if local_k == 0 || local_k % 128 != 0 {
+                return Err(anyhow::Error::new(InfeasibleFitq2SparkWorld(format!(
+                    "{name}: Spark count {sparks} splits K={k} into {local_k} (must be a positive multiple of 128)"
+                ))));
+            }
+        } else {
+            if *n % divisor != 0 {
+                return Err(anyhow::Error::new(InfeasibleFitq2SparkWorld(format!(
+                    "{name}: uneven routed N split for {sparks} Sparks (N={n}, divisor={divisor})"
+                ))));
+            }
+            let local_n = *n / divisor;
+            if local_n == 0 || local_n % 128 != 0 {
+                return Err(anyhow::Error::new(InfeasibleFitq2SparkWorld(format!(
+                    "{name}: Spark count {sparks} splits N={n} into {local_n} (must be a positive multiple of 128)"
+                ))));
+            }
+        }
+        experts_per_layer
+            .entry(layer.to_owned())
+            .or_default()
+            .insert(expert);
+    }
+    if routed_ep > 1 {
+        for (layer, experts) in experts_per_layer {
+            if !experts.is_empty() && experts.len() % routed_ep != 0 {
+                return Err(anyhow::Error::new(InfeasibleFitq2SparkWorld(format!(
+                    "{layer}: FITQ routed expert count {} is not divisible by routed_ep {routed_ep} for {sparks} Sparks",
+                    experts.len()
+                ))));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn inventory(
     view: &CheckpointView,
     options: &PlanOptions,
@@ -291,9 +401,12 @@ fn inventory(
          must divide routed world {routed_world}"
     );
     let routed_ep = routed_world / routed_tp;
+    let count = cuteafd_loader_placement::formats::fitq2::layers(view)?;
+    if sparks > 0 {
+        check_spark_routed_divisibility(manifest, count, sparks, routed_tp, routed_ep)?;
+    }
     let (routed_layers, all_routed_slices) =
         routed_slices(view, routed_tp, sparks != 0, prefill == Request::Int8)?;
-    let count = cuteafd_loader_placement::formats::fitq2::layers(view)?;
     let routed_per_rank = if routed_ep == 1 {
         all_routed_slices
     } else {
@@ -399,6 +512,30 @@ pub(super) fn apply_executable(
     }
     report.unqualified_work_warnings.extend(executable.unqualified_work_warnings);
     report.hints.extend(executable.hints);
+    let ExecutableDeployment {
+        prefill_unit_rows,
+        prefill_waves,
+        prefill_span_rows,
+        prefill_reserve_rows,
+        prefill_transports,
+        onboard_layers,
+        solved_spark_expert_layers,
+        experts,
+        spec,
+        speculator,
+    } = executable.deployment;
+    report.prefill_unit_rows = prefill_unit_rows;
+    report.prefill_waves = prefill_waves;
+    report.prefill_span_rows = prefill_span_rows;
+    report.prefill_reserve_rows = prefill_reserve_rows;
+    report.prefill_transports = prefill_transports;
+    report.onboard_layers = onboard_layers;
+    report.solved_spark_expert_layers = solved_spark_expert_layers;
+    report.experts = experts;
+    report.spec = spec;
+    if let Some(speculator) = speculator {
+        report.speculator = Some(speculator);
+    }
     let inventory = report
         .fitq2
         .as_mut()
@@ -607,6 +744,7 @@ mod tests {
                 placement_supported: true,
                 fits: true,
                 hints: Vec::new(),
+                deployment: ExecutableDeployment::default(),
             }))
         }
     }
@@ -1369,6 +1507,54 @@ mod tests {
         assert_eq!(asym_layer.input_signs * 2, asym_all_layer.input_signs);
         assert_eq!(asym_layer.output_signs * 2, asym_all_layer.output_signs);
         assert_eq!(asym_ep2.routed_bytes, asym_tp4.routed_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn plan_spark_count_skips_infeasible_fitq2_spark_worlds_and_fails_closed_explicit()
+        -> anyhow::Result<()>
+    {
+        static SOLVED: TestFitq2Family = TestFitq2Family {
+            opt_in: true,
+            tamper_other_bytes: false,
+            layout_mode: LayoutMode::Solved,
+            tile_order: ExpertTileOrder::InputMajor,
+        };
+        static SOLVED_REG: [&dyn Family; 1] = [&SOLVED];
+
+        let dir = tempfile::tempdir()?;
+        // intermediate = 512 => H128 blocks = 4 => valid Spark worlds are {1, 2, 4}; 3, 5, 6 do NOT divide 512.
+        write_fixture_with_experts(dir.path(), 512, 1);
+        let input = PlanInput::open_with_families(dir.path(), &SOLVED_REG)?;
+        let options = PlanOptions {
+            spark_budget_bytes: Some(1 << 30),
+            inventory_host_memory: Some((16 << 30, 8 << 30)),
+            ..Default::default()
+        };
+
+        // Auto search with available=6 skips infeasible 6 and 5, landing cleanly on 4 Sparks!
+        let auto = input.plan_spark_count(&options, 6, None)?;
+        assert_eq!(auto.spark_ranks, 4);
+        assert!(auto.fits && auto.placement_supported);
+        assert!(
+            auto.spark_count_warning
+                .as_deref()
+                .is_some_and(|w| w.contains("6") && w.contains("4")),
+            "expected warning noting fallback from 6 to 4 Sparks, got {:?}",
+            auto.spark_count_warning
+        );
+
+        // Explicit non-dividing Spark counts (3 and 6) MUST still fail closed!
+        for bad in [3usize, 6] {
+            let err = input
+                .plan_spark_count(&options, 6, Some(bad))
+                .expect_err(&format!("explicit --sparks {bad} must fail closed"));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("uneven routed"),
+                "explicit --sparks {bad} error should mention uneven routed split, got: {msg}"
+            );
+        }
         Ok(())
     }
 }

@@ -24,7 +24,7 @@ use crate::shared::{
         },
         rtx::exl3::fitq2::fitq2_rtx_workspace_requests,
     },
-    placement::{Fitq2SparkRankInput, SparkAdmission},
+    placement::{Fitq2RemoteSparkRankInput, Fitq2SparkRankInput, SparkAdmission},
     prefix::HostBudget,
     token_io::EmbedPlacement,
 };
@@ -58,7 +58,8 @@ use cuteafd_loader_qwen4::{
     families::qwen4::{
         config::Qwen4Architecture,
         fitq2::{
-            package_root_beside, solve_fitq2_memory_layout_with_live, verify_program_bank,
+            package_root_beside, pkg_root_has_spark_layouts, solve_fitq2_memory_layout_with_live,
+            spark_census_workspace_bound, verify_program_bank,
             Fitq2LiveRtxSample, Fitq2LiveSamples, Fitq2LiveSparkSample, ProgramBankVerification,
             Qwen4Fitq2Catalog, Qwen4Fitq2MemoryTable, Qwen4Fitq2StagingPlan, Qwen4Fitq2Topology,
         },
@@ -550,9 +551,12 @@ pub fn plan_fitq2_spark_admissions(
         prefill_lanes: 1,
     };
     let pkg_root = package_root_beside(manifest_path, &catalog.package_name())?;
+    let local_spark_bank = pkg_root_has_spark_layouts(&pkg_root);
 
     let mut owned_plans: Vec<Vec<RoutedLayerStaging>> = Vec::with_capacity(world);
     let mut owned_pkgs: Vec<PathBuf> = Vec::with_capacity(world);
+    let mut remote_bounds: Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes> =
+        Vec::with_capacity(world);
     for global_rank in 0..world {
         let expected_ep = global_rank / tp_world;
         let expected_tp = global_rank % tp_world;
@@ -588,30 +592,62 @@ pub fn plan_fitq2_spark_admissions(
             plans.push(plan.clone());
         }
         owned_plans.push(plans);
-        owned_pkgs.push(pkg_root.join(&part.layout_name));
+        if local_spark_bank {
+            owned_pkgs.push(pkg_root.join(&part.layout_name));
+        } else {
+            remote_bounds.push(spark_census_workspace_bound(
+                &part,
+                &model.executions,
+                spark_prefill,
+            )?);
+        }
     }
 
-    let inputs: Vec<Fitq2SparkRankInput<'_>> = (0..world)
-        .map(|rank| Fitq2SparkRankInput {
-            plans: &owned_plans[rank],
-            package: &owned_pkgs[rank],
-            device_budget: spark_budgets[rank],
-        })
-        .collect();
-    let admission = SparkAdmission::plan_fitq2(
-        view,
-        geometry,
-        &working,
-        world,
-        model,
-        spark_prefill,
-        &inputs,
-    )
-    .with_context(|| {
-        format!(
-            "Qwen4 FITQ 2.0 SparkAdmission::plan_fitq2 failed (world={world}, EP{ep_world}xTP{tp_world})"
+    let admission = if local_spark_bank {
+        let inputs: Vec<Fitq2SparkRankInput<'_>> = (0..world)
+            .map(|rank| Fitq2SparkRankInput {
+                plans: &owned_plans[rank],
+                package: &owned_pkgs[rank],
+                device_budget: spark_budgets[rank],
+            })
+            .collect();
+        SparkAdmission::plan_fitq2(
+            view,
+            geometry,
+            &working,
+            world,
+            model,
+            spark_prefill,
+            &inputs,
         )
-    })?;
+        .with_context(|| {
+            format!(
+                "Qwen4 FITQ 2.0 SparkAdmission::plan_fitq2 failed (world={world}, EP{ep_world}xTP{tp_world})"
+            )
+        })?
+    } else {
+        let inputs: Vec<Fitq2RemoteSparkRankInput<'_>> = (0..world)
+            .map(|rank| Fitq2RemoteSparkRankInput {
+                plans: &owned_plans[rank],
+                workspace_bound: remote_bounds[rank],
+                device_budget: spark_budgets[rank],
+            })
+            .collect();
+        SparkAdmission::plan_fitq2_remote_workers(
+            view,
+            geometry,
+            &working,
+            world,
+            model,
+            spark_prefill,
+            &inputs,
+        )
+        .with_context(|| {
+            format!(
+                "Qwen4 FITQ 2.0 SparkAdmission::plan_fitq2_remote_workers failed (world={world}, EP{ep_world}xTP{tp_world})"
+            )
+        })?
+    };
 
     Ok(Fitq2SparkAdmissionPlan {
         ep_world,
@@ -3220,6 +3256,75 @@ mod tests {
             no_ple_tables.push((format!("qwen4/owner-0/{kind}/pinned-logits"), ws.logits));
         }
         validate_admitted_host(&no_ple.host, &no_ple_tables, 0, no_ple.pool_units)?;
+        Ok(())
+    }
+
+    #[test]
+    fn plan_fitq2_spark_admissions_supports_coordinator_only_sm120_bank_and_fails_closed_on_overbudget()
+        -> Result<()>
+    {
+        let snap_dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(
+            snap_dir.path(),
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let bank_dir = tempfile::tempdir()?;
+        let manifest = install_fitq2_program_bank(
+            bank_dir.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+        let pkg = cuteafd_loader_qwen4::families::qwen4::fitq2::package_name(QWEN4_FITQ2_3BPW_PAIR);
+        let pkg_root = bank_dir.path().join("exl3").join(&pkg);
+        for entry in std::fs::read_dir(&pkg_root)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with("tp") {
+                std::fs::remove_dir_all(entry.path())?;
+            }
+        }
+        assert!(!pkg_root_has_spark_layouts(&pkg_root));
+
+        let cfg = Qwen4Config::read(snap_dir.path())?;
+        for (world, peers) in [
+            (2usize, "127.0.0.1:7100,127.0.0.1:7101"),
+            (4, "127.0.0.1:7100,127.0.0.1:7101,127.0.0.1:7102,127.0.0.1:7103"),
+            (8, "127.0.0.1:7100,127.0.0.1:7101,127.0.0.1:7102,127.0.0.1:7103,127.0.0.1:7104,127.0.0.1:7105,127.0.0.1:7106,127.0.0.1:7107"),
+        ] {
+            let args = make_args(snap_dir.path(), &manifest, &["--peers", peers])?;
+            let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+            let gate = prepare_fitq2_execution_gate(&args, &cfg, view, MountMode::DirectMount, &[188])?;
+            assert!(!gate.bank.spark_bank_verified_locally);
+            let plan = plan_fitq2_spark_admissions(
+                &gate.view,
+                &gate.catalog,
+                &gate.topology,
+                &gate.bank,
+                &gate.staging,
+                &manifest,
+                &vec![128usize << 30; world],
+            )?;
+            assert!(plan.admission.execution_owners().is_none());
+            assert_eq!(plan.layers.len(), 40);
+            assert_eq!(plan.admission.assignments_for_test().len(), world);
+            for a in plan.admission.assignments_for_test() {
+                assert!(a.resident_bytes > 0);
+                assert_eq!(a.slices.len(), 40);
+            }
+            // Undersized Spark budget must still fail closed.
+            assert!(plan_fitq2_spark_admissions(
+                &gate.view,
+                &gate.catalog,
+                &gate.topology,
+                &gate.bank,
+                &gate.staging,
+                &manifest,
+                &vec![1usize << 30; world],
+            )
+            .is_err());
+        }
         Ok(())
     }
 }

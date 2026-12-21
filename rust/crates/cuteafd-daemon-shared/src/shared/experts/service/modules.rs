@@ -229,6 +229,43 @@ pub(super) fn requires_programs(catalog: &OfficialV41Catalog) -> Result<bool> {
 }
 
 impl<'a> WarmModules<'a> {
+    pub(super) fn load_fitq2(
+        library: &'a NativeLibrary,
+        source: &super::Fitq2SparkSource,
+        config: &NativeExpertServiceConfig,
+        programs: Option<&'a cuteafd_ffi::programs::Programs<'a>>,
+    ) -> Result<Self> {
+        use crate::shared::experts::exl3::execution::{Exl3Execution, Exl3RowPolicy};
+        use cuteafd_loader_io::Exl3Codebook;
+
+        if cuteafd_core::spark_reply::requested().can_compress() {
+            ensure!(
+                source.family != "nemochonk",
+                "NemoChonk native FITQ 2.0 Spark ranks reply BF16 sums only"
+            );
+            let programs =
+                programs.context("compressed FITQ 2.0 Spark reply admission requires PROGRAMS.json")?;
+            crate::shared::experts::reply::validate_exports(programs, "exl3")?;
+        }
+        let directory = source.package_directory(config)?;
+        let exports = config.exl3_exports(Exl3Codebook::FitqF32)?;
+        let tile_order = source.validate_package_and_tile_order(config, &directory)?;
+        Exl3Worker::validate_exports(&directory, config.capacity, config.rank, exports)?;
+        let (_, rank_plan) = source.plan_rank_staging(config, tile_order)?;
+        let residency_refs: Vec<&_> = rank_plan.residencies.iter().collect();
+        let row_policy = Exl3RowPolicy::for_geometry(source.geometry);
+        let caps = row_policy.capacities(config.capacity as usize)?;
+        let input_format = Exl3Worker::input_format(config.model_admission.as_ref())?;
+        let mut modules = Vec::with_capacity(caps.len());
+        for cap in caps {
+            let cap_dir = exports.directory(&directory, cap);
+            Exl3Execution::validate_planned_residencies(&cap_dir, &residency_refs, source.geometry)?;
+            // SAFETY: every SM121 Option-C manifest and residency was validated above; no arenas allocated.
+            modules.push(unsafe { Exl3Modules::load(library, &cap_dir, input_format)? });
+        }
+        Ok(Self::Exl3(Some(modules)))
+    }
+
     pub(super) fn load(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
         config: &NativeExpertServiceConfig,
         programs: Option<&'a cuteafd_ffi::programs::Programs<'a>>) -> Result<Self> {

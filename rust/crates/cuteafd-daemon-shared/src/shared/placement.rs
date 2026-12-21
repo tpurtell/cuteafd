@@ -32,6 +32,29 @@ pub struct Fitq2SparkRankInput<'a> {
     pub device_budget: usize,
 }
 
+/// Per-rank input for [`SparkAdmission::plan_fitq2_remote_workers`] on separated SM120
+/// coordinator builds where SM121 `tp{world}-rank{rank}` manifests live on the remote Spark
+/// worker hosts and are verified locally during `cuteafd serve-experts` startup.
+#[derive(Debug, Clone, Copy)]
+pub struct Fitq2RemoteSparkRankInput<'a> {
+    pub plans: &'a [cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging],
+    pub workspace_bound: cuteafd_core::expert_geometry::SparkWorkspaceBytes,
+    pub device_budget: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Fitq2SparkRankSource<'a> {
+    Installed(&'a std::path::Path),
+    RemoteWorkerValidated(cuteafd_core::expert_geometry::SparkWorkspaceBytes),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Fitq2SparkRankInternal<'a> {
+    plans: &'a [cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging],
+    source: Fitq2SparkRankSource<'a>,
+    device_budget: usize,
+}
+
 /// Header-derived expectations exist before workers load or coordinator owners allocate.
 pub struct SparkAdmission {
     selection: WorkerSelection,
@@ -304,6 +327,56 @@ impl SparkAdmission {
         prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
         ranks: &[Fitq2SparkRankInput<'_>],
     ) -> Result<Self> {
+        let internal: Vec<Fitq2SparkRankInternal<'_>> = ranks
+            .iter()
+            .map(|r| Fitq2SparkRankInternal {
+                plans: r.plans,
+                source: Fitq2SparkRankSource::Installed(r.package),
+                device_budget: r.device_budget,
+            })
+            .collect();
+        Self::plan_fitq2_impl(view, geometry, working, world, model, prefill, &internal, true)
+    }
+
+    /// Coordinator-side native FITQ 2.0 Spark admission for separated SM120 coordinator builds
+    /// whose local `PROGRAMS.json` directory packages only SM120 `rtx-tp*` layouts while SM121
+    /// `tp{world}-rank{rank}` manifests live on the remote Spark worker hosts.
+    ///
+    /// Enforces the exact same `#1061` staging identity, EP/TP disjointness, `other_bytes == 0`
+    /// resident arena accounting, and workspace-bounded device budget checks; each Spark worker
+    /// validates its own local SM121 package manifests and workspace in `cuteafd serve-experts`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_fitq2_remote_workers(
+        view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+        geometry: ExpertGeometry,
+        working: &SparkWorkingSet,
+        world: usize,
+        model: ModelAdmission,
+        prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+        ranks: &[Fitq2RemoteSparkRankInput<'_>],
+    ) -> Result<Self> {
+        let internal: Vec<Fitq2SparkRankInternal<'_>> = ranks
+            .iter()
+            .map(|r| Fitq2SparkRankInternal {
+                plans: r.plans,
+                source: Fitq2SparkRankSource::RemoteWorkerValidated(r.workspace_bound),
+                device_budget: r.device_budget,
+            })
+            .collect();
+        Self::plan_fitq2_impl(view, geometry, working, world, model, prefill, &internal, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_fitq2_impl(
+        view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+        geometry: ExpertGeometry,
+        working: &SparkWorkingSet,
+        world: usize,
+        model: ModelAdmission,
+        prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+        ranks: &[Fitq2SparkRankInternal<'_>],
+        verify_local_packages: bool,
+    ) -> Result<Self> {
         use super::{experts::exl3::fitq2, memory::push_exl3::Fitq2RankPlan};
         use cuteafd_loader_placement::{V41Exl3Layer, plan::checkpoint::CoreView};
         use std::collections::BTreeSet;
@@ -455,9 +528,20 @@ impl SparkAdmission {
                 geometry.experts as usize,
                 input.device_budget,
             )?;
-            let workspace = Self::fitq2_workspace(&model, geometry, routed_tp, ep_groups, rank,
-                input.package, prefill, rank_plan.tile_order, &rank_plan.residencies)?;
-
+            let workspace = match input.source {
+                Fitq2SparkRankSource::Installed(package) => Self::fitq2_workspace(
+                    &model,
+                    geometry,
+                    routed_tp,
+                    ep_groups,
+                    rank,
+                    package,
+                    prefill,
+                    rank_plan.tile_order,
+                    &rank_plan.residencies,
+                )?,
+                Fitq2SparkRankSource::RemoteWorkerValidated(workspace_bound) => workspace_bound,
+            };
 
             let io = working.rank_endpoints_io(rank, geometry, &model.endpoints, model.rings)?;
             ensure!(
@@ -530,7 +614,7 @@ impl SparkAdmission {
         Ok(Self {
             selection,
             assignments,
-            execution_owners: Some(workspaces),
+            execution_owners: verify_local_packages.then_some(workspaces),
             push_snapshot: None,
             push_manifest: None,
             qwen4moe: None,

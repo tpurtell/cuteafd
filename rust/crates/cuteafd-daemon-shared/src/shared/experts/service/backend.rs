@@ -323,8 +323,14 @@ impl<'a> Weights<'a> {
                     config.capacity as usize, compiled, remaining, &ling.modules)?)
             }
             Self::Exl3(weights) => {
-                let plan = &weights.first().context("EXL3 worker has no resident weights")?.layout;
-                let directory = config.exl3_directory_for(&plan.tiers, plan.codebook, &plan.aot_layout());
+                let first = weights.first().context("EXL3 worker has no resident weights")?;
+                let plan = &first.layout;
+                let layout = if first.is_fitq2_spark() {
+                    format!("tp{}-rank{}", config.world, config.rank)
+                } else {
+                    plan.aot_layout()
+                };
+                let directory = config.exl3_directory_for(&plan.tiers, plan.codebook, &layout);
                 let execution = Exl3Worker::with_modules_and_extent(
                     library,
                     weights.clone(),
@@ -1000,6 +1006,103 @@ pub(super) fn exl3_execution_workspace(catalog: &OfficialV41Catalog, config: &Na
         };
         Ok((device, partial_device, staging + descriptors + partial_pinned))
     })
+}
+
+pub(super) fn load_fitq2<'a>(
+    library: &'a NativeLibrary,
+    source: &super::Fitq2SparkSource,
+    config: &NativeExpertServiceConfig,
+    push: Option<&mut std::net::TcpStream>,
+) -> Result<(Weights<'a>, usize)> {
+    use cuteafd_loader_io::Exl3Codebook;
+
+    ensure!(
+        push.is_none(),
+        "native FITQ 2.0 Spark worker mounts directly from fitq_manifest.json; push_weights is unsupported"
+    );
+    let directory = source.package_directory(config)?;
+    let exports = config.exl3_exports(Exl3Codebook::FitqF32)?;
+    let tile_order = source.validate_package_and_tile_order(config, &directory)?;
+    Exl3Worker::validate_exports(&directory, config.capacity, config.rank, exports)?;
+    let (staged_layers, rank_plan) = source.plan_rank_staging(config, tile_order)?;
+
+    let input_format = Exl3Worker::input_format(config.model_admission.as_ref())?;
+    let ws = spark_execution_workspace(config, |capacity, _, staging_rows, extent| {
+        let device = Exl3Worker::plan_for_extent(
+            &directory,
+            capacity,
+            exports,
+            Exl3Epilogue::Sum,
+            input_format,
+            Some(extent),
+        )
+        .context("FITQ 2.0 Spark worker requires matching SM121 Option-C AOT artifacts; set --exl3-aot-dir for a custom export")?;
+        let staging = (staging_rows as usize)
+            .checked_mul(source.geometry.topk as usize * 8)
+            .context("FITQ 2.0 Spark route staging overflow")?;
+        Ok((device, 0, staging))
+    })?;
+    let workspace = usize::try_from(ws.total().context("FITQ 2.0 Spark workspace overflow")?)?;
+    let resident = usize::try_from(rank_plan.resident_bytes)?;
+    let transient = usize::try_from(rank_plan.transient_staging_bytes)?;
+    ensure!(
+        resident
+            .checked_add(workspace)
+            .context("FITQ 2.0 Spark worker budget overflow")?
+            <= config.device_budget,
+        "FITQ 2.0 Spark weights ({resident}) and workspace ({workspace}) exceed device budget ({})",
+        config.device_budget
+    );
+    let peak = spark_admission_budget(config, resident, 0, 0, transient, workspace)?;
+    tracing::info!(
+        rank = config.rank,
+        world = config.world,
+        family = source.family,
+        layer_count = staged_layers.len(),
+        resident_bytes = resident,
+        workspace_bytes = workspace,
+        transient_staging_bytes = transient,
+        load_peak_bytes = peak.load_peak,
+        serve_peak_bytes = peak.serve_peak,
+        device_budget_bytes = config.device_budget,
+        package = %directory.display(),
+        "FITQ 2.0 Spark residency plan"
+    );
+    ensure!(
+        peak.load_peak <= config.device_budget && peak.serve_peak <= config.device_budget,
+        "FITQ 2.0 Spark startup peak (load={}, serve={}) exceeds device budget {}",
+        peak.load_peak,
+        peak.serve_peak,
+        config.device_budget
+    );
+    admit_worker_peak(
+        library,
+        config.rank,
+        super::LoadPath::Mount,
+        peak.load_peak,
+        peak.serve_peak,
+    )?;
+    let remaining = config
+        .device_budget
+        .checked_sub(resident)
+        .context("FITQ 2.0 Spark mount arena exceeds device budget")?;
+    let device = crate::shared::memory::device::Device {
+        library,
+        id: library.cuda_get_device()?,
+    };
+    let plans_and_residencies: Vec<_> = staged_layers
+        .into_iter()
+        .zip(rank_plan.residencies.into_iter())
+        .map(|((_, staged), residency)| (staged, residency))
+        .collect();
+    let weights = crate::shared::experts::exl3::fitq2::mount_fitq2_spark_layers(
+        device,
+        &source.view,
+        plans_and_residencies,
+        workspace,
+        config.device_budget,
+    )?;
+    Ok((Weights::Exl3(Rc::new(weights)), remaining))
 }
 
 pub(super) fn load_exl3<'a>(

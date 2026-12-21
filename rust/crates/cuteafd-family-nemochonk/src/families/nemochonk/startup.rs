@@ -22,7 +22,7 @@ use crate::shared::{
         device::{Allocation, Device, Stream},
         Tag,
     },
-    placement::{load_while_admitting, Fitq2SparkRankInput, SparkAdmission},
+    placement::{load_while_admitting, Fitq2RemoteSparkRankInput, Fitq2SparkRankInput, SparkAdmission},
     prefix::{PrefixArgs, Reader},
     spark_intake::SparkLink,
 };
@@ -429,21 +429,77 @@ pub(super) fn plan_fitq2_spark_admission(
         return SparkAdmission::plan_fitq2(view, geometry, working, world, model, policy, &[]);
     }
     let trunk_tiers = catalog.routed_manifest.decoder_tiers();
+    let pkg_dir = fitq2::fitq2_package_dir(manifest_path, native_lib, cfg, trunk_tiers)?;
+    if fitq2::pkg_root_has_spark_layouts(&pkg_dir) {
+        let mut per_rank_plans = Vec::with_capacity(world);
+        let mut per_rank_pkgs = Vec::with_capacity(world);
+        for rank in 0..world {
+            let pkg = fitq2::fitq2_layout_directory(
+                manifest_path,
+                native_lib,
+                cfg,
+                trunk_tiers,
+                &format!("tp{world}-rank{rank}"),
+            )?;
+            let tile_order =
+                fitq2::fitq2_spark_package_tile_order(&pkg, geometry, &model.executions, policy)?;
+            let mut all_plans = fitq2::plan_trunk_routed_staging(
+                cfg, catalog, view, world, rank, true, tile_order,
+            )?;
+            let mut rank_plans = Vec::with_capacity(working.spark_layers.len());
+            for &sublayer in &working.spark_layers {
+                let plan = all_plans.remove(&sublayer).with_context(|| {
+                    format!(
+                        "NemoChonk FITQ 2.0 Spark rank {rank}/{world} missing assigned sublayer {sublayer}"
+                    )
+                })?;
+                rank_plans.push(plan);
+            }
+            per_rank_plans.push(rank_plans);
+            per_rank_pkgs.push(pkg);
+        }
+        let rank_inputs: Vec<Fitq2SparkRankInput<'_>> = (0..world)
+            .map(|rank| Fitq2SparkRankInput {
+                plans: &per_rank_plans[rank],
+                package: per_rank_pkgs[rank].as_path(),
+                device_budget: spark_device_budgets[rank],
+            })
+            .collect();
+        return SparkAdmission::plan_fitq2(view, geometry, working, world, model, policy, &rank_inputs);
+    }
+
+    ensure!(
+        world > 0 && cfg.moe.expert_hidden_dim % world == 0,
+        "NemoChonk FITQ 2.0 expert_hidden_dim {} does not divide {world} Spark ranks",
+        cfg.moe.expert_hidden_dim
+    );
+    let rtx_pkg = ["rtx-tp1", "rtx-tp2"]
+        .into_iter()
+        .map(|layout| pkg_dir.join(layout))
+        .find(|p| p.is_dir())
+        .with_context(|| {
+            format!(
+                "NemoChonk FITQ 2.0 coordinator package {} lacks both rtx-tp1/rtx-tp2 and tp*-rank* layouts",
+                pkg_dir.display()
+            )
+        })?;
+    let tile_order = fitq2::fitq2_package_tile_order(
+        &rtx_pkg,
+        geometry,
+        model.executions.compiled_capacity() as usize,
+        policy,
+    )?;
+    let width = u32::try_from(cfg.moe.expert_hidden_dim / world)
+        .context("NemoChonk FITQ 2.0 Spark width overflows u32")?;
+    let ws = cuteafd_loader_nemochonk::families::nemochonk::workspace::spark_exl3_workspace(
+        cfg,
+        width,
+        &model.executions,
+    )?;
     let mut per_rank_plans = Vec::with_capacity(world);
-    let mut per_rank_pkgs = Vec::with_capacity(world);
     for rank in 0..world {
-        let pkg = fitq2::fitq2_layout_directory(
-            manifest_path,
-            native_lib,
-            cfg,
-            trunk_tiers,
-            &format!("tp{world}-rank{rank}"),
-        )?;
-        let tile_order =
-            fitq2::fitq2_spark_package_tile_order(&pkg, geometry, &model.executions, policy)?;
-        let mut all_plans = fitq2::plan_trunk_routed_staging(
-            cfg, catalog, view, world, rank, true, tile_order,
-        )?;
+        let mut all_plans =
+            fitq2::plan_trunk_routed_staging(cfg, catalog, view, world, rank, true, tile_order)?;
         let mut rank_plans = Vec::with_capacity(working.spark_layers.len());
         for &sublayer in &working.spark_layers {
             let plan = all_plans.remove(&sublayer).with_context(|| {
@@ -454,16 +510,23 @@ pub(super) fn plan_fitq2_spark_admission(
             rank_plans.push(plan);
         }
         per_rank_plans.push(rank_plans);
-        per_rank_pkgs.push(pkg);
     }
-    let rank_inputs: Vec<Fitq2SparkRankInput<'_>> = (0..world)
-        .map(|rank| Fitq2SparkRankInput {
+    let remote_inputs: Vec<Fitq2RemoteSparkRankInput<'_>> = (0..world)
+        .map(|rank| Fitq2RemoteSparkRankInput {
             plans: &per_rank_plans[rank],
-            package: per_rank_pkgs[rank].as_path(),
+            workspace_bound: ws,
             device_budget: spark_device_budgets[rank],
         })
         .collect();
-    SparkAdmission::plan_fitq2(view, geometry, working, world, model, policy, &rank_inputs)
+    SparkAdmission::plan_fitq2_remote_workers(
+        view,
+        geometry,
+        working,
+        world,
+        model,
+        policy,
+        &remote_inputs,
+    )
 }
 
 /// Routed execution placement checked by [`gate_fitq2_native_before_mount`] before connecting

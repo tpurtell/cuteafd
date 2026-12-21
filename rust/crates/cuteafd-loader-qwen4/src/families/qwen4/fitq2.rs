@@ -1581,12 +1581,78 @@ fn load_installed_manifests(
         .collect()
 }
 
-/// Resolve the installed EXL3 routed package directory (`exl3/<pkg>`) beside `PROGRAMS.json`.
+/// Resolve the installed EXL3 routed package directory (`exl3/<pkg>` or `../lib/exl3/<pkg>`)
+/// beside `PROGRAMS.json`.
 pub fn package_root_beside(manifest_path: &Path, pkg: &str) -> Result<PathBuf> {
     let parent = manifest_path
         .parent()
         .context("PROGRAMS.json path has no parent directory")?;
-    Ok(parent.join("exl3").join(pkg))
+    let beside = parent.join("exl3").join(pkg);
+    if beside.is_dir() {
+        return Ok(beside);
+    }
+    let sibling_lib = parent.join("../lib/exl3").join(pkg);
+    if sibling_lib.is_dir() {
+        return Ok(sibling_lib);
+    }
+    Ok(beside)
+}
+
+/// True iff `pkg_root` contains at least one SM121 Spark rank layout directory
+/// (`tp<world>-rank<rank>`).
+///
+/// Separated SM120 coordinator builds only package local coordinator layouts
+/// (`rtx-tp1`, `rtx-tp2`); SM121 Spark layouts (`tp1-rank0`, `tp2-rank*`,
+/// `tp4-rank*`, `tp8-rank*`) live on the Spark worker hosts and are verified locally
+/// during `cuteafd serve-experts`. Combined/test banks containing any `tp*-rank*`
+/// layout are still verified fail-closed across every rank of the active world.
+pub fn pkg_root_has_spark_layouts(pkg_root: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(pkg_root) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        if !entry.path().is_dir() {
+            return false;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        let Some(rest) = name.strip_prefix("tp") else {
+            return false;
+        };
+        let Some((world, rank)) = rest.split_once("-rank") else {
+            return false;
+        };
+        !world.is_empty()
+            && world.bytes().all(|b| b.is_ascii_digit())
+            && !rank.is_empty()
+            && rank.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// Compute the SM121 offline-census workspace bound for one Spark rank partition when
+/// the coordinator runs from an SM120-only build without local `tp{world}-rank{rank}`
+/// directories.
+pub fn spark_census_workspace_bound(
+    part: &Qwen4Fitq2RankPartition,
+    executions: &cuteafd_core::SparkExecutions,
+    spark_prefill: Policy,
+) -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
+    let geometry = ExpertGeometry::QWEN4_MOE;
+    let row_policy = Exl3RowPolicy::for_geometry(geometry);
+    executions
+        .workspace_bytes(|extent| -> Result<cuteafd_core::OwnerBytes> {
+            let caps = row_policy.capacities(extent.capacity as usize)?;
+            let manifests =
+                find_census_manifests(part.width, &caps, spark_prefill, part.expert_count)?;
+            let scratch = exl3_workspace_bytes(&manifests, false, Exl3Epilogue::Sum)
+                .map_err(|e| anyhow::anyhow!("Spark offline workspace layout: {e}"))?;
+            cuteafd_loader_plan::plan::layout::spark_slots::exl3_singleton_owner_bytes(
+                scratch, geometry, extent,
+            )
+        })?
+        .context("FITQ 2.0 Spark offline workspace overflow")
 }
 
 fn layout_ships_a8(layout_root: &Path, prefill_caps: &[u32]) -> bool {
@@ -1640,7 +1706,7 @@ pub(super) fn resolve_bank_prefill_policy(
     };
 
     let spark_ships_a8 = if topology.has_spark_layers() {
-        match installed_root {
+        match installed_root.filter(|root| pkg_root_has_spark_layouts(root)) {
             Some(root) => {
                 let mut all_have_a8 = true;
                 for rank in 0..topology.spark_ranks {
@@ -1652,7 +1718,8 @@ pub(super) fn resolve_bank_prefill_policy(
                 }
                 all_have_a8
             }
-            // Offline census carries SM121 A8 manifests only for legacy eligible pairs.
+            // Offline census (or SM120-only coordinator build without local SM121 `tp*-rank*`
+            // layouts) carries SM121 A8 manifests only for eligible pairs.
             None => cuteafd_loader_io::formats::exl3_storage::fitq_supports_spark_a8(
                 &catalog.routed_pair,
             ),
@@ -2018,6 +2085,10 @@ pub struct ProgramBankVerification {
     pub package_name: String,
     pub rtx_layouts: Vec<String>,
     pub spark_layouts: Vec<String>,
+    /// True when SM121 `tp{world}-rank{rank}` manifests were present beside `PROGRAMS.json`
+    /// and verified directly; false on separated SM120-only coordinator builds where Spark
+    /// workers verify their own local SM121 packages in `cuteafd serve-experts`.
+    pub spark_bank_verified_locally: bool,
     pub dense_core_programs: Vec<String>,
     pub compact_stage_programs: Vec<String>,
     pub resolved_prefill: ResolvedFitq2Prefill,
@@ -2332,49 +2403,37 @@ pub fn verify_program_bank(
     }
 
     // 5. Verify Spark routed program bank for every rank in 1, 2, 4, or 8 Sparks.
+    // On combined/test banks (any `tp*-rank*` present beside `PROGRAMS.json`), verify EVERY
+    // active Spark rank fail-closed. On separated SM120-only coordinator builds (only `rtx-tp*`
+    // packaged beside coordinator `PROGRAMS.json`), verify the coordinator's SM120 Option-C
+    // package and SM121 census coverage here, leaving per-rank SM121 artifact verification to
+    // each Spark worker's own `cuteafd serve-experts` startup.
     let mut spark_layouts = Vec::new();
+    let local_spark_bank = pkg_root_has_spark_layouts(&pkg_root);
+    let mut spark_bank_verified_locally = false;
     if topology.has_spark_layers() {
         let spark_prefill = resolved_prefill
             .spark_routed
             .context("Spark topology missing resolved prefill policy")?;
-        for rank in 0..topology.spark_ranks {
-            let part = topology.spark_partition(&catalog.geometry, rank)?;
-            let dir = pkg_root.join(&part.layout_name);
-            ensure!(
-                dir.is_dir(),
-                "missing Qwen4 MoE FITQ 2.0 Spark program bank layout {}",
-                dir.display()
-            );
-            ensure_no_segments_program(&dir)?;
-            for &cap in &capacities {
-                let a16_path = dir.join(format!("m{cap}/v41_exl3.json"));
-                let a16_val: Value = serde_json::from_slice(
-                    &fs::read(&a16_path)
-                        .with_context(|| format!("missing Spark program key {}", a16_path.display()))?,
-                )?;
-                let order = validate_exl3_manifest_entry(
-                    &a16_val,
-                    &a16_path,
-                    [12, 1],
-                    Some(48),
-                    part.width,
-                    part.expert_count,
-                    catalog.routed_pair,
-                    "bf16",
-                    cap,
-                    false,
-                    true,
-                )?;
-                record_tile_order(order, &a16_path)?;
-                if spark_prefill.routed_a8(cap) {
-                    let a8_path = dir.join(format!("m{cap}-a8/v41_exl3.json"));
-                    let a8_val: Value = serde_json::from_slice(
-                        &fs::read(&a8_path)
-                            .with_context(|| format!("missing Spark A8 program key {}", a8_path.display()))?,
+        if local_spark_bank {
+            for rank in 0..topology.spark_ranks {
+                let part = topology.spark_partition(&catalog.geometry, rank)?;
+                let dir = pkg_root.join(&part.layout_name);
+                ensure!(
+                    dir.is_dir(),
+                    "missing Qwen4 MoE FITQ 2.0 Spark program bank layout {}",
+                    dir.display()
+                );
+                ensure_no_segments_program(&dir)?;
+                for &cap in &capacities {
+                    let a16_path = dir.join(format!("m{cap}/v41_exl3.json"));
+                    let a16_val: Value = serde_json::from_slice(
+                        &fs::read(&a16_path)
+                            .with_context(|| format!("missing Spark program key {}", a16_path.display()))?,
                     )?;
                     let order = validate_exl3_manifest_entry(
-                        &a8_val,
-                        &a8_path,
+                        &a16_val,
+                        &a16_path,
                         [12, 1],
                         Some(48),
                         part.width,
@@ -2382,13 +2441,83 @@ pub fn verify_program_bank(
                         catalog.routed_pair,
                         "bf16",
                         cap,
-                        true,
+                        false,
                         true,
                     )?;
-                    record_tile_order(order, &a8_path)?;
+                    record_tile_order(order, &a16_path)?;
+                    if spark_prefill.routed_a8(cap) {
+                        let a8_path = dir.join(format!("m{cap}-a8/v41_exl3.json"));
+                        let a8_val: Value = serde_json::from_slice(
+                            &fs::read(&a8_path)
+                                .with_context(|| format!("missing Spark A8 program key {}", a8_path.display()))?,
+                        )?;
+                        let order = validate_exl3_manifest_entry(
+                            &a8_val,
+                            &a8_path,
+                            [12, 1],
+                            Some(48),
+                            part.width,
+                            part.expert_count,
+                            catalog.routed_pair,
+                            "bf16",
+                            cap,
+                            true,
+                            true,
+                        )?;
+                        record_tile_order(order, &a8_path)?;
+                    }
+                }
+                spark_layouts.push(part.layout_name);
+            }
+            spark_bank_verified_locally = true;
+        } else {
+            if topology.onboard_layers == 0 {
+                ensure!(
+                    rtx_dir.is_dir(),
+                    "missing Qwen4 MoE FITQ 2.0 coordinator RTX layout {} (and no local SM121 Spark layouts in {})",
+                    rtx_dir.display(),
+                    pkg_root.display()
+                );
+                ensure_no_segments_program(&rtx_dir)?;
+                for &cap in &capacities {
+                    let a16_path = rtx_dir.join(format!("m{cap}/v41_exl3.json"));
+                    let a16_val: Value = serde_json::from_slice(
+                        &fs::read(&a16_path).with_context(|| {
+                            format!("missing coordinator RTX program key {}", a16_path.display())
+                        })?,
+                    )?;
+                    let order = validate_exl3_manifest_entry(
+                        &a16_val,
+                        &a16_path,
+                        [12, 0],
+                        None,
+                        rtx_part0.width,
+                        rtx_part0.expert_count,
+                        catalog.routed_pair,
+                        "fp32",
+                        cap,
+                        false,
+                        false,
+                    )?;
+                    record_tile_order(order, &a16_path)?;
                 }
             }
-            spark_layouts.push(part.layout_name);
+            for rank in 0..topology.spark_ranks {
+                let part = topology.spark_partition(&catalog.geometry, rank)?;
+                let _ = find_census_manifests(
+                    part.width,
+                    &capacities,
+                    spark_prefill,
+                    part.expert_count,
+                )
+                .with_context(|| {
+                    format!(
+                        "Qwen4 MoE FITQ 2.0 Spark rank {rank} ({}) lacks SM121 census coverage",
+                        part.layout_name
+                    )
+                })?;
+                spark_layouts.push(part.layout_name);
+            }
         }
     }
 
@@ -2400,6 +2529,7 @@ pub fn verify_program_bank(
         package_name: pkg_name,
         rtx_layouts,
         spark_layouts,
+        spark_bank_verified_locally,
         dense_core_programs,
         compact_stage_programs,
         resolved_prefill,
