@@ -22,8 +22,6 @@ use cuteafd_ffi::{
 use cuteafd_loader_muse_glimmer::families::muse_glimmer::{Config, KvLayout, Layer, MuseKvFormats};
 use std::{ffi::c_void, ptr::null_mut, rc::Rc};
 
-pub const H: usize = 6656;
-pub const V: usize = 202048;
 type Ptr = *mut c_void;
 
 // MuseGlimmerTextRotaryEmbedding computes the power and reciprocal in
@@ -174,6 +172,7 @@ fn metadata(
     slots: usize,
     pages: usize,
     context: usize,
+    vocab: usize,
 ) -> Result<(Vec<Row>, Vec<u32>)> {
     ensure!(input.len() <= width && rank < 2, "invalid Glimmer step");
     let mut slots_seen = std::collections::BTreeMap::new();
@@ -181,7 +180,7 @@ fn metadata(
     let mut rows = vec![Row::PAD; width];
     for (dst, r) in rows.iter_mut().zip(input) {
         ensure!(
-            r.token < V as u32
+            (r.token as usize) < vocab
                 && r.slot < slots
                 && r.slot < u32::MAX as usize
                 && r.position < context
@@ -272,25 +271,39 @@ impl<'a> Rank<'a> {
                 && context <= cfg.max_position_embeddings,
             "invalid Glimmer rank geometry"
         );
+        // The CUDA attention and RoPE tables specialize D=128, GQA 16:1.
+        ensure!(
+            matches!(ranks, 1 | 2)
+                && cfg.head_dim == 128
+                && cfg.num_key_value_heads == 2
+                && cfg.num_attention_heads == 16 * cfg.num_key_value_heads
+                && cfg.intermediate_size.is_multiple_of(ranks)
+                && cfg.vocab_size.is_multiple_of(ranks),
+            "invalid Glimmer kernel geometry"
+        );
         let stream = Rc::new(Stream::new(device)?);
         let graphs = Graphs::new(&stream, reserve)?;
         let event = Event::new(device)?;
         let alloc = |bytes, name| Allocation::new(device, bytes, Tag::workspace(name));
         let capacity = width.max(prefill);
+        let h = cfg.hidden_size;
         let work = alloc(
-            2 * capacity * (3 * H + 2 * cfg.intermediate_size / ranks),
+            2 * capacity * (3 * h + 2 * cfg.intermediate_size / ranks),
             "glimmer/lane",
         )?;
         let rows = alloc(capacity * size_of::<Row>(), "glimmer/rows")?;
         let table = alloc(kv.slots * context.div_ceil(64) * 4, "glimmer/pages")?;
         // TP reductions reuse the logits shard before vocabulary projection.
-        let reduction = if ranks == 2 { capacity * H * 4 } else { 0 };
-        let partial = alloc(reduction.max(width * V * 4 / ranks), "glimmer/logits")?;
+        let reduction = if ranks == 2 { capacity * h * 4 } else { 0 };
+        let partial = alloc(
+            reduction.max(width * cfg.vocab_size * 4 / ranks),
+            "glimmer/logits",
+        )?;
         let gathered = (ranks == 2 && rank == 0)
-            .then(|| alloc(width * V * 4, "glimmer/gather"))
+            .then(|| alloc(width * cfg.vocab_size * 4, "glimmer/gather"))
             .transpose()?;
         let peer = (ranks == 2)
-            .then(|| alloc(capacity * H * 2, "glimmer/peer"))
+            .then(|| alloc(capacity * h * 2, "glimmer/peer"))
             .transpose()?;
         // No pinned staging creation inside a live step or a peer wait.
         device.run(|| {
@@ -298,7 +311,7 @@ impl<'a> Rank<'a> {
             for dst in [
                 rows.buffer,
                 table.buffer,
-                view(work.buffer, capacity * H * 2, capacity * H * 2)?,
+                view(work.buffer, capacity * h * 2, capacity * h * 2)?,
             ] {
                 unsafe {
                     device.library.reserve_h2d_ordered(dst, stream.raw)?;
@@ -336,14 +349,16 @@ impl<'a> Rank<'a> {
             self.kv.slots,
             self.kv.pages,
             self.context,
+            self.cfg.vocab_size,
         )?;
         // The normalization plane is dead until after the embedding kernel.
         // Reuse it for the device-side contiguous media rows.
-        let plane = self.plane(H, H)?;
+        let h = self.cfg.hidden_size;
+        let plane = self.plane(h, h)?;
         let mut features = Vec::new();
         for (dst, src) in rows.iter_mut().zip(input) {
             if let Some(feature) = src.media {
-                ensure!(feature.len() == 2 * H, "invalid Glimmer media row");
+                ensure!(feature.len() == 2 * h, "invalid Glimmer media row");
                 dst.media = plane.ptr.wrapping_byte_add(features.len());
                 features.extend_from_slice(feature);
             }
@@ -407,7 +422,10 @@ impl<'a> Rank<'a> {
             rows: self.rows.buffer.ptr.cast(),
             pages: self.table.buffer.ptr.cast(),
             count: self.width as i32,
-            kv_heads: (2 / self.ranks) as i32,
+            kv_heads: (c.num_key_value_heads / self.ranks).try_into()?,
+            hidden: c.hidden_size.try_into()?,
+            local_intermediate: (c.intermediate_size / self.ranks).try_into()?,
+            local_vocab: (c.vocab_size / self.ranks).try_into()?,
             ring: self.kv.layout.ring.rows as i32,
             window: if sliding { c.sliding_window as i32 } else { 0 },
             format: format_id(if sliding {
@@ -471,9 +489,10 @@ impl<'a> Rank<'a> {
         };
         let mut b = self.batch(layer.min(self.cfg.num_hidden_layers - 1))?;
         b.count = count.try_into()?;
-        let hidden = self.plane(0, H)?;
-        let norm = self.plane(H, H)?;
-        let delta = self.plane(2 * H, H)?;
+        let h = self.cfg.hidden_size;
+        let hidden = self.plane(0, h)?;
+        let norm = self.plane(h, h)?;
+        let delta = self.plane(2 * h, h)?;
         let run = |op, x: Ptr, w: Ptr, y: Ptr| {
             // SAFETY: internal section uses disjoint validated rank-local planes,
             // with in-place residual or activation only where the op requires it.
@@ -482,8 +501,10 @@ impl<'a> Rank<'a> {
         if key == Key::Attention(0) {
             run(
                 Op::Embed,
-                self.weights
-                    .tensor("model.language_model.embed_tokens.weight", V * H)?,
+                self.weights.tensor(
+                    "model.language_model.embed_tokens.weight",
+                    self.cfg.vocab_size * h,
+                )?,
                 null_mut(),
                 hidden.ptr,
             )?;
@@ -495,14 +516,14 @@ impl<'a> Rank<'a> {
             };
             let weight = self.weights.tensor(
                 &format!("model.language_model.layers.{idx}.post_{kind}_layernorm.weight"),
-                H,
+                h,
             )?;
             let branch = if let Some(peer) = &self.peer {
                 // At the TP boundary norm and delta form one FP32 partial.
                 // The dead QKV/MLP planes hold the peer partial; this rank's
                 // logits shard is free for the sum until the final head.
-                let local = self.plane(H, 2 * H)?;
-                let remote = self.plane(3 * H, 2 * H)?;
+                let local = self.plane(h, 2 * h)?;
+                let remote = self.plane(3 * h, 2 * h)?;
                 let inputs = if self.rank == 0 {
                     [local, remote]
                 } else {
@@ -516,8 +537,9 @@ impl<'a> Rank<'a> {
                 self.weights.reduce(
                     &format!("model.language_model.layers.{idx}.{projection}"),
                     count,
+                    h,
                     inputs,
-                    view(self.partial.buffer, 0, count * H * 4)?,
+                    view(self.partial.buffer, 0, count * h * 4)?,
                     peer.buffer,
                     stream,
                 )?;
@@ -539,7 +561,7 @@ impl<'a> Rank<'a> {
                         && heads.iter().all(|&i| i < count),
                     "invalid Glimmer head rows"
                 );
-                let bytes = H * 2;
+                let bytes = h * 2;
                 if heads.windows(2).all(|w| w[0] + 1 == w[1]) {
                     (
                         view(hidden, heads[0] * bytes, heads.len() * bytes)?,
@@ -566,7 +588,7 @@ impl<'a> Rank<'a> {
             };
             let mut head_batch = b;
             head_batch.count = count.try_into()?;
-            let weight = self.weights.tensor("model.language_model.norm.weight", H)?;
+            let weight = self.weights.tensor("model.language_model.norm.weight", h)?;
             // SAFETY: selected hidden rows fit the norm plane and logits allocation.
             unsafe {
                 lib.glimmer_text(
@@ -585,8 +607,8 @@ impl<'a> Rank<'a> {
                 count,
                 norm,
                 self.partial.buffer,
-                H,
-                V / self.ranks,
+                h,
+                self.cfg.vocab_size / self.ranks,
                 stream,
             )?;
             // SAFETY: same shard and row extent as the head projection.
@@ -613,16 +635,16 @@ impl<'a> Rank<'a> {
             Op::Pre,
             hidden.ptr,
             self.weights
-                .tensor(&format!("{prefix}.{name}_layernorm.weight"), H)?,
+                .tensor(&format!("{prefix}.{name}_layernorm.weight"), h)?,
             norm.ptr,
         )?;
         let project = |stem: &str, x, y, k, n| {
-            if n == H && self.ranks == 2 {
+            if n == h && self.ranks == 2 {
                 return self.weights.partial(
                     &format!("{prefix}.{stem}_proj"),
                     count,
                     x,
-                    self.plane(H, 2 * H)?,
+                    self.plane(h, 2 * h)?,
                     k,
                     n,
                     stream,
@@ -631,9 +653,10 @@ impl<'a> Rank<'a> {
             self.weights
                 .project(&format!("{prefix}.{stem}_proj"), count, x, y, k, n, stream)
         };
-        let start = 3 * H;
+        let start = 3 * h;
         if matches!(key, Key::Attention(_)) {
-            let (q, k) = (4096 / self.ranks, 256 / self.ranks);
+            let q = self.cfg.num_attention_heads / self.ranks * self.cfg.head_dim;
+            let k = self.cfg.num_key_value_heads / self.ranks * self.cfg.head_dim;
             let query = self.plane(start, q)?;
             let key = self.plane(start + q, k)?;
             let value = self.plane(start + q + k, k)?;
@@ -644,7 +667,7 @@ impl<'a> Rank<'a> {
                 ("self_attn.v", value, k),
                 ("self_attn.gate", gate, q),
             ] {
-                project(name, norm, out, H, n)?;
+                project(name, norm, out, h, n)?;
             }
             let attention = |start: usize, count: usize| {
                 let mut part = b;
@@ -687,15 +710,15 @@ impl<'a> Rank<'a> {
             } else {
                 attention(0, count)?;
             }
-            project("self_attn.o", gate, delta, q, H)
+            project("self_attn.o", gate, delta, q, h)
         } else {
             let i = self.cfg.intermediate_size / self.ranks;
             let gate = self.plane(start, i)?;
             let up = self.plane(start + i, i)?;
-            project("mlp.gate", norm, gate, H, i)?;
-            project("mlp.up", norm, up, H, i)?;
+            project("mlp.gate", norm, gate, h, i)?;
+            project("mlp.up", norm, up, h, i)?;
             run(Op::SwiGlu, gate.ptr, up.ptr, null_mut())?;
-            project("mlp.down", gate, delta, i, H)
+            project("mlp.down", gate, delta, i, h)
         }
     }
 }
@@ -761,8 +784,11 @@ impl<'a> Engine<'a> {
     pub fn width(&self) -> usize {
         self.ranks[0].width
     }
+    pub fn config(&self) -> &Config {
+        &self.ranks[0].cfg
+    }
     pub fn layers(&self) -> usize {
-        self.ranks[0].cfg.num_hidden_layers
+        self.config().num_hidden_layers
     }
     pub fn context(&self) -> usize {
         self.ranks[0].context
@@ -795,11 +821,12 @@ impl<'a> Engine<'a> {
         for (i, r) in self.ranks.iter().enumerate() {
             let d = r.stream.device;
             let other = &self.ranks[1 - i];
+            let h = r.cfg.hidden_size;
             if key == Key::Head {
                 if i != 0 {
                     continue;
                 }
-                let bytes = V * 4 / 2;
+                let bytes = r.cfg.vocab_size * 4 / r.ranks;
                 let mut regions = Vec::new();
                 for row in 0..count {
                     for rank in &self.ranks {
@@ -822,12 +849,12 @@ impl<'a> Engine<'a> {
                     d.run(|| unsafe { d.library.sm_copy_regions(copies, r.stream.raw) })?;
                 }
             } else {
-                let src = other.plane(H, 2 * H)?;
-                let dst = r.plane(3 * H, 2 * H)?;
+                let src = other.plane(h, 2 * h)?;
+                let dst = r.plane(3 * h, 2 * h)?;
                 // SAFETY: same ordering as the vocabulary gather.
                 d.run(|| unsafe {
                     d.library.sm_copy_regions(
-                        &[(dst.ptr, src.ptr.cast_const(), (count * H * 4) as u64)],
+                        &[(dst.ptr, src.ptr.cast_const(), (count * h * 4) as u64)],
                         r.stream.raw,
                     )
                 })?;
@@ -1031,15 +1058,16 @@ mod tests {
                 ..row
             })
             .collect::<Vec<_>>();
-        let (full, table) = metadata(&many, 0, 128, 1, 12, 192)?;
-        let (single, one) = metadata(&[row], 0, 128, 1, 12, 192)?;
+        assert!(metadata(&[row], 0, 128, 1, 12, 192, 200000).is_err());
+        let (full, table) = metadata(&many, 0, 128, 1, 12, 192, 200001)?;
+        let (single, one) = metadata(&[row], 0, 128, 1, 12, 192, 200001)?;
         assert_eq!(table, one);
         assert_eq!(one, pages);
         assert_eq!(single[0].position, full[0].position);
         assert!(single[1..].iter().all(|r| r.slot == u32::MAX));
         assert_eq!(full[127].position, 190);
-        assert!(metadata(&[row, row], 0, 128, 1, 12, 192).is_err());
-        assert!(metadata(&[row], 0, 128, 1, 10, 192).is_err());
+        assert!(metadata(&[row, row], 0, 128, 1, 12, 192, 200001).is_err());
+        assert!(metadata(&[row], 0, 128, 1, 10, 192, 200001).is_err());
         Ok(())
     }
     #[test]
@@ -1085,7 +1113,7 @@ mod tests {
                     media: None,
                 })
                 .collect::<Vec<_>>();
-            let (rows, table) = metadata(&input, 1, width, 2, 80, 2560)?;
+            let (rows, table) = metadata(&input, 1, width, 2, 80, 2560, 200001)?;
             let mut writes = std::collections::BTreeSet::new();
             for row in rows {
                 let pos = row.position as usize;

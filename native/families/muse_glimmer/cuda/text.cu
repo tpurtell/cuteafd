@@ -11,8 +11,6 @@ namespace {
 using B = __nv_bfloat16;
 using F8 = __nv_fp8_e4m3;
 constexpr int D = 128;
-constexpr int H = 6656;
-constexpr int V = 202048;
 struct Row {
   uint32_t token, position, slot, page_offset;
   const B* media;
@@ -23,12 +21,13 @@ struct Batch {
   int count, kv_heads, ring, window, format;
   float eps, post_eps, q_scale, multiplier, cap;
   int record_bytes;
+  int hidden, local_intermediate, local_vocab;
   float inv_freq[D / 2];
   B* staged;
   const uint32_t *k_signs, *v_signs;
   uint64_t slot_elements;
 };
-static_assert(sizeof(Row) == 24 && sizeof(Batch) == 352);
+static_assert(sizeof(Row) == 24 && sizeof(Batch) == 360);
 
 __device__ float maximum(float x) {
   for (int i = 16; i; i >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, i));
@@ -74,20 +73,20 @@ enum Op { Embed, Pre, PostAdd, Final, Attention, SwiGLU, Logits, Seal };
 
 __global__ void norm(Batch b, int op, const B* x, const B* w, B* y) {
   int r = blockIdx.x;
-  y += r * H;
+  y += r * b.hidden;
   if (op == Embed) {
     Row row = b.rows[r];
     if (row.slot == UINT32_MAX || row.media) {
-      for (int i = threadIdx.x; i < H; i += blockDim.x)
+      for (int i = threadIdx.x; i < b.hidden; i += blockDim.x)
         y[i] = row.slot == UINT32_MAX ? B(0.f) : row.media[i];
       return;
     }
-    x += size_t(row.token) * H;
+    x += size_t(row.token) * b.hidden;
   } else {
-    x += r * H;
+    x += r * b.hidden;
   }
-  float a = inv_rms(x, H, op == PostAdd ? b.post_eps : b.eps);
-  for (int i = threadIdx.x; i < H; i += blockDim.x) {
+  float a = inv_rms(x, b.hidden, op == PostAdd ? b.post_eps : b.eps);
+  for (int i = threadIdx.x; i < b.hidden; i += blockDim.x) {
     float scale = op == Embed ? 1.f : float(w[i]) + (op == Final ? 0.f : 1.f);
     B n = B(float(x[i]) * a * scale);
     y[i] = op == PostAdd ? B(float(y[i]) + float(n)) : n;
@@ -245,14 +244,19 @@ __global__ void finish(Batch b, float* logits, int n) {
 }
 } // namespace
 
-extern "C" __attribute__((visibility("default"))) int cuteafd_glimmer_text_v3(
+extern "C" __attribute__((visibility("default"))) int cuteafd_glimmer_text_v4(
     const void* batch_ptr, int op, __nv_bfloat16* x, const __nv_bfloat16* w,
     __nv_bfloat16* y, __nv_bfloat16* gate, void* pool, cudaStream_t stream) {
   const auto* batch = static_cast<const Batch*>(batch_ptr);
   if (!batch || !x || batch->count <= 0 || batch->count > 8192 ||
       (batch->kv_heads != 1 && batch->kv_heads != 2)) return int(cudaErrorInvalidValue);
   Batch b = *batch;
-  int n = b.count * b.kv_heads;
+  // Keep row offsets and rounded-up launch sizes in signed int range.
+  const int limit = (INT32_MAX - 255) / b.count;
+  if (b.hidden <= 0 || b.hidden > limit || b.local_intermediate <= 0 ||
+      b.local_intermediate > limit || b.local_vocab <= 0 || b.local_vocab > limit)
+    return int(cudaErrorInvalidValue);
+  int n;
   switch (op) {
     case Embed: case Pre: case PostAdd: case Final:
       norm<<<b.count,256,0,stream>>>(b, op, x, w, y);
@@ -288,11 +292,11 @@ extern "C" __attribute__((visibility("default"))) int cuteafd_glimmer_text_v3(
       break;
     }
     case SwiGLU:
-      n *= 9984;
+      n = b.count * b.local_intermediate;
       swiglu<<<(n+255)/256,256,0,stream>>>(x, w, n);
       break;
     case Logits:
-      n *= V / 2;
+      n = b.count * b.local_vocab;
       finish<<<(n+255)/256,256,0,stream>>>(b, reinterpret_cast<float*>(x), n);
       break;
     default: return int(cudaErrorInvalidValue);

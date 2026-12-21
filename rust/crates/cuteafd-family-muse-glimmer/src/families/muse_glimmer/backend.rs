@@ -2,7 +2,7 @@
 //! acceptance. The only mutable model frontier is Placement::len.
 pub(super) use super::startup::worker;
 use super::{
-    engine::{Engine, StepRow, H, V},
+    engine::{Engine, StepRow},
     graphs::Key,
     prefix::{Placement, Prefix},
 };
@@ -34,6 +34,7 @@ pub trait Media {
         &self,
         job: NativeRequest,
         tokens: Vec<u32>,
+        cfg: &cuteafd_loader_muse_glimmer::families::muse_glimmer::Config,
         context: usize,
     ) -> Result<(scheduler::Prompt, RequestMedia, Vec<EncodeJob>)>;
     fn validate(&self, tokens: &[u32], media: &RequestMedia) -> Result<()>;
@@ -77,6 +78,7 @@ impl<'a, M> Glimmer<'a, M> {
         segments: Vec<UnitSegment>,
     ) -> Result<Option<DeviceLogits>> {
         let mut engine = self.engine.borrow_mut();
+        let vocab = engine.config().vocab_size;
         let prefill = matches!(cycle, Cycle::Prefill);
         if !prefill && engine.ranks()[0].kv.layout.open_page.is_some() {
             ensure!(
@@ -86,7 +88,12 @@ impl<'a, M> Glimmer<'a, M> {
         }
         let mut rows = Vec::new();
         for (placement, tokens) in sequences.iter() {
-            rows.extend(step_rows(placement, tokens, pool)?);
+            rows.extend(step_rows(
+                placement,
+                tokens,
+                pool,
+                engine.config().hidden_size,
+            )?);
         }
         let count = rows.len();
         let limit = if prefill {
@@ -130,11 +137,11 @@ impl<'a, M> Glimmer<'a, M> {
             ptr: engine.logits().ptr.wrapping_byte_add(if prefill {
                 0
             } else {
-                (count - logit_rows) * V * 4
+                (count - logit_rows) * vocab * 4
             }),
             rows: logit_rows,
-            vocab: V,
-            stride: V,
+            vocab,
+            stride: vocab,
             stream: engine.ranks()[0].stream.raw,
             greedy: None,
         }))
@@ -170,7 +177,12 @@ fn packed_segments(
         .collect())
 }
 
-fn step_rows<'p>(p: &'p Placement, tokens: &[u32], pool: &RefPagePool) -> Result<Vec<StepRow<'p>>> {
+fn step_rows<'p>(
+    p: &'p Placement,
+    tokens: &[u32],
+    pool: &RefPagePool,
+    hidden: usize,
+) -> Result<Vec<StepRow<'p>>> {
     let mut rows = Vec::with_capacity(tokens.len());
     for (i, &token) in tokens.iter().enumerate() {
         let position = p.len.checked_add(i).context("Glimmer position overflow")?;
@@ -188,10 +200,10 @@ fn step_rows<'p>(p: &'p Placement, tokens: &[u32], pool: &RefPagePool) -> Result
                 if position >= span.start
                     && position < span.checked_end().context("Glimmer media extent")?
                 {
-                    let at = (position - span.start) * 2 * H;
+                    let at = (position - span.start) * 2 * hidden;
                     feature = Some(
                         m.span_features(j)
-                            .and_then(|b| b.get(at..at + 2 * H))
+                            .and_then(|b| b.get(at..at + 2 * hidden))
                             .context("missing Glimmer media row")?,
                     );
                     break;
@@ -300,7 +312,7 @@ impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
         let e = self.engine.borrow();
         scheduler::Geometry {
             family: "muse_glimmer",
-            vocab_size: V,
+            vocab_size: e.config().vocab_size,
             max_context: self.context,
             slots: e.ranks()[0].kv.slots,
             prefill_rows: self.prefill,
@@ -360,7 +372,8 @@ impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
         job: NativeRequest,
         tokens: Vec<u32>,
     ) -> Result<(scheduler::Prompt, RequestMedia, Vec<EncodeJob>)> {
-        self.media.prepare(job, tokens, self.geometry().max_context)
+        self.media
+            .prepare(job, tokens, self.engine.borrow().config(), self.context)
     }
     fn probe_features(
         &self,
@@ -454,7 +467,7 @@ impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
             members,
             |i| {
                 Ok(DeviceLogits {
-                    ptr: logits.ptr.wrapping_byte_add(i * V * 4),
+                    ptr: logits.ptr.wrapping_byte_add(i * logits.stride * 4),
                     rows: 1,
                     ..logits
                 })
@@ -585,9 +598,10 @@ impl Media for super::vision::Binding {
         &self,
         job: NativeRequest,
         tokens: Vec<u32>,
+        cfg: &cuteafd_loader_muse_glimmer::families::muse_glimmer::Config,
         context: usize,
     ) -> Result<(scheduler::Prompt, RequestMedia, Vec<EncodeJob>)> {
-        self.prepare(job, tokens, V, H, context)
+        self.prepare(job, tokens, cfg.vocab_size, cfg.hidden_size, context)
     }
     fn validate(&self, tokens: &[u32], media: &RequestMedia) -> Result<()> {
         self.coordinates(tokens, media)
@@ -663,12 +677,12 @@ mod tests {
             len: 63,
             media: None,
         };
-        let rows = step_rows(&placement, &[42, 7], &pool)?;
+        let rows = step_rows(&placement, &[42, 7], &pool, 6656)?;
         assert_eq!(rows[1].position, 64);
         let _fork = pool.fork(&pages, 64, 2)?;
-        assert!(step_rows(&placement, &[42], &pool).is_err());
+        assert!(step_rows(&placement, &[42], &pool, 6656).is_err());
         placement.len = 64;
-        assert_eq!(step_rows(&placement, &[42], &pool)?[0].position, 64);
+        assert_eq!(step_rows(&placement, &[42], &pool, 6656)?[0].position, 64);
         Ok(())
     }
 }

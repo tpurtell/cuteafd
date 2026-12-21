@@ -282,6 +282,7 @@ impl<'a> Weights<'a> {
         &self,
         stem: &str,
         rows: usize,
+        hidden: usize,
         inputs: [Buffer; 2],
         sum: Buffer,
         out: Buffer,
@@ -289,7 +290,7 @@ impl<'a> Weights<'a> {
     ) -> Result<()> {
         let lib = self.device.library;
         let add = lib.f32_add()?;
-        let count = rows * super::engine::H;
+        let count = rows * hidden;
         ensure!(
             out.bytes >= count * 2 && sum.bytes >= count * 4,
             "Glimmer reduction output extent"

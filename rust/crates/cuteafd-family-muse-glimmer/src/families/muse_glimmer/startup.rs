@@ -1,7 +1,7 @@
 //! Measured startup uses the same placement recipe as offline planning.
 use super::{
     backend::Glimmer,
-    engine::{Engine, Kv, Rank, V},
+    engine::{Engine, Kv, Rank},
     serve::{self, ServeArgs},
     vision::Binding,
     weights::{ExactProjections, Weights},
@@ -50,7 +50,7 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
         .context("Glimmer checkpoint view")?;
     crate::cli::publish_core_view(view);
     let checkpoint = Checkpoint::open(&args.snapshot)?;
-    let binding = Binding::from_view(view, V)?;
+    let binding = Binding::from_view(view, checkpoint.config.vocab_size)?;
     let cfg = Rc::new(checkpoint.config.clone());
     let layouts = (0..world)
         .map(|i| checkpoint.weights(i, world))
