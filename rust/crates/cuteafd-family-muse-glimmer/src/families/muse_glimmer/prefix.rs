@@ -84,7 +84,8 @@ impl<'a> Prefix<'a> {
         let full = KvRecords::gqa_serving_rows(cache.formats.full, 2, 128);
         let sliding = KvRecords::gqa_serving_rows(cache.formats.sliding, 2, 128);
         let mut identity = PrefixIdentity::new("muse_glimmer_swa_windows_v1", full)
-            .with_split(cache.layout.geometry.kv_split());
+            .with_split(cache.layout.geometry.kv_split())
+            .with_rht128_digest(cache.layout.digest);
         if full != sliding {
             identity = identity.with_swa(sliding);
         }
@@ -147,7 +148,39 @@ impl<'a> Prefix<'a> {
         for (i, kv) in self.kv.iter().enumerate() {
             let ring = kv.layout.ring;
             let record = kv.layout.sliding_record_bytes as usize;
-            let layers = self.mark / (ring.window as usize * record);
+            let mut windows = self.mark;
+            if let Some(segment) = kv.layout.open_page {
+                let bytes = segment.bytes();
+                windows -= bytes;
+                let staged = view(
+                    kv.staging
+                        .as_ref()
+                        .context("missing Glimmer staging")?
+                        .buffer,
+                    p.slot * bytes,
+                    bytes,
+                )?;
+                let marked = view(
+                    self.marks[i].buffer,
+                    slot.0 as usize * self.mark + windows,
+                    bytes,
+                )?;
+                // SAFETY: both slot views belong to this rank, and Prefix
+                // owns the staging, mark and fenced streams until drain.
+                unsafe {
+                    crate::shared::bms_kernels::copy_open_page(
+                        &self.copies,
+                        kv.pool.device.library,
+                        i,
+                        segment,
+                        staged,
+                        marked,
+                        len,
+                        capture,
+                    )?;
+                }
+            }
+            let layers = windows / (ring.window as usize * record);
             for layer in 0..layers {
                 for (from, to, n) in runs(ring, len, p.slot, kv.slots, layer, record) {
                     let a = view(kv.rings.buffer, from, n)?;
@@ -168,7 +201,7 @@ impl PrefixFamily for Prefix<'_> {
     }
     fn layout(&self) -> FamilyLayout {
         FamilyLayout {
-            open_page: OpenPageRows::NoBmsPages,
+            open_page: OpenPageRows::of(self.kv[0].layout.open_page.is_some(), true),
             page_rows: PAGE_ROWS as usize,
             pages: self.kv[0].pages,
             page_bytes: self
@@ -182,6 +215,13 @@ impl PrefixFamily for Prefix<'_> {
             mark_store: MarkStore::Arena,
             page_owners: Default::default(),
             draft_page_bytes: 0,
+        }
+    }
+    fn write_frontier(&self, len: usize) -> usize {
+        if self.kv[0].layout.open_page.is_some() {
+            cuteafd_core::bms_write_frontier(len)
+        } else {
+            len
         }
     }
     fn capture_reach(&self) -> usize {
@@ -232,14 +272,16 @@ impl PrefixFamily for Prefix<'_> {
         for (i, k) in self.kv.iter().enumerate() {
             let bytes = k.layout.page_bytes as usize;
             for base in (0..k.pool.logical_bytes()).step_by(k.pages * bytes) {
-                let at = |id: u32| {
-                    view(
-                        k.pool.buffer,
-                        base + id as usize * bytes,
-                        c.rows * k.layout.record_bytes as usize,
-                    )
-                };
-                copies.push((i, at(c.to)?, at(c.from)?));
+                let record = k.layout.record_bytes as usize;
+                let payload = record * PAGE_ROWS as usize;
+                // A BMS tail carries the four headers after its records.
+                for (offset, n) in [(0, c.rows * record), (payload, bytes - payload)] {
+                    if n == 0 {
+                        continue;
+                    }
+                    let at = |id: u32| view(k.pool.buffer, base + id as usize * bytes + offset, n);
+                    copies.push((i, at(c.to)?, at(c.from)?));
+                }
             }
         }
         // SAFETY: live source and destination pages retained by the prefix cache.

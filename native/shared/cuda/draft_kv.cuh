@@ -105,18 +105,13 @@ __device__ __forceinline__ int int_code(float x, float scale, int zp) {
   return min(qmax, max(0, rounded + zp));
 }
 
-// One full warp owns one row/head, with lane+32*j input order just like
-// store<dim>(). Pass the BF16-rounded projection values to match K1. The
-// head owns complete i4 zero-point bytes, including an odd final nibble.
+// K1 group64 quantizer shared by plane and interleaved row records.
+// The caller owns field offsets and padding for its record layout.
 template <int dim, int bits>
-__device__ __forceinline__ void store_int(void* plane, uint64_t row, int head,
-                                        int heads, const float (&values)[dim / 32]) {
+__device__ __forceinline__ void store_int_fields(uint8_t* payload, __half* scales,
+                                                 uint8_t* zps, const float (&values)[dim / 32]) {
   using Layout = IntPlane<dim, bits>;
   const int lane = threadIdx.x % 32;
-  auto* record = static_cast<uint8_t*>(plane) + row * Layout::record_bytes(heads);
-  auto* payload = record + head * Layout::head_payload_bytes;
-  auto* scales = reinterpret_cast<__half*>(record + Layout::scales_offset(heads)) + head * Layout::groups;
-  auto* zps = record + Layout::zps_offset(heads) + head * Layout::head_zp_bytes;
   int low_zp = 0;
 #pragma unroll
   for (int g = 0; g < Layout::groups; ++g) {
@@ -160,6 +155,21 @@ __device__ __forceinline__ void store_int(void* plane, uint64_t row, int head,
       }
     }
   }
+}
+
+// One full warp owns one row/head, with lane+32*j input order just like
+// store<dim>(). Pass the BF16-rounded projection values to match K1. The
+// head owns complete i4 zero-point bytes, including an odd final nibble.
+template <int dim, int bits>
+__device__ __forceinline__ void store_int(void* plane, uint64_t row, int head,
+                                        int heads, const float (&values)[dim / 32]) {
+  using Layout = IntPlane<dim, bits>;
+  const int lane = threadIdx.x % 32;
+  auto* record = static_cast<uint8_t*>(plane) + row * Layout::record_bytes(heads);
+  auto* payload = record + head * Layout::head_payload_bytes;
+  auto* scales = reinterpret_cast<__half*>(record + Layout::scales_offset(heads)) + head * Layout::groups;
+  auto* zps = record + Layout::zps_offset(heads) + head * Layout::head_zp_bytes;
+  store_int_fields<dim, bits>(payload, scales, zps, values);
   if (head == 0 && lane < Layout::record_bytes(heads) - Layout::unaligned_bytes(heads))
     record[Layout::unaligned_bytes(heads) + lane] = 0;
 }

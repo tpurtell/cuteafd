@@ -231,10 +231,73 @@ fn admission_respects_capacity_and_optional_owners() -> Result<()> {
         accounting.dense_arena_alignment_bytes,
         weights.arena.padding_bytes() as u64
     );
+    opts.layout.as_mut().unwrap().glimmer_kv.full = GqaRowServingLayout::I4mr;
+    let rotated = input.plan(&opts)?;
+    assert!(rotated.executable(), "{:?}", rotated.hints);
     opts.layout.as_mut().unwrap().decode_graph_buckets = BucketsMode::On;
     assert!(!input.plan(&opts)?.executable());
     opts.layout.as_mut().unwrap().decode_graph_buckets = BucketsMode::Auto;
     opts.layout.as_mut().unwrap().rtx_bytes = vec![16 << 30];
     assert!(!input.plan(&opts)?.executable());
+    Ok(())
+}
+
+#[test]
+fn full_low_bit_geometry_preserves_sliding_and_open_pages() -> Result<()> {
+    use GqaRowServingLayout::*;
+    let cfg = Config::parse(&config())?;
+    for full in [I4, I8I4, I4m, I8I4m, I4mr, I8I4mr] {
+        let mixed = matches!(full, I8I4 | I8I4m | I8I4mr);
+        let rotated = matches!(full, I4mr | I8I4mr);
+        let planes = match full {
+            I4m | I4mr => 2,
+            I8I4m | I8I4mr => 1,
+            _ => 0,
+        };
+        let mut digest = None;
+        for ranks in [1, 2] {
+            let kv = KvLayout::new(&cfg, ranks, MuseKvFormats { full, sliding: Fp8 }, 128)?;
+            let heads = 2 / ranks as u64;
+            let stride = (heads * if mixed { 203u64 } else { 138u64 }).next_multiple_of(16);
+            let header = (heads * 66).next_multiple_of(16) * planes;
+            assert_eq!(kv.record_bytes, stride);
+            assert_eq!(kv.page_bytes, 64 * stride + 4 * header);
+            let segment = 13 * 64 * 2 * heads * 128 * planes;
+            assert_eq!(kv.open_page.map_or(0, |s| s.bytes() as u64), segment);
+            let rank = &kv.geometry.ranks[0];
+            assert_eq!(rank.persistent_unit_bytes, 13 * kv.page_bytes);
+            assert_eq!(
+                rank.active_state_per_sequence_bytes,
+                39 * 2176 * kv.sliding_record_bytes + segment
+            );
+            assert_eq!(
+                rank.retained_mark_bytes,
+                39 * 2048 * kv.sliding_record_bytes + segment
+            );
+            assert_eq!(
+                kv.signs.total_bytes(),
+                if rotated {
+                    13 * 256 * planes as usize
+                } else {
+                    0
+                }
+            );
+            assert_eq!(kv.digest.is_some(), rotated);
+            if rotated {
+                assert_ne!(digest, kv.digest);
+            }
+            digest = kv.digest;
+            assert!(KvLayout::new(
+                &cfg,
+                ranks,
+                MuseKvFormats {
+                    full,
+                    sliding: full
+                },
+                64
+            )
+            .is_err());
+        }
+    }
     Ok(())
 }

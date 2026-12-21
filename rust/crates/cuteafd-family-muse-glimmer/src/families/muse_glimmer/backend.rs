@@ -7,6 +7,7 @@ use super::{
     prefix::{Placement, Prefix},
 };
 use crate::shared::{
+    bms_seal::{BmsPageSealer, BmsSeal, SealSite},
     decode_graph::device::Cycle,
     prefill_pipeline::{self, FfnRoute, PrefillHooks, Unit},
     prefix::{HostCopyEngine, PrefixArgs, Toggle},
@@ -65,6 +66,19 @@ impl<'a, M> Glimmer<'a, M> {
         logit_rows: usize,
     ) -> Result<Option<DeviceLogits>> {
         let mut engine = self.engine.borrow_mut();
+        if engine.ranks()[0].kv.layout.open_page.is_some() {
+            if matches!(cycle, Cycle::Prefill) {
+                ensure!(
+                    sequences.len() == 1,
+                    "Glimmer prefill requires a single sequence"
+                );
+            } else {
+                ensure!(
+                    sequences.iter().all(|(p, t)| p.len % 64 + t.len() <= 64),
+                    "Glimmer BMS verify crossed its open page"
+                );
+            }
+        }
         let mut rows = Vec::new();
         for (placement, tokens) in sequences.iter() {
             rows.extend(step_rows(placement, tokens, pool)?);
@@ -163,11 +177,11 @@ impl PrefillHooks for Prefill<'_, '_> {
     }
     fn attention(&mut self, l: usize, _: &Unit) -> Result<()> {
         self.engine
-            .dispatch(Key::Attention(l), Cycle::Prefill, false)
+            .dispatch(Key::Attention(l), Cycle::Prefill, false, self.rows)
     }
     fn local_ffn(&mut self, l: usize, _: &Unit) -> Result<()> {
         self.engine
-            .dispatch(Key::FeedForward(l), Cycle::Prefill, false)
+            .dispatch(Key::FeedForward(l), Cycle::Prefill, false, self.rows)
     }
     fn send_experts(&mut self, _: usize, _: &Unit) -> Result<Self::Ticket> {
         anyhow::bail!("Glimmer has no routed layers")
@@ -179,7 +193,8 @@ impl PrefillHooks for Prefill<'_, '_> {
         if !self.head {
             return Ok(());
         }
-        self.engine.dispatch(Key::Head, Cycle::Prefill, false)
+        self.engine
+            .dispatch(Key::Head, Cycle::Prefill, false, self.rows)
     }
     fn commit_unit(&mut self, _: &Unit) -> Result<()> {
         Ok(())
@@ -195,6 +210,16 @@ impl scheduler::DraftState for NoDraft {
     fn close(&mut self, _: u32) {}
 }
 
+impl<M> BmsPageSealer for Glimmer<'_, M> {
+    fn seal(&self, site: SealSite, seals: &[BmsSeal]) -> Result<()> {
+        ensure!(
+            site == SealSite::Commit,
+            "Glimmer prefill seals inside attention"
+        );
+        self.engine.borrow().seal_committed(seals)
+    }
+}
+
 impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
     type Placement = Placement;
     type Draft = NoDraft;
@@ -204,6 +229,13 @@ impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
     type Meta = ();
     type Prefix = Prefix<'a>;
 
+    fn bms_sealer(&self) -> Option<&dyn BmsPageSealer> {
+        self.engine.borrow().ranks()[0]
+            .kv
+            .layout
+            .open_page
+            .map(|_| self as &dyn BmsPageSealer)
+    }
     fn geometry(&self) -> scheduler::Geometry {
         let e = self.engine.borrow();
         scheduler::Geometry {
