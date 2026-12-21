@@ -95,9 +95,9 @@ impl UnitPlan {
         let mut ranges = vec![0..rows];
         let mut banks = 1;
         if let Some(start) = resume {
-            ensure!(start < rows && start % PAGE != 0, "Kimi BMS expected a mid-page continuation");
+            ensure!(0 < start && start < rows, "Kimi BMS expected two nonempty calls");
             ranges = vec![0..start, start..rows];
-            banks += usize::from(start.next_multiple_of(PAGE) < rows);
+            banks += usize::from(start % PAGE != 0 && start.next_multiple_of(PAGE) < rows);
         }
         let owner = |rank| KimiBmsOwners::new(format, rank, vec![0], 1, 0, 64,
             rows.max(64), banks, true)?.context("Kimi BMS private owner");
@@ -109,6 +109,21 @@ impl UnitPlan {
             Ok(Call { units, contexts })
         }).collect::<Result<_>>()?;
         Ok(Self { owners, calls, rows, pages, gathered_pages: logical })
+    }
+    // An aligned seed seals its final page *after* attention. Both gathered
+    // planes still hold open records. Publish that compact page before reuse.
+    fn aligned_seed_span(&self) -> Result<(usize, usize, usize, usize)> {
+        let seed = &self.calls[0].contexts[0];
+        let logical = (seed.rows.end - 1) / PAGE;
+        let rank = logical % 2;
+        let unit = seed.rank(rank)?;
+        let physical = (self.pages[logical] >> 1) as usize;
+        ensure!(seed.rows.end % PAGE == 0 && physical < seed.pool_pages_per_rank
+            && logical < self.gathered_pages && unit.after.staged == [physical as i32]
+            && unit.commit_after.len() == 1 && unit.commit_after[0].logical == logical as i32
+            && unit.commit_after[0].physical == physical as i32, "Kimi BMS missing sealed seed page");
+        let stride = seed.format.page_bytes(64, PAGE);
+        Ok((rank, physical * stride, logical * stride, stride))
     }
     fn extents(&self, rank: usize, sparse: bool, scratch: usize) -> Result<Vec<(&'static str, Tag, usize)>> {
         let o = &self.owners[rank];
@@ -226,6 +241,7 @@ fn spill_open(ranks: &[Rank<'_>; 2], plan: &UnitPlan, start: usize) -> Result<()
     use crate::shared::prefix::{CudaCopyEngine, cuda_copy::range};
     use cuteafd_hostcache::{copy::{CopyEngine, Stream as CopyStream}, pool::{Class, Layout, SlabPool}};
 
+    ensure!(start % PAGE != 0, "Kimi BMS aligned seed has no open page to spill");
     // The seed can have peer reads outstanding on either compute stream.
     for rank in ranks { rank.stream.drain()?; }
     let id = plan.pages[start / PAGE] as usize;
@@ -330,7 +346,22 @@ fn run<'a>(programs: &Programs<'a>, role: &KimiBmsCandidateRole, format: MlaKvLa
         rank.upload("q_norm",&capture.q_norm)?;
         rank.upload("kv_norm",&capture.kv_norm)?;
     }
+    let mut aligned = None;
     for (index, call) in plan.calls.iter().enumerate() {
+        if let (1, Some((start, Resume::Device))) = (index, resume) {
+            if start % PAGE == 0 {
+                let seed = &plan.calls[0].contexts[0];
+                let streams = ranks.each_ref().map(|r| &r.stream);
+                let banks = ranks.each_ref().map(|r| r.b("pool"));
+                let gathered = ranks.each_ref().map(|r| r.b("gathered"));
+                seed.check_publication(streams, banks, gathered, &sealed, &published)?;
+                let span = plan.aligned_seed_span()?;
+                // SAFETY: checked full-page span and backing, both seals queued.
+                // The paired guard retains the owners until both streams drain.
+                unsafe { seed.copy_pages(&[span], streams, banks, gathered, &mut sealed, &mut published)?; }
+                aligned = Some(span);
+            }
+        }
         if let (1, Some((start, Resume::Host))) = (index, resume) {
             spill_open(&ranks, &plan, start)?;
         }
@@ -398,6 +429,9 @@ fn run<'a>(programs: &Programs<'a>, role: &KimiBmsCandidateRole, format: MlaKvLa
     // owner storage; final staged seal happens after read and is distinct.
     let gathered=ranks[0].read("gathered")?;
     let banks=[ranks[0].read("pool")?,ranks[1].read("pool")?];
+    if let Some((r, from, to, n)) = aligned {
+        ensure!(banks[r][from..from+n] == gathered[to..to+n], "Kimi BMS stale aligned seed page");
+    }
     for context in plan.calls.iter().flat_map(|call| &call.contexts) {
         for (r,from,to,n) in context.publication_spans(banks.each_ref().map(Vec::len),[gathered.len();2])? {
             ensure!(banks[r][from..from+n]==gathered[to..to+n],"Kimi BMS private sealed page differs from publication");
@@ -439,6 +473,14 @@ fn private_continuation_dispatches_absolute_capture_rows_on_each_owner() -> Resu
     for &format in MlaKvLayout::BMS {
         for rank in 0..2 {
             let end = (rank+1)*PAGE;
+            let aligned = UnitPlan::new(format, end + PAGE + 1, Some(end))?;
+            assert_eq!(aligned.owners[rank].metadata_banks, 1);
+            assert_eq!(aligned.calls[1].contexts.len(), 1);
+            let next = &aligned.calls[1].contexts[0];
+            assert_eq!(next.rows, end..end + PAGE + 1);
+            assert!(next.resumed_span(0)?.is_none());
+            let stride = format.page_bytes(64, PAGE);
+            assert_eq!(aligned.aligned_seed_span()?, (rank, 0, rank * stride, stride));
             for (start, rows) in [(end-PAGE+13, end-1), (end-1, end), (end-1, end+1)] {
                 let plan = UnitPlan::new(format, rows, Some(start))?;
                 let banks = 1 + usize::from(rows > end);
@@ -582,7 +624,9 @@ fn native_private_fresh_bms_prefill() -> Result<()> {
     for &format in MlaKvLayout::BMS {
         let replay = |rows, start| run(&programs, &role, format, &capture, [0, 1], rows, start);
         let compare = |fresh: &State, rows: usize, start: usize| -> Result<()> {
-            for source in [Resume::Device, Resume::Host] {
+            // Only mid-page splits have live state to spill.
+            let host = (start % PAGE != 0).then_some(Resume::Host);
+            for source in std::iter::once(Resume::Device).chain(host) {
                 let resumed = replay(rows, Some((start, source)))?;
                 for rank in 0..2 {
                     ensure!(fresh.banks[rank] == resumed.banks[rank],
@@ -595,6 +639,9 @@ fn native_private_fresh_bms_prefill() -> Result<()> {
         };
         let fresh = replay(capture.rows, None)?;
         for end in [PAGE, 2 * PAGE] {
+            if end < capture.rows {
+                compare(&fresh, capture.rows, end)?;
+            }
             if end <= capture.rows {
                 compare(&fresh, capture.rows, end - 1)?;
             }

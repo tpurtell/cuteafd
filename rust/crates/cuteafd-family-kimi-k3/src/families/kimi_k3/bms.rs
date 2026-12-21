@@ -351,7 +351,8 @@ impl ContextUnit {
     /// before a writer can replace the source or a reader consume the result.
     ///
     /// # Safety
-    /// Spans must be from check_publication or resumed_span for these exact
+    /// Spans must be from check_publication, resumed_span or the private
+    /// aligned_seed_span with check_publication for these exact
     /// streams/banks and layer. Both owners have queued their source writes.
     /// All buffers/events/streams are real admitted, live, same-library
     /// owners; no conflicting write/read or event reuse until these readers
