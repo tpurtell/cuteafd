@@ -7,10 +7,12 @@
 //! - Dense FFN (`layers.{m+1}.ffn.ffn.*`): `w1`, `w2`.
 //! - Shared Experts (`layers.{m}.shared_experts.*`): `w1`, `w2`.
 //! - LM Head: `output` (`Whole`, F32 logits).
-//! - MTP Core (`mtp_layers.0.*`, when present): `attention.{wq,wk,wv,wo}`, `shared_experts.{w1,w2}`.
+//! - MTP Core (when present): the envelope `mtp_linear` (`[d, 2d]`, `Whole`; #1079: a bundled
+//!   drafter's eligible projections follow the core bitrate), `mtp_layers.0.attention.{wq,wk,wv,wo}`,
+//!   `mtp_layers.0.shared_experts.{w1,w2}`.
 //!
 //! Narrow/routing/structural tensors (`tok_embeddings`, `norm`, `wide_residual_readout`,
-//! `mtp_norm*`, `mtp_linear`, `indexer.*`, `w_decay`, `w_beta`, `*_conv1d`, `decay.*`, `o_norm`,
+//! `mtp_norm*`, `indexer.*`, `w_decay`, `w_beta`, `*_conv1d`, `decay.*`, `o_norm`,
 //! `gate`, `router_biases`, `routed_expert_{down_proj,norm,up_proj}`, norms, wide-residual
 //! scalars, vision) stay native BF16/F32 in every view.
 use std::collections::BTreeMap;
@@ -51,6 +53,9 @@ pub fn compact_core_shape_and_split(
         return Some(([cfg.vocab_size, d], CoreSplit::Whole));
     }
     if let Some(mtp) = &cfg.mtp {
+        if stem == "mtp_linear" {
+            return Some(([d, 2 * d], CoreSplit::Whole));
+        }
         if let Some(rest) = stem.strip_prefix("mtp_layers.0.") {
             return match rest {
                 "attention.wq" => Some(([q_dim, d], CoreSplit::Whole)),
@@ -151,6 +156,7 @@ pub fn expected(cfg: &NemoChonkConfig, mtp: bool) -> BTreeMap<String, Vec<usize>
     }
     if mtp {
         if let Some(mtp_cfg) = &cfg.mtp {
+            stems.push("mtp_linear".into());
             for leaf in ["wq", "wk", "wv", "wo"] {
                 stems.push(format!("mtp_layers.0.attention.{leaf}"));
             }
@@ -199,6 +205,7 @@ pub fn compact_projections(
         name.starts_with("output.")
             || (name.starts_with("layers.") && !name.contains(".experts."))
             || (mtp && name.starts_with("mtp_layers.0.") && !name.contains(".experts."))
+            || (mtp && name.starts_with("mtp_linear."))
     };
     let projections = read_projections(checkpoint, &expected, selected, |stem| {
         compact_core_shape_and_split(cfg, stem, ranks).map(|(_, split)| CoreContract {

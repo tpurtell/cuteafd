@@ -13,16 +13,18 @@ then nothing, a dense clamped-ReLU2 FFN or the latent shortcut MoE: 512 MXFP4 ro
 is read from the block's input streams, before the mixer. Units, in causal order: ``embed`` (token embedding and the
 native vision tower), ``layer-00`` .. ``layer-51`` (blocks, numbered as ``params.json``'s pattern resolves them; a
 block's dense FFN lies at the next consolidated sublayer index), ``head`` (readout, final norm and ``output``; it
-writes the MTP input: ``mtp_linear`` over the normed next-token embedding and target output) and ``layer-52`` (the MTP
-block: DSA attention and a latent MoE on one stream, then ``mtp_norm``).
+writes the target's normed output at positions 0..T-2) and ``layer-52`` (the MTP envelope and block: ``mtp_linear``
+over the normed next-token embedding beside the normed target output, DSA attention and a latent MoE on one stream,
+then ``mtp_norm``; ``NemoChonkMTP.forward``).
 
 Calibration (agy, mail 31258): the routed experts are encoded from their dequantized MXFP4 value. Their Hessians take
 BF16 rows: ``w1`` the BF16 latent input, ``w2`` the vendor's W4A16 activation of it (``round_before_relu``), route
 weighted. The boundary after each layer is the vendor's W4A8 forward (MXFP8 activations into the source experts), the
 routed sum in FP32 in ascending expert order as the reference sums it. Core: every attention projection but the
 indexer, the GDP decay/beta and the latent projections; the shared expert, the dense FFN and ``output``; in the MTP
-block its attention and shared expert. Everything else is native, byte for byte. The MTP block's routed experts are
-the drafter's: packed in the compact views, MXFP4 in ``original``.
+unit ``mtp_linear``, its attention and shared expert (#1079: a bundled drafter's eligible projections follow the core
+bitrate). Everything else is native, byte for byte, the envelope norms ``mtp_norm_e``/``mtp_norm_h`` too. The MTP
+block's routed experts are the drafter's: packed in the compact views and FITQ 2.0, MXFP4 in ``original``.
 
 Whole documents: GDP runs over the whole record (chunked, as the engine prefills); DSA runs ``QUERY_BLOCK`` queries at
 a time through the reference's own KV and indexer state, its chunked prefill, so the indexer's top-2,048 selection is
@@ -46,8 +48,10 @@ REFERENCE = REPOSITORY / "python/reference"
 EXPERT_STAGES = (("w1",), ("w2",))
 PARTS = ("w1", "w2")
 MTP_UNIT_PREFIX = "mtp_layers.0."
-HEAD_NATIVE = ("wide_residual_readout.read_logit", "norm.weight", "mtp_norm_e.weight", "mtp_norm_h.weight",
-               "mtp_linear.weight")
+HEAD_NATIVE = ("wide_residual_readout.read_logit", "norm.weight")
+# The MTP input envelope (``NemoChonkMTP.forward``): owned by the MTP unit; ``mtp_linear`` is core, the norms native.
+MTP_ENVELOPE = ("mtp_norm_e.weight", "mtp_norm_h.weight", "mtp_linear.weight")
+ENVELOPE = "mtp_linear"            # the envelope projection: on the MTP unit's module, beside (not in) its block
 EMBED_NATIVE = ("tok_embeddings.", "vision_encoder.", "patch_merger.", "vision_language_adapter.",
                 "pre_mm_projector_norm.")
 GROUP_SIZE = 16                    # experts per read unit: orchestration, not numerics
@@ -354,6 +358,9 @@ class Adapter:
             if ffn is not None:
                 groups.update(ffn=[f"{ffn}.w1"], ffn_down=[f"{ffn}.w2"])
             taps[unit] = {tap: {weight[path]: path for path in leaves} for tap, leaves in groups.items()}
+            if index == self.layers:
+                # The envelope runs first: its output is the block's input.
+                taps[unit] = dict(envelope={ENVELOPE: ENVELOPE}, **taps[unit])
         return paths, taps
 
     def units(self):
@@ -403,7 +410,7 @@ class Adapter:
                 roles[name], owners[name] = "native", "embed"
             elif name in HEAD_NATIVE or name == "output.weight":
                 roles[name], owners[name] = "core" if name in core else "native", "head"
-            elif name == "mtp_norm.weight" or name.startswith(MTP_UNIT_PREFIX):
+            elif name in MTP_ENVELOPE or name == "mtp_norm.weight" or name.startswith(MTP_UNIT_PREFIX):
                 owners[name] = mtp
                 roles[name] = "drafter" if ".experts." in name else "core" if name in core else "native"
             elif name.startswith("layers."):
@@ -461,8 +468,8 @@ class Adapter:
         core = sorted((self.inventory[name] for name, owner in self._owners.items()
                        if owner == unit and self._roles[name] not in ("expert", "drafter")),
                       key=lambda extent: (extent.file, extent.offset))
-        if unit == "head":
-            # The MTP input needs the next token's embedding; ``embed`` writes it.
+        if self._mtp(unit):
+            # The MTP envelope needs the next token's embedding; ``embed`` writes it.
             core.append(self.inventory["tok_embeddings.weight"])
         plan = [sourcing.ReadUnit(f"{unit}/core", tuple(core), unit)]
         spec = self.expert_groups(unit)
@@ -488,20 +495,22 @@ class Adapter:
         if unit == "head":
             readout = m.WideResidualReadout(self.config.wide_residual.num_residuals)
             readout.read_logit = owned("wide_residual_readout.read_logit")
-            with torch.device("meta"):
-                envelope = m.ScaledLinear(2 * self.width, self.width)
-            envelope.weight = owned("mtp_linear.weight")
-            return SimpleNamespace(embedding=owned("tok_embeddings.weight"), readout=readout,
-                                   norm=owned("norm.weight"), output=owned("output.weight"),
-                                   norm_e=owned("mtp_norm_e.weight"), norm_h=owned("mtp_norm_h.weight"),
-                                   envelope=envelope)
+            return SimpleNamespace(readout=readout, norm=owned("norm.weight"), output=owned("output.weight"))
         index = self._index(unit)
         block = self._meta(index)
         for name, path in self._paths[unit].items():
             owner, _, leaf = path.rpartition(".")
             setattr(_attribute(block, owner) if owner else block, leaf, owned(name))
-        return SimpleNamespace(block=block, index=index,
-                               norm=owned("mtp_norm.weight") if index == self.layers else None)
+        if index != self.layers:
+            return SimpleNamespace(block=block, index=index, norm=None)
+        with torch.device("meta"):
+            envelope = m.ScaledLinear(2 * self.width, self.width)
+        envelope.weight = owned("mtp_linear.weight")
+        # The token embedding stays on the host: only the rows of a record are gathered, never the table beside the
+        # expert bank (a gather is exact on either device).
+        return SimpleNamespace(block=block, index=index, norm=owned("mtp_norm.weight"), envelope=envelope,
+                               norm_e=owned("mtp_norm_e.weight"), norm_h=owned("mtp_norm_h.weight"),
+                               embedding=tensors["tok_embeddings.weight"].cpu().clone())
 
     def load_experts(self, module, tensors):
         """Reference only: copy one read unit's MXFP4 experts into the block's expert buffers."""
@@ -517,14 +526,17 @@ class Adapter:
             target[int(expert)].copy_(value)
 
     # Calibration, in causal order.
-    def _forward(self, module, hidden):
+    def _forward(self, module, hidden, ids=None):
         """One record through the block up to its FFN input, with the core projections tapped: ``(rows by tap,
         kept)``. ``kept`` is what the routed phase and ``finish`` read again: the mixer output, or for the MTP block
-        the residual and the routed input. The FFN's shared or dense output is computed for its taps only."""
+        the residual and the routed input. The FFN's shared or dense output is computed for its taps only. The MTP
+        unit's ``hidden`` is the target's normed output and ``ids`` the record's tokens: its envelope comes first."""
         block, unit = module.block, self._unit(module.index)
-        leaves = {tap: list(names.values()) for tap, names in self._taps[unit].items()}
+        leaves = {tap: list(names.values()) for tap, names in self._taps[unit].items() if tap != "envelope"}
+        seen = {}
         with _Taps(block, [path for paths in leaves.values() for path in paths]) as taps:
             if module.index == self.layers:
+                hidden = self._envelope(module, hidden, ids, seen)
                 residual, routed = self._mtp_mixer(block, hidden)
                 block.mlp.forward_shared(block.ffn_input(residual))
                 kept = dict(residual=residual, routed=routed)
@@ -534,7 +546,7 @@ class Adapter:
                     ffn_in = block.ffn_input(mixed)
                     block.mlp.forward_shared(ffn_in) if block.spec.is_moe else block.mlp(ffn_in)
                 kept = dict(mixer=taps.outputs(leaves["o"][0]))
-            seen = {tap: taps.inputs(paths[0]) for tap, paths in leaves.items()}
+            seen.update({tap: taps.inputs(paths[0]) for tap, paths in leaves.items()})
         return seen, kept
 
     def _mixer(self, block, streams):
@@ -564,29 +576,37 @@ class Adapter:
                                     rows=lambda: (self._readout(module, record["hidden"])
                                                   for _, record in context.edge("hidden")))
             return
-        weights = {tap: {name: _attribute(module.block, path).weight for name, path in leaves.items()}
+        weights = {tap: {name: self._projection(module, path).weight for name, path in leaves.items()}
                    for tap, leaves in self._taps[unit].items()}
         kept = context.state["kept"] = context.scratch("kept")
+
+        def records():
+            # The MTP unit pairs each record with its tokens (the envelope's next-token embedding).
+            if self._mtp(unit):
+                yield from ((state["hidden"], ids) for (_, state), ids in zip(context.edge("hidden"), self.prompts,
+                                                                               strict=True))
+            else:
+                yield from ((state["hidden"], None) for _, state in context.edge("hidden"))
         if context.hessian is not None:
             # An encoding pass feeds each core Hessian during its one forward, one add per record in corpus order.
             hessians = {tap: context.hessian(next(iter(values.values())).shape[1]) for tap, values in weights.items()}
             with calibrate.HessianFeed(hessians, device) as feed:
-                for _, state in context.edge("hidden"):
-                    seen, keep = self._forward(module, state["hidden"])
+                for hidden, ids in records():
+                    seen, keep = self._forward(module, hidden, ids)
                     feed.add({tap: _fresh(seen[tap]) for tap in hessians})
                     kept.append(keep)
-                    del seen, keep, state
+                    del seen, keep, hidden
             kept.complete()
             for tap, values in weights.items():
                 yield calibrate.Capture(modules=values, widths=self.core_widths, hessian=hessians.pop(tap))
             return
-        for _, state in context.edge("hidden"):
-            kept.append(self._forward(module, state["hidden"])[1])
+        for hidden, ids in records():
+            kept.append(self._forward(module, hidden, ids)[1])
         kept.complete()
 
         def rows(tap):
             # Verification: the few held-out records' inputs, computed again when they are asked for.
-            return lambda: (self._forward(module, state["hidden"])[0][tap] for _, state in context.edge("hidden"))
+            return lambda: (self._forward(module, hidden, ids)[0][tap] for hidden, ids in records())
         for tap, values in weights.items():
             yield calibrate.Capture(modules=values, rows=rows(tap), widths=self.core_widths)
 
@@ -619,34 +639,45 @@ class Adapter:
     def _readout(self, module, streams):
         return module.readout.read_normed(streams, module.norm, self.config.norm_eps)
 
-    def _envelope(self, module, streams, ids):
-        """The MTP input: ``mtp_linear`` over the normed embedding of tokens 1..T-1 beside the normed target output at
-        0..T-2 (``NemoChonkMTP.forward``)."""
-        ops, eps = self._r.ops, self.config.norm_eps
-        target = self._readout(module, streams)
-        e = ops.rms_norm(F.embedding(ids[1:], module.embedding), module.norm_e, eps)
-        h = ops.rms_norm(target[:-1], module.norm_h, eps)
-        return module.envelope(torch.cat([e, h], dim=-1))
+    def _target(self, module, streams, ids):
+        """The head's boundary: the target's normed output at positions 0..T-2, the rows the drafter reads."""
+        if len(streams) != len(ids):
+            raise ValueError("the head's record and its tokens differ in length")
+        return self._readout(module, streams)[:-1].contiguous()
 
-    def _drafter_input(self, module, streams, ids):
-        """The head's reference, apart from ``_envelope``: the target's own readout, then ``NemoChonkMTP.forward`` itself
-        over no decoder layer, read at its ``mtp_linear`` output."""
-        m = self._r.model
-        with torch.device("meta"):
-            drafter = m.NemoChonkMTP(self.config)
-        drafter.layers = torch.nn.ModuleList()
-        if drafter.norm_e_weight is not None:          # its norm strategy decides whether the inputs are normed
-            drafter.norm_e_weight, drafter.norm_h_weight = module.norm_e, module.norm_h
-        drafter.mtp_linear = module.envelope
-        drafter.mtp_norm_weight = torch.nn.Parameter(torch.ones_like(module.norm), requires_grad=False)
-        seen = []
-        hook = drafter.mtp_linear.register_forward_hook(lambda _, __, output: seen.append(output))
+    def _projection(self, module, path):
+        return module.envelope if path == ENVELOPE else _attribute(module.block, path)
+
+    def _embedded(self, module, ids, like):
+        """The embedding of tokens 1..T-1 (the token each position drafts from), gathered on the host."""
+        return F.embedding(ids[1:].cpu(), module.embedding).to(like.device)
+
+    def _envelope(self, module, target, ids, seen):
+        """The MTP block's input from the target's normed output at 0..T-2 (``target``, the head's boundary):
+        ``mtp_linear`` over the normed next-token embedding beside the normed target, as ``NemoChonkMTP.forward``
+        computes it (python/reference/families/nemochonk/model.py:1505-1511; no position is masked, and the block's
+        residual and ``mtp_norm`` follow at :1527-1528). ``mtp_linear``'s input goes to ``seen["envelope"]``, taken by
+        a pre-hook on the projection itself."""
+        ops, eps = self._r.ops, self.config.norm_eps
+        if len(ids) - 1 != len(target):
+            raise ValueError("the MTP envelope pairs the target's rows 0..T-2 with tokens 1..T-1")
+        e = ops.rms_norm(self._embedded(module, ids, target), module.norm_e, eps)
+        h = ops.rms_norm(target, module.norm_h, eps)
+        hook = module.envelope.register_forward_pre_hook(lambda _, args: seen.__setitem__("envelope", args[0]))
         try:
-            target = module.readout.read_normed(streams, module.norm, self.config.norm_eps)
-            drafter(F.embedding(ids[1:], module.embedding), target[:-1])
+            return module.envelope(torch.cat([e, h], dim=-1))
         finally:
             hook.remove()
-        return seen[0]
+
+    def _drafter(self, module):
+        """``NemoChonkMTP`` over the unit's own envelope, block and ``mtp_norm``: the vendor's drafting step."""
+        with torch.device("meta"):
+            drafter = self._r.model.NemoChonkMTP(self.config)
+        drafter.layers = torch.nn.ModuleList([module.block])
+        if drafter.norm_e_weight is not None:          # its norm strategy decides whether the inputs are normed
+            drafter.norm_e_weight, drafter.norm_h_weight = module.norm_e, module.norm_h
+        drafter.mtp_linear, drafter.mtp_norm_weight = module.envelope, module.norm
+        return drafter
 
     def finish(self, module, context, combined, bank):
         unit, device = context.unit, context.device
@@ -657,7 +688,7 @@ class Adapter:
             return
         if unit == "head":
             for (_, record), ids in zip(context.edge("hidden"), self.prompts, strict=True):
-                yield dict(hidden=self._envelope(module, record["hidden"], ids.to(device)))
+                yield dict(hidden=self._target(module, record["hidden"], ids))
             return
         block, offset = module.block, 0
 
@@ -740,16 +771,14 @@ class Adapter:
             return None
         device = context.device
         if unit == "head":
-            return (dict(hidden=self._drafter_input(module, record["hidden"], ids.to(device)))
+            return (dict(hidden=module.readout.read_normed(record["hidden"], module.norm, self.config.norm_eps)[:-1])
                     for (_, record), ids in zip(context.edge("hidden"), self.prompts, strict=True))
         block = module.block
         if module.index == self.layers:
-            def mtp():
-                for _, record in context.edge("hidden"):
-                    out, residual, _ = block(record["hidden"])
-                    yield dict(hidden=self._r.ops.rms_norm((out.float() + residual.float()).to(residual.dtype),
-                                                           module.norm, self.config.norm_eps))
-            return mtp()
+            # ``NemoChonkMTP.forward`` itself, envelope included, from the head's boundary and the next tokens.
+            drafter = self._drafter(module)
+            return (dict(hidden=drafter(self._embedded(module, ids, record["hidden"]), record["hidden"]))
+                    for (_, record), ids in zip(context.edge("hidden"), self.prompts, strict=True))
         return (dict(hidden=block(record["hidden"], cache=self._r.model.NemoChonkKVCache(), gdp_mode="chunked",
                                   gdp_chunk_size=GDP_CHUNK)[0])
                 for _, record in context.edge("hidden"))

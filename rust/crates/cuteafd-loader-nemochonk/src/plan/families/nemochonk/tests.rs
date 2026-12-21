@@ -3626,11 +3626,13 @@ fn fitq2_item_bytes(dtype: &str) -> u64 {
 /// `quantization/mcq/adapters/nemochonk.py` (`NemoChonkAdapter.record_layer`):
 /// - Every backbone decoder block tensor (`layers.{sub}.*`, including dense FFN sublayers)
 ///   carries its owning block's consolidated `mixer_sublayer`.
-/// - Every MTP unit tensor (`mtp_layers.0.*` and `mtp_norm.weight`) carries `cfg.n_layers`.
-/// - Outer tensors (`embed`, `head`, `output.weight`, `mtp_linear.weight`, vision) carry `-1`.
+/// - Every MTP unit tensor (`mtp_layers.0.*`, `mtp_norm.weight` and the envelope `mtp_linear`,
+///   `mtp_norm_e`, `mtp_norm_h`) carries `cfg.n_layers`.
+/// - Outer tensors (`embed`, `head`, `output.weight`, vision) carry `-1`.
 #[cfg(any(test, feature = "test-support"))]
 fn fitq2_record_layer(cfg: &NemoChonkConfig, name: &str) -> i64 {
-    if name == "mtp_norm.weight" || name.starts_with("mtp_layers.0.") {
+    // The MTP unit owns its envelope (`mtp_linear`, `mtp_norm_e`, `mtp_norm_h`; #1079), block and `mtp_norm`.
+    if name.starts_with("mtp_") {
         return cfg.n_layers as i64;
     }
     if let Some(rest) = name.strip_prefix("layers.") {
@@ -7592,6 +7594,14 @@ mod fitq2_native_tests {
         assert_eq!(manifest.records["tok_embeddings.weight"].layer, -1);
         assert_eq!(manifest.records["output.weight"].layer, -1);
         assert_eq!(manifest.records["mtp_norm.weight"].layer, 9);
+        // #1079: the MTP unit owns its envelope; `mtp_linear` is core at the core code, the norms native.
+        for name in ["mtp_linear.weight", "mtp_norm_e.weight", "mtp_norm_h.weight"] {
+            assert_eq!(manifest.records[name].layer, 9, "{name}");
+        }
+        assert!(matches!(
+            manifest.records["mtp_linear.weight"].kind,
+            cuteafd_loader_io::formats::fitq2::Kind::Linear { .. }
+        ));
         assert_eq!(manifest.records["layers.1.ffn.ffn.w1.weight"].layer, 0);
 
         for tp in [1usize, 2usize] {

@@ -420,7 +420,6 @@ fn expected_exact_contract(
     if has_mtp {
         if let Some(mtp_cfg) = &cfg.mtp {
             let idx = &mtp_cfg.dsa;
-            map.insert("mtp_linear.weight".into(), (DType::Bf16, vec![d, 2 * d]));
             map.insert("mtp_norm.weight".into(), (DType::Bf16, vec![d]));
             map.insert("mtp_norm_e.weight".into(), (DType::Bf16, vec![d]));
             map.insert("mtp_norm_h.weight".into(), (DType::Bf16, vec![d]));
