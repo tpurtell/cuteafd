@@ -55,9 +55,29 @@ impl<'a> ExactProjections<'a> {
         package: &'a Programs<'a>,
         layout: &WeightLayout,
         rows: usize,
+        prefill: usize,
     ) -> Result<Self> {
         let [bf16, f32] = projection_shapes(layout);
-        let load = |shapes: BTreeSet<_>, output| {
+        // Only the vocabulary head gathers terminal rows. TP input shards
+        // also produce F32, but must cover the entire prefill unit.
+        if prefill > rows {
+            let head = layout
+                .slices
+                .get("lm_head.weight")
+                .context("missing Glimmer head")?;
+            let head_shape = (head.columns.len() / 2, head.rows.len());
+            let schedule = ProjectionSchedule::Static;
+            for &(k, n) in &f32 {
+                if (k, n) != head_shape {
+                    let output = ProjectionOutput::F32;
+                    let spec = package.spec(&schedule.name(output, k, n))?;
+                    cuteafd_ffi::draft_projection::validate_scheduled_spec(
+                        spec, k, n, prefill, output, schedule,
+                    )?;
+                }
+            }
+        }
+        let load = |shapes: BTreeSet<_>, output, rows| {
             DraftProjections::load_scheduled_base_only(
                 package,
                 &Vec::from_iter(shapes),
@@ -67,8 +87,8 @@ impl<'a> ExactProjections<'a> {
             )
         };
         Ok(Self {
-            bf16: load(bf16, ProjectionOutput::Bf16)?,
-            f32: load(f32, ProjectionOutput::F32)?,
+            bf16: load(bf16, ProjectionOutput::Bf16, rows.max(prefill))?,
+            f32: load(f32, ProjectionOutput::F32, rows)?,
         })
     }
 }
