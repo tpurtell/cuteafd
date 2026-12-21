@@ -63,6 +63,7 @@ family_kv_caches() {
     minimax_m3) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4 i4m i8:i4m i4mr' 'DRAFT_KV_CACHE bf16 fp8' ;;
     step5) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4 i4m i8:i4m' 'SWA_KV_CACHE fp8 bf16 i8' ;;
     ergo) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
+    muse_glimmer) printf '%s\n' 'GQA_KV_CACHE bf16 fp8 i8' 'SWA_KV_CACHE bf16 fp8 i8' ;;
     muse_spark) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4 i4m i8:i4m' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
     inkling2) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
     inkling2_mini) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4 i4m i8:i4m' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
@@ -239,7 +240,8 @@ EOF
     _spark_slot_keys HOST LANE_A
     return
   fi
-  if [[ "$1" == lfm3 ]]; then
+  if [[ "$1" == lfm3 || "$1" == muse_glimmer ]]; then
+    [[ "$1" != muse_glimmer ]] || printf '%s\n' VISION_REPLICAS MEDIA_CACHE_BYTES
     cat <<'EOF'
 ATTENTION_PLACEMENT
 CONSOLE_TEXT
@@ -268,7 +270,7 @@ HOST_WAIT
 IDLE_PARK_SECONDS
 HOST_ISA
 EOF
-    # Inventory hosts are accepted in shared site configs but never contacted by RTX-only LFM3.
+    # Inventory hosts are accepted in shared site configs but never contacted by these RTX-only families.
     _spark_slot_keys HOST LANE_A
     return
   fi
@@ -541,7 +543,7 @@ EOF
 # Each shared-executor port opts in here after its serve CLI accepts the shape.
 family_prefill_mode() {
   case "$1" in
-    step5|kimi_k3|muse_spark|minimax_m3|inkling2|inkling2_mini|hy4_flash|hy4|qwen4|qwen4_moe|deepseek_v4|deepseek_v41|lfm3|ling3|nemochonk) echo units ;;
+    step5|kimi_k3|muse_spark|minimax_m3|inkling2|inkling2_mini|hy4_flash|hy4|qwen4|qwen4_moe|deepseek_v4|deepseek_v41|lfm3|muse_glimmer|ling3|nemochonk) echo units ;;
     glm5|glm5_flash|mimo_v2|ernie55_flash|ergo) echo units-span ;;
     *) echo legacy ;;
   esac
