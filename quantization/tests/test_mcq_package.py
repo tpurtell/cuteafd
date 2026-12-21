@@ -138,15 +138,15 @@ def test_package_files_are_safetensors_with_native_bytes_and_planned_packed_tens
     assert torch.isfinite(restored).all() and restored.abs().sum() > 0
 
 
-# GLM Flash MUL1 with dual-view MTP experts (#725). SHA-256 of each view's ``quantization_config`` and of its quantize file with the run's
+# GLM Flash MUL1 with dual-view MTP experts (#725) and quantized MTP eh_proj (#1079). SHA-256 of each view's ``quantization_config`` and of its quantize file with the run's
 # provenance taken out. Everything else in a view's config.json is the source config.
 MUL1_VIEWS = {
     "original": ("15b9064fd841fd0b656d8d43cc16496637b0ad8b4f4f5fac45a05a1ec13e303d",
                  "cc285722c8d92ee8c8bcd354bc8c67266cfdc7d34a980641d106baf4f40f57fc"),
     "k8-compact": ("97b61110c38913e07bf3b16b6e8dd864d3e57c61bd2e5b023c5000e3ed9d5c89",
-                   "8a86de97d1e662678482594062393a3dc038c2e502f39a110aa3bb6d4522c9d3"),
+                   "48232d0d8e7b418e955ef760e7d0f7460857a88921d9236ba2c835747721bd9f"),
     "k6-compact": ("85b665e8e46379ea2552497f31ec58771df1329c2b57eff39f08b3ab2653bfc0",
-                   "f00fc5162f8f5c4ab048a6cf701e532a995762df51af527928be6d44b2efd170"),
+                   "e728fd0da1c54c7f8bb5bd5e6584f208e3e2952f4284aef75de669b56812f6eb"),
 }
 
 
@@ -195,13 +195,14 @@ def test_metadata_matches_the_mul1_recipe_and_the_manifest_validates(reference, 
         assert document["metadata"]["total_size"] == result["view_payload_bytes"][view]
     assert provenance["recipe"]["codebooks"] == ["mul1"] and provenance["contract"]["covariance"].startswith("fp32-products-k128")
     assert provenance["activations"] == provenance["recipe"]["activations"] == calibrate.ACTIVATIONS == "original"
-    # MTP: BF16 core in original, packed core in the compact views, eh_proj native in all three.
+    # MTP: BF16 core (including eh_proj) in original, packed core in the compact views, norms native in all three.
     mtp = "model.language_model.layers.5."
     maps = {view: json.loads((output / VIEW_FILES[view][0]).read_text())["weight_map"] for view in plan.views}
-    assert mtp + "self_attn.o_proj.weight" in maps["original"] and mtp + "self_attn.o_proj.trellis" not in maps["original"]
-    for view in ("k8-compact", "k6-compact"):
-        assert mtp + "self_attn.o_proj.trellis" in maps[view] and mtp + "self_attn.o_proj.weight" not in maps[view]
-    assert all(mtp + "eh_proj.weight" in weights for weights in maps.values())
+    for leaf in ("eh_proj", "self_attn.o_proj"):
+        assert mtp + leaf + ".weight" in maps["original"] and mtp + leaf + ".trellis" not in maps["original"]
+        for view in ("k8-compact", "k6-compact"):
+            assert mtp + leaf + ".trellis" in maps[view] and mtp + leaf + ".weight" not in maps[view]
+    assert all(mtp + "enorm.weight" in weights and mtp + "hnorm.weight" in weights for weights in maps.values())
     for module in (m for m in adapter.modules("layer-05") if m.drafter):
         packed = module.name + ".trellis"
         assert module.source in maps["original"] and packed not in maps["original"]

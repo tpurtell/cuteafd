@@ -27,10 +27,13 @@ is the smallest runnable one. Rules that every adapter keeps:
 - A bundled drafter (an MTP layer) is a unit after ``head``, calibrated from the
   target's hidden states: ``head`` writes the boundary the drafter reads (the
   target's last decoder output), and the drafter unit pairs it with the next
-  token's embedding as the vendor drafting step does. Its routed experts are
-  ``Module(..., expert=True, drafter=True)`` in ``modules`` and ``expert_groups``
-  like a target layer's. Keep fused source stacks in the core read unit and
-  read slices again as expert groups. For separate source projections, set
+  token's embedding as the vendor drafting step does. Quantize the MTP layer by
+  default: eligible MTP core projections (block attention, shared experts, and
+  eligible envelope linears) take the ``core`` role at ``core_widths`` (native in
+  MC ``original``), and MTP routed experts are ``Module(..., expert=True,
+  drafter=True)`` in ``modules`` and ``expert_groups`` following the expert
+  allocation. Keep fused source stacks in the core read unit and read slices
+  again as expert groups. For separate source projections, set
   ``keep_original=True`` on their expert groups to write them in one pass. A plain
   recipe has no compact view: there the drafter stays ``native``.
 - A plain recipe (``core_widths=()``) has no core modules: every non-expert
@@ -121,9 +124,10 @@ class Adapter:
 
     def modules(self, unit) -> list[Module]:
         """Every quantized projection of ``unit`` in the exact order it is sealed: core modules
-        in capture order (``bits=core_widths``), then experts ascending, each expert's parts in
-        ``ExpertSpec.stages`` order (``bits=(expert_bits,)``, ``expert=True``; a drafter unit's
-        also ``drafter=True``). The writer plans file offsets from this order and refuses any other."""
+        in capture order (``bits=core_widths``; including eligible core projections of a drafter
+        unit), then experts ascending, each expert's parts in ``ExpertSpec.stages`` order
+        (``bits=(expert_bits,)``, ``expert=True``; a drafter unit's also ``drafter=True``). The
+        writer plans file offsets from this order and refuses any other."""
         raise NotImplementedError
 
     def role(self, name) -> str:

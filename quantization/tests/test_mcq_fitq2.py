@@ -340,8 +340,9 @@ def layout_items():
     table = Exact("model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight", "BF16", (VOCAB, HIDDEN),
                   "layer-01", 1, "tables", "table")
     rows[at:at] = [table]
-    rows += [Exact("mtp.fc_hidden.weight", "BF16", (HIDDEN, 2 * HIDDEN), "mtp", 3, "mtp"),
-             Exact("mtp.norm.weight", "BF16", (HIDDEN,), "mtp", 3, "mtp")]
+    rows += [Exact("mtp.norm.weight", "BF16", (HIDDEN,), "mtp", 3, "mtp"),
+             Linear("mtp.fc_hidden.weight", "fq6", (HIDDEN, 2 * HIDDEN), "mtp", 3, "core", "core"),
+             Linear("mtp.layers.0.self_attn.q_proj.weight", "fq6", (HIDDEN, HIDDEN), "mtp", 3, "core", "core")]
     rows += [Linear(f"mtp.layers.0.mlp.experts.{e}.{part}.weight", "fq4", shape, "mtp", 3, "mtp", "expert")
              for e in range(2) for part, shape in (("gate_proj", (INNER, HIDDEN)), ("down_proj", (HIDDEN, INNER)))]
     return rows
@@ -360,6 +361,9 @@ def test_files_follow_the_layout_rule(tmp_path):
         spans.setdefault((stack, key), set()).add(plan.shard_of[name])
     assert all(len(files) == 1 for files in spans.values()), spans
     assert spans["core", 3] != spans["experts", 3]                     # the drafter's core and experts never share
+    assert plan.records["mtp.fc_hidden.weight"]["sign_in"] == f"L3.in.core.k{2 * HIDDEN}"
+    assert plan.records["mtp.layers.0.self_attn.q_proj.weight"]["sign_in"] == f"L3.in.core.k{HIDDEN}"
+    assert plan.records["mtp.layers.0.mlp.experts.0.gate_proj.weight"]["sign_in"] == f"L3.in.mtp.k{HIDDEN}"
     assert spans["core", "embed"] and spans["core", "head"]
     for filename in plan.files:
         names = [n for n in plan.records if plan.shard_of[n] == filename]

@@ -19,14 +19,15 @@ FP8 release does (``stored``, ``extras``).
 
 Units, in causal order: ``embed`` (token embedding and the native vision tower), ``layer-00`` ..
 ``layer-NN``, ``head`` (the final hyper-connection mixer and the vocabulary head) and, in an MC
-recipe, ``mtp`` (the MTP drafter, ask #250). Boundaries are the vendor's flattened stream layout
-``[1, T, hc_count * hidden]`` in BF16. ``head`` passes the target's last decoder output on to
-``mtp``, which runs the vendor ``MtpLayerHC`` as its drafting step does (that output at positions
-0..T-2 beside the embedding of tokens 1..T-1) and writes the drafter's output. The drafter's
-routed experts are calibrated from those target hidden states and packed at the expert width in
-the compact views; ``original`` keeps their BF16 stacks byte for byte, and the rest of the drafter
-stays native. A plain recipe has no compact view: there ``head`` also holds the whole drafter,
-native, and writes an empty boundary.
+or FITQ 2.0 recipe, ``mtp`` (the MTP drafter, ask #250). Boundaries are the vendor's flattened
+stream layout ``[1, T, hc_count * hidden]`` in BF16. ``head`` passes the target's last decoder
+output on to ``mtp``, which runs the vendor ``MtpLayerHC`` as its drafting step does (that output
+at positions 0..T-2 beside the embedding of tokens 1..T-1) and writes the drafter's output. The
+drafter's core projections (``fc_embedding``, ``fc_hidden``, attention, indexer ``index_qk_proj``,
+and shared expert) follow the core bitrate (``core_widths`` / ``core_code``; kept BF16 in MC
+``original``), its routed experts follow the expert allocation (``drafter=True``; kept BF16 in MC
+``original``), and norms, routers, and hyper-connection mixers stay native. A plain recipe has no
+compact view: there ``head`` also holds the whole drafter, native, and writes an empty boundary.
 """
 from __future__ import annotations
 
@@ -71,6 +72,7 @@ PLE_WEIGHT, PLE_SCALE = PLE_TABLE + "weight", PLE_TABLE + "weight_scale"
 # The MTP envelope's checkpoint names for the vendor ``MtpLayerHC`` leaves (5.26 has no mapping).
 MTP_ENVELOPE = {"e_proj": "fc_embedding", "h_proj": "fc_hidden", "enorm": "pre_fc_norm_embedding",
                 "hnorm": "pre_fc_norm_hidden", "hyper_connection_mixer": "hyper_connection_mixer"}
+MTP_ENVELOPE_CORE = (("fc_embedding",), ("fc_hidden",))
 GROUP_SIZE = 16                    # experts per read unit: orchestration, not numerics
 NATIVE_UNIT_BYTES = 4 << 30        # PLE shards per native read unit, inside the 16 GiB RAM window
 CHUNK_ROWS = 2048
@@ -552,7 +554,7 @@ class Adapter:
         # One-indexed in the config: decoder layer ple_layer_ids[0] - 1 carries the PLE.
         self.ple = c.ple_layer_ids[0] - 1 if c.ple_layer_ids else None
         self.core_widths, self.expert_bits = tuple(core_widths), expert_bits
-        # An MC recipe packs the drafter's routed experts in the compact views; a plain one keeps it native.
+        # An MC or FITQ 2.0 recipe quantizes the drafter's core and routed experts; a plain one keeps it native.
         self.drafter = bool(self.core_widths)
         self.prompts = [ids.reshape(1, -1).to(torch.int64) for ids in prompts]
         self._all = ["embed", *[self._unit(i) for i in range(self.layers)], "head",
@@ -589,6 +591,13 @@ class Adapter:
         """A layer's quantized core, grouped by shared input, in capture order."""
         return (*CORE[self.kinds[index]], *SHARED) if self.core_widths else ()
 
+    def _mtp_captures(self):
+        """The drafter's quantized core, grouped by shared input, in capture (and sealing) order."""
+        if not self.core_widths:
+            return ()
+        return (*(tuple(MTP + leaf for leaf in leaves) for leaves in MTP_ENVELOPE_CORE),
+                *(tuple(MTP_LAYER + leaf for leaf in leaves) for leaves in (*CORE[ATTENTION], *SHARED)))
+
     def units(self):
         return list(self._units)
 
@@ -603,15 +612,15 @@ class Adapter:
         return sum(ids.numel() - shift for ids in self.prompts)
 
     def modules(self, unit):
-        """Every quantized module of ``unit`` in sealing order: core captures, then experts ascending.
-        The drafter's dense part stays native: only its routed experts are quantized."""
+        """Every quantized module of ``unit`` in sealing order: core captures, then experts ascending."""
         if unit == "embed":
             return []
         if unit == "head":
             return [self._core("lm_head")] if self.core_widths else []
         if unit == DRAFTER:
-            return [self._expert(MTP_LAYER, expert, part, drafter=True)
-                    for expert in range(self.config.num_experts) for part in PARTS]
+            rows = [self._core(name) for names in self._mtp_captures() for name in names]
+            return rows + [self._expert(MTP_LAYER, expert, part, drafter=True)
+                           for expert in range(self.config.num_experts) for part in PARTS]
         index = self._index(unit)
         prefix = self._prefix(index)
         rows = [self._core(prefix + leaf) for leaves in self._captures(index) for leaf in leaves]
@@ -641,13 +650,16 @@ class Adapter:
     # Audit: every source tensor gets exactly one role and one owning unit.
     def _assign_roles(self):
         roles, owners = {}, {}
+        mtp_core = {name for names in self._mtp_captures() for name in names}
         for name in self.inventory:
             if name.startswith(VISUAL) or name == EMBEDDING:
                 roles[name], owners[name] = "native", "embed"
             elif name == HEAD:
                 roles[name], owners[name] = "core" if self.core_widths else "native", "head"
             elif name.startswith(MTP) and self.drafter:
-                roles[name] = "drafter" if name.removeprefix(MTP_LAYER) in STACKED else "native"
+                roles[name] = ("drafter" if name.removeprefix(MTP_LAYER) in STACKED else
+                               "core" if name.endswith(".weight") and name.removesuffix(".weight") in mtp_core else
+                               "native")
                 owners[name] = DRAFTER
             elif name.startswith((MIXER, MTP)):
                 roles[name], owners[name] = "native", "head"
@@ -970,12 +982,12 @@ class Adapter:
     @contextlib.contextmanager
     def _recorder(self, module):
         """Hooks for vendor forwards of one built unit (a decoder layer or the drafter) up to the router,
-        recording the attention output and the MoE input, and with core widths the core projections'
-        inputs (a decoder layer's: the drafter's dense part is native); then the record's routes
-        (``_route``). Yields ``record(hidden, ids) -> seen``; each calling thread records into its own
-        ``seen``, so forwards of different records may run at once."""
+        recording the attention output and the MoE input, and with core widths every core projection's
+        input (decoder layer or drafter); then the record's routes (``_route``). Yields
+        ``record(hidden, ids) -> seen``; each calling thread records into its own ``seen``, so forwards
+        of different records may run at once."""
         block, local = module.block, threading.local()
-        core = bool(self.core_widths) and not isinstance(module, _Drafter)
+        core = bool(self.core_widths)
         _, attention = self._attention(block)
         first = attention.in_proj_qkv if block.layer_type == GDN else attention.q_proj
         last = attention.out_proj if block.layer_type == GDN else attention.o_proj
@@ -990,6 +1002,9 @@ class Adapter:
                  block.mlp.register_forward_pre_hook(keep("normalized")),
                  block.mlp.gate.register_forward_pre_hook(stop)]
         if core:
+            if isinstance(module, _Drafter):
+                hooks += [module.envelope.e_proj.register_forward_pre_hook(keep("fc_embedding")),
+                          module.envelope.h_proj.register_forward_pre_hook(keep("fc_hidden"))]
             hooks += [first.register_forward_pre_hook(keep("x")), last.register_forward_pre_hook(keep("o")),
                       block.mlp.shared_expert.down_proj.register_forward_pre_hook(keep("down"))]
 
@@ -1082,41 +1097,52 @@ class Adapter:
                     rows=lambda: (module.mixer(record["hidden"]) for _, record in context.edge("hidden")))
             return
         routed = ("attention", "normalized")
-        if unit == DRAFTER:
-            # Only the routed phase's inputs: the drafter's dense part is native.
+        block = module.block
+        core = bool(self.core_widths)
+        if not core:
+            # Without core widths only the routed phase's inputs are kept: no core capture reads the rest.
             self._recorded(module, context, dict(mlp=context.routed_inputs()), dict(mlp=routed))
             return
-        layer, prefix = module, self._prefix(module.index)
-        block = layer.block
-        core = bool(self.core_widths)
-        captures = [{prefix + leaf: block.get_submodule(leaf).weight for leaf in leaves}
-                    for leaves in self._captures(layer.index)]
-        taps = ("x", "o", "normalized", "down")
-        if core and context.hessian is not None:
+        if unit == DRAFTER:
+            taps = ("fc_embedding", "fc_hidden", "x", "o", "normalized", "down")
+            captures = [{MTP + "fc_embedding": module.envelope.e_proj.weight},
+                        {MTP + "fc_hidden": module.envelope.h_proj.weight},
+                        *({MTP_LAYER + leaf: block.get_submodule(leaf).weight for leaf in leaves}
+                          for leaves in (*CORE[ATTENTION], *SHARED))]
+        else:
+            prefix = self._prefix(module.index)
+            taps = ("x", "o", "normalized", "down")
+            captures = [{prefix + leaf: block.get_submodule(leaf).weight for leaf in leaves}
+                        for leaves in self._captures(module.index)]
+        if context.hessian is not None:
             # A pass that encodes feeds each core Hessian during the forward, one add per record in corpus
             # order (on the feed's thread): the rows the scratch stores would hand back, without writing
             # and reading them.
             hessians = {tap: context.hessian(next(iter(weights.values())).shape[1])
                         for tap, weights in zip(taps, captures)}
             with calibrate.HessianFeed(hessians, device) as feed:
-                self._recorded(layer, context, dict(mlp=context.routed_inputs()), dict(mlp=routed), feed)
+                self._recorded(module, context, dict(mlp=context.routed_inputs()), dict(mlp=routed), feed)
             for tap, weights in zip(taps, captures):
                 yield calibrate.Capture(modules=weights, widths=self.core_widths, hessian=hessians.pop(tap))
             return
-        if not core:
-            # Without core widths only the routed phase's inputs are kept: no core capture reads the rest.
-            self._recorded(layer, context, dict(mlp=context.routed_inputs()), dict(mlp=routed))
-            return
         # Verification: the core inputs are kept for ``rows()``.
         stores = dict(x=context.scratch("attention-input"), o=context.scratch("o-input"), mlp=context.scratch("mlp"))
-        self._recorded(layer, context, stores, dict(x=("x",), o=("o",), mlp=(*routed, "down")))
+        keys = dict(x=("x",), o=("o",), mlp=(*routed, "down"))
+        if unit == DRAFTER:
+            stores["fc_embedding"] = context.scratch("fc-embedding-input")
+            stores["fc_hidden"] = context.scratch("fc-hidden-input")
+            keys["fc_embedding"], keys["fc_hidden"] = ("fc_embedding",), ("fc_hidden",)
+        self._recorded(module, context, stores, keys)
 
         def rows(store, key):
             return lambda: (record[key] for _, record in store.records(key, device=device))
-        inputs = (rows(stores["x"], "x"), rows(stores["o"], "o"), rows(stores["mlp"], "normalized"),
-                  rows(stores["mlp"], "down"))
-        for weights, source, kept in zip(captures, inputs, (stores["x"], stores["o"], None, None)):
-            yield calibrate.Capture(modules=weights, rows=source, widths=self.core_widths)
+        by_tap = dict(fc_embedding=(stores.get("fc_embedding"), "fc_embedding", stores.get("fc_embedding")),
+                      fc_hidden=(stores.get("fc_hidden"), "fc_hidden", stores.get("fc_hidden")),
+                      x=(stores["x"], "x", stores["x"]), o=(stores["o"], "o", stores["o"]),
+                      normalized=(stores["mlp"], "normalized", None), down=(stores["mlp"], "down", None))
+        for tap, weights in zip(taps, captures):
+            store, key, kept = by_tap[tap]
+            yield calibrate.Capture(modules=weights, rows=rows(store, key), widths=self.core_widths)
             if kept is not None:
                 shutil.rmtree(kept.directory)
 

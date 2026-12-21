@@ -90,14 +90,18 @@ def test_units_modules_and_roles_follow_the_config(adapter):
     assert all(m.expert and m.bits == (4,) for m in mla[7:])
     assert mla[7].name.endswith("mlp.experts.0.gate_proj") and mla[-1].name.endswith("mlp.experts.31.down_proj")
     assert [m.name for m in adapter.modules("head")] == ["lm_head"]
-    # MTP as the MUL1 MC recipe had it: core at the core widths, experts at K4, eh_proj native.
+    # MTP: core (eh_proj, attention, shared experts) at the core widths, routed experts at K4, norms/router native.
     mtp = adapter.modules("layer-05")
-    assert [m.bits for m in mtp[:7]] == [(8, 6)] * 7 and len(mtp) == 7 + 3 * tiny.EXPERTS
+    assert [m.name.split("layers.5.")[1] for m in mtp[:8]] == [
+        "eh_proj", "self_attn.q_a_proj", "self_attn.kv_a_proj_with_mqa", "self_attn.q_b_proj", "self_attn.o_proj",
+        "mlp.shared_experts.gate_proj", "mlp.shared_experts.up_proj", "mlp.shared_experts.down_proj"]
+    assert [m.bits for m in mtp[:8]] == [(8, 6)] * 8 and len(mtp) == 8 + 3 * tiny.EXPERTS
     prefix = "model.language_model.layers.5."
-    assert adapter.role(prefix + "eh_proj.weight") == "native" and adapter.role(prefix + "enorm.weight") == "native"
+    assert adapter.role(prefix + "eh_proj.weight") == "core" and adapter.role(prefix + "enorm.weight") == "native"
+    assert adapter.role(prefix + "hnorm.weight") == "native"
     assert adapter.role(prefix + "self_attn.o_proj.weight") == "core"
     assert adapter.role(prefix + "mlp.experts.3.up_proj.weight") == "drafter"
-    assert all(m.expert and m.drafter and m.bits == (4,) for m in mtp[7:])
+    assert all(m.expert and m.drafter and m.bits == (4,) for m in mtp[8:])
     assert adapter.role("model.visual.blocks.0.attn.qkv.bias") == "native"
     assert adapter.role("lm_head.weight") == "core" and adapter.role("model.language_model.norm.weight") == "native"
     assert adapter.tokens("layer-03") == sum(tiny.PROMPTS)
@@ -113,7 +117,10 @@ def test_read_plan_reads_every_tensor_once_and_the_embedding_again_for_the_mtp_b
     assert [group.id for group in plan] == ["layer-03/core", "layer-03/experts-000", "layer-03/experts-016"]
     assert not any(".mlp.experts." in extent.name for extent in plan[0].extents)
     head = [extent.name for extent in adapter.read_plan("head")[0].extents]
-    assert {name.split(".")[-2] for name in head if ".layers.5." in name} == {"enorm", "hnorm", "eh_proj"}
+    assert not any(".layers.5." in name for name in head) and embedding not in head
+    mtp_core = [extent.name for extent in adapter.read_plan("layer-05")[0].extents]
+    assert {"enorm", "hnorm", "eh_proj"} <= {name.split(".")[-2] for name in mtp_core if ".layers.5." in name}
+    assert embedding in mtp_core
     assert adapter.expert_groups("layer-02") is None and adapter.expert_groups("head") is None
     spec = adapter.expert_groups("layer-05")
     assert (spec.count, spec.top_k, spec.stages, spec.input_dtype) == (
@@ -123,7 +130,7 @@ def test_read_plan_reads_every_tensor_once_and_the_embedding_again_for_the_mtp_b
 def test_audit_assigns_every_tensor_and_refuses_an_unknown_one(snapshot, tmp_path):
     report = glm5_flash.Adapter(sourcing.SnapshotSource(snapshot), tiny.prompts()).audit()
     assert report["tensors"]["drafter"] == 3 * tiny.EXPERTS
-    assert report["tensors"]["expert"] == 2 * 3 * tiny.EXPERTS and report["tensors"]["core"] == 6 * 7 + 1
+    assert report["tensors"]["expert"] == 2 * 3 * tiny.EXPERTS and report["tensors"]["core"] == 6 * 7 + 2
     assert sum(report["tensors"].values()) == len(sourcing.SnapshotSource(snapshot).inventory())
     from safetensors.torch import save_file
     for name, message in (("model.language_model.layers.2.self_attn.surprise.weight", "differ from the vendor module"),
@@ -138,6 +145,8 @@ def test_audit_assigns_every_tensor_and_refuses_an_unknown_one(snapshot, tmp_pat
             glm5_flash.Adapter(sourcing.SnapshotSource(other), tiny.prompts()).audit()
     with pytest.raises(ValueError, match="causal order"):
         glm5_flash.Adapter(sourcing.SnapshotSource(snapshot), tiny.prompts(), units=["layer-00"])
+    with pytest.raises(ValueError, match="two or more"):
+        glm5_flash.Adapter(sourcing.SnapshotSource(snapshot), [*tiny.prompts(), torch.tensor([7])])
 
 
 def test_worker_count_and_a_repeat_give_the_same_bytes_through_head_and_mtp(snapshot, tmp_path, monkeypatch):
