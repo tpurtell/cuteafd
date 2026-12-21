@@ -112,8 +112,7 @@ GLM5_FLASH = {
     "model.language_model.layers.44.mlp.experts.287.gate_proj": (4096, 2048, 4096),
     "model.language_model.layers.44.mlp.experts.287.up_proj": (4096, 2048, 4096),
     "model.language_model.layers.44.mlp.experts.287.down_proj": (2048, 4096, 128),
-    # The MTP layer: envelope eh_proj plus sparse-attention routed layer.
-    "model.language_model.layers.45.eh_proj": (8192, 4096, 4096),
+    # The MTP layer: a sparse-attention routed layer. Its envelope eh_proj is native (shared role ``mtp_envelope``).
     "model.language_model.layers.45.self_attn.q_b_proj": (1536, 16384, 512),
     "model.language_model.layers.45.self_attn.o_proj": (16384, 4096, 128),
     "model.language_model.layers.45.mlp.shared_experts.down_proj": (2048, 4096, 128),

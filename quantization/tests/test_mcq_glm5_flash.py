@@ -9,6 +9,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mcq import calibrate, encode, fork, journal as journaling, probe, profiles, source as sourcing
+from mcq import adapters
 from mcq.adapters import glm5_flash, load
 import mcq_glm5_flash_tiny as tiny
 
@@ -90,18 +91,20 @@ def test_units_modules_and_roles_follow_the_config(adapter):
     assert all(m.expert and m.bits == (4,) for m in mla[7:])
     assert mla[7].name.endswith("mlp.experts.0.gate_proj") and mla[-1].name.endswith("mlp.experts.31.down_proj")
     assert [m.name for m in adapter.modules("head")] == ["lm_head"]
-    # MTP: core (eh_proj, attention, shared experts) at the core widths, routed experts at K4, norms/router native.
+    # MTP: the block's core (attention, shared experts) at the core widths (#1079), routed experts at K4; the envelope
+    # projection eh_proj is native by its shared role (TJ, Ask #349), as are the norms and the router.
     mtp = adapter.modules("layer-05")
-    assert [m.name.split("layers.5.")[1] for m in mtp[:8]] == [
-        "eh_proj", "self_attn.q_a_proj", "self_attn.kv_a_proj_with_mqa", "self_attn.q_b_proj", "self_attn.o_proj",
+    assert [m.name.split("layers.5.")[1] for m in mtp[:7]] == [
+        "self_attn.q_a_proj", "self_attn.kv_a_proj_with_mqa", "self_attn.q_b_proj", "self_attn.o_proj",
         "mlp.shared_experts.gate_proj", "mlp.shared_experts.up_proj", "mlp.shared_experts.down_proj"]
-    assert [m.bits for m in mtp[:8]] == [(8, 6)] * 8 and len(mtp) == 8 + 3 * tiny.EXPERTS
+    assert [m.bits for m in mtp[:7]] == [(8, 6)] * 7 and len(mtp) == 7 + 3 * tiny.EXPERTS
     prefix = "model.language_model.layers.5."
-    assert adapter.role(prefix + "eh_proj.weight") == "core" and adapter.role(prefix + "enorm.weight") == "native"
-    assert adapter.role(prefix + "hnorm.weight") == "native"
+    assert glm5_flash.SHARED_ROLES == {"eh_proj": adapters.MTP_ENVELOPE} and adapters.stays_native(adapters.MTP_ENVELOPE)
+    for leaf in ("eh_proj", "enorm", "hnorm", "mlp.gate"):
+        assert adapter.role(prefix + leaf + ".weight") == "native", leaf
     assert adapter.role(prefix + "self_attn.o_proj.weight") == "core"
     assert adapter.role(prefix + "mlp.experts.3.up_proj.weight") == "drafter"
-    assert all(m.expert and m.drafter and m.bits == (4,) for m in mtp[8:])
+    assert all(m.expert and m.drafter and m.bits == (4,) for m in mtp[7:])
     assert adapter.role("model.visual.blocks.0.attn.qkv.bias") == "native"
     assert adapter.role("lm_head.weight") == "core" and adapter.role("model.language_model.norm.weight") == "native"
     assert adapter.tokens("layer-03") == sum(tiny.PROMPTS)
@@ -130,7 +133,8 @@ def test_read_plan_reads_every_tensor_once_and_the_embedding_again_for_the_mtp_b
 def test_audit_assigns_every_tensor_and_refuses_an_unknown_one(snapshot, tmp_path):
     report = glm5_flash.Adapter(sourcing.SnapshotSource(snapshot), tiny.prompts()).audit()
     assert report["tensors"]["drafter"] == 3 * tiny.EXPERTS
-    assert report["tensors"]["expert"] == 2 * 3 * tiny.EXPERTS and report["tensors"]["core"] == 6 * 7 + 2
+    # Seven core projections in each of the five decoder layers and the MTP layer, and lm_head; eh_proj is native.
+    assert report["tensors"]["expert"] == 2 * 3 * tiny.EXPERTS and report["tensors"]["core"] == 6 * 7 + 1
     assert sum(report["tensors"].values()) == len(sourcing.SnapshotSource(snapshot).inventory())
     from safetensors.torch import save_file
     for name, message in (("model.language_model.layers.2.self_attn.surprise.weight", "differ from the vendor module"),
@@ -269,10 +273,14 @@ def test_sparse_attention_in_query_blocks_is_the_vendor_one_call_attention(snaps
         glm5_flash._o_input(block, x, None)                     # 33 tokens, a block of 2,048: no cache, one call
 
 
-def test_a_fed_capture_is_the_hessian_of_its_rows(snapshot, tmp_path, monkeypatch):
+@pytest.mark.parametrize("native", [True, False])
+def test_a_fed_capture_is_the_hessian_of_its_rows(snapshot, tmp_path, monkeypatch, native):
     """The encoding pass feeds each core Hessian during its one forward; verification asks the same stages for rows.
-    Both give the same Hessian bytes for every core projection of a linear, a sparse and the MTP layer."""
+    Both give the same Hessian bytes for every core projection of a linear, a sparse and the MTP layer. ``eh_proj`` is
+    captured, from the normed next-token embedding beside the normed target, only with its native rule disabled."""
     stub_fork(monkeypatch)
+    if not native:
+        monkeypatch.setattr(glm5_flash, "stays_native", lambda role: False)
     monkeypatch.setattr(glm5_flash, "QUERY_BLOCK", 16)
     _, _, evidence, boundaries = run(tmp_path / "fed", snapshot, minimum=64)
     source = sourcing.SnapshotSource(snapshot)
@@ -291,6 +299,11 @@ def test_a_fed_capture_is_the_hessian_of_its_rows(snapshot, tmp_path, monkeypatc
         captures = list(adapter.stages(module, context))
         assert [name for capture in captures for name in capture.modules] == [
             row.name for row in adapter.modules(unit) if not row.expert]
+        if unit == "layer-05":
+            eh = "model.language_model.layers.5.eh_proj"
+            assert (eh in captures[0].modules) == (not native)
+            assert adapter.role(eh + ".weight") == ("native" if native else "core")
+            assert ("eh" in adapter._taps(5)) == (not native)
         for capture in captures:
             accumulator = contract.accumulator(next(iter(capture.modules.values())).shape[1], "cpu")
             for rows in capture.rows():

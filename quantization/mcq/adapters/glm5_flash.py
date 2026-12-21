@@ -13,9 +13,13 @@ Units, in causal order: ``embed`` (embedding and the bundled vision tower),
 ``layer-00`` .. ``layer-NN`` (target decoder layers), ``head`` (final norm and
 vocabulary head; it writes the shifted normalized target hidden boundary) and
 ``layer-<N+1>`` (the MTP envelope and decoder layer). Original retains the BF16
-MTP projections. The compact views and FITQ 2.0 store its core (``eh_proj``,
-attention and shared experts) at the core bitrate and its routed experts under
-the expert allocation; only norms and routers stay source-native.
+MTP projections. The compact views and FITQ 2.0 store its block core (attention
+and shared experts) at the core bitrate and its routed experts under the expert
+allocation (#1079). The envelope projection ``eh_proj`` stays native, BF16 byte
+for byte, at every core bitrate (shared role ``mtp_envelope``,
+``adapters.NATIVE_ROLES``: TJ, Ask #349; its hidden half is a scaled identity,
+diagonal mean 1.78, #1091), as do the envelope norms, the other norms and the
+routers.
 """
 from __future__ import annotations
 
@@ -28,14 +32,17 @@ import torch.nn.functional as F
 
 from .. import calibrate, kda, source as sourcing
 from ..fork import REPOSITORY, fork_module
-from . import Module
+from . import MTP_ENVELOPE as ENVELOPE_ROLE, Module, stays_native
 from ._working_set import bf16_swiglu_bytes
 
 PREFIX = "model.language_model."
 PARTS = ("gate_proj", "up_proj", "down_proj")
 EXPERT_STAGES = (("gate_proj", "up_proj"), ("down_proj",))
 KDA, MLA = "linear_attention", "deepseek_sparse_attention"
-MTP_ENVELOPE = ("enorm", "hnorm", "eh_proj")   # the MTP input envelope: owned by the MTP unit; eh_proj is core
+MTP_ENVELOPE = ("enorm", "hnorm", "eh_proj")   # the MTP input envelope: owned by the MTP unit, all native (the
+                                               # norms, and eh_proj by its shared role)
+ENVELOPE = "eh_proj"                           # the envelope projection, a leaf of the MTP layer
+SHARED_ROLES = {ENVELOPE: ENVELOPE_ROLE}        # by MTP-layer leaf: the MTP layer's index is the config's layer count
 GROUP_SIZE = 16                                # experts per read unit: orchestration, not numerics
 CHUNK_ROWS = 2048
 QUERY_BLOCK = 2048                             # sparse-attention queries per vendor call on a longer record; fixed, as
@@ -506,7 +513,9 @@ class Adapter:
         mlp = "mlp.shared_experts." if self._sparse(index) else "mlp."
         attention = (dict(x=("q_proj", "k_proj", "v_proj"), o=("o_proj",)) if self._kind(index) == KDA else
                      dict(x=("q_a_proj", "kv_a_proj_with_mqa"), q_b=("q_b_proj",), o=("o_proj",)))
-        envelope = dict(eh=("eh_proj",)) if index == self.layers else {}
+        # A projection whose shared role stays native is no core module and is not tapped.
+        tapped = index == self.layers and not stays_native(SHARED_ROLES[ENVELOPE])
+        envelope = dict(eh=(ENVELOPE,)) if tapped else {}
         return {**envelope, **{tap: tuple("self_attn." + leaf for leaf in leaves) for tap, leaves in attention.items()},
                 "normalized": (mlp + "gate_proj", mlp + "up_proj"), "down": (mlp + "down_proj",)}
 
@@ -531,8 +540,10 @@ class Adapter:
         attention = block.self_attn
         seen = {}
         if block.layer_idx == self.layers:
-            seen["eh"] = self._mtp_envelope(block, state, ids)
-            hidden = block.eh_proj(seen["eh"])
+            envelope = self._mtp_envelope(block, state, ids)
+            if "eh" in self._taps(block.layer_idx):
+                seen["eh"] = envelope
+            hidden = block.eh_proj(envelope)
         else:
             hidden = state["hidden"]
         x = flash.attention_inputs(block, hidden)

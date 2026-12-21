@@ -162,10 +162,17 @@ def test_one_pass_writes_three_packages_that_each_verify(reference):
                            for event in heldout)
 
 
-def test_each_package_meets_its_bits_exactly_with_one_fq6_core(reference):
+def test_each_package_meets_its_bits_exactly_with_one_fq6_core(reference, snapshot):
+    from safetensors import safe_open
+    from mcq import journal as journaling
     _, _, result, _ = reference
+    eh_name = f"model.language_model.layers.{tiny.LAYERS}.eh_proj.weight"
+    index = json.loads((snapshot / "model.safetensors.index.json").read_text())["weight_map"]
+    with safe_open(str(snapshot / index[eh_name]), "pt") as file:
+        eh_source = bytes(memoryview(journaling.tensor_bytes(file.get_tensor(eh_name))).cast("B"))
     for name, (widths, target) in TARGETS.items():
-        tensors = manifest(result["packages"][name]["output"])["tensors"]
+        document = manifest(result["packages"][name]["output"])
+        tensors = document["tensors"]
         experts, core = {}, set()
         for record_name, record in tensors.items():
             if record["kind"] != "packed":
@@ -175,9 +182,20 @@ def test_each_package_meets_its_bits_exactly_with_one_fq6_core(reference):
             else:
                 core.add(record["code"])
         assert core == {"fq6"}
-        eh = tensors[f"model.language_model.layers.{tiny.LAYERS}.eh_proj.weight"]
-        assert (eh["kind"], eh["code"], eh["role"], eh["layer"]) == ("packed", "fq6", "core", tiny.LAYERS)
-        assert eh["sign_in"] == f"L{tiny.LAYERS}.in.core.k{2 * tiny.WIDTH}"
+        # TJ, Ask #349: the MTP envelope projection (shared role ``mtp_envelope``) is an exact BF16 record of the MTP
+        # layer, the source bytes, at every core bitrate; the MTP block's core keeps fq6 (#1079).
+        eh = tensors[eh_name]
+        assert (eh["kind"], eh["dtype"], eh["layer"], eh["shape"]) == ("exact", "BF16", tiny.LAYERS,
+                                                                       [tiny.WIDTH, 2 * tiny.WIDTH])
+        shard = document["meta"]["shards"][eh["shard"]]
+        assert fitq2_verify._read_part(Path(result["packages"][name]["output"]), shard, eh["parts"]["data"]) == eh_source
+        mtp_core = {record_name for record_name, record in tensors.items() if record["kind"] == "packed"
+                    and record["layer"] == tiny.LAYERS and record["role"] != "expert"}
+        assert mtp_core and all(tensors[n]["code"] == "fq6" for n in mtp_core)
+        assert {n.split(f"layers.{tiny.LAYERS}.")[1] for n in mtp_core} == {
+            f"{leaf}.weight" for leaf in ("self_attn.q_a_proj", "self_attn.kv_a_proj_with_mqa", "self_attn.q_b_proj",
+                                          "self_attn.o_proj", "mlp.shared_experts.gate_proj",
+                                          "mlp.shared_experts.up_proj", "mlp.shared_experts.down_proj")}
         assert {record["effort"] for record in tensors.values() if record["kind"] == "packed"} == {EFFORT}
         assert sorted(experts) == [3, 4, tiny.LAYERS]              # every routed decoder layer and the drafter's
         for layer, chosen in experts.items():
