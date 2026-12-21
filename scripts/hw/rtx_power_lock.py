@@ -427,12 +427,18 @@ def _validate_privileged_powerd_bin(powerd_bin: str) -> str:
 
 def _resolve_sudo_exec(sudo_path: str) -> str | None:
     if os.sep in sudo_path or (os.altsep and os.altsep in sudo_path):
-        return sudo_path
+        return sudo_path if _is_executable(Path(sudo_path)) else None
     return shutil.which(sudo_path)
 
 
-def _is_privileged_sudo(sudo_path: str) -> bool:
-    """Return True when ``sudo_path`` resolves to a real root-owned sudo/agent-sudo binary.
+def _default_sudo_path() -> str:
+    if os.geteuid() == 0:
+        return ""
+    return shutil.which("agent-sudo") or shutil.which("sudo") or ""
+
+
+def _is_privileged_sudo(canonical_sudo: str) -> bool:
+    """Return True when ``canonical_sudo`` (already realpath-resolved) is a root-owned sudo/agent-sudo.
 
     - Any root-owned setuid binary (e.g. ``/usr/local/bin/agent-sudo``, ``/usr/bin/sudo``)
       always returns True regardless of parent directory permissions.
@@ -440,19 +446,15 @@ def _is_privileged_sudo(sudo_path: str) -> bool:
       root-owned and non-writable also returns True (covers non-setuid daemon/cap-backed sudo).
     - Non-root unit-test mocks (or non-setuid mocks under writable ``/tmp`` / test dirs) return False.
     """
-    resolved = _resolve_sudo_exec(sudo_path)
-    if not resolved:
-        return False
     try:
-        real = os.path.realpath(resolved)
-        st = os.stat(real)
+        st = os.stat(canonical_sudo)
     except OSError:
         return False
     if not stat.S_ISREG(st.st_mode) or st.st_uid != 0:
         return False
     if (st.st_mode & stat.S_ISUID) != 0:
         return True
-    real_path = Path(real)
+    real_path = Path(canonical_sudo)
     return (
         _check_root_owned_path(real_path, expect_dir=False) is None
         and all(_check_root_owned_path(parent, expect_dir=True) is None for parent in real_path.parents)
@@ -476,24 +478,33 @@ def _build_set_command(cfg: PowerLockConfig, *, watts: int, agent_context: str) 
     base_cmd = [powerd_bin, "set", *kv_args]
     if cfg.no_sudo or (cfg.sudo_bin is not None and cfg.sudo_bin.strip().lower() in ("", "none")):
         return base_cmd
-    sudo_path = cfg.sudo_bin if cfg.sudo_bin is not None else ("" if os.geteuid() == 0 else (shutil.which("agent-sudo") or shutil.which("sudo") or ""))
+    sudo_path = cfg.sudo_bin if cfg.sudo_bin is not None else _default_sudo_path()
     if not sudo_path:
         if os.geteuid() == 0:
             return base_cmd
         raise PowerLockWriteError("neither agent-sudo nor sudo found on PATH")
-    if _is_privileged_sudo(sudo_path):
+    resolved_sudo = _resolve_sudo_exec(sudo_path)
+    if not resolved_sudo:
+        raise PowerLockWriteError(f"sudo wrapper not found or not executable: {sudo_path!r}")
+    canonical_sudo = os.path.realpath(resolved_sudo)
+    if _is_privileged_sudo(canonical_sudo):
         powerd_bin = _validate_privileged_powerd_bin(powerd_bin)
         base_cmd = [powerd_bin, "set", *kv_args]
-    resolved_sudo = _resolve_sudo_exec(sudo_path) or sudo_path
-    is_agent_sudo = Path(sudo_path).name == "agent-sudo" or Path(os.path.realpath(resolved_sudo)).name == "agent-sudo"
-    return [sudo_path, "--agent-context", _sanitize_context(agent_context), *base_cmd] if is_agent_sudo else [sudo_path, *base_cmd]
+    is_agent_sudo = Path(sudo_path).name == "agent-sudo" or Path(canonical_sudo).name == "agent-sudo"
+    return [canonical_sudo, "--agent-context", _sanitize_context(agent_context), *base_cmd] if is_agent_sudo else [canonical_sudo, *base_cmd]
 
-def _run_powerd_set(cfg: PowerLockConfig, *, watts: int, agent_context: str) -> tuple[int, str, bool]:
-    cmd = _build_set_command(cfg, watts=watts, agent_context=agent_context)
+def _run_powerd_set(
+    cfg: PowerLockConfig,
+    *,
+    watts: int,
+    agent_context: str,
+    cmd: list[str] | None = None,
+) -> tuple[int, str, bool]:
+    argv = _build_set_command(cfg, watts=watts, agent_context=agent_context) if cmd is None else list(cmd)
     try:
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=cfg.set_timeout_s, check=False)
+        proc = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=cfg.set_timeout_s, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
-        raise PowerLockWriteError(f"failed to invoke gpu-powerd set ({cmd!r}): {exc}") from exc
+        raise PowerLockWriteError(f"failed to invoke gpu-powerd set ({argv!r}): {exc}") from exc
     output = proc.stdout or ""
     return proc.returncode, output, any(line.strip() == f"wrote {DEFAULT_CONFIG_PATH}" for line in output.splitlines())
 
@@ -697,13 +708,14 @@ def acquire(
         if not state["holders"]:
             ctx = f"Lock RTX max_w={LOCK_WATTS} on GPUs 0,1 (refcount 0->1) for {clean_reason}; floating {RESTORE_WATTS} W restored on last exit"
             # Validate command and privileged binary ownership BEFORE journaling pending_restore
-            # so pre-flight refusals (missing binary, non-root/writable --gpu-powerd-bin) leave state clean.
-            _build_set_command(cfg, watts=LOCK_WATTS, agent_context=ctx)
+            # so pre-flight refusals (missing binary, non-root/writable --gpu-powerd-bin) leave state clean,
+            # and reuse the exact pre-built argv so post-journal resolution changes cannot fail before spawn.
+            set_cmd = _build_set_command(cfg, watts=LOCK_WATTS, agent_context=ctx)
             # 0 -> 1: journal pending_restore BEFORE gpu-powerd set and KEEP it on ANY unknown
             # outcome (BaseException, timeout, missing 'wrote', or non-zero exit).
             _journal_restore(state, cfg, clean_reason, clear_active=False)
             try:
-                rc, output, wrote_ok = _run_powerd_set(cfg, watts=LOCK_WATTS, agent_context=ctx)
+                rc, output, wrote_ok = _run_powerd_set(cfg, watts=LOCK_WATTS, agent_context=ctx, cmd=set_cmd)
             except BaseException:
                 raise
             if not wrote_ok:

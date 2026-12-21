@@ -1040,8 +1040,7 @@ def test_privileged_root_ownership_guard_allows_trusted_and_mock_sudo(tmp_path, 
             if s_bin == _FAKE_SUDO:
                 assert cmd == [_FAKE_SUDO, _FAKE_SYS_POWERD, "set", "gpu.0.max_w=425", "gpu.1.max_w=425"]
             else:
-                expected_sudo = s_bin or _FAKE_AGENT_SUDO
-                assert cmd == [expected_sudo, "--agent-context", "duel", _FAKE_SYS_POWERD, "set", "gpu.0.max_w=425", "gpu.1.max_w=425"]
+                assert cmd == [_FAKE_AGENT_SUDO, "--agent-context", "duel", _FAKE_SYS_POWERD, "set", "gpu.0.max_w=425", "gpu.1.max_w=425"]
 
     # 2. Mock/test sudo path and --no-sudo continue to work cleanly with non-root tmp_path wrappers.
     monkeypatch.undo()
@@ -1239,7 +1238,8 @@ def test_privileged_root_ownership_guard_follows_symlinks_via_realpath(tmp_path,
     cmd_ok = mod._build_set_command(cfg_sym_ok, watts=425, agent_context="duel")
     assert cmd_ok == [_FAKE_AGENT_SUDO, "--agent-context", "duel", trusted_target, "set", "gpu.0.max_w=425", "gpu.1.max_w=425"]
 
-    # 4. Symlink pointing to real agent-sudo still triggers validation AND preserves --agent-context.
+    # 4. Symlink pointing to real agent-sudo still triggers validation, launches the canonical realpath
+    #    (zero alias/PATH TOCTOU between classification and exec), and preserves --agent-context.
     sneaky_sudo = "/tmp/sneaky-sudo"
     tbl_sneaky = _root_chain_stat_table()
     tbl_sneaky[_FAKE_SYS_POWERD] = _fake_stat(stat.S_IFREG | 0o775, uid=0)
@@ -1252,7 +1252,42 @@ def test_privileged_root_ownership_guard_follows_symlinks_via_realpath(tmp_path,
 
     tbl_sneaky[_FAKE_SYS_POWERD] = _fake_stat(stat.S_IFREG | 0o755, uid=0)
     cmd_sneaky_ok = mod._build_set_command(cfg_sneaky, watts=425, agent_context="duel")
-    assert cmd_sneaky_ok == [sneaky_sudo, "--agent-context", "duel", _FAKE_SYS_POWERD, "set", "gpu.0.max_w=425", "gpu.1.max_w=425"]
+    assert cmd_sneaky_ok == [_FAKE_AGENT_SUDO, "--agent-context", "duel", _FAKE_SYS_POWERD, "set", "gpu.0.max_w=425", "gpu.1.max_w=425"]
+
+    # 5. Bare PATH alias for sudo resolves once and executes the canonical realpath classified by _is_privileged_sudo.
+    monkeypatch.setattr(mod.shutil, "which", lambda name: sneaky_sudo if name == "agent-sudo" else None)
+    cfg_alias = mod.PowerLockConfig(state_dir=state_dir, gpu_powerd_bin=_FAKE_SYS_POWERD,
+                                    sudo_bin="agent-sudo", no_sudo=False)
+    cmd_alias = mod._build_set_command(cfg_alias, watts=425, agent_context="duel")
+    assert cmd_alias == [_FAKE_AGENT_SUDO, "--agent-context", "duel", _FAKE_SYS_POWERD, "set", "gpu.0.max_w=425", "gpu.1.max_w=425"]
+
+
+def test_acquire_reuses_preflight_set_command_without_rebuilding(tmp_path, monkeypatch):
+    """Review #4064: acquire() resolves/validates _build_set_command once pre-journal and passes argv to _run_powerd_set."""
+    mod = _load_mod()
+    powerd = FakePowerd(tmp_path)
+    cfg = _make_config(mod, tmp_path, powerd)
+    real_build = mod._build_set_command
+    real_run = mod._run_powerd_set
+    build_calls: list[list[str]] = []
+    run_cmds: list[list[str] | None] = []
+
+    def _counting_build(*a, **kw):
+        cmd = real_build(*a, **kw)
+        build_calls.append(cmd)
+        return cmd
+
+    def _capturing_run(*a, **kw):
+        run_cmds.append(kw.get("cmd"))
+        return real_run(*a, **kw)
+
+    monkeypatch.setattr(mod, "_build_set_command", _counting_build)
+    monkeypatch.setattr(mod, "_run_powerd_set", _capturing_run)
+    res = mod.acquire(cfg, holder_id="h-once", reason="r4064")
+    assert res["action"] == "locked"
+    assert len(build_calls) == 1
+    assert run_cmds == [build_calls[0]]
+    mod.release("h-once", cfg)
 
 
 def test_reap_restore_failure_backoff_and_force_override(tmp_path, monkeypatch):
