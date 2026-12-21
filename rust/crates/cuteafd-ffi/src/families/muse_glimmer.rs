@@ -94,27 +94,4 @@ impl NativeLibrary {
         ensure!(code == 0, "Glimmer {op:?} failed with CUDA status {code}");
         Ok(())
     }
-
-    /// # Safety
-    /// x, weight, logits must hold BF16 [rows,input], BF16 [vocab,input]
-    /// and F32 [rows,vocab] until the stream completes.
-    pub unsafe fn glimmer_linear_f32(
-        &self,
-        x: Ptr,
-        weight: Ptr,
-        logits: Ptr,
-        rows: usize,
-        input: usize,
-        vocab: usize,
-        stream: Ptr,
-    ) -> Result<()> {
-        type F = unsafe extern "C" fn(Ptr, Ptr, Ptr, usize, usize, usize, Ptr) -> i32;
-        // SAFETY: matches cuteafd_native.h. Caller upholds shape and lifetime.
-        let f = *unsafe {
-            self.lib
-                .get::<F>(b"cuteafd_cuda_linear_bf16_f32_cublas_async")
-        }?;
-        let status = unsafe { f(x, weight, logits, rows, input, vocab, stream) };
-        self.status_to_result("cuteafd_cuda_linear_bf16_f32_cublas_async", status)
-    }
 }

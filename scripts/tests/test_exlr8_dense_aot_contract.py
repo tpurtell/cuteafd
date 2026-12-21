@@ -1209,7 +1209,6 @@ def test_nemochonk_dense_and_fp8_aot_cmake_placement_and_filtered_worklist(tmp_p
     --only n262144_k5632_m64_f32), with zero diff on non-NemoChonk worklists."""
     import subprocess
     import sys
-    from types import ModuleType, SimpleNamespace
     import pytest
 
     cmake = ROOT / "native/cmake/shared/dsv4_programs.cmake"
@@ -1255,67 +1254,8 @@ def test_nemochonk_dense_and_fp8_aot_cmake_placement_and_filtered_worklist(tmp_p
     programs_args = {name: args for name, _, args in placement.export_jobs()}["programs"]
     assert "nemochonk" in programs_args[programs_args.index("--dense-trellis-families") + 1].split(",")
 
-    # Build actual worklists in export_b12x_dsv4_aot with stubbed b12x compilers (CPU-only).
-    monkeypatch.syspath_prepend(str(ROOT / "python/tools/lib"))
-    monkeypatch.syspath_prepend(str(ROOT / "python/tools/aot"))
-    pinned = ModuleType("_pinned_sparkinfer")
-    pinned.REVISION = "0" * 40
-    monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", pinned)
-    caps = ModuleType("_sparkinfer_capabilities")
-    for probe in ("supports_dense_fitq", "supports_dense_fitq_q4k6", "supports_fused_fitq", "supports_fitq_a8"):
-        setattr(caps, probe, lambda: True)
-    for probe in ("supports_v41_core", "supports_v41_mul1_decode", "supports_mul1_prefill"):
-        setattr(caps, probe, lambda: False)
-    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", caps)
-
-    fake_torch = ModuleType("torch")
-    fake_torch.bfloat16, fake_torch.float32, fake_torch.uint32, fake_torch.uint8 = "bf16", "f32", "u32", "u8"
-    monkeypatch.setitem(sys.modules, "torch", fake_torch)
-    fake_b12x = ModuleType("b12x")
-    fake_b12x.__path__ = []
-    fake_int = ModuleType("b12x.integration")
-    fake_int.__path__ = []
-    fake_cute = ModuleType("b12x.integration.cuteafd")
-    fake_cute.__path__ = []
-    for sym in ("FLASH", "GLM53", "GLM53_FLASH", "MIMO_V2_FLASH", "MIMO_V26_FLASH", "MIMO_V26_PRO",
-                "PRO", "QWEN35_9B", "QWEN38_27B", "QWEN38_FLASH_NEXT"):
-        setattr(fake_cute, sym, SimpleNamespace(name=sym.lower()))
-    fake_lin = ModuleType("b12x.integration.cuteafd.trellis_linear")
-    for fn in ("compile_trellis_linear_aot", "compile_trellis_linear_fused_aot",
-               "compile_trellis_linear_static_aot", "compile_trellis_linear_h128_a8_aot"):
-        setattr(fake_lin, fn, lambda **params: params)
-    fake_xf = ModuleType("b12x.integration.cuteafd.trellis_transform")
-    fake_xf.compile_trellis_input_aot = lambda **params: params
-    fake_xf.compile_trellis_output_aot = lambda **params: params
-    for name, mod in (
-        ("b12x", fake_b12x),
-        ("b12x.integration", fake_int),
-        ("b12x.integration.cuteafd", fake_cute),
-        ("b12x.integration.cuteafd.trellis_linear", fake_lin),
-        ("b12x.integration.cuteafd.trellis_transform", fake_xf),
-    ):
-        monkeypatch.setitem(sys.modules, name, mod)
-    monkeypatch.delitem(sys.modules, "export_b12x_dense_trellis_k6_aot", raising=False)
-
-    dsv4_spec = importlib.util.spec_from_file_location("dsv4_nemochonk_test", ROOT / "python/tools/aot/export_b12x_dsv4_aot.py")
-    dsv4 = importlib.util.module_from_spec(dsv4_spec)
-    dsv4_spec.loader.exec_module(dsv4)
+    dsv4, build_for = _dense_worklist(tmp_path, monkeypatch)
     assert dsv4.dense_family_scopes("nemochonk", None) == (("nemochonk",), ())
-
-    props = SimpleNamespace(major=12, minor=0, multi_processor_count=188)
-
-    def build_for(families, *, decode_rows=64, only=None):
-        argv = [
-            "--output-dir", str(tmp_path / "out"),
-            "--geometry", "dense_trellis_k6",
-            "--dense-trellis-families", families,
-            "--decode-rows", str(decode_rows),
-            "--prefill-rows", "4096",
-        ]
-        if only is not None:
-            argv += ["--only", only]
-        args = dsv4.parse_args(argv)
-        return args, dsv4.build_worklist(args, props)
 
     # Actual emitted NemoChonk worklist at the shipped decode_rows=64 recipe:
     # both m64 and m128 head (F32) and body (BF16) stages plus m4096 prefill are emitted
@@ -1375,3 +1315,99 @@ def test_nemochonk_dense_and_fp8_aot_cmake_placement_and_filtered_worklist(tmp_p
     assert "native_attention_n262144_k5632_m64_f32" in stems_combo
     assert "native_attention_n262144_k5632_m128_f32" in stems_combo
     assert "native_attention_n262144_k3072_m128_f32" in stems_combo
+
+
+def _dense_worklist(tmp_path, monkeypatch):
+    from types import ModuleType, SimpleNamespace
+
+    # Build actual worklists in export_b12x_dsv4_aot with stubbed b12x compilers (CPU-only).
+    monkeypatch.syspath_prepend(str(ROOT / "python/tools/lib"))
+    monkeypatch.syspath_prepend(str(ROOT / "python/tools/aot"))
+    pinned = ModuleType("_pinned_sparkinfer")
+    pinned.REVISION = "0" * 40
+    monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", pinned)
+    caps = ModuleType("_sparkinfer_capabilities")
+    for probe in ("supports_dense_fitq", "supports_dense_fitq_q4k6", "supports_fused_fitq", "supports_fitq_a8"):
+        setattr(caps, probe, lambda: True)
+    for probe in ("supports_v41_core", "supports_v41_mul1_decode", "supports_mul1_prefill"):
+        setattr(caps, probe, lambda: False)
+    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", caps)
+
+    fake_torch = ModuleType("torch")
+    fake_torch.bfloat16, fake_torch.float32, fake_torch.uint32, fake_torch.uint8 = "bf16", "f32", "u32", "u8"
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    fake_b12x = ModuleType("b12x")
+    fake_b12x.__path__ = []
+    fake_int = ModuleType("b12x.integration")
+    fake_int.__path__ = []
+    fake_cute = ModuleType("b12x.integration.cuteafd")
+    fake_cute.__path__ = []
+    for sym in ("FLASH", "GLM53", "GLM53_FLASH", "MIMO_V2_FLASH", "MIMO_V26_FLASH", "MIMO_V26_PRO",
+                "PRO", "QWEN35_9B", "QWEN38_27B", "QWEN38_FLASH_NEXT"):
+        setattr(fake_cute, sym, SimpleNamespace(name=sym.lower()))
+    fake_lin = ModuleType("b12x.integration.cuteafd.trellis_linear")
+    for fn in ("compile_trellis_linear_aot", "compile_trellis_linear_fused_aot",
+               "compile_trellis_linear_static_aot", "compile_trellis_linear_h128_a8_aot"):
+        setattr(fake_lin, fn, lambda **params: params)
+    fake_xf = ModuleType("b12x.integration.cuteafd.trellis_transform")
+    fake_xf.compile_trellis_input_aot = lambda **params: params
+    fake_xf.compile_trellis_output_aot = lambda **params: params
+    for name, mod in (
+        ("b12x", fake_b12x),
+        ("b12x.integration", fake_int),
+        ("b12x.integration.cuteafd", fake_cute),
+        ("b12x.integration.cuteafd.trellis_linear", fake_lin),
+        ("b12x.integration.cuteafd.trellis_transform", fake_xf),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.delitem(sys.modules, "export_b12x_dense_trellis_k6_aot", raising=False)
+
+    dsv4_spec = importlib.util.spec_from_file_location("dsv4_dense_test", ROOT / "python/tools/aot/export_b12x_dsv4_aot.py")
+    dsv4 = importlib.util.module_from_spec(dsv4_spec)
+    dsv4_spec.loader.exec_module(dsv4)
+
+    props = SimpleNamespace(major=12, minor=0, multi_processor_count=188)
+
+    def build_for(families, *, decode_rows=64, only=None):
+        argv = [
+            "--output-dir", str(tmp_path / "out"),
+            "--geometry", "dense_trellis_k6",
+            "--dense-trellis-families", families,
+            "--decode-rows", str(decode_rows),
+            "--prefill-rows", "4096",
+        ]
+        if only is not None:
+            argv += ["--only", only]
+        args = dsv4.parse_args(argv)
+        return args, dsv4.build_worklist(args, props)
+
+    return dsv4, build_for
+
+
+def test_glimmer_static_bf16_projection_worklist(tmp_path, monkeypatch):
+    import json
+
+    exporter, build = _dense_worklist(tmp_path, monkeypatch)
+    config = json.loads((ROOT / "rust/crates/cuteafd-loader-muse-glimmer/tests/4bc2b405-config.json").read_text())["text_config"]
+    h = config["hidden_size"]
+    expected = set()
+    for ranks in (1, 2):
+        q = config["num_attention_heads"] * config["head_dim"] // ranks
+        kv = config["num_key_value_heads"] * config["head_dim"] // ranks
+        inner = config["intermediate_size"] // ranks
+        expected.update((h, n, "bf16") for n in (q, kv, inner))
+        expected.update((k, h, "f32" if ranks == 2 else "bf16") for k in (q, inner))
+        expected.add((h, config["vocab_size"] // ranks, "f32"))
+
+    for width in (64, 128):
+        _, (_, work) = build("glimmer", decode_rows=width)
+        projections = [item for item in work if item[0] == "draft_bf16"]
+        assert len(projections) == len(expected) == 12
+        assert {factory.args for *_, factory in projections} == expected
+        for family, suffix, op, params, factory in projections:
+            k, n, output = factory.args
+            assert exporter.program_stem(family, suffix, op) == (
+                f"draft_bf16_k{k}_n{n}" + ("_f32" if output == "f32" else "") + "_static")
+            assert factory.func is exporter.compile_draft_bf16_projection
+            assert factory.keywords == {"static": True}
+            assert params["max_rows"] == 128

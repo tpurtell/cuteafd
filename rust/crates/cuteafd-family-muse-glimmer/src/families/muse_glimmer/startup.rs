@@ -4,7 +4,7 @@ use super::{
     engine::{Engine, Kv, Rank, V},
     serve::{self, ServeArgs},
     vision::Binding,
-    weights::Weights,
+    weights::{ExactProjections, Weights},
 };
 use crate::shared::{
     decode_graph,
@@ -64,27 +64,24 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
         .collect::<Vec<_>>();
     let programs = devices
         .iter()
-        .zip(&layouts)
-        .map(|(d, l)| {
-            if l.dense.is_empty() {
-                return Ok(None);
-            }
+        .map(|d| {
             d.run(|| {
-                Ok(Some(lib.programs()?.with_manifest_for_sms(
-                    &args.manifest,
-                    lib.sm_count()? as usize,
-                )?))
+                lib.programs()?
+                    .with_manifest_for_sms(&args.manifest, lib.sm_count()? as usize)
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    let mut projections = std::collections::BTreeMap::new();
     let inventory = RuntimeInventory::measure(&lib, &ids, InventoryPhase::PreWeight, |id| {
         let rank = ids
             .iter()
             .position(|&x| x == id)
             .context("unknown Glimmer rank")?;
-        if let Some(p) = &programs[rank] {
-            p.load_matching(|s| s.contains("fitq_q4k6"))?;
+        let package = &programs[rank];
+        if !layouts[rank].dense.is_empty() {
+            package.load_matching(|s| s.contains("fitq_q4k6"))?;
         }
+        projections.insert(id, ExactProjections::load(package, &layouts[rank], width)?);
         if world == 2 {
             lib.cuda_enable_peer(ids[1 - rank])?;
             lib.peer_exchange_initialize()?;
@@ -221,7 +218,10 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
                 &checkpoint,
                 &layouts[rank],
                 &arenas[rank],
-                programs[rank].as_ref(),
+                &programs[rank],
+                projections
+                    .remove(&device.id)
+                    .context("missing Glimmer projection inventory")?,
                 width,
             )
         })?;

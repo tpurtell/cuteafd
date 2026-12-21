@@ -517,19 +517,15 @@ impl<'a> Rank<'a> {
                 self.weights.tensor("model.language_model.norm.weight", H)?,
                 norm.ptr,
             )?;
-            let head = self.weights.tensor("lm_head.weight", V * H / self.ranks)?;
-            // SAFETY: full width of the local vocabulary shard was allocated.
-            unsafe {
-                lib.glimmer_linear_f32(
-                    norm.ptr,
-                    head,
-                    self.partial.buffer.ptr,
-                    self.width,
-                    H,
-                    V / self.ranks,
-                    stream,
-                )?
-            };
+            self.weights.partial(
+                "lm_head",
+                self.width,
+                norm,
+                self.partial.buffer,
+                H,
+                V / self.ranks,
+                stream,
+            )?;
             return run(Op::Logits, self.partial.buffer.ptr, null_mut(), null_mut());
         }
         let prefix = format!("model.language_model.layers.{layer}");

@@ -525,6 +525,20 @@ def nemochonk_native_fp8_work(existing=()):
     return out
 
 
+def glimmer_bf16_work():
+    """Both TP layouts use the same ordered K16 program for every lane width."""
+    from functools import partial
+    from export_b12x_dense_trellis_k6_aot import GLIMMER_SHAPES
+    # Input-sharded projections keep F32 through the sum. The exact BF16
+    # head also writes F32 for logit finishing, including in FITQ2 packages.
+    shapes = [(k, n, "f32" if side == 2 else "bf16") for _, k, n, side in GLIMMER_SHAPES]
+    shapes.extend((6656, 202048 // world, "f32") for world in (1, 2))
+    return [("draft_bf16", f"k{k}_n{n}" + ("_f32" if output == "f32" else "") + "_static",
+             "bf16_projection", {"max_rows": 128},
+             partial(compile_draft_bf16_projection, k, n, output, static=True))
+            for k, n, output in shapes]
+
+
 def ergo_only_draft_bf16_shapes():
     """Projection shapes only the Ergo dSpark drafter needs (#530)."""
     return sorted(shape for shape, families in draft_bf16_shapes().items() if families == ["dspark-ergo"])
@@ -4467,6 +4481,8 @@ def build_worklist(args, props):
             # Append after live twin discovery. The private programs are exact-row only.
             from export_b12x_ergo_aot import private_bms_work
             work.extend(private_bms_work())
+    if not args.context_split_only and props.minor == 0 and "dense_trellis_k6" in geometries and "glimmer" in dense_families:
+        work.extend(glimmer_bf16_work())
     return manifest, work
 
 

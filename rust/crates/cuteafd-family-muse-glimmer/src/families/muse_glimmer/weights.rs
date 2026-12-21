@@ -10,13 +10,71 @@ use crate::shared::{
     },
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_ffi::{dense_trellis::TrellisDType, programs::Programs, CuteafdDeviceBuffer as Buffer};
+use cuteafd_ffi::{
+    dense_trellis::TrellisDType,
+    draft_projection::{DraftProjections, ProjectionOutput, ProjectionSchedule},
+    programs::Programs,
+    CuteafdDeviceBuffer as Buffer,
+};
 use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
 use cuteafd_loader_muse_glimmer::families::muse_glimmer::{Checkpoint, WeightLayout};
 use cuteafd_loader_placement::formats::fitq2::PhysicalPart;
-use std::{collections::BTreeMap, ffi::c_void};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::c_void,
+};
+
+/// Exact text weights use one ordered-K16 reduction for every lane. FITQ2
+/// omits the body from the exact slices but still has the same BF16 head.
+pub(super) struct ExactProjections<'a> {
+    bf16: DraftProjections<'a>,
+    f32: DraftProjections<'a>,
+}
+
+fn projection_shapes(layout: &WeightLayout) -> [BTreeSet<(usize, usize)>; 2] {
+    let mut bf16 = BTreeSet::new();
+    let mut f32 = BTreeSet::new();
+    for (name, slice) in &layout.slices {
+        let shape = (slice.columns.len() / 2, slice.rows.len());
+        if name == "lm_head.weight" {
+            f32.insert(shape);
+        } else if name.ends_with("_proj.weight") {
+            // A column slice is an input split. Do not narrow before TP reduction.
+            if slice.columns.len() < slice.stride {
+                f32.insert(shape);
+            } else {
+                bf16.insert(shape);
+            }
+        }
+    }
+    [bf16, f32]
+}
+
+impl<'a> ExactProjections<'a> {
+    pub(super) fn load(
+        package: &'a Programs<'a>,
+        layout: &WeightLayout,
+        rows: usize,
+    ) -> Result<Self> {
+        let [bf16, f32] = projection_shapes(layout);
+        let load = |shapes: BTreeSet<_>, output| {
+            DraftProjections::load_scheduled_base_only(
+                package,
+                &Vec::from_iter(shapes),
+                rows,
+                output,
+                ProjectionSchedule::Static,
+            )
+        };
+        Ok(Self {
+            bf16: load(bf16, ProjectionOutput::Bf16)?,
+            f32: load(f32, ProjectionOutput::F32)?,
+        })
+    }
+}
 
 pub struct Weights<'a> {
+    projections: ExactProjections<'a>,
     exact: BTreeMap<String, Allocation<'a>>,
     dense: BTreeMap<String, CoreWeights<'a>>,
     programs: BTreeMap<(usize, usize, usize), Projection<'a>>,
@@ -89,12 +147,13 @@ pub fn stage(
 }
 
 impl<'a> Weights<'a> {
-    pub fn mount(
+    pub(super) fn mount(
         device: Device<'a>,
         checkpoint: &Checkpoint,
         layout: &WeightLayout,
         arena: &'a DeviceWeightArena<'a>,
-        package: Option<&'a Programs<'a>>,
+        package: &'a Programs<'a>,
+        projections: ExactProjections<'a>,
         rows: usize,
     ) -> Result<Self> {
         ensure!(
@@ -115,7 +174,7 @@ impl<'a> Weights<'a> {
             let (k, n, side) = key;
             let p = device.run(|| {
                 Projection::load_geometry_bits_base_only(
-                    package.context("Glimmer FITQ2 needs the dense fq6 package")?,
+                    package,
                     k,
                     n,
                     side,
@@ -138,6 +197,7 @@ impl<'a> Weights<'a> {
             .transpose()?;
         Ok(Self {
             device,
+            projections,
             exact,
             dense,
             programs,
@@ -191,10 +251,11 @@ impl<'a> Weights<'a> {
             let w = self.tensor(&format!("{stem}.weight"), n * k)?;
             // SAFETY: shape and input/output extents checked above, producers ordered.
             unsafe {
-                self.device
-                    .library
-                    .glimmer_linear_f32(input.ptr, w, out.ptr, rows, k, n, stream)
+                self.projections
+                    .f32
+                    .launch_checked(input.ptr, w, out, rows, k, n, stream)?;
             }
+            Ok(())
         }
     }
     pub(super) fn reduce(
@@ -252,10 +313,11 @@ impl<'a> Weights<'a> {
             let w = self.tensor(&format!("{stem}.weight"), n * k)?;
             // SAFETY: operands are sized above, nonoverlapping and held through the lane drain.
             unsafe {
-                self.device
-                    .library
-                    .linear_bf16(input.ptr, w, out.ptr, rows, k, n, stream)
+                self.projections
+                    .bf16
+                    .launch_checked(input.ptr, w, out, rows, k, n, stream)?;
             }
+            Ok(())
         }
     }
 }
