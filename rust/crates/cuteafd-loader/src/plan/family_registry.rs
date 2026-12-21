@@ -2,7 +2,7 @@
 use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
 use cuteafd_loader_plan::plan::family::Family;
 
-static REGISTRY: [&dyn Family; 24] = [
+static REGISTRY: [&dyn Family; 25] = [
     &cuteafd_loader_deepseek::plan::families::deepseek::DEEPSEEK_V41,
     &cuteafd_loader_deepseek::plan::families::deepseek::DEEPSEEK_V4,
     &cuteafd_loader_glm5::plan::families::glm::GLM5,
@@ -14,6 +14,7 @@ static REGISTRY: [&dyn Family; 24] = [
     &cuteafd_loader_lfm3::plan::families::lfm3::LFM3,
     &cuteafd_loader_step5::plan::families::step5::STEP5,
     &cuteafd_loader_kimi_k3::plan::families::kimi::KIMI_K3,
+    &cuteafd_loader_muse_glimmer::plan::MUSE_GLIMMER,
     &cuteafd_loader_muse_spark::plan::families::muse_spark::MUSE_SPARK,
     &cuteafd_loader_ergo::plan::families::ergo::ERGO,
     &cuteafd_loader_glm5::plan::families::mistral_large4::MISTRAL_LARGE4,

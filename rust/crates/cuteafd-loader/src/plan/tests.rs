@@ -961,6 +961,13 @@ fn boot_concurrency_full_plan_matrix() {
     type Builder = Box<dyn FnOnce() -> Case + Send>;
     let builders: Vec<Builder> = vec![
         Box::new(|| {
+            let dir = tempfile::tempdir().unwrap();
+            cuteafd_loader_muse_glimmer::families::muse_glimmer::testing::fixture(dir.path()).unwrap();
+            Case { family: "muse_glimmer", label: "muse_glimmer", dir, topologies: &[(1, 0)],
+                concurrencies: &[16, 64, 128], manifest: None,
+                base_options: Some(cuteafd_loader_plan::plan::testing::SimCluster::zero_spark(1).plan_options()) }
+        }),
+        Box::new(|| {
             let (dir, manifest) = cuteafd_loader_minimax_m3::plan::families::minimax::tests::concurrency_matrix_snapshot();
             let mut options = wave_plan_options(dir.path(), 4);
             options.attention_placement = None;
@@ -1091,7 +1098,7 @@ fn boot_concurrency_full_plan_matrix() {
                     seen.lock().unwrap().insert(family);
                     let input = within_cpu_limit(PLAN_CPU_LIMIT, &format!("{} open", case.label),
                         || crate::plan::open(case.dir.path())).unwrap();
-                    if !matches!(family, "qwen3_5" | "nemochonk") {
+                    if !matches!(family, "qwen3_5" | "nemochonk" | "muse_glimmer") {
                         input.expert_catalog().unwrap();
                     }
                     for &(gpus, ranks) in case.topologies.iter().take(1) {
@@ -1731,9 +1738,9 @@ fn shared_prefill_family_estimates_match_runtime_and_pins_keep_hard_limits() {
             let daemon = match daemon {
                 Ok(shape) => shape,
                 Err(error) => {
-                    // LFM3 retains one wave only. Both shared paths
+                    // Local dense executors retain one wave only. Both shared paths
                     // must reject a two-wave pin with the identical capacity error.
-                    assert_eq!(family.id(), "lfm3");
+                    assert_eq!(limits.max_waves, 1, "{}", family.id());
                     assert!(matches!(error, PrefillError::ExecutorCapacity { max_waves: 1, .. }));
                     assert_eq!(planned.unwrap_err().downcast_ref::<PrefillError>(), Some(&error));
                     continue;

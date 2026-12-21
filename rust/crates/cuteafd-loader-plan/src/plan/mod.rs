@@ -1008,6 +1008,7 @@ impl ManifestCache {
 
 // Only checkpoint facts live here. Ownership, media policy and all admission
 // decisions are resolved again for each candidate over this input.
+#[derive(Default)]
 pub struct ReportCensus {
     components: BTreeMap<Component, ComponentCensus>,
     unclassified: Vec<String>,
@@ -1019,6 +1020,7 @@ pub struct ReportCensus {
     routed_operands: BTreeMap<String, QuantOperand>,
 }
 
+#[derive(Default)]
 struct ComponentCensus {
     tensors: usize,
     groups: usize,
@@ -1399,6 +1401,34 @@ pub fn empty_report(input: &PlanInput, options: &PlanOptions) -> anyhow::Result<
 fn report_census(checkpoint: &Checkpoint, family: &dyn Family, model: &dyn FamilyModel,
     modelopt: Option<&cuteafd_loader_placement::formats::modelopt::ModelOpt>) -> ReportCensus {
     let spec = model.spec();
+    if let Some(manifest) = checkpoint.view.as_ref().and_then(|v| v.fitq2()) {
+        // Only validated dense-only families reach this census. Physical
+        // part names are opaque, and an input sign bitset can be shared.
+        use cuteafd_loader_io::formats::fitq2::Kind;
+        let mut census = ReportCensus::default();
+        let mut signs = BTreeSet::new();
+        for (name, record) in &manifest.records {
+            if record.kind == Kind::Signs { continue; }
+            let Some(role) = family.classify(spec, name) else {
+                census.unclassified.push(name.clone());
+                continue;
+            };
+            let facts = census.components.entry(role.component).or_default();
+            facts.groups += 1;
+            facts.tensors += record.parts.len();
+            facts.source_bytes += record.parts.values().map(|part| part.byte_length).sum::<u64>();
+            let format = if let Kind::Linear { marker, sign_in } = &record.kind {
+                if signs.insert(sign_in) {
+                    let input = &manifest.records[sign_in];
+                    facts.tensors += input.parts.len();
+                    facts.source_bytes += input.parts.values().map(|part| part.byte_length).sum::<u64>();
+                }
+                format!("FITQ 2.0 ({marker})")
+            } else { "BF16".into() };
+            *facts.formats.entry(format).or_default() += 1;
+        }
+        return census;
+    }
     let mut unclassified = Vec::new();
     // Classify every tensor, then group each component's tensors by stem: one
     // operand per logical weight, checked against the family's contract.
@@ -1642,24 +1672,32 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
         }
         resolved.apply_spark_budget();
         report.spark_budget_bytes = resolved.maximum_spark_capacity();
-        let executable = {
-            let ctx = fitq2::Fitq2PlanContext {
-                input,
-                view,
-                options: &resolved,
-                inventory,
-                rtx_gpus,
-                attention_placement: report.attention_placement,
-            };
-            family.fitq2_executable_plan(&ctx)?
+        let ctx = fitq2::Fitq2PlanContext {
+            input,
+            view,
+            options: &resolved,
+            inventory,
+            rtx_gpus,
+            attention_placement: report.attention_placement,
         };
-        if let Some(executable) = executable {
-            fitq2::apply_executable(&mut report, executable)?;
+        if let Some(accounting) = family.fitq2_dense_accounting(&ctx)? {
+            if inventory.routed_bytes != 0 || inventory.dense_slices.is_none() {
+                return Err(anyhow::anyhow!("dense FITQ admission requires native dense slices and zero experts").into());
+            }
+            accounting.validate()?;
+            inventory.resident_accounting = Some(accounting);
+            report.hints.retain(|h| h.what != fitq2::UNAVAILABLE_HINT);
+            report.placement_supported = true;
+            report.fits = true;
+        } else {
+            if let Some(executable) = family.fitq2_executable_plan(&ctx)? {
+                fitq2::apply_executable(&mut report, executable)?;
+            }
+            if let Some(spec) = report.spec.clone() {
+                finalize_media_report(&mut report, checkpoint, family, &spec)?;
+            }
+            return Ok(report);
         }
-        if let Some(spec) = report.spec.clone() {
-            finalize_media_report(&mut report, checkpoint, family, &spec)?;
-        }
-        return Ok(report);
     }
     report.runtime = Some(family.runtime());
     let model = match input.family_model() {
@@ -1729,6 +1767,11 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
         nemochonk_kv: options.layout.as_ref().map_or_default(|layout| layout.nemochonk_kv),
         ..Default::default()
     };
+    if family.id() == "muse_glimmer" {
+        cache_options.decode_rows = u64::from(report.decode_rows);
+        cache_options.coordinator_ranks = rtx_gpus;
+        if let Some(layout) = &options.layout { cache_options.glimmer_kv = layout.glimmer_kv; }
+    }
     if family.id() == "kimi_k3" {
         cache_options.attention_placement = report.requested_attention;
         cache_options.decode_rows = u64::from(report.decode_rows);
@@ -1993,10 +2036,19 @@ pub fn finalize_media_report(report: &mut PlanReport, checkpoint: &Checkpoint,
             }
         }
     }
-    let tower_headers: BTreeMap<_, _> = checkpoint.tensors.iter()
+    let mut tower_headers: BTreeMap<_, _> = checkpoint.tensors.iter()
         .chain(&additional)
         .filter(|t| selected_tower(&t.meta.name))
         .map(|t| (&t.meta.name, format!("{:?}:{:?}:{}:{}", t.meta.dtype, t.meta.shape, t.meta.byte_offset, t.meta.byte_length))).collect();
+    if let Some(manifest) = checkpoint.view.as_ref().and_then(|v| v.fitq2()) {
+        for (name, record) in &manifest.records {
+            if selected_tower(name) {
+                if let Some(t) = record.parts.get("data") {
+                    tower_headers.insert(name, format!("{:?}:{:?}:{}:{}", t.dtype, t.shape, t.byte_offset, t.byte_length));
+                }
+            }
+        }
+    }
     // Preserve the vision-only peer contract exactly while audio is disabled.
     let contract = if report.audio == MediaMode::Off {
         serde_json::to_vec(&(&checkpoint.config, tower_headers, &report.family, report.placement,

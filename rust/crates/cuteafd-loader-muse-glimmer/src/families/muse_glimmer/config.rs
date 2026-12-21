@@ -30,6 +30,8 @@ pub struct VisionConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
+    #[serde(skip)]
+    pub(crate) vision_shapes: Vec<(String, Vec<usize>)>,
     pub hidden_size: usize,
     pub intermediate_size: usize,
     pub vocab_size: usize,
@@ -86,7 +88,10 @@ impl Config {
         ] {
             flat[field] = root[field].clone();
         }
-        let cfg: Self = serde_json::from_value(flat)?;
+        let mut cfg: Self = serde_json::from_value(flat)?;
+        use cuteafd_loader_io::media::muse_vision;
+        muse_vision::validate_config(root).map_err(anyhow::Error::msg)?;
+        cfg.vision_shapes = muse_vision::tensor_shapes_for(root).map_err(anyhow::Error::msg)?;
         ensure!(
             (
                 cfg.hidden_size,

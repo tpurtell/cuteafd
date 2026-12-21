@@ -17,7 +17,7 @@ pub struct FamilyPolicy {
 
 const ONE_DRAFTER: LaneSupport = LaneSupport::One { reason: DRAFTER };
 
-pub const FAMILY_POLICIES: &[FamilyPolicy; 24] = &[
+pub const FAMILY_POLICIES: &[FamilyPolicy; 25] = &[
     FamilyPolicy {
         id: "deepseek_v41",
         decode_lanes: LaneSupport::OneOrTwo { single_rtx: 1, dual_rtx: 2 },
@@ -148,6 +148,12 @@ pub const FAMILY_POLICIES: &[FamilyPolicy; 24] = &[
             "Kimi coordinator decode programs cover at most 128 rows",
         ),
         spark_decode: Some(SparkDecode { rows: 64 }),
+    },
+    FamilyPolicy {
+        id: "muse_glimmer",
+        decode_lanes: LaneSupport::One { reason: "RTX-only dense decoder has no remote expert latency to overlap" },
+        decode_rows: DecodeRowSupport::fixed(128, 0, "Muse-Glimmer verifies up to 128 rows"),
+        spark_decode: None,
     },
     FamilyPolicy {
         id: "muse_spark",

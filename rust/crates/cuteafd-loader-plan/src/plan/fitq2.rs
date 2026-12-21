@@ -22,7 +22,7 @@ use cuteafd_loader_placement::{
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-const UNAVAILABLE_HINT: &str = "Native FITQ 2.0 weight staging is unavailable in this build";
+pub(super) const UNAVAILABLE_HINT: &str = "Native FITQ 2.0 weight staging is unavailable in this build";
 
 /// Layout on one participating device for each dense projection.
 pub type DenseSlices = BTreeMap<String, DenseSlice>;

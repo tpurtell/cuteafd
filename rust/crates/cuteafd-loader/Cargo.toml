@@ -17,6 +17,7 @@ test-support = [
     "cuteafd-loader-inkling2/test-support",
     "cuteafd-loader-kimi-k3/test-support",
     "cuteafd-loader-lfm3/test-support",
+    "cuteafd-loader-muse-glimmer/test-support",
     "cuteafd-loader-ling3/test-support",
     "cuteafd-loader-nemochonk/test-support",
     "cuteafd-loader-qwen4/test-support",
@@ -61,6 +62,7 @@ tracing.workspace = true
 xxhash-rust = { version = "=0.8.15", default-features = false, features = ["xxh64", "xxh3"] }
 
 [dev-dependencies]
+cuteafd-loader-muse-glimmer = { path = "../cuteafd-loader-muse-glimmer", features = ["test-support"] }
 cuteafd-ffi = { path = "../cuteafd-ffi", features = ["test-support"] }
 cuteafd-loader-io = { path = "../cuteafd-loader-io", features = ["test-support"] }
 cuteafd-loader-placement = { path = "../cuteafd-loader-placement", features = ["test-support"] }
