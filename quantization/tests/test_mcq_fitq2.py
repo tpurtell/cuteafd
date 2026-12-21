@@ -1150,6 +1150,9 @@ def test_release_takes_a_real_verify_fitq2_report_as_the_verification_and_cards_
     name = "Model-FITQ2-K4"
     output, result, _ = write(tmp_path, small_plan(), directory=name)
     report = fitq2_verify.verify(output, name=name)
+    report["inventory"] = publish.fitq2_inventory(output)       # as the run records it
+    shards = json.loads((output / fitq2.MANIFEST).read_text())["meta"]["shards"]
+    assert all(report["inventory"][row["file"]]["sha256"] == row["sha256"] for row in shards)   # never reread
     receipts = tmp_path / "root/packages" / name
     receipts.mkdir(parents=True)
     journaling.atomic_json(receipts / "verify-fitq2.json", report)
@@ -1157,19 +1160,26 @@ def test_release_takes_a_real_verify_fitq2_report_as_the_verification_and_cards_
     (tmp_path / "root/run.json").write_text(json.dumps(dict(status="complete", output=str(output.parent),
                                                             packages={name: row})))
     baseline = receipts / f"{name}.sha256"
-    baseline.write_text("".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {n}\n"
-                                for n, p in sorted(publish.package_files(output).items())))
+
+    def hash_baseline():        # release's baseline step: the one hash pass, over the files as they are now
+        baseline.write_text("".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {n}\n"
+                                    for n, p in sorted(publish.package_files(output).items())))
+
+    hash_baseline()
     verification = publish.require_verified(receipts, output, baseline)
     assert verification["check"] == "verify-fitq2" and verification["status"] == "passed"
-    shard = output / report_shard(output)
-    data = shard.read_bytes()
-    shard.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
-    with pytest.raises(ValueError, match="changed after it|not the one the manifest records"):
-        publish.require_verified(receipts, output, baseline)
-    shard.write_bytes(data)
-    readme = tmp_path / "source/README.md"
-    readme.write_text("---\nlicense: apache-2.0\n---\n")
-    text = fitq2_card.render(output, name=name, siblings={}, source_readme=readme)
+    for path in (output / report_shard(output), output / "config.json"):
+        data, stat = path.read_bytes(), path.stat()
+        path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))          # same size, old timestamp
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        hash_baseline()
+        with pytest.raises(ValueError, match="changed since it"):
+            publish.require_verified(receipts, output, baseline)
+        path.write_bytes(data)
+    snapshot = tmp_path / f"hub/models--org--Model-BF16/snapshots/{SOURCE[1]}"
+    snapshot.mkdir(parents=True)
+    (snapshot / "README.md").write_text("---\nlicense: apache-2.0\n---\n")
+    text = fitq2_card.render(output, name=name, siblings={}, source_snapshot=snapshot)
     assert "base_model: org/Model-BF16" in text and "every expert matrix in the one code `fq4`" in text
     assert "one FITQ 2.0 `fq6` core" in text and "CuteAFD's FITQ 2.0 loader" in text and "not measured yet" in text
     for code, row in fitq2.CODES.items():           # the card reads widths from the code names

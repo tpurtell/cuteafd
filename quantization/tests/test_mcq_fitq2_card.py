@@ -138,21 +138,21 @@ def qwen4_like(tmp_path, *, codes=("fq2p5", "fq3p5"), name=NAME):
                                                          text_config=dict(dtype="bfloat16"))))
     for file in ("LICENSE", "preprocessor_config.json", "per-module-errors.csv", "model.safetensors.index.json"):
         (package / file).write_text("{}\n")
-    readme = tmp_path / "source/README.md"
-    readme.parent.mkdir(parents=True, exist_ok=True)
-    readme.write_text(SOURCE_README)
-    return package, readme
+    snapshot = tmp_path / f"hub/models--Qwen--Qwen4-35B-A3B/snapshots/{REVISION}"
+    snapshot.mkdir(parents=True, exist_ok=True)
+    (snapshot / "README.md").write_text(SOURCE_README)
+    return package, snapshot
 
 
 def test_the_card_mirrors_the_1040_publish_byte_for_byte(tmp_path):
-    package, readme = qwen4_like(tmp_path)
-    assert fitq2_card.render(package, name=NAME, siblings=SIBLINGS, source_readme=readme) == PUBLISHED
+    package, snapshot = qwen4_like(tmp_path)
+    assert fitq2_card.render(package, name=NAME, siblings=SIBLINGS, source_snapshot=snapshot) == PUBLISHED
 
 
 def test_a_one_code_package_has_its_exact_width_and_no_mean(tmp_path):
     name = "Qwen4-35B-A3B-FITQ2-K3.5"
-    package, readme = qwen4_like(tmp_path, codes=("fq3p5",), name=name)
-    text = fitq2_card.render(package, name=name, siblings={}, source_readme=readme)
+    package, snapshot = qwen4_like(tmp_path, codes=("fq3p5",), name=name)
+    text = fitq2_card.render(package, name=name, siblings={}, source_snapshot=snapshot)
     assert ("with its routed experts in FITQ 2.0 at 3.500000 bits per weight, every expert matrix in the one code "
             "`fq3p5`. The dense core is one FITQ 2.0 `fq6` core.") in text
     assert "| FITQ 2.0: `fq3p5` × 31,488 matrices (one code); 3.500000 bpw |" in text
@@ -161,18 +161,18 @@ def test_a_one_code_package_has_its_exact_width_and_no_mean(tmp_path):
 
 def test_an_uneven_three_code_mix_states_each_count_and_the_exact_mean(tmp_path):
     name = "Qwen4-35B-A3B-FITQ2-1.5bpw"
-    package, readme = qwen4_like(tmp_path, codes=("fq1p25", "fq1p75", "fq2", "fq1p25"), name=name)
-    text = fitq2_card.render(package, name=name, siblings={}, source_readme=readme)
+    package, snapshot = qwen4_like(tmp_path, codes=("fq1p25", "fq1p75", "fq2", "fq1p25"), name=name)
+    text = fitq2_card.render(package, name=name, siblings={}, source_snapshot=snapshot)
     # 2 of 4 experts in fq1p25, one each in fq1p75 and fq2: (2 * 1.25 + 1.75 + 2) / 4 = 1.5625 bpw, not the target 3.
     assert "at 1.562500 bits per weight, the expert matrices in `fq1p25` (15,744), `fq1p75` (7,872) and `fq2` (7,872)" in text
     assert "FITQ 2.0: `fq1p25` × 15,744, `fq1p75` × 7,872 and `fq2` × 7,872 matrices; mean 1.562500 bpw" in text
 
 
 def test_fidelity_comes_only_from_a_receipt_of_this_package(tmp_path):
-    package, readme = qwen4_like(tmp_path)
+    package, snapshot = qwen4_like(tmp_path)
     receipt = tmp_path / "fidelity.json"
     receipt.write_text(json.dumps(dict(package=NAME, weights_sha256=WEIGHTS, summary="Standard tier: KL 0.012.")))
-    text = fitq2_card.render(package, name=NAME, siblings=SIBLINGS, source_readme=readme, fidelity=receipt)
+    text = fitq2_card.render(package, name=NAME, siblings=SIBLINGS, source_snapshot=snapshot, fidelity=receipt)
     assert "**Engine fidelity:** Standard tier: KL 0.012." in text and "not measured yet" not in text
     for bad in (dict(package="Qwen4-35B-A3B-FITQ2-4bpw", weights_sha256=WEIGHTS, summary="x"),
                 dict(package=NAME, weights_sha256="0" * 64, summary="x"),
@@ -180,28 +180,28 @@ def test_fidelity_comes_only_from_a_receipt_of_this_package(tmp_path):
                 dict(package=NAME, weights_sha256=WEIGHTS, summary="two\nlines")):
         receipt.write_text(json.dumps(bad))
         with pytest.raises(fitq2_card.CardError, match="fidelity receipt"):
-            fitq2_card.render(package, name=NAME, siblings=SIBLINGS, source_readme=readme, fidelity=receipt)
+            fitq2_card.render(package, name=NAME, siblings=SIBLINGS, source_snapshot=snapshot, fidelity=receipt)
 
 
 def test_the_card_names_the_package_fitq2_only_and_needs_the_source_license(tmp_path):
-    package, readme = qwen4_like(tmp_path)
+    package, snapshot = qwen4_like(tmp_path)
     for name in ("Qwen4-35B-A3B-FITQ2-3bpw-MC", "Qwen4-35B-A3B-FITQp-K3-4M3P25-MC", "Other-FITQ2-3bpw"):
         with pytest.raises(fitq2_card.CardError, match="FITQ2"):
-            fitq2_card.render(package, name=name, siblings=SIBLINGS, source_readme=readme)
-    readme.write_text("---\nlibrary_name: transformers\n---\n")
+            fitq2_card.render(package, name=name, siblings=SIBLINGS, source_snapshot=snapshot)
+    (snapshot / "README.md").write_text("---\nlibrary_name: transformers\n---\n")
     with pytest.raises(fitq2_card.CardError, match="no license"):
-        fitq2_card.render(package, name=NAME, siblings=SIBLINGS, source_readme=readme)
+        fitq2_card.render(package, name=NAME, siblings=SIBLINGS, source_snapshot=snapshot)
 
 
 def test_release_accepts_the_card_it_writes_and_the_cli_writes_it(tmp_path, capsys):
-    package, readme = qwen4_like(tmp_path)
+    package, snapshot = qwen4_like(tmp_path)
     root = tmp_path / "root"
     root.mkdir()
     packages = {NAME: dict(output=str(package), repo="wrldsuksgo2mars/" + NAME),
                 **{n: dict(output=str(tmp_path / n), repo=r) for n, r in SIBLINGS.items()}}
     (root / "run.json").write_text(json.dumps(dict(status="complete", packages=packages)))
     recipe = tmp_path / "recipe.toml"
-    recipe.write_text(f'source = "{readme.parent}"\n')
+    recipe.write_text(f'source = "{snapshot}"\n')
     card = tmp_path / "cards" / f"{NAME}.md"
     cli.main(["fitq2-card", "--recipe", str(recipe), "--root", str(root), "--package", NAME, "--card", str(card)])
     result = json.loads(capsys.readouterr().out)
@@ -210,3 +210,22 @@ def test_release_accepts_the_card_it_writes_and_the_cli_writes_it(tmp_path, caps
     release.check_card(card, package, NAME)
     with pytest.raises(SystemExit):
         cli.main(["fitq2-card", "--recipe", str(recipe), "--root", str(root), "--package", NAME])
+
+
+@pytest.mark.parametrize("other", ["another-revision", "another-model", "not-a-snapshot", "symlink-to-another"])
+def test_the_license_comes_only_from_the_snapshot_of_the_packages_own_source(tmp_path, other):
+    package, snapshot = qwen4_like(tmp_path)
+    hub = tmp_path / "hub"
+    wrong = {"another-revision": hub / "models--Qwen--Qwen4-35B-A3B/snapshots" / ("f" * 40),
+             "another-model": hub / f"models--Qwen--Qwen4-80B-A3B/snapshots/{REVISION}",
+             "not-a-snapshot": tmp_path / "copies" / REVISION,
+             "symlink-to-another": hub / f"models--org--Other/snapshots/{REVISION}"}[other]
+    wrong.mkdir(parents=True)
+    (wrong / "README.md").write_text(SOURCE_README.replace("apache-2.0", "other"))
+    source = wrong
+    if other == "symlink-to-another":     # a path named like the source that resolves to another model
+        source = tmp_path / f"alias/models--Qwen--Qwen4-35B-A3B/snapshots/{REVISION}"
+        source.parent.mkdir(parents=True)
+        source.symlink_to(wrong)
+    with pytest.raises(fitq2_card.CardError, match="is not Qwen/Qwen4-35B-A3B@"):
+        fitq2_card.render(package, name=NAME, siblings=SIBLINGS, source_snapshot=source)

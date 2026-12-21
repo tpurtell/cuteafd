@@ -182,6 +182,32 @@ def fitq2_package(output):
     return path.is_file() and _document(path, "the addendum").get("schema") == FITQ2_SCHEMA
 
 
+def fitq2_inventory(output, ignore=IGNORE_PATTERNS):
+    """The verify-time inventory of a FITQ 2.0 package, every file but the card as {name: {bytes, sha256}}: a weight
+    file's sha256 is the one the writer computed and recorded in the manifest (``meta.shards``; never read again),
+    every other file is hashed now (they are small). ``verify-fitq2`` records it beside its report."""
+    output = Path(output)
+    meta = _document(output / FITQ2_MANIFEST, "the manifest").get("meta")
+    shards = {row.get("file"): row for row in (meta.get("shards") or []) if isinstance(row, dict)} \
+        if isinstance(meta, dict) else {}
+    files = {}
+    for name, path in sorted(package_files(output, ignore).items()):
+        if name == CARD:
+            continue
+        size = path.stat().st_size
+        if name in shards:
+            if size != shards[name].get("bytes") or not isinstance(shards[name].get("sha256"), str):
+                raise ValueError(f"{name} is not the {shards[name].get('bytes')} bytes the manifest records")
+            files[name] = dict(bytes=size, sha256=shards[name]["sha256"])
+        else:
+            with path.open("rb") as stream:
+                files[name] = dict(bytes=size, sha256=hashlib.file_digest(stream, "sha256").hexdigest())
+    missing = sorted(set(shards) - set(files))
+    if missing:
+        raise ValueError(f"weight files the manifest names are absent: {missing[:4]}")
+    return files
+
+
 def require_fitq2_verified(root, output, baseline, ignore=IGNORE_PATTERNS):
     """The receipts root ``root`` (``RUN_ROOT/packages/NAME``) holds the run's passed ``verify-fitq2.json`` of exactly
     this package, and nothing in the package changed since. Fails closed on any of:
@@ -192,9 +218,11 @@ def require_fitq2_verified(root, output, baseline, ignore=IGNORE_PATTERNS):
     - ``weights_sha256``: the report, the manifest, ``cuteafd.json`` (``base``) and ``run.json`` agree;
     - ``run.json`` (``RUN_ROOT/run.json``): a complete run whose row for this package names these receipts and this
       output, says ``verify_fitq2: passed`` and records the same weight file count and bytes;
-    - no package file but ``README.md`` (the release's card) is newer than the report;
-    - the baseline (the LFS ids ``publish`` uploads by) names exactly the package's files, and each weight file's
-      sha256 there is the one the writer recorded in the manifest.
+    - the report's ``inventory`` (``fitq2_inventory``, recorded at verify time) names exactly the package's files
+      but ``README.md`` (the release's card), each at its size now;
+    - the baseline (the LFS ids ``publish`` uploads by, the release's one hash pass) names exactly the package's
+      files, and each one's sha256 there is the inventory's, so a weight file's is the one the writer recorded in the
+      manifest. Nothing is hashed here.
 
     Returns the verification for the publish receipt."""
     root, output = Path(root).resolve(), Path(output).resolve()
@@ -244,17 +272,26 @@ def require_fitq2_verified(root, output, baseline, ignore=IGNORE_PATTERNS):
             or Path(row["output"]).resolve() != output or row.get("weight_files") != count
             or row.get("weight_bytes") != total):
         refuse(f"run.json's row for {output.name} is not this package's passed verify-fitq2 ({count} files, {total} bytes)")
-    verified_at = path.stat().st_mtime_ns
+    inventory = report.get("inventory")
+    if not isinstance(inventory, dict) or not all(isinstance(row, dict) for row in inventory.values()):
+        refuse("it records no file inventory (a report from before #1065): rerun "
+               "`python -m quantization.mcq verify-fitq2 PACKAGE --name NAME --receipts RUN_ROOT/packages/NAME`")
     present = package_files(output, ignore)
-    newer = sorted(name for name, entry in present.items() if name != CARD and entry.stat().st_mtime_ns > verified_at)
-    if newer:
-        refuse(f"package files changed after it: {newer[:4]}")
+    files = {name: entry for name, entry in present.items() if name != CARD}
+    if set(files) != set(inventory):
+        refuse(f"the package holds other files than it verified: {sorted(set(files) ^ set(inventory))[:4]}")
+    resized = sorted(name for name, entry in files.items() if entry.stat().st_size != inventory[name].get("bytes"))
+    if resized:
+        refuse(f"package files changed size since it: {resized[:4]}")
+    differ = [row["file"] for row in shards if inventory[row["file"]].get("sha256") != row.get("sha256")]
+    if differ:
+        refuse(f"its inventory's sha256 of {differ[:4]} is not the one the manifest records")
     recorded = read_baseline(baseline)
     if set(recorded) != set(present):
         refuse(f"the baseline {baseline} names other files than the package: {sorted(set(recorded) ^ set(present))[:4]}")
-    differ = [row["file"] for row in shards if recorded.get(row["file"]) != row.get("sha256")]
-    if differ:
-        refuse(f"the baseline's sha256 of {differ[:4]} is not the one the manifest records")
+    changed = sorted(name for name in files if recorded[name] != inventory[name].get("sha256"))
+    if changed:
+        refuse(f"package files changed since it (the baseline's sha256 is not the verified one): {changed[:4]}")
     with path.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     return dict(status="passed", loader="not run", check="verify-fitq2", report=str(path), report_sha256=digest)

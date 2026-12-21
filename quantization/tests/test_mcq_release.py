@@ -790,7 +790,8 @@ def write_verify_fitq2(package, receipts, facts, **changes):
     for path in package.rglob("*"):
         os.utime(path, (old, old))
     report = dict(status="passed", name=package.name, output=str(package), shards=facts["shards"],
-                  bytes=facts["bytes"], weights_sha256=facts["weights"], records=3, codes=["fq2p5", "fq3p5", "fq6"])
+                  bytes=facts["bytes"], weights_sha256=facts["weights"], records=3, codes=["fq2p5", "fq3p5", "fq6"],
+                  inventory=publish.fitq2_inventory(package))
     report.update(changes)
     receipts.mkdir(parents=True, exist_ok=True)
     (receipts / "verify-fitq2.json").write_text(json.dumps(report))
@@ -912,11 +913,21 @@ def corrupt(w, failure):
         write_verify_fitq2(w.package, w.receipts, facts)
     elif failure == "file-size":
         weight.write_bytes(weight.read_bytes() + b"\0")
-        write_verify_fitq2(w.package, w.receipts, facts)
-    elif failure == "changed-after":
-        os.utime(weight, (time.time() + 60, time.time() + 60))
+    elif failure == "restored-old-file":
+        config, stat = w.package / "config.json", (w.package / "config.json").stat()
+        config.write_text('{"model_type": "qwen4_xxx"}\n')         # same size, its old timestamp kept
+        os.utime(config, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        assert config.stat().st_size == stat.st_size
     elif failure == "file-added":
         (w.package / "notes.txt").write_text("written after verify-fitq2")
+    elif failure == "file-missing":
+        (w.package / "per-module-errors.csv").unlink()
+    elif failure == "no-inventory":
+        del report["inventory"]
+        report_path.write_text(json.dumps(report))
+    elif failure == "inventory-weight-sha":
+        report["inventory"]["model-00002-of-00003.safetensors"]["sha256"] = "c" * 64
+        report_path.write_text(json.dumps(report))
     elif failure == "baseline-sha":
         data = weight.read_bytes()
         weight.write_bytes(bytes([data[0] ^ 1]) + data[1:])            # same size, other bytes than the manifest's
@@ -934,8 +945,10 @@ FITQ2_MISMATCHES = {
     "shard-count": "weight files of", "weight-bytes": "weight files of", "report-sha": "weights_sha256 differs",
     "run-sha": "weights_sha256 differs", "addendum-sha": "weights_sha256 differs", "run-verify": "row for",
     "run-receipts": "row for|names the package", "run-files": "row for", "file-size": "bytes the manifest records",
-    "changed-after": "changed after it", "file-added": "changed after it|other files than the package",
-    "baseline-sha": "not the one the manifest records", "index": "index and the manifest"}
+    "restored-old-file": "changed since it", "file-added": "other files than it verified",
+    "file-missing": "other files than it verified", "no-inventory": "no file inventory",
+    "inventory-weight-sha": "not the one the manifest records",
+    "baseline-sha": "changed since it", "index": "index and the manifest"}
 
 
 @pytest.mark.parametrize("failure", sorted(FITQ2_MISMATCHES))
@@ -957,9 +970,8 @@ def test_a_fitq2_package_changed_after_publication_is_not_removed(fitq2_world):
     w = fitq2_world
     with pytest.raises(Crash):
         crash_after_on(w, "hub")
-    weight = w.package / "model-00002-of-00003.safetensors"
-    os.utime(weight, (time.time() + 60, time.time() + 60))
-    with pytest.raises(ValueError, match="changed after it"):
+    (w.package / "notes.txt").write_text("written after the publication")
+    with pytest.raises(ValueError, match="other files than"):
         w.make().run()
     assert w.package.is_dir() and w.other.is_dir() and (w.receipts / "stage").is_dir()
 

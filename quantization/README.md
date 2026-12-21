@@ -313,10 +313,14 @@ step checks its receipt and runs only when that fails, so the same command resum
 closed unless the report names this package (name and path), the index and the manifest's `meta.shards` name the same
 weight files at the sizes the manifest records and their count and bytes are the report's, `weights_sha256` agrees
 between the report, the manifest, `cuteafd.json` and `run.json` (whose row names these receipts and says
-`verify_fitq2: passed`), no package file but the card is newer than the report, and the baseline's sha256 of each
-weight file is the one the manifest records. The card comes from
+`verify_fitq2: passed`), the report's verify-time `inventory` (every file but the card with its size and sha256; a
+weight file's sha256 is the one the writer recorded in the manifest, never reread) names exactly the package's files
+at their sizes, and the baseline, the release's one hash pass, gives every file the inventory's sha256. A report from
+before #1065 has no inventory: rerun `python -m quantization.mcq verify-fitq2 PACKAGE --name NAME --receipts
+RUN_ROOT/packages/NAME` (the MCQ run records it from now on). The card comes from
 `python -m quantization.mcq fitq2-card --recipe RECIPE --root RUN_ROOT --package NAME --card CARD.md`: `base_model` from
-`cuteafd.json`, the FITQ 2.0 format, the expert codes with the exact mean bpw, the one core code, the file layout, the
+`cuteafd.json`, the license and pipeline tag from the README of the recipe's source snapshot, which must be the HF
+cache snapshot of exactly that repository and revision, the FITQ 2.0 format, the expert codes with the exact mean bpw, the one core code, the file layout, the
 FITQ 2.0 loader it needs, and "Engine fidelity is not measured yet" unless `--fidelity` gives a receipt of exactly this
 package (`package`, `weights_sha256`, a one-line `summary`); it is the card of the #1040 Qwen4 publish. The card step
 refuses a FITQ 2.0 card without the `fitq2` tag, the loader or the fidelity statement, or with `FITQp` or `-MC` in it.

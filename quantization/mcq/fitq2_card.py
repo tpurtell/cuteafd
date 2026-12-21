@@ -2,7 +2,8 @@
 
 The model card of a FITQ 2.0 package, from the package's own files (``cuteafd.json``, ``fitq_manifest.json``, the
 index, ``config.json``), the run's ``run.json`` (sibling packages and their repositories) and the source snapshot's
-``README.md`` front matter (license, pipeline tag). It is the card the #1040 Qwen4 publish carried
+``README.md`` front matter (license, pipeline tag); the snapshot must be the addendum's source, an HF cache
+``models--<org>--<name>/snapshots/<revision>`` of exactly its repository and revision. It is the card the #1040 Qwen4 publish carried
 (``wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-3bpw``): ``base_model`` the addendum's source repository, the FITQ 2.0 format,
 the expert codes with the exact mean bits per weight (from the matrices' element counts), the one core code, the file
 layout, the FITQ 2.0 loader it needs, and the engine fidelity: not measured yet unless a fidelity receipt for exactly
@@ -180,20 +181,36 @@ def _experts(package):
                 mtp=len(mtp))
 
 
-def render(output, *, name, siblings=None, source_readme=None, fidelity=None):
+def source_readme(snapshot, repo, revision):
+    """The README.md of the source snapshot, which must be the HF cache snapshot of exactly ``repo`` at ``revision``
+    (``.../models--<org>--<name>/snapshots/<revision>``, symlinks resolved): the license and pipeline tag are the
+    package's source's, never another model's or revision's."""
+    resolved = Path(snapshot).resolve()
+    wanted = "models--" + repo.replace("/", "--")
+    if resolved.name != revision or resolved.parent.name != "snapshots" or resolved.parent.parent.name != wanted:
+        raise CardError(f"the source snapshot {snapshot} is not {repo}@{revision} (the package's cuteafd.json source): "
+                        f"want .../{wanted}/snapshots/{revision}")
+    return resolved / "README.md"
+
+
+def render(output, *, name, siblings=None, source_snapshot=None, fidelity=None):
     """The card text of the FITQ 2.0 package at ``output`` named ``name``. ``siblings``: {name: repo} of the other
-    packages of the same encode; ``source_readme``: the source snapshot's README.md (license and pipeline tag);
-    ``fidelity``: a fidelity receipt of exactly this package, else the card says fidelity is not measured yet."""
+    packages of the same encode; ``source_snapshot``: the HF cache snapshot of the package's source repository and
+    revision, whose README.md gives the license and pipeline tag; ``fidelity``: a fidelity receipt of exactly this
+    package, else the card says fidelity is not measured yet."""
     package = Package(output)
     repo, revision = package.source["repo"], package.source["revision"]
     model = naming.model_name(repo)
     if not re.fullmatch(naming.fitq2_name_pattern(model), name):
         raise CardError(f"a FITQ 2.0 package is named {model}-FITQ2-K<width> or {model}-FITQ2-<bpw>bpw: {name!r}")
     title = repo.rsplit("/", 1)[-1]
-    upstream = front_matter(source_readme) if source_readme is not None else {}
+    if source_snapshot is None:
+        raise CardError("the card needs the source snapshot (its README's license and pipeline tag)")
+    readme = source_readme(source_snapshot, repo, revision)
+    upstream = front_matter(readme)
     license_id = upstream.get("license")
     if not license_id:
-        raise CardError(f"the source README {source_readme} names no license")
+        raise CardError(f"the source README {readme} names no license")
     license_file = package.license_file()
     license_name = upstream.get("license_name") or LICENSE_NAMES.get(license_id, license_id)
     pipeline = upstream.get("pipeline_tag") or ("image-text-to-text" if package.vision() else "text-generation")
@@ -379,7 +396,7 @@ def main(args):
     source = Path(tomllib.loads(Path(args.recipe).read_text())["source"])
     siblings = {name: row["repo"] for name, row in packages.items() if name != args.package and row.get("repo")}
     text = render(packages[args.package]["output"], name=args.package, siblings=siblings,
-                  source_readme=source / "README.md", fidelity=args.fidelity)
+                  source_snapshot=source, fidelity=args.fidelity)
     card = Path(args.card)
     card.parent.mkdir(parents=True, exist_ok=True)
     card.write_text(text)

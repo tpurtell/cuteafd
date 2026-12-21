@@ -6,7 +6,7 @@ and ``python -m quantization.mcq release --recipe RECIPE --root RUN_ROOT --packa
 (a finished package to a public, verified, imported, pinned and cleaned-up release in one resumable command; ``release.py``)
 and ``python -m quantization.mcq fitq2-card --recipe RECIPE --root RUN_ROOT --package NAME --card OUT.md [--fidelity FILE]``
 (a FITQ 2.0 package's model card for ``release``; ``fitq2_card.py``)
-and ``python -m quantization.mcq verify-fitq2 PACKAGE [--name NAME] [--sample N] [--planner BIN]``
+and ``python -m quantization.mcq verify-fitq2 PACKAGE [--name NAME] [--sample N] [--planner BIN] [--receipts DIR]``
 (check the files and a decode sample, optionally checking native loader inventory without testing serving readiness)
 
 One recipe file names everything that decides the output: the adapter, the
@@ -852,6 +852,7 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
                     report = fitq2_verify.verify(row.output, name=row.name, fork_decode=fitq2_verify.fork_decoder(),
                                                  progress=lambda step, name=row.name: journal.progress(
                                                      phase=journaling.FINISH, unit=name, step=f"verify {step}"))
+                    report["inventory"] = publishing.fitq2_inventory(row.output)    # what release holds the files to
                     row.receipts.mkdir(parents=True, exist_ok=True)
                     journaling.atomic_json(row.receipts / FITQ2_RECEIPT, report)
                     result["packages"][row.name]["verify_fitq2"] = report["status"]
@@ -926,6 +927,9 @@ def main(argv=None):
                                                   "verify-fitq2)")
     parser.add_argument("--name", help="verify-fitq2: the package's expected name (<Model>-FITQ2-K<width> or <Model>-FITQ2-<bpw>bpw)")
     parser.add_argument("--sample", type=int, default=2, help="verify-fitq2: records decoded per code")
+    parser.add_argument("--receipts", type=Path, help="verify-fitq2: write the report with the package's file "
+                                                      "inventory as RECEIPTS/verify-fitq2.json (the run's receipt, "
+                                                      "RUN_ROOT/packages/NAME), which release checks")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--gpu-share", type=float, default=profiles.GPU_SHARE,
                         help="probe, run, verify: this process's share of the card's memory (default %(default)s); "
@@ -971,6 +975,14 @@ def main(argv=None):
             return fitq2_verify.fork_decoder()(streams, s_row, code)
         report = fitq2_verify.verify(args.output, sample=args.sample, name=args.name, planner=args.planner,
                                      fork_decode=fork_decode)
+        if args.receipts is not None:
+            # The run's receipt, as the MCQ run writes it: the report with the verify-time file inventory.
+            if args.name is None:
+                parser.error("verify-fitq2 --receipts needs --name")
+            from . import journal as journaling
+            report["inventory"] = publishing.fitq2_inventory(args.output)
+            args.receipts.mkdir(parents=True, exist_ok=True)
+            journaling.atomic_json(args.receipts / FITQ2_RECEIPT, report)
         print(json.dumps(report, sort_keys=True), flush=True)
         return
     if args.root is None:
