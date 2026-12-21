@@ -72,6 +72,7 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
         })
         .collect::<Result<Vec<_>>>()?;
     let mut projections = std::collections::BTreeMap::new();
+    let owner = admission::vision_owner(args.vision.vision, args.vision.vision_replicas, world)?;
     let mut vision_modules = None;
     let inventory = RuntimeInventory::measure(&lib, &ids, InventoryPhase::PreWeight, |id| {
         let rank = ids
@@ -86,7 +87,7 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
             id,
             ExactProjections::load(package, &layouts[rank], width, prefill)?,
         );
-        if rank == 0 && args.vision.vision != MediaMode::Off {
+        if owner == Some(rank) {
             vision_modules = Some(lib.preload_muse_vision()?);
         }
         if world == 2 {

@@ -170,7 +170,7 @@ pub struct WeightLayout {
     pub arena: WeightArenaLayout,
     pub slices: BTreeMap<String, SourceSlice>,
     pub dense: Vec<DenseProjectionStaging>,
-    /// Independent tower on rank zero. Skip mounting it when vision is disabled.
+    /// Rank zero describes the independent tower once. Admission selects its device.
     pub vision: Option<WeightArenaLayout>,
     pub vision_slices: BTreeMap<String, SourceSlice>,
 }
