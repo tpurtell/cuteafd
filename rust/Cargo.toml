@@ -20,6 +20,7 @@ members = [
   "crates/cuteafd-family-ling3",
   "crates/cuteafd-family-mimo-v2",
   "crates/cuteafd-family-minimax-m3",
+  "crates/cuteafd-family-muse-glimmer",
   "crates/cuteafd-family-muse-spark",
   "crates/cuteafd-family-nemochonk",
   "crates/cuteafd-family-qwen3-5",

@@ -59,6 +59,7 @@ pub struct Config {
 }
 
 impl Config {
+    pub const ROPE_THETA: f32 = 500_000.;
     pub fn load(snapshot: &Path) -> Result<Self> {
         Self::parse(&cuteafd_loader_placement::plan::checkpoint::read_json(
             &snapshot.join("config.json"),
@@ -75,6 +76,7 @@ impl Config {
                 && text["tie_word_embeddings"] == false
                 && text["hidden_activation"] == "silu"
                 && text["rope_parameters"]["rope_type"] == "default"
+                && text["rope_parameters"]["rope_theta"].as_f64() == Some(Self::ROPE_THETA as f64)
                 && root["projector_hidden_act"] == "gelu",
             "unsupported Muse-Glimmer projection or rotary configuration"
         );
@@ -122,7 +124,7 @@ impl Config {
             let wanted = if i % 4 == 3 {
                 (Layer::FullAttention, 0.)
             } else {
-                (Layer::SlidingAttention, 500000.)
+                (Layer::SlidingAttention, Self::ROPE_THETA as f64)
             };
             ensure!(
                 (layer, theta) == wanted,

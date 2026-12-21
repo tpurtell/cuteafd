@@ -259,6 +259,9 @@ pub(crate) enum Commands {
     /// Serve an eager native Step-5 target with real Spark experts.
     #[command(hide = true)]
     ServeStep5(crate::families::step5::serve::ServeArgs),
+    /// Serve Muse Glimmer with a dense TP1 or TP2 target.
+    #[command(hide = true)]
+    ServeMuseGlimmer(crate::families::muse_glimmer::serve::ServeArgs),
     /// Admit Muse Spark (whole experts expert-parallel on the Sparks); the
     /// execution engine is not built yet, so startup stops after admission.
     #[command(hide = true)]
@@ -1325,9 +1328,9 @@ mod tests {
         use clap::Parser;
         let mut commands = vec![vec!["cuteafd", "plan", "/model"]];
         for family in ["serve-native", "serve-dsv4", "serve-glm", "serve-glmf", "serve-mimo",
-            "serve-qwen4", "serve-qwen35", "serve-kimi", "serve-step5", "serve-muse"] {
+            "serve-qwen4", "serve-qwen35", "serve-kimi", "serve-step5", "serve-muse", "serve-muse-glimmer"] {
             let mut command = vec!["cuteafd", family, "--snapshot", "/model", "--native-lib", "/native.so"];
-            if family != "serve-qwen35" { command.extend(["--peers", "127.0.0.1:19441"]); }
+            if !matches!(family, "serve-qwen35" | "serve-muse-glimmer") { command.extend(["--peers", "127.0.0.1:19441"]); }
             commands.push(command);
         }
         for command in commands {

@@ -103,6 +103,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 step5_kv: args.kv.step5,
                 nemochonk_kv: args.kv.nemochonk,
                 inkling_swa_kv: args.kv.inkling_swa, inkling_kv: args.kv.inkling,
+                glimmer_kv: args.kv.glimmer,
                 muse_kv: args.kv.muse,
                 ergo_kv: args.kv.ergo,
                 mla_kv: args.kv.mla,
@@ -979,6 +980,7 @@ pub(crate) struct PlanKv {
     pub(crate) nemochonk: cuteafd_loader_placement::family_options::NemoChonkKvFormats,
     pub(crate) inkling_swa: cuteafd_core::GqaRowServingLayout,
     pub(crate) inkling: cuteafd_core::GqaRowServingLayout,
+    pub(crate) glimmer: cuteafd_loader_placement::family_options::MuseKvFormats,
     pub(crate) muse: cuteafd_loader_muse_spark::families::muse_spark::cache::MuseKvFormats,
     pub(crate) ergo: cuteafd_loader_ergo::families::ergo::cache::ErgoKvFormats,
     pub(crate) ergo_draft: cuteafd_core::GqaPlaneKvLayout,
@@ -996,6 +998,7 @@ impl Default for PlanKv {
             step5: layout.step5_kv,
             nemochonk: layout.nemochonk_kv,
             inkling_swa: layout.inkling_swa_kv, inkling: layout.inkling_kv, muse: layout.muse_kv,
+            glimmer: layout.glimmer_kv,
             ergo: layout.ergo_kv,
             ergo_draft: layout.ergo_draft_kv,
             windowed_draft: layout.windowed_draft_kv,
@@ -1020,7 +1023,7 @@ fn kv_cache_keys(family: &str) -> &'static [&'static str] {
         "hy4_flash" => &[MLA_KV_CACHE, SWA_KV_CACHE],
         "qwen4" => &[GQA_KV_CACHE],
         "qwen4_moe" | "qwen3_5" | "minimax_m3" | "nemochonk" => &[GQA_KV_CACHE, DRAFT_KV_CACHE],
-        "step5" | "lfm3" => &[GQA_KV_CACHE, SWA_KV_CACHE],
+        "step5" | "lfm3" | "muse_glimmer" => &[GQA_KV_CACHE, SWA_KV_CACHE],
         "ergo" => &[GQA_KV_CACHE, SWA_KV_CACHE, DRAFT_KV_CACHE],
         "muse_spark" | "inkling2" | "inkling2_mini" | "mimo_v2" => &[GQA_KV_CACHE, SWA_KV_CACHE, DRAFT_KV_CACHE],
         _ => &[],
@@ -1214,6 +1217,9 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             "nemochonk" => {
                 kv.nemochonk.dsa = cuteafd_loader_placement::family_options::NemoChonkKvFormats::resolve(
                     set.gqa, None)?.dsa;
+            }
+            "muse_glimmer" => {
+                kv.glimmer = crate::families::muse_glimmer::serve::resolve_kv(set.gqa, set.swa)?;
             }
             "muse_spark" => {
                 kv.muse = cuteafd_loader_muse_spark::families::muse_spark::cache::MuseKvFormats::resolve(
@@ -1419,7 +1425,7 @@ fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collectio
             "Inkling SPECULATOR_FP8 must be auto or off (checkpoint-native drafter)");
     }
     let glm = matches!(family, "glm5" | "mistral_large4");
-    if glm {
+    if glm || family == "muse_glimmer" {
         anyhow::ensure!(get("PREFILL_BATCH_TOKENS").is_none(), "unused configuration key: PREFILL_BATCH_TOKENS");
         if let Some(value) = get("MEDIA_CACHE_BYTES").filter(|_| args.media_cache_bytes.is_none()) {
             args.media_cache_bytes = Some(crate::shared::prefix::parse_bytes(value).map_err(anyhow::Error::msg)?);
@@ -1430,7 +1436,7 @@ fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collectio
         else {
             let value = match family {
                 "step5" | "deepseek_v41" => get("PREFILL_BATCH_TOKENS"),
-                "mimo_v2" | "kimi_k3" | "muse_spark" | "minimax_m3" | "glm5" | "mistral_large4" => get("PREFILL_ROWS"),
+                "mimo_v2" | "kimi_k3" | "muse_glimmer" | "muse_spark" | "minimax_m3" | "glm5" | "mistral_large4" => get("PREFILL_ROWS"),
                 _ => get("PREFILL_ROWS").or_else(|| get("PREFILL_BATCH_TOKENS")),
             };
             if let Some(value) = value { args.prefill_rows = value.parse().context("family prefill rows")?; }
@@ -3625,6 +3631,24 @@ mod tests {
             resolve_family_config(&mut args, "step5", &Default::default()).unwrap();
             assert_eq!(options(&args).unwrap().layout.unwrap().step5_kv, format.into());
         }
+    }
+
+    #[test]
+    fn glimmer_plan_and_serve_resolve_the_same_cache_records() {
+        use clap::Parser;
+        use cuteafd_core::GqaRowServingLayout::{Fp8, I8};
+        use cuteafd_loader_placement::family_options::{MuseKvFormats, GLIMMER_DEFAULT_KV};
+        let formats = |values: &[(&str, &str)]| resolved_kv("muse_glimmer", values).map(|kv| kv.glimmer);
+        assert_eq!(formats(&[]).unwrap(), GLIMMER_DEFAULT_KV);
+        assert_eq!(formats(&[("GQA_KV_CACHE", "i8"), ("SWA_KV_CACHE", "fp8")]).unwrap(),
+            MuseKvFormats { full: I8, sliding: Fp8 });
+        assert!(formats(&[("GQA_KV_CACHE", "i4")]).is_err());
+        assert!(formats(&[("DRAFT_KV_CACHE", "fp8")]).is_err());
+        let crate::cli::Commands::ServeMuseGlimmer(serve) = crate::cli::Cli::try_parse_from([
+            "cuteafd", "serve-muse-glimmer", "--snapshot", "/model", "--native-lib", "/native.so",
+            "--gqa-kv-cache", "fp8", "--swa-kv-cache", "i8", "--decode-rows", "128", "--split-device", "1"
+        ]).unwrap().command else { panic!("serve-muse-glimmer") };
+        assert_eq!(serve.kv_formats().unwrap(), formats(&[("GQA_KV_CACHE", "fp8"), ("SWA_KV_CACHE", "i8")]).unwrap());
     }
 
     #[test]

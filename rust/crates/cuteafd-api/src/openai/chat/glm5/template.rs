@@ -46,6 +46,11 @@ impl ChatTemplate {
         Ok(Self { env })
     }
 
+    /// Inspect the compiled template once when selecting optional checkpoint inputs.
+    pub(crate) fn uses_variable(&self, name: &str) -> Result<bool, Error> {
+        Ok(self.env.get_template(NAME)?.undeclared_variables(false).contains(name))
+    }
+
     /// Render the template with `context` as its top-level variables.
     pub fn render(&self, context: &Json) -> Result<String, Error> {
         self.env.get_template(NAME)?.render(context)

@@ -1,0 +1,25 @@
+[package]
+name = "cuteafd-family-muse-glimmer"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cuteafd-core = { path = "../cuteafd-core" }
+cuteafd-daemon-shared = { path = "../cuteafd-daemon-shared" }
+cuteafd-ffi = { path = "../cuteafd-ffi" }
+cuteafd-hostcache = { path = "../cuteafd-hostcache" }
+cuteafd-engine = { path = "../cuteafd-engine" }
+serde_json.workspace = true
+cuteafd-api = { path = "../cuteafd-api" }
+cuteafd-loader-placement = { path = "../cuteafd-loader-placement" }
+cuteafd-loader-muse-glimmer = { path = "../cuteafd-loader-muse-glimmer" }
+cuteafd-loader-io = { path = "../cuteafd-loader-io" }
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+cuteafd-bench = { path = "../cuteafd-bench" }
+cuteafd-loader-plan = { path = "../cuteafd-loader-plan" }
+sha2.workspace = true

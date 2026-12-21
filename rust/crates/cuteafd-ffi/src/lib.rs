@@ -1,4 +1,5 @@
 mod families;
+pub use families::muse_glimmer;
 pub use families::{ergo, ernie55_flash, inkling2, inkling2_mini, lfm3, ling3, minimax_m3, qwen4, qwen4_moe, qwen_dense};
 pub use families::glm5::glm_mla::MlaPrefillKernel;
 mod shared;

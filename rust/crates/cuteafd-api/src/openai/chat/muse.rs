@@ -1,4 +1,4 @@
-//! Muse Spark chat: the checkpoint's own template and its recipient-addressed
+//! Muse Spark and Glimmer chat: the checkpoint's own template and its recipient-addressed
 //! message stream (`<|start|>assistant to=RECIPIENT<|message|>…<|eom|>`).
 //!
 //! With thinking on the prompt ends at `<|start|>assistant`, so generation begins with the
@@ -37,6 +37,8 @@ pub struct MuseTokenIds {
 #[derive(Debug)]
 pub struct MuseEncoding {
     template: ChatTemplate,
+    native_schema: bool,
+    glimmer: bool,
     tokens: MuseTokenIds,
     bos_token: String,
 }
@@ -44,7 +46,9 @@ pub struct MuseEncoding {
 impl MuseEncoding {
     pub fn new(source: impl Into<String>, tokens: MuseTokenIds, bos_token: String) -> Result<Self> {
         anyhow::ensure!(!tokens.eos.is_empty(), "Muse EOS token list must not be empty");
-        Ok(Self { template: ChatTemplate::new(source).context("compile Muse chat template")?, tokens, bos_token })
+        let template = ChatTemplate::new(source).context("compile Muse chat template")?;
+        let native_schema = template.uses_variable("response_format")?;
+        Ok(Self { template, native_schema, glimmer: false, tokens, bos_token })
     }
 
     /// The checkpoint's own template and tokenizer headers, without side files.
@@ -77,13 +81,20 @@ impl MuseEncoding {
         let tokens = MuseTokenIds { bos: id(&bos_token)?, eos, start: id(START)?, message: id(MESSAGE)?,
             end_of_message: id(END_OF_MESSAGE)? };
         anyhow::ensure!(tokens.eos.contains(&id(END_OF_TURN)?), "Muse generation_config must stop at {END_OF_TURN}");
-        Self::new(source, tokens, bos_token)
+        let mut encoding = Self::new(source, tokens, bos_token)?;
+        encoding.glimmer = read_json(&snapshot.join("config.json"))?["model_type"] == "muse_glimmer";
+        Ok(encoding)
     }
+
+    /// Video preparation is specific to Glimmer even though both checkpoints use ATEM.
+    pub fn is_glimmer(&self) -> bool { self.glimmer }
 
     pub fn tokens(&self) -> &MuseTokenIds { &self.tokens }
 
     pub fn render(&self, body: &Value, options: &MusePromptOptions) -> Result<String, String> {
-        let context = prompt::template_context(body, options, &self.bos_token)?;
+        // Glimmer serializes and escapes the schema itself after tool definitions.
+        // Spark and JSON-object requests need the ordinary system instruction.
+        let context = prompt::template_context_for(body, options, &self.bos_token, self.native_schema)?;
         let mut rendered = self.template.render(&context).map_err(|error| format!("Muse chat template: {error:#}"))?;
         if !super::glm5::prompt::resolve_thinking(body)? {
             if !rendered.ends_with("<|start|>assistant") {

@@ -1,0 +1,825 @@
+//! A rank owns stable addresses for one lane. TP2 splits at the two
+//! reductions per layer and the final vocabulary gather. Every rank is
+//! submitted before a consumer waits, including during graph startup.
+use super::{
+    graphs::{Graphs, Key, SITE},
+    weights::Weights,
+};
+use crate::shared::{
+    decode_graph::{self, device::Cycle},
+    memory::{
+        device::{Allocation, Device, Event, Stream},
+        Tag,
+    },
+};
+use anyhow::{ensure, Result};
+use cuteafd_core::GqaRowServingLayout as Format;
+use cuteafd_ffi::{
+    muse_glimmer::{Batch, Op, Row},
+    CuteafdDeviceBuffer as Buffer,
+};
+use cuteafd_loader_muse_glimmer::families::muse_glimmer::{Config, KvLayout, Layer, MuseKvFormats};
+use std::{ffi::c_void, ptr::null_mut, rc::Rc};
+
+pub const H: usize = 6656;
+pub const V: usize = 202048;
+type Ptr = *mut c_void;
+
+// MuseGlimmerTextRotaryEmbedding computes the power and reciprocal in
+// separate CPU F32 operations. One ulp of device powf error is observable
+// after multiplying by a long position. Full layers skip rotation entirely.
+static INV_FREQ: std::sync::LazyLock<[f32; 64]> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|i| 1.0 / Config::ROPE_THETA.powf((2 * i) as f32 / 128.0))
+});
+
+fn format_id(format: Format) -> Result<i32> {
+    Ok(match format {
+        Format::Bf16 => 0,
+        Format::Fp8 => 1,
+        Format::I8 => 2,
+        Format::I4 => 3,
+        _ => anyhow::bail!("Glimmer cache does not implement {}", format.label()),
+    })
+}
+
+pub(super) fn view(b: Buffer, offset: usize, bytes: usize) -> Result<Buffer> {
+    ensure!(
+        offset <= b.bytes && bytes <= b.bytes - offset,
+        "Glimmer view exceeds allocation"
+    );
+    Ok(Buffer {
+        ptr: b.ptr.wrapping_byte_add(offset),
+        bytes,
+        ..b
+    })
+}
+
+pub struct Kv<'a> {
+    pub pool: Rc<Allocation<'a>>,
+    pub rings: Allocation<'a>,
+    pub layers: Vec<Buffer>,
+    pub layout: KvLayout,
+    pub formats: MuseKvFormats,
+    pub pages: usize,
+    pub slots: usize,
+}
+
+impl<'a> Kv<'a> {
+    pub fn new(
+        device: Device<'a>,
+        cfg: &Config,
+        ranks: usize,
+        formats: MuseKvFormats,
+        width: usize,
+        pages: usize,
+        slots: usize,
+    ) -> Result<Self> {
+        ensure!(
+            pages > 0 && slots > 0,
+            "Glimmer needs page and slot capacity"
+        );
+        format_id(formats.full)?;
+        format_id(formats.sliding)?;
+        let layout = KvLayout::new(cfg, ranks, formats, width as u64)?;
+        let full = usize::try_from(
+            layout
+                .page_bytes
+                .checked_mul(pages as u64)
+                .ok_or_else(|| anyhow::anyhow!("pool overflow"))?,
+        )?;
+        let ring = usize::try_from(
+            layout
+                .ring
+                .rows
+                .checked_mul(layout.sliding_record_bytes)
+                .and_then(|n| n.checked_mul(slots as u64))
+                .ok_or_else(|| anyhow::anyhow!("ring overflow"))?,
+        )?;
+        let count = cfg
+            .layer_types
+            .iter()
+            .filter(|&&k| k == Layer::FullAttention)
+            .count();
+        let bytes = |n: usize, k: usize| {
+            n.checked_mul(k)
+                .ok_or_else(|| anyhow::anyhow!("Glimmer KV overflow"))
+        };
+        let pool = Rc::new(Allocation::new(
+            device,
+            bytes(full, count)?,
+            Tag::kv("glimmer/pool"),
+        )?);
+        let rings = Allocation::new(
+            device,
+            bytes(ring, cfg.num_hidden_layers - count)?,
+            Tag::kv("glimmer/rings"),
+        )?;
+        let mut layers = Vec::new();
+        let (mut a, mut b) = (0, 0);
+        for &layer in &cfg.layer_types {
+            layers.push(if layer == Layer::FullAttention {
+                let v = view(pool.buffer, a, full)?;
+                a += full;
+                v
+            } else {
+                let v = view(rings.buffer, b, ring)?;
+                b += ring;
+                v
+            });
+        }
+        Ok(Self {
+            pool,
+            rings,
+            layers,
+            layout,
+            formats,
+            pages,
+            slots,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct StepRow<'a> {
+    pub token: u32,
+    pub position: usize,
+    pub slot: usize,
+    pub pages: &'a [u32],
+    /// One host-cached, normalized BF16 vision row.
+    pub media: Option<&'a [u8]>,
+}
+
+fn metadata(
+    input: &[StepRow<'_>],
+    rank: usize,
+    width: usize,
+    slots: usize,
+    pages: usize,
+    context: usize,
+) -> Result<(Vec<Row>, Vec<u32>)> {
+    ensure!(input.len() <= width && rank < 2, "invalid Glimmer step");
+    let mut slots_seen = std::collections::BTreeMap::new();
+    let mut table = Vec::new();
+    let mut rows = vec![Row::PAD; width];
+    for (dst, r) in rows.iter_mut().zip(input) {
+        ensure!(
+            r.token < V as u32
+                && r.slot < slots
+                && r.slot < u32::MAX as usize
+                && r.position < context
+                && r.pages.len() <= context.div_ceil(64)
+                && r.position / 64 < r.pages.len(),
+            "invalid Glimmer row"
+        );
+        let (offset, last, ids) = slots_seen.entry(r.slot).or_insert_with(|| {
+            let start = table.len();
+            table.extend_from_slice(r.pages);
+            (start, None, r.pages)
+        });
+        ensure!(
+            *ids == r.pages && last.is_none_or(|last: usize| last + 1 == r.position),
+            "inconsistent Glimmer step positions or pages"
+        );
+        *last = Some(r.position);
+        *dst = Row {
+            token: r.token,
+            position: r.position.try_into()?,
+            slot: r.slot.try_into()?,
+            page_offset: (*offset).try_into()?,
+            media: std::ptr::null(),
+        };
+    }
+    ensure!(
+        table.iter().all(|&p| (p as usize) < pages),
+        "Glimmer page out of range"
+    );
+    Ok((rows, table))
+}
+
+pub struct Rank<'a> {
+    // Stream drops (and drains) first, then graphs, then their operands.
+    pub stream: Rc<Stream<'a>>,
+    graphs: Graphs<'a>,
+    event: Event<'a>,
+    pub kv: Rc<Kv<'a>>,
+    weights: Rc<Weights<'a>>,
+    work: Allocation<'a>,
+    rows: Allocation<'a>,
+    table: Allocation<'a>,
+    partial: Allocation<'a>,
+    gathered: Option<Allocation<'a>>,
+    peer: Option<Allocation<'a>>,
+    rank: usize,
+    ranks: usize,
+    width: usize,
+    context: usize,
+    cfg: Rc<Config>,
+}
+
+impl<'a> Rank<'a> {
+    pub fn new(
+        device: Device<'a>,
+        cfg: Rc<Config>,
+        kv: Rc<Kv<'a>>,
+        weights: Rc<Weights<'a>>,
+        rank: usize,
+        ranks: usize,
+        context: usize,
+        reserve: u64,
+    ) -> Result<Self> {
+        let width = kv.layout.ring.step as usize;
+        ensure!(
+            rank < ranks
+                && ranks == kv.layout.geometry.ranks.len()
+                && context > 0
+                && context <= cfg.max_position_embeddings,
+            "invalid Glimmer rank geometry"
+        );
+        let stream = Rc::new(Stream::new(device)?);
+        let graphs = Graphs::new(&stream, reserve)?;
+        let event = Event::new(device)?;
+        let alloc = |bytes, name| Allocation::new(device, bytes, Tag::workspace(name));
+        let work = alloc(
+            2 * width * (3 * H + 2 * cfg.intermediate_size / ranks),
+            "glimmer/lane",
+        )?;
+        let rows = alloc(width * size_of::<Row>(), "glimmer/rows")?;
+        let table = alloc(kv.slots * context.div_ceil(64) * 4, "glimmer/pages")?;
+        let partial = alloc(width * V * 4 / ranks, "glimmer/logits")?;
+        let gathered = (ranks == 2 && rank == 0)
+            .then(|| alloc(width * V * 4, "glimmer/gather"))
+            .transpose()?;
+        let peer = (ranks == 2)
+            .then(|| alloc(width * H * 2, "glimmer/peer"))
+            .transpose()?;
+        // No pinned staging creation inside a live step or a peer wait.
+        device.run(|| {
+            // SAFETY: all upload destinations and this stream are owned by Rank.
+            for dst in [
+                rows.buffer,
+                table.buffer,
+                view(work.buffer, width * H * 2, width * H * 2)?,
+            ] {
+                unsafe {
+                    device.library.reserve_h2d_ordered(dst, stream.raw)?;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(Self {
+            stream,
+            graphs,
+            event,
+            kv,
+            weights,
+            work,
+            rows,
+            table,
+            partial,
+            gathered,
+            peer,
+            rank,
+            ranks,
+            width,
+            context,
+            cfg,
+        })
+    }
+
+    pub(super) fn upload(&self, input: &[StepRow<'_>]) -> Result<()> {
+        let (mut rows, table) = metadata(
+            input,
+            self.rank,
+            self.width,
+            self.kv.slots,
+            self.kv.pages,
+            self.context,
+        )?;
+        // The normalization plane is dead until after the embedding kernel.
+        // Reuse it for the device-side contiguous media rows.
+        let plane = self.plane(H, H)?;
+        let mut features = Vec::new();
+        for (dst, src) in rows.iter_mut().zip(input) {
+            if let Some(feature) = src.media {
+                ensure!(feature.len() == 2 * H, "invalid Glimmer media row");
+                dst.media = plane.ptr.wrapping_byte_add(features.len());
+                features.extend_from_slice(feature);
+            }
+        }
+        let d = self.stream.device;
+        d.run(|| {
+            // SAFETY: Row has no padding (four u32 and one pointer); ordered
+            // uploads retain their own copy before these local vectors drop.
+            unsafe {
+                if !features.is_empty() {
+                    d.library
+                        .copy_h2d_reserved(plane, &features, self.stream.raw)?;
+                }
+                d.library.copy_h2d_reserved(
+                    self.rows.buffer,
+                    std::slice::from_raw_parts(rows.as_ptr().cast(), rows.len() * size_of::<Row>()),
+                    self.stream.raw,
+                )?;
+                if !table.is_empty() {
+                    d.library.copy_h2d_reserved(
+                        self.table.buffer,
+                        std::slice::from_raw_parts(table.as_ptr().cast(), table.len() * 4),
+                        self.stream.raw,
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn plane(&self, start: usize, n: usize) -> Result<Buffer> {
+        view(self.work.buffer, start * self.width * 2, n * self.width * 2)
+    }
+    fn batch(&self, layer: usize) -> Result<Batch> {
+        let c = &self.cfg;
+        let sliding = c.layer_types[layer] == Layer::SlidingAttention;
+        Ok(Batch {
+            rows: self.rows.buffer.ptr.cast(),
+            pages: self.table.buffer.ptr.cast(),
+            count: self.width as i32,
+            kv_heads: (2 / self.ranks) as i32,
+            ring: self.kv.layout.ring.rows as i32,
+            window: if sliding { c.sliding_window as i32 } else { 0 },
+            format: format_id(if sliding {
+                self.kv.formats.sliding
+            } else {
+                self.kv.formats.full
+            })?,
+            record_bytes: if sliding {
+                self.kv.layout.sliding_record_bytes
+            } else {
+                self.kv.layout.record_bytes
+            }
+            .try_into()?,
+            inv_freq: *INV_FREQ,
+            eps: c.rms_norm_eps as f32,
+            post_eps: c.post_norm_eps as f32,
+            q_scale: c.qk_scale_factor as f32,
+            multiplier: c.output_multiplier as f32,
+            cap: c.final_logit_softcapping as f32,
+        })
+    }
+
+    fn section(&self, key: Key) -> Result<()> {
+        let lib = self.stream.device.library;
+        let stream = self.stream.raw;
+        let layer = match key {
+            Key::Attention(i) | Key::FeedForward(i) => i,
+            Key::Head => self.cfg.num_hidden_layers,
+            Key::Whole => unreachable!(),
+        };
+        let b = self.batch(layer.min(self.cfg.num_hidden_layers - 1))?;
+        let hidden = self.plane(0, H)?;
+        let norm = self.plane(H, H)?;
+        let delta = self.plane(2 * H, H)?;
+        let run = |op, x: Ptr, w: Ptr, y: Ptr| {
+            // SAFETY: internal section uses disjoint validated rank-local planes,
+            // with in-place residual or activation only where the op requires it.
+            unsafe { lib.glimmer_text(&b, op, x, w, y, null_mut(), null_mut(), stream) }
+        };
+        if key == Key::Attention(0) {
+            run(
+                Op::Embed,
+                self.weights
+                    .tensor("model.language_model.embed_tokens.weight", V * H)?,
+                null_mut(),
+                hidden.ptr,
+            )?;
+        } else {
+            let (idx, kind) = if matches!(key, Key::FeedForward(_)) {
+                (layer, "attention")
+            } else {
+                (layer - 1, "feedforward")
+            };
+            let weight = self.weights.tensor(
+                &format!("model.language_model.layers.{idx}.post_{kind}_layernorm.weight"),
+                H,
+            )?;
+            let branch = if let Some(peer) = &self.peer {
+                // At the TP boundary norm and delta form one FP32 partial.
+                // The dead QKV/MLP planes hold the peer partial; this rank's
+                // logits shard is free for the sum until the final head.
+                let local = self.plane(H, 2 * H)?;
+                let remote = self.plane(3 * H, 2 * H)?;
+                let inputs = if self.rank == 0 {
+                    [local, remote]
+                } else {
+                    [remote, local]
+                };
+                let projection = if kind == "attention" {
+                    "self_attn.o_proj"
+                } else {
+                    "mlp.down_proj"
+                };
+                self.weights.reduce(
+                    &format!("model.language_model.layers.{idx}.{projection}"),
+                    self.width,
+                    inputs,
+                    view(self.partial.buffer, 0, self.width * H * 4)?,
+                    peer.buffer,
+                    stream,
+                )?;
+                peer.buffer
+            } else {
+                delta
+            };
+            run(Op::PostAdd, branch.ptr, weight, hidden.ptr)?;
+        }
+        if key == Key::Head {
+            run(
+                Op::Final,
+                hidden.ptr,
+                self.weights.tensor("model.language_model.norm.weight", H)?,
+                norm.ptr,
+            )?;
+            let head = self.weights.tensor("lm_head.weight", V * H / self.ranks)?;
+            // SAFETY: full width of the local vocabulary shard was allocated.
+            unsafe {
+                lib.glimmer_linear_f32(
+                    norm.ptr,
+                    head,
+                    self.partial.buffer.ptr,
+                    self.width,
+                    H,
+                    V / self.ranks,
+                    stream,
+                )?
+            };
+            return run(Op::Logits, self.partial.buffer.ptr, null_mut(), null_mut());
+        }
+        let prefix = format!("model.language_model.layers.{layer}");
+        let name = if matches!(key, Key::Attention(_)) {
+            "input"
+        } else {
+            "pre_feedforward"
+        };
+        run(
+            Op::Pre,
+            hidden.ptr,
+            self.weights
+                .tensor(&format!("{prefix}.{name}_layernorm.weight"), H)?,
+            norm.ptr,
+        )?;
+        let project = |stem: &str, x, y, k, n| {
+            if n == H && self.ranks == 2 {
+                return self.weights.partial(
+                    &format!("{prefix}.{stem}_proj"),
+                    self.width,
+                    x,
+                    self.plane(H, 2 * H)?,
+                    k,
+                    n,
+                    stream,
+                );
+            }
+            self.weights.project(
+                &format!("{prefix}.{stem}_proj"),
+                self.width,
+                x,
+                y,
+                k,
+                n,
+                stream,
+            )
+        };
+        let start = 3 * H;
+        if matches!(key, Key::Attention(_)) {
+            let (q, k) = (4096 / self.ranks, 256 / self.ranks);
+            let query = self.plane(start, q)?;
+            let key = self.plane(start + q, k)?;
+            let value = self.plane(start + q + k, k)?;
+            let gate = self.plane(start + q + 2 * k, q)?;
+            for (name, out, n) in [
+                ("self_attn.q", query, q),
+                ("self_attn.k", key, k),
+                ("self_attn.v", value, k),
+                ("self_attn.gate", gate, q),
+            ] {
+                project(name, norm, out, H, n)?;
+            }
+            // SAFETY: unique writes follow validated positions; each record is
+            // in this layer's admitted ring or page pool, and gate becomes output.
+            unsafe {
+                lib.glimmer_text(
+                    &b,
+                    Op::Attention,
+                    query.ptr,
+                    key.ptr,
+                    value.ptr,
+                    gate.ptr,
+                    self.kv.layers[layer].ptr,
+                    stream,
+                )?
+            };
+            project("self_attn.o", gate, delta, q, H)
+        } else {
+            let i = self.cfg.intermediate_size / self.ranks;
+            let gate = self.plane(start, i)?;
+            let up = self.plane(start + i, i)?;
+            project("mlp.gate", norm, gate, H, i)?;
+            project("mlp.up", norm, up, H, i)?;
+            run(Op::SwiGlu, gate.ptr, up.ptr, null_mut())?;
+            project("mlp.down", gate, delta, i, H)
+        }
+    }
+}
+
+fn sections(n: usize) -> impl Iterator<Item = Key> {
+    (0..n)
+        .flat_map(|l| [Key::Attention(l), Key::FeedForward(l)])
+        .chain([Key::Head])
+}
+
+pub struct Engine<'a> {
+    ranks: Vec<Rank<'a>>,
+}
+impl<'a> Engine<'a> {
+    pub fn new(ranks: Vec<Rank<'a>>) -> Result<Self> {
+        ensure!(
+            (1..=2).contains(&ranks.len())
+                && ranks.iter().enumerate().all(|(i, r)| r.rank == i
+                    && r.ranks == ranks.len()
+                    && r.width == ranks[0].width
+                    && r.context == ranks[0].context
+                    && r.kv.pages == ranks[0].kv.pages
+                    && r.kv.slots == ranks[0].kv.slots
+                    && r.kv.formats == ranks[0].kv.formats),
+            "mismatched Glimmer ranks"
+        );
+        if ranks.len() == 2 {
+            for i in 0..2 {
+                let d = ranks[i].stream.device;
+                d.run(|| d.library.cuda_enable_peer(ranks[1 - i].stream.device.id))?;
+            }
+        }
+        Ok(Self { ranks })
+    }
+
+    pub fn width(&self) -> usize {
+        self.ranks[0].width
+    }
+    pub fn context(&self) -> usize {
+        self.ranks[0].context
+    }
+    pub fn ranks(&self) -> &[Rank<'a>] {
+        &self.ranks
+    }
+    pub fn logits(&self) -> Buffer {
+        let r = &self.ranks[0];
+        r.gathered.as_ref().unwrap_or(&r.partial).buffer
+    }
+    fn join(&mut self) -> Result<()> {
+        for r in &mut self.ranks {
+            r.event.record(&r.stream)?;
+        }
+        for i in 0..2 {
+            let s = &self.ranks[i].stream;
+            // SAFETY: event recorded on peer above. Both streams and events live through drain.
+            s.device.run(|| unsafe {
+                s.device
+                    .library
+                    .cuda_stream_wait_event(s.raw, self.ranks[1 - i].event.raw)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn exchange(&mut self, key: Key) -> Result<()> {
+        self.join()?;
+        for (i, r) in self.ranks.iter().enumerate() {
+            let d = r.stream.device;
+            let other = &self.ranks[1 - i];
+            if key == Key::Head {
+                if i != 0 {
+                    continue;
+                }
+                let bytes = V * 4 / 2;
+                let mut regions = Vec::new();
+                for row in 0..r.width {
+                    for rank in &self.ranks {
+                        regions.push((
+                            self.logits()
+                                .ptr
+                                .wrapping_byte_add((row * 2 + rank.rank) * bytes),
+                            rank.partial
+                                .buffer
+                                .ptr
+                                .wrapping_byte_add(row * bytes)
+                                .cast_const(),
+                            bytes as u64,
+                        ));
+                    }
+                }
+                for copies in regions.chunks(64) {
+                    // SAFETY: peer mappings are enabled and both source shards
+                    // are protected against overwrite between the two joins.
+                    d.run(|| unsafe { d.library.sm_copy_regions(copies, r.stream.raw) })?;
+                }
+            } else {
+                let src = other.plane(H, 2 * H)?;
+                let dst = r.plane(3 * H, 2 * H)?;
+                // SAFETY: same ordering as the vocabulary gather.
+                d.run(|| unsafe {
+                    d.library.sm_copy_regions(
+                        &[(dst.ptr, src.ptr.cast_const(), src.bytes as u64)],
+                        r.stream.raw,
+                    )
+                })?;
+            }
+        }
+        self.join()
+    }
+
+    /// # Safety
+    /// The scheduler owns every page and slot and has joined prior users.
+    pub unsafe fn enqueue(&mut self, input: &[StepRow<'_>], cycle: Cycle) -> Result<()> {
+        ensure!(!input.is_empty(), "empty Glimmer batch");
+        self.forward(input, cycle, matches!(cycle, Cycle::Decode | Cycle::Verify))
+    }
+    fn forward(&mut self, input: &[StepRow<'_>], cycle: Cycle, capture: bool) -> Result<()> {
+        for rank in &self.ranks {
+            rank.upload(input)?;
+        }
+        let layers = self.ranks[0].cfg.num_hidden_layers;
+        if self.ranks.len() == 1 {
+            let r = &self.ranks[0];
+            return r.stream.device.run(|| {
+                r.graphs.run(&r.stream, cycle, capture, Key::Whole, || {
+                    sections(layers).try_for_each(|key| r.section(key))
+                })
+            });
+        }
+        for key in sections(layers) {
+            self.dispatch(key, cycle, capture)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn dispatch(&mut self, key: Key, cycle: Cycle, capture: bool) -> Result<()> {
+        for r in &self.ranks {
+            r.stream.device.run(|| {
+                r.graphs
+                    .run(&r.stream, cycle, capture, key, || r.section(key))
+            })?;
+        }
+        if self.ranks.len() == 2 {
+            self.exchange(key)?;
+        }
+        Ok(())
+    }
+
+    pub fn prewarm(&mut self) -> Result<()> {
+        // Eager first touch initializes cuBLAS and any lazy native bindings.
+        // Padding doesn't read the page table or change the KV pool.
+        self.forward(&[], Cycle::Other, false)?;
+        self.finish()?;
+        if decode_graph::prewarm_enabled() {
+            self.forward(&[], Cycle::Other, true)?;
+            self.finish()?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(&self) -> Result<()> {
+        for r in &self.ranks {
+            r.stream.drain()?;
+        }
+        self.observe()
+    }
+    pub(super) fn observe(&self) -> Result<()> {
+        // SAFETY: called after scheduler selection has joined the rank streams,
+        // or after the explicit startup drain.
+        unsafe {
+            decode_graph::device::observe_completed(self.ranks[0].stream.device.library, |visit| {
+                for r in &self.ranks {
+                    visit(
+                        r.stream.device.id,
+                        SITE,
+                        false,
+                        &mut *r.graphs.0.borrow_mut(),
+                    )?;
+                }
+                Ok(())
+            })
+        }
+    }
+}
+
+impl Drop for Engine<'_> {
+    fn drop(&mut self) {
+        // Even after partial submission, peer reads must retire before rank 0 drops.
+        for r in &self.ranks {
+            r.stream.drain_or_abort("Glimmer peer retirement");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn long_rope_matches_vendor_cpu() {
+        use sha2::{Digest, Sha256};
+        // Transformers modeling_muse_glimmer.py e69eb21d6efd, torch 2.14 CPU,
+        // 4bc2b405 text config. Hash LE inv_freq and the first 64 (cos, sin)
+        // BF16 pairs per position from MuseGlimmerTextRotaryEmbedding.forward.
+        let mut frequencies = Sha256::new();
+        for inv in *INV_FREQ {
+            frequencies.update(inv.to_le_bytes());
+        }
+        assert_eq!(
+            format!("{:x}", frequencies.finalize()),
+            "dde15c31724177356ae954d6e11fb337e6fccef56e4520a905cac3f0d9885b34"
+        );
+        let mut pairs = Sha256::new();
+        for position in [100000, 131071, 262143, 524287, 1048575] {
+            for inv in *INV_FREQ {
+                let angle = position as f32 * inv;
+                for value in [angle.cos(), angle.sin()] {
+                    let bits = value.to_bits();
+                    let bf16 = ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16;
+                    pairs.update(bf16.to_le_bytes());
+                }
+            }
+        }
+        assert_eq!(
+            format!("{:x}", pairs.finalize()),
+            "bf05c47898a0eaddcaaf708202b4bd5ce0200baf13a8cd5f3015af12dc9240eb"
+        );
+    }
+
+    #[test]
+    fn decode_and_verify_share_metadata_and_do_not_write_padding() -> Result<()> {
+        let pages = [3, 9, 10];
+        let row = StepRow {
+            token: 200000,
+            position: 63,
+            slot: 0,
+            pages: &pages,
+            media: None,
+        };
+        let many = (0..128)
+            .map(|i| StepRow {
+                position: 63 + i,
+                ..row
+            })
+            .collect::<Vec<_>>();
+        let (full, table) = metadata(&many, 0, 128, 1, 12, 192)?;
+        let (single, one) = metadata(&[row], 0, 128, 1, 12, 192)?;
+        assert_eq!(table, one);
+        assert_eq!(one, pages);
+        assert_eq!(single[0].position, full[0].position);
+        assert!(single[1..].iter().all(|r| r.slot == u32::MAX));
+        assert_eq!(full[127].position, 190);
+        assert!(metadata(&[row, row], 0, 128, 1, 12, 192).is_err());
+        assert!(metadata(&[row], 0, 128, 1, 10, 192).is_err());
+        Ok(())
+    }
+    #[test]
+    fn interleaved_slots_wrap_without_overwriting_the_visible_window() -> Result<()> {
+        for width in [64, 128] {
+            let stride = 2048 + width;
+            let pages = [
+                (0..40).collect::<Vec<u32>>(),
+                (40..80).collect::<Vec<u32>>(),
+            ];
+            let input = (0..width)
+                .map(|i| StepRow {
+                    token: 200000,
+                    position: stride - 1 + i / 2,
+                    slot: i % 2,
+                    pages: &pages[i % 2],
+                    media: None,
+                })
+                .collect::<Vec<_>>();
+            let (rows, table) = metadata(&input, 1, width, 2, 80, 2560)?;
+            let mut writes = std::collections::BTreeSet::new();
+            for row in rows {
+                let pos = row.position as usize;
+                let slot = row.slot as usize;
+                assert_eq!(
+                    table[row.page_offset as usize + pos / 64],
+                    pages[slot][pos / 64]
+                );
+                let addr = slot * stride + pos % stride;
+                assert!(writes.insert(addr));
+                assert!((stride - 1 - 2048..stride - 1).all(|p| p % stride != pos % stride));
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn sections_cover_all_reductions() {
+        let keys = sections(52).collect::<Vec<_>>();
+        assert_eq!(keys.len(), 105);
+        assert_eq!(
+            &keys[102..],
+            &[Key::Attention(51), Key::FeedForward(51), Key::Head]
+        );
+    }
+}

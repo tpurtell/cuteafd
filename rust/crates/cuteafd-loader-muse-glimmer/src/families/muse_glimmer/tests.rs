@@ -31,6 +31,9 @@ fn explicit_prefill_width_can_exceed_verify_demand() -> Result<()> {
 fn validates_rotary_schedule_and_cache_records() -> Result<()> {
     let mut root = config();
     let cfg = Config::parse(&root)?;
+    let mut wrong_base = root.clone();
+    wrong_base["text_config"]["rope_parameters"]["rope_theta"] = 10_000.into();
+    assert!(Config::parse(&wrong_base).is_err());
     root["text_config"]["layer_rope_theta"][3] = 500000.into();
     assert!(Config::parse(&root).is_err());
     let mixed = KvLayout::new(
