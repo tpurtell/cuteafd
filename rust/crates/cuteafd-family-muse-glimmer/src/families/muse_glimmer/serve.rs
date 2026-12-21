@@ -74,10 +74,7 @@ impl ServeArgs {
 
 pub fn resolve_kv(full: Option<cuteafd_core::GqaKvFormat>, sliding: Option<cuteafd_core::KvPrecision>)
     -> Result<MuseKvFormats> {
-    use cuteafd_core::GqaRowServingLayout::{Bf16, Fp8, I8};
-    let formats = MuseKvFormats::resolve(GLIMMER_DEFAULT_KV, full, sliding)?;
-    ensure!(matches!(formats.full, Bf16 | Fp8 | I8), "Glimmer GQA_KV_CACHE supports bf16, fp8 and i8");
-    Ok(formats)
+    Ok(MuseKvFormats::resolve_for_heads(GLIMMER_DEFAULT_KV, full, sliding, 128)?)
 }
 
 pub(super) struct Ready {

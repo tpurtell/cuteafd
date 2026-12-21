@@ -805,12 +805,21 @@ impl MuseKvFormats {
         full: Option<GqaKvFormat>,
         sliding: Option<KvPrecision>,
     ) -> Result<Self, MuseKvError> {
+        Self::resolve_for_heads(defaults, full, sliding, MUSE_HEAD_DIM)
+    }
+
+    pub fn resolve_for_heads(
+        defaults: Self,
+        full: Option<GqaKvFormat>,
+        sliding: Option<KvPrecision>,
+        head_dim: usize,
+    ) -> Result<Self, MuseKvError> {
         let full = full
             .map(GqaRowServingLayout::resolve_with_bms)
             .transpose()?
             .unwrap_or(defaults.full);
         if let Some(bms) = full.bms_layout() {
-            check_rht128(bms, MUSE_HEAD_DIM)?;
+            check_rht128(bms, head_dim)?;
         }
         let sliding = sliding
             .map(|p| GqaRowServingLayout::resolve(GqaKvFormat::uniform(p)))

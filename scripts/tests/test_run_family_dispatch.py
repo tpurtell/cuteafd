@@ -3651,6 +3651,7 @@ def test_muse_glimmer_defaults(tmp_path, muse_glimmer_config):
 
 @pytest.mark.parametrize("rtx,extra,gqa,swa,vision", [
     (1, "", "bf16", "bf16", "rtx:0"),
+    (2, "VISION=off\nGQA_KV_CACHE=i8:i4mr\n", "i8:i4mr", "bf16", "off"),
     (2, "VISION=off\nGQA_KV_CACHE=fp8\nSWA_KV_CACHE=i8\n", "fp8", "i8", "off"),
     (2, "VISION=rtx:0\nGQA_KV_CACHE=i8\nSWA_KV_CACHE=fp8\n", "i8", "fp8", "rtx:0"),
 ])
@@ -3691,7 +3692,7 @@ def test_muse_glimmer_launch(tmp_path, muse_glimmer_config, rtx, extra, gqa, swa
     ("PREFIX_PARTIAL=on", "requires exact prefix frontiers"),
     ("AUDIO=rtx", "no bundled audio"),
     ("SPECULATOR=dflash2", "does not apply to muse_glimmer"),
-    ("GQA_KV_CACHE=i4", "is not a muse_glimmer KV cache format"),
+    ("SWA_KV_CACHE=i4mr", "is not a muse_glimmer KV cache format"),
     ("SWA_KV_CACHE=i4", "is not a muse_glimmer KV cache format"),
 ])
 def test_muse_glimmer_rejects_unsupported_settings(tmp_path, muse_glimmer_config, setting, error):

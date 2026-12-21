@@ -237,9 +237,22 @@ pub fn solve(
             );
         }
         add("full", page, Category::Kv, "paged KV");
+        let staged = kv.open_page.map_or(0, |s| s.bytes() as u64);
+        add(
+            "open",
+            slots * staged,
+            Category::Kv,
+            cuteafd_core::KV_BMS_STAGING_OWNER,
+        );
+        add(
+            "signs",
+            kv.signs.total_bytes() as u64,
+            Category::Tables,
+            cuteafd_core::RHT128_SIGN_TABLES_OWNER,
+        );
         add(
             "rings",
-            slots * rank_geometry.active_state_per_sequence_bytes,
+            slots * (rank_geometry.active_state_per_sequence_bytes - staged),
             Category::Kv,
             "sliding append rings",
         );

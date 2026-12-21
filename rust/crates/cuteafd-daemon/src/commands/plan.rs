@@ -3642,7 +3642,10 @@ mod tests {
         assert_eq!(formats(&[]).unwrap(), GLIMMER_DEFAULT_KV);
         assert_eq!(formats(&[("GQA_KV_CACHE", "i8"), ("SWA_KV_CACHE", "fp8")]).unwrap(),
             MuseKvFormats { full: I8, sliding: Fp8 });
-        assert!(formats(&[("GQA_KV_CACHE", "i4")]).is_err());
+        for full in ["i8:i4", "i4", "i8:i4m", "i4m", "i8:i4mr", "i4mr"] {
+            assert_eq!(formats(&[("GQA_KV_CACHE", full)]).unwrap().full.label(), full);
+            assert!(formats(&[("SWA_KV_CACHE", full)]).is_err());
+        }
         assert!(formats(&[("DRAFT_KV_CACHE", "fp8")]).is_err());
         let crate::cli::Commands::ServeMuseGlimmer(serve) = crate::cli::Cli::try_parse_from([
             "cuteafd", "serve-muse-glimmer", "--snapshot", "/model", "--native-lib", "/native.so",

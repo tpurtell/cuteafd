@@ -24,8 +24,17 @@ struct Batch {
   float eps, post_eps, q_scale, multiplier, cap;
   int record_bytes;
   float inv_freq[D / 2];
+  B* staged;
+  const uint32_t *k_signs, *v_signs;
+  uint64_t slot_elements;
 };
-static_assert(sizeof(Row) == 24 && sizeof(Batch) == 320);
+static_assert(sizeof(Row) == 24 && sizeof(Batch) == 352);
+
+__device__ float maximum(float x) {
+  for (int i = 16; i; i >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, i));
+  return x;
+}
+#include "kv.cuh"
 
 constexpr int record_stride(int format, int kv_heads) {
   int heads = 2 * kv_heads;
@@ -33,7 +42,8 @@ constexpr int record_stride(int format, int kv_heads) {
     case 0: return heads * D * sizeof(B);
     case 1: return (heads * (D + sizeof(float)) + 15) & ~15;
     case 2: return cuteafd::draft_kv::IntPlane<D, 8>::record_bytes(heads);
-    case 3: return cuteafd::draft_kv::IntPlane<D, 4>::record_bytes(heads);
+    case 3: case 5: case 7: return IntRow(kv_heads,false,false).stride;
+    case 4: case 6: case 8: return IntRow(kv_heads,true,false).stride;
     default: return 0;
   }
 }
@@ -60,7 +70,7 @@ __device__ float inv_rms(const B* x, int n, float eps) {
   return rsqrtf(s / n + eps);
 }
 
-enum Op { Embed, Pre, PostAdd, Final, Attention, SwiGLU, Logits };
+enum Op { Embed, Pre, PostAdd, Final, Attention, SwiGLU, Logits, Seal };
 
 __global__ void norm(Batch b, int op, const B* x, const B* w, B* y) {
   int r = blockIdx.x;
@@ -90,14 +100,12 @@ __device__ size_t record(Batch b, Row row, unsigned p) {
   return b.window ? size_t(row.slot) * b.ring + p % b.ring :
     size_t(b.pages[row.page_offset + p / 64]) * 64 + p % 64;
 }
-__device__ float maximum(float x) {
-  for (int i = 16; i; i >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, i));
-  return x;
-}
 template<int format>
-__device__ void store(Batch b, void* pool, size_t at, int head, float value) {
+__device__ void store(Batch b, Row row, void* pool, size_t at, int head, float value) {
   int i = threadIdx.x;
-  if constexpr (format == 2 || format == 3) {
+  if constexpr (format >= 3) {
+    write_row<format>(b,row,pool,at,head,value);
+  } else if constexpr (format == 2) {
     // K1 row records with uniform precision are exactly a single plane
     // with twice as many heads, K heads first, then V heads.
     __shared__ float values[D];
@@ -105,7 +113,7 @@ __device__ void store(Batch b, void* pool, size_t at, int head, float value) {
     __syncthreads();
     if (i < 32) {
       const float lane[4] = {values[i], values[i+32], values[i+64], values[i+96]};
-      cuteafd::draft_kv::store_int<D, format == 2 ? 8 : 4>(pool, at, head, 2*b.kv_heads, lane);
+      cuteafd::draft_kv::store_int<D, 8>(pool, at, head, 2*b.kv_heads, lane);
     }
     __syncthreads();
   } else if constexpr (format == 1) {
@@ -127,15 +135,17 @@ __device__ void store(Batch b, void* pool, size_t at, int head, float value) {
 }
 template<int format>
 __device__ float load(Batch b, const void* pool, size_t at, int head, int i) {
-  if constexpr (format == 2 || format == 3) {
-    using Layout = cuteafd::draft_kv::IntPlane<D, format == 2 ? 8 : 4>;
+  if constexpr (format >= 3) {
+    return read_row<format>(b,pool,at,head,i);
+  } else if constexpr (format == 2) {
+    using Layout = cuteafd::draft_kv::IntPlane<D, 8>;
     int heads = b.kv_heads * 2;
     auto ptr = static_cast<const uint8_t*>(pool) + at * Layout::record_bytes(heads);
     int group = head * 2 + i / 64;
     float scale = float(reinterpret_cast<const __half*>(ptr + Layout::scales_offset(heads))[group]);
-    int code = format == 2 ? ptr[head * D + i] : (ptr[(head * D + i)/2] >> (4*(i%2))) & 15;
+    int code = ptr[head * D + i];
     auto zp = ptr + Layout::zps_offset(heads);
-    int zero = format == 2 ? zp[group] : (zp[group/2] >> (4*(group%2))) & 15;
+    int zero = zp[group];
     return float(B(float(code - zero) * scale));
   }
   if constexpr (format == 1) {
@@ -167,11 +177,14 @@ __global__ void prepare(Batch b, B* q, const B* k, const B* v, void* pool) {
   }
   // Every thread has read its partner before any in-place query store.
   __syncthreads();
+  if constexpr (format == 7) a = rotate_head(a, b.k_signs);
   if (query) q[base + i] = B(a);
   else {
     auto at = record(b, row, row.position);
-    store<format>(b, pool, at, h, a);
-    store<format>(b, pool, at, h + b.kv_heads, float(v[base + i]));
+    float value = float(v[base + i]);
+    if constexpr (rotated<format>) value = rotate_head(value, b.v_signs);
+    store<format>(b, row, pool, at, h, a);
+    store<format>(b, row, pool, at, h + b.kv_heads, value);
   }
 }
 
@@ -201,10 +214,18 @@ __global__ void attend(Batch b, const B* q, B* gate, const void* pool) {
       accum[j/32] = accum[j/32] * old + w * load<format>(b, pool, at, h/16 + b.kv_heads, i+j);
     m = next;
   }
+  for (float& v : accum) v = float(B(v / denom));
+  if constexpr (rotated<format>) transform<true>(accum,b.v_signs);
   for (int j = 0; j < D; j += 32) {
     B sigmoid = B(1.f / (1.f + expf(-float(gate[base+j]))));
-    gate[base+j] = B(float(B(accum[j/32] / denom)) * float(sigmoid));
+    gate[base+j] = B(accum[j/32] * float(sigmoid));
   }
+}
+
+template<int F>
+void launch(Batch b, dim3 prep, dim3 attn, B* q, const B* k, B* v, B* gate, void* pool, cudaStream_t stream) {
+  prepare<F><<<prep,D,0,stream>>>(b, q, k, v, pool);
+  attend<F><<<attn,32,0,stream>>>(b, q, gate, pool);
 }
 
 __global__ void swiglu(B* gate, const B* up, int n) {
@@ -224,7 +245,7 @@ __global__ void finish(Batch b, float* logits, int n) {
 }
 } // namespace
 
-extern "C" int cuteafd_glimmer_text_v2(const Batch* batch, int op, B* x, const B* w,
+extern "C" int cuteafd_glimmer_text_v3(const Batch* batch, int op, B* x, const B* w,
                                     B* y, B* gate, void* pool, cudaStream_t stream) {
   if (!batch || !x || batch->count <= 0 || batch->count > 8192 ||
       (batch->kv_heads != 1 && batch->kv_heads != 2)) return int(cudaErrorInvalidValue);
@@ -237,20 +258,31 @@ extern "C" int cuteafd_glimmer_text_v2(const Batch* batch, int op, B* x, const B
     case Attention: {
       if (b.record_bytes <= 0 || b.record_bytes != record_stride(b.format, b.kv_heads))
         return int(cudaErrorInvalidValue);
+      if ((b.format >= 3 && b.window) ||
+          (b.format >= 5 && (!b.staged || !b.slot_elements)) ||
+          (b.format >= 7 && !b.v_signs) || (b.format == 7 && !b.k_signs))
+        return int(cudaErrorInvalidValue);
       dim3 prep(17 * b.kv_heads, b.count), attn(16 * b.kv_heads, b.count);
-      if (b.format == 2) {
-        prepare<2><<<prep,D,0,stream>>>(b, x, w, y, pool);
-        attend<2><<<attn,32,0,stream>>>(b, x, gate, pool);
-      } else if (b.format == 3) {
-        prepare<3><<<prep,D,0,stream>>>(b, x, w, y, pool);
-        attend<3><<<attn,32,0,stream>>>(b, x, gate, pool);
-      } else if (b.format == 1) {
-        prepare<1><<<prep,D,0,stream>>>(b, x, w, y, pool);
-        attend<1><<<attn,32,0,stream>>>(b, x, gate, pool);
-      } else {
-        prepare<0><<<prep,D,0,stream>>>(b, x, w, y, pool);
-        attend<0><<<attn,32,0,stream>>>(b, x, gate, pool);
+      switch (b.format) {
+        case 0: launch<0>(b, prep, attn, x, w, y, gate, pool, stream); break;
+        case 1: launch<1>(b, prep, attn, x, w, y, gate, pool, stream); break;
+        case 2: launch<2>(b, prep, attn, x, w, y, gate, pool, stream); break;
+        case 3: launch<3>(b, prep, attn, x, w, y, gate, pool, stream); break;
+        case 4: launch<4>(b, prep, attn, x, w, y, gate, pool, stream); break;
+        case 5: launch<5>(b, prep, attn, x, w, y, gate, pool, stream); break;
+        case 6: launch<6>(b, prep, attn, x, w, y, gate, pool, stream); break;
+        case 7: launch<7>(b, prep, attn, x, w, y, gate, pool, stream); break;
+        case 8: launch<8>(b, prep, attn, x, w, y, gate, pool, stream); break;
       }
+      break;
+    }
+    case Seal: {
+      if (b.format < 5 || b.format > 8 || !pool ||
+          b.record_bytes != record_stride(b.format,b.kv_heads)) return int(cudaErrorInvalidValue);
+      if (b.format == 6 || b.format == 8)
+        seal_page<true><<<dim3(b.kv_heads,4),D,0,stream>>>(b.kv_heads,x,static_cast<uint8_t*>(pool));
+      else
+        seal_page<false><<<dim3(2*b.kv_heads,4),D,0,stream>>>(b.kv_heads,x,static_cast<uint8_t*>(pool));
       break;
     }
     case SwiGLU:

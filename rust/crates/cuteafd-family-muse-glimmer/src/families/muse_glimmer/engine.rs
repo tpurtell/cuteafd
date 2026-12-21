@@ -11,6 +11,7 @@ use crate::shared::{
         device::{Allocation, Device, Event, Stream},
         Tag,
     },
+    rht128::Rht128SignArena,
 };
 use anyhow::{ensure, Result};
 use cuteafd_core::GqaRowServingLayout as Format;
@@ -32,14 +33,18 @@ static INV_FREQ: std::sync::LazyLock<[f32; 64]> = std::sync::LazyLock::new(|| {
     std::array::from_fn(|i| 1.0 / Config::ROPE_THETA.powf((2 * i) as f32 / 128.0))
 });
 
-fn format_id(format: Format) -> Result<i32> {
-    Ok(match format {
+fn format_id(format: Format) -> i32 {
+    match format {
         Format::Bf16 => 0,
         Format::Fp8 => 1,
         Format::I8 => 2,
         Format::I4 => 3,
-        _ => anyhow::bail!("Glimmer cache does not implement {}", format.label()),
-    })
+        Format::I8I4 => 4,
+        Format::I4m => 5,
+        Format::I8I4m => 6,
+        Format::I4mr => 7,
+        Format::I8I4mr => 8,
+    }
 }
 
 pub(super) fn view(b: Buffer, offset: usize, bytes: usize) -> Result<Buffer> {
@@ -56,6 +61,8 @@ pub(super) fn view(b: Buffer, offset: usize, bytes: usize) -> Result<Buffer> {
 
 pub struct Kv<'a> {
     pub pool: Rc<Allocation<'a>>,
+    pub staging: Option<Allocation<'a>>,
+    signs: Rht128SignArena<'a>,
     pub rings: Allocation<'a>,
     pub layers: Vec<Buffer>,
     pub layout: KvLayout,
@@ -78,8 +85,6 @@ impl<'a> Kv<'a> {
             pages > 0 && slots > 0,
             "Glimmer needs page and slot capacity"
         );
-        format_id(formats.full)?;
-        format_id(formats.sliding)?;
         let layout = KvLayout::new(cfg, ranks, formats, width as u64)?;
         let full = usize::try_from(
             layout
@@ -114,6 +119,17 @@ impl<'a> Kv<'a> {
             bytes(ring, cfg.num_hidden_layers - count)?,
             Tag::kv("glimmer/rings"),
         )?;
+        let staging = layout
+            .open_page
+            .map(|segment| {
+                Allocation::new(
+                    device,
+                    bytes(slots, segment.bytes())?,
+                    Tag::kv("glimmer/open"),
+                )
+            })
+            .transpose()?;
+        let signs = Rht128SignArena::load(device, layout.signs.clone())?;
         let mut layers = Vec::new();
         let (mut a, mut b) = (0, 0);
         for &layer in &cfg.layer_types {
@@ -130,6 +146,8 @@ impl<'a> Kv<'a> {
         Ok(Self {
             pool,
             rings,
+            staging,
+            signs,
             layers,
             layout,
             formats,
@@ -194,6 +212,23 @@ fn metadata(
         "Glimmer page out of range"
     );
     Ok((rows, table))
+}
+
+/// Relative ranges into one prefill strip and the physical page (if any)
+/// to seal immediately after attending the range. A restored strip may
+/// complete its first page with just one row.
+fn page_pieces<'a>(
+    rows: &'a [StepRow<'_>],
+) -> impl Iterator<Item = (std::ops::Range<usize>, Option<(usize, u32)>)> + 'a {
+    let start = rows[0].position;
+    crate::shared::bms_seal::append_pieces(start..start + rows.len(), true).map(move |piece| {
+        let end = piece.end - start;
+        let seal = (piece.end % 64 == 0).then(|| {
+            let last = &rows[end - 1];
+            (last.slot, last.pages[last.position / 64])
+        });
+        (piece.start - start..end, seal)
+    })
 }
 
 pub struct Rank<'a> {
@@ -338,7 +373,26 @@ impl<'a> Rank<'a> {
     fn batch(&self, layer: usize) -> Result<Batch> {
         let c = &self.cfg;
         let sliding = c.layer_types[layer] == Layer::SlidingAttention;
+        let signs = self.kv.signs.layer_ptrs(layer)?;
+        let (staged, slot_elements) = match (&self.kv.staging, self.kv.layout.open_page) {
+            (Some(arena), Some(segment)) if !sliding => {
+                let ordinal = c.layer_types[..layer]
+                    .iter()
+                    .filter(|&&v| v == Layer::FullAttention)
+                    .count();
+                let bytes = segment.bytes() / segment.layers;
+                (
+                    view(arena.buffer, ordinal * bytes, bytes)?.ptr,
+                    (segment.bytes() / 2) as u64,
+                )
+            }
+            _ => (null_mut(), 0),
+        };
         Ok(Batch {
+            staged,
+            slot_elements,
+            k_signs: signs.k_signs.unwrap_or(0) as *const u32,
+            v_signs: signs.v_signs.unwrap_or(0) as *const u32,
             rows: self.rows.buffer.ptr.cast(),
             pages: self.table.buffer.ptr.cast(),
             count: self.width as i32,
@@ -349,7 +403,7 @@ impl<'a> Rank<'a> {
                 self.kv.formats.sliding
             } else {
                 self.kv.formats.full
-            })?,
+            }),
             record_bytes: if sliding {
                 self.kv.layout.sliding_record_bytes
             } else {
@@ -365,7 +419,33 @@ impl<'a> Rank<'a> {
         })
     }
 
-    fn section(&self, key: Key) -> Result<()> {
+    fn seal(&self, layer: usize, slot: usize, page: u32) -> Result<()> {
+        let b = self.batch(layer)?;
+        ensure!(
+            !b.staged.is_null() && slot < self.kv.slots && (page as usize) < self.kv.pages,
+            "invalid Glimmer seal"
+        );
+        let src = b
+            .staged
+            .wrapping_byte_add(slot * b.slot_elements as usize * 2);
+        let bytes = self.kv.layout.page_bytes as usize;
+        let dst = view(self.kv.layers[layer], page as usize * bytes, bytes)?;
+        // SAFETY: validated private page and staged layer, both on the lane stream.
+        unsafe {
+            self.stream.device.library.glimmer_text(
+                &b,
+                Op::Seal,
+                src,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                dst.ptr,
+                self.stream.raw,
+            )
+        }
+    }
+
+    fn section(&self, key: Key, prefill: &[StepRow<'_>]) -> Result<()> {
         let lib = self.stream.device.library;
         let stream = self.stream.raw;
         let layer = match key {
@@ -502,20 +582,39 @@ impl<'a> Rank<'a> {
             ] {
                 project(name, norm, out, H, n)?;
             }
-            // SAFETY: unique writes follow validated positions; each record is
-            // in this layer's admitted ring or page pool, and gate becomes output.
-            unsafe {
-                lib.glimmer_text(
-                    &b,
-                    Op::Attention,
-                    query.ptr,
-                    key.ptr,
-                    value.ptr,
-                    gate.ptr,
-                    self.kv.layers[layer].ptr,
-                    stream,
-                )?
+            let attention = |start: usize, count: usize| {
+                let mut part = b;
+                part.rows = b.rows.wrapping_add(start);
+                part.count = count.try_into()?;
+                let offset = |buf: Buffer, n| buf.ptr.wrapping_byte_add(start * n * 2);
+                // SAFETY: each piece is within the projected width. Positions
+                // name private records, and gate becomes this piece's output.
+                unsafe {
+                    lib.glimmer_text(
+                        &part,
+                        Op::Attention,
+                        offset(query, q),
+                        offset(key, k),
+                        offset(value, k),
+                        offset(gate, q),
+                        self.kv.layers[layer].ptr,
+                        stream,
+                    )
+                }
             };
+            if !b.staged.is_null() && !prefill.is_empty() {
+                // Keep every query on its open K1 page. Process this single
+                // sequence one page at a time, sealing before any subsequent
+                // query reads it. No launch-row scratch or extra projections.
+                for (piece, seal) in page_pieces(prefill) {
+                    attention(piece.start, piece.len())?;
+                    if let Some((slot, page)) = seal {
+                        self.seal(layer, slot, page)?;
+                    }
+                }
+            } else {
+                attention(0, self.width)?;
+            }
             project("self_attn.o", gate, delta, q, H)
         } else {
             let i = self.cfg.intermediate_size / self.ranks;
@@ -650,25 +749,51 @@ impl<'a> Engine<'a> {
             let r = &self.ranks[0];
             return r.stream.device.run(|| {
                 r.graphs.run(&r.stream, cycle, capture, Key::Whole, || {
-                    sections(layers).try_for_each(|key| r.section(key))
+                    sections(layers).try_for_each(|key| r.section(key, &[]))
                 })
             });
         }
         for key in sections(layers) {
-            self.dispatch(key, cycle, capture)?;
+            self.dispatch(key, cycle, capture, &[])?;
         }
         Ok(())
     }
 
-    pub(super) fn dispatch(&mut self, key: Key, cycle: Cycle, capture: bool) -> Result<()> {
+    pub(super) fn dispatch(
+        &mut self,
+        key: Key,
+        cycle: Cycle,
+        capture: bool,
+        prefill: &[StepRow<'_>],
+    ) -> Result<()> {
         for r in &self.ranks {
             r.stream.device.run(|| {
                 r.graphs
-                    .run(&r.stream, cycle, capture, key, || r.section(key))
+                    .run(&r.stream, cycle, capture, key, || r.section(key, prefill))
             })?;
         }
         if self.ranks.len() == 2 {
             self.exchange(key)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn seal_committed(&self, seals: &[crate::shared::bms_seal::BmsSeal]) -> Result<()> {
+        for r in &self.ranks {
+            r.stream.device.run(|| {
+                for seal in seals {
+                    ensure!(
+                        seal.row == 0 && seal.start == crate::shared::bms_seal::FROM_STAGING,
+                        "invalid Glimmer commit seal"
+                    );
+                    for (i, kind) in r.cfg.layer_types.iter().enumerate() {
+                        if *kind == Layer::FullAttention {
+                            r.seal(i, seal.slot.try_into()?, seal.unit)?;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -780,6 +905,32 @@ mod tests {
         assert!(metadata(&[row], 0, 128, 1, 10, 192).is_err());
         Ok(())
     }
+    #[test]
+    fn restored_prefill_seals_after_last_open_query() {
+        let pages = [11, 2, 25];
+        let rows = (63..191)
+            .map(|position| StepRow {
+                token: 7,
+                position,
+                slot: 3,
+                pages: &pages,
+                media: None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            page_pieces(&rows).collect::<Vec<_>>(),
+            vec![
+                (0..1, Some((3, 11))),
+                (1..65, Some((3, 2))),
+                (65..128, None)
+            ]
+        );
+        assert_eq!(
+            page_pieces(&rows[1..65]).collect::<Vec<_>>(),
+            vec![(0..64, Some((3, 2)))]
+        );
+    }
+
     #[test]
     fn interleaved_slots_wrap_without_overwriting_the_visible_window() -> Result<()> {
         for width in [64, 128] {
