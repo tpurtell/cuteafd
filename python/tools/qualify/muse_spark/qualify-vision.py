@@ -66,9 +66,11 @@ def pack_spec(cfg, tensors, max_tokens=4096):
                            merge_size=2, pos_emb_height=32, pos_emb_width=32).items():
         if vision[name] != want:
             raise ValueError(f"unsupported Muse {name}={vision[name]}")
-    if cfg["text_config"]["hidden_size"] != 8192 or not 1 <= max_tokens <= 4096:
+    glimmer = cfg.get("model_type") == "muse_glimmer"
+    width = 6656 if glimmer else 8192
+    if cfg["text_config"]["hidden_size"] != width or not 1 <= max_tokens <= 4096:
         raise ValueError("unsupported Muse LM width/capacity")
-    spec = Spec(abi_version=2, reserved=5, max_tokens=max_tokens, output_width=8192,
+    spec = Spec(abi_version=2, reserved=5, max_tokens=max_tokens, output_width=width, geometry_reserved=int(glimmer),
                 hidden=1536, depth=50, heads=16, kv_heads=16, head_dim=96,
                 intermediate=8960, patch_size=14, merger_width=6144,
                 norm_eps=feature_norm_eps(cfg))
@@ -120,7 +122,7 @@ def pack_spec(cfg, tensors, max_tokens=4096):
     spec.merger_norm_bias = put(base + "ln_post.bias", [1536])
     spec.merger_fc1 = put("model.vision_adapter.fc1.weight", [4096, 6144])
     spec.merger_fc2 = put("model.vision_adapter.fc2.weight", [4096, 4096])
-    spec.merger_extra[2] = put("model.vision_projection.weight", [8192, 4096])
+    spec.merger_extra[2] = put("model.vision_projection.weight", [width, 4096])
     if used != tensors.keys():
         raise ValueError(f"unaccounted Muse vision tensors {tensors.keys() - used}")
     chunks.append(bytes((-size) % 256))
@@ -317,6 +319,39 @@ def tail_replay_metrics(stages, bf16, fp32):
     return result
 
 
+class MediaTags(C.Structure):
+    _fields_ = [("weight_kind", C.c_uint32), ("weight_owner", C.c_char_p),
+                ("workspace_kind", C.c_uint32), ("workspace_owner", C.c_char_p)]
+
+
+def create_owner(lib, check, spec):
+    required, owner = Ledger(), C.c_void_p()
+    check(lib.cuteafd_vision_required(C.byref(spec), C.byref(required)))
+    tags = MediaTags(1, b"vision/muse-oracle/weights", 9, b"vision/muse-oracle/workspace")
+    admitted = required.weights + required.scratch + required.blas_workspace
+    status = lib.cuteafd_vision_create(C.byref(spec), 0, admitted, C.byref(tags), C.byref(owner))
+    if status and owner.value:
+        check(lib.cuteafd_vision_destroy(owner))
+    check(status)
+    return required, owner
+
+
+def native_api(library):
+    lib = C.CDLL(str(library))
+    lib.cuteafd_vision_required.argtypes = [C.POINTER(Spec), C.POINTER(Ledger)]
+    lib.cuteafd_vision_create.argtypes = [C.POINTER(Spec), C.c_int32, C.c_uint64, C.POINTER(MediaTags), C.POINTER(C.c_void_p)]
+    lib.cuteafd_vision_upload.argtypes = [C.c_void_p, C.c_uint64, C.c_void_p, C.c_uint64]
+    lib.cuteafd_vision_encode.argtypes = [C.c_void_p, C.c_void_p, C.c_uint64, C.c_void_p, C.c_int32, C.c_int32, C.c_void_p, C.c_uint64, OBSERVER, C.c_void_p]
+    lib.cuteafd_vision_get_ledger.argtypes = [C.c_void_p, C.POINTER(Ledger)]
+    lib.cuteafd_vision_destroy.argtypes = [C.c_void_p]
+    cudart = C.CDLL("libcudart.so")
+    cudart.cudaMemcpy.argtypes = [C.c_void_p, C.c_void_p, C.c_size_t, C.c_int]
+    def check(status):
+        if status:
+            raise RuntimeError(f"native vision status {status}")
+    return lib, cudart, check
+
+
 def run(args):
     import torch
     from PIL import Image
@@ -332,21 +367,8 @@ def run(args):
         raise AssertionError("native upload inverse frequencies differ from official FP32 metadata")
     bf16_rope_dtypes = rope_dtypes(modules)
     del tensors
-    lib = C.CDLL(str(args.library))
-    lib.cuteafd_vision_required.argtypes = [C.POINTER(Spec), C.POINTER(Ledger)]
-    lib.cuteafd_vision_create.argtypes = [C.POINTER(Spec), C.c_int32, C.c_uint64, C.POINTER(C.c_void_p)]
-    lib.cuteafd_vision_upload.argtypes = [C.c_void_p, C.c_uint64, C.c_void_p, C.c_uint64]
-    lib.cuteafd_vision_encode.argtypes = [C.c_void_p, C.c_void_p, C.c_uint64, C.c_void_p, C.c_int32, C.c_int32, C.c_void_p, C.c_uint64, OBSERVER, C.c_void_p]
-    lib.cuteafd_vision_get_ledger.argtypes = [C.c_void_p, C.POINTER(Ledger)]
-    lib.cuteafd_vision_destroy.argtypes = [C.c_void_p]
-    cudart = C.CDLL("libcudart.so")
-    cudart.cudaMemcpy.argtypes = [C.c_void_p, C.c_void_p, C.c_size_t, C.c_int]
-    def check(status):
-        if status:
-            raise RuntimeError(f"native vision status {status}")
-    required, owner = Ledger(), C.c_void_p()
-    check(lib.cuteafd_vision_required(C.byref(spec), C.byref(required)))
-    check(lib.cuteafd_vision_create(C.byref(spec), 0, required.weights + required.scratch + required.blas_workspace, C.byref(owner)))
+    lib, cudart, check = native_api(args.library)
+    required, owner = create_owner(lib, check, spec)
     result = dict(device=torch.cuda.get_device_name(0), ledger=required.as_dict(), images={},
         inverse_frequencies_exact=inverse_frequencies_exact,
         precision=dict(fp32_weights="checkpoint BF16 upcast", tf32=False,
