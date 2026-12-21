@@ -5,6 +5,7 @@ mod glm_flash;
 pub mod encoder;
 pub mod kimi;
 mod muse;
+pub mod muse_media;
 pub mod perception;
 mod minimax;
 mod hy4;

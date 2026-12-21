@@ -20,7 +20,7 @@ fn checkpoint_tower_and_markers() -> Result<()> {
     );
     assert_eq!(spec.native.norm_eps, 1e-5);
     assert_eq!(spec.native.inv_freq + 24 * 4, spec.native.weight_bytes);
-    assert_eq!(binding.image, 200092);
+    assert_eq!(binding.image_markers.placeholder, 200092);
     assert_eq!(binding.video, 200091);
     Ok(())
 }
