@@ -228,7 +228,7 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
                 projections
                     .remove(&device.id)
                     .context("missing Glimmer projection inventory")?,
-                width,
+                width.max(prefill),
             )
         })?;
         let kv = Kv::new(
@@ -249,6 +249,7 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
             world,
             plan.request.context.maximum as usize,
             policies[rank].bytes,
+            prefill,
         )?;
         decode_graph::device::set_reserve_policy(device.id, policies[rank])?;
         ranks.push(r);
@@ -273,6 +274,7 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
         admitted.marks as usize,
         plan.served_context() as usize,
         prefill,
+        args.prefill_packing,
     );
     serve::schedule(args, requests, &backend, ready)
 }

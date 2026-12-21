@@ -82,6 +82,10 @@ Resized frame pairs share the 64 MiB decoded request limit with images.
 Select `VISION=rtx:0` explicitly or use `VISION=off` for text only.
 Audio and speculative drafting resolve to off. Prefix snapshots and host
 offload use `PREFIX_CACHE_ENTRIES` and `HOST_CACHE_BYTES` (both `auto`).
+Glimmer runs one prefill wave of up to 4,096 rows. Sliding attention appends
+at most `DECODE_ROWS` rows at a time. `PREFILL_PACKING=unrestricted` (default)
+combines short prompts in a unit. Use `PREFILL_PACKING=exact` to prefill each
+prompt separately.
 Hardware qualification is pending. The Muse column in the release tables
 refers to Muse Spark.
 

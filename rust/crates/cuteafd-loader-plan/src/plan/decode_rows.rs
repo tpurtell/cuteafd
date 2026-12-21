@@ -165,9 +165,7 @@ pub fn resolve_support(family: &str, support: DecodeRowSupport, request: DecodeR
             ),
         });
     }
-    // Glimmer also uses the lane for prefill. An explicit 128-row lane is
-    // useful at concurrency 16 without a drafter, despite a verify ceiling of 64.
-    if family != "muse_glimmer" && u64::from(rows) > ceiling {
+    if u64::from(rows) > ceiling {
         return Err(PlanError::InvalidOption {
             option: "--decode-rows",
             reason: format!(

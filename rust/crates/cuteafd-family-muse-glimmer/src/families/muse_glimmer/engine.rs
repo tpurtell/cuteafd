@@ -247,6 +247,7 @@ pub struct Rank<'a> {
     rank: usize,
     ranks: usize,
     width: usize,
+    capacity: usize,
     context: usize,
     cfg: Rc<Config>,
 }
@@ -261,6 +262,7 @@ impl<'a> Rank<'a> {
         ranks: usize,
         context: usize,
         reserve: u64,
+        prefill: usize,
     ) -> Result<Self> {
         let width = kv.layout.ring.step as usize;
         ensure!(
@@ -274,18 +276,21 @@ impl<'a> Rank<'a> {
         let graphs = Graphs::new(&stream, reserve)?;
         let event = Event::new(device)?;
         let alloc = |bytes, name| Allocation::new(device, bytes, Tag::workspace(name));
+        let capacity = width.max(prefill);
         let work = alloc(
-            2 * width * (3 * H + 2 * cfg.intermediate_size / ranks),
+            2 * capacity * (3 * H + 2 * cfg.intermediate_size / ranks),
             "glimmer/lane",
         )?;
-        let rows = alloc(width * size_of::<Row>(), "glimmer/rows")?;
+        let rows = alloc(capacity * size_of::<Row>(), "glimmer/rows")?;
         let table = alloc(kv.slots * context.div_ceil(64) * 4, "glimmer/pages")?;
-        let partial = alloc(width * V * 4 / ranks, "glimmer/logits")?;
+        // TP reductions reuse the logits shard before vocabulary projection.
+        let reduction = if ranks == 2 { capacity * H * 4 } else { 0 };
+        let partial = alloc(reduction.max(width * V * 4 / ranks), "glimmer/logits")?;
         let gathered = (ranks == 2 && rank == 0)
             .then(|| alloc(width * V * 4, "glimmer/gather"))
             .transpose()?;
         let peer = (ranks == 2)
-            .then(|| alloc(width * H * 2, "glimmer/peer"))
+            .then(|| alloc(capacity * H * 2, "glimmer/peer"))
             .transpose()?;
         // No pinned staging creation inside a live step or a peer wait.
         device.run(|| {
@@ -293,7 +298,7 @@ impl<'a> Rank<'a> {
             for dst in [
                 rows.buffer,
                 table.buffer,
-                view(work.buffer, width * H * 2, width * H * 2)?,
+                view(work.buffer, capacity * H * 2, capacity * H * 2)?,
             ] {
                 unsafe {
                     device.library.reserve_h2d_ordered(dst, stream.raw)?;
@@ -316,16 +321,18 @@ impl<'a> Rank<'a> {
             rank,
             ranks,
             width,
+            capacity,
             context,
             cfg,
         })
     }
 
-    pub(super) fn upload(&self, input: &[StepRow<'_>]) -> Result<()> {
+    pub(super) fn upload(&self, input: &[StepRow<'_>], count: usize) -> Result<()> {
+        ensure!(count <= self.capacity, "Glimmer upload exceeds lane");
         let (mut rows, table) = metadata(
             input,
             self.rank,
-            self.width,
+            count,
             self.kv.slots,
             self.kv.pages,
             self.context,
@@ -368,7 +375,11 @@ impl<'a> Rank<'a> {
     }
 
     fn plane(&self, start: usize, n: usize) -> Result<Buffer> {
-        view(self.work.buffer, start * self.width * 2, n * self.width * 2)
+        view(
+            self.work.buffer,
+            start * self.capacity * 2,
+            n * self.capacity * 2,
+        )
     }
     fn batch(&self, layer: usize) -> Result<Batch> {
         let c = &self.cfg;
@@ -445,7 +456,7 @@ impl<'a> Rank<'a> {
         }
     }
 
-    fn section(&self, key: Key, prefill: &[StepRow<'_>]) -> Result<()> {
+    fn section(&self, key: Key, prefill: &[StepRow<'_>], heads: &[usize]) -> Result<()> {
         let lib = self.stream.device.library;
         let stream = self.stream.raw;
         let layer = match key {
@@ -453,7 +464,13 @@ impl<'a> Rank<'a> {
             Key::Head => self.cfg.num_hidden_layers,
             Key::Whole => unreachable!(),
         };
-        let b = self.batch(layer.min(self.cfg.num_hidden_layers - 1))?;
+        let count = if prefill.is_empty() {
+            self.width
+        } else {
+            prefill.len()
+        };
+        let mut b = self.batch(layer.min(self.cfg.num_hidden_layers - 1))?;
+        b.count = count.try_into()?;
         let hidden = self.plane(0, H)?;
         let norm = self.plane(H, H)?;
         let delta = self.plane(2 * H, H)?;
@@ -498,9 +515,9 @@ impl<'a> Rank<'a> {
                 };
                 self.weights.reduce(
                     &format!("model.language_model.layers.{idx}.{projection}"),
-                    self.width,
+                    count,
                     inputs,
-                    view(self.partial.buffer, 0, self.width * H * 4)?,
+                    view(self.partial.buffer, 0, count * H * 4)?,
                     peer.buffer,
                     stream,
                 )?;
@@ -511,22 +528,80 @@ impl<'a> Rank<'a> {
             run(Op::PostAdd, branch.ptr, weight, hidden.ptr)?;
         }
         if key == Key::Head {
-            run(
-                Op::Final,
-                hidden.ptr,
-                self.weights.tensor("model.language_model.norm.weight", H)?,
-                norm.ptr,
-            )?;
+            // Keep logits bounded by decode width. Packed requests select
+            // one terminal hidden row each, in scheduler order.
+            let (source, count) = if prefill.is_empty() {
+                (hidden, count)
+            } else {
+                ensure!(
+                    !heads.is_empty()
+                        && heads.len() <= self.width
+                        && heads.iter().all(|&i| i < count),
+                    "invalid Glimmer head rows"
+                );
+                let bytes = H * 2;
+                if heads.windows(2).all(|w| w[0] + 1 == w[1]) {
+                    (
+                        view(hidden, heads[0] * bytes, heads.len() * bytes)?,
+                        heads.len(),
+                    )
+                } else {
+                    let regions = heads
+                        .iter()
+                        .enumerate()
+                        .map(|(dst, &src)| {
+                            (
+                                delta.ptr.wrapping_byte_add(dst * bytes),
+                                hidden.ptr.wrapping_byte_add(src * bytes).cast_const(),
+                                bytes as u64,
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    for copies in regions.chunks(64) {
+                        // SAFETY: checked indices above, delta is dead after PostAdd.
+                        unsafe { lib.sm_copy_regions(copies, stream)? };
+                    }
+                    (delta, heads.len())
+                }
+            };
+            let mut head_batch = b;
+            head_batch.count = count.try_into()?;
+            let weight = self.weights.tensor("model.language_model.norm.weight", H)?;
+            // SAFETY: selected hidden rows fit the norm plane and logits allocation.
+            unsafe {
+                lib.glimmer_text(
+                    &head_batch,
+                    Op::Final,
+                    source.ptr,
+                    weight,
+                    norm.ptr,
+                    null_mut(),
+                    null_mut(),
+                    stream,
+                )?
+            };
             self.weights.partial(
                 "lm_head",
-                self.width,
+                count,
                 norm,
                 self.partial.buffer,
                 H,
                 V / self.ranks,
                 stream,
             )?;
-            return run(Op::Logits, self.partial.buffer.ptr, null_mut(), null_mut());
+            // SAFETY: same shard and row extent as the head projection.
+            return unsafe {
+                lib.glimmer_text(
+                    &head_batch,
+                    Op::Logits,
+                    self.partial.buffer.ptr,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    stream,
+                )
+            };
         }
         let prefix = format!("model.language_model.layers.{layer}");
         let name = if matches!(key, Key::Attention(_)) {
@@ -545,7 +620,7 @@ impl<'a> Rank<'a> {
             if n == H && self.ranks == 2 {
                 return self.weights.partial(
                     &format!("{prefix}.{stem}_proj"),
-                    self.width,
+                    count,
                     x,
                     self.plane(H, 2 * H)?,
                     k,
@@ -553,15 +628,8 @@ impl<'a> Rank<'a> {
                     stream,
                 );
             }
-            self.weights.project(
-                &format!("{prefix}.{stem}_proj"),
-                self.width,
-                x,
-                y,
-                k,
-                n,
-                stream,
-            )
+            self.weights
+                .project(&format!("{prefix}.{stem}_proj"), count, x, y, k, n, stream)
         };
         let start = 3 * H;
         if matches!(key, Key::Attention(_)) {
@@ -599,17 +667,25 @@ impl<'a> Rank<'a> {
                 }
             };
             if !b.staged.is_null() && !prefill.is_empty() {
-                // Keep every query on its open K1 page. Process this single
-                // sequence one page at a time, sealing before any subsequent
-                // query reads it. No launch-row scratch or extra projections.
-                for (piece, seal) in page_pieces(prefill) {
-                    attention(piece.start, piece.len())?;
-                    if let Some((slot, page)) = seal {
-                        self.seal(layer, slot, page)?;
+                // A pack can contain different restored page offsets.
+                let mut offset = 0;
+                for member in prefill.chunk_by(|a, b| a.slot == b.slot) {
+                    for (piece, seal) in page_pieces(member) {
+                        attention(offset + piece.start, piece.len())?;
+                        if let Some((slot, page)) = seal {
+                            self.seal(layer, slot, page)?;
+                        }
                     }
+                    offset += member.len();
+                }
+            } else if b.window != 0 {
+                // The append precedes attention on the same stream. No later
+                // strip can overwrite an earlier query's visible window.
+                for strip in sliding_strips(count, self.width) {
+                    attention(strip.start, strip.len())?;
                 }
             } else {
-                attention(0, self.width)?;
+                attention(0, count)?;
             }
             project("self_attn.o", gate, delta, q, H)
         } else {
@@ -622,6 +698,12 @@ impl<'a> Rank<'a> {
             project("mlp.down", gate, delta, i, H)
         }
     }
+}
+
+fn sliding_strips(count: usize, width: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+    (0..count)
+        .step_by(width)
+        .map(move |start| start..count.min(start + width))
 }
 
 fn sections(n: usize) -> impl Iterator<Item = Key> {
@@ -660,6 +742,7 @@ impl<'a> Engine<'a> {
                 && ranks.iter().enumerate().all(|(i, r)| r.rank == i
                     && r.ranks == ranks.len()
                     && r.width == ranks[0].width
+                    && r.capacity == ranks[0].capacity
                     && r.context == ranks[0].context
                     && r.kv.pages == ranks[0].kv.pages
                     && r.kv.slots == ranks[0].kv.slots
@@ -677,6 +760,9 @@ impl<'a> Engine<'a> {
 
     pub fn width(&self) -> usize {
         self.ranks[0].width
+    }
+    pub fn layers(&self) -> usize {
+        self.ranks[0].cfg.num_hidden_layers
     }
     pub fn context(&self) -> usize {
         self.ranks[0].context
@@ -704,7 +790,7 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
-    fn exchange(&mut self, key: Key) -> Result<()> {
+    fn exchange(&mut self, key: Key, count: usize) -> Result<()> {
         self.join()?;
         for (i, r) in self.ranks.iter().enumerate() {
             let d = r.stream.device;
@@ -715,7 +801,7 @@ impl<'a> Engine<'a> {
                 }
                 let bytes = V * 4 / 2;
                 let mut regions = Vec::new();
-                for row in 0..r.width {
+                for row in 0..count {
                     for rank in &self.ranks {
                         regions.push((
                             self.logits()
@@ -741,7 +827,7 @@ impl<'a> Engine<'a> {
                 // SAFETY: same ordering as the vocabulary gather.
                 d.run(|| unsafe {
                     d.library.sm_copy_regions(
-                        &[(dst.ptr, src.ptr.cast_const(), src.bytes as u64)],
+                        &[(dst.ptr, src.ptr.cast_const(), (count * H * 4) as u64)],
                         r.stream.raw,
                     )
                 })?;
@@ -758,19 +844,19 @@ impl<'a> Engine<'a> {
     }
     fn forward(&mut self, input: &[StepRow<'_>], cycle: Cycle, capture: bool) -> Result<()> {
         for rank in &self.ranks {
-            rank.upload(input)?;
+            rank.upload(input, rank.width)?;
         }
         let layers = self.ranks[0].cfg.num_hidden_layers;
         if self.ranks.len() == 1 {
             let r = &self.ranks[0];
             return r.stream.device.run(|| {
                 r.graphs.run(&r.stream, cycle, capture, Key::Whole, || {
-                    sections(layers).try_for_each(|key| r.section(key, &[]))
+                    sections(layers).try_for_each(|key| r.section(key, &[], &[]))
                 })
             });
         }
         for key in sections(layers) {
-            self.dispatch(key, cycle, capture, &[])?;
+            self.dispatch(key, cycle, capture, &[], &[])?;
         }
         Ok(())
     }
@@ -781,15 +867,24 @@ impl<'a> Engine<'a> {
         cycle: Cycle,
         capture: bool,
         prefill: &[StepRow<'_>],
+        heads: &[usize],
     ) -> Result<()> {
         for r in &self.ranks {
             r.stream.device.run(|| {
-                r.graphs
-                    .run(&r.stream, cycle, capture, key, || r.section(key, prefill))
+                r.graphs.run(&r.stream, cycle, capture, key, || {
+                    r.section(key, prefill, heads)
+                })
             })?;
         }
         if self.ranks.len() == 2 {
-            self.exchange(key)?;
+            let count = if prefill.is_empty() {
+                self.width()
+            } else if key == Key::Head {
+                heads.len()
+            } else {
+                prefill.len()
+            };
+            self.exchange(key, count)?;
         }
         Ok(())
     }
@@ -871,6 +966,24 @@ impl Drop for Engine<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn full_prefill_and_tail_preserve_sliding_history() {
+        for width in [1, 16, 63, 64, 128] {
+            for count in [1, 63, 64, 65, 4095, 4096] {
+                let mut next = 0;
+                for strip in sliding_strips(count, width) {
+                    assert_eq!(strip.start, next);
+                    assert!((1..=width).contains(&strip.len()));
+                    let position = 100_003 + strip.start;
+                    let oldest_visible = position + 1 - 2048;
+                    assert!(position + strip.len() - 1 < oldest_visible + 2048 + width);
+                    next = strip.end;
+                }
+                assert_eq!(next, count);
+            }
+        }
+    }
+
     #[test]
     fn long_rope_matches_vendor_cpu() {
         use sha2::{Digest, Sha256};
