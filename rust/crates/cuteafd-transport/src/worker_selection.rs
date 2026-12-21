@@ -1304,6 +1304,14 @@ pub(crate) fn peer_ring_admission(peer: SocketAddr) -> Option<serde_json::Value>
     }))
 }
 
+/// Cold-path diagnostics. Read the Ready report and its session in one
+/// snapshot, before an endpoint can be released and reused by another worker.
+pub fn peer_ready_snapshot(peer: SocketAddr) -> Option<(Option<u64>, cuteafd_core::ModelAdmissionResponse)> {
+    let seals = seals().lock().ok()?;
+    let seal = seals.get(&peer)?;
+    Some((seal.worker_session_id, seal.admission.clone()?))
+}
+
 /// Returns the sealed `worker_session_id` acknowledged by `peer` during model admission
 /// (`None` if the peer has not been sealed or did not publish a session ID).
 pub fn peer_worker_session_id(peer: SocketAddr) -> Result<Option<u64>> {
@@ -2967,6 +2975,10 @@ mod tests {
                 select_model_admission(peers, &selection, Duration::from_secs(5))?;
                 for (rank, &peer) in peers.iter().enumerate() {
                     let receipt = peer_ring_admission(peer).context("missing sealed ring receipt")?;
+                    let (session, ready) = peer_ready_snapshot(peer).context("missing sealed Ready")?;
+                    assert_eq!(session, peer_worker_session_id(peer)?);
+                    assert_eq!(ready.rank as usize, rank);
+                    assert_eq!(ready.mapped_ring_bytes, clients as u64 * 134217728);
                     assert_eq!(receipt["rank"], rank);
                     assert_eq!(receipt["world"], 6);
                     assert_eq!(receipt["selection"], selection.digest()?);

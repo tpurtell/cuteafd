@@ -1,5 +1,6 @@
 //! Shared golden scoring and binary-reading helpers for `hy4-golden` and `hy4f-golden`.
 use anyhow::{ensure, Context, Result};
+mod spark_census;
 
 use crate::shared::{
     dense_trellis::mul1_prefill::PREFIX,
@@ -138,8 +139,37 @@ pub fn spark_link<'a>(
         family, &backend.exports(), Some(decode_rows as u32), unit as u64, prefill_waves as u64,
     )?;
     let model = ModelAdmission::for_clients(geometry, endpoint, spark_rings(tcp.max_frame_bytes)?, 1, executions)?;
+    let census = (tracing::enabled!(target: "cuteafd::spark_memory", tracing::Level::INFO)
+        && std::env::var("CUTEAFD_GRAPH_CENSUS").is_ok_and(|v| v == "1"))
+        .then(|| model.clone());
     SparkAdmission::plan_view(view, geometry, Some(&catalog), &working, peers.len(), model, None)?
         .select(peers)?;
+    if let Some(model) = census {
+        let plan = spark_census::plan(family, geometry, &catalog, &working, &model, decode_rows as u32);
+        if let Err(error) = &plan {
+            tracing::warn!(target: "cuteafd::spark_memory", family, %error, "golden Spark planner census unavailable");
+        }
+        for &peer in peers {
+            let Some((session, ready)) = cuteafd_transport::worker_selection::peer_ready_snapshot(peer) else {
+                tracing::warn!(target: "cuteafd::spark_memory", family, "missing golden Spark Ready seal");
+                continue;
+            };
+            let rank = ready.rank as usize;
+            let record = serde_json::json!({
+                "family": family, "rank": rank, "world": peers.len(), "worker_session_id": session,
+                "hidden": geometry.hidden, "topk": geometry.topk, "model_admission": model,
+                "rtx_layers": working.rtx_layers, "spark_layers": working.spark_layers,
+                "serving_plan": plan.as_ref().ok().and_then(|rows| rows.get(rank)),
+                "ready": {
+                    "resident_bytes": ready.resident_bytes, "workspace_bytes": ready.runtime.workspace_bytes,
+                    "pinned_workspace_bytes": ready.runtime.pinned_workspace_bytes,
+                    "mapped_ring_bytes": ready.mapped_ring_bytes, "host_exchange_bytes": ready.host_exchange_bytes,
+                    "row_indices_bytes": ready.row_indices_bytes, "allocations": ready.runtime.detail.allocations,
+                },
+            });
+            tracing::info!(target: "cuteafd::spark_memory", %record, "Hy4 golden Spark admission census");
+        }
+    }
     let prefill = PrefillShape { rows: capacity_rows as u64, waves: prefill_waves as u64 };
     let replies = cuteafd_core::spark_reply::requested();
     let links = match geometry {
