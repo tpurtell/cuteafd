@@ -395,6 +395,56 @@ impl SlotDispatchGap {
     }
 }
 
+/// The exporter's record of a FITQ 2.0 slot-class binary (`v41_exl3.json` `fitq2_slots`, #1053),
+/// parsed and checked the same way by placement and the runtime.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fitq2SlotsRecord {
+    pub abi_version: u32,
+    pub slot_count: usize,
+    pub slot_class: String,
+    /// The class menu's markers in width order (also the manifest's `bits`).
+    pub menu: Vec<usize>,
+    pub fitq_code_menu: u32,
+    pub tile_order: ExpertTileOrder,
+    /// `a8_decode`: the routed INT8 decode (the only slot kernel so far, ticket (b)).
+    pub path: String,
+}
+
+impl Fitq2SlotsRecord {
+    /// The `fitq2_slots` record of an export manifest, if it names one (absent or null: a paired
+    /// or flat program).
+    pub fn of(manifest: &serde_json::Value) -> Result<Option<Self>> {
+        match manifest.get("fitq2_slots") {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(record) => Ok(Some(serde::Deserialize::deserialize(record)
+                .context("invalid FITQ 2.0 fitq2_slots export record")?)),
+        }
+    }
+
+    /// The record's class, checked against this engine's slot ABI and against the export's own
+    /// `bits`, `native_info_version` and `activations`: a slot-class binary is a routed INT8 decode
+    /// (`a8_decode`) whose `bits` are its class menu.
+    pub fn class(&self, bits: &[usize], native_info_version: Option<u32>, activations: Option<&str>)
+        -> Result<cuteafd_loader_io::formats::fitq2::slots::SlotClass> {
+        use cuteafd_loader_io::formats::fitq2::slots::{code_menu_mask, SlotClass, SLOT_ABI_VERSION, SLOT_COUNT};
+        let class = SlotClass::from_name(&self.slot_class)?;
+        ensure!(self.abi_version == SLOT_ABI_VERSION && self.slot_count == SLOT_COUNT
+            && native_info_version == Some(cuteafd_ffi::SLOT_NATIVE_INFO_VERSION),
+            "FITQ 2.0 slot export ABI {} with {} slots and native_info_version {native_info_version:?} differs from \
+             this engine's ABI {SLOT_ABI_VERSION} with {SLOT_COUNT} slots (version {})", self.abi_version,
+            self.slot_count, cuteafd_ffi::SLOT_NATIVE_INFO_VERSION);
+        ensure!(self.menu == class.menu() && bits == class.menu() && self.fitq_code_menu == class.menu_mask()
+            && code_menu_mask(&self.menu)? == self.fitq_code_menu,
+            "FITQ 2.0 slot class {} export menu {:?} (bits {bits:?}, mask {:#x}) differs from this engine's class \
+             menu {:?} (mask {:#x})", class.name(), self.menu, self.fitq_code_menu, class.menu(), class.menu_mask());
+        ensure!(self.path == "a8_decode" && activations == Some("a8"),
+            "FITQ 2.0 slot exports are routed INT8 decode programs (path a8_decode, activations a8), got path {:?} \
+             and activations {activations:?}", self.path);
+        Ok(class)
+    }
+}
+
 /// The [`SlotDispatchGap`]s of a slot-ABI checkpoint on `compute` (`[12, 0]` RTX, `[12, 1]` Spark),
 /// with each layer's experts split over `ep_groups` and its intermediate over `routed_tp`. Empty for
 /// a paired checkpoint, which keeps today's programs.
@@ -433,13 +483,15 @@ pub fn fitq2_slot_dispatch_gaps(
     }
     let mut by_group = BTreeMap::<(String, usize), BTreeSet<usize>>::new();
     for ((prefix, expert), codes) in groups {
-        let (experts, _, _) = shapes[&prefix];
+        let &(experts, _, _) = shapes.get(&prefix)
+            .with_context(|| format!("{prefix}: routed experts without a down projection"))?;
+        ensure!(expert < experts, "{prefix}: expert {expert} lies outside its {experts} down projections");
         ensure!(experts % ep_groups == 0, "{prefix}: {experts} experts do not divide EP{ep_groups}");
         by_group.entry((prefix, expert / (experts / ep_groups))).or_default().extend(codes);
     }
     let mut gaps = Vec::new();
     for ((layer, ep_rank), codes) in by_group {
-        let (_, hidden, intermediate) = shapes[&layer];
+        let (_, hidden, intermediate) = shapes[&layer]; // every group's prefix was looked up above
         let mut kinds = codes.iter().map(|&code| code_kind(code)
             .with_context(|| format!("{layer}: {code} is not a FITQ 2.0 routed marker")))
             .collect::<Result<Vec<_>>>()?;
@@ -3411,6 +3463,7 @@ mod tests {
     #[test]
     fn mixed_slot_plan_reports_layers_on_measured_slower_cells() -> Result<()> {
         use crate::formats::fitq2_writer_fixture::write_routed_code_fixture;
+        use cuteafd_loader_io::formats::fitq2::fixture::{generate_custom_checkpoint, FixtureLinearSpec};
         use cuteafd_loader_io::formats::fitq2::slots::SlotProgram;
         let dir = tempfile::tempdir()?;
         write_routed_code_fixture(dir.path(), 2048, 512, &[
@@ -3429,6 +3482,27 @@ mod tests {
         assert_eq!(fitq2_slot_dispatch_gaps(&view, [12, 0], 1, 2)?.len(), 4);
         assert!(fitq2_slot_dispatch_gaps(&view, [12, 1], 1, 1)?.is_empty());
         assert!(fitq2_slot_dispatch_gaps(&view, [12, 0], 2, 1)?.is_empty());
+
+        // A malformed slot checkpoint (expert 2 has no down projection) fails by name, never panics.
+        let broken = tempfile::tempdir()?;
+        let lin = |name: String, shape: [usize; 2], code: &str, sign: &str| FixtureLinearSpec {
+            record_name: name, layer: 0, role: "proj".into(), shape, code: code.into(), sign_in: sign.into(), shard: 0 };
+        let mut linears = Vec::new();
+        for (expert, code) in [(0, "fq1"), (1, "fq2"), (2, "fq3")] {
+            let prefix = format!("model.layers.0.mlp.experts.{expert}");
+            for projection in ["gate_proj", "up_proj"] {
+                linears.push(lin(format!("{prefix}.{projection}.weight"), [256, 256], code, "L0.in"));
+            }
+            if expert < 2 {
+                linears.push(lin(format!("{prefix}.down_proj.weight"), [256, 256], code, &format!("L0.e{expert}.d")));
+            }
+        }
+        generate_custom_checkpoint(broken.path(), 1, 1, Some(Some(128)),
+            &[("L0.in", 256, 0, 0), ("L0.e0.d", 256, 0, 0), ("L0.e1.d", 256, 0, 0)], &linears,
+            &[("model.norm.weight", "BF16", vec![256], -1i64, "norm", 0usize)]);
+        let view = CheckpointView::select(broken.path(), CoreView::Original)?;
+        let error = format!("{:#}", fitq2_slot_dispatch_gaps(&view, [12, 0], 1, 1).unwrap_err());
+        assert!(error.contains("expert 2 lies outside its 2 down projections"), "{error}");
 
         let paired = tempfile::tempdir()?;
         write_routed_code_fixture(paired.path(), 2048, 512, &[&[("fq6", "fq6"); 2]])?;

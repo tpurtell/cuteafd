@@ -353,7 +353,15 @@ pub fn manifest_a8(manifest: &serde_json::Value) -> anyhow::Result<bool> {
         Some(serde_json::Value::String(value)) if value == "a8" => true,
         Some(other) => anyhow::bail!("invalid EXL3 export activations {other}"),
     };
-    Ok(a8 && manifest.get("fitq2_slots").is_none_or(serde_json::Value::is_null))
+    let Some(record) = crate::formats::fitq2::Fitq2SlotsRecord::of(manifest)? else {
+        return Ok(a8);
+    };
+    let bits = serde_json::from_value::<Vec<usize>>(manifest.get("bits").cloned().unwrap_or_default())
+        .map_err(|error| anyhow::anyhow!("invalid FITQ 2.0 slot export bits: {error}"))?;
+    let version = manifest.get("native_info_version").and_then(serde_json::Value::as_u64)
+        .and_then(|version| u32::try_from(version).ok());
+    record.class(&bits, version, manifest.get("activations").and_then(serde_json::Value::as_str))?;
+    Ok(false)
 }
 
 /// The one form of MUL1 int8 prefill program the engine runs (`a8_form`, #898): its core leaves each route's
@@ -618,9 +626,32 @@ mod tests {
         use serde_json::json;
         for (manifest, a8) in [(json!({}), false), (json!({"activations": null}), false),
             (json!({"activations": "a16"}), false), (json!({"activations": "a8"}), true),
-            (json!({"activations": "a8", "fitq2_slots": null}), true),
-            (json!({"activations": "a8", "fitq2_slots": {"path": "a8_decode"}}), false)] {
+            (json!({"activations": "a8", "fitq2_slots": null}), true)] {
             assert_eq!(manifest_a8(&manifest).unwrap(), a8, "{manifest}");
+        }
+        // A slot-class binary is a decode program, but only a record the runtime would accept says so.
+        use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
+        let slots = |class: SlotClass| json!({"activations": "a8", "native_info_version": 4, "bits": class.menu(),
+            "fitq2_slots": {"abi_version": 1, "slot_count": 4, "slot_class": class.name(), "menu": class.menu(),
+                "fitq_code_menu": class.menu_mask(), "tile_order": "input_major", "path": "a8_decode"}});
+        for class in SlotClass::ALL {
+            assert!(!manifest_a8(&slots(class)).unwrap());
+        }
+        let mut broken = Vec::new();
+        for (pointer, value) in [("/fitq2_slots", json!(false)), ("/fitq2_slots", json!({"path": "a8_decode"})),
+            ("/fitq2_slots/abi_version", json!(2)), ("/fitq2_slots/slot_class", json!("X")),
+            ("/fitq2_slots/fitq_code_menu", json!(1)), ("/fitq2_slots/path", json!("prefill")),
+            ("/fitq2_slots/menu", json!([4, 1046])), ("/bits", json!([4, 1046])),
+            ("/native_info_version", json!(2)), ("/activations", json!("a16"))] {
+            let mut manifest = slots(SlotClass::H);
+            *manifest.pointer_mut(pointer).unwrap() = value;
+            broken.push(manifest);
+        }
+        let mut extra = slots(SlotClass::H);
+        extra["fitq2_slots"]["tier_bits"] = json!([4]);
+        broken.push(extra);
+        for manifest in broken {
+            assert!(manifest_a8(&manifest).is_err(), "{manifest}");
         }
         for manifest in [json!({"activations": "A8"}), json!({"activations": "int8"}), json!({"activations": ""}),
             json!({"activations": 8}), json!({"activations": true}), json!({"activations": ["a8"]})] {
