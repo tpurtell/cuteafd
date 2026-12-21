@@ -634,6 +634,26 @@ fn sections(n: usize) -> impl Iterator<Item = Key> {
         .chain([Key::Head])
 }
 
+fn require_prewarm(
+    rank: usize,
+    world: usize,
+    layers: usize,
+    cached: impl Fn(&Key) -> bool,
+) -> Result<()> {
+    let check = |key: Key| {
+        ensure!(
+            cached(&key),
+            "Glimmer graph prewarm missing {key:?} on rank {rank} after capture and drain"
+        );
+        Ok(())
+    };
+    if world == 1 {
+        check(Key::Whole)
+    } else {
+        sections(layers).try_for_each(check)
+    }
+}
+
 pub struct Engine<'a> {
     ranks: Vec<Rank<'a>>,
 }
@@ -798,14 +818,22 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
-    pub fn prewarm(&mut self) -> Result<()> {
-        // Eager first touch initializes cuBLAS and any lazy native bindings.
+    pub fn prewarm(&mut self, decode_graphs: bool) -> Result<()> {
+        // Eager first touch initializes lazy native bindings.
         // Padding doesn't read the page table or change the KV pool.
         self.forward(&[], Cycle::Other, false)?;
         self.finish()?;
-        if decode_graph::prewarm_enabled() {
+        if decode_graphs && decode_graph::prewarm_enabled() {
             self.forward(&[], Cycle::Other, true)?;
             self.finish()?;
+            // A capture refusal can fall back to eager execution. Check residency
+            // after draining all ranks so early keys evicted during warmup fail too.
+            for rank in &self.ranks {
+                let bank = rank.graphs.0.borrow();
+                require_prewarm(rank.rank, rank.ranks, rank.cfg.num_hidden_layers, |key| {
+                    bank.contains(key)
+                })?;
+            }
         }
         Ok(())
     }
@@ -964,6 +992,17 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn prewarm_requires_every_resident_decode_key() {
+        require_prewarm(0, 1, 52, |k| *k == Key::Whole).unwrap();
+        assert!(require_prewarm(0, 1, 52, |k| *k != Key::Whole).is_err());
+        require_prewarm(1, 2, 52, |k| *k != Key::Whole).unwrap();
+        for missing in sections(52) {
+            let err = require_prewarm(1, 2, 52, |k| *k != missing).unwrap_err();
+            assert!(err.to_string().contains(&format!("{missing:?} on rank 1")));
+        }
+    }
+
     #[test]
     fn sections_cover_all_reductions() {
         let keys = sections(52).collect::<Vec<_>>();

@@ -260,7 +260,7 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
     }
     lib.cuda_set_device(ids[0])?;
     let mut engine = Engine::new(ranks)?;
-    engine.prewarm()?;
+    engine.prewarm(args.decode_graphs)?;
     let backend = Glimmer::new(
         engine,
         binding,
