@@ -735,6 +735,17 @@ fn sections(n: usize) -> impl Iterator<Item = Key> {
         .chain([Key::Head])
 }
 
+// Decode/verify graphs consume full-width reductions. Only the final gather
+// can discard padding: metadata packs live rows first, and no graph reads
+// the gathered buffer. Keep full-width first touch during startup.
+fn exchange_rows(key: Key, cycle: Cycle, width: usize, rows: usize, heads: usize) -> usize {
+    match (cycle, key) {
+        (Cycle::Prefill, Key::Head) => heads,
+        (Cycle::Prefill, _) | (Cycle::Decode | Cycle::Verify, Key::Head) => rows,
+        _ => width,
+    }
+}
+
 fn require_prewarm(
     rank: usize,
     world: usize,
@@ -827,7 +838,7 @@ impl<'a> Engine<'a> {
                     continue;
                 }
                 let bytes = r.cfg.vocab_size * 4 / r.ranks;
-                let mut regions = Vec::new();
+                let mut regions = Vec::with_capacity(2 * count);
                 for row in 0..count {
                     for rank in &self.ranks {
                         regions.push((
@@ -883,7 +894,7 @@ impl<'a> Engine<'a> {
             });
         }
         for key in sections(layers) {
-            self.dispatch(key, cycle, capture, &[], &[])?;
+            self.dispatch(key, cycle, capture, input, &[])?;
         }
         Ok(())
     }
@@ -893,9 +904,11 @@ impl<'a> Engine<'a> {
         key: Key,
         cycle: Cycle,
         capture: bool,
-        prefill: &[StepRow<'_>],
+        input: &[StepRow<'_>],
         heads: &[usize],
     ) -> Result<()> {
+        // Rank-local replay geometry must never depend on live decode rows.
+        let prefill = if cycle == Cycle::Prefill { input } else { &[] };
         for r in &self.ranks {
             r.stream.device.run(|| {
                 r.graphs.run(&r.stream, cycle, capture, key, || {
@@ -904,13 +917,7 @@ impl<'a> Engine<'a> {
             })?;
         }
         if self.ranks.len() == 2 {
-            let count = if prefill.is_empty() {
-                self.width()
-            } else if key == Key::Head {
-                heads.len()
-            } else {
-                prefill.len()
-            };
+            let count = exchange_rows(key, cycle, self.width(), input.len(), heads.len());
             self.exchange(key, count)?;
         }
         Ok(())
@@ -1138,6 +1145,24 @@ mod tests {
             let err = require_prewarm(1, 2, 52, |k| *k != missing).unwrap_err();
             assert!(err.to_string().contains(&format!("{missing:?} on rank 1")));
         }
+    }
+
+    #[test]
+    fn tp2_gathers_only_live_logits_after_fixed_width_reductions() {
+        for cycle in [Cycle::Decode, Cycle::Verify] {
+            for live in [1, 17, 32, 33, 64] {
+                for key in sections(52) {
+                    let expected = if key == Key::Head { live } else { 64 };
+                    assert_eq!(exchange_rows(key, cycle, 64, live, 0), expected);
+                }
+            }
+        }
+        assert_eq!(exchange_rows(Key::Head, Cycle::Other, 64, 0, 0), 64);
+        assert_eq!(exchange_rows(Key::Head, Cycle::Prefill, 64, 4096, 3), 3);
+        assert_eq!(
+            exchange_rows(Key::FeedForward(0), Cycle::Prefill, 64, 4096, 3),
+            4096
+        );
     }
 
     #[test]
