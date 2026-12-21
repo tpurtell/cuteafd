@@ -43,7 +43,8 @@ use cuteafd_loader_placement::{
     },
     formats::{
         fitq2::{
-            plan_dense_projection, plan_routed_layer_staging, plan_routed_staging,
+            fitq2_shared_routed_programs, plan_dense_projection, plan_routed_layer_staging,
+            plan_routed_staging_abi, Fitq2RoutedPrograms, Fitq2SlotsRecord,
             DenseProjectionStaging, ExactTensorStaging, ExpertTileOrder, PhysicalPart,
             RoutedLayerStaging,
         },
@@ -558,6 +559,9 @@ pub struct Fitq2Catalog {
     pub core_marker: u32,
     pub core_projections: BTreeMap<String, CoreProjection>,
     pub routed_manifest: V41Exl3Manifest,
+    /// The routed programs the trunk binds (#1053): the decoder pair when the shared planner's
+    /// paired layout serves every sublayer, otherwise the slot class of their codes.
+    pub routed: Fitq2RoutedPrograms,
     pub has_mtp: bool,
     pub mtp_routed_is_fitq2: bool,
     pub has_vision: bool,
@@ -684,7 +688,9 @@ impl Fitq2Catalog {
                 }
             }
         }
-        let backbone_tiers = decoder_family(&backbone_projections)?;
+        let routed = fitq2_shared_routed_programs(view, || decoder_family(&backbone_projections))
+            .context("NemoChonk FITQ 2.0 trunk routed experts")?;
+        let backbone_tiers = routed.bits().to_vec();
 
         // 3. Validate exact native tensors (embeddings, norms, GDP conv/decay, DSA indexer,
         //    routers, latent projections, MTP non-core, optional Pixtral vision).
@@ -758,7 +764,10 @@ impl Fitq2Catalog {
                             all_projections.insert(stem, entry);
                         }
                     }
-                    let mtp_tiers = decoder_family(&mtp_projections)?;
+                    let mtp_tiers = decoder_family(&mtp_projections).context(
+                        "NemoChonk FITQ 2.0 MTP draft experts need one exported pair program (the #1053 slot \
+                         programs serve trunk sublayers only)",
+                    )?;
                     if mtp_tiers != backbone_tiers {
                         draft_decoder_tiers = Some(mtp_tiers);
                     }
@@ -848,6 +857,7 @@ impl Fitq2Catalog {
             projections: all_projections,
             decoder_tiers: backbone_tiers,
             draft_decoder_tiers,
+            fitq2_abi: routed.abi(),
             storage: Exl3StorageSource::Headers,
             ling3: None,
             resident_bytes: Default::default(),
@@ -858,6 +868,7 @@ impl Fitq2Catalog {
             core_marker,
             core_projections,
             routed_manifest,
+            routed,
             has_mtp,
             mtp_routed_is_fitq2,
             has_vision,
@@ -1249,7 +1260,7 @@ pub fn plan_trunk_routed_staging(
     spark: bool,
     tile_order: ExpertTileOrder,
 ) -> Result<BTreeMap<usize, RoutedLayerStaging>> {
-    let raw = plan_routed_staging(view, world, rank, spark, false, tile_order)?;
+    let raw = plan_routed_staging_abi(view, world, rank, spark, false, tile_order, catalog.routed.abi())?;
     let expected_sublayers: BTreeSet<usize> = cfg
         .moe_blocks()
         .into_iter()
@@ -1563,6 +1574,28 @@ pub fn verify_fitq2_routed_manifest(
         bits.as_slice() == tiers,
         "NemoChonk FITQ 2.0 routed manifest tiers {bits:?} differ from checkpoint {tiers:?}"
     );
+    // A slot package's exports are slot-class binaries whose bits are their class menu (#1053):
+    // they carry the record the runtime binds, checked by the same rules.
+    match Fitq2SlotsRecord::of(manifest)? {
+        Some(record) => {
+            let version = manifest
+                .get("native_info_version")
+                .and_then(Value::as_u64)
+                .map(u32::try_from)
+                .transpose()
+                .context("invalid native_info_version")?;
+            record.class(
+                &bits,
+                version,
+                manifest.get("activations").and_then(Value::as_str),
+                manifest.get("fitq2_routed_layout").and_then(Value::as_str),
+            )?;
+        }
+        None => ensure!(
+            tiers.len() <= 2,
+            "NemoChonk FITQ 2.0 slot package routed manifest (bits {bits:?}) lacks its fitq2_slots record"
+        ),
+    }
     Ok(policy)
 }
 
@@ -2727,6 +2760,15 @@ pub fn verify_fitq2_program_bank(
                 }
             }
             spark_bank_verified_locally = true;
+        } else if let Fitq2RoutedPrograms::Slots(class) = catalog.routed {
+            bail!(
+                "NemoChonk FITQ 2.0 slot class {} package {} has no Spark workspace estimate for remote \
+                 workers (it holds pair and flat programs only); install its tp{}-rank* layouts beside \
+                 PROGRAMS.json",
+                class.name(),
+                trunk_pkg_dir.display(),
+                req.sparks
+            );
         } else if req.onboard_layers == 0 {
             let host_machine = host_elf_machine()?;
             ensure!(

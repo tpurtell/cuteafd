@@ -281,6 +281,10 @@ pub struct V41Exl3Manifest {
     /// their own package family (e.g. DeepSeek-V4.1 dSpark `[3, 4]` beside backbone
     /// `[25, 3]`). `None` means draft layers share `decoder_tiers`.
     pub draft_decoder_tiers: Option<Vec<usize>>,
+    /// The routed layout FITQ 2.0 backbone layers bind (#1053): `Slots` stages each layer's own
+    /// codes over one expert stride (`decoder_tiers` is then the slot class menu its exports
+    /// record); draft layers always keep the paired layout of their decoder tiers.
+    pub fitq2_abi: crate::formats::fitq2::Fitq2RoutedAbi,
     /// Where the storage layout was read from (always checked against the headers).
     pub storage: Exl3StorageSource,
     /// Explicit LayerRotation contract, bound only by Ling catalog admission.
@@ -1001,6 +1005,7 @@ fn build_deepseek_v4_manifest(
         codebook: routed_codebook.unwrap_or(cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mcg),
         decoder_tiers,
         draft_decoder_tiers,
+        fitq2_abi: Default::default(),
         projections,
         storage,
         ling3: None,

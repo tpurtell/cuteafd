@@ -65,7 +65,8 @@ pub fn fitq2_rtx_workspace_requests(
             ensure!(tile_order == ExpertTileOrder::InputMajor, "GLM Flash requires input-major FITQ");
             Exl3Execution::validate_glmf_fitq2(meta, capacity, tp)?;
         } else {
-            Exl3Execution::validate_fitq2_manifest(&meta, geometry, capacity, tp, 1, tile_order, [12, 0])?;
+            Exl3Execution::validate_fitq2_manifest(&meta, geometry, capacity, tp, 1, tile_order, [12, 0])
+                .with_context(|| format!("FITQ 2.0 RTX TP{tp} m{capacity} routed program"))?;
             ensure!(
                 meta.get("output_dtype").and_then(serde_json::Value::as_str) == Some("fp32"),
                 "RTX FITQ 2.0 {} m{capacity} TP{tp} requires SM120 non-segment FP32-output Option-C export",

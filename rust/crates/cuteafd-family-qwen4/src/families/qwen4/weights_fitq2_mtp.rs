@@ -68,7 +68,7 @@ impl<'a> DraftExecution<'a> {
             "MTP checkpoint binding changed"
         );
         let package =
-            package_root_beside(manifest, &package_name(plan.routed_pair))?.join("rtx-tp1");
+            package_root_beside(manifest, &package_name(&plan.routed_pair))?.join("rtx-tp1");
         let policy = Policy::Exact;
         let requests = fitq2_rtx_workspace_requests(
             ExpertGeometry::QWEN4_MOE,

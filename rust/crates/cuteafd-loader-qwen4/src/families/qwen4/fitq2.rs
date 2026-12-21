@@ -9,7 +9,8 @@
 //! - Exact per-pair routed expert pricing (all 12 native pairs in `FITQ_ROUTED_PAIRS`
 //!   plus flat half-steps and integer codes, including Ask #333 `fq2p5+fq3p5` (3 bpw),
 //!   `fq3p5+fq4p5` (4 bpw), `fq3+fq3p5` (3.25), flat `fq3p5` (3.5), `fq3p5+fq4` (3.75))
-//!   with zero K4 conflation; 3+ active routed codes are refused until `#1053`.
+//!   with zero K4 conflation. A checkpoint no exported pair decodes (3+ routed codes, low codes,
+//!   unexported pairs) binds the `#1053` slot-class programs, each layer staging its own codes.
 //! - Three-state `a8_block_size`: `Default` and `Block(128)` permit A8; `WholeToken`
 //!   (`null`) and any other `Block(n != 128)` refuse forced A8 and downgrade `auto`
 //!   to A16.
@@ -64,7 +65,7 @@ use cuteafd_loader_io::formats::{
     fitq2::{check_config, check_slice, A8Block, Kind, Record},
 };
 use cuteafd_loader_placement::{
-    formats::{fitq2::RtxWorkspace, trellis_core::{CoreProjection, CoreSplit, CoreWeightLayout}},
+    formats::{fitq2::{Fitq2RoutedAbi, Fitq2RoutedPrograms, RtxWorkspace}, trellis_core::{CoreProjection, CoreSplit, CoreWeightLayout}},
     placement::{SparkIoBytes, SparkWorkingSet},
     plan::{
         checkpoint::{CheckpointView, CoreView},
@@ -132,7 +133,8 @@ pub fn code_bits_per_weight(code: usize) -> Result<f64> {
 /// two-tier decoder pair (`cuteafd_ffi::FITQ_ROUTED_PAIRS`).
 ///
 /// - Fails closed on 0 codes, non-routed codes (`plain8`, `fq5p5`, etc.),
-///   unsupported 2-code combinations, and 3+ routed codes (refused until `#1053`).
+///   unsupported 2-code combinations, and 3+ routed codes (those take the `#1053` slot programs,
+///   [`Qwen4Fitq2Catalog::routed`]).
 /// - Maps every flat uniform code (integer or half-step, including Ask #333 flat
 ///   `fq3p5` -> `[10235, 4]`) to its canonical exported pair with an empty sibling tier.
 pub fn resolve_routed_pair(codes: &BTreeSet<usize>) -> Result<[usize; 2]> {
@@ -149,9 +151,8 @@ pub fn resolve_routed_pair(codes: &BTreeSet<usize>) -> Result<[usize; 2]> {
     }
     ensure!(
         codes.len() <= 2,
-        "Qwen4 MoE FITQ 2.0 checkpoint uses {} routed codes ({}); no routed kernel program decodes \
-         3+ codes yet (#1053 slot kernels), so this package can be planned and priced by the shared \
-         FITQ 2.0 planner but not served",
+        "Qwen4 MoE FITQ 2.0 checkpoint uses {} routed codes ({}); an exported pair program decodes \
+         at most 2 codes per checkpoint (3+ codes take the #1053 slot programs)",
         codes.len(),
         {
             let mut by_width: Vec<usize> = codes.iter().copied().collect();
@@ -174,14 +175,15 @@ pub fn widest_routed_code(tiers: &[usize]) -> Result<usize> {
         .context("Qwen4 MoE FITQ 2.0 routed layer has no tiers")
 }
 
-/// On-disk EXL3 routed package directory name (`exl3-qwen4moe-k<tag>-fitq`).
-pub fn package_name(pair: [usize; 2]) -> String {
-    Exl3Codebook::FitqF32.package_name("qwen4moe", &pair)
+/// On-disk EXL3 routed package directory name (`exl3-qwen4moe-k<tag>-fitq`) of the routed
+/// exports recording `bits` (a pair, or a slot class menu).
+pub fn package_name(bits: &[usize]) -> String {
+    Exl3Codebook::FitqF32.package_name("qwen4moe", bits)
 }
 
 /// Planner package identifier (`qwen4moe:exl3-k<tag>-fitq`).
-pub fn planner_package_key(pair: [usize; 2]) -> String {
-    format!("qwen4moe:exl3-k{}-fitq", tier_tag(&pair))
+pub fn planner_package_key(bits: &[usize]) -> String {
+    format!("qwen4moe:exl3-k{}-fitq", tier_tag(bits))
 }
 
 /// Per-layer routed expert projection codes (`[gate, up, down]` for every expert `0..E`).
@@ -189,6 +191,13 @@ pub fn planner_package_key(pair: [usize; 2]) -> String {
 pub struct LayerRoutedCodes {
     pub layer: usize,
     pub experts: Vec<[usize; 3]>,
+}
+
+impl LayerRoutedCodes {
+    /// The layer's distinct routed codes.
+    pub fn codes(&self) -> BTreeSet<usize> {
+        self.experts.iter().flatten().copied().collect()
+    }
 }
 
 /// One validated dense keep-list projection of a Qwen4 MoE native FITQ 2.0 checkpoint.
@@ -359,7 +368,9 @@ pub struct Qwen4Fitq2Catalog {
     /// SHA-256 digest of the validated safetensors shard-header inventory
     /// (`manifest_shard_inventory_sha256`).
     pub shard_inventory_sha256: [u8; 32],
-    pub routed_pair: [usize; 2],
+    /// The routed programs the backbone binds: the exported pair when one decodes every routed
+    /// code, otherwise the `#1053` slot class holding them all.
+    pub routed: Fitq2RoutedPrograms,
     pub routed_codes_present: BTreeSet<usize>,
     pub core_codes_present: BTreeSet<usize>,
     pub effective_routed_bpw: f64,
@@ -875,7 +886,14 @@ impl Qwen4Fitq2Catalog {
             routed_layers.insert(layer, LayerRoutedCodes { layer, experts });
         }
 
-        let routed_pair = resolve_routed_pair(&routed_codes_present)?;
+        let layer_codes = routed_layers
+            .values()
+            .map(|layer| (layer.layer, layer.codes()))
+            .collect::<Vec<_>>();
+        let routed = Fitq2RoutedPrograms::resolve(
+            resolve_routed_pair(&routed_codes_present),
+            layer_codes.iter().map(|(layer, codes)| (format!("Qwen4 MoE FITQ 2.0 routed layer {layer}"), codes)),
+        )?;
         let effective_routed_bpw = if total_projections == 0 {
             0.0
         } else {
@@ -899,7 +917,7 @@ impl Qwen4Fitq2Catalog {
             weights_sha256: manifest.weights_sha256.clone(),
             view_fingerprint: view.fingerprint().to_owned(),
             shard_inventory_sha256,
-            routed_pair,
+            routed,
             routed_codes_present,
             core_codes_present,
             effective_routed_bpw,
@@ -935,11 +953,45 @@ impl Qwen4Fitq2Catalog {
     }
 
     pub fn package_name(&self) -> String {
-        package_name(self.routed_pair)
+        package_name(self.routed.bits())
     }
 
     pub fn planner_package_key(&self) -> String {
-        planner_package_key(self.routed_pair)
+        planner_package_key(self.routed.bits())
+    }
+
+    /// The routed tiers `part` stages for `layer`: the pair on the paired layout, or the codes of
+    /// the partition's own experts in the slot ABI.
+    pub fn layer_tiers(&self, layer: usize, part: &Qwen4Fitq2RankPartition) -> Result<Vec<usize>> {
+        let codes = self
+            .routed_layers
+            .get(&layer)
+            .with_context(|| format!("missing FITQ 2.0 routed layer {layer}"))?;
+        let end = part.expert_start + part.expert_count;
+        ensure!(
+            end <= codes.experts.len(),
+            "partition experts {}..{end} exceed layer {layer} expert count {}",
+            part.expert_start,
+            codes.experts.len()
+        );
+        let local = codes.experts[part.expert_start..end].iter().flatten().copied().collect();
+        self.routed
+            .layer_tiers(&local)
+            .with_context(|| format!("Qwen4 MoE FITQ 2.0 layer {layer} on {}", part.layout_name))
+    }
+
+    /// Refuse SM121/SM120 census pricing for slot programs: the census holds pair and flat
+    /// programs only, so a slot package is sized from its installed layouts.
+    pub fn ensure_census_prices(&self, what: &str) -> Result<()> {
+        match self.routed {
+            Fitq2RoutedPrograms::Paired(_) => Ok(()),
+            Fitq2RoutedPrograms::Slots(class) => bail!(
+                "Qwen4 MoE FITQ 2.0 {what}: the slot class {} package {} has no census rows (the census \
+                 holds pair and flat programs); install its layouts beside PROGRAMS.json",
+                class.name(),
+                self.package_name()
+            ),
+        }
     }
 
     /// True when the entire dense keep-list uses `fq6` (`FITQ_Q4K6`), ready for
@@ -1150,7 +1202,12 @@ pub fn layer_routed_arena_layout(
         .routed_layers
         .get(&layer)
         .with_context(|| format!("missing FITQ 2.0 routed layer {layer}"))?;
-    let pair = catalog.routed_pair;
+    let tiers = catalog.layer_tiers(layer, part)?;
+    // Descriptor and rotation copies: E x T on the paired layout, one E-row set in the slot ABI.
+    let copies = match catalog.routed.abi() {
+        Fitq2RoutedAbi::Paired => tiers.len(),
+        Fitq2RoutedAbi::Slots => 1,
+    };
     let hidden = catalog.geometry.hidden;
     let width = part.width;
     let experts = part.expert_count;
@@ -1163,20 +1220,20 @@ pub fn layer_routed_arena_layout(
         layer_codes.experts.len()
     );
 
-    let mut counts = [[0usize; 3]; 2];
+    let mut counts = vec![[0usize; 3]; tiers.len()];
     for expert_codes in &layer_codes.experts[part.expert_start..end_expert] {
         for (proj, &code) in expert_codes.iter().enumerate() {
-            let tier = pair
+            let tier = tiers
                 .iter()
                 .position(|&p| p == code)
-                .with_context(|| format!("layer {layer} code {code} absent from pair {pair:?}"))?;
+                .with_context(|| format!("layer {layer} code {code} absent from tiers {tiers:?}"))?;
             counts[tier][proj] += 1;
         }
     }
 
-    let stride = experts * 2;
+    let stride = experts * copies;
     let mut raw: Vec<(String, usize)> = Vec::with_capacity(16);
-    for (tier, &bit) in pair.iter().enumerate() {
+    for (tier, &bit) in tiers.iter().enumerate() {
         let one = trellis_bytes(hidden, width, bit);
         raw.push((
             format!("tier{tier}_w13"),
@@ -1192,7 +1249,7 @@ pub fn layer_routed_arena_layout(
     raw.push(("global_to_combined".into(), experts * 4));
     raw.push(("dummy_scales".into(), 4));
     raw.push(("unit_scales".into(), experts * 4));
-    for (tier, &bit) in pair.iter().enumerate() {
+    for (tier, &bit) in tiers.iter().enumerate() {
         let header = fitq_srow_header_bytes(bit);
         let table = |rows: usize| if rows == 0 { header + 16 } else { header + rows };
         raw.push((
@@ -1242,6 +1299,14 @@ pub fn resolve_prefill_policy(
     spark_reply: SparkReplyFormat,
 ) -> Result<ResolvedFitq2Prefill> {
     let request = request.for_decode_rows(u32::try_from(topology.decode_rows)?)?;
+    if let Fitq2RoutedPrograms::Slots(class) = catalog.routed {
+        ensure!(
+            request.routed() != Request::Int8,
+            "Qwen4 MoE FITQ 2.0 EXL3_PREFILL={request} refused: the slot class {} package has no \
+             routed A8 prefill program yet (#1053 (c)); use EXL3_PREFILL=auto or exact",
+            class.name()
+        );
+    }
     let a8_allowed = catalog.a8_block.require_a8().is_ok();
     let wants_forced_core_a8 = matches!(request, Request::Parts { core: Mode::Int8, .. })
         || matches!(request, Request::Int8);
@@ -1284,7 +1349,7 @@ pub fn resolve_prefill_policy(
         )?;
         Some(request.routed_for_spark_tiers(
             Some(Exl3Codebook::FitqF32),
-            &catalog.routed_pair,
+            catalog.routed.bits(),
             true,
             spark_ships_a8,
         )?)
@@ -1622,7 +1687,7 @@ impl Qwen4Fitq2RtxRankMemory {
 /// and `0, 1, 2, 4, 8` Sparks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Qwen4Fitq2MemoryTable {
-    pub routed_pair: [usize; 2],
+    pub routed: Fitq2RoutedPrograms,
     pub package_name: String,
     pub topology: Qwen4Fitq2Topology,
     pub resolved_prefill: ResolvedFitq2Prefill,
@@ -1897,7 +1962,7 @@ pub(super) fn resolve_bank_prefill_policy(
             // Offline census (or SM120-only coordinator build without local SM121
             // `tp{spark_ranks}-rank*` layouts) carries SM121 A8 manifests only for eligible pairs.
             None => cuteafd_loader_io::formats::exl3_storage::fitq_supports_spark_a8(
-                &catalog.routed_pair,
+                catalog.routed.bits(),
             ),
         }
     } else {
@@ -1996,6 +2061,7 @@ impl Qwen4Fitq2MemoryTable {
                 let manifests = if let Some(root) = &rtx_layout_root {
                     load_installed_manifests(root, &bound_caps, policy)?
                 } else {
+                    catalog.ensure_census_prices("RTX routed workspace")?;
                     // The shared sum buffer is BF16 in the SM121 census and FP32 on RTX.
                     // Its capacity can exceed the row count of the separate live token output.
                     let mut census = find_census_manifests(
@@ -2093,7 +2159,7 @@ impl Qwen4Fitq2MemoryTable {
                     };
                     regions.push((name, arena_bytes));
                     // Largest single trellis slice read during direct mount staging.
-                    let max_code = widest_routed_code(&catalog.routed_pair)?;
+                    let max_code = widest_routed_code(&catalog.layer_tiers(layer, &part)?)?;
                     let one_proj = trellis_bytes(catalog.geometry.hidden, part.width, max_code) as u64;
                     max_layer_stream_bytes = max_layer_stream_bytes.max(one_proj);
                 }
@@ -2121,8 +2187,9 @@ impl Qwen4Fitq2MemoryTable {
                     let manifests = if let Some(dir) = &installed_dir {
                         load_installed_manifests(dir, &caps, spark_prefill)?
                     } else {
+                        catalog.ensure_census_prices("Spark routed workspace")?;
                         find_census_manifests(
-                            part.width, &caps, spark_prefill, part.expert_count, Some(catalog.routed_pair),
+                            part.width, &caps, spark_prefill, part.expert_count, catalog.routed.pair(),
                         )?
                     };
                     let scratch = exl3_workspace_bytes(&manifests, false, Exl3Epilogue::Sum)
@@ -2179,7 +2246,7 @@ impl Qwen4Fitq2MemoryTable {
         }
 
         let table = Self {
-            routed_pair: catalog.routed_pair,
+            routed: catalog.routed,
             package_name: pkg_name,
             topology: topology.clone(),
             resolved_prefill,
@@ -2316,7 +2383,7 @@ fn validate_exl3_manifest_entry(
     expected_sms: Option<u64>,
     expected_intermediate: usize,
     expected_experts: usize,
-    expected_pair: [usize; 2],
+    routed: Fitq2RoutedPrograms,
     expected_output_dtype: &str,
     expected_capacity: u32,
     expected_a8: bool,
@@ -2353,13 +2420,20 @@ fn validate_exl3_manifest_entry(
     Exl3Codebook::FitqF32
         .check_aot_manifest(manifest)
         .with_context(|| format!("{}: FITQ FP32 row-scale manifest check", path.display()))?;
-    ensure!(
-        manifest["bits"] == serde_json::json!(expected_pair),
-        "{}: routed tier pair {} differs from checkpoint {:?}",
-        path.display(),
-        manifest["bits"],
-        expected_pair
-    );
+    // A slot package's exports are slot-class routed decode programs (`a8` by construction, no
+    // A8 prefill siblings); a paired package's carry its pair and decode in A16.
+    let slot_order = routed
+        .check_slot_export(manifest)
+        .with_context(|| format!("{}: FITQ 2.0 routed program", path.display()))?;
+    if let Fitq2RoutedPrograms::Paired(expected_pair) = routed {
+        ensure!(
+            manifest["bits"] == serde_json::json!(expected_pair),
+            "{}: routed tier pair {} differs from checkpoint {:?}",
+            path.display(),
+            manifest["bits"],
+            expected_pair
+        );
+    }
     ensure!(
         manifest["output_dtype"].as_str() == Some(expected_output_dtype),
         "{}: output_dtype {} != {expected_output_dtype}",
@@ -2384,6 +2458,14 @@ fn validate_exl3_manifest_entry(
         path.display(),
         manifest.get("row_addresses")
     );
+    if let Some(order) = slot_order {
+        ensure!(
+            !expected_a8,
+            "{}: a FITQ 2.0 slot package has no A8 prefill sibling programs",
+            path.display()
+        );
+        return Ok(order);
+    }
     let actual_a8 = manifest.get("activations").and_then(Value::as_str) == Some("a8");
     if expected_capacity <= ROUTED_DECODE_ROWS {
         ensure!(
@@ -2645,7 +2727,7 @@ pub fn verify_program_bank_with_draft(
                 None,
                 rtx_part0.width,
                 rtx_part0.expert_count,
-                catalog.routed_pair,
+                catalog.routed,
                 "fp32",
                 cap,
                 false,
@@ -2665,7 +2747,7 @@ pub fn verify_program_bank_with_draft(
                     None,
                     rtx_part0.width,
                     rtx_part0.expert_count,
-                    catalog.routed_pair,
+                    catalog.routed,
                     "fp32",
                     cap,
                     true,
@@ -2713,7 +2795,7 @@ pub fn verify_program_bank_with_draft(
                         Some(48),
                         part.width,
                         part.expert_count,
-                        catalog.routed_pair,
+                        catalog.routed,
                         "bf16",
                         cap,
                         false,
@@ -2733,7 +2815,7 @@ pub fn verify_program_bank_with_draft(
                             Some(48),
                             part.width,
                             part.expert_count,
-                            catalog.routed_pair,
+                            catalog.routed,
                             "bf16",
                             cap,
                             true,
@@ -2768,7 +2850,7 @@ pub fn verify_program_bank_with_draft(
                         None,
                         rtx_part0.width,
                         rtx_part0.expert_count,
-                        catalog.routed_pair,
+                        catalog.routed,
                         "fp32",
                         cap,
                         false,
@@ -2777,6 +2859,7 @@ pub fn verify_program_bank_with_draft(
                     record_tile_order(order, &a16_path)?;
                 }
             }
+            catalog.ensure_census_prices("coordinator check of remote Spark ranks")?;
             for rank in 0..topology.spark_ranks {
                 let part = topology.spark_partition(&catalog.geometry, rank)?;
                 let _ = find_census_manifests(
@@ -2784,7 +2867,7 @@ pub fn verify_program_bank_with_draft(
                     &capacities,
                     spark_prefill,
                     part.expert_count,
-                    Some(catalog.routed_pair),
+                    catalog.routed.pair(),
                 )
                 .with_context(|| {
                     format!(
@@ -2822,7 +2905,7 @@ pub fn verify_program_bank_with_draft(
 pub mod test_fixture {
     use super::*;
     use cuteafd_core::PhysicalKvLayout;
-    use cuteafd_loader_io::formats::fitq2::{INDEX, MANIFEST};
+    use cuteafd_loader_io::formats::fitq2::{slots::SlotClass, INDEX, MANIFEST};
     use serde_json::json;
     use std::io::{BufWriter, Write};
 
@@ -2830,8 +2913,14 @@ pub mod test_fixture {
     #[derive(Debug, Clone)]
     pub struct Qwen4Fitq2FixtureSpec {
         /// Active routed-expert codes assigned cyclically across experts (`[c]` for flat,
-        /// `[c0, c1]` for a 50/50 mixed pair, `[c0, c1, c2]` for `#1053` refusal tests).
+        /// `[c0, c1]` for a 50/50 mixed pair, `[c0, c1, c2]` for a `#1053` slot package).
         pub routed_codes: Vec<usize>,
+        /// Per-layer code lists replacing `routed_codes` in those layers (`#1053` slot packages
+        /// whose layers use different code sets).
+        pub layer_routed_codes: BTreeMap<usize, Vec<usize>>,
+        /// Each expert's FC2 code is the one `down_code_shift` places after its FC1 code in the
+        /// layer's list (0: FC2 shares the FC1 code).
+        pub down_code_shift: usize,
         /// Dense keep-list code (`"fq6"` default, or `"plain8"`).
         pub core_code: &'static str,
         /// Three-state `a8_block_size`: `None` omits field (`Default`),
@@ -2855,6 +2944,8 @@ pub mod test_fixture {
         pub fn for_pair(pair: [usize; 2]) -> Self {
             Self {
                 routed_codes: vec![pair[0], pair[1]],
+                layer_routed_codes: BTreeMap::new(),
+                down_code_shift: 0,
                 core_code: "fq6",
                 a8_block_size: None,
                 fused_gate_up: false,
@@ -2867,6 +2958,8 @@ pub mod test_fixture {
         pub fn for_flat(code: usize) -> Self {
             Self {
                 routed_codes: vec![code],
+                layer_routed_codes: BTreeMap::new(),
+                down_code_shift: 0,
                 core_code: "fq6",
                 a8_block_size: None,
                 fused_gate_up: false,
@@ -2878,7 +2971,17 @@ pub mod test_fixture {
     }
 
     fn code_spec(code: usize) -> Result<(&'static str, usize, u32)> {
+        use cuteafd_loader_io::formats::exl3_storage::{
+            FITQ_FQ0P5, FITQ_FQ0P75, FITQ_FQ1, FITQ_FQ1P25, FITQ_FQ1P5, FITQ_FQ1P75,
+        };
         Ok(match code {
+            // Units from `cuteafd_loader_io::formats::fitq2` (SparkInfer `FITQ2_LOW_CODES`).
+            FITQ_FQ0P5 => ("fq0p5", 4, 0x3f40_bff2),
+            FITQ_FQ0P75 => ("fq0p75", 6, 0x3fa4_3882),
+            FITQ_FQ1 => ("fq1", 8, 0x3e56_958a),
+            FITQ_FQ1P25 => ("fq1p25", 10, 0x3e18_ad25),
+            FITQ_FQ1P5 => ("fq1p5", 12, 0x3e19_eed5),
+            FITQ_FQ1P75 => ("fq1p75", 14, 0x3e24_ed9b),
             FITQ_FQ2 => ("fq2", 16, 0x3e00_4030),
             FITQ_Q3K2P5 => ("fq2p5", 20, 0x3e05_617a),
             FITQ_FQ3 => ("fq3", 24, 0x3e18_a01c),
@@ -3356,13 +3459,15 @@ pub mod test_fixture {
         }
 
         // Routed experts across all 40 layers x 256 experts.
-        let routed_specs: Vec<(&'static str, usize, u32)> = spec
-            .routed_codes
-            .iter()
-            .map(|&c| code_spec(c))
-            .collect::<Result<_>>()?;
         for layer in 0..cfg.layers {
             let shard_idx = (layer / 10).min(total_shards - 1);
+            let routed_specs: Vec<(&'static str, usize, u32)> = spec
+                .layer_routed_codes
+                .get(&layer)
+                .unwrap_or(&spec.routed_codes)
+                .iter()
+                .map(|&c| code_spec(c))
+                .collect::<Result<_>>()?;
             for expert in 0..cfg.experts {
                 let code_idx = if spec.routed_codes_by_contiguous_ep_half && routed_specs.len() == 2 {
                     usize::from(expert >= cfg.experts / 2)
@@ -3370,6 +3475,8 @@ pub mod test_fixture {
                     expert % routed_specs.len()
                 };
                 let (cname, words, unit) = routed_specs[code_idx];
+                let (down_name, down_words, down_unit) =
+                    routed_specs[(code_idx + spec.down_code_shift) % routed_specs.len()];
                 let base = format!("model.language_model.layers.{layer}.mlp.experts.{expert}");
                 if spec.fused_gate_up {
                     add_packed(
@@ -3431,9 +3538,9 @@ pub mod test_fixture {
                     layer as i64,
                     "down_proj",
                     "signs.inter.512",
-                    cname,
-                    words,
-                    unit,
+                    down_name,
+                    down_words,
+                    down_unit,
                     &mut shards,
                     &mut weight_map,
                     &mut tensors,
@@ -3443,7 +3550,7 @@ pub mod test_fixture {
 
         // Optional inactive MTP record (ignored for target arenas).
         if spec.include_mtp {
-            let (cname, words, unit) = routed_specs[0];
+            let (cname, words, unit) = code_spec(spec.routed_codes[0])?;
             add_packed(
                 &mut part_id,
                 0,
@@ -3565,6 +3672,42 @@ pub mod test_fixture {
     pub fn install_fitq2_program_bank_with_tile_order(
         root: &Path,
         pair: [usize; 2],
+        core_code: &str,
+        rtx_ship_a8: bool,
+        spark_ship_a8: bool,
+        dense_srow_bytes: u64,
+        dense_ship_a8: bool,
+        tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+    ) -> Result<PathBuf> {
+        install_fitq2_routed_program_bank(
+            root,
+            Fitq2RoutedPrograms::Paired(pair),
+            core_code,
+            rtx_ship_a8,
+            spark_ship_a8,
+            dense_srow_bytes,
+            dense_ship_a8,
+            tile_order,
+        )
+    }
+
+    /// Install a complete synthetic `fq6` program bank whose routed package holds the `#1053`
+    /// slot-class binaries of `class` (`exl3-qwen4moe-k<class menu>-fitq/`) at every capacity of
+    /// the ladder, across `rtx-tp1`, `rtx-tp2` and `1, 2, 4, 8` Sparks. A complete slot bank:
+    /// today's slot kernels serve decode capacities `1..=64` only, which the executor enforces.
+    pub fn install_fitq2_slot_program_bank(
+        root: &Path,
+        class: SlotClass,
+        tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+    ) -> Result<PathBuf> {
+        install_fitq2_routed_program_bank(root, Fitq2RoutedPrograms::Slots(class), "fq6", false, false, 4, true,
+            tile_order)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_fitq2_routed_program_bank(
+        root: &Path,
+        routed: Fitq2RoutedPrograms,
         core_code: &str,
         rtx_ship_a8: bool,
         spark_ship_a8: bool,
@@ -3817,7 +3960,7 @@ pub mod test_fixture {
         });
         fs::write(&manifest_path, serde_json::to_vec_pretty(&programs_json)?)?;
 
-        let pkg = package_name(pair);
+        let pkg = package_name(routed.bits());
         let pkg_root = root.join("exl3").join(&pkg);
         let caps = Exl3RowPolicy::for_geometry(ExpertGeometry::QWEN4_MOE).capacities(4096)?;
 
@@ -3830,7 +3973,7 @@ pub mod test_fixture {
                 None,
                 width,
                 256,
-                pair,
+                routed,
                 "fp32",
                 rtx_ship_a8,
                 false,
@@ -3864,7 +4007,7 @@ pub mod test_fixture {
                 Some(48),
                 width,
                 experts,
-                pair,
+                routed,
                 "bf16",
                 spark_ship_a8,
                 true,
@@ -3883,7 +4026,7 @@ pub mod test_fixture {
         sms: Option<u64>,
         width: usize,
         experts: usize,
-        pair: [usize; 2],
+        programs: Fitq2RoutedPrograms,
         output_dtype: &str,
         ship_a8: bool,
         is_spark: bool,
@@ -4016,7 +4159,7 @@ pub mod test_fixture {
                     "codebook": "fitq",
                     "fitq_srow_bytes": 4,
                     "fitq2_routed_layout": layout_tag,
-                    "bits": pair,
+                    "bits": programs.bits(),
                     "output_dtype": output_dtype,
                     "input_format": "bf16",
                     "direct": false,
@@ -4050,6 +4193,38 @@ pub mod test_fixture {
                 });
                 if let Some(s) = sms {
                     doc["physical_sms"] = json!(s);
+                }
+                if let Fitq2RoutedPrograms::Slots(class) = programs {
+                    // The exporter's slot-class record and slot names (SparkInfer
+                    // `W4A16MixedTrellisFitqA8DecodeSlots`, native info version 4).
+                    let mut pointers: Vec<String> =
+                        ["rotation_input_ptr", "rotation_gate", "rotation_up"].map(Into::into).into();
+                    for slot in 0..4 {
+                        for field in ["w13", "w2", "w13_scales", "w2_scales", "w13_global", "w2_global"] {
+                            pointers.push(format!("t{slot}_{field}_ptr"));
+                        }
+                    }
+                    pointers.extend(["fc1", "activated", "fc2", "packed_route_indices", "raw_topk_ids",
+                        "block_expert_ids", "packed_route_count", "descriptor_map_ptr", "global_to_combined_ptr",
+                        "topk_weights_ptr", "fc1_scratch", "fc2_scratch", "workspace", "intermediate_rotations_ptr",
+                        "gate_suh_ptr", "up_suh_ptr", "trellis_lut_ptr"].map(String::from));
+                    let mut scalars: Vec<String> = ["total_experts", "active_m", "grid_x"].map(Into::into).into();
+                    for name in ["code", "gate_experts", "up_experts", "fc2_experts"] {
+                        scalars.extend((0..4).map(|slot| format!("tier{slot}_{name}")));
+                    }
+                    scalars.push("route_num_experts".into());
+                    doc["activations"] = json!("a8");
+                    doc["native_info_version"] = json!(4);
+                    doc["fitq2_slots"] = json!({
+                        "abi_version": 1, "slot_count": 4, "slot_class": class.name(), "menu": class.menu(),
+                        "fitq_code_menu": class.menu_mask(), "tile_order": tile_order, "path": "a8_decode",
+                    });
+                    doc["objects"] = json!([
+                        {"label": "v41_exl3_core", "pointer_slots": pointers, "scalar_slots": scalars},
+                        {"label": "v41_exl3_sum", "pointer_slots": ["fc2_ptr", "output_ptr", "topk_weights_ptr",
+                            "route_expert_ids_ptr", "expert_map_ptr", "svh_ptr"],
+                            "scalar_slots": ["weight_num_experts", "route_num_experts", "active_m"]},
+                    ]);
                 }
                 if is_a8 {
                     let act_stride = (width + width / 16 + 15) & !15;
@@ -4588,7 +4763,7 @@ pub mod test_fixture {
 mod tests {
     use super::test_fixture::*;
     use super::*;
-    use cuteafd_loader_io::formats::exl3_storage::{FITQ_FORMAT_F32, FITQ_Q3K5P5};
+    use cuteafd_loader_io::formats::{exl3_storage::{FITQ_FORMAT_F32, FITQ_Q3K5P5}, fitq2::slots::SlotClass};
     use cuteafd_loader_placement::V41Exl3Layer;
 
     /// A flat checkpoint selects a two-tier export even though one tier is empty.
@@ -4613,7 +4788,7 @@ print(json.dumps([(marker, pair, tags[pair]) for marker, pair in uniform.items()
             let resolved = resolve_routed_pair(&BTreeSet::from([marker]))?;
             assert!(resolved.contains(&marker), "flat marker {marker} absent from {resolved:?}");
             assert_eq!(resolved, pair, "flat FITQ 2.0 marker {marker}");
-            assert_eq!(planner_package_key(resolved), format!("qwen4moe:exl3-k{tag}-fitq"));
+            assert_eq!(planner_package_key(&resolved), format!("qwen4moe:exl3-k{tag}-fitq"));
         }
         Ok(())
     }
@@ -4642,8 +4817,8 @@ print(json.dumps([(marker, pair, tags[pair]) for marker, pair in uniform.items()
             let resolved = resolve_routed_pair(&set)?;
             assert_eq!(resolved, expected);
             assert_eq!(tier_tag(&resolved), expected_tag);
-            assert_eq!(package_name(resolved), format!("exl3-qwen4moe-k{expected_tag}-fitq"));
-            assert_eq!(planner_package_key(resolved), format!("qwen4moe:exl3-k{expected_tag}-fitq"));
+            assert_eq!(package_name(&resolved), format!("exl3-qwen4moe-k{expected_tag}-fitq"));
+            assert_eq!(planner_package_key(&resolved), format!("qwen4moe:exl3-k{expected_tag}-fitq"));
         }
 
         // All 12 canonical pairs in FITQ_ROUTED_PAIRS resolve symmetrically regardless of order.
@@ -4738,7 +4913,7 @@ print(json.dumps([(marker, pair, tags[pair]) for marker, pair in uniform.items()
             let f2_view = CheckpointView::select(f2_dir.path(), CoreView::Original)?;
             let f2_cat = Qwen4Fitq2Catalog::open(&f2_view)?;
             assert!((f2_cat.effective_routed_bpw - rate).abs() < 1e-6, "{stored:?}");
-            assert_eq!(f2_cat.routed_pair, exl3.decoder_tiers(), "{stored:?}");
+            assert_eq!(f2_cat.routed.bits(), exl3.decoder_tiers(), "{stored:?}");
 
             // Exact byte parity on 1x RTX (TP1), 2x RTX (TP2), and 1, 2, 4 Sparks!
             for (rtx, sparks) in [(1usize, 0usize), (2, 0), (1, 1), (1, 2), (1, 4)] {
@@ -4820,7 +4995,7 @@ print(json.dumps([(marker, pair, tags[pair]) for marker, pair in uniform.items()
             let view = CheckpointView::select(&root, CoreView::Original)?;
             let catalog = Qwen4Fitq2Catalog::open(&view)?;
             assert!(catalog.is_uniform_fq6_core());
-            assert_eq!(catalog.routed_pair, pair);
+            assert_eq!(catalog.routed, Fitq2RoutedPrograms::Paired(pair));
             assert_eq!(catalog.routed_codes_present, BTreeSet::from(pair));
             assert_eq!(catalog.routed_layers.len(), 40);
             for rtx in [1, 2] {
@@ -4832,7 +5007,7 @@ print(json.dumps([(marker, pair, tags[pair]) for marker, pair in uniform.items()
                     let verified = verify_program_bank(
                         &catalog, &topo, &bank, Request::Auto, SparkReplyFormat::Bf16, &vec![188; rtx],
                     )?;
-                    assert_eq!(verified.package_name, package_name(pair));
+                    assert_eq!(verified.package_name, package_name(&pair));
                     let table = Qwen4Fitq2MemoryTable::build(
                         &catalog, &topo, None, Request::Auto, Some(&bank), SparkReplyFormat::Bf16,
                     )?;
@@ -4999,7 +5174,7 @@ print(json.dumps([(marker, pair, tags[pair]) for marker, pair in uniform.items()
         fused_spec.fused_gate_up = true;
         write_qwen4_fitq2_snapshot(fused_dir.path(), &fused_spec)?;
         let fused_cat = Qwen4Fitq2Catalog::open(&CheckpointView::select(fused_dir.path(), CoreView::Original)?)?;
-        assert_eq!(sep_cat.routed_pair, fused_cat.routed_pair);
+        assert_eq!(sep_cat.routed, fused_cat.routed);
         assert_eq!(sep_cat.routed_layers, fused_cat.routed_layers);
 
         // 2. Non-original CORE_VIEW refuses fail-closed (no MC views).
@@ -5056,15 +5231,20 @@ print(json.dumps([(marker, pair, tags[pair]) for marker, pair in uniform.items()
             );
         }
 
-        // 5. 3+ routed codes fail closed on Qwen4Fitq2Catalog::open (#1053).
+        // 5. 3+ routed codes bind the #1053 slot programs of the smallest class holding them;
+        //    a code no slot class decodes (fq5) is refused by name.
         let three_dir = tempfile::tempdir()?;
         let mut three_spec = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);
         three_spec.routed_codes = vec![FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K4P5];
         write_qwen4_fitq2_snapshot(three_dir.path(), &three_spec)?;
-        let err = Qwen4Fitq2Catalog::open(&CheckpointView::select(three_dir.path(), CoreView::Original)?)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("#1053"), "{err}");
+        let three = Qwen4Fitq2Catalog::open(&CheckpointView::select(three_dir.path(), CoreView::Original)?)?;
+        assert_eq!(three.routed, Fitq2RoutedPrograms::Slots(SlotClass::H));
+        let fq5_dir = tempfile::tempdir()?;
+        three_spec.routed_codes = vec![FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K5];
+        write_qwen4_fitq2_snapshot(fq5_dir.path(), &three_spec)?;
+        let err = format!("{:#}", Qwen4Fitq2Catalog::open(&CheckpointView::select(fq5_dir.path(), CoreView::Original)?)
+            .unwrap_err());
+        assert!(err.contains("slot class holds every routed code") && err.contains("fq5"), "{err}");
         Ok(())
     }
 
@@ -5073,7 +5253,7 @@ print(json.dumps([(marker, pair, tags[pair]) for marker, pair in uniform.items()
         let dir = tempfile::tempdir()?;
         write_qwen4_fitq2_snapshot(dir.path(), &Qwen4Fitq2FixtureSpec::for_flat(FITQ_Q2K3P5))?;
         let cat = Qwen4Fitq2Catalog::open(&CheckpointView::select(dir.path(), CoreView::Original)?)?;
-        assert_eq!(cat.routed_pair, QWEN4_FITQ2_FLAT_3P5_PAIR);
+        assert_eq!(cat.routed, Fitq2RoutedPrograms::Paired(QWEN4_FITQ2_FLAT_3P5_PAIR));
 
         let bank = tempfile::tempdir()?;
         let manifest = install_fitq2_program_bank(bank.path(), QWEN4_FITQ2_FLAT_3P5_PAIR, true, false, 4, true)?;

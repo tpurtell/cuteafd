@@ -157,8 +157,11 @@ pub(super) struct Fitq2SparkSource {
     pub geometry: cuteafd_core::ExpertGeometry,
     /// Valid routed backbone layer/sublayer IDs -> FITQ 2.0 `layer_prefix`.
     pub layer_prefixes: std::collections::BTreeMap<usize, String>,
-    /// Canonical ordered decoder tier markers (`[low, high]`).
+    /// The routed exports' `bits`, which name the package: the decoder pair, or the slot class
+    /// menu (#1053).
     pub tiers: Vec<usize>,
+    /// The routed layout the rank's layers bind (#1053): paired, or per-layer slots.
+    pub abi: cuteafd_loader_placement::formats::fitq2::Fitq2RoutedAbi,
     /// Supported Spark world counts (`1..=8`).
     pub supported_worlds: Vec<usize>,
     /// Pre-validated Qwen4 MoE catalog when `family == "qwen4_moe"`.
@@ -235,7 +238,8 @@ impl Fitq2SparkSource {
                     layer_prefixes.len(),
                     cfg.layers
                 );
-                let tiers = catalog.routed_pair.to_vec();
+                let tiers = catalog.routed.bits().to_vec();
+                let abi = catalog.routed.abi();
                 let supported_worlds =
                     cuteafd_loader_qwen4::families::qwen4::fitq2::FITQ2_SPARK_WORLDS.to_vec();
                 Ok(Self {
@@ -244,6 +248,7 @@ impl Fitq2SparkSource {
                     geometry,
                     layer_prefixes,
                     tiers,
+                    abi,
                     supported_worlds,
                     qwen4_catalog: Some(catalog),
                 })
@@ -363,7 +368,10 @@ impl Fitq2SparkSource {
                         "NemoChonk FITQ 2.0 sublayer {sub} has {count} routed projections, expected {expected_per_sub}"
                     );
                 }
-                let tiers = decoder_family(&projections)?;
+                let programs = cuteafd_loader_placement::formats::fitq2::fitq2_shared_routed_programs(view, || {
+                    decoder_family(&projections)
+                })?;
+                let (tiers, abi) = (programs.bits().to_vec(), programs.abi());
                 let h128_blocks = inter / 128;
                 let supported_worlds: Vec<usize> = (1..=8)
                     .filter(|&w| h128_blocks > 0 && h128_blocks % w == 0)
@@ -378,6 +386,7 @@ impl Fitq2SparkSource {
                     geometry,
                     layer_prefixes,
                     tiers,
+                    abi,
                     supported_worlds,
                     qwen4_catalog: None,
                 })
@@ -560,7 +569,7 @@ impl Fitq2SparkSource {
                     &self.view, catalog, layer, &part, true, a8, tile_order,
                 )?
             } else {
-                cuteafd_loader_placement::formats::fitq2::plan_routed_layer_staging_ep(
+                cuteafd_loader_placement::formats::fitq2::plan_routed_layer_staging_abi(
                     &self.view,
                     prefix,
                     routed_tp,
@@ -570,6 +579,7 @@ impl Fitq2SparkSource {
                     true,
                     a8,
                     tile_order,
+                    self.abi,
                 )?
             };
             owned_plans.push((layer, staged));

@@ -743,7 +743,8 @@ impl SparkAdmission {
                 ep_groups,
                 tile_order,
                 [12, 1],
-            )?;
+            )
+            .with_context(|| format!("FITQ 2.0 Spark rank {rank} m{cap} routed program"))?;
             ensure!(
                 meta.get("output_dtype").and_then(serde_json::Value::as_str)
                     == Some(expected_output_dtype),
@@ -4199,14 +4200,14 @@ mod tests {
         // Pre-C6 (missing fitq2_routed_layout) -> fails with Option-C error.
         let pre_c6 = run_with_pkg(Some(None), None, "bf16", Policy::Exact)
             .err()
-            .expect("pre-C6 manifest must fail")
-            .to_string();
+            .map(|e| format!("{e:#}"))
+            .expect("pre-C6 manifest must fail");
         assert!(pre_c6.contains("Option-C"), "{pre_c6}");
         // Mismatched layout (N64Major package for InputMajor plan) -> fails with Option-C error.
         let wrong_order = run_with_pkg(Some(Some("option_c_n64_major")), None, "bf16", Policy::Exact)
             .err()
-            .expect("mismatched layout must fail")
-            .to_string();
+            .map(|e| format!("{e:#}"))
+            .expect("mismatched layout must fail");
         assert!(wrong_order.contains("Option-C"), "{wrong_order}");
         // fitq_srow_bytes == 2 and omitted -> fail closed.
         assert!(run_with_pkg(None, Some(Some(2)), "bf16", Policy::Exact).is_err());

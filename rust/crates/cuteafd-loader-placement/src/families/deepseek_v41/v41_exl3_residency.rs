@@ -2,6 +2,7 @@
 //! No weight dequantization or tier-wide temporary payload is required.
 use crate::{OfficialV41Catalog, V41Exl3Manifest, V41Exl3ProjectionKind};
 use anyhow::{ensure, Context, Result};
+use std::collections::BTreeSet;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -683,16 +684,25 @@ impl V41Exl3Manifest {
             } else {
                 vec![4]
             }
+        } else if !draft && self.fitq2_abi == crate::formats::fitq2::Fitq2RoutedAbi::Slots {
+            // Slot ABI: the layer's own codes, every slot resident (DESIGN-1053 1.4(i)).
+            ensure!(!ergo_spark_grouped, "Ergo Spark grouped residency is valid for Ergo geometry only");
+            let codes = projections.iter().flatten().map(|p| p.bits).collect::<BTreeSet<_>>();
+            crate::formats::fitq2::fitq2_slot_tiers(&codes)
+                .with_context(|| format!("FITQ 2.0 slot layer {layer:?}"))?
         } else {
             ensure!(!ergo_spark_grouped, "Ergo Spark grouped residency is valid for Ergo geometry only");
             layer_tiers.to_vec()
         };
+        let slots = !draft && self.fitq2_abi == crate::formats::fitq2::Fitq2RoutedAbi::Slots;
+        // Descriptor and rotation copies: E x T on the paired layout, one E-row set in the slot ABI.
+        let copies = if slots { 1 } else { tiers.len() };
         let partition = if let Some(slice) = ling_slice { slice.range() }
             else { projections[0][0].intermediate_partition(world, rank)? };
         let width = partition.end - partition.start;
         let hidden = shape.hidden;
         let mut counts = vec![[0; 3]; tiers.len()];
-        let stride = experts * tiers.len();
+        let stride = experts * copies;
         let descriptor_bits = if experts <= 512 { 9 } else { 10 };
         let mut descriptor = vec![-1; 3 * stride];
         let mut locals = vec![[0; 3]; experts];
@@ -818,7 +828,7 @@ impl V41Exl3Manifest {
                     } else {
                         (intermediate, width * 2)
                     };
-                    let destinations = (0..tiers.len())
+                    let destinations = (0..copies)
                         .map(|copy| {
                             let global = copy * experts + expert;
                             (
@@ -858,7 +868,7 @@ impl V41Exl3Manifest {
             ergo_unit_major,
             ling_slice,
             ergo_spark_grouped,
-            fitq2_abi: Default::default(),
+            fitq2_abi: if slots { crate::formats::fitq2::Fitq2RoutedAbi::Slots } else { Default::default() },
             intermediate_start: partition.start,
             experts,
             intermediate: width,
@@ -1127,6 +1137,7 @@ pub(super) mod tests {
             // FITQ-only markers form no MCG family; `fitq_fixture` resolves its own.
             decoder_tiers: crate::families::deepseek_v41::v41_exl3::decoder_family(&projections).unwrap_or_default(),
             draft_decoder_tiers: None,
+            fitq2_abi: Default::default(),
             projections,
             storage: cuteafd_loader_io::formats::exl3_storage::Exl3StorageSource::GptqModel,
             ling3: None,

@@ -3555,6 +3555,138 @@ mod tests {
         Ok(())
     }
 
+    /// #1053 (a4): a Nano slot package (class L, layers on 3, 2 and 1 codes, real sublayer
+    /// numbering) prices its installed Spark workspaces and stages every Spark rank's own codes,
+    /// and the shared Spark admission validates its slot programs with the executor: today's slot
+    /// kernels serve decode capacities 1..=64 only, so the m80 program is refused by name until
+    /// the m80+ and prefill slot programs land (#1053 (c)-(e), (g)).
+    #[test]
+    fn fitq2_slot_package_spark_admission_refuses_m80_slot_programs() -> Result<()> {
+        use cuteafd_loader_nemochonk::{
+            families::nemochonk::fitq2::Fitq2Catalog,
+            plan::families::nemochonk::tests::{
+                nano_params_json, write_fitq2_nemochonk_snapshot_with_sha,
+                write_synthetic_nemochonk_fitq2_program_bank, Fitq2BankFixtureOpts, Fitq2FixtureOpts,
+            },
+        };
+        use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
+        use cuteafd_loader_placement::{
+            formats::fitq2::{ExpertTileOrder, Fitq2RoutedAbi, Fitq2RoutedPrograms},
+            plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill},
+        };
+        use cuteafd_loader_plan::plan::MediaMode;
+        use sha2::{Digest, Sha256};
+
+        let (rtx_gpus, sparks) = (1usize, 2usize);
+        let base = cuteafd_loader_nemochonk::families::nemochonk::config::NemoChonkConfig::from_params(
+            &nano_params_json())?;
+        let moe_layers: Vec<usize> =
+            base.moe_blocks().into_iter().map(|block| base.blocks[block].mixer_sublayer).collect();
+        let ckpt_dir = tempfile::tempdir()?;
+        let cfg = write_fitq2_nemochonk_snapshot_with_sha(
+            ckpt_dir.path(),
+            &nano_params_json(),
+            &Fitq2FixtureOpts {
+                routed_codes: vec!["fq1p25", "fq1p75", "fq2"],
+                layer_routed_codes: vec![
+                    (moe_layers[1], vec!["fq1p25", "fq2"]),
+                    (moe_layers[2], vec!["fq2p5"]),
+                    (base.n_layers, vec!["fq2p5", "fq3p5"]),
+                ],
+                down_code_shift: 1,
+                ..Default::default()
+            },
+            &|bytes: &[u8]| format!("{:x}", Sha256::digest(bytes)),
+        );
+        let view = CheckpointView::select(ckpt_dir.path(), CoreView::Original)?;
+        let cat = Fitq2Catalog::open(&cfg, &view, rtx_gpus)?;
+        assert_eq!(cat.routed, Fitq2RoutedPrograms::Slots(SlotClass::L));
+        let bank_dir = tempfile::tempdir()?;
+        let manifest = write_synthetic_nemochonk_fitq2_program_bank(
+            bank_dir.path(),
+            &cfg,
+            &cat,
+            &Fitq2BankFixtureOpts { rtx_worlds: vec![rtx_gpus], spark_worlds: vec![sparks], ..Default::default() },
+        );
+        let input = PlanInput::open_view_with_families(&view, cuteafd_loader_nemochonk::FAMILIES)?;
+        let inv = plan::header_inventory_for(&cfg, &input, cat.core_mode, true, rtx_gpus, sparks)?;
+        let executions = recipe::spark_executions_for(&cfg, &inv.routed_backend, 64, 2752, 3)?;
+        let RoutedBackend::Exl3 { codebook, tiers } = &inv.routed_backend else {
+            unreachable!("FITQ 2.0 routed backend")
+        };
+        assert_eq!(tiers.as_slice(), SlotClass::L.menu());
+        let spark_exl3_ws = workspace::spark_exl3_workspaces_from_fitq2_if_installed(
+            &cfg, *codebook, tiers, sparks, &executions, fitq_prefill::Request::Auto, inv.a8_block,
+            Some(&manifest),
+        )?
+        .expect("the slot bank installs its SM121 Spark layouts");
+        assert_eq!(spark_exl3_ws.len(), sparks);
+        for rank in 0..sparks {
+            let plans = cuteafd_loader_nemochonk::families::nemochonk::fitq2::plan_trunk_routed_staging(
+                &cfg, &cat, &view, sparks, rank, true, ExpertTileOrder::InputMajor)?;
+            assert!(plans.values().all(|plan| plan.abi == Fitq2RoutedAbi::Slots));
+            assert_eq!(plans[&moe_layers[2]].tiers.len(), 1);
+        }
+
+        let solve_settings = recipe::Settings {
+            context: p::Context::resolve(262_144, Some(262_144)),
+            pool: Some(262_144),
+            target: None,
+            slots: 16,
+            marks: 2,
+            decode_rows: 64,
+            device_sampling: true,
+            prefill: p::PrefillShape { rows: 2752, waves: 3 },
+            kv: cuteafd_loader_placement::family_options::NemoChonkKvFormats::DEFAULT,
+            onboard: p::Pin::Exact(0),
+            mtp: true,
+            vision: MediaMode::Off,
+            vision_replicas: 1,
+            vision_peer_ranks: None,
+            media_cache_bytes: 0,
+            graphs: false,
+            host_prefix: None,
+            replies: Default::default(),
+            weight_limit: None,
+            peer_diagnostics: false,
+            rtx_expert_workspace: None,
+            mtp_expert_workspace: None,
+            fitq_prefill: fitq_prefill::Request::Auto,
+            trellis_scratch: None,
+            head_trellis_scratch: None,
+            mtp_trellis_scratch: None,
+            spark_exl3_workspaces: Some(spark_exl3_ws),
+        };
+        let working = SparkWorkingSet {
+            rtx_layers: Vec::new(),
+            spark_layers: moe_layers.clone(),
+            spark_ranks: sparks,
+            prefill_lanes: 1,
+        };
+        let geom = recipe::geometry(&cfg);
+        let link = recipe::spark_link_for(&cfg, sparks, &solve_settings, inv.spark_ingress())
+            .map_err(|r| anyhow::anyhow!("spark_link_for: {r}"))?
+            .into_iter()
+            .next()
+            .expect("Spark link");
+        let model = ModelAdmission::for_clients(
+            geom,
+            link.geometry().endpoints.endpoint,
+            link.geometry().endpoints.rings,
+            1,
+            executions,
+        )?;
+        let Err(error) = plan_fitq2_spark_admission(
+            &cfg, &cat, &view, geom, &working, rtx_gpus, sparks, model, fitq_prefill::Policy::Exact,
+            &manifest, None, None, &[120usize << 30; 2],
+        ) else {
+            panic!("the m80 slot program must be refused");
+        };
+        let error = format!("{error:#}");
+        assert!(error.contains("Spark rank 0 m80") && error.contains("1..=64 rows"), "{error}");
+        Ok(())
+    }
+
     #[test]
     fn fitq2_spark_admission_plan_matches_solved_assignments_owners_and_fails_closed() -> Result<()> {
         use cuteafd_loader_nemochonk::{
@@ -4540,6 +4672,7 @@ mod tests {
                 projections: BTreeMap::new(),
                 decoder_tiers: trunk,
                 draft_decoder_tiers: draft,
+                fitq2_abi: Default::default(),
                 storage: cuteafd_loader_io::formats::exl3_storage::Exl3StorageSource::Headers,
                 ling3: None,
                 resident_bytes: Default::default(),

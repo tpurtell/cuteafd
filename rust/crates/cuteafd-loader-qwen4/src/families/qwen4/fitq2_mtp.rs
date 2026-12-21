@@ -90,7 +90,11 @@ fn draft_experts(
     cfg: &Qwen4Config,
     order: ExpertTileOrder,
 ) -> Result<(RoutedLayerStaging, [usize; 2])> {
-    let routed = plan_routed_layer_staging(view, "mtp.layers.0.mlp", 1, 0, false, false, order)?;
+    // Draft experts bind one exported pair program: the #1053 slot ABI covers backbone layers.
+    const PAIR_ONLY: &str = "Qwen4 FITQ MTP draft experts need one exported pair program (the #1053 slot \
+        programs serve backbone layers only)";
+    let routed = plan_routed_layer_staging(view, "mtp.layers.0.mlp", 1, 0, false, false, order)
+        .context(PAIR_ONLY)?;
     ensure!(
         routed.gated
             && routed.experts == cfg.experts
@@ -104,7 +108,8 @@ fn draft_experts(
             .iter()
             .map(|p| p.marker as usize)
             .collect(),
-    )?;
+    )
+    .context(PAIR_ONLY)?;
     routed.verify_accounting()?;
     Ok((routed, routed_pair))
 }

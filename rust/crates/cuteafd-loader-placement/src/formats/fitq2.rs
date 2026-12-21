@@ -380,6 +380,27 @@ pub fn fitq2_routed_abi(view: &CheckpointView) -> Result<Fitq2RoutedAbi> {
     Ok(Fitq2RoutedAbi::Slots)
 }
 
+/// The routed programs of a checkpoint staged by the shared planner ([`plan_routed_staging_abi`],
+/// NemoChonk): the family's exported pair (`pair`) when [`fitq2_routed_abi`] keeps the paired
+/// layout, otherwise the slot class of its layers' codes.
+pub fn fitq2_shared_routed_programs(
+    view: &CheckpointView,
+    pair: impl FnOnce() -> Result<Vec<usize>>,
+) -> Result<Fitq2RoutedPrograms> {
+    match fitq2_routed_abi(view)? {
+        Fitq2RoutedAbi::Paired => {
+            let tiers = pair()?;
+            let pair = <[usize; 2]>::try_from(tiers.as_slice())
+                .map_err(|_| anyhow::anyhow!("FITQ 2.0 decoder tiers {tiers:?} are not one pair"))?;
+            Ok(Fitq2RoutedPrograms::Paired(pair))
+        }
+        Fitq2RoutedAbi::Slots => {
+            let codes = fitq2_layer_codes(view)?;
+            Fitq2RoutedPrograms::slots(codes.iter().map(|(prefix, codes)| (prefix.clone(), codes)))
+        }
+    }
+}
+
 /// A slot-ABI layer whose code set hits a measured cell of the default dispatch table: the table
 /// keeps the flat or paired program there (TJ Ask #336, never slower), but that program needs the
 /// paired layout, so the slot plan runs the general kernel at this capacity, measured slower. A gap
@@ -463,6 +484,124 @@ impl Fitq2SlotsRecord {
         ensure!(routed_layout == Some(routed_layout_name(self.tile_order)),
             "FITQ 2.0 slot export tile order {:?} differs from its routed layout {routed_layout:?}", self.tile_order);
         Ok(class)
+    }
+}
+
+/// The routed programs a FITQ 2.0 checkpoint's backbone layers bind (#1053 (a4)), and so the
+/// routed package a serving family loads.
+///
+/// - `Paired`: one exported pair (or the flat form with its empty sibling) serves every layer on
+///   the legacy paired layout, byte-identical to before #1053.
+/// - `Slots`: the slot-class binaries of the general kernel, the smallest width class whose menu
+///   holds every routed code. Each layer stages its own 1..=4 codes (DESIGN-1053 1.4(i)).
+///
+/// [`Self::bits`] is what the package's exports record as `bits` (the pair, or the class menu,
+/// which the slot exporter writes), and so what names the package (`exl3-<family>-k<tags>-fitq`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fitq2RoutedPrograms {
+    Paired([usize; 2]),
+    Slots(cuteafd_loader_io::formats::fitq2::slots::SlotClass),
+}
+
+impl Fitq2RoutedPrograms {
+    /// `Paired(pair)` when the family resolved one exported pair for the checkpoint, otherwise
+    /// the slot programs of its layers' code sets. When neither serves, the error names both.
+    pub fn resolve<'a>(
+        pair: Result<[usize; 2]>,
+        layers: impl IntoIterator<Item = (String, &'a BTreeSet<usize>)>,
+    ) -> Result<Self> {
+        let pair_error = match pair {
+            Ok(pair) => return Ok(Self::Paired(pair)),
+            Err(error) => error,
+        };
+        Self::slots(layers).map_err(|slot_error| {
+            anyhow::anyhow!(
+                "no exported pair program decodes this FITQ 2.0 checkpoint ({pair_error:#}), and the slot ABI \
+                 cannot serve it either: {slot_error:#}"
+            )
+        })
+    }
+
+    /// The slot programs of these layers (name, routed codes): every layer holds 1..=4 codes, and
+    /// one slot class holds all of them. Codes outside every class menu (`fq5`, `fq5p5`) are
+    /// refused by name, never mapped.
+    pub fn slots<'a>(layers: impl IntoIterator<Item = (String, &'a BTreeSet<usize>)>) -> Result<Self> {
+        use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
+        let mut all = BTreeSet::new();
+        for (layer, codes) in layers {
+            fitq2_slot_tiers(codes).with_context(|| layer.clone())?;
+            all.extend(codes.iter().copied());
+        }
+        ensure!(!all.is_empty(), "FITQ 2.0 checkpoint has no routed codes");
+        let class = SlotClass::for_codes(all.iter().copied())
+            .context("no FITQ 2.0 slot class holds every routed code")?;
+        Ok(Self::Slots(class))
+    }
+
+    pub fn abi(self) -> Fitq2RoutedAbi {
+        match self {
+            Self::Paired(_) => Fitq2RoutedAbi::Paired,
+            Self::Slots(_) => Fitq2RoutedAbi::Slots,
+        }
+    }
+
+    pub fn pair(self) -> Option<[usize; 2]> {
+        match self {
+            Self::Paired(pair) => Some(pair),
+            Self::Slots(_) => None,
+        }
+    }
+
+    /// The `bits` every routed export of the package records, which also name the package.
+    pub fn bits(&self) -> &[usize] {
+        match self {
+            Self::Paired(pair) => pair,
+            Self::Slots(class) => class.menu(),
+        }
+    }
+
+    /// The routed tiers of one layer on one rank, given the codes of the rank's own experts: the
+    /// pair on the paired layout, the rank's own codes in ascending tile bytes in the slot ABI.
+    pub fn layer_tiers(&self, local_codes: &BTreeSet<usize>) -> Result<Vec<usize>> {
+        match self {
+            Self::Paired(pair) => {
+                for code in local_codes {
+                    ensure!(pair.contains(code), "FITQ 2.0 routed code {code} is absent from pair {pair:?}");
+                }
+                Ok(pair.to_vec())
+            }
+            Self::Slots(class) => {
+                let tiers = fitq2_slot_tiers(local_codes)?;
+                ensure!(tiers.iter().all(|code| class.menu().contains(code)),
+                    "FITQ 2.0 routed codes {tiers:?} leave the slot class {} menu", class.name());
+                Ok(tiers)
+            }
+        }
+    }
+
+    /// Check one routed export of a slot package (`v41_exl3.json`) against the runtime's record,
+    /// menu and tile-order rules ([`Fitq2SlotsRecord::class`]), and that its class is this
+    /// package's. It returns the export's tile order. Capacity limits of the slot kernels are the
+    /// executor's to enforce at bind. `None` for a paired package, whose exports are checked by
+    /// their `bits`.
+    pub fn check_slot_export(&self, manifest: &serde_json::Value) -> Result<Option<ExpertTileOrder>> {
+        let Self::Slots(class) = self else {
+            ensure!(Fitq2SlotsRecord::of(manifest)?.is_none(),
+                "a FITQ 2.0 slot-class export cannot serve a checkpoint planned on the paired layout");
+            return Ok(None);
+        };
+        let record = Fitq2SlotsRecord::of(manifest)?.with_context(|| format!(
+            "FITQ 2.0 slot class {} package export lacks its fitq2_slots record (a paired or flat program \
+             cannot bind slot layers)", class.name()))?;
+        let bits = manifest.get("bits").cloned().map(serde_json::from_value::<Vec<usize>>).transpose()
+            .context("invalid FITQ 2.0 export bits")?.unwrap_or_default();
+        let version = manifest.get("native_info_version").and_then(serde_json::Value::as_u64)
+            .map(u32::try_from).transpose().context("invalid native_info_version")?;
+        let found = record.class(&bits, version, manifest.get("activations").and_then(serde_json::Value::as_str),
+            manifest.get("fitq2_routed_layout").and_then(serde_json::Value::as_str))?;
+        ensure!(found == *class, "FITQ 2.0 slot export is class {}, but this checkpoint's codes need the class {} \
+            package", found.name(), class.name());
+        Ok(Some(record.tile_order))
     }
 }
 

@@ -29,7 +29,7 @@ fn catalog_with_stages(stages: usize) -> OfficialV41Catalog {
     }
     OfficialV41Catalog::from_test_exl3(Some(config), shape, Default::default(), vec![], V41Exl3Manifest {
         experts: shape, naming: V41Exl3Naming::CheckpointNative, codebook: Exl3Codebook::Mul1, projections,
-        decoder_tiers: vec![25, 3], draft_decoder_tiers: Some(vec![3, 4]), storage: Exl3StorageSource::Headers,
+        decoder_tiers: vec![25, 3], draft_decoder_tiers: Some(vec![3, 4]), fitq2_abi: Default::default(), storage: Exl3StorageSource::Headers,
         ling3: None, resident_bytes: Default::default() })
 }
 

@@ -3568,6 +3568,12 @@ pub struct Fitq2FixtureOpts {
     pub exact_core_stem: Option<String>,
     /// Routed expert code list assigned round-robin across experts (e.g. `vec!["fq2p5", "fq3p5"]`).
     pub routed_codes: Vec<&'static str>,
+    /// Per record layer (`fitq_manifest.json` `layer`, the MTP unit at `n_layers`) code lists
+    /// replacing `routed_codes` there (`#1053` slot packages whose layers use different code sets).
+    pub layer_routed_codes: Vec<(usize, Vec<&'static str>)>,
+    /// Each expert's `w2` code is the one `down_code_shift` places after its `w1` code in its
+    /// sublayer's list (0: `w2` shares the `w1` code).
+    pub down_code_shift: usize,
     /// Optional routed expert tensor (`layers.X.experts.E.w1.weight`) forced to `Kind::Exact` BF16.
     pub exact_routed_name: Option<String>,
     /// Whether MTP routed experts use FITQ 2.0 (`true`) or native MXFP4 `Kind::Exact` (`false`).
@@ -3603,6 +3609,8 @@ impl Default for Fitq2FixtureOpts {
             core_code_override: None,
             exact_core_stem: None,
             routed_codes: vec!["fq2p5", "fq3p5"],
+            layer_routed_codes: Vec::new(),
+            down_code_shift: 0,
             exact_routed_name: None,
             mtp_routed_fitq2: true,
             include_mtp: true,
@@ -3621,6 +3629,13 @@ impl Default for Fitq2FixtureOpts {
 #[cfg(any(test, feature = "test-support"))]
 fn fitq2_code_meta(code: &str) -> (usize, u32) {
     match code {
+        // Units from `cuteafd_loader_io::formats::fitq2` (SparkInfer `FITQ2_LOW_CODES`).
+        "fq0p5" => (4, 0x3f40_bff2),
+        "fq0p75" => (6, 0x3fa4_3882),
+        "fq1" => (8, 0x3e56_958a),
+        "fq1p25" => (10, 0x3e18_ad25),
+        "fq1p5" => (12, 0x3e19_eed5),
+        "fq1p75" => (14, 0x3e24_ed9b),
         "fq2" => (16, 0x3e00_4030),
         "fq2p5" => (20, 0x3e05_617a),
         "fq3" => (24, 0x3e18_a01c),
@@ -4019,7 +4034,13 @@ pub fn write_fitq2_nemochonk_snapshot_with_sha(
                 });
                 continue;
             }
-            let code = opts.routed_codes[expert_idx % opts.routed_codes.len()];
+            let codes = opts
+                .layer_routed_codes
+                .iter()
+                .find(|(layer, _)| *layer as i64 == layer_id)
+                .map_or(&opts.routed_codes, |(_, codes)| codes);
+            let shift = if proj == "w2" { opts.down_code_shift } else { 0 };
+            let code = codes[(expert_idx + shift) % codes.len()];
             let stack = if is_mtp_routed { "mtp" } else { "experts" };
             let sign_in = ensure_sign_group(&mut recs, &mut next_part, layer_id, stack, k);
             push_linear(
@@ -4637,7 +4658,13 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
     let lut_bytes = vec![0xA5u8; 4096];
     let lut_sha256 = cuteafd_core::reply_ref_table::table_sha256_hex(&lut_bytes);
 
-    let write_routed_layout = |pkg_tiers: &[usize], layout_name: &str, width: usize, compute: [u64; 2]| {
+    // A slot package's trunk exports are `#1053` slot-class binaries (native info version 4).
+    let slot_class = match catalog.routed {
+        cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms::Slots(class) => Some(class),
+        cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms::Paired(_) => None,
+    };
+    let write_routed_layout = |pkg_tiers: &[usize], layout_name: &str, width: usize, compute: [u64; 2],
+        slots: Option<cuteafd_loader_io::formats::fitq2::slots::SlotClass>| {
         let pkg_name = Exl3Codebook::FitqF32.package_name(family, pkg_tiers);
         let pkg_root = share.join("exl3").join(&pkg_name);
         let elf_bytes =
@@ -4770,6 +4797,36 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
             if let Some(layout) = opts.routed_layout {
                 doc["fitq2_routed_layout"] = json!(layout);
             }
+            if let Some(class) = slots {
+                let mut pointers: Vec<String> =
+                    ["rotation_input_ptr", "rotation_gate", "rotation_up"].map(Into::into).into();
+                for slot in 0..4 {
+                    for field in ["w13", "w2", "w13_scales", "w2_scales", "w13_global", "w2_global"] {
+                        pointers.push(format!("t{slot}_{field}_ptr"));
+                    }
+                }
+                pointers.extend(["fc1", "activated", "fc2", "packed_route_indices", "raw_topk_ids",
+                    "block_expert_ids", "packed_route_count", "descriptor_map_ptr", "global_to_combined_ptr",
+                    "topk_weights_ptr", "fc1_scratch", "fc2_scratch", "workspace", "intermediate_rotations_ptr",
+                    "up_suh_ptr", "trellis_lut_ptr"].map(String::from));
+                let mut scalars: Vec<String> = ["total_experts", "active_m", "grid_x"].map(Into::into).into();
+                for name in ["code", "gate_experts", "up_experts", "fc2_experts"] {
+                    scalars.extend((0..4).map(|slot| format!("tier{slot}_{name}")));
+                }
+                scalars.push("route_num_experts".into());
+                let tile_order = match opts.routed_layout {
+                    Some("option_c_n64_major") => "n64_major",
+                    _ => "input_major",
+                };
+                doc["activations"] = json!("a8");
+                doc["native_info_version"] = json!(4);
+                doc["fitq2_slots"] = json!({
+                    "abi_version": 1, "slot_count": 4, "slot_class": class.name(), "menu": class.menu(),
+                    "fitq_code_menu": class.menu_mask(), "tile_order": tile_order, "path": "a8_decode",
+                });
+                doc["objects"][0]["pointer_slots"] = json!(pointers);
+                doc["objects"][0]["scalar_slots"] = json!(scalars);
+            }
             std::fs::write(
                 dir.join("v41_exl3.json"),
                 serde_json::to_vec_pretty(&doc).unwrap(),
@@ -4780,11 +4837,11 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
 
     let trunk_tiers = catalog.routed_manifest.decoder_tiers();
     for &rtx in &opts.rtx_worlds {
-        write_routed_layout(trunk_tiers, &format!("rtx-tp{rtx}"), inter / rtx, [12, 0]);
+        write_routed_layout(trunk_tiers, &format!("rtx-tp{rtx}"), inter / rtx, [12, 0], slot_class);
     }
     if opts.include_mtp && catalog.has_mtp && catalog.mtp_routed_is_fitq2 {
         let draft_tiers = catalog.routed_manifest.draft_decoder_tiers();
-        write_routed_layout(draft_tiers, "rtx-tp1", inter, [12, 0]);
+        write_routed_layout(draft_tiers, "rtx-tp1", inter, [12, 0], None);
     }
     for &sparks in &opts.spark_worlds {
         if sparks == 0 {
@@ -4797,6 +4854,7 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
                 &format!("tp{sparks}-rank{rank}"),
                 inter / sparks,
                 [12, 1],
+                slot_class,
             );
         }
     }
@@ -4812,10 +4870,14 @@ mod fitq2_native_tests {
             Exl3Codebook, FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K4P5, FITQ_Q3K5,
             FITQ_Q4K6,
         },
-        fitq2::A8Block,
+        fitq2::{slots::SlotClass, A8Block},
+        exl3_storage::{FITQ_FQ1, FITQ_FQ1P25, FITQ_FQ1P5, FITQ_FQ1P75},
     };
     use cuteafd_loader_placement::{
-        formats::trellis_core::{CoreSplit, CoreWeightLayout},
+        formats::{
+            fitq2::{ExpertTileOrder, Fitq2RoutedPrograms},
+            trellis_core::{CoreSplit, CoreWeightLayout},
+        },
         plan::fitq_prefill,
     };
     use cuteafd_loader_plan::plan::PlanInput;
@@ -5137,12 +5199,24 @@ mod fitq2_native_tests {
             assert_eq!(cat.routed_manifest.decoder_tiers(), expected_tiers.as_slice(), "codes={codes:?}");
         }
 
-        // Unsupported routed codes / mixes must fail closed!
+        // Code sets no exported pair decodes take the #1053 slot class holding them all.
+        for (codes, class) in [(&["fq2p5", "fq3p5", "fq4"][..], SlotClass::H), (&["fq2", "fq6"], SlotClass::H),
+            (&["fq1p25", "fq1p75", "fq2"], SlotClass::L), (&["fq1", "fq3"], SlotClass::M)] {
+            let dir = tempfile::tempdir().unwrap();
+            let opts = Fitq2FixtureOpts { routed_codes: codes.to_vec(), include_mtp: false, ..Default::default() };
+            let cfg = write_fitq2(dir.path(), &tiny_params_json(), &opts);
+            let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+            let cat = Fitq2Catalog::open(&cfg, &view, 1).unwrap_or_else(|e| panic!("codes={codes:?}: {e:#}"));
+            assert_eq!(cat.routed, Fitq2RoutedPrograms::Slots(class), "codes={codes:?}");
+            assert_eq!(cat.routed_manifest.decoder_tiers(), class.menu(), "codes={codes:?}");
+        }
+
+        // Unsupported routed codes / mixes must fail closed: neither a pair nor a slot class.
         let unsupported: &[&[&str]] = &[
             &["plain8"],
             &["fq5p5"],
-            &["fq2p5", "fq3p5", "fq4"],
-            &["fq2", "fq6"],
+            &["fq2p5", "fq3p5", "fq5"],
+            &["fq2", "fq5"],
         ];
         for codes in unsupported {
             let dir = tempfile::tempdir().unwrap();
@@ -5157,6 +5231,117 @@ mod fitq2_native_tests {
                 "unsupported routed codes {codes:?} must fail closed"
             );
         }
+    }
+
+    /// #1053 (a4): a Nano FITQ 2.0 slot package (real sublayer numbering) whose MoE layers use
+    /// 3, 2, 1 and 3 codes of class L, with FC2 one code after FC1, opens on the slot ABI, stages
+    /// each layer's own codes over one expert stride on 1-2 RTX and 2 Sparks, and passes the bank
+    /// check against a complete slot-class bank. Its pair-coded MTP drafter keeps its pair
+    /// programs; a 3-code drafter, a slot bank without Spark layouts for remote workers, and a
+    /// slot bank of another class are refused by name.
+    #[test]
+    fn fitq2_native_slot_package_stages_and_verifies_on_rtx_and_sparks() {
+        use crate::families::nemochonk::fitq2::{verify_fitq2_program_bank, Fitq2ProgramBankRequest};
+        let base = NemoChonkConfig::from_params(&nano_params_json()).unwrap();
+        let moe_layers: Vec<usize> =
+            base.moe_blocks().into_iter().map(|block| base.blocks[block].mixer_sublayer).collect();
+        let mut opts = Fitq2FixtureOpts {
+            routed_codes: vec!["fq1p25", "fq1p75", "fq2"],
+            down_code_shift: 1,
+            layer_routed_codes: vec![
+                (moe_layers[1], vec!["fq1p25", "fq2"]),
+                (moe_layers[2], vec!["fq2p5"]),
+                (moe_layers[3], vec!["fq1", "fq1p5", "fq2p5"]),
+                (base.n_layers, vec!["fq2p5", "fq3p5"]),
+            ],
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = write_fitq2(dir.path(), &nano_params_json(), &opts);
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let cat = Fitq2Catalog::open(&cfg, &view, 1).unwrap();
+        assert_eq!(cat.routed, Fitq2RoutedPrograms::Slots(SlotClass::L));
+        assert_eq!(cat.routed_manifest.decoder_tiers(), SlotClass::L.menu());
+        assert_eq!(cat.routed_manifest.draft_decoder_tiers(), [FITQ_Q3K2P5, FITQ_Q2K3P5]);
+        let expected = |layer: usize| -> Vec<usize> {
+            match moe_layers.iter().position(|&l| l == layer) {
+                Some(1) => vec![FITQ_FQ1P25, FITQ_FQ2],
+                Some(2) => vec![FITQ_Q3K2P5],
+                Some(3) => vec![FITQ_FQ1, FITQ_FQ1P5, FITQ_Q3K2P5],
+                _ => vec![FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2],
+            }
+        };
+        for (world, spark) in [(1, false), (2, false), (2, true)] {
+            for rank in 0..world {
+                let plans = fitq2::plan_trunk_routed_staging(&cfg, &cat, &view, world, rank, spark,
+                    ExpertTileOrder::InputMajor).unwrap();
+                assert_eq!(plans.keys().copied().collect::<Vec<_>>(), moe_layers);
+                for (&layer, plan) in &plans {
+                    assert_eq!(plan.abi, cuteafd_loader_placement::formats::fitq2::Fitq2RoutedAbi::Slots);
+                    assert_eq!(plan.tiers.iter().map(|t| t.marker as usize).collect::<Vec<_>>(), expected(layer),
+                        "world {world} rank {rank} layer {layer}");
+                    assert_eq!((plan.descriptor_map.len(), plan.replicated_rotation_bytes),
+                        (3 * cfg.moe.num_experts, 0));
+                }
+            }
+        }
+
+        let bank_dir = tempfile::tempdir().unwrap();
+        let manifest = write_synthetic_nemochonk_fitq2_program_bank(bank_dir.path(), &cfg, &cat,
+            &Fitq2BankFixtureOpts { rtx_worlds: vec![1, 2], spark_worlds: vec![2], ..Default::default() });
+        let moe = moe_layers.len();
+        let request = |rtx_gpus, sparks, onboard_layers| Fitq2ProgramBankRequest {
+            manifest_path: &manifest,
+            rtx_gpus,
+            sparks,
+            onboard_layers,
+            mtp: true,
+            decode_rows: 64,
+            prefill_rows: if sparks == 0 { 4096 } else { 2752 },
+            prefill_waves: if sparks == 0 { 1 } else { 3 },
+            fitq_prefill: fitq_prefill::Request::Auto,
+        };
+        for (rtx, sparks, onboard) in [(1, 0, moe), (2, 0, moe), (1, 2, 6), (2, 2, 0)] {
+            let report = verify_fitq2_program_bank(&cfg, &cat, &request(rtx, sparks, onboard))
+                .unwrap_or_else(|e| panic!("{rtx} RTX + {sparks} Sparks: {e:#}"));
+            assert_eq!(report.spark_bank_verified_locally, sparks > 0);
+            assert!(report.mtp_routed_manifests_verified > 0);
+            assert_eq!(report.rtx_routed_manifests_verified > 0, onboard > 0);
+        }
+        // A slot package needs installed Spark layouts: remote workers have no slot estimate.
+        let pkg = bank_dir.path().join("share/exl3")
+            .join(Exl3Codebook::FitqF32.package_name("nemochonk_nano", SlotClass::L.menu()));
+        std::fs::remove_dir_all(pkg.join("tp2-rank0")).unwrap();
+        std::fs::remove_dir_all(pkg.join("tp2-rank1")).unwrap();
+        let error = format!("{:#}", verify_fitq2_program_bank(&cfg, &cat, &request(1, 2, 0)).unwrap_err());
+        assert!(error.contains("slot class L") && error.contains("no Spark workspace estimate"), "{error}");
+        // A bank of another class.
+        opts.routed_codes = vec!["fq1p25", "fq1p75", "fq3"];
+        let other_dir = tempfile::tempdir().unwrap();
+        let other_cfg = write_fitq2(other_dir.path(), &nano_params_json(), &opts);
+        let other_view = CheckpointView::select(other_dir.path(), CoreView::Original).unwrap();
+        let other_cat = Fitq2Catalog::open(&other_cfg, &other_view, 1).unwrap();
+        assert_eq!(other_cat.routed, Fitq2RoutedPrograms::Slots(SlotClass::M));
+        let m_bank = tempfile::tempdir().unwrap();
+        write_synthetic_nemochonk_fitq2_program_bank(m_bank.path(), &other_cfg, &other_cat,
+            &Fitq2BankFixtureOpts::default());
+        let l_pkg = Exl3Codebook::FitqF32.package_name("nemochonk_nano", SlotClass::L.menu());
+        let m_pkg = Exl3Codebook::FitqF32.package_name("nemochonk_nano", SlotClass::M.menu());
+        std::fs::rename(m_bank.path().join("share/exl3").join(m_pkg), pkg.with_file_name(&l_pkg).with_extension("m"))
+            .unwrap();
+        std::fs::remove_dir_all(&pkg).unwrap();
+        std::fs::rename(pkg.with_file_name(&l_pkg).with_extension("m"), &pkg).unwrap();
+        let error = format!("{:#}", verify_fitq2_program_bank(&cfg, &cat, &request(1, 0, moe)).unwrap_err());
+        assert!(error.contains("rtx-tp1"), "{error}");
+
+        // The MTP drafter decodes on one exported pair program.
+        opts.routed_codes = vec!["fq1p25", "fq1p75", "fq2"];
+        opts.layer_routed_codes = vec![(cfg.n_layers, vec!["fq1p25", "fq1p75", "fq2"])];
+        let mtp_dir = tempfile::tempdir().unwrap();
+        let mtp_cfg = write_fitq2(mtp_dir.path(), &nano_params_json(), &opts);
+        let mtp_view = CheckpointView::select(mtp_dir.path(), CoreView::Original).unwrap();
+        let error = format!("{:#}", Fitq2Catalog::open(&mtp_cfg, &mtp_view, 1).unwrap_err());
+        assert!(error.contains("MTP draft experts need one exported pair program"), "{error}");
     }
 
     #[test]
