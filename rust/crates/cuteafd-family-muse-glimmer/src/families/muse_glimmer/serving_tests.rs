@@ -1,0 +1,78 @@
+use super::serve::ServeArgs;
+use clap::Parser;
+use cuteafd_loader_plan::plan::resolve_decode_lanes;
+
+#[derive(Parser)]
+struct Command {
+    #[command(flatten)]
+    serve: ServeArgs,
+}
+
+#[test]
+fn console_text_accepts_both_launcher_settings() {
+    for enabled in [true, false] {
+        let command = Command::try_parse_from([
+            "serve-muse-glimmer",
+            "--snapshot",
+            ".",
+            "--native-lib",
+            "libcuteafd_native.so",
+            "--console-text",
+            &enabled.to_string(),
+        ])
+        .unwrap();
+        assert_eq!(command.serve.console.console_text, enabled);
+    }
+}
+
+#[test]
+fn single_lane_uses_the_shared_scheduler() {
+    for gpus in [1, 2] {
+        assert_eq!(
+            resolve_decode_lanes("muse_glimmer", None, 16, gpus).unwrap(),
+            1
+        );
+        let error = resolve_decode_lanes("muse_glimmer", Some(2), 16, gpus).unwrap_err();
+        assert!(error.to_string().contains("#1070"));
+    }
+    // The shared scheduler gates run_one and lanes::commit for all its backends.
+    let serve = include_str!("serve.rs");
+    assert_eq!(serve.matches("scheduler::schedule(").count(), 1);
+    for source in [
+        serve,
+        include_str!("backend.rs"),
+        include_str!("startup.rs"),
+    ] {
+        assert!(!source.contains("LaneSet::"));
+    }
+}
+
+#[test]
+fn readiness_follows_prewarm_cache_capacity_and_inventory() {
+    let startup = include_str!("startup.rs");
+    let (_, warmed) = startup
+        .split_once("engine.prewarm(args.decode_graphs)?")
+        .unwrap();
+    assert!(warmed.contains("serve::schedule("));
+
+    let backend = include_str!("backend.rs");
+    let (_, cached) = backend
+        .split_once("PrefixCache::new(layout, config, host)?")
+        .unwrap();
+    assert!(
+        cached
+            .split_once("Ok((family, cache))")
+            .unwrap()
+            .0
+            .contains("context::set_kv(")
+    );
+
+    let serve = include_str!("serve.rs");
+    let (schedule, run) = serve.split_once("pub async fn run(").unwrap();
+    assert_eq!(schedule.matches(".send(Ok(").count(), 1);
+    let (_, callback) = schedule.split_once("scheduler::schedule(").unwrap();
+    let (_, probed) = callback.split_once("inventory::startup_probe(").unwrap();
+    assert!(probed.contains(".send(Ok(api))"));
+    let (_, initialized) = run.split_once("rx.await").unwrap();
+    assert!(initialized.contains("cuteafd_bench::ready("));
+}

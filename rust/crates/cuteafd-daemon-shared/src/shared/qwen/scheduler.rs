@@ -152,7 +152,8 @@ pub trait Backend<'a> {
     fn require_live(&self) -> Result<()>;
     /// Query outstanding completion markers once before parking. Never wait or submit work.
     fn poll_idle(&self) -> Result<()> { Ok(()) }
-    fn log_table_stats(&self, phase: &str);
+    /// Only backends with a mapped token table have read-ahead statistics.
+    fn log_table_stats(&self, _phase: &str) {}
     // Family write validation uses the actual cache pool after admission/COW.
     fn prefill_device(&self, placement: &mut Self::Placement, tokens: &[u32], logit_rows: usize,
         pool: &cuteafd_engine::prefix::RefPagePool)

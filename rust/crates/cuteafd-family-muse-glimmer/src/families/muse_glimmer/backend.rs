@@ -399,9 +399,9 @@ impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
     }
     fn history(&self, _: &Placement) {}
     fn require_live(&self) -> Result<()> {
-        Ok(())
+        // Media handoffs can occur between scheduler loop checks.
+        self.library().check_peer_wait_timeout()
     }
-    fn log_table_stats(&self, _: &str) {}
     fn prefill_device(
         &self,
         p: &mut Placement,
