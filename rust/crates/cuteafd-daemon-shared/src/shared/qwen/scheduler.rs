@@ -875,7 +875,11 @@ mod readiness_tests {
     fn scheduler_prefix_cache_is_initialized_before_readiness() {
         let source = include_str!("scheduler.rs");
         let schedule = source.split_once("\npub fn schedule").unwrap().1;
-        assert!(schedule.find("engine.prefix_cache(").unwrap() < schedule.find("}, initialized)?").unwrap());
+        let (init, ready) = schedule.split_once("}, initialized)?;").unwrap();
+        assert!(init.contains("engine.prefix_cache("));
+        assert!(init.contains("prefix.reserve.config("));
+        assert!(init.contains("tokio::runtime::Builder::"));
+        assert!(!ready.split_once("loop {").unwrap().0.contains('?'));
     }
 
     #[test]
@@ -1234,7 +1238,7 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
     // Publish readiness only after all fallible scheduler-owned startup work.
     let gpu_turn = media.encoder().gpu_turn();
     let turn = crate::shared::gpu_turn::SchedulerMedia::new(gpu_turn.as_deref())?;
-    let (family, mut cache, markers, mut grammars, tokenizer, mut selector, mut shared, mut trace, mut prefills) = initialize(|| {
+    let (family, mut cache, markers, mut grammars, tokenizer, mut selector, mut shared, mut trace, mut prefills, mut reserve, runtime) = initialize(|| {
         let (family, cache) = engine.prefix_cache(prefix, max_sequences)?;
         if streamed_scoring {
             cuteafd_bench::context::set_resolved("prefill-scoring", "streamed");
@@ -1253,19 +1257,19 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
         } else { None };
         let trace = Trace::open()?;
         let prefills = prefill_queue::<B::Placement, B::Draft>(decode_share)?;
-        Ok((family, cache, markers, grammars, tokenizer, selector, shared, trace, prefills))
+        let reserve = Reserve::new(prefix.reserve.config(geometry.max_context)?, cache.pool().page_rows());
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        Ok((family, cache, markers, grammars, tokenizer, selector, shared, trace, prefills, reserve, runtime))
     }, initialized)?;
     let mut free_slots: Vec<i32> = (0..geometry.slots as i32).rev().collect();
     let mut active: Vec<Active<'_, B::Placement, B::Draft>> = Vec::new();
     // Decoding requests waiting for KV pages: they keep their slot and units, skip rounds.
     let mut stalled: Vec<Active<'_, B::Placement, B::Draft>> = Vec::new();
-    let mut reserve = Reserve::new(prefix.reserve.config(geometry.max_context)?, cache.pool().page_rows());
     let (mut requests, mut generated_total, mut admissions) = (0u64, 0u64, 0u64);
     let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
         stats: VerifyStats::new(geometry.decode_rows) };
     // This family's only decode lane (`LaneSupport::One`), polled on this thread.
     let lanes = LaneSet::default();
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let neural = matches!(drafts, Drafts::Neural { .. });
     let mut kv_waiter = cuteafd_engine::prefix::DeferredAdmission::<MediaReady<Prompt>>::default();
     let mut gate = PublishGate::default();
