@@ -128,7 +128,13 @@ fn sample(total: usize, fps: f64) -> Vec<usize> {
 // Use an anonymous seekable file so MP4s with trailing moov atoms work too.
 // Never pass an incoming URL to a demuxer. Only local, self-contained formats
 // are enabled. Both subprocesses share the API's original wall clock deadline.
-fn decoder(tool: &str, file: &File, deadline: Instant, decoded_bytes: usize) -> Result<Command> {
+fn decoder(
+    tool: &str,
+    file: &File,
+    deadline: Instant,
+    decoded_bytes: usize,
+    matroska: bool,
+) -> Result<Command> {
     let left = deadline
         .checked_duration_since(Instant::now())
         .context("video preparation timed out")?;
@@ -153,27 +159,52 @@ fn decoder(tool: &str, file: &File, deadline: Instant, decoded_bytes: usize) -> 
     ])
     .stdin(file.try_clone()?)
     .stderr(Stdio::null());
+    // Pin the demuxer so EBML inputs never receive MOV-only options, and
+    // MOV can never be selected without the external-reference restriction.
+    if matroska {
+        cmd.args(["-f", "matroska"]);
+    } else {
+        cmd.args(["-f", "mov", "-enable_drefs", "0", "-ignore_editlist", "0"]);
+    }
     Ok(cmd)
 }
 
-fn probe(file: &File, deadline: Instant, decoded_bytes: usize) -> Result<(u32, u32, usize, f64)> {
-    let out = decoder("ffprobe", file, deadline, decoded_bytes)?
-        .args([
-            "-select_streams",
-            "v:0",
-            "-count_frames",
-            "-show_entries",
-            "stream=width,height,nb_read_frames,avg_frame_rate",
-            "-of",
-            "json",
-            "/proc/self/fd/0",
-        ])
-        .output()?;
-    ensure!(
-        out.status.success(),
-        "cannot read MP4/WebM video or video probe timed out"
-    );
-    let metadata: Value = serde_json::from_slice(&out.stdout)?;
+fn probe(
+    file: &mut File,
+    deadline: Instant,
+    decoded_bytes: usize,
+    matroska: bool,
+) -> Result<(u32, u32, usize, f64)> {
+    let mut count = matroska;
+    let metadata = loop {
+        file.rewind()?;
+        let mut cmd = decoder("ffprobe", file, deadline, decoded_bytes, matroska)?;
+        if count {
+            cmd.arg("-count_frames");
+        }
+        let out = cmd
+            .args([
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height,nb_frames,nb_read_frames,avg_frame_rate",
+                "-of",
+                "json",
+                "/proc/self/fd/0",
+            ])
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "cannot read MP4/WebM video or video probe timed out"
+        );
+        let metadata: Value = serde_json::from_slice(&out.stdout)?;
+        // Matroska normally omits nb_frames. Also count fragmented MOVs when
+        // absent, but never estimate frame indices from duration.
+        if count || metadata["streams"][0].get("nb_frames").is_some() {
+            break metadata;
+        }
+        count = true;
+    };
     let stream = &metadata["streams"][0];
     let dimension = |key: &str| {
         stream[key]
@@ -182,7 +213,7 @@ fn probe(file: &File, deadline: Instant, decoded_bytes: usize) -> Result<(u32, u
             .filter(|&n| n > 0)
             .context("invalid video dimensions")
     };
-    let frames = stream["nb_read_frames"]
+    let frames = stream[if count { "nb_read_frames" } else { "nb_frames" }]
         .as_str()
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|n| (1..=1_000_000).contains(n))
@@ -208,11 +239,12 @@ impl MediaPreparer {
         } else {
             self.source_bytes(url, deadline)?
         };
+        let matroska = bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]);
         let mut file = tempfile::tempfile()?;
         file.write_all(&bytes)?;
         drop(bytes);
-        file.rewind()?;
-        let (width, height, total, fps) = probe(&file, deadline, self.limits.decoded_bytes)?;
+        let (width, height, total, fps) =
+            probe(&mut file, deadline, self.limits.decoded_bytes, matroska)?;
         let frame_bytes = (width as usize)
             .checked_mul(height as usize)
             .and_then(|n| n.checked_mul(3))
@@ -234,36 +266,51 @@ impl MediaPreparer {
         hash.update(b"cuteafd-muse-glimmer-video-pair-v1");
         hash.update(config.id().0);
         let processor = PreprocessId(hash.finalize().into());
+        // Sampling always includes total-1. A short stream fails read_exact,
+        // and selecting every surplus frame makes an undercount fail the
+        // trailing-byte check without buffering any extra frames.
         let select = indices
             .iter()
-            .map(|i| format!("eq(n,{i})"))
+            .map(|&i| {
+                if i == total - 1 {
+                    format!("gte(n,{i})")
+                } else {
+                    format!("eq(n,{i})")
+                }
+            })
             .collect::<Vec<_>>()
             .join("+");
         file.rewind()?;
-        let mut child = decoder("ffmpeg", &file, deadline, self.limits.decoded_bytes)?
-            .args([
-                "-nostdin",
-                "-noautorotate",
-                "-i",
-                "/proc/self/fd/0",
-                "-map",
-                "0:v:0",
-                "-filter_threads",
-                "1",
-                "-vf",
-                &format!("select='{select}'"),
-                "-fps_mode",
-                "passthrough",
-                "-threads",
-                "1",
-                "-pix_fmt",
-                "rgb24",
-                "-f",
-                "rawvideo",
-                "pipe:1",
-            ])
-            .stdout(Stdio::piped())
-            .spawn()?;
+        let mut child = decoder(
+            "ffmpeg",
+            &file,
+            deadline,
+            self.limits.decoded_bytes,
+            matroska,
+        )?
+        .args([
+            "-nostdin",
+            "-noautorotate",
+            "-i",
+            "/proc/self/fd/0",
+            "-map",
+            "0:v:0",
+            "-filter_threads",
+            "1",
+            "-vf",
+            &format!("select='{select}'"),
+            "-fps_mode",
+            "passthrough",
+            "-threads",
+            "1",
+            "-pix_fmt",
+            "rgb24",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()?;
         let result = (|| {
             let mut reader = child
                 .stdout
@@ -489,6 +536,33 @@ mod tests {
         assert_eq!(&*media.images[1].rgb8, [frames[0], frames[2]].concat());
         assert_eq!(&*media.images[2].rgb8, [frames[4], frames[7]].concat());
         assert_ne!(media.images[1].key, media.images[2].key);
+        // Exercise both EBML formats and the MOV fallback with no frame
+        // count in the initial metadata. Keep the same real COCO motion.
+        for (format, codec) in [("webm", "libvpx"), ("matroska", "mpeg4"), ("mp4", "mpeg4")] {
+            let mut encode = Command::new("ffmpeg");
+            encode
+                .args(["-v", "error", "-i"])
+                .arg(video.path())
+                .args(["-threads", "1", "-c:v", codec, "-f", format]);
+            if format == "mp4" {
+                encode.args(["-movflags", "frag_keyframe+empty_moov"]);
+            }
+            let encoded = encode.arg("pipe:1").output()?;
+            ensure!(encoded.status.success(), "encode {format} COCO fixture");
+            let url = format!(
+                "data:video/{format};base64,{}",
+                STANDARD.encode(encoded.stdout)
+            );
+            let (prompt, pairs) = preparer
+                .prepare_video(
+                    &url,
+                    Instant::now() + std::time::Duration::from_secs(10),
+                    &mut 0,
+                )
+                .with_context(|| format!("prepare {format}"))?;
+            assert_eq!(pairs.len(), 2);
+            assert_eq!(prompt, prompts[0]);
+        }
         let (prompt, _) = expand(built.prompt, built.literal_spans, &prompts)?;
         assert!(prompt.contains("<|vid_start|>Time: 0.0s<|video|><|vid_frame_separator|>Time: 1.0s<|video|><|vid_end|>"), "{prompt}");
         Ok(())
