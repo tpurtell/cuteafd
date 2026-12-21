@@ -298,7 +298,14 @@ def test_nemochonk_fitq2_native_dense_core_shapes_and_rotation_128(
     assert mcq_fitq2.ROTATION == 128
     assert mcq_fitq2.A8_BLOCK == 128
     assert mcq_fitq2.DEFAULT_CORE_CODE == "fq6"
-    assert mcq_fitq2.CORE_CODES == {"fq6": 6, "plain8": 8}
+    # The shared MCQ table is broader than NemoChonk's fq6/plain8 export bank.
+    assert mcq_fitq2.CORE_CODES == {
+        "fq4p5": 4.5,
+        "fq5": 5,
+        "fq5p5": 5.5,
+        "fq6": 6,
+        "plain8": 8,
+    }
     assert mcq_fitq2.TILE_ORDER == "input_major"
     assert mcq_fitq2.ADDENDUM_SCHEMA == "cuteafd-fitq-v1"
     assert mcq_fitq2.QUANTIZATION_CONFIG == {
