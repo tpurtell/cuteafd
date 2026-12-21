@@ -245,8 +245,10 @@ __global__ void finish(Batch b, float* logits, int n) {
 }
 } // namespace
 
-extern "C" int cuteafd_glimmer_text_v3(const Batch* batch, int op, B* x, const B* w,
-                                    B* y, B* gate, void* pool, cudaStream_t stream) {
+extern "C" __attribute__((visibility("default"))) int cuteafd_glimmer_text_v3(
+    const void* batch_ptr, int op, __nv_bfloat16* x, const __nv_bfloat16* w,
+    __nv_bfloat16* y, __nv_bfloat16* gate, void* pool, cudaStream_t stream) {
+  const auto* batch = static_cast<const Batch*>(batch_ptr);
   if (!batch || !x || batch->count <= 0 || batch->count > 8192 ||
       (batch->kv_heads != 1 && batch->kv_heads != 2)) return int(cudaErrorInvalidValue);
   Batch b = *batch;
