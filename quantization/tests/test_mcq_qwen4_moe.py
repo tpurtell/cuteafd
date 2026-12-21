@@ -160,68 +160,36 @@ else:
                                              "multiples of 128, not \\[64, 128\\]"):
             fitq2.Plan.from_adapter(adapter)
 
-    def test_fitq_dense_core_views_share_experts_and_keep_native_widths(snapshot, tmp_path):
-        from mcq import file_layout, fork, mc_package, writer
+    def test_mc_compact_views_require_integer_k6_or_k8(snapshot, tmp_path):
+        from mcq import fork, writer
 
-        recipe = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "out", codebooks=("fitq",))
-        recipe.write_text(recipe.read_text().replace("[8, 6]", "[8, 6, 5.5, 5, 4.5, 4]"))
-        widths = cli.Recipe.load(recipe).core_widths
+        recipe = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "out", codebooks=("mul1",))
         valid = recipe.read_text()
-        for bad in (valid.replace("4.5", "4.25"), valid.replace("fitq", "mul1")):
-            recipe.write_text(bad)
-            with pytest.raises(ValueError, match="core widths"):
-                cli.Recipe.load(recipe)
         source = sourcing.SnapshotSource(snapshot)
-        adapter = qwen4_moe.Adapter(source, tiny.prompts(), core_widths=widths)
-        codebook = fork.codebook("fitq")
+        codebook = fork.codebook("mul1")
+        adapter = qwen4_moe.Adapter(source, tiny.prompts(), core_widths=cli.Recipe.load(recipe).core_widths)
         plan = writer.Plan(adapter, codebook)
-        assert plan.views == ("original", "k8-compact", "k6-compact", "k5p5-compact", "k5-compact",
-                              "k4p5-compact", "k4-compact")
+        assert plan.views == ("original", "k8-compact", "k6-compact")
         journal = journaling.Journal(tmp_path / "journal", tmp_path / "out", dict(test=1),
-                                     [f"fitq/{name}" for name in plan.files])
+                                     [f"mul1/{name}" for name in plan.files])
         try:
-            sink = writer.Writer(journal, plan, adapter, codebook, directory="fitq", provenance={})
+            sink = writer.Writer(journal, plan, adapter, codebook, directory="mul1", provenance={})
             for filename, data in sink._metadata.items():
                 (sink.output / filename).write_bytes(data)
         finally:
             journal.close()
-        schema = mc_package.mc_manifest
-        manifest = json.loads((sink.output / schema.MANIFEST).read_text())
-        schema.validate(manifest, sink.output)
-        assert manifest["required_features"] == ["exl3-codebook-fitq", "fitq-compact-core-v1"]
-        file_layout.require_snapshot_layout(sink.output)
         verify._storage_records(sink.output, plan, codebook)
         verify._rotation_records(sink.output, plan, codebook)
-        codes = {4: "fitq_t4", 4.5: "fitq_q3k4p5", 5: "fitq_q3k5", 5.5: "fitq_q3k5p5",
-                 6: "fitq_q4k6", 8: "fitq_plain8"}
-        for view, width in zip(plan.views[1:], widths, strict=True):
-            index, config, quantize, bits = schema.FILES[view]
-            assert bits == width
-            assert json.loads((sink.output / config).read_text())["quantization_config"]["core_bits"] == width
-            metadata = json.loads((sink.output / quantize).read_text())
-            assert metadata["core_bits"] == width
-            head = metadata["tensor_storage"]["lm_head"]
-            assert head["codebook"] == codes[width]
-            assert head["stored_tensors"]["lm_head.trellis"]["shape"][-1] == width * 16
-            assert json.loads((sink.output / index).read_text())["weight_map"] == plan.weight_map(view)
-        config = sink.output / "config.k5.json"
+        config = sink.output / "config.k6.json"
         document = json.loads(config.read_text())
-        document["text_config"]["quantization_config"]["core_bits"] = 5.0
+        document["text_config"]["quantization_config"]["core_bits"] = 6.0
         config.write_text(json.dumps(document))
         with pytest.raises(ValueError, match="declares core_bits"):
             verify._rotation_records(sink.output, plan, codebook)
-        for missing in manifest["required_features"]:
-            with pytest.raises(ValueError, match="compact views require"):
-                schema.validate(dict(manifest, required_features=[f for f in manifest["required_features"] if f != missing]))
-        next(v for v in manifest["variants"] if v["name"] == "k4p5-compact")["core_bits"] = 4
-        with pytest.raises(ValueError, match="core_bits mismatch"):
-            schema.validate(manifest)
-        with pytest.raises(ValueError, match="only FITQ"):
-            writer.Plan(adapter, fork.codebook("mul1"))
 
-        for bits in (4.0, 5.0):
-            recipe.write_text(valid.replace("[8, 6, 5.5, 5, 4.5, 4]", f"[{bits}]"))
-            with pytest.raises(ValueError, match="invalid recipe field types"):
+        for bits in (4, 4.5, 5, 5.5, 6.0, 8.0):
+            recipe.write_text(valid.replace("[8, 6]", f"[{bits}]"))
+            with pytest.raises(ValueError, match="core widths|invalid recipe field types"):
                 cli.Recipe.load(recipe)
             with pytest.raises(ValueError, match="core widths"):
                 writer.Plan(qwen4_moe.Adapter(source, tiny.prompts(), core_widths=(bits,)), codebook)

@@ -170,7 +170,7 @@ class Plan:
         if self.plain:
             self.views, self.upstream = (), None
         else:
-            package.check_core_widths(widths, codebook.name)
+            package.check_core_widths(widths)
             self.views = ("original", *(VIEW_BITS[bits] for bits in sorted(widths, reverse=True)))
             self.upstream = VIEW_BITS[widths[0]]
         entries, self.modules, native = [], {}, []
@@ -377,17 +377,13 @@ def codebook_fields(codebook, bits):
     return {"codebook": codebook.code(bits)}
 
 
-def required_features(codebook, views=()):
-    """A codebook the base decode does not cover changes how weights are read: engines must opt in. Extended
-    core widths are an extra opt-in even when the reader knows the FITQ marker."""
+def required_features(codebook):
+    """Engines must opt in to codebooks that change how weights are read."""
     if codebook.name in package.CODEBOOK_MULTIPLIERS:
         return []
     if codebook.marker_suffix != "fitq":
         return [f"exl3-codebook-{codebook.name}"]
-    features = [package.mc_manifest.FITQ_FEATURE]
-    if any(VIEW_BITS[bits] in views for bits in package.mc_manifest.FITQ_CORE_BITS):
-        features.append(package.mc_manifest.FITQ_CORE_FEATURE)
-    return features
+    return [package.mc_manifest.FITQ_FEATURE]
 
 
 def view_widths(plan, view, bits):
@@ -665,7 +661,7 @@ class Writer:
                         source=dict(repo=self.adapter.source.repo, revision=self.adapter.source.revision),
                         original_core_dtype=self.adapter.original_core_dtype, shared_inventory_sha256=shared,
                         variants=sorted(variants, key=lambda variant: variant["name"]))
-        features = required_features(self.codebook, plan.views)
+        features = required_features(self.codebook)
         if features:
             manifest["required_features"] = features
         if multiplier is not None:

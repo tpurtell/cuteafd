@@ -245,7 +245,7 @@ def _source_bytes(adapter, package, entry, exhaustive):
 
 def package(adapter, plan, codebook, output, *, exhaustive=False):
     """Check a complete package against the plan, the format and the source. Reads headers,
-    markers, extended FITQ core row scales and native windows only."""
+    markers and native windows only."""
     output = Path(output)
     layout = file_layout.require_snapshot_layout(output, what="MC package")
     manifest = json.loads((output / MANIFEST).read_text())
@@ -254,7 +254,7 @@ def package(adapter, plan, codebook, output, *, exhaustive=False):
     if "reply_ref" in manifest:
         mc_package.mc_manifest.check_reply_ref_file(output, manifest["reply_ref"])
         sidecars.add(manifest["reply_ref"]["file"])
-    if manifest.get("required_features", []) != required_features(codebook, plan.views):
+    if manifest.get("required_features", []) != required_features(codebook):
         raise ValueError("required_features differ from the codebook")
     if [variant["name"] for variant in manifest["variants"]] != sorted(plan.views):
         raise ValueError("manifest variants differ from the planned views")
@@ -283,7 +283,6 @@ def package(adapter, plan, codebook, output, *, exhaustive=False):
                 if not set(names) <= weights.keys() or weights.keys() & set(absent):
                     raise ValueError(f"{view} does not hold {module.name} as planned")
         _markers(plan, codebook, reader)
-        _dense_fitq_scales(plan, codebook, reader)
         _rotation_records(output, plan, codebook)
         _storage_records(output, plan, codebook)
         stored, extras = adapter_stored(adapter), {}
@@ -301,7 +300,7 @@ def package(adapter, plan, codebook, output, *, exhaustive=False):
         reader.close()
     return dict(layout=layout, views=list(plan.views), modules=len(plan.modules), weight_files=len(plan.files),
                 source_bytes_compared=compared, source_comparison="exhaustive" if exhaustive else "sampled",
-                required_features=required_features(codebook, plan.views), fp8_source="original")
+                required_features=required_features(codebook), fp8_source="original")
 
 
 def _planned_files(output, plan, reader):
@@ -383,22 +382,6 @@ def _storage_records(output, plan, codebook):
             expected = plain.loader_view(storage_entry(codebook, module, width, plan.rotation))
             if plain.loader_view(storage[name]) != expected:
                 raise ValueError(f"{view} {name}: the storage record differs from the planned {expected}")
-
-
-def _dense_fitq_scales(plan, codebook, reader):
-    """Verify serialized FITQ 2.0 row scales on each extended dense view before accepting its package."""
-    if codebook.name != "fitq":
-        return
-    for module in plan.modules.values():
-        if module.expert:
-            continue
-        for bits in module.bits:
-            if bits not in mc_package.mc_manifest.FITQ_CORE_BITS:
-                continue
-            scales = reader.read(packed_kind(module, bits), f"{module.name}.fitq_srow")
-            if scales.dtype != torch.float32 or not bool(
-                    (torch.isfinite(scales) & (scales >= torch.finfo(torch.float32).tiny)).all()):
-                raise ValueError(f"{module.name} K{bits} fitq_srow must hold positive normal FP32 scales")
 
 
 def _markers(plan, codebook, reader):

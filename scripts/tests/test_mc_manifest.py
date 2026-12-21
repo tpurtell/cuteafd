@@ -55,7 +55,7 @@ def test_repaired_mtp_builder_golden_keeps_experts_shared():
         assert ("mtp_bits" in config["quantization_config"]) != native
 
 
-@pytest.mark.parametrize("damage", ["fp8", "duplicate", "hash", "unsafe", "unknown", "core", "missing"])
+@pytest.mark.parametrize("damage", ["fp8", "duplicate", "hash", "unsafe", "unknown", "core", "missing", "view", "bits"])
 def test_manifest_fails_closed(damage):
     manifest = json.loads((FIXTURE / mc.MANIFEST).read_text())
     if damage == "fp8":
@@ -68,6 +68,10 @@ def test_manifest_fails_closed(damage):
         manifest["variants"][0]["config"] = "../config.json"
     elif damage == "unknown":
         manifest["extra"] = True
+    elif damage == "view":
+        manifest["variants"][0]["name"] = "k5-compact"
+    elif damage == "bits":
+        manifest["variants"][0]["core_bits"] = float(manifest["variants"][0]["core_bits"])
     elif damage == "core":
         manifest["variants"][0]["core_tensors"] *= 2
     else:

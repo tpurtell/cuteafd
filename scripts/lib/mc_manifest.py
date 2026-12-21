@@ -16,8 +16,7 @@ MANIFEST = "cuteafd-mc.json"
 # MC-FITQ packages opt in: FITQ markers hold the width and every module stores
 # a fitq_srow row scale (GPTQModel docs/exl3-fitq-layout.md).
 FITQ_FEATURE = "exl3-codebook-fitq"
-FITQ_CORE_FEATURE = "fitq-compact-core-v1"
-SUPPORTED_FEATURES: frozenset[str] = frozenset({FITQ_FEATURE, FITQ_CORE_FEATURE})
+SUPPORTED_FEATURES: frozenset[str] = frozenset({FITQ_FEATURE})
 MAX_JSON_BYTES = 512 * 1024 * 1024
 ENGRAM_LAYOUT = "fp8_e4m3_f32scale_row_interleaved_v1"
 ENGRAM_ROW_BYTES = 100
@@ -36,9 +35,7 @@ REPLY_REF_FIELDS = ("schema", "file", "sha256", "source", "layers", "experts", "
 REPLY_REF_CALIBRATION = ("dataset", "tokens", "method", "producer")
 REPLY_REF_DATASET = ("repo_id", "revision", "sha256sums_sha256")
 REPLY_REF_PRODUCER = ("commit",)
-# Preserve K8/K6 packages byte for byte. Extra FITQ views are explicit opt-ins.
-FITQ_CORE_BITS = (5.5, 5, 4.5, 4)
-COMPACT_VIEWS = {bits: "k" + str(bits).replace(".", "p") + "-compact" for bits in (8, 6, *FITQ_CORE_BITS)}
+COMPACT_VIEWS = {8: "k8-compact", 6: "k6-compact"}
 FILES = {"original": ("model.safetensors.index.json", "config.json", "quantize_config.json", 16)}
 for bits, view in COMPACT_VIEWS.items():
     tag = view.removesuffix("-compact")
@@ -294,9 +291,6 @@ def validate(manifest, root=None, view=None):
             _check_engram_index(engram, weights, core)
             _check_reply_ref_index(reply_ref, weights)
     _require("original" in names, "MC requires original view")
-    extended = any(FILES[name][3] in FITQ_CORE_BITS for name in names)
-    _require(extended == (FITQ_CORE_FEATURE in features) and (not extended or FITQ_FEATURE in features),
-             "extended compact views require the FITQ codebook and matching compact core feature")
     if view is not None:
         _require(("original" if view == "fp8-compact" else view) in names, f"CORE_VIEW={view} is absent")
     return manifest

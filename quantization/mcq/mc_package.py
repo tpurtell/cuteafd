@@ -21,14 +21,10 @@ MUL1 = 0x83DCD12D
 CODEBOOK_MULTIPLIERS = {"mcg": MCG, "mul1": MUL1}
 
 
-def check_core_widths(widths, codebook):
+def check_core_widths(widths):
     """Validate compact widths both at recipe load and for direct adapter plans."""
-    # Dict membership alone treats 5.0 as 5, but integer rates must remain integers in JSON.
-    allowed = {(type(bits), bits) for bits in mc_manifest.COMPACT_VIEWS}
-    if any((type(width), width) not in allowed for width in widths):
+    if any(type(width) is not int or width not in mc_manifest.COMPACT_VIEWS for width in widths):
         raise ValueError(f"unsupported compact core widths: {widths}")
-    if codebook != "fitq" and set(widths).intersection(mc_manifest.FITQ_CORE_BITS):
-        raise ValueError(f"only FITQ supports compact core widths below K6: {widths}")
 
 
 def tensor_storage_entry(geometry, stored_tensors, *, mcg_multiplier=MCG,

@@ -130,8 +130,7 @@ class Recipe:
                 or not all(isinstance(document[key], str) and document[key]
                            for key in ("adapter", "source", "panel_revision", "output"))):
             raise ValueError("invalid recipe field types")
-        for name, _ in variants:
-            check_core_widths(widths, name)
+        check_core_widths(widths)
         core_code = _core_code([name for name, _ in variants], core_code, widths, rotation, refit)
         allowed = {field.name for field in fields(NumericContract)}
         if not isinstance(numerics, dict) or not {"covariance", "host_class"} <= numerics.keys() <= allowed:

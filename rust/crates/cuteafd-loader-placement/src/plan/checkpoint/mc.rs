@@ -5,13 +5,11 @@ use serde::{Deserialize, Serialize, de::IgnoredAny};
 use sha2::{Digest, Sha256};
 use std::{collections::{BTreeMap, BTreeSet}, fmt, path::Path, str::FromStr};
 
-pub mod fitq;
-
 pub const MC_MANIFEST: &str = "cuteafd-mc.json";
 /// MC-FITQ packages (`exl3-codebook-fitq`): FITQ markers hold each module's
 /// width and every module stores a `fitq_srow` row scale, so engines opt in.
 pub const FITQ_FEATURE: &str = "exl3-codebook-fitq";
-const KNOWN_FEATURES: &[&str] = &[super::routed::PMUL_FEATURE, FITQ_FEATURE, fitq::CORE_FEATURE];
+const KNOWN_FEATURES: &[&str] = &[super::routed::PMUL_FEATURE, FITQ_FEATURE];
 pub const ENGRAM_FP8_LAYOUT: &str = "fp8_e4m3_f32scale_row_interleaved_v1";
 pub const ENGRAM_FP8_ROW_BYTES: usize = 100;
 pub const ENGRAM_FP8_MAX_PART_BYTES: u64 = 45_000_000_000;
@@ -77,12 +75,11 @@ struct Source {
 
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct Variant {
-    // Stored names include metadata-only variants that cannot be requested at runtime.
     name: String,
     pub index: String,
     pub config: String,
     pub quantize: String,
-    core_bits: serde_json::Number,
+    core_bits: u8,
     pub(super) core_tensors: Vec<String>,
     metadata_sha256: BTreeMap<String, String>,
     fingerprint: String,
@@ -364,21 +361,17 @@ fn stored_fingerprint(view: &str, shared: &str, metadata: &BTreeMap<String, Stri
 
 impl Variant {
     fn validate(&self, shared: &str) -> Result<()> {
-        let (expected, bits) = if let Some(width) = fitq::Width::lookup(&self.name) {
-            (width.files(), width.bits())
-        } else {
-            let mode: CoreView = self.name.parse()?;
-            ensure!(mode != CoreView::Fp8Compact, "fp8-compact is derived at load, not a stored MC variant");
-            (mode.files().map(str::to_owned), mode.bits().into())
-        };
-        ensure!([&self.index, &self.config, &self.quantize] == expected.each_ref(),
+        let mode: CoreView = self.name.parse()?;
+        ensure!(mode != CoreView::Fp8Compact, "fp8-compact is derived at load, not a stored MC variant");
+        let expected = mode.files();
+        ensure!([self.index.as_str(), self.config.as_str(), self.quantize.as_str()] == expected,
             "MC {} references noncanonical metadata filenames", self.name);
-        ensure!(self.core_bits == bits, "MC {} core_bits mismatch", self.name);
+        ensure!(self.core_bits == mode.bits(), "MC {} core_bits mismatch", self.name);
         ensure!(!self.core_tensors.is_empty() && self.core_tensors.iter().all(|s| safe_text(s))
             && self.core_tensors.windows(2).all(|pair| pair[0] < pair[1]),
             "MC {} core_tensors must be nonempty, sorted and unique", self.name);
         ensure!(self.metadata_sha256.len() == 3 && expected.iter().all(|name|
-            self.metadata_sha256.get(name).is_some_and(|digest| is_digest(digest))),
+            self.metadata_sha256.get(*name).is_some_and(|digest| is_digest(digest))),
             "MC {} requires exactly three metadata SHA256 digests", self.name);
         ensure!(is_digest(&self.fingerprint) && self.fingerprint == self.expected_fingerprint(shared),
             "MC {} fingerprint mismatch", self.name);
@@ -430,17 +423,13 @@ impl Manifest {
         ensure!(safe_text(&manifest.source.repo) && safe_text(&manifest.source.revision), "MC requires a pinned source repo and revision");
         ensure!(matches!(manifest.original_core_dtype.as_str(), "BF16" | "F32"), "FP8-origin checkpoints must not be MC or contain quantized core tensors");
         ensure!(is_digest(&manifest.shared_inventory_sha256), "invalid MC shared inventory SHA256");
-        ensure!((2..=3 + fitq::Width::ALL.len()).contains(&manifest.variants.len()), "MC requires original and at least one compact view");
+        ensure!((2..=3).contains(&manifest.variants.len()), "MC requires original and at least one compact view");
         let mut names = BTreeSet::new();
         for variant in &manifest.variants {
             variant.validate(&manifest.shared_inventory_sha256)?;
             ensure!(names.insert(variant.name.as_str()), "duplicate MC variant {}", variant.name);
         }
         ensure!(names.contains("original"), "MC requires an original view");
-        let extended = names.iter().any(|name| fitq::Width::lookup(name).is_some());
-        ensure!(extended == manifest.required_features.iter().any(|f| f == fitq::CORE_FEATURE)
-            && (!extended || manifest.required_features.iter().any(|f| f == FITQ_FEATURE)),
-            "extended MC cores require matching {} and {FITQ_FEATURE} features", fitq::CORE_FEATURE);
         if manifest.required_features.iter().any(|f| f == super::routed::PMUL_FEATURE) {
             ensure!(manifest.original_core_dtype == "BF16" && names.contains("k6-compact") && names.contains("k8-compact")
                 && manifest.exl3_codebook.as_ref().is_some_and(|c| c.name == "mcg" && c.multiplier == 0xCBAC_1FED),
@@ -487,9 +476,6 @@ impl Manifest {
             .collect()
     }
     pub(super) fn select(&self, view: CoreView) -> Result<&Variant> {
-        // Reject the package as a whole until runtime admission and execution support it.
-        ensure!(!self.required_features.iter().any(|f| f == fitq::CORE_FEATURE),
-            "checkpoint requires MC feature {} which is supported for inspection only", fitq::CORE_FEATURE);
         let selected = if view == CoreView::Fp8Compact { CoreView::Original } else { view };
         self.variants.iter().find(|variant| variant.name == selected.name())
             .with_context(|| format!("CORE_VIEW={view} is absent from cuteafd-mc.json"))
@@ -793,6 +779,7 @@ mod tests {
         for (field, value, expected) in [
             ("fingerprint", "bad-sha256", "fingerprint mismatch"),
             ("config", "../config.json", "noncanonical metadata filenames"),
+            ("name", "k5-compact", "unknown CORE_VIEW"),
         ] {
             let mut invalid = manifest.clone();
             invalid["variants"][0][field] = value.into();

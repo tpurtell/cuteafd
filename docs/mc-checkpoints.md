@@ -99,21 +99,7 @@ shape (hash values here are illustrative placeholders, not publication data):
 }
 ```
 
-Every package has `original` and at least one compact view. Standard compact views are
-`k8-compact` and `k6-compact`. MCQ also supports FITQ packages with `k5p5-compact`,
-`k5-compact`, `k4p5-compact` and `k4-compact`. These use the same filename pattern
-with the corresponding width tag (for example, `config.k4p5.json`). Their `core_bits`
-values are JSON numbers 5.5, 5, 4.5 and 4 respectively. Packages with any of these
-views require both `exl3-codebook-fitq` and `fitq-compact-core-v1`. All views in
-such a package use FITQ 2.0 with `"fitq_format": 3` and positive, finite, normal
-FP32 `fitq_srow` values, one per stored output channel. The dense K4.5, K5
-and K5.5 codes use markers 10345, 1035 and 10355 and store 72, 80 and 88
-int16 values per 16×16 tile, respectively.
-`cuteafd_loader_placement::plan::checkpoint::mc::fitq::inspect` reads one
-extended view's metadata and checks its dense storage declarations. It does
-not read shard headers, marker payloads or scale values. Serving still refuses
-the whole package, even when selecting a standard view.
-
+Every package has `original` and at least one of `k8-compact` and `k6-compact`.
 `fp8-compact` is a runtime-derived selector and never a manifest variant.
 Readers ignore unknown fields in the manifest, source and variants, logging their
 names at debug level. Writers and publication validators accept only defined
