@@ -92,6 +92,7 @@ pub(super) fn packed_inventory<'a>(arch: Qwen4Architecture, required: impl IntoI
             "attn_pack" | "attn_gate" | "shared_act" | "shared_gate" if arch == Qwen4Architecture::Moe => PackedRows,
             "ple_bf16" | "expert_input_quant" if arch == Qwen4Architecture::FlashNext => PackedRows,
             "head_fp8" | "ple_fp8_decode" | "ple_bf16_decode" if arch == Qwen4Architecture::FlashNext => SequenceLocal,
+            "mtp_norm" if arch == Qwen4Architecture::Moe => SequenceLocal,
             "head" | "mtp_feedback" | "gdn_commit" | "gdn_commit_m128" | "index_commit" | "index_commit_m128"
                 | "ple_commit" | "ple_commit_m128" | "index_expand" => SequenceLocal,
             _ if kv_record_operation(op).is_some() => SequenceLocal,
@@ -199,7 +200,7 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
         "hc_pre" | "hc_post_pre" | "hc_post" | "head" | "add_post_norm" | "hc_normed" => json!({"hidden":cfg.hidden,
             "streams":cfg.hc_count,"lowrank":cfg.hc_lowrank,"eps":cfg.rms_norm_eps}),
         "head_fp8" => json!({"hidden":cfg.hidden,"vocab":cfg.vocab_size,"max_rows":64}),
-        "mtp_feedback" => json!({"hidden":cfg.hidden,"streams":cfg.hc_count,"eps":cfg.rms_norm_eps}),
+        "mtp_feedback" | "mtp_norm" => json!({"hidden":cfg.hidden,"streams":cfg.hc_count,"eps":cfg.rms_norm_eps}),
         "router_scores" => json!({"hidden":cfg.hidden,"experts":cfg.experts,"top_k":cfg.topk}),
         // The fused select folds exactly ROUTER_SPLITS parts (#552 stage 3).
         "router_partials" if cfg.architecture == Qwen4Architecture::Moe => json!({"hidden":cfg.hidden,

@@ -1283,6 +1283,8 @@ def test_nemochonk_dense_and_fp8_aot_cmake_placement_and_filtered_worklist(tmp_p
         "trellis_nemochonk_nano_lm_head_fitq_q4k6",
         "trellis_input_k5632_bf16",
         "trellis_input_k3072_bf16",
+        "trellis_input_k5632_bf16_fitq2",
+        "trellis_input_k3072_bf16_fitq2",
     } <= dense_suffixes
     assert not any("_r512_" in suffix or "_r1024_" in suffix or "_r4096_" in suffix for suffix in dense_suffixes)
 

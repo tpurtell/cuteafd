@@ -244,6 +244,10 @@ fn pack_mounted_ergo(
 }
 
 impl<'a> Exl3Weights<'a> {
+    pub(crate) fn is_fitq2_spark(&self) -> bool {
+        matches!(self._arena, ArenaOwner::Fitq2 { spark: true, .. })
+    }
+
     pub fn allocation_receipts(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>,
         name: &str) -> Result<()> {
         if let ArenaOwner::Mount(owner) = &self._arena {

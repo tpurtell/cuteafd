@@ -80,6 +80,8 @@ CUTEAFD_GOLDEN_EXPERT_LAYERS (expanded --expert-layers) and CUTEAFD_GOLDEN_SPARK
 /opt/cuteafd/spark). A golden subcommand must take them as `--peers {peers}`. Its
 explicit --core-view (or CUTEAFD_CORE_VIEW in an arm's environment) also selects the
 workers' core view; conflicting worker overrides are refused before enqueue.
+With --command, CUTEAFD_GOLDEN_SPARK_MEMORY_SAMPLES supplies the same measured
+JSON rows used to budget the workers (absent with an explicit memory cap).
 
 At launch, each worker receives its rank's measured serving budget or an explicit
 cap. Family goldens receive the same memory policy and measurements. The optional
@@ -1562,6 +1564,10 @@ def coordinator_env(state, arm, slot, packages=None):
     values = placeholder_values(state)
     for key, value in arm['env'].items():
         env[key] = substitute([value], state['snapshot_container'], **values)[0]
+    if mode == 'command' and state.get('sparks'):
+        env.pop('CUTEAFD_GOLDEN_SPARK_MEMORY_SAMPLES', None)
+        if slot.get('spark_memory_samples') is not None:
+            env['CUTEAFD_GOLDEN_SPARK_MEMORY_SAMPLES'] = json.dumps(slot['spark_memory_samples'], separators=(',', ':'))
     # Metadata always describes the sealed image actually launched, not a caller override.
     env['CUTEAFD_REFERENCE_IMAGE'] = slot['image_id']
     env['CUTEAFD_REFERENCE_IMAGE_SHA256'] = slot['image_id']
@@ -1720,6 +1726,7 @@ def run_arm(state, name, repeat, arms):
         if any(value is None for value in policy.values()):
             raise ValueError('Spark memory policy option requires a value')
         samples, budgets = spark_plan.rank_limits(REPO, sparks['hosts'], policy, sparks['memory'])
+        slot['spark_memory_samples'] = samples
         slot['spark_policy'] = [token for pair in policy.items() for token in pair]
         for host, budget in zip(sparks['hosts'], budgets):
             slot['sparks'][host].update(worker_budget_bytes=budget, spark_policy=slot['spark_policy'])

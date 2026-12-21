@@ -60,18 +60,25 @@ def test_units_kinds_roles_and_modules_follow_params(adapter):
     assert all((m.in_features, m.out_features) == (128, 128) for m in experts)
     assert [m.name for m in adapter.modules("head")] == ["output"]
     mtp = adapter.modules("layer-05")
-    assert [m.name for m in mtp[:6]] == [f"mtp_layers.0.{leaf}" for leaf in (
-        "attention.wq", "attention.wk", "attention.wv", "attention.wo", "shared_experts.w1", "shared_experts.w2")]
-    assert all(m.drafter for m in mtp[6:]) and len(mtp) == 6 + 2 * tiny.EXPERTS
+    # The envelope projection first (its output is the block's input), then the block's core (#1079).
+    assert [m.name for m in mtp[:7]] == ["mtp_linear", *[f"mtp_layers.0.{leaf}" for leaf in (
+        "attention.wq", "attention.wk", "attention.wv", "attention.wo", "shared_experts.w1", "shared_experts.w2")]]
+    assert (mtp[0].in_features, mtp[0].out_features) == (2 * tiny.WIDTH, tiny.WIDTH) and not mtp[0].expert
+    assert all(m.drafter for m in mtp[7:]) and len(mtp) == 7 + 2 * tiny.EXPERTS
     role = adapter.role
     assert role("layers.3.experts.7.w2.weight") == role("layers.3.experts.7.w2.weight_scale") == "expert"
     assert role("mtp_layers.0.experts.7.w1.weight_scale") == "drafter"
-    assert role("layers.3.shared_experts.w1.weight") == role("output.weight") == "core"
+    assert role("layers.3.shared_experts.w1.weight") == role("output.weight") == role("mtp_linear.weight") == "core"
     for name in ("layers.3.routed_expert_down_proj.weight", "layers.3.routed_expert_up_proj.weight",
                  "layers.3.attention.indexer.wq_b.weight", "layers.0.attention.w_decay.weight", "layers.3.gate.weight",
-                 "layers.3.router_biases", "mtp_linear.weight", "mtp_norm.weight", "tok_embeddings.weight",
-                 "vision_encoder.ln_pre.weight"):
+                 "layers.3.router_biases", "mtp_norm.weight", "mtp_norm_e.weight", "mtp_norm_h.weight",
+                 "tok_embeddings.weight", "vision_encoder.ln_pre.weight"):
         assert role(name) == "native", name
+    # The MTP envelope belongs to the MTP unit, not the head.
+    owners = adapter._owners
+    assert {owners[name] for name in nemochonk.MTP_ENVELOPE} == {"layer-05"}
+    assert {name for name, unit in owners.items() if unit == "head"} == {
+        "wide_residual_readout.read_logit", "norm.weight", "output.weight"}
     assert adapter.tokens("layer-02") == sum(tiny.PROMPTS) and adapter.tokens("layer-05") == sum(tiny.PROMPTS) - 4
 
 
@@ -96,7 +103,8 @@ def test_read_plan_reads_every_tensor_once_and_the_embedding_again_for_the_mtp_i
                 seen.setdefault(extent.name, []).append(unit)
             assert read.keep_original == (unit == "layer-05" and "experts" in read.id)
     assert seen.keys() == adapter.inventory.keys()
-    assert {name: units for name, units in seen.items() if len(units) > 1} == {"tok_embeddings.weight": ["embed", "head"]}
+    assert {name: units for name, units in seen.items() if len(units) > 1} == {
+        "tok_embeddings.weight": ["embed", "layer-05"]}
     group = adapter.read_plan("layer-02")[1]
     assert [extent.name for extent in group.extents[:4]] == [
         "layers.3.experts.0.w1.weight", "layers.3.experts.0.w1.weight_scale", "layers.3.experts.0.w2.weight",
@@ -197,15 +205,59 @@ def test_the_probe_fails_closed_when_the_staged_path_leaves_the_reference(snapsh
         probed(source, tmp_path / "blocks", records=short, options=prefix)
 
 
-def test_the_head_is_held_to_the_drafter_s_own_forward(snapshot, tmp_path, monkeypatch):
-    """The head's reference is ``NemoChonkMTP.forward`` itself, not the ``_envelope`` its finish uses."""
+def test_the_mtp_unit_is_held_to_the_drafter_s_own_forward(snapshot, tmp_path, monkeypatch):
+    """The MTP unit's reference is ``NemoChonkMTP.forward`` itself, envelope included, not the ``_envelope`` its
+    staged forward uses."""
     monkeypatch.setattr(probe, "ROUNDS", 1)
     monkeypatch.setattr(probe, "EXPERT_ROUNDS", 1)
     envelope = nemochonk.Adapter._envelope
     monkeypatch.setattr(nemochonk.Adapter, "_envelope",
-                        lambda self, module, streams, ids: envelope(self, module, streams, ids) * 1.01)
-    with pytest.raises(ValueError, match="head differs from the vendor forward"):
+                        lambda self, module, target, ids, seen: envelope(self, module, target, ids, seen) * 1.01)
+    with pytest.raises(ValueError, match="layer-05 differs from the vendor forward"):
         probed(sourcing.SnapshotSource(snapshot), tmp_path, records=[tiny.prompts()[1]])
+
+
+def test_the_envelope_hessian_takes_mtp_linear_s_own_input(adapter, snapshot):
+    """``mtp_linear``'s captured rows are exactly what the projection received (a pre-hook on it): the normed
+    next-token embedding beside the normed target output."""
+    from types import SimpleNamespace
+    import torch.nn.functional as F
+    from safetensors.torch import load_file
+    tensors = {}
+    for path in sorted(snapshot.glob("consolidated-*.safetensors")):
+        tensors.update(load_file(str(path)))
+    module = adapter.build("layer-05", tensors, SimpleNamespace(device=torch.device("cpu")))
+    ids = tiny.prompts()[1].reshape(-1).to(torch.int64)
+    target = torch.randn(len(ids) - 1, tiny.WIDTH, generator=torch.Generator().manual_seed(3)).to(torch.bfloat16)
+    seen, received = {}, []
+    hook = module.envelope.register_forward_hook(lambda _, args, __: received.append(args[0]))
+    try:
+        adapter._envelope(module, target, ids, seen)
+    finally:
+        hook.remove()
+    ops, eps = adapter._r.ops, adapter.config.norm_eps
+    expected = torch.cat([ops.rms_norm(F.embedding(ids[1:], tensors["tok_embeddings.weight"]), module.norm_e, eps),
+                          ops.rms_norm(target, module.norm_h, eps)], dim=-1)
+    assert torch.equal(seen["envelope"], received[0]) and torch.equal(seen["envelope"], expected)
+    assert not module.embedding.is_cuda                         # the table stays on the host
+    with pytest.raises(ValueError, match="pairs the target's rows"):
+        adapter._envelope(module, target[:-1], ids, {})
+
+
+def test_a_resume_across_an_adapter_change_is_refused(adapter, tmp_path):
+    """The run identity hashes the adapter's own source (``numeric_files``): a journal sealed before an adapter change
+    (#1079's MTP envelope) does not match a run after it."""
+    from mcq import journal as journaling
+    files = [Path(path) for path in adapter.numeric_files]
+    assert Path(nemochonk.__file__) in files
+    changed = tmp_path / Path(nemochonk.__file__).name
+    changed.write_text(Path(nemochonk.__file__).read_text() + "\n# changed\n")
+
+    def identity(paths):
+        return journaling.numeric_identity(source={}, corpus="", recipe={}, fork_pin="", contract={},
+                                           numeric_files=paths)
+    swapped = [changed if path == Path(nemochonk.__file__) else path for path in files]
+    assert identity(files) == identity(files) and identity(files) != identity(swapped)
 
 
 def test_the_held_out_witness_selects_sparsely_across_query_blocks_in_the_drafter_too(snapshot):
@@ -874,7 +926,9 @@ def test_fitq2_writer_tiny_rust_fixture_is_in_sync(tmp_path):
             assert rec["layer"] == int(name.split(".")[1]), name
         elif name.startswith("mtp_layers.0."):
             assert rec["layer"] == len(pattern), name
-        elif name in ("tok_embeddings.weight", "output.weight", "norm.weight", "mtp_linear.weight"):
+        elif name in ("mtp_linear.weight", "mtp_norm_e.weight", "mtp_norm_h.weight", "mtp_norm.weight"):
+            assert rec["layer"] == len(pattern), name           # the MTP unit's (#1079)
+        elif name in ("tok_embeddings.weight", "output.weight", "norm.weight"):
             assert rec["layer"] == -1, name
 
     fixture_dir = Path(__file__).resolve().parents[2] / "rust/crates/cuteafd-loader-nemochonk/tests/fixtures/fitq2_writer_tiny"

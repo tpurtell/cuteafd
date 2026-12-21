@@ -530,6 +530,794 @@ fn exl3_routed_bpw_from_headers(snapshot: &Path, backbone_layers: usize) -> Resu
     Ok((total_width_tiles as f64) / (16.0 * (total_tiles as f64)))
 }
 
+/// Expected routed backbone expert coverage derived from `config.json` / `params.json`
+/// (reusing the registered family planner's `ModelSpec` when available, with strict
+/// config-level rules otherwise).
+struct FitqRoutedExpectation {
+    backbone_layers: usize,
+    routed_layers: std::collections::BTreeSet<usize>,
+    num_experts: usize,
+    gated: bool,
+    /// Optional `(expert_hidden, expert_intermediate)` when both dimensions are declared.
+    shape_dims: Option<(usize, usize)>,
+}
+
+fn positive_usize(value: Option<&Value>, label: &str) -> Result<Option<usize>> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .ok_or_else(|| Error::Invalid(format!("FITQ 2.0 invalid {label}: {v}")))?;
+            Ok(Some(n))
+        }
+    }
+}
+
+fn nonneg_usize(value: Option<&Value>, label: &str) -> Result<Option<usize>> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| Error::Invalid(format!("FITQ 2.0 invalid {label}: {v}")))?;
+            Ok(Some(n))
+        }
+    }
+}
+
+fn nemochonk_pattern_routed_layers(
+    pattern: &str,
+    backbone_layers: usize,
+) -> Result<std::collections::BTreeSet<usize>> {
+    let bytes = pattern.as_bytes();
+    if bytes.len() != backbone_layers {
+        return Err(Error::Invalid(format!(
+            "FITQ 2.0 hybrid_layer_pattern length {} != n_layers {backbone_layers}",
+            bytes.len()
+        )));
+    }
+    let mut routed = std::collections::BTreeSet::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !matches!(bytes[i], b'M' | b'*') {
+            return Err(Error::Invalid(format!(
+                "FITQ 2.0 hybrid_layer_pattern[{i}]={:?} is not a mixer ('M' or '*')",
+                bytes[i] as char
+            )));
+        }
+        match bytes.get(i + 1) {
+            Some(b'E') => {
+                routed.insert(i);
+                i += 2;
+            }
+            Some(b'-') => {
+                i += 2;
+            }
+            Some(b'M' | b'*') | None => {
+                i += 1;
+            }
+            Some(&other) => {
+                return Err(Error::Invalid(format!(
+                    "FITQ 2.0 hybrid_layer_pattern[{}]={:?} is an unknown token",
+                    i + 1,
+                    other as char
+                )));
+            }
+        }
+    }
+    Ok(routed)
+}
+
+fn fitq_routed_expectation(snapshot: &Path, config: &Value) -> Result<FitqRoutedExpectation> {
+    use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+    use cuteafd_loader_plan::plan::spec::FfnKind;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let text_config = config.get("text_config").unwrap_or(config);
+    let backbone_layers = positive_usize(
+        text_config
+            .get("num_hidden_layers")
+            .or_else(|| text_config.get("n_layers")),
+        "num_hidden_layers / n_layers",
+    )?
+    .ok_or_else(|| Error::Invalid("FITQ 2.0 num_hidden_layers / n_layers missing".into()))?;
+
+    let expert_hidden = positive_usize(
+        text_config
+            .pointer("/moe/expert_latent_dim")
+            .or_else(|| text_config.get("routed_expert_hidden_size"))
+            .or_else(|| text_config.get("moe_latent_dim"))
+            .or_else(|| text_config.get("hidden_size")),
+        "expert hidden size",
+    )?;
+    let expert_inter = positive_usize(
+        text_config
+            .pointer("/moe/expert_hidden_dim")
+            .or_else(|| text_config.get("moe_intermediate_size")),
+        "moe intermediate size",
+    )?;
+    let shape_dims = expert_hidden.zip(expert_inter);
+
+    // 1. Reuse the registered planner family's canonical `ModelSpec` and activation rules
+    //    whenever the checkpoint matches a registered family whose `Family::open` accepts it.
+    let probe = Checkpoint {
+        view: None,
+        snapshot: snapshot.to_path_buf(),
+        config: config.clone(),
+        quantize_config: None,
+        weight_map: BTreeMap::new(),
+        tensors: Vec::new(),
+        missing_shards: Vec::new(),
+        shard_bytes: 0,
+    };
+    if let Some(family) = cuteafd_loader::plan::family_registry::detect(&probe) {
+        if let Ok(model) = family.open(&probe) {
+            let spec = model.spec();
+            let moe = spec.moe.as_ref().ok_or_else(|| {
+                Error::Invalid(format!(
+                    "FITQ 2.0 routed-expert bpw requires an MoE model (family {} is dense)",
+                    family.id()
+                ))
+            })?;
+            let mut routed_layers = BTreeSet::new();
+            let mut first_spec_layer = None;
+            for layer in 0..backbone_layers {
+                if let Some(spec_layer) = family.spark_layer_to_spec_layer(spec, layer) {
+                    if spec
+                        .layers
+                        .get(spec_layer)
+                        .is_some_and(|l| l.ffn == FfnKind::Moe)
+                    {
+                        routed_layers.insert(layer);
+                        first_spec_layer.get_or_insert(spec_layer);
+                    }
+                }
+            }
+            if routed_layers.is_empty() || moe.experts == 0 {
+                return Err(Error::Invalid(format!(
+                    "FITQ 2.0 family {} resolved zero routed backbone experts",
+                    family.id()
+                )));
+            }
+            let gated = if family.id() == "nemochonk" {
+                false
+            } else {
+                first_spec_layer
+                    .and_then(|s| model.activation(s, false))
+                    .map_or(true, |act| act.is_gated())
+            };
+            return Ok(FitqRoutedExpectation {
+                backbone_layers,
+                routed_layers,
+                num_experts: moe.experts,
+                gated,
+                shape_dims,
+            });
+        }
+    }
+
+    // 2. Config-driven rules (covering Qwen4 MoE native FITQ 2.0 where `Family::open`
+    //    defers to `Qwen4Fitq2Catalog`, minimal synthetic configs, and unregistered MoE models).
+    if let Some(pattern) = text_config.get("hybrid_layer_pattern").and_then(Value::as_str) {
+        let routed_layers = nemochonk_pattern_routed_layers(pattern, backbone_layers)?;
+        let num_experts = positive_usize(
+            text_config.pointer("/moe/num_experts"),
+            "moe.num_experts",
+        )?
+        .ok_or_else(|| Error::Invalid("FITQ 2.0 NemoChonk config missing moe.num_experts".into()))?;
+        if routed_layers.is_empty() {
+            return Err(Error::Invalid(
+                "FITQ 2.0 hybrid_layer_pattern declares zero MoE layers".into(),
+            ));
+        }
+        return Ok(FitqRoutedExpectation {
+            backbone_layers,
+            routed_layers,
+            num_experts,
+            gated: false,
+            shape_dims,
+        });
+    }
+
+    let num_experts = positive_usize(
+        text_config
+            .get("num_experts")
+            .or_else(|| text_config.get("n_routed_experts"))
+            .or_else(|| text_config.get("num_local_experts"))
+            .or_else(|| text_config.pointer("/moe/num_experts")),
+        "num_experts / n_routed_experts",
+    )?
+    .ok_or_else(|| {
+        Error::Invalid(
+            "FITQ 2.0 config missing num_experts / n_routed_experts / num_local_experts".into(),
+        )
+    })?;
+
+    let first_dense = nonneg_usize(
+        text_config
+            .get("first_k_dense_replace")
+            .or_else(|| text_config.get("num_dense_blocks")),
+        "first_k_dense_replace / num_dense_blocks",
+    )?;
+
+    let mut routed_layers = BTreeSet::new();
+    if let Some(mlp_types) = text_config.get("mlp_layer_types").filter(|v| !v.is_null()) {
+        let arr = mlp_types
+            .as_array()
+            .ok_or_else(|| Error::Invalid("FITQ 2.0 mlp_layer_types must be an array".into()))?;
+        if arr.len() != backbone_layers {
+            return Err(Error::Invalid(format!(
+                "FITQ 2.0 mlp_layer_types length {} != num_hidden_layers {backbone_layers}",
+                arr.len()
+            )));
+        }
+        for (layer, entry) in arr.iter().enumerate() {
+            match entry.as_str() {
+                Some("sparse") => {
+                    routed_layers.insert(layer);
+                }
+                Some("dense") => {}
+                _ => {
+                    return Err(Error::Invalid(format!(
+                        "FITQ 2.0 invalid mlp_layer_types[{layer}]={entry}"
+                    )));
+                }
+            }
+        }
+        if let Some(first_k) = first_dense {
+            let leading_dense = arr.iter().take_while(|e| e.as_str() == Some("dense")).count();
+            if leading_dense != first_k {
+                return Err(Error::Invalid(format!(
+                    "FITQ 2.0 mlp_layer_types ({leading_dense} dense) disagrees with first_k_dense_replace ({first_k})"
+                )));
+            }
+        }
+    } else if let Some(freq) = text_config.get("moe_layer_freq").filter(|v| !v.is_null()) {
+        if let Some(arr) = freq.as_array() {
+            if arr.len() != backbone_layers {
+                return Err(Error::Invalid(format!(
+                    "FITQ 2.0 moe_layer_freq length {} != num_hidden_layers {backbone_layers}",
+                    arr.len()
+                )));
+            }
+            for (layer, entry) in arr.iter().enumerate() {
+                match entry.as_u64() {
+                    Some(1) => {
+                        routed_layers.insert(layer);
+                    }
+                    Some(0) => {}
+                    _ => {
+                        return Err(Error::Invalid(format!(
+                            "FITQ 2.0 invalid moe_layer_freq[{layer}]={entry}"
+                        )));
+                    }
+                }
+            }
+        } else if let Some(step) = freq
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0)
+        {
+            let first = first_dense.unwrap_or(0);
+            for layer in first..backbone_layers {
+                if layer % step == 0 {
+                    routed_layers.insert(layer);
+                }
+            }
+        } else {
+            return Err(Error::Invalid(format!(
+                "FITQ 2.0 invalid moe_layer_freq {freq}"
+            )));
+        }
+    } else {
+        let first = first_dense.unwrap_or(0);
+        let sparse_step =
+            positive_usize(text_config.get("decoder_sparse_step"), "decoder_sparse_step")?
+                .unwrap_or(1);
+        let mut dense_only = BTreeSet::new();
+        if let Some(arr) = text_config.get("mlp_only_layers").filter(|v| !v.is_null()) {
+            let list = arr.as_array().ok_or_else(|| {
+                Error::Invalid("FITQ 2.0 mlp_only_layers must be an array".into())
+            })?;
+            for entry in list {
+                let layer = entry
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| {
+                        Error::Invalid(format!("FITQ 2.0 invalid mlp_only_layers entry {entry}"))
+                    })?;
+                dense_only.insert(layer);
+            }
+        }
+        // HF Qwen MoE convention (`qwen2_moe`, `qwen3_moe`, `qwen3_next`,
+        // `qwen3_vl_moe`, `qwen3_omni_moe`; also `nllb_moe`): layer indices are
+        // 0-based in `mlp_only_layers`, while `decoder_sparse_step` tests
+        // `(layer_idx + 1) % decoder_sparse_step == 0` (unlike scalar
+        // `moe_layer_freq` above, which tests `layer % step == 0`).
+        for layer in first..backbone_layers {
+            if (layer + 1) % sparse_step == 0 && !dense_only.contains(&layer) {
+                routed_layers.insert(layer);
+            }
+        }
+    }
+    if routed_layers.is_empty() {
+        return Err(Error::Invalid(
+            "FITQ 2.0 config declares zero routed MoE backbone layers".into(),
+        ));
+    }
+
+    let model_type = text_config
+        .get("model_type")
+        .or_else(|| config.get("model_type"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let act = text_config
+        .get("ffn_type")
+        .or_else(|| text_config.get("moe_hidden_act"))
+        .or_else(|| text_config.get("hidden_act"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let ungated = matches!(model_type.as_str(), "ergo" | "nemochonk")
+        || text_config.pointer("/moe/expert_latent_dim").is_some()
+        || act.contains("relu2")
+        || act.contains("squared_relu");
+
+    Ok(FitqRoutedExpectation {
+        backbone_layers,
+        routed_layers,
+        num_experts,
+        gated: !ungated,
+        shape_dims,
+    })
+}
+
+/// Parameter-weighted routed-backbone bpw streamed from `fitq_manifest.json`.
+/// Excludes MTP/draft layers, dense core, LM head, signs, and exact tensors, and
+/// validates complete routed backbone layer, expert, and projection coverage
+/// against the checkpoint configuration fail-closed.
+fn fitq_routed_bpw(snapshot: &Path, config: &Value) -> Result<(f64, String)> {
+    use cuteafd_loader_io::formats::{
+        exl3_contract::{mtp, routed},
+        fitq2::{
+            check_slice, fitq2_code_tile_bytes, FITQ2_PLAIN8_TILE_BYTES, MANIFEST,
+        },
+    };
+    use serde::de::{Error as _, IgnoredAny, MapAccess, Visitor};
+
+    const BIT_GATE: u8 = 0b001;
+    const BIT_UP: u8 = 0b010;
+    const BIT_DOWN: u8 = 0b100;
+
+    let expected = fitq_routed_expectation(snapshot, config)?;
+    let layer_index_map: std::collections::BTreeMap<usize, usize> = expected
+        .routed_layers
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(slot, layer)| (layer, slot))
+        .collect();
+    let required_mask: u8 = if expected.gated {
+        BIT_GATE | BIT_UP | BIT_DOWN
+    } else {
+        BIT_UP | BIT_DOWN
+    };
+
+    #[derive(Deserialize)]
+    struct FitqTensorEntry {
+        kind: String,
+        shape: Vec<usize>,
+        layer: i64,
+        #[serde(default)]
+        code: Option<String>,
+    }
+
+    struct MetaCheck {
+        has_partial: bool,
+        partial_null: bool,
+        trim_null: bool,
+        features_ok: bool,
+    }
+    struct MetaVisitor;
+    impl<'de> Visitor<'de> for MetaVisitor {
+        type Value = MetaCheck;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("FITQ 2.0 manifest meta object")
+        }
+        fn visit_map<M: MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> std::result::Result<MetaCheck, M::Error> {
+            let mut has_partial = false;
+            let mut partial_null = false;
+            let mut trim_null = true;
+            let mut features_ok = true;
+            let mut seen = std::collections::HashSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if !seen.insert(key.clone()) {
+                    return Err(M::Error::custom(format!(
+                        "{MANIFEST}: duplicate meta key {key}"
+                    )));
+                }
+                match key.as_str() {
+                    "partial" => {
+                        let v: Value = map.next_value()?;
+                        has_partial = true;
+                        partial_null = v.is_null();
+                    }
+                    "trim" => {
+                        let v: Value = map.next_value()?;
+                        trim_null = v.is_null();
+                    }
+                    "required_features" => {
+                        let v: Value = map.next_value()?;
+                        features_ok = v.as_array().is_some_and(Vec::is_empty);
+                    }
+                    _ => {
+                        let _: IgnoredAny = map.next_value()?;
+                    }
+                }
+            }
+            Ok(MetaCheck {
+                has_partial,
+                partial_null,
+                trim_null,
+                features_ok,
+            })
+        }
+    }
+    struct MetaSeed;
+    impl<'de> serde::de::DeserializeSeed<'de> for MetaSeed {
+        type Value = MetaCheck;
+        fn deserialize<D: Deserializer<'de>>(self, de: D) -> std::result::Result<Self::Value, D::Error> {
+            de.deserialize_map(MetaVisitor)
+        }
+    }
+
+    struct RoutedStats {
+        total_tiles: u128,
+        total_tile_bytes: u128,
+        coverage: Vec<Vec<u8>>,
+    }
+    struct TensorsSeed<'a> {
+        expected: &'a FitqRoutedExpectation,
+        layer_index_map: &'a std::collections::BTreeMap<usize, usize>,
+    }
+    impl<'de> serde::de::DeserializeSeed<'de> for TensorsSeed<'_> {
+        type Value = RoutedStats;
+        fn deserialize<D: Deserializer<'de>>(self, de: D) -> std::result::Result<Self::Value, D::Error> {
+            struct TensorsVisitor<'a> {
+                expected: &'a FitqRoutedExpectation,
+                layer_index_map: &'a std::collections::BTreeMap<usize, usize>,
+            }
+            impl<'de> Visitor<'de> for TensorsVisitor<'_> {
+                type Value = RoutedStats;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("FITQ 2.0 manifest tensors object")
+                }
+                fn visit_map<M: MapAccess<'de>>(
+                    self,
+                    mut map: M,
+                ) -> std::result::Result<RoutedStats, M::Error> {
+                    let mut total_tiles = 0u128;
+                    let mut total_tile_bytes = 0u128;
+                    let mut coverage =
+                        vec![vec![0u8; self.expected.num_experts]; self.layer_index_map.len()];
+                    let mut seen = std::collections::HashSet::new();
+                    while let Some(name) = map.next_key::<String>()? {
+                        if !seen.insert(name.clone()) {
+                            return Err(M::Error::custom(format!(
+                                "{MANIFEST}: duplicate tensor record {name}"
+                            )));
+                        }
+                        if !routed(&name) || mtp(&name, self.expected.backbone_layers) {
+                            let _: IgnoredAny = map.next_value()?;
+                            continue;
+                        }
+                        let entry: FitqTensorEntry = map.next_value()?;
+                        if entry.layer < 0 || (entry.layer as usize) >= self.expected.backbone_layers
+                        {
+                            return Err(M::Error::custom(format!(
+                                "{MANIFEST}: routed backbone tensor {name} has out-of-range layer {} (backbone_layers={})",
+                                entry.layer, self.expected.backbone_layers
+                            )));
+                        }
+                        let layer = entry.layer as usize;
+                        let name_layer = name
+                            .strip_prefix("layers.")
+                            .or_else(|| name.split_once(".layers.").map(|(_, tail)| tail))
+                            .and_then(|tail| tail.split('.').next()?.parse::<usize>().ok());
+                        if name_layer != Some(layer) {
+                            return Err(M::Error::custom(format!(
+                                "{MANIFEST}: routed tensor {name} layer field ({layer}) disagrees with tensor name ({name_layer:?})"
+                            )));
+                        }
+                        let Some(&layer_slot) = self.layer_index_map.get(&layer) else {
+                            return Err(M::Error::custom(format!(
+                                "{MANIFEST}: unexpected routed tensor {name} in non-MoE layer {layer}"
+                            )));
+                        };
+                        let (_, tail) = name.split_once(".experts.").ok_or_else(|| {
+                            M::Error::custom(format!("{MANIFEST}: {name} missing .experts. segment"))
+                        })?;
+                        let (expert_str, proj_raw) = tail.split_once('.').ok_or_else(|| {
+                            M::Error::custom(format!("{MANIFEST}: {name} missing expert projection"))
+                        })?;
+                        let expert: usize = expert_str.parse().map_err(|_| {
+                            M::Error::custom(format!(
+                                "{MANIFEST}: {name} invalid routed expert index {expert_str:?}"
+                            ))
+                        })?;
+                        if expert >= self.expected.num_experts {
+                            return Err(M::Error::custom(format!(
+                                "{MANIFEST}: {name} expert {expert} >= num_experts {}",
+                                self.expected.num_experts
+                            )));
+                        }
+                        let proj = proj_raw.strip_suffix(".weight").unwrap_or(proj_raw);
+                        let (proj_bits, is_down, is_fused) = if self.expected.gated {
+                            match proj {
+                                "gate_proj" | "gate" | "w1" => (BIT_GATE, false, false),
+                                "up_proj" | "up" | "w3" => (BIT_UP, false, false),
+                                "gate_up_proj" | "gate_up" => (BIT_GATE | BIT_UP, false, true),
+                                "down_proj" | "down" | "w2" => (BIT_DOWN, true, false),
+                                other => {
+                                    return Err(M::Error::custom(format!(
+                                        "{MANIFEST}: {name} unknown gated routed projection {other:?}"
+                                    )));
+                                }
+                            }
+                        } else {
+                            match proj {
+                                "up_proj" | "up" | "w1" => (BIT_UP, false, false),
+                                "down_proj" | "down" | "w2" => (BIT_DOWN, true, false),
+                                other => {
+                                    return Err(M::Error::custom(format!(
+                                        "{MANIFEST}: {name} unexpected ungated routed projection {other:?}"
+                                    )));
+                                }
+                            }
+                        };
+
+                        let [n, k] = entry.shape.as_slice() else {
+                            return Err(M::Error::custom(format!(
+                                "{MANIFEST}: {name} invalid linear shape {:?}",
+                                entry.shape
+                            )));
+                        };
+                        check_slice(*n, *k)
+                            .map_err(|e| M::Error::custom(format!("{MANIFEST}: {name}: {e}")))?;
+                        if is_fused {
+                            if *n % 2 != 0 {
+                                return Err(M::Error::custom(format!(
+                                    "{MANIFEST}: {name} fused gate_up_proj has odd N={n}"
+                                )));
+                            }
+                            check_slice(*n / 2, *k).map_err(|e| {
+                                M::Error::custom(format!("{MANIFEST}: {name} fused half: {e}"))
+                            })?;
+                        }
+                        if let Some((hidden, inter)) = self.expected.shape_dims {
+                            let want = if is_down {
+                                [hidden, inter]
+                            } else if is_fused {
+                                [inter * 2, hidden]
+                            } else {
+                                [inter, hidden]
+                            };
+                            if [*n, *k] != want {
+                                return Err(M::Error::custom(format!(
+                                    "{MANIFEST}: {name} shape [{n}, {k}] != expected {want:?}"
+                                )));
+                            }
+                        }
+
+                        let slot = &mut coverage[layer_slot][expert];
+                        if (*slot & proj_bits) != 0 {
+                            return Err(M::Error::custom(format!(
+                                "{MANIFEST}: {name} duplicates or conflicts with another projection for layer {layer} expert {expert}"
+                            )));
+                        }
+                        *slot |= proj_bits;
+
+                        let tile_bytes = match entry.kind.as_str() {
+                            "packed" => {
+                                let code = entry.code.as_deref().ok_or_else(|| {
+                                    M::Error::custom(format!(
+                                        "{MANIFEST}: {name} packed routed tensor missing code"
+                                    ))
+                                })?;
+                                if code == "plain8" {
+                                    return Err(M::Error::custom(format!(
+                                        "{MANIFEST}: {name} packed tensor cannot declare code plain8"
+                                    )));
+                                }
+                                fitq2_code_tile_bytes(code).ok_or_else(|| {
+                                    M::Error::custom(format!(
+                                        "{MANIFEST}: {name} unsupported FITQ 2.0 code {code}"
+                                    ))
+                                })?
+                            }
+                            "plain8" => {
+                                if entry.code.is_some() {
+                                    return Err(M::Error::custom(format!(
+                                        "{MANIFEST}: {name} plain8 tensor cannot declare packed code"
+                                    )));
+                                }
+                                FITQ2_PLAIN8_TILE_BYTES
+                            }
+                            other => {
+                                return Err(M::Error::custom(format!(
+                                    "{MANIFEST}: {name} unsupported routed tensor kind {other}"
+                                )));
+                            }
+                        };
+                        let tiles = ((*n / 16) as u128)
+                            .checked_mul((*k / 16) as u128)
+                            .ok_or_else(|| M::Error::custom("FITQ 2.0 tile count overflow"))?;
+                        total_tiles = total_tiles
+                            .checked_add(tiles)
+                            .ok_or_else(|| M::Error::custom("FITQ 2.0 tile sum overflow"))?;
+                        total_tile_bytes = total_tile_bytes
+                            .checked_add(
+                                tiles
+                                    .checked_mul(tile_bytes as u128)
+                                    .ok_or_else(|| {
+                                        M::Error::custom("FITQ 2.0 weighted tile overflow")
+                                    })?,
+                            )
+                            .ok_or_else(|| {
+                                M::Error::custom("FITQ 2.0 weighted tile sum overflow")
+                            })?;
+                    }
+                    Ok(RoutedStats {
+                        total_tiles,
+                        total_tile_bytes,
+                        coverage,
+                    })
+                }
+            }
+            de.deserialize_map(TensorsVisitor {
+                expected: self.expected,
+                layer_index_map: self.layer_index_map,
+            })
+        }
+    }
+
+    struct FitqTop {
+        format: Option<String>,
+        version: Option<u64>,
+        tile_order: Option<String>,
+        meta: Option<MetaCheck>,
+        stats: Option<RoutedStats>,
+    }
+    struct TopVisitor<'a> {
+        expected: &'a FitqRoutedExpectation,
+        layer_index_map: &'a std::collections::BTreeMap<usize, usize>,
+    }
+    impl<'de> Visitor<'de> for TopVisitor<'_> {
+        type Value = FitqTop;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("FITQ 2.0 manifest object")
+        }
+        fn visit_map<M: MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> std::result::Result<FitqTop, M::Error> {
+            let mut format = None;
+            let mut version = None;
+            let mut tile_order = None;
+            let mut meta = None;
+            let mut stats = None;
+            let mut seen = std::collections::HashSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if !seen.insert(key.clone()) {
+                    return Err(M::Error::custom(format!(
+                        "{MANIFEST}: duplicate top-level key {key}"
+                    )));
+                }
+                match key.as_str() {
+                    "format" => format = Some(map.next_value()?),
+                    "version" => version = Some(map.next_value()?),
+                    "tile_order" => tile_order = Some(map.next_value()?),
+                    "meta" => meta = Some(map.next_value_seed(MetaSeed)?),
+                    "tensors" => {
+                        stats = Some(map.next_value_seed(TensorsSeed {
+                            expected: self.expected,
+                            layer_index_map: self.layer_index_map,
+                        })?);
+                    }
+                    _ => {
+                        let _: IgnoredAny = map.next_value()?;
+                    }
+                }
+            }
+            Ok(FitqTop {
+                format,
+                version,
+                tile_order,
+                meta,
+                stats,
+            })
+        }
+    }
+
+    let path = snapshot.join(MANIFEST);
+    let file = std::fs::File::open(&path).map_err(|e| {
+        Error::Invalid(format!(
+            "FITQ 2.0 routed-expert bpw requires readable {MANIFEST} at {}: {e}",
+            path.display()
+        ))
+    })?;
+    let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::new(file));
+    let top = de
+        .deserialize_map(TopVisitor {
+            expected: &expected,
+            layer_index_map: &layer_index_map,
+        })
+        .map_err(|e| Error::Invalid(format!("{MANIFEST}: {e}")))?;
+    de.end()
+        .map_err(|e| Error::Invalid(format!("{MANIFEST}: {e}")))?;
+
+    if top.format.as_deref() != Some("FITQ")
+        || top.version != Some(2)
+        || top.tile_order.as_deref() != Some("input_major")
+    {
+        return Err(Error::Invalid(format!(
+            "{MANIFEST}: expected format=FITQ, version=2, tile_order=input_major"
+        )));
+    }
+    let meta = top
+        .meta
+        .ok_or_else(|| Error::Invalid(format!("{MANIFEST}: missing meta object")))?;
+    if !meta.has_partial || !meta.partial_null || !meta.trim_null {
+        return Err(Error::Invalid(format!(
+            "{MANIFEST}: partial or trimmed FITQ checkpoint"
+        )));
+    }
+    if !meta.features_ok {
+        return Err(Error::Invalid(format!(
+            "{MANIFEST}: unsupported meta.required_features"
+        )));
+    }
+    let stats = top
+        .stats
+        .ok_or_else(|| Error::Invalid(format!("{MANIFEST}: missing tensors object")))?;
+    if stats.total_tiles == 0 {
+        return Err(Error::Invalid(format!(
+            "{MANIFEST}: contains no routed backbone FITQ 2.0 experts"
+        )));
+    }
+    for (&layer, &slot) in &layer_index_map {
+        for (expert, &mask) in stats.coverage[slot].iter().enumerate() {
+            if mask != required_mask {
+                let mut missing = Vec::new();
+                if expected.gated && (mask & BIT_GATE) == 0 {
+                    missing.push("gate_proj");
+                }
+                if (mask & BIT_UP) == 0 {
+                    missing.push(if expected.gated { "up_proj" } else { "up_proj/w1" });
+                }
+                if (mask & BIT_DOWN) == 0 {
+                    missing.push(if expected.gated { "down_proj" } else { "down_proj/w2" });
+                }
+                return Err(Error::Invalid(format!(
+                    "{MANIFEST}: incomplete routed backbone expert coverage at layer {layer} expert {expert} (missing {})",
+                    missing.join(", ")
+                )));
+            }
+        }
+    }
+    // Each 16x16 tile has 256 weights = 32 bytes per bit-per-weight.
+    let bpw = (stats.total_tile_bytes as f64) / (32.0 * (stats.total_tiles as f64));
+    Ok((bpw, format!("{MANIFEST}: routed backbone experts")))
+}
+
 #[cfg(test)]
 fn config_precision(config: &Value) -> Result<Precision> {
     config_precision_in(config, None)
@@ -613,6 +1401,18 @@ fn config_precision_in(config: &Value, snapshot: Option<&Path>) -> Result<Precis
                     (declared, "exl3")
                 }
             }
+        }
+        "fitq" => {
+            cuteafd_loader_io::formats::fitq2::check_config(config)
+                .map_err(|e| Error::Invalid(format!("{e:#}")))?;
+            let snapshot = snapshot.ok_or_else(|| {
+                Error::Invalid(
+                    "FITQ 2.0 routed-expert bpw requires snapshot fitq_manifest.json".into(),
+                )
+            })?;
+            let (routed_bpw, routed_source) = fitq_routed_bpw(snapshot, config)?;
+            source = routed_source;
+            (routed_bpw, "fitq")
         }
         "fp8" | "mxfp8" | "mxfp4" | "modelopt" | "compressed-tensors" => {
             if q["moe_quant_algo"].as_str() == Some("NVFP4")
@@ -1768,6 +2568,21 @@ mod tests {
                 2.5,
                 "deepseek-ai/DeepSeek-V4.1-Flash",
             ),
+            (
+                "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-3bpw",
+                3.0,
+                "Qwen/Qwen3.5-35B-A3B",
+            ),
+            (
+                "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-4bpw",
+                4.0,
+                "Qwen/Qwen3.5-35B-A3B",
+            ),
+            (
+                "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3.5",
+                3.5,
+                "Qwen/Qwen3.5-35B-A3B",
+            ),
         ] {
             let Some(path) = crate::fidelity_match::local_snapshot(&hub, model) else {
                 continue;
@@ -1824,5 +2639,454 @@ mod tests {
                 assert_eq!(p.source, "quantization_config.routed_experts (validated MC view)");
             }
         }
+    }
+
+    fn write_fitq2_precision_fixture(
+        dir: &Path,
+        config: &Value,
+        manifest: &Value,
+    ) {
+        std::fs::write(dir.join("config.json"), serde_json::to_vec(config).unwrap()).unwrap();
+        std::fs::write(
+            dir.join("fitq_manifest.json"),
+            serde_json::to_vec(manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn fitq2_qwen_config(layers: usize, experts: usize) -> Value {
+        json!({
+            "model_type": "qwen4_moe",
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "quantization_config": {
+                "quant_method": "fitq",
+                "version": "2.0-dev",
+                "tile_order": "input_major",
+                "manifest": "fitq_manifest.json"
+            },
+            "text_config": {
+                "num_hidden_layers": layers,
+                "num_experts": experts
+            }
+        })
+    }
+
+    fn fitq2_manifest(tensors: Value) -> Value {
+        json!({
+            "format": "FITQ",
+            "version": 2,
+            "tile_order": "input_major",
+            "meta": {
+                "partial": null,
+                "snapshot": "2.0-dev",
+                "a8_block_size": 128
+            },
+            "tensors": tensors
+        })
+    }
+
+    #[test]
+    fn fitq2_single_width_mixed_pair_and_three_code_lowbit_precision() {
+        let cases: &[(&str, usize, usize, Value, f64, Tier)] = &[
+            // Single-width K3.5 (fq3p5 -> 3.500 bpw -> MidLow)
+            (
+                "K3.5",
+                1,
+                1,
+                json!({
+                    "lm_head.weight": {"kind": "packed", "code": "fq6", "layer": -1, "role": "head", "shape": [248320, 2048]},
+                    "model.language_model.layers.0.linear_attn.in_proj_qkv.weight": {"kind": "packed", "code": "fq6", "layer": 0, "role": "core", "shape": [8192, 2048]},
+                    "model.language_model.layers.0.mlp.experts.0.gate_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "expert", "shape": [512, 2048]},
+                    "model.language_model.layers.0.mlp.experts.0.up_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "expert", "shape": [512, 2048]},
+                    "model.language_model.layers.0.mlp.experts.0.down_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "expert", "shape": [2048, 512]},
+                    // MTP routed expert at higher bit-width must NOT pollute backbone precision
+                    "mtp.layers.0.mlp.experts.0.down_proj.weight": {"kind": "packed", "code": "fq6", "layer": 1, "role": "expert", "shape": [2048, 512]}
+                }),
+                3.5,
+                Tier::MidLow,
+            ),
+            // Mixed-pair 3bpw (50/50 fq2p5 + fq3p5 -> 3.000 bpw -> MidLow)
+            (
+                "3bpw",
+                1,
+                2,
+                json!({
+                    "model.language_model.layers.0.mlp.experts.0.gate_proj.weight": {"kind": "packed", "code": "fq2p5", "layer": 0, "role": "expert", "shape": [512, 2048]},
+                    "model.language_model.layers.0.mlp.experts.0.up_proj.weight": {"kind": "packed", "code": "fq2p5", "layer": 0, "role": "expert", "shape": [512, 2048]},
+                    "model.language_model.layers.0.mlp.experts.0.down_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "expert", "shape": [2048, 512]},
+                    "model.language_model.layers.0.mlp.experts.1.gate_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "expert", "shape": [512, 2048]},
+                    "model.language_model.layers.0.mlp.experts.1.up_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "expert", "shape": [512, 2048]},
+                    "model.language_model.layers.0.mlp.experts.1.down_proj.weight": {"kind": "packed", "code": "fq2p5", "layer": 0, "role": "expert", "shape": [2048, 512]},
+                    "mtp.layers.0.mlp.experts.0.gate_proj.weight": {"kind": "packed", "code": "fq6", "layer": 1, "role": "expert", "shape": [512, 2048]}
+                }),
+                3.0,
+                Tier::MidLow,
+            ),
+            // Mixed-pair 4bpw (50/50 fq3p5 + fq4p5 -> 4.000 bpw -> Mid)
+            (
+                "4bpw",
+                2,
+                1,
+                json!({
+                    "model.language_model.layers.0.mlp.experts.0.gate_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "expert", "shape": [512, 2048]},
+                    "model.language_model.layers.0.mlp.experts.0.up_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "expert", "shape": [512, 2048]},
+                    "model.language_model.layers.0.mlp.experts.0.down_proj.weight": {"kind": "packed", "code": "fq4p5", "layer": 0, "role": "expert", "shape": [2048, 512]},
+                    "model.language_model.layers.1.mlp.experts.0.gate_proj.weight": {"kind": "packed", "code": "fq4p5", "layer": 1, "role": "expert", "shape": [512, 2048]},
+                    "model.language_model.layers.1.mlp.experts.0.up_proj.weight": {"kind": "packed", "code": "fq4p5", "layer": 1, "role": "expert", "shape": [512, 2048]},
+                    "model.language_model.layers.1.mlp.experts.0.down_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 1, "role": "expert", "shape": [2048, 512]}
+                }),
+                4.0,
+                Tier::Mid,
+            ),
+            // 3-code low-bit 1.5bpw with parameter weighting (unequal shapes!)
+            // 256x256 @ fq1p25 (65536 * 1.25) + 512x256 @ fq1p5 (131072 * 1.5) + 256x256 @ fq1p75 (65536 * 1.75)
+            // = (1.25 + 2*1.5 + 1.75) / 4 = 1.500 -> Low
+            (
+                "3code-1.5bpw",
+                1,
+                1,
+                json!({
+                    "model.layers.0.mlp.experts.0.gate_proj.weight": {"kind": "packed", "code": "fq1p25", "layer": 0, "role": "expert", "shape": [256, 256]},
+                    "model.layers.0.mlp.experts.0.up_proj.weight": {"kind": "packed", "code": "fq1p5", "layer": 0, "role": "expert", "shape": [512, 256]},
+                    "model.layers.0.mlp.experts.0.down_proj.weight": {"kind": "packed", "code": "fq1p75", "layer": 0, "role": "expert", "shape": [256, 256]}
+                }),
+                1.5,
+                Tier::Low,
+            ),
+            // Fused gate_up_proj + down_proj covers all 3 gated projections cleanly.
+            (
+                "fused-gate-up",
+                1,
+                1,
+                json!({
+                    "model.layers.0.mlp.experts.0.gate_up_proj.weight": {"kind": "packed", "code": "fq3", "layer": 0, "role": "expert", "shape": [1024, 512]},
+                    "model.layers.0.mlp.experts.0.down_proj.weight": {"kind": "packed", "code": "fq4p5", "layer": 0, "role": "expert", "shape": [512, 512]}
+                }),
+                3.5,
+                Tier::MidLow,
+            ),
+        ];
+
+        for (label, layers, experts, tensors, want_bpw, want_tier) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg = fitq2_qwen_config(*layers, *experts);
+            write_fitq2_precision_fixture(tmp.path(), &cfg, &fitq2_manifest(tensors.clone()));
+            let p = resolve_in(
+                "candidate/fitq2",
+                Some(tmp.path()),
+                &json!([]),
+                "upstream/ref",
+                None,
+                tmp.path(),
+            )
+            .unwrap_or_else(|e| panic!("{label}: {e:#}"));
+            assert_eq!(p.format, "fitq", "{label}");
+            assert!((p.expert_bpw - *want_bpw).abs() < 1e-12, "{label}: got {}", p.expert_bpw);
+            assert_eq!(p.tier, *want_tier, "{label}");
+            assert_eq!(p.source, "fitq_manifest.json: routed backbone experts", "{label}");
+        }
+
+        // NemoChonk-style `n_layers` + `hybrid_layer_pattern` ungated config with
+        // `mtp_layers.0.experts.*` excluded (MoE blocks at mixer sublayers 3 and 5).
+        let nemo_dir = tempfile::tempdir().unwrap();
+        let nemo_cfg = json!({
+            "n_layers": 9,
+            "hybrid_layer_pattern": "M-MME*E*M",
+            "moe": {
+                "num_experts": 2,
+                "expert_latent_dim": 128,
+                "expert_hidden_dim": 256
+            },
+            "quantization_config": {
+                "quant_method": "fitq",
+                "version": "2.0-dev",
+                "tile_order": "input_major",
+                "manifest": "fitq_manifest.json"
+            }
+        });
+        let nemo_manifest = fitq2_manifest(json!({
+            "layers.3.experts.0.w1.weight": {"kind": "packed", "code": "fq2p5", "layer": 3, "role": "expert", "shape": [256, 128]},
+            "layers.3.experts.0.w2.weight": {"kind": "packed", "code": "fq2p5", "layer": 3, "role": "expert", "shape": [128, 256]},
+            "layers.3.experts.1.w1.weight": {"kind": "packed", "code": "fq2p5", "layer": 3, "role": "expert", "shape": [256, 128]},
+            "layers.3.experts.1.w2.weight": {"kind": "packed", "code": "fq2p5", "layer": 3, "role": "expert", "shape": [128, 256]},
+            "layers.5.experts.0.w1.weight": {"kind": "packed", "code": "fq3p5", "layer": 5, "role": "expert", "shape": [256, 128]},
+            "layers.5.experts.0.w2.weight": {"kind": "packed", "code": "fq3p5", "layer": 5, "role": "expert", "shape": [128, 256]},
+            "layers.5.experts.1.w1.weight": {"kind": "packed", "code": "fq3p5", "layer": 5, "role": "expert", "shape": [256, 128]},
+            "layers.5.experts.1.w2.weight": {"kind": "packed", "code": "fq3p5", "layer": 5, "role": "expert", "shape": [128, 256]},
+            "mtp_layers.0.experts.0.w1.weight": {"kind": "packed", "code": "fq6", "layer": 9, "role": "expert", "shape": [256, 128]}
+        }));
+        write_fitq2_precision_fixture(nemo_dir.path(), &nemo_cfg, &nemo_manifest);
+        let p = resolve_in("nemo/fitq2", Some(nemo_dir.path()), &json!([]), "ref", None, nemo_dir.path()).unwrap();
+        assert_eq!(p.format, "fitq");
+        assert_eq!(p.expert_bpw, 3.0);
+        assert_eq!(p.tier, Tier::MidLow);
+
+        // GLM Flash-style `first_k_dense_replace` config: layer 0 is dense, layer 1 is MoE.
+        let glm_dir = tempfile::tempdir().unwrap();
+        let glm_cfg = json!({
+            "model_type": "glm5_next",
+            "num_hidden_layers": 2,
+            "first_k_dense_replace": 1,
+            "n_routed_experts": 1,
+            "hidden_size": 256,
+            "moe_intermediate_size": 256,
+            "quantization_config": {
+                "quant_method": "fitq",
+                "version": "2.0-dev",
+                "tile_order": "input_major",
+                "manifest": "fitq_manifest.json"
+            }
+        });
+        let glm_manifest = fitq2_manifest(json!({
+            "model.layers.1.mlp.experts.0.gate_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 1, "role": "expert", "shape": [256, 256]},
+            "model.layers.1.mlp.experts.0.up_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 1, "role": "expert", "shape": [256, 256]},
+            "model.layers.1.mlp.experts.0.down_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 1, "role": "expert", "shape": [256, 256]}
+        }));
+        write_fitq2_precision_fixture(glm_dir.path(), &glm_cfg, &glm_manifest);
+        let p = resolve_in("glm/fitq2", Some(glm_dir.path()), &json!([]), "ref", None, glm_dir.path()).unwrap();
+        assert_eq!(p.format, "fitq");
+        assert_eq!(p.expert_bpw, 3.5);
+        assert_eq!(p.tier, Tier::MidLow);
+
+        // HF Qwen-style `decoder_sparse_step: 2` selects 1-based multiples `(layer_idx + 1) % 2 == 0`
+        // (layers 1 and 3 on a 4-layer model), with `mlp_only_layers` excluding listed 0-based layers.
+        let qwen_step_dir = tempfile::tempdir().unwrap();
+        let qwen_step_cfg = json!({
+            "model_type": "qwen3_moe",
+            "num_hidden_layers": 4,
+            "decoder_sparse_step": 2,
+            "mlp_only_layers": [],
+            "num_experts": 1,
+            "hidden_size": 256,
+            "moe_intermediate_size": 256,
+            "quantization_config": {
+                "quant_method": "fitq",
+                "version": "2.0-dev",
+                "tile_order": "input_major",
+                "manifest": "fitq_manifest.json"
+            }
+        });
+        let qwen_step_manifest = fitq2_manifest(json!({
+            "model.layers.1.mlp.experts.0.gate_proj.weight": {"kind": "packed", "code": "fq2p5", "layer": 1, "role": "expert", "shape": [256, 256]},
+            "model.layers.1.mlp.experts.0.up_proj.weight": {"kind": "packed", "code": "fq2p5", "layer": 1, "role": "expert", "shape": [256, 256]},
+            "model.layers.1.mlp.experts.0.down_proj.weight": {"kind": "packed", "code": "fq2p5", "layer": 1, "role": "expert", "shape": [256, 256]},
+            "model.layers.3.mlp.experts.0.gate_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 3, "role": "expert", "shape": [256, 256]},
+            "model.layers.3.mlp.experts.0.up_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 3, "role": "expert", "shape": [256, 256]},
+            "model.layers.3.mlp.experts.0.down_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 3, "role": "expert", "shape": [256, 256]}
+        }));
+        write_fitq2_precision_fixture(qwen_step_dir.path(), &qwen_step_cfg, &qwen_step_manifest);
+        let p = resolve_in("qwen3/fitq2-step2", Some(qwen_step_dir.path()), &json!([]), "ref", None, qwen_step_dir.path()).unwrap();
+        assert_eq!(p.format, "fitq");
+        assert_eq!(p.expert_bpw, 3.0);
+        assert_eq!(p.tier, Tier::MidLow);
+
+        // Zero-based even layers {0, 2} must be rejected when `decoder_sparse_step: 2` expects {1, 3}.
+        let qwen_step_wrong_dir = tempfile::tempdir().unwrap();
+        let qwen_step_wrong_manifest = fitq2_manifest(json!({
+            "model.layers.0.mlp.experts.0.gate_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "expert", "shape": [256, 256]},
+            "model.layers.0.mlp.experts.0.up_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "expert", "shape": [256, 256]},
+            "model.layers.0.mlp.experts.0.down_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "expert", "shape": [256, 256]},
+            "model.layers.2.mlp.experts.0.gate_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 2, "role": "expert", "shape": [256, 256]},
+            "model.layers.2.mlp.experts.0.up_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 2, "role": "expert", "shape": [256, 256]},
+            "model.layers.2.mlp.experts.0.down_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 2, "role": "expert", "shape": [256, 256]}
+        }));
+        write_fitq2_precision_fixture(qwen_step_wrong_dir.path(), &qwen_step_cfg, &qwen_step_wrong_manifest);
+        assert!(config_precision_in(&qwen_step_cfg, Some(qwen_step_wrong_dir.path())).is_err());
+
+        // `mlp_only_layers: [1]` excludes 0-based layer 1 from `decoder_sparse_step: 2`, leaving only layer 3.
+        let qwen_mlp_only_dir = tempfile::tempdir().unwrap();
+        let mut qwen_mlp_only_cfg = qwen_step_cfg.clone();
+        qwen_mlp_only_cfg["mlp_only_layers"] = json!([1]);
+        let qwen_mlp_only_manifest = fitq2_manifest(json!({
+            "model.layers.3.mlp.experts.0.gate_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 3, "role": "expert", "shape": [256, 256]},
+            "model.layers.3.mlp.experts.0.up_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 3, "role": "expert", "shape": [256, 256]},
+            "model.layers.3.mlp.experts.0.down_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 3, "role": "expert", "shape": [256, 256]}
+        }));
+        write_fitq2_precision_fixture(qwen_mlp_only_dir.path(), &qwen_mlp_only_cfg, &qwen_mlp_only_manifest);
+        let p = resolve_in("qwen3/fitq2-mlp-only", Some(qwen_mlp_only_dir.path()), &json!([]), "ref", None, qwen_mlp_only_dir.path()).unwrap();
+        assert_eq!(p.expert_bpw, 3.5);
+
+        // Contrast with scalar `moe_layer_freq: 2` (DeepSeek/Kimi/AXK2 convention), which selects
+        // 0-based `layer % 2 == 0` (layers 0 and 2 on a 4-layer model).
+        let freq_dir = tempfile::tempdir().unwrap();
+        let freq_cfg = json!({
+            "model_type": "custom_moe",
+            "num_hidden_layers": 4,
+            "moe_layer_freq": 2,
+            "n_routed_experts": 1,
+            "hidden_size": 256,
+            "moe_intermediate_size": 256,
+            "quantization_config": {
+                "quant_method": "fitq",
+                "version": "2.0-dev",
+                "tile_order": "input_major",
+                "manifest": "fitq_manifest.json"
+            }
+        });
+        write_fitq2_precision_fixture(freq_dir.path(), &freq_cfg, &qwen_step_wrong_manifest);
+        let p = resolve_in("freq/fitq2", Some(freq_dir.path()), &json!([]), "ref", None, freq_dir.path()).unwrap();
+        assert_eq!(p.expert_bpw, 3.5);
+    }
+
+    #[test]
+    fn fitq2_precision_fails_closed_on_missing_or_invalid_manifests() {
+        let cfg = fitq2_qwen_config(1, 1);
+
+        // Missing snapshot path fails closed.
+        assert!(config_precision_in(&cfg, None).is_err());
+
+        // Missing fitq_manifest.json fails closed.
+        let empty = tempfile::tempdir().unwrap();
+        std::fs::write(empty.path().join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
+        assert!(config_precision_in(&cfg, Some(empty.path())).is_err());
+
+        // Bad tile_order in config.json fails closed.
+        let mut bad_cfg = cfg.clone();
+        bad_cfg["quantization_config"]["tile_order"] = json!("output_major");
+        assert!(config_precision_in(&bad_cfg, Some(empty.path())).is_err());
+
+        // Unknown code fails closed.
+        let unknown_code = tempfile::tempdir().unwrap();
+        write_fitq2_precision_fixture(
+            unknown_code.path(),
+            &cfg,
+            &fitq2_manifest(json!({
+                "model.layers.0.mlp.experts.0.gate_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "expert", "shape": [256, 256]},
+                "model.layers.0.mlp.experts.0.up_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "expert", "shape": [256, 256]},
+                "model.layers.0.mlp.experts.0.down_proj.weight": {"kind": "packed", "code": "fq99", "layer": 0, "role": "expert", "shape": [256, 256]}
+            })),
+        );
+        assert!(config_precision_in(&cfg, Some(unknown_code.path())).is_err());
+
+        // Exact kind on a routed expert fails closed.
+        let exact_routed = tempfile::tempdir().unwrap();
+        write_fitq2_precision_fixture(
+            exact_routed.path(),
+            &cfg,
+            &fitq2_manifest(json!({
+                "model.layers.0.mlp.experts.0.gate_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "expert", "shape": [256, 256]},
+                "model.layers.0.mlp.experts.0.up_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "expert", "shape": [256, 256]},
+                "model.layers.0.mlp.experts.0.down_proj.weight": {"kind": "exact", "dtype": "BF16", "layer": 0, "role": "expert", "shape": [256, 256]}
+            })),
+        );
+        assert!(config_precision_in(&cfg, Some(exact_routed.path())).is_err());
+
+        // Partial checkpoint fails closed.
+        let partial = tempfile::tempdir().unwrap();
+        let mut m = fitq2_manifest(json!({
+            "model.layers.0.mlp.experts.0.gate_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "expert", "shape": [256, 256]},
+            "model.layers.0.mlp.experts.0.up_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "expert", "shape": [256, 256]},
+            "model.layers.0.mlp.experts.0.down_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "expert", "shape": [256, 256]}
+        }));
+        m["meta"]["partial"] = json!("experts-only");
+        write_fitq2_precision_fixture(partial.path(), &cfg, &m);
+        assert!(config_precision_in(&cfg, Some(partial.path())).is_err());
+
+        // Zero routed backbone experts (only core/MTP) fails closed.
+        let no_routed = tempfile::tempdir().unwrap();
+        write_fitq2_precision_fixture(
+            no_routed.path(),
+            &cfg,
+            &fitq2_manifest(json!({
+                "lm_head.weight": {"kind": "packed", "code": "fq6", "layer": -1, "role": "head", "shape": [256, 256]},
+                "mtp.layers.0.mlp.experts.0.down_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 1, "role": "expert", "shape": [256, 256]}
+            })),
+        );
+        assert!(config_precision_in(&cfg, Some(no_routed.path())).is_err());
+
+        // Duplicate tensor key in fitq_manifest.json fails closed.
+        let dup = tempfile::tempdir().unwrap();
+        std::fs::write(dup.path().join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
+        std::fs::write(
+            dup.path().join("fitq_manifest.json"),
+            r#"{"format":"FITQ","version":2,"tile_order":"input_major","meta":{"partial":null},"tensors":{"model.layers.0.mlp.experts.0.down_proj.weight":{"kind":"packed","code":"fq3p5","layer":0,"shape":[256,256]},"model.layers.0.mlp.experts.0.down_proj.weight":{"kind":"packed","code":"fq3p5","layer":0,"shape":[256,256]}}}"#,
+        )
+        .unwrap();
+        assert!(config_precision_in(&cfg, Some(dup.path())).is_err());
+
+        // Regression (Review #3890 Finding 5): nonempty-but-incomplete routed set
+        // (e.g. deleted wider `down_proj` on a mixed-width Qwen4 manifest) MUST fail closed
+        // instead of biasing parameter-weighted BPW!
+        let missing_down = tempfile::tempdir().unwrap();
+        let mixed_cfg = fitq2_qwen_config(1, 2);
+        write_fitq2_precision_fixture(
+            missing_down.path(),
+            &mixed_cfg,
+            &fitq2_manifest(json!({
+                "model.language_model.layers.0.mlp.experts.0.gate_proj.weight": {"kind": "packed", "code": "fq2p5", "layer": 0, "role": "expert", "shape": [512, 2048]},
+                "model.language_model.layers.0.mlp.experts.0.up_proj.weight": {"kind": "packed", "code": "fq2p5", "layer": 0, "role": "expert", "shape": [512, 2048]},
+                // experts.0.down_proj intentionally deleted!
+                "model.language_model.layers.0.mlp.experts.1.gate_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "expert", "shape": [512, 2048]},
+                "model.language_model.layers.0.mlp.experts.1.up_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "expert", "shape": [512, 2048]},
+                "model.language_model.layers.0.mlp.experts.1.down_proj.weight": {"kind": "packed", "code": "fq2p5", "layer": 0, "role": "expert", "shape": [2048, 512]}
+            })),
+        );
+        let err = config_precision_in(&mixed_cfg, Some(missing_down.path()))
+            .expect_err("deleted down_proj must fail closed");
+        assert!(
+            err.to_string().contains("layer 0 expert 0") && err.to_string().contains("down_proj"),
+            "unexpected incomplete-projection error: {err}"
+        );
+
+        // Missing whole expert (expert 1 absent when num_experts=2) fails closed.
+        let missing_expert = tempfile::tempdir().unwrap();
+        write_fitq2_precision_fixture(
+            missing_expert.path(),
+            &mixed_cfg,
+            &fitq2_manifest(json!({
+                "model.language_model.layers.0.mlp.experts.0.gate_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "expert", "shape": [512, 2048]},
+                "model.language_model.layers.0.mlp.experts.0.up_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "expert", "shape": [512, 2048]},
+                "model.language_model.layers.0.mlp.experts.0.down_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "expert", "shape": [2048, 512]}
+            })),
+        );
+        assert!(config_precision_in(&mixed_cfg, Some(missing_expert.path())).is_err());
+
+        // Missing whole routed layer (layer 1 absent when num_hidden_layers=2) fails closed.
+        let missing_layer = tempfile::tempdir().unwrap();
+        let two_layer_cfg = fitq2_qwen_config(2, 1);
+        write_fitq2_precision_fixture(
+            missing_layer.path(),
+            &two_layer_cfg,
+            &fitq2_manifest(json!({
+                "model.language_model.layers.0.mlp.experts.0.gate_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "expert", "shape": [512, 2048]},
+                "model.language_model.layers.0.mlp.experts.0.up_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "expert", "shape": [512, 2048]},
+                "model.language_model.layers.0.mlp.experts.0.down_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "expert", "shape": [2048, 512]}
+            })),
+        );
+        assert!(config_precision_in(&two_layer_cfg, Some(missing_layer.path())).is_err());
+
+        // Ungated NemoChonk rejecting missing w2 and rejecting unexpected gate_proj.
+        let nemo_cfg = json!({
+            "n_layers": 5,
+            "hybrid_layer_pattern": "M-ME*",
+            "moe": { "num_experts": 1, "expert_latent_dim": 128, "expert_hidden_dim": 256 },
+            "quantization_config": {
+                "quant_method": "fitq",
+                "version": "2.0-dev",
+                "tile_order": "input_major",
+                "manifest": "fitq_manifest.json"
+            }
+        });
+        let nemo_missing_w2 = tempfile::tempdir().unwrap();
+        write_fitq2_precision_fixture(
+            nemo_missing_w2.path(),
+            &nemo_cfg,
+            &fitq2_manifest(json!({
+                "layers.2.experts.0.w1.weight": {"kind": "packed", "code": "fq3p5", "layer": 2, "role": "expert", "shape": [256, 128]}
+            })),
+        );
+        assert!(config_precision_in(&nemo_cfg, Some(nemo_missing_w2.path())).is_err());
+
+        let nemo_unexpected_gate = tempfile::tempdir().unwrap();
+        write_fitq2_precision_fixture(
+            nemo_unexpected_gate.path(),
+            &nemo_cfg,
+            &fitq2_manifest(json!({
+                "layers.2.experts.0.gate_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 2, "role": "expert", "shape": [256, 128]},
+                "layers.2.experts.0.w1.weight": {"kind": "packed", "code": "fq3p5", "layer": 2, "role": "expert", "shape": [256, 128]},
+                "layers.2.experts.0.w2.weight": {"kind": "packed", "code": "fq3p5", "layer": 2, "role": "expert", "shape": [128, 256]}
+            })),
+        );
+        assert!(config_precision_in(&nemo_cfg, Some(nemo_unexpected_gate.path())).is_err());
     }
 }

@@ -8,9 +8,9 @@ use cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS;
 use cuteafd_loader_placement::kda::{KdaError, KdaOperand};
 use cuteafd_loader_placement::{
     formats::fitq2::{
-        DenseProjectionStaging, ExactTensorStaging, ExpertTileOrder, MatrixBytes, RoutedLayerStaging,
-        plan_dense_staging, plan_exact_staging, plan_routed_staging, rank_arena_regions,
-        resident_accounting,
+        DenseProjectionStaging, ExactTensorStaging, ExpertTileOrder, MatrixBytes,
+        RoutedLayerStaging, plan_dense_staging, plan_exact_staging, plan_routed_staging,
+        rank_arena_regions, resident_accounting,
     },
     placement::AttentionPlacement,
     plan::checkpoint::CheckpointView,
@@ -19,6 +19,8 @@ use cuteafd_loader_placement::{
 };
 use cuteafd_loader_plan::plan::fitq2::{ExecutablePlan, Fitq2PlanContext};
 use std::collections::BTreeMap;
+
+mod mtp;
 
 pub(crate) const EMBEDDING: &str = "model.language_model.embed_tokens.weight";
 
@@ -294,6 +296,7 @@ pub struct DenseRank<'a> {
     exact: Vec<ExactTensorStaging>,
     packed: Vec<PackedView>,
     absorptions: Vec<Absorption>,
+    mtp_routed: Option<RoutedLayerStaging>,
     layout: WeightArenaLayout,
     peak: u64,
 }
@@ -398,6 +401,27 @@ impl<'a> DenseRank<'a> {
         } else {
             Default::default()
         };
+        Self::assemble(
+            view,
+            format!("glmf/fitq2/dense/{rank}"),
+            projections,
+            exact,
+            packed,
+            absorptions,
+            None,
+        )
+        .map(Some)
+    }
+
+    fn assemble(
+        view: &'a CheckpointView,
+        id: String,
+        projections: Vec<DenseProjectionStaging>,
+        exact: Vec<ExactTensorStaging>,
+        packed: Vec<PackedView>,
+        absorptions: Vec<Absorption>,
+        mtp_routed: Option<RoutedLayerStaging>,
+    ) -> Result<Self> {
         let pinned = absorptions.iter().map(|a| a.pinned).max().unwrap_or(0);
         let absorbed_bytes = absorptions
             .iter()
@@ -415,7 +439,7 @@ impl<'a> DenseRank<'a> {
             .map(|t| Ok((t.record_name.clone(), usize::try_from(t.part.byte_length)?)))
             .collect::<Result<Vec<_>>>()?;
         let layout = WeightArenaLayout::new(
-            format!("glmf/fitq2/dense/{rank}"),
+            id,
             projections
                 .iter()
                 .flat_map(DenseProjectionStaging::arena_regions)
@@ -425,18 +449,34 @@ impl<'a> DenseRank<'a> {
                         .iter()
                         .flat_map(|a| [a.uk.clone(), a.uv.clone()]),
                 )
-                .chain(packed.iter().map(|v| (v.name.clone(), v.bytes))),
+                .chain(packed.iter().map(|v| (v.name.clone(), v.bytes)))
+                .chain(
+                    mtp_routed
+                        .iter()
+                        .flat_map(|r| r.arena_regions.iter().cloned()),
+                ),
         )?;
-        let accounting = resident_accounting(&exact, &projections, &[])?;
+        let routed = mtp_routed.as_ref();
+        let accounting = resident_accounting(&exact, &projections, routed.as_slice())?;
+        let routed_payload = routed
+            .map(|r| {
+                r.arena_bytes
+                    .checked_sub(r.arena_alignment_bytes)
+                    .context("MTP routed alignment exceeds arena bytes")
+            })
+            .transpose()?
+            .unwrap_or(0);
         ensure!(
             layout.payload_bytes() as u64
                 == accounting.dense_matrix_bytes.total()?
                     + accounting.exact_bytes
                     + packed_bytes
-                    + absorbed_bytes,
+                    + absorbed_bytes
+                    + routed_payload,
             "GLM Flash FITQ mount payload disagrees with inventory"
         );
-        Ok(Some(Self {
+        Ok(Self {
+            mtp_routed,
             snapshot: view.snapshot(),
             projections,
             exact,
@@ -446,7 +486,11 @@ impl<'a> DenseRank<'a> {
             peak: accounting
                 .peak_transient_staging_bytes
                 .max(packed_peak.max(pinned) as u64),
-        }))
+        })
+    }
+
+    pub fn mtp_routed(&self) -> Option<&RoutedLayerStaging> {
+        self.mtp_routed.as_ref()
     }
 
     // Before placement, Layers counts each whole MLA once in the aggregate
@@ -630,6 +674,7 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
             what: "GLM Flash FITQ staging covers active exact tensors, one dense slice and one routed shard before placement".into(),
             how: "Serving requires the native dense arena, validated kernel packages and a solved device layout".into(),
         }],
+        deployment: Default::default(),
     }))
 }
 
@@ -654,6 +699,23 @@ pub(crate) fn generate_with_dense_prefix(
     latent: usize,
     vocab: usize,
     dense: usize,
+) -> Result<()> {
+    generate_fixture(dir, latent, vocab, dense, None)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn generate_mtp_checkpoint(dir: &std::path::Path, eh_code: &str) -> Result<()> {
+    generate_fixture(dir, 256, 256, 0, Some(eh_code))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn generate_fixture(
+    dir: &std::path::Path,
+    latent: usize,
+    vocab: usize,
+    dense: usize,
+    eh_code: Option<&str>,
 ) -> Result<()> {
     use cuteafd_loader_io::formats::fitq2::fixture::{
         FixtureLinearSpec, generate_custom_checkpoint,
@@ -701,18 +763,43 @@ pub(crate) fn generate_with_dense_prefix(
             }
         }
     }
+    let mut signs = vec![("input", 256, 0, 0), ("out", 2048, 0, 0)];
+    if let Some(code) = eh_code {
+        let root = "model.language_model.layers.2";
+        for leaf in [
+            "self_attn.q_a_proj",
+            "self_attn.kv_a_proj_with_mqa",
+            "self_attn.q_b_proj",
+            "self_attn.o_proj",
+            "mlp.shared_experts.gate_proj",
+            "mlp.shared_experts.up_proj",
+            "mlp.shared_experts.down_proj",
+        ] {
+            add(2, format!("{root}.{leaf}"), "fq6");
+        }
+        for (expert, tier) in [(0, "fq2p5"), (1, "fq3p5")] {
+            for leaf in ["gate_proj", "up_proj", "down_proj"] {
+                add(2, format!("{root}.mlp.experts.{expert}.{leaf}"), tier);
+            }
+        }
+        add(2, format!("{root}.eh_proj"), code);
+        let eh = linears.last_mut().unwrap();
+        eh.shape = [256, 512];
+        eh.sign_in = "envelope".into();
+        signs.push(("envelope", 512, 2, 0));
+        let kv = linears
+            .iter_mut()
+            .find(|p| p.record_name.ends_with(".kv_a_proj_with_mqa.weight"))
+            .unwrap();
+        kv.shape = [latent, 256];
+    }
     linears[3].shape = [vocab, 256];
     linears[0].shape = [2048, 256];
     linears[1].shape = [256, 2048];
     linears[1].sign_in = "out".into();
-    generate_custom_checkpoint(
-        dir,
-        1,
-        2,
-        Some(Some(128)),
-        &[("input", 256, 0, 0), ("out", 2048, 0, 0)],
-        &linears,
-        &[
+    type FixtureExact<'a> = (&'a str, &'static str, Vec<usize>, i64, &'static str, usize);
+    fn target_exact(vocab: usize, latent: usize) -> Vec<FixtureExact<'static>> {
+        vec![
             (
                 "model.language_model.norm.weight",
                 "BF16",
@@ -898,13 +985,54 @@ pub(crate) fn generate_with_dense_prefix(
                 "norm",
                 0,
             ),
-        ],
-    );
+        ]
+    }
+    let mut exact: Vec<FixtureExact<'_>> = target_exact(vocab, latent);
+    let mut draft = Vec::new();
+    if eh_code.is_some() {
+        for (name, dtype, shape, layer, _, _) in &exact {
+            if *layer == 1 {
+                draft.push((
+                    name.replace("layers.1.", "layers.2."),
+                    *dtype,
+                    shape.clone(),
+                ));
+            }
+        }
+        for norm in [
+            "enorm",
+            "hnorm",
+            "post_attention_layernorm",
+            "shared_head.norm",
+        ] {
+            draft.push((
+                format!("model.language_model.layers.2.{norm}.weight"),
+                "BF16",
+                vec![256],
+            ));
+        }
+        draft.push((
+            "model.language_model.layers.2.mlp.gate.weight".into(),
+            "BF16",
+            vec![2, 256],
+        ));
+        draft.push((
+            "model.language_model.layers.2.mlp.gate.e_score_correction_bias".into(),
+            "F32",
+            vec![2],
+        ));
+        exact.extend(
+            draft
+                .iter()
+                .map(|(name, dtype, shape)| (name.as_str(), *dtype, shape.clone(), 2, "native", 0)),
+        );
+    }
+    generate_custom_checkpoint(dir, 1, 2, Some(Some(128)), &signs, &linears, &exact);
     let path = dir.join("config.json");
     let generated: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
     let config = json!({
         "architectures": ["Glm5NextForConditionalGeneration"], "model_type": "glm5_next",
-        "quantization_config": generated["quantization_config"], "num_hidden_layers": 2,
+        "quantization_config": generated["quantization_config"], "num_hidden_layers": 2, "num_nextn_predict_layers": usize::from(eh_code.is_some()),
         "vocab_size": vocab, "hidden_size": 256, "layer_types": ["linear_attention","deepseek_sparse_attention"],
         "first_k_dense_replace": dense, "intermediate_size": 256, "n_routed_experts": 2, "num_experts_per_tok": 1, "moe_intermediate_size": 256,
         "hc_mult": 4, "mla_use_nope": true, "num_attention_heads": 2, "q_lora_rank": 256,

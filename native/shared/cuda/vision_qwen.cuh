@@ -72,12 +72,27 @@ __global__ void qwen_grid(int32_t* hw,int32_t* indices,float* weights,int gh,int
       fmaxf(0.f,1.f-fabsf(sx-float(fx)-float(dx)));
   }
 }
+// Bailing fast_pos_embed_interpolate casts coefficients to the table dtype,
+// rounds each product, then adds the four corners left to right without FMA.
+__host__ __device__ inline __nv_bfloat16 ling_position_tap(
+    __nv_bfloat16 sum, __nv_bfloat16 value, float weight) {
+  return __hadd_rn(sum, __hmul_rn(value, __float2bfloat16_rn(weight)));
+}
 __global__ void qwen_patch_position(float* x,const float* bias,const uint16_t* table,
-  const int32_t* indices,const float* weights,size_t count) {
+  const int32_t* indices,const float* weights,size_t count,bool ling=false) {
   for(size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<count;i+=size_t(gridDim.x)*blockDim.x) {
     int p=i/1152,c=i%1152;
     float pos=0.f;
-    for(int j=0;j<4;++j)pos+=from_bf16(table[size_t(indices[p*4+j])*1152+c])*weights[p*4+j];
+    if(ling) {
+      auto sum=__float2bfloat16_rn(0.f);
+      for(int j=0;j<4;++j) {
+        const auto value=__ushort_as_bfloat16(table[size_t(indices[p*4+j])*1152+c]);
+        sum=ling_position_tap(sum,value,weights[p*4+j]);
+      }
+      pos=__bfloat162float(sum);
+    } else {
+      for(int j=0;j<4;++j)pos+=from_bf16(table[size_t(indices[p*4+j])*1152+c])*weights[p*4+j];
+    }
     x[i]=round_bf16(round_bf16(x[i]+bias[c])+round_bf16(pos));
   }
 }
@@ -146,7 +161,7 @@ int encode_qwen(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,
   for(int r=0;r<n;r+=CHUNK)Q_RUN(gemm(o,o->patches+size_t(r)*1536,s.patch,std::min(CHUNK,n-r),1152,1536,o->x+size_t(r)*1152));
   auto w=[&](uint64_t off){return reinterpret_cast<const float*>(o->weights+off);};
   Q_LAUNCH((qwen_patch_position<<<grid_for(long(n)*1152),256,0,stream>>>(o->x,w(s.patch_bias),
-    reinterpret_cast<const uint16_t*>(o->weights+s.pos_embed),o->pos_indices,o->pos_weights,size_t(n)*1152)));
+    reinterpret_cast<const uint16_t*>(o->weights+s.pos_embed),o->pos_indices,o->pos_weights,size_t(n)*1152,s.reserved==LING_STILL)));
   Q_RUN(observe(o,cb,ctx,0,o->x,n,1152,false));
   for(int i=0;i<27;++i) {
     const auto& b=s.blocks[i];

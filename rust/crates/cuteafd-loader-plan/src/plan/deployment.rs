@@ -198,6 +198,23 @@ impl<'a> DeploymentSpec<'a> {
                     // ergo_exl3) from the sealed union PROGRAMS.json; they read no
                     // fp8/ or exl3/ package directory.
                     if family == "ergo" { continue; }
+                    if report.fitq2.is_some() {
+                        ensure!(
+                            experts.spark_worlds.contains(&ranks),
+                            "native FITQ 2.0 Spark deployment {package} does not support {ranks} Spark ranks (supported: {:?})",
+                            experts.spark_worlds
+                        );
+                        let (pkg_family, format) = package.split_once(':').context("expert package format")?;
+                        let tiers = format.strip_prefix("exl3-").with_context(|| {
+                            format!("native FITQ 2.0 Spark deployment requires an exl3-* package, got {package:?}")
+                        })?;
+                        let root = format!("exl3/exl3-{pkg_family}-{tiers}");
+                        let layouts = (0..ranks)
+                            .map(|rank| format!("tp{ranks}-rank{rank}/m1"))
+                            .collect();
+                        spark_packages.insert(root, layouts);
+                        continue;
+                    }
                     // Union-backed packages carry no generic fp8/ or exl3/ layouts.
                     let recipe = match cuteafd_loader_placement::plan::experts_core::spark_package_recipe(package, intermediate, topology.tp)? {
                         cuteafd_loader_placement::plan::experts_core::SparkPackageRecipe::FixedWidth(recipe) => recipe,

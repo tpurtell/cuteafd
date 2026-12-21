@@ -4,6 +4,15 @@
 #include <array>
 
 int main() {
+  // Ling e3042e5f, grid 6x8, patch (1,1), channel 3. Position table
+  // entries 438,439,486,487. Rounding only the final sum yields 0.07958984375.
+  {
+    constexpr float values[]={0.0712890625f,0.068359375f,0.09375f,0.09521484375f};
+    constexpr float weights[]={0x1.5f15f6p-3f,0x1.b6db86p-2f,0x1.d41d16p-4f,0x1.24923ap-2f};
+    auto sum=__float2bfloat16_rn(0.f);
+    for(int j=0;j<4;++j)sum=ling_position_tap(sum,__float2bfloat16_rn(values[j]),weights[j]);
+    if(__bfloat162float(sum)!=0.0791015625f)return 23;
+  }
   // Walk BailingMM2ImageProcessor._preprocess's transpose order directly,
   // checking both temporal slices, RGB channels and rectangular merge blocks.
   constexpr int gh=4,gw=6;

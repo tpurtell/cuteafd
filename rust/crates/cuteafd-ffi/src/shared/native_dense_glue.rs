@@ -88,6 +88,11 @@ pub fn op_of(entry: &serde_json::Value) -> Result<Option<Op>> {
         }
         Some("trellis_input") => {
             if g["input_dtype"].as_str() != Some("bf16") { return Err(invalid("trellis input takes BF16 rows")); }
+            match g.get("k_order") {
+                None => {}
+                Some(v) if v.as_str() == Some("natural") => {}
+                Some(_) => return Err(invalid("exlr8_dense trellis input requires natural k_order")),
+            }
             let rotated_bf16 = match g["output_dtype"].as_str() { None | Some("f16") => false, Some("bf16") => true,
                 _ => return Err(invalid("trellis input rotated dtype")) };
             Op::TrellisInput { features: u32_of(g, "features")?, rotated_bf16 }
@@ -278,6 +283,9 @@ mod tests {
                 {"name":"input_block_scales","dtype":"float16","shape":"[16]","role":"out"}]), &["rows", "cta_limit"]);
         assert_eq!(validate_entry(&spec("exlr8_dense_trellis_input_k2048_bf16", &input, 4096), &input).unwrap(),
             Op::TrellisInput { features: 2048, rotated_bf16: true });
+        let mut bad_input = input.clone();
+        bad_input["geometry"]["k_order"] = json!("fitq2");
+        assert!(validate_entry(&spec("exlr8_dense_trellis_input_k2048_bf16", &bad_input, 4096), &bad_input).is_err());
         let mut bad = pack.clone();
         bad["scalars"][1]["name"] = json!("col");
         assert!(validate_entry(&spec("p", &bad, 4096), &bad).is_err());

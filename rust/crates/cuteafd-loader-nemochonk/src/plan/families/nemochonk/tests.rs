@@ -2679,6 +2679,25 @@ pub fn write_mc_fitqp_snapshot_with_sha(
     reply_ref_layers: Option<&[usize]>,
     sha256_hex: &dyn Fn(&[u8]) -> String,
 ) -> NemoChonkConfig {
+    write_mc_fitqp_snapshot_with_mtp_linear(
+        dir,
+        base_params,
+        reply_ref_layers,
+        sha256_hex,
+        crate::families::nemochonk::core::MtpLinear::Bf16,
+    )
+}
+
+/// [`write_mc_fitqp_snapshot_with_sha`] with the MTP envelope `mtp_linear` in a chosen form: plain
+/// BF16 (every package before #1079) or on the core keep-list (trellis in the compact views).
+#[cfg(any(test, feature = "test-support"))]
+pub fn write_mc_fitqp_snapshot_with_mtp_linear(
+    dir: &Path,
+    base_params: &Value,
+    reply_ref_layers: Option<&[usize]>,
+    sha256_hex: &dyn Fn(&[u8]) -> String,
+    mtp_linear: crate::families::nemochonk::core::MtpLinear,
+) -> NemoChonkConfig {
     use std::collections::{BTreeMap, BTreeSet};
     use cuteafd_loader_io::formats::exl3_storage::{
         bits_per_weight, trellis_width, Exl3Codebook, FITQ_FORMAT_KEY, FITQ_FORMAT_ROTATION,
@@ -2728,7 +2747,7 @@ pub fn write_mc_fitqp_snapshot_with_sha(
     let cfg = NemoChonkConfig::from_params(&params).unwrap();
     std::fs::create_dir_all(dir).unwrap();
 
-    let keep_list = nemochonk_core::expected(&cfg, cfg.mtp.is_some());
+    let keep_list = nemochonk_core::expected(&cfg, cfg.mtp.is_some().then_some(mtp_linear));
     let keep_names: BTreeSet<String> = keep_list.keys().cloned().collect();
 
     let mut shared_tensors: Vec<Tensor> = Vec::new();
@@ -3555,6 +3574,9 @@ pub struct Fitq2FixtureOpts {
     pub mtp_routed_fitq2: bool,
     /// Whether to emit MTP tensors (requires `params` to define `mtp`).
     pub include_mtp: bool,
+    /// Whether the MTP envelope `mtp_linear` is a core linear at `core_code` (#1079 encodes) or
+    /// plain BF16 `Kind::Exact` (`false`, every package before them).
+    pub quantized_mtp_linear: bool,
     /// Whether to emit bundled Pixtral vision tensors (requires `params` to define `vision_encoder`).
     pub include_vision: bool,
     /// Three-state `meta.a8_block_size`: `None` (omitted -> Default), `Some(None)` (`null` -> WholeToken), `Some(Some(n))` (`Block(n)`).
@@ -3584,6 +3606,7 @@ impl Default for Fitq2FixtureOpts {
             exact_routed_name: None,
             mtp_routed_fitq2: true,
             include_mtp: true,
+            quantized_mtp_linear: false,
             include_vision: false,
             a8_block_size: None,
             reply_ref_layers: None,
@@ -3626,11 +3649,13 @@ fn fitq2_item_bytes(dtype: &str) -> u64 {
 /// `quantization/mcq/adapters/nemochonk.py` (`NemoChonkAdapter.record_layer`):
 /// - Every backbone decoder block tensor (`layers.{sub}.*`, including dense FFN sublayers)
 ///   carries its owning block's consolidated `mixer_sublayer`.
-/// - Every MTP unit tensor (`mtp_layers.0.*` and `mtp_norm.weight`) carries `cfg.n_layers`.
-/// - Outer tensors (`embed`, `head`, `output.weight`, `mtp_linear.weight`, vision) carry `-1`.
+/// - Every MTP unit tensor (`mtp_layers.0.*`, `mtp_norm.weight` and the envelope `mtp_linear`,
+///   `mtp_norm_e`, `mtp_norm_h`) carries `cfg.n_layers`.
+/// - Outer tensors (`embed`, `head`, `output.weight`, vision) carry `-1`.
 #[cfg(any(test, feature = "test-support"))]
 fn fitq2_record_layer(cfg: &NemoChonkConfig, name: &str) -> i64 {
-    if name == "mtp_norm.weight" || name.starts_with("mtp_layers.0.") {
+    // The MTP unit owns its envelope (`mtp_linear`, `mtp_norm_e`, `mtp_norm_h`; #1079), block and `mtp_norm`.
+    if name.starts_with("mtp_") {
         return cfg.n_layers as i64;
     }
     if let Some(rest) = name.strip_prefix("layers.") {
@@ -3803,7 +3828,13 @@ pub fn write_fitq2_nemochonk_snapshot_with_sha(
     )
     .unwrap();
 
-    let keep_list = crate::families::nemochonk::core::expected(&cfg, opts.include_mtp);
+    let mtp_linear = if opts.quantized_mtp_linear {
+        crate::families::nemochonk::core::MtpLinear::Quantized
+    } else {
+        crate::families::nemochonk::core::MtpLinear::Bf16
+    };
+    let keep_list =
+        crate::families::nemochonk::core::expected(&cfg, opts.include_mtp.then_some(mtp_linear));
     let keep_names: BTreeSet<&str> = keep_list.keys().map(String::as_str).collect();
     let all_tensors = tensors_for_config(&cfg);
 
@@ -4521,11 +4552,14 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
     let mut row_policies = Vec::new();
     let mut programs = Vec::new();
     let mut seen_programs = BTreeSet::new();
-    let mut push_program = |name: String, cap: usize, srow: Option<u64>| {
+    let mut push_program = |name: String, cap: usize, srow: Option<u64>, k_order: Option<&str>| {
         if seen_programs.insert(name.clone()) {
             let mut geom = serde_json::Map::new();
             if let Some(bytes) = srow {
                 geom.insert("fitq_srow_bytes".into(), json!(bytes));
+            }
+            if let Some(order) = k_order {
+                geom.insert("k_order".into(), json!(order));
             }
             programs.push(json!({
                 "name": name,
@@ -4539,8 +4573,13 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
     };
     for &(k, n, side, width, book, is_head) in &dense_shapes {
         let out_dt = if is_head { "f32" } else { "bf16" };
+        let is_fitq = book.starts_with("fitq_");
         let native = format!("trellis_nemochonk_k{k}_n{n}_s{side}_{book}");
-        let native_input = format!("trellis_input_k{k}_bf16");
+        let native_input = if is_fitq {
+            format!("trellis_input_k{k}_bf16_fitq2")
+        } else {
+            format!("trellis_input_k{k}_bf16")
+        };
         let output_program = format!("trellis_output_n{n}_{out_dt}");
         row_policies.push(json!({
             "shape": format!("nemochonk_k{k}_n{n}_s{side}"),
@@ -4557,9 +4596,15 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
             format!("dense_trellis_k6_{native}"),
             4096,
             opts.dense_program_srow_bytes,
+            None,
         );
-        push_program(format!("dense_trellis_k6_{native_input}"), 4096, None);
-        push_program(format!("dense_trellis_k6_{output_program}"), 4096, None);
+        push_program(
+            format!("dense_trellis_k6_{native_input}"),
+            4096,
+            None,
+            is_fitq.then_some("fitq2"),
+        );
+        push_program(format!("dense_trellis_k6_{output_program}"), 4096, None, None);
     }
 
     let mut dense_family = serde_json::Map::new();
@@ -5622,6 +5667,23 @@ mod fitq2_native_tests {
                     report.hints
                 );
                 assert_eq!(report.runtime, Some(RuntimeStatus::Serving), "{label}");
+                let expected_span = if sparks == 0 { 4096u64 } else { 8256u64 };
+                assert_eq!(report.prefill_span_rows, Some(expected_span), "{label}");
+                assert_eq!(
+                    report.prefill_reserve_rows,
+                    Some(cuteafd_loader_placement::serving_capacity::prefill_waves::RESERVE_ROWS),
+                    "{label}"
+                );
+                let rt_shape = cuteafd_loader_placement::serving_capacity::prefill_waves::prefill_shape(
+                    sparks,
+                    crate::plan::families::nemochonk::prefill_limits(),
+                    cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillOverrides {
+                        reserve_rows: report.prefill_reserve_rows,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(rt_shape.span_rows, expected_span, "{label}");
                 let mem = report.memory_layout.as_ref().expect("solved memory_layout");
                 assert_eq!(mem.devices.len(), rtx + sparks, "{label}");
                 for dev in &mem.devices {
@@ -5862,6 +5924,23 @@ mod fitq2_native_tests {
                     report.hints
                 );
                 assert_eq!(report.runtime, Some(RuntimeStatus::Serving), "{label}");
+                let expected_span = if sparks == 0 { 4096u64 } else { 8256u64 };
+                assert_eq!(report.prefill_span_rows, Some(expected_span), "{label}");
+                assert_eq!(
+                    report.prefill_reserve_rows,
+                    Some(cuteafd_loader_placement::serving_capacity::prefill_waves::RESERVE_ROWS),
+                    "{label}"
+                );
+                let rt_shape = cuteafd_loader_placement::serving_capacity::prefill_waves::prefill_shape(
+                    sparks,
+                    crate::plan::families::nemochonk::prefill_limits(),
+                    cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillOverrides {
+                        reserve_rows: report.prefill_reserve_rows,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(rt_shape.span_rows, expected_span, "{label}");
                 let acc = report
                     .fitq2
                     .as_ref()
@@ -7165,6 +7244,22 @@ mod fitq2_native_tests {
             assert_eq!(report.mtp_tile_order, Some(expected_order));
             assert_eq!(report.spark_tile_order, Some(expected_order));
 
+            // Fail-closed: stripping k_order == "fitq2" from native_input must fail bank verification.
+            if layout_tag == "option_c_input_major" {
+                let raw_manifest = std::fs::read(&manifest).unwrap();
+                let mut bad: Value = serde_json::from_slice(&raw_manifest).unwrap();
+                for prog in bad["programs"].as_array_mut().unwrap() {
+                    if prog["name"].as_str().is_some_and(|n| n.contains("trellis_input_")) {
+                        prog["geometry"].as_object_mut().unwrap().remove("k_order");
+                    }
+                }
+                let bad_path = bank_dir.path().join("PROGRAMS.bad-korder.json");
+                std::fs::write(&bad_path, serde_json::to_vec_pretty(&bad).unwrap()).unwrap();
+                let bad_req = Fitq2ProgramBankRequest { manifest_path: &bad_path, ..req };
+                let err = verify_fitq2_program_bank(&cfg, &cat, &bad_req).unwrap_err();
+                assert!(format!("{err:#}").contains("k_order"), "expected k_order refusal, got {err:#}");
+            }
+
             let rtx_dir = fitq2_layout_directory(
                 &manifest,
                 None,
@@ -7514,6 +7609,94 @@ mod fitq2_native_tests {
         assert!(!mtp_plan.spark);
     }
 
+    /// Review #3937: a package that lost the envelope `mtp_linear` in both forms while its drafter
+    /// block and norms survive is damaged, not trunk-only; a package with no drafter at all is.
+    #[test]
+    fn drafter_without_envelope_is_refused_and_trunk_only_still_opens() {
+        let cfg = NemoChonkConfig::from_params(&tiny_params_json()).unwrap();
+        assert!(cfg.mtp.is_some());
+        let open = |keep: &dyn Fn(&str) -> bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let tensors: Vec<Tensor> = tensors_for_config(&cfg).into_iter().filter(|t| keep(&t.0)).collect();
+            std::fs::write(dir.path().join("params.json"), serde_json::to_vec(&tiny_params_json()).unwrap()).unwrap();
+            write_safetensors(&dir.path().join("consolidated.safetensors"), &tensors);
+            let cp = Checkpoint::open(dir.path()).unwrap();
+            NEMOCHONK.open(&cp).map(|_| ()).map_err(|e| format!("{e:#}"))
+        };
+        open(&|_| true).expect("full package opens");
+        let err = open(&|name| !name.starts_with("mtp_linear.")).expect_err("envelope removed, drafter intact");
+        assert!(err.contains("no MTP envelope"), "{err}");
+        for remnant in ["mtp_norm.", "mtp_layers.0.attention_norm."] {
+            let err = open(&|name| !name.starts_with("mtp_linear.") && (!name.starts_with("mtp_") || name.starts_with(remnant)))
+                .expect_err(remnant);
+            assert!(err.contains("no MTP envelope"), "{remnant}: {err}");
+        }
+        open(&|name| !name.starts_with("mtp_")).expect("trunk-only package opens");
+    }
+
+    #[test]
+    fn mtp_linear_loads_as_legacy_bf16_or_quantized_core() {
+        use crate::families::nemochonk::core::{self as nemochonk_core, MtpLinear};
+        use crate::families::nemochonk::fitq2::{core_code_marker, plan_core_exact_staging, Fitq2Catalog};
+        use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
+
+        // Neither or both forms are refused; exactly one is taken.
+        assert_eq!(MtpLinear::from_storage(true, false).unwrap(), MtpLinear::Quantized);
+        assert_eq!(MtpLinear::from_storage(false, true).unwrap(), MtpLinear::Bf16);
+        for (quantized, plain, needle) in [(false, false, "missing"), (true, true, "stored twice")] {
+            let err = MtpLinear::from_storage(quantized, plain).unwrap_err().to_string();
+            assert!(err.contains(needle), "{err}");
+        }
+
+        // MC: a legacy package (BF16 mtp_linear in every view) and a #1079 one (trellis in the
+        // compact views) both open; only the latter puts mtp_linear on the trellis core.
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        for form in [MtpLinear::Bf16, MtpLinear::Quantized] {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = write_mc_fitqp_snapshot_with_mtp_linear(dir.path(), &flash_params_json(), None, &sha, form);
+            for view_mode in [CoreView::K8Compact, CoreView::K6Compact] {
+                let view = CheckpointView::select(dir.path(), view_mode).unwrap();
+                let checkpoint = Checkpoint::open_view(&view).unwrap();
+                assert_eq!(MtpLinear::in_trellis_view(&checkpoint).unwrap(), form, "{view_mode:?}");
+                let codebook = cuteafd_loader_placement::plan::fitq_prefill::declared_codebook(&checkpoint.config)
+                    .expect("FITQ MC codebook");
+                let projections = nemochonk_core::compact_projections(&cfg, &checkpoint, true, codebook, 1)
+                    .unwrap_or_else(|e| panic!("{form:?} {view_mode:?}: {e:#}"));
+                assert_eq!(projections.contains_key("mtp_linear"), form.quantized(), "{form:?} {view_mode:?}");
+                assert!(projections.contains_key("mtp_layers.0.attention.wq"));
+                BudgetedPlanInput::open_view_with_families(&view, crate::FAMILIES)
+                    .unwrap_or_else(|e| panic!("plan input {form:?} {view_mode:?}: {e:#}"));
+            }
+        }
+
+        // FITQ 2.0: the legacy BF16 record is an exact native tensor, the #1079 one a core linear.
+        for quantized in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            write_fitq2_nemochonk_snapshot_with_sha(
+                dir.path(),
+                &flash_params_json(),
+                &Fitq2FixtureOpts { quantized_mtp_linear: quantized, ..Default::default() },
+                &sha,
+            );
+            let cfg = NemoChonkConfig::from_params(
+                &serde_json::from_slice(&std::fs::read(dir.path().join("config.json")).unwrap()).unwrap(),
+            )
+            .unwrap();
+            let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+            let manifest = view.fitq2().expect("FITQ 2.0 manifest");
+            let form = MtpLinear::in_fitq2(manifest).unwrap();
+            assert_eq!(form.quantized(), quantized);
+            core_code_marker(&cfg, manifest).unwrap();
+            let catalog = Fitq2Catalog::open(&cfg, &view, 1)
+                .unwrap_or_else(|e| panic!("catalog quantized={quantized}: {e:#}"));
+            // A legacy BF16 mtp_linear is an exact MTP tensor; a #1079 one is not.
+            let exact = plan_core_exact_staging(&cfg, &catalog, manifest, 0, 1, true).unwrap();
+            let exact_names: std::collections::BTreeSet<&str> =
+                exact.verbatim.iter().map(|staging| staging.record_name.as_str()).collect();
+            assert_eq!(exact_names.contains("mtp_linear.weight"), !quantized, "quantized={quantized}");
+        }
+    }
+
     #[test]
     fn real_writer_fitq2_tiny_manifest_parses_stages_and_locks_synthetic_layer_map() {
         use crate::families::nemochonk::fitq2::{
@@ -7558,6 +7741,14 @@ mod fitq2_native_tests {
         assert_eq!(manifest.records["tok_embeddings.weight"].layer, -1);
         assert_eq!(manifest.records["output.weight"].layer, -1);
         assert_eq!(manifest.records["mtp_norm.weight"].layer, 9);
+        // #1079: the MTP unit owns its envelope; `mtp_linear` is core at the core code, the norms native.
+        for name in ["mtp_linear.weight", "mtp_norm_e.weight", "mtp_norm_h.weight"] {
+            assert_eq!(manifest.records[name].layer, 9, "{name}");
+        }
+        assert!(matches!(
+            manifest.records["mtp_linear.weight"].kind,
+            cuteafd_loader_io::formats::fitq2::Kind::Linear { .. }
+        ));
         assert_eq!(manifest.records["layers.1.ffn.ffn.w1.weight"].layer, 0);
 
         for tp in [1usize, 2usize] {
@@ -7610,6 +7801,7 @@ mod fitq2_native_tests {
             &real_cfg_json,
             &Fitq2FixtureOpts {
                 include_mtp: true,
+                quantized_mtp_linear: true,
                 include_vision: false,
                 mtp_routed_fitq2: true,
                 routed_codes: vec!["fq2p5", "fq3p5"],

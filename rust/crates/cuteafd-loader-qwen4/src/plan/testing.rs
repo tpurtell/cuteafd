@@ -200,13 +200,14 @@ pub fn write_qwen4_moe_mc_fitq_snapshot(
                 Some(declared_bits),
                 Some(fitq_format),
                 None,
+                false,
             )
         },
     );
 }
 
 pub(crate) fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str, bits: usize, draft_bits: Option<usize>) {
-    write_qwen4_moe_mc_snapshot_inner(dir, codebook, [bits, bits], None, None, draft_bits);
+    write_qwen4_moe_mc_snapshot_inner(dir, codebook, [bits, bits], None, None, draft_bits, false);
 }
 
 fn write_qwen4_moe_mc_snapshot_inner(
@@ -216,6 +217,7 @@ fn write_qwen4_moe_mc_snapshot_inner(
     declared_bits: Option<f64>,
     fitq_format: Option<u64>,
     draft_bits: Option<usize>,
+    quantized_mtp: bool,
 ) {
     let drafter = draft_bits.is_some();
     let mut native_draft = Vec::new();
@@ -344,6 +346,15 @@ fn write_qwen4_moe_mc_snapshot_inner(
             tensors.push(t(format!("{root}.{norm}.bias"), "BF16", &[1152]));
         }
     }
+    if quantized_mtp {
+        // #1079 uses the target width for the drafter core, independent of expert bits.
+        for (name, _, shape) in &tensors {
+            if name.starts_with("mtp.") && (name.ends_with("_proj.weight")
+                || matches!(name.as_str(), "mtp.fc_embedding.weight" | "mtp.fc_hidden.weight")) {
+                core.insert(name.clone(), shape.clone());
+            }
+        }
+    }
     write_mc_views(dir, &config, &tensors, &core, &Default::default(), &native_draft, &compact_draft);
     // The manifest's codebook declaration (#607 contract 5.1): MCG/MUL1 name their multiplier,
     // FITQ requires its feature and declares none.
@@ -357,3 +368,74 @@ fn write_qwen4_moe_mc_snapshot_inner(
     fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
 }
 
+
+#[test]
+fn fp8_compact_keeps_bundled_mtp_native() -> anyhow::Result<()> {
+    use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
+    use crate::families::qwen4::{Qwen4Config, core};
+    let dir = tempfile::tempdir()?;
+    write_qwen4_moe_mc_snapshot_inner(dir.path(), "mcg", [4, 4], None, None, Some(4), true);
+    let view = CheckpointView::select(dir.path(), CoreView::Fp8Compact)?;
+    let checkpoint = Checkpoint::open_view(&view)?;
+    let cfg = Qwen4Config::from_moe_hf(&checkpoint.config)?;
+    assert_eq!(core::fp8_projections(&cfg, &checkpoint)?.len(), core::expected(&cfg).len());
+    for name in ["mtp.fc_embedding.weight", "mtp.fc_hidden.weight",
+        "mtp.layers.0.self_attn.indexer.index_qk_proj.weight",
+        "mtp.layers.0.mlp.shared_expert.down_proj.weight", "mtp.layers.0.mlp.experts.gate_up_proj"] {
+        assert!(checkpoint.header(name).is_some(), "{name}");
+        assert!(!checkpoint.converts_to_fp8(name), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn compact_bundled_mtp_owns_a_separate_whole_rank_zero_arena() -> anyhow::Result<()> {
+    use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
+    use crate::families::qwen4::{Qwen4Config, core, resident::Qwen4Representation, weight_layout};
+    let dir = tempfile::tempdir()?;
+    write_qwen4_moe_mc_snapshot_inner(dir.path(), "mcg", [4, 4], None, None, Some(4), true);
+    for mode in [CoreView::K6Compact, CoreView::K8Compact] {
+        let mut checkpoint = Checkpoint::open_view(&CheckpointView::select(dir.path(), mode)?)?;
+        let cfg = Qwen4Config::from_moe_hf(&checkpoint.config)?;
+        let selected = Qwen4Representation { fp8_projections: false, fp8_head: false };
+        let target = weight_layout::compact_core(&checkpoint, &cfg)?;
+        assert!(target.keys().all(|stem| !stem.starts_with("mtp.")));
+        let draft = core::compact_mtp_projections(&cfg, &checkpoint, &target)?;
+        assert_eq!(draft.len(), 10);
+        let owners: Vec<_> = (0..cfg.layers).map(|i| usize::from(i >= cfg.layers / 2)).collect();
+        let both = weight_layout::coordinator_arenas(&checkpoint, &cfg, &owners, 2, true, selected, 0)?;
+        let fixed = weight_layout::CoordinatorArenaPlan::new(&checkpoint, &cfg, true, selected, 0)?;
+        assert_eq!(both, fixed.arenas_for_owners(&owners, 2)?);
+        assert_eq!(both.len(), 3);
+        assert_eq!(both[2].0, 0);
+        assert_eq!(both[2].1.id(), "qwen4/mtp/rank0");
+        for (stem, projection) in &draft {
+            for (name, bytes) in weight_layout::compact_weight(projection)?.arena_tensors(stem)? {
+                assert_eq!(both[2].1.view(&name).unwrap().bytes(), bytes);
+            }
+            assert!(both[2].1.view(&format!("{stem}.weight")).is_none());
+        }
+        checkpoint.tensors.retain(|t| !t.meta.name.starts_with("mtp.fc_hidden."));
+        checkpoint.weight_map.retain(|name, _| !name.starts_with("mtp.fc_hidden."));
+        assert!(core::compact_mtp_projections(&cfg, &checkpoint, &target).unwrap_err()
+            .to_string().contains("incomplete"));
+        assert_eq!(both[..2], weight_layout::coordinator_arenas(&checkpoint, &cfg, &owners, 2, false, selected, 0)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_bundled_mtp_keeps_native_fc_slots() -> anyhow::Result<()> {
+    use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
+    use crate::families::qwen4::{Qwen4Config, resident::Qwen4Representation, weight_layout};
+    let dir = tempfile::tempdir()?;
+    write_qwen4_moe_mc_snapshot_with_drafter(dir.path(), "mcg", 4);
+    let checkpoint = Checkpoint::open_view(&CheckpointView::select(dir.path(), CoreView::K6Compact)?)?;
+    let cfg = Qwen4Config::from_moe_hf(&checkpoint.config)?;
+    let selected = Qwen4Representation { fp8_projections: false, fp8_head: false };
+    let both = weight_layout::coordinator_arenas(&checkpoint, &cfg, &vec![0; cfg.layers], 1, true, selected, 0)?;
+    for name in ["mtp.fc_hidden.weight", "mtp.fc_embedding.weight"] {
+        assert_eq!(both[1].1.view(name).unwrap().bytes(), cfg.hidden * cfg.hidden * 2);
+    }
+    Ok(())
+}

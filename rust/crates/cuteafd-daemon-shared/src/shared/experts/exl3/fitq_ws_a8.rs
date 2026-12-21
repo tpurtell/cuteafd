@@ -176,18 +176,25 @@ pub(super) fn check_tiers(bits: &[usize]) -> Result<()> {
     Ok(())
 }
 
-/// Read the same rows as the native FC2 pointer. An empty Q tier retains a
+/// Read the same rows as the native FC2 pointer. An empty tier retains up to a
 /// 16-byte addressable pad, which contains no scales and need not be initialized.
 pub(super) fn w2_rows<'a>(bits: usize, spec: &cuteafd_loader_placement::V41Exl3ResidentBuffer,
     raw: &'a [u8], rows: usize, hidden: usize, stride: usize) -> Result<(&'a [u8], Option<f32>)> {
     super::execution::fitq_q_unit_header(bits, spec)?;
     ensure!(raw.len() == spec.bytes, "FITQ WS A8 row-scale read differs from residency");
-    if fitq_srow_header_bytes(bits) == 0 { return Ok((raw, None)); }
+    ensure!(hidden > 0 && stride > 0, "FITQ WS A8 FC2 row-scale geometry must be positive");
+    let bytes = rows.checked_mul(hidden).and_then(|n| n.checked_mul(stride))
+        .ok_or_else(|| anyhow::anyhow!("FITQ FC2 row-scale extent overflow"))?;
+    if fitq_srow_header_bytes(bits) == 0 {
+        ensure!(
+            if rows == 0 { matches!(raw.len(), 0 | 16) } else { raw.len() == bytes },
+            "FITQ tier {bits} FC2 row-scale payload differs from {rows} rows of {hidden}"
+        );
+        return Ok((&raw[..bytes], None));
+    }
     let (header, payload) = raw.split_at(FITQ_Q_SROW_HEADER_BYTES);
     ensure!(header.chunks_exact(4).zip(&spec.initial_words).all(|(word, expected)| word == expected.to_le_bytes()),
         "FITQ Q tier {bits} device unit header differs from the canonical marker");
-    let bytes = rows.checked_mul(hidden).and_then(|n| n.checked_mul(stride))
-        .ok_or_else(|| anyhow::anyhow!("FITQ Q FC2 row-scale extent overflow"))?;
     ensure!(payload.len() == if rows == 0 { 16 } else { bytes },
         "FITQ Q tier {bits} FC2 row-scale payload differs from {rows} rows of {hidden}");
     Ok((&payload[..bytes], Some(f32::from_bits(spec.initial_words[3] as u32))))
@@ -699,6 +706,205 @@ mod tests {
         let mut per_expert = up_row.repeat(4);
         per_expert[2 * 128 + 3] = 0x3c00;
         assert!(uniform_suh(&gate_row.repeat(4), &per_expert, 128).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn w2_rows_handles_empty_tier_addressable_pad_and_refuses_mismatched_lengths() -> Result<()> {
+        use cuteafd_loader_io::formats::exl3_storage::fitq_fixed_factor;
+        use cuteafd_loader_placement::V41Exl3ResidentBuffer;
+
+        let hidden = 128usize;
+
+        // Non-Q tiers (`bits = 4`, `bits = 1046`): accept 0-byte legacy empty buffers and
+        // 16-byte FITQ 2.0 addressable pads when `rows == 0`, return exact payload when `rows > 0`,
+        // and refuse every mismatched length, residency mismatch, overflow, or zero geometry.
+        for bits in [4usize, FITQ_Q4K6] {
+            for stride in [2usize, 4] {
+                // FITQ 2.0 empty tier: 16-byte addressable pad filled with 0xff (NaN if read).
+                let pad_spec = V41Exl3ResidentBuffer {
+                    name: "tier1_w2_srow".into(),
+                    bytes: 16,
+                    initial_words: vec![],
+                };
+                let pad_raw = vec![0xffu8; 16];
+                let (rows_slice, factor) = w2_rows(bits, &pad_spec, &pad_raw, 0, hidden, stride)?;
+                assert!(rows_slice.is_empty());
+                assert!(factor.is_none());
+
+                // Legacy EXL3/FITQ empty tier: 0-byte buffer.
+                let zero_spec = V41Exl3ResidentBuffer {
+                    name: "tier1_w2_srow".into(),
+                    bytes: 0,
+                    initial_words: vec![],
+                };
+                let (rows_slice, factor) = w2_rows(bits, &zero_spec, &[], 0, hidden, stride)?;
+                assert!(rows_slice.is_empty());
+                assert!(factor.is_none());
+
+                // Non-empty valid tier (`rows = 2`).
+                let payload_bytes = 2 * hidden * stride;
+                let valid_spec = V41Exl3ResidentBuffer {
+                    name: "tier1_w2_srow".into(),
+                    bytes: payload_bytes,
+                    initial_words: vec![],
+                };
+                let valid_raw: Vec<u8> = (0..payload_bytes).map(|i| (i & 0xff) as u8).collect();
+                let (rows_slice, factor) =
+                    w2_rows(bits, &valid_spec, &valid_raw, 2, hidden, stride)?;
+                assert_eq!(rows_slice, valid_raw.as_slice());
+                assert!(factor.is_none());
+
+                // Fail-closed refusals on mismatched lengths, spec mismatch, overflow, zero geometry.
+                for bad_empty_len in [4usize, 8, 15, 32] {
+                    let bad_spec = V41Exl3ResidentBuffer {
+                        name: "tier1_w2_srow".into(),
+                        bytes: bad_empty_len,
+                        initial_words: vec![],
+                    };
+                    assert!(
+                        w2_rows(bits, &bad_spec, &vec![0u8; bad_empty_len], 0, hidden, stride)
+                            .is_err(),
+                        "bits={bits} stride={stride} bad_empty_len={bad_empty_len}"
+                    );
+                }
+                assert!(w2_rows(bits, &pad_spec, &pad_raw, 1, hidden, stride).is_err());
+                assert!(w2_rows(bits, &pad_spec, &pad_raw[..15], 0, hidden, stride).is_err());
+                assert!(w2_rows(bits, &valid_spec, &valid_raw, 1, hidden, stride).is_err());
+                assert!(w2_rows(bits, &valid_spec, &valid_raw, 3, hidden, stride).is_err());
+                assert!(w2_rows(bits, &valid_spec, &valid_raw, usize::MAX, hidden, stride).is_err());
+                assert!(w2_rows(bits, &pad_spec, &pad_raw, 0, 0, stride).is_err());
+                assert!(w2_rows(bits, &pad_spec, &pad_raw, 0, hidden, 0).is_err());
+            }
+        }
+
+        // Q tier (`bits = FITQ_Q2K3P5`): 16-byte unit header + 16-byte addressable pad when
+        // `rows == 0`, exact payload when `rows > 0`, and fail-closed on mismatched lengths.
+        let q_bits = FITQ_Q2K3P5;
+        let q_factor_bits = fitq_fixed_factor(q_bits).unwrap();
+        let q_factor = f32::from_bits(q_factor_bits);
+        let q_header_words = vec![0, 0, 0, q_factor_bits as i32];
+        let q_header_bytes: Vec<u8> = q_header_words
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        for stride in [2usize, 4] {
+            let empty_spec = V41Exl3ResidentBuffer {
+                name: "tier0_w2_srow".into(),
+                bytes: FITQ_Q_SROW_HEADER_BYTES + 16,
+                initial_words: q_header_words.clone(),
+            };
+            let mut empty_raw = q_header_bytes.clone();
+            empty_raw.extend_from_slice(&[0xffu8; 16]);
+            let (rows_slice, factor) = w2_rows(q_bits, &empty_spec, &empty_raw, 0, hidden, stride)?;
+            assert!(rows_slice.is_empty());
+            assert_eq!(factor, Some(q_factor));
+
+            let payload_bytes = 2 * hidden * stride;
+            let valid_spec = V41Exl3ResidentBuffer {
+                name: "tier0_w2_srow".into(),
+                bytes: FITQ_Q_SROW_HEADER_BYTES + payload_bytes,
+                initial_words: q_header_words.clone(),
+            };
+            let mut valid_raw = q_header_bytes.clone();
+            let payload: Vec<u8> = (0..payload_bytes).map(|i| (i & 0xff) as u8).collect();
+            valid_raw.extend_from_slice(&payload);
+            let (rows_slice, factor) = w2_rows(q_bits, &valid_spec, &valid_raw, 2, hidden, stride)?;
+            assert_eq!(rows_slice, payload.as_slice());
+            assert_eq!(factor, Some(q_factor));
+
+            for bad_payload_len in [0usize, 4, 8, 15, 32] {
+                let bad_spec = V41Exl3ResidentBuffer {
+                    name: "tier0_w2_srow".into(),
+                    bytes: FITQ_Q_SROW_HEADER_BYTES + bad_payload_len,
+                    initial_words: q_header_words.clone(),
+                };
+                let mut bad_raw = q_header_bytes.clone();
+                bad_raw.resize(bad_spec.bytes, 0);
+                assert!(
+                    w2_rows(q_bits, &bad_spec, &bad_raw, 0, hidden, stride).is_err(),
+                    "q_bits={q_bits} stride={stride} bad_payload_len={bad_payload_len}"
+                );
+            }
+            assert!(w2_rows(q_bits, &empty_spec, &empty_raw, 1, hidden, stride).is_err());
+            assert!(w2_rows(q_bits, &valid_spec, &valid_raw, 1, hidden, stride).is_err());
+            assert!(w2_rows(q_bits, &valid_spec, &valid_raw, usize::MAX, hidden, stride).is_err());
+            assert!(w2_rows(q_bits, &empty_spec, &empty_raw, 0, 0, stride).is_err());
+            assert!(w2_rows(q_bits, &empty_spec, &empty_raw, 0, hidden, 0).is_err());
+        }
+
+        // `block_maxima` accepts empty `&[]` only when `empty == true`.
+        assert_eq!(block_maxima(&[] as &[f32], 2048, "tier1 w2 row scale", true)?, (0, vec![]));
+        assert!(block_maxima(&[] as &[f32], 2048, "down_svh", false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn uniform_k3p5_fitq2_empty_tier1_pad_certifies_bound_and_accum_shift() -> Result<()> {
+        use cuteafd_loader_io::formats::exl3_storage::fitq_fixed_factor;
+        use cuteafd_loader_placement::V41Exl3ResidentBuffer;
+
+        // Exact Qwen4-35B-A3B FITQ 2.0 uniform K3.5 layout: canonical pair [10235, 4],
+        // hidden=2048, f32 row scales (stride=4), tier 0 holds all experts, tier 1 (`bits=4`)
+        // has 0 experts and a 16-byte addressable empty-tier pad (4 f32 words).
+        let hidden = 2048usize;
+        let experts = 4usize;
+        let bits = [FITQ_Q2K3P5, 4];
+        check_tiers(&bits)?;
+
+        let factor_bits = fitq_fixed_factor(FITQ_Q2K3P5).unwrap();
+        let t0_header = vec![0, 0, 0, factor_bits as i32];
+        let mut t0_scales = vec![0.25f32; experts * hidden];
+        t0_scales[hidden + 333] = -2.5f32;
+        let t0_spec = V41Exl3ResidentBuffer {
+            name: "tier0_w2_srow".into(),
+            bytes: FITQ_Q_SROW_HEADER_BYTES + experts * hidden * 4,
+            initial_words: t0_header.clone(),
+        };
+        let mut t0_raw: Vec<u8> = t0_header.iter().flat_map(|w| w.to_le_bytes()).collect();
+        for &val in &t0_scales {
+            t0_raw.extend_from_slice(&val.to_le_bytes());
+        }
+        let (t0_bytes, t0_factor) = w2_rows(bits[0], &t0_spec, &t0_raw, experts, hidden, 4)?;
+        let t0_vals: Vec<f32> = t0_bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+
+        // Tier 1 (bits=4, non-Q): 0 rows, 16-byte addressable pad filled with NaN bits.
+        let t1_spec = V41Exl3ResidentBuffer {
+            name: "tier1_w2_srow".into(),
+            bytes: 16,
+            initial_words: vec![],
+        };
+        let t1_raw = vec![0xffu8; 16];
+        let (t1_bytes, t1_factor) = w2_rows(bits[1], &t1_spec, &t1_raw, 0, hidden, 4)?;
+        assert!(t1_bytes.is_empty());
+        assert!(t1_factor.is_none());
+        let t1_vals: Vec<f32> = t1_bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+
+        let svh = vec![f16(0.5); experts * hidden];
+        let mut descriptor = vec![0i32; 3 * experts];
+        for e in 0..experts {
+            descriptor[2 * experts + e] = e as i32; // all routed to tier 0
+        }
+        let bound = effective_w2_bound(&ScaleTables {
+            hidden,
+            bits,
+            q_factors: [t0_factor, t1_factor],
+            w2_srow: [&t0_vals, &t1_vals],
+            down_svh: &svh,
+            descriptor: &descriptor,
+            total_experts: experts,
+            descriptor_bits: 9,
+        })?;
+        let expected = code_max_magnitude(FITQ_Q2K3P5, t0_factor)? * 2.5 * 0.5;
+        assert!((bound - expected).abs() <= 1e-12, "{bound} != {expected}");
+        let shift = accum_shift(512, 8, 32, bound)?;
+        assert!((MIN_ACCUM_SHIFT..=MAX_ACCUM_SHIFT).contains(&shift));
         Ok(())
     }
 }

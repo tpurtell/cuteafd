@@ -1848,6 +1848,7 @@ pub fn qwen4_moe_compact_programs(
                 "sharded_side":1,"rotation_count":1,"max_rows":4096,"split_k_blocks":8,
                 "splits":k.div_ceil(1024),"ctas_per_sm":4}),
             json!({"features":n,"output_dtype":output,"max_rows":4096})];
+        if projection.codebook.is_fitq() { geometries[0]["k_order"] = json!("fitq2"); }
         if fitq_srow_bytes == Some(4) { geometries[1]["fitq_srow_bytes"] = json!(4); }
         let pointers = [vec!["input", "suh", "rotated", "input_block_scales"],
             vec!["rotated_inputs", "payload", "input_block_scales", "partial", "output"],

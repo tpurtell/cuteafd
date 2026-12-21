@@ -1013,6 +1013,32 @@ pub fn validate_fitq_srow(manifest: &serde_json::Value, stride: usize) -> Result
     Ok(())
 }
 
+/// Validates that a `trellis_input` program's `geometry["k_order"]` matches the activation order
+/// expected by `codebook` (at `bits`):
+/// - FITQ 2.0 dense codebooks read `FITQ2_A16_K_PERM` order (`geometry["k_order"] == "fitq2"`).
+/// - Non-FITQ codebooks (`mcg`, `mul1`, `e4m3`, `f16`) read natural order (`k_order` absent or `"natural"`).
+pub fn validate_input_k_order(input_geometry: &serde_json::Value, codebook: &str, bits: usize) -> Result<()> {
+    let k_order = input_geometry.get("k_order");
+    if fitq_codebook(codebook, bits) || codebook.starts_with("fitq_") {
+        if k_order.and_then(serde_json::Value::as_str) != Some("fitq2") {
+            return Err(DenseTrellisError::Invalid(
+                "FITQ native_input requires geometry.k_order == \"fitq2\"",
+            ));
+        }
+    } else {
+        match k_order {
+            None => {}
+            Some(value) if value.as_str() == Some("natural") => {}
+            Some(_) => {
+                return Err(DenseTrellisError::Invalid(
+                    "non-FITQ native_input requires natural k_order",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A FITQ core program reads one native row scale per output after its tiles.
 fn fitq_row_scale_bytes(codebook: &str, g: DenseTrellisGeometry, stride: usize) -> usize {
     if fitq_codebook(codebook, g.bits) { stride * g.output } else { 0 }
@@ -1044,6 +1070,7 @@ fn validate_manifest(specs: [&ProgramSpec; 3], g: DenseTrellisGeometry, codebook
     if ![input, core, output].into_iter().all(rotates_in_128) {
         return Err(DenseTrellisError::Invalid(ROTATION_REFUSED));
     }
+    validate_input_k_order(input, codebook, g.bits)?;
     if !matching_rotated_dtype(input, core)
         || input["features"].as_u64() != Some(g.input as u64) || input["input_dtype"].as_str() != Some(g.input_dtype.name())
         || output["features"].as_u64() != Some(g.output as u64) || output["output_dtype"].as_str() != Some(g.output_dtype.name())
@@ -1084,6 +1111,7 @@ pub fn validate_static_manifest(specs: [&ProgramSpec; 3], g: DenseTrellisGeometr
     if ![input, core, output].into_iter().all(rotates_in_128) {
         return Err(DenseTrellisError::Invalid(ROTATION_REFUSED));
     }
+    validate_input_k_order(input, codebook, g.bits)?;
     if !matching_rotated_dtype(input, core)
         || core["input_dtype"].as_str() != Some("bf16")
         || input["features"].as_u64() != Some(g.input as u64)
@@ -1308,7 +1336,10 @@ pub fn package_live_route(manifest: &serde_json::Value, input: usize, output: us
             crate::validate_live_twin(exact, live, &[])?;
             Ok(live.capacity_rows as usize)
         };
-        twin(&policy.native_input, bucket, &same_abi);
+        twin(&policy.native_input, bucket, &|exact, live| {
+            validate_input_k_order(&exact.geometry, codebook, bits)?;
+            same_abi(exact, live)
+        });
         twin(&policy.native, bucket, &|exact, live| {
             validate_live_core_spec(exact, live)?;
             Ok(unfused_live_max_bucket(live.capacity_rows as usize, TRELLIS_LIVE_WIDE_ADMITTED))
@@ -1799,7 +1830,7 @@ mod tests {
                 "scalars": vec![json!({"type": "int32"}); scalars]})
         };
         let input = |name: &str| entry(name, 4096, INPUT, 2, json!({}),
-            json!({"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096}));
+            json!({"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096, "k_order": "fitq2"}));
         let core = |name: &str, cap: usize| entry(name, cap, CORE, 3, json!({"partial": cap * n * 4}),
             json!({"abi_version": 1, "input_features": k, "output_features": n, "bits": 6, "codebook": "fitq_q4k6", "sharded_side": 1,
                 "rotation_count": 1, "max_rows": cap, "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16", "ctas_per_sm": 4}));
@@ -2234,6 +2265,9 @@ mod tests {
             assert!(fitq_stride(&serde_json::json!({"fitq_srow_bytes":null})).is_err());
             let mut s = specs(g);
             s[1].geometry["codebook"] = json!(codebook);
+            // FITQ policy bound to natural-order native_input (missing k_order) must fail closed.
+            assert!(validate_manifest([&s[0], &s[1], &s[2]], g, codebook, g.workspace().unwrap()).is_err());
+            s[0].geometry["k_order"] = json!("fitq2");
             validate_manifest([&s[0], &s[1], &s[2]], g, codebook, g.workspace().unwrap()).unwrap();
             if bits > 8 {
                 s[1].geometry["codebook"] = json!("mcg");
@@ -2243,6 +2277,7 @@ mod tests {
             let other = DenseTrellisGeometry { bits: if bits == 6 { 8 } else { 6 }, ..g };
             assert_eq!(fitq_row_scale_bytes(codebook, other, 2), 0);
             let mut s = specs(other);
+            s[0].geometry["k_order"] = json!("fitq2");
             s[1].geometry["codebook"] = json!(codebook);
             assert!(validate_manifest([&s[0], &s[1], &s[2]], other, codebook, other.workspace().unwrap()).is_err());
         }
@@ -2251,6 +2286,82 @@ mod tests {
                 assert_eq!(fitq_row_scale_bytes(codebook, DenseTrellisGeometry { bits, ..geometry() }, 2), 0);
             }
         }
+    }
+
+    #[test]
+    fn input_k_order_enforces_fitq2_for_fitq_and_natural_for_non_fitq() {
+        for (codebook, bits) in [("fitq_t4", 4), ("fitq_q3k4p5", 10345), ("fitq_q3k5", 1035),
+            ("fitq_q3k5p5", 10355), ("fitq_q4k6", 6), ("fitq_plain8", 8)] {
+            let g = DenseTrellisGeometry { bits, ..geometry() };
+            let mut s = specs(g);
+            s[1].geometry["codebook"] = json!(codebook);
+            // Missing, natural, or bogus k_order is refused for FITQ.
+            assert!(validate_manifest([&s[0], &s[1], &s[2]], g, codebook, g.workspace().unwrap()).is_err(), "{codebook} missing");
+            for bad in [json!("natural"), json!("other"), json!(null), json!(1)] {
+                s[0].geometry["k_order"] = bad.clone();
+                assert!(validate_manifest([&s[0], &s[1], &s[2]], g, codebook, g.workspace().unwrap()).is_err(), "{codebook} {bad}");
+            }
+            // Explicit k_order == "fitq2" is accepted, and a _live twin must match it.
+            s[0].geometry["k_order"] = json!("fitq2");
+            validate_manifest([&s[0], &s[1], &s[2]], g, codebook, g.workspace().unwrap()).unwrap();
+            let mut live = live_specs(&s, 64);
+            validate_unfused_live([&s[0], &s[1], &s[2]], [&live[0], &live[1], &live[2]]).unwrap();
+            live[0].geometry.as_object_mut().unwrap().remove("k_order");
+            assert!(validate_unfused_live([&s[0], &s[1], &s[2]], [&live[0], &live[1], &live[2]]).is_err(),
+                "{codebook} live missing k_order");
+        }
+        // Non-FITQ codebooks accept absent or "natural", and refuse "fitq2" or bogus values.
+        for codebook in ["mcg", "mul1", "e4m3", "f16"] {
+            let g = geometry();
+            let mut s = specs(g);
+            s[1].geometry["codebook"] = json!(codebook);
+            validate_manifest([&s[0], &s[1], &s[2]], g, codebook, g.workspace().unwrap()).unwrap();
+            s[0].geometry["k_order"] = json!("natural");
+            validate_manifest([&s[0], &s[1], &s[2]], g, codebook, g.workspace().unwrap()).unwrap();
+            for bad in [json!("fitq2"), json!("other"), json!(null), json!(1)] {
+                s[0].geometry["k_order"] = bad.clone();
+                assert!(validate_manifest([&s[0], &s[1], &s[2]], g, codebook, g.workspace().unwrap()).is_err(), "{codebook} {bad}");
+            }
+        }
+        // package_live_route also refuses a FITQ policy bound to natural-order native_input (even if exact & live match each other).
+        let (k, n) = (4096usize, 1024usize);
+        let mk_entry = |name: &str, cap: usize, pointers: &[&str], scalars: usize, scratch: serde_json::Value, mut geom: serde_json::Value| {
+            let live = name.ends_with("_live");
+            if live { geom["live_rows"] = json!(true); }
+            json!({"name": format!("dense_trellis_k6_{name}"), "capacity_rows": cap, "scratch_bytes_at_capacity": scratch,
+                "geometry": geom, "scalars": vec![json!({"type": "int32"}); scalars],
+                "pointers": pointers.iter().copied().chain(live.then_some("live_rows_ptr")).map(|p| json!({"name": p})).collect::<Vec<_>>()})
+        };
+        let manifest_with = |in_geom: serde_json::Value| {
+            let core_geom = |cap: usize| json!({"abi_version": 1, "input_features": k, "output_features": n, "bits": 6,
+                "codebook": "fitq_q4k6", "sharded_side": 1, "rotation_count": 1, "max_rows": cap, "split_k_blocks": 8,
+                "splits": k.div_ceil(1024), "input_dtype": "bf16", "ctas_per_sm": 4});
+            let out_geom = json!({"features": n, "output_dtype": "bf16", "max_rows": 4096});
+            json!({
+                "families": {"dense_trellis_k6": {"abi_version": 1, "row_policies": [{
+                    "shape": "glmf_fitq", "input_features": k, "output_features": n, "sharded_side": 1, "bits": 6,
+                    "codebook": "fitq_q4k6", "native_input": "in_fitq2", "native_program": "core_fitq", "output_program": "out"
+                }]}},
+                "programs": [
+                    mk_entry("in_fitq2", 4096, INPUT, 2, json!({}), in_geom.clone()),
+                    mk_entry("in_fitq2_live", 4096, INPUT, 2, json!({}), in_geom),
+                    mk_entry("core_fitq", 4096, CORE, 3, json!({"partial": 4096 * k.div_ceil(1024) * n * 4}), core_geom(4096)),
+                    mk_entry("core_fitq_live", 64, CORE, 3, json!({"partial": 64 * k.div_ceil(1024) * n * 4}), core_geom(64)),
+                    mk_entry("out", 4096, OUTPUT, 2, json!({}), out_geom.clone()),
+                    mk_entry("out_live", 4096, OUTPUT, 2, json!({}), out_geom),
+                ]
+            })
+        };
+        let bad_live = package_live_route(
+            &manifest_with(json!({"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096})),
+            k, n, 1, 6, "fitq_q4k6", TrellisDType::Bf16, None, TrellisRoute::Local, &[1, 64],
+        ).unwrap();
+        assert!(bad_live.missing.iter().any(|m| m.contains("in_fitq2_live") && m.contains("k_order")), "{bad_live:?}");
+        let ok_live = package_live_route(
+            &manifest_with(json!({"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096, "k_order": "fitq2"})),
+            k, n, 1, 6, "fitq_q4k6", TrellisDType::Bf16, None, TrellisRoute::Local, &[1, 64],
+        ).unwrap();
+        assert!(ok_live.missing.is_empty(), "{ok_live:?}");
     }
 
     #[test]
@@ -3437,6 +3548,7 @@ impl<'a> GroupedTrellis<'a> {
             check_fitq_stride(&programs.spec(&base.native)?.geometry, &core.geometry)?;
             fitq_stride(&core.geometry)? * n
         } else { 0 };
+        validate_input_k_order(&input.geometry, &base.codebook, base.bits)?;
         let capacity = grouped.max_rows as u32;
         if base.side != 1 || [input, core, output].iter().any(|spec| spec.capacity_rows != capacity
             || spec.geometry["max_rows"].as_u64() != Some(capacity as u64)
@@ -4565,12 +4677,18 @@ mod two_stripe_tests {
             ("fitq_plain8", 8, 1),
         ] {
             let route = if side == 2 { TrellisRoute::Core } else { TrellisRoute::Local };
-            let mk_in = |live: bool| json!({
-                "name": if live { "in_live" } else { "in" }, "capacity_rows": 4096,
-                "pointers": ptrs(INPUT, live), "scalars": [{"type": "int32"}, {"type": "int32"}],
-                "scratch_bytes_at_capacity": {},
-                "geometry": geom(json!({"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096}), live),
-            });
+            let mk_in = |live: bool| {
+                let mut g = json!({"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096});
+                if codebook.starts_with("fitq_") {
+                    g["k_order"] = json!("fitq2");
+                }
+                json!({
+                    "name": if live { "in_live" } else { "in" }, "capacity_rows": 4096,
+                    "pointers": ptrs(INPUT, live), "scalars": [{"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {},
+                    "geometry": geom(g, live),
+                })
+            };
             let mk_core = |live: bool, rows: usize, thresholds: serde_json::Value, partial_override: Option<usize>| {
                 let partial = partial_override.unwrap_or(rows * splits * n * 4);
                 json!({

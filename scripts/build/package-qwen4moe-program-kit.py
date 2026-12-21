@@ -156,7 +156,12 @@ _BASE_EXACT_CORE_SETS = (EXPECTED_CORE_SET, BMS_CORE_SET, BMS_RHT128_CORE_SET)
 _BASE_LIVE_CORE_SETS = (LIVE_CORE_SET, LIVE_BMS_CORE_SET, LIVE_BMS_RHT128_CORE_SET)
 VALID_EXACT_CORE_SETS = _BASE_EXACT_CORE_SETS + tuple(s | EXPECTED_COMPACT_CORE_SET for s in _BASE_EXACT_CORE_SETS)
 VALID_LIVE_CORE_SETS = _BASE_LIVE_CORE_SETS + tuple(s | LIVE_COMPACT_CORE_SET for s in _BASE_LIVE_CORE_SETS)
-ALL_CORE_NAMES_SET = LIVE_BMS_RHT128_CORE_SET | LIVE_COMPACT_CORE_SET
+# Only pins with split draft feedback export this stage. Require both
+# variants in live kits and the complete compact core in either format.
+MTP_NORM = "qwen4moe_mtp_norm"
+VALID_EXACT_CORE_SETS += tuple(s | EXPECTED_COMPACT_CORE_SET | {MTP_NORM} for s in _BASE_EXACT_CORE_SETS)
+VALID_LIVE_CORE_SETS += tuple(s | LIVE_COMPACT_CORE_SET | {MTP_NORM, f"{MTP_NORM}_live"} for s in _BASE_LIVE_CORE_SETS)
+ALL_CORE_NAMES_SET = LIVE_BMS_RHT128_CORE_SET | LIVE_COMPACT_CORE_SET | {MTP_NORM, f"{MTP_NORM}_live"}
 LIVE_ROWS_OPERAND = {"name": "live_rows_ptr", "dtype": "int32", "shape": "[1]", "role": "in"}
 
 
@@ -431,6 +436,8 @@ def bind_live_core(core_by_name: dict[str, dict], entries: list[dict]) -> None:
         core["object_sha256"] = validate_sha256(record.get("object_sha256"), f"{name}: object_sha256")
     bases = LIVE_CORE_BASES | (LIVE_COMPACT_CORE_BASES if EXPECTED_COMPACT_CORE_SET <= core_by_name.keys()
                                else frozenset())
+    if MTP_NORM in core_by_name:
+        bases = bases | {MTP_NORM}
     for base_name in sorted(bases):
         name = f"{base_name}_live"
         base, live = core_by_name[base_name], core_by_name[name]

@@ -44,15 +44,18 @@ const LIVE_COMPACT_CORE_NAMES: [&str; LIVE_COMPACT_CORE_PROGRAMS] = [
     "qwen4moe_shared_gate_live",
 ];
 
+const MTP_NORM: &str = "qwen4moe_mtp_norm";
+
 fn compact_name(name: &str) -> bool {
     let base = name.strip_suffix("_live").unwrap_or(name);
     EXPECTED_COMPACT_CORE_NAMES.contains(&base)
 }
 
 /// `(live, bms, rht128)` of a kit's core program count, net of an optional compact set.
-fn classify_count(count: usize, compact: bool) -> Option<(bool, bool, bool)> {
-    let exact = count.checked_sub(if compact { EXPECTED_COMPACT_CORE_PROGRAMS } else { 0 });
-    let live = count.checked_sub(if compact { EXPECTED_COMPACT_CORE_PROGRAMS + LIVE_COMPACT_CORE_PROGRAMS } else { 0 });
+fn classify_count(count: usize, compact: bool, mtp_norm: bool) -> Option<(bool, bool, bool)> {
+    if mtp_norm && !compact { return None; }
+    let exact = count.checked_sub(if compact { EXPECTED_COMPACT_CORE_PROGRAMS + usize::from(mtp_norm) } else { 0 });
+    let live = count.checked_sub(if compact { EXPECTED_COMPACT_CORE_PROGRAMS + LIVE_COMPACT_CORE_PROGRAMS + 2 * usize::from(mtp_norm) } else { 0 });
     match (exact, live) {
         (Some(EXPECTED_CORE_PROGRAMS), _) => Some((false, false, false)),
         (Some(n), _) if n == EXPECTED_CORE_PROGRAMS + EXPECTED_BMS_CORE_PROGRAMS => Some((false, true, false)),
@@ -220,6 +223,7 @@ impl CorePrograms {
         } else { BTreeSet::new() };
         Ok(self.programs.keys().map(String::as_str).filter(|name| {
             if name.ends_with("_live") { return live.contains(*name); }
+            if *name == MTP_NORM { return compact && shape.mtp; }
             if compact_name(name) { return compact; }
             let op = name.trim_start_matches("qwen4moe_");
             crate::families::qwen4::kv_record_operation_matches(op, shape.kv_format)
@@ -344,7 +348,8 @@ impl CorePrograms {
         let manifest_programs = manifest_value["programs"].as_array().context("PROGRAMS.json programs array")?;
         let compact = manifest_programs.iter().any(|entry| entry["family"] == "qwen4moe"
             && entry["name"].as_str().is_some_and(compact_name));
-        let classified = classify_count(count, compact);
+        let mtp_norm = manifest_programs.iter().any(|entry| entry["family"] == "qwen4moe" && entry["name"] == MTP_NORM);
+        let classified = classify_count(count, compact, mtp_norm);
         ensure!(
             core_meta.get("receipt").and_then(Value::as_str) == Some("core/core-receipt.json") && classified.is_some(),
             "invalid coordinator core receipt metadata in kit.json"
@@ -407,6 +412,10 @@ impl CorePrograms {
         }
         if compact {
             expected_names.extend(EXPECTED_COMPACT_CORE_NAMES.into_iter().map(str::to_owned));
+        }
+        if mtp_norm {
+            expected_names.insert(MTP_NORM.into());
+            if live { expected_names.insert(format!("{MTP_NORM}_live")); }
         }
         if live {
             for layout in GqaRowServingLayout::ALL.iter().copied().filter(|layout| layout.bms_layout().is_none()) {
@@ -618,6 +627,16 @@ mod tests {
         shape.decode_rows = 128;
         assert!(core.selected_names(&shape, false)?.contains("qwen4moe_sparse_gqa_kv_fp8_m128_live"));
         Ok(())
+    }
+
+    #[test]
+    fn compact_mtp_norm_requires_a_complete_kit_and_live_twin() {
+        for (base, live) in [(51, 80), (61, 90), (64, 93)] {
+            assert_eq!(classify_count(base + 8, true, true), classify_count(base + 7, true, false));
+            assert_eq!(classify_count(live + 15, true, true), classify_count(live + 13, true, false));
+            assert!(classify_count(live + 14, true, true).is_none());
+            assert!(classify_count(base + 1, false, true).is_none());
+        }
     }
 
     #[test]

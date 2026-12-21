@@ -871,7 +871,7 @@ mod tests {
                 "pointers": pointers.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
                 "scalars": vec![json!({"type": "int32"}); scalars], "scratch_bytes_at_capacity": scratch});
         for (name, live, tag) in [("input", false, 'I'), ("input_live", true, 'i')] {
-            let mut geometry = json!({"features": K, "input_dtype": "bf16", "max_rows": 4096});
+            let mut geometry = json!({"features": K, "input_dtype": "bf16", "max_rows": 4096, "k_order": "fitq2"});
             let mut pointers = vec!["input", "suh", "rotated", "input_block_scales"];
             if live { geometry["live_rows"] = json!(true); pointers.push("live_rows_ptr"); }
             entries.push(entry(name, &pointers, 2, json!({}), 4096, geometry));
@@ -1171,13 +1171,16 @@ mod tests {
                 policies.push(json!({"shape": shape, "input_features": k, "output_features": n,
                     "sharded_side": side, "bits": bits, "codebook": book,
                     "native_input": routes[0], "native_program": routes[1], "output_program": routes[2]}));
-                let geometries = [
+                let mut geometries = [
                     json!({"features": k, "input_dtype": "bf16", "max_rows": 4096}),
                     json!({"abi_version": 1, "input_features": k, "output_features": n, "bits": bits,
                         "codebook": book, "sharded_side": side, "rotation_count": 1, "max_rows": 4096,
                         "split_k_blocks": 8, "splits": 1, "ctas_per_sm": 4}),
                     json!({"features": n, "output_dtype": "bf16", "max_rows": 4096}),
                 ];
+                if book.starts_with("fitq_") {
+                    geometries[0]["k_order"] = json!("fitq2");
+                }
                 let pointers = [
                     vec!["input", "suh", "rotated", "input_block_scales"],
                     vec!["rotated_inputs", "payload", "input_block_scales", "partial", "output"],
@@ -1417,9 +1420,17 @@ mod tests {
             let mut policies = Vec::new();
             let out_stem = format!("trellis_output_n{n}_bf16");
             let in_stem = format!("trellis_input_k{k}_bf16");
+            let in_stem_fitq = format!("trellis_input_k{k}_bf16_fitq2");
             entries.push(json!({
                 "name": format!("dense_trellis_k6_{in_stem}"), "capacity_rows": unfused_cap,
                 "geometry": {"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": unfused_cap},
+                "pointers": ptrs(&["input", "suh", "rotated", "input_block_scales"]),
+                "scalars": [{"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {},
+            }));
+            entries.push(json!({
+                "name": format!("dense_trellis_k6_{in_stem_fitq}"), "capacity_rows": unfused_cap,
+                "geometry": {"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": unfused_cap, "k_order": "fitq2"},
                 "pointers": ptrs(&["input", "suh", "rotated", "input_block_scales"]),
                 "scalars": [{"type": "int32"}, {"type": "int32"}],
                 "scratch_bytes_at_capacity": {},
@@ -1444,10 +1455,11 @@ mod tests {
                 for book in ["mul1", Exl3Codebook::Fitq.native_name(8)] {
                     let core_stem = format!("trellis_{shape}_{book}_k8");
                     let fused_stem = format!("{core_stem}_fused");
+                    let native_input = if book.starts_with("fitq_") { &in_stem_fitq } else { &in_stem };
                     policies.push(json!({
                         "shape": shape, "input_features": k, "output_features": n,
                         "sharded_side": side, "bits": 8, "codebook": book,
-                        "native_input": in_stem, "native_program": core_stem,
+                        "native_input": native_input, "native_program": core_stem,
                         "output_program": out_stem, "fused_program": fused_stem,
                     }));
                     entries.push(json!({
@@ -1779,10 +1791,18 @@ mod tests {
             let fused_scratch = cuteafd_ffi::dense_trellis::fused_scratch_bytes(fused_cap, k, n)?;
             let out_stem = format!("trellis_output_n{n}_bf16");
             let in_stem = format!("trellis_input_k{k}_bf16");
+            let in_stem_fitq = format!("trellis_input_k{k}_bf16_fitq2");
             let mut entries = vec![
                 json!({
                     "name": format!("dense_trellis_k6_{in_stem}"), "capacity_rows": 4096,
                     "geometry": {"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096},
+                    "pointers": ptrs(&["input", "suh", "rotated", "input_block_scales"]),
+                    "scalars": [{"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {},
+                }),
+                json!({
+                    "name": format!("dense_trellis_k6_{in_stem_fitq}"), "capacity_rows": 4096,
+                    "geometry": {"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096, "k_order": "fitq2"},
                     "pointers": ptrs(&["input", "suh", "rotated", "input_block_scales"]),
                     "scalars": [{"type": "int32"}, {"type": "int32"}],
                     "scratch_bytes_at_capacity": {},
@@ -1803,6 +1823,13 @@ mod tests {
                     "scalars": [{"type": "int32"}, {"type": "int32"}],
                     "scratch_bytes_at_capacity": {},
                 }));
+                entries.push(json!({
+                    "name": format!("dense_trellis_k6_{in_stem_fitq}_live"), "capacity_rows": 4096,
+                    "geometry": {"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096, "k_order": "fitq2", "live_rows": true},
+                    "pointers": ptrs(&["input", "suh", "rotated", "input_block_scales", "live_rows_ptr"]),
+                    "scalars": [{"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {},
+                }));
             }
             if with_output_live {
                 entries.push(json!({
@@ -1817,10 +1844,11 @@ mod tests {
             for book in ["mul1", Exl3Codebook::Fitq.native_name(8)] {
                 let core_stem = format!("trellis_glmf_kda_o_tp2_{book}_k8");
                 let fused_stem = format!("{core_stem}_fused");
+                let native_input = if book.starts_with("fitq_") { &in_stem_fitq } else { &in_stem };
                 policies.push(json!({
                     "shape": "glmf_kda_o_tp2", "input_features": k, "output_features": n,
                     "sharded_side": 2, "bits": 8, "codebook": book,
-                    "native_input": in_stem, "native_program": core_stem,
+                    "native_input": native_input, "native_program": core_stem,
                     "output_program": out_stem, "fused_program": fused_stem,
                 }));
                 entries.push(json!({
@@ -2072,7 +2100,7 @@ mod tests {
                 "pointers": pointers.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
                 "scalars": vec![json!({"type": "int32"}); scalars], "scratch_bytes_at_capacity": scratch});
         entries.push(entry("input", &["input", "suh", "rotated", "input_block_scales"], 2, json!({}), 4096,
-            json!({"features": K, "input_dtype": "bf16", "max_rows": 4096})));
+            json!({"features": K, "input_dtype": "bf16", "max_rows": 4096, "k_order": "fitq2"})));
         entries.push(entry("output", &["input", "svh", "output"], 2, json!({}), 4096,
             json!({"features": N, "output_dtype": "bf16", "max_rows": 4096})));
         tags.extend(['I', 'O']);

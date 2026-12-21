@@ -84,10 +84,9 @@ impl Family for Qwen4Moe {
         })
     }
 
-    // MCQ keeps the two source expert stacks private to original. They are not
-    // target projections and the derived FP8 view must leave them in BF16.
+    // Match checkpoint header selection for both legacy and per-view MTP cores.
     fn fp8_native_tensor(&self, _config: &serde_json::Value, name: &str) -> bool {
-        matches!(name, "mtp.layers.0.mlp.experts.gate_up_proj" | "mtp.layers.0.mlp.experts.down_proj")
+        name.starts_with("mtp.")
     }
     fn whole_expert_combine(&self) -> cuteafd_loader_plan::plan::family::WholeExpertCombine {
         cuteafd_loader_plan::plan::family::WholeExpertCombine::RoundRoutedThenAdd
@@ -526,7 +525,7 @@ fn mc_package(fitq_pair: Option<[usize; 2]>, bits: usize, codebook: cuteafd_load
 
 /// Exact shapes for the 29 non-routed BF16 tensors of Qwen4 MoE's single native
 /// MTP layer (`mtp.*` and `mtp.layers.0.*`). Extra layers and unknown stems return `None`.
-fn mtp_dense_shape(cfg: &Qwen4Config, stem: &str) -> Option<Vec<usize>> {
+pub(crate) fn mtp_dense_shape(cfg: &Qwen4Config, stem: &str) -> Option<Vec<usize>> {
     let hc = cfg.hc_width();
     let shape: Vec<usize> = match stem {
         "mtp.pre_fc_norm_hidden" | "mtp.hyper_connection_mixer.hc_norm" => vec![hc],

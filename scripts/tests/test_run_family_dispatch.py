@@ -5638,7 +5638,7 @@ def test_spark_ring_profile_rejects_unsupported_qwen_format(tmp_path):
     result = _family_launch_result(tmp_path, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
         "PROFILE=transport-timing\n", extra_env={"CUTEAFD_VERBS_HOST_RING_DEPTH": "2"})
     assert result.returncode == 2, result.stderr
-    assert "require a Qwen4 MoE EXL3 checkpoint" in result.stderr
+    assert "require a Qwen4 MoE EXL3 or FITQ checkpoint" in result.stderr
     assert "cuteafd plan" not in result.stderr and "docker run -d" not in result.stderr
 
 
@@ -6698,3 +6698,29 @@ def test_nemochonk_params_json_only_snapshot_resolves_without_config_json(tmp_pa
     )
     assert result.returncode == 0, result.stderr
     assert any("serve-nemochonk --snapshot" in line for line in result.stderr.splitlines()), result.stderr
+
+
+def test_spark_hosts_without_numbered_spark_host_keys_updates_available_sparks(tmp_path):
+    """SPARK_HOSTS alone (without SPARK_0_HOST..SPARK_N_HOST) must populate available_sparks,
+    --deployment-peers, and Spark worker launches."""
+    clear_numbered = "".join(
+        f"SPARK_{rank}_HOST=\nSPARK_{rank}_LANE_A=\n" for rank in range(8)
+    )
+    keys = (
+        clear_numbered
+        + "SPARK_COUNT=2\nSPARK_HOSTS=ostrich,dodo\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
+    )
+    result = _family_launch_result(
+        tmp_path, SPLIT_CONFIGS["qwen4"], "test/model", keys
+    )
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    plan = next(line for line in lines if "cuteafd plan " in line)
+    assert _kv_flag(plan, "--available-sparks") == "2", plan
+    assert _kv_flag(plan, "--spark-ranks") == "2", plan
+    peers = _kv_flag(plan, "--deployment-peers")
+    assert peers is not None and "10.55.0.1:" in peers and "10.55.0.2:" in peers, plan
+    worker_lines = [line for line in lines if "cuteafd expertd" in line]
+    assert len(worker_lines) == 2, result.stderr
+    assert any("ostrich" in line for line in worker_lines), worker_lines
+    assert any("dodo" in line for line in worker_lines), worker_lines

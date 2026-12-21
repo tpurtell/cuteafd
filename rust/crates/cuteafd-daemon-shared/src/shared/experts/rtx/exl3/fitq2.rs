@@ -152,6 +152,40 @@ impl<'a> Exl3Tp2Weights<'a> {
         workspace: RtxWorkspace,
         budget: usize,
     ) -> Result<Self> {
+        Self::load_fitq2_tagged(device, geometry, view, package, shard, plans, workspace, budget,
+            cuteafd_core::memory_layout::ArenaTag::experts("experts/rtx-onboard"))
+    }
+
+    /// A separately retired, full-width draft stage. Keep the target loader's
+    /// manifest checks and canonical decode reduction, with a draft ledger owner.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_fitq2_draft(
+        device: Device<'a>,
+        geometry: ExpertGeometry,
+        view: &CheckpointView,
+        package: &Path,
+        stage: usize,
+        plan: RoutedLayerStaging,
+        workspace: RtxWorkspace,
+        budget: usize,
+    ) -> Result<Self> {
+        Self::load_fitq2_tagged(device, geometry, view, package, RtxShard::Whole,
+            vec![(V41Exl3Layer::Dspark(stage), plan)], workspace, budget,
+            cuteafd_core::memory_layout::ArenaTag::drafter_weights("experts/rtx-draft"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_fitq2_tagged(
+        device: Device<'a>,
+        geometry: ExpertGeometry,
+        view: &CheckpointView,
+        package: &Path,
+        shard: RtxShard,
+        plans: Vec<(V41Exl3Layer, RoutedLayerStaging)>,
+        workspace: RtxWorkspace,
+        budget: usize,
+        tag: cuteafd_core::memory_layout::ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable>,
+    ) -> Result<Self> {
         let RtxWorkspace { rows: max_rows, policy, requests } = workspace;
         ensure!(
             geometry == expert_geometry(),
@@ -220,9 +254,11 @@ impl<'a> Exl3Tp2Weights<'a> {
             )?;
         }
         let weights = device.own(|| {
-            Ok(Rc::new(staging::mount_fitq2_layers(
+            Ok(Rc::new(staging::mount_fitq2_layers_with_tag(
                 device,
                 view,
+                "fitq2",
+                tag,
                 staged,
                 workspace_bytes,
                 budget,

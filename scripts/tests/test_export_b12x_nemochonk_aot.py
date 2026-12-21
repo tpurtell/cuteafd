@@ -432,8 +432,16 @@ def stubbed_sparkinfer(monkeypatch):
         compile_nemochonk_latent_rmsnorm_aot=rec("compile_nemochonk_latent_rmsnorm_aot"),
         compile_nemochonk_expert_input_quant_aot=rec("compile_nemochonk_expert_input_quant_aot"),
     )
+    k1_mod = stub_mod("b12x.integration.cuteafd._nemochonk_k1", _compile_rows=rec("_compile_rows"))
+    bms_mod = stub_mod(
+        "b12x.integration.cuteafd.gqa_bms_seal",
+        compile_gqa_bms_open_pack_aot=rec("compile_gqa_bms_open_pack_aot"),
+        compile_gqa_bms_seal_aot=rec("compile_gqa_bms_seal_aot"),
+        compile_gqa_bms_seal_from_launch_rows_aot=rec("compile_gqa_bms_seal_from_launch_rows_aot"),
+    )
     attn_mod = stub_mod(
         "b12x.integration.cuteafd.nemochonk_attn",
+        _compile_sparse_mqa=rec("_compile_sparse_mqa"),
         compile_nemochonk_wide_residual_write_aot=rec("compile_nemochonk_wide_residual_write_aot"),
         compile_nemochonk_wide_residual_read_norm_aot=rec("compile_nemochonk_wide_residual_read_norm_aot"),
         compile_nemochonk_wide_residual_write_read_norm_aot=rec(
@@ -469,6 +477,8 @@ def stubbed_sparkinfer(monkeypatch):
         nemochonk_gdp=gdp_mod,
         nemochonk_router=router_mod,
         nemochonk_attn=attn_mod,
+        _nemochonk_k1=k1_mod,
+        gqa_bms_seal=bms_mod,
         native_projection=proj_mod,
         dense_mxfp8=mxfp8_mod,
         native_dense=dense_mod,
@@ -1252,6 +1262,15 @@ def test_plain_k1_inventory(geometry, heads):
         } == {
             (h, "decode", cap, 8, live) for h in heads for cap in (64, 128) for live in (False, True)
         } | {(h, "prefill", 4096, 1, False) for h in heads}
+
+
+def test_builder_preflight_covers_private_targets_only_when_requested_or_unfiltered():
+    serving = set(exporter.required_builder_symbols(exporter.plan_programs(geometries="all")))
+    private = set(exporter.required_builder_symbols(exporter.plan_programs(k1_only=True)))
+    private.update(exporter.required_builder_symbols(exporter.plan_programs(bms_only=True)))
+    assert len(private) == 5
+    assert serving.isdisjoint(private)
+    assert serving | private <= set(exporter.required_builder_symbols())
 
 
 def test_k1_export_cli_is_separate_from_serving(tmp_path):

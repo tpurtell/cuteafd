@@ -30,8 +30,9 @@ LOCK_WATTS = 425
 RESTORE_WATTS = 600
 LOCK_GPUS: tuple[int, ...] = (0, 1)
 DEFAULT_CONFIG_PATH = Path("/etc/gpu-powerd/config.toml")
-STANDARD_POWERD_PATHS: tuple[Path, ...] = (
-    Path("/home/linuxbrew/.linuxbrew/bin/gpu-powerd"),
+SYSTEM_POWERD_PATHS: tuple[Path, ...] = (
+    Path("/usr/local/sbin/gpu-powerd"),
+    Path("/usr/sbin/gpu-powerd"),
     Path("/usr/local/bin/gpu-powerd"),
     Path("/usr/bin/gpu-powerd"),
 )
@@ -360,13 +361,16 @@ def _resolve_powerd_bin(
     *,
     search_paths: Sequence[Path | str] | None = None,
 ) -> str | None:
-    """Resolve ``gpu-powerd`` on PATH and standard absolute paths unless an explicit path was given."""
+    """Resolve ``gpu-powerd`` strictly from system paths unless an explicit path was given.
+
+    Never searches ``$PATH`` for the bare ``"gpu-powerd"`` name so user-modifiable
+    locations (e.g. ``/home/linuxbrew/.linuxbrew/bin/gpu-powerd``) cannot shadow the
+    root-owned system binary (``/usr/local/sbin/gpu-powerd``).
+    """
     if os.sep in gpu_powerd_bin or (os.altsep and os.altsep in gpu_powerd_bin):
         return gpu_powerd_bin if _is_executable(gpu_powerd_bin) else None
-    if (found := shutil.which(gpu_powerd_bin)) is not None:
-        return found
     if gpu_powerd_bin == "gpu-powerd":
-        for cand in (STANDARD_POWERD_PATHS if search_paths is None else search_paths):
+        for cand in (SYSTEM_POWERD_PATHS if search_paths is None else search_paths):
             if _is_executable(cand):
                 return str(cand)
     return None
@@ -379,6 +383,12 @@ def _build_set_command(cfg: PowerLockConfig, *, watts: int, agent_context: str) 
     _assert_safe_powerd_set_args(kv_args)
     powerd_bin = _resolve_powerd_bin(cfg.gpu_powerd_bin)
     if powerd_bin is None:
+        if cfg.gpu_powerd_bin == "gpu-powerd":
+            raise PowerLockUnavailableError(
+                "system gpu-powerd binary not found in "
+                f"{', '.join(str(p) for p in SYSTEM_POWERD_PATHS)} "
+                "(expected /usr/local/sbin/gpu-powerd; $PATH is not searched)"
+            )
         raise PowerLockUnavailableError(f"gpu-powerd binary not found: {cfg.gpu_powerd_bin!r}")
     base_cmd = [powerd_bin, "set", *kv_args]
     if cfg.no_sudo or (cfg.sudo_bin is not None and cfg.sudo_bin.strip().lower() in ("", "none")):
@@ -408,6 +418,11 @@ def read_powerd_status(config: PowerLockConfig | None = None, *, resolved_bin: s
     cfg = PowerLockConfig() if config is None else config
     powerd_bin = resolved_bin if resolved_bin is not None else _resolve_powerd_bin(cfg.gpu_powerd_bin)
     if powerd_bin is None:
+        if cfg.gpu_powerd_bin == "gpu-powerd":
+            raise PowerLockVerifyError(
+                f"failed to run {cfg.gpu_powerd_bin} status --json: binary not found in system paths "
+                f"({', '.join(str(p) for p in SYSTEM_POWERD_PATHS)})"
+            )
         raise PowerLockVerifyError(f"failed to run {cfg.gpu_powerd_bin} status --json: binary not found")
     cmd = [powerd_bin, "status", "--json"]
     try:
@@ -757,9 +772,14 @@ def ensure_floating(
     resolved_bin = _resolve_powerd_bin(cfg.gpu_powerd_bin, search_paths=search_paths)
     if resolved_bin is None:
         if cfg_path.exists() or cfg_path.is_symlink():
+            loc = (
+                f"in system paths ({', '.join(str(p) for p in SYSTEM_POWERD_PATHS)})"
+                if cfg.gpu_powerd_bin == "gpu-powerd"
+                else "at that explicit path"
+            )
             raise PowerLockUnavailableError(
                 f"refusing floating-mode run: {cfg_path} exists on this host but gpu-powerd binary "
-                f"({cfg.gpu_powerd_bin!r}) was not found on PATH or standard locations"
+                f"({cfg.gpu_powerd_bin!r}) was not found {loc}"
             )
         if allow_unavailable:
             return {"available": False, "floating": True, "live_status": None}

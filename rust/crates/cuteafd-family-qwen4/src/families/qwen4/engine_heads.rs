@@ -529,7 +529,7 @@ pub(super) mod tests {
         let one = |rank: usize| Allocation::new(devices[rank], 64 << 20, crate::shared::memory::TEST);
         let weights = Qwen4Weights { layers: halves(0)?, peer_layers: if link.is_some() { halves(1)? } else { Vec::new() }, mixer: [one(0)?, one(0)?, one(0)?],
             head: Qwen4Head::Fp8 { values: one(0)?, scales: one(0)? }, mtp: mtp.then(|| Ok::<_, anyhow::Error>(crate::families::qwen4::weights::MtpWeights {
-                layer: Qwen4Layer::stand_in(devices[0], Qwen4Attention::Full, false)?, norm_hidden: one(0)?, norm_embed: one(0)?, fc_hidden: one(0)?, fc_embed: one(0)?,
+                layer: Qwen4Layer::stand_in(devices[0], Qwen4Attention::Full, false)?, norm_hidden: one(0)?, norm_embed: one(0)?, feedback: crate::families::qwen4::weights::MtpFeedback::Fused([one(0)?, one(0)?]),
                 mixer: [one(0)?, one(0)?, one(0)?] })).transpose()? };
         let dir = tempfile::tempdir_in(fixture.directory())?;
         let path = dir.path().join("embedding.bin");

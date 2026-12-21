@@ -1185,13 +1185,16 @@ mod tests {
                         "sharded_side": side, "bits": bits, "codebook": book,
                         "native_input": routes[0], "native_program": routes[1], "output_program": routes[2]}));
                 }
-                let geometries = [
+                let mut geometries = [
                     json!({"features": k, "input_dtype": "bf16", "max_rows": 4096}),
                     json!({"abi_version": 1, "input_features": k, "output_features": n, "bits": bits,
                         "codebook": book, "sharded_side": side, "rotation_count": 1, "max_rows": 4096,
                         "split_k_blocks": 8, "splits": k.div_ceil(1024), "ctas_per_sm": 4}),
                     json!({"features": n, "output_dtype": if is_head { "f32" } else { "bf16" }, "max_rows": 4096}),
                 ];
+                if book.starts_with("fitq_") {
+                    geometries[0]["k_order"] = json!("fitq2");
+                }
                 let pointers = [
                     vec!["input", "suh", "rotated", "input_block_scales"],
                     vec!["rotated_inputs", "payload", "input_block_scales", "partial", "output"],

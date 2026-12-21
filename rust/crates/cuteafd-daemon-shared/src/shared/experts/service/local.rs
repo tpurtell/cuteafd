@@ -708,12 +708,12 @@ fn run_empty_selection(
 }
 
 /// Device-resident ledger bytes: ordinary device allocations plus lent display carveout.
-fn device_bytes(snapshot: &cuteafd_ffi::memory_ledger::Snapshot, device: i32) -> usize {
+pub(super) fn device_bytes(snapshot: &cuteafd_ffi::memory_ledger::Snapshot, device: i32) -> usize {
     use cuteafd_ffi::memory_ledger::Space;
     snapshot.total(Space::Device, device) + snapshot.total(Space::Carveout, device)
 }
 
-fn retained_workspace(before_device: usize, after_device: usize, resident: u64,
+pub(super) fn retained_workspace(before_device: usize, after_device: usize, resident: u64,
     before_pinned: usize, after_pinned: usize) -> Result<(u64, u64)> {
     let retained = after_device.checked_sub(before_device)
         .context("worker device ledger decreased across expert loading")?;
@@ -1172,9 +1172,10 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     let programs = (|| -> Result<_> {
         if pmul_programs.is_some() { return Ok(pmul_programs); }
         // Qwen4 MoE ranks bind their programs from the linked role table.
-        let required = match experts.catalog() {
-            Some(catalog) => super::modules::requires_programs(catalog)?,
-            None => true,
+        let required = match &experts {
+            super::Experts::Catalog(catalog) => super::modules::requires_programs(catalog)?,
+            super::Experts::Qwen4Moe(_) => true,
+            super::Experts::Fitq2(_) => cuteafd_core::spark_reply::requested().can_compress(),
         };
         if required {
             let path = config.library.parent().context("native library directory")?
@@ -1196,6 +1197,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                 "Qwen4 MoE Spark ranks reply the BF16 combined sum only");
             Ok(super::modules::WarmModules::Qwen4Moe(programs.as_ref().context("Qwen4 MoE needs the linked program table")?))
         })(),
+        super::Experts::Fitq2(source) => super::modules::WarmModules::load_fitq2(&library, source, &config, programs.as_ref()),
     };
     let mut modules = match modules {
         Ok(modules) => modules,
@@ -1214,6 +1216,10 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
             match &experts {
                 super::Experts::Catalog(catalog) => load_weights(&library, catalog, &config, &mut modules, push),
                 super::Experts::Qwen4Moe(sources) => super::qwen4_moe::load(&library, sources, &config, modules.qwen4moe()?, push),
+                super::Experts::Fitq2(source) => {
+                    let prepared = modules.take_fitq2_plan()?;
+                    super::backend::load_fitq2(&library, source, &config, prepared, push)
+                }
             }
         })
     };
@@ -1511,7 +1517,10 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     ensure!(weights.len() == resident.len(), "worker loaded range differs from grouping report");
     let loaded = worker_selection.selection().clone();
     let expert_grouping = executions[owners.decode.len()].installed_grouping(loaded, worker_rank)?;
-    let is_exl3 = matches!(&experts, super::Experts::Catalog(catalog) if catalog.exl3().is_some());
+    let is_exl3 = matches!(
+        &experts,
+        super::Experts::Catalog(catalog) if catalog.exl3().is_some()
+    ) || matches!(&experts, super::Experts::Fitq2(_));
     let expected_grouping = !matches!(
         &executions[owners.decode.len()],
         super::backend::Execution::ErgoExl3(_) | super::backend::Execution::ErgoMxfp4(_)
@@ -1585,13 +1594,18 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     // be hashed and checked against the declared topology, instead of trusting a
     // hand-written value; the role comes from the same selection the loader used.
     let reconciliation_provenance = worker_reconciliation_provenance(&config);
-    let role = match experts.catalog() {
-        None => None,
-        Some(catalog) if catalog.exlr8_codec().is_some() => None,
-        Some(catalog) if catalog.exl3().is_some() => Some(config.exl3_selection(resident[0])?.role()),
-        Some(_) => Some(config.selection(resident[0])?.role()),
+    let role = match &experts {
+        super::Experts::Fitq2(_) => Some(config.exl3_selection(resident[0])?.role()),
+        super::Experts::Qwen4Moe(_) => None,
+        super::Experts::Catalog(catalog) if catalog.exlr8_codec().is_some() => None,
+        super::Experts::Catalog(catalog) if catalog.exl3().is_some() => Some(config.exl3_selection(resident[0])?.role()),
+        super::Experts::Catalog(_) => Some(config.selection(resident[0])?.role()),
     };
-    let format = experts.catalog().map_or_else(|| "Qwen4MoeFp8".to_owned(), |catalog| format!("{:?}", catalog.format()));
+    let format = match &experts {
+        super::Experts::Fitq2(source) => format!("Fitq2({})", source.family),
+        super::Experts::Qwen4Moe(_) => "Qwen4MoeFp8".to_owned(),
+        super::Experts::Catalog(catalog) => format!("{:?}", catalog.format()),
+    };
     tracing::info!(
         rank = config.rank,
         world = config.world,
@@ -1815,6 +1829,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                                 tracing::info!(target: "cuteafd::spark_memory", record = %serde_json::json!({
                                     "phase": "steady_after_first_expert_request",
                                     "worker_session_id": worker_session_id, "rank": config.rank,
+                                    "family": family, "world": config.world, "model_admission": config.model_admission,
                                     "device": worker_device_id, "allocation_id_scope": "record", "owners": views,
                                 }), "Spark expert device views (allocation IDs local to this record)");
                             }

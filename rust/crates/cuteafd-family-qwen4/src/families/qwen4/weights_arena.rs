@@ -6,7 +6,7 @@ use cuteafd_core::memory_layout::ArenaTag;
 
 pub struct Arenas<'a> {
     target: BTreeMap<i32, DeviceWeightArena<'a>>,
-    draft: Option<DeviceWeightArena<'a>>,
+    pub(super) draft: Option<DeviceWeightArena<'a>>,
 }
 
 impl<'a> Qwen4Loader<'a> {
@@ -43,7 +43,7 @@ impl<'a> Qwen4Loader<'a> {
         if device { cuteafd_loader_qwen4::families::qwen4::weight_layout::embedding_table_bytes(self.checkpoint) } else { Ok(0) }
     }
 
-    fn open_arenas(&self, layouts: Vec<(usize, cuteafd_loader_placement::serving_capacity::WeightArenaLayout)>,
+    pub(super) fn open_arenas(&self, layouts: Vec<(usize, cuteafd_loader_placement::serving_capacity::WeightArenaLayout)>,
         ranks: &[(Device<'a>, *mut c_void)]) -> Result<Self> {
         ensure!(self.arenas.is_none(), "Qwen arenas already planned");
         ensure!(!ranks.is_empty() && ranks.iter().all(|(device, _)| std::ptr::eq(device.library, self.library))
@@ -79,13 +79,19 @@ impl<'a> Qwen4Loader<'a> {
     }
 }
 
-fn admit_startup(layouts: &[(usize, cuteafd_loader_placement::serving_capacity::WeightArenaLayout)],
+pub(super) fn admit_startup(layouts: &[(usize, cuteafd_loader_placement::serving_capacity::WeightArenaLayout)],
     staging: &[usize], sm120: &[bool], available: &[usize]) -> Result<()> {
     ensure!(staging.len() == available.len() && sm120.len() == available.len(),
         "Qwen startup admission rank mismatch");
+    admit_backings(layouts.iter().map(|(rank, layout)| (*rank, layout.bytes()))
+        .chain(staging.iter().copied().enumerate().filter(|(_, bytes)| *bytes > 0)), sm120, available)
+}
+
+pub(super) fn admit_backings(backings: impl Iterator<Item = (usize, usize)>,
+    sm120: &[bool], available: &[usize]) -> Result<()> {
+    ensure!(sm120.len() == available.len(), "Qwen startup admission rank mismatch");
     let mut required = vec![0usize; available.len()];
-    for (rank, bytes) in layouts.iter().map(|(rank, layout)| (*rank, layout.bytes()))
-        .chain(staging.iter().copied().enumerate().filter(|(_, bytes)| *bytes > 0)) {
+    for (rank, bytes) in backings {
         ensure!(rank < required.len(), "Qwen startup admission owner outside ranks");
         let physical = if sm120[rank] && bytes > 1 << 20 {
             bytes.div_ceil(2 << 20).checked_mul(2 << 20).context("Qwen backing extent overflow")?
@@ -192,11 +198,7 @@ impl Qwen4Weights<'_> {
                 owner.inventory(&mut inventory, &format!("layers.{layer}.{name}"))?;
             }
             for (name, weights) in &part.core {
-                let members = match weights {
-                    super::SplitWeights::Trellis(w) => vec![("trellis", &w.payload), ("suh", &w.suh), ("svh", &w.svh)],
-                    super::SplitWeights::Fp8 { values, scales, .. } => vec![("fp8", values), ("scales", scales)],
-                };
-                for (member, owner) in members {
+                for (member, owner) in weights.members() {
                     owner.inventory(&mut inventory, &format!("layers.{layer}.{name}.{member}"))?;
                 }
             }
@@ -207,11 +209,14 @@ impl Qwen4Weights<'_> {
         }
         if let Some(mtp) = &self.mtp {
             for (name, owner) in &mtp.layer.operands { owner.inventory(&mut inventory, &format!("mtp.layer.{name}"))?; }
-            for (name, owner) in [("norm_hidden", &mtp.norm_hidden), ("norm_embed", &mtp.norm_embed),
-                ("fc_hidden", &mtp.fc_hidden), ("fc_embed", &mtp.fc_embed)] {
+            for (name, weight) in mtp.layer.split_projections() {
+                for (member, owner) in weight.members() {
+                    owner.inventory(&mut inventory, &format!("mtp.layer.{name}.{member}"))?;
+                }
+            }
+            for (name, owner) in mtp.envelope() {
                 owner.inventory(&mut inventory, &format!("mtp.{name}"))?;
             }
-            for (index, owner) in mtp.mixer.iter().enumerate() { owner.inventory(&mut inventory, &format!("mtp.mixer.{index}"))?; }
         }
         Ok(inventory.receipts)
     }

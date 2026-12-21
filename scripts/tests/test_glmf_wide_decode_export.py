@@ -2573,12 +2573,17 @@ def test_qwen4moe_program_kit_accepts_61_and_90_entry_bms_inventories(tmp_path):
             assert [row["name"] for row in doc["programs"]] == sorted(e["name"] for e in entries)
             kit_mod.verify_kit(role="coordinator", manifest_path=manifest, kit_dir=tmp_path / f"kit_compact_{total}",
                                native_lib_path=native_lib, sparkinfer_lock_path=lock_path)
+    norm = make_core_entry(kit_mod.MTP_NORM)
+    norm_live = make_core_entry(f"{kit_mod.MTP_NORM}_live", live=True)
     compact_90 = entries_90 + compact_exact + compact_live
+    for entries in (entries_61 + compact_exact + [norm], compact_90 + [norm, norm_live]):
+        kit_mod.extract_manifest_qwen4moe({"programs": entries + routed_entries}, "coordinator")
     for partial in (
         entries_61 + [e for e in compact_exact if e["name"] != "qwen4moe_attn_pack"],
         [e for e in compact_90 if e["name"] != "qwen4moe_shared_gate_live"],
         [e for e in compact_90 if e["name"] != "qwen4moe_gdn_projected_m4096"],
         entries_90 + compact_exact,
+        compact_90 + [norm], compact_90 + [norm_live], entries_61 + [norm],
     ):
         with pytest.raises(ValueError, match="incomplete SM120 core inventory"):
             kit_mod.extract_manifest_qwen4moe({"programs": partial + routed_entries}, "coordinator")
@@ -2649,6 +2654,13 @@ def test_qwen4moe_compact_core_seams_export_only_on_pins_that_offer_them(exporte
         if row[1].removesuffix("_live") in {n.removeprefix("qwen4moe_") for n in kit_mod.LIVE_COMPACT_CORE_BASES}:
             assert row[3]["live_rows"] and row[4]() == (f"qwen4moe_{row[1].removesuffix('_live')}", True)
 
+    compact_inv[kit_mod.MTP_NORM] = (4096, None)
+    split = exporter.qwen4moe_work(("qwen4moe",), 120)
+    q4m_live.append_live_work(split, ctx)
+    assert [row[4]() for row in split if row[1].startswith("mtp_norm")] == [
+        (kit_mod.MTP_NORM, False), (kit_mod.MTP_NORM, True)
+    ]
+
     # A compact-capable pin whose compact inventory drops a seam fails closed.
     core_mod.program_inventory = lambda *, include_compact=False, index_tail: dict(base_inv)
     with pytest.raises(ValueError, match="incomplete inventory"):
@@ -2685,7 +2697,7 @@ def test_qwen4moe_fp8_compact_native_projections_match_the_engine_abi(exporter):
     shapes = set(exporter.QWEN4MOE_FP8_CORE_SHAPES)
     # The engine's keep-list (families/qwen4/core.rs compact_core_shape): H2048, GDN conv 8192,
     # value 4096, attention 16x256 with the gate in q, KV 2x256, index (4+1)x128, shared I512.
-    assert shapes == {(8192, 2048), (4096, 2048), (2048, 4096), (512, 2048), (640, 2048), (2048, 512)}
+    assert shapes == {(2048, 2048), (8192, 2048), (4096, 2048), (2048, 4096), (512, 2048), (640, 2048), (2048, 512)}
     assert exporter.QWEN4MOE_FP8_HEAD_SHAPE == (248320, 2048)
     assert all(n % 128 == 0 and k % 128 == 0 for n, k in shapes | {exporter.QWEN4MOE_FP8_HEAD_SHAPE})
 
@@ -2693,7 +2705,7 @@ def test_qwen4moe_fp8_compact_native_projections_match_the_engine_abi(exporter):
     names = {f"{family}_{suffix}": (op, params, build) for family, suffix, op, params, build in work}
     expected = {f"native_attention_n{n}_k{k}_m{rows}" for n, k in shapes for rows in (64, 4096)}
     expected.add("native_attention_n248320_k2048_m64_f32")
-    assert set(names) == expected and len(work) == 13
+    assert set(names) == expected and len(work) == 15
     for name, (op, params, build) in names.items():
         n, k, rows = (int(part[1:]) for part in name.removeprefix("native_attention_").split("_")[:3])
         assert op == "attention_projection" and params == {"max_rows": rows}
@@ -2850,8 +2862,8 @@ print(json.dumps({
     assert payload["cuda_initialized"] is False
     assert payload["q4_live_bms"] == []
     assert payload["q4m_live_bms"] == []
-    assert payload["q4m_total"] == 64 + 7  # the pinned fork's MC compact-core seams (#610)
-    assert payload["q4m_live_total"] == 29 + 6  # and their six live decode twins
+    assert payload["q4m_total"] == 64 + 8  # the pinned fork's MC compact-core + MTP norm seams (#610, #1080)
+    assert payload["q4m_live_total"] == 29 + 7  # and their seven live decode twins
     bms = payload["bms"]
     expected = {}
     for tag, fmt in (("i4m", "i4m"), ("i8_i4m", "i8:i4m")):

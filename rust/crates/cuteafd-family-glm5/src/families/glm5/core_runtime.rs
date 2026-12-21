@@ -1206,10 +1206,11 @@ mod tests {
         let (k, n) = (256usize, 256usize);
         let splits = k.div_ceil(1024);
 
-        let mk_input = |live: bool| {
+        let mk_input = |live: bool, fitq: bool| {
             let mut ptrs = vec!["input", "suh", "rotated", "input_block_scales"];
             if live { ptrs.push("live_rows_ptr"); }
             let mut geom = json!({"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096});
+            if fitq { geom["k_order"] = json!("fitq2"); }
             if live { geom["live_rows"] = json!(true); }
             json!({"name": if live { "dense_trellis_k6_in_live" } else { "dense_trellis_k6_in" },
                 "capacity_rows": 4096,
@@ -1245,6 +1246,7 @@ mod tests {
         };
 
         for (codebook, bits, side) in [("mcg", 6usize, 1usize), ("mul1", 6, 2), ("fitq_q4k6", 6, 1), ("fitq_q4k6", 6, 2)] {
+            let fitq = codebook.starts_with("fitq_");
             let stem = format!("wide_{codebook}_s{side}");
             let policy = json!({
                 "shape": stem, "input_features": k, "output_features": n, "sharded_side": side,
@@ -1252,8 +1254,8 @@ mod tests {
                 "output_program": "out",
             });
             let full_entries = vec![
-                mk_input(false), mk_core(&stem, side, bits, codebook, false, 4096), mk_output(false),
-                mk_input(true), mk_core(&stem, side, bits, codebook, true, 64), mk_output(true),
+                mk_input(false, fitq), mk_core(&stem, side, bits, codebook, false, 4096), mk_output(false),
+                mk_input(true, fitq), mk_core(&stem, side, bits, codebook, true, 64), mk_output(true),
             ];
             fixture.register_programs(&library, &full_entries)?;
             let programs = library.programs()?.with_manifest_value(json!({
@@ -1300,20 +1302,20 @@ mod tests {
             // Fail closed on narrow 32-row twin, malformed 128-row twin, and missing core_live / out_live.
             for (label, bad_entries, needle) in [
                 ("narrow_32", vec![
-                    mk_input(false), mk_core(&stem, side, bits, codebook, false, 4096), mk_output(false),
-                    mk_input(true), mk_core(&stem, side, bits, codebook, true, 32), mk_output(true),
+                    mk_input(false, fitq), mk_core(&stem, side, bits, codebook, false, 4096), mk_output(false),
+                    mk_input(true, fitq), mk_core(&stem, side, bits, codebook, true, 32), mk_output(true),
                 ], "32 below required bucket 128"),
                 ("malformed_128", vec![
-                    mk_input(false), mk_core(&stem, side, bits, codebook, false, 4096), mk_output(false),
-                    mk_input(true), mk_core(&stem, side, bits, codebook, true, 128), mk_output(true),
+                    mk_input(false, fitq), mk_core(&stem, side, bits, codebook, false, 4096), mk_output(false),
+                    mk_input(true, fitq), mk_core(&stem, side, bits, codebook, true, 128), mk_output(true),
                 ], "ABI mismatch"),
                 ("missing_core_live", vec![
-                    mk_input(false), mk_core(&stem, side, bits, codebook, false, 4096), mk_output(false),
-                    mk_input(true), mk_output(true),
+                    mk_input(false, fitq), mk_core(&stem, side, bits, codebook, false, 4096), mk_output(false),
+                    mk_input(true, fitq), mk_output(true),
                 ], &format!("dense_trellis_k6_{stem}_live")),
                 ("missing_out_live", vec![
-                    mk_input(false), mk_core(&stem, side, bits, codebook, false, 4096), mk_output(false),
-                    mk_input(true), mk_core(&stem, side, bits, codebook, true, 64),
+                    mk_input(false, fitq), mk_core(&stem, side, bits, codebook, false, 4096), mk_output(false),
+                    mk_input(true, fitq), mk_core(&stem, side, bits, codebook, true, 64),
                 ], "dense_trellis_k6_out_live"),
             ] {
                 fixture.register_programs(&library, &bad_entries)?;

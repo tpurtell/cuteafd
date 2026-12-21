@@ -122,6 +122,7 @@ pub fn fp8_arena_names(stem: &str) -> [String; 2] {
 struct Requests<'a> {
     by_name: &'a HashMap<&'a str, &'a CheckpointTensor>,
     core: &'a BTreeMap<String, CoreProjection>,
+    fitq: &'a [cuteafd_loader_placement::formats::fitq2::DenseProjectionStaging],
     fp8: &'a BTreeMap<String, [usize; 2]>,
     /// One GPU's half of every split site ([`head_split`]): the whole geometry and the rank.
     half: Option<(&'a Qwen4Config, usize)>,
@@ -174,6 +175,10 @@ impl<'a> Requests<'a> {
     /// A split keep-list projection's owners (a compact view's trellis, or fp8-compact's
     /// E4M3 values and block scales); false when `stem` is BF16 here.
     fn split(&mut self, stem: &str) -> Result<bool> {
+        if let Some(plan) = self.fitq.iter().find(|p| p.stem == stem) {
+            self.tensors.extend(plan.arena_regions());
+            return Ok(true);
+        }
         if let Some(projection) = self.core.get(stem) {
             self.tensors.extend(compact_weight(projection)?.arena_tensors(stem)?);
             return Ok(true);
@@ -276,12 +281,22 @@ impl Requests<'_> {
     fn mtp(&mut self, cfg: &Qwen4Config, fp8: bool) -> Result<WeightArenaLayout> {
         ensure!(cfg.mtp_layers == 1, "Qwen arena requires one MTP layer");
         self.layer(cfg, "mtp.layers.0", Qwen4Attention::Full, false, fp8)?;
-        for name in ["pre_fc_norm_hidden", "pre_fc_norm_embedding", "fc_hidden", "fc_embedding"] {
+        for name in ["pre_fc_norm_hidden", "pre_fc_norm_embedding"] {
+            self.one(format!("mtp.{name}.weight"), false)?;
+        }
+        for name in ["fc_hidden", "fc_embedding"] {
+            if self.split(&format!("mtp.{name}"))? { continue; }
             self.one(format!("mtp.{name}.weight"), false)?;
         }
         self.hc("mtp.hyper_connection_mixer", false)?;
         WeightArenaLayout::new("qwen4/mtp/rank0", std::mem::take(&mut self.tensors))
     }
+}
+
+/// FITQ exact records are addressed by logical name but stored under opaque part IDs.
+pub(super) fn native_mtp_arena(cfg: &Qwen4Config, by_name: &HashMap<&str, &CheckpointTensor>,
+    fp8: &BTreeMap<String, [usize; 2]>, fitq: &[cuteafd_loader_placement::formats::fitq2::DenseProjectionStaging]) -> Result<WeightArenaLayout> {
+    Requests { fitq, by_name, core: &BTreeMap::new(), fp8, half: None, tensors: Vec::new() }.mtp(cfg, false)
 }
 
 /// Precomputed per-layer and fixed coordinator tensor requests shared across
@@ -304,19 +319,20 @@ impl CoordinatorArenaPlan {
             checkpoint.tensors.iter().map(|t| (t.meta.name.as_str(), t)).collect();
         let core = compact_core(checkpoint, cfg)?;
         let fp8 = fp8_core(checkpoint, cfg)?;
-        let mut prefix = Requests { by_name: &by_name, core: &core, fp8: &fp8, half: None, tensors: Vec::new() };
+        let mut prefix = Requests { fitq: &[], by_name: &by_name, core: &core, fp8: &fp8, half: None, tensors: Vec::new() };
         prefix.head(cfg, selected.fp8_head)?;
         prefix.hc(&format!("{PREFIX}hyper_connection_mixer"), false)?;
         if embedding_bytes > 0 { prefix.tensors.push(("embedding.table".into(), embedding_bytes)); }
         let mut layers = Vec::with_capacity(cfg.layers);
         for layer in 0..cfg.layers {
-            let mut req = Requests { by_name: &by_name, core: &core, fp8: &fp8, half: None, tensors: Vec::new() };
+            let mut req = Requests { fitq: &[], by_name: &by_name, core: &core, fp8: &fp8, half: None, tensors: Vec::new() };
             req.layer(cfg, &format!("{PREFIX}layers.{layer}"), cfg.attention[layer],
                 cfg.ple_layers.contains(&layer), selected.fp8_projections)?;
             layers.push(req.tensors);
         }
         let mtp = if mtp {
-            let mut req = Requests { by_name: &by_name, core: &core, fp8: &fp8, half: None, tensors: Vec::new() };
+            let core = super::core::compact_mtp_projections(cfg, checkpoint, &core)?;
+            let mut req = Requests { fitq: &[], by_name: &by_name, core: &core, fp8: &fp8, half: None, tensors: Vec::new() };
             Some(req.mtp(cfg, selected.fp8_projections)?)
         } else { None };
         Ok(Self { rank0_prefix: prefix.tensors, layers, mtp })
@@ -357,7 +373,7 @@ pub fn coordinator_arenas(checkpoint: &Checkpoint, cfg: &Qwen4Config, owners: &[
     let fp8 = fp8_core(checkpoint, cfg)?;
     let mut out = Vec::new();
     for rank in 0..ranks {
-        let mut requests = Requests { by_name: &by_name, core: &core, fp8: &fp8, half: None, tensors: Vec::new() };
+        let mut requests = Requests { fitq: &[], by_name: &by_name, core: &core, fp8: &fp8, half: None, tensors: Vec::new() };
         if rank == 0 {
             requests.head(cfg, selected.fp8_head)?;
             requests.hc(&format!("{PREFIX}hyper_connection_mixer"), false)?;
@@ -372,7 +388,8 @@ pub fn coordinator_arenas(checkpoint: &Checkpoint, cfg: &Qwen4Config, owners: &[
         }
     }
     if mtp {
-        let mut requests = Requests { by_name: &by_name, core: &core, fp8: &fp8, half: None, tensors: Vec::new() };
+        let core = super::core::compact_mtp_projections(cfg, checkpoint, &core)?;
+        let mut requests = Requests { fitq: &[], by_name: &by_name, core: &core, fp8: &fp8, half: None, tensors: Vec::new() };
         out.push((0, requests.mtp(cfg, selected.fp8_projections)?));
     }
     Ok(out)
@@ -388,7 +405,7 @@ pub fn head_split_arenas(checkpoint: &Checkpoint, cfg: &Qwen4Config, layers: usi
     let half = cfg.tp2_half()?;
     let by_name: HashMap<&str, &CheckpointTensor> = checkpoint.tensors.iter().map(|t| (t.meta.name.as_str(), t)).collect();
     let (core, fp8) = (BTreeMap::new(), BTreeMap::new());
-    let requests = |rank: Option<usize>| Requests { by_name: &by_name, core: &core, fp8: &fp8, half: rank.map(|rank| (cfg, rank)),
+    let requests = |rank: Option<usize>| Requests { fitq: &[], by_name: &by_name, core: &core, fp8: &fp8, half: rank.map(|rank| (cfg, rank)),
         tensors: Vec::new() };
     let mut out = Vec::new();
     for rank in 0..head_split::RANKS {

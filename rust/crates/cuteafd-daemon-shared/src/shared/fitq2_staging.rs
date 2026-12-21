@@ -226,13 +226,13 @@ impl ViewCoverage {
 /// immediately on upload and requiring complete `[0..view_bytes)` coverage on finalization.
 pub struct DeviceWeightArenaSink<'a> {
     device: Device<'a>,
-    arena: &'a DeviceWeightArena<'a>,
+    arena_id: String,
     views: BTreeMap<String, Allocation<'a>>,
     coverage: BTreeMap<String, ViewCoverage>,
 }
 
 impl<'a> DeviceWeightArenaSink<'a> {
-    pub fn new(device: Device<'a>, arena: &'a DeviceWeightArena<'a>) -> Result<Self> {
+    pub fn new(device: Device<'a>, arena: &DeviceWeightArena<'a>) -> Result<Self> {
         let mut views = BTreeMap::new();
         for (name, view) in arena.layout().views() {
             let alloc = arena.view(name, view.bytes())?;
@@ -246,7 +246,7 @@ impl<'a> DeviceWeightArenaSink<'a> {
         }
         Ok(Self {
             device,
-            arena,
+            arena_id: arena.layout().id().into(),
             views,
             coverage: BTreeMap::new(),
         })
@@ -256,7 +256,7 @@ impl<'a> DeviceWeightArenaSink<'a> {
         let alloc = self
             .views
             .get(view_name)
-            .with_context(|| format!("{} lacks view {view_name}", self.arena.layout().id()))?;
+            .with_context(|| format!("{} lacks view {view_name}", self.arena_id))?;
         let end = offset
             .checked_add(len)
             .context("FITQ 2.0 device view offset overflow")?;
@@ -295,18 +295,21 @@ impl<'a> DeviceWeightArenaSink<'a> {
         Ok(())
     }
 
-    /// Verify every view has complete non-overlapping `[0..view.bytes())` coverage
-    /// and return the owned immutable views.
+    /// Verify complete non-overlapping coverage of every **retained** view and
+    /// return those immutable views. A filtered sink cannot certify the rest
+    /// of a combined arena. Its caller must fill and check the excluded views
+    /// before publishing the weight set.
     pub fn into_allocations(self) -> Result<BTreeMap<String, Allocation<'a>>> {
-        for (name, view) in self.arena.layout().views() {
+        for (name, alloc) in &self.views {
+            let bytes = alloc.buffer.bytes;
             let cov = self.coverage.get(name);
-            let complete = cov.is_some_and(|c| c.is_complete(view.bytes()))
-                || (view.bytes() == 0 && cov.is_none());
+            let complete = cov.is_some_and(|c| c.is_complete(bytes))
+                || (bytes == 0 && cov.is_none());
             ensure!(
                 complete,
                 "{name}: incomplete FITQ 2.0 device upload ({} of {} bytes covered)",
                 cov.map_or(0, ViewCoverage::covered_bytes),
-                view.bytes()
+                bytes
             );
         }
         Ok(self.views)
@@ -341,7 +344,7 @@ impl Fitq2ArenaSink for DeviceWeightArenaSink<'_> {
         let view_bytes = self
             .views
             .get(view_name)
-            .with_context(|| format!("{} lacks view {view_name}", self.arena.layout().id()))?
+            .with_context(|| format!("{} lacks view {view_name}", self.arena_id))?
             .buffer
             .bytes;
         self.coverage
@@ -789,7 +792,7 @@ pub fn stage_dense_projections(
 pub fn stage_dense_projections_to_device_arena<'a>(
     device: Device<'a>,
     snapshot: &Path,
-    arena: &'a DeviceWeightArena<'a>,
+    arena: &DeviceWeightArena<'a>,
     plans: &[DenseProjectionStaging],
 ) -> Result<(BTreeMap<String, CoreWeights<'a>>, StagingStats)> {
     let mut sink = DeviceWeightArenaSink::new(device, arena)?;
@@ -798,6 +801,25 @@ pub fn stage_dense_projections_to_device_arena<'a>(
     let out = take_dense_weights(plans, &mut allocations)?;
     ensure!(allocations.is_empty(), "unexpected FITQ dense arena views");
     Ok((out, stats))
+}
+
+/// Stage only the named trellis views of an arena whose remaining operands
+/// are populated by the family's exact-tensor packer. All selected views must
+/// be fully covered, just as for a standalone dense arena.
+pub fn stage_dense_in_combined_arena<'a>(
+    device: Device<'a>,
+    snapshot: &Path,
+    arena: &DeviceWeightArena<'a>,
+    plans: &[DenseProjectionStaging],
+) -> Result<(BTreeMap<String, CoreWeights<'a>>, StagingStats)> {
+    let mut sink = DeviceWeightArenaSink::new(device, arena)?;
+    let names = plans.iter().flat_map(DenseProjectionStaging::arena_regions)
+        .map(|(name, _)| name).collect::<std::collections::BTreeSet<_>>();
+    sink.views.retain(|name, _| names.contains(name));
+    ensure!(sink.views.len() == names.len(), "missing combined FITQ dense views");
+    let stats = stage_dense_projections(snapshot, plans, &mut sink)?;
+    let mut allocations = sink.into_allocations()?;
+    Ok((take_dense_weights(plans, &mut allocations)?, stats))
 }
 
 /// Consume just the trellis views after a combined dense and exact staging pass.
@@ -1072,7 +1094,7 @@ impl<'a> StagedRoutedLayer<'a> {
 pub fn stage_routed_layer_to_device_arena<'a>(
     device: Device<'a>,
     snapshot: &Path,
-    arena: &'a DeviceWeightArena<'a>,
+    arena: &DeviceWeightArena<'a>,
     plan: &RoutedLayerStaging,
 ) -> Result<StagedRoutedLayer<'a>> {
     let mut sink = DeviceWeightArenaSink::new(device, arena)?;

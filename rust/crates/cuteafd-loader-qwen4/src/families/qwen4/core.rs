@@ -1,7 +1,7 @@
 //! The Qwen4-35B-A3B MC core keep-list (#607 contract section 5.4): the dense projections an
 //! MC quant's compact views (`k8-compact`, `k6-compact`) store as EXL3 trellis. Everything
 //! else (GDN `in_proj_a`/`in_proj_b`, the shared-expert gate, the router, hyper-connections,
-//! norms, conv, `A_log`/`dt_bias`, PLE projections, the vision tower and the MTP dense core)
+//! norms, conv, `A_log`/`dt_bias`, PLE projections and the vision tower)
 //! stays BF16 in every view.
 use super::{Qwen4Attention, Qwen4Config};
 use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
@@ -25,6 +25,11 @@ pub fn compact_core_shape(cfg: &Qwen4Config, stem: &str) -> Option<[usize; 2]> {
     let (layer, name) = rest.split_once('.')?;
     let layer: usize = layer.parse().ok()?;
     let attention = *cfg.attention.get(layer)?;
+    layer_projection_shape(cfg, attention, name)
+}
+
+fn layer_projection_shape(cfg: &Qwen4Config, attention: Qwen4Attention, name: &str) -> Option<[usize; 2]> {
+    let h = cfg.hidden;
     let shared = cfg.shared_intermediate;
     Some(match (attention, name) {
         (_, "mlp.shared_expert.gate_proj" | "mlp.shared_expert.up_proj") => [shared, h],
@@ -38,6 +43,44 @@ pub fn compact_core_shape(cfg: &Qwen4Config, stem: &str) -> Option<[usize; 2]> {
         (Qwen4Attention::Full, "self_attn.o_proj") => [h, cfg.heads * cfg.head_dim],
         _ => return None,
     })
+}
+
+/// Bundled drafter projections are independent of the target keep-list. Older MC
+/// packages leave all of these in BF16, even in the compact views.
+pub fn mtp_expected(cfg: &Qwen4Config) -> BTreeMap<String, Vec<usize>> {
+    let mut shapes = BTreeMap::new();
+    for name in ["fc_embedding", "fc_hidden"] {
+        shapes.insert(format!("mtp.{name}.weight"), vec![cfg.hidden, cfg.hidden]);
+    }
+    for leaf in ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+        "self_attn.indexer.index_qk_proj", "mlp.shared_expert.gate_proj",
+        "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj"] {
+        let shape = layer_projection_shape(cfg, Qwen4Attention::Full, leaf).expect("MTP projection");
+        shapes.insert(format!("mtp.layers.0.{leaf}.weight"), shape.to_vec());
+    }
+    shapes
+}
+
+/// Read only the draft core when it is active. Do not include draft experts or
+/// cause a target-only open to touch a private MTP shard.
+pub fn compact_mtp_projections(cfg: &Qwen4Config, checkpoint: &Checkpoint, target: &BTreeMap<String, CoreProjection>)
+    -> Result<BTreeMap<String, CoreProjection>> {
+    let Some(head) = target.get("lm_head") else { return Ok(BTreeMap::new()) };
+    let expected = mtp_expected(cfg);
+    let projections = read_projections(checkpoint, &expected,
+        |name| name.starts_with("mtp.") && !name.contains(".experts."),
+        |stem| expected.contains_key(&format!("{stem}.weight")).then_some(CoreContract {
+            family: "Qwen4 MoE MTP", widths: COMPACT_CORE_WIDTHS, split: CoreSplit::Whole,
+            padded_outputs: false, view_varying: true,
+        }))?;
+    if !projections.is_empty() {
+        ensure!(projections.len() == expected.len(), "incomplete Qwen4 MoE MTP trellis core");
+        for (stem, projection) in &projections {
+            ensure!(projection.codebook == head.codebook,
+                "{stem}: MTP core codebook differs from the target core");
+        }
+    }
+    Ok(projections)
 }
 
 /// Every keep-list projection, `{stem}.weight` to its logical `[out, in]` shape.

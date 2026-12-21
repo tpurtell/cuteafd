@@ -546,30 +546,12 @@ fn glmf_fitq2_auto_selects_only_the_admitted_prefix_and_suffix() -> Result<()> {
 #[test]
 fn glmf_fitq2_routed_lane_receipts() -> Result<()> {
     use crate::shared::experts::rtx::{RtxExpertLayer, exl3::fitq2::fixture::write_rtx_package};
-    use cuteafd_core::{Exl3RowPolicy, ExpertGeometry};
+    use cuteafd_core::ExpertGeometry;
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
     use cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS;
     use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
-    use sha2::{Digest, Sha256};
 
-    // The native process geometry is global. Keep this CPU fixture isolated.
-    const CHILD: &str = "CUTEAFD_GLMF_FITQ2_RECEIPTS_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe()?)
-            .args([
-                "--exact",
-                "families::glm5_flash::fitq2::admission_tests::glmf_fitq2_routed_lane_receipts",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .output()?;
-        ensure!(
-            output.status.success()
-                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
-            "GLM Flash receipt fixture: {}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+    if receipt_child("glmf_fitq2_routed_lane_receipts")? {
         return Ok(());
     }
     let geometry = ExpertGeometry::GLM5_FLASH;
@@ -600,49 +582,7 @@ fn glmf_fitq2_routed_lane_receipts() -> Result<()> {
         "fp32",
         false,
     )?;
-    // Each capacity has its own CPU module with a fixed ABI. Only device
-    // extents are retained. No kernel runs or installed exports are used.
-    let lock: serde_json::Value = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../third_party/sparkinfer.lock.json"
-    )))?;
-    let mut modules = Vec::new();
-    for capacity in Exl3RowPolicy::for_geometry(geometry).capacities(128)? {
-        let path = package.path().join(format!("m{capacity}"));
-        let manifest = path.join("v41_exl3.json");
-        let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
-        let lut = [0u8; 4096];
-        std::fs::write(path.join("trellis_lut.bin"), lut)?;
-        doc["trellis_lut"]["sha256"] = format!("{:x}", Sha256::digest(lut)).into();
-        doc["sparkinfer_revision"] = lock["revision"].clone();
-        doc["direct"] = true.into();
-        std::fs::write(manifest, serde_json::to_vec(&doc)?)?;
-        let module = Fixture::build_for_tests()?;
-        let handle = module.load()?;
-        module.configure_exl3(
-            &handle,
-            &[
-                2,
-                geometry.hidden,
-                geometry.intermediate / 2,
-                geometry.experts,
-                capacity,
-                geometry.topk,
-                2,
-                1,
-                1,
-                2,
-                1,
-                FITQ_FQ_TIERS[0] as u32,
-                FITQ_FQ_TIERS[1] as u32,
-                0,
-                0,
-                4,
-            ],
-        )?;
-        std::os::unix::fs::symlink(module.module_path(), path.join("libcuteafd_exl3.so"))?;
-        modules.push(handle);
-    }
+    let _modules = cpu_modules(package.path(), 128, 4)?;
     let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
     input.spark_ranks = 0;
     input.prefill_lanes = 1;
@@ -671,6 +611,196 @@ fn glmf_fitq2_routed_lane_receipts() -> Result<()> {
         assert_eq!(lane.layers(), [42, 44]);
     }
     drop(lanes);
+    assert_eq!(fixture.device_free_mismatch(&library)?.0, 0);
+    Ok(())
+}
+
+fn receipt_child(test: &str) -> Result<bool> {
+    // The native process geometry is global. Keep this CPU fixture isolated.
+    const CHILD: &str = "CUTEAFD_GLMF_FITQ2_RECEIPTS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                &format!("families::glm5_flash::fitq2::admission_tests::{test}"),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()?;
+        ensure!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+            "GLM Flash receipt fixture: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn cpu_modules(
+    package: &Path,
+    rows: usize,
+    element_bytes: u32,
+) -> Result<Vec<cuteafd_ffi::NativeLibrary>> {
+    use cuteafd_core::{Exl3RowPolicy, ExpertGeometry};
+    use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+    use cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS;
+    use sha2::{Digest, Sha256};
+    let geometry = ExpertGeometry::GLM5_FLASH;
+    // Each capacity has its own CPU module with a fixed ABI. Only device
+    // extents are retained. No kernel runs or installed exports are used.
+    let lock: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../third_party/sparkinfer.lock.json"
+    )))?;
+    let mut modules = Vec::new();
+    for capacity in Exl3RowPolicy::for_geometry(geometry).capacities(rows)? {
+        let path = package.join(format!("m{capacity}"));
+        let manifest = path.join("v41_exl3.json");
+        let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
+        let lut = [0u8; 4096];
+        std::fs::write(path.join("trellis_lut.bin"), lut)?;
+        doc["trellis_lut"]["sha256"] = format!("{:x}", Sha256::digest(lut)).into();
+        doc["sparkinfer_revision"] = lock["revision"].clone();
+        doc["direct"] = true.into();
+        std::fs::write(manifest, serde_json::to_vec(&doc)?)?;
+        let module = Fixture::build_for_tests()?;
+        let handle = module.load()?;
+        module.configure_exl3(
+            &handle,
+            &[
+                2,
+                geometry.hidden,
+                geometry.intermediate / 2,
+                geometry.experts,
+                capacity,
+                geometry.topk,
+                2,
+                1,
+                1,
+                2,
+                1,
+                FITQ_FQ_TIERS[0] as u32,
+                FITQ_FQ_TIERS[1] as u32,
+                0,
+                0,
+                element_bytes,
+            ],
+        )?;
+        std::os::unix::fs::symlink(module.module_path(), path.join("libcuteafd_exl3.so"))?;
+        modules.push(handle);
+    }
+    Ok(modules)
+}
+
+#[test]
+fn glmf_fitq2_spark_worker_mount() -> Result<()> {
+    use crate::shared::{
+        experts::service::glmf_fitq2::mount, placement::fitq2_fixture::write_spark_fitq2_package,
+    };
+    use cuteafd_core::ExpertGeometry;
+    use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+    use cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS;
+    use cuteafd_loader_placement::{formats::fitq2::ExpertTileOrder, placement::Onboard};
+    use cuteafd_transport::{expert::SparkWorld, worker_selection::WorkerSelection};
+    if receipt_child("glmf_fitq2_spark_worker_mount")? {
+        return Ok(());
+    }
+    let geometry = ExpertGeometry::GLM5_FLASH;
+    cuteafd_core::set_expert_geometry(geometry).map_err(|_| anyhow::anyhow!("geometry set"))?;
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.extent_only(&library)?;
+    fixture.strict_device_free(&library, true)?;
+    fixture.configure_memory(&library, 0, 96 << 30)?;
+    let device = Device {
+        library: &library,
+        id: 0,
+    };
+    let dir = tempfile::tempdir_in(fixture.directory())?;
+    checkpoint_with_routed(dir.path(), [42, 44])?;
+    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+    let package = tempfile::tempdir_in(fixture.directory())?;
+    let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(256)?;
+    write_spark_fitq2_package(
+        package.path(),
+        geometry,
+        2,
+        1,
+        FITQ_FQ_TIERS,
+        ExpertTileOrder::InputMajor,
+        &capacities,
+        "bf16",
+        None,
+        None,
+    )?;
+    let _modules = cpu_modules(package.path(), 256, 2)?;
+    let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
+    input.spark_ranks = 2;
+    input.onboard = Onboard::Layers(0);
+    input.prefill_lanes = 2;
+    input.prefill_rows = 256;
+    input.drafter_bytes = 0;
+    input.drafter_weights.0 = 0;
+    input.expert_workspace = 0;
+    input.tp2_workspace = [0; 2];
+    let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30)
+        .with_spark_capacities(vec![96 << 30; 2]);
+    let (_, _, admission) = admit_split(
+        &view,
+        input,
+        188,
+        &[1, 0],
+        None,
+        &[package.path(); 2],
+        Policy::Exact,
+        process,
+    )?;
+    let selection = admission.selection_for_test();
+    let model = selection.model().unwrap();
+    let world = SparkWorld::canonical(2)?;
+    let load = |selected: &WorkerSelection, budget| {
+        mount(device, &view, selected, world, 1, package.path(), budget)
+    };
+    let allocations = || -> Result<usize> { Ok(fixture.events()?.matches('D').count()) };
+    let initial = allocations()?;
+    let bad = WorkerSelection::new(selection.identity().clone(), &[42])?
+        .with_model(model.clone())?
+        .with_fitq_prefill(Policy::Exact);
+    assert!(
+        load(&bad, 96 << 30)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("suffix")
+    );
+    assert!(load(selection, admission.admitted().1[1].resident_bytes as usize).is_err());
+    assert!(
+        load(selection, 96 << 30)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("SM121")
+    );
+    fixture.configure_device_identity(&library, 48, 12, 1, "fixture")?;
+    fixture.configure_memory(&library, 0, 1 << 30)?;
+    assert!(
+        load(selection, 96 << 30)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("available")
+    );
+    fixture.configure_memory(&library, 0, 96 << 30)?;
+    assert_eq!(allocations()?, initial);
+    let mounted = load(selection, 96 << 30)?;
+    assert_eq!(mounted.assignment, admission.admitted().1[1]);
+    assert_eq!(mounted.workspace, admission.execution_owners().unwrap()[1]);
+    assert_eq!(mounted.workers.len(), model.executions.owners().count());
+    drop(mounted);
     assert_eq!(fixture.device_free_mismatch(&library)?.0, 0);
     Ok(())
 }

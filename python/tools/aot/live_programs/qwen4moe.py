@@ -9,7 +9,7 @@ import sys
 from live_programs import LiveExportContext
 
 # The compact core's row-generic stages; `gdn_projected_m{64,128}` twin like `gdn_m{64,128}`.
-COMPACT_ROW_STAGES = {"attn_pack", "attn_gate", "shared_act", "shared_gate"}
+COMPACT_ROW_STAGES = {"attn_pack", "attn_gate", "shared_act", "shared_gate", "mtp_norm"}
 
 
 def accepts_compact(program_inventory) -> bool:

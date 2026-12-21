@@ -223,7 +223,8 @@ fn validated_core_records<'a>(
     manifest: &'a Manifest,
     include_mtp: bool,
 ) -> Result<(u32, Vec<(String, [usize; 2], &'a Record)>)> {
-    let expected = core::expected(cfg, include_mtp);
+    let form = if include_mtp { Some(core::MtpLinear::in_fitq2(manifest)?) } else { None };
+    let expected = core::expected(cfg, form);
     let mut single_marker: Option<u32> = None;
     let mut validated = Vec::with_capacity(expected.len());
     for (name, shape) in expected {
@@ -326,9 +327,10 @@ pub fn core_projections(
 /// FITQ 2.0, excluding the compact core keep-list and routed/MTP experts.
 fn expected_exact_contract(
     cfg: &NemoChonkConfig,
-    has_mtp: bool,
+    mtp: Option<core::MtpLinear>,
     has_vision: bool,
 ) -> BTreeMap<String, (DType, Vec<usize>)> {
+    let has_mtp = mtp.is_some();
     let mut map = BTreeMap::new();
     let d = cfg.dim;
     let v = cfg.vocab_size;
@@ -420,7 +422,10 @@ fn expected_exact_contract(
     if has_mtp {
         if let Some(mtp_cfg) = &cfg.mtp {
             let idx = &mtp_cfg.dsa;
-            map.insert("mtp_linear.weight".into(), (DType::Bf16, vec![d, 2 * d]));
+            if mtp == Some(core::MtpLinear::Bf16) {
+                // Legacy packages (before #1079) keep the MTP envelope projection plain BF16.
+                map.insert("mtp_linear.weight".into(), (DType::Bf16, vec![d, 2 * d]));
+            }
             map.insert("mtp_norm.weight".into(), (DType::Bf16, vec![d]));
             map.insert("mtp_norm_e.weight".into(), (DType::Bf16, vec![d]));
             map.insert("mtp_norm_h.weight".into(), (DType::Bf16, vec![d]));
@@ -599,6 +604,11 @@ impl Fitq2Catalog {
         };
 
         let has_mtp = cfg.mtp.is_some() && manifest.records.contains_key("mtp_linear.weight");
+        core::refuse_drafter_without_envelope(
+            cfg,
+            has_mtp,
+            manifest.records.keys().map(String::as_str),
+        )?;
         let has_vision =
             cfg.vision.is_some() && manifest.records.contains_key("vision_encoder.patch_conv.weight");
 
@@ -678,7 +688,8 @@ impl Fitq2Catalog {
 
         // 3. Validate exact native tensors (embeddings, norms, GDP conv/decay, DSA indexer,
         //    routers, latent projections, MTP non-core, optional Pixtral vision).
-        let exact_contract = expected_exact_contract(cfg, has_mtp, has_vision);
+        let mtp_form = if has_mtp { Some(core::MtpLinear::in_fitq2(manifest)?) } else { None };
+        let exact_contract = expected_exact_contract(cfg, mtp_form, has_vision);
         let mut exact_tensors = Vec::with_capacity(exact_contract.len());
         let mut exact_headers = Vec::with_capacity(exact_contract.len());
         let mut exact_shards = BTreeMap::new();
@@ -1579,6 +1590,7 @@ pub struct Fitq2ProgramBankReport {
     pub rtx_routed_manifests_verified: usize,
     pub mtp_routed_manifests_verified: usize,
     pub spark_routed_manifests_verified: usize,
+    pub spark_bank_verified_locally: bool,
     pub rtx_tile_order: Option<ExpertTileOrder>,
     pub mtp_tile_order: Option<ExpertTileOrder>,
     pub spark_tile_order: Option<ExpertTileOrder>,
@@ -1640,6 +1652,100 @@ pub fn resolve_exl3_package_dir(manifest_dir: &Path, package_name: &str) -> Path
         return sibling_lib;
     }
     beside
+}
+
+/// True iff `pkg_root` contains at least one SM121 Spark rank layout directory
+/// for `spark_world` (`tp<spark_world>-rank<rank>`).
+///
+/// Separated SM120 coordinator builds only package `rtx-tp*` (and may carry leftover
+/// Spark layouts for another world such as `tp2-rank*` when deploying 4 Sparks).
+/// Scoping to `tp{spark_world}-rank*` prevents unrelated leftover worlds from blocking
+/// remote worker validation while keeping strict fail-closed per-rank verification
+/// whenever ANY layout for `spark_world` is present.
+///
+/// Propagates `read_dir` and entry/metadata I/O errors so a searchable-but-non-listable
+/// directory cannot silently downgrade to remote-worker admission.
+pub fn pkg_root_has_spark_layouts(pkg_root: &Path, spark_world: usize) -> Result<bool> {
+    if spark_world == 0 {
+        return Ok(false);
+    }
+    let prefix = format!("tp{spark_world}-rank");
+    let entries = std::fs::read_dir(pkg_root).with_context(|| {
+        format!(
+            "failed to scan NemoChonk FITQ 2.0 routed package directory {}",
+            pkg_root.display()
+        )
+    })?;
+    for entry in entries {
+        let entry = entry.with_context(|| {
+            format!(
+                "failed to read entry in NemoChonk FITQ 2.0 routed package directory {}",
+                pkg_root.display()
+            )
+        })?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(rank) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if !rank.is_empty() && rank.bytes().all(|b| b.is_ascii_digit()) {
+            let meta = std::fs::metadata(entry.path()).with_context(|| {
+                format!(
+                    "failed to stat NemoChonk FITQ 2.0 Spark layout candidate {}",
+                    entry.path().display()
+                )
+            })?;
+            if meta.is_dir() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Resolve an installed NemoChonk native FITQ 2.0 routed-expert package root directory
+/// (`<exl3_root>/exl3-nemochonk_{nano,flash}-k<tiers>-fitq`), searching beside `manifest_path`,
+/// beside `native_lib` (when provided), and `../lib/exl3` consistently.
+pub fn fitq2_package_dir(
+    manifest_path: &Path,
+    native_lib: Option<&Path>,
+    cfg: &NemoChonkConfig,
+    tiers: &[usize],
+) -> Result<PathBuf> {
+    let family = crate::plan::families::nemochonk::exl3_package_family(cfg).with_context(|| {
+        format!(
+            "NemoChonk FITQ 2.0 routed experts require Nano or Flash geometry (dim={}, latent={}, inter={})",
+            cfg.dim, cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim
+        )
+    })?;
+    let pkg_name = Exl3Codebook::FitqF32.package_name(family, tiers);
+    let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut candidates = vec![manifest_dir.join("exl3").join(&pkg_name)];
+    if let Some(lib_dir) = native_lib.and_then(Path::parent) {
+        let lib_cand = lib_dir.join("exl3").join(&pkg_name);
+        if !candidates.contains(&lib_cand) {
+            candidates.push(lib_cand);
+        }
+    }
+    let sibling_lib = manifest_dir.join("../lib/exl3").join(&pkg_name);
+    if !candidates.contains(&sibling_lib) {
+        candidates.push(sibling_lib);
+    }
+    if let Some(found) = candidates.iter().find(|p| p.is_dir()) {
+        return Ok(found.clone());
+    }
+    bail!(
+        "NemoChonk native FITQ 2.0 routed-expert package {pkg_name} is not installed \
+         (searched {}; refusing fallback; build {pkg_name} with `package_exl3_aot.py build --codebook fitq` \
+         and install it with `package_exl3_aot.py install`)",
+        candidates
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
 }
 
 /// Resolve an installed NemoChonk native FITQ 2.0 routed-expert package layout directory
@@ -2425,6 +2531,13 @@ pub fn verify_fitq2_program_bank(
             "NemoChonk FITQ 2.0 dense program {native_name} has geometry.fitq_srow_bytes={native_srow:?}; \
              expected 4 (FP32 s_row), refusing pre-C5/C6 MC-FITQ program bank"
         );
+        let input_spec = programs_by_name[input_name.as_str()];
+        cuteafd_ffi::dense_trellis::validate_input_k_order(&input_spec["geometry"], book, width)
+            .map_err(|err| {
+                anyhow::anyhow!(
+                    "NemoChonk FITQ 2.0 dense input program {input_name} has invalid k_order for {book}: {err}"
+                )
+            })?;
         let dtype = if is_head {
             TrellisDType::F32
         } else {
@@ -2541,6 +2654,7 @@ pub fn verify_fitq2_program_bank(
     }
 
     let mut spark_routed_manifests_verified = 0usize;
+    let mut spark_bank_verified_locally = false;
     let mut spark_tile_order: Option<ExpertTileOrder> = None;
     let moe_layers = cfg.moe_blocks().len();
     if req.sparks > 0 && req.onboard_layers < moe_layers {
@@ -2569,15 +2683,70 @@ pub fn verify_fitq2_program_bank(
                 pinned_staging: 0,
             })
         })?;
-        for rank in 0..req.sparks {
-            let layout_dir = trunk_pkg_dir.join(format!("tp{}-rank{rank}", req.sparks));
+        ensure!(
+            trunk_pkg_dir.is_dir(),
+            "missing NemoChonk FITQ 2.0 routed package directory {}",
+            trunk_pkg_dir.display()
+        );
+        if pkg_root_has_spark_layouts(&trunk_pkg_dir, req.sparks)? {
+            for rank in 0..req.sparks {
+                let layout_dir = trunk_pkg_dir.join(format!("tp{}-rank{rank}", req.sparks));
+                reject_fitq2_segments_directory(&layout_dir)?;
+                for &cap in &caps {
+                    let export_dir = layout_dir.join(policy.routed_export(cap));
+                    let path = export_dir.join("v41_exl3.json");
+                    let doc: Value = read_json_file(&path).with_context(|| {
+                        format!(
+                            "missing NemoChonk FITQ 2.0 Spark routed AOT manifest {}",
+                            path.display()
+                        )
+                    })?;
+                    verify_fitq2_routed_manifest(
+                        &doc,
+                        cfg,
+                        trunk_tiers,
+                        Some(expected_inter),
+                        Some([12, 1]),
+                        Some(catalog.a8_block),
+                        req.fitq_prefill,
+                    )
+                    .with_context(|| format!("verifying {}", path.display()))?;
+                    let order = parse_fitq2_routed_layout(&doc)
+                        .with_context(|| format!("verifying Option-C layout {}", path.display()))?;
+                    merge_consistent_tile_order(
+                        &mut spark_tile_order,
+                        order,
+                        &path,
+                        "Spark routed export",
+                    )?;
+                    verify_fitq2_routed_export_artifacts(&export_dir, &doc, cap, EM_AARCH64)
+                        .with_context(|| {
+                            format!("verifying Spark routed export {}", export_dir.display())
+                        })?;
+                    spark_routed_manifests_verified += 1;
+                }
+            }
+            spark_bank_verified_locally = true;
+        } else if req.onboard_layers == 0 {
+            let host_machine = host_elf_machine()?;
+            ensure!(
+                cfg.moe.expert_hidden_dim % req.rtx_gpus == 0,
+                "NemoChonk expert_hidden_dim {} does not divide {} RTX GPUs",
+                cfg.moe.expert_hidden_dim,
+                req.rtx_gpus
+            );
+            let rtx_inter = cfg.moe.expert_hidden_dim / req.rtx_gpus;
+            let max_rows = usize::try_from(req.prefill_rows)
+                .context("NemoChonk prefill_rows overflow")?
+                .max(req.decode_rows);
+            let layout_dir = trunk_pkg_dir.join(format!("rtx-tp{}", req.rtx_gpus));
             reject_fitq2_segments_directory(&layout_dir)?;
-            for &cap in &caps {
+            for cap in row_policy.capacities(max_rows)? {
                 let export_dir = layout_dir.join(policy.routed_export(cap));
                 let path = export_dir.join("v41_exl3.json");
                 let doc: Value = read_json_file(&path).with_context(|| {
                     format!(
-                        "missing NemoChonk FITQ 2.0 Spark routed AOT manifest {}",
+                        "missing NemoChonk FITQ 2.0 coordinator RTX routed AOT manifest {}",
                         path.display()
                     )
                 })?;
@@ -2585,8 +2754,8 @@ pub fn verify_fitq2_program_bank(
                     &doc,
                     cfg,
                     trunk_tiers,
-                    Some(expected_inter),
-                    Some([12, 1]),
+                    Some(rtx_inter),
+                    Some([12, 0]),
                     Some(catalog.a8_block),
                     req.fitq_prefill,
                 )
@@ -2594,16 +2763,16 @@ pub fn verify_fitq2_program_bank(
                 let order = parse_fitq2_routed_layout(&doc)
                     .with_context(|| format!("verifying Option-C layout {}", path.display()))?;
                 merge_consistent_tile_order(
-                    &mut spark_tile_order,
+                    &mut rtx_tile_order,
                     order,
                     &path,
-                    "Spark routed export",
+                    "RTX routed export",
                 )?;
-                verify_fitq2_routed_export_artifacts(&export_dir, &doc, cap, EM_AARCH64)
+                verify_fitq2_routed_export_artifacts(&export_dir, &doc, cap, host_machine)
                     .with_context(|| {
-                        format!("verifying Spark routed export {}", export_dir.display())
+                        format!("verifying coordinator RTX routed export {}", export_dir.display())
                     })?;
-                spark_routed_manifests_verified += 1;
+                rtx_routed_manifests_verified += 1;
             }
         }
     }
@@ -2614,6 +2783,7 @@ pub fn verify_fitq2_program_bank(
         rtx_routed_manifests_verified,
         mtp_routed_manifests_verified,
         spark_routed_manifests_verified,
+        spark_bank_verified_locally,
         rtx_tile_order,
         mtp_tile_order,
         spark_tile_order,

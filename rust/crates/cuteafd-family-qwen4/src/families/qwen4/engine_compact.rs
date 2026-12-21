@@ -127,6 +127,8 @@ enum Head<'a> {
 
 pub(super) struct CompactCore<'a> {
     ranks: Vec<Rank<'a>>,
+    /// A converted draft runs block FP8 alongside a trellis backbone.
+    mtp_fp8: Option<[Fp8Projections<'a>; 2]>,
     /// The target's LM head and the rows one head launch covers.
     head: Head<'a>,
     head_rows: usize,
@@ -178,7 +180,7 @@ impl<'a> Qwen4Engine<'a> {
     /// programs charged as each rank's pending code), then each rank's projections and exactly
     /// the admitted scratch and stage planes. A fused-core engine requires `charges` to be `None`.
     pub fn bind_compact_core(&mut self, charges: Option<CoreCharges>, programs: &[String],
-        prefill: CorePrefill) -> Result<()> {
+        draft_programs: &[String], prefill: CorePrefill) -> Result<()> {
         ensure!(self.compact.is_none(), "Qwen4 MoE compact core bound twice");
         let compact = self.weights.layers.iter().any(Qwen4Layer::compact);
         ensure!(compact == charges.is_some() && compact == self.weights.head.split()
@@ -190,7 +192,7 @@ impl<'a> Qwen4Engine<'a> {
             && self.weights.layers.iter().all(|layer| layer.fp8_split() == fp8),
             "Qwen4 MoE split representation differs from its admission");
         ensure!(charges.ranks.len() == self.gdn_banks.len(), "Qwen4 MoE compact admitted rank count");
-        ensure!(charges.programs.iter().all(|name| programs.contains(name)),
+        ensure!(charges.programs.iter().all(|name| programs.contains(name) || draft_programs.contains(name)),
             "Qwen4 MoE compact programs differ from the loaded-code charge");
         ensure!(!self.bucketed,
             "Qwen4 MoE compact views run exact-row decode graphs");
@@ -234,7 +236,24 @@ impl<'a> Qwen4Engine<'a> {
             }
             _ => unreachable!("checked above: a split view's head is trellis or block FP8"),
         };
-        self.compact = Some(CompactCore { ranks, head, head_rows: target.rows });
+        let mtp_fp8 = if let Some(mtp) = self.weights.mtp.as_ref().filter(|m| m.layer.fp8_split()) {
+            let mut shapes = mtp.split_projections().map(|(_, w)| match w {
+                SplitWeights::Fp8 { shape: [n, k], .. } => Ok((*k, *n)),
+                _ => anyhow::bail!("MTP block FP8 projection missing"),
+            }).collect::<Result<Vec<_>>>()?;
+            shapes.sort_unstable();
+            shapes.dedup();
+            let sizing = self.compact_row_sizing();
+            let bound = device.run(|| bind_fp8(self.gdn_banks[0].programs, &shapes, sizing, draft_programs))?;
+            // Full attention never uses the GDN z plane. The draft borrows its
+            // first 256 bytes on the same stream, once per phase.
+            for slot in &ranks[0].slots {
+                ensure!(slot.stages["z"].buffer.bytes >= cuteafd_loader_qwen4::families::qwen4::core_admission::FP8_SCRATCH_BYTES,
+                    "MTP block FP8 scratch exceeds GDN stage");
+            }
+            Some(bound)
+        } else { None };
+        self.compact = Some(CompactCore { ranks, mtp_fp8, head, head_rows: target.rows });
         Ok(())
     }
 
@@ -251,7 +270,10 @@ impl<'a> Qwen4Engine<'a> {
         }
         let sizing = self.compact_row_sizing();
         let mut projections = BTreeMap::new();
-        for weights in layers.iter().flat_map(|layer| layer.trellis_projections().map(|(_, w)| w)) {
+        let matrices = || layers.iter().flat_map(|layer| layer.trellis_projections().map(|(_, w)| w))
+            .chain(self.weights.mtp.iter().filter(|_| rank == 0).flat_map(|m| m.split_projections())
+                .filter_map(|(_, w)| match w { SplitWeights::Trellis(w) => Some(w), _ => None }));
+        for weights in matrices() {
             let k = key(weights);
             if projections.contains_key(&k) { continue; }
             let mut projection = Projection::load_geometry_bits(programs, k.0, k.1, 1, k.3, k.2, sizing.body_rows,
@@ -300,7 +322,7 @@ impl<'a> Qwen4Engine<'a> {
         library.cuda_device_synchronize()?;
         let mut classes = BTreeMap::new();
         let mut ingress = BTreeMap::new();
-        for weights in layers.iter().flat_map(|layer| layer.trellis_projections().map(|(_, w)| w)) {
+        for weights in matrices() {
             let mut signs = vec![0u8; weights.suh.buffer.bytes];
             library.copy_d2h_quiescent(&mut signs, weights.suh.buffer)?;
             let program = projections[&key(weights)].program.policy().native_input.clone();
@@ -329,17 +351,7 @@ impl<'a> Qwen4Engine<'a> {
         admitted_shapes.sort_unstable();
         admitted_shapes.dedup();
         ensure!(shapes == admitted_shapes, "Qwen4 MoE rank {rank} fp8-compact projections differ from admission");
-        let decode = Fp8Projections::load_decode_base_only(programs, &shapes, sizing.decode_rows, ProjectionOutput::Bf16)?;
-        let prefill = Fp8Projections::load_base_only(programs, &shapes, sizing.prefill_rows, ProjectionOutput::Bf16)?;
-        let loaded = decode.program_names().chain(prefill.program_names()).map(str::to_owned)
-            .collect::<std::collections::BTreeSet<_>>();
-        ensure!(loaded.iter().all(|name| charges.programs.contains(name)),
-            "Qwen4 MoE rank {rank} binds native FP8 programs outside its admitted charge");
-        for &(k, n) in &shapes {
-            ensure!(decode.scratch_bytes(k, n)? <= cuteafd_loader_qwen4::families::qwen4::core_admission::FP8_SCRATCH_BYTES
-                && prefill.scratch_bytes(k, n)? <= cuteafd_loader_qwen4::families::qwen4::core_admission::FP8_SCRATCH_BYTES,
-                "Qwen4 MoE native FP8 K{k} N{n} scratch exceeds its admitted plane");
-        }
+        let bound = bind_fp8(programs, &shapes, sizing, &charges.programs)?;
         let slot = |index: usize| -> Result<Slot<'a>> {
             let rows = sizing.slot_rows(index);
             let projection = fp8_scratch(rows);
@@ -347,7 +359,7 @@ impl<'a> Qwen4Engine<'a> {
                 "Qwen4 MoE rank {rank} loaded/admitted fp8-compact projection scratch differs");
             self.compact_slot_alloc(rank, device, admitted, index, rows, Some(projection), None)
         };
-        Ok(Rank { slots: [slot(0)?, slot(1)?], backend: Backend::Fp8([decode, prefill]), ingress: BTreeMap::new() })
+        Ok(Rank { slots: [slot(0)?, slot(1)?], backend: Backend::Fp8(bound), ingress: BTreeMap::new() })
     }
 
     /// A prefill slot's shared MUL1 prefill owner: the one its routed matrices, this GPU's SM count and the admitted
@@ -429,15 +441,27 @@ impl<'a> Qwen4Engine<'a> {
     #[allow(clippy::too_many_arguments)]
     fn compact_linear_after(&self, w: &Workspace<'_>, layer: &Qwen4Layer<'_>, name: &str, input: *mut c_void,
         output: *mut c_void, rows: usize, held: Option<Held<'_>>) -> Result<Option<Held<'_>>> {
+        self.split_linear_after(w, layer.split(name)?, name, input, output, rows, held)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn split_linear_after(&self, w: &Workspace<'_>, weight: &SplitWeights<'_>, name: &str, input: *mut c_void,
+        output: *mut c_void, rows: usize, held: Option<Held<'_>>) -> Result<Option<Held<'_>>> {
         ensure!(self.live_rows_ptr.get().is_null(), "Qwen4 MoE compact projections run exact-row graphs only");
         let (rank, slot) = self.compact_slot(w)?;
-        let weights = match (layer.split(name)?, &rank.backend) {
+        let weights = match (weight, &rank.backend) {
             (SplitWeights::Trellis(weights), Backend::Trellis(_)) => weights,
             // fp8-compact: the slot's phase picks the bound program (decode GEMV or prefill stage).
-            (SplitWeights::Fp8 { values, scales, shape: [n, k] }, Backend::Fp8(programs)) => {
+            (SplitWeights::Fp8 { values, scales, shape: [n, k] }, backend) => {
                 let (n, k) = (*n, *k);
+                let (programs, scratch) = match backend {
+                    Backend::Fp8(programs) => (programs, *slot.projection()?.buffers.get("fp8").context("fp8-compact projection scratch")?),
+                    Backend::Trellis(_) => {
+                        ensure!(self.active_owner.get() == 0, "block FP8 MTP outside rank zero");
+                        (self.compact_core()?.mtp_fp8.as_ref().context("MTP FP8 not bound")?, slot.stages["z"].buffer)
+                    }
+                };
                 let program = fp8_phase_program(programs, w.decode);
-                let scratch = *slot.projection()?.buffers.get("fp8").context("fp8-compact projection scratch")?;
                 // SAFETY: `input` holds `rows` BF16 rows of K, `output` `rows` BF16 rows of N, both
                 // device planes of this rank's step; the weights and the slot scratch outlive the step.
                 return unsafe { program.launch(input, values.buffer.ptr, scales.buffer.ptr,
@@ -476,6 +500,17 @@ impl<'a> Qwen4Engine<'a> {
             projection.local_from(rows, input, weights, slot.projection()?, input_step, dispatch, output, None, self.execution_stream())?;
         }
         Ok(step)
+    }
+
+    /// Hidden rows are contiguous [tokens, HC, H]. Each FC launch fits
+    /// the existing exact-row slot and selects its program by phase.
+    pub(super) fn compact_feedback(&self, w: &Workspace<'_>, pair: &[SplitWeights<'_>; 2],
+        input: [*mut c_void; 2], output: [*mut c_void; 2], tokens: usize) -> Result<()> {
+        let (_, slot) = self.compact_slot(w)?;
+        feedback_spans(tokens, slot.rows, self.cfg.hidden, |i, offset, rows| {
+            self.split_linear_after(w, &pair[i], ["fc_hidden", "fc_embed"][i], input[i].wrapping_byte_add(offset),
+                output[i].wrapping_byte_add(offset), rows, None).map(|_| ())
+        })
     }
 
     /// One compact GDN layer; leaves its out-projection in `delta`.
@@ -612,6 +647,34 @@ impl<'a> Qwen4Engine<'a> {
     }
 }
 
+/// (projection index, BF16 byte offset, rows) for each feedback launch.
+fn feedback_spans(tokens: usize, capacity: usize, hidden: usize,
+    mut launch: impl FnMut(usize, usize, usize) -> Result<()>) -> Result<()> {
+    ensure!(tokens > 0 && tokens <= capacity, "MTP feedback rows exceed projection capacity");
+    for (index, rows) in [tokens * HC, tokens].into_iter().enumerate() {
+        for span in crate::shared::probe::head_spans(rows, capacity)? {
+            launch(index, span.start * hidden * 2, span.len())?;
+        }
+    }
+    Ok(())
+}
+
+fn bind_fp8<'a>(programs: &'a Programs<'a>, shapes: &[(usize, usize)], sizing: CompactRowSizing,
+    admitted: &[String]) -> Result<[Fp8Projections<'a>; 2]> {
+    let decode = Fp8Projections::load_decode_base_only(programs, shapes, sizing.decode_rows, ProjectionOutput::Bf16)?;
+    let prefill = Fp8Projections::load_base_only(programs, shapes, sizing.prefill_rows, ProjectionOutput::Bf16)?;
+    let loaded = decode.program_names().chain(prefill.program_names()).map(str::to_owned)
+        .collect::<std::collections::BTreeSet<_>>();
+    ensure!(loaded.iter().all(|name| admitted.contains(name)),
+        "Qwen4 MoE binds native FP8 programs outside its admitted charge");
+    for &(k, n) in shapes {
+        ensure!(decode.scratch_bytes(k, n)? <= cuteafd_loader_qwen4::families::qwen4::core_admission::FP8_SCRATCH_BYTES
+            && prefill.scratch_bytes(k, n)? <= cuteafd_loader_qwen4::families::qwen4::core_admission::FP8_SCRATCH_BYTES,
+            "Qwen4 MoE native FP8 K{k} N{n} scratch exceeds its admitted plane");
+    }
+    Ok([decode, prefill])
+}
+
 /// fp8-compact's projection for a step: the decode slot's GEMV stage for decode and verify (so a
 /// verify row is bitwise the decode row), the prefill slot's stage for prefill; never the row count.
 fn fp8_phase_program<T>(programs: &[T; 2], decode: bool) -> &T {
@@ -637,6 +700,25 @@ fn compact_head_spans(rows: usize, head_rows: usize) -> Result<impl Iterator<Ite
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mtp_feedback_spans_preserve_stream_order_and_phase_capacity() -> anyhow::Result<()> {
+        for capacity in [32, 64, 128, 4096] {
+            for tokens in [1, capacity / 4, capacity / 4 + 1, capacity - 1, capacity] {
+                let mut seen = [0, 0];
+                super::feedback_spans(tokens, capacity, 2048, |index, offset, rows| {
+                    assert!((1..=capacity).contains(&rows));
+                    assert_eq!(offset, seen[index] * 2048 * 2);
+                    if index == 1 { assert_eq!(seen[0], tokens * 4); }
+                    seen[index] += rows;
+                    Ok(())
+                })?;
+                assert_eq!(seen, [tokens * 4, tokens]);
+            }
+        }
+        assert!(super::feedback_spans(65, 64, 2048, |_, _, _| panic!()).is_err());
+        Ok(())
+    }
+
     /// The start-up line's numbers (#843): Qwen4's 30 GDN and 10 attention layers with a shared expert each.
     #[test]
     fn input_rotation_line_counts_reuse() {
@@ -902,7 +984,8 @@ mod tests {
         }
         assert!(compact_rank.contains("sizing.body_rows"),
             "compact_rank must bind dense trellis projections at sizing.body_rows");
-        assert!(fp8_rank.contains("Fp8Projections::load_base_only(programs, &shapes, sizing.prefill_rows,"),
+        assert!(fp8_rank.contains("bind_fp8(programs, &shapes, sizing,") &&
+            prod.contains("Fp8Projections::load_base_only(programs, shapes, sizing.prefill_rows,"),
             "fp8_rank must bind native FP8 prefill projections at sizing.prefill_rows");
     }
 }

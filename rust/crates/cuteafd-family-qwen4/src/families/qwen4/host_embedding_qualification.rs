@@ -283,6 +283,7 @@ fn check_replay(engine: &super::engine::Qwen4Engine<'_>, window: &cuteafd_bench:
         "embedding replay needs the sealed contiguous generated suffix");
     let mut allocator = super::engine::Allocator::new(engine.pages, engine.slots, &engine.cfg);
     let mut prompt = allocator.admit(window.tokens.len() - 1)?;
+    ensure!(prompt.slot == 0, "embedding replay snapshots slot 0, admitted slot {}", prompt.slot);
     for chunk in window.tokens[..start - 1].chunks(engine.prefill_rows) {
         engine.prefill_device(&mut prompt, chunk, None, None, 1)?;
     }

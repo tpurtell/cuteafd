@@ -492,8 +492,17 @@ mod tests {
         let ptrs = |ps: &[&str]| ps.iter().map(|p| json!({"name": p})).collect::<Vec<_>>();
         let legacy_manifest = |bits: usize, book: &str| {
             let core_name = format!("trellis_glmf_lm_head_{book}{}", if bits == 8 { "_k8" } else { "" });
-            let in_name = format!("trellis_input_k{k}_bf16");
+            let is_fitq = book.starts_with("fitq_");
+            let in_name = if is_fitq {
+                format!("trellis_input_k{k}_bf16_fitq2")
+            } else {
+                format!("trellis_input_k{k}_bf16")
+            };
             let out_name = format!("trellis_output_n{n}_f32");
+            let mut in_geom = json!({"features": k, "input_dtype": "bf16", "max_rows": 4096});
+            if is_fitq {
+                in_geom["k_order"] = json!("fitq2");
+            }
             let mut policy = json!({
                 "shape": "glmf_lm_head", "input_features": k, "output_features": n,
                 "sharded_side": 1, "bits": bits, "codebook": book,
@@ -508,7 +517,7 @@ mod tests {
                     "scalars": [json!({"type": "int32"}), json!({"type": "int32"}), json!({"type": "int32"})],
                     "scratch_bytes_at_capacity": {"partial": 4096 * k.div_ceil(1024) * n * 4}}),
                 json!({"name": format!("dense_trellis_k6_{in_name}"), "capacity_rows": 4096,
-                    "geometry": {"features": k, "input_dtype": "bf16", "max_rows": 4096},
+                    "geometry": in_geom,
                     "pointers": ptrs(&["input", "suh", "rotated", "input_block_scales"]),
                     "scalars": [json!({"type": "int32"}), json!({"type": "int32"})],
                     "scratch_bytes_at_capacity": {}}),

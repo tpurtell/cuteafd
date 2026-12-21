@@ -241,7 +241,8 @@ def hermetic_launcher_host(tmp_path_factory):
     hostname = tools / "hostname"
     hostname.write_text("#!/bin/sh\nprintf 'coordinator-test\\n'\n")
     hostname.chmod(0o755)
-    # Hermetic gpu-powerd stub: floating 600 W read-only status, hard-refuse any set.
+    # Hermetic gpu-powerd stub for PATH/shell callers; rtx_power_lock resolves
+    # SYSTEM_POWERD_PATHS directly, so agent-sudo is also stubbed to refuse writes.
     gpu_powerd = tools / "gpu-powerd"
     gpu_powerd.write_text(
         '#!/bin/sh\n'
@@ -256,6 +257,13 @@ def hermetic_launcher_host(tmp_path_factory):
         'exit 99\n'
     )
     gpu_powerd.chmod(0o755)
+    agent_sudo = tools / "agent-sudo"
+    agent_sudo.write_text(
+        '#!/bin/sh\n'
+        'echo "conftest: refusing real agent-sudo invocation: $*" >&2\n'
+        'exit 99\n'
+    )
+    agent_sudo.chmod(0o755)
     patch.setenv("PATH", str(tools) + os.pathsep + os.environ["PATH"])
     yield
     patch.undo()

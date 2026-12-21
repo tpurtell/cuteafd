@@ -27,6 +27,11 @@ fn sealed_bytes(path: &std::path::Path, digest: &str) -> Result<Vec<u8>> {
 pub(super) fn moe_target(root: &std::path::Path, snapshot: &std::path::Path) -> Result<cuteafd_bench::reference::Reference> {
     ensure!(snapshot.file_name().and_then(|s| s.to_str()) == Some(MOE_SNAPSHOT), "expected official Qwen4 MoE FP8 pilot snapshot");
     sealed_bytes(&snapshot.join("config.json"), "fd8c8182b75563f52bec557fabaa54b451dbb2a34ae80e2d641cf1c3ea51e70f")?;
+    moe_pilot(root)
+}
+
+// FITQ uses only the sealed prompt tokens, never the FP8 pilot's target logits.
+pub(super) fn moe_pilot(root: &std::path::Path) -> Result<cuteafd_bench::reference::Reference> {
     let reference: cuteafd_bench::reference::Reference = serde_json::from_slice(&sealed_bytes(
         &root.join("reference.json"), MOE_REFERENCE_SHA256)?)?;
     reference.validate()?;
@@ -79,7 +84,7 @@ fn download_target(engine: &Qwen4Engine<'_>, head: Option<crate::shared::token_i
 /// Retain full plain FP32 logit rows on host up to this count so a bitwise
 /// mismatch reports exact elementwise `max_abs_diff` and `first_diff_vocab_idx`
 /// without unbounded host memory growth (~242 MiB at vocab = 248,320).
-const PLAIN_LOGIT_CAPTURE_CAP: usize = 256;
+pub(super) const PLAIN_LOGIT_CAPTURE_CAP: usize = 256;
 
 /// Plain top-1 minus top-2 logit margin below which a flip to `plain.runner_up`
 /// is classified as a numerical near-tie rather than a drafting/state bug.
@@ -149,6 +154,10 @@ fn emitted_row(logits: &[f32], vocab: usize) -> Result<EmittedRow> {
         runner_up,
         top2,
     })
+}
+
+fn same_bits(plain: &[f32], spec: &[f32]) -> bool {
+    plain.iter().map(|v| v.to_bits()).eq(spec.iter().map(|v| v.to_bits()))
 }
 
 fn diff_logit_rows(plain: &[f32], spec: &[f32]) -> Option<LogitDiff> {
@@ -407,7 +416,7 @@ pub(super) fn spec_decode(args: &GoldenArgs, opened: &Opened, engine: &Qwen4Engi
     let spec_first_logits = prefill(engine, &mut placement, &prompt, Some(&mut seq), args.engine.device)?;
     let row = emitted_row(&spec_first_logits, vocab)?;
     ensure!(
-        row.exact_eq(&plain[0]),
+        row.exact_eq(&plain[0]) && (!capture_plain_logits || same_bits(&plain_logits[0], &spec_first_logits)),
         "{}",
         format_mismatch(
             VerifySite { at: 0, cycle: 0, draft_pos: 0, batch_rows: 1 },
@@ -426,7 +435,8 @@ pub(super) fn spec_decode(args: &GoldenArgs, opened: &Opened, engine: &Qwen4Engi
     let (mut verify_s, mut commit_s) = (0f64, 0f64);
     let started = Instant::now();
     while out.len() < count {
-        let room = (count - out.len()).min(max_verify_rows - 1);
+        // The next token consumes one verify row. Leave the rest for drafts.
+        let room = (count - out.len()).min(max_verify_rows);
         let want = depth.min(room.saturating_sub(1));
         let drafts = speculate::draft(engine,
             &mut [DraftSeq { placement: &placement, seq: &mut seq, depth: want }], &mut timing)?.remove(0);
@@ -456,7 +466,7 @@ pub(super) fn spec_decode(args: &GoldenArgs, opened: &Opened, engine: &Qwen4Engi
             // across `1..=DECODE_ROWS` (64); on `qwen4` (FlashNext) with PLE loaded, `qwen4_ple`
             // crosses SIMT->MMA above 24 rows, so `exact_verify_rows` caps verify width at 24.
             ensure!(
-                row.exact_eq(&plain[at]),
+                row.exact_eq(&plain[at]) && (!capture_plain_logits || same_bits(&plain_logits[at], spec_row_logits)),
                 "{}",
                 format_mismatch(
                     VerifySite { at, cycle: cycles + 1, draft_pos: j, batch_rows: rows.len() },
@@ -502,6 +512,14 @@ pub(super) fn spec_decode(args: &GoldenArgs, opened: &Opened, engine: &Qwen4Engi
     println!("  per cycle: MTP steps {:.2} ms ({:.2} steps), verify {:.2} ms, commit+stash {:.2} ms",
         1e3 * timing.seconds / cycles as f64, timing.steps as f64 / cycles as f64, 1e3 * verify_s / cycles as f64,
         1e3 * commit_s / cycles as f64);
+    if opened.fitq2.is_some() {
+        ensure!(capture_plain_logits, "FITQ qualification needs every plain logit row");
+        let residency = engine.weights.mtp.as_ref().context("missing MTP weights")?.residency(cfg.hidden)?;
+        engine.drain_state()?;
+        allocator.release(placement);
+        println!("Qwen4 FITQ MTP residency={residency} bitwise_rows={count} depth={depth} accepted={accepted} proposed={proposed}");
+        return Ok(());
+    }
     // Step costs by rows (speculative verifies leave the state as it was).
     let pos = placement.len;
     let sample: Vec<u32> = out.iter().copied().cycle().take(DECODE_ROWS).collect();

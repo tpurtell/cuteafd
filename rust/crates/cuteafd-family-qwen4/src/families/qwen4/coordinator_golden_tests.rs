@@ -76,12 +76,8 @@ pub fn weights_digests(library: &NativeLibrary, prefix: &str, weights: &Qwen4Wei
         for (name, allocation) in mtp.layer.operands() {
             out.insert(format!("{prefix}.mtp.layer.{name}"), digest(library, allocation)?);
         }
-        for (name, allocation) in [("norm_hidden", &mtp.norm_hidden), ("norm_embed", &mtp.norm_embed),
-            ("fc_hidden", &mtp.fc_hidden), ("fc_embed", &mtp.fc_embed)] {
+        for (name, allocation) in mtp.envelope() {
             out.insert(format!("{prefix}.mtp.{name}"), digest(library, allocation)?);
-        }
-        for (i, allocation) in mtp.mixer.iter().enumerate() {
-            out.insert(format!("{prefix}.mtp.mixer.{i}"), digest(library, allocation)?);
         }
     }
     Ok(())

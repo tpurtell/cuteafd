@@ -110,10 +110,15 @@ def test_shared_live_twins_cover_projections_and_trellis_chain(exporter, trellis
         )
     }
     assert "dense_trellis_k6_trellis_output_n6144_bf16_g4_live" in live_out
-    core_widths = {(p["input_features"], p.get("groups", 1)) for p in cores.values()}
+    core_widths = {
+        (p["input_features"], p.get("groups", 1), str(p.get("codebook", "")).startswith("fitq_"))
+        for p in cores.values()
+    }
     live_in = {n for n, (o, *_) in by_name.items() if o == "trellis_input"}
-    assert live_in == {f"{n}_live" for n, (o, p) in exact.items()
-                       if o == "trellis_input" and (p["features"], p.get("groups", 1)) in core_widths}
+    assert live_in == {
+        f"{n}_live" for n, (o, p) in exact.items()
+        if o == "trellis_input" and (p["features"], p.get("groups", 1), bool(p.get("fitq2_order"))) in core_widths
+    }
     assert "dense_trellis_k6_trellis_input_k7168_bf16_g4_live" in live_in
 
     # Selecting only non-grouped shapes (even when sharing K=7168 or N=6144) emits zero _g4_live transforms.
@@ -242,3 +247,29 @@ def test_fitq_trellis_cores_get_live_twins_unless_a_fused_k8_program_decodes_the
             decoded_fused = f"{suffix}_fused" in fused_stems
             assert decoded_fused == (fused and params["codebook"] == "fitq_plain8"), suffix
             assert (f"{suffix}_live" in names) == (not decoded_fused), suffix
+        # Both natural and _fitq2 input twins exist without colliding, with fitq2_order forwarded.
+        by_suffix = {s: (op, p, fn) for _, s, op, p, fn in shared.live_twins(work, lambda entry: True)}
+        assert "trellis_input_k4096_bf16_live" in by_suffix
+        assert "trellis_input_k4096_bf16_fitq2_live" in by_suffix
+        assert "fitq2_order" not in by_suffix["trellis_input_k4096_bf16_live"][1]
+        assert by_suffix["trellis_input_k4096_bf16_fitq2_live"][1]["fitq2_order"] is True
+        assert by_suffix["trellis_input_k4096_bf16_fitq2_live"][2].keywords["fitq2_order"] is True
+        assert by_suffix["trellis_input_k4096_bf16_fitq2_live"][2].keywords["live_rows"] is True
+        # Selecting only non-FITQ cores emits only natural _live input twins (never _fitq2_live).
+        non_fitq_names = {
+            s for _, s, *_ in shared.live_twins(
+                work,
+                lambda e: e[2] != "trellis_linear" or not e[3]["codebook"].startswith("fitq_"),
+            )
+        }
+        assert "trellis_input_k4096_bf16_live" in non_fitq_names
+        assert not any(s.endswith("_fitq2_live") for s in non_fitq_names)
+        # Selecting only FITQ cores emits only _fitq2_live input twins (never natural _live).
+        fitq_only_names = {
+            s for _, s, *_ in shared.live_twins(
+                work,
+                lambda e: e[2] != "trellis_linear" or e[3]["codebook"].startswith("fitq_"),
+            )
+        }
+        assert "trellis_input_k4096_bf16_fitq2_live" in fitq_only_names
+        assert "trellis_input_k4096_bf16_live" not in fitq_only_names

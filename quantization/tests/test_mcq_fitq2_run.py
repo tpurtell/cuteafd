@@ -175,6 +175,9 @@ def test_each_package_meets_its_bits_exactly_with_one_fq6_core(reference):
             else:
                 core.add(record["code"])
         assert core == {"fq6"}
+        eh = tensors[f"model.language_model.layers.{tiny.LAYERS}.eh_proj.weight"]
+        assert (eh["kind"], eh["code"], eh["role"], eh["layer"]) == ("packed", "fq6", "core", tiny.LAYERS)
+        assert eh["sign_in"] == f"L{tiny.LAYERS}.in.core.k{2 * tiny.WIDTH}"
         assert {record["effort"] for record in tensors.values() if record["kind"] == "packed"} == {EFFORT}
         assert sorted(experts) == [3, 4, tiny.LAYERS]              # every routed decoder layer and the drafter's
         for layer, chosen in experts.items():

@@ -1,13 +1,13 @@
 //! Private one-layer native replay of a fresh call and a two-call continuation.
-//! The second call resumes from the compact owner and live staging. No host
-//! offload, prefix mark restore, graph or serving admission is exercised.
+//! Resume directly or after a pinned host round trip of the compact open
+//! page and live staging. No full prefix mark, graph or serving admission.
 use crate::shared::{prefill_pipeline::{FfnRoute, PrefillHooks, Unit, run_prefill_units}, prefix::view};
 use super::*;
 use crate::shared::memory::{BmsOwner, Tag, device::{Allocation, Device, Event, Stream}};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, programs::{BoundProgram, Programs, Scalar}};
 use cuteafd_core::PhysicalKvLayout;
 use cuteafd_loader_kimi_k3::families::kimi_k3::records::KimiBmsCandidateRole;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, rc::Rc};
 
 const READER: &[&str] = &["query", "kv_cache", "page_table", "cache_seqlens",
     "cu_seqlens_q", "attn", "lse", "scratch"];
@@ -158,7 +158,7 @@ const BMS_EXTENTS: [(&str, BmsOwner, Tag); 4] = [
 /// capture replay. On failure both ranks retain storage until stream drain.
 struct Rank<'a> {
     stream: Stream<'a>,
-    buffers: BTreeMap<&'static str, Allocation<'a>>,
+    buffers: BTreeMap<&'static str, Rc<Allocation<'a>>>,
     writer: ContextWriter<'a>,
     reader: BoundProgram<'a>,
 }
@@ -220,13 +220,59 @@ struct State {
     live_staging: Vec<u8>,
 }
 
+/// The sealed history stays resident. Spill only the physical owner of
+/// the open page, including its header and the live BF16 staging prefix.
+fn spill_open(ranks: &[Rank<'_>; 2], plan: &UnitPlan, start: usize) -> Result<()> {
+    use crate::shared::prefix::{CudaCopyEngine, cuda_copy::range};
+    use cuteafd_hostcache::{copy::{CopyEngine, Stream as CopyStream}, pool::{Class, Layout, SlabPool}};
+
+    // The seed can have peer reads outstanding on either compute stream.
+    for rank in ranks { rank.stream.drain()?; }
+    let id = plan.pages[start / PAGE] as usize;
+    let rank = &ranks[id % 2];
+    let owner = &plan.owners[id % 2];
+    let stride = owner.layout.page_bytes(64, PAGE);
+    let live = start % PAGE * owner.staging.channels * 2;
+    let buffers = [view(rank.b("pool"), (id >> 1) * stride, stride)?,
+        view(rank.b("staging"), 0, live)?];
+    // Keep the owners in the copy engine even on an exceptional DMA drain.
+    let mut engine = CudaCopyEngine::registered_owned(rank.stream.device.library,
+        vec![rank.buffers["pool"].clone(), rank.buffers["staging"].clone()])?;
+    let chunk = stride.max(live);
+    let mut pool = SlabPool::new(2 * chunk as u64, chunk, Layout::family(stride, live, 0), &mut engine)?;
+    let page = pool.take(Class::Page)?;
+    let tail = pool.take(Class::Tail)?;
+    let copies = [(range(buffers[0]), pool.location(page)), (range(buffers[1]), pool.location(tail))];
+    let read = |buffer: Buffer| -> Result<Vec<u8>> {
+        let mut bytes = vec![0; buffer.bytes];
+        rank.stream.copy_d2h(&mut bytes, buffer)?;
+        Ok(bytes)
+    };
+    let before = [read(buffers[0])?, read(buffers[1])?];
+    engine.d2h_many(CopyStream::Store, &copies)?;
+    engine.synchronize(CopyStream::Store)?;
+    for (buffer, bytes) in buffers.into_iter().zip(&before) {
+        rank.upload_view(buffer, &bytes.iter().map(|b| !b).collect::<Vec<_>>())?;
+    }
+    rank.stream.drain()?;
+    engine.h2d_many(CopyStream::Restore, &copies.map(|(device, host)| (host, device)))?;
+    engine.synchronize(CopyStream::Restore)?;
+    for (buffer, bytes) in buffers.into_iter().zip(before) {
+        ensure!(read(buffer)? == bytes, "Kimi BMS host restore differs at row {start}, page {id}");
+    }
+    pool.release_all(&mut engine)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Resume { Device, Host }
+
 fn run<'a>(programs: &Programs<'a>, role: &KimiBmsCandidateRole, format: MlaKvLayout,
-    capture: &Capture, devices: [i32;2], rows: usize, resume: Option<usize>) -> Result<State> {
+    capture: &Capture, devices: [i32;2], rows: usize, resume: Option<(usize, Resume)>) -> Result<State> {
     ensure!(rows <= capture.rows, "Kimi BMS replay exceeds capture");
     role.check_linked(programs)?;
     ensure!(devices[0] != devices[1] && role.arch==120, "private Kimi BMS harness requires separate SM120 devices");
     let sparse = capture.selected.is_some();
-    let plan = UnitPlan::new(format, rows, resume)?;
+    let plan = UnitPlan::new(format, rows, resume.map(|(start, _)| start))?;
     let tag = format.program_suffix();
     let reader = if sparse {format!("kimik31_sparse_mla_h96{tag}_m4096")}
         else {format!("kimik3_dense_mla_extend_h96{tag}_m4096")};
@@ -256,11 +302,11 @@ fn run<'a>(programs: &Programs<'a>, role: &KimiBmsCandidateRole, format: MlaKvLa
         ensure!(required<=free,"Kimi BMS private rank {r} requires {required} bytes, {free} available");
     }
     let allocate = |r:usize,(device,parity,reader): (Device<'a>,ParityBinding<'a>,BoundProgram<'a>),stream: Stream<'a>| -> Result<Rank<'a>> {
-        let buffers: BTreeMap<_, Allocation> = extents[r].iter().map(|&(name,tag,bytes)| Ok((name,
-            match BMS_EXTENTS.iter().find(|extent| extent.0 == name) {
+        let buffers: BTreeMap<_, Rc<Allocation>> = extents[r].iter().map(|&(name,tag,bytes)| Ok((name,
+            Rc::new(match BMS_EXTENTS.iter().find(|extent| extent.0 == name) {
                 Some(&(_, owner, _)) => Allocation::bms(device,owner,bytes,tag)?,
                 None => Allocation::new(device,bytes,tag)?,
-            }))).collect::<Result<_>>()?;
+            })))).collect::<Result<_>>()?;
         // SAFETY: the rank owns these exact single-layer buffers and stream
         // through both the local drain and the paired peer-copy drain.
         let writer = unsafe { parity.attach(&stream, &plan.owners[r], buffers["staging"].buffer,
@@ -284,7 +330,10 @@ fn run<'a>(programs: &Programs<'a>, role: &KimiBmsCandidateRole, format: MlaKvLa
         rank.upload("q_norm",&capture.q_norm)?;
         rank.upload("kv_norm",&capture.kv_norm)?;
     }
-    for call in &plan.calls {
+    for (index, call) in plan.calls.iter().enumerate() {
+        if let (1, Some((start, Resume::Host))) = (index, resume) {
+            spill_open(&ranks, &plan, start)?;
+        }
         call.run(|bank, context| {
             let rows = &context.rows;
             let row = i32::try_from(rows.len())?;
@@ -533,13 +582,15 @@ fn native_private_fresh_bms_prefill() -> Result<()> {
     for &format in MlaKvLayout::BMS {
         let replay = |rows, start| run(&programs, &role, format, &capture, [0, 1], rows, start);
         let compare = |fresh: &State, rows: usize, start: usize| -> Result<()> {
-            let resumed = replay(rows, Some(start))?;
-            for rank in 0..2 {
-                ensure!(fresh.banks[rank] == resumed.banks[rank],
-                    "Kimi BMS {format:?} compact bank {rank} differs for {start}..{rows}");
+            for source in [Resume::Device, Resume::Host] {
+                let resumed = replay(rows, Some((start, source)))?;
+                for rank in 0..2 {
+                    ensure!(fresh.banks[rank] == resumed.banks[rank],
+                        "Kimi BMS {format:?} compact bank {rank} differs after {source:?} resume for {start}..{rows}");
+                }
+                ensure!(fresh.live_staging == resumed.live_staging,
+                    "Kimi BMS {format:?} live staging differs after {source:?} resume for {start}..{rows}");
             }
-            ensure!(fresh.live_staging == resumed.live_staging,
-                "Kimi BMS {format:?} live staging differs for {start}..{rows}");
             Ok(())
         };
         let fresh = replay(capture.rows, None)?;

@@ -17,7 +17,8 @@ pub(in crate::shared::experts) fn plan(
     layer: usize,
     world: usize,
     rank: usize,
-    a8: bool,
+    policy: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+    spark: bool,
 ) -> Result<RoutedLayerStaging> {
     let geometry = ExpertGeometry::GLM5_FLASH;
     let records = &view.fitq2().context("missing FITQ 2.0 manifest")?.records;
@@ -37,8 +38,8 @@ pub(in crate::shared::experts) fn plan(
         &prefix,
         world,
         rank,
-        false,
-        a8,
+        spark,
+        policy.routed(),
         ExpertTileOrder::InputMajor,
     )?;
     plan.verify_accounting()?;

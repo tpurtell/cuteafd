@@ -293,10 +293,9 @@ pub fn fp8_native_tensor(config: &Value, name: &str) -> bool {
                     .is_some_and(|(layer, _)| (0..layers).contains(&layer))
         }
         Some(HeaderFamily::Ernie55Flash) => name.starts_with("model.mtp."),
-        Some(HeaderFamily::Qwen4Moe) => matches!(
-            name,
-            "mtp.layers.0.mlp.experts.gate_up_proj" | "mtp.layers.0.mlp.experts.down_proj"
-        ),
+        // fp8-compact derives from original. Keep the entire bundled drafter native,
+        // including the FC, attention and shared projections in newer MC manifests.
+        Some(HeaderFamily::Qwen4Moe) => name.starts_with("mtp."),
         // MC NemoChonk `original` keeps MTP routed experts as native MXFP4; `fp8-compact`
         // converts BF16 core linears only and must leave `mtp_layers.0.experts.*` untouched.
         Some(HeaderFamily::NemoChonk) => name.starts_with("mtp_layers.0.experts."),

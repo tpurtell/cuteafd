@@ -50,7 +50,7 @@ def test_dense_union_and_package_owners():
     dsv4 = _module("grouped_dsv4_scopes", "python/tools/aot/export_b12x_dsv4_aot.py")
     assert dsv4.dense_family_scopes(",".join(families), None)[0] == tuple(families)
     recipe = catalog.dense_recipe(dense, families)
-    assert len(families) == 13 and len(dense.shapes_for(families)) == 351
+    assert len(families) == 13 and len(dense.shapes_for(families)) == 352
     assert sum(len(dense.shapes_for([f])) for f in families) - len(dense.shapes_for(families)) == 84
     assert dense.output_dtype(2048, 248320, 1) == "f32"
     assert dense.output_dtype(5632, 262144, 1) == "f32"

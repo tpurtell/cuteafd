@@ -153,6 +153,8 @@ pub(super) struct Model {
     spec: ModelSpec,
     contract: BTreeMap<String, ContractEntry>,
     mtp: bool,
+    /// How this package stores the MTP envelope `mtp_linear` (legacy BF16 or quantized core).
+    mtp_linear: Option<core::MtpLinear>,
     core_mode: CoreNumericsMode,
     routed_is_exl3: bool,
     mtp_routed_is_exl3: bool,
@@ -560,6 +562,11 @@ impl Model {
                 "NemoChonk native FITQ 2.0 checkpoints must be opened through CheckpointView::select",
             )?;
             let catalog = fitq2::Fitq2Catalog::open(&cfg, view, 1)?;
+            let mtp_linear = if catalog.has_mtp {
+                Some(core::MtpLinear::in_fitq2(view.fitq2().context("missing FITQ 2.0 manifest")?)?)
+            } else {
+                None
+            };
             let contract = build_contract(&cfg, catalog.has_mtp, catalog.has_vision);
             let exl3_tiers = catalog.routed_manifest.decoder_tiers().to_vec();
             let spec = build_spec(
@@ -576,6 +583,7 @@ impl Model {
                 spec,
                 contract,
                 mtp: catalog.has_mtp,
+                mtp_linear,
                 core_mode: catalog.core_mode,
                 routed_is_exl3: true,
                 mtp_routed_is_exl3: catalog.mtp_routed_is_fitq2,
@@ -588,7 +596,17 @@ impl Model {
             let _ = reply_ref::validate_reply_ref(&cfg, rr)?;
         }
         let core_mode = CoreNumericsMode::from_checkpoint(&cfg, is_mc, checkpoint.core_view())?;
-        let mtp = cfg.mtp.is_some() && checkpoint.contains_tensor("mtp_linear.weight");
+        let mtp = core::checkpoint_has_mtp(&cfg, checkpoint);
+        core::refuse_drafter_without_envelope(&cfg, mtp, checkpoint.tensor_names())?;
+        let mtp_linear = if !mtp {
+            None
+        } else if core_mode.is_trellis() {
+            Some(core::MtpLinear::in_trellis_view(checkpoint)?)
+        } else if checkpoint.core_view() == CoreView::Fp8Compact {
+            Some(core::MtpLinear::in_fp8_view(checkpoint)?)
+        } else {
+            Some(core::MtpLinear::Bf16)
+        };
         let vision = cfg.vision.is_some()
             && checkpoint.contains_tensor("vision_encoder.patch_conv.weight");
         let first_moe_sublayer = cfg.moe_blocks().first().map(|&b| cfg.blocks[b].mixer_sublayer);
@@ -604,7 +622,7 @@ impl Model {
         if !checkpoint.weight_map.is_empty() || !checkpoint.tensors.is_empty() {
             for (stem, entry) in &contract {
                 let is_exl3_stem = (core_mode.is_trellis()
-                    && core::compact_core_shape(&cfg, stem).is_some())
+                    && core::on_keep_list(&cfg, stem, mtp_linear))
                     || (entry.storage == Storage::RoutedMxfp4
                         && ((stem.starts_with("layers.") && routed_is_exl3)
                             || (stem.starts_with("mtp_layers.") && mtp_routed_is_exl3)));
@@ -727,6 +745,7 @@ impl Model {
             spec,
             contract,
             mtp,
+            mtp_linear,
             core_mode,
             routed_is_exl3,
             mtp_routed_is_exl3,
@@ -834,7 +853,7 @@ impl FamilyModel for Model {
         } else {
             let base_stem = stem.strip_suffix(".weight").unwrap_or(stem);
             let compact_trellis = self.core_mode.is_trellis()
-                && core::compact_core_shape(&self.cfg, base_stem).is_some();
+                && core::on_keep_list(&self.cfg, base_stem, self.mtp_linear);
             let exl3_core_bits_ok = exl3.is_some_and(|(bits, _)| {
                 self.core_mode
                     .trellis_width()
@@ -1035,7 +1054,7 @@ impl Family for NemoChonk {
         }
         let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
         let _ = fitq2::core_code_marker(&cfg, manifest)?;
-        dense_slices(view, ranks, &expected(&cfg, false), |stem| {
+        dense_slices(view, ranks, &expected(&cfg, None), |stem| {
             compact_core_shape_and_split(&cfg, stem, ranks).map(|(_, split)| split)
         })
         .map(Some)
@@ -1049,7 +1068,7 @@ impl Family for NemoChonk {
             plan_dense_staging, plan_exact_staging, resident_accounting, ExpertTileOrder,
             MatrixBytes, RoutedLayerStaging,
         };
-        use cuteafd_loader_plan::plan::fitq2::ExecutablePlan;
+        use cuteafd_loader_plan::plan::fitq2::{ExecutableDeployment, ExecutablePlan};
 
         let checkpoint = ctx.input.checkpoint();
         if !checkpoint.missing_shards.is_empty() {
@@ -1059,7 +1078,7 @@ impl Family for NemoChonk {
         let catalog = fitq2::Fitq2Catalog::open(&cfg, ctx.view, ctx.rtx_gpus)?;
 
         let exact = plan_exact_staging(ctx.view)?;
-        let expected_trunk = core::expected(&cfg, false);
+        let expected_trunk = core::expected(&cfg, None);
         let dense = plan_dense_staging(ctx.view, &expected_trunk, 0, ctx.rtx_gpus, |stem| {
             core::compact_core_shape_and_split(&cfg, stem, ctx.rtx_gpus).map(|(_, split)| split)
         })?;
@@ -1125,6 +1144,40 @@ impl Family for NemoChonk {
         );
 
         let routed_backend = catalog.routed_backend();
+        let tiers = catalog.routed_manifest.decoder_tiers();
+        let h128_blocks = cfg.moe.expert_hidden_dim / 128;
+        let spark_worlds: Vec<usize> = (1..=8)
+            .filter(|&w| h128_blocks > 0 && h128_blocks % w == 0)
+            .collect();
+        let fitq2_experts = spark_exl3_package_key(&cfg, Exl3Codebook::FitqF32, tiers).map(
+            |package| ExpertContract {
+                package,
+                block: 128,
+                spark_worlds,
+                local: Ok(format!(
+                    "RTX FITQ 2.0 K{} ungated clamped-ReLU^2 LatentMoE",
+                    tier_tag(tiers)
+                )),
+            },
+        );
+        let moe_sublayers: Vec<u32> = cfg
+            .moe_blocks()
+            .into_iter()
+            .map(|b| cfg.blocks[b].mixer_sublayer as u32)
+            .collect();
+        let base_deployment = |mtp: bool| ExecutableDeployment {
+            experts: fitq2_experts.clone(),
+            spec: Some(build_spec(
+                &cfg,
+                mtp,
+                catalog.has_vision,
+                catalog.core_mode,
+                true,
+                Some(Exl3Codebook::FitqF32),
+                tiers,
+            )),
+            ..Default::default()
+        };
         let layout_prefill = ctx.options.layout.as_ref().map(|l| l.fitq_prefill);
         for req in [Some(ctx.options.fitq_prefill), layout_prefill]
             .into_iter()
@@ -1148,6 +1201,7 @@ impl Family for NemoChonk {
                         what: format!("NemoChonk FITQ 2.0 prefill refused: {err}"),
                         how: "NemoChonk ungated clamped_relu2 FITQ 2.0 routed experts and dense core run A16 only; set EXL3_PREFILL=auto or exact.".into(),
                     }],
+                    deployment: base_deployment(catalog.has_mtp),
                 }));
             }
         }
@@ -1170,6 +1224,7 @@ impl Family for NemoChonk {
                     what: "NemoChonk FITQ 2.0 inventory: pass --layout for the joint owner solve".into(),
                     how: "Run cuteafd plan --layout with RTX and optional Spark budgets.".into(),
                 }],
+                deployment: base_deployment(catalog.has_mtp),
             }));
         };
 
@@ -1195,6 +1250,7 @@ impl Family for NemoChonk {
                         what: format!("NemoChonk FITQ 2.0 placement refused: {error:#}"),
                         how: "Use an even H128 Spark world (Nano: 0/1/2/4/8, Flash: 0/1/2/4/7/8), automatic RTX onboarding, a smaller KV format, or more device memory.".into(),
                     }],
+                    deployment: base_deployment(catalog.has_mtp),
                 }));
             }
         };
@@ -1253,6 +1309,39 @@ impl Family for NemoChonk {
             });
         }
 
+        let solved_spark_expert_layers = if sparks > 0 {
+            moe_sublayers
+                .get(outcome.onboard_layers..)
+                .unwrap_or(&[])
+                .to_vec()
+        } else {
+            Vec::new()
+        };
+        let span_rows = outcome.prefill_rows.saturating_mul(outcome.prefill_waves);
+        let prefill_reserve_rows = layout_opts
+            .prefill_reserve_rows
+            .unwrap_or(cuteafd_loader_placement::serving_capacity::prefill_waves::RESERVE_ROWS);
+        let deployment = ExecutableDeployment {
+            prefill_unit_rows: Some(outcome.prefill_rows),
+            prefill_waves: Some(outcome.prefill_waves),
+            prefill_span_rows: Some(span_rows),
+            prefill_reserve_rows: Some(prefill_reserve_rows),
+            prefill_transports: Some(u64::from(!solved_spark_expert_layers.is_empty())),
+            onboard_layers: Some(outcome.onboard_layers),
+            solved_spark_expert_layers: Some(solved_spark_expert_layers),
+            experts: fitq2_experts,
+            spec: Some(build_spec(
+                &cfg,
+                outcome.mtp,
+                catalog.has_vision,
+                catalog.core_mode,
+                true,
+                Some(Exl3Codebook::FitqF32),
+                tiers,
+            )),
+            speculator: Some(if outcome.mtp { "mtp" } else { "off" }),
+        };
+
         if hints.is_empty() {
             Ok(Some(ExecutablePlan {
                 runtime: RuntimeStatus::Serving,
@@ -1264,6 +1353,7 @@ impl Family for NemoChonk {
                 placement_supported: true,
                 fits: true,
                 hints: Vec::new(),
+                deployment,
             }))
         } else {
             Ok(Some(ExecutablePlan {
@@ -1276,6 +1366,7 @@ impl Family for NemoChonk {
                 placement_supported: false,
                 fits: false,
                 hints,
+                deployment,
             }))
         }
     }

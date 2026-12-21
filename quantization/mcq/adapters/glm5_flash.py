@@ -11,10 +11,11 @@ the same code runs the published 45-layer checkpoint and a small test snapshot.
 
 Units, in causal order: ``embed`` (embedding and the bundled vision tower),
 ``layer-00`` .. ``layer-NN`` (target decoder layers), ``head`` (final norm and
-vocabulary head; it writes the MTP input boundary) and ``layer-<N+1>`` (the MTP
-decoder layer). Original retains the BF16 MTP projections. The compact views
-store its core at the core widths and its routed experts at the expert width.
-The input projection ``eh_proj`` stays source-native in every view.
+vocabulary head; it writes the shifted normalized target hidden boundary) and
+``layer-<N+1>`` (the MTP envelope and decoder layer). Original retains the BF16
+MTP projections. The compact views and FITQ 2.0 store its core (``eh_proj``,
+attention and shared experts) at the core bitrate and its routed experts under
+the expert allocation; only norms and routers stay source-native.
 """
 from __future__ import annotations
 
@@ -34,7 +35,7 @@ PREFIX = "model.language_model."
 PARTS = ("gate_proj", "up_proj", "down_proj")
 EXPERT_STAGES = (("gate_proj", "up_proj"), ("down_proj",))
 KDA, MLA = "linear_attention", "deepseek_sparse_attention"
-MTP_NATIVE = ("enorm", "hnorm", "eh_proj")     # the MTP input envelope: read by the head unit, never quantized
+MTP_ENVELOPE = ("enorm", "hnorm", "eh_proj")   # the MTP input envelope: owned by the MTP unit; eh_proj is core
 GROUP_SIZE = 16                                # experts per read unit: orchestration, not numerics
 CHUNK_ROWS = 2048
 QUERY_BLOCK = 2048                             # sparse-attention queries per vendor call on a longer record; fixed, as
@@ -270,6 +271,8 @@ class Adapter:
         self._units = list(self._all if units is None else units)
         if [unit for unit in self._all if unit in self._units] != self._units or self._units[:1] != ["embed"]:
             raise ValueError("units must start at the embedding and keep the causal order")
+        if self._unit(self.layers) in self._units and any(ids.numel() < 2 for ids in self.prompts):
+            raise ValueError("the MTP drafter pairs each position with the next token: every prompt needs two or more")
         self._roles = self._assign_roles()
 
     # The layer graph.
@@ -340,8 +343,7 @@ class Adapter:
                 index, leaf = name.removeprefix(PREFIX + "layers.").split(".", 1)
                 if not index.isdigit() or int(index) > self.layers:
                     raise ValueError(f"source tensor outside the layer schedule: {name}")
-                envelope = int(index) == self.layers and leaf.removesuffix(".weight") in MTP_NATIVE
-                owners[name] = "head" if envelope else self._unit(int(index))
+                owners[name] = self._unit(int(index))
                 module = selected.get(name)
                 roles[name] = ("native" if module is None else "drafter" if module.drafter
                                else "expert" if module.expert else "core")
@@ -366,7 +368,7 @@ class Adapter:
             expected = {prefix + name for key in block.state_dict() if not key.startswith("mlp.experts.")
                         for name in flash.checkpoint_names(key)}
             if index == self.layers:
-                expected |= {prefix + leaf + ".weight" for leaf in (*MTP_NATIVE, "shared_head.norm")}
+                expected |= {prefix + leaf + ".weight" for leaf in (*MTP_ENVELOPE, "shared_head.norm")}
             actual = {name for name in self.inventory
                       if name.startswith(prefix) and self._roles[name] not in ("expert", "drafter")}
             if actual != expected:
@@ -430,8 +432,8 @@ class Adapter:
         core = sorted((extent for name, extent in self.inventory.items()
                        if self._owners[name] == unit and self._roles[name] not in ("expert", "drafter")),
                       key=lambda extent: (extent.file, extent.offset))
-        if unit == "head":
-            # The MTP input boundary needs the token embedding again; it is written once, by ``embed``.
+        if unit == self._unit(self.layers):
+            # The MTP input envelope pairs the target's hidden state with the next token's embedding; written once by ``embed``.
             core.append(self.inventory[PREFIX + "embed_tokens.weight"])
         plan = [sourcing.ReadUnit(f"{unit}/core", tuple(core), unit)]
         spec = self.expert_groups(unit)
@@ -478,15 +480,19 @@ class Adapter:
         if unit == "embed":
             return SimpleNamespace(embedding=owned(PREFIX + "embed_tokens.weight"))
         if unit == "head":
-            mtp = self._layer_prefix(self.layers)
-            eh_proj = owned(mtp + "eh_proj.weight")
-            return SimpleNamespace(
-                embedding=owned(PREFIX + "embed_tokens.weight"), norm=self._norm(owned(PREFIX + "norm.weight")),
-                head=owned("lm_head.weight"), enorm=self._norm(owned(mtp + "enorm.weight")),
-                hnorm=self._norm(owned(mtp + "hnorm.weight")), eh_proj=lambda rows: F.linear(rows, eh_proj))
+            return SimpleNamespace(norm=self._norm(owned(PREFIX + "norm.weight")), head=owned("lm_head.weight"))
         index = self._index(unit)
         block = self._meta_block(index)
         _LeaseSource(self.document, tensors).materialize_block(block, index, device)
+        if index == self.layers:
+            mtp = self._layer_prefix(self.layers)
+            block.enorm = self._norm(owned(mtp + "enorm.weight"))
+            block.hnorm = self._norm(owned(mtp + "hnorm.weight"))
+            eh_proj = torch.nn.Linear(2 * self.width, self.width, bias=False, device="meta")
+            eh_proj.weight = torch.nn.Parameter(owned(mtp + "eh_proj.weight"), requires_grad=False)
+            block.eh_proj = eh_proj
+            # Keep the token embedding on the host outside ``state_dict`` so it never sits beside the expert bank on GPU.
+            object.__setattr__(block, "_embedding", tensors[PREFIX + "embed_tokens.weight"].cpu().clone())
         return block
 
     # Calibration, in causal order.
@@ -500,19 +506,42 @@ class Adapter:
         mlp = "mlp.shared_experts." if self._sparse(index) else "mlp."
         attention = (dict(x=("q_proj", "k_proj", "v_proj"), o=("o_proj",)) if self._kind(index) == KDA else
                      dict(x=("q_a_proj", "kv_a_proj_with_mqa"), q_b=("q_b_proj",), o=("o_proj",)))
-        return {**{tap: tuple("self_attn." + leaf for leaf in leaves) for tap, leaves in attention.items()},
+        envelope = dict(eh=("eh_proj",)) if index == self.layers else {}
+        return {**envelope, **{tap: tuple("self_attn." + leaf for leaf in leaves) for tap, leaves in attention.items()},
                 "normalized": (mlp + "gate_proj", mlp + "up_proj"), "down": (mlp + "down_proj",)}
 
-    def _inputs(self, block, state):
+    def _mtp_aligned(self, block, state, ids):
+        """Aligned MTP inputs from the shifted normalized target hidden state and next-token embeddings."""
+        target, positions = state["hidden"], state["position_ids"]
+        shifted = ids[:, 1:].contiguous()
+        if shifted.shape != target.shape[:2] or positions.shape != target.shape[:2]:
+            raise ValueError("Flash MTP requires matching shifted tokens, positions and target hidden states")
+        embedded = F.embedding(shifted, block._embedding).to(target.device)
+        if embedded.shape != target.shape or embedded.dtype != target.dtype:
+            raise ValueError("Flash MTP embedding and target norm geometry differs")
+        embedded = torch.where(positions.unsqueeze(-1) == 0, torch.zeros_like(embedded), embedded)
+        return dict(target_hidden=target, inputs_embeds=embedded, position_ids=positions)
+
+    def _mtp_envelope(self, block, state, ids):
+        aligned = self._mtp_aligned(block, state, ids)
+        return torch.cat((block.enorm(aligned["inputs_embeds"]), block.hnorm(aligned["target_hidden"])), dim=-1)
+
+    def _inputs(self, block, state, ids=None):
         """One record's core inputs by tap (``_taps``), in causal order, and its attention output."""
         attention = block.self_attn
-        x = flash.attention_inputs(block, state["hidden"])
-        seen = dict(x=x)
+        seen = {}
+        if block.layer_idx == self.layers:
+            seen["eh"] = self._mtp_envelope(block, state, ids)
+            hidden = block.eh_proj(seen["eh"])
+        else:
+            hidden = state["hidden"]
+        x = flash.attention_inputs(block, hidden)
+        seen["x"] = x
         if block.block_type == MLA:
             seen["q_b"] = attention.q_a_layernorm(attention.q_a_proj(x))
         seen["o"] = _o_input(block, x, state.get("position_ids"))
         seen["attention"] = attention.o_proj(seen["o"])
-        seen["normalized"] = flash.attention_finish(block, state["hidden"], seen["attention"])[1]
+        seen["normalized"] = flash.attention_finish(block, hidden, seen["attention"])[1]
         seen["down"] = flash.shared_down_input(self._mlp(block), seen["normalized"])
         return seen
 
@@ -526,18 +555,27 @@ class Adapter:
                 rows=lambda: (module.norm(record["hidden"].mean(2)) for _, record in context.edge("hidden")))
             return
         block, prefix = module, self._layer_prefix(self._index(unit))
+        mtp = block.layer_idx == self.layers
         captures = {tap: {prefix + leaf: flash.module(block, leaf).weight for leaf in leaves}
                     for tap, leaves in self._taps(block.layer_idx).items()}
         mlp = context.state["mlp"] = context.routed_inputs()
         # Only what the routed phase and ``finish`` read again is kept: the attention output (not the mHC streams it
         # expands to, four times the bytes) and the MLP input.
         kept = ("attention", "normalized")
+
+        def records():
+            if mtp:
+                for (_, state), ids in zip(context.edge(), self.prompts, strict=True):
+                    yield state, ids
+                return
+            for _, state in context.edge():
+                yield state, None
         if context.hessian is not None:
             # An encoding pass feeds each core Hessian during its one forward, one add per record in corpus order.
             hessians = {tap: context.hessian(next(iter(weights.values())).shape[1]) for tap, weights in captures.items()}
             with calibrate.HessianFeed(hessians, device) as feed:
-                for _, state in context.edge():
-                    seen = self._inputs(block, state)
+                for state, ids in records():
+                    seen = self._inputs(block, state, ids)
                     feed.add({tap: _fresh(seen[tap]) for tap in hessians})
                     mlp.append({key: seen[key] for key in kept})
                     del seen, state
@@ -545,15 +583,15 @@ class Adapter:
             for tap, weights in captures.items():
                 yield calibrate.Capture(modules=weights, widths=self.core_widths, hessian=hessians.pop(tap))
             return
-        for _, state in context.edge():
-            seen = self._inputs(block, state)
+        for state, ids in records():
+            seen = self._inputs(block, state, ids)
             mlp.append({key: seen[key] for key in kept})
             del seen, state
         mlp.complete()
 
         def rows(tap):
             # Verification: the few held-out records' inputs, computed again when they are asked for.
-            return lambda: (self._inputs(block, state)[tap] for _, state in context.edge())
+            return lambda: (self._inputs(block, state, ids)[tap] for state, ids in records())
         for tap, weights in captures.items():
             yield calibrate.Capture(modules=weights, rows=rows(tap), widths=self.core_widths)
 
@@ -589,19 +627,25 @@ class Adapter:
                 yield dict(hidden=hidden.unsqueeze(2).expand(-1, -1, self.config["hc_mult"], -1))
             return
         if unit == "head":
-            mtp = fork_module("utils.glm5_flash_mtp")
             for (_, record), ids in zip(context.edge("hidden"), self.prompts, strict=True):
-                aligned = mtp.aligned_inputs(record["hidden"], ids.to(device), module.embedding, module.norm)
-                envelope = torch.cat((module.enorm(aligned["inputs_embeds"]),
-                                      module.hnorm(aligned["target_hidden"])), dim=-1)
-                yield dict(hidden=module.eh_proj(envelope), position_ids=aligned["position_ids"])
+                frontier = record["hidden"]
+                if frontier.ndim != 4 or frontier.shape[1] < 2 or ids.shape != frontier.shape[:2]:
+                    raise ValueError("Flash MTP requires matching [B,S,HC,H] and int64 [B,S] tokens")
+                yield dict(hidden=module.norm(frontier.mean(dim=2))[:, :-1].contiguous(),
+                           position_ids=torch.arange(1, ids.shape[1], device=device).unsqueeze(0))
             return
         block = module
         shared = self._mlp(block)
         offset = 0
-        for (_, state), (_, kept) in zip(context.edge("hidden"), context.state["mlp"].records(device=device),
-                                         strict=True):
-            residual, x = flash.attention_finish(block, state["hidden"], kept["attention"])
+        mtp = block.layer_idx == self.layers
+        items = (zip(context.edge("hidden", "position_ids"), context.state["mlp"].records(device=device),
+                     self.prompts, strict=True) if mtp else
+                 ((state, kept, None) for state, kept in zip(context.edge("hidden"),
+                                                             context.state["mlp"].records(device=device),
+                                                             strict=True)))
+        for (_, state), (_, kept), ids in items:
+            hidden = block.eh_proj(self._mtp_envelope(block, state, ids)) if mtp else state["hidden"]
+            residual, x = flash.attention_finish(block, hidden, kept["attention"])
             if not torch.equal(x, kept["normalized"]):
                 raise ValueError(f"{unit} attention boundary is not reproducible on this device")
             output = shared(x)
@@ -683,14 +727,16 @@ class Adapter:
         if unit == "embed":
             return None
         if unit == "head":
-            def envelope():
+            def frontier():
                 for (_, record), ids in zip(context.edge("hidden"), self.prompts, strict=True):
-                    ids = ids.to(context.device)
                     target = module.norm(record["hidden"].mean(2))
-                    rows = torch.cat((module.enorm(F.embedding(ids[:, 1:], module.embedding)),
-                                      module.hnorm(target[:, :-1])), dim=-1)
-                    yield dict(hidden=module.eh_proj(rows),
+                    yield dict(hidden=target[:, :-1].contiguous(),
                                position_ids=torch.arange(1, ids.shape[1], device=context.device).unsqueeze(0))
-            return envelope()
+            return frontier()
+        if unit == self._unit(self.layers):
+            mtp = fork_module("utils.glm5_flash_mtp").GlmFlashMTP(
+                module, module.enorm, module.hnorm, module.eh_proj, torch.nn.Identity())
+            return (dict(hidden=mtp.forward_aligned(self._mtp_aligned(module, state, ids))["hidden"])
+                    for (_, state), ids in zip(context.edge("hidden", "position_ids"), self.prompts, strict=True))
         return (dict(hidden=flash.native_forward(module, state)["hidden"]) for _, state in context.edge())
 

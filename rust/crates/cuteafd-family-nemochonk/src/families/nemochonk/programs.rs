@@ -355,12 +355,7 @@ pub fn compact_core_plan_for_rank(
     let decode_rows = resolved.decode_rows;
     let ranks = resolved.ranks();
     let head_gpu = weights::head_rank(ranks);
-    let checkpoint_has_mtp = cfg.mtp.is_some()
-        && if let Some(fitq2) = checkpoint.view.as_ref().and_then(|v| v.fitq2()) {
-            fitq2.records.contains_key("mtp_linear.weight")
-        } else {
-            checkpoint.contains_tensor("mtp_linear.weight")
-        };
+    let checkpoint_has_mtp = core::checkpoint_has_mtp(&cfg, checkpoint);
     match resolved.core_mode {
         CoreNumericsMode::Bf16 | CoreNumericsMode::Mxfp8W8A8 => Ok((names, None)),
         CoreNumericsMode::Fp8Block128 => {
@@ -368,7 +363,7 @@ pub fn compact_core_plan_for_rank(
             let decode_cap = fp8_phase_capacity(NemoChonkMqaMode::Decode, resolved)?;
             let prefill_cap = fp8_phase_capacity(NemoChonkMqaMode::Prefill, resolved)?;
             for (stem, &[n, k]) in &fp8 {
-                if !drafting && stem.starts_with("mtp_layers.") {
+                if !drafting && core::is_mtp_projection(stem) {
                     continue;
                 }
                 if stem == "output" {
@@ -383,7 +378,7 @@ pub fn compact_core_plan_for_rank(
                         ProjectionSchedule::RowTiled,
                     ));
                 } else {
-                    if stem.starts_with("mtp_layers.") && rank != head_gpu {
+                    if core::is_mtp_projection(stem) && rank != head_gpu {
                         continue;
                     }
                     names.insert(native_attention::name_scheduled(
@@ -393,7 +388,7 @@ pub fn compact_core_plan_for_rank(
                         ProjectionOutput::Bf16,
                         ProjectionSchedule::RowTiled,
                     ));
-                    if !stem.starts_with("mtp_layers.") {
+                    if !core::is_mtp_projection(stem) {
                         names.insert(native_attention::name_scheduled(
                             k,
                             n,
@@ -493,6 +488,19 @@ pub fn compact_core_plan_for_rank(
                     );
                     names.insert(req.to_owned());
                 }
+                let input_spec = programs.spec(&policy.native_input).with_context(|| {
+                    format!(
+                        "PROGRAMS.json lacks spec for NemoChonk dense input program {} for {stem}",
+                        policy.native_input
+                    )
+                })?;
+                cuteafd_ffi::dense_trellis::validate_input_k_order(&input_spec.geometry, book, width)
+                    .map_err(|err| {
+                        anyhow::anyhow!(
+                            "NemoChonk dense input program {} has invalid k_order for {stem} ({book}): {err}",
+                            policy.native_input
+                        )
+                    })?;
                 let fused = policy.fused_program_for(dtype);
                 if let Some(f) = fused {
                     ensure!(
@@ -1394,26 +1402,8 @@ mod tests {
         let checkpoint = Checkpoint::open_view(&view)?;
         let fp8_map = core::fp8_projections(&cfg, &checkpoint, true)?;
 
-        let trunk_shapes: Vec<(usize, usize)> = {
-            let mut s: Vec<_> = fp8_map
-                .iter()
-                .filter(|(stem, _)| stem.as_str() != "output" && !stem.starts_with("mtp_layers."))
-                .map(|(_, &[n, k])| (k, n))
-                .collect();
-            s.sort_unstable();
-            s.dedup();
-            s
-        };
-        let mtp_shapes: Vec<(usize, usize)> = {
-            let mut s: Vec<_> = fp8_map
-                .iter()
-                .filter(|(stem, _)| stem.starts_with("mtp_layers."))
-                .map(|(_, &[n, k])| (k, n))
-                .collect();
-            s.sort_unstable();
-            s.dedup();
-            s
-        };
+        let trunk_shapes = crate::families::nemochonk::weights::fp8_body_shapes(&fp8_map, false);
+        let mtp_shapes = crate::families::nemochonk::weights::fp8_body_shapes(&fp8_map, true);
         let head_shape = (cfg.dim, cfg.vocab_size);
 
         // Build a complete synthetic PROGRAMS.json containing m64, m128, and m4096 for all body shapes
@@ -1553,6 +1543,100 @@ mod tests {
         Ok(())
     }
 
+    /// #1079 / review #3937: a converted `mtp_linear` in `fp8-compact` is a drafter projection:
+    /// it joins the MTP decode bank `bind_mtp` binds, lives on the head rank only and gets no
+    /// trunk prefill program. A legacy BF16 `mtp_linear` stays outside every FP8 bank, as before.
+    #[test]
+    fn fp8_compact_mtp_linear_is_a_drafter_projection_in_either_form() -> Result<()> {
+        use crate::families::nemochonk::weights::fp8_body_shapes;
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader_nemochonk::families::nemochonk::core::MtpLinear;
+        use cuteafd_loader_nemochonk::plan::families::nemochonk::tests::{
+            flash_params_json, write_mc_fitqp_snapshot_with_mtp_linear,
+        };
+        use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let routed_backend = cuteafd_loader_nemochonk::families::nemochonk::weights::RoutedBackend::Exl3 {
+            codebook: cuteafd_loader_io::Exl3Codebook::Fitq,
+            tiers: vec![1032, 1023],
+        };
+        let base_args =
+            Cli::try_parse_from([
+                "nemochonk", "--host-cache-bytes", "0", "--core-view", "fp8-compact",
+                "--device", "0", "--split-device", "1",
+            ])?
+            .args;
+        for form in [MtpLinear::Bf16, MtpLinear::Quantized] {
+            let dir = tempfile::tempdir()?;
+            let cfg = write_mc_fitqp_snapshot_with_mtp_linear(dir.path(), &flash_params_json(), None, &sha, form);
+            let view = CheckpointView::select(dir.path(), CoreView::Fp8Compact)?;
+            let checkpoint = Checkpoint::open_view(&view)?;
+            assert_eq!(MtpLinear::in_fp8_view(&checkpoint)?, form);
+            let fp8_map = core::fp8_projections(&cfg, &checkpoint, true)?;
+            assert_eq!(fp8_map.contains_key("mtp_linear"), form.quantized(), "{form:?}");
+
+            // The envelope projects [e; h] (2d) to d.
+            let envelope = (2 * cfg.dim, cfg.dim);
+            let trunk_shapes = fp8_body_shapes(&fp8_map, false);
+            let mtp_shapes = fp8_body_shapes(&fp8_map, true);
+            assert!(!trunk_shapes.contains(&envelope), "{form:?}: envelope leaked into the trunk bank");
+            assert_eq!(mtp_shapes.contains(&envelope), form.quantized(), "{form:?}: MTP decode bank");
+
+            let mut entries = Vec::new();
+            let shapes: BTreeSet<(usize, usize)> = trunk_shapes.iter().chain(&mtp_shapes).copied().collect();
+            for &(k, n) in &shapes {
+                for cap in [64usize, 4096] {
+                    entries.push(json!({
+                        "name": native_attention::name_scheduled(k, n, cap, ProjectionOutput::Bf16, ProjectionSchedule::RowTiled),
+                        "capacity_rows": cap,
+                        "pointers": [{"name": "x"}, {"name": "weight"}, {"name": "scales"}, {"name": "out"}, {"name": "scratch"}],
+                        "scalars": [{"type": "int32"}],
+                        "scratch_bytes_at_capacity": {"scratch": 256},
+                        "geometry": {
+                            "input_features": k, "output_features": n,
+                            "output_dtype": ProjectionOutput::Bf16.torch_dtype(), "max_rows": cap,
+                            "decode_rows": 64, "scale_block": 128, "storage": "row_major_e4m3",
+                            "reduction": "canonical_fp8_gemv64_w8a16",
+                        }
+                    }));
+                }
+            }
+            let fixture = Fixture::build_for_tests()?;
+            let library = fixture.load()?;
+            fixture.register_programs(&library, &entries)?;
+            let programs = library.programs()?.with_manifest_value(json!({ "programs": entries }))?;
+
+            let mut resolved = options::resolve_for_checkpoint(&base_args, &cfg, true, true, 2, &routed_backend)?;
+            resolved.prefill.unit_rows = 128;
+            resolved.decode_rows = 64;
+            assert_eq!(resolved.core_mode, CoreNumericsMode::Fp8Block128);
+            assert_eq!(resolved.ranks(), 2);
+            let decode = native_attention::name_scheduled(
+                envelope.0, envelope.1, 64, ProjectionOutput::Bf16, ProjectionSchedule::RowTiled,
+            );
+            let prefill = native_attention::name_scheduled(
+                envelope.0, envelope.1, 4096, ProjectionOutput::Bf16, ProjectionSchedule::RowTiled,
+            );
+            let head_gpu = weights::head_rank(2);
+            for rank in 0..2 {
+                let (names, _) = compact_core_plan_for_rank(&programs, &cfg, &checkpoint, &resolved, rank, true)?;
+                assert_eq!(
+                    names.contains(&decode),
+                    form.quantized() && rank == head_gpu,
+                    "{form:?} rank {rank}: envelope decode program"
+                );
+                assert!(!names.contains(&prefill), "{form:?} rank {rank}: envelope must get no prefill program");
+                let (trunk_only, _) =
+                    compact_core_plan_for_rank(&programs, &cfg, &checkpoint, &resolved, rank, false)?;
+                assert!(!trunk_only.contains(&decode), "{form:?} rank {rank}: envelope in a non-drafting plan");
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn fitq2_native_compact_core_plan_tp1_tp2_fq6_plain8_and_missing_program_refusal() -> Result<()> {
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
@@ -1626,22 +1710,26 @@ mod tests {
             let mut row_policies = Vec::new();
             let mut entries = Vec::new();
             let mut seen_entries = BTreeSet::new();
-            let mut push_prog = |name: String, cap: usize| {
+            let mut push_prog = |name: String, cap: usize, k_order: Option<&str>| {
                 if seen_entries.insert(name.clone()) {
+                    let mut geom = json!({ "fitq_srow_bytes": 4 });
+                    if let Some(order) = k_order {
+                        geom["k_order"] = json!(order);
+                    }
                     entries.push(json!({
                         "name": name,
                         "capacity_rows": cap,
                         "pointers": [{"name": "a"}],
                         "scalars": [{"type": "int32"}],
                         "scratch_bytes_at_capacity": {},
-                        "geometry": { "fitq_srow_bytes": 4 },
+                        "geometry": geom,
                     }));
                 }
             };
             for &(k, n, side, is_head) in &shapes {
                 let out_dt = if is_head { "f32" } else { "bf16" };
                 let native = format!("trellis_nemochonk_k{k}_n{n}_s{side}_{book}");
-                let native_input = format!("trellis_input_k{k}_bf16");
+                let native_input = format!("trellis_input_k{k}_bf16_fitq2");
                 let output_program = format!("trellis_output_n{n}_{out_dt}");
                 row_policies.push(json!({
                     "shape": format!("nemochonk_k{k}_n{n}_s{side}"),
@@ -1654,9 +1742,9 @@ mod tests {
                     "native_input": native_input,
                     "output_program": output_program,
                 }));
-                push_prog(format!("dense_trellis_k6_{native}"), 4096);
-                push_prog(format!("dense_trellis_k6_{native_input}"), 4096);
-                push_prog(format!("dense_trellis_k6_{output_program}"), 4096);
+                push_prog(format!("dense_trellis_k6_{native}"), 4096, None);
+                push_prog(format!("dense_trellis_k6_{native_input}"), 4096, Some("fitq2"));
+                push_prog(format!("dense_trellis_k6_{output_program}"), 4096, None);
             }
             let manifest = json!({
                 "families": {
@@ -1797,6 +1885,43 @@ mod tests {
                     "{label} ({tag}): expected pre-C5/C6 fitq_srow_bytes refusal, got {err:#}"
                 );
             }
+
+            // Fail-closed refusal when FITQ native_input omits or drifts geometry.k_order != "fitq2".
+            for (tag, k_order_val) in [("k_order omitted", None), ("k_order natural", Some("natural"))] {
+                let mut bad_manifest = manifest.clone();
+                let mut bad_entries = entries.clone();
+                for entry in &mut bad_entries {
+                    if entry["name"].as_str().is_some_and(|n| n.contains("trellis_input_")) {
+                        let geom = entry["geometry"].as_object_mut().unwrap();
+                        match k_order_val {
+                            Some(v) => {
+                                geom.insert("k_order".into(), json!(v));
+                            }
+                            None => {
+                                geom.remove("k_order");
+                            }
+                        }
+                    }
+                }
+                bad_manifest["programs"] = json!(bad_entries);
+                let bad_fixture = Fixture::build_for_tests()?;
+                let bad_library = bad_fixture.load()?;
+                bad_fixture.register_programs(&bad_library, &bad_entries)?;
+                let bad_programs = bad_library.programs()?.with_manifest_value(bad_manifest)?;
+                let err = compact_core_plan_for_rank(
+                    &bad_programs,
+                    &cfg,
+                    &checkpoint,
+                    &resolved,
+                    head_gpu,
+                    true,
+                )
+                .unwrap_err();
+                assert!(
+                    err.to_string().contains("k_order"),
+                    "{label} ({tag}): expected k_order refusal, got {err:#}"
+                );
+            }
         }
         Ok(())
     }
@@ -1871,15 +1996,19 @@ mod tests {
         let mut row_policies = Vec::new();
         let mut entries = Vec::new();
         let mut seen_entries = BTreeSet::new();
-        let mut push_prog = |name: String, cap: usize| {
+        let mut push_prog = |name: String, cap: usize, k_order: Option<&str>| {
             if seen_entries.insert(name.clone()) {
+                let mut geom = json!({ "fitq_srow_bytes": 4 });
+                if let Some(order) = k_order {
+                    geom["k_order"] = json!(order);
+                }
                 entries.push(json!({
                     "name": name,
                     "capacity_rows": cap,
                     "pointers": [{"name": "a"}],
                     "scalars": [{"type": "int32"}],
                     "scratch_bytes_at_capacity": {},
-                    "geometry": { "fitq_srow_bytes": 4 },
+                    "geometry": geom,
                 }));
             }
         };
@@ -1889,7 +2018,7 @@ mod tests {
         for &(k, n, side, is_head) in &shapes {
             let out_dt = if is_head { "f32" } else { "bf16" };
             let native = format!("trellis_nemochonk_k{k}_n{n}_s{side}_{book}");
-            let native_input = format!("trellis_input_k{k}_bf16");
+            let native_input = format!("trellis_input_k{k}_bf16_fitq2");
             let output_program = format!("trellis_output_n{n}_{out_dt}");
             let mut policy = json!({
                 "shape": format!("nemochonk_k{k}_n{n}_s{side}"),
@@ -1902,23 +2031,23 @@ mod tests {
                 "native_input": native_input,
                 "output_program": output_program,
             });
-            push_prog(format!("dense_trellis_k6_{native}"), 4096);
-            push_prog(format!("dense_trellis_k6_{native_input}"), 4096);
-            push_prog(format!("dense_trellis_k6_{output_program}"), 4096);
+            push_prog(format!("dense_trellis_k6_{native}"), 4096, None);
+            push_prog(format!("dense_trellis_k6_{native_input}"), 4096, Some("fitq2"));
+            push_prog(format!("dense_trellis_k6_{output_program}"), 4096, None);
 
             // Attach a fused program to one BF16 body policy and one F32 head policy (`side == 1`).
             if !is_head && fused_bf16_full.is_none() {
                 let fused = format!("{native}_fused");
                 policy["fused_program"] = json!(fused);
                 let full = format!("dense_trellis_k6_{fused}");
-                push_prog(full.clone(), 4096);
+                push_prog(full.clone(), 4096, None);
                 fused_bf16_full = Some(full);
             }
             if is_head && side == 1 && fused_f32_full.is_none() {
                 let fused = format!("{native}_fused_f32");
                 policy["fused_f32_program"] = json!(fused);
                 let full = format!("dense_trellis_k6_{fused}");
-                push_prog(full.clone(), 4096);
+                push_prog(full.clone(), 4096, None);
                 fused_f32_full = Some(full);
             }
             row_policies.push(policy);

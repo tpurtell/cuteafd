@@ -454,7 +454,8 @@ def qwen4moe_draft_bf16_shapes():
 # fp8-compact (#613): the Qwen4-35B-A3B MC keep-list converted at load to block FP8, [N, K].
 # GDN in_proj_qkv / attention q_proj, GDN in_proj_z, GDN out_proj / attention o_proj,
 # attention k/v_proj and shared gate/up_proj, the indexer's index_qk_proj, shared down_proj.
-QWEN4MOE_FP8_CORE_SHAPES = ((8192, 2048), (4096, 2048), (2048, 4096), (512, 2048), (640, 2048), (2048, 512))
+# Includes the square MTP feedback FCs.
+QWEN4MOE_FP8_CORE_SHAPES = ((2048, 2048), (8192, 2048), (4096, 2048), (2048, 4096), (512, 2048), (640, 2048), (2048, 512))
 QWEN4MOE_FP8_HEAD_SHAPE = (248320, 2048)
 
 
@@ -4933,6 +4934,13 @@ def main() -> None:
                     and params.get("codebook", "").startswith("fitq_")
                     and geometry.get("fitq_srow_bytes", 2) != params.get("fitq_srow_bytes", 2)):
                 raise ValueError(f"{stem}: compiled fitq_srow_bytes differs from the requested ABI")
+            if family == "dense_trellis_k6" and op == "trellis_input":
+                want_k_order = "fitq2" if params.get("fitq2_order") else None
+                got_k_order = geometry.get("k_order")
+                if got_k_order != want_k_order:
+                    raise ValueError(
+                        f"{stem}: compiled k_order {got_k_order!r} differs from requested {want_k_order!r}"
+                    )
             minimum_sms = max(minimum_sms, program_minimum_sms(stem, geometry))
             if abi is not None and program_abi != abi:
                 raise ValueError(f"{stem}: card plans disagree on their ABI")

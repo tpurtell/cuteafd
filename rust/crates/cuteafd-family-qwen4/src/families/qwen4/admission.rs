@@ -404,11 +404,12 @@ pub(super) fn publish_reconciliation_for_family_with_witness(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_reconciliation_provenance(
+pub(super) fn build_reconciliation_provenance_for_shape(
     family: &str,
     args: &EngineArgs,
     devices: &[RuntimeSample],
-    solved: &cuteafd_loader_placement::placement::planner::ResolvedPlan,
+    prefill: cuteafd_loader_placement::placement::planner::PrefillShape,
+    onboard_layers: &[Vec<usize>],
     spark_world: usize,
     bound_spark_sessions: Option<&[u64]>,
     spark_preweight: Option<&[crate::shared::placement::preweight::PreweightRankWitness]>,
@@ -423,13 +424,197 @@ fn build_reconciliation_provenance(
     };
     let layout = format!("snapshot/{}; context/{}; slots/{}; kv/{:?}; prefill/{}x{} rows",
         args.snapshot.display(), args.max_context, args.slots, args.kv_format,
-        solved.decisions.prefill.rows, solved.decisions.prefill.waves);
+        prefill.rows, prefill.waves);
     Ok(reconciliation_provenance_for_family(
         family, cuteafd_core::build_identity().commit(), cuteafd_core::build_identity().dirty(), crate::shared::BUILD_TOOLCHAIN,
         &hash(&args.native_lib)?, &hash(&args.manifest)?, &layout, devices, spark_world,
-        &solved.decisions.onboard_layers, solved.decisions.prefill,
+        onboard_layers, prefill,
         bound_spark_sessions, spark_preweight, serving_encoder,
     ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_reconciliation_provenance(
+    family: &str,
+    args: &EngineArgs,
+    devices: &[RuntimeSample],
+    solved: &cuteafd_loader_placement::placement::planner::ResolvedPlan,
+    spark_world: usize,
+    bound_spark_sessions: Option<&[u64]>,
+    spark_preweight: Option<&[crate::shared::placement::preweight::PreweightRankWitness]>,
+    serving_encoder: Option<&cuteafd_loader_plan::plan::encoder::EncoderPlacement>,
+) -> Result<serde_json::Value> {
+    build_reconciliation_provenance_for_shape(
+        family,
+        args,
+        devices,
+        solved.decisions.prefill,
+        &solved.decisions.onboard_layers,
+        spark_world,
+        bound_spark_sessions,
+        spark_preweight,
+        serving_encoder,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_allocating_reconciliation_inputs(
+    family: &str,
+    args: &EngineArgs,
+    devices: &[RuntimeSample],
+    memory_layout: &cuteafd_core::memory_layout::MemoryLayout,
+    policy: &cuteafd_core::memory_policy::MemoryPolicy,
+    context_tokens: usize,
+    prefill: cuteafd_loader_placement::placement::planner::PrefillShape,
+    onboard_layers: &[Vec<usize>],
+    spark_world: usize,
+    bound_spark_sessions: Option<&[u64]>,
+    spark_preweight: &[crate::shared::placement::preweight::PreweightRankWitness],
+    serving_encoder: Option<&cuteafd_loader_plan::plan::encoder::EncoderPlacement>,
+) -> Result<serde_json::Value> {
+    use anyhow::ensure;
+    use cuteafd_core::memory_layout::DeviceKind as LayoutDeviceKind;
+
+    let rtx_count = memory_layout
+        .devices
+        .iter()
+        .filter(|d| d.kind == LayoutDeviceKind::Rtx)
+        .count();
+    let spark_count = memory_layout
+        .devices
+        .iter()
+        .filter(|d| d.kind == LayoutDeviceKind::Spark)
+        .count();
+    ensure!(
+        rtx_count == devices.len(),
+        "{family} allocating reconciliation RTX layout count ({rtx_count}) differs from preweight samples ({})",
+        devices.len()
+    );
+    ensure!(
+        spark_count == spark_world && spark_preweight.len() == spark_world,
+        "{family} allocating reconciliation Spark count ({spark_count}) / witness count ({}) differs from spark_world ({spark_world})",
+        spark_preweight.len()
+    );
+    ensure!(
+        if spark_world > 0 {
+            bound_spark_sessions.is_some_and(|sessions| sessions.len() == spark_world)
+        } else {
+            bound_spark_sessions.is_none_or(|sessions| sessions.is_empty())
+        },
+        "{family} allocating reconciliation bound_spark_sessions disagrees with spark_world ({spark_world})"
+    );
+
+    let provenance = build_reconciliation_provenance_for_shape(
+        family,
+        args,
+        devices,
+        prefill,
+        onboard_layers,
+        spark_world,
+        bound_spark_sessions,
+        Some(spark_preweight),
+        serving_encoder,
+    )?;
+    let mut inputs = crate::shared::memory_report::allocating_layout_inputs(
+        &memory_layout.devices,
+        provenance,
+        policy,
+    );
+    for device in &memory_layout.devices {
+        let key = format!("device.{}", device.name());
+        let other = &inputs[&key]["other_bytes"];
+        ensure!(
+            other.as_u64() == Some(0),
+            "{family} {} requires other_bytes == 0, got {other}",
+            device.name()
+        );
+    }
+    let pool_tokens = memory_layout.pool_tokens;
+    let page_rows = super::engine::PAGE_ROWS as u64;
+    inputs["family"] = serde_json::json!(family);
+    inputs["context_tokens"] = serde_json::json!(context_tokens);
+    inputs["pool_tokens"] = serde_json::json!(pool_tokens);
+    inputs["kv_geometry"] = serde_json::json!({
+        "pages": pool_tokens.checked_div(page_rows),
+        "tokens_per_page": page_rows,
+        "capacity_tokens": pool_tokens,
+        "status": "admitted allocating fit geometry; live occupancy not captured",
+    });
+    inputs["graph_node_padding"] = serde_json::json!({
+        "value": policy.graph_node_padding,
+        "source": "GRAPH_NODE_PADDING percentage/bytes per node; independent of GPU_RESERVE",
+    });
+    inputs["memory_padding"] = serde_json::json!({
+        "bytes_per_gpu": policy.release_padding(),
+        "source": if policy.gpu_reserve.is_some() {
+            "GPU_RESERVE override"
+        } else if policy.memory_padding.is_some() {
+            "MEMORY_PADDING / --memory-padding"
+        } else {
+            "cuteafd-core::memory_policy::DEFAULT_MEMORY_PADDING"
+        },
+    });
+    inputs["prefill_rows"] = serde_json::json!(prefill.rows);
+    inputs["prefill_waves"] = serde_json::json!(prefill.waves);
+    inputs["prefill_span_rows"] = serde_json::json!(prefill.rows.saturating_mul(prefill.waves));
+    inputs["onboard_layers"] = serde_json::json!(onboard_layers);
+    Ok(inputs)
+}
+
+/// Publish the allocating-layout admission owners, dashboard plan, KV geometry, and
+/// `memory_reconciliation_provenance` (including Spark pre-weight witnesses and bound
+/// sessions when present) for routes whose allocating [`MemoryLayout`] already owns
+/// every charged device item (such as Qwen4 MoE native FITQ 2.0).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn publish_allocating_reconciliation_for_family_with_witness(
+    family: &str,
+    args: &EngineArgs,
+    devices: &[RuntimeSample],
+    memory_layout: &cuteafd_core::memory_layout::MemoryLayout,
+    policy: &cuteafd_core::memory_policy::MemoryPolicy,
+    context_tokens: usize,
+    prefill: cuteafd_loader_placement::placement::planner::PrefillShape,
+    onboard_layers: &[Vec<usize>],
+    spark_world: usize,
+    bound_spark_sessions: Option<&[u64]>,
+    spark_preweight: &[crate::shared::placement::preweight::PreweightRankWitness],
+    serving_encoder: Option<&cuteafd_loader_plan::plan::encoder::EncoderPlacement>,
+) -> Result<()> {
+    let inputs = build_allocating_reconciliation_inputs(
+        family,
+        args,
+        devices,
+        memory_layout,
+        policy,
+        context_tokens,
+        prefill,
+        onboard_layers,
+        spark_world,
+        bound_spark_sessions,
+        spark_preweight,
+        serving_encoder,
+    )?;
+    if let Ok(kv) = policy.kv(context_tokens as u64) {
+        let pool = cuteafd_core::memory_policy::PoolBreakdown {
+            kv,
+            pool_tokens: memory_layout.pool_tokens,
+        };
+        for device in &memory_layout.devices {
+            let key = format!("device.{}", device.name());
+            if let Ok(breakdown) = serde_json::from_value::<cuteafd_core::memory_policy::DeviceBreakdown>(
+                inputs[&key].clone(),
+            ) {
+                let line = cuteafd_core::memory_policy::render_line(&breakdown, &pool);
+                tracing::info!(
+                    target: "cuteafd::memory_policy",
+                    "{line}; GRAPH_NODE_PADDING {} (included in graph owner)",
+                    policy.graph_node_padding
+                );
+            }
+        }
+    }
+    cuteafd_ffi::memory_ledger::fault::set_inputs(inputs);
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

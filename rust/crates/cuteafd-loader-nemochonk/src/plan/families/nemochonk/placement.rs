@@ -189,7 +189,7 @@ pub fn header_inventory_for(
         .iter()
         .map(|t| (t.meta.name.clone(), t.meta.shape.clone(), t.meta.byte_length))
         .collect();
-    let checkpoint_has_mtp = cfg.mtp.is_some() && checkpoint.contains_tensor("mtp_linear.weight");
+    let checkpoint_has_mtp = core::checkpoint_has_mtp(cfg, checkpoint);
     let compact_core = if core_mode.is_trellis() {
         let codebook = cuteafd_loader_placement::plan::fitq_prefill::declared_codebook(
             &checkpoint.config,

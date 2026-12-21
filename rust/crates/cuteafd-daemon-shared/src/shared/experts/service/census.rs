@@ -6,22 +6,28 @@ use std::time::Instant;
 
 // One live ledger snapshot for all lanes. Never log addresses or infer identity
 // from matching tags or sizes. A null backing leaves that view unqualified.
-fn backing(allocations: &[AllocationRecord], view: CuteafdDeviceBuffer) -> Option<serde_json::Value> {
-    if view.ptr.is_null() || view.bytes == 0 { return None; }
+fn device_view(allocations: &[AllocationRecord], name: &str, view: CuteafdDeviceBuffer) -> serde_json::Value {
+    let mut record = serde_json::json!({"name": name, "bytes": view.bytes, "backing": null});
+    if view.ptr.is_null() || view.bytes == 0 { return record; }
     let start = view.ptr as usize;
-    let end = start.checked_add(view.bytes)?;
-    let mut matches = allocations.iter().enumerate().filter(|(_, a)| {
+    let Some(end) = start.checked_add(view.bytes) else { return record; };
+    let mut candidates: Vec<_> = allocations.iter().enumerate().filter(|(_, a)| {
         matches!(a.key.space, Space::Device | Space::Carveout | Space::Managed)
             && a.key.device == view.device_id && a.address <= start
             && a.address.checked_add(a.bytes).is_some_and(|limit| end <= limit)
-    });
-    let (id, a) = matches.next()?;
-    if matches.next().is_some() { return None; }
-    Some(serde_json::json!({
+    }).map(|(id, a)| serde_json::json!({
         "allocation_id": id, "offset": start - a.address, "backing_bytes": a.bytes,
         "space": a.key.space.label(), "component": a.key.tag.owner,
         "owner": a.key.owner, "scope": a.key.scope,
-    }))
+    })).collect();
+    // Nested carveouts can match along with their arena. Preserve all relative
+    // extents for inspection without choosing a winner or counting them twice.
+    if candidates.len() == 1 {
+        record["backing"] = candidates.pop().unwrap();
+    } else if !candidates.is_empty() {
+        record["backing_candidates"] = serde_json::Value::Array(candidates);
+    }
+    record
 }
 
 pub(super) fn device_views(executions: &[super::backend::Execution<'_, '_>],
@@ -36,9 +42,7 @@ pub(super) fn device_views(executions: &[super::backend::Execution<'_, '_>],
             _ => continue,
         };
         let live = allocations.get_or_insert_with(memory_ledger::allocations);
-        let views: Vec<_> = buffers.into_iter().map(|(name, view)| serde_json::json!({
-            "name": name, "bytes": view.bytes, "backing": backing(live, view),
-        })).collect();
+        let views: Vec<_> = buffers.into_iter().map(|(name, view)| device_view(live, &name, view)).collect();
         records.push(serde_json::json!({
             "backend": backend, "execution": format!("{:?}", extent.owner), "capacity": extent.capacity,
             "compiled_capacity": extent.compiled, "views": views,
@@ -212,16 +216,35 @@ mod tests {
         let first = allocate()?;
         let second = allocate()?;
         let live = memory_ledger::allocations();
-        let a = backing(&live, first.buffer).unwrap();
-        let b = backing(&live, second.buffer).unwrap();
+        let a = &device_view(&live, "a", first.buffer)["backing"];
+        let b = &device_view(&live, "b", second.buffer)["backing"];
         assert_ne!(a["allocation_id"], b["allocation_id"]);
         let tail = CuteafdDeviceBuffer { ptr: first.buffer.ptr.cast::<u8>().wrapping_add(16).cast(),
             bytes: first.buffer.bytes - 16, ..first.buffer };
-        let alias = backing(&live, tail).unwrap();
+        let alias = &device_view(&live, "alias", tail)["backing"];
         assert_eq!(alias["allocation_id"], a["allocation_id"]);
         assert_eq!(alias["offset"], 16);
-        assert!(backing(&live, CuteafdDeviceBuffer { bytes: tail.bytes + 1, ..tail }).is_none());
-        assert!(backing(&live, CuteafdDeviceBuffer { device_id: -1, ..tail }).is_none());
+        assert!(device_view(&live, "bad", CuteafdDeviceBuffer { bytes: tail.bytes + 1, ..tail })["backing"].is_null());
+        assert!(device_view(&live, "bad", CuteafdDeviceBuffer { device_id: -1, ..tail })["backing"].is_null());
+
+        let parent = live[a["allocation_id"].as_u64().unwrap() as usize];
+        let mut nested = parent;
+        nested.key.space = Space::Carveout;
+        nested.address += 8;
+        nested.bytes -= 8;
+        let ledger = [parent, nested];
+        let ambiguous = device_view(&ledger, "nested", tail);
+        assert!(ambiguous["backing"].is_null());
+        let candidates = ambiguous["backing_candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0]["offset"], 16);
+        assert_eq!(candidates[1]["offset"], 8);
+        assert_eq!(candidates[1]["space"], "carveout");
+        assert_eq!(candidates[1]["backing_bytes"], nested.bytes);
+        let full = device_view(&ledger, "arena", first.buffer);
+        assert_eq!(full["backing"]["allocation_id"], candidates[0]["allocation_id"]);
+        assert_ne!(candidates[0]["allocation_id"], candidates[1]["allocation_id"]);
+        assert!(full.get("backing_candidates").is_none());
         Ok(())
     }
 

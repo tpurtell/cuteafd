@@ -61,6 +61,7 @@ pub(super) fn validate_abi(op: &str, spec: &ProgramSpec) -> Result<()> {
         ("hc_post_pre", None) => ("x residual inject norm w_di w_up residual_out y scratch", b"i", 4096),
         ("hc_post", None) => ("x residual inject out", b"i", 4096),
         ("head", None) => ("streams norm w_down w_up out scratch", b"i", 4096),
+        ("mtp_norm", None) => ("hidden hidden_rows embed norm_hidden norm_embed normed_hidden normed_embed inject", b"i", 4096),
         ("mtp_feedback", None) => ("hidden hidden_rows embed norm_hidden norm_embed fc_hidden fc_embed streams delta inject scratch", b"i", 4096),
         ("shared", None) => ("x w_gate_up w_down out scratch", b"i", 4096),
         // Fixed split-K router: FP32 partials in the step scratch (#552 stage 2).
@@ -205,6 +206,8 @@ mod tests {
         }
         let (attention, kv) = (cfg.heads * cfg.head_dim, cfg.kv_heads * cfg.head_dim);
         for (op, pointers, geometry, scratch) in [
+            ("mtp_norm", "hidden hidden_rows embed norm_hidden norm_embed normed_hidden normed_embed inject",
+                serde_json::json!({"hidden": cfg.hidden, "streams": cfg.hc_count, "eps": cfg.rms_norm_eps}), None),
             ("attn_pack", "q k v index_qk proj", serde_json::json!({"widths": [2 * attention, kv, kv,
                 (cfg.index_heads + 1) * cfg.index_head_dim], "in_width": cfg.attn_in_width()}), None),
             ("attn_gate", "attn gate out", serde_json::json!({"width": attention}), None),
@@ -226,7 +229,7 @@ mod tests {
         let cfg = config()?;
         let mut specs = exported()?;
         let compact = compact_exports(&cfg, &specs);
-        assert_eq!(compact.len(), 7);
+        assert_eq!(compact.len(), 8);
         specs.extend(compact.clone());
         for &layout in GqaRowServingLayout::ALL {
             bind(&cfg, layout, &specs)?;
@@ -235,7 +238,9 @@ mod tests {
             assert!(compact.keys().all(|name| selected_names.contains(name.as_str())));
             packed_inventory(cfg.architecture, selected_names.iter().copied())?;
         }
-        let drift: [(&str, fn(&mut ProgramSpec)); 8] = [
+        let drift: [(&str, fn(&mut ProgramSpec)); 10] = [
+            ("qwen4moe_mtp_norm", |spec| spec.pointers.swap(5, 6)),
+            ("qwen4moe_mtp_norm", |spec| spec.geometry["streams"] = 1.into()),
             ("qwen4moe_gdn_projected_m64", |spec| spec.pointers.swap(1, 2)),
             ("qwen4moe_gdn_projected_m64", |spec| spec.geometry["chunked_min_rows"] = 64.into()),
             ("qwen4moe_gdn_projected_m4096", |spec| spec.geometry["projected_inputs"] = false.into()),

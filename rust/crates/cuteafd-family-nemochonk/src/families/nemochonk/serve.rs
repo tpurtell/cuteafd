@@ -99,7 +99,7 @@ pub(super) fn checked(
                     cfg, rr,
                 )?;
             }
-            let has_mtp = cfg.mtp.is_some() && checkpoint.contains_tensor("mtp_linear.weight");
+            let has_mtp = cuteafd_loader_nemochonk::families::nemochonk::core::checkpoint_has_mtp(&cfg, checkpoint);
             let catalog = input.expert_catalog().ok();
             let (has_supported_experts, routed_backend) = match catalog {
                 Some(c)

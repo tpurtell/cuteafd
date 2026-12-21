@@ -25,6 +25,8 @@ use crate::shared::qwen::weights::WeightReader;
 
 #[path = "weights_arena.rs"]
 pub(super) mod arena;
+#[path = "weights_fitq2_mtp.rs"]
+pub mod fitq2_mtp;
 
 pub const PREFIX: &str = "model.language_model.";
 /// Rows of the shared expert's packed gate/up/gate-logit operand.
@@ -66,6 +68,13 @@ pub enum SplitWeights<'a> {
 }
 
 impl<'a> SplitWeights<'a> {
+    fn members(&self) -> Vec<(&'static str, &Allocation<'a>)> {
+        match self {
+            Self::Trellis(w) => vec![("trellis", &w.payload), ("suh", &w.suh), ("svh", &w.svh)],
+            Self::Fp8 { values, scales, .. } => vec![("fp8", values), ("scales", scales)],
+        }
+    }
+
     fn allocations(&self) -> Vec<&Allocation<'a>> {
         match self {
             Self::Trellis(w) => vec![&w.payload, &w.suh, &w.svh],
@@ -309,11 +318,13 @@ impl Qwen4Weights<'_> {
     /// the keep-list in the view's one split representation and nothing else in its place (the
     /// arenas fixed each owner's bytes).
     pub fn check_compact_residency(&self) -> Result<()> {
-        // The compact keep-list covers only the target. Native MTP retains
-        // one BF16 core layer and shares the target's trellis head.
+        // Native MTP shares the trellis head but has an independent core representation.
         if let Some(mtp) = &self.mtp {
             ensure!(matches!(self.head, Qwen4Head::Trellis(_)), "MC native MTP requires a trellis core");
-            mtp.layer.check_single_residency(false).context("the MC MTP layer")?;
+            match mtp.feedback {
+                MtpFeedback::Fused(_) => { mtp.layer.check_single_residency(false).context("the MC MTP layer")?; }
+                MtpFeedback::Split(_) => mtp.layer.check_compact_residency()?,
+            }
         }
         let fp8 = matches!(self.head, Qwen4Head::BlockFp8 { .. });
         for (index, layer) in self.layers.iter().enumerate() {
@@ -334,18 +345,72 @@ pub struct MtpWeights<'a> {
     /// `pre_fc_norm_hidden` [4H], `pre_fc_norm_embedding` [H], `fc_hidden`, `fc_embedding` [H, H].
     pub norm_hidden: Allocation<'a>,
     pub norm_embed: Allocation<'a>,
-    pub fc_hidden: Allocation<'a>,
-    pub fc_embed: Allocation<'a>,
+    pub feedback: MtpFeedback<'a>,
     /// `mtp.hyper_connection_mixer`: norm, w_down, w_up. The drafts read the
     /// target's head ([`Qwen4Weights::head`]).
     pub mixer: [Allocation<'a>; 3],
 }
 
-impl MtpWeights<'_> {
+/// The pair is always ordered hidden, embedding. Only the original BF16
+/// matrices can enter the fused program.
+pub enum MtpFeedback<'a> {
+    Fused([Allocation<'a>; 2]),
+    Split([SplitWeights<'a>; 2]),
+}
+
+impl<'a> MtpWeights<'a> {
+    pub fn split_projections(&self) -> impl Iterator<Item = (&'static str, &SplitWeights<'a>)> {
+        let fc: &[_] = match &self.feedback {
+            MtpFeedback::Fused(_) => &[],
+            MtpFeedback::Split(pair) => pair,
+        };
+        self.layer.split_projections().chain(["fc_hidden", "fc_embed"].into_iter().zip(fc))
+    }
+
+    pub fn envelope(&self) -> Vec<(String, &Allocation<'a>)> {
+        let mut out = vec![("norm_hidden".into(), &self.norm_hidden), ("norm_embed".into(), &self.norm_embed)];
+        match &self.feedback {
+            MtpFeedback::Fused([h, e]) => out.extend([("fc_hidden".into(), h), ("fc_embed".into(), e)]),
+            MtpFeedback::Split(pair) => {
+                for (name, fc) in ["fc_hidden", "fc_embed"].into_iter().zip(pair) {
+                    out.extend(fc.members().into_iter().map(|(kind, a)| (format!("{name}.{kind}"), a)));
+                }
+            }
+        }
+        out.extend(self.mixer.iter().enumerate().map(|(i, a)| (format!("mixer.{i}"), a)));
+        out
+    }
+
     pub fn bytes(&self) -> usize {
-        let [a, b, c] = &self.mixer;
-        self.layer.bytes() + [&self.norm_hidden, &self.norm_embed, &self.fc_hidden, &self.fc_embed, a, b, c]
-            .iter().map(|t| t.buffer.bytes).sum::<usize>()
+        self.layer.bytes() + self.envelope().into_iter().map(|(_, t)| t.buffer.bytes).sum::<usize>()
+    }
+
+    pub fn residency(&self, hidden: usize) -> Result<&'static str> {
+        match &self.feedback {
+            MtpFeedback::Fused(_) => {
+                ensure!(!self.layer.compact(), "split MTP layer requires split feedback");
+                Ok(if self.layer.has("w_in_fp8") { "fp8" } else { "bf16" })
+            }
+            MtpFeedback::Split(pair) => {
+                self.layer.check_compact_residency()?;
+                let fp8 = self.layer.fp8_split();
+                for (name, weight) in self.split_projections() {
+                    match weight {
+                        SplitWeights::Fp8 { .. } if fp8 => (),
+                        SplitWeights::Trellis(w) if !fp8 && w.codebook == cuteafd_loader_io::Exl3Codebook::FitqF32 && w.bits == cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6 => (),
+                        _ => anyhow::bail!("{name}: inconsistent MTP projection representation"),
+                    }
+                }
+                for weight in pair {
+                    let shape = match weight {
+                        SplitWeights::Fp8 { shape, .. } => *shape,
+                        SplitWeights::Trellis(w) => w.shape,
+                    };
+                    ensure!(shape == [hidden, hidden], "wrong MTP feedback projection shape {shape:?}");
+                }
+                Ok(if fp8 { "block-fp8" } else { "fq6" })
+            }
+        }
     }
 }
 
@@ -579,7 +644,8 @@ impl<'a> Qwen4Loader<'a> {
         use cuteafd_loader_qwen4::{families::qwen4::weight_layout::fp8_arena_names, families::qwen4::weight_layout::fp8_weight};
         let _memory_format = cuteafd_ffi::memory_ledger::format("fp8");
         let name = format!("{stem}.weight");
-        ensure!(self.checkpoint.converts_to_fp8(&name), "{name}: fp8-compact does not select this projection");
+        let draft = stem.starts_with("mtp.") && self.checkpoint.view.as_ref().is_some_and(|v| v.fitq2().is_some());
+        ensure!(draft || self.checkpoint.converts_to_fp8(&name), "{name}: fp8-compact does not select this projection");
         let layout = fp8_weight(stem, shape);
         let extents = layout.allocation_extents()?;
         let [values_name, scales_name] = fp8_arena_names(stem);
@@ -612,6 +678,11 @@ impl<'a> Qwen4Loader<'a> {
     /// in_proj_a]` and the shared-expert gate `shared.w_gate` [1, H] in BF16.
     fn compact_layer_at(&self, core: &SplitKeep, p: &str,
         attention: Qwen4Attention, ple: bool) -> Result<Qwen4Layer<'a>> {
+        self.compact_layer_with(p, attention, ple, |stem| self.split(core, stem))
+    }
+
+    fn compact_layer_with(&self, p: &str, attention: Qwen4Attention, ple: bool,
+        mut projection: impl FnMut(&str) -> Result<SplitWeights<'a>>) -> Result<Qwen4Layer<'a>> {
         let mut ops: HashMap<&'static str, Allocation<'a>> = HashMap::new();
         for (site, names) in [("attn_hyper_connection", ["attn.norm", "attn.w_di", "attn.w_up"]),
             ("mlp_hyper_connection", ["mlp.norm", "mlp.w_di", "mlp.w_up"])] {
@@ -623,7 +694,7 @@ impl<'a> Qwen4Loader<'a> {
         let mut load = |names: &[&'static str]| -> Result<()> {
             for &name in names {
                 let (_, stem) = COMPACT_PROJECTIONS.iter().find(|(short, _)| *short == name).expect("compact name");
-                split.insert(name, self.split(core, &format!("{p}.{stem}"))?);
+                split.insert(name, projection(&format!("{p}.{stem}"))?);
             }
             Ok(())
         };
@@ -844,8 +915,7 @@ impl<'a> Qwen4Loader<'a> {
             layer: self.layer_at(cfg, "mtp.layers.0", Qwen4Attention::Full, false)?,
             norm_hidden: self.one("mtp.pre_fc_norm_hidden.weight")?,
             norm_embed: self.one("mtp.pre_fc_norm_embedding.weight")?,
-            fc_hidden: self.one("mtp.fc_hidden.weight")?,
-            fc_embed: self.one("mtp.fc_embedding.weight")?,
+            feedback: MtpFeedback::Fused([self.one("mtp.fc_hidden.weight")?, self.one("mtp.fc_embedding.weight")?]),
             mixer: self.hc("mtp.hyper_connection_mixer", false)?,
         })
     }

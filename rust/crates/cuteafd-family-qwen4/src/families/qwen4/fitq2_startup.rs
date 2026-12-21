@@ -15,7 +15,7 @@
 //!   excludes KV-cache capacity and coordinator serving overhead, which remain gated on
 //!   `#1061` and coordinator KV-pool admission).
 
-use super::{engine, EngineArgs};
+use super::{engine, weights::fitq2_mtp::{DraftExecution, mount_load}, EngineArgs};
 use crate::shared::{
     experts::{
         exl3::{
@@ -24,7 +24,7 @@ use crate::shared::{
         },
         rtx::exl3::fitq2::fitq2_rtx_workspace_requests,
     },
-    placement::{Fitq2SparkRankInput, SparkAdmission},
+    placement::{Fitq2RemoteSparkRankInput, Fitq2SparkRankInput, SparkAdmission},
     prefix::HostBudget,
     token_io::EmbedPlacement,
 };
@@ -58,8 +58,9 @@ use cuteafd_loader_qwen4::{
     families::qwen4::{
         config::Qwen4Architecture,
         fitq2::{
-            package_root_beside, solve_fitq2_memory_layout_with_live, verify_program_bank,
-            Fitq2LiveRtxSample, Fitq2LiveSamples, Fitq2LiveSparkSample, ProgramBankVerification,
+            package_root_beside, solve_fitq2_memory_layout_with_draft,
+            spark_census_workspace_bound, verify_program_bank,
+            Fitq2DraftMemory, Fitq2LiveRtxSample, Fitq2LiveSamples, Fitq2LiveSparkSample, ProgramBankVerification,
             Qwen4Fitq2Catalog, Qwen4Fitq2MemoryTable, Qwen4Fitq2StagingPlan, Qwen4Fitq2Topology,
         },
         packs_prefill, Qwen4Config,
@@ -111,6 +112,18 @@ pub fn validate_qwen4_fitq2_cli_and_catalog(
     view: &CheckpointView,
     mount_mode: MountMode,
 ) -> Result<(Qwen4Fitq2Catalog, Qwen4Fitq2Topology)> {
+    validate_execution(args, cfg, view, mount_mode, None)
+}
+
+// Only the private device qualification caller supplies a draft. Resolve the
+// live row capacity and attention plan with its actual depth.
+pub(super) fn validate_execution(
+    args: &EngineArgs,
+    cfg: &Qwen4Config,
+    view: &CheckpointView,
+    mount_mode: MountMode,
+    draft: Option<&DraftExecution<'_>>,
+) -> Result<(Qwen4Fitq2Catalog, Qwen4Fitq2Topology)> {
     ensure!(
         cfg.architecture == Qwen4Architecture::Moe,
         "expected Qwen4Architecture::Moe for native FITQ 2.0"
@@ -120,10 +133,15 @@ pub fn validate_qwen4_fitq2_cli_and_catalog(
         "Qwen4 MoE FITQ 2.0 checkpoints have one quantized core; CORE_VIEW={} is not accepted (no MC views)",
         args.core_view.name()
     );
-    ensure!(
-        args.mtp == 0,
-        "Qwen4 MoE native FITQ 2.0 checkpoints leave stored MTP weights inactive; set SPECULATOR=dflash2 or off"
-    );
+    if draft.is_some() {
+        ensure!((1..engine::DECODE_ROWS).contains(&args.mtp) && args.kv_format.bms_layout().is_none(),
+            "Qwen4 FITQ MTP requires a positive draft depth below decode capacity and non-BMS KV");
+    } else {
+        ensure!(
+            args.mtp == 0,
+            "Qwen4 MoE native FITQ 2.0 checkpoints leave stored MTP weights inactive; set SPECULATOR=dflash2 or off"
+        );
+    }
     ensure!(
         !args.shared_only && args.expert_window.is_none(),
         "Qwen4 MoE FITQ 2.0 requires admitted resident/Spark routed experts; --shared-only and --expert-window are unsupported"
@@ -550,9 +568,15 @@ pub fn plan_fitq2_spark_admissions(
         prefill_lanes: 1,
     };
     let pkg_root = package_root_beside(manifest_path, &catalog.package_name())?;
+    // Honor the verification mode recorded during `verify_program_bank` rather than re-scanning
+    // disk, so missing/removed local Spark artifacts fail admission closed instead of silently
+    // switching a locally verified bank to census-only remote admission.
+    let local_spark_bank = bank.spark_bank_verified_locally;
 
     let mut owned_plans: Vec<Vec<RoutedLayerStaging>> = Vec::with_capacity(world);
     let mut owned_pkgs: Vec<PathBuf> = Vec::with_capacity(world);
+    let mut remote_bounds: Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes> =
+        Vec::with_capacity(world);
     for global_rank in 0..world {
         let expected_ep = global_rank / tp_world;
         let expected_tp = global_rank % tp_world;
@@ -588,30 +612,62 @@ pub fn plan_fitq2_spark_admissions(
             plans.push(plan.clone());
         }
         owned_plans.push(plans);
-        owned_pkgs.push(pkg_root.join(&part.layout_name));
+        if local_spark_bank {
+            owned_pkgs.push(pkg_root.join(&part.layout_name));
+        } else {
+            remote_bounds.push(spark_census_workspace_bound(
+                &part,
+                &model.executions,
+                spark_prefill,
+            )?);
+        }
     }
 
-    let inputs: Vec<Fitq2SparkRankInput<'_>> = (0..world)
-        .map(|rank| Fitq2SparkRankInput {
-            plans: &owned_plans[rank],
-            package: &owned_pkgs[rank],
-            device_budget: spark_budgets[rank],
-        })
-        .collect();
-    let admission = SparkAdmission::plan_fitq2(
-        view,
-        geometry,
-        &working,
-        world,
-        model,
-        spark_prefill,
-        &inputs,
-    )
-    .with_context(|| {
-        format!(
-            "Qwen4 FITQ 2.0 SparkAdmission::plan_fitq2 failed (world={world}, EP{ep_world}xTP{tp_world})"
+    let admission = if local_spark_bank {
+        let inputs: Vec<Fitq2SparkRankInput<'_>> = (0..world)
+            .map(|rank| Fitq2SparkRankInput {
+                plans: &owned_plans[rank],
+                package: &owned_pkgs[rank],
+                device_budget: spark_budgets[rank],
+            })
+            .collect();
+        SparkAdmission::plan_fitq2(
+            view,
+            geometry,
+            &working,
+            world,
+            model,
+            spark_prefill,
+            &inputs,
         )
-    })?;
+        .with_context(|| {
+            format!(
+                "Qwen4 FITQ 2.0 SparkAdmission::plan_fitq2 failed (world={world}, EP{ep_world}xTP{tp_world})"
+            )
+        })?
+    } else {
+        let inputs: Vec<Fitq2RemoteSparkRankInput<'_>> = (0..world)
+            .map(|rank| Fitq2RemoteSparkRankInput {
+                plans: &owned_plans[rank],
+                workspace_bound: remote_bounds[rank],
+                device_budget: spark_budgets[rank],
+            })
+            .collect();
+        SparkAdmission::plan_fitq2_remote_workers(
+            view,
+            geometry,
+            &working,
+            world,
+            model,
+            spark_prefill,
+            &inputs,
+        )
+        .with_context(|| {
+            format!(
+                "Qwen4 FITQ 2.0 SparkAdmission::plan_fitq2_remote_workers failed (world={world}, EP{ep_world}xTP{tp_world})"
+            )
+        })?
+    };
 
     Ok(Fitq2SparkAdmissionPlan {
         ep_world,
@@ -730,6 +786,7 @@ pub fn admit_fitq2_live_memory(
     table: &Qwen4Fitq2MemoryTable,
     rtx_samples: &[Fitq2LiveRtxSample],
     spark_samples: Option<&[Fitq2LiveSparkSample]>,
+    draft: Option<Fitq2DraftMemory<'_>>,
 ) -> Result<cuteafd_core::memory_layout::MemoryLayout> {
     ensure!(
         rtx_samples.len() == live_fitq2.topology.rtx_ranks,
@@ -771,7 +828,7 @@ pub fn admit_fitq2_live_memory(
         workspace_manifest: Some(args.manifest.clone()),
         ..Default::default()
     };
-    let (memory_layout, fits, hints) = solve_fitq2_memory_layout_with_live(
+    let (memory_layout, fits, hints) = solve_fitq2_memory_layout_with_draft(
         &live_fitq2.catalog,
         &live_fitq2.topology,
         &live_fitq2.bank,
@@ -784,6 +841,7 @@ pub fn admit_fitq2_live_memory(
             rtx: Some(rtx_samples),
             spark: spark_samples,
         },
+        draft,
     )?;
     if !fits {
         let reasons: Vec<String> = hints.into_iter().map(|h| h.what).collect();
@@ -924,6 +982,36 @@ fn fitq2_ple_table_info(checkpoint: &Checkpoint, cfg: &Qwen4Config) -> Result<Op
     Ok(Some((row_bytes, total_bytes)))
 }
 
+/// Dense trellis staging finishes before exact operands open their mapped readers.
+/// The reader releases all windows before the routed bank begins staging.
+pub(super) fn draft_load_staging(
+    plan: &cuteafd_loader_qwen4::families::qwen4::fitq2::MtpNative,
+) -> Result<cuteafd_loader_placement::placement::planner::Sequential> {
+    use cuteafd_loader_placement::{
+        formats::fitq2::dense_batch_peak_transient_bytes,
+        placement::planner::Sequential,
+    };
+    let reader = mount_load(plan)?;
+    let reader_bytes = reader.pinned_source.checked_add(reader.full_row_cache)
+        .and_then(|n| n.checked_add(reader.pinned_tables))
+        .context("MTP dense reader size overflow")?;
+    let members = [
+        ("dense", dense_batch_peak_transient_bytes(plan.dense())?),
+        ("reader", reader_bytes),
+        ("routed", plan.routed.transient_expert_staging_bytes),
+    ].into_iter().filter(|(_, bytes)| *bytes > 0).map(|(name, bytes)| {
+        Allocation::buffer(
+            format!("qwen.host.fitq2.mtp.{name}"),
+            Location::HOST,
+            bytes,
+            Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad },
+            Category::Staging,
+            "staging/fitq2-draft",
+        )
+    }).collect();
+    Ok(Sequential { id: "qwen.host.fitq2.mtp".into(), members })
+}
+
 /// Sample live coordinator host memory before allocations and enforce the complete Qwen4 MoE
 /// native FITQ 2.0 host contract across all lifecycle phases.
 pub fn admit_fitq2_host_memory(
@@ -933,6 +1021,7 @@ pub fn admit_fitq2_host_memory(
     live_fitq2: &OpenedFitq2,
     pool_tokens: usize,
     max_context: usize,
+    draft: Option<&DraftExecution<'_>>,
 ) -> Result<Fitq2AdmittedHost> {
     let (total, available) = host_memory_before_process()?;
     admit_fitq2_host_memory_with_sample(
@@ -943,6 +1032,7 @@ pub fn admit_fitq2_host_memory(
         pool_tokens,
         max_context,
         HostMemory { total, available },
+        draft,
     )
 }
 
@@ -960,14 +1050,15 @@ pub fn admit_fitq2_host_memory_with_sample(
     pool_tokens: usize,
     max_context: usize,
     memory: HostMemory,
+    draft: Option<&DraftExecution<'_>>,
 ) -> Result<Fitq2AdmittedHost> {
     ensure!(
         cfg.architecture == Qwen4Architecture::Moe,
         "admit_fitq2_host_memory requires Qwen4Architecture::Moe"
     );
     ensure!(
-        args.mtp == 0,
-        "Qwen4 MoE native FITQ 2.0 leaves stored MTP weights inactive"
+        (args.mtp > 0) == draft.is_some(),
+        "Qwen4 MoE native FITQ 2.0 requires a draft for MTP host admission"
     );
     ensure!(
         args.draft.is_none(),
@@ -1027,23 +1118,20 @@ pub fn admit_fitq2_host_memory_with_sample(
             None => (None, None, 0, true),
         };
 
+    let native = draft.is_some();
     let (bounds, mtp_upload) = UploadInputs {
         prefill_rows: topology.prefill_rows,
         waves,
         spark: remote,
-        mtp: false,
+        mtp: native,
         ple_ids,
-        packed_decode_tables: packs_prefill(cfg.architecture, topology.rtx_ranks, remote, false),
+        packed_decode_tables: packs_prefill(cfg.architecture, topology.rtx_ranks, remote, native),
     }
     .bounds_for_unit_prefill(cfg, topology.decode_rows, true)?;
-    ensure!(
-        mtp_upload.is_none(),
-        "Qwen4 MoE native FITQ 2.0 must not admit an MTP upload bound"
-    );
 
     let vocab = u64::try_from(cfg.vocab_size)?;
     let pinned_logits = pinned_logits_bytes_rows(topology.rtx_ranks, vocab, topology.decode_rows)?;
-    let mtp_pinned_logits = mtp_pinned_logits_bytes(true, false, vocab)?;
+    let mtp_pinned_logits = mtp_pinned_logits_bytes(true, native, vocab)?;
     let scoring_logits = scoring_logits_bytes_rows(span_rows, vocab, topology.decode_rows)?;
 
     let (prefix_quota_bytes, prefix_chunk_bytes) = match &args.planner_host_prefix {
@@ -1055,7 +1143,7 @@ pub fn admit_fitq2_host_memory_with_sample(
             let geometry = prefix_geometry_for_moe_rht128(
                 cfg,
                 cfg.layers,
-                false,
+                native,
                 args.kv_format,
                 allow_rotated_i4mr,
             )?;
@@ -1191,6 +1279,9 @@ pub fn admit_fitq2_host_memory_with_sample(
         ));
     }
 
+    if let Some(draft) = draft {
+        facts.sequential.push(draft_load_staging(draft.native())?);
+    }
     let assessment = assess(&facts, &[host_budget])?;
     if !assessment.over_budget.is_empty() {
         let details: Vec<String> = assessment
@@ -1231,7 +1322,7 @@ pub fn admit_fitq2_host_memory_with_sample(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use clap::Parser;
     use cuteafd_loader_io::formats::{
@@ -1267,6 +1358,124 @@ mod tests {
         ];
         argv.extend(extra.iter().map(|s| (*s).to_string()));
         Ok(Cli::try_parse_from(argv)?.engine)
+    }
+
+    // The target generator emits an intentionally incomplete inactive draft. Exercise
+    // admission with the separately generated native draft used by the mount test.
+    pub(crate) fn check_draft_admission(
+        draft_view: &CheckpointView,
+        plan: &cuteafd_loader_qwen4::families::qwen4::fitq2::MtpNative,
+    ) -> Result<()> {
+        use cuteafd_loader_qwen4::families::qwen4::fitq2::fitq2_rtx_modeled_startup_bytes;
+        let dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(dir.path(), &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR))?;
+        let bank = tempfile::tempdir()?;
+        let manifest = install_fitq2_program_bank(bank.path(), QWEN4_FITQ2_3BPW_PAIR, true, false, 4, true)?;
+        let mut args = make_args(dir.path(), &manifest, &["--local-experts", "--split-device", "1"])?;
+        args.prefill_rows = 2048;
+        args.pool_tokens = 32_768;
+        args.max_context = args.pool_tokens;
+        let cfg = plan.geometry();
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let mut live = prepare_fitq2_execution_gate(&args, cfg, view, MountMode::DirectMount, &[188, 188])?;
+        let target_charges = live.bank.core_charges.clone();
+        let admit = |bank: &mut ProgramBankVerification| {
+            plan.admit_programs(bank, &live.topology, &[188, 188], &manifest)
+        };
+        let mut kit: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+        let rows = kit["programs"].as_array_mut().unwrap();
+        let norm = rows.remove(rows.iter().position(|p| p["name"] == "qwen4moe_mtp_norm").unwrap());
+        fs::write(&manifest, serde_json::to_vec(&kit)?)?;
+        if plan.split_feedback() {
+            assert!(admit(&mut live.bank).unwrap_err().to_string().contains("qwen4moe_mtp_norm"));
+            let fp8 = cuteafd_loader_placement::plan::testing::qwen4_moe_fp8_programs(plan.fp8(), true);
+            kit["families"]["native_attention"] = fp8["families"]["native_attention"].clone();
+            let rows = kit["programs"].as_array_mut().unwrap();
+            rows.extend(fp8["programs"].as_array().unwrap().iter().cloned());
+            rows.push(norm);
+            let mut incomplete = kit.clone();
+            incomplete["programs"].as_array_mut().unwrap().retain(|p| {
+                let name = p["name"].as_str().unwrap();
+                !name.contains("mtp_fc") && !name.contains("n2048_k2048")
+            });
+            fs::write(&manifest, serde_json::to_vec(&incomplete)?)?;
+            assert!(admit(&mut live.bank).is_err());
+            assert_eq!(live.bank.core_charges, target_charges);
+            fs::write(&manifest, serde_json::to_vec(&kit)?)?;
+        }
+        let programs = admit(&mut live.bank)?;
+        assert_eq!(live.bank.core_charges.ranks[1], target_charges.ranks[1]);
+        assert_eq!(live.bank.core_charges.ranks[0].body.len(),
+            target_charges.ranks[0].body.len() + plan.dense().len());
+        if !plan.split_feedback() {
+            assert!(programs.is_empty());
+            assert_eq!(live.bank.core_charges, target_charges);
+        } else if plan.fp8().is_empty() {
+            assert!(programs.iter().any(|p| p.contains("mtp_fc")));
+            assert_eq!(programs.iter().any(|p| p.ends_with("_a8")), live.bank.resolved_prefill.core.dense());
+        } else {
+            assert!(programs.iter().any(|p| p.ends_with("_m64")));
+            assert!(programs.iter().any(|p| p.ends_with("_m4096")));
+            assert!(!programs.iter().any(|p| p.ends_with("_m128")));
+            assert_eq!(live.bank.core_charges, target_charges);
+        }
+        let table = Qwen4Fitq2MemoryTable::build(
+            &live.catalog, &live.topology, None, args.fitq_prefill, Some(&manifest), live.spark_reply,
+        )?;
+        let draft = DraftExecution::plan(draft_view, plan, &manifest, live.topology.bound_rows())?;
+        let memory = Fitq2DraftMemory {
+            plan, workspace: draft.workspace(),
+            // The generated stage programs declare no scratch.
+            prefill_scratch: (0, 0),
+        };
+        let total = 96u64 << 30;
+        let (ctx, code) = fitq2_rtx_modeled_startup_bytes(total, 2, 0);
+        let free = total - ctx - code;
+        let solve = |available, selected| {
+            let sample = |bytes| Fitq2LiveRtxSample::with_startup_measurements(bytes, total, 0, code);
+            admit_fitq2_live_memory(&args, &live, &table, &[sample(available), sample(free)], None, selected)
+        };
+        let target = solve(free, None)?;
+        let combined = solve(free, Some(memory))?;
+        assert_eq!(combined.devices[1], target.devices[1]);
+        let entry = &combined.devices[0];
+        for (name, bytes) in [
+            ("MTP core arena", plan.arena().bytes()),
+            ("MTP routed arena", plan.expert_arena().bytes()),
+            ("MTP routed workspace 0", memory.workspace.requests[0]),
+            ("MTP routed workspace 1", memory.workspace.requests[1]),
+            ("MTP deferred draft IDs", 64 * live.topology.decode_rows * 4),
+            ("MTP KV record pool", args.pool_tokens / engine::UNIT_ROWS
+                * (engine::UNIT_PAGES * args.kv_format.page_bytes(cfg.kv_heads, cfg.head_dim, engine::PAGE_ROWS) + 64 * 256)),
+        ] {
+            assert_eq!(entry.items.iter().filter(|i| i.group == name).map(|i| i.bytes).collect::<Vec<_>>(), [bytes as u64]);
+        }
+        let required = entry.used_bytes() - ctx - code;
+        solve(required, Some(memory))?;
+        solve(required - 1, None)?;
+        assert!(solve(required - 1, Some(memory)).is_err());
+        let mut checkpoint = fitq2_exact_checkpoint(&live.view, cfg.layers)?;
+        attach_ple_shards(&mut checkpoint, cfg.ple_layers[0], DType::F8E4M3, &[1024], 128);
+        args.mtp = 3;
+        let host = admit_fitq2_host_memory_with_sample(
+            &args, cfg, &checkpoint, &live, args.pool_tokens, args.max_context,
+            HostMemory { total: 256 << 30, available: 200 << 30 }, Some(&draft),
+        )?;
+        assert!(host.host.mtp_upload.is_some());
+        assert_eq!(host.host.mtp_pinned_logits, mtp_pinned_logits_bytes(true, true, cfg.vocab_size as u64)?);
+        let staging = draft_load_staging(plan)?;
+        assert_eq!(staging.members.len(), 2 + usize::from(!plan.dense().is_empty()));
+        assert!(staging.members.iter().all(|a| a.lifetime == Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad }));
+        let reader = mount_load(plan)?;
+        let read_bytes = reader.pinned_source + reader.full_row_cache + reader.pinned_tables;
+        let dense_bytes = cuteafd_loader_placement::formats::fitq2::dense_batch_peak_transient_bytes(plan.dense())?;
+        let routed_bytes = plan.routed.transient_expert_staging_bytes;
+        for (name, expected) in [("dense", dense_bytes), ("reader", read_bytes), ("routed", routed_bytes)] {
+            assert_eq!(staging.members.iter().find(|m| m.id == format!("qwen.host.fitq2.mtp.{name}"))
+                .map(|m| m.bytes), (expected > 0).then_some(expected));
+        }
+        assert_eq!(staging.peak(), dense_bytes.max(read_bytes).max(routed_bytes));
+        Ok(())
     }
 
     fn spark_peers(count: usize) -> String {
@@ -2650,6 +2859,7 @@ mod tests {
                 code1,
             )],
             None,
+            None,
         )?;
         assert_eq!(idle_layout.pool_tokens, clean_layout.pool_tokens);
         assert_eq!(
@@ -2668,6 +2878,7 @@ mod tests {
                 0,
                 code1,
             )],
+            None,
             None,
         )
         .err()
@@ -2725,7 +2936,7 @@ mod tests {
                 code2_1,
             ),
         ];
-        let idle2_layout = admit_fitq2_live_memory(&args2, &live2, &table2, &idle2_samples, None)?;
+        let idle2_layout = admit_fitq2_live_memory(&args2, &live2, &table2, &idle2_samples, None, None)?;
         assert!(idle2_layout.pool_tokens >= 32_768);
 
         // (c) GPU 0 idle, GPU 1 busy -> MUST refuse naming RTX rank 1!
@@ -2737,6 +2948,7 @@ mod tests {
                 idle2_samples[0],
                 Fitq2LiveRtxSample::with_startup_measurements(8 << 30, total, 0, code2_1),
             ],
+            None,
             None,
         )
         .err()
@@ -2771,7 +2983,7 @@ mod tests {
         // Idle cards pass `sample_fitq2_rtx_live_memory` -> `admit_fitq2_live_memory`.
         let sampled_idle = sample_fitq2_rtx_live_memory(&devices, &inventory)?;
         let sampled_idle_layout =
-            admit_fitq2_live_memory(&args2, &live2, &table2, &sampled_idle, None)?;
+            admit_fitq2_live_memory(&args2, &live2, &table2, &sampled_idle, None, None)?;
         assert!(sampled_idle_layout.pool_tokens >= 32_768);
 
         // Simulate 88 GiB occupied on GPU 1 -> live sample reflects 8 GiB free and refuses!
@@ -2781,7 +2993,7 @@ mod tests {
         let sampled_busy = sample_fitq2_rtx_live_memory(&devices, &inventory)?;
         assert_eq!(sampled_busy[0].free_bytes, total);
         assert_eq!(sampled_busy[1].free_bytes, 8 << 30);
-        let sampled_busy_err = admit_fitq2_live_memory(&args2, &live2, &table2, &sampled_busy, None)
+        let sampled_busy_err = admit_fitq2_live_memory(&args2, &live2, &table2, &sampled_busy, None, None)
             .err()
             .context("sampled busy GPU 1 must refuse FITQ 2.0 admission")?;
         assert!(
@@ -2928,6 +3140,7 @@ mod tests {
                 pool_tokens,
                 max_context,
                 ample_host,
+                None,
             )
             .unwrap_err();
             assert!(
@@ -2945,6 +3158,7 @@ mod tests {
                 pool_tokens,
                 max_context,
                 ample_host,
+                None,
             )?;
 
             assert_eq!(admitted.pool_units, pool_pages as u64, "{label}");
@@ -3096,6 +3310,7 @@ mod tests {
                     total: ample_host.total,
                     available: exact_avail,
                 },
+                None,
             )?;
             assert_eq!(exact_ok.peak_required_bytes, admitted.peak_required_bytes, "{label}");
 
@@ -3110,6 +3325,7 @@ mod tests {
                     total: ample_host.total,
                     available: exact_avail - 1,
                 },
+                None,
             )
             .unwrap_err();
             assert!(
@@ -3140,6 +3356,7 @@ mod tests {
             pool_tokens,
             max_context,
             ample_host,
+            None,
         )?;
         assert!(auto_admitted.host.prefix_quota > 0);
         assert!(auto_admitted.host.prefix_chunk > 0);
@@ -3157,6 +3374,7 @@ mod tests {
             pool_tokens,
             max_context,
             ample_host,
+            None,
         )
         .is_err());
 
@@ -3186,6 +3404,7 @@ mod tests {
             pool_tokens,
             max_context,
             ample_host,
+            None,
         )
         .unwrap_err();
         assert!(format!("{bad_ple_err:#}").contains("not BF16 or E4M3"), "{bad_ple_err:#}");
@@ -3203,6 +3422,7 @@ mod tests {
             pool_tokens,
             max_context,
             ample_host,
+            None,
         )?;
         assert!(no_ple.host.ple.is_none());
         assert!(no_ple.mapped_placement.is_none());
@@ -3220,6 +3440,543 @@ mod tests {
             no_ple_tables.push((format!("qwen4/owner-0/{kind}/pinned-logits"), ws.logits));
         }
         validate_admitted_host(&no_ple.host, &no_ple_tables, 0, no_ple.pool_units)?;
+        Ok(())
+    }
+
+    #[test]
+    fn plan_fitq2_spark_admissions_supports_coordinator_only_sm120_bank_and_fails_closed_on_overbudget()
+        -> Result<()>
+    {
+        let snap_dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(
+            snap_dir.path(),
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let bank_dir = tempfile::tempdir()?;
+        let manifest = install_fitq2_program_bank(
+            bank_dir.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+        let pkg = cuteafd_loader_qwen4::families::qwen4::fitq2::package_name(QWEN4_FITQ2_3BPW_PAIR);
+        let pkg_root = bank_dir.path().join("exl3").join(&pkg);
+        for entry in std::fs::read_dir(&pkg_root)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with("tp") {
+                std::fs::remove_dir_all(entry.path())?;
+            }
+        }
+        for world in [1usize, 2, 4, 8] {
+            assert!(!cuteafd_loader_qwen4::families::qwen4::fitq2::pkg_root_has_spark_layouts(
+                &pkg_root, world
+            )?);
+        }
+
+        let cfg = Qwen4Config::read(snap_dir.path())?;
+        for (world, peers) in [
+            (2usize, "127.0.0.1:7100,127.0.0.1:7101"),
+            (4, "127.0.0.1:7100,127.0.0.1:7101,127.0.0.1:7102,127.0.0.1:7103"),
+            (8, "127.0.0.1:7100,127.0.0.1:7101,127.0.0.1:7102,127.0.0.1:7103,127.0.0.1:7104,127.0.0.1:7105,127.0.0.1:7106,127.0.0.1:7107"),
+        ] {
+            let args = make_args(snap_dir.path(), &manifest, &["--peers", peers])?;
+            let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+            let gate = prepare_fitq2_execution_gate(&args, &cfg, view, MountMode::DirectMount, &[188])?;
+            assert!(!gate.bank.spark_bank_verified_locally);
+            let plan = plan_fitq2_spark_admissions(
+                &gate.view,
+                &gate.catalog,
+                &gate.topology,
+                &gate.bank,
+                &gate.staging,
+                &manifest,
+                &vec![128usize << 30; world],
+            )?;
+            let bounds = plan
+                .admission
+                .execution_owners()
+                .expect("remote-worker admission must retain SM121 workspace bounds");
+            assert_eq!(bounds.len(), world);
+            assert!(plan.admission.execution_owners_are_upper_bounds());
+            let planned = plan.admission.planned_rank_bytes();
+            assert_eq!(planned.len(), world);
+            assert_eq!(plan.layers.len(), 40);
+            assert_eq!(plan.admission.assignments_for_test().len(), world);
+            for (rank, a) in plan.admission.assignments_for_test().iter().enumerate() {
+                assert!(a.resident_bytes > 0);
+                assert_eq!(a.slices.len(), 40);
+                let ws_total = bounds[rank].device_bytes + bounds[rank].pinned_bytes;
+                assert!(ws_total > 0);
+                assert!(
+                    planned[rank] > a.resident_bytes + ws_total,
+                    "planned_rank_bytes must include resident, driver/io, and retained remote workspace bounds"
+                );
+            }
+            // Undersized Spark budget must still fail closed.
+            assert!(plan_fitq2_spark_admissions(
+                &gate.view,
+                &gate.catalog,
+                &gate.topology,
+                &gate.bank,
+                &gate.staging,
+                &manifest,
+                &vec![1usize << 30; world],
+            )
+            .is_err());
+        }
+
+        // Regression (Review #3890 Finding 1): if a combined bank verifies locally
+        // (`bank.spark_bank_verified_locally == true`) and its local Spark directories are
+        // subsequently removed, `plan_fitq2_spark_admissions` MUST fail closed rather than
+        // re-scanning disk and silently downgrading to census-only remote admission.
+        let local_bank_dir = tempfile::tempdir()?;
+        let local_manifest = install_fitq2_program_bank(
+            local_bank_dir.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+        let local_pkg_root = local_bank_dir.path().join("exl3").join(&pkg);
+        let args = make_args(
+            snap_dir.path(),
+            &local_manifest,
+            &["--peers", "127.0.0.1:7100,127.0.0.1:7101,127.0.0.1:7102,127.0.0.1:7103"],
+        )?;
+        let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+        let gate = prepare_fitq2_execution_gate(&args, &cfg, view, MountMode::DirectMount, &[188])?;
+        assert!(gate.bank.spark_bank_verified_locally);
+        for rank in 0..4usize {
+            std::fs::remove_dir_all(local_pkg_root.join(format!("tp4-rank{rank}")))?;
+        }
+        assert!(
+            plan_fitq2_spark_admissions(
+                &gate.view,
+                &gate.catalog,
+                &gate.topology,
+                &gate.bank,
+                &gate.staging,
+                &local_manifest,
+                &vec![128usize << 30; 4],
+            )
+            .is_err(),
+            "locally verified Spark bank must fail closed if its tp4-rank* layouts disappear"
+        );
+        Ok(())
+    }
+
+    /// Bug #2 (#930 / #1040): FITQ 2.0 startup reconciliation publishing populates
+    /// `memory_reconciliation_provenance`, `device.rtx0`, `device.spark*`, `memory_dashboard_plan`,
+    /// and `kv_geometry` from the solved allocating `MemoryLayout` (with canonical `release padding`
+    /// and `graph reserve` components and zero `other_bytes`) so `reconcile::capture("ready")` and
+    /// `"first_request"` produce a non-null passing `QualificationReport` on both `1rtx` and
+    /// `1rtx+Nsparks`.
+    #[test]
+    fn fitq2_allocating_reconciliation_publishes_provenance_owners_and_passes_qualification()
+    -> Result<()> {
+        use crate::shared::{
+            memory_report::reconcile::{self, QualificationReport},
+            placement::preweight::PreweightRankWitness,
+        };
+        use cuteafd_core::memory_policy::{
+            DeviceBreakdown, MemoryPolicy, DEFAULT_MEMORY_PADDING,
+        };
+        use cuteafd_loader_placement::placement::{planner::PrefillShape, RuntimeSample};
+        use cuteafd_loader_qwen4::families::qwen4::fitq2::fitq2_rtx_modeled_startup_bytes;
+        use std::collections::BTreeMap;
+
+        let snap_dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(
+            snap_dir.path(),
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let bank_dir = tempfile::tempdir()?;
+        let manifest = install_fitq2_program_bank(
+            bank_dir.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+        let native_lib = bank_dir.path().join("libcuteafd_native.so");
+        std::fs::write(&native_lib, b"synthetic-fitq2-native-lib")?;
+        let cfg = Qwen4Config::read(snap_dir.path())?;
+        let policy = MemoryPolicy::default();
+        let total = 96u64 << 30;
+
+        // --- 1. 1x RTX (0 Sparks) end-to-end through `publish_allocating_reconciliation_for_family_with_witness` ---
+        let mut args1 = make_args(
+            snap_dir.path(),
+            &manifest,
+            &[
+                "--local-experts",
+                "--max-context-tokens",
+                "32768",
+                "--pool-tokens",
+                "0",
+            ],
+        )?;
+        args1.native_lib = native_lib.clone();
+        args1.prefill_rows = 4096;
+        let view1 = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+        let live1 =
+            prepare_fitq2_execution_gate(&args1, &cfg, view1, MountMode::DirectMount, &[188])?;
+        let table1 = Qwen4Fitq2MemoryTable::build(
+            &live1.catalog,
+            &live1.topology,
+            None,
+            args1.fitq_prefill,
+            Some(&args1.manifest),
+            live1.spark_reply,
+        )?;
+        let (ctx1, code1) = fitq2_rtx_modeled_startup_bytes(total, 1, 0);
+        let startup1 = ctx1 + code1;
+        let layout1 = admit_fitq2_live_memory(
+            &args1,
+            &live1,
+            &table1,
+            &[Fitq2LiveRtxSample::with_startup_measurements(
+                total - startup1,
+                total,
+                0,
+                code1,
+            )],
+            None,
+            None,
+        )?;
+        let gpu0 = RuntimeSample {
+            device: 0,
+            total_bytes: total,
+            free_bytes: total - startup1,
+            context_bytes: ctx1,
+            module_bytes: code1,
+            sms: 188,
+            arch: "sm_120".into(),
+            driver: "580.65".into(),
+        };
+        let onboard1 = vec![(0..live1.topology.onboard_layers).collect::<Vec<_>>()];
+        let prefill1 = PrefillShape {
+            rows: u64::try_from(live1.topology.prefill_rows)?,
+            waves: u64::try_from(live1.topology.prefill_waves)?,
+        };
+
+        let published1 = {
+            let _lock = reconcile::test_remote_arena_lock();
+            crate::families::qwen4::admission::publish_allocating_reconciliation_for_family_with_witness(
+                cfg.family_id(),
+                &args1,
+                &[gpu0.clone()],
+                &layout1,
+                &policy,
+                32_768,
+                prefill1,
+                &onboard1,
+                0,
+                None,
+                &[],
+                None,
+            )?;
+            cuteafd_ffi::memory_ledger::fault::inputs()
+        };
+        assert!(published1.get("memory_reconciliation_provenance").is_some());
+        assert_eq!(published1["memory_reconciliation_provenance"]["family"], "qwen4_moe");
+        assert_eq!(published1["memory_reconciliation_provenance"]["spark_world"], 0);
+        assert_eq!(
+            published1["memory_reconciliation_provenance"]["spark_preweight"],
+            serde_json::json!([])
+        );
+        assert!(published1["kv_geometry"]["capacity_tokens"].as_u64() == Some(layout1.pool_tokens));
+        let rtx0_owners: DeviceBreakdown =
+            serde_json::from_value(published1["device.rtx0"].clone())?;
+        assert_eq!(rtx0_owners.other_bytes, 0);
+        let padding: u64 = rtx0_owners
+            .reserve
+            .iter()
+            .filter(|r| r.name == "release padding")
+            .map(|r| r.bytes)
+            .sum();
+        assert_eq!(padding, DEFAULT_MEMORY_PADDING);
+        let graph_reserve: u64 = rtx0_owners
+            .reserve
+            .iter()
+            .filter(|r| r.name == "graph reserve")
+            .map(|r| r.bytes)
+            .sum();
+        assert!(graph_reserve > 0, "decode_graphs=true must charge canonical graph reserve");
+
+        let charged1 = rtx0_owners
+            .weights_bytes
+            .saturating_add(rtx0_owners.workspace_bytes)
+            .saturating_add(rtx0_owners.kv_bytes)
+            .saturating_add(rtx0_owners.reserve_bytes())
+            .saturating_sub(padding);
+        let graph_level = graph_reserve / 2;
+        let measured_used1 = charged1 - graph_reserve + graph_level;
+        let free1 = usize::try_from(total - measured_used1)?;
+        let total_usize = usize::try_from(total)?;
+        let mut snap1 = serde_json::json!({
+            "schema_version": 1, "ready": null, "first_request": null, "qualification": null
+        });
+        let ready1 = reconcile::capture_and_qualify_with(
+            &mut snap1,
+            "ready",
+            &published1,
+            &BTreeMap::new(),
+            &|dev| {
+                assert_eq!(dev, 0);
+                Ok(Some((free1, total_usize, 0)))
+            },
+            &|_, _| Some((graph_level, graph_level)),
+        )
+        .context("1x RTX FITQ 2.0 ready capture must produce qualification report")?;
+        assert!(ready1.passed, "1x RTX ready qualification failed: {:?}", ready1.violations);
+        assert_eq!(ready1.rtx_ready_deltas, vec![("rtx0".into(), 0)]);
+        assert!(!snap1["ready"].is_null());
+        assert!(!snap1["qualification"].is_null());
+        assert_eq!(snap1["ready"]["devices"][0]["padding_bytes"], DEFAULT_MEMORY_PADDING);
+        assert_eq!(snap1["ready"]["devices"][0]["graph_reserve_bytes"], graph_reserve);
+        assert_eq!(snap1["ready"]["devices"][0]["delta_vs_measured"], 0);
+
+        let first1 = reconcile::capture_and_qualify_with(
+            &mut snap1,
+            "first_request",
+            &published1,
+            &BTreeMap::new(),
+            &|_| Ok(Some((free1, total_usize, 0))),
+            &|_, _| Some((graph_level, graph_level)),
+        )
+        .context("1x RTX FITQ 2.0 first_request capture must produce qualification report")?;
+        assert!(first1.passed && first1.require_first_request, "violations: {:?}", first1.violations);
+        assert_eq!(first1.rtx_first_request_deltas, vec![("rtx0".into(), 0)]);
+        let decoded1: QualificationReport = serde_json::from_value(snap1["qualification"].clone())?;
+        assert_eq!(decoded1, first1);
+
+        // --- 2. 1x RTX + 2 Sparks with retained Spark witnesses & bound sessions ---
+        let mut args_sp = make_args(
+            snap_dir.path(),
+            &manifest,
+            &[
+                "--peers",
+                "127.0.0.1:7200,127.0.0.1:7201",
+                "--max-context-tokens",
+                "32768",
+                "--pool-tokens",
+                "0",
+            ],
+        )?;
+        args_sp.native_lib = native_lib;
+        let view_sp = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+        let live_sp =
+            prepare_fitq2_execution_gate(&args_sp, &cfg, view_sp, MountMode::DirectMount, &[188])?;
+        let table_sp = Qwen4Fitq2MemoryTable::build(
+            &live_sp.catalog,
+            &live_sp.topology,
+            None,
+            args_sp.fitq_prefill,
+            Some(&args_sp.manifest),
+            live_sp.spark_reply,
+        )?;
+        let gb10 = 128u64 << 30;
+        let spark_free = 120u64 << 30;
+        let spark_samples = vec![
+            Fitq2LiveSparkSample { free_bytes: spark_free, total_bytes: gb10 },
+            Fitq2LiveSparkSample { free_bytes: spark_free, total_bytes: gb10 },
+        ];
+        let layout_sp = admit_fitq2_live_memory(
+            &args_sp,
+            &live_sp,
+            &table_sp,
+            &[Fitq2LiveRtxSample::with_startup_measurements(
+                total - startup1,
+                total,
+                0,
+                code1,
+            )],
+            Some(&spark_samples),
+            None,
+        )?;
+        let bound_sessions = [0x6101u64, 0x6102u64];
+        let witnesses: Vec<PreweightRankWitness> = (0..2usize)
+            .map(|rank| PreweightRankWitness {
+                rank,
+                session_id: bound_sessions[rank],
+                arch: "sm_121".into(),
+                physical_bytes: gb10,
+                logical_bytes: gb10,
+                reserve_bytes: 0,
+                phase: "pre_media_preweight".into(),
+                admitted_free_bytes: spark_free,
+                sampled_free_bytes: spark_free,
+                pre_media_free_bytes: None,
+                media_reserved_bytes: 0,
+                planned_vision_bytes: None,
+                planned_native_ledger_bytes: None,
+                planned_blas_bytes: None,
+                source: format!("spark{rank}"),
+            })
+            .collect();
+        let onboard_sp = vec![(0..live_sp.topology.onboard_layers).collect::<Vec<_>>()];
+        let prefill_sp = PrefillShape {
+            rows: u64::try_from(live_sp.topology.prefill_rows)?,
+            waves: u64::try_from(live_sp.topology.prefill_waves)?,
+        };
+
+        // Dropping Spark witnesses while `spark_world == 2` must fail closed at build time.
+        assert!(
+            crate::families::qwen4::admission::build_allocating_reconciliation_inputs(
+                cfg.family_id(),
+                &args_sp,
+                &[gpu0.clone()],
+                &layout_sp,
+                &policy,
+                32_768,
+                prefill_sp,
+                &onboard_sp,
+                2,
+                Some(&bound_sessions),
+                &[],
+                None,
+            )
+            .is_err()
+        );
+
+        let inputs_sp = crate::families::qwen4::admission::build_allocating_reconciliation_inputs(
+            cfg.family_id(),
+            &args_sp,
+            &[gpu0],
+            &layout_sp,
+            &policy,
+            32_768,
+            prefill_sp,
+            &onboard_sp,
+            2,
+            Some(&bound_sessions),
+            &witnesses,
+            None,
+        )?;
+        assert_eq!(inputs_sp["memory_reconciliation_provenance"]["spark_world"], 2);
+        assert_eq!(
+            inputs_sp["memory_reconciliation_provenance"]["bound_spark_sessions"],
+            serde_json::json!(bound_sessions)
+        );
+        for dev in ["device.rtx0", "device.spark0", "device.spark1"] {
+            let breakdown: DeviceBreakdown = serde_json::from_value(inputs_sp[dev].clone())?;
+            assert_eq!(breakdown.other_bytes, 0, "{dev} must have zero other_bytes");
+        }
+        let rtx_sp: DeviceBreakdown = serde_json::from_value(inputs_sp["device.rtx0"].clone())?;
+        let pad_sp: u64 = rtx_sp
+            .reserve
+            .iter()
+            .filter(|r| r.name == "release padding")
+            .map(|r| r.bytes)
+            .sum();
+        let graph_sp: u64 = rtx_sp
+            .reserve
+            .iter()
+            .filter(|r| r.name == "graph reserve")
+            .map(|r| r.bytes)
+            .sum();
+        let charged_sp = rtx_sp
+            .weights_bytes
+            .saturating_add(rtx_sp.workspace_bytes)
+            .saturating_add(rtx_sp.kv_bytes)
+            .saturating_add(rtx_sp.reserve_bytes())
+            .saturating_sub(pad_sp);
+        let graph_sp_level = graph_sp / 2;
+        let free_sp = usize::try_from(total - (charged_sp - graph_sp + graph_sp_level))?;
+
+        let build_workers = |sids: [u64; 2]| {
+            let mut map = BTreeMap::new();
+            for rank in 0..2u32 {
+                let owners = DeviceBreakdown {
+                    device: format!("spark{rank}"),
+                    cap_bytes: gb10,
+                    weights_bytes: 8 << 30,
+                    workspace_bytes: 512 << 20,
+                    kv_bytes: 0,
+                    other_bytes: 0,
+                    reserve_overridden: false,
+                    reserve: vec![],
+                };
+                let ready_free = spark_free - (owners.weights_bytes + owners.workspace_bytes);
+                map.insert(
+                    rank,
+                    serde_json::json!({
+                        "owners": owners,
+                        "owner_ledger": {"mapped_ring_bytes": 0},
+                        "admission_sample": {"total_bytes": gb10, "free_bytes": ready_free},
+                        "physical_sample": {
+                            "cuda_used_bytes": gb10 - ready_free,
+                            "baseline_allocatable_free_bytes": spark_free,
+                            "endpoint_rings_allocated": true,
+                            "worker_session_id": sids[rank as usize],
+                        },
+                    }),
+                );
+            }
+            map
+        };
+
+        let mut snap_sp = serde_json::json!({
+            "schema_version": 1, "ready": null, "first_request": null, "qualification": null
+        });
+        let ready_sp = reconcile::capture_and_qualify_with(
+            &mut snap_sp,
+            "ready",
+            &inputs_sp,
+            &build_workers(bound_sessions),
+            &|_| Ok(Some((free_sp, total_usize, 0))),
+            &|_, _| Some((graph_sp_level, graph_sp_level)),
+        )
+        .context("1x RTX + 2 Sparks FITQ 2.0 ready capture must produce qualification report")?;
+        assert!(ready_sp.passed, "1x RTX + 2 Sparks qualification failed: {:?}", ready_sp.violations);
+        assert_eq!(ready_sp.spark_ranks.len(), 2);
+        // Growth domains from `allocating_layout_inputs` must be attached on ready Spark rows.
+        for rank in 0..2 {
+            let spark_row = snap_sp["ready"]["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["device"] == format!("spark{rank}"))
+                .unwrap();
+            assert!(
+                spark_row["provenance"]["planner"]["growth_domain"].is_object(),
+                "spark{rank} missing growth_domain"
+            );
+            assert!(spark_row["provenance"]["planner"]["growth_domain_unavailable_reason"].is_null());
+        }
+
+        let first_sp = reconcile::capture_and_qualify_with(
+            &mut snap_sp,
+            "first_request",
+            &inputs_sp,
+            &build_workers(bound_sessions),
+            &|_| Ok(Some((free_sp, total_usize, 0))),
+            &|_, _| Some((graph_sp_level, graph_sp_level)),
+        )
+        .context("1x RTX + 2 Sparks FITQ 2.0 first_request capture must qualify")?;
+        assert!(first_sp.passed && first_sp.require_first_request);
+
+        // Restarted Spark worker (session mismatch) must fail closed in qualification.
+        let restarted = reconcile::capture_and_qualify_with(
+            &mut snap_sp,
+            "ready",
+            &inputs_sp,
+            &build_workers([bound_sessions[0], 0x9999]),
+            &|_| Ok(Some((free_sp, total_usize, 0))),
+            &|_, _| Some((graph_sp_level, graph_sp_level)),
+        )
+        .context("restarted worker capture must produce report")?;
+        assert!(!restarted.passed);
+        assert!(
+            restarted.violations.iter().any(|v| v.contains("worker_session_id")),
+            "expected worker_session_id mismatch violation, got {:?}",
+            restarted.violations
+        );
         Ok(())
     }
 }

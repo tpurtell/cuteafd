@@ -44,6 +44,7 @@ SUPPORTED_GEOMETRIES: tuple[str, ...] = ("nano", "nano2", "flash", "flash2")
 K1_FORMATS = ("i8", "i8:i4", "i4")
 BMS_FORMATS = ("i8:i4m", "i4m")
 # Same three builders as the pinned _nemochonk_k1._compile_bms_writers.
+BMS_WRITER_MODULE = "b12x.integration.cuteafd.gqa_bms_seal"
 BMS_WRITERS = {
     "bms_open_pack": "compile_gqa_bms_open_pack_aot",
     "bms_seal": "compile_gqa_bms_seal_aot",
@@ -1292,7 +1293,7 @@ K1_BUILDERS = {
 
 def _builder_symbol(desc: ProgramDescriptor) -> tuple[str, str]:
     if desc.op in BMS_WRITERS:
-        return "b12x.integration.cuteafd.gqa_bms_seal", BMS_WRITERS[desc.op]
+        return BMS_WRITER_MODULE, BMS_WRITERS[desc.op]
     builders = K1_BUILDERS if desc.params.get("kv_format") in K1_FORMATS + BMS_FORMATS else OP_BUILDER_SYMBOLS
     if desc.op not in builders:
         raise ValueError(f"unrecognized NemoChonk op {desc.op!r} for {desc.name!r}")
@@ -1302,10 +1303,12 @@ def _builder_symbol(desc: ProgramDescriptor) -> tuple[str, str]:
 def required_builder_symbols(
     plan: Sequence[ProgramDescriptor] | None = None,
 ) -> tuple[tuple[str, str], ...]:
-    """Return sorted unique ``(module, attr)`` builder symbols required by ``plan`` (or all 21 ops)."""
+    """Return sorted unique ``(module, attr)`` builder symbols required by ``plan`` (or all export modes)."""
     symbols: set[tuple[str, str]] = set()
     if plan is None:
         symbols.update(OP_BUILDER_SYMBOLS.values())
+        symbols.update(K1_BUILDERS.values())
+        symbols.update((BMS_WRITER_MODULE, name) for name in BMS_WRITERS.values())
         symbols.add(("b12x.integration.cuteafd", "NemoChonkGeometry"))
     else:
         for desc in plan:
@@ -1316,7 +1319,7 @@ def required_builder_symbols(
 
 
 def missing_nemochonk_builders(plan: Sequence[ProgramDescriptor] | None = None) -> list[str]:
-    """Return sorted ``module.attr`` strings missing or non-callable for ``plan`` (or all 21 ops)."""
+    """Return sorted ``module.attr`` strings missing or non-callable for ``plan`` (or all export modes)."""
     missing: list[str] = []
     cached_mods: dict[str, Any] = {}
     for mod_name, attr_name in required_builder_symbols(plan):

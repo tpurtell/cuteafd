@@ -222,7 +222,6 @@ impl CoreCharges {
     pub fn from_package(cfg: &Qwen4Config, core: SplitCore<'_>, owners: &[usize],
         ranks: usize, decode_rows: usize, prefill_rows: usize, draft_rows: Option<usize>,
         prefill: CorePrefill, sms: &[usize], manifest: &serde_json::Value) -> Result<Self> {
-        let fitq_prefill = prefill.fitq;
         ensure!(sms.len() >= ranks && sms[..ranks].iter().all(|&sms| sms > 0), "Qwen4 MoE split core needs each rank's SM count");
         ensure!(matches!(ranks, 1 | 2) && !owners.is_empty() && owners.len() <= cfg.layers
             && owners.iter().all(|&rank| rank < ranks) && (0..ranks).all(|rank| owners.contains(&rank))
@@ -247,6 +246,31 @@ impl CoreCharges {
             }
         }
         ensure!(bodies.iter().all(|body| !body.is_empty()), "every Qwen4 MoE coordinator owns a compact layer");
+        Self::trellis_charges(cfg, bodies, head, decode_rows, prefill_rows, draft_rows, prefill, sms, manifest)
+    }
+
+    /// The whole draft shares the entry rank's two projection slots. Resolve the union
+    /// before sizing them, including any prefill A8 programs needed by the feedback FCs.
+    pub(super) fn with_fitq_mtp(&self, plan: &super::fitq2::MtpNative,
+        decode_rows: usize, prefill_rows: usize, fitq: Policy, sms: &[usize], manifest: &serde_json::Value) -> Result<Self> {
+        let trellis = |weight: &CoreWeight| match weight {
+            CoreWeight::Trellis(w) => Ok(w.clone()),
+            CoreWeight::Fp8(_) => anyhow::bail!("FITQ MTP requires a trellis target"),
+        };
+        ensure!(!self.ranks.is_empty() && self.ranks.len() == sms.len() && self.draft_head.is_none(),
+            "FITQ MTP target ranks or head differ from admission");
+        let mut bodies = self.ranks.iter().map(|rank| rank.body.iter().map(trellis).collect::<Result<Vec<_>>>())
+            .collect::<Result<Vec<_>>>()?;
+        bodies[0].extend(plan.dense().iter().map(|p| p.core_weight_layout()));
+        Self::trellis_charges(plan.geometry(), bodies, self.head.as_ref().map(trellis).transpose()?,
+            decode_rows, prefill_rows, None, CorePrefill { fitq, mul1: Policy::Exact }, sms, manifest)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn trellis_charges(cfg: &Qwen4Config, bodies: Vec<Vec<CoreWeightLayout>>, head: Option<CoreWeightLayout>,
+        decode_rows: usize, prefill_rows: usize, draft_rows: Option<usize>,
+        prefill: CorePrefill, sms: &[usize], manifest: &serde_json::Value) -> Result<Self> {
+        let fitq_prefill = prefill.fitq;
         let body_rows = prefill_rows.max(decode_rows);
         // The target head runs prefill logits in spans of `head_rows` (compact_logits): a prefill-wide
         // head would charge 4096 F32 vocabulary rows (~4 GB) of scratch for rows that never need it.
@@ -511,8 +535,17 @@ mod tests {
         let ptrs = |ps: &[&str]| ps.iter().map(|p| json!({"name": p})).collect::<Vec<_>>();
         let shape_entries = |shape: &str, sk: usize, sn: usize, bits: usize, book: &str, out_dt: &str| {
             let core_name = format!("trellis_{shape}_{book}{}", if bits == 8 { "_k8" } else { "" });
-            let in_name = format!("trellis_input_k{sk}_bf16");
+            let is_fitq = book.starts_with("fitq_");
+            let in_name = if is_fitq {
+                format!("trellis_input_k{sk}_bf16_fitq2")
+            } else {
+                format!("trellis_input_k{sk}_bf16")
+            };
             let out_name = format!("trellis_output_n{sn}_{out_dt}");
+            let mut in_geom = json!({"features": sk, "input_dtype": "bf16", "max_rows": 4096});
+            if is_fitq {
+                in_geom["k_order"] = json!("fitq2");
+            }
             let mut policy = json!({
                 "shape": shape, "input_features": sk, "output_features": sn,
                 "sharded_side": 1, "bits": bits, "codebook": book,
@@ -527,7 +560,7 @@ mod tests {
                     "scalars": [json!({"type": "int32"}), json!({"type": "int32"}), json!({"type": "int32"})],
                     "scratch_bytes_at_capacity": {"partial": 4096 * sk.div_ceil(1024) * sn * 4}}),
                 json!({"name": format!("dense_trellis_k6_{in_name}"), "capacity_rows": 4096,
-                    "geometry": {"features": sk, "input_dtype": "bf16", "max_rows": 4096},
+                    "geometry": in_geom,
                     "pointers": ptrs(&["input", "suh", "rotated", "input_block_scales"]),
                     "scalars": [json!({"type": "int32"}), json!({"type": "int32"})],
                     "scratch_bytes_at_capacity": {}}),

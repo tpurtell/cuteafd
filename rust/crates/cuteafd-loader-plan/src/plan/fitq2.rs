@@ -82,6 +82,30 @@ pub struct Fitq2PlanContext<'a> {
     pub attention_placement: AttentionPlacement,
 }
 
+/// Typed error indicating that a candidate Spark count cannot evenly partition
+/// a FITQ 2.0 checkpoint's active routed experts (e.g. `I=512` across 3 or 6
+/// Sparks), as opposed to a malformed checkpoint or invalid family override.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct InfeasibleFitq2SparkWorld(pub String);
+
+/// Deployment metadata populated by an executable native FITQ 2.0 plan so
+/// `PlanReport` and `DeploymentSpec::build` observe the exact resolved prefill
+/// shape, onboarding cut, routed contract, and model geometry.
+#[derive(Clone, Debug, Default)]
+pub struct ExecutableDeployment {
+    pub prefill_unit_rows: Option<u64>,
+    pub prefill_waves: Option<u64>,
+    pub prefill_span_rows: Option<u64>,
+    pub prefill_reserve_rows: Option<u64>,
+    pub prefill_transports: Option<u64>,
+    pub onboard_layers: Option<usize>,
+    pub solved_spark_expert_layers: Option<Vec<u32>>,
+    pub experts: Option<super::ExpertContract>,
+    pub spec: Option<super::spec::ModelSpec>,
+    pub speculator: Option<&'static str>,
+}
+
 /// Executable native FITQ 2.0 staging and memory admission plan returned by an opting-in family.
 #[derive(Clone, Debug)]
 pub struct ExecutablePlan {
@@ -94,6 +118,7 @@ pub struct ExecutablePlan {
     pub placement_supported: bool,
     pub fits: bool,
     pub hints: Vec<Hint>,
+    pub deployment: ExecutableDeployment,
 }
 
 fn add_bytes(total: &mut u64, n: u64) -> anyhow::Result<()> {
@@ -254,6 +279,112 @@ fn ep_routed_per_rank(
     Ok(per_rank)
 }
 
+fn check_spark_routed_divisibility(
+    manifest: &Manifest,
+    layers: usize,
+    sparks: usize,
+    routed_tp: usize,
+    routed_ep: usize,
+) -> anyhow::Result<Option<String>> {
+    let mut experts_per_layer: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    let mut first_infeasible: Option<String> = None;
+    for (name, r) in &manifest.records {
+        if !matches!(r.kind, Kind::Linear { .. }) || mtp(name, layers) || !routed(name) {
+            continue;
+        }
+        let [n, k] = r.shape.as_slice() else {
+            anyhow::bail!("{name}: expected routed matrix");
+        };
+        // Validate unsplit checkpoint geometry on every record before ever classifying
+        // a topology split as infeasible, so a later malformed record always reports the
+        // checkpoint defect instead of masking it behind an uneven split.
+        check_slice(*n, *k).with_context(|| name.clone())?;
+        let (layer, tail) = name
+            .split_once(".experts.")
+            .with_context(|| format!("{name}: missing FITQ expert layer"))?;
+        let (expert_str, proj_raw) = tail
+            .split_once('.')
+            .with_context(|| format!("{name}: missing FITQ projection"))?;
+        let expert: usize = expert_str.parse().with_context(|| {
+            format!("{name}: invalid FITQ routed expert index {expert_str:?}")
+        })?;
+        let proj = proj_raw.strip_suffix(".weight").unwrap_or(proj_raw);
+        let down = match proj {
+            "down_proj" | "down" | "w2" => true,
+            "gate_proj" | "up_proj" | "gate_up_proj" | "gate" | "up" | "gate_up" | "w1" | "w3" => {
+                false
+            }
+            _ => anyhow::bail!("{name}: unknown routed projection {proj}"),
+        };
+        let halves = if matches!(proj, "gate_up_proj" | "gate_up") {
+            2
+        } else {
+            1
+        };
+        let divisor = routed_tp
+            .checked_mul(halves)
+            .context("invalid FITQ routed_tp")?;
+        if down {
+            if *k % routed_tp != 0 {
+                first_infeasible.get_or_insert_with(|| {
+                    format!(
+                        "{name}: uneven routed K split for {sparks} Sparks (K={k}, routed_tp={routed_tp})"
+                    )
+                });
+            } else {
+                let local_k = *k / routed_tp;
+                if local_k == 0 || local_k % 128 != 0 {
+                    first_infeasible.get_or_insert_with(|| {
+                        format!(
+                            "{name}: Spark count {sparks} splits K={k} into {local_k} (must be a positive multiple of 128)"
+                        )
+                    });
+                }
+            }
+        } else if *n % divisor != 0 {
+            first_infeasible.get_or_insert_with(|| {
+                format!(
+                    "{name}: uneven routed N split for {sparks} Sparks (N={n}, divisor={divisor})"
+                )
+            });
+        } else {
+            let local_n = *n / divisor;
+            if local_n == 0 || local_n % 128 != 0 {
+                first_infeasible.get_or_insert_with(|| {
+                    format!(
+                        "{name}: Spark count {sparks} splits N={n} into {local_n} (must be a positive multiple of 128)"
+                    )
+                });
+            }
+        }
+        experts_per_layer
+            .entry(layer.to_owned())
+            .or_default()
+            .insert(expert);
+    }
+    if routed_ep > 1 {
+        for (layer, experts) in experts_per_layer {
+            if !experts.is_empty() {
+                ensure!(
+                    experts.iter().copied().eq(0..experts.len()),
+                    "{layer}: FITQ routed experts must be contiguous 0..{} for \
+                     EP{routed_ep}xTP{routed_tp}",
+                    experts.len()
+                );
+                if experts.len() % routed_ep != 0 {
+                    first_infeasible.get_or_insert_with(|| {
+                        format!(
+                            "{layer}: FITQ routed expert count {} is not divisible by routed_ep {routed_ep} for {sparks} Sparks",
+                            experts.len()
+                        )
+                    });
+                }
+            }
+        }
+    }
+    Ok(first_infeasible)
+}
+
 fn inventory(
     view: &CheckpointView,
     options: &PlanOptions,
@@ -291,9 +422,20 @@ fn inventory(
          must divide routed world {routed_world}"
     );
     let routed_ep = routed_world / routed_tp;
+    let count = cuteafd_loader_placement::formats::fitq2::layers(view)?;
+    if sparks > 0 {
+        if let Some(infeasible) =
+            check_spark_routed_divisibility(manifest, count, sparks, routed_tp, routed_ep)?
+        {
+            // Validate full checkpoint integrity independently of the Spark world split
+            // (including dense core codes, gate/up code+sign matching, fused halves,
+            // packed stream parts, and per-layer tiers) before returning a topology error.
+            let _ = routed_slices(view, 1, true, prefill == Request::Int8)?;
+            return Err(anyhow::Error::new(InfeasibleFitq2SparkWorld(infeasible)));
+        }
+    }
     let (routed_layers, all_routed_slices) =
         routed_slices(view, routed_tp, sparks != 0, prefill == Request::Int8)?;
-    let count = cuteafd_loader_placement::formats::fitq2::layers(view)?;
     let routed_per_rank = if routed_ep == 1 {
         all_routed_slices
     } else {
@@ -399,6 +541,37 @@ pub(super) fn apply_executable(
     }
     report.unqualified_work_warnings.extend(executable.unqualified_work_warnings);
     report.hints.extend(executable.hints);
+    let ExecutableDeployment {
+        prefill_unit_rows,
+        prefill_waves,
+        prefill_span_rows,
+        prefill_reserve_rows,
+        prefill_transports,
+        onboard_layers,
+        solved_spark_expert_layers,
+        experts,
+        spec,
+        speculator,
+    } = executable.deployment;
+    if let Some(reserve) = prefill_reserve_rows {
+        use cuteafd_loader_placement::serving_capacity::prefill_waves::{RESERVE_ROWS, ROW_PAGE};
+        ensure!(
+            reserve > 0 && reserve <= RESERVE_ROWS && reserve % ROW_PAGE == 0,
+            "FITQ 2.0 executable deployment prefill_reserve_rows ({reserve}) must be a positive {ROW_PAGE}-row multiple <= {RESERVE_ROWS}"
+        );
+    }
+    report.prefill_unit_rows = prefill_unit_rows;
+    report.prefill_waves = prefill_waves;
+    report.prefill_span_rows = prefill_span_rows;
+    report.prefill_reserve_rows = prefill_reserve_rows;
+    report.prefill_transports = prefill_transports;
+    report.onboard_layers = onboard_layers;
+    report.solved_spark_expert_layers = solved_spark_expert_layers;
+    report.experts = experts;
+    report.spec = spec;
+    if let Some(speculator) = speculator {
+        report.speculator = Some(speculator);
+    }
     let inventory = report
         .fitq2
         .as_mut()
@@ -469,6 +642,7 @@ mod tests {
         Missing,
         EmptyDevices,
         OverCapacity,
+        Refused,
     }
 
     struct TestFitq2Family {
@@ -534,7 +708,7 @@ mod tests {
                 + accounting.dense_arena_alignment_bytes;
             let routed_resident = accounting.total_resident_bytes - dense_resident;
             let memory_layout = match self.layout_mode {
-                LayoutMode::Missing => None,
+                LayoutMode::Missing | LayoutMode::Refused => None,
                 LayoutMode::EmptyDevices => Some(MemoryLayout {
                     devices: Vec::new(),
                     pool_tokens: 0,
@@ -597,6 +771,7 @@ mod tests {
                     })
                 }
             };
+            let refused = matches!(self.layout_mode, LayoutMode::Refused);
             Ok(Some(ExecutablePlan {
                 runtime: RuntimeStatus::Serving,
                 accounting,
@@ -604,9 +779,10 @@ mod tests {
                 host_ledger: None,
                 unqualified_work_warnings: Vec::new(),
                 memory_layout,
-                placement_supported: true,
-                fits: true,
+                placement_supported: !refused,
+                fits: !refused,
                 hints: Vec::new(),
+                deployment: ExecutableDeployment::default(),
             }))
         }
     }
@@ -1369,6 +1545,341 @@ mod tests {
         assert_eq!(asym_layer.input_signs * 2, asym_all_layer.input_signs);
         assert_eq!(asym_layer.output_signs * 2, asym_all_layer.output_signs);
         assert_eq!(asym_ep2.routed_bytes, asym_tp4.routed_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn plan_spark_count_skips_infeasible_fitq2_spark_worlds_and_fails_closed_explicit()
+        -> anyhow::Result<()>
+    {
+        static SOLVED: TestFitq2Family = TestFitq2Family {
+            opt_in: true,
+            tamper_other_bytes: false,
+            layout_mode: LayoutMode::Solved,
+            tile_order: ExpertTileOrder::InputMajor,
+        };
+        static SOLVED_REG: [&dyn Family; 1] = [&SOLVED];
+
+        let dir = tempfile::tempdir()?;
+        // intermediate = 512 => H128 blocks = 4 => valid Spark worlds are {1, 2, 4}; 3, 5, 6 do NOT divide 512.
+        write_fixture_with_experts(dir.path(), 512, 1);
+        let input = PlanInput::open_with_families(dir.path(), &SOLVED_REG)?;
+        let options = PlanOptions {
+            spark_budget_bytes: Some(1 << 30),
+            inventory_host_memory: Some((16 << 30, 8 << 30)),
+            ..Default::default()
+        };
+
+        // Auto search with available=6 skips infeasible 6 and 5, landing cleanly on 4 Sparks!
+        let auto = input.plan_spark_count(&options, 6, None)?;
+        assert_eq!(auto.spark_ranks, 4);
+        assert!(auto.fits && auto.placement_supported);
+        assert!(
+            auto.spark_count_warning
+                .as_deref()
+                .is_some_and(|w| w.contains("6") && w.contains("4")),
+            "expected warning noting fallback from 6 to 4 Sparks, got {:?}",
+            auto.spark_count_warning
+        );
+
+        // Explicit non-dividing Spark counts (3 and 6) MUST still fail closed!
+        for bad in [3usize, 6] {
+            let err = input
+                .plan_spark_count(&options, 6, Some(bad))
+                .expect_err(&format!("explicit --sparks {bad} must fail closed"));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("uneven routed"),
+                "explicit --sparks {bad} error should mention uneven routed split, got: {msg}"
+            );
+        }
+
+        // When auto search skips infeasible 6 & 5 and NO lower Spark count is launchable,
+        // the diagnostic candidate warning must say no Spark count is launchable and NOT
+        // claim "using N Sparks".
+        static UNLAUNCHABLE: TestFitq2Family = TestFitq2Family {
+            opt_in: true,
+            tamper_other_bytes: false,
+            layout_mode: LayoutMode::Refused,
+            tile_order: ExpertTileOrder::InputMajor,
+        };
+        static UNLAUNCHABLE_REG: [&dyn Family; 1] = [&UNLAUNCHABLE];
+        let unlaunchable_input = PlanInput::open_with_families(dir.path(), &UNLAUNCHABLE_REG)?;
+        let diag = unlaunchable_input.plan_spark_count(&options, 6, None)?;
+        assert_eq!(diag.spark_ranks, 4);
+        assert!(!diag.wip_launchable());
+        let warn = diag
+            .spark_count_warning
+            .as_deref()
+            .expect("expected diagnostic warning when no Spark count is launchable");
+        assert!(
+            warn.contains("no Spark count is launchable")
+                && warn.contains("4 Sparks candidate")
+                && !warn.contains("using 4 Sparks"),
+            "unexpected unlaunchable diagnostic warning: {warn}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn infeasible_spark_world_does_not_mask_later_checkpoint_defects() -> anyhow::Result<()> {
+        static SOLVED: TestFitq2Family = TestFitq2Family {
+            opt_in: true,
+            tamper_other_bytes: false,
+            layout_mode: LayoutMode::Solved,
+            tile_order: ExpertTileOrder::InputMajor,
+        };
+        static SOLVED_REG: [&dyn Family; 1] = [&SOLVED];
+        let options = PlanOptions {
+            spark_budget_bytes: Some(1 << 30),
+            inventory_host_memory: Some((16 << 30, 8 << 30)),
+            ..Default::default()
+        };
+
+        // 1. Unknown projection appearing AFTER `down_proj` (which triggers uneven K=512 for 3 Sparks).
+        let bad_proj_dir = tempfile::tempdir()?;
+        generate_custom_checkpoint(
+            bad_proj_dir.path(),
+            1,
+            1,
+            Some(Some(128)),
+            &[
+                ("L0.in.attn", 256, 0, 0),
+                ("L0.in.mlp", 256, 0, 0),
+                ("L0.in.e0.down", 512, 0, 0),
+            ],
+            &[
+                FixtureLinearSpec {
+                    record_name: "model.layers.0.self_attn.q_proj.weight".into(),
+                    layer: 0,
+                    role: "proj".into(),
+                    shape: [256, 256],
+                    code: "fq6".into(),
+                    sign_in: "L0.in.attn".into(),
+                    shard: 0,
+                },
+                FixtureLinearSpec {
+                    record_name: "model.layers.0.mlp.experts.0.down_proj.weight".into(),
+                    layer: 0,
+                    role: "proj".into(),
+                    shape: [256, 512],
+                    code: "fq6".into(),
+                    sign_in: "L0.in.e0.down".into(),
+                    shard: 0,
+                },
+                FixtureLinearSpec {
+                    record_name: "model.layers.0.mlp.experts.0.gate_proj.weight".into(),
+                    layer: 0,
+                    role: "proj".into(),
+                    shape: [512, 256],
+                    code: "fq6".into(),
+                    sign_in: "L0.in.mlp".into(),
+                    shard: 0,
+                },
+                FixtureLinearSpec {
+                    record_name: "model.layers.0.mlp.experts.0.up_proj.weight".into(),
+                    layer: 0,
+                    role: "proj".into(),
+                    shape: [512, 256],
+                    code: "fq6".into(),
+                    sign_in: "L0.in.mlp".into(),
+                    shard: 0,
+                },
+                FixtureLinearSpec {
+                    record_name: "model.layers.0.mlp.experts.0.zzz_bad_proj.weight".into(),
+                    layer: 0,
+                    role: "proj".into(),
+                    shape: [512, 256],
+                    code: "fq6".into(),
+                    sign_in: "L0.in.mlp".into(),
+                    shard: 0,
+                },
+            ],
+            &[("model.norm.weight", "BF16", vec![256], -1, "norm", 0)],
+        );
+        let err = PlanInput::open_with_families(bad_proj_dir.path(), &SOLVED_REG)?
+            .plan_spark_count(&options, 6, Some(3))
+            .expect_err("later unknown projection must report checkpoint defect");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("unknown routed projection zzz_bad_proj"),
+            "expected unknown projection defect instead of uneven split, got: {msg}"
+        );
+        assert!(
+            !msg.contains("uneven routed"),
+            "uneven split must not mask unknown projection defect: {msg}"
+        );
+
+        // 2. Invalid geometry on a later record (`gate_up_proj` [128, 256] has valid unsplit
+        //    alignment 128x256, so `Manifest::read` succeeds, but each half is 64x256 which
+        //    violates H128 alignment in `routed_slices`) must report checkpoint defect.
+        let bad_shape_dir = tempfile::tempdir()?;
+        generate_custom_checkpoint(
+            bad_shape_dir.path(),
+            1,
+            1,
+            Some(Some(128)),
+            &[
+                ("L0.in.attn", 256, 0, 0),
+                ("L0.in.mlp", 256, 0, 0),
+                ("L0.in.e0.down", 512, 0, 0),
+            ],
+            &[
+                FixtureLinearSpec {
+                    record_name: "model.layers.0.self_attn.q_proj.weight".into(),
+                    layer: 0,
+                    role: "proj".into(),
+                    shape: [256, 256],
+                    code: "fq6".into(),
+                    sign_in: "L0.in.attn".into(),
+                    shard: 0,
+                },
+                FixtureLinearSpec {
+                    record_name: "model.layers.0.mlp.experts.0.down_proj.weight".into(),
+                    layer: 0,
+                    role: "proj".into(),
+                    shape: [256, 512],
+                    code: "fq6".into(),
+                    sign_in: "L0.in.e0.down".into(),
+                    shard: 0,
+                },
+                FixtureLinearSpec {
+                    record_name: "model.layers.0.mlp.experts.0.gate_up_proj.weight".into(),
+                    layer: 0,
+                    role: "proj".into(),
+                    shape: [128, 256],
+                    code: "fq6".into(),
+                    sign_in: "L0.in.mlp".into(),
+                    shard: 0,
+                },
+            ],
+            &[("model.norm.weight", "BF16", vec![256], -1, "norm", 0)],
+        );
+        let err = PlanInput::open_with_families(bad_shape_dir.path(), &SOLVED_REG)?
+            .plan_spark_count(&options, 6, Some(3))
+            .expect_err("later invalid fused gate_up_proj geometry must report checkpoint defect");
+        let msg = format!("{err:#}");
+        assert!(
+            !msg.contains("uneven routed") && msg.contains("gate_up_proj.weight"),
+            "expected geometry defect on gate_up_proj instead of uneven split, got: {msg}"
+        );
+
+        // 3. Mismatched gate/up codes (validated by `routed_slices`) must report checkpoint defect
+        //    rather than an uneven Spark world split.
+        let bad_fc1_dir = tempfile::tempdir()?;
+        generate_custom_checkpoint(
+            bad_fc1_dir.path(),
+            1,
+            1,
+            Some(Some(128)),
+            &[
+                ("L0.in.attn", 256, 0, 0),
+                ("L0.in.mlp", 256, 0, 0),
+                ("L0.in.e0.down", 512, 0, 0),
+            ],
+            &[
+                FixtureLinearSpec {
+                    record_name: "model.layers.0.self_attn.q_proj.weight".into(),
+                    layer: 0,
+                    role: "proj".into(),
+                    shape: [256, 256],
+                    code: "fq6".into(),
+                    sign_in: "L0.in.attn".into(),
+                    shard: 0,
+                },
+                FixtureLinearSpec {
+                    record_name: "model.layers.0.mlp.experts.0.down_proj.weight".into(),
+                    layer: 0,
+                    role: "proj".into(),
+                    shape: [256, 512],
+                    code: "fq6".into(),
+                    sign_in: "L0.in.e0.down".into(),
+                    shard: 0,
+                },
+                FixtureLinearSpec {
+                    record_name: "model.layers.0.mlp.experts.0.gate_proj.weight".into(),
+                    layer: 0,
+                    role: "proj".into(),
+                    shape: [512, 256],
+                    code: "fq6".into(),
+                    sign_in: "L0.in.mlp".into(),
+                    shard: 0,
+                },
+                FixtureLinearSpec {
+                    record_name: "model.layers.0.mlp.experts.0.up_proj.weight".into(),
+                    layer: 0,
+                    role: "proj".into(),
+                    shape: [512, 256],
+                    code: "fq4".into(),
+                    sign_in: "L0.in.mlp".into(),
+                    shard: 0,
+                },
+            ],
+            &[("model.norm.weight", "BF16", vec![256], -1, "norm", 0)],
+        );
+        let err = PlanInput::open_with_families(bad_fc1_dir.path(), &SOLVED_REG)?
+            .plan_spark_count(&options, 6, Some(3))
+            .expect_err("gate/up code mismatch must report checkpoint defect");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("gate and up require matching codes"),
+            "expected routed_slices gate/up mismatch defect instead of uneven split, got: {msg}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn apply_executable_rejects_invalid_prefill_reserve_rows() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        write_fixture_with_expert_codes(dir.path(), 512, &[(0, "fq6")]);
+        static INV_REG: [&dyn Family; 1] = [&TestFitq2Family {
+            opt_in: false,
+            tamper_other_bytes: false,
+            layout_mode: LayoutMode::Missing,
+            tile_order: ExpertTileOrder::InputMajor,
+        }];
+        let input = PlanInput::open_with_families(dir.path(), &INV_REG)?;
+        let options = PlanOptions {
+            placement: crate::plan::ExpertPlacement::from_spark_ranks(2),
+            spark_budget_bytes: Some(1 << 30),
+            inventory_host_memory: Some((16 << 30, 8 << 30)),
+            ..Default::default()
+        };
+        let base_report = input.plan(&options)?;
+        let base_accounting = ResidentAccounting::default();
+        let make_exec = |reserve: Option<u64>| ExecutablePlan {
+            runtime: RuntimeStatus::Planned,
+            accounting: base_accounting.clone(),
+            expert_tile_order: ExpertTileOrder::InputMajor,
+            memory_layout: None,
+            host_ledger: None,
+            unqualified_work_warnings: Vec::new(),
+            placement_supported: false,
+            fits: false,
+            hints: Vec::new(),
+            deployment: ExecutableDeployment {
+                prefill_unit_rows: Some(2752),
+                prefill_waves: Some(3),
+                prefill_span_rows: Some(8256),
+                prefill_reserve_rows: reserve,
+                ..Default::default()
+            },
+        };
+
+        for bad in [0u64, 100, 8256] {
+            let mut report = base_report.clone();
+            let err = apply_executable(&mut report, make_exec(Some(bad)))
+                .expect_err("invalid prefill_reserve_rows must fail closed");
+            assert!(
+                err.to_string().contains("prefill_reserve_rows"),
+                "bad={bad}: unexpected error {err}"
+            );
+        }
+
+        let mut report = base_report.clone();
+        apply_executable(&mut report, make_exec(Some(8192)))?;
+        assert_eq!(report.prefill_span_rows, Some(8256));
+        assert_eq!(report.prefill_reserve_rows, Some(8192));
         Ok(())
     }
 }

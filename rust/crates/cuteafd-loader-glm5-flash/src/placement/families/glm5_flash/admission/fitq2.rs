@@ -356,6 +356,68 @@ pub fn admit_rtx<'a>(
     admit_target(view, input, sms, rtx, process, Rc::default())
 }
 
+/// Admit a local RTX target and a whole, separately mounted native prediction
+/// layer on the vocabulary-head rank. This plans weights and load staging only.
+/// The returned draft mounts after the target readers retire. Execution scratch
+/// and draft KV still require a serving executor before launch can be enabled.
+pub fn admit_rtx_with_mtp<'a>(
+    view: &'a CheckpointView,
+    mut input: GlmfInputs<'_>,
+    sms: usize,
+    rtx: Rtx<'_>,
+    mut process: ProcessOwners,
+) -> Result<(AdmittedGlmf, Vec<DenseRank<'a>>, DenseRank<'a>)> {
+    ensure!(
+        input.drafter_bytes == 0
+            && input.drafter_weights.0 == 0
+            && input.drafter_scratch.iter().all(|&n| n == 0)
+            && input.drafter_requests.is_none()
+            && input.drafter_bridge.is_none()
+            && process.draft_arenas.is_empty()
+            && process.draft_tp2.is_empty()
+            && process.draft_push.is_none(),
+        "conflicting GLM Flash FITQ MTP owners"
+    );
+    let draft = DenseRank::mtp(view, ExpertTileOrder::InputMajor)?;
+    let layout = draft.layout();
+    input.drafter_bytes = layout.bytes() as u64;
+    input.drafter_weights = ResidentWeights(input.drafter_bytes);
+    // The shared recipe indexes candidate layouts by logical rank. With no
+    // remote bridge only rank zero is selectable, even for a TP2 target.
+    process.draft_arenas = vec![layout.clone(); input.gpus.len()];
+
+    let pinned = draft
+        .absorptions()
+        .iter()
+        .map(|a| a.pinned as u64)
+        .max()
+        .unwrap_or(0);
+    let pageable = draft
+        .peak_transient_bytes()
+        .checked_sub(pinned)
+        .context("GLM Flash FITQ MTP reader peak below pinned extent")?;
+    for (id, location, bytes) in [
+        ("glmf.fitq2.mtp.mla", p::Location::PINNED, pinned),
+        ("glmf.fitq2.mtp.load", p::Location::HOST, pageable),
+    ] {
+        if bytes > 0 {
+            process.allocations.push(p::Allocation::buffer(
+                id,
+                location,
+                bytes,
+                p::Lifetime {
+                    first: p::Phase::DraftLoad,
+                    last: p::Phase::DraftLoad,
+                },
+                Category::Staging,
+                "FITQ MTP reader",
+            ));
+        }
+    }
+    let (admitted, plans) = admit_rtx(view, input, sms, rtx, process)?;
+    Ok((admitted, plans, draft))
+}
+
 fn admit_target<'a>(
     view: &'a CheckpointView,
     mut input: GlmfInputs<'_>,
@@ -635,6 +697,101 @@ mod tests {
                             && m.location == p::Location::coordinator(rank))
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn glmf_fitq2_mtp_admission() -> Result<()> {
+        use crate::plan::families::glm5_flash::fitq2::generate_fixture;
+        let dir = tempfile::tempdir()?;
+        generate_fixture(dir.path(), 512, 256, 0, Some("fq6"))?;
+        let source = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+        let view = source.checkpoint().view.as_ref().unwrap();
+        let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+        for ranks in 1..=2 {
+            let mut input = inputs(&cfg, ranks, inventory::PRO_TOTAL_BYTES);
+            input.spark_ranks = 0;
+            input.prefill_lanes = 1;
+            input.expert_workspace = 0;
+            input.tp2_workspace = [0; 2];
+            let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
+            let rtx = || Rtx {
+                devices: &[3, 1][..ranks],
+                policy: Policy::Exact,
+                requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
+            };
+            assert!(admit_rtx_with_mtp(view, input.clone(), 188, rtx(), process.clone()).is_err());
+            input.drafter_bytes = 0;
+            input.drafter_weights = ResidentWeights(0);
+            let (target, _) = admit_rtx(view, input.clone(), 188, rtx(), process.clone())?;
+            let (admitted, plans, draft) = admit_rtx_with_mtp(view, input, 188, rtx(), process)?;
+            assert!(plans.iter().all(|plan| plan.mtp_routed().is_none()));
+            assert_eq!(target.solved.decisions.draft_home, None);
+            assert_eq!(admitted.solved.decisions.draft_home, Some(0));
+            let layout = draft.layout();
+            assert!(
+                !target
+                    .solved
+                    .facts
+                    .allocations
+                    .iter()
+                    .any(|a| a.id == layout.id() || a.group == "FITQ MTP reader")
+            );
+            let facts = &admitted.solved.facts;
+            let roots: Vec<_> = facts
+                .allocations
+                .iter()
+                .filter(|a| a.id == layout.id())
+                .collect();
+            assert_eq!(roots.len(), 1);
+            assert_eq!(roots[0].location, p::Location::coordinator(0));
+            assert_eq!(roots[0].bytes, layout.bytes() as u64);
+            assert_eq!(
+                roots[0].lifetime,
+                p::Lifetime {
+                    first: p::Phase::DraftLoad,
+                    last: p::Phase::Growth
+                }
+            );
+            assert_eq!(
+                facts
+                    .resident_weights
+                    .iter()
+                    .filter(|w| w.id == layout.id())
+                    .map(|w| w.weights.0)
+                    .collect::<Vec<_>>(),
+                [layout.bytes() as u64]
+            );
+            let readers: Vec<_> = facts
+                .allocations
+                .iter()
+                .filter(|a| a.group == "FITQ MTP reader")
+                .collect();
+            let load = p::Lifetime {
+                first: p::Phase::DraftLoad,
+                last: p::Phase::DraftLoad,
+            };
+            assert!(readers.iter().all(|a| a.lifetime == load));
+            assert_eq!(
+                readers.iter().map(|a| a.bytes).sum::<u64>(),
+                draft.peak_transient_bytes()
+            );
+            let pinned = readers
+                .iter()
+                .find(|a| a.location == p::Location::PINNED)
+                .unwrap();
+            assert_eq!(pinned.bytes, draft.absorptions()[0].pinned as u64);
+            assert_eq!(
+                facts
+                    .driver_page_tables
+                    .iter()
+                    .filter(|m| m.backing == pinned.id
+                        && m.mapped_bytes == pinned.bytes
+                        && m.lifetime == load)
+                    .count(),
+                ranks
+            );
         }
         Ok(())
     }

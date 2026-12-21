@@ -528,7 +528,7 @@ def test_joiner_during_inflight_write_barrier_blocked(tmp_path):
     w1 = w2 = None
     try:
         w1 = subprocess.Popen(
-            [sys.executable, str(SCRIPT), "acquire", "--no-sudo", "--no-ticket", "--pid", str(owner1.pid), "--holder-id", "w1", "--json"],
+            [sys.executable, str(SCRIPT), "acquire", "--no-sudo", "--no-ticket", "--gpu-powerd-bin", str(powerd.wrapper), "--pid", str(owner1.pid), "--holder-id", "w1", "--json"],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         deadline = time.monotonic() + 10.0
@@ -539,7 +539,7 @@ def test_joiner_during_inflight_write_barrier_blocked(tmp_path):
 
         # Start joiner while w1 is blocked inside set; w2 must block on flock and never run unlocked.
         w2 = subprocess.Popen(
-            [sys.executable, str(SCRIPT), "acquire", "--no-sudo", "--no-ticket", "--pid", str(owner2.pid), "--holder-id", "w2", "--json"],
+            [sys.executable, str(SCRIPT), "acquire", "--no-sudo", "--no-ticket", "--gpu-powerd-bin", str(powerd.wrapper), "--pid", str(owner2.pid), "--holder-id", "w2", "--json"],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         time.sleep(0.15)
@@ -863,11 +863,15 @@ def test_corrupt_state_entries_and_untracked_vs_tracked_425w(tmp_path):
 
 
 def test_ensure_floating_binary_lookup_and_config_fail_closed(tmp_path, monkeypatch):
-    """N2: fallback lookup finds linuxbrew/standard gpu-powerd under minimal PATH; config present + missing bin fails closed."""
+    """System-only gpu-powerd lookup ignores $PATH decoys (e.g. linuxbrew); config present + missing bin fails closed."""
     mod = _load_mod()
-    assert Path("/home/linuxbrew/.linuxbrew/bin/gpu-powerd") in mod.STANDARD_POWERD_PATHS
-    assert Path("/usr/local/bin/gpu-powerd") in mod.STANDARD_POWERD_PATHS
-    assert Path("/usr/bin/gpu-powerd") in mod.STANDARD_POWERD_PATHS
+    assert mod.SYSTEM_POWERD_PATHS == (
+        Path("/usr/local/sbin/gpu-powerd"),
+        Path("/usr/sbin/gpu-powerd"),
+        Path("/usr/local/bin/gpu-powerd"),
+        Path("/usr/bin/gpu-powerd"),
+    )
+    assert all("linuxbrew" not in str(p) for p in mod.SYSTEM_POWERD_PATHS)
 
     powerd = FakePowerd(tmp_path)
     state_dir = tmp_path / "n2-state"
@@ -875,41 +879,80 @@ def test_ensure_floating_binary_lookup_and_config_fail_closed(tmp_path, monkeypa
     fake_cfg_path.write_text("[gpu.0]\nmax_w = 600\n", encoding="utf-8")
     missing_cfg_path = tmp_path / "no-gpu-powerd-config.toml"
 
-    # Simulate minimal peerswarm PATH without linuxbrew or FakePowerd.
-    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    # Place a decoy executable gpu-powerd FIRST on PATH (simulating /home/linuxbrew/.linuxbrew/bin/gpu-powerd).
+    decoy_marker = tmp_path / "decoy-invoked"
+    decoy_dir = tmp_path / "home" / "linuxbrew" / ".linuxbrew" / "bin"
+    decoy_dir.mkdir(parents=True, exist_ok=True)
+    decoy_bin = decoy_dir / "gpu-powerd"
+    decoy_bin.write_text(
+        f"#!/bin/sh\ntouch '{decoy_marker}'\necho 'decoy must never run' >&2\nexit 98\n",
+        encoding="utf-8",
+    )
+    decoy_bin.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{decoy_dir}{os.pathsep}/usr/bin:/bin")
+
+    fake_sys_bin = tmp_path / "usr" / "local" / "sbin" / "gpu-powerd"
+    fake_sys_bin.parent.mkdir(parents=True, exist_ok=True)
+    fake_sys_bin.write_text(powerd.wrapper.read_text(encoding="utf-8"), encoding="utf-8")
+    fake_sys_bin.chmod(0o755)
+
     default_cfg = mod.PowerLockConfig(state_dir=state_dir, gpu_powerd_bin="gpu-powerd", no_sudo=True)
 
-    # 1. Config present + gpu-powerd missing -> FAILS CLOSED even with allow_unavailable=True!
+    # 1. Bare "gpu-powerd" resolves ONLY to system search_paths, NEVER the decoy first on PATH.
+    assert mod._resolve_powerd_bin("gpu-powerd", search_paths=(fake_sys_bin,)) == str(fake_sys_bin)
+    assert mod._resolve_powerd_bin("gpu-powerd", search_paths=()) is None
+    assert mod._resolve_powerd_bin("other-bare-bin", search_paths=(fake_sys_bin,)) is None
+
+    # 2. Privileged _build_set_command with bare "gpu-powerd" and no_sudo=False refuses PATH decoy when no system binary exists,
+    #    and picks the system binary (never the PATH decoy) when SYSTEM_POWERD_PATHS has one.
+    priv_cfg = mod.PowerLockConfig(state_dir=state_dir, gpu_powerd_bin="gpu-powerd", no_sudo=False, sudo_bin=str(powerd.fake_sudo))
+    monkeypatch.setattr(mod, "SYSTEM_POWERD_PATHS", ())
+    with pytest.raises(mod.PowerLockUnavailableError, match=r"/usr/local/sbin/gpu-powerd"):
+        mod._build_set_command(priv_cfg, watts=425, agent_context="duel")
+
+    monkeypatch.setattr(mod, "SYSTEM_POWERD_PATHS", (fake_sys_bin,))
+    cmd = mod._build_set_command(priv_cfg, watts=425, agent_context="duel")
+    assert cmd[0] == str(powerd.fake_sudo)
+    assert cmd[1] == "--agent-context"
+    assert cmd[3:] == [str(fake_sys_bin), "set", "gpu.0.max_w=425", "gpu.1.max_w=425"]
+
+    # 3. Config present + system binary missing -> FAILS CLOSED even with allow_unavailable=True and decoy on PATH!
     with pytest.raises(mod.PowerLockUnavailableError, match="was not found"):
         mod.ensure_floating(default_cfg, allow_unavailable=True, config_path=fake_cfg_path, search_paths=())
 
-    # 2. Config absent + gpu-powerd missing -> skips cleanly when allow_unavailable=True, fails when False.
+    # 4. Config absent + system binary missing -> skips cleanly when allow_unavailable=True, fails when False (ignores PATH decoy).
     skipped = mod.ensure_floating(default_cfg, allow_unavailable=True, config_path=missing_cfg_path, search_paths=())
     assert skipped == {"available": False, "floating": True, "live_status": None}
     with pytest.raises(mod.PowerLockUnavailableError, match="was not found"):
         mod.ensure_floating(default_cfg, allow_unavailable=False, config_path=missing_cfg_path, search_paths=())
 
-    # 3. Fallback resolution finds standard linuxbrew path under PATH=/usr/bin:/bin!
-    fake_brew_bin = tmp_path / "home" / "linuxbrew" / ".linuxbrew" / "bin" / "gpu-powerd"
-    fake_brew_bin.parent.mkdir(parents=True, exist_ok=True)
-    fake_brew_bin.write_text(powerd.wrapper.read_text(encoding="utf-8"), encoding="utf-8")
-    fake_brew_bin.chmod(0o755)
-
-    assert mod._resolve_powerd_bin("gpu-powerd", search_paths=(fake_brew_bin,)) == str(fake_brew_bin)
-    ok = mod.ensure_floating(default_cfg, allow_unavailable=True, config_path=fake_cfg_path, search_paths=(fake_brew_bin,))
+    # 5. System search_paths resolution works both with decoy first on PATH and under minimal PATH=/usr/bin:/bin.
+    ok = mod.ensure_floating(default_cfg, allow_unavailable=True, config_path=fake_cfg_path, search_paths=(fake_sys_bin,))
     assert ok["available"] is True and ok["floating"] is True
     assert ok["live_status"]["gpus"][0]["max_w"] == 600.0
+    assert not decoy_marker.exists()
 
-    # And catches locked 425 W via fallback binary!
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    assert mod._resolve_powerd_bin("gpu-powerd", search_paths=(fake_sys_bin,)) == str(fake_sys_bin)
+
+    # And catches locked 425 W via system binary!
     powerd.mutate_state(lambda s: [g.update({"max_w": 425.0}) for g in s["gpus"].values()])
     with pytest.raises(mod.PowerLockDriftError, match="refusing floating-mode run"):
-        mod.ensure_floating(default_cfg, allow_unavailable=True, config_path=fake_cfg_path, search_paths=(fake_brew_bin,))
+        mod.ensure_floating(default_cfg, allow_unavailable=True, config_path=fake_cfg_path, search_paths=(fake_sys_bin,))
 
-    # 4. Explicit nonexistent path does NOT fall back to standard search paths.
+    # 6. Explicit path resolves directly; explicit nonexistent path does NOT fall back to system search paths or PATH.
+    assert mod._resolve_powerd_bin(str(powerd.wrapper), search_paths=()) == str(powerd.wrapper)
     explicit_missing = mod.PowerLockConfig(state_dir=state_dir, gpu_powerd_bin=str(tmp_path / "nope/gpu-powerd"), no_sudo=True)
-    assert mod._resolve_powerd_bin(explicit_missing.gpu_powerd_bin, search_paths=(fake_brew_bin,)) is None
+    assert mod._resolve_powerd_bin(explicit_missing.gpu_powerd_bin, search_paths=(fake_sys_bin,)) is None
     with pytest.raises(mod.PowerLockUnavailableError):
-        mod.ensure_floating(explicit_missing, allow_unavailable=True, config_path=fake_cfg_path, search_paths=(fake_brew_bin,))
+        mod.ensure_floating(explicit_missing, allow_unavailable=True, config_path=fake_cfg_path, search_paths=(fake_sys_bin,))
+
+    # 7. Live host read-only sanity check: when /usr/local/sbin/gpu-powerd exists, default resolution ALWAYS picks it even with decoy on PATH.
+    monkeypatch.undo()
+    monkeypatch.setenv("PATH", f"{decoy_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    if Path("/usr/local/sbin/gpu-powerd").is_file() and os.access("/usr/local/sbin/gpu-powerd", os.X_OK):
+        assert mod._resolve_powerd_bin("gpu-powerd") == "/usr/local/sbin/gpu-powerd"
+    assert not decoy_marker.exists()
 
 
 def test_reap_restore_failure_backoff_and_force_override(tmp_path, monkeypatch):
@@ -1118,7 +1161,7 @@ def test_cli_contracts_required_pid_strict_two_mode_and_exec_signal_teardown(tmp
 
     # exec -- <cmd> exports holder env and restores 600 W on exit; failed restore exits 76.
     res = subprocess.run(
-        [sys.executable, str(SCRIPT), "exec", "--no-sudo", "--no-ticket", "--reason", "cli-exec", "--",
+        [sys.executable, str(SCRIPT), "exec", "--no-sudo", "--no-ticket", "--gpu-powerd-bin", str(powerd.wrapper), "--reason", "cli-exec", "--",
          sys.executable, "-c", "import os; print(os.environ['CUTEAFD_RTX_POWER_LOCK_WATTS'], os.environ['CUTEAFD_RTX_POWER_LOCK_HOLDER_ID'])"],
         env=env, capture_output=True, text=True, check=True,
     )
@@ -1128,16 +1171,16 @@ def test_cli_contracts_required_pid_strict_two_mode_and_exec_signal_teardown(tmp
 
     powerd.set_control(omit_wrote_on_restore=True)
     bad_rel = subprocess.run(
-        [sys.executable, str(SCRIPT), "exec", "--no-sudo", "--no-ticket", "--quiet", "--", sys.executable, "-c", "pass"],
+        [sys.executable, str(SCRIPT), "exec", "--no-sudo", "--no-ticket", "--gpu-powerd-bin", str(powerd.wrapper), "--quiet", "--", sys.executable, "-c", "pass"],
         env=env, capture_output=True, text=True,
     )
     assert bad_rel.returncode == 76
     powerd.set_control()
     # Immediate reap without --force hits restore_backoff; --force recovers immediately.
-    rp_bo = subprocess.run([sys.executable, str(SCRIPT), "reap", "--no-sudo", "--json"], env=env, check=True, capture_output=True, text=True)
+    rp_bo = subprocess.run([sys.executable, str(SCRIPT), "reap", "--no-sudo", "--gpu-powerd-bin", str(powerd.wrapper), "--json"], env=env, check=True, capture_output=True, text=True)
     assert json.loads(rp_bo.stdout)["action"] == "restore_backoff"
     assert powerd.current_max_w() == {"0": 425.0, "1": 425.0}
-    subprocess.run([sys.executable, str(SCRIPT), "reap", "--force", "--no-sudo"], env=env, check=True, capture_output=True)
+    subprocess.run([sys.executable, str(SCRIPT), "reap", "--force", "--no-sudo", "--gpu-powerd-bin", str(powerd.wrapper)], env=env, check=True, capture_output=True)
     assert powerd.current_max_w() == {"0": 600.0, "1": 600.0}
 
     # SIGTERM stops child before restoring 600 W.
@@ -1158,7 +1201,7 @@ def test_cli_contracts_required_pid_strict_two_mode_and_exec_signal_teardown(tmp
     )
     before_calls = len(powerd.calls())
     wrapper = subprocess.Popen(
-        [sys.executable, str(SCRIPT), "exec", "--no-sudo", "--no-ticket", "--stop-grace", "5", "--", sys.executable, "-c", child_code],
+        [sys.executable, str(SCRIPT), "exec", "--no-sudo", "--no-ticket", "--gpu-powerd-bin", str(powerd.wrapper), "--stop-grace", "5", "--", sys.executable, "-c", child_code],
         env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     try:
@@ -1185,6 +1228,7 @@ def test_systemd_reap_timer_units_and_install_helper(tmp_path):
     svc = (unit_src / "cuteafd-rtx-power-lock-reap.service").read_text(encoding="utf-8")
     tmr = (unit_src / "cuteafd-rtx-power-lock-reap.timer").read_text(encoding="utf-8")
     assert "rtx_power_lock.py reap" in svc and "Type=oneshot" in svc
+    assert "/home/linuxbrew" not in svc and "/usr/local/sbin" in svc
     assert "OnBootSec=30s" in tmr and "OnUnitActiveSec=60s" in tmr
 
     # 1. Linked git worktree (.git is a FILE) MUST be refused!
@@ -1331,6 +1375,7 @@ def test_bench_ab_floating_refusal_exception_release_summary_and_sighup(tmp_path
     monkeypatch.setenv("PATH", f"{powerd.bin_dir}{os.pathsep}{os.environ['PATH']}")
 
     ab = _load_mod("bench_ab_test", BENCH_AB)
+    monkeypatch.setattr(ab.rtx_power_lock, "SYSTEM_POWERD_PATHS", (powerd.wrapper,))
     monkeypatch.setattr(ab, "REPO", tmp_path)
     monkeypatch.setattr(ab, "stop_all", lambda *a: None)
 
@@ -1425,6 +1470,7 @@ def test_golden_run_floating_refusal_exception_release_and_sm121_guard(tmp_path,
 
     # Load golden-run in-process with stubbed hwlock/preflight/run_arm to test floating refusal & exception release.
     gr = _load_mod("golden_run_test", GOLDEN_RUN)
+    monkeypatch.setattr(gr.rtx_power_lock, "SYSTEM_POWERD_PATHS", (powerd.wrapper,))
     monkeypatch.setattr(gr, "serving_args", lambda: [])
     monkeypatch.setattr(gr, "preflight", lambda state, arms, at_grant=True: {"a": {"image": "img", "commit": "abc"}})
     monkeypatch.setattr(gr, "write_summary", lambda *a, **kw: "summary")
@@ -1454,13 +1500,10 @@ def test_golden_run_floating_refusal_exception_release_and_sm121_guard(tmp_path,
     assert rc == 2 and not ran_arms
     assert "refusing floating-mode run" in capsys.readouterr().err
 
-    # 2. Floating-mode on non-raptor host (both gpu-powerd and config.toml absent) skips cleanly;
-    #    when config.toml IS present and gpu-powerd is missing, FAILS CLOSED (N2)!
-    saved_path = os.environ["PATH"]
-    orig_std_paths = gr.rtx_power_lock.STANDARD_POWERD_PATHS
+    # 2. Floating-mode on non-raptor host (both system gpu-powerd and config.toml absent) skips cleanly;
+    #    when config.toml IS present and system gpu-powerd is missing, FAILS CLOSED even with a decoy on PATH!
     orig_cfg_path = gr.rtx_power_lock.DEFAULT_CONFIG_PATH
-    monkeypatch.setenv("PATH", str(tmp_path / "empty-path"))
-    monkeypatch.setattr(gr.rtx_power_lock, "STANDARD_POWERD_PATHS", ())
+    monkeypatch.setattr(gr.rtx_power_lock, "SYSTEM_POWERD_PATHS", ())
     fake_cfg = tmp_path / "etc-powerd.toml"
     fake_cfg.write_text("[gpu.0]\nmax_w = 600\n", encoding="utf-8")
     monkeypatch.setattr(gr.rtx_power_lock, "DEFAULT_CONFIG_PATH", fake_cfg)
@@ -1472,8 +1515,7 @@ def test_golden_run_floating_refusal_exception_release_and_sm121_guard(tmp_path,
     monkeypatch.setattr(gr.rtx_power_lock, "DEFAULT_CONFIG_PATH", tmp_path / "absent-powerd.toml")
     monkeypatch.setattr(gr, "run_arm", lambda *a, **kw: {"arm": "a", "repeat": 1, "exit": 0})
     assert gr.main(["--task", "gno-powerd", *common_argv[2:]]) == 0
-    monkeypatch.setenv("PATH", saved_path)
-    monkeypatch.setattr(gr.rtx_power_lock, "STANDARD_POWERD_PATHS", orig_std_paths)
+    monkeypatch.setattr(gr.rtx_power_lock, "SYSTEM_POWERD_PATHS", (powerd.wrapper,))
     monkeypatch.setattr(gr.rtx_power_lock, "DEFAULT_CONFIG_PATH", orig_cfg_path)
 
     # 3. --power-lock exception-path release restores floating 600 W!

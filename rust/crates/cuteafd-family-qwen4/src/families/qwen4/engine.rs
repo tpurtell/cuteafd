@@ -24,7 +24,7 @@
 //! by default, EXL3 packages with their admitted resident window) or on the Sparks.
 use super::programs::{prefix, FixedProgram};
 use cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture;
-use super::weights::{Qwen4Head, Qwen4Layer, Qwen4Weights};
+use super::weights::{MtpFeedback, Qwen4Head, Qwen4Layer, Qwen4Weights};
 use crate::shared::experts::fp8::Fp8Experts;
 use crate::shared::experts::rtx::owner_tp2::OwnerTp2;
 use crate::shared::index_tail::{IndexTailLayout, IndexTails};
@@ -1431,6 +1431,25 @@ fn workspace_scratch_programs(
     Ok((names, ple_program))
 }
 
+/// Resolve the same scratch planes as the dedicated, whole-rank MTP prefill slot.
+pub(super) fn fitq2_mtp_scratch(
+    programs: &Programs<'_>,
+    decode_rows: usize,
+    kv_format: cuteafd_core::GqaRowServingLayout,
+) -> Result<(u64, u64)> {
+    let (names, _) = workspace_scratch_programs(
+        Qwen4Architecture::Moe, false, decode_rows, kv_format, None, true, false, StepLayers::Whole,
+    )?;
+    let scratch = |name: &str| -> Result<u64> {
+        Ok(programs.spec(name)?.scratch.get("scratch").copied().unwrap_or(0) as u64)
+    };
+    let mut general = 0;
+    for name in names {
+        general = general.max(scratch(&name)?);
+    }
+    Ok((general, scratch("qwen4moe_index_topk_m4096")?))
+}
+
 struct WorkspaceFactory<'a, 'b> {
     library: &'a NativeLibrary,
     programs: &'b Programs<'a>,
@@ -2199,7 +2218,15 @@ impl<'a> Qwen4Engine<'a> {
         ensure!(weights.head.allocations().iter().all(|a| a.device.id == home.id)
             && weights.mixer.iter().all(|a| a.device.id == home.id), "Qwen head must stay on owner zero");
         if let Some(mtp) = &weights.mtp {
-            ensure!(mtp.layer.device()? == home.id, "Qwen MTP must stay on owner zero");
+            ensure!(mtp.layer.device()? == home.id && mtp.envelope().iter().all(|(_, a)| a.device.id == home.id),
+                "Qwen MTP must stay on owner zero");
+            let residency = mtp.residency(cfg.hidden)?;
+            if matches!(mtp.feedback, MtpFeedback::Split(_)) {
+                ensure!(cfg.architecture == Qwen4Architecture::Moe && matches!(weights.head, Qwen4Head::Trellis(_)),
+                    "split MTP requires a compact Qwen4 MoE target");
+                programs.spec("qwen4moe_mtp_norm")?;
+            }
+            tracing::info!(device = home.id, residency, payload_bytes = mtp.bytes(), "Qwen4 MTP dense weights");
         }
         let ple_owner = cfg.ple_layers.first().filter(|&&index| index < owners.len()).map(|&index| owners[index]);
         if let Some(table) = &ple {
@@ -4449,12 +4476,32 @@ impl<'a> Qwen4Engine<'a> {
         }
         let rows = Scalar::I32(t as i32);
         let cap = if decode { self.decode_cap() } else { "m4096" };
-        self.run(FixedProgram::Feedback.name(self.cfg.architecture), &[("hidden", src), ("hidden_rows", w.hidden_rows.buffer.ptr),
-            ("embed", w.live(&w.x, self.cfg.hidden * 2)), ("norm_hidden", mtp.norm_hidden.buffer.ptr),
-            ("norm_embed", mtp.norm_embed.buffer.ptr), ("fc_hidden", mtp.fc_hidden.buffer.ptr),
-            ("fc_embed", mtp.fc_embed.buffer.ptr), ("streams", w.live(&w.streams[dst], HC * self.cfg.hidden * 2)),
-            ("delta", w.live(&w.delta, self.cfg.hidden * 2)), ("inject", w.live(&w.inject, HC * 2)), ("scratch", w.scratch.buffer.ptr)],
-            &[rows])?;
+        let embed = w.live(&w.x, h * 2);
+        let streams = w.live(&w.streams[dst], HC * h * 2);
+        let delta = w.live(&w.delta, h * 2);
+        let inject = w.live(&w.inject, HC * 2);
+        match &mtp.feedback {
+            MtpFeedback::Fused([hidden, embedding]) => {
+                self.run(FixedProgram::Feedback.name(self.cfg.architecture), &[("hidden", src),
+                    ("hidden_rows", w.hidden_rows.buffer.ptr), ("embed", embed), ("norm_hidden", mtp.norm_hidden.buffer.ptr),
+                    ("norm_embed", mtp.norm_embed.buffer.ptr), ("fc_hidden", hidden.buffer.ptr),
+                    ("fc_embed", embedding.buffer.ptr), ("streams", streams), ("delta", delta), ("inject", inject),
+                    ("scratch", w.scratch.buffer.ptr)], &[rows])?;
+            }
+            MtpFeedback::Split(pair) => {
+                // Reuse the two BF16 planes already charged for fused feedback.
+                // Both FCs finish reading them before post_pre reuses the scratch.
+                let row = h * 2;
+                let offset = (t * HC * row).next_multiple_of(256);
+                ensure!(offset + t * row <= w.scratch.buffer.bytes, "MTP normalization exceeds feedback scratch");
+                let normed_hidden = w.scratch.buffer.ptr;
+                let normed_embed = Self::region(&w.scratch, offset, t * row).ptr;
+                self.run("qwen4moe_mtp_norm", &[("hidden", src), ("hidden_rows", w.hidden_rows.buffer.ptr),
+                    ("embed", embed), ("norm_hidden", mtp.norm_hidden.buffer.ptr), ("norm_embed", mtp.norm_embed.buffer.ptr),
+                    ("normed_hidden", normed_hidden), ("normed_embed", normed_embed), ("inject", inject)], &[rows])?;
+                self.compact_feedback(w, pair, [normed_hidden, normed_embed], [streams, delta], t)?;
+            }
+        }
         // The embedding branch joins every stream (unit injection), then the attention site.
         self.post_pre(w, dst, &mtp.layer, "attn", rows)?;
         let pages = packed.unwrap_or_else(|| w.attention_tables([0; 2], tables.page_width));

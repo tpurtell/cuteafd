@@ -1,4 +1,5 @@
-//! Generate CUTEAFD_LING_CLIP_ORACLE with scripts/qualify/media/ling-clip.py.
+//! Use scripts/qualify/media/qualify-ling-clip.sh for fresh CUDA parity.
+//! The CPU diagnostic failed grid 0 in #30525 (cosine 0.99790927, relative L2 0.06606093).
 //! Set CUTEAFD_LING_VISION_SNAPSHOT to the official revision. For the device
 //! test, reserve one SM120, expose it as device 0 and set CUTEAFD_VISION_LIBRARY
 //! to a matching library with the paired entry point and d72 attention.
@@ -17,6 +18,7 @@ const GRID: usize = 12 * WIDTH;
 #[derive(serde::Deserialize)]
 struct Reference {
     revision: String,
+    backend: String,
     prompt: String,
     video_token: u32,
     tokens: Vec<u32>,
@@ -120,6 +122,22 @@ fn vendor_clip_contract() -> Result<()> {
 #[ignore = "requires one reserved SM120, paired vision library, official snapshot and vendor clip"]
 fn paired_clip_matches_vendor() -> Result<()> {
     let case = Case::load()?;
+    ensure!(
+        case.reference.backend == "cuda",
+        "paired clip parity requires the SM120 CUDA BF16 eager vendor reference"
+    );
+    run_native(case)
+}
+
+#[test]
+#[ignore = "diagnostic only, CPU vendor parity failed grid 0 in #30525"]
+fn paired_clip_cpu_diagnostic() -> Result<()> {
+    let case = Case::load()?;
+    ensure!(case.reference.backend == "cpu");
+    run_native(case)
+}
+
+fn run_native(case: Case) -> Result<()> {
     let library = PathBuf::from(env::var("CUTEAFD_VISION_LIBRARY")?);
     let bytes = NativeVision::required(&library, &case.spec.native)?.total_bytes();
     let mut tower = VitRuntime::load(case.spec, &library, 0, bytes)?;

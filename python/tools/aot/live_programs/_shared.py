@@ -9,9 +9,10 @@ bucketed decode graphs launch:
   (``Fp8Projections``); ``m128`` keeps the canonical GEMV route across all 1..=128 rows
   (zero row-65 GEMV->TMA crossover), while ``m4096`` serves wide buckets for legacy callers.
 - ``draft_bf16_k{K}_n{N}{_f32}_live``: ordered-K16 BF16 projection (``DraftProjections``).
-- ``trellis_{shape}_{book}{_k8}_live`` plus ``trellis_input_k{K}_bf16_live``: the
+- ``trellis_{shape}_{book}{_k8}_live`` plus ``trellis_input_k{K}_bf16[_fitq2]_live``: the
   non-fused K4/K6/K8 trellis core (``DenseTrellis``), compiled at 64 rows, the live
   decode limit. K8 shapes with a fused program keep the fused K8 live route instead.
+  FITQ cores pair with the ``_fitq2_live`` (``fitq2_order=True``) input twin.
 - ``trellis_{shape}_{book}{_k8}_g4_live``, ``trellis_input_k{K}_bf16_g4_live``, and
   ``trellis_output_n{N}_{dtype}_g4_live``: the 4-way grouped trellis chain
   (``GroupedTrellis``, K6 and K8), compiled at 64 rows for the core and 4096 rows
@@ -1083,9 +1084,12 @@ def live_twins(work: Iterable[WorkItem], select: Callable[[WorkItem], bool]) -> 
     existing = {(family, suffix) for family, suffix, *_ in work}
     selected = [(entry, live_twin(entry, fused_stems)) for entry in work
                 if entry[2] in SHARED_LIVE_OPS and select(entry)]
-    core_inputs = {(entry[0], entry[3]["input_features"], entry[3].get("groups", 1))
-                   for entry, twin in selected
-                   if twin is not None and entry[2] == "trellis_linear"}
+    core_inputs = {
+        (entry[0], entry[3]["input_features"], entry[3].get("groups", 1),
+         str(entry[3].get("codebook", "")).startswith("fitq_"))
+        for entry, twin in selected
+        if twin is not None and entry[2] == "trellis_linear"
+    }
     grouped_core_outputs = {(entry[0], entry[3]["output_features"], entry[3].get("groups", 1))
                             for entry, twin in selected
                             if twin is not None and entry[2] == "trellis_linear" and entry[3].get("groups", 1) != 1}
@@ -1094,7 +1098,8 @@ def live_twins(work: Iterable[WorkItem], select: Callable[[WorkItem], bool]) -> 
         if twin is None or (twin[0], twin[1]) in existing:
             continue
         groups = entry[3].get("groups", 1)
-        if entry[2] == "trellis_input" and (entry[0], entry[3]["features"], groups) not in core_inputs:
+        if (entry[2] == "trellis_input"
+                and (entry[0], entry[3]["features"], groups, bool(entry[3].get("fitq2_order"))) not in core_inputs):
             continue
         if (entry[2] == "trellis_output" and groups != 1
                 and (entry[0], entry[3]["features"], groups) not in grouped_core_outputs):

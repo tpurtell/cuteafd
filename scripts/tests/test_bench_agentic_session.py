@@ -209,6 +209,7 @@ def test_bench_ab_concurrency_distinct_default_and_explicit_opt_out(tmp_path, mo
     spec.loader.exec_module(ab)
     monkeypatch.setattr(ab, "REPO", tmp_path)
     monkeypatch.setattr(ab, "stop_all", lambda *a: None)
+    monkeypatch.setattr(ab.rtx_power_lock, "ensure_floating", lambda *a, **kw: {"available": False, "floating": True, "live_status": None})
     commands = []
 
     def fake_run(cmd, cwd=None, log=None, timeout=0):

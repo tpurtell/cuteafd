@@ -2796,7 +2796,7 @@ mod tests {
     }
 
     fn bms_cache_exact(hosted: bool) -> Result<()> {
-        with_nano_runtime(NanoMode::Target { hosted }, |harness, prompts| {
+        with_kv_runtime(KvMode::Target { hosted }, |harness, prompts| {
             ensure!(harness.adapter.shape().kv.dsa.bms_layout().is_some());
             ensure!((harness.adapter.shape().host_prefix_bytes > 0) == hosted);
             ensure!(harness.cache.host_config().is_some() == hosted);
@@ -2810,7 +2810,7 @@ mod tests {
     #[ignore = "requires CUDA, Nano K1 package and golden prompts"]
     fn device_k1_cache_exact() -> Result<()> {
         use cuteafd_core::GqaRowServingLayout::{I4, I8, I8I4};
-        with_nano_runtime(NanoMode::Target { hosted: false }, |harness, prompts| {
+        with_kv_runtime(KvMode::Target { hosted: false }, |harness, prompts| {
             ensure!(matches!(harness.adapter.shape().kv.dsa, I8 | I8I4 | I4));
             ensure!(harness.adapter.shape().host_prefix_bytes == 0 && harness.cache.host_config().is_none());
             let report = run_cache_exact(harness, prompts)?;
@@ -2823,7 +2823,7 @@ mod tests {
     #[ignore = "requires installed Nano MTP snapshot, K1 manifest and prompts, no CUDA"]
     fn nano_i8_draft_preflight() -> Result<()> {
         for hosted in [false, true] {
-            with_nano_request(NanoMode::I8Draft { hosted }, |_, _| Ok(()))?;
+            with_kv_request(KvMode::I8Draft { hosted }, |_, _| Ok(()))?;
         }
         Ok(())
     }
@@ -2841,9 +2841,9 @@ mod tests {
     }
 
     fn i8_draft_cache_exact(hosted: bool) -> Result<()> {
-        with_nano_runtime(NanoMode::I8Draft { hosted }, |harness, prompts| {
+        with_kv_runtime(KvMode::I8Draft { hosted }, |harness, prompts| {
             let shape = harness.adapter.shape();
-            ensure!(shape.kv.dsa == nano_target_layout()?, "unexpected MTP target layout");
+            ensure!(shape.kv.dsa == target_layout()?, "unexpected MTP target layout");
             ensure!(shape.kv.draft == cuteafd_core::GqaPlaneKvLayout::I8);
             ensure!(shape.mtp == SPEC_QUALIFICATION_MTP_DEPTH);
             ensure!((shape.host_prefix_bytes > 0) == hosted);
@@ -2881,7 +2881,7 @@ mod tests {
             &fs::read(std::env::var("NEMOCHONK_BMS_TEACHER")?)?,
         )?;
         let dump = std::path::PathBuf::from(std::env::var("NEMOCHONK_BMS_DUMP")?);
-        with_nano_runtime(NanoMode::Target { hosted: false }, |harness, prompts| {
+        with_kv_runtime(KvMode::Target { hosted: false }, |harness, prompts| {
             let ids: std::collections::BTreeSet<_> = prompts.iter().map(|p| &p.id).collect();
             ensure!(
                 ids.len() == 4 && prompts.len() == 4 && teacher.keys().eq(ids)
@@ -2896,16 +2896,48 @@ mod tests {
         })
     }
 
-    enum NanoMode {
+    #[test]
+    #[ignore = "requires installed Flash TP1 snapshot, manifest and prompts, no CUDA"]
+    fn flash_target_preflight() -> Result<()> {
+        with_kv_request(KvMode::FlashDevice, |_, _| Ok(()))
+    }
+
+    #[test]
+    #[ignore = "requires CUDA, Flash TP1 K1/BMS package and two live Spark workers"]
+    fn flash_device_cache_exact() -> Result<()> {
+        with_kv_runtime(KvMode::FlashDevice, |harness, prompts| {
+            let layout = target_layout()?;
+            ensure!(harness.adapter.shape().kv.dsa == layout);
+            ensure!(harness.adapter.shape().host_prefix_bytes == 0 && harness.cache.host_config().is_none());
+            let report = run_cache_exact(harness, prompts)?;
+            ensure!(report.all_passed);
+            for name in ["exact_aligned_64", "exact_unaligned_100_partial_page", "exact_long_sparse_2113", "markless_cold_len0"] {
+                ensure!(report.cases.iter().any(|c| c.name == name), "missing Flash case {name}");
+            }
+            if layout.bms_layout().is_some() {
+                ensure!(report.cases.iter().any(|c| c.name == "exact_bms_sparse_cross_seal"));
+            }
+            Ok(())
+        })
+    }
+
+    enum KvMode {
+        FlashDevice,
         Target { hosted: bool },
         I8Draft { hosted: bool },
     }
 
-    fn with_nano_runtime(
-        mode: NanoMode,
+    fn with_kv_runtime(
+        mode: KvMode,
         run: impl FnOnce(&mut Harness<'_, '_, '_>, &[PromptEntry]) -> Result<()>,
     ) -> Result<()> {
-        with_nano_request(mode, |request, prompts| {
+        with_kv_request(mode, |request, prompts| {
+            if !request.args.peers.is_empty() {
+                let peers = request.args.peers.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
+                ensure!(peers == std::env::var("CUTEAFD_GOLDEN_PEERS")?, "unexpected Spark peers");
+                let samples = std::env::var("CUTEAFD_GOLDEN_SPARK_MEMORY_SAMPLES")?;
+                cuteafd_loader_placement::serving_capacity::spark_memory::install_samples(&samples)?;
+            }
             startup::with_runtime(request, |runtime| {
                 let mut harness = Harness::new(runtime.adapter, runtime.prefix, runtime.resolved.concurrency)?;
                 (runtime.check_usage)()?;
@@ -2917,10 +2949,10 @@ mod tests {
     #[test]
     #[ignore = "requires installed Nano snapshot, manifest and prompts, no CUDA"]
     fn nano_target_preflight() -> Result<()> {
-        with_nano_request(NanoMode::Target { hosted: false }, |_, _| Ok(()))
+        with_kv_request(KvMode::Target { hosted: false }, |_, _| Ok(()))
     }
 
-    fn nano_target_layout() -> Result<GqaRowServingLayout> {
+    fn target_layout() -> Result<GqaRowServingLayout> {
         Ok(match std::env::var("NEMOCHONK_BMS_LAYOUT")?.as_str() {
             "bf16" => GqaRowServingLayout::Bf16,
             "fp8" => GqaRowServingLayout::Fp8,
@@ -2933,8 +2965,8 @@ mod tests {
         })
     }
 
-    fn with_nano_request(
-        mode: NanoMode,
+    fn with_kv_request(
+        mode: KvMode,
         run: impl FnOnce(startup::Request<'_>, &[PromptEntry]) -> Result<()>,
     ) -> Result<()> {
         use clap::Parser;
@@ -2945,7 +2977,7 @@ mod tests {
         }
         let flags: Vec<String> = serde_json::from_str(&std::env::var("NEMOCHONK_BMS_ARGS")?)?;
         let args = Cli::try_parse_from(std::iter::once("nano".to_owned()).chain(flags))?.serve;
-        let layout = nano_target_layout()?;
+        let layout = target_layout()?;
         let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(
             &args.snapshot, args.engine.core_view,
         )?;
@@ -2953,20 +2985,29 @@ mod tests {
         let cfg = NemoChonkConfig::from_params(&input.checkpoint().config)?;
         let (mut resolved, mut prefix) = serve::checked(&args, &input, &cfg)?;
         ensure!(
-            cfg.n_heads == 16 && args.peers.is_empty() && !resolved.has_vision()
+            !resolved.has_vision()
                 && resolved.decode_rows == 64 && !resolved.decode_graphs
                 && prefix.host_cache_bytes == crate::shared::prefix::HostBudget::Bytes(0)
                 && resolved.concurrency >= 2 && resolved.context >= 2200,
-            "expected text-only Nano with two cache slots and a 2200-token window"
+            "expected text-only model with two cache slots and a 2200-token window"
         );
         // Only these ignored tests override public resolution for integer KV.
+        if matches!(mode, KvMode::FlashDevice) {
+            ensure!(cfg.n_heads == 32 && args.peers.len() == 2 && resolved.ranks() == 1,
+                "Flash requires TP1 and two Spark workers");
+            ensure!(resolved.mtp == 0 && !matches!(layout, GqaRowServingLayout::Bf16 | GqaRowServingLayout::Fp8),
+                "Flash device test requires K1 or BMS with MTP off");
+        } else {
+            ensure!(cfg.n_heads == 16 && args.peers.is_empty(), "expected local Nano");
+        }
         let hosted = match mode {
-            NanoMode::Target { hosted } => {
+            KvMode::FlashDevice => false,
+            KvMode::Target { hosted } => {
                 ensure!(resolved.mtp == 0, "target-only tests require MTP off");
                 ensure!(!hosted || layout.bms_layout().is_some(), "target-only host promotion requires BMS");
                 hosted
             }
-            NanoMode::I8Draft { hosted } => {
+            KvMode::I8Draft { hosted } => {
                 ensure!(
                     super::super::programs::NANO_I8_DRAFT_TARGETS.contains(&layout)
                         && resolved.mtp == SPEC_QUALIFICATION_MTP_DEPTH,
@@ -2992,7 +3033,7 @@ mod tests {
             .context("missing program inventory")?.iter().filter_map(|p| p["name"].as_str()).collect();
         let missing: Vec<_> = super::super::programs::required_program_names(&cfg, &resolved)?
             .into_iter().filter(|name| !installed.contains(name.as_str())).collect();
-        ensure!(missing.is_empty(), "incomplete {layout:?} Nano package: {}", missing.join(", "));
+        ensure!(missing.is_empty(), "incomplete {layout:?} package: {}", missing.join(", "));
         let request = startup::Request { args: &args, input: &input, cfg: &cfg, resolved, prefix };
         run(request, &prompts)
     }

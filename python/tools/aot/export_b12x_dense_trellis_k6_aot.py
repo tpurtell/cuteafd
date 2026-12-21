@@ -15,6 +15,7 @@ prefill decodes exact FP16 weights in shared memory, never into global scratch.
 from __future__ import annotations
 
 import argparse
+import inspect
 import re
 from functools import partial
 import importlib
@@ -248,6 +249,7 @@ ERNIE55F_SHAPES = (*ERNIE55F_TARGET_SHAPES, ("ernie55f_draft_feature", 12288, 40
 # expert by whole layer, so every projection is a side-1 whole shape. The gated q_proj
 # shares the GDN in_proj_qkv geometry, o_proj the GDN out_proj, and the shared-expert
 # gate/up share k/v's. GDN in_proj_a/b (N32) and the shared-expert gate (N1) stay BF16.
+QWEN4MOE_MTP_FC = ("qwen4moe_mtp_fc", 2048, 2048, 1)
 QWEN4MOE_SHAPES = (
     ("qwen4moe_qkv", 2048, 8192, 1),
     ("qwen4moe_gdn_z", 2048, 4096, 1),
@@ -405,6 +407,9 @@ def shapes_for(families):
             if _key(item) not in seen:
                 result.append(item)
                 seen.add(_key(item))
+    # The optional draft FCs use fq6 only, without a K8 sibling.
+    if "qwen4moe" in families and _fitq_dense(6) and _key(QWEN4MOE_MTP_FC) not in seen:
+        result.append(QWEN4MOE_MTP_FC)
     return tuple(result)
 
 
@@ -765,6 +770,8 @@ def _codebooks(name, bits=6, shared=None):
     of a geometry other selected families also use."""
     if shared and (name, bits) in shared:
         return shared[(name, bits)]
+    if name == QWEN4MOE_MTP_FC[0]:
+        return _fitq_dense(bits)
     if name.startswith("inkling_head_rank"):
         return ("mcg",)
     if name.startswith("glimmer_"):
@@ -772,6 +779,37 @@ def _codebooks(name, bits=6, shared=None):
     if name.startswith(("hy4f_", "hy4_", "ernie55f_", "ergo_", "v41_")):
         return ("mul1",)
     return ("mcg", "mul1", *(_fitq_dense(bits) if name.startswith(FITQ_DENSE_PREFIXES) else ()))
+
+
+def _is_fitq_codebook(book):
+    return isinstance(book, str) and book.startswith("fitq_")
+
+
+def _native_input_name(k, book, groups=1):
+    order = "_fitq2" if _is_fitq_codebook(book) else ""
+    group = f"_g{groups}" if groups != 1 else ""
+    return f"trellis_input_k{k}_bf16{order}{group}"
+
+
+def _require_fitq2_input_order(compile_trellis_input_aot):
+    try:
+        parameters = inspect.signature(compile_trellis_input_aot).parameters
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "FITQ 2.0 dense trellis input transform requires inspectable "
+            "compile_trellis_input_aot(..., fitq2_order=True)"
+        ) from exc
+    explicit = (
+        "fitq2_order" in parameters
+        and parameters["fitq2_order"].kind
+        in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    )
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+    if not (explicit or has_var_kw):
+        raise ValueError(
+            "FITQ 2.0 dense trellis input transform requires SparkInfer "
+            "compile_trellis_input_aot(..., fitq2_order=True)"
+        )
 
 
 def _fused_codebooks(name, shared=None):
@@ -792,7 +830,7 @@ def row_policies(families=("kimik3",)):
                 sharded_side=side, codebook=book,
                 **({} if bits == 6 else {"bits": bits}),
                 native_program=f"trellis_{name}_{book}{_suffix(item)}",
-                native_input=f"trellis_input_k{k}_bf16",
+                native_input=_native_input_name(k, book),
                 output_program=f"trellis_output_n{n}_{output_dtype(k, n, side)}",
                 **({"fused_program": f"trellis_{name}_{book}_k8_fused"} if has_fused else {}),
                 **({"fused_f32_program": f"trellis_{name}_{book}_k8_fused_f32"}
@@ -844,7 +882,7 @@ def grouped_policy(name, k, n, book, bits=6):
     groups = GROUPED_SHAPES[name]
     return dict(groups=groups, max_rows=GROUPED_MAX_ROWS,
                 native_program=f"trellis_{name}_{book}{'_k8' if bits == 8 else ''}_g{groups}",
-                native_input=f"trellis_input_k{k}_bf16_g{groups}",
+                native_input=_native_input_name(k, book, groups),
                 output_program=f"trellis_output_n{n}_bf16_g{groups}")
 
 
@@ -853,9 +891,15 @@ def programs(*, families=("kimik3",), input_dtype="f16", arch=None):
     # only new geometry/transform entries, including in a multi-family build.
     result, seen_names, seen_shapes = [], set(), set()
     for family in (f for f in families if f != "ergo"):
-        shapes = tuple(shape for shape in shapes_for((family,)) if _key(shape) not in seen_shapes)
+        family_shapes = shapes_for((family,))
+        shapes = tuple(shape for shape in family_shapes if _key(shape) not in seen_shapes)
         seen_shapes.update(_key(shape) for shape in shapes)
-        for item in programs_for_shapes(shapes, input_dtype=input_dtype, families=families):
+        family_fitq_ks = {
+            item[1] for item in family_shapes
+            if any(_is_fitq_codebook(book) for book in _codebooks(item[0], _bits(item)))
+        }
+        for item in programs_for_shapes(shapes, input_dtype=input_dtype, families=families,
+                                        _fitq_input_ks=family_fitq_ks):
             if item[0] not in seen_names:
                 result.append(item)
                 seen_names.add(item[0])
@@ -886,7 +930,7 @@ def programs(*, families=("kimik3",), input_dtype="f16", arch=None):
 
 
 def programs_for_shapes(shapes, *, max_rows=4096, f32_outputs=F32_OUTPUTS, input_dtype="f16",
-                        families=()):
+                        families=(), _fitq_input_ks=None):
     """Explicit-shape hook for small native fixture packages; production uses the table. `families` is the build that
     owns the shapes: it gives them the codebooks its families need (`shared_codebooks`). Without it every
     shape has its own codebooks."""
@@ -916,10 +960,28 @@ def programs_for_shapes(shapes, *, max_rows=4096, f32_outputs=F32_OUTPUTS, input
                 params.update(compact_head_shard=True, input_dtype="bf16")
             result.append((f"trellis_{name}_{codebook}{_suffix(item)}", "trellis_linear", params,
                            partial(compile_trellis_linear_aot, **params)))
-    for k in sorted({item[1] for item in active}):
+    natural_ks = sorted({
+        item[1] for item in active
+        if any(not _is_fitq_codebook(book) for book in _codebooks(item[0], _bits(item), shared))
+    })
+    for k in natural_ks:
         params = dict(features=k, input_dtype="bf16", max_rows=max_rows, **ingress_dtype)
         result.append((f"trellis_input_k{k}_bf16", "trellis_input", params,
                        partial(compile_trellis_input_aot, **params)))
+    fitq_ks = sorted(
+        {
+            item[1] for item in shapes
+            if any(_is_fitq_codebook(book) for book in _codebooks(item[0], _bits(item), shared))
+        }
+        if _fitq_input_ks is None
+        else _fitq_input_ks
+    )
+    if fitq_ks:
+        _require_fitq2_input_order(compile_trellis_input_aot)
+        for k in fitq_ks:
+            params = dict(features=k, input_dtype="bf16", max_rows=max_rows, fitq2_order=True, **ingress_dtype)
+            result.append((f"trellis_input_k{k}_bf16_fitq2", "trellis_input", params,
+                           partial(compile_trellis_input_aot, **params)))
     for n, dtype in sorted({(item[2], output_dtype(*item[1:4], f32_outputs))
                             for item in active}):
         params = dict(features=n, output_dtype=dtype, max_rows=max_rows)
