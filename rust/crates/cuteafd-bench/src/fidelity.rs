@@ -701,6 +701,98 @@ fn layout_settings(server: &serde_json::Value) -> Result<serde_json::Value> {
     Ok(value)
 }
 
+/// Target KV cache format settings whose change under `POOL_TOKENS=auto` scales
+/// `pool-tokens` alongside the KV cache record encoding in `kv-format`.
+/// Admitted only under explicit `--layout-ab` (`Pairing::LayoutChange`), never
+/// under default same-checkpoint pairing.
+const KV_CACHE_FORMAT_SETTINGS: &[&str] = &["gqa-kv-cache", "swa-kv-cache", "mla-kv-cache"];
+
+fn is_valid_pool_tokens(value: &Option<serde_json::Value>) -> bool {
+    match value {
+        Some(serde_json::Value::String(s)) => !s.is_empty() && s.parse::<u64>().is_ok(),
+        Some(serde_json::Value::Number(n)) => n.as_u64().is_some(),
+        _ => false,
+    }
+}
+
+fn kv_record_geometry(value: &str) -> Option<&str> {
+    if let Some(open) = value.find('[') {
+        let rest = &value[open..];
+        if open == 0 || !rest.ends_with(']') || rest.len() <= 2 {
+            return None;
+        }
+        let inner = &rest[1..rest.len() - 1];
+        if inner.contains('[') || inner.contains(']') {
+            return None;
+        }
+        Some(rest)
+    } else if value.contains(']') || value.is_empty() {
+        None
+    } else {
+        Some("")
+    }
+}
+
+/// Extract the layout- and KV-encoding-invariant parts of a canonical `PrefixIdentity`
+/// `kv-format` string (`schema/kv=…[/swa=…]/draft=…/tp=…[/geometry=…][/rht128=…][/companion=…]`).
+/// Keeps `schema`, the `[…]` KV head geometry, `draft=…`, `geometry=…`, and `companion=…`
+/// strictly fixed, while validating `tp=<KvSplit>`, optional `swa=…`, and optional 64-hex `rht128=…`.
+fn kv_format_kv_ab_invariants(name: &str) -> Option<(&str, &str, &str, Option<&str>, Option<&str>)> {
+    let mut parts = name.split('/');
+    let schema = parts.next().filter(|s| !s.is_empty() && !s.contains('='))?;
+    let mut kv_geom: Option<&str> = None;
+    let mut has_swa = false;
+    let mut draft: Option<&str> = None;
+    let mut has_tp = false;
+    let mut geometry: Option<&str> = None;
+    let mut has_rht128 = false;
+    let mut companion: Option<&str> = None;
+    for part in parts {
+        if let Some(val) = part.strip_prefix("kv=") {
+            if kv_geom.is_some() { return None; }
+            kv_geom = Some(kv_record_geometry(val)?);
+        } else if let Some(val) = part.strip_prefix("swa=") {
+            if has_swa || kv_record_geometry(val).is_none() { return None; }
+            has_swa = true;
+        } else if let Some(val) = part.strip_prefix("draft=") {
+            if draft.is_some() || val.is_empty() { return None; }
+            draft = Some(val);
+        } else if let Some(val) = part.strip_prefix("tp=") {
+            if has_tp || val.parse::<cuteafd_core::KvSplit>().is_err() { return None; }
+            has_tp = true;
+        } else if let Some(val) = part.strip_prefix("geometry=") {
+            if geometry.is_some() || val.is_empty() { return None; }
+            geometry = Some(val);
+        } else if let Some(val) = part.strip_prefix("rht128=") {
+            let valid_hex = val.len() == 64 && val.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
+            if has_rht128 || !valid_hex { return None; }
+            has_rht128 = true;
+        } else if let Some(val) = part.strip_prefix("companion=") {
+            if companion.is_some() || val.is_empty() { return None; }
+            companion = Some(val);
+        } else {
+            return None;
+        }
+    }
+    if !has_tp { return None; }
+    Some((schema, kv_geom?, draft?, geometry, companion))
+}
+
+fn kv_format_layout_and_kv_compatible(a: &str, b: &str) -> bool {
+    let plain = |s: &str| {
+        !s.is_empty()
+            && !s.contains('/')
+            && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b':' | b'-' | b'_'))
+    };
+    if plain(a) && plain(b) {
+        return true;
+    }
+    match (kv_format_kv_ab_invariants(a), kv_format_kv_ab_invariants(b)) {
+        (Some(ia), Some(ib)) => ia == ib,
+        _ => false,
+    }
+}
+
 fn layout_comparison(a: &Run, b: &Run) -> Result<LayoutComparison> {
     let (mut candidate, mut baseline) = (layout_settings(&a.settings)?, layout_settings(&b.settings)?);
     let mut differences = Vec::new();
@@ -713,12 +805,56 @@ fn layout_comparison(a: &Run, b: &Run) -> Result<LayoutComparison> {
         let bv = baseline.get_mut("settings").and_then(|s| s.as_object_mut()).and_then(|s| s.remove(*key));
         if av != bv { differences.push(LayoutDifference { key: (*key).into(), candidate: av, baseline: bv }); }
     }
+    let mut kv_cache_changed = false;
+    for key in KV_CACHE_FORMAT_SETTINGS {
+        let av = candidate.get("settings").and_then(|s| s.get(*key)).cloned();
+        let bv = baseline.get("settings").and_then(|s| s.get(*key)).cloned();
+        if av != bv {
+            let valid_kv_change = match (
+                av.as_ref().and_then(serde_json::Value::as_str),
+                bv.as_ref().and_then(serde_json::Value::as_str),
+            ) {
+                (Some(a_str), Some(b_str)) => match (
+                    cuteafd_core::canonical_kv_value(key, a_str),
+                    cuteafd_core::canonical_kv_value(key, b_str),
+                ) {
+                    (Some(ca), Some(cb)) => ca != cb,
+                    _ => false,
+                },
+                _ => false,
+            };
+            if valid_kv_change {
+                candidate.get_mut("settings").and_then(|s| s.as_object_mut()).map(|s| s.remove(*key));
+                baseline.get_mut("settings").and_then(|s| s.as_object_mut()).map(|s| s.remove(*key));
+                kv_cache_changed = true;
+                differences.push(LayoutDifference { key: (*key).into(), candidate: av, baseline: bv });
+            }
+        }
+    }
+    if kv_cache_changed {
+        for key in CAPACITY_SETTINGS {
+            let av = candidate.get("settings").and_then(|s| s.get(*key)).cloned();
+            let bv = baseline.get("settings").and_then(|s| s.get(*key)).cloned();
+            if av != bv && is_valid_pool_tokens(&av) && is_valid_pool_tokens(&bv) {
+                candidate.get_mut("settings").and_then(|s| s.as_object_mut()).map(|s| s.remove(*key));
+                baseline.get_mut("settings").and_then(|s| s.as_object_mut()).map(|s| s.remove(*key));
+                differences.push(LayoutDifference { key: (*key).into(), candidate: av, baseline: bv });
+            }
+        }
+    }
     let kv_format = |server: &serde_json::Value| server["settings"]["kv-format"].as_str().map(str::to_owned);
     if let (Some(av), Some(bv)) = (kv_format(&candidate), kv_format(&baseline)) {
-        let records = kv_format_without_layout(&av);
-        if av != bv && records.is_some() && records == kv_format_without_layout(&bv) {
-            for server in [&mut candidate, &mut baseline] { server["settings"]["kv-format"] = serde_json::Value::Null; }
-            differences.push(LayoutDifference { key: "kv-format".into(), candidate: Some(av.into()), baseline: Some(bv.into()) });
+        if av != bv {
+            let allowed = if kv_cache_changed {
+                kv_format_layout_and_kv_compatible(&av, &bv)
+            } else {
+                let records = kv_format_without_layout(&av);
+                records.is_some() && records == kv_format_without_layout(&bv)
+            };
+            if allowed {
+                for server in [&mut candidate, &mut baseline] { server["settings"]["kv-format"] = serde_json::Value::Null; }
+                differences.push(LayoutDifference { key: "kv-format".into(), candidate: Some(av.into()), baseline: Some(bv.into()) });
+            }
         }
     }
     ensure!(candidate == baseline, "layout A/B runs differ outside the explicit layout allow-list (including precision, reply or speculation settings)");
@@ -2314,5 +2450,162 @@ mod tests {
         assert_eq!(a, block_bootstrap(&stats, &[1, 2, 3], 5000, 7));
         assert!(a.iter().all(|s| s[1] == 2.0 * s[0]));
         assert_eq!(quantile(&[0.0, 10.0], 0.95), 9.5);
+    }
+
+    fn kv_auto_pool_run(
+        gqa_kv: &str,
+        swa_kv: &str,
+        pool_tokens: &str,
+        kv_format: &str,
+    ) -> Run {
+        let mut r = run(4, 16);
+        r.settings = serde_json::json!({
+            "model": "meta-models/Muse-Glimmer-1.5-30B",
+            "family": "muse_glimmer",
+            "snapshot": "/hub/models--meta-models--Muse-Glimmer-1.5-30B/snapshots/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+            "build": {"commit": "c0cb50ee"},
+            "settings": [
+                {"name": "concurrency", "value": "16", "source": "cli"},
+                {"name": "pool-tokens", "value": pool_tokens, "source": "resolved"},
+                {"name": "gqa-kv-cache", "value": gqa_kv, "source": "resolved"},
+                {"name": "swa-kv-cache", "value": swa_kv, "source": "resolved"},
+                {"name": "kv-format", "value": kv_format, "source": "resolved"},
+                {"name": "draft-mode", "value": "no speculation", "source": "resolved"}
+            ]
+        });
+        r
+    }
+
+    #[test]
+    fn layout_ab_allows_auto_pool_tokens_with_kv_cache_format_changes() {
+        let bf16 = kv_auto_pool_run(
+            "bf16",
+            "bf16",
+            "2892864",
+            "muse_glimmer_swa_windows_v1/kv=gqa_rows-bf16-v1[2x128]/draft=cold/tp=whole",
+        );
+        let rht_hex = "0af26114b08700d683b2a384566215b3c592325e2257a0dae6671ba33da3c421";
+        for (label, gqa, swa, pool, fmt) in [
+            ("fp8", "fp8", "fp8", "5717056", "muse_glimmer_swa_windows_v1/kv=gqa_rows-fp8-v1[2x128]/draft=cold/tp=whole"),
+            ("i8", "i8", "i8", "5545600", "muse_glimmer_swa_windows_v1/kv=gqa_rows-i8-v1[2x128]/draft=cold/tp=whole"),
+            ("i8:i4m", "i8:i4m", "i8", "7096896", "muse_glimmer_swa_windows_v1/kv=gqa_rows-i8:i4m-v1[2x128]/swa=gqa_rows-i8-v1[2x128]/draft=cold/tp=whole"),
+            ("i8:i4mr", "i8:i4mr", "i8", "7096896", &format!("muse_glimmer_swa_windows_v1/kv=gqa_rows-i8:i4mr-v1[2x128]/swa=gqa_rows-i8-v1[2x128]/draft=cold/tp=whole/rht128={rht_hex}")),
+        ] {
+            let cand = kv_auto_pool_run(gqa, swa, pool, fmt);
+            let res = compare_paired(&cand, &bf16, 0.005, 0.005, 100, 1, Pairing::LayoutChange)
+                .unwrap_or_else(|e| panic!("{label}: {e:#}"));
+            assert!(res.pass, "{label}");
+            let keys: Vec<&str> = res.layout_ab.as_ref().unwrap().differences.iter().map(|d| d.key.as_str()).collect();
+            for expected in ["gqa-kv-cache", "swa-kv-cache", "pool-tokens", "kv-format"] {
+                assert!(keys.contains(&expected), "{label}: missing diff {expected} in {keys:?}");
+            }
+        }
+
+        // MLA KV cache format change with auto-scaled pool-tokens also works under --layout-ab.
+        let mut mla_base = run(4, 16);
+        mla_base.settings = serde_json::json!({
+            "model": "zai-org/GLM-5.3",
+            "snapshot": "/hub/models--zai-org--GLM-5.3/snapshots/aaaa",
+            "build": {"commit": "b1"},
+            "settings": [
+                {"name": "pool-tokens", "value": "1048576", "source": "resolved"},
+                {"name": "mla-kv-cache", "value": "bf16", "source": "resolved"},
+                {"name": "kv-format", "value": "glm5_v1/kv=mla-bf16-v1[512+64]/draft=cold/tp=whole", "source": "resolved"}
+            ]
+        });
+        let mut mla_fp8 = mla_base.clone();
+        mla_fp8.settings["settings"][0]["value"] = serde_json::json!("2097152");
+        mla_fp8.settings["settings"][1]["value"] = serde_json::json!("fp8");
+        mla_fp8.settings["settings"][2]["value"] = serde_json::json!("glm5_v1/kv=mla-fp8-v1[512+64]/draft=cold/tp=whole");
+        let res = compare_paired(&mla_fp8, &mla_base, 0.005, 0.005, 100, 1, Pairing::LayoutChange).unwrap();
+        assert!(res.pass);
+    }
+
+    #[test]
+    fn layout_ab_kv_cache_and_non_layout_pool_tokens_fail_closed() {
+        let bf16 = kv_auto_pool_run(
+            "bf16",
+            "bf16",
+            "2892864",
+            "muse_glimmer_swa_windows_v1/kv=gqa_rows-bf16-v1[2x128]/draft=cold/tp=whole",
+        );
+        let i8 = kv_auto_pool_run(
+            "i8",
+            "i8",
+            "5545600",
+            "muse_glimmer_swa_windows_v1/kv=gqa_rows-i8-v1[2x128]/draft=cold/tp=whole",
+        );
+
+        // 1. Without --layout-ab, mismatched pool-tokens alongside KV cache format STILL fails closed!
+        for pairing in [Pairing::SameCheckpoint, Pairing::CodeChange, Pairing::KernelChange] {
+            assert!(
+                compare_paired(&i8, &bf16, 0.005, 0.005, 100, 1, pairing).is_err(),
+                "non-layout pairing must still refuse mismatched pool-tokens"
+            );
+        }
+
+        // 2. Under --layout-ab WITHOUT a KV cache format change, pool-tokens changing alone fails closed!
+        let mut pool_only = bf16.clone();
+        pool_only.settings["settings"][1]["value"] = serde_json::json!("5545600");
+        assert!(compare_paired(&pool_only, &bf16, 0.005, 0.005, 100, 1, Pairing::LayoutChange).is_err());
+
+        // 3. Under --layout-ab WITH KV cache format + pool-tokens change, unintended settings still fail closed!
+        for (name, value) in [
+            ("concurrency", "8"),
+            ("draft-kv-cache", "bf16"),
+            ("attention-precision", "fp32"),
+            ("fp8-head", "on"),
+            ("core-view", "k6-compact"),
+            ("CUTEAFD_SPARK_PREFILL_REPLY_FORMAT", "i8"),
+            ("unknown-knob", "changed"),
+        ] {
+            let mut bad = i8.clone();
+            let settings = bad.settings["settings"].as_array_mut().unwrap();
+            settings.retain(|s| s["name"] != name);
+            settings.push(serde_json::json!({"name": name, "value": value, "source": "cli"}));
+            assert!(
+                compare_paired(&bad, &bf16, 0.005, 0.005, 100, 1, Pairing::LayoutChange).is_err(),
+                "{name} must fail closed under --layout-ab"
+            );
+        }
+
+        // 4. Invalid KV value or non-numeric pool-tokens fails closed under --layout-ab.
+        let mut bad_kv = i8.clone();
+        bad_kv.settings["settings"][2]["value"] = serde_json::json!("bogus");
+        assert!(compare_paired(&bad_kv, &bf16, 0.005, 0.005, 100, 1, Pairing::LayoutChange).is_err());
+
+        let mut bad_pool = i8.clone();
+        bad_pool.settings["settings"][1]["value"] = serde_json::json!("not-a-number");
+        assert!(compare_paired(&bad_pool, &bf16, 0.005, 0.005, 100, 1, Pairing::LayoutChange).is_err());
+
+        // 5. kv-format smuggling draft, geometry, schema, companion, invalid tp, or invalid rht128 fails closed.
+        for bad_fmt in [
+            "muse_glimmer_swa_windows_v1/kv=gqa_rows-i8-v1[2x128]/draft=dflash:gqa_rows-i8-v1[2x128]/tp=whole",
+            "muse_glimmer_swa_windows_v1/kv=gqa_rows-i8-v1[1x128]/draft=cold/tp=whole",
+            "qwen4_v1/kv=gqa_rows-i8-v1[2x128]/draft=cold/tp=whole",
+            "muse_glimmer_swa_windows_v1/kv=gqa_rows-i8-v1[2x128]/draft=cold/tp=whole/geometry=0000000000000001",
+            "muse_glimmer_swa_windows_v1/kv=gqa_rows-i8-v1[2x128]/draft=cold/tp=whole/companion=aaaa",
+            "muse_glimmer_swa_windows_v1/kv=gqa_rows-i8-v1[2x128]/draft=cold/tp=heads",
+            "muse_glimmer_swa_windows_v1/kv=gqa_rows-i8-v1[2x128]/draft=cold/tp=whole/rht128=short",
+        ] {
+            let bad = kv_auto_pool_run("i8", "i8", "5545600", bad_fmt);
+            assert!(
+                compare_paired(&bad, &bf16, 0.005, 0.005, 100, 1, Pairing::LayoutChange).is_err(),
+                "{bad_fmt} must fail closed"
+            );
+        }
+
+        // 6. Model, snapshot, and prompt/row mismatches still fail closed under --layout-ab.
+        let mut wrong_ckpt = i8.clone();
+        wrong_ckpt.checkpoint = "other/model".into();
+        assert!(compare_paired(&wrong_ckpt, &bf16, 0.005, 0.005, 100, 1, Pairing::LayoutChange).is_err());
+
+        let mut wrong_snap = i8.clone();
+        wrong_snap.settings["snapshot"] = serde_json::json!("/hub/other/snapshots/bbbb");
+        assert!(compare_paired(&wrong_snap, &bf16, 0.005, 0.005, 100, 1, Pairing::LayoutChange).is_err());
+
+        let mut wrong_rows = i8.clone();
+        wrong_rows.score.records[0].window = "different-window".into();
+        assert!(compare_paired(&wrong_rows, &bf16, 0.005, 0.005, 100, 1, Pairing::LayoutChange).is_err());
     }
 }

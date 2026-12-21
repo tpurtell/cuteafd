@@ -46,6 +46,10 @@ pub struct Reference {
     pub expect: Expect,
     #[serde(default)]
     pub schema: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_arm: Option<serde_json::Value>,
     #[serde(default)]
     pub checkpoint: String,
     #[serde(default)]
@@ -433,7 +437,8 @@ mod tests {
         let k = 4;
         let mut r = Reference { name: "t".into(), models: vec![], tokenizer_sha256: None, vocab, tokens: tokens.clone(),
             score_from: 1, top_k: k, ids: vec![], lps: vec![], tail_lp: vec![], next_lp: vec![], nll: 0.0,
-            expect: Expect { kl_max: 0.1, top1_min: 0.9, tripwires: None }, schema: None, checkpoint: String::new(),
+            expect: Expect { kl_max: 0.1, top1_min: 0.9, tripwires: None }, schema: None, family: None,
+            generation_arm: None, checkpoint: String::new(),
             set_sha256: String::new(), quick_windows: vec![], windows: vec![] };
         let mut served = Vec::new();
         for p in 1..7 {

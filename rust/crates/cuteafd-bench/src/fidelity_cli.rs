@@ -53,7 +53,7 @@ pub enum Action {
         /// Pair two builds of the same checkpoint and server settings (a code A/B).
         #[arg(long, conflicts_with_all = ["layout_ab", "kernel_ab"])]
         code_ab: bool,
-        /// Pair explicit layouts, preserving all differences; precision and speculation stay fixed.
+        /// Pair explicit layouts (or KV cache formats with auto-sized pool-tokens), preserving all differences; other precision and speculation stay fixed.
         #[arg(long, conflicts_with = "kernel_ab")]
         layout_ab: bool,
         /// Pair `ERGO_SPARK_EXL3` grouped and rank on one checkpoint and build. Both arms must have
@@ -88,7 +88,7 @@ pub enum Action {
         /// Pair two builds of the same checkpoint and server settings (a code A/B).
         #[arg(long, conflicts_with_all = ["layout_ab", "kernel_ab"])]
         code_ab: bool,
-        /// Pair explicit layouts, preserving all differences; precision and speculation stay fixed.
+        /// Pair explicit layouts (or KV cache formats with auto-sized pool-tokens), preserving all differences; other precision and speculation stay fixed.
         #[arg(long, conflicts_with = "kernel_ab")]
         layout_ab: bool,
         /// Pair `ERGO_SPARK_EXL3` grouped and rank on one checkpoint and build. Both arms must have
@@ -208,12 +208,475 @@ fn pinned_lfm3_vendor_reference(reference: &Reference, model: &str, snapshot: Op
     Ok(crate::fidelity_match::lineage(model, Some(&path)).iter().any(|parent| parent == TEACHER))
 }
 
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+fn base_model_matches_reference(candidate_base: &str, reference_checkpoint: &str) -> bool {
+    if candidate_base == reference_checkpoint {
+        return true;
+    }
+    match (
+        crate::fidelity_match::official_root(candidate_base),
+        crate::fidelity_match::official_root(reference_checkpoint),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+struct FitqManifestProvenance {
+    weights_sha256: Option<String>,
+    model_type: Option<String>,
+    config_sha256: Option<String>,
+    has_partial: bool,
+    partial_null: bool,
+    trim_null: bool,
+    features_ok: bool,
+}
+
+fn read_fitq_manifest_provenance(path: &std::path::Path) -> Result<FitqManifestProvenance> {
+    use cuteafd_loader_io::formats::fitq2::MANIFEST;
+    use serde::de::{Deserializer, Error as _, IgnoredAny, MapAccess, Visitor};
+
+    struct ModelMeta {
+        model_type: Option<String>,
+        config_sha256: Option<String>,
+    }
+    struct ModelMetaVisitor;
+    impl<'de> Visitor<'de> for ModelMetaVisitor {
+        type Value = ModelMeta;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("FITQ 2.0 meta.model object")
+        }
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> std::result::Result<ModelMeta, M::Error> {
+            let mut model_type = None;
+            let mut config_sha256 = None;
+            let mut seen = std::collections::HashSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if !seen.insert(key.clone()) {
+                    return Err(M::Error::custom(format!("{MANIFEST}: duplicate meta.model key {key}")));
+                }
+                match key.as_str() {
+                    "model_type" => model_type = map.next_value()?,
+                    "config_sha256" => config_sha256 = map.next_value()?,
+                    _ => { let _: IgnoredAny = map.next_value()?; }
+                }
+            }
+            Ok(ModelMeta { model_type, config_sha256 })
+        }
+    }
+    struct ModelMetaSeed;
+    impl<'de> serde::de::DeserializeSeed<'de> for ModelMetaSeed {
+        type Value = ModelMeta;
+        fn deserialize<D: Deserializer<'de>>(self, de: D) -> std::result::Result<Self::Value, D::Error> {
+            de.deserialize_map(ModelMetaVisitor)
+        }
+    }
+
+    struct MetaVisitor;
+    impl<'de> Visitor<'de> for MetaVisitor {
+        type Value = FitqManifestProvenance;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("FITQ 2.0 manifest meta object")
+        }
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> std::result::Result<FitqManifestProvenance, M::Error> {
+            let mut out = FitqManifestProvenance {
+                weights_sha256: None,
+                model_type: None,
+                config_sha256: None,
+                has_partial: false,
+                partial_null: false,
+                trim_null: true,
+                features_ok: true,
+            };
+            let mut seen = std::collections::HashSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if !seen.insert(key.clone()) {
+                    return Err(M::Error::custom(format!("{MANIFEST}: duplicate meta key {key}")));
+                }
+                match key.as_str() {
+                    "weights_sha256" => out.weights_sha256 = map.next_value()?,
+                    "model" => {
+                        let model_meta = map.next_value_seed(ModelMetaSeed)?;
+                        out.model_type = model_meta.model_type;
+                        out.config_sha256 = model_meta.config_sha256;
+                    }
+                    "partial" => {
+                        let v: Value = map.next_value()?;
+                        out.has_partial = true;
+                        out.partial_null = v.is_null();
+                    }
+                    "trim" => {
+                        let v: Value = map.next_value()?;
+                        out.trim_null = v.is_null();
+                    }
+                    "required_features" => {
+                        let v: Value = map.next_value()?;
+                        out.features_ok = v.as_array().is_some_and(Vec::is_empty);
+                    }
+                    _ => { let _: IgnoredAny = map.next_value()?; }
+                }
+            }
+            Ok(out)
+        }
+    }
+    struct MetaSeed;
+    impl<'de> serde::de::DeserializeSeed<'de> for MetaSeed {
+        type Value = FitqManifestProvenance;
+        fn deserialize<D: Deserializer<'de>>(self, de: D) -> std::result::Result<Self::Value, D::Error> {
+            de.deserialize_map(MetaVisitor)
+        }
+    }
+
+    struct Top {
+        format: Option<String>,
+        version: Option<u64>,
+        tile_order: Option<String>,
+        meta: Option<FitqManifestProvenance>,
+    }
+    struct TopVisitor;
+    impl<'de> Visitor<'de> for TopVisitor {
+        type Value = Top;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("FITQ 2.0 manifest object")
+        }
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> std::result::Result<Top, M::Error> {
+            let mut format = None;
+            let mut version = None;
+            let mut tile_order = None;
+            let mut meta = None;
+            let mut seen = std::collections::HashSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if !seen.insert(key.clone()) {
+                    return Err(M::Error::custom(format!("{MANIFEST}: duplicate top-level key {key}")));
+                }
+                match key.as_str() {
+                    "format" => format = Some(map.next_value()?),
+                    "version" => version = Some(map.next_value()?),
+                    "tile_order" => tile_order = Some(map.next_value()?),
+                    "meta" => meta = Some(map.next_value_seed(MetaSeed)?),
+                    _ => { let _: IgnoredAny = map.next_value()?; }
+                }
+            }
+            Ok(Top { format, version, tile_order, meta })
+        }
+    }
+
+    let manifest_path = path.join(MANIFEST);
+    let file = std::fs::File::open(&manifest_path)
+        .with_context(|| format!("local FITQ 2.0 checkpoint requires readable {}", manifest_path.display()))?;
+    let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::new(file));
+    let top = de.deserialize_map(TopVisitor)
+        .with_context(|| format!("invalid {MANIFEST}"))?;
+    de.end().with_context(|| format!("invalid trailing tokens in {MANIFEST}"))?;
+    ensure!(
+        top.format.as_deref() == Some("FITQ")
+            && top.version == Some(2)
+            && top.tile_order.as_deref() == Some("input_major"),
+        "{MANIFEST}: expected format=FITQ, version=2, tile_order=input_major"
+    );
+    let meta = top.meta.with_context(|| format!("{MANIFEST}: missing meta object"))?;
+    ensure!(
+        meta.has_partial && meta.partial_null && meta.trim_null,
+        "{MANIFEST}: partial or trimmed FITQ checkpoint"
+    );
+    ensure!(meta.features_ok, "{MANIFEST}: unsupported meta.required_features");
+    Ok(meta)
+}
+
+/// Verify an unpublished local quantized checkpoint (FITQ 2.0 `cuteafd.json`,
+/// MC `cuteafd-mc.json`, or quantized `README.md` model card) against a local
+/// `--reference` built from its base model, fail-closed on base-model,
+/// tokenizer, vocabulary, family, or manifest-binding mismatches.
+fn local_quant_matches_reference(
+    reference: &Reference,
+    model: &str,
+    snapshot: Option<&std::path::Path>,
+) -> Result<bool> {
+    use cuteafd_loader_io::formats::fitq2::{self, ADDENDUM};
+
+    if reference.checkpoint.is_empty() || reference.windows.is_empty() {
+        return Ok(false);
+    }
+    let Some(raw_snapshot) = snapshot else {
+        return Ok(false);
+    };
+    let Some(path) = crate::fidelity_match::served_snapshot_path(model, Some(raw_snapshot))
+        .filter(|p| p.is_dir())
+    else {
+        return Ok(false);
+    };
+    for candidate_path in [raw_snapshot, path.as_path()] {
+        if let Some(repo) = candidate_path.to_str().and_then(crate::report::hub_repo) {
+            ensure!(
+                repo == model,
+                "served snapshot hub repository {repo} differs from served model {model}"
+            );
+        }
+    }
+    ensure!(
+        reference.models.iter().any(|pattern| {
+            crate::reference::glob(pattern, model)
+                || crate::reference::glob(pattern, &reference.checkpoint)
+        }),
+        "reference does not match served model or base checkpoint"
+    );
+
+    let config_path = path.join("config.json");
+    ensure!(config_path.is_file(), "served snapshot lacks config.json");
+    crate::fidelity_match::check_kind(&path)?;
+    let config: Value = serde_json::from_slice(&std::fs::read(&config_path)?)
+        .with_context(|| format!("invalid {}", config_path.display()))?;
+
+    let Some(expected_tok) = reference
+        .tokenizer_sha256
+        .as_deref()
+        .filter(|s| is_sha256_hex(s))
+    else {
+        bail!(
+            "local reference lacks a valid tokenizer_sha256 to certify local quant {model}"
+        );
+    };
+    let tok_path = if path.join("tokenizer.json").is_file() {
+        path.join("tokenizer.json")
+    } else if path.join("tekken.json").is_file() {
+        path.join("tekken.json")
+    } else {
+        bail!("served snapshot lacks tokenizer.json / tekken.json to verify against reference tokenizer_sha256");
+    };
+    let actual_tok = format!("{:x}", Sha256::digest(std::fs::read(&tok_path)?));
+    ensure!(
+        actual_tok == expected_tok,
+        "served snapshot {} sha256 ({actual_tok}) differs from reference tokenizer_sha256 ({expected_tok})",
+        tok_path.file_name().unwrap().to_string_lossy()
+    );
+
+    let text_config = config.get("text_config").unwrap_or(&config);
+    let vocab_size = text_config
+        .get("vocab_size")
+        .or_else(|| config.get("vocab_size"))
+        .and_then(Value::as_u64);
+    let unpadded_vocab = text_config
+        .get("unpadded_vocab_size")
+        .or_else(|| config.get("unpadded_vocab_size"))
+        .and_then(Value::as_u64);
+    if vocab_size.is_some() || unpadded_vocab.is_some() {
+        let ref_vocab = reference.vocab as u64;
+        ensure!(
+            vocab_size == Some(ref_vocab) || unpadded_vocab == Some(ref_vocab),
+            "served snapshot vocab_size ({vocab_size:?}, unpadded {unpadded_vocab:?}) differs from reference vocab ({ref_vocab})"
+        );
+    }
+
+    let probe = cuteafd_loader_placement::plan::checkpoint::Checkpoint {
+        view: None,
+        snapshot: path.clone(),
+        config: config.clone(),
+        quantize_config: None,
+        weight_map: Default::default(),
+        tensors: Vec::new(),
+        missing_shards: Vec::new(),
+        shard_bytes: 0,
+    };
+    let detected_family = cuteafd_loader::plan::family_registry::detect(&probe)
+        .map(|f| f.id())
+        .or_else(|| {
+            cuteafd_loader::plan::family_registry::registry()
+                .iter()
+                .find_map(|f| f.launch_description(&config).ok().map(|_| f.id()))
+        });
+    if let (Some(ref_family), Some(detected)) = (reference.family.as_deref(), detected_family) {
+        ensure!(
+            detected == ref_family,
+            "served snapshot family {detected} differs from reference family {ref_family}"
+        );
+    }
+
+    let check_card_consistent = |source_repo: &str| -> Result<()> {
+        if let Some(card) = crate::fidelity_match::read_card(&path)? {
+            if let Some(rel) = card.relation.as_deref() {
+                ensure!(
+                    rel == "quantized",
+                    "served snapshot README base_model_relation {rel} is not quantized"
+                );
+            }
+            if !card.parents.is_empty() {
+                ensure!(
+                    card.parents.iter().all(|p| {
+                        base_model_matches_reference(p, source_repo)
+                            || base_model_matches_reference(p, &reference.checkpoint)
+                    }),
+                    "served snapshot README base_model {:?} disagrees with source {source_repo}",
+                    card.parents
+                );
+            }
+        }
+        Ok(())
+    };
+
+    let addendum_path = path.join(ADDENDUM);
+    if fitq2::detected(&config) || addendum_path.is_file() {
+        fitq2::check_config(&config)?;
+        let addendum_bytes = std::fs::read(&addendum_path).with_context(|| {
+            format!("local FITQ 2.0 checkpoint requires readable {}", addendum_path.display())
+        })?;
+        let addendum = fitq2::unique_json(&addendum_bytes)
+            .with_context(|| format!("invalid {ADDENDUM}"))?;
+        ensure!(
+            addendum["schema"].as_str() == Some("cuteafd-fitq-v1"),
+            "unsupported {ADDENDUM} schema: {}",
+            addendum["schema"]
+        );
+        if let (Some(ref_family), Some(addendum_family)) = (
+            reference.family.as_deref(),
+            addendum.get("family").and_then(Value::as_str),
+        ) {
+            ensure!(
+                addendum_family == ref_family,
+                "served snapshot {ADDENDUM} family {addendum_family} differs from reference family {ref_family}"
+            );
+        }
+        let source_repo = addendum
+            .pointer("/source/repo")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .with_context(|| format!("{ADDENDUM} missing source.repo"))?;
+        let source_rev = addendum
+            .pointer("/source/revision")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .with_context(|| format!("{ADDENDUM} missing source.revision"))?;
+        let _ = source_rev;
+        let base_weights = addendum
+            .pointer("/base/weights_sha256")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .with_context(|| format!("{ADDENDUM} missing base.weights_sha256"))?;
+        let manifest_meta = read_fitq_manifest_provenance(&path)?;
+        ensure!(
+            manifest_meta.weights_sha256.as_deref() == Some(base_weights),
+            "{ADDENDUM} base.weights_sha256 disagrees with fitq_manifest.json meta.weights_sha256"
+        );
+        if let (Some(manifest_mt), Some(cfg_mt)) = (
+            manifest_meta.model_type.as_deref(),
+            config.get("model_type").and_then(Value::as_str),
+        ) {
+            ensure!(
+                manifest_mt == cfg_mt,
+                "fitq_manifest.json model_type ({manifest_mt}) differs from config.json ({cfg_mt})"
+            );
+        }
+        if let (Some(manifest_cfg_sha), Some(ref_cfg_sha)) = (
+            manifest_meta.config_sha256.as_deref(),
+            reference
+                .generation_arm
+                .as_ref()
+                .and_then(|g| g.get("config_sha256"))
+                .and_then(Value::as_str),
+        ) {
+            ensure!(
+                manifest_cfg_sha == ref_cfg_sha,
+                "fitq_manifest.json source config_sha256 ({manifest_cfg_sha}) differs from reference ({ref_cfg_sha})"
+            );
+        }
+        ensure!(
+            base_model_matches_reference(source_repo, &reference.checkpoint),
+            "local FITQ 2.0 source.repo ({source_repo}) differs from reference checkpoint ({})",
+            reference.checkpoint
+        );
+        check_card_consistent(source_repo)?;
+        return Ok(true);
+    }
+
+    let mc_path = path.join("cuteafd-mc.json");
+    if mc_path.is_file() {
+        let mc: Value = serde_json::from_slice(&std::fs::read(&mc_path)?)
+            .with_context(|| format!("invalid {}", mc_path.display()))?;
+        ensure!(
+            mc["schema"].as_str() == Some("cuteafd-mc-v1"),
+            "unsupported cuteafd-mc.json schema: {}",
+            mc["schema"]
+        );
+        let source_repo = mc
+            .pointer("/source/repo")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .context("cuteafd-mc.json missing source.repo")?;
+        let _source_rev = mc
+            .pointer("/source/revision")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .context("cuteafd-mc.json missing source.revision")?;
+        ensure!(
+            base_model_matches_reference(source_repo, &reference.checkpoint),
+            "local MC source.repo ({source_repo}) differs from reference checkpoint ({})",
+            reference.checkpoint
+        );
+        check_card_consistent(source_repo)?;
+        return Ok(true);
+    }
+
+    if let Some(card) = crate::fidelity_match::read_card(&path)? {
+        let relation = card
+            .relation
+            .as_deref()
+            .context("local quant README.md requires base_model_relation: quantized")?;
+        ensure!(
+            relation == "quantized",
+            "local quant README.md has non-quantized base_model_relation {relation}"
+        );
+        ensure!(
+            !card.parents.is_empty(),
+            "local quant README.md missing base_model"
+        );
+        ensure!(
+            card.parents
+                .iter()
+                .all(|parent| base_model_matches_reference(parent, &reference.checkpoint)),
+            "local quant README.md base_model {:?} differs from reference checkpoint ({})",
+            card.parents,
+            reference.checkpoint
+        );
+        let has_quant_config = config.get("quantization_config").is_some_and(|v| !v.is_null())
+            || text_config.get("quantization_config").is_some_and(|v| !v.is_null())
+            || path.join("manifests").is_dir();
+        ensure!(
+            has_quant_config,
+            "local quant snapshot lacks quantization_config / EXLR8 manifests"
+        );
+        return Ok(true);
+    }
+
+    Ok(false)
+}
+
 fn validate_served_reference(reference: &Reference, model: &str, source: ReferenceSource<'_>) -> Result<()> {
     let model_level = matches!(source, ReferenceSource::Published)
         && crate::fidelity_dataset::same_base_checkpoint(&reference.checkpoint, model);
-    ensure!(model_level || reference.models.iter().any(|pattern| crate::reference::glob(pattern, model)),
-        "reference does not match served model");
-    if !model_level && !reference.windows.is_empty() && reference.checkpoint != model {
+    let pinned_lfm3 = model == "LiquidAI/LFM3-1.7B-NVFP4"
+        && reference.checkpoint == "LiquidAI/LFM3-1.7B";
+    let local_quant = if !model_level
+        && !pinned_lfm3
+        && !reference.windows.is_empty()
+        && reference.checkpoint != model
+    {
+        match source {
+            ReferenceSource::Local { snapshot, .. } => {
+                local_quant_matches_reference(reference, model, snapshot)?
+            }
+            ReferenceSource::Published => false,
+        }
+    } else {
+        false
+    };
+    ensure!(
+        model_level
+            || local_quant
+            || reference.models.iter().any(|pattern| crate::reference::glob(pattern, model)),
+        "reference does not match served model"
+    );
+    if !model_level && !local_quant && !reference.windows.is_empty() && reference.checkpoint != model {
         let certified = match source {
             ReferenceSource::Local { snapshot, digest } => pinned_lfm3_vendor_reference(reference, model, snapshot, digest)?,
             ReferenceSource::Published => false,
@@ -2513,5 +2976,441 @@ mod tests {
             format_window_progress_line("w_empty", &empty),
             "w_empty: 3 rows, top1 50.00%, KL 0.025000"
         );
+    }
+
+    fn schema2_local_reference(
+        checkpoint: &str,
+        models: Vec<&str>,
+        family: Option<&str>,
+        vocab: usize,
+        tokenizer_sha256: Option<&str>,
+        config_sha256: Option<&str>,
+    ) -> Reference {
+        let mut val = json!({
+            "schema": "cuteafd.fidelity.reference/2",
+            "name": checkpoint,
+            "checkpoint": checkpoint,
+            "models": models,
+            "vocab": vocab,
+            "set_sha256": "a".repeat(64),
+            "expect": {"top1_min": 0.90, "kl_max": 0.06},
+            "quick_windows": ["w0"],
+            "windows": [{
+                "id": "w0",
+                "block": "A",
+                "bucket": "0-2K",
+                "tokens": [1, 2, 3],
+                "roles": ["ctx", "ctx", "gen"],
+                "score_from": 2,
+                "top_k": 1,
+                "positions": [{"pos": 2, "next": 3, "next_lp": -0.1, "top": [{"id": 3, "lp": -0.1}], "tail_lp": -2.3}]
+            }]
+        });
+        if let Some(f) = family {
+            val["family"] = json!(f);
+        }
+        if let Some(tok) = tokenizer_sha256 {
+            val["tokenizer_sha256"] = json!(tok);
+        }
+        if let Some(cfg_sha) = config_sha256 {
+            val["generation_arm"] = json!({"config_sha256": cfg_sha});
+        }
+        serde_json::from_value(val).unwrap()
+    }
+
+    fn seed_local_fitq2_quant(
+        dir: &std::path::Path,
+        source_repo: &str,
+        family: &str,
+        model_type: &str,
+        vocab: usize,
+        tokenizer_bytes: &[u8],
+        weights_sha256: &str,
+        source_config_sha256: &str,
+    ) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("tokenizer.json"), tokenizer_bytes).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::to_vec(&json!({
+                "model_type": model_type,
+                "quantization_config": {
+                    "quant_method": "fitq",
+                    "version": "2.0-dev",
+                    "tile_order": "input_major",
+                    "manifest": "fitq_manifest.json"
+                },
+                "text_config": {
+                    "num_hidden_layers": 2,
+                    "vocab_size": vocab
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("cuteafd.json"),
+            serde_json::to_vec(&json!({
+                "schema": "cuteafd-fitq-v1",
+                "family": family,
+                "source": {"repo": source_repo, "revision": "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa"},
+                "base": {"weights_sha256": weights_sha256},
+                "required_features": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("fitq_manifest.json"),
+            serde_json::to_vec(&json!({
+                "format": "FITQ",
+                "version": 2,
+                "tile_order": "input_major",
+                "meta": {
+                    "partial": null,
+                    "weights_sha256": weights_sha256,
+                    "model": {
+                        "model_type": model_type,
+                        "config_sha256": source_config_sha256
+                    }
+                },
+                "tensors": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn local_quant_reference_accepts_verified_fitq2_mc_and_readme_quants() {
+        let base = "meta-models/Muse-Glimmer-1.5-30B";
+        let tok_bytes = br#"{"version":"1.0","model":{"vocab":{"a":0}}}"#;
+        let tok_sha = format!("{:x}", Sha256::digest(tok_bytes));
+        let weights_sha = "1".repeat(64);
+        let src_cfg_sha = "3".repeat(64);
+
+        // 1. Unpublished local FITQ 2.0 quant (no README.md), evaluated against local reference
+        //    both when reference.models lists only the base model and when it lists the quant.
+        let tmp = tempfile::tempdir().unwrap();
+        let quant_dir = tmp.path().join("Muse-Glimmer-1.5-30B-FITQ2-K6");
+        seed_local_fitq2_quant(
+            &quant_dir,
+            base,
+            "muse_glimmer",
+            "muse_glimmer",
+            202048,
+            tok_bytes,
+            &weights_sha,
+            &src_cfg_sha,
+        );
+        let ref_base_only = schema2_local_reference(
+            base,
+            vec![base],
+            Some("muse_glimmer"),
+            202048,
+            Some(&tok_sha),
+            Some(&src_cfg_sha),
+        );
+        let ref_with_quant = schema2_local_reference(
+            base,
+            vec![base, "wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6"],
+            Some("muse_glimmer"),
+            202048,
+            Some(&tok_sha),
+            Some(&src_cfg_sha),
+        );
+        for reference in [&ref_base_only, &ref_with_quant] {
+            assert!(validate_served_reference(
+                reference,
+                quant_dir.to_str().unwrap(),
+                ReferenceSource::Local { snapshot: Some(&quant_dir), digest: "" },
+            ).is_ok());
+            assert!(validate_served_reference(
+                reference,
+                "wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6",
+                ReferenceSource::Local { snapshot: Some(&quant_dir), digest: "" },
+            ).is_ok());
+        }
+
+        // 2. Same FITQ 2.0 quant staged inside a local HF hub cache layout.
+        let hub_snap = tmp
+            .path()
+            .join("hub/models--wrldsuksgo2mars--Muse-Glimmer-1.5-30B-FITQ2-K6/snapshots")
+            .join("0".repeat(39) + "1");
+        seed_local_fitq2_quant(
+            &hub_snap,
+            base,
+            "muse_glimmer",
+            "muse_glimmer",
+            202048,
+            tok_bytes,
+            &weights_sha,
+            &src_cfg_sha,
+        );
+        assert!(validate_served_reference(
+            &ref_base_only,
+            "wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6",
+            ReferenceSource::Local { snapshot: Some(&hub_snap), digest: "" },
+        ).is_ok());
+
+        // 3. Local MC package (`cuteafd-mc.json`, no README.md) matching base model & tokenizer.
+        let mc_dir = tmp.path().join("local-mc");
+        std::fs::create_dir_all(&mc_dir).unwrap();
+        std::fs::write(mc_dir.join("tokenizer.json"), tok_bytes).unwrap();
+        std::fs::write(mc_dir.join("config.json"), json!({"vocab_size": 202048}).to_string()).unwrap();
+        std::fs::write(
+            mc_dir.join("cuteafd-mc.json"),
+            json!({"schema": "cuteafd-mc-v1", "source": {"repo": base, "revision": "abc123"}}).to_string(),
+        ).unwrap();
+        assert!(validate_served_reference(
+            &ref_base_only,
+            "local/Muse-Glimmer-MC",
+            ReferenceSource::Local { snapshot: Some(&mc_dir), digest: "" },
+        ).is_ok());
+
+        // 4. Local quantized checkpoint with `README.md` (`base_model_relation: quantized`) + quantized config.
+        let card_dir = tmp.path().join("local-exl3");
+        std::fs::create_dir_all(&card_dir).unwrap();
+        std::fs::write(card_dir.join("tokenizer.json"), tok_bytes).unwrap();
+        std::fs::write(
+            card_dir.join("config.json"),
+            json!({"vocab_size": 202048, "quantization_config": {"quant_method": "exl3", "bits": 6}}).to_string(),
+        ).unwrap();
+        std::fs::write(
+            card_dir.join("README.md"),
+            format!("---\nbase_model: {base}\nbase_model_relation: quantized\n---\n"),
+        ).unwrap();
+        assert!(validate_served_reference(
+            &ref_base_only,
+            "local/Muse-Glimmer-EXL3-K6",
+            ReferenceSource::Local { snapshot: Some(&card_dir), digest: "" },
+        ).is_ok());
+    }
+
+    #[test]
+    fn local_quant_reference_fails_closed_on_mismatches() {
+        let base = "meta-models/Muse-Glimmer-1.5-30B";
+        let tok_bytes = br#"{"version":"1.0","model":{"vocab":{"a":0}}}"#;
+        let tok_sha = format!("{:x}", Sha256::digest(tok_bytes));
+        let weights_sha = "1".repeat(64);
+        let src_cfg_sha = "3".repeat(64);
+        let reference = schema2_local_reference(
+            base,
+            vec![base],
+            Some("muse_glimmer"),
+            202048,
+            Some(&tok_sha),
+            Some(&src_cfg_sha),
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let good_dir = tmp.path().join("good");
+        seed_local_fitq2_quant(
+            &good_dir,
+            base,
+            "muse_glimmer",
+            "muse_glimmer",
+            202048,
+            tok_bytes,
+            &weights_sha,
+            &src_cfg_sha,
+        );
+
+        // Missing snapshot fails closed.
+        assert!(validate_served_reference(
+            &reference,
+            "wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6",
+            ReferenceSource::Local { snapshot: None, digest: "" },
+        ).is_err());
+
+        // Reference without tokenizer_sha256 fails closed.
+        let no_tok_ref = schema2_local_reference(base, vec![base], Some("muse_glimmer"), 202048, None, None);
+        assert!(validate_served_reference(
+            &no_tok_ref,
+            "wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6",
+            ReferenceSource::Local { snapshot: Some(&good_dir), digest: "" },
+        ).is_err());
+
+        // Reference whose `models` matches neither served model nor base checkpoint fails closed.
+        let wrong_models_ref = schema2_local_reference(
+            base,
+            vec!["other/Model"],
+            Some("muse_glimmer"),
+            202048,
+            Some(&tok_sha),
+            Some(&src_cfg_sha),
+        );
+        assert!(validate_served_reference(
+            &wrong_models_ref,
+            "wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6",
+            ReferenceSource::Local { snapshot: Some(&good_dir), digest: "" },
+        ).is_err());
+
+        // Mismatched base model (`source.repo`) fails closed.
+        let wrong_base = tmp.path().join("wrong-base");
+        seed_local_fitq2_quant(
+            &wrong_base,
+            "meta-models/Other-Model-30B",
+            "muse_glimmer",
+            "muse_glimmer",
+            202048,
+            tok_bytes,
+            &weights_sha,
+            &src_cfg_sha,
+        );
+        let err = validate_served_reference(
+            &reference,
+            "wrldsuksgo2mars/Other-Model-FITQ2-K6",
+            ReferenceSource::Local { snapshot: Some(&wrong_base), digest: "" },
+        ).unwrap_err().to_string();
+        assert!(err.contains("source.repo"), "{err}");
+
+        // Mismatched tokenizer fails closed.
+        let wrong_tok = tmp.path().join("wrong-tok");
+        seed_local_fitq2_quant(
+            &wrong_tok,
+            base,
+            "muse_glimmer",
+            "muse_glimmer",
+            202048,
+            br#"{"version":"1.0","model":{"vocab":{"b":0}}}"#,
+            &weights_sha,
+            &src_cfg_sha,
+        );
+        let err = validate_served_reference(
+            &reference,
+            "wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6",
+            ReferenceSource::Local { snapshot: Some(&wrong_tok), digest: "" },
+        ).unwrap_err().to_string();
+        assert!(err.contains("tokenizer"), "{err}");
+
+        // Mismatched model family (via cuteafd.json AND via registered family detection) fails closed.
+        let wrong_family = tmp.path().join("wrong-family");
+        seed_local_fitq2_quant(
+            &wrong_family,
+            base,
+            "qwen3_5",
+            "qwen3_5",
+            202048,
+            tok_bytes,
+            &weights_sha,
+            &src_cfg_sha,
+        );
+        let err = validate_served_reference(
+            &reference,
+            "wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6",
+            ReferenceSource::Local { snapshot: Some(&wrong_family), digest: "" },
+        ).unwrap_err().to_string();
+        assert!(err.contains("family"), "{err}");
+
+        // Mismatched vocab size fails closed.
+        let wrong_vocab = tmp.path().join("wrong-vocab");
+        seed_local_fitq2_quant(
+            &wrong_vocab,
+            base,
+            "muse_glimmer",
+            "muse_glimmer",
+            128000,
+            tok_bytes,
+            &weights_sha,
+            &src_cfg_sha,
+        );
+        let err = validate_served_reference(
+            &reference,
+            "wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6",
+            ReferenceSource::Local { snapshot: Some(&wrong_vocab), digest: "" },
+        ).unwrap_err().to_string();
+        assert!(err.contains("vocab"), "{err}");
+
+        // Tampered weights_sha256 binding between cuteafd.json and fitq_manifest.json fails closed.
+        let bad_binding = tmp.path().join("bad-binding");
+        seed_local_fitq2_quant(
+            &bad_binding,
+            base,
+            "muse_glimmer",
+            "muse_glimmer",
+            202048,
+            tok_bytes,
+            &weights_sha,
+            &src_cfg_sha,
+        );
+        std::fs::write(
+            bad_binding.join("cuteafd.json"),
+            serde_json::to_vec(&json!({
+                "schema": "cuteafd-fitq-v1",
+                "family": "muse_glimmer",
+                "source": {"repo": base, "revision": "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa"},
+                "base": {"weights_sha256": "9".repeat(64)},
+                "required_features": []
+            })).unwrap(),
+        ).unwrap();
+        let err = validate_served_reference(
+            &reference,
+            "wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6",
+            ReferenceSource::Local { snapshot: Some(&bad_binding), digest: "" },
+        ).unwrap_err().to_string();
+        assert!(err.contains("weights_sha256"), "{err}");
+
+        // Mismatched source config_sha256 between fitq_manifest.json and reference generation_arm fails closed.
+        let wrong_src_cfg = tmp.path().join("wrong-src-cfg");
+        seed_local_fitq2_quant(
+            &wrong_src_cfg,
+            base,
+            "muse_glimmer",
+            "muse_glimmer",
+            202048,
+            tok_bytes,
+            &weights_sha,
+            &"f".repeat(64),
+        );
+        let err = validate_served_reference(
+            &reference,
+            "wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6",
+            ReferenceSource::Local { snapshot: Some(&wrong_src_cfg), digest: "" },
+        ).unwrap_err().to_string();
+        assert!(err.contains("config_sha256"), "{err}");
+
+        // Spoofed hub snapshot path fails closed.
+        let hub_snap = tmp
+            .path()
+            .join("hub/models--wrldsuksgo2mars--Muse-Glimmer-1.5-30B-FITQ2-K6/snapshots")
+            .join("0".repeat(39) + "1");
+        seed_local_fitq2_quant(
+            &hub_snap,
+            base,
+            "muse_glimmer",
+            "muse_glimmer",
+            202048,
+            tok_bytes,
+            &weights_sha,
+            &src_cfg_sha,
+        );
+        let err = validate_served_reference(
+            &reference,
+            "other/Spoofed-Name",
+            ReferenceSource::Local { snapshot: Some(&hub_snap), digest: "" },
+        ).unwrap_err().to_string();
+        assert!(err.contains("hub repository"), "{err}");
+
+        // README.md with finetune relation or unquantized config fails closed.
+        for (label, yaml, quant_cfg) in [
+            ("finetune", format!("base_model: {base}\nbase_model_relation: finetune"), json!({"quant_method": "exl3", "bits": 6})),
+            ("no-relation", format!("base_model: {base}"), json!({"quant_method": "exl3", "bits": 6})),
+            ("unquantized", format!("base_model: {base}\nbase_model_relation: quantized"), Value::Null),
+        ] {
+            let d = tmp.path().join(label);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("tokenizer.json"), tok_bytes).unwrap();
+            std::fs::write(
+                d.join("config.json"),
+                json!({"vocab_size": 202048, "quantization_config": quant_cfg}).to_string(),
+            ).unwrap();
+            std::fs::write(d.join("README.md"), format!("---\n{yaml}\n---\n")).unwrap();
+            assert!(validate_served_reference(
+                &reference,
+                "local/bad-quant",
+                ReferenceSource::Local { snapshot: Some(&d), digest: "" },
+            ).is_err(), "{label} must fail closed");
+        }
     }
 }

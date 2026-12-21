@@ -120,6 +120,22 @@ fn card(snapshot: &Path) -> Result<Option<Card>> {
     bail!("malformed model-card YAML: missing closing front-matter delimiter")
 }
 
+pub(crate) struct ModelCard {
+    pub parents: Vec<String>,
+    pub relation: Option<String>,
+}
+
+pub(crate) fn read_card(snapshot: &Path) -> Result<Option<ModelCard>> {
+    Ok(card(snapshot)?.map(|c| ModelCard {
+        parents: match c.base_model {
+            Some(Parents::One(p)) => vec![p],
+            Some(Parents::Many(p)) => p,
+            None => Vec::new(),
+        },
+        relation: c.base_model_relation,
+    }))
+}
+
 fn repo_parts(model: &str) -> Option<(&str, &str)> {
     let (org, name) = model.split_once('/')?;
     let valid = |s: &str| !s.is_empty() && s != "." && s != ".."
@@ -160,7 +176,7 @@ fn served_snapshot(hub: &Path, model: &str, snapshot: Option<&Path>) -> Option<P
     Some(snapshot.into())
 }
 
-fn check_kind(snapshot: &Path) -> Result<()> {
+pub(crate) fn check_kind(snapshot: &Path) -> Result<()> {
     use cuteafd_loader_placement::{plan::checkpoint::read_json, plan::checkpoint::Checkpoint};
     use cuteafd_loader_plan::plan::family;
     let path = snapshot.join("config.json");
