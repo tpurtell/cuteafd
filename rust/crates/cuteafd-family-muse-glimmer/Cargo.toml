@@ -22,4 +22,9 @@ tokio.workspace = true
 tracing.workspace = true
 cuteafd-bench = { path = "../cuteafd-bench" }
 cuteafd-loader-plan = { path = "../cuteafd-loader-plan" }
+serde.workspace = true
 sha2.workspace = true
+
+[dev-dependencies]
+cuteafd-loader-muse-glimmer = { path = "../cuteafd-loader-muse-glimmer", features = ["test-support"] }
+tempfile.workspace = true

@@ -69,6 +69,14 @@ impl<'a, M> Glimmer<'a, M> {
             profile: RefCell::default(),
         }
     }
+
+    pub(super) fn finish_and_observe(&self) -> Result<()> {
+        self.engine.borrow().finish()
+    }
+
+    pub(super) fn require_decode_graphs_resident(&self) -> Result<usize> {
+        self.engine.borrow().require_decode_graphs_resident()
+    }
     fn step(
         &self,
         sequences: &mut [(&mut Placement, &[u32])],

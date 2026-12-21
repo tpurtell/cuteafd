@@ -160,6 +160,7 @@ def test_golden_run_consolidated_mistral_snapshot(tmp_path):
     assert golden.vocab_size(snapshot) == 262144
     args = ['--snapshot', '{snapshot}', '--dump-dir', '{out}/data']
     assert golden.golden_args('nemochonk', args) == ['nemochonk-golden', *args]
+    assert golden.golden_args('muse_glimmer', args) == ['muse-glimmer-golden', *args]
     (snapshot / 'config.json').write_text(json.dumps({'text_config': {'vocab_size': 32000}}))
     assert golden.vocab_size(snapshot) == 32000
 

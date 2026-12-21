@@ -943,6 +943,23 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    pub(super) fn require_decode_graphs_resident(&self) -> Result<usize> {
+        // A capture refusal can fall back to eager execution. Check residency
+        // after draining all ranks so early keys evicted during warmup or
+        // runtime fail loudly too.
+        for rank in &self.ranks {
+            let bank = rank.graphs.0.borrow();
+            require_prewarm(rank.rank, rank.ranks, rank.cfg.num_hidden_layers, |key| {
+                bank.contains(key)
+            })?;
+        }
+        Ok(if self.ranks.len() == 1 {
+            1
+        } else {
+            2 * self.ranks[0].cfg.num_hidden_layers + 1
+        })
+    }
+
     pub fn prewarm(&mut self, decode_graphs: bool) -> Result<()> {
         // Eager first touch initializes lazy native bindings.
         // Padding doesn't read the page table or change the KV pool.
@@ -951,14 +968,7 @@ impl<'a> Engine<'a> {
         if decode_graphs && decode_graph::prewarm_enabled() {
             self.forward(&[], Cycle::Other, true)?;
             self.finish()?;
-            // A capture refusal can fall back to eager execution. Check residency
-            // after draining all ranks so early keys evicted during warmup fail too.
-            for rank in &self.ranks {
-                let bank = rank.graphs.0.borrow();
-                require_prewarm(rank.rank, rank.ranks, rank.cfg.num_hidden_layers, |key| {
-                    bank.contains(key)
-                })?;
-            }
+            self.require_decode_graphs_resident()?;
         }
         Ok(())
     }

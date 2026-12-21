@@ -1,0 +1,2979 @@
+//! `muse-glimmer-golden`: byte-exact `N=1` vs `N` logits + committed KV cache verification,
+//! wide prefill (`rows > decode_rows`, up to 4096) and packed multi-sequence prefill checks,
+//! non-vacuous decode-graph parity, exact prefix-restore check against cold `N=1`, and optional
+//! reference NLL/KL scoring for BF16 and FITQ2-K6 Muse-Glimmer checkpoints.
+//!
+//! Hardware qualification status: only CPU `--check-headers`/layout checks and Stage 1 BF16
+//! 1× RTX (TP1) tests have run so far. 2× RTX TP2, all 9 full-attention + 3 sliding-window KV
+//! format combinations, FITQ2-K6 dense, wide/packed prefill, and decode-graph parity are accepted
+//! as flags and pending live hardware qualification.
+use super::{
+    backend::{Glimmer, Media, NoDraft},
+    engine::{view, Engine, Kv, Rank},
+    prefix::Placement,
+    serve::resolve_kv,
+    weights::{ExactProjections, Weights},
+};
+use crate::shared::{
+    bms_seal::{commit_seals, seal_commits},
+    decode_graph::{self, device::Cycle},
+    golden_kv,
+    golden_scores::{read_u32_bin, score_window_direct_tail, ReferenceRows, RowMetrics},
+    memory::{
+        device::{Device, Stream},
+        weight_arena::DeviceWeightArena,
+    },
+    prefill_packing::PackingMode,
+    prefix::PrefixArgs,
+    qwen::scheduler::{self, Backend as _},
+};
+use anyhow::{bail, ensure, Context, Result};
+use cuteafd_api::openai::NativeRequest;
+use cuteafd_bench::{fidelity_dataset, reference::Window};
+use cuteafd_core::{
+    memory_layout::ArenaTag, GqaKvFormat, KvPrecision, KvRecords, KV_BMS_SEAL_ROWS,
+};
+use cuteafd_engine::{
+    media::{EncodeJob, RequestMedia},
+    prefix::{MarkSlot, PrefixFamily, RefPagePool},
+};
+use cuteafd_ffi::NativeLibrary;
+use cuteafd_loader_muse_glimmer::families::muse_glimmer::{
+    Checkpoint, Config, KvLayout, Layer, MuseKvFormats, GLIMMER_DEFAULT_KV, PAGE_ROWS,
+};
+use cuteafd_loader_placement::placement::graph_reserve;
+use cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    fs::File,
+    io::{BufWriter, Write},
+    path::{Path, PathBuf},
+    rc::Rc,
+};
+
+const FAMILY: &str = "muse_glimmer";
+const DEFAULT_DECODE_ROWS: usize = 64;
+const MAX_DECODE_ROWS: usize = 128;
+const DEFAULT_PREFILL_ROWS: usize = 4096;
+const MAX_PREFILL_ROWS: usize = 4096;
+/// Retain exact host f32 rows for detailed first-column diff diagnostics up to this count
+/// (~395 MiB at 512 × 202,048 × 4 B); longer sequences compare streaming per-row SHA-256 digests.
+const EXACT_DETAIL_ROW_LIMIT: usize = 512;
+const DEFAULT_GRAPH_RESERVE_BYTES: u64 = 64 << 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum CompareRoute {
+    /// Compare serial `N=1` against `Cycle::Prefill` (`prefill_device`) in chunks of `N`
+    /// (plus an automatic wide prefill unit > `decode_rows` up to `prefill_rows` when eligible).
+    Prefill,
+    /// Compare serial `N=1` against eager decode (`score_device`) in chunks of `N`.
+    Decode,
+    /// Compare serial `N=1` against a 2-sequence `prefill_packed` unit (up to `prefill_rows`).
+    Packed,
+    /// Run both `prefill` (including wide prefill unit) and `decode` `N=1` vs `N` comparisons.
+    Both,
+    /// Run `prefill` (including wide prefill unit), `decode`, and `packed` comparisons.
+    All,
+}
+
+impl CompareRoute {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Prefill => "prefill",
+            Self::Decode => "decode",
+            Self::Packed => "packed",
+            Self::Both => "both",
+            Self::All => "all",
+        }
+    }
+
+    fn includes_prefill(self) -> bool {
+        matches!(self, Self::Prefill | Self::Both | Self::All)
+    }
+
+    fn includes_decode(self) -> bool {
+        matches!(self, Self::Decode | Self::Both | Self::All)
+    }
+
+    fn includes_packed(self) -> bool {
+        matches!(self, Self::Packed | Self::All)
+    }
+}
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct GoldenArgs {
+    #[command(flatten)]
+    pub attention: crate::shared::cli::CoreViewArgs,
+    /// Checkpoint snapshot directory (BF16 or FITQ2-K6 dense).
+    #[arg(long)]
+    pub snapshot: PathBuf,
+    /// Native coordinator shared library (required unless `--check-headers`).
+    #[arg(long, env = "CUTEAFD_NATIVE_LIB")]
+    pub native_lib: Option<PathBuf>,
+    /// Program manifest path (required for both BF16 ordered-K16 projections and FITQ2-K6).
+    #[arg(long, default_value = "/opt/cuteafd/share/PROGRAMS.json")]
+    pub manifest: PathBuf,
+    /// Primary CUDA device index.
+    #[arg(long, default_value_t = 0)]
+    pub device: i32,
+    /// Optional second CUDA device index for 2× RTX TP2 head-split execution
+    /// (accepted as a flag and verified in CPU `--check-headers`; live TP2 GPU qualification pending).
+    #[arg(long)]
+    pub split_device: Option<i32>,
+    /// Full-attention KV cache format (`bf16`, `fp8`, `i8`, `i8:i4`, `i4`, `i8:i4m`, `i4m`,
+    /// `i8:i4mr`, `i4mr`; accepted as flags, pending live GPU qualification beyond Stage 1 BF16 TP1).
+    #[arg(long = "gqa-kv-cache", default_value = GLIMMER_DEFAULT_KV.full.label())]
+    pub kv_cache: GqaKvFormat,
+    /// Sliding-window (2048) KV cache format (`bf16`, `fp8`, `i8`; accepted as flags, pending
+    /// live GPU qualification beyond Stage 1 BF16 TP1).
+    #[arg(long = "swa-kv-cache", default_value = GLIMMER_DEFAULT_KV.sliding.label())]
+    pub swa_kv_cache: KvPrecision,
+    /// Decode/verify lane width (`auto` = 64, or explicit `1..=128`).
+    #[arg(long, default_value = "auto")]
+    pub decode_rows: DecodeRowsSetting,
+    /// Admitted single-wave prefill unit capacity (`1..=4096`, default `4096`).
+    #[arg(long, default_value_t = DEFAULT_PREFILL_ROWS)]
+    pub prefill_rows: usize,
+    /// Token input file: LE u32 `.bin`, JSON array `[u32, ...]`, or JSON object with
+    /// `"tokens"` / `"pilot_input_ids"`.
+    #[arg(long, conflicts_with = "golden")]
+    pub tokens: Option<PathBuf>,
+    /// Golden reference directory (`tokens.bin` + optional `logits.bin`, `windows.json`, or `manifest.json`).
+    #[arg(long)]
+    pub golden: Option<PathBuf>,
+    /// Optional window ID or subdirectory inside `--golden`.
+    #[arg(long)]
+    pub window: Option<String>,
+    /// Truncate the loaded token sequence to at most this many tokens (`>= 2`).
+    #[arg(long)]
+    pub max_tokens: Option<usize>,
+    /// Validate checkpoint headers, weight layout (BF16/FITQ2-K6), KV geometry, and planned
+    /// `kv_records` on CPU without CUDA.
+    #[arg(long)]
+    pub check_headers: bool,
+    /// Batch/chunk width(s) `N >= 2` to compare byte-for-byte against serial `N=1` on both logits
+    /// and committed KV state. Refuses `N=1` (`N=1` is the serial reference arm). Defaults to
+    /// `[min(max_batch, compare_rows)]`.
+    #[arg(long = "batch-widths", value_delimiter = ',')]
+    pub batch_widths: Vec<usize>,
+    /// Execution route(s) to compare against `N=1`: `prefill`, `decode`, `packed`, `both`, or `all`.
+    #[arg(long, value_enum, default_value_t = CompareRoute::Both)]
+    pub route: CompareRoute,
+    /// Leading prompt tokens to prefill identically before starting the `N=1` vs `N` comparison
+    /// (0 compares the full sequence; nonzero enables fast checks across SWA wrap points such as
+    /// 2048 or `ring_rows`).
+    #[arg(long, default_value_t = 0)]
+    pub prefix_len: usize,
+    /// Verify byte-identical committed KV state (full NoPE pages + wrapped SWA rings + BMS
+    /// open-page staging) alongside logits for every `N=1` vs `N` comparison.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub check_kv: bool,
+    /// Also verify graph-captured and graph-replayed decode against eager `N=1` (both logits and KV).
+    /// Refuses `CUTEAFD_GPU_GRAPH_RESERVE=0` and asserts real graph residency and launch telemetry.
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    pub check_decode_graphs: bool,
+    /// Also verify 2-sequence `prefill_packed` units (automatically enabled by `--route packed` or
+    /// `--route all`).
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    pub check_packed_prefill: bool,
+    /// Optional prefix-restore check boundary `P`: capture at `P`, fork/restore into a fresh slot
+    /// (zeroing only private forked pages before `copy_rows`), assert byte-identical KV state at `P`,
+    /// and compare continuation logits + final KV bytes against both warm source and cold `N=1`.
+    #[arg(long)]
+    pub prefix_check_at: Option<usize>,
+    /// Compute NLL / KL / top-1 metrics when `--golden` provides reference logits or a fidelity set.
+    #[arg(long)]
+    pub nll: bool,
+    /// Output directory for flat LE f32 `logits.bin`, `kv-records.json`, and `summary.json`
+    /// (compatible with `scripts/bench/golden-run.py --compare-logits`).
+    #[arg(long, hide = true)]
+    pub save_logits: Option<PathBuf>,
+    /// Output directory for `summary.json`, `kv-records.json`, and (when `--save-logits` is unset)
+    /// `logits.bin`.
+    #[arg(long)]
+    pub dump_dir: Option<PathBuf>,
+}
+
+impl GoldenArgs {
+    pub fn devices(&self) -> Vec<i32> {
+        std::iter::once(self.device)
+            .chain(self.split_device)
+            .collect()
+    }
+
+    pub fn kv_formats(&self) -> Result<MuseKvFormats> {
+        resolve_kv(Some(self.kv_cache), Some(self.swa_kv_cache))
+    }
+
+    pub fn resolved_decode_rows(&self) -> Result<usize> {
+        let rows = self
+            .decode_rows
+            .as_option()
+            .map(|v| v as usize)
+            .unwrap_or(DEFAULT_DECODE_ROWS);
+        ensure!(
+            (1..=MAX_DECODE_ROWS).contains(&rows),
+            "muse-glimmer-golden --decode-rows ({rows}) must be in 1..={MAX_DECODE_ROWS}"
+        );
+        Ok(rows)
+    }
+
+    fn runs_packed(&self) -> bool {
+        self.route.includes_packed() || self.check_packed_prefill
+    }
+
+    fn needs_batch_widths(&self) -> bool {
+        self.route.includes_prefill() || self.route.includes_decode() || self.check_decode_graphs
+    }
+
+    fn max_batch_width(&self, decode_width: usize) -> usize {
+        if matches!(self.route, CompareRoute::Prefill | CompareRoute::Packed)
+            && !self.check_decode_graphs
+        {
+            self.prefill_rows
+        } else {
+            decode_width
+        }
+    }
+
+    fn validate_common(&self) -> Result<(Vec<i32>, usize, usize, MuseKvFormats)> {
+        ensure!(
+            self.device >= 0
+                && self
+                    .split_device
+                    .is_none_or(|d| d >= 0 && d != self.device),
+            "muse-glimmer-golden requires distinct nonnegative coordinator devices"
+        );
+        if let Some(limit) = self.max_tokens {
+            ensure!(
+                limit >= 2,
+                "muse-glimmer-golden --max-tokens must be at least 2"
+            );
+        }
+        let devices = self.devices();
+        let width = self.resolved_decode_rows()?;
+        let prefill = self.prefill_rows;
+        ensure!(
+            (1..=MAX_PREFILL_ROWS).contains(&prefill),
+            "muse-glimmer-golden --prefill-rows ({prefill}) must be in 1..={MAX_PREFILL_ROWS}"
+        );
+        if self.runs_packed() {
+            ensure!(
+                width >= 2 && prefill >= 2,
+                "muse-glimmer-golden packed prefill requires --decode-rows >= 2 and --prefill-rows >= 2"
+            );
+        }
+        let formats = self.kv_formats()?;
+        let max_batch = self.max_batch_width(width);
+        for &n in &self.batch_widths {
+            ensure!(
+                (2..=max_batch).contains(&n),
+                "muse-glimmer-golden --batch-widths entry {n} must be in 2..={max_batch} (N=1 is the serial reference arm)"
+            );
+        }
+        if self.batch_widths.is_empty() && self.needs_batch_widths() {
+            ensure!(
+                max_batch >= 2,
+                "muse-glimmer-golden needs batch capacity >= 2 to compare N=1 against N (got {max_batch})"
+            );
+        }
+        Ok((devices, width, prefill, formats))
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ReferenceSource {
+    None,
+    RawLogits {
+        path: PathBuf,
+        rows: usize,
+        vocab: usize,
+    },
+    WindowSet {
+        logits_path: PathBuf,
+        positions: Vec<usize>,
+        roles: Vec<String>,
+        vocab: usize,
+    },
+    PublishedWindow(Window),
+}
+
+#[derive(Debug, Clone)]
+struct LoadedInput {
+    label: String,
+    tokens: Vec<u32>,
+    reference: ReferenceSource,
+}
+
+#[derive(Deserialize)]
+struct RawWindowsFile {
+    windows: Vec<RawWindowEntry>,
+}
+
+#[derive(Deserialize)]
+struct RawWindowEntry {
+    id: String,
+    tokens: Vec<u32>,
+    #[serde(default)]
+    roles: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RawWindowMeta {
+    id: String,
+    positions: Vec<usize>,
+    vocab: usize,
+}
+
+fn parse_tokens_file(path: &Path, vocab: usize) -> Result<Vec<u32>> {
+    let tokens = if path.extension().and_then(|e| e.to_str()) == Some("bin") {
+        read_u32_bin(path)?
+    } else {
+        let raw = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let value: serde_json::Value = serde_json::from_slice(&raw)
+            .with_context(|| format!("parsing JSON {}", path.display()))?;
+        let array = if let Some(arr) = value.as_array() {
+            arr
+        } else if let Some(arr) = value.get("tokens").and_then(|v| v.as_array()) {
+            arr
+        } else if let Some(arr) = value.get("pilot_input_ids").and_then(|v| v.as_array()) {
+            arr
+        } else {
+            bail!(
+                "{}: expected JSON array of token IDs or object with 'tokens'/'pilot_input_ids'",
+                path.display()
+            );
+        };
+        let mut out = Vec::with_capacity(array.len());
+        for (i, item) in array.iter().enumerate() {
+            let id = item
+                .as_u64()
+                .with_context(|| format!("{}: non-integer token at index {i}", path.display()))?;
+            out.push(u32::try_from(id).context("token id exceeds u32")?);
+        }
+        out
+    };
+    validate_tokens(&tokens, vocab, &path.display().to_string())?;
+    Ok(tokens)
+}
+
+fn validate_tokens(tokens: &[u32], vocab: usize, source: &str) -> Result<()> {
+    ensure!(
+        tokens.len() >= 2,
+        "{source}: muse-glimmer-golden requires at least 2 tokens, got {}",
+        tokens.len()
+    );
+    if let Some((idx, &bad)) = tokens
+        .iter()
+        .enumerate()
+        .find(|(_, &t)| t as usize >= vocab)
+    {
+        bail!("{source}: token {bad} at index {idx} outside vocabulary {vocab}");
+    }
+    Ok(())
+}
+
+fn load_input(args: &GoldenArgs, cfg: &Config) -> Result<LoadedInput> {
+    let mut loaded = if let Some(path) = &args.tokens {
+        let tokens = parse_tokens_file(path, cfg.vocab_size)?;
+        LoadedInput {
+            label: path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "tokens".into()),
+            tokens,
+            reference: ReferenceSource::None,
+        }
+    } else if let Some(dir) = &args.golden {
+        load_golden_dir(dir, args.window.as_deref(), cfg.vocab_size)?
+    } else {
+        bail!(
+            "muse-glimmer-golden requires --tokens <PATH> or --golden <DIR> (unless --check-headers)"
+        );
+    };
+    if let Some(limit) = args.max_tokens {
+        if loaded.tokens.len() > limit {
+            loaded.tokens.truncate(limit);
+            if matches!(loaded.reference, ReferenceSource::PublishedWindow(_)) {
+                loaded.reference = ReferenceSource::None;
+            }
+        }
+    }
+    ensure!(
+        loaded.tokens.len() <= cfg.max_position_embeddings,
+        "token sequence length {} exceeds checkpoint max_position_embeddings {}",
+        loaded.tokens.len(),
+        cfg.max_position_embeddings
+    );
+    validate_tokens(&loaded.tokens, cfg.vocab_size, &loaded.label)?;
+    Ok(loaded)
+}
+
+fn load_golden_dir(dir: &Path, window: Option<&str>, vocab: usize) -> Result<LoadedInput> {
+    if dir.join("manifest.json").is_file() {
+        let bytes = std::fs::read(dir.join("manifest.json"))?;
+        let manifest: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let reference = fidelity_dataset::load(dir, &manifest)?;
+        ensure!(
+            reference.vocab == vocab,
+            "golden fidelity vocab {} != {vocab}",
+            reference.vocab
+        );
+        let win = match window {
+            Some(id) => reference
+                .windows
+                .into_iter()
+                .find(|w| w.id == id)
+                .with_context(|| format!("unknown golden window {id:?} in {}", dir.display()))?,
+            None => reference
+                .windows
+                .into_iter()
+                .next()
+                .context("published fidelity set contains no windows")?,
+        };
+        ensure!(
+            win.media.is_empty(),
+            "muse-glimmer-golden text path requires a text-only window ({} carries media)",
+            win.id
+        );
+        let label = win.id.clone();
+        let tokens = win.tokens.clone();
+        return Ok(LoadedInput {
+            label,
+            tokens,
+            reference: ReferenceSource::PublishedWindow(win),
+        });
+    }
+    if dir.join("windows.json").is_file() {
+        let set: RawWindowsFile =
+            serde_json::from_slice(&std::fs::read(dir.join("windows.json"))?)?;
+        let win = match window {
+            Some(id) => set
+                .windows
+                .into_iter()
+                .find(|w| w.id == id)
+                .with_context(|| format!("unknown window {id:?} in windows.json"))?,
+            None => set
+                .windows
+                .into_iter()
+                .next()
+                .context("windows.json contains no windows")?,
+        };
+        let win_root = dir.join("golden/windows").join(&win.id);
+        let reference =
+            if win_root.join("meta.json").is_file() && win_root.join("logits.bin").is_file() {
+                let meta: RawWindowMeta =
+                    serde_json::from_slice(&std::fs::read(win_root.join("meta.json"))?)?;
+                ensure!(
+                    meta.id == win.id && meta.vocab == vocab,
+                    "windows.json meta mismatch for {}",
+                    win.id
+                );
+                ReferenceSource::WindowSet {
+                    logits_path: win_root.join("logits.bin"),
+                    positions: meta.positions,
+                    roles: win.roles,
+                    vocab,
+                }
+            } else {
+                ReferenceSource::None
+            };
+        return Ok(LoadedInput {
+            label: win.id,
+            tokens: win.tokens,
+            reference,
+        });
+    }
+    let root = match window {
+        Some(sub) => dir.join(sub),
+        None => dir.to_path_buf(),
+    };
+    let tokens_path = root.join("tokens.bin");
+    let tokens = if tokens_path.is_file() {
+        read_u32_bin(&tokens_path)?
+    } else if root.join("tokens.json").is_file() {
+        parse_tokens_file(&root.join("tokens.json"), vocab)?
+    } else {
+        bail!(
+            "golden directory {} has none of manifest.json, windows.json, tokens.bin, or tokens.json",
+            root.display()
+        );
+    };
+    let logits_path = root.join("logits.bin");
+    let reference = if logits_path.is_file() {
+        ReferenceSource::RawLogits {
+            path: logits_path,
+            rows: tokens.len(),
+            vocab,
+        }
+    } else {
+        ReferenceSource::None
+    };
+    let label = window.unwrap_or("raw").to_owned();
+    Ok(LoadedInput {
+        label,
+        tokens,
+        reference,
+    })
+}
+
+fn resolved_batch_widths(
+    requested: &[usize],
+    compare_rows: usize,
+    max_batch: usize,
+    required: bool,
+) -> Result<Vec<usize>> {
+    ensure!(
+        compare_rows > 0,
+        "muse-glimmer-golden needs at least 1 token past --prefix-len"
+    );
+    if !required && requested.is_empty() {
+        return Ok(Vec::new());
+    }
+    if requested.is_empty() {
+        let default_n = max_batch.min(compare_rows);
+        ensure!(
+            default_n >= 2,
+            "muse-glimmer-golden needs compare_rows >= 2 and batch capacity >= 2 to compare N=1 against N (got compare_rows={compare_rows}, max_batch={max_batch})"
+        );
+        return Ok(vec![default_n]);
+    }
+    let mut out = Vec::with_capacity(requested.len());
+    for &n in requested {
+        ensure!(
+            (2..=max_batch).contains(&n),
+            "muse-glimmer-golden batch width {n} must be in 2..={max_batch} (N=1 is the serial reference arm)"
+        );
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    Ok(out)
+}
+
+fn resolve_graph_policies_from(
+    world: usize,
+    check_decode_graphs: bool,
+    reserve_text: Option<&str>,
+    extra_text: Option<&str>,
+    cap_text: Option<&str>,
+) -> Result<Vec<graph_reserve::Resolved>> {
+    let policies = (0..world)
+        .map(|rank| -> Result<_> {
+            if check_decode_graphs {
+                Ok(graph_reserve::resolve_envelope(
+                    reserve_text,
+                    extra_text,
+                    cap_text,
+                    rank,
+                    DEFAULT_GRAPH_RESERVE_BYTES,
+                )?)
+            } else {
+                Ok(graph_reserve::disabled(rank))
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if check_decode_graphs {
+        for (rank, policy) in policies.iter().enumerate() {
+            ensure!(
+                policy.bytes > 0,
+                "muse-glimmer-golden --check-decode-graphs requires nonzero CUTEAFD_GPU_GRAPH_RESERVE on every selected RTX (rank {rank} resolved to 0 B)"
+            );
+        }
+    }
+    Ok(policies)
+}
+
+fn current_graph_policies(
+    world: usize,
+    check_decode_graphs: bool,
+) -> Result<Vec<graph_reserve::Resolved>> {
+    if !check_decode_graphs {
+        return resolve_graph_policies_from(world, false, None, None, None);
+    }
+    let reserve = graph_reserve::read_env("GPU_GRAPH_RESERVE")?;
+    let extra = graph_reserve::read_env("GPU_GRAPH_RESERVE_EXTRA")?;
+    let cap = graph_reserve::read_env("GPU_GRAPH_RESERVE_EXTRA_CAP")?;
+    resolve_graph_policies_from(
+        world,
+        true,
+        reserve.as_deref(),
+        extra.as_deref(),
+        cap.as_deref(),
+    )
+}
+
+/// Accurate labels for decode-graph arms:
+/// - When `Engine::prewarm(true)` already captured and proved residency, every width runs as a
+///   genuine `decode_graph_replay`.
+/// - When `GRAPH_PREWARM=off` deferred capture, only the first width runs `decode_graph_capture`
+///   followed by `decode_graph_replay`; all subsequent widths run `decode_graph_replay`.
+fn graph_arm_labels(prewarmed: bool, width_index: usize) -> &'static [&'static str] {
+    if prewarmed || width_index > 0 {
+        &["decode_graph_replay"]
+    } else {
+        &["decode_graph_capture", "decode_graph_replay"]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExecMode {
+    Prefill,
+    DecodeEager,
+    DecodeGraph,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CompareArm {
+    route_name: &'static str,
+    mode: ExecMode,
+    width: usize,
+}
+
+fn plan_compare_arms(
+    route: CompareRoute,
+    batch_widths: &[usize],
+    compare_rows: usize,
+    decode_width: usize,
+    prefill_rows: usize,
+    check_decode_graphs: bool,
+    prewarmed: bool,
+) -> Vec<CompareArm> {
+    let mut arms = Vec::new();
+    for (width_idx, &n) in batch_widths.iter().enumerate() {
+        if route.includes_prefill() {
+            arms.push(CompareArm {
+                route_name: if n > decode_width {
+                    "prefill_unit"
+                } else {
+                    "prefill"
+                },
+                mode: ExecMode::Prefill,
+                width: n,
+            });
+        }
+        if route.includes_decode() {
+            arms.push(CompareArm {
+                route_name: "decode",
+                mode: ExecMode::DecodeEager,
+                width: n,
+            });
+        }
+        if check_decode_graphs {
+            for &label in graph_arm_labels(prewarmed, width_idx) {
+                arms.push(CompareArm {
+                    route_name: label,
+                    mode: ExecMode::DecodeGraph,
+                    width: n,
+                });
+            }
+        }
+    }
+    // Automatically exercise a wide prefill unit (`rows > decode_width`, up to `prefill_rows`)
+    // covering full-unit body projections and `sliding_strips` when eligible.
+    if route.includes_prefill()
+        && compare_rows > decode_width
+        && prefill_rows > decode_width
+        && batch_widths.iter().all(|&n| n <= decode_width)
+    {
+        arms.push(CompareArm {
+            route_name: "prefill_unit",
+            mode: ExecMode::Prefill,
+            width: compare_rows.min(prefill_rows),
+        });
+    }
+    arms
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PackedPrefillPlan {
+    start_a: usize,
+    len_a: usize,
+    start_b: usize,
+    len_b: usize,
+}
+
+impl PackedPrefillPlan {
+    fn end_a(self) -> usize {
+        self.start_a + self.len_a
+    }
+
+    fn end_b(self) -> usize {
+        self.start_b + self.len_b
+    }
+
+    fn total_rows(self) -> usize {
+        self.len_a + self.len_b
+    }
+}
+
+/// Plan a 2-sequence `prefill_packed` unit covering distinct restored/starting page offsets
+/// (including an unaligned BMS open-page frontier at 63 when eligible), non-contiguous terminal
+/// head gathers, `sliding_strips` when total packed rows exceed `decode_width`, and up to the
+/// full `prefill_rows` (4096) unit. Both members terminate at positions `>= prefix_len` so both
+/// terminal logits can be checked directly against cold `N=1` `n1_row_hashes`.
+fn plan_packed_prefill(
+    prefix_len: usize,
+    total_tokens: usize,
+    prefill_rows: usize,
+) -> Result<PackedPrefillPlan> {
+    let compare_rows = total_tokens
+        .checked_sub(prefix_len)
+        .context("prefix_len exceeds total_tokens")?;
+    ensure!(
+        compare_rows >= 2 && prefill_rows >= 2,
+        "muse-glimmer-golden packed prefill requires compare_rows >= 2 and --prefill-rows >= 2 (got compare_rows={compare_rows}, prefill_rows={prefill_rows})"
+    );
+    let start_a = prefix_len;
+    let start_b = if prefix_len == 0 && compare_rows >= 66 && prefill_rows >= 65 {
+        63
+    } else if compare_rows >= 3 {
+        prefix_len + 1
+    } else {
+        prefix_len
+    };
+    let rem_a = total_tokens - start_a;
+    let rem_b = total_tokens - start_b;
+    let reserve_a = if rem_b >= prefill_rows {
+        (prefill_rows / 4).max(1).min(rem_a)
+    } else {
+        1
+    };
+    let len_b = rem_b.min(prefill_rows - reserve_a);
+    let max_a = (prefill_rows - len_b).min(rem_a);
+    let mut len_a = max_a;
+    if len_a > 1 && start_a + len_a == start_b + len_b {
+        len_a -= 1;
+    }
+    let plan = PackedPrefillPlan {
+        start_a,
+        len_a,
+        start_b,
+        len_b,
+    };
+    ensure!(
+        plan.len_a > 0
+            && plan.len_b > 0
+            && plan.total_rows() <= prefill_rows
+            && plan.end_a() <= total_tokens
+            && plan.end_b() <= total_tokens
+            && plan.end_a() > prefix_len
+            && plan.end_b() > prefix_len,
+        "invalid packed prefill plan {plan:?}"
+    );
+    Ok(plan)
+}
+
+/// Private pages newly allocated by `RefPagePool::fork(source_pages, frontier, seq_pages)`.
+/// `fork_pages[..shared]` are reference-shared complete pages belonging to `source_pages` and
+/// must NEVER be zeroed; only `fork_pages[shared..]` belong exclusively to the fork and may be
+/// zeroed before `copy_rows`.
+fn fork_private_pages<'a>(
+    source_pages: &[u32],
+    fork_pages: &'a [u32],
+    frontier: usize,
+) -> Result<&'a [u32]> {
+    let shared = frontier / PAGE_ROWS as usize;
+    ensure!(
+        shared <= source_pages.len() && shared <= fork_pages.len(),
+        "fork frontier {frontier} ({shared} shared pages) exceeds page tables (source={}, fork={})",
+        source_pages.len(),
+        fork_pages.len(),
+    );
+    ensure!(
+        fork_pages[..shared] == source_pages[..shared],
+        "fork shared prefix pages [..{shared}] do not match source"
+    );
+    let private = &fork_pages[shared..];
+    let shared_set: BTreeSet<u32> = source_pages[..shared].iter().copied().collect();
+    ensure!(
+        private.iter().all(|p| !shared_set.contains(p)),
+        "fork private pages [{shared}..] overlap shared source pages"
+    );
+    Ok(private)
+}
+
+/// Index into cold `N=1` `n1_row_hashes` (recorded over `prefix_len..total_tokens`) for a
+/// continuation position `pos`.
+fn cold_n1_continuation_index(pos: usize, prefix_len: usize) -> Option<usize> {
+    pos.checked_sub(prefix_len)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DecodeGraphCounters {
+    device: i32,
+    captures: u64,
+    hits: u64,
+    launches: u64,
+}
+
+fn snapshot_decode_counters(ids: &[i32]) -> Vec<DecodeGraphCounters> {
+    let stats = decode_graph::device::snapshots();
+    ids.iter()
+        .map(|&device| {
+            let c = stats
+                .iter()
+                .find(|s| s.device == device)
+                .and_then(|s| s.cycles.get(&Cycle::Decode))
+                .copied()
+                .unwrap_or_default();
+            DecodeGraphCounters {
+                device,
+                captures: c.captures,
+                hits: c.hits,
+                launches: c.segments_launched,
+            }
+        })
+        .collect()
+}
+
+fn verify_graph_arm_deltas(
+    route_name: &str,
+    before: &[DecodeGraphCounters],
+    after: &[DecodeGraphCounters],
+    steps: usize,
+    keys_per_rank: usize,
+) -> Result<Vec<DecodeGraphCounters>> {
+    ensure!(
+        before.len() == after.len() && !after.is_empty(),
+        "muse-glimmer-golden {route_name}: missing decode graph telemetry"
+    );
+    let expected = (steps as u64)
+        .checked_mul(keys_per_rank as u64)
+        .context("graph launch count overflow")?;
+    ensure!(
+        expected > 0,
+        "muse-glimmer-golden {route_name}: expected nonzero graph launches"
+    );
+    let mut deltas = Vec::with_capacity(after.len());
+    for (b, a) in before.iter().zip(after) {
+        ensure!(b.device == a.device, "decode graph device order mismatch");
+        let delta = DecodeGraphCounters {
+            device: a.device,
+            captures: a.captures.saturating_sub(b.captures),
+            hits: a.hits.saturating_sub(b.hits),
+            launches: a.launches.saturating_sub(b.launches),
+        };
+        ensure!(
+            delta.launches >= expected,
+            "muse-glimmer-golden {route_name}: device {} executed {} graph launches (expected >= {expected} for {steps} step(s) x {keys_per_rank} key(s)); silent eager fallback is forbidden",
+            delta.device,
+            delta.launches,
+        );
+        if route_name == "decode_graph_replay" {
+            ensure!(
+                delta.hits >= expected,
+                "muse-glimmer-golden {route_name}: device {} recorded {} replay hits (expected >= {expected}); decode graph replay was not exercised",
+                delta.device,
+                delta.hits,
+            );
+        } else {
+            ensure!(
+                delta.captures >= keys_per_rank as u64
+                    && delta.captures.saturating_add(delta.hits) >= expected,
+                "muse-glimmer-golden {route_name}: device {} recorded {} captures + {} hits (expected >= {keys_per_rank} captures and >= {expected} total graph executions)",
+                delta.device,
+                delta.captures,
+                delta.hits,
+            );
+        }
+        deltas.push(delta);
+    }
+    Ok(deltas)
+}
+
+pub fn kv_record_owners(
+    cfg: &Config,
+    world: usize,
+    formats: MuseKvFormats,
+) -> (Vec<golden_kv::Owner>, Vec<golden_kv::Owner>) {
+    let kv_heads = cfg.num_key_value_heads / world;
+    let split = if world == 1 { "whole" } else { "heads" };
+    let full_record = KvRecords::gqa_serving_rows(formats.full, kv_heads, cfg.head_dim);
+    let swa_record = KvRecords::gqa_serving_rows(formats.sliding, kv_heads, cfg.head_dim);
+    let mut target = Vec::new();
+    let mut swa = Vec::new();
+    for rank in 0..world {
+        for (layer, &kind) in cfg.layer_types.iter().enumerate() {
+            match kind {
+                Layer::FullAttention => {
+                    target.push(golden_kv::owner(
+                        rank,
+                        "global_pages",
+                        layer,
+                        split,
+                        full_record,
+                    ));
+                }
+                Layer::SlidingAttention => {
+                    swa.push(golden_kv::owner(rank, "ring", layer, split, swa_record));
+                }
+            }
+        }
+    }
+    (target, swa)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvRegionKind {
+    FullSealedPage { page_index: usize },
+    FullTailRows { page_index: usize, rows: usize },
+    SlidingRingRun { chronological_offset: usize, rows: usize },
+    BmsOpenPageStaging { full_ordinal: usize, rows: usize },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvRegion {
+    pub layer: usize,
+    pub kind: KvRegionKind,
+    pub offset: usize,
+    pub bytes: usize,
+}
+
+/// Exact byte regions of committed KV state for one sequence of length `len` in `(slot, pages)`
+/// on a single rank:
+/// - Every full-attention layer's complete 64-token pages (full `page_bytes`, including BMS
+///   block-mean headers) plus any committed tail rows (`tail_rows * record_bytes`).
+/// - Every sliding-attention layer's visible chronological window (`min(len, sliding_window)` rows)
+///   handling ring wrap-around past `sliding_window` and `ring.rows`.
+/// - Every full-attention layer's BMS open-page BF16 staging rows when BMS is active and
+///   `len % 64 != 0`.
+pub fn kv_regions_for_sequence(
+    cfg: &Config,
+    layout: &KvLayout,
+    slot: usize,
+    pages: &[u32],
+    len: usize,
+) -> Result<Vec<KvRegion>> {
+    let page_rows = PAGE_ROWS as usize;
+    let needed_pages = len.div_ceil(page_rows);
+    ensure!(
+        needed_pages <= pages.len(),
+        "KV sequence length {len} needs {needed_pages} pages, only {} provided",
+        pages.len()
+    );
+    let page_bytes = usize::try_from(layout.page_bytes)?;
+    let record_bytes = usize::try_from(layout.record_bytes)?;
+    let sliding_record_bytes = usize::try_from(layout.sliding_record_bytes)?;
+    let ring_rows = usize::try_from(layout.ring.rows)?;
+    let full_pages = len / page_rows;
+    let tail_rows = len % page_rows;
+    let mut regions = Vec::new();
+    let mut full_ordinal = 0usize;
+    for (layer, &kind) in cfg.layer_types.iter().enumerate() {
+        match kind {
+            Layer::FullAttention => {
+                for p_idx in 0..full_pages {
+                    let phys = pages[p_idx] as usize;
+                    regions.push(KvRegion {
+                        layer,
+                        kind: KvRegionKind::FullSealedPage { page_index: p_idx },
+                        offset: phys
+                            .checked_mul(page_bytes)
+                            .context("full page offset overflow")?,
+                        bytes: page_bytes,
+                    });
+                }
+                if tail_rows > 0 {
+                    let phys = pages[full_pages] as usize;
+                    regions.push(KvRegion {
+                        layer,
+                        kind: KvRegionKind::FullTailRows {
+                            page_index: full_pages,
+                            rows: tail_rows,
+                        },
+                        offset: phys
+                            .checked_mul(page_bytes)
+                            .context("full tail page offset overflow")?,
+                        bytes: tail_rows * record_bytes,
+                    });
+                    if let Some(segment) = layout.open_page {
+                        let slot_bytes = segment.bytes();
+                        let layer_bytes = slot_bytes / segment.layers;
+                        let row_bytes = layer_bytes / page_rows;
+                        let offset = slot
+                            .checked_mul(slot_bytes)
+                            .and_then(|o| o.checked_add(full_ordinal * layer_bytes))
+                            .context("BMS staging offset overflow")?;
+                        regions.push(KvRegion {
+                            layer,
+                            kind: KvRegionKind::BmsOpenPageStaging {
+                                full_ordinal,
+                                rows: tail_rows,
+                            },
+                            offset,
+                            bytes: tail_rows * row_bytes,
+                        });
+                    }
+                }
+                full_ordinal += 1;
+            }
+            Layer::SlidingAttention => {
+                for run in layout.ring.visible(len as u64) {
+                    let row = slot * ring_rows + run.slot as usize;
+                    let bytes = run.rows as usize * sliding_record_bytes;
+                    regions.push(KvRegion {
+                        layer,
+                        kind: KvRegionKind::SlidingRingRun {
+                            chronological_offset: run.offset as usize,
+                            rows: run.rows as usize,
+                        },
+                        offset: row
+                            .checked_mul(sliding_record_bytes)
+                            .context("sliding ring offset overflow")?,
+                        bytes,
+                    });
+                }
+            }
+        }
+    }
+    Ok(regions)
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckHeadersSummary {
+    pub checkpoint_format: &'static str,
+    pub gpus: usize,
+    pub layers: usize,
+    pub full_layers: usize,
+    pub sliding_layers: usize,
+    pub decode_rows: usize,
+    pub prefill_rows: usize,
+    pub full_kv: String,
+    pub swa_kv: String,
+    pub full_record_bytes: u64,
+    pub swa_record_bytes: u64,
+    pub page_bytes: u64,
+    pub ring_rows: u64,
+    pub arena_bytes: Vec<usize>,
+    pub planned_kv_records: serde_json::Value,
+    pub tokens_checked: Option<usize>,
+}
+
+pub fn check_headers(args: &GoldenArgs) -> Result<CheckHeadersSummary> {
+    let (devices, width, prefill, formats) = args.validate_common()?;
+    let world = devices.len();
+    let _ = current_graph_policies(world, args.check_decode_graphs)?;
+    let view = args
+        .attention
+        .selected_view
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(|| args.attention.select(&args.snapshot))?;
+    args.attention.validate_view(&view)?;
+    let checkpoint = Checkpoint::open(&args.snapshot)?;
+    let cfg = &checkpoint.config;
+    let layouts = (0..world)
+        .map(|rank| checkpoint.weights(rank, world))
+        .collect::<Result<Vec<_>>>()?;
+    let is_fitq = !layouts[0].dense.is_empty();
+    let kv = KvLayout::new(cfg, world, formats, width as u64)?;
+    let tokens_checked = if args.tokens.is_some() || args.golden.is_some() {
+        let loaded = load_input(args, cfg)?;
+        ensure!(
+            args.prefix_len < loaded.tokens.len(),
+            "muse-glimmer-golden --prefix-len {} must be < sequence length {}",
+            args.prefix_len,
+            loaded.tokens.len()
+        );
+        if let Some(at) = args.prefix_check_at {
+            ensure!(
+                at > 0 && at < loaded.tokens.len(),
+                "muse-glimmer-golden --prefix-check-at {at} must be in 1..{}",
+                loaded.tokens.len()
+            );
+        }
+        let compare_rows = loaded.tokens.len() - args.prefix_len;
+        let _ = resolved_batch_widths(
+            &args.batch_widths,
+            compare_rows,
+            args.max_batch_width(width),
+            args.needs_batch_widths(),
+        )?;
+        if args.runs_packed() {
+            let _ = plan_packed_prefill(args.prefix_len, loaded.tokens.len(), prefill)?;
+        }
+        Some(loaded.tokens.len())
+    } else {
+        None
+    };
+    let (target, swa) = kv_record_owners(cfg, world, formats);
+    let planned_kv_records = golden_kv::planned(target, swa, Vec::new());
+    let full_layers = cfg
+        .layer_types
+        .iter()
+        .filter(|&&k| k == Layer::FullAttention)
+        .count();
+    let sliding_layers = cfg.num_hidden_layers - full_layers;
+    let arena_bytes: Vec<usize> = layouts.iter().map(|l| l.arena.bytes()).collect();
+    let summary = CheckHeadersSummary {
+        checkpoint_format: if is_fitq { "fitq2-k6" } else { "bf16" },
+        gpus: world,
+        layers: cfg.num_hidden_layers,
+        full_layers,
+        sliding_layers,
+        decode_rows: width,
+        prefill_rows: prefill,
+        full_kv: formats.full.label().to_owned(),
+        swa_kv: formats.sliding.label().to_owned(),
+        full_record_bytes: kv.record_bytes,
+        swa_record_bytes: kv.sliding_record_bytes,
+        page_bytes: kv.page_bytes,
+        ring_rows: kv.ring.rows,
+        arena_bytes,
+        planned_kv_records,
+        tokens_checked,
+    };
+    println!("golden planned kv_records {}", summary.planned_kv_records);
+    println!(
+        "muse-glimmer-golden check-headers OK: format={} gpus={} layers={} (full={} swa={}) decode_rows={} prefill_rows={} gqa_kv={} ({}B/rec, {}B/page) swa_kv={} ({}B/rec, ring={}) arena_bytes={:?}",
+        summary.checkpoint_format,
+        summary.gpus,
+        summary.layers,
+        summary.full_layers,
+        summary.sliding_layers,
+        summary.decode_rows,
+        summary.prefill_rows,
+        summary.full_kv,
+        summary.full_record_bytes,
+        summary.page_bytes,
+        summary.swa_kv,
+        summary.swa_record_bytes,
+        summary.ring_rows,
+        summary.arena_bytes,
+    );
+    Ok(summary)
+}
+
+struct NoMedia;
+impl Media for NoMedia {
+    fn prepare(
+        &self,
+        _: NativeRequest,
+        _: Vec<u32>,
+        _: &Config,
+        _: usize,
+    ) -> Result<(scheduler::Prompt, RequestMedia, Vec<EncodeJob>)> {
+        bail!("muse-glimmer-golden text path does not prepare media requests")
+    }
+    fn validate(&self, _: &[u32], media: &RequestMedia) -> Result<()> {
+        ensure!(
+            media.spans().is_empty(),
+            "muse-glimmer-golden text path requires empty media spans"
+        );
+        Ok(())
+    }
+}
+
+fn zero_slot_kv(
+    handles: &[(Rc<Stream<'_>>, Rc<Kv<'_>>)],
+    cfg: &Config,
+    slot: usize,
+    pages: &[u32],
+) -> Result<()> {
+    for (stream, kv) in handles {
+        stream.drain()?;
+        let d = stream.device;
+        let page_bytes = usize::try_from(kv.layout.page_bytes)?;
+        let sliding_record_bytes = usize::try_from(kv.layout.sliding_record_bytes)?;
+        let ring_slot_bytes = usize::try_from(kv.layout.ring.rows)? * sliding_record_bytes;
+        d.run(|| {
+            for (layer, &kind) in cfg.layer_types.iter().enumerate() {
+                match kind {
+                    Layer::FullAttention => {
+                        for &page in pages {
+                            let buf =
+                                view(kv.layers[layer], page as usize * page_bytes, page_bytes)?;
+                            d.library.cuda_zero_bytes(buf, page_bytes)?;
+                        }
+                    }
+                    Layer::SlidingAttention => {
+                        let buf =
+                            view(kv.layers[layer], slot * ring_slot_bytes, ring_slot_bytes)?;
+                        d.library.cuda_zero_bytes(buf, ring_slot_bytes)?;
+                    }
+                }
+            }
+            if let (Some(staging), Some(segment)) = (&kv.staging, kv.layout.open_page) {
+                let bytes = segment.bytes();
+                let buf = view(staging.buffer, slot * bytes, bytes)?;
+                d.library.cuda_zero_bytes(buf, bytes)?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+struct KvComparison {
+    full_sha256: String,
+    sliding_sha256: String,
+    staging_sha256: String,
+    full_bytes: usize,
+    sliding_bytes: usize,
+    staging_bytes: usize,
+    mismatch: Option<String>,
+}
+
+fn read_region(
+    stream: &Stream<'_>,
+    kv: &Kv<'_>,
+    region: KvRegion,
+    dst: &mut Vec<u8>,
+) -> Result<()> {
+    dst.resize(region.bytes, 0);
+    if region.bytes == 0 {
+        return Ok(());
+    }
+    let buf = match region.kind {
+        KvRegionKind::BmsOpenPageStaging { .. } => {
+            let staging = kv
+                .staging
+                .as_ref()
+                .context("missing Glimmer BMS staging")?;
+            view(staging.buffer, region.offset, region.bytes)?
+        }
+        _ => view(kv.layers[region.layer], region.offset, region.bytes)?,
+    };
+    let d = stream.device;
+    // SAFETY: `copy_d2h` is stream-ordered on the rank's producing stream and `dst` matches `buf.bytes`.
+    d.run(|| unsafe { d.library.copy_d2h(dst, buf, stream.raw) })
+}
+
+fn compare_kv_slots(
+    handles: &[(Rc<Stream<'_>>, Rc<Kv<'_>>)],
+    cfg: &Config,
+    left_slot: usize,
+    left_pages: &[u32],
+    right_slot: usize,
+    right_pages: &[u32],
+    len: usize,
+) -> Result<KvComparison> {
+    let mut full_hash = Sha256::new();
+    let mut sliding_hash = Sha256::new();
+    let mut staging_hash = Sha256::new();
+    let mut full_bytes = 0usize;
+    let mut sliding_bytes = 0usize;
+    let mut staging_bytes = 0usize;
+    let mut mismatch = None;
+    let mut a_buf = Vec::new();
+    let mut b_buf = Vec::new();
+    for (rank, (stream, kv)) in handles.iter().enumerate() {
+        let left = kv_regions_for_sequence(cfg, &kv.layout, left_slot, left_pages, len)?;
+        let right = kv_regions_for_sequence(cfg, &kv.layout, right_slot, right_pages, len)?;
+        ensure!(
+            left.len() == right.len(),
+            "internal KV region count mismatch on rank {rank}"
+        );
+        for (l, r) in left.into_iter().zip(right) {
+            ensure!(
+                l.layer == r.layer && l.kind == r.kind && l.bytes == r.bytes,
+                "internal KV region descriptor mismatch on rank {rank} layer {}",
+                l.layer
+            );
+            read_region(stream, kv, l, &mut a_buf)?;
+            read_region(stream, kv, r, &mut b_buf)?;
+            match l.kind {
+                KvRegionKind::FullSealedPage { .. } | KvRegionKind::FullTailRows { .. } => {
+                    full_hash.update(&b_buf);
+                    full_bytes += b_buf.len();
+                }
+                KvRegionKind::SlidingRingRun { .. } => {
+                    sliding_hash.update(&b_buf);
+                    sliding_bytes += b_buf.len();
+                }
+                KvRegionKind::BmsOpenPageStaging { .. } => {
+                    staging_hash.update(&b_buf);
+                    staging_bytes += b_buf.len();
+                }
+            }
+            if mismatch.is_none() && a_buf != b_buf {
+                let at = a_buf
+                    .iter()
+                    .zip(&b_buf)
+                    .position(|(x, y)| x != y)
+                    .unwrap_or(0);
+                mismatch = Some(format!(
+                    "rank={rank} layer={} kind={:?} byte_offset={at}/{} expected=0x{:02x} actual=0x{:02x}",
+                    l.layer, l.kind, l.bytes, a_buf[at], b_buf[at]
+                ));
+            }
+        }
+    }
+    Ok(KvComparison {
+        full_sha256: format!("{:x}", full_hash.finalize()),
+        sliding_sha256: format!("{:x}", sliding_hash.finalize()),
+        staging_sha256: format!("{:x}", staging_hash.finalize()),
+        full_bytes,
+        sliding_bytes,
+        staging_bytes,
+        mismatch,
+    })
+}
+
+fn prefill_silent(
+    backend: &Glimmer<'_, NoMedia>,
+    placement: &mut Placement,
+    tokens: &[u32],
+    prefill_rows: usize,
+    pool: &RefPagePool,
+) -> Result<()> {
+    for chunk in tokens.chunks(prefill_rows) {
+        backend.prefill_device(placement, chunk, 0, pool)?;
+    }
+    Ok(())
+}
+
+fn step_sequence(
+    backend: &Glimmer<'_, NoMedia>,
+    placement: &mut Placement,
+    tokens: &[u32],
+    mode: ExecMode,
+    chunk: usize,
+    pool: &RefPagePool,
+    mut on_row: impl FnMut(usize, &[f32]) -> Result<()>,
+) -> Result<usize> {
+    let bms = backend.bms_sealer().is_some();
+    let geometry = backend.geometry();
+    let decode_width = geometry.decode_rows;
+    let vocab = geometry.vocab_size;
+    let mut offset = 0usize;
+    let mut steps = 0usize;
+    while offset < tokens.len() {
+        let before = placement.len;
+        let mut take = chunk.min(tokens.len() - offset);
+        if bms && !matches!(mode, ExecMode::Prefill) {
+            let room = KV_BMS_SEAL_ROWS - (before % KV_BMS_SEAL_ROWS);
+            take = take.min(room);
+        }
+        let slice = &tokens[offset..offset + take];
+        let logit_rows = match mode {
+            ExecMode::Prefill => take.min(decode_width),
+            ExecMode::DecodeEager | ExecMode::DecodeGraph => take,
+        };
+        let logits = match mode {
+            ExecMode::Prefill => backend
+                .prefill_device(placement, slice, logit_rows, pool)?
+                .context("missing prefill logits")?,
+            ExecMode::DecodeEager => backend
+                .score_device(&mut [(placement, slice)], pool)?
+                .context("missing eager decode logits")?,
+            ExecMode::DecodeGraph => backend
+                .verify_device(&mut [(placement, slice)], false, pool)?
+                .context("missing graphed decode logits")?,
+        };
+        if !matches!(mode, ExecMode::Prefill) {
+            if let Some(sealer) = backend.bms_sealer() {
+                let seals = commit_seals(
+                    i32::try_from(placement.slot)?,
+                    &placement.pages,
+                    PAGE_ROWS as usize,
+                    before,
+                    placement.len,
+                )?;
+                seal_commits(sealer, &seals)?;
+            }
+        }
+        let host = logits.to_host(backend.library())?;
+        ensure!(
+            host.len() == logit_rows * vocab,
+            "unexpected logits length {} (expected {})",
+            host.len(),
+            logit_rows * vocab
+        );
+        let first_logit_rel = offset + (take - logit_rows);
+        for r in 0..logit_rows {
+            let row = &host[r * vocab..(r + 1) * vocab];
+            ensure!(
+                row.iter().all(|v| v.is_finite()),
+                "non-finite logit at position {}",
+                before + (take - logit_rows) + r
+            );
+            on_row(first_logit_rel + r, row)?;
+        }
+        steps += 1;
+        offset += take;
+    }
+    Ok(steps)
+}
+
+fn row_sha256(row: &[f32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    for v in row {
+        h.update(v.to_le_bytes());
+    }
+    h.finalize().into()
+}
+
+fn row_argmax(row: &[f32]) -> usize {
+    row.iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+        .map(|(idx, _)| idx)
+        .unwrap_or(0)
+}
+
+fn write_f32_row(writer: &mut BufWriter<File>, row: &[f32]) -> Result<()> {
+    for v in row {
+        writer.write_all(&v.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+pub async fn run(args: GoldenArgs) -> Result<()> {
+    tokio::task::spawn_blocking(move || run_blocking(args)).await?
+}
+
+fn run_blocking(args: GoldenArgs) -> Result<()> {
+    if args.check_headers {
+        check_headers(&args)?;
+        return Ok(());
+    }
+    let (ids, width, prefill, formats) = args.validate_common()?;
+    let world = ids.len();
+    let policies = current_graph_policies(world, args.check_decode_graphs)?;
+    let native_lib = args
+        .native_lib
+        .as_ref()
+        .context("muse-glimmer-golden requires --native-lib (or CUTEAFD_NATIVE_LIB)")?;
+    let view = args
+        .attention
+        .selected_view
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(|| args.attention.select(&args.snapshot))?;
+    args.attention.validate_view(&view)?;
+    crate::cli::publish_core_view(&view);
+
+    let checkpoint = Checkpoint::open(&args.snapshot)?;
+    let cfg = Rc::new(checkpoint.config.clone());
+    let loaded = load_input(&args, &cfg)?;
+    let tokens = &loaded.tokens;
+    let total_tokens = tokens.len();
+    ensure!(
+        args.prefix_len < total_tokens,
+        "muse-glimmer-golden --prefix-len {} must be < sequence length {total_tokens}",
+        args.prefix_len
+    );
+    if let Some(at) = args.prefix_check_at {
+        ensure!(
+            at > 0 && at < total_tokens,
+            "muse-glimmer-golden --prefix-check-at {at} must be in 1..{total_tokens}"
+        );
+    }
+    let compare_rows = total_tokens - args.prefix_len;
+    let batch_widths = resolved_batch_widths(
+        &args.batch_widths,
+        compare_rows,
+        args.max_batch_width(width),
+        args.needs_batch_widths(),
+    )?;
+    let packed_plan = if args.runs_packed() {
+        Some(plan_packed_prefill(args.prefix_len, total_tokens, prefill)?)
+    } else {
+        None
+    };
+    let layouts = (0..world)
+        .map(|rank| checkpoint.weights(rank, world))
+        .collect::<Result<Vec<_>>>()?;
+
+    // SAFETY: operator-selected native ABI; outlives all device buffers, streams, and graphs.
+    let lib = unsafe { NativeLibrary::load(native_lib)? };
+    lib.cuda_set_device(ids[0])?;
+    let devices: Vec<Device<'_>> = ids.iter().map(|&id| Device { library: &lib, id }).collect();
+    let programs = devices
+        .iter()
+        .map(|d| {
+            d.run(|| {
+                lib.programs()?
+                    .with_manifest_for_sms(&args.manifest, lib.sm_count()? as usize)
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut projections = Vec::with_capacity(world);
+    for (rank, d) in devices.iter().enumerate() {
+        let proj = d.run(|| {
+            if !layouts[rank].dense.is_empty() {
+                programs[rank].load_matching(|s| s.contains("fitq_q4k6"))?;
+            }
+            ExactProjections::load(&programs[rank], &layouts[rank], width, prefill)
+        })?;
+        projections.push(Some(proj));
+    }
+    if world == 2 {
+        for (rank, d) in devices.iter().enumerate() {
+            d.run(|| {
+                lib.cuda_enable_peer(ids[1 - rank])?;
+                lib.peer_exchange_initialize()
+            })?;
+        }
+    }
+
+    let seq_pages = total_tokens.div_ceil(PAGE_ROWS as usize);
+    let slots = if args.prefix_check_at.is_some() || packed_plan.is_some() {
+        3
+    } else {
+        2
+    };
+    let total_pages = seq_pages * slots;
+    let context = total_tokens
+        .max(cfg.sliding_window + width)
+        .min(cfg.max_position_embeddings);
+    let arenas = devices
+        .iter()
+        .zip(&layouts)
+        .map(|(&d, l)| {
+            DeviceWeightArena::new(d, l.arena.clone(), ArenaTag::weights("glimmer/target"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut ranks = Vec::with_capacity(world);
+    for (rank, &device) in devices.iter().enumerate() {
+        let weights = device.run(|| {
+            Weights::mount(
+                device,
+                &checkpoint,
+                &layouts[rank],
+                &arenas[rank],
+                &programs[rank],
+                projections[rank]
+                    .take()
+                    .context("missing Glimmer projection inventory")?,
+                width.max(prefill),
+            )
+        })?;
+        let kv = Kv::new(device, &cfg, world, formats, width, total_pages, slots)?;
+        let r = Rank::new(
+            device,
+            cfg.clone(),
+            Rc::new(kv),
+            Rc::new(weights),
+            rank,
+            world,
+            context,
+            policies[rank].bytes,
+            prefill,
+        )?;
+        decode_graph::device::set_reserve_policy(device.id, policies[rank])?;
+        ranks.push(r);
+    }
+
+    // Clone handles before moving `ranks` into `Engine` / `Glimmer`, and drop them inside a
+    // nested block before `backend` drops so `Rank`'s stream-first drop order is preserved.
+    let kv_handles: Vec<(Rc<Stream<'_>>, Rc<Kv<'_>>)> = ranks
+        .iter()
+        .map(|r| (r.stream.clone(), r.kv.clone()))
+        .collect();
+    lib.cuda_set_device(ids[0])?;
+    let mut engine = Engine::new(ranks)?;
+    engine.prewarm(args.check_decode_graphs)?;
+    let graphs_prewarmed = args.check_decode_graphs && decode_graph::prewarm_enabled();
+    if graphs_prewarmed {
+        let resident_keys = engine.require_decode_graphs_resident()?;
+        println!(
+            "muse-glimmer-golden decode graphs prewarmed and resident on {world} rank(s) ({resident_keys} key(s)/rank)"
+        );
+    }
+    let marks = if args.prefix_check_at.is_some() { 2 } else { 0 };
+    let backend = Glimmer::new(
+        engine,
+        NoMedia,
+        marks,
+        context,
+        prefill,
+        PackingMode::Unrestricted,
+    );
+
+    let result = {
+        let vocab = cfg.vocab_size;
+        let (target, swa) = kv_record_owners(&cfg, world, formats);
+        let kv_records = golden_kv::records(target, swa, Vec::new());
+        golden_kv::emit(&kv_records, vocab)?;
+
+        let logits_dir = args.save_logits.as_deref().or(args.dump_dir.as_deref());
+        let mut logits_writer = if let Some(dir) = logits_dir {
+            std::fs::create_dir_all(dir)?;
+            golden_kv::save(dir, &kv_records, vocab)?;
+            Some(BufWriter::new(File::create(dir.join("logits.bin"))?))
+        } else {
+            None
+        };
+
+        // Slot 0 holds the cold `N=1` reference state for the entire run so every arm, packed
+        // prefill unit, and prefix-restore continuation can verify against unshared cold `N=1`.
+        let mut pool = RefPagePool::new(total_pages, PAGE_ROWS as usize);
+        let pages_n1 = pool.alloc(seq_pages)?;
+        zero_slot_kv(&kv_handles, &cfg, 0, &pages_n1)?;
+
+        // Arm 0: serial N=1 reference in slot 0.
+        let mut p_n1 = Placement {
+            slot: 0,
+            pages: pages_n1.clone(),
+            len: 0,
+            media: None,
+        };
+        if args.prefix_len > 0 {
+            prefill_silent(&backend, &mut p_n1, &tokens[..args.prefix_len], prefill, &pool)?;
+        }
+        let keep_exact = compare_rows <= EXACT_DETAIL_ROW_LIMIT;
+        let mut n1_row_hashes = Vec::with_capacity(compare_rows);
+        let mut n1_argmax = Vec::with_capacity(compare_rows);
+        let mut n1_exact: Option<Vec<f32>> =
+            keep_exact.then(|| Vec::with_capacity(compare_rows * vocab));
+        let mut n1_overall = Sha256::new();
+
+        // Optional reference scoring state (only when --nll is set).
+        let raw_ref = match &loaded.reference {
+            ReferenceSource::RawLogits { path, rows, vocab } if args.nll => {
+                ReferenceRows::open(path, *rows, *vocab, false)?
+            }
+            ReferenceSource::WindowSet {
+                logits_path,
+                positions,
+                vocab,
+                ..
+            } if args.nll => ReferenceRows::open(logits_path, positions.len(), *vocab, false)?,
+            _ => None,
+        };
+        let mut raw_metrics = RowMetrics::default();
+        let mut published_slices: Vec<(usize, Vec<f32>)> = Vec::new();
+        let published_positions: BTreeSet<usize> = match &loaded.reference {
+            ReferenceSource::PublishedWindow(win) if args.nll => {
+                win.positions.iter().map(|p| p.pos).collect()
+            }
+            _ => Default::default(),
+        };
+
+        step_sequence(
+            &backend,
+            &mut p_n1,
+            &tokens[args.prefix_len..],
+            ExecMode::DecodeEager,
+            1,
+            &pool,
+            |rel_row, row| {
+                let pos = args.prefix_len + rel_row;
+                n1_row_hashes.push(row_sha256(row));
+                n1_argmax.push(row_argmax(row));
+                for v in row {
+                    n1_overall.update(v.to_le_bytes());
+                }
+                if let Some(exact) = &mut n1_exact {
+                    exact.extend_from_slice(row);
+                }
+                if let Some(writer) = &mut logits_writer {
+                    write_f32_row(writer, row)?;
+                }
+                if args.nll {
+                    match &loaded.reference {
+                        ReferenceSource::RawLogits { .. } => {
+                            let theirs = raw_ref.as_ref().map(|r| r.row(pos)).transpose()?;
+                            let next = tokens.get(pos + 1).copied();
+                            raw_metrics.push(row, theirs.as_deref(), next)?;
+                        }
+                        ReferenceSource::WindowSet {
+                            positions, roles, ..
+                        } => {
+                            let target_pos = pos + 1;
+                            if let Some(idx) = positions.iter().position(|&p| p == target_pos) {
+                                if roles.is_empty()
+                                    || roles.get(target_pos).map(String::as_str) == Some("gen")
+                                {
+                                    let theirs =
+                                        raw_ref.as_ref().map(|r| r.row(idx)).transpose()?;
+                                    raw_metrics.push(
+                                        row,
+                                        theirs.as_deref(),
+                                        tokens.get(target_pos).copied(),
+                                    )?;
+                                }
+                            }
+                        }
+                        ReferenceSource::PublishedWindow(_) => {
+                            if published_positions.contains(&(pos + 1)) {
+                                published_slices.push((pos + 1, row.to_vec()));
+                            }
+                        }
+                        ReferenceSource::None => {
+                            raw_metrics.push(row, None, tokens.get(pos + 1).copied())?;
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        if let Some(mut writer) = logits_writer {
+            writer.flush()?;
+        }
+        let n1_digest = format!("{:x}", n1_overall.finalize());
+        println!(
+            "muse-glimmer-golden logits digest={n1_digest} rows={compare_rows} prefix={} total={} vocab={vocab} gpus={world} decode_rows={width} prefill_rows={prefill} gqa_kv={} swa_kv={}",
+            args.prefix_len,
+            total_tokens,
+            formats.full.label(),
+            formats.sliding.label(),
+        );
+
+        let compare_arms = plan_compare_arms(
+            args.route,
+            &batch_widths,
+            compare_rows,
+            width,
+            prefill,
+            args.check_decode_graphs,
+            graphs_prewarmed,
+        );
+        let mut arms_summary = Vec::new();
+        if !compare_arms.is_empty() {
+            let pages_n = pool.alloc(seq_pages)?;
+            for arm in compare_arms {
+                let route_name = arm.route_name;
+                let mode = arm.mode;
+                let n = arm.width;
+                zero_slot_kv(&kv_handles, &cfg, 1, &pages_n)?;
+                let mut p_n = Placement {
+                    slot: 1,
+                    pages: pages_n.clone(),
+                    len: 0,
+                    media: None,
+                };
+                if args.prefix_len > 0 {
+                    prefill_silent(&backend, &mut p_n, &tokens[..args.prefix_len], prefill, &pool)?;
+                }
+                let before_graphs = matches!(mode, ExecMode::DecodeGraph)
+                    .then(|| snapshot_decode_counters(&ids));
+                let mut arm_overall = Sha256::new();
+                let mut checked_rows = 0usize;
+                let mut diff_rows = 0usize;
+                let mut first_diff_rows = Vec::new();
+                let mut first_diff_detail: Option<String> = None;
+                let mut max_abs = 0.0f32;
+                let mut argmax_diffs = 0usize;
+
+                let steps = step_sequence(
+                    &backend,
+                    &mut p_n,
+                    &tokens[args.prefix_len..],
+                    mode,
+                    n,
+                    &pool,
+                    |rel_row, row| {
+                        checked_rows += 1;
+                        for v in row {
+                            arm_overall.update(v.to_le_bytes());
+                        }
+                        let h = row_sha256(row);
+                        if h != n1_row_hashes[rel_row] {
+                            diff_rows += 1;
+                            if first_diff_rows.len() < 8 {
+                                first_diff_rows.push(args.prefix_len + rel_row);
+                            }
+                            if row_argmax(row) != n1_argmax[rel_row] {
+                                argmax_diffs += 1;
+                            }
+                            if let Some(exact) = &n1_exact {
+                                let base = &exact[rel_row * vocab..(rel_row + 1) * vocab];
+                                for (col, (&a, &b)) in base.iter().zip(row).enumerate() {
+                                    let diff = (a - b).abs();
+                                    if diff > max_abs {
+                                        max_abs = diff;
+                                    }
+                                    if first_diff_detail.is_none() && a.to_bits() != b.to_bits() {
+                                        first_diff_detail = Some(format!(
+                                            "pos={} col={col} n1={a} (0x{:08x}) actual={b} (0x{:08x})",
+                                            args.prefix_len + rel_row,
+                                            a.to_bits(),
+                                            b.to_bits()
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
+                let graph_deltas = if let Some(before) = before_graphs {
+                    backend.finish_and_observe()?;
+                    let resident_keys = backend.require_decode_graphs_resident()?;
+                    let after = snapshot_decode_counters(&ids);
+                    let deltas = verify_graph_arm_deltas(
+                        route_name,
+                        &before,
+                        &after,
+                        steps,
+                        resident_keys,
+                    )?;
+                    Some((resident_keys, deltas))
+                } else {
+                    None
+                };
+                let arm_digest = format!("{:x}", arm_overall.finalize());
+                let kv_cmp = if args.check_kv {
+                    Some(compare_kv_slots(
+                        &kv_handles,
+                        &cfg,
+                        0,
+                        &pages_n1,
+                        1,
+                        &pages_n,
+                        total_tokens,
+                    )?)
+                } else {
+                    None
+                };
+                let full_digest_match = checked_rows < compare_rows || arm_digest == n1_digest;
+                let logits_exact = checked_rows > 0 && diff_rows == 0 && full_digest_match;
+                let kv_exact = kv_cmp.as_ref().is_none_or(|c| c.mismatch.is_none());
+                let graph_note = match &graph_deltas {
+                    None => String::new(),
+                    Some((keys, deltas)) => {
+                        let launches: u64 = deltas.iter().map(|d| d.launches).sum();
+                        let hits: u64 = deltas.iter().map(|d| d.hits).sum();
+                        let captures: u64 = deltas.iter().map(|d| d.captures).sum();
+                        format!(" graphs(keys={keys}/rank captures={captures} hits={hits} launches={launches})")
+                    }
+                };
+                println!(
+                    "muse-glimmer-golden N=1 vs {route_name}(N={n}): logits {} (checked={checked_rows}/{compare_rows}, diff_rows={diff_rows}, argmax_diffs={argmax_diffs}, digest={arm_digest}) kv {}{graph_note}",
+                    if logits_exact { "byte-identical" } else { "DIFFERS" },
+                    match &kv_cmp {
+                        None => "skipped".to_owned(),
+                        Some(c) if c.mismatch.is_none() => format!(
+                            "byte-identical (full={}B sha={} swa={}B sha={} staging={}B)",
+                            c.full_bytes,
+                            &c.full_sha256[..12],
+                            c.sliding_bytes,
+                            &c.sliding_sha256[..12],
+                            c.staging_bytes,
+                        ),
+                        Some(c) => format!("DIFFERS ({})", c.mismatch.as_deref().unwrap_or("")),
+                    }
+                );
+                ensure!(
+                    logits_exact,
+                    "muse-glimmer-golden N=1 vs {route_name}(N={n}) logits mismatch: {diff_rows}/{checked_rows} checked rows differ (first={first_diff_rows:?}, max_abs={max_abs:.6e}, detail={first_diff_detail:?})"
+                );
+                if let Some(c) = &kv_cmp {
+                    ensure!(
+                        kv_exact,
+                        "muse-glimmer-golden N=1 vs {route_name}(N={n}) KV byte mismatch: {}",
+                        c.mismatch.as_deref().unwrap_or("unknown")
+                    );
+                }
+                arms_summary.push(serde_json::json!({
+                    "route": route_name,
+                    "batch_width": n,
+                    "steps": steps,
+                    "checked_rows": checked_rows,
+                    "logits_byte_identical": logits_exact,
+                    "logits_sha256": arm_digest,
+                    "kv_checked": args.check_kv,
+                    "kv_byte_identical": kv_exact,
+                    "kv_full_sha256": kv_cmp.as_ref().map(|c| c.full_sha256.as_str()),
+                    "kv_sliding_sha256": kv_cmp.as_ref().map(|c| c.sliding_sha256.as_str()),
+                    "kv_staging_sha256": kv_cmp.as_ref().map(|c| c.staging_sha256.as_str()),
+                    "decode_graphs": graph_deltas.as_ref().map(|(keys, deltas)| serde_json::json!({
+                        "resident_keys_per_rank": keys,
+                        "devices": deltas.iter().map(|d| serde_json::json!({
+                            "device": d.device,
+                            "captures": d.captures,
+                            "hits": d.hits,
+                            "launches": d.launches,
+                        })).collect::<Vec<_>>(),
+                    })),
+                }));
+            }
+            pool.release(&pages_n);
+        }
+
+        // Optional 2-sequence `prefill_packed` check covering multi-member packed units up to
+        // `prefill_rows` (4096), distinct starting/restored page offsets, `sliding_strips`,
+        // BMS per-slot `page_pieces`, and non-contiguous head gathers.
+        let mut packed_summary = serde_json::Value::Null;
+        if let Some(plan) = packed_plan {
+            let pages_a = pool.alloc(seq_pages)?;
+            let pages_b = pool.alloc(seq_pages)?;
+            zero_slot_kv(&kv_handles, &cfg, 1, &pages_a)?;
+            zero_slot_kv(&kv_handles, &cfg, 2, &pages_b)?;
+            let mut p_a = Placement {
+                slot: 1,
+                pages: pages_a,
+                len: 0,
+                media: None,
+            };
+            let mut p_b = Placement {
+                slot: 2,
+                pages: pages_b,
+                len: 0,
+                media: None,
+            };
+            if plan.start_a > 0 {
+                prefill_silent(&backend, &mut p_a, &tokens[..plan.start_a], prefill, &pool)?;
+            }
+            if plan.start_b > 0 {
+                prefill_silent(&backend, &mut p_b, &tokens[..plan.start_b], prefill, &pool)?;
+            }
+            let expected_pos = [plan.end_a() - 1, plan.end_b() - 1];
+            let mut member_hashes: [Option<[u8; 32]>; 2] = [None, None];
+            let (mut draft_a, mut draft_b) = (NoDraft, NoDraft);
+            let mut seqs = [
+                scheduler::PrefillSeq {
+                    placement: &mut p_a,
+                    tokens: &tokens[plan.start_a..plan.end_a()],
+                    start: plan.start_a,
+                    next: tokens.get(plan.end_a()).copied(),
+                    draft: &mut draft_a,
+                    neural: false,
+                },
+                scheduler::PrefillSeq {
+                    placement: &mut p_b,
+                    tokens: &tokens[plan.start_b..plan.end_b()],
+                    start: plan.start_b,
+                    next: tokens.get(plan.end_b()).copied(),
+                    draft: &mut draft_b,
+                    neural: false,
+                },
+            ];
+            let outcomes = backend.prefill_packed(&mut seqs, &pool, &mut |idx, logits| {
+                let res = (|| -> Result<()> {
+                    ensure!(idx < 2, "unexpected packed member index {idx}");
+                    let host = logits.to_host(backend.library())?;
+                    ensure!(
+                        host.len() == vocab,
+                        "unexpected packed member {idx} logits length {} (expected {vocab})",
+                        host.len()
+                    );
+                    ensure!(
+                        host.iter().all(|v| v.is_finite()),
+                        "non-finite logit in packed member {idx} at position {}",
+                        expected_pos[idx]
+                    );
+                    member_hashes[idx] = Some(row_sha256(&host));
+                    Ok(())
+                })();
+                Ok(res)
+            })?;
+            ensure!(
+                outcomes.len() == 2,
+                "unexpected packed prefill outcome count {}",
+                outcomes.len()
+            );
+            for (idx, outcome) in outcomes.into_iter().enumerate() {
+                outcome.with_context(|| format!("packed prefill member {idx}"))?;
+                let actual = member_hashes[idx]
+                    .with_context(|| format!("missing packed prefill member {idx} logits"))?;
+                let cold_idx = cold_n1_continuation_index(expected_pos[idx], args.prefix_len)
+                    .context("packed member terminal position before prefix_len")?;
+                ensure!(
+                    actual == n1_row_hashes[cold_idx],
+                    "muse-glimmer-golden prefill_packed member {idx} terminal logit mismatch at pos {}",
+                    expected_pos[idx]
+                );
+            }
+            ensure!(
+                p_a.len == plan.end_a() && p_b.len == plan.end_b(),
+                "packed prefill frontier mismatch: a={} (expected {}), b={} (expected {})",
+                p_a.len,
+                plan.end_a(),
+                p_b.len,
+                plan.end_b(),
+            );
+            if plan.end_b() < total_tokens {
+                prefill_silent(
+                    &backend,
+                    &mut p_b,
+                    &tokens[plan.end_b()..total_tokens],
+                    prefill,
+                    &pool,
+                )?;
+            }
+            let packed_kv = if args.check_kv {
+                let cmp = compare_kv_slots(
+                    &kv_handles,
+                    &cfg,
+                    0,
+                    &pages_n1,
+                    2,
+                    &p_b.pages,
+                    total_tokens,
+                )?;
+                ensure!(
+                    cmp.mismatch.is_none(),
+                    "muse-glimmer-golden prefill_packed KV byte mismatch vs cold N=1: {}",
+                    cmp.mismatch.as_deref().unwrap_or("unknown")
+                );
+                Some(cmp)
+            } else {
+                None
+            };
+            println!(
+                "muse-glimmer-golden N=1 vs prefill_packed(a={}..{}, b={}..{}, total_rows={}): terminal logits byte-identical, kv {}",
+                plan.start_a,
+                plan.end_a(),
+                plan.start_b,
+                plan.end_b(),
+                plan.total_rows(),
+                if packed_kv.is_some() {
+                    "byte-identical"
+                } else {
+                    "skipped"
+                },
+            );
+            packed_summary = serde_json::json!({
+                "member_a": [plan.start_a, plan.end_a()],
+                "member_b": [plan.start_b, plan.end_b()],
+                "total_rows": plan.total_rows(),
+                "terminal_logits_byte_identical": true,
+                "kv_checked": args.check_kv,
+                "kv_byte_identical": packed_kv.as_ref().is_none_or(|c| c.mismatch.is_none()),
+            });
+            pool.release(&p_a.pages);
+            pool.release(&p_b.pages);
+        }
+
+        // Optional exact prefix-restore check at `--prefix-check-at P`.
+        // Uses slot 1 (`source`) and slot 2 (`restored`) while keeping cold `N=1` slot 0 intact so
+        // continuation logits and final KV bytes are verified directly against unshared cold `N=1`.
+        let mut prefix_summary = serde_json::Value::Null;
+        if let Some(at) = args.prefix_check_at {
+            #[derive(clap::Parser)]
+            struct PrefixCli {
+                #[command(flatten)]
+                prefix: PrefixArgs,
+            }
+            let prefix_args = <PrefixCli as clap::Parser>::try_parse_from([
+                "muse-glimmer-golden",
+                "--prefix-cache-entries",
+                "2",
+                "--prefix-cache-min-tokens",
+                "1",
+                "--prefix-cache-mark-mib",
+                "0",
+                "--host-cache-bytes",
+                "0",
+            ])?
+            .prefix;
+            let (family, _cache) = backend.prefix_cache(&prefix_args, 1)?;
+            let source_pages = pool.alloc(seq_pages)?;
+            zero_slot_kv(&kv_handles, &cfg, 1, &source_pages)?;
+            let mut source = Placement {
+                slot: 1,
+                pages: source_pages,
+                len: 0,
+                media: None,
+            };
+            prefill_silent(&backend, &mut source, &tokens[..at], prefill, &pool)?;
+            for (stream, _) in &kv_handles {
+                stream.drain()?;
+            }
+            family
+                .capture(MarkSlot(0), &source, at)
+                .map_err(anyhow::Error::from_boxed)?;
+            family.drain().map_err(anyhow::Error::from_boxed)?;
+            let fork = pool.fork(&source.pages, at, seq_pages)?;
+            let private_page_count = {
+                let private_pages = fork_private_pages(&source.pages, &fork.pages, at)?;
+                // Zero ONLY the newly allocated private pages `fork.pages[shared..]` and slot 2's
+                // ring/staging BEFORE `copy_rows`; never touch `fork.pages[..shared]` (shared with source).
+                zero_slot_kv(&kv_handles, &cfg, 2, private_pages)?;
+                private_pages.len()
+            };
+            let copied_tail_rows = if let Some(copy) = fork.copy {
+                let n = copy.rows;
+                family.copy_rows(copy).map_err(anyhow::Error::from_boxed)?;
+                family.drain().map_err(anyhow::Error::from_boxed)?;
+                n
+            } else {
+                0
+            };
+            let mut restored = Placement {
+                slot: 2,
+                pages: fork.pages,
+                len: 0,
+                media: None,
+            };
+            family
+                .restore(Some(MarkSlot(0)), &mut restored, at)
+                .map_err(anyhow::Error::from_boxed)?;
+            family.drain().map_err(anyhow::Error::from_boxed)?;
+
+            let at_kv = compare_kv_slots(
+                &kv_handles,
+                &cfg,
+                1,
+                &source.pages,
+                2,
+                &restored.pages,
+                at,
+            )?;
+            ensure!(
+                at_kv.mismatch.is_none(),
+                "muse-glimmer-golden resume at {at}: restored KV state differs: {}",
+                at_kv.mismatch.as_deref().unwrap_or("unknown")
+            );
+            let cont_chunk = batch_widths
+                .first()
+                .copied()
+                .unwrap_or(width)
+                .min(width)
+                .max(1);
+            let mut src_hashes = Vec::with_capacity(total_tokens - at);
+            let mut src_overall = Sha256::new();
+            let mut src_cold_diffs = 0usize;
+            step_sequence(
+                &backend,
+                &mut source,
+                &tokens[at..],
+                ExecMode::DecodeEager,
+                cont_chunk,
+                &pool,
+                |rel, row| {
+                    let h = row_sha256(row);
+                    src_hashes.push(h);
+                    for v in row {
+                        src_overall.update(v.to_le_bytes());
+                    }
+                    if let Some(cold_idx) = cold_n1_continuation_index(at + rel, args.prefix_len) {
+                        if h != n1_row_hashes[cold_idx] {
+                            src_cold_diffs += 1;
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            let mut res_src_diffs = 0usize;
+            let mut res_cold_diffs = 0usize;
+            let mut cold_n1_checked_rows = 0usize;
+            let mut res_overall = Sha256::new();
+            step_sequence(
+                &backend,
+                &mut restored,
+                &tokens[at..],
+                ExecMode::DecodeEager,
+                cont_chunk,
+                &pool,
+                |rel, row| {
+                    let h = row_sha256(row);
+                    for v in row {
+                        res_overall.update(v.to_le_bytes());
+                    }
+                    if h != src_hashes[rel] {
+                        res_src_diffs += 1;
+                    }
+                    if let Some(cold_idx) = cold_n1_continuation_index(at + rel, args.prefix_len) {
+                        cold_n1_checked_rows += 1;
+                        if h != n1_row_hashes[cold_idx] {
+                            res_cold_diffs += 1;
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            let end_kv_src = compare_kv_slots(
+                &kv_handles,
+                &cfg,
+                1,
+                &source.pages,
+                2,
+                &restored.pages,
+                total_tokens,
+            )?;
+            let end_kv_cold = if args.check_kv {
+                Some(compare_kv_slots(
+                    &kv_handles,
+                    &cfg,
+                    0,
+                    &pages_n1,
+                    2,
+                    &restored.pages,
+                    total_tokens,
+                )?)
+            } else {
+                None
+            };
+            ensure!(
+                cold_n1_checked_rows > 0
+                    && src_cold_diffs == 0
+                    && res_cold_diffs == 0
+                    && res_src_diffs == 0
+                    && end_kv_src.mismatch.is_none()
+                    && end_kv_cold.as_ref().is_none_or(|c| c.mismatch.is_none()),
+                "muse-glimmer-golden resume at {at}: continuation mismatch (cold_n1_checked={cold_n1_checked_rows}, src_vs_cold_diffs={src_cold_diffs}, res_vs_cold_diffs={res_cold_diffs}, res_vs_src_diffs={res_src_diffs}, kv_vs_src={:?}, kv_vs_cold={:?})",
+                end_kv_src.mismatch,
+                end_kv_cold.as_ref().and_then(|c| c.mismatch.as_deref()),
+            );
+            let cont_digest = format!("{:x}", res_overall.finalize());
+            println!(
+                "muse-glimmer-golden resume at {at} of {total_tokens} (copied_tail={copied_tail_rows}, chunk={cont_chunk}, cold_n1_rows={cold_n1_checked_rows}): state byte-identical, continuation logits and final KV byte-identical vs warm source and cold N=1 (digest={cont_digest})"
+            );
+            prefix_summary = serde_json::json!({
+                "frontier": at,
+                "shared_pages": at / PAGE_ROWS as usize,
+                "private_pages": private_page_count,
+                "copied_tail_rows": copied_tail_rows,
+                "continuation_rows": total_tokens - at,
+                "cold_n1_checked_rows": cold_n1_checked_rows,
+                "state_byte_identical": true,
+                "continuation_logits_byte_identical": true,
+                "cold_n1_logits_byte_identical": true,
+                "cold_n1_kv_byte_identical": end_kv_cold.as_ref().is_none_or(|c| c.mismatch.is_none()),
+                "continuation_digest": cont_digest,
+            });
+            pool.release(&restored.pages);
+            pool.release(&source.pages);
+        }
+        pool.release(&pages_n1);
+
+        // Optional reference scoring report.
+        let mut nll_summary = serde_json::Value::Null;
+        if args.nll {
+            match &loaded.reference {
+                ReferenceSource::PublishedWindow(win) => {
+                    let score = score_window_direct_tail(win, &published_slices, vocab);
+                    let gen_score = cuteafd_bench::reference::Fidelity::from_records(
+                        score
+                            .records
+                            .iter()
+                            .filter(|r| r.role == "gen")
+                            .cloned()
+                            .collect(),
+                    );
+                    let gen_rows = gen_score.records.len();
+                    let top1 = if gen_rows > 0 { gen_score.top1 } else { 0.0 };
+                    println!(
+                        "muse-glimmer-golden window={} generated_rows={gen_rows}: mean NLL={:.6} (ref {:.6}) mean KL={:.6} top-1={:.2}%",
+                        win.id,
+                        gen_score.nll,
+                        gen_score.ref_nll,
+                        gen_score.kl,
+                        top1 * 100.0,
+                    );
+                    nll_summary = serde_json::json!({
+                        "window": win.id,
+                        "generated_rows": gen_rows,
+                        "mean_nll": gen_score.nll,
+                        "reference_nll": gen_score.ref_nll,
+                        "mean_kl": gen_score.kl,
+                        "top1": top1,
+                    });
+                }
+                ReferenceSource::RawLogits { .. } => {
+                    println!("{}", raw_metrics.context_only_line("muse-glimmer-golden"));
+                    let scored = raw_metrics.scored.max(1) as f64;
+                    nll_summary = serde_json::json!({
+                        "context_only": true,
+                        "rows": raw_metrics.rows,
+                        "scored": raw_metrics.scored,
+                        "mean_nll": raw_metrics.nll / scored,
+                        "reference_nll": raw_metrics.reference_nll / scored,
+                    });
+                }
+                ReferenceSource::WindowSet { .. } => {
+                    let rows = raw_metrics.rows.max(1) as f64;
+                    let scored = raw_metrics.scored.max(1) as f64;
+                    println!(
+                        "muse-glimmer-golden window={} rows={}: mean NLL={:.6} (ref {:.6}) mean KL={:.6} top-1={:.2}%",
+                        loaded.label,
+                        raw_metrics.rows,
+                        raw_metrics.nll / scored,
+                        raw_metrics.reference_nll / scored,
+                        raw_metrics.kl / rows,
+                        raw_metrics.agree as f64 / rows * 100.0,
+                    );
+                    nll_summary = serde_json::json!({
+                        "window": loaded.label,
+                        "rows": raw_metrics.rows,
+                        "mean_nll": raw_metrics.nll / scored,
+                        "reference_nll": raw_metrics.reference_nll / scored,
+                        "mean_kl": raw_metrics.kl / rows,
+                        "top1": raw_metrics.agree as f64 / rows,
+                    });
+                }
+                ReferenceSource::None => {
+                    let scored = raw_metrics.scored.max(1) as f64;
+                    let mean_nll = raw_metrics.nll / scored;
+                    println!(
+                        "muse-glimmer-golden teacher-forced mean NLL={mean_nll:.6} (scored={} rows)",
+                        raw_metrics.scored
+                    );
+                    nll_summary = serde_json::json!({
+                        "scored": raw_metrics.scored,
+                        "mean_nll": mean_nll,
+                    });
+                }
+            }
+        }
+
+        let summary = serde_json::json!({
+            "family": FAMILY,
+            "checkpoint_format": if layouts[0].dense.is_empty() { "bf16" } else { "fitq2-k6" },
+            "gpus": world,
+            "decode_rows": width,
+            "prefill_rows": prefill,
+            "route": args.route.label(),
+            "gqa_kv_cache": formats.full.label(),
+            "swa_kv_cache": formats.sliding.label(),
+            "tokens": total_tokens,
+            "prefix_len": args.prefix_len,
+            "compare_rows": compare_rows,
+            "n1_logits_sha256": n1_digest,
+            "arms": arms_summary,
+            "packed_prefill": packed_summary,
+            "prefix_check": prefix_summary,
+            "nll": nll_summary,
+        });
+        for dir in [args.save_logits.as_deref(), args.dump_dir.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            std::fs::create_dir_all(dir)?;
+            golden_kv::save(dir, &kv_records, vocab)?;
+            std::fs::write(
+                dir.join("summary.json"),
+                serde_json::to_vec_pretty(&summary)?,
+            )?;
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    drop(kv_handles);
+    drop(backend);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use cuteafd_core::GqaRowServingLayout;
+
+    #[derive(Debug, Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        args: GoldenArgs,
+    }
+
+    fn parse(argv: &[&str]) -> Result<GoldenArgs, clap::Error> {
+        let mut full = vec!["muse-glimmer-golden"];
+        full.extend_from_slice(argv);
+        TestCli::try_parse_from(full).map(|cli| cli.args)
+    }
+
+    fn real_config() -> Config {
+        let raw: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader-muse-glimmer/tests/4bc2b405-config.json"
+        ))
+        .unwrap();
+        Config::parse(&raw).unwrap()
+    }
+
+    #[test]
+    fn cli_defaults_and_options_parse_cleanly() -> Result<()> {
+        let defaults = parse(&["--snapshot", "/snap", "--check-headers"])?;
+        assert_eq!(defaults.devices(), vec![0]);
+        assert_eq!(defaults.resolved_decode_rows()?, 64);
+        assert_eq!(defaults.prefill_rows, 4096);
+        assert_eq!(defaults.kv_formats()?, GLIMMER_DEFAULT_KV);
+        assert_eq!(defaults.route, CompareRoute::Both);
+        assert!(defaults.check_kv);
+        assert!(!defaults.check_decode_graphs);
+        assert!(!defaults.check_packed_prefill);
+        assert_eq!(defaults.prefix_len, 0);
+
+        let full = parse(&[
+            "--snapshot",
+            "/snap",
+            "--native-lib",
+            "/lib.so",
+            "--device",
+            "0",
+            "--split-device",
+            "1",
+            "--gqa-kv-cache",
+            "i8:i4mr",
+            "--swa-kv-cache",
+            "fp8",
+            "--decode-rows",
+            "128",
+            "--prefill-rows",
+            "2048",
+            "--tokens",
+            "/tokens.json",
+            "--batch-widths",
+            "4,17,64,128",
+            "--route",
+            "all",
+            "--prefix-len",
+            "2040",
+            "--check-kv",
+            "true",
+            "--check-decode-graphs",
+            "true",
+            "--check-packed-prefill",
+            "true",
+            "--prefix-check-at",
+            "2112",
+            "--nll",
+            "--save-logits",
+            "/out/logits",
+            "--dump-dir",
+            "/out/dump",
+        ])?;
+        assert_eq!(full.devices(), vec![0, 1]);
+        assert_eq!(full.resolved_decode_rows()?, 128);
+        assert_eq!(full.prefill_rows, 2048);
+        assert_eq!(
+            full.kv_formats()?,
+            MuseKvFormats {
+                full: GqaRowServingLayout::I8I4mr,
+                sliding: GqaRowServingLayout::Fp8,
+            }
+        );
+        assert_eq!(full.batch_widths, vec![4, 17, 64, 128]);
+        assert_eq!(full.route, CompareRoute::All);
+        assert_eq!(full.prefix_len, 2040);
+        assert!(full.check_decode_graphs);
+        assert!(full.check_packed_prefill);
+        assert_eq!(full.prefix_check_at, Some(2112));
+        assert!(full.nll);
+        assert_eq!(full.save_logits.as_deref(), Some(Path::new("/out/logits")));
+        assert_eq!(full.dump_dir.as_deref(), Some(Path::new("/out/dump")));
+        Ok(())
+    }
+
+    #[test]
+    fn cli_rejects_conflicting_out_of_range_and_n1_batch_widths() -> Result<()> {
+        assert!(parse(&["--snapshot", "/s", "--tokens", "/t", "--golden", "/g"]).is_err());
+
+        let bad_split = parse(&["--snapshot", "/s", "--device", "0", "--split-device", "0"])?;
+        assert!(bad_split.validate_common().is_err());
+
+        let bad_rows = parse(&["--snapshot", "/s", "--decode-rows", "129"])?;
+        assert!(bad_rows.validate_common().is_err());
+
+        let bad_prefill_zero = parse(&["--snapshot", "/s", "--prefill-rows", "0"])?;
+        assert!(bad_prefill_zero.validate_common().is_err());
+
+        let bad_prefill_hi = parse(&["--snapshot", "/s", "--prefill-rows", "4097"])?;
+        assert!(bad_prefill_hi.validate_common().is_err());
+
+        // N3: --batch-widths 1 compares N=1 against itself and must be refused cleanly.
+        let bad_n1 = parse(&["--snapshot", "/s", "--batch-widths", "1"])?;
+        assert!(bad_n1.validate_common().is_err());
+        let bad_n1_mixed = parse(&["--snapshot", "/s", "--batch-widths", "1,17"])?;
+        assert!(bad_n1_mixed.validate_common().is_err());
+
+        // Decode/both routes cap --batch-widths at --decode-rows; prefill-only allows up to --prefill-rows.
+        let bad_width = parse(&["--snapshot", "/s", "--decode-rows", "64", "--batch-widths", "65"])?;
+        assert!(bad_width.validate_common().is_err());
+        let wide_prefill = parse(&[
+            "--snapshot",
+            "/s",
+            "--decode-rows",
+            "64",
+            "--prefill-rows",
+            "4096",
+            "--route",
+            "prefill",
+            "--batch-widths",
+            "256,4096",
+        ])?;
+        assert!(wide_prefill.validate_common().is_ok());
+
+        // Decode-graphs with --route prefill still require decode-sized widths.
+        let wide_with_graphs = parse(&[
+            "--snapshot",
+            "/s",
+            "--decode-rows",
+            "64",
+            "--route",
+            "prefill",
+            "--check-decode-graphs",
+            "true",
+            "--batch-widths",
+            "256",
+        ])?;
+        assert!(wide_with_graphs.validate_common().is_err());
+
+        // Packed prefill requires decode_rows >= 2 and prefill_rows >= 2.
+        let packed_tiny = parse(&[
+            "--snapshot",
+            "/s",
+            "--decode-rows",
+            "1",
+            "--route",
+            "packed",
+        ])?;
+        assert!(packed_tiny.validate_common().is_err());
+
+        let bad_max = parse(&["--snapshot", "/s", "--max-tokens", "1"])?;
+        assert!(bad_max.validate_common().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn graph_reserve_policy_refuses_zero_when_checking_decode_graphs() -> Result<()> {
+        // Default reserve when --check-decode-graphs is on must be positive on every rank.
+        let tp1_default = resolve_graph_policies_from(1, true, None, None, None)?;
+        assert_eq!(tp1_default.len(), 1);
+        assert_eq!(tp1_default[0].bytes, DEFAULT_GRAPH_RESERVE_BYTES);
+
+        // GPU_GRAPH_RESERVE=0 is refused when --check-decode-graphs is enabled (I1).
+        let err = resolve_graph_policies_from(1, true, Some("0"), None, None).unwrap_err();
+        assert!(
+            err.to_string().contains("GPU_GRAPH_RESERVE"),
+            "unexpected error: {err}"
+        );
+
+        // Partial zero on TP2 rank 1 must also be refused.
+        let err_tp2 =
+            resolve_graph_policies_from(2, true, Some("gpu0=16MiB,gpu1=0"), None, None).unwrap_err();
+        assert!(
+            err_tp2.to_string().contains("rank 1"),
+            "unexpected error: {err_tp2}"
+        );
+
+        // Explicit positive reserves on both TP2 ranks succeed.
+        let tp2_ok =
+            resolve_graph_policies_from(2, true, Some("gpu0=16MiB,gpu1=32MiB"), None, None)?;
+        assert_eq!(tp2_ok[0].bytes, 16 << 20);
+        assert_eq!(tp2_ok[1].bytes, 32 << 20);
+
+        // When --check-decode-graphs is disabled, zero reserve is accepted (disabled policy).
+        let disabled = resolve_graph_policies_from(2, false, Some("0"), None, None)?;
+        assert_eq!(disabled.len(), 2);
+        assert!(disabled.iter().all(|p| p.bytes == 0));
+        Ok(())
+    }
+
+    #[test]
+    fn graph_arm_labels_and_telemetry_reject_vacuous_eager_fallback() -> Result<()> {
+        // N1: prewarmed runs replay on every width; non-prewarmed runs capture only on width 0.
+        assert_eq!(graph_arm_labels(true, 0), &["decode_graph_replay"]);
+        assert_eq!(graph_arm_labels(true, 1), &["decode_graph_replay"]);
+        assert_eq!(
+            graph_arm_labels(false, 0),
+            &["decode_graph_capture", "decode_graph_replay"]
+        );
+        assert_eq!(graph_arm_labels(false, 1), &["decode_graph_replay"]);
+        assert_eq!(graph_arm_labels(false, 2), &["decode_graph_replay"]);
+
+        let before = [
+            DecodeGraphCounters {
+                device: 0,
+                captures: 0,
+                hits: 0,
+                launches: 0,
+            },
+            DecodeGraphCounters {
+                device: 1,
+                captures: 0,
+                hits: 0,
+                launches: 0,
+            },
+        ];
+        // Replay arm with real launches + hits on both TP2 ranks passes.
+        let after_ok = [
+            DecodeGraphCounters {
+                device: 0,
+                captures: 0,
+                hits: 210,
+                launches: 210,
+            },
+            DecodeGraphCounters {
+                device: 1,
+                captures: 0,
+                hits: 210,
+                launches: 210,
+            },
+        ];
+        let deltas = verify_graph_arm_deltas("decode_graph_replay", &before, &after_ok, 2, 105)?;
+        assert_eq!(deltas[0].hits, 210);
+        assert_eq!(deltas[1].launches, 210);
+
+        // Silent eager fallback (0 launches or missing rank 1 hits) must fail loudly.
+        assert!(verify_graph_arm_deltas("decode_graph_replay", &before, &before, 2, 105).is_err());
+        let partial_eager = [
+            after_ok[0],
+            DecodeGraphCounters {
+                device: 1,
+                captures: 0,
+                hits: 105,
+                launches: 105,
+            },
+        ];
+        assert!(
+            verify_graph_arm_deltas("decode_graph_replay", &before, &partial_eager, 2, 105)
+                .is_err()
+        );
+
+        // Capture arm requires captures >= keys_per_rank and captures + hits >= expected.
+        let after_cap = [
+            DecodeGraphCounters {
+                device: 0,
+                captures: 1,
+                hits: 3,
+                launches: 4,
+            },
+        ];
+        verify_graph_arm_deltas("decode_graph_capture", &before[..1], &after_cap, 4, 1)?;
+        let no_capture = [DecodeGraphCounters {
+            device: 0,
+            captures: 0,
+            hits: 4,
+            launches: 4,
+        }];
+        assert!(
+            verify_graph_arm_deltas("decode_graph_capture", &before[..1], &no_capture, 4, 1)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fork_private_pages_protects_shared_prefix_for_aligned_and_unaligned_frontiers() -> Result<()>
+    {
+        // B1: zeroing must touch ONLY `fork.pages[shared..]` (never `fork.pages[..shared]`)
+        // for both `P % 64 == 0` and `P % 64 != 0`, and cold slot 0 + source slot 1 + forked
+        // slot 2 must all fit within `3 * seq_pages`.
+        for (total_tokens, frontier) in [
+            (128usize, 64usize),   // P % 64 == 0
+            (256, 128),            // P % 64 == 0
+            (2200, 2112),          // P % 64 == 0 (doc example)
+            (128, 1),              // P % 64 != 0 (0 shared pages)
+            (128, 63),             // P % 64 != 0 (0 shared pages, end of page 0)
+            (128, 65),             // P % 64 != 0 (1 shared page + 1 tail row)
+            (2200, 2040),          // P % 64 != 0 (doc example)
+            (2200, 2113),          // P % 64 != 0 (33 shared pages + 1 tail row)
+        ] {
+            let seq_pages = total_tokens.div_ceil(PAGE_ROWS as usize);
+            let mut pool = RefPagePool::new(seq_pages * 3, PAGE_ROWS as usize);
+            let cold_pages = pool.alloc(seq_pages)?;
+            let source_pages = pool.alloc(seq_pages)?;
+            let fork = pool.fork(&source_pages, frontier, seq_pages)?;
+            let shared = frontier / PAGE_ROWS as usize;
+
+            let private = fork_private_pages(&source_pages, &fork.pages, frontier)?;
+            assert_eq!(private, &fork.pages[shared..]);
+            assert_eq!(&fork.pages[..shared], &source_pages[..shared]);
+            assert_eq!(shared + private.len(), seq_pages);
+            for &p in &source_pages[..shared] {
+                assert!(
+                    !private.contains(&p),
+                    "shared source page {p} leaked into private zero slice at frontier {frontier}"
+                );
+                assert_eq!(pool.refs(p), 2);
+            }
+            for &p in private {
+                assert_eq!(pool.refs(p), 1);
+                assert!(!cold_pages.contains(&p));
+                assert!(!source_pages.contains(&p));
+            }
+            if frontier % PAGE_ROWS as usize == 0 {
+                assert!(fork.copy.is_none());
+            } else {
+                let copy = fork.copy.expect("unaligned frontier requires TailCopy");
+                assert_eq!(copy.rows, frontier % PAGE_ROWS as usize);
+                assert_eq!(copy.from, source_pages[shared]);
+                assert_eq!(copy.to, private[0]);
+                assert!(private.contains(&copy.to));
+                assert!(!private.contains(&copy.from));
+            }
+            pool.release(&fork.pages);
+            pool.release(&source_pages);
+            pool.release(&cold_pages);
+            assert_eq!(pool.free(), seq_pages * 3);
+        }
+
+        // Tampered fork table whose private tail aliases a shared page must fail closed.
+        let src = [10u32, 11, 12];
+        let bad_fork = [10u32, 11, 10];
+        assert!(fork_private_pages(&src, &bad_fork, 128).is_err());
+        let bad_prefix = [10u32, 99, 20];
+        assert!(fork_private_pages(&src, &bad_prefix, 128).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cold_n1_continuation_index_maps_across_prefix_boundaries() {
+        assert_eq!(cold_n1_continuation_index(0, 0), Some(0));
+        assert_eq!(cold_n1_continuation_index(2112, 0), Some(2112));
+        assert_eq!(cold_n1_continuation_index(2112, 2040), Some(72));
+        assert_eq!(cold_n1_continuation_index(2039, 2040), None);
+        assert_eq!(cold_n1_continuation_index(2040, 2040), Some(0));
+    }
+
+    #[test]
+    fn compare_arm_and_packed_prefill_plans_cover_wide_4096_units() -> Result<()> {
+        // Automatic wide prefill_unit covers rows > decode_width up to 4096.
+        let arms = plan_compare_arms(CompareRoute::Both, &[17, 64], 4096, 64, 4096, true, true);
+        let summary: Vec<(&str, usize)> = arms.iter().map(|a| (a.route_name, a.width)).collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("prefill", 17),
+                ("decode", 17),
+                ("decode_graph_replay", 17),
+                ("prefill", 64),
+                ("decode", 64),
+                ("decode_graph_replay", 64),
+                ("prefill_unit", 4096),
+            ]
+        );
+
+        // Explicit wide prefill widths in --route prefill do not add a duplicate prefill_unit.
+        let explicit =
+            plan_compare_arms(CompareRoute::Prefill, &[256, 4096], 4096, 64, 4096, false, false);
+        assert_eq!(
+            explicit.iter().map(|a| (a.route_name, a.width)).collect::<Vec<_>>(),
+            vec![("prefill_unit", 256), ("prefill_unit", 4096)]
+        );
+
+        // Packed prefill plans stay within prefill_rows and exercise distinct frontiers & 4096 ceiling.
+        for (prefix_len, total_tokens, prefill_rows) in [
+            (0usize, 2usize, 4096usize),
+            (0, 10, 4096),
+            (0, 200, 4096),
+            (0, 4096, 4096),
+            (0, 5000, 4096),
+            (2040, 2200, 4096),
+            (0, 100, 2),
+        ] {
+            let plan = plan_packed_prefill(prefix_len, total_tokens, prefill_rows)?;
+            assert!(plan.len_a > 0 && plan.len_b > 0);
+            assert!(plan.total_rows() <= prefill_rows);
+            assert!(plan.end_a() > prefix_len && plan.end_a() <= total_tokens);
+            assert!(plan.end_b() > prefix_len && plan.end_b() <= total_tokens);
+            if total_tokens >= 4096 && prefix_len == 0 && prefill_rows == 4096 {
+                assert_eq!(plan.total_rows(), 4096);
+                assert_eq!(plan.start_b, 63);
+            }
+            if prefix_len == 2040 && total_tokens == 2200 {
+                assert!(plan.total_rows() > 64);
+                assert_eq!(plan.end_b(), 2200);
+            }
+        }
+        assert!(plan_packed_prefill(10, 11, 4096).is_err());
+        assert!(plan_packed_prefill(0, 10, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn token_loaders_accept_bin_json_variants_and_fail_closed() -> Result<()> {
+        let vocab = real_config().vocab_size;
+        let dir = tempfile::tempdir()?;
+        let ids: Vec<u32> = vec![200000, 15651, 200023, 202047];
+
+        let bin = dir.path().join("tokens.bin");
+        let raw_bytes: Vec<u8> = ids.iter().flat_map(|t| t.to_le_bytes()).collect();
+        std::fs::write(&bin, &raw_bytes)?;
+        assert_eq!(parse_tokens_file(&bin, vocab)?, ids);
+
+        let arr = dir.path().join("arr.json");
+        std::fs::write(&arr, serde_json::to_vec(&ids)?)?;
+        assert_eq!(parse_tokens_file(&arr, vocab)?, ids);
+
+        let obj = dir.path().join("obj.json");
+        std::fs::write(&obj, serde_json::json!({"tokens": ids}).to_string())?;
+        assert_eq!(parse_tokens_file(&obj, vocab)?, ids);
+
+        let lock = dir.path().join("lock.json");
+        std::fs::write(&lock, serde_json::json!({"pilot_input_ids": ids}).to_string())?;
+        assert_eq!(parse_tokens_file(&lock, vocab)?, ids);
+
+        // Out-of-vocab and single-token files fail closed.
+        let oov = dir.path().join("oov.json");
+        std::fs::write(&oov, serde_json::json!([1, vocab]).to_string())?;
+        assert!(parse_tokens_file(&oov, vocab).is_err());
+
+        let short = dir.path().join("short.json");
+        std::fs::write(&short, serde_json::json!([42]).to_string())?;
+        assert!(parse_tokens_file(&short, vocab).is_err());
+
+        // Raw golden directory with tokens.bin.
+        let loaded = load_golden_dir(dir.path(), None, vocab)?;
+        assert_eq!(loaded.tokens, ids);
+        assert!(matches!(loaded.reference, ReferenceSource::None));
+        Ok(())
+    }
+
+    #[test]
+    fn kv_regions_cover_full_pages_wrapped_swa_rings_and_bms_staging() -> Result<()> {
+        let cfg = real_config();
+        for (ranks, width, full, sliding) in [
+            (1, 64, GqaRowServingLayout::Bf16, GqaRowServingLayout::Bf16),
+            (2, 64, GqaRowServingLayout::Fp8, GqaRowServingLayout::Fp8),
+            (1, 128, GqaRowServingLayout::I8, GqaRowServingLayout::Fp8),
+            (2, 128, GqaRowServingLayout::I8I4mr, GqaRowServingLayout::I8),
+            (1, 64, GqaRowServingLayout::I4m, GqaRowServingLayout::Bf16),
+        ] {
+            let formats = MuseKvFormats { full, sliding };
+            let layout = KvLayout::new(&cfg, ranks, formats, width)?;
+            let ring_rows = layout.ring.rows as usize;
+            let slots = 3usize;
+            for len in [1usize, 17, 64, 65, 2048, 2049, ring_rows, ring_rows + 13] {
+                let seq_pages = len.div_ceil(PAGE_ROWS as usize);
+                let total_pages = seq_pages * slots;
+                let pages: Vec<u32> = (seq_pages as u32..(2 * seq_pages) as u32).collect();
+                let regions = kv_regions_for_sequence(&cfg, &layout, 1, &pages, len)?;
+
+                let full_layer_bytes = total_pages * layout.page_bytes as usize;
+                let swa_layer_bytes = slots * ring_rows * layout.sliding_record_bytes as usize;
+                let staging_bytes = layout.open_page.map_or(0, |s| slots * s.bytes());
+
+                let mut sealed_count = 0usize;
+                let mut tail_count = 0usize;
+                let mut staging_count = 0usize;
+                let mut swa_rows_per_layer = std::collections::BTreeMap::<usize, usize>::new();
+
+                for r in &regions {
+                    match r.kind {
+                        KvRegionKind::FullSealedPage { .. } => {
+                            assert!(r.offset + r.bytes <= full_layer_bytes);
+                            assert_eq!(r.bytes, layout.page_bytes as usize);
+                            sealed_count += 1;
+                        }
+                        KvRegionKind::FullTailRows { rows, .. } => {
+                            assert!(r.offset + r.bytes <= full_layer_bytes);
+                            assert_eq!(rows, len % 64);
+                            assert_eq!(r.bytes, rows * layout.record_bytes as usize);
+                            tail_count += 1;
+                        }
+                        KvRegionKind::BmsOpenPageStaging { rows, .. } => {
+                            assert!(r.offset + r.bytes <= staging_bytes);
+                            assert_eq!(rows, len % 64);
+                            staging_count += 1;
+                        }
+                        KvRegionKind::SlidingRingRun { rows, .. } => {
+                            assert!(r.offset + r.bytes <= swa_layer_bytes);
+                            assert_eq!(r.bytes, rows * layout.sliding_record_bytes as usize);
+                            *swa_rows_per_layer.entry(r.layer).or_default() += rows;
+                        }
+                    }
+                }
+                assert_eq!(sealed_count, 13 * (len / 64));
+                assert_eq!(tail_count, if len % 64 > 0 { 13 } else { 0 });
+                assert_eq!(
+                    staging_count,
+                    if layout.open_page.is_some() && len % 64 > 0 {
+                        13
+                    } else {
+                        0
+                    }
+                );
+                assert_eq!(swa_rows_per_layer.len(), 39);
+                for &visible_rows in swa_rows_per_layer.values() {
+                    assert_eq!(visible_rows, len.min(2048));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn kv_record_owners_match_tp1_and_tp2_schema() {
+        let cfg = real_config();
+        for (world, expected_split, expected_full) in [
+            (1, "whole", "gqa_rows-bf16-v1[2x128]"),
+            (2, "heads", "gqa_rows-fp8-v1[1x128]"),
+        ] {
+            let formats = if world == 1 {
+                GLIMMER_DEFAULT_KV
+            } else {
+                MuseKvFormats {
+                    full: GqaRowServingLayout::Fp8,
+                    sliding: GqaRowServingLayout::I8,
+                }
+            };
+            let (target, swa) = kv_record_owners(&cfg, world, formats);
+            let manifest = golden_kv::records(target, swa, Vec::new());
+            assert_eq!(manifest["schema"], "cuteafd.kv-records/2");
+            assert_eq!(manifest["source"], "built");
+            assert!(manifest["draft"].is_null());
+            let target_arr = manifest["target"].as_array().unwrap();
+            let swa_arr = manifest["swa"].as_array().unwrap();
+            assert_eq!(target_arr.len(), 13 * world);
+            assert_eq!(swa_arr.len(), 39 * world);
+            assert_eq!(target_arr[0]["split"], expected_split);
+            assert_eq!(target_arr[0]["record"], expected_full);
+        }
+    }
+
+    #[test]
+    fn check_headers_validates_synthetic_fitq2_k6_tp1_and_tp2() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        cuteafd_loader_muse_glimmer::families::muse_glimmer::testing::fixture(dir.path())?;
+        let tokens_path = dir.path().join("tokens.json");
+        std::fs::write(&tokens_path, "[200000, 100, 200, 300, 400]")?;
+        let snap = dir.path().to_str().unwrap();
+        let tok = tokens_path.to_str().unwrap();
+
+        let tp1 = parse(&[
+            "--snapshot",
+            snap,
+            "--check-headers",
+            "--tokens",
+            tok,
+            "--batch-widths",
+            "4",
+        ])?;
+        let s1 = check_headers(&tp1)?;
+        assert_eq!(s1.checkpoint_format, "fitq2-k6");
+        assert_eq!(s1.gpus, 1);
+        assert_eq!((s1.layers, s1.full_layers, s1.sliding_layers), (52, 13, 39));
+        assert_eq!(s1.decode_rows, 64);
+        assert_eq!(s1.prefill_rows, 4096);
+        assert_eq!(s1.ring_rows, 2112);
+        assert_eq!(s1.tokens_checked, Some(5));
+        assert_eq!(s1.planned_kv_records["source"], "planned");
+
+        let tp2 = parse(&[
+            "--snapshot",
+            snap,
+            "--check-headers",
+            "--split-device",
+            "1",
+            "--gqa-kv-cache",
+            "i8:i4mr",
+            "--swa-kv-cache",
+            "fp8",
+            "--decode-rows",
+            "128",
+            "--prefill-rows",
+            "2048",
+            "--route",
+            "all",
+            "--tokens",
+            tok,
+            "--prefix-check-at",
+            "3",
+        ])?;
+        let s2 = check_headers(&tp2)?;
+        assert_eq!(s2.gpus, 2);
+        assert_eq!(s2.decode_rows, 128);
+        assert_eq!(s2.prefill_rows, 2048);
+        assert_eq!(s2.ring_rows, 2176);
+        assert_eq!(s2.swa_record_bytes, 272);
+        assert_eq!(s2.arena_bytes.len(), 2);
+        assert_eq!(s2.arena_bytes[0], s2.arena_bytes[1]);
+        Ok(())
+    }
+
+    #[test]
+    fn resolved_batch_widths_deduplicates_defaults_and_refuses_n1() -> Result<()> {
+        assert_eq!(resolved_batch_widths(&[], 128, 64, true)?, vec![64]);
+        assert_eq!(resolved_batch_widths(&[], 17, 64, true)?, vec![17]);
+        assert_eq!(
+            resolved_batch_widths(&[4, 17, 4, 64], 128, 64, true)?,
+            vec![4, 17, 64]
+        );
+        assert_eq!(resolved_batch_widths(&[], 17, 64, false)?, Vec::<usize>::new());
+        assert!(resolved_batch_widths(&[1], 128, 64, true).is_err());
+        assert!(resolved_batch_widths(&[], 1, 64, true).is_err());
+        assert!(resolved_batch_widths(&[], 128, 1, true).is_err());
+        assert!(resolved_batch_widths(&[65], 128, 64, true).is_err());
+        assert!(resolved_batch_widths(&[], 0, 64, true).is_err());
+        Ok(())
+    }
+}

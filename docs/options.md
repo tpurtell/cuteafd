@@ -83,12 +83,16 @@ Pin the tower to `VISION=rtx:0` or, with TP2, `VISION=rtx:1`. Both accept
 images and video. Use `VISION=off` for text only.
 `CONSOLE_TEXT=on` (default) lets unlocked console viewers see generated text.
 Set `CONSOLE_TEXT=off` to hide it.
-Audio and speculative drafting resolve to off. Prefix snapshots and host
+Audio and speculative drafting resolve to off (no-speculator Gate 4 exemption;
+see [Muse-Glimmer](models/muse_glimmer.md)). Prefix snapshots and host
 offload use `PREFIX_CACHE_ENTRIES` and `HOST_CACHE_BYTES` (both `auto`).
 Glimmer runs one prefill wave of up to 4,096 rows. Sliding attention appends
 at most `DECODE_ROWS` rows at a time. `PREFILL_PACKING=unrestricted` (default)
 combines short prompts in a unit. Use `PREFILL_PACKING=exact` to prefill each
 prompt separately.
+For qualification, `muse-glimmer-golden` checks headers on CPU (`--check-headers`)
+and compares `N=1` vs `N` logits and committed KV bytes (`--batch-widths`,
+`--route`, `--prefill-rows`, `--check-decode-graphs`, `--prefix-check-at`).
 Hardware qualification is pending. The Muse column in the release tables
 refers to Muse Spark.
 
