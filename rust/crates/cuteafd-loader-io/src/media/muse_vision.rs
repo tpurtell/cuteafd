@@ -15,6 +15,14 @@ pub fn feature_norm_eps(cfg: &Value) -> Result<f32, String> {
     Ok(epsilon)
 }
 
+pub fn output_width(cfg: &Value) -> Result<usize, String> {
+    let width = if cfg["model_type"] == "muse_glimmer" { 6656 } else { 8192 };
+    if cfg["text_config"]["hidden_size"] != width {
+        return Err(format!("Muse vision requires text width {width}"));
+    }
+    Ok(width)
+}
+
 pub fn validate_config(cfg: &Value) -> Result<Vec<u32>, String> {
     feature_norm_eps(cfg)?;
     let v = &cfg["vision_config"];
@@ -25,10 +33,15 @@ pub fn validate_config(cfg: &Value) -> Result<Vec<u32>, String> {
             return Err(format!("Muse vision_config.{field} needs {expected}; add an exporter/kernel"));
         }
     }
-    if cfg["text_config"]["hidden_size"] != 8192 || cfg["out_hidden_size"] != 6144
+    let glimmer = output_width(cfg)? == 6656;
+    // Glimmer's original HF snapshot serializes "default". Its configuration
+    // class sets default_rope_type = "axial" and the tower only implements axial.
+    let rope = &v["rope_parameters"]["rope_type"];
+    if (glimmer && v["model_type"] != "muse_glimmer_vision")
+        || cfg["out_hidden_size"] != 6144
         || cfg["projector_hidden_size"] != 4096 || cfg["projector_hidden_act"] != "gelu"
         || v["hidden_act"] != "gelu" || v["layer_norm_eps"].as_f64() != Some(1e-5)
-        || v["rope_parameters"]["rope_type"] != "axial"
+        || (rope != "axial" && !(glimmer && rope == "default"))
         || v["rope_parameters"]["rope_theta"].as_f64() != Some(10000.0) {
         return Err("unsupported Muse vision numerics/adapter".into());
     }
@@ -42,6 +55,14 @@ pub fn validate_config(cfg: &Value) -> Result<Vec<u32>, String> {
 
 /// Packing order matches the native QKV concatenation; no tensor conversion.
 pub fn tensor_shapes() -> Vec<(String, Vec<usize>)> {
+    shapes_for_width(8192)
+}
+
+pub fn tensor_shapes_for(cfg: &Value) -> Result<Vec<(String, Vec<usize>)>, String> {
+    Ok(shapes_for_width(output_width(cfg)?))
+}
+
+fn shapes_for_width(width: usize) -> Vec<(String, Vec<usize>)> {
     let mut out = Vec::with_capacity(809);
     let mut put = |name: &str, shape: &[usize]| out.push((name.to_owned(), shape.to_vec()));
     put("model.vision_tower.patch_embedder.patch_embedding.weight", &[1536,1176]);
@@ -62,7 +83,7 @@ pub fn tensor_shapes() -> Vec<(String, Vec<usize>)> {
     put("model.vision_tower.ln_post.bias", &[1536]);
     put("model.vision_adapter.fc1.weight", &[4096,6144]);
     put("model.vision_adapter.fc2.weight", &[4096,4096]);
-    put("model.vision_projection.weight", &[8192,4096]);
+    put("model.vision_projection.weight", &[width,4096]);
     out
 }
 
@@ -70,7 +91,7 @@ pub fn resident_weights<'a>(cfg: &Value, tensors: impl Iterator<Item = &'a Safet
     validate_config(cfg)?;
     let tensors: std::collections::BTreeMap<_, _> = tensors.filter(|t| is_tensor(&t.name))
         .map(|t| (t.name.as_str(), t)).collect();
-    let expected = tensor_shapes();
+    let expected = tensor_shapes_for(cfg)?;
     if tensors.len() != expected.len() {
         return Err(format!("Muse vision needs {} tensors, found {}", expected.len(), tensors.len()));
     }
@@ -93,11 +114,19 @@ pub fn is_tensor(name: &str) -> bool {
 
 /// Exactly scratch_muse, including fixed-capacity attention LSE (no BLAS workspace).
 pub fn scratch_bytes(tokens: u64) -> Result<u64, String> {
+    scratch_for_width(tokens, 8192)
+}
+
+pub fn scratch_bytes_for(cfg: &Value, tokens: u64) -> Result<u64, String> {
+    scratch_for_width(tokens, output_width(cfg)? as u64)
+}
+
+fn scratch_for_width(tokens: u64, width: u64) -> Result<u64, String> {
     if !(1..=MAX_TOKENS).contains(&tokens) { return Err("Muse vision capacity must be 1..=4096".into()); }
     let n = tokens * 4;
     Ok([n*1536*2, n*1536*2, n*1536*2, n*1176*2, n*4608*2,
         n*1536*2, n*1536*2, n*1536*2, n*1536*2, n*1536*2, n*8960*2,
-        tokens*4096*2, tokens*8192*2, n*96*2, n*96*2, n*14*14*3, 768*4,
+        tokens*4096*2, tokens*width*2, n*96*2, n*96*2, n*14*14*3, 768*4,
         n*4, n*4, n*4*4, n*4*4, 513*4, 16384*16*4]
         .into_iter().map(|b| b.div_ceil(256)*256).sum())
 }
