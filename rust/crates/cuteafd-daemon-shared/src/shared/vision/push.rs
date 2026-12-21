@@ -292,6 +292,7 @@ pub mod tests {
         let root = tempfile::tempdir().unwrap();
         cuteafd_loader_placement::plan::testing::write_muse_media_snapshot(root.path(), &[0]);
         let vision = TowerSpec::muse(root.path(), 4096).unwrap();
+        assert_eq!(vision.native.geometry_reserved, 0);
         super::super::constants::assert_original_table(&vision);
         assert_vision_plan(root.path(), &vision);
         let pcm = PcmTowerSpec::from_snapshot(root.path(), 19200).unwrap();

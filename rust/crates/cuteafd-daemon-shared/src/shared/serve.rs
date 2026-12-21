@@ -91,6 +91,7 @@ mod readiness_tests {
             ("glm5_flash", "serve.rs"),
             ("kimi_k3", "serve.rs"),
             ("mimo_v2", "serve.rs"),
+            ("muse_glimmer", "serve.rs"),
             ("muse_spark", "serve.rs"),
             ("qwen3_5", "serve.rs"),
             ("qwen4", "serve.rs"),

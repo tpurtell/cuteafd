@@ -49,6 +49,7 @@ cuteafd-family-lfm3 = { path = "../cuteafd-family-lfm3" }
 cuteafd-family-ling3 = { path = "../cuteafd-family-ling3" }
 cuteafd-family-mimo-v2 = { path = "../cuteafd-family-mimo-v2" }
 cuteafd-family-minimax-m3 = { path = "../cuteafd-family-minimax-m3" }
+cuteafd-family-muse-glimmer = { path = "../cuteafd-family-muse-glimmer" }
 cuteafd-family-muse-spark = { path = "../cuteafd-family-muse-spark" }
 cuteafd-family-nemochonk = { path = "../cuteafd-family-nemochonk" }
 cuteafd-family-qwen3-5 = { path = "../cuteafd-family-qwen3-5" }

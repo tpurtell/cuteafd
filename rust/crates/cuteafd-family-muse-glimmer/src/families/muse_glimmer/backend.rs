@@ -1,0 +1,487 @@
+//! Shared scheduler adapter. The scheduler owns LaneSet, sampling and
+//! acceptance. The only mutable model frontier is Placement::len.
+pub(super) use super::startup::worker;
+use super::{
+    engine::{Engine, StepRow, H, V},
+    graphs::Key,
+    prefix::{Placement, Prefix},
+};
+use crate::shared::{
+    decode_graph::device::Cycle,
+    prefill_pipeline::{self, FfnRoute, PrefillHooks, Unit},
+    prefix::{HostCopyEngine, PrefixArgs, Toggle},
+    qwen::{
+        scheduler::{self, Backend},
+        Encoder,
+    },
+    token_io::{DeviceLogits, TokenSelector},
+};
+use anyhow::{ensure, Context, Result};
+use cuteafd_api::openai::NativeRequest;
+use cuteafd_engine::{
+    media::{EmbeddingCache, EncodeJob, RequestMedia},
+    prefix::{PrefixCache, PrefixConfig, PrefixFamily, RefPagePool},
+};
+use cuteafd_ffi::NativeLibrary;
+use std::{cell::RefCell, path::Path};
+
+/// Snapshot-specific prompt processing, before the scheduler starts the
+/// shared image encoder or probes its embedding cache.
+pub trait Media {
+    fn prepare(
+        &self,
+        job: NativeRequest,
+        tokens: Vec<u32>,
+        context: usize,
+    ) -> Result<(scheduler::Prompt, RequestMedia, Vec<EncodeJob>)>;
+    fn validate(&self, tokens: &[u32], media: &RequestMedia) -> Result<()>;
+}
+
+pub struct Glimmer<'a, M> {
+    engine: RefCell<Engine<'a>>,
+    profile: RefCell<[f64; 2]>,
+    media: M,
+    marks: usize,
+    context: usize,
+    prefill: usize,
+}
+
+impl<'a, M> Glimmer<'a, M> {
+    pub fn new(engine: Engine<'a>, media: M, marks: usize, context: usize, prefill: usize) -> Self {
+        Self {
+            engine: RefCell::new(engine),
+            media,
+            marks,
+            context,
+            prefill,
+            profile: RefCell::default(),
+        }
+    }
+    fn step(
+        &self,
+        sequences: &mut [(&mut Placement, &[u32])],
+        cycle: Cycle,
+        pool: &RefPagePool,
+        logit_rows: usize,
+    ) -> Result<Option<DeviceLogits>> {
+        let mut engine = self.engine.borrow_mut();
+        let mut rows = Vec::new();
+        for (placement, tokens) in sequences.iter() {
+            rows.extend(step_rows(placement, tokens, pool)?);
+        }
+        let count = rows.len();
+        ensure!(
+            count > 0 && count <= engine.width() && logit_rows <= count,
+            "invalid Glimmer step geometry"
+        );
+        if matches!(cycle, Cycle::Prefill) {
+            let unit = Unit::single(0..count, 52);
+            let mut hooks = Prefill {
+                engine: &mut engine,
+                rows: &rows,
+                head: logit_rows > 0,
+            };
+            prefill_pipeline::run_prefill_units(&mut hooks, &[unit], 1)?;
+        } else {
+            // SAFETY: the scheduler reserved every page and slot. step_rows
+            // checked write ownership, and prior copies join the lane stream.
+            unsafe { engine.enqueue(&rows, cycle)? };
+        }
+        if !matches!(cycle, Cycle::Verify) {
+            for (placement, tokens) in sequences {
+                placement.len += tokens.len();
+            }
+        }
+        Ok((logit_rows > 0).then(|| DeviceLogits {
+            ptr: engine
+                .logits()
+                .ptr
+                .wrapping_byte_add((count - logit_rows) * V * 4),
+            rows: logit_rows,
+            vocab: V,
+            stride: V,
+            stream: engine.ranks()[0].stream.raw,
+            greedy: None,
+        }))
+    }
+}
+
+fn step_rows<'p>(p: &'p Placement, tokens: &[u32], pool: &RefPagePool) -> Result<Vec<StepRow<'p>>> {
+    let mut rows = Vec::with_capacity(tokens.len());
+    for (i, &token) in tokens.iter().enumerate() {
+        let position = p.len.checked_add(i).context("Glimmer position overflow")?;
+        let page = *p
+            .pages
+            .get(position / 64)
+            .context("Glimmer append lacks a page")?;
+        ensure!(
+            (page as usize) < pool.capacity() && pool.refs(page) == 1,
+            "Glimmer append requires a private tail page"
+        );
+        let mut feature = None;
+        if let Some(m) = &p.media {
+            for (j, span) in m.spans().iter().enumerate() {
+                if position >= span.start
+                    && position < span.checked_end().context("Glimmer media extent")?
+                {
+                    let at = (position - span.start) * 2 * H;
+                    feature = Some(
+                        m.span_features(j)
+                            .and_then(|b| b.get(at..at + 2 * H))
+                            .context("missing Glimmer media row")?,
+                    );
+                    break;
+                }
+            }
+        }
+        rows.push(StepRow {
+            token,
+            position,
+            slot: p.slot,
+            pages: &p.pages,
+            media: feature,
+        });
+    }
+    Ok(rows)
+}
+
+struct Prefill<'r, 'a> {
+    head: bool,
+    engine: &'r mut Engine<'a>,
+    rows: &'r [StepRow<'r>],
+}
+impl PrefillHooks for Prefill<'_, '_> {
+    type Ticket = std::convert::Infallible;
+    fn route(&self, _: usize) -> FfnRoute {
+        FfnRoute::Local
+    }
+    fn begin_unit(&mut self, u: &Unit) -> Result<()> {
+        for r in self.engine.ranks() {
+            r.upload(&self.rows[u.rows.clone()])?;
+        }
+        Ok(())
+    }
+    fn attention(&mut self, l: usize, _: &Unit) -> Result<()> {
+        self.engine
+            .dispatch(Key::Attention(l), Cycle::Prefill, false)
+    }
+    fn local_ffn(&mut self, l: usize, _: &Unit) -> Result<()> {
+        self.engine
+            .dispatch(Key::FeedForward(l), Cycle::Prefill, false)
+    }
+    fn send_experts(&mut self, _: usize, _: &Unit) -> Result<Self::Ticket> {
+        anyhow::bail!("Glimmer has no routed layers")
+    }
+    fn land_experts(&mut self, _: usize, _: &Unit, t: Self::Ticket) -> Result<()> {
+        match t {}
+    }
+    fn end_unit(&mut self, _: &Unit) -> Result<()> {
+        if !self.head {
+            return Ok(());
+        }
+        self.engine.dispatch(Key::Head, Cycle::Prefill, false)
+    }
+    fn commit_unit(&mut self, _: &Unit) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct NoDraft;
+impl scheduler::DraftState for NoDraft {
+    fn pending_rows(&self) -> usize {
+        0
+    }
+    fn close(&mut self, _: u32) {}
+}
+
+impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
+    type Placement = Placement;
+    type Draft = NoDraft;
+    type History = ();
+    type Coordinates = ();
+    type Encoder = Encoder;
+    type Meta = ();
+    type Prefix = Prefix<'a>;
+
+    fn geometry(&self) -> scheduler::Geometry {
+        let e = self.engine.borrow();
+        scheduler::Geometry {
+            family: "muse_glimmer",
+            vocab_size: V,
+            max_context: self.context,
+            slots: e.ranks()[0].kv.slots,
+            prefill_rows: self.prefill,
+            decode_rows: e.width(),
+        }
+    }
+    fn selector_ready(&self, selector: &mut TokenSelector<'a>) -> Result<()> {
+        selector.reserve_sampler()
+    }
+    fn message_starts(&self) -> &[&str] {
+        &[cuteafd_api::openai::chat::muse::START]
+    }
+    fn library(&self) -> &'a NativeLibrary {
+        self.engine.borrow().ranks()[0].stream.device.library
+    }
+    fn profile(&self) -> &RefCell<[f64; 2]> {
+        &self.profile
+    }
+    fn prefix_cache(
+        &self,
+        args: &PrefixArgs,
+        lanes: usize,
+    ) -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>, ()>)> {
+        ensure!(
+            args.prefix_partial == Toggle::Off,
+            "Glimmer requires exact prefix restores"
+        );
+        let family = Prefix::new(std::slice::from_ref(&*self.engine.borrow()), self.marks)?;
+        let layout = family.layout();
+        let host = args
+            .resolve_host_config(layout, self.geometry().max_context, lanes)?
+            .map(|config| {
+                HostCopyEngine::registered_owned(self.library(), family.snapshot_owners())
+                    .map(|copy| (config, copy))
+            })
+            .transpose()?;
+        let host_bytes = host.as_ref().map_or(0, |(c, _)| c.bytes);
+        let config = PrefixConfig {
+            entries: args.prefix_cache_entries,
+            mark_slots: self.marks,
+            keep_logits: true,
+            min_tokens: args.prefix_cache_min_tokens,
+        };
+        let cache = PrefixCache::new(layout, config, host)?;
+        let capacity = (layout.pages * layout.page_rows) as u64;
+        cuteafd_bench::context::set_kv(
+            capacity,
+            Some(capacity),
+            layout.pages as u64,
+            &family.record_format().to_string(),
+            host_bytes,
+        );
+        Ok((family, cache))
+    }
+    fn prepare(
+        &self,
+        job: NativeRequest,
+        tokens: Vec<u32>,
+    ) -> Result<(scheduler::Prompt, RequestMedia, Vec<EncodeJob>)> {
+        self.media.prepare(job, tokens, self.geometry().max_context)
+    }
+    fn probe_features(
+        &self,
+        prompt: &scheduler::Prompt,
+        media: &mut RequestMedia,
+        _: &mut EmbeddingCache,
+        _: &Path,
+    ) -> Result<()> {
+        self.media.validate(&prompt.tokens, media)
+    }
+    fn coordinates(&self, tokens: &[u32], _: &NativeRequest, media: &RequestMedia) -> Result<()> {
+        self.media.validate(tokens, media)
+    }
+    fn placement(&self, pages: Vec<u32>, slot: i32) -> Placement {
+        Placement {
+            slot: slot as usize,
+            pages,
+            ..Default::default()
+        }
+    }
+    fn bind_request(
+        &self,
+        p: &mut Placement,
+        _: (),
+        media: RequestMedia,
+        tokens: &[u32],
+        resume: usize,
+    ) -> Result<()> {
+        self.media.validate(tokens, &media)?;
+        ensure!(
+            resume <= tokens.len() && p.len == resume,
+            "invalid Glimmer resume frontier"
+        );
+        p.media = Some(media);
+        Ok(())
+    }
+    fn history(&self, _: &Placement) {}
+    fn require_live(&self) -> Result<()> {
+        Ok(())
+    }
+    fn log_table_stats(&self, _: &str) {}
+    fn prefill_device(
+        &self,
+        p: &mut Placement,
+        tokens: &[u32],
+        logit_rows: usize,
+        pool: &RefPagePool,
+    ) -> Result<Option<DeviceLogits>> {
+        let width = self.engine.borrow().width();
+        ensure!(
+            logit_rows <= width && logit_rows <= tokens.len(),
+            "Glimmer prefill head exceeds lane"
+        );
+        // Keep the requested tail in one call, including at a strip boundary.
+        let tail = if logit_rows > 0 {
+            logit_rows.max((tokens.len() - 1) % width + 1)
+        } else {
+            0
+        };
+        let (body, last) = tokens.split_at(tokens.len() - tail);
+        for strip in body.chunks(width) {
+            self.step(&mut [(p, strip)], Cycle::Prefill, pool, 0)?;
+        }
+        if last.is_empty() {
+            Ok(None)
+        } else {
+            self.step(&mut [(p, last)], Cycle::Prefill, pool, logit_rows)
+        }
+    }
+    fn streamed_prefill_scoring(&self) -> bool {
+        true
+    }
+    fn prefill_scoring(
+        &self,
+        p: &mut Placement,
+        tokens: &[u32],
+        logit_rows: usize,
+        position: usize,
+        probe: &crate::shared::probe::ProbeRef,
+        pool: &RefPagePool,
+    ) -> Result<Option<crate::shared::probe::ScoreLogits>> {
+        use crate::shared::probe::{ScoreLogits, ScoringRows};
+        if logit_rows <= 1 {
+            return Ok(self
+                .prefill_device(p, tokens, logit_rows, pool)?
+                .map(ScoreLogits::Device));
+        }
+        let from = tokens
+            .len()
+            .checked_sub(logit_rows)
+            .context("Glimmer scoring extent")?;
+        self.prefill_device(p, &tokens[..from], 0, pool)?;
+        let width = self.engine.borrow().width();
+        for (i, strip) in tokens[from..].chunks(width).enumerate() {
+            let logits = self
+                .step(&mut [(p, strip)], Cycle::Prefill, pool, strip.len())?
+                .context("missing scoring rows")?;
+            ScoringRows {
+                consumer: probe,
+                position,
+            }
+            .record(self.library(), i * width, &logits)?;
+        }
+        Ok(Some(ScoreLogits::Recorded))
+    }
+    fn verify_device(
+        &self,
+        sequences: &mut [(&mut Placement, &[u32])],
+        speculative: bool,
+        pool: &RefPagePool,
+    ) -> Result<Option<DeviceLogits>> {
+        let rows = sequences.iter().map(|(_, t)| t.len()).sum();
+        self.step(
+            sequences,
+            if speculative {
+                Cycle::Verify
+            } else {
+                Cycle::Decode
+            },
+            pool,
+            rows,
+        )
+    }
+    fn score_device(
+        &self,
+        sequences: &mut [(&mut Placement, &[u32])],
+        pool: &RefPagePool,
+    ) -> Result<Option<DeviceLogits>> {
+        let rows = sequences.iter().map(|(_, t)| t.len()).sum();
+        self.step(sequences, Cycle::Other, pool, rows)
+    }
+    fn verify_bucket_rows(&self, _: usize, _: bool) -> usize {
+        self.engine.borrow().width()
+    }
+    fn verify_attention_trace(
+        &self,
+        contexts: &[Vec<usize>],
+        rows: usize,
+    ) -> crate::shared::speculation_trace::Deferred {
+        let contexts = contexts.to_vec();
+        crate::shared::speculation_trace::Deferred::new(
+            move || serde_json::json!({"kind":"glimmer_gqa_swa2048_full","rows":rows,"contexts":contexts}),
+        )
+    }
+    fn prefill_draft(
+        &self,
+        _: &Placement,
+        _: usize,
+        _: &[u32],
+        _: Option<u32>,
+        _: &mut NoDraft,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn draft(
+        &self,
+        _: &mut [scheduler::DraftSeq<'_, Placement, NoDraft>],
+        _: &mut scheduler::DraftTiming,
+        _: &mut TokenSelector<'_>,
+    ) -> Result<Vec<Vec<u32>>> {
+        anyhow::bail!("Glimmer has no neural drafter")
+    }
+    fn accept(
+        &self,
+        verified: &mut [scheduler::Verified<'_, Placement, NoDraft, ()>],
+        _: bool,
+    ) -> Result<()> {
+        for seq in verified {
+            let keep = seq.kept.map_or(0, |(n, _)| n);
+            ensure!(
+                keep <= seq.rows.len(),
+                "Glimmer accept beyond proposed rows"
+            );
+            seq.placement.len = seq.start + keep;
+        }
+        // The scheduler has consumed the rank-zero selection after the final peer join.
+        self.engine.borrow().observe()
+    }
+}
+
+impl Media for super::vision::Binding {
+    fn prepare(
+        &self,
+        job: NativeRequest,
+        tokens: Vec<u32>,
+        context: usize,
+    ) -> Result<(scheduler::Prompt, RequestMedia, Vec<EncodeJob>)> {
+        self.prepare(job, tokens, V, H, context)
+    }
+    fn validate(&self, tokens: &[u32], media: &RequestMedia) -> Result<()> {
+        self.coordinates(tokens, media)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn step_requires_writable_tail_and_preserves_full_shared_prefix() -> Result<()> {
+        let mut pool = RefPagePool::new(4, 64);
+        let pages = pool.alloc(2)?;
+        let mut placement = Placement {
+            slot: 0,
+            pages: pages.clone(),
+            len: 63,
+            media: None,
+        };
+        let rows = step_rows(&placement, &[42, 7], &pool)?;
+        assert_eq!(rows[1].position, 64);
+        let _fork = pool.fork(&pages, 64, 2)?;
+        assert!(step_rows(&placement, &[42], &pool).is_err());
+        placement.len = 64;
+        assert_eq!(step_rows(&placement, &[42], &pool)?[0].position, 64);
+        Ok(())
+    }
+}

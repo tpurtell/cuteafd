@@ -15,7 +15,7 @@ pub(crate) use crate::shared::bench_seam::FAMILIES;
 #[derive(Debug, clap::Args)]
 #[command(disable_help_flag = true)]
 pub(crate) struct FamilyArgs {
-    /// Family id: deepseek_v41, deepseek_v4, glm5, glm5_flash, mimo_v2, qwen4, qwen4_moe, qwen3_5, kimi_k3, step5, muse_spark, minimax_m3, inkling2, ernie55_flash, ergo, ling3 or lfm3.
+    /// Family id: deepseek_v41, deepseek_v4, glm5, glm5_flash, mimo_v2, qwen4, qwen4_moe, qwen3_5, kimi_k3, step5, muse_glimmer, muse_spark, minimax_m3, inkling2, ernie55_flash, ergo, ling3 or lfm3.
     /// Detected from --snapshot's config.json when omitted.
     #[arg(long)]
     pub(crate) family: Option<String>,

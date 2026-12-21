@@ -464,3 +464,75 @@ mod streamed_args {
         assert_eq!(serde_json::from_str::<Value>(&assembled(&streamed)).unwrap(), json!({"a&b": 1}));
     }
 }
+
+fn glimmer_snapshot() -> &'static Path {
+    let snapshot = Path::new("/mnt/sparknest/hf-home/hub/models--meta-models--Muse-Glimmer-1.5-30B/snapshots/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa");
+    assert!(snapshot.is_dir(), "missing Glimmer checkpoint at {}", snapshot.display());
+    snapshot
+}
+
+#[test]
+fn glimmer_without_template_schema_support_uses_system_instruction() {
+    // Keep the real Glimmer identity and vocabulary, substituting only the
+    // pinned Spark template, which has no response_format variable.
+    let snapshot = glimmer_snapshot();
+    let dir = tempfile::tempdir().unwrap();
+    for file in ["config.json", "tokenizer_config.json", "tokenizer.json", "generation_config.json"] {
+        std::fs::copy(snapshot.join(file), dir.path().join(file)).unwrap();
+    }
+    std::fs::write(dir.path().join("chat_template.jinja"), TEMPLATE).unwrap();
+    let glimmer = MuseEncoding::from_snapshot(dir.path()).unwrap();
+    assert!(glimmer.is_glimmer());
+    let body = json!({"messages":[{"role":"user","content":"Reply in JSON."}]});
+    let mut options = options(&body);
+    options.response_format = Some(json!({"type":"json_schema","json_schema":{"name":"answer",
+        "schema":{"type":"object","description":"schema <|eot|>"}}}));
+    let prompt = glimmer.render(&body, &options).unwrap();
+    let (system, _) = prompt.split_once(END_OF_TURN).unwrap();
+    assert!(system.contains("Return only one valid JSON object matching the JSON Schema named answer: "));
+    assert_eq!(prompt.matches("schema < |eot|>").count(), 1);
+}
+
+#[test]
+fn glimmer_checkpoint_renders_native_schema_and_tool_history() {
+    let snapshot = glimmer_snapshot();
+    let glimmer = MuseEncoding::from_snapshot(snapshot).unwrap();
+    assert!(glimmer.is_glimmer());
+    assert_eq!(glimmer.tokens(), encoding().tokens());
+    let body = json!({"messages":[{"role":"user","content":"Look up Paris."},
+        {"role":"assistant","reasoning_content":"Check.", "tool_calls":[{"id":"a","type":"function",
+            "function":{"name":"weather","arguments":"{\"city\":\"Paris\"}"}}]},
+        {"role":"tool","tool_call_id":"a","content":"sunny"}],
+        "tools":[{"type":"function","function":{"name":"weather","parameters":{"type":"object"}}}],
+        "reasoning_effort":"medium"});
+    let mut options = options(&body);
+    options.response_format = Some(json!({"type":"json_schema","json_schema":{"name":"answer",
+        "schema":{"type":"object","description":"schema <|eot|>"}}}));
+    let rendered = glimmer.render(&body, &options).unwrap();
+    assert!(rendered.contains("Knowledge cutoff: 2026-02-28."));
+    assert!(rendered.contains("Tool Use Constraints:"));
+    assert!(rendered.contains("Reasoning strength: 32."));
+    assert!(rendered.contains("<|start|>assistant to=self<|message|>Check.<|eom|>"));
+    assert!(rendered.contains("<atem:parameter name=\"city\">Paris</atem:parameter>"));
+    assert!(rendered.contains("<|start|>tool weather<|message|>"));
+    assert!(rendered.ends_with("<|eot|><|start|>assistant"));
+    assert!(rendered.contains("output must adhere to the following json schema: "));
+    assert_eq!(rendered.matches("schema < |eot|>").count(), 1);
+    assert_eq!(encoding().render(&body, &options).unwrap().matches("schema < |eot|>").count(), 1);
+
+    use crate::openai::{build, ModelEncoding, ModelProfile};
+    let profile = ModelProfile::new("glimmer", ModelEncoding::Muse(std::sync::Arc::new(glimmer)))
+        .with_tokenizer(snapshot).unwrap();
+    let send = |extra: Value| {
+        let mut request = json!({"model":"glimmer","messages":[{"role":"user","content":"Weather?"}]});
+        request.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        build(&profile, Default::default(), &Default::default(), request)
+            .unwrap_or_else(|e| panic!("{}", e.message))
+    };
+    let job = send(json!({"response_format":options.response_format}));
+    assert_eq!(job.stop_token_ids, vec![200_001, 200_008]);
+    assert!(job.prompt().contains("output must adhere to the following json schema: "));
+    assert!(job.constraint.unwrap().0.contains(" to=user<|message|>"));
+    let tool = send(json!({"tools":body["tools"],"tool_choice":"required"}));
+    assert!(tool.constraint.unwrap().0.contains(" to=weather<|message|>"));
+}

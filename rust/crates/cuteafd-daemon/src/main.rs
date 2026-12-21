@@ -71,6 +71,8 @@ fn serve_media(command: &mut Commands) -> Option<ServeMedia<'_>> {
             vision: &mut args.media.vision, audio: None }),
         Commands::ServeNemoChonk(args) => Some(ServeMedia { snapshot: &args.snapshot,
             vision: &mut args.engine.media.vision, audio: None }),
+        Commands::ServeMuseGlimmer(args) => Some(ServeMedia { snapshot: &args.snapshot,
+            vision: &mut args.vision.vision, audio: None }),
         Commands::ServeMuse(args) => Some(ServeMedia { snapshot: &args.snapshot,
             vision: &mut args.vision, audio: Some(&mut args.audio) }),
         Commands::ServeQwen4(args) => Some(ServeMedia { snapshot: &args.engine.snapshot,
@@ -107,6 +109,7 @@ fn command_attention(command: &mut Commands) -> Option<(&std::path::Path, &mut c
         Commands::ServeMinimax(args) => Some((&args.snapshot, &mut args.attention, None)),
         Commands::ServeStep5(args) => Some((&args.snapshot, &mut args.attention, None)),
         Commands::Step5Golden(args) => Some((&args.snapshot, &mut args.attention, None)),
+        Commands::ServeMuseGlimmer(args) => Some((&args.snapshot, &mut args.attention, None)),
         Commands::ServeMuse(args) => Some((&args.snapshot, &mut args.attention, None)),
         Commands::MuseGolden(args) => Some((&args.engine.snapshot, &mut args.engine.attention, None)),
         _ => None,
@@ -166,6 +169,7 @@ fn resolve_command_attention_precision(command: &mut Commands) -> Result<()> {
         Commands::Step5Golden(args) => ("step5", &mut args.attention.attention_precision),
         Commands::ServeMinimax(args) => ("minimax_m3", &mut args.attention.attention_precision),
         Commands::MinimaxGolden(args) => ("minimax_m3", &mut args.attention.attention_precision),
+        Commands::ServeMuseGlimmer(args) => ("muse_glimmer", &mut args.attention.attention_precision),
         Commands::ServeMuse(args) => ("muse_spark", &mut args.attention.attention_precision),
         Commands::MuseGolden(args) => ("muse_spark", &mut args.engine.attention.attention_precision),
         Commands::ServeErgo(args) => ("ergo", &mut args.attention.attention_precision),
@@ -209,6 +213,7 @@ fn validate_command_host_cache_placement(command: &Commands) -> Result<()> {
         Commands::ServeKimi(args) => Some(("kimi_k3", &args.prefix)),
         Commands::ServeStep5(args) => Some(("step5", &args.prefix)),
         Commands::ServeMinimax(args) => Some(("minimax_m3", &args.prefix)),
+        Commands::ServeMuseGlimmer(args) => Some(("muse_glimmer", &args.prefix)),
         Commands::ServeMuse(args) => Some(("muse_spark", &args.prefix)),
         Commands::MuseGolden(args) => Some(("muse_spark", &args.engine.prefix)),
         Commands::ServeErgo(args) => Some(("ergo", &args.prefix)),
@@ -558,6 +563,27 @@ mod media_defaults_tests {
     }
 
     #[test]
+    fn glimmer_snapshot_dispatch_and_bundled_vision() -> anyhow::Result<()> {
+        use super::commands::family::{resolve, FamilyArgs, Kind};
+        use clap::Parser;
+        let snapshot = "/mnt/sparknest/hf-home/hub/models--meta-models--Muse-Glimmer-1.5-30B/snapshots/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa";
+        assert!(std::path::Path::new(snapshot).is_dir(), "missing Glimmer checkpoint at {snapshot}");
+        let resolved = resolve(Kind::Serve, FamilyArgs { family: None, args: [
+            "--snapshot", snapshot, "--native-lib", "/native.so", "--attention-precision", "bf16",
+            "--embedding-placement", "gpu", "--draft-policy", "off", "--decode-rows", "128",
+        ].into_iter().map(str::to_owned).collect() })?.unwrap();
+        assert_eq!(resolved.argv[1], "serve-muse-glimmer");
+        let mut command = super::cli::Cli::try_parse_from(resolved.argv)?.command;
+        super::select_command_attention(&mut command, resolved.view)?;
+        super::resolve_command_attention_precision(&mut command)?;
+        assert_eq!(super::resolve_serve_media(&mut command, MediaMode::Auto, MediaMode::Auto)?,
+            (MediaMode::Auto, MediaMode::Off));
+        assert_eq!(super::resolve_serve_media(&mut command, MediaMode::Off, MediaMode::Auto)?,
+            (MediaMode::Off, MediaMode::Off));
+        Ok(())
+    }
+
+    #[test]
     fn qualified_vision_defaults_auto_and_preserves_explicit_off() {
         assert_eq!(resolve_vision(None, None), MediaMode::Auto);
         assert_eq!(resolve_vision(None, Some(MediaMode::Off)), MediaMode::Off);
@@ -637,6 +663,7 @@ mod media_defaults_tests {
             ("serve-kimi", "kimi_k3", vec![]),
             ("serve-step5", "step5", vec![]),
             ("serve-minimax", "minimax_m3", vec![]),
+            ("serve-muse-glimmer", "muse_glimmer", vec![]),
             ("serve-muse", "muse_spark", vec![]),
             ("muse-golden", "muse_spark", vec!["--golden", "/golden"]),
             ("serve-ergo", "ergo", vec![]),
@@ -885,7 +912,7 @@ async fn run() -> Result<()> {
         args.memory = memory;
     } else if let Some(cap) = policy.gpu_cap {
         anyhow::ensure!(matches!(&command, Commands::ServeNative(_) | Commands::ServeLfm3(_) | Commands::ServeMimo(_)
-            | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeLing3(_) | Commands::ServeNemoChonk(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_) | Commands::ServeGlm(_)
+            | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeLing3(_) | Commands::ServeNemoChonk(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuseGlimmer(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_) | Commands::ServeGlm(_)
             | Commands::ServeDsv4(_) | Commands::V41Golden(_) | Commands::Dsv4Golden(_) | Commands::GlmGolden(_)
             | Commands::Lfm3Golden(_) | Commands::MimoGolden(_) | Commands::GlmfGolden(_) | Commands::Qwen4Golden(_) | Commands::Qwen35Golden(_) | Commands::Step5Golden(_) | Commands::KimiGolden(_) | Commands::MinimaxGolden(_) | Commands::Inkling2Golden(_) | Commands::Inkling2MiniGolden(_) | Commands::Hy4fGolden(_) | Commands::Hy4Golden(_) | Commands::ErgoGolden(_) | Commands::Ling3Golden(_) | Commands::NemoChonkGolden(_) | Commands::MuseGolden(_)),
             "--gpu-memory-cap applies only to coordinator serve/golden and plan commands");
@@ -913,7 +940,7 @@ async fn run() -> Result<()> {
             shared::memory_report::monitor("expertd", std::time::Duration::from_secs(10));
             shared::thermal::monitor("expertd");
         }
-        Commands::ServeNative(_) | Commands::ServeLfm3(_) | Commands::ServeMimo(_) | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeLing3(_) | Commands::ServeNemoChonk(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_)
+        Commands::ServeNative(_) | Commands::ServeLfm3(_) | Commands::ServeMimo(_) | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeLing3(_) | Commands::ServeNemoChonk(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuseGlimmer(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_)
         | Commands::ServeGlm(_) | Commands::ServeDsv4(_) => {
             shared::host_heap::start();
             tracing::info!(target: "cuteafd::fabric", source = "sparknest", status = cuteafd_transport::traffic::storage_status(), "local storage traffic source");
@@ -960,6 +987,7 @@ async fn run() -> Result<()> {
         Commands::ServeMinimax(args) => families::minimax_m3::serve::run(args).await,
         Commands::ServeKimi(args) => families::kimi_k3::serve::run(args).await,
         Commands::ServeStep5(args) => families::step5::serve::run_serve(args).await,
+        Commands::ServeMuseGlimmer(args) => families::muse_glimmer::serve::run(args).await,
         Commands::ServeMuse(args) => families::muse_spark::serve::run(args).await,
         Commands::MuseGolden(args) => families::muse_spark::packed_check::run(args).await,
         Commands::ServeQwen35(args) => families::qwen3_5::serve::run_serve(args).await,

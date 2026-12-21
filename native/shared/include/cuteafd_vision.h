@@ -73,7 +73,7 @@ typedef struct {
    * Every array below contains exactly depth host entries. */
   uint32_t hidden, depth, heads, kv_heads, head_dim, intermediate, patch_size, merger_width;
   float norm_eps; /* Muse: public feature RMS epsilon, internal LayerNorm stays 1e-5. */
-  uint32_t geometry_reserved;
+  uint32_t geometry_reserved; /* Muse bit 0: raster (1) vs transposed (0) position interpolation. */
   uint64_t patch_bias, pos_embed, merger_norm_bias, merger_fc1_bias, merger_fc2_bias;
   uint64_t merger_extra[8];
   const uint64_t *norm1_bias, *norm2_bias, *q_norm, *k_norm;

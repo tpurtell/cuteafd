@@ -37,6 +37,11 @@ pub fn template_effort(body: &Value) -> Result<Option<String>, String> {
 }
 
 pub fn template_context(body: &Value, options: &MusePromptOptions, bos: &str) -> Result<Value, String> {
+    template_context_for(body, options, bos, false)
+}
+
+pub(super) fn template_context_for(body: &Value, options: &MusePromptOptions, bos: &str,
+    native_schema: bool) -> Result<Value, String> {
     let thinking = crate::openai::chat::glm5::prompt::resolve_thinking(body)?;
     if !thinking && !options.tool_names.is_empty() {
         return Err("Muse thinking off pre-fills a final answer to the user and cannot be combined with tools".into());
@@ -52,7 +57,8 @@ pub fn template_context(body: &Value, options: &MusePromptOptions, bos: &str) ->
         Ok(converted)
     }).collect::<Result<Vec<_>, String>>()?;
     let mut instructions = Vec::new();
-    if let Some(text) = options.response_format.as_ref().and_then(response_format_instruction) {
+    let schema = options.response_format.as_ref().filter(|f| native_schema && f["type"] == "json_schema");
+    if let Some(text) = options.response_format.as_ref().filter(|_| schema.is_none()).and_then(response_format_instruction) {
         instructions.push(text);
     }
     if !options.tool_names.is_empty() {
@@ -76,6 +82,7 @@ pub fn template_context(body: &Value, options: &MusePromptOptions, bos: &str) ->
         }
     }
     let mut context = json!({"messages": messages, "bos_token": bos, "add_generation_prompt": true});
+    if let Some(schema) = schema { context["response_format"] = schema.clone(); }
     if !options.tool_names.is_empty() {
         let tools = body.get("tools").and_then(Value::as_array).ok_or("tools must be an array")?;
         context["tools"] = Value::Array(tools.iter().filter(|tool| tool["function"]["name"].as_str()

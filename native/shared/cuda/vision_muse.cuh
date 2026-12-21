@@ -1,6 +1,8 @@
 // Official Muse layouts; all transformer arithmetic is dispatched through b12x.
 constexpr int MUSE_HIDDEN=1536, MUSE_PATCH=1176, MUSE_INTER=8960;
 
+constexpr uint32_t MUSE_RASTER_POSITION = 1u;
+
 size_t scratch_muse(Owner* o,size_t tokens,int output_width) {
   size_t cursor=0,n=tokens*4;
   auto take=[&](auto& ptr,size_t bytes) {
@@ -22,15 +24,16 @@ size_t scratch_muse(Owner* o,size_t tokens,int output_width) {
 }
 
 bool valid_muse(const cuteafd_vision_spec& s) {
-  if(s.abi_version!=2 || s.reserved!=5 || s.geometry_reserved || !s.max_tokens || s.max_tokens>4096 ||
+  if(s.abi_version!=2 || s.reserved!=5 || (s.geometry_reserved & ~MUSE_RASTER_POSITION) || !s.max_tokens || s.max_tokens>4096 ||
+     (s.geometry_reserved==MUSE_RASTER_POSITION)!=(s.output_width==6656) ||
      s.hidden!=1536 || s.depth!=50 || s.heads!=16 || s.kv_heads!=16 || s.head_dim!=96 ||
-     s.intermediate!=8960 || s.patch_size!=14 || s.merger_width!=6144 || s.output_width!=8192 ||
+     s.intermediate!=8960 || s.patch_size!=14 || s.merger_width!=6144 || (s.output_width!=8192 && s.output_width!=6656) ||
      (!isfinite(s.norm_eps) || s.norm_eps<=0.0f) || !s.weight_bytes || s.weight_bytes>(4ULL<<30) ||
      s.patch_bias!=UINT64_MAX || s.merger_fc1_bias!=UINT64_MAX || s.merger_fc2_bias!=UINT64_MAX)return false;
   const uint64_t offsets[]={s.patch,s.pos_embed,s.merger_extra[0],s.merger_extra[1],s.merger_norm,
     s.merger_norm_bias,s.merger_fc1,s.merger_fc2,s.merger_extra[2],s.inv_freq};
   const size_t sizes[]={1536*1176*2,1024*1536*2,1536*2,1536*2,1536*2,1536*2,
-    4096*6144*2,4096*4096*2,8192*4096*2,24*4};
+    4096*6144*2,4096*4096*2,size_t(s.output_width)*4096*2,24*4};
   for(int i=0;i<10;++i)if(!extent(s,offsets[i],sizes[i]))return false;
   for(int i=3;i<8;++i)if(s.merger_extra[i]!=UINT64_MAX)return false;
   for(int i=0;i<50;++i) {
@@ -55,13 +58,24 @@ __global__ void muse_rgb_patches(const uint8_t* rgb,const float* lut,uint16_t* o
   }
 }
 
-// Match the official swapped-grid half-pixel interpolation and permuted +1 RoPE.
+// Spark samples the transposed grid. Glimmer uses raster-order interpolation.
+// Both use swapped +1 coordinates for axial RoPE after window permutation.
+struct MusePositionGrid {
+  int height, width;
+};
+__host__ __device__ constexpr MusePositionGrid muse_position_grid(int gh,int gw,uint32_t flags) {
+  return flags & MUSE_RASTER_POSITION ? MusePositionGrid{gh,gw} : MusePositionGrid{gw,gh};
+}
+static_assert(muse_position_grid(2,4,1).width==4 && muse_position_grid(4,2,1).width==2);
+static_assert(muse_position_grid(2,4,0).width==2 && muse_position_grid(4,2,0).width==4);
+
 __global__ void muse_position_metadata(int32_t* indices,float* weights,uint16_t* cosines,
-  uint16_t* sines,const int32_t* permutation,const float* freq,int gh,int gw) {
+  uint16_t* sines,const int32_t* permutation,const float* freq,int gh,int gw,uint32_t flags) {
   int row=blockIdx.x*blockDim.x+threadIdx.x;
   if(row>=gh*gw)return;
-  float sy=__fsub_rn(__fdiv_rn(__fmul_rn(float(row/gh)+.5f,32.f),float(gw)),.5f);
-  float sx=__fsub_rn(__fdiv_rn(__fmul_rn(float(row%gh)+.5f,32.f),float(gh)),.5f);
+  const auto [height,width]=muse_position_grid(gh,gw,flags);
+  float sy=__fsub_rn(__fdiv_rn(__fmul_rn(float(row/width)+.5f,32.f),float(height)),.5f);
+  float sx=__fsub_rn(__fdiv_rn(__fmul_rn(float(row%width)+.5f,32.f),float(width)),.5f);
   int fy=int(floorf(sy)),fx=int(floorf(sx));
   for(int y=0;y<2;++y)for(int x=0;x<2;++x) {
     int iy=fy+y,ix=fx+x,tap=y*2+x;
@@ -101,7 +115,7 @@ int encode_muse(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,
   const auto& s=o->spec;int64_t count=int64_t(gh)*gw;
   if(!o->uploaded || !rgb || !lut || !output || gh<2 || gw<2 || gh%2 || gw%2 ||
      count>int64_t(s.max_tokens)*4 || rgb_bytes!=uint64_t(count)*14*14*3 ||
-     output_bytes!=uint64_t(count/4)*8192*2)return cudaErrorInvalidValue;
+     output_bytes!=uint64_t(count/4)*s.output_width*2)return cudaErrorInvalidValue;
   int e=device_ok(o);if(e)return e;
   int n=int(count),units=n/4;auto stream=o->stream;
   auto& permutation=o->muse_permutation;auto& inverse=o->muse_inverse;auto& windows=o->muse_windows;
@@ -122,7 +136,7 @@ int encode_muse(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,
   MUSE_RUN(cudaMemcpyAsync(o->cu_seqlens,windows.data(),513*4,cudaMemcpyHostToDevice,stream));
   MUSE_LAUNCH((muse_rgb_patches<<<(size_t(n)*1176+255)/256,256,0,stream>>>(o->rgb,o->lut,o->patches,gh,gw)));
   MUSE_LAUNCH((muse_position_metadata<<<(n+255)/256,256,0,stream>>>(o->pos_indices,o->pos_weights,
-    o->muse_cos,o->muse_sin,o->col,reinterpret_cast<const float*>(o->weights+s.inv_freq),gh,gw)));
+    o->muse_cos,o->muse_sin,o->col,reinterpret_cast<const float*>(o->weights+s.inv_freq),gh,gw,s.geometry_reserved)));
   MUSE_RUN(observe(o,cb,ctx,-1,o->patches,n,1176,false));
   MUSE_RUN(observe(o,cb,ctx,-2,o->muse_cos,n,96,false));
   MUSE_RUN(observe(o,cb,ctx,-3,o->muse_sin,n,96,false));
@@ -174,9 +188,10 @@ int encode_muse(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,
   MUSE_RUN(muse_program(o,"vision_projection_h4096_o4096",{o->muse_adapter,o->weights+s.merger_fc2,o->muse_qkv},{uint64_t(units)}));
   MUSE_RUN(muse_program(o,"vision_gelu_h4096",{o->muse_qkv,o->muse_qkv},{uint64_t(units)}));
   MUSE_RUN(observe(o,cb,ctx,55,o->muse_qkv,units,4096,false));
-  MUSE_RUN(muse_program(o,"vision_projection_h4096_o8192",{o->muse_qkv,o->weights+s.merger_extra[2],o->output},{uint64_t(units)}));
-  MUSE_RUN(observe(o,cb,ctx,56,o->output,units,8192,false));
-  MUSE_RUN(media_feature_norm(o->output,units,8192,s.norm_eps,stream));
+  MUSE_RUN(muse_program(o,s.output_width==6656 ? "vision_projection_h4096_o6656" : "vision_projection_h4096_o8192",
+    {o->muse_qkv,o->weights+s.merger_extra[2],o->output},{uint64_t(units)}));
+  MUSE_RUN(observe(o,cb,ctx,56,o->output,units,s.output_width,false));
+  MUSE_RUN(media_feature_norm(o->output,units,s.output_width,s.norm_eps,stream));
   MUSE_RUN(cudaMemcpyAsync(output,o->output,output_bytes,cudaMemcpyDeviceToHost,stream));
   MUSE_RUN(cudaStreamSynchronize(stream));++o->ledger.encodes;
 #undef MUSE_LAUNCH

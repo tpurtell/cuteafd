@@ -280,7 +280,7 @@ impl TowerSpec {
             Some("mimo_v2") => Self::mimo(snapshot, max_tokens),
             Some("qwen4_exp" | "qwen4_moe") => Self::qwen_from_config(snapshot, &cfg, max_tokens.min(cuteafd_loader_io::media::QWEN_MAX_IMAGE_TOKENS)),
             Some("glm5_next") => Self::glm_flash(snapshot, max_tokens),
-            Some("muse_spark") => Self::muse(snapshot, max_tokens),
+            Some("muse_spark" | "muse_glimmer") => Self::muse(snapshot, max_tokens),
             Some("inkling2"|"inkling2_loop"|"step5_vl") => Self::perception(snapshot,max_tokens),
             Some("kimi_k3"|"kimi_k31") => kimi::tower(snapshot,max_tokens)
                 .map_err(|error| VisionError::Unsupported(error.to_string())),
@@ -453,6 +453,7 @@ impl TowerSpec {
             cuteafd_loader_io::media::ImageFamily::LingStill => "ling3",
             cuteafd_loader_io::media::ImageFamily::Qwen => "qwen4",
             cuteafd_loader_io::media::ImageFamily::GlmFlash => "glm5_flash",
+            cuteafd_loader_io::media::ImageFamily::Muse if self.native.geometry_reserved & muse::RASTER_POSITION != 0 => "muse_glimmer",
             cuteafd_loader_io::media::ImageFamily::Muse => "muse_spark",
             cuteafd_loader_io::media::ImageFamily::Mistral if self.native.geometry_reserved != 0 => {
                 let tanh_gelu = (self.native.geometry_reserved & 1) != 0;

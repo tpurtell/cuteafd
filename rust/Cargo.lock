@@ -789,6 +789,7 @@ dependencies = [
  "cuteafd-family-ling3",
  "cuteafd-family-mimo-v2",
  "cuteafd-family-minimax-m3",
+ "cuteafd-family-muse-glimmer",
  "cuteafd-family-muse-spark",
  "cuteafd-family-nemochonk",
  "cuteafd-family-qwen3-5",
@@ -1396,6 +1397,29 @@ dependencies = [
  "tower",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "cuteafd-family-muse-glimmer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "cuteafd-api",
+ "cuteafd-bench",
+ "cuteafd-core",
+ "cuteafd-daemon-shared",
+ "cuteafd-engine",
+ "cuteafd-ffi",
+ "cuteafd-hostcache",
+ "cuteafd-loader-io",
+ "cuteafd-loader-muse-glimmer",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

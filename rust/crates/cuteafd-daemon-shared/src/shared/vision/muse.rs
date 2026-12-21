@@ -1,12 +1,16 @@
 //! Official Muse BF16 tower packing; no LM tensor payload is read.
 use super::*;
 
+pub(super) const RASTER_POSITION: u32 = 1;
+
 impl TowerSpec {
     pub fn muse(snapshot: &Path, max_tokens: usize) -> Result<Self> {
         let cfg: serde_json::Value = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
         let layers = cuteafd_loader_io::media::muse_vision::validate_config(&cfg)
             .map_err(VisionError::Unsupported)?;
-        cuteafd_loader_io::media::muse_vision::scratch_bytes(max_tokens as u64)
+        let width = cuteafd_loader_io::media::muse_vision::output_width(&cfg)
+            .map_err(VisionError::Unsupported)?;
+        cuteafd_loader_io::media::muse_vision::scratch_bytes_for(&cfg, max_tokens as u64)
             .map_err(VisionError::Unsupported)?;
         let mut tensors = tower_catalog(snapshot, "model.vision_tower.")?;
         tensors.extend(tower_catalog(snapshot, "model.vision_adapter.")?);
@@ -29,7 +33,8 @@ impl TowerSpec {
             Ok(destination as u64)
         };
         let mut native = VisionSpec { abi_version:2, reserved:5, max_tokens:max_tokens as u32,
-            output_width:8192, hidden:1536, depth:50, heads:16, kv_heads:16, head_dim:96,
+            geometry_reserved:if cfg["model_type"] == "muse_glimmer" { RASTER_POSITION } else { 0 },
+            output_width:width as u32, hidden:1536, depth:50, heads:16, kv_heads:16, head_dim:96,
             intermediate:8960, patch_size:14, merger_width:6144, norm_eps:cuteafd_loader_io::media::muse_vision::feature_norm_eps(&cfg)
                 .map_err(VisionError::Unsupported)?,
             patch_bias:NO_VISION_OFFSET, merger_fc1_bias:NO_VISION_OFFSET,
@@ -70,7 +75,7 @@ impl TowerSpec {
         native.merger_norm_bias = put("model.vision_tower.ln_post.bias", &[1536])?;
         native.merger_fc1 = put("model.vision_adapter.fc1.weight", &[4096,6144])?;
         native.merger_fc2 = put("model.vision_adapter.fc2.weight", &[4096,4096])?;
-        native.merger_extra[2] = put("model.vision_projection.weight", &[8192,4096])?;
+        native.merger_extra[2] = put("model.vision_projection.weight", &[width,4096])?;
         drop(put);
         if reads.len() != tensors.len() {
             let known:BTreeSet<_> = reads.iter().map(|r| r.metadata.name.as_str()).collect();
@@ -85,7 +90,7 @@ impl TowerSpec {
         }
         let constant=ConstantRegion::fp32("rotary.inv_freq",native.inv_freq,
             (0..24).map(|i| axial_frequency(i,24)),
-            "f32 reciprocal pow(theta=10000,index/24)","Muse Spark vision rotary inverse frequencies (theta=10000)");
+            "f32 reciprocal pow(theta=10000,index/24)","Muse vision rotary inverse frequencies (theta=10000)");
         Self::from_parts_with_constants(native,reads,vec![constant])
     }
 }

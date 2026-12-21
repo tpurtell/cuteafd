@@ -19,6 +19,7 @@ pub const FAMILIES: &[(&str, &str, Option<&str>)] = &[
     ("qwen3_5", "serve-qwen35", Some("qwen35-golden")),
     ("kimi_k3", "serve-kimi", Some("kimi-golden")),
     ("step5", "serve-step5", Some("step5-golden")),
+    ("muse_glimmer", "serve-muse-glimmer", None),
     ("muse_spark", "serve-muse", Some("muse-golden")),
     ("minimax_m3", "serve-minimax", Some("minimax-golden")),
     ("inkling2", "serve-inkling2", Some("inkling2-golden")),

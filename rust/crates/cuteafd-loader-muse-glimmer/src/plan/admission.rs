@@ -321,6 +321,22 @@ pub fn solve(
                 );
             }
         }
+        // Rank::new reserves a pinned upload per stable destination before
+        // serving. Media shares the dead normalization plane on the GPU.
+        for (name, bytes) in [
+            ("metadata", 24 * rows),
+            ("pages", 4 * slots * context.maximum.div_ceil(PAGE_ROWS)),
+            ("media", 2 * rows * h),
+        ] {
+            allocations.push(p::Allocation::buffer(
+                format!("glimmer.r{rank}.upload.{name}"),
+                p::Location::PINNED,
+                bytes,
+                life,
+                Category::Staging,
+                "ordered text uploads",
+            ));
+        }
         if opts.decode_graphs {
             ensure!(
                 opts.decode_graph_buckets != BucketsMode::On,

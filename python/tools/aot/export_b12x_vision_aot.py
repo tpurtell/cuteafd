@@ -11,7 +11,8 @@ import sys
 CAPACITY = 16384
 HEADS = 16
 MUSE_GEOMETRY = dict(hidden=1536, intermediate=8960, patch_width=1176,
-                     merge=2, adapter_width=4096, output_width=8192)
+                     merge=2, adapter_width=4096)
+MUSE_OUTPUT_WIDTHS = (8192, 6656)  # Spark and Glimmer share all but the final projection.
 
 
 def muse_transformer_names():
@@ -24,8 +25,9 @@ def muse_transformer_names():
               ((h, 3 * h), (h, h), (h, i), (i, h))]
     names += [f"projection_h{w}_o{o}" for w, o in
               ((g["patch_width"], h), (h * g["merge"] ** 2, a),
-               (a, a), (a, g["output_width"]))]
+               (a, a), (a, MUSE_OUTPUT_WIDTHS[0]))]
     names += [f"gelu_h{w}" for w in dict.fromkeys((i, a))]
+    names += [f"projection_h{a}_o{o}" for o in MUSE_OUTPUT_WIDTHS[1:]]
     return [f"vision_{name}" for name in names]
 
 
@@ -255,7 +257,9 @@ def builders(group, *, head_dim=96, hidden=1536, bf16_products=False,
     """Static tower geometry only; image dimensions and rows remain launch data."""
     from b12x.integration.cuteafd import media
     if group == "transformer":
-        result = media.vision_transformer_programs(**MUSE_GEOMETRY)
+        result = {}
+        for output_width in MUSE_OUTPUT_WIDTHS:
+            result.update(media.vision_transformer_programs(**MUSE_GEOMETRY, output_width=output_width))
         if [f"vision_{name}" for name in result] != muse_transformer_names():
             raise ValueError("Muse transformer declaration inventory differs from CMake")
         return result
