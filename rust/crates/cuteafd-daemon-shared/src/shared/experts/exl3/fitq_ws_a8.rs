@@ -6,7 +6,8 @@
 //! pinned revision; `pinned_constants_match_sparkinfer` guards drift.
 use anyhow::{bail, ensure, Result};
 use serde::Deserialize;
-use cuteafd_loader_io::formats::exl3_storage::{fitq_srow_header_bytes, FITQ_FQ2, FITQ_FQ3, FITQ_Q4K6, FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K4P5, FITQ_Q3K5,
+use cuteafd_loader_io::formats::exl3_storage::{fitq_srow_header_bytes, FITQ_FQ0P5, FITQ_FQ0P75, FITQ_FQ1, FITQ_FQ1P25,
+    FITQ_FQ1P5, FITQ_FQ1P75, FITQ_FQ2, FITQ_FQ3, FITQ_Q4K6, FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K4P5, FITQ_Q3K5,
     FITQ_Q_SROW_HEADER_BYTES};
 
 /// `FitqWsA8Kernel.WS_ABI_VERSION` of the pinned fused schedule.
@@ -154,6 +155,8 @@ fn code_max_magnitude(bits: usize, factor: Option<f32>) -> Result<f64> {
     if fitq_srow_header_bytes(bits) != 0 {
         let centre2 = match bits {
             FITQ_FQ2 | FITQ_Q3K2P5 => 45, FITQ_FQ3 => 38, FITQ_Q2K3P5 => 42, FITQ_Q3K4P5 => 57, FITQ_Q3K5 => 229,
+            // Codes below 2 bits (#1052): SparkInfer `FITQ_LOW_LAYOUTS[...].centre2`.
+            FITQ_FQ0P5 => 3, FITQ_FQ0P75 => 2, FITQ_FQ1 => 15, FITQ_FQ1P25 | FITQ_FQ1P5 | FITQ_FQ1P75 => 30,
             _ => bail!("unknown FITQ Q code {bits}"),
         };
         let Some(half) = factor.filter(|v| v.is_finite() && *v > 0.0) else {
@@ -235,13 +238,15 @@ fn block_maxima(table: &[impl Scale], hidden: usize, what: &str, empty: bool) ->
     Ok((table.len() / hidden, blocks))
 }
 
-/// Host copies of one resident layer's FC2 scale tables, as bound to the kernel.
-pub(super) struct ScaleTables<'s, T> {
+/// Host copies of one resident layer's FC2 scale tables, as bound to the kernel: the two tiers of a paired
+/// program (`N = 2`), or the [`SLOTS`] slots of the FITQ 2.0 slot ABI (#1053), absent slots with code
+/// [`ABSENT_CODE`], no unit factor and an empty table.
+pub(super) struct ScaleTables<'s, T, const N: usize = 2> {
     pub hidden: usize,
-    pub bits: [usize; 2],
-    pub q_factors: [Option<f32>; 2],
-    /// Each tier's native `fitq_srow` FC2 table, `[fc2_experts, hidden]`.
-    pub w2_srow: [&'s [T]; 2],
+    pub bits: [usize; N],
+    pub q_factors: [Option<f32>; N],
+    /// Each tier's (slot's) native `fitq_srow` FC2 table, `[fc2_experts, hidden]`.
+    pub w2_srow: [&'s [T]; N],
     /// F16 `down_svh`, `[svh_rows, hidden]`.
     pub down_svh: &'s [u16],
     /// The resident descriptor map's words.
@@ -251,18 +256,51 @@ pub(super) struct ScaleTables<'s, T> {
     pub descriptor_bits: u32,
 }
 
+/// Slots of the FITQ 2.0 slot ABI (SparkInfer `fitq2_slots_ws_a8.WS8S_SLOTS`).
+pub(super) const SLOTS: usize = 4;
+/// Code of an absent slot (`WS8S_ABSENT_CODE`).
+pub(super) const ABSENT_CODE: usize = 0;
+
 /// `B_eff = max_t(C_t * u_t * B_w2_t)`, the block-coupled FC2 weight-scale envelope
 /// (`compute_fitq_w2_scale_bound` with `broadcast_svh=False` and a descriptor map).
 pub(super) fn effective_w2_bound(tables: &ScaleTables<'_, impl Scale>) -> Result<f64> {
+    check_tiers(&tables.bits)?;
+    let magnitudes = [Some(code_max_magnitude(tables.bits[0], tables.q_factors[0])?),
+        Some(code_max_magnitude(tables.bits[1], tables.q_factors[1])?)];
+    bound_of(tables, magnitudes)
+}
+
+/// [`effective_w2_bound`] on the slot ABI (SparkInfer `compute_fitq_w2_scale_bound_slots`, #1053 (c)): `k` resident
+/// slots of distinct codes first, each with its own code magnitude and FC2 table, then absent slots. A maximum over
+/// the experts the descriptor maps to each slot: independent of slot order, and equal to the paired bound of the same
+/// experts for `k <= 2`.
+pub(super) fn effective_w2_bound_slots(tables: &ScaleTables<'_, impl Scale, SLOTS>) -> Result<f64> {
+    let k = tables.bits.iter().take_while(|&&bits| bits != ABSENT_CODE).count();
+    ensure!(k >= 1, "FITQ WS A8 slot ABI binds at least one resident slot");
+    let mut magnitudes = [None; SLOTS];
+    for slot in 0..SLOTS {
+        let bits = tables.bits[slot];
+        if slot >= k {
+            ensure!(bits == ABSENT_CODE && tables.q_factors[slot].is_none() && tables.w2_srow[slot].is_empty(),
+                "FITQ WS A8 slot {slot} follows an absent slot: absent slots are last, code 0, no unit, no table");
+            continue;
+        }
+        ensure!(!tables.bits[..slot].contains(&bits), "FITQ WS A8 slot {slot} repeats code {bits}");
+        magnitudes[slot] = Some(code_max_magnitude(bits, tables.q_factors[slot])?);
+    }
+    bound_of(tables, magnitudes)
+}
+
+/// The envelope over the tiers (slots) with a magnitude; a `None` tier must have no routed FC2 expert.
+fn bound_of<const N: usize>(tables: &ScaleTables<'_, impl Scale, N>, magnitudes: [Option<f64>; N]) -> Result<f64> {
     let hidden = tables.hidden;
     ensure!(hidden > 0 && hidden % 128 == 0, "FITQ WS A8 hidden {hidden} is not a multiple of 128");
-    check_tiers(&tables.bits)?;
-    let magnitudes = [code_max_magnitude(tables.bits[0], tables.q_factors[0])?,
-        code_max_magnitude(tables.bits[1], tables.q_factors[1])?];
     let units = hidden / 128;
     let (svh_rows, svh) = block_maxima(tables.down_svh, hidden, "down_svh", false)?;
-    let srows = [block_maxima(tables.w2_srow[0], hidden, "tier0 w2 row scale", true)?,
-        block_maxima(tables.w2_srow[1], hidden, "tier1 w2 row scale", true)?];
+    let mut srows = Vec::with_capacity(N);
+    for (tier, table) in tables.w2_srow.iter().enumerate() {
+        srows.push(block_maxima(table, hidden, &format!("tier{tier} w2 row scale"), true)?);
+    }
     let total = tables.total_experts;
     let row2 = (total > 0).then(|| tables.descriptor.get(2 * total..3 * total)).flatten()
         .ok_or_else(|| anyhow::anyhow!("FITQ WS A8 descriptor map lacks row 2 of {total} experts"))?;
@@ -276,7 +314,7 @@ pub(super) fn effective_w2_bound(tables: &ScaleTables<'_, impl Scale>) -> Result
             "FITQ WS A8 descriptor names tier {tier} FC2 expert {local}, but that tier's w2 row-scale table has {} rows",
             rows.unwrap_or(0));
     }
-    let mut bounds = [0f32; 2];
+    let mut bounds = [0f32; N];
     for (tier, (fc2_experts, srow)) in srows.iter().enumerate() {
         if *fc2_experts == 0 { continue; }
         let selected = row2.iter().enumerate().filter_map(|(combined, &word)| {
@@ -297,7 +335,13 @@ pub(super) fn effective_w2_bound(tables: &ScaleTables<'_, impl Scale>) -> Result
             }
         }
     }
-    let effective = (magnitudes[0] * f64::from(bounds[0])).max(magnitudes[1] * f64::from(bounds[1]));
+    let mut effective = 0f64;
+    for (tier, magnitude) in magnitudes.iter().enumerate() {
+        match magnitude {
+            Some(magnitude) => effective = effective.max(magnitude * f64::from(bounds[tier])),
+            None => ensure!(bounds[tier] == 0.0, "FITQ WS A8 tier {tier} has no code but routed FC2 experts"),
+        }
+    }
     ensure!(effective.is_finite() && effective >= 0.0, "FITQ WS A8 invalid weight-scale bound {effective}");
     Ok(effective)
 }
@@ -562,6 +606,75 @@ mod tests {
         assert!(bound(&srow0, &descriptor).unwrap_err().to_string().contains("tier 0 FC2 expert 2"));
         descriptor[8] = 2 << 9;
         assert!(bound(&srow0, &descriptor).unwrap_err().to_string().contains("tier 2"));
+    }
+
+    /// #1053 (c): the slot ABI envelope with per-slot code magnitudes (low codes included).
+    #[test]
+    fn slot_bound_matches_paired_is_order_free_and_refuses_bad_slots() -> Result<()> {
+        use cuteafd_loader_io::formats::exl3_storage::fitq_fixed_factor;
+
+        let factor = |bits: usize| fitq_fixed_factor(bits).map(f32::from_bits);
+        for (bits, centre2) in [(FITQ_FQ0P5, 3.0), (FITQ_FQ0P75, 2.0), (FITQ_FQ1, 15.0), (FITQ_FQ1P25, 30.0),
+            (FITQ_FQ1P5, 30.0), (FITQ_FQ1P75, 30.0)] {
+            assert_eq!(code_max_magnitude(bits, factor(bits))?, centre2 * f64::from(factor(bits).unwrap()));
+        }
+        let hidden = 256;
+        let experts = 6;
+        // Slot (tier) per FC2 expert, and each slot's FC2 rows in expert order.
+        let slots = [0usize, 1, 2, 0, 2, 1];
+        let rows = |k: usize, slot: usize| (0..experts).filter(|&e| slots[e] % k == slot).count();
+        let table = |k: usize, slot: usize| -> Vec<f32> {
+            (0..rows(k, slot) * hidden).map(|i| 0.25 + ((i * 7 + slot * 13) % 97) as f32 / 64.0).collect()
+        };
+        let descriptor = |k: usize, order: &[usize]| -> Vec<i32> {
+            let mut seen = [0i32; SLOTS];
+            let mut words = vec![0i32; 3 * experts];
+            for e in 0..experts {
+                let slot = order[slots[e] % k];
+                words[2 * experts + e] = ((slot as i32) << 9) | seen[slot];
+                seen[slot] += 1;
+            }
+            words
+        };
+        let mut svh = vec![f16(1.0); experts * hidden];
+        svh[4 * hidden + 3] = f16(-2.0);
+        // k = 2 equals the paired envelope of the same experts.
+        let (t0, t1) = (table(2, 0), table(2, 1));
+        let pair = [FITQ_FQ2, FITQ_FQ3];
+        let paired = effective_w2_bound(&ScaleTables { hidden, bits: pair, q_factors: pair.map(factor),
+            w2_srow: [&t0, &t1], down_svh: &svh, descriptor: &descriptor(2, &[0, 1]), total_experts: experts,
+            descriptor_bits: 9 })?;
+        let slotted = effective_w2_bound_slots(&ScaleTables { hidden, bits: [pair[0], pair[1], 0, 0],
+            q_factors: [factor(pair[0]), factor(pair[1]), None, None], w2_srow: [&t0, &t1, &[], &[]], down_svh: &svh,
+            descriptor: &descriptor(2, &[0, 1]), total_experts: experts, descriptor_bits: 9 })?;
+        assert_eq!(slotted, paired);
+        // k = 3 (low codes): the same experts in reversed slot order give the same envelope.
+        let codes = [FITQ_FQ0P5, FITQ_FQ1P25, FITQ_FQ2];
+        let t = [table(3, 0), table(3, 1), table(3, 2)];
+        let forward = effective_w2_bound_slots(&ScaleTables { hidden, bits: [codes[0], codes[1], codes[2], 0],
+            q_factors: [factor(codes[0]), factor(codes[1]), factor(codes[2]), None],
+            w2_srow: [&t[0], &t[1], &t[2], &[]], down_svh: &svh, descriptor: &descriptor(3, &[0, 1, 2]),
+            total_experts: experts, descriptor_bits: 9 })?;
+        let reversed = effective_w2_bound_slots(&ScaleTables { hidden, bits: [codes[2], codes[1], codes[0], 0],
+            q_factors: [factor(codes[2]), factor(codes[1]), factor(codes[0]), None],
+            w2_srow: [&t[2], &t[1], &t[0], &[]], down_svh: &svh, descriptor: &descriptor(3, &[2, 1, 0]),
+            total_experts: experts, descriptor_bits: 9 })?;
+        assert!(forward > 0.0 && forward == reversed, "{forward} != {reversed}");
+        // Refusals: a repeated code, a resident slot after an absent one, an absent slot with a table, and a
+        // descriptor routed into an absent slot.
+        let tables = |bits: [usize; SLOTS], w2: [&[f32]; SLOTS], words: &[i32]| -> Result<f64> {
+            effective_w2_bound_slots(&ScaleTables { hidden, bits, q_factors: bits.map(|b| (b != 0).then(|| factor(b)).flatten()),
+                w2_srow: w2, down_svh: &svh, descriptor: words, total_experts: experts, descriptor_bits: 9 })
+        };
+        let d3 = descriptor(3, &[0, 1, 2]);
+        assert!(tables([codes[0], codes[0], codes[2], 0], [&t[0], &t[1], &t[2], &[]], &d3).is_err());
+        assert!(tables([codes[0], 0, codes[2], 0], [&t[0], &[], &t[2], &[]], &d3).is_err());
+        assert!(tables([codes[0], codes[1], codes[2], 0], [&t[0], &t[1], &t[2], &t[0]], &d3).is_err());
+        let mut into_absent = d3.clone();
+        into_absent[2 * experts] = 3 << 9;
+        assert!(tables([codes[0], codes[1], codes[2], 0], [&t[0], &t[1], &t[2], &[]], &into_absent).is_err());
+        assert!(tables([0, 0, 0, 0], [&[], &[], &[], &[]], &d3).is_err());
+        Ok(())
     }
 
     #[test]
