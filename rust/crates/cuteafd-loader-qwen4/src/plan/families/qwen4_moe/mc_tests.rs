@@ -63,8 +63,10 @@ fn mc_configs_open_as_exl3_publications_and_keep_the_official_geometry() {
         assert!(model.spec().notes[0].contains("MC EXL3 K2/K3/K4"), "{:?}", model.spec().notes);
         // Unknown quantization methods and codebooks are refused before any header.
         let mut other = config.clone();
-        other["quantization_config"]["codebook"] = "mcg2".into();
-        assert!(Qwen4MoeFp8::configuration(&other).unwrap_err().to_string().contains("codebook"));
+        for unsupported in ["mcg2", "fitq"] {
+            other["quantization_config"]["codebook"] = unsupported.into();
+            assert!(Qwen4MoeFp8::configuration(&other).unwrap_err().to_string().contains("codebook"));
+        }
         other["quantization_config"] = serde_json::json!({"quant_method": "awq"});
         assert!(Qwen4MoeFp8::configuration(&other).unwrap_err().to_string().contains("quant_method"));
     }

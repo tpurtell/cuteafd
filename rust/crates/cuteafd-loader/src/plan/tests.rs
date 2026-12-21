@@ -3040,19 +3040,8 @@ fn glm5_flash_mixed_exl3_tiers_share_one_package() {
     assert_eq!(report.expert_storage, Some(Exl3StorageSource::Headers));
 }
 
-fn fitq_f32_projection(stem: &str, n: usize, k: usize, key: usize) -> Vec<Tensor> {
-    let mut tensors = exl3_codebook(stem, n, k, key, "fitq");
-    for (name, dtype, _) in &mut tensors {
-        if name.ends_with(".fitq_srow") { *dtype = "F32"; }
-    }
-    tensors
-}
-
-/// Exercise both family descriptors against the exporter's actual ordered
-/// tags. The second tier appears only in a later layer's down projection.
 #[test]
-fn fitq_checkpoint_pair_follows_all_backbone_projections() -> anyhow::Result<()> {
-    use cuteafd_loader_placement::plan::experts_core::{spark_recipe, SparkRecipeRefusal};
+fn fitq_native_tags_match_the_exporter() -> anyhow::Result<()> {
     use cuteafd_loader_io::formats::exl3_storage::FITQ_SPLIT_TIERS;
     let output = std::process::Command::new("python3")
         .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../python/tools/lib"))
@@ -3063,168 +3052,19 @@ fn fitq_checkpoint_pair_follows_all_backbone_projections() -> anyhow::Result<()>
     assert_eq!(exports.iter().map(|(pair, _)| *pair).collect::<Vec<_>>(), cuteafd_ffi::FITQ_ROUTED_PAIRS);
     for (pair, tag) in exports {
         assert_eq!(layout::spark_slots::exl3_tiers_have_segments(&pair), pair == FITQ_SPLIT_TIERS);
-        for (family, name, mut config, hidden, intermediate, worlds) in [
-            (&cuteafd_loader_glm5_flash::plan::families::glm5_flash::GLM5_FLASH as &dyn Family,
-                "glmf", glm5_flash_config(3), 4096, 2048, &[1, 2, 4, 8][..]),
-            (&cuteafd_loader_qwen4::plan::families::qwen4_moe::QWEN4_MOE,
-                "qwen4moe", qwen4_moe_mc_config("fitq", pair[0]), 2048, 512, &[1, 2, 4][..]),
-        ] {
-            config["quantization_config"] = qwen4_moe_mc_config("fitq", pair[0])["quantization_config"].clone();
-            config["quantization_config"]["fitq_format"] = json!(3);
-            let mut tensors = Vec::new();
-            for (layer, proj, n, k, key) in [
-                (1, "up_proj", intermediate, hidden, pair[0]),
-                (2, "gate_proj", intermediate, hidden, pair[0]),
-                (2, "down_proj", hidden, intermediate, pair[1]),
-            ] {
-                let stem = format!("model.language_model.layers.{layer}.mlp.experts.0.{proj}");
-                tensors.extend(fitq_f32_projection(&stem, n, k, key));
-            }
-            // Neither the dense core nor a draft projection selects the target decoder.
-            tensors.extend(exl3_codebook("model.language_model.layers.1.self_attn.o_proj", hidden, hidden, 8, "fitq"));
-            tensors.extend(exl3_codebook("mtp.layers.0.mlp.experts.0.up_proj", intermediate, hidden, 4, "fitq"));
-            let dir = snapshot(config, &tensors);
-            let mut checkpoint = Checkpoint::open(dir.path())?;
-            let model = family.open(&checkpoint)?;
-            let package = format!("{name}:exl3-k{tag}-fitq");
-            for (stem, members) in format::group_by_stem(&checkpoint.tensors) {
-                if !stem.starts_with("model.") || !stem.contains(".mlp.experts.") { continue; }
-                let role = family.classify(model.spec(), &members["trellis"].meta.name).unwrap();
-                let mut operand = format::detect(&members)?;
-                model.accepts(&role, &stem, &mut operand).map_err(anyhow::Error::msg)?;
-                let contract = model.experts(&operand).unwrap();
-                assert_eq!(contract.package, package);
-                if pair != FITQ_SPLIT_TIERS { assert!(contract.spark_worlds.is_empty()); }
-            }
-            // A header subset that lost the sole second-tier projection
-            // cannot select the uniform package of its remaining markers.
-            checkpoint.tensors.retain(|t| !t.meta.name.contains(".down_proj."));
-            use cuteafd_loader_plan::plan::files::{ReadRole, required_tensors_for_family};
-            let required = required_tensors_for_family(family, &checkpoint, ReadRole::Spark { rank: 0, world: 2 })?;
-            assert!(required.contains("model.language_model.layers.2.mlp.experts.0.down_proj.fitq"));
-            let partial = family.open(&checkpoint)?;
-            let groups = format::group_by_stem(&checkpoint.tensors);
-            let stem = "model.language_model.layers.1.mlp.experts.0.up_proj";
-            let role = family.classify(partial.spec(), &groups[stem]["trellis"].meta.name).unwrap();
-            let mut operand = format::detect(&groups[stem])?;
-            let error = partial.accepts(&role, stem, &mut operand).unwrap_err();
-            assert!(error.contains("incomplete FITQ routed headers"), "{error}");
-            assert!(partial.experts(&operand).is_none());
-            if pair != FITQ_SPLIT_TIERS {
-                for &world in worlds {
-                    assert!(matches!(spark_recipe(&package, intermediate, world),
-                        Err(SparkRecipeRefusal::MissingFitqCensus { .. })));
-                }
-            }
-        }
+        assert_eq!(cuteafd_loader_io::formats::exl3_storage::tier_tag(&pair), tag);
     }
     Ok(())
 }
 
-/// Use complete routed headers so the family, catalog and residency all
-/// resolve the same pair. GLM's appended MTP layer carries a third marker.
 #[test]
-fn fitq_catalog_isolates_glm_mtp_and_refuses_missing_spark_census() -> anyhow::Result<()> {
-    use cuteafd_core::{ExecutionOwner, OwnerExtent};
-    use cuteafd_loader_io::Exl3Codebook;
-    use cuteafd_loader_placement::{V41Exl3Layer, placement::SparkWorkingSet,
-        plan::{experts_core::SparkRecipeRefusal, fitq_prefill::Request}};
-    let pair = [10325, 2030];
-    let extent = OwnerExtent { owner: ExecutionOwner::Prefill, capacity: 4096, compiled: 4096,
-        staging_rows: 4096, buffered_units: 1 };
-    for (family, mut config, first, experts, hidden, intermediate) in [
-        (&cuteafd_loader_glm5_flash::plan::families::glm5_flash::GLM5_FLASH as &dyn Family,
-            glm5_flash_config(3), 1, 288, 4096, 2048),
-        (&cuteafd_loader_qwen4::plan::families::qwen4_moe::QWEN4_MOE,
-            qwen4_moe_mc_config("fitq", pair[0]), 0, 256, 2048, 512),
-    ] {
-        let glm = family.id() == "glm5_flash";
-        let layers = config["text_config"]["num_hidden_layers"].as_u64().unwrap() as usize;
-        config["quantization_config"] = json!({"quant_method":"exl3", "bits":2.5, "codebook":"fitq", "fitq_format":3});
-        let mut tensors = Vec::new();
-        for layer in first..layers + usize::from(glm) {
-            for expert in 0..if layer == layers { 1 } else { experts } {
-                for (proj, n, k) in [("gate_proj", intermediate, hidden), ("up_proj", intermediate, hidden),
-                        ("down_proj", hidden, intermediate)] {
-                    let stem = format!("model.language_model.layers.{layer}.mlp.experts.{expert}.{proj}");
-                    let key = if layer == layers { 4 } else if layer == first { pair[0] } else { pair[1] };
-                    tensors.extend(fitq_f32_projection(&stem, n, k, key));
-                }
-            }
-        }
-        if glm {
-            let mut bad = config.clone();
-            bad["quantization_config"].as_object_mut().unwrap().remove("codebook");
-            bad["quantization_config"]["fitq_format"] = json!(2);
-            let err = crate::read_expert_catalog(snapshot(bad, &tensors).path()).err().unwrap();
-            assert!(format!("{err:#}").contains("requires F16 fitq_srow"), "{err:#}");
-        }
-        let variants = if glm { &[(false, false), (true, false), (false, true), (true, true)][..] }
-            else { &[(false, false)][..] };
-        for &(omit_arch, omit_book) in variants {
-            let mut cfg = config.clone();
-            if omit_arch { cfg.as_object_mut().unwrap().remove("architectures"); }
-            if omit_book { cfg["quantization_config"].as_object_mut().unwrap().remove("codebook"); }
-            let dir = snapshot(cfg, &tensors);
-            let catalog = crate::read_expert_catalog(dir.path())?;
-            let exl3 = catalog.exl3().unwrap();
-            assert_eq!(exl3.storage, Exl3StorageSource::Headers);
-            assert_eq!(exl3.codebook(), Exl3Codebook::FitqF32);
-            assert_eq!(exl3.decoder_tiers(), pair);
-            assert_eq!(exl3.residency(V41Exl3Layer::Backbone(first), 1, 0)?.tiers, pair);
-            if glm {
-                let draft = format!("model.language_model.layers.{layers}.mlp.experts.0.up_proj");
-                assert_eq!(exl3.projections[&draft].bits, 4);
-            }
-            let cp = Checkpoint::open(dir.path())?;
-            let model = family.open(&cp)?;
-            let stem = format!("model.language_model.layers.{first}.mlp.experts.0.up_proj");
-            let members = format::group_tensor_refs(cp.tensors.iter().filter(|t| t.meta.name.starts_with(&stem)));
-            let operand = format::detect(&members[&stem])?;
-            let package = model.experts(&operand).unwrap().package;
-            assert_eq!(package, format!("{}:exl3-kq3k2p5fq3-fitq", if glm { "glmf" } else { "qwen4moe" }));
-            let working = SparkWorkingSet { rtx_layers: vec![], spark_layers: vec![first], spark_ranks: 2, prefill_lanes: 1 };
-            let err = layout::spark_slots::catalog_owner_bytes_with(&catalog, family.id(), &working, 0,
-                extent, Request::Exact, None).unwrap_err();
-            assert_eq!(err.downcast_ref::<SparkRecipeRefusal>(),
-                Some(&SparkRecipeRefusal::MissingFitqCensus { package, world: 2 }), "{err:#}");
-        }
+fn plain_exl3_fitq_is_rejected_before_family_planning() {
+    for mut config in [glm5_flash_config(3), qwen4_moe_mc_config("mul1", 4)] {
+        config["quantization_config"] = json!({"quant_method":"exl3", "bits":4, "codebook":"fitq"});
+        let dir = snapshot(config, &[]);
+        let error = Checkpoint::open(dir.path()).err().unwrap();
+        assert!(format!("{error:#}").contains("standalone FITQ 2.0"), "{error:#}");
     }
-    Ok(())
-}
-
-/// The MC-FITQ form of `tensors`' routed EXL3 experts: `.mcg` becomes `.fitq`, the signs are stored in rows
-/// of 128 (FITQ format 2) and each projection gains `fitq_srow` F16 `[N]` beside its `svh`.
-fn fitq_routed(tensors: &[Tensor]) -> Vec<Tensor> {
-    tensors.iter().flat_map(|(name, dtype, shape)| {
-        if !name.contains(".mlp.experts.") { return vec![(name.clone(), *dtype, shape.clone())]; }
-        if let Some(stem) = name.strip_suffix(".mcg") { return vec![(format!("{stem}.fitq"), *dtype, vec![])]; }
-        let signs = name.ends_with(".suh") || name.ends_with(".svh");
-        let mut members = vec![(name.clone(), *dtype, if signs { vec![shape[0] / 128, 128] } else { shape.clone() })];
-        if let Some(stem) = name.strip_suffix(".svh") { members.push((format!("{stem}.fitq_srow"), *dtype, shape.clone())); }
-        members
-    }).collect()
-}
-
-/// FITQ routed experts are GLM 5.3 Flash only: GLM 5.3 refuses them by name
-/// and never synthesizes an expert package.
-#[test]
-fn glm5_refuses_fitq_routed_experts() {
-    let mut config = glm5_config();
-    config["quantization_config"] = exl3_compact(4);
-    config["quantization_config"]["codebook"] = json!("fitq");
-    config["quantization_config"]["fitq_format"] = json!(2);
-    let mut tensors = glm5_tensors(|_, _, _| Vec::new());
-    for expert in 0..256 {
-        for (projection, n, k) in [("gate_proj", 2048, 6144), ("up_proj", 2048, 6144), ("down_proj", 6144, 2048)] {
-            tensors.extend(exl3(&format!("model.layers.1.mlp.experts.{expert}.{projection}"), n, k, 4));
-        }
-    }
-    let report = plan(snapshot(config, &fitq_routed(&tensors)).path(), &sparks(6)).unwrap();
-    assert!(!report.executable(), "{}", render(&report));
-    assert!(report.experts.is_none(), "{:?}", report.experts.as_ref().map(|e| &e.package));
-    let reason = &rejected(&report, Component::RoutedExpert)[0];
-    assert!(reason.contains("FITQ routed experts run on GLM 5.3 Flash only"), "{reason}");
 }
 
 /// A standard exllamav3 GLM 5.3 Flash checkpoint: the exllamav3 config
@@ -3310,7 +3150,7 @@ fn glm5_flash_standard_exllamav3_checkpoint_is_ready() {
     three_inst["quantization_config"]["codebook"] = json!("3inst");
     let report = plan(snapshot(three_inst, &tensors).path(), &quant_options(4)).unwrap();
     let reason = &rejected(&report, Component::RoutedExpert)[0];
-    assert!(reason.contains("quantization_config.codebook=\"3inst\": this build runs the MCG, MUL1 or FITQ codebook"), "{reason}");
+    assert!(reason.contains("quantization_config.codebook=\"3inst\": this build runs the MCG or MUL1 codebook"), "{reason}");
 
     let mut mul1 = config.clone();
     mul1["quantization_config"]["codebook"] = json!("mul1");
@@ -3347,44 +3187,6 @@ fn glm5_flash_standard_exllamav3_checkpoint_is_ready() {
     assert!(missing_msg.contains("refusing fallback to MCG"), "{missing_msg}");
     assert!(missing_msg.contains("--codebook mul1"), "{missing_msg}");
 
-    // FITQ routed experts run on their own K4/K6 package (exl3-glmf-k4q4k6-fitq): a uniform
-    // K4 checkpoint resolves the (4,6) decoder tiers, never MCG/MUL1's K3/K4 programs.
-    // Sparks host them at the even worlds (no compact FITQ storage), as the card layouts do.
-    let mut fitq = config.clone();
-    fitq["quantization_config"]["codebook"] = json!("fitq");
-    fitq["quantization_config"]["fitq_format"] = json!(2);
-    let fitq_dir = snapshot(fitq.clone(), &fitq_routed(&tensors));
-    let fitq_report = plan(fitq_dir.path(), &quant_options(4)).unwrap();
-    assert_eq!(component(&fitq_report, Component::RoutedExpert).status, Status::Ready, "{}", render(&fitq_report));
-    let contract = fitq_report.experts.as_ref().unwrap();
-    assert_eq!((contract.package.as_str(), contract.spark_worlds.as_slice()), ("glmf:exl3-k4q4k6-fitq", &[2, 4, 8][..]));
-    assert!(fitq_report.executable(), "{}", render(&fitq_report));
-    for sparks in [2, 4] {
-        let report = plan(fitq_dir.path(), &quant_options(sparks)).unwrap();
-        assert!(report.executable(), "TP{sparks}: {}", render(&report));
-    }
-    let fitq_catalog = crate::read_expert_catalog(fitq_dir.path()).unwrap();
-    let fitq_manifest = fitq_catalog.exl3().unwrap();
-    assert_eq!((fitq_manifest.codebook(), fitq_manifest.decoder_tiers()), (cuteafd_loader_io::Exl3Codebook::Fitq, &[4, 1046][..]));
-    let detail = format!("{:#}", cuteafd_loader_glm5_flash::placement::families::glm5_flash::expert_workspace(
-        &fitq_catalog, Some(&share.join("PROGRAMS.json")), 1, 1).unwrap_err());
-    assert!(detail.contains("export and install exl3-glmf-k4q4k6-fitq with --codebook fitq"), "{detail}");
-    // K6 tiers are admitted too; widths without a FITQ expert tier are not.
-    let k6: Vec<_> = tensors.iter().map(|(name, dtype, shape)| match name.strip_suffix(".trellis") {
-        Some(_) if name.contains(".mlp.experts.") => (name.clone(), *dtype, vec![shape[0], shape[1], 96]),
-        _ => (name.clone(), *dtype, shape.clone()),
-    }).collect();
-    let k6_report = plan(snapshot(fitq.clone(), &fitq_routed(&k6)).path(), &quant_options(4)).unwrap();
-    assert_eq!(component(&k6_report, Component::RoutedExpert).status, Status::Ready, "{}", render(&k6_report));
-    assert_eq!(k6_report.experts.as_ref().unwrap().package, "glmf:exl3-k4q4k6-fitq");
-    let k8: Vec<_> = tensors.iter().map(|(name, dtype, shape)| match name.strip_suffix(".trellis") {
-        Some(_) if name.contains(".mlp.experts.") => (name.clone(), *dtype, vec![shape[0], shape[1], 128]),
-        _ => (name.clone(), *dtype, shape.clone()),
-    }).collect();
-    let k8_report = plan(snapshot(fitq, &fitq_routed(&k8)).path(), &quant_options(4)).unwrap();
-    assert!(k8_report.experts.is_none());
-    let reason = &rejected(&k8_report, Component::RoutedExpert)[0];
-    assert!(reason.contains("K8"), "{reason}");
     let mul1_root = share.join("exl3/exl3-glmf-k34-mul1/rtx-tp1/m1");
     std::fs::create_dir_all(&mul1_root).unwrap();
     // Missing "codebook": "mul1" in v41_exl3.json fails closed.

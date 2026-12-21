@@ -402,7 +402,7 @@ impl GlmFlash {
         let vision = glm_flash_vision_resident_weights(checkpoint);
         let core_shapes = crate::families::glm5_flash::core::expected(&cfg);
         Ok(GlmFlashModel {
-            fitq_pair: cuteafd_loader_placement::plan::experts_core::checkpoint_fitq_pair(checkpoint, cfg.layers)
+            fitq_pair: cuteafd_loader_placement::plan::experts_core::checkpoint_fitq_pair(checkpoint)
                 .map_err(|e| e.to_string()),
             cache_cfg: cfg,
             core_shapes,

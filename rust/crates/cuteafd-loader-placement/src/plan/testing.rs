@@ -635,33 +635,16 @@ pub fn exl3_manifest(compact: &Value, projections: &[(String, usize, usize, usiz
             // Rates are independent of the marker and may be fractional.
             let rate = cuteafd_loader_io::formats::exl3_storage::bits_per_weight(*bits);
             let bits_per_weight = if rate.fract() == 0.0 { json!(rate as usize) } else { json!(rate) };
-            let mut entry = json!({"quant_format": "exl3", "bits_per_weight": bits_per_weight, "stored_tensors": {
+            let entry = json!({"quant_format": "exl3", "bits_per_weight": bits_per_weight, "stored_tensors": {
                 format!("{name}.trellis"): {"torch_dtype": "int16", "shape": [k / 16, n / 16,
                     cuteafd_loader_io::formats::exl3_storage::trellis_width(*bits)]},
                 format!("{name}.suh"): {"torch_dtype": "float16", "shape": [k]},
                 format!("{name}.svh"): {"torch_dtype": "float16", "shape": [n]},
                 format!("{name}.{marker}"): {"torch_dtype": "int32", "shape": []}}});
-            // FITQ entries name their width's code and store the per-output row scale.
-            // FITQ formats 2 and 3 store the signs in rows of their rotation width (128 here) and repeat it.
-            if marker == "fitq" {
-                let srow_dtype = if compact.get(FITQ_FORMAT_KEY).and_then(Value::as_u64) == Some(FITQ_FORMAT_F32) {
-                    "float32"
-                } else {
-                    "float16"
-                };
-                entry["codebook"] = json!(cuteafd_loader_io::Exl3Codebook::Fitq.native_name(*bits));
-                entry["stored_tensors"][format!("{name}.fitq_srow")] = json!({"torch_dtype": srow_dtype, "shape": [n]});
-                entry["stored_tensors"][format!("{name}.suh")]["shape"] = json!([k / 128, 128]);
-                entry["stored_tensors"][format!("{name}.svh")]["shape"] = json!([n / 128, 128]);
-                entry["rotation"] = json!({"input": 128, "output": 128});
-            }
             (name.clone(), entry)
         })
         .collect();
     manifest["tensor_storage"] = Value::Object(storage);
-    if marker == "fitq" && manifest.get(FITQ_FORMAT_KEY).is_none() {
-        manifest[FITQ_FORMAT_KEY] = json!(FITQ_FORMAT_ROTATION);
-    }
     manifest
 }
 
@@ -1761,8 +1744,7 @@ pub fn write_ergo_installed_inventory(dir: &Path) -> std::path::PathBuf {
 }
 
 /// The official Qwen4-35B-A3B `config.json` (7e689cc8) with an MC EXL3 declaration in place
-/// of its FP8 `quantization_config`, as MCQ writes the original view (`codebook`: mcg, mul1
-/// or fitq; routed `bits`). The BF16 source and FP8 configs are identical apart from that section.
+/// of its FP8 quantization config, with MCG or MUL1 routed experts.
 pub fn qwen4_moe_mc_config(codebook: &str, bits: usize) -> Value {
     let mut config: Value = serde_json::from_str(include_str!("../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"))
         .expect("qwen4_moe text config fixture");
@@ -1773,7 +1755,6 @@ pub fn qwen4_moe_mc_config(codebook: &str, bits: usize) -> Value {
     let declared = if rate.fract() == 0.0 { json!(rate as usize) } else { json!(rate) };
     let mut declaration = json!({"quant_method": "exl3", "format": "exl3", "checkpoint_format": "exl3", "bits": declared,
         "codebook": codebook});
-    if codebook == "fitq" { declaration[FITQ_FORMAT_KEY] = json!(FITQ_FORMAT_ROTATION); }
     if let Some(multiplier) = match codebook { "mul1" => Some(0x83DC_D12Du64), _ => None } {
         declaration["codebook_multiplier"] = json!(multiplier);
     }
@@ -1781,21 +1762,10 @@ pub fn qwen4_moe_mc_config(codebook: &str, bits: usize) -> Value {
     config
 }
 
-use cuteafd_loader_io::formats::exl3_storage::{FITQ_FORMAT_F32, FITQ_FORMAT_KEY, FITQ_FORMAT_ROTATION};
-
-/// One EXL3 projection `[n, k]` at `bits` in `codebook` (mcg, mul1 or fitq: FITQ's
-/// `.fitq` marker plus its `fitq_srow` F16 `[n]` row scale, its signs in rows of 128 as formats 2 and 3 store them).
 pub fn exl3_codebook(name: &str, n: usize, k: usize, bits: usize, codebook: &str) -> Vec<Tensor> {
     match codebook {
         "mcg" => exl3(name, n, k, bits),
         "mul1" => exl3_mul1(name, n, k, bits),
-        "fitq" => vec![
-            t(format!("{name}.trellis"), "I16", &[k / 16, n / 16, cuteafd_loader_io::formats::exl3_storage::trellis_width(bits)]),
-            t(format!("{name}.suh"), "F16", &[k / 128, 128]),
-            t(format!("{name}.svh"), "F16", &[n / 128, 128]),
-            t(format!("{name}.fitq_srow"), "F16", &[n]),
-            t(format!("{name}.fitq"), "I32", &[]),
-        ],
         other => panic!("unknown EXL3 codebook {other}"),
     }
 }

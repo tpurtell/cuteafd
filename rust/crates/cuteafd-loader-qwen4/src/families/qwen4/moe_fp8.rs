@@ -187,7 +187,7 @@ impl Qwen4MoeFp8 {
     }
 
     /// The routed-expert storage `quantization_config` declares: the official dynamic block
-    /// FP8 release, or an MC EXL3 checkpoint (MCG, MUL1 or FITQ codebook).
+    /// FP8 release, or an MC EXL3 checkpoint (MCG or MUL1 codebook).
     pub fn publication(config: &serde_json::Value) -> Result<Publication, InventoryError> {
         let quant = &config["quantization_config"];
         match quant["quant_method"].as_str() {
@@ -216,11 +216,11 @@ impl Qwen4MoeFp8 {
     }
 
     /// The EXL3 codebook an MC checkpoint's `quantization_config` declares (`codebook`:
-    /// mcg, mul1 or fitq; MCG when omitted). Routed experts and the compact trellis core
+    /// mcg or mul1, defaulting to MCG). Routed experts and the compact trellis core
     /// share it.
     pub fn mc_codebook(config: &serde_json::Value) -> Result<Exl3Codebook, InventoryError> {
         let Some(declared) = config["quantization_config"].get("codebook") else { return Ok(Exl3Codebook::Mcg) };
-        declared.as_str().and_then(Exl3Codebook::from_marker)
+        declared.as_str().and_then(Exl3Codebook::from_marker).filter(|book| !book.is_fitq())
             .ok_or_else(|| InventoryError::Config(format!("unsupported MC EXL3 codebook {declared}")))
     }
 

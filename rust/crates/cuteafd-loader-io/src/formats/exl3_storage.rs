@@ -1,11 +1,8 @@
 //! EXL3 storage maps, read from the checkpoint itself.
 //!
 //! exllamav3 stores a quantized linear `M` (`K` inputs, `N` outputs) as
-//! `M.trellis` (I16 `[K/16, N/16, 16 * bits]`; half-rate K=2.5 for FITQ q3k2p5 or MUL1: `[K/16, N/16, 40]`), the unpacked input/output
-//! sign-and-scale vectors `M.suh` (F16 `[K]`) and `M.svh` (F16 `[N]`; FITQ formats 2 and 3 store them as
-//! `[K/R, R]` and `[N/R, R]`, `R` the width of the Hadamard blocks of that side, and its storage
-//! record repeats both as `rotation: {"input": R, "output": R}`, see [`check_fitq_format`]; CuteAFD runs
-//! `R = 128` on both sides and refuses any other width), and a
+//! `M.trellis` (I16 `[K/16, N/16, 16 * bits]`, with 40 words for MUL1 K2.5),
+//! sign-and-scale vectors `M.suh` (F16 `[K]`) and `M.svh` (F16 `[N]`), and a
 //! codebook marker whose presence selects the codebook: `M.mcg` (MCG; exllamav3
 //! writes I32 `[]`, other exporters I32 `[1]`), `M.mul1` (MUL1), or none
 //! (3INST). Releases before `suh`/`svh` stored packed sign bitfields `M.su` /
@@ -384,7 +381,6 @@ pub struct Exl3StoredTensor {
 }
 
 /// One EXL3 module as stored: marker-selected codebook, unpacked rotations.
-/// A FITQ module also stores `fitq_srow`, its per-output rotated-basis scale.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Exl3Module {
     pub codebook: Exl3Codebook,
@@ -393,69 +389,6 @@ pub struct Exl3Module {
     pub output_features: usize,
     /// `trellis`, `suh`, `svh` and the selected codebook marker, by suffix.
     pub tensors: BTreeMap<String, Exl3StoredTensor>,
-}
-
-/// The width of the Hadamard blocks every rotation uses: the layout implies it (MCG, MUL1), and a FITQ
-/// sign record must state it (CuteAFD runs no other width).
-pub const ROTATION_BLOCK: usize = 128;
-
-/// The quantization metadata's FITQ format key. Every FITQ package declares it (FITQ format 1.0, without
-/// the key and with flat sign records, is retired: #874).
-pub const FITQ_FORMAT_KEY: &str = "fitq_format";
-/// Explicit rotations with F16 scales (2) or F32 scales (3).
-pub const FITQ_FORMAT_ROTATION: u64 = 2;
-pub const FITQ_FORMAT_F32: u64 = 3;
-
-pub fn stated_fitq_format(value: &Value) -> bool {
-    matches!(value.as_u64(), Some(FITQ_FORMAT_ROTATION | FITQ_FORMAT_F32))
-}
-
-/// Checks every FITQ module of `modules` against the format its package declares in `metadata`.
-/// Formats 2 and 3 state the widths of every matrix in the sign shapes, which the storage records repeat
-/// (`check_entry_rotation`). A FITQ package without [`FITQ_FORMAT_KEY`] (format 1.0, retired) or naming
-/// another format is refused.
-pub fn check_fitq_format<'a>(metadata: &Value, modules: impl IntoIterator<Item = (&'a String, &'a Exl3Module)>)
-    -> Result<(), String> {
-    let f32_rows = metadata[FITQ_FORMAT_KEY] == FITQ_FORMAT_F32;
-    let stated = match metadata.get(FITQ_FORMAT_KEY) {
-        None => false,
-        Some(value) if stated_fitq_format(value) => true,
-        Some(value) => return Err(format!("{FITQ_FORMAT_KEY} {value} is not a format this build reads \
-            (2: F16 rows, 3: F32 rows, both with stated rotations)")),
-    };
-    let mut book = None;
-    for (name, module) in modules.into_iter().filter(|(_, module)| module.codebook.is_fitq()) {
-        if *book.get_or_insert(module.codebook) != module.codebook {
-            return Err(format!("{name}: mixed FITQ fitq_srow dtypes in one package"));
-        }
-        if !stated {
-            return Err(format!("{name}: the package declares no {FITQ_FORMAT_KEY}; FITQ format 1.0 is retired \
-                (this build reads 2 or 3)"));
-        }
-        if (module.codebook == Exl3Codebook::FitqF32) != f32_rows {
-            let expected = if f32_rows { "F32" } else { "F16" };
-            return Err(format!("{name}: {FITQ_FORMAT_KEY} requires {expected} fitq_srow"));
-        }
-    }
-    Ok(())
-}
-
-/// The rotation block width of a FITQ sign record of `features` signs: the `R` of `[features / R, R]`, a
-/// power of two. Flat FITQ signs were format 1.0 (retired).
-fn stated_rotation(shape: &[usize], features: usize) -> Result<usize, String> {
-    match *shape {
-        [blocks, width] if width.is_power_of_two() && blocks > 0 && blocks.checked_mul(width) == Some(features) => Ok(width),
-        _ => Err(format!("FITQ signs of shape {shape:?} (expected [{features} / R, R] with R a power of two; \
-            flat FITQ signs are format 1.0, which is retired)")),
-    }
-}
-
-impl Exl3Module {
-    /// Whether both sign records state a rotation width by their shape (FITQ formats 2 and 3), which
-    /// `exl3_module` checked is 128 on both sides.
-    fn states_rotation(&self) -> bool {
-        ["suh", "svh"].iter().all(|suffix| self.tensors.get(*suffix).is_some_and(|t| t.shape.len() == 2))
-    }
 }
 
 /// EXL3 modules by name (the tensor names without their suffix).
@@ -510,7 +443,10 @@ pub fn exl3_module<'a>(
         (None, _) => Exl3Codebook::Mcg, // Missing marker gets a named 3INST error below.
     };
     let marker = codebook.marker();
-    let fitq = codebook == Exl3Codebook::Fitq;
+    if codebook.is_fitq() || member("fitq_srow").is_some() {
+        return Err(unsupported(if codebook.is_fitq() { "fitq" } else { "fitq_srow" },
+            "legacy EXL3 FITQ requires a standalone FITQ 2.0 checkpoint"));
+    }
     if let Some(suffix) = ["su", "sv"].into_iter().find(|s| member(s).is_some()) {
         return Err(unsupported(suffix, "packed EXL3 sign bitfield (su/sv, written by exllamav3 before suh/svh)"));
     }
@@ -525,18 +461,12 @@ pub fn exl3_module<'a>(
     if trellis.dtype != DType::I16 {
         return Err(malformed("trellis", format!("trellis dtype {} (expected i16)", dtype_label(&trellis.dtype))));
     }
-    // A 40-word FITQ tile is q3k2p5. MUL1 keeps its independent K2.5 key.
     let half_rate_codebook = codebook == Exl3Codebook::Mul1;
-    let stream = FITQ_STREAMS.into_iter().find(|&key| fitq && trellis_width(key) == *packed);
     let bits = if half_rate_codebook && *packed == trellis_width(EXL3_K2P5) {
         EXL3_K2P5
-    } else if fitq && *packed == trellis_width(FITQ_Q4K6) {
-        FITQ_Q4K6
-    } else if let Some(key) = stream {
-        key
     } else if *packed == 0 || packed % 16 != 0 || !(1..=8).contains(&(packed / 16)) {
         return Err(malformed("trellis", format!(
-            "trellis last dim {packed} is not 16 x bits for 1..=8 bits (or 40 for FITQ / MUL1 or 56/72/88 for FITQ)")));
+            "trellis last dim {packed} is not 16 x bits for 1..=8 bits (or 40 for MUL1 K2.5)")));
     } else {
         packed / 16
     };
@@ -549,14 +479,6 @@ pub fn exl3_module<'a>(
         return Err(malformed("trellis", format!("{} bytes for {k} x {n} at K{label} (expected {expected})",
             trellis.byte_length)));
     }
-    if fitq && stream.is_none() && !matches!(bits, 4 | FITQ_Q4K6 | 8) {
-        return Err(unsupported("fitq", &format!("EXL3 FITQ codebook at K{bits} (unsupported FITQ rate)")));
-    }
-    // Keep routed-only codes out of the dense core loader.
-    if fitq && !fitq_dense_code(bits) && !super::exl3_contract::routed(stem) {
-        return Err(unsupported("fitq", &format!(
-            "EXL3 FITQ codebook at K{label} outside routed experts (unsupported dense FITQ code)")));
-    }
     // Half-rate MUL1 K=2.5 decodes in routed-expert kernels only: dense MUL1 supports K3/K4/K5/K6/K8.
     if codebook == Exl3Codebook::Mul1 && bits == EXL3_K2P5 && !super::exl3_contract::routed(stem) {
         return Err(unsupported("mul1",
@@ -564,42 +486,20 @@ pub fn exl3_module<'a>(
     }
     let mut tensors = BTreeMap::new();
     tensors.insert("trellis".to_owned(), Exl3StoredTensor { dtype: DType::I16, shape: trellis.shape.clone() });
-    let mut expected = vec![
+    let expected = [
         ("suh", DType::F16, vec![k], 2 * k as u64),
         ("svh", DType::F16, vec![n], 2 * n as u64),
         (marker, DType::I32, vec![], 4),
     ];
-    let mut codebook = codebook;
-    if fitq {
-        let dtype = if member("fitq_srow").is_some_and(|t| t.dtype == DType::F32) {
-            codebook = Exl3Codebook::FitqF32;
-            DType::F32
-        } else { DType::F16 };
-        let bytes = n.checked_mul(codebook.row_scale_bytes(1)).ok_or_else(overflow)?;
-        expected.push(("fitq_srow", dtype, vec![n], bytes as u64));
-    }
     for (suffix, dtype, shape, bytes) in expected {
         let Some(tensor) = member(suffix) else {
             return Err(if suffix == marker {
-                unsupported("trellis", "EXL3 3INST codebook (no .mcg, .mul1 or .fitq marker)")
-            } else if suffix == "fitq_srow" {
-                malformed(suffix, "missing FITQ row scale (a .fitq trellis needs fitq_srow)".into())
+                unsupported("trellis", "EXL3 3INST codebook (no .mcg or .mul1 marker)")
             } else {
                 malformed(suffix, "missing EXL3 companion (a trellis needs suh, svh and a codebook marker)".into())
             });
         };
-        // FITQ signs carry their rotation width in their shape (formats 2 and 3, [`check_fitq_format`]).
-        let signs = fitq && matches!(suffix, "suh" | "svh");
-        if signs {
-            let features = if suffix == "suh" { k } else { n };
-            let width = stated_rotation(&tensor.shape, features).map_err(|reason| malformed(suffix, reason))?;
-            if width != ROTATION_BLOCK {
-                let side = if suffix == "suh" { "input" } else { "output" };
-                return Err(unsupported(suffix, &format!(
-                    "FITQ {side} rotation of {width}: CuteAFD runs {ROTATION_BLOCK}-wide {side} rotations only (technical limit)")));
-            }
-        }
-        let shape_ok = if suffix == marker { mcg_marker_shape(&tensor.shape) } else { signs || tensor.shape == shape };
+        let shape_ok = if suffix == marker { mcg_marker_shape(&tensor.shape) } else { tensor.shape == shape };
         if tensor.dtype != dtype || !shape_ok || tensor.byte_length != bytes {
             let expected = if suffix == marker { "i32 [] or [1]".to_owned() } else {
                 format!("{} {shape:?}", dtype_label(&dtype))
@@ -609,7 +509,7 @@ pub fn exl3_module<'a>(
         }
         tensors.insert(suffix.to_owned(), Exl3StoredTensor { dtype, shape: tensor.shape.clone() });
     }
-    if let Some(extra) = suffixes.iter().find(|s| !(["trellis", "suh", "svh", marker].contains(s) || (fitq && **s == "fitq_srow"))) {
+    if let Some(extra) = suffixes.iter().find(|s| !["trellis", "suh", "svh", marker].contains(s)) {
         return Err(if *extra == "bias" {
             unsupported("bias", "EXL3 projection bias")
         } else {
@@ -687,9 +587,6 @@ fn parse_storage_metadata_for_role(path: &std::path::Path, bytes: &[u8],
     struct StorageEntry {
         #[serde(default, deserialize_with = "present")] quant_format: Option<Value>,
         #[serde(default)] bits_per_weight: Option<Value>,
-        #[serde(default, deserialize_with = "present")] in_features: Option<Value>,
-        #[serde(default, deserialize_with = "present")] out_features: Option<Value>,
-        #[serde(default, deserialize_with = "present")] stored_out_features: Option<Value>,
         #[serde(default, deserialize_with = "present")] mcg_multiplier: Option<Value>,
         #[serde(default, deserialize_with = "present")] mul1_multiplier: Option<Value>,
         #[serde(default, deserialize_with = "present")] codebook: Option<Value>,
@@ -700,9 +597,6 @@ fn parse_storage_metadata_for_role(path: &std::path::Path, bytes: &[u8],
     /// without being built.
     #[derive(serde::Deserialize)]
     struct CodeEntry { #[serde(default, deserialize_with = "present")] codebook: Option<Value> }
-    trait Coded { fn codebook(&self) -> Option<&Value>; }
-    impl Coded for StorageEntry { fn codebook(&self) -> Option<&Value> { self.codebook.as_ref() } }
-    impl Coded for CodeEntry { fn codebook(&self) -> Option<&Value> { self.codebook.as_ref() } }
     struct Storage<E>(std::collections::HashMap<String, E>);
     impl<'de, E: serde::Deserialize<'de>> serde::Deserialize<'de> for Storage<E> {
         fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
@@ -722,17 +616,6 @@ fn parse_storage_metadata_for_role(path: &std::path::Path, bytes: &[u8],
             }
             de.deserialize_map(Entries(std::marker::PhantomData))
         }
-    }
-    /// Keep code identities for later validation against selected shard headers.
-    fn declared_codes<E: Coded>(storage: &Storage<E>) -> serde_json::Map<String, Value> {
-        storage.0.iter().filter_map(|(name, entry)| entry.codebook().and_then(Value::as_str)
-            .filter(|code| code.starts_with("fitq_"))
-            .map(|code| (name.clone(), serde_json::json!({"codebook": code})))).collect()
-    }
-    /// `tensor_storage` as the parsed metadata keeps it: `true`, or the FITQ codes only it names
-    /// ([`adopt_declared_codes`]).
-    fn kept(codes: serde_json::Map<String, Value>) -> Value {
-        if codes.is_empty() { Value::Bool(true) } else { Value::Object(codes) }
     }
     fn check_storage(file: &str, storage: Storage<StorageEntry>, derived: &Exl3StorageMap, routed_only: bool) -> anyhow::Result<()> {
         ensure!(!storage.0.is_empty(), "tensor_storage missing or empty");
@@ -760,8 +643,6 @@ fn parse_storage_metadata_for_role(path: &std::path::Path, bytes: &[u8],
                 ensure!(module.codebook == Exl3Codebook::Mul1, "{file} at {name}: declared multiplier disagrees with header codebook marker");
             }
             check_entry_code(module, entry.codebook.as_ref()).map_err(|reason| anyhow::anyhow!("{file} at {name}: {reason}"))?;
-            check_fitq_extent(module, entry.in_features.as_ref(), entry.out_features.as_ref(), entry.stored_out_features.as_ref())
-                .map_err(|reason| anyhow::anyhow!("{file} at {name}: {reason}"))?;
             check_entry_rotation(module, entry.rotation.as_ref()).map_err(|reason| anyhow::anyhow!("{file} at {name}: {reason}"))?;
             ensure!(entry.bits_per_weight.as_ref().is_some_and(|value| declares_bits(value, module.bits)),
                 "{file} disagrees with the safetensors headers at {name}: map K{} (bits_per_weight {}) headers K{}",
@@ -799,12 +680,14 @@ fn parse_storage_metadata_for_role(path: &std::path::Path, bytes: &[u8],
                     storage = true;
                     if let Some(derived) = self.derived {
                         let storage = map.next_value::<Storage<StorageEntry>>()?;
-                        let codes = declared_codes(&storage);
                         check_storage(self.file, storage, derived, self.routed_only).map_err(M::Error::custom)?;
-                        fields.insert(key, kept(codes));
+                        fields.insert(key, Value::Bool(true));
                     } else {
-                        let codes = declared_codes(&map.next_value::<Storage<CodeEntry>>()?);
-                        if !codes.is_empty() { fields.insert(key, kept(codes)); }
+                        let entries = map.next_value::<Storage<CodeEntry>>()?;
+                        if let Some((name, _)) = entries.0.iter().find(|(_, entry)|
+                            entry.codebook.as_ref().and_then(Value::as_str).is_some_and(|s| s.starts_with("fitq_"))) {
+                            return Err(M::Error::custom(format!("{name}: EXL3 FITQ is unsupported")));
+                        }
                     }
                 } else {
                     let value = map.next_value()?;
@@ -815,7 +698,6 @@ fn parse_storage_metadata_for_role(path: &std::path::Path, bytes: &[u8],
             }
             if self.derived.is_some() && !storage { return Err(M::Error::custom("missing tensor_storage")); }
             let fields = Value::Object(fields);
-            if let Some(derived) = self.derived { check_fitq_format(&fields, derived).map_err(M::Error::custom)?; }
             Ok(fields)
         }
     }
@@ -914,8 +796,6 @@ pub fn parse_storage_map(file: &str, storage: &Value) -> Result<Exl3StorageMap, 
             return Err(map_error(module, "declared multiplier disagrees with header codebook marker".into()));
         }
         check_entry_code(&parsed, entry.get("codebook")).map_err(|reason| map_error(module, reason))?;
-        check_fitq_extent(&parsed, entry.get("in_features"), entry.get("out_features"), entry.get("stored_out_features"))
-            .map_err(|reason| map_error(module, reason))?;
         check_entry_rotation(&parsed, entry.get("rotation")).map_err(|reason| map_error(module, reason))?;
         if !entry.get("bits_per_weight").is_some_and(|value| declares_bits(value, parsed.bits)) {
             return Err(map_error(module, format!("bits_per_weight {} but its trellis is K{}",
@@ -926,57 +806,20 @@ pub fn parse_storage_map(file: &str, storage: &Value) -> Result<Exl3StorageMap, 
     Ok(map)
 }
 
-/// FITQ storage entries must name the code selected by the headers.
 fn check_entry_code(module: &Exl3Module, declared: Option<&Value>) -> Result<(), String> {
-    let code = module.codebook.native_name(module.bits);
-    match (module.codebook.marker_book(), declared) {
-        (Exl3Codebook::Fitq, Some(value)) if value.as_str() == Some(code) => Ok(()),
-        (Exl3Codebook::Fitq, Some(value)) => Err(format!("storage codebook {value} disagrees with the K{} FITQ headers ({code})", bits_tag(module.bits))),
-        (Exl3Codebook::Fitq, None) => Err(format!("FITQ storage entry lacks its code (codebook {code})")),
-        (_, Some(value)) => Err(format!("storage codebook {value} on a {} module (only FITQ entries name a code)",
+    match declared {
+        Some(value) => Err(format!("storage codebook {value} on a {} module (EXL3 entries cannot name a code)",
             module.codebook.marker().to_ascii_uppercase())),
-        (_, None) => Ok(()),
+        None => Ok(()),
     }
 }
 
-/// Logical outputs can be shorter than the stored axis. Only the last
-/// rotation block may be padded, and every stored row contributes bytes.
-fn check_fitq_extent(module: &Exl3Module, input: Option<&Value>, logical: Option<&Value>,
-    stored: Option<&Value>) -> Result<(), String> {
-    if !module.codebook.is_fitq() || !module.states_rotation() { return Ok(()); }
-    let output = module.output_features as u64;
-    if input.is_some_and(|v| v.as_u64() != Some(module.input_features as u64))
-        || stored.is_some_and(|v| v.as_u64() != Some(output))
-        || logical.is_some_and(|v| !v.as_u64().is_some_and(|n| n > 0 && n <= output && output - n < ROTATION_BLOCK as u64)) {
-        return Err(format!("FITQ feature counts disagree with stored {} x {output}", module.input_features));
-    }
-    Ok(())
-}
-
-/// The storage entry of a FITQ matrix whose sign records state rotation widths repeats them as
-/// `{"input": 128, "output": 128}`, the only widths `exl3_module` admits. No other entry has a rotation.
 fn check_entry_rotation(module: &Exl3Module, declared: Option<&Value>) -> Result<(), String> {
-    match (module.codebook.is_fitq() && module.states_rotation(), declared) {
-        (true, Some(value)) if *value == serde_json::json!({"input": ROTATION_BLOCK, "output": ROTATION_BLOCK}) => Ok(()),
-        (true, Some(value)) => Err(format!(
-            "storage rotation {value} disagrees with the sign records ({ROTATION_BLOCK} x {ROTATION_BLOCK})")),
-        (true, None) => Err("FITQ storage entry states no rotation; no width is implied".into()),
-        (false, Some(value)) => Err(format!("storage rotation {value} on a {} module whose sign records state none",
+    match declared {
+        Some(value) => Err(format!("storage rotation {value} on a {} module whose sign records state none",
             module.codebook.marker().to_ascii_uppercase())),
-        (false, None) => Ok(()),
+        None => Ok(()),
     }
-}
-
-/// Check the compact storage metadata against the physical tile identity.
-pub fn adopt_declared_codes(derived: &mut Exl3StorageMap, metadata: &Value) -> anyhow::Result<()> {
-    let Some(storage) = metadata.get("tensor_storage").and_then(Value::as_object) else { return Ok(()) };
-    for (name, module) in derived.iter_mut() {
-        let declared = storage.get(name).and_then(|entry| entry.get("codebook"));
-        if declared.is_some() {
-            check_entry_code(module, declared).map_err(|reason| anyhow::anyhow!("{name}: {reason}"))?;
-        }
-    }
-    Ok(())
 }
 
 fn describe_module(module: &Exl3Module) -> String {
@@ -1071,8 +914,8 @@ pub fn check_quantization_config(quant: &Value) -> Result<(), Exl3StorageError> 
     for (key, value) in object {
         let ok = match key.as_str() {
             "method" | "format" | "checkpoint_format" => value == "exl3",
-            "codebook" => matches!(value.as_str(), Some("mcg" | "mul1" | "fitq")),
-            FITQ_FORMAT_KEY => stated_fitq_format(value) && object.get("codebook").is_some_and(|book| book == "fitq"),
+            "codebook" => matches!(value.as_str(), Some("mcg" | "mul1")),
+            "fitq_format" => false,
             // Whether the quantizer folded output scales into svh; the
             // kernels apply svh per channel either way.
             "out_scales" => matches!(value.as_str(), Some("auto" | "never")),
@@ -1089,10 +932,10 @@ pub fn check_quantization_config(quant: &Value) -> Result<(), Exl3StorageError> 
         };
         if !ok {
             let reason = match key.as_str() {
-                "codebook" => "this build runs the MCG, MUL1 or FITQ codebook",
+                "codebook" => "this build runs the MCG or MUL1 codebook",
                 "tensor_storage" => "an inline storage map belongs in quantize_config.json",
                 "original_quantization_config" => "original_quantization_config must be an object",
-                FITQ_FORMAT_KEY => "this build reads format 2 or 3 of codebook fitq",
+                "fitq_format" => "FITQ requires a standalone FITQ 2.0 checkpoint",
                 _ => "unsupported EXL3 storage contract",
             };
             return Err(config(key, value, reason));
@@ -1250,51 +1093,18 @@ mod tests {
         }
     }
 
-    /// A storage entry names a code only on a FITQ module.
+    /// EXL3 codebooks are selected by the tensor marker.
     #[test]
-    fn only_fitq_storage_entries_name_a_code() {
+    fn exl3_storage_entries_cannot_name_a_code() {
         let mut entry = gptqmodel_entry("m.up_proj", 4, 512, 256, serde_json::json!([]));
         entry["codebook"] = serde_json::json!("mcg");
         assert!(parse_storage_map("q", &serde_json::json!({"m.up_proj": entry})).unwrap_err().to_string()
-            .contains("only FITQ entries name a code"));
+            .contains("EXL3 entries cannot name a code"));
     }
 
     #[test]
-    fn fitq_storage_codes_require_a_fitq_marker() {
-        for marker in ["mcg", "mul1"] {
-            let mut headers = projection("p", 256, 512, 4, &[]);
-            headers[3].name = format!("p.{marker}");
-            let mut modules = derive_storage_map(&headers).unwrap();
-            for code in ["fitq_t4", "fitq_plain8", "fitq_q3k4p5", "fitq_q3k5", "fitq_q3k5p5", "fitq_t6", "fitq_fq2"] {
-                let metadata = serde_json::json!({"tensor_storage":{"p":{"codebook":code}}});
-                let error = adopt_declared_codes(&mut modules, &metadata).unwrap_err().to_string();
-                assert!(error.contains("only FITQ entries name a code"), "{error}");
-            }
-        }
-    }
-
-    /// One MC-FITQ projection: the EXL3 members, a `.fitq` marker and `fitq_srow`.
-    /// A FITQ projection as formats 2 and 3 store it: sign records in rows of 128.
-    fn fitq_projection(stem: &str, n: usize, k: usize, bits: usize) -> Vec<SafetensorsTensorMetadata> {
-        let mut headers = projection(stem, n, k, bits, &[]);
-        headers[3].name = format!("{stem}.fitq");
-        for h in headers.iter_mut().filter(|h| h.name.ends_with(".suh") || h.name.ends_with(".svh")) {
-            h.shape = vec![h.shape[0] / 128, 128];
-        }
-        headers.push(header(&format!("{stem}.fitq_srow"), DType::F16, &[n]));
-        headers
-    }
-
-    #[test]
-    fn fitq_srow_width_comes_from_the_headers_and_must_match_the_export() {
-        let mut headers = fitq_projection("core.q_proj", 256, 512, 4);
-        let row = headers.iter_mut().find(|t| t.name.ends_with(".fitq_srow")).unwrap();
-        row.dtype = DType::F32;
-        assert!(derive_storage_map(&headers).is_err());
-        headers.iter_mut().find(|t| t.name.ends_with(".fitq_srow")).unwrap().byte_length = 4 * 256;
-        let modules = derive_storage_map(&headers).unwrap();
-        let book = modules["core.q_proj"].codebook;
-        assert_eq!(book, Exl3Codebook::FitqF32);
+    fn native_fitq_requires_a_matching_row_scale_export() {
+        let book = Exl3Codebook::FitqF32;
         assert_eq!(book.native_name(4), "fitq_t4");
         assert_eq!(book.row_scale_bytes(256), 1024);
         let legacy = serde_json::json!({"codebook":"fitq"});
@@ -1302,126 +1112,16 @@ mod tests {
         book.check_aot_manifest(&native).unwrap();
         assert!(book.check_aot_manifest(&legacy).is_err());
         assert!(Exl3Codebook::Fitq.check_aot_manifest(&native).is_err());
-        let second = derive_storage_map(&fitq_projection("core.v_proj", 256, 512, 4)).unwrap();
-        let stated = serde_json::json!({"fitq_format":3});
-        assert!(check_fitq_format(&stated, modules.iter().chain(&second)).unwrap_err().contains("mixed FITQ"));
-        assert!(check_fitq_format(&legacy, &modules).unwrap_err().contains("declares no fitq_format"));
-        check_fitq_format(&serde_json::json!({"fitq_format":3}), &modules).unwrap();
-        assert!(check_fitq_format(&serde_json::json!({"fitq_format":2}), &modules).is_err());
-        let mut flat = fitq_projection("core.q_proj", 256, 512, 4);
-        flat.iter_mut().find(|t| t.name.ends_with(".suh")).unwrap().shape = vec![512];
-        assert!(derive_storage_map(&flat).unwrap_err().to_string().contains("flat FITQ signs"));
     }
 
     #[test]
-    fn fitq_modules_carry_their_row_scale_and_fail_closed() {
-        for (bits, code) in [(4, "fitq_t4"), (FITQ_Q4K6, "fitq_q4k6"), (8, "fitq_plain8")] {
-            let stem = "core.q_proj";
-            let headers = fitq_projection(stem, 256, 512, bits);
-            assert_eq!(headers[0].shape, [512 / 16, 256 / 16, trellis_width(bits)]);
-            let map = derive_storage_map(&headers).unwrap();
-            let module = &map[stem];
-            assert_eq!((module.codebook, module.bits), (Exl3Codebook::Fitq, bits));
-            assert_eq!(module.tensors.keys().map(String::as_str).collect::<Vec<_>>(),
-                ["fitq", "fitq_srow", "suh", "svh", "trellis"]);
-            assert_eq!(module.tensors["fitq_srow"], Exl3StoredTensor { dtype: DType::F16, shape: vec![256] });
-            assert_eq!(module.codebook.native_name(bits), code);
-            assert_eq!(module.codebook.marker_value(bits), bits as u32);
-            assert_eq!(module.codebook.row_scale_bytes(256), 512);
-        }
-        // MCG and MUL1 keep their names, marker payloads and extents.
-        for (codebook, name) in [(Exl3Codebook::Mcg, "mcg"), (Exl3Codebook::Mul1, "mul1")] {
-            for bits in 1..=8 {
-                assert_eq!(codebook.native_name(bits), name);
-                assert_eq!(codebook.marker_value(bits), codebook.multiplier());
-            }
-            assert_eq!(codebook.row_scale_bytes(4096), 0);
-        }
-        assert_eq!(Exl3Codebook::Fitq.native_name(5), "fitq");
-        assert_eq!(Exl3Codebook::Fitq.package_name("glm", &[3, 4]), "exl3-glm-k34-fitq");
-        let detail = Exl3Codebook::Fitq.missing_package_detail("glmf", &FITQ_SPLIT_TIERS, "rtx-tp2", &[]);
-        assert!(detail.ends_with("export and install exl3-glmf-k4q4k6-fitq with --codebook fitq)"), "{detail}");
-        assert!(!detail.contains("decode"), "{detail}");
-        assert!(Exl3Codebook::Fitq.check_aot_manifest(&serde_json::json!({"codebook": "mul1"})).is_err());
-        assert!(Exl3Codebook::Mul1.check_aot_manifest(&serde_json::json!({"codebook": "fitq"})).is_err());
-
-        let missing_scale: Vec<_> = fitq_projection("p", 256, 512, 6).into_iter().take(4).collect();
-        let mut both = fitq_projection("p", 256, 512, 6);
-        both.push(header("p.mul1", DType::I32, &[]));
-        let undefined_width = fitq_projection("p", 256, 512, 7);
-        for bits in [2, 3] {
-            for stem in ["p", "model.layers.0.self_attn.q_proj", "model.layers.0.mlp.down_proj",
-                "model.layers.0.mlp.shared_expert.up_proj", "model.layers.0.mlp.experts.gate_up_proj"] {
-                let error = derive_storage_map(&fitq_projection(stem, 256, 512, bits)).unwrap_err();
-                let Exl3StorageError::Unsupported { tensor, .. } = &error else { panic!("{error}") };
-                assert_eq!(tensor, &format!("{stem}.fitq"), "{error}");
-                assert!(error.to_string().contains(&format!("Kfq{bits} outside routed experts")), "{error}");
-            }
-        }
-        let mut wrong_scale = fitq_projection("p", 256, 512, 6);
-        wrong_scale[4] = header("p.fitq_srow", DType::F16, &[512]);
-        let mut stray_scale = projection("p", 256, 512, 6, &[]);
-        stray_scale.push(header("p.fitq_srow", DType::F16, &[256]));
-        for (headers, tensor, text) in [
-            (missing_scale, "p.fitq_srow", "missing FITQ row scale"),
-            (both, "p.fitq", "multiple EXL3 codebook markers"),
-            (undefined_width, "p.fitq", "FITQ codebook at K7"),
-            (wrong_scale, "p.fitq_srow", "expected f16 [256]"),
-            (stray_scale, "p.fitq_srow", "unexpected member"),
-        ] {
-            let error = derive_storage_map(&headers).unwrap_err();
-            let (Exl3StorageError::Malformed { tensor: named, .. } | Exl3StorageError::Unsupported { tensor: named, .. }) =
-                &error else { panic!("{error}") };
-            assert_eq!(named, tensor, "{error}");
-            assert!(error.to_string().contains(text), "{error}");
-        }
-    }
-
-    #[test]
-    fn fitq_q4k6_comes_from_the_storage_map_in_the_dense_core() {
+    fn fitq_q4k6_preserves_its_native_code_and_tile_width() {
         let code = Exl3Codebook::Fitq.native_name(FITQ_Q4K6);
         assert_eq!(fitq_declared_key(code), Some(FITQ_Q4K6));
         assert_eq!(fitq_srow_header_bytes(FITQ_Q4K6), 0);
         assert_eq!((trellis_width(FITQ_Q4K6), core_width(FITQ_Q4K6), trellis_bytes(512, 256, FITQ_Q4K6)), (96, 6, 512 * 256 * 6 / 8));
         assert_eq!(bits_tag(FITQ_Q4K6), "q4k6");
         assert!(declares_bits(&serde_json::json!(6), FITQ_Q4K6) && !declares_bits(&serde_json::json!(1046), FITQ_Q4K6));
-        let path = std::path::Path::new("quantize_config.json");
-        for stem in ["model.layers.0.self_attn.q_proj", "lm_head", "model.layers.0.mlp.experts.7.down_proj"] {
-            let mut map = derive_storage_map(&fitq_projection(stem, 256, 512, 6)).unwrap();
-            assert_eq!(map[stem].bits, FITQ_Q4K6);
-            let entry = |code: &str| serde_json::json!({"quant_format": "exl3", "bits_per_weight": 6, "codebook": code,
-                "stored_tensors": {
-                    format!("{stem}.trellis"): {"torch_dtype": "int16", "shape": [32, 16, 96]},
-                    format!("{stem}.suh"): {"torch_dtype": "float16", "shape": [4, 128]},
-                    format!("{stem}.svh"): {"torch_dtype": "float16", "shape": [2, 128]},
-                    format!("{stem}.fitq"): {"torch_dtype": "int32", "shape": []},
-                    format!("{stem}.fitq_srow"): {"torch_dtype": "float16", "shape": [256]}},
-                "rotation": {"input": 128, "output": 128}});
-            let parse = |code: &str, derived: Option<&Exl3StorageMap>| parse_storage_metadata(path,
-                &serde_json::to_vec(&serde_json::json!({"bits": 6, (FITQ_FORMAT_KEY): 2, "tensor_storage": {stem: entry(code)}}))
-                    .unwrap(), derived);
-            for derived in [None, Some(&map)] {
-                assert_eq!(parse(code, derived).unwrap()["tensor_storage"], serde_json::json!({stem: {"codebook": code}}));
-            }
-            assert!(parse("fitq_t6", Some(&map)).is_err());
-            let error = format!("{:#}", parse("fitq_q5k6", Some(&map)).unwrap_err());
-            assert!(error.contains("fitq_q5k6") && error.contains("disagrees with the Kq4k6 FITQ headers"), "{error}");
-            let declared = parse_storage_map("quantize_config.json", &serde_json::json!({stem: entry(code)})).unwrap();
-            assert_eq!(declared[stem].bits, FITQ_Q4K6);
-            verify_storage_map("quantize_config.json", &declared, &map).unwrap();
-            let parsed = parse(code, Some(&map)).unwrap();
-            adopt_declared_codes(&mut map, &parsed).unwrap();
-            assert_eq!(map[stem].bits, FITQ_Q4K6);
-        }
-        // The name on another tile width, or on a module of another codebook, fails closed.
-        let declared = serde_json::json!({"tensor_storage": {"p": {"codebook": code}}});
-        for bits in [4, 8] {
-            let mut other = derive_storage_map(&fitq_projection("p", 256, 512, bits)).unwrap();
-            let error = adopt_declared_codes(&mut other, &declared).unwrap_err().to_string();
-            assert!(error.contains(&format!("disagrees with the K{bits}")), "{error}");
-        }
-        let mut mcg = derive_storage_map(&projection("p", 256, 512, 6, &[])).unwrap();
-        assert!(adopt_declared_codes(&mut mcg, &declared).is_err());
     }
 
     fn gptqmodel_entry(stem: &str, bits: usize, k: usize, n: usize, mcg: Value) -> Value {
@@ -1459,81 +1159,20 @@ mod tests {
         assert!(error.contains("m.up_proj"), "{error}");
     }
 
-    /// Sign shapes, storage records and the declared format must agree: formats 2 and 3 state both widths in the
-    /// shapes and the records, which must be 128 (a wider FITQ rotation is a technical limit of this build); flat FITQ
-    /// signs (format 1.0, retired) and anything in between are refused.
     #[test]
-    fn fitq_rotation_widths_come_from_the_declared_format_shapes_and_records() {
-        let stem = "model.layers.0.self_attn.q_a_proj";
-        let path = std::path::Path::new("quantize_config.json");
-        // (suh, svh) shapes of a K 4096 x N 256 matrix, its record, and the package's format key.
-        let load = |suh: &[usize], svh: &[usize], record: Option<Value>, format: Option<Value>| -> Result<(), String> {
-            let mut headers = fitq_projection(stem, 256, 4096, 8);
-            for (suffix, shape) in [("suh", suh), ("svh", svh)] {
-                headers.iter_mut().find(|h| h.name == format!("{stem}.{suffix}")).unwrap().shape = shape.to_vec();
-            }
-            let derived = derive_storage_map(&headers).map_err(|e| e.to_string())?;
-            let mut entry = serde_json::json!({"quant_format": "exl3", "bits_per_weight": 8, "codebook": "fitq_plain8",
-                "stored_tensors": {
-                    format!("{stem}.trellis"): {"torch_dtype": "int16", "shape": [256, 16, 128]},
-                    format!("{stem}.suh"): {"torch_dtype": "float16", "shape": suh},
-                    format!("{stem}.svh"): {"torch_dtype": "float16", "shape": svh},
-                    format!("{stem}.fitq"): {"torch_dtype": "int32", "shape": []},
-                    format!("{stem}.fitq_srow"): {"torch_dtype": "float16", "shape": [256]}}});
-            if let Some(record) = record { entry["rotation"] = record; }
-            let mut document = serde_json::json!({"bits": 8, "tensor_storage": {stem: entry.clone()}});
-            if let Some(format) = format { document[FITQ_FORMAT_KEY] = format; }
-            parse_storage_metadata(path, &serde_json::to_vec(&document).unwrap(), Some(&derived)).map_err(|e| format!("{e:#}"))?;
-            assert_eq!(parse_storage_map("q", &serde_json::json!({stem: entry})).unwrap(), derived);
-            Ok(())
-        };
-        let record = |input: usize, output: usize| Some(serde_json::json!({"input": input, "output": output}));
-        let two = || Some(serde_json::json!(2));
-        assert!(load(&[4096], &[256], None, None).unwrap_err().contains("flat FITQ signs"), "format 1.0");
-        assert_eq!(load(&[32, 128], &[2, 128], record(128, 128), two()), Ok(()));
-        for width in [256, 512, 2048, 4096] {
-            let error = load(&[4096 / width, width], &[2, 128], record(width, 128), two()).unwrap_err();
-            assert!(error.contains(&format!("FITQ input rotation of {width}: CuteAFD runs 128-wide input rotations only \
-                (technical limit)")), "{width}: {error}");
-        }
-        for (case, result, reason) in [
-            ("no record", load(&[32, 128], &[2, 128], None, two()), "states no rotation"),
-            ("another record", load(&[32, 128], &[2, 128], record(4096, 128), two()), "disagrees with the sign records"),
-            ("half a record", load(&[32, 128], &[2, 128], Some(serde_json::json!({"input": 128})), two()), "disagrees"),
-            ("a lost format key", load(&[32, 128], &[2, 128], record(128, 128), None), "declares no fitq_format"),
-            ("flat signs in format 2", load(&[4096], &[256], None, two()), "flat FITQ signs"),
-            ("a record on flat signs", load(&[4096], &[256], record(128, 128), two()), "flat FITQ signs"),
-            ("a flat output", load(&[32, 128], &[256], None, two()), "flat FITQ signs"),
-            ("a flat input", load(&[4096], &[2, 128], None, two()), "flat FITQ signs"),
-            ("another format", load(&[32, 128], &[2, 128], record(128, 128), Some(serde_json::json!(4))),
-                "is not a format this build reads"),
-            ("F16 in format 3", load(&[32, 128], &[2, 128], record(128, 128), Some(serde_json::json!(3))), "requires F32"),
-            ("a wide output", load(&[32, 128], &[1, 256], record(128, 256), two()),
-                "FITQ output rotation of 256: CuteAFD runs 128-wide output rotations only (technical limit)"),
-            ("no power of two", load(&[4, 1024 + 512], &[2, 128], None, two()), "FITQ signs of shape"),
-            ("a width below 128", load(&[64, 64], &[2, 128], record(64, 128), two()), "FITQ input rotation of 64"),
+    fn legacy_fitq_is_refused_in_headers_config_and_metadata() {
+        let mut headers = projection("p", 256, 512, 4, &[]);
+        headers[3].name = "p.fitq".into();
+        assert!(derive_storage_map(&headers).unwrap_err().to_string().contains("standalone FITQ 2.0"));
+        for config in [
+            serde_json::json!({"quant_method":"exl3", "bits":4, "codebook":"fitq"}),
+            serde_json::json!({"quant_method":"exl3", "bits":4, "fitq_format":2}),
+            serde_json::json!({"quant_method":"exl3", "bits":4, "fitq_format":3}),
         ] {
-            let error = result.expect_err(case);
-            assert!(error.contains(reason), "{case}: {error}");
+            assert!(check_quantization_config(&config).is_err());
         }
-    }
-
-    /// A checkpoint without a storage map declares its format in `config.json` alone: only formats 2 and 3, and only
-    /// beside the FITQ codebook.
-    #[test]
-    fn a_config_alone_declares_fitq_formats_beside_codebook_fitq_only() {
-        let check = |codebook: Option<&str>, format: Value| {
-            let mut config = serde_json::json!({"quant_method": "exl3", "bits": 4, FITQ_FORMAT_KEY: format});
-            if let Some(codebook) = codebook { config["codebook"] = codebook.into(); }
-            check_quantization_config(&config)
-        };
-        check(Some("fitq"), serde_json::json!(2)).unwrap();
-        check(Some("fitq"), serde_json::json!(3)).unwrap();
-        for (codebook, format) in [(Some("fitq"), serde_json::json!(1)), (Some("fitq"), serde_json::json!(4)), (Some("fitq"), serde_json::json!("2")),
-            (Some("mcg"), serde_json::json!(2)), (Some("mul1"), serde_json::json!(2)), (None, serde_json::json!(2))] {
-            let error = check(codebook, format.clone()).expect_err(&format!("{codebook:?} {format}")).to_string();
-            assert!(error.contains(FITQ_FORMAT_KEY) && error.contains("format 2 or 3 of codebook fitq"), "{error}");
-        }
+        let bad = br#"{"tensor_storage":{"p":{"codebook":"fitq_t4"}}}"#;
+        assert!(parse_storage_metadata(std::path::Path::new("quantize_config.json"), bad, None).is_err());
     }
 
     #[test]
@@ -1621,7 +1260,7 @@ mod tests {
         assert_eq!(Exl3Codebook::Mcg.package_name("glm", &[4, 5]), "exl3-glm-k45");
         assert_eq!(Exl3Codebook::Mul1.package_name("glm", &[4, 5]), "exl3-glm-k45-mul1");
         for (key, value, text) in [
-            ("codebook", serde_json::json!("3inst"), "MCG, MUL1 or FITQ codebook"),
+            ("codebook", serde_json::json!("3inst"), "MCG or MUL1 codebook"),
             ("out_scales", serde_json::json!("always"), "storage contract"),
             ("bits", serde_json::json!(12), "1..=8"),
             ("quant_method", serde_json::json!("gptq"), "not an EXL3"),

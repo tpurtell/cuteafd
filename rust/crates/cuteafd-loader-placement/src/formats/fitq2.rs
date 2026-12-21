@@ -2813,7 +2813,7 @@ mod tests {
         assert!(routed_plan(&view, 3, true, false).is_err());
         let checkpoint = Checkpoint::inventory_view(&view)?;
         assert_eq!(
-            crate::plan::experts_core::checkpoint_fitq_pair(&checkpoint, 1)?,
+            crate::plan::experts_core::checkpoint_fitq_pair(&checkpoint)?,
             Some(FITQ_SPLIT_TIERS)
         );
         assert_eq!(

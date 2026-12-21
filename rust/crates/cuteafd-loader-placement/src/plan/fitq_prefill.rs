@@ -271,6 +271,7 @@ pub fn declared_codebook(config: &serde_json::Value) -> Option<cuteafd_loader_io
     // Checkpoints from before the key are MCG.
     (declared["quant_method"] == "exl3").then(|| declared["codebook"].as_str().unwrap_or("mcg"))
         .and_then(cuteafd_loader_io::Exl3Codebook::from_marker)
+        .filter(|book| !book.is_fitq())
 }
 
 fn no_int8(why: &str) -> anyhow::Error {
@@ -561,7 +562,7 @@ mod tests {
         use serde_json::json;
         assert_eq!([json!({"quant_method": "exl3", "codebook": "fitq"}), json!({"quant_method": "exl3", "codebook": "mul1"}),
             json!({"quant_method": "exl3"}), json!({"quant_method": "fp8"}), json!(null)].map(declared),
-            [Some(Fitq), Some(Mul1), Some(Mcg), None, None]);
+            [None, Some(Mul1), Some(Mcg), None, None]);
         for family in ["glm5_flash", "qwen4_moe", "qwen4", "kimi_k3", "hy4", "inkling2", "deepseek_v41", "lfm3", "unknown"] {
             let has = match family { "glm5_flash" | "qwen4_moe" => Some(Fitq), "deepseek_v41" => Some(Mul1), _ => None };
             for codebook in [None, Some(Fitq), Some(Mcg), Some(Mul1)] {

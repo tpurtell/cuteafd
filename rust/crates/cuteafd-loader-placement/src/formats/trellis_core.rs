@@ -1,5 +1,5 @@
 //! Header-native dense trellis inventory and exact TP payload/vector layouts.
-use cuteafd_loader_io::formats::exl3_storage::{adopt_declared_codes, bits_tag, core_width, dense_program_width, exl3_module, fitq_dense_code, tile_bytes, trellis_bytes, Exl3StorageMap};
+use cuteafd_loader_io::formats::exl3_storage::{bits_tag, core_width, dense_program_width, exl3_module, fitq_dense_code, tile_bytes, trellis_bytes};
 use crate::plan::{checkpoint::Checkpoint, format};
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
@@ -445,8 +445,6 @@ pub fn read_projections(
             names.into_iter().collect::<Vec<_>>().join(", "));
     }
     let mut projections = BTreeMap::new();
-    // Dense readers also run on a selected subset of the storage map.
-    let mut fitq_book = None;
     let mut view_codes = BTreeMap::<usize, &'static str>::new();
     for (stem, members) in format::group_by_stem(&selected) {
         if !members.contains_key("trellis") { continue; }
@@ -456,20 +454,7 @@ pub fn read_projections(
             .with_context(|| format!("{stem}: outside the family core tensor geometry"))?;
         ensure!(shape.len() == 2, "{stem}: core projection must be a matrix");
         let suffixes = members.keys().map(String::as_str).collect::<Vec<_>>();
-        // The headers give the tile width; the storage map names the code where two codes share it.
-        let mut module = Exl3StorageMap::from([(stem.clone(),
-            exl3_module(&stem, &suffixes, |suffix| members.get(suffix).map(|t| &t.meta))?)]);
-        if let Some(metadata) = &checkpoint.quantize_config { adopt_declared_codes(&mut module, metadata)?; }
-        let module = module.remove(&stem).expect("the one module");
-        ensure!(
-            !module.codebook.is_fitq() || fitq_dense_code(module.bits),
-            "{stem}: unsupported dense core width K{}",
-            bits_tag(module.bits)
-        );
-        if module.codebook.is_fitq() {
-            ensure!(*fitq_book.get_or_insert(module.codebook) == module.codebook,
-                "{stem}: mixed FITQ fitq_srow dtypes in the dense core");
-        }
+        let module = exl3_module(&stem, &suffixes, |suffix| members.get(suffix).map(|t| &t.meta))?;
         let width = core_width(module.bits);
         contract.validate_width(&stem, width)?;
         if contract.view_varying {
@@ -477,8 +462,6 @@ pub fn read_projections(
             let first = *view_codes.entry(width).or_insert(code);
             ensure!(first == code, "{stem}: the K{width} core mixes trellis codes {first} and {code}");
         }
-        cuteafd_loader_io::formats::exl3_storage::check_fitq_format(&checkpoint.config["quantization_config"], [(&stem, &module)])
-            .map_err(anyhow::Error::msg)?;
         if contract.view_varying && checkpoint.view.as_ref().is_some_and(|view| view.is_mc()) {
             let expected_bits = match checkpoint.core_view() {
                 crate::plan::checkpoint::CoreView::K6Compact => 6,

@@ -289,9 +289,6 @@ impl CoreInventory {
 #[cfg(test)]
 mod tests {
     const EXACT: cuteafd_loader_placement::plan::fitq_prefill::CorePrefill = cuteafd_loader_placement::plan::fitq_prefill::CorePrefill::EXACT;
-    /// INT8 on the FITQ core only, as `EXL3_PREFILL=int8` asks.
-    const FITQ_INT8: cuteafd_loader_placement::plan::fitq_prefill::CorePrefill = cuteafd_loader_placement::plan::fitq_prefill::CorePrefill {
-        fitq: cuteafd_loader_placement::plan::fitq_prefill::Policy::Int8, mul1: cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact };
     use super::*;
     use cuteafd_loader_io::SafetensorsTensorMetadata;
     use cuteafd_loader_placement::plan::checkpoint::CheckpointTensor;
@@ -1122,43 +1119,20 @@ mod tests {
         assert!(CoreInventory::from_checkpoint(&cfg, &changed).is_err());
     }
 
-    /// The fixture's dense core at `bits`, restamped with `marker` (a FITQ
-    /// core also gains each projection's `fitq_srow`, shaped like `svh`).
+    /// The fixture's dense core at the requested width and codebook.
     fn codebook_checkpoint(bits: usize, marker: &str) -> (GlmNextConfig, Checkpoint) {
         let (cfg, mut checkpoint) = fixture();
-        let mut row_scales = Vec::new();
         for tensor in &mut checkpoint.tensors {
             if tensor.meta.name.ends_with(".trellis") {
                 tensor.meta.shape[2] = 16 * bits;
                 tensor.meta.byte_length = tensor.meta.shape.iter().product::<usize>() as u64 * 2;
             } else if tensor.meta.name.ends_with(".mcg") && marker != "mcg" {
                 tensor.meta.name = tensor.meta.name.replacen(".mcg", &format!(".{marker}"), 1);
-            } else if marker == "fitq" && tensor.meta.name.ends_with(".svh") {
-                let mut scale = tensor.clone();
-                scale.meta.name = scale.meta.name.replacen(".svh", ".fitq_srow", 1);
-                row_scales.push(scale);
             }
         }
-        checkpoint.tensors.extend(row_scales);
         checkpoint.tensors.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
         checkpoint.weight_map = checkpoint.tensors.iter()
             .map(|t| (t.meta.name.clone(), t.shard.clone())).collect();
-        // FITQ packages are format 2 or 3: signs in rows of their rotation width (128 here).
-        if marker == "fitq" { checkpoint = with_signs_in_rows(checkpoint, |_| 128); }
-        (cfg, checkpoint)
-    }
-
-    /// [`codebook_checkpoint`] with a FITQ core of width key `key`, named in the storage map where
-    /// the headers cannot (the metadata as the view's reader keeps it).
-    fn fitq_checkpoint(key: usize) -> (GlmNextConfig, Checkpoint) {
-        use cuteafd_loader_io::formats::exl3_storage::{core_width, fitq_shares_width, Exl3Codebook};
-        let (cfg, mut checkpoint) = codebook_checkpoint(core_width(key), "fitq");
-        if fitq_shares_width(key) {
-            let storage = checkpoint.tensors.iter().filter_map(|t| t.meta.name.strip_suffix(".trellis"))
-                .map(|stem| (stem.to_owned(), serde_json::json!({"codebook": Exl3Codebook::Fitq.native_name(key)})))
-                .collect::<serde_json::Map<_, _>>();
-            checkpoint.quantize_config = Some(serde_json::json!({"tensor_storage": storage}));
-        }
         (cfg, checkpoint)
     }
 
@@ -1185,16 +1159,13 @@ mod tests {
                         "sharded_side": side, "bits": bits, "codebook": book,
                         "native_input": routes[0], "native_program": routes[1], "output_program": routes[2]}));
                 }
-                let mut geometries = [
+                let geometries = [
                     json!({"features": k, "input_dtype": "bf16", "max_rows": 4096}),
                     json!({"abi_version": 1, "input_features": k, "output_features": n, "bits": bits,
                         "codebook": book, "sharded_side": side, "rotation_count": 1, "max_rows": 4096,
                         "split_k_blocks": 8, "splits": k.div_ceil(1024), "ctas_per_sm": 4}),
                     json!({"features": n, "output_dtype": if is_head { "f32" } else { "bf16" }, "max_rows": 4096}),
                 ];
-                if book.starts_with("fitq_") {
-                    geometries[0]["k_order"] = json!("fitq2");
-                }
                 let pointers = [
                     vec!["input", "suh", "rotated", "input_block_scales"],
                     vec!["rotated_inputs", "payload", "input_block_scales", "partial", "output"],
@@ -1213,67 +1184,6 @@ mod tests {
         Ok(json!({"capacities": {"max_context": 1_048_576, "decode_rows": 64, "prefill_rows": 4096},
             "families": {"dense_trellis_k6": {"abi_version": 1, "row_policies": policies}},
             "programs": programs.values().cloned().collect::<Vec<_>>()}))
-    }
-
-    /// `manifest` plus one fused H128 + A8 prefill program per FITQ row policy (#491).
-    fn with_a8(mut manifest: serde_json::Value) -> serde_json::Value {
-        use serde_json::json;
-        let mut entries = Vec::new();
-        for policy in manifest["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().unwrap() {
-            let book = policy["codebook"].as_str().unwrap().to_owned();
-            if !book.starts_with("fitq") { continue; }
-            let k = policy["input_features"].as_u64().unwrap() as usize;
-            let name = format!("{}_a8", policy["native_program"].as_str().unwrap());
-            policy["a8_program"] = json!(name);
-            entries.push(json!({"name": format!("dense_trellis_k6_{name}"), "capacity_rows": 4096,
-                "pointers": [json!({"name": "x"}), json!({"name": "suh"}), json!({"name": "payload"}),
-                    json!({"name": "scratch"}), json!({"name": "output"})],
-                "scalars": [{"type": "int32"}, {"type": "int32"}],
-                "scratch_bytes_at_capacity": {"scratch": cuteafd_ffi::dense_trellis::fitq_a8_scratch_bytes(4096, k).unwrap()},
-                "geometry": {"abi_version": 1, "input_features": k, "output_features": policy["output_features"],
-                    "bits": policy["bits"], "codebook": book, "sharded_side": policy["sharded_side"],
-                    "rotation_count": 1, "max_rows": 4096, "exact_row_cap": 4096, "input_dtype": "bf16",
-                    "activation_precision": "int8_k128", "fused_h128_ingress": true}}));
-        }
-        manifest["programs"].as_array_mut().unwrap().extend(entries);
-        manifest
-    }
-
-    /// `manifest` plus the fused decode program of every K8 policy.
-    fn with_fused(mut manifest: serde_json::Value, vocab: usize) -> serde_json::Value {
-        use serde_json::json;
-        let mut entries = Vec::new();
-        for policy in manifest["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().unwrap() {
-            let [k, n, side] = ["input_features", "output_features", "sharded_side"].map(|key| policy[key].as_u64().unwrap() as usize);
-            let name = format!("{}_fused", policy["native_program"].as_str().unwrap());
-            policy["fused_program"] = json!(name);
-            let mut pointers = vec!["x", "payload", "suh"];
-            if side == 1 { pointers.push("svh"); }
-            pointers.extend(["scratch", "output"]);
-            let output = if side == 2 { "raw_f32" } else if n == vocab { "f32" } else { "bf16" };
-            entries.push(json!({"name": format!("dense_trellis_k6_{name}"), "capacity_rows": 128,
-                "pointers": pointers.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(), "scalars": [{"type": "int32"}, {"type": "int32"}],
-                "scratch_bytes_at_capacity": {"scratch": cuteafd_ffi::dense_trellis::fused_scratch_bytes(128, k, n).unwrap()},
-                "geometry": {"abi_version": 1, "fused_transform": true, "input_features": k, "output_features": n, "bits": 8,
-                    "codebook": policy["codebook"], "sharded_side": side, "max_rows": 128, "split_k_blocks": 8, "splits": k.div_ceil(1024),
-                    "input_dtype": "bf16", "output_dtype": output, "ctas_per_sm": 4, "exact_row_cap": 128, "decode_route_thresholds": []}}));
-        }
-        manifest["programs"].as_array_mut().unwrap().extend(entries);
-        manifest
-    }
-
-    /// `checkpoint` in FITQ format 2: the same signs in rows of `width` for a matrix's input and 128 for its output, and the format's key.
-    /// Applying it again only changes the widths.
-    fn with_signs_in_rows(mut checkpoint: Checkpoint, width: fn(&str) -> usize) -> Checkpoint {
-        use cuteafd_loader_io::formats::exl3_storage::{FITQ_FORMAT_KEY, FITQ_FORMAT_ROTATION};
-        checkpoint.config["quantization_config"][FITQ_FORMAT_KEY] = serde_json::json!(FITQ_FORMAT_ROTATION);
-        for tensor in &mut checkpoint.tensors {
-            let r = match tensor.meta.name.rsplit_once('.') {
-                Some((stem, "suh")) => width(stem), Some((_, "svh")) => 128, _ => continue };
-            let features = tensor.meta.shape.iter().product::<usize>();
-            tensor.meta.shape = vec![features / r, r];
-        }
-        checkpoint
     }
 
     fn trellis_programs(charges: &super::super::core_admission::CoreCharges) -> Vec<&String> {
@@ -1392,156 +1302,14 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn dense_core_fitq_resolves_fitq_programs_and_leaves_mul1_admission_unchanged() -> Result<()> {
-        use super::super::core_admission::CoreCharges;
-        use cuteafd_loader_io::{formats::dense_trellis::TrellisSide, formats::exl3_storage::{core_width, Exl3Codebook, FITQ_Q4K6}};
-        use cuteafd_loader_placement::{formats::trellis_core::CoreWeightLayout};
-
-        for (key, code) in [(4usize, "fitq_t4"), (FITQ_Q4K6, "fitq_q4k6"), (8, "fitq_plain8")] {
-            let bits = core_width(key);
-            let (cfg, mul1_ckpt) = codebook_checkpoint(bits, "mul1");
-            let (_, fitq_ckpt) = fitq_checkpoint(key);
-            let mul1_core = CoreInventory::from_checkpoint(&cfg, &mul1_ckpt)?;
-            let fitq_core = CoreInventory::from_checkpoint(&cfg, &fitq_ckpt)?;
-            assert_eq!(fitq_core.projections.len(), mul1_core.projections.len());
-            assert!(fitq_core.projections.values().all(|p| p.codebook.is_fitq() && p.bits == key
-                && p.codebook.native_name(p.bits) == code));
-
-            // Each FITQ shard owns its tiles plus the F16 row scales of its outputs; MUL1 bytes do not move.
-            for (stem, fitq) in &fitq_core.projections {
-                let mul1 = &mul1_core.projections[stem];
-                for ranks in [1usize, 2] {
-                    let extra = fitq.resident_bytes(ranks)? - mul1.resident_bytes(ranks)?;
-                    let n = fitq.stored_outputs as u64;
-                    assert_eq!(extra, match fitq.split { CoreSplit::Output => 2 * n / ranks as u64, _ => 2 * n }, "{stem}");
-                }
-                assert_eq!(fitq.residency().0 + fitq.residency().1,
-                    mul1.residency().0 + mul1.residency().1 + 2 * fitq.stored_outputs as u64);
-                let layout = CoreWeightLayout::new(fitq, TrellisSide::Output, 0, 1)?;
-                let tiles = layout.shape[0] * layout.shape[1] * bits / 8;
-                assert_eq!(layout.payload_bytes()?, tiles + 2 * layout.shape[0]);
-                assert_eq!(layout.arena_tensors(stem)?[0], (format!("{stem}.trellis"), tiles + 2 * layout.shape[0]));
-                assert_eq!(CoreWeightLayout::new(mul1, TrellisSide::Output, 0, 1)?.payload_bytes()?, tiles);
-            }
-
-            let books = ["mul1", code];
-            let dual_manifest = codebook_manifest(&cfg, &mul1_core, bits, &books, None)?;
-            let mul1_only = codebook_manifest(&cfg, &mul1_core, bits, &books, Some("mul1"))?;
-            for ranks in [1usize, 2] {
-                let fitq_charges = CoreCharges::from_package(&cfg, &fitq_core, cfg.layers, ranks, None,
-                    4096, 1, 64, None, false, EXACT, &[188, 188], &dual_manifest)?;
-                let fitq_trellis = trellis_programs(&fitq_charges);
-                assert!(!fitq_trellis.is_empty()
-                    && fitq_trellis.iter().all(|n| n.ends_with(&format!("_k{bits}_{code}"))),
-                    "FITQ dense core must resolve only to {code} programs: {fitq_trellis:?}");
-                // The MUL1 core selects the same programs whether or not FITQ programs are installed.
-                let with_fitq = CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, ranks, None,
-                    4096, 1, 64, None, false, EXACT, &[188, 188], &dual_manifest)?;
-                let without = CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, ranks, None,
-                    4096, 1, 64, None, false, EXACT, &[188, 188], &mul1_only)?;
-                assert_eq!(with_fitq.programs, without.programs);
-                assert!(trellis_programs(&with_fitq).iter().all(|n| n.ends_with(&format!("_k{bits}_mul1"))));
-                // No FITQ programs: fail closed, never decode FITQ tiles with a MUL1 program.
-                assert!(CoreCharges::from_package(&cfg, &fitq_core, cfg.layers, ranks, None,
-                    4096, 1, 64, None, false, EXACT, &[188, 188], &mul1_only).is_err(),
-                    "FITQ dense core must refuse a MUL1-only manifest");
-            }
-        }
-        // Int8 prefill (the default): the FITQ body charges one A8 program per geometry as a
-        // separate bundle and one "a8" prefill extent; decode slots, the exact chain (and its fused
-        // sentinel) and MUL1 admission do not move. A package without A8 programs fails closed.
-        // EXL3_PREFILL=exact: the exact FITQ core splits K at every prefill row (SparkInfer
-        // 52f7efb5 wide prefill), so the prefill slot owns the partial for every row it writes;
-        // int8 never runs that core at prefill and keeps the 129-row split bound (#491).
-        for (key, code) in [(FITQ_Q4K6, "fitq_q4k6"), (8, "fitq_plain8")] {
-            let bits = core_width(key);
-            let (cfg, mul1_ckpt) = codebook_checkpoint(bits, "mul1");
-            let (_, fitq_ckpt) = fitq_checkpoint(key);
-            let mul1_core = CoreInventory::from_checkpoint(&cfg, &mul1_ckpt)?;
-            let fitq_core = CoreInventory::from_checkpoint(&cfg, &fitq_ckpt)?;
-            let plain = codebook_manifest(&cfg, &mul1_core, bits, &["mul1", code], None)?;
-            let a8 = with_a8(plain.clone());
-            let int8 = FITQ_INT8;
-            for ranks in [1usize, 2] {
-                let exact = CoreCharges::from_package(&cfg, &fitq_core, cfg.layers, ranks, None, 4096, 1, 64, None, false, EXACT, &[188, 188], &a8)?;
-                assert_eq!(exact, CoreCharges::from_package(&cfg, &fitq_core, cfg.layers, ranks, None, 4096, 1, 64, None, false, EXACT, &[188, 188], &plain)?);
-                let fast = CoreCharges::from_package(&cfg, &fitq_core, cfg.layers, ranks, None, 4096, 1, 64, None, false, int8, &[188, 188], &a8)?;
-                let added = fast.programs.iter().filter(|n| !exact.programs.contains(n)).collect::<Vec<_>>();
-                assert!(!added.is_empty() && added.iter().all(|n| n.ends_with(&format!("_k{bits}_{code}_a8"))), "{added:?}");
-                assert_eq!(fast.programs.len(), exact.programs.len() + added.len());
-                for (fast, exact) in fast.ranks.iter().zip(&exact.ranks) {
-                    assert_eq!((&fast.decode, &fast.target_head, &fast.draft_head, &fast.stages),
-                        (&exact.decode, &exact.target_head, &exact.draft_head, &exact.stages));
-                    let (Some(prefill), Some(base)) = (&fast.prefill, &exact.prefill) else {
-                        assert_eq!(fast.prefill, exact.prefill); continue;
-                    };
-                    let widest = fast.body.iter().map(|w| w.shape[1]).max().unwrap();
-                    assert_eq!(prefill.extents.get("a8").copied(),
-                        Some(cuteafd_ffi::dense_trellis::fitq_a8_scratch_bytes(4096, widest)?));
-                    // Split-K partial the slot's core writes for each body weight at 4096 rows.
-                    let split = |exact_core: bool| fast.body.iter().map(|w| {
-                        let rows = if exact_core { cuteafd_ffi::dense_trellis::trellis_partial_rows(code, bits, w.shape[1], 4096) }
-                            else { cuteafd_ffi::dense_trellis::TRELLIS_PARTIAL_ROWS };
-                        rows * w.shape[1].div_ceil(1024) * w.shape[0] * 4
-                    }).max().unwrap();
-                    assert!(split(true) > split(false));
-                    assert_eq!(base.extents["partial"], split(true), "exact FITQ prefill owns every split row");
-                    assert_eq!(prefill.extents["partial"], split(false), "A8 prefill never runs the exact core");
-                    let mut without = prefill.clone();
-                    without.extents.remove("a8");
-                    without.extents.insert("partial", split(true));
-                    assert_eq!(&without, base);
-                    assert!(fast.decode.as_ref().is_none_or(|d| !d.extents.contains_key("a8")));
-                }
-                let error = CoreCharges::from_package(&cfg, &fitq_core, cfg.layers, ranks, None, 4096, 1, 64, None, false, int8, &[188, 188], &plain)
-                    .unwrap_err();
-                assert!(format!("{error:#}").contains("EXL3_PREFILL=exact"), "{error:#}");
-                // Non-FITQ cores ignore the setting and keep the 129-row split bound.
-                let mul1 = CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, ranks, None, 4096, 1, 64, None, false, EXACT, &[188, 188], &plain)?;
-                assert_eq!(CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, ranks, None, 4096, 1, 64, None, false, int8, &[188, 188], &a8)?, mul1);
-                for rank in mul1.ranks.iter().filter(|r| r.prefill.is_some()) {
-                    assert_eq!(rank.prefill.as_ref().unwrap().extents["partial"], rank.body.iter()
-                        .map(|w| 129 * w.shape[1].div_ceil(1024) * w.shape[0] * 4).max().unwrap());
-                }
-            }
-        }
-        // Refuse the retired t6 in the kernel manifest or the storage metadata.
-        let (cfg, named) = fitq_checkpoint(FITQ_Q4K6);
-        let core = CoreInventory::from_checkpoint(&cfg, &named)?;
-        let t6_only = codebook_manifest(&cfg, &core, 6, &["fitq_t6"], None)?;
-        assert!(CoreCharges::from_package(&cfg, &core, cfg.layers, 1, None, 4096, 1, 64, None, false, EXACT, &[188, 188], &t6_only).is_err());
-        let mut mixed = named;
-        let stem = core.projections.keys().next().unwrap();
-        mixed.quantize_config.as_mut().unwrap()["tensor_storage"][stem]["codebook"] = "fitq_t6".into();
-        let error = format!("{:#}", CoreInventory::from_checkpoint(&cfg, &mixed).unwrap_err());
-        assert!(error.contains("fitq_t6"), "{error}");
-        // A FITQ marker without its row scale, and a second marker, both fail closed.
-        let (cfg, mut missing) = codebook_checkpoint(6, "fitq");
-        missing.tensors.retain(|t| !t.meta.name.ends_with(".fitq_srow"));
-        missing.weight_map.retain(|name, _| !name.ends_with(".fitq_srow"));
-        assert!(format!("{:#}", CoreInventory::from_checkpoint(&cfg, &missing).unwrap_err()).contains("fitq_srow"));
-        let (cfg, mut both) = codebook_checkpoint(6, "fitq");
-        let mut markers = both.tensors.iter().filter(|t| t.meta.name.ends_with(".fitq")).cloned().collect::<Vec<_>>();
-        for marker in &mut markers { marker.meta.name = marker.meta.name.replacen(".fitq", ".mul1", 1); }
-        both.tensors.extend(markers);
-        both.tensors.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
-        both.weight_map = both.tensors.iter().map(|t| (t.meta.name.clone(), t.shard.clone())).collect();
-        assert!(format!("{:#}", CoreInventory::from_checkpoint(&cfg, &both).unwrap_err()).contains("multiple EXL3 codebook markers"));
-        Ok(())
-    }
-
-    /// A GLM Flash FITQ K4 package (format 2) with a compact core of width key `key` in `root`, its signs in rows of
-    /// 128, with its program kit and a DFlash drafter: `(PROGRAMS.json, drafter)`.
-    fn write_fitq_package(root: &std::path::Path, key: usize)
+    /// MCG K4 experts, compact core and a DFlash drafter for the prefill placement regression.
+    fn write_mcg_package(root: &std::path::Path, bits: usize)
         -> Result<(std::path::PathBuf, std::path::PathBuf)> {
         use crate::plan::testing;
-        use cuteafd_loader_io::formats::exl3_storage::{core_width, Exl3Codebook};
         use serde_json::json;
 
-        let bits = core_width(key);
         let (cfg, mut checkpoint) = complete_fixture();
-        checkpoint.config["quantization_config"]["codebook"] = json!("fitq");
+        checkpoint.config["quantization_config"]["codebook"] = json!("mcg");
         checkpoint.config["quantization_config"]["core_bits"] = json!(bits as f64);
         checkpoint.config["quantization_config"]["head_bits"] = json!(bits as f64);
         checkpoint.config["vision_config"] = json!({"depth":24,"hidden_size":1024,"intermediate_size":4096,
@@ -1549,40 +1317,24 @@ mod tests {
             "projection_intermediate_size":10240,"in_channels":3,"attention_bias":true,"hidden_act":"silu",
             "rms_norm_eps":1e-5,"swiglu_limit":10.0});
 
-        // Restamp the dense core + head to FITQ K`bits` (`shape[2] = 16 * bits`) and routed experts
-        // to FITQ K4 (`shape[2] = 64`), adding `fitq_srow` beside every `svh`.
-        let mut row_scales = Vec::new();
         for tensor in &mut checkpoint.tensors {
             let is_routed_or_mtp = tensor.meta.name.contains(".mlp.experts.")
                 || tensor.meta.name.starts_with(&format!("{PREFIX}45."));
             if tensor.meta.name.ends_with(".trellis") && !is_routed_or_mtp {
                 tensor.meta.shape[2] = 16 * bits;
                 tensor.meta.byte_length = tensor.meta.shape.iter().product::<usize>() as u64 * 2;
-            } else if tensor.meta.name.ends_with(".mcg") {
-                tensor.meta.name = tensor.meta.name.replacen(".mcg", ".fitq", 1);
-            } else if tensor.meta.name.ends_with(".svh") {
-                let mut scale = tensor.clone();
-                scale.meta.name = scale.meta.name.replacen(".svh", ".fitq_srow", 1);
-                row_scales.push(scale);
             }
         }
-        checkpoint.tensors.extend(row_scales);
         checkpoint.tensors.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
         checkpoint.weight_map = checkpoint.tensors.iter()
             .map(|t| (t.meta.name.clone(), t.shard.clone())).collect();
 
-        checkpoint = with_signs_in_rows(checkpoint, |_| 128);
-        // The storage map beside the headers names each code, and each rotation the sign records state.
         let mut storage = serde_json::Map::new();
         for tensor in &checkpoint.tensors {
-            let Some((stem, suffix @ ("trellis" | "suh" | "svh" | "fitq" | "fitq_srow"))) = tensor.meta.name.rsplit_once('.') else { continue };
+            let Some((stem, suffix @ ("trellis" | "suh" | "svh" | "mcg"))) = tensor.meta.name.rsplit_once('.') else { continue };
             let entry = storage.entry(stem).or_insert_with(|| json!({"quant_format": "exl3", "stored_tensors": {}}));
             if suffix == "trellis" {
-                let core = !stem.contains(".mlp.experts.") && !stem.starts_with(&format!("{PREFIX}45."));
-                let key = if core { key } else { tensor.meta.shape[2] / 16 };
-                entry["bits_per_weight"] = json!(core_width(key));
-                entry["codebook"] = json!(Exl3Codebook::Fitq.native_name(key));
-                entry["rotation"] = json!({"input": 128, "output": 128});
+                entry["bits_per_weight"] = json!(tensor.meta.shape[2] / 16);
             }
             let dtype = match tensor.meta.dtype { DType::F16 => "float16", DType::I16 => "int16", _ => "int32" };
             entry["stored_tensors"][&tensor.meta.name] = json!({"torch_dtype": dtype, "shape": tensor.meta.shape});
@@ -1611,7 +1363,7 @@ mod tests {
         let share = root.join("share");
         std::fs::create_dir_all(&share)?;
         let core_inv = CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
-        let mut manifest = with_a8(codebook_manifest(&cfg, &core_inv, bits, &[Exl3Codebook::Fitq.native_name(key)], None)?);
+        let mut manifest = codebook_manifest(&cfg, &core_inv, bits, &["mcg"], None)?;
         let programs = manifest["programs"].as_array_mut().unwrap();
         for name in [
             "glmf_scored_index_topk_decode_m64", "glmf_dsa_candidate_merge",
@@ -1627,13 +1379,13 @@ mod tests {
         let manifest_path = share.join("PROGRAMS.json");
         std::fs::write(&manifest_path, manifest.to_string())?;
 
-        // FITQ K4/K6 TP1+TP2 routed package with capacity-dependent scratch so `2752` vs `4096` differs visibly.
+        // MCG K3/K4 TP1+TP2 routed package with capacity-dependent scratch so `2752` vs `4096` differs visibly.
         for tp in [1usize, 2] {
             for capacity in cuteafd_loader_placement::placement::inventory::exl3_capacities(4096) {
-                let dir = share.join(format!("exl3/exl3-glmf-k4q4k6-fitq/rtx-tp{tp}/m{capacity}"));
+                let dir = share.join(format!("exl3/exl3-glmf-k34/rtx-tp{tp}/m{capacity}"));
                 std::fs::create_dir_all(&dir)?;
                 std::fs::write(dir.join("v41_exl3.json"), json!({
-                    "codebook": "fitq", "bits": [4, 1046], "hidden": 4096, "intermediate": 2048 / tp, "experts": 288,
+                    "bits": [3, 4], "hidden": 4096, "intermediate": 2048 / tp, "experts": 288,
                     "capacity": capacity, "input_format": "e4m3_k32", "trellis_lut": {"bytes": 32},
                     "buffers": {
                         "scratch": {"bytes": capacity * 64, "allocation": "scratch", "dtype": "f32", "zero_on_create": false},
@@ -1652,14 +1404,14 @@ mod tests {
         Ok((manifest_path, draft))
     }
 
-    /// Item #840: GLM 5.3 Flash FITQ K4 + K8-compact core on 2 RTX + 2 Sparks with
+    /// Item #840: GLM 5.3 Flash MCG K4 + K8-compact core on 2 RTX + 2 Sparks with
     /// `VISION=auto`, `AUDIO=auto`, `POOL_TOKENS=auto`, and `RTX_EXPERT_LAYERS` unset.
     /// All 42 routed layers fit on the 2 RTX GPUs (`spark_expert_world == 0`) while
     /// 1 Spark serves Vision (`spark_ranks == 1`). Planner must re-admit the full local
     /// geometry (`PREFILL_WAVES=1, PREFILL_ROWS=4096`), refuse explicit multi-wave pins
     /// by name, and preserve `PREFILL_WAVES=3` on `RTX_EXPERT_LAYERS=0` / `21` controls.
     #[test]
-    fn glm5_flash_fitq_k8_two_rtx_two_sparks_840_re_admits_local_prefill_shape() -> Result<()> {
+    fn glm5_flash_mcg_k8_two_rtx_two_sparks_840_re_admits_local_prefill_shape() -> Result<()> {
         use crate::plan::testing;
         use cuteafd_loader_placement::placement::{ExpertHome, OnboardSetting};
         use cuteafd_loader_plan::plan::{
@@ -1668,11 +1420,9 @@ mod tests {
             layout::LayoutOptions,
             ExpertPlacement, MediaMode, PlanOptions,
         };
-        use serde_json::json;
 
         let root = tempfile::tempdir()?;
-        let (manifest_path, draft) = write_fitq_package(root.path(), 8)?;
-        let packages = manifest_path.with_file_name("exl3").join("exl3-glmf-k4q4k6-fitq");
+        let (manifest_path, draft) = write_mcg_package(root.path(), 8)?;
 
         let input = testing::BudgetedPlanInput::open_with_families(root.path(), crate::FAMILIES)?;
         let base_layout = LayoutOptions {
@@ -1709,25 +1459,6 @@ mod tests {
             assert_eq!(format!("{:?}", report.hints).contains(": EXL3_PREFILL=int8 needs int8 prefill programs"), refused,
                 "{request}: {}", cuteafd_loader_plan::plan::render(&report));
         }
-
-        // With int8 programs for one prefill capacity only, the package is incomplete: `auto` refuses it too, as the
-        // engine does. `exact`, which does not need them, places the routed layers on the RTX.
-        let partial = packages.join("rtx-tp2/m256-a8");
-        std::fs::create_dir(&partial)?;
-        let mut a8: serde_json::Value = serde_json::from_slice(&std::fs::read(packages.join("rtx-tp2/m256/v41_exl3.json"))?)?;
-        a8["activations"] = json!("a8");
-        std::fs::write(partial.join("v41_exl3.json"), a8.to_string())?;
-        for request in [cuteafd_loader_placement::plan::fitq_prefill::Request::Auto, cuteafd_loader_placement::plan::fitq_prefill::Request::Exact] {
-            let report = input.plan(&PlanOptions { layout: Some(LayoutOptions { fitq_prefill: request, ..base_layout.clone() }),
-                ..auto_opts.clone() })?;
-            if request == cuteafd_loader_placement::plan::fitq_prefill::Request::Exact {
-                assert!(report.executable() && report.onboard_layers == Some(42), "{}", cuteafd_loader_plan::plan::render(&report));
-            } else {
-                assert!(!report.executable() && format!("{:?}", report.hints).contains("EXL3_PREFILL=exact keeps A16"),
-                    "{}", cuteafd_loader_plan::plan::render(&report));
-            }
-        }
-        std::fs::remove_dir_all(&partial)?;
 
         // 1. Exact #840: 2 RTX + 2 Sparks, VISION=auto, RTX_EXPERT_LAYERS unset -> all 42 layers
         //    onboard onto RTX, Vision stays on Spark 0, prefill resolves to 1 x 4096.
@@ -1873,20 +1604,5 @@ mod tests {
                 (2752, 3, 8256));
         }
         Ok(())
-    }
-
-    /// FITQ format 2: a core matrix whose sign records state an input rotation other than 128 is refused by name, as a
-    /// technical limit, before any admission.
-    #[test]
-    fn dense_core_fitq_wide_input_rotations_are_refused() {
-        use cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6;
-        for key in [FITQ_Q4K6, 8] {
-            let (cfg, checkpoint) = fitq_checkpoint(key);
-            CoreInventory::from_checkpoint(&cfg, &with_signs_in_rows(checkpoint, |_| 128)).unwrap();
-            let wide = with_signs_in_rows(fitq_checkpoint(key).1, |stem| if stem.ends_with("q_b_proj") { 512 } else { 128 });
-            let error = format!("{:#}", CoreInventory::from_checkpoint(&cfg, &wide).unwrap_err());
-            assert!(error.contains("q_b_proj") && error.contains("FITQ input rotation of 512")
-                && error.contains("128-wide input rotations only (technical limit)"), "{error}");
-        }
     }
 }

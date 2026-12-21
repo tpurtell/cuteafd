@@ -647,7 +647,7 @@ fn read_deepseek_v4_exl3_manifest_view_with_role<'a>(
     let snapshot = view.snapshot();
     let config = view.config()?;
     let headers = headers.into_iter().collect::<Vec<_>>();
-    let mut derived = derive_storage_map(headers.iter().copied())?;
+    let derived = derive_storage_map(headers.iter().copied())?;
     // MTP starts after every target layer, which can exceed the routed bound
     // (Step-5's last target layer is dense; NemoChonk stores `n_layers`).
     let target_layers = config.get("text_config").unwrap_or(&config)["num_hidden_layers"].as_u64()
@@ -655,10 +655,7 @@ fn read_deepseek_v4_exl3_manifest_view_with_role<'a>(
         .map_or(backbone.layers, |layers| (layers as usize).max(backbone.layers));
     let compact = config.get("quantization_config").context("config.json has no quantization_config")?;
     let family = crate::plan::checkpoint::header_policy::detect_family_id(&config);
-    let glm_flash = family == Some("glm5_flash") || config["model_type"] == "glm5_next";
-    let glm_fitq = glm_flash && (compact["codebook"] == "fitq"
-        || derived.iter().any(|(name, m)| is_routed_module(name) && m.codebook.is_fitq()));
-    let source = check_storage_maps_view(view, compact, &mut derived, target_layers, &headers, routed_only, glm_fitq)?;
+    let source = check_storage_maps_view(view, compact, &derived, target_layers, &headers, routed_only)?;
     cuteafd_loader_io::formats::exl3_contract::check_native_quantization_config(compact)?;
     if let Some(checker) = native_header_checker {
         checker(snapshot, &config, &derived, &headers)?;
@@ -667,12 +664,12 @@ fn read_deepseek_v4_exl3_manifest_view_with_role<'a>(
     let nemochonk = family == Some("nemochonk");
     let deepseek_v41 = family == Some("deepseek_v41")
         || config.get("model_type").and_then(Value::as_str) == Some("deepseek_v41");
-    // Qwen4 MoE and GLM Flash FITQ select packages from the target alone. Native MTP may
+    // Qwen4 MoE selects packages from the target alone. Native MTP may
     // use that package only if it already covers every stored draft width.
     // DeepSeek-V4.1 decouples backbone decoder tiers from draft (dSpark) tiers
     // so multi-tier backbones (e.g. [25, 3]) and distinct draft tiers (e.g. [3, 4])
     // each select their own 2-tier package family.
-    let scope = if config["model_type"] == "qwen4_moe" || glm_fitq {
+    let scope = if config["model_type"] == "qwen4_moe" {
         TierScope::Backbone
     } else if deepseek_v41 {
         TierScope::BackboneAndDraft
@@ -706,8 +703,8 @@ fn read_deepseek_v4_exl3_manifest_view_with_role<'a>(
 /// copy), an exllamav3 `quantization_config.json`, or none (the compact
 /// `config.json` block alone).
 fn check_storage_maps_view(view: &crate::plan::checkpoint::CheckpointView, compact: &Value,
-    derived: &mut Exl3StorageMap, backbone_layers: usize, headers: &[&SafetensorsTensorMetadata], routed_only: bool,
-    glm_fitq: bool) -> Result<Exl3StorageSource> {
+    derived: &Exl3StorageMap, backbone_layers: usize, headers: &[&SafetensorsTensorMetadata], routed_only: bool,
+) -> Result<Exl3StorageSource> {
     use sha2::{Digest, Sha256};
     let mut source = None;
     let paths = view.quant_names().iter().filter(|name| name.as_str() != "hf_quant_config.json")
@@ -734,10 +731,6 @@ fn check_storage_maps_view(view: &crate::plan::checkpoint::CheckpointView, compa
             cuteafd_loader_io::formats::exl3_storage::parse_storage_metadata(path, bytes, Some(derived))?
         };
         normalize_legacy_names(&mut manifest);
-        // Cross-check the compact storage names against their tile identities.
-        cuteafd_loader_io::formats::exl3_storage::adopt_declared_codes(derived, &manifest)
-            .with_context(|| format!("checking {file}"))?;
-        let derived = &*derived;
         let flavor = if manifest.get("checkpoint_format").is_some() {
             if routed_only {
                 cuteafd_loader_io::formats::exl3_contract::check_routed_gptqmodel_manifest(compact, &manifest, derived, backbone_layers)
@@ -754,15 +747,6 @@ fn check_storage_maps_view(view: &crate::plan::checkpoint::CheckpointView, compa
         };
         source.get_or_insert(flavor);
     }
-    // Header-only GLM Flash packages can omit the codebook. Supply the
-    // observed marker to the compact-config validator, never overriding an
-    // explicit declaration or relaxing the rotation and scale checks.
-    let mut inferred;
-    let compact = if source.is_none() && glm_fitq && compact.is_object() && compact.get("codebook").is_none() {
-        inferred = compact.clone();
-        inferred["codebook"] = "fitq".into();
-        &inferred
-    } else { compact };
     if routed_only {
         cuteafd_loader_io::formats::exl3_contract::check_routed_header_widths(compact, derived, backbone_layers)?;
     } else {
@@ -772,7 +756,6 @@ fn check_storage_maps_view(view: &crate::plan::checkpoint::CheckpointView, compa
         Some(source) => Ok(source),
         None => {
             check_quantization_config(compact)?;
-            cuteafd_loader_io::formats::exl3_storage::check_fitq_format(compact, &*derived).map_err(anyhow::Error::msg)?;
             Ok(Exl3StorageSource::Headers)
         }
     }
@@ -1425,106 +1408,6 @@ mod tests {
         assert_eq!(read_publication(&config, &[], shape, &k3, &[2, 3]).unwrap().decoder_tiers(), &[2, 3]);
         let (_, _, _, mixed) = deepseek_v4_publication_with(|name| if name.contains("down") { 4 } else { 3 }, &[1]);
         assert_eq!(read_publication(&config, &[], shape, &mixed, &[2, 3]).unwrap().decoder_tiers(), &[3, 4]);
-    }
-
-    /// The FITQ headers of `headers`: each `.mcg` becomes `.fitq` (holding the
-    /// width) and every projection gains `fitq_srow` F16 `[output_features]`.
-    pub fn fitq_headers(headers: &[SafetensorsTensorMetadata]) -> Vec<SafetensorsTensorMetadata> {
-        headers.iter().flat_map(|h| {
-            let mut out = vec![h.clone()];
-            if let Some(stem) = h.name.strip_suffix(".mcg") { out[0].name = format!("{stem}.fitq"); }
-            // FITQ signs state their 128-wide rotation in their shape.
-            if h.name.ends_with(".suh") || h.name.ends_with(".svh") { out[0].shape = vec![h.shape[0] / 128, 128]; }
-            if let Some(stem) = h.name.strip_suffix(".svh") {
-                out.push(SafetensorsTensorMetadata { name: format!("{stem}.fitq_srow"), ..h.clone() });
-            }
-            out
-        }).collect()
-    }
-
-    /// FITQ sign records state their 128-wide rotation in their shape: the tensor contract of a FITQ projection takes
-    /// no flat `suh` or `svh` (format 1.0, retired) and no other width.
-    #[test]
-    fn fitq_projections_take_no_flat_sign_record() {
-        let (_, _, _, headers) = deepseek_v4_publication_with(|_| 4, &[]);
-        let header = |suffix: &str, shape: &[usize]| {
-            let mut tensor = fitq_headers(&headers).into_iter().find(|h| h.name.ends_with(&format!("gate_proj.{suffix}"))).unwrap();
-            (tensor.shape, tensor.byte_length) = (shape.to_vec(), 2 * shape.iter().product::<usize>() as u64);
-            tensor
-        };
-        let name = header("suh", &[256]).name.trim_end_matches(".suh").to_owned();
-        let projection = V41Exl3Projection { name, kind: V41Exl3ProjectionKind::Gate, input_features: 256, output_features: 384,
-            bits: 4, codebook: cuteafd_loader_io::Exl3Codebook::Fitq };
-        for (suffix, shape, takes) in [("suh", &[256][..], false), ("svh", &[384], false),
-            ("suh", &[1, 256], false), ("suh", &[2, 128], true), ("svh", &[3, 128], true)] {
-            let tensor = header(suffix, shape);
-            assert_eq!(projection.validate_tensor(&tensor).is_ok(), takes, "{suffix} {shape:?}");
-        }
-    }
-
-    /// A routed FITQ package whose gate / up signs state a 256-wide input rotation is refused as a technical limit:
-    /// CuteAFD runs 128-wide input rotations only.
-    #[test]
-    fn a_wide_routed_fitq_input_is_refused_as_a_technical_limit() {
-        use cuteafd_loader_io::formats::exl3_storage::{FITQ_FORMAT_KEY, FITQ_FORMAT_ROTATION};
-        let config = serde_json::json!({"quantization_config": {"quant_method": "exl3", "version": "0.0.43", "bits": 4,
-            "head_bits": 16, "codebook": "fitq", "scope": "routed_experts_only", (FITQ_FORMAT_KEY): FITQ_FORMAT_ROTATION}});
-        let (_, _, shape, headers) = deepseek_v4_publication_with(|_| 4, &[1]);
-        let read = |width: usize| {
-            let mut headers = fitq_headers(&headers);
-            for header in &mut headers {
-                let Some((stem, suffix @ ("suh" | "svh"))) = header.name.rsplit_once('.') else { continue };
-                let rotation = if suffix == "svh" || stem.ends_with("down_proj") { 128 } else { width };
-                header.shape = vec![header.shape.iter().product::<usize>() / rotation, rotation];
-            }
-            read_publication(&config, &[], shape, &headers, &[4, 6]).map_err(|error| format!("{error:#}"))
-        };
-        read(128).unwrap();
-        let error = read(256).unwrap_err();
-        assert!(error.contains("FITQ input rotation of 256: CuteAFD runs 128-wide input rotations only (technical limit)"),
-            "{error}");
-    }
-
-    /// FITQ routed experts load their row scales and always resolve the (4,1046)
-    /// decoder pair, whatever the family's preferred MCG/MUL1 pair is.
-    #[test]
-    fn fitq_routed_experts_resolve_k4_q4k6_and_validate_row_scales() {
-        let config = serde_json::json!({"quantization_config": {"quant_method": "exl3", "version": "0.0.43",
-            "bits": 4, "head_bits": 16, "codebook": "fitq", "scope": "routed_experts_only", "fitq_format": 2}});
-        for (bits, preferred) in [(4, &[3, 4][..]), (4, &[4, 5]), (4, &[])] {
-            let (_, _, shape, mcg) = deepseek_v4_publication_with(|_| bits, &[]);
-            let parsed = read_publication(&config, &[], shape, &fitq_headers(&mcg), preferred).unwrap();
-            assert_eq!(parsed.codebook(), cuteafd_loader_io::Exl3Codebook::Fitq);
-            assert_eq!(parsed.decoder_tiers(), &[4, 1046], "K{bits} preferring {preferred:?}");
-            assert_eq!(parsed.package_name("glmf"), "exl3-glmf-k4q4k6-fitq");
-        }
-        let (_, _, shape, mcg) = deepseek_v4_publication_with(|name| if name.contains("down") { 6 } else { 4 }, &[]);
-        let headers = fitq_headers(&mcg);
-        let parsed = read_publication(&config, &[], shape, &headers, &[3, 4]).unwrap();
-        assert_eq!(parsed.decoder_tiers(), &[4, 1046]);
-        for tensor in headers.iter().filter(|h| h.name.contains(".experts.")) {
-            parsed.projections[tensor.name.rsplit_once('.').unwrap().0].validate_tensor(tensor).unwrap();
-        }
-        let srow = headers.iter().find(|h| h.name.ends_with("down_proj.fitq_srow")).unwrap();
-        let down = &parsed.projections[srow.name.rsplit_once('.').unwrap().0];
-        assert_eq!((srow.shape.as_slice(), srow.byte_length), (&[down.output_features][..], 2 * down.output_features as u64));
-        // A wrong-length row scale and a row scale on an MCG projection both fail.
-        let mut short = srow.clone();
-        short.shape = vec![down.output_features / 2];
-        short.byte_length /= 2;
-        assert!(down.validate_tensor(&short).is_err());
-        let mcg_down = V41Exl3Projection { codebook: cuteafd_loader_io::Exl3Codebook::Mcg, ..down.clone() };
-        assert!(mcg_down.validate_tensor(srow).is_err());
-        // FITQ widths outside the installed t4/q4k6 pair never form a routed decoder family.
-        let mut k5 = parsed.projections.clone();
-        k5.values_mut().next().unwrap().bits = 5;
-        assert!(decoder_family(&k5).unwrap_err().to_string().contains("FITQ"));
-        let (_, _, shape, k3) = deepseek_v4_publication_with(|_| 4, &[]);
-        let mut k3 = fitq_headers(&k3);
-        let wide = k3.iter().position(|h| h.name.ends_with("down_proj.trellis")).unwrap();
-        k3[wide].shape[2] = 16 * 3;
-        k3[wide].byte_length = k3[wide].byte_length / 4 * 3;
-        assert!(read_publication(&config, &[], shape, &k3, &[3, 4]).is_err());
     }
 
     /// A storage map that disagrees with the headers is an error naming the

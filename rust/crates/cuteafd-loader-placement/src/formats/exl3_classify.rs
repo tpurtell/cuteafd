@@ -18,7 +18,6 @@ pub fn classify_routed_exl3_codebook(
     struct StemState {
         trellis: bool,
         markers: Vec<Exl3Codebook>,
-        srow: bool,
     }
 
     let mut stems = BTreeMap::<String, StemState>::new();
@@ -39,11 +38,11 @@ pub fn classify_routed_exl3_codebook(
         match suffix {
             "3inst" => anyhow::bail!("{name}: unsupported {family} routed EXL3 3INST codebook marker"),
             "su" | "sv" => anyhow::bail!("{name}: unsupported {family} packed EXL3 sign bitfield"),
-            "trellis" | "mcg" | "mul1" | "fitq" | "fitq_srow" | "suh" | "svh" => {
+            "fitq" | "fitq_srow" => anyhow::bail!("{name}: use a standalone FITQ 2.0 checkpoint"),
+            "trellis" | "mcg" | "mul1" | "suh" | "svh" => {
                 let entry = stems.entry(stem.to_owned()).or_default();
                 match suffix {
                     "trellis" => entry.trellis = true,
-                    "fitq_srow" => entry.srow = true,
                     marker => {
                         if let Some(codebook) = Exl3Codebook::from_marker(marker) {
                             if !entry.markers.contains(&codebook) {
@@ -81,18 +80,9 @@ pub fn classify_routed_exl3_codebook(
         );
         let Some(&codebook) = state.markers.first() else {
             anyhow::bail!(
-                "{stem}.trellis: {family} routed EXL3 projection lacks a .mcg, .mul1 or .fitq marker"
+                "{stem}.trellis: {family} routed EXL3 projection lacks a .mcg or .mul1 marker"
             );
         };
-        anyhow::ensure!(
-            state.srow == (codebook.is_fitq()),
-            "{stem}: {family} routed EXL3 {}",
-            if state.srow {
-                "row scale .fitq_srow without a .fitq marker"
-            } else {
-                "FITQ projection lacks its .fitq_srow row scale"
-            }
-        );
         if let Some((first_stem, first_codebook)) = &resolved {
             if *first_codebook != codebook {
                 let (low, high) = ((*first_codebook).min(codebook), (*first_codebook).max(codebook));
@@ -144,11 +134,12 @@ mod tests {
     }
 
     #[test]
-    fn routed_classification_accepts_uniform_fitq_and_rejects_mixed_or_incomplete_markers() {
+    fn routed_classification_refuses_fitq_mixed_and_incomplete_markers() {
         let routed = |name: &str| name.contains(".experts.");
         let classify = |names: &[String]| classify_routed_exl3_codebook(&indexed(names), "Test", routed);
         let fitq = routed_names("layers.1.experts", 4, &["trellis", "suh", "svh", "fitq", "fitq_srow"]);
-        assert_eq!(classify(&fitq).unwrap(), Some(Exl3Codebook::Fitq));
+        assert!(classify(&fitq).unwrap_err().to_string().contains("standalone FITQ 2.0"));
+        let mul1 = routed_names("layers.1.experts", 4, &["trellis", "suh", "svh", "mul1"]);
         for (marker, codebook) in [("mcg", Exl3Codebook::Mcg), ("mul1", Exl3Codebook::Mul1)] {
             assert_eq!(
                 classify(&routed_names("layers.1.experts", 4, &["trellis", "suh", "svh", marker])).unwrap(),
@@ -165,32 +156,15 @@ mod tests {
                 .map(|n| if n == from { to.to_owned() } else { n.clone() })
                 .collect::<Vec<_>>()
         };
-        let mut both = fitq.clone();
+        let mut both = mul1.clone();
         both.push("layers.1.experts.0.w1.mcg".into());
         let mut mcg_with_srow = routed_names("layers.1.experts", 1, &["trellis", "suh", "svh", "mcg"]);
         mcg_with_srow.push("layers.1.experts.0.w2.fitq_srow".into());
         for (names, text) in [
-            (
-                without(&fitq, "layers.1.experts.2.w3.fitq_srow"),
-                "layers.1.experts.2.w3: Test routed EXL3 FITQ projection lacks its .fitq_srow",
-            ),
-            (
-                without(&fitq, "layers.1.experts.1.w2.fitq"),
-                "lacks a .mcg, .mul1 or .fitq marker",
-            ),
-            (both, "carries both .mcg and .fitq markers"),
-            (
-                without(
-                    &replace(&fitq, "layers.1.experts.3.w2.fitq", "layers.1.experts.3.w2.mul1"),
-                    "layers.1.experts.3.w2.fitq_srow",
-                ),
-                "mix MUL1 and FITQ codebooks",
-            ),
-            (mcg_with_srow, "row scale .fitq_srow without a .fitq marker"),
-            (
-                without(&fitq, "layers.1.experts.0.w1.trellis"),
-                "companion without .trellis",
-            ),
+            (without(&mul1, "layers.1.experts.1.w2.mul1"), "lacks a .mcg or .mul1 marker"),
+            (both, "carries both .mcg and .mul1 markers"),
+            (mcg_with_srow, "standalone FITQ 2.0"),
+            (without(&mul1, "layers.1.experts.0.w1.trellis"), "companion without .trellis"),
         ] {
             let error = classify(&names).unwrap_err().to_string();
             assert!(error.contains(text), "{error}");

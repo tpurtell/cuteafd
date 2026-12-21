@@ -99,9 +99,9 @@ pub struct SelectedConfig {
     pub exlr8_v4_manifest: Option<crate::plan::exlr8::v4::V4ManifestIdentity>,
 }
 
-fn check_mc_quantization(name: &str, quant: &Value) -> Result<()> {
+fn check_exl3_quantization(name: &str, quant: &Value) -> Result<()> {
     ensure!(quant["codebook"] != "fitq" && quant.get("fitq_format").is_none(),
-        "{name}: MC-FITQ is unsupported; use a standalone FITQ 2.0 checkpoint");
+        "{name}: EXL3 FITQ is unsupported; use a standalone FITQ 2.0 checkpoint");
     Ok(())
 }
 
@@ -128,23 +128,15 @@ fn read_selected_config(
         ensure!(mc.is_none() && config_name == "config.json", "FITQ 2.0 requires a standalone config.json");
         fitq2::unique_json(&config_bytes)?;
         fitq2::check_config(&config)?;
+    } else {
+        for quant in [&config["quantization_config"], &config["text_config"]["quantization_config"]] {
+            check_exl3_quantization(&config_name, quant)?;
+        }
     }
     if variant.is_none() && mode != CoreView::Original && mode != CoreView::Fp8Compact {
         anyhow::bail!(
             "CORE_VIEW={mode} requires {MC_MANIFEST}; no compact view exists in a plain checkpoint"
         );
-    }
-    if variant.is_some() {
-        for quant in [&config["quantization_config"], &config["text_config"]["quantization_config"]] {
-            check_mc_quantization(&config_name, quant)?;
-        }
-    }
-    if let Some(text) = config.pointer("/text_config/quantization_config") {
-        let top = &config["quantization_config"];
-        if top["codebook"] == "fitq" || text["codebook"] == "fitq" {
-            ensure!(top["codebook"] == text["codebook"] && top.get("fitq_format") == text.get("fitq_format"),
-                "{config_name}: nested and top-level FITQ codebook or fitq_format disagree");
-        }
     }
     if variant.is_none() && mode == CoreView::Fp8Compact {
         if super::header_policy::is_nemochonk_config(&config) {
@@ -328,8 +320,8 @@ impl CheckpointView {
             let value = if name == config_name { config.clone() } else {
                 cuteafd_loader_io::formats::exl3_storage::parse_storage_metadata(&path, &bytes, None)?
             };
-            if variant.is_some() && name != config_name {
-                check_mc_quantization(name, &value)?;
+            if name != config_name {
+                check_exl3_quantization(name, &value)?;
             }
             check_references(&value, &allowed_quant, &index_name)?;
             bind(name, &bytes);
@@ -354,6 +346,8 @@ impl CheckpointView {
             struct Index { #[serde(deserialize_with = "super::unique_map")] weight_map: BTreeMap<String, String> }
             let bytes = metadata_bytes(&snapshot.join(&index_name))?;
             let index: Index = serde_json::from_slice(&bytes).context("decoding selected weight_map")?;
+            ensure!(!index.weight_map.keys().any(|key| key.ends_with(".fitq") || key.ends_with(".fitq_srow")),
+                "EXL3 FITQ tensors are unsupported; use a standalone FITQ 2.0 checkpoint");
             if let Some((manifest, _)) = &mc {
                 let variant = manifest.select(mode)?;
                 variant.check_metadata(&index_name, &bytes)?;
@@ -595,17 +589,18 @@ mod tests {
     }
 
     #[test]
-    fn fitq_top_and_nested_format_must_agree() -> Result<()> {
+    fn legacy_fitq_is_refused_in_top_and_nested_configs() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut cfg = crate::plan::testing::kimi_k3_config();
-        let q = serde_json::json!({"quant_method":"exl3", "bits":4, "codebook":"fitq", "fitq_format":3});
-        cfg["quantization_config"] = q.clone();
-        cfg["text_config"]["quantization_config"] = q;
-        for fmt in [3, 2] {
-            cfg["text_config"]["quantization_config"]["fitq_format"] = fmt.into();
-            std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&cfg)?)?;
-            let selected = read_selected_config(dir.path(), CoreView::Original);
-            assert_eq!(selected.is_ok(), fmt == 3);
+        for (top, nested) in [(true, false), (false, true), (true, true)] {
+            for format in [2, 3] {
+                let q = serde_json::json!({"quant_method":"exl3", "bits":4, "codebook":"fitq", "fitq_format":format});
+                cfg["quantization_config"] = top.then_some(q.clone()).into();
+                cfg["text_config"]["quantization_config"] = nested.then_some(q).into();
+                std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&cfg)?)?;
+                let error = read_selected_config(dir.path(), CoreView::Original).err().unwrap();
+                assert!(error.to_string().contains("standalone FITQ 2.0"), "{error:#}");
+            }
         }
         Ok(())
     }

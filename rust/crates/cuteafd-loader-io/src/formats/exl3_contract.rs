@@ -68,12 +68,7 @@ fn bits(key: &str, value: &Value, max: usize) -> Result<usize> {
 /// Map an expert rate to the width inferred from tile geometry.
 /// The storage map resolves codes with identical rates.
 fn routed_bits(key: &str, value: &Value, book: Option<&str>) -> Result<usize> {
-    use super::exl3_storage::{declares_bits, EXL3_K2P5, FITQ_STREAMS};
-    if book == Some("fitq") {
-        if let Some(id) = FITQ_STREAMS.into_iter().find(|&id| declares_bits(value, id)) {
-            return Ok(id);
-        }
-    }
+    use super::exl3_storage::{declares_bits, EXL3_K2P5};
     if book == Some("mul1") && declares_bits(value, EXL3_K2P5) {
         return Ok(EXL3_K2P5);
     }
@@ -95,17 +90,12 @@ pub fn check_routed_header_widths(
 fn check_header_widths_with_role(
     quant: &Value, derived: &Exl3StorageMap, backbone_layers: usize, routed_only: bool,
 ) -> Result<()> {
-    use super::exl3_storage::{declares_bits, FITQ_Q3K4P5, FITQ_Q3K5P5};
+    use super::exl3_storage::declares_bits;
+    ensure!(quant["codebook"] != "fitq" && quant.get("fitq_format").is_none(),
+        "EXL3 FITQ is unsupported; use a standalone FITQ 2.0 checkpoint");
     for key in ["core_bits", "head_bits", "mtp_bits", "drafter_bits"] {
         let Some(value) = quant.get(key) else { continue };
-        // Preserve fractional dense FITQ rates. Normalize integral declarations
-        // (e.g. 6.0) before comparing them with the stored code.
-        let width = if quant["codebook"] == "fitq"
-            && [FITQ_Q3K4P5, FITQ_Q3K5P5].into_iter().any(|code| declares_bits(value, code)) {
-            value.clone()
-        } else {
-            Value::from(bits(key, value, if key == "head_bits" { 16 } else { 8 })?)
-        };
+        let width = Value::from(bits(key, value, if key == "head_bits" { 16 } else { 8 })?);
         if routed_only {
             continue;
         }
@@ -282,25 +272,15 @@ fn check_gptqmodel_manifest_with_role(
     // regexes, determine inventory. calibration and meta record how weights were
     // produced, not runtime transforms; retain them only as publication provenance.
     // out_scales describes whether the quantizer folded scales into svh.
-    // A FITQ storage entry names the code selected by the module header.
-    ensure!(matches!(manifest["codebook"].as_str(), Some("mcg" | "mul1" | "fitq"))
+    ensure!(matches!(manifest["codebook"].as_str(), Some("mcg" | "mul1"))
         && matches!(manifest["out_scales"].as_str(), Some("never" | "auto"))
         && manifest["group_size"] == -1 && manifest["desc_act"] == false
         && manifest.get("pack_dtype").is_none_or(|v| v == "int32")
         && manifest.get("sym").is_none_or(|v| v == true)
         && manifest.get("calibration").is_none_or(Value::is_object),
         "unsupported EXL3 storage contract");
-    // Base bits is the routed-expert width (or effective average rate for mixed FITQ pairs).
-    // MCG routed decoders cover integer K2..K5; MUL1 adds 2.5. FITQ permits finite rates in
-    // 2.0..=6.0 (integers, half steps, and mixed-pair rates such as 2.25..4.75). Plain8 is core-only.
     let base = manifest["bits"].as_f64().filter(|v| v.fract() == 0.0);
-    if manifest["codebook"] == "fitq" {
-        ensure!(
-            manifest["bits"].as_f64().is_some_and(|v| v.is_finite() && (2.0..=6.0).contains(&v)),
-            "EXL3 FITQ base bits must be a finite rate in 2..=6 (routed FITQ), not {}",
-            manifest["bits"]
-        );
-    } else if manifest["codebook"] == "mul1" {
+    if manifest["codebook"] == "mul1" {
         ensure!(base.is_some_and(|v| (2.0..=5.0).contains(&v))
             || super::exl3_storage::declares_bits(&manifest["bits"], super::exl3_storage::EXL3_K2P5),
             "EXL3 MUL1 base bits must be an integer in 2..5 or 2.5, not {}", manifest["bits"]);
@@ -316,7 +296,7 @@ fn check_gptqmodel_manifest_with_role(
             | "desc_act" | "format" | "group_size" | "lm_head" | "meta" | "method" | "module_include"
             | "out_scales" | "pack_dtype" | "quant_method" | "tensor_storage" | "per_module_metadata"
             | "sym" | "calibration" | "native_quantization_config" | "mcg_multiplier" | "mul1_multiplier"
-            | "expert_bits" | "expert_bits_by_layer" | super::exl3_storage::FITQ_FORMAT_KEY
+            | "expert_bits" | "expert_bits_by_layer"
             | "kept_tensors" | "fused_expert_layout" | "retained_native_tensors"), "EXL3 manifest has unexpected key {key}");
     }
     if let Some(layout) = manifest.get("fused_expert_layout") {
@@ -336,17 +316,11 @@ fn check_gptqmodel_manifest_with_role(
         let expected = match manifest["codebook"].as_str() {
             Some("mcg") => super::exl3_storage::EXL3_MCG_MULTIPLIER,
             Some("mul1") => super::exl3_storage::EXL3_MUL1_MULTIPLIER,
-            Some("fitq") => anyhow::bail!("EXL3 codebook_multiplier with codebook fitq (FITQ markers hold the width, not a multiplier)"),
             other => anyhow::bail!("EXL3 codebook_multiplier with unsupported codebook {other:?}"),
         };
         ensure!(multiplier.as_u64() == Some(expected),
             "EXL3 codebook_multiplier {multiplier} disagrees with codebook {} ({expected})", manifest["codebook"]);
     }
-    // Both files state the same FITQ format (`check_fitq_format` refuses a FITQ package that states none).
-    let format = manifest.get(super::exl3_storage::FITQ_FORMAT_KEY);
-    ensure!(format == compact.get(super::exl3_storage::FITQ_FORMAT_KEY),
-        "compact/full EXL3 metadata disagree at {}", super::exl3_storage::FITQ_FORMAT_KEY);
-    ensure!(format.is_none() || manifest["codebook"] == "fitq", "EXL3 {} requires codebook=fitq", super::exl3_storage::FITQ_FORMAT_KEY);
     if let Some(dtype) = manifest.get("engram_checkpoint_dtype") {
         ensure!(dtype.as_str() == Some("BF16"),
             "EXL3 engram_checkpoint_dtype must be BF16, not {dtype}");
@@ -369,18 +343,6 @@ fn check_gptqmodel_manifest_with_role(
     ensure!(compact.get("native_quantization_config") == manifest.get("native_quantization_config"),
         "compact/full EXL3 metadata disagree at native_quantization_config");
     check_header_widths_with_role(manifest, derived, backbone_layers, routed_only)?;
-    // MCQ writes the lowest routed width as base bits. Mixed packages may also
-    // declare a target average. Only a uniform inventory fixes a unique rate.
-    if format.and_then(Value::as_u64) == Some(super::exl3_storage::FITQ_FORMAT_F32)
-        && manifest.get("expert_bits").is_none() && manifest.get("expert_bits_by_layer").is_none()
-    {
-        let mut rates = derived.iter().filter(|(name, _)| routed(name))
-            .map(|(_, module)| super::exl3_storage::bits_per_weight(module.bits));
-        if let Some(rate) = rates.next() {
-            ensure!(!rates.all(|other| other == rate) || manifest["bits"].as_f64() == Some(rate),
-                "EXL3 FITQ base bits {} disagree with uniform routed width K{rate}", manifest["bits"]);
-        }
-    }
     let compact = compact.as_object().context("missing compact EXL3 config")?;
     ensure!(compact.get("quant_method") == Some(&Value::from("exl3")), "config must declare EXL3 quantization");
     for (key, value) in compact {
@@ -523,40 +485,6 @@ mod tests {
         assert!(check_fused_expert_layout(&layout, &derived, 1).unwrap_err().to_string().contains("count"));
     }
 
-    /// `core_bits` states bits per weight: 6 for the FITQ q4k6 code (key 1046).
-    #[test]
-    fn core_bits_state_the_width_of_a_code_key() {
-        use super::super::exl3_storage::{Exl3Codebook, Exl3Module, FITQ_Q4K6};
-        let core = |bits| Exl3StorageMap::from([("model.layers.0.self_attn.q_proj".to_owned(), Exl3Module {
-            codebook: Exl3Codebook::Fitq, bits, input_features: 128, output_features: 128, tensors: Default::default() })]);
-        let quant = |bits: Value| serde_json::json!({"core_bits": bits});
-        for bits in [FITQ_Q4K6] {
-            for declared in [Value::from(6), Value::from(6.0)] { check_header_widths(&quant(declared), &core(bits), 1).unwrap(); }
-        }
-        let error = check_header_widths(&quant(8.into()), &core(FITQ_Q4K6), 1).unwrap_err().to_string();
-        assert!(error.contains("core_bits=8") && error.contains("(Kq4k6)"), "{error}");
-    }
-
-    #[test]
-    fn fitq_half_steps_apply_to_each_dense_role_only() {
-        use super::super::exl3_storage::{Exl3Codebook, Exl3Module, FITQ_Q3K4P5, FITQ_Q3K5P5};
-        for (key, name) in [("core_bits", "model.layers.0.self_attn.q_proj"), ("head_bits", "lm_head"),
-                            ("mtp_bits", "mtp.eh_proj"), ("drafter_bits", "model.mtp.layers.0.eh_proj")] {
-            for (rate, bits, wrong) in [(4.5, FITQ_Q3K4P5, 5.5), (5.5, FITQ_Q3K5P5, 4.5)] {
-                let modules = Exl3StorageMap::from([(name.to_owned(), Exl3Module {
-                    codebook: Exl3Codebook::FitqF32, bits, input_features: 128, output_features: 128,
-                    tensors: Default::default() })]);
-                let quant = |book: &str, width: f64| serde_json::json!({"codebook": book, (key): width});
-                check_header_widths(&quant("fitq", rate), &modules, 1).unwrap();
-                check_routed_header_widths(&quant("fitq", rate), &modules, 1).unwrap();
-                assert!(check_header_widths(&quant("fitq", wrong), &modules, 1).is_err());
-                for bad in [quant("fitq", 3.5), quant("fitq", 4.25), quant("mcg", rate), quant("mul1", rate)] {
-                    assert!(check_routed_header_widths(&bad, &modules, 1).is_err(), "{bad}");
-                }
-            }
-        }
-    }
-
     #[test]
     fn published_glm_k6_core_k4_mtp_key_set_checks_header_widths() {
         let (compact, manifest) = publication();
@@ -581,128 +509,25 @@ mod tests {
     }
 
     #[test]
-    fn fitq_uniform_base_rate_tracks_routed_markers_but_mixed_rates_can_be_targets() {
-        use crate::formats::exl3_storage::{FITQ_FORMAT_F32, FITQ_Q3K4P5};
+    fn plain_exl3_refuses_fitq_but_preserves_mul1_half_rate_experts() {
         let (mut compact, mut manifest) = publication();
+        for doc in [&mut compact, &mut manifest] {
+            doc["codebook"] = "mul1".into();
+            doc["bits"] = 2.5.into();
+            doc["expert_bits"] = 2.5.into();
+        }
         let mut modules = storage();
-        for config in [&mut compact, &mut manifest] {
-            config.as_object_mut().unwrap().remove("mtp_bits");
-            config["codebook"] = "fitq".into();
-            config["fitq_format"] = FITQ_FORMAT_F32.into();
-            config["bits"] = 3.into();
-        }
         for (name, module) in &mut modules {
-            module.codebook = Exl3Codebook::FitqF32;
-            module.bits = if routed(name) { FITQ_Q3K4P5 } else { 6 };
-        }
-        for reader in [check_gptqmodel_manifest, check_routed_gptqmodel_manifest] {
-            let error = reader(&compact, &manifest, &modules, 3).unwrap_err();
-            assert!(error.to_string().contains("uniform routed width K4.5"), "{error}");
-        }
-        compact["bits"] = 4.5.into();
-        manifest["bits"] = 4.5.into();
-        check_gptqmodel_manifest(&compact, &manifest, &modules, 3).unwrap();
-        modules.get_mut("model.layers.1.mlp.experts.0.gate_proj").unwrap().bits = 4;
-        for declared in [4.0, 4.25] {
-            compact["bits"] = declared.into();
-            manifest["bits"] = declared.into();
-            check_gptqmodel_manifest(&compact, &manifest, &modules, 3).unwrap();
-            check_routed_gptqmodel_manifest(&compact, &manifest, &modules, 3).unwrap();
-        }
-    }
-
-    /// MCQ writes the routed-expert width as base bits (quantization/mcq/writer.py),
-    /// so a K8 view of K6 routed experts still declares bits=6.
-    #[test]
-    fn fitq_base_bits_are_the_routed_widths() {
-        use crate::formats::exl3_storage::{bits_per_weight, EXL3_K2P5, FITQ_STREAMS, FITQ_Q3K2P5, FITQ_Q4K6};
-        let fitq = |bits| Exl3Module { codebook: Exl3Codebook::Fitq, bits,
-            input_features: 128, output_features: 128, tensors: BTreeMap::new() };
-        for routed in [4, FITQ_Q4K6].into_iter().chain(FITQ_STREAMS) {
-            let rate = bits_per_weight(routed);
-            let declared = if rate.fract() == 0.0 { serde_json::json!(rate as usize) } else { serde_json::json!(rate) };
-            let storage = BTreeMap::from([
-                ("model.layers.0.self_attn.q_a_proj".into(), fitq(8)),
-                ("model.layers.1.mlp.shared_experts.down_proj".into(), fitq(8)),
-                ("model.layers.1.mlp.experts.0.gate_proj".into(), fitq(routed)),
-            ]);
-            let (mut compact, mut manifest) = publication();
-            for config in [&mut compact, &mut manifest] {
-                let object = config.as_object_mut().unwrap();
-                object.retain(|key, _| !matches!(key.as_str(), "head_bits" | "mtp_bits"));
-                object.insert("bits".into(), declared.clone());
-                object.insert("core_bits".into(), serde_json::json!(8));
-            }
-            manifest["codebook"] = "fitq".into();
-            manifest["lm_head"] = false.into();
-            check_gptqmodel_manifest(&compact, &manifest, &storage, 1).unwrap();
-            // The routed width may also be declared as expert_bits: the code remains a separate identity.
-            let mut expert = manifest.clone();
-            expert["expert_bits"] = declared.clone();
-            check_gptqmodel_manifest(&compact, &expert, &storage, 1).unwrap();
-            assert_eq!(bits_per_weight(routed), declared.as_f64().unwrap());
-            // The cap is per codebook: MCG stays integer K2..K5; MUL1 adds half-rate 2.5
-            // FITQ supports each half step from 2 through 6.
-            for codebook in ["mcg", "mul1"] {
-                let mut other = manifest.clone();
-                other["codebook"] = codebook.into();
-                if rate > 5.0 || (rate.fract() != 0.0 && !(codebook == "mul1" && routed == FITQ_Q3K2P5)) {
-                    let error = check_gptqmodel_manifest(&compact, &other, &BTreeMap::new(), 1).unwrap_err();
-                    assert!(error.to_string().contains("integer in 2..5"), "{codebook} K{routed}: {error}");
-                    if codebook == "mul1" {
-                        assert!(error.to_string().contains(&format!("not {declared}")), "{codebook} K{routed}: {error}");
-                    }
-                } else if codebook == "mul1" && routed == FITQ_Q3K2P5 {
-                    let mul1_storage: Exl3StorageMap = storage
-                        .iter()
-                        .map(|(k, v)| (k.clone(), Exl3Module { codebook: Exl3Codebook::Mul1, bits: if v.bits == FITQ_Q3K2P5 { EXL3_K2P5 } else { v.bits }, ..v.clone() }))
-                        .collect();
-                    check_gptqmodel_manifest(&compact, &other, &mul1_storage, 1).unwrap();
-                }
+            module.codebook = Exl3Codebook::Mul1;
+            if routed(name) && !mtp(name, 2) {
+                module.bits = super::super::exl3_storage::EXL3_K2P5;
             }
         }
-        // A half-step rate and an integer-rate header must disagree.
-        for (declared, headers) in [(serde_json::json!(2.5), 4), (serde_json::json!(4), FITQ_Q3K2P5)] {
-            let storage = BTreeMap::from([("model.layers.1.mlp.experts.0.gate_proj".into(), fitq(headers))]);
-            let (compact, mut manifest) = publication();
-            manifest["codebook"] = "fitq".into();
-            manifest["expert_bits"] = declared.clone();
-            // Two backbone layers: layer 1 is a target layer, not MTP.
-            let error = check_gptqmodel_manifest_with_role(&compact, &manifest, &storage, 2, true).unwrap_err();
-            assert!(error.to_string().contains("routed width"), "{declared} vs K{headers}: {error}");
-        }
-        // expert_bits 2.5 outside FITQ is not a width.
-        let (compact, mut manifest) = publication();
-        manifest["expert_bits"] = serde_json::json!(2.5);
-        let error = check_gptqmodel_manifest_with_role(&compact, &manifest, &BTreeMap::new(), 1, true).unwrap_err();
-        assert!(error.to_string().contains("expert_bits must be an integer"), "{error}");
-        let (mut compact, mut manifest) = publication();
-        manifest["codebook"] = "fitq".into();
-        // Quarter-step mixed FITQ declared rates (2.25..4.75) are admitted for FITQ only.
-        for rate in [2.25, 2.75, 3.25, 3.75, 4.25, 4.75] {
-            let mut fitq_compact = compact.clone();
-            let mut fitq_manifest = manifest.clone();
-            for config in [&mut fitq_compact, &mut fitq_manifest] {
-                let object = config.as_object_mut().unwrap();
-                object.retain(|key, _| !matches!(key.as_str(), "core_bits" | "head_bits" | "mtp_bits"));
-                object.insert("bits".into(), serde_json::json!(rate));
-            }
-            fitq_manifest["lm_head"] = false.into();
-            check_gptqmodel_manifest(&fitq_compact, &fitq_manifest, &BTreeMap::new(), 2).unwrap();
-            for codebook in ["mcg", "mul1"] {
-                let mut other = fitq_manifest.clone();
-                other["codebook"] = codebook.into();
-                let error = check_gptqmodel_manifest(&fitq_compact, &other, &BTreeMap::new(), 2).unwrap_err();
-                assert!(error.to_string().contains("integer in 2..5"), "{codebook} {rate}: {error}");
-            }
-        }
-        for bits in [serde_json::json!(1), serde_json::json!(1.75), serde_json::json!(7),
-            serde_json::json!(8), serde_json::json!(6.25), serde_json::json!(6.5),
-            serde_json::json!(25), serde_json::json!("3.5")] {
-            compact["bits"] = bits.clone();
-            manifest["bits"] = bits.clone();
-            let error = check_gptqmodel_manifest(&compact, &manifest, &BTreeMap::new(), 2).unwrap_err();
-            assert!(error.to_string().contains("FITQ base bits must be a finite rate in 2..=6"), "K{bits}: {error}");
+        check_gptqmodel_manifest(&compact, &manifest, &modules, 2).unwrap();
+        for book in ["mcg", "fitq"] {
+            manifest["codebook"] = book.into();
+            compact["codebook"] = book.into();
+            assert!(check_gptqmodel_manifest(&compact, &manifest, &modules, 2).is_err());
         }
     }
 

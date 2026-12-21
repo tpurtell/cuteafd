@@ -6,45 +6,19 @@
 //! Admission compares descriptor ABI and native-unit width classes, retaining
 //! real native-role geometry restrictions and deprecated NVFP4 coverage.
 
-use cuteafd_loader_io::formats::exl3_storage::{exl3_module, tier_tag, FITQ_SPLIT_TIERS};
+use cuteafd_loader_io::formats::exl3_storage::{tier_tag, FITQ_SPLIT_TIERS};
 
 /// Resolve one backbone package before the family is queried about individual
 /// operands. Native MTP and dense/core projections cannot select this package.
-pub fn checkpoint_fitq_pair(checkpoint: &super::checkpoint::Checkpoint, layers: usize)
+pub fn checkpoint_fitq_pair(checkpoint: &super::checkpoint::Checkpoint)
     -> anyhow::Result<Option<[usize; 2]>> {
-    use cuteafd_loader_io::formats::exl3_contract::{mtp, routed};
-    let target = |name: &str| routed(name) && !mtp(name, layers);
     if let Some(view) = checkpoint.view.as_ref().filter(|view| view.fitq2().is_some()) {
         let plan = crate::formats::fitq2::routed_plan(view, 1, false, false)?;
         let keys = plan.values().flat_map(|layer| layer.codes.iter().copied()).collect::<std::collections::BTreeSet<_>>();
         return (!keys.is_empty()).then(|| crate::families::deepseek_v41::v41_exl3::fitq_decoder_pair(
             &keys, cuteafd_loader_io::Exl3Codebook::FitqF32)).transpose();
     }
-    if !checkpoint.tensors.iter().any(|t| t.meta.name.ends_with(".fitq") && target(&t.meta.name)) {
-        return Ok(None);
-    }
-    // The authoritative index may cover more shards than this role opened.
-    // Never guess a pair from only the hosted layers of a partial checkpoint.
-    let indexed = checkpoint.weight_map.keys().filter(|name| name.ends_with(".fitq") && target(name)).count();
-    let mut projections = 0;
-    let mut keys = std::collections::BTreeSet::new();
-    let mut book = None;
-    // Headers are sorted by name. Keep only one projection's companions live.
-    fn stem(t: &super::checkpoint::CheckpointTensor) -> &str { super::format::split_stem(&t.meta.name).0 }
-    for group in checkpoint.tensors.chunk_by(|a, b| stem(a) == stem(b)) {
-        let stem = stem(&group[0]);
-        if !target(stem) { continue; }
-        let suffixes = group.iter().map(|t| super::format::split_stem(&t.meta.name).1).collect::<Vec<_>>();
-        let module = exl3_module(stem, &suffixes, |suffix|
-            suffixes.iter().position(|&member| member == suffix).map(|i| &group[i].meta))?;
-        anyhow::ensure!(module.codebook.is_fitq() && *book.get_or_insert(module.codebook) == module.codebook,
-            "{stem}: mixed FITQ codebooks or row-scale dtypes in backbone routed experts");
-        keys.insert(module.bits);
-        projections += 1;
-    }
-    anyhow::ensure!(projections <= indexed, "unexpected FITQ routed headers: {projections} projections, {indexed} indexed");
-    anyhow::ensure!(projections == indexed, "incomplete FITQ routed headers: {projections} of {indexed} projections");
-    book.map(|book| crate::families::deepseek_v41::v41_exl3::fitq_decoder_pair(&keys, book)).transpose()
+    Ok(None)
 }
 
 pub fn fitq_package(family: &str, pair: [usize; 2], bits: usize) -> Option<String> {

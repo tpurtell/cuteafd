@@ -179,7 +179,7 @@ impl Family for Qwen4Moe {
                 }
             )],
         };
-        let fitq_pair = cuteafd_loader_placement::plan::experts_core::checkpoint_fitq_pair(checkpoint, cfg.layers)
+        let fitq_pair = cuteafd_loader_placement::plan::experts_core::checkpoint_fitq_pair(checkpoint)
             .map_err(|e| e.to_string());
         Ok(Box::new(Model { cfg, spec, publication, codebook, fitq_pair, core_view: checkpoint.core_view() }))
     }

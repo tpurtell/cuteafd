@@ -1793,7 +1793,6 @@ mod prefill_plan_tests {
             cfg["quantization_config"] = json!({"quant_method": "exl3", "version": "0.0.43", "bits": 4, "head_bits": 16,
                 "codebook": codebook, "scope": "glm53_routed_experts_only", "non_routed_dtype_policy": "official_source_native",
                 "serving_reader_qualified": false});
-            if codebook == "fitq" { cfg["quantization_config"]["fitq_format"] = json!(2); }
             tensors.retain(|(name, ..)| !name.contains(".mlp.experts."));
             for expert in 0..288 {
                 for (proj, n, k) in [("gate_proj", 2048, 4096), ("up_proj", 2048, 4096), ("down_proj", 4096, 2048)] {
@@ -1807,8 +1806,8 @@ mod prefill_plan_tests {
         Ok(dir)
     }
 
-    /// The plan and the engine resolve `EXL3_PREFILL` from the same RTX package (#898): for a FITQ package with all its
-    /// int8 programs, with none and with only some, and for an MCG one, both run the same exports at the same bytes or
+    /// The plan and engine resolve EXL3_PREFILL from the same RTX package (#898). MUL1 packages ship all,
+    /// none or only some int8 programs. MCG stays exact. Both sides agree on workspace or refuse.
     /// both refuse. `auto` runs a package without int8 programs at 16 bits, and the server reports what ran.
     #[test]
     fn plan_and_engine_read_exl3_prefill_from_the_same_package() -> Result<()> {
@@ -1816,7 +1815,7 @@ mod prefill_plan_tests {
         use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::Policy};
         use crate::shared::experts::{exl3::{aot_layout_directory_for, execution::Exl3Prefill, local::LocalExperts}, rtx::exl3::Exl3Tp2};
         cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::GLM5_FLASH).map_err(|g| anyhow::anyhow!("{g:?}"))?;
-        for (codebook, a8) in [("fitq", "all"), ("fitq", "none"), ("fitq", "some"), ("mcg", "none")] {
+        for (codebook, a8) in [("mul1", "all"), ("mul1", "none"), ("mul1", "some"), ("mcg", "none")] {
             let dir = write_routed_snapshot(Some(codebook))?;
             let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(
                 &CheckpointView::select(dir.path(), CoreView::Original)?, cuteafd_loader_glm5_flash::FAMILIES)?;
@@ -1835,8 +1834,11 @@ mod prefill_plan_tests {
                             "trellis_lut": {"bytes": 32}, "buffers": {
                                 "scratch": {"bytes": capacity * if int8 { 4096 } else { 16384 }, "allocation": "scratch", "dtype": "f32", "zero_on_create": false},
                                 "state": {"bytes": 256, "allocation": "state", "dtype": "i32", "zero_on_create": true}}});
-                        if codebook == "fitq" { value["codebook"] = json!("fitq"); }
-                        if int8 { value["activations"] = json!("a8"); }
+                        if codebook == "mul1" { value["codebook"] = json!(codebook); }
+                        if int8 {
+                            value["activations"] = json!("a8");
+                            value["a8_form"] = json!(cuteafd_loader_placement::plan::fitq_prefill::MUL1_A8_FORM);
+                        }
                         std::fs::write(export.join("v41_exl3.json"), value.to_string())?;
                     }
                 }
@@ -1846,8 +1848,8 @@ mod prefill_plan_tests {
                 let args = Parse::try_parse_from(["test", "--snapshot", dir.path().to_str().context("path")?, "--native-lib",
                     native_lib.to_str().context("path")?, "--manifest", manifest.to_str().context("path")?, "--exl3-prefill", mode])?.engine;
                 let runs = match (codebook, a8, mode) {
-                    ("fitq", "all", "auto" | "int8") => Some(Policy::Int8),
-                    (_, _, "int8") | ("fitq", "some", "auto") => None,
+                    ("mul1", "all", "auto" | "int8") => Some(Policy::Int8),
+                    (_, _, "int8") | ("mul1", "some", "auto") => None,
                     _ => Some(Policy::Exact),
                 };
                 let label = format!("{codebook} with {a8} int8 programs, {mode}");
@@ -1886,14 +1888,13 @@ mod prefill_plan_tests {
         Ok(())
     }
 
-    /// The launch's own Spark admission (#830): a FITQ checkpoint's selection names the routed prefill the
-    /// launch asks for, and the official FP8 and the MCG ones never carry the field.
+    /// Official FP8 and MCG Spark admissions keep their original wire format (#830).
     #[test]
-    fn only_a_fitq_checkpoint_seals_a_routed_prefill() -> Result<()> {
+    fn fp8_and_mcg_never_seal_a_fitq_routed_prefill() -> Result<()> {
         use anyhow::Context as _;
         use cuteafd_loader_placement::{placement::SparkWorkingSet, plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::Policy}};
         use cuteafd_transport::worker_selection::{ModelAdmission, WorkerSelection};
-        for codebook in [None, Some("mcg"), Some("fitq")] {
+        for codebook in [None, Some("mcg")] {
             let dir = write_routed_snapshot(codebook)?;
             let view = CheckpointView::select(dir.path(), CoreView::Original)?;
             let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(
@@ -1908,18 +1909,17 @@ mod prefill_plan_tests {
                     crate::shared::placement::spark_rings(64 << 20)?,
                     cuteafd_loader_plan::plan::spark_executions::admit_family("glm5_flash",
                         &cuteafd_core::EXL3_CAPACITIES, None, 2048, 4)?)?;
-                let fitq = codebook == Some("fitq");
                 let admission = super::plan_spark_admission(&args, &view, cuteafd_core::ExpertGeometry::GLM5_FLASH, &catalog,
                     &SparkWorkingSet::default(), 2, model);
-                if mode == Policy::Int8 && !fitq {
+                if mode == Policy::Int8 {
                     let error = format!("{:#}", admission.err().context("int8 without int8 programs")?);
                     assert!(error.contains("EXL3_PREFILL=int8 needs int8 prefill programs"), "{error}");
                     continue;
                 }
                 let admission = admission?;
                 let wire = serde_json::to_string(admission.selection_for_test())?;
-                assert_eq!(wire.contains("fitq_prefill"), fitq, "{codebook:?} {mode}");
-                assert_eq!(serde_json::from_str::<WorkerSelection>(&wire)?.fitq_prefill(), fitq.then_some(mode), "{codebook:?}");
+                assert!(!wire.contains("fitq_prefill"), "{codebook:?} {mode}");
+                assert_eq!(serde_json::from_str::<WorkerSelection>(&wire)?.fitq_prefill(), None, "{codebook:?}");
             }
         }
         Ok(())

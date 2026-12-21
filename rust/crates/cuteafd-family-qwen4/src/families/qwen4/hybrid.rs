@@ -1185,26 +1185,25 @@ mod tests {
         }).collect()
     }
 
-    /// Only a FITQ checkpoint's selection names a routed prefill (#830): MCG and MUL1 ranks keep the
-    /// wire bytes they had before the field existed, whatever mode the launch asks for.
+    /// MCG and MUL1 Spark ranks retain their wire format under both prefill policies (#830).
     #[test]
-    fn only_fitq_spark_ranks_are_sealed_a_routed_prefill() -> Result<()> {
+    fn mc_spark_ranks_omit_fitq_routed_prefill() -> Result<()> {
         use cuteafd_loader::plan::testing;
-        use cuteafd_loader_placement::{placement::SparkWorkingSet, plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::{Policy, Request}}};
+        use cuteafd_loader_placement::{placement::SparkWorkingSet, plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::Request}};
         use cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::{Exl3Experts, MountMode};
         let spark_layers: Vec<usize> = (0..40).collect();
         let working = SparkWorkingSet { rtx_layers: Vec::new(), spark_layers: spark_layers.clone(), spark_ranks: 2, prefill_lanes: 1 };
-        for (codebook, tiers) in [("mcg", [4, 5]), ("mul1", [4, 5]), ("fitq", [4, 1046])] {
+        for codebook in ["mcg", "mul1"] {
             let (snap, kit) = (tempfile::tempdir()?, tempfile::tempdir()?);
             testing::write_qwen4_moe_mc_snapshot(snap.path(), codebook, 4);
             let manifest = kit.path().join("PROGRAMS.json");
             std::fs::write(&manifest, b"{}")?;
-            testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, tiers);
+            testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, [4, 5]);
             let view = CheckpointView::select(snap.path(), CoreView::Original)?;
             let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&view, cuteafd_loader_qwen4::FAMILIES)?;
             let backend = cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(&catalog)?;
             let model = super::super::admission::moe_exl3_spark_model(backend, 2752, 3, 64)?;
-            for (request, policy) in [(Request::Auto, Policy::Int8), (Request::Exact, Policy::Exact)] {
+            for request in [Request::Auto, Request::Exact] {
                 let experts = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2752, request)?
                     .with_sparks(&catalog, Some(&manifest), 2, 2752, 3, 64, MountMode::PushGroup, request)?;
                 let admission = crate::shared::placement::SparkAdmission::plan_view(&view, cuteafd_core::ExpertGeometry::QWEN4_MOE,
@@ -1214,12 +1213,7 @@ mod tests {
                     &admitted_spark_ranks(&experts, &spark_layers)?, &spark_layers)?;
                 let sealed = serde_json::to_string(bound.selection_for_test())?;
                 assert!(!unsealed.contains("fitq_prefill"), "{codebook}");
-                if codebook == "fitq" {
-                    let wire: cuteafd_transport::worker_selection::WorkerSelection = serde_json::from_str(&sealed)?;
-                    assert_eq!(wire.fitq_prefill(), Some(policy));
-                } else {
-                    assert_eq!(sealed, unsealed, "{codebook} {policy}");
-                }
+                assert_eq!(sealed, unsealed, "{codebook} {request:?}");
             }
         }
         Ok(())

@@ -1012,26 +1012,18 @@ mod tests {
         assert_eq!(dec_b.pinned_staging + 3 * pref_b.pinned_staging, 532_480);
 
         // Shared `catalog_owner_bytes` and `catalog_owner_bytes_with` resolve the exact codebook row,
-        // BF16 ingress (io = capacity * (2*hidden + 8*topk)), and FITQ A8 vs A16 policy per world.
+        // BF16 ingress and A16 workspace for MCG and MUL1.
         let expected_io_2752 = 2752u64 * (2 * 2048 + 8 * 8);
         let expected_io_64 = 64u64 * (2 * 2048 + 8 * 8);
-        for (codebook, scratch_by_world, a8_by_world) in [
-            ("mcg", [(1usize, 198_682_692u64), (2, 164_866_116), (4, 147_957_828)],
-                [(1usize, 198_682_692u64), (2, 164_866_116), (4, 147_957_828)]),
-            ("mul1", [(1, 198_682_692), (2, 164_866_116), (4, 147_957_828)],
-                [(1, 198_682_692), (2, 164_866_116), (4, 147_957_828)]),
-            ("fitq", [(1, 198_722_628), (2, 164_971_076), (4, 148_344_900)],
-                [(1, 54_186_804), (2, 47_149_876), (4, 43_807_540)]),
-        ] {
+        for codebook in ["mcg", "mul1"] {
             let snap = tempfile::tempdir()?;
             testing::write_qwen4_moe_mc_snapshot(snap.path(), codebook, 4);
             let catalog = crate::read_expert_catalog_view(&CheckpointView::select(snap.path(), CoreView::Original)?)?;
-            for ((world, exact_scratch), (_, int8_scratch)) in scratch_by_world.into_iter().zip(a8_by_world) {
+            for (world, exact_scratch) in [(1usize, 198_682_692u64), (2, 164_866_116), (4, 147_957_828)] {
                 let working = SparkWorkingSet { rtx_layers: vec![], spark_layers: vec![0],
                     spark_ranks: world, prefill_lanes: 1 };
-                // Default `catalog_owner_bytes` asks `auto` (int8 for FITQ, A16 for MCG/MUL1).
                 let default_pref = catalog_owner_bytes(&catalog, "qwen4_moe", &working, 0, prefill)?;
-                assert_eq!((default_pref.scratch, default_pref.io), (int8_scratch, expected_io_2752),
+                assert_eq!((default_pref.scratch, default_pref.io), (exact_scratch, expected_io_2752),
                     "{codebook} TP{world} default");
                 let (exact_pref, _) = catalog_owner_bytes_with(&catalog, "qwen4_moe", &working, 0, prefill,
                     Request::Exact, None)?;

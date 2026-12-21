@@ -475,8 +475,6 @@ impl Manifest {
             .with_context(|| format!("CORE_VIEW={view} is absent from cuteafd-mc.json"))
     }
     pub(super) fn check_index(&self, variant: &Variant, weights: &BTreeMap<String, String>) -> Result<()> {
-        ensure!(!weights.keys().any(|key| key.ends_with(".fitq") || key.ends_with(".fitq_srow")),
-            "MC-FITQ tensors are unsupported; use a standalone FITQ 2.0 checkpoint");
         variant.check_index(weights, &self.shared_inventory_sha256)?;
         if let Some(engram) = &self.engram_fp8 {
             let core: BTreeSet<&str> = variant.core_tensors.iter().map(String::as_str).collect();
@@ -789,7 +787,7 @@ mod tests {
             variant["fingerprint"] = parsed.expected_fingerprint(&shared).into();
             std::fs::write(path, serde_json::to_vec(&manifest)?)?;
             let error = CheckpointView::select(dir.path(), CoreView::K6Compact).unwrap_err();
-            assert!(error.to_string().contains("MC-FITQ"), "{name}: {error:#}");
+            assert!(error.to_string().contains("EXL3 FITQ"), "{name}: {error:#}");
         }
         Ok(())
     }
