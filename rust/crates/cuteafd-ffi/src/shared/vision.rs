@@ -1,6 +1,8 @@
 //! Resident ViT owner. Construct, use and drop on its dedicated CUDA thread.
 mod tower;
 mod ling;
+mod muse;
+pub use muse::MuseModules;
 pub use ling::LING_STILL;
 use libloading::Library;
 use std::{ffi::c_void, fmt, marker::PhantomData, path::Path, rc::Rc, sync::Arc};
