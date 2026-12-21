@@ -3654,6 +3654,7 @@ def test_muse_glimmer_defaults(tmp_path, muse_glimmer_config):
     (2, "VISION=off\nGQA_KV_CACHE=i8:i4mr\n", "i8:i4mr", "bf16", "off"),
     (2, "VISION=off\nGQA_KV_CACHE=fp8\nSWA_KV_CACHE=i8\n", "fp8", "i8", "off"),
     (2, "VISION=rtx:0\nGQA_KV_CACHE=i8\nSWA_KV_CACHE=fp8\n", "i8", "fp8", "rtx:0"),
+    (2, "VISION=rtx:1\n", "bf16", "bf16", "rtx:1"),
 ])
 def test_muse_glimmer_launch(tmp_path, muse_glimmer_config, rtx, extra, gqa, swa, vision):
     result = _family_launch_result(
@@ -3663,7 +3664,7 @@ def test_muse_glimmer_launch(tmp_path, muse_glimmer_config, rtx, extra, gqa, swa
         extra_args=("--wip", "glimmer-test"),
         encoder_plan={"placement_supported": True, "fits": True, "spark_ranks": 0,
                       "encoder_plan_hash": "ab" * 32,
-                      "encoder": None if vision == "off" else {"kind": {"kind": "rtx", "gpu": 0}}},
+                      "encoder": None if vision == "off" else {"kind": {"kind": "rtx", "gpu": int(vision.split(":")[1])}}},
     )
     assert result.returncode == 0, result.stderr
     serve = next(line for line in result.stderr.splitlines() if "serve-muse-glimmer --snapshot" in line)
@@ -3674,6 +3675,8 @@ def test_muse_glimmer_launch(tmp_path, muse_glimmer_config, rtx, extra, gqa, swa
         assert _kv_flag(plan, "--" + key) == _kv_flag(serve, "--" + key) == value
     assert _kv_flag(plan, "--concurrency") == _kv_flag(serve, "--max-sequences") == "64"
     assert "--decode-graph-buckets" not in serve and "--decode-graph-buckets" not in plan
+    if "VISION=" in extra:
+        assert _kv_flag(plan, "--vision") == vision
     assert _kv_flag(serve, "--vision") == vision
     assert _kv_flag(serve, "--prefill-packing") == "exact"
     assert _kv_flag(serve, "--audio") == "off"
@@ -3686,7 +3689,7 @@ def test_muse_glimmer_launch(tmp_path, muse_glimmer_config, rtx, extra, gqa, swa
 
 @pytest.mark.parametrize("setting,error", [
     ("SPARK_COUNT=1", "Muse-Glimmer has no Spark layout"),
-    ("VISION=spark", "vision requires the primary RTX"),
+    ("VISION=spark", "vision requires VISION=auto"),
     ("VISION_REPLICAS=2", "uses one local vision tower"),
     ("DECODE_LANES=2", "supports one decode lane"),
     ("DECODE_GRAPH_BUCKETS=on", "not yet qualified for muse_glimmer"),
