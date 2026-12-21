@@ -257,6 +257,29 @@ fn padded(launch: &Launch) -> Result<Selection> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn wide_padded_census_fits_automatic_reserve_without_live_twins() {
+        cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
+            // Native context, 4096 workspace rows, 8576 pages. Whole-step
+            // captures per rank were 29 on TP1 and 58 on TP2 (both parities).
+            for (ranks, charged) in [(1, 24 * MIB), (2, 74 * MIB)] {
+                for mode in [BucketsMode::Off, BucketsMode::Auto, BucketsMode::On] {
+                    let launch = Launch { ranks, decode_rows: 128, ..measured_launch(mode) };
+                    let result = select(&launch, Path::new(""), &Value::Null);
+                    if mode == BucketsMode::On {
+                        assert!(matches!(shape_reason(&launch), Some(BucketReason::UnsupportedShape)));
+                        assert!(result.is_err());
+                    } else {
+                        let selected = result.unwrap();
+                        assert!(!selected.live());
+                        assert_eq!(selected.reserves.len(), ranks);
+                        assert!(selected.reserves.iter().all(|rank| rank.bytes >= charged));
+                    }
+                }
+            }
+        });
+    }
+
     fn measured_launch(requested: BucketsMode) -> Launch {
         Launch {
             requested,

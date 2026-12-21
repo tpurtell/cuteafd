@@ -4,8 +4,7 @@
 //! and the thread's live scope every launch of a bucketed step reads.
 //!
 //! With `on`, a graphed decode step pads its live rows to the shared ladder
-//! `[1, 4, 8, 16, 32, 48, 64]` (clamped at `DECODE_ROWS`) instead of the padded
-//! `[1, 4, 16, 64]`, uploads one `DecodeStepHeader` per rank on the rank stream
+//! (clamped at `DECODE_ROWS`) instead of the padded ladder, uploads one `DecodeStepHeader` per rank on the rank stream
 //! (`Workspace::upload_header`) and launches every program of the step through
 //! its `{name}_live` twin (`programs::Twin`) with the header as
 //! `live_rows_ptr`: embedding, norms, BF16 projections, short conv, QKVG post,
@@ -68,7 +67,7 @@ pub fn ladder(max_rows: usize) -> Vec<usize> {
 }
 
 /// The rows a graphed decode step of `rows` live rows runs: the zero-waste
-/// rung when bucketed, else the padded `[1, 4, 16, 64]` ladder. Both clamp at
+/// rung when bucketed, else the padded ladder in [`super::backend::bucket_rows`]. Both clamp at
 /// `decode_rows`; capture, prewarm and lookup key through this one function.
 pub fn step_rows(rows: usize, decode_rows: usize, live: bool) -> usize {
     if live {
