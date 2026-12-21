@@ -1,21 +1,34 @@
-"""CLI unit tests for scripts/lib/wip_aot_scopes.py."""
+"""CLI and FITQ 2.0 unit tests for scripts/lib/wip_aot_scopes.py."""
 from __future__ import annotations
 
+import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/lib/wip_aot_scopes.py"
 
 
-def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _run_cli(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(SCRIPT), *args],
         capture_output=True,
         text=True,
         check=False,
+        env=env,
     )
 
 
@@ -101,3 +114,811 @@ def test_nemochonk_flash_configs_resolve_without_local_checkpoint(tmp_path: Path
         assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == "nemochonk_flash:mxfp4"
         assert scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == "nemochonk_flash:mxfp4"
         assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == "nemochonk_flash=2"
+
+
+_FITQ2_QUANT = {
+    "quant_method": "fitq",
+    "version": "2.0-dev",
+    "tile_order": "input_major",
+    "manifest": "fitq_manifest.json",
+}
+
+
+def _fitq2_packed_record(
+    name: str,
+    code: str,
+    shape: list[int],
+    layer: int,
+    role: str,
+    sign_in: str,
+    shard: int = 0,
+) -> dict:
+    return {
+        "kind": "packed",
+        "code": code,
+        "effort": "default",
+        "layer": layer,
+        "role": role,
+        "rot_in": 128,
+        "rot_out": 128,
+        "shape": shape,
+        "shard": shard,
+        "sign_in": sign_in,
+        "tile_order": "input_major",
+        "unit": 0.125,
+        "parts": {
+            "streams": f"{name}.streams",
+            "s_row": f"{name}.s_row",
+            "out_signs": f"{name}.out_signs",
+        },
+    }
+
+
+def _fitq2_plain8_record(
+    name: str,
+    shape: list[int],
+    layer: int,
+    role: str,
+    sign_in: str,
+    shard: int = 0,
+) -> dict:
+    return {
+        "kind": "plain8",
+        "layer": layer,
+        "role": role,
+        "rot_in": 128,
+        "rot_out": 128,
+        "shape": shape,
+        "shard": shard,
+        "sign_in": sign_in,
+        "parts": {
+            "u8": f"{name}.q",
+            "s_row": f"{name}.s_row",
+            "out_signs": f"{name}.out_signs",
+        },
+    }
+
+
+def _fitq2_signs_record(name: str, n: int, layer: int, shard: int = 0) -> dict:
+    return {
+        "kind": "signs",
+        "block": 128,
+        "n": n,
+        "layer": layer,
+        "role": "signs",
+        "shape": [n],
+        "shard": shard,
+        "parts": {"bits": f"{name}.signs"},
+    }
+
+
+def _write_fitq2_snapshot(
+    root: Path,
+    *,
+    family: str,
+    routed_codes: tuple[str, ...],
+    core_code: str = "fq6",
+    mtp_code: str | None = "fq6",
+    variant: str = "flash",
+    nested_quant: dict | None = None,
+    extra_config: dict | None = None,
+    meta_overrides: dict | None = None,
+) -> Path:
+    """Create a realistic native FITQ 2.0 snapshot (`config.json` + `fitq_manifest.json`)."""
+    root.mkdir(parents=True, exist_ok=True)
+    if family == "qwen4_moe":
+        config = {
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "model_type": "qwen4_moe",
+            "text_config": {
+                "model_type": "qwen4_moe_text",
+                "hidden_size": 2048,
+                "moe_intermediate_size": 512,
+                "num_hidden_layers": 2,
+                "layer_types": ["linear_attention", "full_attention"],
+            },
+            "quantization_config": dict(_FITQ2_QUANT),
+        }
+        names = {
+            "embedding": "model.language_model.embed_tokens.weight",
+            "experts": "mlp.experts",
+            "head": "lm_head.weight",
+            "layers": "model.language_model.layers.",
+        }
+        tensors = {
+            "L0.in.core.k2048": _fitq2_signs_record("L0.in.core.k2048", 2048, 0),
+            "L0.in.experts.k2048": _fitq2_signs_record("L0.in.experts.k2048", 2048, 0, shard=1),
+            "L0.in.experts.k512": _fitq2_signs_record("L0.in.experts.k512", 512, 0, shard=1),
+            "model.language_model.layers.0.self_attn.q_proj.weight": (
+                _fitq2_plain8_record(
+                    "model.language_model.layers.0.self_attn.q_proj.weight",
+                    [2048, 2048], 0, "core", "L0.in.core.k2048",
+                )
+                if core_code == "plain8"
+                else _fitq2_packed_record(
+                    "model.language_model.layers.0.self_attn.q_proj.weight",
+                    core_code, [2048, 2048], 0, "core", "L0.in.core.k2048",
+                )
+            ),
+        }
+        for e, code in enumerate(routed_codes):
+            for proj, shape, sign in (
+                ("gate_proj", [512, 2048], "L0.in.experts.k2048"),
+                ("up_proj", [512, 2048], "L0.in.experts.k2048"),
+                ("down_proj", [2048, 512], "L0.in.experts.k512"),
+            ):
+                tname = f"model.language_model.layers.0.mlp.experts.{e}.{proj}.weight"
+                tensors[tname] = _fitq2_packed_record(tname, code, shape, 0, "expert", sign, shard=1)
+        if mtp_code is not None:
+            tname = "mtp.layers.0.mlp.experts.0.down_proj.weight"
+            tensors[tname] = _fitq2_packed_record(tname, mtp_code, [2048, 512], 2, "expert", "L0.in.experts.k512", shard=2)
+    elif family == "nemochonk":
+        dim, latent, inter = (5632, 1536, 7168) if variant == "flash" else (3072, 768, 4096)
+        config = {
+            "dim": dim,
+            "n_layers": 6,
+            "hybrid_layer_pattern": "M-M*ME",
+            "gdp": {"n_heads": 24, "head_dim": 128},
+            "residual": {"wide_residual": {"n_streams": 3}},
+            "moe": {
+                "num_experts": 512,
+                "num_experts_per_tok": 10,
+                "expert_latent_dim": latent,
+                "expert_hidden_dim": inter,
+            },
+            "quantization_config": dict(_FITQ2_QUANT),
+        }
+        names = {
+            "embedding": "tok_embeddings.weight",
+            "experts": "experts",
+            "head": "output.weight",
+            "layers": "layers.",
+        }
+        tensors = {
+            "L0.in.core.k" + str(dim): _fitq2_signs_record(f"L0.in.core.k{dim}", dim, 0),
+            f"L5.in.experts.k{latent}": _fitq2_signs_record(f"L5.in.experts.k{latent}", latent, 5, shard=1),
+            f"L5.in.experts.k{inter}": _fitq2_signs_record(f"L5.in.experts.k{inter}", inter, 5, shard=1),
+            "layers.0.attention.wq.weight": _fitq2_packed_record(
+                "layers.0.attention.wq.weight", core_code, [dim, dim], 0, "core", f"L0.in.core.k{dim}",
+            ),
+        }
+        for e, code in enumerate(routed_codes):
+            for proj, shape, sign in (
+                ("w1", [inter, latent], f"L5.in.experts.k{latent}"),
+                ("w2", [latent, inter], f"L5.in.experts.k{inter}"),
+            ):
+                tname = f"layers.5.experts.{e}.{proj}.weight"
+                tensors[tname] = _fitq2_packed_record(tname, code, shape, 5, "expert", sign, shard=1)
+        if mtp_code is not None:
+            tname = "mtp_layers.0.experts.0.w1.weight"
+            tensors[tname] = _fitq2_packed_record(
+                tname, mtp_code, [inter, latent], 6, "expert", f"L5.in.experts.k{latent}", shard=2,
+            )
+    elif family == "glm5_flash":
+        config = {
+            "model_type": "glm5_next",
+            "text_config": {
+                "model_type": "glm5_next_text",
+                "hidden_size": 4096,
+                "moe_intermediate_size": 2048,
+                "num_hidden_layers": 2,
+                "first_k_dense_replace": 1,
+                "layer_types": ["linear_attention", "deepseek_sparse_attention"],
+            },
+            "quantization_config": dict(_FITQ2_QUANT),
+        }
+        names = {
+            "embedding": "model.language_model.embed_tokens.weight",
+            "experts": "mlp.experts",
+            "head": "lm_head.weight",
+            "layers": "model.language_model.layers.",
+        }
+        tensors = {
+            "L0.in.core.k4096": _fitq2_signs_record("L0.in.core.k4096", 4096, 0),
+            "L1.in.experts.k4096": _fitq2_signs_record("L1.in.experts.k4096", 4096, 1, shard=1),
+            "L1.in.experts.k2048": _fitq2_signs_record("L1.in.experts.k2048", 2048, 1, shard=1),
+            "model.language_model.layers.0.self_attn.q_proj.weight": _fitq2_packed_record(
+                "model.language_model.layers.0.self_attn.q_proj.weight",
+                core_code, [4096, 4096], 0, "core", "L0.in.core.k4096",
+            ),
+        }
+        for e, code in enumerate(routed_codes):
+            for proj, shape, sign in (
+                ("gate_proj", [2048, 4096], "L1.in.experts.k4096"),
+                ("up_proj", [2048, 4096], "L1.in.experts.k4096"),
+                ("down_proj", [4096, 2048], "L1.in.experts.k2048"),
+            ):
+                tname = f"model.language_model.layers.1.mlp.experts.{e}.{proj}.weight"
+                tensors[tname] = _fitq2_packed_record(tname, code, shape, 1, "expert", sign, shard=1)
+        if mtp_code is not None:
+            tname = "model.language_model.layers.2.mlp.experts.0.down_proj.weight"
+            tensors[tname] = _fitq2_packed_record(tname, mtp_code, [4096, 2048], 2, "expert", "L1.in.experts.k2048", shard=2)
+    else:
+        raise ValueError(f"unexpected test family {family}")
+
+    if nested_quant is not None:
+        config.setdefault("text_config", {})["quantization_config"] = nested_quant
+    if extra_config:
+        config.update(extra_config)
+    (root / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+
+    meta = {
+        "a8_block_size": 128,
+        "names": names,
+        "partial": None,
+        "snapshot": "2.0-dev",
+        "weights_sha256": "0" * 64,
+    }
+    if meta_overrides:
+        meta.update(meta_overrides)
+    manifest = {
+        "format": "FITQ",
+        "version": 2,
+        "tile_order": "input_major",
+        "meta": meta,
+        "tensors": tensors,
+    }
+    (root / "fitq_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return root
+
+
+def _install_hf_cached_snapshot(hf_home: Path, repo_id: str, rev: str) -> Path:
+    model_root = hf_home / "hub" / ("models--" + repo_id.replace("/", "--"))
+    (model_root / "refs").mkdir(parents=True, exist_ok=True)
+    (model_root / "refs/main").write_text(rev + "\n", encoding="utf-8")
+    snap = model_root / "snapshots" / rev
+    snap.mkdir(parents=True, exist_ok=True)
+    return snap
+
+
+def test_fitq2_qwen4_moe_3bpw_4bpw_k3p5_local_and_hf_repo_ids(tmp_path: Path, monkeypatch) -> None:
+    wip = _load_module("wip_aot_scopes_fitq2_qwen4", SCRIPT)
+    hf_home = tmp_path / "hf"
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+    monkeypatch.setenv("CUTEAFD_NAMESPACE_ROOT", str(tmp_path / "empty-ns"))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+
+    cases = (
+        ("wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-3bpw", ("fq2p5", "fq3p5"), "q3k2p5q2k3p5", "fq6"),
+        ("wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-4bpw", ("fq3p5", "fq4p5"), "q2k3p5q3k4p5", "fq6"),
+        ("wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3.5", ("fq3p5",), "q2k3p54", "plain8"),
+    )
+    rev = "a" * 40
+    for idx, (repo_id, codes, tag, core_code) in enumerate(cases):
+        # 1. Cached HF repo ID resolved via refs/main (no FAMILY set, no network).
+        snap = _install_hf_cached_snapshot(hf_home, repo_id, rev)
+        _write_fitq2_snapshot(snap, family="qwen4_moe", routed_codes=codes, core_code=core_code, mtp_code="fq6")
+
+        expected_pkg = f"qwen4moe:exl3-k{tag}-fitq"
+        fam0, local_scopes = wip.config_scopes({"MODEL_ID": repo_id, "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+        assert fam0 == "qwen4_moe"
+        assert local_scopes["CUTEAFD_WIP_QWEN4_MOE_AOT"] == "ON"
+        assert local_scopes["CUTEAFD_WIP_VISION_ATTENTION_AOT"] == "ON"
+        assert local_scopes["CUTEAFD_WIP_FITQ_SROW_BYTES"] == "4"
+        assert local_scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_pkg
+        assert local_scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == ""
+        assert local_scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == ""
+
+        for sparks in (1, 2, 4):
+            fam, scopes = wip.config_scopes({"MODEL_ID": repo_id, "RTX_GPUS": "1", "SPARK_COUNT": str(sparks)})
+            assert fam == "qwen4_moe"
+            assert scopes["CUTEAFD_WIP_FITQ_SROW_BYTES"] == "4"
+            assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_pkg
+            assert scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == expected_pkg
+            assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == f"qwen4moe={sparks}"
+            assert wip.exl3_spark_layouts(expected_pkg, sparks) == [f"tp{sparks}-rank{r}/m1" for r in range(sparks)]
+
+        for bad_sparks in (3, 5, 6, 7, 8, -1, 9):
+            with pytest.raises(ValueError, match=r"(need 1, 2 or 4 Sparks|invalid Spark TP)"):
+                wip.config_scopes({"MODEL_ID": repo_id, "RTX_GPUS": "1", "SPARK_COUNT": str(bad_sparks)})
+
+        # 2. Local checkpoint directory with an opaque path name (no qwen4/fitq2 tokens in dir name).
+        local_dir = _write_fitq2_snapshot(
+            tmp_path / f"opaque-local-{idx}",
+            family="qwen4_moe",
+            routed_codes=codes,
+            core_code=core_code,
+            mtp_code="fq4",
+        )
+        cfg_file = tmp_path / f"run-{idx}.config"
+        cfg_file.write_text(f"MODEL_ID={local_dir}\nRTX_GPUS=1\nSPARK_COUNT=2\nVISION=off\n", encoding="utf-8")
+        env = {**os.environ, "HF_HOME": str(hf_home), "CUTEAFD_NAMESPACE_ROOT": str(tmp_path / "empty-ns"), "HF_HUB_OFFLINE": "1"}
+        res = _run_cli("--config", str(cfg_file), env=env)
+        assert res.returncode == 0, res.stderr
+        parsed = dict(line.split("=", 1) for line in res.stdout.splitlines())
+        assert parsed["CUTEAFD_WIP_PROGRAM_FAMILY"] == "qwen4_moe"
+        assert parsed["CUTEAFD_WIP_QWEN4_MOE_AOT"] == "ON"
+        assert parsed["CUTEAFD_WIP_FITQ_SROW_BYTES"] == "4"
+        assert parsed["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_pkg
+        assert parsed["CUTEAFD_WIP_EXPERT_FAMILIES"] == expected_pkg
+        assert parsed["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == "qwen4moe=2"
+        assert "CUTEAFD_WIP_VISION_ATTENTION_AOT" not in parsed
+
+
+def test_fitq2_all_12_pairs_and_8_uniform_codes_match_fitq_aot_registry(tmp_path: Path) -> None:
+    wip = _load_module("wip_aot_scopes_fitq2_all12", SCRIPT)
+    fitq_aot = _load_module("fitq_aot_registry_check", ROOT / "python/tools/lib/_fitq_aot.py")
+
+    marker_to_v2 = {marker: name for name, marker in wip._FITQ2_ROUTED_MARKERS.items()}
+    assert set(marker_to_v2) == set(fitq_aot.FITQ_Q_CODES)
+
+    # All 12 canonical pairs in both orders.
+    for idx, (pair, tag) in enumerate(fitq_aot.FITQ_NATIVE_TAGS.items()):
+        c0, c1 = marker_to_v2[pair[0]], marker_to_v2[pair[1]]
+        for order_idx, codes in enumerate(((c0, c1), (c1, c0))):
+            snap = _write_fitq2_snapshot(
+                tmp_path / f"pair-{idx}-{order_idx}",
+                family="qwen4_moe",
+                routed_codes=codes,
+                mtp_code=None,
+            )
+            fam, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+            assert fam == "qwen4_moe"
+            assert scopes["CUTEAFD_WIP_FITQ_SROW_BYTES"] == "4"
+            assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == f"qwen4moe:exl3-k{tag}-fitq"
+
+    # All 8 uniform single-tier codes.
+    expected_uniform = {
+        "fq2": "fq2fq3",
+        "fq3": "fq2fq3",
+        "fq2p5": "q3k2p5fq3",
+        "fq3p5": "q2k3p54",
+        "fq4": "4q4k6",
+        "fq6": "4q4k6",
+        "fq4p5": "4q3k4p5",
+        "fq5": "4q3k5",
+    }
+    for code, tag in expected_uniform.items():
+        snap = _write_fitq2_snapshot(
+            tmp_path / f"uniform-{code}",
+            family="qwen4_moe",
+            routed_codes=(code,),
+            mtp_code=None,
+        )
+        _, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+        assert scopes["CUTEAFD_WIP_FITQ_SROW_BYTES"] == "4"
+        assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == f"qwen4moe:exl3-k{tag}-fitq"
+
+
+def test_fitq2_nemochonk_flash_and_nano_native_scopes(tmp_path: Path) -> None:
+    wip = _load_module("wip_aot_scopes_fitq2_nemochonk", SCRIPT)
+
+    for variant, geom, even_worlds, bad_worlds in (
+        ("flash", "nemochonk_flash", (1, 2, 4, 7, 8), (3, 5, 6)),
+        ("nano", "nemochonk_nano", (1, 2, 4, 8), (3, 5, 6, 7)),
+    ):
+        snap = _write_fitq2_snapshot(
+            tmp_path / f"nemochonk-{variant}-fitq2-2.75bpw",
+            family="nemochonk",
+            variant=variant,
+            routed_codes=("fq2p5", "fq3p5"),
+            mtp_code="fq6",
+        )
+        expected_pkg = f"{geom}:exl3-kq3k2p5q2k3p5-fitq"
+
+        fam0, local = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+        assert fam0 == "nemochonk"
+        assert local["CUTEAFD_WIP_NEMOCHONK_AOT"] == "ON"
+        assert local["CUTEAFD_WIP_FITQ_SROW_BYTES"] == "4"
+        assert local["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_pkg
+        assert local["CUTEAFD_WIP_EXPERT_FAMILIES"] == ""
+        assert local["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == ""
+
+        for tp in even_worlds:
+            fam, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": str(tp)})
+            assert fam == "nemochonk"
+            assert scopes["CUTEAFD_WIP_FITQ_SROW_BYTES"] == "4"
+            assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_pkg
+            assert scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == expected_pkg
+            assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == f"{geom}:fitq={tp}"
+            assert wip.exl3_spark_layouts(expected_pkg, tp) == [f"tp{tp}-rank{r}/m1" for r in range(tp)]
+
+        for bad_tp in bad_worlds:
+            with pytest.raises(ValueError, match="even H128 world"):
+                wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": str(bad_tp)})
+
+
+def test_fitq2_glm5_flash_fq2_fq3_and_fq2p5_fq3p5_native_scopes(tmp_path: Path) -> None:
+    wip = _load_module("wip_aot_scopes_fitq2_glmf", SCRIPT)
+
+    for label, codes, tag in (
+        ("fq2-fq3", ("fq2", "fq3"), "fq2fq3"),
+        ("fq2p5-fq3p5", ("fq2p5", "fq3p5"), "q3k2p5q2k3p5"),
+        ("flat-fq3", ("fq3",), "fq2fq3"),
+    ):
+        snap = _write_fitq2_snapshot(
+            tmp_path / f"glmf-fitq2-{label}",
+            family="glm5_flash",
+            routed_codes=codes,
+            mtp_code="fq6",
+            nested_quant=dict(_FITQ2_QUANT),
+        )
+        expected_pkg = f"glmf:exl3-k{tag}-fitq"
+
+        fam0, local = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+        assert fam0 == "glm5_flash"
+        assert local["CUTEAFD_WIP_GLMF_AOT"] == "ON"
+        assert local["CUTEAFD_WIP_CONTEXT_SPLIT_AOT"] == "ON"
+        assert local["CUTEAFD_WIP_FITQ_SROW_BYTES"] == "4"
+        assert local["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_pkg
+        assert local["CUTEAFD_WIP_EXPERT_FAMILIES"] == ""
+        assert local["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == ""
+
+        for tp in (1, 2, 4, 8):
+            fam, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "2", "SPARK_COUNT": str(tp)})
+            assert fam == "glm5_flash"
+            assert scopes["CUTEAFD_WIP_FITQ_SROW_BYTES"] == "4"
+            assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_pkg
+            assert scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == expected_pkg
+            assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == f"glmf:fitq={tp}"
+            assert wip.exl3_spark_layouts(expected_pkg, tp) == [f"tp{tp}-rank{r}/m1" for r in range(tp)]
+
+        for bad_tp in (3, 5, 6, 7):
+            with pytest.raises(ValueError, match="even H128 world"):
+                wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": str(bad_tp)})
+        for bad_tp in (-1, 9):
+            with pytest.raises(ValueError, match="invalid Spark TP"):
+                wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": str(bad_tp)})
+
+    # Multi-card composition: GLM-5.3-Flash FP8 at uneven TP3 + FITQ 2.0 at even TP4 stay isolated.
+    glmf_fp8 = tmp_path / "glmf-fp8"
+    glmf_fp8.mkdir()
+    (glmf_fp8 / "config.json").write_text(json.dumps({
+        "model_type": "glm5_next",
+        "text_config": {
+            "num_hidden_layers": 2,
+            "first_k_dense_replace": 1,
+            "layer_types": ["linear_attention", "deepseek_sparse_attention"],
+        },
+        "quantization_config": {"quant_method": "fp8"},
+    }), encoding="utf-8")
+    glmf_fitq2 = tmp_path / "glmf-fitq2-fq2-fq3"
+    combined = wip.family_scopes(
+        [
+            {"family": "glm5_flash", "resolved_values": {"MODEL_ID": str(glmf_fp8), "RTX_GPUS": "1", "SPARK_COUNT": "3"}},
+            {"family": "glm5_flash", "resolved_values": {"MODEL_ID": str(glmf_fitq2), "RTX_GPUS": "1", "SPARK_COUNT": "4"}},
+        ],
+        None,
+    )
+    assert combined["CUTEAFD_WIP_FITQ_SROW_BYTES"] == "4"
+    assert combined["CUTEAFD_WIP_EXPERT_FAMILIES"] == "glmf:exl3-kfq2fq3-fitq;glmf:fp8"
+    assert combined["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == "glmf:fitq=4;glmf=3"
+
+
+def test_fitq2_wip_scopes_configure_exl3_cmake_for_coordinator_and_spark(tmp_path: Path) -> None:
+    """End-to-end pure-CPU check: scopes from wip_aot_scopes configure native/cmake/shared/exl3.cmake."""
+    wip = _load_module("wip_aot_scopes_fitq2_cmake", SCRIPT)
+    shared = ROOT / "native/cmake/shared"
+
+    qwen_snap = _write_fitq2_snapshot(tmp_path / "qwen-3bpw", family="qwen4_moe", routed_codes=("fq2p5", "fq3p5"))
+    nemo_snap = _write_fitq2_snapshot(tmp_path / "nemo-2p75", family="nemochonk", variant="flash", routed_codes=("fq2p5", "fq3p5"))
+    glmf_snap = _write_fitq2_snapshot(tmp_path / "glmf-2p5", family="glm5_flash", routed_codes=("fq2", "fq3"))
+
+    cases = (
+        ("qwen4_3bpw", qwen_snap, "2", "exl3_qwen4moe_kq3k2p5q2k3p5_fitq_config.stamp", "10325;10235", "tp2-rank0,tp2-rank1"),
+        ("nemo_flash", nemo_snap, "7", "exl3_nemochonk_flash_kq3k2p5q2k3p5_fitq_config.stamp", "10325;10235", ",".join(f"tp7-rank{r}" for r in range(7))),
+        ("glmf_fq23", glmf_snap, "4", "exl3_glmf_kfq2fq3_fitq_config.stamp", "2020;2030", "tp4-rank0,tp4-rank1,tp4-rank2,tp4-rank3"),
+    )
+    for name, snap, spark_count, stamp_name, expected_tiers, expected_spark_layouts in cases:
+        _, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": spark_count})
+        for role, arch, families_key, expected_layouts in (
+            ("coordinator", "120", "CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES", "rtx-tp1,rtx-tp2"),
+            ("spark", "121", "CUTEAFD_WIP_EXPERT_FAMILIES", expected_spark_layouts),
+        ):
+            src = tmp_path / f"cmake-{name}-{role}"
+            src.mkdir()
+            nemo_on = "ON" if role == "coordinator" and scopes.get("CUTEAFD_WIP_NEMOCHONK_AOT") == "ON" else "OFF"
+            (src / "CMakeLists.txt").write_text(f"""cmake_minimum_required(VERSION 3.24)
+project(fitq2_scope_{name}_{role} NONE)
+set(CUTEAFD_ENABLE_CUDA ON)
+set(CUTEAFD_CUDA_ARCHITECTURES {arch})
+set(CUTEAFD_ENABLE_NEMOCHONK_AOT {nemo_on})
+set(CUTEAFD_FITQ_SROW_BYTES "{scopes['CUTEAFD_WIP_FITQ_SROW_BYTES']}")
+set(CUTEAFD_EXPERT_FAMILIES "{scopes[families_key]}")
+set(CUTEAFD_GENERIC_SPARK_COUNTS "{scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS']}")
+set(CUDAToolkit_INCLUDE_DIRS "/usr/include")
+set(Python3_EXECUTABLE "{sys.executable}")
+set(CUTEAFD_B12X_AOT_RUNTIME_LIBRARY "/tmp/libfake.a")
+set(CUTEAFD_SPARKINFER_SOURCE_DIR "{ROOT / 'third_party/sparkinfer'}")
+set(CUTEAFD_SPARKINFER_EXPORT_INPUTS "{ROOT / 'third_party/sparkinfer/b12x/moe/_shared/kernels/w4a16/fitq2_routed.py'}")
+set(CUTEAFD_SPARKINFER_PROVENANCE_INPUTS "")
+set(CUTEAFD_SPARKINFER_VERIFY_COMMAND true)
+set(CUTEAFD_SPARKINFER_PYTHON_ENV "")
+set(CUTEAFD_EXPORT_LAUNCHER "")
+add_library(CUDA::cudart UNKNOWN IMPORTED)
+set_target_properties(CUDA::cudart PROPERTIES IMPORTED_LOCATION "/tmp/libcudart.so")
+add_library(CUDA::cuda_driver UNKNOWN IMPORTED)
+set_target_properties(CUDA::cuda_driver PROPERTIES IMPORTED_LOCATION "/tmp/libcuda.so")
+add_custom_target(cuteafd_verify_sparkinfer_source)
+set(CMAKE_CURRENT_SOURCE_DIR "{ROOT / 'native'}")
+include("{shared / 'exl3.cmake'}")
+""", encoding="utf-8")
+            build = src / "build"
+            res = subprocess.run(["cmake", "-S", str(src), "-B", str(build)], capture_output=True, text=True, timeout=60)
+            assert res.returncode == 0, res.stdout + res.stderr
+            stamp = (build / stamp_name).read_text(encoding="utf-8")
+            assert f"layouts={expected_layouts}" in stamp, stamp
+            assert f"tiers={expected_tiers}" in stamp, stamp
+            assert "codebook=fitq" in stamp, stamp
+            assert "srow=4" in stamp, stamp
+
+    # Combined GLM-5.3-Flash FP8 (uneven TP3) + FITQ 2.0 (even TP4) configures exl3.cmake cleanly
+    # on SM121 Spark without letting glmf=3 poison the FITQ package's even-world check.
+    glmf_fp8 = tmp_path / "glmf-fp8-combo"
+    glmf_fp8.mkdir()
+    (glmf_fp8 / "config.json").write_text(json.dumps({
+        "model_type": "glm5_next",
+        "text_config": {
+            "num_hidden_layers": 2,
+            "first_k_dense_replace": 1,
+            "layer_types": ["linear_attention", "deepseek_sparse_attention"],
+        },
+        "quantization_config": {"quant_method": "fp8"},
+    }), encoding="utf-8")
+    combo = wip.family_scopes(
+        [
+            {"family": "glm5_flash", "resolved_values": {"MODEL_ID": str(glmf_fp8), "RTX_GPUS": "1", "SPARK_COUNT": "3"}},
+            {"family": "glm5_flash", "resolved_values": {"MODEL_ID": str(glmf_snap), "RTX_GPUS": "1", "SPARK_COUNT": "4"}},
+        ],
+        None,
+    )
+    combo_src = tmp_path / "cmake-glmf-combo-spark"
+    combo_src.mkdir()
+    (combo_src / "CMakeLists.txt").write_text(f"""cmake_minimum_required(VERSION 3.24)
+project(fitq2_scope_glmf_combo_spark NONE)
+set(CUTEAFD_ENABLE_CUDA ON)
+set(CUTEAFD_CUDA_ARCHITECTURES 121)
+set(CUTEAFD_FITQ_SROW_BYTES "{combo['CUTEAFD_WIP_FITQ_SROW_BYTES']}")
+set(CUTEAFD_EXPERT_FAMILIES "{combo['CUTEAFD_WIP_EXPERT_FAMILIES']}")
+set(CUTEAFD_GENERIC_SPARK_COUNTS "{combo['CUTEAFD_WIP_GENERIC_SPARK_COUNTS']}")
+set(CUDAToolkit_INCLUDE_DIRS "/usr/include")
+set(Python3_EXECUTABLE "{sys.executable}")
+set(CUTEAFD_B12X_AOT_RUNTIME_LIBRARY "/tmp/libfake.a")
+set(CUTEAFD_SPARKINFER_SOURCE_DIR "{ROOT / 'third_party/sparkinfer'}")
+set(CUTEAFD_SPARKINFER_EXPORT_INPUTS "{ROOT / 'third_party/sparkinfer/b12x/moe/_shared/kernels/w4a16/fitq2_routed.py'}")
+set(CUTEAFD_SPARKINFER_PROVENANCE_INPUTS "")
+set(CUTEAFD_SPARKINFER_VERIFY_COMMAND true)
+set(CUTEAFD_SPARKINFER_PYTHON_ENV "")
+set(CUTEAFD_EXPORT_LAUNCHER "")
+add_library(CUDA::cudart UNKNOWN IMPORTED)
+set_target_properties(CUDA::cudart PROPERTIES IMPORTED_LOCATION "/tmp/libcudart.so")
+add_library(CUDA::cuda_driver UNKNOWN IMPORTED)
+set_target_properties(CUDA::cuda_driver PROPERTIES IMPORTED_LOCATION "/tmp/libcuda.so")
+add_custom_target(cuteafd_verify_sparkinfer_source)
+set(CMAKE_CURRENT_SOURCE_DIR "{ROOT / 'native'}")
+include("{shared / 'exl3.cmake'}")
+""", encoding="utf-8")
+    combo_build = combo_src / "build"
+    res = subprocess.run(["cmake", "-S", str(combo_src), "-B", str(combo_build)], capture_output=True, text=True, timeout=60)
+    assert res.returncode == 0, res.stdout + res.stderr
+    combo_stamp = (combo_build / "exl3_glmf_kfq2fq3_fitq_config.stamp").read_text(encoding="utf-8")
+    assert "layouts=tp4-rank0,tp4-rank1,tp4-rank2,tp4-rank3" in combo_stamp, combo_stamp
+    assert "srow=4" in combo_stamp, combo_stamp
+
+
+def test_fitq2_checked_in_writer_fixtures_contract(tmp_path: Path) -> None:
+    """Verify real checked-in MCQ FITQ 2.0 writer fixtures (3-code Qwen4 & tiny NemoChonk)."""
+    wip = _load_module("wip_aot_scopes_fitq2_fixtures", SCRIPT)
+
+    # Checked-in 3-code low-bit writer fixture fails closed citing #1053.
+    three_code = ROOT / "rust/crates/cuteafd-loader-placement/tests/fixtures/fitq2_writer_3code"
+    assert (three_code / "fitq_manifest.json").is_file()
+    with pytest.raises(ValueError, match=r"3 routed codes.*fq1p25, fq1p75, fq2.*#1053"):
+        wip.family_scopes(
+            [{"family": "qwen4_moe", "resolved_values": {"MODEL_ID": str(three_code), "RTX_GPUS": "1", "SPARK_COUNT": "0"}}],
+            None,
+        )
+
+    # Checked-in NemoChonk writer fixture: its synthetic expert_hidden_dim=256 fails closed,
+    # and when promoted to Flash width 7168 its real MCQ manifest resolves fq2p5+fq3p5 cleanly.
+    tiny_nemo = ROOT / "rust/crates/cuteafd-loader-nemochonk/tests/fixtures/fitq2_writer_tiny"
+    assert (tiny_nemo / "fitq_manifest.json").is_file()
+    with pytest.raises(ValueError, match="unsupported NemoChonk moe.expert_hidden_dim=256"):
+        wip.config_scopes({"MODEL_ID": str(tiny_nemo), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+
+    promoted = tmp_path / "nemo-writer-flash"
+    promoted.mkdir()
+    cfg = json.loads((tiny_nemo / "config.json").read_text(encoding="utf-8"))
+    cfg["moe"]["expert_hidden_dim"] = 7168
+    (promoted / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    (promoted / "fitq_manifest.json").write_text(
+        (tiny_nemo / "fitq_manifest.json").read_text(encoding="utf-8"), encoding="utf-8",
+    )
+    fam, scopes = wip.config_scopes({"MODEL_ID": str(promoted), "RTX_GPUS": "1", "SPARK_COUNT": "4"})
+    assert fam == "nemochonk"
+    assert scopes["CUTEAFD_WIP_FITQ_SROW_BYTES"] == "4"
+    assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == "nemochonk_flash:exl3-kq3k2p5q2k3p5-fitq"
+    assert scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == "nemochonk_flash:exl3-kq3k2p5q2k3p5-fitq"
+    assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == "nemochonk_flash:fitq=4"
+
+
+def test_fitq2_fails_closed_on_malformed_ambiguous_missing_and_unsupported(tmp_path: Path, monkeypatch) -> None:
+    wip = _load_module("wip_aot_scopes_fitq2_failclosed", SCRIPT)
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "empty-hf"))
+    monkeypatch.setenv("CUTEAFD_NAMESPACE_ROOT", str(tmp_path / "empty-ns"))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+
+    # 1. Missing fitq_manifest.json and dangling symlink.
+    missing = _write_fitq2_snapshot(tmp_path / "missing-manifest", family="qwen4_moe", routed_codes=("fq2p5", "fq3p5"))
+    (missing / "fitq_manifest.json").unlink()
+    with pytest.raises(ValueError, match="fitq_manifest.json is missing"):
+        wip.config_scopes({"MODEL_ID": str(missing), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+    (missing / "fitq_manifest.json").symlink_to(tmp_path / "does-not-exist.json")
+    with pytest.raises(ValueError, match="dangling symlink"):
+        wip.config_scopes({"MODEL_ID": str(missing), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+
+    # 2. Invalid JSON, non-object JSON, and duplicate JSON keys.
+    for label, payload, pattern in (
+        ("bad-json", "{not json", "invalid FITQ 2.0 manifest"),
+        ("list-json", "[]", "expected JSON object"),
+        ("dup-keys", '{"format":"FITQ","format":"FITQ","version":2}', "duplicate JSON key"),
+    ):
+        snap = _write_fitq2_snapshot(tmp_path / label, family="qwen4_moe", routed_codes=("fq2p5", "fq3p5"))
+        (snap / "fitq_manifest.json").write_text(payload, encoding="utf-8")
+        with pytest.raises(ValueError, match=pattern):
+            wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+
+    # 3. Malformed config.json quantization_config declarations.
+    base_cfg = json.loads((_write_fitq2_snapshot(tmp_path / "base-cfg", family="qwen4_moe", routed_codes=("fq2p5", "fq3p5")) / "config.json").read_text())
+    for label, mutator, pattern in (
+        ("empty-ver", lambda c: c["quantization_config"].update(version=""), "non-empty string version"),
+        ("int-ver", lambda c: c["quantization_config"].update(version=2), "non-empty string version"),
+        ("bad-order", lambda c: c["quantization_config"].update(tile_order="n64_major"), "tile_order"),
+        ("bad-manifest", lambda c: c["quantization_config"].update(manifest="../fitq_manifest.json"), "manifest"),
+        ("upper-method", lambda c: c["quantization_config"].update(quant_method="FITQ"), 'quant_method="fitq"'),
+        ("nested-only", lambda c: (c.pop("quantization_config"), c["text_config"].update(quantization_config=dict(_FITQ2_QUANT))), "top-level quantization_config"),
+        ("nested-conflict-order", lambda c: c["text_config"].update(quantization_config={**_FITQ2_QUANT, "tile_order": "other"}), "conflicting FITQ 2.0"),
+        ("nested-conflict-ver", lambda c: c["text_config"].update(quantization_config={**_FITQ2_QUANT, "version": "9.9"}), "conflicting FITQ 2.0"),
+    ):
+        snap = _write_fitq2_snapshot(tmp_path / f"cfg-{label}", family="qwen4_moe", routed_codes=("fq2p5", "fq3p5"))
+        cfg = json.loads(json.dumps(base_cfg))
+        mutator(cfg)
+        (snap / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        with pytest.raises(ValueError, match=pattern):
+            wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+
+    # 4. Malformed fitq_manifest.json header/meta/records.
+    def _mutate_manifest(name: str, fn, pattern: str) -> None:
+        snap = _write_fitq2_snapshot(tmp_path / f"mf-{name}", family="qwen4_moe", routed_codes=("fq2p5", "fq3p5"))
+        doc = json.loads((snap / "fitq_manifest.json").read_text())
+        fn(doc)
+        (snap / "fitq_manifest.json").write_text(json.dumps(doc), encoding="utf-8")
+        with pytest.raises(ValueError, match=pattern):
+            wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+
+    _mutate_manifest("bad-format", lambda d: d.update(format="EXL3"), "manifest header")
+    _mutate_manifest("bad-version", lambda d: d.update(version=1), "manifest header")
+    _mutate_manifest("bool-version", lambda d: d.update(version=True), "manifest header")
+    _mutate_manifest("bad-order", lambda d: d.update(tile_order="n64_major"), "manifest header")
+    _mutate_manifest("missing-snapshot", lambda d: d["meta"].pop("snapshot"), "meta.snapshot")
+    _mutate_manifest("partial-true", lambda d: d["meta"].update(partial={"layers": [0]}), "partial or trimmed")
+    _mutate_manifest("partial-missing", lambda d: d["meta"].pop("partial"), "partial or trimmed")
+    _mutate_manifest("trimmed", lambda d: d["meta"].update(trim={"layers": 1}), "partial or trimmed")
+    _mutate_manifest("sizes-forbidden", lambda d: d["meta"].update(sizes={}), "forbidden sizes/stats")
+    _mutate_manifest("req-features", lambda d: d["meta"].update(required_features=["future"]), "required_features")
+    _mutate_manifest("bad-a8", lambda d: d["meta"].update(a8_block_size=100), "a8_block_size")
+    _mutate_manifest("bad-names", lambda d: d["meta"]["names"].pop("head"), "meta.names")
+    _mutate_manifest("empty-tensors", lambda d: d.update(tensors={}), "empty tensors")
+    _mutate_manifest(
+        "bad-rot",
+        lambda d: d["tensors"]["model.language_model.layers.0.mlp.experts.0.gate_proj.weight"].update(rot_in=256),
+        "rot_in=rot_out=128",
+    )
+    _mutate_manifest(
+        "bad-shape",
+        lambda d: d["tensors"]["model.language_model.layers.0.mlp.experts.0.gate_proj.weight"].update(shape=[320, 2048]),
+        "multiples of 128",
+    )
+    _mutate_manifest(
+        "bad-parts",
+        lambda d: d["tensors"]["model.language_model.layers.0.mlp.experts.0.gate_proj.weight"]["parts"].pop("s_row"),
+        "missing required parts",
+    )
+    _mutate_manifest(
+        "core-missing-code",
+        lambda d: d["tensors"]["model.language_model.layers.0.self_attn.q_proj.weight"].pop("code"),
+        "missing code",
+    )
+    _mutate_manifest(
+        "routed-plain8",
+        lambda d: d["tensors"].update({
+            "model.language_model.layers.0.mlp.experts.0.gate_proj.weight": _fitq2_plain8_record(
+                "model.language_model.layers.0.mlp.experts.0.gate_proj.weight",
+                [512, 2048], 0, "expert", "L0.in.experts.k2048",
+            ),
+        }),
+        'kind="packed"',
+    )
+    _mutate_manifest(
+        "no-backbone-routed",
+        lambda d: d.update(tensors={
+            k: v for k, v in d["tensors"].items() if ".mlp.experts." not in k or k.startswith("mtp.")
+        }),
+        "no active backbone routed experts",
+    )
+
+    # 5. 3+ routed codes (e.g. 1.5bpw low-bit triple & standard triple), low-bit codes, dense-only & invalid pairs.
+    for label, codes, pattern in (
+        ("low-triple-1p5bpw", ("fq1p25", "fq1p75", "fq2"), r"3 routed codes.*fq1p25, fq1p75, fq2.*#1053"),
+        ("std-triple", ("fq2p5", "fq3p5", "fq4p5"), r"3 routed codes.*#1053"),
+        ("low-flat", ("fq1p25",), r"sub-2-bit.*fq1p25.*#1053"),
+        ("low-pair", ("fq1p25", "fq2"), r"sub-2-bit.*fq1p25.*#1053"),
+        ("dense-only-fq5p5", ("fq5p5",), "unsupported FITQ 2.0 routed expert code"),
+        ("unknown-code", ("fq99",), "unsupported FITQ 2.0 routed expert code"),
+        ("bad-pair-2-6", ("fq2", "fq6"), "supported FITQ 2.0 expert pair"),
+        ("bad-pair-2p5-4p5", ("fq2p5", "fq4p5"), "supported FITQ 2.0 expert pair"),
+    ):
+        snap = _write_fitq2_snapshot(tmp_path / f"codes-{label}", family="qwen4_moe", routed_codes=codes, mtp_code=None)
+        with pytest.raises(ValueError, match=pattern):
+            wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+
+    # 6. Forbidden overrides and MC conflict (EXPERT_CODEBOOK, CORE_VIEW != original, EXLR8_MANIFEST, cuteafd-mc.json).
+    valid = _write_fitq2_snapshot(tmp_path / "valid-qwen", family="qwen4_moe", routed_codes=("fq2p5", "fq3p5"))
+    with pytest.raises(ValueError, match="EXPERT_CODEBOOK override is not supported"):
+        wip.config_scopes({"MODEL_ID": str(valid), "EXPERT_CODEBOOK": "fitq", "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+    for bad_view in ("k6-compact", "k8-compact", "fp8-compact"):
+        with pytest.raises(ValueError, match="no MC views"):
+            wip.config_scopes({"MODEL_ID": str(valid), "CORE_VIEW": bad_view, "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+    assert wip.config_scopes({"MODEL_ID": str(valid), "CORE_VIEW": "original", "RTX_GPUS": "1", "SPARK_COUNT": "0"})[0] == "qwen4_moe"
+    with pytest.raises(ValueError, match="EXLR8_MANIFEST"):
+        wip.config_scopes({"MODEL_ID": str(valid), "EXLR8_MANIFEST": "v2", "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+    mc_conflict = _write_fitq2_snapshot(tmp_path / "mc-conflict", family="qwen4_moe", routed_codes=("fq2p5", "fq3p5"))
+    (mc_conflict / "cuteafd-mc.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="cuteafd-mc.json"):
+        wip.config_scopes({"MODEL_ID": str(mc_conflict), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+
+    # 7. Unsupported families fail closed for FITQ 2.0 (never silently degrade to fp8/mxfp8/exl3).
+    for bad_family in ("glm5", "deepseek_v41", "deepseek_v4", "mimo_v2", "qwen4", "step5", "inkling2", "ergo", "ernie55_flash", "qwen3_5", "lfm3"):
+        with pytest.raises(ValueError, match="GLM 5.3 Flash, Qwen4 MoE and NemoChonk only"):
+            wip.family_scopes(
+                [{"family": bad_family, "resolved_values": {"MODEL_ID": str(valid), "RTX_GPUS": "1", "SPARK_COUNT": "0"}}],
+                None,
+            )
+
+    # 8. Uncached offline HF repo ID with FITQ2 in slug fails closed (never degrades to FP8).
+    assert wip.model_id_format("wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-3bpw") == "fitq"
+    assert wip.model_id_format("wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC") == "exl3"
+    assert wip.model_id_format("Qwen/Qwen4-35B-A3B-FP8") == "fp8"
+    with pytest.raises(ValueError, match="checkpoint config.json is missing"):
+        wip.config_scopes({"MODEL_ID": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-3bpw", "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+    with pytest.raises(ValueError, match="fitq_manifest.json is missing"):
+        wip.config_scopes({
+            "FAMILY": "qwen4_moe",
+            "MODEL_ID": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-3bpw",
+            "RTX_GPUS": "1",
+            "SPARK_COUNT": "0",
+        })
+    # Offline release-name derivation for official Qwen4 FP8 stays intact.
+    fam_fp8, scopes_fp8 = wip.config_scopes({"MODEL_ID": "Qwen/Qwen4-35B-A3B-FP8", "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+    assert fam_fp8 == "qwen4_moe"
+    assert scopes_fp8["CUTEAFD_WIP_QWEN4_MOE_AOT"] == "ON"
+    assert scopes_fp8["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == ""
+    assert "CUTEAFD_WIP_FITQ_SROW_BYTES" not in scopes_fp8
+
+    # 9. Multi-card row-scale conflict: FITQ 2.0 (srow=4) + legacy format-2 MC FITQ (srow=2) fails closed.
+    legacy_f2 = tmp_path / "legacy-f2"
+    legacy_f2.mkdir()
+    routed_stem = "model.language_model.layers.1.mlp.experts.0.gate_proj"
+    (legacy_f2 / "config.json").write_text(json.dumps({
+        "quantization_config": {"quant_method": "exl3", "codebook": "fitq", "bits": 4, "fitq_format": 2},
+    }), encoding="utf-8")
+    (legacy_f2 / "quantize_config.json").write_text(json.dumps({
+        "fitq_format": 2,
+        "tensor_storage": {
+            routed_stem: {
+                "codebook": "fitq_t4",
+                "stored_tensors": {f"{routed_stem}.fitq_srow": {"torch_dtype": "float16"}},
+            },
+        },
+    }), encoding="utf-8")
+    (legacy_f2 / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {f"{routed_stem}.{s}": "s1.safetensors" for s in ("trellis", "fitq", "fitq_srow")},
+    }), encoding="utf-8")
+    with pytest.raises(ValueError, match="different row-scale widths"):
+        wip.family_scopes(
+            [
+                {"family": "qwen4_moe", "resolved_values": {"MODEL_ID": str(legacy_f2), "RTX_GPUS": "1", "SPARK_COUNT": "0"}},
+                {"family": "qwen4_moe", "resolved_values": {"MODEL_ID": str(valid), "RTX_GPUS": "1", "SPARK_COUNT": "0"}},
+            ],
+            None,
+        )

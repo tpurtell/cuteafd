@@ -257,6 +257,34 @@ def checkpoint_config(values, default_model=DEFAULT_MODEL_ID):
     return None
 
 
+def _local_checkpoint_config(values):
+    """Read local config.json/params.json without ever performing a remote Hub lookup."""
+    model = values.get('MODEL_ID', values.get('MODEL', ''))
+    if not model:
+        return None
+    direct = Path(model).expanduser()
+    if direct.is_dir():
+        snapshot = direct
+    else:
+        hf_home = resolve_hf_home()
+        if hf_home.exists() and not hf_home.is_dir():
+            return None
+        try:
+            revision, _ = resolve_model_revision(
+                model, values.get('MODEL_REVISION', ''), hf_home=hf_home, allow_remote=False,
+            )
+        except (OSError, ValueError):
+            return None
+        snapshot = hf_home / 'hub' / ('models--' + model.replace('/', '--')) / 'snapshots' / revision
+        if not revision or not snapshot.is_dir():
+            return None
+    for name in ('config.json', 'params.json'):
+        path = snapshot / name
+        if path.is_file():
+            return json.loads(path.read_text())
+    return None
+
+
 def is_routed_tensor(name):
     if '.experts.' not in name:
         return False
@@ -596,7 +624,137 @@ def kimi_pmul_scope(values):
     return True
 
 
+_FITQ2_MANIFEST = 'fitq_manifest.json'
+_FITQ2_TILE_ORDER = 'input_major'
+_FITQ2_ROTATION = 128
+_FITQ2_FAMILIES = frozenset({'glm5_flash', 'qwen4_moe', 'nemochonk'})
+_FITQ2_NAME_KEYS = frozenset({'embedding', 'experts', 'head', 'layers'})
+_FITQ2_ROUTED_MARKERS = {
+    'fq2': 2020,
+    'fq2p5': 10325,
+    'fq3': 2030,
+    'fq3p5': 10235,
+    'fq4': 4,
+    'fq4p5': 10345,
+    'fq5': 1035,
+    'fq6': 1046,
+}
+_FITQ2_LOW_CODES = frozenset({'fq0p5', 'fq0p75', 'fq1', 'fq1p25', 'fq1p5', 'fq1p75'})
+# Canonical exported decoder pair for a uniform single-tier FITQ 2.0 checkpoint
+# (mirrors FITQ_UNIFORM_PAIRS in cuteafd-loader-placement).
+_FITQ2_UNIFORM_PAIRS = {
+    2020: (2020, 2030),
+    2030: (2020, 2030),
+    4: (4, 1046),
+    1046: (4, 1046),
+    10325: (10325, 2030),
+    10235: (10235, 4),
+    10345: (4, 10345),
+    1035: (4, 1035),
+}
+
+
+def _unique_json_object(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f'duplicate JSON key {key!r}')
+        out[key] = value
+    return out
+
+
+def _load_fitq_aot_registry():
+    spec = importlib.util.spec_from_file_location('wip_fitq_aot', _SPARK_PACKAGES_PATH.with_name('_fitq_aot.py'))
+    registry = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(registry)
+    return registry
+
+
+def _is_fitq2_quant_dict(quant) -> bool:
+    return isinstance(quant, dict) and str(quant.get('quant_method') or '').strip().lower() == 'fitq'
+
+
+def _validate_fitq2_config(config) -> dict | None:
+    """Validate a native FITQ 2.0 quantization_config block, or return None if not FITQ 2.0."""
+    if not isinstance(config, dict):
+        return None
+    top = config.get('quantization_config')
+    text = config.get('text_config')
+    nested = text.get('quantization_config') if isinstance(text, dict) else None
+    if not _is_fitq2_quant_dict(top) and not _is_fitq2_quant_dict(nested):
+        return None
+    if not isinstance(top, dict) or top.get('quant_method') != 'fitq':
+        raise ValueError(
+            'FITQ 2.0 checkpoint requires top-level quantization_config with quant_method="fitq"'
+        )
+    version = top.get('version')
+    if not isinstance(version, str) or not version.strip():
+        raise ValueError(f'FITQ 2.0 quantization_config requires non-empty string version, got {version!r}')
+    if top.get('tile_order') != _FITQ2_TILE_ORDER:
+        raise ValueError(
+            f'FITQ 2.0 quantization_config requires tile_order={_FITQ2_TILE_ORDER!r}, '
+            f'got {top.get("tile_order")!r}'
+        )
+    if top.get('manifest') != _FITQ2_MANIFEST:
+        raise ValueError(
+            f'FITQ 2.0 quantization_config requires manifest={_FITQ2_MANIFEST!r}, '
+            f'got {top.get("manifest")!r}'
+        )
+    if nested is not None:
+        if not isinstance(nested, dict):
+            raise ValueError('conflicting FITQ 2.0 text_config.quantization_config: expected object')
+        for field in ('quant_method', 'tile_order', 'manifest'):
+            if nested.get(field) != top.get(field):
+                raise ValueError(
+                    f'conflicting FITQ 2.0 text_config.quantization_config.{field}: '
+                    f'{nested.get(field)!r} != {top.get(field)!r}'
+                )
+        if 'version' in nested and nested.get('version') != version:
+            raise ValueError(
+                f'conflicting FITQ 2.0 text_config.quantization_config.version: '
+                f'{nested.get("version")!r} != {version!r}'
+            )
+    return top
+
+
+def _backbone_layer_count(config: dict) -> int | None:
+    text = config.get('text_config') if isinstance(config.get('text_config'), dict) else config
+    raw = text.get('num_hidden_layers')
+    if raw is None:
+        raw = config.get('n_layers')
+    if raw is None:
+        return None
+    if type(raw) is not int or raw <= 0:
+        raise ValueError(f'invalid FITQ 2.0 backbone layer count {raw!r}')
+    return raw
+
+
+def _layer_index_of(name: str) -> int | None:
+    tail = None
+    if name.startswith('layers.'):
+        tail = name[len('layers.'):]
+    elif '.layers.' in name:
+        tail = name.split('.layers.', 1)[1]
+    if tail is None:
+        return None
+    first = tail.split('.', 1)[0]
+    return int(first) if first.isdigit() else None
+
+
+def _is_mtp_tensor(name: str, backbone_layers: int | None) -> bool:
+    if (name.startswith(('mtp.', 'mtp_dspark.', 'mtp_layers.', 'model.dfly_layers.'))
+            or '.mtp.' in name):
+        return True
+    if backbone_layers is not None:
+        layer = _layer_index_of(name)
+        if layer is not None and layer >= backbone_layers:
+            return True
+    return False
+
+
 def config_quant_format(config):
+    if _validate_fitq2_config(config) is not None:
+        return 'fitq'
     quant = config.get('quantization_config') or (config.get('text_config') or {}).get('quantization_config')
     if not isinstance(quant, dict) or not quant:
         mistral_quant = config.get('quantization')
@@ -623,6 +781,8 @@ def model_id_format(model):
         return found
     slug = model.strip().rsplit('/', 1)[-1].lower()
     tokens = set(re.split(r'[^a-z0-9.]+', slug)) - {''}
+    if 'fitq2' in tokens:
+        return 'fitq'
     if tokens & {'exl3', 'tr3', 'fitqp'} or 'exl3' in slug:
         return 'exl3'
     if 'nvfp4' in tokens or 'nvfp4' in slug:
@@ -692,9 +852,7 @@ def fitq_native_scope(values, env):
     if not codes:
         return None
     # Use the same ordered marker pairs as CMake and the offline package validator.
-    spec = importlib.util.spec_from_file_location('wip_fitq_aot', _SPARK_PACKAGES_PATH.with_name('_fitq_aot.py'))
-    registry = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(registry)
+    registry = _load_fitq_aot_registry()
     # Mirror FITQ_UNIFORM_PAIRS with the registry's code names. The unused
     # tier still participates in the exported package identity.
     if len(codes) == 1:
@@ -710,6 +868,175 @@ def fitq_native_scope(values, env):
         if codes == {registry.FITQ_Q_CODES[key] or 'fitq_t4' for key in pair}:
             return f':exl3-k{tag}-fitq'
     raise ValueError(f'Expected a supported FITQ 2.0 expert pair in {path}, got {codes}')
+
+
+def fitq2_native_scope(family, values, env) -> str:
+    """Derive the routed FITQ 2.0 AOT package suffix and FP32 row-scale width from fitq_manifest.json."""
+    if family not in _FITQ2_FAMILIES:
+        raise ValueError(
+            f'FITQ 2.0 checkpoints run on GLM 5.3 Flash, Qwen4 MoE and NemoChonk only, not {family}'
+        )
+    if 'EXPERT_CODEBOOK' in values:
+        raise ValueError(
+            f'EXPERT_CODEBOOK override is not supported for {family}; '
+            'FITQ 2.0 routed codes are derived from fitq_manifest.json'
+        )
+    core_view = str(values.get('CORE_VIEW') or '').strip()
+    if core_view and core_view != 'original':
+        raise ValueError(
+            f'FITQ 2.0 checkpoint for {family} has no MC views; '
+            f'CORE_VIEW={core_view!r} is unsupported (use original or omit CORE_VIEW)'
+        )
+    if str(values.get('EXLR8_MANIFEST') or '').strip():
+        raise ValueError(f'FITQ 2.0 checkpoint for {family} cannot also set EXLR8_MANIFEST')
+    model = str(values.get('MODEL_ID') or values.get('MODEL') or '').strip()
+    snapshot = checkpoint_snapshot(values, default_model='')
+    if snapshot is None:
+        raise ValueError(
+            f'cannot derive FITQ 2.0 WIP AOT scope for {family} ({model or "missing MODEL_ID"}): '
+            'checkpoint snapshot with config.json and fitq_manifest.json is missing'
+        )
+    if os.path.lexists(snapshot / 'cuteafd-mc.json'):
+        raise ValueError(f'FITQ 2.0 checkpoint {snapshot} cannot also carry cuteafd-mc.json')
+    config = checkpoint_config(values, default_model='')
+    if config is None:
+        raise ValueError(
+            f'cannot derive FITQ 2.0 WIP AOT scope for {family} ({model or snapshot}): '
+            'checkpoint config.json is missing'
+        )
+    if _validate_fitq2_config(config) is None:
+        raise ValueError(
+            f'FITQ 2.0 scope derivation requires quant_method="fitq" in {snapshot / "config.json"}'
+        )
+    backbone_layers = _backbone_layer_count(config)
+    manifest_path = snapshot / _FITQ2_MANIFEST
+    if os.path.islink(manifest_path) and not manifest_path.exists():
+        raise ValueError(f'FITQ 2.0 manifest {manifest_path} is a dangling symlink')
+    if not manifest_path.is_file():
+        raise ValueError(
+            f'cannot derive FITQ 2.0 WIP AOT scope for {family} ({model or snapshot}): '
+            f'checkpoint {_FITQ2_MANIFEST} is missing'
+        )
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'), object_pairs_hook=_unique_json_object)
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        raise ValueError(f'invalid FITQ 2.0 manifest {manifest_path}: {error}') from error
+    if not isinstance(manifest, dict):
+        raise ValueError(f'invalid FITQ 2.0 manifest {manifest_path}: expected JSON object')
+    if (manifest.get('format') != 'FITQ'
+            or type(manifest.get('version')) is not int or manifest.get('version') != 2
+            or manifest.get('tile_order') != _FITQ2_TILE_ORDER):
+        raise ValueError(
+            f'invalid FITQ 2.0 manifest header in {manifest_path}: '
+            f'expected format="FITQ", version=2, tile_order={_FITQ2_TILE_ORDER!r}'
+        )
+    meta = manifest.get('meta')
+    if not isinstance(meta, dict):
+        raise ValueError(f'invalid FITQ 2.0 manifest {manifest_path}: missing meta object')
+    if not isinstance(meta.get('snapshot'), str) or not meta['snapshot'].strip():
+        raise ValueError(f'invalid FITQ 2.0 manifest {manifest_path}: missing meta.snapshot')
+    if 'partial' not in meta or meta['partial'] is not None or meta.get('trim') is not None:
+        raise ValueError(f'partial or trimmed FITQ 2.0 checkpoint in {manifest_path} is unsupported')
+    if 'sizes' in meta or 'stats' in meta:
+        raise ValueError(f'forbidden sizes/stats metadata in FITQ 2.0 manifest {manifest_path}')
+    req_features = meta.get('required_features')
+    if req_features is not None and (not isinstance(req_features, list) or len(req_features) > 0):
+        raise ValueError(f'unsupported required_features in FITQ 2.0 manifest {manifest_path}: {req_features!r}')
+    if 'a8_block_size' in meta and meta['a8_block_size'] is not None:
+        a8 = meta['a8_block_size']
+        if type(a8) is not int or a8 < 16 or (a8 & (a8 - 1)) != 0:
+            raise ValueError(f'invalid a8_block_size {a8!r} in FITQ 2.0 manifest {manifest_path}')
+    names = meta.get('names')
+    if (not isinstance(names, dict) or set(names) != _FITQ2_NAME_KEYS
+            or any(not isinstance(names[k], str) or not names[k] for k in _FITQ2_NAME_KEYS)):
+        raise ValueError(f'invalid meta.names in FITQ 2.0 manifest {manifest_path}')
+    tensors = manifest.get('tensors')
+    if not isinstance(tensors, dict) or not tensors:
+        raise ValueError(f'invalid FITQ 2.0 manifest {manifest_path}: missing or empty tensors map')
+
+    routed_codes: set[str] = set()
+    for name, record in tensors.items():
+        if not isinstance(name, str) or not name or not isinstance(record, dict):
+            raise ValueError(f'invalid tensor record {name!r} in FITQ 2.0 manifest {manifest_path}')
+        kind = record.get('kind')
+        if kind == 'signs' or _is_mtp_tensor(name, backbone_layers):
+            continue
+        routed = is_routed_tensor(name)
+        if kind in ('packed', 'plain8'):
+            shape = record.get('shape')
+            if (not isinstance(shape, list) or len(shape) != 2
+                    or any(type(d) is not int or d <= 0 or d % _FITQ2_ROTATION != 0 for d in shape)):
+                raise ValueError(
+                    f'FITQ 2.0 linear {name} in {manifest_path} requires 2D shape multiples of '
+                    f'{_FITQ2_ROTATION}, got {shape!r}'
+                )
+            if record.get('rot_in') != _FITQ2_ROTATION or record.get('rot_out') != _FITQ2_ROTATION:
+                raise ValueError(
+                    f'FITQ 2.0 linear {name} in {manifest_path} requires '
+                    f'rot_in=rot_out={_FITQ2_ROTATION}, '
+                    f'got ({record.get("rot_in")!r}, {record.get("rot_out")!r})'
+                )
+            parts = record.get('parts')
+            req_parts = ('streams', 's_row', 'out_signs') if kind == 'packed' else ('u8', 's_row', 'out_signs')
+            if (not isinstance(parts, dict)
+                    or any(not isinstance(parts.get(k), str) or not parts[k] for k in req_parts)):
+                raise ValueError(
+                    f'FITQ 2.0 linear {name} in {manifest_path} is missing required parts {req_parts}'
+                )
+            if kind == 'packed':
+                if record.get('tile_order') != _FITQ2_TILE_ORDER:
+                    raise ValueError(
+                        f'FITQ 2.0 linear {name} in {manifest_path} requires tile_order={_FITQ2_TILE_ORDER!r}, '
+                        f'got {record.get("tile_order")!r}'
+                    )
+                code = record.get('code')
+                if not isinstance(code, str) or not code:
+                    raise ValueError(f'FITQ 2.0 packed linear {name} in {manifest_path} is missing code')
+        if not routed:
+            continue
+        if kind != 'packed':
+            raise ValueError(
+                f'FITQ 2.0 routed expert {name} in {manifest_path} must have kind="packed", got {kind!r}'
+            )
+        routed_codes.add(record['code'])
+
+    if not routed_codes:
+        raise ValueError(f'FITQ 2.0 manifest {manifest_path} has no active backbone routed experts')
+    if len(routed_codes) > 2:
+        raise ValueError(
+            f'FITQ 2.0 manifest {manifest_path} uses {len(routed_codes)} routed codes '
+            f'({", ".join(sorted(routed_codes))}); exported FITQ 2.0 routed AOT programs '
+            'support 1 or 2 codes (a canonical pair), not 3+ codes yet (#1053)'
+        )
+    low_present = sorted(routed_codes & _FITQ2_LOW_CODES)
+    if low_present:
+        raise ValueError(
+            f'FITQ 2.0 manifest {manifest_path} uses sub-2-bit routed code(s) '
+            f'({", ".join(low_present)}); no exported FITQ 2.0 routed AOT package exists '
+            'for codes below fq2 yet (#1053)'
+        )
+    unknown = sorted(code for code in routed_codes if code not in _FITQ2_ROUTED_MARKERS)
+    if unknown:
+        raise ValueError(f'unsupported FITQ 2.0 routed expert code(s) {unknown} in {manifest_path}')
+    markers = {_FITQ2_ROUTED_MARKERS[code] for code in routed_codes}
+    registry = _load_fitq_aot_registry()
+    if len(markers) == 1:
+        pair = _FITQ2_UNIFORM_PAIRS[next(iter(markers))]
+        tag = registry.FITQ_NATIVE_TAGS[pair]
+    else:
+        matches = [
+            tag for pair, tag in registry.FITQ_NATIVE_TAGS.items()
+            if set(pair) == markers
+        ]
+        if len(matches) != 1:
+            raise ValueError(
+                f'Expected a supported FITQ 2.0 expert pair in {manifest_path}, '
+                f'got {sorted(routed_codes)}'
+            )
+        tag = matches[0]
+    if env.setdefault('CUTEAFD_WIP_FITQ_SROW_BYTES', '4') != '4':
+        raise ValueError('FITQ checkpoints with different row-scale widths need separate WIP slots')
+    return f':exl3-k{tag}-fitq'
 
 
 def qwen4_moe_exl3_package(values, suffix):
@@ -794,6 +1121,17 @@ def family_scopes(cards, config_reader):
         require_mapping(family)
         values = card['resolved_values'] if 'resolved_values' in card else {**config_reader(card['config']), **card.get('set', {})}
         count = int(values.get('SPARK_COUNT', len(card.get('sparks', []))))
+        card_config = _local_checkpoint_config(values)
+        card_model = str(values.get('MODEL_ID') or values.get('MODEL') or '').strip()
+        is_fitq2_card = (
+            _validate_fitq2_config(card_config) is not None
+            if card_config is not None
+            else bool(card_model) and not Path(card_model).expanduser().is_dir() and model_id_format(card_model) == 'fitq'
+        )
+        if is_fitq2_card and family not in _FITQ2_FAMILIES:
+            raise ValueError(
+                f'FITQ 2.0 checkpoints run on GLM 5.3 Flash, Qwen4 MoE and NemoChonk only, not {family}'
+            )
         if family == 'qwen3_5':
             if count or values.get('SPARK_HOSTS') or values.get('EXPERT_BACKEND') == 'spark':
                 raise ValueError('dense Qwen has no Spark layout or dense-FFN offboarding')
@@ -981,7 +1319,18 @@ def family_scopes(cards, config_reader):
                     '(supported widths: 4096 for nemochonk_nano, 7168 for nemochonk_flash)'
                 )
             fmt = expert_format(family, values)
-            if fmt == 'exl3':
+            if fmt == 'fitq':
+                native = fitq2_native_scope(family, values, env)
+                scopes.add(geom + native)
+                if count:
+                    blocks = (4096 if geom == 'nemochonk_nano' else 7168) // 128
+                    if blocks % count != 0:
+                        raise ValueError(
+                            f'NemoChonk {geom} FITQ Spark experts require an even H128 world '
+                            f'(dividing {blocks} blocks), not {count}'
+                        )
+                    counts.add(f'{geom}:fitq={count}')
+            elif fmt == 'exl3':
                 suffix = exl3_codebook_suffix(family, values)
                 if suffix != '-fitq':
                     raise ValueError(f'NemoChonk EXL3 WIP AOT scopes require FITQ 2.0 checkpoints, not {suffix or "mcg"}')
@@ -1005,15 +1354,23 @@ def family_scopes(cards, config_reader):
             # Qwen4-35B-A3B-FP8 coordinator (BF16 core templates + widened SM120
             # routed W8A8 programs) and Spark (widened SM121 routed W8A8 programs)
             # live in the union PROGRAMS.json table, with no external fp8/ or exl3/
-            # expert packages. MC EXL3 quants (#610, #614, #726) add their routed
-            # exl3-qwen4moe package. K4 MCG/MUL1 and native FITQ pairs
-            # run on the coordinator and, at an even
-            # Spark world (1, 2 or 4: no compact storage), on the Spark workers. MCG/MUL1 K2
+            # expert packages. Native FITQ 2.0 and MC EXL3 quants (#610, #614, #726,
+            # #930) add their routed exl3-qwen4moe package. K4 MCG/MUL1 and native
+            # FITQ pairs run on the coordinator and, at an even Spark world
+            # (1, 2 or 4: no compact storage), on the Spark workers. MCG/MUL1 K2
             # stay on the coordinator only (no Spark layouts yet, #630).
             if not 0 <= count <= 8:
                 raise ValueError(f'invalid Spark TP {count}')
             env['CUTEAFD_WIP_QWEN4_MOE_AOT'] = 'ON'
-            if expert_format(family, values) == 'exl3':
+            fmt = expert_format(family, values)
+            if fmt == 'fitq':
+                native = fitq2_native_scope(family, values, env)
+                scopes.add('qwen4moe' + native)
+                if count:
+                    if count not in (1, 2, 4):
+                        raise ValueError(f'Qwen4 MoE FITQ 2.0 Spark experts need 1, 2 or 4 Sparks, not {count}')
+                    counts.add(f'qwen4moe={count}')
+            elif fmt == 'exl3':
                 suffix = exl3_codebook_suffix(family, values)
                 native = fitq_native_scope(values, env) if suffix == '-fitq' else None
                 package = 'qwen4moe' + native if native else qwen4_moe_exl3_package(values, suffix)
@@ -1028,6 +1385,8 @@ def family_scopes(cards, config_reader):
         # EXLR8 v2 checkpoints retain family coordinator programs without expert packages;
         # Kimi EXLR8 v4 uses PMUL programs (CUTEAFD_WIP_REQUIRES_PMUL), not GLM EXLR8 v2 AOT.
         exlr8 = bool(values.get('EXLR8_MANIFEST')) and family != 'kimi_k3'
+        if exlr8 and is_fitq2_card:
+            raise ValueError(f'FITQ 2.0 checkpoint for {family} cannot also set EXLR8_MANIFEST')
         if exlr8:
             env['CUTEAFD_WIP_EXLR8_AOT'] = 'ON'
         for fam, tag, switch in [('glm5', 'glm', 'GLM'), ('glm5_flash', 'glmf', 'GLMF'), ('mimo_v2', 'mimof', 'MIMO'), ('qwen4', 'qwen4', 'QWEN4'), ('step5', 'step5', 'STEP5')]:
@@ -1041,6 +1400,20 @@ def family_scopes(cards, config_reader):
                     env['CUTEAFD_WIP_EXLR8_FAMILIES'] = ';'.join(sorted(families))
                     continue
                 fmt = expert_format(family, values)
+                if fam == 'glm5_flash' and fmt == 'fitq':
+                    if not 0 <= count <= 8:
+                        raise ValueError(f'invalid Spark TP {count}')
+                    native = fitq2_native_scope(family, values, env)
+                    scopes.add('glmf' + native)
+                    if count:
+                        blocks = 2048 // 128
+                        if blocks % count != 0:
+                            raise ValueError(
+                                f'GLM 5.3 Flash FITQ 2.0 Spark experts require an even H128 world '
+                                f'(dividing {blocks} blocks), not {count}'
+                            )
+                        counts.add(f'glmf:fitq={count}')
+                    continue
                 if fam == 'mimo_v2' and fmt == 'exl3':
                     raise ValueError(f'MiMo V2 ({tag}) routed EXL3 AOT scopes are not supported')
                 if count and fam != 'step5':
