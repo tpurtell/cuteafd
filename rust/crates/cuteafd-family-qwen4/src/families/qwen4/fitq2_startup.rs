@@ -666,6 +666,7 @@ pub fn plan_fitq2_spark_admissions(
             owned_pkgs.push(pkg_root.join(&part.layout_name));
         } else {
             remote_bounds.push(spark_census_workspace_bound(
+                catalog.routed_pair,
                 &part,
                 &model.executions,
                 spark_prefill,

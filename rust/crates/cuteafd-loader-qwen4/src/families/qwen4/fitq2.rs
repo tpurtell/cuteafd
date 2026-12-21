@@ -1639,7 +1639,15 @@ fn owner_label(owner: ExecutionOwner) -> String {
     }
 }
 
-fn find_census_manifests(width: usize, capacities: &[u32], policy: Policy, experts: usize) -> Result<Vec<Value>> {
+/// Only Spark admission uses the SM121 pair-specific sum schedule. The
+/// manifest-free RTX estimate uses the original template (no Spark pair).
+fn find_census_manifests(
+    width: usize,
+    capacities: &[u32],
+    policy: Policy,
+    experts: usize,
+    spark_pair: Option<[usize; 2]>,
+) -> Result<Vec<Value>> {
     let rows = cuteafd_loader_plan::plan::layout::spark_slots::exl3_census();
     let row = rows
         .iter()
@@ -1648,6 +1656,7 @@ fn find_census_manifests(width: usize, capacities: &[u32], policy: Policy, exper
                 && row["format"] == "exl3"
                 && row["codebook"] == "fitq"
                 && row["width"].as_u64() == Some(width as u64)
+                && row["manifests"][0]["bits"] == serde_json::json!([4, FITQ_Q4K6])
                 && !row["compact"].as_bool().unwrap_or(false)
         })
         .with_context(|| format!("missing SM121 qwen4_moe FITQ census row for width {width}"))?;
@@ -1670,6 +1679,21 @@ fn find_census_manifests(width: usize, capacities: &[u32], policy: Policy, exper
                         if use_a8 { "-a8" } else { "" }
                     )
                 })?;
+            // SM121 K4 fuses the top-k sum at some prefill capacities. General
+            // FITQ pairs use a separate sum kernel. Their only A16 buffer delta
+            // is the absence of arrive counters, leaving the same workspace
+            // as unfused decode at every width (#1009).
+            if spark_pair.is_some_and(|pair| pair != [4, FITQ_Q4K6])
+                && m.get("fitq_ws_a16_fused_sum").is_some()
+            {
+                let unfused = a16.iter()
+                    .find(|entry| entry["capacity"] == 1 && entry.get("fitq_ws_a16_fused_sum").is_none())
+                    .and_then(|entry| entry["buffers"].get("workspace"))
+                    .context("SM121 Qwen4 FITQ census missing unfused workspace")?;
+                m["buffers"]["workspace"] = unfused.clone();
+                m.as_object_mut().context("invalid SM121 FITQ census entry")?
+                    .remove("fitq_ws_a16_fused_sum");
+            }
             // For 8 Sparks (EP2 x TP4: experts=128, width=128), adjust exact expert table extents
             // when pricing offline from the width=128 census template.
             if experts != 256 {
@@ -1782,6 +1806,7 @@ pub fn pkg_root_has_spark_layouts(pkg_root: &Path, spark_world: usize) -> Result
 /// the coordinator runs from an SM120-only build without local `tp{world}-rank{rank}`
 /// directories.
 pub fn spark_census_workspace_bound(
+    pair: [usize; 2],
     part: &Qwen4Fitq2RankPartition,
     executions: &cuteafd_core::SparkExecutions,
     spark_prefill: Policy,
@@ -1792,7 +1817,7 @@ pub fn spark_census_workspace_bound(
         .workspace_bytes(|extent| -> Result<cuteafd_core::OwnerBytes> {
             let caps = row_policy.capacities(extent.capacity as usize)?;
             let manifests =
-                find_census_manifests(part.width, &caps, spark_prefill, part.expert_count)?;
+                find_census_manifests(part.width, &caps, spark_prefill, part.expert_count, Some(pair))?;
             let scratch = exl3_workspace_bytes(&manifests, false, Exl3Epilogue::Sum)
                 .map_err(|e| anyhow::anyhow!("Spark offline workspace layout: {e}"))?;
             cuteafd_loader_plan::plan::layout::spark_slots::exl3_singleton_owner_bytes(
@@ -1974,7 +1999,7 @@ impl Qwen4Fitq2MemoryTable {
                     // The shared sum buffer is BF16 in the SM121 census and FP32 on RTX.
                     // Its capacity can exceed the row count of the separate live token output.
                     let mut census = find_census_manifests(
-                        part.width, &bound_caps, policy, part.expert_count,
+                        part.width, &bound_caps, policy, part.expert_count, None,
                     )?;
                     for (manifest, &cap) in census.iter_mut().zip(&bound_caps) {
                         let bytes = exl3_rtx_output_bytes(u64::from(cap), catalog.geometry.hidden as u64)?;
@@ -2096,7 +2121,9 @@ impl Qwen4Fitq2MemoryTable {
                     let manifests = if let Some(dir) = &installed_dir {
                         load_installed_manifests(dir, &caps, spark_prefill)?
                     } else {
-                        find_census_manifests(part.width, &caps, spark_prefill, part.expert_count)?
+                        find_census_manifests(
+                            part.width, &caps, spark_prefill, part.expert_count, Some(catalog.routed_pair),
+                        )?
                     };
                     let scratch = exl3_workspace_bytes(&manifests, false, Exl3Epilogue::Sum)
                         .map_err(|e| anyhow::anyhow!("Spark workspace layout: {e}"))?;
@@ -2757,6 +2784,7 @@ pub fn verify_program_bank_with_draft(
                     &capacities,
                     spark_prefill,
                     part.expert_count,
+                    Some(catalog.routed_pair),
                 )
                 .with_context(|| {
                     format!(
@@ -4760,6 +4788,64 @@ print(json.dumps([(marker, pair, tags[pair]) for marker, pair in uniform.items()
     }
 
     #[test]
+    fn mixed_spark_census_excludes_k4_arrive_counters() -> Result<()> {
+        let caps = Exl3RowPolicy::for_geometry(ExpertGeometry::QWEN4_MOE).capacities(4096)?;
+        for width in [512, 256, 128] {
+            let k4 = find_census_manifests(width, &caps, Policy::Exact, 256, Some([4, FITQ_Q4K6]))?;
+            let fused_bytes: u64 = k4.iter()
+                .map(|m| m["buffers"]["workspace"]["bytes"].as_u64().unwrap() - 776)
+                .sum();
+            assert!(fused_bytes > 0);
+            for pair in [QWEN4_FITQ2_3BPW_PAIR, QWEN4_FITQ2_4BPW_PAIR] {
+                let mixed = find_census_manifests(width, &caps, Policy::Exact, 256, Some(pair))?;
+                assert!(mixed.iter().all(|m| m["buffers"]["workspace"]["bytes"] == 776));
+                assert_eq!(
+                    exl3_workspace_bytes(&mixed, false, Exl3Epilogue::Sum)? + fused_bytes,
+                    exl3_workspace_bytes(&k4, false, Exl3Epilogue::Sum)?,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires both published FITQ2 snapshots and coordinator PROGRAMS.json"]
+    fn published_mixed_fq6_packages_admit_rtx_and_remote_sparks() -> Result<()> {
+        let bank = PathBuf::from(std::env::var("QWEN4_FITQ2_BANK")?);
+        for (snapshot, pair) in [
+            ("QWEN4_FITQ2_3BPW", QWEN4_FITQ2_3BPW_PAIR),
+            ("QWEN4_FITQ2_4BPW", QWEN4_FITQ2_4BPW_PAIR),
+        ] {
+            let root = PathBuf::from(std::env::var(snapshot)?);
+            let view = CheckpointView::select(&root, CoreView::Original)?;
+            let catalog = Qwen4Fitq2Catalog::open(&view)?;
+            assert!(catalog.is_uniform_fq6_core());
+            assert_eq!(catalog.routed_pair, pair);
+            assert_eq!(catalog.routed_codes_present, BTreeSet::from(pair));
+            assert_eq!(catalog.routed_layers.len(), 40);
+            for rtx in [1, 2] {
+                for sparks in [0, 1, 2, 4] {
+                    let onboard = if sparks == 0 { 40 } else { 1 };
+                    let topo = Qwen4Fitq2Topology::new(
+                        rtx, sparks, onboard, 40, 4096, 1, 64, MountMode::DirectMount,
+                    )?;
+                    let verified = verify_program_bank(
+                        &catalog, &topo, &bank, Request::Auto, SparkReplyFormat::Bf16, &vec![188; rtx],
+                    )?;
+                    assert_eq!(verified.package_name, package_name(pair));
+                    let table = Qwen4Fitq2MemoryTable::build(
+                        &catalog, &topo, None, Request::Auto, Some(&bank), SparkReplyFormat::Bf16,
+                    )?;
+                    assert_eq!(table.resolved_prefill.spark_routed, (sparks > 0).then_some(Policy::Exact));
+                    assert_eq!(table.spark_ranks.len(), sparks);
+                    assert_eq!(table.rtx_ranks.len(), rtx);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fitq2_rtx_offline_census_charges_fp32_sum_and_live_output() -> Result<()> {
         let dir = tempfile::tempdir()?;
         write_qwen4_fitq2_snapshot(
@@ -4778,7 +4864,7 @@ print(json.dumps([(marker, pair, tags[pair]) for marker, pair in uniform.items()
             for rank in &table.rtx_ranks {
                 let workspace = rank.routed_workspace.context("missing offline RTX workspace")?;
                 let census = find_census_manifests(
-                    rank.partition.width, &caps, workspace.policy, rank.partition.expert_count,
+                    rank.partition.width, &caps, workspace.policy, rank.partition.expert_count, None,
                 )?;
                 let bf16_scratch = exl3_workspace_bytes(&census, false, Exl3Epilogue::Sum)?;
                 let delta = rows.max(80) * catalog.geometry.hidden * 2;
