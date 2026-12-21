@@ -905,13 +905,17 @@ pub struct SparkRankQualification {
     pub interval1_effective_expert_free_bytes: Option<u64>,
     /// Interval 2 (all Spark ranks): signed `worker_baseline - witness_reference_free`
     /// (`witness.sampled_free_bytes` on post-media ranks; `witness.admitted_free_bytes`
-    /// on pre-media ranks). Positive drift `> bound` always fails closed (phase confusion);
-    /// negative drift `< -bound` fails closed unless GB10 UMA `#1568` shared-host
-    /// `MemAvailable` is diagnostic-only AND same-process attribution proves 0-byte worker
-    /// device/pinned ledger delta and bounded same-PID RSS growth (`<= bound`).
+    /// on pre-media ranks). Host-wide `MemAvailable` drift beyond `±bound` fails closed
+    /// unless GB10 UMA `#1568` shared-host `MemAvailable` is diagnostic-only AND
+    /// same-process attribution proves 0-byte worker device/carveout and pinned ledger
+    /// deltas plus bounded bidirectional same-PID RSS shift (`|rss_delta| <= bound`).
+    /// On `post_media_preweight` ranks, phase confusion (`worker_baseline >= admitted_free_bytes - bound`)
+    /// and physical/media-retention violations always fail closed even when same-PID is quiet.
     pub interval2_baseline_drift_bytes: i128,
-    /// Whether negative `interval2_baseline_drift_bytes < -bound` was enforced against
-    /// the host-wide `MemAvailable` bound (positive drift `> bound` is always enforced).
+    /// Whether host-wide `|interval2_baseline_drift_bytes| > bound` was enforced against
+    /// the Spark `MemAvailable` bound (`true` when `drift_flag_eligible == true`,
+    /// `enforce_spark_delta_vs_measured == true`, or `!same_pid_quiet`; `false` when
+    /// `#1568` is diagnostic-only and same-PID attribution is quiet).
     pub interval2_baseline_drift_enforced: bool,
     /// Same-process worker device+carveout ledger delta across `[preweight, baseline]`.
     pub preweight_to_baseline_device_delta_bytes: Option<i64>,
@@ -1315,7 +1319,8 @@ pub fn qualify_snapshot(
             let pw_pinned_delta = row["preweight_to_baseline_pinned_delta_bytes"].as_i64();
             let pw_rss_delta = row["preweight_to_baseline_rss_delta_bytes"].as_i64();
             // Same-process worker invariance between PreweightProbeOnly and before_expert_modules:
-            // any nonzero worker CUDA/carveout/pinned ledger delta or RSS jump > bound ALWAYS fails closed.
+            // any nonzero worker CUDA/carveout/pinned ledger delta or bidirectional RSS shift
+            // exceeding `bound` ALWAYS fails closed.
             if let Some(delta) = pw_device_delta.filter(|&v| v != 0) {
                 violations.push(format!(
                     "{name} worker device/carveout ledger changed by {delta} bytes between preweight sample and expert baseline"
@@ -1326,14 +1331,20 @@ pub fn qualify_snapshot(
                     "{name} worker pinned ledger changed by {delta} bytes between preweight sample and expert baseline"
                 ));
             }
-            if let Some(delta) = pw_rss_delta.filter(|&v| i128::from(v) > bound) {
-                violations.push(format!(
-                    "{name} worker process RSS grew by {delta} bytes (>{bound}) between preweight sample and expert baseline"
-                ));
+            if let Some(delta) = pw_rss_delta.filter(|&v| i128::from(v).abs() > bound) {
+                if delta > 0 {
+                    violations.push(format!(
+                        "{name} worker process RSS grew by {delta} bytes (>{bound}) between preweight sample and expert baseline"
+                    ));
+                } else {
+                    violations.push(format!(
+                        "{name} worker process RSS dropped by {delta} bytes (<-{bound}) between preweight sample and expert baseline"
+                    ));
+                }
             }
             let same_pid_quiet = pw_device_delta == Some(0)
                 && pw_pinned_delta == Some(0)
-                && pw_rss_delta.is_some_and(|v| i128::from(v) <= bound);
+                && pw_rss_delta.is_some_and(|v| i128::from(v).abs() <= bound);
             let is_media = expected.media_spark_ranks.contains(&rank);
 
             if !is_media {
@@ -1359,18 +1370,34 @@ pub fn qualify_snapshot(
                         witness.sampled_free_bytes
                     ));
                 }
-                let negative_baseline_drift_enforced = enforce_expert_delta || !same_pid_quiet;
+                if witness.physical_bytes > 0
+                    && (worker_baseline == 0 || worker_baseline >= witness.physical_bytes)
+                {
+                    violations.push(format!(
+                        "{name} pre-media worker baseline ({worker_baseline}) out of physical bounds (0, {})",
+                        witness.physical_bytes
+                    ));
+                }
+                // External GB10 UMA host `MemAvailable` fluctuates in BOTH directions between
+                // `PreweightProbeOnly` and `before_expert_modules` (e.g., negative `sparknestd`
+                // host pressure or positive host/daemon/kernel reclaim). Gate host-wide drift
+                // symmetrically on `enforce_expert_delta || !same_pid_quiet` (#1092, #1568)
+                // while keeping session binding, exact witness equality, physical bounds, and
+                // same-PID device/pinned/RSS invariance strictly fail-closed.
+                let baseline_drift_enforced = enforce_expert_delta || !same_pid_quiet;
                 let baseline_drift = i128::from(worker_baseline) - i128::from(witness.admitted_free_bytes);
-                if baseline_drift > bound {
-                    violations.push(format!(
-                        "{name} pre-media worker baseline ({worker_baseline}) exceeds admitted_free_bytes ({}) beyond bound {bound} (drift={baseline_drift})",
-                        witness.admitted_free_bytes
-                    ));
-                } else if baseline_drift < -bound && negative_baseline_drift_enforced {
-                    violations.push(format!(
-                        "{name} pre-media worker baseline ({worker_baseline}) dropped below admitted_free_bytes ({}) beyond bound {bound} (drift={baseline_drift}, same_pid_quiet={same_pid_quiet})",
-                        witness.admitted_free_bytes
-                    ));
+                if baseline_drift_enforced {
+                    if baseline_drift > bound {
+                        violations.push(format!(
+                            "{name} pre-media worker baseline ({worker_baseline}) exceeds admitted_free_bytes ({}) beyond bound {bound} (drift={baseline_drift}, same_pid_quiet={same_pid_quiet})",
+                            witness.admitted_free_bytes
+                        ));
+                    } else if baseline_drift < -bound {
+                        violations.push(format!(
+                            "{name} pre-media worker baseline ({worker_baseline}) dropped below admitted_free_bytes ({}) beyond bound {bound} (drift={baseline_drift}, same_pid_quiet={same_pid_quiet})",
+                            witness.admitted_free_bytes
+                        ));
+                    }
                 }
                 if enforce_expert_delta && delta_vs_measured.abs() > bound {
                     violations.push(format!(
@@ -1385,7 +1412,7 @@ pub fn qualify_snapshot(
                     interval1_planned_vision_bytes: None,
                     interval1_effective_expert_free_bytes: None,
                     interval2_baseline_drift_bytes: baseline_drift,
-                    interval2_baseline_drift_enforced: negative_baseline_drift_enforced,
+                    interval2_baseline_drift_enforced: baseline_drift_enforced,
                     preweight_to_baseline_device_delta_bytes: pw_device_delta,
                     preweight_to_baseline_pinned_delta_bytes: pw_pinned_delta,
                     preweight_to_baseline_rss_delta_bytes: pw_rss_delta,
@@ -1518,15 +1545,41 @@ pub fn qualify_snapshot(
                 }
 
                 // Interval 2: post-media worker baseline -> ready (like phase to like phase; NEVER compare against F_admit).
-                let negative_baseline_drift_enforced = enforce_expert_delta || !same_pid_quiet;
-                if baseline_drift > bound {
+                if worker_baseline == 0 || worker_baseline >= witness.physical_bytes {
                     violations.push(format!(
-                        "{name} Interval 2 worker post-media baseline ({worker_baseline}) exceeds witness post_media_free ({post_media}) beyond bound {bound} (drift={baseline_drift})"
+                        "{name} Interval 2 worker post-media baseline ({worker_baseline}) out of physical bounds (0, {})",
+                        witness.physical_bytes
                     ));
-                } else if baseline_drift < -bound && negative_baseline_drift_enforced {
+                }
+                if witness.physical_bytes.saturating_sub(worker_baseline) < witness.media_reserved_bytes {
                     violations.push(format!(
-                        "{name} Interval 2 worker post-media baseline ({worker_baseline}) dropped below witness post_media_free ({post_media}) beyond bound {bound} (drift={baseline_drift}, same_pid_quiet={same_pid_quiet})"
+                        "{name} Interval 2 worker post-media baseline ({worker_baseline}) leaves less occupied physical memory ({}) than retained media_reserved_bytes ({})",
+                        witness.physical_bytes.saturating_sub(worker_baseline),
+                        witness.media_reserved_bytes
                     ));
+                }
+                // Even when `same_pid_quiet` attributes GB10 host-wide `MemAvailable` shift to
+                // external processes while `#1568` is unresolved, a post-media worker baseline
+                // that collides with the pre-media / `F_admit` envelope (`>= admitted_free_bytes - bound`)
+                // ALWAYS fails closed as phase confusion (never compare post-media baseline against pre-media `F_admit`).
+                let baseline_drift_enforced = enforce_expert_delta || !same_pid_quiet;
+                let post_media_phase_confused = baseline_drift > bound
+                    && i128::from(worker_baseline) >= i128::from(witness.admitted_free_bytes) - bound;
+                if post_media_phase_confused {
+                    violations.push(format!(
+                        "{name} Interval 2 worker post-media baseline ({worker_baseline}) collides with pre-media/admitted_free_bytes ({}) instead of witness post_media_free ({post_media}) (drift={baseline_drift}, bound={bound}, same_pid_quiet={same_pid_quiet})",
+                        witness.admitted_free_bytes
+                    ));
+                } else if baseline_drift_enforced {
+                    if baseline_drift > bound {
+                        violations.push(format!(
+                            "{name} Interval 2 worker post-media baseline ({worker_baseline}) exceeds witness post_media_free ({post_media}) beyond bound {bound} (drift={baseline_drift}, same_pid_quiet={same_pid_quiet})"
+                        ));
+                    } else if baseline_drift < -bound {
+                        violations.push(format!(
+                            "{name} Interval 2 worker post-media baseline ({worker_baseline}) dropped below witness post_media_free ({post_media}) beyond bound {bound} (drift={baseline_drift}, same_pid_quiet={same_pid_quiet})"
+                        ));
+                    }
                 }
                 if enforce_expert_delta && delta_vs_measured.abs() > bound {
                     violations.push(format!(
@@ -1550,7 +1603,7 @@ pub fn qualify_snapshot(
                     interval1_planned_vision_bytes: Some(planned_vision),
                     interval1_effective_expert_free_bytes: effective_expert_free,
                     interval2_baseline_drift_bytes: baseline_drift,
-                    interval2_baseline_drift_enforced: negative_baseline_drift_enforced,
+                    interval2_baseline_drift_enforced: baseline_drift_enforced,
                     preweight_to_baseline_device_delta_bytes: pw_device_delta,
                     preweight_to_baseline_pinned_delta_bytes: pw_pinned_delta,
                     preweight_to_baseline_rss_delta_bytes: pw_rss_delta,
@@ -2292,7 +2345,8 @@ mod tests {
         let short_i1 = build_snapshot(native - default_bound - 1, None, 0, native, "post_media_preweight", "pre_media_preweight", 0, 0);
         assert!(qualify_snapshot(&short_i1, &expect).is_err());
 
-        // Negative 3: Interval 2 worker post-media baseline drift past bound (+1 byte) ALWAYS FAILS CLOSED.
+        // Negative 3: Interval 2 worker post-media baseline drift past bound (+1 byte) FAILS CLOSED
+        // without same-PID quiet attribution.
         let base_drift_i2 = build_snapshot(
             native,
             Some(((121u64 << 30) - native) + default_bound + 1),
@@ -2305,15 +2359,18 @@ mod tests {
         );
         assert!(qualify_snapshot(&base_drift_i2, &expect).is_err());
 
-        // Interval 2 negative host-wide MemAvailable drop past bound (e.g. external sparknestd
-        // host AnonPages on GB10 UMA while serving coordinator dense-weight push):
-        // - Without same-process quiet attribution -> ALWAYS FAILS CLOSED.
-        // - With exact 0-byte device/pinned ledger deltas and bounded same-PID RSS (<= bound)
-        //   while `drift_flag_eligible: false` (#1568) -> PASSES and records exact telemetry.
+        // Interval 2 bidirectional host-wide MemAvailable drift past bound on GB10 UMA
+        // (negative: external sparknestd host AnonPages pressure; positive: external host/daemon
+        // reclamation raising MemAvailable while the worker sits idle, #1092):
+        // - Without same-process quiet attribution -> ALWAYS FAILS CLOSED in both directions.
+        // - With exact 0-byte device/pinned ledger deltas and bounded bidirectional same-PID RSS
+        //   (|rss| <= bound) while `drift_flag_eligible: false` (#1568) -> PASSES and records
+        //   exact telemetry for both negative drop and non-phase-confused positive rise.
         // - With `drift_flag_eligible: true` or `enforce_spark_delta_vs_measured: true` -> FAILS CLOSED.
-        // - Any nonzero same-process device/pinned ledger delta (1 byte!) or RSS jump > bound -> ALWAYS FAILS CLOSED,
-        //   even when `baseline_drift == 0`.
-        // - Positive drift past bound (`worker_baseline > post_media + bound`, phase confusion) -> ALWAYS FAILS CLOSED
+        // - Any nonzero same-process device/pinned ledger delta (±1 byte!) or bidirectional RSS
+        //   shift (|rss| > bound) -> ALWAYS FAILS CLOSED, even when `baseline_drift == 0`.
+        // - Post-media phase confusion (`worker_baseline >= admitted_free_bytes - bound`, e.g.
+        //   comparing post-media baseline against pre-media `F_admit`) -> ALWAYS FAILS CLOSED
         //   even with same-PID quiet attribution.
         let set_spark_pw_deltas = |snap: &mut Value, rank: usize, dev: Option<i64>, pin: Option<i64>, rss: Option<i64>| {
             let target = format!("spark{rank}");
@@ -2353,19 +2410,74 @@ mod tests {
         let mut neg_base_eligible = neg_base_i2.clone();
         set_spark_drift_eligible(&mut neg_base_eligible, 2, true);
         assert!(qualify_snapshot(&neg_base_eligible, &expect).is_err());
-        let mut pos_base_quiet = base_drift_i2.clone();
-        set_spark_pw_deltas(&mut pos_base_quiet, 2, Some(0), Some(0), Some(0));
-        assert!(qualify_snapshot(&pos_base_quiet, &expect).is_err(),
-            "positive baseline drift past bound must always fail closed even when same-PID is quiet");
-        let mut leaked_dev = lazy_snap.clone();
-        set_spark_pw_deltas(&mut leaked_dev, 2, Some(1), Some(0), Some(0));
-        assert!(qualify_snapshot(&leaked_dev, &expect).is_err());
-        let mut leaked_pin = lazy_snap.clone();
-        set_spark_pw_deltas(&mut leaked_pin, 2, Some(0), Some(1), Some(0));
-        assert!(qualify_snapshot(&leaked_pin, &expect).is_err());
-        let mut leaked_rss = lazy_snap.clone();
-        set_spark_pw_deltas(&mut leaked_rss, 2, Some(0), Some(0), Some((default_bound + 1) as i64));
-        assert!(qualify_snapshot(&leaked_rss, &expect).is_err());
+
+        // Positive host MemAvailable rise (+165 MiB, still far below pre-media F_admit) on a
+        // post-media rank: fails closed without same-PID quiet attribution, passes cleanly with
+        // same-PID quiet attribution while `#1568` is unresolved, and fails closed once enforced.
+        let pos_rise = default_bound + (115 << 20);
+        let mut pos_base_i2 = build_snapshot(
+            native,
+            Some(((121u64 << 30) - native) + pos_rise),
+            0,
+            native,
+            "post_media_preweight",
+            "pre_media_preweight",
+            0,
+            0,
+        );
+        assert!(qualify_snapshot(&pos_base_i2, &expect).is_err(),
+            "positive MemAvailable rise without same-PID quiet attribution must fail closed");
+        set_spark_pw_deltas(&mut pos_base_i2, 2, Some(0), Some(0), Some(536_576));
+        let pos_ext_report = qualify_snapshot(&pos_base_i2, &expect)?;
+        assert_eq!(pos_ext_report.spark_ranks[2].interval2_baseline_drift_bytes, i128::from(pos_rise));
+        assert!(!pos_ext_report.spark_ranks[2].interval2_baseline_drift_enforced);
+        assert_eq!(pos_ext_report.spark_ranks[2].preweight_to_baseline_device_delta_bytes, Some(0));
+        assert_eq!(pos_ext_report.spark_ranks[2].preweight_to_baseline_pinned_delta_bytes, Some(0));
+        assert_eq!(pos_ext_report.spark_ranks[2].preweight_to_baseline_rss_delta_bytes, Some(536_576));
+        assert!(qualify_snapshot(&pos_base_i2, &expect_strict).is_err());
+        let mut pos_base_eligible = pos_base_i2.clone();
+        set_spark_drift_eligible(&mut pos_base_eligible, 2, true);
+        assert!(qualify_snapshot(&pos_base_eligible, &expect).is_err());
+
+        // Phase confusion on a post-media rank (`worker_baseline` colliding with pre-media
+        // `admitted_free_bytes`) MUST still fail closed even when same-PID is quiet.
+        let mut wrong_phase_quiet = wrong_phase_baseline.clone();
+        set_spark_pw_deltas(&mut wrong_phase_quiet, 2, Some(0), Some(0), Some(0));
+        assert!(qualify_snapshot(&wrong_phase_quiet, &expect).is_err(),
+            "post-media phase confusion colliding with pre-media/F_admit must always fail closed");
+        let mut near_admit_quiet = build_snapshot(
+            native,
+            Some((121u64 << 30) - default_bound),
+            0,
+            native,
+            "post_media_preweight",
+            "pre_media_preweight",
+            0,
+            0,
+        );
+        set_spark_pw_deltas(&mut near_admit_quiet, 2, Some(0), Some(0), Some(0));
+        assert!(qualify_snapshot(&near_admit_quiet, &expect).is_err(),
+            "post-media baseline within bound of pre-media/F_admit must always fail closed");
+
+        // Any nonzero same-PID device/pinned delta (±1 B) or bidirectional RSS shift (> bound)
+        // ALWAYS fails closed, even when baseline_drift == 0.
+        for (dev, pin, rss) in [
+            (Some(1), Some(0), Some(0)),
+            (Some(-1), Some(0), Some(0)),
+            (Some(0), Some(1), Some(0)),
+            (Some(0), Some(-1), Some(0)),
+            (Some(0), Some(0), Some((default_bound + 1) as i64)),
+            (Some(0), Some(0), Some(-((default_bound + 1) as i64))),
+        ] {
+            let mut leaked = lazy_snap.clone();
+            set_spark_pw_deltas(&mut leaked, 2, dev, pin, rss);
+            assert!(qualify_snapshot(&leaked, &expect).is_err(),
+                "worker delta (dev={dev:?}, pin={pin:?}, rss={rss:?}) must fail closed");
+        }
+        // Negative worker RSS drop (> bound) ALSO invalidates quiet attribution on positive drift.
+        let mut freed_rss_pos = pos_base_i2.clone();
+        set_spark_pw_deltas(&mut freed_rss_pos, 2, Some(0), Some(0), Some(-((default_bound + 1) as i64)));
+        assert!(qualify_snapshot(&freed_rss_pos, &expect).is_err());
 
         // #1568 drift_flag_eligible gating for Spark delta_vs_measured:
         // - With default `drift_flag_eligible: false` (spark_row), residual past bound is recorded
@@ -2574,23 +2686,60 @@ mod tests {
         let over = (DEFAULT_SPARK_QUALIFICATION_BOUND_BYTES + 1) as i64;
         assert!(qualify_snapshot(&build(2 << 30, pre[0], over, 0, admitted1), &expect_default).is_err());
 
-        // Non-media negative host MemAvailable drop past bound: fails closed without same-PID quiet
-        // attribution, passes cleanly with 0-byte device/pinned delta + bounded RSS while `#1568`
-        // `drift_flag_eligible` is false, and fails closed once `drift_flag_eligible` is true.
+        // Non-media negative and positive host MemAvailable drift past bound (#1092, #1568):
+        // - Without same-PID quiet attribution -> ALWAYS fails closed in both directions.
+        // - With exact 0-byte device/pinned delta + bounded bidirectional RSS while `#1568`
+        //   `drift_flag_eligible` is false -> passes cleanly and records exact telemetry.
+        // - With `drift_flag_eligible: true` or `enforce_spark_delta_vs_measured: true` -> fails closed.
+        // - With out-of-physical-bounds `worker_baseline` (>= physical_bytes) -> ALWAYS fails closed.
+        let set_spark0_pw = |snap: &mut Value, dev: Option<i64>, pin: Option<i64>, rss: Option<i64>| {
+            for row in snap["ready"]["devices"].as_array_mut().unwrap() {
+                if row["device"] == "spark0" {
+                    row["preweight_to_baseline_device_delta_bytes"] = json!(dev);
+                    row["preweight_to_baseline_pinned_delta_bytes"] = json!(pin);
+                    row["preweight_to_baseline_rss_delta_bytes"] = json!(rss);
+                }
+            }
+        };
+        let expect_strict = QualificationExpectation {
+            enforce_spark_delta_vs_measured: true,
+            ..expect_default.clone()
+        };
         let mut neg_non_media = build(0, pre[0], -over, 0, admitted1);
         assert!(qualify_snapshot(&neg_non_media, &expect_default).is_err());
-        for row in neg_non_media["ready"]["devices"].as_array_mut().unwrap() {
-            if row["device"] == "spark0" {
-                row["preweight_to_baseline_device_delta_bytes"] = json!(0);
-                row["preweight_to_baseline_pinned_delta_bytes"] = json!(0);
-                row["preweight_to_baseline_rss_delta_bytes"] = json!(256 << 10);
-            }
-        }
+        set_spark0_pw(&mut neg_non_media, Some(0), Some(0), Some(256 << 10));
         let neg_non_media_report = qualify_snapshot(&neg_non_media, &expect_default)?;
         assert_eq!(neg_non_media_report.spark_ranks[0].interval2_baseline_drift_bytes, -i128::from(over));
         assert!(!neg_non_media_report.spark_ranks[0].interval2_baseline_drift_enforced);
+        assert!(qualify_snapshot(&neg_non_media, &expect_strict).is_err());
         set_spark0_eligible(&mut neg_non_media, true);
         assert!(qualify_snapshot(&neg_non_media, &expect_default).is_err());
+
+        // Live `#1092` regression case: external host MemAvailable rise (+165 MiB) on clean
+        // pre-media Spark rank (`pw_dev=0`, `pw_pin=0`, `pw_rss=536_576`).
+        let pos_rise = 165i64 << 20;
+        let mut pos_non_media = build(0, pre[0], pos_rise, 0, admitted1);
+        assert!(qualify_snapshot(&pos_non_media, &expect_default).is_err(),
+            "positive non-media drift without same-PID quiet attribution must fail closed");
+        set_spark0_pw(&mut pos_non_media, Some(0), Some(0), Some(536_576));
+        let pos_non_media_report = qualify_snapshot(&pos_non_media, &expect_default)?;
+        assert_eq!(pos_non_media_report.spark_ranks[0].interval2_baseline_drift_bytes, i128::from(pos_rise));
+        assert!(!pos_non_media_report.spark_ranks[0].interval2_baseline_drift_enforced);
+        assert_eq!(pos_non_media_report.spark_ranks[0].preweight_to_baseline_device_delta_bytes, Some(0));
+        assert_eq!(pos_non_media_report.spark_ranks[0].preweight_to_baseline_pinned_delta_bytes, Some(0));
+        assert_eq!(pos_non_media_report.spark_ranks[0].preweight_to_baseline_rss_delta_bytes, Some(536_576));
+        assert!(qualify_snapshot(&pos_non_media, &expect_strict).is_err());
+        let mut pos_non_media_eligible = pos_non_media.clone();
+        set_spark0_eligible(&mut pos_non_media_eligible, true);
+        assert!(qualify_snapshot(&pos_non_media_eligible, &expect_default).is_err());
+        let mut pos_non_media_rss_drop = pos_non_media.clone();
+        set_spark0_pw(&mut pos_non_media_rss_drop, Some(0), Some(0), Some(-over));
+        assert!(qualify_snapshot(&pos_non_media_rss_drop, &expect_default).is_err(),
+            "negative worker RSS drop past bound must fail closed even on positive MemAvailable rise");
+        let mut oob_non_media = build(0, pre[0], (gb10 - pre[0]) as i64, 0, admitted1);
+        set_spark0_pw(&mut oob_non_media, Some(0), Some(0), Some(0));
+        assert!(qualify_snapshot(&oob_non_media, &expect_default).is_err(),
+            "worker_baseline >= physical_bytes must always fail closed even when same-PID is quiet");
 
         // Launch-relative `delta_vs_measured` past bound on non-media rank:
         // - `drift_flag_eligible: false` (#1568) records the residual without falsely failing.
