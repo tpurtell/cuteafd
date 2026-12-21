@@ -82,7 +82,10 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
         if !layouts[rank].dense.is_empty() {
             package.load_matching(|s| s.contains("fitq_q4k6"))?;
         }
-        projections.insert(id, ExactProjections::load(package, &layouts[rank], width)?);
+        projections.insert(
+            id,
+            ExactProjections::load(package, &layouts[rank], width, prefill)?,
+        );
         if rank == 0 && args.vision.vision != MediaMode::Off {
             vision_modules = Some(lib.preload_muse_vision()?);
         }
