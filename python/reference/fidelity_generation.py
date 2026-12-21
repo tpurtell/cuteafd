@@ -693,7 +693,10 @@ class HFClient(TextGenerator):
             from families.muse_glimmer import model as mg
             if checkpoint != mg.CHECKPOINT or Path(snapshot).name != mg.REVISION:
                 raise ValueError("Muse-Glimmer HF generation requires the pinned official BF16 checkpoint")
-            identity = {**identity, "source_pin": mg.source_identity(), "attention": "eager",
+            self._mg_eos_ids, self._mg_pad_id = mg.generation_stop_ids(snapshot)
+            identity = {**identity, "source_pin": mg.source_identity(), "attention": "sdpa",
+                        "prefill_chunk": 1024, "logits_to_keep": 1,
+                        "eos_token_id": list(self._mg_eos_ids), "pad_token_id": self._mg_pad_id,
                         "torch": torch.__version__, "cuda": torch.version.cuda,
                         "transformers": transformers.__version__}
         elif family != "qwen3_5":
@@ -712,7 +715,7 @@ class HFClient(TextGenerator):
             self.model = load_model(self.snapshot)
         elif self.model is None and self.family == "muse_glimmer":
             from families.muse_glimmer.model import load_model_bf16
-            self.model = load_model_bf16(self.snapshot, device="cuda:0")
+            self.model = load_model_bf16(self.snapshot, device="cuda:0", attn_implementation="sdpa", load_vision=False)
         elif self.model is None:
             path = Path(__file__).resolve().parents[2] / "scripts/qualify/qwen3_5/reference.py"
             spec = importlib.util.spec_from_file_location("qwen35_generation_reference", path)
@@ -736,10 +739,14 @@ class HFClient(TextGenerator):
         if self.family == "lfm3":
             from families.lfm3.model import greedy_ids
             return {"generated": greedy_ids(self.model, prompt, body["max_tokens"])}
+        if self.family == "muse_glimmer":
+            from families.muse_glimmer.model import greedy_ids
+            return {"generated": greedy_ids(
+                self.model, prompt, body["max_tokens"],
+                eos_token_ids=self._mg_eos_ids, prefill_chunk=1024,
+            )}
         ids = torch.tensor([prompt], dtype=torch.long, device="cuda:0")
         gen_kwargs = dict(do_sample=False, max_new_tokens=body["max_tokens"], use_cache=True)
-        if self.family == "muse_glimmer":
-            gen_kwargs.update(eos_token_id=[200001, 200008], pad_token_id=200018)
         with torch.inference_mode():
             output = self.model.generate(input_ids=ids, attention_mask=torch.ones_like(ids), **gen_kwargs)
         return {"generated": output[0, len(prompt):].tolist()}
@@ -767,9 +774,12 @@ class HFClient(TextGenerator):
                 "raw_response_sha256": hashlib.sha256(canonical(record["response"])).hexdigest(),
                 "retokenization": "none: native generated ids and checkpoint response_template"})
         if self.family == "muse_glimmer":
+            # Native token IDs from local HF generation are scored verbatim (just like lfm3 above),
+            # so a text re-tokenization round-trip check is unnecessary and would falsely reject
+            # adjacent BPE tokens that merge differently when decoded and re-encoded.
             message = parse_muse_glimmer_response(text, body.get("tools"))
             calls = message.get("tool_calls") or []
-            if calls and generated and generated[-1] in (200001, 200008):
+            if calls and generated and generated[-1] in self._mg_eos_ids:
                 for i, call in enumerate(calls):
                     call["id"] = f"call_{len(body['messages'])}_{i}"
             else:
