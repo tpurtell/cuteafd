@@ -2,6 +2,8 @@
 
 Run inside the coordinator dev container with a task-owned native library:
   python native/tests/draft_bf16_projection_selftest.py LIB [--shape K,N ...]
+  python native/tests/draft_bf16_projection_selftest.py LIB --glimmer --out-dtype bf16
+  python native/tests/draft_bf16_projection_selftest.py LIB --glimmer --out-dtype f32
 Each family contributes its context FC, QKV, context KV, O, gate/up and down.
 """
 import argparse
@@ -59,10 +61,28 @@ def shapes():
 F32_SHAPES = {(6144, 7168), (6144, 4096), (4096, 8192), (8192, 6144), (2048, 8192)}
 
 
+def glimmer_shapes(output):
+    """Exact TP1 and TP2 projections, including FITQ2's exact language head."""
+    config = Path(__file__).resolve().parents[2] / "rust/crates/cuteafd-loader-muse-glimmer/tests/4bc2b405-config.json"
+    text = json.loads(config.read_text())["text_config"]
+    h = text["hidden_size"]
+    result = {}
+    for ranks in (1, 2):
+        q = text["num_attention_heads"] * text["head_dim"] // ranks
+        kv = text["num_key_value_heads"] * text["head_dim"] // ranks
+        inner = text["intermediate_size"] // ranks
+        local = {(h, n): "bf16" for n in (q, kv, inner)}
+        local.update({(k, h): "f32" if ranks == 2 else "bf16" for k in (q, inner)})
+        local[h, text["vocab_size"] // ranks] = "f32"
+        result.update({shape: [f"glimmer-tp{ranks}"] for shape, dtype in local.items() if dtype == output})
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("library")
     parser.add_argument("--out-dtype", choices=("bf16", "f32"), default="bf16")
+    parser.add_argument("--glimmer", action="store_true", help="test Glimmer static TP1/TP2 projections up to 128 rows")
     parser.add_argument("--shape", action="append", help="restrict to K,N; repeatable")
     parser.add_argument("--rows", action="append", type=int, default=[],
                         help="additional live row count (1..4096); repeatable")
@@ -74,6 +94,10 @@ def main():
     if any(rows < 1 or rows > 4096 for rows in args.rows):
         parser.error("--rows must be between 1 and 4096")
     row_counts = tuple(sorted({1, 4, 8, 16, 17, 32, 64, 128, 140, 2048, *args.rows}))
+    if args.glimmer:
+        if args.screen or args.skinny_screen or args.shape or any(rows > 128 for rows in args.rows):
+            parser.error("--glimmer requires the full static inventory and rows <= 128")
+        row_counts = tuple(rows for rows in row_counts if rows <= 128)
     max_rows = max(row_counts)
     assert not (args.screen and args.skinny_screen), "select one screen"
     assert args.out_dtype == "bf16" or not (args.screen or args.skinny_screen), "screens require BF16 output"
@@ -136,6 +160,8 @@ def main():
     inventory = shapes()
     if args.out_dtype == "f32":
         inventory = {shape: inventory[shape] for shape in sorted(F32_SHAPES)}
+    if args.glimmer:
+        inventory = glimmer_shapes(args.out_dtype)
     if args.shape:
         requested = {tuple(map(int, value.split(","))) for value in args.shape}
         inventory = {shape: inventory.get(shape, ["explicit"]) for shape in sorted(requested)}
@@ -147,6 +173,9 @@ def main():
         for (k, n), families in sorted(inventory.items()):
             x = (torch.randn(max_rows, k, device="cuda") * .1).bfloat16()
             offsets = tuple(sorted({0, 1, 17, 63, 64, 65, 127, 139, 511, 1023, 2047, max_rows - 1}))
+            if args.glimmer:
+                # The original mismatch started at offset 8 of a 17-token verify.
+                offsets = (0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 63, 64, 65, 127)
             row = x[0].clone()
             for offset in offsets:
                 x[offset].copy_(row)
@@ -155,6 +184,8 @@ def main():
 
             if not (args.screen or args.skinny_screen):
                 suffix = "_f32" if args.out_dtype == "f32" else ""
+                if args.glimmer:
+                    suffix += "_static"
                 program_index = indices[f"draft_bf16_k{k}_n{n}{suffix}"]
                 assert kernels_lib.cuteafd_kernels_program_load(program_index) == 0
 
