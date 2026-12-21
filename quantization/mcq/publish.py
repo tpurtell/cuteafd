@@ -36,7 +36,7 @@ import os
 from pathlib import Path
 import re
 
-from . import hub_lfs
+from . import hub_lfs, naming
 from .hub_requirements import use_http_lfs
 from .mc_postpublish import package_fence
 
@@ -133,13 +133,15 @@ VERIFIED = ("passed", "loader-pending")
 PACKAGE_CHECKS = ("heldout", "package", "golden_decode")     # the sections a complete verification holds
 
 
-def require_verified(root, output, baseline, ignore=IGNORE_PATTERNS):
+def require_verified(root, output, baseline, ignore=IGNORE_PATTERNS, *, repo=None):
     """The run root holds a verification of exactly this package with every package check passed:
     the same files, sizes, non-weight sha256s and weight baseline sha256s. The loader check is not
     required; a report that says a loader ran must also say it passed. Returns the verification
     status and the loader's state for the receipt. A FITQ 2.0 package is held to its run's
     ``verify-fitq2.json`` instead (``require_fitq2_verified``), never to a ``verification.json``."""
     if fitq2_package(output):
+        if repo is not None and repo.rsplit("/", 1)[-1] != Path(output).resolve().name:
+            raise ValueError(f"FITQ 2.0 repository {repo!r} must match the package name {Path(output).resolve().name!r}")
         return require_fitq2_verified(root, output, baseline, ignore)
     path = Path(root) / "verification.json"
     report = json.loads(path.read_text()) if path.is_file() else {}
@@ -240,7 +242,8 @@ def require_fitq2_verified(root, output, baseline, ignore=IGNORE_PATTERNS):
         refuse(f"it names the package {report.get('name')!r}, not {output.name!r}")
     if not isinstance(report.get("output"), str) or Path(report["output"]).resolve() != output:
         refuse(f"it verified {report.get('output')!r}, not {output}")
-    meta = _document(output / FITQ2_MANIFEST, "the manifest").get("meta")
+    manifest = _document(output / FITQ2_MANIFEST, "the manifest")
+    meta = manifest.get("meta")
     shards = meta.get("shards") if isinstance(meta, dict) else None
     if not (isinstance(shards, list) and shards and all(isinstance(row, dict) and isinstance(row.get("file"), str)
                                                         and type(row.get("bytes")) is int for row in shards)):
@@ -258,6 +261,10 @@ def require_fitq2_verified(root, output, baseline, ignore=IGNORE_PATTERNS):
         refuse(f"the package has {count} weight files of {total} bytes, the report {report.get('shards')!r} of "
                f"{report.get('bytes')!r}")
     addendum = _document(output / FITQ2_ADDENDUM, "the addendum")
+    try:
+        naming.fitq2_core(output.name, addendum["source"]["repo"], manifest["tensors"])
+    except (KeyError, TypeError, AttributeError, ValueError) as error:
+        refuse(f"cannot match the package name to its core: {error}")
     run_path = root.parent.parent / "run.json"
     run = _document(run_path, "the run result") if run_path.is_file() else {}
     row = (run.get("packages") or {}).get(output.name)
@@ -310,7 +317,7 @@ def _publish(output, repo, baseline, root, options, api, ignore):
     root = Path(root).resolve()
     if root == output or output in root.parents:
         raise ValueError("the run root must lie outside the package")
-    verification = require_verified(root, output, baseline, ignore)
+    verification = require_verified(root, output, baseline, ignore, repo=repo)
     summary, paths, digests = plan(output, baseline, options, ignore=ignore)
     state = root / "publish"
     state.mkdir(parents=True, exist_ok=True)
@@ -346,7 +353,7 @@ def main(args):
         raise ValueError(f"publish batches hold {MIN_BATCH_FILES} to {MAX_BATCH_FILES} files")
     if args.dry_run:
         with package_fence(Path(args.output).resolve().parent):
-            verification = require_verified(args.root, args.output, args.baseline)
+            verification = require_verified(args.root, args.output, args.baseline, repo=args.repo)
             summary = plan(args.output, args.baseline, options)[0]
         return dict(status="dry-run", repo=args.repo, xet=False, verification=verification, **summary)
     receipt = publish(args.output, args.repo, args.baseline, args.root, options=options)

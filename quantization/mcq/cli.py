@@ -280,14 +280,15 @@ def packages(recipe, source, root):
         codebook = recipe.codebooks[0]
         for widths, bits in zip(recipe.expert_widths, recipe.expert_target):
             mixed = widths if len(widths) > 1 else None
-            name = naming.package_name(source.repo, codebook, bits, mc=False, widths=mixed)
+            name = naming.package_name(source.repo, codebook, bits, mc=False, widths=mixed, core_code=recipe.core_code)
             rows.append(Package(codebook, bits, name, recipe.output / name, Path(root) / "packages" / name, None,
                                 mixed))
         return rows
     for codebook, bits in recipe.variants():
         refits = (False, True) if recipe.refit_scales else (None,)
         for refit, widths in itertools.product(refits, recipe.expert_widths or (None,)):
-            name = naming.package_name(source.repo, codebook, bits, mc=mc, refit=bool(refit), widths=widths)
+            name = naming.package_name(source.repo, codebook, bits, mc=mc, refit=bool(refit), widths=widths,
+                                       core_code=recipe.core_code)
             rows.append(Package(codebook, bits, name, recipe.output / name, Path(root) / "packages" / name, refit,
                                 widths))
     return rows
@@ -892,7 +893,8 @@ def main(argv=None):
     parser.add_argument("--recipe", type=Path, help="every command but publish and postpublish-inputs")
     parser.add_argument("--root", type=Path, help="this run's journal, scratch, corpus and receipts (every command but "
                                                   "verify-fitq2)")
-    parser.add_argument("--name", help="verify-fitq2: the package's expected name (<Model>-FITQ2-K<width> or <Model>-FITQ2-<bpw>bpw)")
+    parser.add_argument("--name", help="verify-fitq2: expected name (<Model>-FITQ2-K<width> or "
+                                       "<Model>-FITQ2-<bpw>bpw, append -<core_code> unless fq6)")
     parser.add_argument("--sample", type=int, default=2, help="verify-fitq2: records decoded per code")
     parser.add_argument("--receipts", type=Path, help="verify-fitq2: write the report with the package's file "
                                                       "inventory as RECEIPTS/verify-fitq2.json (the run's receipt, "

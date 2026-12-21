@@ -8,11 +8,11 @@ package and ``<Model>-<CODEBOOK>-K<bits>`` for a plain one, for example
 codes (#780, a pass with ``refit_scales``) adds ``-REFIT`` after the width: ``Qwen4-35B-A3B-MUL1-K2-REFIT-MC``. FITQ
 always refits and says nothing.
 A FITQ 2.0 package (codebook ``fitq2``, #1030) is a plain FITQ 2.0 checkpoint with its core quantized in place: one
-fq6 core, no MC views and no refit pair, so never ``-MC`` and never ``-REFIT``, and the token ``FITQ2`` (TJ #34195,
+core (default fq6), no MC views and no refit pair, so never ``-MC`` and never ``-REFIT``, and the token ``FITQ2`` (TJ #34195,
 #34217, replacing #33515). A package that mixes codes is named by its mean expert bits per weight, ``<Model>-FITQ2-<bpw>bpw``
 (``Qwen4-35B-A3B-FITQ2-3bpw``, ``-FITQ2-1.5bpw``, ``-FITQ2-0.75bpw``, ``NemoChonk-Flash-422B-A24B-Preview-FITQ2-2.75bpw``);
 a single-code package is ``<Model>-FITQ2-K<width>`` (``-FITQ2-K4``, ``-FITQ2-K1.25``, ``-FITQ2-K0.5``). Both use the decimal
-form (``.``, no ``P``, no trailing zeros). The older codebooks keep their names.
+form (``.``, no ``P``, no trailing zeros). A non-default core adds its exact code, e.g. ``-FITQ2-K4-fq5p5``.
 The same name is the package directory under the recipe's ``output`` and the repository under
 ``ORGANIZATION``.
 """
@@ -59,9 +59,34 @@ _NUMBER = r"(?=[0-9.]*[1-9])[0-9]+(?:\.[0-9]*[1-9])?"
 FITQ2_SUFFIX = rf"-FITQ2-(?:K{_NUMBER}|{_NUMBER}bpw)"
 
 
+# Shared with the encoder. Card generation and publication run without numpy.
+FITQ2_DEFAULT_CORE = "fq6"
+FITQ2_PACKED_CORES = ("fq4p5", "fq5", "fq5p5", FITQ2_DEFAULT_CORE)
+FITQ2_CORES = (*FITQ2_PACKED_CORES, "plain8")
+
+
+def _core_suffix(code):
+    if code not in FITQ2_CORES:
+        raise ValueError(f"unknown FITQ 2.0 core code {code!r}")
+    return "" if code == FITQ2_DEFAULT_CORE else f"-{code}"
+
+
 def fitq2_name_pattern(model):
-    """The regex of a FITQ 2.0 package name for ``model``: ``-FITQ2-K<width>`` or ``-FITQ2-<bpw>bpw``."""
-    return re.escape(model) + FITQ2_SUFFIX
+    suffixes = "|".join(_core_suffix(code) for code in FITQ2_CORES)
+    return re.escape(model) + FITQ2_SUFFIX + f"(?:{suffixes})"
+
+
+def fitq2_core(name, source_repo, tensors):
+    """Bind the name to the stored core, including packages verified before core suffixes existed."""
+    codes = {r["code"] if r["kind"] == "packed" else "plain8" for r in tensors.values()
+             if r.get("role") in ("core", "head") and r.get("kind") in ("packed", "plain8")}
+    if len(codes) != 1:
+        raise ValueError(f"expected one FITQ 2.0 core code, got {sorted(codes)}")
+    code = codes.pop()
+    pattern = re.escape(model_name(source_repo)) + FITQ2_SUFFIX + _core_suffix(code)
+    if not re.fullmatch(pattern, name):
+        raise ValueError(f"invalid FITQ2 package name {name!r} for {source_repo} with core {code}")
+    return code
 
 
 def _decimal(bits):
@@ -74,13 +99,15 @@ def _decimal(bits):
     return text
 
 
-def package_name(source_repo, codebook, expert_bits, *, mc, refit=False, widths=None):
+def package_name(source_repo, codebook, expert_bits, *, mc, refit=False, widths=None, core_code=None):
     """``expert_bits``: the width, or with ``widths`` (the lower, the upper) the mean."""
     if codebook == "fitq2":
         if mc or refit:
             raise ValueError("a fitq2 package has no MC views and no refit pair")
         number = _decimal(expert_bits)
-        return f"{model_name(source_repo)}-FITQ2-" + (f"K{number}" if widths is None else f"{number}bpw")
+        experts = f"K{number}" if widths is None else f"{number}bpw"
+        suffix = _core_suffix(FITQ2_DEFAULT_CORE if core_code is None else core_code)
+        return f"{model_name(source_repo)}-FITQ2-{experts}{suffix}"
     if codebook == "fitq" or not re.fullmatch(r"[a-z0-9]+", codebook) or not is_mean(expert_bits):
         raise ValueError(f"invalid codebook {codebook!r} or expert width {expert_bits!r}")
     token = codebook.upper()

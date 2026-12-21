@@ -770,6 +770,18 @@ def test_native_core_recipe(tmp_path, code, bits):
     assert encode.Fitq2Codec().code(bits) == code
 
 
+@pytest.mark.parametrize("code", ["fq4p5", "fq5", "fq5p5", "plain8"])
+@pytest.mark.parametrize("extra,experts", [("", "K4"), ("expert_widths = [3, 4]\nexpert_target = 3.25", "3.25bpw")])
+def test_nondefault_core_names(tmp_path, code, extra, experts):
+    from mcq import cli
+    loaded = cli.Recipe.load(recipe(tmp_path, extra=f'core_code = "{code}"\n{extra}'))
+    row, = cli.packages(loaded, SimpleNamespace(repo=SOURCE[0]), tmp_path / "root")
+    name = f"Model-FITQ2-{experts}-{code}"
+    assert row.output.name == row.receipts.name == row.name == name
+    assert row.repo == f"{naming.ORGANIZATION}/{name}"
+    assert re.fullmatch(naming.fitq2_name_pattern("Model"), name)
+
+
 def test_recipe_core_code_and_package_names(tmp_path):
     from mcq import cli
     loaded = cli.Recipe.load(recipe(tmp_path))
@@ -1156,12 +1168,16 @@ def test_verify_refuses_malformed_json_shapes(tmp_path):
         damage(mutate)
 
 
-def test_release_takes_a_real_verify_fitq2_report_as_the_verification_and_cards_the_package(tmp_path):
+@pytest.mark.parametrize("code", ["fq6", "fq4p5", "fq5", "fq5p5", "plain8"])
+def test_release_takes_a_real_verify_fitq2_report_as_the_verification_and_cards_the_package(tmp_path, code):
     """#1065: a package from the real writer, its real verify-fitq2 report and the run.json row the MCQ run writes
     satisfy ``publish.require_verified``; a later change to a weight file fails it; the card reads the package."""
     from mcq import fitq2_card, publish
-    name = "Model-FITQ2-K4"
-    output, result, _ = write(tmp_path, small_plan(), directory=name)
+    name = "Model-FITQ2-K4" + ("" if code == "fq6" else f"-{code}")
+    wrong = "Model-FITQ2-K4" + ("-fq5" if code == "fq6" else "")
+    output, result, _ = write(tmp_path, small_plan(core_code=code), directory=name)
+    with pytest.raises(fitq2_verify.Problems, match="package name"):
+        fitq2_verify.verify(output, name=wrong)
     report = fitq2_verify.verify(output, name=name)
     report["inventory"] = publish.fitq2_inventory(output)       # as the run records it
     shards = json.loads((output / fitq2.MANIFEST).read_text())["meta"]["shards"]
@@ -1179,7 +1195,9 @@ def test_release_takes_a_real_verify_fitq2_report_as_the_verification_and_cards_
                                     for n, p in sorted(publish.package_files(output).items())))
 
     hash_baseline()
-    verification = publish.require_verified(receipts, output, baseline)
+    with pytest.raises(ValueError, match="must match the package name"):
+        publish.publish(output, "org/" + wrong, baseline, receipts, api=object())
+    verification = publish.require_verified(receipts, output, baseline, repo="org/" + name)
     assert verification["check"] == "verify-fitq2" and verification["status"] == "passed"
     for path in (output / report_shard(output), output / "config.json"):
         data, stat = path.read_bytes(), path.stat()
@@ -1194,7 +1212,7 @@ def test_release_takes_a_real_verify_fitq2_report_as_the_verification_and_cards_
     (snapshot / "README.md").write_text("---\nlicense: apache-2.0\n---\n")
     text = fitq2_card.render(output, name=name, siblings={}, source_snapshot=snapshot)
     assert "base_model: org/Model-BF16" in text and "every expert matrix in the one code `fq4`" in text
-    assert "one FITQ 2.0 `fq6` core" in text and "CuteAFD's FITQ 2.0 loader" in text and "not measured yet" in text
+    assert f"one FITQ 2.0 `{code}` core" in text and "CuteAFD's FITQ 2.0 loader" in text and "not measured yet" in text
     for code, row in fitq2.CODES.items():           # the card reads widths from the code names
         assert fitq2_card.code_bits(code) == row["bits"], code
 

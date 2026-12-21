@@ -36,7 +36,7 @@ import struct
 
 import numpy as np
 
-from . import file_layout, fitq_reference as reference
+from . import file_layout, fitq_reference as reference, naming
 from .journal import FINISH, atomic_json, canonical, fsync_directory
 
 CODEBOOK = "fitq2"
@@ -55,9 +55,9 @@ CODES = {name: dict(words=row[0], centre=row[2], unit_bits=row[3], bits=row[4])
          for name, row in reference.V2_CODES.items()}
 WIDTH_CODES = {row["bits"]: name for name, row in CODES.items()}
 # A standalone package has one core width, shared by its dense projections, head and eligible MTP projections.
-CORE_CODES = {name: CODES[name]["bits"] for name in ("fq4p5", "fq5", "fq5p5", "fq6")}
+CORE_CODES = {name: CODES[name]["bits"] for name in naming.FITQ2_PACKED_CORES}
 CORE_CODES["plain8"] = 8
-DEFAULT_CORE_CODE = "fq6"
+DEFAULT_CORE_CODE = naming.FITQ2_DEFAULT_CORE
 ITEM_BYTES = {"BOOL": 1, "U8": 1, "I8": 1, "F8_E4M3": 1, "F8_E5M2": 1, "U16": 2, "I16": 2, "F16": 2, "BF16": 2,
               "U32": 4, "I32": 4, "F32": 4, "U64": 8, "I64": 8, "F64": 8}
 NUMPY = {"U32": (np.uint32, np.int32), "F32": (np.float32,), "U8": (np.uint8,)}

@@ -8,7 +8,7 @@ resumes after a crash at any point:
 1. ``card``: the approved card becomes the package's ``README.md`` (front matter: ``library_name: cuteafd``,
    ``base_model``, ``license``, tags ``exl3`` and ``mixture-of-experts``, or for a FITQ 2.0 package (``cuteafd.json``)
    ``fitq``, ``fitq2`` and ``mixture-of-experts`` with ``base_model`` its source repository, a ``<Model>-FITQ2-K<width>``
-   or ``<Model>-FITQ2-<bpw>bpw`` name, no ``FITQp`` or ``-MC`` in the card, the FITQ 2.0 loader named and the engine
+   or ``<Model>-FITQ2-<bpw>bpw`` name (append ``-<core_code>`` unless fq6), no ``FITQp`` or ``-MC`` in the card, the FITQ 2.0 loader named and the engine
    fidelity stated (``python -m quantization.mcq fitq2-card`` writes such a card, ``fitq2_card.py``);
    the source's license file, ``LICENSE`` or
    ``LICENSE.<ext>`` such as NemoChonk's ``LICENSE.md``, is a regular, non-empty package file). A different
@@ -209,7 +209,8 @@ def check_card(card, package=None, name=None):
     if name is not None:
         from . import naming
         if not re.fullmatch(naming.fitq2_name_pattern(naming.model_name(source["repo"])), name):
-            raise Refused(f"a FITQ 2.0 package is named <Model>-FITQ2-K<width> or <Model>-FITQ2-<bpw>bpw (no -MC): {name!r}")
+            raise Refused(f"a FITQ 2.0 package is named <Model>-FITQ2-K<width> or <Model>-FITQ2-<bpw>bpw "
+                          f"with a -<core_code> suffix unless fq6 (no -MC): {name!r}")
     text = Path(card).read_text()
     wrong = sorted(set(re.findall(r"FITQp|-MC\b", text)))
     if wrong:
@@ -466,7 +467,7 @@ class Release:
 
     def check_verify(self):
         try:
-            publishing.require_verified(self.receipts, self.output, self.baseline)
+            publishing.require_verified(self.receipts, self.output, self.baseline, repo=self.repo)
         except ValueError as error:
             return str(error)
         return None

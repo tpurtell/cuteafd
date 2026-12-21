@@ -776,7 +776,8 @@ def fitq2_package(package, weights="ab" * 32):
                            group=("core", "experts", "mtp")[i]))
         weight_map[f"tensor.{i}"] = file
     (package / "fitq_manifest.json").write_text(json.dumps(dict(
-        format="FITQ", version=2, tile_order="input_major", tensors={},
+        format="FITQ", version=2, tile_order="input_major",
+        tensors={"tensor.0": dict(kind="packed", role="core", code="fq6")},
         meta=dict(shards=shards, weights_sha256=weights))))
     (package / "model.safetensors.index.json").write_text(json.dumps(dict(weight_map=weight_map)))
     (package / "cuteafd.json").write_text(json.dumps(dict(schema="cuteafd-fitq-v1", source=F2SOURCE,
@@ -893,6 +894,13 @@ def corrupt(w, failure):
         write_verify_fitq2(w.package, w.receipts, facts, name=F2OTHER)
     elif failure == "path":
         write_verify_fitq2(w.package, w.receipts, facts, output=str(w.other))
+    elif failure == "unnamed-core":
+        # A passed receipt from before the naming change still cannot publish over fq6.
+        path = w.package / "fitq_manifest.json"
+        manifest = json.loads(path.read_text())
+        manifest["tensors"]["tensor.0"]["code"] = "fq5"
+        path.write_text(json.dumps(manifest))
+        write_verify_fitq2(w.package, w.receipts, facts)
     elif failure == "shard-count":
         write_verify_fitq2(w.package, w.receipts, facts, shards=facts["shards"] + 1)
     elif failure == "weight-bytes":
@@ -941,6 +949,7 @@ def corrupt(w, failure):
 
 
 FITQ2_MISMATCHES = {
+    "unnamed-core": "with core fq5",
     "absent": "no report", "status": "status 'failed'", "name": "names the package", "path": "it verified",
     "shard-count": "weight files of", "weight-bytes": "weight files of", "report-sha": "weights_sha256 differs",
     "run-sha": "weights_sha256 differs", "addendum-sha": "weights_sha256 differs", "run-verify": "row for",

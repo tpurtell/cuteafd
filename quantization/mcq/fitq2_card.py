@@ -200,9 +200,10 @@ def render(output, *, name, siblings=None, source_snapshot=None, fidelity=None):
     package, else the card says fidelity is not measured yet."""
     package = Package(output)
     repo, revision = package.source["repo"], package.source["revision"]
-    model = naming.model_name(repo)
-    if not re.fullmatch(naming.fitq2_name_pattern(model), name):
-        raise CardError(f"a FITQ 2.0 package is named {model}-FITQ2-K<width> or {model}-FITQ2-<bpw>bpw: {name!r}")
+    try:
+        core = f"`{naming.fitq2_core(name, repo, package.tensors)}`"
+    except ValueError as error:
+        raise CardError(str(error)) from None
     title = repo.rsplit("/", 1)[-1]
     if source_snapshot is None:
         raise CardError("the card needs the source snapshot (its README's license and pipeline tag)")
@@ -221,9 +222,6 @@ def render(output, *, name, siblings=None, source_snapshot=None, fidelity=None):
     codes = _codes(experts["counts"])
     target = provenance.get("expert_bits")
     exact = len(codes) > 1 and isinstance(target, (int, float)) and abs(experts["mean"] - target) < 5e-7
-    core_codes = _codes(Counter(r["code"] for r in package.tensors.values() if r.get("role") in ("core", "head")
-                                and r.get("kind") == "packed"))
-    core = " and ".join(f"`{c}`" for c in core_codes)
     weight_bytes = sum(row["bytes"] for row in package.shards)
     tables = package.records("table")
     table_long, table_short = TABLES.get(family, ("Tables kept whole in their own files", "tables"))

@@ -383,7 +383,11 @@ def verify(output, *, sample=2, fork_decode=None, oracle=True, name=None, planne
     report["addendum"] = _addendum(check, output, weights, weight_map)
     check.done(fitq2.ADDENDUM)
     if name is not None:
-        report["name"] = _name(check, name, report["addendum"]["source"]["repo"])
+        try:
+            naming.fitq2_core(name, report["addendum"]["source"]["repo"], tensors)
+        except ValueError as error:
+            check(False, str(error))
+        report["name"] = name
         check.done("package name")
     if planner is not None:
         # Use validated part extents. Shard file sizes include headers and padding.
@@ -446,14 +450,6 @@ def _reply_ref_header(check, path, entry):
     check({k: (v["dtype"], v["shape"]) for k, v in header.items()} == want, "reply_ref sidecar tensors")
     extents(check, f"reply_ref sidecar {path.name}", header, size - data_offset)
     return dict(file=path.name, layers=len(entry["layers"]))
-
-
-def _name(check, name, source_repo):
-    """``<Model>-FITQ2-K<width>`` or a mix's ``<Model>-FITQ2-<bpw>bpw``; no ``-MC``, no ``-REFIT``."""
-    model = naming.model_name(source_repo)
-    match = re.fullmatch(naming.fitq2_name_pattern(model), name)
-    check(match is not None, f"package name {name!r} is not {model}-FITQ2-K<width> (or a mix's -FITQ2-<bpw>bpw)")
-    return name
 
 
 # The decode sample.
