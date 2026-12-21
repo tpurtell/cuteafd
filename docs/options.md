@@ -365,7 +365,10 @@ For Muse-Glimmer staging builds, `GQA_KV_CACHE` (full attention) and
 `SWA_KV_CACHE` (sliding attention) each default to `bf16` during staging.
 M6 qualification will compare `i8` and `fp8` against `bf16` before choosing
 the shipping default. Set either cache to `fp8` or `i8` for smaller KV
-records. Full attention also accepts `i8:i4` and `i4`. The `i8:i4m` and
+records. These three formats are the only choices for `SWA_KV_CACHE`.
+
+Only full layers (`GQA_KV_CACHE`) accept the six 4-bit modes. The plain
+modes are `i8:i4` and `i4`. The `i8:i4m` and
 `i4m` modes subtract block means on sealed pages. The `i8:i4mr` and
 `i4mr` modes also rotate the 4-bit heads with RHT-128. These six staging
 modes await generated-row qualification. Keep `ATTENTION_PRECISION=bf16`.
