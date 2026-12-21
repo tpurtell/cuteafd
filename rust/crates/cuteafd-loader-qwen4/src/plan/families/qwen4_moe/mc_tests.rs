@@ -1658,8 +1658,13 @@ fn check_mc_fitq2_f32_full_matrix(stored: [usize; 2], canonical: [usize; 2], rat
                                 },
                             });
                         }
+                        let blas_head = if model.split_core().is_some() {
+                            BlasHead::Native
+                        } else {
+                            BlasHead::TensorLt
+                        };
                         let mut plan = QwenMoe::new(
-                            &model, &shape, budgets, &expert, &core_bms, vec![0; rtx], BlasHead::TensorLt,
+                            &model, &shape, budgets, &expert, &core_bms, vec![0; rtx], blas_head,
                         )?
                         .with_exl3_experts(experts.clone())?;
                         if let Some(c) = &compact {
@@ -1832,5 +1837,248 @@ fn fitq2_refuses_generic_open_and_mc_compact_core_views() -> anyhow::Result<()> 
     })?;
     let fitq_inv = report.fitq2.expect("native FITQ 2.0 inventory present in PlanReport");
     assert!(fitq_inv.dense_slices.is_some());
+    Ok(())
+}
+
+/// #1093 / Review #4024 regression:
+/// - `CORE_VIEW=original` (BF16 `lm_head`): `BlasHead::TensorLt` / `BlasHead::Gemm` charges
+///   `2 MiB` BLAS initialization on rank 0 and `64 MiB` `cuBLAS handles` when `head.gemm()` OR
+///   external DFlash2 (`TargetProjection::Bf16` -> `HeadMode::Gemm`) is active (0 B on rank 1).
+/// - Split/compact core views (`k6-compact`, `k8-compact`, `fp8-compact`, where `lm_head` is
+///   `Qwen4Head::Trellis` or `Qwen4Head::BlockFp8` and `Qwen4Dflash::load` selects
+///   `TargetProjection::Native`): both offline planning (`PlanInput::plan`) and direct `QwenMoe`
+///   admission pass `BlasHead::Native`, refuse `BlasHead::TensorLt`/`BlasHead::Gemm` fail-closed,
+///   and charge **0 B** `cuBLAS handles` and **0 B** `BLAS device initialization` across ALL
+///   phases on rank 0 & rank 1 with or without DFlash2 — while RTX bundled vision still
+///   independently charges its `qwen4/blas/media` handle (`64 MiB`) + BLAS init (`2 MiB`).
+#[test]
+fn mc_compact_views_charge_zero_serving_blas_with_and_without_dflash2() -> anyhow::Result<()> {
+    use crate::placement::families::qwen4::{
+        encoder::{qwen_vision_scratch_bytes, qwen_vision_weight_bytes, QwenEncoders, QWEN4_MOE_VISION_OUTPUT_WIDTH},
+        moe_plan::{tests::build_union_program_kit_with, CompactCore, Exl3Experts, Model, MoeDrafter, QwenMoe, Shape},
+    };
+    use cuteafd_core::{GqaPlaneKvLayout, GqaRowServingLayout};
+    use cuteafd_loader_placement::{
+        placement::{
+            inventory::PRO_TOTAL_BYTES,
+            planner::{
+                serving::{BlasHead, BLAS_INITIALIZATION_OWNER, CUBLAS_HANDLE_OWNER},
+                Baseline, Budget, EmbeddingHome, Location, Phase, PhaseOrder,
+            },
+        },
+        plan::fitq_prefill::{CorePrefill, Request},
+    };
+    use cuteafd_loader_plan::plan::{
+        encoder::{EncoderKind, EncoderPlacement},
+        layout::LayoutOptions,
+        spec::DraftOwnership,
+        ExpertPlacement, MediaMode,
+    };
+
+    let draft_dir = tempfile::tempdir()?;
+    std::fs::write(
+        draft_dir.path().join("config.json"),
+        include_str!("../../../../../cuteafd-loader/tests/fixtures/qwen4_dflash2_config.json"),
+    )?;
+    let parsed_drafter = crate::families::qwen4::draft_prefix::ParsedDrafter::read(draft_dir.path())?;
+    let dir = snapshot("mul1", 4);
+
+    for view in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact, CoreView::Fp8Compact] {
+        let selected = CheckpointView::select(dir.path(), view)?;
+        let input = PlanInput::open_view_with_families(&selected, crate::FAMILIES)?;
+        let mc = Qwen4MoeMc::from_checkpoint(input.checkpoint())?;
+        let dense = match view {
+            CoreView::K8Compact | CoreView::K6Compact => Some(testing::qwen4_moe_compact_programs(&mc.core)),
+            CoreView::Fp8Compact => Some(testing::qwen4_moe_fp8_programs(&mc.fp8_core, false)),
+            CoreView::Original => None,
+        };
+        let kit = tempfile::tempdir()?;
+        let (manifest, _) = build_union_program_kit_with(kit.path(), false, dense.as_ref())?;
+        testing::install_qwen4_moe_exl3_rtx_package(&manifest, "mul1", [4, 5]);
+        let is_split = view != CoreView::Original;
+
+        // 1. Offline planner (`PlanInput::plan`): covers 1x/2x RTX x TensorLt/Gemm x DFlash2 off/on.
+        for rtx in [1usize, 2] {
+            for (bf16_head, with_draft) in [
+                (BlasHead::TensorLt, false),
+                (BlasHead::TensorLt, true),
+                (BlasHead::Gemm, false),
+                (BlasHead::Gemm, true),
+            ] {
+                let mut layout = LayoutOptions::default();
+                layout.rtx_bytes = vec![PRO_TOTAL_BYTES; rtx];
+                layout.head_split = rtx == 2;
+                layout.host_memory = Some(testing::SimulatedHost::raptor().host_ram);
+                layout.native_mtp_layers = 0;
+                layout.concurrency = 16;
+                layout.prefill_rows = 2048;
+                layout.decode_graphs = false;
+                layout.qwen_kv = GqaRowServingLayout::Fp8;
+                layout.draft_kv_cache = GqaPlaneKvLayout::Fp8;
+                layout.qwen4_moe_drafter_snapshot = with_draft.then(|| draft_dir.path().to_path_buf());
+                layout.workspace_manifest = Some(manifest.clone());
+                layout.bf16_target_head = bf16_head;
+                let opts = PlanOptions {
+                    placement: ExpertPlacement::Local,
+                    vision: MediaMode::Off,
+                    audio: MediaMode::Off,
+                    draft_ownership: Some(DraftOwnership::None),
+                    layout: Some(layout),
+                    ..Default::default()
+                };
+                let report = input.plan(&opts)?;
+                assert!(
+                    report.fits && report.placement_supported && report.native_serving_admitted,
+                    "{view} {rtx}xRTX {bf16_head:?} draft={with_draft}: {:?}",
+                    report.hints
+                );
+                let mem = report.memory_layout.as_ref().unwrap();
+                for rank in 0..rtx {
+                    let items = &mem.devices[rank].items;
+                    let owner_bytes = |prefix: &str| {
+                        items.iter().filter(|i| i.group.starts_with(prefix)).map(|i| i.bytes).collect::<Vec<_>>()
+                    };
+                    let expect_init = !is_split && rank == 0;
+                    let expect_handle = !is_split && rank == 0 && (bf16_head.gemm() || with_draft);
+                    assert_eq!(
+                        owner_bytes(BLAS_INITIALIZATION_OWNER),
+                        if expect_init { vec![2 << 20] } else { vec![] },
+                        "{view} {rtx}xRTX rank{rank} {bf16_head:?} draft={with_draft}: BLAS init"
+                    );
+                    assert_eq!(
+                        owner_bytes(CUBLAS_HANDLE_OWNER),
+                        if expect_handle { vec![64 << 20] } else { vec![] },
+                        "{view} {rtx}xRTX rank{rank} {bf16_head:?} draft={with_draft}: cuBLAS handles"
+                    );
+                }
+            }
+        }
+
+        // 2. Direct `QwenMoe::new` solver contract: fail-closed `BlasHead` direction, phase-by-phase
+        //    zero serving BLAS on split views with DFlash2, and preserved RTX vision media BLAS.
+        let model = Model::open_view(dir.path(), view)?;
+        let catalog = input.expert_catalog()?;
+        let kit_handle = super::placement::program_kit(Some(&manifest)).expect("installed kit");
+        let (expert, core) = kit_handle.open(false)?;
+        let experts = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2048, Request::Exact)?;
+        let drafter = MoeDrafter::new(model.geometry(), &parsed_drafter, 16, 16, 188, GqaPlaneKvLayout::Fp8)?;
+        let draft_rows = crate::placement::families::qwen4::moe_plan::draft_head_rows(
+            parsed_drafter.config().block,
+            16,
+        )?;
+        let compact = CompactCore::read(&model, &kit_handle.manifest()?, CorePrefill::EXACT, vec![188], Some(draft_rows))?;
+        let shape = Shape {
+            embedding_home: EmbeddingHome::Device(0),
+            rtx: 1,
+            sparks: 0,
+            onboard: Some(40),
+            mtp: false,
+            mtp_on_sparks: false,
+            live_core: false,
+            graphs: false,
+            prefill_rows: 2048,
+            prefill_waves: 1,
+            decode_rows: 64,
+            separate_prefill_slot: false,
+            context_pin: Some(32_768),
+            sequences: 16,
+            retained_marks: 2,
+            pool_pin: Some(32_768),
+            resident_weight_limit: None,
+            host_cache_bytes: None,
+            mount_mode: Default::default(),
+            kv_format: GqaRowServingLayout::Fp8,
+        };
+        let make_budgets = || {
+            vec![
+                Budget {
+                    id: "host".into(),
+                    locations: vec![Location::HOST, Location::PINNED],
+                    physical_bytes: 256 << 30,
+                    logical_bytes: 256 << 30,
+                    headroom: 26 << 30,
+                    baseline: Baseline::Sampled {
+                        free: 220 << 30,
+                        phase: Phase::Load,
+                        source: "measured host sample".into(),
+                    },
+                },
+                Budget {
+                    id: "rtx0".into(),
+                    locations: vec![Location::coordinator(0)],
+                    physical_bytes: PRO_TOTAL_BYTES,
+                    logical_bytes: PRO_TOTAL_BYTES,
+                    headroom: 0,
+                    baseline: Baseline::Sampled {
+                        free: PRO_TOTAL_BYTES - (1u64 << 30),
+                        phase: Phase::Load,
+                        source: "measured rtx0 pre-weight sample".into(),
+                    },
+                },
+            ]
+        };
+        if is_split {
+            for wrong in [BlasHead::TensorLt, BlasHead::Gemm] {
+                assert!(
+                    QwenMoe::new(&model, &shape, make_budgets(), &expert, &core, vec![0], wrong).is_err(),
+                    "{view} must refuse {wrong:?}"
+                );
+            }
+            let mut plan = QwenMoe::new(&model, &shape, make_budgets(), &expert, &core, vec![0], BlasHead::Native)?
+                .with_exl3_experts(experts.clone())?
+                .with_drafter(drafter.clone())?;
+            plan = plan.with_compact_core(compact.clone().expect("split compact core"))?;
+            let solved = plan.admit()?;
+            for &phase in PhaseOrder::TARGET_THEN_DRAFT.phases() {
+                let items = solved.items_at(Location::coordinator(0), phase)?;
+                assert!(
+                    items.iter().all(|i| !i.group.starts_with(CUBLAS_HANDLE_OWNER)
+                        && !i.group.starts_with(BLAS_INITIALIZATION_OWNER)),
+                    "{view} + DFlash2 without vision must have 0 B serving BLAS at {phase:?}"
+                );
+            }
+            // With RTX0 vision enabled beside compact DFlash2, `qwen4/blas/media` still charges 64 MiB + 2 MiB.
+            let vision = QwenEncoders {
+                candidates: vec![EncoderPlacement {
+                    kind: EncoderKind::Rtx { gpu: 0 },
+                    weights: qwen_vision_weight_bytes(QWEN4_MOE_VISION_OUTPUT_WIDTH),
+                    scratch: qwen_vision_scratch_bytes(
+                        cuteafd_loader_io::media::QWEN_MAX_IMAGE_TOKENS as u64,
+                        QWEN4_MOE_VISION_OUTPUT_WIDTH,
+                    ),
+                    replicas: vec![],
+                    reason: "test".into(),
+                    shortfall: 0,
+                }],
+                media_cache: 0,
+                spark_budgets: vec![],
+            };
+            let with_vision = QwenMoe::new(&model, &shape, make_budgets(), &expert, &core, vec![0], BlasHead::Native)?
+                .with_encoders(vision)
+                .with_exl3_experts(experts)?
+                .with_compact_core(compact.expect("split compact core"))?
+                .with_drafter(drafter)?
+                .admit()?;
+            let ready_items = with_vision.items_at(Location::coordinator(0), Phase::Ready)?;
+            let media_handles: Vec<_> = ready_items
+                .iter()
+                .filter(|i| i.group.starts_with(CUBLAS_HANDLE_OWNER))
+                .map(|i| (i.group.as_str(), i.bytes))
+                .collect();
+            assert_eq!(media_handles.len(), 1, "{view} + vision + DFlash2: {media_handles:?}");
+            assert!(media_handles[0].0.contains("qwen4/blas/media") && media_handles[0].1 == 64 << 20);
+            let media_init: Vec<_> = ready_items
+                .iter()
+                .filter(|i| i.group.starts_with(BLAS_INITIALIZATION_OWNER))
+                .map(|i| i.bytes)
+                .collect();
+            assert_eq!(media_init, vec![2 << 20]);
+        } else {
+            assert!(
+                QwenMoe::new(&model, &shape, make_budgets(), &expert, &core, vec![0], BlasHead::Native).is_err(),
+                "original view must refuse BlasHead::Native"
+            );
+        }
+    }
     Ok(())
 }

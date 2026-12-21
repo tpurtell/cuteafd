@@ -563,4 +563,41 @@ mod tests {
             "prefill_chunk must not reintroduce unconditional `|| start == 0`");
         Ok(())
     }
+
+    /// #1093 / Review #4024 contract: `mod.rs` must derive `QwenMoe`'s `BlasHead` from
+    /// `model.split_core().is_none()` so split/compact MC views (`Qwen4Head::Trellis` /
+    /// `Qwen4Head::BlockFp8`) pass `BlasHead::Native` (matching `engine.rs`'s `bf16_lead_head`
+    /// and `dflash.rs`'s `TargetProjection::Native`) instead of hardcoding `blas_head(true)`.
+    #[test]
+    fn qwen4_moe_runtime_blas_head_matches_split_core_and_target_projection() {
+        let mod_src = include_str!("mod.rs");
+        let moe_fn = mod_src
+            .split("fn with_moe_engine_media_for<T>(")
+            .nth(1)
+            .expect("with_moe_engine_media_for")
+            .split("fn load_moe_owners<'a>(")
+            .next()
+            .expect("with_moe_engine_media_for end");
+        assert!(
+            moe_fn.contains("TargetHead::configured().blas_head(model.split_core().is_none())"),
+            "Qwen4 MoE startup must pass model.split_core().is_none() to TargetHead::blas_head"
+        );
+        assert!(
+            !moe_fn.contains("TargetHead::configured().blas_head(true)"),
+            "Qwen4 MoE startup must not hardcode blas_head(true) across compact/split core views"
+        );
+
+        let dflash_src = include_str!("dflash.rs");
+        let match_head = dflash_src
+            .split("let target_projection = match &engine.weights.head {")
+            .nth(1)
+            .and_then(|s| s.split("};").next())
+            .expect("target_projection match");
+        assert!(
+            match_head.contains("Qwen4Head::Bf16(_) => TargetProjection::Bf16")
+                && match_head.contains("Qwen4Head::Trellis(_) | Qwen4Head::BlockFp8 { .. }")
+                && match_head.contains("TargetProjection::Native"),
+            "Qwen4Dflash::load must select TargetProjection::Bf16 only for Qwen4Head::Bf16 and Native for Trellis/BlockFp8"
+        );
+    }
 }

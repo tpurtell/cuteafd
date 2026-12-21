@@ -392,7 +392,12 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
     let solve_recipe = |spark_engram: bool| -> anyhow::Result<_> {
         use crate::placement::families::qwen4::moe_plan::MoeDrafter;
         let compact = CompactCore::read(&model, &kit.manifest()?, opts.fitq_prefill.core_prefill(), rank_sms.clone(), draft_rows)?;
-        let recipe = QwenMoe::new(&model, &shape, budgets.clone(), &expert, &core, code.clone(), opts.bf16_target_head)?
+        let blas_head = if model.split_core().is_some() {
+            cuteafd_loader_placement::placement::planner::serving::BlasHead::Native
+        } else {
+            opts.bf16_target_head
+        };
+        let recipe = QwenMoe::new(&model, &shape, budgets.clone(), &expert, &core, code.clone(), blas_head)?
             .with_encoders(encoders.clone())
             .with_spark_engram(spark_engram);
         // MC quants: the routed experts are the shared EXL3 executor's owners from the

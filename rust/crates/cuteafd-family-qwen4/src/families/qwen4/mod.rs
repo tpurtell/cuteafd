@@ -2335,7 +2335,7 @@ impl Opened {
                 });
             }
         }
-        let head = crate::shared::target_head::TargetHead::configured().blas_head(true);
+        let head = crate::shared::target_head::TargetHead::configured().blas_head(model.split_core().is_none());
         let encoders = if let Some(enc) = plan.encoder.clone() {
             encoder::QwenEncoders {
                 candidates: vec![enc],

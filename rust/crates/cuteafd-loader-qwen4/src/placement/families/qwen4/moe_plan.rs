@@ -1731,7 +1731,14 @@ impl<'a> QwenMoe<'a> {
         );
         // The Spark service never holds the MTP layer (`service/qwen4_moe.rs::rank_plan`).
         ensure!(!s.mtp_on_sparks, "Qwen4 MoE Spark ranks never hold the MTP experts");
-        ensure!(blas_head.bf16(), "Qwen4 MoE projects its target head in BF16");
+        if model.split_core().is_some() {
+            ensure!(
+                !blas_head.bf16(),
+                "Qwen4 MoE split core views project their target head natively (BlasHead::Native)"
+            );
+        } else {
+            ensure!(blas_head.bf16(), "Qwen4 MoE projects its target head in BF16");
+        }
         ensure!(pending_code.len() == s.rtx, "Qwen4 MoE needs one loaded-code owner per RTX rank");
         let resolved_prefill = prefill_shape(
             s.sparks,
@@ -2274,8 +2281,10 @@ impl<'a> QwenMoe<'a> {
         // contiguous cut. Spark ranks capture no `qwen4_moe.segment` graphs: routed
         // experts run outside replay.
 
-        // Shared Qwen encoder choice (`Variable::Encoder`), coordinator owner0 BF16 head BLAS,
-        // per-candidate vision weights/scratch/BLAS/host-media-cache, and retained-worker `Requires`.
+        // Shared Qwen encoder choice (`Variable::Encoder`), coordinator owner0 serving head BLAS
+        // (BF16 original views only; split/compact views pass `BlasHead::Native` and create no
+        // serving cuBLAS/cuBLASLt pool even with external DFlash2), per-candidate vision
+        // weights/scratch/BLAS/host-media-cache, and retained-worker `Requires`.
         self.encoders.extend(&mut c.variables, &mut c.components, s.rtx, self.blas_head, self.drafter.is_some(), max)?;
         self.encoders.require_spark_worker(&c.variables, &mut c.requires);
 

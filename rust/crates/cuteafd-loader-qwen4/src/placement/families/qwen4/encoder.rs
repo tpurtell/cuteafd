@@ -172,8 +172,8 @@ impl QwenEncoders {
     pub fn extend(&self, variables: &mut Vec<Variable>, components: &mut Vec<Component>, gpus: usize,
         head: cuteafd_loader_placement::placement::planner::serving::BlasHead, external_dflash: bool, maximum_pages: u64) -> Result<(), Refusal> {
         use cuteafd_loader_placement::{placement::planner::Phase, placement::planner::PhaseOrder, placement::planner::serving::blas_components, placement::planner::serving::BlasOwners};
-        if external_dflash && (!(1..=2).contains(&gpus) || !head.bf16()) {
-            return Err(Refusal::InvalidFact("Qwen4 external DFlash2 needs one or two RTX with a BF16 owner0 vocabulary".into()));
+        if external_dflash && !(1..=2).contains(&gpus) {
+            return Err(Refusal::InvalidFact("Qwen4 external DFlash2 needs one or two RTX coordinators".into()));
         }
         let mut blas = Vec::new();
         if head.bf16() {
@@ -184,6 +184,9 @@ impl QwenEncoders {
             blas.push(target.clone());
             // External BF16 DFlash2 primes a retained GEMM vocabulary handle
             // on the same owner0 serving thread, even for a TensorLt target.
+            // Native split/compact target heads (`BlasHead::Native`) launch
+            // through `TargetHead::Launch` (`TargetProjection::Native`) and
+            // create neither cuBLAS nor cuBLASLt backends.
             if external_dflash {
                 blas.push(BlasOwners { name: "Qwen4 MoE external DFlash2 vocabulary".into(),
                     gemm: true, lt: false, lifetime: Lifetime { first: Phase::DraftLoad, last: Phase::Growth },
@@ -330,8 +333,14 @@ mod tests {
     fn external_dflash_blas_is_one_owner0_handle_from_draft_load() -> Result<(), Refusal> {
         use cuteafd_loader_placement::{placement::planner::serving::BLAS_INITIALIZATION_OWNER, placement::planner::serving::CUBLAS_HANDLE_OWNER};
         let order = PhaseOrder::TARGET_THEN_DRAFT;
-        for (head, draft) in [(BlasHead::TensorLt, false), (BlasHead::Gemm, false),
-            (BlasHead::TensorLt, true), (BlasHead::Gemm, true)] {
+        for (head, draft) in [
+            (BlasHead::Native, false),
+            (BlasHead::Native, true),
+            (BlasHead::TensorLt, false),
+            (BlasHead::Gemm, false),
+            (BlasHead::TensorLt, true),
+            (BlasHead::Gemm, true),
+        ] {
             for encoder in [EncoderKind::Off, EncoderKind::Rtx { gpu: 0 }, EncoderKind::Spark { rank: 2 }] {
                 let encoders = QwenEncoders { candidates: vec![EncoderPlacement { kind: encoder.clone(),
                     weights: 1024, scratch: 4096, replicas: vec![], reason: "test".into(), shortfall: 0 }],
@@ -344,8 +353,8 @@ mod tests {
                             && owner.source.starts_with(prefix) && owner.lifetime.contains(phase, order) => Some(owner.bytes),
                         _ => None,
                     }).collect::<Vec<_>>();
-                    let target_live = order.at_or_before(Phase::Warmup, phase);
-                    let draft_live = draft && order.at_or_before(Phase::DraftLoad, phase);
+                    let target_live = head.bf16() && order.at_or_before(Phase::Warmup, phase);
+                    let draft_live = head.bf16() && draft && order.at_or_before(Phase::DraftLoad, phase);
                     let media_rtx = encoder == (EncoderKind::Rtx { gpu: 0 });
                     let serving_handle = (head.gemm() && target_live) || draft_live;
                     let handles = matching(Location::coordinator(0), CUBLAS_HANDLE_OWNER);
@@ -363,15 +372,19 @@ mod tests {
         }
         let encoders = QwenEncoders::default();
         // Two RTX keep the drafter's vocabulary handle on owner 0 beside the head (#551):
-        // the same owners as one RTX, none on owner 1.
-        for head in [BlasHead::TensorLt, BlasHead::Gemm] {
+        // the same owners as one RTX, none on owner 1; Native heads create no serving BLAS owners.
+        for head in [BlasHead::Native, BlasHead::TensorLt, BlasHead::Gemm] {
             let (mut one, mut two) = (Vec::new(), Vec::new());
             encoders.extend(&mut vec![], &mut one, 1, head, true, 16)?;
             encoders.extend(&mut vec![], &mut two, 2, head, true, 16)?;
             assert_eq!(format!("{one:?}"), format!("{two:?}"), "{head:?}");
+            if head == BlasHead::Native {
+                assert!(one.is_empty(), "Native head with external DFlash2 and no vision must add zero BLAS owners");
+            }
         }
+        assert!(encoders.extend(&mut vec![], &mut vec![], 0, BlasHead::Native, true, 16).is_err());
         assert!(encoders.extend(&mut vec![], &mut vec![], 3, BlasHead::TensorLt, true, 16).is_err());
-        assert!(encoders.extend(&mut vec![], &mut vec![], 1, BlasHead::Native, true, 16).is_err());
+        assert!(encoders.extend(&mut vec![], &mut vec![], 3, BlasHead::Native, true, 16).is_err());
         Ok(())
     }
 
