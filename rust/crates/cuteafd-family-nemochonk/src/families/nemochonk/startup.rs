@@ -2376,7 +2376,7 @@ mod tests {
             ModelAdmissionResponse, RuntimeSample, SparkRuntimeDetail, SparkRuntimeInventory,
         };
         use cuteafd_loader_nemochonk::plan::families::nemochonk::tests::{
-            flash_params_json, write_mc_fitqp_snapshot_with_sha,
+            flash_params_json, write_mc_mul1_snapshot_with_sha,
             write_synthetic_nemochonk_sm121_exl3_package,
         };
         use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
@@ -2385,7 +2385,7 @@ mod tests {
 
         let ckpt = tempfile::tempdir()?;
         let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
-        let _ = write_mc_fitqp_snapshot_with_sha(ckpt.path(), &flash_params_json(), None, &sha);
+        let _ = write_mc_mul1_snapshot_with_sha(ckpt.path(), &flash_params_json(), None, &sha);
         let view = CheckpointView::select(ckpt.path(), CoreView::Original)?;
         let input = PlanInput::open_view_with_families(&view, cuteafd_loader_nemochonk::FAMILIES)?;
         let cfg = NemoChonkConfig::from_params(&input.checkpoint().config)?;
@@ -2610,8 +2610,8 @@ mod tests {
     #[test]
     fn exl3_mtp_draft_modules_preload_even_with_zero_onboard() {
         let exl3 = RoutedBackend::Exl3 {
-            codebook: cuteafd_loader_io::Exl3Codebook::Fitq,
-            tiers: vec![1032, 1023],
+            codebook: cuteafd_loader_io::Exl3Codebook::Mul1,
+            tiers: vec![2, 3],
         };
         // Zero trunk onboarding (`onboard_may_run = false`, e.g. RTX_EXPERT_LAYERS=0 with Sparks):
         // trunk EXL3 is skipped, while EXL3 MTP draft modules STILL preload at `decode_rows`.

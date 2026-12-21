@@ -2668,18 +2668,16 @@ fn pixtral_420px_and_1536px_planner_matches_contract_merged_edge() {
     assert_eq!(r1536.encoder.as_ref().unwrap().scratch, pixtral::scratch_bytes(3025, 5632).unwrap());
 }
 
-/// Build a complete, spec-faithful NemoChonk MC FITQp `2.5+3.5` (2.75 bpw) checkpoint with
-/// `cuteafd-mc.json` (`original`, `k8-compact`, `k6-compact`), mixed `q3k2p5` + `q2k3p5` ungated
-/// routed experts with wide `w1` rotation, hybrid `original`/`fp8-compact` MXFP4 MTP experts,
+/// NemoChonk MC MUL1 K2 routed experts with hybrid original/FP8 MXFP4 MTP experts,
 /// compact EXL3 MTP experts, and optional `reply_ref` sidecar.
 #[cfg(any(test, feature = "test-support"))]
-pub fn write_mc_fitqp_snapshot_with_sha(
+pub fn write_mc_mul1_snapshot_with_sha(
     dir: &Path,
     base_params: &Value,
     reply_ref_layers: Option<&[usize]>,
     sha256_hex: &dyn Fn(&[u8]) -> String,
 ) -> NemoChonkConfig {
-    write_mc_fitqp_snapshot_with_mtp_linear(
+    write_mc_mul1_snapshot_with_mtp_linear(
         dir,
         base_params,
         reply_ref_layers,
@@ -2688,10 +2686,10 @@ pub fn write_mc_fitqp_snapshot_with_sha(
     )
 }
 
-/// [`write_mc_fitqp_snapshot_with_sha`] with the MTP envelope `mtp_linear` in a chosen form: plain
+/// [`write_mc_mul1_snapshot_with_sha`] with the MTP envelope `mtp_linear` in a chosen form: plain
 /// BF16 (every package before #1079) or on the core keep-list (trellis in the compact views).
 #[cfg(any(test, feature = "test-support"))]
-pub fn write_mc_fitqp_snapshot_with_mtp_linear(
+pub fn write_mc_mul1_snapshot_with_mtp_linear(
     dir: &Path,
     base_params: &Value,
     reply_ref_layers: Option<&[usize]>,
@@ -2699,47 +2697,16 @@ pub fn write_mc_fitqp_snapshot_with_mtp_linear(
     mtp_linear: crate::families::nemochonk::core::MtpLinear,
 ) -> NemoChonkConfig {
     use std::collections::{BTreeMap, BTreeSet};
-    use cuteafd_loader_io::formats::exl3_storage::{
-        bits_per_weight, trellis_width, Exl3Codebook, FITQ_FORMAT_KEY, FITQ_FORMAT_ROTATION,
-        FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q4K6,
+    use cuteafd_loader_placement::plan::testing::{exl3_manifest, exl3_mul1};
+    let storage_entry = |stem: &str, bits: usize, k: usize, n: usize| {
+        exl3_manifest(&json!({"codebook": "mul1"}), &[(stem.to_owned(), bits, k, n)])
+            ["tensor_storage"][stem].take()
     };
     use cuteafd_loader_placement::plan::checkpoint::mc::{
-        FITQ_FEATURE, MC_MANIFEST, REPLY_REF_FILE, REPLY_REF_METHOD, REPLY_REF_SCHEMA,
+        MC_MANIFEST, REPLY_REF_FILE, REPLY_REF_METHOD, REPLY_REF_SCHEMA,
     };
     use crate::families::nemochonk::core as nemochonk_core;
 
-    // FITQ format 2: every sign record in rows of 128.
-    let fitq_input_rotation = |_: &NemoChonkConfig, _: &str, _: usize| -> usize { 128 };
-    let fitq_module_tensors = |stem: &str, n: usize, k: usize, bits_key: usize, in_rot: usize| -> Vec<Tensor> {
-        vec![
-            t(format!("{stem}.trellis"), "I16", &[k / 16, n / 16, trellis_width(bits_key)]),
-            t(format!("{stem}.suh"), "F16", &[k / in_rot, in_rot]),
-            t(format!("{stem}.svh"), "F16", &[n / 128, 128]),
-            t(format!("{stem}.fitq_srow"), "F16", &[n]),
-            t(format!("{stem}.fitq"), "I32", &[]),
-        ]
-    };
-    let fitq_storage_entry = |stem: &str, bits_key: usize, k: usize, n: usize, in_rot: usize| -> Value {
-        let w = trellis_width(bits_key);
-        let bpw = if w % 16 == 0 {
-            json!(w / 16)
-        } else {
-            json!(bits_per_weight(bits_key))
-        };
-        json!({
-            "quant_format": "exl3",
-            "codebook": Exl3Codebook::Fitq.native_name(bits_key),
-            "bits_per_weight": bpw,
-            "rotation": { "input": in_rot, "output": 128 },
-            "stored_tensors": {
-                format!("{stem}.trellis"): { "torch_dtype": "int16", "shape": [k / 16, n / 16, w] },
-                format!("{stem}.suh"): { "torch_dtype": "float16", "shape": [k / in_rot, in_rot] },
-                format!("{stem}.svh"): { "torch_dtype": "float16", "shape": [n / 128, 128] },
-                format!("{stem}.fitq_srow"): { "torch_dtype": "float16", "shape": [n] },
-                format!("{stem}.fitq"): { "torch_dtype": "int32", "shape": [] }
-            }
-        })
-    };
 
     let mut params = base_params.clone();
     params.as_object_mut().unwrap().remove("quantization");
@@ -2772,31 +2739,28 @@ pub fn write_mc_fitqp_snapshot_with_mtp_linear(
     for &b in &cfg.moe_blocks() {
         let sub = cfg.blocks[b].mixer_sublayer;
         for e in 0..moe.num_experts {
-            let bits_key = if (b + e) % 4 == 0 { FITQ_Q2K3P5 } else { FITQ_Q3K2P5 };
+            let bits_key = 2;
             let w1 = format!("layers.{sub}.experts.{e}.w1");
-            let w1_rot = fitq_input_rotation(&cfg, &w1, moe.expert_latent_dim);
-            shared_tensors.extend(fitq_module_tensors(
+            shared_tensors.extend(exl3_mul1(
                 &w1,
                 moe.expert_hidden_dim,
                 moe.expert_latent_dim,
                 bits_key,
-                w1_rot,
             ));
             shared_storage.insert(
                 w1.clone(),
-                fitq_storage_entry(&w1, bits_key, moe.expert_latent_dim, moe.expert_hidden_dim, w1_rot),
+                storage_entry(&w1, bits_key, moe.expert_latent_dim, moe.expert_hidden_dim),
             );
             let w2 = format!("layers.{sub}.experts.{e}.w2");
-            shared_tensors.extend(fitq_module_tensors(
+            shared_tensors.extend(exl3_mul1(
                 &w2,
                 moe.expert_latent_dim,
                 moe.expert_hidden_dim,
                 bits_key,
-                128,
             ));
             shared_storage.insert(
                 w2.clone(),
-                fitq_storage_entry(&w2, bits_key, moe.expert_hidden_dim, moe.expert_latent_dim, 128),
+                storage_entry(&w2, bits_key, moe.expert_hidden_dim, moe.expert_latent_dim),
             );
         }
     }
@@ -2814,31 +2778,28 @@ pub fn write_mc_fitqp_snapshot_with_mtp_linear(
     let mut compact_mtp_storage = serde_json::Map::new();
     if cfg.mtp.as_ref().is_some_and(|m| m.is_moe) {
         for e in 0..moe.num_experts {
-            let bits_key = if e % 4 == 0 { FITQ_Q2K3P5 } else { FITQ_Q3K2P5 };
+            let bits_key = 2;
             let w1 = format!("mtp_layers.0.experts.{e}.w1");
-            let w1_rot = fitq_input_rotation(&cfg, &w1, moe.expert_latent_dim);
-            compact_mtp_experts.extend(fitq_module_tensors(
+            compact_mtp_experts.extend(exl3_mul1(
                 &w1,
                 moe.expert_hidden_dim,
                 moe.expert_latent_dim,
                 bits_key,
-                w1_rot,
             ));
             compact_mtp_storage.insert(
                 w1.clone(),
-                fitq_storage_entry(&w1, bits_key, moe.expert_latent_dim, moe.expert_hidden_dim, w1_rot),
+                storage_entry(&w1, bits_key, moe.expert_latent_dim, moe.expert_hidden_dim),
             );
             let w2 = format!("mtp_layers.0.experts.{e}.w2");
-            compact_mtp_experts.extend(fitq_module_tensors(
+            compact_mtp_experts.extend(exl3_mul1(
                 &w2,
                 moe.expert_latent_dim,
                 moe.expert_hidden_dim,
                 bits_key,
-                128,
             ));
             compact_mtp_storage.insert(
                 w2.clone(),
-                fitq_storage_entry(&w2, bits_key, moe.expert_hidden_dim, moe.expert_latent_dim, 128),
+                storage_entry(&w2, bits_key, moe.expert_hidden_dim, moe.expert_latent_dim),
             );
         }
         write_safetensors(&dir.join("compact-mtp-experts.safetensors"), &compact_mtp_experts);
@@ -2848,7 +2809,7 @@ pub fn write_mc_fitqp_snapshot_with_mtp_linear(
     for (view, core_bits, core_key, suffix) in [
         ("original", 16usize, 0usize, ""),
         ("k8-compact", 8usize, 8usize, ".k8"),
-        ("k6-compact", 6usize, FITQ_Q4K6, ".k6"),
+        ("k6-compact", 6usize, 6, ".k6"),
     ] {
         let index_name = format!("model{suffix}.safetensors.index.json");
         let config_name = format!("config{suffix}.json");
@@ -2877,15 +2838,14 @@ pub fn write_mc_fitqp_snapshot_with_mtp_linear(
         } else {
             for (name, shape) in &keep_list {
                 let stem = name.strip_suffix(".weight").unwrap();
-                let in_rot = fitq_input_rotation(&cfg, stem, shape[1]);
-                for tensor in fitq_module_tensors(stem, shape[0], shape[1], core_key, in_rot) {
+                for tensor in exl3_mul1(stem, shape[0], shape[1], core_key) {
                     core_names.push(tensor.0.clone());
                     weight_map.insert(tensor.0.clone(), core_shard.clone());
                     core_tensors.push(tensor);
                 }
                 storage.insert(
                     stem.to_owned(),
-                    fitq_storage_entry(stem, core_key, shape[1], shape[0], in_rot),
+                    storage_entry(stem, core_key, shape[1], shape[0]),
                 );
             }
             for mtp_t in &compact_mtp_experts {
@@ -2901,9 +2861,8 @@ pub fn write_mc_fitqp_snapshot_with_mtp_linear(
             "format": "exl3",
             "checkpoint_format": "exl3",
             "method": "exl3",
-            "codebook": "fitq",
-            FITQ_FORMAT_KEY: FITQ_FORMAT_ROTATION,
-            "bits": 2.5,
+            "codebook": "mul1",
+            "bits": 2,
             "desc_act": false,
             "group_size": -1,
             "out_scales": "auto",
@@ -2951,7 +2910,7 @@ pub fn write_mc_fitqp_snapshot_with_mtp_linear(
 
     let mut mc_doc = json!({
         "schema": "cuteafd-mc-v1",
-        "required_features": [FITQ_FEATURE],
+        "exl3_codebook": {"name": "mul1", "multiplier": 0x83DC_D12Du64},
         "source": {
             "repo": "mistralai/NemoChonk-Flash-422B-A24B-Preview",
             "revision": "418b84aa0a1f4c912fe220f544f515a44b259389"
@@ -3003,7 +2962,7 @@ pub fn write_mc_fitqp_snapshot_with_mtp_linear(
     cfg
 }
 
-/// Write a synthetic SM121 NemoChonk EXL3/FITQ package (`exl3-<family>-k<tiers>-fitq/<layout>/m<cap>/v41_exl3.json`)
+/// Write a synthetic SM121 NemoChonk MUL1 package
 /// beside an empty synthetic `PROGRAMS.json`.
 /// Returns `(programs_json_path, package_root_dir)`.
 #[cfg(any(test, feature = "test-support"))]
@@ -3014,7 +2973,7 @@ pub fn write_synthetic_nemochonk_sm121_exl3_package(
     sparks: usize,
     compact: bool,
 ) -> (std::path::PathBuf, std::path::PathBuf) {
-    write_synthetic_nemochonk_sm121_exl3_package_with_srow(kit_root, cfg, tiers, sparks, compact, 2)
+    write_synthetic_nemochonk_sm121_exl3_package_with_srow(kit_root, cfg, tiers, sparks, compact, None)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -3024,12 +2983,13 @@ pub fn write_synthetic_nemochonk_sm121_exl3_package_with_srow(
     tiers: &[usize],
     sparks: usize,
     compact: bool,
-    fitq_srow_bytes: u64,
+    fitq_srow_bytes: Option<u64>,
 ) -> (std::path::PathBuf, std::path::PathBuf) {
     let geometry = crate::placement::families::nemochonk::geometry(cfg);
     let family = geometry.family().expect("NemoChonk geometry family");
     let tag = cuteafd_loader_io::formats::exl3_storage::tier_tag(tiers);
-    let stem = format!("exl3-{family}-k{tag}-fitq");
+    let codebook = if fitq_srow_bytes.is_some() { "fitq" } else { "mul1" };
+    let stem = format!("exl3-{family}-k{tag}-{codebook}");
     let share = kit_root.join("share");
     let pkg_root = share.join("exl3").join(&stem);
     std::fs::create_dir_all(&share).unwrap();
@@ -3045,7 +3005,7 @@ pub fn write_synthetic_nemochonk_sm121_exl3_package_with_srow(
     let experts = cfg.moe.num_experts;
     let topk = cfg.moe.num_experts_per_tok;
     let width = inter / sparks;
-    assert_eq!(inter % sparks, 0, "synthetic even FITQ Spark split");
+    assert_eq!(inter % sparks, 0, "synthetic even EXL3 Spark split");
 
     for rank in 0..sparks {
         let layout = if compact {
@@ -3072,8 +3032,7 @@ pub fn write_synthetic_nemochonk_sm121_exl3_package_with_srow(
                 "output_dtype": "bf16",
                 "input_format": "bf16",
                 "activation": "clamped_relu2",
-                "codebook": "fitq",
-                "fitq_srow_bytes": fitq_srow_bytes,
+                "codebook": codebook,
                 "bits": tiers,
                 "swiglu_limit": 16.0,
                 "sparkinfer_revision": "test",
@@ -3149,7 +3108,10 @@ pub fn write_synthetic_nemochonk_sm121_exl3_package_with_srow(
                     }
                 }
             });
-            if fitq_srow_bytes == 4 {
+            if let Some(bytes) = fitq_srow_bytes {
+                manifest["fitq_srow_bytes"] = json!(bytes);
+            }
+            if fitq_srow_bytes == Some(4) {
                 manifest["fitq2_routed_layout"] = json!("option_c_input_major");
             }
             std::fs::write(
@@ -3163,12 +3125,12 @@ pub fn write_synthetic_nemochonk_sm121_exl3_package_with_srow(
 }
 
 #[cfg(test)]
-mod mc_fitqp_tests {
+mod mc_mul1_tests {
     use super::*;
     use std::collections::BTreeMap;
 
     use cuteafd_core::spark_reply::SparkReplyFormats;
-    use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_Q2K3P5, FITQ_Q3K2P5};
+    use cuteafd_loader_io::Exl3Codebook;
     use cuteafd_loader_placement::plan::fitq_prefill;
     use sha2::{Digest, Sha256};
 
@@ -3176,19 +3138,19 @@ mod mc_fitqp_tests {
     use crate::placement::families::nemochonk as recipe;
     use cuteafd_loader_plan::plan::PlanInput;
 
-    fn write_mc_fitqp_snapshot(
+    fn write_mc_mul1_snapshot(
         dir: &Path,
         base_params: &Value,
         reply_ref_layers: Option<&[usize]>,
     ) -> NemoChonkConfig {
         let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
-        write_mc_fitqp_snapshot_with_sha(dir, base_params, reply_ref_layers, &sha)
+        write_mc_mul1_snapshot_with_sha(dir, base_params, reply_ref_layers, &sha)
     }
 
     #[test]
     fn spark_exl3_bf16_owners_use_shared_singleton_package_computation_and_fail_closed() {
         let ckpt = tempfile::tempdir().unwrap();
-        let flash_cfg = write_mc_fitqp_snapshot(ckpt.path(), &flash_params_json(), None);
+        let flash_cfg = write_mc_mul1_snapshot(ckpt.path(), &flash_params_json(), None);
         let view = CheckpointView::select(ckpt.path(), CoreView::Original).unwrap();
         let input = PlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
         let catalog = input.expert_catalog().unwrap();
@@ -3198,7 +3160,7 @@ mod mc_fitqp_tests {
             write_synthetic_nemochonk_sm121_exl3_package(kit.path(), &flash_cfg, tiers, 2, false);
 
         let backend = RoutedBackend::Exl3 {
-            codebook: Exl3Codebook::Fitq,
+            codebook: Exl3Codebook::Mul1,
             tiers: tiers.to_vec(),
         };
         recipe::check_spark_reply_backend(&flash_cfg, &backend, SparkReplyFormats::default()).unwrap();
@@ -3324,11 +3286,11 @@ mod mc_fitqp_tests {
     }
 
     #[test]
-    fn mc_fitqp_k2p5_3p5_four_views_open_plan_and_exact_memory_admission() {
+    fn mc_mul1_k2_four_views_open_plan_and_exact_memory_admission() {
         let dir = tempfile::tempdir().unwrap();
         let flash_cfg = NemoChonkConfig::from_params(&flash_params_json()).unwrap();
         let moe_blocks = flash_cfg.moe_blocks();
-        let _cfg = write_mc_fitqp_snapshot(dir.path(), &flash_params_json(), Some(&moe_blocks));
+        let _cfg = write_mc_mul1_snapshot(dir.path(), &flash_params_json(), Some(&moe_blocks));
 
         let mut core_bytes_by_view = BTreeMap::new();
         for (view_mode, expected_core_mode, expected_draft_stages) in [
@@ -3342,10 +3304,10 @@ mod mc_fitqp_tests {
             let input = BudgetedPlanInput::open_view_with_families(&view, crate::FAMILIES)
                 .unwrap_or_else(|e| panic!("open {view_mode:?}: {e:#}"));
 
-            let catalog = input.expert_catalog().expect("EXL3 FITQp catalog");
+            let catalog = input.expert_catalog().expect("EXL3 MUL1 catalog");
             let exl3 = catalog.exl3().expect("EXL3 manifest");
-            assert_eq!(exl3.codebook(), Exl3Codebook::Fitq);
-            assert_eq!(exl3.decoder_tiers(), &[FITQ_Q3K2P5, FITQ_Q2K3P5]);
+            assert_eq!(exl3.codebook(), Exl3Codebook::Mul1);
+            assert_eq!(exl3.decoder_tiers(), &[2, 3]);
             assert_eq!(catalog.routed_experts().draft_stages, expected_draft_stages);
 
             // Verify CoreNumericsMode resolution.
@@ -3354,7 +3316,7 @@ mod mc_fitqp_tests {
                 expected_core_mode
             );
 
-            // Full-scale Flash MC FITQp 2.75 bpw fits 1x RTX + 2 Sparks on all 4 views with
+            // Full-scale Flash MC MUL1 K2 fits 1x RTX + 2 Sparks on all 4 views with
             // exact owner accounting (`other_bytes == 0`), both with MTP on and SPECULATOR=off!
             for mtp_on in [true, false] {
                 let mut opts = plan_options(1, 2, 16, 64);
@@ -3386,7 +3348,7 @@ mod mc_fitqp_tests {
                     "{label} must fit 1xRTX+2Sparks: hints={:?}",
                     report.hints
                 );
-                // Ungated FITQ routed package is not yet exported in PROGRAMS.json (SparkInfer #923),
+                // Ungated MUL1 routed package is not yet exported in PROGRAMS.json (SparkInfer #923),
                 // so native_serving_admitted stays fail-closed false until exported.
                 assert!(
                     !report.native_serving_admitted,
@@ -3427,16 +3389,6 @@ mod mc_fitqp_tests {
                 }
             }
 
-            // Uneven Spark world (3 Sparks) must fail closed for FITQ (`UnevenFitq`).
-            let mut uneven = plan_options(1, 3, 16, 64);
-            uneven.vision = MediaMode::Off;
-            uneven.layout.as_mut().unwrap().decode_graphs = false;
-            uneven.layout.as_mut().unwrap().host_cache_bytes = Some(0);
-            let uneven_report = input.plan_with_cpu_limit(&uneven, CPU_30S).unwrap();
-            assert!(
-                !uneven_report.placement_supported,
-                "uneven 3-Spark FITQ world must be refused on {view_mode:?}"
-            );
         }
 
         // Strict core footprint ordering: k6-compact < k8-compact < fp8-compact < original!
@@ -3445,7 +3397,7 @@ mod mc_fitqp_tests {
         let k8 = core_bytes_by_view["k8-compact"];
         let k6 = core_bytes_by_view["k6-compact"];
         eprintln!(
-            "MC FITQp 2.5+3.5 trunk core arena bytes: original={orig} ({:.2} GiB), fp8-compact={fp8} ({:.2} GiB), k8-compact={k8} ({:.2} GiB), k6-compact={k6} ({:.2} GiB)",
+            "MC MUL1 K2 trunk core arena bytes: original={orig} ({:.2} GiB), fp8-compact={fp8} ({:.2} GiB), k8-compact={k8} ({:.2} GiB), k6-compact={k6} ({:.2} GiB)",
             orig as f64 / GIB,
             fp8 as f64 / GIB,
             k8 as f64 / GIB,
@@ -3459,19 +3411,19 @@ mod mc_fitqp_tests {
 
     #[test]
     fn spark_a16_auto_and_forced_a8_refusal_contract_31367() {
-        let fitqp = RoutedBackend::Exl3 {
-            codebook: Exl3Codebook::Fitq,
-            tiers: vec![FITQ_Q3K2P5, FITQ_Q2K3P5],
+        let mul1 = RoutedBackend::Exl3 {
+            codebook: Exl3Codebook::Mul1,
+            tiers: vec![2, 3],
         };
         assert_eq!(
-            recipe::check_exl3_prefill(fitq_prefill::Request::Auto, &fitqp).unwrap(),
+            recipe::check_exl3_prefill(fitq_prefill::Request::Auto, &mul1).unwrap(),
             fitq_prefill::Policy::Exact
         );
         assert_eq!(
-            recipe::check_exl3_prefill(fitq_prefill::Request::Exact, &fitqp).unwrap(),
+            recipe::check_exl3_prefill(fitq_prefill::Request::Exact, &mul1).unwrap(),
             fitq_prefill::Policy::Exact
         );
-        let err = recipe::check_exl3_prefill(fitq_prefill::Request::Int8, &fitqp).unwrap_err();
+        let err = recipe::check_exl3_prefill(fitq_prefill::Request::Int8, &mul1).unwrap_err();
         assert!(
             err.to_string().contains("int8") || err.to_string().contains("A8"),
             "unexpected forced-A8 refusal message: {err}"
@@ -3480,7 +3432,7 @@ mod mc_fitqp_tests {
         // Also check through full BudgetedPlanInput with `--exl3-prefill int8`.
         let dir = tempfile::tempdir().unwrap();
         let flash_cfg = NemoChonkConfig::from_params(&flash_params_json()).unwrap();
-        let _ = write_mc_fitqp_snapshot(dir.path(), &flash_params_json(), Some(&flash_cfg.moe_blocks()));
+        let _ = write_mc_mul1_snapshot(dir.path(), &flash_params_json(), Some(&flash_cfg.moe_blocks()));
         let view = CheckpointView::select(dir.path(), CoreView::K6Compact).unwrap();
         let input = BudgetedPlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
         let mut opts = plan_options(1, 2, 16, 64);
@@ -3493,7 +3445,7 @@ mod mc_fitqp_tests {
         let report = input.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
         assert!(
             !report.native_serving_admitted && !report.placement_supported,
-            "EXL3_PREFILL=int8 must be refused on NemoChonk FITQp 2.5+3.5: hints={:?}",
+            "EXL3_PREFILL=int8 must be refused on NemoChonk MUL1 K2: hints={:?}",
             report.hints
         );
     }
@@ -3508,7 +3460,7 @@ mod mc_fitqp_tests {
 
         // 1. Valid decoder block_idx keying (0..51, excluding MTP) succeeds end-to-end.
         let ok_dir = tempfile::tempdir().unwrap();
-        write_mc_fitqp_snapshot(ok_dir.path(), &flash_params_json(), Some(&moe_blocks));
+        write_mc_mul1_snapshot(ok_dir.path(), &flash_params_json(), Some(&moe_blocks));
         let view = CheckpointView::select(ok_dir.path(), CoreView::Original).unwrap();
         let rr = view.reply_ref().expect("reply_ref manifest entry");
         let entries = reply_ref::validate_sidecar_headers(&flash_cfg, rr, ok_dir.path()).unwrap();
@@ -3526,7 +3478,7 @@ mod mc_fitqp_tests {
             .map(|&b| flash_cfg.blocks[b].mixer_sublayer)
             .collect();
         let bad_sub_dir = tempfile::tempdir().unwrap();
-        write_mc_fitqp_snapshot(bad_sub_dir.path(), &flash_params_json(), Some(&sublayers));
+        write_mc_mul1_snapshot(bad_sub_dir.path(), &flash_params_json(), Some(&sublayers));
         let bad_sub_view = CheckpointView::select(bad_sub_dir.path(), CoreView::Original).unwrap();
         let bad_sub_cp = Checkpoint::open_view(&bad_sub_view).unwrap();
         let err = NEMOCHONK
@@ -3542,7 +3494,7 @@ mod mc_fitqp_tests {
         let mut with_mtp = moe_blocks.clone();
         with_mtp.push(flash_cfg.blocks.len());
         let bad_mtp_dir = tempfile::tempdir().unwrap();
-        write_mc_fitqp_snapshot(bad_mtp_dir.path(), &flash_params_json(), Some(&with_mtp));
+        write_mc_mul1_snapshot(bad_mtp_dir.path(), &flash_params_json(), Some(&with_mtp));
         let bad_mtp_view = CheckpointView::select(bad_mtp_dir.path(), CoreView::Original).unwrap();
         let bad_mtp_cp = Checkpoint::open_view(&bad_mtp_view).unwrap();
         let mtp_err = NEMOCHONK
@@ -5256,7 +5208,7 @@ mod fitq2_native_tests {
             tiers,
             2,
             false,
-            4,
+            Some(4),
         );
         let (plan_with_pkg, _) =
             solve_fitq2_contract(&flash_cfg, &flash_view, 1, 2, true, Some(programs_f32.clone()))
@@ -5281,7 +5233,7 @@ mod fitq2_native_tests {
             tiers,
             2,
             false,
-            2,
+            Some(2),
         );
         let execs = recipe::spark_executions_for(
             &flash_cfg,
@@ -7653,13 +7605,13 @@ mod fitq2_native_tests {
         let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
         for form in [MtpLinear::Bf16, MtpLinear::Quantized] {
             let dir = tempfile::tempdir().unwrap();
-            let cfg = write_mc_fitqp_snapshot_with_mtp_linear(dir.path(), &flash_params_json(), None, &sha, form);
+            let cfg = write_mc_mul1_snapshot_with_mtp_linear(dir.path(), &flash_params_json(), None, &sha, form);
             for view_mode in [CoreView::K8Compact, CoreView::K6Compact] {
                 let view = CheckpointView::select(dir.path(), view_mode).unwrap();
                 let checkpoint = Checkpoint::open_view(&view).unwrap();
                 assert_eq!(MtpLinear::in_trellis_view(&checkpoint).unwrap(), form, "{view_mode:?}");
                 let codebook = cuteafd_loader_placement::plan::fitq_prefill::declared_codebook(&checkpoint.config)
-                    .expect("FITQ MC codebook");
+                    .expect("MUL1 MC codebook");
                 let projections = nemochonk_core::compact_projections(&cfg, &checkpoint, true, codebook, 1)
                     .unwrap_or_else(|e| panic!("{form:?} {view_mode:?}: {e:#}"));
                 assert_eq!(projections.contains_key("mtp_linear"), form.quantized(), "{form:?} {view_mode:?}");

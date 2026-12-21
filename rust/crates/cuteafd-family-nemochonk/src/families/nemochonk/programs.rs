@@ -1389,7 +1389,7 @@ mod tests {
     fn block_fp8_inventory_matches_bound_program_names_across_capacities() -> Result<()> {
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
         use cuteafd_loader_nemochonk::plan::families::nemochonk::tests::{
-            flash_params_json, write_mc_fitqp_snapshot_with_sha,
+            flash_params_json, write_mc_mul1_snapshot_with_sha,
         };
         use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
         use serde_json::json;
@@ -1397,7 +1397,7 @@ mod tests {
 
         let dir = tempfile::tempdir()?;
         let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
-        let cfg = write_mc_fitqp_snapshot_with_sha(dir.path(), &flash_params_json(), None, &sha);
+        let cfg = write_mc_mul1_snapshot_with_sha(dir.path(), &flash_params_json(), None, &sha);
         let view = CheckpointView::select(dir.path(), CoreView::Fp8Compact)?;
         let checkpoint = Checkpoint::open_view(&view)?;
         let fp8_map = core::fp8_projections(&cfg, &checkpoint, true)?;
@@ -1458,8 +1458,8 @@ mod tests {
         ])?
         .args;
         let routed_backend = cuteafd_loader_nemochonk::families::nemochonk::weights::RoutedBackend::Exl3 {
-            codebook: cuteafd_loader_io::Exl3Codebook::Fitq,
-            tiers: vec![1032, 1023],
+            codebook: cuteafd_loader_io::Exl3Codebook::Mul1,
+            tiers: vec![2, 3],
         };
         for (unit_rows, decode_rows, expected_prefill_cap, expected_decode_cap) in [
             (64u64, 64usize, 64usize, 64usize),
@@ -1552,7 +1552,7 @@ mod tests {
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
         use cuteafd_loader_nemochonk::families::nemochonk::core::MtpLinear;
         use cuteafd_loader_nemochonk::plan::families::nemochonk::tests::{
-            flash_params_json, write_mc_fitqp_snapshot_with_mtp_linear,
+            flash_params_json, write_mc_mul1_snapshot_with_mtp_linear,
         };
         use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
         use serde_json::json;
@@ -1560,8 +1560,8 @@ mod tests {
 
         let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
         let routed_backend = cuteafd_loader_nemochonk::families::nemochonk::weights::RoutedBackend::Exl3 {
-            codebook: cuteafd_loader_io::Exl3Codebook::Fitq,
-            tiers: vec![1032, 1023],
+            codebook: cuteafd_loader_io::Exl3Codebook::Mul1,
+            tiers: vec![2, 3],
         };
         let base_args =
             Cli::try_parse_from([
@@ -1571,7 +1571,7 @@ mod tests {
             .args;
         for form in [MtpLinear::Bf16, MtpLinear::Quantized] {
             let dir = tempfile::tempdir()?;
-            let cfg = write_mc_fitqp_snapshot_with_mtp_linear(dir.path(), &flash_params_json(), None, &sha, form);
+            let cfg = write_mc_mul1_snapshot_with_mtp_linear(dir.path(), &flash_params_json(), None, &sha, form);
             let view = CheckpointView::select(dir.path(), CoreView::Fp8Compact)?;
             let checkpoint = Checkpoint::open_view(&view)?;
             assert_eq!(MtpLinear::in_fp8_view(&checkpoint)?, form);

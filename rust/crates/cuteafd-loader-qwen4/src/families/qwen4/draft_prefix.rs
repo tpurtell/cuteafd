@@ -530,7 +530,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let home = root.path().join("hf");
         let mut seen = Vec::new();
-        for codebook in ["mcg", "fitq"] {
+        for codebook in ["mcg", "mul1"] {
             let snapshot = cached_mc_target(&home, codebook)?;
             for view in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact] {
                 let id = mc_target_identity(&home, &snapshot, view)?;
@@ -543,7 +543,7 @@ mod tests {
             }
         }
         // Re-pointing one shard at another published blob changes the identity.
-        let snapshot = home.join("hub/models--org--Qwen4-35B-A3B-fitq-K4-MC/snapshots")
+        let snapshot = home.join("hub/models--org--Qwen4-35B-A3B-mul1-K4-MC/snapshots")
             .join("a2e24cd3cd95bc9d732c015948a6495860947d7d");
         let before = mc_target_identity(&home, &snapshot, CoreView::K6Compact)?;
         let shard = snapshot.join("core.k6.safetensors");
@@ -672,7 +672,7 @@ mod tests {
         let parsed = ParsedDrafter::read(&cuteafd_loader_io::model_cache_dir(&home, MODEL_ID).join("snapshots").join(REVISION))?;
         let rule = WarmMarkRule { lanes: 4, entries: 32, budget_bytes: 2048 << 20, host: false, explicit_slots: None };
         let mut seen = Vec::new();
-        for repo in ["MCG-K4-MC", "MUL1-K4-MC", "FITQ-K4-MC"] {
+        for repo in ["MCG-K4-MC", "MUL1-K4-MC"] {
             let cache = cuteafd_loader_io::model_cache_dir(&home, &format!("wrldsuksgo2mars/Qwen4-35B-A3B-{repo}"));
             let snapshot = cache.join("snapshots").join(fs::read_to_string(cache.join("refs/main"))?.trim());
             for view in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact] {

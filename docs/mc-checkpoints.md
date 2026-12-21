@@ -105,19 +105,9 @@ Readers ignore unknown fields in the manifest, source and variants, logging thei
 names at debug level. Writers and publication validators accept only defined
 fields. Metadata that changes how weights are read must be named in the optional
 top-level `required_features` array of strings (omitted means empty); an engine
-refuses a checkpoint requiring a feature it does not support. Defined features
-(`cuteafd-loader` `plan/checkpoint/`): `exl3-codebook-fitq` (MC-FITQ packages:
-FITQ markers hold each module's code id (its width, or 1000 + 10v + K where two codes
-share a width, named in the storage map) and every module stores a `fitq_srow` row
-scale) and `exlr8-pmul1x-f16-k1p5` (EXLR8 pmul routed-expert codec). Breaking changes to known fields require a schema bump.
-
-Every FITQ package declares `"fitq_format": 2` or `3` in
-`quantization_config` and in each view's quantization metadata; the two must agree. Format 3 stores every
-`fitq_srow` as F32 `[N]` (FITQ 2.0's FP32 row scale; MCQ writes format 3), format 2 as F16 `[N]`. Both store every
-`suh` as `[K / 128, 128]` and `svh` as `[N / 128, 128]`: inputs and outputs rotate in blocks of 128, and the
-matrix's `tensor_storage` entry repeats this as `"rotation": {"input": 128, "output": 128}`. Format 1.0 (no key,
-flat sign vectors) is retired (#874): an engine refuses a FITQ package without the key, flat FITQ signs and other
-values. A FITQ input or output rotation other than 128 is refused as a technical limit of CuteAFD.
+refuses a checkpoint requiring a feature it does not support. The supported feature is
+`exlr8-pmul1x-f16-k1p5` (EXLR8 pmul routed-expert codec). Breaking changes to known
+fields require a schema bump. FITQ 2.0 uses a standalone checkpoint. MC-FITQ is unsupported.
 
 The optional top-level `exl3_codebook` object records the uniform EXL3
 codebook used by a direct MC package. Its fields are `name` and `multiplier`.

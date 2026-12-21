@@ -99,6 +99,12 @@ pub struct SelectedConfig {
     pub exlr8_v4_manifest: Option<crate::plan::exlr8::v4::V4ManifestIdentity>,
 }
 
+fn check_mc_quantization(name: &str, quant: &Value) -> Result<()> {
+    ensure!(quant["codebook"] != "fitq" && quant.get("fitq_format").is_none(),
+        "{name}: MC-FITQ is unsupported; use a standalone FITQ 2.0 checkpoint");
+    Ok(())
+}
+
 fn read_selected_config(
     snapshot: &Path,
     mode: CoreView,
@@ -127,6 +133,11 @@ fn read_selected_config(
         anyhow::bail!(
             "CORE_VIEW={mode} requires {MC_MANIFEST}; no compact view exists in a plain checkpoint"
         );
+    }
+    if variant.is_some() {
+        for quant in [&config["quantization_config"], &config["text_config"]["quantization_config"]] {
+            check_mc_quantization(&config_name, quant)?;
+        }
     }
     if let Some(text) = config.pointer("/text_config/quantization_config") {
         let top = &config["quantization_config"];
@@ -317,6 +328,9 @@ impl CheckpointView {
             let value = if name == config_name { config.clone() } else {
                 cuteafd_loader_io::formats::exl3_storage::parse_storage_metadata(&path, &bytes, None)?
             };
+            if variant.is_some() && name != config_name {
+                check_mc_quantization(name, &value)?;
+            }
             check_references(&value, &allowed_quant, &index_name)?;
             bind(name, &bytes);
             if name != config_name && quantize_config.is_none() { quantize_config = Some(Arc::new(value)); }

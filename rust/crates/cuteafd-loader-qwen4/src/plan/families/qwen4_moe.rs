@@ -1,7 +1,7 @@
 //! Qwen4-35B-A3B (qwen4_moe): the hybrid Qwen backbone (Gated DeltaNet with a QSA
 //! full-attention layer every fourth, hyper-connections, PLE) with 256 per-expert routed
 //! experts top-8: the official FP8 release (unit-major `qwen4moe:fp8` W8A8), or an MC EXL3
-//! quant (MCG, MUL1 or FITQ routed experts on the shared
+//! quant (MCG or MUL1 routed experts on the shared
 //! EXL3 executor) with a BF16 original or K8/K6 compact trellis core view (#610, #619, #631), or the
 //! original BF16 keep-list converted to block FP8 at load (fp8-compact, #613). Placement
 //! is the shared `QwenMoe` recipe. A layout without a hardware result serves and warns (`measured`).
@@ -174,7 +174,7 @@ impl Family for Qwen4Moe {
                 "hyper-connections {} (low rank {}), indexer budget {}; routed experts {}",
                 cfg.hc_count, cfg.hc_lowrank, cfg.index_budget, match publication {
                     Publication::Fp8 => format!("{PACKAGE} (per-expert E4M3 with FP32 128x128 scales, W8A8)"),
-                    Publication::Exl3 => "MC EXL3 K2/K3/K4/K5 or FITQ (exl3-qwen4moe packages, BF16 token rows)".into(),
+                    Publication::Exl3 => "MC EXL3 K2/K3/K4/K5 (exl3-qwen4moe packages, BF16 token rows)".into(),
                     Publication::Fitq2 => "native FITQ 2.0 (fitq_manifest.json, single fq6 core, rot_in=rot_out=128, FP32 row scales)".into(),
                 }
             )],
@@ -199,7 +199,7 @@ impl Family for Qwen4Moe {
                 "256 experts top-8 (hidden 2048, intermediate 512, SiLU unclamped) outside the official FP8 or \
                     MC EXL3 storage".to_string(),
                 format!("{PACKAGE} runs per-expert E4M3 with FP32 128x128 scales as W8A8 rank units; MC quants \
-                    run per-expert EXL3 MCG, MUL1 or FITQ on the \
+                    run per-expert EXL3 MCG or MUL1 on the \
                     exl3-qwen4moe packages.")
             ),
             Component::Speculator | Component::SpeculatorExpert => (

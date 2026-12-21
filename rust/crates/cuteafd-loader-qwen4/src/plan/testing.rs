@@ -127,7 +127,7 @@ pub fn write_qwen4_moe_fixture(
 
 
 // Both the local inventory and the shared MC view writer determine the cached
-// headers. In particular, FITQ storage changes can leave codebook and bits intact.
+// headers. Storage changes can leave codebook and bits intact.
 fn qwen4_moe_mc_template(dir: &Path, key: &str, build: impl FnOnce(&Path)) {
     const SOURCE: &str = concat!(
         include_str!("testing.rs"),
@@ -142,7 +142,7 @@ fn qwen4_moe_mc_template(dir: &Path, key: &str, build: impl FnOnce(&Path)) {
 #[test]
 fn qwen4_moe_mc_template_skips_legacy_headers_and_reuses_the_replacement() {
     let dir = tempfile::tempdir().unwrap();
-    let key = "qwen4-moe-mc-fitq-cache-test";
+    let key = "qwen4-moe-mc-cache-test";
     cuteafd_loader_placement::plan::testing::header_templates::snapshot(dir.path(), key, |root| {
         fs::write(root.join("marker"), "legacy").unwrap();
     });
@@ -178,44 +178,14 @@ pub fn write_qwen4_moe_mc_snapshot_with_drafter(dir: &Path, codebook: &'static s
 }
 
 
-/// Complete synthetic MC Qwen4-35B-A3B FITQ snapshot with arbitrary routed tier pair
-/// (`tiers[0] == tiers[1]` for a flat single-tier checkpoint, `tiers[0] != tiers[1]` for a
-/// 50/50 split across experts), explicit declared `bits` (including quarter-step mixed rates),
-/// and `fitq_format` (`2` for FP16 row scales, `3` for FP32 row scales).
-pub fn write_qwen4_moe_mc_fitq_snapshot(
-    dir: &Path,
-    tiers: [usize; 2],
-    declared_bits: f64,
-    fitq_format: u64,
-) {
-    let rate_tag = format!("{declared_bits:.2}").replace('.', "p");
-    qwen4_moe_mc_template(
-        dir,
-        &format!("qwen4-moe-mc-fitq-f{fitq_format}-t{}-t{}-b{rate_tag}-v1", tiers[0], tiers[1]),
-        |dir| {
-            write_qwen4_moe_mc_snapshot_inner(
-                dir,
-                "fitq",
-                tiers,
-                Some(declared_bits),
-                Some(fitq_format),
-                None,
-                false,
-            )
-        },
-    );
-}
-
 pub(crate) fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str, bits: usize, draft_bits: Option<usize>) {
-    write_qwen4_moe_mc_snapshot_inner(dir, codebook, [bits, bits], None, None, draft_bits, false);
+    write_qwen4_moe_mc_snapshot_inner(dir, codebook, bits, draft_bits, false);
 }
 
 fn write_qwen4_moe_mc_snapshot_inner(
     dir: &Path,
     codebook: &str,
-    target_tiers: [usize; 2],
-    declared_bits: Option<f64>,
-    fitq_format: Option<u64>,
+    bits: usize,
     draft_bits: Option<usize>,
     quantized_mtp: bool,
 ) {
@@ -223,14 +193,7 @@ fn write_qwen4_moe_mc_snapshot_inner(
     let mut native_draft = Vec::new();
     let mut compact_draft = Vec::new();
     use crate::{families::qwen4::Qwen4Attention, families::qwen4::Qwen4Config};
-    let mut config = qwen4_moe_mc_config(codebook, target_tiers[0]);
-    if let Some(rate) = declared_bits {
-        config["quantization_config"]["bits"] = if rate.fract() == 0.0 { json!(rate as usize) } else { json!(rate) };
-    }
-    if let Some(fmt) = fitq_format {
-        config["quantization_config"][cuteafd_loader_io::formats::exl3_storage::FITQ_FORMAT_KEY] = json!(fmt);
-    }
-    let f32_srow = fitq_format == Some(cuteafd_loader_io::formats::exl3_storage::FITQ_FORMAT_F32);
+    let config = qwen4_moe_mc_config(codebook, bits);
     let codebook = config["quantization_config"]["codebook"].as_str().unwrap();
     let cfg = Qwen4Config::from_moe_hf(&config).expect("qwen4_moe geometry");
     let (h, i, hc, shared) = (cfg.hidden, cfg.moe_intermediate, cfg.hc_width(), cfg.shared_intermediate);
@@ -287,20 +250,13 @@ fn write_qwen4_moe_mc_snapshot_inner(
             } else { &mut tensors };
             for expert in 0..cfg.experts {
                 let expert_bits = if root == "mtp" {
-                    draft_bits.unwrap_or(target_tiers[0])
+                    draft_bits.unwrap_or(bits)
                 } else {
-                    target_tiers[expert % 2]
+                    bits
                 };
                 for (proj, n, k) in [("gate", i, h), ("up", i, h), ("down", h, i)] {
-                    let mut proj_tensors = exl3_codebook(&format!("{stem}.mlp.experts.{expert}.{proj}_proj"), n, k,
+                    let proj_tensors = exl3_codebook(&format!("{stem}.mlp.experts.{expert}.{proj}_proj"), n, k,
                         expert_bits, codebook);
-                    if f32_srow {
-                        for tensor in &mut proj_tensors {
-                            if tensor.0.ends_with(".fitq_srow") {
-                                tensor.1 = "F32";
-                            }
-                        }
-                    }
                     routed.extend(proj_tensors);
                 }
             }
@@ -356,14 +312,13 @@ fn write_qwen4_moe_mc_snapshot_inner(
         }
     }
     write_mc_views(dir, &config, &tensors, &core, &Default::default(), &native_draft, &compact_draft);
-    // The manifest's codebook declaration (#607 contract 5.1): MCG/MUL1 name their multiplier,
-    // FITQ requires its feature and declares none.
+    // MCG and MUL1 name their multiplier in the MC manifest.
     let path = dir.join(cuteafd_loader_placement::plan::checkpoint::mc::MC_MANIFEST);
     let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     match codebook {
-        "fitq" => manifest["required_features"] = json!([cuteafd_loader_placement::plan::checkpoint::mc::FITQ_FEATURE]),
         "mcg" => manifest["exl3_codebook"] = json!({"name": "mcg", "multiplier": 0xCBAC_1FEDu64}),
-        _ => manifest["exl3_codebook"] = json!({"name": "mul1", "multiplier": 0x83DC_D12Du64}),
+        "mul1" => manifest["exl3_codebook"] = json!({"name": "mul1", "multiplier": 0x83DC_D12Du64}),
+        other => panic!("unsupported MC codebook {other}"),
     }
     fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
 }
@@ -374,7 +329,7 @@ fn fp8_compact_keeps_bundled_mtp_native() -> anyhow::Result<()> {
     use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
     use crate::families::qwen4::{Qwen4Config, core};
     let dir = tempfile::tempdir()?;
-    write_qwen4_moe_mc_snapshot_inner(dir.path(), "mcg", [4, 4], None, None, Some(4), true);
+    write_qwen4_moe_mc_snapshot_inner(dir.path(), "mcg", 4, Some(4), true);
     let view = CheckpointView::select(dir.path(), CoreView::Fp8Compact)?;
     let checkpoint = Checkpoint::open_view(&view)?;
     let cfg = Qwen4Config::from_moe_hf(&checkpoint.config)?;
@@ -393,7 +348,7 @@ fn compact_bundled_mtp_owns_a_separate_whole_rank_zero_arena() -> anyhow::Result
     use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
     use crate::families::qwen4::{Qwen4Config, core, resident::Qwen4Representation, weight_layout};
     let dir = tempfile::tempdir()?;
-    write_qwen4_moe_mc_snapshot_inner(dir.path(), "mcg", [4, 4], None, None, Some(4), true);
+    write_qwen4_moe_mc_snapshot_inner(dir.path(), "mcg", 4, Some(4), true);
     for mode in [CoreView::K6Compact, CoreView::K8Compact] {
         let mut checkpoint = Checkpoint::open_view(&CheckpointView::select(dir.path(), mode)?)?;
         let cfg = Qwen4Config::from_moe_hf(&checkpoint.config)?;

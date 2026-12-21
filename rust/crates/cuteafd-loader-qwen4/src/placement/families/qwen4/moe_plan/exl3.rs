@@ -1109,17 +1109,16 @@ mod tests {
     /// priced at, beside that mode's workspace.
     #[test]
     fn admitted_spark_ranks_carry_the_prefill_they_were_priced_at() -> Result<()> {
-        use cuteafd_loader_io::formats::exl3_storage::FITQ_SPLIT_TIERS;
         use cuteafd_loader_placement::plan::fitq_prefill::{Policy, Request};
         let dir = tempfile::tempdir()?;
-        crate::plan::testing::write_qwen4_moe_mc_snapshot(dir.path(), "fitq", 4);
+        crate::plan::testing::write_qwen4_moe_mc_snapshot(dir.path(), "mul1", 4);
         let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(
             &CheckpointView::select(dir.path(), CoreView::Original)?, crate::FAMILIES)?;
         let kit = tempfile::tempdir()?;
         let manifest = kit.path().join("PROGRAMS.json");
-        crate::plan::testing::install_qwen4_moe_exl3_rtx_package(&manifest, "fitq", FITQ_SPLIT_TIERS);
+        crate::plan::testing::install_qwen4_moe_exl3_rtx_package(&manifest, "mul1", [4, 5]);
         let mut workspaces = Vec::new();
-        for (request, policy) in [(Request::Int8, Policy::Int8), (Request::Exact, Policy::Exact)] {
+        for (request, policy) in [(Request::Auto, Policy::Exact), (Request::Exact, Policy::Exact)] {
             let experts = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2048, request)?
                 .with_sparks(&catalog, Some(&manifest), 2, 2048, 1, 64, MountMode::DirectMount, request)?;
             let mut contract = Contract {
@@ -1142,9 +1141,7 @@ mod tests {
             assert_eq!(ranks.iter().map(|rank| rank.fitq_prefill).collect::<Vec<_>>(), [policy; 2]);
             workspaces.push(ranks.iter().map(|rank| rank.workspace.device_bytes).collect::<Vec<_>>());
         }
-        for (rank, (int8, exact)) in workspaces[0].iter().zip(&workspaces[1]).enumerate() {
-            assert!(int8 < exact, "rank {rank}: int8 and exact price different programs: {workspaces:?}");
-        }
+        assert_eq!(workspaces[0], workspaces[1]);
         Ok(())
     }
 

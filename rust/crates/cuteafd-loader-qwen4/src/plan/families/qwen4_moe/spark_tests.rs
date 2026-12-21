@@ -1,7 +1,7 @@
 //! Spark layouts of the Qwen4-35B-A3B MC quants (#614, #691): the K4 routed experts past the
 //! onboarded prefix run on GB10 Spark ranks at an even world (1, 2 or 4; no compact storage),
-//! with every Spark rank's packed EXL3 arena, SM121 workspace/I/O/route staging (including
-//! `m<c>-a8` siblings under `EXL3_PREFILL=int8`), RDMA/exchange transport, driver overhead,
+//! with every Spark rank's packed EXL3 arena, SM121 workspace/I/O/route staging,
+//! RDMA/exchange transport, driver overhead,
 //! and Load-phase mount/push staging priced directly in the `QwenMoe` contract.
 use cuteafd_loader_placement::placement::OnboardSetting;
 use cuteafd_loader_placement::{plan::checkpoint::CheckpointView, plan::checkpoint::CoreView};
@@ -13,12 +13,7 @@ use cuteafd_core::memory_layout::{
     SPARK_WORKER_PROCESS_RESIDENT_GROUP,
 };
 
-pub(super) const CODEBOOKS: [&str; 3] = ["mcg", "mul1", "fitq"];
-
-/// The K4 quants' decoder tiers: FITQ t4/q4k6, MCG/MUL1 K4/K5.
-fn k4_tiers(codebook: &str) -> [usize; 2] {
-    if codebook == "fitq" { [4, 1046] } else { [4, 5] }
-}
+pub(super) const CODEBOOKS: [&str; 2] = ["mcg", "mul1"];
 
 fn options(rtx: usize, sparks: usize, onboard: Option<usize>, manifest: &std::path::Path) -> PlanOptions {
     use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::MediaMode};
@@ -83,7 +78,7 @@ pub(super) fn check_spark_layout_snapshot(
     let kit = tempfile::tempdir()?;
     // No SM121 FP8 role in the kit: MC Spark ranks run their own EXL3 package.
     let (manifest, _) = build_union_program_kit(kit.path(), false)?;
-    testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, k4_tiers(codebook));
+    testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, [4, 5]);
     let catalog = input.expert_catalog()?;
     for &(rtx, sparks) in topologies {
         for &onboard in onboards {
@@ -186,8 +181,6 @@ pub(super) fn check_spark_layout_snapshot(
             }
         }
     }
-    // EXL3_PREFILL=auto prices the smaller SM121 A8 prefill siblings on FITQ Sparks, while
-    // MCG/MUL1 stay exact and keep identical Spark execution workspace bytes.
     let mut exact_opts = options(1, 2, Some(0), &manifest);
     exact_opts.layout.as_mut().unwrap().fitq_prefill = Request::Exact;
     let mut int8_opts = options(1, 2, Some(0), &manifest);
@@ -204,13 +197,7 @@ pub(super) fn check_spark_layout_snapshot(
             .map(|i| i.bytes)
             .sum()
     };
-    if codebook == "fitq" {
-        assert_eq!(spark_ws(&exact_rep), 12_874_412 + 164_971_076);
-        assert_eq!(spark_ws(&int8_rep), 12_874_412 + 47_149_876);
-        assert!(spark_ws(&int8_rep) < spark_ws(&exact_rep));
-    } else {
-        assert_eq!(spark_ws(&int8_rep), spark_ws(&exact_rep));
-    }
+    assert_eq!(spark_ws(&int8_rep), spark_ws(&exact_rep));
 
     if check_rtx_only {
         // The same quant without Sparks still plans cleanly.
@@ -230,7 +217,7 @@ pub(super) fn check_spark_layout_snapshot(
         let dense = (!mc.core.is_empty()).then(|| testing::qwen4_moe_compact_programs(&mc.core));
         let kit = tempfile::tempdir()?;
         let (manifest, _) = build_union_program_kit_with(kit.path(), false, dense.as_ref())?;
-        testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, k4_tiers(codebook));
+        testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, [4, 5]);
         let mut opts = options(1, 2, Some(0), &manifest);
         opts.layout.as_mut().unwrap().fitq_prefill = Request::Exact;
         let report = view_input.plan(&opts)?;
@@ -272,12 +259,6 @@ fn mc_spark_layouts_admit_compact_core_views() -> anyhow::Result<()> {
         &[CoreView::K8Compact, CoreView::K6Compact],
         false,
     )
-}
-
-#[test]
-fn mc_spark_layouts_admit_and_price_fitq() -> anyhow::Result<()> {
-    // FITQ verifies SM121 A8 vs Exact workspace exact bytes + compact core on Sparks (#691).
-    check_spark_layout_snapshot("fitq", &[(1, 2), (2, 4)], &[0, 12], &[CoreView::K8Compact], true)
 }
 
 #[test]
@@ -406,7 +387,7 @@ fn mc_spark_layouts_refuse_uneven_worlds() -> anyhow::Result<()> {
         let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
         let kit = tempfile::tempdir()?;
         let (manifest, _) = build_union_program_kit(kit.path(), false)?;
-        testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, k4_tiers(codebook));
+        testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, [4, 5]);
         let report = input.plan(&options(1, 3, Some(0), &manifest))?;
         assert!(!report.native_serving_admitted, "{codebook}");
         assert!(
@@ -470,7 +451,6 @@ pub(super) fn check_spark_quant_package(
 fn mc_spark_layouts_use_each_quants_own_package() -> anyhow::Result<()> {
     for (codebook, bits, tiers, package) in [
         ("mcg", 4, [4, 5], "qwen4moe:exl3-k45"),
-        ("fitq", 4, [4, 1046], "qwen4moe:exl3-k4q4k6-fitq"),
         ("mul1", 2, [2, 3], "qwen4moe:exl3-k23-mul1"),
     ] {
         check_spark_quant_package(codebook, bits, tiers, package)?;

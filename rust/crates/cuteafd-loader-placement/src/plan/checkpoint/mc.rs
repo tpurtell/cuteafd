@@ -6,10 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{collections::{BTreeMap, BTreeSet}, fmt, path::Path, str::FromStr};
 
 pub const MC_MANIFEST: &str = "cuteafd-mc.json";
-/// MC-FITQ packages (`exl3-codebook-fitq`): FITQ markers hold each module's
-/// width and every module stores a `fitq_srow` row scale, so engines opt in.
-pub const FITQ_FEATURE: &str = "exl3-codebook-fitq";
-const KNOWN_FEATURES: &[&str] = &[super::routed::PMUL_FEATURE, FITQ_FEATURE];
+const KNOWN_FEATURES: &[&str] = &[super::routed::PMUL_FEATURE];
 pub const ENGRAM_FP8_LAYOUT: &str = "fp8_e4m3_f32scale_row_interleaved_v1";
 pub const ENGRAM_FP8_ROW_BYTES: usize = 100;
 pub const ENGRAM_FP8_MAX_PART_BYTES: u64 = 45_000_000_000;
@@ -438,9 +435,6 @@ impl Manifest {
                 .all(|name| !name.contains(".block_sparse_moe.experts."))),
                 "PMUL1x routed tensors cannot belong to an MC core view");
         }
-        // The multiplier declaration names MCG or MUL1; FITQ has none.
-        ensure!(!(manifest.required_features.iter().any(|f| f == FITQ_FEATURE) && manifest.exl3_codebook.is_some()),
-            "MC-FITQ ({FITQ_FEATURE}) declares no MCG/MUL1 exl3_codebook");
         if let Some(codebook) = &manifest.exl3_codebook {
             ensure!(matches!((codebook.name.as_str(), codebook.multiplier),
                 ("mcg", 0xCBAC_1FED) | ("mul1", 0x83DC_D12D)),
@@ -481,6 +475,8 @@ impl Manifest {
             .with_context(|| format!("CORE_VIEW={view} is absent from cuteafd-mc.json"))
     }
     pub(super) fn check_index(&self, variant: &Variant, weights: &BTreeMap<String, String>) -> Result<()> {
+        ensure!(!weights.keys().any(|key| key.ends_with(".fitq") || key.ends_with(".fitq_srow")),
+            "MC-FITQ tensors are unsupported; use a standalone FITQ 2.0 checkpoint");
         variant.check_index(weights, &self.shared_inventory_sha256)?;
         if let Some(engram) = &self.engram_fp8 {
             let core: BTreeSet<&str> = variant.core_tensors.iter().map(String::as_str).collect();
@@ -759,14 +755,42 @@ mod tests {
         assert_eq!(error.to_string(),
             "checkpoint requires MC feature example-weight-layout; this engine doesn't support it");
 
-        // MC-FITQ (written by quantization/mcq) opts in by feature, with no multiplier declaration.
-        manifest["required_features"] = serde_json::json!([FITQ_FEATURE]);
+        manifest["required_features"] = serde_json::json!(["exl3-codebook-fitq"]);
         std::fs::write(&path, manifest.to_string())?;
-        for mode in ALL_VIEWS { CheckpointView::select(dir.path(), mode)?; }
-        manifest["exl3_codebook"] = serde_json::json!({"name": "mul1", "multiplier": 0x83DC_D12Du64});
-        std::fs::write(&path, manifest.to_string())?;
-        let error = CheckpointView::select(dir.path(), CoreView::Original).unwrap_err();
-        assert!(error.to_string().contains("declares no MCG/MUL1 exl3_codebook"), "{error}");
+        for mode in ALL_VIEWS {
+            let error = CheckpointView::select(dir.path(), mode).unwrap_err();
+            assert!(error.to_string().contains("requires MC feature exl3-codebook-fitq"), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mc_fitq_without_required_feature_is_refused() -> Result<()> {
+        for (field, key, value) in [
+            ("config", "quantization_config", serde_json::json!({"codebook":"fitq"})),
+            ("config", "text_config", serde_json::json!({"quantization_config":{"fitq_format":3}})),
+            ("quantize", "codebook", serde_json::json!("fitq")),
+            ("index", "weight_map", serde_json::json!({"layer.fitq_srow":"model.safetensors"})),
+        ] {
+            let dir = copy_fixture();
+            let path = dir.path().join(MC_MANIFEST);
+            let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+            let shared = manifest["shared_inventory_sha256"].as_str().unwrap().to_owned();
+            let variant = manifest["variants"].as_array_mut().unwrap().iter_mut()
+                .find(|v| v["name"] == "k6-compact").unwrap();
+            let name = variant[field].as_str().unwrap().to_owned();
+            let file = dir.path().join(&name);
+            let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+            doc[key] = value;
+            let bytes = serde_json::to_vec(&doc)?;
+            std::fs::write(file, &bytes)?;
+            variant["metadata_sha256"][&name] = format!("{:x}", Sha256::digest(&bytes)).into();
+            let parsed: Variant = serde_json::from_value(variant.clone())?;
+            variant["fingerprint"] = parsed.expected_fingerprint(&shared).into();
+            std::fs::write(path, serde_json::to_vec(&manifest)?)?;
+            let error = CheckpointView::select(dir.path(), CoreView::K6Compact).unwrap_err();
+            assert!(error.to_string().contains("MC-FITQ"), "{name}: {error:#}");
+        }
         Ok(())
     }
 

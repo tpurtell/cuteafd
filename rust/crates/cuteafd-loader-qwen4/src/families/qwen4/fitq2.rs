@@ -4588,8 +4588,7 @@ pub mod test_fixture {
 mod tests {
     use super::test_fixture::*;
     use super::*;
-    use cuteafd_loader_io::formats::exl3_storage::{FITQ_FORMAT_F32, FITQ_Q3K5P5};
-    use cuteafd_loader_placement::V41Exl3Layer;
+    use cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K5P5;
 
     /// A flat checkpoint selects a two-tier export even though one tier is empty.
     /// Check WIP's choice and the ordered package tag against actual placement.
@@ -4700,7 +4699,7 @@ print(json.dumps([(marker, pair, tags[pair]) for marker, pair in uniform.items()
     }
 
     #[test]
-    fn layer_routed_arena_matches_v41_exl3_residency_exact_bytes_without_k4_conflation() -> Result<()> {
+    fn layer_routed_arena_prices_native_trellis_bytes_without_k4_conflation() -> Result<()> {
         let cases: &[([usize; 2], f64)] = &[
             (QWEN4_FITQ2_3BPW_PAIR, 3.0),
             (QWEN4_FITQ2_3P25_PAIR, 3.25),
@@ -4712,22 +4711,6 @@ print(json.dumps([(marker, pair, tags[pair]) for marker, pair in uniform.items()
 
         let mut spark1_layer_bytes = Vec::new();
         for &(stored, rate) in cases {
-            // Build MC FITQ Format 3 catalog with identical expert code split to compare byte-for-byte.
-            let mc_dir = tempfile::tempdir()?;
-            crate::plan::testing::write_qwen4_moe_mc_fitq_snapshot(
-                mc_dir.path(),
-                stored,
-                rate,
-                FITQ_FORMAT_F32,
-            );
-            let mc_view = CheckpointView::select(mc_dir.path(), CoreView::Original)?;
-            let mc_cat = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(
-                &mc_view,
-                crate::FAMILIES,
-            )?;
-            let exl3 = mc_cat.exl3().expect("MC FITQ EXL3 catalog");
-
-            // Build native FITQ 2.0 catalog with the exact same expert code distribution.
             let f2_dir = tempfile::tempdir()?;
             let spec = if stored[0] == stored[1] {
                 Qwen4Fitq2FixtureSpec::for_flat(stored[0])
@@ -4738,36 +4721,31 @@ print(json.dumps([(marker, pair, tags[pair]) for marker, pair in uniform.items()
             let f2_view = CheckpointView::select(f2_dir.path(), CoreView::Original)?;
             let f2_cat = Qwen4Fitq2Catalog::open(&f2_view)?;
             assert!((f2_cat.effective_routed_bpw - rate).abs() < 1e-6, "{stored:?}");
-            assert_eq!(f2_cat.routed_pair, exl3.decoder_tiers(), "{stored:?}");
-
-            // Exact byte parity on 1x RTX (TP1), 2x RTX (TP2), and 1, 2, 4 Sparks!
             for (rtx, sparks) in [(1usize, 0usize), (2, 0), (1, 1), (1, 2), (1, 4)] {
                 let onboard = if sparks == 0 { 40 } else { 0 };
                 let topo = Qwen4Fitq2Topology::new(rtx, sparks, onboard, 40, 2048, 1, 64, MountMode::DirectMount)?;
-                if sparks == 0 {
-                    for rank in 0..rtx {
-                        let part = topo.rtx_partition(&f2_cat.geometry, rank)?;
-                        let (f2_bufs, f2_bytes) = layer_routed_arena_layout(&f2_cat, 0, &part)?;
-                        let (mc_offsets, mc_bytes) = exl3
-                            .residency(V41Exl3Layer::Backbone(0), rtx, rank)?
-                            .device_arena_layout()?;
-                        let f2_offsets: Vec<usize> = f2_bufs.iter().map(|(_, off, _)| *off).collect();
-                        assert_eq!(f2_offsets, mc_offsets, "stored={stored:?} rtx={rtx} rank={rank} offsets");
-                        assert_eq!(f2_bytes, mc_bytes, "stored={stored:?} rtx={rtx} rank={rank}");
-                    }
-                } else {
-                    for rank in 0..sparks {
-                        let part = topo.spark_partition(&f2_cat.geometry, rank)?;
-                        let (f2_bufs, f2_bytes) = layer_routed_arena_layout(&f2_cat, 0, &part)?;
-                        let (mc_offsets, mc_bytes) = exl3
-                            .residency(V41Exl3Layer::Backbone(0), sparks, rank)?
-                            .device_arena_layout()?;
-                        let f2_offsets: Vec<usize> = f2_bufs.iter().map(|(_, off, _)| *off).collect();
-                        assert_eq!(f2_offsets, mc_offsets, "stored={stored:?} sparks={sparks} rank={rank} offsets");
-                        assert_eq!(f2_bytes, mc_bytes, "stored={stored:?} sparks={sparks} rank={rank}");
-                        if sparks == 1 && rank == 0 {
-                            spark1_layer_bytes.push((rate, f2_bytes));
+                for rank in 0..if sparks == 0 { rtx } else { sparks } {
+                    let part = if sparks == 0 {
+                        topo.rtx_partition(&f2_cat.geometry, rank)?
+                    } else {
+                        topo.spark_partition(&f2_cat.geometry, rank)?
+                    };
+                    let (buffers, bytes) = layer_routed_arena_layout(&f2_cat, 0, &part)?;
+                    let mut end = 0usize;
+                    let mut payload = 0;
+                    for (name, offset, size) in buffers {
+                        assert_eq!(offset, end.next_multiple_of(256), "{stored:?} rank={rank} {name}");
+                        end = offset + size.max(16);
+                        // Empty tiers reserve one 16-byte placeholder per buffer.
+                        if (name.ends_with("_w13") || name.ends_with("_w2")) && size > 16 {
+                            payload += size;
                         }
+                    }
+                    let weights = part.expert_count * 3 * part.width * f2_cat.geometry.hidden;
+                    assert_eq!(payload, (weights as f64 * rate / 8.0) as usize, "{stored:?} rank={rank}");
+                    assert_eq!(bytes, end.next_multiple_of(2 * 1024 * 1024));
+                    if sparks == 1 {
+                        spark1_layer_bytes.push((rate, bytes));
                     }
                 }
             }

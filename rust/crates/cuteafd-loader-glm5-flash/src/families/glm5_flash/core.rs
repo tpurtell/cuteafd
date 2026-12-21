@@ -1889,31 +1889,4 @@ mod tests {
                 && error.contains("128-wide input rotations only (technical limit)"), "{error}");
         }
     }
-
-    #[test]
-    #[ignore = "reads the published GLM-5.3 Flash FITQp K4 snapshot"]
-    fn published_fitqp_k4_keeps_its_native_core_and_expert_tiers() -> Result<()> {
-        use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
-        use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_SPLIT_TIERS, FITQ_Q4K6};
-        use crate::plan::testing::BudgetedPlanInput;
-        let root = std::path::PathBuf::from(std::env::var("HF_HOME")?)
-            .join("hub/models--wrldsuksgo2mars--GLM-5.3-Flash-FITQp-K4-MC/snapshots/a89b9716f433f7df715f2a107cea2e9901468307");
-        for (view, key) in [(CoreView::Original, None), (CoreView::K8Compact, Some(8)), (CoreView::K6Compact, Some(FITQ_Q4K6))] {
-            let selected = CheckpointView::select(&root, view)?;
-            let checkpoint = Checkpoint::open_view(&selected)?;
-            let cfg = GlmNextConfig::from_hf(&checkpoint.config)?;
-            let core = CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
-            assert_eq!(core.projections.is_empty(), key.is_none());
-            for p in core.projections.values() {
-                assert_eq!(Some(p.bits), key);
-                assert_eq!(p.codebook, Exl3Codebook::Fitq);
-            }
-            let input = BudgetedPlanInput::open_view_with_families(&selected, crate::FAMILIES)?;
-            let catalog = input.expert_catalog()?;
-            let manifest = catalog.exl3().expect("FITQ routed experts");
-            assert_eq!(manifest.decoder_tiers(), FITQ_SPLIT_TIERS);
-            assert_eq!(manifest.codebook(), Exl3Codebook::Fitq);
-        }
-        Ok(())
-    }
 }

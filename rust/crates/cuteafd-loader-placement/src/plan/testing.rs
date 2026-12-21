@@ -1518,11 +1518,6 @@ pub fn write_mc_views(dir: &Path, config: &Value, tensors: &[Tensor],
     let codebook = config.get("quantization_config")
         .and_then(|q| q.get("codebook"))
         .and_then(Value::as_str).unwrap_or("mcg");
-    let fitq_f32 = codebook == "fitq"
-        && config.get("quantization_config")
-            .and_then(|q| q.get(FITQ_FORMAT_KEY))
-            .and_then(Value::as_u64)
-            == Some(FITQ_FORMAT_F32);
     for (view, bits, suffix) in [("original", 16, ""), ("k6-compact", 6, ".k6"), ("k8-compact", 8, ".k8")] {
         let index_name = format!("model{suffix}.safetensors.index.json");
         let config_name = format!("config{suffix}.json");
@@ -1539,9 +1534,6 @@ pub fn write_mc_views(dir: &Path, config: &Value, tensors: &[Tensor],
                 // Views select the canonical module names but use private shards
                 // for alternate payloads that share tensor names.
                 tensor.0 = tensor.0.replace(&format!("{stem}{suffix}."), &format!("{stem}."));
-                if fitq_f32 && tensor.0.ends_with(".fitq_srow") {
-                    tensor.1 = "F32";
-                }
                 core.push(tensor.0.clone());
                 generated_core.push(tensor);
             }
@@ -1565,28 +1557,14 @@ pub fn write_mc_views(dir: &Path, config: &Value, tensors: &[Tensor],
         let weights: BTreeMap<_, _> = active().map(|(name, ..)| (name.clone(),
             if compact_mtp(name) { "compact-mtp.safetensors" }
             else if core_set.contains(name) { core_shard.as_str() } else { shard })).collect();
-        let key = |width: usize| match (codebook, width) {
-            ("fitq", 32) => cuteafd_loader_io::formats::exl3_storage::FITQ_FQ2,
-            ("fitq", 40) => cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K2P5,
-            ("fitq", 48) => cuteafd_loader_io::formats::exl3_storage::FITQ_FQ3,
-            ("fitq", 56) => cuteafd_loader_io::formats::exl3_storage::FITQ_Q2K3P5,
-            ("fitq", 72) => cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K4P5,
-            ("fitq", 80) => cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K5,
-            ("fitq", 88) => cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K5P5,
-            ("fitq", 96) => cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6,
-            _ => width / 16,
-        };
         let projections = active().filter_map(|(name, _, shape)| name.strip_suffix(".trellis")
-            .map(|stem| (stem.to_owned(), key(shape[2]), shape[0]*16, shape[1]*16))).collect::<Vec<_>>();
+            .map(|stem| (stem.to_owned(), shape[2] / 16, shape[0]*16, shape[1]*16))).collect::<Vec<_>>();
         let mut cfg = config.clone();
         let mut compact = exl3_compact(4);
         if let Some(source) = config.get("quantization_config").and_then(Value::as_object) {
             compact.as_object_mut().unwrap().extend(source.clone());
         }
         compact["per_module_metadata"] = json!(format!("{quant_name}:tensor_storage"));
-        if codebook == "fitq" && compact.get(FITQ_FORMAT_KEY).is_none() {
-            compact[FITQ_FORMAT_KEY] = json!(FITQ_FORMAT_ROTATION);
-        }
         if bits == 16 && !mtp.is_empty() { compact.as_object_mut().unwrap().remove("mtp_bits"); }
         cfg["quantization_config"] = compact.clone();
         cfg["transformers_weights"] = json!(index_name);

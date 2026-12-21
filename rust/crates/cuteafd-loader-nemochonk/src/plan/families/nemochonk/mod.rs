@@ -48,10 +48,7 @@ pub use placement::{header_inventory, header_inventory_for};
 pub struct NemoChonk;
 pub static NEMOCHONK: NemoChonk = NemoChonk;
 
-/// Preferred EXL3/FITQ routed decoder tier pairs for NemoChonk (#993).
-/// Ordered with mixed `2.5+3.5` (`[FITQ_Q3K2P5, FITQ_Q2K3P5]`) first so both
-/// `FITQp-K2.75-MC` and uniform `2.5` / `3.5` FITQp checkpoints resolve to `[10325, 10235]`,
-/// followed by canonical FITQ 2.0 pairs (`FITQ_ROUTED_PAIRS`) and standard MCG/MUL1 pairs.
+/// Ordered decoder pairs for NemoChonk FITQ and EXL3 packages.
 pub const NEMOCHONK_EXL3_PREFERRED_TIERS: &[usize] = &[
     FITQ_Q3K2P5, FITQ_Q2K3P5,
     4, FITQ_Q4K6,

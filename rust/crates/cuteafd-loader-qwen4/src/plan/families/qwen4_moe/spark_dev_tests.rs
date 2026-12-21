@@ -27,7 +27,6 @@ fn mc_spark_layouts_use_each_quants_own_package_all_dev() -> anyhow::Result<()> 
     for (codebook, bits, tiers, package) in [
         ("mcg", 4, [4, 5], "qwen4moe:exl3-k45"),
         ("mul1", 4, [4, 5], "qwen4moe:exl3-k45-mul1"),
-        ("fitq", 4, [4, 1046], "qwen4moe:exl3-k4q4k6-fitq"),
         ("mcg", 2, [2, 3], "qwen4moe:exl3-k23"),
         ("mul1", 2, [2, 3], "qwen4moe:exl3-k23-mul1"),
     ] {
