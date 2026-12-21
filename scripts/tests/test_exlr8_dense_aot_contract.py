@@ -1385,19 +1385,12 @@ def _dense_worklist(tmp_path, monkeypatch):
 
 
 def test_glimmer_static_bf16_projection_worklist(tmp_path, monkeypatch):
-    import json
-
     exporter, build = _dense_worklist(tmp_path, monkeypatch)
-    config = json.loads((ROOT / "rust/crates/cuteafd-loader-muse-glimmer/tests/4bc2b405-config.json").read_text())["text_config"]
-    h = config["hidden_size"]
-    expected = set()
-    for ranks in (1, 2):
-        q = config["num_attention_heads"] * config["head_dim"] // ranks
-        kv = config["num_key_value_heads"] * config["head_dim"] // ranks
-        inner = config["intermediate_size"] // ranks
-        expected.update((h, n, "bf16") for n in (q, kv, inner))
-        expected.update((k, h, "f32" if ranks == 2 else "bf16") for k in (q, inner))
-        expected.add((h, config["vocab_size"] // ranks, "f32"))
+    # The native oracle derives its TP shapes independently from the official config.
+    spec = importlib.util.spec_from_file_location("glimmer_oracle", ROOT / "native/tests/draft_bf16_projection_selftest.py")
+    oracle = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(oracle)
+    expected = {(k, n, dtype) for dtype in ("bf16", "f32") for k, n in oracle.glimmer_shapes(dtype)}
 
     for width in (64, 128):
         _, (_, work) = build("glimmer", decode_rows=width)
@@ -1410,4 +1403,4 @@ def test_glimmer_static_bf16_projection_worklist(tmp_path, monkeypatch):
                 f"draft_bf16_k{k}_n{n}" + ("_f32" if output == "f32" else "") + "_static")
             assert factory.func is exporter.compile_draft_bf16_projection
             assert factory.keywords == {"static": True}
-            assert params["max_rows"] == 128
+            assert params["max_rows"] == (128 if n in (202048, 101024) else 4096)

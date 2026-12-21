@@ -531,12 +531,12 @@ def glimmer_bf16_work():
     from export_b12x_dense_trellis_k6_aot import GLIMMER_SHAPES
     # Input-sharded projections keep F32 through the sum. The exact BF16
     # head also writes F32 for logit finishing, including in FITQ2 packages.
-    shapes = [(k, n, "f32" if side == 2 else "bf16") for _, k, n, side in GLIMMER_SHAPES]
-    shapes.extend((6656, 202048 // world, "f32") for world in (1, 2))
+    shapes = [(k, n, "f32" if side == 2 else "bf16", 4096) for _, k, n, side in GLIMMER_SHAPES]
+    shapes.extend((6656, 202048 // world, "f32", 128) for world in (1, 2))
     return [("draft_bf16", f"k{k}_n{n}" + ("_f32" if output == "f32" else "") + "_static",
-             "bf16_projection", {"max_rows": 128},
+             "bf16_projection", {"max_rows": rows},
              partial(compile_draft_bf16_projection, k, n, output, static=True))
-            for k, n, output in shapes]
+            for k, n, output, rows in shapes]
 
 
 def ergo_only_draft_bf16_shapes():
