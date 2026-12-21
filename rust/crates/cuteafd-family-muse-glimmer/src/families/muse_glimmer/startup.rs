@@ -191,6 +191,8 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
     cuteafd_bench::context::set_family(ID);
     for (key, value) in [
         ("decode-rows", width.to_string()),
+        ("prefill-rows", plan.decisions.prefill.rows.to_string()),
+        ("prefill-waves", plan.decisions.prefill.waves.to_string()),
         ("max-context-tokens", plan.served_context().to_string()),
         ("gqa-kv-cache", opts.glimmer_kv.full.label().into()),
         ("swa-kv-cache", opts.glimmer_kv.sliding.label().into()),

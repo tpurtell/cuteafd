@@ -155,6 +155,23 @@ fn deployment(path: &Path, fitq: bool) -> Result<()> {
         assert!(layout.pool_tokens > 0);
         for device in layout.devices {
             assert!(device.used_bytes() <= device.capacity_bytes);
+            let bytes = |group: &str| {
+                device
+                    .items
+                    .iter()
+                    .filter(|i| i.group.starts_with(group))
+                    .map(|i| i.bytes)
+                    .sum::<u64>()
+            };
+            assert_eq!(bytes("cuBLAS handles"), 64 << 20);
+            assert_eq!(bytes("BLAS device initialization"), 2 << 20);
+            assert_eq!(bytes("shared/blas/linear"), 4 << 20);
+            assert_eq!(bytes("CUDA modules"), 85_983_232);
+            assert_eq!(bytes("BLAS and modules"), 0);
+            assert_eq!(
+                bytes("Glimmer vision AOT modules"),
+                if device.index == 0 { 2 << 20 } else { 0 }
+            );
         }
     }
     Ok(())
@@ -238,6 +255,12 @@ fn admission_respects_capacity_and_optional_owners() -> Result<()> {
     opts.layout.as_mut().unwrap().decode_graphs = true;
     assert_eq!(report.phase_ledger.unwrap().served_context_tokens, 32768);
     assert!(!report.encoder.unwrap().vision_on());
+    let device = &report.memory_layout.as_ref().unwrap().devices[0];
+    assert!(!device
+        .items
+        .iter()
+        .any(|i| i.group == "Glimmer vision AOT modules"));
+    assert!(device.items.iter().any(|i| i.group == "shared/blas/linear"));
     let weights = Checkpoint::open(dir.path())?.weights(0, 1)?;
     let accounting = report.fitq2.unwrap().resident_accounting.unwrap();
     assert_eq!(
