@@ -140,6 +140,10 @@ pub struct GoldenArgs {
     /// `"tokens"` / `"pilot_input_ids"`.
     #[arg(long, conflicts_with = "golden")]
     pub tokens: Option<PathBuf>,
+    /// Second distinct prompt for a packed unit spanning the second SWA ring wrap.
+    /// Both tails must fit together in --prefill-rows. Checks both against isolated prefill.
+    #[arg(long, requires = "tokens")]
+    pub packed_peer_tokens: Option<PathBuf>,
     /// Golden reference directory (`tokens.bin` + optional `logits.bin`, `windows.json`, or `manifest.json`).
     #[arg(long)]
     pub golden: Option<PathBuf>,
@@ -259,6 +263,12 @@ impl GoldenArgs {
             (1..=MAX_PREFILL_ROWS).contains(&prefill),
             "muse-glimmer-golden --prefill-rows ({prefill}) must be in 1..={MAX_PREFILL_ROWS}"
         );
+        if self.packed_peer_tokens.is_some() {
+            ensure!(
+                self.runs_packed() && self.check_kv,
+                "--packed-peer-tokens requires a packed route and --check-kv true"
+            );
+        }
         if self.runs_packed() {
             ensure!(
                 width >= 2 && prefill >= 2,
@@ -709,6 +719,45 @@ impl PackedPrefillPlan {
     }
 }
 
+fn packed_inputs(
+    args: &GoldenArgs,
+    cfg: &Config,
+    tokens: &[u32],
+    ring_rows: usize,
+) -> Result<(PackedPrefillPlan, Option<Vec<u32>>)> {
+    let start = args.prefix_len;
+    let end = tokens.len();
+    let Some(path) = &args.packed_peer_tokens else {
+        return Ok((plan_packed_prefill(start, end, args.prefill_rows)?, None));
+    };
+    let mut peer = parse_tokens_file(path, cfg.vocab_size)?;
+    if let Some(limit) = args.max_tokens {
+        peer.truncate(limit);
+    }
+    ensure!(peer.len() == end, "packed prompts must have equal length");
+    let wrap = 2 * ring_rows;
+    ensure!(
+        start + 1 < wrap && wrap < end,
+        "both packed tails must cross the second SWA wrap at {wrap} (prefix={start}, end={end})"
+    );
+    ensure!(
+        tokens[start + 1..] != peer[start + 1..],
+        "packed prompts need distinct tails"
+    );
+    let plan = PackedPrefillPlan {
+        start_a: start,
+        len_a: end - start,
+        start_b: start + 1,
+        len_b: end - start - 1,
+    };
+    ensure!(
+        plan.total_rows() <= args.prefill_rows,
+        "both packed tails ({} rows) must fit in --prefill-rows",
+        plan.total_rows()
+    );
+    Ok((plan, Some(peer)))
+}
+
 /// Plan a 2-sequence `prefill_packed` unit covering distinct restored/starting page offsets
 /// (including an unaligned BMS open-page frontier at 63 when eligible), non-contiguous terminal
 /// head gathers, `sliding_strips` when total packed rows exceed `decode_width`, and up to the
@@ -1093,7 +1142,7 @@ pub fn check_headers(args: &GoldenArgs) -> Result<CheckHeadersSummary> {
             args.needs_batch_widths(),
         )?;
         if args.runs_packed() {
-            let _ = plan_packed_prefill(args.prefix_len, loaded.tokens.len(), prefill)?;
+            packed_inputs(args, cfg, &loaded.tokens, kv.ring.rows as usize)?;
         }
         Some(loaded.tokens.len())
     } else {
@@ -1470,10 +1519,12 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         args.max_batch_width(width),
         args.needs_batch_widths(),
     )?;
-    let packed_plan = if args.runs_packed() {
-        Some(plan_packed_prefill(args.prefix_len, total_tokens, prefill)?)
+    let (packed_plan, peer) = if args.runs_packed() {
+        let kv = KvLayout::new(&cfg, world, formats, width as u64)?;
+        let (plan, peer) = packed_inputs(&args, &cfg, tokens, kv.ring.rows as usize)?;
+        (Some(plan), peer)
     } else {
-        None
+        (None, None)
     };
     let layouts = (0..world)
         .map(|rank| checkpoint.weights(rank, world))
@@ -1512,7 +1563,9 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
     }
 
     let seq_pages = total_tokens.div_ceil(PAGE_ROWS as usize);
-    let slots = if args.prefix_check_at.is_some() || packed_plan.is_some() {
+    let slots = if peer.is_some() {
+        4
+    } else if args.prefix_check_at.is_some() || packed_plan.is_some() {
         3
     } else {
         2
@@ -1893,6 +1946,7 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         // BMS per-slot `page_pieces`, and non-contiguous head gathers.
         let mut packed_summary = serde_json::Value::Null;
         if let Some(plan) = packed_plan {
+            let tokens_b = peer.as_deref().unwrap_or(tokens);
             let pages_a = pool.alloc(seq_pages)?;
             let pages_b = pool.alloc(seq_pages)?;
             zero_slot_kv(&kv_handles, &cfg, 1, &pages_a)?;
@@ -1913,7 +1967,13 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
                 prefill_silent(&backend, &mut p_a, &tokens[..plan.start_a], prefill, &pool)?;
             }
             if plan.start_b > 0 {
-                prefill_silent(&backend, &mut p_b, &tokens[..plan.start_b], prefill, &pool)?;
+                prefill_silent(
+                    &backend,
+                    &mut p_b,
+                    &tokens_b[..plan.start_b],
+                    prefill,
+                    &pool,
+                )?;
             }
             let expected_pos = [plan.end_a() - 1, plan.end_b() - 1];
             let mut member_hashes: [Option<[u8; 32]>; 2] = [None, None];
@@ -1929,9 +1989,9 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
                 },
                 scheduler::PrefillSeq {
                     placement: &mut p_b,
-                    tokens: &tokens[plan.start_b..plan.end_b()],
+                    tokens: &tokens_b[plan.start_b..plan.end_b()],
                     start: plan.start_b,
-                    next: tokens.get(plan.end_b()).copied(),
+                    next: tokens_b.get(plan.end_b()).copied(),
                     draft: &mut draft_b,
                     neural: false,
                 },
@@ -1964,6 +2024,10 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
                 outcome.with_context(|| format!("packed prefill member {idx}"))?;
                 let actual = member_hashes[idx]
                     .with_context(|| format!("missing packed prefill member {idx} logits"))?;
+                if idx == 1 && peer.is_some() {
+                    // A different prompt has its own isolated reference below.
+                    continue;
+                }
                 let cold_idx = cold_n1_continuation_index(expected_pos[idx], args.prefix_len)
                     .context("packed member terminal position before prefix_len")?;
                 ensure!(
@@ -1980,6 +2044,51 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
                 p_b.len,
                 plan.end_b(),
             );
+            if peer.is_some() {
+                // Slot 3 is disjoint from both packed members and the cold N=1 arm.
+                // Match chunk boundaries exactly, changing only batch membership.
+                for (idx, (prompt, start, packed)) in [
+                    (tokens.as_slice(), plan.start_a, &p_a),
+                    (tokens_b, plan.start_b, &p_b),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let mut isolated = Placement {
+                        slot: 3,
+                        pages: pool.alloc(seq_pages)?,
+                        len: 0,
+                        media: None,
+                    };
+                    zero_slot_kv(&kv_handles, &cfg, isolated.slot, &isolated.pages)?;
+                    prefill_silent(&backend, &mut isolated, &prompt[..start], prefill, &pool)?;
+                    let logits = backend
+                        .prefill_device(&mut isolated, &prompt[start..], 1, &pool)?
+                        .context("missing isolated prefill logits")?
+                        .to_host(backend.library())?;
+                    ensure!(
+                        isolated.len == total_tokens
+                            && logits.len() == vocab
+                            && Some(row_sha256(&logits)) == member_hashes[idx],
+                        "packed member {idx} differs from isolated prefill at {total_tokens}"
+                    );
+                    let cmp = compare_kv_slots(
+                        &kv_handles,
+                        &cfg,
+                        isolated.slot,
+                        &isolated.pages,
+                        packed.slot,
+                        &packed.pages,
+                        total_tokens,
+                    )?;
+                    ensure!(
+                        cmp.mismatch.is_none(),
+                        "packed member {idx} KV mismatch vs isolated prefill: {:?}",
+                        cmp.mismatch
+                    );
+                    pool.release(&isolated.pages);
+                }
+            }
             if plan.end_b() < total_tokens {
                 prefill_silent(
                     &backend,
@@ -1995,8 +2104,12 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
                     &cfg,
                     0,
                     &pages_n1,
-                    2,
-                    &p_b.pages,
+                    if peer.is_some() { p_a.slot } else { p_b.slot },
+                    if peer.is_some() {
+                        &p_a.pages
+                    } else {
+                        &p_b.pages
+                    },
                     total_tokens,
                 )?;
                 ensure!(
@@ -2009,7 +2122,8 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
                 None
             };
             println!(
-                "muse-glimmer-golden N=1 vs prefill_packed(a={}..{}, b={}..{}, total_rows={}): terminal logits byte-identical, kv {}",
+                "muse-glimmer-golden {} vs prefill_packed(a={}..{}, b={}..{}, total_rows={}): terminal logits byte-identical, kv {}",
+                if peer.is_some() { "isolated prefill (both members)" } else { "N=1" },
                 plan.start_a,
                 plan.end_a(),
                 plan.start_b,
@@ -2022,6 +2136,7 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
                 },
             );
             packed_summary = serde_json::json!({
+                "isolated_members_checked": if peer.is_some() { 2 } else { 0 },
                 "member_a": [plan.start_a, plan.end_a()],
                 "member_b": [plan.start_b, plan.end_b()],
                 "total_rows": plan.total_rows(),
