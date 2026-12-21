@@ -7,3 +7,6 @@ pub mod weights;
 pub mod vision;
 pub mod serve;
 mod startup;
+
+#[cfg(test)]
+mod serving_tests;

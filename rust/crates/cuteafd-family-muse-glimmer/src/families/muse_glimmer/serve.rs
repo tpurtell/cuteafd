@@ -48,6 +48,7 @@ pub struct ServeArgs {
     #[command(flatten)] pub loop_abort: crate::shared::loop_abort::LoopAbortArgs,
     #[command(flatten)] pub decode_share: crate::shared::prefill_share::DecodeShareArgs,
     #[command(flatten)] pub token_io: crate::shared::token_io::TokenIoArgs,
+    #[command(flatten)] pub console: console::ConsoleArgs,
     #[command(flatten)] pub api: api::ApiArgs,
 }
 
@@ -177,7 +178,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
         }
         profile.vision_health = ready.health;
     }
-    let hub = console::hub(false, || Ok(console::Layout::new(FAMILY, profile.id.clone(), snapshot.clone())));
+    let hub = console::hub(args.console.console_text, || Ok(console::Layout::new(FAMILY, profile.id.clone(), snapshot.clone())));
     let router = openai::router_for_model(queue, limits, stats, Duration::from_secs(25),
         hub.clone(), api.serve(profile, &snapshot)?);
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;

@@ -81,6 +81,8 @@ at a target of 2 fps. Each temporal pair contributes up to 256 vision tokens.
 Resized frame pairs share the 64 MiB decoded request limit with images.
 Pin the tower to `VISION=rtx:0` or, with TP2, `VISION=rtx:1`. Both accept
 images and video. Use `VISION=off` for text only.
+`CONSOLE_TEXT=on` (default) lets unlocked console viewers see generated text.
+Set `CONSOLE_TEXT=off` to hide it.
 Audio and speculative drafting resolve to off. Prefix snapshots and host
 offload use `PREFIX_CACHE_ENTRIES` and `HOST_CACHE_BYTES` (both `auto`).
 Glimmer runs one prefill wave of up to 4,096 rows. Sliding attention appends
