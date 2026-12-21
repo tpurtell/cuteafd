@@ -47,7 +47,7 @@ use crate::placement::families::qwen4::moe_plan::{
 };
 use anyhow::{bail, ensure, Context, Result};
 #[cfg(any(test, feature = "test-support"))]
-use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ2, FITQ_Q3K5};
+use cuteafd_loader_io::formats::exl3_storage::FITQ_FQ2;
 use cuteafd_core::{
     memory_layout::{
         spark_arena_driver_overhead_bytes, Basis, Category, Item as MemoryItem, ItemLifetime,
@@ -60,7 +60,7 @@ use cuteafd_loader_io::formats::{
     dense_trellis::TrellisSide,
     exl3_storage::{
         bits_tag, fitq_routed_code, fitq_srow_header_bytes, tier_tag, tile_bytes, trellis_bytes, trellis_width,
-        Exl3Codebook, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K4P5, FITQ_Q4K6,
+        Exl3Codebook, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, FITQ_Q4K6,
     },
     fitq2::{check_config, check_slice, A8Block, Kind, Record},
 };
@@ -96,7 +96,10 @@ pub const FITQ2_SPARK_WORLDS: &[usize] = &[1, 2, 4, 8];
 /// Supported RTX coordinator world sizes.
 pub const FITQ2_RTX_WORLDS: &[usize] = &[1, 2];
 
-/// Permitted dense core keep-list codes (`fq6` default; `plain8` allowed if present).
+/// The catalog and arena planner can inspect checkpoints before their dense AOT exports exist.
+const DENSE_STORAGE_CODES: &[usize] = &[FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, FITQ_Q4K6, 8];
+
+/// Dense codes covered by the Qwen4 program bank. Keep execution gated separately.
 pub const FITQ2_DENSE_CORE_CODES: &[usize] = &[FITQ_Q4K6, 8];
 
 /// Decode/verify capacity specializations (strictly A16).
@@ -213,14 +216,13 @@ pub struct Qwen4Fitq2CoreProjection {
 }
 
 impl Qwen4Fitq2CoreProjection {
-    /// Convert an `fq6` or `plain8` dense projection into the shared `CoreProjection` descriptor
+    /// Convert a native dense projection into the shared `CoreProjection` descriptor
     /// consumed by `CoreWeightLayout` and `CoreCharges::from_package`.
     pub fn as_trellis_core_projection(&self) -> Result<CoreProjection> {
         let bits = self.marker as usize;
         ensure!(
-            FITQ2_DENSE_CORE_CODES.contains(&bits),
-            "{}: dense core marker {} unsupported; Qwen4 MoE FITQ 2.0 dense core requires fq6 \
-             ({FITQ_Q4K6}) or plain8 (8)",
+            DENSE_STORAGE_CODES.contains(&bits),
+            "{}: dense core marker {} unsupported; Qwen4 MoE FITQ 2.0 dense storage requires fq4p5, fq5, fq5p5, fq6 or plain8",
             self.stem,
             self.marker
         );
@@ -605,7 +607,7 @@ impl Qwen4Fitq2Catalog {
     ///
     /// Enforces `Qwen4MoeFp8::geometry`, `Publication::Fitq2`, `CoreView::Original`
     /// (refusing any `CORE_VIEW` override or MC view), `rot_in = rot_out = 128`,
-    /// single quantized dense core (`fq6` / `plain8`), and `<= 2` active routed codes.
+    /// single quantized dense core, and `<= 2` active routed codes.
     pub fn open(view: &CheckpointView) -> Result<Self> {
         let config = view.config()?;
         let cfg = Qwen4MoeFp8::geometry(&config)
@@ -795,9 +797,9 @@ impl Qwen4Fitq2Catalog {
                         );
                         let code = *marker as usize;
                         ensure!(
-                            FITQ2_DENSE_CORE_CODES.contains(&code),
+                            DENSE_STORAGE_CODES.contains(&code),
                             "{name}: dense core code marker {code} ({}) unsupported; Qwen4 MoE FITQ 2.0 \
-                             dense core requires fq6 ({FITQ_Q4K6}) or plain8 (8)",
+                             dense storage requires fq4p5, fq5, fq5p5, fq6 or plain8",
                             bits_tag(code)
                         );
                         core_codes_present.insert(code);
@@ -994,13 +996,26 @@ impl Qwen4Fitq2Catalog {
         }
     }
 
+    pub(super) fn core_format_label(&self) -> String {
+        if self.core_codes_present.len() == 1 {
+            let marker = *self.core_codes_present.first().unwrap();
+            if marker == 8 {
+                return "fitq2-plain8".into();
+            }
+            if let Some(code) = cuteafd_loader_io::formats::fitq2::slots::code_kind(marker) {
+                return format!("fitq2-{code}");
+            }
+        }
+        "fitq2-dense".into()
+    }
+
     /// True when the entire dense keep-list uses `fq6` (`FITQ_Q4K6`), ready for
     /// `CoreCharges::from_package` and `dense_trellis_k6` validation.
     pub fn is_uniform_fq6_core(&self) -> bool {
         self.core_codes_present.len() == 1 && self.core_codes_present.contains(&FITQ_Q4K6)
     }
 
-    /// Build the shared `CoreProjection` map for an `fq6` dense core, ready to hand
+    /// Build the shared `CoreProjection` map for a native dense core, ready to hand
     /// directly to `core_admission::CoreCharges::from_package` / `CompactCore`.
     pub fn dense_core_projections(&self) -> Result<BTreeMap<String, CoreProjection>> {
         self.core_projections
@@ -1368,9 +1383,10 @@ pub fn resolve_prefill_policy(
     })
 }
 
-/// Dense `fq6` (or `plain8`) core memory accounting for one RTX coordinator rank.
+/// Dense core memory accounting for one RTX coordinator rank.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Qwen4Fitq2CoreRankMemory {
+    pub format: String,
     pub rank: usize,
     pub projection_count: usize,
     pub weight_arena: WeightArenaLayout,
@@ -1435,6 +1451,7 @@ impl Qwen4Fitq2CoreMemory {
                 .checked_add(u64::try_from(weight_arena.bytes())?)
                 .context("dense core arena total overflow")?;
             ranks.push(Qwen4Fitq2CoreRankMemory {
+                format: catalog.core_format_label(),
                 rank,
                 projection_count,
                 weight_arena,
@@ -1601,7 +1618,7 @@ impl Qwen4Fitq2RtxRankMemory {
             MemoryItem {
                 category: Category::Weights,
                 group: "FITQ2 dense core weight arena".into(),
-                format: "fitq2-fq6".into(),
+                format: self.core.format.clone(),
                 bytes: self.core.weight_arena.bytes() as u64,
                 basis: Basis::Exact,
                 lifetime: ItemLifetime::ReadyResident,
@@ -2925,7 +2942,7 @@ pub mod test_fixture {
         /// Each expert's FC2 code is the one `down_code_shift` places after its FC1 code in the
         /// layer's list (0: FC2 shares the FC1 code).
         pub down_code_shift: usize,
-        /// Dense keep-list code (`"fq6"` default, or `"plain8"`).
+        /// Dense keep-list code (defaults to `"fq6"`).
         pub core_code: &'static str,
         /// Three-state `a8_block_size`: `None` omits field (`Default`),
         /// `Some(None)` sets `null` (`WholeToken`), `Some(Some(n))` sets integer `n`.
@@ -2974,6 +2991,17 @@ pub mod test_fixture {
         }
     }
 
+    fn dense_spec(name: &str) -> Result<(usize, u32)> {
+        if name == "plain8" {
+            return Ok((0, 0));
+        }
+        let marker = DENSE_STORAGE_CODES.iter().copied()
+            .find(|&m| cuteafd_loader_io::formats::fitq2::slots::code_kind(m) == Some(name))
+            .with_context(|| format!("unsupported fixture core_code {name}"))?;
+        let (_, words, unit) = code_spec(marker)?;
+        Ok((words, unit))
+    }
+
     fn code_spec(code: usize) -> Result<(&'static str, usize, u32)> {
         use cuteafd_loader_io::formats::exl3_storage::{
             FITQ_FQ0P5, FITQ_FQ0P75, FITQ_FQ1, FITQ_FQ1P25, FITQ_FQ1P5, FITQ_FQ1P75,
@@ -2993,6 +3021,7 @@ pub mod test_fixture {
             4 => ("fq4", 32, 0x3df6_2acf),
             FITQ_Q3K4P5 => ("fq4p5", 36, 0x3dfc_e181),
             FITQ_Q3K5 => ("fq5", 40, 0x3d07_3d59),
+            FITQ_Q3K5P5 => ("fq5p5", 44, 0x3d1d_dc2b),
             FITQ_Q4K6 => ("fq6", 48, 0x3d11_6618),
             other => bail!("unsupported test fixture FITQ code {other}"),
         })
@@ -3434,11 +3463,7 @@ pub mod test_fixture {
         }
 
         // Dense core keep-list (all 261 projections: lm_head + 40 layers).
-        let (core_w, core_unit) = match spec.core_code {
-            "fq6" => (48usize, 0x3d11_6618u32),
-            "plain8" => (0, 0),
-            other => bail!("unsupported fixture core_code {other}"),
-        };
+        let (core_w, core_unit) = dense_spec(spec.core_code)?;
         for (name, shape) in keep_list_expected(&cfg) {
             let [n, k] = [shape[0], shape[1]];
             let stem = name.strip_suffix(".weight").unwrap_or(&name);
@@ -4578,11 +4603,7 @@ pub mod test_fixture {
         }
 
         // Dense core keep-list.
-        let (core_w, core_unit) = match spec.core_code {
-            "fq6" => (48usize, 0x3d11_6618u32),
-            "plain8" => (0, 0),
-            other => bail!("unsupported compact fixture core_code {other}"),
-        };
+        let (core_w, core_unit) = dense_spec(spec.core_code)?;
         for (name, shape) in keep_list_expected(&cfg) {
             let [n, k] = [shape[0], shape[1]];
             let stem = name.strip_suffix(".weight").unwrap_or(&name);
@@ -5033,6 +5054,37 @@ print(json.dumps([(marker, pair, tags[pair]) for marker, pair in uniform.items()
         Ok(())
     }
 
+    fn check_half_step_core_memory_and_refusal(fq6_bank: &Path) -> Result<()> {
+        for (code, marker, tile) in [
+            ("fq4p5", FITQ_Q3K4P5, 144usize),
+            ("fq5", FITQ_Q3K5, 160),
+            ("fq5p5", FITQ_Q3K5P5, 176),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let mut spec = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);
+            spec.core_code = code;
+            write_qwen4_fitq2_snapshot(dir.path(), &spec)?;
+            let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+            let catalog = Qwen4Fitq2Catalog::open(&view)?;
+            assert_eq!(catalog.core_codes_present, BTreeSet::from([marker]));
+            for projection in catalog.core_projections.values() {
+                let [n, k] = projection.shape;
+                let tiles = n / 16 * (k / 16) * tile;
+                assert_eq!(projection.resident_bytes()?, tiles + 4 * n + 2 * (n + k));
+            }
+            for rtx in [1, 2] {
+                let topo = Qwen4Fitq2Topology::new(rtx, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?;
+                let memory = Qwen4Fitq2CoreMemory::compute(&catalog, &topo, &topo.layer_owners(None)?)?;
+                assert_eq!(memory.ranks.len(), rtx);
+                assert!(memory.ranks.iter().all(|rank| rank.format == format!("fitq2-{code}")));
+                let err = verify_program_bank(&catalog, &topo, fq6_bank, Request::Auto,
+                    SparkReplyFormat::Bf16, &vec![188; rtx]).unwrap_err();
+                assert!(err.to_string().contains("dense core program verification"), "{err:#}");
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn spark_1_2_4_8_and_rtx_1_2_memory_table_zero_other_and_uneven_refusal() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -5141,7 +5193,9 @@ print(json.dumps([(marker, pair, tags[pair]) for marker, pair in uniform.items()
         assert!(spark_arena_by_world[&4] > spark_arena_by_world[&8]);
         let ratio_4_to_8 = spark_arena_by_world[&4] as f64 / spark_arena_by_world[&8] as f64;
         assert!((1.9..=2.1).contains(&ratio_4_to_8), "expected ~2x reduction 4->8 Sparks, got {ratio_4_to_8:.3}");
-        Ok(())
+
+        // Use the same verified fq6 bank with identical routed experts.
+        check_half_step_core_memory_and_refusal(&manifest)
     }
 
     #[test]

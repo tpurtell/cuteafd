@@ -55,7 +55,7 @@ use cuteafd_core::{
 };
 use cuteafd_loader_io::formats::{
     exl3_contract::{mtp, routed},
-    exl3_storage::{fitq_fixed_factor, fitq_srow_header_bytes, FITQ_Q4K6},
+    exl3_storage::{fitq_fixed_factor, fitq_srow_header_bytes},
     fitq2::{check_n64_major_geometry, check_slice, fitq2_marker_tile_bytes, Kind, Manifest, Record},
     mapped_table::table_reactor_workspace_bytes,
 };
@@ -2132,18 +2132,6 @@ fn is_incomplete_fixture_error(err: &anyhow::Error) -> bool {
         || msg.contains("has no active routed-expert codes")
 }
 
-fn core_format_label(catalog: &Qwen4Fitq2Catalog) -> String {
-    if catalog.core_codes_present.len() == 1 {
-        if catalog.core_codes_present.contains(&FITQ_Q4K6) {
-            return "fitq2-fq6".into();
-        }
-        if catalog.core_codes_present.contains(&8) {
-            return "fitq2-plain8".into();
-        }
-    }
-    "fitq2-dense".into()
-}
-
 fn qwen4_fitq2_model_spec(cfg: &Qwen4Config, checkpoint: &Checkpoint) -> ModelSpec {
     let layers = (0..cfg.layers)
         .map(|layer| match cfg.attention[layer] {
@@ -3194,7 +3182,7 @@ pub fn solve_fitq2_memory_layout_with_draft(
         None
     };
 
-    let core_format = core_format_label(catalog);
+    let core_format = catalog.core_format_label();
     let graph_key = QwenGraphShapeKey::resolve(rtx, remote);
     let gpu_reserve_items = reserve::gpu_item(cfg.family_id());
 
