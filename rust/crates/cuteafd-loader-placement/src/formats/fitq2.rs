@@ -395,6 +395,14 @@ impl SlotDispatchGap {
     }
 }
 
+/// Canonical Option-C `fitq2_routed_layout` manifest tag for `tile_order`.
+pub const fn routed_layout_name(tile_order: ExpertTileOrder) -> &'static str {
+    match tile_order {
+        ExpertTileOrder::InputMajor => "option_c_input_major",
+        ExpertTileOrder::N64Major => "option_c_n64_major",
+    }
+}
+
 /// The exporter's record of a FITQ 2.0 slot-class binary (`v41_exl3.json` `fitq2_slots`, #1053),
 /// parsed and checked the same way by placement and the runtime.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -423,10 +431,11 @@ impl Fitq2SlotsRecord {
     }
 
     /// The record's class, checked against this engine's slot ABI and against the export's own
-    /// `bits`, `native_info_version` and `activations`: a slot-class binary is a routed INT8 decode
-    /// (`a8_decode`) whose `bits` are its class menu.
-    pub fn class(&self, bits: &[usize], native_info_version: Option<u32>, activations: Option<&str>)
-        -> Result<cuteafd_loader_io::formats::fitq2::slots::SlotClass> {
+    /// `bits`, `native_info_version`, `activations` and `fitq2_routed_layout`: a slot-class binary is
+    /// a routed INT8 decode (`a8_decode`) whose `bits` are its class menu and whose Option-C layout
+    /// is its tile order's.
+    pub fn class(&self, bits: &[usize], native_info_version: Option<u32>, activations: Option<&str>,
+        routed_layout: Option<&str>) -> Result<cuteafd_loader_io::formats::fitq2::slots::SlotClass> {
         use cuteafd_loader_io::formats::fitq2::slots::{code_menu_mask, SlotClass, SLOT_ABI_VERSION, SLOT_COUNT};
         let class = SlotClass::from_name(&self.slot_class)?;
         ensure!(self.abi_version == SLOT_ABI_VERSION && self.slot_count == SLOT_COUNT
@@ -441,6 +450,8 @@ impl Fitq2SlotsRecord {
         ensure!(self.path == "a8_decode" && activations == Some("a8"),
             "FITQ 2.0 slot exports are routed INT8 decode programs (path a8_decode, activations a8), got path {:?} \
              and activations {activations:?}", self.path);
+        ensure!(routed_layout == Some(routed_layout_name(self.tile_order)),
+            "FITQ 2.0 slot export tile order {:?} differs from its routed layout {routed_layout:?}", self.tile_order);
         Ok(class)
     }
 }

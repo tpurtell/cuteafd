@@ -37,13 +37,7 @@ use cuteafd_loader_placement::{
 };
 use std::collections::BTreeSet;
 
-/// Canonical Option-C `fitq2_routed_layout` manifest tag for `tile_order`.
-pub const fn routed_layout_name(tile_order: ExpertTileOrder) -> &'static str {
-    match tile_order {
-        ExpertTileOrder::InputMajor => "option_c_input_major",
-        ExpertTileOrder::N64Major => "option_c_n64_major",
-    }
-}
+pub use cuteafd_loader_placement::formats::fitq2::routed_layout_name;
 
 fn strip_routed_module_suffix(prefix: &str) -> &str {
     for suffix in [".mlp", ".ffn", ".block_sparse_moe"] {

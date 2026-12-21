@@ -640,7 +640,8 @@ impl Manifest {
                 cuteafd_ffi::SLOT_NATIVE_INFO_VERSION);
             return Ok(None);
         };
-        let class = record.class(&self.bits, self.native_info_version, self.activations.as_deref())?;
+        let class = record.class(&self.bits, self.native_info_version, self.activations.as_deref(),
+            self.fitq2_routed_layout.as_deref())?;
         ensure!(self.fitq_ws_a8.is_none() && self.fitq_ws_a16_fused_sum.is_none(),
             "a FITQ 2.0 slot export (routed INT8 decode) carries no WS A8 or fused-sum contract");
         ensure!(self.codebook.as_deref() == Some("fitq") && self.fitq_srow_bytes == 4
@@ -650,9 +651,6 @@ impl Manifest {
             && matches!(self.output_dtype.as_str(), "fp32" | "bf16"),
             "a FITQ 2.0 slot export must be a packed-route BF16-input FITQ decode program of 1..=64 rows with \
              route block 8 and FP32 row scales");
-        ensure!(self.fitq2_routed_layout.as_deref() == Some(super::fitq2::routed_layout_name(record.tile_order)),
-            "FITQ 2.0 slot export tile order {:?} differs from its routed layout {:?}", record.tile_order,
-            self.fitq2_routed_layout);
         let labels = self.objects.iter().map(|object| object.label.as_str()).collect::<Vec<_>>();
         ensure!(labels == ["v41_exl3_core", "v41_exl3_sum"],
             "a FITQ 2.0 slot export ships its core and a separate top-k sum, got {labels:?}");
