@@ -164,6 +164,28 @@ else:
                                              "multiples of 128, not \\[64, 128\\]"):
             fitq2.Plan.from_adapter(adapter)
 
+    def test_fitq2_plan_keeps_outer_vision_unsplit_for_qwen4_moe(snapshot):
+        """Review #3917: ``qwen4_moe`` does not opt into outer-vision splitting, so its FITQ 2.0 plan is
+        byte-identical to ``split_outer_vision=False`` even when ``embed_tokens`` + ``model.visual.*`` > ``max_bytes``."""
+        from mcq import fitq2
+        src = sourcing.SnapshotSource(snapshot)
+        # embed + layer-00 (GDN, all 128-aligned) + head exercises real Qwen4 embed_tokens + model.visual.*.
+        ad = qwen4_moe.Adapter(src, tiny.prompts(), core_widths=(6,), expert_bits=4,
+                               units=["embed", "layer-00", "head"])
+        vis_names = [n for n in src.inventory() if n.startswith("model.visual.")]
+        embed_bytes = src.inventory()[PREFIX + "embed_tokens.weight"].nbytes
+        vis_bytes = sum(src.inventory()[n].nbytes for n in vis_names)
+        bounds = dict(min_bytes=1, max_bytes=max(embed_bytes, vis_bytes) + min(embed_bytes, vis_bytes) // 2)
+        assert embed_bytes + vis_bytes > bounds["max_bytes"]
+        default = fitq2.Plan.from_adapter(ad, **bounds)
+        unsplit = fitq2.Plan.from_adapter(ad, split_outer_vision=False, **bounds)
+        split = fitq2.Plan.from_adapter(ad, split_outer_vision=True, **bounds)
+        assert (default.files, default.group, default.shard_of, default.sizes, default.data_offsets, default.slots) == (
+            unsplit.files, unsplit.group, unsplit.shard_of, unsplit.sizes, unsplit.data_offsets, unsplit.slots)
+        assert all(default.header(f) == unsplit.header(f) for f in default.files)
+        assert all(default.shard_of[n] == default.shard_of[PREFIX + "embed_tokens.weight"] for n in vis_names)
+        assert any(split.shard_of[n] != split.shard_of[PREFIX + "embed_tokens.weight"] for n in vis_names)
+
     def test_mc_compact_views_require_integer_k6_or_k8(snapshot, tmp_path):
         from mcq import fork, writer
 

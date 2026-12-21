@@ -1219,3 +1219,172 @@ def test_release_takes_a_real_verify_fitq2_report_as_the_verification_and_cards_
 
 def report_shard(output):
     return json.loads((output / fitq2.MANIFEST).read_text())["meta"]["shards"][-1]["file"]
+
+
+def _plan_layout_signature(plan):
+    """Complete byte-level shard layout signature (files, groups, shard map, offsets, slots, headers)."""
+    return (
+        list(plan.files),
+        dict(plan.group),
+        dict(plan.shard_of),
+        dict(plan.sizes),
+        dict(plan.data_offsets),
+        {f: list(plan.slots[f]) for f in plan.files},
+        {f: plan.header(f) for f in plan.files},
+    )
+
+
+def test_outer_vision_split_is_opt_in_and_preserves_qwen4_and_nemochonk_plans(tmp_path):
+    """Review #3917: outer-vision packing split is strictly opt-in via ``adapter.split_outer_vision = True`` so
+    existing families (``qwen4_moe``, ``glm5_flash``, ``ling3``, ``nemochonk``) keep byte-identical FITQ 2.0 plans."""
+    import torch
+    from safetensors.torch import save_file
+    from mcq import source as sourcing
+    from mcq.adapters import glm5_flash, ling3, muse_glimmer, nemochonk, qwen4_moe
+    from mcq.source import Extent, ReadUnit
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import mcq_nemochonk_tiny as nemo_tiny
+
+    # Only MuseGlimmer opts into outer-vision splitting; all prior families stay untouched.
+    assert getattr(muse_glimmer.Adapter, "split_outer_vision", False) is True
+    for cls in (qwen4_moe.Adapter, glm5_flash.Adapter, ling3.Adapter, nemochonk.Adapter):
+        assert getattr(cls, "split_outer_vision", False) is False, cls
+
+    # 1. Qwen4 MoE-shaped tiny adapter with model.visual.* in unit "embed": default plan is byte-identical
+    #    to split_outer_vision=False (pre-change plan), whereas split_outer_vision=True separates them.
+    qwen4_stub = StubAdapter(tmp_path / "qwen4")
+    qwen4_stub.name = "qwen4_moe"
+    vis_extents = []
+    for vname, vshape in (
+        ("model.visual.patch_embed.proj.weight", (256, 256)),
+        ("model.visual.blocks.0.attn.qkv.weight", (256, 256)),
+        ("model.visual.merger.linear_fc1.weight", (256, 128)),
+    ):
+        qwen4_stub.inventory[vname] = SimpleNamespace(dtype="BF16", shape=list(vshape))
+        qwen4_stub.roles[vname] = "native"
+        vis_extents.append(Extent(vname, "model.safetensors", 0, fitq2._nbytes("BF16", vshape), "BF16", vshape))
+    qwen4_stub.reads["embed"] = [ReadUnit("embed", (*qwen4_stub.reads["embed"][0].extents, *vis_extents))]
+    embed_bytes = fitq2._nbytes("BF16", (VOCAB, HIDDEN))
+    vision_bytes = sum(e.nbytes for e in vis_extents)
+    # Pick max_bytes strictly above each piece alone and below their sum so split_outer_vision=True splits them.
+    qwen4_bounds = dict(min_bytes=1, max_bytes=max(embed_bytes, vision_bytes) + 16_384)
+    assert embed_bytes + vision_bytes > qwen4_bounds["max_bytes"]
+
+    qwen4_default = fitq2.Plan.from_adapter(qwen4_stub, **qwen4_bounds)
+    qwen4_unsplit = fitq2.Plan.from_adapter(qwen4_stub, split_outer_vision=False, **qwen4_bounds)
+    qwen4_split = fitq2.Plan.from_adapter(qwen4_stub, split_outer_vision=True, **qwen4_bounds)
+    assert _plan_layout_signature(qwen4_default) == _plan_layout_signature(qwen4_unsplit)
+    assert (qwen4_default.shard_of["model.embed_tokens.weight"]
+            == qwen4_default.shard_of["model.visual.patch_embed.proj.weight"])
+    assert (qwen4_split.shard_of["model.embed_tokens.weight"]
+            != qwen4_split.shard_of["model.visual.patch_embed.proj.weight"])
+    assert _plan_layout_signature(qwen4_default) != _plan_layout_signature(qwen4_split)
+
+    # 2. Real NemoChonk tiny adapter WITH vision tower (vision_encoder.*, patch_merger.*, pre_mm_projector_norm.*):
+    #    default Plan.from_adapter is byte-identical to split_outer_vision=False.
+    pattern = "M-M*EMEM-"
+    sharing = ",".join("full" if m == "*" else "off" for m in pattern)
+    dsa_trunk = dict(topk=4, n_heads=4, head_dim=128, rope_head_dim=0, match_nope=True, ssmax_scaling=False,
+                     norm_eps=1e-6, sharing=sharing, fp8_indexer=True, fp8_kv_cache=True)
+    dsa_mtp = dict(dsa_trunk, sharing=None, fp8_kv_cache=False)
+    nemo_doc = dict(
+        dim=256, n_layers=len(pattern), head_dim=256, hidden_dim=256, n_heads=2, n_kv_heads=1, rope_theta=10000.0,
+        norm_eps=1e-5, vocab_size=128, tied_embeddings=False, max_position_embeddings=4096, nope="nope",
+        dsa=dsa_trunk,
+        moe=dict(expert_parallel=1, expert_model_parallel=1, route_every_n=1, first_k_dense_replace=0,
+                 num_experts=4, num_experts_per_tok=2, num_expert_groups=1, num_expert_groups_per_tok=1,
+                 routed_scale=3.16, expert_hidden_dim=256, num_shared_experts=1, expert_latent_dim=128,
+                 expert_latent_rms_norm=True, shortcut_moe_pos1=True, experts_fake_quant="mxfp4",
+                 renorm_strategy="NORMALIZED_SIGMOID", use_load_balancing_bias=True, router_bias_space="logit"),
+        vision_encoder=dict(image_token_id=10, image_break_token_id=12, image_end_token_id=13, intermediate_size=128,
+                            num_hidden_layers=2, num_attention_heads=2, mm_projector_id="patch_merge",
+                            spatial_merge_size=2, hidden_size=64, num_channels=3, image_size=56, max_image_size=56,
+                            patch_size=14, rope_theta=10000.0, add_pre_mm_projector_layer_norm=True,
+                            adapter_bias=False, projector_gelu_tanh_approximate=True),
+        mtp=dict(n_layers=1, depth=3, ragged_attention=None, target_activation_layers="-1", norm_strategy="megatron",
+                 dspark=None, is_moe=True, nope="nope", dsa=dsa_mtp),
+        hybrid_layer_pattern=pattern, layer_naming_convention="megatron", ffn_type="squared_relu",
+        squared_relu_tanh_clamp_scale=16.0, unemb_logits_in_fp32=True,
+        gdp=dict(n_qk_heads=2, n_v_heads=2, qk_head_dim=128, v_head_dim=128, conv_kernel_size=4, output_gate="mamba2",
+                 decay=dict(activation="softplus", lower_bound=-20.0), num_householder=3),
+        residual=dict(residual_discount=None, wide_residual=dict(num_residuals=3, wide_embedding=False,
+                                                                 write_init_scale=0.01,
+                                                                 retention=dict(init=0.999, max_forget=0.1))),
+        converted=dict(PackMxfp4RoutedExperts=True),
+    )
+    snap = nemo_tiny.snapshot_path(tmp_path / "nemochonk")
+    snap.mkdir(parents=True)
+    (snap / "params.json").write_text(json.dumps(nemo_doc, sort_keys=True))
+    for asset in ("LICENSE.md", "tekken.json"):
+        (snap / asset).write_text(json.dumps(dict(asset=asset)))
+    r = nemochonk._reference()
+    cfg = r.config.NemoChonkConfig.from_dict(nemo_doc)
+    model = r.model.NemoChonkForConditionalGeneration(cfg, include_mtp=True, include_vision=True)
+    nemo_tiny._fill(model, torch.Generator().manual_seed(11))
+    tensors = {k: v.detach().clone().contiguous() for k, v in model.checkpoint_tensor_bindings().items()}
+    save_file(tensors, str(snap / "consolidated-00001-of-00001.safetensors"))
+    (snap / "consolidated.safetensors.index.json").write_text(json.dumps(dict(
+        metadata=dict(total_size=sum(t.numel() * t.element_size() for t in tensors.values())),
+        weight_map={k: "consolidated-00001-of-00001.safetensors" for k in sorted(tensors)},
+    )))
+    nemo_adapter = nemochonk.Adapter(sourcing.SnapshotSource(snap), nemo_tiny.prompts(), core_widths=(6,), expert_bits=4)
+    vis_names = [n for n in tensors if fitq2._OUTER_VISION.search(n)]
+    assert vis_names and "tok_embeddings.weight" in tensors
+    tok_bytes = tensors["tok_embeddings.weight"].numel() * tensors["tok_embeddings.weight"].element_size()
+    nemo_vis_bytes = sum(tensors[n].numel() * tensors[n].element_size() for n in vis_names)
+    # Choose max_bytes strictly above each part and below their sum so split_outer_vision=True would split them.
+    nemo_bounds = dict(min_bytes=1, max_bytes=max(tok_bytes, nemo_vis_bytes) + 16_384)
+    assert tok_bytes + nemo_vis_bytes > nemo_bounds["max_bytes"]
+
+    nemo_default = fitq2.Plan.from_adapter(nemo_adapter, core_code="fq6", **nemo_bounds)
+    nemo_unsplit = fitq2.Plan.from_adapter(nemo_adapter, core_code="fq6", split_outer_vision=False, **nemo_bounds)
+    nemo_split = fitq2.Plan.from_adapter(nemo_adapter, core_code="fq6", split_outer_vision=True, **nemo_bounds)
+    assert _plan_layout_signature(nemo_default) == _plan_layout_signature(nemo_unsplit)
+    assert all(nemo_default.shard_of[n] == nemo_default.shard_of["tok_embeddings.weight"] for n in vis_names)
+    assert any(nemo_split.shard_of[n] != nemo_split.shard_of["tok_embeddings.weight"] for n in vis_names)
+    assert _plan_layout_signature(nemo_default) != _plan_layout_signature(nemo_split)
+
+
+def test_fitq2_has_experts_fails_closed_on_missing_or_corrupt_manifest(tmp_path):
+    """Review #3917: ``release.fitq2_has_experts`` and ``release.check_card`` fail closed when
+    ``fitq_manifest.json`` is missing, unreadable, invalid JSON, or malformed."""
+    output, _, _ = write(tmp_path, small_plan(), directory="Model-FITQ2-K4")
+    card = tmp_path / "card.md"
+    card.write_text(
+        f"---\nlibrary_name: cuteafd\nbase_model: {SOURCE[0]}\nlicense: apache-2.0\n"
+        "tags:\n- fitq\n- fitq2\n- mixture-of-experts\n---\n\n"
+        "**Loading it needs CuteAFD's FITQ 2.0 loader.**\n\n**Engine fidelity is not measured yet.**\n"
+    )
+    assert release.fitq2_has_experts(output) is True
+    release.check_card(card, output, "Model-FITQ2-K4")
+
+    manifest_path = output / fitq2.MANIFEST
+    original = manifest_path.read_bytes()
+
+    # Dense-only manifest (zero role=="expert" tensors) returns False.
+    dense_doc = json.loads(original)
+    dense_doc["tensors"] = {k: v for k, v in dense_doc["tensors"].items() if v.get("role") != "expert"}
+    manifest_path.write_text(json.dumps(dense_doc))
+    assert release.fitq2_has_experts(output) is False
+
+    # Missing manifest fails closed.
+    manifest_path.unlink()
+    with pytest.raises(release.Refused, match="is missing"):
+        release.fitq2_has_experts(output)
+    with pytest.raises(release.Refused, match="is missing"):
+        release.check_card(card, output, "Model-FITQ2-K4")
+
+    # Corrupt JSON and invalid UTF-8 bytes fail closed.
+    for bad_bytes, match in (
+        (b"{not json", "not readable JSON"),
+        (b"\xff\xfe\x00", "not readable JSON"),
+        (b"[]", "no tensors object"),
+        (b"{}", "no tensors object"),
+        (b'{"tensors": []}', "no tensors object"),
+        (b'{"tensors": null}', "no tensors object"),
+    ):
+        manifest_path.write_bytes(bad_bytes)
+        with pytest.raises(release.Refused, match=match):
+            release.fitq2_has_experts(output)
+        with pytest.raises(release.Refused, match=match):
+            release.check_card(card, output, "Model-FITQ2-K4")

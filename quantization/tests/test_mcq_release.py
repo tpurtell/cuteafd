@@ -1102,3 +1102,28 @@ def test_a_fitq2_card_without_the_fitq2_fields_is_refused(fitq2_world, card):
                                                "no-loader": "FITQ 2.0 loader", "no-fidelity": "FITQ 2.0 loader"}[card]):
         w.make().run()
     assert not (w.package / "README.md").exists() and not w.api.adds
+
+
+@pytest.mark.parametrize("case", ["missing", "corrupt-json", "invalid-utf8", "missing-tensors", "list-tensors"])
+def test_fitq2_has_experts_fails_closed_when_manifest_missing_or_corrupt(fitq2_world, case):
+    w = fitq2_world
+    manifest = w.package / "fitq_manifest.json"
+    if case == "missing":
+        manifest.unlink()
+        match = "is missing"
+    elif case == "corrupt-json":
+        manifest.write_text("{not valid json")
+        match = "not readable JSON"
+    elif case == "invalid-utf8":
+        manifest.write_bytes(b"\xff\xfe\x00")
+        match = "not readable JSON"
+    elif case == "missing-tensors":
+        manifest.write_text("{}")
+        match = "no tensors object"
+    else:
+        manifest.write_text('{"tensors": []}')
+        match = "no tensors object"
+    with pytest.raises(release.Refused, match=match):
+        release.fitq2_has_experts(w.package)
+    with pytest.raises(release.Refused, match=match):
+        release.check_card(w.card, w.package, F2NAME)

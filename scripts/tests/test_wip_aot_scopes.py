@@ -1093,10 +1093,12 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/scope.txt" "${{CUTEAFD_PROGRAM_GEOMETRY}}|${{C
     assert argv[argv.index("--dense-trellis-families") + 1] == "glimmer"
     assert argv[argv.index("--fitq-srow-bytes") + 1] == "4"
 
-    # SM121 and context-split ONLY fail closed when CUTEAFD_ENABLE_MUSE_GLIMMER_AOT=ON.
-    for label, arch, split, needle in (
-        ("sm121", 121, "OFF", "coordinator programs require the SM120 build"),
-        ("split_only", 120, "ONLY", "Muse-Glimmer dense core programs cannot be exported with context-split ONLY"),
+    # SM121, context-split ONLY, and CUTEAFD_FITQ_SROW_BYTES=2 fail closed when CUTEAFD_ENABLE_MUSE_GLIMMER_AOT=ON.
+    for label, arch, split, extra_cmake, needle in (
+        ("sm121", 121, "OFF", "", "coordinator programs require the SM120 build"),
+        ("split_only", 120, "ONLY", "", "Muse-Glimmer dense core programs cannot be exported with context-split ONLY"),
+        ("srow2", 120, "OFF", "set(CUTEAFD_FITQ_SROW_BYTES 2)",
+         "CUTEAFD_ENABLE_MUSE_GLIMMER_AOT requires CUTEAFD_FITQ_SROW_BYTES=4"),
     ):
         src = tmp_path / label
         src.mkdir()
@@ -1105,6 +1107,7 @@ project(muse_glimmer_{label} NONE)
 set(CUTEAFD_CUDA_ARCHITECTURES {arch})
 set(CUTEAFD_CONTEXT_SPLIT_AOT {split})
 set(CUTEAFD_ENABLE_MUSE_GLIMMER_AOT ON)
+{extra_cmake}
 add_custom_target(cuteafd_verify_sparkinfer_source)
 include("{shared / 'dsv4_programs.cmake'}")
 """)

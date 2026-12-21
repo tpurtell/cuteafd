@@ -36,6 +36,7 @@ TABLES = {"qwen4_moe": ("Per-layer n-gram embedding (PLE) tables", "PLE tables")
 COMPONENTS = {"agentic": "agentic records", "exl3_standard": "standard-pack records"}
 NUMBERS = {2: "both", 3: "all three", 4: "all four"}
 PROCESSOR_FILES = ("preprocessor_config.json", "processor_config.json", "video_preprocessor_config.json")
+CHAT_BOILERPLATE = frozenset({"tokenize", "add_generation_prompt", "return_dict", "padding", "truncation"})
 
 
 class CardError(ValueError):
@@ -415,6 +416,12 @@ def render(output, *, name, siblings=None, source_snapshot=None, fidelity=None):
         if provenance.get("activations") == "original":
             text += " Every layer is calibrated on the original model's activations."
         lines.append(text)
+    chat = provenance.get("chat")
+    if isinstance(chat, dict):
+        options = [(k, v) for k, v in sorted(chat.items()) if k not in CHAT_BOILERPLATE and v not in (None, [])]
+        if options:
+            rendered = ", ".join(f"`{k}={json.dumps(v)}`" for k, v in options)
+            lines.append(f"- **Chat template options:** {rendered}.")
     covariance = (provenance.get("contract") or {}).get("covariance")
     if covariance:
         lines.append(f"- **Covariance contract:** `{covariance}`.")

@@ -196,17 +196,17 @@ def fitq2_source(package):
 
 
 def fitq2_has_experts(package):
-    """Whether a FITQ 2.0 package's manifest contains routed expert records (defaults True when no manifest is present)."""
+    """Whether a FITQ 2.0 package's manifest contains routed expert records; fails closed if the manifest is missing or malformed."""
     manifest = Path(package) / "fitq_manifest.json"
     if not manifest.is_file():
-        return True
+        raise Refused(f"{manifest} is missing")
     try:
         document = json.loads(manifest.read_text())
-    except ValueError as error:
-        raise Refused(f"{manifest} is not JSON: {error}") from None
+    except (OSError, ValueError) as error:
+        raise Refused(f"{manifest} is not readable JSON: {error}") from None
     tensors = document.get("tensors") if isinstance(document, dict) else None
     if not isinstance(tensors, dict):
-        return True
+        raise Refused(f"{manifest} has no tensors object")
     return any(isinstance(record, dict) and record.get("role") == "expert" for record in tensors.values())
 
 

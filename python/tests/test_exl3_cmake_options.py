@@ -671,6 +671,23 @@ file(WRITE "{out}" "GEOM=${{CUTEAFD_PROGRAM_GEOMETRY}}\\nDENSE=${{CUTEAFD_DENSE_
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('no compact storage', ' '.join(result.stderr.split()))
 
+    def test_muse_glimmer_aot_requires_fp32_fitq_srow_bytes(self):
+        # Combined build with CUTEAFD_ENABLE_MUSE_GLIMMER_AOT=ON defaults srow=4, accepts srow=4,
+        # and fails closed on srow=2 so Glimmer fq6 programs cannot compile with FP16 row scales.
+        with tempfile.TemporaryDirectory() as temporary:
+            root, build = Path(temporary), Path(temporary) / 'build'
+            (root / 'CMakeLists.txt').write_text(harness('120'))
+            base = ['-DCUTEAFD_ENABLE_MUSE_GLIMMER_AOT=ON', '-DCUTEAFD_EXPERT_FAMILIES=glmf:exl3-k4q4k6-fitq']
+            default = self.cmake(root, build, base)
+            self.assertEqual(default.returncode, 0, default.stdout + default.stderr)
+            self.assertIn('|srow=4', (build / 'exl3_glmf_k4q4k6_fitq_config.stamp').read_text())
+            fp32 = self.cmake(root, build, base + ['-DCUTEAFD_FITQ_SROW_BYTES=4'])
+            self.assertEqual(fp32.returncode, 0, fp32.stdout + fp32.stderr)
+            fp16 = self.cmake(root, build, base + ['-DCUTEAFD_FITQ_SROW_BYTES=2'])
+            self.assertNotEqual(fp16.returncode, 0)
+            self.assertIn('CUTEAFD_ENABLE_MUSE_GLIMMER_AOT requires CUTEAFD_FITQ_SROW_BYTES=4',
+                          ' '.join(fp16.stderr.split()))
+
 
 if __name__ == '__main__':
     unittest.main()

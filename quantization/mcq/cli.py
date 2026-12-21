@@ -771,6 +771,7 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
                       recipe=recipe.identity(), contract=identity["contract"], dataset=manifest["dataset"],
                       components=manifest["components"], corpus_manifest_xxh3_128=identity["corpus"],
                       activations=calibrate.ACTIVATIONS, tool=tool_commit(),
+                      **({"chat": dict(adapter.chat)} if getattr(adapter, "chat", None) else {}),
                       **({} if gpu_memory is None else {"gpu_memory": gpu_memory}))
     has_routed = bool(reply_ref.routed_layers(adapter))
     sums = None if (not has_routed or (not fitq and plans[rows[0].name].plain)) else reply_ref.LayerSums(
