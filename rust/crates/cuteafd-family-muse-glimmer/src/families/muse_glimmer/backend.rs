@@ -96,13 +96,17 @@ impl<'a, M> Glimmer<'a, M> {
             )?);
         }
         let count = rows.len();
-        let limit = if prefill {
-            self.prefill
+        if prefill {
+            ensure!(
+                count <= self.prefill,
+                "Glimmer scheduler must chunk prefill to Geometry::prefill_rows (got {count}, admitted {})",
+                self.prefill
+            );
         } else {
-            engine.width()
-        };
+            ensure!(count <= engine.width(), "Glimmer decode exceeds lane width");
+        }
         ensure!(
-            count > 0 && count <= limit && logit_rows <= count.min(engine.width()),
+            count > 0 && logit_rows <= count.min(engine.width()),
             "invalid Glimmer step geometry"
         );
         if prefill {

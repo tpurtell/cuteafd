@@ -54,7 +54,7 @@ impl KvLayout {
             .sliding
             .record_bytes(heads, cfg.head_dim)
             .next_multiple_of(16) as u64;
-        // Prefill reads current-unit K/V from scratch before committing to the ring.
+        // Prefill appends one decode-width strip before attending to its queries.
         // During verify, appends past the committed window must be reversible.
         let ring =
             cuteafd_core::prefix::swa_ring(cfg.sliding_window as u64, decode_rows, PAGE_ROWS)
