@@ -163,14 +163,17 @@ fn deployment(path: &Path, fitq: bool) -> Result<()> {
                     .map(|i| i.bytes)
                     .sum::<u64>()
             };
-            assert_eq!(bytes("cuBLAS handles"), 64 << 20);
-            assert_eq!(bytes("BLAS device initialization"), 2 << 20);
-            assert_eq!(bytes("shared/blas/linear"), 4 << 20);
-            assert_eq!(bytes("CUDA modules"), 85_983_232);
-            assert_eq!(bytes("BLAS and modules"), 0);
+            assert_eq!(bytes("cuBLAS handles"), 0);
+            assert_eq!(bytes("BLAS device initialization"), 0);
+            assert_eq!(bytes("shared/blas/linear"), 0);
+            assert_eq!(bytes("Glimmer vision AOT modules"), 0);
             assert_eq!(
-                bytes("Glimmer vision AOT modules"),
-                if device.index == 0 { 2 << 20 } else { 0 }
+                bytes("CUDA modules"),
+                if device.index == 0 {
+                    84 << 20
+                } else {
+                    82 << 20
+                }
             );
         }
     }
@@ -260,7 +263,10 @@ fn admission_respects_capacity_and_optional_owners() -> Result<()> {
         .items
         .iter()
         .any(|i| i.group == "Glimmer vision AOT modules"));
-    assert!(device.items.iter().any(|i| i.group == "shared/blas/linear"));
+    assert!(device
+        .items
+        .iter()
+        .any(|i| i.group == "CUDA modules" && i.bytes == 82 << 20));
     let weights = Checkpoint::open(dir.path())?.weights(0, 1)?;
     let accounting = report.fitq2.unwrap().resident_accounting.unwrap();
     assert_eq!(

@@ -176,38 +176,11 @@ pub fn solve(
     let mut components = Vec::new();
     let mut graph_policies = Vec::with_capacity(world);
     let mut allowances = Vec::new();
-    // The eager first forward always runs the BF16 vocabulary head, even
-    // with FITQ projections or graphs off. All linear calls share one serving
-    // thread and stream per device. The bundled tower uses native kernels.
-    let warmup = p::Lifetime {
-        first: p::Phase::Warmup,
-        last: p::Phase::Growth,
-    };
-    let mut blas = Vec::new();
     let mut mount = MountLoad::default();
     let mut transient = 0;
     let life = p::Lifetime::RESIDENT;
     for rank in 0..world {
         let gpu = p::Location::coordinator(rank as u8);
-        blas.push(p::serving::BlasOwners {
-            name: format!("Glimmer rank {rank} linear"),
-            process: "coordinator".into(),
-            thread: "glimmer/blas/serve".into(),
-            location: gpu,
-            gemm: true,
-            lt: false,
-            lifetime: warmup,
-            activation: p::Activation::always(),
-        });
-        // linear.cu kLinearBlasWorkspace is a separate tracked cudaMalloc.
-        allocations.push(p::Allocation::buffer(
-            format!("glimmer.r{rank}.blas"),
-            gpu,
-            4 << 20,
-            warmup,
-            Category::Workspace,
-            "shared/blas/linear",
-        ));
         let weights = WeightLayout::new(source, &cfg, rank, world)?;
         components.extend(p::weight_arena_components(
             &weights.arena,
@@ -242,21 +215,6 @@ pub fn solve(
             }
         };
         if rank == 0 && vision != MediaMode::Off {
-            // Native vision creates the full/window AOT entries after PreWeight.
-            // SM120 stage 1 and repeat, first ledger before GEMM (#1073):
-            // 676,618,912 untracked - 2,122,400 tails - 672,399,360 baseline.
-            const VISION_MODULE_BYTES: u64 = 2 << 20;
-            components.push(p::Component {
-                activation: p::Activation::always(),
-                bytes: p::ByteCurve::fixed(VISION_MODULE_BYTES, maximum),
-                kind: p::ComponentKind::PhysicalAllowance(p::Allowance {
-                    location: gpu,
-                    bytes: VISION_MODULE_BYTES,
-                    lifetime: life,
-                    source: "Glimmer vision AOT modules".into(),
-                    assumed: false,
-                }),
-            });
             let tower = weights.vision.as_ref().context("missing Glimmer tower")?;
             encoder = EncoderPlacement {
                 kind: EncoderKind::Rtx { gpu: 0 },
@@ -459,14 +417,6 @@ pub fn solve(
         },
     );
     contract.components.extend(components);
-    contract
-        .components
-        .extend(p::serving::blas_occupancy(p::serving::blas_components(
-            "sm_120",
-            &blas,
-            maximum,
-            contract.phase_order,
-        )?));
     let mode = if world == 1 {
         LayerMode::Whole {
             gpu: 0,
@@ -539,10 +489,16 @@ pub(super) fn layout(
     let (total, free) = layout::recipe_host_memory(opts)?;
     let host_headroom = placement::reserve::host(total, placement::reserve::DEFAULT_HOST_FLOOR);
     let mut budgets = Vec::new();
-    // BF16 TP1 PreWeight, SM120 driver 13.2, stage 1 (#1073):
-    // 672,399,360 B used minus 586,416,128 B context. Forecast only for
-    // other views/topologies. Live admission samples the actual modules.
-    const MODULE_BYTES: u64 = 85_983_232;
+    // Offline BF16 TP1 forecast from SM120 stage 1 (#1073), excluding
+    // context and allocation tails. Live PreWeight samples all selected
+    // programs together, including the full/windowed tower on rank zero.
+    let modules = |rank| {
+        if rank == 0 && report.vision != MediaMode::Off {
+            88_080_384
+        } else {
+            85_983_232
+        }
+    };
     let context = cuteafd_core::serving_capacity::SM120_CUDA_CONTEXT_BYTES;
     for (rank, &capacity) in opts.rtx_bytes.iter().enumerate() {
         budgets.push(p::Budget {
@@ -552,7 +508,7 @@ pub(super) fn layout(
             logical_bytes: capacity,
             headroom: placement::reserve::gpu(ID),
             baseline: p::Baseline::Forecast {
-                occupied: context + MODULE_BYTES,
+                occupied: context + modules(rank),
                 source: "SM120 context and modules".into(),
                 assumed: true,
             },
@@ -586,7 +542,7 @@ pub(super) fn layout(
             Category::Runtime,
             "CUDA modules",
             "sm_120",
-            MODULE_BYTES,
+            modules(rank),
             Basis::Estimated,
         ));
         items.extend(placement::reserve::gpu_item(ID));

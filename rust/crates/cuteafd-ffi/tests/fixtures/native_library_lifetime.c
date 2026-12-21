@@ -2203,3 +2203,22 @@ int cuteafd_v41_fp8_launch_rope(void *handle, const uint16_t *src, const float *
     (void)scratch; (void)bytes; (void)alpha; (void)out; (void)rows; (void)stream;
     return 98;
 }
+
+/* Full/windowed Muse programs are shared until their final owner retires. */
+static unsigned vision_refs[2];
+static int fail_window;
+void fixture_fail_window(int fail) { fail_window = fail; }
+int cuteafd_vision_attention_create_entry(int dim, int window, const char *group, void **out) {
+    *out = NULL;
+    if (dim != 96 || (unsigned)window > 1 || strcmp(group, "muse") || (window && fail_window))
+        return 1;
+    if (!vision_refs[window]++) event(window ? 'W' : 'F');
+    *out = &vision_refs[window];
+    return 0;
+}
+int cuteafd_vision_attention_destroy(void *owner) {
+    unsigned *refs = owner;
+    if (!*refs) return 1;
+    if (!--*refs) event(refs == vision_refs ? 'f' : 'w');
+    return 0;
+}

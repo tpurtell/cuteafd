@@ -72,6 +72,7 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
         })
         .collect::<Result<Vec<_>>>()?;
     let mut projections = std::collections::BTreeMap::new();
+    let mut vision_modules = None;
     let inventory = RuntimeInventory::measure(&lib, &ids, InventoryPhase::PreWeight, |id| {
         let rank = ids
             .iter()
@@ -82,6 +83,9 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
             package.load_matching(|s| s.contains("fitq_q4k6"))?;
         }
         projections.insert(id, ExactProjections::load(package, &layouts[rank], width)?);
+        if rank == 0 && args.vision.vision != MediaMode::Off {
+            vision_modules = Some(lib.preload_muse_vision()?);
+        }
         if world == 2 {
             lib.cuda_enable_peer(ids[1 - rank])?;
             lib.peer_exchange_initialize()?;
@@ -203,6 +207,8 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
         admitted.host_prefix.unwrap_or_default().0,
         media_bytes,
     )?;
+    // The local encoder now retains both AOT entries on the sampled device.
+    drop(vision_modules);
     let arenas = devices
         .iter()
         .zip(&layouts)
