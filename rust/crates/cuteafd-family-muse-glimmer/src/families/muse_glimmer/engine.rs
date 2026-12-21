@@ -1001,21 +1001,56 @@ impl Drop for Engine<'_> {
 mod tests {
     use super::*;
     #[test]
-    fn full_prefill_and_tail_preserve_sliding_history() {
+    fn full_prefill_and_tail_preserve_sliding_history() -> Result<()> {
+        use cuteafd_loader_muse_glimmer::families::muse_glimmer::GLIMMER_DEFAULT_KV;
+        let cfg = Config::parse(&serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader-muse-glimmer/tests/4bc2b405-config.json"
+        ))?)?;
         for width in [1, 16, 63, 64, 128] {
-            for count in [1, 63, 64, 65, 4095, 4096] {
-                let mut next = 0;
-                for strip in sliding_strips(count, width) {
-                    assert_eq!(strip.start, next);
-                    assert!((1..=width).contains(&strip.len()));
-                    let position = 100_003 + strip.start;
-                    let oldest_visible = position + 1 - 2048;
-                    assert!(position + strip.len() - 1 < oldest_visible + 2048 + width);
-                    next = strip.end;
+            let ring = KvLayout::new(&cfg, 2, GLIMMER_DEFAULT_KV, width)?.ring;
+            let stride = ring.rows as usize;
+            let mut records = vec![None; 2 * stride];
+            let mut history = [Vec::new(), Vec::new()];
+            // A full unit, then a packed tail. The member boundary falls
+            // inside a strip and slot 0 continues through its second wrap.
+            for members in [vec![(0usize, 4096)], vec![(1, 65), (0, 513)]] {
+                let mut rows = Vec::new();
+                for (slot, count) in members {
+                    let start = history[slot].len();
+                    rows.extend((start..start + count).map(|pos| (slot, pos)));
                 }
-                assert_eq!(next, count);
+                let mut next = 0;
+                for strip in sliding_strips(rows.len(), ring.step as usize) {
+                    assert_eq!(strip.start, next);
+                    assert!((1..=ring.step as usize).contains(&strip.len()));
+                    next = strip.end;
+                    let queries = &rows[strip];
+                    // text.cu appends the whole strip via record() before
+                    // attend() reads each query's causal window.
+                    for &(slot, pos) in queries {
+                        records[slot * stride + pos % stride] = Some((slot, pos));
+                        history[slot].push(Some((slot, pos)));
+                    }
+                    for &(slot, pos) in queries {
+                        let expected = &history[slot][pos.saturating_sub(2047)..=pos];
+                        let mut seen = 0;
+                        for run in ring.visible((pos + 1) as u64) {
+                            let start = slot * stride + run.slot as usize;
+                            let len = run.rows as usize;
+                            assert_eq!(
+                                records[start..start + len],
+                                expected[seen..seen + len],
+                                "width={width} slot={slot} pos={pos}"
+                            );
+                            seen += len;
+                        }
+                        assert_eq!(seen, expected.len());
+                    }
+                }
+                assert_eq!(next, rows.len());
             }
         }
+        Ok(())
     }
 
     #[test]
