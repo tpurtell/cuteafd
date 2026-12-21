@@ -1048,8 +1048,33 @@ impl Manifest {
         }
     }
 
+    /// One capacity's private allocations in the order the executor makes them (owner name as
+    /// [`Exl3WorkspaceLayout`] spells it after `capacity.<rows>.`, physical bytes): buffer-name
+    /// ordered owners not served by the shared arena, the LUT, then a slot-class binary's
+    /// absent-slot guard. The loader checks its allocations against this list, and the planner's
+    /// layout lists the same owners.
+    fn private_allocations(&self, epilogue: Exl3Epilogue, align: Exl3WorkspaceAlign, shared_arena: bool)
+        -> Result<Vec<(String, usize)>> {
+        let mut owners = Vec::new();
+        for (name, spec) in &self.buffers {
+            if name != &spec.allocation || !epilogue.allocates(name) || (shared_arena && !spec.zero_on_create) {
+                continue;
+            }
+            let bytes = align.physical_bytes(name, spec.bytes.max(16) as u64)?;
+            owners.push((format!("storage.{name}"), usize::try_from(bytes)?));
+        }
+        owners.push(("trellis_lut".into(), self.trellis_lut.bytes));
+        if self.fitq2_slots.is_some() {
+            owners.push(("slot_sentinel".into(), cuteafd_loader_io::formats::fitq2::slots::SLOT_SENTINEL_BYTES));
+        }
+        Ok(owners)
+    }
+
     fn workspace_bytes(&self, format: Exl3InputFormat, epilogue: Exl3Epilogue) -> Result<usize> {
         let mut bytes = self.trellis_lut.bytes.max(16);
+        if self.fitq2_slots.is_some() {
+            bytes += cuteafd_loader_io::formats::fitq2::slots::SLOT_SENTINEL_BYTES;
+        }
         for (name, buffer) in &self.buffers {
             if name == &buffer.allocation && epilogue.allocates(name) {
                 bytes = bytes
@@ -2441,13 +2466,25 @@ impl<'a> Exl3Execution<'a> {
         library.copy_h2d(lut_buffer.buffer, &lut)?;
         pointers.insert("trellis_lut_ptr".into(), lut_buffer.buffer);
         storage.push(lut_buffer);
-        // Every absent slot of a slot-class binary binds this one guard (DESIGN-1053 1.4(i)).
+        // Every absent slot of a slot-class binary binds this one guard (DESIGN-1053 1.4(i)); it
+        // is the private allocation right after the LUT, as the workspace plan prices it.
         let sentinel = meta.slots()?.map(|_| slot_sentinel(library)).transpose()?;
+        ensure!(segment.is_none() || sentinel.is_none(), "a FITQ 2.0 slot-class binary has no segments program");
+        let sentinel_buffer = sentinel.as_ref().map(|guard| guard.buffer);
+        storage.extend(sentinel);
+        if segment.is_none() {
+            let planned = meta.private_allocations(epilogue, align, shared.is_some())?;
+            ensure!(
+                storage.len() == planned.len()
+                    && storage.iter().zip(&planned).all(|(owner, (_, bytes))| owner.raw_buffer().bytes == *bytes),
+                "EXL3 private allocations differ from the planned workspace owners {planned:?}"
+            );
+        }
         let gated = meta.is_gated();
         let mut layers = Vec::with_capacity(members.len());
         for weight in bound() {
             let (mut pointers, mut values) = meta.layer_bindings(epilogue, dispatch.down_svh, &pointers,
-                &weight.layout, |name| weight.buffer(name), sentinel.as_ref().map(|guard| guard.buffer))?;
+                &weight.layout, |name| weight.buffer(name), sentinel_buffer)?;
             if let Some(contract) = &fitq_ws_a8 {
                 if let Some(shared) = contract.suh_check() {
                     weight.fitq_ws_a8_one_suh(library, meta.hidden, gated, shared)?;
@@ -2560,7 +2597,6 @@ impl<'a> Exl3Execution<'a> {
                 group_rows, topk: meta.top_k, modules, library, row_addresses: true, merged_rows_cap,
             });
         }
-        storage.extend(sentinel);
         Ok(Self {
             row_addresses: false,
             fused_sum,
@@ -4595,6 +4631,80 @@ mod tests {
                 {"label": "v41_exl3_sum", "pointer_slots": SUM_SLOTS,
                     "scalar_slots": ["weight_num_experts", "route_num_experts", "active_m"]}],
             "trellis_lut": {"file": "lut", "bytes": 16, "sha256": "test"}})
+    }
+
+    /// #1053 (a4) review #4051: the executor's private allocations for a slot-class binary (the
+    /// buffer owners, the LUT, then the 64 B absent-slot guard) are exactly the planned layout's
+    /// private owners and RTX receipts, and on the Spark assemble path its private bytes plus the
+    /// shared arena equal the planned budget; a paired export plans and allocates no guard.
+    #[test]
+    fn slot_private_allocations_reconcile_with_planned_layout_and_receipts() -> Result<()> {
+        use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SLOT_SENTINEL_BYTES};
+        use cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout;
+        let with_buffers = |mut doc: serde_json::Value, capacity: usize| {
+            doc["capacity"] = capacity.into();
+            doc["trellis_lut"]["bytes"] = 4096.into();
+            doc["buffers"] = serde_json::json!({
+                "fc1": {"allocation": "fc1", "dtype": "f32", "bytes": capacity * 1024, "zero_on_create": false},
+                "packed_route_count": {"allocation": "packed_route_count", "dtype": "i32", "bytes": 4,
+                    "zero_on_create": true},
+                "workspace": {"allocation": "workspace", "dtype": "i32", "bytes": capacity * 64,
+                    "zero_on_create": true}});
+            doc
+        };
+        let slot = |capacity| with_buffers(slot_manifest(SlotClass::L, 256), capacity);
+        let paired = |capacity| {
+            let mut doc = slot(capacity);
+            for key in ["fitq2_slots", "native_info_version", "activations"] {
+                doc.as_object_mut().unwrap().remove(key);
+            }
+            doc
+        };
+        for (label, manifests) in [("slot", vec![slot(1), slot(16)]), ("paired", vec![paired(1), paired(16)])] {
+            for align in [Exl3WorkspaceAlign::Standard, Exl3WorkspaceAlign::Align64K] {
+                let layout = Exl3WorkspaceLayout::from_manifests_with_align(&manifests, false, Exl3Epilogue::Sum,
+                    align)?;
+                let mut private = Vec::new();
+                for doc in &manifests {
+                    let meta: Manifest = serde_json::from_value(doc.clone())?;
+                    let owners = meta.private_allocations(Exl3Epilogue::Sum, align, true)?;
+                    assert_eq!(owners.last().map(|(name, _)| name == "slot_sentinel"), Some(label == "slot"));
+                    private.extend(owners.into_iter()
+                        .map(|(name, bytes)| (format!("capacity.{}.{name}", meta.capacity), bytes as u64)));
+                }
+                let planned_private = layout.owners.iter().filter(|owner| !owner.name.starts_with("shared."))
+                    .map(|owner| (owner.name.clone(), owner.bytes)).collect::<Vec<_>>();
+                assert_eq!(private, planned_private, "{label} {align:?}");
+                // RTX: the executor's storage receipts (`execution.<i>.storage.<n>` in allocation
+                // order) are the planner's receipts.
+                let receipts = Exl3WorkspaceLayout::rtx_receipts(
+                    layout.owners.iter().map(|owner| (owner.name.as_str(), owner.bytes)), &[1, 16])?;
+                let mut runtime = Vec::new();
+                for (index, doc) in manifests.iter().enumerate() {
+                    let meta: Manifest = serde_json::from_value(doc.clone())?;
+                    for (n, (_, bytes)) in meta.private_allocations(Exl3Epilogue::Sum, align, true)?.into_iter()
+                        .enumerate() {
+                        runtime.push((format!("execution.{index}.storage.{n}"), bytes as u64));
+                    }
+                }
+                let receipted = receipts.into_iter().filter(|(name, _)| name.contains(".storage."))
+                    .collect::<Vec<_>>();
+                assert_eq!(runtime, receipted, "{label} {align:?}");
+                // Spark assemble: executions' private bytes plus the shared arena are the plan.
+                let shared: u64 = layout.shared_owners().map(|(_, bytes, _)| bytes).sum();
+                let allocated: u64 = private.iter().map(|(_, bytes)| bytes).sum::<u64>() + shared;
+                assert_eq!(allocated, layout.bytes()?, "{label} {align:?}");
+                if align == Exl3WorkspaceAlign::Standard {
+                    assert_eq!(Exl3Workspace::plan_manifests(&manifests, Exl3InputFormat::Bf16,
+                        Exl3Epilogue::Sum)? as u64, allocated, "{label}");
+                }
+            }
+        }
+        let slot_meta: Manifest = serde_json::from_value(slot(16))?;
+        let paired_meta: Manifest = serde_json::from_value(paired(16))?;
+        assert_eq!(slot_meta.workspace_bytes(Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?,
+            paired_meta.workspace_bytes(Exl3InputFormat::Bf16, Exl3Epilogue::Sum)? + SLOT_SENTINEL_BYTES);
+        Ok(())
     }
 
     fn writer_geometry() -> cuteafd_core::ExpertGeometry {

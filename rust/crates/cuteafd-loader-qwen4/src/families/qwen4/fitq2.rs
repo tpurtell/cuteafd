@@ -1307,6 +1307,10 @@ pub fn resolve_prefill_policy(
             class.name()
         );
     }
+    // A slot package's routed prefill is exact until its A8 prefill programs exist (#1053 (c)),
+    // whatever an installed layout or the manifest-free estimate claims.
+    let paired = catalog.routed.abi() == Fitq2RoutedAbi::Paired;
+    let (rtx_ships_a8, spark_ships_a8) = (rtx_ships_a8 && paired, spark_ships_a8 && paired);
     let a8_allowed = catalog.a8_block.require_a8().is_ok();
     let wants_forced_core_a8 = matches!(request, Request::Parts { core: Mode::Int8, .. })
         || matches!(request, Request::Int8);
@@ -2930,9 +2934,9 @@ pub mod test_fixture {
         pub fused_gate_up: bool,
         /// Include an inactive `mtp.layers.0.mlp.experts.0.down_proj.weight` record.
         pub include_mtp: bool,
-        /// When true and `routed_codes.len() == 2`, assign `routed_codes[0]` to contiguous
-        /// lower half `0..E/2` (EP group 0) and `routed_codes[1]` to `E/2..E` (EP group 1)
-        /// instead of alternating `expert % 2` (for testing asymmetric EP group pricing).
+        /// When true, assign the routed codes to contiguous expert blocks (`routed_codes[0]` to
+        /// `0..E/n`, ...) instead of alternating `expert % n`: with 2 codes each EP2 group holds
+        /// one, with 4 each holds its own 2 (for testing asymmetric EP group pricing).
         pub routed_codes_by_contiguous_ep_half: bool,
         /// Emit a minimal valid mapped PLE `ngram_embedding.shard_0.weight` (`[16, width]`,
         /// `F8_E4M3`) on each active PLE layer (set `false` only when attaching a custom
@@ -3469,8 +3473,8 @@ pub mod test_fixture {
                 .map(|&c| code_spec(c))
                 .collect::<Result<_>>()?;
             for expert in 0..cfg.experts {
-                let code_idx = if spec.routed_codes_by_contiguous_ep_half && routed_specs.len() == 2 {
-                    usize::from(expert >= cfg.experts / 2)
+                let code_idx = if spec.routed_codes_by_contiguous_ep_half {
+                    expert * routed_specs.len() / cfg.experts
                 } else {
                     expert % routed_specs.len()
                 };
@@ -4611,8 +4615,8 @@ pub mod test_fixture {
         for layer in 0..cfg.layers {
             for expert in 0..cfg.experts {
                 let shard_idx = (layer + expert) % total_shards;
-                let code_idx = if spec.routed_codes_by_contiguous_ep_half && routed_specs.len() == 2 {
-                    usize::from(expert >= cfg.experts / 2)
+                let code_idx = if spec.routed_codes_by_contiguous_ep_half {
+                    expert * routed_specs.len() / cfg.experts
                 } else {
                     expert % routed_specs.len()
                 };

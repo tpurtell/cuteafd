@@ -8647,6 +8647,98 @@ mod tests {
         Ok(())
     }
 
+    /// #1053 (a4) review #4051: on 8 Sparks (EP2 x TP4) with each EP half holding its own code set
+    /// (experts 0..128 on fq1p25 + fq1p75, 128..256 on fq2 + fq2p5, class L overall), every Spark
+    /// rank stages only its EP half's two codes, its arena equals the memory table's layout, and
+    /// the halves' rank charges differ; the bank check and binding agree.
+    #[test]
+    fn slot_package_ep_halves_stage_their_own_code_sets_on_8_sparks() -> Result<()> {
+        use crate::families::qwen4::fitq2::test_fixture::install_fitq2_slot_program_bank;
+        use cuteafd_loader_io::formats::{exl3_storage::{FITQ_FQ1P25, FITQ_FQ1P75, FITQ_Q3K2P5}, fitq2::slots::SlotClass};
+        let dir = tempfile::tempdir()?;
+        let mut spec = Qwen4Fitq2FixtureSpec::for_flat(FITQ_FQ1P25);
+        spec.routed_codes = vec![FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2, FITQ_Q3K2P5];
+        spec.routed_codes_by_contiguous_ep_half = true;
+        write_qwen4_fitq2_snapshot(dir.path(), &spec)?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let catalog = Qwen4Fitq2Catalog::open(&view)?;
+        assert_eq!(catalog.routed, Fitq2RoutedPrograms::Slots(SlotClass::L));
+        let bank_dir = tempfile::tempdir()?;
+        let manifest = install_fitq2_slot_program_bank(bank_dir.path(), SlotClass::L, ExpertTileOrder::InputMajor)?;
+        let topology = Qwen4Fitq2Topology::new(1, 8, 0, 40, 2752, 3, 64, MountMode::DirectMount)?;
+        let bank = verify_program_bank(&catalog, &topology, &manifest, Request::Auto, SparkReplyFormat::Bf16, &[188])?;
+        let staging = Qwen4Fitq2StagingPlan::build(&view, &catalog, &topology, None, bank.resolved_prefill,
+            bank.tile_order)?;
+        staging.verify_binding(&view, &catalog, &topology, &bank)?;
+        let halves = [BTreeSet::from([FITQ_FQ1P25, FITQ_FQ1P75]), BTreeSet::from([FITQ_FQ2, FITQ_Q3K2P5])];
+        let mut groups = BTreeSet::new();
+        for rank in 0..8 {
+            let part = topology.spark_partition(&catalog.geometry, rank)?;
+            let half = usize::from(part.expert_start >= 128);
+            groups.insert((half, part.expert_count));
+            for (layer, plan) in &staging.spark_routed[rank] {
+                let tiers = plan.tiers.iter().map(|t| t.marker as usize).collect::<BTreeSet<_>>();
+                assert_eq!(tiers, halves[half], "Spark rank {rank} layer {layer}");
+                assert_eq!(plan.descriptor_map.len(), 3 * part.expert_count);
+                let (table, _) = layer_routed_arena_layout(&catalog, *layer, &part)?;
+                assert_eq!(table.into_iter().map(|(name, _, bytes)| (name, bytes)).collect::<Vec<_>>(),
+                    plan.arena_regions, "Spark rank {rank} layer {layer}");
+            }
+        }
+        assert_eq!(groups, BTreeSet::from([(0, 128), (1, 128)]));
+        let table = Qwen4Fitq2MemoryTable::build(&catalog, &topology, None, Request::Auto, Some(&manifest),
+            SparkReplyFormat::Bf16)?;
+        assert!(table.spark_ranks.iter().all(|rank| rank.other_bytes() == 0));
+        let weights = |rank: usize| staging.spark_routed[rank].iter().map(|(_, plan)| plan.arena_bytes).sum::<u64>();
+        assert_ne!(weights(0), weights(7), "the EP halves hold different codes");
+        Ok(())
+    }
+
+    /// #1053 (a4) review #4051: EXL3_PREFILL=auto never resolves routed Int8 for a slot package,
+    /// neither from the manifest-free estimate (`pkg_root = None`, which assumes a paired bank
+    /// ships A8) nor from stray `m<c>-a8` exports in an installed slot package; a paired
+    /// package under the same estimate still takes A8.
+    #[test]
+    fn slot_packages_resolve_exact_routed_prefill_under_auto() -> Result<()> {
+        use crate::families::qwen4::fitq2::{resolve_bank_prefill_policy, test_fixture::install_fitq2_slot_program_bank};
+        use cuteafd_loader_io::formats::{exl3_storage::{FITQ_FQ1P25, FITQ_FQ1P75}, fitq2::slots::SlotClass};
+        let dir = tempfile::tempdir()?;
+        let mut spec = Qwen4Fitq2FixtureSpec::for_flat(FITQ_FQ1P25);
+        spec.routed_codes = vec![FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2];
+        write_qwen4_fitq2_snapshot(dir.path(), &spec)?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let catalog = Qwen4Fitq2Catalog::open(&view)?;
+        let pair_dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(pair_dir.path(), &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR))?;
+        let pair_view = CheckpointView::select(pair_dir.path(), CoreView::Original)?;
+        let pair_catalog = Qwen4Fitq2Catalog::open(&pair_view)?;
+        let caps = [80, 128, 256, 1024, 2048, 2752];
+        let bank_dir = tempfile::tempdir()?;
+        install_fitq2_slot_program_bank(bank_dir.path(), SlotClass::L, ExpertTileOrder::InputMajor)?;
+        let pkg = bank_dir.path().join("exl3").join(catalog.package_name());
+        for layout in ["rtx-tp1", "tp2-rank0", "tp2-rank1"] {
+            for cap in caps {
+                let stray = pkg.join(layout).join(format!("m{cap}-a8"));
+                std::fs::create_dir_all(&stray)?;
+                std::fs::copy(pkg.join(layout).join(format!("m{cap}/v41_exl3.json")), stray.join("v41_exl3.json"))?;
+            }
+        }
+        for (rtx, sparks, onboard) in [(1, 0, 40), (1, 2, 20)] {
+            let (rows, waves) = if sparks == 0 { (4096, 1) } else { (2752, 3) };
+            let topology = Qwen4Fitq2Topology::new(rtx, sparks, onboard, 40, rows, waves, 64, MountMode::DirectMount)?;
+            for root in [None, Some(pkg.as_path())] {
+                let resolved = resolve_bank_prefill_policy(&catalog, &topology, root, &caps, Request::Auto,
+                    SparkReplyFormat::Bf16)?;
+                assert_eq!((resolved.rtx_routed, resolved.spark_routed),
+                    (Policy::Exact, (sparks > 0).then_some(Policy::Exact)), "{sparks} Sparks, root {root:?}");
+            }
+            let paired = resolve_bank_prefill_policy(&pair_catalog, &topology, None, &caps, Request::Auto,
+                SparkReplyFormat::Bf16)?;
+            assert_eq!(paired.rtx_routed, Policy::Int8, "{sparks} Sparks: the paired estimate keeps A8");
+        }
+        Ok(())
+    }
+
     /// #1053 (a4): the bank check applies the runtime's slot-record rules to every capacity: a
     /// slot package export without its record, with another class's record or with a record whose
     /// tile order differs from its routed layout is refused by name.

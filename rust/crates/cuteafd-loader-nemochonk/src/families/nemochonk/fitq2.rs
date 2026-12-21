@@ -1574,28 +1574,12 @@ pub fn verify_fitq2_routed_manifest(
         bits.as_slice() == tiers,
         "NemoChonk FITQ 2.0 routed manifest tiers {bits:?} differ from checkpoint {tiers:?}"
     );
-    // A slot package's exports are slot-class binaries whose bits are their class menu (#1053):
-    // they carry the record the runtime binds, checked by the same rules.
-    match Fitq2SlotsRecord::of(manifest)? {
-        Some(record) => {
-            let version = manifest
-                .get("native_info_version")
-                .and_then(Value::as_u64)
-                .map(u32::try_from)
-                .transpose()
-                .context("invalid native_info_version")?;
-            record.class(
-                &bits,
-                version,
-                manifest.get("activations").and_then(Value::as_str),
-                manifest.get("fitq2_routed_layout").and_then(Value::as_str),
-            )?;
-        }
-        None => ensure!(
-            tiers.len() <= 2,
-            "NemoChonk FITQ 2.0 slot package routed manifest (bits {bits:?}) lacks its fitq2_slots record"
-        ),
-    }
+    // A slot package's exports are slot-class binaries whose bits are their class menu (#1053);
+    // `manifest_a8` above already applied the record's class rules, so only its presence is left.
+    ensure!(
+        tiers.len() <= 2 || Fitq2SlotsRecord::of(manifest)?.is_some(),
+        "NemoChonk FITQ 2.0 slot package routed manifest (bits {bits:?}) lacks its fitq2_slots record"
+    );
     Ok(policy)
 }
 

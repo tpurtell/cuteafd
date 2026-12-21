@@ -1,5 +1,6 @@
 //! Retained EXL3 capacity arenas, read from the matching exported manifests.
 use super::{product, sum, CacheGeometryError};
+use cuteafd_loader_io::formats::fitq2::slots::SLOT_SENTINEL_BYTES;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -106,14 +107,15 @@ fn invalid(name: &str, what: &str) -> CacheGeometryError {
 
 impl Exl3WorkspaceLayout {
     /// Translate manifest owner names into the RTX executor's stable inventory IDs.
-    /// Private native buffers are allocated in buffer-name order, with the LUT
-    /// last: see cuteafd-daemon/src/shared/experts/exl3/execution.rs
+    /// Private native buffers are allocated in buffer-name order, then the LUT, then a
+    /// slot-class binary's absent-slot guard: see cuteafd-daemon-shared/src/shared/experts/exl3/execution.rs
     /// (`Manifest.buffers: BTreeMap<String, Buffer>` and the allocation loop).
     pub fn rtx_receipts<'a>(owners: impl IntoIterator<Item = (&'a str, u64)>,
         capacities: &[u32]) -> Result<Vec<(String, u64)>, CacheGeometryError> {
         let mut next_storage = vec![0usize; capacities.len()];
         let mut last_storage = vec![None; capacities.len()];
         let mut lut_seen = vec![false; capacities.len()];
+        let mut sentinel_seen = vec![false; capacities.len()];
         owners.into_iter().map(|(owner, bytes)| {
             let name = if owner == "output" {
                 owner.to_owned()
@@ -130,6 +132,15 @@ impl Exl3WorkspaceLayout {
                             return Err(invalid(owner, "duplicate RTX LUT allocation"));
                         }
                         lut_seen[index] = true;
+                        let storage = next_storage[index];
+                        next_storage[index] += 1;
+                        format!("execution.{index}.storage.{storage}")
+                    }
+                    "slot_sentinel" => {
+                        if !lut_seen[index] || sentinel_seen[index] {
+                            return Err(invalid(owner, "an RTX slot sentinel follows its LUT once"));
+                        }
+                        sentinel_seen[index] = true;
                         let storage = next_storage[index];
                         next_storage[index] += 1;
                         format!("execution.{index}.storage.{storage}")
@@ -239,6 +250,15 @@ impl Exl3WorkspaceLayout {
                     .max(16),
                 dtype: "bytes".into(),
             });
+            // A #1053 slot-class binary binds every absent slot to one guard the executor
+            // allocates right after the LUT (`experts/fitq2-slot-sentinel`).
+            if !manifest["fitq2_slots"].is_null() {
+                owners.push(Exl3WorkspaceOwner {
+                    name: format!("{prefix}.slot_sentinel"),
+                    bytes: SLOT_SENTINEL_BYTES as u64,
+                    dtype: "bytes".into(),
+                });
+            }
             match manifest["input_format"].as_str() {
                 Some("e4m3_k32") => (),
                 None | Some("bf16") if fp8_k32 => {
@@ -593,6 +613,9 @@ pub fn exl3_workspace_bytes_from_refs_with_align<'a>(
         let buffers = manifest["buffers"].as_object().ok_or_else(|| invalid("buffers", "missing allocation map"))?;
         private.push(manifest["trellis_lut"]["bytes"].as_u64()
             .ok_or_else(|| invalid("trellis_lut", "missing asset extent"))?.max(16));
+        if !manifest["fitq2_slots"].is_null() {
+            private.push(SLOT_SENTINEL_BYTES as u64);
+        }
         for (name, spec) in buffers {
             if name == "wire" { return Err(invalid(name, "reserved shared wire decode buffer name")); }
             let allocation = spec["allocation"].as_str().ok_or_else(|| invalid(name, "missing allocation owner"))?;
@@ -751,6 +774,39 @@ mod layout_tests {
             ["capacity.1.trellis_lut", "capacity.1.trellis_lut"],
         ] {
             assert!(Exl3WorkspaceLayout::rtx_receipts(bad.map(|name| (name, 32)), &[1, 16]).is_err(), "{bad:?}");
+        }
+    }
+
+    /// #1053 (a4): a slot-class binary's absent-slot guard is a 64 B private owner right after
+    /// its LUT, receipted as the next storage index; a paired export has none.
+    #[test]
+    fn slot_exports_plan_their_sentinel_after_the_lut() {
+        let mut slot = manifest(1, 64);
+        slot["fitq2_slots"] = json!({"slot_class": "L"});
+        let manifests = [slot, manifest(16, 1024)];
+        let layout = Exl3WorkspaceLayout::from_manifests(&manifests, false, Exl3Epilogue::Sum).unwrap();
+        let paired = Exl3WorkspaceLayout::from_manifests(&[manifest(1, 64), manifest(16, 1024)], false,
+            Exl3Epilogue::Sum).unwrap();
+        assert_eq!(layout.bytes().unwrap(), paired.bytes().unwrap() + SLOT_SENTINEL_BYTES as u64);
+        assert_eq!(exl3_workspace_bytes(&manifests, false, Exl3Epilogue::Sum).unwrap(), layout.bytes().unwrap());
+        let receipts = Exl3WorkspaceLayout::rtx_receipts(
+            layout.owners.iter().map(|owner| (owner.name.as_str(), owner.bytes)), &[1, 16]).unwrap();
+        let expected = [
+            ("execution.0.storage.0", 16), // state
+            ("execution.0.storage.1", 16), // trellis_lut
+            ("execution.0.storage.2", 64), // slot_sentinel
+            ("execution.1.storage.0", 16),
+            ("execution.1.storage.1", 16),
+            ("execution.0.shared.scratch.backing", 1024),
+        ].map(|(name, bytes)| (name.to_owned(), bytes));
+        assert_eq!(receipts, expected);
+        for bad in [
+            &["capacity.1.slot_sentinel", "capacity.1.trellis_lut"][..],
+            &["capacity.1.trellis_lut", "capacity.1.slot_sentinel", "capacity.1.slot_sentinel"],
+            &["capacity.1.trellis_lut", "capacity.1.slot_sentinel", "capacity.1.storage.z"],
+        ] {
+            assert!(Exl3WorkspaceLayout::rtx_receipts(bad.iter().map(|&name| (name, 64)), &[1, 16]).is_err(),
+                "{bad:?}");
         }
     }
 

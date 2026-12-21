@@ -5308,6 +5308,17 @@ mod fitq2_native_tests {
             assert!(report.mtp_routed_manifests_verified > 0);
             assert_eq!(report.rtx_routed_manifests_verified > 0, onboard > 0);
         }
+        // The offline planner (no installed bank) has no Spark workspace formula for slot programs.
+        let mut plan_opts = plan_options(1, 2, 16, 64);
+        plan_opts.vision = MediaMode::Off;
+        let layout = plan_opts.layout.as_mut().unwrap();
+        layout.spark_rank_bytes = vec![115u64 << 30; 2];
+        layout.decode_graphs = false;
+        layout.host_cache_bytes = Some(0);
+        let report = PlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap().plan(&plan_opts).unwrap();
+        let hints = report.hints.iter().map(|hint| hint.what.as_str()).collect::<Vec<_>>().join(" | ");
+        assert!(!report.fits && hints.contains("slot class L package has no offline Spark workspace estimate"),
+            "{hints}");
         // A slot package needs installed Spark layouts: remote workers have no slot estimate.
         let pkg = bank_dir.path().join("share/exl3")
             .join(Exl3Codebook::FitqF32.package_name("nemochonk_nano", SlotClass::L.menu()));

@@ -473,6 +473,15 @@ pub(super) fn plan_fitq2_spark_admission(
             .collect();
         return SparkAdmission::plan_fitq2(view, geometry, working, world, model, policy, &rank_inputs);
     }
+    // Remote workers are priced from the coordinator's pair/flat workspace formula.
+    if let cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms::Slots(class) = catalog.routed {
+        bail!(
+            "NemoChonk FITQ 2.0 slot class {} package {} has no Spark workspace estimate for remote workers \
+             (it holds pair and flat programs only); install its tp{world}-rank* layouts beside PROGRAMS.json",
+            class.name(),
+            pkg_dir.display()
+        );
+    }
 
     ensure!(
         world > 0 && cfg.moe.expert_hidden_dim % world == 0,
@@ -3677,13 +3686,29 @@ mod tests {
             executions,
         )?;
         let Err(error) = plan_fitq2_spark_admission(
-            &cfg, &cat, &view, geom, &working, rtx_gpus, sparks, model, fitq_prefill::Policy::Exact,
+            &cfg, &cat, &view, geom, &working, rtx_gpus, sparks, model.clone(), fitq_prefill::Policy::Exact,
             &manifest, None, None, &[120usize << 30; 2],
         ) else {
             panic!("the m80 slot program must be refused");
         };
         let error = format!("{error:#}");
         assert!(error.contains("Spark rank 0 m80") && error.contains("1..=64 rows"), "{error}");
+
+        // Without installed Spark layouts, remote workers have no slot workspace estimate.
+        let pkg = manifest.parent().unwrap().join("exl3")
+            .join(cuteafd_loader_io::Exl3Codebook::FitqF32.package_name("nemochonk_nano", SlotClass::L.menu()));
+        for rank in 0..sparks {
+            std::fs::remove_dir_all(pkg.join(format!("tp{sparks}-rank{rank}")))?;
+        }
+        let Err(error) = plan_fitq2_spark_admission(
+            &cfg, &cat, &view, geom, &working, rtx_gpus, sparks, model, fitq_prefill::Policy::Exact,
+            &manifest, None, None, &[120usize << 30; 2],
+        ) else {
+            panic!("a slot package without Spark layouts must be refused for remote workers");
+        };
+        let error = format!("{error:#}");
+        assert!(error.contains("slot class L") && error.contains("no Spark workspace estimate for remote workers"),
+            "{error}");
         Ok(())
     }
 
