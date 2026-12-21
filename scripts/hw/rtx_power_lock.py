@@ -30,6 +30,11 @@ LOCK_WATTS = 425
 RESTORE_WATTS = 600
 LOCK_GPUS: tuple[int, ...] = (0, 1)
 DEFAULT_CONFIG_PATH = Path("/etc/gpu-powerd/config.toml")
+STANDARD_POWERD_PATHS: tuple[Path, ...] = (
+    Path("/home/linuxbrew/.linuxbrew/bin/gpu-powerd"),
+    Path("/usr/local/bin/gpu-powerd"),
+    Path("/usr/bin/gpu-powerd"),
+)
 TEST_STATE_DIR_ENV = "CUTEAFD_RTX_POWER_LOCK_TEST_STATE_DIR"
 
 DEFAULT_RELOAD_TIMEOUT_S = 15.0
@@ -37,6 +42,7 @@ DEFAULT_POLL_INTERVAL_S = 0.25
 DEFAULT_SET_TIMEOUT_S = 660.0
 DEFAULT_STATUS_TIMEOUT_S = 15.0
 DEFAULT_STOP_GRACE_S = 30.0
+DEFAULT_RESTORE_BACKOFF_S = 600.0
 LIMIT_TOLERANCE_W = 0.5
 
 _ALLOWED_SET_ARGS: dict[int, tuple[str, ...]] = {
@@ -58,6 +64,7 @@ class PowerLockConflictError(PowerLockError): pass
 class PowerLockDriftError(PowerLockError): pass
 class PowerLockNotFoundError(PowerLockError): pass
 class PowerLockStateError(PowerLockError): pass
+class PowerLockUnavailableError(PowerLockError): pass
 
 
 def _canonical_home() -> Path:
@@ -281,7 +288,7 @@ def _load_state(state_dir: Path) -> dict[str, Any]:
     try:
         fd = os.open(str(state_path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
-        return {"schema_version": SCHEMA_VERSION, "active": None, "pending_restore": None, "holders": []}
+        return {"schema_version": SCHEMA_VERSION, "active": None, "pending_restore": None, "last_restore_failure_at": None, "holders": []}
     except OSError as exc:
         raise PowerLockStateError(f"state.json must not be a symlink: {state_path}" if exc.errno == errno.ELOOP else f"unable to open {state_path}: {exc}") from exc
     try:
@@ -296,6 +303,12 @@ def _load_state(state_dir: Path) -> dict[str, Any]:
         raise PowerLockStateError(f"invalid active block in {state_path}")
     if pending is not None and not isinstance(pending, dict):
         raise PowerLockStateError(f"invalid pending_restore block in {state_path}")
+    last_fail_raw = data.get("last_restore_failure_at")
+    last_fail: float | None = None
+    if last_fail_raw is not None:
+        last_fail = _finite_num(last_fail_raw)
+        if last_fail is None or last_fail < 0.0:
+            raise PowerLockStateError(f"invalid last_restore_failure_at in {state_path}")
     holders, seen = [], set()
     for idx, entry in enumerate(data["holders"]):
         rec = _validate_holder_record(entry, idx)
@@ -304,7 +317,8 @@ def _load_state(state_dir: Path) -> dict[str, Any]:
         seen.add(rec["holder_id"])
         holders.append(rec)
     return {"schema_version": SCHEMA_VERSION, "active": dict(active) if active is not None else None,
-            "pending_restore": dict(pending) if pending is not None else None, "holders": holders}
+            "pending_restore": dict(pending) if pending is not None else None,
+            "last_restore_failure_at": last_fail, "holders": holders}
 
 def _save_state(state_dir: Path, state: Mapping[str, Any]) -> None:
     state_path = state_dir / "state.json"
@@ -336,12 +350,37 @@ def _journal_restore(state: dict[str, Any], cfg: PowerLockConfig, reason: str, *
     _save_state(cfg.state_dir, state)
 
 
+def _is_executable(path: str | Path) -> bool:
+    p = str(path)
+    return os.path.isfile(p) and os.access(p, os.X_OK)
+
+
+def _resolve_powerd_bin(
+    gpu_powerd_bin: str = "gpu-powerd",
+    *,
+    search_paths: Sequence[Path | str] | None = None,
+) -> str | None:
+    """Resolve ``gpu-powerd`` on PATH and standard absolute paths unless an explicit path was given."""
+    if os.sep in gpu_powerd_bin or (os.altsep and os.altsep in gpu_powerd_bin):
+        return gpu_powerd_bin if _is_executable(gpu_powerd_bin) else None
+    if (found := shutil.which(gpu_powerd_bin)) is not None:
+        return found
+    if gpu_powerd_bin == "gpu-powerd":
+        for cand in (STANDARD_POWERD_PATHS if search_paths is None else search_paths):
+            if _is_executable(cand):
+                return str(cand)
+    return None
+
+
 def _build_set_command(cfg: PowerLockConfig, *, watts: int, agent_context: str) -> list[str]:
     if watts not in _ALLOWED_SET_ARGS:
         raise PowerLockError(f"refusing disallowed target wattage {watts} W (only 425 or 600)")
     kv_args = list(_ALLOWED_SET_ARGS[watts])
     _assert_safe_powerd_set_args(kv_args)
-    base_cmd = [cfg.gpu_powerd_bin, "set", *kv_args]
+    powerd_bin = _resolve_powerd_bin(cfg.gpu_powerd_bin)
+    if powerd_bin is None:
+        raise PowerLockUnavailableError(f"gpu-powerd binary not found: {cfg.gpu_powerd_bin!r}")
+    base_cmd = [powerd_bin, "set", *kv_args]
     if cfg.no_sudo or (cfg.sudo_bin is not None and cfg.sudo_bin.strip().lower() in ("", "none")):
         return base_cmd
     sudo_path = cfg.sudo_bin if cfg.sudo_bin is not None else ("" if os.geteuid() == 0 else (shutil.which("agent-sudo") or shutil.which("sudo") or ""))
@@ -364,10 +403,13 @@ def _run_powerd_set(cfg: PowerLockConfig, *, watts: int, agent_context: str) -> 
 def _finite_num(val: Any) -> float | None:
     return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)) else None
 
-def read_powerd_status(config: PowerLockConfig | None = None) -> dict[str, Any]:
+def read_powerd_status(config: PowerLockConfig | None = None, *, resolved_bin: str | None = None) -> dict[str, Any]:
     """Query live ``gpu-powerd status --json`` read-only and parse GPUs (0, 1)."""
     cfg = PowerLockConfig() if config is None else config
-    cmd = [cfg.gpu_powerd_bin, "status", "--json"]
+    powerd_bin = resolved_bin if resolved_bin is not None else _resolve_powerd_bin(cfg.gpu_powerd_bin)
+    if powerd_bin is None:
+        raise PowerLockVerifyError(f"failed to run {cfg.gpu_powerd_bin} status --json: binary not found")
+    cmd = [powerd_bin, "status", "--json"]
     try:
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=cfg.status_timeout_s, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -435,16 +477,29 @@ def _wait_powerd_status(cfg: PowerLockConfig, *, expected_max_w: int, require_li
 
 def _restore_floating_locked(state: dict[str, Any], cfg: PowerLockConfig, *, reason: str) -> tuple[str, dict[str, Any]]:
     ctx = f"Restore RTX floating max_w={RESTORE_WATTS} on GPUs 0,1 (refcount 0) after {_sanitize_context(reason, max_len=80)}; 850 W budget unchanged"
-    rc, output, wrote = _run_powerd_set(cfg, watts=RESTORE_WATTS, agent_context=ctx)
-    if rc != 0 or not wrote:
-        raise PowerLockWriteError(f"failed to restore floating max_w={RESTORE_WATTS} W (rc={rc}, wrote_confirmed={wrote}, expected='wrote {DEFAULT_CONFIG_PATH}'): {output.strip()[-400:]}")
-    verified = _wait_powerd_status(cfg, expected_max_w=RESTORE_WATTS, require_limit_le=False)
-    state["pending_restore"], state["active"] = None, None
+    try:
+        rc, output, wrote = _run_powerd_set(cfg, watts=RESTORE_WATTS, agent_context=ctx)
+        if rc != 0 or not wrote:
+            raise PowerLockWriteError(f"failed to restore floating max_w={RESTORE_WATTS} W (rc={rc}, wrote_confirmed={wrote}, expected='wrote {DEFAULT_CONFIG_PATH}'): {output.strip()[-400:]}")
+        verified = _wait_powerd_status(cfg, expected_max_w=RESTORE_WATTS, require_limit_le=False)
+    except PowerLockError:
+        state["last_restore_failure_at"] = time.time()
+        _save_state(cfg.state_dir, state)
+        raise
+    state["pending_restore"], state["active"], state["last_restore_failure_at"] = None, None, None
     _save_state(cfg.state_dir, state)
     return output, verified
 
 
-def _reap_locked(state: dict[str, Any], cfg: PowerLockConfig, *, restore_reason: str | None = None, restore_untracked: bool = True) -> dict[str, Any]:
+def _reap_locked(
+    state: dict[str, Any],
+    cfg: PowerLockConfig,
+    *,
+    restore_reason: str | None = None,
+    observe_untracked: bool = False,
+    respect_backoff: bool = False,
+    backoff_s: float = DEFAULT_RESTORE_BACKOFF_S,
+) -> dict[str, Any]:
     boot_id, pid_ns, hostname = read_boot_id(), read_pid_ns(), read_hostname()
     live_holders, reaped, warnings = [], [], []
     for h in state["holders"]:
@@ -456,8 +511,10 @@ def _reap_locked(state: dict[str, Any], cfg: PowerLockConfig, *, restore_reason:
                              "peerswarm_ticket_seq": h.get("peerswarm_ticket_seq"), "reason": h.get("reason"), "reap_cause": cause}
         )
 
-    def _res(*, restored: bool = False, untracked: bool = False, out: str = "", live: dict[str, Any] | None = None) -> dict[str, Any]:
-        return {"reaped": reaped, "restored": restored, "untracked_restored": untracked, "restore_output": out, "live_status": live, "warnings": warnings}
+    def _res(*, restored: bool = False, untracked_lock: bool = False, backoff_remaining_s: float | None = None,
+             out: str = "", live: dict[str, Any] | None = None) -> dict[str, Any]:
+        return {"reaped": reaped, "restored": restored, "untracked_lock": untracked_lock,
+                "backoff_remaining_s": backoff_remaining_s, "restore_output": out, "live_status": live, "warnings": warnings}
 
     if reaped:
         state["holders"] = live_holders
@@ -468,15 +525,17 @@ def _reap_locked(state: dict[str, Any], cfg: PowerLockConfig, *, restore_reason:
     if not state["holders"] and state["active"] is not None and state["pending_restore"] is None:
         _journal_restore(state, cfg, restore_reason or "recovered orphaned active lock")
     if not state["holders"] and state["pending_restore"] is not None:
+        if respect_backoff and backoff_s > 0.0 and (last_fail := state.get("last_restore_failure_at")) is not None:
+            elapsed = time.time() - float(last_fail)
+            if 0.0 <= elapsed < backoff_s:
+                return _res(backoff_remaining_s=backoff_s - elapsed)
         out, verified = _restore_floating_locked(state, cfg, reason=restore_reason or str(state["pending_restore"].get("reason") or "pending restore"))
         return _res(restored=True, out=out, live=verified)
-    if not state["holders"] and restore_untracked:
+    if not state["holders"] and observe_untracked:
         live = read_powerd_status(cfg)
         if _non_floating(live):
-            reason = restore_reason or "reap untracked non-floating max_w"
-            _journal_restore(state, cfg, reason)
-            out, verified = _restore_floating_locked(state, cfg, reason=reason)
-            return _res(restored=True, untracked=True, out=out, live=verified)
+            # Zero state evidence: never disturb untracked external 425 W locks mid-run.
+            return _res(untracked_lock=True, live=live)
         if (mismatch := _check_status_match(live, expected_max_w=RESTORE_WATTS)):
             raise PowerLockVerifyError(mismatch)
         return _res(live=live)
@@ -528,7 +587,7 @@ def acquire(
 
     with _state_flock(cfg.state_dir):
         state = _load_state(cfg.state_dir)
-        rr = _reap_locked(state, cfg, restore_untracked=False)
+        rr = _reap_locked(state, cfg, observe_untracked=False, respect_backoff=False)
         if any(h["holder_id"] == r_hid for h in state["holders"]):
             raise PowerLockConflictError(f"power-lock holder_id {r_hid!r} is already active")
 
@@ -551,7 +610,7 @@ def acquire(
                 raise PowerLockVerifyError(f"{exc}{_try_rollback(state, cfg, reason='status verify failed')}") from exc
             active_meta = {"watts": LOCK_WATTS, "gpus": list(LOCK_GPUS), "locked_at_utc": _utc_now(),
                            "writer_holder_id": r_hid, "writer_pid": r_pid, "wrote_line": f"wrote {DEFAULT_CONFIG_PATH}"}
-            state["active"], state["pending_restore"], state["holders"] = active_meta, None, [new_holder]
+            state["active"], state["pending_restore"], state["last_restore_failure_at"], state["holders"] = active_meta, None, None, [new_holder]
             _save_state(cfg.state_dir, state)
             action, wrote = "locked", True
         else:
@@ -578,10 +637,12 @@ def release(holder_id: str, config: PowerLockConfig | None = None, *, reason: st
     """Release ``holder_id``; removes caller FIRST, restores floating 600 W on 1->0."""
     cfg, norm_id = PowerLockConfig() if config is None else config, _validate_holder_id(holder_id)
 
-    def _rel_res(action: str, state: Mapping[str, Any], *, restored: bool, out: str = "", live: dict[str, Any] | None = None, reaped: list | None = None, warnings: list | None = None) -> dict[str, Any]:
+    def _rel_res(action: str, state: Mapping[str, Any], *, restored: bool, untracked_lock: bool = False,
+                 out: str = "", live: dict[str, Any] | None = None, reaped: list | None = None, warnings: list | None = None) -> dict[str, Any]:
         return {"action": action, "holder_id": norm_id, "refcount": len(state["holders"]), "restored": restored,
-                "wrote": restored, "powerd_output": out, "live_status": live, "reaped": list(reaped or ()),
-                "remaining_holders": [h["holder_id"] for h in state["holders"]], "warnings": list(warnings or ())}
+                "untracked_lock": untracked_lock, "wrote": restored, "powerd_output": out, "live_status": live,
+                "reaped": list(reaped or ()), "remaining_holders": [h["holder_id"] for h in state["holders"]],
+                "warnings": list(warnings or ())}
 
     with _state_flock(cfg.state_dir):
         state = _load_state(cfg.state_dir)
@@ -592,41 +653,72 @@ def release(holder_id: str, config: PowerLockConfig | None = None, *, reason: st
             restore_reason = reason or str(removed.get("reason") or "rtx-timing")
             if state["holders"]:
                 _save_state(cfg.state_dir, state)
-                rr = _reap_locked(state, cfg, restore_reason=restore_reason, restore_untracked=True)
+                rr = _reap_locked(state, cfg, restore_reason=restore_reason, observe_untracked=False, respect_backoff=False)
                 return _rel_res("restored" if rr["restored"] else "kept", state, restored=rr["restored"], out=rr["restore_output"], live=rr["live_status"], reaped=rr["reaped"], warnings=rr["warnings"])
             _journal_restore(state, cfg, restore_reason)
             out, verified = _restore_floating_locked(state, cfg, reason=restore_reason)
             return _rel_res("restored", state, restored=True, out=out, live=verified)
 
-        rr = _reap_locked(state, cfg, restore_reason=reason or f"release absent holder {norm_id}", restore_untracked=True)
+        rr = _reap_locked(state, cfg, restore_reason=reason or f"release absent holder {norm_id}", observe_untracked=True, respect_backoff=False)
         if if_present:
-            return _rel_res("restored_untracked" if rr["restored"] else "already_absent", state, restored=rr["restored"], out=rr["restore_output"], live=rr["live_status"], reaped=rr["reaped"], warnings=rr["warnings"])
-        note = " (restored untracked non-floating max_w to 600 W)" if rr["restored"] else ""
+            if rr["restored"]:
+                action = "restored"
+            elif rr["untracked_lock"]:
+                action = "untracked_lock_observed"
+            else:
+                action = "already_absent"
+            return _rel_res(action, state, restored=rr["restored"], untracked_lock=rr["untracked_lock"], out=rr["restore_output"], live=rr["live_status"], reaped=rr["reaped"], warnings=rr["warnings"])
+        if rr["restored"]:
+            note = " (restored tracked lock to 600 W)"
+        elif rr["untracked_lock"]:
+            note = " (untracked non-floating max_w observed; left untouched)"
+        else:
+            note = ""
         raise PowerLockNotFoundError(f"power-lock holder {norm_id!r} is not active{note}")
 
 
-def reap(config: PowerLockConfig | None = None, *, reason: str | None = None) -> dict[str, Any]:
-    """Reap dead holders and restore floating 600 W if zero holders remain."""
+def reap(
+    config: PowerLockConfig | None = None,
+    *,
+    reason: str | None = None,
+    force: bool = False,
+    restore_backoff_s: float = DEFAULT_RESTORE_BACKOFF_S,
+) -> dict[str, Any]:
+    """Reap dead holders and restore floating 600 W ONLY when owned state proves a tracked lock."""
     cfg = PowerLockConfig() if config is None else config
+    backoff = _check_float(restore_backoff_s, "restore_backoff_s", positive=False)
     with _state_flock(cfg.state_dir):
         state = _load_state(cfg.state_dir)
-        rr = _reap_locked(state, cfg, restore_reason=reason, restore_untracked=True)
-        return {"action": "restored" if rr["restored"] else ("reaped" if rr["reaped"] else "noop"),
-                "refcount": len(state["holders"]), "restored": rr["restored"], "untracked_restored": rr["untracked_restored"],
-                "wrote": rr["restored"], "reaped": rr["reaped"], "live_holders": list(state["holders"]), "active": state["active"],
-                "pending_restore": state["pending_restore"], "powerd_output": rr["restore_output"], "live_status": rr["live_status"], "warnings": rr["warnings"]}
+        rr = _reap_locked(state, cfg, restore_reason=reason, observe_untracked=True, respect_backoff=not force, backoff_s=backoff)
+        if rr["restored"]:
+            action = "restored"
+        elif rr["backoff_remaining_s"] is not None:
+            action = "restore_backoff"
+        elif rr["untracked_lock"]:
+            action = "untracked_lock_observed"
+        elif rr["reaped"]:
+            action = "reaped"
+        else:
+            action = "noop"
+        return {"action": action, "refcount": len(state["holders"]), "restored": rr["restored"],
+                "untracked_lock": rr["untracked_lock"], "wrote": rr["restored"], "reaped": rr["reaped"],
+                "live_holders": list(state["holders"]), "active": state["active"],
+                "pending_restore": state["pending_restore"],
+                "last_restore_failure_at": state.get("last_restore_failure_at"),
+                "restore_backoff_remaining_s": rr["backoff_remaining_s"],
+                "powerd_output": rr["restore_output"], "live_status": rr["live_status"], "warnings": rr["warnings"]}
 
 
 def status(config: PowerLockConfig | None = None, *, reap_dead: bool = True, include_live: bool = True) -> dict[str, Any]:
     """Inspect shared power lock (reaps tracked dead holders by default; flags untracked locks)."""
     cfg = PowerLockConfig() if config is None else config
-    empty_rr = {"reaped": [], "restored": False, "restore_output": "", "live_status": None, "warnings": []}
+    empty_rr = {"reaped": [], "restored": False, "untracked_lock": False, "backoff_remaining_s": None, "restore_output": "", "live_status": None, "warnings": []}
     if not reap_dead and not cfg.state_dir.exists():
-        state, rr = {"schema_version": SCHEMA_VERSION, "active": None, "pending_restore": None, "holders": []}, empty_rr
+        state, rr = {"schema_version": SCHEMA_VERSION, "active": None, "pending_restore": None, "last_restore_failure_at": None, "holders": []}, empty_rr
     else:
         with _state_flock(cfg.state_dir):
             state = _load_state(cfg.state_dir)
-            rr = _reap_locked(state, cfg, restore_untracked=False) if reap_dead else empty_rr
+            rr = _reap_locked(state, cfg, observe_untracked=False, respect_backoff=False) if reap_dead else empty_rr
 
     live_status, live_error, drifted, untracked_lock = rr["live_status"], None, False, False
     if include_live:
@@ -646,24 +738,41 @@ def status(config: PowerLockConfig | None = None, *, reap_dead: bool = True, inc
 
     healthy = not drifted and not untracked_lock and live_error is None and state["pending_restore"] is None and (bool(state["holders"]) or state["active"] is None)
     return {"state_dir": str(cfg.state_dir), "locked": bool(state["holders"]), "refcount": len(state["holders"]),
-            "active": state["active"], "pending_restore": state["pending_restore"], "holders": list(state["holders"]),
+            "active": state["active"], "pending_restore": state["pending_restore"],
+            "last_restore_failure_at": state.get("last_restore_failure_at"), "holders": list(state["holders"]),
             "reaped": rr["reaped"], "restored": rr["restored"], "live_status": live_status, "live_error": live_error,
             "drifted": drifted, "untracked_lock": untracked_lock, "healthy": healthy, "warnings": list(rr["warnings"])}
 
 
-def ensure_floating(config: PowerLockConfig | None = None, *, allow_unavailable: bool = True) -> dict[str, Any]:
+def ensure_floating(
+    config: PowerLockConfig | None = None,
+    *,
+    allow_unavailable: bool = True,
+    config_path: Path | str | None = None,
+    search_paths: Sequence[Path | str] | None = None,
+) -> dict[str, Any]:
     """Fail closed before a floating-mode run if live ``max_w != 600`` W (read-only)."""
     cfg = PowerLockConfig() if config is None else config
-    avail = (os.path.isfile(cfg.gpu_powerd_bin) and os.access(cfg.gpu_powerd_bin, os.X_OK)) if os.sep in cfg.gpu_powerd_bin else (shutil.which(cfg.gpu_powerd_bin) is not None)
-    if allow_unavailable and not avail:
-        return {"available": False, "floating": True, "live_status": None}
+    cfg_path = DEFAULT_CONFIG_PATH if config_path is None else Path(config_path)
+    resolved_bin = _resolve_powerd_bin(cfg.gpu_powerd_bin, search_paths=search_paths)
+    if resolved_bin is None:
+        if cfg_path.exists() or cfg_path.is_symlink():
+            raise PowerLockUnavailableError(
+                f"refusing floating-mode run: {cfg_path} exists on this host but gpu-powerd binary "
+                f"({cfg.gpu_powerd_bin!r}) was not found on PATH or standard locations"
+            )
+        if allow_unavailable:
+            return {"available": False, "floating": True, "live_status": None}
+        raise PowerLockUnavailableError(
+            f"refusing floating-mode run: gpu-powerd binary ({cfg.gpu_powerd_bin!r}) was not found"
+        )
     if cfg.state_dir.exists():
         with _state_flock(cfg.state_dir):
             state = _load_state(cfg.state_dir)
     else:
-        state = {"holders": []}
+        state = {"holders": [], "active": None, "pending_restore": None}
 
-    live = read_powerd_status(cfg)
+    live = read_powerd_status(cfg, resolved_bin=resolved_bin)
     if not live["running"] or live.get("config_error") not in (None, ""):
         raise PowerLockVerifyError(f"refusing floating-mode run: {_check_status_match(live, expected_max_w=RESTORE_WATTS)}")
     if not _non_floating(live):
@@ -674,7 +783,9 @@ def ensure_floating(config: PowerLockConfig | None = None, *, allow_unavailable:
     detail = _format_live_gpus(live)
     if live_ids:
         raise PowerLockDriftError(f"refusing floating-mode run: live gpu-powerd is not floating 600 W ({detail}) while {len(live_ids)} power-lock holder(s) ({', '.join(live_ids)}) are active")
-    raise PowerLockDriftError(f"refusing floating-mode run: live gpu-powerd is not floating 600 W ({detail}) with 0 live power-lock holders; run 'scripts/hw/rtx_power_lock.py reap' to restore 600 W")
+    if state.get("pending_restore") is not None or state.get("active") is not None or bool(state.get("holders")):
+        raise PowerLockDriftError(f"refusing floating-mode run: live gpu-powerd is not floating 600 W ({detail}) with 0 live power-lock holders; run 'scripts/hw/rtx_power_lock.py reap' to restore 600 W")
+    raise PowerLockDriftError(f"refusing floating-mode run: live gpu-powerd is not floating 600 W ({detail}) with 0 power-lock holders (untracked external lock); wait for the external job to finish or restore floating 600 W at a job boundary")
 
 
 @contextlib.contextmanager
@@ -772,12 +883,56 @@ def exec_command(
     return (child_rc if child_rc != 0 else 76) if release_err is not None else child_rc
 
 
-def install_reap_timer(*, unit_dir: Path | str | None = None, script_path: Path | str | None = None, enable: bool = False) -> dict[str, Any]:
-    """Install systemd user reap service + timer files (runs systemctl only if enable=True)."""
+def _validate_main_checkout_script(script: Path, *, _test_root: Path | str | None = None) -> Path:
+    resolved = script.expanduser().resolve()
+    main_hint = _canonical_home() / "Developer" / "cuteafd" / "scripts" / "hw" / "rtx_power_lock.py"
+    if not resolved.is_file():
+        raise PowerLockError(f"reap timer script does not exist: {resolved}")
+    check_parts = resolved.parts
+    if _test_root is not None:
+        root_resolved = Path(_test_root).expanduser().resolve()
+        try:
+            check_parts = resolved.relative_to(root_resolved).parts
+        except ValueError:
+            pass
+    if "peerswarm.state" in check_parts:
+        raise PowerLockError(
+            f"refusing to install reap timer from peerswarm.state path ({resolved}); "
+            f"run install-reap-timer from the main checkout (e.g., {main_hint})"
+        )
+    if len(resolved.parents) < 3 or resolved.parent.name != "hw" or resolved.parents[1].name != "scripts":
+        raise PowerLockError(
+            f"refusing to install reap timer from non-checkout script path ({resolved}); "
+            f"run install-reap-timer from the main checkout (e.g., {main_hint})"
+        )
+    repo_root = resolved.parents[2]
+    git_entry = repo_root / ".git"
+    if not os.path.lexists(git_entry):
+        raise PowerLockError(
+            f"refusing to install reap timer outside a git checkout ({resolved}; missing {git_entry}); "
+            f"run install-reap-timer from the main checkout (e.g., {main_hint})"
+        )
+    if git_entry.is_symlink() or not git_entry.is_dir():
+        raise PowerLockError(
+            f"refusing to install reap timer from linked git worktree ({resolved}; {git_entry} is not a .git directory); "
+            f"run install-reap-timer from the main checkout (e.g., {main_hint})"
+        )
+    return resolved
+
+
+def install_reap_timer(
+    *,
+    unit_dir: Path | str | None = None,
+    script_path: Path | str | None = None,
+    enable: bool = False,
+    _test_root: Path | str | None = None,
+) -> dict[str, Any]:
+    """Install systemd user reap service + timer files pinned to the main checkout (runs systemctl only if enable=True)."""
     tpl_dir = Path(__file__).resolve().parent / "systemd"
     svc, tmr = "cuteafd-rtx-power-lock-reap.service", "cuteafd-rtx-power-lock-reap.timer"
     dest = Path(unit_dir).expanduser() if unit_dir is not None else _canonical_home() / ".config" / "systemd" / "user"
-    script = Path(script_path).expanduser().resolve() if script_path else Path(__file__).resolve()
+    raw_script = Path(script_path) if script_path is not None else Path(__file__)
+    script = _validate_main_checkout_script(raw_script, _test_root=_test_root)
     rendered = re.sub(r"^ExecStart=.*$", f"ExecStart=/usr/bin/env python3 {script} reap", (tpl_dir / svc).read_text(encoding="utf-8"), count=1, flags=re.MULTILINE)
     dest.mkdir(parents=True, exist_ok=True)
     (dest / svc).write_text(rendered, encoding="utf-8")
@@ -797,10 +952,12 @@ def _print_human(kind: str, res: Mapping[str, Any], *, stream: Any = sys.stdout)
     if (out := str(res.get("powerd_output") or "").strip()):
         print(out, file=stream)
     suffix = f" ({live})" if (live := _format_live_gpus(res.get("live_status"))) else ""
+    untracked_txt = " untracked_lock=True" if res.get("untracked_lock") else ""
+    backoff_txt = f" backoff_remaining_s={float(res['restore_backoff_remaining_s']):.1f}" if res.get("restore_backoff_remaining_s") is not None else ""
     lines = {
         "acquire": f"rtx-power-lock: action={res.get('action')} holder_id={res.get('holder_id')} refcount={res.get('refcount')} watts={res.get('watts')} gpus=0,1 wrote={res.get('wrote')}{suffix}",
-        "release": f"rtx-power-lock: action={res.get('action')} holder_id={res.get('holder_id')} refcount={res.get('refcount')} restored={res.get('restored')} wrote={res.get('wrote')}{suffix}",
-        "reap": f"rtx-power-lock: action={res.get('action')} reaped={len(res.get('reaped') or ())} refcount={res.get('refcount')} restored={res.get('restored')}",
+        "release": f"rtx-power-lock: action={res.get('action')} holder_id={res.get('holder_id')} refcount={res.get('refcount')} restored={res.get('restored')} wrote={res.get('wrote')}{untracked_txt}{suffix}",
+        "reap": f"rtx-power-lock: action={res.get('action')} reaped={len(res.get('reaped') or ())} refcount={res.get('refcount')} restored={res.get('restored')}{untracked_txt}{backoff_txt}{suffix}",
         "status": f"rtx-power-lock: locked={res.get('locked')} refcount={res.get('refcount')} healthy={res.get('healthy')} drifted={res.get('drifted')} untracked_lock={res.get('untracked_lock')} restored={res.get('restored')}{suffix}",
         "install-reap-timer": f"installed {res.get('service_path')} and {res.get('timer_path')}" + ("" if res.get("enabled") else f"\nactivate with: {res.get('activate_command')}"),
     }
@@ -832,7 +989,7 @@ def _build_parser() -> argparse.ArgumentParser:
     for name, parents, help_txt, opts in (
         ("acquire", [common, acq_opts, json_opt], "acquire or join 425/425 W lock", (("--pid", {"type": int, "required": True, "help": "live owner PID (required)"}), ("--holder-id-file", {"type": Path}))),
         ("release", [common, json_opt], "release holder and restore 600/600 W if last", (("--holder-id", {}), ("--holder-id-file", {"type": Path}), ("--reason", {}), ("--if-present", {"action": "store_true"}))),
-        ("reap", [common, json_opt], "reap dead holders and restore 600/600 W if empty", (("--reason", {}),)),
+        ("reap", [common, json_opt], "reap dead holders and restore tracked 600/600 W locks", (("--reason", {}), ("--force", {"action": "store_true", "help": "ignore restore failure backoff and retry immediately"}))),
         ("status", [common, json_opt], "inspect shared power lock", (("--no-reap", {"action": "store_true"}), ("--no-live-check", {"action": "store_true"}))),
         ("exec", [common, acq_opts], "run command while holding 425/425 W lock", (("--stop-grace", {"type": float, "default": DEFAULT_STOP_GRACE_S}), ("--quiet", {"action": "store_true"}), ("command", {"nargs": argparse.REMAINDER, "help": "-- CMD [ARGS...]"}))),
         ("install-reap-timer", [json_opt], "install systemd user reap service & timer", (("--unit-dir", {"type": Path}), ("--script-path", {"type": Path}), ("--enable", {"action": "store_true"}))),
@@ -880,7 +1037,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     raise ValueError("release requires --holder-id or --holder-id-file")
                 res = release(hid, config=cfg, reason=args.reason, if_present=args.if_present)
             elif args.subcommand == "reap":
-                res = reap(cfg, reason=args.reason)
+                res = reap(cfg, reason=args.reason, force=bool(args.force))
             elif args.subcommand == "status":
                 res = status(cfg, reap_dead=not args.no_reap, include_live=not args.no_live_check)
             else:

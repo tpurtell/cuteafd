@@ -477,8 +477,11 @@ def test_rollback_when_verification_fails_after_wrote(tmp_path):
     with pytest.raises(mod.PowerLockWriteError):
         mod.acquire(c2, holder_id="partial-write")
     assert mod.status(c2, reap_dead=False)["pending_restore"] is not None
+    assert mod.status(c2, reap_dead=False)["last_restore_failure_at"] is not None
     p2.set_control()
-    assert mod.reap(c2)["restored"] is True
+    # Rollback failure just happened, so immediate non-forced reap backs off; --force restores immediately.
+    assert mod.reap(c2)["action"] == "restore_backoff"
+    assert mod.reap(c2, force=True)["restored"] is True
     assert p2.current_max_w() == {"0": 600.0, "1": 600.0}
 
 
@@ -755,8 +758,8 @@ def test_peerswarm_ticket_binding_reaping_and_busy_missing_db_conservatism(tmp_p
         locker2.close()
 
 
-def test_corrupt_state_entries_and_deleted_state_untracked_425w(tmp_path):
-    """I5: malformed holder entries raise PowerLockStateError; deleted state.json with live 425 W is flagged/restored."""
+def test_corrupt_state_entries_and_untracked_vs_tracked_425w(tmp_path):
+    """I5 + N1: malformed entries fail closed; untracked 425 W is NEVER undone by reap/release; tracked state IS restored."""
     mod = _load_mod()
     powerd = FakePowerd(tmp_path)
     cfg = _make_config(mod, tmp_path, powerd)
@@ -780,31 +783,236 @@ def test_corrupt_state_entries_and_deleted_state_untracked_425w(tmp_path):
         with pytest.raises(mod.PowerLockStateError):
             mod.status(cfg)
 
-    # Tampered active watts/gpus rejected (I3).
+    # Tampered active watts/gpus or invalid last_restore_failure_at rejected (I3 / N4).
     tampered = json.loads(json.dumps(valid_state))
     tampered["active"]["watts"] = 350
     state_file.write_text(json.dumps(tampered), encoding="utf-8")
     with pytest.raises(mod.PowerLockStateError):
         mod.status(cfg)
 
-    # Deleted state.json while live max_w == 425:
+    bad_ts = json.loads(json.dumps(valid_state))
+    bad_ts["last_restore_failure_at"] = "not-a-float"
+    state_file.write_text(json.dumps(bad_ts), encoding="utf-8")
+    with pytest.raises(mod.PowerLockStateError):
+        mod.status(cfg)
+
+    # N1 (i): ZERO state evidence (absent state.json AND empty state.json) while live max_w == 425:
+    # status flags untracked_lock=True/healthy=False, ensure_floating refuses, and reap/release MUST NOT call gpu-powerd set!
+    calls_before = len(powerd.calls())
     state_file.unlink()
     assert powerd.current_max_w() == {"0": 425.0, "1": 425.0}
-    st = mod.status(cfg)
-    assert st["locked"] is False and st["refcount"] == 0
-    assert st["untracked_lock"] is True and st["healthy"] is False
 
-    # release(..., if_present=True) restores 600 W instead of silent 'already_absent'!
-    rel = mod.release("valid-first", cfg, if_present=True)
-    assert rel["action"] == "restored_untracked" and rel["restored"] is True and rel["wrote"] is True
-    assert powerd.current_max_w() == {"0": 600.0, "1": 600.0}
+    for label in ("absent_state", "empty_state"):
+        if label == "empty_state":
+            state_file.write_text(
+                json.dumps({"schema_version": 1, "active": None, "pending_restore": None, "last_restore_failure_at": None, "holders": []}),
+                encoding="utf-8",
+            )
+        st = mod.status(cfg)
+        assert st["locked"] is False and st["refcount"] == 0
+        assert st["untracked_lock"] is True and st["healthy"] is False
 
-    # Deleted state.json + live 425 W -> reap restores 600 W!
-    powerd.mutate_state(lambda s: [g.update({"max_w": 425.0}) for g in s["gpus"].values()])
-    rp = mod.reap(cfg)
-    assert rp["action"] == "restored" and rp["restored"] is True and rp["untracked_restored"] is True
+        with pytest.raises(mod.PowerLockDriftError, match="untracked external lock"):
+            mod.ensure_floating(cfg)
+
+        rp = mod.reap(cfg)
+        assert rp["action"] == "untracked_lock_observed"
+        assert rp["untracked_lock"] is True and rp["restored"] is False and rp["wrote"] is False
+        assert powerd.current_max_w() == {"0": 425.0, "1": 425.0}
+
+        rel_ip = mod.release("valid-first", cfg, if_present=True)
+        assert rel_ip["action"] == "untracked_lock_observed"
+        assert rel_ip["untracked_lock"] is True and rel_ip["restored"] is False and rel_ip["wrote"] is False
+        assert powerd.current_max_w() == {"0": 425.0, "1": 425.0}
+
+        with pytest.raises(mod.PowerLockNotFoundError, match="untracked non-floating"):
+            mod.release("valid-first", cfg, if_present=False)
+        assert powerd.current_max_w() == {"0": 425.0, "1": 425.0}
+        assert len(powerd.calls()) == calls_before, f"{label}: unexpected gpu-powerd set call on untracked 425 W lock"
+
+    # N1 (ii): Tracked state evidence DOES restore 600 W!
+    # (a) pending_restore set in state.json -> reap restores 600 W.
+    state_file.write_text(
+        json.dumps({"schema_version": 1, "active": None, "pending_restore": {"reason": "interrupted-lock", "recorded_at_utc": "2026-12-21T00:00:00Z"}, "holders": []}),
+        encoding="utf-8",
+    )
+    rp_pending = mod.reap(cfg)
+    assert rp_pending["action"] == "restored" and rp_pending["restored"] is True and rp_pending["untracked_lock"] is False
     assert powerd.current_max_w() == {"0": 600.0, "1": 600.0}
     assert mod.status(cfg)["healthy"] is True
+
+    # (b) orphaned active lock in state.json (holders=[], pending_restore=None) -> reap restores 600 W.
+    powerd.mutate_state(lambda s: [g.update({"max_w": 425.0}) for g in s["gpus"].values()])
+    state_file.write_text(
+        json.dumps({"schema_version": 1, "active": {"watts": 425, "gpus": [0, 1]}, "pending_restore": None, "holders": []}),
+        encoding="utf-8",
+    )
+    rp_active = mod.reap(cfg)
+    assert rp_active["action"] == "restored" and rp_active["restored"] is True and rp_active["untracked_lock"] is False
+    assert powerd.current_max_w() == {"0": 600.0, "1": 600.0}
+
+    # (c) release(..., if_present=True) on absent holder when pending_restore IS recorded -> restores 600 W.
+    powerd.mutate_state(lambda s: [g.update({"max_w": 425.0}) for g in s["gpus"].values()])
+    state_file.write_text(
+        json.dumps({"schema_version": 1, "active": None, "pending_restore": {"reason": "prior-crash"}, "holders": []}),
+        encoding="utf-8",
+    )
+    rel_tracked = mod.release("other-holder", cfg, if_present=True)
+    assert rel_tracked["action"] == "restored" and rel_tracked["restored"] is True and rel_tracked["untracked_lock"] is False
+    assert powerd.current_max_w() == {"0": 600.0, "1": 600.0}
+
+
+def test_ensure_floating_binary_lookup_and_config_fail_closed(tmp_path, monkeypatch):
+    """N2: fallback lookup finds linuxbrew/standard gpu-powerd under minimal PATH; config present + missing bin fails closed."""
+    mod = _load_mod()
+    assert Path("/home/linuxbrew/.linuxbrew/bin/gpu-powerd") in mod.STANDARD_POWERD_PATHS
+    assert Path("/usr/local/bin/gpu-powerd") in mod.STANDARD_POWERD_PATHS
+    assert Path("/usr/bin/gpu-powerd") in mod.STANDARD_POWERD_PATHS
+
+    powerd = FakePowerd(tmp_path)
+    state_dir = tmp_path / "n2-state"
+    fake_cfg_path = tmp_path / "etc-gpu-powerd-config.toml"
+    fake_cfg_path.write_text("[gpu.0]\nmax_w = 600\n", encoding="utf-8")
+    missing_cfg_path = tmp_path / "no-gpu-powerd-config.toml"
+
+    # Simulate minimal peerswarm PATH without linuxbrew or FakePowerd.
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    default_cfg = mod.PowerLockConfig(state_dir=state_dir, gpu_powerd_bin="gpu-powerd", no_sudo=True)
+
+    # 1. Config present + gpu-powerd missing -> FAILS CLOSED even with allow_unavailable=True!
+    with pytest.raises(mod.PowerLockUnavailableError, match="was not found"):
+        mod.ensure_floating(default_cfg, allow_unavailable=True, config_path=fake_cfg_path, search_paths=())
+
+    # 2. Config absent + gpu-powerd missing -> skips cleanly when allow_unavailable=True, fails when False.
+    skipped = mod.ensure_floating(default_cfg, allow_unavailable=True, config_path=missing_cfg_path, search_paths=())
+    assert skipped == {"available": False, "floating": True, "live_status": None}
+    with pytest.raises(mod.PowerLockUnavailableError, match="was not found"):
+        mod.ensure_floating(default_cfg, allow_unavailable=False, config_path=missing_cfg_path, search_paths=())
+
+    # 3. Fallback resolution finds standard linuxbrew path under PATH=/usr/bin:/bin!
+    fake_brew_bin = tmp_path / "home" / "linuxbrew" / ".linuxbrew" / "bin" / "gpu-powerd"
+    fake_brew_bin.parent.mkdir(parents=True, exist_ok=True)
+    fake_brew_bin.write_text(powerd.wrapper.read_text(encoding="utf-8"), encoding="utf-8")
+    fake_brew_bin.chmod(0o755)
+
+    assert mod._resolve_powerd_bin("gpu-powerd", search_paths=(fake_brew_bin,)) == str(fake_brew_bin)
+    ok = mod.ensure_floating(default_cfg, allow_unavailable=True, config_path=fake_cfg_path, search_paths=(fake_brew_bin,))
+    assert ok["available"] is True and ok["floating"] is True
+    assert ok["live_status"]["gpus"][0]["max_w"] == 600.0
+
+    # And catches locked 425 W via fallback binary!
+    powerd.mutate_state(lambda s: [g.update({"max_w": 425.0}) for g in s["gpus"].values()])
+    with pytest.raises(mod.PowerLockDriftError, match="refusing floating-mode run"):
+        mod.ensure_floating(default_cfg, allow_unavailable=True, config_path=fake_cfg_path, search_paths=(fake_brew_bin,))
+
+    # 4. Explicit nonexistent path does NOT fall back to standard search paths.
+    explicit_missing = mod.PowerLockConfig(state_dir=state_dir, gpu_powerd_bin=str(tmp_path / "nope/gpu-powerd"), no_sudo=True)
+    assert mod._resolve_powerd_bin(explicit_missing.gpu_powerd_bin, search_paths=(fake_brew_bin,)) is None
+    with pytest.raises(mod.PowerLockUnavailableError):
+        mod.ensure_floating(explicit_missing, allow_unavailable=True, config_path=fake_cfg_path, search_paths=(fake_brew_bin,))
+
+
+def test_reap_restore_failure_backoff_and_force_override(tmp_path, monkeypatch):
+    """N4: failed restore persists last_restore_failure_at; reap backs off for 600s without calling agent-sudo; --force or >600s retries."""
+    mod = _load_mod()
+    powerd = FakePowerd(tmp_path)
+    sudo_log = tmp_path / "sudo-calls.jsonl"
+    fake_sudo = tmp_path / "agent-sudo"
+    fake_sudo.write_text(
+        textwrap.dedent(
+            f"""\
+            #!/usr/bin/env python3
+            import json, subprocess, sys
+            with open({str(sudo_log)!r}, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(sys.argv[1:]) + "\\n")
+            assert sys.argv[1] == "--agent-context", sys.argv
+            sys.exit(subprocess.call(sys.argv[3:]))
+            """
+        ),
+        encoding="utf-8",
+    )
+    fake_sudo.chmod(0o755)
+
+    def sudo_count() -> int:
+        return len(sudo_log.read_text(encoding="utf-8").splitlines()) if sudo_log.is_file() else 0
+
+    real_time = time.time
+    now_ref = [1_700_000_000.0]
+    monkeypatch.setattr(mod.time, "time", lambda: now_ref[0])
+
+    cfg = _make_config(mod, tmp_path, powerd, no_sudo=False, sudo_bin=str(fake_sudo))
+    mod.acquire(cfg, holder_id="h-backoff")
+    assert sudo_count() == 1
+    assert mod.status(cfg, reap_dead=False)["last_restore_failure_at"] is None
+
+    # Restore fails -> pending_restore + last_restore_failure_at persisted.
+    powerd.set_control(omit_wrote_on_restore=True)
+    with pytest.raises(mod.PowerLockWriteError, match="failed to restore"):
+        mod.release("h-backoff", cfg)
+    assert sudo_count() == 2
+    st_fail = mod.status(cfg, reap_dead=False)
+    assert st_fail["pending_restore"] is not None
+    assert st_fail["last_restore_failure_at"] == pytest.approx(now_ref[0])
+
+    # Even once gpu-powerd is healthy again, immediate reap hits restore_backoff WITHOUT invoking agent-sudo!
+    powerd.set_control()
+    now_ref[0] += 60.0
+    rp1 = mod.reap(cfg)
+    assert rp1["action"] == "restore_backoff" and rp1["restored"] is False and rp1["wrote"] is False
+    assert rp1["restore_backoff_remaining_s"] == pytest.approx(540.0)
+    assert sudo_count() == 2, "agent-sudo must not be invoked during backoff"
+
+    # Advancing past 600s retries and succeeds, clearing last_restore_failure_at and pending_restore!
+    now_ref[0] += 541.0
+    rp2 = mod.reap(cfg)
+    assert rp2["action"] == "restored" and rp2["restored"] is True and rp2["wrote"] is True
+    assert rp2["pending_restore"] is None and rp2["last_restore_failure_at"] is None
+    assert sudo_count() == 3
+    assert powerd.current_max_w() == {"0": 600.0, "1": 600.0}
+
+    # Test CLI reap backoff + --force immediate override!
+    mod.acquire(cfg, holder_id="h-force")
+    assert sudo_count() == 4
+    powerd.set_control(omit_wrote_on_restore=True)
+    with pytest.raises(mod.PowerLockWriteError):
+        mod.release("h-force", cfg)
+    assert sudo_count() == 5
+    powerd.set_control()
+
+    # Subprocess CLI reap uses real wall clock, so stamp last_restore_failure_at = real now.
+    state_file = cfg.state_dir / "state.json"
+    st_data = json.loads(state_file.read_text(encoding="utf-8"))
+    st_data["last_restore_failure_at"] = real_time()
+    state_file.write_text(json.dumps(st_data), encoding="utf-8")
+
+    env = {**powerd.path_env(), "CUTEAFD_RTX_POWER_LOCK_TEST_STATE_DIR": str(cfg.state_dir)}
+    cli_backoff = subprocess.run(
+        [sys.executable, str(SCRIPT), "reap", "--sudo-bin", str(fake_sudo), "--gpu-powerd-bin", str(powerd.wrapper), "--json"],
+        env=env, capture_output=True, text=True, check=True,
+    )
+    backoff_json = json.loads(cli_backoff.stdout)
+    assert backoff_json["action"] == "restore_backoff" and backoff_json["restored"] is False
+    assert 0.0 < backoff_json["restore_backoff_remaining_s"] <= 600.0
+    assert sudo_count() == 5, "CLI reap must not invoke agent-sudo during backoff"
+
+    cli_force = subprocess.run(
+        [sys.executable, str(SCRIPT), "reap", "--force", "--sudo-bin", str(fake_sudo), "--gpu-powerd-bin", str(powerd.wrapper), "--json"],
+        env=env, capture_output=True, text=True, check=True,
+    )
+    force_json = json.loads(cli_force.stdout)
+    assert force_json["action"] == "restored" and force_json["restored"] is True
+    assert force_json["last_restore_failure_at"] is None
+    assert sudo_count() == 6
+    assert powerd.current_max_w() == {"0": 600.0, "1": 600.0}
+
+    # Fresh lock also clears any persisted last_restore_failure_at.
+    st_stale = json.loads(state_file.read_text(encoding="utf-8"))
+    st_stale["last_restore_failure_at"] = 1_700_000_000.0
+    state_file.write_text(json.dumps(st_stale), encoding="utf-8")
+    mod.acquire(cfg, holder_id="h-fresh-clears")
+    assert mod.status(cfg, reap_dead=False)["last_restore_failure_at"] is None
+    mod.release("h-fresh-clears", cfg)
+    assert powerd.current_max_w() == {"0": 600.0, "1": 600.0}
 
 
 def test_pending_restore_retries_and_live_drift_fail_closed(tmp_path):
@@ -925,7 +1133,11 @@ def test_cli_contracts_required_pid_strict_two_mode_and_exec_signal_teardown(tmp
     )
     assert bad_rel.returncode == 76
     powerd.set_control()
-    subprocess.run([sys.executable, str(SCRIPT), "reap", "--no-sudo"], env=env, check=True, capture_output=True)
+    # Immediate reap without --force hits restore_backoff; --force recovers immediately.
+    rp_bo = subprocess.run([sys.executable, str(SCRIPT), "reap", "--no-sudo", "--json"], env=env, check=True, capture_output=True, text=True)
+    assert json.loads(rp_bo.stdout)["action"] == "restore_backoff"
+    assert powerd.current_max_w() == {"0": 425.0, "1": 425.0}
+    subprocess.run([sys.executable, str(SCRIPT), "reap", "--force", "--no-sudo"], env=env, check=True, capture_output=True)
     assert powerd.current_max_w() == {"0": 600.0, "1": 600.0}
 
     # SIGTERM stops child before restoring 600 W.
@@ -967,24 +1179,84 @@ def test_cli_contracts_required_pid_strict_two_mode_and_exec_signal_teardown(tmp
 
 
 def test_systemd_reap_timer_units_and_install_helper(tmp_path):
-    """B1(a): systemd user service/timer templates + isolated install-reap-timer (never invokes systemctl)."""
+    """B1(a) + N3: systemd user templates + install-reap-timer refuses linked worktrees and pins main checkout."""
+    mod = _load_mod()
     unit_src = REPO / "scripts/hw/systemd"
     svc = (unit_src / "cuteafd-rtx-power-lock-reap.service").read_text(encoding="utf-8")
     tmr = (unit_src / "cuteafd-rtx-power-lock-reap.timer").read_text(encoding="utf-8")
     assert "rtx_power_lock.py reap" in svc and "Type=oneshot" in svc
     assert "OnBootSec=30s" in tmr and "OnUnitActiveSec=60s" in tmr
 
-    dest_dir = tmp_path / "systemd-user"
-    res = subprocess.run(
-        [sys.executable, str(SCRIPT), "install-reap-timer", "--unit-dir", str(dest_dir), "--json"],
-        env=minimal_env(), capture_output=True, text=True, check=True,
+    # 1. Linked git worktree (.git is a FILE) MUST be refused!
+    wt_root = tmp_path / "linked-worktree"
+    wt_script = wt_root / "scripts" / "hw" / "rtx_power_lock.py"
+    wt_script.parent.mkdir(parents=True, exist_ok=True)
+    wt_script.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    (wt_root / ".git").write_text("gitdir: /main/.git/worktrees/linked-worktree\n", encoding="utf-8")
+
+    dest_refused = tmp_path / "systemd-refused"
+    with pytest.raises(mod.PowerLockError, match="linked git worktree"):
+        mod.install_reap_timer(unit_dir=dest_refused, script_path=wt_script, _test_root=tmp_path)
+    assert not dest_refused.exists()
+
+    cli_wt = subprocess.run(
+        [sys.executable, str(SCRIPT), "install-reap-timer", "--unit-dir", str(dest_refused), "--script-path", str(wt_script)],
+        env=minimal_env(), capture_output=True, text=True,
     )
-    data = json.loads(res.stdout)
+    assert cli_wt.returncode == 1 and "main checkout" in cli_wt.stderr
+    assert not dest_refused.exists()
+
+    # 2. Path under peerswarm.state/ MUST be refused even if .git is a directory!
+    ps_root = tmp_path / "peerswarm.state" / "peers" / "agy" / "tasks" / "slug"
+    ps_script = ps_root / "scripts" / "hw" / "rtx_power_lock.py"
+    ps_script.parent.mkdir(parents=True, exist_ok=True)
+    ps_script.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    (ps_root / ".git").mkdir()
+    with pytest.raises(mod.PowerLockError, match="peerswarm.state"):
+        mod.install_reap_timer(unit_dir=dest_refused, script_path=ps_script, _test_root=tmp_path)
+
+    # 3. Missing .git MUST be refused!
+    nogit_root = tmp_path / "plain-dir"
+    nogit_script = nogit_root / "scripts" / "hw" / "rtx_power_lock.py"
+    nogit_script.parent.mkdir(parents=True, exist_ok=True)
+    nogit_script.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    with pytest.raises(mod.PowerLockError, match="outside a git checkout"):
+        mod.install_reap_timer(unit_dir=dest_refused, script_path=nogit_script, _test_root=tmp_path)
+
+    # 4. If this test itself runs from a linked worktree, default install-reap-timer (no --script-path) refuses!
+    if (REPO / ".git").is_file() or "peerswarm.state" in SCRIPT.resolve().parts:
+        cli_self = subprocess.run(
+            [sys.executable, str(SCRIPT), "install-reap-timer", "--unit-dir", str(dest_refused)],
+            env=minimal_env(), capture_output=True, text=True,
+        )
+        assert cli_self.returncode == 1 and "main checkout" in cli_self.stderr
+
+    # 5. Main checkout (.git is a real DIRECTORY, not under peerswarm.state) is ACCEPTED and pinned in ExecStart!
+    main_root = tmp_path / "main-checkout"
+    main_script = main_root / "scripts" / "hw" / "rtx_power_lock.py"
+    main_script.parent.mkdir(parents=True, exist_ok=True)
+    main_script.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    (main_root / ".git").mkdir()
+
+    dest_dir = tmp_path / "systemd-user"
+    data = mod.install_reap_timer(unit_dir=dest_dir, script_path=main_script, _test_root=tmp_path)
     assert data["enabled"] is False
+    assert data["script_path"] == str(main_script.resolve())
     installed_svc = (dest_dir / "cuteafd-rtx-power-lock-reap.service").read_text(encoding="utf-8")
     installed_tmr = (dest_dir / "cuteafd-rtx-power-lock-reap.timer").read_text(encoding="utf-8")
-    assert f"ExecStart=/usr/bin/env python3 {SCRIPT.resolve()} reap" in installed_svc
+    assert f"ExecStart=/usr/bin/env python3 {main_script.resolve()} reap" in installed_svc
     assert "OnBootSec=30s" in installed_tmr and "OnUnitActiveSec=60s" in installed_tmr
+
+    # Also exercise CLI JSON success path when tmp_path is outside peerswarm.state (standard pytest / python -I).
+    if "peerswarm.state" not in tmp_path.resolve().parts:
+        cli_dest = tmp_path / "systemd-user-cli"
+        cli_ok = subprocess.run(
+            [sys.executable, str(SCRIPT), "install-reap-timer", "--unit-dir", str(cli_dest), "--script-path", str(main_script), "--json"],
+            env=minimal_env(), capture_output=True, text=True, check=True,
+        )
+        cli_data = json.loads(cli_ok.stdout)
+        assert cli_data["enabled"] is False and cli_data["script_path"] == str(main_script.resolve())
+        assert f"ExecStart=/usr/bin/env python3 {main_script.resolve()} reap" in (cli_dest / "cuteafd-rtx-power-lock-reap.service").read_text(encoding="utf-8")
 
 
 def test_security_guards_two_mode_symlinks_and_canonical_state_dir(tmp_path, request):
@@ -1100,7 +1372,7 @@ def test_bench_ab_floating_refusal_exception_release_summary_and_sighup(tmp_path
         ab.main()
     assert "release failed" in capsys.readouterr().err
     powerd.set_control()
-    ab.rtx_power_lock.reap()
+    ab.rtx_power_lock.reap(force=True)
     assert powerd.current_max_w() == {"0": 600.0, "1": 600.0}
 
     # 4. --power-lock when sessions succeed AND release fails -> summary.txt STILL written and exits non-zero!
@@ -1116,7 +1388,7 @@ def test_bench_ab_floating_refusal_exception_release_summary_and_sighup(tmp_path
     summary = tmp_path / "runs" / "ab" / "lbl-summary" / "summary.txt"
     assert summary.is_file() and "weighted_decode_tps" in summary.read_text(encoding="utf-8")
     powerd.set_control()
-    ab.rtx_power_lock.reap()
+    ab.rtx_power_lock.reap(force=True)
     assert powerd.current_max_w() == {"0": 600.0, "1": 600.0}
 
     # 5. --power-lock SIGHUP mid-session -> releases lock, restores 600 W, exits 129!
@@ -1182,12 +1454,27 @@ def test_golden_run_floating_refusal_exception_release_and_sm121_guard(tmp_path,
     assert rc == 2 and not ran_arms
     assert "refusing floating-mode run" in capsys.readouterr().err
 
-    # 2. Floating-mode succeeds when gpu-powerd is unavailable (non-raptor host guard).
+    # 2. Floating-mode on non-raptor host (both gpu-powerd and config.toml absent) skips cleanly;
+    #    when config.toml IS present and gpu-powerd is missing, FAILS CLOSED (N2)!
     saved_path = os.environ["PATH"]
+    orig_std_paths = gr.rtx_power_lock.STANDARD_POWERD_PATHS
+    orig_cfg_path = gr.rtx_power_lock.DEFAULT_CONFIG_PATH
     monkeypatch.setenv("PATH", str(tmp_path / "empty-path"))
+    monkeypatch.setattr(gr.rtx_power_lock, "STANDARD_POWERD_PATHS", ())
+    fake_cfg = tmp_path / "etc-powerd.toml"
+    fake_cfg.write_text("[gpu.0]\nmax_w = 600\n", encoding="utf-8")
+    monkeypatch.setattr(gr.rtx_power_lock, "DEFAULT_CONFIG_PATH", fake_cfg)
+    ran_arms.clear()
+    monkeypatch.setattr(gr, "run_arm", lambda *a, **kw: ran_arms.append(a))
+    assert gr.main(["--task", "gmissing-bin", *common_argv[2:]]) == 2 and not ran_arms
+    assert "was not found" in capsys.readouterr().err
+
+    monkeypatch.setattr(gr.rtx_power_lock, "DEFAULT_CONFIG_PATH", tmp_path / "absent-powerd.toml")
     monkeypatch.setattr(gr, "run_arm", lambda *a, **kw: {"arm": "a", "repeat": 1, "exit": 0})
     assert gr.main(["--task", "gno-powerd", *common_argv[2:]]) == 0
     monkeypatch.setenv("PATH", saved_path)
+    monkeypatch.setattr(gr.rtx_power_lock, "STANDARD_POWERD_PATHS", orig_std_paths)
+    monkeypatch.setattr(gr.rtx_power_lock, "DEFAULT_CONFIG_PATH", orig_cfg_path)
 
     # 3. --power-lock exception-path release restores floating 600 W!
     powerd.mutate_state(lambda s: [g.update({"max_w": 600.0}) for g in s["gpus"].values()])
@@ -1213,5 +1500,5 @@ def test_golden_run_floating_refusal_exception_release_and_sm121_guard(tmp_path,
     err_txt = capsys.readouterr().err
     assert rc_err2 == 2 and "primary-container-boom" in err_txt and "release failed" in err_txt
     powerd.set_control()
-    gr.rtx_power_lock.reap()
+    gr.rtx_power_lock.reap(force=True)
     assert powerd.current_max_w() == {"0": 600.0, "1": 600.0}
