@@ -161,39 +161,23 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
     )?;
     let plan = &admitted.plan;
     placement::reserve::log_plan(plan, ID);
-    let policies = (0..world)
-        .map(|rank| {
-            let arch = placement::ArchContext::coordinator(opts.rtx_bytes[rank], None);
-            let count = if world == 1 {
-                1
-            } else {
-                2 * cfg.num_hidden_layers + 1
-            };
-            let policy = if args.decode_graphs {
-                graph_reserve::current_envelope_bytes(
-                    rank,
-                    count as u64 * arch.graph_executable_bytes,
-                )?
-            } else {
-                graph_reserve::disabled(rank)
-            };
-            let charge = plan
-                .facts
-                .allowances
-                .iter()
-                .filter(|a| {
-                    a.location == p::Location::coordinator(rank as u8)
-                        && graph_reserve::is_source(&a.source)
-                })
-                .map(|a| a.bytes)
-                .sum::<u64>();
-            ensure!(
-                charge == policy.bytes,
-                "Glimmer graph charge differs from admitted reserve"
-            );
-            Ok(policy)
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let policies = &admitted.graph_policies;
+    for (rank, policy) in policies.iter().enumerate() {
+        let charge = plan
+            .facts
+            .allowances
+            .iter()
+            .filter(|a| {
+                a.location == p::Location::coordinator(rank as u8)
+                    && graph_reserve::is_source(&a.source)
+            })
+            .map(|a| a.bytes)
+            .sum::<u64>();
+        ensure!(
+            charge == policy.bytes,
+            "Glimmer graph charge differs from admitted reserve"
+        );
+    }
     cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
         "memory_reconciliation_provenance":{
             "schema_version":1,"family":ID,"source_commit":cuteafd_core::build_identity().commit(),

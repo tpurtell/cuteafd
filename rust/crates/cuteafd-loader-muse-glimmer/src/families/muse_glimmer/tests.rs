@@ -219,6 +219,23 @@ fn admission_respects_capacity_and_optional_owners() -> Result<()> {
     assert!(report.executable(), "{:?}", report.hints);
     assert_eq!(report.decode_rows, 64);
     assert_eq!(report.host_budget_bytes, 0);
+    let graph_owners = |report: &cuteafd_loader_plan::plan::PlanReport| {
+        report.memory_layout.as_ref().unwrap().devices[0]
+            .items
+            .iter()
+            .filter(|item| {
+                cuteafd_loader_placement::placement::graph_reserve::is_source(&item.group)
+            })
+            .map(|item| (item.group.clone(), item.bytes))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        graph_owners(&report),
+        vec![("graph reserve: glimmer.graphs.0".into(), 4 << 20)]
+    );
+    opts.layout.as_mut().unwrap().decode_graphs = false;
+    assert!(graph_owners(&input.plan(&opts)?).is_empty());
+    opts.layout.as_mut().unwrap().decode_graphs = true;
     assert_eq!(report.phase_ledger.unwrap().served_context_tokens, 32768);
     assert!(!report.encoder.unwrap().vision_on());
     let weights = Checkpoint::open(dir.path())?.weights(0, 1)?;

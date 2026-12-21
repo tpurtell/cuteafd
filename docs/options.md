@@ -71,6 +71,9 @@ The staging launcher detects `muse_glimmer` from the checkpoint and runs
 `serve-muse-glimmer`. Set `MODEL_ID=meta-models/Muse-Glimmer-1.5-30B`,
 `SPARK_COUNT=0` and `RTX_GPUS=1` or `2`. Automatic selection uses one RTX.
 Two GPUs split attention heads (`ATTENTION_PLACEMENT=auto` or `heads`).
+The single-RTX decode graph defaults to 4 MiB of reserve (2 MiB prewarm
+tail plus 2 MiB capped extra). TP2 uses a provisional per-rank estimate.
+`GPU_GRAPH_RESERVE` overrides the total on each selected device.
 `VISION=auto` uses the planner's placement for the bundled image tower.
 A local RTX tower accepts `video_url` parts with MP4 or WebM clips via
 `data:video/…` or the image URL fetch policy. FFmpeg samples up to 600 frames
