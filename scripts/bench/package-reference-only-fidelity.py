@@ -324,6 +324,7 @@ ROOT_PRECISIONS = [
     (lambda: KIMI_K31_F32_ROOT, KIMI_F32_PRECISION),
     (lambda: V41_ROOT, V41_PRECISION),
     (lambda: golden_root('muse_spark'), 'BF16 checkpoint (F32 computation)'),
+    (lambda: golden_root('muse_glimmer'), 'BF16 checkpoint (F32 computation)'),
     (lambda: golden_root('ergo'), 'BF16 checkpoint (native mixed BF16/F32 computation)'),
     (hy4_root, 'BF16 checkpoint (F32 computation; native Engram FP8 round-trip)'),
     (hy4_full_root, 'BF16 checkpoint (F32 computation)'),

@@ -625,6 +625,56 @@ def parse_qwen_response(text, tools, *, thinking_prefix=False):
     return {"role": "assistant", "reasoning_content": reasoning, "content": content, "tool_calls": calls}
 
 
+def parse_muse_glimmer_response(text, tools):
+    """Parse Muse-Glimmer channel blocks (to=self / commentary / user / ATEM tool calls)."""
+    import html
+
+    schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in tools or []}
+    reasoning_parts, content_parts, calls = [], [], []
+    segments = [seg for seg in text.split("<|start|>assistant") if seg]
+    for seg in segments:
+        match = re.match(r"^\s*to=([^\n]+?)<\|message\|>(.*)$", seg, re.S)
+        if not match:
+            continue
+        recipient, body = match.group(1).strip(), match.group(2)
+        for stop in ("<|eot|>", "<|eom|>", "<|end_of_text|>"):
+            body = body.removesuffix(stop)
+        if recipient == "self":
+            reasoning_parts.append(body)
+        elif recipient in ("user", "commentary"):
+            content_parts.append(body)
+        else:
+            for invoke in re.finditer(
+                r'<atem:invoke\s+name="([^"]+)">(.*?)</atem:invoke>', body, re.S
+            ):
+                name = html.unescape(invoke.group(1))
+                parameters = invoke.group(2)
+                arguments = {}
+                for raw_key, raw_val in re.findall(
+                    r'<atem:parameter\s+name="([^"]+)">(.*?)</atem:parameter>', parameters, re.S
+                ):
+                    key = html.unescape(raw_key)
+                    kind = schemas.get(name, {}).get("properties", {}).get(key, {}).get("type")
+                    value = raw_val
+                    if kind != "string":
+                        try:
+                            value = json.loads(raw_val)
+                        except json.JSONDecodeError:
+                            pass
+                    arguments[key] = value
+                calls.append({
+                    "id": f"call_{len(calls)}",
+                    "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(arguments)},
+                })
+    return {
+        "role": "assistant",
+        "reasoning_content": "\n".join(reasoning_parts),
+        "content": "\n".join(content_parts),
+        "tool_calls": calls,
+    }
+
+
 class HFClient(TextGenerator):
     def __init__(self, renderer, cache, *, checkpoint, family, snapshot, identity):
         if family == "lfm3":
@@ -636,6 +686,15 @@ class HFClient(TextGenerator):
             identity = {**identity, "source_pin": SOURCE_HASHES, "attention": "eager",
                         "greedy_driver": "vendor.forward(past_key_values=previous_output.past_key_values)",
                         "repetition_penalty": 1.0, "torch": torch.__version__, "cuda": torch.version.cuda,
+                        "transformers": transformers.__version__}
+        elif family == "muse_glimmer":
+            import torch
+            import transformers
+            from families.muse_glimmer import model as mg
+            if checkpoint != mg.CHECKPOINT or Path(snapshot).name != mg.REVISION:
+                raise ValueError("Muse-Glimmer HF generation requires the pinned official BF16 checkpoint")
+            identity = {**identity, "source_pin": mg.source_identity(), "attention": "eager",
+                        "torch": torch.__version__, "cuda": torch.version.cuda,
                         "transformers": transformers.__version__}
         elif family != "qwen3_5":
             raise ValueError("unsupported local HF generation family")
@@ -651,6 +710,9 @@ class HFClient(TextGenerator):
             torch.backends.cuda.matmul.allow_tf32 = False
             torch.backends.cudnn.allow_tf32 = False
             self.model = load_model(self.snapshot)
+        elif self.model is None and self.family == "muse_glimmer":
+            from families.muse_glimmer.model import load_model_bf16
+            self.model = load_model_bf16(self.snapshot, device="cuda:0")
         elif self.model is None:
             path = Path(__file__).resolve().parents[2] / "scripts/qualify/qwen3_5/reference.py"
             spec = importlib.util.spec_from_file_location("qwen35_generation_reference", path)
@@ -675,9 +737,11 @@ class HFClient(TextGenerator):
             from families.lfm3.model import greedy_ids
             return {"generated": greedy_ids(self.model, prompt, body["max_tokens"])}
         ids = torch.tensor([prompt], dtype=torch.long, device="cuda:0")
+        gen_kwargs = dict(do_sample=False, max_new_tokens=body["max_tokens"], use_cache=True)
+        if self.family == "muse_glimmer":
+            gen_kwargs.update(eos_token_id=[200001, 200008], pad_token_id=200018)
         with torch.inference_mode():
-            output = self.model.generate(input_ids=ids, attention_mask=torch.ones_like(ids),
-                                         do_sample=False, max_new_tokens=body["max_tokens"], use_cache=True)
+            output = self.model.generate(input_ids=ids, attention_mask=torch.ones_like(ids), **gen_kwargs)
         return {"generated": output[0, len(prompt):].tolist()}
 
     def __call__(self, body):
@@ -702,6 +766,20 @@ class HFClient(TextGenerator):
                 "content": message.get("content", ""), "tool_calls": calls,
                 "raw_response_sha256": hashlib.sha256(canonical(record["response"])).hexdigest(),
                 "retokenization": "none: native generated ids and checkpoint response_template"})
+        if self.family == "muse_glimmer":
+            message = parse_muse_glimmer_response(text, body.get("tools"))
+            calls = message.get("tool_calls") or []
+            if calls and generated and generated[-1] in (200001, 200008):
+                for i, call in enumerate(calls):
+                    call["id"] = f"call_{len(body['messages'])}_{i}"
+            else:
+                calls = []
+            message["tool_calls"] = calls
+            return self.result(body, generated, message, {
+                **self.identity, "date": record["date"], "reasoning_content": message.get("reasoning_content", ""),
+                "content": message.get("content", ""), "tool_calls": calls,
+                "raw_response_sha256": hashlib.sha256(canonical(record["response"])).hexdigest(),
+                "retokenization": "none: native generated ids; checkpoint channel/ATEM parser"})
         if token_ids(self.renderer.tokenizer, text) != generated:
             raise ValueError("HF generated span does not re-tokenize losslessly")
         # The stop token is scored, but is not assistant content on the next fixture turn.

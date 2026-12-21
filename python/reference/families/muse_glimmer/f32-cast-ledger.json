@@ -1,0 +1,344 @@
+{
+  "schema": "cuteafd.muse_glimmer.f32-cast-ledger/1",
+  "modeling_sha256": "e69eb21d6efd815a48499d4d0e4180afda2f443beb441a734d50efc2cf83f975",
+  "scope": "Complete text decoder and head path (MuseGlimmerRMSNorm through MuseGlimmerTextModel and MuseGlimmerForConditionalGeneration softcapped head); vision tower, adapter, and multimodal wrapper casts are audited separately under vision_casts.",
+  "notes": [
+    "All 1436 checkpoint tensors in meta-models/Muse-Glimmer-1.5-30B (624 LM layer tensors, 3 LM outer tensors, 809 vision tensors) are stored as BF16. Upcasting BF16 to IEEE F32 is exact.",
+    "Unlike MuseSparkTextCenteredRMSNorm (which adds 1.0 + weight in BF16 before upcasting), MuseGlimmerTextCenteredRMSNorm at line 136 computes output * (1.0 + self.weight.float()), upcasting weight to F32 before adding 1.0. All four per-layer sandwich norms (input_layernorm/pre_feedforward_layernorm with rms_norm_eps=1e-5; post_attention_layernorm/post_feedforward_layernorm with post_norm_eps=1e-8) are weighted centered norms promoted losslessly to F32 at load time, whereas final model.language_model.norm uses plain MuseGlimmerRMSNorm (norm * weight.float()).",
+    "MuseGlimmerRMSNorm (embed_norm, qk_norm with Q *= 3.87 and K unscaled, final norm, perception_emb_norm) uses torch.pow(mean_squared, -0.5), whereas MuseGlimmerTextCenteredRMSNorm uses torch.rsqrt(...). Calling the pinned official modules preserves both formulas verbatim.",
+    "No o_norm (attention output goes directly from attn_output * sigmoid(gate_proj(x)) to o_proj), plain residual adds (no residual gates), dense SwiGLU MLP (H=6656, I=19968), full NoPE attention at indices 3, 7, ..., 51 and sliding w=2048 RoPE (theta=500000.0) elsewhere, and lm_head softcap 20.0 * tanh(logits * 0.19611613513818404 / 20.0).",
+    "Vision tower (809 BF16 tensors: 50L vision_tower + vision_adapter fc1 [4096,6144]->gelu->fc2 [4096,4096]->gelu + vision_projection [6656,4096] -> weightless perception_emb_norm) uses non-swapped bilinear position interpolation (vision_utils.get_vision_interpolation_indices_and_weights) and vision_config.rope_parameters.rope_type='default' rewritten to 'axial' by MuseGlimmerVisionConfig.default_rope_type."
+  ],
+  "casts": [
+    {
+      "line": 117,
+      "symbol": "MuseGlimmerRMSNorm.forward",
+      "expression": "hidden_states.float()",
+      "policy": "retain explicit F32 computation or exact promotion",
+      "input": "F32 activations",
+      "output": "F32"
+    },
+    {
+      "line": 119,
+      "symbol": "MuseGlimmerRMSNorm.forward",
+      "expression": "self.weight.float()",
+      "policy": "retain explicit F32 computation or exact promotion",
+      "input": "F32 promoted BF16 scale weight",
+      "output": "F32"
+    },
+    {
+      "line": 120,
+      "symbol": "MuseGlimmerRMSNorm.forward",
+      "expression": "normed_output.type_as(hidden_states)",
+      "policy": "dynamic dtype cast remains F32 because all floating inputs and weights promoted; asserted live via observe hooks",
+      "input": "F32 weights/activations",
+      "output": "F32"
+    },
+    {
+      "line": 133,
+      "symbol": "MuseGlimmerTextCenteredRMSNorm.forward",
+      "expression": "x.float()",
+      "policy": "retain explicit F32 computation or exact promotion",
+      "input": "F32 activations",
+      "output": "F32"
+    },
+    {
+      "line": 136,
+      "symbol": "MuseGlimmerTextCenteredRMSNorm.forward",
+      "expression": "self.weight.float()",
+      "policy": "retain explicit F32 promotion before 1.0 + weight addition (no BF16-add exception unlike Muse Spark)",
+      "input": "F32 promoted BF16 centered norm weight",
+      "output": "F32"
+    },
+    {
+      "line": 137,
+      "symbol": "MuseGlimmerTextCenteredRMSNorm.forward",
+      "expression": "output.type_as(x)",
+      "policy": "dynamic dtype cast remains F32 because all floating inputs and weights promoted; asserted live via observe hooks",
+      "input": "F32 weights/activations",
+      "output": "F32"
+    },
+    {
+      "line": 196,
+      "symbol": "MuseGlimmerTextRotaryEmbedding.compute_default_rope_parameters",
+      "expression": "torch.arange(0, dim, 2, dtype=torch.float)",
+      "policy": "retain explicit F32 RoPE frequency construction",
+      "input": "int construction",
+      "output": "F32"
+    },
+    {
+      "line": 197,
+      "symbol": "MuseGlimmerTextRotaryEmbedding.compute_default_rope_parameters",
+      "expression": "inv_freq.to(device)",
+      "policy": "device transfer only; retains F32 inv_freq",
+      "input": "F32",
+      "output": "F32"
+    },
+    {
+      "line": 202,
+      "symbol": "MuseGlimmerTextRotaryEmbedding.forward",
+      "expression": "self.inv_freq[None, :, None].float()",
+      "policy": "retain explicit F32 computation",
+      "input": "F32 inv_freq buffer",
+      "output": "F32"
+    },
+    {
+      "line": 202,
+      "symbol": "MuseGlimmerTextRotaryEmbedding.forward",
+      "expression": "self.inv_freq[None, :, None].float().expand(position_ids.shape[0], -1, 1).to(x.device)",
+      "policy": "device transfer only; retains F32 inv_freq",
+      "input": "F32",
+      "output": "F32"
+    },
+    {
+      "line": 203,
+      "symbol": "MuseGlimmerTextRotaryEmbedding.forward",
+      "expression": "position_ids[:, None, :].float()",
+      "policy": "retain explicit F32 position promotion for RoPE angle matmul",
+      "input": "int64 position_ids",
+      "output": "F32"
+    },
+    {
+      "line": 206,
+      "symbol": "MuseGlimmerTextRotaryEmbedding.forward",
+      "expression": "maybe_autocast(device_type=device_type, enabled=False)",
+      "policy": "autocast disabled; forces strict F32 RoPE trigonometry",
+      "input": "F32",
+      "output": "F32"
+    },
+    {
+      "line": 207,
+      "symbol": "MuseGlimmerTextRotaryEmbedding.forward",
+      "expression": "inv_freq_expanded.float()",
+      "policy": "retain explicit F32 computation",
+      "input": "F32",
+      "output": "F32"
+    },
+    {
+      "line": 207,
+      "symbol": "MuseGlimmerTextRotaryEmbedding.forward",
+      "expression": "position_ids_expanded.float()",
+      "policy": "retain explicit F32 computation",
+      "input": "F32",
+      "output": "F32"
+    },
+    {
+      "line": 212,
+      "symbol": "MuseGlimmerTextRotaryEmbedding.forward",
+      "expression": "cos.to(dtype=x.dtype)",
+      "policy": "dynamic dtype cast remains F32 because all floating inputs promoted",
+      "input": "F32",
+      "output": "F32"
+    },
+    {
+      "line": 212,
+      "symbol": "MuseGlimmerTextRotaryEmbedding.forward",
+      "expression": "sin.to(dtype=x.dtype)",
+      "policy": "dynamic dtype cast remains F32 because all floating inputs promoted",
+      "input": "F32",
+      "output": "F32"
+    },
+    {
+      "line": 277,
+      "symbol": "eager_attention_forward",
+      "expression": "nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32)",
+      "policy": "retain explicit F32 softmax accumulation",
+      "input": "F32 attention scores",
+      "output": "F32"
+    },
+    {
+      "line": 277,
+      "symbol": "eager_attention_forward",
+      "expression": "nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)",
+      "policy": "dynamic dtype cast remains F32 because query is F32; asserted live via observe hooks",
+      "input": "F32 attention probabilities",
+      "output": "F32"
+    },
+    {
+      "line": 498,
+      "symbol": "MuseGlimmerTextModel.forward",
+      "expression": "torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device)",
+      "policy": "preserve int64 token position indices",
+      "input": "integer construction",
+      "output": "int64"
+    }
+  ],
+  "vision_casts": [
+    {
+      "line": 541,
+      "symbol": "apply_rotary_pos_emb_vision",
+      "expression": "q.float()",
+      "policy": "official vision RoPE computes in F32",
+      "input": "tower_dtype (BF16 or F32)",
+      "output": "F32"
+    },
+    {
+      "line": 541,
+      "symbol": "apply_rotary_pos_emb_vision",
+      "expression": "k.float()",
+      "policy": "official vision RoPE computes in F32",
+      "input": "tower_dtype (BF16 or F32)",
+      "output": "F32"
+    },
+    {
+      "line": 542,
+      "symbol": "apply_rotary_pos_emb_vision",
+      "expression": "cos.unsqueeze(-2).float()",
+      "policy": "official vision RoPE computes in F32",
+      "input": "tower_dtype (BF16 or F32)",
+      "output": "F32"
+    },
+    {
+      "line": 542,
+      "symbol": "apply_rotary_pos_emb_vision",
+      "expression": "sin.unsqueeze(-2).float()",
+      "policy": "official vision RoPE computes in F32",
+      "input": "tower_dtype (BF16 or F32)",
+      "output": "F32"
+    },
+    {
+      "line": 545,
+      "symbol": "apply_rotary_pos_emb_vision",
+      "expression": "q_embed.to(orig_q_dtype)",
+      "policy": "matches selected tower_dtype (BF16 public feature boundary or F32 diagnostic tower)",
+      "input": "F32",
+      "output": "tower_dtype"
+    },
+    {
+      "line": 546,
+      "symbol": "apply_rotary_pos_emb_vision",
+      "expression": "k_embed.to(orig_k_dtype)",
+      "policy": "matches selected tower_dtype (BF16 public feature boundary or F32 diagnostic tower)",
+      "input": "F32",
+      "output": "tower_dtype"
+    },
+    {
+      "line": 704,
+      "symbol": "MuseGlimmerVisionPatchEmbedder.forward",
+      "expression": "pixel_values.to(dtype=target_dtype)",
+      "policy": "converts preprocessed pixel patches to vision tower weight dtype",
+      "input": "F32 patches",
+      "output": "tower_dtype"
+    },
+    {
+      "line": 717,
+      "symbol": "MuseGlimmerVisionPatchEmbedder.forward",
+      "expression": "pos_embeds.to(embeddings.dtype)",
+      "policy": "matches vision patch embedding dtype",
+      "input": "F32 bilinear position interpolation",
+      "output": "tower_dtype"
+    },
+    {
+      "line": 762,
+      "symbol": "MuseGlimmerVisionRotaryEmbedding.compute_axial_rope_parameters",
+      "expression": "torch.arange(0, spatial_dim, 2, dtype=torch.float)",
+      "policy": "official axial 2D RoPE frequencies computed in F32",
+      "input": "int construction",
+      "output": "F32"
+    },
+    {
+      "line": 763,
+      "symbol": "MuseGlimmerVisionRotaryEmbedding.compute_axial_rope_parameters",
+      "expression": "inv_freq.to(device)",
+      "policy": "device transfer only; retains F32 inv_freq",
+      "input": "F32",
+      "output": "F32"
+    },
+    {
+      "line": 768,
+      "symbol": "MuseGlimmerVisionRotaryEmbedding.forward",
+      "expression": "position_ids[..., None].float()",
+      "policy": "official axial 2D RoPE promotes integer coords to F32",
+      "input": "int64 spatial coords",
+      "output": "F32"
+    },
+    {
+      "line": 770,
+      "symbol": "MuseGlimmerVisionRotaryEmbedding.forward",
+      "expression": "maybe_autocast(device_type=device_type, enabled=False)",
+      "policy": "autocast disabled; forces F32 axial RoPE trigonometry",
+      "input": "F32",
+      "output": "F32"
+    },
+    {
+      "line": 771,
+      "symbol": "MuseGlimmerVisionRotaryEmbedding.forward",
+      "expression": "self.inv_freq.float()",
+      "policy": "retain explicit F32 computation",
+      "input": "F32",
+      "output": "F32"
+    },
+    {
+      "line": 777,
+      "symbol": "MuseGlimmerVisionRotaryEmbedding.forward",
+      "expression": "cos.to(dtype=x.dtype)",
+      "policy": "matches tower_dtype; cast back to F32 inside apply_rotary_pos_emb_vision",
+      "input": "F32",
+      "output": "tower_dtype"
+    },
+    {
+      "line": 777,
+      "symbol": "MuseGlimmerVisionRotaryEmbedding.forward",
+      "expression": "sin.to(dtype=x.dtype)",
+      "policy": "matches tower_dtype; cast back to F32 inside apply_rotary_pos_emb_vision",
+      "input": "F32",
+      "output": "tower_dtype"
+    },
+    {
+      "line": 842,
+      "symbol": "MuseGlimmerVisionModel.pixel_shuffle",
+      "expression": "shuffle_index.to(hidden_states.device)",
+      "policy": "device transfer only for int64 gather index",
+      "input": "int64",
+      "output": "int64"
+    },
+    {
+      "line": 971,
+      "symbol": "MuseGlimmerModel.get_placeholder_mask",
+      "expression": "torch.full((), self.config.image_token_id, dtype=torch.long, device=inputs_embeds.device)",
+      "policy": "preserve int64 placeholder token ID",
+      "input": "int construction",
+      "output": "int64"
+    },
+    {
+      "line": 975,
+      "symbol": "MuseGlimmerModel.get_placeholder_mask",
+      "expression": "torch.full((), self.config.video_token_id, dtype=torch.long, device=inputs_embeds.device)",
+      "policy": "preserve int64 placeholder token ID",
+      "input": "int construction",
+      "output": "int64"
+    },
+    {
+      "line": 983,
+      "symbol": "MuseGlimmerModel.get_placeholder_mask",
+      "expression": "special_image_mask.unsqueeze(-1).to(inputs_embeds.device)",
+      "policy": "device transfer only for boolean placeholder mask",
+      "input": "bool",
+      "output": "bool"
+    },
+    {
+      "line": 991,
+      "symbol": "MuseGlimmerModel.get_placeholder_mask",
+      "expression": "special_video_mask.unsqueeze(-1).to(inputs_embeds.device)",
+      "policy": "device transfer only for boolean placeholder mask",
+      "input": "bool",
+      "output": "bool"
+    },
+    {
+      "line": 1023,
+      "symbol": "MuseGlimmerModel.forward",
+      "expression": "torch.cat(image_embeds, dim=0).to(device=inputs_embeds.device, dtype=inputs_embeds.dtype)",
+      "policy": "promotes public vision features to F32 LM residual stream at injection boundary",
+      "input": "tower_dtype public image features",
+      "output": "F32"
+    },
+    {
+      "line": 1031,
+      "symbol": "MuseGlimmerModel.forward",
+      "expression": "torch.cat(video_embeds, dim=0).to(device=inputs_embeds.device, dtype=inputs_embeds.dtype)",
+      "policy": "promotes public vision features to F32 LM residual stream at injection boundary",
+      "input": "tower_dtype public video features",
+      "output": "F32"
+    }
+  ]
+}

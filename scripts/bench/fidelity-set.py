@@ -28,7 +28,7 @@ from checkpoint_tokenizer import load_tokenizer, tokenizer_identity
 from fidelity_generation import token_ids
 
 FAMILIES = ("deepseek_v41", "mimo_v2", "qwen4", "qwen4_moe", "qwen3_5", "glm5_flash", "deepseek_v4", "glm5", "step5", "kimi_k3", "kimi_k31",
-            "muse_spark", "mistral_large4", "nemochonk", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash", "lfm3", "ergo", "ling3")
+            "muse_spark", "muse_glimmer", "mistral_large4", "nemochonk", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash", "lfm3", "ergo", "ling3")
 # Ling's tokenizer_config.json chat_template defaults enable_thinking to false while its
 # chat_template.jinja defaults to true; pin the thinking-on, preserved-thinking recipe.
 TEMPLATE_KWARGS = {"ling3": {"enable_thinking": True, "preserve_thinking": True}}
@@ -1527,8 +1527,8 @@ def main(argv=None):
                     topup_b=a.topup_b, precision=a.qwen4_moe_generation_dtype,
                     attention_route=a.qwen4_moe_attention_route or "eager")
             else:
-                if a.family not in ("qwen3_5", "lfm3") or config.get("model_type") != a.family:
-                    p.error("HF backend requires an official dense Qwen3.5 or LFM3 reference")
+                if a.family not in ("qwen3_5", "lfm3", "muse_glimmer") or config.get("model_type") != a.family:
+                    p.error("HF backend requires an official dense Qwen3.5, LFM3 or Muse-Glimmer reference")
                 probe = HFClient(renderer, a.response_cache, checkpoint=a.checkpoint, family=a.family,
                                  snapshot=snapshot, identity=identity)
             arm = {"checkpoint": a.checkpoint, **probe.identity,
