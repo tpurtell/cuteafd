@@ -68,53 +68,7 @@ pub(crate) fn inventory(c: &Config) -> BTreeMap<String, Vec<usize>> {
             shapes.insert(format!("{prefix}.{stem}_proj.weight"), vec![n, width]);
         }
     }
-    let v = &c.vision_config;
-    let (d, f, p) = (v.hidden_size, v.intermediate_size, c.projector_hidden_size);
-    for (name, n, k) in [
-        ("vision_adapter.fc1", p, c.out_hidden_size),
-        ("vision_adapter.fc2", p, p),
-        ("vision_projection", h, p),
-        (
-            "vision_tower.patch_embedder.patch_embedding",
-            d,
-            v.patch_temporal * v.patch_size * v.patch_size * 3,
-        ),
-        (
-            "vision_tower.patch_embedder.position_embedding_table",
-            v.pos_emb_height * v.pos_emb_width,
-            d,
-        ),
-    ] {
-        shapes.insert(format!("model.{name}.weight"), vec![n, k]);
-    }
-    for suffix in ["weight", "bias"] {
-        for stem in ["ln_pre", "ln_post"] {
-            shapes.insert(format!("model.vision_tower.{stem}.{suffix}"), vec![d]);
-        }
-        for l in 0..v.num_hidden_layers {
-            let prefix = format!("model.vision_tower.layers.{l}");
-            for stem in ["norm1", "norm2"] {
-                shapes.insert(format!("{prefix}.{stem}.{suffix}"), vec![d]);
-            }
-            for (stem, n, k) in [
-                ("attn.q_proj", d, d),
-                ("attn.k_proj", d, d),
-                ("attn.v_proj", d, d),
-                ("attn.proj", d, d),
-                ("mlp.fc1", f, d),
-                ("mlp.fc2", d, f),
-            ] {
-                shapes.insert(
-                    format!("{prefix}.{stem}.{suffix}"),
-                    if suffix == "bias" {
-                        vec![n]
-                    } else {
-                        vec![n, k]
-                    },
-                );
-            }
-        }
-    }
+    shapes.extend(c.vision_shapes.iter().cloned());
     shapes
 }
 
@@ -206,6 +160,12 @@ pub struct SourceSlice {
     pub columns: Range<usize>,
     pub stride: usize,
 }
+impl SourceSlice {
+    /// The reader compacts a strided input slice in place before upload.
+    pub fn chunk_rows(&self) -> usize {
+        self.rows.len().min(((8 << 20) / self.stride).max(1))
+    }
+}
 pub struct WeightLayout {
     pub arena: WeightArenaLayout,
     pub slices: BTreeMap<String, SourceSlice>,
@@ -215,6 +175,19 @@ pub struct WeightLayout {
     pub vision_slices: BTreeMap<String, SourceSlice>,
 }
 impl WeightLayout {
+    pub fn staging_window_bytes(&self) -> usize {
+        self.slices
+            .values()
+            .map(|s| s.chunk_rows() * s.stride)
+            .max()
+            .unwrap_or(0)
+    }
+    pub fn peak_staging_bytes(&self) -> Result<u64> {
+        // The exact-tensor window is dropped before streaming dense projections.
+        Ok((self.staging_window_bytes() as u64)
+            .max(fitq2::dense_batch_peak_transient_bytes(&self.dense)?))
+    }
+
     pub(crate) fn new(source: &Source, cfg: &Config, rank: usize, ranks: usize) -> Result<Self> {
         ensure!(
             matches!(ranks, 1 | 2) && rank < ranks,
@@ -230,7 +203,7 @@ impl WeightLayout {
             .iter()
             .flat_map(|p| p.arena_regions())
             .collect::<Vec<_>>();
-        let mut tower = Vec::new();
+        let mut tower = BTreeMap::new();
         let mut slices = BTreeMap::new();
         let mut vision_slices = BTreeMap::new();
         for (name, shape) in expected {
@@ -263,7 +236,7 @@ impl WeightLayout {
             }
             let extent = (name.clone(), span.rows.len() * span.columns.len());
             if vision {
-                tower.push(extent);
+                tower.insert(extent.0, extent.1);
                 vision_slices.insert(name, span);
             } else {
                 extents.push(extent);
@@ -272,7 +245,16 @@ impl WeightLayout {
         }
         let arena = WeightArenaLayout::new(format!("muse_glimmer/target/rtx{rank}"), extents)?;
         let vision = (!tower.is_empty())
-            .then(|| WeightArenaLayout::new("muse_glimmer/vision", tower))
+            .then(|| {
+                let tensors = cfg
+                    .vision_shapes
+                    .iter()
+                    .map(|(name, _)| (name.clone(), tower[name]));
+                WeightArenaLayout::new(
+                    "muse_glimmer/vision",
+                    tensors.chain([("inv_freq".into(), 24 * 4)]),
+                )
+            })
             .transpose()?;
         Ok(Self {
             arena,

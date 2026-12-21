@@ -192,7 +192,7 @@ pub const NEMOCHONK: ExecutorModes = ExecutorModes {
 };
 
 /// Every serving family's executor set, for lookups by family name.
-pub const EXECUTORS: [ExecutorModes; 21] = [
+pub const EXECUTORS: [ExecutorModes; 22] = [
     DEEPSEEK_V4,
     DEEPSEEK_V41,
     ERGO,
@@ -204,6 +204,7 @@ pub const EXECUTORS: [ExecutorModes; 21] = [
     QWEN3_5,
     KIMI_K3,
     STEP5,
+    ExecutorModes { family: "muse_glimmer", ..LFM3 },
     MUSE_SPARK,
     MINIMAX_M3,
     INKLING2,

@@ -345,6 +345,7 @@ impl LayoutOptions {
         if self.concurrency > 0 { return self.concurrency; }
         match family {
             "qwen3_5" => 4,
+            "muse_glimmer" => 16,
             _ => cuteafd_core::serving_capacity::default_concurrency(self.rtx_bytes.first().copied().unwrap_or(0)),
         }
     }

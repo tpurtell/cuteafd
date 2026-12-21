@@ -34,14 +34,26 @@ impl KvLayout {
                 "requires whole KV heads on TP1/TP2 and 1..128 decode rows",
             ));
         }
-        if formats.full.bms_layout().is_some() || formats.sliding.bms_layout().is_some() {
+        use cuteafd_core::GqaRowServingLayout::{Bf16, Fp8, I8};
+        if ![formats.full, formats.sliding]
+            .into_iter()
+            .all(|f| matches!(f, Bf16 | Fp8 | I8))
+        {
             return Err(invalid(
-                "Glimmer stores row records without BMS page headers",
+                "Glimmer KV kernels support bf16, fp8 and i8 row records",
             ));
         }
+        // FP8 TP2 stores 256 data bytes plus two F32 scales. Pad each
+        // record to 272 bytes to preserve the kernels' 16-byte row stride.
         let heads = cfg.num_key_value_heads / ranks;
-        let record_bytes = formats.full.record_bytes(heads, cfg.head_dim) as u64;
-        let sliding_record_bytes = formats.sliding.record_bytes(heads, cfg.head_dim) as u64;
+        let record_bytes = formats
+            .full
+            .record_bytes(heads, cfg.head_dim)
+            .next_multiple_of(16) as u64;
+        let sliding_record_bytes = formats
+            .sliding
+            .record_bytes(heads, cfg.head_dim)
+            .next_multiple_of(16) as u64;
         // Prefill reads current-unit K/V from scratch before committing to the ring.
         // During verify, appends past the committed window must be reversible.
         let ring =

@@ -195,6 +195,7 @@ mod policy_lockstep_tests {
         for (model_type, architecture) in [
             ("glm_moe_dsa", "GlmMoeDsaForCausalLM"),
             ("glm5_next", "Glm5NextForConditionalGeneration"),
+            ("muse_glimmer", "MuseGlimmerForConditionalGeneration"),
             ("muse_spark", "MuseSparkForConditionalGeneration"),
             ("ergo", "ErgoForCausalLM"),
             ("mistral_large4", "MistralLarge4ForConditionalGeneration"),
