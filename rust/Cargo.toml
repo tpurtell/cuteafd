@@ -41,6 +41,7 @@ members = [
   "crates/cuteafd-loader-glm5-flash",
   "crates/cuteafd-loader-minimax-m3",
   "crates/cuteafd-loader-ernie55-flash",
+  "crates/cuteafd-loader-muse-glimmer",
   "crates/cuteafd-loader-muse-spark",
   "crates/cuteafd-loader-qwen3-5",
   "crates/cuteafd-loader-ling3",
@@ -140,6 +141,9 @@ opt-level = 2
 opt-level = 2
 
 [profile.test.package.cuteafd-loader-ernie55-flash]
+opt-level = 2
+
+[profile.test.package.cuteafd-loader-muse-glimmer]
 opt-level = 2
 
 [profile.test.package.cuteafd-loader-muse-spark]

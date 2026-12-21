@@ -141,6 +141,7 @@ pub struct CacheOptions {
     pub lfm3_kv: Lfm3KvFormats,
     pub nemochonk_kv: crate::family_options::NemoChonkKvFormats,
     pub muse_kv: MuseKvFormats,
+    pub glimmer_kv: MuseKvFormats,
     pub ergo_kv: ErgoKvFormats,
     pub mla_kv: cuteafd_core::MlaKvLayout,
     /// ERNIE MLA-DSA record; independent of other MLA families (default i8).
@@ -177,6 +178,7 @@ impl Default for CacheOptions {
             lfm3_kv: Default::default(),
             nemochonk_kv: Default::default(),
             muse_kv: MuseKvFormats::DEFAULT,
+            glimmer_kv: crate::family_options::GLIMMER_DEFAULT_KV,
             ergo_kv: ErgoKvFormats::DEFAULT,
             mla_kv: cuteafd_core::MlaKvLayout::Fp8,
             ernie_mla_kv: ErnieKvFormats::DEFAULT.mla,

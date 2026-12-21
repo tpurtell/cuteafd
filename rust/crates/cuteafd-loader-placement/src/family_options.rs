@@ -780,6 +780,11 @@ pub struct MuseKvFormats {
     pub sliding: GqaRowServingLayout,
 }
 
+pub const GLIMMER_DEFAULT_KV: MuseKvFormats = MuseKvFormats {
+    full: GqaRowServingLayout::Bf16,
+    sliding: GqaRowServingLayout::Bf16,
+};
+
 impl From<GqaRowKvLayout> for MuseKvFormats {
     fn from(format: GqaRowKvLayout) -> Self {
         Self {
