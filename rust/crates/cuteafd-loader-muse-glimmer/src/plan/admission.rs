@@ -38,9 +38,12 @@ pub struct Admission {
 }
 
 /// Resolve Muse-Glimmer's dense FITQ2-K6 prefill policy from `EXL3_PREFILL`.
-/// Until live hardware qualifies INT8 prefill on Muse-Glimmer, `auto` and `exact`
-/// both stay on exact A16; only explicit `int8` / `core:int8` enables FITQ A8 prefill
-/// (and is refused on BF16 checkpoints or when `DECODE_ROWS > 128`).
+/// On FITQ2-K6 checkpoints, `auto` (and explicit `int8` / `core:int8`) resolves to
+/// `Policy::Int8` (fused H128+INT8 prefill while decode and verify remain exact A16);
+/// explicit `exact` (or `core:exact`) stays on exact A16. BF16 checkpoints stay on
+/// `Policy::Exact` under `auto` and `exact` and refuse `int8` / `core:int8`.
+/// Launches with `DECODE_ROWS > 128` stay on `Policy::Exact` under `auto` and refuse
+/// explicit `int8` / `core:int8` via [`fitq_prefill::Request::for_decode_rows`].
 pub fn fitq_prefill_policy(
     source: &Checkpoint,
     request: fitq_prefill::Request,
@@ -58,11 +61,7 @@ pub fn fitq_prefill_policy(
         );
         return Ok(fitq_prefill::Policy::Exact);
     }
-    Ok(if request.core() == fitq_prefill::Request::Int8 {
-        fitq_prefill::Policy::Int8
-    } else {
-        fitq_prefill::Policy::Exact
-    })
+    Ok(request.fitq_core())
 }
 
 /// Exact FITQ2-K6 dense projection scratch layout for one rank under `policy`.

@@ -3084,14 +3084,14 @@ mod tests {
         assert_eq!((s1.layers, s1.full_layers, s1.sliding_layers), (52, 13, 39));
         assert_eq!(s1.decode_rows, 64);
         assert_eq!(s1.prefill_rows, 4096);
-        assert_eq!(s1.fitq_prefill, fitq_prefill::Policy::Exact);
+        assert_eq!(s1.fitq_prefill, fitq_prefill::Policy::Int8);
         assert_eq!(s1.ring_rows, 2112);
         assert_eq!(s1.tokens_checked, Some(5));
         assert_eq!(s1.planned_kv_records["source"], "planned");
 
-        // Explicit --exl3-prefill int8 and core:int8 resolve to Policy::Int8 on FITQ2-K6;
-        // routed:int8 fails closed.
-        for setting in ["int8", "core:int8"] {
+        // Explicit --exl3-prefill auto, int8, and core:int8 resolve to Policy::Int8 on FITQ2-K6;
+        // explicit exact and core:exact stay Policy::Exact; routed:int8 fails closed.
+        for setting in ["auto", "int8", "core:int8"] {
             let args_i8 = parse(&[
                 "--snapshot",
                 snap,
@@ -3102,14 +3102,20 @@ mod tests {
             let si8 = check_headers(&args_i8)?;
             assert_eq!(si8.fitq_prefill, fitq_prefill::Policy::Int8, "setting={setting}");
         }
-        let args_exact = parse(&[
-            "--snapshot",
-            snap,
-            "--check-headers",
-            "--exl3-prefill",
-            "exact",
-        ])?;
-        assert_eq!(check_headers(&args_exact)?.fitq_prefill, fitq_prefill::Policy::Exact);
+        for setting in ["exact", "core:exact"] {
+            let args_exact = parse(&[
+                "--snapshot",
+                snap,
+                "--check-headers",
+                "--exl3-prefill",
+                setting,
+            ])?;
+            assert_eq!(
+                check_headers(&args_exact)?.fitq_prefill,
+                fitq_prefill::Policy::Exact,
+                "setting={setting}"
+            );
+        }
         let args_rtx_i8 = parse(&[
             "--snapshot",
             snap,
@@ -3144,6 +3150,7 @@ mod tests {
         assert_eq!(s2.gpus, 2);
         assert_eq!(s2.decode_rows, 128);
         assert_eq!(s2.prefill_rows, 2048);
+        assert_eq!(s2.fitq_prefill, fitq_prefill::Policy::Int8);
         assert_eq!(s2.ring_rows, 2176);
         assert_eq!(s2.swa_record_bytes, 272);
         assert_eq!(s2.arena_bytes.len(), 2);

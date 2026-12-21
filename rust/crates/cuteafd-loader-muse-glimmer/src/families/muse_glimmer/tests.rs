@@ -627,10 +627,20 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
     fixture(dir.path())?;
     let ck = Checkpoint::open(dir.path())?;
 
-    // Policy resolution: auto and exact stay Policy::Exact until live hardware qualifies INT8;
-    // explicit int8 and core:int8 resolve to Policy::Int8; routed int8 is refused.
-    assert_eq!(fitq_prefill_policy(&ck.source, Request::Auto, 64)?, Policy::Exact);
+    // Policy resolution on FITQ2-K6: auto defaults to Policy::Int8 (qualified on M5 F32 golden);
+    // explicit int8 and core:int8 also resolve to Policy::Int8; explicit exact and core:exact
+    // opt back into Policy::Exact; routed int8 is refused; decode_rows > 128 stays Exact under
+    // auto and refuses explicit int8.
+    assert_eq!(fitq_prefill_policy(&ck.source, Request::Auto, 64)?, Policy::Int8);
     assert_eq!(fitq_prefill_policy(&ck.source, Request::Exact, 64)?, Policy::Exact);
+    assert_eq!(
+        fitq_prefill_policy(
+            &ck.source,
+            Request::Parts { core: Mode::Exact, routed: Mode::Auto },
+            64
+        )?,
+        Policy::Exact
+    );
     assert_eq!(fitq_prefill_policy(&ck.source, Request::Int8, 64)?, Policy::Int8);
     assert_eq!(
         fitq_prefill_policy(
@@ -651,6 +661,29 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
     assert!(fitq_prefill_policy(
         &ck.source,
         Request::Parts { core: Mode::Auto, routed: Mode::Int8 },
+        64
+    )
+    .is_err());
+    assert_eq!(fitq_prefill_policy(&ck.source, Request::Auto, 256)?, Policy::Exact);
+    assert!(fitq_prefill_policy(&ck.source, Request::Int8, 256).is_err());
+
+    // BF16 checkpoints stay on Policy::Exact under auto/exact and refuse explicit int8/core:int8.
+    let bf16_source = cuteafd_loader_placement::plan::checkpoint::Checkpoint {
+        view: None,
+        snapshot: dir.path().to_path_buf(),
+        config: super::testing::config(),
+        quantize_config: None,
+        weight_map: Default::default(),
+        tensors: Vec::new(),
+        missing_shards: Vec::new(),
+        shard_bytes: 0,
+    };
+    assert_eq!(fitq_prefill_policy(&bf16_source, Request::Auto, 64)?, Policy::Exact);
+    assert_eq!(fitq_prefill_policy(&bf16_source, Request::Exact, 64)?, Policy::Exact);
+    assert!(fitq_prefill_policy(&bf16_source, Request::Int8, 64).is_err());
+    assert!(fitq_prefill_policy(
+        &bf16_source,
+        Request::Parts { core: Mode::Int8, routed: Mode::Auto },
         64
     )
     .is_err());
@@ -823,7 +856,7 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
                 .map(|i| i.bytes)
                 .sum()
         };
-        assert_eq!(fitq_bytes(&auto_report), exact.bytes()? as u64);
+        assert_eq!(fitq_bytes(&auto_report), expected_int8_bytes as u64);
         assert_eq!(
             auto_report
                 .fitq2
@@ -848,6 +881,10 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
         assert!(int8_report.executable(), "{:?}", int8_report.hints);
         assert_eq!(fitq_bytes(&int8_report), expected_int8_bytes as u64);
         assert_eq!(
+            auto_report.memory_layout.as_ref().unwrap().pool_tokens,
+            int8_report.memory_layout.as_ref().unwrap().pool_tokens
+        );
+        assert_eq!(
             int8_report
                 .fitq2
                 .as_ref()
@@ -864,10 +901,19 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
                 >= exact_report.memory_layout.as_ref().unwrap().pool_tokens
         );
 
-        // Manifest lacking A8 programs refuses EXL3_PREFILL=int8 at planning time.
+        // Manifest lacking A8 programs refuses EXL3_PREFILL=auto (which defaults to int8) and
+        // EXL3_PREFILL=int8 at planning time, while explicit EXL3_PREFILL=exact still admits.
         opts.layout.as_mut().unwrap().workspace_manifest = Some(no_a8_path.clone());
-        let refused = input.plan(&opts)?;
-        assert!(!refused.executable(), "expected refusal when A8 programs are absent");
+        let refused_int8 = input.plan(&opts)?;
+        assert!(!refused_int8.executable(), "expected refusal for int8 when A8 programs are absent");
+        opts.fitq_prefill = Request::Auto;
+        opts.layout.as_mut().unwrap().fitq_prefill = Request::Auto;
+        let refused_auto = input.plan(&opts)?;
+        assert!(!refused_auto.executable(), "expected refusal for auto when A8 programs are absent");
+        opts.fitq_prefill = Request::Exact;
+        opts.layout.as_mut().unwrap().fitq_prefill = Request::Exact;
+        let exact_without_a8 = input.plan(&opts)?;
+        assert!(exact_without_a8.executable(), "{:?}", exact_without_a8.hints);
 
         // Manifest with natural-order trellis_input refuses planning for both Exact and Int8.
         opts.layout.as_mut().unwrap().workspace_manifest = Some(natural_path.clone());

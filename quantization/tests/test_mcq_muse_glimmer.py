@@ -31,7 +31,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mcq import calibrate, cli, encode, fitq2, fitq2_card, fitq2_verify, fork, naming, probe, profiles, release, rotation, source, verify  # noqa: E402
+from mcq import calibrate, cli, encode, fitq2, fitq2_card, fitq2_verify, fork, naming, probe, profiles, release, source, verify  # noqa: E402
 from mcq.adapters import is_dense_only, muse_glimmer  # noqa: E402
 import mcq_muse_glimmer_tiny as tiny  # noqa: E402
 
@@ -153,11 +153,6 @@ def test_adapter_contract_audit_roles_modules_and_refusals(snapshot, tmp_path):
         mods = adapter.modules(f"layer-{i:02d}")
         assert [m.name for m in mods] == [f"model.language_model.layers.{i}.{leaf}" for leaf in expected_leaves]
         assert all(not m.expert and m.bits == (6,) for m in mods)
-
-    rot_wide = rotation.for_recipe("wide", muse_glimmer.Adapter)
-    assert rot_wide("model.language_model.layers.0.self_attn.o_proj", 4096, 6656) == (128, 128)
-    assert rot_wide("model.language_model.layers.0.mlp.down_proj", 19968, 6656) == (128, 128)
-    assert rot_wide("model.language_model.layers.0.self_attn.q_proj", 6656, 4096) == (512, 128)
 
     report = adapter.audit()
     assert report["adapter"] == "muse_glimmer"

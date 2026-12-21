@@ -89,12 +89,13 @@ offload use `PREFIX_CACHE_ENTRIES` and `HOST_CACHE_BYTES` (both `auto`).
 Glimmer runs one prefill wave of up to 4,096 rows. Sliding attention appends
 at most `DECODE_ROWS` rows at a time. `PREFILL_PACKING=unrestricted` (default)
 combines short prompts in a unit. Use `PREFILL_PACKING=exact` to prefill each
-prompt separately. On FITQ2-K6 checkpoints, `EXL3_PREFILL` defaults to `auto`
-(exact A16 prefill across the full 4,096-row unit until live hardware qualifies
-INT8); explicit `EXL3_PREFILL=int8` (or `core:int8`) switches dense prefill to
-fused H128+INT8 (`trellis_glimmer_*_fitq_q4k6_a8`), keeps decode and verify
-exact A16, charges the A8 scratch while shrinking the split-K partial, and
-refuses BF16 checkpoints or packages lacking the Glimmer A8 exports.
+prompt separately. On FITQ2-K6 checkpoints, `EXL3_PREFILL` defaults to `auto`,
+which runs fused H128+INT8 dense prefill (`trellis_glimmer_*_fitq_q4k6_a8`)
+while keeping decode and verify exact A16, charging the A8 scratch while
+shrinking the split-K partial (and refusing packages lacking the Glimmer A8
+exports). Set `EXL3_PREFILL=exact` (or `core:exact`) to opt back into exact A16
+prefill across the full 4,096-row unit. BF16 checkpoints stay exact under `auto`
+and `exact` and refuse `int8` / `core:int8`.
 For qualification, `muse-glimmer-golden` checks headers on CPU (`--check-headers`)
 and compares `N=1` vs `N` logits and committed KV bytes (`--batch-widths`,
 `--route`, `--prefill-rows`, `--check-decode-graphs`, `--prefix-check-at`).
@@ -1724,7 +1725,7 @@ when the server has no drafter or its effective draft policy is `off`.
 
 | Value | What runs |
 | --- | --- |
-| `auto` (default) | INT8 where its quality is checked and the installed expert package has the programs. Today that is FITQ and FITQp on GLM Flash and Qwen4 MoE, and DeepSeek V4.1's EXL3 checkpoints on launches without Sparks. Everything else prefills at 16 bits. |
+| `auto` (default) | INT8 where its quality is checked and the installed package has the programs. Today that is FITQ on GLM Flash, Qwen4 MoE, and Muse-Glimmer FITQ2-K6, and DeepSeek V4.1's EXL3 checkpoints on launches without Sparks. Everything else prefills at 16 bits. |
 | `int8` | INT8, or the launch is refused. `cuteafd plan`, and so `./run.sh --dry-run`, refuses it for every family and checkpoint without INT8 prefill, with or without Sparks, and for an RTX expert package without the programs. The server refuses the same before it loads any weight. The message names the model. It never falls back to 16 bits. |
 | `exact` | 16 bits everywhere. |
 

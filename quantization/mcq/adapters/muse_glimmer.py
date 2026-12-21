@@ -186,9 +186,6 @@ class Adapter:
     original_core_dtype = ORIGINAL_CORE_DTYPE
     reference_bar = REFERENCE_BAR
     whole_documents = True
-    # Matrices whose input a TP2 split divides across GPUs (configuration_muse_glimmer base_model_tp_plan:
-    # rowwise projections). Every other decoder projection reads the whole hidden width on each GPU.
-    split_inputs = (r".*\.self_attn\.o_proj", r".*\.mlp\.down_proj")
 
     @property
     def numeric_files(self):

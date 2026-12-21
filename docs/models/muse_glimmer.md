@@ -71,13 +71,18 @@ exports, and FITQ2-K6 builds also need `CUTEAFD_ENABLE_MUSE_GLIMMER_AOT=ON`
     on TP2): `3.580 GiB` weights + `0.923 GiB` planner-estimated scratch
     (`4.503 GiB` total; **scratch estimate pending live hardware verification**).
 - **Serving geometry**: one decode lane (`DECODE_LANES=1`), `CONCURRENCY`
-  defaults to `16` (up to `64`), `DECODE_ROWS` defaults to `64` (up to `128`),
-  one prefill wave of up to `4,096` rows (`PREFILL_ROWS`, sliding attention
-  appends at most `DECODE_ROWS` rows per strip), `PREFILL_PACKING=unrestricted`
-  (default) or `exact`, `GPU_GRAPH_RESERVE` (4 MiB default on 1× RTX,
-  provisional per-rank estimate on TP2), `CONSOLE_TEXT=on|off`, exact prefix
-  caching (`PREFIX_PARTIAL=off`, `PREFIX_CACHE_ENTRIES=auto`,
-  `HOST_CACHE_BYTES=auto`), `ATTENTION_PLACEMENT=auto|heads`.
+  defaults to `16` (up to `64`), `DECODE_ROWS` defaults to `64` and is capped at
+  `64` in serving (`resolve_decode_rows`; `muse-glimmer-golden --decode-rows`
+  accepts `1..=128`), one prefill wave of up to `4,096` rows (`PREFILL_ROWS`,
+  sliding attention appends at most `DECODE_ROWS` rows per strip),
+  `PREFILL_PACKING=unrestricted` (default) or `exact`, `EXL3_PREFILL=auto`
+  (resolves to `int8` fused H128+INT8 prefill on FITQ2-K6 while decode and
+  verify stay exact A16; pass `EXL3_PREFILL=exact` or `core:exact` to opt back
+  into exact A16 prefill; BF16 checkpoints stay exact and refuse `int8`),
+  `GPU_GRAPH_RESERVE` (4 MiB default on 1× RTX, provisional per-rank estimate
+  on TP2), `CONSOLE_TEXT=on|off`, exact prefix caching (`PREFIX_PARTIAL=off`,
+  `PREFIX_CACHE_ENTRIES=auto`, `HOST_CACHE_BYTES=auto`),
+  `ATTENTION_PLACEMENT=auto|heads`.
 
 ## KV formats
 
@@ -103,14 +108,12 @@ generated-row fidelity qualification against the strict-F32 reference.
 
 ## Speculation and Gate 4 exemption
 
-`meta-models/Muse-Glimmer-1.5-30B` ships no bundled MTP or draft head, and no
-official external DFlash2 or dSpark drafter exists for Muse-Glimmer. CuteAFD
-does not bolt unvalidated third-party drafters onto checkpoints, so
-`serve-muse-glimmer` runs target-only (`SPECULATOR=off`, `Drafts::None`) and
-refuses non-`off` speculator selections.
+`meta-models/Muse-Glimmer-1.5-30B` ships no bundled MTP or draft head. Stage A
+runs target-only (`SPECULATOR=off`, `Drafts::None`) and refuses non-`off`
+speculator selections.
 
-Accordingly, Muse-Glimmer carries the shared **no-speculator Gate 4 exemption**
-per RFC §8.4 ([shared-engine Gate 4](../architecture/shared-engine.md#6-gates-for-a-new-family)):
+Accordingly, Muse-Glimmer carries the temporary shared
+**no-speculator Gate 4 exemption** for Stage A per RFC §8.4 ([shared-engine Gate 4](../architecture/shared-engine.md#6-gates-for-a-new-family)):
 
 - `cuteafd bench` records baseline `spec_lossless` as `skipped`
   (`no speculator`) and the `spec_lossless_set` panel as `unsupported`
@@ -122,7 +125,9 @@ per RFC §8.4 ([shared-engine Gate 4](../architecture/shared-engine.md#6-gates-f
   decode with residency + launch telemetry checks, and exact prefix-restore
   checks compared directly against cold `N=1`).
 
-Revisit speculation only if an official Muse-Glimmer drafter is published.
+Official companion DFlash-2 drafters exist (`meta-models/Muse-Glimmer-1.5-30B-assistant`
+BF16 and `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`); wiring DFlash-2
+speculation onto `serve-muse-glimmer` is tracked as a follow-up (Stage B+).
 
 ## Qualification (`muse-glimmer-golden`)
 
@@ -176,8 +181,11 @@ have run so far. Tracked pre-cut and post-cut follow-up items:
   graphs (`DECODE_GRAPH_BUCKETS` currently stays `auto`/`off` with fixed
   masked width) and SparkInfer CuTe DSL AOT attention (`MimoGqaAttention` D128)
   plus fused norms, SwiGLU, and softcap kernels.
-- **FITQ2-K6 prefill & program scoping**: wire `EXL3_PREFILL=int8` (H128 +
-  INT8 prefill) and restrict `fitq_q4k6` program loading to `glimmer_*` shapes.
+- **FITQ2-K6 prefill & program scoping (landed in Stage A)**: `EXL3_PREFILL=auto`
+  defaults to fused H128+INT8 prefill (`trellis_glimmer_*_fitq_q4k6_a8`, keeping
+  decode and verify exact A16; opt out with `EXL3_PREFILL=exact`), and `fitq_q4k6`
+  program loading filters to `glimmer_*` shapes and their H128 transform
+  dependencies.
 - **Vision placement**: single local RTX replica (`VISION=auto|rtx|rtx:0|off`,
   plus `VISION=rtx:1` on 2× RTX TP2); Spark vision placement remains deferred
   (`#1088`).
