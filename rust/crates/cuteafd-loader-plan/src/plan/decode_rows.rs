@@ -134,10 +134,7 @@ pub fn resolve_support(family: &str, support: DecodeRowSupport, request: DecodeR
     if request.requested.is_none() && auto == DEFAULT_DECODE_ROWS { return Ok(DEFAULT_DECODE_ROWS); }
     let effective_draft = request.draft_length.unwrap_or(support.native_draft_block).min(support.native_draft_block);
     let demand = request.concurrency.max(1).saturating_mul(u64::from(effective_draft) + 1);
-    // Glimmer strips prefill into the same lane workspace. A requested wider
-    // lane can therefore be fully used even without a speculative drafter.
-    let ceiling = if family == "muse_glimmer" { u64::from(support.max_for_gpus(request.rtx_gpus)) }
-        else { u64::from(DEFAULT_DECODE_ROWS).max(demand) };
+    let ceiling = u64::from(DEFAULT_DECODE_ROWS).max(demand);
     let rows = request.requested.unwrap_or_else(||
         u64::from(auto).min(ceiling) as u32);
     if rows == 0 {
@@ -168,7 +165,9 @@ pub fn resolve_support(family: &str, support: DecodeRowSupport, request: DecodeR
             ),
         });
     }
-    if u64::from(rows) > ceiling {
+    // Glimmer also uses the lane for prefill. An explicit 128-row lane is
+    // useful at concurrency 16 without a drafter, despite a verify ceiling of 64.
+    if family != "muse_glimmer" && u64::from(rows) > ceiling {
         return Err(PlanError::InvalidOption {
             option: "--decode-rows",
             reason: format!(

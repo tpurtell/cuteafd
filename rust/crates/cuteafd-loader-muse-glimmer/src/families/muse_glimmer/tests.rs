@@ -5,6 +5,29 @@ use cuteafd_core::GqaRowServingLayout;
 use std::path::Path;
 
 #[test]
+fn explicit_prefill_width_can_exceed_verify_demand() -> Result<()> {
+    use cuteafd_loader_plan::plan::{decode_rows::DecodeRowsRequest, resolve_decode_rows};
+
+    let resolve = |requested| {
+        resolve_decode_rows(
+            "muse_glimmer",
+            DecodeRowsRequest {
+                requested,
+                concurrency: 16,
+                decode_lanes: 1,
+                rtx_gpus: 1,
+                draft_length: None,
+            },
+        )
+    };
+    assert_eq!(resolve(None)?, 64);
+    assert_eq!(resolve(Some(128))?, 128);
+    assert!(resolve(Some(129)).is_err());
+    assert!(resolve(Some(15)).is_err());
+    Ok(())
+}
+
+#[test]
 fn validates_rotary_schedule_and_cache_records() -> Result<()> {
     let mut root = config();
     let cfg = Config::parse(&root)?;

@@ -144,6 +144,15 @@ mod tests {
             "layer_types":vec!["window_attention";50]}})
     }
     #[test]
+    fn spark_requires_axial_rope() {
+        let mut cfg = config();
+        cfg["model_type"] = "muse_spark".into();
+        cfg["vision_config"]["model_type"] = "muse_spark_vision".into();
+        validate_config(&cfg).unwrap();
+        cfg["vision_config"]["rope_parameters"]["rope_type"] = "default".into();
+        assert!(validate_config(&cfg).is_err());
+    }
+    #[test]
     fn public_feature_epsilon_is_declared_and_finite() {
         let mut cfg = config();
         assert_eq!(feature_norm_eps(&cfg).unwrap(), 1e-5f32);
