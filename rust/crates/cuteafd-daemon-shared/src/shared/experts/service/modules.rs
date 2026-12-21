@@ -11,9 +11,24 @@ use cuteafd_loader_ling3::{
     plan::experts::ling::{LingRankBanks, LingRoutedCatalog},
 };
 
+/// Validated FITQ 2.0 Spark rank staging plan built once during module warmup,
+/// borrowed to validate per-capacity residencies, and handed directly into
+/// [`super::backend::load_fitq2`] for weight mounting (avoiding a second manifest
+/// indexing and staging pass).
+pub(super) struct Fitq2PreparedRank {
+    pub directory: std::path::PathBuf,
+    pub exports: crate::shared::experts::exl3::execution::Exl3Exports,
+    pub staged_layers: Vec<(usize, cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging)>,
+    pub rank_plan: crate::shared::memory::push_exl3::Fitq2RankPlan,
+}
+
 pub(super) enum WarmModules<'a> {
     Native { _kernels: Vec<cuteafd_ffi::V41ExpertKernel<'a>> },
     Exl3(Option<Vec<Exl3Modules<'a>>>),
+    Fitq2 {
+        modules: Option<Vec<Exl3Modules<'a>>>,
+        prepared: Option<Fitq2PreparedRank>,
+    },
     LingExl3(LingModules<'a>),
     ErgoExl3(&'a cuteafd_ffi::programs::Programs<'a>),
     ErgoMxfp4(&'a cuteafd_ffi::programs::Programs<'a>),
@@ -251,19 +266,30 @@ impl<'a> WarmModules<'a> {
         let exports = config.exl3_exports(Exl3Codebook::FitqF32)?;
         let tile_order = source.validate_package_and_tile_order(config, &directory)?;
         Exl3Worker::validate_exports(&directory, config.capacity, config.rank, exports)?;
-        let (_, rank_plan) = source.plan_rank_staging(config, tile_order)?;
-        let residency_refs: Vec<&_> = rank_plan.residencies.iter().collect();
-        let row_policy = Exl3RowPolicy::for_geometry(source.geometry);
-        let caps = row_policy.capacities(config.capacity as usize)?;
-        let input_format = Exl3Worker::input_format(config.model_admission.as_ref())?;
-        let mut modules = Vec::with_capacity(caps.len());
-        for cap in caps {
-            let cap_dir = exports.directory(&directory, cap);
-            Exl3Execution::validate_planned_residencies(&cap_dir, &residency_refs, source.geometry)?;
-            // SAFETY: every SM121 Option-C manifest and residency was validated above; no arenas allocated.
-            modules.push(unsafe { Exl3Modules::load(library, &cap_dir, input_format)? });
+        let (staged_layers, rank_plan) = source.plan_rank_staging(config, tile_order)?;
+        {
+            let residency_refs: Vec<&_> = rank_plan.residencies.iter().collect();
+            let row_policy = Exl3RowPolicy::for_geometry(source.geometry);
+            let caps = row_policy.capacities(config.capacity as usize)?;
+            let input_format = Exl3Worker::input_format(config.model_admission.as_ref())?;
+            let mut modules = Vec::with_capacity(caps.len());
+            for cap in caps {
+                let cap_dir = exports.directory(&directory, cap);
+                Exl3Execution::validate_planned_residencies(&cap_dir, &residency_refs, source.geometry)?;
+                // SAFETY: every SM121 Option-C manifest and residency was validated above; no arenas allocated.
+                modules.push(unsafe { Exl3Modules::load(library, &cap_dir, input_format)? });
+            }
+            drop(residency_refs);
+            Ok(Self::Fitq2 {
+                modules: Some(modules),
+                prepared: Some(Fitq2PreparedRank {
+                    directory,
+                    exports,
+                    staged_layers,
+                    rank_plan,
+                }),
+            })
         }
-        Ok(Self::Exl3(Some(modules)))
     }
 
     pub(super) fn load(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
@@ -463,8 +489,18 @@ impl<'a> WarmModules<'a> {
     /// slots share kernel state.
     pub(super) fn take_exl3(&mut self) -> Result<Option<Vec<Exl3Modules<'a>>>> {
         match self {
-            Self::Exl3(modules) => Ok(modules.take()),
+            Self::Exl3(modules) | Self::Fitq2 { modules, .. } => Ok(modules.take()),
             _ => anyhow::bail!("EXL3 module owner/backend mismatch"),
+        }
+    }
+
+    /// The single-pass FITQ 2.0 staged layers & rank plan built during module warmup.
+    pub(super) fn take_fitq2_plan(&mut self) -> Result<Fitq2PreparedRank> {
+        match self {
+            Self::Fitq2 { prepared, .. } => prepared
+                .take()
+                .context("FITQ 2.0 rank staging plan already consumed"),
+            _ => anyhow::bail!("FITQ 2.0 module owner/backend mismatch"),
         }
     }
 }
@@ -497,6 +533,38 @@ mod tests {
         assert!(modules.take_exl3().unwrap().is_some());
         assert!(modules.take_exl3().unwrap().is_none());
         assert!(modules.take_exl3().unwrap().is_none());
+    }
+
+    #[test]
+    fn fitq2_rank_plan_is_built_once_in_warmup_and_reused_by_mount() {
+        let mut modules = super::WarmModules::Fitq2 {
+            modules: Some(Vec::new()),
+            prepared: None,
+        };
+        assert!(modules.take_exl3().unwrap().is_some());
+        assert!(modules.take_exl3().unwrap().is_none());
+        assert!(modules.take_fitq2_plan().is_err());
+
+        let backend = include_str!("backend.rs");
+        let load_fitq2_body = backend
+            .split("pub(super) fn load_fitq2<")
+            .nth(1)
+            .and_then(|s| s.split("pub(super) fn load_exl3<").next())
+            .expect("backend::load_fitq2 body");
+        assert!(
+            !load_fitq2_body.contains("plan_rank_staging("),
+            "backend::load_fitq2 must reuse the prepared rank plan from WarmModules::load_fitq2 \
+             instead of rebuilding it"
+        );
+        assert!(
+            !load_fitq2_body.contains("validate_package_and_tile_order("),
+            "backend::load_fitq2 must reuse the validated package from WarmModules::load_fitq2"
+        );
+        let local = include_str!("local.rs");
+        assert!(
+            local.contains("modules.take_fitq2_plan()?"),
+            "local.rs must pass the prepared FITQ 2.0 plan from module warmup into backend::load_fitq2"
+        );
     }
 
     #[test]

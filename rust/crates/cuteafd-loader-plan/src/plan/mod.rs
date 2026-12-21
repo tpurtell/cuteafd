@@ -2316,7 +2316,9 @@ pub fn plan_spark_count_with(input: &PlanInput, options: &PlanOptions, available
         if requested.is_err() {
             if let Some(mut report) = first_valid {
                 report.spark_count_warning = Some(format!(
-                    "requested all {available} available Sparks: {reason}; using {} Sparks", report.spark_ranks));
+                    "requested all {available} available Sparks: {reason}; no Spark count is launchable (reporting {} Sparks candidate for diagnostics)",
+                    report.spark_ranks
+                ));
                 return Ok(report);
             }
         }

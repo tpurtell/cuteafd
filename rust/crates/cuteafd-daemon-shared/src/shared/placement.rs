@@ -55,11 +55,22 @@ struct Fitq2SparkRankInternal<'a> {
     device_budget: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SparkExecutionOwners {
+    /// Exact SM121 workspace bytes derived from locally verified packages/catalogs;
+    /// worker receipts must match both device and pinned bytes identically.
+    Exact(Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes>),
+    /// Coordinator-budgeted SM121 workspace upper bounds for remote-validated Spark workers;
+    /// worker receipts must come from SM121 (`sm_121`, 48 SMs) and must not exceed either
+    /// budgeted device or pinned workspace bytes.
+    UpperBound(Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes>),
+}
+
 /// Header-derived expectations exist before workers load or coordinator owners allocate.
 pub struct SparkAdmission {
     selection: WorkerSelection,
     assignments: Vec<SparkAssignment>,
-    execution_owners: Option<Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes>>,
+    execution_owners: Option<SparkExecutionOwners>,
     push_snapshot: Option<std::path::PathBuf>,
     push_manifest: Option<String>,
     /// Qwen4 MoE Spark ranks: the contiguous target layers each rank's arena holds.
@@ -611,10 +622,15 @@ impl SparkAdmission {
             );
         }
 
+        let execution_owners = Some(if verify_local_packages {
+            SparkExecutionOwners::Exact(workspaces)
+        } else {
+            SparkExecutionOwners::UpperBound(workspaces)
+        });
         Ok(Self {
             selection,
             assignments,
-            execution_owners: verify_local_packages.then_some(workspaces),
+            execution_owners,
             push_snapshot: None,
             push_manifest: None,
             qwen4moe: None,
@@ -781,7 +797,17 @@ impl SparkAdmission {
     }
 
     pub fn execution_owners(&self) -> Option<&[cuteafd_core::expert_geometry::SparkWorkspaceBytes]> {
-        self.execution_owners.as_deref()
+        match self.execution_owners.as_ref()? {
+            SparkExecutionOwners::Exact(owners) | SparkExecutionOwners::UpperBound(owners) => {
+                Some(owners.as_slice())
+            }
+        }
+    }
+
+    /// True when retained execution workspace entries are remote-worker upper bounds
+    /// rather than locally verified exact package receipts.
+    pub fn execution_owners_are_upper_bounds(&self) -> bool {
+        matches!(self.execution_owners, Some(SparkExecutionOwners::UpperBound(_)))
     }
 
     fn selection(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView, geometry: ExpertGeometry,
@@ -801,7 +827,7 @@ impl SparkAdmission {
 
     pub fn with_execution_owners(mut self, owners: Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes>) -> Result<Self> {
         ensure!(owners.len() == self.assignments.len(), "Spark execution owner count differs from admitted ranks");
-        self.execution_owners = Some(owners);
+        self.execution_owners = Some(SparkExecutionOwners::Exact(owners));
         Ok(self)
     }
 
@@ -883,8 +909,7 @@ impl SparkAdmission {
                     .saturating_add(a.io.row_indices)
                     .saturating_add(a.io.endpoint_staging);
                 let exec = self
-                    .execution_owners
-                    .as_ref()
+                    .execution_owners()
                     .and_then(|owners| owners.get(rank))
                     .map_or(0, |ws| ws.device_bytes.saturating_add(ws.pinned_bytes));
                 a.resident_bytes
@@ -925,14 +950,44 @@ impl SparkAdmission {
         ensure!(reports.len() == self.assignments.len(), "Spark admission response count differs from launched peers");
         for (assignment, report) in self.assignments.iter().zip(reports) {
             assignment.validate(report)?;
-            if let Some(owners) = &self.execution_owners {
-                let expected = owners.get(assignment.rank as usize).copied().context("Spark rank outside admitted execution owners")?;
-                ensure!(report.runtime.sample.arch == "sm_121" && report.runtime.sample.sms == 48
-                    && report.runtime.workspace_bytes == expected.device_bytes
-                    && report.runtime.pinned_workspace_bytes == expected.pinned_bytes,
-                    "Spark rank {} SM121 workspace receipt ({}, {}) differs from admission ({}, {})",
-                    assignment.rank, report.runtime.workspace_bytes, report.runtime.pinned_workspace_bytes,
-                    expected.device_bytes, expected.pinned_bytes);
+            match &self.execution_owners {
+                Some(SparkExecutionOwners::Exact(owners)) => {
+                    let expected = owners
+                        .get(assignment.rank as usize)
+                        .copied()
+                        .context("Spark rank outside admitted execution owners")?;
+                    ensure!(
+                        report.runtime.sample.arch == "sm_121"
+                            && report.runtime.sample.sms == 48
+                            && report.runtime.workspace_bytes == expected.device_bytes
+                            && report.runtime.pinned_workspace_bytes == expected.pinned_bytes,
+                        "Spark rank {} SM121 workspace receipt ({}, {}) differs from admission ({}, {})",
+                        assignment.rank,
+                        report.runtime.workspace_bytes,
+                        report.runtime.pinned_workspace_bytes,
+                        expected.device_bytes,
+                        expected.pinned_bytes
+                    );
+                }
+                Some(SparkExecutionOwners::UpperBound(bounds)) => {
+                    let bound = bounds
+                        .get(assignment.rank as usize)
+                        .copied()
+                        .context("Spark rank outside admitted remote workspace bounds")?;
+                    ensure!(
+                        report.runtime.sample.arch == "sm_121"
+                            && report.runtime.sample.sms == 48
+                            && report.runtime.workspace_bytes <= bound.device_bytes
+                            && report.runtime.pinned_workspace_bytes <= bound.pinned_bytes,
+                        "Spark rank {} SM121 workspace receipt ({}, {}) exceeds coordinator-budgeted bound ({}, {})",
+                        assignment.rank,
+                        report.runtime.workspace_bytes,
+                        report.runtime.pinned_workspace_bytes,
+                        bound.device_bytes,
+                        bound.pinned_bytes
+                    );
+                }
+                None => {}
             }
         }
         Ok(())
@@ -4566,7 +4621,7 @@ mod tests {
             geom,
             &ep2_working,
             8,
-            model,
+            model.clone(),
             Policy::Exact,
             &permuted_inputs,
         )
@@ -4576,6 +4631,76 @@ mod tests {
         assert!(
             permuted_err.contains("identity index"),
             "unexpected permuted-expert error: {permuted_err}"
+        );
+
+        // (g) Remote-worker admission retains workspace upper bounds for `planned_rank_bytes()`
+        //     and reconciles measured remote worker device & pinned workspace bytes against them
+        //     (rejecting > bound and non-SM121, while allowing <= bound >= intake; locally
+        //     verified `plan_fitq2` still enforces exact equality).
+        let remote_bound = cuteafd_core::expert_geometry::SparkWorkspaceBytes {
+            device_bytes: hand_ws_dev,
+            pinned_bytes: hand_ws_pin,
+        };
+        let remote_inputs: Vec<Fitq2RemoteSparkRankInput<'_>> = (0..8)
+            .map(|r| Fitq2RemoteSparkRankInput {
+                plans: &ep2_plans[r],
+                workspace_bound: remote_bound,
+                device_budget: 64 << 30,
+            })
+            .collect();
+        let remote_admission = SparkAdmission::plan_fitq2_remote_workers(
+            &view,
+            geom,
+            &ep2_working,
+            8,
+            model,
+            Policy::Exact,
+            &remote_inputs,
+        )?;
+        assert!(remote_admission.execution_owners_are_upper_bounds());
+        assert!(!ep2_admission.execution_owners_are_upper_bounds());
+        assert_eq!(
+            remote_admission.execution_owners(),
+            Some(vec![remote_bound; 8].as_slice())
+        );
+        // `planned_rank_bytes()` MUST include the retained remote workspace bounds identically
+        // to locally verified admission with the same workspace sizes.
+        assert_eq!(
+            remote_admission.planned_rank_bytes(),
+            ep2_admission.planned_rank_bytes()
+        );
+        // Exact bound passes reconciliation.
+        remote_admission.reconcile(&ep2_reports)?;
+        // Smaller device & pinned workspace (still >= intake) passes remote upper-bound
+        // reconciliation, whereas locally verified `ep2_admission` rejects non-exact receipts.
+        let mut smaller_reports = ep2_reports.clone();
+        smaller_reports[0].runtime.workspace_bytes -= 1;
+        smaller_reports[0].runtime.pinned_workspace_bytes -= 1;
+        remote_admission.reconcile(&smaller_reports)?;
+        assert!(
+            ep2_admission.reconcile(&smaller_reports).is_err(),
+            "locally verified admission must keep exact workspace equality"
+        );
+        // Exceeding budgeted device workspace by 1 byte MUST fail reconciliation.
+        let mut over_dev = ep2_reports.clone();
+        over_dev[3].runtime.workspace_bytes = remote_bound.device_bytes + 1;
+        assert!(
+            remote_admission.reconcile(&over_dev).is_err(),
+            "remote worker exceeding budgeted device workspace must fail reconciliation"
+        );
+        // Exceeding budgeted pinned workspace by 1 byte MUST fail reconciliation.
+        let mut over_pin = ep2_reports.clone();
+        over_pin[5].runtime.pinned_workspace_bytes = remote_bound.pinned_bytes + 1;
+        assert!(
+            remote_admission.reconcile(&over_pin).is_err(),
+            "remote worker exceeding budgeted pinned workspace must fail reconciliation"
+        );
+        // Non-SM121 worker arch MUST fail remote reconciliation too.
+        let mut bad_arch = ep2_reports.clone();
+        bad_arch[0].runtime.sample.arch = "sm_120".into();
+        assert!(
+            remote_admission.reconcile(&bad_arch).is_err(),
+            "remote worker reporting non-sm_121 arch must fail reconciliation"
         );
 
         Ok(())

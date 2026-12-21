@@ -1216,7 +1216,10 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
             match &experts {
                 super::Experts::Catalog(catalog) => load_weights(&library, catalog, &config, &mut modules, push),
                 super::Experts::Qwen4Moe(sources) => super::qwen4_moe::load(&library, sources, &config, modules.qwen4moe()?, push),
-                super::Experts::Fitq2(source) => super::backend::load_fitq2(&library, source, &config, push),
+                super::Experts::Fitq2(source) => {
+                    let prepared = modules.take_fitq2_plan()?;
+                    super::backend::load_fitq2(&library, source, &config, prepared, push)
+                }
             }
         })
     };

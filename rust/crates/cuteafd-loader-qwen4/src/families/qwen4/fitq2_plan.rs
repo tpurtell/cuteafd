@@ -4557,7 +4557,9 @@ mod tests {
                 std::fs::remove_dir_all(entry.path())?;
             }
         }
-        assert!(!super::super::pkg_root_has_spark_layouts(&pkg_root));
+        for world in [1usize, 2, 4, 8] {
+            assert!(!super::super::pkg_root_has_spark_layouts(&pkg_root, world)?);
+        }
 
         static FAMILIES: [&dyn Family; 1] = [&crate::plan::families::qwen4_moe::QWEN4_MOE];
         let input = PlanInput::open_with_families(snap_dir.path(), &FAMILIES)?;
@@ -4620,7 +4622,66 @@ mod tests {
             );
         }
 
-        // 4. Coordinator-only bank still fails closed if coordinator rtx-tp1 manifest is missing!
+        // 4. World-scoped Spark layout scan: leftover broken `tp2-rank0` (without `tp2-rank1`)
+        //    alongside valid `rtx-tp1` does NOT block a 4-Spark remote deployment, while
+        //    a 2-Spark plan still fails closed on the incomplete local TP2 bank.
+        std::fs::create_dir_all(pkg_root.join("tp2-rank0"))?;
+        assert!(super::super::pkg_root_has_spark_layouts(&pkg_root, 2)?);
+        assert!(!super::super::pkg_root_has_spark_layouts(&pkg_root, 4)?);
+        assert!(!super::super::pkg_root_has_spark_layouts(&pkg_root, 8)?);
+        let remote_4 = input.plan_spark_count(&base_opts, 6, Some(4))?;
+        assert!(
+            remote_4.fits && remote_4.placement_supported && remote_4.executable(),
+            "leftover tp2-rank0 must not block 4-Spark remote plan: {:?}",
+            remote_4.hints
+        );
+        let broken_2 = input.plan_spark_count(&base_opts, 6, Some(2))?;
+        assert!(
+            !broken_2.fits && !broken_2.placement_supported,
+            "incomplete local tp2-rank0 must fail closed for 2-Spark plan"
+        );
+        std::fs::remove_dir_all(pkg_root.join("tp2-rank0"))?;
+
+        // 5. `pkg_root_has_spark_layouts` propagates I/O errors (missing dir, non-dir, and
+        //    non-listable chmod 0111 dir) instead of silently downgrading to census-only.
+        assert!(super::super::pkg_root_has_spark_layouts(&pkg_root.join("does-not-exist"), 4).is_err());
+        let file_path = bank_dir.path().join("not-a-dir");
+        std::fs::write(&file_path, b"x")?;
+        assert!(super::super::pkg_root_has_spark_layouts(&file_path, 4).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            struct ModeGuard {
+                path: std::path::PathBuf,
+                mode: u32,
+            }
+            impl Drop for ModeGuard {
+                fn drop(&mut self) {
+                    let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+                }
+            }
+            let orig_mode = std::fs::metadata(&pkg_root)?.permissions().mode();
+            // Searchable (execute-only) but non-listable: `rtx-tp1` is still reachable by direct
+            // path, so silently swallowing `read_dir` EACCES would bypass Spark verification!
+            let _guard = ModeGuard {
+                path: pkg_root.clone(),
+                mode: orig_mode,
+            };
+            std::fs::set_permissions(&pkg_root, std::fs::Permissions::from_mode(0o111))?;
+            if std::fs::read_dir(&pkg_root).is_err() {
+                assert!(
+                    super::super::pkg_root_has_spark_layouts(&pkg_root, 4).is_err(),
+                    "non-listable pkg_root must propagate EACCES instead of returning Ok(false)"
+                );
+                let refused = input.plan_spark_count(&base_opts, 6, Some(4))?;
+                assert!(
+                    !refused.fits && !refused.placement_supported,
+                    "non-listable pkg_root must fail verification closed"
+                );
+            }
+        }
+
+        // 6. Coordinator-only bank still fails closed if coordinator rtx-tp1 manifest is missing!
         std::fs::remove_file(pkg_root.join("rtx-tp1/m2752/v41_exl3.json"))?;
         let broken = input.plan_spark_count(&base_opts, 6, Some(2))?;
         assert!(!broken.fits && !broken.placement_supported);

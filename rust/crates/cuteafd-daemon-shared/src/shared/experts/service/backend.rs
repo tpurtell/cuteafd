@@ -1012,19 +1012,19 @@ pub(super) fn load_fitq2<'a>(
     library: &'a NativeLibrary,
     source: &super::Fitq2SparkSource,
     config: &NativeExpertServiceConfig,
+    prepared: super::modules::Fitq2PreparedRank,
     push: Option<&mut std::net::TcpStream>,
 ) -> Result<(Weights<'a>, usize)> {
-    use cuteafd_loader_io::Exl3Codebook;
-
     ensure!(
         push.is_none(),
         "native FITQ 2.0 Spark worker mounts directly from fitq_manifest.json; push_weights is unsupported"
     );
-    let directory = source.package_directory(config)?;
-    let exports = config.exl3_exports(Exl3Codebook::FitqF32)?;
-    let tile_order = source.validate_package_and_tile_order(config, &directory)?;
-    Exl3Worker::validate_exports(&directory, config.capacity, config.rank, exports)?;
-    let (staged_layers, rank_plan) = source.plan_rank_staging(config, tile_order)?;
+    let super::modules::Fitq2PreparedRank {
+        directory,
+        exports,
+        staged_layers,
+        rank_plan,
+    } = prepared;
 
     let input_format = Exl3Worker::input_format(config.model_admission.as_ref())?;
     let ws = spark_execution_workspace(config, |capacity, _, staging_rows, extent| {

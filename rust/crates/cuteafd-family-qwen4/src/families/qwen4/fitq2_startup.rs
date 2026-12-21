@@ -58,7 +58,7 @@ use cuteafd_loader_qwen4::{
     families::qwen4::{
         config::Qwen4Architecture,
         fitq2::{
-            package_root_beside, pkg_root_has_spark_layouts, solve_fitq2_memory_layout_with_live,
+            package_root_beside, solve_fitq2_memory_layout_with_live,
             spark_census_workspace_bound, verify_program_bank,
             Fitq2LiveRtxSample, Fitq2LiveSamples, Fitq2LiveSparkSample, ProgramBankVerification,
             Qwen4Fitq2Catalog, Qwen4Fitq2MemoryTable, Qwen4Fitq2StagingPlan, Qwen4Fitq2Topology,
@@ -551,7 +551,10 @@ pub fn plan_fitq2_spark_admissions(
         prefill_lanes: 1,
     };
     let pkg_root = package_root_beside(manifest_path, &catalog.package_name())?;
-    let local_spark_bank = pkg_root_has_spark_layouts(&pkg_root);
+    // Honor the verification mode recorded during `verify_program_bank` rather than re-scanning
+    // disk, so missing/removed local Spark artifacts fail admission closed instead of silently
+    // switching a locally verified bank to census-only remote admission.
+    let local_spark_bank = bank.spark_bank_verified_locally;
 
     let mut owned_plans: Vec<Vec<RoutedLayerStaging>> = Vec::with_capacity(world);
     let mut owned_pkgs: Vec<PathBuf> = Vec::with_capacity(world);
@@ -3285,7 +3288,11 @@ mod tests {
                 std::fs::remove_dir_all(entry.path())?;
             }
         }
-        assert!(!pkg_root_has_spark_layouts(&pkg_root));
+        for world in [1usize, 2, 4, 8] {
+            assert!(!cuteafd_loader_qwen4::families::qwen4::fitq2::pkg_root_has_spark_layouts(
+                &pkg_root, world
+            )?);
+        }
 
         let cfg = Qwen4Config::read(snap_dir.path())?;
         for (world, peers) in [
@@ -3306,12 +3313,25 @@ mod tests {
                 &manifest,
                 &vec![128usize << 30; world],
             )?;
-            assert!(plan.admission.execution_owners().is_none());
+            let bounds = plan
+                .admission
+                .execution_owners()
+                .expect("remote-worker admission must retain SM121 workspace bounds");
+            assert_eq!(bounds.len(), world);
+            assert!(plan.admission.execution_owners_are_upper_bounds());
+            let planned = plan.admission.planned_rank_bytes();
+            assert_eq!(planned.len(), world);
             assert_eq!(plan.layers.len(), 40);
             assert_eq!(plan.admission.assignments_for_test().len(), world);
-            for a in plan.admission.assignments_for_test() {
+            for (rank, a) in plan.admission.assignments_for_test().iter().enumerate() {
                 assert!(a.resident_bytes > 0);
                 assert_eq!(a.slices.len(), 40);
+                let ws_total = bounds[rank].device_bytes + bounds[rank].pinned_bytes;
+                assert!(ws_total > 0);
+                assert!(
+                    planned[rank] > a.resident_bytes + ws_total,
+                    "planned_rank_bytes must include resident, driver/io, and retained remote workspace bounds"
+                );
             }
             // Undersized Spark budget must still fail closed.
             assert!(plan_fitq2_spark_admissions(
@@ -3325,6 +3345,45 @@ mod tests {
             )
             .is_err());
         }
+
+        // Regression (Review #3890 Finding 1): if a combined bank verifies locally
+        // (`bank.spark_bank_verified_locally == true`) and its local Spark directories are
+        // subsequently removed, `plan_fitq2_spark_admissions` MUST fail closed rather than
+        // re-scanning disk and silently downgrading to census-only remote admission.
+        let local_bank_dir = tempfile::tempdir()?;
+        let local_manifest = install_fitq2_program_bank(
+            local_bank_dir.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+        let local_pkg_root = local_bank_dir.path().join("exl3").join(&pkg);
+        let args = make_args(
+            snap_dir.path(),
+            &local_manifest,
+            &["--peers", "127.0.0.1:7100,127.0.0.1:7101,127.0.0.1:7102,127.0.0.1:7103"],
+        )?;
+        let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+        let gate = prepare_fitq2_execution_gate(&args, &cfg, view, MountMode::DirectMount, &[188])?;
+        assert!(gate.bank.spark_bank_verified_locally);
+        for rank in 0..4usize {
+            std::fs::remove_dir_all(local_pkg_root.join(format!("tp4-rank{rank}")))?;
+        }
+        assert!(
+            plan_fitq2_spark_admissions(
+                &gate.view,
+                &gate.catalog,
+                &gate.topology,
+                &gate.bank,
+                &gate.staging,
+                &local_manifest,
+                &vec![128usize << 30; 4],
+            )
+            .is_err(),
+            "locally verified Spark bank must fail closed if its tp4-rank* layouts disappear"
+        );
         Ok(())
     }
 }

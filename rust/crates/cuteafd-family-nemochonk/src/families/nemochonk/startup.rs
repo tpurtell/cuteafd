@@ -413,11 +413,13 @@ pub(super) fn plan_fitq2_spark_admission(
     view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
     geometry: ExpertGeometry,
     working: &SparkWorkingSet,
+    rtx_gpus: usize,
     world: usize,
     model: ModelAdmission,
     policy: cuteafd_loader_placement::plan::fitq_prefill::Policy,
     manifest_path: &std::path::Path,
     native_lib: Option<&std::path::Path>,
+    bank: Option<&fitq2::Fitq2ProgramBankReport>,
     spark_device_budgets: &[usize],
 ) -> Result<SparkAdmission> {
     ensure!(
@@ -430,7 +432,11 @@ pub(super) fn plan_fitq2_spark_admission(
     }
     let trunk_tiers = catalog.routed_manifest.decoder_tiers();
     let pkg_dir = fitq2::fitq2_package_dir(manifest_path, native_lib, cfg, trunk_tiers)?;
-    if fitq2::pkg_root_has_spark_layouts(&pkg_dir) {
+    let local_spark_bank = match bank {
+        Some(report) => report.spark_bank_verified_locally,
+        None => fitq2::pkg_root_has_spark_layouts(&pkg_dir, world)?,
+    };
+    if local_spark_bank {
         let mut per_rank_plans = Vec::with_capacity(world);
         let mut per_rank_pkgs = Vec::with_capacity(world);
         for rank in 0..world {
@@ -473,16 +479,17 @@ pub(super) fn plan_fitq2_spark_admission(
         "NemoChonk FITQ 2.0 expert_hidden_dim {} does not divide {world} Spark ranks",
         cfg.moe.expert_hidden_dim
     );
-    let rtx_pkg = ["rtx-tp1", "rtx-tp2"]
-        .into_iter()
-        .map(|layout| pkg_dir.join(layout))
-        .find(|p| p.is_dir())
-        .with_context(|| {
-            format!(
-                "NemoChonk FITQ 2.0 coordinator package {} lacks both rtx-tp1/rtx-tp2 and tp*-rank* layouts",
-                pkg_dir.display()
-            )
-        })?;
+    ensure!(
+        matches!(rtx_gpus, 1 | 2),
+        "NemoChonk FITQ 2.0 Spark admission requires 1 or 2 coordinator RTX GPUs, got {rtx_gpus}"
+    );
+    let rtx_layout = format!("rtx-tp{rtx_gpus}");
+    let rtx_pkg = pkg_dir.join(&rtx_layout);
+    ensure!(
+        rtx_pkg.is_dir(),
+        "NemoChonk FITQ 2.0 coordinator package {} lacks verified {rtx_layout} layout",
+        pkg_dir.display()
+    );
     let tile_order = fitq2::fitq2_package_tile_order(
         &rtx_pkg,
         geometry,
@@ -616,16 +623,18 @@ fn run_gated_startup_mounts<W, M, E, P, A, FAdmit, FTrunk, FVision, FExperts, FM
     mount_mtp: FMtp,
 ) -> Result<StartupMountResult<W, M, E, P>>
 where
-    FAdmit: FnOnce() -> Result<A>,
+    FAdmit: FnOnce(Option<&cuteafd_loader_nemochonk::families::nemochonk::fitq2::Fitq2ProgramBankReport>) -> Result<A>,
     FTrunk: FnOnce(A) -> Result<W>,
     FVision: FnOnce() -> Result<M>,
     FExperts: FnOnce() -> Result<E>,
     FMtp: FnOnce() -> Result<P>,
 {
-    if let Some((cfg, fitq2, req, placement)) = gate {
-        gate_fitq2_native_before_mount(cfg, fitq2, req, placement)?;
-    }
-    let admitted = admit_sparks()?;
+    let bank_report = if let Some((cfg, fitq2, req, placement)) = gate {
+        Some(gate_fitq2_native_before_mount(cfg, fitq2, req, placement)?)
+    } else {
+        None
+    };
+    let admitted = admit_sparks(bank_report.as_ref())?;
     let rank_weights = mount_trunk(admitted)?;
     let media = mount_vision()?;
     let trunk_experts = mount_trunk_experts()?;
@@ -1284,7 +1293,7 @@ pub(super) fn with_runtime<T>(
         fitq2_gate_req
             .as_ref()
             .map(|(gate_cfg, fitq2, req, placement)| (*gate_cfg, *fitq2, req, *placement)),
-        || -> Result<_> {
+        |bank_report| -> Result<_> {
             if let Some(layout) = &spark_link_layout {
                 let view = checkpoint
                     .view
@@ -1322,11 +1331,13 @@ pub(super) fn with_runtime<T>(
                         view,
                         geom,
                         &working,
+                        ranks,
                         peers.len(),
                         model,
                         resolved.routed_prefill,
                         &args.manifest,
                         Some(&args.native_lib),
+                        bank_report,
                         &spark_device_budgets,
                     )?;
                     ensure!(
@@ -2993,7 +3004,7 @@ mod tests {
             .find("gate_fitq2_native_before_mount(")
             .expect("run_gated_startup_mounts must call gate_fitq2_native_before_mount");
         for (label, needle) in [
-            ("admit_sparks", "admit_sparks()"),
+            ("admit_sparks", "admit_sparks("),
             ("mount_trunk", "mount_trunk("),
             ("mount_vision", "mount_vision()"),
             ("mount_trunk_experts", "mount_trunk_experts()"),
@@ -3055,7 +3066,7 @@ mod tests {
             let events = RefCell::new(Vec::<&'static str>::new());
             let outcome = run_gated_startup_mounts(
                 gate,
-                || {
+                |_bank_report| {
                     events.borrow_mut().push("admit_sparks");
                     Ok(())
                 },
@@ -3726,10 +3737,12 @@ mod tests {
                 &view,
                 geom,
                 &working,
+                rtx_gpus,
                 sparks,
                 model.clone(),
                 fitq_prefill::Policy::Exact,
                 &manifest,
+                None,
                 None,
                 &spark_device_budgets,
             )?;
@@ -3821,10 +3834,12 @@ mod tests {
                     &view,
                     geom,
                     &working,
+                    rtx_gpus,
                     sparks,
                     model.clone(),
                     fitq_prefill::Policy::Exact,
                     &manifest,
+                    None,
                     None,
                     &vec![exact_peak; sparks],
                 )
@@ -3841,10 +3856,12 @@ mod tests {
                         &view,
                         geom,
                         &working,
+                        rtx_gpus,
                         sparks,
                         model,
                         fitq_prefill::Policy::Exact,
                         &manifest,
+                        None,
                         None,
                         &tight_budgets,
                     )
@@ -3876,10 +3893,12 @@ mod tests {
                         &view,
                         geom,
                         &working,
+                        rtx_gpus,
                         sparks,
                         model,
                         fitq_prefill::Policy::Exact,
                         &manifest,
+                        None,
                         None,
                         &tight_budgets,
                     )
@@ -3995,10 +4014,12 @@ mod tests {
                     &nano_view,
                     geom,
                     &working,
+                    1,
                     2,
                     model.clone(),
                     fitq_prefill::Policy::Exact,
                     &bad_manifest,
+                    None,
                     None,
                     &big_budgets,
                 )
@@ -4038,10 +4059,12 @@ mod tests {
                 &nano_view,
                 geom,
                 &working,
+                1,
                 2,
                 model.clone(),
                 fitq_prefill::Policy::Exact,
                 &sm120_manifest,
+                None,
                 None,
                 &big_budgets,
             )
@@ -4080,10 +4103,12 @@ mod tests {
                     &nano_view,
                     geom,
                     &working,
+                    1,
                     2,
                     model.clone(),
                     fitq_prefill::Policy::Exact,
                     &seg_flag_manifest,
+                    None,
                     None,
                     &big_budgets,
                 )
@@ -4123,10 +4148,12 @@ mod tests {
                     &nano_view,
                     geom,
                     &working,
+                    1,
                     2,
                     model.clone(),
                     fitq_prefill::Policy::Exact,
                     &seg_manifest,
+                    None,
                     None,
                     &big_budgets,
                 )
@@ -4563,6 +4590,302 @@ mod tests {
             Some(&matching_manifest),
         )?;
         assert_eq!(resolved_matching, trunk_pkg);
+        Ok(())
+    }
+
+    #[test]
+    fn nemochonk_fitq2_remote_spark_uses_active_rtx_topology_and_world_scoped_scan() -> Result<()> {
+        use cuteafd_loader_nemochonk::{
+            families::nemochonk::fitq2::{
+                self, Fitq2Catalog, Fitq2ProgramBankRequest,
+            },
+            placement::families::nemochonk as recipe,
+            plan::families::nemochonk::{
+                self as plan,
+                tests::{
+                    nano_params_json, write_fitq2_nemochonk_snapshot_with_sha,
+                    write_synthetic_nemochonk_fitq2_program_bank, Fitq2BankFixtureOpts,
+                    Fitq2FixtureOpts,
+                },
+            },
+        };
+        use cuteafd_loader_placement::{
+            placement::{planner as p, SparkWorkingSet},
+            plan::{
+                checkpoint::{CheckpointView, CoreView},
+                fitq_prefill,
+            },
+        };
+        use cuteafd_loader_plan::plan::{MediaMode, PlanInput};
+        use sha2::{Digest, Sha256};
+
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let ckpt = tempfile::tempdir()?;
+        let cfg = write_fitq2_nemochonk_snapshot_with_sha(
+            ckpt.path(),
+            &nano_params_json(),
+            &Fitq2FixtureOpts::default(),
+            &sha,
+        );
+        let view = CheckpointView::select(ckpt.path(), CoreView::Original)?;
+        let geom = recipe::geometry(&cfg);
+        let trunk_sublayers: Vec<usize> = cfg
+            .moe_blocks()
+            .iter()
+            .map(|&idx| cfg.blocks[idx].mixer_sublayer)
+            .collect();
+        let pkg_name = |cat: &Fitq2Catalog| {
+            cuteafd_loader_io::Exl3Codebook::FitqF32
+                .package_name("nemochonk_nano", cat.routed_manifest.decoder_tiers())
+        };
+
+        // Case 1 (Review #3890 Finding 8): 2-GPU coordinator with valid `rtx-tp2` and broken
+        // leftover `rtx-tp1` (missing required capacity) -> BOTH gate and remote Spark admission
+        // MUST use `rtx-tp2` and succeed cleanly!
+        let cat_tp2 = Fitq2Catalog::open(&cfg, &view, 2)?;
+        let bank_tp2_dir = tempfile::tempdir()?;
+        let manifest_tp2 = write_synthetic_nemochonk_fitq2_program_bank(
+            bank_tp2_dir.path(),
+            &cfg,
+            &cat_tp2,
+            &Fitq2BankFixtureOpts {
+                rtx_worlds: vec![2],
+                spark_worlds: vec![],
+                include_mtp: false,
+                ..Default::default()
+            },
+        );
+        let pkg_tp2 = bank_tp2_dir
+            .path()
+            .join("share/exl3")
+            .join(pkg_name(&cat_tp2));
+        // Seed a broken leftover `rtx-tp1` directory missing required capacities.
+        std::fs::create_dir_all(pkg_tp2.join("rtx-tp1/m1"))?;
+        let gate_req_tp2 = Fitq2ProgramBankRequest {
+            manifest_path: &manifest_tp2,
+            rtx_gpus: 2,
+            sparks: 4,
+            onboard_layers: 0,
+            mtp: false,
+            decode_rows: 64,
+            prefill_rows: 2752,
+            prefill_waves: 3,
+            fitq_prefill: fitq_prefill::Request::Exact,
+        };
+        let report_tp2 = gate_fitq2_native_before_mount(
+            &cfg,
+            &cat_tp2,
+            &gate_req_tp2,
+            Fitq2RoutedPlacementCheck {
+                has_legacy_expert_catalog: false,
+                drafting: false,
+                mtp_is_exl3: false,
+            },
+        )?;
+        assert!(!report_tp2.spark_bank_verified_locally);
+        let input = PlanInput::open_view_with_families(&view, cuteafd_loader_nemochonk::FAMILIES)?;
+        let inv4 = plan::header_inventory_for(&cfg, &input, cat_tp2.core_mode, true, 2, 4)?;
+        let executions4 = recipe::spark_executions_for(&cfg, &inv4.routed_backend, 64, 2752, 3)?;
+        let solve_settings4 = recipe::Settings {
+            context: p::Context::resolve(262_144, Some(262_144)),
+            pool: Some(262_144),
+            target: None,
+            slots: 16,
+            marks: 2,
+            decode_rows: 64,
+            device_sampling: true,
+            prefill: p::PrefillShape { rows: 2752, waves: 3 },
+            kv: cuteafd_loader_placement::family_options::NemoChonkKvFormats::DEFAULT,
+            onboard: p::Pin::Exact(0),
+            mtp: false,
+            vision: MediaMode::Off,
+            vision_replicas: 1,
+            vision_peer_ranks: None,
+            media_cache_bytes: 0,
+            graphs: false,
+            host_prefix: None,
+            replies: Default::default(),
+            weight_limit: None,
+            peer_diagnostics: false,
+            rtx_expert_workspace: None,
+            mtp_expert_workspace: None,
+            fitq_prefill: fitq_prefill::Request::Exact,
+            trellis_scratch: None,
+            head_trellis_scratch: None,
+            mtp_trellis_scratch: None,
+            spark_exl3_workspaces: None,
+        };
+        let link4 = recipe::spark_link_for(&cfg, 4, &solve_settings4, inv4.spark_ingress())
+            .map_err(|r| anyhow::anyhow!("spark_link_for: {r}"))?
+            .into_iter()
+            .next()
+            .expect("Spark link");
+        let model4 = ModelAdmission::for_clients(
+            geom,
+            link4.geometry().endpoints.endpoint,
+            link4.geometry().endpoints.rings,
+            1,
+            executions4,
+        )?;
+        let working4 = SparkWorkingSet {
+            rtx_layers: vec![],
+            spark_layers: trunk_sublayers.clone(),
+            spark_ranks: 4,
+            prefill_lanes: 1,
+        };
+        let admission_tp2 = plan_fitq2_spark_admission(
+            &cfg,
+            &cat_tp2,
+            &view,
+            geom,
+            &working4,
+            2,
+            4,
+            model4.clone(),
+            fitq_prefill::Policy::Exact,
+            &manifest_tp2,
+            None,
+            Some(&report_tp2),
+            &vec![128usize << 30; 4],
+        )?;
+        assert!(admission_tp2.execution_owners().is_some());
+        assert!(admission_tp2.execution_owners_are_upper_bounds());
+        // Removing `rtx-tp2` while broken `rtx-tp1` remains MUST fail closed for `rtx_gpus = 2`.
+        std::fs::remove_dir_all(pkg_tp2.join("rtx-tp2"))?;
+        assert!(plan_fitq2_spark_admission(
+            &cfg,
+            &cat_tp2,
+            &view,
+            geom,
+            &working4,
+            2,
+            4,
+            model4.clone(),
+            fitq_prefill::Policy::Exact,
+            &manifest_tp2,
+            None,
+            Some(&report_tp2),
+            &vec![128usize << 30; 4],
+        )
+        .is_err());
+
+        // Case 2 (Review #3890 Findings 4 & 7): coordinator with valid `rtx-tp1` and leftover
+        // broken `tp2-rank0` (missing `tp2-rank1`):
+        // - 4-Spark remote gate & admission SUCCEED cleanly (`tp4-rank*` absent).
+        // - 2-Spark local gate & admission FAIL CLOSED (`tp2-rank0` present, `tp2-rank1` missing).
+        // - Non-listable/missing dir propagates error from `pkg_root_has_spark_layouts`.
+        let cat_tp1 = Fitq2Catalog::open(&cfg, &view, 1)?;
+        let bank_tp1_dir = tempfile::tempdir()?;
+        let manifest_tp1 = write_synthetic_nemochonk_fitq2_program_bank(
+            bank_tp1_dir.path(),
+            &cfg,
+            &cat_tp1,
+            &Fitq2BankFixtureOpts {
+                rtx_worlds: vec![1],
+                spark_worlds: vec![],
+                include_mtp: false,
+                ..Default::default()
+            },
+        );
+        let pkg_tp1 = bank_tp1_dir
+            .path()
+            .join("share/exl3")
+            .join(pkg_name(&cat_tp1));
+        std::fs::create_dir_all(pkg_tp1.join("tp2-rank0"))?;
+        assert!(fitq2::pkg_root_has_spark_layouts(&pkg_tp1, 2)?);
+        assert!(!fitq2::pkg_root_has_spark_layouts(&pkg_tp1, 4)?);
+
+        let gate_req_4 = Fitq2ProgramBankRequest {
+            manifest_path: &manifest_tp1,
+            rtx_gpus: 1,
+            sparks: 4,
+            onboard_layers: 0,
+            mtp: false,
+            decode_rows: 64,
+            prefill_rows: 2752,
+            prefill_waves: 3,
+            fitq_prefill: fitq_prefill::Request::Exact,
+        };
+        let report_4 = gate_fitq2_native_before_mount(
+            &cfg,
+            &cat_tp1,
+            &gate_req_4,
+            Fitq2RoutedPlacementCheck {
+                has_legacy_expert_catalog: false,
+                drafting: false,
+                mtp_is_exl3: false,
+            },
+        )?;
+        assert!(!report_4.spark_bank_verified_locally);
+        let adm_4 = plan_fitq2_spark_admission(
+            &cfg,
+            &cat_tp1,
+            &view,
+            geom,
+            &working4,
+            1,
+            4,
+            model4,
+            fitq_prefill::Policy::Exact,
+            &manifest_tp1,
+            None,
+            Some(&report_4),
+            &vec![128usize << 30; 4],
+        )?;
+        assert!(adm_4.execution_owners_are_upper_bounds());
+
+        let gate_req_2 = Fitq2ProgramBankRequest {
+            sparks: 2,
+            ..gate_req_4
+        };
+        assert!(
+            gate_fitq2_native_before_mount(
+                &cfg,
+                &cat_tp1,
+                &gate_req_2,
+                Fitq2RoutedPlacementCheck {
+                    has_legacy_expert_catalog: false,
+                    drafting: false,
+                    mtp_is_exl3: false,
+                },
+            )
+            .is_err(),
+            "incomplete local tp2-rank0 must fail closed when requesting 2 Sparks"
+        );
+        assert!(fitq2::pkg_root_has_spark_layouts(&pkg_tp1.join("missing"), 4).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            struct ModeGuard {
+                path: std::path::PathBuf,
+                mode: u32,
+            }
+            impl Drop for ModeGuard {
+                fn drop(&mut self) {
+                    let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+                }
+            }
+            let orig_mode = std::fs::metadata(&pkg_tp1)?.permissions().mode();
+            let _guard = ModeGuard {
+                path: pkg_tp1.clone(),
+                mode: orig_mode,
+            };
+            std::fs::set_permissions(&pkg_tp1, std::fs::Permissions::from_mode(0o111))?;
+            if std::fs::read_dir(&pkg_tp1).is_err() {
+                assert!(fitq2::pkg_root_has_spark_layouts(&pkg_tp1, 4).is_err());
+                assert!(gate_fitq2_native_before_mount(
+                    &cfg,
+                    &cat_tp1,
+                    &gate_req_4,
+                    Fitq2RoutedPlacementCheck {
+                        has_legacy_expert_catalog: false,
+                        drafting: false,
+                        mtp_is_exl3: false,
+                    },
+                )
+                .is_err());
+            }
+        }
         Ok(())
     }
 }

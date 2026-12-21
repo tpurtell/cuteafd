@@ -1599,36 +1599,55 @@ pub fn package_root_beside(manifest_path: &Path, pkg: &str) -> Result<PathBuf> {
 }
 
 /// True iff `pkg_root` contains at least one SM121 Spark rank layout directory
-/// (`tp<world>-rank<rank>`).
+/// for `spark_world` (`tp<spark_world>-rank<rank>`).
 ///
 /// Separated SM120 coordinator builds only package local coordinator layouts
-/// (`rtx-tp1`, `rtx-tp2`); SM121 Spark layouts (`tp1-rank0`, `tp2-rank*`,
-/// `tp4-rank*`, `tp8-rank*`) live on the Spark worker hosts and are verified locally
-/// during `cuteafd serve-experts`. Combined/test banks containing any `tp*-rank*`
-/// layout are still verified fail-closed across every rank of the active world.
-pub fn pkg_root_has_spark_layouts(pkg_root: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(pkg_root) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        if !entry.path().is_dir() {
-            return false;
-        }
+/// (`rtx-tp1`, `rtx-tp2`), and may carry leftover Spark layouts from another world
+/// (e.g. `tp2-rank*` while deploying 4 Sparks). Scoping to `tp{spark_world}-rank*`
+/// prevents unrelated leftover worlds from blocking remote worker validation while
+/// keeping strict fail-closed per-rank verification whenever ANY layout for
+/// `spark_world` is present.
+///
+/// Propagates `read_dir` and entry/metadata I/O errors so a searchable-but-non-listable
+/// directory cannot silently downgrade to census-only remote admission.
+pub fn pkg_root_has_spark_layouts(pkg_root: &Path, spark_world: usize) -> Result<bool> {
+    if spark_world == 0 {
+        return Ok(false);
+    }
+    let prefix = format!("tp{spark_world}-rank");
+    let entries = fs::read_dir(pkg_root).with_context(|| {
+        format!(
+            "failed to scan Qwen4 FITQ 2.0 routed package directory {}",
+            pkg_root.display()
+        )
+    })?;
+    for entry in entries {
+        let entry = entry.with_context(|| {
+            format!(
+                "failed to read entry in Qwen4 FITQ 2.0 routed package directory {}",
+                pkg_root.display()
+            )
+        })?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
-            return false;
+            continue;
         };
-        let Some(rest) = name.strip_prefix("tp") else {
-            return false;
+        let Some(rank) = name.strip_prefix(&prefix) else {
+            continue;
         };
-        let Some((world, rank)) = rest.split_once("-rank") else {
-            return false;
-        };
-        !world.is_empty()
-            && world.bytes().all(|b| b.is_ascii_digit())
-            && !rank.is_empty()
-            && rank.bytes().all(|b| b.is_ascii_digit())
-    })
+        if !rank.is_empty() && rank.bytes().all(|b| b.is_ascii_digit()) {
+            let meta = fs::metadata(entry.path()).with_context(|| {
+                format!(
+                    "failed to stat Qwen4 FITQ 2.0 Spark layout candidate {}",
+                    entry.path().display()
+                )
+            })?;
+            if meta.is_dir() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Compute the SM121 offline-census workspace bound for one Spark rank partition when
@@ -1706,7 +1725,11 @@ pub(super) fn resolve_bank_prefill_policy(
     };
 
     let spark_ships_a8 = if topology.has_spark_layers() {
-        match installed_root.filter(|root| pkg_root_has_spark_layouts(root)) {
+        let local_spark_root = match installed_root {
+            Some(root) if pkg_root_has_spark_layouts(root, topology.spark_ranks)? => Some(root),
+            _ => None,
+        };
+        match local_spark_root {
             Some(root) => {
                 let mut all_have_a8 = true;
                 for rank in 0..topology.spark_ranks {
@@ -1718,8 +1741,8 @@ pub(super) fn resolve_bank_prefill_policy(
                 }
                 all_have_a8
             }
-            // Offline census (or SM120-only coordinator build without local SM121 `tp*-rank*`
-            // layouts) carries SM121 A8 manifests only for eligible pairs.
+            // Offline census (or SM120-only coordinator build without local SM121
+            // `tp{spark_ranks}-rank*` layouts) carries SM121 A8 manifests only for eligible pairs.
             None => cuteafd_loader_io::formats::exl3_storage::fitq_supports_spark_a8(
                 &catalog.routed_pair,
             ),
@@ -2403,15 +2426,15 @@ pub fn verify_program_bank(
     }
 
     // 5. Verify Spark routed program bank for every rank in 1, 2, 4, or 8 Sparks.
-    // On combined/test banks (any `tp*-rank*` present beside `PROGRAMS.json`), verify EVERY
-    // active Spark rank fail-closed. On separated SM120-only coordinator builds (only `rtx-tp*`
-    // packaged beside coordinator `PROGRAMS.json`), verify the coordinator's SM120 Option-C
-    // package and SM121 census coverage here, leaving per-rank SM121 artifact verification to
-    // each Spark worker's own `cuteafd serve-experts` startup.
+    // On combined/test banks (any `tp{spark_ranks}-rank*` present beside `PROGRAMS.json`),
+    // verify EVERY active Spark rank fail-closed. On separated SM120-only coordinator builds
+    // (no local `tp{spark_ranks}-rank*` beside coordinator `PROGRAMS.json`), verify the
+    // coordinator's SM120 Option-C package and SM121 census coverage here, leaving per-rank
+    // SM121 artifact verification to each Spark worker's own `cuteafd serve-experts` startup.
     let mut spark_layouts = Vec::new();
-    let local_spark_bank = pkg_root_has_spark_layouts(&pkg_root);
     let mut spark_bank_verified_locally = false;
     if topology.has_spark_layers() {
+        let local_spark_bank = pkg_root_has_spark_layouts(&pkg_root, topology.spark_ranks)?;
         let spark_prefill = resolved_prefill
             .spark_routed
             .context("Spark topology missing resolved prefill policy")?;
