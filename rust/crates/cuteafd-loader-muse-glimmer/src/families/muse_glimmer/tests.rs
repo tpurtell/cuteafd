@@ -3,12 +3,29 @@ use super::*;
 use anyhow::Result;
 use cuteafd_core::GqaRowServingLayout;
 use std::path::Path;
+
 #[test]
 fn validates_rotary_schedule_and_cache_records() -> Result<()> {
     let mut root = config();
     let cfg = Config::parse(&root)?;
     root["text_config"]["layer_rope_theta"][3] = 500000.into();
     assert!(Config::parse(&root).is_err());
+    let mixed = KvLayout::new(
+        &cfg,
+        2,
+        MuseKvFormats {
+            full: GqaRowServingLayout::I8,
+            sliding: GqaRowServingLayout::Fp8,
+        },
+        64,
+    )?;
+    assert_eq!(mixed.ring.rows, 2112);
+    assert_eq!(mixed.sliding_record_bytes, 272);
+    assert_eq!(mixed.geometry.ranks[0].retained_mark_bytes, 39 * 2048 * 272);
+    assert_eq!(
+        mixed.geometry.ranks[0].persistent_unit_bytes,
+        13 * 64 * mixed.record_bytes
+    );
     for format in [
         GqaRowServingLayout::Bf16,
         GqaRowServingLayout::Fp8,
@@ -61,7 +78,9 @@ fn native_bf16() -> Result<()> {
     let one = ck.weights(0, 1)?;
     let a = ck.weights(0, 2)?;
     let b = ck.weights(1, 2)?;
+    assert_eq!(one.arena.bytes(), 55_709_561_856);
     assert_eq!(a.arena.bytes(), b.arena.bytes());
+    assert_eq!(one.vision.as_ref().unwrap().bytes(), 3_843_691_616);
     assert_eq!(one.vision.unwrap().bytes(), a.vision.unwrap().bytes());
     assert!(b.vision.is_none());
     assert_eq!(
@@ -149,5 +168,47 @@ fn cli_dense_fitq_deployment() -> Result<()> {
         assert_eq!(plan["family"], "muse_glimmer");
         assert_eq!(plan["rtx_gpus"], gpus.parse::<u64>()?);
     }
+    Ok(())
+}
+
+#[test]
+fn admission_respects_capacity_and_optional_owners() -> Result<()> {
+    use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode;
+    use cuteafd_loader_plan::plan::{
+        testing::{BudgetedPlanInput, SimCluster},
+        MediaMode,
+    };
+    let dir = tempfile::tempdir()?;
+    fixture(dir.path())?;
+    let input = BudgetedPlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+    let mut opts = SimCluster::zero_spark(1).context(32768).plan_options();
+    opts.vision = MediaMode::Off;
+    let layout = opts.layout.as_mut().unwrap();
+    layout.host_cache_bytes = Some(0);
+    layout.glimmer_kv = MuseKvFormats {
+        full: GqaRowServingLayout::Fp8,
+        sliding: GqaRowServingLayout::I8,
+    };
+    let report = input.plan(&opts)?;
+    assert!(report.executable(), "{:?}", report.hints);
+    assert_eq!(report.decode_rows, 64);
+    assert_eq!(report.host_budget_bytes, 0);
+    assert_eq!(report.phase_ledger.unwrap().served_context_tokens, 32768);
+    assert!(!report.encoder.unwrap().vision_on());
+    let weights = Checkpoint::open(dir.path())?.weights(0, 1)?;
+    let accounting = report.fitq2.unwrap().resident_accounting.unwrap();
+    assert_eq!(
+        accounting.total_resident_bytes,
+        weights.arena.bytes() as u64
+    );
+    assert_eq!(
+        accounting.dense_arena_alignment_bytes,
+        weights.arena.padding_bytes() as u64
+    );
+    opts.layout.as_mut().unwrap().decode_graph_buckets = BucketsMode::On;
+    assert!(!input.plan(&opts)?.executable());
+    opts.layout.as_mut().unwrap().decode_graph_buckets = BucketsMode::Auto;
+    opts.layout.as_mut().unwrap().rtx_bytes = vec![16 << 30];
+    assert!(!input.plan(&opts)?.executable());
     Ok(())
 }
