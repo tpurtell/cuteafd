@@ -5622,6 +5622,23 @@ mod fitq2_native_tests {
                     report.hints
                 );
                 assert_eq!(report.runtime, Some(RuntimeStatus::Serving), "{label}");
+                let expected_span = if sparks == 0 { 4096u64 } else { 8256u64 };
+                assert_eq!(report.prefill_span_rows, Some(expected_span), "{label}");
+                assert_eq!(
+                    report.prefill_reserve_rows,
+                    Some(cuteafd_loader_placement::serving_capacity::prefill_waves::RESERVE_ROWS),
+                    "{label}"
+                );
+                let rt_shape = cuteafd_loader_placement::serving_capacity::prefill_waves::prefill_shape(
+                    sparks,
+                    crate::plan::families::nemochonk::prefill_limits(),
+                    cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillOverrides {
+                        reserve_rows: report.prefill_reserve_rows,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(rt_shape.span_rows, expected_span, "{label}");
                 let mem = report.memory_layout.as_ref().expect("solved memory_layout");
                 assert_eq!(mem.devices.len(), rtx + sparks, "{label}");
                 for dev in &mem.devices {
@@ -5862,6 +5879,23 @@ mod fitq2_native_tests {
                     report.hints
                 );
                 assert_eq!(report.runtime, Some(RuntimeStatus::Serving), "{label}");
+                let expected_span = if sparks == 0 { 4096u64 } else { 8256u64 };
+                assert_eq!(report.prefill_span_rows, Some(expected_span), "{label}");
+                assert_eq!(
+                    report.prefill_reserve_rows,
+                    Some(cuteafd_loader_placement::serving_capacity::prefill_waves::RESERVE_ROWS),
+                    "{label}"
+                );
+                let rt_shape = cuteafd_loader_placement::serving_capacity::prefill_waves::prefill_shape(
+                    sparks,
+                    crate::plan::families::nemochonk::prefill_limits(),
+                    cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillOverrides {
+                        reserve_rows: report.prefill_reserve_rows,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(rt_shape.span_rows, expected_span, "{label}");
                 let acc = report
                     .fitq2
                     .as_ref()

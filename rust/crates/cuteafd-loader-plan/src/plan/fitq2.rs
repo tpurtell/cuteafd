@@ -553,6 +553,13 @@ pub(super) fn apply_executable(
         spec,
         speculator,
     } = executable.deployment;
+    if let Some(reserve) = prefill_reserve_rows {
+        use cuteafd_loader_placement::serving_capacity::prefill_waves::{RESERVE_ROWS, ROW_PAGE};
+        ensure!(
+            reserve > 0 && reserve <= RESERVE_ROWS && reserve % ROW_PAGE == 0,
+            "FITQ 2.0 executable deployment prefill_reserve_rows ({reserve}) must be a positive {ROW_PAGE}-row multiple <= {RESERVE_ROWS}"
+        );
+    }
     report.prefill_unit_rows = prefill_unit_rows;
     report.prefill_waves = prefill_waves;
     report.prefill_span_rows = prefill_span_rows;
@@ -1818,6 +1825,61 @@ mod tests {
             msg.contains("gate and up require matching codes"),
             "expected routed_slices gate/up mismatch defect instead of uneven split, got: {msg}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn apply_executable_rejects_invalid_prefill_reserve_rows() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        write_fixture_with_expert_codes(dir.path(), 512, &[(0, "fq6")]);
+        static INV_REG: [&dyn Family; 1] = [&TestFitq2Family {
+            opt_in: false,
+            tamper_other_bytes: false,
+            layout_mode: LayoutMode::Missing,
+            tile_order: ExpertTileOrder::InputMajor,
+        }];
+        let input = PlanInput::open_with_families(dir.path(), &INV_REG)?;
+        let options = PlanOptions {
+            placement: crate::plan::ExpertPlacement::from_spark_ranks(2),
+            spark_budget_bytes: Some(1 << 30),
+            inventory_host_memory: Some((16 << 30, 8 << 30)),
+            ..Default::default()
+        };
+        let base_report = input.plan(&options)?;
+        let base_accounting = ResidentAccounting::default();
+        let make_exec = |reserve: Option<u64>| ExecutablePlan {
+            runtime: RuntimeStatus::Planned,
+            accounting: base_accounting.clone(),
+            expert_tile_order: ExpertTileOrder::InputMajor,
+            memory_layout: None,
+            host_ledger: None,
+            unqualified_work_warnings: Vec::new(),
+            placement_supported: false,
+            fits: false,
+            hints: Vec::new(),
+            deployment: ExecutableDeployment {
+                prefill_unit_rows: Some(2752),
+                prefill_waves: Some(3),
+                prefill_span_rows: Some(8256),
+                prefill_reserve_rows: reserve,
+                ..Default::default()
+            },
+        };
+
+        for bad in [0u64, 100, 8256] {
+            let mut report = base_report.clone();
+            let err = apply_executable(&mut report, make_exec(Some(bad)))
+                .expect_err("invalid prefill_reserve_rows must fail closed");
+            assert!(
+                err.to_string().contains("prefill_reserve_rows"),
+                "bad={bad}: unexpected error {err}"
+            );
+        }
+
+        let mut report = base_report.clone();
+        apply_executable(&mut report, make_exec(Some(8192)))?;
+        assert_eq!(report.prefill_span_rows, Some(8256));
+        assert_eq!(report.prefill_reserve_rows, Some(8192));
         Ok(())
     }
 }

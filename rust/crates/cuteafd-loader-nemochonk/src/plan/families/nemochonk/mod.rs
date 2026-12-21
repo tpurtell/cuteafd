@@ -1299,11 +1299,14 @@ impl Family for NemoChonk {
             Vec::new()
         };
         let span_rows = outcome.prefill_rows.saturating_mul(outcome.prefill_waves);
+        let prefill_reserve_rows = layout_opts
+            .prefill_reserve_rows
+            .unwrap_or(cuteafd_loader_placement::serving_capacity::prefill_waves::RESERVE_ROWS);
         let deployment = ExecutableDeployment {
             prefill_unit_rows: Some(outcome.prefill_rows),
             prefill_waves: Some(outcome.prefill_waves),
             prefill_span_rows: Some(span_rows),
-            prefill_reserve_rows: Some(span_rows),
+            prefill_reserve_rows: Some(prefill_reserve_rows),
             prefill_transports: Some(u64::from(!solved_spark_expert_layers.is_empty())),
             onboard_layers: Some(outcome.onboard_layers),
             solved_spark_expert_layers: Some(solved_spark_expert_layers),

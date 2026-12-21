@@ -833,6 +833,11 @@ fn fitq_routed_expectation(snapshot: &Path, config: &Value) -> Result<FitqRouted
                 dense_only.insert(layer);
             }
         }
+        // HF Qwen MoE convention (`qwen2_moe`, `qwen3_moe`, `qwen3_next`,
+        // `qwen3_vl_moe`, `qwen3_omni_moe`; also `nllb_moe`): layer indices are
+        // 0-based in `mlp_only_layers`, while `decoder_sparse_step` tests
+        // `(layer_idx + 1) % decoder_sparse_step == 0` (unlike scalar
+        // `moe_layer_freq` above, which tests `layer % step == 0`).
         for layer in first..backbone_layers {
             if (layer + 1) % sparse_step == 0 && !dense_only.contains(&layer) {
                 routed_layers.insert(layer);
@@ -2842,6 +2847,85 @@ mod tests {
         assert_eq!(p.format, "fitq");
         assert_eq!(p.expert_bpw, 3.5);
         assert_eq!(p.tier, Tier::MidLow);
+
+        // HF Qwen-style `decoder_sparse_step: 2` selects 1-based multiples `(layer_idx + 1) % 2 == 0`
+        // (layers 1 and 3 on a 4-layer model), with `mlp_only_layers` excluding listed 0-based layers.
+        let qwen_step_dir = tempfile::tempdir().unwrap();
+        let qwen_step_cfg = json!({
+            "model_type": "qwen3_moe",
+            "num_hidden_layers": 4,
+            "decoder_sparse_step": 2,
+            "mlp_only_layers": [],
+            "num_experts": 1,
+            "hidden_size": 256,
+            "moe_intermediate_size": 256,
+            "quantization_config": {
+                "quant_method": "fitq",
+                "version": "2.0-dev",
+                "tile_order": "input_major",
+                "manifest": "fitq_manifest.json"
+            }
+        });
+        let qwen_step_manifest = fitq2_manifest(json!({
+            "model.layers.1.mlp.experts.0.gate_proj.weight": {"kind": "packed", "code": "fq2p5", "layer": 1, "role": "expert", "shape": [256, 256]},
+            "model.layers.1.mlp.experts.0.up_proj.weight": {"kind": "packed", "code": "fq2p5", "layer": 1, "role": "expert", "shape": [256, 256]},
+            "model.layers.1.mlp.experts.0.down_proj.weight": {"kind": "packed", "code": "fq2p5", "layer": 1, "role": "expert", "shape": [256, 256]},
+            "model.layers.3.mlp.experts.0.gate_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 3, "role": "expert", "shape": [256, 256]},
+            "model.layers.3.mlp.experts.0.up_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 3, "role": "expert", "shape": [256, 256]},
+            "model.layers.3.mlp.experts.0.down_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 3, "role": "expert", "shape": [256, 256]}
+        }));
+        write_fitq2_precision_fixture(qwen_step_dir.path(), &qwen_step_cfg, &qwen_step_manifest);
+        let p = resolve_in("qwen3/fitq2-step2", Some(qwen_step_dir.path()), &json!([]), "ref", None, qwen_step_dir.path()).unwrap();
+        assert_eq!(p.format, "fitq");
+        assert_eq!(p.expert_bpw, 3.0);
+        assert_eq!(p.tier, Tier::MidLow);
+
+        // Zero-based even layers {0, 2} must be rejected when `decoder_sparse_step: 2` expects {1, 3}.
+        let qwen_step_wrong_dir = tempfile::tempdir().unwrap();
+        let qwen_step_wrong_manifest = fitq2_manifest(json!({
+            "model.layers.0.mlp.experts.0.gate_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "expert", "shape": [256, 256]},
+            "model.layers.0.mlp.experts.0.up_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "expert", "shape": [256, 256]},
+            "model.layers.0.mlp.experts.0.down_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 0, "role": "expert", "shape": [256, 256]},
+            "model.layers.2.mlp.experts.0.gate_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 2, "role": "expert", "shape": [256, 256]},
+            "model.layers.2.mlp.experts.0.up_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 2, "role": "expert", "shape": [256, 256]},
+            "model.layers.2.mlp.experts.0.down_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 2, "role": "expert", "shape": [256, 256]}
+        }));
+        write_fitq2_precision_fixture(qwen_step_wrong_dir.path(), &qwen_step_cfg, &qwen_step_wrong_manifest);
+        assert!(config_precision_in(&qwen_step_cfg, Some(qwen_step_wrong_dir.path())).is_err());
+
+        // `mlp_only_layers: [1]` excludes 0-based layer 1 from `decoder_sparse_step: 2`, leaving only layer 3.
+        let qwen_mlp_only_dir = tempfile::tempdir().unwrap();
+        let mut qwen_mlp_only_cfg = qwen_step_cfg.clone();
+        qwen_mlp_only_cfg["mlp_only_layers"] = json!([1]);
+        let qwen_mlp_only_manifest = fitq2_manifest(json!({
+            "model.layers.3.mlp.experts.0.gate_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 3, "role": "expert", "shape": [256, 256]},
+            "model.layers.3.mlp.experts.0.up_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 3, "role": "expert", "shape": [256, 256]},
+            "model.layers.3.mlp.experts.0.down_proj.weight": {"kind": "packed", "code": "fq3p5", "layer": 3, "role": "expert", "shape": [256, 256]}
+        }));
+        write_fitq2_precision_fixture(qwen_mlp_only_dir.path(), &qwen_mlp_only_cfg, &qwen_mlp_only_manifest);
+        let p = resolve_in("qwen3/fitq2-mlp-only", Some(qwen_mlp_only_dir.path()), &json!([]), "ref", None, qwen_mlp_only_dir.path()).unwrap();
+        assert_eq!(p.expert_bpw, 3.5);
+
+        // Contrast with scalar `moe_layer_freq: 2` (DeepSeek/Kimi/AXK2 convention), which selects
+        // 0-based `layer % 2 == 0` (layers 0 and 2 on a 4-layer model).
+        let freq_dir = tempfile::tempdir().unwrap();
+        let freq_cfg = json!({
+            "model_type": "custom_moe",
+            "num_hidden_layers": 4,
+            "moe_layer_freq": 2,
+            "n_routed_experts": 1,
+            "hidden_size": 256,
+            "moe_intermediate_size": 256,
+            "quantization_config": {
+                "quant_method": "fitq",
+                "version": "2.0-dev",
+                "tile_order": "input_major",
+                "manifest": "fitq_manifest.json"
+            }
+        });
+        write_fitq2_precision_fixture(freq_dir.path(), &freq_cfg, &qwen_step_wrong_manifest);
+        let p = resolve_in("freq/fitq2", Some(freq_dir.path()), &json!([]), "ref", None, freq_dir.path()).unwrap();
+        assert_eq!(p.expert_bpw, 3.5);
     }
 
     #[test]

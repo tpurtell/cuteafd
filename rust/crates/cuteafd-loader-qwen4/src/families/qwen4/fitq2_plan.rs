@@ -62,7 +62,7 @@ use cuteafd_loader_placement::{
     },
     serving_capacity::{
         decode_graph_buckets::BucketsMode,
-        prefill_waves::{prefill_shape, PrefillOverrides},
+        prefill_waves::{prefill_shape, PrefillOverrides, RESERVE_ROWS},
         WeightArenaLayout,
     },
 };
@@ -1493,12 +1493,14 @@ fn qwen4_fitq2_model_spec(cfg: &Qwen4Config, checkpoint: &Checkpoint) -> ModelSp
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn qwen4_fitq2_deployment(
     catalog: &Qwen4Fitq2Catalog,
     checkpoint: &Checkpoint,
     prefill_unit_rows: u64,
     prefill_waves: u64,
     prefill_span_rows: u64,
+    prefill_reserve_rows: u64,
     onboard_layers: usize,
     sparks: usize,
 ) -> ExecutableDeployment {
@@ -1514,7 +1516,7 @@ fn qwen4_fitq2_deployment(
         prefill_unit_rows: Some(prefill_unit_rows),
         prefill_waves: Some(prefill_waves),
         prefill_span_rows: Some(prefill_span_rows),
-        prefill_reserve_rows: Some(prefill_span_rows),
+        prefill_reserve_rows: Some(prefill_reserve_rows),
         prefill_transports: Some(u64::from(has_remote_experts)),
         onboard_layers: Some(onboard_layers),
         solved_spark_expert_layers: Some(solved_spark_expert_layers),
@@ -1626,6 +1628,7 @@ pub fn executable_plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePl
                 prefill_rows as u64,
                 prefill_waves as u64,
                 span_rows,
+                RESERVE_ROWS,
                 onboard,
                 sparks,
             ),
@@ -1640,6 +1643,7 @@ pub fn executable_plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePl
 
     // Resolve prefill shape and onboarding before program-bank & memory verification.
     let limits = crate::plan::families::qwen4_moe::prefill_limits(sparks == 0);
+    let prefill_reserve_rows = layout.prefill_reserve_rows.unwrap_or(RESERVE_ROWS);
     let resolved_prefill_shape = prefill_shape(
         sparks,
         limits,
@@ -1716,6 +1720,7 @@ pub fn executable_plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePl
                 resolved_prefill_shape.unit_rows,
                 resolved_prefill_shape.waves,
                 resolved_prefill_shape.span_rows,
+                prefill_reserve_rows,
                 onboard_layers,
                 sparks,
             ),
@@ -1848,6 +1853,7 @@ pub fn executable_plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePl
             resolved_prefill_shape.unit_rows,
             resolved_prefill_shape.waves,
             resolved_prefill_shape.span_rows,
+            prefill_reserve_rows,
             onboard_layers,
             sparks,
         ),
@@ -4592,7 +4598,48 @@ mod tests {
             assert_eq!(deploy.prefill_unit_rows, expected_unit);
             assert_eq!(deploy.prefill_waves, expected_waves);
             assert_eq!(deploy.prefill_span_rows, expected_span);
-            assert_eq!(deploy.prefill_reserve_rows, expected_span);
+            assert_eq!(deploy.prefill_reserve_rows, RESERVE_ROWS);
+            assert!(deploy.prefill_reserve_rows <= RESERVE_ROWS);
+            // Round-trip: feeding `deploy.prefill_reserve_rows` back into both `prefill_shape`
+            // and the planner must validate and yield the identical prefill shape.
+            let roundtrip_shape = prefill_shape(
+                sparks,
+                crate::plan::families::qwen4_moe::prefill_limits(sparks == 0),
+                PrefillOverrides {
+                    reserve_rows: Some(deploy.prefill_reserve_rows),
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(
+                (
+                    roundtrip_shape.unit_rows,
+                    roundtrip_shape.waves,
+                    roundtrip_shape.span_rows,
+                ),
+                (expected_unit, expected_waves, expected_span),
+                "sparks={sparks} prefill_shape round-trip mismatch"
+            );
+            let mut roundtrip_opts = base_opts.clone();
+            roundtrip_opts.layout.as_mut().unwrap().prefill_reserve_rows =
+                Some(deploy.prefill_reserve_rows);
+            let roundtrip_report = input.plan_spark_count(&roundtrip_opts, 6, Some(sparks))?;
+            assert!(
+                roundtrip_report.fits
+                    && roundtrip_report.placement_supported
+                    && roundtrip_report.executable(),
+                "sparks={sparks} planner round-trip failed: {:?}",
+                roundtrip_report.hints
+            );
+            let roundtrip_deploy = DeploymentSpec::from_report(&roundtrip_report, &deploy_opts)?;
+            assert_eq!(
+                (
+                    roundtrip_deploy.prefill_unit_rows,
+                    roundtrip_deploy.prefill_waves,
+                    roundtrip_deploy.prefill_span_rows,
+                    roundtrip_deploy.prefill_reserve_rows,
+                ),
+                (expected_unit, expected_waves, expected_span, RESERVE_ROWS)
+            );
             assert_eq!(deploy.spark_expert_world, sparks);
             assert_eq!(deploy.spark_roles.len(), sparks);
             if sparks == 0 {
@@ -4607,6 +4654,57 @@ mod tests {
                 );
             }
         }
+
+        // 1b. Explicit fitted reserves stay distinct from `prefill_span_rows` and round-trip cleanly:
+        //     - 2 Sparks with reserve=6080 -> 3 x 2048 = 6144 span, reserve=6080 (<= 8192).
+        //     - 0 Sparks with reserve=4096 -> 1 x 2048 = 2048 span, reserve=4096 (<= 8192).
+        for (sparks, explicit_reserve, want_unit, want_waves, want_span) in [
+            (2usize, 6080u64, 2048u64, 3u64, 6144u64),
+            (0usize, 4096u64, 2048u64, 1u64, 2048u64),
+        ] {
+            let mut explicit_opts = base_opts.clone();
+            explicit_opts.layout.as_mut().unwrap().prefill_reserve_rows = Some(explicit_reserve);
+            let report = input.plan_spark_count(&explicit_opts, 6, Some(sparks))?;
+            assert!(
+                report.fits && report.placement_supported && report.executable(),
+                "sparks={sparks} reserve={explicit_reserve}: {:?}",
+                report.hints
+            );
+            let deploy_opts = DeploymentOptions {
+                rtx_gpus: 1,
+                speculator: "off".into(),
+                ..Default::default()
+            };
+            let deploy = DeploymentSpec::from_report(&report, &deploy_opts)?;
+            assert_eq!(
+                (
+                    deploy.prefill_unit_rows,
+                    deploy.prefill_waves,
+                    deploy.prefill_span_rows,
+                    deploy.prefill_reserve_rows,
+                ),
+                (want_unit, want_waves, want_span, explicit_reserve)
+            );
+            let rt_shape = prefill_shape(
+                sparks,
+                crate::plan::families::qwen4_moe::prefill_limits(sparks == 0),
+                PrefillOverrides {
+                    reserve_rows: Some(deploy.prefill_reserve_rows),
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(
+                (rt_shape.unit_rows, rt_shape.waves, rt_shape.span_rows),
+                (want_unit, want_waves, want_span)
+            );
+        }
+
+        // 1c. Layout-omitted staging plan also reports `RESERVE_ROWS` (8192) separately from 8256 span.
+        let mut no_layout_opts = base_opts.clone();
+        no_layout_opts.layout = None;
+        let no_layout_report = input.plan_spark_count(&no_layout_opts, 6, Some(2))?;
+        assert_eq!(no_layout_report.prefill_span_rows, Some(8256));
+        assert_eq!(no_layout_report.prefill_reserve_rows, Some(RESERVE_ROWS));
 
         // 2. Auto Spark selection with --available-sparks 6 skips non-dividing 6 & 5 and lands on 4 Sparks!
         let auto = input.plan_spark_count(&base_opts, 6, None)?;
