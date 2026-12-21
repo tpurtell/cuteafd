@@ -42,6 +42,9 @@ pub struct Batch {
     pub multiplier: f32,
     pub cap: f32,
     pub record_bytes: i32,
+    pub hidden: i32,
+    pub local_intermediate: i32,
+    pub local_vocab: i32,
     /// Copied by value into kernel/graph parameters, never a host pointer.
     pub inv_freq: [f32; 64],
     pub staged: Ptr,
@@ -50,7 +53,7 @@ pub struct Batch {
     pub slot_elements: u64,
 }
 
-const _: () = assert!(size_of::<Row>() == 24 && size_of::<Batch>() == 352);
+const _: () = assert!(size_of::<Row>() == 24 && size_of::<Batch>() == 360);
 
 #[repr(i32)]
 #[derive(Debug, Copy, Clone)]
@@ -68,13 +71,13 @@ pub enum Op {
 impl NativeLibrary {
     /// # Safety
     /// All pointers are on the stream device through completion. Embed takes
-    /// [202048,6656] -> [rows,6656], norms take [rows,6656], [6656] -> [rows,6656].
+    /// [vocab,hidden] -> [rows,hidden], norms use the same hidden width.
     /// Attention takes Q,K,V,gate (16:1, D=128) and the corresponding layer's
     /// cache. BMS attention also requires the layer's BF16 staging and the
     /// sign tables for rotated heads. Seal takes one complete staged page
     /// in x and one destination page in pool, with no concurrent readers.
-    /// SwiGlu takes two [rows,9984*kv_heads] planes. Logits operates
-    /// in-place on F32 [rows,101024*kv_heads]. Metadata indices must be valid.
+    /// SwiGlu takes two [rows,local_intermediate] planes. Logits operates
+    /// in-place on F32 [rows,local_vocab]. Metadata indices must be valid.
     pub unsafe fn glimmer_text(
         &self,
         b: &Batch,
@@ -88,7 +91,7 @@ impl NativeLibrary {
     ) -> Result<()> {
         type F = unsafe extern "C" fn(*const Batch, Op, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr) -> i32;
         // SAFETY: the exported C entry point has this signature.
-        let f = *unsafe { self.lib.get::<F>(b"cuteafd_glimmer_text_v3") }?;
+        let f = *unsafe { self.lib.get::<F>(b"cuteafd_glimmer_text_v4") }?;
         // SAFETY: caller retains the buffers. The entry copies the host descriptor.
         let code = unsafe { f(b, op, x, w, y, gate, pool, stream) };
         ensure!(code == 0, "Glimmer {op:?} failed with CUDA status {code}");
