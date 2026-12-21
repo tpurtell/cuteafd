@@ -1,5 +1,6 @@
 //! Family-neutral, bounded preparation. CUDA work stays on the encoder owner.
 pub mod audio;
+pub(super) mod glimmer;
 use anyhow::{ensure, Context, Result};
 use cuteafd_loader_io::{media::decode_pixels_bounded, media::EncoderId, media::ImageProcessor, media::PreparedImage, media::PreprocessId, media::ProcessorConfig};
 use serde_json::Value;
@@ -55,6 +56,11 @@ impl Default for MediaLimits {
 }
 /// Template order is message order then content-part order; no sorting by URL.
 pub fn extract_image_sources(body: &Value, limit: usize) -> Result<Vec<MediaSource>> {
+    Ok(extract_sources(body, limit, false)?.0)
+}
+
+pub(super) fn extract_sources(body: &Value, limit: usize, allow_video: bool) -> Result<(Vec<MediaSource>, Vec<usize>)> {
+    let mut videos = Vec::new();
     let mut sources = Vec::new();
     for message in body
         .get("messages")
@@ -92,6 +98,14 @@ pub fn extract_image_sources(body: &Value, limit: usize) -> Result<Vec<MediaSour
                         low: detail == "low",
                     });
                 }
+                Some("video_url") if allow_video => {
+                    ensure!(sources.len() < limit, "too many visual inputs");
+                    let video = part.get("video_url").context("video_url is required")?;
+                    let url = video.as_str().or_else(|| video.get("url").and_then(Value::as_str))
+                        .context("video_url.url must be a string")?;
+                    videos.push(sources.len());
+                    sources.push(MediaSource { url: url.into(), low: false });
+                }
                 Some("image" | "input_image") => {
                     anyhow::bail!("send images as OpenAI image_url content parts")
                 }
@@ -102,7 +116,7 @@ pub fn extract_image_sources(body: &Value, limit: usize) -> Result<Vec<MediaSour
             }
         }
     }
-    Ok(sources)
+    Ok((sources, videos))
 }
 
 #[derive(Debug)]
@@ -208,6 +222,11 @@ impl MediaPreparer {
     }
     /// Probe fixture identities bind the same fetched bytes used for preprocessing.
     pub fn prepare_verified(&self, sources: &[MediaSource], hashes: &[Option<String>]) -> Result<PreparedMedia> {
+        Ok(self.prepare_visual(sources, hashes, &[])?.0)
+    }
+    pub(super) fn prepare_visual(&self, sources: &[MediaSource], hashes: &[Option<String>], videos: &[usize])
+        -> Result<(PreparedMedia, Vec<String>)> {
+        let mut prompts = Vec::new();
         ensure!(hashes.is_empty() || hashes.len() == sources.len(), "fixture count differs from image sources");
         ensure!(
             sources.len() <= self.limits.images,
@@ -227,6 +246,16 @@ impl MediaPreparer {
                 Instant::now() < deadline,
                 "image preparation deadline exceeded"
             );
+            if videos.contains(&index) {
+                ensure!(hashes.is_empty(), "video probes are unsupported");
+                ensure!(result.decode_misses < self.limits.decode_misses, "too many new visual decodes");
+                let (prompt, pairs) = self.prepare_video(&source.url, deadline, &mut decoded_bytes)?;
+                result.decode_misses += 1;
+                result.image_tokens += pairs.iter().map(|p| p.tokens).sum::<usize>();
+                result.images.extend(pairs);
+                prompts.push(prompt);
+                continue;
+            }
             let bytes = self.source_bytes(&source.url, deadline)?;
             let digest: [u8; 32] = Sha256::digest(&bytes).into();
             if let Some(Some(expected)) = hashes.get(index) {
@@ -306,7 +335,7 @@ impl MediaPreparer {
             Instant::now() < deadline,
             "image preparation deadline exceeded"
         );
-        Ok(result)
+        Ok((result, prompts))
     }
     /// Prepare independent encoder jobs first. The family then builds fragments
     /// from source dimensions/grids and calls `PreparedImageGroup::expand_prompt`

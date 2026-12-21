@@ -50,6 +50,7 @@ fn guard_part(
     part: &mut serde_json::Value,
     loaded: super::MediaCapabilities,
     nested_output: bool,
+    allow_video: bool,
 ) -> Result<(), &'static str> {
     let Some(obj) = part.as_object_mut() else {
         return Ok(());
@@ -82,7 +83,7 @@ fn guard_part(
         if is_audio && !loaded.audio {
             return Err("this deployment has no audio input; launch with AUDIO=auto");
         }
-        if is_video {
+        if is_video && (!allow_video || kind != Some("video_url")) {
             return Err("video input is not supported");
         }
         if !is_image {
@@ -92,7 +93,11 @@ fn guard_part(
                 "unexpected image field in non-image content part",
             )?;
         }
-        sanitize_or_reject_keys(obj, &["video", "video_url"], "video input is not supported")?;
+        if is_video {
+            sanitize_or_reject_keys(obj, &["video"], "unexpected video field beside video_url")?;
+        } else {
+            sanitize_or_reject_keys(obj, &["video", "video_url"], "video input is not supported")?;
+        }
         if !is_audio {
             sanitize_or_reject_keys(
                 obj,
@@ -105,13 +110,19 @@ fn guard_part(
     // by top-level media loaders, so they must not carry media parts/keys.
     if let Some(nested) = obj.get_mut("output").and_then(serde_json::Value::as_array_mut) {
         for item in nested {
-            guard_part(item, loaded, true)?;
+            guard_part(item, loaded, true, false)?;
         }
     }
     Ok(())
 }
 
-pub(super) fn guard_content(
+#[cfg(test)]
+fn guard_content(body: &mut serde_json::Value, loaded: super::MediaCapabilities) -> Result<(), &'static str> {
+    guard_media(false, body, loaded)
+}
+
+pub(super) fn guard_media(
+    allow_video: bool,
     body: &mut serde_json::Value,
     loaded: super::MediaCapabilities,
 ) -> Result<(), &'static str> {
@@ -127,7 +138,7 @@ pub(super) fn guard_content(
             .into_iter()
             .flatten()
         {
-            guard_part(part, loaded, false)?;
+            guard_part(part, loaded, false, allow_video)?;
         }
     }
     Ok(())
@@ -217,14 +228,18 @@ impl ImageDecoder {
 }
 
 pub(super) fn data_url_bytes(url: &str, limit: usize) -> Result<Vec<u8>> {
+    media_data_url_bytes(url, limit, "image/")
+}
+
+pub(super) fn media_data_url_bytes(url: &str, limit: usize, mime: &str) -> Result<Vec<u8>> {
     let (header, body) = url
         .strip_prefix("data:")
         .context("invalid image data URL")?
         .split_once(',')
         .context("image data URL has no payload")?;
     ensure!(
-        header.split(';').next().unwrap_or("").starts_with("image/"),
-        "data URL must contain an image media type"
+        header.split(';').next().unwrap_or("").starts_with(mime),
+        "data URL must contain a {mime} media type"
     );
     // Percent encoding can triple the base64 payload size. Bound before decoding.
     ensure!(

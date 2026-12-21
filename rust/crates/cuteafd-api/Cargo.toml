@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+tempfile.workspace = true
 deepseek-recipe = "=0.1.0"
 deepseek-recipe-encoding = "=0.1.0"
 deepseek-recipe-core = "=0.1.0"
@@ -45,5 +46,4 @@ image.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
 tokio-tungstenite = "0.24"
-tempfile.workspace = true
 tower.workspace = true

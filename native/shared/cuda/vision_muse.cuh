@@ -49,12 +49,14 @@ bool valid_muse(const cuteafd_vision_spec& s) {
   return true;
 }
 
-__global__ void muse_rgb_patches(const uint8_t* rgb,const float* lut,uint16_t* out,int gh,int gw) {
-  size_t total=size_t(gh)*gw*1176;
+__global__ void muse_rgb_patches(const uint8_t* rgb,const float* lut,uint16_t* out,int gh,int gw,int frame) {
+  size_t total=size_t(gh)*gw*588;
   for(size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<total;i+=size_t(gridDim.x)*blockDim.x) {
-    int p=i/1176,d=i%588,c=d/196,pixel=d%196;
+    int p=i/588,d=i%588,c=d/196,pixel=d%196;
     int y=(p/gw)*14+pixel/14,x=(p%gw)*14+pixel%14;
-    out[i]=bf16_bits(lut[c*256+rgb[(size_t(y)*gw*14+x)*3+c]]);
+    uint16_t value=bf16_bits(lut[c*256+rgb[(size_t(y)*gw*14+x)*3+c]]);
+    if(frame<=0)out[p*1176+d]=value;
+    if(frame!=0)out[p*1176+588+d]=value;
   }
 }
 
@@ -113,8 +115,10 @@ int encode_muse(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,
   return cudaErrorNotSupported;
 #else
   const auto& s=o->spec;int64_t count=int64_t(gh)*gw;
+  const uint64_t frame_bytes=uint64_t(count)*14*14*3;
+  const bool pair=(s.geometry_reserved & MUSE_RASTER_POSITION) && rgb_bytes==2*frame_bytes;
   if(!o->uploaded || !rgb || !lut || !output || gh<2 || gw<2 || gh%2 || gw%2 ||
-     count>int64_t(s.max_tokens)*4 || rgb_bytes!=uint64_t(count)*14*14*3 ||
+     count>int64_t(s.max_tokens)*4 || (!pair && rgb_bytes!=frame_bytes) ||
      output_bytes!=uint64_t(count/4)*s.output_width*2)return cudaErrorInvalidValue;
   int e=device_ok(o);if(e)return e;
   int n=int(count),units=n/4;auto stream=o->stream;
@@ -129,12 +133,17 @@ int encode_muse(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,
   std::fill(windows.begin()+segments+1,windows.end(),n);
 #define MUSE_RUN(expr) do { int rc=int(expr);if(rc)return drain(o,rc); } while(0)
 #define MUSE_LAUNCH(expr) do { expr;MUSE_RUN(cudaGetLastError()); } while(0)
-  MUSE_RUN(cudaMemcpyAsync(o->rgb,rgb,rgb_bytes,cudaMemcpyHostToDevice,stream));
   MUSE_RUN(cudaMemcpyAsync(o->lut,lut,768*4,cudaMemcpyHostToDevice,stream));
   MUSE_RUN(cudaMemcpyAsync(o->col,permutation.data(),size_t(n)*4,cudaMemcpyHostToDevice,stream));
   MUSE_RUN(cudaMemcpyAsync(o->inverse,inverse.data(),size_t(n)*4,cudaMemcpyHostToDevice,stream));
   MUSE_RUN(cudaMemcpyAsync(o->cu_seqlens,windows.data(),513*4,cudaMemcpyHostToDevice,stream));
-  MUSE_LAUNCH((muse_rgb_patches<<<(size_t(n)*1176+255)/256,256,0,stream>>>(o->rgb,o->lut,o->patches,gh,gw)));
+  // Reuse the single-frame staging allocation in stream order. Still images
+  // repeat their sole frame in both temporal halves of each 1176-wide patch.
+  for(int t=0;t<(pair ? 2 : 1);++t) {
+    MUSE_RUN(cudaMemcpyAsync(o->rgb,rgb+t*frame_bytes,frame_bytes,cudaMemcpyHostToDevice,stream));
+    MUSE_LAUNCH((muse_rgb_patches<<<(size_t(n)*588+255)/256,256,0,stream>>>(
+      o->rgb,o->lut,o->patches,gh,gw,pair ? t : -1)));
+  }
   MUSE_LAUNCH((muse_position_metadata<<<(n+255)/256,256,0,stream>>>(o->pos_indices,o->pos_weights,
     o->muse_cos,o->muse_sin,o->col,reinterpret_cast<const float*>(o->weights+s.inv_freq),gh,gw,s.geometry_reserved)));
   MUSE_RUN(observe(o,cb,ctx,-1,o->patches,n,1176,false));
