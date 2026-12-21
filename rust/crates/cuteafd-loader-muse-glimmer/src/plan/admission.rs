@@ -24,6 +24,7 @@ use cuteafd_loader_plan::plan::{
 
 pub struct Admission {
     pub plan: p::ResolvedPlan,
+    pub graph_policies: Vec<graph_reserve::Resolved>,
     pub kv: KvLayout,
     pub slots: u64,
     pub marks: u64,
@@ -173,6 +174,8 @@ pub fn solve(
         "Glimmer bundles a single RTX0 tower"
     );
     let mut components = Vec::new();
+    let mut graph_policies = Vec::with_capacity(world);
+    let mut allowances = Vec::new();
     let mut mount = MountLoad::default();
     let mut transient = 0;
     let life = p::Lifetime::RESIDENT;
@@ -350,29 +353,38 @@ pub fn solve(
                 "ordered text uploads",
             ));
         }
-        if opts.decode_graphs {
+        let policy = if !opts.decode_graphs {
+            graph_reserve::disabled(rank)
+        } else {
             ensure!(
                 opts.decode_graph_buckets != BucketsMode::On,
                 "Glimmer uses a single masked row width and has no bucketed graph twins"
             );
-            // One whole graph or (on TP2) attention and FFN segments
-            // separated by peer reductions, followed by the vocabulary head.
-            let count = if world == 1 {
-                1
+            if world == 1 {
+                // SM120 BF16 D64 census (2026-12-21, #1073): one 888-node
+                // whole graph, zero visible driver growth through 46 replays.
+                // The shared tail covers the bank's one-chunk bootstrap.
+                graph_reserve::current(rank, false, 0, graph_reserve::GRAPH_CHUNK)?
             } else {
-                2 * cfg.num_hidden_layers as u64 + 1
-            };
-            let arch = placement::ArchContext::coordinator(opts.rtx_bytes[rank], None);
-            let bytes =
+                // Provisional TP2 envelope until segmented captures are measured.
+                let count = 2 * cfg.num_hidden_layers as u64 + 1;
+                let arch = placement::ArchContext::coordinator(opts.rtx_bytes[rank], None);
                 graph_reserve::current_envelope_bytes(rank, count * arch.graph_executable_bytes)?
-                    .bytes;
-            components.push(p::serving::startup_graph_component(
-                &format!("glimmer.{rank}"),
-                gpu,
-                placement::GraphRank::estimated(count, bytes),
-                maximum,
-            )?);
+            }
+        };
+        if policy.bytes > 0 {
+            allowances.push(p::Allowance {
+                location: gpu,
+                bytes: policy.bytes,
+                lifetime: p::Lifetime {
+                    first: p::Phase::Warmup,
+                    last: p::Phase::Growth,
+                },
+                source: graph_reserve::source(&format!("glimmer.graphs.{rank}")),
+                assumed: world == 2 && !policy.is_user_total(),
+            });
         }
+        graph_policies.push(policy);
     }
     allocations.extend(mount.allocations("glimmer.mount"));
     if transient > 0 {
@@ -399,7 +411,7 @@ pub fn solve(
             deferred: vec![],
             sequential: vec![],
             reservations: vec![],
-            allowances: vec![],
+            allowances,
             driver_page_tables: vec![],
             allocation_granularity: vec![],
         },
@@ -453,6 +465,7 @@ pub fn solve(
     )?;
     Ok(Admission {
         plan,
+        graph_policies,
         kv,
         slots,
         marks,
