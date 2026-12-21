@@ -34,7 +34,7 @@ use crate::{
             qwen4_moe_gdn_commit_bytes, qwen4_moe_hop_layout, qwen4_moe_rank_state_requests,
             qwen4_moe_selector_allocations, qwen4_moe_spark_intake_owner,
             qwen4_moe_step_page_map_requests, qwen4_moe_step_page_map_slope, qwen4_moe_tp2_owners,
-            rank_stream_peak_with_prefix, MoeDrafter, MountMode, Qwen4MoeTp2Owners,
+            rank_stream_peak_with_prefix_and_draft, MoeDrafter, MountMode, Qwen4MoeTp2Owners,
             STEP_BUFFER_MINIMUM,
         },
     },
@@ -3556,8 +3556,13 @@ pub fn solve_fitq2_memory_layout_with_draft(
         }
 
         // SM120 driver stream slabs for this rank's peak live CUDA streams.
-        let stream_peak =
-            rank_stream_peak_with_prefix(topology.mount_mode, has_ple, entries > 0, host_cache_active);
+        let stream_peak = rank_stream_peak_with_prefix_and_draft(
+            topology.mount_mode,
+            has_ple,
+            entries > 0,
+            host_cache_active,
+            rank == 0 && external_dflash.is_some_and(MoeDrafter::push_mount),
+        );
         let stream_slab_bytes = cuda_stream_slab_bytes(stream_peak)
             .map_err(|e| anyhow::anyhow!("FITQ 2.0 driver stream slabs: {e}"))?;
         if stream_slab_bytes > 0 {

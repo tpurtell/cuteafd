@@ -705,16 +705,27 @@ impl<'a> Exl3Tp2<'a> {
     pub fn preload_tp2_modules(device: Device<'a>, package: &Path,
         rows: usize, geometry: ExpertGeometry, selection: RtxSelectionPolicy)
         -> Result<Vec<Exl3Modules<'a>>> {
+        Self::preload_tp2_modules_with_prefill(device, package, rows, geometry, selection, Exl3Prefill::A16)
+    }
+
+    /// Preload TP2 routed-expert capacity modules for the resolved `prefill` mode
+    /// (`A16` or `A8`) inside `PreWeight` so their CUDA driver code residency is
+    /// captured in the pre-weight memory sample.
+    pub fn preload_tp2_modules_with_prefill(device: Device<'a>, package: &Path,
+        rows: usize, geometry: ExpertGeometry, selection: RtxSelectionPolicy, prefill: Exl3Prefill)
+        -> Result<Vec<Exl3Modules<'a>>> {
         let policy = Exl3RowPolicy::for_geometry(geometry);
         ensure!(geometry.intermediate % 2 == 0, "EXL3 TP2 intermediate is odd");
         validate_shard_package(package, rows, policy, selection, geometry, u64::from(geometry.intermediate / 2),
-            Exl3Prefill::A16)?;
-        Self::preload_selected_modules(device, package, rows, policy, selection, Self::input_format_for(geometry))
+            prefill)?;
+        Self::preload_selected_modules(device, package, rows, policy, selection, Self::input_format_for(geometry),
+            prefill)
     }
 
-    fn preload_selected_modules(device: Device<'a>, package: &Path, rows: usize,
-        policy: Exl3RowPolicy, selection: RtxSelectionPolicy, format: Exl3InputFormat) -> Result<Vec<Exl3Modules<'a>>> {
-        device.run(|| selected_directories(package, rows, policy, selection, Exl3Prefill::A16)?.iter().map(|path| {
+    pub(super) fn preload_selected_modules(device: Device<'a>, package: &Path, rows: usize,
+        policy: Exl3RowPolicy, selection: RtxSelectionPolicy, format: Exl3InputFormat, prefill: Exl3Prefill)
+        -> Result<Vec<Exl3Modules<'a>>> {
+        device.run(|| selected_directories(package, rows, policy, selection, prefill)?.iter().map(|path| {
             // SAFETY: sealed modules remain retained until their execution owners retire.
             unsafe { Exl3Modules::load(device.library, path, format) }
         }).collect())
@@ -723,9 +734,43 @@ impl<'a> Exl3Tp2<'a> {
     pub fn preload_whole_modules(device: Device<'a>, package: &Path,
         rows: usize, geometry: ExpertGeometry, selection: RtxSelectionPolicy)
         -> Result<Vec<Exl3Modules<'a>>> {
+        Self::preload_whole_modules_with_prefill(device, package, rows, geometry, selection, Exl3Prefill::A16)
+    }
+
+    /// Preload whole-rank routed-expert capacity modules for the resolved `prefill` mode
+    /// (`A16` or `A8`) inside `PreWeight` so their CUDA driver code residency is
+    /// captured in the pre-weight memory sample.
+    pub fn preload_whole_modules_with_prefill(device: Device<'a>, package: &Path,
+        rows: usize, geometry: ExpertGeometry, selection: RtxSelectionPolicy, prefill: Exl3Prefill)
+        -> Result<Vec<Exl3Modules<'a>>> {
         let policy = Exl3RowPolicy::for_geometry(geometry);
-        validate_whole_package(package, rows, policy, selection, geometry, Exl3Prefill::A16)?;
-        Self::preload_selected_modules(device, package, rows, policy, selection, Self::input_format_for(geometry))
+        validate_whole_package(package, rows, policy, selection, geometry, prefill)?;
+        Self::preload_selected_modules(device, package, rows, policy, selection, Self::input_format_for(geometry),
+            prefill)
+    }
+
+    /// Narrow a preloaded module list (for instance preloaded for local-fallback max rows
+    /// and then bound at a narrower hybrid row cap) to the exact ordered exports selected
+    /// for `(package, rows, geometry, selection, prefill)`. Fails closed if any required
+    /// export directory is absent.
+    pub fn select_preloaded_modules(
+        mut preloaded: Vec<Exl3Modules<'a>>,
+        package: &Path,
+        rows: usize,
+        geometry: ExpertGeometry,
+        selection: RtxSelectionPolicy,
+        prefill: Exl3Prefill,
+    ) -> Result<Vec<Exl3Modules<'a>>> {
+        let policy = Exl3RowPolicy::for_geometry(geometry);
+        let expected = selected_directories(package, rows, policy, selection, prefill)?;
+        let mut selected = Vec::with_capacity(expected.len());
+        for path in &expected {
+            let pos = preloaded.iter().position(|module| module.directory() == path.as_path()).with_context(|| {
+                format!("preloaded EXL3 module set missing export {}", path.display())
+            })?;
+            selected.push(preloaded.remove(pos));
+        }
+        Ok(selected)
     }
 
     pub fn whole_workspace_bytes(package: &Path, max_rows: usize,
@@ -878,8 +923,6 @@ impl<'a> Exl3Tp2<'a> {
 
     fn initialize_lane_with_serial(&mut self, modules: Option<Vec<Exl3Modules<'a>>>,
         serial: Option<(Rc<Exl3Workspace<'a>>, *mut c_void)>) -> Result<()> {
-        ensure!(modules.is_none() || self.prefill == Exl3Prefill::A16,
-            "preloaded EXL3 modules are the exact exports; an int8 prefill lane loads its own");
         let paths = selected_directories(
             &self.package,
             self.max_rows,
@@ -887,6 +930,17 @@ impl<'a> Exl3Tp2<'a> {
             self.selection,
             self.prefill,
         )?;
+        if let Some(preloaded) = &modules {
+            ensure!(preloaded.len() == paths.len(), "EXL3 TP2 preload capacity count differs");
+            for (module, expected) in preloaded.iter().zip(&paths) {
+                ensure!(
+                    module.directory() == expected.as_path(),
+                    "preloaded EXL3 module export {} differs from lane export {}",
+                    module.directory().display(),
+                    expected.display(),
+                );
+            }
+        }
         let align = Exl3WorkspaceAlign::for_rtx_geometry(self.geometry);
         self.executions = Some(self.device.own(|| {
             let arena = match &serial {
@@ -1633,6 +1687,33 @@ mod tests {
         assert!(RtxSelectionPolicy::FixedCapacity
             .execution_index(129, 129, usize_caps.iter().copied(), || unreachable!())
             .is_err());
+        Ok(())
+    }
+
+    /// #1096: Qwen4 MoE preloading supports both A16 and A8 routed prefills, hybrid
+    /// row caps (`2752`) are an exact ordered prefix of local-fallback caps (`4096`),
+    /// and `select_preloaded_modules` fails closed when a required export is absent.
+    #[test]
+    fn qwen4_moe_preload_selection_handles_a16_a8_and_narrowing() -> Result<()> {
+        let pkg = Path::new("rtx-tp1");
+        let policy = Exl3RowPolicy::for_geometry(ExpertGeometry::QWEN4_MOE);
+        for prefill in [Exl3Prefill::A16, Exl3Prefill::A8] {
+            let hybrid = selected_directories(pkg, 2752, policy, RtxSelectionPolicy::CanonicalDecode, prefill)?;
+            let local = selected_directories(pkg, 4096, policy, RtxSelectionPolicy::CanonicalDecode, prefill)?;
+            assert!(local.len() > hybrid.len());
+            assert_eq!(&local[..hybrid.len()], hybrid.as_slice());
+            // Decode capacities (<= 128) stay un-suffixed; prefill capacities (>= 256) carry `-a8` under A8.
+            assert_eq!(hybrid[0], pkg.join("m1"));
+            let has_a8 = local.iter().any(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with("-a8")));
+            assert_eq!(has_a8, prefill == Exl3Prefill::A8);
+            assert_eq!(local.last().unwrap(), &pkg.join(if prefill == Exl3Prefill::A8 { "m4096-a8" } else { "m4096" }));
+
+            // Empty preloaded set must fail closed naming the missing export.
+            let err = Exl3Tp2::select_preloaded_modules(
+                Vec::new(), pkg, 2752, ExpertGeometry::QWEN4_MOE, RtxSelectionPolicy::CanonicalDecode, prefill,
+            ).err().expect("empty preload set must fail closed");
+            assert!(err.to_string().contains("missing export"), "{err:#}");
+        }
         Ok(())
     }
 }

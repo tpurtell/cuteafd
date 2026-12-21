@@ -249,6 +249,15 @@ fn validate_moe_coordinator_admission(
     Ok(())
 }
 
+/// Routed EXL3 capacity modules preloaded inside `PreWeight` so their CUDA
+/// driver code residency is captured in the pre-weight sample with zero late
+/// module loads during weight mounting.
+#[derive(Default)]
+pub(super) struct PreloadedExl3<'a> {
+    pub(super) ranks: Vec<Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>>>,
+    pub(super) mtp: Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>>,
+}
+
 impl Opened {
     pub(super) fn load_hybrid<'a>(&'a self, args: &EngineArgs, devices: &[Device<'a>],
         streams: &[*mut std::ffi::c_void], programs: &[&'a Programs<'a>], admitted: &ExpertAdmission)
@@ -260,8 +269,20 @@ impl Opened {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn load_hybrid_with_engram<'a>(&'a self, args: &EngineArgs, devices: &[Device<'a>],
         streams: &[*mut std::ffi::c_void], programs: &[&'a Programs<'a>], admitted: &ExpertAdmission,
-        mut engram_plan: Option<&mut super::engram::RuntimeEngramPlan>,
+        engram_plan: Option<&mut super::engram::RuntimeEngramPlan>,
         engram_outcome: &mut crate::shared::remote_arena_session::SparkEngramAttachOutcome)
+        -> Result<engine::HybridExperts<'a>> {
+        self.load_hybrid_with_engram_and_modules(
+            args, devices, streams, programs, admitted, engram_plan, engram_outcome, PreloadedExl3::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn load_hybrid_with_engram_and_modules<'a>(&'a self, args: &EngineArgs, devices: &[Device<'a>],
+        streams: &[*mut std::ffi::c_void], programs: &[&'a Programs<'a>], admitted: &ExpertAdmission,
+        mut engram_plan: Option<&mut super::engram::RuntimeEngramPlan>,
+        engram_outcome: &mut crate::shared::remote_arena_session::SparkEngramAttachOutcome,
+        mut preloaded: PreloadedExl3<'a>)
         -> Result<engine::HybridExperts<'a>> {
         *engram_outcome = crate::shared::remote_arena_session::SparkEngramAttachOutcome::Inactive;
         if let Some(sources) = &self.moe {
@@ -333,7 +354,10 @@ impl Opened {
                 crate::shared::experts::exl3::execution::Exl3Epilogue::Sum,
                 streams[0], rows * self.cfg.hidden * 4))?)
         } else { None };
-        let local = if layers.is_empty() { None } else if gpus == 1 {
+        let local = if layers.is_empty() {
+            drop(preloaded.ranks);
+            None
+        } else if gpus == 1 {
             let package = whole_package(args, catalog)?;
             if moe { log_prefill(&package); }
             let budget = backend_budget(candidate, 0)?;
@@ -345,11 +369,16 @@ impl Opened {
                     None => Exl3Tp2::load_whole_weights_with_prefill(devices[0], catalog, &package, layers.clone(),
                         rows, budget, RtxSelectionPolicy::CanonicalDecode, prefill)?,
                 };
+                let preloaded_rank = preloaded.ranks.get_mut(0).and_then(Option::take).map(|modules| {
+                    Exl3Tp2::select_preloaded_modules(
+                        modules, &package, rows, geometry, RtxSelectionPolicy::CanonicalDecode, prefill,
+                    )
+                }).transpose()?;
                 Box::new(match &serial {
                     // SAFETY: both family bindings enqueue only on owner zero's stream;
                     // neither target nor MTP graphs can overlap that stream.
                     Some(arena) => unsafe { weights.execution_serial(arena.clone(), streams[0])? },
-                    None => weights.execution()?,
+                    None => weights.execution_with_modules(preloaded_rank)?,
                 })
             } else {
                 let tensors = catalog.fp8().context("Qwen native whole headers")?;
@@ -392,7 +421,17 @@ impl Opened {
                         packages.each_ref().map(|path| path.as_path()), layers.clone(), rows, budgets,
                         RtxSelectionPolicy::CanonicalDecode, prefill)?,
                 };
-                [Box::new(owners[0].execution()?), Box::new(owners[1].execution()?)]
+                let m0 = preloaded.ranks.get_mut(holders[0]).and_then(Option::take).map(|modules| {
+                    Exl3Tp2::select_preloaded_modules(
+                        modules, &packages[0], rows, geometry, RtxSelectionPolicy::CanonicalDecode, prefill,
+                    )
+                }).transpose()?;
+                let m1 = preloaded.ranks.get_mut(holders[1]).and_then(Option::take).map(|modules| {
+                    Exl3Tp2::select_preloaded_modules(
+                        modules, &packages[1], rows, geometry, RtxSelectionPolicy::CanonicalDecode, prefill,
+                    )
+                }).transpose()?;
+                [Box::new(owners[0].execution_with_modules(m0)?), Box::new(owners[1].execution_with_modules(m1)?)]
             } else {
                 let tensors = catalog.fp8().context("Qwen native TP2 headers")?;
                 let directory = args.fp8_package.clone().unwrap_or_else(|| crate::shared::experts::fp8::package_directory(
@@ -428,9 +467,15 @@ impl Opened {
             let weights = rtx::exl3::Exl3Tp2Weights::draft(devices[0], catalog, &package, 0, rows,
                 admitted.draft_budget, None)?;
             ensure!(weights.layers() == [self.cfg.layers], "Qwen4 MoE MTP experts must bind layer {}", self.cfg.layers);
+            let preloaded_mtp = preloaded.mtp.take().map(|modules| {
+                Exl3Tp2::select_preloaded_modules(
+                    modules, &package, rows, geometry, RtxSelectionPolicy::CanonicalDecode,
+                    crate::shared::experts::exl3::execution::Exl3Prefill::A16,
+                )
+            }).transpose()?;
             use cuteafd_loader_plan::plan::family::Family;
             Some(engine::MtpExperts::Whole(rtx::pair::Whole::with_combine(&self.library, devices[0].id,
-                Box::new(weights.execution()?), self.cfg.hidden, rows,
+                Box::new(weights.execution_with_modules(preloaded_mtp)?), self.cfg.hidden, rows,
                 cuteafd_loader_qwen4::plan::families::qwen4_moe::QWEN4_MOE.whole_expert_combine())?))
         } else if let Some(serial) = serial {
             let package = whole_package(args, catalog)?;
@@ -737,6 +782,7 @@ impl Opened {
         streams: &[*mut std::ffi::c_void],
         rtx_preflight: &[super::fitq2_startup::Fitq2RtxRoutedPreflight],
         spark_admission: Option<super::fitq2_startup::Fitq2SparkAdmissionPlan>,
+        mut preloaded_rtx: Vec<Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>>>,
     ) -> Result<engine::HybridExperts<'a>> {
         fitq2
             .staging
@@ -794,7 +840,8 @@ impl Opened {
                     rtx_preflight[0].workspace,
                     rtx_preflight[0].required_budget_bytes,
                 )?;
-                let backend: Box<dyn RtxExpertLayer + 'a> = Box::new(weights.execution()?);
+                let preloaded_rank = preloaded_rtx.get_mut(0).and_then(Option::take);
+                let backend: Box<dyn RtxExpertLayer + 'a> = Box::new(weights.execution_with_modules(preloaded_rank)?);
                 use cuteafd_loader_plan::plan::family::Family;
                 let combine =
                     cuteafd_loader_qwen4::plan::families::qwen4_moe::QWEN4_MOE.whole_expert_combine();
@@ -829,7 +876,8 @@ impl Opened {
                         rtx_preflight[rank].workspace,
                         rtx_preflight[rank].required_budget_bytes,
                     )?;
-                    owners.push(Box::new(weights.execution()?));
+                    let preloaded_rank = preloaded_rtx.get_mut(rank).and_then(Option::take);
+                    owners.push(Box::new(weights.execution_with_modules(preloaded_rank)?));
                 }
                 let [r0, r1]: [Box<dyn RtxExpertLayer + 'a>; 2] = owners
                     .try_into()

@@ -683,25 +683,33 @@ pub(crate) fn qwen4_moe_bms_rank_owners(
 
 /// Peak simultaneous CUDA stream handles one coordinator rank holds, from the stream
 /// owners startup creates on that device. Load: the rank stream (`load_moe_owners`),
-/// the PLE stream on the PLE owner only, and the push consumer's `COPY_STREAMS` (4)
-/// copy streams per receiving device. Ready: the rank stream, the PLE stream on its owner,
-/// two retained-upload streams and one `PrefixCopies` stream per attention owner, and the
-/// host tier's `CudaCopyEngine` (two transfer + probe stream pairs) when it is enabled.
+/// plus under `MountMode::PushGroup` the dense-upload stream (`shared/coordinator-dense-upload`)
+/// and the push consumer's `COPY_STREAMS` (4) copy streams per receiving device (`PleTable`
+/// loads only after the push groups commit). Draft load: when external DFlash2 loads on
+/// rank 0 from a push-namespace snapshot (`load_alone`), its `COPY_STREAMS` (4) streams
+/// coexist with the rank stream, optional PLE stream, and two retained-upload streams
+/// (`7 + ple` live streams, even if the target checkpoint itself used `DirectMount` and
+/// host prefix caching is disabled). Ready: the rank stream, the PLE stream on its owner,
+/// two retained-upload streams and one `PrefixCopies` stream per attention owner, and
+/// the host tier's `CudaCopyEngine` (two transfer + probe stream pairs) when it is enabled.
 /// The 2-RTX `HopLink` and `PeerExchange` reuse the rank streams and create none.
-pub(crate) fn rank_stream_peak_with_prefix(
+pub(crate) fn rank_stream_peak_with_prefix_and_draft(
     mount: MountMode,
     ple_here: bool,
     prefix_enabled: bool,
     host_cache: bool,
+    draft_push: bool,
 ) -> u64 {
     let ple = u64::from(ple_here);
-    let load = 1 + ple + match mount { MountMode::PushGroup => 4, MountMode::DirectMount => 0 };
+    let load = 1 + match mount { MountMode::PushGroup => 1 + 4, MountMode::DirectMount => 0 };
+    let draft_load = if draft_push { 1 + ple + 2 + 4 } else { 0 };
     let ready = 1 + ple + 2 + u64::from(prefix_enabled) + if host_cache { 2 * 2 } else { 0 };
-    load.max(ready)
+    load.max(draft_load).max(ready)
 }
 
+#[cfg(test)]
 fn rank_stream_peak(mount: MountMode, ple_here: bool, host_cache: bool) -> u64 {
-    rank_stream_peak_with_prefix(mount, ple_here, true, host_cache)
+    rank_stream_peak_with_prefix_and_draft(mount, ple_here, true, host_cache, false)
 }
 
 /// A page map grows with the pool above the step allocator's buffer minimum.
@@ -1434,6 +1442,9 @@ pub struct MoeDrafter {
     host_bytes: u64,
     // Not a second allocation. The existing target mark owner carries this raw ring.
     warm: Option<(WarmRingLayout, CombinedMarks)>,
+    /// True when the drafter snapshot lives inside a SparkNest push namespace and
+    /// `dflash::load` therefore opens a `PushGroup` (`COPY_STREAMS = 4`) on rank 0.
+    push_mount: bool,
 }
 
 impl MoeDrafter {
@@ -1510,8 +1521,22 @@ impl MoeDrafter {
         let arena = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(Self::ARENA,
             gqa_arena_requests(draft, representation, 0, 1)?)?;
         let warm = marks.map(|marks| Ok::<_, anyhow::Error>((WarmRingLayout::new(draft, kv_cache)?, marks))).transpose()?;
+        let push_mount = match config.snapshot() {
+            Some(snapshot) => cuteafd_loader_placement::push_load::required_namespace(
+                snapshot,
+                cuteafd_loader_placement::push_load::namespace(snapshot),
+            )
+            .map(|selected| selected.is_some())
+            .with_context(|| format!("discovering Qwen4 DFlash2 storage namespace {}", snapshot.display()))?,
+            None => false,
+        };
         Ok(Self { arena, resident, scratch, context_slots: capacity.context_slots,
-            sequences: capacity.max_batch_sequences, block: draft.block, pinned_host, host_bytes, warm })
+            sequences: capacity.max_batch_sequences, block: draft.block, pinned_host, host_bytes, warm, push_mount })
+    }
+
+    /// True when loading this drafter snapshot opens a SparkNest push group on rank 0.
+    pub fn push_mount(&self) -> bool {
+        self.push_mount
     }
 
     /// The drafter's own config against the target; admission and serving refuse the same drafters.
@@ -2356,8 +2381,13 @@ impl<'a> QwenMoe<'a> {
             }
             // Driver stream slabs of each rank's own live streams (PLE only on its owner).
             for rank in 0..s.rtx {
-                let peak = rank_stream_peak(s.mount_mode, ple_layer.is_some_and(|layer| owners[layer] == rank),
-                    host_cache);
+                let peak = rank_stream_peak_with_prefix_and_draft(
+                    s.mount_mode,
+                    ple_layer.is_some_and(|layer| owners[layer] == rank),
+                    true,
+                    host_cache,
+                    rank == 0 && self.drafter.as_ref().is_some_and(MoeDrafter::push_mount),
+                );
                 let bytes = cuda_stream_slab_bytes(peak)?;
                 c.components.push(Component {
                     activation: act.clone(),
@@ -7750,6 +7780,80 @@ pub mod tests {
                 a.group == cuteafd_core::RHT128_SIGN_TABLES_OWNER || a.group == "shared/rht128-upload"));
             let selected = model.selected_programs(&fp8, &expert, kit_core, 0)?;
             assert!(!selected.names.iter().any(|n| n.contains("i4m") || n.contains("bms_seal")));
+        }
+        Ok(())
+    }
+
+    /// #1096: driver stream slabs track exact peak live streams across DirectMount vs
+    /// PushGroup (`1` rank + `1` dense-upload + `4` push-copy = `6` -> `4 MiB` even on
+    /// non-PLE ranks with `host_cache=false`), plus rank-0 external DFlash2 push
+    /// (`1 + ple + 2 + 4 = 7..8` -> `4 MiB`) when a DirectMount target mounts a pushed drafter.
+    #[test]
+    fn driver_stream_slabs_cover_push_group_direct_mount_and_pushed_dflash2() -> Result<()> {
+        const TWO_MIB: u64 = 2 << 20;
+        const FOUR_MIB: u64 = 4 << 20;
+
+        // Pure stream-peak & slab table checks across all combinations.
+        assert_eq!(rank_stream_peak_with_prefix_and_draft(MountMode::PushGroup, false, true, false, false), 6);
+        assert_eq!(cuda_stream_slab_bytes(6)?, FOUR_MIB);
+        assert_eq!(rank_stream_peak_with_prefix_and_draft(MountMode::PushGroup, false, false, false, false), 6);
+        assert_eq!(rank_stream_peak_with_prefix_and_draft(MountMode::PushGroup, true, true, false, false), 6);
+        assert_eq!(rank_stream_peak_with_prefix_and_draft(MountMode::PushGroup, true, true, true, false), 9);
+        assert_eq!(cuda_stream_slab_bytes(9)?, FOUR_MIB);
+
+        assert_eq!(rank_stream_peak_with_prefix_and_draft(MountMode::DirectMount, false, false, false, false), 3);
+        assert_eq!(cuda_stream_slab_bytes(3)?, TWO_MIB);
+        assert_eq!(rank_stream_peak_with_prefix_and_draft(MountMode::DirectMount, false, true, false, false), 4);
+        assert_eq!(rank_stream_peak_with_prefix_and_draft(MountMode::DirectMount, true, true, false, false), 5);
+        assert_eq!(cuda_stream_slab_bytes(5)?, TWO_MIB);
+        assert_eq!(rank_stream_peak_with_prefix_and_draft(MountMode::DirectMount, false, true, true, false), 8);
+        assert_eq!(rank_stream_peak_with_prefix_and_draft(MountMode::DirectMount, true, true, true, false), 9);
+        assert_eq!(cuda_stream_slab_bytes(8)?, FOUR_MIB);
+
+        // External DFlash2 pushed via `load_alone` raises rank 0 to 7/8 streams (4 MiB)
+        // even on DirectMount with host_cache=false.
+        assert_eq!(rank_stream_peak_with_prefix_and_draft(MountMode::DirectMount, false, true, false, true), 7);
+        assert_eq!(rank_stream_peak_with_prefix_and_draft(MountMode::DirectMount, true, true, false, true), 8);
+        assert_eq!(cuda_stream_slab_bytes(7)?, FOUR_MIB);
+
+        // End-to-end QwenMoe admission check across 1x/2x RTX, DirectMount vs PushGroup,
+        // host_cache off vs on, and direct vs pushed external DFlash2.
+        let (_dir, expert, core, model) = fixture()?;
+        let slab_bytes = |solved: &ResolvedPlan, rank: usize| -> u64 {
+            solved.facts.allowances.iter()
+                .find(|a| a.location == Location::coordinator(rank as u8)
+                    && a.source.starts_with(&format!("qwen4moe/driver-stream-slabs/gpu{rank} ")))
+                .unwrap_or_else(|| panic!("missing stream slab allowance on gpu{rank}"))
+                .bytes
+        };
+
+        for rtx in [1usize, 2] {
+            let mut push_no_host = text(rtx, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
+            push_no_host.mount_mode = MountMode::PushGroup;
+            push_no_host.host_cache_bytes = Some(0);
+            let solved_push = recipe(&model, &push_no_host, sampled_budgets(&push_no_host), &expert, &core)?.admit()?;
+            for rank in 0..rtx {
+                assert_eq!(slab_bytes(&solved_push, rank), FOUR_MIB, "PushGroup rtx={rtx} rank={rank}");
+            }
+
+            let mut direct_no_host = text(rtx, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
+            direct_no_host.mount_mode = MountMode::DirectMount;
+            direct_no_host.host_cache_bytes = Some(0);
+            let solved_direct = recipe(&model, &direct_no_host, sampled_budgets(&direct_no_host), &expert, &core)?.admit()?;
+            for rank in 0..rtx {
+                assert_eq!(slab_bytes(&solved_direct, rank), TWO_MIB, "DirectMount no-host rtx={rtx} rank={rank}");
+            }
+
+            // DirectMount + host_cache=0 + pushed DFlash2 charges 4 MiB on rank 0 only.
+            let mut pushed_drafter = b15_test_drafter(&model, &direct_no_host)?;
+            pushed_drafter.push_mount = true;
+            let solved_draft = recipe(&model, &direct_no_host, sampled_budgets(&direct_no_host), &expert, &core)?
+                .with_drafter(pushed_drafter)?
+                .admit()?;
+            assert_eq!(slab_bytes(&solved_draft, 0), FOUR_MIB, "DirectMount + pushed DFlash2 rtx={rtx} rank=0");
+            if rtx == 2 {
+                assert_eq!(slab_bytes(&solved_draft, 1), TWO_MIB, "DirectMount + pushed DFlash2 rtx=2 rank=1");
+            }
         }
         Ok(())
     }

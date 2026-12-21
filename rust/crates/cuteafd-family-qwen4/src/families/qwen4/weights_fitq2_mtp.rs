@@ -98,6 +98,23 @@ impl<'a> DraftExecution<'a> {
         self.workspace
     }
 
+    /// Preload this MTP stage's whole-rank EXL3 modules on `device` inside `PreWeight`
+    /// so their CUDA driver code residency is captured in the pre-weight memory sample.
+    pub fn preload_modules<'b>(
+        &self,
+        device: Device<'b>,
+    ) -> Result<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'b>>> {
+        crate::shared::experts::rtx::exl3::fitq2::preload_fitq2_modules(
+            device,
+            ExpertGeometry::QWEN4_MOE,
+            &self.package,
+            1,
+            self.workspace.rows,
+            self.workspace.policy,
+            self.plan.routed.tile_order,
+        )
+    }
+
     pub fn placement(
         &self,
         cfg: &Qwen4Config,
@@ -193,6 +210,18 @@ impl<'a> MountedDraft<'a> {
         entry: Device<'a>,
         rows: usize,
     ) -> Result<()> {
+        self.install_with_modules(model, hybrid, entry, rows, None)
+    }
+
+    /// [`Self::install`] consuming EXL3 modules preloaded during `PreWeight`.
+    pub fn install_with_modules(
+        self,
+        model: &mut Qwen4Weights<'a>,
+        hybrid: &mut HybridExperts<'a>,
+        entry: Device<'a>,
+        rows: usize,
+        modules: Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>>,
+    ) -> Result<()> {
         use cuteafd_loader_plan::plan::family::Family;
         use cuteafd_loader_qwen4::plan::families::qwen4_moe::QWEN4_MOE;
         ensure!(
@@ -212,7 +241,7 @@ impl<'a> MountedDraft<'a> {
             Whole::with_combine(
                 entry.library,
                 entry.id,
-                Box::new(self.experts.execution()?),
+                Box::new(self.experts.execution_with_modules(modules)?),
                 hidden,
                 rows,
                 QWEN4_MOE.whole_expert_combine(),

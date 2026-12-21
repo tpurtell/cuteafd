@@ -1763,6 +1763,11 @@ impl<'a> Exl3Modules<'a> {
         self.owner.sealed.as_ref().map(|_| self.owner.directory.as_path())
     }
 
+    /// Export directory these modules were loaded from (exact `m<cap>` or `m<cap>-a8`).
+    pub fn directory(&self) -> &Path {
+        self.owner.directory.as_path()
+    }
+
     /// An authenticated export: the manifest, trellis LUT and route manifest
     /// are parsed from verified bytes, and the core and route modules run the
     /// sealed images, validated against the export's explicit geometry.

@@ -87,6 +87,32 @@ pub fn fitq2_rtx_workspace_requests(
     )
 }
 
+/// Preload every Option-C FITQ 2.0 routed-expert capacity module on `device` inside
+/// `PreWeight` so its CUDA driver code residency is measured in the pre-weight sample
+/// with zero late module loads during weight mounting.
+pub fn preload_fitq2_modules<'a>(
+    device: Device<'a>,
+    geometry: ExpertGeometry,
+    package: &Path,
+    tp: usize,
+    rows: usize,
+    policy: Policy,
+    tile_order: ExpertTileOrder,
+) -> Result<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>> {
+    fitq2_rtx_workspace_requests(geometry, package, tp, rows, policy, tile_order)?;
+    let row_policy = Exl3RowPolicy::for_geometry(geometry);
+    let prefill = Exl3Prefill::from(policy);
+    Exl3Tp2::preload_selected_modules(
+        device,
+        package,
+        rows,
+        row_policy,
+        RtxSelectionPolicy::CanonicalDecode,
+        Exl3Tp2::input_format_for(geometry),
+        prefill,
+    )
+}
+
 fn extract_rtx_layer_ids(
     geometry: ExpertGeometry,
     plans: &[(V41Exl3Layer, RoutedLayerStaging)],

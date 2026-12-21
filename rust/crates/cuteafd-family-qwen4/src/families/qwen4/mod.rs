@@ -472,6 +472,38 @@ pub(super) struct MoeStartupPlan {
     pub devices: Vec<i32>,
 }
 
+/// Pure decision for which routed EXL3 capacity modules `with_moe_engine_media`
+/// preloads inside `RuntimeInventory::measure(..., PreWeight)` so their CUDA driver
+/// code residency is measured in the pre-weight sample with zero late module loads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct MoeExl3PreloadPlan {
+    pub target_rows: Option<usize>,
+    pub mtp_rows: Option<usize>,
+}
+
+impl MoeExl3PreloadPlan {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn resolve(
+        has_exl3_catalog: bool,
+        sparks: usize,
+        onboard: Option<usize>,
+        allow_local_fallback: bool,
+        mtp: bool,
+        mtp_on_sparks: bool,
+        plan_rows: usize,
+        local_fallback_rows: Option<usize>,
+    ) -> Self {
+        if !has_exl3_catalog {
+            return Self { target_rows: None, mtp_rows: None };
+        }
+        let max_rows = local_fallback_rows.map_or(plan_rows, |fb| plan_rows.max(fb));
+        let target_rows = (sparks == 0 || onboard != Some(0) || allow_local_fallback)
+            .then_some(max_rows);
+        let mtp_rows = (mtp && !mtp_on_sparks).then_some(max_rows);
+        Self { target_rows, mtp_rows }
+    }
+}
+
 /// Validate MoE startup options and construct the exact `moe_plan::Shape` without touching CUDA.
 pub(super) fn validate_moe_startup_args(
     args: &EngineArgs,
@@ -2152,17 +2184,59 @@ impl Opened {
                 &self.checkpoint, &cuteafd_loader_io::default_hf_home(), &self.cfg, args.kv_format)?;
             ensure!(warm.identity.target() == target, "warm DFlash2 target changed after preflight");
         }
+        let local_moe_fallback = (allow_local_fallback
+            && plan.shape.sparks > 0
+            && !plan.encoder.as_ref().is_some_and(|e| !e.spark_ranks().is_empty()))
+            .then(|| -> Result<(EngineArgs, MoeStartupPlan)> {
+                let mut local = raw_args.clone();
+                local.engram_peers = raw_args.engram_peers.clone().or_else(|| raw_args.peers.clone());
+                local.peers = None;
+                local.local_experts = true;
+                let mut local_plan = validate_moe_startup_args_for(&local, &self.cfg, mount_mode, mode)?;
+                local_plan.shape.live_core = plan.shape.live_core;
+                local.prefill_rows = usize::try_from(local_plan.prefill.span_rows)?;
+                local.prefill_waves = u8::try_from(local_plan.prefill.waves)?;
+                local.prefill_units = raw_args.prefill_units.map(|_| local_plan.prefill.unit_rows as usize);
+                local.max_context = context_args.max_context;
+                Ok((local, local_plan))
+            })
+            .transpose()?;
+        let local_plan_fallback = local_moe_fallback.as_ref().map(|(_, p)| p.clone());
+        let local_args_fallback = local_moe_fallback.map(|(a, _)| a);
         let draft_programs = draft_config.as_deref().map(MoeDrafter::program_names).unwrap_or_default();
-        // An MC split view (compact #610, fp8-compact #613): its owners price from the dense trellis or
-        // native FP8 programs in this manifest, and every rank loads them (counted as pending code).
+        // An MC split view (compact #610, fp8-compact #613): preload its dense trellis or
+        // native FP8 programs on every rank inside `PreWeight` so their CUDA driver code
+        // residency is captured in the pre-weight sample with zero late module loads.
         let draft_rows = draft_config.as_deref().map(|config|
             moe_plan::draft_head_rows(config.config().block, plan.shape.sequences)).transpose()?;
         let rank_sms = devices.iter().map(|device| device.run(|| self.library.sm_count())).collect::<Result<Vec<_>>>()?;
         let compact = moe_plan::CompactCore::read(&model, &kit.manifest()?,
             args.fitq_prefill.core_prefill(), rank_sms, draft_rows)?;
-        let compact_programs = compact.as_ref().map(|core| core.programs(&self.cfg, &plan.shape)).transpose()?
+        let mut compact_programs = compact.as_ref().map(|core| core.programs(&self.cfg, &plan.shape)).transpose()?
             .unwrap_or_default();
+        if let (Some(core), Some(local_plan)) = (compact.as_ref(), local_plan_fallback.as_ref()) {
+            for name in core.programs(&self.cfg, &local_plan.shape)? {
+                if !compact_programs.contains(&name) {
+                    compact_programs.push(name);
+                }
+            }
+        }
         let compact_family = compact.as_ref().map_or("dense_trellis_k6", moe_plan::CompactCore::program_family);
+        let plan_rows = usize::try_from(plan.prefill.unit_rows)?.max(plan.decode_rows);
+        let fallback_rows = local_plan_fallback
+            .as_ref()
+            .map(|p| Ok::<_, anyhow::Error>(usize::try_from(p.prefill.unit_rows)?.max(p.decode_rows)))
+            .transpose()?;
+        let exl3_preload = MoeExl3PreloadPlan::resolve(
+            self.experts.as_ref().and_then(|c| c.exl3()).is_some(),
+            plan.shape.sparks,
+            plan.shape.onboard,
+            local_plan_fallback.is_some(),
+            plan.mtp,
+            plan.shape.mtp_on_sparks,
+            plan_rows,
+            fallback_rows,
+        );
         let attn_plan = attention_plan(args, plan.mtp)?;
         let mut programs = Vec::with_capacity(devices.len());
         for &device in &devices {
@@ -2176,7 +2250,16 @@ impl Opened {
         for program in &programs {
             program.capacities().require_context(self.cfg.family_id(), args.max_context)?;
             programs::validate_selected(&self.cfg, program, args.max_context, args.kv_format, selected)?;
+            for name in &compact_programs {
+                ensure!(
+                    program.contains(name),
+                    "Qwen4 MoE split-core program {name} missing from manifest"
+                );
+            }
         }
+        let mut preloaded_exl3_ranks: Vec<Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'_>>>> =
+            (0..devices.len()).map(|_| None).collect();
+        let mut preloaded_exl3_mtp: Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'_>>> = None;
         let peer_id = plan.devices.get(1).copied();
         let inventory = crate::shared::inventory::RuntimeInventory::measure(
             &self.library,
@@ -2185,7 +2268,8 @@ impl Opened {
             |id| {
                 let rank = usize::from(peer_id == Some(id));
                 let (loaded, skipped) = programs[rank].load_matching(|name| selected(name)
-                    || rank == 0 && draft_programs.iter().any(|draft| draft == name))?;
+                    || compact_programs.iter().any(|compact| compact == name)
+                    || (rank == 0 && draft_programs.iter().any(|draft| draft == name)))?;
                 tracing::info!(rank, loaded, skipped, "Qwen4 MoE programs loaded");
                 if devices.len() == 2 {
                     self.library.peer_exchange_initialize()?;
@@ -2194,9 +2278,51 @@ impl Opened {
                         self.library.peer_diagnostic_initialize()?;
                     }
                 }
+                if let Some(catalog) = self.experts.as_ref().filter(|c| c.exl3().is_some()) {
+                    use crate::shared::experts::{
+                        exl3::execution::Exl3Prefill,
+                        rtx::{exl3::Exl3Tp2, RtxSelectionPolicy},
+                    };
+                    if let Some(rows) = exl3_preload.target_rows {
+                        let package = cuteafd_loader_placement::placement::rtx_onboard::exl3_rank_package(
+                            catalog, Some(&args.manifest), devices.len(),
+                        )?;
+                        let prefill: Exl3Prefill =
+                            cuteafd_loader_placement::placement::rtx_onboard::exl3_routed_prefill(
+                                catalog, Some(&args.manifest), devices.len(), args.fitq_prefill,
+                            )?.into();
+                        let loaded_exl3 = if devices.len() == 1 {
+                            Exl3Tp2::preload_whole_modules_with_prefill(
+                                devices[rank], &package, rows, cuteafd_core::ExpertGeometry::QWEN4_MOE,
+                                RtxSelectionPolicy::CanonicalDecode, prefill,
+                            )?
+                        } else {
+                            Exl3Tp2::preload_tp2_modules_with_prefill(
+                                devices[rank], &package, rows, cuteafd_core::ExpertGeometry::QWEN4_MOE,
+                                RtxSelectionPolicy::CanonicalDecode, prefill,
+                            )?
+                        };
+                        preloaded_exl3_ranks[rank] = Some(loaded_exl3);
+                    }
+                    if rank == 0 {
+                        if let Some(rows) = exl3_preload.mtp_rows {
+                            let package = cuteafd_loader_placement::placement::rtx_onboard::exl3_rank_package(
+                                catalog, Some(&args.manifest), 1,
+                            )?;
+                            preloaded_exl3_mtp = Some(Exl3Tp2::preload_whole_modules_with_prefill(
+                                devices[0], &package, rows, cuteafd_core::ExpertGeometry::QWEN4_MOE,
+                                RtxSelectionPolicy::CanonicalDecode, Exl3Prefill::A16,
+                            )?);
+                        }
+                    }
+                }
                 Ok(())
             },
         )?;
+        let preloaded_exl3 = hybrid::PreloadedExl3 {
+            ranks: preloaded_exl3_ranks,
+            mtp: preloaded_exl3_mtp,
+        };
 
         // 3. Build host/RTX/Spark budgets and run fail-closed QwenMoe admission BEFORE ANY allocation!
         let (host_total, host_avail) = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?;
@@ -2346,25 +2472,6 @@ impl Opened {
             Default::default()
         };
         let spark_caps: Vec<u64> = budgets[1 + devices.len()..].iter().map(|b| b.physical_bytes).collect();
-        let local_moe_fallback = (allow_local_fallback
-            && plan.shape.sparks > 0
-            && !plan.encoder.as_ref().is_some_and(|e| !e.spark_ranks().is_empty()))
-            .then(|| -> Result<(EngineArgs, MoeStartupPlan)> {
-                let mut local = raw_args.clone();
-                local.engram_peers = raw_args.engram_peers.clone().or_else(|| raw_args.peers.clone());
-                local.peers = None;
-                local.local_experts = true;
-                let mut local_plan = validate_moe_startup_args_for(&local, &self.cfg, mount_mode, mode)?;
-                local_plan.shape.live_core = plan.shape.live_core;
-                local.prefill_rows = usize::try_from(local_plan.prefill.span_rows)?;
-                local.prefill_waves = u8::try_from(local_plan.prefill.waves)?;
-                local.prefill_units = raw_args.prefill_units.map(|_| local_plan.prefill.unit_rows as usize);
-                local.max_context = context_args.max_context;
-                Ok((local, local_plan))
-            })
-            .transpose()?;
-        let local_plan_fallback = local_moe_fallback.as_ref().map(|(_, p)| p.clone());
-        let local_args_fallback = local_moe_fallback.map(|(a, _)| a);
         let mc_experts = |catalog: &cuteafd_loader_placement::OfficialV41Catalog, args: &EngineArgs, shape: &moe_plan::Shape,
             request: cuteafd_loader_placement::plan::fitq_prefill::Request| -> Result<moe_plan::Exl3Experts> {
             moe_plan::Exl3Experts::read(catalog, Some(&args.manifest), self.cfg.layers, devices.len(),
@@ -2588,7 +2695,7 @@ impl Opened {
         let was_spark_engram = engram_plan.is_spark();
         let MoeLoadedOwners { streams, embedding, model_weights, ple, hybrid, _loader } =
             self.load_moe_owners(args, &plan, push_policy, media, &devices, &programs,
-                &mut exec, spark_sessions.as_deref(), &mut engram_plan)?;
+                &mut exec, spark_sessions.as_deref(), &mut engram_plan, preloaded_exl3)?;
         if was_spark_engram && !engram_plan.is_spark() {
             if let Some(local_solved) = local_solved_fallback.take() {
                 solved = local_solved;
@@ -2713,7 +2820,8 @@ impl Opened {
         programs: &'a [cuteafd_ffi::programs::Programs<'a>],
         exec: &mut cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::MoeExecution,
         spark_sessions: Option<&[u64]>,
-        engram_plan: &mut engram::RuntimeEngramPlan)
+        engram_plan: &mut engram::RuntimeEngramPlan,
+        preloaded_exl3: hybrid::PreloadedExl3<'a>)
         -> Result<MoeLoadedOwners<'a>> {
         use crate::shared::{
             experts::rtx::push::{CoordinatorPush, PushPolicy},
@@ -2852,7 +2960,7 @@ impl Opened {
         let raw_streams: Vec<_> = streams.iter().map(|s| s.raw).collect();
         let program_refs: Vec<_> = programs.iter().collect();
         let mut engram_outcome = crate::shared::remote_arena_session::SparkEngramAttachOutcome::Inactive;
-        let hybrid = self.load_hybrid_with_engram(
+        let hybrid = self.load_hybrid_with_engram_and_modules(
             args,
             devices,
             &raw_streams,
@@ -2860,6 +2968,7 @@ impl Opened {
             &admitted_experts,
             Some(engram_plan),
             &mut engram_outcome,
+            preloaded_exl3,
         )?;
         let engram_row_bytes = engram_plan.row_bytes as u64;
         let spark_session = engram::resolve_live_engram_outcome(
@@ -3135,7 +3244,22 @@ impl Opened {
                     "Qwen4 MoE native FITQ 2.0 rank {rank} missing compact-core stage program {stage_name}"
                 );
             }
+            for dense_name in &live_fitq2.bank.dense_core_programs {
+                ensure!(
+                    program.contains(dense_name),
+                    "Qwen4 MoE native FITQ 2.0 rank {rank} missing dense-core program {dense_name}"
+                );
+            }
         }
+        // Preflight RTX routed packages BEFORE `PreWeight` (pure manifest validation, zero GPU
+        // allocations) so routed EXL3 capacity modules and dense-core trellis programs preload
+        // inside `PreWeight` and are measured in the pre-weight sample with zero late module loads.
+        let rtx_preflight = fitq2_startup::preflight_admitted_rtx(
+            &live_fitq2, &table, &args.manifest, &device_ids,
+        )?;
+        let mut preloaded_rtx_exl3: Vec<Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'_>>>> =
+            (0..devices.len()).map(|_| None).collect();
+        let mut preloaded_mtp_exl3: Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'_>>> = None;
         let peer_id = device_ids.get(1).copied();
         let inventory = crate::shared::inventory::RuntimeInventory::measure(
             &self.library,
@@ -3144,7 +3268,9 @@ impl Opened {
             |id| {
                 let rank = usize::from(peer_id == Some(id));
                 let (loaded, skipped) = programs[rank].load_matching(|name| {
-                    selected(rank, name) || rank == 0 && draft_programs.iter().any(|p| p == name)
+                    selected(rank, name)
+                        || live_fitq2.bank.dense_core_programs.iter().any(|p| p == name)
+                        || (rank == 0 && draft_programs.iter().any(|p| p == name))
                 })?;
                 tracing::info!(rank, loaded, skipped, "Qwen4 MoE native FITQ 2.0 programs loaded");
                 if devices.len() == 2 {
@@ -3152,6 +3278,24 @@ impl Opened {
                     self.library.peer_abort_initialize()?;
                     if cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics() {
                         self.library.peer_diagnostic_initialize()?;
+                    }
+                }
+                if let Some(plan) = rtx_preflight.get(rank) {
+                    preloaded_rtx_exl3[rank] = Some(
+                        crate::shared::experts::rtx::exl3::fitq2::preload_fitq2_modules(
+                            devices[rank],
+                            cuteafd_core::ExpertGeometry::QWEN4_MOE,
+                            &plan.package,
+                            live_fitq2.topology.rtx_ranks,
+                            live_fitq2.topology.bound_rows(),
+                            live_fitq2.bank.resolved_prefill.rtx_routed,
+                            live_fitq2.bank.tile_order,
+                        )?,
+                    );
+                }
+                if rank == 0 {
+                    if let Some(draft) = draft {
+                        preloaded_mtp_exl3 = Some(draft.preload_modules(devices[0])?);
                     }
                 }
                 Ok(())
@@ -3273,9 +3417,6 @@ impl Opened {
             host_draft,
         )?;
 
-        let rtx_preflight = fitq2_startup::preflight_admitted_rtx(
-            &live_fitq2, &table, &args.manifest, &device_ids,
-        )?;
         let spark_admission = if live_fitq2.topology.has_spark_layers() {
             let admission = fitq2_startup::plan_fitq2_spark_admissions(
                 &live_fitq2.view,
@@ -3477,10 +3618,11 @@ impl Opened {
             &raw_streams,
             &rtx_preflight,
             spark_admission,
+            preloaded_rtx_exl3,
         )?;
         if let Some(draft) = draft {
-            draft.mount(devices[0], raw_streams[0])?.install(
-                &mut mounted.model_weights, &mut hybrid, devices[0], draft_rows,
+            draft.mount(devices[0], raw_streams[0])?.install_with_modules(
+                &mut mounted.model_weights, &mut hybrid, devices[0], draft_rows, preloaded_mtp_exl3,
             )?;
         }
         let ple = match self
@@ -4821,5 +4963,86 @@ mod head_split_launch_tests {
         let (launch, fallback) = head_split_launch(false, raw.clone(), Some(raw.clone()));
         assert!(launch.peers.is_some() && fallback.is_some());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod preweight_exl3_preload_tests {
+    use super::MoeExl3PreloadPlan;
+
+    #[test]
+    fn moe_exl3_preload_plan_covers_fp8_mc_hybrid_fallback_and_mtp() {
+        // Non-EXL3 (FP8) never preloads EXL3 modules.
+        assert_eq!(
+            MoeExl3PreloadPlan::resolve(false, 0, Some(40), false, true, false, 4096, None),
+            MoeExl3PreloadPlan { target_rows: None, mtp_rows: None },
+        );
+        // 1x/2x RTX local MC EXL3 without MTP preloads target up to plan_rows.
+        assert_eq!(
+            MoeExl3PreloadPlan::resolve(true, 0, Some(40), false, false, false, 4096, None),
+            MoeExl3PreloadPlan { target_rows: Some(4096), mtp_rows: None },
+        );
+        // 1x/2x RTX local MC EXL3 with MTP preloads both target and rank-0 Whole MTP.
+        assert_eq!(
+            MoeExl3PreloadPlan::resolve(true, 0, Some(40), false, true, false, 4096, None),
+            MoeExl3PreloadPlan { target_rows: Some(4096), mtp_rows: Some(4096) },
+        );
+        // Hybrid Sparks with explicit onboard=0 and no local fallback skips target EXL3 preload.
+        assert_eq!(
+            MoeExl3PreloadPlan::resolve(true, 2, Some(0), false, false, false, 2752, None),
+            MoeExl3PreloadPlan { target_rows: None, mtp_rows: None },
+        );
+        // Hybrid Sparks with onboard=0 and local RTX MTP still preloads MTP on rank 0.
+        assert_eq!(
+            MoeExl3PreloadPlan::resolve(true, 2, Some(0), false, true, false, 2752, None),
+            MoeExl3PreloadPlan { target_rows: None, mtp_rows: Some(2752) },
+        );
+        // Hybrid Sparks with local fallback widens preload rows to max(plan_rows, fallback_rows).
+        assert_eq!(
+            MoeExl3PreloadPlan::resolve(true, 2, Some(0), true, false, false, 2752, Some(4096)),
+            MoeExl3PreloadPlan { target_rows: Some(4096), mtp_rows: None },
+        );
+        // Hybrid Sparks with auto-onboard (None) preloads target at widened fallback cap.
+        assert_eq!(
+            MoeExl3PreloadPlan::resolve(true, 4, None, true, true, false, 2752, Some(4096)),
+            MoeExl3PreloadPlan { target_rows: Some(4096), mtp_rows: Some(4096) },
+        );
+        // MTP placed on Sparks never preloads RTX MTP modules.
+        assert_eq!(
+            MoeExl3PreloadPlan::resolve(true, 2, None, false, true, true, 2752, None),
+            MoeExl3PreloadPlan { target_rows: Some(2752), mtp_rows: None },
+        );
+    }
+
+    /// #1096: both MC (`with_moe_engine_media`) and native FITQ 2.0 (`with_fitq2_moe_engine_media`)
+    /// must preload compact/dense-core programs and routed EXL3 capacity modules inside
+    /// `RuntimeInventory::measure(..., PreWeight)` BEFORE admission so their driver code residency
+    /// is measured in the pre-weight sample with zero late module loads during weight mounting.
+    #[test]
+    fn moe_and_fitq2_startup_preload_compact_programs_and_exl3_inside_preweight() {
+        let src = include_str!("mod.rs");
+        let (_, moe_rest) = src.split_once("\n    fn with_moe_engine_media<T>(").expect("with_moe_engine_media");
+        let (moe_body, _) = moe_rest.split_once("\n    fn load_moe_owners<'a>(").expect("load_moe_owners");
+        let moe_measure = moe_body.find("InventoryPhase::PreWeight").expect("moe PreWeight");
+        let moe_admit = moe_body.find("recipe.admit()?").expect("moe admit");
+        let moe_preweight = &moe_body[moe_measure..moe_admit];
+        assert!(moe_preweight.contains("compact_programs.iter().any("), "MC compact programs must preload in PreWeight");
+        assert!(moe_preweight.contains("Exl3Tp2::preload_whole_modules_with_prefill("), "1x RTX / MTP EXL3 must preload in PreWeight");
+        assert!(moe_preweight.contains("Exl3Tp2::preload_tp2_modules_with_prefill("), "2x RTX TP2 EXL3 must preload in PreWeight");
+
+        let (_, fitq2_rest) = src.split_once("\n    fn with_fitq2_moe_engine_media<T>(").expect("with_fitq2_moe_engine_media");
+        let fitq2_measure = fitq2_rest.find("InventoryPhase::PreWeight").expect("fitq2 PreWeight");
+        let fitq2_admit = fitq2_rest.find("admit_fitq2_live_memory(").expect("fitq2 admit");
+        let fitq2_preweight = &fitq2_rest[fitq2_measure..fitq2_admit];
+        assert!(fitq2_preweight.contains("live_fitq2.bank.dense_core_programs.iter().any("), "FITQ2 dense_core_programs must preload in PreWeight");
+        assert!(fitq2_preweight.contains("preload_fitq2_modules("), "FITQ2 RTX routed EXL3 must preload in PreWeight");
+        assert!(fitq2_preweight.contains("draft.preload_modules("), "FITQ2 MTP EXL3 must preload in PreWeight");
+
+        let hybrid_src = include_str!("hybrid.rs");
+        assert!(!hybrid_src.contains(".execution()?"), "hybrid.rs must consume preloaded EXL3 modules via execution_with_modules");
+        assert!(hybrid_src.contains("select_preloaded_modules("), "hybrid.rs must validate/narrow preloaded EXL3 modules");
+
+        let mtp_src = include_str!("weights_fitq2_mtp.rs");
+        assert!(!mtp_src.contains("self.experts.execution()?"), "weights_fitq2_mtp.rs must consume preloaded EXL3 modules via execution_with_modules");
     }
 }

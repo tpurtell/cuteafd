@@ -73,6 +73,10 @@ impl ParsedDrafter {
         &self.config
     }
 
+    pub fn snapshot(&self) -> Option<&Path> {
+        self.snapshot.as_deref()
+    }
+
     /// An already parsed launch descriptor cannot be reused for another snapshot.
     pub fn require_snapshot(&self, snapshot: &Path) -> Result<()> {
         ensure!(
