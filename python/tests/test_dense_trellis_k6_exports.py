@@ -596,7 +596,7 @@ def test_fitq2_native_input_separates_order_and_fails_closed_without_sparkinfer_
                     output_dtype=output_dtype, groups=groups, live_rows=live_rows)
 
     sys.modules["b12x.integration.cuteafd.trellis_transform"].compile_trellis_input_aot = legacy_compile_trellis_input_aot
-    for family in ("glmf", "qwen4moe", "nemochonk"):
+    for family in ("glmf", "qwen4moe", "nemochonk", "glimmer"):
         with pytest.raises(ValueError, match="fitq2_order"):
             module["programs"](families=(family,), input_dtype="bf16")
     # Non-FITQ families do not need `fitq2_order` and continue to export cleanly.
@@ -1633,14 +1633,21 @@ def test_muse_glimmer_fitq2_dense_k6_shapes_and_zero_collateral_drift(monkeypatc
     policies = plain["row_policies"](("glimmer",))
     assert len(policies) == 10
     progs = plain["programs"](families=("glimmer",), input_dtype="bf16")
-    names = {p[0] for p in progs}
+    by_name = {p[0]: p for p in progs}
+    names = set(by_name)
     assert len(names) == len(progs)
     for policy in policies:
         assert policy["codebook"] == "fitq_q4k6"
         assert "bits" not in policy  # K6 omits default bits key
         assert "fused_program" not in policy
         assert policy["native_program"] in names
+        expected_input = f"trellis_input_k{policy['input_features']}_bf16_fitq2"
+        assert policy["native_input"] == expected_input
         assert policy["native_input"] in names
+        in_op, in_params, in_compile = by_name[expected_input][1:]
+        assert in_op == "trellis_input" and in_params["fitq2_order"] is True
+        assert in_params["features"] == policy["input_features"] and in_params["output_dtype"] == "bf16"
+        assert in_compile() == in_params
         assert policy["output_program"] in names
         assert policy["a8_program"] in names
         assert len(f"dense_trellis_k6_{policy['native_program']}".encode("utf-8")) < 128
@@ -1671,4 +1678,41 @@ def test_muse_glimmer_fitq2_dense_k6_shapes_and_zero_collateral_drift(monkeypatc
     combo_policies = plain["row_policies"]((*existing, "glimmer"))
     base_by_name = {p[0]: p[:3] for p in base_progs}
     assert {p[0]: p[:3] for p in combo_progs if p[0] in base_by_name} == base_by_name
-    assert combo_policies[:len(base_policies)] == base_policies
+    assert [p for p in combo_policies if not p["shape"].startswith("glimmer_")] == base_policies
+
+
+def test_muse_glimmer_rust_a8_rows_and_shapes_match_exporter(monkeypatch):
+    """Guard against drift between `export_b12x_dense_trellis_k6_aot.py` and Rust admission/tests
+    (`FITQ_A8_COMPILED_ROWS` and `GLIMMER_EXPORT_SHAPES`)."""
+    import re
+
+    plain = _fitq_exporter(monkeypatch, True, fused=True, a8=True, q4k6=True)
+
+    admission_rs = (
+        ROOT / "rust/crates/cuteafd-loader-muse-glimmer/src/plan/admission.rs"
+    ).read_text(encoding="utf-8")
+    m = re.search(r"pub const FITQ_A8_COMPILED_ROWS:\s*usize\s*=\s*(\d+);", admission_rs)
+    assert m is not None, "FITQ_A8_COMPILED_ROWS missing from Muse-Glimmer admission.rs"
+    assert int(m.group(1)) == plain["FITQ_A8_MAX_ROWS"]
+
+    testing_rs = (
+        ROOT / "rust/crates/cuteafd-loader-muse-glimmer/src/families/muse_glimmer/testing.rs"
+    ).read_text(encoding="utf-8")
+    block = re.search(
+        r"pub const GLIMMER_EXPORT_SHAPES:\s*&\[\(&str,\s*usize,\s*usize,\s*usize,\s*&str\)\]\s*=\s*&\[(.*?)\];",
+        testing_rs,
+        re.DOTALL,
+    )
+    assert block is not None, "GLIMMER_EXPORT_SHAPES missing from Muse-Glimmer testing.rs"
+    rust_shapes = [
+        (name, int(k), int(n), int(side), out_dtype)
+        for name, k, n, side, out_dtype in re.findall(
+            r'\("([^"]+)",\s*(\d+),\s*(\d+),\s*(\d+),\s*"([^"]+)"\)',
+            block.group(1),
+        )
+    ]
+    exporter_shapes = [
+        (name, k, n, side, plain["output_dtype"](k, n, side))
+        for name, k, n, side in plain["GLIMMER_SHAPES"]
+    ]
+    assert rust_shapes == exporter_shapes

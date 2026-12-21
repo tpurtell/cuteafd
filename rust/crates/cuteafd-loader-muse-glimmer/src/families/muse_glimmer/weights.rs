@@ -196,7 +196,15 @@ impl WeightLayout {
         let expected = inventory(cfg);
         let fitq = source.view.as_ref().filter(|view| view.fitq2().is_some());
         let dense = match fitq {
-            Some(view) => fitq2::plan_dense_staging(view, &expected, rank, ranks, split)?,
+            Some(view) => fitq2::plan_dense_staging(view, &expected, rank, ranks, |stem| {
+                // An unsplit TP1 projection has no cross-rank reduction before egress
+                // and uses the side-1 whole program (glimmer_o, glimmer_mlp_down).
+                if ranks == 1 {
+                    split(stem).map(|_| CoreSplit::Whole)
+                } else {
+                    split(stem)
+                }
+            })?,
             None => vec![],
         };
         let mut extents = dense

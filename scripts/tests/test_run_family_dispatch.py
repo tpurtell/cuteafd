@@ -1450,7 +1450,9 @@ def check_exl3_prefill(request):
     # Request::check_checkpoint for the families that take the key: V4.1's MUL1 experts, FITQ ones elsewhere.
     checkpoint = json.loads(os.environ["STUB_CHECKPOINT"])
     codebook = "mul1" if checkpoint.get("model_type") == "deepseek_v41" else "fitq"
-    if request == "int8" and (checkpoint.get("quantization_config") or {}).get("codebook") != codebook:
+    qcfg = checkpoint.get("quantization_config") or {}
+    declared = "fitq" if qcfg.get("quant_method") == "fitq" else qcfg.get("codebook")
+    if request == "int8" and declared != codebook:
         print("Error: test/model: EXL3_PREFILL=int8 needs int8 prefill programs", file=sys.stderr)
         sys.exit(2)
     # Request::from_str: a part given twice, and rtx and sparks apart, are refused.
@@ -3706,6 +3708,47 @@ def test_muse_glimmer_rejects_unsupported_settings(tmp_path, muse_glimmer_config
     )
     assert result.returncode == 2 and error in result.stderr, result.stderr
     assert "serve-muse-glimmer --snapshot" not in result.stderr
+
+
+@pytest.mark.parametrize("fitq,value,expect_ok", [
+    (True, None, True),
+    (True, "auto", True),
+    (True, "exact", True),
+    (True, "int8", True),
+    (True, "core:int8", True),
+    (False, "auto", True),
+    (False, "exact", True),
+    (False, "int8", False),
+])
+def test_muse_glimmer_exl3_prefill_dispatch(tmp_path, muse_glimmer_config, fitq, value, expect_ok):
+    cfg = json.loads(json.dumps(muse_glimmer_config))
+    if fitq:
+        cfg["quantization_config"] = {
+            "quant_method": "fitq",
+            "version": "2.0",
+            "tile_order": "input_major",
+            "manifest": "fitq_manifest.json",
+        }
+    extra = "" if value is None else f"EXL3_PREFILL={value}\n"
+    result = _family_launch_result(
+        tmp_path, cfg, "meta-models/Muse-Glimmer-1.5-30B",
+        f"RTX_GPUS=1\nSPARK_COUNT=0\nVISION=off\n{extra}",
+        extra_args=("--wip", "glimmer-test"),
+        encoder_plan={"placement_supported": True, "fits": True, "spark_ranks": 0,
+                      "encoder_plan_hash": "ab" * 32, "encoder": None},
+    )
+    if not expect_ok:
+        assert result.returncode != 0 and "EXL3_PREFILL=int8 needs int8 prefill programs" in result.stderr, result.stderr
+        assert "serve-muse-glimmer --snapshot" not in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-muse-glimmer --snapshot" in line)
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    if value in (None, "auto"):
+        assert "--exl3-prefill" not in shlex.split(plan), plan
+    else:
+        assert _kv_flag(plan, "--exl3-prefill") == value, plan
+    assert f"CUTEAFD_EXL3_PREFILL={value or 'auto'}" in serve, serve
 
 
 LFM3_FIXTURE_CONFIG = {

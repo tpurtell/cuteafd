@@ -609,6 +609,7 @@ impl<'a> Rank<'a> {
                 self.partial.buffer,
                 h,
                 self.cfg.vocab_size / self.ranks,
+                false,
                 stream,
             )?;
             // SAFETY: same shard and row extent as the head projection.
@@ -638,6 +639,7 @@ impl<'a> Rank<'a> {
                 .tensor(&format!("{prefix}.{name}_layernorm.weight"), h)?,
             norm.ptr,
         )?;
+        let is_prefill = !prefill.is_empty();
         let project = |stem: &str, x, y, k, n| {
             if n == h && self.ranks == 2 {
                 return self.weights.partial(
@@ -647,11 +649,20 @@ impl<'a> Rank<'a> {
                     self.plane(h, 2 * h)?,
                     k,
                     n,
+                    is_prefill,
                     stream,
                 );
             }
-            self.weights
-                .project(&format!("{prefix}.{stem}_proj"), count, x, y, k, n, stream)
+            self.weights.project(
+                &format!("{prefix}.{stem}_proj"),
+                count,
+                x,
+                y,
+                k,
+                n,
+                is_prefill,
+                stream,
+            )
         };
         let start = 3 * h;
         if matches!(key, Key::Attention(_)) {

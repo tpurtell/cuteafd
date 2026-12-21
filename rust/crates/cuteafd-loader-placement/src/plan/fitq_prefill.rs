@@ -226,26 +226,48 @@ impl Request {
     /// ([`dense_int8`]).
     pub fn check_checkpoint(self, snapshot: &std::path::Path, family: &str,
         codebook: Option<cuteafd_loader_io::Exl3Codebook>) -> anyhow::Result<()> {
-        let routed = self.routed();
-        match int8_codebook(family) {
-            _ if routed != Self::Int8 => Ok(()),
-            None => Err(no_int8(&format!("CuteAFD has none for {family}"))),
-            Some(has) => routed.routed_for(codebook, codebook.is_some_and(|book| book.marker_book() == has)).map(drop),
-        }.and_then(|()| match self {
+        let check = if self == Self::Int8 && dense_only_int8(family) {
+            if dense_int8(family, codebook) {
+                Ok(())
+            } else {
+                Err(no_int8(&match codebook {
+                    Some(book) => format!("this {} checkpoint of {family} has no FITQ dense core", book.marker().to_uppercase()),
+                    None => format!("this non-EXL3 checkpoint of {family} has no FITQ dense core"),
+                }))
+            }
+        } else {
+            let routed = self.routed();
+            match int8_codebook(family) {
+                _ if routed != Self::Int8 => Ok(()),
+                None => Err(no_int8(&format!("CuteAFD has none for {family}"))),
+                Some(has) => routed.routed_for(codebook, codebook.is_some_and(|book| book.marker_book() == has)).map(drop),
+            }
+        };
+        check.and_then(|()| match self {
             Self::Parts { core: Mode::Int8, .. } if !dense_int8(family, codebook) => Err(anyhow::anyhow!(
                 "{KEY}={self} needs an int8 dense core, and CuteAFD has one only for the FITQ and MUL1 checkpoints of \
-                 glm5_flash and qwen4_moe, not for this {} checkpoint of {family}; leave the core part at auto or set \
-                 it to exact", codebook.map_or("non-EXL3".into(), |book| book.marker().to_uppercase()))),
+                 glm5_flash and qwen4_moe and the FITQ checkpoints of muse_glimmer, not for this {} checkpoint of {family}; \
+                 leave the core part at auto or set it to exact",
+                codebook.map_or("non-EXL3".into(), |book| book.marker().to_uppercase()))),
             _ => Ok(()),
         }).map_err(|error| anyhow::anyhow!("{}: {error}", super::checkpoint::model_name(snapshot)))
     }
 }
 
+/// Families whose int8 prefill path is dense-core only (zero routed experts).
+fn dense_only_int8(family: &str) -> bool {
+    family == "muse_glimmer"
+}
+
 /// Whether `family` runs a dense core of a checkpoint in `codebook` with int8 prefill: FITQ's core and MUL1's dense
-/// core, of GLM 5.3 Flash and Qwen4 MoE.
+/// core of GLM 5.3 Flash and Qwen4 MoE, and the FITQ2-K6 dense core of Muse-Glimmer.
 pub fn dense_int8(family: &str, codebook: Option<cuteafd_loader_io::Exl3Codebook>) -> bool {
     use cuteafd_loader_io::Exl3Codebook::{Fitq, Mul1};
-    matches!(family, "glm5_flash" | "qwen4_moe") && codebook.is_some_and(|book| matches!(book.marker_book(), Fitq | Mul1))
+    match family {
+        "glm5_flash" | "qwen4_moe" => codebook.is_some_and(|book| matches!(book.marker_book(), Fitq | Mul1)),
+        "muse_glimmer" => codebook.is_some_and(|book| book.marker_book() == Fitq),
+        _ => false,
+    }
 }
 
 /// The Spark counts on which every expert slice of DeepSeek V4.1 has an int8 prefill kernel (#898): they cut the
@@ -790,6 +812,49 @@ mod tests {
                 Policy::Exact,
             );
             assert!(Request::Int8.routed_for_spark_tiers(codebook, &[4, 5], false, true).is_err());
+        }
+    }
+
+    #[test]
+    fn muse_glimmer_accepts_dense_int8_only_on_fitq_and_refuses_routed_int8() {
+        use cuteafd_loader_io::Exl3Codebook::{Fitq, FitqF32, Mcg, Mul1};
+        use Mode as M;
+        let snapshot = std::path::Path::new("/hub/models--meta-models--Muse-Glimmer-1.5-30B/snapshots/abc");
+        for book in [Some(Fitq), Some(FitqF32)] {
+            assert!(dense_int8("muse_glimmer", book));
+            for ok in [
+                Request::Auto,
+                Request::Exact,
+                Request::Int8,
+                Request::Parts { core: M::Int8, routed: M::Auto },
+                Request::Parts { core: M::Int8, routed: M::Exact },
+                Request::Parts { core: M::Exact, routed: M::Auto },
+            ] {
+                ok.check_checkpoint(snapshot, "muse_glimmer", book).unwrap();
+            }
+            for routed_int8 in [
+                Request::Parts { core: M::Auto, routed: M::Int8 },
+                Request::Parts { core: M::Exact, routed: M::Int8 },
+                Request::Parts { core: M::Int8, routed: M::Int8 },
+            ] {
+                let err = routed_int8.check_checkpoint(snapshot, "muse_glimmer", book).unwrap_err().to_string();
+                assert!(err.contains("CuteAFD has none for muse_glimmer"), "{routed_int8}: {err}");
+            }
+        }
+        for book in [None, Some(Mcg), Some(Mul1)] {
+            assert!(!dense_int8("muse_glimmer", book));
+            for ok in [Request::Auto, Request::Exact] {
+                ok.check_checkpoint(snapshot, "muse_glimmer", book).unwrap();
+            }
+            for bad in [
+                Request::Int8,
+                Request::Parts { core: M::Int8, routed: M::Auto },
+                Request::Parts { core: M::Int8, routed: M::Exact },
+                Request::Parts { core: M::Auto, routed: M::Int8 },
+            ] {
+                let err = bad.check_checkpoint(snapshot, "muse_glimmer", book).unwrap_err().to_string();
+                assert!(err.contains("meta-models/Muse-Glimmer-1.5-30B") && err.contains("muse_glimmer"), "{bad} {book:?}: {err}");
+            }
         }
     }
 }

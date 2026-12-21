@@ -12,6 +12,7 @@ use super::{
     engine::{view, Engine, Kv, Rank},
     prefix::Placement,
     serve::resolve_kv,
+    startup::FitqProgramFilter,
     weights::{ExactProjections, Weights},
 };
 use crate::shared::{
@@ -38,10 +39,13 @@ use cuteafd_engine::{
     prefix::{MarkSlot, PrefixFamily, RefPagePool},
 };
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader_muse_glimmer::families::muse_glimmer::{
-    Checkpoint, Config, KvLayout, Layer, MuseKvFormats, GLIMMER_DEFAULT_KV, PAGE_ROWS,
+use cuteafd_loader_muse_glimmer::{
+    families::muse_glimmer::{
+        Checkpoint, Config, KvLayout, Layer, MuseKvFormats, GLIMMER_DEFAULT_KV, PAGE_ROWS,
+    },
+    plan::admission,
 };
-use cuteafd_loader_placement::placement::graph_reserve;
+use cuteafd_loader_placement::{placement::graph_reserve, plan::fitq_prefill};
 use cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -136,6 +140,9 @@ pub struct GoldenArgs {
     /// Admitted single-wave prefill unit capacity (`1..=4096`, default `4096`).
     #[arg(long, default_value_t = DEFAULT_PREFILL_ROWS)]
     pub prefill_rows: usize,
+    /// Dense FITQ2-K6 prefill activation precision (`auto`, `exact`, `int8`, or `core:int8`).
+    #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
+    pub fitq_prefill: fitq_prefill::Request,
     /// Token input file: LE u32 `.bin`, JSON array `[u32, ...]`, or JSON object with
     /// `"tokens"` / `"pilot_input_ids"`.
     #[arg(long, conflicts_with = "golden")]
@@ -1090,6 +1097,7 @@ pub struct CheckHeadersSummary {
     pub sliding_layers: usize,
     pub decode_rows: usize,
     pub prefill_rows: usize,
+    pub fitq_prefill: fitq_prefill::Policy,
     pub full_kv: String,
     pub swa_kv: String,
     pub full_record_bytes: u64,
@@ -1113,6 +1121,8 @@ pub fn check_headers(args: &GoldenArgs) -> Result<CheckHeadersSummary> {
         .unwrap_or_else(|| args.attention.select(&args.snapshot))?;
     args.attention.validate_view(&view)?;
     let checkpoint = Checkpoint::open(&args.snapshot)?;
+    let fitq_prefill =
+        admission::fitq_prefill_policy(&checkpoint.source, args.fitq_prefill, width as u32)?;
     let cfg = &checkpoint.config;
     let layouts = (0..world)
         .map(|rank| checkpoint.weights(rank, world))
@@ -1165,6 +1175,7 @@ pub fn check_headers(args: &GoldenArgs) -> Result<CheckHeadersSummary> {
         sliding_layers,
         decode_rows: width,
         prefill_rows: prefill,
+        fitq_prefill,
         full_kv: formats.full.label().to_owned(),
         swa_kv: formats.sliding.label().to_owned(),
         full_record_bytes: kv.record_bytes,
@@ -1177,7 +1188,7 @@ pub fn check_headers(args: &GoldenArgs) -> Result<CheckHeadersSummary> {
     };
     println!("golden planned kv_records {}", summary.planned_kv_records);
     println!(
-        "muse-glimmer-golden check-headers OK: format={} gpus={} layers={} (full={} swa={}) decode_rows={} prefill_rows={} gqa_kv={} ({}B/rec, {}B/page) swa_kv={} ({}B/rec, ring={}) arena_bytes={:?}",
+        "muse-glimmer-golden check-headers OK: format={} gpus={} layers={} (full={} swa={}) decode_rows={} prefill_rows={} exl3_prefill={} gqa_kv={} ({}B/rec, {}B/page) swa_kv={} ({}B/rec, ring={}) arena_bytes={:?}",
         summary.checkpoint_format,
         summary.gpus,
         summary.layers,
@@ -1185,6 +1196,7 @@ pub fn check_headers(args: &GoldenArgs) -> Result<CheckHeadersSummary> {
         summary.sliding_layers,
         summary.decode_rows,
         summary.prefill_rows,
+        summary.fitq_prefill,
         summary.full_kv,
         summary.full_record_bytes,
         summary.page_bytes,
@@ -1497,6 +1509,8 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
     crate::cli::publish_core_view(&view);
 
     let checkpoint = Checkpoint::open(&args.snapshot)?;
+    let fitq_prefill =
+        admission::fitq_prefill_policy(&checkpoint.source, args.fitq_prefill, width as u32)?;
     let cfg = Rc::new(checkpoint.config.clone());
     let loaded = load_input(&args, &cfg)?;
     let tokens = &loaded.tokens;
@@ -1529,6 +1543,28 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
     let layouts = (0..world)
         .map(|rank| checkpoint.weights(rank, world))
         .collect::<Result<Vec<_>>>()?;
+    let manifest_json = if layouts.iter().any(|l| !l.dense.is_empty()) {
+        let raw = std::fs::read_to_string(&args.manifest)
+            .with_context(|| format!("reading program manifest {}", args.manifest.display()))?;
+        Some(
+            serde_json::from_str::<serde_json::Value>(&raw)
+                .with_context(|| format!("parsing program manifest {}", args.manifest.display()))?,
+        )
+    } else {
+        None
+    };
+    let dense_scratch = layouts
+        .iter()
+        .map(|l| {
+            admission::dense_scratch_layout(
+                &l.dense,
+                width,
+                width.max(prefill),
+                fitq_prefill,
+                manifest_json.as_ref(),
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     // SAFETY: operator-selected native ABI; outlives all device buffers, streams, and graphs.
     let lib = unsafe { NativeLibrary::load(native_lib)? };
@@ -1547,7 +1583,12 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
     for (rank, d) in devices.iter().enumerate() {
         let proj = d.run(|| {
             if !layouts[rank].dense.is_empty() {
-                programs[rank].load_matching(|s| s.contains("fitq_q4k6"))?;
+                let filter = FitqProgramFilter::for_rank(
+                    &layouts[rank].dense,
+                    world == 2,
+                    fitq_prefill.dense(),
+                );
+                programs[rank].load_matching(|s| filter.matches(s))?;
             }
             ExactProjections::load(&programs[rank], &layouts[rank], width, prefill)
         })?;
@@ -1594,7 +1635,10 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
                 projections[rank]
                     .take()
                     .context("missing Glimmer projection inventory")?,
+                width,
                 width.max(prefill),
+                fitq_prefill,
+                dense_scratch[rank].as_ref(),
             )
         })?;
         let kv = Kv::new(device, &cfg, world, formats, width, total_pages, slots)?;
@@ -1762,7 +1806,7 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         }
         let n1_digest = format!("{:x}", n1_overall.finalize());
         println!(
-            "muse-glimmer-golden logits digest={n1_digest} rows={compare_rows} prefix={} total={} vocab={vocab} gpus={world} decode_rows={width} prefill_rows={prefill} gqa_kv={} swa_kv={}",
+            "muse-glimmer-golden logits digest={n1_digest} rows={compare_rows} prefix={} total={} vocab={vocab} gpus={world} decode_rows={width} prefill_rows={prefill} exl3_prefill={fitq_prefill} gqa_kv={} swa_kv={}",
             args.prefix_len,
             total_tokens,
             formats.full.label(),
@@ -2427,6 +2471,7 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
             "gpus": world,
             "decode_rows": width,
             "prefill_rows": prefill,
+            "exl3_prefill": fitq_prefill.to_string(),
             "route": args.route.label(),
             "gqa_kv_cache": formats.full.label(),
             "swa_kv_cache": formats.sliding.label(),
@@ -3039,9 +3084,40 @@ mod tests {
         assert_eq!((s1.layers, s1.full_layers, s1.sliding_layers), (52, 13, 39));
         assert_eq!(s1.decode_rows, 64);
         assert_eq!(s1.prefill_rows, 4096);
+        assert_eq!(s1.fitq_prefill, fitq_prefill::Policy::Exact);
         assert_eq!(s1.ring_rows, 2112);
         assert_eq!(s1.tokens_checked, Some(5));
         assert_eq!(s1.planned_kv_records["source"], "planned");
+
+        // Explicit --exl3-prefill int8 and core:int8 resolve to Policy::Int8 on FITQ2-K6;
+        // routed:int8 fails closed.
+        for setting in ["int8", "core:int8"] {
+            let args_i8 = parse(&[
+                "--snapshot",
+                snap,
+                "--check-headers",
+                "--exl3-prefill",
+                setting,
+            ])?;
+            let si8 = check_headers(&args_i8)?;
+            assert_eq!(si8.fitq_prefill, fitq_prefill::Policy::Int8, "setting={setting}");
+        }
+        let args_exact = parse(&[
+            "--snapshot",
+            snap,
+            "--check-headers",
+            "--exl3-prefill",
+            "exact",
+        ])?;
+        assert_eq!(check_headers(&args_exact)?.fitq_prefill, fitq_prefill::Policy::Exact);
+        let args_rtx_i8 = parse(&[
+            "--snapshot",
+            snap,
+            "--check-headers",
+            "--exl3-prefill",
+            "rtx:int8",
+        ])?;
+        assert!(check_headers(&args_rtx_i8).is_err());
 
         let tp2 = parse(&[
             "--snapshot",

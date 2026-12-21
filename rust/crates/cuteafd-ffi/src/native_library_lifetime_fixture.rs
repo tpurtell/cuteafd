@@ -431,6 +431,16 @@ impl Fixture {
         Ok(())
     }
 
+    /// Opt into recording `+` and succeeding from `cuteafd_cuda_residual_add_f32_async` for
+    /// dispatch-ordering tests (default remains fail-closed).
+    pub fn enable_f32_add_event(&self, library: &NativeLibrary) -> Result<()> {
+        // SAFETY: this CPU-only fixture export toggles one static flag.
+        unsafe {
+            library.lib.get::<unsafe extern "C" fn()>(b"fixture_enable_f32_add_event")?();
+        }
+        Ok(())
+    }
+
     /// Make launches of registered program `index` write `floats` ones through its pointer
     /// `pointer` and do nothing else (works on extent-only fixtures).
     pub fn fill_on_launch(&self, library: &NativeLibrary, index: usize, pointer: usize, floats: usize) -> Result<()> {

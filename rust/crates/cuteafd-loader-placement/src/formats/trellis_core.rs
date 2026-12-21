@@ -272,6 +272,39 @@ impl ProjectionScratchLayout {
         layout.bytes()?;
         Ok(layout)
     }
+    /// Scratch for a shared prefill+decode slot whose prefill runs fused FITQ A8 at up to
+    /// `prefill_rows` while decode/verify/prewarm stay on the exact A16 chain at up to
+    /// `decode_rows`:
+    /// - Exact-chain scratch (`rotated`, `table`, `scales`, `partial`) is sized for `decode_rows`
+    ///   (using [`cuteafd_ffi::dense_trellis::trellis_partial_rows`] — never flat 129 rows).
+    /// - `accumulator` is sized for `prefill_rows` (A8 prefill and TP2 reduce egress write it at
+    ///   up to `prefill_rows`).
+    /// - `a8` is sized to `a8_bytes` (the bound A8 program's compiled capacity scratch).
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_a8_prefill_exact_decode(
+        k: usize,
+        n: usize,
+        decode_rows: usize,
+        prefill_rows: usize,
+        fused: bool,
+        codebook: &str,
+        bits: usize,
+        a8_bytes: usize,
+    ) -> Result<Self> {
+        ensure!(
+            (1..=prefill_rows).contains(&decode_rows) && prefill_rows <= 4096,
+            "dense trellis A8 prefill / exact decode row geometry"
+        );
+        let mut layout = Self::for_exact_core(k, n, decode_rows, fused, codebook, bits)?;
+        let accumulator = prefill_rows
+            .checked_mul(n)
+            .and_then(|v| v.checked_mul(4))
+            .context("dense trellis A8 accumulator overflow")?;
+        layout.extents.insert("accumulator", accumulator);
+        layout.rows = prefill_rows;
+        layout.with_a8(a8_bytes)
+    }
+
     /// Add the FITQ A8 prefill scratch (`"a8"`): the bound A8 programs' capacity extent, which
     /// is fixed by their compiled row capacity rather than these live rows. Prefill slots only.
     pub fn with_a8(mut self, bytes: usize) -> Result<Self> {
@@ -749,6 +782,28 @@ mod tests {
         assert_eq!(storage.owners["route arena"], fused.extents["fused"]);
         assert_eq!(fused.bytes()? - ProjectionScratchLayout::new(6144, 2048, 64)?.bytes()?, 64 * 6144 * 2);
         assert_eq!(fused.packed()?.regions.len(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn a8_prefill_exact_decode_sizes_exact_chain_at_decode_width_and_accumulator_at_prefill() -> Result<()> {
+        let a8 = cuteafd_ffi::dense_trellis::fitq_a8_scratch_bytes(4096, 19968)?;
+        let layout = ProjectionScratchLayout::for_a8_prefill_exact_decode(
+            19968, 6656, 64, 4096, false, "fitq_q4k6", 6, a8,
+        )?;
+        assert_eq!(layout.rows, 4096);
+        assert_eq!(layout.extents["rotated"], 64 * 19968 * 2);
+        assert_eq!(layout.extents["partial"], 64 * 19968usize.div_ceil(1024) * 6656 * 4);
+        assert_eq!(layout.extents["accumulator"], 4096 * 6656 * 4);
+        assert_eq!(layout.extents["a8"], a8);
+        assert_eq!(layout.extents["table"], 8);
+        assert_eq!(layout.extents["scales"], 19968 / 128 * 2);
+        assert!(ProjectionScratchLayout::for_a8_prefill_exact_decode(
+            19968, 6656, 128, 64, false, "fitq_q4k6", 6, a8,
+        ).is_err());
+        assert!(ProjectionScratchLayout::for_a8_prefill_exact_decode(
+            19968, 6656, 0, 4096, false, "fitq_q4k6", 6, a8,
+        ).is_err());
         Ok(())
     }
 }

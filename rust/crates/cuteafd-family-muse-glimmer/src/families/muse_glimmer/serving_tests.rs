@@ -26,6 +26,62 @@ fn console_text_accepts_both_launcher_settings() {
 }
 
 #[test]
+fn exl3_prefill_cli_parses_default_and_explicit_modes() {
+    use cuteafd_loader_placement::plan::fitq_prefill::{Mode, Request};
+    let default = Command::try_parse_from([
+        "serve-muse-glimmer",
+        "--snapshot",
+        ".",
+        "--native-lib",
+        "libcuteafd_native.so",
+    ])
+    .unwrap();
+    assert_eq!(default.serve.fitq_prefill, Request::Auto);
+
+    for (raw, expected) in [
+        ("auto", Request::Auto),
+        ("exact", Request::Exact),
+        ("int8", Request::Int8),
+        (
+            "core:int8",
+            Request::Parts {
+                core: Mode::Int8,
+                routed: Mode::Auto,
+            },
+        ),
+        (
+            "core:int8,rtx:exact",
+            Request::Parts {
+                core: Mode::Int8,
+                routed: Mode::Exact,
+            },
+        ),
+    ] {
+        let parsed = Command::try_parse_from([
+            "serve-muse-glimmer",
+            "--snapshot",
+            ".",
+            "--native-lib",
+            "libcuteafd_native.so",
+            "--exl3-prefill",
+            raw,
+        ])
+        .unwrap();
+        assert_eq!(parsed.serve.fitq_prefill, expected, "{raw}");
+    }
+    assert!(Command::try_parse_from([
+        "serve-muse-glimmer",
+        "--snapshot",
+        ".",
+        "--native-lib",
+        "libcuteafd_native.so",
+        "--exl3-prefill",
+        "bogus",
+    ])
+    .is_err());
+}
+
+#[test]
 fn single_lane_uses_the_shared_scheduler() {
     for gpus in [1, 2] {
         assert_eq!(
