@@ -7634,7 +7634,8 @@ mod fitq2_native_tests {
             core_code_marker(&cfg, manifest).unwrap();
             let catalog = Fitq2Catalog::open(&cfg, &view, 1)
                 .unwrap_or_else(|e| panic!("catalog quantized={quantized}: {e:#}"));
-            let exact = plan_core_exact_staging(&cfg, &catalog, manifest, 0, 1, false).unwrap();
+            // A legacy BF16 mtp_linear is an exact MTP tensor; a #1079 one is not.
+            let exact = plan_core_exact_staging(&cfg, &catalog, manifest, 0, 1, true).unwrap();
             let exact_names: std::collections::BTreeSet<&str> =
                 exact.verbatim.iter().map(|staging| staging.record_name.as_str()).collect();
             assert_eq!(exact_names.contains("mtp_linear.weight"), !quantized, "quantized={quantized}");

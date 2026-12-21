@@ -153,6 +153,8 @@ pub(super) struct Model {
     spec: ModelSpec,
     contract: BTreeMap<String, ContractEntry>,
     mtp: bool,
+    /// How this package stores the MTP envelope `mtp_linear` (legacy BF16 or quantized core).
+    mtp_linear: Option<core::MtpLinear>,
     core_mode: CoreNumericsMode,
     routed_is_exl3: bool,
     mtp_routed_is_exl3: bool,
@@ -560,6 +562,11 @@ impl Model {
                 "NemoChonk native FITQ 2.0 checkpoints must be opened through CheckpointView::select",
             )?;
             let catalog = fitq2::Fitq2Catalog::open(&cfg, view, 1)?;
+            let mtp_linear = if catalog.has_mtp {
+                Some(core::MtpLinear::in_fitq2(view.fitq2().context("missing FITQ 2.0 manifest")?)?)
+            } else {
+                None
+            };
             let contract = build_contract(&cfg, catalog.has_mtp, catalog.has_vision);
             let exl3_tiers = catalog.routed_manifest.decoder_tiers().to_vec();
             let spec = build_spec(
@@ -576,6 +583,7 @@ impl Model {
                 spec,
                 contract,
                 mtp: catalog.has_mtp,
+                mtp_linear,
                 core_mode: catalog.core_mode,
                 routed_is_exl3: true,
                 mtp_routed_is_exl3: catalog.mtp_routed_is_fitq2,
@@ -589,6 +597,15 @@ impl Model {
         }
         let core_mode = CoreNumericsMode::from_checkpoint(&cfg, is_mc, checkpoint.core_view())?;
         let mtp = core::checkpoint_has_mtp(&cfg, checkpoint);
+        let mtp_linear = if !mtp {
+            None
+        } else if core_mode.is_trellis() {
+            Some(core::MtpLinear::in_trellis_view(checkpoint)?)
+        } else if checkpoint.core_view() == CoreView::Fp8Compact {
+            Some(core::MtpLinear::in_fp8_view(checkpoint)?)
+        } else {
+            Some(core::MtpLinear::Bf16)
+        };
         let vision = cfg.vision.is_some()
             && checkpoint.contains_tensor("vision_encoder.patch_conv.weight");
         let first_moe_sublayer = cfg.moe_blocks().first().map(|&b| cfg.blocks[b].mixer_sublayer);
@@ -604,7 +621,7 @@ impl Model {
         if !checkpoint.weight_map.is_empty() || !checkpoint.tensors.is_empty() {
             for (stem, entry) in &contract {
                 let is_exl3_stem = (core_mode.is_trellis()
-                    && core::compact_core_shape(&cfg, stem).is_some())
+                    && core::on_keep_list(&cfg, stem, mtp_linear))
                     || (entry.storage == Storage::RoutedMxfp4
                         && ((stem.starts_with("layers.") && routed_is_exl3)
                             || (stem.starts_with("mtp_layers.") && mtp_routed_is_exl3)));
@@ -727,6 +744,7 @@ impl Model {
             spec,
             contract,
             mtp,
+            mtp_linear,
             core_mode,
             routed_is_exl3,
             mtp_routed_is_exl3,
@@ -834,7 +852,7 @@ impl FamilyModel for Model {
         } else {
             let base_stem = stem.strip_suffix(".weight").unwrap_or(stem);
             let compact_trellis = self.core_mode.is_trellis()
-                && core::compact_core_shape(&self.cfg, base_stem).is_some();
+                && core::on_keep_list(&self.cfg, base_stem, self.mtp_linear);
             let exl3_core_bits_ok = exl3.is_some_and(|(bits, _)| {
                 self.core_mode
                     .trellis_width()

@@ -192,6 +192,13 @@ pub fn compact_core_shape_and_split(
     None
 }
 
+/// Whether `stem` is on a package's compact keep-list: its geometry, and for `mtp_linear` the
+/// package's [`MtpLinear`] form (`None`: no drafter).
+pub fn on_keep_list(cfg: &NemoChonkConfig, stem: &str, mtp_linear: Option<MtpLinear>) -> bool {
+    compact_core_shape(cfg, stem).is_some()
+        && (stem != "mtp_linear" || mtp_linear == Some(MtpLinear::Quantized))
+}
+
 /// Logical `[out, in]` shape of `stem` when it is on the compact keep-list.
 pub fn compact_core_shape(cfg: &NemoChonkConfig, stem: &str) -> Option<[usize; 2]> {
     compact_core_shape_and_split(cfg, stem, 1).map(|(shape, _)| shape)
@@ -334,8 +341,7 @@ pub fn fp8_projections(
     let form = if mtp { Some(MtpLinear::in_fp8_view(checkpoint)?) } else { None };
     checkpoint.validate_fp8_roles("NemoChonk", |name| {
         let stem = name.strip_suffix(".weight").unwrap_or(name);
-        let listed = compact_core_shape(cfg, stem).is_some()
-            && (stem != "mtp_linear" || form == Some(MtpLinear::Quantized));
+        let listed = on_keep_list(cfg, stem, form);
         let role = if stem == "output" {
             "vocabulary head"
         } else if stem.contains(".shared_experts.") {
