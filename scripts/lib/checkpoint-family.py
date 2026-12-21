@@ -5,7 +5,7 @@ layers carry routed experts.
   checkpoint-family.py CONFIG_JSON   -> "FAMILY MODEL_TYPE FIRST_LAYER LAST_LAYER"
 
 FAMILY is the long family id (deepseek_v41, deepseek_v4, glm5, glm5_flash,
-mimo_v2, qwen4, qwen3_5, step5, kimi_k3, muse_spark, mistral_large4, minimax_m3). The Spark ranks serve routed experts on [FIRST, LAST]
+mimo_v2, qwen4, qwen3_5, step5, kimi_k3, muse_spark, muse_glimmer, mistral_large4, minimax_m3). The Spark ranks serve routed experts on [FIRST, LAST]
 (LAST -1: through the end); MTP/nextn layers past the decoder stay off them for
 GLM 5.3 Flash and Qwen 3.8, whose serve paths do not run their MTP heads.
 
@@ -36,6 +36,7 @@ FAMILIES = {
     "step5": "step5",
     "kimi_k3": "kimi_k3",
     "kimi_k31": "kimi_k3",
+    "muse_glimmer": "muse_glimmer",
     "muse_spark": "muse_spark",
     "ergo": "ergo",
     "mistral_large4": "mistral_large4",
@@ -145,7 +146,7 @@ def describe(config: dict) -> tuple[str, str, int, int]:
     first, last = 0, -1
     if family in ("glm5", "glm5_flash", "mimo_v2", "qwen4", "qwen4_moe", "qwen3_5", "kimi_k3", "muse_spark", "ergo",
                   "mistral_large4", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash",
-                  "lfm3", "ling3"):
+                  "lfm3", "muse_glimmer", "ling3"):
         layers = text.get("num_hidden_layers")
         if not isinstance(layers, int) or layers <= 0:
             raise SystemExit("config lacks num_hidden_layers")
@@ -252,8 +253,10 @@ def describe(config: dict) -> tuple[str, str, int, int]:
         if family == "qwen3_5":
             # Empty routed range: dense decoder blocks never start Spark workers.
             first = layers
-    elif family == "lfm3":
-        kinds = {"conv": "conv", "full_attention": "full", "sliding_attention": "swa"}
+    elif family in ("lfm3", "muse_glimmer"):
+        kinds = {"full_attention": "full", "sliding_attention": "swa"}
+        if family == "lfm3":
+            kinds["conv"] = "conv"
         if _pattern(text, layers, {"layer_types": kinds}) is None:
             raise SystemExit("config lacks layer_types")
         # Empty routed range: dense RTX-only hybrid never starts Spark workers.
@@ -278,7 +281,7 @@ def routed_layers(config: dict) -> int | None:
         return len(_step5_routed(text))
     if family in ("deepseek_v41", "deepseek_v4", "qwen4"):
         return layers
-    if family == "lfm3":
+    if family in ("lfm3", "muse_glimmer"):
         describe(config)
         return 0
     if family == "muse_spark":

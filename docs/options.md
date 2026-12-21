@@ -67,6 +67,17 @@ cgroup headroom, and clamps `--workers` and the existing worker admission to
 the resulting 1–2 worker budget. No RAM reservation for unrelated workloads
 or guarantee of unchanged timing is implied.
 
+The staging launcher detects `muse_glimmer` from the checkpoint and runs
+`serve-muse-glimmer`. Set `MODEL_ID=meta-models/Muse-Glimmer-1.5-30B`,
+`SPARK_COUNT=0` and `RTX_GPUS=1` or `2`. Automatic selection uses one RTX.
+Two GPUs split attention heads (`ATTENTION_PLACEMENT=auto` or `heads`).
+`VISION=auto` uses the planner's placement for the bundled image and video
+tower. Select `VISION=rtx:0` explicitly or use `VISION=off` for text only.
+Audio and speculative drafting resolve to off. Prefix snapshots and host
+offload use `PREFIX_CACHE_ENTRIES` and `HOST_CACHE_BYTES` (both `auto`).
+Hardware qualification is pending. The Muse column in the release tables
+refers to Muse Spark.
+
 LFM3 AOT is included in complete release builds (`CUTEAFD_RELEASE_LFM3_AOT=ON`);
 scoped builds derive it only when they select LFM3, and WIP builds keep
 `CUTEAFD_WIP_LFM3_AOT` off unless selected ([LFM3](models/lfm3.md)).
@@ -345,6 +356,16 @@ at the automatic prefill shape graph mode charges the same reserve as host off
 (see ERNIE graph admission).
 
 ## Optional performance levers
+
+For Muse-Glimmer staging builds, `GQA_KV_CACHE` (full attention) and
+`SWA_KV_CACHE` (sliding attention) each default to `bf16`. Set either to
+`fp8` or `i8` for smaller KV records. Keep `ATTENTION_PRECISION=bf16`.
+Concurrency defaults to 16 and supports up to 64 sequences.
+The default is one lane and 64 decode rows. `DECODE_ROWS=128` requests a
+larger row budget. Graphs use masked rows at a fixed width, so leave
+`DECODE_GRAPH_BUCKETS` at `auto` or `off`.
+`PREFILL_ROWS` and `PREFILL_WAVES` request a prefill shape from the planner.
+Speed and generated-row quality remain unmeasured.
 
 For internal SM120 MUL1 prefill checks, set `CUTEAFD_QUALIFY_MUL1_PREFILL=a16`
 or `a8` on the coordinator binary with a K6 or K8 compact core. Leave it unset

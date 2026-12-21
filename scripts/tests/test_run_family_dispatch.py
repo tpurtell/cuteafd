@@ -1861,8 +1861,8 @@ if family == "inkling2_mini" and decode_rows > 128:
     sys.exit("inkling2_mini supports DECODE_ROWS up to 128 (missing inkling2_mini_*_m256)")
 if family == "qwen4" and decode_rows > 128:
     sys.exit("qwen4 supports DECODE_ROWS up to 128 (missing qwen4_*_m256)")
-if family == "muse_spark" and decode_rows > 128:
-    sys.exit("muse_spark supports DECODE_ROWS up to 128 (missing wider decode admission)")
+if family in ("muse_spark", "muse_glimmer") and decode_rows > 128:
+    sys.exit(f"{family} supports DECODE_ROWS up to 128 (missing wider decode admission)")
 if family == "hy4_flash" and decode_rows > 128:
     sys.exit("hy4_flash supports DECODE_ROWS up to 128 (missing hy4f_*_m256)")
 if family == "hy4" and decode_rows > 128:
@@ -1873,7 +1873,7 @@ if family == "ergo" and decode_rows > 128:
     sys.exit("ergo supports DECODE_ROWS up to 128 (missing ergo_*_m256)")
 if family == "nemochonk" and decode_rows > 128:
     sys.exit("nemochonk supports DECODE_ROWS up to 128 (missing nemochonk_*_m256)")
-if family not in ("deepseek_v41", "glm5_flash", "glm5", "mistral_large4", "deepseek_v4", "minimax_m3", "inkling2", "inkling2_mini", "kimi_k3", "qwen4", "muse_spark", "hy4_flash", "hy4", "ernie55_flash", "ergo", "nemochonk") and decode_rows > 64:
+if family not in ("deepseek_v41", "glm5_flash", "glm5", "mistral_large4", "deepseek_v4", "minimax_m3", "inkling2", "inkling2_mini", "kimi_k3", "qwen4", "muse_spark", "muse_glimmer", "hy4_flash", "hy4", "ernie55_flash", "ergo", "nemochonk") and decode_rows > 64:
     sys.exit(f"{family} supports DECODE_ROWS up to 64 (missing {family}_*_m128)")
 if family == "kimi_k3" and decode_rows > 128:
     sys.exit("kimi_k3 supports DECODE_ROWS up to 128 (missing kimi_k3_*_m256)")
@@ -3625,6 +3625,82 @@ def test_ernie_non_loopback_without_key_refuses_before_plan(tmp_path, addr):
         "CORE_VIEW=k8-compact\nRTX_GPUS=2\nSPARK_COUNT=0\n" + addr)
     assert result.returncode == 2 and "ERNIE non-loopback ADDR requires API_KEY_FILE" in result.stderr, result.stderr
     assert "cuteafd plan" not in result.stderr and "serve-ernie55f --snapshot" not in result.stderr
+
+
+@pytest.fixture
+def muse_glimmer_config():
+    return json.loads((ROOT / "rust/crates/cuteafd-loader-muse-glimmer/tests/4bc2b405-config.json").read_text())
+
+
+def test_muse_glimmer_defaults(tmp_path, muse_glimmer_config):
+    result = _family_launch_result(
+        tmp_path, muse_glimmer_config, "meta-models/Muse-Glimmer-1.5-30B",
+        "SPARK_COUNT=0\n", extra_args=("--wip", "glimmer-test"),
+        encoder_plan={"placement_supported": True, "fits": True, "encoder_plan_hash": "ab" * 32,
+                      "encoder": {"kind": {"kind": "rtx", "gpu": 0}}},
+    )
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-muse-glimmer --snapshot" in line)
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    assert "--rtx 1" in plan and "--split-device" not in serve
+    assert "--vision auto" in plan and "--vision rtx:0" in serve
+    assert _kv_flag(plan, "--concurrency") == _kv_flag(serve, "--max-sequences") == "16"
+    assert "--decode-rows" not in serve and "--decode-graph-buckets" not in serve
+    assert "--host-cache-bytes auto" in serve and "--speculator off" in plan
+
+
+@pytest.mark.parametrize("rtx,extra,gqa,swa,vision", [
+    (1, "", "bf16", "bf16", "rtx:0"),
+    (2, "VISION=off\nGQA_KV_CACHE=fp8\nSWA_KV_CACHE=i8\n", "fp8", "i8", "off"),
+    (2, "VISION=rtx:0\nGQA_KV_CACHE=i8\nSWA_KV_CACHE=fp8\n", "i8", "fp8", "rtx:0"),
+])
+def test_muse_glimmer_launch(tmp_path, muse_glimmer_config, rtx, extra, gqa, swa, vision):
+    result = _family_launch_result(
+        tmp_path, muse_glimmer_config, "meta-models/Muse-Glimmer-1.5-30B",
+        f"RTX_GPUS={rtx}\nSPARK_COUNT=0\nDECODE_ROWS=128\nPREFILL_ROWS=2048\nPREFILL_WAVES=1\n"
+        "CONCURRENCY=64\nPREFIX_CACHE_ENTRIES=12\nHOST_CACHE_BYTES=1GiB\nDECODE_GRAPH_BUCKETS=off\n" + extra,
+        extra_args=("--wip", "glimmer-test"),
+        encoder_plan={"placement_supported": True, "fits": True, "spark_ranks": 0,
+                      "encoder_plan_hash": "ab" * 32,
+                      "encoder": None if vision == "off" else {"kind": {"kind": "rtx", "gpu": 0}}},
+    )
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-muse-glimmer --snapshot" in line)
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    for key, value in [("gqa-kv-cache", gqa), ("swa-kv-cache", swa), ("decode-rows", "128"),
+                       ("prefix-cache-entries", "12"),
+                       ("host-cache-bytes", "1GiB"), ("prefill-rows", "2048"), ("prefill-waves", "1")]:
+        assert _kv_flag(plan, "--" + key) == _kv_flag(serve, "--" + key) == value
+    assert _kv_flag(plan, "--concurrency") == _kv_flag(serve, "--max-sequences") == "64"
+    assert "--decode-graph-buckets" not in serve and "--decode-graph-buckets" not in plan
+    assert _kv_flag(serve, "--vision") == vision
+    assert _kv_flag(serve, "--audio") == "off"
+    assert "--decode-graphs true" in serve and "--decode-graphs on" in plan
+    assert f"--rtx {rtx}" in plan and "--spark-ranks 0" in plan
+    assert ("--split-device 1" in serve) == (rtx == 2)
+    assert "--peers" not in serve and "--rtx-expert-layers" not in serve
+    assert "cuteafd expertd-native" not in result.stderr
+
+
+@pytest.mark.parametrize("setting,error", [
+    ("SPARK_COUNT=1", "Muse-Glimmer has no Spark layout"),
+    ("VISION=spark", "vision requires the primary RTX"),
+    ("VISION_REPLICAS=2", "uses one local vision tower"),
+    ("DECODE_LANES=2", "supports one decode lane"),
+    ("DECODE_GRAPH_BUCKETS=on", "not yet qualified for muse_glimmer"),
+    ("PREFIX_PARTIAL=on", "requires exact prefix frontiers"),
+    ("AUDIO=rtx", "no bundled audio"),
+    ("SPECULATOR=dflash2", "does not apply to muse_glimmer"),
+    ("GQA_KV_CACHE=i4", "is not a muse_glimmer KV cache format"),
+    ("SWA_KV_CACHE=i4", "is not a muse_glimmer KV cache format"),
+])
+def test_muse_glimmer_rejects_unsupported_settings(tmp_path, muse_glimmer_config, setting, error):
+    result = _family_launch_result(
+        tmp_path, muse_glimmer_config, "meta-models/Muse-Glimmer-1.5-30B",
+        f"RTX_GPUS=1\nSPARK_COUNT=0\n{setting}\n", extra_args=("--wip", "glimmer-test"),
+    )
+    assert result.returncode == 2 and error in result.stderr, result.stderr
+    assert "serve-muse-glimmer --snapshot" not in result.stderr
 
 
 LFM3_FIXTURE_CONFIG = {
