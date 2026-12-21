@@ -834,6 +834,16 @@ impl<'a> Projection<'a> {
         self.check_a8(rows,weights,scratch)?;
         let b=scratch.buffers(input,weights);self.program.core_a8(rows,b,stream)?;Ok(b.accumulator)
     }
+    /// Prefill-only FITQ A8 form of [`Self::core_into`]: writes the F32 core straight into a
+    /// caller-owned plane (a K-split partial that the caller exchanges and reduces before one egress).
+    pub fn core_a8_into(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
+        accumulator:Buffer,stream:*mut c_void)->Result<()> {
+        self.check_a8(rows,weights,scratch)?;
+        let policy=self.program.policy();
+        ensure!(accumulator.bytes>=rows*policy.output*4,"trellis F32 A8 core destination extent");
+        let b=DenseTrellisBuffers{accumulator,..scratch.buffers(input,weights)};
+        self.program.core_a8(rows,b,stream)?;Ok(())
+    }
     /// Prefill-only FITQ A8 form of [`Self::local`] (side 1): A8 core then the exact egress.
     pub fn local_a8(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
         output:Buffer,stream:*mut c_void)->Result<()> {

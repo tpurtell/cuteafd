@@ -26,5 +26,8 @@ serde.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
+cuteafd-ffi = { path = "../cuteafd-ffi", features = ["test-support"] }
+cuteafd-loader-io = { path = "../cuteafd-loader-io", features = ["test-support"] }
 cuteafd-loader-muse-glimmer = { path = "../cuteafd-loader-muse-glimmer", features = ["test-support"] }
+cuteafd-loader-placement = { path = "../cuteafd-loader-placement", features = ["test-support"] }
 tempfile.workspace = true

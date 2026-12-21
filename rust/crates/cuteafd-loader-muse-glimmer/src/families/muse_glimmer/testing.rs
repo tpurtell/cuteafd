@@ -6,6 +6,19 @@ use anyhow::Result;
 use cuteafd_loader_io::formats::fitq2::fixture::{generate_sparse_checkpoint, FixtureLinearSpec};
 use std::{fs, path::Path};
 
+pub const GLIMMER_EXPORT_SHAPES: &[(&str, usize, usize, usize, &str)] = &[
+    ("glimmer_q", 6656, 4096, 1, "bf16"),
+    ("glimmer_kv", 6656, 256, 1, "bf16"),
+    ("glimmer_o", 4096, 6656, 1, "bf16"),
+    ("glimmer_mlp_gu", 6656, 19968, 1, "bf16"),
+    ("glimmer_mlp_down", 19968, 6656, 1, "bf16"),
+    ("glimmer_q_tp2", 6656, 2048, 1, "bf16"),
+    ("glimmer_kv_tp2", 6656, 128, 1, "bf16"),
+    ("glimmer_o_tp2", 2048, 6656, 2, "f32"),
+    ("glimmer_mlp_gu_tp2", 6656, 9984, 1, "bf16"),
+    ("glimmer_mlp_down_tp2", 9984, 6656, 2, "f32"),
+];
+
 pub(super) fn config() -> serde_json::Value {
     serde_json::from_str(include_str!("../../../tests/4bc2b405-config.json")).unwrap()
 }

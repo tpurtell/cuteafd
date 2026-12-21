@@ -1700,6 +1700,8 @@ mod tests {
             "true",
             "--prefix-check-at",
             "2112",
+            "--exl3-prefill",
+            "int8",
             "--save-logits",
             "/out/logits",
         ])
@@ -1712,6 +1714,10 @@ mod tests {
         assert_eq!(args.batch_widths, vec![4, 17, 64]);
         assert_eq!(args.route, CompareRoute::Both);
         assert_eq!(args.prefix_len, 2048);
+        assert_eq!(
+            args.fitq_prefill,
+            cuteafd_loader_placement::plan::fitq_prefill::Request::Int8
+        );
         assert!(args.check_kv);
         assert!(args.check_decode_graphs);
         assert_eq!(args.prefix_check_at, Some(2112));

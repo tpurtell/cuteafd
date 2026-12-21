@@ -241,7 +241,7 @@ EOF
     return
   fi
   if [[ "$1" == lfm3 || "$1" == muse_glimmer ]]; then
-    [[ "$1" != muse_glimmer ]] || printf '%s\n' VISION_REPLICAS MEDIA_CACHE_BYTES
+    [[ "$1" != muse_glimmer ]] || printf '%s\n' VISION_REPLICAS MEDIA_CACHE_BYTES EXL3_PREFILL
     cat <<'EOF'
 ATTENTION_PLACEMENT
 CONSOLE_TEXT

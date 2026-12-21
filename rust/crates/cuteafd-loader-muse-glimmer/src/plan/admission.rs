@@ -10,9 +10,9 @@ use cuteafd_core::{
 };
 use cuteafd_loader_io::media::muse_vision;
 use cuteafd_loader_placement::{
-    formats::trellis_core::ProjectionScratchLayout,
+    formats::{fitq2::DenseProjectionStaging, trellis_core::ProjectionScratchLayout},
     placement::{self, graph_reserve, planner as p, FfnMode, LayerMode},
-    plan::checkpoint::Checkpoint,
+    plan::{checkpoint::Checkpoint, fitq_prefill},
     serving_capacity::decode_graph_buckets::BucketsMode,
     shared::dense_read::{MountLoad, ReadBatch, STEP_BYTES},
 };
@@ -22,14 +22,150 @@ use cuteafd_loader_plan::plan::{
     ExpertPlacement, MediaMode, PlanInput, PlanReport, SolvedPhaseLedger,
 };
 
+/// Compiled row capacity of exported `trellis_glimmer_*_fitq_q4k6_a8` kernels.
+pub const FITQ_A8_COMPILED_ROWS: usize = 4096;
+
 pub struct Admission {
     pub plan: p::ResolvedPlan,
     pub graph_policies: Vec<graph_reserve::Resolved>,
+    pub fitq_prefill: fitq_prefill::Policy,
+    pub dense_scratch: Vec<Option<ProjectionScratchLayout>>,
     pub kv: KvLayout,
     pub slots: u64,
     pub marks: u64,
     pub host_prefix: Option<(u64, u64)>,
     pub encoder: EncoderPlacement,
+}
+
+/// Resolve Muse-Glimmer's dense FITQ2-K6 prefill policy from `EXL3_PREFILL`.
+/// Until live hardware qualifies INT8 prefill on Muse-Glimmer, `auto` and `exact`
+/// both stay on exact A16; only explicit `int8` / `core:int8` enables FITQ A8 prefill
+/// (and is refused on BF16 checkpoints or when `DECODE_ROWS > 128`).
+pub fn fitq_prefill_policy(
+    source: &Checkpoint,
+    request: fitq_prefill::Request,
+    decode_rows: u32,
+) -> Result<fitq_prefill::Policy> {
+    let codebook = fitq_prefill::declared_codebook(&source.config);
+    request.check_checkpoint(&source.snapshot, ID, codebook)?;
+    let request = request.for_decode_rows(decode_rows)?;
+    let is_fitq = source.view.as_ref().is_some_and(|v| v.fitq2().is_some());
+    if !is_fitq {
+        ensure!(
+            request.core() != fitq_prefill::Request::Int8,
+            "EXL3_PREFILL={request} requires a Muse-Glimmer FITQ2-K6 checkpoint; \
+             leave EXL3_PREFILL at auto or set it to exact"
+        );
+        return Ok(fitq_prefill::Policy::Exact);
+    }
+    Ok(if request.core() == fitq_prefill::Request::Int8 {
+        fitq_prefill::Policy::Int8
+    } else {
+        fitq_prefill::Policy::Exact
+    })
+}
+
+/// Exact FITQ2-K6 dense projection scratch layout for one rank under `policy`.
+/// When `manifest` is supplied, validates `fitq_srow_bytes == 4`, all required exact
+/// `fitq_q4k6` programs (including `k_order == "fitq2"`), and (under `Policy::Int8`) all
+/// required `a8_program` entries.
+///
+/// Under `Policy::Int8`, prefill runs fused A8 (`a8` + `accumulator` at `capacity`) while
+/// decode/verify/prewarm stay on the exact A16 chain (`rotated` + `partial` at `decode_width`).
+pub fn dense_scratch_layout(
+    dense: &[DenseProjectionStaging],
+    decode_width: usize,
+    capacity: usize,
+    policy: fitq_prefill::Policy,
+    manifest: Option<&serde_json::Value>,
+) -> Result<Option<ProjectionScratchLayout>> {
+    use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
+    if dense.is_empty() {
+        return Ok(None);
+    }
+    ensure!(
+        (1..=capacity).contains(&decode_width) && capacity <= 4096,
+        "invalid Muse-Glimmer FITQ scratch row geometry (decode_width={decode_width}, capacity={capacity})"
+    );
+    if let Some(manifest) = manifest {
+        cuteafd_ffi::dense_trellis::validate_fitq_srow(manifest, 4)?;
+    }
+    let mut geometries = std::collections::BTreeSet::new();
+    for d in dense {
+        let [n, k] = d.local_shape;
+        let side = if d.side == TrellisSide::Input { 2 } else { 1 };
+        geometries.insert((k, n, side));
+    }
+    let mut scratch: Option<ProjectionScratchLayout> = None;
+    for (k, n, side) in geometries {
+        if let Some(manifest) = manifest {
+            let output_dtype = if side == 2 {
+                cuteafd_ffi::dense_trellis::TrellisDType::F32
+            } else {
+                cuteafd_ffi::dense_trellis::TrellisDType::Bf16
+            };
+            cuteafd_ffi::dense_trellis::validate_package_geometry_bits(
+                manifest,
+                k,
+                n,
+                side,
+                6,
+                "fitq_q4k6",
+                capacity,
+                output_dtype,
+            )
+            .with_context(|| {
+                format!(
+                    "Muse-Glimmer FITQ2-K6: no installed dense trellis program \
+                     (fitq_q4k6 K{k} N{n} side {side})"
+                )
+            })?;
+        }
+        let layout = if policy.dense() {
+            let a8_bytes = if let Some(manifest) = manifest {
+                let bundle = cuteafd_ffi::dense_trellis::validate_package_a8(
+                    manifest,
+                    k,
+                    n,
+                    side,
+                    6,
+                    "fitq_q4k6",
+                    capacity,
+                )?
+                .with_context(|| {
+                    format!(
+                        "int8 prefill: the package has no FITQ A8 prefill program for \
+                         Muse-Glimmer (fitq_q4k6 K{k} N{n} side {side}); use placement inputs \
+                         exported with the A8 ABI or set EXL3_PREFILL=exact"
+                    )
+                })?;
+                bundle.scratch
+            } else {
+                cuteafd_ffi::dense_trellis::fitq_a8_scratch_bytes(
+                    FITQ_A8_COMPILED_ROWS.max(capacity),
+                    k,
+                )?
+            };
+            ProjectionScratchLayout::for_a8_prefill_exact_decode(
+                k,
+                n,
+                decode_width,
+                capacity,
+                false,
+                "fitq_q4k6",
+                6,
+                a8_bytes,
+            )?
+        } else {
+            ProjectionScratchLayout::for_exact_core(k, n, capacity, false, "fitq_q4k6", 6)?
+        };
+        if let Some(s) = &mut scratch {
+            s.merge(&layout)?;
+        } else {
+            scratch = Some(layout);
+        }
+    }
+    Ok(scratch)
 }
 
 struct Prepared(p::Contract);
@@ -99,6 +235,22 @@ pub fn solve(
         slots <= rows,
         "Glimmer needs at least one decode row per active sequence"
     );
+    let fitq_prefill = fitq_prefill_policy(source, opts.fitq_prefill, opts.decode_rows)?;
+    let manifest_json = if source.view.as_ref().is_some_and(|v| v.fitq2().is_some()) {
+        opts.workspace_manifest
+            .as_deref()
+            .map(|path| -> Result<serde_json::Value> {
+                let bytes = std::fs::read(path).with_context(|| {
+                    format!("read Glimmer workspace manifest {}", path.display())
+                })?;
+                serde_json::from_slice(&bytes).with_context(|| {
+                    format!("parse Glimmer workspace manifest {}", path.display())
+                })
+            })
+            .transpose()?
+    } else {
+        None
+    };
     let kv = KvLayout::new(&cfg, world, opts.glimmer_kv, rows)?;
     let rank_geometry = &kv.geometry.ranks[0];
     let page = rank_geometry.persistent_unit_bytes;
@@ -191,6 +343,7 @@ pub fn solve(
     let owner = vision_owner(vision, opts.vision_replicas, world)?;
     let mut components = Vec::new();
     let mut graph_policies = Vec::with_capacity(world);
+    let mut dense_scratch = Vec::with_capacity(world);
     let mut allowances = Vec::new();
     let mut mount = MountLoad::default();
     let mut transient = 0;
@@ -332,29 +485,15 @@ pub fn solve(
                 "TP2 reduction",
             );
         }
-        if !weights.dense.is_empty() {
-            let mut scratch: Option<ProjectionScratchLayout> = None;
-            for [n, k] in weights
-                .dense
-                .iter()
-                .map(|d| d.local_shape)
-                .collect::<std::collections::BTreeSet<_>>()
-            {
-                let layout = ProjectionScratchLayout::for_exact_core(
-                    k,
-                    n,
-                    capacity as usize,
-                    false,
-                    "fitq_q4k6",
-                    6,
-                )?;
-                if let Some(s) = &mut scratch {
-                    s.merge(&layout)?
-                } else {
-                    scratch = Some(layout)
-                }
-            }
-            for (name, bytes) in scratch.unwrap().storage()?.owners {
+        let scratch = dense_scratch_layout(
+            &weights.dense,
+            rows as usize,
+            capacity as usize,
+            fitq_prefill,
+            manifest_json.as_ref(),
+        )?;
+        if let Some(layout) = &scratch {
+            for (name, bytes) in layout.storage()?.owners {
                 add(
                     &format!("trellis.{name}"),
                     bytes as u64,
@@ -363,6 +502,7 @@ pub fn solve(
                 );
             }
         }
+        dense_scratch.push(scratch);
         // Rank::new reserves a pinned upload per stable destination before
         // serving. Media shares the dead normalization plane on the GPU.
         for (name, bytes) in [
@@ -492,6 +632,8 @@ pub fn solve(
     Ok(Admission {
         plan,
         graph_policies,
+        fitq_prefill,
+        dense_scratch,
         kv,
         slots,
         marks,

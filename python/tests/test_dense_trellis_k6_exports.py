@@ -1679,3 +1679,40 @@ def test_muse_glimmer_fitq2_dense_k6_shapes_and_zero_collateral_drift(monkeypatc
     base_by_name = {p[0]: p[:3] for p in base_progs}
     assert {p[0]: p[:3] for p in combo_progs if p[0] in base_by_name} == base_by_name
     assert [p for p in combo_policies if not p["shape"].startswith("glimmer_")] == base_policies
+
+
+def test_muse_glimmer_rust_a8_rows_and_shapes_match_exporter(monkeypatch):
+    """Guard against drift between `export_b12x_dense_trellis_k6_aot.py` and Rust admission/tests
+    (`FITQ_A8_COMPILED_ROWS` and `GLIMMER_EXPORT_SHAPES`)."""
+    import re
+
+    plain = _fitq_exporter(monkeypatch, True, fused=True, a8=True, q4k6=True)
+
+    admission_rs = (
+        ROOT / "rust/crates/cuteafd-loader-muse-glimmer/src/plan/admission.rs"
+    ).read_text(encoding="utf-8")
+    m = re.search(r"pub const FITQ_A8_COMPILED_ROWS:\s*usize\s*=\s*(\d+);", admission_rs)
+    assert m is not None, "FITQ_A8_COMPILED_ROWS missing from Muse-Glimmer admission.rs"
+    assert int(m.group(1)) == plain["FITQ_A8_MAX_ROWS"]
+
+    testing_rs = (
+        ROOT / "rust/crates/cuteafd-loader-muse-glimmer/src/families/muse_glimmer/testing.rs"
+    ).read_text(encoding="utf-8")
+    block = re.search(
+        r"pub const GLIMMER_EXPORT_SHAPES:\s*&\[\(&str,\s*usize,\s*usize,\s*usize,\s*&str\)\]\s*=\s*&\[(.*?)\];",
+        testing_rs,
+        re.DOTALL,
+    )
+    assert block is not None, "GLIMMER_EXPORT_SHAPES missing from Muse-Glimmer testing.rs"
+    rust_shapes = [
+        (name, int(k), int(n), int(side), out_dtype)
+        for name, k, n, side, out_dtype in re.findall(
+            r'\("([^"]+)",\s*(\d+),\s*(\d+),\s*(\d+),\s*"([^"]+)"\)',
+            block.group(1),
+        )
+    ]
+    exporter_shapes = [
+        (name, k, n, side, plain["output_dtype"](k, n, side))
+        for name, k, n, side in plain["GLIMMER_SHAPES"]
+    ]
+    assert rust_shapes == exporter_shapes

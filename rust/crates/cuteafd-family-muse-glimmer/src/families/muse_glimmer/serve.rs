@@ -43,6 +43,8 @@ pub struct ServeArgs {
     pub prefill_packing: crate::shared::prefill_packing::PackingMode,
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=4))]
     pub prefill_waves: Option<u8>,
+    #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
+    pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
     #[command(flatten)] pub draft_length: crate::shared::draft::length::DraftLength,
     #[command(flatten)] pub prefix: PrefixArgs,
     #[command(flatten)] pub loop_abort: crate::shared::loop_abort::LoopAbortArgs,
@@ -137,11 +139,17 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
         "Glimmer requires distinct nonnegative coordinator devices");
     cuteafd_core::concurrency::validate(FAMILY, u64::from(args.max_sequences))?;
     args.draft_length.report_inactive(false);
-    args.resolved_decode_rows()?;
+    let decode_rows = args.resolved_decode_rows()?;
     args.kv_formats()?;
     let view = args.attention.selected_view.clone().map(Ok)
         .unwrap_or_else(|| args.attention.select(&args.snapshot))?;
     args.attention.validate_view(&view)?;
+    args.fitq_prefill.check_checkpoint(
+        &args.snapshot,
+        FAMILY,
+        cuteafd_loader_placement::plan::fitq_prefill::declared_codebook(&view.config()?),
+    )?;
+    args.fitq_prefill.for_decode_rows(decode_rows)?;
     args.attention.selected_view = Some(view);
     args.prefix.resolve_entries(usize::from(args.max_sequences));
     let api = args.api.load()?;

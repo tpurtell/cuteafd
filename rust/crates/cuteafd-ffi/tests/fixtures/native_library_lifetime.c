@@ -290,9 +290,16 @@ int32_t cuteafd_reduce_compact_bf16_eight_planes_async(const uint16_t *const *pl
     return extent_only && ranks >= 1 && ranks <= 8 ? 0 : 1;
 }
 
-/* Binding-only fold stubs must fail rather than simulate successful math. */
+/* Binding-only fold stubs must fail rather than simulate successful math unless
+   a dispatch-ordering test opts into recording the F32 addition event. */
+static int f32_add_event;
+void fixture_enable_f32_add_event(void) { f32_add_event = 1; }
 int32_t cuteafd_cuda_residual_add_f32_async(const float *a, const float *b, float *out, size_t count, void *stream) {
-    (void)a; (void)b; (void)out; (void)count; (void)stream; return 1;
+    (void)stream;
+    if (!f32_add_event) return 1;
+    if (!a || !b || !out || count == 0) return 1;
+    event('+');
+    return 0;
 }
 
 /* Metadata-only scratch sizing for drafter ownership tests; no attention math. */
