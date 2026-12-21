@@ -132,6 +132,7 @@ def test_adapter_contract_audit_roles_modules_and_refusals(snapshot, tmp_path):
     adapter = muse_glimmer.Adapter(src, tiny.prompts(), core_widths=(6,), expert_bits=6)
 
     assert adapter.dense_only is True
+    assert adapter.split_outer_vision is True
     assert adapter.whole_documents is True
     assert not fitq2.has_routed_experts(adapter)
     assert adapter.units() == ["embed", "layer-00", "layer-01", "layer-02", "layer-03", "head"]
@@ -162,6 +163,9 @@ def test_adapter_contract_audit_roles_modules_and_refusals(snapshot, tmp_path):
     assert report["adapter"] == "muse_glimmer"
     assert report["dense_only"] is True
     assert report["layers"] == tiny.LAYERS
+    assert report["chat"] == muse_glimmer.CHAT
+    assert report["chat"]["current_date"] == "2026-12-21"
+    assert report["chat"]["reasoning_effort"] == "xhigh"
     assert report["tensors"]["core"] == tiny.LAYERS * 8
     assert "expert" not in report["tensors"]
     assert report["tensors"]["native"] == len(src.inventory()) - tiny.LAYERS * 8
@@ -178,12 +182,30 @@ def test_adapter_contract_audit_roles_modules_and_refusals(snapshot, tmp_path):
 
     pins = adapter.pins()
     assert "transformers" in pins and len(pins["transformers"]["revision"]) >= 40
+    assert pins["chat"] == muse_glimmer.CHAT
+    assert pins["chat"]["current_date"] == "2026-12-21"
+    assert pins["chat"]["reasoning_effort"] == "xhigh"
     assert any(p.endswith("modeling_muse_glimmer.py") for p in adapter.numeric_files)
 
     from mcq.adapters import _template
     public = lambda cls: {k for k in vars(cls) if not k.startswith("_")}
     assert public(_template.Adapter) <= public(muse_glimmer.Adapter)
-    assert public(muse_glimmer.Adapter) - public(_template.Adapter) == {"dense_only", "head_logits"}
+    assert public(muse_glimmer.Adapter) - public(_template.Adapter) == {
+        "dense_only", "head_logits", "split_outer_vision",
+    }
+
+    # MuseGlimmer opts into outer-vision splitting: when embed_tokens + vision exceed max_bytes,
+    # Plan.from_adapter splits them across shards while split_outer_vision=False merges them.
+    embed_nbytes = src.inventory()[muse_glimmer.EMBEDDING].nbytes
+    vision_names = [n for n in src.inventory() if n.startswith(muse_glimmer.VISION_PREFIXES)]
+    vision_nbytes = sum(src.inventory()[n].nbytes for n in vision_names)
+    tight_max = max(embed_nbytes, vision_nbytes) + 8_192
+    assert embed_nbytes + vision_nbytes > tight_max
+    split_plan = fitq2.Plan.from_adapter(adapter, core_code="fq6", min_bytes=1, max_bytes=tight_max)
+    unsplit_plan = fitq2.Plan.from_adapter(adapter, core_code="fq6", split_outer_vision=False,
+                                           min_bytes=1, max_bytes=tight_max)
+    assert all(split_plan.shard_of[n] != split_plan.shard_of[muse_glimmer.EMBEDDING] for n in vision_names)
+    assert all(unsplit_plan.shard_of[n] == unsplit_plan.shard_of[muse_glimmer.EMBEDDING] for n in vision_names)
 
     # Fail-closed refusal on a tampered checkpoint (extra tensor in inventory).
     broken = tmp_path / "broken-snap"
@@ -243,9 +265,12 @@ def test_real_cached_4bc2b4050e6e_headers_audit_and_fitq2_plan(tmp_path):
     assert len(plan.files) == 7
     total_bytes = sum(plan.sizes[f] for f in plan.files)
     assert total_bytes == 28_112_535_552
-    # Every shard fits strictly within TJ's 2..5 GB rule.
+    # Every shard fits strictly within TJ's 2..5 GB rule, with embed_tokens separate from the 50L vision tower.
     for filename in plan.files:
         assert 2_000_000_000 <= plan.sizes[filename] <= 5_000_000_000, (filename, plan.sizes[filename])
+    real_vision = [n for n in src.inventory() if n.startswith(muse_glimmer.VISION_PREFIXES)]
+    assert real_vision
+    assert all(plan.shard_of[n] != plan.shard_of[muse_glimmer.EMBEDDING] for n in real_vision)
 
 
 def test_probe_and_end_to_end_forward_match_vendor_bit_for_bit(snapshot, tmp_path, monkeypatch):
@@ -423,6 +448,13 @@ def test_full_cli_run_verify_fitq2_card_and_resume_byte_exact(snapshot, tmp_path
     assert len(signs) == tiny.LAYERS * 2  # k128 + k256 per layer on tiny model
     addendum = json.loads((pkg_dir / fitq2.ADDENDUM).read_text())
     assert addendum["schema"] == fitq2.ADDENDUM_SCHEMA and addendum["family"] == "muse_glimmer"
+    assert addendum["provenance"]["chat"] == muse_glimmer.CHAT
+    assert addendum["provenance"]["chat"]["current_date"] == "2026-12-21"
+    assert addendum["provenance"]["chat"]["reasoning_effort"] == "xhigh"
+    run_doc = json.loads((base / "root/run.json").read_text())
+    assert run_doc["provenance"]["chat"] == muse_glimmer.CHAT
+    journal_id = json.loads((base / "root/journal/identity.json").read_text())
+    assert journal_id["identity"]["recipe"]["pins"]["chat"] == muse_glimmer.CHAT
     assert "reply_ref" not in addendum
     assert not list(pkg_dir.glob("reply-ref-*"))
 
@@ -454,6 +486,7 @@ def test_full_cli_run_verify_fitq2_card_and_resume_byte_exact(snapshot, tmp_path
     assert "`lm_head`, norms and other native tensors" in card_text
     assert "CuteAFD's FITQ 2.0 loader" in card_text
     assert "Engine fidelity is not measured yet." in card_text
+    assert '- **Chat template options:** `current_date="2026-12-21"`, `reasoning_effort="xhigh"`.' in card_text
     assert "FITQp" not in card_text and "-MC" not in card_text
     release.check_card(card_path, pkg_dir, pkg_name)
     assert not release.fitq2_has_experts(pkg_dir)
