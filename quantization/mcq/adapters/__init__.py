@@ -13,6 +13,23 @@ import importlib
 from typing import Callable
 
 
+# Tensor roles every adapter shares, named for what a tensor does rather than for its checkpoint name or layer. An
+# adapter maps its own names onto them; the rule for each role lives here.
+#
+# ``mtp_envelope``: a bundled MTP drafter's input projection over the next-token embedding and the target's hidden
+# state (NemoChonk ``mtp_linear``, Qwen4 ``mtp.fc``). Its hidden half is close to a scaled identity, which no core code
+# holds: NemoChonk Flash's fq6 encode misses the 1e-3 bar by 50-150x on that half (#986, diagnostic job 30875). So it
+# stays native, BF16 byte for byte, at every core bitrate: TJ, Ask #349 (2026-12-21), an exception to #1079 for this
+# projection only. Every other MTP core matrix follows the core bitrate.
+MTP_ENVELOPE = "mtp_envelope"
+NATIVE_ROLES = frozenset({MTP_ENVELOPE})
+
+
+def stays_native(role):
+    """Whether a tensor of this shared role (``None``: none) is native whatever the recipe's core widths."""
+    return role in NATIVE_ROLES
+
+
 @dataclass(frozen=True)
 class Module:
     """One quantized projection: its source tensor and the widths it is stored at.

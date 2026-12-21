@@ -60,19 +60,20 @@ def test_units_kinds_roles_and_modules_follow_params(adapter):
     assert all((m.in_features, m.out_features) == (128, 128) for m in experts)
     assert [m.name for m in adapter.modules("head")] == ["output"]
     mtp = adapter.modules("layer-05")
-    # The envelope projection first (its output is the block's input), then the block's core (#1079).
-    assert [m.name for m in mtp[:7]] == ["mtp_linear", *[f"mtp_layers.0.{leaf}" for leaf in (
-        "attention.wq", "attention.wk", "attention.wv", "attention.wo", "shared_experts.w1", "shared_experts.w2")]]
-    assert (mtp[0].in_features, mtp[0].out_features) == (2 * tiny.WIDTH, tiny.WIDTH) and not mtp[0].expert
-    assert all(m.drafter for m in mtp[7:]) and len(mtp) == 7 + 2 * tiny.EXPERTS
+    # The block's core (#1079); the envelope projection is native by its shared role (TJ, Ask #349).
+    assert [m.name for m in mtp[:6]] == [f"mtp_layers.0.{leaf}" for leaf in (
+        "attention.wq", "attention.wk", "attention.wv", "attention.wo", "shared_experts.w1", "shared_experts.w2")]
+    assert all(not m.expert and m.bits == adapter.core_widths for m in mtp[:6])
+    assert all(m.drafter for m in mtp[6:]) and len(mtp) == 6 + 2 * tiny.EXPERTS
     role = adapter.role
     assert role("layers.3.experts.7.w2.weight") == role("layers.3.experts.7.w2.weight_scale") == "expert"
     assert role("mtp_layers.0.experts.7.w1.weight_scale") == "drafter"
-    assert role("layers.3.shared_experts.w1.weight") == role("output.weight") == role("mtp_linear.weight") == "core"
+    assert role("layers.3.shared_experts.w1.weight") == role("output.weight") == "core"
+    assert role("mtp_layers.0.attention.wq.weight") == role("mtp_layers.0.shared_experts.w2.weight") == "core"
     for name in ("layers.3.routed_expert_down_proj.weight", "layers.3.routed_expert_up_proj.weight",
                  "layers.3.attention.indexer.wq_b.weight", "layers.0.attention.w_decay.weight", "layers.3.gate.weight",
                  "layers.3.router_biases", "mtp_norm.weight", "mtp_norm_e.weight", "mtp_norm_h.weight",
-                 "tok_embeddings.weight", "vision_encoder.ln_pre.weight"):
+                 "mtp_linear.weight", "tok_embeddings.weight", "vision_encoder.ln_pre.weight"):
         assert role(name) == "native", name
     # The MTP envelope belongs to the MTP unit, not the head.
     owners = adapter._owners
@@ -217,12 +218,57 @@ def test_the_mtp_unit_is_held_to_the_drafter_s_own_forward(snapshot, tmp_path, m
         probed(sourcing.SnapshotSource(snapshot), tmp_path, records=[tiny.prompts()[1]])
 
 
-def test_the_envelope_hessian_takes_mtp_linear_s_own_input(adapter, snapshot):
-    """``mtp_linear``'s captured rows are exactly what the projection received (a pre-hook on it): the normed
-    next-token embedding beside the normed target output."""
+def test_the_mtp_envelope_stays_native_bf16_byte_for_byte(tmp_path, monkeypatch):
+    """TJ, Ask #349: the envelope projection (shared role ``mtp_envelope``) is a native exact BF16 record of the MTP unit,
+    written from the source bytes, at every core bitrate; the MTP block's core matrices keep the core code (#1079)."""
+    from safetensors import safe_open
+    from mcq import allocate, fitq2, journal as journaling
+    assert adapters.stays_native(adapters.MTP_ENVELOPE) and not adapters.stays_native(None)
+    assert nemochonk.SHARED_ROLES == {"mtp_linear.weight": adapters.MTP_ENVELOPE}
+    snapshot, _ = _fitq2_tiny_snapshot(tmp_path)
+    ad = nemochonk.Adapter(sourcing.SnapshotSource(snapshot), tiny.prompts(), core_widths=(6,), expert_bits=3.5)
+    mtp, width = ad._unit(ad.layers), ad.width
+    assert ad.role("mtp_linear.weight") == "native" and ad._owners["mtp_linear.weight"] == mtp
+    assert "envelope" not in ad._taps[mtp]
+    core = [m.name for m in ad.modules(mtp) if not m.expert]
+    plan = fitq2.Plan.from_adapter(ad, core_code="fq6",
+                                   mix=allocate.Split((2.5, 3.5), 3, allocate.matrices(ad), encode.Fitq2Codec()))
+    record = plan.records["mtp_linear.weight"]
+    assert (record["kind"], record["dtype"], record["unit"], record["shape"]) == (
+        "exact", "BF16", mtp, [width, 2 * width])
+    assert core and all((plan.records[name + ".weight"]["kind"], plan.records[name + ".weight"]["code"]) ==
+                        ("packed", "fq6") for name in core)
+
+    written = {}
+    monkeypatch.setattr(fitq2.Writer, "exact",
+                        lambda self, unit, name, data: written.__setitem__(name, bytes(memoryview(data).cast("B"))))
+    journal = journaling.Journal(tmp_path / "journal", tmp_path / "out", dict(test="mtp-envelope-native"),
+                                 [f"pkg/{name}" for name in plan.files])
+    try:
+        sink = fitq2.Writer(journal, plan, ad, directory="pkg", provenance=dict(schema="test"))
+        reads = ad.read_plan(mtp)
+        with ad.source.open(reads, tmp_path / "prefetch") as prefetcher:
+            for read in reads:
+                with prefetcher.take(read.id) as lease:
+                    sink.original(mtp, lease)
+    finally:
+        journal.close()
+    index = json.loads((snapshot / "consolidated.safetensors.index.json").read_text())["weight_map"]
+    with safe_open(str(snapshot / index["mtp_linear.weight"]), "pt") as file:
+        expected = journaling.tensor_bytes(file.get_tensor("mtp_linear.weight"))
+    assert written["mtp_linear.weight"] == bytes(memoryview(expected).cast("B"))
+
+
+def test_a_tapped_envelope_takes_mtp_linear_s_own_input(snapshot, monkeypatch):
+    """Where the envelope is a core projection (its shared role not native), its captured rows are exactly what the
+    projection received (a pre-hook on it): the normed next-token embedding beside the normed target output."""
     from types import SimpleNamespace
     import torch.nn.functional as F
     from safetensors.torch import load_file
+    monkeypatch.setattr(nemochonk, "stays_native", lambda role: False)
+    adapter = nemochonk.Adapter(sourcing.SnapshotSource(snapshot), tiny.prompts())
+    assert adapter._taps["layer-05"]["envelope"] == {"mtp_linear": "mtp_linear"}
+    assert adapter.modules("layer-05")[0].name == "mtp_linear" and adapter.role("mtp_linear.weight") == "core"
     tensors = {}
     for path in sorted(snapshot.glob("consolidated-*.safetensors")):
         tensors.update(load_file(str(path)))
@@ -820,15 +866,10 @@ def test_fitq2_record_layer_matches_sublayer_map_on_tiny_nano_and_flash(adapter,
         assert "mtp_layers.0.experts.0.w1.weight" in real_contract
 
 
-def test_fitq2_writer_tiny_rust_fixture_is_in_sync(tmp_path):
-    """Regenerate the tiny mixed ``fq2p5+fq3p5`` + ``fq6`` NemoChonk FITQ 2.0 package through the real
-    ``NemoChonkAdapter`` + ``fitq2.Plan.from_adapter`` + ``fitq2.Writer`` pipeline, verify it with ``fitq2_verify``,
-    and assert byte-for-byte agreement with the checked-in Rust test fixture so writer and runtime cannot drift."""
-    import struct
-    import numpy as np
+def _fitq2_tiny_snapshot(tmp_path):
+    """A tiny NemoChonk snapshot in FITQ 2.0's shape (every matrix a multiple of 128) with the MTP drafter: its
+    directory and hybrid pattern. The ``fitq2_writer_tiny`` Rust fixture is this snapshot through the real writer."""
     from safetensors.torch import save_file
-    from mcq import allocate, fitq2, fitq2_verify, journal as journaling
-
     pattern = "M-M*EMEM-"
     sharing = ",".join("full" if m == "*" else "off" for m in pattern)
     dsa_trunk = dict(topk=4, n_heads=4, head_dim=128, rope_head_dim=0, match_nope=True, ssmax_scaling=False,
@@ -870,6 +911,18 @@ def test_fitq2_writer_tiny_rust_fixture_is_in_sync(tmp_path):
         metadata=dict(total_size=sum(t.numel() * t.element_size() for t in tensors.values())),
         weight_map={k: "consolidated-00001-of-00001.safetensors" for k in sorted(tensors)},
     ), sort_keys=True))
+    return snap, pattern
+
+
+def test_fitq2_writer_tiny_rust_fixture_is_in_sync(tmp_path):
+    """Regenerate the tiny mixed ``fq2p5+fq3p5`` + ``fq6`` NemoChonk FITQ 2.0 package through the real
+    ``NemoChonkAdapter`` + ``fitq2.Plan.from_adapter`` + ``fitq2.Writer`` pipeline, verify it with ``fitq2_verify``,
+    and assert byte-for-byte agreement with the checked-in Rust test fixture so writer and runtime cannot drift."""
+    import struct
+    import numpy as np
+    from mcq import allocate, fitq2, fitq2_verify, journal as journaling
+
+    snap, pattern = _fitq2_tiny_snapshot(tmp_path)
 
     ad = nemochonk.Adapter(sourcing.SnapshotSource(snap), tiny.prompts(), core_widths=(6,), expert_bits=3.5)
     mix = allocate.Split((2.5, 3.5), 3, allocate.matrices(ad), encode.Fitq2Codec())

@@ -22,8 +22,9 @@ BF16 rows: ``w1`` the BF16 latent input, ``w2`` the vendor's W4A16 activation of
 weighted. The boundary after each layer is the vendor's W4A8 forward (MXFP8 activations into the source experts), the
 routed sum in FP32 in ascending expert order as the reference sums it. Core: every attention projection but the
 indexer, the GDP decay/beta and the latent projections; the shared expert, the dense FFN and ``output``; in the MTP
-unit ``mtp_linear``, its attention and shared expert (#1079: a bundled drafter's eligible projections follow the core
-bitrate). Everything else is native, byte for byte, the envelope norms ``mtp_norm_e``/``mtp_norm_h`` too. The MTP
+unit its attention and shared expert (#1079: a bundled drafter's eligible projections follow the core bitrate).
+Everything else is native, byte for byte: the envelope norms ``mtp_norm_e``/``mtp_norm_h`` and the envelope projection
+``mtp_linear`` too (shared role ``mtp_envelope``, ``adapters.NATIVE_ROLES``: TJ, Ask #349). The MTP
 block's routed experts are the drafter's: packed in the compact views and FITQ 2.0, MXFP4 in ``original``.
 
 Whole documents: GDP runs over the whole record (chunked, as the engine prefills); DSA runs ``QUERY_BLOCK`` queries at
@@ -42,16 +43,18 @@ import torch.nn.functional as F
 
 from .. import calibrate, source as sourcing, tekken
 from ..fork import REPOSITORY
-from . import Module
+from . import MTP_ENVELOPE as ENVELOPE_ROLE, Module, stays_native
 
 REFERENCE = REPOSITORY / "python/reference"
 EXPERT_STAGES = (("w1",), ("w2",))
 PARTS = ("w1", "w2")
 MTP_UNIT_PREFIX = "mtp_layers.0."
 HEAD_NATIVE = ("wide_residual_readout.read_logit", "norm.weight")
-# The MTP input envelope (``NemoChonkMTP.forward``): owned by the MTP unit; ``mtp_linear`` is core, the norms native.
+# The MTP input envelope (``NemoChonkMTP.forward``): owned by the MTP unit, all native (the norms, and ``mtp_linear`` by
+# its shared role).
 MTP_ENVELOPE = ("mtp_norm_e.weight", "mtp_norm_h.weight", "mtp_linear.weight")
 ENVELOPE = "mtp_linear"            # the envelope projection: on the MTP unit's module, beside (not in) its block
+SHARED_ROLES = {ENVELOPE + ".weight": ENVELOPE_ROLE}
 EMBED_NATIVE = ("tok_embeddings.", "vision_encoder.", "patch_merger.", "vision_language_adapter.",
                 "pre_mm_projector_norm.")
 GROUP_SIZE = 16                    # experts per read unit: orchestration, not numerics
@@ -361,6 +364,10 @@ class Adapter:
             if index == self.layers:
                 # The envelope runs first: its output is the block's input.
                 taps[unit] = dict(envelope={ENVELOPE: ENVELOPE}, **taps[unit])
+            # A projection whose shared role stays native is no core module and is not tapped.
+            taps[unit] = {tap: kept for tap, leaves in taps[unit].items()
+                          if (kept := {name: path for name, path in leaves.items()
+                                       if not stays_native(SHARED_ROLES.get(name + ".weight"))})}
         return paths, taps
 
     def units(self):
@@ -656,13 +663,15 @@ class Adapter:
         """The MTP block's input from the target's normed output at 0..T-2 (``target``, the head's boundary):
         ``mtp_linear`` over the normed next-token embedding beside the normed target, as ``NemoChonkMTP.forward``
         computes it (python/reference/families/nemochonk/model.py:1505-1511; no position is masked, and the block's
-        residual and ``mtp_norm`` follow at :1527-1528). ``mtp_linear``'s input goes to ``seen["envelope"]``, taken by
-        a pre-hook on the projection itself."""
+        residual and ``mtp_norm`` follow at :1527-1528). Where ``mtp_linear`` is a tapped core projection, its input goes
+        to ``seen["envelope"]``, taken by a pre-hook on the projection itself; its shared role keeps it native now."""
         ops, eps = self._r.ops, self.config.norm_eps
         if len(ids) - 1 != len(target):
             raise ValueError("the MTP envelope pairs the target's rows 0..T-2 with tokens 1..T-1")
         e = ops.rms_norm(self._embedded(module, ids, target), module.norm_e, eps)
         h = ops.rms_norm(target, module.norm_h, eps)
+        if "envelope" not in self._taps[self._unit(module.index)]:
+            return module.envelope(torch.cat([e, h], dim=-1))
         hook = module.envelope.register_forward_pre_hook(lambda _, args: seen.__setitem__("envelope", args[0]))
         try:
             return module.envelope(torch.cat([e, h], dim=-1))

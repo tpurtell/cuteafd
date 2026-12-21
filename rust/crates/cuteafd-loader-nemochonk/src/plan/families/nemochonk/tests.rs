@@ -7711,12 +7711,21 @@ mod fitq2_native_tests {
         assert_eq!(manifest.records["tok_embeddings.weight"].layer, -1);
         assert_eq!(manifest.records["output.weight"].layer, -1);
         assert_eq!(manifest.records["mtp_norm.weight"].layer, 9);
-        // #1079: the MTP unit owns its envelope; `mtp_linear` is core at the core code, the norms native.
+        // #1079: the MTP unit owns its envelope; the norms and `mtp_linear` stay native BF16 (TJ, Ask #349: the
+        // shared `mtp_envelope` role), while the MTP block's core keeps the core code.
         for name in ["mtp_linear.weight", "mtp_norm_e.weight", "mtp_norm_h.weight"] {
             assert_eq!(manifest.records[name].layer, 9, "{name}");
         }
-        assert!(matches!(
+        assert_eq!(
             manifest.records["mtp_linear.weight"].kind,
+            cuteafd_loader_io::formats::fitq2::Kind::Exact
+        );
+        assert_eq!(
+            crate::families::nemochonk::core::MtpLinear::in_fitq2(manifest).unwrap(),
+            crate::families::nemochonk::core::MtpLinear::Bf16
+        );
+        assert!(matches!(
+            manifest.records["mtp_layers.0.attention.wq.weight"].kind,
             cuteafd_loader_io::formats::fitq2::Kind::Linear { .. }
         ));
         assert_eq!(manifest.records["layers.1.ffn.ffn.w1.weight"].layer, 0);
@@ -7771,7 +7780,6 @@ mod fitq2_native_tests {
             &real_cfg_json,
             &Fitq2FixtureOpts {
                 include_mtp: true,
-                quantized_mtp_linear: true,
                 include_vision: false,
                 mtp_routed_fitq2: true,
                 routed_codes: vec!["fq2p5", "fq3p5"],
