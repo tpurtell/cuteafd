@@ -93,12 +93,18 @@ impl<'a> Qwen4Dflash<'a> {
             ensure!(parsed.warm_identity(&cuteafd_loader_io::default_hf_home(), warm.layout(), warm.identity.target())? == warm.identity,
                 "Qwen4 warm DFlash2 checkpoint changed after admission");
         }
-        match &engine.weights.head {
-            Qwen4Head::Bf16(_) => {}
-            // An MC split view's trellis or block-FP8 head, through its own admitted draft scratch.
-            Qwen4Head::Trellis(_) | Qwen4Head::BlockFp8 { .. } => { engine.compact_draft_head()?; }
-            Qwen4Head::Fp8 { .. } => anyhow::bail!("Qwen4 DFlash2 drafts through the BF16 or an MC split target head"),
-        }
+        let target_projection = match &engine.weights.head {
+            Qwen4Head::Bf16(_) => TargetProjection::Bf16,
+            // An MC split view's or native FITQ 2.0's trellis / block-FP8 head launches through
+            // its own admitted draft scratch (`TargetHead::Launch`) and never invokes cuBLAS.
+            Qwen4Head::Trellis(_) | Qwen4Head::BlockFp8 { .. } => {
+                engine.compact_draft_head()?;
+                TargetProjection::Native
+            }
+            Qwen4Head::Fp8 { .. } => anyhow::bail!(
+                "Qwen4 DFlash2 drafts through the BF16, MC split, or FITQ 2.0 trellis target head"
+            ),
+        };
         let library = engine.library;
         let device = Device { library, id: library.cuda_get_device()? };
         let tag = || ArenaTag::drafter_weights("qwen4/dflash2");
@@ -114,7 +120,7 @@ impl<'a> Qwen4Dflash<'a> {
             let file = if crate::shared::experts::rtx::dense::is_recording() { Vec::new() } else {
                 dflash::prefetch(snapshot).join().map_err(|_| anyhow::anyhow!("Qwen4 DFlash2 read panicked"))??
             };
-            DflashDrafter::load_with_config(library, engine.programs, TargetProjection::Bf16, snapshot, config, file, engine.stream,
+            DflashDrafter::load_with_config(library, engine.programs, target_projection, snapshot, config, file, engine.stream,
                 engine.slots, sequences, mask, true, cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::MoeDrafter::REPRESENTATION,
                 crate::shared::fp8_linear::Fp8Scales::Amax, crate::shared::fp8_linear::Fp8Rows::W8a16, kv_cache,
                 |id, name, bytes| {
@@ -330,7 +336,9 @@ pub fn draft(engine: &Qwen4Engine<'_>, seqs: &mut [DraftSeq<'_>], timing: &mut D
         match &engine.weights.head {
             Qwen4Head::Bf16(head) => Ok(TargetHead::Bf16Buffer(&head.buffer)),
             Qwen4Head::Trellis(_) | Qwen4Head::BlockFp8 { .. } => engine.compact_draft_head(),
-            Qwen4Head::Fp8 { .. } => anyhow::bail!("Qwen4 DFlash2 needs the BF16 or an MC split target head"),
+            Qwen4Head::Fp8 { .. } => anyhow::bail!(
+                "Qwen4 DFlash2 needs the BF16, MC split, or FITQ 2.0 trellis target head"
+            ),
         }
     };
     head()?;

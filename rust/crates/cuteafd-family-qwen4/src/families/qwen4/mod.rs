@@ -356,7 +356,7 @@ impl EngineArgs {
 
     /// The same object supplies the block size, owner sizing, programs and
     /// actual native load. A stale preflight descriptor fails closed.
-    fn resolve_drafter(&self) -> Result<Option<std::borrow::Cow<'_, cuteafd_loader_qwen4::families::qwen4::draft_prefix::ParsedDrafter>>> {
+    pub(super) fn resolve_drafter(&self) -> Result<Option<std::borrow::Cow<'_, cuteafd_loader_qwen4::families::qwen4::draft_prefix::ParsedDrafter>>> {
         use cuteafd_loader_qwen4::families::qwen4::draft_prefix::ParsedDrafter;
         use std::borrow::Cow;
         match (&self.draft, &self.parsed_drafter) {
@@ -2922,10 +2922,10 @@ impl Opened {
         };
         use cuteafd_loader_qwen4::{
             families::qwen4::fitq2::{
-                verify_program_bank, Fitq2LiveSparkSample, Qwen4Fitq2MemoryTable,
-                Qwen4Fitq2StagingPlan,
+                verify_program_bank_with_draft, Fitq2DraftAdmission, Fitq2ExternalDraftBank,
+                Fitq2LiveSparkSample, Qwen4Fitq2MemoryTable, Qwen4Fitq2StagingPlan,
             },
-            placement::families::qwen4::moe_plan::MountMode,
+            placement::families::qwen4::moe_plan::{MoeDrafter, MountMode},
         };
 
         ensure!(
@@ -2936,9 +2936,14 @@ impl Opened {
             graph_census_trial_cap.is_none(),
             "Qwen4 MoE native FITQ 2.0 does not support --graph-census-trial-cap"
         );
+        check_draft_target(self.cfg.architecture, args)?;
         ensure!(
-            args.draft.is_none(),
-            "Qwen4 MoE native FITQ 2.0 does not enable external DFlash2 drafting"
+            !(args.draft.is_some() && draft.is_some()),
+            "Qwen4 MoE native FITQ 2.0 cannot combine external --draft (DFlash2) with native MTP"
+        );
+        ensure!(
+            args.warm_prefix.is_none(),
+            "Qwen4 MoE native FITQ 2.0 does not enable --qwen4-moe-prefix-draft (warm DFlash2 prefix rings); use cold DFlash2"
         );
         ensure!(
             args.serving_encoder.is_none()
@@ -3002,19 +3007,42 @@ impl Opened {
             );
             rank_sms.push(device.run(|| self.library.sm_count())?);
         }
-        let mut bank = verify_program_bank(
+        let external_draft_config = args.resolve_drafter()?;
+        let sequences = args.slots.max(1);
+        let external_drafter = external_draft_config
+            .as_deref()
+            .map(|parsed| {
+                MoeDrafter::check_tap_successors(&self.cfg, parsed.config())?;
+                MoeDrafter::new(
+                    &self.cfg,
+                    parsed,
+                    sequences,
+                    sequences,
+                    u64::try_from(rank_sms[0])?,
+                    args.draft_kv_cache,
+                )
+            })
+            .transpose()?;
+        let external_bank = external_draft_config.as_deref().map(|parsed| Fitq2ExternalDraftBank {
+            parsed,
+            sequences,
+        });
+        let mut bank = verify_program_bank_with_draft(
             &catalog,
             &topology,
             &args.manifest,
             args.fitq_prefill,
             fitq2.spark_reply,
             &rank_sms,
+            external_bank,
         )?;
         let draft_rows = topology.bound_rows();
         let draft_experts = draft.map(|d| d.placement(&self.cfg, &fitq2.view, draft_rows)).transpose()?;
-        let draft_programs = draft.map(|d| d.native().admit_programs(
-            &mut bank, &topology, &rank_sms, &args.manifest,
-        )).transpose()?.unwrap_or_default();
+        let draft_programs = if let Some(d) = draft {
+            d.native().admit_programs(&mut bank, &topology, &rank_sms, &args.manifest)?
+        } else {
+            bank.draft_programs.clone()
+        };
         let split_feedback = draft.is_some_and(|d| d.native().split_feedback());
         let staging = Qwen4Fitq2StagingPlan::build(
             &fitq2.view,
@@ -3201,13 +3229,21 @@ impl Opened {
                 )?,
             })
         }).transpose()?;
+        let draft_admission = match (draft_memory, external_drafter.as_ref()) {
+            (Some(_), Some(_)) => anyhow::bail!(
+                "Qwen4 MoE native FITQ 2.0 cannot combine external DFlash2 with native MTP"
+            ),
+            (Some(mtp), None) => Some(Fitq2DraftAdmission::NativeMtp(mtp)),
+            (None, Some(drafter)) => Some(Fitq2DraftAdmission::ExternalDflash(drafter)),
+            (None, None) => None,
+        };
         let memory_layout = fitq2_startup::admit_fitq2_live_memory(
             args,
             &live_fitq2,
             &table,
             &rtx_live_samples,
             spark_live_samples.as_deref(),
-            draft_memory,
+            draft_admission,
         )?;
         let pool = usize::try_from(
             memory_layout
@@ -3217,6 +3253,14 @@ impl Opened {
                 .kv_tokens,
         )?;
         let max_context = crate::shared::context::pool_context(self.cfg.family_id(), context, pool)?;
+        let host_draft = match (draft, external_drafter.as_ref()) {
+            (Some(mtp), None) => Some(fitq2_startup::Fitq2HostDraft::NativeMtp(mtp)),
+            (None, Some(drafter)) => Some(fitq2_startup::Fitq2HostDraft::ExternalDflash(drafter)),
+            (None, None) => None,
+            (Some(_), Some(_)) => anyhow::bail!(
+                "Qwen4 MoE native FITQ 2.0 cannot combine external DFlash2 with native MTP"
+            ),
+        };
         let admitted_host = fitq2_startup::admit_fitq2_host_memory(
             args,
             &self.cfg,
@@ -3224,7 +3268,7 @@ impl Opened {
             &live_fitq2,
             pool,
             max_context,
-            draft,
+            host_draft,
         )?;
 
         let rtx_preflight = fitq2_startup::preflight_admitted_rtx(
@@ -3276,6 +3320,34 @@ impl Opened {
             rows: u64::try_from(live_fitq2.topology.prefill_rows)?,
             waves: u64::try_from(live_fitq2.topology.prefill_waves)?,
         };
+        for warning in (cuteafd_loader_qwen4::plan::families::qwen4_moe::measured::ServingCell {
+            config: &self.checkpoint.config,
+            core: args.core_view,
+            rtx: devices.len(),
+            sparks: active_spark_world,
+            speculator: if external_drafter.is_some() {
+                "dflash2"
+            } else if draft.is_some() {
+                "mtp"
+            } else {
+                "off"
+            },
+            kv: args.kv_format,
+            fitq_prefill: live_fitq2.bank.resolved_prefill.core,
+            vision: false,
+        })
+        .unmeasured()
+        {
+            warning.emit();
+        }
+        if let Some(drafter) = external_drafter.as_ref() {
+            crate::shared::draft::report::publish(admission::fitq2_dflash_report(
+                &device_ids,
+                &memory_layout,
+                drafter,
+                &live_fitq2.bank.core_charges,
+            )?);
+        }
         admission::publish_allocating_reconciliation_for_family_with_witness(
             self.cfg.family_id(),
             args,
@@ -3473,7 +3545,7 @@ impl Opened {
                 args.prefill_rows,
                 prefill_shape,
                 pool.div_ceil(engine::PAGE_ROWS),
-                args.slots,
+                sequences,
                 live_fitq2.topology.decode_rows,
                 args.kv_format,
                 mounted.embedding,
@@ -3514,6 +3586,15 @@ impl Opened {
         engine.admitted_host = Some(admitted_host.host);
         engine.admit_host_memory(args)?;
         engine.prepare_prefill_units()?;
+        if let Some(snapshot) = args.draft.as_ref() {
+            let parsed = external_draft_config
+                .as_deref()
+                .context("missing admitted Qwen4 FITQ 2.0 DFlash2 descriptor")?;
+            let dflash = devices[0].run(|| {
+                dflash::Qwen4Dflash::load(&engine, snapshot, args.draft_kv_cache, parsed, sequences, None)
+            })?;
+            engine.install_dflash(dflash)?;
+        }
         crate::shared::memory_report::release_load_staging(&self.library)?;
         let result = body(&engine);
         if devices.len() == 2 {

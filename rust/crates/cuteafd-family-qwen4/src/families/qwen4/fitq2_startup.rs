@@ -15,7 +15,7 @@
 //!   excludes KV-cache capacity and coordinator serving overhead, which remain gated on
 //!   `#1061` and coordinator KV-pool admission).
 
-use super::{engine, weights::fitq2_mtp::{DraftExecution, mount_load}, EngineArgs};
+use super::{check_draft_target, engine, weights::fitq2_mtp::{DraftExecution, mount_load}, EngineArgs};
 use crate::shared::{
     experts::{
         exl3::{
@@ -58,15 +58,16 @@ use cuteafd_loader_qwen4::{
         fitq2::{
             build_fitq2_qwen_host, fitq2_ple_table_info_from_checkpoint, package_root_beside,
             solve_fitq2_memory_layout_with_draft, spark_census_workspace_bound,
-            verify_program_bank, Fitq2DraftMemory, Fitq2LiveRtxSample, Fitq2LiveSamples,
-            Fitq2LiveSparkSample, ProgramBankVerification, Qwen4Fitq2Catalog,
-            Qwen4Fitq2MemoryTable, Qwen4Fitq2StagingPlan, Qwen4Fitq2Topology,
+            verify_program_bank_with_draft, Fitq2DraftAdmission,
+            Fitq2ExternalDraftBank, Fitq2LiveRtxSample, Fitq2LiveSamples, Fitq2LiveSparkSample,
+            ProgramBankVerification, Qwen4Fitq2Catalog, Qwen4Fitq2MemoryTable,
+            Qwen4Fitq2StagingPlan, Qwen4Fitq2Topology,
         },
         Qwen4Config,
     },
     placement::families::qwen4::{
         host::{units_of, HostMemory, QwenHost},
-        moe_plan::MountMode,
+        moe_plan::{draft_head_rows, MoeDrafter, MountMode},
     },
 };
 use std::{
@@ -128,6 +129,15 @@ pub(super) fn validate_execution(
         "Qwen4 MoE FITQ 2.0 checkpoints have one quantized core; CORE_VIEW={} is not accepted (no MC views)",
         args.core_view.name()
     );
+    check_draft_target(cfg.architecture, args)?;
+    ensure!(
+        !(args.draft.is_some() && draft.is_some()),
+        "Qwen4 MoE native FITQ 2.0 cannot combine external --draft (DFlash2) with native MTP"
+    );
+    ensure!(
+        args.warm_prefix.is_none(),
+        "Qwen4 MoE native FITQ 2.0 does not enable --qwen4-moe-prefix-draft (warm DFlash2 prefix rings); use cold DFlash2"
+    );
     if draft.is_some() {
         ensure!((1..engine::DECODE_ROWS).contains(&args.mtp) && args.kv_format.bms_layout().is_none(),
             "Qwen4 FITQ MTP requires a positive draft depth below decode capacity and non-BMS KV");
@@ -136,6 +146,12 @@ pub(super) fn validate_execution(
             args.mtp == 0,
             "Qwen4 MoE native FITQ 2.0 checkpoints leave stored MTP weights inactive; set SPECULATOR=dflash2 or off"
         );
+    }
+    if let Some(parsed) = args.resolve_drafter()? {
+        MoeDrafter::check_tap_successors(cfg, parsed.config())?;
+        let sequences = u32::try_from(args.slots.max(1))
+            .context("Qwen4 MoE FITQ 2.0 DFlash2 sequence count overflow")?;
+        draft_head_rows(parsed.config().block, sequences)?;
     }
     ensure!(
         !args.shared_only && args.expert_window.is_none(),
@@ -233,13 +249,20 @@ pub fn validate_qwen4_fitq2_preflight_estimate(
     let view = CheckpointView::select(&req.args.snapshot, req.args.core_view)?;
     let (catalog, topology) =
         validate_qwen4_fitq2_cli_and_catalog(req.args, &cfg, &view, req.mount_mode)?;
-    let bank = verify_program_bank(
+    let external_draft = req.args.resolve_drafter()?;
+    let sequences = req.args.slots.max(1);
+    let external_bank = external_draft.as_deref().map(|parsed| Fitq2ExternalDraftBank {
+        parsed,
+        sequences,
+    });
+    let bank = verify_program_bank_with_draft(
         &catalog,
         &topology,
         &req.args.manifest,
         req.args.fitq_prefill,
         req.spark_reply,
         req.rank_sms,
+        external_bank,
     )?;
     let memory = Qwen4Fitq2MemoryTable::build(
         &catalog,
@@ -266,6 +289,38 @@ pub fn validate_qwen4_fitq2_preflight_estimate(
         );
     }
     memory.check_weight_and_workspace_lower_bound_budgets(req.rtx_budgets, req.spark_budgets)?;
+    if let Some(parsed) = external_draft.as_deref() {
+        let sms0 = req.rank_sms.first().copied().unwrap_or(188);
+        let drafter = MoeDrafter::new(
+            &catalog.geometry,
+            parsed,
+            sequences,
+            sequences,
+            u64::try_from(sms0)?,
+            req.args.draft_kv_cache,
+        )?;
+        let draft_head_bytes = bank
+            .core_charges
+            .draft_requests()?
+            .into_iter()
+            .try_fold(0u64, |sum, (_, b)| {
+                sum.checked_add(b)
+                    .context("Qwen4 MoE FITQ 2.0 draft head lower-bound overflow")
+            })?;
+        let rtx0_need = memory.rtx_ranks[0]
+            .weight_and_workspace_lower_bound_bytes()
+            .checked_add(drafter.bytes())
+            .and_then(|v| v.checked_add(draft_head_bytes))
+            .context("Qwen4 MoE FITQ 2.0 rank 0 DFlash2 lower-bound overflow")?;
+        ensure!(
+            rtx0_need <= req.rtx_budgets[0],
+            "Qwen4 MoE FITQ 2.0 RTX rank 0 weight-and-workspace + external DFlash2 lower-bound \
+             estimate requires {rtx0_need} bytes (DFlash2 {} + draft head {draft_head_bytes}) \
+             > budget {} bytes",
+            drafter.bytes(),
+            req.rtx_budgets[0]
+        );
+    }
     Ok(ValidatedFitq2PreflightEstimate {
         catalog,
         topology,
@@ -687,13 +742,20 @@ pub fn prepare_fitq2_execution_gate(
         cuteafd_core::spark_reply::requested().prefill,
         false,
     );
-    let bank = verify_program_bank(
+    let external_draft = args.resolve_drafter()?;
+    let sequences = args.slots.max(1);
+    let external_bank = external_draft.as_deref().map(|parsed| Fitq2ExternalDraftBank {
+        parsed,
+        sequences,
+    });
+    let bank = verify_program_bank_with_draft(
         &catalog,
         &topology,
         &args.manifest,
         args.fitq_prefill,
         spark_reply,
         rank_sms,
+        external_bank,
     )?;
     let staging = Qwen4Fitq2StagingPlan::build(
         &view,
@@ -781,7 +843,7 @@ pub fn admit_fitq2_live_memory(
     table: &Qwen4Fitq2MemoryTable,
     rtx_samples: &[Fitq2LiveRtxSample],
     spark_samples: Option<&[Fitq2LiveSparkSample]>,
-    draft: Option<Fitq2DraftMemory<'_>>,
+    draft: Option<Fitq2DraftAdmission<'_>>,
 ) -> Result<cuteafd_core::memory_layout::MemoryLayout> {
     let (total, available) = host_memory_before_process()?;
     admit_fitq2_live_memory_with_host_memory(
@@ -804,8 +866,20 @@ pub fn admit_fitq2_live_memory_with_host_memory(
     rtx_samples: &[Fitq2LiveRtxSample],
     spark_samples: Option<&[Fitq2LiveSparkSample]>,
     host_memory: HostMemory,
-    draft: Option<Fitq2DraftMemory<'_>>,
+    draft: Option<Fitq2DraftAdmission<'_>>,
 ) -> Result<cuteafd_core::memory_layout::MemoryLayout> {
+    ensure!(
+        args.warm_prefix.is_none(),
+        "Qwen4 MoE native FITQ 2.0 does not enable --qwen4-moe-prefix-draft (warm DFlash2 prefix rings); use cold DFlash2"
+    );
+    ensure!(
+        !(args.draft.is_some() && args.mtp > 0),
+        "Qwen4 MoE native FITQ 2.0 cannot combine external --draft (DFlash2) with native MTP"
+    );
+    ensure!(
+        args.draft.is_some() == matches!(draft, Some(Fitq2DraftAdmission::ExternalDflash(_))),
+        "Qwen4 MoE native FITQ 2.0 live memory admission requires matching external DFlash2 draft"
+    );
     ensure!(
         rtx_samples.len() == live_fitq2.topology.rtx_ranks,
         "Qwen4 FITQ 2.0 live RTX sample count ({}) != topology.rtx_ranks ({})",
@@ -846,6 +920,8 @@ pub fn admit_fitq2_live_memory_with_host_memory(
         state_slots: Some(args.slots.max(1) as u64),
         decode_graphs: args.decode_graphs,
         qwen_kv: args.kv_format,
+        draft_kv_cache: args.draft_kv_cache,
+        qwen4_moe_drafter_snapshot: args.draft.clone(),
         host_cache_bytes,
         host_memory: Some((host_memory.total, host_memory.available)),
         workspace_manifest: Some(args.manifest.clone()),
@@ -959,8 +1035,15 @@ pub(super) fn draft_load_staging(
     Ok(Sequential { id: "qwen.host.fitq2.mtp".into(), members })
 }
 
+/// Mutually exclusive drafter input for Qwen4 MoE native FITQ 2.0 coordinator host admission.
+pub enum Fitq2HostDraft<'a> {
+    ExternalDflash(&'a MoeDrafter),
+    NativeMtp(&'a DraftExecution<'a>),
+}
+
 /// Sample live coordinator host memory before allocations and enforce the complete Qwen4 MoE
 /// native FITQ 2.0 host contract across all lifecycle phases.
+#[allow(clippy::too_many_arguments)]
 pub fn admit_fitq2_host_memory(
     args: &EngineArgs,
     cfg: &Qwen4Config,
@@ -968,7 +1051,7 @@ pub fn admit_fitq2_host_memory(
     live_fitq2: &OpenedFitq2,
     pool_tokens: usize,
     max_context: usize,
-    draft: Option<&DraftExecution<'_>>,
+    draft: Option<Fitq2HostDraft<'_>>,
 ) -> Result<Fitq2AdmittedHost> {
     let (total, available) = host_memory_before_process()?;
     admit_fitq2_host_memory_with_sample(
@@ -987,8 +1070,10 @@ pub fn admit_fitq2_host_memory(
 /// pre-allocation [`HostMemory`] sample. Charges every honest FITQ 2.0 host owner (mapped
 /// PLE staging/worker/row-cache, table read reactor, per-owner prefill/decode retained
 /// uploads, pinned and FP32 scoring logits, optional host prefix cache quota, Spark
-/// transport rings/egress/intake, and `#1061` transient load staging) through the shared
-/// phase-aware [`assess`] solver before any GPU/host allocation runs.
+/// transport rings/egress/intake, optional external DFlash2 prefetch/landing/upload owners,
+/// and `#1061` transient load staging) through the shared phase-aware [`assess`] solver
+/// before any GPU/host allocation runs.
+#[allow(clippy::too_many_arguments)]
 pub fn admit_fitq2_host_memory_with_sample(
     args: &EngineArgs,
     cfg: &Qwen4Config,
@@ -997,19 +1082,35 @@ pub fn admit_fitq2_host_memory_with_sample(
     pool_tokens: usize,
     max_context: usize,
     memory: HostMemory,
-    draft: Option<&DraftExecution<'_>>,
+    draft: Option<Fitq2HostDraft<'_>>,
 ) -> Result<Fitq2AdmittedHost> {
+    let native_mtp = match draft {
+        Some(Fitq2HostDraft::NativeMtp(mtp)) => Some(mtp),
+        _ => None,
+    };
+    let external_dflash = match draft {
+        Some(Fitq2HostDraft::ExternalDflash(dflash)) => Some(dflash),
+        _ => None,
+    };
     ensure!(
         cfg.architecture == Qwen4Architecture::Moe,
         "admit_fitq2_host_memory requires Qwen4Architecture::Moe"
     );
     ensure!(
-        (args.mtp > 0) == draft.is_some(),
+        !(args.draft.is_some() && (args.mtp > 0 || native_mtp.is_some())),
+        "Qwen4 MoE native FITQ 2.0 cannot combine external --draft (DFlash2) with native MTP"
+    );
+    ensure!(
+        args.warm_prefix.is_none(),
+        "Qwen4 MoE native FITQ 2.0 does not enable --qwen4-moe-prefix-draft (warm DFlash2 prefix rings); use cold DFlash2"
+    );
+    ensure!(
+        (args.mtp > 0) == native_mtp.is_some(),
         "Qwen4 MoE native FITQ 2.0 requires a draft for MTP host admission"
     );
     ensure!(
-        args.draft.is_none(),
-        "Qwen4 MoE native FITQ 2.0 does not enable external DFlash2 drafting"
+        args.draft.is_some() == external_dflash.is_some(),
+        "Qwen4 MoE native FITQ 2.0 host admission requires matching external DFlash2 draft"
     );
     ensure!(
         args.serving_encoder.is_none()
@@ -1068,7 +1169,7 @@ pub fn admit_fitq2_host_memory_with_sample(
         prefix_entries,
         u64::try_from(max_context)?,
         concurrency,
-        draft.is_some(),
+        native_mtp.is_some(),
     )?;
 
     let pool_units = units_of(u64::try_from(pool_tokens)?).max(1);
@@ -1149,8 +1250,53 @@ pub fn admit_fitq2_host_memory_with_sample(
         ));
     }
 
-    if let Some(draft) = draft {
+    if let Some(draft) = native_mtp {
         facts.sequential.push(draft_load_staging(draft.native())?);
+    }
+    if let Some(drafter) = external_dflash {
+        let draft_life = Lifetime {
+            first: Phase::DraftLoad,
+            last: Phase::Growth,
+        };
+        // Transient `dflash::prefetch` file buffer during `Phase::DraftLoad` (released on return).
+        let prefetch_bytes = u64::try_from(drafter.arena.bytes())?;
+        if prefetch_bytes > 0 {
+            facts.allocations.push(Allocation::buffer(
+                "qwen.host.fitq2.dflash2.prefetch",
+                Location::HOST,
+                prefetch_bytes,
+                Lifetime {
+                    first: Phase::DraftLoad,
+                    last: Phase::DraftLoad,
+                },
+                Category::Staging,
+                "staging/fitq2-dflash2-load",
+            ));
+        }
+        if drafter.host_bytes() > 0 {
+            facts.allocations.push(Allocation::buffer(
+                "qwen.host.fitq2.dflash2.host",
+                Location::HOST,
+                drafter.host_bytes(),
+                draft_life,
+                Category::Drafter,
+                "dflash2/host",
+            ));
+        }
+        let pinned_bytes = drafter.pinned_requests().iter().try_fold(0u64, |sum, &b| {
+            sum.checked_add(b)
+                .context("Qwen4 MoE FITQ 2.0 DFlash2 pinned host bytes overflow")
+        })?;
+        if pinned_bytes > 0 {
+            facts.allocations.push(Allocation::buffer(
+                "qwen.host.fitq2.dflash2.pinned",
+                Location::PINNED,
+                pinned_bytes,
+                draft_life,
+                Category::Drafter,
+                "dflash2/pinned",
+            ));
+        }
     }
     let assessment = assess(&facts, &[host_budget])?;
     if !assessment.over_budget.is_empty() {
@@ -1207,8 +1353,8 @@ pub(super) mod tests {
             test_fixture::{
                 install_fitq2_program_bank, write_qwen4_fitq2_snapshot, Qwen4Fitq2FixtureSpec,
             },
-            QWEN4_FITQ2_3BPW_PAIR, QWEN4_FITQ2_3P25_PAIR, QWEN4_FITQ2_3P75_PAIR,
-            QWEN4_FITQ2_4BPW_PAIR, QWEN4_FITQ2_FLAT_3P5_PAIR,
+            verify_program_bank, Fitq2DraftMemory, QWEN4_FITQ2_3BPW_PAIR, QWEN4_FITQ2_3P25_PAIR,
+            QWEN4_FITQ2_3P75_PAIR, QWEN4_FITQ2_4BPW_PAIR, QWEN4_FITQ2_FLAT_3P5_PAIR,
         },
         placement::families::qwen4::host::{
             mtp_pinned_logits_bytes, PleHost, QWEN4_ENGRAM_DECODE_LANES,
@@ -1310,9 +1456,16 @@ pub(super) mod tests {
         let total = 96u64 << 30;
         let (ctx, code) = fitq2_rtx_modeled_startup_bytes(total, 2, 0);
         let free = total - ctx - code;
-        let solve = |available, selected| {
+        let solve = |available, selected: Option<Fitq2DraftMemory<'_>>| {
             let sample = |bytes| Fitq2LiveRtxSample::with_startup_measurements(bytes, total, 0, code);
-            admit_fitq2_live_memory(&args, &live, &table, &[sample(available), sample(free)], None, selected)
+            admit_fitq2_live_memory(
+                &args,
+                &live,
+                &table,
+                &[sample(available), sample(free)],
+                None,
+                selected.map(Fitq2DraftAdmission::NativeMtp),
+            )
         };
         let target = solve(free, None)?;
         let combined = solve(free, Some(memory))?;
@@ -1338,7 +1491,8 @@ pub(super) mod tests {
         args.mtp = 3;
         let host = admit_fitq2_host_memory_with_sample(
             &args, cfg, &checkpoint, &live, args.pool_tokens, args.max_context,
-            HostMemory { total: 256 << 30, available: 200 << 30 }, Some(&draft),
+            HostMemory { total: 256 << 30, available: 200 << 30 },
+            Some(Fitq2HostDraft::NativeMtp(&draft)),
         )?;
         assert!(host.host.mtp_upload.is_some());
         assert_eq!(host.host.mtp_pinned_logits, mtp_pinned_logits_bytes(true, true, cfg.vocab_size as u64)?);
@@ -4083,5 +4237,532 @@ pub(super) mod tests {
             assert_eq!(snap["ready"]["devices"][0]["owners"]["other_bytes"], 0, "{label}");
         }
         Ok(())
+    }
+
+    /// #1093: Qwen4 MoE native FITQ 2.0 startup gate, preflight estimate, live GPU + host
+    /// admission, `DrafterLayout` report, reconciliation inputs, and fail-closed contracts
+    /// for external DFlash2 drafting (`args.draft.is_some()` + `args.mtp == 0`).
+    #[test]
+    fn fitq2_startup_external_dflash2_gate_admission_host_and_report() -> Result<()> {
+        use crate::shared::draft::report::{Kind as DraftKind, Placement as DraftPlacement, Rank as DraftRank};
+        use cuteafd_core::memory_policy::{DeviceBreakdown, MemoryPolicy};
+        use cuteafd_loader_placement::placement::{
+            planner::{independent_backing_slack, PrefillShape},
+            RuntimeSample,
+        };
+        use cuteafd_loader_qwen4::families::qwen4::draft_prefix::{
+            warm_target_records, ParsedDrafter, WarmAdmission, WarmRingIdentity, WarmRingLayout,
+            WarmTargetIdentity,
+        };
+
+        let snap_dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(
+            snap_dir.path(),
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let bank_dir = tempfile::tempdir()?;
+        let manifest = install_fitq2_program_bank(
+            bank_dir.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+        let native_lib = bank_dir.path().join("libcuteafd_native.so");
+        fs::write(&native_lib, b"fitq2-dflash2-1093-native")?;
+
+        let draft_dir = tempfile::tempdir()?;
+        fs::write(
+            draft_dir.path().join("config.json"),
+            include_str!("../../../../cuteafd-loader/tests/fixtures/qwen4_dflash2_config.json"),
+        )?;
+        let parsed = ParsedDrafter::read(draft_dir.path())?;
+        let draft_str = draft_dir.path().to_str().unwrap();
+
+        let cfg = Qwen4Config::read(snap_dir.path())?;
+
+        // 1. Execution gate admits external DFlash2 across 1rtx, 2rtx, 1rtx+2sparks, 1rtx+4sparks.
+        let topo_cases: &[(&str, Vec<&str>, Vec<usize>)] = &[
+            ("1rtx", vec!["--local-experts", "--slots", "8", "--draft", draft_str], vec![188]),
+            (
+                "2rtx",
+                vec!["--local-experts", "--split-device", "1", "--slots", "8", "--draft", draft_str],
+                vec![188, 188],
+            ),
+            (
+                "1rtx+2sparks",
+                vec!["--peers", "127.0.0.1:7001,127.0.0.1:7002", "--slots", "8", "--draft", draft_str],
+                vec![188],
+            ),
+            (
+                "1rtx+4sparks",
+                vec![
+                    "--peers",
+                    "127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003,127.0.0.1:7004",
+                    "--slots",
+                    "8",
+                    "--draft",
+                    draft_str,
+                ],
+                vec![188],
+            ),
+        ];
+
+        for (label, cli, sms) in topo_cases {
+            let mut args = make_args(snap_dir.path(), &manifest, cli)?;
+            args.native_lib = native_lib.clone();
+            let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+            let gate = prepare_fitq2_execution_gate(&args, &cfg, view, MountMode::DirectMount, sms)?;
+            assert_eq!(
+                gate.bank.draft_programs,
+                MoeDrafter::program_names(&parsed),
+                "{label}: gate must verify all 7 DFlash2 draft_bf16_* programs"
+            );
+            assert!(
+                gate.bank.core_charges.draft_head.is_some(),
+                "{label}: gate must admit trellis draft_head scratch"
+            );
+            assert!(
+                gate.bank
+                    .core_charges
+                    .programs
+                    .iter()
+                    .all(|p| gate.bank.dense_core_programs.contains(p)),
+                "{label}: dense_core_programs must cover core_charges.programs"
+            );
+        }
+
+        // 2. Fail-closed CLI & gate checks:
+        //    (a) `--draft` + `--mtp 1` refused cleanly.
+        {
+            let args_both = make_args(
+                snap_dir.path(),
+                &manifest,
+                &["--local-experts", "--slots", "8", "--draft", draft_str, "--mtp", "1"],
+            )?;
+            let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+            let err = validate_qwen4_fitq2_cli_and_catalog(&args_both, &cfg, &view, MountMode::DirectMount)
+                .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("--mtp") || msg.contains("MTP"),
+                "combining --draft and --mtp must refuse cleanly, got: {msg}"
+            );
+        }
+
+        //    (b) `--draft` + `warm_prefix` refused cleanly.
+        {
+            let mut args_warm = make_args(
+                snap_dir.path(),
+                &manifest,
+                &["--local-experts", "--slots", "8", "--draft", draft_str],
+            )?;
+            let layout_warm = WarmRingLayout::new(parsed.config(), args_warm.draft_kv_cache)?;
+            let dummy_id = WarmRingIdentity {
+                checkpoint: [0u8; 32],
+                layout: layout_warm,
+                target: WarmTargetIdentity {
+                    checkpoint: [1u8; 32],
+                    core_view: CoreView::Original,
+                    records: warm_target_records(args_warm.kv_format, cfg.kv_heads, cfg.head_dim),
+                },
+            };
+            let dummy_marks = layout_warm.combined_marks(64 << 20, 8, 16, 0, false, Some(8))?;
+            args_warm.warm_prefix = Some(WarmAdmission {
+                identity: dummy_id,
+                marks: dummy_marks,
+            });
+            let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+            let err = validate_qwen4_fitq2_cli_and_catalog(&args_warm, &cfg, &view, MountMode::DirectMount)
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("prefix-draft"),
+                "warm DFlash2 must fail closed on FITQ 2.0, got: {err:#}"
+            );
+        }
+
+        //    (c) Missing `draft_bf16_*` program refuses `prepare_fitq2_execution_gate` before CUDA.
+        {
+            let mut doc: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+            let missing_prog = "draft_bf16_k10240_n2048";
+            let before_len = doc["programs"].as_array().unwrap().len();
+            doc["programs"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|p| p["name"] != missing_prog);
+            assert_eq!(
+                doc["programs"].as_array().unwrap().len(),
+                before_len - 1,
+                "fixture manifest must contain {missing_prog}"
+            );
+            let bad_manifest = bank_dir.path().join("PROGRAMS_no_dflash.json");
+            fs::write(&bad_manifest, serde_json::to_vec(&doc)?)?;
+            let args_bad = make_args(
+                snap_dir.path(),
+                &bad_manifest,
+                &["--local-experts", "--slots", "8", "--draft", draft_str],
+            )?;
+            let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+            let err = prepare_fitq2_execution_gate(&args_bad, &cfg, view, MountMode::DirectMount, &[188])
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains(missing_prog),
+                "missing draft program must name {missing_prog}, got: {err:#}"
+            );
+        }
+
+        //    (d) `validate_qwen4_fitq2_preflight_estimate` enforces DFlash2 + draft_head budget.
+        {
+            let args_off = make_args(snap_dir.path(), &manifest, &["--local-experts", "--slots", "8"])?;
+            let est_off = validate_qwen4_fitq2_preflight_estimate(&Fitq2PreflightEstimateRequest {
+                args: &args_off,
+                rtx_budgets: &[101_973_491_712],
+                spark_budgets: &[],
+                spark_reply: SparkReplyFormat::Bf16,
+                mount_mode: MountMode::DirectMount,
+                rank_sms: &[188],
+            })?;
+            let target_only_lb = est_off.memory.rtx_ranks[0].weight_and_workspace_lower_bound_bytes();
+
+            let args_on = make_args(
+                snap_dir.path(),
+                &manifest,
+                &["--local-experts", "--slots", "8", "--draft", draft_str],
+            )?;
+            let est_on = validate_qwen4_fitq2_preflight_estimate(&Fitq2PreflightEstimateRequest {
+                args: &args_on,
+                rtx_budgets: &[101_973_491_712],
+                spark_budgets: &[],
+                spark_reply: SparkReplyFormat::Bf16,
+                mount_mode: MountMode::DirectMount,
+                rank_sms: &[188],
+            })?;
+            let drafter = MoeDrafter::new(
+                &est_on.catalog.geometry,
+                &parsed,
+                8,
+                8,
+                188,
+                args_on.draft_kv_cache,
+            )?;
+            let draft_head_bytes: u64 = est_on
+                .bank
+                .core_charges
+                .draft_requests()?
+                .into_iter()
+                .map(|(_, b)| b)
+                .sum();
+            let exact_on_lb = target_only_lb + drafter.bytes() + draft_head_bytes;
+            // Passing `exact_on_lb - 1` must fail closed while `exact_on_lb` passes.
+            let err = validate_qwen4_fitq2_preflight_estimate(&Fitq2PreflightEstimateRequest {
+                args: &args_on,
+                rtx_budgets: &[exact_on_lb - 1],
+                spark_budgets: &[],
+                spark_reply: SparkReplyFormat::Bf16,
+                mount_mode: MountMode::DirectMount,
+                rank_sms: &[188],
+            })
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("external DFlash2"),
+                "tight lower-bound budget must fail closed, got: {err:#}"
+            );
+            validate_qwen4_fitq2_preflight_estimate(&Fitq2PreflightEstimateRequest {
+                args: &args_on,
+                rtx_budgets: &[exact_on_lb],
+                spark_budgets: &[],
+                spark_reply: SparkReplyFormat::Bf16,
+                mount_mode: MountMode::DirectMount,
+                rank_sms: &[188],
+            })?;
+        }
+
+        // 3. Live GPU admission + coordinator host admission + `fitq2_dflash_report` +
+        //    reconciliation inputs across 1x RTX and 2x RTX.
+        let total = 101_973_491_712u64;
+        let preweight_free = 101_315_772_416u64;
+        let module_bytes = 35_651_584u64;
+        let live_host = HostMemory {
+            total: 197 * (1u64 << 30),
+            available: 160 * (1u64 << 30),
+        };
+
+        for (label, device_ids, cli) in [
+            (
+                "1rtx",
+                vec![0i32],
+                vec![
+                    "--local-experts",
+                    "--slots",
+                    "8",
+                    "--max-context-tokens",
+                    "131072",
+                    "--pool-tokens",
+                    "131072",
+                    "--draft",
+                    draft_str,
+                ],
+            ),
+            (
+                "2rtx",
+                vec![0i32, 1i32],
+                vec![
+                    "--local-experts",
+                    "--split-device",
+                    "1",
+                    "--slots",
+                    "8",
+                    "--max-context-tokens",
+                    "131072",
+                    "--pool-tokens",
+                    "131072",
+                    "--draft",
+                    draft_str,
+                ],
+            ),
+        ] {
+            let mut args = make_args(snap_dir.path(), &manifest, &cli)?;
+            args.native_lib = native_lib.clone();
+            args.prefill_rows = 4096;
+            let sms = vec![188usize; device_ids.len()];
+            let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+            let live = prepare_fitq2_execution_gate(&args, &cfg, view, MountMode::DirectMount, &sms)?;
+            let table = Qwen4Fitq2MemoryTable::build(
+                &live.catalog,
+                &live.topology,
+                None,
+                args.fitq_prefill,
+                Some(&args.manifest),
+                live.spark_reply,
+            )?;
+            let drafter = MoeDrafter::new(
+                &cfg,
+                &parsed,
+                8,
+                8,
+                188,
+                args.draft_kv_cache,
+            )?;
+            let rtx_samples = vec![
+                Fitq2LiveRtxSample::with_startup_measurements(
+                    preweight_free,
+                    total,
+                    0,
+                    module_bytes,
+                );
+                device_ids.len()
+            ];
+
+            // Mismatched `draft: None` with `args.draft.is_some()` must fail closed.
+            let mismatch_gpu = admit_fitq2_live_memory_with_host_memory(
+                &args,
+                &live,
+                &table,
+                &rtx_samples,
+                None,
+                live_host,
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                format!("{mismatch_gpu:#}").contains("external DFlash2"),
+                "{label}: mismatched GPU draft admission must fail closed, got: {mismatch_gpu:#}"
+            );
+
+            let layout = admit_fitq2_live_memory_with_host_memory(
+                &args,
+                &live,
+                &table,
+                &rtx_samples,
+                None,
+                live_host,
+                Some(Fitq2DraftAdmission::ExternalDflash(&drafter)),
+            )?;
+            let pool = usize::try_from(layout.devices[0].kv_tokens)?;
+
+            // Verify `fitq2_dflash_report` matches exact rank-0 DrafterLayout + backing slack.
+            let report = crate::families::qwen4::admission::fitq2_dflash_report(
+                &device_ids,
+                &layout,
+                &drafter,
+                &live.bank.core_charges,
+            )?;
+            assert_eq!(report.kind, DraftKind::Dflash2, "{label}");
+            assert_eq!(report.placement, Some(DraftPlacement::Whole), "{label}");
+            assert_eq!(report.ranks, vec![DraftRank::CudaRank(0)], "{label}");
+            assert_eq!(report.lead, Some(DraftRank::CudaRank(0)), "{label}");
+            let mut expected_reqs: Vec<u64> = live
+                .bank
+                .core_charges
+                .draft_requests()?
+                .into_iter()
+                .map(|(_, b)| b)
+                .collect();
+            for (_, _, reqs) in drafter.owners() {
+                expected_reqs.extend(reqs);
+            }
+            let expected_report_bytes =
+                expected_reqs.iter().sum::<u64>() + independent_backing_slack(expected_reqs)?;
+            assert_eq!(
+                report.arena_bytes,
+                vec![expected_report_bytes],
+                "{label}: DrafterLayout arena_bytes must equal exact Drafter + draft_head + backing slack"
+            );
+
+            // Verify reconciliation inputs keep `other_bytes == 0` on every rank.
+            let gpus: Vec<RuntimeSample> = device_ids
+                .iter()
+                .map(|&dev| RuntimeSample {
+                    device: dev,
+                    total_bytes: total,
+                    free_bytes: preweight_free,
+                    context_bytes: total - preweight_free,
+                    module_bytes,
+                    sms: 188,
+                    arch: "sm_120".into(),
+                    driver: "13.2".into(),
+                })
+                .collect();
+            let policy = MemoryPolicy::default();
+            let onboard = vec![(0..live.topology.onboard_layers).collect::<Vec<_>>(); device_ids.len()];
+            let prefill = PrefillShape { rows: 4096, waves: 1 };
+            let inputs = crate::families::qwen4::admission::build_allocating_reconciliation_inputs(
+                cfg.family_id(),
+                &args,
+                &gpus,
+                &layout,
+                &policy,
+                131_072,
+                prefill,
+                &onboard,
+                0,
+                None,
+                &[],
+                None,
+            )?;
+            for rank in 0..device_ids.len() {
+                let owners: DeviceBreakdown =
+                    serde_json::from_value(inputs[format!("device.rtx{rank}")].clone())?;
+                assert_eq!(owners.other_bytes, 0, "{label} rtx{rank} other_bytes != 0");
+            }
+
+            // Host admission with external DFlash2: succeeds with ample RAM, fails closed on
+            // mismatched `draft: None`, and fails closed when available RAM is 1 byte short of
+            // `peak_required_bytes + reserve`.
+            let checkpoint = fitq2_exact_checkpoint(&live.view, cfg.layers)?;
+            let mismatch_host = admit_fitq2_host_memory_with_sample(
+                &args,
+                &cfg,
+                &checkpoint,
+                &live,
+                pool,
+                131_072,
+                live_host,
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                format!("{mismatch_host:#}").contains("external DFlash2"),
+                "{label}: mismatched host draft admission must fail closed, got: {mismatch_host:#}"
+            );
+
+            let admitted_host = admit_fitq2_host_memory_with_sample(
+                &args,
+                &cfg,
+                &checkpoint,
+                &live,
+                pool,
+                131_072,
+                live_host,
+                Some(Fitq2HostDraft::ExternalDflash(&drafter)),
+            )?;
+            let reserve_bytes = live_host.available - admitted_host.budget_available_bytes;
+            let exact_avail = admitted_host.peak_required_bytes + reserve_bytes;
+            admit_fitq2_host_memory_with_sample(
+                &args,
+                &cfg,
+                &checkpoint,
+                &live,
+                pool,
+                131_072,
+                HostMemory {
+                    total: live_host.total,
+                    available: exact_avail,
+                },
+                Some(Fitq2HostDraft::ExternalDflash(&drafter)),
+            )?;
+            let short_host = admit_fitq2_host_memory_with_sample(
+                &args,
+                &cfg,
+                &checkpoint,
+                &live,
+                pool,
+                131_072,
+                HostMemory {
+                    total: live_host.total,
+                    available: exact_avail - 1,
+                },
+                Some(Fitq2HostDraft::ExternalDflash(&drafter)),
+            )
+            .unwrap_err();
+            let msg = format!("{short_host:#}");
+            assert!(
+                msg.contains("host admission")
+                    && msg.contains("qwen.host.fitq2.dflash2.prefetch")
+                    && msg.contains("qwen.host.fitq2.dflash2.pinned"),
+                "{label}: 1-byte-short host RAM must fail closed naming DFlash2 host owners, got: {msg}"
+            );
+        }
+        Ok(())
+    }
+
+    /// #1093 contract check: verify `dflash.rs` uses `TargetProjection::Native` (no unused
+    /// cuBLAS handle) for `Qwen4Head::Trellis`, `engine.rs` records `tap_entry` across decode/
+    /// verify/prefill/placed paths, and `with_fitq2_moe_engine_media` installs `Qwen4Dflash`
+    /// after `bind_compact_core` and `prepare_prefill_units`.
+    #[test]
+    fn fitq2_dflash2_native_projection_taps_and_install_order_contract() {
+        let dflash_src = include_str!("dflash.rs");
+        let load_fn = dflash_src
+            .split("pub(super) fn load(")
+            .nth(1)
+            .expect("Qwen4Dflash::load");
+        let match_head = load_fn
+            .split("let target_projection = match &engine.weights.head {")
+            .nth(1)
+            .and_then(|s| s.split("};").next())
+            .expect("target_projection match");
+        assert!(
+            match_head.contains("Qwen4Head::Trellis(_)")
+                && match_head.contains("TargetProjection::Native"),
+            "FITQ 2.0 trellis head must select TargetProjection::Native to avoid an uncharged cuBLAS handle"
+        );
+
+        let engine_src = include_str!("engine.rs");
+        assert_eq!(
+            engine_src.matches("self.tap_entry(").count(),
+            3,
+            "Qwen4Engine must invoke self.tap_entry across all three layer entry sites (enter posted, enter non-posted, enter_normed)"
+        );
+
+        let mod_src = include_str!("mod.rs");
+        let fitq2_fn = mod_src
+            .split("fn with_fitq2_moe_engine_media<T>(")
+            .nth(1)
+            .and_then(|s| s.split("fn resolve_flash_next_engram_plan(").next())
+            .expect("with_fitq2_moe_engine_media");
+        let bind_pos = fitq2_fn.find("engine.bind_compact_core(").expect("bind_compact_core");
+        let prefill_pos = fitq2_fn.find("engine.prepare_prefill_units()?").expect("prepare_prefill_units");
+        let install_pos = fitq2_fn.find("engine.install_dflash(dflash)?").expect("install_dflash");
+        let release_pos = fitq2_fn.find("release_load_staging").expect("release_load_staging");
+        assert!(
+            bind_pos < prefill_pos && prefill_pos < install_pos && install_pos < release_pos,
+            "FITQ 2.0 startup must install DFlash2 after bind_compact_core + prepare_prefill_units and before release_load_staging"
+        );
+        assert!(
+            fitq2_fn.contains("admission::fitq2_dflash_report("),
+            "FITQ 2.0 startup must publish DrafterLayout via admission::fitq2_dflash_report"
+        );
     }
 }

@@ -359,6 +359,80 @@ pub(super) fn moe_drafter_report(
     }
 }
 
+/// Qwen4 MoE native FITQ 2.0 external DFlash2 drafter projection over the solved allocating
+/// [`MemoryLayout`]: always `Placement::Whole` on lead rank 0 (both 1-RTX and 2-RTX, beside
+/// the target embedding and trellis `lm_head`), failing closed if any other rank carries a
+/// `Category::Drafter` owner or if the admitted rank-0 items disagree with `MoeDrafter` +
+/// `CoreCharges::draft_requests`.
+pub(super) fn fitq2_dflash_report(
+    devices: &[i32],
+    memory_layout: &cuteafd_core::memory_layout::MemoryLayout,
+    drafter: &cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::MoeDrafter,
+    core_charges: &cuteafd_loader_qwen4::families::qwen4::core_admission::CoreCharges,
+) -> Result<crate::shared::draft::report::DrafterLayout> {
+    use crate::shared::draft::report::{DrafterLayout, Kind, Placement, Rank};
+    use anyhow::ensure;
+    use cuteafd_core::memory_layout::{Category, DeviceKind};
+    use cuteafd_loader_placement::placement::planner::{
+        independent_backing_slack, CoordinatorDevices,
+    };
+
+    let physical = CoordinatorDevices::new(devices)?;
+    let lead_rank = Rank::CudaRank(physical.physical_device(0)?);
+    let mut rank0_bytes = None;
+    for dev in &memory_layout.devices {
+        let drafter_sum = dev
+            .items
+            .iter()
+            .filter(|item| item.category == Category::Drafter)
+            .try_fold(0u64, |sum, item| {
+                sum.checked_add(item.bytes)
+                    .context("FITQ 2.0 DFlash2 layout item bytes overflow")
+            })?;
+        if dev.kind == DeviceKind::Rtx && dev.index == 0 {
+            rank0_bytes = Some(drafter_sum);
+        } else {
+            ensure!(
+                drafter_sum == 0,
+                "Qwen4 MoE FITQ 2.0 external DFlash2 must stay Whole on RTX rank 0, found {} bytes on {}",
+                drafter_sum,
+                dev.name()
+            );
+        }
+    }
+    let admitted_bytes = rank0_bytes
+        .context("Qwen4 MoE FITQ 2.0 solved memory layout missing RTX rank 0")?;
+    let mut requests: Vec<u64> = core_charges
+        .draft_requests()?
+        .into_iter()
+        .map(|(_, bytes)| bytes)
+        .collect();
+    for (_, _, owner_reqs) in drafter.owners() {
+        requests.extend(owner_reqs);
+    }
+    let expected_bytes = requests.iter().try_fold(0u64, |sum, &b| {
+        sum.checked_add(b)
+            .context("FITQ 2.0 DFlash2 expected bytes overflow")
+    })?;
+    ensure!(
+        admitted_bytes == expected_bytes,
+        "Qwen4 MoE FITQ 2.0 rank 0 DFlash2 items ({admitted_bytes} B) differ from admitted \
+         MoeDrafter + draft_head total ({expected_bytes} B)"
+    );
+    let slack = independent_backing_slack(requests)?;
+    let total = admitted_bytes
+        .checked_add(slack)
+        .context("FITQ 2.0 DFlash2 report bytes overflow")?;
+    Ok(DrafterLayout {
+        kind: Kind::Dflash2,
+        placement: Some(Placement::Whole),
+        ranks: vec![lead_rank],
+        lead: Some(lead_rank),
+        arena_bytes: vec![total],
+        gpu_uuids: Default::default(),
+    })
+}
+
 /// Publish the admission identity the shared Ready and first-request memory
 /// reconciliation reads (`shared::memory_report::reconcile`).
 pub(super) fn publish_reconciliation(args: &EngineArgs, devices: &[RuntimeSample],

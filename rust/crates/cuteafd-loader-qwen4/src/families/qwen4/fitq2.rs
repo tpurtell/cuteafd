@@ -2271,11 +2271,23 @@ pub struct ProgramBankVerification {
     pub spark_bank_verified_locally: bool,
     pub dense_core_programs: Vec<String>,
     pub compact_stage_programs: Vec<String>,
+    /// Verified external DFlash2 BF16 projection programs (`draft_bf16_*`) on rank 0
+    /// (empty when no external DFlash2 drafter is attached).
+    pub draft_programs: Vec<String>,
     pub resolved_prefill: ResolvedFitq2Prefill,
     /// Option-C routed expert tile storage order declared by every verified RTX/Spark manifest.
     pub tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
     /// Verified dense-core projection/head scratch and stage charges from `PROGRAMS.json`.
     pub core_charges: CoreCharges,
+}
+
+/// Optional external DFlash2 drafter descriptor validated alongside the target FITQ 2.0
+/// program bank (`draft_bf16_*` projection programs on rank 0 + trellis `lm_head` draft
+/// scratch at `block_size * sequences` rows).
+#[derive(Debug, Clone, Copy)]
+pub struct Fitq2ExternalDraftBank<'a> {
+    pub parsed: &'a super::draft_prefix::ParsedDrafter,
+    pub sequences: usize,
 }
 
 fn parse_fitq2_routed_layout(
@@ -2425,6 +2437,30 @@ pub fn verify_program_bank(
     spark_reply: SparkReplyFormat,
     rank_sms: &[usize],
 ) -> Result<ProgramBankVerification> {
+    verify_program_bank_with_draft(
+        catalog,
+        topology,
+        manifest_path,
+        request,
+        spark_reply,
+        rank_sms,
+        None,
+    )
+}
+
+/// Variant of [`verify_program_bank`] that also validates an optional external DFlash2 drafter's
+/// `draft_bf16_*` projection programs (ordered-K16 ABI and row capacity) and trellis `lm_head`
+/// draft head scratch (`block_size * sequences` rows) in `PROGRAMS.json`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_program_bank_with_draft(
+    catalog: &Qwen4Fitq2Catalog,
+    topology: &Qwen4Fitq2Topology,
+    manifest_path: &Path,
+    request: Request,
+    spark_reply: SparkReplyFormat,
+    rank_sms: &[usize],
+    external_draft: Option<Fitq2ExternalDraftBank<'_>>,
+) -> Result<ProgramBankVerification> {
     ensure!(
         manifest_path.is_file(),
         "missing PROGRAMS.json at {}",
@@ -2451,6 +2487,54 @@ pub fn verify_program_bank(
         );
         compact_stage_programs.push(stage.to_owned());
     }
+
+    // 1b. When external DFlash2 drafting is requested, verify target compatibility, tap
+    //     successors, ordered-K16 `draft_bf16_*` projection programs, and trellis draft head rows.
+    let (draft_head_rows, draft_programs) = if let Some(Fitq2ExternalDraftBank {
+        parsed,
+        sequences,
+    }) = external_draft
+    {
+        ensure!(
+            sequences > 0,
+            "Qwen4 MoE FITQ 2.0 external DFlash2 requires positive sequence slots"
+        );
+        let draft_cfg = parsed.config();
+        moe_plan::MoeDrafter::check_tap_successors(&catalog.geometry, draft_cfg)?;
+        let seq_u32 = u32::try_from(sequences)
+            .context("Qwen4 MoE FITQ 2.0 external DFlash2 sequences overflow")?;
+        let head_rows = moe_plan::draft_head_rows(draft_cfg.block, seq_u32)?;
+        let batch_rows = cuteafd_ffi::draft_projection::batch_rows(
+            cuteafd_loader_plan::draft_physical::TAP_ROWS,
+            draft_cfg.block,
+            sequences,
+            topology.decode_rows,
+        );
+        let mut validated = BTreeSet::new();
+        for (k, n) in draft_cfg.projection_shapes() {
+            let name = cuteafd_ffi::draft_projection::validate_package_geometry(
+                &manifest, k, n, batch_rows,
+            )
+            .with_context(|| {
+                format!(
+                    "PROGRAMS.json at {} missing or invalid Qwen4 MoE DFlash2 projection \
+                     draft_bf16_k{k}_n{n} for {batch_rows} rows",
+                    manifest_path.display()
+                )
+            })?;
+            validated.insert(name);
+        }
+        let expected = moe_plan::MoeDrafter::program_names(parsed);
+        let validated_vec: Vec<String> = validated.into_iter().collect();
+        ensure!(
+            validated_vec == expected,
+            "Qwen4 MoE FITQ 2.0 validated DFlash2 programs ({validated_vec:?}) differ from \
+             MoeDrafter::program_names ({expected:?})"
+        );
+        (Some(head_rows), expected)
+    } else {
+        (None, Vec::new())
+    };
 
     // 2. Locate EXL3 routed package beside PROGRAMS.json and check A8 availability.
     let pkg_name = catalog.package_name();
@@ -2501,7 +2585,7 @@ pub fn verify_program_bank(
             topology.rtx_ranks,
             topology.decode_rows,
             topology.prefill_rows,
-            None,
+            draft_head_rows,
             CorePrefill {
                 fitq: resolved_prefill.core,
                 mul1: Policy::Exact,
@@ -2511,6 +2595,15 @@ pub fn verify_program_bank(
         )
         .context("Qwen4 MoE FITQ 2.0 dense core program verification")?
     };
+    if let Some(head_rows) = draft_head_rows {
+        ensure!(
+            core_charges
+                .draft_head
+                .as_ref()
+                .is_some_and(|head| head.rows == head_rows),
+            "Qwen4 MoE FITQ 2.0 dense core failed to admit trellis draft head scratch for {head_rows} rows"
+        );
+    }
     let dense_core_programs = core_charges.programs.clone();
 
     // 4. Verify RTX routed program bank when any layers are onboarded.
@@ -2712,6 +2805,7 @@ pub fn verify_program_bank(
         spark_bank_verified_locally,
         dense_core_programs,
         compact_stage_programs,
+        draft_programs,
         resolved_prefill,
         tile_order,
         core_charges,
@@ -3588,6 +3682,34 @@ pub mod test_fixture {
                     "scratch_bytes_at_capacity": {"scratch": scratch},
                 }));
             }
+        }
+
+        // External Qwen4-35B-A3B DFlash2 BF16 projection programs (`draft_bf16_*`, ordered-K16 ABI).
+        let dflash_shapes: &[(usize, usize)] = &[
+            (2048, 256),
+            (2048, 512),
+            (2048, 2048),
+            (2048, 2560),
+            (2048, 12288),
+            (6144, 2048),
+            (10240, 2048),
+        ];
+        for &(k, n) in dflash_shapes {
+            progs.push(json!({
+                "name": format!("draft_bf16_k{k}_n{n}"),
+                "family": "draft_bf16",
+                "capacity_rows": 4096,
+                "geometry": {
+                    "width": k,
+                    "outputs": n,
+                    "output_dtype": "torch.bfloat16",
+                    "reduction": "ordered_k16",
+                    "tiles_by_rows": [[16, 1, 4, 16, 64, 6]],
+                },
+                "pointers": ptrs(&["x", "w", "out"]),
+                "scalars": [json!({"name": "rows", "type": "int32"})],
+                "scratch_bytes_at_capacity": {},
+            }));
         }
 
         let mut row_policies = Vec::new();

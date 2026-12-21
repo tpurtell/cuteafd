@@ -288,6 +288,12 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
     }
     args.planner_host_prefix = Some((prefix.clone(), max_sequences));
     if warm_prefix {
+        if opened.fitq2.is_some() {
+            let _ = ready.send(Err(anyhow::anyhow!(
+                "Qwen4 MoE native FITQ 2.0 does not enable --qwen4-moe-prefix-draft (warm DFlash2 prefix rings); use cold DFlash2"
+            )));
+            return Ok(());
+        }
         use cuteafd_loader_qwen4::{families::qwen4::draft_prefix::WarmAdmission, families::qwen4::draft_prefix::WarmMarkRule};
         let rule = prefix.mark_rule(max_sequences);
         let warm = args.parsed_drafter.as_ref().context("warm DFlash2 requires a validated drafter")

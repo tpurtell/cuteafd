@@ -1426,6 +1426,12 @@ pub struct MoeDrafter {
     pub context_slots: usize,
     pub sequences: usize,
     pub block: usize,
+    /// Pinned host allocations owned by the shared GQA drafter (`workspace.landing` and
+    /// `prime_metadata` upload buffers), derived directly from `GlmDflashPhysicalLayout`.
+    pinned_host: Vec<u64>,
+    /// Unpinned host allocations owned by the shared GQA drafter (`mask_row`), derived directly
+    /// from `GlmDflashPhysicalLayout`.
+    host_bytes: u64,
     // Not a second allocation. The existing target mark owner carries this raw ring.
     warm: Option<(WarmRingLayout, CombinedMarks)>,
 }
@@ -1487,11 +1493,25 @@ impl MoeDrafter {
         let layout = GlmDflashPhysicalLayout::new(draft, representation, capacity, usize::try_from(sms)?,
             Self::FP8_MODE, kv_cache)?;
         let (resident, scratch) = layout.device_requests();
+        let pinned_host: Vec<u64> = layout
+            .owners()
+            .iter()
+            .filter(|owner| owner.location == Location::PINNED && owner.bytes > 0)
+            .map(|owner| owner.bytes)
+            .collect();
+        let host_bytes = layout
+            .owners()
+            .iter()
+            .filter(|owner| owner.location == Location::HOST)
+            .try_fold(0u64, |sum, owner| {
+                sum.checked_add(owner.bytes)
+                    .context("Qwen4 DFlash2 host owner bytes overflow")
+            })?;
         let arena = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(Self::ARENA,
             gqa_arena_requests(draft, representation, 0, 1)?)?;
         let warm = marks.map(|marks| Ok::<_, anyhow::Error>((WarmRingLayout::new(draft, kv_cache)?, marks))).transpose()?;
         Ok(Self { arena, resident, scratch, context_slots: capacity.context_slots,
-            sequences: capacity.max_batch_sequences, block: draft.block, warm })
+            sequences: capacity.max_batch_sequences, block: draft.block, pinned_host, host_bytes, warm })
     }
 
     /// The drafter's own config against the target; admission and serving refuse the same drafters.
@@ -1507,11 +1527,47 @@ impl MoeDrafter {
         Ok(())
     }
 
+    /// Validate both [`Self::check_target`] and the serving tap-successor invariant:
+    /// every tapped layer's successor must exist and must not add PLE in place (matching
+    /// `Qwen4Engine::install_dflash`).
+    pub fn check_tap_successors(
+        cfg: &Qwen4Config,
+        draft: &cuteafd_loader_plan::draft_physical::GlmDflashConfig,
+    ) -> Result<()> {
+        Self::check_target(draft, cfg.hidden, cfg.vocab_size, cfg.layers)?;
+        ensure!(
+            draft
+                .taps
+                .iter()
+                .all(|&tap| tap + 1 < cfg.layers && !cfg.ple_layers.contains(&(tap + 1))),
+            "Qwen4 DFlash2 taps {:?} precede a PLE layer ({:?}) or absent successor",
+            draft.taps,
+            cfg.ple_layers
+        );
+        Ok(())
+    }
+
     /// (owner id suffix, group, the owner's device requests).
-    fn owners(&self) -> [(&'static str, &'static str, Vec<u64>); 3] {
+    pub fn owners(&self) -> [(&'static str, &'static str, Vec<u64>); 3] {
         [("weights", "DFlash2 weights", vec![self.arena.bytes() as u64]),
             ("state", "DFlash2 rings, taps and workspaces", self.resident.clone()),
             ("scratch", "DFlash2 linear and attention scratch", self.scratch.clone())]
+    }
+
+    /// Pinned host buffer request sizes owned by the shared GQA drafter (`workspace.landing`
+    /// and metadata upload staging).
+    pub fn pinned_requests(&self) -> &[u64] {
+        &self.pinned_host
+    }
+
+    /// Unpinned host bytes owned by the shared GQA drafter (`mask_row`).
+    pub fn host_bytes(&self) -> u64 {
+        self.host_bytes
+    }
+
+    /// Whether warm prefix-cache ring marks are attached to this drafter admission.
+    pub fn has_warm_marks(&self) -> bool {
+        self.warm.is_some()
     }
 
     /// Bytes the drafter's owners take on rank 0, without their allocation tails.
