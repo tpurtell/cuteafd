@@ -24,7 +24,28 @@ pub struct V41Exl3Info {
     /// A16, `fitq_ws_a16_fused_sum`): its module has no `cuteafd_exl3_sum`.
     pub sum_pointers: usize,
     pub sum_scalars: usize,
+    /// A FITQ 2.0 slot-class binary (`native_info_version` 4, #1053): no concrete tiers
+    /// (`tier_count` 0), its class menu and tile order instead.
+    pub slots: Option<V41Exl3SlotInfo>,
 }
+
+/// Bridge info words 6 and 11..15 of a FITQ 2.0 slot-class binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct V41Exl3SlotInfo {
+    /// ABI slots bound per layer (word 6, always 4).
+    pub slot_count: usize,
+    /// Width class: 1 = L, 2 = M, 3 = H (word 11).
+    pub class_id: u32,
+    /// One bit per FITQ 2.0 code in ladder order (word 12).
+    pub menu_mask: u32,
+    /// 0 = input-major, 1 = N64-major (word 13).
+    pub tile_order: u32,
+    /// The slot ABI version (word 14).
+    pub abi_version: u32,
+}
+
+/// `native_info_version` of a FITQ 2.0 slot-class binary.
+pub const SLOT_NATIVE_INFO_VERSION: u32 = 4;
 
 /// Ordered FITQ 2.0 decoder pairs recorded by the native exporter.
 pub const FITQ_ROUTED_PAIRS: &[[usize; 2]] = &[
@@ -65,6 +86,9 @@ impl V41Exl3Info {
     }
 
     fn from_words_for_geometry(words: [u32; 16], geometry: cuteafd_core::ExpertGeometry) -> Result<Self> {
+        if words[0] == SLOT_NATIVE_INFO_VERSION {
+            return Self::slot_words(words, geometry);
+        }
         ensure!(
             (words[0] == 2 || (words[0] == 3 && words[6] == 2))
                 && matches!(words[15], 2 | 4)
@@ -108,6 +132,58 @@ impl V41Exl3Info {
             core_scalars: words[8] as usize,
             sum_pointers: words[9] as usize,
             sum_scalars: words[10] as usize,
+            slots: None,
+        })
+    }
+
+    /// Version 4: a slot-class binary with its four slots, class, menu bitmask and tile order.
+    fn slot_words(words: [u32; 16], geometry: cuteafd_core::ExpertGeometry) -> Result<Self> {
+        ensure!(
+            matches!(words[15], 2 | 4)
+                && words[1] == geometry.hidden
+                && exl3_shard_widths(geometry).contains(&words[2])
+                && words[3] <= 1024
+                && words[3] >= words[5]
+                && words[4] > 0
+                && (1..=16).contains(&words[5]),
+            "invalid EXL3 slot native geometry: {words:?}"
+        );
+        ensure!(
+            words[6] == 4
+                && (1..=3).contains(&words[11])
+                && words[12] != 0
+                && words[12] < 1 << 15
+                && words[13] <= 1
+                && words[14] == 1,
+            "invalid EXL3 slot native header (slots {}, class {}, menu {:#x}, tile order {}, ABI {}): {words:?}",
+            words[6], words[11], words[12], words[13], words[14]
+        );
+        ensure!(
+            words[7..9].iter().all(|count| *count > 0 && *count <= 64)
+                && words[9..11].iter().all(|count| *count > 0 && *count <= 64),
+            "invalid EXL3 slot pointer/scalar ABI"
+        );
+        Ok(Self {
+            version: words[0],
+            output_element_bytes: words[15] as usize,
+            hidden: words[1] as usize,
+            intermediate: words[2] as usize,
+            experts: words[3] as usize,
+            capacity: words[4] as usize,
+            topk: words[5] as usize,
+            tier_count: 0,
+            bits: [0; 4],
+            core_pointers: words[7] as usize,
+            core_scalars: words[8] as usize,
+            sum_pointers: words[9] as usize,
+            sum_scalars: words[10] as usize,
+            slots: Some(V41Exl3SlotInfo {
+                slot_count: words[6] as usize,
+                class_id: words[11],
+                menu_mask: words[12],
+                tile_order: words[13],
+                abi_version: words[14],
+            }),
         })
     }
 }
@@ -518,6 +594,28 @@ mod info_tests {
         words[6] = 3;
         words[13] = 5;
         assert!(V41Exl3Info::from_words(words).is_err());
+    }
+
+    /// #1053 (a3): a slot-class binary records its four slots, class, menu bitmask, tile order and ABI
+    /// version in place of concrete tiers, and always ships its separate top-k sum.
+    #[test]
+    fn slot_native_info_carries_class_menu_and_tile_order() {
+        let base = [4u32, 2048, 512, 256, 8, 8, 4, 44, 20, 6, 3, 1, 0xff, 1, 1, 4];
+        let info = V41Exl3Info::from_words_for_geometry(base, cuteafd_core::ExpertGeometry::QWEN4_MOE).unwrap();
+        assert_eq!((info.tier_count, info.bits), (0, [0; 4]));
+        assert_eq!(info.slots, Some(V41Exl3SlotInfo { slot_count: 4, class_id: 1, menu_mask: 0xff, tile_order: 1,
+            abi_version: 1 }));
+        for (word, bad) in [(6, 2), (6, 3), (11, 0), (11, 4), (12, 0), (12, 1 << 15), (13, 2), (14, 0), (14, 2),
+            (9, 0), (10, 0), (15, 8)] {
+            let mut words = base;
+            words[word] = bad;
+            assert!(V41Exl3Info::from_words_for_geometry(words, cuteafd_core::ExpertGeometry::QWEN4_MOE).is_err(),
+                "word {word} = {bad}");
+        }
+        // Version 2 and 3 objects never take slot fields.
+        let legacy = V41Exl3Info::from_words_for_geometry([2, 2048, 512, 256, 16, 8, 2, 44, 18, 7, 3, 2020, 2030, 0, 0, 2],
+            cuteafd_core::ExpertGeometry::QWEN4_MOE).unwrap();
+        assert!(legacy.slots.is_none());
     }
 
     #[test]

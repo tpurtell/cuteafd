@@ -343,14 +343,17 @@ pub const ROUTED_DECODE_ROWS: u32 = 128;
 /// Whether an EXL3 export manifest (`v41_exl3.json`) records A8 activations, in the
 /// encodings the runtime binds: an absent or null field or `"a16"` is A16, `"a8"` is A8.
 /// Any other string or type is refused, so placement never sizes an export the engine
-/// rejects at startup.
+/// rejects at startup. A FITQ 2.0 slot-class binary (`fitq2_slots`, #1053) is a decode program
+/// whose INT8 activations are its own routed decode path: it fills an `m<capacity>` slot, never
+/// an A8 prefill sibling.
 pub fn manifest_a8(manifest: &serde_json::Value) -> anyhow::Result<bool> {
-    match manifest.get("activations") {
-        None | Some(serde_json::Value::Null) => Ok(false),
-        Some(serde_json::Value::String(value)) if value == "a16" => Ok(false),
-        Some(serde_json::Value::String(value)) if value == "a8" => Ok(true),
+    let a8 = match manifest.get("activations") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::String(value)) if value == "a16" => false,
+        Some(serde_json::Value::String(value)) if value == "a8" => true,
         Some(other) => anyhow::bail!("invalid EXL3 export activations {other}"),
-    }
+    };
+    Ok(a8 && manifest.get("fitq2_slots").is_none_or(serde_json::Value::is_null))
 }
 
 /// The one form of MUL1 int8 prefill program the engine runs (`a8_form`, #898): its core leaves each route's
@@ -614,7 +617,9 @@ mod tests {
     fn manifest_activations_accept_only_the_runtime_encodings() {
         use serde_json::json;
         for (manifest, a8) in [(json!({}), false), (json!({"activations": null}), false),
-            (json!({"activations": "a16"}), false), (json!({"activations": "a8"}), true)] {
+            (json!({"activations": "a16"}), false), (json!({"activations": "a8"}), true),
+            (json!({"activations": "a8", "fitq2_slots": null}), true),
+            (json!({"activations": "a8", "fitq2_slots": {"path": "a8_decode"}}), false)] {
             assert_eq!(manifest_a8(&manifest).unwrap(), a8, "{manifest}");
         }
         for manifest in [json!({"activations": "A8"}), json!({"activations": "int8"}), json!({"activations": ""}),

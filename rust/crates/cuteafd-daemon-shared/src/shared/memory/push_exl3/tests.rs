@@ -471,3 +471,50 @@ fn fitq2_rank_plan_seals_exact_arena_and_rejects_tampering_or_oversize() -> Resu
 
     Ok(())
 }
+
+/// #1053 (a3): a Spark rank prices the slot ABI's per-layer slots (layers of 3, 2 and 1 codes on one
+/// rank), one rotation set and `3 x E` descriptors per layer, and refuses layers of mixed ABIs.
+#[test]
+fn fitq2_rank_plan_prices_per_layer_slots_and_refuses_mixed_abis() -> Result<()> {
+    use cuteafd_loader_placement::{
+        formats::{
+            fitq2::{
+                ExpertTileOrder, Fitq2RoutedAbi, RoutedLayerStaging, plan_routed_staging, plan_routed_staging_abi,
+                resident_accounting,
+            },
+            fitq2_writer_fixture::materialize_fitq2_writer_3code,
+        },
+        plan::checkpoint::{CheckpointView, CoreView},
+    };
+    let dir = tempfile::tempdir()?;
+    materialize_fitq2_writer_3code(dir.path())?;
+    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+    for world in [1, 2] {
+        let slots = plan_routed_staging_abi(&view, world, 0, true, false, ExpertTileOrder::InputMajor,
+            Fitq2RoutedAbi::Slots)?;
+        let paired = plan_routed_staging(&view, world, 0, true, false, ExpertTileOrder::InputMajor)?;
+        fn layers(plans: &std::collections::BTreeMap<String, RoutedLayerStaging>) -> Vec<(usize, &RoutedLayerStaging)> {
+            (0..3).map(|layer| (layer, &plans[&format!("model.layers.{layer}.mlp")])).collect()
+        }
+        let rank = Fitq2RankPlan::new(&layers(&slots), world, 0, 4, usize::MAX)?;
+        assert_eq!(rank.residencies.iter().map(|r| r.tiers.len()).collect::<Vec<_>>(), [3, 2, 1]);
+        assert!(rank.residencies.iter().all(|r| r.fitq2_abi == Fitq2RoutedAbi::Slots));
+        let slot_refs = slots.values().collect::<Vec<_>>();
+        let paired_refs = paired.values().collect::<Vec<_>>();
+        let (s, p) = (resident_accounting(&[], &[], &slot_refs)?, resident_accounting(&[], &[], &paired_refs)?);
+        assert_eq!(rank.arena.payload_bytes() as u64, s.total_resident_bytes - s.routed_arena_alignment_bytes);
+        assert_eq!(rank.resident_bytes, rank.arena.bytes() as u64);
+        assert_eq!(s.routed_replicated_rotation_bytes, 0);
+        assert!(s.total_resident_bytes < p.total_resident_bytes);
+        // The paired layout keeps refusing layers of different tiers on one rank.
+        assert!(Fitq2RankPlan::new(&layers(&paired), world, 0, 4, usize::MAX).is_err());
+        let mut mixed = layers(&slots);
+        mixed[2].1 = &paired["model.layers.2.mlp"];
+        let Err(error) = Fitq2RankPlan::new(&mixed, world, 0, 4, usize::MAX) else {
+            anyhow::bail!("a rank of mixed routed ABIs must be refused");
+        };
+        let error = format!("{error:#}");
+        assert!(error.contains("routed ABI"), "{error}");
+    }
+    Ok(())
+}

@@ -35,7 +35,7 @@ fn exl3_worker_rank_bounds_include_tp1() -> Result<()> {
 
 fn sparse_layout(layer: cuteafd_loader_placement::V41Exl3Layer) -> cuteafd_loader_placement::V41Exl3Residency {
     cuteafd_loader_placement::V41Exl3Residency {
-        layer, world: 4, rank: 3, codebook: cuteafd_loader_io::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false,
+        layer, world: 4, rank: 3, codebook: cuteafd_loader_io::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false, fitq2_abi:Default::default(),
         ling_slice: None, intermediate_start: 1536, experts: 256, intermediate: 512, tiers: vec![4],
         projection_counts: vec![[256; 3]], unit_map: None, buffers: vec![], loads: vec![],
     }
@@ -76,6 +76,32 @@ fn exl3_worker_sparse_owners_reject_invalid_ids_and_geometry() {
         }
         assert!(Exl3Worker::resident_layers(&layouts).is_err());
     }
+}
+
+/// #1053 (a3): slot-ABI layers keep their own codes on one worker (one class binary binds each
+/// layer's slots); a worker never mixes slot and paired layers.
+#[test]
+fn exl3_worker_slot_layers_keep_their_own_codes_but_never_mix_abis() -> Result<()> {
+    use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2};
+    use cuteafd_loader_placement::{formats::fitq2::Fitq2RoutedAbi, V41Exl3Layer::Backbone};
+    let slot = |layer, tiers: Vec<usize>| {
+        let mut layout = sparse_layout(Backbone(layer));
+        layout.codebook = cuteafd_loader_io::Exl3Codebook::FitqF32;
+        layout.fitq2_abi = Fitq2RoutedAbi::Slots;
+        layout.projection_counts = vec![[1; 3]; tiers.len()];
+        layout.tiers = tiers;
+        layout
+    };
+    let layouts = || [slot(1, vec![FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2]), slot(2, vec![FITQ_FQ1P25, FITQ_FQ2]),
+        slot(3, vec![FITQ_FQ1P25])];
+    assert_eq!(Exl3Worker::resident_layers(&layouts())?, [1, 2, 3]);
+    let mut mixed = layouts();
+    mixed[2].fitq2_abi = Fitq2RoutedAbi::Paired;
+    assert!(Exl3Worker::resident_layers(&mixed).is_err());
+    let mut moved = layouts();
+    moved[1].rank = 2;
+    assert!(Exl3Worker::resident_layers(&moved).is_err());
+    Ok(())
 }
 
 #[test]
@@ -1364,7 +1390,7 @@ fn ling_layout(layer: usize, world: usize, rank: usize) -> cuteafd_loader_placem
         &crate::shared::experts::ling_banks::tests::official(), layer, world, rank).unwrap();
     cuteafd_loader_placement::V41Exl3Residency {
         layer: cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), world, rank,
-        codebook: cuteafd_loader_io::Exl3Codebook::Mul1, ergo_unit_major: false, ergo_spark_grouped: false,
+        codebook: cuteafd_loader_io::Exl3Codebook::Mul1, ergo_unit_major: false, ergo_spark_grouped: false, fitq2_abi: Default::default(),
         ling_slice: Some(slice), intermediate_start: slice.first, experts: 512, intermediate: slice.width,
         tiers: vec![4], projection_counts: vec![[512; 3]], unit_map: None, buffers: vec![], loads: vec![],
     }

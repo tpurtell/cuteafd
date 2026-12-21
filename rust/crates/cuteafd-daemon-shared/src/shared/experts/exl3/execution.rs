@@ -373,8 +373,42 @@ struct Manifest {
     fitq_ws_a16_fused_sum: Option<FusedSum>,
     #[serde(default)]
     warp_specialized: bool,
+    /// A FITQ 2.0 slot-class binary (#1053, `native_info_version` 4): the routed INT8 decode
+    /// general kernel serving every layer whose codes lie in its class menu.
+    #[serde(default)]
+    fitq2_slots: Option<SlotsRecord>,
 }
 fn default_fitq_stride() -> u64 { 2 }
+
+/// The exporter's record of a FITQ 2.0 slot-class binary (`fitq2_slots_record`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SlotsRecord {
+    abi_version: u32,
+    slot_count: usize,
+    slot_class: String,
+    /// The class menu's markers in width order (also the manifest's `bits`).
+    menu: Vec<usize>,
+    fitq_code_menu: u32,
+    tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+    /// `a8_decode`: the routed INT8 decode (the only slot kernel so far, ticket (b)).
+    path: String,
+}
+
+/// A validated slot-class binary: its class and tile order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SlotContract {
+    class: cuteafd_loader_io::formats::fitq2::slots::SlotClass,
+    tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+}
+
+/// The bridge info's `tile_order` word.
+fn tile_order_word(order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder) -> u32 {
+    match order {
+        cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor => 0,
+        cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::N64Major => 1,
+    }
+}
 fn default_route_block() -> usize { 8 }
 
 /// The native launches of one layer binding (`Manifest::dispatch`).
@@ -612,12 +646,57 @@ impl Manifest {
         Ok(())
     }
 
+    /// The slot contract of a FITQ 2.0 slot-class binary (DESIGN-1053 1.4(i), section 3), validated
+    /// against the rest of the export; `None` for every pair, flat and non-FITQ export.
+    fn slots(&self) -> Result<Option<SlotContract>> {
+        use cuteafd_loader_io::formats::fitq2::slots::{
+            code_menu_mask, SlotClass, SLOT_ABI_VERSION, SLOT_COUNT,
+        };
+        let Some(record) = &self.fitq2_slots else {
+            ensure!(self.native_info_version != Some(cuteafd_ffi::SLOT_NATIVE_INFO_VERSION),
+                "EXL3 native_info_version {} is the FITQ 2.0 slot ABI, but the export lacks its fitq2_slots record",
+                cuteafd_ffi::SLOT_NATIVE_INFO_VERSION);
+            return Ok(None);
+        };
+        let class = SlotClass::from_name(&record.slot_class)?;
+        ensure!(record.abi_version == SLOT_ABI_VERSION && record.slot_count == SLOT_COUNT
+            && self.native_info_version == Some(cuteafd_ffi::SLOT_NATIVE_INFO_VERSION),
+            "FITQ 2.0 slot export ABI {} with {} slots and native_info_version {:?} differs from this engine's \
+             ABI {SLOT_ABI_VERSION} with {SLOT_COUNT} slots (version {})", record.abi_version, record.slot_count,
+            self.native_info_version, cuteafd_ffi::SLOT_NATIVE_INFO_VERSION);
+        ensure!(record.menu == class.menu() && self.bits == class.menu()
+            && record.fitq_code_menu == class.menu_mask() && code_menu_mask(&record.menu)? == record.fitq_code_menu,
+            "FITQ 2.0 slot class {} export menu {:?} (bits {:?}, mask {:#x}) differs from this engine's class menu \
+             {:?} (mask {:#x})", class.name(), record.menu, self.bits, record.fitq_code_menu, class.menu(),
+            class.menu_mask());
+        ensure!(record.path == "a8_decode" && self.activations.as_deref() == Some("a8")
+            && self.fitq_ws_a8.is_none() && self.fitq_ws_a16_fused_sum.is_none(),
+            "FITQ 2.0 slot exports are routed INT8 decode programs (path a8_decode, activations a8, no WS A8 or \
+             fused-sum contract), got path {:?}", record.path);
+        ensure!(self.codebook.as_deref() == Some("fitq") && self.fitq_srow_bytes == 4
+            && self.descriptor_rows.is_none_or(|rows| rows == 3) && !self.direct && !self.row_addresses
+            && !self.warp_specialized && !self.wire_input()? && self.route_block == 8
+            && self.decode_capacity == Some(true) && (1..=64).contains(&self.capacity)
+            && matches!(self.output_dtype.as_str(), "fp32" | "bf16"),
+            "a FITQ 2.0 slot export must be a packed-route BF16-input FITQ decode program of 1..=64 rows with \
+             route block 8 and FP32 row scales");
+        ensure!(self.fitq2_routed_layout.as_deref() == Some(super::fitq2::routed_layout_name(record.tile_order)),
+            "FITQ 2.0 slot export tile order {:?} differs from its routed layout {:?}", record.tile_order,
+            self.fitq2_routed_layout);
+        let labels = self.objects.iter().map(|object| object.label.as_str()).collect::<Vec<_>>();
+        ensure!(labels == ["v41_exl3_core", "v41_exl3_sum"],
+            "a FITQ 2.0 slot export ships its core and a separate top-k sum, got {labels:?}");
+        Ok(Some(SlotContract { class, tile_order: record.tile_order }))
+    }
+
     /// The FITQ WS A8 scratch contract of a FITQ `a8` export, validated against its
-    /// own buffers; `None` for A16 and for MUL1's A8 ([`Self::check_mul1_a8`]).
+    /// own buffers; `None` for A16, for MUL1's A8 ([`Self::check_mul1_a8`]) and for the
+    /// routed INT8 decode of a slot-class binary ([`Self::slots`]).
     fn fitq_ws_a8(&self) -> Result<Option<&super::fitq_ws_a8::Contract>> {
         match (self.activations.as_deref(), &self.fitq_ws_a8) {
             (None | Some("a16"), None) => Ok(None),
             (Some("a8"), None) if self.codebook()? == cuteafd_loader_io::Exl3Codebook::Mul1 => Ok(None),
+            (Some("a8"), None) if self.fitq2_slots.is_some() => Ok(None),
             (Some("a8"), Some(contract)) => {
                 ensure!(self.codebook()?.is_fitq() && !self.direct
                     && self.row_addresses == contract.fc2_split_rows.is_some()
@@ -759,6 +838,7 @@ impl Manifest {
         Ok(())
     }
     fn validate_native_contract(&self) -> Result<()> {
+        self.slots()?;
         self.check_mul1_k2p5_kernel()?;
         self.check_mul1_a8()?;
         self.fitq_ws_a8()?;
@@ -773,11 +853,12 @@ impl Manifest {
                 "compact EXL3 segments require gated MCG or MUL1 weights");
             self.segment_geometry()?;
         }
-        if self.codebook()?.is_fitq() {
+        let slots = self.slots()?.is_some();
+        if self.codebook()?.is_fitq() && !slots {
             ensure!(cuteafd_ffi::FITQ_ROUTED_PAIRS.iter().any(|pair| self.bits.as_slice() == pair),
                 "unsupported FITQ decoder tiers {:?}", self.bits);
         }
-        ensure!(legacy || compact, "EXL3 descriptor/version mismatch");
+        ensure!(legacy || compact || slots, "EXL3 descriptor/version mismatch");
         Ok(())
     }
     fn tier_binding(&self, layout: &cuteafd_loader_placement::V41Exl3Residency, tier: usize)
@@ -788,10 +869,46 @@ impl Manifest {
         Ok((tier, self.experts, *layout.projection_counts.get(tier).context("missing EXL3 projection counts")?))
     }
 
+    /// Bind the export's own tiers over a legacy-layout layer: per tier its weight and row-scale
+    /// regions and counts, descriptors and rotations strided by the sum of `tierN_num_experts`.
+    fn bind_paired_tiers(
+        &self,
+        layout: &cuteafd_loader_placement::V41Exl3Residency,
+        buffer: impl Fn(&str) -> Result<CuteafdDeviceBuffer>,
+        pointers: &mut BTreeMap<String, CuteafdDeviceBuffer>,
+        values: &mut BTreeMap<String, i32>,
+    ) -> Result<()> {
+        values.insert("route_num_experts".into(), i32::try_from(self.experts)?);
+        values.insert("weight_num_experts".into(), i32::try_from(self.experts * layout.tiers.len())?);
+        for tier in 0..self.bits.len() {
+            // The mixed-trellis kernel strides descriptors and rotations by
+            // the sum of tierN_num_experts. Bind the empty Ling decoder to
+            // valid pointers with all extents zero, including its stride.
+            let (source_tier, experts, counts) = self.tier_binding(layout, tier)?;
+            let source_bits = *layout.tiers.get(source_tier).context("missing EXL3 tier width")?;
+            for (field, source) in tier_weight_sources(layout.codebook, source_tier) {
+                let mut bound = buffer(&source)?;
+                if field.ends_with("_global") && layout.codebook.is_fitq() {
+                    bound = fitq_row_scale_rows(source_bits, bound)?;
+                }
+                pointers.insert(format!("t{tier}_{field}_ptr"), bound);
+            }
+            for (name, value) in [
+                ("num_experts", experts),
+                ("fc2_experts", counts[2]),
+                ("gate_experts", counts[0]),
+                ("up_experts", counts[1]),
+            ] {
+                values.insert(format!("tier{tier}_{name}"), i32::try_from(value)?);
+            }
+        }
+        Ok(())
+    }
+
     fn validate_residency(&self, layout: &cuteafd_loader_placement::V41Exl3Residency,
         geometry: cuteafd_core::ExpertGeometry) -> Result<()> {
         ensure!(!layout.ergo_unit_major, "Ergo exact unit-major weights require the Ergo rank program, not the legacy EXL3 executor");
-        refuse_multi_code_fitq(layout)?;
+        let slots = self.check_fitq2_abi(layout)?;
         self.validate_native_contract()?;
         let fc2_dtype = self.fc2_dtype()?;
         if geometry.family() == Some("ergo") {
@@ -849,10 +966,12 @@ impl Manifest {
             ensure!(self.bits == [4, 5] && codebook == cuteafd_loader_io::Exl3Codebook::Mul1
                 && layout.tiers == [4] && layout.projection_counts == [[layout.experts; 3]],
                 "Ling K45 banks require exactly one resident K4 MUL1 tier");
-        } else {
+        } else if slots.is_none() {
             ensure!(self.bits == layout.tiers, "EXL3 export/residency geometry mismatch");
         }
-        let bytes = rows.checked_mul(self.experts).and_then(|n| n.checked_mul(layout.tiers.len()))
+        // The slot ABI strides descriptors by E (D10); the legacy path by E x T.
+        let copies = if slots.is_some() { 1 } else { layout.tiers.len() };
+        let bytes = rows.checked_mul(self.experts).and_then(|n| n.checked_mul(copies))
             .and_then(|n| n.checked_mul(4)).context("EXL3 descriptor extent overflow")?;
         ensure!(descriptor.bytes == bytes && descriptor.initial_words.len() == bytes / 4,
             "EXL3 resident descriptor extent mismatch");
@@ -873,7 +992,48 @@ impl Manifest {
         let topk = if matches!(layout.layer, cuteafd_loader_placement::V41Exl3Layer::Dspark(_))
             && geometry.family() == Some("v41") { 3 } else { geometry.topk as usize };
         ensure!(self.top_k == topk, "EXL3 expert top-k mismatch");
+        if slots.is_some() {
+            let words = &descriptor.initial_words;
+            validate_slot_layer(layout, self.is_gated(), words)?;
+        }
         Ok(())
+    }
+
+    /// Which form binds this layer (DESIGN-1053 1.4): a slot-class binary binds only slot-ABI
+    /// residencies whose codes all lie in its class menu; every other export binds only
+    /// legacy-layout residencies, of at most two codes. Refused by name before any other check.
+    fn check_fitq2_abi(&self, layout: &cuteafd_loader_placement::V41Exl3Residency) -> Result<Option<SlotContract>> {
+        use cuteafd_loader_io::formats::exl3_storage::bits_tag;
+        use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedAbi;
+        let codes = || layout.tiers.iter().map(|&code| bits_tag(code)).collect::<Vec<_>>().join(" + ");
+        let slots = self.slots()?;
+        match (slots, layout.fitq2_abi) {
+            (Some(contract), Fitq2RoutedAbi::Slots) => {
+                ensure!(layout.codebook == cuteafd_loader_io::Exl3Codebook::FitqF32,
+                    "FITQ 2.0 slot exports bind FP32 row-scale FITQ weights");
+                let menu = contract.class.menu();
+                ensure!((1..=cuteafd_loader_io::formats::fitq2::slots::SLOT_COUNT).contains(&layout.tiers.len())
+                    && layout.tiers.iter().all(|code| menu.contains(code)),
+                    "FITQ 2.0 layer {:?} codes ({}) do not lie in the slot class {} menu of this export; it needs \
+                     the class {} binary", layout.layer, codes(),
+                    contract.class.name(), cuteafd_loader_io::formats::fitq2::slots::SlotClass::for_codes(
+                        layout.tiers.iter().copied()).map_or("(none)", |class| class.name()));
+                Ok(Some(contract))
+            }
+            (Some(contract), Fitq2RoutedAbi::Paired) => anyhow::bail!(
+                "FITQ 2.0 slot class {} export cannot bind layer {:?}, which is laid out for the paired programs \
+                 (E x T descriptors); plan the checkpoint with the slot ABI", contract.class.name(), layout.layer),
+            (None, Fitq2RoutedAbi::Slots) => anyhow::bail!(
+                "FITQ 2.0 layer {:?} ({}) is laid out for the slot ABI (3 x E descriptors); only a slot-class \
+                 export binds it, not a paired or flat program", layout.layer, codes()),
+            (None, Fitq2RoutedAbi::Paired) => {
+                ensure!(!layout.codebook.is_fitq() || layout.tiers.len() <= 2,
+                    "FITQ 2.0 layer {:?} uses {} routed codes ({}): the paired programs decode at most 2 codes \
+                     per layer; plan the checkpoint with the slot ABI (#1053) and bind its slot-class export",
+                    layout.layer, layout.tiers.len(), codes());
+                Ok(None)
+            }
+        }
     }
 
     fn workspace_bytes(&self, format: Exl3InputFormat, epilogue: Exl3Epilogue) -> Result<usize> {
@@ -1273,6 +1433,134 @@ fn layer_pointers(
     Ok(bound)
 }
 
+/// The shared guard every absent slot binds: 64 bytes, 128-byte aligned, zero except the fp32 Q
+/// unit header in bytes 12..16 (`slot_sentinel`), so `guard + 16` reads a valid header.
+fn slot_sentinel(library: &NativeLibrary) -> Result<DeviceAllocation<'_>> {
+    use cuteafd_loader_io::formats::fitq2::slots::{SLOT_SENTINEL_ALIGN, SLOT_SENTINEL_BYTES, SLOT_SENTINEL_UNIT_BITS};
+    let guard = DeviceAllocation::new(library, SLOT_SENTINEL_BYTES, Tag::weights("experts/fitq2-slot-sentinel"))?;
+    ensure!(guard.buffer.ptr as usize % SLOT_SENTINEL_ALIGN == 0, "FITQ 2.0 slot sentinel must be 128-byte aligned");
+    let mut words = [0u32; SLOT_SENTINEL_BYTES / 4];
+    words[3] = SLOT_SENTINEL_UNIT_BITS;
+    library.copy_h2d(guard.buffer, &words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>())?;
+    Ok(guard)
+}
+
+/// Bind all four ABI slots of one slot-ABI layer (DESIGN-1053 1.4(i)): resident slots `0..k` take
+/// the layer's tier regions, counts and marker; absent slots `k..4` take the shared `sentinel`
+/// (row-scale pointers past its header), code 0 and zero counts. Descriptors, rotations and the
+/// top-k sum are strided by one `total_experts = E`.
+fn bind_slot_tiers(
+    experts: usize,
+    layout: &cuteafd_loader_placement::V41Exl3Residency,
+    buffer: impl Fn(&str) -> Result<CuteafdDeviceBuffer>,
+    sentinel: CuteafdDeviceBuffer,
+    pointers: &mut BTreeMap<String, CuteafdDeviceBuffer>,
+    values: &mut BTreeMap<String, i32>,
+) -> Result<()> {
+    use cuteafd_loader_io::formats::fitq2::slots::{SLOT_ABSENT_CODE, SLOT_COUNT};
+    let k = layout.tiers.len();
+    ensure!((1..=SLOT_COUNT).contains(&k) && layout.projection_counts.len() == k && layout.experts == experts,
+        "FITQ 2.0 slot layer {:?} binds 1..={SLOT_COUNT} slots over {experts} experts, got {k} tiers, {} count \
+         triples and {} experts", layout.layer, layout.projection_counts.len(), layout.experts);
+    let header = cuteafd_loader_io::formats::exl3_storage::FITQ_Q_SROW_HEADER_BYTES;
+    let rows = CuteafdDeviceBuffer {
+        ptr: sentinel.ptr.cast::<u8>().wrapping_add(header).cast(),
+        bytes: sentinel.bytes.checked_sub(header).context("FITQ 2.0 slot sentinel is shorter than its header")?,
+        ..sentinel
+    };
+    let experts = i32::try_from(experts)?;
+    for (name, value) in [("total_experts", experts), ("route_num_experts", experts), ("weight_num_experts", experts)] {
+        values.insert(name.into(), value);
+    }
+    for slot in 0..SLOT_COUNT {
+        let (code, counts) = match layout.tiers.get(slot) {
+            Some(&code) => {
+                for (field, source) in tier_weight_sources(layout.codebook, slot) {
+                    let mut bound = buffer(&source)?;
+                    if field.ends_with("_global") {
+                        bound = fitq_row_scale_rows(code, bound)?;
+                    }
+                    pointers.insert(format!("t{slot}_{field}_ptr"), bound);
+                }
+                (code, layout.projection_counts[slot])
+            }
+            None => {
+                for field in ["w13", "w2", "w13_scales", "w2_scales"] {
+                    pointers.insert(format!("t{slot}_{field}_ptr"), sentinel);
+                }
+                for field in ["w13_global", "w2_global"] {
+                    pointers.insert(format!("t{slot}_{field}_ptr"), rows);
+                }
+                (SLOT_ABSENT_CODE, [0; 3])
+            }
+        };
+        values.insert(format!("tier{slot}_code"), i32::try_from(code)?);
+        for (name, value) in [("gate_experts", counts[0]), ("up_experts", counts[1]), ("fc2_experts", counts[2])] {
+            values.insert(format!("tier{slot}_{name}"), i32::try_from(value)?);
+        }
+    }
+    Ok(())
+}
+
+/// The host checks of DESIGN-1053 1.4(i) on one slot-ABI layer (SparkInfer `validate_slot_layer`):
+/// per resident slot its `(gate, up, down)` counts within the descriptor's local range, at least one
+/// nonzero and no gate when ungated; the `3 x E` descriptor's used rows (gate when gated, up, down)
+/// decode every expert to `slot < k` with `local < count`, each local of a (row, slot) exactly once;
+/// an ungated gate row is all -1. Fails closed naming the slot or entry.
+fn validate_slot_layer(
+    layout: &cuteafd_loader_placement::V41Exl3Residency,
+    gated: bool,
+    descriptor: &[i32],
+) -> Result<()> {
+    let (k, experts) = (layout.tiers.len(), layout.experts);
+    let bits = if experts <= 512 { 9 } else { 10 };
+    let limit = 1usize << bits;
+    ensure!(layout.projection_counts.len() == k, "FITQ 2.0 slot layer {:?}: {k} codes but {} count triples",
+        layout.layer, layout.projection_counts.len());
+    let mut kinds = std::collections::BTreeSet::new();
+    for (slot, (&code, counts)) in layout.tiers.iter().zip(&layout.projection_counts).enumerate() {
+        ensure!(code != cuteafd_loader_io::formats::fitq2::slots::SLOT_ABSENT_CODE && kinds.insert(code),
+            "FITQ 2.0 slot layer {:?}: slot {slot} code {code} is absent or repeats", layout.layer);
+        ensure!(counts.iter().all(|&count| count <= limit) && counts.iter().any(|&count| count > 0)
+            && (gated || counts[0] == 0),
+            "FITQ 2.0 slot layer {:?}: slot {slot} counts {counts:?} (gated {gated}, limit {limit})", layout.layer);
+    }
+    ensure!(descriptor.len() == 3 * experts,
+        "FITQ 2.0 slot layer {:?}: descriptor holds {} words, expected 3 x E = {}", layout.layer, descriptor.len(),
+        3 * experts);
+    for (row, name) in ["gate", "up", "down"].into_iter().enumerate() {
+        let entries = &descriptor[row * experts..(row + 1) * experts];
+        if row == 0 && !gated {
+            if let Some(expert) = entries.iter().position(|&word| word != -1) {
+                anyhow::bail!("FITQ 2.0 slot layer {:?}: ungated gate row must be -1, expert {expert} holds {}",
+                    layout.layer, entries[expert]);
+            }
+            continue;
+        }
+        let mut seen = vec![vec![false; limit]; k];
+        for (expert, &word) in entries.iter().enumerate() {
+            ensure!(word >= 0, "FITQ 2.0 slot layer {:?}: {name} descriptor of expert {expert} is {word} \
+                (every expert is resident)", layout.layer);
+            let (slot, local) = ((word as usize) >> bits, (word as usize) & (limit - 1));
+            ensure!(slot < k, "FITQ 2.0 slot layer {:?}: {name} descriptor of expert {expert} names slot {slot} \
+                >= k = {k}", layout.layer);
+            ensure!(local < layout.projection_counts[slot][row],
+                "FITQ 2.0 slot layer {:?}: {name} descriptor of expert {expert}: local {local} >= slot {slot} count {}",
+                layout.layer, layout.projection_counts[slot][row]);
+            ensure!(!std::mem::replace(&mut seen[slot][local], true),
+                "FITQ 2.0 slot layer {:?}: {name} descriptor of expert {expert}: slot {slot} local {local} repeats",
+                layout.layer);
+        }
+        for (slot, seen) in seen.iter().enumerate() {
+            let named = seen.iter().filter(|&&used| used).count();
+            ensure!(named == layout.projection_counts[slot][row],
+                "FITQ 2.0 slot layer {:?}: slot {slot} {name} count {} but the descriptor names {named} experts",
+                layout.layer, layout.projection_counts[slot][row]);
+        }
+    }
+    Ok(())
+}
+
 struct Table {
     pointers: Vec<*mut c_void>,
     scalars: Vec<i32>,
@@ -1281,23 +1569,6 @@ struct Table {
     fc2_rows: Option<usize>,
     inputs: Vec<(usize, usize)>,
 }
-/// FITQ 2.0 layers with 3 or 4 routed codes plan and price (the shared planner's ordered tiers),
-/// but no routed kernel decodes them until the #1053 slot kernels land: binding refuses them here,
-/// naming the codes, before any export/residency comparison.
-fn refuse_multi_code_fitq(layout: &cuteafd_loader_placement::V41Exl3Residency) -> Result<()> {
-    use cuteafd_loader_io::formats::exl3_storage::bits_tag;
-    if !layout.codebook.is_fitq() || layout.tiers.len() <= 2 {
-        return Ok(());
-    }
-    anyhow::bail!(
-        "FITQ 2.0 layer {:?} uses {} routed codes ({}): the routed kernels decode at most 2 codes per \
-         layer until the #1053 slot kernels land, so this layer cannot be bound",
-        layout.layer,
-        layout.tiers.len(),
-        layout.tiers.iter().map(|&code| bits_tag(code)).collect::<Vec<_>>().join(" + ")
-    )
-}
-
 impl Table {
     fn build(
         object: &Object,
@@ -1543,10 +1814,21 @@ impl<'a> Exl3Modules<'a> {
                     && info.experts == meta.experts
                     && info.capacity == meta.capacity
                     && info.topk == meta.top_k
-                    && info.bits[..info.tier_count]
-                        .iter()
-                        .map(|b| *b as usize)
-                        .eq(meta.bits.iter().copied()),
+                    && match (info.slots, meta.slots()?) {
+                        // A slot-class binary has no concrete tiers: its class, menu and tile order.
+                        (Some(native), Some(contract)) => native == cuteafd_ffi::V41Exl3SlotInfo {
+                            slot_count: cuteafd_loader_io::formats::fitq2::slots::SLOT_COUNT,
+                            class_id: contract.class.id(),
+                            menu_mask: contract.class.menu_mask(),
+                            tile_order: tile_order_word(contract.tile_order),
+                            abi_version: cuteafd_loader_io::formats::fitq2::slots::SLOT_ABI_VERSION,
+                        },
+                        (None, None) => info.bits[..info.tier_count]
+                            .iter()
+                            .map(|b| *b as usize)
+                            .eq(meta.bits.iter().copied()),
+                        _ => false,
+                    },
                 "EXL3 binary/manifest mismatch"
             );
             let output_dtype = match info.output_element_bytes {
@@ -2142,6 +2424,8 @@ impl<'a> Exl3Execution<'a> {
         library.copy_h2d(lut_buffer.buffer, &lut)?;
         pointers.insert("trellis_lut_ptr".into(), lut_buffer.buffer);
         storage.push(lut_buffer);
+        // Every absent slot of a slot-class binary binds this one guard (DESIGN-1053 1.4(i)).
+        let sentinel = meta.slots()?.map(|_| slot_sentinel(library)).transpose()?;
         let gated = meta.is_gated();
         let mut layers = Vec::with_capacity(members.len());
         for weight in bound() {
@@ -2191,36 +2475,15 @@ impl<'a> Exl3Execution<'a> {
                     i32::try_from(meta.sms.checked_mul(meta.blocks_per_sm)
                         .context("EXL3 grid capacity overflow")?)?,
                 ),
-                ("route_num_experts".into(), meta.experts as i32),
-                (
-                    "weight_num_experts".into(),
-                    (meta.experts * weight.layout.tiers.len()) as i32,
-                ),
             ]);
             if let Some(shift) = accum_shift { values.insert("accum_shift".into(), shift); }
             // A merged-wave A8 program's one FC2 pass covers every live row.
             values.insert("fc2_rows".into(), 1);
-            for tier in 0..meta.bits.len() {
-                // The mixed-trellis kernel strides descriptors and rotations by
-                // the sum of tierN_num_experts. Bind the empty Ling decoder to
-                // valid pointers with all extents zero, including its stride.
-                let (source_tier, experts, counts) = meta.tier_binding(&weight.layout, tier)?;
-                let source_bits = *weight.layout.tiers.get(source_tier).context("missing EXL3 tier width")?;
-                for (field, source) in tier_weight_sources(weight.layout.codebook, source_tier) {
-                    let mut buffer = weight.buffer(&source)?;
-                    if field.ends_with("_global") && weight.layout.codebook.is_fitq() {
-                        buffer = fitq_row_scale_rows(source_bits, buffer)?;
-                    }
-                    pointers.insert(format!("t{tier}_{field}_ptr"), buffer);
-                }
-                for (name, value) in [
-                    ("num_experts", experts),
-                    ("fc2_experts", counts[2]),
-                    ("gate_experts", counts[0]),
-                    ("up_experts", counts[1]),
-                ] {
-                    values.insert(format!("tier{tier}_{name}"), value as i32);
-                }
+            match &sentinel {
+                Some(guard) => bind_slot_tiers(meta.experts, &weight.layout, |name| weight.buffer(name),
+                    guard.buffer, &mut pointers, &mut values)?,
+                None => meta.bind_paired_tiers(&weight.layout, |name| weight.buffer(name), &mut pointers,
+                    &mut values)?,
             }
             // Only the objects this epilogue runs are bound; a partial-reply family never
             // builds the weighted sum, and a fused-sum core has none.
@@ -2319,6 +2582,7 @@ impl<'a> Exl3Execution<'a> {
                 group_rows, topk: meta.top_k, modules, library, row_addresses: true, merged_rows_cap,
             });
         }
+        storage.extend(sentinel);
         Ok(Self {
             row_addresses: false,
             fused_sum,
@@ -2917,7 +3181,7 @@ mod tests {
         use cuteafd_loader_placement::{V41Exl3Layer, V41Exl3Residency, V41Exl3ResidentBuffer};
         let geometry = cuteafd_core::ExpertGeometry::ERNIE55_FLASH;
         let residency = |experts: usize, codebook| V41Exl3Residency {            layer: V41Exl3Layer::Backbone(3), world: 2, rank: 0,
-            codebook, ergo_unit_major: false, ergo_spark_grouped: false,
+            codebook, ergo_unit_major: false, ergo_spark_grouped: false, fitq2_abi: Default::default(),
             ling_slice: None, intermediate_start: 0, experts, intermediate: 1024,
             tiers: vec![4, 5], projection_counts: vec![], loads: vec![], unit_map: None,
             buffers: vec![V41Exl3ResidentBuffer { name: "descriptor_map".into(), bytes: 3 * experts * 2 * 4,
@@ -2977,7 +3241,7 @@ mod tests {
         for compact in [false, true] {
             let rows = if compact { 7 } else { 3 };
             let mut layout = V41Exl3Residency {                layer: V41Exl3Layer::Backbone(3), world: 6, rank: 0,
-                codebook: cuteafd_loader_io::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false,
+                codebook: cuteafd_loader_io::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false, fitq2_abi:Default::default(),
                 ling_slice: None, intermediate_start: 0, experts: geometry.experts as usize, intermediate: 384,
                 tiers: vec![4, 5], projection_counts: vec![], loads: vec![],
                 unit_map: compact.then(|| RankUnits::new(UnitRule::Rotated,
@@ -3157,7 +3421,7 @@ mod tests {
         let mul1_residency = V41Exl3Residency {            layer: V41Exl3Layer::Backbone(3),
             world: 6,
             rank: 0,
-            codebook: cuteafd_loader_io::Exl3Codebook::Mul1, ergo_unit_major:false, ergo_spark_grouped:false,
+            codebook: cuteafd_loader_io::Exl3Codebook::Mul1, ergo_unit_major:false, ergo_spark_grouped:false, fitq2_abi:Default::default(),
             ling_slice: None, intermediate_start: 0,
             experts: geometry.experts as usize,
             intermediate: 384,
@@ -3835,7 +4099,7 @@ mod tests {
         let layout = |layer: usize| {
             let slice = cuteafd_loader_ling3::families::ling3::routed::layer_slice(&cfg, layer, 2, 0).unwrap();
             cuteafd_loader_placement::V41Exl3Residency { layer: cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), world: 2, rank: 0,
-                codebook: cuteafd_loader_io::Exl3Codebook::Mul1, ergo_unit_major: false, ergo_spark_grouped: false,
+                codebook: cuteafd_loader_io::Exl3Codebook::Mul1, ergo_unit_major: false, ergo_spark_grouped: false, fitq2_abi: Default::default(),
                 ling_slice: Some(slice), intermediate_start: slice.first, experts: 512, intermediate: slice.width,
                 tiers: vec![4], projection_counts: vec![[512; 3]], unit_map: None, loads: vec![],
                 buffers: vec![cuteafd_loader_placement::V41Exl3ResidentBuffer { name: "descriptor_map".into(),
@@ -4313,42 +4577,269 @@ mod tests {
         "intermediate_rotations_ptr", "gate_suh_ptr", "up_suh_ptr", "trellis_lut_ptr", "down_svh_ptr"];
     const SUM_SLOTS: [&str; 6] = ["fc2_ptr", "output_ptr", "topk_weights_ptr", "route_expert_ids_ptr", "expert_map_ptr", "svh_ptr"];
 
-    /// #1053 ticket (a): the real writer's 3-code package plans per layer (3 tiers, a pair, a flat
-    /// layer) and builds its residencies, but binding refuses the 3-code layer with its codes named,
-    /// before any export/residency comparison; the 1- and 2-code layers pass the refusal.
+    /// The slot core's pointer and scalar slots as the exporter lists them: SparkInfer
+    /// `W4A16MixedTrellisFitqA8DecodeSlots.__call__` (d2669d2b), the stream dropped.
+    fn slot_core_slots() -> (Vec<String>, Vec<String>) {
+        let mut pointers: Vec<String> = ["rotation_input_ptr", "rotation_gate", "rotation_up"].map(Into::into).into();
+        for slot in 0..4 {
+            for field in ["w13", "w2", "w13_scales", "w2_scales", "w13_global", "w2_global"] {
+                pointers.push(format!("t{slot}_{field}_ptr"));
+            }
+        }
+        pointers.extend(["fc1", "activated", "fc2", "packed_route_indices", "raw_topk_ids", "block_expert_ids",
+            "packed_route_count", "descriptor_map_ptr", "global_to_combined_ptr", "topk_weights_ptr", "fc1_scratch",
+            "fc2_scratch", "workspace", "intermediate_rotations_ptr", "gate_suh_ptr", "up_suh_ptr", "trellis_lut_ptr"]
+            .map(String::from));
+        let mut scalars: Vec<String> = ["total_experts", "active_m", "grid_x"].map(Into::into).into();
+        for name in ["code", "gate_experts", "up_experts", "fc2_experts"] {
+            scalars.extend((0..4).map(|slot| format!("tier{slot}_{name}")));
+        }
+        scalars.push("route_num_experts".into());
+        (pointers, scalars)
+    }
+
+    /// A slot-class export over the 3-code writer package's geometry (4 experts, hidden 256).
+    fn slot_manifest(class: cuteafd_loader_io::formats::fitq2::slots::SlotClass, intermediate: usize)
+        -> serde_json::Value {
+        let (pointers, scalars) = slot_core_slots();
+        serde_json::json!({
+            "schema": "cuteafd.v41-exl3-aot.v1", "compute": [12, 0], "output_dtype": "fp32",
+            "sparkinfer_revision": "test", "hidden": 256, "intermediate": intermediate, "experts": 4,
+            "capacity": 8, "decode_capacity": true, "top_k": 2, "bits": class.menu(), "codebook": "fitq",
+            "fitq_srow_bytes": 4, "fitq2_routed_layout": "option_c_input_major", "swiglu_limit": null,
+            "direct": false, "route_block": 8, "sms": 188, "blocks_per_sm": 1, "activations": "a8",
+            "native_info_version": 4,
+            "fitq2_slots": {"abi_version": 1, "slot_count": 4, "slot_class": class.name(), "menu": class.menu(),
+                "fitq_code_menu": class.menu_mask(), "tile_order": "input_major", "path": "a8_decode"},
+            "buffers": {},
+            "objects": [
+                {"label": "v41_exl3_core", "pointer_slots": pointers, "scalar_slots": scalars},
+                {"label": "v41_exl3_sum", "pointer_slots": SUM_SLOTS,
+                    "scalar_slots": ["weight_num_experts", "route_num_experts", "active_m"]}],
+            "trellis_lut": {"file": "lut", "bytes": 16, "sha256": "test"}})
+    }
+
+    fn writer_geometry() -> cuteafd_core::ExpertGeometry {
+        cuteafd_core::ExpertGeometry { hidden: 256, experts: 4, topk: 2, intermediate: 256, layers: 3,
+            activation: cuteafd_core::ExpertActivation::SiluUnclamped }
+    }
+
+    fn fake(address: usize, bytes: usize) -> CuteafdDeviceBuffer {
+        CuteafdDeviceBuffer { ptr: address as *mut c_void, bytes, ..Default::default() }
+    }
+
+    /// #1053 (a3), done-when: the real writer's 3-code package (layers of 3, 2 and 1 codes) plans and
+    /// stages in the slot ABI, every layer validates against ONE class L export, and each layer's
+    /// binding builds that export's 4-slot core and sum tables: resident slots carry the layer's
+    /// regions, counts and markers, absent slots the sentinel, code 0 and zero counts, and every
+    /// stride is `total_experts = E`.
     #[test]
-    fn three_code_fitq2_layers_plan_but_refuse_at_bind() -> Result<()> {
+    fn three_code_package_stages_and_binds_one_slot_class_table_per_layer() -> Result<()> {
+        use crate::shared::fitq2_staging::{stage_routed_layer, HostArenaSink};
+        use cuteafd_loader_io::formats::{exl3_storage::{FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2}, fitq2::slots::SlotClass};
         use cuteafd_loader_placement::{
-            formats::{
-                fitq2::{plan_routed_staging, ExpertTileOrder},
-                fitq2_writer_fixture::materialize_fitq2_writer_3code,
-            },
+            formats::{fitq2::{fitq2_routed_abi, plan_routed_staging_abi, ExpertTileOrder, Fitq2RoutedAbi},
+                fitq2_writer_fixture::materialize_fitq2_writer_3code},
             plan::checkpoint::{CheckpointView, CoreView},
             V41Exl3Layer,
         };
         let root = tempfile::tempdir()?;
         materialize_fitq2_writer_3code(root.path())?;
         let view = CheckpointView::select(root.path(), CoreView::Original)?;
+        assert_eq!(fitq2_routed_abi(&view)?, Fitq2RoutedAbi::Slots);
+        let expected = [&[FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2][..], &[FITQ_FQ1P25, FITQ_FQ2], &[FITQ_FQ1P25]];
         for world in [1, 2] {
-            let plan = plan_routed_staging(&view, world, world - 1, false, false, ExpertTileOrder::InputMajor)?;
-            for (layer, tiers) in [(0, 3), (1, 2), (2, 2)] {
-                let staged = &plan[&format!("model.layers.{layer}.mlp")];
-                let residency = super::super::fitq2::residency_for_fitq2_layer(V41Exl3Layer::Backbone(layer), staged)?;
-                assert_eq!(residency.tiers.len(), tiers);
-                let refused = refuse_multi_code_fitq(&residency);
-                if tiers == 2 {
-                    refused?;
-                    continue;
+            let meta: Manifest = serde_json::from_value(slot_manifest(SlotClass::L, 256 / world))?;
+            meta.validate_native_contract()?;
+            assert_eq!(meta.dispatch(Exl3Epilogue::Sum)?, Dispatch { sum: true, core_output_slot: None,
+                output_slot: Some(1), down_svh: false });
+            assert!(meta.fitq_ws_a8()?.is_none(), "a8_decode carries no WS A8 contract");
+            let plans = plan_routed_staging_abi(&view, world, world - 1, false, false, ExpertTileOrder::InputMajor,
+                Fitq2RoutedAbi::Slots)?;
+            for (layer, codes) in expected.iter().enumerate() {
+                let plan = &plans[&format!("model.layers.{layer}.mlp")];
+                let mut sink = HostArenaSink::new(plan.arena_layout("host")?);
+                stage_routed_layer(view.snapshot(), plan, &mut sink)?;
+                sink.verify_complete()?;
+                let residency = super::super::fitq2::residency_for_fitq2_layer(V41Exl3Layer::Backbone(layer), plan)?;
+                assert_eq!((residency.tiers.as_slice(), residency.fitq2_abi), (*codes, Fitq2RoutedAbi::Slots));
+                meta.validate_residency(&residency, writer_geometry())?;
+
+                // Bind with stand-in addresses: each region at its own address, the sentinel at 0x100000.
+                let address = |name: &str| -> Result<CuteafdDeviceBuffer> {
+                    let index = residency.buffers.iter().position(|buffer| buffer.name == name)
+                        .with_context(|| format!("missing buffer {name}"))?;
+                    Ok(fake(0x1000 * (index + 1), residency.buffers[index].bytes))
+                };
+                let sentinel = fake(0x10_0000, 64);
+                let (core_pointers, _) = slot_core_slots();
+                // Every name but the slot regions: workspace, inputs, layer tables and the sum's.
+                let slot_region = |name: &str| name.starts_with('t') && name.as_bytes()[1].is_ascii_digit();
+                let mut pointers: BTreeMap<String, CuteafdDeviceBuffer> = core_pointers.iter().map(String::as_str)
+                    .chain(SUM_SLOTS).filter(|name| !slot_region(name))
+                    .map(|name| (name.to_owned(), fake(0x2000_0000, 16))).collect();
+                let mut values = BTreeMap::from([("active_m".to_string(), 1), ("grid_x".to_string(), 188)]);
+                bind_slot_tiers(4, &residency, address, sentinel, &mut pointers, &mut values)?;
+                let core = Table::build(&meta.objects[0], &pointers, &values)?;
+                let sum = Table::build(&meta.objects[1], &pointers, &values)?;
+                assert_eq!((core.pointers.len(), core.scalars.len(), sum.scalars), (44, 20, vec![4, 4, 1]));
+                let scalar = |name: &str| values[name];
+                assert_eq!((scalar("total_experts"), scalar("route_num_experts")), (4, 4));
+                for slot in 0..4 {
+                    let pointer = |field: &str| pointers[&format!("t{slot}_{field}_ptr")].ptr as usize;
+                    match codes.get(slot) {
+                        Some(&code) => {
+                            let counts = residency.projection_counts[slot];
+                            assert_eq!(scalar(&format!("tier{slot}_code")), code as i32);
+                            assert_eq!([scalar(&format!("tier{slot}_gate_experts")),
+                                scalar(&format!("tier{slot}_up_experts")),
+                                scalar(&format!("tier{slot}_fc2_experts"))], counts.map(|count| count as i32));
+                            assert_eq!(pointer("w13"), address(&format!("tier{slot}_w13"))?.ptr as usize);
+                            // Q codes bind their row scales past the 16-byte unit header.
+                            assert_eq!(pointer("w2_global"), address(&format!("tier{slot}_w2_srow"))?.ptr as usize + 16);
+                        }
+                        None => {
+                            assert_eq!(scalar(&format!("tier{slot}_code")), 0);
+                            for name in ["gate_experts", "up_experts", "fc2_experts"] {
+                                assert_eq!(scalar(&format!("tier{slot}_{name}")), 0);
+                            }
+                            for field in ["w13", "w2", "w13_scales", "w2_scales"] {
+                                assert_eq!(pointer(field), 0x10_0000);
+                            }
+                            assert_eq!((pointer("w13_global"), pointer("w2_global")), (0x10_0010, 0x10_0010));
+                        }
+                    }
                 }
-                let error = format!("{:#}", refused.unwrap_err());
-                assert!(error.contains("3 routed codes (fq1p25 + fq1p75 + fq2)") && error.contains("#1053"), "{error}");
-                // Through the bind-time check, with any parsed FITQ export: the refusal comes first.
-                let error = serde_json::from_value::<Manifest>(glmf_fitq_manifest(false))?
-                    .validate_residency(&residency, cuteafd_core::expert_geometry())
-                    .unwrap_err();
-                assert!(format!("{error:#}").contains("3 routed codes (fq1p25 + fq1p75 + fq2)"), "{error:#}");
             }
         }
+        Ok(())
+    }
+
+    /// #1053 (a3): exports and residencies bind only in their own form, refused by name before any
+    /// other check; a slot export refuses a layer whose codes leave its class menu.
+    #[test]
+    fn slot_and_paired_forms_refuse_each_other_and_codes_outside_the_class() -> Result<()> {
+        use cuteafd_loader_io::formats::{exl3_storage::FITQ_FQ3, fitq2::slots::SlotClass};
+        use cuteafd_loader_placement::{
+            formats::{fitq2::{plan_routed_staging, plan_routed_staging_abi, ExpertTileOrder, Fitq2RoutedAbi},
+                fitq2_writer_fixture::materialize_fitq2_writer_3code},
+            plan::checkpoint::{CheckpointView, CoreView},
+            V41Exl3Layer,
+        };
+        let root = tempfile::tempdir()?;
+        materialize_fitq2_writer_3code(root.path())?;
+        let view = CheckpointView::select(root.path(), CoreView::Original)?;
+        let slots = plan_routed_staging_abi(&view, 1, 0, false, false, ExpertTileOrder::InputMajor,
+            Fitq2RoutedAbi::Slots)?;
+        let paired = plan_routed_staging(&view, 1, 0, false, false, ExpertTileOrder::InputMajor)?;
+        let residency = |plans: &BTreeMap<String, _>, layer: usize| super::super::fitq2::residency_for_fitq2_layer(
+            V41Exl3Layer::Backbone(layer), &plans[&format!("model.layers.{layer}.mlp")]);
+        let slot_meta: Manifest = serde_json::from_value(slot_manifest(SlotClass::L, 256))?;
+        let legacy: Manifest = serde_json::from_value(glmf_fitq_manifest(false))?;
+        fn refused(meta: &Manifest, layout: &cuteafd_loader_placement::V41Exl3Residency) -> String {
+            format!("{:#}", meta.validate_residency(layout, writer_geometry()).unwrap_err())
+        }
+
+        let error = refused(&legacy, &residency(&slots, 1)?);
+        assert!(error.contains("laid out for the slot ABI") && error.contains("fq1p25 + fq2"), "{error}");
+        let error = refused(&slot_meta, &residency(&paired, 1)?);
+        assert!(error.contains("laid out for the paired programs"), "{error}");
+        // A legacy-layout 3-code layer still names its codes and the slot ABI.
+        let error = refused(&legacy, &residency(&paired, 0)?);
+        assert!(error.contains("3 routed codes (fq1p25 + fq1p75 + fq2)") && error.contains("slot ABI"), "{error}");
+        // fq3 lies in class M: the class L export refuses it and names the class it needs.
+        let mut outside = residency(&slots, 2)?;
+        outside.tiers = vec![FITQ_FQ3];
+        let error = refused(&slot_meta, &outside);
+        assert!(error.contains("do not lie in the slot class L menu") && error.contains("class M"), "{error}");
+        // A drifted menu or mask fails at the export contract, not at bind.
+        for (key, value) in [("menu", serde_json::json!(SlotClass::M.menu())), ("fitq_code_menu", 0x3ff.into()),
+            ("slot_count", 2.into())] {
+            let mut manifest = slot_manifest(SlotClass::L, 256);
+            manifest["fitq2_slots"][key] = value;
+            let meta: Manifest = serde_json::from_value(manifest)?;
+            assert!(meta.validate_native_contract().is_err(), "{key}");
+        }
+        let mut manifest = slot_manifest(SlotClass::L, 256);
+        manifest.as_object_mut().unwrap().remove("fitq2_slots");
+        let error = format!("{:#}", serde_json::from_value::<Manifest>(manifest)?.validate_native_contract().unwrap_err());
+        assert!(error.contains("lacks its fitq2_slots record"), "{error}");
+        Ok(())
+    }
+
+    /// #1053 (a3), DESIGN-1053 1.4(i) tests: corrupted copies of a valid slot layer fail with the
+    /// slot or descriptor entry named.
+    /// #1053 (a3), Spark RTX row: the shared FITQ 2.0 manifest check takes a slot-class export
+    /// through the menu contract (no pair lookup), and refuses a record whose tile order differs
+    /// from its routed layout or the plan's.
+    #[test]
+    fn fitq2_manifest_check_takes_slot_class_exports_through_the_menu_contract() -> Result<()> {
+        use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
+        use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
+        let mut geometry = writer_geometry();
+        geometry.activation = cuteafd_core::ExpertActivation::SiluUnclamped;
+        for class in SlotClass::ALL {
+            Exl3Execution::validate_fitq2_manifest(&slot_manifest(class, 256), geometry, 8, 1, 1,
+                ExpertTileOrder::InputMajor, [12, 0])?;
+        }
+        let error = format!("{:#}", Exl3Execution::validate_fitq2_manifest(&slot_manifest(SlotClass::H, 256),
+            geometry, 8, 1, 1, ExpertTileOrder::N64Major, [12, 0]).unwrap_err());
+        assert!(error.contains("Option-C layout"), "{error}");
+        let mut skewed = slot_manifest(SlotClass::H, 256);
+        skewed["fitq2_slots"]["tile_order"] = "n64_major".into();
+        let error = format!("{:#}", Exl3Execution::validate_fitq2_manifest(&skewed, geometry, 8, 1, 1,
+            ExpertTileOrder::InputMajor, [12, 0]).unwrap_err());
+        assert!(error.contains("differs from its routed layout"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn slot_layer_validation_names_each_corrupted_entry() -> Result<()> {
+        use cuteafd_loader_placement::{
+            formats::{fitq2::{plan_routed_staging_abi, ExpertTileOrder, Fitq2RoutedAbi},
+                fitq2_writer_fixture::materialize_fitq2_writer_3code},
+            plan::checkpoint::{CheckpointView, CoreView},
+            V41Exl3Layer,
+        };
+        let root = tempfile::tempdir()?;
+        materialize_fitq2_writer_3code(root.path())?;
+        let view = CheckpointView::select(root.path(), CoreView::Original)?;
+        let plans = plan_routed_staging_abi(&view, 1, 0, false, false, ExpertTileOrder::InputMajor,
+            Fitq2RoutedAbi::Slots)?;
+        let layout = super::super::fitq2::residency_for_fitq2_layer(V41Exl3Layer::Backbone(0),
+            &plans["model.layers.0.mlp"])?;
+        let words = layout.buffers.iter().find(|buffer| buffer.name == "descriptor_map").unwrap().initial_words.clone();
+        validate_slot_layer(&layout, true, &words)?;
+        let check = |layout: &cuteafd_loader_placement::V41Exl3Residency, gated, words: &[i32], needle: &str| {
+            let error = format!("{:#}", validate_slot_layer(layout, gated, words).unwrap_err());
+            assert!(error.contains(needle), "{needle}: {error}");
+        };
+        let mut bad = words.clone();
+        bad[4] = 3 << 9; // up row, expert 0: slot 3 >= k = 3
+        check(&layout, true, &bad, "names slot 3 >= k = 3");
+        let mut bad = words.clone();
+        bad[8] = 7; // down row, expert 0: local 7 >= count
+        check(&layout, true, &bad, "local 7 >= slot 0 count");
+        let mut bad = words.clone();
+        bad[5] = bad[4]; // up row: expert 1 repeats expert 0's (slot, local)
+        check(&layout, true, &bad, "repeats");
+        let mut bad = words.clone();
+        bad[0] = -1;
+        check(&layout, true, &bad, "every expert is resident");
+        let mut ungated = super::super::fitq2::residency_for_fitq2_layer(V41Exl3Layer::Backbone(0),
+            &plans["model.layers.0.mlp"])?;
+        check(&ungated, false, &words, "counts [1, 1, 1] (gated false");
+        ungated.projection_counts.iter_mut().for_each(|counts| counts[0] = 0);
+        check(&ungated, false, &words, "ungated gate row must be -1, expert 0");
+        check(&layout, true, &words[..8], "expected 3 x E = 12");
+        let mut duplicate = super::super::fitq2::residency_for_fitq2_layer(V41Exl3Layer::Backbone(0),
+            &plans["model.layers.0.mlp"])?;
+        duplicate.tiers[1] = duplicate.tiers[0];
+        check(&duplicate, true, &words, "is absent or repeats");
+        let mut overcount = super::super::fitq2::residency_for_fitq2_layer(V41Exl3Layer::Backbone(0),
+            &plans["model.layers.0.mlp"])?;
+        overcount.projection_counts[0][2] += 1;
+        check(&overcount, true, &words, "but the descriptor names");
         Ok(())
     }
 

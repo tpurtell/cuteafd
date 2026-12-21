@@ -1,6 +1,7 @@
 //! FITQ 2.0 metadata and on-load layout transforms.
 mod integrity;
 pub use integrity::parse as unique_json;
+pub mod slots;
 mod storage;
 pub mod transform;
 pub use transform::{

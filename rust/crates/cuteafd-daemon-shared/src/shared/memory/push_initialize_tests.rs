@@ -207,7 +207,7 @@ fn exl3_semantics_reject_nonfinite_and_upload_exact_descriptors() -> Result<()> 
     let residency = V41Exl3Residency {        layer: V41Exl3Layer::Backbone(0),
         world: 1,
         rank: 0,
-        codebook: cuteafd_loader_io::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false,
+        codebook: cuteafd_loader_io::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false, fitq2_abi:Default::default(),
         ling_slice: None, intermediate_start: 0,
         experts: 1,
         intermediate: 128,

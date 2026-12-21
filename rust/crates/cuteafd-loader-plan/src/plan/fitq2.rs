@@ -10,10 +10,13 @@ use cuteafd_loader_io::formats::{
     fitq2::{check_slice, Kind, Manifest, Record},
 };
 pub use cuteafd_loader_placement::formats::fitq2::{
-    DenseProjectionStaging, ExpertTileOrder, ResidentAccounting, RoutedLayerStaging,
+    DenseProjectionStaging, ExpertTileOrder, Fitq2RoutedAbi, ResidentAccounting, RoutedLayerStaging,
+    SlotDispatchGap,
 };
 use cuteafd_loader_placement::{
-    formats::fitq2::{routed_slices, DenseSlice, MatrixBytes},
+    formats::fitq2::{
+        fitq2_routed_abi, fitq2_slot_dispatch_gaps, routed_slices, DenseSlice, MatrixBytes,
+    },
     placement::AttentionPlacement,
     plan::{checkpoint::CheckpointView, fitq_prefill::Request},
 };
@@ -49,6 +52,14 @@ pub struct Inventory {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dense_slices: Option<DenseSlices>,
     pub routed_codes: BTreeMap<String, Vec<usize>>,
+    /// The routed layout its native programs bind (#1053): `slots` once a layer needs the
+    /// general kernel's slot ABI, which then prices per-layer slots and one rotation set.
+    #[serde(skip_serializing_if = "Fitq2RoutedAbi::is_paired")]
+    pub routed_abi: Fitq2RoutedAbi,
+    /// Slot-ABI layers running the general kernel where the default dispatch keeps a flat or
+    /// paired program (reported as planner hints; a gap for #1053 (g)).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub slot_dispatch_gaps: Vec<SlotDispatchGap>,
     /// Routed expert tile storage order once a family opts into executable native staging.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expert_tile_order: Option<ExpertTileOrder>,
@@ -449,9 +460,12 @@ fn inventory(
             &all_routed_slices,
         )?
     };
+    let compute = if sparks == 0 { [12, 0] } else { [12, 1] };
     let mut inventory = Inventory {
         routed_tp,
         routed_ep,
+        routed_abi: fitq2_routed_abi(view)?,
+        slot_dispatch_gaps: fitq2_slot_dispatch_gaps(view, compute, routed_tp, routed_ep)?,
         routed_per_rank,
         routed_codes: routed_layers
             .into_iter()
@@ -491,6 +505,16 @@ fn inventory(
     Ok(inventory)
 }
 
+/// One planner warning per slot-ABI layer and capacity that runs the general kernel where the
+/// default dispatch keeps a flat or paired program (TJ Ask #336; a gap for #1053 (g)).
+fn slot_dispatch_hints(inventory: &Inventory) -> Vec<Hint> {
+    inventory.slot_dispatch_gaps.iter().map(|gap| Hint {
+        what: format!("FITQ 2.0 general kernel on a measured-slower cell: {} at capacity {}", gap.layer,
+            gap.capacity),
+        how: gap.describe(),
+    }).collect()
+}
+
 pub(super) fn inspect(
     report: &mut PlanReport,
     view: &CheckpointView,
@@ -501,7 +525,9 @@ pub(super) fn inspect(
     report.runtime = Some(RuntimeStatus::Planned);
     report.placement_supported = false;
     report.fits = false;
-    report.fitq2 = Some(inventory(view, options, family)?);
+    let inventory = inventory(view, options, family)?;
+    report.hints.extend(slot_dispatch_hints(&inventory));
+    report.fitq2 = Some(inventory);
     report.hints.push(Hint {
         what: UNAVAILABLE_HINT.into(),
         how: "Serving requires native dense and routed loaders. Matrix slices exclude arena alignment, decoder tables and workspaces.".into(),
@@ -632,7 +658,36 @@ mod tests {
             assert_eq!(inventory.routed_per_rank["model.layers.0.mlp"].tiles, tiles(&[a, b, c, c], &[a, b, c, b]));
             assert_eq!(inventory.routed_per_rank["model.layers.1.mlp"].tiles, tiles(&[a, c, a, c], &[a, c, a, c]));
             assert_eq!(inventory.routed_per_rank["model.layers.2.mlp"].tiles, tiles(&[a; 4], &[a; 4]));
+            assert_eq!(inventory.routed_abi, Fitq2RoutedAbi::Slots);
+            assert!(inventory.slot_dispatch_gaps.is_empty() && slot_dispatch_hints(&inventory).is_empty());
         }
+        Ok(())
+    }
+
+    /// #1053 (a3), TJ Ask #336: the planner output warns about each slot-ABI layer and capacity that
+    /// runs the general kernel where the default dispatch keeps the flat or paired program.
+    #[test]
+    fn inventory_warns_on_slot_layers_at_measured_slower_cells() -> anyhow::Result<()> {
+        use cuteafd_loader_placement::{
+            formats::fitq2_writer_fixture::write_routed_code_fixture, plan::checkpoint::CoreView,
+        };
+        let dir = tempfile::tempdir()?;
+        write_routed_code_fixture(dir.path(), 2048, 512, &[
+            &[("fq6", "fq6"); 2],
+            &[("fq1", "fq1"), ("fq2", "fq2"), ("fq3", "fq3"), ("fq3", "fq2")],
+        ])?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let options = PlanOptions { placement: crate::plan::ExpertPlacement::from_spark_ranks(0), ..Default::default() };
+        let inventory = inventory(&view, &options, None)?;
+        assert_eq!(inventory.routed_abi, Fitq2RoutedAbi::Slots);
+        let hints = slot_dispatch_hints(&inventory);
+        assert_eq!(hints.iter().map(|hint| hint.what.as_str()).collect::<Vec<_>>(), [
+            "FITQ 2.0 general kernel on a measured-slower cell: model.layers.0.mlp at capacity 8",
+            "FITQ 2.0 general kernel on a measured-slower cell: model.layers.0.mlp at capacity 16"]);
+        assert!(hints[1].how.contains("main 1.0324, swapped 1.0281"), "{}", hints[1].how);
+        let json = serde_json::to_value(&inventory)?;
+        assert_eq!(json["routed_abi"], "slots");
+        assert_eq!(json["slot_dispatch_gaps"].as_array().map(Vec::len), Some(2));
         Ok(())
     }
 

@@ -1303,6 +1303,7 @@ fn build_routed_layer_staging_from_indexed(
     let plan = RoutedLayerStaging {
         layer_prefix: layer_prefix.clone(),
         spark,
+        abi: cuteafd_loader_placement::formats::fitq2::Fitq2RoutedAbi::Paired,
         world: part.tp_world,
         rank: part.tp_rank,
         experts,

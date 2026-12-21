@@ -618,8 +618,12 @@ impl<'a> Exl3Worker<'a> {
                 layout.intermediate_start == first.intermediate_start
                     && layout.intermediate == first.intermediate
             };
+            // Slot-ABI layers bind their own codes (one class binary serves them all, checked at
+            // bind); legacy layers share the export's tiers.
+            let slots = layout.fitq2_abi == cuteafd_loader_placement::formats::fitq2::Fitq2RoutedAbi::Slots;
             ensure!(window && layout.world == first.world && layout.rank == first.rank
-                && layout.experts == first.experts && layout.tiers == first.tiers,
+                && layout.experts == first.experts && layout.fitq2_abi == first.fitq2_abi
+                && (slots || layout.tiers == first.tiers),
                 "EXL3 worker layers must share TP rank and storage geometry");
             ids.push(layer);
         }

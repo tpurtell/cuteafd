@@ -43,6 +43,51 @@ pub fn materialize_fitq2_writer_3code(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A synthetic gated FITQ 2.0 package (#1053 (a3)): routed layer `l` holds one expert per entry of
+/// `layers[l]`, each `(FC1 code, FC2 code)` by FITQ 2.0 name, at `hidden x intermediate`, beside an
+/// `fq6` attention projection per layer.
+#[cfg(any(test, feature = "test-support"))]
+pub fn write_routed_code_fixture(
+    dir: &Path,
+    hidden: usize,
+    intermediate: usize,
+    layers: &[&[(&str, &str)]],
+) -> Result<()> {
+    use cuteafd_loader_io::formats::fitq2::fixture::{generate_custom_checkpoint, FixtureLinearSpec};
+    let mut signs = Vec::<(String, usize, i64)>::new();
+    let mut linears = Vec::new();
+    let linear = |name: String, layer: usize, shape: [usize; 2], code: &str, sign_in: String| FixtureLinearSpec {
+        record_name: name,
+        layer: layer as i64,
+        role: "proj".into(),
+        shape,
+        code: code.into(),
+        sign_in,
+        shard: 0,
+    };
+    for (layer, experts) in layers.iter().enumerate() {
+        let (attn, mlp) = (format!("L{layer}.in.attn"), format!("L{layer}.in.mlp"));
+        signs.push((attn.clone(), hidden, layer as i64));
+        signs.push((mlp.clone(), hidden, layer as i64));
+        linears.push(linear(format!("model.layers.{layer}.self_attn.q_proj.weight"), layer, [hidden, hidden], "fq6",
+            attn));
+        for (expert, &(fc1, fc2)) in experts.iter().enumerate() {
+            let prefix = format!("model.layers.{layer}.mlp.experts.{expert}");
+            let down = format!("L{layer}.in.e{expert}.down");
+            signs.push((down.clone(), intermediate, layer as i64));
+            for projection in ["gate_proj", "up_proj"] {
+                linears.push(linear(format!("{prefix}.{projection}.weight"), layer, [intermediate, hidden], fc1,
+                    mlp.clone()));
+            }
+            linears.push(linear(format!("{prefix}.down_proj.weight"), layer, [hidden, intermediate], fc2, down));
+        }
+    }
+    let signs = signs.iter().map(|(name, n, layer)| (name.as_str(), *n, *layer, 0)).collect::<Vec<_>>();
+    let exacts = [("model.norm.weight", "BF16", vec![hidden], -1i64, "norm", 0usize)];
+    generate_custom_checkpoint(dir, 1, layers.len(), Some(Some(128)), &signs, &linears, &exacts);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,6 +202,65 @@ mod tests {
                 let MatrixBytes { tiles: sliced, .. } = slices[*prefix];
                 assert_eq!(sliced, tiles(layer, world), "{prefix}");
             }
+        }
+        Ok(())
+    }
+
+    /// #1053 (a3): the slot ABI plans each layer's own codes (3, 2 and 1 slots, no empty sibling)
+    /// over one expert stride: `3 x E` descriptors, one rotation set (zero replicated bytes), one
+    /// sign destination per projection, and each EP rank only the codes its experts use. It prices
+    /// below the paired layout by exactly the replicas and the dead descriptor columns.
+    #[test]
+    fn slot_abi_plans_per_layer_slots_over_one_expert_stride() -> Result<()> {
+        use crate::formats::fitq2::{
+            fitq2_routed_abi, fitq2_slot_dispatch_gaps, plan_routed_layer_staging_abi, plan_routed_staging_abi,
+            Fitq2RoutedAbi,
+        };
+        let (_dir, view) = view()?;
+        assert_eq!(fitq2_routed_abi(&view)?, Fitq2RoutedAbi::Slots);
+        // L-class codes hit no measured slower cell.
+        assert!(fitq2_slot_dispatch_gaps(&view, [12, 0], 1, 1)?.is_empty());
+        let expected: [&[usize]; 3] = [&[FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2], &[FITQ_FQ1P25, FITQ_FQ2], &[FITQ_FQ1P25]];
+        for world in [1, 2] {
+            let slots = plan_routed_staging_abi(&view, world, 0, false, false, ExpertTileOrder::InputMajor,
+                Fitq2RoutedAbi::Slots)?;
+            let paired = plan_routed_staging(&view, world, 0, false, false, ExpertTileOrder::InputMajor)?;
+            for (layer, codes) in expected.iter().enumerate() {
+                let prefix = format!("model.layers.{layer}.mlp");
+                let (plan, legacy) = (&slots[&prefix], &paired[&prefix]);
+                assert_eq!(plan.abi, Fitq2RoutedAbi::Slots);
+                assert_eq!(plan.tiers.iter().map(|t| t.marker as usize).collect::<Vec<_>>(), *codes);
+                assert!(plan.tiers.iter().all(|t| t.gate_count + t.up_count + t.down_count > 0));
+                assert_eq!((plan.descriptor_map.len(), plan.replicated_rotation_bytes), (3 * 4, 0));
+                assert!(plan.descriptor_map.iter().all(|&word| word >= 0), "every expert resident at stride E");
+                assert!(plan.projections.iter().all(|p| p.in_signs_destinations.len() == 1
+                    && p.out_signs_destinations.len() == 1));
+                assert_eq!(plan.matrix_bytes, legacy.matrix_bytes);
+                let region = |plan: &RoutedLayerStaging, name: &str| plan.arena_regions.iter()
+                    .find(|(n, _)| n == name).map(|(_, bytes)| *bytes).unwrap();
+                let copies = legacy.tiers.len();
+                for name in ["gate_suh", "up_suh", "down_svh", "intermediate_rotations"] {
+                    assert_eq!(region(plan, name) * copies, region(legacy, name), "{prefix} {name}");
+                }
+                assert_eq!(region(plan, "descriptor_map") * copies, region(legacy, "descriptor_map"));
+                assert_eq!(legacy.descriptor_bytes - plan.descriptor_bytes, (3 * 4 * (copies - 1) * 4) as u64);
+                // The paired layout is serialized exactly as before #1053 (no abi key).
+                assert!(!serde_json::to_string(legacy)?.contains("\"abi\""));
+                assert!(serde_json::to_string(plan)?.contains("\"abi\":\"slots\""));
+            }
+            let slot_refs = slots.values().collect::<Vec<_>>();
+            let paired_refs = paired.values().collect::<Vec<_>>();
+            let (s, p) = (resident_accounting(&[], &[], &slot_refs)?, resident_accounting(&[], &[], &paired_refs)?);
+            assert_eq!(s.routed_replicated_rotation_bytes, 0);
+            assert_eq!(s.routed_matrix_bytes, p.routed_matrix_bytes);
+            assert!(s.total_resident_bytes < p.total_resident_bytes);
+        }
+        // EP2 over layer 0: experts 0-1 use fq1p25 + fq1p75, experts 2-3 fq2 (FC1) and fq1p75 + fq2 (FC2).
+        for (ep_rank, codes) in [(0, vec![FITQ_FQ1P25, FITQ_FQ1P75]), (1, vec![FITQ_FQ1P75, FITQ_FQ2])] {
+            let plan = plan_routed_layer_staging_abi(&view, "model.layers.0.mlp", 1, 0, 2, ep_rank, false, false,
+                ExpertTileOrder::InputMajor, Fitq2RoutedAbi::Slots)?;
+            assert_eq!(plan.tiers.iter().map(|t| t.marker as usize).collect::<Vec<_>>(), codes);
+            assert_eq!(plan.descriptor_map.len(), 3 * 2);
         }
         Ok(())
     }

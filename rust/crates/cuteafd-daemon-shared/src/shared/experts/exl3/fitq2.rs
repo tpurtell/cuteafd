@@ -32,7 +32,7 @@ use cuteafd_loader_io::{
 };
 use cuteafd_loader_placement::{
     V41Exl3ResidentBuffer,
-    formats::fitq2::{ExpertTileOrder, RoutedLayerStaging},
+    formats::fitq2::{ExpertTileOrder, Fitq2RoutedAbi, RoutedLayerStaging, fitq2_slot_tiers},
     plan::checkpoint::CheckpointView,
 };
 use std::collections::BTreeSet;
@@ -305,9 +305,24 @@ pub fn residency_for_fitq2_layer(
         plan.experts
     );
 
+    // The legacy path strides descriptors and rotations by E x T; the slot ABI by E, with every
+    // slot a distinct resident code (DESIGN-1053 1.4(i)).
+    let copies = match plan.abi {
+        Fitq2RoutedAbi::Paired => plan.tiers.len(),
+        Fitq2RoutedAbi::Slots => {
+            let markers = plan.tiers.iter().map(|t| t.marker as usize).collect::<BTreeSet<_>>();
+            ensure!(
+                fitq2_slot_tiers(&markers)?.iter().copied().eq(plan.tiers.iter().map(|t| t.marker as usize))
+                    && plan.tiers.iter().all(|t| t.gate_count + t.up_count + t.down_count > 0),
+                "{}: FITQ 2.0 slot layer tiers must be distinct resident codes in ascending tile bytes",
+                plan.layer_prefix
+            );
+            1
+        }
+    };
     let expected_descriptor_words = 3usize
         .checked_mul(plan.experts)
-        .and_then(|n| n.checked_mul(plan.tiers.len()))
+        .and_then(|n| n.checked_mul(copies))
         .context("FITQ 2.0 descriptor extent overflow")?;
     ensure!(
         plan.descriptor_map.len() == expected_descriptor_words
@@ -350,6 +365,7 @@ pub fn residency_for_fitq2_layer(
         ergo_unit_major: false,
         ling_slice: None,
         ergo_spark_grouped: false,
+        fitq2_abi: plan.abi,
         intermediate_start: plan.intermediate_start,
         experts: plan.experts,
         intermediate: plan.local_intermediate,

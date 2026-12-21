@@ -62,6 +62,10 @@ pub struct V41Exl3Residency {
     /// and zero unit-major startup transform.
     #[serde(skip_serializing_if = "false_value")]
     pub ergo_spark_grouped: bool,
+    /// FITQ 2.0 routed layout (#1053): `Slots` binds the general kernel's slot ABI (per-layer
+    /// tiers, `3 x E` descriptors, one rotation set); `Paired` everything else, as before.
+    #[serde(skip_serializing_if = "crate::formats::fitq2::Fitq2RoutedAbi::is_paired")]
+    pub fitq2_abi: crate::formats::fitq2::Fitq2RoutedAbi,
     pub intermediate_start: usize,
     pub experts: usize,
     pub intermediate: usize,
@@ -854,6 +858,7 @@ impl V41Exl3Manifest {
             ergo_unit_major,
             ling_slice,
             ergo_spark_grouped,
+            fitq2_abi: Default::default(),
             intermediate_start: partition.start,
             experts,
             intermediate: width,
