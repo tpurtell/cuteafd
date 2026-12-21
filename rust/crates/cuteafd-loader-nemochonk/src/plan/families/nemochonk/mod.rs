@@ -588,7 +588,7 @@ impl Model {
             let _ = reply_ref::validate_reply_ref(&cfg, rr)?;
         }
         let core_mode = CoreNumericsMode::from_checkpoint(&cfg, is_mc, checkpoint.core_view())?;
-        let mtp = cfg.mtp.is_some() && checkpoint.contains_tensor("mtp_linear.weight");
+        let mtp = core::checkpoint_has_mtp(&cfg, checkpoint);
         let vision = cfg.vision.is_some()
             && checkpoint.contains_tensor("vision_encoder.patch_conv.weight");
         let first_moe_sublayer = cfg.moe_blocks().first().map(|&b| cfg.blocks[b].mixer_sublayer);
@@ -1035,7 +1035,7 @@ impl Family for NemoChonk {
         }
         let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
         let _ = fitq2::core_code_marker(&cfg, manifest)?;
-        dense_slices(view, ranks, &expected(&cfg, false), |stem| {
+        dense_slices(view, ranks, &expected(&cfg, None), |stem| {
             compact_core_shape_and_split(&cfg, stem, ranks).map(|(_, split)| split)
         })
         .map(Some)
@@ -1059,7 +1059,7 @@ impl Family for NemoChonk {
         let catalog = fitq2::Fitq2Catalog::open(&cfg, ctx.view, ctx.rtx_gpus)?;
 
         let exact = plan_exact_staging(ctx.view)?;
-        let expected_trunk = core::expected(&cfg, false);
+        let expected_trunk = core::expected(&cfg, None);
         let dense = plan_dense_staging(ctx.view, &expected_trunk, 0, ctx.rtx_gpus, |stem| {
             core::compact_core_shape_and_split(&cfg, stem, ctx.rtx_gpus).map(|(_, split)| split)
         })?;

@@ -223,7 +223,8 @@ fn validated_core_records<'a>(
     manifest: &'a Manifest,
     include_mtp: bool,
 ) -> Result<(u32, Vec<(String, [usize; 2], &'a Record)>)> {
-    let expected = core::expected(cfg, include_mtp);
+    let form = if include_mtp { Some(core::MtpLinear::in_fitq2(manifest)?) } else { None };
+    let expected = core::expected(cfg, form);
     let mut single_marker: Option<u32> = None;
     let mut validated = Vec::with_capacity(expected.len());
     for (name, shape) in expected {
@@ -326,9 +327,10 @@ pub fn core_projections(
 /// FITQ 2.0, excluding the compact core keep-list and routed/MTP experts.
 fn expected_exact_contract(
     cfg: &NemoChonkConfig,
-    has_mtp: bool,
+    mtp: Option<core::MtpLinear>,
     has_vision: bool,
 ) -> BTreeMap<String, (DType, Vec<usize>)> {
+    let has_mtp = mtp.is_some();
     let mut map = BTreeMap::new();
     let d = cfg.dim;
     let v = cfg.vocab_size;
@@ -420,6 +422,10 @@ fn expected_exact_contract(
     if has_mtp {
         if let Some(mtp_cfg) = &cfg.mtp {
             let idx = &mtp_cfg.dsa;
+            if mtp == Some(core::MtpLinear::Bf16) {
+                // Legacy packages (before #1079) keep the MTP envelope projection plain BF16.
+                map.insert("mtp_linear.weight".into(), (DType::Bf16, vec![d, 2 * d]));
+            }
             map.insert("mtp_norm.weight".into(), (DType::Bf16, vec![d]));
             map.insert("mtp_norm_e.weight".into(), (DType::Bf16, vec![d]));
             map.insert("mtp_norm_h.weight".into(), (DType::Bf16, vec![d]));
@@ -677,7 +683,8 @@ impl Fitq2Catalog {
 
         // 3. Validate exact native tensors (embeddings, norms, GDP conv/decay, DSA indexer,
         //    routers, latent projections, MTP non-core, optional Pixtral vision).
-        let exact_contract = expected_exact_contract(cfg, has_mtp, has_vision);
+        let mtp_form = if has_mtp { Some(core::MtpLinear::in_fitq2(manifest)?) } else { None };
+        let exact_contract = expected_exact_contract(cfg, mtp_form, has_vision);
         let mut exact_tensors = Vec::with_capacity(exact_contract.len());
         let mut exact_headers = Vec::with_capacity(exact_contract.len());
         let mut exact_shards = BTreeMap::new();

@@ -7,9 +7,9 @@
 //! - Dense FFN (`layers.{m+1}.ffn.ffn.*`): `w1`, `w2`.
 //! - Shared Experts (`layers.{m}.shared_experts.*`): `w1`, `w2`.
 //! - LM Head: `output` (`Whole`, F32 logits).
-//! - MTP Core (when present): the envelope `mtp_linear` (`[d, 2d]`, `Whole`; #1079: a bundled
-//!   drafter's eligible projections follow the core bitrate), `mtp_layers.0.attention.{wq,wk,wv,wo}`,
-//!   `mtp_layers.0.shared_experts.{w1,w2}`.
+//! - MTP Core (when present): `mtp_layers.0.attention.{wq,wk,wv,wo}`, `mtp_layers.0.shared_experts.{w1,w2}`,
+//!   and the envelope `mtp_linear` (`[d, 2d]`, `Whole`) when the package stores it quantized
+//!   ([`MtpLinear`]: #1079 encodes do; every earlier package keeps it plain BF16 and stays loadable).
 //!
 //! Narrow/routing/structural tensors (`tok_embeddings`, `norm`, `wide_residual_readout`,
 //! `mtp_norm*`, `indexer.*`, `w_decay`, `w_beta`, `*_conv1d`, `decay.*`, `o_norm`,
@@ -17,7 +17,8 @@
 //! scalars, vision) stay native BF16/F32 in every view.
 use std::collections::BTreeMap;
 
-use anyhow::{ensure, Result};
+use anyhow::{bail, ensure, Result};
+use cuteafd_loader_io::formats::fitq2::{Kind, Manifest};
 use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
 use cuteafd_loader_placement::{
     formats::trellis_core::{read_projections, CoreContract, CoreProjection, CoreSplit, CoreWeightLayout},
@@ -25,6 +26,76 @@ use cuteafd_loader_placement::{
 };
 
 use super::config::{BlockFfn, BlockMixer, NemoChonkConfig};
+
+/// How a package stores the MTP envelope projection `mtp_linear`. Encodes under the bundled-drafter
+/// policy (#1079) store it at the core code; every package before them keeps it plain BF16 in every
+/// view. Both load: the form is read from the package, never assumed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MtpLinear {
+    /// Plain BF16 `mtp_linear.weight`, a native tensor (legacy packages).
+    Bf16,
+    /// On the core keep-list: a trellis (MC compact), block-FP8 (MC `fp8-compact`) or FITQ 2.0 linear.
+    Quantized,
+}
+
+impl MtpLinear {
+    /// The form from what the package holds: a quantized record and/or the plain BF16 tensor.
+    /// Exactly one is accepted; neither or both is refused.
+    pub fn from_storage(quantized: bool, plain: bool) -> Result<Self> {
+        match (quantized, plain) {
+            (true, false) => Ok(Self::Quantized),
+            (false, true) => Ok(Self::Bf16),
+            (false, false) => bail!(
+                "NemoChonk MTP envelope mtp_linear is missing: neither a quantized record nor the plain BF16 tensor"
+            ),
+            (true, true) => bail!(
+                "NemoChonk MTP envelope mtp_linear is stored twice: both a quantized record and the plain BF16 tensor"
+            ),
+        }
+    }
+
+    /// A compact MC view (`k8-compact`, `k6-compact`): `mtp_linear.trellis` or `mtp_linear.weight`.
+    pub fn in_trellis_view(checkpoint: &Checkpoint) -> Result<Self> {
+        Self::from_storage(
+            checkpoint.contains_tensor("mtp_linear.trellis"),
+            checkpoint.contains_tensor("mtp_linear.weight"),
+        )
+    }
+
+    /// An MC `fp8-compact` view: the BF16 original is converted at load exactly when the view marks it.
+    pub fn in_fp8_view(checkpoint: &Checkpoint) -> Result<Self> {
+        let present = checkpoint.contains_tensor("mtp_linear.weight");
+        let converted = present && checkpoint.converts_to_fp8("mtp_linear.weight");
+        Self::from_storage(converted, present && !converted)
+    }
+
+    /// A native FITQ 2.0 manifest: the one `mtp_linear.weight` record is a linear or exact.
+    pub fn in_fitq2(manifest: &Manifest) -> Result<Self> {
+        let kind = manifest.records.get("mtp_linear.weight").map(|record| &record.kind);
+        Self::from_storage(
+            matches!(kind, Some(Kind::Linear { .. })),
+            matches!(kind, Some(Kind::Exact)),
+        )
+    }
+
+    /// Whether `mtp_linear` is on the core keep-list.
+    pub fn quantized(self) -> bool {
+        self == Self::Quantized
+    }
+}
+
+/// Whether `checkpoint` carries the bundled MTP drafter: its envelope `mtp_linear` in either
+/// [`MtpLinear`] form (a FITQ 2.0 record, a compact-view trellis or the plain BF16 tensor).
+pub fn checkpoint_has_mtp(cfg: &NemoChonkConfig, checkpoint: &Checkpoint) -> bool {
+    cfg.mtp.is_some()
+        && match checkpoint.view.as_ref().and_then(|view| view.fitq2()) {
+            Some(manifest) => manifest.records.contains_key("mtp_linear.weight"),
+            None => {
+                checkpoint.contains_tensor("mtp_linear.weight")
+                    || checkpoint.contains_tensor("mtp_linear.trellis")
+            }
+        }
+}
 
 /// Trellis widths a compact NemoChonk MC core view may store (`k6-compact`, `k8-compact`).
 pub const COMPACT_CORE_WIDTHS: &[usize] = &[6, 8];
@@ -38,7 +109,8 @@ pub const fn shared_expert_splits_h128(cfg: &NemoChonkConfig, ranks: usize) -> b
 }
 
 /// Logical `[out, in]` shape and TP split rule for `stem` when it is on the NemoChonk MC
-/// compact keep-list; `None` for tensors that stay native BF16/F32 in every view.
+/// compact keep-list; `None` for tensors that stay native BF16/F32 in every view. `mtp_linear`
+/// has its geometry here; whether a package keeps it on the list is its [`MtpLinear`] form.
 pub fn compact_core_shape_and_split(
     cfg: &NemoChonkConfig,
     stem: &str,
@@ -126,7 +198,8 @@ pub fn compact_core_shape(cfg: &NemoChonkConfig, stem: &str) -> Option<[usize; 2
 }
 
 /// Every compact keep-list projection (`{stem}.weight` -> `[out, in]`).
-pub fn expected(cfg: &NemoChonkConfig, mtp: bool) -> BTreeMap<String, Vec<usize>> {
+/// The keep-list: the trunk, and with `mtp` the MTP core in the package's [`MtpLinear`] form.
+pub fn expected(cfg: &NemoChonkConfig, mtp: Option<MtpLinear>) -> BTreeMap<String, Vec<usize>> {
     let mut stems = vec!["output".to_string()];
     for block in &cfg.blocks {
         let m = block.mixer_sublayer;
@@ -154,9 +227,11 @@ pub fn expected(cfg: &NemoChonkConfig, mtp: bool) -> BTreeMap<String, Vec<usize>
             }
         }
     }
-    if mtp {
+    if let Some(form) = mtp {
         if let Some(mtp_cfg) = &cfg.mtp {
-            stems.push("mtp_linear".into());
+            if form.quantized() {
+                stems.push("mtp_linear".into());
+            }
             for leaf in ["wq", "wk", "wv", "wo"] {
                 stems.push(format!("mtp_layers.0.attention.{leaf}"));
             }
@@ -200,12 +275,13 @@ pub fn compact_projections(
         "NemoChonk CORE_VIEW={} has no trellis core (compact views: k8-compact, k6-compact)",
         view.name()
     );
-    let expected = expected(cfg, mtp);
+    let form = if mtp { Some(MtpLinear::in_trellis_view(checkpoint)?) } else { None };
+    let expected = expected(cfg, form);
     let selected = |name: &str| {
         name.starts_with("output.")
             || (name.starts_with("layers.") && !name.contains(".experts."))
             || (mtp && name.starts_with("mtp_layers.0.") && !name.contains(".experts."))
-            || (mtp && name.starts_with("mtp_linear."))
+            || (form == Some(MtpLinear::Quantized) && name.starts_with("mtp_linear."))
     };
     let projections = read_projections(checkpoint, &expected, selected, |stem| {
         compact_core_shape_and_split(cfg, stem, ranks).map(|(_, split)| CoreContract {
@@ -255,8 +331,11 @@ pub fn fp8_projections(
         "NemoChonk CORE_VIEW={} converts no MC core to block-128 FP8",
         view.name()
     );
+    let form = if mtp { Some(MtpLinear::in_fp8_view(checkpoint)?) } else { None };
     checkpoint.validate_fp8_roles("NemoChonk", |name| {
         let stem = name.strip_suffix(".weight").unwrap_or(name);
+        let listed = compact_core_shape(cfg, stem).is_some()
+            && (stem != "mtp_linear" || form == Some(MtpLinear::Quantized));
         let role = if stem == "output" {
             "vocabulary head"
         } else if stem.contains(".shared_experts.") {
@@ -265,15 +344,17 @@ pub fn fp8_projections(
             "dense FFN projection"
         } else if stem.contains(".attention.") {
             "attention/GDP projection"
+        } else if stem == "mtp_linear" {
+            "MTP envelope projection"
         } else {
             "non-core"
         };
         cuteafd_loader_placement::formats::native_attention::Fp8Role::exact(
             role,
-            name.ends_with(".weight") && compact_core_shape(cfg, stem).is_some(),
+            name.ends_with(".weight") && listed,
         )
     })?;
-    let expected = expected(cfg, mtp);
+    let expected = expected(cfg, form);
     let mut projections = BTreeMap::new();
     for (name, shape) in &expected {
         let stem = name

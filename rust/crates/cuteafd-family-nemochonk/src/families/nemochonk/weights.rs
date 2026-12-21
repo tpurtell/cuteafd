@@ -701,7 +701,7 @@ fn compact_maps(
     core_mode: CoreNumericsMode,
     ranks: usize,
 ) -> Result<(BTreeMap<String, CoreProjection>, BTreeMap<String, [usize; 2]>)> {
-    let has_mtp = cfg.mtp.is_some() && checkpoint.contains_tensor("mtp_linear.weight");
+    let has_mtp = core::checkpoint_has_mtp(cfg, checkpoint);
     let compact_core = if core_mode.is_trellis() {
         let codebook =
             fitq_prefill::declared_codebook(&checkpoint.config).unwrap_or(Exl3Codebook::Mcg);

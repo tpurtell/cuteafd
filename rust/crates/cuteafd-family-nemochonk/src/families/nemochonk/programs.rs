@@ -355,12 +355,7 @@ pub fn compact_core_plan_for_rank(
     let decode_rows = resolved.decode_rows;
     let ranks = resolved.ranks();
     let head_gpu = weights::head_rank(ranks);
-    let checkpoint_has_mtp = cfg.mtp.is_some()
-        && if let Some(fitq2) = checkpoint.view.as_ref().and_then(|v| v.fitq2()) {
-            fitq2.records.contains_key("mtp_linear.weight")
-        } else {
-            checkpoint.contains_tensor("mtp_linear.weight")
-        };
+    let checkpoint_has_mtp = core::checkpoint_has_mtp(&cfg, checkpoint);
     match resolved.core_mode {
         CoreNumericsMode::Bf16 | CoreNumericsMode::Mxfp8W8A8 => Ok((names, None)),
         CoreNumericsMode::Fp8Block128 => {
