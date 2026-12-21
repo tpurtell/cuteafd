@@ -1,9 +1,0 @@
-*.srow binary
-*.q binary
-*.rotated binary
-*.trellis binary
-*.u8 binary
-*.i16 binary
-*.f16 binary
-*.f32 binary
-*.safetensors binary

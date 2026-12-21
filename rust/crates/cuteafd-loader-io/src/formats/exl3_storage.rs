@@ -32,8 +32,6 @@ use cuteafd_core::DType;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-pub mod fitq_package;
-
 /// Marker multipliers implemented by the native trellis decoders.
 pub const EXL3_MCG_MULTIPLIER: u64 = 0xcbac_1fed;
 pub const EXL3_MUL1_MULTIPLIER: u64 = 0x83dc_d12d;

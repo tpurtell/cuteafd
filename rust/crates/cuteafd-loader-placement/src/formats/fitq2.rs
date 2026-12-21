@@ -1,10 +1,7 @@
 //! FITQ 2.0 planning and executable staging descriptors by logical record.
 //! Stored signs are bitsets. Each device projection owns native 16-bit F16 sign
 //! vectors (`0x3c00`/`0xbc00`), plus FP32 row scales.
-use super::{
-    fitq_package::Layer,
-    trellis_core::{CoreContract, CoreProjection, CoreSplit, CoreWeightLayout},
-};
+use super::trellis_core::{CoreContract, CoreProjection, CoreSplit, CoreWeightLayout};
 use crate::{
     families::deepseek_v41::v41_exl3::fitq_decoder_pair,
     plan::checkpoint::CheckpointView,
@@ -110,6 +107,19 @@ pub(super) fn core(
 fn add(total: &mut u64, n: u64) -> Result<()> {
     *total = total.checked_add(n).context("FITQ byte count overflow")?;
     Ok(())
+}
+
+/// FITQ 2.0 stored payload for one routed layer.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct Layer {
+    /// Code ids ordered by tile size, never the integer marker value.
+    pub codes: Vec<usize>,
+    /// Total stored bytes per marker, including all companions.
+    pub bytes_by_code: BTreeMap<usize, u64>,
+    pub trellis: u64,
+    pub signs: u64,
+    pub row_scales: u64,
+    pub stored_bytes: u64,
 }
 
 fn charge(
@@ -2573,7 +2583,7 @@ pub fn routed_slices(
     Ok((layers, slices))
 }
 
-pub(super) fn visit(
+fn visit(
     view: &CheckpointView,
     world: usize,
     spark: bool,
@@ -2819,9 +2829,9 @@ mod tests {
         let layer = &plan["model.layers.0.mlp"];
         assert_eq!(layer.codes, [1046]);
         assert_eq!(layer.stored_bytes, 24576 + 512 + 16 + 32);
-        assert_eq!(layer.markers, 0);
+        assert_eq!(layer.stored_bytes, layer.trellis + layer.signs + layer.row_scales);
         let mut visited = Vec::new();
-        let plan2 = crate::formats::fitq_package::visit_view(d, "original", |_, p, _| {
+        let plan2 = visit(&view, 1, false, false, |_, p, _| {
             visited.push(p.name.clone());
             Ok(())
         })?;

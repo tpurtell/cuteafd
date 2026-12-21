@@ -996,9 +996,7 @@ def test_fitq_wip_uses_stored_row_scale_dtype_and_native_codebook_tags(tmp_path,
     import pytest
 
     monkeypatch.setenv('HF_HOME', str(tmp_path))
-    src = ROOT / 'rust/crates/cuteafd-loader-placement/tests/fitq_3p5/goldens/quantize_config.json'
-    metadata = json.loads(src.read_text())
-    first, = metadata['tensor_storage']
+    first = 'model.language_model.layers.0.mlp.experts.0.up_proj'
     second = first.replace('.up_proj', '.gate_proj')
     for case, (dtype, width, codes, tag) in enumerate([
             ('float16', '2', ('fitq_t4', 'fitq_t4'), '4q4k6'),
