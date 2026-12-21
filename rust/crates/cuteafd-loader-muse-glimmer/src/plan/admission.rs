@@ -72,7 +72,12 @@ pub fn solve(
         opts.state_slots.is_none_or(|n| n == slots) && opts.prefix_slots.is_none(),
         "Glimmer state slots follow concurrency and positional marks follow the prefix budget"
     );
+    ensure!(
+        (1..=4096).contains(&prefill_rows),
+        "invalid Glimmer prefill span"
+    );
     let rows = u64::from(opts.decode_rows);
+    let capacity = rows.max(prefill_rows);
     ensure!(
         slots <= rows,
         "Glimmer needs at least one decode row per active sequence"
@@ -267,19 +272,19 @@ pub fn solve(
             Category::Prefix,
             "device prefix marks",
         );
-        // Prefill consumes one append step at a time in the same lane scratch.
+        // Only the append ring and vocabulary head stay decode-sized.
         let h = cfg.hidden_size as u64;
         let ffn = 2 * cfg.intermediate_size;
         let qkv = (3 * cfg.num_attention_heads + 2 * cfg.num_key_value_heads) * cfg.head_dim;
         add(
             "lane",
-            2 * rows * (3 * h + (ffn.max(qkv) / world) as u64),
+            2 * capacity * (3 * h + (ffn.max(qkv) / world) as u64),
             Category::Workspace,
             "target lane",
         );
         add(
             "metadata",
-            24 * rows,
+            24 * capacity,
             Category::Workspace,
             "row descriptors",
         );
@@ -300,11 +305,16 @@ pub fn solve(
         if world == 2 {
             add(
                 "local-logits",
-                2 * rows * cfg.vocab_size as u64,
+                (2 * rows * cfg.vocab_size as u64).max(4 * capacity * h),
                 Category::Workspace,
-                "rank vocabulary",
+                "rank vocabulary and TP2 sum",
             );
-            add("reduce", 2 * h * rows, Category::Workspace, "TP2 reduction");
+            add(
+                "reduce",
+                2 * h * capacity,
+                Category::Workspace,
+                "TP2 reduction",
+            );
         }
         if !weights.dense.is_empty() {
             let mut scratch: Option<ProjectionScratchLayout> = None;
@@ -317,7 +327,7 @@ pub fn solve(
                 let layout = ProjectionScratchLayout::for_exact_core(
                     k,
                     n,
-                    rows as usize,
+                    capacity as usize,
                     false,
                     "fitq_q4k6",
                     6,
@@ -340,9 +350,9 @@ pub fn solve(
         // Rank::new reserves a pinned upload per stable destination before
         // serving. Media shares the dead normalization plane on the GPU.
         for (name, bytes) in [
-            ("metadata", 24 * rows),
+            ("metadata", 24 * capacity),
             ("pages", 4 * slots * context.maximum.div_ceil(PAGE_ROWS)),
-            ("media", 2 * rows * h),
+            ("media", 2 * capacity * h),
         ] {
             allocations.push(p::Allocation::buffer(
                 format!("glimmer.r{rank}.upload.{name}"),

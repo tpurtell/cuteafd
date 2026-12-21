@@ -5,7 +5,7 @@ use cuteafd_core::GqaRowServingLayout;
 use std::path::Path;
 
 #[test]
-fn explicit_prefill_width_can_exceed_verify_demand() -> Result<()> {
+fn decode_width_obeys_verify_demand() -> Result<()> {
     use cuteafd_loader_plan::plan::{decode_rows::DecodeRowsRequest, resolve_decode_rows};
 
     let resolve = |requested| {
@@ -21,7 +21,7 @@ fn explicit_prefill_width_can_exceed_verify_demand() -> Result<()> {
         )
     };
     assert_eq!(resolve(None)?, 64);
-    assert_eq!(resolve(Some(128))?, 128);
+    assert!(resolve(Some(128)).is_err());
     assert!(resolve(Some(129)).is_err());
     assert!(resolve(Some(15)).is_err());
     Ok(())
@@ -124,7 +124,7 @@ fn deployment(path: &Path, fitq: bool) -> Result<()> {
     let input = BudgetedPlanInput::open_with_families(path, crate::FAMILIES)?;
     for ranks in [1, 2] {
         let mut opts = SimCluster::zero_spark(ranks).plan_options();
-        opts.decode_rows = Some(128);
+        opts.decode_rows = Some(64);
         let report = input.plan(&opts)?;
         assert!(
             report.executable(),
@@ -140,9 +140,9 @@ fn deployment(path: &Path, fitq: bool) -> Result<()> {
         };
         let deployment = DeploymentSpec::from_report(&report, &options)?;
         assert_eq!(deployment.spark_ranks, 0);
-        assert_eq!(deployment.decode_rows, 128);
+        assert_eq!(deployment.decode_rows, 64);
         assert_eq!(deployment.family, "muse_glimmer");
-        assert!(deployment.prefill_unit_rows > 0);
+        assert_eq!(deployment.prefill_unit_rows, 4096);
         assert!(report.host_budget_bytes > 0);
         assert!(report.encoder.as_ref().unwrap().vision_on());
         assert_eq!(report.fitq2.is_some(), fitq);

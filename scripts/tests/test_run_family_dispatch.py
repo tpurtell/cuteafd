@@ -3658,7 +3658,7 @@ def test_muse_glimmer_defaults(tmp_path, muse_glimmer_config):
 def test_muse_glimmer_launch(tmp_path, muse_glimmer_config, rtx, extra, gqa, swa, vision):
     result = _family_launch_result(
         tmp_path, muse_glimmer_config, "meta-models/Muse-Glimmer-1.5-30B",
-        f"RTX_GPUS={rtx}\nSPARK_COUNT=0\nDECODE_ROWS=128\nPREFILL_ROWS=2048\nPREFILL_WAVES=1\n"
+        f"RTX_GPUS={rtx}\nSPARK_COUNT=0\nDECODE_ROWS=64\nPREFILL_PACKING=exact\nPREFILL_ROWS=2048\nPREFILL_WAVES=1\n"
         "CONCURRENCY=64\nPREFIX_CACHE_ENTRIES=12\nHOST_CACHE_BYTES=1GiB\nDECODE_GRAPH_BUCKETS=off\n" + extra,
         extra_args=("--wip", "glimmer-test"),
         encoder_plan={"placement_supported": True, "fits": True, "spark_ranks": 0,
@@ -3668,13 +3668,14 @@ def test_muse_glimmer_launch(tmp_path, muse_glimmer_config, rtx, extra, gqa, swa
     assert result.returncode == 0, result.stderr
     serve = next(line for line in result.stderr.splitlines() if "serve-muse-glimmer --snapshot" in line)
     plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
-    for key, value in [("gqa-kv-cache", gqa), ("swa-kv-cache", swa), ("decode-rows", "128"),
+    for key, value in [("gqa-kv-cache", gqa), ("swa-kv-cache", swa), ("decode-rows", "64"),
                        ("prefix-cache-entries", "12"),
                        ("host-cache-bytes", "1GiB"), ("prefill-rows", "2048"), ("prefill-waves", "1")]:
         assert _kv_flag(plan, "--" + key) == _kv_flag(serve, "--" + key) == value
     assert _kv_flag(plan, "--concurrency") == _kv_flag(serve, "--max-sequences") == "64"
     assert "--decode-graph-buckets" not in serve and "--decode-graph-buckets" not in plan
     assert _kv_flag(serve, "--vision") == vision
+    assert _kv_flag(serve, "--prefill-packing") == "exact"
     assert _kv_flag(serve, "--audio") == "off"
     assert "--decode-graphs true" in serve and "--decode-graphs on" in plan
     assert f"--rtx {rtx}" in plan and "--spark-ranks 0" in plan

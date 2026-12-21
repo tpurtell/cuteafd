@@ -9,7 +9,8 @@ use super::{
 use crate::shared::{
     bms_seal::{BmsPageSealer, BmsSeal, SealSite},
     decode_graph::device::Cycle,
-    prefill_pipeline::{self, FfnRoute, PrefillHooks, Unit},
+    prefill_packing::{self, Limits, MemberOutcome, PackingMode},
+    prefill_pipeline::{self, FfnRoute, PrefillHooks, Unit, UnitSegment},
     prefix::{HostCopyEngine, PrefixArgs, Toggle},
     qwen::{
         scheduler::{self, Backend},
@@ -45,16 +46,25 @@ pub struct Glimmer<'a, M> {
     marks: usize,
     context: usize,
     prefill: usize,
+    packing: PackingMode,
 }
 
 impl<'a, M> Glimmer<'a, M> {
-    pub fn new(engine: Engine<'a>, media: M, marks: usize, context: usize, prefill: usize) -> Self {
+    pub fn new(
+        engine: Engine<'a>,
+        media: M,
+        marks: usize,
+        context: usize,
+        prefill: usize,
+        packing: PackingMode,
+    ) -> Self {
         Self {
             engine: RefCell::new(engine),
             media,
             marks,
             context,
             prefill,
+            packing,
             profile: RefCell::default(),
         }
     }
@@ -64,36 +74,46 @@ impl<'a, M> Glimmer<'a, M> {
         cycle: Cycle,
         pool: &RefPagePool,
         logit_rows: usize,
+        segments: Vec<UnitSegment>,
     ) -> Result<Option<DeviceLogits>> {
         let mut engine = self.engine.borrow_mut();
-        if engine.ranks()[0].kv.layout.open_page.is_some() {
-            if matches!(cycle, Cycle::Prefill) {
-                ensure!(
-                    sequences.len() == 1,
-                    "Glimmer prefill requires a single sequence"
-                );
-            } else {
-                ensure!(
-                    sequences.iter().all(|(p, t)| p.len % 64 + t.len() <= 64),
-                    "Glimmer BMS verify crossed its open page"
-                );
-            }
+        let prefill = matches!(cycle, Cycle::Prefill);
+        if !prefill && engine.ranks()[0].kv.layout.open_page.is_some() {
+            ensure!(
+                sequences.iter().all(|(p, t)| p.len % 64 + t.len() <= 64),
+                "Glimmer BMS verify crossed its open page"
+            );
         }
         let mut rows = Vec::new();
         for (placement, tokens) in sequences.iter() {
             rows.extend(step_rows(placement, tokens, pool)?);
         }
         let count = rows.len();
+        let limit = if prefill {
+            self.prefill
+        } else {
+            engine.width()
+        };
         ensure!(
-            count > 0 && count <= engine.width() && logit_rows <= count,
+            count > 0 && count <= limit && logit_rows <= count.min(engine.width()),
             "invalid Glimmer step geometry"
         );
-        if matches!(cycle, Cycle::Prefill) {
-            let unit = Unit::single(0..count, 52);
+        if prefill {
+            let mut unit = Unit::single(0..count, engine.layers());
+            unit.segments = segments;
+            let heads = if !unit.segments.is_empty() {
+                ensure!(
+                    logit_rows == unit.segments.len(),
+                    "packed Glimmer head count"
+                );
+                unit.segments.iter().map(|s| s.rows.end - 1).collect()
+            } else {
+                (count - logit_rows..count).collect::<Vec<_>>()
+            };
             let mut hooks = Prefill {
                 engine: &mut engine,
                 rows: &rows,
-                head: logit_rows > 0,
+                heads: &heads,
             };
             prefill_pipeline::run_prefill_units(&mut hooks, &[unit], 1)?;
         } else {
@@ -107,10 +127,11 @@ impl<'a, M> Glimmer<'a, M> {
             }
         }
         Ok((logit_rows > 0).then(|| DeviceLogits {
-            ptr: engine
-                .logits()
-                .ptr
-                .wrapping_byte_add((count - logit_rows) * V * 4),
+            ptr: engine.logits().ptr.wrapping_byte_add(if prefill {
+                0
+            } else {
+                (count - logit_rows) * V * 4
+            }),
             rows: logit_rows,
             vocab: V,
             stride: V,
@@ -118,6 +139,35 @@ impl<'a, M> Glimmer<'a, M> {
             greedy: None,
         }))
     }
+}
+
+fn packed_segments(
+    sequences: &[scheduler::PrefillSeq<'_, Placement, NoDraft>],
+    limits: &Limits,
+) -> Result<Vec<UnitSegment>> {
+    let mut slots = std::collections::BTreeSet::new();
+    ensure!(
+        sequences
+            .iter()
+            .all(|s| !s.neural && s.start == s.placement.len && slots.insert(s.placement.slot)),
+        "invalid Glimmer packed frontier"
+    );
+    let chunks = sequences
+        .iter()
+        .map(|s| (s.start, s.tokens.len()))
+        .collect::<Vec<_>>();
+    Ok(prefill_packing::plan(&chunks, limits)?
+        .into_iter()
+        .enumerate()
+        .map(|(sequence, segment)| UnitSegment {
+            sequence,
+            rows: segment.first..segment.end_row(),
+            tokens: segment.start..segment.start + segment.rows,
+            prompt_end: sequences[sequence].next.is_none(),
+            snapshot: false,
+            head: true,
+        })
+        .collect())
 }
 
 fn step_rows<'p>(p: &'p Placement, tokens: &[u32], pool: &RefPagePool) -> Result<Vec<StepRow<'p>>> {
@@ -160,7 +210,7 @@ fn step_rows<'p>(p: &'p Placement, tokens: &[u32], pool: &RefPagePool) -> Result
 }
 
 struct Prefill<'r, 'a> {
-    head: bool,
+    heads: &'r [usize],
     engine: &'r mut Engine<'a>,
     rows: &'r [StepRow<'r>],
 }
@@ -171,17 +221,27 @@ impl PrefillHooks for Prefill<'_, '_> {
     }
     fn begin_unit(&mut self, u: &Unit) -> Result<()> {
         for r in self.engine.ranks() {
-            r.upload(&self.rows[u.rows.clone()])?;
+            r.upload(&self.rows[u.rows.clone()], u.rows.len())?;
         }
         Ok(())
     }
     fn attention(&mut self, l: usize, _: &Unit) -> Result<()> {
-        self.engine
-            .dispatch(Key::Attention(l), Cycle::Prefill, false, self.rows)
+        self.engine.dispatch(
+            Key::Attention(l),
+            Cycle::Prefill,
+            false,
+            self.rows,
+            self.heads,
+        )
     }
     fn local_ffn(&mut self, l: usize, _: &Unit) -> Result<()> {
-        self.engine
-            .dispatch(Key::FeedForward(l), Cycle::Prefill, false, self.rows)
+        self.engine.dispatch(
+            Key::FeedForward(l),
+            Cycle::Prefill,
+            false,
+            self.rows,
+            self.heads,
+        )
     }
     fn send_experts(&mut self, _: usize, _: &Unit) -> Result<Self::Ticket> {
         anyhow::bail!("Glimmer has no routed layers")
@@ -190,11 +250,11 @@ impl PrefillHooks for Prefill<'_, '_> {
         match t {}
     }
     fn end_unit(&mut self, _: &Unit) -> Result<()> {
-        if !self.head {
+        if self.heads.is_empty() {
             return Ok(());
         }
         self.engine
-            .dispatch(Key::Head, Cycle::Prefill, false, self.rows)
+            .dispatch(Key::Head, Cycle::Prefill, false, self.rows, self.heads)
     }
     fn commit_unit(&mut self, _: &Unit) -> Result<()> {
         Ok(())
@@ -349,26 +409,58 @@ impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
         logit_rows: usize,
         pool: &RefPagePool,
     ) -> Result<Option<DeviceLogits>> {
-        let width = self.engine.borrow().width();
-        ensure!(
-            logit_rows <= width && logit_rows <= tokens.len(),
-            "Glimmer prefill head exceeds lane"
-        );
-        // Keep the requested tail in one call, including at a strip boundary.
-        let tail = if logit_rows > 0 {
-            logit_rows.max((tokens.len() - 1) % width + 1)
-        } else {
-            0
-        };
-        let (body, last) = tokens.split_at(tokens.len() - tail);
-        for strip in body.chunks(width) {
-            self.step(&mut [(p, strip)], Cycle::Prefill, pool, 0)?;
+        ensure!(logit_rows <= tokens.len(), "invalid Glimmer logits tail");
+        if tokens.is_empty() {
+            return Ok(None);
         }
-        if last.is_empty() {
-            Ok(None)
-        } else {
-            self.step(&mut [(p, last)], Cycle::Prefill, pool, logit_rows)
-        }
+        self.step(
+            &mut [(p, tokens)],
+            Cycle::Prefill,
+            pool,
+            logit_rows,
+            Vec::new(),
+        )
+    }
+    fn coordinator_packed_cap(&self) -> Result<Option<usize>> {
+        Ok(self.packing.unattested_route_cap())
+    }
+    fn packed_limits(&self) -> Option<Limits> {
+        Some(Limits {
+            rows: self.prefill,
+            chunk_rows: self.prefill,
+            max_context: self.context,
+            taps: None,
+        })
+    }
+    fn prefill_packed(
+        &self,
+        sequences: &mut [scheduler::PrefillSeq<'_, Placement, NoDraft>],
+        pool: &RefPagePool,
+        on_logits: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome,
+    ) -> Result<Vec<Result<()>>> {
+        let limits = self
+            .checked_packed_limits()?
+            .context("Glimmer packing disabled")?;
+        let segments = packed_segments(sequences, &limits)?;
+        let members = sequences.len();
+        let mut inputs = sequences
+            .iter_mut()
+            .map(|s| (&mut *s.placement, s.tokens))
+            .collect::<Vec<_>>();
+        let logits = self
+            .step(&mut inputs, Cycle::Prefill, pool, members, segments)?
+            .context("missing Glimmer packed logits")?;
+        prefill_packing::finish_members(
+            members,
+            |i| {
+                Ok(DeviceLogits {
+                    ptr: logits.ptr.wrapping_byte_add(i * V * 4),
+                    rows: 1,
+                    ..logits
+                })
+            },
+            on_logits,
+        )
     }
     fn streamed_prefill_scoring(&self) -> bool {
         true
@@ -393,10 +485,16 @@ impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
             .checked_sub(logit_rows)
             .context("Glimmer scoring extent")?;
         self.prefill_device(p, &tokens[..from], 0, pool)?;
-        let width = self.engine.borrow().width();
+        let width = self.engine.borrow().width().min(self.prefill);
         for (i, strip) in tokens[from..].chunks(width).enumerate() {
             let logits = self
-                .step(&mut [(p, strip)], Cycle::Prefill, pool, strip.len())?
+                .step(
+                    &mut [(p, strip)],
+                    Cycle::Prefill,
+                    pool,
+                    strip.len(),
+                    Vec::new(),
+                )?
                 .context("missing scoring rows")?;
             ScoringRows {
                 consumer: probe,
@@ -422,6 +520,7 @@ impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
             },
             pool,
             rows,
+            Vec::new(),
         )
     }
     fn score_device(
@@ -430,7 +529,7 @@ impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
         pool: &RefPagePool,
     ) -> Result<Option<DeviceLogits>> {
         let rows = sequences.iter().map(|(_, t)| t.len()).sum();
-        self.step(sequences, Cycle::Other, pool, rows)
+        self.step(sequences, Cycle::Other, pool, rows, Vec::new())
     }
     fn verify_bucket_rows(&self, _: usize, _: bool) -> usize {
         self.engine.borrow().width()
@@ -498,6 +597,62 @@ impl Media for super::vision::Binding {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn packed_unit_tracks_restored_frontiers_and_terminal_rows() -> Result<()> {
+        let limits = Limits {
+            rows: 4096,
+            chunk_rows: 4096,
+            max_context: 8192,
+            taps: None,
+        };
+        let mut first = Placement {
+            slot: 1,
+            len: 63,
+            ..Default::default()
+        };
+        let mut second = Placement {
+            slot: 0,
+            len: 2048,
+            ..Default::default()
+        };
+        let (mut a, mut b) = (NoDraft, NoDraft);
+        let seqs = [
+            scheduler::PrefillSeq {
+                placement: &mut first,
+                tokens: &[1; 65],
+                start: 63,
+                next: Some(42),
+                draft: &mut a,
+                neural: false,
+            },
+            scheduler::PrefillSeq {
+                placement: &mut second,
+                tokens: &[2; 4031],
+                start: 2048,
+                next: None,
+                draft: &mut b,
+                neural: false,
+            },
+        ];
+        let spans = packed_segments(&seqs, &limits)?;
+        assert_eq!(spans[0].tokens, 63..128);
+        assert_eq!(spans[1].tokens, 2048..6079);
+        assert_eq!(spans[0].rows, 0..65);
+        assert_eq!(spans[1].rows, 65..4096);
+        assert!(!spans[0].prompt_end && spans[1].prompt_end);
+        assert!(packed_segments(
+            &seqs,
+            &Limits {
+                rows: 4095,
+                ..limits
+            }
+        )
+        .is_err());
+        seqs[1].placement.slot = 1;
+        assert!(packed_segments(&seqs, &limits).is_err());
+        Ok(())
+    }
+
     #[test]
     fn step_requires_writable_tail_and_preserves_full_shared_prefix() -> Result<()> {
         let mut pool = RefPagePool::new(4, 64);
