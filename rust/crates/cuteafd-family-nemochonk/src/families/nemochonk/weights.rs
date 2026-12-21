@@ -681,6 +681,20 @@ pub fn fitq2_core_region_plan(
     Ok((mode, layout, catalog))
 }
 
+/// Sorted unique `(k, n)` block-FP8 body shapes of the drafter (`mtp`) or the trunk (without the
+/// vocabulary head), from `[n, k]` projections by stem. Drafter membership is
+/// [`core::is_mtp_projection`], so a converted envelope `mtp_linear` joins the MTP decode bank.
+pub fn fp8_body_shapes(fp8: &BTreeMap<String, [usize; 2]>, mtp: bool) -> Vec<(usize, usize)> {
+    let mut shapes: Vec<(usize, usize)> = fp8
+        .iter()
+        .filter(|(stem, _)| stem.as_str() != "output" && core::is_mtp_projection(stem) == mtp)
+        .map(|(_, &[n, k])| (k, n))
+        .collect();
+    shapes.sort_unstable();
+    shapes.dedup();
+    shapes
+}
+
 pub struct RankWeights<'a> {
     pub rank: usize,
     pub ranks: usize,
@@ -1312,27 +1326,11 @@ impl<'a> RankWeights<'a> {
     }
 
     pub fn fp8_trunk_body_shapes(&self) -> Vec<(usize, usize)> {
-        let mut shapes: Vec<(usize, usize)> = self
-            .fp8_shapes
-            .iter()
-            .filter(|(stem, _)| stem.as_str() != "output" && !stem.starts_with("mtp_layers."))
-            .map(|(_, &[n, k])| (k, n))
-            .collect();
-        shapes.sort_unstable();
-        shapes.dedup();
-        shapes
+        fp8_body_shapes(&self.fp8_shapes, false)
     }
 
     pub fn fp8_mtp_body_shapes(&self) -> Vec<(usize, usize)> {
-        let mut shapes: Vec<(usize, usize)> = self
-            .fp8_shapes
-            .iter()
-            .filter(|(stem, _)| stem.starts_with("mtp_layers."))
-            .map(|(_, &[n, k])| (k, n))
-            .collect();
-        shapes.sort_unstable();
-        shapes.dedup();
-        shapes
+        fp8_body_shapes(&self.fp8_shapes, true)
     }
 
     pub fn has_fp8_head(&self) -> bool {

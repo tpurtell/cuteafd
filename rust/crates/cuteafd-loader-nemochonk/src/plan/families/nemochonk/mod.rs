@@ -597,6 +597,7 @@ impl Model {
         }
         let core_mode = CoreNumericsMode::from_checkpoint(&cfg, is_mc, checkpoint.core_view())?;
         let mtp = core::checkpoint_has_mtp(&cfg, checkpoint);
+        core::refuse_drafter_without_envelope(&cfg, mtp, checkpoint.tensor_names())?;
         let mtp_linear = if !mtp {
             None
         } else if core_mode.is_trellis() {

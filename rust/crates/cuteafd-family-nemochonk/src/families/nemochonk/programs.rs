@@ -363,7 +363,7 @@ pub fn compact_core_plan_for_rank(
             let decode_cap = fp8_phase_capacity(NemoChonkMqaMode::Decode, resolved)?;
             let prefill_cap = fp8_phase_capacity(NemoChonkMqaMode::Prefill, resolved)?;
             for (stem, &[n, k]) in &fp8 {
-                if !drafting && stem.starts_with("mtp_layers.") {
+                if !drafting && core::is_mtp_projection(stem) {
                     continue;
                 }
                 if stem == "output" {
@@ -378,7 +378,7 @@ pub fn compact_core_plan_for_rank(
                         ProjectionSchedule::RowTiled,
                     ));
                 } else {
-                    if stem.starts_with("mtp_layers.") && rank != head_gpu {
+                    if core::is_mtp_projection(stem) && rank != head_gpu {
                         continue;
                     }
                     names.insert(native_attention::name_scheduled(
@@ -388,7 +388,7 @@ pub fn compact_core_plan_for_rank(
                         ProjectionOutput::Bf16,
                         ProjectionSchedule::RowTiled,
                     ));
-                    if !stem.starts_with("mtp_layers.") {
+                    if !core::is_mtp_projection(stem) {
                         names.insert(native_attention::name_scheduled(
                             k,
                             n,
@@ -1389,26 +1389,8 @@ mod tests {
         let checkpoint = Checkpoint::open_view(&view)?;
         let fp8_map = core::fp8_projections(&cfg, &checkpoint, true)?;
 
-        let trunk_shapes: Vec<(usize, usize)> = {
-            let mut s: Vec<_> = fp8_map
-                .iter()
-                .filter(|(stem, _)| stem.as_str() != "output" && !stem.starts_with("mtp_layers."))
-                .map(|(_, &[n, k])| (k, n))
-                .collect();
-            s.sort_unstable();
-            s.dedup();
-            s
-        };
-        let mtp_shapes: Vec<(usize, usize)> = {
-            let mut s: Vec<_> = fp8_map
-                .iter()
-                .filter(|(stem, _)| stem.starts_with("mtp_layers."))
-                .map(|(_, &[n, k])| (k, n))
-                .collect();
-            s.sort_unstable();
-            s.dedup();
-            s
-        };
+        let trunk_shapes = crate::families::nemochonk::weights::fp8_body_shapes(&fp8_map, false);
+        let mtp_shapes = crate::families::nemochonk::weights::fp8_body_shapes(&fp8_map, true);
         let head_shape = (cfg.dim, cfg.vocab_size);
 
         // Build a complete synthetic PROGRAMS.json containing m64, m128, and m4096 for all body shapes
@@ -1543,6 +1525,100 @@ mod tests {
                 // Specifically assert 64/64 selects m64 only (never m4096) and >=128 prefill binds m4096.
                 let has_m4096 = bound.iter().any(|n| n.ends_with("_m4096"));
                 assert_eq!(has_m4096, expected_prefill_cap == 4096);
+            }
+        }
+        Ok(())
+    }
+
+    /// #1079 / review #3937: a converted `mtp_linear` in `fp8-compact` is a drafter projection:
+    /// it joins the MTP decode bank `bind_mtp` binds, lives on the head rank only and gets no
+    /// trunk prefill program. A legacy BF16 `mtp_linear` stays outside every FP8 bank, as before.
+    #[test]
+    fn fp8_compact_mtp_linear_is_a_drafter_projection_in_either_form() -> Result<()> {
+        use crate::families::nemochonk::weights::fp8_body_shapes;
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader_nemochonk::families::nemochonk::core::MtpLinear;
+        use cuteafd_loader_nemochonk::plan::families::nemochonk::tests::{
+            flash_params_json, write_mc_fitqp_snapshot_with_mtp_linear,
+        };
+        use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let routed_backend = cuteafd_loader_nemochonk::families::nemochonk::weights::RoutedBackend::Exl3 {
+            codebook: cuteafd_loader_io::Exl3Codebook::Fitq,
+            tiers: vec![1032, 1023],
+        };
+        let base_args =
+            Cli::try_parse_from([
+                "nemochonk", "--host-cache-bytes", "0", "--core-view", "fp8-compact",
+                "--device", "0", "--split-device", "1",
+            ])?
+            .args;
+        for form in [MtpLinear::Bf16, MtpLinear::Quantized] {
+            let dir = tempfile::tempdir()?;
+            let cfg = write_mc_fitqp_snapshot_with_mtp_linear(dir.path(), &flash_params_json(), None, &sha, form);
+            let view = CheckpointView::select(dir.path(), CoreView::Fp8Compact)?;
+            let checkpoint = Checkpoint::open_view(&view)?;
+            assert_eq!(MtpLinear::in_fp8_view(&checkpoint)?, form);
+            let fp8_map = core::fp8_projections(&cfg, &checkpoint, true)?;
+            assert_eq!(fp8_map.contains_key("mtp_linear"), form.quantized(), "{form:?}");
+
+            // The envelope projects [e; h] (2d) to d.
+            let envelope = (2 * cfg.dim, cfg.dim);
+            let trunk_shapes = fp8_body_shapes(&fp8_map, false);
+            let mtp_shapes = fp8_body_shapes(&fp8_map, true);
+            assert!(!trunk_shapes.contains(&envelope), "{form:?}: envelope leaked into the trunk bank");
+            assert_eq!(mtp_shapes.contains(&envelope), form.quantized(), "{form:?}: MTP decode bank");
+
+            let mut entries = Vec::new();
+            let shapes: BTreeSet<(usize, usize)> = trunk_shapes.iter().chain(&mtp_shapes).copied().collect();
+            for &(k, n) in &shapes {
+                for cap in [64usize, 4096] {
+                    entries.push(json!({
+                        "name": native_attention::name_scheduled(k, n, cap, ProjectionOutput::Bf16, ProjectionSchedule::RowTiled),
+                        "capacity_rows": cap,
+                        "pointers": [{"name": "x"}, {"name": "weight"}, {"name": "scales"}, {"name": "out"}, {"name": "scratch"}],
+                        "scalars": [{"type": "int32"}],
+                        "scratch_bytes_at_capacity": {"scratch": 256},
+                        "geometry": {
+                            "input_features": k, "output_features": n,
+                            "output_dtype": ProjectionOutput::Bf16.torch_dtype(), "max_rows": cap,
+                            "decode_rows": 64, "scale_block": 128, "storage": "row_major_e4m3",
+                            "reduction": "canonical_fp8_gemv64_w8a16",
+                        }
+                    }));
+                }
+            }
+            let fixture = Fixture::build_for_tests()?;
+            let library = fixture.load()?;
+            fixture.register_programs(&library, &entries)?;
+            let programs = library.programs()?.with_manifest_value(json!({ "programs": entries }))?;
+
+            let mut resolved = options::resolve_for_checkpoint(&base_args, &cfg, true, true, 2, &routed_backend)?;
+            resolved.prefill.unit_rows = 128;
+            resolved.decode_rows = 64;
+            assert_eq!(resolved.core_mode, CoreNumericsMode::Fp8Block128);
+            assert_eq!(resolved.ranks(), 2);
+            let decode = native_attention::name_scheduled(
+                envelope.0, envelope.1, 64, ProjectionOutput::Bf16, ProjectionSchedule::RowTiled,
+            );
+            let prefill = native_attention::name_scheduled(
+                envelope.0, envelope.1, 4096, ProjectionOutput::Bf16, ProjectionSchedule::RowTiled,
+            );
+            let head_gpu = weights::head_rank(2);
+            for rank in 0..2 {
+                let (names, _) = compact_core_plan_for_rank(&programs, &cfg, &checkpoint, &resolved, rank, true)?;
+                assert_eq!(
+                    names.contains(&decode),
+                    form.quantized() && rank == head_gpu,
+                    "{form:?} rank {rank}: envelope decode program"
+                );
+                assert!(!names.contains(&prefill), "{form:?} rank {rank}: envelope must get no prefill program");
+                let (trunk_only, _) =
+                    compact_core_plan_for_rank(&programs, &cfg, &checkpoint, &resolved, rank, false)?;
+                assert!(!trunk_only.contains(&decode), "{form:?} rank {rank}: envelope in a non-drafting plan");
             }
         }
         Ok(())

@@ -604,6 +604,11 @@ impl Fitq2Catalog {
         };
 
         let has_mtp = cfg.mtp.is_some() && manifest.records.contains_key("mtp_linear.weight");
+        core::refuse_drafter_without_envelope(
+            cfg,
+            has_mtp,
+            manifest.records.keys().map(String::as_str),
+        )?;
         let has_vision =
             cfg.vision.is_some() && manifest.records.contains_key("vision_encoder.patch_conv.weight");
 

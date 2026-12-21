@@ -7579,6 +7579,31 @@ mod fitq2_native_tests {
         assert!(!mtp_plan.spark);
     }
 
+    /// Review #3937: a package that lost the envelope `mtp_linear` in both forms while its drafter
+    /// block and norms survive is damaged, not trunk-only; a package with no drafter at all is.
+    #[test]
+    fn drafter_without_envelope_is_refused_and_trunk_only_still_opens() {
+        let cfg = NemoChonkConfig::from_params(&tiny_params_json()).unwrap();
+        assert!(cfg.mtp.is_some());
+        let open = |keep: &dyn Fn(&str) -> bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let tensors: Vec<Tensor> = tensors_for_config(&cfg).into_iter().filter(|t| keep(&t.0)).collect();
+            std::fs::write(dir.path().join("params.json"), serde_json::to_vec(&tiny_params_json()).unwrap()).unwrap();
+            write_safetensors(&dir.path().join("consolidated.safetensors"), &tensors);
+            let cp = Checkpoint::open(dir.path()).unwrap();
+            NEMOCHONK.open(&cp).map(|_| ()).map_err(|e| format!("{e:#}"))
+        };
+        open(&|_| true).expect("full package opens");
+        let err = open(&|name| !name.starts_with("mtp_linear.")).expect_err("envelope removed, drafter intact");
+        assert!(err.contains("no MTP envelope"), "{err}");
+        for remnant in ["mtp_norm.", "mtp_layers.0.attention_norm."] {
+            let err = open(&|name| !name.starts_with("mtp_linear.") && (!name.starts_with("mtp_") || name.starts_with(remnant)))
+                .expect_err(remnant);
+            assert!(err.contains("no MTP envelope"), "{remnant}: {err}");
+        }
+        open(&|name| !name.starts_with("mtp_")).expect("trunk-only package opens");
+    }
+
     #[test]
     fn mtp_linear_loads_as_legacy_bf16_or_quantized_core() {
         use crate::families::nemochonk::core::{self as nemochonk_core, MtpLinear};

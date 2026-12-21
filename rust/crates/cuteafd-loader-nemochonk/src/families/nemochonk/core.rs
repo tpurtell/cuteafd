@@ -97,6 +97,37 @@ pub fn checkpoint_has_mtp(cfg: &NemoChonkConfig, checkpoint: &Checkpoint) -> boo
         }
 }
 
+/// Whether a dense core projection stem (`mtp_linear`, `layers.{i}.attention.wq_a`, ...) belongs
+/// to the MTP drafter: the envelope `mtp_linear` or a drafter block projection. Agrees with
+/// [`weights::Part::MtpCore`] on every keep-list stem; program planning and FP8 shape binding
+/// key drafter membership on this, never on the `mtp_layers.` prefix alone.
+pub fn is_mtp_projection(stem: &str) -> bool {
+    stem == "mtp_linear" || stem.starts_with("mtp_layers.")
+}
+
+/// First drafter tensor (`mtp_layers.*`, `mtp_norm*`) other than the envelope among `names`.
+/// A package that keeps these but lost `mtp_linear` in both forms is damaged, not trunk-only.
+pub fn drafter_remnant<'n>(mut names: impl Iterator<Item = &'n str>) -> Option<&'n str> {
+    names.find(|name| name.starts_with("mtp_layers.") || name.starts_with("mtp_norm"))
+}
+
+/// Refuse a package whose drafter tensors survive without the envelope; see [`drafter_remnant`].
+pub fn refuse_drafter_without_envelope<'n>(
+    cfg: &NemoChonkConfig,
+    has_mtp: bool,
+    names: impl Iterator<Item = &'n str>,
+) -> Result<()> {
+    if cfg.mtp.is_some() && !has_mtp {
+        if let Some(name) = drafter_remnant(names) {
+            bail!(
+                "NemoChonk package holds drafter tensor {name} but no MTP envelope \
+                 (mtp_linear as BF16 weight or quantized core); refusing to load it trunk-only"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Trellis widths a compact NemoChonk MC core view may store (`k6-compact`, `k8-compact`).
 pub const COMPACT_CORE_WIDTHS: &[usize] = &[6, 8];
 
