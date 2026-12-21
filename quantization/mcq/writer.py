@@ -52,7 +52,7 @@ from pathlib import Path
 import re
 import struct
 
-from . import file_layout, mc_package as package, rotation as rotating
+from . import file_layout, mc_package as package
 from .journal import atomic_json, canonical, fsync_directory, tensor_bytes
 from .source import ITEM_BYTES
 
@@ -74,46 +74,27 @@ def packed_kind(module, bits):
     return "shared" if module.expert else VIEW_BITS[bits]
 
 
-def packed_specs(codebook, module, bits, rotation=rotating.NARROW):
+def packed_specs(codebook, module, bits):
     """``suffix -> (dtype, shape)`` of one packed projection, in file order.
 
-    The EXL3 tensors follow from geometry and bits. The marker and any extra
-    tensors come from the codebook; the MC format (``mc_package``) defines each
-    extra tensor's geometry, because the files are planned before the first
-    encode. A codebook that also states it (``extra_specs``) must agree. A codebook
-    that states its rotation (``states_rotation``: FITQ) stores sign records that
-    carry the matrix's block widths from the pass's ``rotation`` policy:
-    ``suh`` [in / R_in, R_in] and ``svh`` [out / R_out, R_out].
+    EXL3 stores one sign-and-scale vector on each side and a multiplier marker.
     """
+    if codebook.name not in package.CODEBOOK_MULTIPLIERS:
+        raise ValueError(f"unsupported EXL3 codebook {codebook.name}")
     inputs, outputs = module.in_features, module.stored_out_features
     if not codebook.supports(bits) or inputs <= 0 or inputs % 128 or module.out_features <= 0:
         raise ValueError(f"codebook {codebook.name} cannot store {module.name} at K{bits}")
-    # int16 per tile: 16 * bits, which a codebook with a non-integer width (FITQ fq2p5: 40) states itself.
+    # int16 per tile: 16 * bits, which a codebook with a non-integer width (2.5 bits: 40) states itself.
     width = codebook.tile_width(bits) if hasattr(codebook, "tile_width") else bits * 16
     if type(width) is not int or width != 16 * bits:
         raise ValueError(f"codebook {codebook.name} K{bits} tiles are not {16 * bits} int16 wide")
     specs = {"trellis": ("I16", [inputs // 16, outputs // 16, width])}
-    if codebook.states_rotation:
-        rotation_in, rotation_out = rotation.module(module)
-        specs.update(suh=("F16", [inputs // rotation_in, rotation_in]),
-                     svh=("F16", [outputs // rotation_out, rotation_out]))
-    else:
-        specs.update(suh=("F16", [inputs]), svh=("F16", [outputs]))
+    specs.update(suh=("F16", [inputs]), svh=("F16", [outputs]))
     marker = codebook.marker(bits)
     if marker is not None:
         specs[marker[0].removeprefix(".")] = ("I32", [])
-    extra = [suffix.removeprefix(".") for suffix in getattr(codebook, "extra_suffixes", ())]
-    if unknown := [suffix for suffix in extra if suffix not in package.EXTRA_TENSOR_SPECS]:
-        raise ValueError(f"codebook {codebook.name} extra tensors {unknown} are not in the MC format")
-    defined = {suffix: package.EXTRA_TENSOR_SPECS[suffix](inputs, outputs, bits) for suffix in extra}
-    if hasattr(codebook, "extra_specs"):
-        declared = {suffix.removeprefix("."): (dtype, list(shape))
-                    for suffix, (dtype, shape) in codebook.extra_specs(inputs, outputs, bits).items()}
-        if declared != defined:
-            raise ValueError(f"codebook {codebook.name} extra tensor geometry differs from the MC format")
-    if len(defined) != len(extra) or defined.keys() & specs.keys():
-        raise ValueError(f"codebook {codebook.name} extra tensors repeat a packed tensor")
-    specs.update(defined)
+    if getattr(codebook, "extra_suffixes", ()):
+        raise ValueError(f"codebook {codebook.name} extra tensors are not in the MC format")
     return specs
 
 
@@ -155,7 +136,7 @@ class Plan:
     plans a plain package: ``views`` is empty and every tensor is shared.
     """
 
-    def __init__(self, adapter, codebook, *, rotation=rotating.NARROW, min_bytes=file_layout.MIN_FILE_BYTES,
+    def __init__(self, adapter, codebook, *, min_bytes=file_layout.MIN_FILE_BYTES,
                  max_bytes=file_layout.MAX_FILE_BYTES, mix=None):
         """``mix`` (``allocate.Split``): the routed experts, a drafter's included, take the widths ``decide`` is told,
         one layer at a time. Until then every layer stands at its final size, so no later offset moves."""
@@ -164,9 +145,6 @@ class Plan:
         widths = tuple(dict.fromkeys(bits for unit in adapter.units() for module in adapter.modules(unit)
                                      if not module.expert for bits in module.bits))
         self.plain = not widths
-        if rotation != rotating.NARROW and not codebook.states_rotation:
-            raise ValueError(f"codebook {codebook.name} stores no rotation record: its layout implies 128 x 128")
-        self.rotation = rotation
         if self.plain:
             self.views, self.upstream = (), None
         else:
@@ -228,7 +206,7 @@ class Plan:
                 self.modules[module.name] = module
                 for bits in module.bits:
                     kind = packed_kind(module, bits)
-                    for suffix, (dtype, shape) in packed_specs(codebook, module, bits, rotation).items():
+                    for suffix, (dtype, shape) in packed_specs(codebook, module, bits).items():
                         entries.append(Entry(kind, f"{module.name}.{suffix}", dtype, tuple(shape),
                                              _nbytes(dtype, shape), unit))
         if own:
@@ -283,7 +261,7 @@ class Plan:
     def _keys(self, modules):
         """The plan entry keys of ``modules``' packed tensors at their present widths."""
         return [(packed_kind(self.modules[name], self.modules[name].bits[0]), f"{name}.{suffix}") for name in modules
-                for suffix in packed_specs(self.codebook, self.modules[name], self.modules[name].bits[0], self.rotation)]
+                for suffix in packed_specs(self.codebook, self.modules[name], self.modules[name].bits[0])]
 
     def _open(self, entry):
         """Whether ``entry`` is a packed tensor of a module without its width yet (a drafter's source in ``original``
@@ -298,7 +276,7 @@ class Plan:
             # A choice moves offsets, whose digits grow up to the payload's, and swaps one width's shape for the other's.
             for name in mixed:
                 module, suffix = self.modules[name.rpartition(".")[0]], name.rpartition(".")[2]
-                longest = max(len(json.dumps(packed_specs(self.codebook, module, bits, self.rotation)[suffix][1],
+                longest = max(len(json.dumps(packed_specs(self.codebook, module, bits)[suffix][1],
                                              separators=(",", ":"))) for bits in (self.mix.lower, self.mix.upper))
                 row = header[name]
                 size += (longest - len(json.dumps(row["shape"], separators=(",", ":")))
@@ -332,7 +310,7 @@ class Plan:
         placed = []
         for name in names:
             self.modules[name] = module = replace(self.modules[name], bits=(widths[name],))
-            for suffix, (dtype, shape) in packed_specs(self.codebook, module, widths[name], self.rotation).items():
+            for suffix, (dtype, shape) in packed_specs(self.codebook, module, widths[name]).items():
                 entry = replace(old[0], name=f"{name}.{suffix}", dtype=dtype, shape=tuple(shape),
                                 nbytes=_nbytes(dtype, shape), offset=cursor)
                 placed.append(entry)
@@ -377,15 +355,6 @@ def codebook_fields(codebook, bits):
     return {"codebook": codebook.code(bits)}
 
 
-def required_features(codebook):
-    """Engines must opt in to codebooks that change how weights are read."""
-    if codebook.name in package.CODEBOOK_MULTIPLIERS:
-        return []
-    if codebook.marker_suffix != "fitq":
-        return [f"exl3-codebook-{codebook.name}"]
-    return [package.mc_manifest.FITQ_FEATURE]
-
-
 def view_widths(plan, view, bits):
     """``{name: (module, width)}`` of one MC view's ``tensor_storage``: the decoder's routed experts at their own width
     in every view; in a compact view (``bits``) also the core at the view's width and a drafter's modules at their own,
@@ -398,21 +367,14 @@ def view_widths(plan, view, bits):
     return widths
 
 
-def storage_entry(codebook, module, bits, rotation=rotating.NARROW):
-    """One module's ``tensor_storage`` record: what the loader reads for it. A codebook that states its rotation
-    records the matrix's ``rotation`` = ``{"input": R_in, "output": R_out}``, which its sign records' shapes repeat."""
+def storage_entry(codebook, module, bits):
+    """One module's ``tensor_storage`` record for the loader."""
     tensors = {f"{module.name}.{suffix}": dict(torch_dtype=package.DTYPES[dtype], shape=shape)
-               for suffix, (dtype, shape) in packed_specs(codebook, module, bits, rotation).items()}
+               for suffix, (dtype, shape) in packed_specs(codebook, module, bits).items()}
     geometry = dict(bits=bits, in_features=module.in_features, out_features=module.out_features,
                     stored_out_features=module.stored_out_features)
-    stated = {"rotation": rotating.record(rotation.module(module))} if codebook.states_rotation else {}
     return package.tensor_storage_entry(geometry, tensors, side=1,
-                                        **{"mcg_multiplier": None, **codebook_fields(codebook, bits), **stated})
-
-
-def format_fields(codebook):
-    """``{"fitq_format": 3}`` for a codebook that states its rotation, else ``{}``: part of every declaration."""
-    return {"fitq_format": package.FITQ_FORMAT} if codebook.states_rotation else {}
+                                        **{"mcg_multiplier": None, **codebook_fields(codebook, bits)})
 
 
 def plain_metadata(document, codebook, *, bits, tensor_storage, retained, provenance, module_include, weight_map,
@@ -426,8 +388,7 @@ def plain_metadata(document, codebook, *, bits, tensor_storage, retained, proven
     width.
     """
     name = codebook.name
-    declaration = dict(quant_method="exl3", format="exl3", codebook=name, per_module_metadata=PLAIN_STORAGE,
-                       **format_fields(codebook))
+    declaration = dict(quant_method="exl3", format="exl3", codebook=name, per_module_metadata=PLAIN_STORAGE)
     multiplier = package.CODEBOOK_MULTIPLIERS.get(name)
     if multiplier is not None:
         declaration["codebook_multiplier"] = multiplier
@@ -530,7 +491,7 @@ class Writer:
             self._append(unit, entry, tensor_bytes(converted))
 
     def _packed(self, unit, kind, name, bits, tensors):
-        specs = packed_specs(self.codebook, self.plan.modules[name], bits, self.plan.rotation)
+        specs = packed_specs(self.codebook, self.plan.modules[name], bits)
         if tensors.keys() != specs.keys():
             raise ValueError(f"{name} K{bits} packed tensors {sorted(tensors)} differ from the plan {sorted(specs)}")
         for suffix, (dtype, shape) in specs.items():
@@ -574,7 +535,7 @@ class Writer:
 
     # Metadata.
     def _storage(self, module, bits):
-        return storage_entry(self.codebook, module, bits, self.plan.rotation)
+        return storage_entry(self.codebook, module, bits)
 
     def _build_plain_metadata(self):
         """The plain package's index, config and storage map: no manifest, no views."""
@@ -617,7 +578,7 @@ class Writer:
         for view in plan.views:
             index, config_name, quantize, bits = package.mc_manifest.FILES[view]
             declaration = dict(quant_method="exl3", format="exl3", codebook=name,
-                               per_module_metadata=f"{quantize}:tensor_storage", **format_fields(self.codebook))
+                               per_module_metadata=f"{quantize}:tensor_storage")
             if multiplier is not None:
                 declaration["codebook_multiplier"] = multiplier
             config = deepcopy(self.adapter.document)
@@ -661,9 +622,6 @@ class Writer:
                         source=dict(repo=self.adapter.source.repo, revision=self.adapter.source.revision),
                         original_core_dtype=self.adapter.original_core_dtype, shared_inventory_sha256=shared,
                         variants=sorted(variants, key=lambda variant: variant["name"]))
-        features = required_features(self.codebook)
-        if features:
-            manifest["required_features"] = features
         if multiplier is not None:
             manifest["exl3_codebook"] = dict(name=name, multiplier=multiplier)
         if self.adapter.complete:

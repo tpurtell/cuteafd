@@ -227,14 +227,6 @@ class Adapter:
     reference_bar = REFERENCE_BAR
     whole_documents = True
     fitq_names = dict(embedding="tok_embeddings.weight", experts="experts", head="output.weight", layers="layers.")
-    # rotation = "wide" rotates every input over its largest power of two (512 for the hidden 5,632 and the latent
-    # 1,536, 4,096 for the DSA heads). The inputs the engine's tensor-parallel layouts split keep 128 per shard
-    # (cuteafd-loader-nemochonk weights.rs ``share``): the GDP heads into ``wo``, the inner axis of the dense FFN and
-    # the shared expert, and the routed experts' (the expert worlds). A DSA block's ``wo`` is whole on its owner GPU
-    # and the MTP block is whole. GDP and DSA ``wo`` share a name, so the instance names the GDP blocks (``__init__``);
-    # the class keeps every ``wo`` at 128 for a caller without the checkpoint.
-    split_inputs = (r"layers\.\d+\.attention\.wo", r"(layers|mtp_layers)\.\d+\.(ffn\.ffn|shared_experts)\.w2",
-                    r"(layers|mtp_layers)\.\d+\.experts\.\d+\.w2")
 
     @property
     def numeric_files(self):
@@ -290,8 +282,6 @@ class Adapter:
             self._sublayers[spec.mixer_sublayer_idx] = spec.block_idx
             if spec.ffn_sublayer_idx is not None:
                 self._sublayers[spec.ffn_sublayer_idx] = spec.block_idx
-        gdp = "|".join(str(spec.mixer_sublayer_idx) for spec in c.blocks if spec.is_gdp)
-        self.split_inputs = (rf"layers\.(?:{gdp})\.attention\.wo", *type(self).split_inputs[1:])
         self._paths, self._taps = self._bind()
         self._roles, self._owners = self._assign_roles()
 

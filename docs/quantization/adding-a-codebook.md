@@ -1,6 +1,6 @@
 # Adding an EXL3 codebook
 
-MCQ encodes with the codebooks the recipe's `codebooks` key lists (one package each, from one pass), from the GPTQModel fork's registry (`third_party/gptqmodel/gptqmodel/exllamav3/modules/quant/exl3_lib/codebooks/`). `mcg`, `mul1` and `fitq` are registered today. Nothing in `quantization/mcq/` names a particular codebook: the marker, the code name at a width and any extra tensors come from the registry entry (`encode.py` `ForkCodec`, `writer.py` `packed_specs`).
+MCQ encodes with the codebooks the recipe's `codebooks` key lists (one package each, from one pass), from the GPTQModel fork's registry (`third_party/gptqmodel/gptqmodel/exllamav3/modules/quant/exl3_lib/codebooks/`). MCQ writes EXL3 packages for `mcg` and `mul1`. Native FITQ 2.0 uses the separate `fitq2` writer and never emits MC views.
 
 A codebook is three pieces of work, in this order. Each is its own reviewed change; none of them is part of a quant brief.
 
@@ -15,7 +15,7 @@ One module in `exl3_lib/codebooks/` that subclasses `Codebook` (`base.py`), call
 | `extra_suffixes`, `extra_tensors(state)` | Packed tensors beyond `trellis` / `suh` / `svh` and the marker |
 | `supports(bits)`, `code(bits)` | The widths it encodes, and the code name recorded in tensor storage |
 | `encode_tiles`, `scales` | The tile encoder and the scale policy, when the shared EXL3 body is used |
-| `quantize` | Override only when the encoder is not a 256-state tile encoder (FITQ does); reuse the shared Hessian helpers |
+| `quantize` | Override only when the encoder is not a 256-state tile encoder; reuse the shared Hessian helpers |
 | `reconstruct` | Decode of a packed set to the runtime weight. This is what the next calibration stage sees |
 | `quantize_many` (optional) | A batched encode of same-geometry matrices. It must be byte-identical to one at a time |
 
@@ -23,7 +23,7 @@ Rules:
 
 - **Packed sizes follow from geometry and bits.** MCQ plans every output file before the first encode, so a tensor whose size depends on the data cannot be stored by this writer.
 - `base.py` stays import-light: configuration and checkpoint code import it without the CUDA extension.
-- **A layout document** in the fork's `docs/` (`exl3-fitq-layout.md` is the model): the exact storage and decode contract, normative for the quantizer and for any engine that reads the output.
+- **A layout document** in the fork's `docs/`: the exact storage and decode contract, normative for the quantizer and for any engine that reads the output.
 - **Golden tiles** under the fork's `tests/data/<name>/` with the script that made them, and tests that the existing codebooks' packed bytes did not change.
 - Land on fork main, then move the cuteafd pin and `third_party/gptqmodel.lock.json`. Additive kernels land promptly; a change to a shared kernel that needs re-qualification rides a later pin.
 
@@ -31,7 +31,8 @@ Rules:
 
 | Where | What to add |
 |---|---|
-| `quantization/mcq/mc_package.py` | The declaration in `gptqmodel_mc_view`; `EXTRA_TENSOR_SPECS` geometry for each extra tensor (the plugin's `extra_specs`, if it has one, must agree); a `CODEBOOK_MULTIPLIERS` entry only for a multiplier-style codebook |
+| `quantization/mcq/mc_package.py` | The declaration in `gptqmodel_mc_view` and a `CODEBOOK_MULTIPLIERS` entry only for a multiplier-style codebook |
+| `quantization/mcq/writer.py` | Define any extra tensor geometry in `packed_specs` and record its required feature in the manifest |
 | `quantization/mcq/plain.py` | The new suffixes in `PACKED` |
 | `quantization/mcq/verify.py` `engine_reference` | The engine's independent decode oracle (under `third_party/sparkinfer/tests/_reference/`), so `golden_decode` compares real tiles bit for bit against something that imports neither the quantizer nor a kernel |
 | `docs/mc-checkpoints.md` | The marker, the extra tensors, and the required feature |

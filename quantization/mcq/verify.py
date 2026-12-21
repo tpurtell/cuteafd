@@ -10,10 +10,7 @@
   shared-inventory digests, ``required_features`` against the codebook, every
   header and index against the plan, every module in every view (the bundled
   drafter, its routed experts included, native in ``original`` and packed in the
-  compact views), codebook
-  markers, the rotation record of every module of a codebook that states its
-  rotation (each view's storage map against the plan and the sign records' shapes;
-  a record without it is refused), and the shared native and ``original`` core bytes
+  compact views), codebook markers, compact widths, and the shared native and ``original`` core bytes
   against the source (a converted native tensor against its conversion of the
   source, an extra tensor against the adapter's).
 - ``golden_decode``: sampled real tiles decoded by the codebook plugin against
@@ -37,13 +34,13 @@ from pathlib import Path
 
 import torch
 
-from . import encode, file_layout, fitq_reference, mc_package, plain, rotation as rotating
+from . import encode, file_layout, fitq_reference, mc_package, plain
 from .adapters import first_units
 from .fork import REPOSITORY, fork_module
 from .heldout import Captures
 from .journal import tensor_bytes
-from .writer import (MANIFEST, adapter_extras, adapter_stored, format_fields, packed_kind,
-                     packed_specs, required_features, storage_entry, view_widths)
+from .writer import (MANIFEST, adapter_extras, adapter_stored, packed_kind,
+                     packed_specs, storage_entry, view_widths)
 
 SAMPLE_BYTES = 1 << 20
 COMPARE_BYTES = 8 << 20
@@ -82,7 +79,7 @@ class Package:
     def packed(self, codebook, module, bits):
         kind = packed_kind(module, bits)
         return {suffix: self.read(kind, f"{module.name}.{suffix}")
-                for suffix in packed_specs(codebook, module, bits, self.plan.rotation)}
+                for suffix in packed_specs(codebook, module, bits)}
 
     def close(self):
         for fd in self._fds.values():
@@ -254,7 +251,7 @@ def package(adapter, plan, codebook, output, *, exhaustive=False):
     if "reply_ref" in manifest:
         mc_package.mc_manifest.check_reply_ref_file(output, manifest["reply_ref"])
         sidecars.add(manifest["reply_ref"]["file"])
-    if manifest.get("required_features", []) != required_features(codebook):
+    if manifest.get("required_features", []) != []:
         raise ValueError("required_features differ from the codebook")
     if [variant["name"] for variant in manifest["variants"]] != sorted(plan.views):
         raise ValueError("manifest variants differ from the planned views")
@@ -276,14 +273,13 @@ def package(adapter, plan, codebook, output, *, exhaustive=False):
                 if view == "original" and not module.expert:
                     names, absent = [module.source], []
                 else:
-                    packed = [f"{module.name}.{suffix}" for suffix in packed_specs(codebook, module, width,
-                                                                                   plan.rotation)]
+                    packed = [f"{module.name}.{suffix}" for suffix in packed_specs(codebook, module, width)]
                     names, absent = (([], packed) if module.drafter and view == "original" else
                                      (packed, [module.source]))
                 if not set(names) <= weights.keys() or weights.keys() & set(absent):
                     raise ValueError(f"{view} does not hold {module.name} as planned")
         _markers(plan, codebook, reader)
-        _rotation_records(output, plan, codebook)
+        _core_widths(output, plan)
         _storage_records(output, plan, codebook)
         stored, extras = adapter_stored(adapter), {}
         for unit in plan.units:
@@ -300,7 +296,7 @@ def package(adapter, plan, codebook, output, *, exhaustive=False):
         reader.close()
     return dict(layout=layout, views=list(plan.views), modules=len(plan.modules), weight_files=len(plan.files),
                 source_bytes_compared=compared, source_comparison="exhaustive" if exhaustive else "sampled",
-                required_features=required_features(codebook), fp8_source="original")
+                required_features=[], fp8_source="original")
 
 
 def _planned_files(output, plan, reader):
@@ -311,61 +307,21 @@ def _planned_files(output, plan, reader):
             raise ValueError(f"{filename} differs from its planned header or length")
 
 
-def rotation_records(storage, plan, codebook, modules):
-    """Every planned module's rotation record in one storage map (``tensor_storage``), for a codebook that states its
-    rotation: the record names the widths (``{"input": R_in, "output": R_out}``, refused when missing), the engine runs
-    them, they are the plan's, and the record's sign tensors hold one row of that length per block."""
-    if not codebook.states_rotation:
-        return
-    for module, bits in modules:
-        entry = storage.get(module.name)
-        if not isinstance(entry, dict):
-            raise ValueError(f"{module.name} has no tensor-storage record")
-        stated = entry.get("rotation")
-        if (not isinstance(stated, dict) or set(stated) != {"input", "output"}
-                or any(type(value) is not int for value in stated.values())):
-            raise ValueError(f"{module.name}: the storage record states no rotation ({stated!r}); no width is implied")
-        for width in stated.values():
-            if not rotating.BASE <= width <= rotating.MAX or width & (width - 1):
-                raise ValueError(f"{module.name}: the engine runs no {width}-wide rotation")
-        widths = plan.rotation.module(module)
-        if (stated["input"], stated["output"]) != widths:
-            raise ValueError(f"{module.name}: the storage record's rotation {stated} differs from the plan's {widths}")
-        tensors = entry.get("stored_tensors", {})
-        for suffix, features, width in (("suh", module.in_features, widths[0]),
-                                        ("svh", module.stored_out_features, widths[1])):
-            shape = tensors.get(f"{module.name}.{suffix}", {}).get("shape")
-            if shape != [features // width, width]:
-                raise ValueError(f"{module.name}.{suffix} {shape} does not carry the {features // width} "
-                                 f"{width}-wide rotation blocks")
-
-
-def _format_field(codebook, config, quantize, what, *, core_bits=None):
-    """Check the format and compact core width across the quantize file and each config declaration."""
-    expected = format_fields(codebook).get("fitq_format")
-    nested = (config.get("text_config") or {}).get("quantization_config")
-    for declaration in (quantize, config["quantization_config"], *([] if nested is None else [nested])):
-        if core_bits is not None:
-            width = declaration.get("core_bits")
-            if type(width) is not type(core_bits) or width != core_bits:
-                raise ValueError(f"{what} declares core_bits {width!r}, expected {core_bits!r}")
-        stated = declaration.get("fitq_format")
-        if type(stated) is not type(expected) or stated != expected:
-            raise ValueError(f"{what} declares fitq_format {stated!r}, not {expected!r}")
-
-
-def _rotation_records(output, plan, codebook):
-    """``_format_field`` of every view, and ``rotation_records`` of its storage map: routed experts in every view, the
-    core and a drafter's experts in the compact views (``original`` keeps them native)."""
+def _core_widths(output, plan):
+    """Check each compact width in the quantize file and every config declaration."""
     for view in plan.views:
+        if view == "original":
+            continue
         _, config, quantize, bits = mc_package.mc_manifest.FILES[view]
-        document = json.loads((output / quantize).read_text())
-        _format_field(codebook, json.loads((output / config).read_text()), document, f"{view} view",
-                      core_bits=bits if view != "original" else None)
-        storage = document["tensor_storage"]
-        rotation_records(storage, plan, codebook,
-                         [(module, module.bits[0] if module.expert else bits) for module in plan.modules.values()
-                          if view != "original" or (module.expert and not module.drafter)])
+        document = json.loads((output / config).read_text())
+        declarations = [json.loads((output / quantize).read_text()), document["quantization_config"]]
+        nested = (document.get("text_config") or {}).get("quantization_config")
+        if nested is not None:
+            declarations.append(nested)
+        for declaration in declarations:
+            width = declaration.get("core_bits")
+            if type(width) is not int or width != bits:
+                raise ValueError(f"{view} view declares core_bits {width!r}, expected {bits!r}")
 
 
 def _storage_records(output, plan, codebook):
@@ -379,7 +335,7 @@ def _storage_records(output, plan, codebook):
             raise ValueError(f"{view} tensor_storage differs from the planned modules: "
                              f"{sorted(storage.keys() ^ planned.keys())[:4]}")
         for name, (module, width) in planned.items():
-            expected = plain.loader_view(storage_entry(codebook, module, width, plan.rotation))
+            expected = plain.loader_view(storage_entry(codebook, module, width))
             if plain.loader_view(storage[name]) != expected:
                 raise ValueError(f"{view} {name}: the storage record differs from the planned {expected}")
 
@@ -412,10 +368,8 @@ def plain_package(adapter, plan, codebook, output):
     if discovered.storage.keys() != plan.modules.keys():
         raise ValueError("the storage map differs from the planned modules")
     # Every emitted record against the plan's own module and width, not the package's metadata.
-    _format_field(codebook, json.loads((output / plain.PLAIN_CONFIG).read_text()), discovered.quantize, "plain package")
-    rotation_records(discovered.storage, plan, codebook, [(module, module.bits[0]) for module in plan.modules.values()])
     for name, module in plan.modules.items():
-        expected = plain.loader_view(storage_entry(codebook, module, module.bits[0], plan.rotation))
+        expected = plain.loader_view(storage_entry(codebook, module, module.bits[0]))
         if plain.loader_view(discovered.storage[name]) != expected:
             raise ValueError(f"{name}: the emitted storage record differs from the planned {expected}")
     retained = discovered.quantize.get("retained_native_tensors")
@@ -432,8 +386,7 @@ def plain_package(adapter, plan, codebook, output):
     return dict(kind="plain", layout=layout, discovered=discovered.summary(), modules=len(plan.modules),
                 weight_files=len(plan.files), source=plain.compare_source(discovered, adapter.source),
                 writer=plain.writer_agreement(discovered, adapter.document, codebook,
-                                              lambda config: adapter.view_config("plain", config, plain.PLAIN_INDEX),
-                                              rotation=plan.rotation))
+                                              lambda config: adapter.view_config("plain", config, plain.PLAIN_INDEX)))
 
 
 def _reference_module(name):

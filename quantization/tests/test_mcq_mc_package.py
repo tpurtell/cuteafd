@@ -13,8 +13,6 @@ ACTIVATION_QUANTIZATION = dict(block_size=32, format="mxfp8_e4m3", rounding="nea
 def test_codebook_multipliers_are_the_on_disk_marker_values():
     assert package.CODEBOOK_MULTIPLIERS == {"mcg": 0xCBAC1FED, "mul1": 0x83DCD12D}
     assert (package.MCG, package.MUL1) == (0xCBAC1FED, 0x83DCD12D)
-    assert package.EXTRA_TENSOR_SPECS["fitq_srow"](256, 384, 4) == ("F32", [384])
-    assert package.FITQ_FORMAT == 3
     assert package.mc_manifest.FILES["original"][0] == "model.safetensors.index.json"
 
 
@@ -67,14 +65,15 @@ def test_gptqmodel_mc_schema_preserves_provenance_and_declarations(core_bits):
     assert metadata['format'] == 'mcg'
 
 
-@pytest.mark.parametrize('codebook', ['mul1', 'fitq'])
-def test_gptqmodel_mc_view_declares_the_codebook(codebook):
+def test_gptqmodel_mc_view_declares_the_codebook():
+    codebook = 'mul1'
     previous = dict(quant_method='exl3', format='exl3', per_module_metadata='quantize_config.json:tensor_storage')
     quant, config = package.gptqmodel_mc_view(dict(quantization_config=previous), dict(tensor_storage={}),
                                               bits=4, module_include=['^lm_head$'], codebook=codebook)
     declaration = config['quantization_config']
     assert declaration['codebook'] == quant['codebook'] == codebook and quant['lm_head'] is False
-    assert declaration.get('codebook_multiplier') == (package.MUL1 if codebook == 'mul1' else None)
-    with pytest.raises(ValueError, match='unknown GPTQModel MC codebook'):
-        package.gptqmodel_mc_view(dict(quantization_config=previous), dict(tensor_storage={}),
-                                  bits=4, module_include=[], codebook='mcq-unknown')
+    assert declaration.get('codebook_multiplier') == package.MUL1
+    for invalid in ("mcq-unknown", "fitq", "fitq2"):
+        with pytest.raises(ValueError, match='unknown GPTQModel MC codebook'):
+            package.gptqmodel_mc_view(dict(quantization_config=previous), dict(tensor_storage={}),
+                                      bits=4, module_include=[], codebook=invalid)

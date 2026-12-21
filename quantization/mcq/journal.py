@@ -117,7 +117,7 @@ def numeric_identity(*, source, corpus, recipe, fork_pin, numeric_files, contrac
     """Everything that decides the output bytes. A resume requires the same value.
 
     ``source`` is ``SnapshotSource.identity()``; ``corpus`` the panel manifest hash;
-    ``numeric_files`` the paths of calibrate.py, encode.py, rotation.py, the adapter
+    ``numeric_files`` the paths of calibrate.py, encode.py, the adapter
     and its vendor modules; ``contract`` the recipe's pinned ``NumericContract``.
     Orchestration (prefetch, windows, worker count, writer scheduling, watchdog)
     is deliberately absent.

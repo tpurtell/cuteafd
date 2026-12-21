@@ -20,7 +20,7 @@ Everything is in `quantization/mcq/`; tests are `quantization/tests/test_mcq_*.p
 | `source.py`, `fork.py` | Streaming snapshot reads; the pinned GPTQModel fork import |
 | `panel_corpus.py`, `tekken.py` | The pinned calibration panels: render, prepare, load |
 | `calibrate.py`, `grouped.py`, `kda.py`, `ling3_ops.py` | The causal calibration pass, Hessians, low-row recovery, family block arithmetic |
-| `encode.py`, `rotation.py`, `predict.py`, `allocate.py` | Codebook encodes, rotation widths, mixed expert widths |
+| `encode.py`, `predict.py`, `allocate.py` | Codebook encodes, mixed expert widths |
 | `probe.py`, `heldout.py`, `profiles.py` | The layer probe, held-out bars, memory admission |
 | `journal.py`, `supervise.py` | Identity, sealed-layer resume, restarts |
 | `writer.py`, `file_layout.py`, `mc_package.py`, `plain.py`, `naming.py` | Package files and layout, MC format records, plain packages, names |
@@ -60,27 +60,8 @@ to quantize the core directly in the package.
 
 `refit_scales = N` (optional, off by default) refits the stored scales of `mcg` and `mul1` to the finished codes and
 writes each of their packages twice from the same encodes: as an off run writes it, and as
-`<Model>-<CODEBOOK>-K<bits>-REFIT-MC` with the refitted scales. The codes are the same bytes in both. `fitq` always
-refits its row scales and is written once.
-
-`fitq` stores the input signs alone in `suh` (exactly +-1) in every matrix, core and routed experts: FITQ has no
-per-channel input scales, and the pinned fork refuses a `suh` that is not +-1. A recipe that still sets the removed
-`input_scales` key is refused as an unknown key.
-
-`rotation = "wide"` (`fitq` only; the default is `"128"`) rotates each matrix's input over the largest power of two that
-divides its width, at most 4,096, instead of in blocks of 128. Inputs that a tensor-parallel layout would split across GPUs stay at
-128, and so does every output. The adapter names the split inputs (`split_inputs`); one that does not is refused. The
-engine must run the widths a package has: the model's page in `docs/models/` lists them.
-
-Every FITQ package MCQ writes is format 3: `"fitq_format": 3` in each quantization declaration, F32 `fitq_srow` row scales
-(FITQ 2.0; format 2 is the same with F16 row scales, which `mcq verify` refuses), the widths of every matrix in its
-storage entry (`"rotation": {"input": R, "output": R}`) and in the shape of its sign records, also at `"128"`.
-`mcq verify` refuses a package where one of them is missing or disagrees, and the pinned fork decodes format 3 only. It
-does not read FITQ 1.0 packages. Every FITQp width is the FITQ 2.0 code of that width (its marker fixes 2.0's unit and
-centre): `fitq_fq2` (2020) at 2 bits, `fitq_q3k2p5` = fq2p5 at 2.5, `fitq_fq3` (2030) at 3, `fitq_q2k3p5` = fq3p5 at 3.5,
-`fitq_t4` = fq4 at 4, `fitq_q3k4p5`, `fitq_q3k5`, `fitq_q3k5p5` = fq4p5, fq5, fq5p5, `fitq_q4k6` = fq6 at 6 and
-`fitq_plain8` at 8. The pinned fork (#1035) writes every code in FITQ 2.0 order (input-major tiles, value `p` at output
-`p >> 4` and input `p & 15`, planar words) and `fitq_plain8` as raw row-major uint8 `[N, K]`, which no MC view holds.
+`<Model>-<CODEBOOK>-K<bits>-REFIT-MC` with the refitted scales. The codes are the same bytes in both. FITQ 2.0 always
+refits its FP32 row scales and writes one package. Every rotation is 128 × 128.
 The golden decode holds the fork's decode to `fitq_reference` (the 2.0 format text) and to the engine oracle's code
 values, bit for bit; `verify-fitq2` also decodes whole matrices through the fork's 2.0 decoder.
 
@@ -91,7 +72,7 @@ matrix would leave (`mcq/predict.py`), then the layer's widths are chosen (`mcq/
 encoded once. The bytes of each matrix are those of a package with one width. `expert_target = 4.125` sets the mean of
 every layer, by default half of the matrices at each width. A target that does not give every layer a whole number of
 matrices is refused, with the nearest valid ones. The package is named by both widths and the mean
-(`-FITQp-K3-4M3P5-MC`), and `expert_bits` is then the width of a drafter's experts.
+(`-MUL1-K3-4M3P5-MC`), and `expert_bits` is then the width of a drafter's experts.
 
 A `fitq2` recipe writes several packages from one pass: each `expert_widths` entry is one to three FITQ 2.0 widths and
 makes one package, and `expert_target` is one number or one per entry. Run 1 for Qwen4 is

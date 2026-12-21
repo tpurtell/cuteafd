@@ -226,12 +226,6 @@ class Adapter:
     reference_bar = REFERENCE_BAR
     # Whole documents: linear attention over the whole record, the indexer's selection in query blocks (``_o_input``).
     whole_documents = True
-    # The matrices whose input a tensor-parallel split would divide: attention heads into ``o_proj``, the inner axis of
-    # every MLP and expert into ``down_proj`` (cuteafd-loader families/glm5_flash/core.rs ``split``: ``CoreSplit::Input``;
-    # the Spark expert worlds for the routed one). They keep the 128 rotation per shard, the MTP layer's included, whether
-    # or not the engine runs it. Every other input is whole on each GPU and rotates over its largest power of two: 4,096
-    # for the hidden width, 512 for ``q_b_proj`` (1,536).
-    split_inputs = (r".*\.self_attn\.o_proj", r".*\.mlp\.(shared_experts\.|experts\.\d+\.)?down_proj")
 
     @property
     def numeric_files(self):

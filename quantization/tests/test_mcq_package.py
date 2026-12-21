@@ -305,7 +305,7 @@ def test_writer_refuses_bytes_outside_the_plan(reference, snapshot, tmp_path, st
     with pytest.raises(ValueError, match="planned I16"):
         sink.core("layer-00", name, {8: dict(good[8], trellis=good[8]["trellis"][:1]), 6: good[6]}, {8: {}, 6: {}})
     with pytest.raises(ValueError, match="differ from the plan"):
-        sink.core("layer-00", name, {8: dict(good[8], fitq_srow=good[8]["svh"]), 6: good[6]}, {8: {}, 6: {}})
+        sink.core("layer-00", name, {8: dict(good[8], unexpected=good[8]["svh"]), 6: good[6]}, {8: {}, 6: {}})
     # The k_proj tensors lie after q_proj in the K8 file: writing them first is refused.
     with pytest.raises(ValueError, match="out of the planned order"):
         sink.core("layer-00", name.replace("q_proj", "k_proj"), good, {8: {}, 6: {}})
@@ -319,67 +319,13 @@ def test_writer_refuses_bytes_outside_the_plan(reference, snapshot, tmp_path, st
                       plan, adapter, tiny.Codebook("mul1"), directory=NAME, provenance={})
 
 
-class Fitq(tiny.Codebook):
-    """A codebook with its own code names, a marker that is not a multiplier and an extra tensor."""
-    extra_suffixes = ("fitq_srow",)
-
-    def code(self, bits):
-        return {4: "fitq_t4", 6: "fitq_q4k6", 8: "fitq_plain8"}[bits]
-
-    def marker(self, bits):
-        return "fitq", bits
-
-    def extra_specs(self, inputs, outputs, bits):
-        return {"fitq_srow": ("F32", [outputs])}
-
-
-def test_fitq_is_planned_from_the_registry_and_declared_as_the_mc_format_defines_it(snapshot, tmp_path):
+def test_exl3_writer_refuses_unregistered_codebooks_and_widths(snapshot, tmp_path):
     adapter = glm5_flash.Adapter(sourcing.SnapshotSource(snapshot), tiny.prompts())
-    module = Module("m", 128, 200, (4,), expert=True)
-    assert writer.packed_specs(Fitq("fitq"), module, 4) == {
-        "trellis": ("I16", [8, 16, 64]), "suh": ("F16", [1, 128]), "svh": ("F16", [2, 128]), "fitq": ("I32", []),
-        "fitq_srow": ("F32", [256])}
-    assert writer.codebook_fields(Fitq("fitq"), 6) == {"codebook": "fitq_q4k6"}
+    with pytest.raises(ValueError, match="unsupported EXL3 codebook"):
+        writer.Plan(adapter, encode.fork.codebook("fitq"))
+    with pytest.raises(ValueError, match="fitq2"):
+        cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "out", codebook="fitq"))
     assert writer.codebook_fields(tiny.Codebook("mcg"), 6) == {"mcg_multiplier": 0xCBAC1FED}
-    assert writer.required_features(Fitq("fitq")) == ["exl3-codebook-fitq"]
-    assert writer.required_features(tiny.Codebook("mul1")) == []
-    plan = writer.Plan(adapter, Fitq("fitq"))
-    name = "model.language_model.layers.4.mlp.experts.0.gate_proj"
-    assert plan.entries["shared", name + ".fitq_srow"].nbytes == 4 * 128
-    assert plan.total_bytes > writer.Plan(adapter, tiny.Codebook("mul1")).total_bytes
-    # The fork's FITQ plugin names its extra tensor without stating its geometry: the format defines it.
-    Plugin = type("Plugin", (tiny.Codebook,), dict(extra_suffixes=("fitq_srow",), code=Fitq.code, marker=Fitq.marker))
-    assert writer.packed_specs(Plugin("fitq"), module, 4) == writer.packed_specs(Fitq("fitq"), module, 4)
-    journal = journaling.Journal(tmp_path / "journal", tmp_path / "output", dict(test=1), journal_files(plan, "fitq"))
-    sink = writer.Writer(journal, plan, adapter, Fitq("fitq"), directory="fitq", provenance={})
-    # Metadata is built before the first byte; no weight file is written yet (only the package directory).
-    assert [path.relative_to(tmp_path / "output") for path in (tmp_path / "output").rglob("*")] == [Path("fitq")]
-    journal.close()
-    manifest = json.loads(sink._metadata[mc_package.mc_manifest.MANIFEST])
-    assert manifest["required_features"] == ["exl3-codebook-fitq"] and "exl3_codebook" not in manifest
-    for view in plan.views:
-        index, config_name, quantize, bits = VIEW_FILES[view]
-        config = json.loads(sink._metadata[config_name])
-        metadata = json.loads(sink._metadata[quantize])
-        for declaration in (config["quantization_config"], metadata):
-            assert declaration["codebook"] == "fitq" and "codebook_multiplier" not in declaration
-        storage = metadata["tensor_storage"]
-        expert = storage["model.language_model.layers.4.mlp.experts.0.gate_proj"]
-        assert expert["codebook"] == "fitq_t4" and "mcg_multiplier" not in expert and "mul1_multiplier" not in expert
-        assert set(expert["stored_tensors"]) == {f"model.language_model.layers.4.mlp.experts.0.gate_proj.{suffix}"
-                                                 for suffix in ("trellis", "suh", "svh", "fitq", "fitq_srow")}
-        core = [entry for name, entry in storage.items() if ".mlp.experts." not in name]
-        assert (view == "original") == (not core)
-        assert all(entry["codebook"] == {8: "fitq_plain8", 6: "fitq_q4k6"}[bits] for entry in core)
-    # A codebook geometry that disagrees with the format, or an extra tensor the format lacks, is refused.
-    wrong = Fitq("fitq")
-    wrong.extra_specs = lambda inputs, outputs, bits: {"fitq_srow": ("F16", [outputs])}
-    with pytest.raises(ValueError, match="differs from the MC format"):
-        writer.Plan(adapter, wrong)
-    unknown = Fitq("fitq")
-    unknown.extra_suffixes = ("fitq_srow", "fitq_scale2")
-    with pytest.raises(ValueError, match="not in the MC format"):
-        writer.Plan(adapter, unknown)
     with pytest.raises(ValueError, match="core widths"):
         writer.Plan(glm5_flash.Adapter(sourcing.SnapshotSource(snapshot), [], core_widths=(8, 5)), tiny.Codebook("mul1"))
 
@@ -617,11 +563,11 @@ def test_verify_fails_closed_on_changed_bytes(reference, snapshot, tmp_path, stu
 
 def test_a_mix_names_its_codebook_without_a_table_of_its_own_width(snapshot, tmp_path):
     """A table entry states a width of its own, which the mix's target would replace in the name and provenance."""
-    path = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output", codebook="fitq")
+    path = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output", codebook="mul1")
     text, mixed = path.read_text(), "expert_widths = [3, 4]\nexpert_target = 3.25\n"
     path.write_text(mixed + text)
-    assert cli.Recipe.load(path).variants() == [("fitq", 3.25)]
-    path.write_text(mixed + text.replace('codebooks = ["fitq"]', 'codebooks = [{codebook = "fitq", expert_bits = 4}]'))
+    assert cli.Recipe.load(path).variants() == [("mul1", 3.25)]
+    path.write_text(mixed + text.replace('codebooks = ["mul1"]', 'codebooks = [{codebook = "mul1", expert_bits = 4}]'))
     with pytest.raises(ValueError, match="named without a table of its own width"):
         cli.Recipe.load(path)
 
@@ -810,7 +756,7 @@ def test_a_probe_receipt_binds_recipe_contract_pins_corpus_code_and_card(referen
             (glm5_flash.Adapter, "pins", lambda self: dict(transformers=dict(revision="other"))),
             (journaling, "file_digest",
              lambda path: "0" * 32 if Path(path).name == "modeling_glm5_next.py" else digest(path)),
-            (journaling, "file_digest", lambda path: "0" * 32 if Path(path).name == "rotation.py" else digest(path)),
+            (journaling, "file_digest", lambda path: "0" * 32 if Path(path).name == "encode.py" else digest(path)),
             (cli.profiles, "limit_gpu", lambda device, share: dict(cap_bytes=1))):
         with monkeypatch.context() as patch:
             patch.setattr(target, name, value)
@@ -826,11 +772,11 @@ def test_a_probe_receipt_binds_recipe_contract_pins_corpus_code_and_card(referen
     # The pins are in the journal identity too: a resume across a Transformers change is refused.
     identity = json.loads((root / "journal/identity.json").read_text())["identity"]
     assert identity["recipe"]["pins"] == glm5_flash.Adapter(sourcing.SnapshotSource(snapshot), []).pins()
-    assert {"rotation.py", "glm5_flash.py", "modeling_glm5_next.py",
+    assert {"encode.py", "glm5_flash.py", "modeling_glm5_next.py",
             "configuration_glm5_next.py"} <= identity["numeric_files"].keys()
 
 
-def test_a_journal_of_other_rotation_rules_is_not_resumed(reference, snapshot, tmp_path, monkeypatch):
+def test_a_journal_of_other_encoding_rules_is_not_resumed(reference, snapshot, tmp_path, monkeypatch):
     root = tmp_path / "root"
     tiny.prepare(root, monkeypatch.setattr)
     monkeypatch.setattr(probe, "ROUNDS", 1)
@@ -838,20 +784,20 @@ def test_a_journal_of_other_rotation_rules_is_not_resumed(reference, snapshot, t
     recipe = cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output"))
     run = lambda: cli.run(recipe, root, device="cpu", layers=1, budgets=tiny.BUDGETS)
     create = journaling.numeric_identity
-    # A journal from before ``rotation.py`` was a numeric file, then one made with another ``rotation.py``.
+    # A journal from before ``encode.py`` was a numeric file, then one made with another ``encode.py``.
     with monkeypatch.context() as patch:
         patch.setattr(journaling, "numeric_identity", lambda *, numeric_files, **rest: create(
-            numeric_files=[path for path in numeric_files if Path(path).name != "rotation.py"], **rest))
+            numeric_files=[path for path in numeric_files if Path(path).name != "encode.py"], **rest))
         assert run()["status"] == "pilot"
     with pytest.raises(journaling.IdentityMismatch, match="a resume needs the same identity"):
         run()
-    other = tmp_path / "other/rotation.py"
+    other = tmp_path / "other/encode.py"
     other.parent.mkdir()
-    other.write_text(Path(cli.rotating.__file__).read_text().replace("MAX = 4096", "MAX = 2048"))
+    other.write_text(Path(encode.__file__).read_text() + "\n# changed encoder\n")
     shutil.rmtree(root / "journal")
     shutil.rmtree(tmp_path / "output")
     with monkeypatch.context() as patch:
-        patch.setattr(cli.rotating, "__file__", str(other))
+        patch.setattr(encode, "__file__", str(other))
         assert run()["status"] == "pilot"
     with pytest.raises(journaling.IdentityMismatch, match="a resume needs the same identity"):
         run()
@@ -931,19 +877,10 @@ def test_whole_documents_need_an_adapter_that_declares_them(tmp_path):
         cli.Recipe.load(recipe)
 
 
-@pytest.mark.parametrize("widths,names", [((3, 3.5), ["fitq_fq3", "fitq_q2k3p5", "fitq_t4"]), ((3, 4), ["fitq_fq3", "fitq_t4"])])
-def test_a_mix_records_both_codes_and_checks_each_width(widths, names):
-    """The record names each stored width's code, and the pinned fork's decoder decodes each width bit for bit as the
-    tool's 2.0 reference and the engine oracle's code values do."""
-    codec = encode.ForkCodec("fitq")
+@pytest.mark.parametrize("widths", [(3, 3.5), (3, 4)])
+def test_mixed_fitq2_widths_decode_independently(widths):
+    codec = encode.Fitq2Codec()
     reference = verify.engine_reference(codec.codebook)
-    stored = lambda *bits: SimpleNamespace(modules={str(i): SimpleNamespace(expert=True, bits=(b,)) for i, b in enumerate(bits)})
-    record = cli._code_record(codec, stored(*widths, 4))      # the drafter's experts at expert_bits
-    assert record == {"expert_code": [dict(name=name, beam=1024) for name in names]}
-    # Without experts at expert_bits (no drafter, or a pilot before it) the record names only the mix's widths.
-    alone = cli._code_record(codec, stored(*widths))
-    assert alone["expert_code"] == [dict(name=codec.codebook.code(bits), beam=1024) for bits in widths]
-    assert "expert_code" not in cli._code_record(codec, SimpleNamespace(modules={}))
     for bits in widths:
         raw = np.random.default_rng(35).integers(0, 256, 8 * int(32 * bits), dtype=np.uint8).tobytes()
         expected = reference.decode_tiles(raw, bits)

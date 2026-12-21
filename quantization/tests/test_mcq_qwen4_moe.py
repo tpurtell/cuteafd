@@ -179,13 +179,13 @@ else:
         finally:
             journal.close()
         verify._storage_records(sink.output, plan, codebook)
-        verify._rotation_records(sink.output, plan, codebook)
+        verify._core_widths(sink.output, plan)
         config = sink.output / "config.k6.json"
         document = json.loads(config.read_text())
         document["text_config"]["quantization_config"]["core_bits"] = 6.0
         config.write_text(json.dumps(document))
         with pytest.raises(ValueError, match="declares core_bits"):
-            verify._rotation_records(sink.output, plan, codebook)
+            verify._core_widths(sink.output, plan)
 
         for bits in (4, 4.5, 5, 5.5, 6.0, 8.0):
             recipe.write_text(valid.replace("[8, 6]", f"[{bits}]"))

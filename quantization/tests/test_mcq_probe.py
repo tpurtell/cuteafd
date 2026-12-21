@@ -23,7 +23,7 @@ def snapshot(tmp_path_factory):
 def prepared(snapshot, tmp_path, monkeypatch):
     root = tmp_path / "root"
     tiny.prepare(root, monkeypatch.setattr)
-    return cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output", codebook="fitq")), root
+    return cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output", codebook="mul1")), root
 
 
 def test_it_holds_the_full_input_bank_and_a_few_expert_groups_whatever_the_number_of_layers(prepared, monkeypatch):

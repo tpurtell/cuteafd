@@ -44,7 +44,7 @@ import _thread
 import time
 import tomllib
 
-from . import allocate, hub_lfs, naming, postpublish_inputs, profiles, publish as publishing, release, rotation as rotating, supervise
+from . import allocate, hub_lfs, naming, postpublish_inputs, profiles, publish as publishing, release, supervise
 from .mc_postpublish import package_fence
 
 RECIPE_KEYS = ("adapter", "source", "codebooks", "expert_bits", "core_widths", "panel_revision", "numerics", "output")
@@ -54,9 +54,6 @@ RECIPE_KEYS = ("adapter", "source", "codebooks", "expert_bits", "core_widths", "
 # It may also set ``long_context``: ``full`` (the default) calibrates on whole long documents, which the adapter must
 # declare it computes (``Adapter.whole_documents``); ``windowed`` (2,048-token windows) only reproduces an older quant
 # from its pinned recipe.
-# And ``rotation`` (#843): ``"128"`` (the default) or ``"wide"``, the Hadamard block widths of a codebook that states its
-# rotation per matrix (FITQ; ``rotation.py``). ``"wide"`` is part of the identity; a codebook whose layout implies
-# 128 x 128 (MCG, MUL1) cannot take it.
 # And ``expert_widths``, two widths of the codebook such as [3, 4] or [4, 4.5]: the routed-expert matrices of the one
 # package take them, chosen inside the pass (``allocate``). ``expert_target`` is the mean of every decoder layer, such as
 # 4.125, and must give each layer a whole number of matrices; without it, half of them take each width. A drafter's (MTP)
@@ -85,7 +82,6 @@ class Recipe:
     output: Path
     refit_scales: int = 0
     long_context: str = "full"
-    rotation: str = "128"
     expert_widths: tuple | None = None
     expert_target: int | float | None = None
     core_code: str | None = None
@@ -103,9 +99,8 @@ class Recipe:
         long_context = document.pop("long_context", "full")
         if long_context not in LONG_CONTEXT:
             raise ValueError(f"long_context is one of {', '.join(LONG_CONTEXT)}")
-        rotation = document.pop("rotation", "128")
-        if rotation not in rotating.MODES:
-            raise ValueError(f"rotation is one of {', '.join(rotating.MODES)}")
+        if document.pop("rotation", "128") != "128":
+            raise ValueError("MCQ requires rotation 128")
         unknown = sorted(set(document) - set(RECIPE_KEYS))
         if unknown:
             raise ValueError(f"unknown recipe key {', '.join(unknown)}: a recipe has exactly these keys: "
@@ -117,7 +112,7 @@ class Recipe:
         codebooks = document["codebooks"]
         # An entry is a codebook name (routed experts at ``expert_bits``) or a table
         # {codebook = NAME, expert_bits = K} for a package whose experts take another width.
-        # A width is an integer or a non-integer rate with whole int16 tiles (FITQp: 2.5).
+        # A width is an integer or a non-integer rate with whole int16 tiles (for example 2.5 bits).
         valid = isinstance(codebooks, list) and bool(codebooks) and all(
             (isinstance(entry, str) and entry) or (
                 isinstance(entry, dict) and entry.keys() == {"codebook", "expert_bits"}
@@ -130,8 +125,10 @@ class Recipe:
                 or not all(isinstance(document[key], str) and document[key]
                            for key in ("adapter", "source", "panel_revision", "output"))):
             raise ValueError("invalid recipe field types")
+        if any(name == "fitq" for name, _ in variants):
+            raise ValueError('use codebooks = ["fitq2"] with core_widths = [] for FITQ 2.0')
         check_core_widths(widths)
-        core_code = _core_code([name for name, _ in variants], core_code, widths, rotation, refit)
+        core_code = _core_code([name for name, _ in variants], core_code, widths, refit)
         allowed = {field.name for field in fields(NumericContract)}
         if not isinstance(numerics, dict) or not {"covariance", "host_class"} <= numerics.keys() <= allowed:
             raise ValueError(f"[numerics] pins covariance and host_class, and may pin {sorted(allowed)}")
@@ -161,7 +158,7 @@ class Recipe:
         return cls(document["adapter"], Path(document["source"]),
                    tuple(entry if isinstance(entry, str) else dict(entry) for entry in codebooks), bits, tuple(widths),
                    document["panel_revision"], dict(numerics), Path(document["output"]),
-                   refit, long_context, rotation, mix, target, core_code)
+                   refit, long_context, mix, target, core_code)
 
     def contract(self):
         from .calibrate import NumericContract
@@ -180,14 +177,13 @@ class Recipe:
                     core_widths=list(self.core_widths), panel_revision=self.panel_revision, activations=ACTIVATIONS,
                     long_context=self.long_context,
                     **({"refit_scales": self.refit_scales} if self.refit_scales else {}),
-                    **({"rotation": self.rotation} if self.rotation != "128" else {}),
                     **({"core_code": self.core_code} if self.core_code else {}),
                     **({"expert_widths": list(map(list, self.expert_widths)),
                         "expert_target": list(self.expert_target) if isinstance(self.expert_target, tuple)
                         else self.expert_target} if self.expert_widths else {}))
 
 
-def _core_code(codebooks, core_code, widths, rotation, refit):
+def _core_code(codebooks, core_code, widths, refit):
     """The recipe's FITQ 2.0 core code: ``fq6`` unless it names ``plain8``; None for a recipe without ``fitq2``."""
     from . import fitq2
     if fitq2.CODEBOOK not in codebooks:
@@ -196,7 +192,7 @@ def _core_code(codebooks, core_code, widths, rotation, refit):
         return None
     if set(codebooks) != {fitq2.CODEBOOK}:
         raise ValueError(f"a {fitq2.CODEBOOK} recipe names no other codebook: its core is quantized in the package")
-    if widths or rotation != rotating.NARROW.mode or refit:
+    if widths or refit:
         raise ValueError(f"a {fitq2.CODEBOOK} recipe keeps core_widths = [], rotation 128 and no refit_scales: the "
                          "core takes core_code, every rotation is 128 x 128 and FITQ always refits")
     core_code = fitq2.DEFAULT_CORE_CODE if core_code is None else core_code
@@ -255,7 +251,7 @@ def _variant(entry, bits):
 @dataclass(frozen=True)
 class Package:
     """One package of a pass: its codebook, routed-expert width, name, directory and receipt root, whether it is
-    the refitted one of a pair (``refit_scales``; None for a package that has no pair), its rotation policy and the
+    the refitted one of a pair (``refit_scales``; None for a package that has no pair), and the
     two widths of a mix."""
     codebook: str
     expert_bits: int
@@ -263,15 +259,13 @@ class Package:
     output: Path
     receipts: Path
     refit: bool | None = None
-    rotation: rotating.Rotation = rotating.NARROW
     widths: tuple | None = None
 
     def codec(self, refit_scales=0):
         from . import encode, fitq2
         if self.codebook == fitq2.CODEBOOK:
             return encode.Fitq2Codec()
-        return encode.ForkCodec(self.codebook, refit_scales=0 if self.refit is None else refit_scales,
-                                rotation=self.rotation)
+        return encode.ForkCodec(self.codebook, refit_scales=0 if self.refit is None else refit_scales)
 
     @property
     def repo(self):
@@ -279,13 +273,8 @@ class Package:
 
 
 def packages(recipe, source, root):
-    """The pass's packages, in recipe order: with ``refit_scales``, each without and then with the refit, except of a
-    codebook that always refits."""
-    from . import adapters, encode, fork
+    """The pass's packages, in recipe order, with both outputs for a refit recipe."""
     mc = bool(recipe.core_widths)
-    # Only a wide rotation reads the adapter's split inputs, which some adapters take from the checkpoint.
-    policy = rotating.NARROW if recipe.rotation == rotating.NARROW.mode else rotating.for_recipe(
-        recipe.rotation, adapters.load(recipe.adapter)(source, [], **_options(recipe)))
     rows = []
     if recipe.core_code is not None and recipe.expert_widths is not None:
         codebook = recipe.codebooks[0]
@@ -293,17 +282,14 @@ def packages(recipe, source, root):
             mixed = widths if len(widths) > 1 else None
             name = naming.package_name(source.repo, codebook, bits, mc=False, widths=mixed)
             rows.append(Package(codebook, bits, name, recipe.output / name, Path(root) / "packages" / name, None,
-                                policy, mixed))
+                                mixed))
         return rows
     for codebook, bits in recipe.variants():
-        if policy != rotating.NARROW and not fork.codebook(codebook).states_rotation:
-            raise ValueError(f"rotation = \"{recipe.rotation}\" needs a codebook that states its rotation; "
-                             f"{codebook} implies 128 x 128")
-        paired = recipe.refit_scales and not encode.always_refits(codebook)
-        for refit, widths in itertools.product((False, True) if paired else (None,), recipe.expert_widths or (None,)):
+        refits = (False, True) if recipe.refit_scales else (None,)
+        for refit, widths in itertools.product(refits, recipe.expert_widths or (None,)):
             name = naming.package_name(source.repo, codebook, bits, mc=mc, refit=bool(refit), widths=widths)
             rows.append(Package(codebook, bits, name, recipe.output / name, Path(root) / "packages" / name, refit,
-                                policy, widths))
+                                widths))
     return rows
 
 
@@ -428,13 +414,12 @@ def _planned(adapter_class, source, recipe, adapter, units, bits):
 
 
 def _plan(recipe, adapter, codebook, widths=None):
-    """The file plan at the recipe's rotation; a plain package exactly when the recipe asks for one. ``widths``: the
+    """The EXL3 file plan; a plain package exactly when the recipe asks for one. ``widths``: the
     package's, when it is a mix."""
     from . import writer
-    rotation = rotating.for_recipe(recipe.rotation, adapter) if codebook.states_rotation else rotating.NARROW
     mix = None if widths is None else allocate.Split(
         widths, recipe.expert_target, allocate.matrices(adapter), codebook)
-    plan = writer.Plan(adapter, codebook, rotation=rotation, mix=mix)
+    plan = writer.Plan(adapter, codebook, mix=mix)
     if plan.plain != (not recipe.core_widths):
         raise ValueError(f"core widths {list(recipe.core_widths)} but the adapter plans "
                          f"{'no' if plan.plain else 'a'} quantized core")
@@ -468,11 +453,12 @@ def _package_plans(recipe, adapter_class, source, adapter, units, rows, codecs):
 def _identity(recipe, root, source, adapter, **scope):
     """Everything that decides the numbers: source, corpus, recipe, contract, the fork and the
     adapter's vendor pins, and the numeric source files. ``scope`` adds a run's unit list."""
-    from . import calibrate, distortion, encode, fork, journal as journaling, predict
+    from . import calibrate, distortion, encode, fitq2, fork, journal as journaling, predict
     return journaling.numeric_identity(
         source=source.identity(), corpus=journaling.file_digest(Path(root) / "corpus/manifest.json"),
         recipe=dict(recipe.identity(), pins=adapter.pins(), **scope), fork_pin=fork.pin(),
-        numeric_files=[calibrate.__file__, encode.__file__, rotating.__file__, *adapter.numeric_files,
+        numeric_files=[calibrate.__file__, encode.__file__, *adapter.numeric_files,
+                       *([fitq2.__file__] if recipe.core_code is not None else []),
                        *([] if recipe.expert_widths is None else [allocate.__file__, predict.__file__])
                        + ([distortion.__file__, distortion.TABLE] if recipe.core_code is not None and recipe.expert_widths else [])],
         contract=recipe.contract().identity())
@@ -735,21 +721,6 @@ def _stop_overdue(journal, progress, late):
                                     "after the last sealed layer", overdue=late)
 
 
-def _stored_widths(plan):
-    """The widths the plan's routed experts are stored at (a drafter's experts too), as the writer records their codes."""
-    return tuple(sorted({bits for module in plan.modules.values() if module.expert for bits in module.bits}))
-
-
-def _code_record(codec, plan):
-    """What a FITQ package says about its routed experts' codes: name and encoder beam of each stored width."""
-    from .fork import fork_module
-    codebook, widths = codec.codebook, _stored_widths(plan)
-    if not isinstance(codebook, fork_module("exllamav3.modules.quant.exl3_lib.codebooks.fitq").FitqCodebook):
-        return {}                                                   # not FITQ, or a test's stand-in without an encoder
-    codes = [dict(name=codebook.code(bits), beam=codec.options["fitq_keep"]) for bits in widths]
-    return {"expert_code": codes[0] if len(codes) == 1 else codes} if codes else {}
-
-
 def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_memory, acquire):
     import torch
     from . import (adapters, calibrate, encode, fitq2, fitq2_verify, heldout, journal as journaling, reply_ref,
@@ -787,10 +758,7 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
         sinks = {row.name: writer.Writer(journal, plans[row.name], adapter,
                                          codecs[row.codebook].codebook, directory=row.name,
                                          provenance=dict(provenance, codebook=row.codebook, expert_bits=row.expert_bits,
-                                                         **_code_record(codecs[row.codebook], plans[row.name]),
-                                                         **({} if row.refit is None else {"scale_refit": row.refit}),
-                                                         **({k: v for k, v in codecs[row.codebook].options.items()
-                                                             if k == "fitq_keep"})))
+                                                         **({} if row.refit is None else {"scale_refit": row.refit})))
                  for row in rows}
     mix = next((split for split in splits.values() if split is not None), None)
     read_plan = [group for unit in adapter.units() if unit not in journal.sealed

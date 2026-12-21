@@ -99,21 +99,12 @@ def test_writer_can_emit_empty_required_features():
 
 @pytest.mark.parametrize(("features", "error"), [
     (None, "list of strings"), ("example-layout", "list of strings"),
-    ([1], "list of strings"), (["example-layout"], "unsupported MC feature 'example-layout'"),
+    ([1], "list of strings"), (["exl3-codebook-fitq"], "unsupported MC feature"), (["example-layout"], "unsupported MC feature 'example-layout'"),
 ])
 def test_writer_refuses_invalid_required_features(features, error):
     manifest = json.loads((FIXTURE / mc.MANIFEST).read_text())
     manifest["required_features"] = features
     with pytest.raises(ValueError, match=error):
-        mc.validate(manifest, FIXTURE)
-
-
-def test_fitq_packages_opt_in_by_feature_without_a_multiplier_declaration():
-    manifest = json.loads((FIXTURE / mc.MANIFEST).read_text())
-    manifest["required_features"] = [mc.FITQ_FEATURE]
-    assert mc.validate(manifest, FIXTURE) is manifest
-    manifest["exl3_codebook"] = {"name": "mul1", "multiplier": 0x83DCD12D}
-    with pytest.raises(ValueError, match="declares no MCG/MUL1 exl3_codebook"):
         mc.validate(manifest, FIXTURE)
 
 

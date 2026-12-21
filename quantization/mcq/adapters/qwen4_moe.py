@@ -486,12 +486,6 @@ class Adapter:
     reference_bar = REFERENCE_BAR
     # Whole documents: the indexer's top-2,048 selection over whole records, attention in query blocks (#836).
     whole_documents = True
-    # rotation = "wide" (#843) rotates every input over the hidden width, 2,048. The inputs a tensor-parallel layout
-    # splits across GPUs keep 128 per shard: the attention heads and linear-attention channels that enter the output
-    # projections (4,096), and the inner axis of the shared and the routed experts (512; the Spark TP2 / TP4 expert
-    # worlds split the routed one, docs/models/qwen4_moe.md).
-    split_inputs = (r".*\.self_attn\.o_proj", r".*\.linear_attn\.out_proj",
-                    r".*\.mlp\.(shared_expert|experts\.\d+)\.down_proj")
 
     @staticmethod
     def tokenizer(snapshot):

@@ -31,8 +31,8 @@ VISION = dict(model_type="glm5_next_vision", depth=2, hidden_size=32, intermedia
               rms_norm_eps=1e-5, swiglu_limit=10.0, attention_dropout=0.0, initializer_range=0.02)
 MULTIPLIERS = {"mcg": 0xCBAC1FED, "mul1": 0x83DCD12D}
 # The stand-in quantizer's rounding offset per codebook: each codebook's packed bytes differ.
-OFFSETS = {"mul1": 0.1, "mcg": -0.1, "fitq": 0.05}
-FITQ_CODES = {4: "fitq_t4", 6: "fitq_q4k6", 8: "fitq_plain8"}
+OFFSETS = {"mul1": 0.1, "mcg": -0.1}
+
 
 LAYERS, EXPERTS, WIDTH, VOCAB = 5, 32, 128, 64
 PROMPTS = [23, 9, 31, 17]
@@ -174,10 +174,7 @@ def prompts(counts=PROMPTS, seed=3):
 
 # A stand-in for the fork's quantizer in the EXL3 tensor geometry. The packed bytes depend on the
 # weight and on the raw Hessian, so a change in calibration rows, their order or count shows, and on
-# the codebook (``OFFSETS``). MCG and MUL1 store their multiplier; FITQ stores its width as its marker
-# and a per-row ``fitq_srow``, as the MC format defines them. ``refit_scales`` (not for FITQ, as in the fork) changes
-# only ``svh`` and lowers the reported error; ``plain_scales`` also returns the plain tensor and error fields, as the
-# fork does. FITQ's ``suh`` holds signs alone. ``CALLS`` counts the encodes.
+# the codebook (``OFFSETS``). MCG and MUL1 store a multiplier. Refit changes only svh.
 
 CALLS = collections.Counter()
 
@@ -185,12 +182,7 @@ CALLS = collections.Counter()
 def quantize_projection(weight, raw, *, bits, seed, sigma, device, codebook, refit_scales=0, plain_scales=False,
                         rotation=None, fitq_keep=None):
     CALLS[codebook, bits] += 1
-    if refit_scales and codebook == "fitq":
-        raise ValueError("FITQ always refits its row scales")
-    if (codebook == "fitq") != (rotation is not None):
-        raise ValueError("FITQ states its rotation; the other codebooks take none")
-    if (codebook == "fitq") != (fitq_keep is not None):
-        raise ValueError("FITQ states its beam; the other codebooks take none")
+    assert rotation is None and fitq_keep is None
     w = weight.float().cpu()
     outputs, inputs = w.shape
     stored, half = (outputs + 127) // 128 * 128, 2 ** (bits - 1)
@@ -207,13 +199,7 @@ def quantize_projection(weight, raw, *, bits, seed, sigma, device, codebook, ref
     svh[:outputs] = scale
     suh = torch.ones(inputs, dtype=torch.float16)
     packed = dict(trellis=trellis, suh=suh, svh=svh)
-    if codebook == "fitq":           # sign records carry the rotation block widths
-        packed.update(suh=suh.reshape(-1, rotation[0]), svh=svh.reshape(-1, rotation[1]))
-        packed["fitq"] = torch.tensor(bits, dtype=torch.int32)
-        packed["fitq_srow"] = torch.ones(stored, dtype=torch.float32)
-        packed["fitq_srow"][:outputs] = w.abs().mean(dim=1).float()
-    else:
-        packed[codebook] = torch.tensor(MULTIPLIERS[codebook], dtype=torch.uint32).view(torch.int32)
+    packed[codebook] = torch.tensor(MULTIPLIERS[codebook], dtype=torch.uint32).view(torch.int32)
     metrics = {"hessian_weighted_relative_error": 1e-4 / bits}
     if refit_scales:
         if plain_scales:
@@ -239,25 +225,21 @@ def reconstruct(packed, shape, *, device="cpu", dtype=torch.bfloat16, codebook="
 
 
 class Codebook:
-    """What the writer and the codec ask of a registry entry: MCG and MUL1 with their multiplier
-    marker, FITQ with its own code names, its width marker and its extra tensor."""
+    """The MCG and MUL1 multiplier registry."""
     extra_suffixes = ()
 
     def __init__(self, name):
         self.name = name
         self.marker_suffix = None if name == "3inst" else name
-        self.states_rotation = name == "fitq"
-        if name == "fitq" and not type(self).extra_suffixes:
-            self.extra_suffixes = ("fitq_srow",)
 
     def supports(self, bits):
         return bits in (4, 6, 8)
 
     def code(self, bits):
-        return FITQ_CODES[bits] if self.name == "fitq" else self.name
+        return self.name
 
     def marker(self, bits):
-        return (self.name, bits) if self.name == "fitq" else (self.name, MULTIPLIERS[self.name])
+        return (self.name, MULTIPLIERS[self.name])
 
 
 def install(set_attribute=setattr):

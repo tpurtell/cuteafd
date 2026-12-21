@@ -1,13 +1,12 @@
 """One pass, several codebooks: package names, the recipe's codebook list and the CLI end to end
 on the small GLM Flash snapshot (CPU).
 
-Calibration runs on the original model's activations, so one pass with the codebooks MCG, MUL1
-and FITQ writes three complete MC packages, each exactly the package a single-codebook run of
+Calibration runs on the original model's activations, so one pass with the codebooks MCG and MUL1
+writes two complete MC packages, each exactly the package a single-codebook run of
 that codebook writes: byte for byte, except the metadata that names the recipe's codebook list
 (its provenance, and the manifest digests of those files), which is compared structurally.
 """
 import collections
-import csv
 import json
 import os
 from pathlib import Path
@@ -28,31 +27,23 @@ import mcq_glm5_flash_tiny as tiny
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/lib"))
 from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
 
-CODEBOOKS = ("mcg", "mul1", "fitq")
-NAMES = {"mcg": "glm5-flash-tiny-MCG-K4-MC", "mul1": "glm5-flash-tiny-MUL1-K4-MC", "fitq": "glm5-flash-tiny-FITQp-K4-MC"}
+CODEBOOKS = ("mcg", "mul1")
+NAMES = {"mcg": "glm5-flash-tiny-MCG-K4-MC", "mul1": "glm5-flash-tiny-MUL1-K4-MC"}
 SIDECAR = mc_package.mc_manifest.REPLY_REF_FILE
 # The metadata files whose bytes carry the recipe's codebook list (provenance) or digests of those.
 PROVENANCE_FILES = {"cuteafd-mc.json", "quantize_config.json", "quantize_config.k8.json", "quantize_config.k6.json"}
 TOOL_COMMIT = "c0ffee" + "0" * 34
 
 
-def beam(codebook):
-    """What only a FITQ package's provenance says besides: the beam of its encodes."""
-    return {"fitq_keep": 1024} if codebook == "fitq" else {}
-
-
 # Package and repository names.
 
 @pytest.mark.parametrize("repo,codebook,bits,mc,name", [
     ("zai-org/GLM-5.3-Flash-BF16", "mcg", 4, True, "GLM-5.3-Flash-MCG-K4-MC"),
-    ("Qwen/Qwen4-35B-A3B", "fitq", 4, True, "Qwen4-35B-A3B-FITQp-K4-MC"),
     ("inclusionAI/Ling-3.2-flash", "mul1", 4, False, "Ling-3.2-flash-MUL1-K4"),
     ("org/Model-bf16", "mul1", 3, False, "Model-MUL1-K3"),            # the suffix in any case
     ("Model-BF16", "mcg", 8, True, "Model-MCG-K8-MC"),                # a bare name
     ("org/Model-BF16-Base", "mcg", 4, True, "Model-BF16-Base-MCG-K4-MC"),   # only a trailing suffix
     ("org/Model-BF16-BF16", "mcg", 4, False, "Model-BF16-MCG-K4"),    # and only once
-    ("test/glm5-flash-tiny", "fitq", 4, True, NAMES["fitq"]),
-    ("org/Model", "fitq", 2.5, True, "Model-FITQp-K2P5-MC"),          # FITQp at 2.5 bits (fq2p5)
 ])
 def test_package_names_put_the_codebook_where_exl3_was(repo, codebook, bits, mc, name):
     assert naming.package_name(repo, codebook, bits, mc=mc) == name
@@ -61,8 +52,8 @@ def test_package_names_put_the_codebook_where_exl3_was(repo, codebook, bits, mc,
 
 def test_a_mix_names_both_widths_and_the_mean():
     for widths, mean, tag in (((3, 4), 3.25, "K3-4M3P25"), ((3, 3.5), 3.25, "K3-3P5M3P25"), ((3, 5), 4, "K3-5M4")):
-        name = naming.package_name("zai-org/GLM-5.3-Flash-BF16", "fitq", mean, mc=True, widths=widths)
-        assert name == f"GLM-5.3-Flash-FITQp-{tag}-MC"
+        name = naming.package_name("zai-org/GLM-5.3-Flash-BF16", "mul1", mean, mc=True, widths=widths)
+        assert name == f"GLM-5.3-Flash-MUL1-{tag}-MC"
 
 
 @pytest.mark.parametrize("mc,name", [(True, "Qwen4-35B-A3B-MUL1-K2-REFIT-MC"), (False, "Qwen4-35B-A3B-MUL1-K2-REFIT")])
@@ -81,7 +72,7 @@ def test_package_names_refuse_an_invalid_codebook(codebook):
 def test_package_names_refuse_an_invalid_width(bits):
     # A name states a positive integer or a non-integer number: a width like 2.5, or the mean of two widths.
     with pytest.raises(ValueError, match="invalid codebook"):
-        naming.package_name("org/Model", "fitq", bits, mc=True)
+        naming.package_name("org/Model", "mul1", bits, mc=True)
 
 
 def test_width_tags_spell_a_non_integer_rate_with_p():
@@ -128,7 +119,7 @@ def test_the_recipe_lists_its_codebooks(snapshot, tmp_path):
         (codebook, NAMES[codebook], tmp_path / "output" / NAMES[codebook], tmp_path / "root/packages" / NAMES[codebook],
          f"wrldsuksgo2mars/{NAMES[codebook]}") for codebook in CODEBOOKS]
     text = path.read_text()
-    line = 'codebooks = ["mcg", "mul1", "fitq"]\n'
+    line = 'codebooks = ["mcg", "mul1"]\n'
     assert line in text
     for replacement, message in (('codebooks = []\n', "invalid recipe field types"),
                                  ('codebooks = "mul1"\n', "invalid recipe field types"),
@@ -148,7 +139,7 @@ def test_the_recipe_lists_its_codebooks(snapshot, tmp_path):
         cli.packages(cli.Recipe.load(path), sourcing.SnapshotSource(snapshot), tmp_path / "root")
 
 
-# One pass, three packages, through the CLI functions.
+# One pass, two packages, through the CLI functions.
 
 def complete(base, snapshot, codebooks, workers, refit_scales=0, *, fast_probe=False):
     """A complete run: (recipe, root, output parent, result, the tool record it ran under). The probe's encodes are made
@@ -171,23 +162,20 @@ def complete(base, snapshot, codebooks, workers, refit_scales=0, *, fast_probe=F
 
 
 @pytest.fixture(scope="module")
-def triple_with_calls(snapshot, tmp_path_factory):
-    run = complete(tmp_path_factory.mktemp("triple"), snapshot, CODEBOOKS, workers=2, fast_probe=True)
+def joint_run_with_calls(snapshot, tmp_path_factory):
+    run = complete(tmp_path_factory.mktemp("joint_run"), snapshot, CODEBOOKS, workers=2, fast_probe=True)
     return run, collections.Counter(tiny.CALLS)
 
 
 @pytest.fixture(scope="module")
-def triple(triple_with_calls):
-    return triple_with_calls[0]
+def joint_run(joint_run_with_calls):
+    return joint_run_with_calls[0]
 
 
 @pytest.fixture(scope="module")
 def singles(snapshot, tmp_path_factory):
-    """Representative single-codebook runs for standard parity checks (mul1 + fitq, keeping FITQ frontier
-    evidence, refit, and rotation byte parity gated; all-3-codebook parity including mcg + multi-package
-    SIGKILL subprocess restart live in ``test_mcq_codebooks_dev.py``)."""
     return {codebook: complete(tmp_path_factory.mktemp(codebook), snapshot, (codebook,), workers=1, fast_probe=True)
-            for codebook in ("mul1", "fitq")}
+            for codebook in CODEBOOKS}
 
 
 def files(directory):
@@ -205,8 +193,8 @@ def stored_bytes(directory, plan, entry):
         return file.read(entry.nbytes)
 
 
-def test_one_pass_writes_one_named_package_per_codebook(triple, snapshot):
-    recipe, root, output, result, tool = triple
+def test_one_pass_writes_one_named_package_per_codebook(joint_run, snapshot):
+    recipe, root, output, result, tool = joint_run
     assert result["status"] == "complete" and result["output"] == str(output)
     assert list(result["packages"]) == [NAMES[codebook] for codebook in CODEBOOKS]      # recipe order
     assert sorted(path.name for path in output.iterdir()) == sorted(NAMES.values())
@@ -234,14 +222,14 @@ def test_one_pass_writes_one_named_package_per_codebook(triple, snapshot):
         directory = output / NAMES[codebook]
         for name in ("original", "k8-compact", "k6-compact"):
             metadata = json.loads((directory / mc_package.mc_manifest.FILES[name][2]).read_text())
-            assert metadata["meta"]["provenance"] == dict(provenance, codebook=codebook, expert_bits=4, **beam(codebook))
+            assert metadata["meta"]["provenance"] == dict(provenance, codebook=codebook, expert_bits=4)
 
 
-def test_every_package_is_a_complete_valid_mc_package(triple, snapshot):
-    recipe, root, output, result, _ = triple
+def test_every_package_is_a_complete_valid_mc_package(joint_run, snapshot):
+    recipe, root, output, result, _ = joint_run
     multipliers = dict(mcg=0xCBAC1FED, mul1=0x83DCD12D)
     # MCG is the format's default codebook: a view declares only another one, and MUL1's multiplier.
-    declared = dict(mcg={}, mul1=dict(codebook="mul1", codebook_multiplier=0x83DCD12D), fitq=dict(codebook="fitq"))
+    declared = dict(mcg={}, mul1=dict(codebook="mul1", codebook_multiplier=0x83DCD12D))
     for codebook in CODEBOOKS:
         directory = output / NAMES[codebook]
         adapter, plan = plan_of(snapshot, codebook)
@@ -251,11 +239,8 @@ def test_every_package_is_a_complete_valid_mc_package(triple, snapshot):
         manifest = json.loads((directory / "cuteafd-mc.json").read_text())
         assert mc_package.mc_manifest.validate(manifest, directory) == manifest
         assert manifest["source"] == dict(repo="test/glm5-flash-tiny", revision=snapshot.name)
-        if codebook == "fitq":
-            assert manifest["required_features"] == ["exl3-codebook-fitq"] and "exl3_codebook" not in manifest
-        else:
-            assert manifest["exl3_codebook"] == dict(name=codebook, multiplier=multipliers[codebook])
-            assert "required_features" not in manifest
+        assert manifest["exl3_codebook"] == dict(name=codebook, multiplier=multipliers[codebook])
+        assert "required_features" not in manifest
         assert file_layout.require_snapshot_layout(directory)["stacks"] == [
             "experts", "k6-compact", "k8-compact", "native", "original"]
         for view in plan.views:
@@ -271,8 +256,7 @@ def test_every_package_is_a_complete_valid_mc_package(triple, snapshot):
             expert = storage["model.language_model.layers.4.mlp.experts.0.gate_proj"]
             assert {key: expert[key] for key in ("codebook", "mcg_multiplier", "mul1_multiplier")
                     if key in expert} == dict(mcg=dict(mcg_multiplier=0xCBAC1FED),
-                                              mul1=dict(mul1_multiplier=0x83DCD12D),
-                                              fitq=dict(codebook="fitq_t4"))[codebook]
+                                              mul1=dict(mul1_multiplier=0x83DCD12D))[codebook]
             assert json.loads((directory / index).read_text())["weight_map"] == plan.weight_map(view)
         # Every header, index, marker and native byte against the plan and the source.
         checked = verify.package(adapter, plan, tiny.Codebook(codebook), directory, exhaustive=True)
@@ -282,18 +266,18 @@ def test_every_package_is_a_complete_valid_mc_package(triple, snapshot):
     assert sidecars == {(root / "reply-ref/output" / SIDECAR).read_bytes()}
 
 
-def test_native_bytes_are_shared_and_packed_bytes_differ(triple, snapshot):
-    _, _, output, _, _ = triple
+def test_native_bytes_are_shared_and_packed_bytes_differ(joint_run, snapshot):
+    _, _, output, _, _ = joint_run
     plans = {codebook: plan_of(snapshot, codebook) for codebook in CODEBOOKS}
     adapter = plans["mul1"][0]
     native = {codebook: {name: stored_bytes(output / NAMES[codebook], plan, entry)
                          for (kind, name), entry in plan.entries.items()
                          if kind == "original" or name in plan.native}
               for codebook, (_, plan) in plans.items()}
-    assert native["mcg"].keys() == native["mul1"].keys() == native["fitq"].keys()
+    assert native["mcg"].keys() == native["mul1"].keys()
     assert native["mul1"].keys() == {name for name in adapter.inventory if adapter.role(name) != "expert"}
     for name in native["mul1"]:
-        assert native["mcg"][name] == native["mul1"][name] == native["fitq"][name]
+        assert native["mcg"][name] == native["mul1"][name]
     # And they are the source's bytes.
     for name, data in native["mul1"].items():
         extent = adapter.inventory[name]
@@ -306,16 +290,16 @@ def test_native_bytes_are_shared_and_packed_bytes_differ(triple, snapshot):
             kind = writer.packed_kind(module, bits)
             trellis = {stored_bytes(output / NAMES[codebook], plan, plan.entries[kind, module.name + ".trellis"])
                        for codebook, (_, plan) in plans.items()}
-            assert len(trellis) == 3, (module.name, bits)
+            assert len(trellis) == len(CODEBOOKS), (module.name, bits)
             for codebook, (_, plan) in plans.items():
                 suffixes = {name.removeprefix(module.name + ".") for entry_kind, name in plan.entries
                             if entry_kind == kind and name.startswith(module.name + ".")}
-                assert suffixes == {"trellis", "suh", "svh", codebook, *(["fitq_srow"] if codebook == "fitq" else [])}
+                assert suffixes == {"trellis", "suh", "svh", codebook}
     for stack in ("experts", "k8-compact", "k6-compact"):
         data = {codebook: b"".join((output / NAMES[codebook] / name).read_bytes()
                                    for name in plan.files if plan.stacks[name] == stack)
                 for codebook, (_, plan) in plans.items()}
-        assert len(set(data.values())) == 3
+        assert len(set(data.values())) == len(CODEBOOKS)
 
 
 def normalized(document, *, files=()):
@@ -333,26 +317,8 @@ def normalized(document, *, files=()):
     return document
 
 
-def test_every_fitq_matrix_stores_signs_alone_and_the_errors_name_no_input_scales(triple, snapshot):
-    """FITQ has no input-channel scales: every ``suh`` of the package, core and routed experts, is +-1, and the
-    per-module errors carry no input-scale field."""
-    _, _, output, _, _ = triple
-    _, plan = plan_of(snapshot, "fitq")
-    seen = collections.Counter()
-    for entry in plan.entries.values():
-        module, suffix = entry.name.rsplit(".", 1)
-        if suffix != "suh" or module not in plan.modules:
-            continue
-        values = np.frombuffer(stored_bytes(output / NAMES["fitq"], plan, entry), dtype="<f2")
-        assert (np.abs(values) == 1).all(), entry.name
-        seen[plan.modules[module].expert] += 1
-    assert seen[False] and seen[True]
-    with (output / NAMES["fitq"] / "per-module-errors.csv").open(newline="") as file:
-        assert not any("input_scale" in field for field in csv.DictReader(file).fieldnames)
-
-
 def test_a_recipe_that_still_sets_input_scales_is_refused_as_an_unknown_key(tmp_path, snapshot):
-    path = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output", codebook="fitq")
+    path = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output", codebook="mul1")
     recipe = cli.Recipe.load(path)
     assert "input_scales" not in recipe.identity() and not hasattr(recipe, "input_scales")
     base = path.read_text()
@@ -362,9 +328,9 @@ def test_a_recipe_that_still_sets_input_scales_is_refused_as_an_unknown_key(tmp_
             cli.Recipe.load(path)
 
 
-def test_each_package_is_what_a_single_codebook_run_writes(triple, singles):
-    _, triple_root, output, _, _ = triple
-    joint = {path.stem: json.loads(path.read_text()) for path in (triple_root / "journal/layers").iterdir()}
+def test_each_package_is_what_a_single_codebook_run_writes(joint_run, singles):
+    _, joint_run_root, output, _, _ = joint_run
+    joint = {path.stem: json.loads(path.read_text()) for path in (joint_run_root / "journal/layers").iterdir()}
     for codebook in singles:
         _, root, single_output, result, _ = singles[codebook]
         assert list(result["packages"]) == [NAMES[codebook]]
@@ -375,21 +341,20 @@ def test_each_package_is_what_a_single_codebook_run_writes(triple, singles):
         assert differing <= PROVENANCE_FILES and not any(name.endswith(".safetensors") for name in differing)
         assert {"per-module-errors.csv", "config.json", "model.safetensors.index.json"} <= ours.keys() - differing
         single_provenance = json.loads((root / "run.json").read_text())["provenance"]
-        joint_provenance = json.loads((triple_root / "run.json").read_text())["provenance"]
+        joint_provenance = json.loads((joint_run_root / "run.json").read_text())["provenance"]
         assert single_provenance["recipe"]["codebooks"] == [codebook]
         assert joint_provenance["recipe"]["codebooks"] == list(CODEBOOKS)
         for name in PROVENANCE_FILES:
             single, both = json.loads(ours[name]), json.loads(theirs[name])
             if name != "cuteafd-mc.json":
-                assert single["meta"]["provenance"] == dict(single_provenance, codebook=codebook, expert_bits=4, **beam(codebook))
-                assert both["meta"]["provenance"] == dict(joint_provenance, codebook=codebook, expert_bits=4, **beam(codebook))
+                assert single["meta"]["provenance"] == dict(single_provenance, codebook=codebook, expert_bits=4)
+                assert both["meta"]["provenance"] == dict(joint_provenance, codebook=codebook, expert_bits=4)
             assert normalized(single, files=differing) == normalized(both, files=differing), name
-        # One calibration: the same Hessians and routes; this codebook's encodes alone. The boundaries agree where
-        # both runs replay the held-out records, which only a FITQ run does.
+        # One calibration: the same Hessians and routes; this codebook's encodes alone.
         for path in sorted((root / "journal/layers").iterdir()):
             layer = json.loads(path.read_text())["evidence"]
             other = joint[path.stem]["evidence"]
-            for key in ("hessians", "routes", "route_rows", *(["frontier"] if codebook == "fitq" else [])):
+            for key in ("hessians", "routes", "route_rows"):
                 assert layer.get(key) == other.get(key), (path.stem, key)
             assert layer["modules"] == {key: value for key, value in other["modules"].items()
                                         if key.startswith(codebook + ":")}
@@ -407,18 +372,14 @@ class Decode(tiny.Codebook):
         return torch.from_numpy(tiles.transpose(1, 0, 2).reshape(16, 128).astype(dtype))
 
 
-def test_verify_checks_the_package_its_codebook_names(triple, singles, monkeypatch, capsys):
-    recipe, root, output, _, _ = triple
+def test_verify_checks_the_package_its_codebook_names(joint_run, singles, monkeypatch, capsys):
+    recipe, root, output, _, _ = joint_run
     tiny.prepare(root, monkeypatch.setattr)
     monkeypatch.setattr(encode.fork, "codebook", Decode)
     for codebook in (None, "mul2", "MUL1", ""):
         with pytest.raises(ValueError, match="name one of the recipe's packages with --codebook"):
             cli.verify(recipe, root, device="cpu", codebook=codebook)
     assert not (root / "packages").exists() and not (root / "verification.json").exists()
-    # An MC FITQ package's K8 core holds plain8 as int16 tiles; FITQ 2.0 stores plain8 as raw [N, K] bytes, so no
-    # golden decode accepts it.
-    with pytest.raises(ValueError, match="FITQ 2.0 plain8 is raw row-major uint8"):
-        cli.verify(recipe, root, device="cpu", codebook="fitq")
     for codebook in ("mcg", "mul1"):
         report = cli.verify(recipe, root, device="cpu", codebook=codebook)
         assert report["status"] == "loader-pending" and report["codebook"] == codebook
@@ -444,7 +405,7 @@ def test_verify_checks_the_package_its_codebook_names(triple, singles, monkeypat
     assert cli.verify(single_recipe, single_root, device="cpu", codebook="mul1")["codebook"] == "mul1"
 
 
-# Three-codebook SIGKILL subprocess restart moved to ``test_mcq_codebooks_dev.py`` (standard tier covers
+# Multi-codebook SIGKILL subprocess restart moved to ``test_mcq_codebooks_dev.py`` (standard tier covers
 # multi-codebook SIGKILL restart in ``test_mcq_determinism.py`` and writer SIGKILL restart in ``test_mcq_package.py``).
 
 
@@ -562,28 +523,27 @@ def test_verify_takes_a_package_name_when_a_codebook_has_two(widths, monkeypatch
         assert json.loads((root / "packages" / name / "verification.json").read_text()) == report
 
 
-# The scale refit (#780): one pass writes every MCG and MUL1 package without and with the refit, from the same encodes,
-# and the FITQ package, whose encode always refits, once.
+# The scale refit (#780): one pass writes every MCG and MUL1 package without and with the refit, from the same encodes.
 
 REFIT = {codebook: NAMES[codebook].replace("-K4-MC", "-K4-REFIT-MC") for codebook in ("mcg", "mul1")}
 
 
 @pytest.fixture(scope="module")
-def refitted(snapshot, triple_with_calls, tmp_path_factory):
-    """The three codebooks with the refit on, beside the already-built ``triple`` pass with it off."""
+def refitted(snapshot, joint_run_with_calls, tmp_path_factory):
+    """Both codebooks with the refit on, beside the already-built ``joint_run`` pass with it off."""
     run = complete(tmp_path_factory.mktemp("refit2"), snapshot, CODEBOOKS, workers=2,
                    refit_scales=2, fast_probe=True)
-    return {0: triple_with_calls, 2: (run, collections.Counter(tiny.CALLS))}
+    return {0: joint_run_with_calls, 2: (run, collections.Counter(tiny.CALLS))}
 
 
 def test_the_recipe_writes_each_package_without_and_with_the_refit(snapshot, tmp_path):
-    path = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output", codebooks=["mcg", "fitq"],
+    path = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output", codebooks=["mcg", "mul1"],
                              refit_scales=3)
     recipe = cli.Recipe.load(path)
     rows = cli.packages(recipe, sourcing.SnapshotSource(snapshot), tmp_path / "root")
     assert [(row.codebook, row.name, row.refit, cli._output_key(recipe, row)) for row in rows] == [
         ("mcg", NAMES["mcg"], False, "mcg"), ("mcg", REFIT["mcg"], True, "mcg-refit"),
-        ("fitq", NAMES["fitq"], None, "fitq")]
+        ("mul1", NAMES["mul1"], False, "mul1"), ("mul1", REFIT["mul1"], True, "mul1-refit")]
     assert recipe.identity()["refit_scales"] == 3
     path.write_text(path.read_text().replace("refit_scales = 3\n", ""))
     assert [row.refit for row in cli.packages(cli.Recipe.load(path), sourcing.SnapshotSource(snapshot),
@@ -603,10 +563,6 @@ def test_one_encode_writes_the_package_without_and_with_the_refit(refitted, snap
         assert plain.keys() == off.keys()
         differing = {name for name in plain if plain[name] != off[name]}
         assert differing <= PROVENANCE_FILES and "per-module-errors.csv" not in differing
-        if codebook not in REFIT:
-            metadata = json.loads((output / NAMES[codebook] / mc_package.mc_manifest.FILES["original"][2]).read_text())
-            assert metadata["meta"]["provenance"] == dict(run["provenance"], codebook=codebook, expert_bits=4, **beam(codebook))
-            continue
         # With the refit: the same codes and every other byte; only the refitted scale tensors differ.
         adapter, plan = plan_of(snapshot, codebook)
         refit_dir, plain_dir = output / REFIT[codebook], output / NAMES[codebook]

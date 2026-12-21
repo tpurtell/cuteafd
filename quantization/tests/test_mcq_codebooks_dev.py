@@ -1,4 +1,4 @@
-"""Dev-tier multi-codebook MCQ stress tests (all-3 single-vs-triple parity + 3-package SIGKILL subprocess restart).
+"""Dev-tier multi-codebook MCQ stress tests (single-vs-joint parity + two-package SIGKILL subprocess restart).
 
 Excluded from standard/full ``cpu-gate`` runs; invoke explicitly via:
   scripts/dev/cpu-gate --task <name> --dev quantization/tests/test_mcq_codebooks_dev.py
@@ -21,7 +21,6 @@ from test_mcq_codebooks import (
     NAMES,
     PROVENANCE_FILES,
     TOOL_COMMIT,
-    beam,
     complete,
     files,
     normalized,
@@ -37,8 +36,8 @@ def snapshot(tmp_path_factory):
 
 
 @pytest.fixture(scope="module")
-def triple(snapshot, tmp_path_factory):
-    return complete(tmp_path_factory.mktemp("triple-dev"), snapshot, CODEBOOKS, workers=2)
+def joint_run(snapshot, tmp_path_factory):
+    return complete(tmp_path_factory.mktemp("joint_run-dev"), snapshot, CODEBOOKS, workers=2)
 
 
 @pytest.fixture(scope="module")
@@ -47,9 +46,9 @@ def all_singles(snapshot, tmp_path_factory):
             for codebook in CODEBOOKS}
 
 
-def test_every_codebook_package_matches_its_single_codebook_run(triple, all_singles):
-    _, triple_root, output, _, _ = triple
-    joint = {path.stem: json.loads(path.read_text()) for path in (triple_root / "journal/layers").iterdir()}
+def test_every_codebook_package_matches_its_single_codebook_run(joint_run, all_singles):
+    _, joint_run_root, output, _, _ = joint_run
+    joint = {path.stem: json.loads(path.read_text()) for path in (joint_run_root / "journal/layers").iterdir()}
     for codebook in CODEBOOKS:
         _, root, single_output, result, _ = all_singles[codebook]
         assert list(result["packages"]) == [NAMES[codebook]]
@@ -59,27 +58,27 @@ def test_every_codebook_package_matches_its_single_codebook_run(triple, all_sing
         assert differing <= PROVENANCE_FILES and not any(name.endswith(".safetensors") for name in differing)
         assert {"per-module-errors.csv", "config.json", "model.safetensors.index.json"} <= ours.keys() - differing
         single_provenance = json.loads((root / "run.json").read_text())["provenance"]
-        joint_provenance = json.loads((triple_root / "run.json").read_text())["provenance"]
+        joint_provenance = json.loads((joint_run_root / "run.json").read_text())["provenance"]
         assert single_provenance["recipe"]["codebooks"] == [codebook]
         assert joint_provenance["recipe"]["codebooks"] == list(CODEBOOKS)
         for name in PROVENANCE_FILES:
             single, both = json.loads(ours[name]), json.loads(theirs[name])
             if name != "cuteafd-mc.json":
-                assert single["meta"]["provenance"] == dict(single_provenance, codebook=codebook, expert_bits=4, **beam(codebook))
-                assert both["meta"]["provenance"] == dict(joint_provenance, codebook=codebook, expert_bits=4, **beam(codebook))
+                assert single["meta"]["provenance"] == dict(single_provenance, codebook=codebook, expert_bits=4)
+                assert both["meta"]["provenance"] == dict(joint_provenance, codebook=codebook, expert_bits=4)
             assert normalized(single, files=differing) == normalized(both, files=differing), name
         for path in sorted((root / "journal/layers").iterdir()):
             layer = json.loads(path.read_text())["evidence"]
             other = joint[path.stem]["evidence"]
-            for key in ("hessians", "routes", "route_rows", *(["frontier"] if codebook == "fitq" else [])):
+            for key in ("hessians", "routes", "route_rows"):
                 assert layer.get(key) == other.get(key), (path.stem, key)
             assert layer["modules"] == {key: value for key, value in other["modules"].items()
                                         if key.startswith(codebook + ":")}
             assert all(key.startswith(codebook + ":") for key in layer["modules"])
 
 
-def test_kill_mid_layer_then_restart_writes_all_three_packages_byte_identically(triple, snapshot, tmp_path):
-    _, reference_root, reference_output, _, _ = triple
+def test_kill_mid_layer_then_restart_writes_both_packages_byte_identically(joint_run, snapshot, tmp_path):
+    _, reference_root, reference_output, _, _ = joint_run
     recipe = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output", codebooks=list(CODEBOOKS))
     command = [sys.executable, str(Path(tiny.__file__)), "--recipe", str(recipe), "--root", str(tmp_path / "root"),
                "--workers", "3"]

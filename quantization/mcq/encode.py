@@ -27,7 +27,7 @@ from typing import Any, Protocol
 import numpy
 import torch
 
-from . import fork, profiles, rotation as rotating
+from . import fork, profiles
 
 # Held-out NMSE bars per width. They catch a broken encode; they are not quality gates: quant quality is
 # the engine's fidelity verdict. K3 and K2 are about 2x the worst held-out error the Qwen4-35B-A3B pilot
@@ -83,11 +83,6 @@ def package_record(record, scales):
     return plain
 
 
-def always_refits(codebook):
-    """FITQ's encode ends with the refit of its row scales; the other codebooks refit only on ``refit_scales``."""
-    return codebook == "fitq"
-
-
 # FITQ's beam at every width. Twice as wide costs 70% more time at 2 and 3 bits for 0.6 to 0.7% less error. ``fitq_plain8`` has none.
 FITQ_BEAM = 1024
 # Thread name -> what it is encoding now, for the report of a stalled run.
@@ -138,66 +133,40 @@ def overdue():
 
 
 class ForkCodec:
-    """Any registered EXL3 codebook (``mcg``, ``mul1``, ``fitq``) through the pinned fork.
+    """MCG and MUL1 through the pinned fork. Refits share one encode with the plain package."""
 
-    The marker, the code name for a width and any extra tensors come from the registry entry. With ``refit_scales``
-    (rounds of the fork's scale refit once the codes are fixed) every encode also returns the plain scales, so that one
-    encode writes the package with the refit and the one without it (``package_tensors``). FITQ always refits its row
-    scales and takes no rounds (``always_refits``): it has one package. Its ``suh`` holds the input signs alone in every
-    matrix (FITQ has no input-channel scales), the same for every routed expert of a layer.
-
-    A codebook that states its rotation (``states_rotation``: FITQ) encodes each projection at the block widths the
-    pass's ``rotation`` policy gives it (``rotation.py``, by name and geometry); the others take none.
-    """
-
-    def __init__(self, name, *, seed=SEED, sigma=SIGMA, refit_scales=0, rotation=rotating.NARROW):
+    def __init__(self, name, *, seed=SEED, sigma=SIGMA, refit_scales=0):
+        if name == "fitq":
+            raise ValueError("FITQ 2.0 uses Fitq2Codec")
         self.name, self.seed, self.sigma = name, seed, sigma
         self.codebook = fork.codebook(name)
         self.options = {"refit_scales": refit_scales, "plain_scales": True} if refit_scales else {}
-        if self.codebook.marker_suffix == "fitq":
-            self.options["fitq_keep"] = FITQ_BEAM
-        if refit_scales and always_refits(name):
-            raise ValueError(f"codebook {name} always refits its scales and takes no refit_scales")
-        if rotation != rotating.NARROW and not self.codebook.states_rotation:
-            raise ValueError(f"codebook {name} stores no rotation record: its layout implies 128 x 128")
-        self.rotation = rotation
 
     def supports(self, bits):
         return bool(self.codebook.supports(bits))
 
     def widths(self, name, weight):
-        """The (input, output) rotation block widths of the projection ``name`` (native [out, in]), or None for a
-        codebook whose layout implies them."""
-        if not self.codebook.states_rotation:
-            return None
-        if name is None and self.rotation.split_inputs:
-            raise ValueError("a rotation policy with split inputs needs the projection's name")
-        outputs, inputs = weight.shape
-        return self.rotation("" if name is None else name, inputs, (outputs + 127) // 128 * 128)
+        """The fork infers the EXL3 rotation from its codebook."""
+        return None
 
     def encode(self, weight, raw, bits, device, *, name=None):
         with _open_encode([name], bits):
             packed, metrics, evidence = fork.fork_module("utils.glm5_core").quantize_projection(
                 weight, raw, bits=bits, seed=self.seed, sigma=self.sigma, device=str(device), codebook=self.name,
-                rotation=self.widths(name, weight), **self.options)
+                rotation=None, **self.options)
         return packed, self._record(metrics, evidence, bits)
 
     def encode_many(self, items, bits, device, *, names=None):
         """The fork's ``quantize_projections``: bit-identical to ``encode`` in order; a codebook with a
-        batched quantizer runs each chunk of same-shape projections in lockstep. One call takes one set of
-        arguments, so its projections (``names``, aligned with ``items``) must share their rotation widths."""
+        batched quantizer runs each chunk of same-shape projections in lockstep."""
         items = list(items)
         if names is not None and len(names) != len(items):
             raise ValueError(f"{len(names)} names for {len(items)} projections")
-        widths = {self.widths(None if names is None else names[index], weight)
-                  for index, (weight, _) in enumerate(items)}
-        if len(widths) > 1:
-            raise ValueError(f"one batched encode takes one rotation, not {sorted(widths)}")
         kind = (self.name, self.options.get("refit_scales", 0), tuple(sorted({tuple(weight.shape) for weight, _ in items})))
         with _open_encode(names or [], bits, batch=len(items), kind=kind):
             results = fork.fork_module("utils.glm5_core").quantize_projections(
                 items, bits=bits, seed=self.seed, sigma=self.sigma, device=str(device), codebook=self.name,
-                rotation=next(iter(widths), None), max_batch=EXPERT_BATCH, **self.options)
+                rotation=None, max_batch=EXPERT_BATCH, **self.options)
             return [(packed, self._record(metrics, evidence, bits)) for packed, metrics, evidence in results]
 
     def _record(self, metrics, evidence, bits):
@@ -236,7 +205,6 @@ class Fitq2Codec:
         self.seed, self.sigma = seed, sigma
         self.codebook = fork.codebook(self.fork_codebook)
         self.options = {"fitq_keep": FITQ_BEAM}
-        self.rotation = rotating.NARROW
         self._widths = {**{row["bits"]: name for name, row in fitq2.CODES.items()},
                         fitq2.CORE_CODES["plain8"]: "plain8"}
         self._groups = {}
@@ -264,7 +232,8 @@ class Fitq2Codec:
         return self._widths[bits]
 
     def widths(self, name, weight):
-        return (rotating.BASE, rotating.BASE)
+        from .fitq2 import ROTATION
+        return (ROTATION, ROTATION)
 
     def _spec(self, weight, raw, bits, name):
         # A matrix outside the bound plans (the layer probe's, beyond a pilot) writes nothing: its own name serves.
@@ -417,10 +386,6 @@ def _on_stream(device, ready, function, *arguments):
         stream.synchronize()
 
 
-# Relative encode cost per weight, for scheduling only: FITQ's beam search outweighs the trellis encoders.
-_COST = {"fitq": 3.0}
-
-
 class CoreEncodes:
     """Every encode of a unit's core captures, started together.
 
@@ -475,8 +440,8 @@ class CoreEncodes:
             self.jobs = self._out = None       # no result is wanted: drop the Hessians
 
     def _cost(self, job):
-        _, (_, weight, _, _, codec, _) = self.jobs[job]
-        return weight.numel() * _COST.get(codec.name, 1.0)
+        _, (_, weight, _, _, _, _) = self.jobs[job]
+        return weight.numel()
 
     def _lane(self, lane, ready):
         for job in lane:

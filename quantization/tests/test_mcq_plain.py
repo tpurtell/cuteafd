@@ -343,6 +343,10 @@ def test_discovery_fails_closed(made, tmp_path):
          "disagree at native_quantization_config"),
         (lambda p: edit(p, "config.json", lambda d: d["quantization_config"].update(core_bits=8)),
          "declares no core width"),
+        (lambda p: edit(p, "config.json", lambda d: d["quantization_config"].update(codebook="fitq")),
+         "unsupported EXL3 codebook"),
+        (lambda p: edit(p, "quantize_config.json", lambda d: d.update(codebook="fitq")),
+         "unsupported EXL3 codebook"),
         (lambda p: rewrite(p, add={routed + ".weight_scale_inv":
                                    (weights, *source_raw(adapter, routed + ".weight_scale_inv"))}),
          "quantized modules keep native tensors"),

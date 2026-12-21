@@ -36,8 +36,7 @@ from pathlib import Path
 import shlex
 import subprocess
 
-from . import file_layout, source as sourcing
-from . import rotation as rotating
+from . import file_layout, mc_package, source as sourcing
 from .adapters import Module
 from .writer import DTYPE_CODES, PLAIN_CONFIG, PLAIN_INDEX, PLAIN_QUANTIZE, PLAIN_STORAGE, plain_metadata, storage_entry
 
@@ -105,6 +104,9 @@ def discover(root):
     if declaration.get("quant_method") != "exl3" or declaration.get("per_module_metadata") != PLAIN_STORAGE:
         raise ValueError(f"config.json does not declare EXL3 with {PLAIN_STORAGE}")
     quantize = json.loads((root / PLAIN_QUANTIZE).read_text())
+    for config_entry in (declaration, quantize):
+        if config_entry.get("codebook", "mcg") not in mc_package.CODEBOOK_MULTIPLIERS:
+            raise ValueError("unsupported EXL3 codebook in plain package")
     if "core_bits" in declaration or "core_bits" in quantize:
         raise ValueError("a plain package declares no core width")
     if declaration.get("native_quantization_config") != quantize.get("native_quantization_config"):
@@ -206,7 +208,7 @@ def loader_view(entry):
     return view
 
 
-def writer_agreement(discovered, document, codebook, view_config=lambda config: config, *, rotation=rotating.NARROW):
+def writer_agreement(discovered, document, codebook, view_config=lambda config: config):
     """The plain writer's metadata for the discovered inventory against the package's own.
 
     ``document`` is the source ``config.json``; ``codebook`` the registry
@@ -220,7 +222,7 @@ def writer_agreement(discovered, document, codebook, view_config=lambda config: 
     for name, entry in discovered.storage.items():
         module = Module(name, entry["in_features"], entry["out_features"], (entry["bits_per_weight"],), expert=True)
         modules[name] = module
-        storage[name] = storage_entry(codebook, module, entry["bits_per_weight"], rotation)
+        storage[name] = storage_entry(codebook, module, entry["bits_per_weight"])
         if loader_view(storage[name]) != loader_view(entry):
             raise ValueError(f"{name}: the writer's storage record {loader_view(storage[name])} differs from "
                              f"the package's {loader_view(entry)}")

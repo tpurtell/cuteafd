@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mcq import calibrate, encode, fork
 import mcq_synthetic as synthetic
 
-MARKERS = {"mcg": None, "mul1": (".mul1", 0x83DCD12D), "fitq": (".fitq", 6)}
+MARKERS = {"mcg": None, "mul1": (".mul1", 0x83DCD12D)}
 
 
 def raw_bytes(tensor):
@@ -40,13 +40,10 @@ def stub_fork(monkeypatch, errors=None):
     calls = []
 
     def quantize_projection(weight, raw, *, bits, seed, sigma, device, codebook, rotation=None, fitq_keep=None):
-        assert (rotation is not None) == (codebook == "fitq")      # FITQ states its rotation, the others take none
-        assert fitq_keep == (1024 if codebook == "fitq" else None)                         # and one beam at every width
+        assert rotation is None and fitq_keep is None
         calls.append((bits, seed, sigma, device, codebook, id(raw)))
         packed = dict(trellis=(weight.float() * bits).to(torch.int16), svh=raw["H"].diagonal().to(torch.float16),
                       suh=torch.ones(weight.shape[1]))
-        if codebook == "fitq":
-            packed["fitq_srow"] = weight.float().abs().amax(dim=1)
         return packed, {"hessian_weighted_relative_error": (errors or {}).get(bits, 1e-5)}, {"rows": raw["count"]}
 
     def quantize_projections(items, *, bits, seed, sigma, device, codebook, max_batch, **extra):
@@ -64,8 +61,7 @@ def stub_fork(monkeypatch, errors=None):
     monkeypatch.setattr(fork, "fork_module", lambda name: modules[name])
     monkeypatch.setattr(fork, "codebook", lambda name: SimpleNamespace(
         name=name, supports=lambda bits: bits in (4, 6, 8), code=lambda bits: f"{name}_t{bits}",
-        marker=lambda bits: MARKERS[name], marker_suffix=MARKERS[name] and MARKERS[name][0].removeprefix("."),
-        states_rotation=name == "fitq"))
+        marker=lambda bits: MARKERS[name], marker_suffix=MARKERS[name] and MARKERS[name][0].removeprefix(".")))
     return calls
 
 
@@ -84,7 +80,7 @@ def legacy_mul1_encode(name, weight, raw, widths):
     return SimpleNamespace(packed=packed_by_width, metrics=records)
 
 
-@pytest.mark.parametrize("name", ["mcg", "mul1", "fitq"])
+@pytest.mark.parametrize("name", ["mcg", "mul1"])
 def test_fork_codec_is_generic_over_registered_codebooks(monkeypatch, name):
     calls = stub_fork(monkeypatch)
     codec = encode.ForkCodec(name)
@@ -93,7 +89,7 @@ def test_fork_codec_is_generic_over_registered_codebooks(monkeypatch, name):
     result = encode.encode_capture({"m": weight}, raw, "cpu", codecs=(codec,))[name]["m"]
     assert [call[:5] for call in calls] == [(8, 787, .025, "cpu", name), (6, 787, .025, "cpu", name)]  # one encode each
     assert {call[5] for call in calls} == {id(raw)}                  # both widths from one Hessian
-    assert ("fitq_srow" in result.packed[8]) == (name == "fitq")     # extra tensors pass through untouched
+
     record = result.metrics[6]
     assert (record["codebook"], record["code"], record["bits"], record["module"]) == (name, f"{name}_t6", 6, "m")
     assert record.get("marker") == (None if MARKERS[name] is None else {MARKERS[name][0][1:]: MARKERS[name][1]})
@@ -115,31 +111,21 @@ def test_the_scale_refit_reaches_the_fork_only_when_it_is_on(monkeypatch):
         codec.encode(torch.zeros(1), {}, 4, "cpu")
         codec.encode_many([(torch.zeros(1), {})], 4, "cpu")
     assert seen == [(None, None)] * 4 + [(4, True)] * 2       # with the refit, the plain scales too
-    with pytest.raises(ValueError, match="always refits its scales"):
-        encode.ForkCodec("fitq", refit_scales=4)
-
-
-def test_fitq_core_and_routed_experts_pass_the_fork_no_input_scale_option(monkeypatch):
-    """FITQ stores signs alone everywhere: the codec hands the fork its beam and rotation, nothing else."""
-    calls = stub_fork(monkeypatch)
-    encode.ForkCodec("fitq").encode_many([(torch.ones(8, 128), raw_hessian(128))], 4, "cpu")
-    assert calls[0] == ("many", 1, encode.EXPERT_BATCH, ("fitq_keep", 1024), ("rotation", (128, 128)))
-    encoded = encode.encode_capture({"q": torch.ones(8, 128)}, raw_hessian(128), "cpu", codecs=(encode.ForkCodec("fitq"),))
-    assert len(calls) == 4 and all(bool((encoded["fitq"]["q"].packed[bits]["suh"] == 1).all()) for bits in (8, 6))
-    assert not any("input_scale" in key for bits in (8, 6) for key in encoded["fitq"]["q"].metrics[bits])
+    with pytest.raises(ValueError, match="Fitq2Codec"):
+        encode.ForkCodec("fitq")
 
 
 def test_one_hessian_feeds_every_codebook_module_and_width(monkeypatch):
     calls = stub_fork(monkeypatch)
-    codecs = tuple(encode.ForkCodec(name) for name in ("mcg", "mul1", "fitq"))
+    codecs = tuple(encode.ForkCodec(name) for name in ("mcg", "mul1"))
     g = torch.Generator().manual_seed(3)
     modules = {name: torch.randn(8, 128, generator=g).to(torch.bfloat16) for name in ("q", "k")}
     raw = raw_hessian(128)
     result = encode.encode_capture(modules, raw, "cpu", codecs=codecs, parallel=False)
-    assert [call[4] for call in calls] == ["mcg"] * 4 + ["mul1"] * 4 + ["fitq"] * 4
-    assert [call[0] for call in calls] == [8, 6] * 6 and {call[5] for call in calls} == {id(raw)}
+    assert [call[4] for call in calls] == ["mcg"] * 4 + ["mul1"] * 4
+    assert [call[0] for call in calls] == [8, 6] * 4 and {call[5] for call in calls} == {id(raw)}
     assert {codebook: {name: sorted(entry.packed) for name, entry in rows.items()}
-            for codebook, rows in result.items()} == {name: dict(q=[6, 8], k=[6, 8]) for name in ("mcg", "mul1", "fitq")}
+            for codebook, rows in result.items()} == {name: dict(q=[6, 8], k=[6, 8]) for name in ("mcg", "mul1")}
     # Each codebook's result is the one it gets alone.
     for codec in codecs:
         alone = encode.encode_capture(modules, raw, "cpu", codecs=(codec,), parallel=False)[codec.name]

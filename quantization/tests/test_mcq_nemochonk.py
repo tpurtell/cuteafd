@@ -16,7 +16,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mcq import adapters, calibrate, cli, encode, naming, probe, profiles, rotation, source as sourcing, verify, writer
+from mcq import adapters, calibrate, cli, encode, naming, probe, profiles, source as sourcing, verify, writer
 from mcq.adapters import _template, load, nemochonk
 import mcq_glm5_flash_tiny as glm_tiny
 import mcq_nemochonk_tiny as tiny
@@ -81,19 +81,6 @@ def test_units_kinds_roles_and_modules_follow_params(adapter):
     assert {name for name, unit in owners.items() if unit == "head"} == {
         "wide_residual_readout.read_logit", "norm.weight", "output.weight"}
     assert adapter.tokens("layer-02") == sum(tiny.PROMPTS) and adapter.tokens("layer-05") == sum(tiny.PROMPTS) - 4
-
-
-def test_wide_rotation_keeps_128_on_every_split_input_and_widens_the_dsa_output(adapter):
-    wide = rotation.for_recipe("wide", adapter)
-    widths = {m.name: wide.module(m) for unit in UNITS for m in adapter.modules(unit)}
-    for name in ("layers.0.attention.wo", "layers.5.attention.wo", "layers.1.ffn.ffn.w2", "layers.3.shared_experts.w2",
-                 "layers.3.experts.5.w2", "mtp_layers.0.shared_experts.w2", "mtp_layers.0.experts.5.w2"):
-        assert widths[name] == (128, 128), name
-    # Whole on one GPU: the DSA and MTP head outputs (256 here) widen; the hidden width is 128 in this snapshot.
-    assert widths["layers.3.attention.wo"] == widths["mtp_layers.0.attention.wo"] == (256, 128)
-    assert widths["layers.3.attention.wq"] == (128, 128)
-    # Without the checkpoint the class keeps every ``wo`` at 128.
-    assert rotation.for_recipe("wide", nemochonk.Adapter)("layers.3.attention.wo", 256, 128) == (128, 128)
 
 
 def test_read_plan_reads_every_tensor_once_and_the_embedding_again_for_the_mtp_input(adapter):
@@ -530,167 +517,6 @@ def test_the_raw_text_rows_are_the_panel_packer_s_over_tekken(tmp_path):
         panel_corpus.EXL3_STANDARD_CONTRACT, "tekken.json", 1, 2)
     articles = [row for row in rows if row["kind"] == "article"]
     assert articles[0]["input_ids"][0] == 1 and articles[1]["input_ids"][0] != 1     # BOS on even rows only
-
-
-def test_a_mixed_package_gives_the_mtp_experts_the_layers_share_from_their_own_hessians(adapter, snapshot, tmp_path,
-                                                                                         monkeypatch):
-    """Contract test for FITQ at 2.5 and 3.5 bits, mean 2.75: every routed layer and the MTP block raise a quarter of
-    their matrices, each chosen from its own predicted errors (real Cholesky predictor + stubbed codec so CPU gate stays
-    fast; full real-FITQ CPU quantization lives in ``test_mcq_nemochonk_dev.py``); ``original`` keeps the MTP experts'
-    MXFP4 source. The core is K6 only: FITQ 2.0 stores plain8 as raw ``[N, K]`` bytes, which no MC view holds."""
-    import numpy as np
-    from mcq import reply_ref
-
-    real_fitq = encode.fork.codebook("fitq")
-    fitq_mod = encode.fork.fork_module("exllamav3.modules.quant.exl3_lib.fitq")
-    quantize_mod = encode.fork.fork_module("exllamav3.modules.quant.exl3_lib.quantize")
-    core_mod = encode.fork.fork_module("utils.glm5_core")
-    recon_mod = encode.fork.fork_module("utils.kimi_k3_core_format")
-
-    class HostStream:
-        def wait_stream(self, other):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *error):
-            pass
-
-    seen_bits = set()
-
-    def stub_quantize(weight, raw, *, bits, seed, sigma, device, codebook, refit_scales=0, plain_scales=False,
-                      rotation=None, fitq_keep=None):
-        assert codebook == "fitq" and rotation is not None and fitq_keep is not None
-        seen_bits.add(bits)
-        w = weight.float().cpu()
-        outputs, inputs = w.shape
-        stored = (outputs + 127) // 128 * 128
-        tile_width = real_fitq.tile_width(bits)
-        int_bits = int(bits)
-        half = 2 ** (int_bits - 1)
-        scale = (w.abs().amax(dim=1).clamp_min(1e-4) / max(half - 1, 1))
-        diagonal = raw["H"].diagonal().cpu()
-        offset = 0.05 * torch.tanh(diagonal / diagonal.mean().clamp_min(1e-8))
-        q = torch.round(w / scale[:, None] + offset).clamp(-half, half - 1)
-        codes = torch.zeros((stored, inputs), dtype=torch.uint8)
-        codes[:outputs] = (q + half).to(torch.uint8)
-        planes = np.unpackbits(codes.numpy()[..., None], axis=-1)[..., 8 - int_bits:]
-        packed_int = torch.from_numpy(np.packbits(planes.reshape(-1)).view("<i2").copy()).reshape(
-            inputs // 16, stored // 16, int_bits * 16)
-        trellis = torch.zeros((inputs // 16, stored // 16, tile_width), dtype=torch.int16)
-        trellis[..., :int_bits * 16] = packed_int
-        suh = torch.ones(inputs, dtype=torch.float16)
-        svh = torch.zeros(stored, dtype=torch.float16)
-        svh[:outputs] = 1.0
-        srow = torch.full((stored,), max(float(fitq_mod.SCALE_FLOOR), 1e-4), dtype=torch.float32)
-        srow[:outputs] = scale.float().clamp_min(fitq_mod.FP32_NORMAL_MIN)
-        packed = {
-            "trellis": trellis,
-            "suh": suh.reshape(-1, rotation[0]),
-            "svh": svh.reshape(-1, rotation[1]),
-            **real_fitq.marker_tensors(bits),
-            "fitq_srow": srow,
-        }
-        evidence = recon_mod.validate_core_tensors(packed, (outputs, inputs), codebook=codebook)
-        validated_code = fitq_mod.validate_fitq_tensors(packed, declared=real_fitq.code(bits), rotation=rotation)
-        assert validated_code.name == real_fitq.code(bits)
-        evidence["hessian_rows"] = raw["count"]
-        return packed, {"hessian_weighted_relative_error": 1e-4 / bits}, evidence
-
-    def stub_quantize_many(items, *, bits, seed, sigma, device, codebook, max_batch, **options):
-        return [stub_quantize(weight, raw, bits=bits, seed=seed, sigma=sigma, device=device, codebook=codebook,
-                              **options) for weight, raw in items]
-
-    def stub_reconstruct(packed, shape, *, device="cpu", dtype=torch.bfloat16, codebook="fitq"):
-        recon_mod.validate_core_tensors(packed, shape, codebook=codebook)
-        trellis = packed["trellis"].cpu()
-        svh = packed["svh"].cpu().flatten().float()
-        srow = packed["fitq_srow"].cpu().float()
-        int_bits = trellis.shape[-1] // 16
-        inputs, stored = trellis.shape[0] * 16, trellis.shape[1] * 16
-        planes = np.unpackbits(trellis[..., :int_bits * 16].contiguous().numpy().view(np.uint8)).reshape(
-            stored, inputs, int_bits)
-        codes = torch.from_numpy((planes * (1 << np.arange(int_bits - 1, -1, -1))).sum(-1).astype(np.int32))
-        values = (codes - 2 ** (int_bits - 1)).float() * (srow * svh)[:, None]
-        return values[:shape[0]].to(device=device, dtype=dtype)
-
-    # Lock the stub's tensor keys, dtypes, shapes, marker, code id, and metadata contract directly to the
-    # REAL FITQ encoder on one 128x128 tile per recipe width so any FITQ format/codebook drift fails immediately.
-    contract_widths = (2.5, 3.5, 6)
-    expected_keys = {"trellis", "suh", "svh", real_fitq.marker_suffix, *real_fitq.extra_suffixes}
-    probe_weight = torch.randn((128, 128), generator=torch.Generator().manual_seed(7), dtype=torch.bfloat16) * 0.1
-    probe_hessian = {"H": torch.eye(128, dtype=torch.float32) * 16.0, "count": 16, "finalized": False}
-    with monkeypatch.context() as real_patch:
-        real_patch.setattr(quantize_mod, "get_quant_stream", lambda device: HostStream())
-        real_patch.setattr(quantize_mod, "quant_stream_scope", lambda device: contextlib.nullcontext(HostStream()))
-        real_patch.setattr(torch.cuda, "current_stream", lambda device=None: HostStream())
-        real_patch.setattr(torch.cuda, "stream", lambda stream: stream)
-        for bits in contract_widths:
-            real_packed, real_metrics, real_ev = core_mod.quantize_projection(
-                probe_weight, probe_hessian, bits=bits, seed=7, sigma=0.025, device="cpu", codebook="fitq",
-                rotation=(128, 128), fitq_keep=1,
-            )
-            stub_packed, stub_metrics, stub_ev = stub_quantize(
-                probe_weight, probe_hessian, bits=bits, seed=7, sigma=0.025, device="cpu", codebook="fitq",
-                rotation=(128, 128), fitq_keep=1,
-            )
-            assert set(real_packed) == set(stub_packed) == expected_keys, bits
-            assert {k: (v.dtype, tuple(v.shape)) for k, v in stub_packed.items()} == {
-                k: (v.dtype, tuple(v.shape)) for k, v in real_packed.items()
-            }, bits
-            marker_key = real_fitq.marker_suffix
-            assert torch.equal(stub_packed[marker_key], real_packed[marker_key]), bits
-            assert int(real_packed[marker_key].item()) == real_fitq.marker(bits)[1], bits
-            assert fitq_mod.validate_fitq_tensors(real_packed, rotation=(128, 128)).name == real_fitq.code(bits), bits
-            assert {k: stub_ev[k] for k in ("native_shape", "stored_shape", "bits", "output_padding", "rotation",
-                                            "hessian_rows")} == {
-                k: real_ev[k] for k in ("native_shape", "stored_shape", "bits", "output_padding", "rotation",
-                                        "hessian_rows")
-            }, bits
-            assert "hessian_weighted_relative_error" in real_metrics and "hessian_weighted_relative_error" in stub_metrics
-            reconstructed = recon_mod.reconstruct_core_projection(
-                real_packed, (128, 128), device="cpu", dtype=torch.bfloat16, codebook="fitq",
-            )
-            assert reconstructed.shape == (128, 128) and reconstructed.dtype == torch.bfloat16
-    seen_bits.clear()
-
-    for bits, bar in encode.ERROR_BARS.items():
-        monkeypatch.setitem(encode.ERROR_BARS, bits, 4 * bar)
-    monkeypatch.setattr(core_mod, "quantize_projection", stub_quantize)
-    monkeypatch.setattr(core_mod, "quantize_projections", stub_quantize_many)
-    monkeypatch.setattr(recon_mod, "reconstruct_core_projection", stub_reconstruct)
-    monkeypatch.setattr(cli, "_records", tiny.records)
-    monkeypatch.setattr(cli, "_probe", lambda *arguments: None)
-    monkeypatch.setattr(reply_ref, "producer_commit", lambda commit=None: commit or "0" * 40)
-    root, output = tmp_path / "root", tmp_path / "output"
-    (root / "corpus").mkdir(parents=True)
-    (root / "corpus/manifest.json").write_text(json.dumps(tiny.MANIFEST, sort_keys=True))
-    path = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, output, codebook="fitq", rotation="wide")
-    path.write_text('expert_widths = [2.5, 3.5]\nexpert_target = 2.75\n'
-                    + path.read_text().replace("core_widths = [8, 6]", "core_widths = [6]"))
-    recipe = cli.Recipe.load(path)
-    result = cli.run(recipe, root, device="cpu", workers=2, budgets=tiny.BUDGETS)
-    assert seen_bits <= set(contract_widths), f"stub encoded unchecked width(s): {seen_bits - set(contract_widths)}"
-    (package,) = [Path(package["output"]) for package in result["packages"].values()]
-    storage = json.loads((package / "quantize_config.k6.json").read_text())["tensor_storage"]
-    evidence = {row["unit"]: row["evidence"] for row in
-                (json.loads(path.read_text()) for path in (root / "journal/layers").iterdir())}
-    for unit in ("layer-02", "layer-03", "layer-05"):
-        bits = {module.name: storage[module.name]["bits_per_weight"] for module in adapter.modules(unit) if module.expert}
-        assert len(bits) == 2 * tiny.EXPERTS and list(bits.values()).count(3.5) == 2 * tiny.EXPERTS // 4, unit
-        assert set(bits.values()) == {2.5, 3.5}, unit
-        for module_name, width in bits.items():
-            assert storage[module_name]["codebook"] == real_fitq.code(width), (module_name, width)
-        predicted = evidence[unit]["predicted_errors"]
-        assert {name.split(":", 1)[-1] for name in predicted} >= bits.keys(), unit
-    original = json.loads((package / "model.safetensors.index.json").read_text())["weight_map"]
-    assert "mtp_layers.0.experts.3.w1.weight" in original and "mtp_layers.0.experts.3.w1.weight_scale" in original
-    assert "mtp_layers.0.experts.3.w1.trellis" not in original
-    original_storage = json.loads((package / "quantize_config.json").read_text())["tensor_storage"]
-    assert not any(name.startswith("mtp_layers.0.experts.") for name in original_storage)
-    report = cli.verify(recipe, root, device="cpu")
-    assert report["status"] == "loader-pending"
 
 
 def test_fitq2_record_layer_matches_sublayer_map_on_tiny_nano_and_flash(adapter, tmp_path):

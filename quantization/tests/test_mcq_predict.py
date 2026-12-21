@@ -7,7 +7,7 @@ import pytest
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from mcq import encode, fork, predict, rotation
+from mcq import encode, fork, predict
 
 
 def problem(seed, inputs=256, outputs=128):
@@ -24,7 +24,7 @@ def noise_error(codec, weight, raw, size, draws=24):
     core = fork.fork_module("utils.glm5_core")
     q = fork.fork_module("exllamav3.modules.quant.exl3_lib.quantize")
     working, owned, args, *_ = core._projection_inputs(
-        weight, raw, bits=4, seed=codec.seed, sigma=codec.sigma, device="cpu", codebook=codec.name, apply_out_scales=None,
+        weight, raw, bits=4, seed=codec.seed, sigma=codec.sigma, device="cpu", codebook=getattr(codec, "fork_codebook", codec.name), apply_out_scales=None,
         fitq_keep=None, rotation=codec.widths("experts.0.up_proj", weight))
     if codec.codebook.marker_suffix == "fitq":
         f = fork.fork_module("exllamav3.modules.quant.exl3_lib.fitq")
@@ -53,11 +53,10 @@ def noise_error(codec, weight, raw, size, draws=24):
     return total / draws / float((native * (H @ native)).sum())
 
 
-@pytest.mark.parametrize("name, mode", [("mul1", "128"), ("mcg", "128"), ("fitq", "128"), ("fitq", "wide")])
-def test_the_prediction_is_the_error_of_noise_through_the_factor(name, mode):
-    codec = encode.ForkCodec(name, rotation=rotation.Rotation(mode))
-    assert codec.widths("experts.0.up_proj", torch.empty(128, 256)) == (
-        None if name != "fitq" else (256, 128) if mode == "wide" else (128, 128))
+@pytest.mark.parametrize("name", ["mul1", "mcg", "fitq2"])
+def test_the_prediction_is_the_error_of_noise_through_the_factor(name):
+    codec = encode.Fitq2Codec() if name == "fitq2" else encode.ForkCodec(name)
+    assert codec.widths("experts.0.up_proj", torch.empty(128, 256)) == ((128, 128) if name == "fitq2" else None)
     found = []
     for seed in range(3):
         weight, raw = problem(seed)
@@ -68,15 +67,6 @@ def test_the_prediction_is_the_error_of_noise_through_the_factor(name, mode):
         found.append(noise_error(codec, weight, raw, 1e-3) / 1e-3 / predicted)
     # The damping the factor carries makes the prediction a little larger than the undamped error.
     assert all(.6 < ratio < 1.05 for ratio in found) and max(found) / min(found) < 1.1, found
-
-
-def test_fitq2_predicts_as_the_forks_fitq_at_128():
-    """The FITQ 2.0 codec prepares a matrix as the fork's FITQ registry entry at 128 x 128: the same prediction."""
-    weight, raw = problem(0)
-    fitq = encode.ForkCodec("fitq")
-    assert encode.Fitq2Codec().widths("experts.0.up_proj", weight) == fitq.widths("experts.0.up_proj", weight)
-    assert predict.predict(encode.Fitq2Codec(), weight, raw, 3, "cpu", name="experts.0.up_proj") == predict.predict(
-        fitq, weight, raw, 3, "cpu", name="experts.0.up_proj")
 
 
 def test_a_hessian_without_energy_is_refused():
