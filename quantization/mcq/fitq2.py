@@ -54,8 +54,9 @@ STACKS = ("native", "core", "experts", "mtp", "tables")
 CODES = {name: dict(words=row[0], centre=row[2], unit_bits=row[3], bits=row[4])
          for name, row in reference.V2_CODES.items()}
 WIDTH_CODES = {row["bits"]: name for name, row in CODES.items()}
-# core_code -> the adapter's core width: which modules the old K6 (K8) view quantized.
-CORE_CODES = {"fq6": 6, "plain8": 8}
+# A standalone package has one core width, shared by its dense projections, head and eligible MTP projections.
+CORE_CODES = {name: CODES[name]["bits"] for name in ("fq4p5", "fq5", "fq5p5", "fq6")}
+CORE_CODES["plain8"] = 8
 DEFAULT_CORE_CODE = "fq6"
 ITEM_BYTES = {"BOOL": 1, "U8": 1, "I8": 1, "F8_E4M3": 1, "F8_E5M2": 1, "U16": 2, "I16": 2, "F16": 2, "BF16": 2,
               "U32": 4, "I32": 4, "F32": 4, "U64": 8, "I64": 8, "F64": 8}

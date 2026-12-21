@@ -55,8 +55,9 @@ message saying what to update; adapters are brought up to it when their family i
 
 MC recipes select compact views with `core_widths = [8, 6]` or a subset.
 For EXL3, `core_widths = []` keeps the source core byte for byte and writes no MC views.
-For FITQ 2.0, use `codebooks = ["fitq2"]`, `core_widths = []` and `core_code = "fq6"`
-to quantize the core directly in the package.
+For FITQ 2.0, use `codebooks = ["fitq2"]` and `core_widths = []`. The encoder writes a single quantized core.
+`core_code` defaults to `"fq6"` and also accepts `"fq4p5"`, `"fq5"`, `"fq5p5"` and `"plain8"`.
+Use separate output directories when changing only the core code because package names describe the routed experts.
 
 `refit_scales = N` (optional, off by default) refits the stored scales of `mcg` and `mul1` to the finished codes and
 writes each of their packages twice from the same encodes: as an off run writes it, and as

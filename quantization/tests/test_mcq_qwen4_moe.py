@@ -46,9 +46,10 @@ else:
     def adapter(snapshot):
         return qwen4_moe.Adapter(sourcing.SnapshotSource(snapshot), tiny.prompts())
 
-    def test_fitq2_plan_and_verify_with_quantized_mtp_core_and_mixed_experts(tmp_path, monkeypatch):
+    @pytest.mark.parametrize("core_code", ["fq4p5", "fq5", "fq5p5", "fq6"])
+    def test_fitq2_plan_and_verify_with_quantized_mtp_core_and_mixed_experts(tmp_path, monkeypatch, core_code):
         """A FITQ 2.0 plan from the real Qwen4 adapter with 128-multiple projections: all eight MTP block projections
-        serialize at fq6 in the core stack (beside MTP native tensors, sharing L{n}.in.core.k* signs), while MTP routed
+        serialize at the core code in the core stack (beside MTP native tensors, sharing L{n}.in.core.k* signs), while MTP routed
         experts follow the mixed allocation in the mtp stack (sharing L{n}.in.mtp.k* signs), and verify passes."""
         from mcq import allocate, fitq2, fitq2_verify
         import numpy as np
@@ -57,9 +58,10 @@ else:
         monkeypatch.setattr(tiny, "text_config", lambda: dict(
             base_cfg(), num_attention_heads=4, num_key_value_heads=2, indexer_n_heads=3, indexer_kv_heads=1))
         snap = tiny.write_snapshot(tiny.snapshot_path(tmp_path / "source"))
-        adapter = qwen4_moe.Adapter(sourcing.SnapshotSource(snap), tiny.prompts(), core_widths=(6,), expert_bits=3.5)
+        options = cli._options(SimpleNamespace(core_code=core_code, expert_bits=3.5))
+        adapter = qwen4_moe.Adapter(sourcing.SnapshotSource(snap), tiny.prompts(), **options)
         mix = allocate.Ladder((2.5, 3.5), 3, allocate.matrices(adapter), encode.Fitq2Codec())
-        plan = fitq2.Plan.from_adapter(adapter, core_code="fq6", mix=mix, min_bytes=1, max_bytes=2_000_000)
+        plan = fitq2.Plan.from_adapter(adapter, core_code=core_code, mix=mix, min_bytes=1, max_bytes=2_000_000)
         mtp_layer = tiny.LAYERS
         envelope = {"mtp.fc_embedding.weight", "mtp.fc_hidden.weight"}
         assert qwen4_moe.SHARED_ROLES == dict.fromkeys(envelope, adapters.MTP_ENVELOPE)
@@ -77,7 +79,7 @@ else:
         for name in mtp_core:
             rec = plan.records[name]
             assert (rec["kind"], rec["code"], rec["role"], rec["stack"], rec["layer"]) == (
-                "packed", "fq6", "core", "core", mtp_layer), name
+                "packed", core_code, "core", "core", mtp_layer), name
             assert rec["sign_in"] == f"L{mtp_layer}.in.core.k{rec['shape'][1]}", name
             core_shards.add(plan.shard_of[name])
         assert len(core_shards) == 1
@@ -141,6 +143,8 @@ else:
         report = fitq2_verify.verify(tmp_path / "out/pkg")
         assert report["status"] == "passed" and set(report["groups"]) == {"core", "experts", "mtp", "tables"}
         manifest = json.loads((tmp_path / "out/pkg" / fitq2.MANIFEST).read_text())
+        assert manifest["tensors"]["lm_head.weight"]["code"] == core_code
+        assert {rec["code"] for rec in manifest["tensors"].values() if rec.get("role") == "core"} == {core_code}
         assert {manifest["tensors"][name]["code"] for name in mtp_experts} == {"fq2p5", "fq3p5"}
 
         index = json.loads((snap / "model.safetensors.index.json").read_text())["weight_map"]

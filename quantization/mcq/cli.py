@@ -59,8 +59,8 @@ RECIPE_KEYS = ("adapter", "source", "codebooks", "expert_bits", "core_widths", "
 # 4.125, and must give each layer a whole number of matrices; without it, half of them take each width. A drafter's (MTP)
 # experts are a layer like any other: the same share, chosen from their own Hessians. Several pairs, such as [[3, 3.5], [3, 4]], make one package each with the same
 # mean; a matrix is encoded once per width that any of them gives it.
-# And ``core_code`` (#1030), for the ``fitq2`` codebook only: the FITQ 2.0 code of the quantized core, ``fq6`` (the
-# default) or ``plain8``. A FITQ 2.0 package has no MC views: ``core_widths`` stays ``[]``, rotations are 128 x 128,
+# And ``core_code``, for the ``fitq2`` codebook only: one of fitq2.CORE_CODES, default ``fq6``.
+# A FITQ 2.0 package has no MC views: ``core_widths`` stays ``[]``, rotations are 128 x 128,
 # and FITQ always refits; the recipe names no other codebook. Its ``expert_widths`` entries take one to three widths and
 # make one package each from the one pass, ``expert_target`` one number or one per entry, for example
 # ``expert_widths = [[2.5, 3.5], [3.5, 4.5], [3.5]]`` with ``expert_target = [3, 4, 3.5]``: -FITQ2-3bpw, -FITQ2-4bpw and
@@ -184,7 +184,7 @@ class Recipe:
 
 
 def _core_code(codebooks, core_code, widths, refit):
-    """The recipe's FITQ 2.0 core code: ``fq6`` unless it names ``plain8``; None for a recipe without ``fitq2``."""
+    """The recipe's FITQ 2.0 core code: ``fq6`` by default; None for a recipe without ``fitq2``."""
     from . import fitq2
     if fitq2.CODEBOOK not in codebooks:
         if core_code is not None:
@@ -369,7 +369,7 @@ def _records(root, recipe, split):
 
 
 def _options(recipe, expert_bits=None):
-    """The adapter's options. A FITQ 2.0 recipe quantizes the core the old compact view at its core code's width did."""
+    """The adapter's options. A FITQ 2.0 recipe supplies exactly one core width from its code."""
     from . import fitq2
     code = getattr(recipe, "core_code", None)
     core = (fitq2.CORE_CODES[code],) if code else recipe.core_widths

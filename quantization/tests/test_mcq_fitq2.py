@@ -761,6 +761,15 @@ def recipe(tmp_path, codebooks='["fitq2"]', widths="[]", extra=""):
     return path
 
 
+@pytest.mark.parametrize("code,bits", [("fq4p5", 4.5), ("fq5", 5), ("fq5p5", 5.5)])
+def test_native_core_recipe(tmp_path, code, bits):
+    from mcq import cli, encode
+    loaded = cli.Recipe.load(recipe(tmp_path, extra=f'core_code = "{code}"'))
+    assert loaded.identity()["core_code"] == code and loaded.core_widths == ()
+    assert cli._options(loaded)["core_widths"] == (bits,)
+    assert encode.Fitq2Codec().code(bits) == code
+
+
 def test_recipe_core_code_and_package_names(tmp_path):
     from mcq import cli
     loaded = cli.Recipe.load(recipe(tmp_path))
