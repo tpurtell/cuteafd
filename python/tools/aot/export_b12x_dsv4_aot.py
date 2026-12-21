@@ -3346,7 +3346,7 @@ def dense_family_scopes(families, exlr8_family):
     requested = set((families if families is not None else "kimik3").split(","))
     order = (
         "kimik3", "glm", "glmf", "step5", "muse", "ml4", "inkling2",
-        "hy4f", "hy4", "ernie55f", "ergo", "qwen4moe", "v41", "nemochonk",
+        "hy4f", "hy4", "ernie55f", "ergo", "qwen4moe", "v41", "nemochonk", "glimmer",
     )
     if not requested or requested - set(order):
         raise ValueError(f"--dense-trellis-families takes {', '.join(order[:-1])} and/or {order[-1]}")
@@ -4631,7 +4631,7 @@ def parse_args(argv=None):
                              "nemochonk_nano, nemochonk_flash, nemochonk_flash2 (64/128 decode), ernie55f (target-only ERNIE 5.5 Flash programs)")
     parser.add_argument("--fitq-srow-bytes", type=int, choices=(2, 4))
     parser.add_argument("--dense-trellis-families",
-                        help="architecture tables for dense_trellis_k6 and exlr8_dense: kimik3,glm,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk "
+                        help="architecture tables for dense_trellis_k6 and exlr8_dense: kimik3,glm,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk,glimmer "
                              "(defaults: K6 kimik3; EXLR8 --exlr8-family; no checkpoint reads)")
     parser.add_argument("--native-expert-families", default="v41,dsv4f,dsv4p",
                         help="native_experts segment packages: v41,dsv4f,dsv4p")
