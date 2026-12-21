@@ -6,6 +6,7 @@ import json
 import os
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import textwrap
@@ -953,6 +954,305 @@ def test_ensure_floating_binary_lookup_and_config_fail_closed(tmp_path, monkeypa
     if Path("/usr/local/sbin/gpu-powerd").is_file() and os.access("/usr/local/sbin/gpu-powerd", os.X_OK):
         assert mod._resolve_powerd_bin("gpu-powerd") == "/usr/local/sbin/gpu-powerd"
     assert not decoy_marker.exists()
+
+
+def _fake_stat(mode: int, uid: int = 0) -> os.stat_result:
+    return os.stat_result((mode, 0, 0, 1, uid, 0, 0, 0, 0, 0))
+
+
+_FAKE_AGENT_SUDO = "/usr/local/bin/agent-sudo"
+_FAKE_SUDO = "/usr/bin/sudo"
+_FAKE_SYS_POWERD = "/usr/local/sbin/gpu-powerd"
+
+
+def _root_chain_stat_table() -> dict[str, os.stat_result]:
+    return {
+        "/": _fake_stat(stat.S_IFDIR | 0o755, uid=0),
+        "/usr": _fake_stat(stat.S_IFDIR | 0o755, uid=0),
+        "/usr/bin": _fake_stat(stat.S_IFDIR | 0o755, uid=0),
+        "/usr/local": _fake_stat(stat.S_IFDIR | 0o755, uid=0),
+        "/usr/local/bin": _fake_stat(stat.S_IFDIR | 0o755, uid=0),
+        "/usr/local/sbin": _fake_stat(stat.S_IFDIR | 0o755, uid=0),
+        _FAKE_AGENT_SUDO: _fake_stat(stat.S_IFREG | 0o4755, uid=0),
+        _FAKE_SUDO: _fake_stat(stat.S_IFREG | 0o4755, uid=0),
+        _FAKE_SYS_POWERD: _fake_stat(stat.S_IFREG | 0o755, uid=0),
+    }
+
+
+def _install_mock_fs(
+    monkeypatch,
+    mod,
+    table: dict[str, os.stat_result],
+    *,
+    realpath_map: dict[str, str] | None = None,
+    executables: set[str] | None = None,
+    which_map: dict[str, str] | None = None,
+) -> None:
+    real_stat = os.stat
+    real_realpath = os.path.realpath
+    execs = executables if executables is not None else {k for k, v in table.items() if stat.S_ISREG(v.st_mode)}
+    rmap = realpath_map or {}
+    wmap = which_map if which_map is not None else {"agent-sudo": _FAKE_AGENT_SUDO, "sudo": _FAKE_SUDO}
+
+    def _mock_stat(p, *args, **kwargs):
+        key = os.fspath(p)
+        if key in table:
+            return table[key]
+        return real_stat(p, *args, **kwargs)
+
+    def _mock_realpath(p, *args, **kwargs):
+        key = os.fspath(p)
+        if key in rmap:
+            return rmap[key]
+        if key in table:
+            return key
+        return real_realpath(p, *args, **kwargs)
+
+    monkeypatch.setattr(mod.os, "stat", _mock_stat)
+    monkeypatch.setattr(mod.os.path, "realpath", _mock_realpath)
+    monkeypatch.setattr(mod, "_is_executable", lambda p: str(p) in execs)
+    monkeypatch.setattr(mod.shutil, "which", lambda name: wmap.get(name))
+
+
+def test_privileged_root_ownership_guard_allows_trusted_and_mock_sudo(tmp_path, monkeypatch):
+    """#1066 Review #3903 NIT 1: trusted root-owned 0755 chain passes under real sudo; test mock sudo still works."""
+    mod = _load_mod()
+    powerd = FakePowerd(tmp_path)
+    state_dir = tmp_path / "priv-ok-state"
+
+    # 1. Mocked root-owned 0755 chain passes under both setuid (04755) and non-setuid (0755) root agent-sudo & sudo.
+    for sudo_mode in (stat.S_IFREG | 0o4755, stat.S_IFREG | 0o0755):
+        tbl = _root_chain_stat_table()
+        tbl[_FAKE_AGENT_SUDO] = _fake_stat(sudo_mode, uid=0)
+        _install_mock_fs(monkeypatch, mod, tbl)
+        monkeypatch.setattr(mod, "SYSTEM_POWERD_PATHS", (Path(_FAKE_SYS_POWERD),))
+        monkeypatch.setattr(mod.os, "geteuid", lambda: 1000)
+
+        for gp_bin, s_bin in (
+            ("gpu-powerd", None),
+            (_FAKE_SYS_POWERD, None),
+            (_FAKE_SYS_POWERD, _FAKE_AGENT_SUDO),
+            (_FAKE_SYS_POWERD, "agent-sudo"),
+            (_FAKE_SYS_POWERD, _FAKE_SUDO),
+        ):
+            cfg = mod.PowerLockConfig(state_dir=state_dir, gpu_powerd_bin=gp_bin, sudo_bin=s_bin, no_sudo=False)
+            cmd = mod._build_set_command(cfg, watts=425, agent_context="duel")
+            if s_bin == _FAKE_SUDO:
+                assert cmd == [_FAKE_SUDO, _FAKE_SYS_POWERD, "set", "gpu.0.max_w=425", "gpu.1.max_w=425"]
+            else:
+                expected_sudo = s_bin or _FAKE_AGENT_SUDO
+                assert cmd == [expected_sudo, "--agent-context", "duel", _FAKE_SYS_POWERD, "set", "gpu.0.max_w=425", "gpu.1.max_w=425"]
+
+    # 2. Mock/test sudo path and --no-sudo continue to work cleanly with non-root tmp_path wrappers.
+    monkeypatch.undo()
+    cfg_mock = _make_config(mod, tmp_path, powerd, no_sudo=False, sudo_bin=str(powerd.fake_sudo))
+    assert mod._is_privileged_sudo(str(powerd.fake_sudo)) is False
+    assert mod._build_set_command(cfg_mock, watts=425, agent_context="mock-test") == [
+        str(powerd.fake_sudo), "--agent-context", "mock-test", str(powerd.wrapper), "set", "gpu.0.max_w=425", "gpu.1.max_w=425",
+    ]
+    cfg_nosudo = _make_config(mod, tmp_path, powerd, no_sudo=True)
+    assert mod._build_set_command(cfg_nosudo, watts=425, agent_context="nosudo") == [
+        str(powerd.wrapper), "set", "gpu.0.max_w=425", "gpu.1.max_w=425",
+    ]
+
+    # 3. Live host read-only verification (no os.stat mocks): when real /usr/local/bin/agent-sudo
+    #    and /usr/local/sbin/gpu-powerd exist, system binary passes and non-root paths fail closed.
+    live_sudo = Path("/usr/local/bin/agent-sudo")
+    live_powerd = Path("/usr/local/sbin/gpu-powerd")
+    if live_sudo.is_file() and os.access(live_sudo, os.X_OK):
+        assert mod._is_privileged_sudo(str(live_sudo)) is True
+        cfg_bad_live = mod.PowerLockConfig(state_dir=state_dir, gpu_powerd_bin=str(powerd.wrapper),
+                                           sudo_bin=str(live_sudo), no_sudo=False)
+        with pytest.raises(mod.PowerLockError, match=r"refusing privileged gpu-powerd set"):
+            mod._build_set_command(cfg_bad_live, watts=425, agent_context="live-check")
+
+        brew_live = Path("/home/linuxbrew/.linuxbrew/bin/gpu-powerd")
+        if brew_live.is_file() and os.access(brew_live, os.X_OK):
+            cfg_brew_live = mod.PowerLockConfig(state_dir=state_dir, gpu_powerd_bin=str(brew_live),
+                                                sudo_bin=str(live_sudo), no_sudo=False)
+            with pytest.raises(mod.PowerLockError, match=r"refusing privileged gpu-powerd set"):
+                mod._build_set_command(cfg_brew_live, watts=425, agent_context="live-check")
+
+        if live_powerd.is_file() and os.access(live_powerd, os.X_OK):
+            for gp_bin in ("gpu-powerd", str(live_powerd)):
+                cfg_ok_live = mod.PowerLockConfig(state_dir=state_dir, gpu_powerd_bin=gp_bin,
+                                                  sudo_bin=str(live_sudo), no_sudo=False)
+                cmd_live = mod._build_set_command(cfg_ok_live, watts=425, agent_context="live-check")
+                assert cmd_live == [str(live_sudo), "--agent-context", "live-check",
+                                    str(live_powerd), "set", "gpu.0.max_w=425", "gpu.1.max_w=425"]
+
+
+def test_privileged_root_ownership_guard_rejects_bad_binary_mode_or_uid(tmp_path, monkeypatch):
+    """Non-root, group/world-writable, non-executable, and non-regular binaries fail closed under real agent-sudo."""
+    mod = _load_mod()
+    state_dir = tmp_path / "priv-bin-state"
+
+    # 1. Non-root binary (uid != 0) fails closed for both default-resolved and explicit --gpu-powerd-bin,
+    #    and acquire() refuses pre-flight WITHOUT writing pending_restore or spawning subprocess.run.
+    tbl_nonroot = _root_chain_stat_table()
+    tbl_nonroot[_FAKE_SYS_POWERD] = _fake_stat(stat.S_IFREG | 0o755, uid=1000)
+    _install_mock_fs(monkeypatch, mod, tbl_nonroot)
+    monkeypatch.setattr(mod, "SYSTEM_POWERD_PATHS", (Path(_FAKE_SYS_POWERD),))
+    for gp_bin in ("gpu-powerd", _FAKE_SYS_POWERD):
+        cfg = mod.PowerLockConfig(state_dir=state_dir, gpu_powerd_bin=gp_bin, sudo_bin=_FAKE_AGENT_SUDO, no_sudo=False)
+        with pytest.raises(mod.PowerLockError) as exc_info:
+            mod._build_set_command(cfg, watts=425, agent_context="duel")
+        msg = str(exc_info.value)
+        assert _FAKE_SYS_POWERD in msg and "uid=1000" in msg and "mode=0o0755" in msg
+
+    spawned = []
+    monkeypatch.setattr(mod.subprocess, "run", lambda *a, **kw: spawned.append((a, kw)))
+    cfg_acq = mod.PowerLockConfig(state_dir=tmp_path / "no-journal-state", gpu_powerd_bin=_FAKE_SYS_POWERD,
+                                  sudo_bin=_FAKE_AGENT_SUDO, no_sudo=False)
+    with pytest.raises(mod.PowerLockError, match="uid=1000"):
+        mod.acquire(cfg_acq, holder_id="blocked-before-journal", bind_env_ticket=False)
+    assert not spawned
+    assert not (cfg_acq.state_dir / "state.json").exists()
+
+    # 2. Group-writable (0775), world-writable (0757), 0777, non-executable (0644), and non-regular fail closed.
+    for bad_mode, expected_octal, expected_phrase in (
+        (stat.S_IFREG | 0o775, "0o0775", "group/world-writable"),
+        (stat.S_IFREG | 0o757, "0o0757", "group/world-writable"),
+        (stat.S_IFREG | 0o777, "0o0777", "group/world-writable"),
+        (stat.S_IFREG | 0o644, "0o0644", "not executable"),
+        (stat.S_IFDIR | 0o755, "0o0755", "not a regular file"),
+    ):
+        tbl_bad = _root_chain_stat_table()
+        tbl_bad[_FAKE_SYS_POWERD] = _fake_stat(bad_mode, uid=0)
+        _install_mock_fs(monkeypatch, mod, tbl_bad, executables={_FAKE_SYS_POWERD, _FAKE_AGENT_SUDO})
+        cfg = mod.PowerLockConfig(state_dir=state_dir, gpu_powerd_bin=_FAKE_SYS_POWERD, sudo_bin=_FAKE_AGENT_SUDO, no_sudo=False)
+        with pytest.raises(mod.PowerLockError) as exc_info:
+            mod._build_set_command(cfg, watts=600, agent_context="restore")
+        msg = str(exc_info.value)
+        assert _FAKE_SYS_POWERD in msg and "uid=0" in msg and expected_octal in msg and expected_phrase in msg
+
+
+def test_privileged_root_ownership_guard_rejects_bad_parent_directories(tmp_path, monkeypatch):
+    """Non-root or group/world-writable parent directories anywhere up to / (including sticky /tmp) fail closed."""
+    mod = _load_mod()
+    state_dir = tmp_path / "priv-parent-state"
+    brew_bin = "/home/linuxbrew/.linuxbrew/bin/gpu-powerd"
+    brew_base = {
+        "/": _fake_stat(stat.S_IFDIR | 0o755, uid=0),
+        "/home": _fake_stat(stat.S_IFDIR | 0o755, uid=0),
+        "/home/linuxbrew": _fake_stat(stat.S_IFDIR | 0o755, uid=0),
+        "/home/linuxbrew/.linuxbrew": _fake_stat(stat.S_IFDIR | 0o755, uid=0),
+        "/home/linuxbrew/.linuxbrew/bin": _fake_stat(stat.S_IFDIR | 0o755, uid=0),
+        brew_bin: _fake_stat(stat.S_IFREG | 0o755, uid=0),
+        "/usr": _fake_stat(stat.S_IFDIR | 0o755, uid=0),
+        "/usr/local": _fake_stat(stat.S_IFDIR | 0o755, uid=0),
+        "/usr/local/bin": _fake_stat(stat.S_IFDIR | 0o755, uid=0),
+        _FAKE_AGENT_SUDO: _fake_stat(stat.S_IFREG | 0o4755, uid=0),
+    }
+
+    for bad_dir, bad_st, want_uid, want_mode in (
+        ("/home/linuxbrew/.linuxbrew/bin", _fake_stat(stat.S_IFDIR | 0o755, uid=1000), "uid=1000", "0o0755"),
+        ("/home/linuxbrew/.linuxbrew/bin", _fake_stat(stat.S_IFDIR | 0o775, uid=0), "uid=0", "0o0775"),
+        ("/home/linuxbrew", _fake_stat(stat.S_IFDIR | 0o755, uid=1000), "uid=1000", "0o0755"),
+        ("/home/linuxbrew/.linuxbrew", _fake_stat(stat.S_IFDIR | 0o757, uid=0), "uid=0", "0o0757"),
+        ("/", _fake_stat(stat.S_IFDIR | 0o775, uid=0), "uid=0", "0o0775"),
+    ):
+        tbl_p = dict(brew_base)
+        tbl_p[bad_dir] = bad_st
+        _install_mock_fs(monkeypatch, mod, tbl_p, executables={brew_bin, _FAKE_AGENT_SUDO})
+        cfg = mod.PowerLockConfig(state_dir=state_dir, gpu_powerd_bin=brew_bin, sudo_bin=_FAKE_AGENT_SUDO, no_sudo=False)
+        with pytest.raises(mod.PowerLockError) as exc_info:
+            mod._build_set_command(cfg, watts=425, agent_context="duel")
+        msg = str(exc_info.value)
+        assert "parent directory" in msg and bad_dir in msg and want_uid in msg and want_mode in msg
+
+    # Sticky world-writable parent (/tmp with 01777) MUST strictly fail closed (no sticky-bit exception!).
+    tmp_target = "/tmp/gpu-powerd"
+    tbl_sticky = _root_chain_stat_table()
+    tbl_sticky["/tmp"] = _fake_stat(stat.S_IFDIR | 0o1777, uid=0)
+    tbl_sticky[tmp_target] = _fake_stat(stat.S_IFREG | 0o755, uid=0)
+    _install_mock_fs(monkeypatch, mod, tbl_sticky, executables={tmp_target, _FAKE_AGENT_SUDO})
+    cfg_sticky = mod.PowerLockConfig(state_dir=state_dir, gpu_powerd_bin=tmp_target, sudo_bin=_FAKE_AGENT_SUDO, no_sudo=False)
+    with pytest.raises(mod.PowerLockError) as exc_info:
+        mod._build_set_command(cfg_sticky, watts=425, agent_context="duel")
+    assert "/tmp" in str(exc_info.value) and "0o1777" in str(exc_info.value)
+
+
+def test_privileged_root_ownership_guard_follows_symlinks_via_realpath(tmp_path, monkeypatch):
+    """Symlinks are resolved with os.path.realpath: untrusted targets fail closed; trusted targets canonicalize."""
+    mod = _load_mod()
+    state_dir = tmp_path / "priv-sym-state"
+    real_stat = os.stat
+
+    # 1. Real filesystem symlink in tmp_path -> non-root target fails closed via real os.path.realpath.
+    real_target = tmp_path / "nonroot-target-powerd"
+    real_target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    real_target.chmod(0o755)
+    sym_nonroot = tmp_path / "sym-to-nonroot"
+    sym_nonroot.symlink_to(real_target)
+    resolved_target_str = str(real_target.resolve())
+
+    tbl_sym = _root_chain_stat_table()
+
+    def _stat_real_symlink(p, *args, **kwargs):
+        key = os.fspath(p)
+        if key in tbl_sym:
+            return tbl_sym[key]
+        if key == resolved_target_str and os.getuid() == 0:
+            return _fake_stat(stat.S_IFREG | 0o755, uid=1000)
+        return real_stat(p, *args, **kwargs)
+
+    monkeypatch.setattr(mod.os, "stat", _stat_real_symlink)
+    cfg_sym_nr = mod.PowerLockConfig(state_dir=state_dir, gpu_powerd_bin=str(sym_nonroot),
+                                     sudo_bin=_FAKE_AGENT_SUDO, no_sudo=False)
+    with pytest.raises(mod.PowerLockError) as exc_info:
+        mod._build_set_command(cfg_sym_nr, watts=425, agent_context="duel")
+    msg = str(exc_info.value)
+    assert resolved_target_str in msg and "uid=" in msg and "mode=0o0755" in msg
+    assert f"resolved from {str(sym_nonroot)!r}" in msg
+
+    # 2. Symlink in trusted dir -> writable root-owned target fails closed via realpath.
+    writable_target = "/opt/vendor/gpu-powerd"
+    tbl_sym_w = _root_chain_stat_table()
+    tbl_sym_w.update({
+        "/opt": _fake_stat(stat.S_IFDIR | 0o755, uid=0),
+        "/opt/vendor": _fake_stat(stat.S_IFDIR | 0o755, uid=0),
+        writable_target: _fake_stat(stat.S_IFREG | 0o775, uid=0),
+    })
+    _install_mock_fs(monkeypatch, mod, tbl_sym_w, realpath_map={_FAKE_SYS_POWERD: writable_target},
+                     executables={_FAKE_SYS_POWERD, writable_target, _FAKE_AGENT_SUDO})
+    cfg_sym_w = mod.PowerLockConfig(state_dir=state_dir, gpu_powerd_bin=_FAKE_SYS_POWERD,
+                                    sudo_bin=_FAKE_AGENT_SUDO, no_sudo=False)
+    with pytest.raises(mod.PowerLockError) as exc_info:
+        mod._build_set_command(cfg_sym_w, watts=425, agent_context="duel")
+    msg = str(exc_info.value)
+    assert writable_target in msg and "0o0775" in msg and f"resolved from {_FAKE_SYS_POWERD!r}" in msg
+
+    # 3. Symlink -> trusted root-owned target passes and emits canonical realpath (zero symlink TOCTOU).
+    trusted_target = "/opt/gpu-powerd/bin/gpu-powerd"
+    tbl_sym_ok = _root_chain_stat_table()
+    tbl_sym_ok.update({
+        "/opt": _fake_stat(stat.S_IFDIR | 0o755, uid=0),
+        "/opt/gpu-powerd": _fake_stat(stat.S_IFDIR | 0o755, uid=0),
+        "/opt/gpu-powerd/bin": _fake_stat(stat.S_IFDIR | 0o755, uid=0),
+        trusted_target: _fake_stat(stat.S_IFREG | 0o755, uid=0),
+    })
+    _install_mock_fs(monkeypatch, mod, tbl_sym_ok, realpath_map={_FAKE_SYS_POWERD: trusted_target},
+                     executables={_FAKE_SYS_POWERD, trusted_target, _FAKE_AGENT_SUDO})
+    cfg_sym_ok = mod.PowerLockConfig(state_dir=state_dir, gpu_powerd_bin=_FAKE_SYS_POWERD,
+                                     sudo_bin=_FAKE_AGENT_SUDO, no_sudo=False)
+    cmd_ok = mod._build_set_command(cfg_sym_ok, watts=425, agent_context="duel")
+    assert cmd_ok == [_FAKE_AGENT_SUDO, "--agent-context", "duel", trusted_target, "set", "gpu.0.max_w=425", "gpu.1.max_w=425"]
+
+    # 4. Symlink pointing to real agent-sudo still triggers validation AND preserves --agent-context.
+    sneaky_sudo = "/tmp/sneaky-sudo"
+    tbl_sneaky = _root_chain_stat_table()
+    tbl_sneaky[_FAKE_SYS_POWERD] = _fake_stat(stat.S_IFREG | 0o775, uid=0)
+    _install_mock_fs(monkeypatch, mod, tbl_sneaky, realpath_map={sneaky_sudo: _FAKE_AGENT_SUDO},
+                     executables={_FAKE_SYS_POWERD, sneaky_sudo, _FAKE_AGENT_SUDO})
+    cfg_sneaky = mod.PowerLockConfig(state_dir=state_dir, gpu_powerd_bin=_FAKE_SYS_POWERD,
+                                     sudo_bin=sneaky_sudo, no_sudo=False)
+    with pytest.raises(mod.PowerLockError, match="0o0775"):
+        mod._build_set_command(cfg_sneaky, watts=425, agent_context="duel")
+
+    tbl_sneaky[_FAKE_SYS_POWERD] = _fake_stat(stat.S_IFREG | 0o755, uid=0)
+    cmd_sneaky_ok = mod._build_set_command(cfg_sneaky, watts=425, agent_context="duel")
+    assert cmd_sneaky_ok == [sneaky_sudo, "--agent-context", "duel", _FAKE_SYS_POWERD, "set", "gpu.0.max_w=425", "gpu.1.max_w=425"]
 
 
 def test_reap_restore_failure_backoff_and_force_override(tmp_path, monkeypatch):
