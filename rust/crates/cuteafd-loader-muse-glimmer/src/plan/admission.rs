@@ -39,6 +39,23 @@ impl p::Recipe for Prepared {
     }
 }
 
+/// Resolve the logical coordinator rank before measuring its CUDA modules.
+/// Both unpinned modes keep Glimmer's existing primary-device default.
+pub fn vision_owner(mode: MediaMode, replicas: usize, world: usize) -> Result<Option<usize>> {
+    let gpu = match mode {
+        MediaMode::Off => return Ok(None),
+        MediaMode::Auto | MediaMode::Rtx(None) => 0,
+        MediaMode::Rtx(Some(gpu)) => gpu,
+        _ => anyhow::bail!("Glimmer needs a local RTX vision tower"),
+    };
+    ensure!(replicas == 1, "Glimmer uses one vision tower");
+    ensure!(
+        gpu < world,
+        "Glimmer vision RTX rank {gpu} outside TP{world}"
+    );
+    Ok(Some(gpu))
+}
+
 pub fn solve(
     source: &Checkpoint,
     opts: &mut LayoutOptions,
@@ -171,13 +188,7 @@ pub fn solve(
         reason: "VISION=off".into(),
         shortfall: 0,
     };
-    ensure!(
-        matches!(
-            vision,
-            MediaMode::Auto | MediaMode::Off | MediaMode::Rtx(None | Some(0))
-        ) && (vision == MediaMode::Off || opts.vision_replicas == 1),
-        "Glimmer bundles a single RTX0 tower"
-    );
+    let owner = vision_owner(vision, opts.vision_replicas, world)?;
     let mut components = Vec::new();
     let mut graph_policies = Vec::with_capacity(world);
     let mut allowances = Vec::new();
@@ -207,6 +218,36 @@ pub fn solve(
                 STEP_BYTES,
             )?));
         }
+        if let Some(index) = owner.filter(|_| rank == 0) {
+            let tower = weights.vision.as_ref().context("missing Glimmer tower")?;
+            // The checkpoint lists the independent, unsharded tower once.
+            // Its physical owner is independent of the text shard carrying that metadata.
+            let location = p::Location::coordinator(index as u8);
+            encoder = EncoderPlacement {
+                kind: EncoderKind::Rtx { gpu: index },
+                weights: tower.bytes() as u64,
+                scratch: muse_vision::scratch_bytes_for(&source.config, muse_vision::MAX_TOKENS)
+                    .map_err(anyhow::Error::msg)?,
+                replicas: vec![],
+                reason: "Bundled vision on the local coordinator".into(),
+                shortfall: 0,
+            };
+            components.extend(p::weight_arena_components(
+                tower,
+                location,
+                life,
+                maximum,
+                MemoryKind::Weights,
+            )?);
+            allocations.push(p::Allocation::buffer(
+                format!("glimmer.r{index}.vision"),
+                location,
+                encoder.scratch,
+                life,
+                Category::Workspace,
+                "vision scratch",
+            ));
+        }
         let mut add = |name: &str, bytes: u64, category, group| {
             if bytes > 0 {
                 allocations.push(p::Allocation::buffer(
@@ -219,31 +260,6 @@ pub fn solve(
                 ));
             }
         };
-        if rank == 0 && vision != MediaMode::Off {
-            let tower = weights.vision.as_ref().context("missing Glimmer tower")?;
-            encoder = EncoderPlacement {
-                kind: EncoderKind::Rtx { gpu: 0 },
-                weights: tower.bytes() as u64,
-                scratch: muse_vision::scratch_bytes_for(&source.config, muse_vision::MAX_TOKENS)
-                    .map_err(anyhow::Error::msg)?,
-                replicas: vec![],
-                reason: "Bundled vision on the local coordinator".into(),
-                shortfall: 0,
-            };
-            components.extend(p::weight_arena_components(
-                tower,
-                gpu,
-                life,
-                maximum,
-                MemoryKind::Weights,
-            )?);
-            add(
-                "vision",
-                encoder.scratch,
-                Category::Workspace,
-                "vision scratch",
-            );
-        }
         add("full", page, Category::Kv, "paged KV");
         let staged = kv.open_page.map_or(0, |s| s.bytes() as u64);
         add(
@@ -501,9 +517,10 @@ pub(super) fn layout(
     let mut budgets = Vec::new();
     // Offline BF16 TP1 forecast from SM120 stage 1 (#1073), excluding
     // context and allocation tails. Live PreWeight samples all selected
-    // programs together, including the full/windowed tower on rank zero.
+    // programs together, including the full/windowed tower on the selected rank.
+    let owner = vision_owner(report.vision, opts.vision_replicas, opts.rtx_bytes.len())?;
     let modules = |rank| {
-        if rank == 0 && report.vision != MediaMode::Off {
+        if owner == Some(rank) {
             88_080_384
         } else {
             85_983_232

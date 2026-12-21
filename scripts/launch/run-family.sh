@@ -1979,8 +1979,8 @@ if [[ "$family" == muse_glimmer ]]; then
   backend=local
   case "$vision" in
     off) ;;
-    auto|rtx|rtx:0) [[ "$vision_replicas" == 1 ]] || release_die "Muse-Glimmer uses one local vision tower" ;;
-    *) release_die "Muse-Glimmer vision requires the primary RTX (VISION=auto, rtx:0 or off)" ;;
+    auto|rtx|rtx:0|rtx:1) [[ "$vision_replicas" == 1 ]] || release_die "Muse-Glimmer uses one local vision tower" ;;
+    *) release_die "Muse-Glimmer vision requires VISION=auto, rtx, rtx:0, rtx:1 (TP2) or off" ;;
   esac
   [[ "$(get PREFIX_PARTIAL off)" == off ]] || release_die "Muse-Glimmer requires exact prefix frontiers"
   [[ -z "$attention_precision" || "$attention_precision" == bf16 ]] ||

@@ -347,3 +347,60 @@ fn full_low_bit_geometry_preserves_sliding_and_open_pages() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn vision_owner_matches_tp2_admission() -> Result<()> {
+    use crate::plan::admission::vision_owner;
+    use cuteafd_loader_plan::plan::{
+        encoder::EncoderKind,
+        testing::{BudgetedPlanInput, SimCluster},
+        MediaMode,
+    };
+
+    let second = MediaMode::Rtx(Some(1));
+    assert!(vision_owner(second, 1, 1).is_err());
+    assert!(vision_owner(second, 2, 2).is_err());
+    assert!(vision_owner(MediaMode::Rtx(Some(2)), 1, 2).is_err());
+    assert_eq!(vision_owner(MediaMode::Off, 1, 2)?, None);
+
+    let dir = tempfile::tempdir()?;
+    fixture(dir.path())?;
+    let input = BudgetedPlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+    let mut opts = SimCluster::zero_spark(2).context(32768).plan_options();
+    let checkpoint = Checkpoint::open(dir.path())?;
+    for owner in [0, 1] {
+        opts.vision = MediaMode::Rtx(Some(owner));
+        let report = input.plan(&opts)?;
+        assert!(report.executable(), "{:?}", report.hints);
+        let encoder = report.encoder.unwrap();
+        assert_eq!(encoder.kind, EncoderKind::Rtx { gpu: owner });
+        assert_eq!(encoder.weights, 3_843_691_616);
+        assert_eq!(encoder.scratch, 991_499_520);
+        for device in report.memory_layout.unwrap().devices {
+            let rank = device.index as usize;
+            let selected = rank == owner;
+            let bytes = |group: &str| {
+                device
+                    .items
+                    .iter()
+                    .filter(|i| i.group == group)
+                    .map(|i| i.bytes)
+                    .sum::<u64>()
+            };
+            let text = checkpoint.weights(rank, 2)?.arena.bytes() as u64;
+            assert_eq!(
+                bytes("weight arena"),
+                text + if selected { encoder.weights } else { 0 }
+            );
+            assert_eq!(
+                bytes("vision scratch"),
+                if selected { encoder.scratch } else { 0 }
+            );
+            assert_eq!(
+                bytes("CUDA modules"),
+                if selected { 84 << 20 } else { 82 << 20 }
+            );
+        }
+    }
+    Ok(())
+}

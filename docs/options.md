@@ -74,12 +74,13 @@ Two GPUs split attention heads (`ATTENTION_PLACEMENT=auto` or `heads`).
 The single-RTX decode graph defaults to 4 MiB of reserve (2 MiB prewarm
 tail plus 2 MiB capped extra). TP2 uses a provisional per-rank estimate.
 `GPU_GRAPH_RESERVE` overrides the total on each selected device.
-`VISION=auto` uses the planner's placement for the bundled image tower.
+`VISION=auto` and `VISION=rtx` place the bundled tower on the first selected RTX.
 A local RTX tower accepts `video_url` parts with MP4 or WebM clips via
 `data:video/…` or the image URL fetch policy. FFmpeg samples up to 600 frames
 at a target of 2 fps. Each temporal pair contributes up to 256 vision tokens.
 Resized frame pairs share the 64 MiB decoded request limit with images.
-Select `VISION=rtx:0` explicitly or use `VISION=off` for text only.
+Pin the tower to `VISION=rtx:0` or, with TP2, `VISION=rtx:1`. Both accept
+images and video. Use `VISION=off` for text only.
 Audio and speculative drafting resolve to off. Prefix snapshots and host
 offload use `PREFIX_CACHE_ENTRIES` and `HOST_CACHE_BYTES` (both `auto`).
 Glimmer runs one prefill wave of up to 4,096 rows. Sliding attention appends
