@@ -1,7 +1,7 @@
 //! Bounded raw device-wide samples around actual native diagnostic operations.
 //! No sample here proves physical ownership or an instantaneous peak: CUDA
 //! can retain backing and unrelated/asynchronous work can affect the counter.
-//! Enabled only by an explicit preweight diagnostic scope.
+//! Enabled only by an explicit startup diagnostic scope.
 use super::Tag;
 use crate::{CUTEAFD_STATUS_OK, CuteafdStatus, NativeLibrary};
 use std::panic::Location;
@@ -131,6 +131,30 @@ impl Capture {
             complete_samples: true, skipped_intervals: 0, state_poisoned: false, intervals: Vec::new() }
     }
     pub fn complete_samples(&self) -> bool { self.complete_samples }
+    /// Preserve allocation/free and stream handle correlations without writing
+    /// process addresses to logs. The same device can reuse a released address.
+    pub fn into_log_records(self) -> impl Iterator<Item = serde_json::Value> {
+        let mut handles = std::collections::BTreeMap::new();
+        self.intervals.into_iter().map(move |interval| {
+            let handle = interval.address.map(|address| {
+                let next = handles.len();
+                *handles.entry(address).or_insert(next)
+            });
+            let used_delta = if interval.sampled() {
+                interval.before.raw_free_bytes.zip(interval.after.raw_free_bytes)
+                    .map(|(before, after)| i128::from(before) - i128::from(after))
+            } else {
+                None
+            };
+            serde_json::json!({
+                "operation": interval.operation, "handle": handle,
+                "owner": interval.control_owner, "tag": interval.tag, "site": interval.callsite,
+                "requested_bytes": interval.requested_bytes, "used_delta": used_delta,
+                "before": interval.before, "after": interval.after, "success": interval.returned_success,
+            })
+        })
+    }
+
     fn push(&mut self, interval: Interval) {
         self.complete_samples &= interval.sampled();
         self.intervals.push(interval);
@@ -263,6 +287,7 @@ mod tests {
         assert!(!capture.physical_owner_attribution);
         assert!(capture.physical_transient_peak_bytes.is_none());
         assert_eq!(capture.skipped_intervals,1);
+        assert!(capture.into_log_records().next().unwrap()["used_delta"].is_null());
         let mut capture = Capture::new("ordered");
         let sample = |free| Sample { device: Some(0), raw_free_bytes: Some(free),
             raw_total_bytes: Some(100), error: None };
@@ -274,6 +299,12 @@ mod tests {
         assert_eq!(capture.intervals[0].operation,"device-alloc");
         assert_eq!(capture.intervals[1].operation,"device-free");
         assert!(!capture.physical_owner_attribution && capture.physical_transient_peak_bytes.is_none());
+        let records: Vec<_> = capture.into_log_records().collect();
+        assert_eq!(records[0]["used_delta"], 10);
+        assert_eq!(records[1]["used_delta"], -10);
+        assert_eq!(records[0]["handle"], 0);
+        assert_eq!(records[0]["handle"], records[1]["handle"]);
+        assert!(records.iter().all(|record| record.get("address").is_none()));
     }
 
     #[test]

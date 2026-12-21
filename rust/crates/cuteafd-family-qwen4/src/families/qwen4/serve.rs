@@ -29,6 +29,7 @@ use super::open;
 use crate::shared::{console, probe, qwen::scheduler::{self, Backend, Drafts}, prefix::HostCopyEngine,
     prefill_share::DecodeShareArgs};
 pub use crate::shared::prefix::{PrefixArgs, Toggle};
+use cuteafd_ffi::memory_ledger::physical_observation::Scope;
 use cuteafd_engine::{media::{EmbeddingCache, MediaAdmission}, prefix::{MarkArena, PrefixCache, PrefixConfig, PrefixFamily}};
 use anyhow::{Context, Result};
 use cuteafd_api::openai::{chat::{qwen4::QwenEncoding, qwen4_moe::Qwen4MoeEncoding}, ModelEncoding, ModelProfile, NativeRequest};
@@ -237,6 +238,32 @@ fn console_layout(args: &ServeArgs, family: &'static str, model: &str, drafts: D
 
 type VisionReady = Option<(Arc<cuteafd_api::openai::media::MediaPreparer>, Option<Arc<std::sync::atomic::AtomicBool>>)>;
 
+// RUST_LOG=info,cuteafd::fitq2_memory=trace. Compare device-wide movements
+// around native calls with the stage ledgers. Untraced work can move the same
+// counters, so these samples must never become admission charges.
+fn observe_startup(enabled: bool, stage: &'static str) -> Option<(&'static str, Scope)> {
+    if !enabled { return None; }
+    Scope::begin(stage).map(|scope| (stage, scope)).map_err(|error| {
+        tracing::warn!(%error, stage, "FITQ2 memory observation unavailable");
+    }).ok()
+}
+
+fn log_startup(observation: Option<(&'static str, Scope)>) {
+    let Some((stage, scope)) = observation else { return; };
+    match scope.finish() {
+        Ok(capture) => {
+            let complete_samples = capture.complete_samples();
+            let mut count = 0;
+            for record in capture.into_log_records() {
+                tracing::trace!(target: "cuteafd::fitq2_memory", stage, index = count, %record, "CUDA interval");
+                count += 1;
+            }
+            tracing::trace!(target: "cuteafd::fitq2_memory", stage, count, complete_samples, "CUDA intervals");
+        }
+        Err(error) => tracing::warn!(%error, stage, "FITQ2 memory observation failed"),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeRequest>,
     ready: tokio::sync::oneshot::Sender<Result<(usize, VisionReady)>>, stats: Arc<Mutex<serde_json::Value>>, max_sequences: usize,
@@ -313,6 +340,9 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
     }
     let prepared = std::cell::RefCell::new(None);
     let mut ready = Some(ready);
+    let observe = opened.fitq2.as_ref().is_some_and(|fitq2| fitq2.topology.rtx_ranks == 2)
+        && tracing::enabled!(target: "cuteafd::fitq2_memory", tracing::Level::TRACE);
+    let startup = observe_startup(observe, "fitq2/workspaces");
     let result = opened.with_engine_media(&args, || {
         let vision = super::media::ReadyVision::load(
             &args, &opened.library, opened.cfg.architecture, vision, bytes, remote,
@@ -337,6 +367,8 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
             tracing::warn!("serve-qwen4 --shared-only: replies do not match the model (plumbing and cache gates only)");
         }
         engine.prepare_serving_workspaces()?;
+        // Keep raw CUDA queries outside graph capture and request execution.
+        log_startup(startup);
         crate::shared::memory_report::log("qwen4/workspaces");
         let reserves = engine.configure_graph_cache()?;
         // Report the admitted route, not the original Auto intent (which may
@@ -351,8 +383,10 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
             let tokens: Vec<_> = bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
             engine.check_decode_graphs(&tokens)?;
         }
+        let scheduler = observe_startup(observe, "fitq2/scheduler");
         scheduler::schedule(&Qwen4Backend { engine, opened: &opened }, &args.snapshot, &mut receive, &stats, max_sequences, draft, length, eos,
             decode_share, &prefix, loop_abort, args.token_io.token_select, &mut media, preparer.as_deref(), || {
+                log_startup(scheduler);
                 if let Some(ready) = ready.take() {
                     let _ = ready.send(Ok((engine.max_context, preparer.clone().map(|p| (p, health.clone())))));
                 }
