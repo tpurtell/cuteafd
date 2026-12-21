@@ -547,7 +547,25 @@ def geometry(reference):
             getattr(reference, name).forward = forward
 
 
-def load_model_bf16(snapshot: Path | str, *, device: str = "cuda:0", full_weights: bool = False):
+def generation_stop_ids(snapshot: Path | str) -> tuple[tuple[int, ...], int]:
+    """Read pinned (eos_token_ids, pad_token_id) from generation_config.json."""
+    cfg = json.loads((Path(snapshot) / "generation_config.json").read_text())
+    raw_eos = cfg.get("eos_token_id")
+    eos = (raw_eos,) if isinstance(raw_eos, int) else tuple(raw_eos or ())
+    pad = cfg.get("pad_token_id")
+    if not eos or not all(isinstance(t, int) for t in eos) or not isinstance(pad, int):
+        raise ValueError(f"invalid Muse-Glimmer generation_config.json stop tokens: {cfg}")
+    return eos, pad
+
+
+def load_model_bf16(
+    snapshot: Path | str,
+    *,
+    device: str = "cuda:0",
+    full_weights: bool = False,
+    attn_implementation: str = "sdpa",
+    load_vision: bool = True,
+):
     """Load verified MuseGlimmerForConditionalGeneration in native BF16 for local HF generation."""
     import torch
     from transformers.models.muse_glimmer import MuseGlimmerForConditionalGeneration
@@ -561,7 +579,7 @@ def load_model_bf16(snapshot: Path | str, *, device: str = "cuda:0", full_weight
         str(snapshot),
         local_files_only=True,
         dtype=torch.bfloat16,
-        attn_implementation="eager",
+        attn_implementation=attn_implementation,
         use_kernels=False,
         output_loading_info=True,
     )
@@ -569,4 +587,73 @@ def load_model_bf16(snapshot: Path | str, *, device: str = "cuda:0", full_weight
         raise ValueError(f"incomplete official Muse-Glimmer BF16 load: {info}")
     if any(p.dtype != torch.bfloat16 for p in model.parameters()):
         raise ValueError("expected all official Muse-Glimmer parameters to load as BF16")
-    return model.eval().to(device)
+    model.eval()
+    if load_vision:
+        return model.to(device)
+    model.model.language_model.to(device)
+    model.lm_head.to(device)
+    return model
+
+
+def greedy_ids(
+    model,
+    prompt_ids: list[int],
+    max_tokens: int,
+    *,
+    eos_token_ids: tuple[int, ...] | list[int],
+    prefill_chunk: int = 1024,
+) -> list[int]:
+    """Bounded-memory chunked prefill + logits_to_keep=1 greedy decode for Muse-Glimmer."""
+    import torch
+
+    if not prompt_ids:
+        raise ValueError("empty prompt_ids")
+    if prefill_chunk <= 0:
+        raise ValueError("prefill_chunk must be positive")
+    eos_set = set(eos_token_ids)
+    device = next(model.lm_head.parameters()).device
+    total = len(prompt_ids)
+    full_ids = torch.tensor([prompt_ids], dtype=torch.long, device=device)
+    positions = torch.arange(total + max_tokens, dtype=torch.long, device=device).unsqueeze(0)
+    cache = None
+    generated: list[int] = []
+    try:
+        with torch.inference_mode():
+            start = 0
+            while start + prefill_chunk < total:
+                end = start + prefill_chunk
+                out = model.model.language_model(
+                    input_ids=full_ids[:, start:end],
+                    position_ids=positions[:, start:end],
+                    past_key_values=cache,
+                    use_cache=True,
+                )
+                cache = out.past_key_values
+                start = end
+            output = model(
+                input_ids=full_ids[:, start:total],
+                position_ids=positions[:, start:total],
+                past_key_values=cache,
+                use_cache=True,
+                logits_to_keep=1,
+            )
+            cache = output.past_key_values
+            for i in range(max_tokens):
+                step = output.logits[:, -1].argmax(dim=-1, keepdim=True)
+                token = int(step.item())
+                generated.append(token)
+                if token in eos_set or i + 1 == max_tokens:
+                    break
+                output = model(
+                    input_ids=step,
+                    position_ids=positions[:, total + i : total + i + 1],
+                    past_key_values=cache,
+                    use_cache=True,
+                    logits_to_keep=1,
+                )
+                cache = output.past_key_values
+    finally:
+        del cache
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+    return generated
