@@ -262,6 +262,9 @@ pub(crate) enum Commands {
     /// Serve Muse Glimmer with a dense TP1 or TP2 target.
     #[command(hide = true)]
     ServeMuseGlimmer(crate::families::muse_glimmer::serve::ServeArgs),
+    /// Qualify Muse Glimmer N=1 vs N bitwise logits and KV parity, decode graphs, and prefix restore.
+    #[command(name = "muse-glimmer-golden", hide = true)]
+    MuseGlimmerGolden(crate::families::muse_glimmer::golden::GoldenArgs),
     /// Admit Muse Spark (whole experts expert-parallel on the Sparks); the
     /// execution engine is not built yet, so startup stops after admission.
     #[command(hide = true)]
@@ -1663,5 +1666,58 @@ mod tests {
                 "{bogus}"
             );
         }
+    }
+
+    #[test]
+    fn muse_glimmer_golden_cli_parses_batch_kv_and_graph_flags() {
+        use crate::families::muse_glimmer::golden::CompareRoute;
+        let cli = Cli::try_parse_from([
+            "cuteafd",
+            "muse-glimmer-golden",
+            "--snapshot",
+            "/model",
+            "--native-lib",
+            "/native.so",
+            "--split-device",
+            "1",
+            "--gqa-kv-cache",
+            "i8:i4mr",
+            "--swa-kv-cache",
+            "fp8",
+            "--decode-rows",
+            "128",
+            "--tokens",
+            "/tokens.json",
+            "--batch-widths",
+            "4,17,64",
+            "--route",
+            "both",
+            "--prefix-len",
+            "2048",
+            "--check-kv",
+            "true",
+            "--check-decode-graphs",
+            "true",
+            "--prefix-check-at",
+            "2112",
+            "--save-logits",
+            "/out/logits",
+        ])
+        .unwrap();
+        let Commands::MuseGlimmerGolden(args) = cli.command else {
+            panic!("expected muse-glimmer-golden");
+        };
+        assert_eq!(args.devices(), vec![0, 1]);
+        assert_eq!(args.resolved_decode_rows().unwrap(), 128);
+        assert_eq!(args.batch_widths, vec![4, 17, 64]);
+        assert_eq!(args.route, CompareRoute::Both);
+        assert_eq!(args.prefix_len, 2048);
+        assert!(args.check_kv);
+        assert!(args.check_decode_graphs);
+        assert_eq!(args.prefix_check_at, Some(2112));
+        assert_eq!(
+            args.save_logits.as_deref(),
+            Some(std::path::Path::new("/out/logits"))
+        );
     }
 }

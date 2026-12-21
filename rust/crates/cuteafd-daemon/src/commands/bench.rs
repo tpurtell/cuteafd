@@ -295,6 +295,8 @@ mod tests {
         }
         assert!(crate::commands::family::FAMILIES.iter().any(|(id, serve, golden)|
             *id == "lfm3" && *serve == "serve-lfm3" && *golden == Some("lfm3-golden")));
+        assert!(crate::commands::family::FAMILIES.iter().any(|(id, serve, golden)|
+            *id == "muse_glimmer" && *serve == "serve-muse-glimmer" && *golden == Some("muse-glimmer-golden")));
     }
 
     #[test]

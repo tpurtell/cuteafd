@@ -110,6 +110,7 @@ fn command_attention(command: &mut Commands) -> Option<(&std::path::Path, &mut c
         Commands::ServeStep5(args) => Some((&args.snapshot, &mut args.attention, None)),
         Commands::Step5Golden(args) => Some((&args.snapshot, &mut args.attention, None)),
         Commands::ServeMuseGlimmer(args) => Some((&args.snapshot, &mut args.attention, None)),
+        Commands::MuseGlimmerGolden(args) => Some((&args.snapshot, &mut args.attention, None)),
         Commands::ServeMuse(args) => Some((&args.snapshot, &mut args.attention, None)),
         Commands::MuseGolden(args) => Some((&args.engine.snapshot, &mut args.engine.attention, None)),
         _ => None,
@@ -170,6 +171,7 @@ fn resolve_command_attention_precision(command: &mut Commands) -> Result<()> {
         Commands::ServeMinimax(args) => ("minimax_m3", &mut args.attention.attention_precision),
         Commands::MinimaxGolden(args) => ("minimax_m3", &mut args.attention.attention_precision),
         Commands::ServeMuseGlimmer(args) => ("muse_glimmer", &mut args.attention.attention_precision),
+        Commands::MuseGlimmerGolden(args) => ("muse_glimmer", &mut args.attention.attention_precision),
         Commands::ServeMuse(args) => ("muse_spark", &mut args.attention.attention_precision),
         Commands::MuseGolden(args) => ("muse_spark", &mut args.engine.attention.attention_precision),
         Commands::ServeErgo(args) => ("ergo", &mut args.attention.attention_precision),
@@ -252,6 +254,7 @@ fn validate_command_host_cache_placement(command: &Commands) -> Result<()> {
         | Commands::Hy4fGolden(_)
         | Commands::Hy4Golden(_)
         | Commands::ErgoGolden(_)
+        | Commands::MuseGlimmerGolden(_)
         | Commands::Expertd(_)
         | Commands::Bench(_)
         | Commands::BenchRdma(_)
@@ -580,6 +583,15 @@ mod media_defaults_tests {
             (MediaMode::Auto, MediaMode::Off));
         assert_eq!(super::resolve_serve_media(&mut command, MediaMode::Off, MediaMode::Auto)?,
             (MediaMode::Off, MediaMode::Off));
+        let golden = resolve(Kind::Golden, FamilyArgs { family: None, args: [
+            "--snapshot", snapshot, "--check-headers", "--attention-precision", "bf16",
+            "--batch-widths", "17,64",
+        ].into_iter().map(str::to_owned).collect() })?.unwrap();
+        assert_eq!(golden.argv[1], "muse-glimmer-golden");
+        let mut golden_cmd = super::cli::Cli::try_parse_from(golden.argv)?.command;
+        super::select_command_attention(&mut golden_cmd, golden.view)?;
+        super::resolve_command_attention_precision(&mut golden_cmd)?;
+        super::validate_command_host_cache_placement(&golden_cmd)?;
         Ok(())
     }
 
@@ -988,6 +1000,7 @@ async fn run() -> Result<()> {
         Commands::ServeKimi(args) => families::kimi_k3::serve::run(args).await,
         Commands::ServeStep5(args) => families::step5::serve::run_serve(args).await,
         Commands::ServeMuseGlimmer(args) => families::muse_glimmer::serve::run(args).await,
+        Commands::MuseGlimmerGolden(args) => families::muse_glimmer::golden::run(args).await,
         Commands::ServeMuse(args) => families::muse_spark::serve::run(args).await,
         Commands::MuseGolden(args) => families::muse_spark::packed_check::run(args).await,
         Commands::ServeQwen35(args) => families::qwen3_5::serve::run_serve(args).await,

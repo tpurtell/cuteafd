@@ -519,6 +519,25 @@ mod tests {
     }
 
     #[test]
+    fn muse_glimmer_public_dispatch_preserves_family_arguments() {
+        assert_eq!(
+            argv(
+                Kind::Golden,
+                args(Some("muse_glimmer"), &["--check-headers", "--batch-widths", "17,64"]),
+            )
+            .unwrap()
+            .unwrap(),
+            ["cuteafd", "muse-glimmer-golden", "--check-headers", "--batch-widths", "17,64"]
+        );
+        assert_eq!(
+            argv(Kind::Serve, args(Some("muse_glimmer"), &["--device", "0", "--split-device", "1"]))
+                .unwrap()
+                .unwrap(),
+            ["cuteafd", "serve-muse-glimmer", "--device", "0", "--split-device", "1"]
+        );
+    }
+
+    #[test]
     fn family_flag_selects_the_command_and_forwards_everything_else() {
         let argv = argv(Kind::Serve, args(Some("glm5_flash"), &["--port", "9"])).unwrap().unwrap();
         assert_eq!(argv, ["cuteafd", "serve-glmf", "--port", "9"]);

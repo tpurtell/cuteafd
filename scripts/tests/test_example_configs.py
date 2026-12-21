@@ -54,7 +54,9 @@ QUALIFICATION = {*(f"nemochonk-{model}-mxfp4-{size}.config" for model in ("nano"
                  "kimi-k31-exlr8-k1p5-max.config",
                  "kimi-k31-mc-exlr8-k1p5-min.config", "kimi-k31-mc-exlr8-k1p5-max.config",
                  "minimax-m31-flash-nvfp4-min.config", "minimax-m31-flash-nvfp4-max.config", "kimi-k3-exl3-k6-min.config", "kimi-k3-exl3-k6-max.config", "step5-fp8-max.config",
-                 "glm53-flash-exl3-k4-mc-k6-min.config", "glm53-flash-exl3-k4-mc-k6-max.config"} | ML4_QUALIFICATION | NEW_PUBLICATIONS
+                 "glm53-flash-exl3-k4-mc-k6-min.config", "glm53-flash-exl3-k4-mc-k6-max.config",
+                 *(f"muse-glimmer-1.5-30b-{variant}-{size}.config"
+                   for variant in ("bf16", "fitq2-k6") for size in ("min", "max"))} | ML4_QUALIFICATION | NEW_PUBLICATIONS
 V4_PREP = {"qwen35-9b-bf16-min.config",
            "qwen38-27b-bf16-min.config", "qwen38-27b-fp8-min.config"}
 FP8_EXAMPLES = {"glm53-flash-exl3-k4-mc-fp8-max.config"}
@@ -2260,3 +2262,101 @@ def test_plain_config_fallback_respects_config_priority_and_compact_views(tmp_pa
     (snapshot / "config.json").write_text(json.dumps(DSV4))
     result = _config_family(ERGO_MC_MIN, hf, "CORE_VIEW=original")
     assert result.returncode == 0 and result.stdout == "deepseek_v4\n"
+
+
+@pytest.mark.parametrize("variant,model_id,revision", [
+    ("bf16", "meta-models/Muse-Glimmer-1.5-30B", "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa"),
+    ("fitq2-k6", "wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6", None),
+])
+@pytest.mark.parametrize("profile,rtx,gpus,placement", [
+    ("min", "1", "0", None),
+    ("max", "2", "0,1", "heads"),
+])
+def test_muse_glimmer_configs_are_rtx_only_and_linked(
+    variant, model_id, revision, profile, rtx, gpus, placement, tmp_path, monkeypatch,
+) -> None:
+    import importlib.util
+
+    name = f"muse-glimmer-1.5-30b-{variant}-{profile}.config"
+    path = EXAMPLES / name
+    assert path.is_file(), name
+    text = path.read_text()
+    assert name in QUALIFICATION
+    assert not any(private in text.lower() for private in PRIVATE), name
+    assert f"./run.sh --config examples/configs/{name} --dry-run" in text
+    assert "docs/models/muse_glimmer.md" in text
+    expected = {
+        "MODEL_ID": model_id,
+        "GQA_KV_CACHE": "bf16",
+        "SWA_KV_CACHE": "bf16",
+        "SPECULATOR": "off",
+        "VISION": "auto",
+        "AUDIO": "off",
+        "EMBEDDING": "gpu",
+        "POOL_TOKENS": "auto",
+        "HOST_CACHE_BYTES": "auto",
+        "EXPERT_BACKEND": "local",
+        "RTX_GPUS": rtx,
+        "COORDINATOR_GPUS": gpus,
+        "SPARK_COUNT": "0",
+        "COORDINATOR_DOCKER_INFERENCE": keys(ROOT / "cuteafd.config")["COORDINATOR_DOCKER_INFERENCE"],
+    }
+    if revision is not None:
+        expected["MODEL_REVISION"] = revision
+    else:
+        expected["FAMILY"] = "muse_glimmer"
+    if placement is not None:
+        expected["ATTENTION_PLACEMENT"] = placement
+    values = keys(path)
+    assert values == expected
+    assert "SPARK_EXPERT_DOCKER_INFERENCE" not in values
+    assert not any(k.startswith("SPARK_") and k != "SPARK_COUNT" for k in values)
+
+    doc = (ROOT / "docs/models/muse_glimmer.md").read_text()
+    assert f"../../examples/configs/{name}" in doc
+    assert "no-speculator Gate 4 exemption" in doc
+    assert "docs/models/muse_glimmer.md" in (ROOT / "README.md").read_text()
+    examples_readme = (EXAMPLES / "README.md").read_text().split("## Families under qualification", 1)[1]
+    assert f"({name})" in examples_readme
+
+    # Every key in the config must be accepted by the launcher's muse_glimmer allowlist.
+    key_list = " ".join(f"[{k}]=1" for k in values)
+    check = subprocess.run(
+        ["bash", "-euc",
+         "source scripts/lib/release-common.sh; source scripts/lib/family-keys.sh; "
+         f"declare -A cfg_file=({key_list}); "
+         "release_reject_unused_keys muse_glimmer $(_family_allowed_keys muse_glimmer)"],
+        cwd=ROOT, capture_output=True, text=True, timeout=60,
+    )
+    assert check.returncode == 0, check.stderr
+
+    # Offline WIP AOT scope derivation resolves every Muse-Glimmer config cleanly.
+    spec = importlib.util.spec_from_file_location("wip_aot_scopes_glimmer", ROOT / "scripts/lib/wip_aot_scopes.py")
+    wip_scopes = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(wip_scopes)
+    empty_hf = tmp_path / "empty-hf"
+    empty_hf.mkdir()
+    monkeypatch.setenv("HF_HOME", str(empty_hf))
+    monkeypatch.setenv("CUTEAFD_NAMESPACE_ROOT", str(tmp_path / "absent-ns"))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    family, scopes = wip_scopes.config_scopes(values)
+    assert family == "muse_glimmer"
+    assert scopes["CUTEAFD_WIP_SPARK_TP_ROLES"] == ""
+
+    # BF16 min/max configs launch cleanly through run-family.sh with the real 4bc2b405 config.
+    if variant == "bf16":
+        from test_run_family_dispatch import _family_launch_result
+        glimmer_cfg = json.loads((ROOT / "rust/crates/cuteafd-loader-muse-glimmer/tests/4bc2b405-config.json").read_text())
+        body = "".join(f"{k}={v}\n" for k, v in values.items() if k not in ("MODEL_ID", "MODEL_REVISION"))
+        result = _family_launch_result(
+            tmp_path / f"launch-{profile}", glimmer_cfg, model_id, body,
+            extra_args=("--wip", "glimmer-test"),
+            encoder_plan={"placement_supported": True, "fits": True, "spark_ranks": 0,
+                          "encoder_plan_hash": "ab" * 32,
+                          "encoder": {"kind": {"kind": "rtx", "gpu": 0}}},
+        )
+        assert result.returncode == 0, result.stderr
+        serve = next(line for line in result.stderr.splitlines() if "serve-muse-glimmer --snapshot" in line)
+        assert ("--split-device 1" in serve) == (rtx == "2")
+        assert "--vision rtx:0" in serve and "--audio off" in serve
+        assert "cuteafd expertd-native" not in result.stderr

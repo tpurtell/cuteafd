@@ -19,7 +19,7 @@ pub const FAMILIES: &[(&str, &str, Option<&str>)] = &[
     ("qwen3_5", "serve-qwen35", Some("qwen35-golden")),
     ("kimi_k3", "serve-kimi", Some("kimi-golden")),
     ("step5", "serve-step5", Some("step5-golden")),
-    ("muse_glimmer", "serve-muse-glimmer", None),
+    ("muse_glimmer", "serve-muse-glimmer", Some("muse-glimmer-golden")),
     ("muse_spark", "serve-muse", Some("muse-golden")),
     ("minimax_m3", "serve-minimax", Some("minimax-golden")),
     ("inkling2", "serve-inkling2", Some("inkling2-golden")),
@@ -562,4 +562,19 @@ pub fn assert_resolved_args_seam<A: clap::Args, T>(
         "{family}: missing CPU runtime facts"
     );
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn muse_glimmer_registers_serve_and_golden_subcommands() {
+        assert!(FAMILIES.iter().any(|&(id, serve, golden)| {
+            id == "muse_glimmer"
+                && serve == "serve-muse-glimmer"
+                && golden == Some("muse-glimmer-golden")
+        }));
+        assert_eq!(family_of("serve-muse-glimmer"), Some("muse_glimmer"));
+    }
 }

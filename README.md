@@ -387,6 +387,7 @@ Family pages hold supported checkpoints, engineering notes and known limits:
 [Kimi K3 and K3.1](docs/models/kimi_k3.md), [Amazon Ergo](docs/models/ergo.md),
 [LFM3](docs/models/lfm3.md), [Mistral Large 4](docs/models/mistral_large4.md),
 [Step-5](docs/models/step5.md), [Muse Spark](docs/models/muse_spark.md),
+[Muse-Glimmer](docs/models/muse_glimmer.md),
 [MiniMax M3](docs/models/minimax_m3.md), [Inkling 2](docs/models/inkling2.md),
 [Inkling 2 Mini](docs/models/inkling2_mini.md), [Hy4](docs/models/hy4.md),
 [Hy4-flash](docs/models/hy4_flash.md), [ERNIE 5.5 Flash](docs/models/ernie55_flash.md). Every launch key and CLI option,
