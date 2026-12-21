@@ -71,10 +71,10 @@ use cuteafd_loader_placement::{
         inventory::loaded_code_allowance,
         planner::{
             allocation_granularity_forecast, cuda_stream_slab_bytes, driver_page_table_bytes,
-            portable_table_bytes, ByteCurve, ComponentKind, Device, Domain, Location,
-            ALLOCATION_GRANULARITY_GROUP,
+            portable_table_bytes, ByteCurve, ComponentKind, Context as PlanContext, Device, Domain,
+            Location, ALLOCATION_GRANULARITY_GROUP,
         },
-        reserve, ArchContext, AttentionPlacement, Onboard,
+        prepare_pool, reserve, ArchContext, AttentionPlacement, Onboard, PoolFacts, PoolMemory,
     },
     plan::{
         checkpoint::{Checkpoint, CheckpointView, CoreView},
@@ -3644,6 +3644,12 @@ pub fn solve_fitq2_memory_layout_with_draft(
     // Solve GQA KV record pool across all RTX coordinator ranks via exact monotonic binary search.
     let unit_rows = QWEN_UNIT_ROWS as u64;
     let map_slope = qwen4_moe_step_page_map_slope(topology.decode_rows)?;
+    let rank_linear_floor = |rank: usize, rd: &RankSolveData| -> u64 {
+        rd.target_kv_unit_bytes
+            .saturating_add(rd.target_pool_meta_unit_bytes)
+            .saturating_add(if rank == 0 && draft.is_some() { draft_unit } else { 0 })
+            .saturating_add(map_slope)
+    };
     let mut max_units = u64::MAX;
     for (rank, rd) in rtx_data.iter().enumerate() {
         let zero_used = total_rtx_bytes_at(rank, 0)?;
@@ -3651,11 +3657,7 @@ pub fn solve_fitq2_memory_layout_with_draft(
             max_units = 0;
             break;
         }
-        let linear_floor = rd
-            .target_kv_unit_bytes
-            .saturating_add(rd.target_pool_meta_unit_bytes)
-            .saturating_add(if rank == 0 && draft.is_some() { draft_unit } else { 0 })
-            .saturating_add(map_slope);
+        let linear_floor = rank_linear_floor(rank, rd);
         let mut hi = if linear_floor > 0 {
             rd.cap.saturating_sub(rd.fixed_total) / linear_floor
         } else {
@@ -3676,54 +3678,89 @@ pub fn solve_fitq2_memory_layout_with_draft(
         max_units = 0;
     }
 
-    let target_tokens = layout.target_pool_tokens.unwrap_or(2_000_000);
-    let pinned_pool = layout.pool_tokens.filter(|&t| t > 0);
-    let chosen_units = if let Some(pin) = pinned_pool {
-        let req_units = pin.div_ceil(unit_rows);
-        if req_units > max_units {
+    // Resolve shared KV pool bounds via `cuteafd_loader_placement::placement::prepare_pool`
+    // (`DEFAULT_GPU_KV_TOKENS = 2 << 20` layout target, `KV_MIN_TOKENS` default
+    // `min(max_context, AGENTIC_FLOOR_TOKENS, target)`, unbounded growth into remaining free
+    // RTX memory unless `KV_MAX_TOKENS` is set, and strict rounded pinning for explicit
+    // `POOL_TOKENS`).
+    let context = PlanContext::resolve(
+        catalog.max_position_embeddings,
+        (layout.context_tokens > 0).then_some(layout.context_tokens),
+    );
+    let mut pool_facts = PoolFacts::new(context, layout.pool_tokens, unit_rows);
+    pool_facts.target = layout.target_pool_tokens.filter(|&t| t > 0);
+    for (rank, rd) in rtx_data.iter().enumerate() {
+        let linear_floor = rank_linear_floor(rank, rd);
+        if linear_floor > 0 {
+            pool_facts.memory.push(PoolMemory {
+                available_bytes: rd.cap,
+                bytes_per_unit: linear_floor,
+            });
+        }
+    }
+    let pool_policy = prepare_pool(pool_facts)
+        .map_err(|e| anyhow::anyhow!("Qwen4 MoE FITQ 2.0 KV pool policy: {e}"))?;
+
+    let chosen_units = if let Some(requested_tokens) = pool_policy.requested() {
+        if let Err(err) = pool_policy.validate_explicit() {
             fits = false;
             hints.push(Hint {
                 what: format!(
-                    "Qwen4 MoE FITQ 2.0 pinned KV pool ({pin} tokens / {req_units} units) exceeds \
-                     available RTX capacity ({max_units} units)"
+                    "Qwen4 MoE FITQ 2.0 pinned KV pool ({requested_tokens} tokens) cannot hold \
+                     requested context ({} tokens): {err}",
+                    context.required()
                 ),
-                how: "Lower --pool-tokens or offload routed experts to Sparks.".into(),
+                how: "Raise --pool-tokens to at least --context-tokens or lower --context-tokens."
+                    .into(),
             });
-            max_units
+            requested_tokens.div_ceil(unit_rows).min(max_units)
         } else {
-            req_units
+            let req_units = pool_policy.wanted_units();
+            if req_units > max_units {
+                fits = false;
+                let raw = pool_policy.raw_requested().unwrap_or(requested_tokens);
+                hints.push(Hint {
+                    what: format!(
+                        "Qwen4 MoE FITQ 2.0 pinned KV pool ({raw} tokens / {req_units} units) \
+                         exceeds available RTX capacity ({max_units} units)"
+                    ),
+                    how: "Lower --pool-tokens or offload routed experts to Sparks.".into(),
+                });
+                max_units
+            } else {
+                req_units
+            }
         }
     } else {
-        let target_units = target_tokens.div_ceil(unit_rows);
-        max_units.min(target_units)
+        max_units.min(pool_policy.max_units())
     };
 
     let pool_tokens = chosen_units
         .checked_mul(unit_rows)
         .context("FITQ 2.0 KV pool token count overflow")?;
-    let selected_kv_tokens = pinned_pool.map_or(pool_tokens, |pin| pin.min(pool_tokens));
-    if layout.context_tokens > 0 && selected_kv_tokens < layout.context_tokens {
-        fits = false;
-        hints.push(Hint {
-            what: match pinned_pool {
-                Some(pin) => format!(
-                    "Qwen4 MoE FITQ 2.0 pinned KV pool ({pin} tokens, admitted {pool_tokens} \
-                     tokens) cannot hold requested context ({} tokens)",
-                    layout.context_tokens
-                ),
-                None => format!(
-                    "Qwen4 MoE FITQ 2.0 available KV pool ({pool_tokens} tokens) cannot hold \
-                     requested context ({} tokens)",
-                    layout.context_tokens
-                ),
-            },
-            how: if pinned_pool.is_some() {
-                "Raise --pool-tokens to at least --context-tokens or lower --context-tokens."
-                    .into()
-            } else {
-                "Lower --context-tokens or add RTX/Spark memory.".into()
-            },
-        });
+    if pool_policy.requested().is_none() && fits {
+        let floor_tokens = pool_policy.floor();
+        let minimum_units = floor_tokens.div_ceil(unit_rows);
+        if chosen_units < minimum_units {
+            fits = false;
+            hints.push(Hint {
+                what: if context.required() > 0 && pool_tokens < context.required() {
+                    format!(
+                        "Qwen4 MoE FITQ 2.0 available KV pool ({pool_tokens} tokens) cannot hold \
+                         requested context ({} tokens)",
+                        context.required()
+                    )
+                } else {
+                    format!(
+                        "Qwen4 MoE FITQ 2.0 available KV pool ({pool_tokens} tokens) is below \
+                         KV_MIN_TOKENS ({floor_tokens} tokens)"
+                    )
+                },
+                how: "Lower KV_MIN_TOKENS / --context-tokens, free RTX VRAM, or offload routed \
+                      experts to Sparks."
+                    .into(),
+            });
+        }
     }
     if chosen_units == 0 && fits {
         fits = false;
@@ -6563,6 +6600,8 @@ mod tests {
         let catalog = Qwen4Fitq2Catalog::open(&view)?;
 
         // --- 1. 1x RTX matching live job `#30877` geometry (`pool=2,000,128`, `slots=16`, Auto 32 GiB host cache) ---
+        // Pin `#30877`'s exact historical pool width (`2,000,128` tokens, captured prior to `#1094`
+        // auto-growth) so every byte assertion stays non-tautologically tied to `#30877`.
         let topo1 = Qwen4Fitq2Topology::new(1, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?;
         let bank1 = verify_program_bank(
             &catalog,
@@ -6591,6 +6630,7 @@ mod tests {
         let mut layout1 =
             make_layout_options(vec![101_973_491_712], 128 << 30, Some(manifest.clone()));
         layout1.context_tokens = 262_144;
+        layout1.pool_tokens = Some(2_000_128);
         layout1.concurrency = 16;
         layout1.state_slots = Some(16);
         layout1.host_cache_bytes = None; // Auto -> 32 GiB (128 x 256 MiB chunks) on 256 GiB host
@@ -6953,6 +6993,610 @@ mod tests {
             format!("{err:#}").contains("explicit host_memory"),
             "missing host_memory must fail closed instead of reading live RAM, got: {err:#}"
         );
+        Ok(())
+    }
+
+    /// Issue `#1094` regression & parity test:
+    /// 1. Native Qwen4 MoE FITQ 2.0 (`POOL_TOKENS=auto`) grows into remaining free RTX memory on
+    ///    1× RTX PRO 6000 (`101,973,491,712` B) far past `DEFAULT_GPU_KV_TOKENS` (`2 << 20`) to
+    ///    the exact last fitting 256-token unit, preserving `other_bytes == 0`, exact
+    ///    `QwenHost::components` portable PTEs, and exact `allocation_granularity_forecast`.
+    /// 2. Given identical free RTX memory, `solve_fitq2_memory_layout` (`fitq2_plan.rs`) and the
+    ///    shared Qwen4 planner (`QwenMoe::forecast` in `moe_plan.rs`) resolve the **exact same KV
+    ///    pool tokens** across Auto above `2 << 20` (`~5.6M` tokens), `KV_MAX_TOKENS` caps,
+    ///    constrained Auto below `2 << 20`, explicit `Fixed(n)` (aligned & unaligned), and
+    ///    fail-closed below minimum (`AGENTIC_FLOOR_TOKENS`, explicit `KV_MIN_TOKENS`,
+    ///    `context_tokens`, oversized `Fixed(n)`, and invalid `MemoryPolicy` bounds).
+    #[test]
+    fn fitq2_auto_kv_pool_grows_into_free_rtx_memory_and_matches_shared_qwen4_planner()
+    -> Result<()> {
+        use crate::placement::families::qwen4::moe_plan::{
+            fixture::{build_union_program_kit, synthetic_qwen4_moe_checkpoint},
+            Model as MoeModel, ProgramKit as MoeProgramKit, QwenMoe, Shape as MoeShape,
+            DECODE_ROWS as MOE_DECODE_ROWS,
+        };
+        use cuteafd_core::{
+            memory_policy::AGENTIC_FLOOR_TOKENS, serving_capacity::DEFAULT_GPU_KV_TOKENS,
+        };
+        use cuteafd_loader_placement::placement::{
+            planner::{
+                serving::BlasHead, Baseline as PlanBaseline, Budget as PlanBudget, EmbeddingHome,
+                Phase,
+            },
+            reserve,
+        };
+
+        // --- Part 1: Native FITQ 2.0 on 1× RTX PRO 6000 grows Auto past 2M across 3bpw / K3.5 / 4bpw ---
+        let pro_total = 101_973_491_712u64;
+        let host_mem = (256u64 << 30, 200u64 << 30);
+        let mut auto_pools = Vec::new();
+        for (label, spec, bank_pair) in [
+            (
+                "3bpw",
+                Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+                QWEN4_FITQ2_3BPW_PAIR,
+            ),
+            (
+                "K3.5",
+                Qwen4Fitq2FixtureSpec::for_flat(FITQ_Q2K3P5),
+                QWEN4_FITQ2_FLAT_3P5_PAIR,
+            ),
+            (
+                "4bpw",
+                Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_4BPW_PAIR),
+                QWEN4_FITQ2_4BPW_PAIR,
+            ),
+        ] {
+            let snap_dir = tempfile::tempdir()?;
+            write_qwen4_fitq2_snapshot(snap_dir.path(), &spec)?;
+            let bank_dir = tempfile::tempdir()?;
+            let manifest = install_fitq2_program_bank(
+                bank_dir.path(),
+                bank_pair,
+                true,
+                false,
+                4,
+                true,
+            )?;
+            let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+            let catalog = Qwen4Fitq2Catalog::open(&view)?;
+            let topo =
+                Qwen4Fitq2Topology::new(1, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?;
+            let bank = verify_program_bank(
+                &catalog,
+                &topo,
+                &manifest,
+                Request::Auto,
+                SparkReplyFormat::Bf16,
+                &[188],
+            )?;
+            let table = Qwen4Fitq2MemoryTable::build(
+                &catalog,
+                &topo,
+                None,
+                Request::Auto,
+                Some(&manifest),
+                SparkReplyFormat::Bf16,
+            )?;
+            let staging = Qwen4Fitq2StagingPlan::build(
+                &view,
+                &catalog,
+                &topo,
+                None,
+                bank.resolved_prefill,
+                bank.tile_order,
+            )?;
+
+            let mut auto_layout =
+                make_layout_options(vec![pro_total], 128 << 30, Some(manifest.clone()));
+            auto_layout.context_tokens = 262_144;
+            auto_layout.pool_tokens = None;
+            auto_layout.concurrency = 16;
+            auto_layout.state_slots = Some(16);
+            auto_layout.host_cache_bytes = None;
+            auto_layout.host_memory = Some(host_mem);
+
+            let (mem_none, fits_none, hints_none) = MemoryPolicy::default().scoped(|| {
+                solve_fitq2_memory_layout(
+                    &catalog,
+                    &topo,
+                    &bank,
+                    &table,
+                    &staging,
+                    &auto_layout,
+                    &manifest,
+                    None,
+                )
+            })?;
+            assert!(fits_none, "{label}: Auto must fit: {hints_none:?}");
+            assert!(
+                mem_none.pool_tokens > DEFAULT_GPU_KV_TOKENS,
+                "{label}: Auto KV pool ({}) must grow past DEFAULT_GPU_KV_TOKENS ({DEFAULT_GPU_KV_TOKENS})",
+                mem_none.pool_tokens
+            );
+            assert!(
+                mem_none.pool_tokens > 5_500_000,
+                "{label}: 1× RTX PRO 6000 Auto KV pool ({}) must grow into remaining free VRAM (> 5.5M)",
+                mem_none.pool_tokens
+            );
+            let d0 = &mem_none.devices[0];
+            assert!(d0.used_bytes() <= d0.capacity_bytes, "{label}: used exceeds capacity");
+            assert!(
+                d0.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other")),
+                "{label}: forbidden 'other' item"
+            );
+            assert!(
+                d0.items
+                    .iter()
+                    .any(|i| i.group == DRIVER_PAGE_TABLES_GROUP && i.bytes > 0),
+                "{label}: missing portable driver page tables"
+            );
+            assert!(
+                d0.items
+                    .iter()
+                    .any(|i| i.group == ALLOCATION_GRANULARITY_GROUP && i.bytes > 0),
+                "{label}: missing allocation granularity forecast"
+            );
+
+            // `pool_tokens: Some(0)` is synonymous with `None` (Auto).
+            let mut zero_layout = auto_layout.clone();
+            zero_layout.pool_tokens = Some(0);
+            let (mem_zero, fits_zero, _) = MemoryPolicy::default().scoped(|| {
+                solve_fitq2_memory_layout(
+                    &catalog,
+                    &topo,
+                    &bank,
+                    &table,
+                    &staging,
+                    &zero_layout,
+                    &manifest,
+                    None,
+                )
+            })?;
+            assert!(fits_zero);
+            assert_eq!(mem_zero.pool_tokens, mem_none.pool_tokens, "{label}: Some(0) == None");
+
+            // Exact-fit tightness: requesting one more 256-token unit MUST fail closed.
+            let mut plus_one = auto_layout.clone();
+            plus_one.pool_tokens = Some(mem_none.pool_tokens + QWEN_UNIT_ROWS as u64);
+            let (_, fits_plus_one, _) = MemoryPolicy::default().scoped(|| {
+                solve_fitq2_memory_layout(
+                    &catalog,
+                    &topo,
+                    &bank,
+                    &table,
+                    &staging,
+                    &plus_one,
+                    &manifest,
+                    None,
+                )
+            })?;
+            assert!(
+                !fits_plus_one,
+                "{label}: pool_tokens + 256 ({}) must exceed RTX capacity (proving no hidden cap)",
+                mem_none.pool_tokens + QWEN_UNIT_ROWS as u64
+            );
+            auto_pools.push((label, mem_none.pool_tokens));
+        }
+        assert!(
+            auto_pools[0].1 > auto_pools[1].1 && auto_pools[1].1 > auto_pools[2].1,
+            "smaller quantized weights must admit strictly larger Auto KV pools: {auto_pools:?}"
+        );
+
+        // --- Part 2: Exact token-for-token parity vs shared Qwen4 planner (`QwenMoe::forecast`) ---
+        let fitq_snap = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(
+            fitq_snap.path(),
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+        )?;
+        let fitq_bank_dir = tempfile::tempdir()?;
+        let fitq_manifest = install_fitq2_program_bank(
+            fitq_bank_dir.path(),
+            QWEN4_FITQ2_3BPW_PAIR,
+            true,
+            false,
+            4,
+            true,
+        )?;
+        let fitq_view = CheckpointView::select(fitq_snap.path(), CoreView::Original)?;
+        let fitq_catalog = Qwen4Fitq2Catalog::open(&fitq_view)?;
+
+        // 2× RTX PRO 6000 Auto also grows across both whole-layer ranks to the last fitting unit.
+        let topo2 =
+            Qwen4Fitq2Topology::new(2, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?;
+        let bank2 = verify_program_bank(
+            &fitq_catalog,
+            &topo2,
+            &fitq_manifest,
+            Request::Auto,
+            SparkReplyFormat::Bf16,
+            &[188, 188],
+        )?;
+        let table2 = Qwen4Fitq2MemoryTable::build(
+            &fitq_catalog,
+            &topo2,
+            None,
+            Request::Auto,
+            Some(&fitq_manifest),
+            SparkReplyFormat::Bf16,
+        )?;
+        let staging2 = Qwen4Fitq2StagingPlan::build(
+            &fitq_view,
+            &fitq_catalog,
+            &topo2,
+            None,
+            bank2.resolved_prefill,
+            bank2.tile_order,
+        )?;
+        let mut layout2 =
+            make_layout_options(vec![pro_total, pro_total], 128 << 30, Some(fitq_manifest.clone()));
+        layout2.context_tokens = 262_144;
+        layout2.pool_tokens = None;
+        layout2.concurrency = 16;
+        layout2.state_slots = Some(16);
+        layout2.host_cache_bytes = None;
+        layout2.host_memory = Some(host_mem);
+        let (mem2, fits2, hints2) = MemoryPolicy::default().scoped(|| {
+            solve_fitq2_memory_layout(
+                &fitq_catalog,
+                &topo2,
+                &bank2,
+                &table2,
+                &staging2,
+                &layout2,
+                &fitq_manifest,
+                None,
+            )
+        })?;
+        assert!(fits2, "2× RTX Auto must fit: {hints2:?}");
+        assert!(
+            mem2.pool_tokens > auto_pools[0].1,
+            "2× RTX whole-layer split ({}) must grow strictly beyond 1× RTX ({})",
+            mem2.pool_tokens,
+            auto_pools[0].1
+        );
+        for dev in &mem2.devices {
+            assert!(dev.used_bytes() <= dev.capacity_bytes);
+            assert!(dev.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other")));
+        }
+        layout2.pool_tokens = Some(mem2.pool_tokens + QWEN_UNIT_ROWS as u64);
+        let (_, fits2_plus_one, _) = MemoryPolicy::default().scoped(|| {
+            solve_fitq2_memory_layout(
+                &fitq_catalog,
+                &topo2,
+                &bank2,
+                &table2,
+                &staging2,
+                &layout2,
+                &fitq_manifest,
+                None,
+            )
+        })?;
+        assert!(!fits2_plus_one, "2× RTX pool_tokens + 256 must fail closed");
+
+        let fitq_topo =
+            Qwen4Fitq2Topology::new(1, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?;
+        let fitq_bank = verify_program_bank(
+            &fitq_catalog,
+            &fitq_topo,
+            &fitq_manifest,
+            Request::Auto,
+            SparkReplyFormat::Bf16,
+            &[188],
+        )?;
+        let fitq_table = Qwen4Fitq2MemoryTable::build(
+            &fitq_catalog,
+            &fitq_topo,
+            None,
+            Request::Auto,
+            Some(&fitq_manifest),
+            SparkReplyFormat::Bf16,
+        )?;
+        let fitq_staging = Qwen4Fitq2StagingPlan::build(
+            &fitq_view,
+            &fitq_catalog,
+            &fitq_topo,
+            None,
+            fitq_bank.resolved_prefill,
+            fitq_bank.tile_order,
+        )?;
+
+        let moe_dir = tempfile::tempdir()?;
+        let (moe_manifest, moe_lib) = build_union_program_kit(moe_dir.path(), false)?;
+        let (moe_expert, moe_core) = MoeProgramKit::beside(&moe_manifest)
+            .unwrap()
+            .open_with_native_lib(false, Some(&moe_lib))?;
+        let moe_model = MoeModel::from_checkpoint(synthetic_qwen4_moe_checkpoint()?)?;
+        let moe_cfg = moe_model.geometry();
+
+        // Keep physical_bytes constant (128 GiB PRO class) and drive exact per-case free RTX
+        // memory via `MemoryPolicy.gpu_cap` so ArchContext & code allowances stay identical.
+        let physical_card = 128u64 << 30;
+        let baseline_pool = 262_144u64;
+
+        let run_fitq2 = |policy: MemoryPolicy,
+                         context_tokens: u64,
+                         pool_tokens: Option<u64>|
+         -> Result<(MemoryLayout, bool, Vec<Hint>)> {
+            let mut opts =
+                make_layout_options(vec![physical_card], 128 << 30, Some(fitq_manifest.clone()));
+            opts.context_tokens = context_tokens;
+            opts.pool_tokens = pool_tokens;
+            opts.concurrency = 16;
+            opts.state_slots = Some(16);
+            opts.host_cache_bytes = Some(0);
+            opts.host_memory = Some(host_mem);
+            policy.scoped(|| {
+                solve_fitq2_memory_layout(
+                    &fitq_catalog,
+                    &fitq_topo,
+                    &fitq_bank,
+                    &fitq_table,
+                    &fitq_staging,
+                    &opts,
+                    &fitq_manifest,
+                    None,
+                )
+            })
+        };
+
+        let run_moe = |policy: MemoryPolicy,
+                       context_tokens: u64,
+                       pool_tokens: Option<u64>|
+         -> Result<cuteafd_loader_placement::placement::planner::ResolvedPlan> {
+            policy.scoped(|| {
+                let shape = MoeShape {
+                    embedding_home: EmbeddingHome::Device(0),
+                    rtx: 1,
+                    sparks: 0,
+                    onboard: Some(moe_cfg.layers),
+                    mtp: false,
+                    mtp_on_sparks: false,
+                    graphs: true,
+                    live_core: false,
+                    prefill_rows: 4096,
+                    prefill_waves: 1,
+                    decode_rows: MOE_DECODE_ROWS,
+                    separate_prefill_slot: true,
+                    context_pin: (context_tokens > 0).then_some(context_tokens),
+                    sequences: 16,
+                    retained_marks: 1,
+                    pool_pin: pool_tokens.filter(|&t| t > 0),
+                    resident_weight_limit: None,
+                    host_cache_bytes: Some(0),
+                    mount_mode: MountMode::DirectMount,
+                    kv_format: cuteafd_core::GqaRowServingLayout::Fp8,
+                };
+                let arch = ArchContext::coordinator(physical_card, None);
+                let budgets = vec![
+                    PlanBudget {
+                        id: "host".into(),
+                        locations: vec![Location::HOST, Location::PINNED],
+                        physical_bytes: host_mem.0,
+                        logical_bytes: host_mem.0,
+                        headroom: reserve::host(host_mem.0, reserve::DEFAULT_HOST_FLOOR),
+                        baseline: PlanBaseline::Forecast {
+                            occupied: host_mem.0 - host_mem.1,
+                            source: "parity host".into(),
+                            assumed: true,
+                        },
+                    },
+                    PlanBudget {
+                        id: "rtx0".into(),
+                        locations: vec![Location::coordinator(0)],
+                        physical_bytes: physical_card,
+                        logical_bytes: policy.gpu_cap_bytes(physical_card),
+                        headroom: reserve::gpu(moe_cfg.family_id()),
+                        baseline: PlanBaseline::Forecast {
+                            occupied: arch.context_bytes,
+                            source: "SM120 context forecast".into(),
+                            assumed: true,
+                        },
+                    },
+                ];
+                let code = vec![
+                    loaded_code_allowance("qwen4moe", "fp8", false, 0, &arch, None).bytes,
+                ];
+                let recipe = QwenMoe::new(
+                    &moe_model,
+                    &shape,
+                    budgets,
+                    &moe_expert,
+                    &moe_core,
+                    code,
+                    BlasHead::TensorLt,
+                )?;
+                recipe.forecast()
+            })
+        };
+
+        // Calibrate exact total RTX bytes consumed at the shared 262,144-token baseline on both
+        // planners so adding `extra_free` bytes gives BOTH planners identical free RTX memory
+        // above 262,144 tokens (adjusting only for their fixed non-KV weight+workspace totals).
+        let (fitq_base_mem, fitq_base_fits, _) =
+            run_fitq2(MemoryPolicy::default(), 262_144, Some(baseline_pool))?;
+        assert!(fitq_base_fits);
+        assert_eq!(fitq_base_mem.pool_tokens, baseline_pool);
+        let fitq_base_used = fitq_base_mem.devices[0].used_bytes();
+
+        let moe_base_solved = run_moe(MemoryPolicy::default(), 262_144, Some(baseline_pool))?;
+        assert_eq!(moe_base_solved.pool_tokens, baseline_pool);
+        let moe_growth = moe_base_solved
+            .phases
+            .iter()
+            .find(|p| p.budget == "rtx0" && p.phase == Phase::Growth)
+            .context("missing rtx0 Growth phase in QwenMoe baseline")?;
+        let moe_base_free = moe_growth.available - (moe_growth.owned + moe_growth.opaque);
+        let moe_base_used = physical_card - moe_base_free;
+
+        let policy_with_free = |base_used: u64, delta_bytes: i64, mut base: MemoryPolicy| {
+            let cap = if delta_bytes >= 0 {
+                base_used.checked_add(delta_bytes as u64).unwrap()
+            } else {
+                base_used.checked_sub(delta_bytes.unsigned_abs()).unwrap()
+            };
+            assert!(cap <= physical_card, "parity test cap {cap} exceeds {physical_card}");
+            base.gpu_cap = Some(cap);
+            base
+        };
+
+        // 2a. Auto above `2 << 20` floor (+55 GiB above 256K -> ~5.6M tokens, matching FITQp K4 / MUL1):
+        let extra_5p6m = 55i64 << 30;
+        let (f_5p6m, f_5p6m_fits, f_5p6m_hints) = run_fitq2(
+            policy_with_free(fitq_base_used, extra_5p6m, MemoryPolicy::default()),
+            262_144,
+            None,
+        )?;
+        let m_5p6m = run_moe(
+            policy_with_free(moe_base_used, extra_5p6m, MemoryPolicy::default()),
+            262_144,
+            None,
+        )?;
+        assert!(f_5p6m_fits, "FITQ2 ~5.6M auto must fit: {f_5p6m_hints:?}");
+        assert!(
+            f_5p6m.pool_tokens > 5_500_000 && f_5p6m.pool_tokens < 5_750_000,
+            "expected ~5.6M KV pool at +55 GiB free above 256K, got {}",
+            f_5p6m.pool_tokens
+        );
+        assert_eq!(
+            f_5p6m.pool_tokens, m_5p6m.pool_tokens,
+            "FITQ2 and shared QwenMoe planner must resolve identical Auto KV pool above 2<<20"
+        );
+
+        // 2b. Auto with explicit `KV_MAX_TOKENS` caps (`2 << 20` and `4 << 20`):
+        for kv_max in [DEFAULT_GPU_KV_TOKENS, 4 << 20] {
+            let base = MemoryPolicy {
+                kv_max: Some(kv_max),
+                ..Default::default()
+            };
+            let (f_cap, f_cap_fits, _) =
+                run_fitq2(policy_with_free(fitq_base_used, extra_5p6m, base), 262_144, None)?;
+            let m_cap =
+                run_moe(policy_with_free(moe_base_used, extra_5p6m, base), 262_144, None)?;
+            assert!(f_cap_fits);
+            assert_eq!(f_cap.pool_tokens, kv_max);
+            assert_eq!(f_cap.pool_tokens, m_cap.pool_tokens);
+        }
+
+        // 2c. Auto constrained BELOW `2 << 20` floor (+12 GiB above 256K -> ~1.3M tokens, >= 262,144):
+        let extra_constrained = 12i64 << 30;
+        let (f_low, f_low_fits, f_low_hints) = run_fitq2(
+            policy_with_free(fitq_base_used, extra_constrained, MemoryPolicy::default()),
+            262_144,
+            None,
+        )?;
+        let m_low = run_moe(
+            policy_with_free(moe_base_used, extra_constrained, MemoryPolicy::default()),
+            262_144,
+            None,
+        )?;
+        assert!(f_low_fits, "constrained Auto >= 262K must fit: {f_low_hints:?}");
+        assert!(
+            f_low.pool_tokens >= AGENTIC_FLOOR_TOKENS && f_low.pool_tokens < DEFAULT_GPU_KV_TOKENS,
+            "expected constrained pool in [262K, 2M), got {}",
+            f_low.pool_tokens
+        );
+        assert_eq!(
+            f_low.pool_tokens, m_low.pool_tokens,
+            "FITQ2 and shared QwenMoe planner must resolve identical Auto KV pool below 2<<20"
+        );
+
+        // 2d. Explicit `Fixed(n)` (both aligned and unaligned) pins strictly without growing:
+        for (pin, expected) in [
+            (2_000_128u64, 2_000_128u64),
+            (1_048_576, 1_048_576),
+            (3_145_728, 3_145_728),
+            (500_000, 500_224),
+        ] {
+            let (f_pin, f_pin_fits, _) = run_fitq2(
+                policy_with_free(fitq_base_used, extra_5p6m, MemoryPolicy::default()),
+                262_144,
+                Some(pin),
+            )?;
+            let m_pin = run_moe(
+                policy_with_free(moe_base_used, extra_5p6m, MemoryPolicy::default()),
+                262_144,
+                Some(pin),
+            )?;
+            assert!(f_pin_fits);
+            assert_eq!(f_pin.pool_tokens, expected);
+            assert_eq!(f_pin.pool_tokens, m_pin.pool_tokens);
+        }
+
+        // 2e. Fail-closed below minimum:
+        // (i) Auto below default `AGENTIC_FLOOR_TOKENS = 262_144` (even with `context_tokens = 0` Auto):
+        let minus_1gib = -(1i64 << 30);
+        let (_, f_below_agentic_fits, f_below_agentic_hints) = run_fitq2(
+            policy_with_free(fitq_base_used, minus_1gib, MemoryPolicy::default()),
+            0,
+            None,
+        )?;
+        let m_below_agentic = run_moe(
+            policy_with_free(moe_base_used, minus_1gib, MemoryPolicy::default()),
+            0,
+            None,
+        );
+        assert!(
+            !f_below_agentic_fits
+                && f_below_agentic_hints
+                    .iter()
+                    .any(|h| h.what.contains("KV_MIN_TOKENS")),
+            "FITQ2 Auto below default 262,144 floor must fail closed: {f_below_agentic_hints:?}"
+        );
+        assert!(
+            m_below_agentic.is_err(),
+            "shared QwenMoe Auto below default 262,144 floor must also fail closed"
+        );
+
+        // (ii) Auto below explicit `KV_MIN_TOKENS = 2_097_152` when only ~1.3M fits:
+        let high_min = MemoryPolicy {
+            kv_min: Some(DEFAULT_GPU_KV_TOKENS),
+            ..Default::default()
+        };
+        let (_, f_below_min_fits, _) = run_fitq2(
+            policy_with_free(fitq_base_used, extra_constrained, high_min),
+            0,
+            None,
+        )?;
+        let m_below_min = run_moe(
+            policy_with_free(moe_base_used, extra_constrained, high_min),
+            0,
+            None,
+        );
+        assert!(!f_below_min_fits, "FITQ2 Auto below explicit KV_MIN_TOKENS must fail closed");
+        assert!(m_below_min.is_err(), "shared QwenMoe Auto below explicit KV_MIN_TOKENS must fail closed");
+
+        // (iii) Explicit `Fixed(n)` exceeding free RTX memory fails closed on both:
+        let (_, f_over_fits, _) = run_fitq2(
+            policy_with_free(fitq_base_used, extra_constrained, MemoryPolicy::default()),
+            262_144,
+            Some(3 << 20),
+        )?;
+        let m_over = run_moe(
+            policy_with_free(moe_base_used, extra_constrained, MemoryPolicy::default()),
+            262_144,
+            Some(3 << 20),
+        );
+        assert!(!f_over_fits, "FITQ2 oversized Fixed(3M) must fail closed");
+        assert!(m_over.is_err(), "shared QwenMoe oversized Fixed(3M) must fail closed");
+
+        // (iv) Invalid `MemoryPolicy` KV bounds (`kv_min > kv_target` or `kv_target > kv_max`) fail closed:
+        for bad_policy in [
+            MemoryPolicy {
+                kv_min: Some(4 << 20),
+                kv_target: Some(2 << 20),
+                ..Default::default()
+            },
+            MemoryPolicy {
+                kv_target: Some(4 << 20),
+                kv_max: Some(2 << 20),
+                ..Default::default()
+            },
+        ] {
+            assert!(run_fitq2(bad_policy, 262_144, None).is_err());
+            assert!(run_moe(bad_policy, 262_144, None).is_err());
+        }
+
         Ok(())
     }
 }

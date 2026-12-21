@@ -3934,6 +3934,8 @@ pub(super) mod tests {
             fs::write(&native_lib, b"fitq2-reconcile-30877-native")?;
 
             let cfg = Qwen4Config::read(snap_dir.path())?;
+            // Pin `#30877`'s exact historical pool width (`2,000,128` tokens, captured prior to
+            // `#1094` auto-growth) so ready `used` and `granularity.tail` stay non-tautological.
             let mut args = make_args(
                 snap_dir.path(),
                 &manifest,
@@ -3944,7 +3946,7 @@ pub(super) mod tests {
                     "--max-context-tokens",
                     "262144",
                     "--pool-tokens",
-                    "0",
+                    "2000128",
                 ],
             )?;
             args.native_lib = native_lib;
@@ -4080,6 +4082,220 @@ pub(super) mod tests {
                 delta, 6_291_456,
                 "{label}: expected exact +6.00 MiB cubin delta against real #30877 measured_used"
             );
+            assert_eq!(snap["ready"]["devices"][0]["owners"]["other_bytes"], 0, "{label}");
+        }
+        Ok(())
+    }
+
+    /// Issue `#1094`: live startup with `--pool-tokens 0` (`Auto`) on 1× RTX PRO 6000 grows the
+    /// KV pool past `DEFAULT_GPU_KV_TOKENS` (`2 << 20`) into remaining free RTX memory (~6.5M-7.1M
+    /// tokens across 3bpw / K3.5 / 4bpw), passes `admit_fitq2_host_memory_with_sample` at the
+    /// grown pool width, and reconciles cleanly with `other_bytes == 0`.
+    #[test]
+    fn fitq2_live_auto_kv_pool_grows_past_2m_and_reconciles_cleanly() -> Result<()> {
+        use crate::shared::memory_report::reconcile;
+        use cuteafd_core::{
+            memory_layout::{Category, DRIVER_PAGE_TABLES_GROUP},
+            memory_policy::{DeviceBreakdown, MemoryPolicy},
+            serving_capacity::DEFAULT_GPU_KV_TOKENS,
+        };
+        use cuteafd_loader_placement::placement::{
+            planner::{PrefillShape, ALLOCATION_GRANULARITY_GROUP},
+            RuntimeSample,
+        };
+        use std::collections::BTreeMap;
+
+        let total = 101_973_491_712u64;
+        let preweight_free = 101_298_995_200u64;
+        let preweight_occupied = total - preweight_free;
+        let module_bytes = 88_080_384u64;
+        let live_host = HostMemory {
+            total: 197_356_064_768,
+            available: 148_105_875_456,
+        };
+
+        for (label, fixture_spec, bank_pair) in [
+            (
+                "3bpw",
+                Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+                QWEN4_FITQ2_3BPW_PAIR,
+            ),
+            (
+                "K3.5",
+                Qwen4Fitq2FixtureSpec::for_flat(FITQ_Q2K3P5),
+                QWEN4_FITQ2_FLAT_3P5_PAIR,
+            ),
+            (
+                "4bpw",
+                Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_4BPW_PAIR),
+                QWEN4_FITQ2_4BPW_PAIR,
+            ),
+        ] {
+            let snap_dir = tempfile::tempdir()?;
+            write_qwen4_fitq2_snapshot(snap_dir.path(), &fixture_spec)?;
+            let bank_dir = tempfile::tempdir()?;
+            let manifest = install_fitq2_program_bank(
+                bank_dir.path(),
+                bank_pair,
+                true,
+                false,
+                4,
+                true,
+            )?;
+            let native_lib = bank_dir.path().join("libcuteafd_native.so");
+            fs::write(&native_lib, b"fitq2-auto-grow-1094-native")?;
+
+            let cfg = Qwen4Config::read(snap_dir.path())?;
+            let mut args = make_args(
+                snap_dir.path(),
+                &manifest,
+                &[
+                    "--local-experts",
+                    "--slots",
+                    "16",
+                    "--max-context-tokens",
+                    "262144",
+                    "--pool-tokens",
+                    "0",
+                ],
+            )?;
+            args.native_lib = native_lib;
+            args.prefill_rows = 4096;
+            let mut prefix = make_prefix_args(&[])?;
+            prefix.resolve_entries(16);
+            args.planner_mark_rule = Some(prefix.mark_rule(16));
+            args.planner_host_prefix = Some((prefix, 16));
+
+            let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+            let exact_ckpt = fitq2_exact_checkpoint(&view, cfg.layers)?;
+            let live =
+                prepare_fitq2_execution_gate(&args, &cfg, view, MountMode::DirectMount, &[188])?;
+            let table = Qwen4Fitq2MemoryTable::build(
+                &live.catalog,
+                &live.topology,
+                None,
+                args.fitq_prefill,
+                Some(&args.manifest),
+                live.spark_reply,
+            )?;
+            let layout = MemoryPolicy::default().scoped(|| {
+                admit_fitq2_live_memory_with_host_memory(
+                    &args,
+                    &live,
+                    &table,
+                    &[Fitq2LiveRtxSample::with_startup_measurements(
+                        preweight_free,
+                        total,
+                        0,
+                        module_bytes,
+                    )],
+                    None,
+                    live_host,
+                    None,
+                )
+            })?;
+            assert!(
+                layout.pool_tokens > DEFAULT_GPU_KV_TOKENS && layout.pool_tokens > 5_500_000,
+                "{label}: live Auto KV pool ({}) must grow into free RTX memory (> 5.5M)",
+                layout.pool_tokens
+            );
+            let d0 = &layout.devices[0];
+            assert!(d0.used_bytes() <= d0.capacity_bytes, "{label}");
+            assert!(
+                d0.items
+                    .iter()
+                    .any(|i| i.group == DRIVER_PAGE_TABLES_GROUP && i.bytes > 0),
+                "{label}"
+            );
+            assert!(
+                d0.items
+                    .iter()
+                    .any(|i| i.group == ALLOCATION_GRANULARITY_GROUP && i.bytes > 0),
+                "{label}"
+            );
+            assert!(
+                d0.items
+                    .iter()
+                    .any(|i| i.category == Category::Kv && i.group == "GQA KV record pool" && i.bytes > 0),
+                "{label}"
+            );
+
+            // Host admission must also succeed cleanly at the grown ~6.5M-7.1M pool width.
+            let admitted_host = admit_fitq2_host_memory_with_sample(
+                &args,
+                &cfg,
+                &exact_ckpt,
+                &live,
+                usize::try_from(layout.pool_tokens)?,
+                262_144,
+                live_host,
+                None,
+            )?;
+            assert!(admitted_host.peak_required_bytes <= admitted_host.budget_available_bytes);
+
+            let gpu0 = RuntimeSample {
+                device: 0,
+                total_bytes: total,
+                free_bytes: preweight_free,
+                context_bytes: preweight_occupied,
+                module_bytes,
+                sms: 188,
+                arch: "sm_120".into(),
+                driver: "13.2".into(),
+            };
+            let policy = MemoryPolicy::default();
+            let onboard = vec![(0..live.topology.onboard_layers).collect::<Vec<_>>()];
+            let prefill = PrefillShape { rows: 4096, waves: 1 };
+            let inputs = crate::families::qwen4::admission::build_allocating_reconciliation_inputs(
+                cfg.family_id(),
+                &args,
+                &[gpu0],
+                &layout,
+                &policy,
+                262_144,
+                prefill,
+                &onboard,
+                0,
+                None,
+                &[],
+                None,
+            )?;
+            let rtx0_owners: DeviceBreakdown =
+                serde_json::from_value(inputs["device.rtx0"].clone())?;
+            assert_eq!(rtx0_owners.other_bytes, 0, "{label}");
+            assert_eq!(
+                inputs["kv_geometry"]["capacity_tokens"].as_u64(),
+                Some(layout.pool_tokens),
+                "{label}"
+            );
+
+            // Simulated ready measurement equal to ready-resident charged bytes must qualify cleanly.
+            let ready_resident_used: u64 = d0
+                .items
+                .iter()
+                .filter(|i| i.lifetime == cuteafd_core::memory_layout::ItemLifetime::ReadyResident)
+                .map(|i| i.bytes)
+                .sum();
+            let mut snap = serde_json::json!({
+                "schema_version": 1, "ready": null, "first_request": null, "qualification": null
+            });
+            let report = reconcile::capture_and_qualify_with(
+                &mut snap,
+                "ready",
+                &inputs,
+                &BTreeMap::new(),
+                &|_| {
+                    Ok(Some((
+                        usize::try_from(total - ready_resident_used)?,
+                        usize::try_from(total)?,
+                        0,
+                    )))
+                },
+                &|_, _| Some((0, 0)),
+            )
+            .context("ready capture must produce qualification report")?;
+            assert!(report.passed, "{label}: ready qualification failed: {:?}", report.violations);
+            assert_eq!(snap["ready"]["devices"][0]["beyond_half_padding"], false, "{label}");
             assert_eq!(snap["ready"]["devices"][0]["owners"]["other_bytes"], 0, "{label}");
         }
         Ok(())
