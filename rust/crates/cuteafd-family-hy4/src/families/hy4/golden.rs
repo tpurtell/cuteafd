@@ -1,7 +1,7 @@
 //! Hy4 (`hy_v4_vl`) coordinator golden runner (`hy4-golden`) for raptor RTX + Sparks (#2550).
 //!
 //! Compares against the published Hy4 fidelity set (`hy4-v1_20261122_own-text-bf16-f32`,
-//! `HY4_FULL_MANIFEST_SHA256`), printing both all-rows and **GENERATED-rows-only** verdicts,
+//! `HY4_FULL_MANIFEST_SHA256`), gating only generated rows,
 //! and verifying exact pages-only prefix restore and graphed vs eager byte-identity.
 use super::cache::Hy4Placement;
 use super::execution::Hy4Engine;
@@ -11,11 +11,12 @@ use crate::families::hy4_common::golden::{
 use crate::shared::golden_scores::{scored_nll, ReferenceRows};
 use crate::shared::memory::device::Device;
 use anyhow::{ensure, Context, Result};
+use cuteafd_bench::{fidelity, fidelity_dataset, fidelity_precision, reference::{Fidelity, Reference}};
 use cuteafd_engine::prefix::{After, PrefixCache, PrefixConfig, PrefixFamily, SnapshotKind};
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_hy4::families::hy4::Hy4Config;
 use cuteafd_core::MlaKvLayout;
-use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, plan::checkpoint::CheckpointView};
+use cuteafd_loader_placement::{formats::mul1_prefill, plan::checkpoint::{Checkpoint, CheckpointView, CoreView}};
 use cuteafd_loader_hy4::plan::families::hy4 as hy4_plan;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -59,7 +60,7 @@ pub struct GoldenArgs {
     /// Validate checkpoint headers, MC views, and target arenas without CUDA.
     #[arg(long)]
     pub check_headers: bool,
-    /// Compute NLL/KL/top-1 against reference tokens and optional logits.
+    /// Compute NLL/KL/top-1 and enforce the generated-row verdict on published sets.
     #[arg(long)]
     pub nll: bool,
     /// Chunk size (rows per unit) for prefill execution.
@@ -79,7 +80,7 @@ pub struct GoldenArgs {
     /// Zero-waste bucketed decode graphs (#648); `on` needs `--decode-graphs`.
     #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
     pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
-    /// Save FP32 logits (`logits.bin`) to this directory.
+    /// Save single-window FP32 logits and published-set `fidelity.json` to this directory.
     #[arg(long, hide = true)]
     pub save_logits: Option<PathBuf>,
     /// Dump per-layer and layer 0..3 sub-block F32 tensors for bisection against python/reference.
@@ -123,8 +124,7 @@ pub struct GoldenArgs {
 fn load_published_hy4_reference(
     root: &Path,
     vocab: usize,
-) -> Result<cuteafd_bench::reference::Reference> {
-    use cuteafd_bench::fidelity_dataset;
+) -> Result<Reference> {
     load_published_reference(
         root,
         vocab,
@@ -134,21 +134,18 @@ fn load_published_hy4_reference(
     )
 }
 
-fn check_headers_only(args: &GoldenArgs) -> Result<()> {
+fn check_headers_only(args: &GoldenArgs, checkpoint: &Checkpoint, cfg: &Hy4Config) -> Result<()> {
     let view = args.attention.core_view;
-    let selected = CheckpointView::select(&args.snapshot, view)?;
-    let checkpoint = Checkpoint::open_view(&selected)?;
-    let cfg = Hy4Config::read(&args.snapshot)?;
-    let model = hy4_plan::Model::open(&checkpoint)?;
+    let model = hy4_plan::Model::open(checkpoint)?;
     let gpus = if args.split_device.is_some() { 2 } else { 1 };
     let modes = cuteafd_loader_hy4::placement::families::hy4::layer_modes(
-        &cfg,
+        cfg,
         gpus,
         cuteafd_loader_placement::placement::AttentionPlacement::Context,
     );
     let arenas = cuteafd_loader_hy4::families::hy4::weight_layout::target_arenas(
-        &checkpoint,
-        &cfg,
+        checkpoint,
+        cfg,
         &model.core,
         &modes,
         gpus,
@@ -165,19 +162,73 @@ fn check_headers_only(args: &GoldenArgs) -> Result<()> {
     Ok(())
 }
 
-pub async fn run_golden(args: GoldenArgs) -> Result<()> {
-    let qualification = cuteafd_loader_placement::formats::mul1_prefill::qualification_precision()?;
-    if qualification.is_some() {
-        ensure!(!args.check_headers && !args.decode && !args.verify_waves && args.resume_at.is_empty(),
-            "Hy4 MUL1 qualification requires a prefill golden run");
+fn check_qualification(args: &GoldenArgs) -> Result<()> {
+    ensure!(!args.decode && !args.verify_waves && args.resume_at.is_empty(),
+        "Hy4 MUL1 qualification requires a prefill golden run");
+    ensure!(matches!(args.attention.core_view, CoreView::K6Compact | CoreView::K8Compact),
+        "Hy4 MUL1 qualification requires k6-compact or k8-compact");
+    ensure!(args.golden.is_some(), "Hy4 MUL1 qualification requires --golden");
+    Ok(())
+}
+
+fn fidelity_run(args: &GoldenArgs, reference: &Reference, score: Fidelity, unit: usize,
+    decode_rows: usize, seconds: f64) -> Result<fidelity::Run> {
+    let model = cuteafd_api::openai::snapshot_model_id(&args.snapshot)
+        .unwrap_or_else(|| args.snapshot.display().to_string());
+    let view = args.attention.core_view.name();
+    let precision = fidelity_precision::resolve(&model, Some(&args.snapshot),
+        &serde_json::json!([{"name": "core-view", "value": view}]), &reference.checkpoint, None)?;
+    // Only the complete panel is eligible for paired full-tier prefill comparisons.
+    let scored: std::collections::HashSet<_> = score.records.iter()
+        .map(|row| (row.window.as_str(), row.position)).collect();
+    ensure!(scored.len() == score.records.len(), "duplicate Hy4 fidelity rows");
+    let full = reference.windows.iter().all(|w|
+        w.positions.iter().all(|p| scored.contains(&(w.id.as_str(), p.pos))));
+    Ok(fidelity::Run {
+        schema: "cuteafd.fidelity.run/2".into(), arm: view.into(), checkpoint: model,
+        family: Some("hy4".into()), set_sha256: reference.set_sha256.clone(),
+        reference_sha256: fidelity_dataset::HY4_FULL_MANIFEST_SHA256.into(), tier: if full { "full" } else { "quick" }.into(),
+        path_shape: if args.decode { "decode-shaped" } else { "prefill-shaped" }.into(),
+        kl_kind: "reference-top1024-plus-tail".into(), verify_rows: args.decode.then_some(decode_rows),
+        dataset: Some(serde_json::json!({"repository": fidelity_dataset::REPOSITORY,
+            "revision": fidelity_dataset::HY4_FULL_REVISION, "config": fidelity_dataset::HY4_FULL_CONFIG,
+            "qualification": "reference"})),
+        reference_selection: None, standard_balance: None, engine: "hy4-native".into(),
+        settings: serde_json::json!({"core_view": view, "mla_kv_cache": args.kv_cache.label(),
+            "decode_rows": decode_rows, "prefill_units": unit, "prefill_waves": args.prefill_waves,
+            "decode": args.decode, "decode_graphs": args.decode_graphs}),
+        seconds, score, floor_top1: reference.expect.top1_min, floor_kl: reference.expect.kl_max,
+        precision: Some(precision), tripwire_expect: reference.expect.tripwires.clone(),
+    })
+}
+
+fn report_verdict(args: &GoldenArgs, run: fidelity::Run) -> Result<()> {
+    let decision = fidelity::verdict(&run);
+    println!("hy4-golden generated-row verdict positions={} pass={} reasons={:?}",
+        decision.generated.positions, decision.pass, decision.reasons);
+    if let Some(dir) = &args.save_logits {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(dir.join("fidelity.json"),
+            serde_json::to_vec(&serde_json::json!({"run": run, "verdict": decision}))?)?;
     }
-    if args.check_headers {
-        return check_headers_only(&args);
+    if args.nll {
+        ensure!(decision.pass, "hy4-golden generated-row fidelity verdict failed: {:?}", decision.reasons);
+    }
+    Ok(())
+}
+
+pub async fn run_golden(args: GoldenArgs) -> Result<()> {
+    let qualification = mul1_prefill::qualification_precision()?;
+    if qualification.is_some() {
+        check_qualification(&args)?;
     }
     let view = args.attention.core_view;
     let selected = CheckpointView::select(&args.snapshot, view)?;
     let checkpoint = Checkpoint::open_view(&selected)?;
     let cfg = Hy4Config::read(&args.snapshot)?;
+    if args.check_headers && qualification.is_none() {
+        return check_headers_only(&args, &checkpoint, &cfg);
+    }
     cfg.release_geometry()?;
 
     let golden_dir = args
@@ -247,6 +298,17 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
         .unwrap_or(raw_tokens.len())
         .max(max_resume);
     let unit = args.prefill_units.unwrap_or(max_seq).min(4096);
+    if let Some(precision) = qualification {
+        let minimum = match precision {
+            mul1_prefill::Precision::A8 => 1,
+            mul1_prefill::Precision::A16 => mul1_prefill::ROUTE_MIN_ROWS,
+        };
+        ensure!(max_seq.min(unit) >= minimum,
+            "Hy4 qualification prompts are too short to run {precision:?} MUL1 prefill");
+        if args.check_headers {
+            return check_headers_only(&args, &checkpoint, &cfg);
+        }
+    }
     let max_pages = if !args.resume_at.is_empty() {
         (max_seq.div_ceil(64) * 3 + 16).max(64)
     } else if args.verify_waves {
@@ -898,6 +960,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
 
     if let Some(windows) = &selected_windows {
         let vocab = cfg.vocab_size;
+        let started = std::time::Instant::now();
         let mut all_records = Vec::new();
         for win in windows {
             engine.reset_golden()?;
@@ -939,6 +1002,8 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
             }
             if args.last_layer == cfg.layers - 1 {
                 let score = score_window_direct_tail(win, &scored_slices, vocab);
+                ensure!(score.missing == 0 && score.positions == win.positions.len(),
+                    "Hy4 window {} missing scored rows", win.id);
                 let gen_win = cuteafd_bench::reference::Fidelity::from_records(
                     score.records.iter().filter(|r| r.role == "gen").cloned().collect(),
                 );
@@ -969,7 +1034,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
                 all_records.extend(score.records);
             }
         }
-        if args.last_layer == cfg.layers - 1 && !all_records.is_empty() {
+        if args.last_layer == cfg.layers - 1 {
             let gen_records: Vec<_> = all_records.iter().filter(|r| r.role == "gen").cloned().collect();
             let ctx_records: Vec<_> = all_records.iter().filter(|r| r.role == "ctx").cloned().collect();
             let agg = cuteafd_bench::reference::Fidelity::from_records(all_records);
@@ -994,6 +1059,11 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
                     ctx_agg.positions, ctx_agg.nll, ctx_agg.ref_nll, ctx_agg.nll - ctx_agg.ref_nll,
                     ctx_agg.kl, ctx_agg.top1 * 100.0, ctx_agg.top3_contained * 100.0,
                 );
+            }
+            if args.nll || args.save_logits.is_some() {
+                let reference = published.as_ref().context("missing Hy4 published reference")?;
+                report_verdict(&args, fidelity_run(&args, reference, agg, unit, decode_rows,
+                    started.elapsed().as_secs_f64())?)?;
             }
         }
         if args.decode_graphs {
@@ -1058,6 +1128,50 @@ mod tests {
     }
 
     use clap::Parser;
+
+    fn parse(extra: &[&str]) -> anyhow::Result<super::GoldenArgs> {
+        let argv = ["cuteafd", "hy4-golden", "--snapshot", "/model", "--check-headers"];
+        let crate::cli::Commands::Hy4Golden(args) =
+            crate::cli::Cli::try_parse_from(argv.into_iter().chain(extra.iter().copied()))?.command
+        else { anyhow::bail!("Hy4 golden command not parsed") };
+        Ok(args)
+    }
+
+    #[test]
+    fn mul1_headers_require_compact_prefill_and_reference() -> anyhow::Result<()> {
+        for view in ["k6-compact", "k8-compact"] {
+            let mut args = parse(&["--core-view", view, "--golden", "/panel"])?;
+            super::check_qualification(&args)?;
+            args.decode = true;
+            assert!(super::check_qualification(&args).is_err());
+        }
+        assert!(super::check_qualification(&parse(&["--core-view", "k6-compact"])?).is_err());
+        assert!(super::check_qualification(&parse(&["--core-view", "original", "--golden", "/panel"])?).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires installed Hy4 MC, published reference and A8 qualification"]
+    async fn installed_mul1_headers_and_verdict() -> anyhow::Result<()> {
+        assert_eq!(super::mul1_prefill::qualification_precision()?, Some(super::mul1_prefill::Precision::A8));
+        let panel = std::env::var("CUTEAFD_TEST_GOLDEN")?;
+        for view in ["k6-compact", "k8-compact"] {
+            let mut args = parse(&["--core-view", view, "--golden", &panel, "--nll"])?;
+            args.snapshot = std::env::var("CUTEAFD_SNAPSHOT")?.into();
+            super::run_golden(args.clone()).await?;
+            let cfg = super::Hy4Config::read(&args.snapshot)?;
+            let reference = super::load_published_hy4_reference(std::path::Path::new(&panel), cfg.vocab_size)?;
+            let dir = tempfile::tempdir()?;
+            args.save_logits = Some(dir.path().to_owned());
+            let run = super::fidelity_run(&args, &reference, super::Fidelity::default(), 2048, 64, 0.)?;
+            assert_eq!(run.settings["core_view"], view);
+            assert_eq!(run.precision.as_ref().unwrap().expert_bpw, 4.);
+            assert!(super::report_verdict(&args, run).unwrap_err().to_string().contains("no generated rows"));
+            let report: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join("fidelity.json"))?)?;
+            assert_eq!(report["verdict"]["pass"], false);
+        }
+        Ok(())
+    }
 
     #[test]
     fn hy4_golden_cli_parses_peers_and_resume() -> anyhow::Result<()> {
