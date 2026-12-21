@@ -472,8 +472,8 @@ def test_glmf_fitq_plain8_takes_the_fused_k8_and_live_programs_on_a_tree_that_fu
 
 
 def _glmf_build(monkeypatch):
-    """Every dense family but Ergo (static) and the other FITQ core families (Qwen4 MoE, NemoChonk)."""
-    return tuple(f for f in load_exporter(monkeypatch)["FAMILY_SHAPES"] if f not in ("ergo", "qwen4moe", "nemochonk"))
+    """Every dense family but Ergo (static) and the other FITQ core families (Qwen4 MoE, NemoChonk, Glimmer)."""
+    return tuple(f for f in load_exporter(monkeypatch)["FAMILY_SHAPES"] if f not in ("ergo", "qwen4moe", "nemochonk", "glimmer"))
 
 
 def _fitq_exporter(monkeypatch, supported, fused=False, a8=False, q4k6=True):
@@ -808,7 +808,7 @@ def test_shared_geometries_export_every_selected_familys_codebooks(monkeypatch, 
                 for item in module["shapes_for"]((family,)):
                     bits = module["_bits"](item)
                     own = set(module["_codebooks"](item[0], bits))
-                    assert own <= exported[(*item[1:4], bits)], (build, item, own)
+                    assert own <= exported.get((*item[1:4], bits), set()), (build, item, own)
     rows = module["row_policies"](("hy4", "qwen4moe"))
     qkv = {p["codebook"] for p in rows if (p["input_features"], p["output_features"]) == (2048, 8192)
            and p.get("bits", 6) == 6}
@@ -1602,3 +1602,73 @@ def test_nemochonk_dense_trellis_fitq_and_zero_collateral_drift(monkeypatch, tmp
         assert fp8_items64[f"n{n}_k{k}_m64"] == ("attention_projection", {"max_rows": 64})
         assert fp8_items64[f"n{n}_k{k}_m128"] == ("attention_projection", {"max_rows": 128, "decode_rows": 128})
         assert fp8_items64[f"n{n}_k{k}_m4096"] == ("attention_projection", {"max_rows": 4096})
+
+
+def test_muse_glimmer_fitq2_dense_k6_shapes_and_zero_collateral_drift(monkeypatch):
+    """#1074 Muse-Glimmer-1.5-30B FITQ 2.0 dense fq6 shapes: 10 exact H128-aligned TP1/TP2
+    geometries, F32 egress on TP2 side=2 reductions, FITQ q4k6 + A8 prefill only (no MCG/MUL1/K8),
+    fitq_srow_bytes=4 binding, clean empty export when dense FITQ is unsupported, and zero drift on
+    every existing family."""
+    plain = _fitq_exporter(monkeypatch, True, fused=True, a8=True, q4k6=True)
+
+    shapes = plain["GLIMMER_SHAPES"]
+    assert len(shapes) == 10
+    assert plain["shapes_for"](("glimmer",)) == shapes  # K6 fq6 only, zero K8 clones.
+    assert all(k % 128 == 0 and n % 128 == 0 for _, k, n, *_ in shapes)
+    assert sorted(item[0] for item in shapes if plain["output_dtype"](*item[1:4]) == "f32") == [
+        "glimmer_mlp_down_tp2",
+        "glimmer_o_tp2",
+    ]
+    assert sorted(item[0] for item in shapes if plain["output_dtype"](*item[1:4]) == "bf16") == [
+        "glimmer_kv",
+        "glimmer_kv_tp2",
+        "glimmer_mlp_down",
+        "glimmer_mlp_gu",
+        "glimmer_mlp_gu_tp2",
+        "glimmer_o",
+        "glimmer_q",
+        "glimmer_q_tp2",
+    ]
+
+    policies = plain["row_policies"](("glimmer",))
+    assert len(policies) == 10
+    progs = plain["programs"](families=("glimmer",), input_dtype="bf16")
+    names = {p[0] for p in progs}
+    assert len(names) == len(progs)
+    for policy in policies:
+        assert policy["codebook"] == "fitq_q4k6"
+        assert "bits" not in policy  # K6 omits default bits key
+        assert "fused_program" not in policy
+        assert policy["native_program"] in names
+        assert policy["native_input"] in names
+        assert policy["output_program"] in names
+        assert policy["a8_program"] in names
+        assert len(f"dense_trellis_k6_{policy['native_program']}".encode("utf-8")) < 128
+        assert len(f"dense_trellis_k6_{policy['a8_program']}".encode("utf-8")) < 128
+
+    # bind_fitq_srow(..., 4) binds FP32 row scales to all 20 FITQ linears (10 A16 + 10 A8) and leaves transforms alone.
+    work = [("dense_trellis_k6", *item) for item in progs]
+    fam_manifest = {}
+    plain["bind_fitq_srow"](work, fam_manifest, 4)
+    assert fam_manifest == {"fitq_srow_bytes": 4}
+    fitq_entries = [entry for entry in work if entry[2].startswith("trellis_linear")]
+    transform_entries = [entry for entry in work if not entry[2].startswith("trellis_linear")]
+    assert len(fitq_entries) == 20
+    assert all(entry[3]["fitq_srow_bytes"] == 4 for entry in fitq_entries)
+    assert all("fitq_srow_bytes" not in entry[3] for entry in transform_entries)
+
+    # Older pin without dense FITQ emits zero policies and zero orphaned transforms for glimmer.
+    no_fitq = _fitq_exporter(monkeypatch, False)
+    assert no_fitq["row_policies"](("glimmer",)) == []
+    assert no_fitq["programs"](families=("glimmer",), input_dtype="bf16") == []
+
+    # Combining glimmer with all existing families causes zero collateral drift on existing programs/policies.
+    sys.modules["b12x.integration.cuteafd.trellis_linear"].compile_trellis_linear_static_aot = lambda **params: params
+    existing = tuple(f for f in plain["FAMILY_SHAPES"] if f != "glimmer")
+    base_progs = plain["programs"](families=existing, input_dtype="bf16")
+    base_policies = plain["row_policies"](existing)
+    combo_progs = plain["programs"](families=(*existing, "glimmer"), input_dtype="bf16")
+    combo_policies = plain["row_policies"]((*existing, "glimmer"))
+    base_by_name = {p[0]: p[:3] for p in base_progs}
+    assert {p[0]: p[:3] for p in combo_progs if p[0] in base_by_name} == base_by_name
+    assert combo_policies[:len(base_policies)] == base_policies

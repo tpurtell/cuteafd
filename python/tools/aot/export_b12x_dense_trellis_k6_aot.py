@@ -356,9 +356,25 @@ NEMOCHONK_SHAPES = (
     ("nemochonk_nano_shared_down_tp2", 2048, 3072, 2),
     ("nemochonk_nano_lm_head", 3072, 262144, 1),
 )
-FAMILY_SHAPES = {"inkling2": INKLING_SHAPES, "kimik3": KIMI_SHAPES, "glm": GLM_SHAPES, "glmf": GLMF_SHAPES, "step5": STEP5_SHAPES, "muse": MUSE_SHAPES, "ml4": ML4_SHAPES, "hy4f": HY4F_SHAPES, "hy4": HY4_SHAPES, "ernie55f": ERNIE55F_SHAPES, "ergo": ERGO_SHAPES, "qwen4moe": QWEN4MOE_SHAPES, "v41": V41_SHAPES, "nemochonk": NEMOCHONK_SHAPES}
+# Muse-Glimmer-1.5-30B FITQ 2.0 dense fq6 core (#1074): H=6656, I=19968,
+# Q/attn.gate=4096, KV=256 (52 dense layers; vocab=202048 stays native BF16
+# because 202048 % 128 == 64). Every TP1 and TP2 shape is H128-aligned;
+# FITQ fq6 only (srow_bytes=4), with F32 egress on TP2 input-sharded outputs.
+GLIMMER_SHAPES = (
+    ("glimmer_q", 6656, 4096, 1),
+    ("glimmer_kv", 6656, 256, 1),
+    ("glimmer_o", 4096, 6656, 1),
+    ("glimmer_mlp_gu", 6656, 19968, 1),
+    ("glimmer_mlp_down", 19968, 6656, 1),
+    ("glimmer_q_tp2", 6656, 2048, 1),
+    ("glimmer_kv_tp2", 6656, 128, 1),
+    ("glimmer_o_tp2", 2048, 6656, 2),
+    ("glimmer_mlp_gu_tp2", 6656, 9984, 1),
+    ("glimmer_mlp_down_tp2", 9984, 6656, 2),
+)
+FAMILY_SHAPES = {"inkling2": INKLING_SHAPES, "kimik3": KIMI_SHAPES, "glm": GLM_SHAPES, "glmf": GLMF_SHAPES, "step5": STEP5_SHAPES, "muse": MUSE_SHAPES, "ml4": ML4_SHAPES, "hy4f": HY4F_SHAPES, "hy4": HY4_SHAPES, "ernie55f": ERNIE55F_SHAPES, "ergo": ERGO_SHAPES, "qwen4moe": QWEN4MOE_SHAPES, "v41": V41_SHAPES, "nemochonk": NEMOCHONK_SHAPES, "glimmer": GLIMMER_SHAPES}
 F32_OUTPUTS = (262144, 163840, 154880, 128896, 202112, 204800, 201088, 100608, 100480, 120832, 60416, 248320, 129280, 64640)
-F32_GEOMETRIES = frozenset({(4096, 8192, 2), (2048, 8192, 2), (16384, 8192, 2)})
+F32_GEOMETRIES = frozenset({(4096, 8192, 2), (2048, 8192, 2), (16384, 8192, 2), (2048, 6656, 2), (9984, 6656, 2)})
 
 
 def output_dtype(k, n, side, f32_outputs=F32_OUTPUTS):
@@ -541,7 +557,7 @@ INKLING_TARGET_F32_GEOMETRIES = frozenset(
 # fused K8 program (and its live twin) once the pinned tree compiles it, exactly
 # as MCG/MUL1 do; until then they run the unfused three-program path.
 FITQ_DENSE_CODES = {6: ("fitq_q4k6",), 8: ("fitq_plain8",)}
-FITQ_DENSE_FAMILIES = ("glmf", "qwen4moe", "nemochonk")
+FITQ_DENSE_FAMILIES = ("glmf", "qwen4moe", "nemochonk", "glimmer")
 FITQ_DENSE_PREFIXES = tuple(f"{family}_" for family in FITQ_DENSE_FAMILIES)
 
 
@@ -758,6 +774,8 @@ def _codebooks(name, bits=6, shared=None):
         return _fitq_dense(bits)
     if name.startswith("inkling_head_rank"):
         return ("mcg",)
+    if name.startswith("glimmer_"):
+        return _fitq_dense(bits)
     if name.startswith(("hy4f_", "hy4_", "ernie55f_", "ergo_", "v41_")):
         return ("mul1",)
     return ("mcg", "mul1", *(_fitq_dense(bits) if name.startswith(FITQ_DENSE_PREFIXES) else ()))
@@ -928,9 +946,13 @@ def programs_for_shapes(shapes, *, max_rows=4096, f32_outputs=F32_OUTPUTS, input
     core_dtype = {"input_dtype": "bf16"} if input_dtype == "bf16" else {}
     ingress_dtype = {"output_dtype": "bf16"} if input_dtype == "bf16" else {}
     result = []
+    active = []
     for item in shapes:
         name, k, n, side = item[:4]
-        for codebook in _codebooks(name, _bits(item), shared):
+        books = _codebooks(name, _bits(item), shared)
+        if books:
+            active.append(item)
+        for codebook in books:
             params = dict(input_features=k, output_features=n, bits=_bits(item),
                           codebook=codebook, sharded_side=side,
                           rotation_count=1, max_rows=max_rows, **core_dtype)
@@ -939,7 +961,7 @@ def programs_for_shapes(shapes, *, max_rows=4096, f32_outputs=F32_OUTPUTS, input
             result.append((f"trellis_{name}_{codebook}{_suffix(item)}", "trellis_linear", params,
                            partial(compile_trellis_linear_aot, **params)))
     natural_ks = sorted({
-        item[1] for item in shapes
+        item[1] for item in active
         if any(not _is_fitq_codebook(book) for book in _codebooks(item[0], _bits(item), shared))
     })
     for k in natural_ks:
@@ -961,7 +983,7 @@ def programs_for_shapes(shapes, *, max_rows=4096, f32_outputs=F32_OUTPUTS, input
             result.append((f"trellis_input_k{k}_bf16_fitq2", "trellis_input", params,
                            partial(compile_trellis_input_aot, **params)))
     for n, dtype in sorted({(item[2], output_dtype(*item[1:4], f32_outputs))
-                            for item in shapes}):
+                            for item in active}):
         params = dict(features=n, output_dtype=dtype, max_rows=max_rows)
         result.append((f"trellis_output_n{n}_{dtype}", "trellis_output", params,
                        partial(compile_trellis_output_aot, **params)))

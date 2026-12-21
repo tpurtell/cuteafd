@@ -46,16 +46,20 @@ QWEN4_MOE_RELEASE_BITS = {
     'wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC': 4,
     'wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC': 4,
 }
+MUSE_GLIMMER_RELEASES = (
+    'meta-models/Muse-Glimmer-1.5-30B',
+    'wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6',
+)
 PROGRAM_SWITCHES = dict(deepseek_v4='DSV4', glm5='GLM', glm5_flash='GLMF', mimo_v2='MIMO', qwen4='QWEN4',
                         qwen4_moe='QWEN4_MOE', qwen3_5='QWEN_DENSE', step5='STEP5', kimi_k3='KIMIK3',
-                        muse_spark='MUSE', mistral_large4='ML4', minimax_m3='MINIMAX',
+                        muse_spark='MUSE', muse_glimmer='MUSE_GLIMMER', mistral_large4='ML4', minimax_m3='MINIMAX',
                         inkling2='INKLING2', inkling2_mini='INKLING2_MINI', hy4_flash='HY4F', hy4='HY4',
                         ernie55_flash='ERNIE55F', lfm3='LFM3', ling3='LING3', ergo='ERGO',
                         nemochonk='NEMOCHONK')
 # Families whose bundled vision tower runs the shared BF16 attention exports
 # (native/shared/cuda/vision_runtime.cu shared-runtime towers, including PE and
 # independent still towers). MiMo's ABI-1 tower and V4.1's own tower need none.
-VISION_ATTENTION_FAMILIES = {'qwen4', 'qwen4_moe', 'glm5_flash', 'muse_spark', 'mistral_large4',
+VISION_ATTENTION_FAMILIES = {'qwen4', 'qwen4_moe', 'glm5_flash', 'muse_spark', 'muse_glimmer', 'mistral_large4',
                              'minimax_m3', 'kimi_k3', 'inkling2', 'inkling2_mini', 'step5', 'hy4_flash', 'hy4',
                              'nemochonk'}
 NATIVE_FAMILY_TOKENS = {'deepseek', 'glm', 'glmf', 'mimo', 'mimof', 'mimop', 'qwen', 'qwen4', 'step', 'step5'}
@@ -628,6 +632,7 @@ _FITQ2_MANIFEST = 'fitq_manifest.json'
 _FITQ2_TILE_ORDER = 'input_major'
 _FITQ2_ROTATION = 128
 _FITQ2_FAMILIES = frozenset({'glm5_flash', 'qwen4_moe', 'nemochonk'})
+_FITQ2_DENSE_FAMILIES = frozenset({'muse_glimmer'})
 _FITQ2_NAME_KEYS = frozenset({'embedding', 'experts', 'head', 'layers'})
 _FITQ2_ROUTED_MARKERS = {
     'fq2': 2020,
@@ -768,6 +773,8 @@ def config_quant_format(config):
     method = str(quant.get('quant_method') or quant.get('method') or '').strip().lower()
     algo = str(quant.get('moe_quant_algo') or quant.get('quant_algo') or '').strip().lower()
     store = str(quant.get('store_dtype') or '').strip().lower()
+    if method == 'fitq':
+        return 'fitq'
     if method in ('nvfp4', 'modelopt') or algo == 'nvfp4':
         return 'nvfp4'
     if method in ('fp8', 'mxfp8', 'mxfp4', 'bf16', 'compressed-tensors') or algo in ('fp8', 'mxfp4') or store in ('fp8', 'mxfp4', 'bf16'):
@@ -868,6 +875,41 @@ def fitq_native_scope(values, env):
         if codes == {registry.FITQ_Q_CODES[key] or 'fitq_t4' for key in pair}:
             return f':exl3-k{tag}-fitq'
     raise ValueError(f'Expected a supported FITQ 2.0 expert pair in {path}, got {codes}')
+
+
+def _dense_fitq2_srow_bytes(values) -> str | None:
+    """Derive dense FITQ 2.0 row-scale byte width ('4' for FP32 s_row), or None if not FITQ 2.0.
+
+    Readers key on container `format == "FITQ"`, `version == 2`, and `meta.required_features`
+    rather than pinning `"2.0-dev"` in `config.json`.
+    """
+    snapshot = checkpoint_snapshot(values, default_model='')
+    config = checkpoint_config(values, default_model='')
+    if config is not None:
+        quant = config.get('quantization_config') or (config.get('text_config') or {}).get('quantization_config')
+        if not isinstance(quant, dict) or str(quant.get('quant_method') or '').strip().lower() != 'fitq':
+            return None
+        manifest_name = str(quant.get('manifest') or 'fitq_manifest.json').strip() or 'fitq_manifest.json'
+        manifest_path = snapshot / manifest_name if snapshot is not None else None
+        if manifest_path is None or not manifest_path.is_file():
+            return '4'
+        manifest = json.loads(manifest_path.read_text())
+        if manifest.get('format') != 'FITQ' or manifest.get('version') != 2:
+            raise ValueError(
+                f'unsupported FITQ manifest container in {manifest_path}: '
+                f'format={manifest.get("format")!r} version={manifest.get("version")!r}'
+            )
+        meta = manifest.get('meta') or {}
+        if not isinstance(meta, dict):
+            raise ValueError(f'invalid FITQ manifest meta in {manifest_path}')
+        features = meta.get('required_features', [])
+        if features:
+            raise ValueError(f'unsupported FITQ required_features in {manifest_path}: {features!r}')
+        return '4'
+    model = str(values.get('MODEL_ID') or values.get('MODEL') or '').strip()
+    slug = model.rsplit('/', 1)[-1].lower()
+    tokens = set(re.split(r'[^a-z0-9.]+', slug)) - {''}
+    return '4' if 'fitq2' in tokens else None
 
 
 def fitq2_native_scope(family, values, env) -> str:
@@ -1128,9 +1170,9 @@ def family_scopes(cards, config_reader):
             if card_config is not None
             else bool(card_model) and not Path(card_model).expanduser().is_dir() and model_id_format(card_model) == 'fitq'
         )
-        if is_fitq2_card and family not in _FITQ2_FAMILIES:
+        if is_fitq2_card and family not in (_FITQ2_FAMILIES | _FITQ2_DENSE_FAMILIES):
             raise ValueError(
-                f'FITQ 2.0 checkpoints run on GLM 5.3 Flash, Qwen4 MoE and NemoChonk only, not {family}'
+                f'FITQ 2.0 checkpoints run on GLM 5.3 Flash, Qwen4 MoE, NemoChonk and Muse-Glimmer only, not {family}'
             )
         if family == 'qwen3_5':
             if count or values.get('SPARK_HOSTS') or values.get('EXPERT_BACKEND') == 'spark':
@@ -1140,6 +1182,13 @@ def family_scopes(cards, config_reader):
             if count or values.get('SPARK_HOSTS') or values.get('EXPERT_BACKEND') == 'spark':
                 raise ValueError('LFM3 is RTX-only and has no Spark layout')
             env['CUTEAFD_WIP_LFM3_AOT'] = 'ON'
+        if family == 'muse_glimmer':
+            if count or values.get('SPARK_HOSTS') or values.get('EXPERT_BACKEND') == 'spark':
+                raise ValueError('Muse-Glimmer is a 0-Spark dense model and has no Spark expert layout')
+            env['CUTEAFD_WIP_MUSE_GLIMMER_AOT'] = 'ON'
+            srow = _dense_fitq2_srow_bytes(values)
+            if srow is not None and env.setdefault('CUTEAFD_WIP_FITQ_SROW_BYTES', srow) != srow:
+                raise ValueError('FITQ checkpoints with different row-scale widths need separate WIP slots')
         if family == 'ling3':
             env['CUTEAFD_WIP_LING3_AOT'] = 'ON'
             if not 0 <= count <= 8:
@@ -1482,9 +1531,10 @@ def config_family(values):
     model = values.get('MODEL_ID', DEFAULT_MODEL_ID)
     config = checkpoint_config(values)
     if config is not None:
-        # Build-scope recognition alone must not add ERNIE to the launcher's
-        # runtime dispatch table. The E3 target runtime is still pending.
+        # Build-scope recognition alone must not add ERNIE or staging Muse-Glimmer
+        # to the launcher's runtime dispatch table before M2/M3 land.
         detected = ('ernie55_flash' if config.get('model_type') == 'ernie5_5_moe'
+                    else 'muse_glimmer' if config.get('model_type') == 'muse_glimmer'
                     else checkpoint_family.describe(config)[0])
         require_mapping(detected)
         if declared and declared != detected:
@@ -1500,6 +1550,8 @@ def config_family(values):
         return 'ergo'
     if model in QWEN4_MOE_RELEASES:
         return 'qwen4_moe'
+    if model in MUSE_GLIMMER_RELEASES:
+        return 'muse_glimmer'
     raise ValueError(f'cannot derive WIP AOT family for {model}: checkpoint config.json is missing; '
                      'download its metadata or set FAMILY in the build config')
 
@@ -1884,7 +1936,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path)
     parser.add_argument('--set', action='append', default=[])
-    family_choices = sorted(set(getattr(checkpoint_family, 'FAMILIES', {}).values()) | {'ernie55_flash', 'qwen4_moe', 'nemochonk'}) or None
+    family_choices = sorted(set(getattr(checkpoint_family, 'FAMILIES', {}).values()) | {'ernie55_flash', 'qwen4_moe', 'nemochonk', 'muse_glimmer'}) or None
     parser.add_argument('--family', choices=family_choices)
     parser.add_argument('--role', choices=('coordinator', 'spark'), default='coordinator')
     parser.add_argument('--check-programs', type=Path)

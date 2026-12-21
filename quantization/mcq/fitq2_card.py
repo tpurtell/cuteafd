@@ -43,7 +43,9 @@ class CardError(ValueError):
 
 
 def code_bits(code):
-    """``fq2p5`` -> 2.5, ``fq6`` -> 6.0, ``fq0p75`` -> 0.75 (the FITQ 2.0 code names)."""
+    """``fq2p5`` -> 2.5, ``fq6`` -> 6.0, ``fq0p75`` -> 0.75, ``plain8`` -> 8.0 (the FITQ 2.0 code names)."""
+    if code == "plain8":
+        return 8.0
     match = re.fullmatch(r"fq(\d+)(?:p(\d+))?", str(code))
     if match is None:
         raise CardError(f"not a FITQ 2.0 code name: {code!r}")
@@ -154,7 +156,7 @@ class Package:
 def _experts(package):
     experts = package.records("expert")
     if not experts:
-        raise CardError("the package has no routed expert matrices")
+        return None
     counts = Counter(r["code"] for r in experts.values())
     elements = Counter()
     for r in experts.values():
@@ -219,26 +221,36 @@ def render(output, *, name, siblings=None, source_snapshot=None, fidelity=None):
     dataset = provenance.get("dataset") or {}
     family = package.addendum.get("family") or package.config.get("model_type")
     experts = _experts(package)
-    codes = _codes(experts["counts"])
-    target = provenance.get("expert_bits")
-    exact = len(codes) > 1 and isinstance(target, (int, float)) and abs(experts["mean"] - target) < 5e-7
+    quantized_core = {n: r for n, r in package.tensors.items()
+                      if r.get("role") in ("core", "head") and r.get("kind") in ("packed", "plain8")}
     weight_bytes = sum(row["bytes"] for row in package.shards)
     tables = package.records("table")
     table_long, table_short = TABLES.get(family, ("Tables kept whole in their own files", "tables"))
 
-    if len(codes) == 1:
-        mix = f"every expert matrix in the one code `{codes[0]}`"
-        expert_cell = f"FITQ 2.0: `{codes[0]}` × {_number(experts['total'])} matrices (one code); {experts['mean']:.6f} bpw"
-    else:
-        counts = [experts["counts"][c] for c in codes]
-        if len(codes) == 2 and counts[0] == counts[1]:
-            mix = f"half of the expert matrices in the `{codes[0]}` code and half in `{codes[1]}`"
-            share = " (half and half)"
+    if experts is not None:
+        codes = _codes(experts["counts"])
+        target = provenance.get("expert_bits")
+        exact = len(codes) > 1 and isinstance(target, (int, float)) and abs(experts["mean"] - target) < 5e-7
+        if len(codes) == 1:
+            mix = f"every expert matrix in the one code `{codes[0]}`"
+            expert_cell = f"FITQ 2.0: `{codes[0]}` × {_number(experts['total'])} matrices (one code); {experts['mean']:.6f} bpw"
         else:
-            mix = "the expert matrices in " + _join(f"`{c}` ({_number(n)})" for c, n in zip(codes, counts))
-            share = ""
-        expert_cell = (f"FITQ 2.0: {_join(f'`{c}` × {_number(n)}' for c, n in zip(codes, counts))} matrices{share}; "
-                       f"mean {experts['mean']:.6f} bpw")
+            counts = [experts["counts"][c] for c in codes]
+            if len(codes) == 2 and counts[0] == counts[1]:
+                mix = f"half of the expert matrices in the `{codes[0]}` code and half in `{codes[1]}`"
+                share = " (half and half)"
+            else:
+                mix = "the expert matrices in " + _join(f"`{c}` ({_number(n)})" for c, n in zip(codes, counts))
+                share = ""
+            expert_cell = (f"FITQ 2.0: {_join(f'`{c}` × {_number(n)}' for c, n in zip(codes, counts))} matrices{share}; "
+                           f"mean {experts['mean']:.6f} bpw")
+    else:
+        if not quantized_core:
+            raise CardError("the package has no quantized matrices")
+        elements = Counter()
+        for r in quantized_core.values():
+            elements[r.get("code", "plain8")] += r["shape"][0] * r["shape"][1]
+        dense_mean = sum(code_bits(code) * n for code, n in elements.items()) / sum(elements.values())
     lines = ["---", "library_name: cuteafd", f"license: {license_id}"]
     if upstream.get("license_name"):
         lines.append(f"license_name: {upstream['license_name']}")
@@ -246,11 +258,21 @@ def render(output, *, name, siblings=None, source_snapshot=None, fidelity=None):
               "base_model_relation: quantized", f"pipeline_tag: {pipeline}"]
     if dataset.get("repo_id"):
         lines += ["datasets:", f"- {dataset['repo_id']}"]
-    lines += ["tags:", "- fitq", "- fitq2", "- quantized", "- mixture-of-experts"] + ([f"- {family}"] if family else [])
+    tags = ["tags:", "- fitq", "- fitq2", "- quantized"]
+    if experts is not None:
+        tags.append("- mixture-of-experts")
+    if family:
+        tags.append(f"- {family}")
+    lines += tags
     lines += ["---", "", f"# {name.replace('-FITQ2-', ' FITQ2 ', 1)}", ""]
-    lines.append(f"[{title}]({HUB}/{repo}) with its routed experts in FITQ 2.0 at {'exactly ' if exact else ''}"
-                 f"{experts['mean']:.6f} bits per weight, {mix}. The dense core is one FITQ 2.0 {core} core. Weights: "
-                 f"{len(package.shards)} safetensors files, {weight_bytes / 1e9:.2f} GB.")
+    if experts is not None:
+        lines.append(f"[{title}]({HUB}/{repo}) with its routed experts in FITQ 2.0 at {'exactly ' if exact else ''}"
+                     f"{experts['mean']:.6f} bits per weight, {mix}. The dense core is one FITQ 2.0 {core} core. Weights: "
+                     f"{len(package.shards)} safetensors files, {weight_bytes / 1e9:.2f} GB.")
+    else:
+        lines.append(f"[{title}]({HUB}/{repo}) with its dense linear layers in FITQ 2.0 ({core}, "
+                     f"{_number(len(quantized_core))} matrices, {dense_mean:.6f} bits per weight). Weights: "
+                     f"{len(package.shards)} safetensors files, {weight_bytes / 1e9:.2f} GB.")
     lines += ["", f"Built for [cuteafd]({GITHUB}). **Loading it needs CuteAFD's FITQ 2.0 loader.** FITQ 2.0 stores "
                   f"packed codes in a standard safetensors container, described by `{MANIFEST}` and `{ADDENDUM}`. "
                   "Transformers, vLLM and other runtimes cannot load this repository.",
@@ -261,9 +283,10 @@ def render(output, *, name, siblings=None, source_snapshot=None, fidelity=None):
                   + ", ".join(f"[{n}]({HUB}/{r})" for n, r in others) + "."]
 
     # What is encoded how.
-    lines += ["", "## What is encoded how", "", "| Part | Encoding |", "| --- | --- |",
-              f"| Routed experts: {experts['layers']}, {experts['each']}, {experts['projections']} "
-              f"({_number(experts['total'])} matrices) | {expert_cell} |"]
+    lines += ["", "## What is encoded how", "", "| Part | Encoding |", "| --- | --- |"]
+    if experts is not None:
+        lines.append(f"| Routed experts: {experts['layers']}, {experts['each']}, {experts['projections']} "
+                     f"({_number(experts['total'])} matrices) | {expert_cell} |")
     dense = package.records("core")
     head = package.records("head")
     head_names = [f"`{n.removesuffix('.weight')}`" for n in sorted(head)]
@@ -275,16 +298,22 @@ def render(output, *, name, siblings=None, source_snapshot=None, fidelity=None):
     natives = package.records("native")
     if natives:
         lead = "Vision tower, embeddings" if package.vision() else "Embeddings"
-        lines.append(f"| {lead}, routers, norms and other small tensors ({_number(len(natives))}) | As in the source |")
+        if experts is not None:
+            lines.append(f"| {lead}, routers, norms and other small tensors ({_number(len(natives))}) | As in the source |")
+        else:
+            native_head = any(n == "lm_head.weight" or n.endswith(".lm_head.weight") for n in natives)
+            middle = ", `lm_head`, norms" if native_head else ", norms"
+            lines.append(f"| {lead}{middle} and other native tensors ({_number(len(natives))}) | As in the source |")
     if tables:
         lines.append(f"| {table_long} ({_number(len(tables))}) | As in the source |")
-    rotations = {r.get("rot_in") for r in package.tensors.values() if r.get("kind") == "packed"}
+    rotations = {r.get("rot_in") for r in package.tensors.values() if r.get("kind") in ("packed", "plain8")}
     rotation = f", with a {rotations.pop()}-wide rotation" if len(rotations) == 1 else ""
     lines += ["", f"Every quantized matrix carries input signs (±1) and FP32 row scales{rotation}."]
 
     # File layout.
-    lines += ["", "## File layout", "", "Each file holds whole layers; the experts and the core never share a file.",
-              "", "| File | Holds |", "| --- | --- |"]
+    layout_intro = ("Each file holds whole layers; the experts and the core never share a file."
+                    if experts is not None else "Each file holds whole layers.")
+    lines += ["", "## File layout", "", layout_intro, "", "| File | Holds |", "| --- | --- |"]
     core_shards = [i for i, row in enumerate(package.shards) if row["group"] == "core"]
     rows, pending = [], []
 
@@ -304,20 +333,29 @@ def render(output, *, name, siblings=None, source_snapshot=None, fidelity=None):
         flush()
         if row["group"] == "core":
             has_head = any(r.get("role") == "head" for r in here)
-            vision = package.vision() and any(r.get("role") == "native" and re.search(r"visual|vision", n)
-                                              for n, r in package.tensors.items() if r["shard"] == index)
-            natives_here = any(r.get("role") == "native" for r in here)
+            shard_natives = [n for n, r in package.tensors.items() if r["shard"] == index and r.get("role") == "native"]
+            vision = package.vision() and any(re.search(r"visual|vision", n) for n in shard_natives)
+            natives_here = bool(shard_natives)
+            layers = {r["layer"] for r in here if r.get("role") == "core"}
             if len(core_shards) == 1:
                 text = f"The {core} core" + (" and head" if has_head else "")
-            else:
-                layers = {r["layer"] for r in here if r.get("role") == "core"}
+                kept = "every tensor kept as in the source"
+                extras = (["the vision tower"] if vision else []) + ([kept] if natives_here else [])
+                if extras:
+                    text = f"{text}, {_join(extras)}"
+                if natives_here and tables:
+                    text += f" except the {table_short}"
+            elif layers or has_head:
                 text = f"The {core} core" + (f" of {_span(layers)}" if layers else "") + (" and head" if has_head else "")
-            kept = "every tensor kept as in the source" if len(core_shards) == 1 else "tensors kept as in the source"
-            extras = (["the vision tower"] if vision else []) + ([kept] if natives_here else [])
-            if extras:
-                text = f"{text}, {_join(extras)}"
-            if natives_here and tables and len(core_shards) == 1:
-                text += f" except the {table_short}"
+                extras = (["the vision tower"] if vision else []) + (["tensors kept as in the source"] if natives_here else [])
+                if extras:
+                    text = f"{text}, {_join(extras)}"
+            elif vision and all(re.search(r"visual|vision", n) for n in shard_natives):
+                text = "The vision tower (kept as in the source)"
+            elif vision:
+                text = "The vision tower and tensors kept as in the source"
+            else:
+                text = "Tensors kept as in the source"
         elif row["group"] in ("experts", "mtp"):
             layers = {r["layer"] for r in here if r.get("role") == "expert"}
             signs = " with their input signs" if any(r.get("role") == "signs" for r in here) else ""

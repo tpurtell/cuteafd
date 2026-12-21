@@ -1,16 +1,25 @@
 """Family adapters: the only family-specific code in MCQ.
 
-``glm5_flash`` is the first adapter and the worked example; ``_template`` is the
-file a new family copies. The calibration contract (``units``, ``read_plan``,
-``build``, ``stages``, ``routes``, ``expert_math``, ``finish``) is in
-``calibrate.py``; the writer, the probe and the verifier add the few
-methods listed in ``_template.py``.
+``glm5_flash`` is the first adapter and the worked example; ``muse_glimmer`` is
+the dense-only FITQ 2.0 example; ``_template`` is the file a new family copies.
+The calibration contract (``units``, ``read_plan``, ``build``, ``stages``,
+``routes``, ``expert_math``, ``finish``) is in ``calibrate.py``; the writer, the
+probe and the verifier add the few methods listed in ``_template.py``.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 import importlib
 from typing import Callable
+
+# Dense-only family adapters (zero routed experts): declared here so stdlib-only
+# CLI recipe validation can identify them without importing PyTorch.
+DENSE_ONLY = frozenset({"muse_glimmer"})
+
+
+def is_dense_only(name) -> bool:
+    """Whether ``name`` is a registered dense-only family adapter."""
+    return isinstance(name, str) and name in DENSE_ONLY
 
 
 # Tensor roles every adapter shares, named for what a tensor does rather than for its checkpoint name or layer. An

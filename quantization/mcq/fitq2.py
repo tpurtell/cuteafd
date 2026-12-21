@@ -55,9 +55,18 @@ CODES = {name: dict(words=row[0], centre=row[2], unit_bits=row[3], bits=row[4])
          for name, row in reference.V2_CODES.items()}
 WIDTH_CODES = {row["bits"]: name for name, row in CODES.items()}
 # A standalone package has one core width, shared by its dense projections, head and eligible MTP projections.
+# Dense-only checkpoints (zero routed experts) may request any single FITQ 2.0 width (any trellis code or plain8).
 CORE_CODES = {name: CODES[name]["bits"] for name in naming.FITQ2_PACKED_CORES}
 CORE_CODES["plain8"] = 8
+DENSE_CORE_CODES = {**{name: row["bits"] for name, row in CODES.items()}, **CORE_CODES}
+DENSE_WIDTH_CODES = {bits: name for name, bits in DENSE_CORE_CODES.items()}
 DEFAULT_CORE_CODE = naming.FITQ2_DEFAULT_CORE
+_OUTER_VISION = re.compile(r"(?:^|\.)(?:visual|vision_|patch_merger|pre_mm_projector)")
+
+
+def has_routed_experts(adapter):
+    """Whether ``adapter`` owns any routed-expert projection in its units."""
+    return any(module.expert for unit in adapter.units() for module in adapter.modules(unit))
 ITEM_BYTES = {"BOOL": 1, "U8": 1, "I8": 1, "F8_E4M3": 1, "F8_E5M2": 1, "U16": 2, "I16": 2, "F16": 2, "BF16": 2,
               "U32": 4, "I32": 4, "F32": 4, "U64": 8, "I64": 8, "F64": 8}
 NUMPY = {"U32": (np.uint32, np.int32), "F32": (np.float32,), "U8": (np.uint8,)}
@@ -230,8 +239,14 @@ class Plan:
         for name in self.order:
             r = self.records[name]
             stacks.setdefault(self.place[name], {})[name] = sum(p[3] for p in self._parts(name))
-            keys[name] = (("table", name) if r["stack"] == "tables" else
-                          ("layer", ("", r["layer"])) if r["layer"] >= 0 else ("outer", r["unit"]))
+            if r["stack"] == "tables":
+                keys[name] = ("table", name)
+            elif r["layer"] >= 0:
+                keys[name] = ("layer", ("", r["layer"]))
+            elif r["kind"] == "exact" and _OUTER_VISION.search(name):
+                keys[name] = ("outer", f"{r['unit']}:vision")
+            else:
+                keys[name] = ("outer", r["unit"])
         planned = [(stack, names) for stack in STACKS if stack in stacks
                    for names in file_layout.pack_stack(stacks[stack], min_bytes=min_bytes, max_bytes=max_bytes,
                                                        unit_of=keys.__getitem__)]
@@ -434,9 +449,15 @@ class Plan:
     def from_adapter(cls, adapter, *, core_code=DEFAULT_CORE_CODE, mix=None, **bounds):
         """The plan of one adapter's pass: its native tensors exact, its core modules at ``core_code``, its routed
         experts at their width (a drafter's in the ``mtp`` stack), or with ``mix`` (``allocate.Split``) at the widths
-        it lays out until ``decide``. The adapter is built with core width ``CORE_CODES[core_code]``."""
-        if core_code not in CORE_CODES:
-            raise ValueError(f"core_code is one of {', '.join(CORE_CODES)}")
+        it lays out until ``decide``. MoE adapters take ``CORE_CODES`` (``fq6`` or ``plain8``); dense-only adapters
+        (zero routed experts) take any single code in ``DENSE_CORE_CODES`` and no ``mix``."""
+        routed = has_routed_experts(adapter)
+        allowed_codes = CORE_CODES if routed else DENSE_CORE_CODES
+        if core_code not in allowed_codes:
+            raise ValueError(f"core_code is one of {', '.join(allowed_codes)}")
+        if not routed and mix is not None:
+            raise ValueError("a dense-only checkpoint has no routed experts to mix")
+        core_bits = allowed_codes[core_code]
         own = {} if mix is None else dict(mix.layout())
         stored = getattr(adapter, "stored", lambda name: None)
         extras = getattr(adapter, "extras", lambda unit: {})
@@ -486,9 +507,9 @@ class Plan:
                         "mtp" if module.drafter else "experts", "expert"
                 else:
                     code, stack, role = core_code, "core", "head" if unit == "head" else "core"
-                    if module.bits != (CORE_CODES[core_code],):
+                    if module.bits != (core_bits,):
                         raise ValueError(f"{module.name}: the adapter quantizes the core at {module.bits}, "
-                                         f"core_code {core_code} is {CORE_CODES[core_code]}")
+                                         f"core_code {core_code} is {core_bits}")
                 items.append(Linear(module.name + ".weight", code, (module.out_features, module.in_features), unit,
                                     layer, stack, role, open=bits is not None))
         if own:

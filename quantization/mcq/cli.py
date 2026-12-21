@@ -88,6 +88,7 @@ class Recipe:
 
     @classmethod
     def load(cls, path):
+        from . import adapters, fitq2
         from .calibrate import NumericContract
         from .mc_package import check_core_widths
         document = tomllib.loads(Path(path).read_text())
@@ -101,6 +102,13 @@ class Recipe:
             raise ValueError(f"long_context is one of {', '.join(LONG_CONTEXT)}")
         if document.pop("rotation", "128") != "128":
             raise ValueError("MCQ requires rotation 128")
+        dense = adapters.is_dense_only(document.get("adapter"))
+        if (dense and "expert_bits" not in document and isinstance(document.get("codebooks"), list)
+                and document["codebooks"] == [fitq2.CODEBOOK]):
+            inferred = fitq2.DEFAULT_CORE_CODE if core_code is None else core_code
+            if not isinstance(inferred, str) or inferred not in fitq2.DENSE_CORE_CODES:
+                raise ValueError(f"core_code is one of {', '.join(fitq2.DENSE_CORE_CODES)}")
+            document["expert_bits"] = fitq2.DENSE_CORE_CODES[inferred]
         unknown = sorted(set(document) - set(RECIPE_KEYS))
         if unknown:
             raise ValueError(f"unknown recipe key {', '.join(unknown)}: a recipe has exactly these keys: "
@@ -128,17 +136,29 @@ class Recipe:
         if any(name == "fitq" for name, _ in variants):
             raise ValueError('use codebooks = ["fitq2"] with core_widths = [] for FITQ 2.0')
         check_core_widths(widths)
-        core_code = _core_code([name for name, _ in variants], core_code, widths, refit)
+        core_code = _core_code([name for name, _ in variants], core_code, widths, refit,
+                               dense=dense, bits=bits)
         allowed = {field.name for field in fields(NumericContract)}
         if not isinstance(numerics, dict) or not {"covariance", "host_class"} <= numerics.keys() <= allowed:
             raise ValueError(f"[numerics] pins covariance and host_class, and may pin {sorted(allowed)}")
         if core_code is not None:
-            mix, target = _fitq2_outputs(mix, target)
-            from . import fitq2
-            given = {bits for _, bits in variants} | {bits for entry in mix or () for bits in entry}
-            if bad := sorted(given - set(fitq2.WIDTH_CODES)):
-                raise ValueError(f"FITQ 2.0 has no expert code at {bad} bits: routed experts take "
-                                 f"{sorted(fitq2.WIDTH_CODES)} (plain8 is a core_code only)")
+            if dense:
+                if mix is not None or target is not None:
+                    raise ValueError("a dense-only checkpoint has no routed experts to mix")
+                given = {b for _, b in variants}
+                if bad := sorted(given - set(fitq2.DENSE_WIDTH_CODES)):
+                    raise ValueError(f"FITQ 2.0 has no dense code at {bad} bits: dense checkpoints take "
+                                     f"{sorted(fitq2.DENSE_WIDTH_CODES)}")
+                expected_bits = fitq2.DENSE_CORE_CODES[core_code]
+                if given != {expected_bits}:
+                    raise ValueError(f"dense-only FITQ 2.0 width {sorted(given)} differs from core_code "
+                                     f"{core_code} ({expected_bits} bits)")
+            else:
+                mix, target = _fitq2_outputs(mix, target)
+                given = {bits for _, bits in variants} | {bits for entry in mix or () for bits in entry}
+                if bad := sorted(given - set(fitq2.WIDTH_CODES)):
+                    raise ValueError(f"FITQ 2.0 has no expert code at {bad} bits: routed experts take "
+                                     f"{sorted(fitq2.WIDTH_CODES)} (plain8 is a core_code only)")
         elif mix is not None:
             pairs = mix if isinstance(mix, list) and mix and all(isinstance(pair, list) for pair in mix) else [mix]
             if (not all(isinstance(pair, list) and len(pair) == 2 and all(map(naming.is_width, pair))
@@ -183,8 +203,9 @@ class Recipe:
                         else self.expert_target} if self.expert_widths else {}))
 
 
-def _core_code(codebooks, core_code, widths, refit):
-    """The recipe's FITQ 2.0 core code: ``fq6`` by default; None for a recipe without ``fitq2``."""
+def _core_code(codebooks, core_code, widths, refit, *, dense=False, bits=None):
+    """The recipe's FITQ 2.0 core code: ``fq6`` by default (or any single FITQ 2.0 code for a
+    dense-only adapter); None for a recipe without ``fitq2``."""
     from . import fitq2
     if fitq2.CODEBOOK not in codebooks:
         if core_code is not None:
@@ -195,9 +216,12 @@ def _core_code(codebooks, core_code, widths, refit):
     if widths or refit:
         raise ValueError(f"a {fitq2.CODEBOOK} recipe keeps core_widths = [], rotation 128 and no refit_scales: the "
                          "core takes core_code, every rotation is 128 x 128 and FITQ always refits")
-    core_code = fitq2.DEFAULT_CORE_CODE if core_code is None else core_code
-    if not isinstance(core_code, str) or core_code not in fitq2.CORE_CODES:
-        raise ValueError(f"core_code is one of {', '.join(fitq2.CORE_CODES)}")
+    allowed = fitq2.DENSE_CORE_CODES if dense else fitq2.CORE_CODES
+    if core_code is None:
+        core_code = (fitq2.DENSE_WIDTH_CODES.get(bits, fitq2.DEFAULT_CORE_CODE)
+                     if dense else fitq2.DEFAULT_CORE_CODE)
+    if not isinstance(core_code, str) or core_code not in allowed:
+        raise ValueError(f"core_code is one of {', '.join(allowed)}")
     return core_code
 
 
@@ -373,7 +397,7 @@ def _options(recipe, expert_bits=None):
     """The adapter's options. A FITQ 2.0 recipe supplies exactly one core width from its code."""
     from . import fitq2
     code = getattr(recipe, "core_code", None)
-    core = (fitq2.CORE_CODES[code],) if code else recipe.core_widths
+    core = (fitq2.DENSE_CORE_CODES[code],) if code else recipe.core_widths
     return dict(core_widths=core,
                 expert_bits=recipe.expert_bits if expert_bits is None else expert_bits)
 
@@ -436,11 +460,17 @@ def _package_plans(recipe, adapter_class, source, adapter, units, rows, codecs):
         plans = {row.name: _plan(recipe, _planned(adapter_class, source, recipe, adapter, units, row.expert_bits),
                                  codecs[row.codebook].codebook, row.widths) for row in rows}
         return plans, {name: plan.mix for name, plan in plans.items()}
+    routed = fitq2.has_routed_experts(adapter)
     mixed = any(row.widths for row in rows)
+    if not routed and (mixed or recipe.expert_widths is not None):
+        raise ValueError("a dense-only checkpoint has no routed experts to mix")
     matrices = allocate.matrices(adapter) if mixed else None
     plans, splits = {}, {}
     for row in rows:
         codec = codecs[row.codebook]
+        if not routed and row.expert_bits != fitq2.DENSE_CORE_CODES[recipe.core_code]:
+            raise ValueError(f"dense-only FITQ 2.0 width {row.expert_bits} differs from core_code "
+                             f"{recipe.core_code} ({fitq2.DENSE_CORE_CODES[recipe.core_code]} bits)")
         splits[row.name] = allocate.Ladder(row.widths or (row.expert_bits,), row.expert_bits, matrices, codec) \
             if mixed else None
         subject = adapter if row.widths or row.expert_bits == recipe.expert_bits else adapter_class(
@@ -742,8 +772,9 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
                       components=manifest["components"], corpus_manifest_xxh3_128=identity["corpus"],
                       activations=calibrate.ACTIVATIONS, tool=tool_commit(),
                       **({} if gpu_memory is None else {"gpu_memory": gpu_memory}))
-    sums = None if not fitq and plans[rows[0].name].plain else reply_ref.LayerSums(root / "reply-ref/layers",
-                                                                                   reply_ref.decoder_units(adapter))
+    has_routed = bool(reply_ref.routed_layers(adapter))
+    sums = None if (not has_routed or (not fitq and plans[rows[0].name].plain)) else reply_ref.LayerSums(
+        root / "reply-ref/layers", reply_ref.decoder_units(adapter))
     # Resolved before layer 0: the sidecar of a complete pass names its producer.
     commit = reply_ref.producer_commit((provenance["tool"] or {}).get("commit")) if sums and adapter.complete else None
     acquire(create=True)

@@ -73,6 +73,7 @@ KINDS = ("package", "stage", "discarded", "run-root", "empty-dir")
 STATUSES = ("planned", "renamed", "removed")
 CARD_TAGS = ("exl3", "mixture-of-experts")
 FITQ2_CARD_TAGS = ("fitq", "fitq2", "mixture-of-experts")
+FITQ2_DENSE_CARD_TAGS = ("fitq", "fitq2")
 FITQ2_LOADER = "FITQ 2.0 loader"          # a FITQ 2.0 card says the package needs CuteAFD's FITQ 2.0 loader
 FITQ2_FIDELITY = "Engine fidelity"         # and states the engine fidelity, "not measured yet" without a receipt
 FORK_LOADER_LIBRARIES = ("pypcre==0.6.6", "logbar==0.4.16")   # The fork's extension loader; not in the dev images.
@@ -194,12 +195,30 @@ def fitq2_source(package):
     return source
 
 
+def fitq2_has_experts(package):
+    """Whether a FITQ 2.0 package's manifest contains routed expert records (defaults True when no manifest is present)."""
+    manifest = Path(package) / "fitq_manifest.json"
+    if not manifest.is_file():
+        return True
+    try:
+        document = json.loads(manifest.read_text())
+    except ValueError as error:
+        raise Refused(f"{manifest} is not JSON: {error}") from None
+    tensors = document.get("tensors") if isinstance(document, dict) else None
+    if not isinstance(tensors, dict):
+        return True
+    return any(isinstance(record, dict) and record.get("role") == "expert" for record in tensors.values())
+
+
 def check_card(card, package=None, name=None):
     """The card's front matter; for a FITQ 2.0 package also ``base_model`` = its source and its 2.0 name."""
     keys = front_matter(Path(card).read_text())
     tags = keys.get("tags") if isinstance(keys.get("tags"), list) else []
     source = fitq2_source(package) if package is not None else None
-    wanted = FITQ2_CARD_TAGS if source is not None else CARD_TAGS
+    if source is not None:
+        wanted = FITQ2_CARD_TAGS if fitq2_has_experts(package) else FITQ2_DENSE_CARD_TAGS
+    else:
+        wanted = CARD_TAGS
     missing = [key for key in ("base_model", "license") if not isinstance(keys.get(key), str)]
     if keys.get("library_name") != "cuteafd" or missing or not set(wanted) <= set(tags):
         raise Refused(f"the card's front matter needs library_name: cuteafd, base_model, license and the tags "
