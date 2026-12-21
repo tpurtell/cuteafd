@@ -28,6 +28,7 @@ FAMILY_CRATES: dict[str, str] = {
     "ling3": "cuteafd-loader-ling3",
     "mimo_v2": "cuteafd-loader-mimo-v2",
     "minimax_m3": "cuteafd-loader-minimax-m3",
+    "muse_glimmer": "cuteafd-loader-muse-glimmer",
     "muse_spark": "cuteafd-loader-muse-spark",
     "qwen3_5": "cuteafd-loader-qwen3-5",
     "qwen4": "cuteafd-loader-qwen4",

@@ -45,6 +45,7 @@ cuteafd-loader-mimo-v2 = { path = "../cuteafd-loader-mimo-v2" }
 cuteafd-loader-glm5-flash = { path = "../cuteafd-loader-glm5-flash" }
 cuteafd-loader-minimax-m3 = { path = "../cuteafd-loader-minimax-m3" }
 cuteafd-loader-ernie55-flash = { path = "../cuteafd-loader-ernie55-flash" }
+cuteafd-loader-muse-glimmer = { path = "../cuteafd-loader-muse-glimmer" }
 cuteafd-loader-muse-spark = { path = "../cuteafd-loader-muse-spark" }
 cuteafd-loader-qwen3-5 = { path = "../cuteafd-loader-qwen3-5" }
 cuteafd-loader-ling3 = { path = "../cuteafd-loader-ling3" }
