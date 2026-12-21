@@ -656,6 +656,52 @@ where
     })
 }
 
+/// Resolve per-rank SM121 Spark EXL3 workspace bounds for a FITQ 2.0 checkpoint during coordinator
+/// startup (`#993` / `#1053`):
+///
+/// - When SM121 `tp<world>-rank*` layouts are installed beside `PROGRAMS.json`, returns their exact
+///   per-rank bounds (`Ok(Some(per_rank))`).
+/// - On a separated SM120 coordinator container (no local `tp<world>-rank*` directories):
+///   - Pair/flat packages return `Ok(None)` so `recipe::solve` uses the offline pair/flat Spark
+///     workspace estimate, matching `placement::solve_fitq2` and `plan_fitq2_spark_admission` (while
+///     remote Spark workers remain verified by `SparkAdmission::plan_fitq2_remote_workers`).
+///   - Slot-class (`Fitq2RoutedPrograms::Slots`) packages have no offline Spark workspace estimate
+///     and fail closed.
+fn resolve_fitq2_spark_exl3_workspaces(
+    cfg: &NemoChonkConfig,
+    fitq2: &cuteafd_loader_nemochonk::families::nemochonk::fitq2::Fitq2Catalog,
+    codebook: cuteafd_loader_io::Exl3Codebook,
+    tiers: &[usize],
+    spark_world: usize,
+    executions: &cuteafd_core::SparkExecutions,
+    fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
+    manifest_path: &std::path::Path,
+) -> Result<Option<Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes>>> {
+    let per_rank = workspace::spark_exl3_workspaces_from_fitq2_if_installed(
+        cfg,
+        codebook,
+        tiers,
+        spark_world,
+        executions,
+        fitq_prefill,
+        Some(fitq2.a8_block),
+        Some(manifest_path),
+    )?;
+    if per_rank.is_none() {
+        if let cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms::Slots(class) =
+            fitq2.routed
+        {
+            bail!(
+                "NemoChonk FITQ 2.0 slot class {} package has no offline Spark workspace estimate \
+                 (it holds pair and flat programs only); install its tp{spark_world}-rank* layouts \
+                 beside PROGRAMS.json",
+                class.name()
+            );
+        }
+    }
+    Ok(per_rank)
+}
+
 pub(super) fn with_runtime<T>(
     request: Request<'_>,
     run: impl for<'r, 'a> FnOnce(Runtime<'r, 'a>) -> Result<T>,
@@ -1020,21 +1066,16 @@ pub(super) fn with_runtime<T>(
             let RoutedBackend::Exl3 { codebook, tiers } = &routed_backend else {
                 unreachable!("checked is_exl3")
             };
-            let per_rank = workspace::spark_exl3_workspaces_from_fitq2_if_installed(
+            resolve_fitq2_spark_exl3_workspaces(
                 cfg,
+                fitq2,
                 *codebook,
                 tiers,
                 peers.len(),
                 &executions,
                 resolved.fitq_prefill,
-                Some(fitq2.a8_block),
-                Some(args.manifest.as_path()),
+                args.manifest.as_path(),
             )?
-            .context(
-                "NemoChonk native FITQ 2.0 SM121 Spark routed-expert package is not installed \
-                 (refusing fallback; export and install the ungated clamped_relu2 FITQ 2.0 package)",
-            )?;
-            Some(per_rank)
         } else {
             let catalog = catalog.expect("checked non-fitq2 catalog");
             let mut per_rank = Vec::with_capacity(peers.len());
@@ -5044,6 +5085,169 @@ mod tests {
                 .is_err());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_fitq2_spark_exl3_workspaces_allows_separated_pair_and_refuses_separated_slots() -> Result<()> {
+        use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
+        use cuteafd_loader_nemochonk::{
+            families::nemochonk::fitq2::Fitq2Catalog,
+            plan::families::nemochonk::tests::{
+                flash_params_json, nano_params_json, write_fitq2_nemochonk_snapshot_with_sha,
+                write_synthetic_nemochonk_fitq2_program_bank, Fitq2BankFixtureOpts,
+                Fitq2FixtureOpts,
+            },
+        };
+        use cuteafd_loader_placement::plan::{
+            checkpoint::{CheckpointView, CoreView},
+            fitq_prefill,
+        };
+        use sha2::{Digest, Sha256};
+
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let sparks = 2usize;
+
+        // 1. Pair package (`fq2p5+fq3p5` Flash): unified bank returns Some(per_rank); separated
+        //    SM120 coordinator (no local `tp2-rank*` dirs) returns Ok(None) so startup matches
+        //    `placement::solve_fitq2` and `plan_fitq2_spark_admission`.
+        let pair_dir = tempfile::tempdir()?;
+        let pair_cfg = write_fitq2_nemochonk_snapshot_with_sha(
+            pair_dir.path(),
+            &flash_params_json(),
+            &Fitq2FixtureOpts {
+                routed_codes: vec!["fq2p5", "fq3p5"],
+                include_mtp: true,
+                ..Default::default()
+            },
+            &sha,
+        );
+        let pair_view = CheckpointView::select(pair_dir.path(), CoreView::Original)?;
+        let pair_cat = Fitq2Catalog::open(&pair_cfg, &pair_view, 1)?;
+        let pair_backend = pair_cat.routed_backend();
+        let RoutedBackend::Exl3 { codebook, tiers } = &pair_backend else {
+            unreachable!("FITQ 2.0 routed backend")
+        };
+        let pair_exec = recipe::spark_executions_for(&pair_cfg, &pair_backend, 64, 2752, 3)?;
+
+        let unified_bank = tempfile::tempdir()?;
+        let unified_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+            unified_bank.path(),
+            &pair_cfg,
+            &pair_cat,
+            &Fitq2BankFixtureOpts {
+                rtx_worlds: vec![1],
+                spark_worlds: vec![sparks],
+                include_mtp: true,
+                ..Default::default()
+            },
+        );
+        let unified_ws = resolve_fitq2_spark_exl3_workspaces(
+            &pair_cfg,
+            &pair_cat,
+            *codebook,
+            tiers,
+            sparks,
+            &pair_exec,
+            fitq_prefill::Request::Auto,
+            &unified_manifest,
+        )?;
+        assert_eq!(unified_ws.as_ref().map(Vec::len), Some(sparks));
+
+        let sep_bank = tempfile::tempdir()?;
+        let sep_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+            sep_bank.path(),
+            &pair_cfg,
+            &pair_cat,
+            &Fitq2BankFixtureOpts {
+                rtx_worlds: vec![1],
+                spark_worlds: vec![],
+                include_mtp: true,
+                ..Default::default()
+            },
+        );
+        let sep_ws = resolve_fitq2_spark_exl3_workspaces(
+            &pair_cfg,
+            &pair_cat,
+            *codebook,
+            tiers,
+            sparks,
+            &pair_exec,
+            fitq_prefill::Request::Auto,
+            &sep_manifest,
+        )?;
+        assert!(
+            sep_ws.is_none(),
+            "separated SM120 coordinator pair package must return Ok(None) to use offline Spark workspace bound"
+        );
+
+        // 2. Slot-class package (`SlotClass::L`): unified bank returns Some(per_rank); separated
+        //    SM120 coordinator MUST fail closed because slot classes have no offline Spark estimate.
+        let slot_dir = tempfile::tempdir()?;
+        let base_nano = NemoChonkConfig::from_params(&nano_params_json())?;
+        let moe_layers: Vec<usize> = base_nano
+            .moe_blocks()
+            .into_iter()
+            .map(|b| base_nano.blocks[b].mixer_sublayer)
+            .collect();
+        let slot_cfg = write_fitq2_nemochonk_snapshot_with_sha(
+            slot_dir.path(),
+            &nano_params_json(),
+            &Fitq2FixtureOpts {
+                routed_codes: vec!["fq1p25", "fq1p75", "fq2"],
+                layer_routed_codes: vec![
+                    (moe_layers[1], vec!["fq1p25", "fq2"]),
+                    (moe_layers[2], vec!["fq2p5"]),
+                    (base_nano.n_layers, vec!["fq2p5", "fq3p5"]),
+                ],
+                down_code_shift: 1,
+                ..Default::default()
+            },
+            &sha,
+        );
+        let slot_view = CheckpointView::select(slot_dir.path(), CoreView::Original)?;
+        let slot_cat = Fitq2Catalog::open(&slot_cfg, &slot_view, 1)?;
+        assert_eq!(
+            slot_cat.routed,
+            cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms::Slots(SlotClass::L)
+        );
+        let slot_backend = slot_cat.routed_backend();
+        let RoutedBackend::Exl3 {
+            codebook: slot_cb,
+            tiers: slot_tiers,
+        } = &slot_backend
+        else {
+            unreachable!("FITQ 2.0 slot routed backend")
+        };
+        let slot_exec = recipe::spark_executions_for(&slot_cfg, &slot_backend, 64, 2752, 3)?;
+
+        let slot_sep_bank = tempfile::tempdir()?;
+        let slot_sep_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+            slot_sep_bank.path(),
+            &slot_cfg,
+            &slot_cat,
+            &Fitq2BankFixtureOpts {
+                rtx_worlds: vec![1],
+                spark_worlds: vec![],
+                ..Default::default()
+            },
+        );
+        let err = resolve_fitq2_spark_exl3_workspaces(
+            &slot_cfg,
+            &slot_cat,
+            *slot_cb,
+            slot_tiers,
+            sparks,
+            &slot_exec,
+            fitq_prefill::Request::Auto,
+            &slot_sep_manifest,
+        )
+        .expect_err("separated SM120 coordinator slot-class package must fail closed");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("slot class L") && msg.contains("no offline Spark workspace estimate"),
+            "unexpected error: {msg}"
+        );
         Ok(())
     }
 }

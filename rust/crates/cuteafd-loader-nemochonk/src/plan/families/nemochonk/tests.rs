@@ -7980,4 +7980,107 @@ mod fitq2_native_tests {
             "synthetic NemoChonk FITQ 2.0 fixture layer map drifted from real mcq/fitq2.py writer"
         );
     }
+
+    #[test]
+    fn fitq2_executable_plan_propagates_vision_encoder_and_deployment_roles() {
+        use cuteafd_loader_plan::plan::{
+            deployment::{DeploymentOptions, DeploymentSpec},
+            encoder::EncoderKind,
+            RuntimeStatus,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = write_fitq2(
+            dir.path(),
+            &flash_params_json(),
+            &Fitq2FixtureOpts {
+                core_code: "fq6",
+                include_mtp: true,
+                include_vision: true,
+                ..Default::default()
+            },
+        );
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let catalog = Fitq2Catalog::open(&cfg, &view, 1).unwrap();
+        assert!(catalog.has_vision);
+
+        let bank_dir = tempfile::tempdir().unwrap();
+        let bank_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+            bank_dir.path(),
+            &cfg,
+            &catalog,
+            &Fitq2BankFixtureOpts {
+                rtx_worlds: vec![1, 2],
+                spark_worlds: vec![2],
+                include_mtp: true,
+                dense_family_srow_bytes: Some(4),
+                dense_program_srow_bytes: Some(4),
+                routed_srow_bytes: Some(4),
+                ..Default::default()
+            },
+        );
+        let input = PlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
+
+        let make_opts = |rtx: usize, sparks: usize, vision: MediaMode| {
+            let mut opts = plan_options(rtx, sparks, 16, 64);
+            opts.vision = vision;
+            let layout = opts.layout.as_mut().unwrap();
+            layout.spark_rank_bytes = vec![115u64 << 30; sparks];
+            layout.native_mtp_layers = 3;
+            layout.decode_graphs = false;
+            layout.host_cache_bytes = Some(0);
+            layout.workspace_manifest = Some(bank_manifest.clone());
+            opts
+        };
+
+        // 1. 1x RTX + 2 Sparks with VISION=auto places Pixtral on spark0 and exposes it in
+        //    PlanReport, bytes_by_owner, and DeploymentSpec (so run-family.sh launches --encoder).
+        let report_spark = input.plan(&make_opts(1, 2, MediaMode::Auto)).unwrap();
+        assert_eq!(report_spark.runtime, Some(RuntimeStatus::Serving), "{:?}", report_spark.hints);
+        assert!(report_spark.fits && report_spark.executable(), "{:?}", report_spark.hints);
+        let spark_enc = report_spark
+            .encoder
+            .as_ref()
+            .expect("1xRTX+2Sparks FITQ 2.0 vision=auto must populate report.encoder");
+        assert_eq!(spark_enc.kind, EncoderKind::Spark { rank: 0 });
+        assert!(spark_enc.weights > 0 && spark_enc.scratch > 0);
+        assert!(report_spark.bytes_by_owner.contains_key("spark0 vision"));
+        let dep_opts_spark = DeploymentOptions {
+            rtx_gpus: 1,
+            speculator: "auto".into(),
+            ..Default::default()
+        };
+        let dep_spark = DeploymentSpec::from_report(&report_spark, &dep_opts_spark).unwrap();
+        assert_eq!(dep_spark.encoder.map(|e| &e.kind), Some(&EncoderKind::Spark { rank: 0 }));
+        assert_eq!(dep_spark.spark_roles.len(), 2);
+        assert!(dep_spark.spark_roles[0].encoder.is_some());
+        assert!(dep_spark.spark_roles[1].encoder.is_none());
+
+        // 2. 2x RTX + 0 Sparks with VISION=auto places Pixtral on rtx0.
+        let report_rtx = input.plan(&make_opts(2, 0, MediaMode::Auto)).unwrap();
+        assert_eq!(report_rtx.runtime, Some(RuntimeStatus::Serving), "{:?}", report_rtx.hints);
+        assert!(report_rtx.fits && report_rtx.executable(), "{:?}", report_rtx.hints);
+        let rtx_enc = report_rtx
+            .encoder
+            .as_ref()
+            .expect("2xRTX+0Sparks FITQ 2.0 vision=auto must populate report.encoder");
+        assert_eq!(rtx_enc.kind, EncoderKind::Rtx { gpu: 0 });
+        assert!(report_rtx.bytes_by_owner.contains_key("rtx0 vision"));
+        let dep_opts_rtx = DeploymentOptions {
+            rtx_gpus: 2,
+            speculator: "auto".into(),
+            ..Default::default()
+        };
+        let dep_rtx = DeploymentSpec::from_report(&report_rtx, &dep_opts_rtx).unwrap();
+        assert_eq!(dep_rtx.encoder.map(|e| &e.kind), Some(&EncoderKind::Rtx { gpu: 0 }));
+
+        // 3. VISION=off leaves no active encoder and changes encoder_plan_hash vs VISION=auto.
+        let report_off = input.plan(&make_opts(1, 2, MediaMode::Off)).unwrap();
+        assert!(report_off.fits && report_off.executable(), "{:?}", report_off.hints);
+        assert!(report_off.encoder.as_ref().is_none_or(|e| !e.vision_on()));
+        assert!(!report_off.bytes_by_owner.contains_key("spark0 vision"));
+        assert_ne!(report_spark.encoder_plan_hash, report_off.encoder_plan_hash);
+        let dep_off = DeploymentSpec::from_report(&report_off, &dep_opts_spark).unwrap();
+        assert!(dep_off.spark_roles.iter().all(|role| role.encoder.is_none()));
+    }
 }

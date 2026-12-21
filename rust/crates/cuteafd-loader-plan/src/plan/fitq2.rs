@@ -102,7 +102,7 @@ pub(crate) struct InfeasibleFitq2SparkWorld(pub String);
 
 /// Deployment metadata populated by an executable native FITQ 2.0 plan so
 /// `PlanReport` and `DeploymentSpec::build` observe the exact resolved prefill
-/// shape, onboarding cut, routed contract, and model geometry.
+/// shape, onboarding cut, routed contract, model geometry, and media encoder placement.
 #[derive(Clone, Debug, Default)]
 pub struct ExecutableDeployment {
     pub prefill_unit_rows: Option<u64>,
@@ -115,6 +115,7 @@ pub struct ExecutableDeployment {
     pub experts: Option<super::ExpertContract>,
     pub spec: Option<super::spec::ModelSpec>,
     pub speculator: Option<&'static str>,
+    pub encoder: Option<super::encoder::EncoderPlacement>,
 }
 
 /// Executable native FITQ 2.0 staging and memory admission plan returned by an opting-in family.
@@ -578,6 +579,7 @@ pub(super) fn apply_executable(
         experts,
         spec,
         speculator,
+        encoder,
     } = executable.deployment;
     if let Some(reserve) = prefill_reserve_rows {
         use cuteafd_loader_placement::serving_capacity::prefill_waves::{RESERVE_ROWS, ROW_PAGE};
@@ -598,6 +600,7 @@ pub(super) fn apply_executable(
     if let Some(speculator) = speculator {
         report.speculator = Some(speculator);
     }
+    report.encoder = encoder;
     let inventory = report
         .fitq2
         .as_mut()
@@ -1935,6 +1938,21 @@ mod tests {
         apply_executable(&mut report, make_exec(Some(8192)))?;
         assert_eq!(report.prefill_span_rows, Some(8256));
         assert_eq!(report.prefill_reserve_rows, Some(8192));
+        assert!(report.encoder.is_none());
+
+        let spark_encoder = super::super::encoder::EncoderPlacement {
+            kind: super::super::encoder::EncoderKind::Spark { rank: 0 },
+            replicas: Vec::new(),
+            weights: 3 << 30,
+            scratch: 1 << 30,
+            shortfall: 0,
+            reason: "spark0 vision".into(),
+        };
+        let mut with_encoder = make_exec(Some(8192));
+        with_encoder.deployment.encoder = Some(spark_encoder.clone());
+        let mut report_with_encoder = base_report;
+        apply_executable(&mut report_with_encoder, with_encoder)?;
+        assert_eq!(report_with_encoder.encoder, Some(spark_encoder));
         Ok(())
     }
 }

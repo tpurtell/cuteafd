@@ -2234,6 +2234,7 @@ fn qwen4_fitq2_deployment(
         }),
         spec: Some(qwen4_fitq2_model_spec(&catalog.geometry, checkpoint)),
         speculator,
+        encoder: None,
     }
 }
 

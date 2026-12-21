@@ -768,6 +768,7 @@ pub(super) struct Fitq2SolveOutcome {
     pub prefill_waves: u64,
     pub decode_rows: usize,
     pub mtp: bool,
+    pub encoder: Option<EncoderPlacement>,
     pub capability: std::result::Result<(), recipe::ServingRefusal>,
 }
 
@@ -1135,6 +1136,7 @@ pub(super) fn solve_fitq2(
         prefill_waves: shape.waves,
         decode_rows: usize::try_from(decode_rows)?,
         mtp,
+        encoder,
         capability,
     })
 }

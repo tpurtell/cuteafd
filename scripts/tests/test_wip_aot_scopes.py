@@ -101,6 +101,52 @@ include("{shared / 'dsv4_programs.cmake'}")
     assert argv[argv.index("--live-rows") + 1] == "nemochonk"
 
 
+def test_nemochonk_fitq2_wip_exports_coordinator_geometries_and_live_rows(tmp_path: Path):
+    """FITQ 2.0 NemoChonk WIP builds pass :exl3-*-fitq (without :mxfp4) and must still export
+    coordinator geometries, live-row twins, dense_trellis_k6, and --fitq-srow-bytes 4 (#993)."""
+    shared = ROOT / "native/cmake/shared"
+    cases = [
+        (
+            "flash_fitq",
+            "nemochonk_flash:exl3-kq3k2p5q2k3p5-fitq",
+            ["nemochonk_flash", "nemochonk_flash2", "dense_trellis_k6", "expert_reply"],
+        ),
+        (
+            "nano_fitq",
+            "nemochonk_nano:exl3-kq3k2p5q2k3p5-fitq",
+            ["nemochonk_nano", "dense_trellis_k6", "expert_reply"],
+        ),
+        (
+            "flash_union",
+            "nemochonk_flash:mxfp4;nemochonk_flash:exl3-kq3k2p5q2k3p5-fitq",
+            ["nemochonk_flash", "nemochonk_flash2", "dense_trellis_k6", "expert_reply"],
+        ),
+    ]
+    for name, expert_families, expected_geom in cases:
+        src = tmp_path / name
+        src.mkdir()
+        (src / "CMakeLists.txt").write_text(f"""cmake_minimum_required(VERSION 3.24)
+project(nemochonk_fitq_wip NONE)
+set(CUTEAFD_CUDA_ARCHITECTURES 120)
+set(CUTEAFD_CONTEXT_SPLIT_AOT OFF)
+set(CUTEAFD_ENABLE_NEMOCHONK_AOT ON)
+set(CUTEAFD_ENABLE_EXL3_PACKAGES ON)
+set(CUTEAFD_FITQ_SROW_BYTES 4)
+set(CUTEAFD_EXPERT_FAMILIES "{expert_families}")
+set(CUTEAFD_LIVE_ROW_FAMILIES nemochonk)
+add_custom_target(cuteafd_verify_sparkinfer_source)
+include("{shared / 'expert_families.cmake'}")
+include("{shared / 'dsv4_programs.cmake'}")
+""")
+        build = src / "build"
+        subprocess.run(["cmake", "-S", str(src), "-B", str(build)], check=True, timeout=60)
+        argv = (build / "dsv4_programs.stamp").read_text().strip().split("|", 1)[1].split(";")
+        assert argv[argv.index("--geometry") + 1].split(",") == expected_geom, name
+        assert argv[argv.index("--live-rows") + 1] == "nemochonk", name
+        assert argv[argv.index("--fitq-srow-bytes") + 1] == "4", name
+        assert argv[argv.index("--dense-trellis-families") + 1] == "nemochonk", name
+
+
 def test_nemochonk_flash_configs_resolve_without_local_checkpoint(tmp_path: Path, monkeypatch):
     # Placement export reads example configs directly, without the gate matrix's family tag.
     monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))

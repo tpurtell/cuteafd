@@ -1337,6 +1337,7 @@ impl Family for NemoChonk {
                 tiers,
             )),
             speculator: Some(if outcome.mtp { "mtp" } else { "off" }),
+            encoder: outcome.encoder,
         };
 
         if hints.is_empty() {
