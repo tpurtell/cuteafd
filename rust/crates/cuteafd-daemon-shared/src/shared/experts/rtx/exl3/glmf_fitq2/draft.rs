@@ -1,5 +1,5 @@
 //! A whole NextN stage backed by the already populated draft arena.
-use super::super::{Exl3Tp2, Exl3Tp2Weights, RtxSelectionPolicy, RtxShard, validate_layers};
+use super::super::{Exl3Tp2, Exl3Tp2Weights, RtxShard, validate_layers};
 use crate::shared::{
     experts::exl3::{
         Exl3Weights,
@@ -90,11 +90,7 @@ impl<'a> DraftBank<'a> {
             "expected native whole GLM Flash NextN decode geometry"
         );
         let programs = self.routed_programs()?;
-        let selection = if programs.c6_decode {
-            RtxSelectionPolicy::C6Decode
-        } else {
-            RtxSelectionPolicy::CanonicalDecode
-        };
+        let selection = super::super::fitq2::selection(programs);
         let row_policy = Exl3RowPolicy::for_geometry(geometry);
         for capacity in programs.capacities(row_policy, rows)? {
             let meta =
@@ -150,11 +146,7 @@ impl<'a> DraftBank<'a> {
             "NextN expert workspace changed after admission"
         );
         let programs = self.routed_programs()?;
-        let selection = if programs.c6_decode {
-            RtxSelectionPolicy::C6Decode
-        } else {
-            RtxSelectionPolicy::CanonicalDecode
-        };
+        let selection = super::super::fitq2::selection(programs);
         crate::shared::experts::rtx::native::register_stage_inventory(&["glmf"], 1)?;
         validate_layers(&[self.layer], 0)?;
         Exl3Tp2Weights {

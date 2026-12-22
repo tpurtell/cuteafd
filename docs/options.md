@@ -1835,10 +1835,11 @@ one part at INT8 is a diagnostic, not INT8 decode.
 - **Where it exists:** Qwen4 MoE's FITQ 2.0 checkpoints on 1 or 2 RTX cards. Sparks, other families and codebooks,
   experts with `fq5` codes and `DECODE_ROWS` above 64 are refused with a message that names the reason.
 - **Checkpoints with three or more expert codes,** or two codes that no pair program decodes, run general programs that
-  read each layer's codes at launch, up to four codes in a layer. They have the same choices: 16-bit decode by default,
-  INT8 with `int8`. Prefill follows `EXL3_PREFILL` as for other FITQ 2.0 checkpoints. GLM 5.3 Flash, Qwen4 MoE and
-  NemoChonk have these programs; other families refuse such a checkpoint by name. A bundled MTP drafter picks its
-  programs by its own experts' codes and runs them at 16 bits.
+  read each layer's codes at launch, up to four codes in a layer. Where `EXL3_DECODE` is supported, they have the same
+  choices: 16-bit decode by default, INT8 with `int8`. Prefill follows `EXL3_PREFILL` as for other FITQ 2.0
+  checkpoints. Qwen4 MoE and NemoChonk have these programs; GLM 5.3 Flash has its slot programs prepared, but GLM Flash
+  FITQ 2.0 cannot be launched yet (`#1133`) and has no INT8 decode; other families refuse such a checkpoint by name. A
+  bundled MTP drafter picks its programs by its own experts' codes and runs them at 16 bits.
 - **Programs:** the package must carry them. They are off by default: build with `-DCUTEAFD_FITQ_A8_DECODE=ON`, or
   `CUTEAFD_WIP_FITQ_A8_DECODE=ON` for a WIP slot. This adds one dense core program per projection shape
   and one input step per input width (`trellis_..._a8_decode`), and the routed exports `m1-a8-decode`, `m16-a8-decode` and `m64-a8-decode`.
