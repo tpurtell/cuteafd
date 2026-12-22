@@ -35,12 +35,29 @@ pub const A8_STACKS: [&[(&str, &str)]; 2] = [
 pub const A8_JOINED_ACT: &str = "dense_trellis_k6_qwen4moe_shared_act_joined";
 
 /// The stack of whole FITQ matrices `(K, N, codebook, bits)` in row order; `None` unless all have one input width and one
-/// code. Whether a layer's matrices also have equal input signs is known at load only: such a layer then launches them
-/// one by one, on scratch that covers both.
+/// code. [`check_stack_signs`] has made sure that they also have one vector of input signs.
 pub fn a8_stack_key(matrices: &[(usize, usize, &str, usize)]) -> Option<A8StackKey> {
     let &(input, _, codebook, bits) = matrices.first()?;
     matrices.iter().all(|m| (m.0, m.2, m.3) == (input, codebook, bits))
         .then(|| A8StackKey::new(input, matrices.iter().map(|m| m.1).collect(), bits, codebook)).flatten()
+}
+
+/// INT8 decode runs the matrices of a stack behind one input step, so they need one vector of input signs. FITQ 2.0
+/// checkpoints store it as one `sign_in` record for all matrices of an input; INT8 decode of any other is refused, by the
+/// planner and the engine alike, before anything is priced. `matrices`: `(stem, sign_in record)`.
+pub fn check_stack_signs<'a>(matrices: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<()> {
+    let signs = matrices.into_iter().collect::<BTreeMap<_, _>>();
+    for (first, sign) in &signs {
+        for stack in A8_STACKS {
+            let Some(layer) = first.strip_suffix(stack[0].1) else { continue };
+            for (_, leaf) in &stack[1..] {
+                let other = signs.get(format!("{layer}{leaf}").as_str());
+                ensure!(other.is_none_or(|other| other == sign), "int8 decode: {first} ({sign}) and {layer}{leaf} ({}) read \
+                    the same input and must share one sign_in record; set EXL3_DECODE=exact", other.unwrap_or(sign));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Every stack of the layers in `body`.
@@ -295,6 +312,9 @@ impl CoreCharges {
             "FITQ MTP target ranks or head differ from admission");
         let mut bodies = self.ranks.iter().map(|rank| rank.body.iter().map(trellis).collect::<Result<Vec<_>>>())
             .collect::<Result<Vec<_>>>()?;
+        if precision.fitq_decode == Policy::Int8 {
+            check_stack_signs(plan.dense().iter().map(|p| (p.stem.as_str(), p.sign_in_record.as_str())))?;
+        }
         bodies[0].extend(plan.dense().iter().map(|p| p.core_weight_layout()));
         Self::trellis_charges(plan.geometry(), bodies, self.head.as_ref().map(trellis).transpose()?,
             decode_rows, prefill_rows, None, precision, sms, manifest)
@@ -554,6 +574,22 @@ mod tests {
         assert!(widths(&attention("model.language_model.layers.3.", [q4k6; 4], Exl3Codebook::Mul1)).is_empty());
         let shared = A8_STACKS[1].iter().map(|(_, leaf)| weight("mtp.layers.0.", leaf, 512, q4k6, fitq)).collect::<Vec<_>>();
         assert_eq!(widths(&shared), [vec![512, 512]], "the draft layer's too");
+    }
+
+    #[test]
+    fn int8_decode_needs_one_sign_record_per_input() {
+        for layer in ["model.language_model.layers.3.", "mtp.layers.0."] {
+            let stems = A8_STACKS.iter().flat_map(|stack| stack.iter()).map(|(_, leaf)| format!("{layer}{leaf}")).collect::<Vec<_>>();
+            let with = |changed: Option<usize>| check_stack_signs(stems.iter().enumerate()
+                .map(|(i, stem)| (stem.as_str(), if Some(i) == changed { "other" } else if i < 4 { "attention" } else { "mlp" })));
+            with(None).unwrap();
+            for changed in 0..stems.len() {
+                let error = with(Some(changed)).unwrap_err().to_string();
+                assert!(error.contains(&stems[changed]) && error.contains("EXL3_DECODE=exact"), "{error}");
+            }
+        }
+        // Another layer's record, or a matrix that is not there, is no conflict.
+        check_stack_signs([("a.self_attn.q_proj", "a"), ("a.self_attn.k_proj", "a"), ("b.self_attn.q_proj", "b"), ("b.self_attn.o_proj", "c")]).unwrap();
     }
 
     #[test]

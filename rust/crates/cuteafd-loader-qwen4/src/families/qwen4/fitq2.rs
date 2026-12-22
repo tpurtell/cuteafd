@@ -1113,6 +1113,10 @@ impl Qwen4Fitq2Topology {
             catalog.a8_block.require_a8().with_context(|| {
                 format!("Qwen4 MoE FITQ 2.0 {}={request} refused; use exact", fitq_decode::KEY)
             })?;
+            if request.core == Policy::Int8 {
+                super::core_admission::check_stack_signs(catalog.core_projections.values()
+                    .map(|p| (p.stem.as_str(), p.sign_in.as_str())))?;
+            }
         }
         self.decode = request;
         Ok(self)
@@ -5628,6 +5632,27 @@ print(json.dumps([[(marker, pair, tags[pair]) for marker, pair in uniform.items(
                 if let Err(error) = asked { assert!(format!("{error:#}").contains("a8_block_size=128"), "{error:#}"); }
             }
         }
+        Ok(())
+    }
+
+    /// Planner and engine both ask here, so a checkpoint whose stacked matrices have different signs is refused before
+    /// anything is priced; without an INT8 core it is as good as any other.
+    #[test]
+    fn int8_core_decode_refuses_a_group_with_two_sign_records() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(dir.path(), &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR))?;
+        let mut catalog = Qwen4Fitq2Catalog::open(&CheckpointView::select(dir.path(), CoreView::Original)?)?;
+        let ask = |catalog: &Qwen4Fitq2Catalog, part: &str| Qwen4Fitq2Topology::new(1, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?
+            .with_decode(catalog, part.parse().map_err(anyhow::Error::msg)?);
+        for part in ["core:int8", "int8"] { ask(&catalog, part)?; }
+        let up = catalog.core_projections.values_mut().find(|p| p.stem.ends_with("layers.5.mlp.shared_expert.up_proj"))
+            .context("no shared up_proj")?;
+        up.sign_in = "signs.other.2048".into();
+        for part in ["core:int8", "int8"] {
+            let error = format!("{:#}", ask(&catalog, part).unwrap_err());
+            assert!(error.contains("layers.5.mlp.shared_expert.up_proj (signs.other.2048)") && error.contains("EXL3_DECODE=exact"), "{error}");
+        }
+        for part in ["rtx:int8", "exact"] { ask(&catalog, part)?; }
         Ok(())
     }
 
