@@ -1649,6 +1649,10 @@ def test_lfm3_configs_are_rtx_only_and_exported_by_release_builds(profile, rtx, 
     assert lfm3_row["1rtx"]["status"] == "current" and lfm3_row["2rtx"]["status"] == "na"
 
 
+# Settings that the Qwen4 MoE configs leave at the launcher's default.
+REPEATED_DEFAULTS = {"CORE_VIEW", "GQA_KV_CACHE", "EMBEDDING", "POOL_TOKENS", "HOST_CACHE_BYTES", "ATTENTION_PLACEMENT"}
+
+
 def test_qwen4_moe_v9_matrix_rows_and_fp8_configs() -> None:
     # #658 (FP8) + #719/#855/#869 (MUL1-K4 current K6);
     # wide-rotation FITQp-K4 retired 2026-12-20 (#1033, #1030, Ask #327).
@@ -1670,12 +1674,12 @@ def test_qwen4_moe_v9_matrix_rows_and_fp8_configs() -> None:
     readme = (EXAMPLES / "README.md").read_text()
     qual_section = readme.split("## Families under qualification", 1)[1]
     expected_profiles = {
-        "qwen4-35b-a3b-fp8-min.config": ("1", "0", "local", None),
-        "qwen4-35b-a3b-fp8-max.config": ("2", "0", "local", "layers"),
-        "qwen4-35b-a3b-fp8-1rtx-1spark.config": ("1", "1", "spark", None),
-        "qwen4-35b-a3b-fp8-1rtx-6spark.config": ("1", "6", "spark", None),
+        "qwen4-35b-a3b-fp8-min.config": ("1", "0", "local"),
+        "qwen4-35b-a3b-fp8-max.config": ("2", "0", "local"),
+        "qwen4-35b-a3b-fp8-1rtx-1spark.config": ("1", "1", "spark"),
+        "qwen4-35b-a3b-fp8-1rtx-6spark.config": ("1", "6", "spark"),
     }
-    for name, (rtx, sparks, backend, attn) in expected_profiles.items():
+    for name, (rtx, sparks, backend) in expected_profiles.items():
         path = EXAMPLES / name
         assert path.is_file(), name
         text = path.read_text()
@@ -1685,18 +1689,13 @@ def test_qwen4_moe_v9_matrix_rows_and_fp8_configs() -> None:
         values = keys(path)
         assert values["MODEL_ID"] == "Qwen/Qwen4-35B-A3B-FP8"
         assert values["MODEL_REVISION"] == "96ea0a8503cae69ab63ba4710bce595e50d2998e"
-        assert values["CORE_VIEW"] == "original"
-        assert values["GQA_KV_CACHE"] == "fp8"
+        assert not REPEATED_DEFAULTS & values.keys(), name
         assert values["DECODE_GRAPHS"] == "off"
         # The default path: DFlash2 on the qualified 1 RTX layout, the planner's auto elsewhere (#551).
         assert "SPECULATOR" not in values, name
         assert values["VISION"] == "off" and values["AUDIO"] == "off"
-        assert values["EMBEDDING"] == "gpu"
-        assert values["POOL_TOKENS"] == "auto" and values["HOST_CACHE_BYTES"] == "auto"
         assert values["RTX_GPUS"] == rtx and values["SPARK_COUNT"] == sparks
         assert values["EXPERT_BACKEND"] == backend
-        if attn is not None:
-            assert values["ATTENTION_PLACEMENT"] == attn
         if sparks != "0":
             assert values["RTX_EXPERT_LAYERS"] == "0"
             for rank in range(int(sparks)):
@@ -1734,14 +1733,9 @@ def test_qwen4_moe_mc_draft_configs_serve_the_original_core_locally(codebook, si
     expected = {
         "MODEL_ID": f"wrldsuksgo2mars/Qwen4-35B-A3B-{codebook}-K4-MC",
         "FAMILY": "qwen4_moe",
-        "CORE_VIEW": "original",
-        "GQA_KV_CACHE": "fp8",
         "DECODE_GRAPHS": "off",
         "VISION": "off",
         "AUDIO": "off",
-        "EMBEDDING": "gpu",
-        "POOL_TOKENS": "auto",
-        "HOST_CACHE_BYTES": "auto",
         "EXPERT_BACKEND": "local",
         "RTX_GPUS": rtx,
         "COORDINATOR_GPUS": gpus,
@@ -1752,8 +1746,6 @@ def test_qwen4_moe_mc_draft_configs_serve_the_original_core_locally(codebook, si
     if codebook == "FITQp":
         del expected["FAMILY"]
         expected["MODEL_REVISION"] = pinned_revision(QWEN4_MOE_FITQP_K4)
-    if size == "max":
-        expected["ATTENTION_PLACEMENT"] = "layers"
     # The default speculator (external DFlash2) like the FP8 drafts; native MTP has no EXL3 experts yet.
     assert keys(path) == expected
 
@@ -1777,15 +1769,10 @@ def test_qwen4_moe_mc_spark_configs_put_every_routed_layer_on_an_even_spark_worl
     expected = {
         "MODEL_ID": f"wrldsuksgo2mars/Qwen4-35B-A3B-{codebook}-K4-MC",
         "MODEL_REVISION": revision or pinned_revision(QWEN4_MOE_FITQP_K4),
-        "CORE_VIEW": "original",
         "SPECULATOR": "off",
-        "GQA_KV_CACHE": "fp8",
         "DECODE_GRAPHS": "off",
         "VISION": "off",
         "AUDIO": "off",
-        "EMBEDDING": "gpu",
-        "POOL_TOKENS": "auto",
-        "HOST_CACHE_BYTES": "auto",
         "EXPERT_BACKEND": "spark",
         "RTX_EXPERT_LAYERS": "0",
         "RTX_GPUS": rtx,
@@ -1796,8 +1783,6 @@ def test_qwen4_moe_mc_spark_configs_put_every_routed_layer_on_an_even_spark_worl
         **{f"SPARK_{rank}_HOST": f"REPLACE-ME-spark-{rank}" for rank in range(sparks)},
         **{f"SPARK_{rank}_LANE_A": f"192.0.2.{rank + 1}" for rank in range(sparks)},
     }
-    if rtx == "2":
-        expected["ATTENTION_PLACEMENT"] = "layers"
     assert keys(path) == expected
     if revision is not None:
         revisions = {entry["model"]: entry["revision"] for entry in json.loads(
@@ -2206,13 +2191,9 @@ def test_qwen4_moe_k6_1rtx_1spark_comparison_configs(name: str, model_id: str, r
         "MODEL_REVISION": revision or pinned_revision(model_id),
         "CORE_VIEW": "k6-compact",
         "SPECULATOR": "off",
-        "GQA_KV_CACHE": "fp8",
         "DECODE_GRAPHS": "off",
         "VISION": "off",
         "AUDIO": "off",
-        "EMBEDDING": "gpu",
-        "POOL_TOKENS": "auto",
-        "HOST_CACHE_BYTES": "auto",
         "EXPERT_BACKEND": "spark",
         "RTX_EXPERT_LAYERS": "0",
         "RTX_GPUS": "1",
