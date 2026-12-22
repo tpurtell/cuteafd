@@ -798,12 +798,12 @@ def write_verify_fitq2(package, receipts, facts, **changes):
     (receipts / "verify-fitq2.json").write_text(json.dumps(report))
 
 
-def build_fitq2_world(tmp_path, monkeypatch, run=F2RUN):
+def build_fitq2_world(tmp_path, monkeypatch, run=F2RUN, root="root", output="out"):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(post, "current_jobs", lambda: [])
     monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
     run_dir = tmp_path / run
-    output, root = run_dir / "out", run_dir / "root"
+    output, root = run_dir / output, run_dir / root
     package, other = output / F2NAME, output / F2OTHER
     facts = {name: fitq2_package(output / name, weights=digit * 64) for name, digit in ((F2NAME, "a"), (F2OTHER, "b"))}
     rows = {}
@@ -997,10 +997,59 @@ def crash_after_on(w, step):
     subject.run()
 
 
-@pytest.mark.parametrize("failure", ["active-job", "run-root-row", "outside-out", "undated"])
+def test_a_fitq2_run_with_out_inside_the_run_root_is_released_and_cleaned_up(tmp_path, monkeypatch):
+    w = build_fitq2_world(tmp_path, monkeypatch, output="root/out")
+    plan = w.make().dry_run()
+    assert [(row["kind"], row["path"]) for row in plan["removals"]] == [
+        ("package", str(w.package)), ("discarded", str(w.other)), ("empty-dir", str(w.output))]
+    assert w.make().run()["status"] == "released"
+    record = json.loads((w.record / "release.json").read_text())
+    assert [(row["kind"], row["status"]) for row in record["removals"]] == [
+        ("package", "removed"), ("stage", "removed"), ("discarded", "removed"), ("empty-dir", "removed")]
+    assert not w.output.exists() and not (w.receipts / "stage").exists()
+    for kept in (w.receipts / "verify-fitq2.json", w.receipts / "publish-receipt.json", w.root / "run.json",
+                 w.root / "journal/events.jsonl", w.run / "sha256" / f"{F2NAME}.sha256",
+                 w.run / "kit/recipe.toml"):
+        assert kept.is_file(), kept
+
+
+def test_owned_allows_only_out_its_packages_and_the_stage_of_a_nested_layout(tmp_path, monkeypatch):
+    w = build_fitq2_world(tmp_path, monkeypatch, output="root/out")
+    subject = w.make()
+    stage = w.receipts / "stage"
+    for path in (w.output, w.package, w.other, stage, release.trash_of(stage), release.trash_of(w.package)):
+        subject.owned(path)
+    link = w.output / "link"
+    link.symlink_to(w.other)
+    refused = (w.root, w.run, w.root / "journal", w.root / "packages", w.receipts, w.root / "run.json",
+               w.root / "out-old", w.run / "out", w.run / "sha256", release.trash_of(w.output), w.package / "config.json",
+               w.package / "out", w.output / "out" / F2NAME, link, w.output / "..")
+    for path in refused:
+        with pytest.raises(release.Refused, match="not a path this run owns"):
+            subject.owned(path)
+
+
+@pytest.mark.parametrize("layout", [dict(output="root/more/out"), dict(root="more/root", output="more/root/out"),
+                                    dict(output="root/output"), dict(output="other/out")])
+def test_an_unknown_layout_is_refused_before_anything_is_published(tmp_path, monkeypatch, layout):
+    w = build_fitq2_world(tmp_path, monkeypatch, **layout)
+    for command in (w.make().dry_run, w.make().run):
+        with pytest.raises(release.Refused, match="not a path this run owns"):
+            command()
+    assert not w.api.adds and not (w.package / "README.md").exists() and not w.record.exists()
+    assert w.package.is_dir() and w.other.is_dir() and w.root.is_dir()
+
+
+def test_a_dry_run_refuses_an_undated_run(tmp_path, monkeypatch):
+    w = build_fitq2_world(tmp_path, monkeypatch, run="Developer/cuteafd/peerswarm.state/work/data/fitq2-run-test")
+    with pytest.raises(release.Refused, match="not a path this run owns"):
+        w.make().dry_run()
+    assert not w.api.adds and not w.record.exists() and w.package.is_dir()
+
+
+@pytest.mark.parametrize("failure", ["active-job", "run-root-row", "outside-out"])
 def test_fitq2_cleanup_removes_only_out_and_the_stage_and_nothing_a_job_reads(tmp_path, monkeypatch, failure):
-    run = F2RUN if failure != "undated" else "Developer/cuteafd/peerswarm.state/work/data/fitq2-run-test"
-    w = build_fitq2_world(tmp_path, monkeypatch, run=run)
+    w = build_fitq2_world(tmp_path, monkeypatch)
     with pytest.raises(Crash):
         crash_after_on(w, "hub")
     if failure == "active-job":
@@ -1018,8 +1067,6 @@ def test_fitq2_cleanup_removes_only_out_and_the_stage_and_nothing_a_job_reads(tm
                                    entries=0, bytes=0)]
         path.write_text(json.dumps(record))
         reason = "not a path this run owns|does not name this package"
-    else:
-        reason = "not a path this run owns"
     with pytest.raises(ValueError, match=reason):
         w.make().run()
     assert w.package.is_dir() and w.other.is_dir() and w.root.is_dir() and (w.run / "sha256").is_dir()
@@ -1038,7 +1085,7 @@ def test_a_package_that_is_not_fitq2_is_still_never_removed_from_work_data(tmp_p
 
     with pytest.raises(release.Refused, match="not a path this run owns"):
         w.make(run_verify=run_verify).run()
-    assert json.loads((w.record / "release.json").read_text())["fitq2"] is False
+    assert w.make().record["fitq2"] is False and not w.api.adds and not w.record.exists()
     assert w.package.is_dir() and w.other.is_dir() and w.root.is_dir()
 
 

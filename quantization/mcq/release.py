@@ -36,13 +36,15 @@ resumes after a crash at any point:
    snapshot is hashed again in this same run; right before each one, under the package directory's fence for a
    package, its inventory, a single device without mount points, and no job or process using it are checked again.
    Nothing outside ``peerswarm.state/work/scratch`` and nothing else is removed, except for a FITQ 2.0 run under
-   ``peerswarm.state/work/data/<YYYY>/<MM>/<DD>/<run>`` (``out/`` and a run root beside it): there its packages in
+   ``peerswarm.state/work/data/<YYYY>/<MM>/<DD>/<run>`` (``out/`` and a run root beside it, or ``out/`` inside a
+   run root directly in it): there its packages in
    ``out/``, ``out/`` once empty and this package's stage under the run root go, and the run root itself, with its
    receipts, sha256 lists and logs, stays. A failed check stops the release with nothing removed by that step.
 
 The record (``peerswarm.state/work/data/mcq-releases/NAME``) holds ``release.json`` (each step, each removal and
 its plan) and the copied evidence; it outlives the run root. ``--dry-run`` prints the steps' states, the GPU lock
-the verify step needs, the upload plan and every removal with its files and bytes, and changes nothing.
+the verify step needs, the upload plan and every removal with its files and bytes, and changes nothing. It and the
+release itself first refuse, before anything is published, a layout whose removals are not the run's own.
 
 Environment: as ``publish`` (the gate venv with the pinned hub, network, ``HF_HUB_OFFLINE`` unset, the token in
 ``~/.cache/huggingface/token``), on the host that holds the package and is a SparkNest node, as a ``peerswarm job
@@ -385,15 +387,19 @@ class Release:
         return self.record.get("fitq2") is True
 
     def data_layout(self):
-        """For a FITQ 2.0 release of a run under ``work/data``: ``(run, stage)``, the dated run directory whose
-        ``out/`` is the output directory and which holds the run root beside it, and the stage (under the run root);
-        else None. Only these paths are ever removed there."""
+        """For a FITQ 2.0 release of a run under ``work/data``: ``(out, stage)``, the output directory and the stage
+        (under the run root); else None. ``out`` is the dated run directory's ``out/`` beside the run root, or the
+        ``out/`` inside a run root that is a direct child of that directory. Only these paths are ever removed
+        there."""
         run = data_run(self.output_dir)
-        if (not self.fitq2 or run is None or self.output_dir != run / "out" or data_run(self.root) != run
+        if (not self.fitq2 or run is None or data_run(self.root) != run
                 or post.contained(self.root, self.output_dir) or self.output.parent != self.output_dir):
             return None
+        nested = self.root.parent == run and self.output_dir == self.root / "out"
+        if self.output_dir != run / "out" and not nested:
+            return None
         stage = self.stage_dir()
-        return run, (stage if post.contained(stage, self.root) and stage != self.root else None)
+        return self.output_dir, (stage if post.contained(stage, self.root) and stage != self.root else None)
 
     def keeps_run_root(self):
         """A run root under ``work/data`` is never removed: its receipts, sha256 lists and logs stay there."""
@@ -629,6 +635,7 @@ class Release:
     def run(self):
         if self.record.get("status") == "released" and not self.cleanup_candidates(planned=False):
             return self.summary()
+        self.require_owned()
         self.record_dir.mkdir(parents=True, exist_ok=True)
         self.save()
         if not self.record["removals"]:
@@ -660,6 +667,7 @@ class Release:
     def dry_run(self):
         if self.record.get("status") == "released" and not self.cleanup_candidates(planned=False):
             return dict(self.summary(), status="dry-run: released")
+        self.require_owned()
         steps = self.states() if not self.record["removals"] else {step: "done" for step in STEPS}
         host = quant_host()
         locks = [] if self.fitq2 else list(GPU_LOCKS.get(host, ()))
@@ -751,13 +759,20 @@ class Release:
                 return
             layout = self.data_layout()
             if layout is not None:
-                run, stage = layout
-                out = run / "out"
+                out, stage = layout
                 stages = {stage, trash_of(stage)} if stage is not None else set()
                 if path == out or (path.parent == out and path.name not in ("", ".", "..")) or path in stages:
                     return
         raise Refused(f"not a path this run owns inside {scratch} (or, for a FITQ 2.0 run, its out/ or stage under "
                       f"{data_root()}/<YYYY>/<MM>/<DD>/<run>): {path}")
+
+    def require_owned(self):
+        """Every removal this release still has to make passes ``owned``, the stage it has yet to make included, so
+        a layout it cannot clean up is refused before anything is published."""
+        paths = [row["path"] for row in self.record["removals"] if row["status"] != "removed"]
+        paths += [row["path"] for row in self.cleanup_candidates(planned=True)]
+        for path in (*paths, self.stage_dir()):
+            self.owned(Path(path))
 
     def boundary(self, path):
         """The directory below which every parent of ``path`` counts as the path for the job check: the scratch

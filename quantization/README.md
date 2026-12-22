@@ -306,7 +306,8 @@ cache snapshot of exactly that repository and revision, the FITQ 2.0 format, the
 FITQ 2.0 loader it needs, and "Engine fidelity is not measured yet" unless `--fidelity` gives a receipt of exactly this
 package (`package`, `weights_sha256`, a one-line `summary`); it is the card of the #1040 Qwen4 publish. The card step
 refuses a FITQ 2.0 card without the `fitq2` tag, the loader or the fidelity statement, or with `FITQp` or `-MC` in it.
-A FITQ 2.0 run under `peerswarm.state/work/data/<YYYY>/<MM>/<DD>/<run>/` (`out/` and the run root beside it) is
+A FITQ 2.0 run under `peerswarm.state/work/data/<YYYY>/<MM>/<DD>/<run>/` (`out/` and the run root beside it, or
+`out/` inside a run root directly in that directory) is
 cleaned there: its packages in `out/`, `out/` once empty and this package's stage go, and the run root, with its
 receipts, sha256 lists and logs, stays.
 
