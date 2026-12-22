@@ -336,6 +336,11 @@ def validate_long_context_record(record: Mapping[str, Any]) -> dict[str, Any]:
     rid, split, length_class = record.get("id"), record.get("split"), record.get("length_class")
     if not isinstance(rid, str) or not rid or split not in LONG_CONTEXT_SPLITS or length_class not in LONG_CONTEXT_LENGTH_BOUNDS:
         raise ValueError(f"invalid long_context id/split/length_class: {rid!r}/{split!r}/{length_class!r}")
+    return dict(_validate_conversation(record), length_class=length_class)
+
+
+def _validate_conversation(record):
+    rid, split = record["id"], record["split"]
     messages = record.get("messages")
     if not isinstance(messages, list) or not messages or messages[0].get("role") not in ("system", "user"):
         raise ValueError(f"{rid}: long_context requires nonempty messages starting with system or user")
@@ -383,7 +388,7 @@ def validate_long_context_record(record: Mapping[str, Any]) -> dict[str, Any]:
     if pending or (has_tool_calls and not has_tool_results):
         raise ValueError(f"{rid}: unmatched tool_calls and tool results")
 
-    return dict(id=rid, split=split, length_class=length_class, has_tools=bool(tools),
+    return dict(id=rid, split=split, has_tools=bool(tools),
                 has_tool_calls=has_tool_calls, has_tool_results=has_tool_results,
                 has_reasoning=has_reasoning, content_sha256=actual_hash)
 
@@ -482,6 +487,12 @@ def render_long_context_record(
 ) -> tuple[list[int], dict[str, Any]]:
     """Render one multi-turn ``long_context`` record in one pass; fail closed."""
     meta = validate_long_context_record(record)
+    raw, entry = _render_conversation(record, tokenizer, meta, chat_kwargs)
+    check_long_context_length(meta, len(raw), entry["input_ids_sha256"], max_context, heldout_length_witness)
+    return raw, dict(entry, component="long_context", length_class=meta["length_class"])
+
+
+def _render_conversation(record, tokenizer, meta, chat_kwargs):
     rid = meta["id"]
     _check_template_and_decoded(tokenizer, record, meta)
 
@@ -516,10 +527,9 @@ def render_long_context_record(
         reasoning_stats = {"history_reasoning_preserved": None, "final_reasoning_preserved": None}
 
     token_hash = ids_sha256(raw)
-    check_long_context_length(meta, len(raw), token_hash, max_context, heldout_length_witness)
 
     entry = dict(
-        id=rid, component="long_context", split=meta["split"], length_class=meta["length_class"],
+        id=rid, split=meta["split"],
         tokens=len(raw), content_sha256=meta["content_sha256"], input_ids_sha256=token_hash,
         has_tools=meta["has_tools"], has_tool_calls=meta["has_tool_calls"],
         has_reasoning=meta["has_reasoning"], **reasoning_stats,
