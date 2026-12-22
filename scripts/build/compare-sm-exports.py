@@ -877,13 +877,22 @@ def _export_exl3(extra, output, compute=None):
         raise ValueError(f"unsupported EXL3 codebook: {codebook}")
     compact = "--compact-companions" in extra
     role = extra[extra.index("--role") + 1] if "--role" in extra else "coordinator"
-    # FITQ coordinator Q pairs, and MUL1 K=2.5 outside its warp-specialized cells run the cooperative
-    # kernel only (#631, #796, #887, #898); a baseline from before those cells runs it for all of MUL1 K=2.5.
+    # Ungated NemoChonk FITQ coordinator Q pairs (#1114), and MUL1 K=2.5 outside its warp-specialized cells
+    # run the cooperative kernel only (#631, #796, #887, #898); older baselines run cooperative for all
+    # FITQ coordinator Q pairs and all MUL1 K=2.5.
     def cooperative_cell(width, capacity):
         if hasattr(package, "mul1_k2p5") and package.mul1_k2p5(codebook, bits):
-            return not hasattr(package, "MUL1_K2P5_WS_WIDTHS") or package.cooperative_only_export(
-                codebook, bits, role, width=width, capacity=capacity, compact=compact)
-        return hasattr(package, "fitq_cooperative_only") and package.fitq_cooperative_only(codebook, bits, role)
+            if not hasattr(package, "MUL1_K2P5_WS_WIDTHS"):
+                return True
+            geom_kw = ({"geometry": geometry}
+                       if "geometry" in inspect.signature(package.cooperative_only_export).parameters else {})
+            return package.cooperative_only_export(
+                codebook, bits, role, width=width, capacity=capacity, compact=compact, **geom_kw)
+        if not hasattr(package, "fitq_cooperative_only"):
+            return False
+        if "geometry" in inspect.signature(package.fitq_cooperative_only).parameters:
+            return package.fitq_cooperative_only(codebook, bits, role, geometry)
+        return package.fitq_cooperative_only(codebook, bits, role)
     fitq_q = hasattr(package, "fitq_q") and package.fitq_q(codebook, bits)
     q_a8 = "--fitq-q-a8" in extra
     if q_a8 and not fitq_q:

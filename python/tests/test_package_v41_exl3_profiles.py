@@ -2339,31 +2339,55 @@ class PackageProfileTests(unittest.TestCase):
             self.assertFalse(package.fitq_q('fitq', bits[::-1]))
 
     def test_fitq_q_default_is_exact_even_with_an_a8_capable_pin(self):
-        for bits in ((2020, 2030), (10325, 10235), (10235, 10345)):
-            with self.subTest(bits=bits), tempfile.TemporaryDirectory() as root:
-                out, manifest, calls, _ = self.build_fixture(Path(root), 'coordinator', bits,
-                    geometry='qwen4moe', capacities=(128, 256, 4096), codebook='fitq')
-                self.assertTrue(calls)
-                self.assertEqual({v['directory'] for v in manifest['variants']},
-                                 {f'rtx-tp{tp}/m{m}' for tp in (1, 2) for m in (128, 256, 4096)})
-                self.assertFalse(any(call.kwargs.get('warp_specialized') for call in calls))
-                self.caps.require_routed_fitq_q_a8.assert_not_called()
-                package.verify(out)
+        for geometry in ('qwen4moe', 'glmf'):
+            for bits in ((2020, 2030), (10325, 10235), (10235, 10345)):
+                with self.subTest(geometry=geometry, bits=bits), tempfile.TemporaryDirectory() as root:
+                    out, manifest, calls, _ = self.build_fixture(Path(root), 'coordinator', bits,
+                        geometry=geometry, capacities=(128, 256, 1024, 4096), codebook='fitq')
+                    self.assertTrue(calls)
+                    self.assertEqual({v['directory'] for v in manifest['variants']},
+                                     {f'rtx-tp{tp}/m{m}' for tp in (1, 2) for m in (128, 256, 1024, 4096)})
+                    # #1114: gated Qwen4 and GLM Flash FITQ 2.0 pairs run WS A16 prefill (>128)
+                    # and cooperative decode (<=128) on RTX without adding -a8 siblings.
+                    self.assertEqual({c.args[3] for c in calls if c.kwargs.get('warp_specialized')},
+                                     {256, 1024, 4096})
+                    for call in calls:
+                        cap = call.args[3]
+                        if cap <= 128:
+                            self.assertFalse(call.kwargs.get('warp_specialized'))
+                            self.assertEqual(call.kwargs.get('route_block', 8), 8)
+                        else:
+                            self.assertTrue(call.kwargs.get('warp_specialized'))
+                            self.assertTrue(call.kwargs.get('ws_dynamic_tiles'))
+                            self.assertNotIn('tile', call.kwargs)
+                            expected_block = 32 if (geometry == 'qwen4moe' and cap == 256) else 64
+                            self.assertEqual(call.kwargs.get('route_block'), expected_block)
+                    self.caps.require_routed_fitq_q_a8.assert_not_called()
+                    package.verify(out)
 
     def test_glmf_fitq_q_a8_requires_the_coordinator_clamp_and_fp32_scales(self):
         for bits in ((2020, 2030), (2030, 4), (2030, 10235)):
             with self.subTest(bits=bits), tempfile.TemporaryDirectory() as root:
                 out, manifest, calls, _ = self.build_fixture(
-                    Path(root), 'coordinator', bits, geometry='glmf', capacities=(128, 1024, 4096),
+                    Path(root), 'coordinator', bits, geometry='glmf', capacities=(128, 256, 1024, 4096),
                     codebook='fitq', fitq_q_a8=True)
                 self.assertEqual(package.verify(out)['fitq_abi'], 1)
                 self.assertEqual({v['directory'] for v in manifest['variants'] if v.get('activations') == 'a8'},
-                                 {f'rtx-tp{tp}/m{m}-a8' for tp in (1, 2) for m in (1024, 4096)})
+                                 {f'rtx-tp{tp}/m{m}-a8' for tp in (1, 2) for m in (256, 1024, 4096)})
                 for call in calls:
+                    cap = call.args[3]
                     self.assertEqual(call.kwargs.get('swiglu_limit', 10.0), 10.0)
                     if call.kwargs.get('activations') == 'a8':
                         self.assertTrue(call.kwargs['broadcast_suh'])
                         self.assertEqual(call.kwargs['route_block'], 64)
+                    elif cap > 128:
+                        self.assertTrue(call.kwargs.get('warp_specialized'))
+                        self.assertTrue(call.kwargs.get('ws_dynamic_tiles'))
+                        self.assertEqual(call.kwargs.get('route_block'), 64)
+                        self.assertNotIn('tile', call.kwargs)
+                    else:
+                        self.assertFalse(call.kwargs.get('warp_specialized'))
+                        self.assertEqual(call.kwargs.get('route_block', 8), 8)
                 for suffix, limit, error in (('-a8', None, 'in its coordinator form'),
                                              ('-a8', 7.0, 'in its coordinator form'),
                                              ('', None, 'matched A16 and A8 siblings')):
@@ -2394,9 +2418,10 @@ class PackageProfileTests(unittest.TestCase):
                 self.assertTrue(all(v['bits'] == list(bits) for v in manifest['variants']))
                 self.assertTrue(all(tuple(c.args[4]) == bits for c in calls))
                 exact = [v for v in manifest['variants'] if v.get('activations', 'a16') == 'a16']
-                self.assertFalse(any(v.get('warp_specialized') for v in exact))
+                self.assertEqual({v['capacity'] for v in exact if v.get('warp_specialized')}, {256, 1024, 4096})
                 self.assertEqual({v['capacity']: v.get('route_block', 8) for v in exact},
-                                 {c: 64 if c >= 1024 else 8 for c in capacities})
+                                 {c: 8 if c <= 128 else (32 if c == 256 else 64) for c in capacities})
+                self.assertTrue(all(v.get('ws_dynamic_tiles') for v in exact if v['capacity'] > 128))
                 # m16 is pinned to the canonical m1 tile (64, 256, 64, 256) on both rtx-tp1 and rtx-tp2
                 # without leaking tile_requested (#929).
                 m16_variants = [v for v in exact if v['capacity'] == 16]
@@ -2417,22 +2442,52 @@ class PackageProfileTests(unittest.TestCase):
                 self.caps.require_routed_fitq_q.assert_called_once_with()
                 self.caps.require_routed_fitq_q_spark_a8.assert_not_called()
                 self.assertEqual(package.verify(out)['codebook'], 'fitq')
-                variant = next(v for v in manifest['variants'] if v['capacity'] == 1024)
-                meta_path = out / variant['directory'] / 'v41_exl3.json'
+                # Legacy cooperative A16 prefill variants remain accepted by verify().
+                prefill_variant = next(v for v in manifest['variants']
+                                       if v['capacity'] == 1024 and 'activations' not in v)
+                meta_path = out / prefill_variant['directory'] / 'v41_exl3.json'
                 original = meta_path.read_text()
-                for change, refusal in (({'warp_specialized': True}, 'cooperative A16 only'),
-                                        ({'activations': 'a8'}, 'in its coordinator form'),
+                legacy = {k: v for k, v in json.loads(original).items()
+                          if k not in ('warp_specialized', 'ws_dynamic_tiles')}
+                meta_path.write_text(json.dumps(legacy))
+                signed = json.loads(json.dumps(manifest))
+                v_entry = next(v for v in signed['variants'] if v['directory'] == prefill_variant['directory'])
+                v_entry.pop('warp_specialized', None)
+                v_entry.pop('ws_dynamic_tiles', None)
+                signed['files'][str(meta_path.relative_to(out))] = {'bytes': meta_path.stat().st_size,
+                                                                    'sha256': package.digest(meta_path)}
+                (out / 'manifest.json').write_text(json.dumps(signed))
+                self.assertEqual(package.verify(out)['codebook'], 'fitq')
+                meta_path.write_text(original)
+                for change, refusal in (({'activations': 'a8'}, 'in its coordinator form'),
+                                        ({'activations': 'a4'}, 'require A16 activations'),
+                                        ({'route_block': 8}, 'requires 16\\+ row blocks'),
                                         ({'input_format': 'e4m3_k32'}, 'read BF16 input only'),
                                         ({'row_addresses': True}, 'no row-addressed segment form')):
                     meta_path.write_text(json.dumps({**json.loads(original), **change}))
                     signed = json.loads(json.dumps(manifest))
-                    if 'input_format' in change:  # the variant agrees, so only the code's own rule refuses
-                        next(v for v in signed['variants'] if v['directory'] == variant['directory']).update(change)
+                    if set(change) & {'input_format', 'route_block', 'activations'}:
+                        next(v for v in signed['variants'] if v['directory'] == prefill_variant['directory']).update(change)
                     signed['files'][str(meta_path.relative_to(out))] = {'bytes': meta_path.stat().st_size,
                                                                         'sha256': package.digest(meta_path)}
                     (out / 'manifest.json').write_text(json.dumps(signed))
                     with self.assertRaisesRegex(ValueError, refusal):
                         package.verify(out)
+                meta_path.write_text(original)
+                # Decode capacities remain cooperative A16 only.
+                decode_variant = next(v for v in manifest['variants'] if v['capacity'] == 128)
+                decode_path = out / decode_variant['directory'] / 'v41_exl3.json'
+                decode_orig = decode_path.read_text()
+                decode_path.write_text(json.dumps({**json.loads(decode_orig), 'warp_specialized': True, 'route_block': 64}))
+                signed = json.loads(json.dumps(manifest))
+                next(v for v in signed['variants'] if v['directory'] == decode_variant['directory']).update(
+                    warp_specialized=True, route_block=64)
+                signed['files'][str(decode_path.relative_to(out))] = {'bytes': decode_path.stat().st_size,
+                                                                      'sha256': package.digest(decode_path)}
+                (out / 'manifest.json').write_text(json.dumps(signed))
+                with self.assertRaisesRegex(ValueError, 'cooperative A16 only'):
+                    package.verify(out)
+                decode_path.write_text(decode_orig)
         # Other FITQ packages never ask for the Q codes.
         with tempfile.TemporaryDirectory() as root:
             self.build_fixture(Path(root), 'coordinator', (4, 1046), geometry='qwen4moe', capacities=(1,), codebook='fitq')
@@ -3268,6 +3323,20 @@ class PackageProfileTests(unittest.TestCase):
                 self.assertTrue(all(c.kwargs.get('swiglu_limit') == 16.0 for c in calls))
                 self.assertFalse(any(c.kwargs.get(k) for c in calls for k in ('wire_input', 'compact_weights', 'row_addresses')))
                 self.assertEqual(package.verify(out)['fitq_abi'], 1)
+                # Ungated NemoChonk coordinator FITQ Q pairs stay cooperative A16 only (#1114):
+                # tampering m1024 to warp_specialized=True must fail closed in verify().
+                m1024 = next(v for v in manifest['variants'] if v['capacity'] == 1024)
+                meta_path = out / m1024['directory'] / 'v41_exl3.json'
+                meta_orig = meta_path.read_text()
+                meta_path.write_text(json.dumps({**json.loads(meta_orig), 'warp_specialized': True}))
+                signed = json.loads(json.dumps(manifest))
+                next(v for v in signed['variants'] if v['directory'] == m1024['directory'])['warp_specialized'] = True
+                signed['files'][str(meta_path.relative_to(out))] = {
+                    'bytes': meta_path.stat().st_size, 'sha256': package.digest(meta_path)}
+                (out / 'manifest.json').write_text(json.dumps(signed))
+                with self.assertRaisesRegex(ValueError, 'cooperative A16 only'):
+                    package.verify(out)
+                meta_path.write_text(meta_orig)
 
         # SM120 coordinator opt-in --fitq-q-a8 emits broadcast_suh=True A8 prefill siblings (>128) cleanly.
         with tempfile.TemporaryDirectory() as root:
