@@ -143,8 +143,8 @@ files or uses force to overwrite a local unit. A conflicting local swap
 unit must be reviewed by the human. Fstab must be readable and systemd
 inventory available; unknown inventory refuses swap apply. Swapoff may
 need substantial memory headroom: review report and available RAM first.
-Apply with serving stopped: masking units can trigger a systemd reload,
-which can invalidate running GPU containers on our cluster.
+Apply with serving stopped. Units are masked with `--no-reload`, because a systemd
+reload can invalidate running GPU containers on our cluster.
 
 On raptor/ostrich/kakapo, `/swap.img` is commented in fstab,
 `swap.img.swap` is masked and no swap is active. Ostrich still has its
@@ -170,15 +170,19 @@ an unprivileged preview that prints only proposed writes and changes nothing.
 Values already correct are skipped. Writes fail visibly rather than claiming
 success when the kernel rejects them.
 
-- `apply` sets the whole policy table above except `perf_event_paranoid`, until
-  the next reboot. Idle-state `disable`, governor and EPP all reset on reboot.
+- `apply` sets the whole policy table above except `perf_event_paranoid`. Idle-state
+  `disable`, governor and EPP reset on reboot; the sysctl file and the swap changes
+  stay.
 - `install` runs `apply`, copies the script to `/usr/local/sbin/cuteafd-host-tune`
   (root, 0755), writes and enables `/etc/systemd/system/cuteafd-host-tune.service`,
-  and prints the report. If `apply` fails, nothing is installed. It does not
-  reload systemd, because a reload on raptor cuts running containers off from the
-  GPU; the unit is read at the next boot. Run it again after changing the script.
-- `uninstall` removes those files and allows the deep idle states again. The other
-  settings stay as they are until a reboot.
+  and prints the report. If `apply` fails, nothing is installed. If a later step
+  fails, it says that the policy is active but not installed for the next boot;
+  running it again completes it. Neither action reloads systemd, because a reload
+  on raptor cuts running containers off from the GPU; the unit is read at the next
+  boot. Run it again after changing the script.
+- `uninstall` only removes the script, the unit and its boot link. Runtime settings
+  (idle states, governor and so on) stay until the next reboot; the sysctl file,
+  fstab changes and masked swap units stay for good.
 - `persist` only prints the unit.
 
 Apply only in a gap between timed runs. `report` says whether the boot unit is

@@ -10,8 +10,9 @@ fi
 
 COORDINATOR_IDLE_LATENCY_US=50
 SPARK_IDLE_LATENCY_US=200
-SYSFS=${TUNE_SYSFS_ROOT:-/sys}
-SYSFS=${SYSFS%/}
+SYSFS=$(realpath -m -- "${TUNE_SYSFS_ROOT:-/sys}")
+# Every path below hangs off this root: / would be the real host, taken for a fixture.
+if [[ -z $SYSFS || $SYSFS == / ]]; then echo 'TUNE_SYSFS_ROOT must not be the root directory.' >&2; exit 2; fi
 # A fixture root must never accidentally read the host's /proc or run host probes.
 PROCFS=/proc
 ETC=/etc
@@ -185,8 +186,9 @@ swap_policy() {
         fi
     fi
     for name in "${unmasked[@]}"; do
-        if ((DRY_RUN)); then printf 'DRY-RUN command systemctl mask -- %s\n' "$name";
-        elif ((LIVE)); then printf 'command systemctl mask -- %s\n' "$name"; systemctl mask -- "$name";
+        # --no-reload: on raptor a systemd reload cuts running containers off from the GPU.
+        if ((DRY_RUN)); then printf 'DRY-RUN command systemctl --no-reload mask -- %s\n' "$name";
+        elif ((LIVE)); then printf 'command systemctl --no-reload mask -- %s\n' "$name"; systemctl --no-reload mask -- "$name";
         else echo 'Refusing fixture systemctl without --dry-run.' >&2; exit 1; fi
     done
 }
@@ -274,10 +276,17 @@ EOF
 
 install_boot_unit() {
     if ((DRY_RUN)); then
-        printf 'DRY-RUN install %s -> %s (mode 0755)\n' "${BASH_SOURCE[0]}" "$INSTALLED"
-    elif ! cmp -s -- "${BASH_SOURCE[0]}" "$INSTALLED"; then
-        printf 'install %s -> %s (mode 0755)\n' "${BASH_SOURCE[0]}" "$INSTALLED"
-        install -D -m 0755 -- "${BASH_SOURCE[0]}" "$INSTALLED"
+        printf 'DRY-RUN install %s -> %s (root, mode 0755)\n' "${BASH_SOURCE[0]}" "$INSTALLED"
+    else
+        # Printed on any failure below; starting the report at the end drops the trap.
+        trap 'echo "The policy is active now, but it is NOT installed for the next boot. Fix the error above and run install again." >&2' EXIT
+        printf 'install %s -> %s (root, mode 0755)\n' "${BASH_SOURCE[0]}" "$INSTALLED"
+        if [[ -L $INSTALLED ]] || ! cmp -s -- "${BASH_SOURCE[0]}" "$INSTALLED"; then
+            install -D -- "${BASH_SOURCE[0]}" "$INSTALLED"
+        fi
+        # Also when the content was already right.
+        if ((LIVE)); then chown root:root -- "$INSTALLED"; fi
+        chmod 0755 -- "$INSTALLED"
     fi
     config_file "$UNIT" "$(unit_text)"
     # Same link as `systemctl enable`, which would also reload systemd: on raptor
@@ -291,19 +300,14 @@ install_boot_unit() {
     fi
 }
 
-uninstall_policy() {
-    local state latency file
-    for state in "$SYSFS"/devices/system/cpu/cpu[0-9]*/cpuidle/state[0-9]*; do
-        latency=$(read_value "$state/latency")
-        if [[ $latency =~ ^[0-9]+$ ]] && ((10#$latency >= IDLE_LATENCY_US)); then
-            write_value "$state/disable" 0
-        fi
-    done
+uninstall_boot_unit() {
+    local file
     for file in "$UNIT_LINK" "$UNIT" "$INSTALLED"; do
         [[ -e $file || -L $file ]] || continue
         if ((DRY_RUN)); then printf 'DRY-RUN remove %s\n' "$file";
         else printf 'remove %s\n' "$file"; rm -- "$file"; fi
     done
+    echo 'Stays: runtime settings until the next reboot; the sysctl file, fstab changes and masked swap units permanently.'
 }
 
 if [[ $ACTION == persist ]]; then
@@ -319,7 +323,7 @@ if [[ $ACTION == apply || ( $ACTION == *install && $LIVE == 1 ) ]] && ((!DRY_RUN
     exit 1
 fi
 if [[ $ACTION == uninstall ]]; then
-    uninstall_policy
+    uninstall_boot_unit
     exit 0
 fi
 if [[ $ACTION == install ]]; then
