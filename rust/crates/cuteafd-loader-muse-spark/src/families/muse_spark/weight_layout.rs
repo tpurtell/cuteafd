@@ -472,7 +472,7 @@ mod tests {
             }
             let assumed = projections(&cfg, &core, 2, rows)?;
             assert_eq!(assumed[0].native_programs.fp8_scratch_bytes, 256);
-            assert!(projections_with_manifest(&cfg, &core, 2, rows,
+            assert!(projections_with_manifest(&cfg, &core, 2, rows, 64,
                 Some(&ProgramsManifest::default())).is_err());
         }
         let compact = projections(&cfg, &CoreInventory::default(), 2, 2752)?;
