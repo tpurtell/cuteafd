@@ -247,12 +247,19 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
     list(APPEND CUTEAFD_EXL3_CODEBOOK_ARGS --fitq-srow-bytes "${CUTEAFD_FITQ_SROW_BYTES}")
     string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|srow=${CUTEAFD_FITQ_SROW_BYTES}")
   endif()
+  # A FITQ 2.0 slot package (#1053) names the codes of its class, more than two, and always holds the
+  # INT8 prefill programs its engine runs.
+  list(LENGTH CUTEAFD_EXL3_FAMILY_TIERS tier_count)
+  if(tier_count GREATER 2 AND CUTEAFD_EXL3_GEOMETRY STREQUAL "glmf")
+    message(FATAL_ERROR "EXL3 expert family ${entry}: GLM 5.3 Flash has no loader for FITQ 2.0 slot packages")
+  endif()
   # Pre-C6 pins register the same tier markers but decode a different weight layout.
   # Only add GLM Flash's clamped A8 siblings with the native routed decoder and
   # FP32 row scales. The package retains A16 for exact prefill and decode.
   if(CUTEAFD_EXL3_ROLE STREQUAL "coordinator"
      AND CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq"
      AND NOT CUTEAFD_EXL3_FAMILY_TAG STREQUAL "4q4k6"
+     AND tier_count EQUAL 2
      AND (CUTEAFD_EXL3_GEOMETRY STREQUAL "qwen4moe"
           OR (CUTEAFD_EXL3_GEOMETRY STREQUAL "glmf"
               AND CUTEAFD_FITQ_SROW_BYTES STREQUAL "4"

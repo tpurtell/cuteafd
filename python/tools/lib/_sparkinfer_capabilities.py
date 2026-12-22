@@ -156,6 +156,20 @@ def require_routed_fitq_a8_decode(source: Path | None = None, revision: str | No
         )
 
 
+def supports_routed_fitq2_slots(source: Path | None = None) -> bool:
+    """True when the verified SparkInfer tree compiles the FITQ 2.0 slot kernels of all four routed paths (#1053)."""
+    kernels = _default_source(source) / "b12x" / "moe" / "_shared" / "kernels" / "w4a16"
+    return all((kernels / f"fitq2_slots{part}.py").is_file()
+               for part in ("", "_a8_decode", "_a16_decode", "_c6_decode", "_ws_a8_host", "_ws_a16_host"))
+
+
+def require_routed_fitq2_slots(source: Path | None = None, revision: str | None = None) -> None:
+    if not supports_routed_fitq2_slots(source):
+        raise ValueError(
+            f"EXL3 FITQ 2.0 slot exports require a newer SparkInfer pin (current revision {_default_revision(revision)})"
+        )
+
+
 def supports_routed_fitq(source: Path | None = None) -> bool:
     """True when the verified SparkInfer tree exports routed-expert MC-FITQ kernels."""
     resolved = _default_source(source)

@@ -21,7 +21,8 @@ import re
 
 import _pinned_sparkinfer
 from _fitq_aot import (
-    FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_PAIRS, FITQ_A8_DECODE_SROW_BYTES, FITQ_K4_PAIR, FITQ_Q_BITS, FITQ_Q_CODES, validate_srow,
+    FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_PAIRS, FITQ_A8_DECODE_SROW_BYTES, FITQ_K4_PAIR, FITQ_Q_BITS, FITQ_Q_CODES,
+    FITQ_SLOT_CLASSES, validate_srow,
 )
 
 # MUL1 half-rate K=2.5 (#887): width key 25 (10 x 2.5 bpw, KA=2, MASK=0xAAAA), decoded beside K=3
@@ -29,6 +30,13 @@ from _fitq_aot import (
 # kernel in A16 and A8 (#898). No wire or row-address form.
 MUL1_K2P5 = 25
 MUL1_K2P5_BITS = [MUL1_K2P5, 3]
+
+# FITQ 2.0 slot ABI (#1053): native info word 11 of a slot-class binary (cuteafd-loader-io
+# `fitq2::slots::SlotClass::id`). A slot export's `bits` name its package (the class menu of the routed INT8
+# decode); its `fitq2_slots.menu` is the compiled program's own, which differs by path and kernel.
+FITQ2_SLOT_CLASS_IDS = {"L": 1, "M": 2, "H": 3}
+FITQ2_SLOT_TILE_ORDERS = ("input_major", "n64_major")
+FITQ2_SLOT_PATHS = ("a8_decode", "a16_decode", "a8_prefill", "a16_prefill")
 
 
 def mul1_a8_form(launch, buffers, layouts: dict, objects: list[dict]) -> str:
@@ -135,8 +143,14 @@ def _check_header_core(manifest, entry):
 
 def write_bridge(output: Path, manifest: dict) -> None:
     """Generate a small owned-device C bridge; reject unfamiliar exported types."""
-    if len(manifest['bits']) != 2:
+    slots = manifest.get('fitq2_slots')
+    if slots is None and len(manifest['bits']) != 2:
         raise ValueError('EXL3 export requires two decoder tiers')
+    if slots is not None and (manifest['bits'] != list(FITQ_SLOT_CLASSES.get(slots['slot_class'], ()))
+                              or slots['tile_order'] not in FITQ2_SLOT_TILE_ORDERS
+                              or manifest.get('native_info_version') != 4):
+        raise ValueError('a FITQ 2.0 slot export declares its class menu as bits, a known class and tile order, '
+                         'and native info version 4')
     if (manifest['blocks_per_sm'] not in (1, 2)
             or not 1 <= manifest['sms'] <= (2**31 - 1) // manifest['blocks_per_sm']):
         raise ValueError('invalid EXL3 cooperative grid capacity')
@@ -245,11 +259,16 @@ def write_bridge(output: Path, manifest: dict) -> None:
             'int device = -1; if (cudaGetDevice(&device) != cudaSuccess || device != ctx->device) return int(cudaErrorInvalidDevice);',
             *checks, *declarations, f'return {entry["wrapper"]}({", ".join(args)});', '}']
     core, *epilogue = manifest['objects']
+    # Slot-class binaries (native info version 4) carry their slot count, class, code menu mask,
+    # tile order and slot ABI version where the paired programs carry their tier count and bits.
+    tiers = ([len(manifest['bits']), *([0] * 4)] if slots is None
+             else [slots['slot_count'], FITQ2_SLOT_CLASS_IDS[slots['slot_class']], slots['fitq_code_menu'],
+                   FITQ2_SLOT_TILE_ORDERS.index(slots['tile_order']), slots['abi_version']])
     info = [manifest.get('native_info_version', 2), manifest['hidden'], manifest['intermediate'], manifest['experts'],
-        manifest['capacity'], manifest['top_k'], len(manifest['bits']),
+        manifest['capacity'], manifest['top_k'], tiers[0],
         len(core['pointer_slots']), len(core['scalar_slots']),
         *([len(epilogue[0]['pointer_slots']), len(epilogue[0]['scalar_slots'])] if epilogue else [0, 0]),
-        *manifest['bits'], *([0] * (4 - len(manifest['bits']))),
+        *(tiers[1:] if slots is not None else [*manifest['bits'], *([0] * (4 - len(manifest['bits'])))]),
         2 if manifest['output_dtype'] == 'bf16' else 4]
     lines += ['extern "C" int cuteafd_exl3_info(uint32_t* out, uint32_t words) {',
         'if (!out || words != 16) return int(cudaErrorInvalidValue);',
@@ -456,6 +475,50 @@ def collect_buffer_layouts(buffers, *, fc2_dtype: str = "fp16") -> dict:
     elif fc2_dtype != "fp16":
         raise ValueError(f"unsupported EXL3 fc2_dtype: {fc2_dtype!r}")
     return layouts
+
+
+def export_objects(output: Path, programs) -> list[dict]:
+    """Export each ``(label, compiled)`` program as a C object and record its native wrapper."""
+    objects = []
+    for label, compiled in programs:
+        compiled.export_to_c(str(output), label, "cuteafd_" + label)
+        header = (output / (label + ".h")).read_text()
+        wrapper = re.search(r"static inline int32_t (cute_dsl_\w+_wrapper)\((.*?)\) \{", header, re.S)
+        if wrapper is None:
+            raise ValueError(f"missing native wrapper for {label}")
+        objects.append({"label": label, "wrapper": wrapper[1],
+            "parameters": [p.strip() for p in wrapper[2].split(',')],
+            "object_sha256": hashlib.sha256((output / (label + '.o')).read_bytes()).hexdigest(),
+            "header_sha256": hashlib.sha256(header.encode()).hexdigest()})
+    return objects
+
+
+def canonical_route_metadata(layouts: dict, route_slots: int, route_blocks: int) -> None:
+    """Publish the canonical route packer's metadata extents (its bucket, padding included)."""
+    for name, count in (("packed_route_indices", route_slots), ("block_expert_ids", route_blocks)):
+        spec = layouts[name]
+        if spec['allocation'] != name or spec['dtype'] != 'torch.int32' or len(spec['shape']) != 1:
+            raise ValueError(f'unexpected route metadata layout: {name}')
+        if spec['bytes'] > count * 4:
+            raise ValueError(f'route metadata exceeds canonical capacity: {name}')
+        spec.update(shape=[count], bytes=count * 4)
+
+
+def attach_route_preparation(output: Path, manifest: dict, layouts: dict, block_m: int, *,
+                             live_core: bool = False) -> None:
+    """Export the native route preparation and record it in the manifest."""
+    from export_b12x_exl3_routes_aot import export as export_routes
+    route_manifest = export_routes(output / 'routes', manifest['capacity'], manifest['experts'], manifest['top_k'],
+                                   block_m, **({'live_rows': True} if live_core else {}))
+    if live_core and route_manifest.get('live_route_abi') != 'header_cap_rows':
+        raise ValueError('header core requires device-count route preparation')
+    for name in ('packed_route_indices', 'block_expert_ids', 'packed_route_count', 'expert_offsets', 'expert_counts'):
+        if route_manifest['buffers'][name]['bytes'] > layouts[name]['bytes']:
+            raise ValueError(f'mixed execution buffer {name} cannot hold route preparation')
+    manifest['route_preparation'] = {
+        'manifest': 'routes/v41_exl3_routes.json',
+        'sha256': hashlib.sha256((output / 'routes/v41_exl3_routes.json').read_bytes()).hexdigest(),
+    }
 
 
 def fitq2_routed_layout(codebook: str, bits, fitq_srow_bytes: int | None, *,
@@ -878,16 +941,7 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         else:
             twin = compile_w4a16_topk_sum(**_hy4_flash_sum_options(capacity))
         programs.append(("v41_exl3_headersum", twin.compiled))
-    for label, compiled in programs:
-        compiled.export_to_c(str(output), label, "cuteafd_" + label)
-        header = (output / (label + ".h")).read_text()
-        wrapper = re.search(r"static inline int32_t (cute_dsl_\w+_wrapper)\((.*?)\) \{", header, re.S)
-        if wrapper is None:
-            raise ValueError(f"missing native wrapper for {label}")
-        objects.append({"label": label, "wrapper": wrapper[1],
-            "parameters": [p.strip() for p in wrapper[2].split(',')],
-            "object_sha256": hashlib.sha256((output / (label + '.o')).read_bytes()).hexdigest(),
-            "header_sha256": hashlib.sha256(header.encode()).hexdigest()})
+    objects += export_objects(output, programs)
     # Buffer shapes and storage aliasing are pure metadata; meta tensors avoid
     # allocating multi-GiB sizing arenas while producing identical buffer specs.
     buffers = None if row_addresses else make_mixed_trellis_buffers(
@@ -915,13 +969,7 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     # Publish the canonical packer's larger metadata allocations; compute data
     # buffers still cover only the actual token capacity.
     if not direct and not row_addresses:
-        for name, count in (("packed_route_indices", route_slots), ("block_expert_ids", route_blocks)):
-            spec = layouts[name]
-            if spec['allocation'] != name or spec['dtype'] != 'torch.int32' or len(spec['shape']) != 1:
-                raise ValueError(f'unexpected route metadata layout: {name}')
-            if spec['bytes'] > count * 4:
-                raise ValueError(f'route metadata exceeds canonical capacity: {name}')
-            spec.update(shape=[count], bytes=count * 4)
+        canonical_route_metadata(layouts, route_slots, route_blocks)
     manifest = {"schema": "cuteafd.v41-exl3-aot.v1", "sparkinfer_revision": _pinned_sparkinfer.REVISION,
         "gpu": _pinned_sparkinfer.export_target(props), "compute": [props.major, props.minor], "sms": workspace_sms,
         "physical_sms": props.multi_processor_count,
@@ -1015,20 +1063,139 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         for obj in objects:
             obj['pointer_bindings'] = [bindings.get(name, name) for name in obj.get('pointer_slots', [])]
     if not direct:
-        from export_b12x_exl3_routes_aot import export as export_routes
-        route_manifest = export_routes(output / 'routes', capacity, experts, topk, block_m,
-                                       **({'live_rows': True} if live_core else {}))
-        if live_core and route_manifest.get('live_route_abi') != 'header_cap_rows':
-            raise ValueError('header core requires device-count route preparation')
-        for name in ('packed_route_indices', 'block_expert_ids', 'packed_route_count', 'expert_offsets', 'expert_counts'):
-            if route_manifest['buffers'][name]['bytes'] > layouts[name]['bytes']:
-                raise ValueError(f'mixed execution buffer {name} cannot hold route preparation')
-        manifest['route_preparation'] = {
-            'manifest': 'routes/v41_exl3_routes.json',
-            'sha256': hashlib.sha256((output / 'routes/v41_exl3_routes.json').read_bytes()).hexdigest(),
-        }
+        attach_route_preparation(output, manifest, layouts, block_m, live_core=live_core)
     (output / "v41_exl3.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(json.dumps({k: manifest[k] for k in ['capacity','intermediate','bits','direct','unique_execution_buffer_bytes']}), flush=True)
+    return manifest
+
+
+def export_slots(output: Path, intermediate: int, experts: int, capacity: int, slot_class: str, path: str, *,
+                 topk: int = 6, hidden: int = 5120, output_dtype: str = "fp32", activation: str = "silu",
+                 swiglu_limit: float | None = None, tile_order: str = "input_major",
+                 tile: tuple[int, ...] | None = None, slot_kernel: str | None = None,
+                 ws_dynamic_tiles: bool = False, shared_fc1_rotation: bool = False) -> dict:
+    """Export one FITQ 2.0 slot-class program (#1053) of one routed path, for layers of 1..4 runtime codes of the
+    class menu, over ``total_experts = experts`` descriptor and rotation strides, with its top-k sum and native route
+    preparation (native info version 4).
+
+    ``slot_kernel`` names the A16 decode kernel: ``c6`` (SM120, up to 80 rows, fewer codes) or ``generic``. The INT8
+    prefill reads one SUH row for every expert, as the paired INT8 prefill of these checkpoints does;
+    ``shared_fc1_rotation`` is its Spark form."""
+    if slot_class not in FITQ2_SLOT_CLASS_IDS:
+        raise ValueError(f"FITQ 2.0 slot class must be one of {sorted(FITQ2_SLOT_CLASS_IDS)}")
+    if path not in FITQ2_SLOT_PATHS:
+        raise ValueError(f"FITQ 2.0 slot path must be one of {FITQ2_SLOT_PATHS}")
+    if tile_order not in FITQ2_SLOT_TILE_ORDERS:
+        raise ValueError(f"FITQ 2.0 slot tile order must be one of {FITQ2_SLOT_TILE_ORDERS}")
+    if output_dtype not in ("bf16", "fp32"):
+        raise ValueError("EXL3 output must be bf16 or fp32")
+    prefill, a8 = path.endswith("_prefill"), path.startswith("a8_")
+    # As the paired INT8 decode (#1057).
+    if path == "a8_decode" and (capacity not in FITQ_A8_DECODE_CAPACITIES or output_dtype != "fp32"):
+        raise ValueError(f"FITQ 2.0 slot INT8 decode requires FP32 output and capacities {FITQ_A8_DECODE_CAPACITIES}")
+    low, high = (129, 4096) if prefill else (1, 128)
+    if not low <= capacity <= high or not 1 <= topk <= 16 or experts < topk or experts > 1024:
+        raise ValueError(f"FITQ 2.0 slot {path} exports take {low}..{high} rows, top-k 1..16, up to 1024 experts")
+    if hidden < 128 or hidden % 128 or intermediate < 128 or intermediate % 128:
+        raise ValueError("EXL3 hidden and intermediate must be positive multiples of 128")
+    if (slot_kernel is not None) != (path == "a16_decode"):
+        raise ValueError("the FITQ 2.0 A16 decode slot export, and no other, names its kernel (c6 or generic)")
+    if (ws_dynamic_tiles and not prefill) or (shared_fc1_rotation and path != "a8_prefill"):
+        raise ValueError("dynamic tiles are a prefill option, the shared FC1 rotation an INT8 prefill option")
+    import _sparkinfer_capabilities as caps
+    caps.require_routed_fitq2_slots()
+    os.environ["B12X_COMPILE_DISK_CACHE"] = "0"
+    import torch
+    from b12x.moe._shared.kernels.w4a16.host import route_pack_capacity
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis import EXL3_AOT_MAX_SMS
+    from b12x.moe._shared.kernels.w4a16.fitq2_slots import compile_fitq2_slots, make_slot_buffers
+    from b12x.moe.fused_moe._impl import _projection_mixed_tile_config
+
+    props = torch.cuda.get_device_properties(0)
+    if (props.major, props.minor) not in ((12, 0), (12, 1)):
+        raise ValueError("V4.1 export requires native SM120 or SM121")
+    if (path == "a8_decode" or slot_kernel == "c6") and (props.major, props.minor) != (12, 0):
+        raise ValueError("FITQ 2.0 slot INT8 and C6 decode exports are SM120 coordinator programs")
+    workspace_sms = EXL3_AOT_MAX_SMS[(props.major, props.minor)]
+    if props.multi_processor_count > workspace_sms:
+        raise ValueError("EXL3 device exceeds the declared AOT workspace SM capacity")
+    block_m = 64 if prefill else 8
+    route_slots = route_pack_capacity(capacity * topk, block_m, experts, topk=topk)[1]
+    route_blocks = (route_slots + block_m - 1) // block_m
+    force_tile = _projection_mixed_tile_config(tile, hidden_size=hidden, intermediate_size=intermediate,
+                                               token_count=capacity, direct_topk_routes=False)
+    form = {"activations": "a8" if a8 else "a16", "a8_decode": path == "a8_decode"}
+    if prefill:
+        form.update(warp_specialized=True, ws_dynamic_tiles=ws_dynamic_tiles)
+    else:
+        form.update({"slot_kernel": slot_kernel} if slot_kernel else {})
+    if path == "a8_prefill":
+        form.update(a8_schedule="fused", broadcast_suh=True, ws_shared_fc1_rotation=shared_fc1_rotation)
+    launch = compile_fitq2_slots(
+        size_m=capacity, hidden_size=hidden, intermediate_size=intermediate, top_k=topk, route_num_experts=experts,
+        max_m_blocks=route_blocks, sms=workspace_sms, workspace_sms=workspace_sms,
+        max_shared_mem=props.shared_memory_per_block_optin, force_tile_config=force_tile, slot_class=slot_class,
+        trellis_codebook="fitq", fitq_srow_bytes=4, tile_order=tile_order, swiglu_limit=swiglu_limit,
+        activation=activation, moe_block_size=block_m, rotation_input_dtype="bf16",
+        full_rotation_output_dtype=output_dtype, route_ids_dtype=torch.int32, **form)
+    bound = (launch.slot_class, launch.slot_count, launch.slot_abi_version, launch.path, launch.activations,
+             launch.total_experts, launch.route_num_experts, launch.tile_order, launch.fitq_srow_bytes)
+    if bound != (slot_class, 4, 1, path, form["activations"], experts, experts, tile_order, 4):
+        raise ValueError(f"FITQ 2.0 slot compiler did not bind {path} class {slot_class} over {experts} experts: {bound}")
+    if slot_kernel is not None and launch.slot_kernel != slot_kernel:
+        raise ValueError(f"FITQ 2.0 slot compiler bound the {launch.slot_kernel} A16 decode kernel, not {slot_kernel}")
+    if path == "a8_prefill" and (not launch.broadcast_suh or launch.fitq_ws_a8_shared_rotation != shared_fc1_rotation):
+        raise ValueError("FITQ 2.0 slot compiler did not bind the INT8 prefill's input rotation")
+    output.mkdir(parents=True, exist_ok=True)
+    objects = export_objects(output, [("v41_exl3_core", launch.compiled),
+                                      ("v41_exl3_sum", launch.topk_sum.compiled)])
+    buffers = make_slot_buffers(launch, device=torch.device("meta"), sms=workspace_sms)
+    layouts = collect_buffer_layouts(buffers)
+    canonical_route_metadata(layouts, route_slots, route_blocks)
+    lut_bytes = launch.trellis_lut.contiguous().view(torch.uint8).cpu().numpy().tobytes()
+    (output / 'trellis_lut.bin').write_bytes(lut_bytes)
+    manifest = {"schema": "cuteafd.v41-exl3-aot.v1", "sparkinfer_revision": _pinned_sparkinfer.REVISION,
+        "gpu": _pinned_sparkinfer.export_target(props), "compute": [props.major, props.minor], "sms": workspace_sms,
+        "physical_sms": props.multi_processor_count,
+        "hidden": hidden, "intermediate": intermediate, "experts": experts, "top_k": topk,
+        "capacity": capacity, "decode_capacity": not prefill, "output_dtype": output_dtype,
+        "bits": list(FITQ_SLOT_CLASSES[slot_class]),
+        "swiglu_limit": swiglu_limit, "direct": False, "route_slots": route_slots, "route_blocks": route_blocks,
+        "tile": list(force_tile), "blocks_per_sm": launch.blocks_per_sm,
+        "shared_memory_bytes": launch.shared_memory_bytes, "buffers": layouts, "objects": objects,
+        "unique_execution_buffer_bytes": sum(v['bytes'] for k, v in layouts.items() if v['allocation'] == k),
+        "requires_route_preparation": True,
+        "required_link_libraries": ["cudart", "cute_dsl_runtime"],
+        "trellis_lut": {"file": "trellis_lut.bin", "bytes": len(lut_bytes),
+            "sha256": hashlib.sha256(lut_bytes).hexdigest()},
+        "native_execution_verified": False,
+        "codebook": "fitq", "fitq_srow_bytes": 4, "fitq2_routed_layout": launch.fitq2_routed_layout,
+        "native_info_version": 4,
+        "fitq2_slots": {"abi_version": launch.slot_abi_version, "slot_count": launch.slot_count,
+            "slot_class": slot_class, "menu": [int(marker) for marker in launch.code_menu],
+            "fitq_code_menu": launch.fitq_code_menu, "tile_order": tile_order, "path": launch.path}}
+    # The keys every other EXL3 export of the same form records.
+    if slot_kernel is not None:
+        manifest["fitq2_slots"]["kernel"] = slot_kernel
+    if a8:
+        manifest["activations"] = "a8"
+    if path == "a8_decode":
+        manifest["a8_decode"] = True
+    if path == "a8_prefill":
+        manifest["fitq_ws_a8"] = fitq_ws_a8_record(launch, buffers, layouts)
+    if prefill:
+        manifest.update(route_block=block_m, warp_specialized=True)
+        if ws_dynamic_tiles:
+            manifest["ws_dynamic_tiles"] = True
+    if activation != "silu":
+        manifest["activation"] = activation
+    if experts > 512:
+        manifest["descriptor_bits"] = 10
+    write_bridge(output, manifest)
+    attach_route_preparation(output, manifest, layouts, block_m)
+    (output / "v41_exl3.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    print(json.dumps({'path': path, **{k: manifest[k] for k in (
+        'capacity', 'intermediate', 'unique_execution_buffer_bytes')}}), flush=True)
     return manifest
 
 
@@ -1090,11 +1257,30 @@ def main() -> None:
                         help="Private SM121 persistent MUL1 decode export (--capability 121 --routing packed)")
     parser.add_argument("--capability", type=int, choices=(120, 121), default=120,
                         help="Target CUDA compute capability (default: 120)")
+    parser.add_argument("--slot-class", choices=sorted(FITQ2_SLOT_CLASS_IDS),
+                        help="FITQ 2.0 slot-class binary (#1053); replaces --bits, --codebook, --activations and "
+                             "the routing options")
+    parser.add_argument("--slot-path", choices=FITQ2_SLOT_PATHS, default="a16_decode",
+                        help="Routed path of a slot-class binary (default: a16_decode)")
+    parser.add_argument("--slot-kernel", choices=("c6", "generic"),
+                        help="A16 decode kernel of a slot-class binary (default: generic)")
+    parser.add_argument("--tile-order", choices=FITQ2_SLOT_TILE_ORDERS, default="input_major",
+                        help="FITQ 2.0 slot export expert tile order (default: input_major)")
     args = parser.parse_args()
     from b12x._lib.aot_target import describe_target
     import torch
 
     describe_target(args.capability)
+    if args.slot_class is not None:
+        export_slots(args.output, args.intermediate, args.experts, args.capacity, args.slot_class, args.slot_path,
+                     slot_kernel=(args.slot_kernel or "generic") if args.slot_path == "a16_decode" else args.slot_kernel,
+                     ws_dynamic_tiles=args.ws_dynamic_tiles, shared_fc1_rotation=args.shared_fc1_rotation, topk=args.topk,
+                     hidden=args.hidden, output_dtype=args.output_dtype, activation=args.activation,
+                     swiglu_limit=None if args.swiglu_limit.lower() == "none" else float(args.swiglu_limit),
+                     tile_order=args.tile_order, tile=None if args.tile is None else tuple(args.tile.split(",")))
+        if torch.cuda.is_initialized():
+            raise RuntimeError("offline EXL3 export initialized CUDA")
+        return
     export(args.output, args.intermediate, args.experts, args.capacity, tuple(args.bits), args.routing, args.topk, args.output_dtype, args.blocks_per_sm,
            tile=None if args.tile is None else tuple(args.tile.split(",")), hidden=args.hidden,
            route_block=args.route_block, token_major_rotation=args.token_major_rotation,

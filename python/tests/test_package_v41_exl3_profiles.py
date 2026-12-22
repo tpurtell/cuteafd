@@ -174,6 +174,7 @@ class PackageProfileTests(unittest.TestCase):
         caps.require_routed_fitq_q = Mock()
         caps.require_routed_fitq_q_a8 = Mock()
         caps.require_routed_fitq_a8_decode = Mock()
+        caps.require_routed_fitq2_slots = Mock()
         caps.require_routed_fitq_q_spark_a8 = Mock()
         caps.require_routed_ungated_clamped_relu2_fitq = Mock(
             side_effect=None if nemochonk_fitq_pin else ValueError(
@@ -338,7 +339,46 @@ class PackageProfileTests(unittest.TestCase):
             (raw / 'trellis_lut.bin').write_bytes(b'lut fixture')
             return meta
 
+        def export_slots(raw, width, experts, capacity, slot_class, path, *, topk, output_dtype, hidden, swiglu_limit,
+                         tile=None, activation='silu', slot_kernel=None, ws_dynamic_tiles=False, shared_fc1_rotation=False):
+            prefill = path.endswith('_prefill')
+            raw.mkdir(parents=True)
+            for label in ('v41_exl3_core', 'v41_exl3_sum'):
+                (raw / f'{label}.o').write_bytes(image)
+            menu = list(package.FITQ_SLOT_CLASSES[slot_class])
+            meta = dict(capacity=capacity, intermediate=width, experts=experts, top_k=topk, output_dtype=output_dtype,
+                        bits=menu, blocks_per_sm=1, compute=compute, sparkinfer_revision=pinned.REVISION, hidden=hidden,
+                        decode_capacity=not prefill, objects=[dict(label=label) for label in ('v41_exl3_core', 'v41_exl3_sum')],
+                        swiglu_limit=swiglu_limit, codebook='fitq', fitq_srow_bytes=4, native_info_version=4, direct=False,
+                        requires_route_preparation=True, tile=list(tile or NEUTRAL_POLICY_TILE),
+                        fitq2_routed_layout='option_c_input_major',
+                        fitq2_slots=dict(abi_version=1, slot_count=4, slot_class=slot_class, menu=menu,
+                                         tile_order='input_major', path=path))
+            if slot_kernel:
+                meta['fitq2_slots']['kernel'] = slot_kernel
+            if activation != 'silu':
+                meta['activation'] = activation
+            if path.startswith('a8_'):
+                meta['activations'] = 'a8'
+            if path == 'a8_decode':
+                meta['a8_decode'] = True
+            if path == 'a8_prefill':
+                meta['fitq_ws_a8'] = dict(zero_initialized=True, exclusive_owner=True, **(
+                    {'shared_fc1_rotation': True} if shared_fc1_rotation else {'broadcast_suh': True}))
+            if prefill:
+                meta.update(route_block=64, warp_specialized=True)
+                if ws_dynamic_tiles:
+                    meta['ws_dynamic_tiles'] = True
+            routes = raw / 'routes' / 'v41_exl3_routes.json'
+            routes.parent.mkdir()
+            routes.write_text('{}')
+            meta['route_preparation'] = dict(manifest='routes/v41_exl3_routes.json', sha256=package.digest(routes))
+            (raw / 'v41_exl3.json').write_text(json.dumps(meta))
+            (raw / 'trellis_lut.bin').write_bytes(b'lut fixture')
+            return meta
+
         exporter.export = Mock(side_effect=export)
+        exporter.export_slots = Mock(side_effect=export_slots)
 
         def link(command, *, check):
             self.assertTrue(check)
@@ -2447,6 +2487,97 @@ class PackageProfileTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, '--fitq-a8-decode requires'):
                     self.build_fixture(Path(root), role, bits, geometry='qwen4moe', capacities=(1,), codebook=codebook,
                                        fitq_a8_decode=True)
+
+    def test_slot_packages_hold_every_program_of_every_path_and_nothing_else(self):
+        """#1053: a slot package needs no other package, and verify refuses one that lacks a program."""
+        capacities = (1, 16, 80, 128, 256, 1024)
+        decode, prefill = (1, 16, 80, 128), (256, 1024)
+        for geometry, role, slot_class, layouts in (
+                ('qwen4moe', 'coordinator', 'L', ('rtx-tp1', 'rtx-tp2')),
+                ('qwen4moe', 'spark', 'M', ('tp1-rank0', 'tp2-rank0', 'tp2-rank1', *(f'tp4-rank{r}' for r in range(4)))),
+                ('nemochonk_nano', 'coordinator', 'H', None), ('nemochonk_nano', 'spark', 'L', None)):
+            gated = geometry == 'qwen4moe'
+            menu = package.FITQ_SLOT_CLASSES[slot_class]
+            for a8_decode in (False, True) if (geometry, role) == ('qwen4moe', 'coordinator') else (False,):
+                with self.subTest(geometry=geometry, role=role, a8_decode=a8_decode), tempfile.TemporaryDirectory() as root:
+                    out, manifest, pairs, _ = self.build_fixture(
+                        Path(root), role, menu, geometry=geometry, capacities=capacities, codebook='fitq',
+                        fitq_a8_decode=a8_decode)
+                    self.assertFalse(pairs, 'no pair program')
+                    names = [f'm{c}' for c in capacities]
+                    names += [f'm{c}-c6' for c in (1, 16, 80)] if role == 'coordinator' and gated else []
+                    names += [f'm{c}-a8' for c in prefill] if gated else []
+                    names += [f'm{c}-a8-decode' for c in (1, 16, 64)] if a8_decode else []
+                    found = {}
+                    for v in manifest['variants']:
+                        layout, name = v['directory'].split('/')
+                        found.setdefault(layout, []).append(name)
+                    self.assertEqual({tuple(sorted(v)) for v in found.values()}, {tuple(sorted(names))})
+                    if layouts:
+                        self.assertEqual(set(found), set(layouts))
+                    self.assertEqual({len({tuple(v['tile']) for v in manifest['variants'] if v['directory'].startswith(l + '/')
+                                           and v['capacity'] in (*decode, 64)}) for l in found}, {1}, 'one decode tile')
+                    self.assertTrue(all(v['bits'] == list(menu) for v in manifest['variants']))
+
+        with tempfile.TemporaryDirectory() as root:
+            out, manifest, _, _ = self.build_fixture(Path(root), 'coordinator', package.FITQ_SLOT_CLASSES['L'],
+                geometry='qwen4moe', capacities=(16, 256), codebook='fitq')
+
+            def refused(directory, change, match):
+                path = out / directory / 'v41_exl3.json'
+                original = path.read_text()
+                meta = json.loads(original)
+                signed = json.loads(json.dumps(manifest))
+                variant = next(v for v in signed['variants'] if v['directory'] == directory)
+                change(meta)
+                variant.update({k: meta[k] for k in variant if k in meta})
+                path.write_text(json.dumps(meta))
+                signed['files'][str(path.relative_to(out))] = {'bytes': path.stat().st_size, 'sha256': package.digest(path)}
+                (out / 'manifest.json').write_text(json.dumps(signed))
+                with self.assertRaisesRegex(ValueError, match):
+                    package.verify(out)
+                path.write_text(original)
+
+            slot = lambda **change: lambda meta: meta['fitq2_slots'].update(change)
+            for directory, change in (
+                    ('rtx-tp1/m16', slot(kernel='c6')), ('rtx-tp1/m16-c6', slot(kernel='generic')),
+                    ('rtx-tp1/m16', slot(path='a8_decode')), ('rtx-tp1/m256', slot(path='a16_decode')),
+                    ('rtx-tp1/m256', slot(slot_class='M')), ('rtx-tp1/m256', slot(tile_order='n64_major')),
+                    ('rtx-tp1/m256', lambda meta: meta.pop('fitq2_slots')),
+                    ('rtx-tp1/m256-a8', lambda meta: meta['fitq_ws_a8'].update(shared_fc1_rotation=True))):
+                refused(directory, change, 'invalid FITQ 2.0 slot program')
+            refused('rtx-tp1/m16', lambda meta: meta.update(native_info_version=2), 'descriptor contract mismatch')
+            # A package that lost its INT8 prefill, fully signed.
+            shutil.rmtree(out / 'rtx-tp1/m256-a8')
+            signed = json.loads(json.dumps(manifest))
+            signed['variants'] = [v for v in signed['variants'] if v['directory'] != 'rtx-tp1/m256-a8']
+            signed['files'] = {k: v for k, v in signed['files'].items() if not k.startswith('rtx-tp1/m256-a8/')}
+            (out / 'manifest.json').write_text(json.dumps(signed))
+            with self.assertRaisesRegex(ValueError, 'does not hold the programs of its capacities'):
+                package.verify(out)
+
+    def test_slot_packages_are_named_by_class_and_refused_where_nothing_loads_them(self):
+        menus = package.FITQ_SLOT_CLASSES
+        self.assertEqual(package.package_name('qwen4moe', list(menus['L']), 'fitq'),
+                         'exl3-qwen4moe-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5-fitq')
+        for name, menu in menus.items():
+            self.assertEqual(package.fitq_slot_class('fitq', list(menu)), name)
+            self.assertIsNone(package.fitq_slot_class('mul1', list(menu)))
+            package.check_codebook('qwen4moe', 'fitq', list(menu), 'spark')
+            with self.assertRaisesRegex(ValueError, 'glmf has no loader for FITQ 2.0 slot packages'):
+                package.check_codebook('glmf', 'fitq', list(menu), 'coordinator')
+            with self.assertRaisesRegex(ValueError, 'fitq_srow_bytes'):
+                package.validate_srow('fitq', menu, 2)
+        with self.assertRaises(ValueError):
+            package.check_codebook('qwen4moe', 'fitq', list(menus['L'][:-1]), 'coordinator')
+        for change, message in ((dict(fitq_q_a8=True), '--fitq-q-a8 requires'), (dict(loopback=True), 'slot packages take no'),
+                                (dict(role='spark', fitq_a8_decode=True), '--fitq-a8-decode requires'),
+                                (dict(geometry='nemochonk_nano', fitq_a8_decode=True), '--fitq-a8-decode requires')):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as root:
+                role = change.pop('role', 'spark' if change.get('loopback') else 'coordinator')
+                with self.assertRaisesRegex(ValueError, message):
+                    self.build_fixture(Path(root), role, menus['L'], capacities=(1,), codebook='fitq',
+                                       **{'geometry': 'qwen4moe', **change})
 
     def test_fitq_q_ws_a8_refuses_mismatched_siblings_and_wrong_rotation(self):
         with tempfile.TemporaryDirectory() as root:
