@@ -283,8 +283,10 @@ pub struct V41Exl3Manifest {
     pub draft_decoder_tiers: Option<Vec<usize>>,
     /// The routed layout FITQ 2.0 backbone layers bind (#1053): `Slots` stages each layer's own
     /// codes over one expert stride (`decoder_tiers` is then the slot class menu its exports
-    /// record); draft layers always keep the paired layout of their decoder tiers.
+    /// record).
     pub fitq2_abi: crate::formats::fitq2::Fitq2RoutedAbi,
+    /// The same for the draft/MTP layers, whose codes are their own (`draft_decoder_tiers`).
+    pub draft_fitq2_abi: crate::formats::fitq2::Fitq2RoutedAbi,
     /// Where the storage layout was read from (always checked against the headers).
     pub storage: Exl3StorageSource,
     /// Explicit LayerRotation contract, bound only by Ling catalog admission.
@@ -986,6 +988,7 @@ fn build_deepseek_v4_manifest(
         decoder_tiers,
         draft_decoder_tiers,
         fitq2_abi: Default::default(),
+        draft_fitq2_abi: Default::default(),
         projections,
         storage,
         ling3: None,

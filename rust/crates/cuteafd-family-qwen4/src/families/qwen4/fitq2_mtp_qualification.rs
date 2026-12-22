@@ -82,7 +82,7 @@ fn fitq2_mtp_device() -> Result<()> {
             println!(
                 "Qwen4 FITQ MTP snapshot={} residency={residency} routed={:?} feedback_format={}",
                 target.snapshot.display(),
-                native.routed_pair,
+                native.programs,
                 mtp.feedback.format()
             );
             engine.prepare_serving_workspaces()?;

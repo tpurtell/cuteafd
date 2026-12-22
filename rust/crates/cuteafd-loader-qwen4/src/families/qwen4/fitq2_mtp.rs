@@ -1,6 +1,6 @@
 //! Quantized operands of the optional, whole-rank-zero Qwen4 FITQ drafter.
 //! The backbone plan must never include these records. The draft uses its own
-//! expert tier distribution, independent of the target's active code pair.
+//! expert codes, so its own pair or slot programs, independent of the target's.
 use super::{Qwen4Config, resolve_routed_pair};
 use crate::families::qwen4::core::mtp_expected;
 use anyhow::{Context, Result, ensure};
@@ -11,14 +11,14 @@ use cuteafd_loader_io::formats::{
 };
 use cuteafd_loader_placement::{
     formats::fitq2::{
-        DenseProjectionStaging, ExpertTileOrder, RoutedLayerStaging, plan_dense_projection,
-        plan_routed_layer_staging,
+        DenseProjectionStaging, ExpertTileOrder, Fitq2RoutedPrograms, RoutedLayerStaging,
+        plan_dense_projection, plan_routed_layer_staging_abi,
     },
     plan::checkpoint::CheckpointView,
 };
 use cuteafd_loader_placement::{plan::{checkpoint::Checkpoint, fitq_prefill::{CorePrecision, Policy}},
     serving_capacity::WeightArenaLayout};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Source descriptors for the native trellis and expert stagers. Exact norms,
 /// routers and hyper-connections are separate operands.
@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, HashMap};
 pub struct MtpQuantized {
     pub dense: Vec<DenseProjectionStaging>,
     pub routed: RoutedLayerStaging,
-    pub routed_pair: [usize; 2],
+    pub programs: Fitq2RoutedPrograms,
 }
 
 impl MtpQuantized {
@@ -77,25 +77,41 @@ impl MtpQuantized {
                 "{name}: missing fq6 MTP projection (BF16 requires a complete native core)"
             );
         }
-        let (routed, routed_pair) = draft_experts(view, cfg, order)?;
+        let (routed, programs) = draft_experts(view, cfg, order)?;
         Ok(Self {
             dense,
             routed,
-            routed_pair,
+            programs,
         })
     }
 }
 
+/// The draft's expert layer and the programs that run it: the exported pair of its codes or, when no
+/// pair decodes them, the slot programs (#1053).
 fn draft_experts(
     view: &CheckpointView,
     cfg: &Qwen4Config,
     order: ExpertTileOrder,
-) -> Result<(RoutedLayerStaging, [usize; 2])> {
-    // Draft experts bind one exported pair program: the #1053 slot ABI covers backbone layers.
-    const PAIR_ONLY: &str = "Qwen4 FITQ MTP draft experts need one exported pair program (the #1053 slot \
-        programs serve backbone layers only)";
-    let routed = plan_routed_layer_staging(view, "mtp.layers.0.mlp", 1, 0, false, false, order)
-        .context(PAIR_ONLY)?;
+) -> Result<(RoutedLayerStaging, Fitq2RoutedPrograms)> {
+    const PREFIX: &str = "mtp.layers.0.mlp";
+    let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
+    let codes = manifest
+        .records
+        .iter()
+        .filter(|(name, _)| name.starts_with("mtp.layers.0.mlp.experts."))
+        .filter_map(|(_, record)| match record.kind {
+            Kind::Linear { marker, .. } => Some(marker as usize),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let programs = Fitq2RoutedPrograms::resolve(
+        resolve_routed_pair(&codes),
+        [(PREFIX.to_owned(), &codes)],
+        true,
+    )
+    .context("Qwen4 FITQ MTP draft experts")?;
+    let routed =
+        plan_routed_layer_staging_abi(view, PREFIX, 1, 0, 1, 0, false, false, order, programs.abi())?;
     ensure!(
         routed.gated
             && routed.experts == cfg.experts
@@ -103,16 +119,8 @@ fn draft_experts(
             && routed.global_intermediate == cfg.moe_intermediate,
         "Qwen4 FITQ MTP routed geometry differs from the configured gated expert bank"
     );
-    let routed_pair = resolve_routed_pair(
-        &routed
-            .projections
-            .iter()
-            .map(|p| p.marker as usize)
-            .collect(),
-    )
-    .context(PAIR_ONLY)?;
     routed.verify_accounting()?;
-    Ok((routed, routed_pair))
+    Ok((routed, programs))
 }
 
 /// Resident representation of a bundled FITQ drafter core.
@@ -134,7 +142,7 @@ pub struct MtpNative {
     dense: Vec<DenseProjectionStaging>,
     fp8: BTreeMap<String, [usize; 2]>,
     pub routed: RoutedLayerStaging,
-    pub routed_pair: [usize; 2],
+    pub programs: Fitq2RoutedPrograms,
 }
 
 impl MtpNative {
@@ -151,12 +159,12 @@ impl MtpNative {
         let cfg = Qwen4MoeFp8::geometry(&view.config()?)?;
         ensure!(cfg.mtp_layers == 1, "Qwen4 FITQ requires one MTP layer");
         let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
-        let (dense, routed, routed_pair) = if format == MtpNativeFormat::Fq6 {
+        let (dense, routed, programs) = if format == MtpNativeFormat::Fq6 {
             let draft = MtpQuantized::plan(view, &cfg, order)?;
-            (draft.dense, draft.routed, draft.routed_pair)
+            (draft.dense, draft.routed, draft.programs)
         } else {
-            let (routed, pair) = draft_experts(view, &cfg, order)?;
-            (Vec::new(), routed, pair)
+            let (routed, programs) = draft_experts(view, &cfg, order)?;
+            (Vec::new(), routed, programs)
         };
         let projections = mtp_expected(&cfg);
         let mut parts = HashMap::new();
@@ -263,7 +271,7 @@ impl MtpNative {
             expert_arena,
             fp8,
             routed,
-            routed_pair,
+            programs,
         })
     }
 
@@ -459,7 +467,7 @@ mod tests {
             } else {
                 let plan = plan?;
                 assert_eq!(plan.dense.len(), 10);
-                assert_eq!(plan.routed_pair, QWEN4_FITQ2_3BPW_PAIR);
+                assert_eq!(plan.programs.pair(), Some(QWEN4_FITQ2_3BPW_PAIR));
                 assert_eq!(plan.routed.projections.len(), 3 * cfg.experts);
             }
         }

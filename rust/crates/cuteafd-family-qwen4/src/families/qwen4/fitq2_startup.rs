@@ -1353,7 +1353,8 @@ pub(super) mod tests {
     use cuteafd_loader_qwen4::{
         families::qwen4::fitq2::{
             test_fixture::{
-                add_int8_decode_programs, install_fitq2_program_bank, write_qwen4_fitq2_snapshot, Qwen4Fitq2FixtureSpec,
+                add_int8_decode_programs, install_fitq2_program_bank, install_fitq2_slot_program_bank,
+                write_qwen4_fitq2_snapshot, Qwen4Fitq2FixtureSpec,
             },
             verify_program_bank, Fitq2DraftMemory, QWEN4_FITQ2_3BPW_PAIR, QWEN4_FITQ2_3P25_PAIR,
             QWEN4_FITQ2_3P75_PAIR, QWEN4_FITQ2_4BPW_PAIR, QWEN4_FITQ2_FLAT_3P5_PAIR,
@@ -1395,6 +1396,10 @@ pub(super) mod tests {
         let dir = tempfile::tempdir()?;
         write_qwen4_fitq2_snapshot(dir.path(), &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR))?;
         let bank = tempfile::tempdir()?;
+        if let cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms::Slots(slots) = plan.programs {
+            // The draft's own package, beside the target's pair.
+            install_fitq2_slot_program_bank(bank.path(), slots.class, plan.routed.tile_order)?;
+        }
         let manifest = install_fitq2_program_bank(bank.path(), QWEN4_FITQ2_3BPW_PAIR, true, false, 1, true)?;
         let mut args = make_args(dir.path(), &manifest, &["--local-experts", "--split-device", "1"])?;
         args.prefill_rows = 2048;

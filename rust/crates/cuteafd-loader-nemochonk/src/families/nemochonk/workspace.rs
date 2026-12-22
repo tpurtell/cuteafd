@@ -1038,11 +1038,17 @@ pub enum Exl3Recipe {
 }
 
 impl Exl3Recipe {
+    /// Whether a package of these tiers holds a slot class's programs.
+    fn slot_menu(tiers: &[usize]) -> bool {
+        use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
+        SlotClass::ALL.iter().any(|class| class.menu() == tiers)
+    }
+
     fn of(backend: &super::weights::RoutedBackend) -> Self {
-        use cuteafd_loader_io::formats::{exl3_storage::FITQ_SPLIT_TIERS, fitq2::slots::SlotClass};
+        use cuteafd_loader_io::formats::exl3_storage::FITQ_SPLIT_TIERS;
         match backend {
             super::weights::RoutedBackend::Exl3 { codebook, tiers } if codebook.is_fitq() => {
-                if SlotClass::ALL.iter().any(|class| class.menu() == tiers.as_slice()) { Self::Slots }
+                if Self::slot_menu(tiers) { Self::Slots }
                 else if tiers.as_slice() == FITQ_SPLIT_TIERS { Self::WarpSpecialized }
                 else { Self::CooperativeOnly }
             }
@@ -1228,19 +1234,16 @@ pub fn rtx_exl3_workspace(
 
 /// Offline MTP EXL3/FITQ expert workspace `(scratch, output)` parts on the head GPU
 /// (whole `rtx-tp1` expert width, sized for `decode_rows` — matching
-/// `MtpExpertsBackend::plan_fitq2_workspace` byte-for-byte).
+/// `MtpExpertsBackend::plan_fitq2_workspace` byte-for-byte) for a package of `tiers`.
 pub fn mtp_exl3_workspace_parts(
     cfg: &NemoChonkConfig,
+    tiers: &[usize],
     decode_rows: u64,
 ) -> Result<RtxExpertWorkspace> {
     let expert_width =
         u64::try_from(cfg.moe.expert_hidden_dim).context("expert_hidden_dim overflows u64")?;
-    rtx_exl3_workspace_parts(cfg, expert_width, decode_rows)
-}
-
-/// Offline MTP EXL3/FITQ expert workspace total on the head GPU (sized for `DECODE_ROWS`).
-pub fn mtp_exl3_workspace(cfg: &NemoChonkConfig, decode_rows: u64) -> Result<u64> {
-    mtp_exl3_workspace_parts(cfg, decode_rows)?.total()
+    let recipe = if Exl3Recipe::slot_menu(tiers) { Exl3Recipe::Slots } else { Exl3Recipe::CooperativeOnly };
+    rtx_exl3_workspace_parts_with_recipe(cfg, expert_width, decode_rows, recipe)
 }
 
 /// Derive exact package-backed SM120 RTX (or MTP `rtx_gpus = 1`) FITQ 2.0 workspace

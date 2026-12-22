@@ -4455,8 +4455,9 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
     opts: &Fitq2BankFixtureOpts,
 ) -> std::path::PathBuf {
     use cuteafd_loader_io::formats::{
-        dense_trellis::TrellisSide, exl3_storage::Exl3Codebook,
+        dense_trellis::TrellisSide, exl3_storage::Exl3Codebook, fitq2::slots::SlotClass,
     };
+    use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedAbi;
     use std::collections::BTreeSet;
 
     let share = kit_root.join("share");
@@ -4791,7 +4792,10 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
     }
     if opts.include_mtp && catalog.has_mtp && catalog.mtp_routed_is_fitq2 {
         let draft_tiers = catalog.routed_manifest.draft_decoder_tiers();
-        write_routed_layout(draft_tiers, "rtx-tp1", inter, [12, 0], None);
+        let slots = (catalog.routed_manifest.draft_fitq2_abi == Fitq2RoutedAbi::Slots).then(|| {
+            SlotClass::ALL.into_iter().find(|class| class.menu() == draft_tiers).expect("a slot class menu")
+        });
+        write_routed_layout(draft_tiers, "rtx-tp1", inter, [12, 0], slots);
     }
     for &sparks in &opts.spark_worlds {
         if sparks == 0 {
@@ -5211,11 +5215,12 @@ mod fitq2_native_tests {
     /// 3, 2, 1 and 3 codes of class L, with FC2 one code after FC1, opens on the slot ABI, stages
     /// each layer's own codes over one expert stride on 1-2 RTX and 2 Sparks, and passes the bank
     /// check against a complete slot-class bank. Its pair-coded MTP drafter keeps its pair
-    /// programs; a 3-code drafter and a slot bank of another class are refused by name. Without
+    /// programs, a 3-code drafter binds its own slot package, and a slot bank of another class is refused. Without
     /// installed Spark layouts the planner and the bank check price remote workers offline.
     #[test]
     fn fitq2_native_slot_package_stages_and_verifies_on_rtx_and_sparks() {
         use crate::families::nemochonk::fitq2::{verify_fitq2_program_bank, Fitq2ProgramBankRequest};
+        use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedAbi;
         let base = NemoChonkConfig::from_params(&nano_params_json()).unwrap();
         let moe_layers: Vec<usize> =
             base.moe_blocks().into_iter().map(|block| base.blocks[block].mixer_sublayer).collect();
@@ -5318,14 +5323,33 @@ mod fitq2_native_tests {
         let error = format!("{:#}", verify_fitq2_program_bank(&cfg, &cat, &request(1, 0, moe)).unwrap_err());
         assert!(error.contains("rtx-tp1"), "{error}");
 
-        // The MTP drafter decodes on one exported pair program.
-        opts.routed_codes = vec!["fq1p25", "fq1p75", "fq2"];
-        opts.layer_routed_codes = vec![(cfg.n_layers, vec!["fq1p25", "fq1p75", "fq2"])];
-        let mtp_dir = tempfile::tempdir().unwrap();
-        let mtp_cfg = write_fitq2(mtp_dir.path(), &nano_params_json(), &opts);
-        let mtp_view = CheckpointView::select(mtp_dir.path(), CoreView::Original).unwrap();
-        let error = format!("{:#}", Fitq2Catalog::open(&mtp_cfg, &mtp_view, 1).unwrap_err());
-        assert!(error.contains("MTP draft experts need one exported pair program"), "{error}");
+        // An MTP drafter with three codes runs its own slot package, beside a trunk on a pair or on slots.
+        for trunk in [vec!["fq2p5", "fq3p5"], vec!["fq1p75", "fq2", "fq3"]] {
+            opts.routed_codes = trunk;
+            opts.layer_routed_codes = vec![(cfg.n_layers, vec!["fq1p25", "fq1p75", "fq2"])];
+            let mtp_dir = tempfile::tempdir().unwrap();
+            let mtp_cfg = write_fitq2(mtp_dir.path(), &nano_params_json(), &opts);
+            let mtp_view = CheckpointView::select(mtp_dir.path(), CoreView::Original).unwrap();
+            let mtp_cat = Fitq2Catalog::open(&mtp_cfg, &mtp_view, 1).unwrap();
+            assert_eq!(mtp_cat.routed_manifest.draft_fitq2_abi, Fitq2RoutedAbi::Slots);
+            assert_eq!(mtp_cat.routed_manifest.draft_decoder_tiers(), SlotClass::L.menu());
+            assert_ne!(mtp_cat.routed_manifest.decoder_tiers(), SlotClass::L.menu());
+            let staged = fitq2::plan_mtp_routed_staging(&mtp_cat, &mtp_view, ExpertTileOrder::InputMajor).unwrap().unwrap();
+            assert_eq!((staged.abi, staged.tiers.len()), (Fitq2RoutedAbi::Slots, 3));
+            let bank = tempfile::tempdir().unwrap();
+            let manifest = write_synthetic_nemochonk_fitq2_program_bank(bank.path(), &mtp_cfg, &mtp_cat,
+                &Fitq2BankFixtureOpts::default());
+            let report = verify_fitq2_program_bank(&mtp_cfg, &mtp_cat,
+                &Fitq2ProgramBankRequest { manifest_path: &manifest, ..request(1, 0, moe) })
+                .unwrap_or_else(|e| panic!("{e:#}"));
+            assert!(report.mtp_routed_manifests_verified > 0);
+            // The formula adds each decode program's absent-slot guard to a pair drafter's workspace.
+            let rows = cuteafd_core::Exl3RowPolicy::for_geometry(crate::placement::families::nemochonk::geometry(&mtp_cfg))
+                .capacities(64).unwrap().len() as u64;
+            let price = |tiers: &[usize]| crate::families::nemochonk::workspace::mtp_exl3_workspace_parts(&mtp_cfg, tiers, 64).unwrap();
+            let (slot, pair) = (price(SlotClass::L.menu()), price(&[FITQ_Q3K2P5, FITQ_Q2K3P5]));
+            assert_eq!((slot.scratch - pair.scratch, slot.output), (64 * rows, pair.output));
+        }
     }
 
     #[test]
@@ -8534,15 +8558,11 @@ mod fitq2_native_tests {
                             );
                         }
                         if rtx_gpus == 1 && max_rows <= 128 {
-                            let mtp = workspace::mtp_exl3_workspace_parts(cfg, max_rows).unwrap();
+                            let mtp = workspace::mtp_exl3_workspace_parts(cfg, &fitq_tiers, max_rows).unwrap();
                             assert_eq!(
                                 (mtp.scratch, mtp.output),
                                 (expected_scratch, expected_output),
                                 "{name} MTP rows={max_rows}: formula != manifest layout"
-                            );
-                            assert_eq!(
-                                workspace::mtp_exl3_workspace(cfg, max_rows).unwrap(),
-                                expected_scratch + expected_output,
                             );
                         }
                     }
@@ -8551,7 +8571,7 @@ mod fitq2_native_tests {
         }
 
         // Check exact Flash MTP at `decode_rows = 64` (output uses 64 rows, NOT 80!).
-        let flash_mtp_64 = workspace::mtp_exl3_workspace_parts(&flash_cfg, 64).unwrap();
+        let flash_mtp_64 = workspace::mtp_exl3_workspace_parts(&flash_cfg, &[4], 64).unwrap();
         assert_eq!((flash_mtp_64.scratch, flash_mtp_64.output), (50_575_596, 393_216));
         assert_eq!(flash_mtp_64.total().unwrap(), 50_968_812);
 
