@@ -14,6 +14,10 @@ FITQ_NATIVE_PAIRS = (
     (4, 10345), (4, 1035), (10345, 1035),
 )
 FITQ_Q_BITS = FITQ_NATIVE_PAIRS
+# The routed INT8 decode kernel (#1064): its row cap, and the exports that cover 1..64 rows. fq5's half-step
+# centre has no INT8 form.
+FITQ_A8_DECODE_CAPACITIES = (1, 16, 64)
+FITQ_A8_DECODE_PAIRS = tuple(pair for pair in (*FITQ_NATIVE_PAIRS, FITQ_K4_PAIR) if 1035 not in pair)
 # Mirror exl3_storage::tier_tag.
 FITQ_NATIVE_TAGS = {
     pair: "".join((FITQ_Q_CODES[key] or str(key)).removeprefix("fitq_") for key in pair)

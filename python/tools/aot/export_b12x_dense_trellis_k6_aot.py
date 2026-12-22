@@ -1047,6 +1047,37 @@ def fitq_a8_programs(shapes, shared):
     return result
 
 
+# FITQ INT8 decode (#1057): the kernel's row cap, which its scratch offsets follow.
+FITQ_A8_DECODE_MAX_ROWS = 64
+
+
+def add_fitq_a8_decode(work, family_manifest, families):
+    """Append the INT8 decode core of every FITQ core projection except the LM head, and name it in its row policy.
+
+    It takes the exact core's rotated rows and writes the same F32 rows, so the policy's input and output programs
+    serve it unchanged. Existing programs and policies keep their bytes.
+    """
+    _sparkinfer_capabilities_module().require_fitq_a8_decode()
+    from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_a8_decode_aot
+
+    shared = shared_codebooks(families)
+    policies = {(row["shape"], row["codebook"], row.get("bits", 6)): row for row in family_manifest["row_policies"]}
+    for item in shapes_for(tuple(f for f in families if f != "ergo")):
+        name, k, n, side = item[:4]
+        bits = _bits(item)
+        if name.endswith("_lm_head"):
+            continue
+        for book in _codebooks(name, bits, shared):
+            if not _is_fitq_codebook(book):
+                continue
+            stem = f"trellis_{name}_{book}{_suffix(item)}_a8_decode"
+            params = dict(input_features=k, output_features=n, bits=bits, codebook=book, sharded_side=side,
+                          rotation_count=1, max_rows=FITQ_A8_DECODE_MAX_ROWS, input_dtype="bf16")
+            policies[(name, book, bits)]["a8_decode_program"] = stem
+            work.append(("dense_trellis_k6", stem, "trellis_linear_fitq_a8_decode", params,
+                         partial(compile_trellis_linear_a8_decode_aot, **params)))
+
+
 def bind_fitq_srow(work, family_manifest, width):
     """Specialize all FITQ weight readers after live twins have been appended.
 

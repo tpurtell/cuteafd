@@ -677,6 +677,34 @@ def test_glmf_fitq_a8_prefill_programs_follow_the_pinned_tree(monkeypatch):
     assert len(names) == len(set(names)) == 2 * 18
 
 
+def test_fitq_int8_decode_only_adds_one_core_per_fitq_projection(monkeypatch):
+    module = _fitq_exporter(monkeypatch, True, a8=True)
+    caps = module["row_policies"].__globals__["_sparkinfer_capabilities_module"]()
+    caps.require_fitq_a8_decode = lambda: None
+    sys.modules["b12x.integration.cuteafd.trellis_linear"].compile_trellis_linear_a8_decode_aot = lambda **params: params
+    families = ("glmf", "qwen4moe")
+    work = [("dense_trellis_k6", *item) for item in module["programs"](families=families, input_dtype="bf16")]
+    manifest = {"row_policies": module["row_policies"](families)}
+    exact_work, exact_policies = list(work), json.loads(json.dumps(manifest["row_policies"]))
+    module["add_fitq_a8_decode"](work, manifest, families)
+    added = work[len(exact_work):]
+    assert work[:len(exact_work)] == exact_work
+    assert [{k: v for k, v in p.items() if k != "a8_decode_program"} for p in manifest["row_policies"]] == exact_policies
+    named = {p["a8_decode_program"]: p for p in manifest["row_policies"] if "a8_decode_program" in p}
+    assert set(named) == {item[1] for item in added} and len(added) == len(named)
+    assert {p["shape"] for p in manifest["row_policies"] if p["codebook"].startswith("fitq") and "a8_decode_program" not in p} \
+        == {"glmf_lm_head", "qwen4moe_lm_head"}, "every FITQ projection but the heads"
+    for _, stem, op, params, compile_program in added:
+        policy = named[stem]
+        assert policy["codebook"].startswith("fitq") and stem == policy["native_program"] + "_a8_decode"
+        assert op == "trellis_linear_fitq_a8_decode" and compile_program() == params
+        assert params == dict(input_features=policy["input_features"], output_features=policy["output_features"],
+                              bits=policy.get("bits", 6), codebook=policy["codebook"], sharded_side=policy["sharded_side"],
+                              rotation_count=1, max_rows=64, input_dtype="bf16")
+    module["bind_fitq_srow"](work, manifest, 4)
+    assert all(item[3]["fitq_srow_bytes"] == 4 for item in work[len(exact_work):]), "with the checkpoint's row scales"
+
+
 QWEN4MOE_GEOMETRIES = {(2048, 8192, 1), (2048, 4096, 1), (4096, 2048, 1), (2048, 512, 1), (2048, 640, 1),
                        (512, 2048, 1), (2048, 248320, 1)}
 

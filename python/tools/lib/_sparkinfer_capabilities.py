@@ -130,6 +130,32 @@ def supports_fitq_a8(source: Path | None = None) -> bool:
     return abi.is_file() and "def compile_trellis_linear_h128_a8_aot(" in abi.read_text(encoding="utf-8")
 
 
+def supports_fitq_a8_decode(source: Path | None = None) -> bool:
+    """True when the verified SparkInfer tree compiles the dense FITQ INT8 decode core (#1057)."""
+    abi = _default_source(source) / "b12x" / "integration" / "cuteafd" / "trellis_linear.py"
+    return abi.is_file() and "def compile_trellis_linear_a8_decode_aot(" in abi.read_text(encoding="utf-8")
+
+
+def require_fitq_a8_decode(source: Path | None = None, revision: str | None = None) -> None:
+    if not supports_fitq_a8_decode(source):
+        raise ValueError(
+            f"dense FITQ INT8 decode requires a newer SparkInfer pin (current revision {_default_revision(revision)})"
+        )
+
+
+def supports_routed_fitq_a8_decode(source: Path | None = None) -> bool:
+    """True when the verified SparkInfer tree compiles the routed FITQ INT8 decode (#1064)."""
+    kernels = _default_source(source) / "b12x" / "moe" / "_shared" / "kernels" / "w4a16"
+    return (kernels / "fitq2_routed_a8_decode.py").is_file()
+
+
+def require_routed_fitq_a8_decode(source: Path | None = None, revision: str | None = None) -> None:
+    if not supports_routed_fitq_a8_decode(source):
+        raise ValueError(
+            f"EXL3 routed FITQ INT8 decode requires a newer SparkInfer pin (current revision {_default_revision(revision)})"
+        )
+
+
 def supports_routed_fitq(source: Path | None = None) -> bool:
     """True when the verified SparkInfer tree exports routed-expert MC-FITQ kernels."""
     resolved = _default_source(source)

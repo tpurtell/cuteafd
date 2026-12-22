@@ -4524,6 +4524,11 @@ def build_worklist(args, props):
                 props=props,
             )
             live_programs.append_live_programs(work, live_namespaces, live_ctx)
+    if getattr(args, "fitq_a8_decode", False):
+        if props.minor != 0 or "dense_trellis_k6" not in manifest["families"]:
+            raise SystemExit("--fitq-a8-decode requires an SM120 dense_trellis_k6 export")
+        from export_b12x_dense_trellis_k6_aot import add_fitq_a8_decode
+        add_fitq_a8_decode(work, manifest["families"]["dense_trellis_k6"], dense_families)
     if getattr(args, "fitq_srow_bytes", None) is not None and "dense_trellis_k6" in manifest["families"]:
         from export_b12x_dense_trellis_k6_aot import bind_fitq_srow
         bind_fitq_srow(work, manifest["families"]["dense_trellis_k6"], args.fitq_srow_bytes)
@@ -4729,6 +4734,8 @@ def parse_args(argv=None):
                              "native_attention (block-128 FP8 projection stages), "
                              "nemochonk_nano, nemochonk_flash, nemochonk_flash2 (64/128 decode), ernie55f (target-only ERNIE 5.5 Flash programs)")
     parser.add_argument("--fitq-srow-bytes", type=int, choices=(2, 4))
+    parser.add_argument("--fitq-a8-decode", action="store_true",
+                        help="add the opt-in INT8 decode cores of the FITQ dense projections (SM120)")
     parser.add_argument("--dense-trellis-families",
                         help="architecture tables for dense_trellis_k6 and exlr8_dense: kimik3,glm,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk,glimmer "
                              "(defaults: K6 kimik3; EXLR8 --exlr8-family; no checkpoint reads)")
