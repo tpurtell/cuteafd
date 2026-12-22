@@ -287,6 +287,9 @@ pub struct EngineArgs {
     /// prefills at 16 bits, and `int8` refuses every other checkpoint. Decode and verify stay exact.
     #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
     pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
+    /// Opt-in routed INT8 decode for FITQ 2.0 checkpoints on RTX (`exact` default, or `rtx:int8`).
+    #[arg(long = "exl3-decode", env = "CUTEAFD_EXL3_DECODE", default_value = "exact")]
+    pub fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request,
     /// Profiling only: MoE layers run the router, the expert wire rows and the
     /// shared expert; the routed experts contribute nothing.
     #[arg(long, hide = true)]
@@ -780,6 +783,37 @@ mod draft_cli_tests {
         assert_eq!(step_settings(&ordinary, ordinary.index_cache).kda_fp32_partials, false);
         assert_eq!(converted.fp8_prefill, cuteafd_loader_plan::plan::fp8_prefill::Policy::Off);
         Ok(())
+    }
+
+    #[test]
+    fn exl3_decode_defaults_to_exact_and_selects_routed_int8_only() {
+        use crate::shared::experts::rtx::RtxSelectionPolicy;
+        use cuteafd_loader_io::Exl3Codebook;
+        use cuteafd_loader_placement::plan::fitq_decode::Request;
+
+        let default_args = parse(&[]);
+        assert_eq!(default_args.fitq_decode, Request::EXACT);
+        assert_eq!(rtx_selection(&default_args), RtxSelectionPolicy::CanonicalDecode);
+
+        let routed_args = parse(&["--exl3-decode", "rtx:int8"]);
+        assert_eq!(routed_args.fitq_decode.to_string(), "core:exact,rtx:int8");
+        assert_eq!(rtx_selection(&routed_args), RtxSelectionPolicy::Int8Decode);
+        let snap = std::path::Path::new("/hub/models--org--GLM-5.3-Flash-FITQ2/snapshots/abc");
+        routed_args.fitq_decode.check_checkpoint(snap, "glm5_flash", Some(Exl3Codebook::FitqF32)).unwrap();
+        routed_args.fitq_decode.check_shape(64, false).unwrap();
+        assert!(routed_args.fitq_decode.check_shape(128, false).is_err());
+        assert!(routed_args.fitq_decode.check_shape(64, true).is_err());
+        assert!(routed_args.fitq_decode.check_checkpoint(snap, "glm5_flash", Some(Exl3Codebook::Mul1)).is_err());
+
+        for flag in ["int8", "core:int8"] {
+            let dense_args = parse(&["--exl3-decode", flag]);
+            let err = dense_args
+                .fitq_decode
+                .check_checkpoint(snap, "glm5_flash", Some(Exl3Codebook::FitqF32))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("dense core") && err.contains("rtx:int8"), "{flag}: {err}");
+        }
     }
 
     #[test]
@@ -1862,7 +1896,7 @@ mod prefill_plan_tests {
                         Exl3Tp2::workspace_bytes_for(&package, 4096, 4096, Exl3Prefill::from(policy))? as u64
                     } else {
                         let budget = 64usize << 30;
-                        let (_, weights) = LocalExperts::exl3_selections(&native_lib, &catalog, 0, &[], 4096, budget, policy.into())?
+                        let (_, weights) = LocalExperts::exl3_selections(&native_lib, &catalog, 0, &[], 4096, budget, policy)?
                             .context("no whole-layer package")?;
                         (budget - weights) as u64
                     })));
@@ -2563,12 +2597,21 @@ fn parse_onboard(text: &str) -> std::result::Result<cuteafd_loader_placement::pl
 }
 
 /// The workspace one RTX of a TP2 pair needs for the EXL3 routed experts of `catalog`, at the prefill [`rtx_prefill`]
-/// resolves.
+/// and decode [`rtx_selection`] resolve.
 fn exl3_tp2_workspace(args: &EngineArgs, catalog: &cuteafd_loader_placement::OfficialV41Catalog, hidden: usize) -> Result<u64> {
     use crate::shared::experts::{exl3::aot_layout_directory_for, rtx::exl3::Exl3Tp2};
     let exl3 = catalog.exl3().context("EXL3 inventory")?;
     let package = aot_layout_directory_for(&args.native_lib, exl3.decoder_tiers(), exl3.codebook(), "rtx-tp2");
-    Ok(Exl3Tp2::workspace_bytes_for(&package, hidden, args.expert_rows(), rtx_prefill(args, catalog, 2)?.into())? as u64)
+    let geometry = cuteafd_core::expert_geometry();
+    Ok(Exl3Tp2::workspace_bytes_for_selection(
+        &package,
+        hidden,
+        args.expert_rows(),
+        cuteafd_core::Exl3RowPolicy::for_geometry(geometry),
+        rtx_selection(args),
+        Exl3Tp2::input_format_for(geometry),
+        rtx_prefill(args, catalog, 2)?.into(),
+    )? as u64)
 }
 
 /// Build the shared `GlmfInputs` contract directly from resolved runtime `EngineArgs` and
@@ -2756,6 +2799,25 @@ fn rtx_prefill(args: &EngineArgs, catalog: &cuteafd_loader_placement::OfficialV4
     cuteafd_loader_placement::placement::rtx_onboard::exl3_routed_prefill(catalog, Some(&args.manifest), tp, args.fitq_prefill)
 }
 
+/// The RTX routed decode selection policy under this launch's `EXL3_DECODE`.
+fn rtx_selection(args: &EngineArgs) -> crate::shared::experts::rtx::RtxSelectionPolicy {
+    if args.fitq_decode.routed == cuteafd_loader_placement::plan::fitq_prefill::Policy::Int8 {
+        crate::shared::experts::rtx::RtxSelectionPolicy::Int8Decode
+    } else {
+        crate::shared::experts::rtx::RtxSelectionPolicy::CanonicalDecode
+    }
+}
+
+/// Combined RTX routed prefill + decode policies for whole-layer EXL3 execution.
+fn rtx_programs(args: &EngineArgs, catalog: &cuteafd_loader_placement::OfficialV41Catalog, tp: usize)
+    -> Result<cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms> {
+    Ok(cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms {
+        prefill: rtx_prefill(args, catalog, tp)?,
+        decode: args.fitq_decode.routed,
+        c6_decode: false,
+    })
+}
+
 /// The reported `exl3-prefill` setting and its default: what the FITQ or MUL1 core, the RTX experts (`tp` ranks;
 /// `None`: no routed layer there) and the Spark workers of this launch run.
 fn reported_prefill(args: &EngineArgs, core: &cuteafd_loader_glm5_flash::families::glm5_flash::core::CoreInventory,
@@ -2884,8 +2946,16 @@ pub fn open(args: &EngineArgs) -> Result<Opened> {
     } else {
         None
     };
-    args.fitq_prefill.check_checkpoint(&args.snapshot, cfg.family_id(),
-        experts.as_ref().and_then(|catalog| catalog.exl3()).map(|exl3| exl3.codebook()))?;
+    let codebook = experts.as_ref().and_then(|catalog| catalog.exl3()).map(|exl3| exl3.codebook());
+    args.fitq_prefill.check_checkpoint(&args.snapshot, cfg.family_id(), codebook)?;
+    args.fitq_decode.check_checkpoint(&args.snapshot, cfg.family_id(), codebook)?;
+    if args.fitq_decode.int8() {
+        ensure!(!native, "EXLR8 GLM Flash does not support {}={}", cuteafd_loader_placement::plan::fitq_decode::KEY, args.fitq_decode);
+        args.fitq_decode.check_shape(args.resolved_decode_rows(), false)?;
+        if let Some(exl3) = experts.as_ref().and_then(|catalog| catalog.exl3()) {
+            args.fitq_decode.check_tiers(exl3.decoder_tiers())?;
+        }
+    }
     // SAFETY: the library is the cuteafd native shim built for this engine.
     let library = std::sync::Arc::new(unsafe { NativeLibrary::load(&args.native_lib) }?);
     library.cuda_set_device(args.device)?;
@@ -3144,8 +3214,8 @@ impl Opened {
                 } else {
                     tp2_workspace = [exl3_tp2_workspace(args, catalog, self.cfg.hidden)?; 2];
                 }
-            } else { expert_workspace = admission::expert_workspace_for(catalog, Some(&args.manifest), args.expert_rows() as u64, 1,
-                args.fitq_prefill)?; }
+            } else { expert_workspace = admission::expert_workspace_for_decode(catalog, Some(&args.manifest), args.expert_rows() as u64, 1,
+                args.fitq_prefill, args.fitq_decode)?; }
         }
         let sms = inventory.gpus[0].sms as usize;
         let draft_sms: Vec<_> = inventory.gpus.iter().map(|gpu| gpu.sms as u64).collect();
@@ -3663,6 +3733,8 @@ impl Opened {
         let (prefill, prefill_default) = reported_prefill(args, &core, self.experts.as_ref(), rtx_tp,
             !spark_layers.is_empty())?;
         cuteafd_bench::context::set_resolved_with_default("exl3-prefill", &prefill, &prefill_default);
+        args.fitq_decode.check_shape(args.resolved_decode_rows(), !spark_layers.is_empty())?;
+        cuteafd_bench::context::set_resolved_with_default("exl3-decode", &args.fitq_decode.to_string(), "exact");
         let devices: Vec<_> = std::iter::once(args.device).chain(peer_stream.map(|(d, _)| d))
             .map(|id| crate::shared::memory::device::Device { library: &self.library, id }).collect();
         let layouts = if let Some(native) = &native_admission {
@@ -3704,9 +3776,16 @@ impl Opened {
                 let budgets = tp2_budgets()?;
                 let budgets = (0..2).map(|rank| {
                     let workspace = if let Some(manifest) = catalog.exl3() {
-                        crate::shared::experts::rtx::exl3::Exl3Tp2::workspace_bytes_for(
-                            &tp2_package(manifest), self.cfg.hidden, args.expert_rows(),
-                            rtx_prefill(args, catalog, 2)?.into())?
+                        let geometry = cuteafd_core::expert_geometry();
+                        crate::shared::experts::rtx::exl3::Exl3Tp2::workspace_bytes_for_selection(
+                            &tp2_package(manifest),
+                            self.cfg.hidden,
+                            args.expert_rows(),
+                            cuteafd_core::Exl3RowPolicy::for_geometry(geometry),
+                            rtx_selection(args),
+                            crate::shared::experts::rtx::exl3::Exl3Tp2::input_format_for(geometry),
+                            rtx_prefill(args, catalog, 2)?.into(),
+                        )?
                     } else {
                         let tensors = catalog.fp8().context("FP8 TP2 tensors")?;
                         let package = args.fp8_package.clone().unwrap_or_else(||
@@ -3725,7 +3804,7 @@ impl Opened {
                 let peak = usize::try_from(placement.expert_ranges.get(rank).context("whole expert arena")?.peak_bytes)?;
                 let selections = if catalog.exl3().is_some() {
                     let (selections, _) = crate::shared::experts::exl3::local::LocalExperts::exl3_selections(
-                        &args.native_lib, catalog, 0, selected, args.expert_rows(), peak, rtx_prefill(args, catalog, 1)?.into())?
+                        &args.native_lib, catalog, 0, selected, args.expert_rows(), peak, rtx_programs(args, catalog, 1)?)?
                         .context("GLM Flash whole EXL3 package")?;
                     ensure!(selections.len() == selected.len(), "GLM Flash admitted whole EXL3 inventory does not fit");
                     selections
@@ -3863,14 +3942,16 @@ impl Opened {
                 let package = tp2_package(manifest);
                 let geometry = cuteafd_core::expert_geometry();
                 // EXL3_PREFILL=int8: prefill capacities bind the FITQ WS A8 exports (#491).
+                // EXL3_DECODE=rtx:int8: decode capacities bind the FITQ 2.0 routed INT8 decode exports (#1115).
                 let prefill = crate::shared::experts::exl3::execution::Exl3Prefill::from(rtx_prefill(args, catalog, 2)?);
+                let selection = rtx_selection(args);
                 Tp2Weights::Exl3(match pushed {
                     Some(pushed) => Exl3Tp2::pushed_pair_weights(devices, catalog, geometry, [&package; 2],
-                        tp2_layers.clone(), args.expert_rows(), budgets, RtxSelectionPolicy::CanonicalDecode, prefill,
+                        tp2_layers.clone(), args.expert_rows(), budgets, selection, prefill,
                         pushed.into_iter().map(PushedExperts::exl3).collect::<Result<Vec<_>>>()?.try_into()
                             .map_err(|_| anyhow::anyhow!("two committed EXL3 coordinator ranks required"))?)?,
                     None => Exl3Tp2::load_pair_weights(devices, catalog, geometry, [&package; 2],
-                        tp2_layers.clone(), args.expert_rows(), budgets, RtxSelectionPolicy::CanonicalDecode, prefill)?,
+                        tp2_layers.clone(), args.expert_rows(), budgets, selection, prefill)?,
                 })
             } else {
                 let tensors = catalog.fp8().context("FP8 TP2 tensors")?;
@@ -3999,6 +4080,7 @@ impl Opened {
         tracing::info!(layers, gib = resident as f64 / (1u64 << 30) as f64,
             split_gib = peer_resident as f64 / (1u64 << 30) as f64,
             kda_fp8 = ?args.kda_fp8, fp8_prefill = %args.fp8_prefill, fitq_prefill = %args.fitq_prefill,
+            fitq_decode = %args.fitq_decode,
             kda_bf16_mib = mib(single.kda_bf16), kda_fp8_mib = mib(single.kda_fp8),
             head = model.head.name(), head_mib = mib(single.head_bf16 + single.head_fp8 + single.head_packed),
             elapsed_ms = started.elapsed().as_millis() as u64,
@@ -4324,10 +4406,11 @@ impl Opened {
         if let Some(catalog) = self.experts.as_ref().filter(|c| args.local_experts && c.exl3().is_some()) {
             let budget = match budget { Some(bytes) => bytes,
                 None => self.library.cuda_memory_info()?.0.saturating_sub(12 << 30) };
+            let programs = rtx_programs(args, catalog, 1)?;
             let resident = match pushed {
                 Some(pushed) => {
                     let (selections, _) = crate::shared::experts::exl3::local::LocalExperts::exl3_selections(
-                        &args.native_lib, catalog, 0, selected, args.expert_rows(), budget, rtx_prefill(args, catalog, 1)?.into())?
+                        &args.native_lib, catalog, 0, selected, args.expert_rows(), budget, programs)?
                         .context("GLM Flash whole EXL3 package")?;
                     ensure!(selections.len() == selected.len(), "committed EXL3 inventory exceeds admission");
                     let weights = pushed.exl3()?;
@@ -4337,7 +4420,7 @@ impl Opened {
                         "committed GLM Flash whole EXL3 payload differs from solved inventory");
                     let local = crate::shared::experts::exl3::local::LocalExperts::from_exl3_weights(
                         &self.library, &args.native_lib, catalog, &selections, weights, args.expert_rows(),
-                        rtx_prefill(args, catalog, 1)?.into())?
+                        programs)?
                         .context("committed GLM Flash EXL3 backend is empty")?;
                     Some((selected.to_vec(), local))
                 }
@@ -4348,7 +4431,7 @@ impl Opened {
                 library: &self.library, native_lib: args.native_lib.clone(), catalog,
                 resident: std::cell::RefCell::new(resident), window: selected.len(),
                 layers: selected.to_vec(), max_rows: args.expert_rows(),
-                budget, prefill: rtx_prefill(args, catalog, 1)?.into(), loads: std::cell::RefCell::new(loads),
+                budget, programs, loads: std::cell::RefCell::new(loads),
             })));
         }
         let Some(peers) = args.peers.as_deref() else { return Ok(None) };

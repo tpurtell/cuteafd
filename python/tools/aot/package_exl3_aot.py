@@ -22,8 +22,8 @@ import tempfile
 
 from _fitq_aot import (
     FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_GEOMETRIES, FITQ_A8_DECODE_PAIRS, FITQ_K4_PAIR,
-    FITQ_NATIVE_TAGS, FITQ_Q_BITS, FITQ_SLOT_CLASSES, FITQ_SLOT_GEOMETRIES, FITQ_SLOT_TAGS, fitq_slot_arguments,
-    fitq_slot_class,
+    FITQ_NATIVE_TAGS, FITQ_Q_BITS, FITQ_SLOT_A8_DECODE_GEOMETRIES, FITQ_SLOT_CLASSES, FITQ_SLOT_GEOMETRIES,
+    FITQ_SLOT_TAGS, fitq_slot_arguments, fitq_slot_class,
 )
 
 
@@ -1387,12 +1387,15 @@ A8_DECODE_SCHEDULE = 'a8-decode'
 def a8_decode_contract(manifest: dict, variant: dict, meta: dict) -> bool:
     """Whether a variant is an INT8 decode sibling the engine runs (`fitq_decode::manifest_a8_decode`): SM120
     coordinator, FP32 row scales, packed routes of 8 rows, the A16 decode's FC2 rows and separate sum, FP32 replies."""
+    slot = fitq_slot_class('fitq', meta['bits'])
+    geometry_ok = (manifest['geometry'] in FITQ_SLOT_A8_DECODE_GEOMETRIES if slot is not None
+                   else manifest['geometry'] in FITQ_A8_DECODE_GEOMETRIES)
     return (meta.get('a8_decode') is True and variant.get('schedule') == A8_DECODE_SCHEDULE
             and meta.get('activations') == 'a8' and manifest['role'] == 'coordinator'
             and meta.get('compute') == [12, 0] and meta.get('codebook') == 'fitq'
-            and manifest['geometry'] in FITQ_A8_DECODE_GEOMETRIES
+            and geometry_ok
             and meta.get('fitq_abi') == 1
-            and (tuple(meta['bits']) in FITQ_A8_DECODE_PAIRS or fitq_slot_class('fitq', meta['bits']) is not None)
+            and (tuple(meta['bits']) in FITQ_A8_DECODE_PAIRS or slot is not None)
             and meta['capacity'] in FITQ_A8_DECODE_CAPACITIES
             and meta.get('decode_capacity') is True
             and meta['output_dtype'] == 'fp32' and meta.get('direct') is False
@@ -2408,10 +2411,12 @@ def build(args: argparse.Namespace) -> None:
         _sparkinfer_capabilities_module().require_routed_fitq2_slots()
     a8_decode = getattr(args, 'fitq_a8_decode', False)
     if a8_decode:
-        if (args.role != 'coordinator' or geometry not in FITQ_A8_DECODE_GEOMETRIES or codebook != 'fitq'
+        geometry_ok = (geometry in FITQ_SLOT_A8_DECODE_GEOMETRIES if slot_class is not None
+                       else geometry in FITQ_A8_DECODE_GEOMETRIES)
+        if (args.role != 'coordinator' or not geometry_ok or codebook != 'fitq'
                 or slot_class is None and tuple(args.bits) not in FITQ_A8_DECODE_PAIRS):
-            raise ValueError(f'--fitq-a8-decode requires a coordinator FITQ pair without fq5 or slot class of '
-                             f'{FITQ_A8_DECODE_GEOMETRIES}')
+            raise ValueError(f'--fitq-a8-decode requires a coordinator FITQ pair without fq5 of '
+                             f'{FITQ_A8_DECODE_GEOMETRIES} or slot class of {FITQ_SLOT_A8_DECODE_GEOMETRIES}')
         _sparkinfer_capabilities_module().require_routed_fitq_a8_decode()
     # --loopback: Spark layouts compiled for SM120, for worker tests on raptor;
     # the manifest records compute 12.0, so no Spark takes it.

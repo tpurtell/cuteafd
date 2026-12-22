@@ -12,7 +12,7 @@ use cuteafd_core::{ExpertGeometry, expert_geometry};
 use cuteafd_loader_placement::{
     V41Exl3Layer,
     formats::fitq2::RtxWorkspace,
-    plan::{checkpoint::CheckpointView, fitq_prefill::Policy},
+    plan::{checkpoint::CheckpointView, fitq_decode::RoutedPrograms},
 };
 use std::path::Path;
 
@@ -58,7 +58,7 @@ pub fn workspace_requests(
     package: &Path,
     tp: usize,
     rows: usize,
-    policy: Policy,
+    policy: impl Into<RoutedPrograms>,
 ) -> Result<[usize; 2]> {
     use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
     let geometry = ExpertGeometry::GLM5_FLASH;
@@ -77,7 +77,10 @@ mod tests {
     use super::*;
     use crate::shared::experts::exl3::execution::Exl3Execution;
     use cuteafd_loader_io::Exl3Codebook;
-    use cuteafd_loader_placement::placement::rtx_onboard::routed_capacity_manifest;
+    use cuteafd_loader_placement::{
+        placement::rtx_onboard::routed_capacity_manifest,
+        plan::fitq_prefill::Policy,
+    };
 
     fn workspace(package: &Path, tp: usize, rows: usize, policy: Policy) -> Result<usize> {
         let [scratch, output] = workspace_requests(package, tp, rows, policy)?;

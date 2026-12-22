@@ -402,6 +402,35 @@ fn solve(
 
     let mtp = opts.native_mtp_layers > 0 && model.has_mtp();
     let inv = inventory(model, input, gpus, sparks)?;
+    if opts.fitq_decode.int8() {
+        let is_fitq2 = fitq2::is_fitq2_checkpoint(input.checkpoint());
+        let (is_slot_package, mtp_tiers) = if is_fitq2 {
+            let view = input.checkpoint().view.as_ref().context(
+                "NemoChonk FITQ 2.0 placement requires CheckpointView::select",
+            )?;
+            let catalog = fitq2::Fitq2Catalog::open(cfg, view, gpus)?;
+            let mtp_fitq2_active = mtp && catalog.mtp_routed_is_fitq2;
+            (
+                !catalog.routed.abi().is_paired()
+                    || (mtp_fitq2_active && !catalog.routed_manifest.draft_fitq2_abi.is_paired()),
+                mtp_fitq2_active
+                    .then(|| catalog.routed_manifest.draft_decoder_tiers().to_vec()),
+            )
+        } else {
+            (false, None)
+        };
+        recipe::check_fitq2_decode(
+            opts.fitq_decode,
+            &input.checkpoint().snapshot,
+            &inv.routed_backend,
+            is_fitq2,
+            is_slot_package,
+            mtp_tiers.as_deref(),
+            inv.a8_block,
+            usize::try_from(decode_rows)?,
+            sparks,
+        )?;
+    }
     let kv = opts.nemochonk_kv;
 
     let ceiling = cfg.max_position_embeddings as u64;
@@ -532,6 +561,7 @@ fn solve(
         rtx_expert_workspace: None,
         mtp_expert_workspace: None,
         fitq_prefill: opts.fitq_prefill,
+        fitq_decode: opts.fitq_decode,
         trellis_scratch: None,
         head_trellis_scratch: None,
         mtp_trellis_scratch: None,
@@ -661,6 +691,7 @@ fn solve(
         vision: vision_active,
         kv,
         host_prefix: host_prefix.is_some(),
+        fitq_decode: opts.fitq_decode,
     };
     report.unqualified_work_warnings.extend(cell.unmeasured());
 
@@ -781,6 +812,7 @@ pub(super) fn solve_fitq2(
     ctx: &cuteafd_loader_plan::plan::fitq2::Fitq2PlanContext<'_>,
     opts: &LayoutOptions,
     effective_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
+    effective_decode: cuteafd_loader_placement::plan::fitq_decode::Request,
 ) -> Result<Fitq2SolveOutcome> {
     let gpus = opts.rtx_bytes.len();
     let sparks = ctx.options.placement.spark_ranks();
@@ -970,13 +1002,14 @@ pub(super) fn solve_fitq2(
         let RoutedBackend::Exl3 { codebook, tiers } = &inv.routed_backend else {
             unreachable!("FITQ 2.0 routed backend is always Exl3(FitqF32)")
         };
-        workspace::rtx_exl3_workspace_from_fitq2_if_installed(
+        workspace::rtx_exl3_workspace_from_fitq2_if_installed_with_decode(
             cfg,
             *codebook,
             tiers,
             gpus,
             shape.rows.max(decode_rows),
             effective_prefill,
+            effective_decode,
             inv.a8_block,
             manifest_path,
         )
@@ -986,13 +1019,14 @@ pub(super) fn solve_fitq2(
         None
     };
     let mtp_expert_workspace = if mtp && catalog.mtp_routed_is_fitq2 {
-        workspace::rtx_exl3_workspace_from_fitq2_if_installed(
+        workspace::rtx_exl3_workspace_from_fitq2_if_installed_with_decode(
             cfg,
             cuteafd_loader_io::Exl3Codebook::FitqF32,
             catalog.routed_manifest.draft_decoder_tiers(),
             1,
             decode_rows,
             effective_prefill,
+            effective_decode,
             inv.a8_block,
             manifest_path,
         )
@@ -1027,6 +1061,7 @@ pub(super) fn solve_fitq2(
         rtx_expert_workspace,
         mtp_expert_workspace,
         fitq_prefill: effective_prefill,
+        fitq_decode: effective_decode,
         trellis_scratch: None,
         head_trellis_scratch: None,
         mtp_trellis_scratch: None,
@@ -1151,6 +1186,7 @@ pub(super) fn solve_fitq2(
         vision: vision_active,
         kv,
         host_prefix: host_prefix.is_some(),
+        fitq_decode: effective_decode,
     };
     Ok(Fitq2SolveOutcome {
         host_ledger: host_ledger(&plan, total, free, host_headroom, host_prefix)?,

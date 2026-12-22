@@ -2653,7 +2653,7 @@ class PackageProfileTests(unittest.TestCase):
                 path.write_text(json.dumps(original))
                 variant = next(v for v in manifest['variants'] if v['directory'] == directory)
                 self.assertTrue(package.a8_decode_contract(manifest, variant, original))
-                self.assertFalse(package.a8_decode_contract({**manifest, 'geometry': 'glmf'}, variant, original))
+                self.assertFalse(package.a8_decode_contract({**manifest, 'geometry': 'glm'}, variant, original))
                 # An unsupported ABI is invalid even when every variant agrees.
                 manifest['fitq_abi'] = 2
                 for variant in manifest['variants']:
@@ -2664,10 +2664,22 @@ class PackageProfileTests(unittest.TestCase):
                 (out / 'manifest.json').write_text(json.dumps(manifest))
                 with self.assertRaisesRegex(ValueError, 'FITQ ABI mismatch'):
                     package.verify(out)
-        with tempfile.TemporaryDirectory() as root:
-            with self.assertRaisesRegex(ValueError, '--fitq-a8-decode requires'):
-                self.build_fixture(Path(root), 'coordinator', (10325, 10235), geometry='glmf', capacities=(1,),
-                                   codebook='fitq', fitq_a8_decode=True)
+        # Paired coordinator packages for GLM 5.3 Flash and NemoChonk Nano/Flash also carry opt-in INT8 decode.
+        for geometry in ('glmf', 'nemochonk_nano', 'nemochonk_flash'):
+            with self.subTest(geometry=geometry), tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as plain:
+                common = dict(geometry=geometry, capacities=capacities, codebook='fitq', fitq_q_a8=geometry == 'glmf')
+                _, exact, _, _ = self.build_fixture(Path(plain), 'coordinator', (10325, 10235), **common)
+                self.caps.require_routed_fitq_a8_decode.assert_not_called()
+                out, manifest, _, _ = self.build_fixture(Path(root), 'coordinator', (10325, 10235),
+                                                         fitq_a8_decode=True, **common)
+                self.caps.require_routed_fitq_a8_decode.assert_called_once_with()
+                decode = [v for v in manifest['variants'] if v['directory'].endswith('-a8-decode')]
+                self.assertEqual([v for v in manifest['variants'] if v not in decode], exact['variants'])
+                self.assertEqual({v['directory'] for v in decode},
+                                 {f'{layout}/m{c}-a8-decode' for layout in ('rtx-tp1', 'rtx-tp2') for c in (1, 16, 64)})
+                self.assertEqual({tuple(v['tile']) for v in decode}, {(64, 256, 64, 256)},
+                                 f'{geometry}: one reduction for every capacity')
+                self.assertEqual(package.verify(out)['codebook'], 'fitq')
         # A code without an INT8 form, a Spark package and another codebook refuse the option.
         for role, bits, codebook in (('coordinator', (4, 1035), 'fitq'), ('spark', (10325, 10235), 'fitq'),
                                      ('coordinator', (3, 4), 'mul1')):
@@ -2817,7 +2829,8 @@ class PackageProfileTests(unittest.TestCase):
             package.check_codebook('qwen4moe', 'fitq', list(menus['L'][:-1]), 'coordinator')
         for change, message in ((dict(fitq_q_a8=True), '--fitq-q-a8 requires'), (dict(loopback=True), 'slot packages take no'),
                                 (dict(role='spark', fitq_a8_decode=True), '--fitq-a8-decode requires'),
-                                (dict(geometry='nemochonk_nano', fitq_a8_decode=True), '--fitq-a8-decode requires')):
+                                (dict(geometry='nemochonk_nano', fitq_a8_decode=True), '--fitq-a8-decode requires'),
+                                (dict(geometry='nemochonk_flash', fitq_a8_decode=True), '--fitq-a8-decode requires')):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as root:
                 role = change.pop('role', 'spark' if change.get('loopback') else 'coordinator')
                 with self.assertRaisesRegex(ValueError, message):

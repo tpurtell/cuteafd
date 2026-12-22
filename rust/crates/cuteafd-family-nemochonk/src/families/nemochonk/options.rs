@@ -19,7 +19,7 @@ use cuteafd_loader_placement::{
     family_options::NemoChonkKvFormats,
     plan::{
         checkpoint::{CheckpointView, CoreView},
-        fitq_prefill,
+        fitq_decode, fitq_prefill,
     },
     serving_capacity::prefill_waves::{
         prefill_shape, PrefillError, PrefillOverrides, PrefillPlan,
@@ -45,6 +45,9 @@ pub struct Args {
     /// `EXL3_PREFILL`: FITQ/EXL3 prefill precision (`auto` selects Spark A16 on NemoChonk, `exact`, or `int8`).
     #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
     pub fitq_prefill: fitq_prefill::Request,
+    /// `EXL3_DECODE`: opt-in FITQ 2.0 paired routed INT8 decode on RTX (`exact` default, or `rtx:int8`).
+    #[arg(long = "exl3-decode", env = "CUTEAFD_EXL3_DECODE", default_value = "exact")]
+    pub fitq_decode: fitq_decode::Request,
     /// `DECODE_ROWS`: decode/verify rows per step (`auto` = 64, or 64 / 128).
     #[arg(long, default_value = "auto")]
     pub decode_rows: DecodeRowsSetting,
@@ -130,6 +133,8 @@ pub enum OptionError {
     CoreView(anyhow::Error),
     #[error("{0:#}")]
     Exl3Prefill(anyhow::Error),
+    #[error("{0:#}")]
+    Exl3Decode(anyhow::Error),
     #[error(transparent)]
     Prefill(#[from] PrefillError),
 }
@@ -142,6 +147,7 @@ pub struct Resolved {
     pub core_mode: CoreNumericsMode,
     pub fitq_prefill: fitq_prefill::Request,
     pub routed_prefill: fitq_prefill::Policy,
+    pub fitq_decode: fitq_decode::Request,
     pub decode_rows: usize,
     pub concurrency: usize,
     pub kv: NemoChonkKvFormats,
@@ -185,6 +191,11 @@ impl Resolved {
             .value("mtp", self.mtp)
             .value("vision", vision_mode_label(self.vision))
             .publish();
+        cuteafd_bench::context::set_resolved_with_default(
+            "exl3-decode",
+            &self.fitq_decode.to_string(),
+            "exact",
+        );
     }
 }
 
@@ -498,6 +509,21 @@ fn resolve_inner(
     let a8_block = view.and_then(|v| v.fitq2()).map(|m| m.a8);
     let routed_prefill = recipe::check_fitq2_prefill(args.fitq_prefill, routed, a8_block)
         .map_err(OptionError::Exl3Prefill)?;
+    let is_native_fitq2 = view.and_then(|v| v.fitq2()).is_some();
+    let is_slot_package = matches!(routed, RoutedBackend::Exl3 { tiers, .. } if tiers.len() > 2);
+    let snapshot = view.map_or(std::path::Path::new("nemochonk"), |v| v.snapshot());
+    let fitq_decode = recipe::check_fitq2_decode(
+        args.fitq_decode,
+        snapshot,
+        routed,
+        is_native_fitq2,
+        is_slot_package,
+        None,
+        a8_block,
+        requested as usize,
+        spark_ranks,
+    )
+    .map_err(OptionError::Exl3Decode)?;
     let maximum = cfg.max_position_embeddings;
     let context = args.max_context.filter(|&tokens| tokens > 0).unwrap_or(maximum);
     if context > maximum {
@@ -512,6 +538,7 @@ fn resolve_inner(
         core_mode,
         fitq_prefill: args.fitq_prefill,
         routed_prefill,
+        fitq_decode,
         decode_rows: requested as usize,
         concurrency: usize::from(args.max_sequences),
         kv,

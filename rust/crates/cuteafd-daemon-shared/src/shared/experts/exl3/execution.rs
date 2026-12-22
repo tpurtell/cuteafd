@@ -176,6 +176,13 @@ impl From<cuteafd_loader_placement::plan::fitq_prefill::Policy> for Exl3Prefill 
     }
 }
 
+impl From<Exl3Prefill> for cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms {
+    fn from(prefill: Exl3Prefill) -> Self {
+        use cuteafd_loader_placement::plan::fitq_prefill::Policy;
+        Self::from(if prefill == Exl3Prefill::A8 { Policy::Int8 } else { Policy::Exact })
+    }
+}
+
 impl Exl3Prefill {
     /// The widest decode or verify step (`--decode-rows 128`), the last A16 capacity.
     pub const DECODE_ROWS: u32 = cuteafd_loader_placement::plan::fitq_prefill::ROUTED_DECODE_ROWS;

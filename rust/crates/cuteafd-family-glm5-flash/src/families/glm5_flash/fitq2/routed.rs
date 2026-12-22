@@ -11,6 +11,7 @@ use cuteafd_core::{ExpertGeometry, memory_layout::Category};
 use cuteafd_loader_placement::{
     formats::fitq2::RtxWorkspace,
     placement::{ExpertHome, planner as p},
+    plan::fitq_decode::RoutedPrograms,
 };
 use std::path::Path;
 
@@ -19,14 +20,25 @@ pub(super) struct Package {
     workspace: RtxWorkspace,
 }
 
-pub(super) fn requests(package: &Path, tp: usize, rows: usize, policy: Policy) -> Result<Package> {
+pub(super) fn requests(
+    package: &Path,
+    tp: usize,
+    rows: usize,
+    policy: impl Into<RoutedPrograms>,
+) -> Result<Package> {
+    let policy = policy.into();
+    let selection = if policy.decode == Policy::Int8 {
+        RtxSelectionPolicy::Int8Decode
+    } else {
+        RtxSelectionPolicy::CanonicalDecode
+    };
     let [scratch, output] = glmf_fitq2::workspace_requests(package, tp, rows, policy)?;
     let owners = Exl3Tp2::allocation_layout_for_selection(
         package,
         rows,
         ExpertGeometry::GLM5_FLASH,
-        RtxSelectionPolicy::CanonicalDecode,
-        policy.into(),
+        selection,
+        policy.prefill.into(),
     )?;
     let ((key, bytes), buffers) = owners.split_last().context("missing FITQ output")?;
     ensure!(
@@ -42,7 +54,7 @@ pub(super) fn requests(package: &Path, tp: usize, rows: usize, policy: Policy) -
         owners,
         workspace: RtxWorkspace {
             rows,
-            policy: policy.into(),
+            policy,
             requests: [scratch, output],
         },
     })
@@ -112,7 +124,7 @@ pub(super) fn prepare(
             && layers.iter().all(|&i| i < placement.layers.len()),
         "FITQ RTX layer assignment differs from admission"
     );
-    let package = requests(package, tp, workspace.rows, workspace.policy.prefill)?;
+    let package = requests(package, tp, workspace.rows, workspace.policy)?;
     ensure!(
         workspace == package.workspace,
         "FITQ package workspace changed after admission"

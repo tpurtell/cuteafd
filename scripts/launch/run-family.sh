@@ -192,8 +192,9 @@ exl3_prefill_part='(core|rtx|sparks):(auto|int8|exact)'
 exl3_plan_args=()
 [[ "$fitq_prefill" == auto ]] || exl3_plan_args=(--exl3-prefill "$fitq_prefill")
 # EXL3_DECODE: exact (default) decodes at 16 bits; int8 runs decode and verify steps on INT8 activations, or
-# part:mode items as above. Only Qwen4 MoE's FITQ 2.0 checkpoints on RTX cards have it, from a package exported with
-# the INT8 decode programs; the plan refuses everything else.
+# part:mode items as above. Qwen4 MoE FITQ 2.0 checkpoints support core and routed on RTX cards; GLM 5.3 Flash
+# and NemoChonk FITQ 2.0 checkpoints support paired routed-only INT8 decode on RTX cards via EXL3_DECODE=rtx:int8
+# from a package exported with the INT8 decode programs; the plan refuses everything else.
 fitq_decode="$(get EXL3_DECODE exact)"
 exl3_decode_part='(core|rtx|sparks):(int8|exact)'
 [[ "$fitq_decode" =~ ^(int8|exact)$ || "$fitq_decode" =~ ^$exl3_decode_part(,$exl3_decode_part)*$ ]] ||

@@ -1180,7 +1180,25 @@ pub fn rtx_exl3_workspace_parts_for_backend(
     max_rows: u64,
     backend: &super::weights::RoutedBackend,
 ) -> Result<RtxExpertWorkspace> {
-    rtx_exl3_workspace_parts_with_recipe(cfg, expert_width, max_rows, Exl3Recipe::of(backend))
+    rtx_exl3_workspace_parts_for_backend_with_decode(
+        cfg,
+        expert_width,
+        max_rows,
+        backend,
+        cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact,
+    )
+}
+
+/// [`rtx_exl3_workspace_parts_for_backend`] with an explicit routed decode policy
+/// (`Exact` 16-bit decode ladder vs `Int8` `m{1,16,64}-a8-decode` ladder).
+pub fn rtx_exl3_workspace_parts_for_backend_with_decode(
+    cfg: &NemoChonkConfig,
+    expert_width: u64,
+    max_rows: u64,
+    backend: &super::weights::RoutedBackend,
+    decode: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+) -> Result<RtxExpertWorkspace> {
+    rtx_exl3_workspace_parts_with_recipe(cfg, expert_width, max_rows, Exl3Recipe::of(backend), decode)
 }
 
 fn rtx_exl3_workspace_parts_with_recipe(
@@ -1188,11 +1206,14 @@ fn rtx_exl3_workspace_parts_with_recipe(
     expert_width: u64,
     max_rows: u64,
     recipe: Exl3Recipe,
+    decode: cuteafd_loader_placement::plan::fitq_prefill::Policy,
 ) -> Result<RtxExpertWorkspace> {
+    use cuteafd_loader_placement::plan::{fitq_decode::RoutedPrograms, fitq_prefill::Policy};
     let geometry = crate::placement::families::nemochonk::geometry(cfg);
     let policy = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
     let rows = usize::try_from(max_rows.max(1)).context("RTX EXL3 max_rows overflows usize")?;
-    let capacities = policy.capacities(rows)?;
+    let programs = RoutedPrograms { prefill: Policy::Exact, decode, c6_decode: false };
+    let capacities = programs.capacities(policy, rows)?;
     let scratch = ungated_exl3_scratch_bytes(
         cfg,
         expert_width,
@@ -1218,7 +1239,13 @@ pub fn rtx_exl3_workspace_parts(
     expert_width: u64,
     max_rows: u64,
 ) -> Result<RtxExpertWorkspace> {
-    rtx_exl3_workspace_parts_with_recipe(cfg, expert_width, max_rows, Exl3Recipe::CooperativeOnly)
+    rtx_exl3_workspace_parts_with_recipe(
+        cfg,
+        expert_width,
+        max_rows,
+        Exl3Recipe::CooperativeOnly,
+        cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact,
+    )
 }
 
 /// Offline RTX EXL3/FITQ routed-expert workspace total (`scratch + output`) when
@@ -1240,10 +1267,29 @@ pub fn mtp_exl3_workspace_parts(
     tiers: &[usize],
     decode_rows: u64,
 ) -> Result<RtxExpertWorkspace> {
+    mtp_exl3_workspace_parts_for_decode(
+        cfg,
+        tiers,
+        decode_rows,
+        cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact,
+    )
+}
+
+/// [`mtp_exl3_workspace_parts`] with an explicit routed decode policy (`Exact` vs `Int8`).
+pub fn mtp_exl3_workspace_parts_for_decode(
+    cfg: &NemoChonkConfig,
+    tiers: &[usize],
+    decode_rows: u64,
+    decode: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+) -> Result<RtxExpertWorkspace> {
     let expert_width =
         u64::try_from(cfg.moe.expert_hidden_dim).context("expert_hidden_dim overflows u64")?;
-    let recipe = if Exl3Recipe::slot_menu(tiers) { Exl3Recipe::Slots } else { Exl3Recipe::CooperativeOnly };
-    rtx_exl3_workspace_parts_with_recipe(cfg, expert_width, decode_rows, recipe)
+    let recipe = if Exl3Recipe::slot_menu(tiers) {
+        Exl3Recipe::Slots
+    } else {
+        Exl3Recipe::CooperativeOnly
+    };
+    rtx_exl3_workspace_parts_with_recipe(cfg, expert_width, decode_rows, recipe, decode)
 }
 
 /// Derive exact package-backed SM120 RTX (or MTP `rtx_gpus = 1`) FITQ 2.0 workspace
@@ -1263,6 +1309,35 @@ pub fn rtx_exl3_workspace_from_fitq2_if_installed(
     a8_block: Option<cuteafd_loader_io::formats::fitq2::A8Block>,
     manifest: Option<&std::path::Path>,
 ) -> Result<Option<RtxExpertWorkspace>> {
+    rtx_exl3_workspace_from_fitq2_if_installed_with_decode(
+        cfg,
+        codebook,
+        tiers,
+        rtx_gpus,
+        max_rows,
+        requested,
+        cuteafd_loader_placement::plan::fitq_decode::Request::EXACT,
+        a8_block,
+        manifest,
+    )
+}
+
+/// [`rtx_exl3_workspace_from_fitq2_if_installed`] under an explicit `EXL3_DECODE` selection:
+/// routed INT8 decode sizes the installed `m{1,16,64}-a8-decode` siblings plus any prefill
+/// capacities above 128 rows.
+#[allow(clippy::too_many_arguments)]
+pub fn rtx_exl3_workspace_from_fitq2_if_installed_with_decode(
+    cfg: &NemoChonkConfig,
+    codebook: cuteafd_loader_io::Exl3Codebook,
+    tiers: &[usize],
+    rtx_gpus: usize,
+    max_rows: u64,
+    requested: cuteafd_loader_placement::plan::fitq_prefill::Request,
+    fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request,
+    a8_block: Option<cuteafd_loader_io::formats::fitq2::A8Block>,
+    manifest: Option<&std::path::Path>,
+) -> Result<Option<RtxExpertWorkspace>> {
+    use cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms;
     ensure!(
         matches!(rtx_gpus, 1 | 2) && cfg.moe.expert_hidden_dim % rtx_gpus == 0,
         "NemoChonk RTX FITQ 2.0 requires 1 or 2 GPUs dividing expert_hidden_dim {}, got {rtx_gpus}",
@@ -1275,6 +1350,19 @@ pub fn rtx_exl3_workspace_from_fitq2_if_installed(
     let policy = crate::placement::families::nemochonk::check_fitq2_prefill(
         requested, &routed, a8_block,
     )?;
+    if fitq_decode.int8() {
+        crate::placement::families::nemochonk::check_fitq2_decode(
+            fitq_decode,
+            std::path::Path::new("nemochonk"),
+            &routed,
+            codebook == cuteafd_loader_io::Exl3Codebook::FitqF32,
+            tiers.len() > 2,
+            None,
+            a8_block,
+            cuteafd_loader_placement::plan::fitq_decode::MAX_ROWS as usize,
+            0,
+        )?;
+    }
     let Some(family) = crate::plan::families::nemochonk::exl3_package_family(cfg) else {
         return Ok(None);
     };
@@ -1293,17 +1381,18 @@ pub fn rtx_exl3_workspace_from_fitq2_if_installed(
     let geom = crate::placement::families::nemochonk::geometry(cfg);
     let row_policy = cuteafd_core::Exl3RowPolicy::for_geometry(geom);
     let rows = usize::try_from(max_rows.max(1)).context("RTX FITQ 2.0 max_rows overflows usize")?;
-    let caps = row_policy.capacities(rows)?;
+    let programs = RoutedPrograms { prefill: policy, decode: fitq_decode.routed, c6_decode: false };
+    let caps = programs.capacities(row_policy, rows)?;
     let width = cfg.moe.expert_hidden_dim / rtx_gpus;
     let mut tile_order = None;
     let mut manifests = Vec::with_capacity(caps.len());
     for &cap in &caps {
-        let cap_dir = layout_dir.join(policy.routed_export(cap));
+        let cap_dir = layout_dir.join(programs.export(cap));
         let path = cap_dir.join("v41_exl3.json");
         let doc: serde_json::Value = cuteafd_loader_io::read_json_file(&path)
             .with_context(|| format!("reading NemoChonk SM120 FITQ 2.0 manifest {}", path.display()))?;
         if codebook == cuteafd_loader_io::Exl3Codebook::FitqF32 {
-            super::fitq2::verify_fitq2_routed_manifest(
+            super::fitq2::verify_fitq2_routed_manifest_for(
                 &doc,
                 cfg,
                 tiers,
@@ -1311,6 +1400,8 @@ pub fn rtx_exl3_workspace_from_fitq2_if_installed(
                 Some([12, 0]),
                 a8_block,
                 requested,
+                fitq_decode,
+                Some(cap),
             )
             .with_context(|| format!("verifying {}", path.display()))?;
             let order = super::fitq2::parse_fitq2_routed_layout(&doc)
@@ -1319,13 +1410,13 @@ pub fn rtx_exl3_workspace_from_fitq2_if_installed(
         } else {
             codebook.check_aot_manifest(&doc)?;
             cuteafd_loader_placement::plan::fitq_prefill::check_a8_form(&doc)?;
+            let is_a8 = cuteafd_loader_placement::plan::fitq_prefill::manifest_a8(&doc)?;
+            ensure!(
+                is_a8 == policy.routed_a8(cap),
+                "{}: manifest activations a8={is_a8} differs from resolved policy {policy} for m{cap}",
+                path.display()
+            );
         }
-        let is_a8 = cuteafd_loader_placement::plan::fitq_prefill::manifest_a8(&doc)?;
-        ensure!(
-            is_a8 == policy.routed_a8(cap),
-            "{}: manifest activations a8={is_a8} differs from resolved policy {policy} for m{cap}",
-            path.display()
-        );
         manifests.push(doc);
     }
     let layout = cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout::from_manifests_with_align(

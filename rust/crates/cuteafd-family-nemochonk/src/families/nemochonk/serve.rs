@@ -91,6 +91,20 @@ pub(super) fn checked(
                 args.peers.len(),
                 &backend,
             )?;
+            let mtp_fitq2_active = resolved.mtp > 0 && catalog.mtp_routed_is_fitq2;
+            cuteafd_loader_nemochonk::placement::families::nemochonk::check_fitq2_decode(
+                resolved.fitq_decode,
+                checkpoint.snapshot.as_path(),
+                &backend,
+                true,
+                !catalog.routed.abi().is_paired()
+                    || (mtp_fitq2_active && !catalog.routed_manifest.draft_fitq2_abi.is_paired()),
+                mtp_fitq2_active
+                    .then(|| catalog.routed_manifest.draft_decoder_tiers()),
+                Some(catalog.a8_block),
+                resolved.decode_rows,
+                args.peers.len(),
+            )?;
             (catalog.has_mtp, true, backend, resolved)
         } else {
             let is_mc = checkpoint.view.as_ref().is_some_and(|v| v.is_mc());
@@ -222,6 +236,7 @@ fn console_layout(
         },
         "dsa_kv_cache": resolved.kv.dsa.label(),
         "draft_kv_cache": resolved.kv.draft.label(),
+        "exl3_decode": resolved.fitq_decode.to_string(),
         "vision": vision_label(vision),
     });
     layout.lanes = 1;
@@ -507,5 +522,84 @@ mod tests {
         )
         .unwrap_err();
         assert!(rr_err.to_string().contains("MTP"), "unexpected reply_ref error: {rr_err:#}");
+
+        // 4. Opt-in `EXL3_DECODE=rtx:int8` (#1115): accepted on paired FITQ 2.0 RTX-only (1x & 2x RTX,
+        //    DECODE_ROWS=64); refuses int8/core:int8, Sparks, DECODE_ROWS=128, and fq5 tiers.
+        let rtx_int8_1 = parse_serve(nano_dir.path(), &["--exl3-decode", "rtx:int8"]);
+        let (res_rtx1, _) = checked(&rtx_int8_1, &nano_input, &nano_cfg).unwrap();
+        assert_eq!(res_rtx1.fitq_decode.to_string(), "core:exact,rtx:int8");
+
+        let rtx_int8_2 = parse_serve(
+            flash_dir.path(),
+            &["--split-device", "1", "--exl3-decode", "rtx:int8"],
+        );
+        let (res_rtx2, _) = checked(&rtx_int8_2, &flash_input, &flash_cfg).unwrap();
+        assert_eq!(res_rtx2.fitq_decode.to_string(), "core:exact,rtx:int8");
+
+        for refused_args in [
+            &["--exl3-decode", "int8"][..],
+            &["--exl3-decode", "core:int8"][..],
+            &["--exl3-decode", "rtx:int8", "--max-sequences", "32", "--decode-rows", "128"][..],
+            &["--exl3-decode", "rtx:int8", "--peers", "127.0.0.1:19000,127.0.0.1:19001"][..],
+        ] {
+            let err = checked(
+                &parse_serve(flash_dir.path(), refused_args),
+                &flash_input,
+                &flash_cfg,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("EXL3_DECODE"),
+                "args={refused_args:?}: {err:#}"
+            );
+        }
+
+        // 5. Part 3 (`51d2f7970b72`) interaction: paired trunk + 3-code slot MTP drafter must
+        //    refuse `EXL3_DECODE=rtx:int8` when MTP is active, while accepting `exact` or `--mtp 0`.
+        let slot_mtp_dir = tempfile::tempdir().unwrap();
+        let nano_base = NemoChonkConfig::from_params(&nano_params_json()).unwrap();
+        let slot_mtp_cfg = write_fitq2_nemochonk_snapshot_with_sha(
+            slot_mtp_dir.path(),
+            &nano_params_json(),
+            &Fitq2FixtureOpts {
+                routed_codes: vec!["fq2p5", "fq3p5"],
+                layer_routed_codes: vec![(nano_base.n_layers, vec!["fq1p25", "fq1p75", "fq2"])],
+                include_mtp: true,
+                ..Default::default()
+            },
+            &sha,
+        );
+        let slot_mtp_view =
+            CheckpointView::select(slot_mtp_dir.path(), CoreView::Original).unwrap();
+        let slot_mtp_input = PlanInput::open_view_with_families(
+            &slot_mtp_view,
+            cuteafd_loader_nemochonk::FAMILIES,
+        )
+        .unwrap();
+        let slot_mtp_err = checked(
+            &parse_serve(slot_mtp_dir.path(), &["--exl3-decode", "rtx:int8"]),
+            &slot_mtp_input,
+            &slot_mtp_cfg,
+        )
+        .unwrap_err();
+        assert!(
+            slot_mtp_err.to_string().contains("slot-package"),
+            "paired trunk + slot MTP under rtx:int8 must refuse: {slot_mtp_err:#}"
+        );
+        let (res_exact_slot_mtp, _) = checked(
+            &parse_serve(slot_mtp_dir.path(), &[]),
+            &slot_mtp_input,
+            &slot_mtp_cfg,
+        )
+        .unwrap();
+        assert!(res_exact_slot_mtp.mtp > 0);
+        let (res_int8_no_mtp, _) = checked(
+            &parse_serve(slot_mtp_dir.path(), &["--exl3-decode", "rtx:int8", "--mtp", "0"]),
+            &slot_mtp_input,
+            &slot_mtp_cfg,
+        )
+        .unwrap();
+        assert_eq!(res_int8_no_mtp.mtp, 0);
+        assert_eq!(res_int8_no_mtp.fitq_decode.to_string(), "core:exact,rtx:int8");
     }
 }

@@ -1471,11 +1471,31 @@ def check_exl3_prefill(request):
         print(f"Error: EXL3_PREFILL must be auto, int8 or exact, or part:mode items separated by commas, got {request!r}: {refused}", file=sys.stderr)
         sys.exit(2)
 def check_exl3_decode(request):
-    # fitq_decode::Request::check_checkpoint: Qwen4 MoE's FITQ 2.0 checkpoints only.
+    # fitq_decode::Request::check_checkpoint: Qwen4 MoE FITQ 2.0 (core and routed), and
+    # GLM 5.3 Flash / NemoChonk FITQ 2.0 (routed-only via rtx:int8 / core:exact,rtx:int8).
     checkpoint = json.loads(os.environ["STUB_CHECKPOINT"])
-    if "int8" in request and (checkpoint.get("model_type") != "qwen4_moe" or (checkpoint.get("quantization_config") or {}).get("codebook") != "fitq"):
-        print(f"Error: test/model: EXL3_DECODE={request} needs int8 decode programs", file=sys.stderr)
-        sys.exit(2)
+    model_type = checkpoint.get("model_type")
+    if model_type is None and "gdp" in checkpoint and "hybrid_layer_pattern" in checkpoint:
+        model_type = "nemochonk"
+    codebook = (checkpoint.get("quantization_config") or {}).get("codebook")
+    if "int8" not in request:
+        return
+    if model_type == "qwen4_moe" and codebook == "fitq":
+        return
+    if model_type in ("glm5_next", "glm5_flash", "nemochonk") and codebook == "fitq":
+        parts = dict(item.split(":", 1) for item in request.split(",") if ":" in item)
+        core_int8 = (request == "int8") or (parts.get("core") == "int8")
+        if core_int8:
+            print(f"Error: test/model: EXL3_DECODE={request} needs int8 decode programs for the dense core", file=sys.stderr)
+            sys.exit(2)
+        if "--sparks" in args:
+            sparks = args[args.index("--sparks") + 1]
+            if sparks not in ("0", ""):
+                print(f"Error: EXL3_DECODE={request} refused: experts on Sparks have no int8 decode path yet", file=sys.stderr)
+                sys.exit(2)
+        return
+    print(f"Error: test/model: EXL3_DECODE={request} needs int8 decode programs", file=sys.stderr)
+    sys.exit(2)
 if "--exl3-decode" in args:
     check_exl3_decode(args[args.index("--exl3-decode") + 1])
 if "--resolve-settings-only" in args:
@@ -3109,10 +3129,52 @@ def test_int8_decode_reaches_the_plan_and_the_coordinator(tmp_path, value):
     assert f"CUTEAFD_EXL3_DECODE={value}" in serve.replace("\\", ""), serve
 
 
+@pytest.mark.parametrize("value", ["rtx:int8", "core:exact,rtx:int8"])
+def test_routed_only_int8_decode_reaches_glmf_and_nemochonk_coordinators(tmp_path, value):
+    glmf_dir = tmp_path / "glmf"
+    glmf_dir.mkdir()
+    glmf_keys = "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
+    result = _family_launch_result(glmf_dir, GLMF_FITQ_CONFIG, "test/glmf-fitq2", glmf_keys + f"EXL3_DECODE={value}\n",
+                                   physical_gpus=(0,), root_launcher=True)
+    assert result.returncode == 0, result.stderr
+    plans = _deployment_plans(result)
+    assert plans and all(plan[plan.index("--exl3-decode") + 1] == value for plan in plans), plans
+    serve = next(line for line in result.stderr.splitlines() if "serve-glmf --snapshot" in line)
+    assert f"CUTEAFD_EXL3_DECODE={value}" in serve.replace("\\", ""), serve
+
+    nemo_dir = tmp_path / "nemochonk"
+    nemo_dir.mkdir()
+    nemo_cfg = {**_nemochonk_config(with_mtp=True), "quantization_config": {"quant_method": "exl3", "codebook": "fitq"}}
+    ckpt = nemo_dir / "nemochonk_ckpt"
+    ckpt.mkdir()
+    (ckpt / "params.json").write_text(json.dumps(nemo_cfg))
+    (ckpt / "consolidated.safetensors.index.json").write_text(json.dumps(
+        {"weight_map": {"mtp_linear.weight": "consolidated-0001-of-0001.safetensors"}}
+    ))
+    nemo_res = _family_launch_result(
+        nemo_dir, nemo_cfg, NEMOCHONK_MODEL, NEMOCHONK_KEYS + f"EXL3_DECODE={value}\n",
+        extra_args=("--wip", "nemochonk-test"), checkpoint_source=ckpt,
+    )
+    assert nemo_res.returncode == 0, nemo_res.stderr
+    nemo_plans = _deployment_plans(nemo_res)
+    assert nemo_plans and all(plan[plan.index("--exl3-decode") + 1] == value for plan in nemo_plans), nemo_plans
+    nemo_serve = next(line for line in nemo_res.stderr.splitlines() if "serve-nemochonk --snapshot" in line)
+    assert f"CUTEAFD_EXL3_DECODE={value}" in nemo_serve.replace("\\", ""), nemo_serve
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("value", ["int8", "core:int8"])
+def test_dense_core_int8_decode_is_refused_for_glmf(tmp_path, value, restart):
+    result = _family_launch_result(tmp_path, GLMF_FITQ_CONFIG, "test/glmf", EXL3_PREFILL_KEYS + f"EXL3_DECODE={value}\n",
+                                   restart=restart)
+    assert result.returncode != 0 and f"EXL3_DECODE={value} needs int8 decode programs" in result.stderr, result.stderr
+    assert "rm -f" not in result.stderr and "cuteafd serve-glmf" not in result.stderr, result.stderr
+
+
 @pytest.mark.parametrize("restart", [False, True])
 @pytest.mark.parametrize("value", ["int8", "core:int8", "rtx:int8,core:exact"])
 def test_int8_decode_is_refused_where_no_checkpoint_has_it(tmp_path, value, restart):
-    result = _family_launch_result(tmp_path, GLMF_FITQ_CONFIG, "test/glmf", EXL3_PREFILL_KEYS + f"EXL3_DECODE={value}\n",
+    result = _family_launch_result(tmp_path, GLMF_CONFIG, "test/glmf", EXL3_PREFILL_KEYS + f"EXL3_DECODE={value}\n",
                                    restart=restart)
     assert result.returncode != 0 and f"EXL3_DECODE={value} needs int8 decode programs" in result.stderr, result.stderr
     assert "rm -f" not in result.stderr and "cuteafd serve-glmf" not in result.stderr, result.stderr

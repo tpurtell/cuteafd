@@ -9,6 +9,7 @@ use cuteafd_loader_placement::{
         verify_fitq2_ep_expert_block,
     },
     plan::checkpoint::CheckpointView,
+    plan::fitq_decode::{self, RoutedPrograms},
     plan::fitq_prefill::Policy,
     serving_capacity::WeightArenaLayout,
 };
@@ -18,7 +19,7 @@ use std::{collections::BTreeMap, rc::Rc};
 /// Logical ranks index placement. Physical CUDA ordinals identify arena receipts.
 pub struct Rtx<'a> {
     pub devices: &'a [i32],
-    pub policy: Policy,
+    pub policy: RoutedPrograms,
     /// Physical scratch owners and FP32 output, named by the RTX executor.
     pub requests: Vec<(String, usize)>,
 }
@@ -95,14 +96,14 @@ impl Routed {
             "missing FITQ workspace request"
         );
         // Independent manifest inventory used by the executable planner for EP1.
-        let (_, inventory) = routed_slices(view, ranks, false, rtx.policy.routed())?;
+        let (_, inventory) = routed_slices(view, ranks, false, rtx.policy.prefill.routed())?;
         for (rank, &device) in rtx.devices.iter().enumerate() {
             let routed = plan_routed_staging(
                 view,
                 ranks,
                 rank,
                 false,
-                rtx.policy.routed(),
+                rtx.policy.prefill.routed(),
                 ExpertTileOrder::InputMajor,
             )?;
             let layers = routed_layers(input.cfg, &routed, &inventory)?
@@ -455,12 +456,19 @@ fn admit_target<'a>(
     // Apply the same two-GPU contract as the launch planner before building
     // either whole-MLA profile. TP1 uses Heads with whole tensors.
     resolve_attention(Some(input.attention.mode), ranks, Some(input.attention))?;
+    if rtx.policy.decode == Policy::Int8 {
+        fitq_decode::Request {
+            core: Policy::Exact,
+            routed: Policy::Int8,
+        }
+        .check_shape(usize::try_from(input.decode_rows)?, false)?;
+    }
     let workspace = cuteafd_loader_placement::formats::fitq2::RtxWorkspace {
         rows: usize::try_from(crate::serving_capacity::glmf_expert_rows(
             input.prefill_rows,
             input.decode_rows,
         ))?,
-        policy: rtx.policy.into(),
+        policy: rtx.policy,
         requests: rtx.requests.iter().try_fold(
             [0usize; 2],
             |mut totals, (name, bytes)| -> Result<_> {
@@ -495,6 +503,16 @@ fn admit_target<'a>(
         profiles.push(profile);
     }
     let mut admitted = prepare_targets(&input, sms, true, process, Some(&profiles))?.admit()?;
+    if workspace.policy.decode == Policy::Int8 {
+        fitq_decode::Request {
+            core: Policy::Exact,
+            routed: Policy::Int8,
+        }
+        .check_shape(
+            usize::try_from(input.decode_rows)?,
+            !admitted.working.spark_layers.is_empty(),
+        )?;
+    }
     admitted.fitq2_workspace = (!admitted.working.rtx_layers.is_empty()).then_some(workspace);
     let placement = &admitted.placement;
     let home = usize::from(embedding_home(placement));
@@ -545,7 +563,7 @@ mod tests {
             188,
             Rtx {
                 devices: &[0],
-                policy: Policy::Exact,
+                policy: Policy::Exact.into(),
                 requests: vec![("scratch".into(), 1), ("output".into(), 1)],
             },
             process,
@@ -576,7 +594,7 @@ mod tests {
             &mut input,
             Rtx {
                 devices: &[1, 1],
-                policy: Policy::Exact,
+                policy: Policy::Exact.into(),
                 requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
             },
         )
@@ -600,7 +618,7 @@ mod tests {
             &mut input,
             Rtx {
                 devices: &[0, 1],
-                policy: Policy::Exact,
+                policy: Policy::Exact.into(),
                 requests: vec![("scratch".into(), 256), ("output".into(), 256)],
             },
         )
@@ -660,7 +678,7 @@ mod tests {
                 188,
                 Rtx {
                     devices: &[1, 0],
-                    policy: Policy::Exact,
+                    policy: Policy::Exact.into(),
                     requests: vec![],
                 },
                 process,
@@ -725,7 +743,7 @@ mod tests {
             let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
             let rtx = || Rtx {
                 devices: &[3, 1][..ranks],
-                policy: Policy::Exact,
+                policy: Policy::Exact.into(),
                 requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
             };
             assert!(admit_rtx_with_mtp(view, input.clone(), 188, rtx(), process.clone()).is_err());
@@ -846,7 +864,7 @@ mod tests {
                 188,
                 Rtx {
                     devices,
-                    policy,
+                    policy: policy.into(),
                     requests: vec![
                         ("scratch".into(), requests[0]),
                         ("output".into(), requests[1]),
@@ -1010,6 +1028,60 @@ mod tests {
                 assert_eq!(combined, whole);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn glmf_fitq2_admit_rtx_routed_int8_decode_policy_and_decode_rows_cap() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        generate_with_geometry(dir.path(), 512, 8192)?;
+        let source = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+        let view = source.checkpoint().view.as_ref().unwrap();
+        let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+        let int8 = RoutedPrograms {
+            prefill: Policy::Exact,
+            decode: Policy::Int8,
+            c6_decode: false,
+        };
+        let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
+        input.spark_ranks = 0;
+        input.prefill_lanes = 1;
+        input.decode_rows = 64;
+        input.drafter_bytes = 0;
+        input.drafter_weights = ResidentWeights(0);
+        input.experts.clear();
+        input.expert_workspace = 0;
+        input.tp2_workspace = [0; 2];
+        let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
+        let (admitted, _) = admit_rtx(
+            view,
+            input.clone(),
+            188,
+            Rtx {
+                devices: &[0, 1],
+                policy: int8,
+                requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
+            },
+            process.clone(),
+        )?;
+        assert_eq!(admitted.fitq2_workspace.unwrap().policy, int8);
+
+        // DECODE_ROWS > 64 fails closed under routed INT8 decode.
+        input.decode_rows = 128;
+        let err = admit_rtx(
+            view,
+            input,
+            188,
+            Rtx {
+                devices: &[0, 1],
+                policy: int8,
+                requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
+            },
+            process,
+        )
+        .err()
+        .context("accepted decode_rows=128 with routed INT8 decode")?;
+        assert!(err.to_string().contains("DECODE_ROWS"), "{err:#}");
         Ok(())
     }
 }

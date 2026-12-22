@@ -1206,6 +1206,61 @@ impl Family for NemoChonk {
             Some(req) if req != fitq_prefill::Request::Auto => req,
             _ => ctx.options.fitq_prefill,
         };
+        let layout_decode = ctx.options.layout.as_ref().map(|l| l.fitq_decode);
+        let effective_decode = match layout_decode {
+            Some(req) if req.int8() => req,
+            _ => ctx.options.fitq_decode,
+        };
+        let planned_decode_rows = ctx
+            .options
+            .layout
+            .as_ref()
+            .map(|l| l.decode_rows)
+            .or(ctx.options.decode_rows)
+            .unwrap_or(64)
+            .max(1) as usize;
+        let planned_mtp = ctx
+            .options
+            .layout
+            .as_ref()
+            .map_or(catalog.has_mtp, |l| l.native_mtp_layers > 0 && catalog.has_mtp);
+        let mtp_fitq2_active = planned_mtp && catalog.mtp_routed_is_fitq2;
+        let mtp_tiers = mtp_fitq2_active
+            .then(|| catalog.routed_manifest.draft_decoder_tiers());
+        let is_slot_package = !catalog.routed.abi().is_paired()
+            || (mtp_fitq2_active && !catalog.routed_manifest.draft_fitq2_abi.is_paired());
+        for req in [Some(ctx.options.fitq_decode), layout_decode]
+            .into_iter()
+            .flatten()
+        {
+            if let Err(err) = crate::placement::families::nemochonk::check_fitq2_decode(
+                req,
+                &checkpoint.snapshot,
+                &routed_backend,
+                true,
+                is_slot_package,
+                mtp_tiers,
+                Some(catalog.a8_block),
+                planned_decode_rows,
+                sparks,
+            ) {
+                return Ok(Some(ExecutablePlan {
+                    runtime: RuntimeStatus::Planned,
+                    accounting,
+                    expert_tile_order: tile_order,
+                    host_ledger: None,
+                    unqualified_work_warnings: Vec::new(),
+                    memory_layout: None,
+                    placement_supported: false,
+                    fits: false,
+                    hints: vec![Hint {
+                        what: format!("NemoChonk FITQ 2.0 decode refused: {err}"),
+                        how: "Set EXL3_DECODE=rtx:int8 for paired FITQ 2.0 routed experts on RTX (0 Sparks, DECODE_ROWS<=64), or EXL3_DECODE=exact.".into(),
+                    }],
+                    deployment: base_deployment(catalog.has_mtp),
+                }));
+            }
+        }
 
         let Some(layout_opts) = ctx.options.layout.as_ref().filter(|l| !l.inventory) else {
             return Ok(Some(ExecutablePlan {
@@ -1231,6 +1286,7 @@ impl Family for NemoChonk {
             ctx,
             layout_opts,
             effective_prefill,
+            effective_decode,
         ) {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -1292,6 +1348,7 @@ impl Family for NemoChonk {
                     prefill_rows: outcome.prefill_rows,
                     prefill_waves: outcome.prefill_waves,
                     fitq_prefill: effective_prefill,
+                    fitq_decode: effective_decode,
                 },
             ),
             None => Err(anyhow::anyhow!(

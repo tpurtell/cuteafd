@@ -26,7 +26,11 @@ use cuteafd_loader_glm5_flash::placement::families::glm5_flash::{
         fitq2::{Rtx, admit_rtx},
     },
 };
-use cuteafd_loader_placement::plan::{checkpoint::CheckpointView, fitq_prefill::Policy};
+use cuteafd_loader_placement::plan::{
+    checkpoint::CheckpointView,
+    fitq_decode::RoutedPrograms,
+    fitq_prefill::Policy,
+};
 
 /// Resolve the same local package, TP width and row capacities as the RTX mount.
 /// This CPU-only entry point does not change launch selection.
@@ -36,9 +40,10 @@ pub fn admit_local<'a>(
     sms: usize,
     devices: &[i32],
     package: &std::path::Path,
-    policy: Policy,
+    policy: impl Into<RoutedPrograms>,
     process: ProcessOwners,
 ) -> Result<(AdmittedGlmf, Vec<DenseRank<'a>>)> {
+    let policy = policy.into();
     validate_geometry(&input)?;
     let requests = rtx_requests(&input, package, policy)?;
     admit_rtx(
@@ -61,7 +66,7 @@ fn validate_geometry(input: &GlmfInputs<'_>) -> Result<()> {
 fn rtx_requests(
     input: &GlmfInputs<'_>,
     package: &std::path::Path,
-    policy: Policy,
+    policy: RoutedPrograms,
 ) -> Result<Vec<(String, usize)>> {
     let rows = cuteafd_loader_glm5_flash::serving_capacity::glmf_expert_rows(
         input.prefill_rows,
@@ -79,7 +84,7 @@ pub fn admit_split<'a>(
     devices: &[i32],
     rtx_package: Option<&std::path::Path>,
     spark_packages: &[&std::path::Path],
-    policy: Policy,
+    policy: impl Into<RoutedPrograms>,
     process: ProcessOwners,
 ) -> Result<(
     AdmittedGlmf,
@@ -87,6 +92,7 @@ pub fn admit_split<'a>(
     crate::shared::placement::SparkAdmission,
 )> {
     use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::pinned_prefix;
+    let policy = policy.into();
     validate_geometry(&input)?;
     let count = pinned_prefix(&input)?;
     let (target, plans, worker) = solve_split(
@@ -116,13 +122,14 @@ pub fn admit_auto<'a>(
     devices: &[i32],
     rtx_package: &std::path::Path,
     spark_packages: &[&std::path::Path],
-    policy: Policy,
+    policy: impl Into<RoutedPrograms>,
     process: ProcessOwners,
 ) -> Result<(
     AdmittedGlmf,
     Vec<DenseRank<'a>>,
     Option<crate::shared::placement::SparkAdmission>,
 )> {
+    let policy = policy.into();
     validate_geometry(&input)?;
     ensure!(
         input.onboard == cuteafd_loader_placement::placement::Onboard::Auto
@@ -149,7 +156,7 @@ fn solve_split<'a>(
     devices: &[i32],
     rtx_package: Option<&std::path::Path>,
     spark_packages: &[&std::path::Path],
-    policy: Policy,
+    policy: RoutedPrograms,
     process: ProcessOwners,
     needs_rtx: bool,
 ) -> Result<(
@@ -208,7 +215,7 @@ fn solve_split<'a>(
                         link.ranks,
                         rank,
                         package,
-                        policy,
+                        policy.prefill,
                         cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor,
                     )
                 })
@@ -228,7 +235,7 @@ fn solve_split<'a>(
                 })
                 .collect::<Result<Vec<_>>>()?;
             let admission = SparkAdmission::plan_fitq2(
-                view, geometry, working, link.ranks, model, policy, &inputs,
+                view, geometry, working, link.ranks, model, policy.prefill, &inputs,
             )?;
             let (layers, assignments) = admission.admitted();
             ensure!(layers == working.spark_layers, "invalid FITQ Spark layers");
@@ -269,10 +276,11 @@ pub fn load_local_with_mtp<'a>(
     sms: usize,
     devices: &[Device<'a>],
     package: &std::path::Path,
-    policy: Policy,
+    policy: impl Into<RoutedPrograms>,
     process: ProcessOwners,
 ) -> Result<LocalMtpMount<'a>> {
     use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::admit_rtx_with_mtp;
+    let policy = policy.into();
     validate_geometry(&input)?;
     let requests = rtx_requests(&input, package, policy)?;
     let ordinals = devices.iter().map(|d| d.id).collect::<Vec<_>>();
