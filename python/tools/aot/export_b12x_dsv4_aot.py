@@ -4626,6 +4626,16 @@ def init_program_worker(args, target_capability: int, output_dir: str, enable_pr
     )
 
 
+def _bind_fitq_abi_geometry(program, family: str, params: Mapping[str, object]):
+    """Bind dense FITQ ABI onto program.geometry before export_to_c captures comparison-plans."""
+    if family == "dense_trellis_k6" and "fitq_abi" in params:
+        geometry = dict(program.geometry, fitq_abi=params["fitq_abi"])
+        if dataclasses.is_dataclass(program):
+            return dataclasses.replace(program, geometry=geometry)
+        program.geometry = geometry
+    return program
+
+
 def compile_program_task(payload: tuple) -> dict:
     """Compile one independent program inside a bounded export slot."""
     work_index, stem, sms, label, capacity, identity, cacheable = payload
@@ -4663,6 +4673,7 @@ def compile_program_task(payload: tuple) -> dict:
                     stem, raw_geometry, op=op, family=family, params=params,
                     allow_nondeterministic=allow_nondet,
                 )
+            program = _bind_fitq_abi_geometry(program, family, params)
             program.export_to_c(str(output), label, "cuteafd_" + label)
             checked = validate_exported_header(program, output / f"{label}.h", "cuteafd_" + label)
         geometry = json.loads(json.dumps(dict(program.geometry)))
@@ -5004,6 +5015,8 @@ def main() -> None:
             if reused is not None:
                 geometry, plan_scratch, program_abi, checked = (
                     reused["geometry"], reused["scratch"], reused["abi"], reused["checked"])
+                if family == "dense_trellis_k6" and "fitq_abi" in params:
+                    geometry = dict(geometry, fitq_abi=params["fitq_abi"])
                 if records is not None:
                     records.restore_plan(label, geometry, program_abi)
                     if records.active:
@@ -5041,6 +5054,7 @@ def main() -> None:
                             stem, raw_geometry, op=op, family=family, params=params,
                             allow_nondeterministic=allow_nondet,
                         )
+                    program = _bind_fitq_abi_geometry(program, family, params)
                     program.export_to_c(str(output), label, "cuteafd_" + label)
                     checked = validate_exported_header(program, output / f"{label}.h", "cuteafd_" + label)
                 # The JSON form, as a reused program carries it, so plans compare alike.
