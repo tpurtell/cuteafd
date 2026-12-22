@@ -175,6 +175,12 @@ class PackageProfileTests(unittest.TestCase):
         caps.require_routed_fitq_q_a8 = Mock()
         caps.require_routed_fitq_a8_decode = Mock()
         caps.require_routed_fitq2_slots = Mock()
+        # Each kernel's own menu: C6 decodes one code fewer here, the others a class's.
+        caps.routed_fitq2_slot_menus = lambda: {
+            (path, kernel): {name: (list(menu)[:n], (1 << len(list(menu)[:n])) - 1)
+                             for name, menu in package.FITQ_SLOT_CLASSES.items()}
+            for path, kernel, n in (('a8_decode', None, None), ('a16_decode', 'generic', None), ('a16_decode', 'c6', -1),
+                                    ('a8_prefill', None, None), ('a16_prefill', None, None))}
         caps.require_routed_fitq_q_spark_a8 = Mock()
         caps.require_routed_ungated_clamped_relu2_fitq = Mock(
             side_effect=None if nemochonk_fitq_pin else ValueError(
@@ -345,26 +351,39 @@ class PackageProfileTests(unittest.TestCase):
             raw.mkdir(parents=True)
             for label in ('v41_exl3_core', 'v41_exl3_sum'):
                 (raw / f'{label}.o').write_bytes(image)
-            menu = list(package.FITQ_SLOT_CLASSES[slot_class])
+            menu, mask = caps.routed_fitq2_slot_menus()[path, slot_kernel][slot_class]
+            reduce = path == 'a8_prefill'
+            pointers = [f't{s}_{part}_ptr' for s in range(4) for part in (
+                'w13', 'w2', 'w13_scales', 'w2_scales', 'w13_global', 'w2_global')]
+            scalars = [f'tier{s}_{part}' for s in range(4) for part in ('code', 'gate_experts', 'up_experts', 'fc2_experts')]
+            objects = [dict(label='v41_exl3_core', pointer_slots=pointers + ['down_svh_ptr', 'output_ptr'] * reduce,
+                            scalar_slots=scalars + ['accum_shift'] * reduce),
+                       dict(label='v41_exl3_sum', pointer_slots=['output_ptr'], scalar_slots=['accum_shift'] * reduce)]
             meta = dict(capacity=capacity, intermediate=width, experts=experts, top_k=topk, output_dtype=output_dtype,
-                        bits=menu, blocks_per_sm=1, compute=compute, sparkinfer_revision=pinned.REVISION, hidden=hidden,
-                        decode_capacity=not prefill, objects=[dict(label=label) for label in ('v41_exl3_core', 'v41_exl3_sum')],
+                        bits=list(package.FITQ_SLOT_CLASSES[slot_class]), blocks_per_sm=1, compute=compute,
+                        sparkinfer_revision=pinned.REVISION, hidden=hidden, decode_capacity=not prefill, objects=objects,
                         swiglu_limit=swiglu_limit, codebook='fitq', fitq_srow_bytes=4, native_info_version=4, direct=False,
                         requires_route_preparation=True, tile=list(tile or NEUTRAL_POLICY_TILE),
                         fitq2_routed_layout='option_c_input_major',
-                        fitq2_slots=dict(abi_version=1, slot_count=4, slot_class=slot_class, menu=menu,
+                        fitq2_slots=dict(abi_version=1, slot_count=4, slot_class=slot_class, menu=menu, fitq_code_menu=mask,
                                          tile_order='input_major', path=path))
             if slot_kernel:
                 meta['fitq2_slots']['kernel'] = slot_kernel
             if activation != 'silu':
                 meta['activation'] = activation
+            if experts > 512:
+                meta['descriptor_bits'] = 10
             if path.startswith('a8_'):
                 meta['activations'] = 'a8'
             if path == 'a8_decode':
                 meta['a8_decode'] = True
             if path == 'a8_prefill':
-                meta['fitq_ws_a8'] = dict(zero_initialized=True, exclusive_owner=True, **(
-                    {'shared_fc1_rotation': True} if shared_fc1_rotation else {'broadcast_suh': True}))
+                meta['buffers'] = dict(workspace=dict(bytes=4096, zero_on_create=True))
+                meta['fitq_ws_a8'] = dict(
+                    schedule='fused', accum_bits=32, workspace_words=1024, prerotate=True, prefill_only=True,
+                    zero_initialized=True, exclusive_owner=True, in_kernel_finalize=shared_fc1_rotation,
+                    sum_input=dict(buffer='fc2' if shared_fc1_rotation else 'workspace'),
+                    **({'shared_fc1_rotation': True} if shared_fc1_rotation else {'broadcast_suh': True}))
             if prefill:
                 meta.update(route_block=64, warp_specialized=True)
                 if ws_dynamic_tiles:
@@ -410,7 +429,8 @@ class PackageProfileTests(unittest.TestCase):
                 patch.object(package.os, 'setsid'), \
                 patch.object(package.subprocess, 'run', side_effect=link):
             package.build(args)
-        manifest = package.verify(args.output, pinned.REVISION, args.runtime, role)
+        with patch.dict(sys.modules, {'_sparkinfer_capabilities': caps}):
+            manifest = package.verify(args.output, pinned.REVISION, args.runtime, role)
         return args.output, manifest, exporter.export.call_args_list, capacities
 
     def test_compile_cache_identity_tracks_options_without_invalidating_unchanged_cells(self):
@@ -2522,6 +2542,9 @@ class PackageProfileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             out, manifest, _, _ = self.build_fixture(Path(root), 'coordinator', package.FITQ_SLOT_CLASSES['L'],
                 geometry='qwen4moe', capacities=(16, 256), codebook='fitq')
+            context = patch.dict(sys.modules, {'_sparkinfer_capabilities': self.caps})
+            context.start()
+            self.addCleanup(context.stop)
 
             def refused(directory, change, match):
                 path = out / directory / 'v41_exl3.json'
@@ -2539,13 +2562,52 @@ class PackageProfileTests(unittest.TestCase):
                 path.write_text(original)
 
             slot = lambda **change: lambda meta: meta['fitq2_slots'].update(change)
-            for directory, change in (
-                    ('rtx-tp1/m16', slot(kernel='c6')), ('rtx-tp1/m16-c6', slot(kernel='generic')),
-                    ('rtx-tp1/m16', slot(path='a8_decode')), ('rtx-tp1/m256', slot(path='a16_decode')),
-                    ('rtx-tp1/m256', slot(slot_class='M')), ('rtx-tp1/m256', slot(tile_order='n64_major')),
-                    ('rtx-tp1/m256', lambda meta: meta.pop('fitq2_slots')),
-                    ('rtx-tp1/m256-a8', lambda meta: meta['fitq_ws_a8'].update(shared_fc1_rotation=True))):
-                refused(directory, change, 'invalid FITQ 2.0 slot program')
+            a8 = lambda **change: lambda meta: meta['fitq_ws_a8'].update(change)
+            top = lambda **change: lambda meta: meta.update(change)
+            arguments = lambda index, key, name: lambda meta: meta['objects'][index][key].remove(name)
+            menus = self.caps.routed_fitq2_slot_menus()
+            c6, menu = menus['a16_decode', 'c6']['L'][0], menus['a16_decode', 'generic']['L'][0]
+            for directory, change, what in (
+                    # The code menu: one code gone, one added, another kernel's, in another order; or the mask's.
+                    ('rtx-tp1/m16', slot(menu=menu[:-1], fitq_code_menu=0x7F), 'fitq2_slots record'),
+                    ('rtx-tp1/m16', slot(menu=[*menu, 2030], fitq_code_menu=0x1FF), 'fitq2_slots record'),
+                    ('rtx-tp1/m16-c6', slot(menu=menu, fitq_code_menu=0xFF), 'fitq2_slots record'),
+                    ('rtx-tp1/m256-a8', slot(menu=menu[::-1]), 'fitq2_slots record'),
+                    ('rtx-tp1/m16-c6', slot(menu=c6[:-1]), 'fitq2_slots record'),
+                    ('rtx-tp1/m256', slot(fitq_code_menu=0x7F), 'fitq2_slots record'),
+                    ('rtx-tp1/m256', lambda meta: meta['fitq2_slots'].pop('fitq_code_menu'), 'fitq2_slots record'),
+                    ('rtx-tp1/m16', slot(abi_version=2), 'fitq2_slots record'),
+                    ('rtx-tp1/m16', slot(slot_count=2), 'fitq2_slots record'),
+                    ('rtx-tp1/m16', slot(kernel='c6'), 'fitq2_slots record'),
+                    ('rtx-tp1/m16-c6', slot(kernel='generic'), 'fitq2_slots record'),
+                    ('rtx-tp1/m16', slot(path='a8_decode'), 'fitq2_slots record'),
+                    ('rtx-tp1/m256', slot(path='a16_decode'), 'fitq2_slots record'),
+                    ('rtx-tp1/m256', slot(slot_class='M'), 'fitq2_slots record'),
+                    ('rtx-tp1/m256', slot(tile_order='n64_major'), 'fitq2_slots record'),
+                    ('rtx-tp1/m256', lambda meta: meta.pop('fitq2_slots'), 'fitq2_slots record'),
+                    ('rtx-tp1/m16', top(experts=288), 'experts'), ('rtx-tp1/m16', top(top_k=6), 'top_k'),
+                    ('rtx-tp1/m16', top(output_dtype='bf16'), 'output_dtype'),
+                    ('rtx-tp1/m16', top(tile=[64, 128, 64, 128]), 'tile'),
+                    ('rtx-tp1/m16', top(decode_capacity=False), 'decode_capacity'),
+                    ('rtx-tp1/m16', top(warp_specialized=True), 'warp_specialized'),
+                    ('rtx-tp1/m16', top(input_format='e4m3_k32'), 'input_format'),
+                    ('rtx-tp1/m16', top(descriptor_bits=10), 'descriptor_bits'),
+                    ('rtx-tp1/m16', top(fitq2_routed_layout='option_c_n64_major'), 'fitq2_routed_layout'),
+                    ('rtx-tp1/m256', top(route_block=8), 'route_block'),
+                    ('rtx-tp1/m256', top(ws_dynamic_tiles=False), 'ws_dynamic_tiles'),
+                    ('rtx-tp1/m16', arguments(0, 'pointer_slots', 't3_w2_scales_ptr'), 'program arguments'),
+                    ('rtx-tp1/m16', arguments(0, 'scalar_slots', 'tier2_code'), 'program arguments'),
+                    ('rtx-tp1/m256-a8', arguments(1, 'scalar_slots', 'accum_shift'), 'program arguments'),
+                    ('rtx-tp1/m256-a8', a8(shared_fc1_rotation=True), 'fitq_ws_a8'),
+                    ('rtx-tp1/m256-a8', a8(accum_bits=64), 'fitq_ws_a8'),
+                    ('rtx-tp1/m256-a8', a8(schedule='grouped'), 'fitq_ws_a8'),
+                    ('rtx-tp1/m256-a8', a8(prerotate=False), 'fitq_ws_a8'),
+                    ('rtx-tp1/m256-a8', a8(in_kernel_finalize=True), 'fitq_ws_a8'),
+                    ('rtx-tp1/m256-a8', a8(sum_input=dict(buffer='fc2')), 'fitq_ws_a8'),
+                    ('rtx-tp1/m256-a8', a8(workspace_words=1025), 'fitq_ws_a8'),
+                    ('rtx-tp1/m256', lambda meta: meta.update(fitq_ws_a8={}), 'fitq_ws_a8')):
+                with self.subTest(directory=directory, what=what):
+                    refused(directory, change, rf'invalid FITQ 2.0 slot program \(.*{what}.*\)')
             refused('rtx-tp1/m16', lambda meta: meta.update(native_info_version=2), 'descriptor contract mismatch')
             # A package that lost its INT8 prefill, fully signed.
             shutil.rmtree(out / 'rtx-tp1/m256-a8')

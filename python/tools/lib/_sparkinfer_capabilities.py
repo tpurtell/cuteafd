@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 from contextlib import nullcontext
+from functools import lru_cache
 import importlib.util
 from pathlib import Path
 import sys
@@ -168,6 +169,47 @@ def require_routed_fitq2_slots(source: Path | None = None, revision: str | None 
         raise ValueError(
             f"EXL3 FITQ 2.0 slot exports require a newer SparkInfer pin (current revision {_default_revision(revision)})"
         )
+
+
+# The class table of each slot kernel, by (routed path, A16 decode kernel).
+_FITQ2_SLOT_TABLES = {
+    ("a8_decode", None): ("fitq2_slots_a8_decode.py", "A8S_CLASSES"),
+    ("a16_decode", "c6"): ("fitq2_slots_c6_decode.py", "C6S_CLASSES"),
+    ("a16_decode", "generic"): ("fitq2_slots_a16_decode.py", "A16G_CLASSES"),
+    ("a8_prefill", None): ("fitq2_slots_ws_a8.py", "WS8S_CLASSES"),
+    ("a16_prefill", None): ("fitq2_slots_ws_a16.py", "WS16S_CLASSES"),
+}
+
+
+def routed_fitq2_slot_menus(source: Path | None = None) -> dict[tuple, dict[str, tuple[list[int], int]]]:
+    """(code menu, ``fitq_code_menu`` mask) of every slot kernel and class, read from the verified SparkInfer tree's
+    own tables without importing its compiler (#1053)."""
+    return _routed_fitq2_slot_menus(_default_source(source))
+
+
+@lru_cache(maxsize=4)
+def _routed_fitq2_slot_menus(source: Path) -> dict[tuple, dict[str, tuple[list[int], int]]]:
+    kernels = source / "b12x" / "moe" / "_shared" / "kernels" / "w4a16"
+
+    def assigned(module: str, name: str):
+        for node in ast.parse((kernels / module).read_text(encoding="utf-8")).body:
+            targets = [node.target] if isinstance(node, ast.AnnAssign) else getattr(node, "targets", [])
+            if any(isinstance(target, ast.Name) and target.id == name for target in targets):
+                return node.value
+        raise ValueError(f"SparkInfer {module} defines no {name}")
+
+    markers = ast.literal_eval(assigned("fitq2_slots_a16_decode.py", "A16G_MARKERS"))
+    ladder = ast.literal_eval(assigned("fitq2_slots.py", "FITQ2_CODE_LADDER"))
+    # The class tables are written as slices and sums of these.
+    names = {"A8R_CODES": tuple(ast.literal_eval(assigned("fitq2_routed_a8_decode.py", "A8R_CODES"))),
+             "A16G_CODES": tuple(markers),
+             "_LOW_KINDS": tuple(ast.literal_eval(assigned("fitq2_slots_c6_decode.py", "_LOW_KINDS")))}
+    menus = {}
+    for kernel, (module, table) in _FITQ2_SLOT_TABLES.items():
+        code = compile(ast.Expression(assigned(module, table)), module, "eval")
+        menus[kernel] = {name: ([markers[kind] for kind in kinds], sum(1 << ladder.index(kind) for kind in kinds))
+                         for name, kinds in eval(code, {"__builtins__": {}}, names).items()}
+    return menus
 
 
 def supports_routed_fitq(source: Path | None = None) -> bool:

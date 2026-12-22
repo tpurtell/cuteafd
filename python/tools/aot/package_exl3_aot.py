@@ -1421,30 +1421,72 @@ def slot_exports(geometry: str, role: str, width: int, slot_class: str, capaciti
 
 
 def check_slot_variant(manifest: dict, variant: dict, meta: dict, slot_class: str) -> None:
-    """One program of a slot package: its class is the package's, and its path is the one its name and record say."""
-    record = meta.get('fitq2_slots') or {}
-    schedule, prefill = variant.get('schedule'), meta['capacity'] > 128
-    path = {None: 'a16_prefill' if prefill else 'a16_decode', SLOT_C6_SCHEDULE: 'a16_decode', 'a8': 'a8_prefill',
-            A8_DECODE_SCHEDULE: 'a8_decode'}.get(schedule)
-    kernel = {None: 'generic', SLOT_C6_SCHEDULE: 'c6'}.get(schedule) if path == 'a16_decode' else None
-    spark = manifest['role'] == 'spark'
-    a8 = meta.get('fitq_ws_a8') or {}
-    if (path is None or meta['bits'] != list(FITQ_SLOT_CLASSES[slot_class])
-            or tuple(record.get(k) for k in ('abi_version', 'slot_count', 'slot_class', 'tile_order', 'path', 'kernel'))
-            != (1, 4, slot_class, 'input_major', path, kernel)
-            or not record.get('menu') or meta.get('fitq2_routed_layout') != 'option_c_input_major'
-            or meta.get('fitq_srow_bytes') != 4 or meta.get('direct') is not False
-            or meta.get('requires_route_preparation') is not True
-            or meta.get('decode_capacity') is prefill or bool(meta.get('warp_specialized')) is not prefill
-            or meta.get('route_block', 8) != (64 if prefill else 8)
-            or meta.get('activation', 'silu') != activation(manifest['geometry'])
-            or meta.get('swiglu_limit') != swiglu_limit(manifest['geometry'])
-            or (schedule == SLOT_C6_SCHEDULE and manifest['compute'] != [12, 0])
-            or (path == 'a8_prefill') is not bool(a8)
-            or (a8 and (bool(a8.get('shared_fc1_rotation')) is not spark or bool(a8.get('broadcast_suh')) is spark))
-            or any(meta.get(key) for key in ('row_addresses', 'token_major_rotation', 'decode_schedule', 'a8_form',
-                                             'fitq_ws_a16_fused_sum', 'fc2_dtype', 'mul1_routed_decode'))):
-        raise ValueError(f"EXL3 invalid FITQ 2.0 slot program: {variant['directory']}")
+    """One program of a slot package: every value the engine and the planner read from its record is the one
+    `slot_exports` asks for, or the pinned kernel's own (its code menu)."""
+    def refuse(what: str):
+        raise ValueError(f"EXL3 invalid FITQ 2.0 slot program ({what}): {variant['directory']}")
+
+    geometry, role = manifest['geometry'], manifest['role']
+    capacity, schedule, width = meta['capacity'], variant.get('schedule'), meta['intermediate']
+    options = next((options for *name, options in slot_exports(
+        geometry, role, width, slot_class, [capacity], a8_decode=schedule == A8_DECODE_SCHEDULE)
+        if name == [capacity, schedule]), None)
+    if options is None:
+        refuse('no such program')
+    path, kernel = options['path'], options.get('slot_kernel')
+    spark, prefill, int8_prefill = role == 'spark', path.endswith('_prefill'), path == 'a8_prefill'
+    menu, mask = _sparkinfer_capabilities_module().routed_fitq2_slot_menus()[path, kernel][slot_class]
+    if meta.get('fitq2_slots') != dict(
+            abi_version=1, slot_count=4, slot_class=slot_class, menu=menu, fitq_code_menu=mask,
+            tile_order='input_major', path=path, **({'kernel': kernel} if kernel else {})):
+        refuse('fitq2_slots record')
+    experts, topk, dtype = next((entry[2:5] for entry in profiles_for_role(role, geometry)
+                                 if variant['directory'].rsplit('/', 1)[0] in entry[5]), (None,) * 3)
+    form = dict(bits=list(FITQ_SLOT_CLASSES[slot_class]), experts=experts, top_k=topk, output_dtype=dtype,
+                compute=[12, 1] if spark else [12, 0], fitq2_routed_layout='option_c_input_major', fitq_srow_bytes=4,
+                direct=False, requires_route_preparation=True, decode_capacity=not prefill,
+                swiglu_limit=swiglu_limit(geometry))
+    # Keys the exporter leaves out at their default.
+    defaults = dict(warp_specialized=(prefill, False), route_block=(64 if prefill else 8, 8),
+                    ws_dynamic_tiles=(options.get('ws_dynamic_tiles', False), False),
+                    activation=(activation(geometry), 'silu'), activations=('a8' if path.startswith('a8_') else 'a16', 'a16'),
+                    a8_decode=(path == 'a8_decode', False), input_format=('bf16', 'bf16'),
+                    descriptor_bits=(10 if meta['experts'] > 512 else 9, 9))
+    wrong = [key for key, value in form.items() if meta.get(key) != value]
+    wrong += [key for key, (value, default) in defaults.items() if meta.get(key, default) != value]
+    wrong += ['tile'] if 'tile' in options and meta.get('tile') != list(options['tile']) else []
+    wrong += [key for key in ('row_addresses', 'token_major_rotation', 'decode_schedule', 'a8_form',
+                              'fitq_ws_a16_fused_sum', 'fc2_dtype', 'mul1_routed_decode') if meta.get(key)]
+    if wrong:
+        refuse(', '.join(wrong))
+    # The runtime arguments of the slot ABI, and of the INT8 prefill's reduction inside the core.
+    objects = meta.get('objects') or []
+    if tuple(entry.get('label') for entry in objects) != EXL3_OBJECTS:
+        refuse('objects')
+    core, total = objects
+    pointers, scalars = set(core.get('pointer_slots', ())), set(core.get('scalar_slots', ()))
+    slots = range(4)
+    if (not {f't{s}_{part}_ptr' for s in slots for part in (
+            'w13', 'w2', 'w13_scales', 'w2_scales', 'w13_global', 'w2_global')} <= pointers
+            or not {f'tier{s}_{part}' for s in slots for part in (
+                'code', 'gate_experts', 'up_experts', 'fc2_experts')} <= scalars
+            or {'down_svh_ptr', 'output_ptr'} & pointers != ({'down_svh_ptr', 'output_ptr'} if int8_prefill else set())
+            or ('accum_shift' in scalars, 'accum_shift' in total.get('scalar_slots', ())) != (int8_prefill,) * 2):
+        refuse('program arguments')
+    contract = meta.get('fitq_ws_a8')
+    if (contract is not None) != int8_prefill:
+        refuse('fitq_ws_a8')
+    if int8_prefill:
+        workspace = (meta.get('buffers') or {}).get('workspace', {})
+        wanted = dict(schedule='fused', accum_bits=32, prerotate=True, prefill_only=True, zero_initialized=True,
+                      exclusive_owner=True, in_kernel_finalize=spark)
+        if (any(contract.get(key) != value for key, value in wanted.items())
+                or (bool(contract.get('shared_fc1_rotation')), bool(contract.get('broadcast_suh'))) != (spark, not spark)
+                or (contract.get('sum_input') or {}).get('buffer') != ('fc2' if spark else 'workspace')
+                or not isinstance(contract.get('workspace_words'), int)
+                or not 0 < contract['workspace_words'] * 4 <= workspace.get('bytes', 0)
+                or workspace.get('zero_on_create') is not True):
+            refuse('fitq_ws_a8')
 
 
 def fitq_ws_a8_export(role: str, profile: str, codebook: str, compact: bool, options: dict) -> bool:

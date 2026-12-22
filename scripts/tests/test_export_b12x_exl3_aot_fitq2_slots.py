@@ -209,6 +209,52 @@ def test_slot_mode_refuses_unknown_classes_orders_prefill_and_old_pins(
         old.export_slots(tmp_path / "y", 512, 256, 16, "H", "a8_decode", **base)
 
 
+def _capabilities(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", ModuleType("_pinned_sparkinfer"))
+    path = ROOT / "python/tools/lib/_sparkinfer_capabilities.py"
+    spec = importlib.util.spec_from_file_location("sparkinfer_capabilities_under_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_menus_are_read_from_the_pinned_tables(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # package_exl3_aot.verify compares every program's recorded menu with these.
+    caps = _capabilities(monkeypatch)
+    w4a16 = tmp_path / "b12x/moe/_shared/kernels/w4a16"
+    w4a16.mkdir(parents=True)
+    for name, text in {
+        "fitq2_slots.py": 'FITQ2_CODE_LADDER = ("fq1", "fq2", "fq3", "fq6")',
+        "fitq2_routed_a8_decode.py": 'A8R_CODES = ("fq1", "fq2")',
+        "fitq2_slots_a8_decode.py": 'A8S_CLASSES: dict = {"L": A8R_CODES[:1], "H": A8R_CODES}',
+        "fitq2_slots_a16_decode.py": 'A16G_MARKERS: dict = {"fq1": 20100, "fq2": 2020, "fq3": 2030, "fq6": 1046}\n'
+                                     'A16G_CLASSES: dict = {"L": A16G_CODES[:2]}',
+        "fitq2_slots_c6_decode.py": '_LOW_KINDS = ("fq1",)\nC6S_CLASSES = {"L": _LOW_KINDS + ("fq3", "fq2")}',
+        "fitq2_slots_ws_a8.py": 'WS8S_CLASSES = {"L": ("fq1", "fq6")}',
+        "fitq2_slots_ws_a16.py": 'WS16S_CLASSES = {"L": ("fq2",)}',
+    }.items():
+        (w4a16 / name).write_text(text + "\n")
+    assert caps.routed_fitq2_slot_menus(tmp_path) == {
+        ("a8_decode", None): {"L": ([20100], 1), "H": ([20100, 2020], 3)},
+        ("a16_decode", "c6"): {"L": ([20100, 2030, 2020], 7)},
+        ("a16_decode", "generic"): {"L": ([20100, 2020], 3)},
+        ("a8_prefill", None): {"L": ([20100, 1046], 9)},
+        ("a16_prefill", None): {"L": ([2020], 2)},
+    }
+
+    pinned = ROOT / "third_party/sparkinfer"
+    if not caps.supports_routed_fitq2_slots(pinned):
+        pytest.skip("the pinned SparkInfer tree predates the slot kernels of all four paths")
+    menus = caps.routed_fitq2_slot_menus(pinned)
+    from _fitq_aot import FITQ_SLOT_CLASSES
+    # The INT8 decode's menu names the class; every other program has fq5 in class H.
+    assert {name: tuple(menu) for name, (menu, _) in menus["a8_decode", None].items()} == FITQ_SLOT_CLASSES
+    for kernel, classes in menus.items():
+        assert list(classes) == ["L", "M", "H"]
+        assert all(mask.bit_count() == len(set(menu)) for menu, mask in classes.values())
+        assert (1035 in classes["H"][0]) == (kernel[0] != "a8_decode" and kernel[1] != "c6")
+
+
 def _paired_digest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
     digest = hashlib.sha256()
     cases = [
