@@ -28,15 +28,15 @@ harness = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = harness
 _SPEC.loader.exec_module(harness)
 
-# The slot core's pointers after rotation_input_ptr (44 in all) and scalars beside active_m and grid_x (20) (SparkInfer fitq2_slots compile_fitq2_slots).
-_SLOT_POINTERS = ("rotation_gate", "rotation_up",
+# The slot core's 44 pointers and 20 scalars, in call order (SparkInfer compile_fitq2_slots).
+_SLOT_POINTERS = ("rotation_input_ptr", "rotation_gate", "rotation_up",
                   *(f"t{s}_{part}_ptr" for s in range(4)
                     for part in ("w13", "w2", "w13_scales", "w2_scales", "w13_global", "w2_global")),
                   "fc1", "activated", "fc2", "packed_route_indices", "raw_topk_ids", "block_expert_ids",
                   "packed_route_count", "descriptor_map_ptr", "global_to_combined_ptr", "topk_weights_ptr",
                   "fc1_scratch", "fc2_scratch", "workspace", "intermediate_rotations_ptr", "gate_suh_ptr",
                   "up_suh_ptr", "trellis_lut_ptr")
-_SLOT_SCALARS = ("total_experts", *(f"tier{s}_code" for s in range(4)),
+_SLOT_SCALARS = ("total_experts", "active_m", "grid_x", *(f"tier{s}_code" for s in range(4)),
                  *(f"tier{s}_{p}_experts" for p in ("gate", "up", "fc2") for s in range(4)), "route_num_experts")
 _MENUS = {"L": (20050, 20075, 20100, 20125, 20150, 20175, 2020, 10325),
           "M": (20050, 20075, 20100, 20125, 20150, 20175, 2020, 10325, 2030, 10235),
@@ -44,7 +44,22 @@ _MENUS = {"L": (20050, 20075, 20100, 20125, 20150, 20175, 2020, 10325),
 _MASKS = {"L": 0xFF, "M": 0x3FF, "H": 0x3FF | 1 << 10 | 1 << 11 | 1 << 14}
 
 
-def _slot_exporter(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, compute=(12, 0), *, pin_has_slots=True):
+class _SlotCompiled:
+    """A compiled program with these runtime arguments, in this order."""
+
+    def __init__(self, pointers, scalars):
+        self.arguments = [*(f"void *{name}" for name in pointers), *(f"int32_t {name}" for name in scalars)]
+
+    def export_to_c(self, output_dir: str, label: str, prefix: str) -> None:
+        params = ", ".join((f"{prefix}_Kernel_Module_t *module", *self.arguments, "cudaStream_t stream"))
+        (Path(output_dir) / f"{label}.h").write_text(
+            f"typedef struct {{ void *module; }} {prefix}_Kernel_Module_t;\n"
+            f"static inline int32_t cute_dsl_{prefix}_wrapper({params}) {{ return 0; }}\n", encoding="utf-8")
+        (Path(output_dir) / f"{label}.o").write_bytes(f"fake-obj:{label}".encode())
+
+
+def _slot_exporter(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, compute=(12, 0), *, pin_has_slots=True,
+                   pointers=_SLOT_POINTERS):
     tree = harness._make_fake_c6_tree(tmp_path, has_fitq2_routed=True)
     module = harness._setup_exporter(monkeypatch, tree, compute=compute)
     caps = sys.modules["_sparkinfer_capabilities"]
@@ -71,12 +86,11 @@ def _slot_exporter(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, compute=(12,
             abi_version=315, schedule="fused", accum_bits=32, workspace_words=4096, tok_exp_off=64,
             activated_stride_bytes=1024, zero_initialized=True, exclusive_owner=True) if reduce else None
         return SimpleNamespace(
-            compiled=harness._FakeCompiled(
-                extra_ptrs=_SLOT_POINTERS + (("down_svh_ptr", "output_ptr") if reduce else ()),
-                extra_scalars=_SLOT_SCALARS + (("accum_shift",) if reduce else ())),
-            topk_sum=SimpleNamespace(compiled=harness._FakeCompiled(
-                extra_ptrs=("topk_weights", "fc2", "down_svh", "output", "raw_topk_ids", "global_to_combined"),
-                extra_scalars=("weight_num_experts",))),
+            compiled=_SlotCompiled(pointers + (("down_svh_ptr", "output_ptr") if reduce else ()),
+                                   _SLOT_SCALARS + (("accum_shift",) if reduce else ())),
+            topk_sum=SimpleNamespace(compiled=_SlotCompiled(
+                ("fc2_ptr", "output_ptr", "topk_weights_ptr", "route_expert_ids_ptr", "expert_map_ptr", "svh_ptr"),
+                ("weight_num_experts", "route_num_experts", "active_m") + (("accum_shift",) if reduce else ()))),
             trellis_lut=harness._FakeLut(), blocks_per_sm=1, shared_memory_bytes=40960,
             slot_class=cls, slot_count=4, slot_abi_version=1, activations=kwargs["activations"],
             path=("a8_" if a8 else "a16_") + ("prefill" if prefill else "decode"),
@@ -205,6 +219,10 @@ def test_slot_mode_refuses_unknown_classes_orders_prefill_and_old_pins(
     for path, kwargs in (("a8_decode", {}), ("a16_decode", dict(slot_kernel="c6"))):
         with pytest.raises(ValueError, match="SM120 coordinator programs"):
             spark.export_slots(tmp_path / "w", 512, 256, 16, "L", path, **base, **kwargs)
+    # A pin whose programs take their arguments in another order never reaches a package.
+    other, _ = _slot_exporter(monkeypatch, tmp_path / "other", pointers=(*_SLOT_POINTERS[1::-1], *_SLOT_POINTERS[2:]))
+    with pytest.raises(ValueError, match="takes other runtime arguments"):
+        other.export_slots(tmp_path / "v", 512, 256, 16, "H", "a8_decode", **base)
     old, _ = _slot_exporter(monkeypatch, tmp_path / "old", pin_has_slots=False)
     with pytest.raises(ValueError, match="newer SparkInfer pin"):
         old.export_slots(tmp_path / "y", 512, 256, 16, "H", "a8_decode", **base)
