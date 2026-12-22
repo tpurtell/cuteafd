@@ -500,6 +500,13 @@ pub fn prefill_units(probe: &ProbeRef, units: usize) {
     }
 }
 
+/// A prefill step of `rows` rows in all carried this request's prompt.
+pub fn prefill_step(probe: &ProbeRef, rows: usize) {
+    if let Some(probe) = probe {
+        probe.prefill_step(rows);
+    }
+}
+
 /// Records a host row predicting token `position`.
 pub fn host_row(probe: &ProbeRef, position: usize, logits: &[f32]) {
     if let Some(probe) = probe {

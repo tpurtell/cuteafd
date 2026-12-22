@@ -299,7 +299,14 @@ and arms for cleanup. Source worktrees are retained for inspection.
   `--lossless-concurrency N` (default 1) runs the drafts-on cases N at a time,
   then the drafts-off cases N at a time (never together), so the shared draft
   row budget is exercised; the pass records `concurrency` (N, per-wave max
-  in-flight).
+  in-flight). Prompts that arrive together share a prefill step, whose size may
+  change the last bits of a prefill. If a case's two answers already differ in
+  the prefill's own row and the engine reports prefill steps of other sizes for
+  them, the pair is not comparable: its wave runs again, at most twice, and the
+  pass lists what it replaced under `set_aside`. A case that never becomes
+  comparable makes the gate `incomplete`, which fails the row like a mismatch.
+  Every other difference fails at once. Engines that report no step sizes (those
+  with a prefill scheduler of their own) are judged without this exception.
 - `--panels none --client 'ARGV'` runs a client workload (for example
   `bench-agentic-session.py record`) against the live server once the card is
   ready, inside the card's turn and before teardown. It is smoke's precheck

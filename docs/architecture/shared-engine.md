@@ -563,7 +563,8 @@ These are the gates; the tiers and bars are in
 4. **Lossless speculation.** The `spec_lossless_set` panel
    ([cuteafd-bench/src/panels/lossless.rs](../../rust/crates/cuteafd-bench/src/panels/lossless.rs))
    must pass 10/10: identical ids and row hashes with drafts on and off, with
-   no tie tolerance. Families with no supported speculator (`SPECULATOR=off`,
+   no tie tolerance (a pair whose prefills were packed differently is
+   [repeated](../wip-cards.md), never passed). Families with no supported speculator (`SPECULATOR=off`,
    such as `lfm3` and dense Qwen 9B) take the shared no-speculator
    exemption: `cuteafd bench` records baseline `spec_lossless` as `skipped`
    (`no speculator`) and `spec_lossless_set` as `unsupported`
