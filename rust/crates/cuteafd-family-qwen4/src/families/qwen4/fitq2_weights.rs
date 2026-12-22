@@ -771,7 +771,7 @@ pub fn stage_spark_rank_to_device_arenas<'a>(
 }
 
 /// Fail-closed ABI-guarded staging entrypoint:
-/// 1. Verifies the installed C5/C6 FITQ 2.0 program bank (`fitq_srow_bytes == 4`, all 7
+/// 1. Verifies the installed C5/C6 FITQ 2.0 program bank (`fitq_abi == 1`, all 7
 ///    compact-core stage programs, dense `fq6`/`plain8` programs, and RTX/Spark
 ///    `v41_exl3.json` manifests).
 /// 2. Opens `snapshot` via [`CheckpointView::select`] (`CoreView::Original`), validating
@@ -817,7 +817,7 @@ pub fn stage_rtx_rank_with_verified_bank<'a>(
         spark_reply,
         rank_sms,
     )
-    .context("refusing to stage FITQ 2.0 weights without verified C5/C6 (fitq_srow_bytes=4) program bank")?;
+    .context("refusing to stage FITQ 2.0 weights without verified C5/C6 (fitq_abi=1) program bank")?;
     let snap_view = CheckpointView::select(snapshot, CoreView::Original)
         .with_context(|| format!("refusing to stage FITQ 2.0 weights from invalid snapshot {}", snapshot.display()))?;
     plan.verify_binding(&snap_view, catalog, topology, &bank)
@@ -1937,14 +1937,14 @@ mod tests {
         )?;
         let arenas = Qwen4Fitq2RtxDeviceArenas::allocate(device, &full_plan, 1)?;
 
-        // 1. Pre-C5/C6 dense `fitq_srow_bytes = 2` bank -> MUST refuse fail-closed!
+        // 1. Unsupported dense `fitq_abi = 2` bank -> MUST refuse fail-closed!
         let old_dense_bank = tempfile::tempdir()?;
         let old_dense_manifest = install_fitq2_program_bank(
             old_dense_bank.path(),
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            2, // pre-C5/C6 FP16 row scales!
+            2, // unsupported FITQ ABI
             true,
         )?;
         let err = stage_rtx_rank_with_verified_bank(
@@ -1961,21 +1961,21 @@ mod tests {
             1,
         )
         .err()
-        .context("pre-C5/C6 fitq_srow_bytes=2 bank must be refused")?;
+        .context("pre-C5/C6 fitq_abi=2 bank must be refused")?;
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("fitq_srow_bytes=4") && msg.contains("row-scale width"),
+            msg.contains("fitq_abi=1") && msg.contains("fitq_abi mismatch"),
             "unexpected error for pre-C5/C6 dense bank: {msg}"
         );
 
-        // 2. Pre-C5/C6 routed `v41_exl3.json` with `fitq_srow_bytes = 2` -> MUST refuse fail-closed!
+        // 2. Routed `v41_exl3.json` with unsupported `fitq_abi = 2` -> MUST refuse fail-closed!
         let old_routed_bank = tempfile::tempdir()?;
         let old_routed_manifest = install_fitq2_program_bank(
             old_routed_bank.path(),
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let pkg = full_catalog.package_name();
@@ -1985,7 +1985,7 @@ mod tests {
             .join(&pkg)
             .join("tp2-rank0/m128/v41_exl3.json");
         let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&routed_json_path)?)?;
-        doc["fitq_srow_bytes"] = serde_json::json!(2);
+        doc["fitq_abi"] = serde_json::json!(2);
         std::fs::write(&routed_json_path, serde_json::to_vec(&doc)?)?;
         let err = stage_rtx_rank_with_verified_bank(
             device,
@@ -2001,21 +2001,21 @@ mod tests {
             1,
         )
         .err()
-        .context("pre-C5/C6 routed fitq_srow_bytes=2 bank must be refused")?;
+        .context("pre-C5/C6 routed fitq_abi=2 bank must be refused")?;
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("Fitq") && msg.contains("FitqF32"),
+            msg.contains("FitqF32") && msg.contains("fitq_abi"),
             "unexpected error for pre-C5/C6 routed bank: {msg}"
         );
 
-        // 3. Verified `fitq_srow_bytes = 4` bank passes the gate and stages the SAME 40-layer plan cleanly!
+        // 3. Verified `fitq_abi = 1` bank passes the gate and stages the SAME 40-layer plan cleanly!
         let good_bank = tempfile::tempdir()?;
         let good_manifest = install_fitq2_program_bank(
             good_bank.path(),
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let (verified, staged) = stage_rtx_rank_with_verified_bank(
@@ -2070,7 +2070,7 @@ mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
 
@@ -2382,7 +2382,7 @@ mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let valid_plan = Qwen4Fitq2StagingPlan::build(
@@ -3510,7 +3510,7 @@ mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;

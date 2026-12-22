@@ -9,7 +9,7 @@
 //! - Strict batch-invariant decode contract (`decode_rows == 64`, exact-row decode graphs,
 //!   decode capacities `<= 128` strictly A16).
 //! - Installed Spark (`1, 2, 4, 8` Sparks) and RTX (`1, 2` RTX) EXL3 program bank keys +
-//!   `PROGRAMS.json` compact-core stages + dense `fq6` `fitq_srow_bytes=4` programs.
+//!   `PROGRAMS.json` compact-core stages + dense `fq6` `fitq_abi=1` programs.
 //! - Zero `"other"` arena bytes and an **arena/weight-and-workspace lower-bound estimate**
 //!   (quantized core/routed arenas + `Kind::Exact` checkpoint tensors + listed workspaces;
 //!   excludes KV-cache capacity and coordinator serving overhead, which remain gated on
@@ -234,7 +234,7 @@ pub(super) fn validate_execution(
 /// Fail-closed pure-CPU preflight validation and **arena/weight-and-workspace lower-bound
 /// estimate** for Qwen4 MoE native FITQ 2.0: validates `CORE_VIEW`, checkpoint catalog,
 /// Spark/RTX topology (`1/2/4/8` Sparks, `1/2` RTX), `PROGRAMS.json` compact-core + dense
-/// `fq6` (`fitq_srow_bytes=4`) + EXL3 program bank keys, `#31367` + `a8_block_size` prefill
+/// `fq6` (`fitq_abi=1`) + EXL3 program bank keys, `#31367` + `a8_block_size` prefill
 /// policy, zero `"other"` arena bytes, and the RTX/Spark weight-and-workspace lower-bound
 /// budget check (including `Kind::Exact` checkpoint tensors; NOT full physical KV-cache +
 /// coordinator serving admission, which awaits `#1061` and coordinator KV-pool admission).
@@ -331,7 +331,7 @@ pub fn validate_qwen4_fitq2_preflight_estimate(
 }
 
 /// Validated native FITQ 2.0 checkpoint state held on [`super::Opened`], with ZERO
-/// legacy `Exl3Catalog` dependency and verified Option-C / `fitq_srow_bytes == 4` bank.
+/// legacy `Exl3Catalog` dependency and verified Option-C / `fitq_abi == 1` bank.
 #[derive(Debug, Clone)]
 pub struct OpenedFitq2 {
     pub view: CheckpointView,
@@ -566,7 +566,7 @@ impl Fitq2SparkAdmissionPlan {
 /// Sparks (`world = 8, routed_tp = 4, ep_groups = 2`, contiguous `0..128` / `128..256`
 /// global experts at width 128), enforcing `spark == true`, non-positional layer identity,
 /// disjoint global expert coverage, `other_bytes == 0`, strict SM121 non-segment Option-C
-/// `fitq2_routed_layout`, `fitq_srow_bytes == 4`, and exact SM121 `execution_owners`.
+/// `fitq2_routed_layout`, `fitq_abi == 1`, and exact SM121 `execution_owners`.
 pub fn plan_fitq2_spark_admissions(
     view: &CheckpointView,
     catalog: &Qwen4Fitq2Catalog,
@@ -1395,7 +1395,7 @@ pub(super) mod tests {
         let dir = tempfile::tempdir()?;
         write_qwen4_fitq2_snapshot(dir.path(), &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR))?;
         let bank = tempfile::tempdir()?;
-        let manifest = install_fitq2_program_bank(bank.path(), QWEN4_FITQ2_3BPW_PAIR, true, false, 4, true)?;
+        let manifest = install_fitq2_program_bank(bank.path(), QWEN4_FITQ2_3BPW_PAIR, true, false, 1, true)?;
         let mut args = make_args(dir.path(), &manifest, &["--local-experts", "--split-device", "1"])?;
         args.prefill_rows = 2048;
         args.pool_tokens = 32_768;
@@ -1623,7 +1623,7 @@ pub(super) mod tests {
                 *expected_pair,
                 true,
                 *spark_ship_a8,
-                4,
+                1,
                 true,
             )?;
 
@@ -1697,7 +1697,7 @@ pub(super) mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let peers2 = spark_peers(2);
@@ -1816,7 +1816,7 @@ pub(super) mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let pkg = cuteafd_loader_qwen4::families::qwen4::fitq2::package_name(&QWEN4_FITQ2_3BPW_PAIR);
@@ -1841,7 +1841,7 @@ pub(super) mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let m1_path = bad_ep.path().join("exl3").join(&pkg).join("tp8-rank0/m1/v41_exl3.json");
@@ -1871,7 +1871,7 @@ pub(super) mod tests {
             [FITQ_FQ2, FITQ_FQ3],
             true,
             true,
-            4,
+            1,
             true,
         )?;
         let auto_null = make_args(legacy_null_dir.path(), &legacy_manifest, &["--peers", &peers2])?;
@@ -1941,7 +1941,7 @@ pub(super) mod tests {
         let catalog = Qwen4Fitq2Catalog::open(&view)?;
         let kit = tempfile::tempdir()?;
         let manifest = install_fitq2_program_bank(
-            kit.path(), QWEN4_FITQ2_3BPW_PAIR, true, false, 4, true,
+            kit.path(), QWEN4_FITQ2_3BPW_PAIR, true, false, 1, true,
         )?;
         add_int8_decode_programs(&manifest, QWEN4_FITQ2_3BPW_PAIR)?;
         let reply = SparkReplyFormat::Bf16;
@@ -2005,7 +2005,7 @@ pub(super) mod tests {
     }
 
     /// `#930` Part 3: `qwen4::open` on a native FITQ 2.0 checkpoint verifies CLI, catalog,
-    /// Option-C (`fitq2_routed_layout`) + `fitq_srow_bytes == 4` program bank, `#1061` staging
+    /// Option-C (`fitq2_routed_layout`) + `fitq_abi == 1` program bank, `#1061` staging
     /// plan, RTX routed preflight, and `SparkAdmission::plan_fitq2` strictly BEFORE loading
     /// `NativeLibrary`, returning `Opened { experts: None, moe: None, fitq2: Some(_) }` with
     /// ZERO legacy `Exl3Catalog` and a working `embed_source()` backed by `fitq2_exact_checkpoint`.
@@ -2043,7 +2043,7 @@ pub(super) mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let peers8 = spark_peers(8);
@@ -2098,7 +2098,7 @@ pub(super) mod tests {
                 "fq6",
                 true,
                 false,
-                4,
+                1,
                 true,
                 tile_order,
             )?;
@@ -2346,7 +2346,7 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// `#930` Part 3 fail-closed regressions: pre-C5/C6 (`fitq_srow_bytes == 2` / omitted),
+    /// `#930` Part 3 fail-closed regressions: pre-C5/C6 (`fitq_abi == 2` / omitted),
     /// missing Option-C `fitq2_routed_layout`, and mixed tile order fail closed strictly
     /// BEFORE `NativeLibrary::load` or any GPU allocation.
     #[test]
@@ -2365,7 +2365,7 @@ pub(super) mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let rtx_m80 = no_opt_c_rtx
@@ -2390,7 +2390,7 @@ pub(super) mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let sp_m128 = no_opt_c_sp
@@ -2409,14 +2409,14 @@ pub(super) mod tests {
         };
         assert!(err.contains("fitq2_routed_layout"), "unexpected error: {err}");
 
-        // 3. Omitted `fitq_srow_bytes` (pre-C5/C6 routed manifest) fails closed.
+        // 3. Omitted `fitq_abi` (pre-C5/C6 routed manifest) fails closed.
         let omitted_srow = tempfile::tempdir()?;
         let manifest_srow = install_fitq2_program_bank(
             omitted_srow.path(),
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let rtx_m128 = omitted_srow
@@ -2425,14 +2425,14 @@ pub(super) mod tests {
             .join(&pkg)
             .join("rtx-tp1/m128/v41_exl3.json");
         let mut srow_doc: serde_json::Value = serde_json::from_slice(&fs::read(&rtx_m128)?)?;
-        srow_doc.as_object_mut().unwrap().remove("fitq_srow_bytes");
+        srow_doc.as_object_mut().unwrap().remove("fitq_abi");
         fs::write(&rtx_m128, serde_json::to_vec(&srow_doc)?)?;
         let args_srow = make_args(snap_dir.path(), &manifest_srow, &["--local-experts"])?;
         let err = match crate::families::qwen4::open(&args_srow) {
-            Ok(_) => anyhow::bail!("omitted fitq_srow_bytes must fail closed"),
+            Ok(_) => anyhow::bail!("omitted fitq_abi must fail closed"),
             Err(e) => format!("{e:#}"),
         };
-        assert!(err.contains("FitqF32") || err.contains("fitq_srow_bytes"), "unexpected error: {err}");
+        assert!(err.contains("FitqF32") || err.contains("fitq_abi"), "unexpected error: {err}");
 
         // 4. Mixed tile orders across manifests (`option_c_n64_major` vs `option_c_input_major`) fail closed.
         let mixed_bank = tempfile::tempdir()?;
@@ -2441,7 +2441,7 @@ pub(super) mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let rtx_m80_mix = mixed_bank
@@ -2467,7 +2467,7 @@ pub(super) mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let seg_rows = cuteafd_core::spark_executions::SEGMENT_MAX_ROWS;
@@ -2495,7 +2495,7 @@ pub(super) mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let rtx_m80_ra = ra_bank
@@ -2540,7 +2540,7 @@ pub(super) mod tests {
                 QWEN4_FITQ2_3BPW_PAIR,
                 true,
                 false,
-                4,
+                1,
                 true,
             )?;
             let target = cc_bank.path().join("exl3").join(&pkg).join(rel_path);
@@ -2573,7 +2573,7 @@ pub(super) mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let cfg = Qwen4Config::read(snap_dir.path())?;
@@ -2662,7 +2662,7 @@ pub(super) mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let peers2 = spark_peers(2);
@@ -2723,7 +2723,7 @@ pub(super) mod tests {
             [FITQ_FQ2, FITQ_FQ3],
             true,
             true,
-            4,
+            1,
             true,
         )?;
         let pkg = cuteafd_loader_qwen4::families::qwen4::fitq2::package_name(&[FITQ_FQ2, FITQ_FQ3]);
@@ -2761,7 +2761,7 @@ pub(super) mod tests {
         )?;
         let peers2 = spark_peers(2);
 
-        // 1. Pre-C5/C6 dense `fitq_srow_bytes = 2` bank must fail in `verify_program_bank`
+        // 1. Unsupported dense `fitq_abi = 2` bank must fail in `verify_program_bank`
         //    BEFORE reaching the live C5/C6 executor gate.
         let old_dense_bank = tempfile::tempdir()?;
         let old_dense_manifest = install_fitq2_program_bank(
@@ -2778,18 +2778,18 @@ pub(super) mod tests {
             Err(e) => format!("{e:#}"),
         };
         assert!(
-            err.contains("row-scale width") && !err.contains("program-bank checks passed"),
+            err.contains("fitq_abi mismatch") && !err.contains("program-bank checks passed"),
             "expected pre-C5/C6 dense bank refusal, got: {err}"
         );
 
-        // 2. Pre-C5/C6 routed `v41_exl3.json` with `fitq_srow_bytes = 2` must fail closed.
+        // 2. Routed `v41_exl3.json` with unsupported `fitq_abi = 2` must fail closed.
         let old_routed_bank = tempfile::tempdir()?;
         let old_routed_manifest = install_fitq2_program_bank(
             old_routed_bank.path(),
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let pkg = cuteafd_loader_qwen4::families::qwen4::fitq2::package_name(&QWEN4_FITQ2_3BPW_PAIR);
@@ -2799,7 +2799,7 @@ pub(super) mod tests {
             .join(&pkg)
             .join("tp2-rank0/m128/v41_exl3.json");
         let mut doc: serde_json::Value = serde_json::from_slice(&fs::read(&routed_path)?)?;
-        doc["fitq_srow_bytes"] = serde_json::json!(2);
+        doc["fitq_abi"] = serde_json::json!(2);
         fs::write(&routed_path, serde_json::to_vec(&doc)?)?;
         let args_old_routed = make_args(snap_dir.path(), &old_routed_manifest, &["--peers", &peers2])?;
         let err = match crate::families::qwen4::open(&args_old_routed) {
@@ -2834,7 +2834,7 @@ pub(super) mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let cfg = Qwen4Config::read(snap_dir.path())?;
@@ -3123,7 +3123,7 @@ pub(super) mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let cfg = Qwen4Config::read(snap_dir.path())?;
@@ -3512,7 +3512,7 @@ pub(super) mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let pkg = cuteafd_loader_qwen4::families::qwen4::fitq2::package_name(&QWEN4_FITQ2_3BPW_PAIR);
@@ -3591,7 +3591,7 @@ pub(super) mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let local_pkg_root = local_bank_dir.path().join("exl3").join(&pkg);
@@ -3653,7 +3653,7 @@ pub(super) mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let native_lib = bank_dir.path().join("libcuteafd_native.so");
@@ -4095,7 +4095,7 @@ pub(super) mod tests {
                 *bank_pair,
                 true,
                 false,
-                4,
+                1,
                 true,
             )?;
 
@@ -4283,7 +4283,7 @@ pub(super) mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let native_lib = bank_dir.path().join("libcuteafd_native.so");
@@ -4835,7 +4835,7 @@ pub(super) mod tests {
                 bank_pair,
                 true,
                 false,
-                4,
+                1,
                 true,
             )?;
             let native_lib = bank_dir.path().join("libcuteafd_native.so");

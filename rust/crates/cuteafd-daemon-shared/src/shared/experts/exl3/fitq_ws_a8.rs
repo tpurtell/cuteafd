@@ -182,11 +182,11 @@ pub(super) fn check_tiers(bits: &[usize]) -> Result<()> {
 /// Read the same rows as the native FC2 pointer. An empty tier retains up to a
 /// 16-byte addressable pad, which contains no scales and need not be initialized.
 pub(super) fn w2_rows<'a>(bits: usize, spec: &cuteafd_loader_placement::V41Exl3ResidentBuffer,
-    raw: &'a [u8], rows: usize, hidden: usize, stride: usize) -> Result<(&'a [u8], Option<f32>)> {
+    raw: &'a [u8], rows: usize, hidden: usize) -> Result<(&'a [u8], Option<f32>)> {
     super::execution::fitq_q_unit_header(bits, spec)?;
     ensure!(raw.len() == spec.bytes, "FITQ WS A8 row-scale read differs from residency");
-    ensure!(hidden > 0 && stride > 0, "FITQ WS A8 FC2 row-scale geometry must be positive");
-    let bytes = rows.checked_mul(hidden).and_then(|n| n.checked_mul(stride))
+    ensure!(hidden > 0, "FITQ WS A8 FC2 row-scale geometry must be positive");
+    let bytes = rows.checked_mul(hidden).and_then(|n| n.checked_mul(4))
         .ok_or_else(|| anyhow::anyhow!("FITQ FC2 row-scale extent overflow"))?;
     if fitq_srow_header_bytes(bits) == 0 {
         ensure!(
@@ -214,7 +214,7 @@ fn f16_magnitude(bits: u16) -> Option<f32> {
     }
 }
 
-pub(super) trait Scale: Copy {
+trait Scale: Copy {
     fn magnitude(self) -> Option<f32>;
 }
 
@@ -241,12 +241,12 @@ fn block_maxima(table: &[impl Scale], hidden: usize, what: &str, empty: bool) ->
 /// Host copies of one resident layer's FC2 scale tables, as bound to the kernel: the two tiers of a paired
 /// program (`N = 2`), or the [`SLOTS`] slots of the FITQ 2.0 slot ABI (#1053), absent slots with code
 /// [`ABSENT_CODE`], no unit factor and an empty table.
-pub(super) struct ScaleTables<'s, T, const N: usize = 2> {
+pub(super) struct ScaleTables<'s, const N: usize = 2> {
     pub hidden: usize,
     pub bits: [usize; N],
     pub q_factors: [Option<f32>; N],
     /// Each tier's (slot's) native `fitq_srow` FC2 table, `[fc2_experts, hidden]`.
-    pub w2_srow: [&'s [T]; N],
+    pub w2_srow: [&'s [f32]; N],
     /// F16 `down_svh`, `[svh_rows, hidden]`.
     pub down_svh: &'s [u16],
     /// The resident descriptor map's words.
@@ -263,7 +263,7 @@ pub(super) const ABSENT_CODE: usize = 0;
 
 /// `B_eff = max_t(C_t * u_t * B_w2_t)`, the block-coupled FC2 weight-scale envelope
 /// (`compute_fitq_w2_scale_bound` with `broadcast_svh=False` and a descriptor map).
-pub(super) fn effective_w2_bound(tables: &ScaleTables<'_, impl Scale>) -> Result<f64> {
+pub(super) fn effective_w2_bound(tables: &ScaleTables<'_>) -> Result<f64> {
     check_tiers(&tables.bits)?;
     let magnitudes = [Some(code_max_magnitude(tables.bits[0], tables.q_factors[0])?),
         Some(code_max_magnitude(tables.bits[1], tables.q_factors[1])?)];
@@ -274,7 +274,7 @@ pub(super) fn effective_w2_bound(tables: &ScaleTables<'_, impl Scale>) -> Result
 /// slots of distinct codes first, each with its own code magnitude and FC2 table, then absent slots. A maximum over
 /// the experts the descriptor maps to each slot: independent of slot order, and equal to the paired bound of the same
 /// experts for `k <= 2`.
-pub(super) fn effective_w2_bound_slots(tables: &ScaleTables<'_, impl Scale, SLOTS>) -> Result<f64> {
+pub(super) fn effective_w2_bound_slots(tables: &ScaleTables<'_, SLOTS>) -> Result<f64> {
     let k = tables.bits.iter().take_while(|&&bits| bits != ABSENT_CODE).count();
     ensure!(k >= 1, "FITQ WS A8 slot ABI binds at least one resident slot");
     let mut magnitudes = [None; SLOTS];
@@ -292,7 +292,7 @@ pub(super) fn effective_w2_bound_slots(tables: &ScaleTables<'_, impl Scale, SLOT
 }
 
 /// The envelope over the tiers (slots) with a magnitude; a `None` tier must have no routed FC2 expert.
-fn bound_of<const N: usize>(tables: &ScaleTables<'_, impl Scale, N>, magnitudes: [Option<f64>; N]) -> Result<f64> {
+fn bound_of<const N: usize>(tables: &ScaleTables<'_, N>, magnitudes: [Option<f64>; N]) -> Result<f64> {
     let hidden = tables.hidden;
     ensure!(hidden > 0 && hidden % 128 == 0, "FITQ WS A8 hidden {hidden} is not a multiple of 128");
     let units = hidden / 128;
@@ -392,13 +392,16 @@ mod tests {
         let decode = |tier: usize, block: &[u8]| -> Result<_> {
             let key = bits[tier];
             let spec = V41Exl3ResidentBuffer {
-                name: format!("tier{tier}_w2_srow"), bytes: FITQ_Q_SROW_HEADER_BYTES + 256,
+                name: format!("tier{tier}_w2_srow"), bytes: FITQ_Q_SROW_HEADER_BYTES + 512,
                 initial_words: vec![0, 0, 0, fitq_fixed_factor(key).unwrap() as i32],
             };
             let mut raw: Vec<_> = spec.initial_words.iter().flat_map(|word| word.to_le_bytes()).collect();
-            raw.extend_from_slice(&block[..256]);
-            let (rows, unit) = w2_rows(key, &spec, &raw, 1, 128, 2)?;
-            Ok((halves(rows), unit))
+            // The recorded reference stores magnitudes as halves. Exercise the FP32 device layout.
+            for value in halves(&block[..256]) {
+                raw.extend_from_slice(&f16_magnitude(value).unwrap().to_le_bytes());
+            }
+            let (rows, unit) = w2_rows(key, &spec, &raw, 1, 128)?;
+            Ok((rows.chunks_exact(4).map(|word| f32::from_le_bytes(word.try_into().unwrap())).collect::<Vec<_>>(), unit))
         };
         for (blocks, expected) in [([high, low], 45.0 * 0.5 * f64::from(f32::from_bits(0x3e05_617a))),
                                    ([low, high], 42.0 * 0.5 * f64::from(f32::from_bits(0x3e14_f4b8)))] {
@@ -426,8 +429,8 @@ mod tests {
                 let spec = V41Exl3ResidentBuffer { name: format!("tier{tier}_w2_srow"), bytes: 32,
                     initial_words: vec![0, 0, 0, fitq_fixed_factor(key).unwrap() as i32] };
                 let mut raw: Vec<_> = spec.initial_words.iter().flat_map(|word| word.to_le_bytes()).collect();
-                raw.resize(32, 0xff); // A NaN if the unused addressable pad is read as F16.
-                let (empty, unit) = w2_rows(key, &spec, &raw, 0, 128, 2)?;
+                raw.resize(32, 0xff); // A NaN if the unused addressable pad is read as F32.
+                let (empty, unit) = w2_rows(key, &spec, &raw, 0, 128)?;
                 assert!(empty.is_empty());
                 assert_eq!(unit, Some(factor));
                 let expected = centres[tier] * f64::from(factor);
@@ -435,10 +438,10 @@ mod tests {
                 for invalid in [None, Some(0.0), Some(-factor), Some(f32::INFINITY), Some(f32::NAN)] {
                     assert!(code_max_magnitude(key, invalid).is_err());
                 }
-                assert!(w2_rows(key, &spec, &raw, 1, 128, 2).is_err());
-                assert!(w2_rows(key, &spec, &raw[..15], 0, 128, 2).is_err());
+                assert!(w2_rows(key, &spec, &raw, 1, 128).is_err());
+                assert!(w2_rows(key, &spec, &raw[..15], 0, 128).is_err());
                 raw[12] ^= 1;
-                assert!(w2_rows(key, &spec, &raw, 0, 128, 2).is_err());
+                assert!(w2_rows(key, &spec, &raw, 0, 128).is_err());
             }
         }
         Ok(())
@@ -572,16 +575,16 @@ mod tests {
         let hidden = 256;
         // Two combined experts per tier (T = 4); tier1's second expert is the outlier
         // in block 1, but only paired with a small svh block.
-        let mut srow0 = vec![f16(0.5); 2 * hidden];
-        let mut srow1 = vec![f16(0.25); 2 * hidden];
-        srow1[hidden + 200] = f16(-8.0);
-        srow0[3] = f16(1.0);
+        let mut srow0 = vec![0.5; 2 * hidden];
+        let mut srow1 = vec![0.25; 2 * hidden];
+        srow1[hidden + 200] = -8.0;
+        srow0[3] = 1.0;
         let mut svh = vec![f16(1.0); 4 * hidden];
         for value in &mut svh[3 * hidden + 128..4 * hidden] { *value = f16(0.125); }
         // Row 2 = FC2 descriptors: tier << 9 | local; -1 is an absent route.
         let mut descriptor = vec![0i32; 3 * 4];
         descriptor[8..12].copy_from_slice(&[0, 1, 1 << 9, (1 << 9) | 1]);
-        let bound = |srow0: &[u16], descriptor: &[i32]| effective_w2_bound(&ScaleTables { hidden, q_factors: [None; 2], bits: [4, FITQ_Q4K6],
+        let bound = |srow0: &[f32], descriptor: &[i32]| effective_w2_bound(&ScaleTables { hidden, q_factors: [None; 2], bits: [4, FITQ_Q4K6],
             w2_srow: [srow0, &srow1], down_svh: &svh, descriptor, total_experts: 4, descriptor_bits: 9 });
         let c4 = 57.0 * f64::from(f32::from_bits(0x3D76_2ACF));
         let c6 = 120.0 * f64::from(f32::from_bits(0x3d11_6618));
@@ -591,7 +594,7 @@ mod tests {
         descriptor[8] = -1;
         assert_eq!(bound(&srow0, &descriptor).unwrap(), (c4 * 0.5).max(c6 * 1.0));
         let mut nan = srow0.clone();
-        nan[0] = 0x7e00;
+        nan[0] = f32::NAN;
         assert!(bound(&nan, &descriptor).is_err());
         // A layer with every FC2 expert in tier1 has an empty tier0 table: that tier is skipped.
         descriptor[8..10].copy_from_slice(&[-1, -1]);
@@ -749,7 +752,7 @@ mod tests {
                     raw.extend_from_slice(&val.to_le_bytes());
                 }
             }
-            let (slice, factor) = w2_rows(key, &spec, &raw, rows, hidden, 4)?;
+            let (slice, factor) = w2_rows(key, &spec, &raw, rows, hidden)?;
             let values: Vec<f32> = slice
                 .chunks_exact(4)
                 .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -833,7 +836,8 @@ mod tests {
         // 16-byte FITQ 2.0 addressable pads when `rows == 0`, return exact payload when `rows > 0`,
         // and refuse every mismatched length, residency mismatch, overflow, or zero geometry.
         for bits in [4usize, FITQ_Q4K6] {
-            for stride in [2usize, 4] {
+            {
+                let stride = 4;
                 // FITQ 2.0 empty tier: 16-byte addressable pad filled with 0xff (NaN if read).
                 let pad_spec = V41Exl3ResidentBuffer {
                     name: "tier1_w2_srow".into(),
@@ -841,7 +845,7 @@ mod tests {
                     initial_words: vec![],
                 };
                 let pad_raw = vec![0xffu8; 16];
-                let (rows_slice, factor) = w2_rows(bits, &pad_spec, &pad_raw, 0, hidden, stride)?;
+                let (rows_slice, factor) = w2_rows(bits, &pad_spec, &pad_raw, 0, hidden)?;
                 assert!(rows_slice.is_empty());
                 assert!(factor.is_none());
 
@@ -851,7 +855,7 @@ mod tests {
                     bytes: 0,
                     initial_words: vec![],
                 };
-                let (rows_slice, factor) = w2_rows(bits, &zero_spec, &[], 0, hidden, stride)?;
+                let (rows_slice, factor) = w2_rows(bits, &zero_spec, &[], 0, hidden)?;
                 assert!(rows_slice.is_empty());
                 assert!(factor.is_none());
 
@@ -864,7 +868,7 @@ mod tests {
                 };
                 let valid_raw: Vec<u8> = (0..payload_bytes).map(|i| (i & 0xff) as u8).collect();
                 let (rows_slice, factor) =
-                    w2_rows(bits, &valid_spec, &valid_raw, 2, hidden, stride)?;
+                    w2_rows(bits, &valid_spec, &valid_raw, 2, hidden)?;
                 assert_eq!(rows_slice, valid_raw.as_slice());
                 assert!(factor.is_none());
 
@@ -876,18 +880,17 @@ mod tests {
                         initial_words: vec![],
                     };
                     assert!(
-                        w2_rows(bits, &bad_spec, &vec![0u8; bad_empty_len], 0, hidden, stride)
+                        w2_rows(bits, &bad_spec, &vec![0u8; bad_empty_len], 0, hidden)
                             .is_err(),
                         "bits={bits} stride={stride} bad_empty_len={bad_empty_len}"
                     );
                 }
-                assert!(w2_rows(bits, &pad_spec, &pad_raw, 1, hidden, stride).is_err());
-                assert!(w2_rows(bits, &pad_spec, &pad_raw[..15], 0, hidden, stride).is_err());
-                assert!(w2_rows(bits, &valid_spec, &valid_raw, 1, hidden, stride).is_err());
-                assert!(w2_rows(bits, &valid_spec, &valid_raw, 3, hidden, stride).is_err());
-                assert!(w2_rows(bits, &valid_spec, &valid_raw, usize::MAX, hidden, stride).is_err());
-                assert!(w2_rows(bits, &pad_spec, &pad_raw, 0, 0, stride).is_err());
-                assert!(w2_rows(bits, &pad_spec, &pad_raw, 0, hidden, 0).is_err());
+                assert!(w2_rows(bits, &pad_spec, &pad_raw, 1, hidden).is_err());
+                assert!(w2_rows(bits, &pad_spec, &pad_raw[..15], 0, hidden).is_err());
+                assert!(w2_rows(bits, &valid_spec, &valid_raw, 1, hidden).is_err());
+                assert!(w2_rows(bits, &valid_spec, &valid_raw, 3, hidden).is_err());
+                assert!(w2_rows(bits, &valid_spec, &valid_raw, usize::MAX, hidden).is_err());
+                assert!(w2_rows(bits, &pad_spec, &pad_raw, 0, 0).is_err());
             }
         }
 
@@ -901,7 +904,8 @@ mod tests {
             .iter()
             .flat_map(|w| w.to_le_bytes())
             .collect();
-        for stride in [2usize, 4] {
+        {
+            let stride = 4;
             let empty_spec = V41Exl3ResidentBuffer {
                 name: "tier0_w2_srow".into(),
                 bytes: FITQ_Q_SROW_HEADER_BYTES + 16,
@@ -909,7 +913,7 @@ mod tests {
             };
             let mut empty_raw = q_header_bytes.clone();
             empty_raw.extend_from_slice(&[0xffu8; 16]);
-            let (rows_slice, factor) = w2_rows(q_bits, &empty_spec, &empty_raw, 0, hidden, stride)?;
+            let (rows_slice, factor) = w2_rows(q_bits, &empty_spec, &empty_raw, 0, hidden)?;
             assert!(rows_slice.is_empty());
             assert_eq!(factor, Some(q_factor));
 
@@ -922,7 +926,7 @@ mod tests {
             let mut valid_raw = q_header_bytes.clone();
             let payload: Vec<u8> = (0..payload_bytes).map(|i| (i & 0xff) as u8).collect();
             valid_raw.extend_from_slice(&payload);
-            let (rows_slice, factor) = w2_rows(q_bits, &valid_spec, &valid_raw, 2, hidden, stride)?;
+            let (rows_slice, factor) = w2_rows(q_bits, &valid_spec, &valid_raw, 2, hidden)?;
             assert_eq!(rows_slice, payload.as_slice());
             assert_eq!(factor, Some(q_factor));
 
@@ -935,15 +939,14 @@ mod tests {
                 let mut bad_raw = q_header_bytes.clone();
                 bad_raw.resize(bad_spec.bytes, 0);
                 assert!(
-                    w2_rows(q_bits, &bad_spec, &bad_raw, 0, hidden, stride).is_err(),
+                    w2_rows(q_bits, &bad_spec, &bad_raw, 0, hidden).is_err(),
                     "q_bits={q_bits} stride={stride} bad_payload_len={bad_payload_len}"
                 );
             }
-            assert!(w2_rows(q_bits, &empty_spec, &empty_raw, 1, hidden, stride).is_err());
-            assert!(w2_rows(q_bits, &valid_spec, &valid_raw, 1, hidden, stride).is_err());
-            assert!(w2_rows(q_bits, &valid_spec, &valid_raw, usize::MAX, hidden, stride).is_err());
-            assert!(w2_rows(q_bits, &empty_spec, &empty_raw, 0, 0, stride).is_err());
-            assert!(w2_rows(q_bits, &empty_spec, &empty_raw, 0, hidden, 0).is_err());
+            assert!(w2_rows(q_bits, &empty_spec, &empty_raw, 1, hidden).is_err());
+            assert!(w2_rows(q_bits, &valid_spec, &valid_raw, 1, hidden).is_err());
+            assert!(w2_rows(q_bits, &valid_spec, &valid_raw, usize::MAX, hidden).is_err());
+            assert!(w2_rows(q_bits, &empty_spec, &empty_raw, 0, 0).is_err());
         }
 
         // `block_maxima` accepts empty `&[]` only when `empty == true`.
@@ -978,7 +981,7 @@ mod tests {
         for &val in &t0_scales {
             t0_raw.extend_from_slice(&val.to_le_bytes());
         }
-        let (t0_bytes, t0_factor) = w2_rows(bits[0], &t0_spec, &t0_raw, experts, hidden, 4)?;
+        let (t0_bytes, t0_factor) = w2_rows(bits[0], &t0_spec, &t0_raw, experts, hidden)?;
         let t0_vals: Vec<f32> = t0_bytes
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -991,7 +994,7 @@ mod tests {
             initial_words: vec![],
         };
         let t1_raw = vec![0xffu8; 16];
-        let (t1_bytes, t1_factor) = w2_rows(bits[1], &t1_spec, &t1_raw, 0, hidden, 4)?;
+        let (t1_bytes, t1_factor) = w2_rows(bits[1], &t1_spec, &t1_raw, 0, hidden)?;
         assert!(t1_bytes.is_empty());
         assert!(t1_factor.is_none());
         let t1_vals: Vec<f32> = t1_bytes

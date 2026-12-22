@@ -565,7 +565,7 @@ mod fitq_a8_tests {
                     "abi_version": 1, "input_features": k, "output_features": n, "bits": 6,
                     "codebook": "fitq_q4k6", "sharded_side": side, "rotation_count": 1,
                     "max_rows": 4096, "split_k_blocks": 8, "splits": k.div_ceil(1024),
-                    "input_dtype": "bf16", "ctas_per_sm": 4, "fitq_srow_bytes": 4
+                    "input_dtype": "bf16", "ctas_per_sm": 4, "fitq_abi": 1
                 }
             }));
             tags.push(b'C');
@@ -599,7 +599,7 @@ mod fitq_a8_tests {
                         "codebook": "fitq_q4k6", "sharded_side": side, "rotation_count": 1,
                         "activation_precision": "int8_k128", "fused_h128_ingress": true,
                         "max_rows": 4096, "exact_row_cap": 4096,
-                        "input_dtype": "bf16", "ctas_per_sm": 4, "fitq_srow_bytes": 4
+                        "input_dtype": "bf16", "ctas_per_sm": 4, "fitq_abi": 1
                     }
                 }));
                 tags.push(b'A');
@@ -610,7 +610,7 @@ mod fitq_a8_tests {
             "families": {
                 "dense_trellis_k6": {
                     "abi_version": 1,
-                    "fitq_srow_bytes": 4,
+                    "fitq_abi": 1,
                     "row_policies": policies,
                 }
             },

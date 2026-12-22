@@ -642,10 +642,11 @@ mod tests {
 
     #[test]
     fn fitq_dense_layout_charges_the_exact_tile_and_native_row_extent() -> Result<()> {
-        use cuteafd_loader_io::Exl3Codebook::{Fitq, FitqF32};
+        use cuteafd_loader_io::Exl3Codebook::FitqF32;
         for (bits, words, selector) in [(4, 64, 4), (10345, 72, 10345), (1035, 80, 1035),
                                         (10355, 88, 10355), (1046, 96, 6), (8, 128, 8)] {
-            for (codebook, row_bytes) in [(Fitq, 2), (FitqF32, 4)] {
+            {
+                let (codebook, row_bytes) = (FitqF32, 4);
                 let mut p = projection(256, 256, CoreSplit::Whole);
                 p.bits = bits;
                 p.codebook = codebook;

@@ -323,7 +323,7 @@ impl SparkAdmission {
     /// - `residency_for_fitq2_layer` + `Fitq2RankPlan` exact rank-wide arena layout
     ///   (`other_bytes == 0`).
     /// - `Exl3Execution::validate_fitq2_manifest` (`codebook == "fitq"`,
-    ///   `fitq_srow_bytes == 4`, Option-C `fitq2_routed_layout` matching `tile_order`,
+    ///   `fitq_abi == 1`, Option-C `fitq2_routed_layout` matching `tile_order`,
     ///   exact geometry/capacity/TP, and Spark output precision) and
     ///   `Exl3Execution::validate_planned_residencies` on every required capacity.
     /// - Exact SM121 Spark execution workspace pricing (`execution_owners`) and
@@ -1733,7 +1733,7 @@ pub mod fitq2_fixture {
         let layout_val = layout_override.unwrap_or(Some(
             crate::shared::experts::exl3::fitq2::routed_layout_name(tile_order),
         ));
-        let srow_val = srow_override.unwrap_or(Some(4));
+        let srow_val = srow_override.unwrap_or(Some(1));
         for &cap in capacities {
             let dir = root.join(format!("m{cap}"));
             std::fs::create_dir_all(&dir)?;
@@ -1778,7 +1778,7 @@ pub mod fitq2_fixture {
                 doc["fitq2_routed_layout"] = serde_json::json!(tag);
             }
             if let Some(srow) = srow_val {
-                doc["fitq_srow_bytes"] = serde_json::json!(srow);
+                doc["fitq_abi"] = serde_json::json!(srow);
             }
             std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec_pretty(&doc)?)?;
         }
@@ -4209,7 +4209,7 @@ mod tests {
             .map(|e| format!("{e:#}"))
             .expect("mismatched layout must fail");
         assert!(wrong_order.contains("Option-C"), "{wrong_order}");
-        // fitq_srow_bytes == 2 and omitted -> fail closed.
+        // fitq_abi == 2 and omitted -> fail closed.
         assert!(run_with_pkg(None, Some(Some(2)), "bf16", Policy::Exact).is_err());
         assert!(run_with_pkg(None, Some(None), "bf16", Policy::Exact).is_err());
         // FP32 output package on BF16 Spark family -> fail closed.

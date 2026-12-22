@@ -251,7 +251,7 @@ impl V41Exl3Residency {
 
 /// Checks the source bytes of one EXL3 load in `staging[..source]`, then zero-pads a compact load up to `padded`.
 /// FITQ input signs (`.suh`) are checked as read, before the padding: FITQ stores no input-channel scales, so each
-/// is exactly +-1. FITQ row scales (`.fitq_srow`) are validated at their declared precision (F16 or F32), and every
+/// is exactly +-1. FITQ row scales (`.fitq_srow`) are validated as FP32, and every
 /// rotation sign record must be finite F16. Returns `padded`.
 pub fn finish_exl3_load(codebook: cuteafd_loader_io::Exl3Codebook, tensor: &str, staging: &mut [u8], source: usize,
     padded: usize) -> Result<usize> {
@@ -899,12 +899,12 @@ pub(super) mod tests {
         let tensor = "model.layers.0.mlp.experts.0.gate_proj.suh";
         // Valid signs, padded with zeros up to the admitted width.
         let mut staging = half(&signs, 16);
-        assert_eq!(finish_exl3_load(Exl3Codebook::Fitq, tensor, &mut staging, 8, 16).unwrap(), 16);
+        assert_eq!(finish_exl3_load(Exl3Codebook::FitqF32, tensor, &mut staging, 8, 16).unwrap(), 16);
         assert_eq!(staging, half(&signs, 8).into_iter().chain([0; 8]).collect::<Vec<_>>());
         // An input-channel scale (2.0, or a finite 0.5) refuses the load.
         for bad in [0x4000u16, 0x3800] {
             let mut staging = half(&[0x3c00, bad, 0x3c00, 0xbc00], 16);
-            let error = finish_exl3_load(Exl3Codebook::Fitq, tensor, &mut staging, 8, 16).unwrap_err().to_string();
+            let error = finish_exl3_load(Exl3Codebook::FitqF32, tensor, &mut staging, 8, 16).unwrap_err().to_string();
             assert!(error.contains("gate_proj.suh[1]") && error.contains("not +-1"), "{error}");
         }
         // Other codebooks store real input scales; other FITQ tensors are not signs.
@@ -912,8 +912,8 @@ pub(super) mod tests {
             let mut staging = half(&[0x4000, 0x3800, 0x3c00, 0xbc00], 8);
             assert_eq!(finish_exl3_load(codebook, tensor, &mut staging, 8, 8).unwrap(), 8);
         }
-        let mut staging = half(&[0x4000, 0x3800], 4);
-        finish_exl3_load(Exl3Codebook::Fitq, "model.layers.0.mlp.experts.0.gate_proj.fitq_srow", &mut staging, 4, 4).unwrap();
+        let mut staging = 0.5f32.to_le_bytes();
+        finish_exl3_load(Exl3Codebook::FitqF32, "model.layers.0.mlp.experts.0.gate_proj.fitq_srow", &mut staging, 4, 4).unwrap();
         // Still refused: a source longer than the admitted load and a non-finite rotation.
         assert!(finish_exl3_load(Exl3Codebook::Mcg, tensor, &mut half(&signs, 16), 10, 8).is_err());
         assert!(finish_exl3_load(Exl3Codebook::Mcg, tensor, &mut half(&[0x7c00], 2), 2, 2).is_err());
@@ -1419,8 +1419,8 @@ pub(super) mod tests {
     /// `fixture_geometry` as MC-FITQ: same projections and bits, FITQ codebook.
     fn fitq_fixture(tiers: &[usize], hidden: usize, intermediate: usize, experts: usize) -> V41Exl3Manifest {
         let mut manifest = fixture_geometry(tiers, hidden, intermediate, experts);
-        manifest.codebook = cuteafd_loader_io::Exl3Codebook::Fitq;
-        for projection in manifest.projections.values_mut() { projection.codebook = cuteafd_loader_io::Exl3Codebook::Fitq; }
+        manifest.codebook = cuteafd_loader_io::Exl3Codebook::FitqF32;
+        for projection in manifest.projections.values_mut() { projection.codebook = cuteafd_loader_io::Exl3Codebook::FitqF32; }
         manifest.decoder_tiers = crate::families::deepseek_v41::v41_exl3::decoder_family(&manifest.projections).unwrap();
         manifest
     }
@@ -1438,7 +1438,7 @@ pub(super) mod tests {
     #[test]
     fn fitq_explicit_pairs_preserve_order_for_uniform_and_mixed_layers() -> Result<()> {
         use crate::families::deepseek_v41::v41_exl3::decoder_family_preferring;
-        use cuteafd_loader_io::Exl3Codebook::{Fitq, FitqF32};
+        use cuteafd_loader_io::Exl3Codebook::FitqF32;
         for pair in cuteafd_ffi::FITQ_ROUTED_PAIRS {
             for occupied in [&pair[..], &pair[..1], &pair[1..]] {
                 let mut manifest = fixture_geometry(occupied, 4096, 2048, 8);
@@ -1452,7 +1452,7 @@ pub(super) mod tests {
                     assert_eq!(decoder_family_preferring(&manifest.projections, &[])?, *pair);
                     assert_eq!(cuteafd_loader_io::formats::exl3_storage::tier_tag(pair), "fq2fq3");
                 }
-                manifest.projections.values_mut().next().unwrap().codebook = Fitq;
+                manifest.projections.values_mut().next().unwrap().codebook = cuteafd_loader_io::Exl3Codebook::Mul1;
                 assert!(decoder_family_preferring(&manifest.projections, pair).is_err());
             }
         }
@@ -1466,15 +1466,15 @@ pub(super) mod tests {
             fitq_fixed_factor, fitq_srow_header_bytes, FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5,
             FITQ_Q3K2P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q4K6,
         };
-        use cuteafd_loader_io::Exl3Codebook::{Fitq, FitqF32};
-        // Established uniform codes accept both FP16 and FP32 row scales.
+        use cuteafd_loader_io::Exl3Codebook::FitqF32;
         for (code, expected) in [
             (FITQ_FQ2, [FITQ_FQ2, FITQ_FQ3]),
             (FITQ_FQ3, [FITQ_FQ2, FITQ_FQ3]),
             (4, [4, FITQ_Q4K6]),
             (FITQ_Q4K6, [4, FITQ_Q4K6]),
         ] {
-            for book in [Fitq, FitqF32] {
+            {
+                let book = FitqF32;
                 let mut manifest = fixture_geometry(&[code], 2048, 512, 8);
                 manifest.codebook = book;
                 for p in manifest.projections.values_mut() { p.codebook = book; }
@@ -1490,11 +1490,6 @@ pub(super) mod tests {
             (FITQ_Q3K5, [4, FITQ_Q3K5], 1usize),
         ] {
             let mut manifest = fixture_geometry(&[code], 2048, 512, 8);
-            manifest.codebook = Fitq;
-            for p in manifest.projections.values_mut() { p.codebook = Fitq; }
-            let err = decoder_family(&manifest.projections).unwrap_err().to_string();
-            assert!(err.contains("FP32 row scales"), "FP16 flat {code}: {err}");
-
             manifest.codebook = FitqF32;
             for p in manifest.projections.values_mut() { p.codebook = FitqF32; }
             manifest.decoder_tiers = decoder_family(&manifest.projections)?;
@@ -1538,20 +1533,13 @@ pub(super) mod tests {
                 }
             }
         }
-        // All 10 FITQ 2.0 pairs require FitqF32; [2020, 2030] and [4, 1046] accept both Fitq and FitqF32.
         for &pair in cuteafd_ffi::FITQ_ROUTED_PAIRS {
-            let allows_fp16 = matches!(pair, [2020, 2030] | [4, 1046]);
-            for book in [Fitq, FitqF32] {
+            {
+                let book = FitqF32;
                 let mut manifest = fixture_geometry(&pair, 2048, 512, 8);
                 manifest.codebook = book;
                 for p in manifest.projections.values_mut() { p.codebook = book; }
-                let resolved = decoder_family(&manifest.projections);
-                if book == FitqF32 || allows_fp16 {
-                    assert_eq!(resolved?, pair, "pair={pair:?} book={book:?}");
-                } else {
-                    assert!(resolved.unwrap_err().to_string().contains("FP32 row scales"),
-                        "pair={pair:?} should refuse FP16");
-                }
+                assert_eq!(decoder_family(&manifest.projections)?, pair);
             }
         }
         Ok(())
@@ -1572,12 +1560,13 @@ pub(super) mod tests {
         let tiers = [10325, 10235];
         let mut manifest = fixture_geometry(&tiers, 4096, 2048, 8);
         use crate::families::deepseek_v41::v41_exl3::decoder_family_preferring;
-        for codebook in [cuteafd_loader_io::Exl3Codebook::Fitq, cuteafd_loader_io::Exl3Codebook::FitqF32] {
+        {
+            let codebook = cuteafd_loader_io::Exl3Codebook::FitqF32;
             manifest.codebook = codebook;
             for projection in manifest.projections.values_mut() { projection.codebook = codebook; }
             manifest.decoder_tiers = decoder_family_preferring(&manifest.projections, &tiers)?;
             assert_eq!(manifest.decoder_tiers(), tiers);
-            assert_eq!(decoder_family_preferring(&manifest.projections, &[]).is_ok(), codebook.row_scale_bytes(1) == 4);
+            assert!(decoder_family_preferring(&manifest.projections, &[]).is_ok());
             for bad in [&[10235, 10325][..], &[10325], &[10325, 4], &[25, 3]] {
                 assert!(decoder_family_preferring(&manifest.projections, bad).is_err());
             }
@@ -1599,12 +1588,9 @@ pub(super) mod tests {
     fn fitq_residency_places_row_scales_beside_each_tier_slot() -> Result<()> {
         let (hidden, intermediate, experts) = (4096, 2048, 8);
         // [4, 1046] puts one expert's gate, up and down in different tiers; [4] is uniform K4 with an empty q4k6.
-        for (tiers, bytes) in [&[4, 1046][..], &[4], &[1046]].into_iter().flat_map(|t| [(t, 2), (t, 4)]) {
-            let mut manifest = fitq_fixture(tiers, hidden, intermediate, experts);
-            if bytes == 4 {
-                manifest.codebook = cuteafd_loader_io::Exl3Codebook::FitqF32;
-                for p in manifest.projections.values_mut() { p.codebook = manifest.codebook; }
-            }
+        let bytes = 4;
+        for tiers in [&[4, 1046][..], &[4], &[1046]] {
+            let manifest = fitq_fixture(tiers, hidden, intermediate, experts);
             assert_eq!(manifest.decoder_tiers(), &[4, 1046]);
             let mut mcg = fitq_fixture(tiers, hidden, intermediate, experts);
             mcg.codebook = cuteafd_loader_io::Exl3Codebook::Mcg;

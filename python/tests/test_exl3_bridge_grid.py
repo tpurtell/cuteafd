@@ -41,10 +41,9 @@ class FitqQExportTests(unittest.TestCase):
                 _projection_mixed_tile_config=lambda *a, **kw: None),
         }
         with tempfile.TemporaryDirectory() as root, patch.dict(sys.modules, modules), patch.dict(os.environ):
-            for srow, bits, codes in ((2, (10325, 10235), ("fitq_q3k2p5", "fitq_q2k3p5")),
-                                      (4, (10325, 10235), ("fitq_q3k2p5", "fitq_q2k3p5")),
-                                      (4, (2020, 2030), ("fitq_fq2", "fitq_fq3"))):
-                args = dict(output=Path(root) / 'out', bits=bits, codebook='fitq', activations='a8', fitq_srow_bytes=srow,
+            for bits, codes in (((10325, 10235), ("fitq_q3k2p5", "fitq_q2k3p5")),
+                                ((2020, 2030), ("fitq_fq2", "fitq_fq3"))):
+                args = dict(output=Path(root) / 'out', bits=bits, codebook='fitq', activations='a8',
                             intermediate=512, experts=256, hidden=2048, topk=8, output_dtype='fp32',
                             capacity=256, route_block=64, routing='packed', swiglu_limit=None,
                             warp_specialized=True, broadcast_suh=True)
@@ -61,21 +60,21 @@ class FitqQExportTests(unittest.TestCase):
                 with patch.object(props, 'minor', 1), self.assertRaisesRegex(ValueError, 'requires SM120'):
                     tool.export(**args)
                 compile_core.assert_not_called()
-                compile_core.return_value = SimpleNamespace(fitq_q_codes=codes, fitq_srow_bytes=6 - srow)
-                with self.assertRaisesRegex(ValueError, 'fitq_srow_bytes'):
+                compile_core.return_value = SimpleNamespace(fitq_q_codes=codes, fitq_srow_bytes=2)
+                with self.assertRaisesRegex(ValueError, 'legacy SparkInfer'):
                     tool.export(**{**args, 'activations': 'a16', 'broadcast_suh': False, 'warp_specialized': False})
-                self.assertEqual(compile_core.call_args.kwargs['fitq_srow_bytes'], srow)
+                self.assertNotIn('fitq_srow_bytes', compile_core.call_args.kwargs)
                 compile_core.reset_mock()
                 for compiled, broadcast, shared in [(codes[::-1], True, False), (codes, False, False),
                                                      (codes, True, True)]:
-                    compile_core.return_value = SimpleNamespace(fitq_q_codes=compiled, fitq_srow_bytes=srow, broadcast_suh=broadcast,
+                    compile_core.return_value = SimpleNamespace(fitq_q_codes=compiled, broadcast_suh=broadcast,
                                                                 fitq_ws_a8_shared_rotation=shared)
                     with self.assertRaisesRegex(ValueError, 'compiler did not bind'):
                         tool.export(**{**args, 'intermediate': 128})
                 # The Spark form: one shared row, BF16 sums.
                 spark = {**args, 'shared_fc1_rotation': True, 'output_dtype': 'bf16', 'broadcast_suh': False}
                 for compiled, shared in [(codes[::-1], True), (codes, False)]:
-                    compile_core.return_value = SimpleNamespace(fitq_q_codes=compiled, fitq_srow_bytes=srow, broadcast_suh=True,
+                    compile_core.return_value = SimpleNamespace(fitq_q_codes=compiled, broadcast_suh=True,
                                                                 fitq_ws_a8_shared_rotation=shared)
                     with patch.object(props, 'minor', 1), self.assertRaisesRegex(ValueError, 'compiler did not bind'):
                         tool.export(**spark)
@@ -267,7 +266,7 @@ static int wrapper_core({module_type}*,void*,void*,void*,int32_t active_m,int32_
                 f'{module_type} *module', 'void *rotation_input_ptr', 'void *down_svh_ptr', 'void *output_ptr',
                 'int32_t active_m', 'int32_t grid_x', 'cudaStream_t stream'])
             manifest = dict(compute=[12, 1], sms=48, blocks_per_sm=1, capacity=256, hidden=4096,
-                            intermediate=1024, experts=288, top_k=8, bits=[4, 1046], fitq_srow_bytes=2, output_dtype='bf16',
+                            intermediate=1024, experts=288, top_k=8, bits=[4, 1046], output_dtype='bf16',
                             objects=[core], fitq_ws_a16_fused_sum=dict(workspace_words=4160))
             with self.assertRaisesRegex(ValueError, 'fused-sum core'):
                 exporter().write_bridge(root, {**manifest, 'fitq_ws_a16_fused_sum': None})

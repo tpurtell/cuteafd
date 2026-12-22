@@ -604,7 +604,7 @@ impl FamilyModel for GlmFlashModel {
                 let (bits, codebook) = operand.exl3_codebook().unwrap();
                 require(matches!(codebook, cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mcg
                     | cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1
-                    | cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq), || format!(
+                    | cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::FitqF32), || format!(
                     "glm5_flash {stem}: unsupported dense core codebook {}", codebook.marker()))?;
                 let widths = crate::families::glm5_flash::core::NATIVE_CORE_WIDTHS;
                 let bits = cuteafd_loader_io::formats::exl3_storage::core_width(bits);

@@ -4559,9 +4559,9 @@ def build_worklist(args, props):
             raise SystemExit("--fitq-a8-decode requires an SM120 dense_trellis_k6 export")
         from export_b12x_dense_trellis_k6_aot import add_fitq_a8_decode
         add_fitq_a8_decode(work, manifest["families"]["dense_trellis_k6"], dense_families)
-    if getattr(args, "fitq_srow_bytes", None) is not None and "dense_trellis_k6" in manifest["families"]:
-        from export_b12x_dense_trellis_k6_aot import bind_fitq_srow
-        bind_fitq_srow(work, manifest["families"]["dense_trellis_k6"], args.fitq_srow_bytes)
+    if "dense_trellis_k6" in manifest["families"]:
+        from export_b12x_dense_trellis_k6_aot import bind_fitq_abi
+        bind_fitq_abi(work, manifest["families"]["dense_trellis_k6"])
     if not args.context_split_only and {"kimik3", "kimik31"} & set(geometries):
         # The whole candidate role is audited together (including K3/K3.1 and
         # shared split writers); keep existing objects/table indices unchanged.
@@ -4766,7 +4766,6 @@ def parse_args(argv=None):
                              "dense_trellis_k6 (native K6 core projections), "
                              "native_attention (block-128 FP8 projection stages), "
                              "nemochonk_nano, nemochonk_flash, nemochonk_flash2 (64/128 decode), ernie55f (target-only ERNIE 5.5 Flash programs)")
-    parser.add_argument("--fitq-srow-bytes", type=int, choices=(2, 4))
     parser.add_argument("--fitq-a8-decode", action="store_true",
                         help="add the opt-in INT8 decode cores of the FITQ dense projections (SM120)")
     parser.add_argument("--dense-trellis-families",
@@ -4821,8 +4820,6 @@ def parse_args(argv=None):
     if args.context_split_only:
         args.context_split = "only"
     args.context_split_only = args.context_split == "only"
-    if args.fitq_a8_decode and args.fitq_srow_bytes != 4:
-        parser.error("--fitq-a8-decode requires --fitq-srow-bytes 4: only FITQ 2.0 checkpoints decode in INT8")
     return args
 
 
@@ -5055,10 +5052,8 @@ def main() -> None:
                 stem, geometry, op=op, family=family, params=params,
                 allow_nondeterministic=allow_nondet,
             )
-            if (family == "dense_trellis_k6" and op.startswith("trellis_linear")
-                    and params.get("codebook", "").startswith("fitq_")
-                    and geometry.get("fitq_srow_bytes", 2) != params.get("fitq_srow_bytes", 2)):
-                raise ValueError(f"{stem}: compiled fitq_srow_bytes differs from the requested ABI")
+            if family == "dense_trellis_k6" and "fitq_abi" in params:
+                geometry = dict(geometry, fitq_abi=params["fitq_abi"])
             if family == "dense_trellis_k6" and op == "trellis_input":
                 want_k_order = "fitq2" if params.get("fitq2_order") else None
                 got_k_order = geometry.get("k_order")

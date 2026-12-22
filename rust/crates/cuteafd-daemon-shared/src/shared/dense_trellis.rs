@@ -1105,8 +1105,8 @@ mod upload_tests {
         fixture.configure_memory(&library,1,1<<30)?;
         fixture.immediate_copies(&library)?;
         let device = Device { library: &library,id:1 };
-        // A FITQ payload plane also carries its 256 F16 row scales after the tiles.
-        for (bits, codebook) in [4,6,8].into_iter().flat_map(|bits| [(bits, Exl3Codebook::Mcg), (if bits == 6 { 1046 } else { bits }, Exl3Codebook::Fitq)]) {
+        // A FITQ payload plane also carries its 256 F32 row scales after the tiles.
+        for (bits, codebook) in [4,6,8].into_iter().flat_map(|bits| [(bits, Exl3Codebook::Mcg), (if bits == 6 { 1046 } else { bits }, Exl3Codebook::FitqF32)]) {
             let payload_bytes = trellis_bytes(256, 128, bits) + codebook.row_scale_bytes(256);
             let layout = CoreWeightLayout { stem: format!("model.k{bits}"), side: TrellisSide::Output,
                 rank:0,ranks:1,shape:[256,128],bytes:payload_bytes+2*(256+128),bits,codebook };
@@ -1151,10 +1151,10 @@ mod upload_tests {
         let plus = 0x3c00u16.to_le_bytes().repeat(256);
         let mut last = plus.clone(); last[511] |= 0x80;
         let upload = |signs: &[u8]| {
-            let payload_bytes = 256 * 128 * 6 / 8 + Exl3Codebook::Fitq.row_scale_bytes(128);
+            let payload_bytes = 256 * 128 * 6 / 8 + Exl3Codebook::FitqF32.row_scale_bytes(128);
             CoreWeightLayout { stem: "model.gate".into(), side: TrellisSide::Output, rank: 0, ranks: 1, shape: [128, 256],
-                bytes: payload_bytes + 2 * (256 + 128), bits: 1046, codebook: Exl3Codebook::Fitq }
-                .upload(device, LoadedDenseTrellis { codebook: Exl3Codebook::Fitq, shard: NativeTrellisShard { shape: [128, 256],
+                bytes: payload_bytes + 2 * (256 + 128), bits: 1046, codebook: Exl3Codebook::FitqF32 }
+                .upload(device, LoadedDenseTrellis { codebook: Exl3Codebook::FitqF32, shard: NativeTrellisShard { shape: [128, 256],
                     side: TrellisSide::Output, payload: vec![0; payload_bytes], suh: signs.to_vec(), svh: 0x3c00u16.to_le_bytes().repeat(128) } })
         };
         let weights = [upload(&plus)?, upload(&plus)?, upload(&last)?, upload(&plus)?];

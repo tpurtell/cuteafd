@@ -205,7 +205,6 @@ def derive(repo, matrix, scope='all', environ=None):
     entries = entries_for(repo, matrix, scope)
     result = {PREFIX + key + '_AOT': 'OFF' for key in SWITCHES}
     result.update({PREFIX + key: '' for key in LISTS})
-    result[PREFIX + 'FITQ_SROW_BYTES'] = ''
     for entry in entries:
         _, _, scopes = entry_scopes(repo, entry, environ)
         for key, value in scopes.items():
@@ -213,11 +212,6 @@ def derive(repo, matrix, scope='all', environ=None):
             if suffix == 'COORDINATOR_EXPERT_FAMILIES':
                 suffix = 'EXPERT_FAMILIES'
             target = PREFIX + suffix
-            if suffix == 'FITQ_SROW_BYTES':
-                require(value in ('2', '4') and result[target] in ('', value),
-                        'one release image needs a single FITQ row-scale width')
-                result[target] = value
-                continue
             if suffix in WIP_ONLY:
                 continue
             if suffix.endswith('_AOT') and value == 'ON':
@@ -239,11 +233,7 @@ def derive(repo, matrix, scope='all', environ=None):
         if key not in environ:
             continue
         value = environ[key]
-        if key == PREFIX + 'FITQ_SROW_BYTES':
-            require(value in ('', '2', '4') and (not value or result[key] in ('', value)),
-                    'FITQ row-scale width contradicts the release checkpoint')
-            result[key] = result[key] or value
-        elif scope == 'explicit':
+        if scope == 'explicit':
             result[key] = value
         elif key.endswith('_AOT'):
             if value not in ('ON', 'OFF'):
@@ -389,6 +379,13 @@ def requirements(repo, matrix, scope):
             programs = {'ling3', 'native_attention'} | ({'ling32'} if dual else set())
         elif family == 'ergo':
             programs = {'ergo_attention', 'ergo_mxfp4', 'ergo_exl3', 'ergo_tp', 'dense_trellis_k6'}
+        elif family == 'muse_glimmer':
+            wip = scopes_module(repo)
+            config = wip.checkpoint_config(values, default_model='')
+            fmt = (wip.config_quant_format(config) if config is not None else
+                   wip.model_id_format(values.get('MODEL_ID') or values.get('MODEL') or ''))
+            if fmt == 'fitq':
+                programs = {'dense_trellis_k6'}
         elif family == 'muse_spark':
             programs = {'muse', 'dense_trellis_k6', 'expert_partial'} | ({'muse2'} if dual else set())
         spark_experts = sorted(tokens(scopes['CUTEAFD_WIP_EXPERT_FAMILIES']))
@@ -413,8 +410,6 @@ def requirements(repo, matrix, scope):
         if 'nemochonk_flash:mxfp4' in spark_experts:
             # The Spark inventory checker runs over stdin without a checkout.
             entry_record['flash_reply_geometry'] = flash_reply_geometry(repo)
-        if 'CUTEAFD_WIP_FITQ_SROW_BYTES' in scopes:
-            entry_record['fitq_srow_bytes'] = int(scopes['CUTEAFD_WIP_FITQ_SROW_BYTES'])
         if family == 'ling3':
             entry_record['ling_spark_contract'] = ling_spark_contract(repo)
         if family == 'qwen4_moe':
@@ -711,10 +706,11 @@ def check_inventory(root, role, wanted, symbols=None):
                 check_package(root, package, layouts, role, verified)
             if role == 'coordinator' and entry['programs']:
                 manifest = read_json(share / 'PROGRAMS.json')
-                if 'fitq_srow_bytes' in entry:
+                if (any(item.endswith('-fitq') for item in entry['experts'])
+                        or (entry['family'] == 'muse_glimmer' and 'dense_trellis_k6' in entry['programs'])):
                     dense = manifest.get('families', {}).get('dense_trellis_k6', {})
-                    require(dense.get('fitq_srow_bytes') == entry['fitq_srow_bytes'],
-                            'PROGRAMS.json FITQ row-scale width mismatch')
+                    require(dense.get('fitq_abi') == 1,
+                            'PROGRAMS.json FITQ ABI mismatch')
                 programs = manifest.get('programs', [])
                 present = {p.get('family') for p in programs}
                 missing = set(entry['programs']) - present
@@ -815,10 +811,10 @@ def check_inventory(root, role, wanted, symbols=None):
                         layouts.extend(['rtx-tp2-rank0', 'rtx-tp2-rank1'] if family == 'qwen4' else ['rtx-tp2'])
                     package = f'exl3/exl3-{family}-{kind[5:]}'
                     check_package(root, package, layouts, role, verified)
-                    if kind.endswith('-fitq') and 'fitq_srow_bytes' in entry:
+                    if kind.endswith('-fitq'):
                         metadata = read_json(root / 'lib' / package / 'manifest.json')
-                        require(metadata.get('fitq_srow_bytes') == entry['fitq_srow_bytes'],
-                                f'{package}: FITQ row-scale width mismatch')
+                        require(metadata.get('fitq_abi') == 1,
+                                f'{package}: FITQ ABI mismatch')
                 elif kind in ('fp8', 'nvfp4', 'nvfp4a4', 'mxfp8') or item in (
                         'step5:bf16', 'nemochonk_nano:mxfp4', 'nemochonk_flash:mxfp4'):
                     suffix = '-bf16-weights' if item == 'step5:bf16' else '' if kind in ('fp8', 'mxfp4') else '-' + kind

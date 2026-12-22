@@ -21,8 +21,8 @@ import re
 
 import _pinned_sparkinfer
 from _fitq_aot import (
-    FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_PAIRS, FITQ_A8_DECODE_SROW_BYTES, FITQ_K4_PAIR, FITQ_Q_BITS, FITQ_Q_CODES,
-    FITQ_SLOT_CLASSES, validate_srow,
+    FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_PAIRS, FITQ_K4_PAIR, FITQ_Q_BITS, FITQ_Q_CODES,
+    FITQ_SLOT_CLASSES,
 )
 
 # MUL1 half-rate K=2.5 (#887): width key 25 (10 x 2.5 bpw, KA=2, MASK=0xAAAA), decoded beside K=3
@@ -521,7 +521,7 @@ def attach_route_preparation(output: Path, manifest: dict, layouts: dict, block_
     }
 
 
-def fitq2_routed_layout(codebook: str, bits, fitq_srow_bytes: int | None, *,
+def fitq2_routed_layout(codebook: str, bits, *,
                         row_addresses: bool = False, wire_input: bool = False,
                         compact_weights: bool = False) -> str | None:
     """Return the C6 FITQ 2.0 Option-C routed layout marker, or None when unmarked.
@@ -530,13 +530,12 @@ def fitq2_routed_layout(codebook: str, bits, fitq_srow_bytes: int | None, *,
     FITQ 2.0 routed export (all native ``FITQ_Q_BITS`` and ``FITQ_K4_PAIR`` pairs with
     FP32 row scales, gated or ungated ``clamped_relu2``, A16 or WS A8, SM120 or SM121)
     compiles through ``b12x/moe/_shared/kernels/w4a16/fitq2_routed.py`` with Option-C
-    input-major layout. Row-addressed/segments exports, MC-FITQ (``fitq_srow_bytes != 4``),
+    input-major layout. Row-addressed/segments exports,
     non-FITQ codebooks, and pre-C6 pins stay unmarked.
     """
     pair = tuple(bits)
     source = getattr(_pinned_sparkinfer, "SOURCE", None)
     if (codebook == "fitq" and (pair in FITQ_Q_BITS or pair == FITQ_K4_PAIR)
-            and type(fitq_srow_bytes) is int and fitq_srow_bytes == 4
             and not row_addresses and not wire_input and not compact_weights
             and source is not None
             and (Path(source) / "b12x/moe/_shared/kernels/w4a16/fitq2_routed.py").is_file()):
@@ -572,7 +571,7 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
            compile_only: bool = False, activation: str = "silu",
            compact_weights: bool = False, row_addresses: bool = False,
            codebook: str = "mcg", activations: str = "a16",
-           fitq_srow_bytes: int | None = None, ling_identity=None, fc2_dtype: str = "fp16",
+           ling_identity=None, fc2_dtype: str = "fp16",
            shared_fc1_rotation: bool = False, broadcast_suh: bool = False,
            mul1_routed_decode: bool = False, live_sum: bool = False, live_core: bool = False,
            fitq_q_geometry: str | None = None, qualify_sm121_mul1_routed_decode: bool = False,
@@ -584,7 +583,6 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
             routing != "packed" or any(bit not in (2, 25, 3, 4, 5) for bit in bits)
             or blocks_per_sm is not None or live_core or live_sum):
         raise ValueError("SM121 MUL1 decode qualification requires packed K2..5 routes and native residency")
-    validate_srow(codebook, bits, fitq_srow_bytes)
     if ling_identity is not None:
         from ling3_decode_package import LingDecodeIdentity
         if not isinstance(ling_identity, LingDecodeIdentity):
@@ -612,15 +610,15 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         import _sparkinfer_capabilities as caps
     if a8_decode:
         if (activations != "a8" or codebook != "fitq" or tuple(bits) not in FITQ_A8_DECODE_PAIRS
-                or fitq_srow_bytes != FITQ_A8_DECODE_SROW_BYTES or output_dtype != "fp32"
+                or output_dtype != "fp32"
                 or capacity not in FITQ_A8_DECODE_CAPACITIES or routing != "packed" or route_block != 8
                 or any((warp_specialized, token_major_rotation, wire_input, compact_weights, row_addresses,
                         shared_fc1_rotation, broadcast_suh, live_sum, live_core))
                 or blocks_per_sm is not None or decode_schedule is not None):
-            raise ValueError(f"EXL3 INT8 decode requires a FITQ pair without fq5, {FITQ_A8_DECODE_SROW_BYTES}-byte "
-                             f"row scales, FP32 output, capacities {FITQ_A8_DECODE_CAPACITIES} and packed cooperative "
-                             f"routes of 8 rows, got tiers {tuple(bits)} at capacity {capacity}, row scales of "
-                             f"{fitq_srow_bytes} bytes and {output_dtype} output")
+            raise ValueError("EXL3 INT8 decode requires a FITQ pair without fq5, "
+                             f"FP32 output, capacities {FITQ_A8_DECODE_CAPACITIES} and packed cooperative "
+                             f"routes of 8 rows, got tiers {tuple(bits)} at capacity {capacity} "
+                             f"and {output_dtype} output")
         caps.require_routed_fitq_a8_decode()
     elif activations == "a8":
         if codebook not in ("fitq", "mul1") or not warp_specialized or routing == "direct" or wire_input:
@@ -690,7 +688,7 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
                 # the gate/up input clamp enabled before SiLU (#828).
                 # Dimensions alone do not identify a model’s activation policy.
                 if fitq_q_geometry == "glmf":
-                    valid_act = activation == "silu" and swiglu_limit == 10.0 and fitq_srow_bytes == 4
+                    valid_act = activation == "silu" and swiglu_limit == 10.0
                 else:
                     valid_act = (
                         (activation == "silu" and swiglu_limit is None)
@@ -855,8 +853,6 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         tier0_bits=bits[0], tier1_bits=bits[1], trellis_codebook=codebook, swiglu_limit=swiglu_limit,
         moe_block_size=block_m, rotation_input_dtype="bf16", full_rotation_output_dtype=output_dtype,
         route_ids_dtype=torch.int32)
-    if fitq_srow_bytes is not None:
-        options["fitq_srow_bytes"] = fitq_srow_bytes
     if activation != "silu":
         options["activation"] = activation
     if ling_identity is not None and not ling_identity.prefill:
@@ -898,8 +894,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         raise ValueError(
             f"{target} persistent MUL1 routed decode compiler did not bind W4A16MixedTrellisV41Mul1{target}Decode"
         )
-    if codebook == "fitq" and getattr(launch, "fitq_srow_bytes", 2) != (fitq_srow_bytes or 2):
-        raise ValueError("FITQ compiler did not bind the requested fitq_srow_bytes")
+    if codebook == "fitq" and hasattr(launch, "fitq_srow_bytes"):
+        raise ValueError("legacy SparkInfer FITQ compiler")
     if fitq_k4 and getattr(launch, "tier_keys", None) != FITQ_K4_PAIR:
         raise ValueError("FITQ compiler did not bind the t4/q4k6 tiers")
     if fitq_q:
@@ -1008,11 +1004,11 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         manifest.update(descriptor_rows=7, native_info_version=3)
     if codebook != "mcg":
         manifest["codebook"] = codebook
-    if fitq_srow_bytes is not None:
-        manifest["fitq_srow_bytes"] = fitq_srow_bytes
+    if codebook == "fitq":
+        manifest["fitq_abi"] = 1
     # Pre-C6 exports used the same tier IDs with incompatible lane and activation order.
     if (routed_layout := fitq2_routed_layout(
-            codebook, bits, fitq_srow_bytes,
+            codebook, bits,
             row_addresses=row_addresses, wire_input=wire_input, compact_weights=compact_weights)) is not None:
         manifest["fitq2_routed_layout"] = routed_layout
     if activations == "a8":
@@ -1135,12 +1131,14 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
         size_m=capacity, hidden_size=hidden, intermediate_size=intermediate, top_k=topk, route_num_experts=experts,
         max_m_blocks=route_blocks, sms=workspace_sms, workspace_sms=workspace_sms,
         max_shared_mem=props.shared_memory_per_block_optin, force_tile_config=force_tile, slot_class=slot_class,
-        trellis_codebook="fitq", fitq_srow_bytes=4, tile_order=tile_order, swiglu_limit=swiglu_limit,
+        trellis_codebook="fitq", tile_order=tile_order, swiglu_limit=swiglu_limit,
         activation=activation, moe_block_size=block_m, rotation_input_dtype="bf16",
         full_rotation_output_dtype=output_dtype, route_ids_dtype=torch.int32, **form)
+    if hasattr(launch, "fitq_srow_bytes"):
+        raise ValueError("legacy FITQ slot compiler has variable row-scale width")
     bound = (launch.slot_class, launch.slot_count, launch.slot_abi_version, launch.path, launch.activations,
-             launch.total_experts, launch.route_num_experts, launch.tile_order, launch.fitq_srow_bytes)
-    if bound != (slot_class, 4, 1, path, form["activations"], experts, experts, tile_order, 4):
+             launch.total_experts, launch.route_num_experts, launch.tile_order)
+    if bound != (slot_class, 4, 1, path, form["activations"], experts, experts, tile_order):
         raise ValueError(f"FITQ 2.0 slot compiler did not bind {path} class {slot_class} over {experts} experts: {bound}")
     if slot_kernel is not None and launch.slot_kernel != slot_kernel:
         raise ValueError(f"FITQ 2.0 slot compiler bound the {launch.slot_kernel} A16 decode kernel, not {slot_kernel}")
@@ -1169,7 +1167,7 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
         "trellis_lut": {"file": "trellis_lut.bin", "bytes": len(lut_bytes),
             "sha256": hashlib.sha256(lut_bytes).hexdigest()},
         "native_execution_verified": False,
-        "codebook": "fitq", "fitq_srow_bytes": 4, "fitq2_routed_layout": launch.fitq2_routed_layout,
+        "codebook": "fitq", "fitq_abi": 1, "fitq2_routed_layout": launch.fitq2_routed_layout,
         "native_info_version": 4,
         "fitq2_slots": {"abi_version": launch.slot_abi_version, "slot_count": launch.slot_count,
             "slot_class": slot_class, "menu": [int(marker) for marker in launch.code_menu],
@@ -1238,7 +1236,6 @@ def main() -> None:
     parser.add_argument("--tile", help="Offline disjoint-layout tile override fc1_k,fc1_n,fc2_k,fc2_n "
                                        "(for example 64,256,64,256 or 128,128,128,128); default is the "
                                        "B12x per-capacity policy")
-    parser.add_argument("--fitq-srow-bytes", type=int, choices=(2, 4))
     parser.add_argument("--codebook", choices=("mcg", "mul1", "fitq"), default="mcg",
                         help="EXL3 routed-expert codebook (default: mcg)")
     parser.add_argument("--activations", choices=("a16", "a8"), default="a16",
@@ -1289,7 +1286,7 @@ def main() -> None:
            swiglu_limit=None if args.swiglu_limit.lower() == "none" else float(args.swiglu_limit),
            activation=args.activation,
            decode_schedule=args.decode_schedule, compact_weights=args.compact_weights,
-           row_addresses=args.row_addresses, codebook=args.codebook, fitq_srow_bytes=args.fitq_srow_bytes,
+           row_addresses=args.row_addresses, codebook=args.codebook,
            activations=args.activations, fc2_dtype=args.fc2_dtype,
            shared_fc1_rotation=args.shared_fc1_rotation, broadcast_suh=args.broadcast_suh,
            mul1_routed_decode=args.mul1_routed_decode, fitq_q_geometry=args.fitq_q_geometry,

@@ -892,7 +892,7 @@ mod tests {
             CoreProjection {
                 stem: stem.to_owned(),
                 bits: 8,
-                codebook: Exl3Codebook::Fitq,
+                codebook: Exl3Codebook::FitqF32,
                 shape: [n, k],
                 stored_outputs: n,
                 split: CoreSplit::Whole,
@@ -919,7 +919,7 @@ mod tests {
             &[188],
             &trellis_manifest,
         )?;
-        let book = Exl3Codebook::Fitq.native_name(8);
+        let book = Exl3Codebook::FitqF32.native_name(8);
         assert!(validate_package_geometry_bits(
             &trellis_manifest, 2048, 8192, 1, 8, book, sizing.body_rows, TrellisDType::Bf16
         ).is_ok());

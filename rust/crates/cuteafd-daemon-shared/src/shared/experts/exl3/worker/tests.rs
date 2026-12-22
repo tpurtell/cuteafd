@@ -305,7 +305,7 @@ fn fitq_prefill_binds_packaged_k4_a8_siblings_and_names_absent_ones() -> Result<
             if with_a8 && capacity > 128 { exports.push((format!("m{capacity}-a8"), Some("a8"))); }
             for (name, activations) in exports {
                 std::fs::create_dir_all(root.join(&name))?;
-                let mut meta = serde_json::json!({"schema": "cuteafd.v41-exl3-aot.v1", "bits": tiers, "codebook": "fitq"});
+                let mut meta = serde_json::json!({"schema": "cuteafd.v41-exl3-aot.v1", "bits": tiers, "codebook": "fitq", "fitq_abi": 1});
                 if let Some(activations) = activations { meta["activations"] = activations.into(); }
                 std::fs::write(root.join(&name).join("v41_exl3.json"), serde_json::to_vec(&meta)?)?;
                 variants.push(serde_json::json!({"directory": format!("rtx-tp1/{name}"), "schedule": activations,
@@ -1740,6 +1740,7 @@ fn shared_segment_slab_disjoint_from_workspace_and_refuses_extra_zeroed_regions(
         });
         if let Some(a8) = fitq_a8 {
             seg_json["codebook"] = serde_json::json!("fitq");
+            seg_json["fitq_abi"] = 1.into();
             seg_json["activations"] = serde_json::json!("a8");
             seg_json["fitq_ws_a8"] = serde_json::json!({
                 "abi_version": super::super::fitq_ws_a8::ABI_VERSION,

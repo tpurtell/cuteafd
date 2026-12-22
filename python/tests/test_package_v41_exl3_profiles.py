@@ -147,15 +147,13 @@ class PackageProfileTests(unittest.TestCase):
 
     def build_fixture(self, root, role, bits, require=(), tiles=(), geometry='dsv4p',
                       capacities=(1, 80), compact=False, profiles=(), segments=False,
-                      codebook='mcg', loopback=False, fitq_q_a8=False, fitq_srow_bytes=None,
+                      codebook='mcg', loopback=False, fitq_q_a8=False,
                       mul1_k2p5_pin=True, mul1_sm120_decode_pin=True, hy4f_live_core=False,
                       ml4_compact_pin=True, nemochonk_fitq_pin=True, qualify_mul1_a8=False,
                       fitq_a8_decode=False):
-        if codebook == "fitq" and fitq_srow_bytes is None:
-            fitq_srow_bytes = 4
         args = argparse.Namespace(
             qualify_mul1_a8=qualify_mul1_a8, fitq_a8_decode=fitq_a8_decode,
-            fitq_srow_bytes=fitq_srow_bytes, hy4f_live_core=hy4f_live_core, fitq_q_a8=fitq_q_a8, output=root / 'package', build_dir=root / 'build', role=role, geometry=geometry,
+            hy4f_live_core=hy4f_live_core, fitq_q_a8=fitq_q_a8, output=root / 'package', build_dir=root / 'build', role=role, geometry=geometry,
             bits=list(bits), capacities=','.join(map(str, capacities)),
             require_layout=list(require), tile=list(tiles), loopback=loopback,
             compact_companions=compact, profile=list(profiles), codebook=codebook,
@@ -238,7 +236,7 @@ class PackageProfileTests(unittest.TestCase):
                     (raw / f'{label}.o').write_bytes(image)
             meta['objects'] = [dict(label=label) for label in ('v41_exl3_core', 'v41_exl3_sum')]
             # Preserve the policy's options in the fake export record.
-            allowed = {'fitq_srow_bytes', 'tile', 'blocks_per_sm', 'route_block',
+            allowed = {'tile', 'blocks_per_sm', 'route_block',
                        'hidden', 'swiglu_limit', 'decode_schedule',
                        'compact_weights', 'token_major_rotation', 'warp_specialized',
                        'wire_input', 'ws_input_stages', 'ws_dynamic_tiles', 'activation',
@@ -256,8 +254,8 @@ class PackageProfileTests(unittest.TestCase):
                 allowed.add('live_core')
             self.assertLessEqual(set(options), allowed,
                                  'unexpected option consumed by the fake export')
-            if 'fitq_srow_bytes' in options:
-                meta['fitq_srow_bytes'] = options['fitq_srow_bytes']
+            if codebook == 'fitq':
+                meta['fitq_abi'] = 1
             meta['swiglu_limit'] = options.get('swiglu_limit', package.swiglu_limit(geometry))
             if 'activation' in options:
                 meta['activation'] = options['activation']
@@ -362,7 +360,7 @@ class PackageProfileTests(unittest.TestCase):
             meta = dict(capacity=capacity, intermediate=width, experts=experts, top_k=topk, output_dtype=output_dtype,
                         bits=list(package.FITQ_SLOT_CLASSES[slot_class]), blocks_per_sm=1, compute=compute,
                         sparkinfer_revision=pinned.REVISION, hidden=hidden, decode_capacity=not prefill, objects=objects,
-                        swiglu_limit=swiglu_limit, codebook='fitq', fitq_srow_bytes=4, native_info_version=4, direct=False,
+                        swiglu_limit=swiglu_limit, codebook='fitq', fitq_abi=1, native_info_version=4, direct=False,
                         requires_route_preparation=True, tile=list(tile or NEUTRAL_POLICY_TILE),
                         fitq2_routed_layout='option_c_input_major',
                         fitq2_slots=dict(abi_version=1, slot_count=4, slot_class=slot_class, menu=menu, fitq_code_menu=mask,
@@ -2311,13 +2309,11 @@ class PackageProfileTests(unittest.TestCase):
             return options
 
         with patch.object(package, 'fitq_ws_a8_options', side_effect=capture):
-            for width in (2, 4):
-                with tempfile.TemporaryDirectory() as root:
-                    _, _, calls, _ = self.build_fixture(
-                        Path(root), 'coordinator', (4, 1046), geometry='qwen4moe',
-                        capacities=(16, 256), codebook='fitq', fitq_srow_bytes=width)
-                    self.assertTrue(any(call.kwargs.get('activations') == 'a8' for call in calls))
-                    self.assertTrue(all(call.kwargs['fitq_srow_bytes'] == width for call in calls))
+            with tempfile.TemporaryDirectory() as root:
+                _, _, calls, _ = self.build_fixture(
+                    Path(root), 'coordinator', (4, 1046), geometry='qwen4moe',
+                    capacities=(16, 256), codebook='fitq')
+                self.assertTrue(any(call.kwargs.get('activations') == 'a8' for call in calls))
         self.assertTrue(recipes)
         self.assertFalse(any('fitq_srow_bytes' in recipe for recipe in recipes))
 
@@ -2327,29 +2323,21 @@ class PackageProfileTests(unittest.TestCase):
                 with self.subTest(role=role, bits=bits), tempfile.TemporaryDirectory() as root:
                     out, manifest, calls, _ = self.build_fixture(
                         Path(root), role, bits, geometry='qwen4moe', capacities=(16, 256), codebook='fitq',
-                        fitq_srow_bytes=4, fitq_q_a8=package.fitq_q('fitq', bits))
+                        fitq_q_a8=package.fitq_q('fitq', bits))
                     self.assertTrue(calls)
-                    self.assertTrue(all(call.kwargs['fitq_srow_bytes'] == 4 for call in calls))
-                    self.assertEqual(package.verify(out)['fitq_srow_bytes'], 4)
-                    self.assertTrue(all(v['fitq_srow_bytes'] == 4 for v in manifest['variants']))
-                    manifest['variants'][0]['fitq_srow_bytes'] = 2
+                    self.assertEqual(package.verify(out)['fitq_abi'], 1)
+                    self.assertTrue(all(v['fitq_abi'] == 1 for v in manifest['variants']))
+                    manifest['variants'][0]['fitq_abi'] = 2
                     (out / 'manifest.json').write_text(json.dumps(manifest))
-                    with self.assertRaisesRegex(ValueError, 'fitq_srow_bytes'):
+                    with self.assertRaisesRegex(ValueError, 'FITQ ABI'):
                         package.verify(out)
 
-    def test_native_pair_requires_explicit_scale_width_and_preserves_marker_order(self):
+    def test_native_pair_preserves_marker_order(self):
         for bits in (
                 (2020, 2030), (2020, 10325), (10325, 2030), (2030, 10235), (2030, 4),
                 (10325, 10235), (10235, 4), (10235, 10345), (4, 10345), (4, 1035), (10345, 1035)):
             self.assertTrue(package.fitq_q('fitq', bits))
             self.assertFalse(package.fitq_q('fitq', bits[::-1]))
-            for width in (2, 4):
-                package.validate_srow('fitq', bits, width)
-            for width in (None, 1, 4.0):
-                with self.assertRaisesRegex(ValueError, 'fitq_srow_bytes'):
-                    package.validate_srow('fitq', bits, width)
-        with self.assertRaisesRegex(ValueError, 'fitq_srow_bytes'):
-            package.validate_srow('mul1', (4, 5), 4)
 
     def test_fitq_q_default_is_exact_even_with_an_a8_capable_pin(self):
         for bits in ((2020, 2030), (10325, 10235), (10235, 10345)):
@@ -2369,7 +2357,7 @@ class PackageProfileTests(unittest.TestCase):
                 out, manifest, calls, _ = self.build_fixture(
                     Path(root), 'coordinator', bits, geometry='glmf', capacities=(128, 1024, 4096),
                     codebook='fitq', fitq_q_a8=True)
-                self.assertEqual(package.verify(out)['fitq_srow_bytes'], 4)
+                self.assertEqual(package.verify(out)['fitq_abi'], 1)
                 self.assertEqual({v['directory'] for v in manifest['variants'] if v.get('activations') == 'a8'},
                                  {f'rtx-tp{tp}/m{m}-a8' for tp in (1, 2) for m in (1024, 4096)})
                 for call in calls:
@@ -2391,11 +2379,10 @@ class PackageProfileTests(unittest.TestCase):
                     path.write_bytes(original)
                     manifest['files'][str(path.relative_to(out))] = {
                         'bytes': path.stat().st_size, 'sha256': package.digest(path)}
-        for role, scale_bytes in (('coordinator', 2), ('spark', 4)):
-            with self.subTest(role=role), tempfile.TemporaryDirectory() as root:
-                with self.assertRaisesRegex(ValueError, 'SM120 coordinator and FP32 row scales'):
-                    self.build_fixture(Path(root), role, (2020, 2030), geometry='glmf', capacities=(1024,),
-                                       codebook='fitq', fitq_q_a8=True, fitq_srow_bytes=scale_bytes)
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaisesRegex(ValueError, 'SM120 coordinator and FP32 row scales'):
+                self.build_fixture(Path(root), 'spark', (2020, 2030), geometry='glmf', capacities=(1024,),
+                                   codebook='fitq', fitq_q_a8=True)
 
     def test_qwen4moe_fitq_q_packages_add_only_coordinator_ws_a8_prefill(self):
         capacities = (1, 16, 80, 128, 256, 1024, 4096)
@@ -2484,22 +2471,20 @@ class PackageProfileTests(unittest.TestCase):
                 variant = next(v for v in manifest['variants'] if v['directory'] == directory)
                 self.assertTrue(package.a8_decode_contract(manifest, variant, original))
                 self.assertFalse(package.a8_decode_contract({**manifest, 'geometry': 'glmf'}, variant, original))
-                # Row scales of 2 bytes, consistent through the whole package, still have no engine.
-                manifest['fitq_srow_bytes'] = 2
+                # An unsupported ABI is invalid even when every variant agrees.
+                manifest['fitq_abi'] = 2
                 for variant in manifest['variants']:
                     path = out / variant['directory'] / 'v41_exl3.json'
-                    path.write_text(json.dumps({**json.loads(path.read_text()), 'fitq_srow_bytes': 2}))
-                    variant['fitq_srow_bytes'] = 2
+                    path.write_text(json.dumps({**json.loads(path.read_text()), 'fitq_abi': 2}))
+                    variant['fitq_abi'] = 2
                     manifest['files'][str(path.relative_to(out))] = {'bytes': path.stat().st_size, 'sha256': package.digest(path)}
                 (out / 'manifest.json').write_text(json.dumps(manifest))
-                with self.assertRaisesRegex(ValueError, 'INT8 decode contract'):
+                with self.assertRaisesRegex(ValueError, 'FITQ ABI mismatch'):
                     package.verify(out)
-        # 2-byte row scales and a geometry whose engine has no INT8 decode are refused before any export.
-        for geometry, srow in (('qwen4moe', 2), ('glmf', 4)):
-            with self.subTest(refused=(geometry, srow)), tempfile.TemporaryDirectory() as root:
-                with self.assertRaisesRegex(ValueError, '--fitq-a8-decode requires'):
-                    self.build_fixture(Path(root), 'coordinator', (10325, 10235), geometry=geometry, capacities=(1,),
-                                       codebook='fitq', fitq_srow_bytes=srow, fitq_a8_decode=True)
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaisesRegex(ValueError, '--fitq-a8-decode requires'):
+                self.build_fixture(Path(root), 'coordinator', (10325, 10235), geometry='glmf', capacities=(1,),
+                                   codebook='fitq', fitq_a8_decode=True)
         # A code without an INT8 form, a Spark package and another codebook refuse the option.
         for role, bits, codebook in (('coordinator', (4, 1035), 'fitq'), ('spark', (10325, 10235), 'fitq'),
                                      ('coordinator', (3, 4), 'mul1')):
@@ -2628,8 +2613,6 @@ class PackageProfileTests(unittest.TestCase):
             package.check_codebook('qwen4moe', 'fitq', list(menu), 'spark')
             with self.assertRaisesRegex(ValueError, 'glmf has no loader for FITQ 2.0 slot packages'):
                 package.check_codebook('glmf', 'fitq', list(menu), 'coordinator')
-            with self.assertRaisesRegex(ValueError, 'fitq_srow_bytes'):
-                package.validate_srow('fitq', menu, 2)
         with self.assertRaises(ValueError):
             package.check_codebook('qwen4moe', 'fitq', list(menus['L'][:-1]), 'coordinator')
         for change, message in ((dict(fitq_q_a8=True), '--fitq-q-a8 requires'), (dict(loopback=True), 'slot packages take no'),
@@ -2738,26 +2721,25 @@ class PackageProfileTests(unittest.TestCase):
         # K4 Spark layouts require even worlds,
         # SM121, cooperative decode, WS prefill with its A8 siblings, no compact storage.
         bits = (4, 1046)
-        for srow in (2, 4):
-            with self.subTest(bits=bits, srow=srow), tempfile.TemporaryDirectory() as root:
-                out, manifest, calls, _ = self.build_fixture(
-                    Path(root), 'spark', bits, geometry='qwen4moe', capacities=(1, 80, 256, 2048),
-                    codebook='fitq', profiles=even, fitq_srow_bytes=srow)
-                self.assertEqual((manifest['role'], manifest['compute']), ('spark', [12, 1]))
-                self.assertTrue(all(v['bits'] == list(bits) for v in manifest['variants']))
-                layouts = {v['directory'].split('/')[0] for v in manifest['variants']}
-                self.assertEqual(layouts, {f'tp{w}-rank{r}' for w in (1, 2, 4) for r in range(w)})
-                self.assertEqual({c.args[3] for c in calls if c.kwargs.get('warp_specialized')}, {256, 2048})
-                self.assertEqual({v['directory'] for v in manifest['variants'] if v.get('activations') == 'a8'},
-                                 {f'{layout}/m{c}-a8' for layout in layouts for c in (256, 2048)})
-                self.assertFalse(any(c.kwargs.get(key) for c in calls
-                                     for key in ('wire_input', 'compact_weights', 'row_addresses', 'decode_schedule')))
-                self.assertEqual(package.verify(out)['codebook'], 'fitq')
-            for options in (dict(profiles=('tp3-width256',)), dict(profiles=even, compact=True)):
-                with self.subTest(bits=bits, **options), tempfile.TemporaryDirectory() as root:
-                    with self.assertRaisesRegex(ValueError, 'FITQ has no compact|no compact companions'):
-                        self.build_fixture(Path(root), 'spark', bits, geometry='qwen4moe', capacities=(1,),
-                                           codebook='fitq', **options)
+        with self.subTest(bits=bits), tempfile.TemporaryDirectory() as root:
+            out, manifest, calls, _ = self.build_fixture(
+                Path(root), 'spark', bits, geometry='qwen4moe', capacities=(1, 80, 256, 2048),
+                codebook='fitq', profiles=even)
+            self.assertEqual((manifest['role'], manifest['compute']), ('spark', [12, 1]))
+            self.assertTrue(all(v['bits'] == list(bits) for v in manifest['variants']))
+            layouts = {v['directory'].split('/')[0] for v in manifest['variants']}
+            self.assertEqual(layouts, {f'tp{w}-rank{r}' for w in (1, 2, 4) for r in range(w)})
+            self.assertEqual({c.args[3] for c in calls if c.kwargs.get('warp_specialized')}, {256, 2048})
+            self.assertEqual({v['directory'] for v in manifest['variants'] if v.get('activations') == 'a8'},
+                             {f'{layout}/m{c}-a8' for layout in layouts for c in (256, 2048)})
+            self.assertFalse(any(c.kwargs.get(key) for c in calls
+                                 for key in ('wire_input', 'compact_weights', 'row_addresses', 'decode_schedule')))
+            self.assertEqual(package.verify(out)['codebook'], 'fitq')
+        for options in (dict(profiles=('tp3-width256',)), dict(profiles=even, compact=True)):
+            with self.subTest(bits=bits, **options), tempfile.TemporaryDirectory() as root:
+                with self.assertRaisesRegex(ValueError, 'FITQ has no compact|no compact companions'):
+                    self.build_fixture(Path(root), 'spark', bits, geometry='qwen4moe', capacities=(1,),
+                                       codebook='fitq', **options)
 
     def test_qwen4moe_fitq_q_spark_builds_omit_row_addressed_segments(self):
         even = ('tp1-width512', 'tp2-width256', 'tp4-width128')
@@ -3204,7 +3186,7 @@ class PackageProfileTests(unittest.TestCase):
 
     def test_nemochonk_flash_and_nano_fitq2_packaging_and_fail_closed_pin_guard(self):
         # #993 Phase 3: NemoChonk Flash (1536, 7168, 512, 10) and Nano (768, 4096, 512, 10)
-        # ungated clamped_relu2(16.0) FITQ 2.0 packages (Format 3 FP32 srow=4 default + srow=2),
+        # ungated clamped_relu2(16.0) FITQ 2.0 packages,
         # SM120 coordinator A16 & opt-in --fitq-q-a8 broadcast_suh, SM121 Spark A16-only (#31367),
         # m16 canonical decode tile pinning, zero segments, and fail-closed old-pin refusal.
         self.assertEqual(package.GEOMETRIES['nemochonk_flash'], (1536, 7168, 512, 10))
@@ -3242,41 +3224,40 @@ class PackageProfileTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'ungated clamped_relu2 FITQ 2.0 requires a newer SparkInfer pin'):
                 self.build_fixture(
                     Path(root), 'coordinator', (10325, 10235), geometry='nemochonk_flash',
-                    capacities=(1, 16, 256), codebook='fitq', fitq_srow_bytes=4, nemochonk_fitq_pin=False,
+                    capacities=(1, 16, 256), codebook='fitq', nemochonk_fitq_pin=False,
                 )
             self.assertFalse((Path(root) / 'package').exists())
 
         capacities = (1, 16, 80, 128, 256, 1024, 4096)
         for geom in ('nemochonk_flash', 'nemochonk_nano'):
-            for srow in (4, 2):
-                with self.subTest(geom=geom, srow=srow), tempfile.TemporaryDirectory() as root:
-                    out, manifest, calls, _ = self.build_fixture(
-                        Path(root), 'coordinator', (10325, 10235), geometry=geom,
-                        capacities=capacities, codebook='fitq', fitq_srow_bytes=srow,
-                    )
-                    self.caps.require_routed_ungated_clamped_relu2_fitq.assert_called_once_with()
-                    self.assertEqual(manifest['fitq_srow_bytes'], srow)
-                    self.assertEqual(manifest['codebook'], 'fitq')
-                    self.assertEqual({v['directory'].split('/')[0] for v in manifest['variants']}, {'rtx-tp1', 'rtx-tp2'})
-                    self.assertTrue(all(v.get('activations', 'a16') == 'a16' for v in manifest['variants']))
-                    self.assertFalse(any(v.get('warp_specialized') for v in manifest['variants']))
-                    self.assertEqual(
-                        {v['capacity']: v.get('route_block', 8) for v in manifest['variants']},
-                        {c: 64 if c >= 1024 else 8 for c in capacities},
-                    )
-                    # m16 is pinned to the canonical m1 tile (64, 256, 64, 256) so m1..m128 match bitwise.
-                    m16_tiles = {tuple(v['tile']) for v in manifest['variants'] if v['capacity'] == 16}
-                    self.assertEqual(m16_tiles, {(64, 256, 64, 256)})
-                    self.assertTrue(all(c.kwargs.get('activation') == 'clamped_relu2' for c in calls))
-                    self.assertTrue(all(c.kwargs.get('swiglu_limit') == 16.0 for c in calls))
-                    self.assertFalse(any(c.kwargs.get(k) for c in calls for k in ('wire_input', 'compact_weights', 'row_addresses')))
-                    self.assertEqual(package.verify(out)['fitq_srow_bytes'], srow)
+            with self.subTest(geom=geom), tempfile.TemporaryDirectory() as root:
+                out, manifest, calls, _ = self.build_fixture(
+                    Path(root), 'coordinator', (10325, 10235), geometry=geom,
+                    capacities=capacities, codebook='fitq',
+                )
+                self.caps.require_routed_ungated_clamped_relu2_fitq.assert_called_once_with()
+                self.assertEqual(manifest['fitq_abi'], 1)
+                self.assertEqual(manifest['codebook'], 'fitq')
+                self.assertEqual({v['directory'].split('/')[0] for v in manifest['variants']}, {'rtx-tp1', 'rtx-tp2'})
+                self.assertTrue(all(v.get('activations', 'a16') == 'a16' for v in manifest['variants']))
+                self.assertFalse(any(v.get('warp_specialized') for v in manifest['variants']))
+                self.assertEqual(
+                    {v['capacity']: v.get('route_block', 8) for v in manifest['variants']},
+                    {c: 64 if c >= 1024 else 8 for c in capacities},
+                )
+                # m16 is pinned to the canonical m1 tile (64, 256, 64, 256) so m1..m128 match bitwise.
+                m16_tiles = {tuple(v['tile']) for v in manifest['variants'] if v['capacity'] == 16}
+                self.assertEqual(m16_tiles, {(64, 256, 64, 256)})
+                self.assertTrue(all(c.kwargs.get('activation') == 'clamped_relu2' for c in calls))
+                self.assertTrue(all(c.kwargs.get('swiglu_limit') == 16.0 for c in calls))
+                self.assertFalse(any(c.kwargs.get(k) for c in calls for k in ('wire_input', 'compact_weights', 'row_addresses')))
+                self.assertEqual(package.verify(out)['fitq_abi'], 1)
 
         # SM120 coordinator opt-in --fitq-q-a8 emits broadcast_suh=True A8 prefill siblings (>128) cleanly.
         with tempfile.TemporaryDirectory() as root:
             out, manifest, calls, _ = self.build_fixture(
                 Path(root), 'coordinator', (10325, 10235), geometry='nemochonk_flash',
-                capacities=(1, 16, 128, 256, 1024), codebook='fitq', fitq_srow_bytes=4, fitq_q_a8=True,
+                capacities=(1, 16, 128, 256, 1024), codebook='fitq', fitq_q_a8=True,
             )
             a8_dirs = {v['directory'] for v in manifest['variants'] if v.get('activations') == 'a8'}
             self.assertEqual(a8_dirs, {f'{layout}/m{c}-a8' for layout in ('rtx-tp1', 'rtx-tp2') for c in (256, 1024)})
@@ -3285,7 +3266,7 @@ class PackageProfileTests(unittest.TestCase):
                 self.assertEqual((meta['activation'], meta['swiglu_limit']), ('clamped_relu2', 16.0))
                 self.assertTrue(meta['fitq_ws_a8']['broadcast_suh'])
                 self.assertFalse(meta['fitq_ws_a8'].get('shared_fc1_rotation', False))
-            self.assertEqual(package.verify(out)['fitq_srow_bytes'], 4)
+            self.assertEqual(package.verify(out)['fitq_abi'], 1)
 
         # SM121 Spark runs A16 only (cooperative decode + WS A16 prefill, zero -a8 siblings, zero segments),
         # and refuses --fitq-q-a8 fail-closed (#31367).
@@ -3294,7 +3275,7 @@ class PackageProfileTests(unittest.TestCase):
                 out, manifest, calls, _ = self.build_fixture(
                     Path(root), 'spark', bits, geometry='nemochonk_flash',
                     capacities=(1, 16, 80, 128, 256, 1024), codebook='fitq',
-                    profiles=('tp2-width3584', 'tp8-width896'), fitq_srow_bytes=4, segments=True,
+                    profiles=('tp2-width3584', 'tp8-width896'), segments=True,
                 )
                 self.assertFalse(any(v.get('activations') == 'a8' for v in manifest['variants']))
                 self.assertFalse(any(v.get('row_addresses') for v in manifest['variants']))
@@ -3304,21 +3285,21 @@ class PackageProfileTests(unittest.TestCase):
                 tp2_m16 = next(v['tile'] for v in manifest['variants'] if v['directory'] == 'tp2-rank0/m16')
                 self.assertEqual(tp8_m16, [64, 128, 64, 128])
                 self.assertEqual(tp2_m16, [64, 256, 64, 256])
-                self.assertEqual(package.verify(out)['fitq_srow_bytes'], 4)
+                self.assertEqual(package.verify(out)['fitq_abi'], 1)
 
         with tempfile.TemporaryDirectory() as root:
             with self.assertRaisesRegex(ValueError, r'--fitq-q-a8 is unsupported on Spark for ungated nemochonk_flash'):
                 self.build_fixture(
                     Path(root), 'spark', (10325, 10235), geometry='nemochonk_flash',
                     capacities=(1, 256), codebook='fitq', profiles=('tp2-width3584',),
-                    fitq_srow_bytes=4, fitq_q_a8=True,
+                    fitq_q_a8=True,
                 )
 
         # Non-NemoChonk FITQ packages never invoke require_routed_ungated_clamped_relu2_fitq.
         with tempfile.TemporaryDirectory() as root:
             self.build_fixture(
                 Path(root), 'coordinator', (10325, 10235), geometry='qwen4moe',
-                capacities=(1, 256), codebook='fitq', fitq_srow_bytes=4, nemochonk_fitq_pin=False,
+                capacities=(1, 256), codebook='fitq', nemochonk_fitq_pin=False,
             )
             self.caps.require_routed_ungated_clamped_relu2_fitq.assert_not_called()
 
@@ -3347,7 +3328,7 @@ class PackageProfileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             out, manifest, _, _ = self.build_fixture(
                 Path(root), 'spark', (10325, 10235), geometry='nemochonk_nano',
-                capacities=(1,), codebook='fitq', profiles=('tp2-width2048',), fitq_srow_bytes=4,
+                capacities=(1,), codebook='fitq', profiles=('tp2-width2048',),
             )
             self.assertEqual(package.verify(out)['geometry'], 'nemochonk_nano')
             forge_intermediate(out, manifest, 'tp2-rank0/m1', 4096)
@@ -3359,7 +3340,7 @@ class PackageProfileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             out, manifest, _, _ = self.build_fixture(
                 Path(root), 'coordinator', (10325, 10235), geometry='nemochonk_nano',
-                capacities=(1,), codebook='fitq', fitq_srow_bytes=4,
+                capacities=(1,), codebook='fitq',
             )
             self.assertEqual(package.verify(out)['geometry'], 'nemochonk_nano')
             forge_intermediate(out, manifest, 'rtx-tp2/m1', 4096)
@@ -3371,7 +3352,7 @@ class PackageProfileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             out, manifest, _, _ = self.build_fixture(
                 Path(root), 'spark', (10325, 10235), geometry='nemochonk_nano',
-                capacities=(1,), codebook='fitq', profiles=('tp2-width2048',), fitq_srow_bytes=4,
+                capacities=(1,), codebook='fitq', profiles=('tp2-width2048',),
             )
             src_dir = out / 'tp2-rank0'
             dst_dir = out / 'tp3-rank0'

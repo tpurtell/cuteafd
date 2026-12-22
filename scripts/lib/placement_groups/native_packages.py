@@ -64,14 +64,10 @@ def exl3_variants(package, geometry, args):
     codebook = args.get("--codebook", "mcg")
     package.check_codebook(geometry, codebook, bits=bits, role=role)
     capacities = package.package_capacities(geometry, args["--capacities"])
-    srow = int(args["--fitq-srow-bytes"]) if "--fitq-srow-bytes" in args else None
-    package.validate_srow(codebook, bits, srow)
     compute = (12, 0)
     for profile, width, experts, topk, dtype, _ in package.profiles_for_role(role, geometry):
         for rows in capacities:
             options = dict(compile_only=True, hidden=package.GEOMETRIES[geometry][0])
-            if srow is not None:
-                options["fitq_srow_bytes"] = srow
             if codebook != "mcg":
                 options["codebook"] = codebook
             if package.activation(geometry) != "silu":
@@ -129,6 +125,6 @@ def export(module, context, output):
     if options["--role"] != "coordinator" or 2 * len(options) != len(args):
         raise ValueError("expected coordinator package arguments")
     fp8 = context["exporter"] == "package_fp8_moe_aot.py"
-    if options.keys() - {"--role", "--geometry", "--capacities", *(("--layouts",) if fp8 else ("--bits", "--codebook", "--fitq-srow-bytes"))}:
+    if options.keys() - {"--role", "--geometry", "--capacities", *(("--layouts",) if fp8 else ("--bits", "--codebook"))}:
         raise ValueError("unsupported coordinator package option")
     return (_fp8 if fp8 else _exl3)(module, options["--geometry"], options, output)

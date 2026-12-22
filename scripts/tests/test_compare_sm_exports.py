@@ -2576,7 +2576,6 @@ def _shipped_exl3(monkeypatch, package, extra, output):
             geometry=value("--geometry"), role=value("--role"), codebook=value("--codebook"), bits=bits,
             capacities=value("--capacities"), fitq_q_a8="--fitq-q-a8" in extra,
             qualify_mul1_a8="--qualify-mul1-a8" in extra,
-            fitq_srow_bytes=int(value("--fitq-srow-bytes")) if "--fitq-srow-bytes" in extra else None,
             output=output / "package", build_dir=output / "build"))
     return [json.dumps([width, experts, rows, topk, dtype, bits, options], sort_keys=True)
             for _, _, _, width, experts, rows, topk, dtype, options in shipped]
@@ -2618,7 +2617,7 @@ def test_qwen4_moe_fitq_placement_exports_match_the_package_build(monkeypatch, t
 @pytest.mark.parametrize("role, arch, count", [("spark", (12, 1), (27, 42)), ("coordinator", (12, 0), (18, 28))])
 def test_fitq_q_exports_a8_only_with_its_flag(monkeypatch, tmp_path, bits, q_a8, role, arch, count):
     extra = ["--geometry", "qwen4moe", "--bits", bits, "--capacities", "1,16,80,128,256,1024,2048,2752,4096",
-             "--role", role, "--codebook", "fitq", "--fitq-srow-bytes", "4", "--source-package-layouts",
+             "--role", role, "--codebook", "fitq", "--source-package-layouts",
              *(["--fitq-q-a8"] if q_a8 else [])]
     package = _fitq_package()
     # Compare scheduling independently of the selected pin. The capability tests
@@ -2652,14 +2651,14 @@ def test_glmf_fitq_q_clamp_requires_explicit_geometry(monkeypatch, tmp_path):
         with pytest.raises(ValueError, match="FP32 SiLU or clamped_relu2 coordinator prefill"):
             exporter.export(tmp_path, 2048, 288, 1024, (2020, 2030), "packed", topk=8,
                             output_dtype="fp32", hidden=4096, route_block=64, warp_specialized=True,
-                            codebook="fitq", activations="a8", broadcast_suh=True, fitq_srow_bytes=4,
+                            codebook="fitq", activations="a8", broadcast_suh=True,
                             swiglu_limit=limit, fitq_q_geometry=geometry)
 
 
 @pytest.mark.parametrize("q_a8", [False, True])
 def test_glmf_fitq_q_prefill_preserves_clamp_in_both_exporters(monkeypatch, tmp_path, q_a8):
     extra = ["--geometry", "glmf", "--bits", "2020,2030", "--capacities", "128,1024,4096",
-             "--role", "coordinator", "--codebook", "fitq", "--fitq-srow-bytes", "4",
+             "--role", "coordinator", "--codebook", "fitq",
              *(["--fitq-q-a8"] if q_a8 else [])]
     package = _fitq_package()
     recorded = _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 0))
@@ -2704,7 +2703,7 @@ def test_export_exl3_supports_fitq_with_package_parity(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "export_b12x_exl3_aot", SimpleNamespace(export=lambda *args, **kwargs: None))
     extra = [
         "--geometry", "glmf",
-        "--bits", "4,1046", "--fitq-srow-bytes", "2",
+        "--bits", "4,1046",
         "--capacities", "1,16,256,1024",
         "--role", "coordinator",
         "--codebook", "fitq",

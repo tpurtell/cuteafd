@@ -823,7 +823,7 @@ impl FamilyModel for Model {
                 ));
             }
             if let Some(declared) = self.exl3_codebook {
-                if codebook.marker_book() != declared.marker_book() {
+                if codebook != declared {
                     return Err(format!(
                         "{stem}: EXL3 codebook {} does not match checkpoint codebook {}",
                         codebook.marker(),
@@ -906,7 +906,7 @@ impl FamilyModel for Model {
             });
         }
         if matches!(operand.encoding, Encoding::Exl3 { .. }) {
-            let codebook = self.exl3_codebook.unwrap_or(Exl3Codebook::Fitq);
+            let codebook = self.exl3_codebook.unwrap_or(Exl3Codebook::FitqF32);
             let tiers = if !self.exl3_tiers.is_empty() {
                 self.exl3_tiers.as_slice()
             } else {
@@ -1296,13 +1296,13 @@ impl Family for NemoChonk {
             ),
             None => Err(anyhow::anyhow!(
                 "no verified FITQ 2.0 C5/C6 PROGRAMS.json program bank found \
-                 (requires fitq_srow_bytes == 4 dense policies and ungated clamped_relu2 routed packages)"
+                 (requires fitq_abi == 1 dense policies and ungated clamped_relu2 routed packages)"
             )),
         };
         if let Err(err) = bank_check {
             hints.push(Hint {
                 what: format!("NemoChonk FITQ 2.0 verified AOT program bank unavailable: {err:#}"),
-                how: "Install a verified FITQ 2.0 C5/C6 program bank (`fitq_srow_bytes == 4` dense policies and ungated clamped_relu2 routed packages) and pass its PROGRAMS.json.".into(),
+                how: "Install a verified FITQ 2.0 C5/C6 program bank (`fitq_abi == 1` dense policies and ungated clamped_relu2 routed packages) and pass its PROGRAMS.json.".into(),
             });
         }
 

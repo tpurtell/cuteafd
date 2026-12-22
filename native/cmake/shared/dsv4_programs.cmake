@@ -328,7 +328,7 @@ if(CUTEAFD_ENABLE_MUSE_GLIMMER_AOT)
   # DFlash-2 drafter (#1098): export Glimmer's 10 TP1/TP2 H128-aligned FITQ fq6
   # dense trellis shapes, target static BF16 projections, nvfp4_w4a16_linear
   # programs, and Glimmer DFlash-2 BF16 conv/selector/assistant projections
-  # through the shared coordinator table (opt-in, SM120 only, fitq_srow_bytes=4).
+  # through the shared coordinator table (opt-in, SM120 only, fitq_abi=1).
   list(APPEND CUTEAFD_DENSE_TRELLIS_FAMILIES glimmer)
   foreach(_geom dense_trellis_k6 nvfp4_w4a16)
     if(NOT CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)${_geom}(,|$)")
@@ -480,11 +480,7 @@ if(CUTEAFD_LIVE_ROW_FAMILIES AND NOT context_split_aot STREQUAL "only")
     endif()
   endif()
 endif()
-include("${CMAKE_CURRENT_LIST_DIR}/fitq_srow.cmake")
 if(CUTEAFD_DENSE_TRELLIS_FAMILIES)
-  if(DEFINED CUTEAFD_FITQ_SROW_BYTES)
-    list(APPEND CUTEAFD_DSV4_EXPORT_ARGS --fitq-srow-bytes "${CUTEAFD_FITQ_SROW_BYTES}")
-  endif()
   string(REPLACE ";" "," dense_trellis_families "${CUTEAFD_DENSE_TRELLIS_FAMILIES}")
   list(APPEND CUTEAFD_DSV4_EXPORT_ARGS --dense-trellis-families "${dense_trellis_families}")
   if(CUTEAFD_FITQ_A8_DECODE)

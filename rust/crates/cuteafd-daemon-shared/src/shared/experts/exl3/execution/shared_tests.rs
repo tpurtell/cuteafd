@@ -273,14 +273,14 @@ fn retained_modules_are_measured_once_and_consumed_without_reload() -> Result<()
     Ok(())
 }
 
-/// FITQ binds each tier's raw F16 or F32 row-scale tables to the `w13_global`/`w2_global`
+/// FITQ binds each tier's raw F32 row-scale tables to the `w13_global`/`w2_global`
 /// slots; MCG and MUL1 keep FP32 unit scales there. Every source a FITQ
 /// residency is bound with exists in the loader's plan.
 #[test]
 fn fitq_tier_globals_bind_row_scales_and_mcg_mul1_bind_unit_scales() {
     use cuteafd_loader_io::Exl3Codebook;
     for tier in 0..2 {
-        for codebook in [Exl3Codebook::Mcg, Exl3Codebook::Mul1, Exl3Codebook::Fitq, Exl3Codebook::FitqF32] {
+        for codebook in [Exl3Codebook::Mcg, Exl3Codebook::Mul1, Exl3Codebook::FitqF32] {
             let sources = tier_weight_sources(codebook, tier);
             let global = |field: &str| sources.iter().find(|(f, _)| *f == field).unwrap().1.clone();
             let (w13, w2) = if codebook.is_fitq() {
@@ -294,7 +294,7 @@ fn fitq_tier_globals_bind_row_scales_and_mcg_mul1_bind_unit_scales() {
 }
 
 /// #993 Phase 3: real exported ungated `clamped_relu2` FITQ 2.0 Format 3 manifests
-/// (`fitq_srow_bytes=4`, `bits=[10325, 10235]`, `swiglu_limit=16.0`, `rotation_gate` direct owner,
+/// (`fitq_abi=1`, `bits=[10325, 10235]`, `swiglu_limit=16.0`, `rotation_gate` direct owner,
 /// `fc1` single-width, zero `gate_suh`, SM120 A16/WS-A8 + SM121 A16) validate cleanly through
 /// `check_aot_manifest`, `Exl3Execution::validate_artifact`, `validate_planned_residency`,
 /// `Exl3Workspace::plan`, and `Exl3ReductionPlan`, while refusing `shared_fc1_rotation` on ungated.
@@ -381,7 +381,7 @@ fn nemochonk_ungated_clamped_relu2_fitq2_format3_manifest_and_residency_contract
             "output_dtype": output_dtype,
             "activation": "clamped_relu2",
             "codebook": "fitq",
-            "fitq_srow_bytes": 4,
+            "fitq_abi": 1,
             "bits": tiers,
             "swiglu_limit": 16.0,
             "direct": false,
@@ -447,7 +447,6 @@ fn nemochonk_ungated_clamped_relu2_fitq2_format3_manifest_and_residency_contract
         let dir = tmp.path().join(format!("rtx/m{cap}"));
         let doc = write_manifest(&dir, [12, 0], cap, "fp32", None)?;
         Exl3Codebook::FitqF32.check_aot_manifest(&doc)?;
-        assert!(Exl3Codebook::Fitq.check_aot_manifest(&doc).is_err());
         Exl3Execution::validate_artifact(&dir)?;
         Exl3Execution::validate_planned_residency(&dir, &residency, geom)?;
         rtx_dirs.push(dir);
@@ -541,7 +540,7 @@ fn validate_fitq2_manifest_enforces_option_c_srow_geometry_and_glmf_delegation()
             doc["fitq2_routed_layout"] = serde_json::json!(tag);
         }
         if let Some(bytes) = srow {
-            doc["fitq_srow_bytes"] = serde_json::json!(bytes);
+            doc["fitq_abi"] = serde_json::json!(bytes);
         }
         doc
     };
@@ -567,7 +566,7 @@ fn validate_fitq2_manifest_enforces_option_c_srow_geometry_and_glmf_delegation()
             bits,
             out,
             Some(super::super::fitq2::routed_layout_name(order)),
-            Some(4),
+            Some(1),
         );
         Exl3Execution::validate_fitq2_manifest(&doc, geom, cap, tp, ep, order, compute)?;
         // Mismatched tile order must fail closed with Option-C diagnostic.
@@ -603,7 +602,7 @@ fn validate_fitq2_manifest_enforces_option_c_srow_geometry_and_glmf_delegation()
         [4, FITQ_Q4K6],
         "fp32",
         Some("option_c_input_major"),
-        Some(4),
+        Some(1),
     );
     // 1. Missing fitq2_routed_layout (pre-C6)
     let mut missing_layout = base.clone();
@@ -622,9 +621,9 @@ fn validate_fitq2_manifest_enforces_option_c_srow_geometry_and_glmf_delegation()
         .to_string()
         .contains("Option-C")
     );
-    // 2. Omitted fitq_srow_bytes and fitq_srow_bytes == 2
+    // 2. Omitted fitq_abi and fitq_abi == 2
     let mut omitted_srow = base.clone();
-    omitted_srow.as_object_mut().unwrap().remove("fitq_srow_bytes");
+    omitted_srow.as_object_mut().unwrap().remove("fitq_abi");
     assert!(Exl3Execution::validate_fitq2_manifest(
         &omitted_srow,
         ExpertGeometry::QWEN4_MOE,
@@ -636,7 +635,7 @@ fn validate_fitq2_manifest_enforces_option_c_srow_geometry_and_glmf_delegation()
     )
     .is_err());
     let mut srow2 = base.clone();
-    srow2["fitq_srow_bytes"] = serde_json::json!(2);
+    srow2["fitq_abi"] = serde_json::json!(2);
     assert!(Exl3Execution::validate_fitq2_manifest(
         &srow2,
         ExpertGeometry::QWEN4_MOE,
@@ -703,7 +702,7 @@ fn validate_fitq2_manifest_enforces_option_c_srow_geometry_and_glmf_delegation()
         [FITQ_FQ2, FITQ_FQ3],
         "fp32",
         Some("option_c_input_major"),
-        Some(4),
+        Some(1),
     );
     Exl3Execution::validate_glmf_fitq2(glmf.clone(), 1024, 2)?;
     let mut glmf_unmarked = glmf.clone();

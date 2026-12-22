@@ -332,10 +332,11 @@ impl<'a> DenseTrellis<'a> {
         let mut workspace = geometry.workspace()?;
         validate_manifest([programs.spec(names[0])?, programs.spec(names[1])?, programs.spec(names[2])?],
             geometry, codebook, workspace)?;
+        if fitq_codebook(codebook, geometry.bits) { require_fitq_abi(&programs.spec(names[1])?.geometry)?; }
         let fused = match fused_name {
             Some(name) => {
                 let spec = programs.spec(name)?;
-                check_fitq_stride(&programs.spec(names[1])?.geometry, &spec.geometry)?;
+                check_fitq_abi(&programs.spec(names[1])?.geometry, &spec.geometry)?;
                 let max_rows = validate_fused_manifest(spec, geometry, codebook)?;
                 let raw_f32 = geometry.side == 2;
                 workspace.fused = Some(fused_scratch_bytes(
@@ -357,7 +358,7 @@ impl<'a> DenseTrellis<'a> {
             fused_live: None,
             unfused_live: UnfusedLive { core: None, output: None },
             geometry, workspace, ctas, static_prefill: false,
-            payload_tail: fitq_row_scale_bytes(codebook, geometry, fitq_stride(&programs.spec(names[1])?.geometry)?), split_every_row,
+            payload_tail: fitq_row_scale_bytes(codebook, geometry), split_every_row,
         };
         trellis.workspace.partial = trellis.partial_bytes(geometry.rows);
         Ok(trellis)
@@ -1006,31 +1007,24 @@ fn fitq_codebook(codebook: &str, bits: usize) -> bool {
         | ("fitq_q3k5p5", 10355) | ("fitq_q4k6", 6) | ("fitq_plain8", 8))
 }
 
-/// Absent on the original FP16 programs. Reject explicit malformed values.
-fn fitq_stride(geometry: &serde_json::Value) -> Result<usize> {
-    match geometry.get("fitq_srow_bytes") {
-        None => Ok(2),
-        Some(value) => match value.as_u64() {
-            Some(2) => Ok(2),
-            Some(4) => Ok(4),
-            _ => Err(DenseTrellisError::Invalid("FITQ fitq_srow_bytes")),
-        }
-    }
-}
-
-fn check_fitq_stride(a: &serde_json::Value, b: &serde_json::Value) -> Result<()> {
-    if fitq_stride(a)? != fitq_stride(b)? {
-        return Err(DenseTrellisError::Invalid("FITQ row-scale width mismatch"));
+/// Untagged banks may read FP16 row scales.
+fn require_fitq_abi(geometry: &serde_json::Value) -> Result<()> {
+    if geometry["fitq_abi"].as_u64() != Some(1) {
+        return Err(DenseTrellisError::Invalid("FITQ fitq_abi mismatch"));
     }
     Ok(())
 }
 
-/// Compare a checkpoint's physical scale width to the dense package ABI.
-pub fn validate_fitq_srow(manifest: &serde_json::Value, stride: usize) -> Result<()> {
-    if stride != 0 && fitq_stride(&manifest["families"]["dense_trellis_k6"])? != stride {
-        return Err(DenseTrellisError::Invalid("FITQ row-scale width differs from checkpoint"));
+fn check_fitq_abi(a: &serde_json::Value, b: &serde_json::Value) -> Result<()> {
+    if a.get("fitq_abi").is_some() || b.get("fitq_abi").is_some() {
+        require_fitq_abi(a)?;
+        require_fitq_abi(b)?;
     }
     Ok(())
+}
+
+pub fn validate_fitq_abi(manifest: &serde_json::Value) -> Result<()> {
+    require_fitq_abi(&manifest["families"]["dense_trellis_k6"])
 }
 
 /// Validates that a `trellis_input` program's `geometry["k_order"]` matches the activation order
@@ -1060,8 +1054,8 @@ pub fn validate_input_k_order(input_geometry: &serde_json::Value, codebook: &str
 }
 
 /// A FITQ core program reads one native row scale per output after its tiles.
-fn fitq_row_scale_bytes(codebook: &str, g: DenseTrellisGeometry, stride: usize) -> usize {
-    if fitq_codebook(codebook, g.bits) { stride * g.output } else { 0 }
+fn fitq_row_scale_bytes(codebook: &str, g: DenseTrellisGeometry) -> usize {
+    if fitq_codebook(codebook, g.bits) { 4 * g.output } else { 0 }
 }
 
 fn validate_manifest(specs: [&ProgramSpec; 3], g: DenseTrellisGeometry, codebook: &str,
@@ -1202,7 +1196,7 @@ fn validate_fused_live_manifest(live_spec: &ProgramSpec, base_spec: &ProgramSpec
     if live_spec.geometry["live_rows"].as_bool() != Some(true) {
         return Err(DenseTrellisError::Invalid("fused K8 _live manifest missing live_rows"));
     }
-    check_fitq_stride(&live_spec.geometry, &base_spec.geometry)?;
+    check_fitq_abi(&live_spec.geometry, &base_spec.geometry)?;
     let live_max_rows = validate_fused_manifest(live_spec, g, codebook)?;
     if live_max_rows != base_max_rows {
         return Err(DenseTrellisError::Invalid("fused K8 _live capacity differs from base"));
@@ -1289,11 +1283,12 @@ fn validate_policy(manifest: &serde_json::Value, policy: &DenseTrellisPolicy, ro
         input_dtype: TrellisDType::Bf16, output_dtype };
     validate_manifest([&specs[0], &specs[1], &specs[2]], geometry, codebook, geometry.workspace()?)?;
     if fitq_codebook(codebook, bits) {
-        check_fitq_stride(&manifest["families"]["dense_trellis_k6"], &specs[1].geometry)?;
+        validate_fitq_abi(manifest)?;
+        require_fitq_abi(&specs[1].geometry)?;
     }
     if let Some(fused_name) = policy.fused_program_for(output_dtype) {
         let fused_spec = parse_manifest_spec(entries, fused_name)?;
-        check_fitq_stride(&specs[1].geometry, &fused_spec.geometry)?;
+        check_fitq_abi(&specs[1].geometry, &fused_spec.geometry)?;
         validate_fused_manifest(&fused_spec, geometry, codebook)?;
         names.push(fused_name.to_owned());
     }
@@ -1852,7 +1847,7 @@ mod tests {
         let input = |name: &str| entry(name, 4096, INPUT, 2, json!({}),
             json!({"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096, "k_order": "fitq2"}));
         let core = |name: &str, cap: usize| entry(name, cap, CORE, 3, json!({"partial": cap * n * 4}),
-            json!({"abi_version": 1, "input_features": k, "output_features": n, "bits": 6, "codebook": "fitq_q4k6", "sharded_side": 1,
+            json!({"abi_version": 1, "fitq_abi": 1, "input_features": k, "output_features": n, "bits": 6, "codebook": "fitq_q4k6", "sharded_side": 1,
                 "rotation_count": 1, "max_rows": cap, "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16", "ctas_per_sm": 4}));
         let output = |name: &str| entry(name, 4096, OUTPUT, 2, json!({}),
             json!({"features": n, "output_dtype": "bf16", "max_rows": 4096}));
@@ -2279,11 +2274,10 @@ mod tests {
         for (codebook, bits) in [("fitq_t4", 4), ("fitq_q3k4p5", 10345), ("fitq_q3k5", 1035),
             ("fitq_q3k5p5", 10355), ("fitq_q4k6", 6), ("fitq_plain8", 8)] {
             let g = DenseTrellisGeometry { bits, ..geometry() };
-            assert_eq!(fitq_row_scale_bytes(codebook, g, 2), 2 * g.output);
-            assert_eq!(fitq_row_scale_bytes(codebook, g, 4), 4 * g.output);
-            let native = serde_json::json!({"fitq_srow_bytes":4});
-            assert!(check_fitq_stride(&native, &serde_json::json!({})).is_err());
-            assert!(fitq_stride(&serde_json::json!({"fitq_srow_bytes":null})).is_err());
+            assert_eq!(fitq_row_scale_bytes(codebook, g), 4 * g.output);
+            let native = serde_json::json!({"fitq_abi":1});
+            assert!(check_fitq_abi(&native, &serde_json::json!({})).is_err());
+            assert!(require_fitq_abi(&serde_json::json!({"fitq_abi":null})).is_err());
             let mut s = specs(g);
             s[1].geometry["codebook"] = json!(codebook);
             // FITQ policy bound to natural-order native_input (missing k_order) must fail closed.
@@ -2296,7 +2290,7 @@ mod tests {
             }
             // A FITQ code at another width is no codebook at all.
             let other = DenseTrellisGeometry { bits: if bits == 6 { 8 } else { 6 }, ..g };
-            assert_eq!(fitq_row_scale_bytes(codebook, other, 2), 0);
+            assert_eq!(fitq_row_scale_bytes(codebook, other), 0);
             let mut s = specs(other);
             s[0].geometry["k_order"] = json!("fitq2");
             s[1].geometry["codebook"] = json!(codebook);
@@ -2304,7 +2298,7 @@ mod tests {
         }
         for codebook in ["mcg", "mul1", "e4m3", "f16"] {
             for bits in [4, 6, 8] {
-                assert_eq!(fitq_row_scale_bytes(codebook, DenseTrellisGeometry { bits, ..geometry() }, 2), 0);
+                assert_eq!(fitq_row_scale_bytes(codebook, DenseTrellisGeometry { bits, ..geometry() }), 0);
             }
         }
     }
@@ -2733,7 +2727,7 @@ pub fn validate_package_a8(manifest: &serde_json::Value, input: usize, output: u
     let Some(program) = &policy.a8_program else { return Ok(None) };
     let entries = manifest["programs"].as_array().ok_or(DenseTrellisError::Invalid("program inventory"))?;
     let spec = parse_manifest_spec(entries, program)?;
-    check_fitq_stride(&manifest["families"]["dense_trellis_k6"], &spec.geometry)?;
+    if fitq_codebook(codebook, bits) { validate_fitq_abi(manifest)?; require_fitq_abi(&spec.geometry)?; }
     let capacity_rows = validate_a8_manifest(&spec, &policy)?;
     if rows == 0 || rows > capacity_rows { return Err(DenseTrellisError::Invalid("FITQ A8 row capacity")); }
     Ok(Some(A8Bundle { programs: vec![program.clone()], capacity_rows,
@@ -2749,7 +2743,8 @@ pub fn validate_package_a8_decode(manifest: &serde_json::Value, input: usize, ou
     let Some(program) = &policy.a8_decode_program else { return Ok(None) };
     let entries = manifest["programs"].as_array().ok_or(DenseTrellisError::Invalid("program inventory"))?;
     let spec = parse_manifest_spec(entries, program)?;
-    check_fitq_stride(family, &spec.geometry)?;
+    require_fitq_abi(family)?;
+    require_fitq_abi(&spec.geometry)?;
     let capacity_rows = validate_a8_decode_manifest(&spec, &policy)?;
     if rows == 0 || rows > capacity_rows { return Err(DenseTrellisError::Invalid("FITQ INT8 decode row capacity")); }
     Ok(Some(A8Bundle { programs: vec![program.clone()], capacity_rows,
@@ -3285,7 +3280,7 @@ impl<'a> DenseTrellisDispatch<'a> {
     pub fn bind_a8(&mut self, programs: &'a Programs<'a>) -> Result<()> {
         let name = self.policy.a8_program.clone()
             .ok_or(DenseTrellisError::Invalid("FITQ A8 program absent from the row policy"))?;
-        check_fitq_stride(&self.native.core.spec().geometry, &programs.spec(&name)?.geometry)?;
+        check_fitq_abi(&self.native.core.spec().geometry, &programs.spec(&name)?.geometry)?;
         let max_rows = validate_a8_manifest(programs.spec(&name)?, &self.policy)?;
         if self.native.geometry.rows > max_rows { return Err(DenseTrellisError::Invalid("FITQ A8 row capacity")); }
         let scratch = fitq_a8_scratch_bytes(max_rows, self.policy.input)?;
@@ -3325,7 +3320,7 @@ impl<'a> DenseTrellisDispatch<'a> {
         let name = self.policy.a8_decode_program.clone()
             .ok_or(DenseTrellisError::Invalid("FITQ INT8 decode program absent from the row policy"))?;
         let spec = programs.spec(&name)?;
-        check_fitq_stride(&self.native.core.spec().geometry, &spec.geometry)?;
+        check_fitq_abi(&self.native.core.spec().geometry, &spec.geometry)?;
         let max_rows = validate_a8_decode_manifest(spec, &self.policy)?;
         if rows == 0 || rows > max_rows { return Err(DenseTrellisError::Invalid("FITQ INT8 decode row capacity")); }
         let scratch = fitq_a8_decode_scratch_bytes(max_rows, self.policy.input, self.policy.output)?;
@@ -3658,8 +3653,9 @@ impl<'a> GroupedTrellis<'a> {
         let (input, core, output) = (input?, core?, output?);
         let splits = k.div_ceil(1024);
         let tail = if fitq_codebook(&base.codebook, base.bits) {
-            check_fitq_stride(&programs.spec(&base.native)?.geometry, &core.geometry)?;
-            fitq_stride(&core.geometry)? * n
+            check_fitq_abi(&programs.spec(&base.native)?.geometry, &core.geometry)?;
+            require_fitq_abi(&core.geometry)?;
+            4 * n
         } else { 0 };
         validate_input_k_order(&input.geometry, &base.codebook, base.bits)?;
         let capacity = grouped.max_rows as u32;
@@ -4010,6 +4006,7 @@ mod grouped_tests {
             .chain(live.then_some("live_rows_ptr"))
             .map(|p| json!({"name": p})).collect::<Vec<_>>();
         let geom = |mut g: serde_json::Value, live: bool| {
+            if g["codebook"].as_str().is_some_and(|book| book.starts_with("fitq_")) { g["fitq_abi"] = 1.into(); }
             if live { g["live_rows"] = json!(true); }
             g
         };
@@ -4356,6 +4353,7 @@ mod two_stripe_tests {
             .chain(live.then_some("live_rows_ptr"))
             .map(|p| json!({"name": p})).collect::<Vec<_>>();
         let geom = |mut g: serde_json::Value, live: bool| {
+            if g["codebook"].as_str().is_some_and(|book| book.starts_with("fitq_")) { g["fitq_abi"] = 1.into(); }
             if live { g["live_rows"] = json!(true); }
             g
         };
@@ -4621,6 +4619,7 @@ mod two_stripe_tests {
             .chain(live.then_some("live_rows_ptr"))
             .map(|p| json!({"name": p})).collect::<Vec<_>>();
         let geom = |mut g: serde_json::Value, live: bool| {
+            if g["codebook"].as_str().is_some_and(|book| book.starts_with("fitq_")) { g["fitq_abi"] = 1.into(); }
             if live { g["live_rows"] = json!(true); }
             g
         };
@@ -4778,6 +4777,7 @@ mod two_stripe_tests {
             .chain(live.then_some("live_rows_ptr"))
             .map(|p| json!({"name": p})).collect::<Vec<_>>();
         let geom = |mut g: serde_json::Value, live: bool| {
+            if g["codebook"].as_str().is_some_and(|book| book.starts_with("fitq_")) { g["fitq_abi"] = 1.into(); }
             if live { g["live_rows"] = json!(true); }
             g
         };
@@ -4988,14 +4988,14 @@ mod a8_tests {
             "pointers": A8_FUSED.iter().map(|n| json!({"name": n})).collect::<Vec<_>>(),
             "scalars": [{"type": "int32"}, {"type": "int32"}],
             "scratch_bytes_at_capacity": {"scratch": fitq_a8_scratch_bytes(rows, k).unwrap()},
-            "geometry": {"abi_version": 1, "input_features": k, "output_features": policy["output_features"],
+            "geometry": {"abi_version": 1, "fitq_abi": 1, "input_features": k, "output_features": policy["output_features"],
                 "bits": policy["bits"], "codebook": policy["codebook"], "sharded_side": policy["sharded_side"],
                 "rotation_count": 1, "max_rows": rows, "exact_row_cap": rows, "input_dtype": "bf16",
                 "activation_precision": "int8_k128", "fused_h128_ingress": true}})
     }
 
     fn manifest(policy: serde_json::Value, programs: Vec<serde_json::Value>) -> serde_json::Value {
-        json!({"families": {"dense_trellis_k6": {"abi_version": 1, "row_policies": [policy]}}, "programs": programs})
+        json!({"families": {"dense_trellis_k6": {"abi_version": 1, "fitq_abi": 1, "row_policies": [policy]}}, "programs": programs})
     }
 
     #[test]
@@ -5058,7 +5058,7 @@ mod a8_tests {
             "pointers": A8_DECODE_CORE.iter().map(|n| json!({"name": n})).collect::<Vec<_>>(),
             "scalars": [{"type": "int32"}, {"type": "int32"}, {"type": "int32"}],
             "scratch_bytes_at_capacity": {"scratch": fitq_a8_decode_scratch_bytes(rows, k, n).unwrap()},
-            "geometry": {"abi_version": 1, "input_features": k, "output_features": n,
+            "geometry": {"abi_version": 1, "fitq_abi": 1, "input_features": k, "output_features": n,
                 "bits": policy["bits"], "codebook": policy["codebook"], "sharded_side": policy["sharded_side"],
                 "rotation_count": 1, "max_rows": rows, "exact_row_cap": rows, "input_dtype": "bf16",
                 "activation_precision": "int8_k128"}})
@@ -5077,7 +5077,7 @@ mod a8_tests {
         assert!(validate(&ok, 65).is_err() && validate(&ok, 0).is_err());
         assert!(validate(&manifest(policy.clone(), vec![]), 64).is_err(), "a named but missing record");
         for (path, value) in [("/scratch_bytes_at_capacity/scratch", json!(256)), ("/capacity_rows", json!(128)),
-            ("/geometry/activation_precision", json!("bf16")), ("/geometry/codebook", json!("mul1")),
+            ("/geometry/fitq_abi", json!(2)), ("/geometry/activation_precision", json!("bf16")), ("/geometry/codebook", json!("mul1")),
             ("/geometry/output_features", json!(2048)), ("/geometry/exact_row_cap", json!(32)),
             ("/geometry/rotation_count", json!(2)), ("/pointers/0/name", json!("input"))] {
             let mut entry = decode_entry(&policy, name, 64);
@@ -5108,7 +5108,7 @@ mod a8_tests {
         let record = json!({"input_features": k, "output_features": n, "bits": 6, "codebook": "fitq_q4k6", "sharded_side": 1});
         let entries = vec![
             exact("in", INPUT, 2, json!({}), json!({"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096, "k_order": "fitq2"})),
-            exact("core", CORE, 3, json!({"partial": 4096 * n * 4}), json!({"abi_version": 1, "input_features": k,
+            exact("core", CORE, 3, json!({"partial": 4096 * n * 4}), json!({"abi_version": 1, "fitq_abi": 1, "input_features": k,
                 "output_features": n, "bits": 6, "codebook": "fitq_q4k6", "sharded_side": 1, "rotation_count": 1,
                 "max_rows": 4096, "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16", "ctas_per_sm": 4})),
             exact("out", OUTPUT, 2, json!({}), json!({"features": n, "output_dtype": "bf16", "max_rows": 4096})),

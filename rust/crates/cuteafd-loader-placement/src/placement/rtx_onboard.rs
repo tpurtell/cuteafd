@@ -175,7 +175,7 @@ pub fn exl3_routed_prefill(catalog: &crate::OfficialV41Catalog, manifest: Option
     use crate::plan::fitq_prefill::{Request, AUTO_INT8};
     let codebook = catalog.exl3().context("EXL3 onboarding needs EXL3 expert headers")?.codebook();
     let routed = request.routed();
-    let ships_a8 = (routed == Request::Int8 || routed == Request::Auto && AUTO_INT8.contains(&codebook.marker_book()))
+    let ships_a8 = (routed == Request::Int8 || routed == Request::Auto && AUTO_INT8.contains(&codebook))
         && package_ships_a8(&exl3_rank_package(catalog, manifest, tp)?)?;
     catalog.routed_prefill(request, ships_a8)
 }
@@ -270,6 +270,7 @@ mod tests {
             let capacity: u32 = name[1..].split('-').next().unwrap().parse()?;
             let mut manifest = serde_json::json!({"marker": name, "capacity": capacity});
             if let Some(codebook) = codebook { manifest["codebook"] = codebook.into(); }
+            if codebook == Some("fitq") { manifest["fitq_abi"] = 1.into(); }
             if a8 { manifest["activations"] = "a8".into(); }
             Ok(std::fs::write(directory.join("v41_exl3.json"), serde_json::to_vec(&manifest)?)?)
         };
@@ -289,24 +290,24 @@ mod tests {
         write("m256-a8", Some("fitq"), true)?;
         assert!(package_ships_a8(root.path())?);
         let read = |codebook, capacity, policy| routed_capacity_manifest(root.path(), codebook, capacity, policy);
-        assert_eq!(read(Exl3Codebook::Fitq, 256, Policy::Int8)?["marker"], "m256-a8");
-        assert_eq!(read(Exl3Codebook::Fitq, 256, Policy::Exact)?["marker"], "m256");
+        assert_eq!(read(Exl3Codebook::FitqF32, 256, Policy::Int8)?["marker"], "m256-a8");
+        assert_eq!(read(Exl3Codebook::FitqF32, 256, Policy::Exact)?["marker"], "m256");
         // Decode capacities are A16 under either policy.
-        assert_eq!(read(Exl3Codebook::Fitq, 128, Policy::Int8)?["marker"], "m128");
+        assert_eq!(read(Exl3Codebook::FitqF32, 128, Policy::Int8)?["marker"], "m128");
         // A missing sibling names the opt-out; a mislabeled one is refused in both directions.
-        let missing = format!("{:#}", read(Exl3Codebook::Fitq, 4096, Policy::Int8).unwrap_err());
+        let missing = format!("{:#}", read(Exl3Codebook::FitqF32, 4096, Policy::Int8).unwrap_err());
         assert!(missing.contains("m4096-a8") && missing.contains("EXL3_PREFILL=exact"), "{missing}");
         write("m4096-a8", Some("fitq"), false)?;
-        assert!(read(Exl3Codebook::Fitq, 4096, Policy::Int8).is_err());
+        assert!(read(Exl3Codebook::FitqF32, 4096, Policy::Int8).is_err());
         write("m4096", Some("fitq"), true)?;
-        assert!(read(Exl3Codebook::Fitq, 4096, Policy::Exact).is_err());
+        assert!(read(Exl3Codebook::FitqF32, 4096, Policy::Exact).is_err());
         // The A16 path accepts only the encodings the runtime binds (absent, null, "a16").
         for (label, accepted) in [(serde_json::json!("a16"), true), (serde_json::Value::Null, true),
             (serde_json::json!("A16"), false), (serde_json::json!("int8"), false), (serde_json::json!(16), false)] {
             std::fs::write(root.path().join("m128/v41_exl3.json"), serde_json::to_vec(&serde_json::json!({
-                "marker": "m128", "capacity": 128, "codebook": "fitq", "activations": label}))?)?;
+                "marker": "m128", "capacity": 128, "codebook": "fitq", "fitq_abi": 1, "activations": label}))?)?;
             for policy in [Policy::Int8, Policy::Exact] {
-                assert_eq!(read(Exl3Codebook::Fitq, 128, policy).is_ok(), accepted, "{label} {policy}");
+                assert_eq!(read(Exl3Codebook::FitqF32, 128, policy).is_ok(), accepted, "{label} {policy}");
             }
         }
         // MUL1 siblings name their form (#898); one without it, or of another, is refused.

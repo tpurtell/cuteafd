@@ -361,7 +361,6 @@ wip_native_key() {
     [[ "${CUTEAFD_WIP_ERGO_BMS:-OFF}" != ON ]] || printf 'ergo-bms ON\n'
     [[ "${hy4f_live_core:-OFF}" != ON || "$role" != coordinator ]] || printf 'hy4f-live-core ON\n'
     [[ "${fitq_a8_decode:-OFF}" != ON || "$role" != coordinator ]] || printf 'fitq-a8-decode ON\n'
-    [[ -z "${CUTEAFD_WIP_FITQ_SROW_BYTES:-}" ]] || printf 'fitq-srow-bytes %s\n' "$CUTEAFD_WIP_FITQ_SROW_BYTES"
     printf 'expert-families %s\n' "$(_wip_sorted_tokens "$expert_families")"
     if [[ "$exlr8_aot" == ON ]]; then
       printf 'exlr8-families %s\n' "$(_wip_sorted_tokens "${CUTEAFD_WIP_EXLR8_FAMILIES:-}")"
@@ -465,7 +464,6 @@ cmake \
   -DCUTEAFD_ENABLE_AUDIO_AOT="$audio_aot" \
   -DCUTEAFD_ENABLE_V41_EXPERT_AOT="$v41_expert_aot" \
   -DCUTEAFD_SPARK_TP_ROLES="$spark_tp_roles" \
-  -UCUTEAFD_FITQ_SROW_BYTES ${CUTEAFD_WIP_FITQ_SROW_BYTES:+-DCUTEAFD_FITQ_SROW_BYTES="$CUTEAFD_WIP_FITQ_SROW_BYTES"} \
   -DCUTEAFD_EXPERT_FAMILIES="$expert_families" \
   -DCUTEAFD_GENERIC_SPARK_COUNTS="${CUTEAFD_WIP_GENERIC_SPARK_COUNTS:-}" \
   -DCUTEAFD_FP8_MOE_BF16_FAMILIES="$bf16_families" \

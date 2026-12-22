@@ -769,7 +769,7 @@ impl Opened {
     /// - Mounts `1x` (`RtxShard::Whole`, `rtx-tp1`) or `2x` (`RtxShard::Tp2`, `rtx-tp2`)
     ///   onboarded RTX routed layers (`spark == false`) through shared
     ///   [`rtx::exl3::Exl3Tp2Weights::load_fitq2`] into one admitted rank-wide
-    ///   `DeviceWeightArena` (SM120 Option-C + `fitq_srow_bytes == 4`).
+    ///   `DeviceWeightArena` (SM120 Option-C + `fitq_abi == 1`).
     /// - Admits `1/2/4` pure-TP or `8` EP2 x TP4 Spark ranks (`spark == true`) through ONE
     ///   unified [`SparkAdmission::plan_fitq2`] via
     ///   [`super::fitq2_startup::Fitq2SparkAdmissionPlan`] and connects `SparkLink`.

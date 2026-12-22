@@ -252,7 +252,7 @@ impl Exl3ReductionPlan {
                 "a8_decode"] {
                 result.push(meta[key].as_bool().unwrap_or(false).into());
             }
-            for key in ["bits", "fitq_srow_bytes", "swiglu_limit", "output_dtype",
+            for key in ["bits", "fitq_abi", "swiglu_limit", "output_dtype",
                 "hidden", "intermediate", "experts", "top_k", "sparkinfer_revision"] {
                 result.push(meta[key].clone());
             }
@@ -319,8 +319,7 @@ struct Manifest {
     /// Absent for default MCG; `"mul1"` or `"fitq"` for MUL1 or FITQ exports.
     #[serde(default)]
     codebook: Option<String>,
-    #[serde(default = "default_fitq_stride")]
-    fitq_srow_bytes: u64,
+    fitq_abi: Option<u64>,
     #[serde(default)]
     fitq2_routed_layout: Option<String>,
     /// `null` for an unclamped SwiGLU (GLM).
@@ -383,7 +382,6 @@ struct Manifest {
     #[serde(default)]
     fitq2_slots: Option<cuteafd_loader_placement::formats::fitq2::Fitq2SlotsRecord>,
 }
-fn default_fitq_stride() -> u64 { 2 }
 
 use cuteafd_loader_placement::formats::fitq2::SlotExport;
 
@@ -516,7 +514,7 @@ impl Manifest {
         match self.codebook.as_deref() {
             None => Ok(cuteafd_loader_io::Exl3Codebook::Mcg),
             Some("mul1") => Ok(cuteafd_loader_io::Exl3Codebook::Mul1),
-            Some("fitq") => cuteafd_loader_io::Exl3Codebook::fitq_export(Some(self.fitq_srow_bytes)),
+            Some("fitq") => cuteafd_loader_io::Exl3Codebook::fitq_export(self.fitq_abi),
             Some("mcg") => anyhow::bail!("EXL3 export must omit default mcg codebook"),
             Some(other) => anyhow::bail!("unknown EXL3 codebook {other}"),
         }
@@ -647,7 +645,7 @@ impl Manifest {
         ensure!(self.a8_decode == (kernel == SlotKernel::A8Decode)
             && self.fitq_ws_a8.is_some() == (kernel == SlotKernel::A8Prefill) && self.fitq_ws_a16_fused_sum.is_none(),
             "a FITQ 2.0 slot export of the {kernel:?} kernel carries another program's INT8 or fused-sum contract");
-        ensure!(self.codebook.as_deref() == Some("fitq") && self.fitq_srow_bytes == 4
+        ensure!(self.codebook.as_deref() == Some("fitq") && self.fitq_abi == Some(1)
             && self.descriptor_rows.is_none_or(|rows| rows == 3) && !self.direct && !self.row_addresses
             && !self.wire_input()? && self.warp_specialized == prefill && self.decode_capacity == Some(!prefill)
             && self.route_block == if prefill { 64 } else { 8 } && self.capacity > 0
@@ -670,7 +668,7 @@ impl Manifest {
         if !self.a8_decode { return Ok(()); }
         ensure!(cuteafd_loader_placement::plan::fitq_decode::manifest_a8_decode(&serde_json::json!({
             "a8_decode": true, "activations": self.activations, "codebook": self.codebook, "capacity": self.capacity,
-            "decode_capacity": self.decode_capacity, "direct": self.direct, "fitq_srow_bytes": self.fitq_srow_bytes,
+            "decode_capacity": self.decode_capacity, "direct": self.direct, "fitq_abi": self.fitq_abi,
             "bits": self.bits, "warp_specialized": self.warp_specialized, "row_addresses": self.row_addresses}))?
             && self.fitq_ws_a8.is_none() && self.fitq_ws_a16_fused_sum.is_none()
             && self.route_block == 8 && !self.wire_input()? && self.descriptor_rows.is_none_or(|rows| rows == 3),
@@ -809,11 +807,11 @@ impl Manifest {
              (got compute={expected_compute:?})"
         );
         ensure!(
-            self.codebook.as_deref() == Some("fitq") && self.fitq_srow_bytes == 4,
-            "native FITQ 2.0 routed export requires codebook=\"fitq\" and fitq_srow_bytes == 4 \
-             (got codebook={:?}, fitq_srow_bytes={})",
+            self.codebook.as_deref() == Some("fitq") && self.fitq_abi == Some(1),
+            "native FITQ 2.0 routed export requires codebook=\"fitq\" and fitq_abi == 1 \
+             (got codebook={:?}, fitq_abi={:?})",
             self.codebook,
-            self.fitq_srow_bytes
+            self.fitq_abi
         );
         ensure!(
             self.fitq2_routed_layout.as_deref() == Some(expected),
@@ -1406,7 +1404,7 @@ impl<'a> Exl3Workspace<'a> {
 /// tier's native `fitq_srow` tables for FITQ (the kernel applies srow * unit/2).
 fn tier_weight_sources(codebook: cuteafd_loader_io::Exl3Codebook, tier: usize) -> [(&'static str, String); 6] {
     let (w13_global, w2_global) = match codebook {
-        cuteafd_loader_io::Exl3Codebook::Fitq | cuteafd_loader_io::Exl3Codebook::FitqF32 => (format!("tier{tier}_w13_srow"), format!("tier{tier}_w2_srow")),
+        cuteafd_loader_io::Exl3Codebook::FitqF32 => (format!("tier{tier}_w13_srow"), format!("tier{tier}_w2_srow")),
         cuteafd_loader_io::Exl3Codebook::Mcg | cuteafd_loader_io::Exl3Codebook::Mul1 => ("unit_scales".into(), "unit_scales".into()),
     };
     [
@@ -2090,7 +2088,7 @@ impl<'a> Exl3Execution<'a> {
     /// `routed_tp`, `ep_groups`, `tile_order`, and exact target `expected_compute`
     /// (`[12, 0]` for SM120 RTX, `[12, 1]` for SM121 Spark).
     ///
-    /// Enforces `codebook == "fitq"`, explicit `fitq_srow_bytes == 4` (rejecting `2`
+    /// Enforces `codebook == "fitq"`, explicit `fitq_abi == 1` (rejecting `2`
     /// or omitted), Option-C `fitq2_routed_layout` matching `tile_order`
     /// (`"option_c_input_major"` or `"option_c_n64_major"`), non-segment BF16-core
     /// contract (`!row_addresses`, `!wire_input`), exact compute match, exact
@@ -2116,9 +2114,9 @@ impl<'a> Exl3Execution<'a> {
             geometry.experts
         );
         ensure!(
-            meta.get("fitq_srow_bytes").and_then(|v| v.as_u64()) == Some(4),
-            "native FITQ 2.0 routed export requires explicit fitq_srow_bytes == 4 (got {:?})",
-            meta.get("fitq_srow_bytes")
+            meta.get("fitq_abi").and_then(|v| v.as_u64()) == Some(1),
+            "native FITQ 2.0 routed export requires explicit fitq_abi == 1 (got {:?})",
+            meta.get("fitq_abi")
         );
         let parsed: Manifest = serde::Deserialize::deserialize(meta)?;
         parsed.check_fitq2_layout(tile_order, expected_compute)?;
@@ -3079,7 +3077,7 @@ mod tests {
         let mut manifest = serde_json::json!({
             "schema": "cuteafd.v41-exl3-aot.v1", "output_dtype": "bf16", "sparkinfer_revision": "test",
             "hidden": 4096, "intermediate": 1024, "experts": 288, "capacity": 8192, "top_k": 8, "bits": [4, 1046],
-            "codebook": "fitq", "swiglu_limit": null, "direct": false, "route_block": 64, "sms": 48,
+            "codebook": "fitq", "fitq_abi": 1, "swiglu_limit": null, "direct": false, "route_block": 64, "sms": 48,
             "blocks_per_sm": 1, "objects": [], "row_addresses": true, "input_format": "bf16",
             "buffers": {"workspace": {"bytes": layout[11].2, "dtype": "torch.int32", "allocation": "workspace",
                 "zero_on_create": true}},
@@ -3330,6 +3328,11 @@ mod tests {
                 ] {
                     let mut invalid = segment.clone();
                     invalid[field] = bad;
+                    if field == "codebook" {
+                        let stale = serde_json::from_value::<Manifest>(invalid.clone())?;
+                        assert!(stale.validate_native_contract().unwrap_err().to_string().contains("fitq_abi"));
+                        invalid["fitq_abi"] = 1.into();
+                    }
                     let error = serde_json::from_value::<Manifest>(invalid)?.validate_native_contract().unwrap_err();
                     assert!(error.to_string().contains(expected), "{field}: {error}");
                 }
@@ -3356,9 +3359,10 @@ mod tests {
             fitq_meta["bits"] = serde_json::json!([4, 1046]);
             layout.tiers = vec![4, 1046];
             fitq_meta["codebook"] = serde_json::json!("fitq");
+            fitq_meta["fitq_abi"] = 1.into();
             std::fs::write(&path, serde_json::to_vec(&fitq_meta)?)?;
             assert!(Exl3Execution::validate_planned_residency(root.path(), &layout, geometry).is_err());
-            layout.codebook = cuteafd_loader_io::Exl3Codebook::Fitq;
+            layout.codebook = cuteafd_loader_io::Exl3Codebook::FitqF32;
             assert!(Exl3Execution::validate_planned_residency(root.path(), &layout, geometry).is_err());
             for tier in 0..2 {
                 for plane in ["w13", "w2"] {
@@ -3952,7 +3956,7 @@ mod tests {
         let manifest = |bits: &[usize]| serde_json::json!({
             "schema":"cuteafd.v41-exl3-aot.v1", "output_dtype":"fp32", "sparkinfer_revision":"test",
             "hidden":2048,"intermediate":512,"experts":256,"capacity":4096,"decode_capacity":false,"top_k":8,
-            "bits":bits,"codebook":"fitq","swiglu_limit":null,"direct":false,"route_block":64,"sms":188,
+            "bits":bits,"codebook":"fitq","fitq_abi":1,"swiglu_limit":null,"direct":false,"route_block":64,"sms":188,
             "blocks_per_sm":1,"activations":"a8",
             "fitq_ws_a8":{"abi_version":super::super::fitq_ws_a8::ABI_VERSION,"schedule":"fused","accum_bits":32,
                 "workspace_words":4096,"tok_exp_off":8192,"in_kernel_finalize":false,"activated_stride_bytes":544,
@@ -4037,6 +4041,7 @@ mod tests {
                 "bits":bits,"swiglu_limit":10.0,"direct":false,"route_block":64,"sms":188,
                 "blocks_per_sm":1,"buffers":{},"objects":[],"trellis_lut":{"file":"lut","bytes":16,"sha256":"test"}
             });
+            if codebook == Some("fitq") { manifest["fitq_abi"] = 1.into(); }
             if let Some(codebook) = codebook { manifest["codebook"] = codebook.into(); }
             for (key, value) in keys { manifest[*key] = value.clone(); }
             serde_json::from_value::<Manifest>(manifest).unwrap()
@@ -4401,7 +4406,7 @@ mod tests {
 
     /// #929 Gap 3 & Gap 5: Qwen4 SM120 FITQ Q pairs pin `m16` to `[64, 256, 64, 256]` so
     /// `m1/m16/m80/m128` share one canonical decode reduction signature (`CanonicalDecode` selects
-    /// `m16` for 2..=16 rows), while `m256-a8`/`m1024-a8` validate under `FitqF32` (`fitq_srow_bytes: 4`).
+    /// `m16` for 2..=16 rows), while `m256-a8`/`m1024-a8` validate under `FitqF32` (`fitq_abi: 1`).
     #[test]
     fn qwen4_fitq_q_pair_canonical_decode_tile_parity_and_a8_contract() -> Result<()> {
         use crate::shared::experts::rtx::RtxSelectionPolicy;
@@ -4422,7 +4427,7 @@ mod tests {
             "top_k": 8,
             "bits": bits,
             "codebook": "fitq",
-            "fitq_srow_bytes": 4,
+            "fitq_abi": 1,
             "swiglu_limit": serde_json::Value::Null,
             "direct": false,
             "route_block": 8,
@@ -4449,7 +4454,7 @@ mod tests {
                 "top_k": 8,
                 "bits": bits,
                 "codebook": "fitq",
-                "fitq_srow_bytes": 4,
+                "fitq_abi": 1,
                 "swiglu_limit": serde_json::Value::Null,
                 "direct": false,
                 "route_block": 64,
@@ -4501,7 +4506,6 @@ mod tests {
                     std::fs::create_dir(&dir)?;
                     let meta = make_a8(cap, width, bits);
                     Exl3Codebook::FitqF32.check_aot_manifest(&meta)?;
-                    assert!(Exl3Codebook::Fitq.check_aot_manifest(&meta).is_err());
                     let parsed: Manifest = serde_json::from_value(meta.clone())?;
                     parsed.validate_native_contract()?;
                     parsed.dispatch(Exl3Epilogue::Sum)?;
@@ -4566,7 +4570,6 @@ mod tests {
                 let raw = std::fs::read(dir.join("v41_exl3.json"))?;
                 let meta: serde_json::Value = serde_json::from_slice(&raw)?;
                 Exl3Codebook::FitqF32.check_aot_manifest(&meta)?;
-                assert!(Exl3Codebook::Fitq.check_aot_manifest(&meta).is_err());
                 let parsed: Manifest = serde_json::from_value(meta)?;
                 assert_eq!(parsed.intermediate, expected_width);
                 parsed.validate_native_contract()?;
@@ -4659,7 +4662,7 @@ mod tests {
             "sparkinfer_revision": "test", "hidden": 256, "intermediate": intermediate, "experts": 4,
             "capacity": if kernel.prefill() { 256 } else { 8 }, "decode_capacity": !kernel.prefill(), "top_k": 2,
             "bits": class.menu(), "codebook": "fitq",
-            "fitq_srow_bytes": 4, "fitq2_routed_layout": "option_c_input_major", "swiglu_limit": null,
+            "fitq_abi": 1, "fitq2_routed_layout": "option_c_input_major", "swiglu_limit": null,
             "direct": false, "route_block": if kernel.prefill() { 64 } else { 8 }, "sms": 188, "blocks_per_sm": 1,
             "warp_specialized": kernel.prefill(), "native_info_version": 4,
             "fitq2_slots": {"abi_version": 1, "slot_count": 4, "slot_class": class.name(), "menu": kernel.menu(class),
@@ -5137,7 +5140,7 @@ mod tests {
         let mut manifest = serde_json::json!({
             "schema": "cuteafd.v41-exl3-aot.v1", "output_dtype": "bf16", "sparkinfer_revision": "test",
             "hidden": 4096, "intermediate": 1024, "experts": 288, "capacity": 256, "top_k": 8, "bits": [4, 1046],
-            "codebook": "fitq", "swiglu_limit": 10.0, "direct": false, "route_block": 64, "sms": 48,
+            "codebook": "fitq", "fitq_abi": 1, "swiglu_limit": 10.0, "direct": false, "route_block": 64, "sms": 48,
             "blocks_per_sm": 1, "warp_specialized": true,
             "buffers": {"workspace": {"bytes": 16648, "dtype": "torch.int32", "allocation": "workspace",
                 "zero_on_create": true}},

@@ -187,7 +187,7 @@ def export_jobs(ernie55f_target=False):
         "--decode-rows", "64", "--prefill-rows", "4096", "--context-split", "on",
         *p3c_args,
         "--dense-trellis-families", "kimik3,glm,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,qwen4moe,v41,nemochonk",
-        "--fitq-srow-bytes", "2", "--exlr8-family", "glm,glmf", "--exlr8-role", "coordinator"])]
+        "--exlr8-family", "glm,glmf", "--exlr8-role", "coordinator"])]
     for expert in sorted(experts):
         family, kind = expert.split(":")
         if kind.startswith("exl3-k"):
@@ -201,7 +201,6 @@ def export_jobs(ernie55f_target=False):
                 registry = load("placement_fitq", ROOT / "python/tools/lib/_fitq_aot.py")
                 pair = {tag: pair for pair, tag in registry.FITQ_NATIVE_TAGS.items()}[bits]
                 tiers = list(map(str, pair))
-                codebook_args += ["--fitq-srow-bytes", "2"]
             jobs.append((f"exl3/exl3-{family}-k{bits}{suffix}", "package_exl3_aot.py", [
                 "--geometry", family, "--bits", ",".join(tiers), "--capacities",
                 compare.EXL3_CAPACITIES_KIMIK3 if family == "kimik3" else compare.EXL3_CAPACITIES,

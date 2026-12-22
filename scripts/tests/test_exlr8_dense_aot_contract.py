@@ -963,7 +963,7 @@ def test_native_segment_geometry_is_in_coordinator_and_spark_manifests(tmp_path)
         assert (build / "scope.txt").read_text().split(",").count("native_experts") == 1
 
 
-def test_routed_fitq_markers_select_the_glm_flash_k46_fitq_package(tmp_path, monkeypatch):
+def test_routed_fitq_markers_reject_legacy_glm_flash_packages(tmp_path, monkeypatch):
     """Routed .fitq markers select exl3-glmf-k4q4k6-fitq on both scopes; mixed or non-Flash FITQ fails closed."""
     import json
     import pytest
@@ -978,96 +978,9 @@ def test_routed_fitq_markers_select_the_glm_flash_k46_fitq_package(tmp_path, mon
         values = dict(MODEL_ID=model, MODEL_REVISION='rev', SPARK_COUNT='4', RTX_GPUS='1')
         return aot.family_scopes([dict(family=family, name='card', config=None)], lambda _: values)
 
-    fitq = {f'{routed}.{suffix}': 's1.safetensors' for suffix in ('trellis', 'fitq', 'fitq_srow')}
-    flash = scopes('glm5_flash', 'test/GLM-5.3-Flash-FITQ', fitq)
-    for key in ('CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES', 'CUTEAFD_WIP_EXPERT_FAMILIES'):
-        families = set(flash[key].split(';'))
-        assert 'glmf:exl3-k4q4k6-fitq' in families and not {'glmf:exl3-k34', 'glmf:exl3-k34-mul1'} & families
-    with pytest.raises(ValueError, match='GLM 5.3 Flash, Qwen4 MoE and NemoChonk only'):
-        scopes('glm5', 'test/GLM-5.3-FITQ', fitq)
-    with pytest.raises(ValueError, match=r'mixed routed EXL3 codebooks \(\.mul1 and \.fitq\)'):
-        scopes('glm5_flash', 'test/GLM-5.3-Flash-mixed', {**fitq, 'model.layers.1.mlp.experts.1.up_proj.mul1': 's1.safetensors'})
-    with pytest.raises(ValueError, match=r'no routed \.mcg, \.mul1 or \.fitq markers'):
-        scopes('glm5_flash', 'test/GLM-5.3-Flash-dense', {'language_model.lm_head.fitq': 's0.safetensors'})
-
-
-def test_fitq_wip_uses_stored_row_scale_dtype_and_native_codebook_tags(tmp_path, monkeypatch):
-    import json
-    import pytest
-
-    monkeypatch.setenv('HF_HOME', str(tmp_path))
-    first = 'model.language_model.layers.0.mlp.experts.0.up_proj'
-    second = first.replace('.up_proj', '.gate_proj')
-    for case, (dtype, width, codes, tag) in enumerate([
-            ('float16', '2', ('fitq_t4', 'fitq_t4'), '4q4k6'),
-            ('float32', '4', ('fitq_t4', 'fitq_q4k6'), '4q4k6'),
-            ('float32', '4', ('fitq_q4k6', 'fitq_q4k6'), '4q4k6'),
-            ('float32', '4', ('fitq_q3k2p5', 'fitq_q2k3p5'), 'q3k2p5q2k3p5'),
-            ('float32', '4', ('fitq_fq2', 'fitq_fq2'), 'fq2fq3'),
-            ('float32', '4', ('fitq_fq3', 'fitq_fq3'), 'fq2fq3'),
-            ('float32', '4', ('fitq_fq3', 'fitq_fq2'), 'fq2fq3'),
-            ('float32', '4', ('fitq_fq2', 'fitq_q3k2p5'), 'fq2q3k2p5'),
-            ('float32', '4', ('fitq_q3k2p5', 'fitq_fq3'), 'q3k2p5fq3'),
-            ('float32', '4', ('fitq_fq3', 'fitq_q2k3p5'), 'fq3q2k3p5'),
-            ('float32', '4', ('fitq_t4', 'fitq_fq3'), 'fq34'),
-            ('float32', '4', ('fitq_q2k3p5', 'fitq_t4'), 'q2k3p54'),
-            ('float32', '4', ('fitq_q2k3p5', 'fitq_q3k4p5'), 'q2k3p5q3k4p5'),
-            ('float32', '4', ('fitq_t4', 'fitq_q3k4p5'), '4q3k4p5'),
-            ('float32', '4', ('fitq_t4', 'fitq_q3k5'), '4q3k5'),
-            ('float32', '4', ('fitq_q3k4p5', 'fitq_q3k5'), 'q3k4p5q3k5'),
-            # Flat half steps map to their canonical exported pair with an empty second tier (#929).
-            ('float32', '4', ('fitq_q3k2p5', 'fitq_q3k2p5'), 'q3k2p5fq3'),
-            ('float32', '4', ('fitq_q2k3p5', 'fitq_q2k3p5'), 'q2k3p54'),
-            ('float32', '4', ('fitq_q3k4p5', 'fitq_q3k4p5'), '4q3k4p5'),
-            ('float32', '4', ('fitq_q3k5', 'fitq_q3k5'), '4q3k5')]):
-        model = f'test/FITQ-{case}'
-        snap = tmp_path / ('hub/models--' + model.replace('/', '--') + '/snapshots/rev')
-        snap.mkdir(parents=True)
-        fmt = 2 if width == '2' else 3
-        quant = {'quant_method': 'exl3', 'fitq_format': fmt}
-        config = {'quantization_config': quant, 'text_config': {'quantization_config': quant.copy()}}
-        (snap / 'config.json').write_text(json.dumps(config))
-        storage = {name: dict(codebook=code, stored_tensors={name + '.fitq_srow': dict(torch_dtype=dtype)})
-                   for name, code in zip((first, second), codes)}
-        (snap / 'quantize_config.json').write_text(json.dumps({'fitq_format': fmt, 'tensor_storage': storage}))
-        (snap / 'model.safetensors.index.json').write_text(json.dumps({'weight_map': {
-            f'{name}.{suffix}': 's1.safetensors' for name in storage for suffix in ('trellis', 'fitq', 'fitq_srow')}}))
-        values = dict(MODEL_ID=model, MODEL_REVISION='rev', SPARK_COUNT='2', RTX_GPUS='1')
-        for family, geometry in [('glm5_flash', 'glmf'), ('qwen4_moe', 'qwen4moe')]:
-            env = aot.family_scopes([dict(family=family, resolved_values=values)], None)
-            assert env['CUTEAFD_WIP_FITQ_SROW_BYTES'] == width
-            for role, key in [('coordinator', 'CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'),
-                              ('expert', 'CUTEAFD_WIP_EXPERT_FAMILIES')]:
-                assert f'{geometry}:exl3-k{tag}-fitq' in env[key].split(';')
-                assert cmake_flags(role, env)['CUTEAFD_FITQ_SROW_BYTES'] == width
-    with pytest.raises(ValueError, match='different row-scale widths'):
-        aot.family_scopes([dict(family='qwen4_moe', resolved_values=dict(values, MODEL_ID=f'test/FITQ-{case}'))
-                           for case in (0, 1)], None)
-    for invalid in (2, 4, '3', 3.0, None):
-        config['text_config']['quantization_config']['fitq_format'] = invalid
-        (snap / 'config.json').write_text(json.dumps(config))
-        with pytest.raises(ValueError, match='fitq_format'):
-            aot.fitq_native_scope(values, {})
-    del config['text_config']['quantization_config']['fitq_format']
-    (snap / 'config.json').write_text(json.dumps(config))
-    with pytest.raises(ValueError, match='conflicting fitq_format'):
-        aot.fitq_native_scope(values, {})
-    (snap / "config.json").write_text("{}")
-    (snap / "quantize_config.json").write_text(json.dumps({"tensor_storage": storage}))
-    with pytest.raises(ValueError, match="declares no fitq_format: format 1.0 is retired"):
-        aot.fitq_native_scope(values, {})
-    for version, dtype in ((2, 'float32'), (3, 'float16')):
-        (snap / 'config.json').write_text(json.dumps({'quantization_config': {'fitq_format': version}}))
-        storage[first]['stored_tensors'][first + '.fitq_srow']['torch_dtype'] = dtype
-        (snap / 'quantize_config.json').write_text(json.dumps({'fitq_format': version, 'tensor_storage': storage}))
-        with pytest.raises(ValueError, match='fitq_format'):
-            aot.fitq_native_scope(values, {})
-    # Dense-only FITQ codes (e.g. fitq_q3k5p5) must still fail closed as routed experts.
-    (snap / 'config.json').write_text(json.dumps({'quantization_config': {'fitq_format': 3}}))
-    bad_storage = {first: dict(codebook='fitq_q3k5p5', stored_tensors={first + '.fitq_srow': dict(torch_dtype='float32')})}
-    (snap / 'quantize_config.json').write_text(json.dumps({'fitq_format': 3, 'tensor_storage': bad_storage}))
-    with pytest.raises(ValueError, match='Expected a supported FITQ 2.0 expert pair'):
-        aot.fitq_native_scope(values, {})
+    for marker in ("fitq", "fitq_srow"):
+        with pytest.raises(ValueError, match="unsupported routed EXL3"):
+            scopes("glm5_flash", "test/GLM-5.3-Flash-FITQ", {f"{routed}.{marker}": "s1.safetensors"})
 
 
 def test_qwen4_moe_mc_scopes_select_the_codebook_package_at_even_spark_worlds(tmp_path, monkeypatch):
@@ -1080,24 +993,12 @@ def test_qwen4_moe_mc_scopes_select_the_codebook_package_at_even_spark_worlds(tm
     monkeypatch.setenv('HF_HOME', str(tmp_path))
     routed = 'model.language_model.layers.1.mlp.experts.0.gate_proj'
 
-    def scopes(codebook, sparks, bits=4, codes=None, storage=True, fitq_format=2):
-        if codes is None and storage and codebook == 'fitq' and bits in (2, 3):
-            codes = (f'fitq_t{bits}',)
-        model = (f'test/Qwen4-35B-A3B-{codebook.upper()}-K{bits}-MC' + (f'-{codes[0]}' if codes else '')
-                 + ('' if fitq_format else '-unstated'))
+    def scopes(codebook, sparks, bits=4):
+        model = f'test/Qwen4-35B-A3B-{codebook.upper()}-K{bits}-MC'
         snap = tmp_path / ('hub/models--' + model.replace('/', '--') + '/snapshots/rev')
         snap.mkdir(parents=True, exist_ok=True)
-        # FITQ packages state their format in every declaration; format 1.0 states none (#874: retired).
-        stated = {'fitq_format': fitq_format} if codebook == 'fitq' and fitq_format else {}
         (snap / 'config.json').write_text(json.dumps(
-            {'quantization_config': {'quant_method': 'exl3', 'codebook': codebook, 'bits': bits, **stated}}))
-        if codes is not None:
-            # quantize_config.json names each routed module's storage code (FITQ Q codes, #796).
-            (snap / 'quantize_config.json').write_text(json.dumps({**stated, 'tensor_storage': {
-                f'model.language_model.layers.1.mlp.experts.{expert}.down_proj': {'codebook': code}
-                for expert, code in enumerate(codes)} | {
-                'mtp.layers.0.mlp.experts.0.down_proj': {'codebook': 'fitq_t4'},
-                'model.language_model.layers.1.self_attn.q_proj': {'codebook': 'fitq_q4k6'}}}))
+            {'quantization_config': {'quant_method': 'exl3', 'codebook': codebook, 'bits': bits}}))
         markers = ('trellis', codebook) + (('fitq_srow',) if codebook == 'fitq' else ())
         (snap / 'model.safetensors.index.json').write_text(json.dumps(
             {'weight_map': {f'{routed}.{suffix}': 's1.safetensors' for suffix in markers}}))
@@ -1107,7 +1008,6 @@ def test_qwen4_moe_mc_scopes_select_the_codebook_package_at_even_spark_worlds(tm
     for codebook, bits, package in (
         ('mcg', 4, 'qwen4moe:exl3-k45'),
         ('mul1', 4, 'qwen4moe:exl3-k45-mul1'),
-        ('fitq', 4, 'qwen4moe:exl3-k4q4k6-fitq'),
     ):
         local = scopes(codebook, 0, bits)
         assert local['CUTEAFD_WIP_QWEN4_MOE_AOT'] == 'ON'
@@ -1132,15 +1032,8 @@ def test_qwen4_moe_mc_scopes_select_the_codebook_package_at_even_spark_worlds(tm
         assert scopes(codebook, 0, 3)['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == package
         with pytest.raises(ValueError, match='no Spark layout yet'):
             scopes(codebook, 2, 3)
-    for bits, codes in ((2, ("fitq_q3k2",)), (3, ("fitq_q3k3",)), (3, ("fitq_t3", "fitq_t2"))):
-        with pytest.raises(ValueError, match="supported FITQ 2.0 expert pair"):
-            scopes("fitq", 0, bits, codes)
-    for bits in (2, 3):
-        with pytest.raises(ValueError, match='supported FITQ 2.0 expert pair'):
-            scopes('fitq', 0, bits, storage=False)
-    assert scopes('fitq', 0, 4, storage=False)['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == 'qwen4moe:exl3-k4q4k6-fitq'
-    with pytest.raises(ValueError, match='declares no fitq_format: format 1.0 is retired'):
-        scopes('fitq', 0, 4, ('fitq_t4',), fitq_format=None)
+    with pytest.raises(ValueError, match='unsupported routed EXL3'):
+        scopes('fitq', 0)
 
 
 def test_qwen4_moe_release_scopes_without_local_config_use_recorded_bits(tmp_path, monkeypatch):
@@ -1164,8 +1057,7 @@ def test_qwen4_moe_release_scopes_without_local_config_use_recorded_bits(tmp_pat
         return values
 
     for config, model_id, markers, package in (
-            ('qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-1spark.config', 'wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC', ('trellis', 'fitq', 'fitq_srow'), 'k4q4k6-fitq'),
-            ('qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-1spark.config', None, ('trellis', 'mul1'), 'k45-mul1')):
+            ('qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-1spark.config', None, ('trellis', 'mul1'), 'k45-mul1'),):
         values = load_cfg_index_only(config, markers, model_id=model_id)
         release = values['MODEL_ID']
         assert release in aot.QWEN4_MOE_RELEASES

@@ -264,7 +264,7 @@ def test_b13_fitq_a8_and_ling_a16_validation_are_disjoint(tmp_path, monkeypatch)
 
     # Existing non-Ling A8 is still the FITQ WS packed-route path only;
     # retaining the default A16 must not newly require its A8 pin feature.
-    fitq = dict(intermediate=2048, experts=256, capacity=2048, bits=(4, 1046), fitq_srow_bytes=2,
+    fitq = dict(intermediate=2048, experts=256, capacity=2048, bits=(4, 1046),
                 routing="packed", route_block=16, warp_specialized=True, codebook="fitq")
     with pytest.raises(BeforeNativeSetup):
         export(tmp_path, **fitq, activations="a8")

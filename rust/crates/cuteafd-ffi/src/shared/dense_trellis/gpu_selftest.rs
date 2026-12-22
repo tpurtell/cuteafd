@@ -26,7 +26,6 @@ const F32_SENTINEL: u32 = 0x3F81_2345; // finite ~1.0088888
 const BF16_NEG_ZERO: u16 = 0x8000;
 const BF16_POS_ONE: u16 = 0x3F80;
 const BF16_NEG_ONE: u16 = 0xBF80;
-const F16_HALF: u16 = 0x3800; // 0.5 in IEEE-754 binary16 (FITQ tail row scales)
 
 /// Probe rows spanning both stripes (0..63 and 64..127) and every scalar threshold (8/16/32/48).
 const RELOCATION_PROBE_ROWS: &[usize] = &[
@@ -206,12 +205,8 @@ fn make_bf16_vector(len: usize, seed: u64, scale: f32) -> Vec<u16> {
 
 fn fill_row_scales(tail: &mut [u8], outputs: usize) {
     if tail.is_empty() { return; }
-    let (half, single) = (F16_HALF.to_le_bytes(), 0.5f32.to_le_bytes());
-    let scale = if tail.len() == outputs * 4 { &single[..] } else {
-        assert_eq!(tail.len(), outputs * 2);
-        &half[..]
-    };
-    for row in tail.chunks_exact_mut(scale.len()) { row.copy_from_slice(scale); }
+    assert_eq!(tail.len(), outputs * 4);
+    for row in tail.chunks_exact_mut(4) { row.copy_from_slice(&0.5f32.to_le_bytes()); }
 }
 
 fn make_payload_bytes(tile_bytes: usize, total_bytes: usize, outputs: usize, seed: u64) -> Vec<u8> {

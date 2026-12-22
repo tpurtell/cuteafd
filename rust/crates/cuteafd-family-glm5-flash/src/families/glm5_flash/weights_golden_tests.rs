@@ -258,7 +258,7 @@ fn native_k6_core_and_head_records_match_host_pack() -> Result<()> {
     let fixture = Fixture::build()?;
     let library = fixture.load()?;
     for device in 0..2 { fixture.configure_memory(&library, device, 1 << 30)?; }
-    for book in [Exl3Codebook::Mcg, Exl3Codebook::Fitq, Exl3Codebook::FitqF32] {
+    for book in [Exl3Codebook::Mcg, Exl3Codebook::FitqF32] {
         let bits = if book.is_fitq() { cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6 } else { 6 };
         let root = tempfile::tempdir_in(fixture.directory())?;
         let stem = "lm_head";
@@ -266,20 +266,15 @@ fn native_k6_core_and_head_records_match_host_pack() -> Result<()> {
             t(format!("{stem}.suh"), "F16", &[256]), t(format!("{stem}.svh"), "F16", &[256]),
             t(format!("{stem}.{}", book.marker()), "I32", &[])];
         if book.is_fitq() {
-            let dtype = if book == Exl3Codebook::FitqF32 { "F32" } else { "F16" };
-            tensors.push(t(format!("{stem}.fitq_srow"), dtype, &[256]));
+            tensors.push(t(format!("{stem}.fitq_srow"), "F32", &[256]));
         }
         write_snapshot(root.path(), &serde_json::json!({}), &tensors, None);
         let checkpoint = Checkpoint::open(root.path())?;
         for tensor in &checkpoint.tensors {
             let bytes = if tensor.meta.name.ends_with(book.marker()) { book.marker_value(bits).to_le_bytes().to_vec() }
-                // Distinct finite positive row scales (F16 0x3c00 = 1.0, F32 1.0 + i/256).
+                // Distinct finite positive FP32 row scales.
                 else if tensor.meta.name.ends_with(".fitq_srow") {
-                    if book == Exl3Codebook::FitqF32 {
                         (0..256u32).flat_map(|i| (1.0f32 + i as f32 / 256.0).to_le_bytes()).collect()
-                    } else {
-                        (0..256u16).flat_map(|i| (0x3c00 + i).to_le_bytes()).collect()
-                    }
                 }
                 // FITQ input signs are +-1 (FITQ stores no input-channel scales).
                 else if book.is_fitq() && tensor.meta.name.ends_with(".suh") {

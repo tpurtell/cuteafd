@@ -999,7 +999,7 @@ def verify_fitq2_spark_bank(
     """Verify an installed Qwen4 MoE native FITQ 2.0 EXL3 package directory (CPU only).
 
     Enforces:
-    - `fitq_srow_bytes == 4` (FP32 row scales), `codebook == "fitq"`, `hidden == 2048`, `top_k == 8`
+    - `fitq_abi == 1` (FP32 row scales), `codebook == "fitq"`, `hidden == 2048`, `top_k == 8`
     - `1, 2, 4, 8` Sparks (`8` Sparks = EP2xTP4 width=128, experts=128; uneven worlds refused)
     - `1, 2` RTX coordinator layouts (`rtx-tp1`, `rtx-tp2`) when `rtx_world > 0`
     - Strict batch-invariant decode (`capacity <= 128` strictly A16)
@@ -1026,7 +1026,7 @@ def verify_fitq2_spark_bank(
         require(path.is_file(), f"missing FITQ 2.0 manifest {path}")
         meta = json.loads(path.read_text(encoding="utf-8"))
         require(meta.get("codebook") == "fitq", f"{path}: expected codebook='fitq'")
-        require(meta.get("fitq_srow_bytes") == 4, f"{path}: FITQ 2.0 requires fitq_srow_bytes=4")
+        require(meta.get("fitq_abi") == 1, f"{path}: FITQ 2.0 requires fitq_abi=1")
         require(meta.get("bits") == list(bits), f"{path}: bits {meta.get('bits')} != {list(bits)}")
         require(meta.get("hidden") == 2048 and meta.get("top_k") == 8, f"{path}: Qwen4 MoE hidden/top_k mismatch")
         require(meta.get("intermediate") == width and width >= 128 and width % 128 == 0,

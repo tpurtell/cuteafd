@@ -48,7 +48,7 @@ class FitqFusedSumGpuTests(unittest.TestCase):
         self.assertEqual([props.major, props.minor], [12, 1])
         fused = [bool(meta.get("fitq_ws_a16_fused_sum")) for meta in metas]
         self.assertTrue(any(fused) and not all(fused), f"want fused and separate-sum variants, got {fused}")
-        for key in ("hidden", "intermediate", "experts", "top_k", "bits", "fitq_srow_bytes", "output_dtype", "swiglu_limit", "codebook"):
+        for key in ("hidden", "intermediate", "experts", "top_k", "bits", "fitq_abi", "output_dtype", "swiglu_limit", "codebook"):
             self.assertEqual({json.dumps(meta[key]) for meta in metas}.__len__(), 1, key)
         oracle = _sparkinfer_oracle()
         fixture = self._fixture(metas[0], oracle, torch)
@@ -67,7 +67,8 @@ class FitqFusedSumGpuTests(unittest.TestCase):
         export's full expert range, routed top-k among themselves."""
         hidden, width, experts, topk = (int(meta[k]) for k in ("hidden", "intermediate", "experts", "top_k"))
         bits = tuple(int(b) for b in meta["bits"])
-        srow_dtype = {2: torch.float16, 4: torch.float32}[meta["fitq_srow_bytes"]]
+        assert meta["fitq_abi"] == 1
+        srow_dtype = torch.float32
         device = torch.device("cuda", 0)
         active = 8
         gate_tiers = tuple(e % 2 for e in range(active))

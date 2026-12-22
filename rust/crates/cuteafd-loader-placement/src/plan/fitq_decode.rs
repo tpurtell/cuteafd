@@ -186,7 +186,7 @@ pub fn manifest_a8_decode(manifest: &serde_json::Value) -> Result<bool> {
         slot kernel");
     let absent = |key: &str| manifest.get(key).is_none_or(|value| value.is_null() || value == false);
     ensure!(manifest["activations"] == "a8" && manifest["codebook"] == "fitq" && manifest["decode_capacity"] == true
-        && manifest["direct"] == false && manifest["fitq_srow_bytes"] == 4
+        && manifest["direct"] == false && manifest["fitq_abi"] == 1
         && manifest["capacity"].as_u64().is_some_and(|capacity| ROUTED_CAPACITIES.map(u64::from).contains(&capacity))
         && manifest["bits"].as_array().is_some_and(|tiers| !tiers.iter()
             .any(|tier| [FITQ_Q3K5, FITQ_Q3K5P5].iter().any(|&refused| tier.as_u64() == Some(refused as u64))))
@@ -228,10 +228,10 @@ mod tests {
 
     #[test]
     fn int8_is_refused_wherever_it_has_no_programs() {
-        use Exl3Codebook::{Fitq, FitqF32, Mcg, Mul1};
+        use Exl3Codebook::{FitqF32, Mcg, Mul1};
         let snapshot = std::path::Path::new("/hub/models--org--Model/snapshots/abc");
         for family in ["qwen4_moe", "glm5_flash", "nemochonk", "deepseek_v41"] {
-            for codebook in [None, Some(Fitq), Some(FitqF32), Some(Mcg), Some(Mul1)] {
+            for codebook in [None, Some(FitqF32), Some(Mcg), Some(Mul1)] {
                 Request::EXACT.check_checkpoint(snapshot, family, codebook).unwrap();
                 for request in [INT8, CORE, ROUTED] {
                     let asked = request.check_checkpoint(snapshot, family, codebook);
@@ -289,7 +289,7 @@ mod tests {
 
     #[test]
     fn a_decode_export_never_passes_for_another_phase_or_precision() {
-        let decode = json!({"activations": "a8", "a8_decode": true, "codebook": "fitq", "fitq_srow_bytes": 4,
+        let decode = json!({"activations": "a8", "a8_decode": true, "codebook": "fitq", "fitq_abi": 1,
             "decode_capacity": true, "direct": false, "capacity": 16, "bits": [10325, 10235]});
         let a16 = json!({"codebook": "fitq", "capacity": 16, "decode_capacity": true});
         let int8 = RoutedPrograms { decode: Policy::Int8, ..Policy::Int8.into() };
@@ -303,7 +303,7 @@ mod tests {
         }
         assert!(super::super::fitq_prefill::manifest_a8(&decode).unwrap(), "no 16-bit check may take it");
         for (key, value) in [("a8_decode", json!(1)), ("activations", json!("a16")), ("codebook", json!("mul1")),
-            ("fitq_srow_bytes", json!(2)), ("decode_capacity", json!(false)), ("direct", json!(true)),
+            ("fitq_abi", json!(2)), ("decode_capacity", json!(false)), ("direct", json!(true)),
             ("capacity", json!(80)), ("bits", json!([4, 1035])), ("fitq_ws_a8", json!({})), ("warp_specialized", json!(true)),
             ("route_block", json!(64)), ("fitq2_slots", json!({})), ("decode_schedule", json!("l2=1"))] {
             let mut broken = decode.clone();
@@ -316,7 +316,7 @@ mod tests {
     fn every_capacity_of_a_slot_package_takes_its_own_kernel_only() {
         use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
         let manifest = |capacity: u32, kernel: SlotKernel| {
-            let mut manifest = json!({"capacity": capacity, "codebook": "fitq", "fitq_srow_bytes": 4, "direct": false,
+            let mut manifest = json!({"capacity": capacity, "codebook": "fitq", "fitq_abi": 1, "direct": false,
                 "decode_capacity": !kernel.prefill(), "native_info_version": 4, "bits": SlotClass::H.menu(),
                 "fitq2_routed_layout": "option_c_input_major",
                 "fitq2_slots": {"abi_version": 1, "slot_count": 4, "slot_class": "H", "menu": kernel.menu(SlotClass::H),

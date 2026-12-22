@@ -21,8 +21,8 @@ import subprocess
 import tempfile
 
 from _fitq_aot import (
-    FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_GEOMETRIES, FITQ_A8_DECODE_PAIRS, FITQ_A8_DECODE_SROW_BYTES, FITQ_K4_PAIR,
-    FITQ_NATIVE_TAGS, FITQ_Q_BITS, FITQ_SLOT_CLASSES, FITQ_SLOT_GEOMETRIES, FITQ_SLOT_TAGS, fitq_slot_class, validate_srow,
+    FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_GEOMETRIES, FITQ_A8_DECODE_PAIRS, FITQ_K4_PAIR,
+    FITQ_NATIVE_TAGS, FITQ_Q_BITS, FITQ_SLOT_CLASSES, FITQ_SLOT_GEOMETRIES, FITQ_SLOT_TAGS, fitq_slot_class,
 )
 
 
@@ -57,8 +57,9 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
     package_codebook = manifest.get('codebook', 'mcg')
     if package_codebook not in CODEBOOKS or manifest.get('codebook') == 'mcg':
         raise ValueError('unsupported EXL3 package codebook')
-    srow = manifest.get('fitq_srow_bytes')
-    validate_srow(package_codebook, (), srow)
+    abi = 1 if package_codebook == 'fitq' else None
+    if manifest.get('fitq_abi') != abi:
+        raise ValueError('EXL3 package FITQ ABI mismatch')
     if revision is not None and manifest['sparkinfer_revision'] != revision:
         raise ValueError('EXL3 package/source revision mismatch')
     if manifest.get('role') not in ('coordinator', 'spark'):
@@ -146,7 +147,7 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                 valid_act = (
                     (act == 'silu' and meta.get('swiglu_limit') == swiglu_limit(manifest['geometry'])
                      and (manifest['geometry'] == 'qwen4moe' or (
-                         manifest['geometry'] == 'glmf' and not spark and srow == 4)))
+                         manifest['geometry'] == 'glmf' and not spark)))
                     or (
                         not spark
                         and act == 'clamped_relu2'
@@ -233,9 +234,8 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                 or meta.get('codebook') == 'mcg'):
             raise ValueError(f'EXL3 variant codebook mismatch: {directory}')
         for record in (variant, meta):
-            validate_srow(package_codebook, record['bits'], record.get('fitq_srow_bytes'))
-            if record.get('fitq_srow_bytes') != srow:
-                raise ValueError(f'EXL3 variant fitq_srow_bytes mismatch: {directory}')
+            if record.get('fitq_abi') != abi:
+                raise ValueError(f'EXL3 variant FITQ ABI mismatch: {directory}')
         segments = meta.get('row_addresses', False)
         layout = directory.rsplit('/', 1)[0]
         compact = '-compact-' in layout
@@ -1356,7 +1356,7 @@ def a8_decode_contract(manifest: dict, variant: dict, meta: dict) -> bool:
             and meta.get('activations') == 'a8' and manifest['role'] == 'coordinator'
             and meta.get('compute') == [12, 0] and meta.get('codebook') == 'fitq'
             and manifest['geometry'] in FITQ_A8_DECODE_GEOMETRIES
-            and meta.get('fitq_srow_bytes') == FITQ_A8_DECODE_SROW_BYTES
+            and meta.get('fitq_abi') == 1
             and (tuple(meta['bits']) in FITQ_A8_DECODE_PAIRS or fitq_slot_class('fitq', meta['bits']) is not None)
             and meta['capacity'] in FITQ_A8_DECODE_CAPACITIES
             and meta.get('decode_capacity') is True
@@ -1443,7 +1443,7 @@ def check_slot_variant(manifest: dict, variant: dict, meta: dict, slot_class: st
     experts, topk, dtype = next((entry[2:5] for entry in profiles_for_role(role, geometry)
                                  if variant['directory'].rsplit('/', 1)[0] in entry[5]), (None,) * 3)
     form = dict(bits=list(FITQ_SLOT_CLASSES[slot_class]), experts=experts, top_k=topk, output_dtype=dtype,
-                compute=[12, 1] if spark else [12, 0], fitq2_routed_layout='option_c_input_major', fitq_srow_bytes=4,
+                compute=[12, 1] if spark else [12, 0], fitq2_routed_layout='option_c_input_major', fitq_abi=1,
                 direct=False, requires_route_preparation=True, decode_capacity=not prefill,
                 swiglu_limit=swiglu_limit(geometry))
     # Keys the exporter leaves out at their default.
@@ -2013,7 +2013,7 @@ def _compile_exl3_variant(args, target_compute, raw: Path, width, experts, capac
     from export_b12x_exl3_aot import export
     if 'slot_class' in export_options:
         from export_b12x_exl3_aot import export_slots
-        options = {key: value for key, value in export_options.items() if key != 'fitq_srow_bytes'}
+        options = dict(export_options)
         meta = export_slots(raw, width, experts, capacity, options.pop('slot_class'), options.pop('path'), topk=topk,
                             output_dtype=dtype, **options)
     else:
@@ -2294,8 +2294,6 @@ def build(args: argparse.Namespace) -> None:
     slot_class = fitq_slot_class(codebook, args.bits)
     if len(args.bits) != 2 and slot_class is None:
         raise ValueError('EXL3 packages require two decoder tiers')
-    srow = getattr(args, 'fitq_srow_bytes', None)
-    validate_srow(codebook, args.bits, srow)
     validate_destination(args.output)
     geometry = getattr(args, 'geometry', 'dsv4p')
     check_codebook(geometry, codebook, args.bits, args.role)
@@ -2360,7 +2358,7 @@ def build(args: argparse.Namespace) -> None:
     q_a8 = getattr(args, 'fitq_q_a8', False)
     if q_a8 and not q:
         raise ValueError('--fitq-q-a8 requires a FITQ Q pair')
-    if q_a8 and geometry == 'glmf' and (args.role != 'coordinator' or srow != 4):
+    if q_a8 and geometry == 'glmf' and args.role != 'coordinator':
         raise ValueError('--fitq-q-a8 for GLM Flash requires SM120 coordinator and FP32 row scales')
     if q_a8 and args.role == 'spark' and activation(geometry) in UNGATED_ACTIVATIONS:
         raise ValueError(
@@ -2382,10 +2380,9 @@ def build(args: argparse.Namespace) -> None:
     a8_decode = getattr(args, 'fitq_a8_decode', False)
     if a8_decode:
         if (args.role != 'coordinator' or geometry not in FITQ_A8_DECODE_GEOMETRIES or codebook != 'fitq'
-                or srow != FITQ_A8_DECODE_SROW_BYTES
                 or slot_class is None and tuple(args.bits) not in FITQ_A8_DECODE_PAIRS):
             raise ValueError(f'--fitq-a8-decode requires a coordinator FITQ pair without fq5 or slot class of '
-                             f'{FITQ_A8_DECODE_GEOMETRIES} with {FITQ_A8_DECODE_SROW_BYTES}-byte row scales')
+                             f'{FITQ_A8_DECODE_GEOMETRIES}')
         _sparkinfer_capabilities_module().require_routed_fitq_a8_decode()
     # --loopback: Spark layouts compiled for SM120, for worker tests on raptor;
     # the manifest records compute 12.0, so no Spark takes it.
@@ -2520,8 +2517,6 @@ def build(args: argparse.Namespace) -> None:
         unique = {}
         keys = []
         for item in pending:
-            if srow is not None:
-                item = (*item[:5], {**item[5], 'fitq_srow_bytes': srow}, *item[6:])
             key = (*item[:5], json.dumps(item[5], sort_keys=True))
             keys.append(key)
             unique.setdefault(key, item)
@@ -2584,7 +2579,7 @@ def build(args: argparse.Namespace) -> None:
                     shutil.copy2(source / name, target)
                 variant = {'directory': directory, **{key: meta[key] for key in
                     ('capacity', 'intermediate', 'experts', 'top_k', 'output_dtype', 'bits', 'blocks_per_sm')}}
-                for key in ('descriptor_rows', 'native_info_version', 'codebook', 'fc2_dtype', 'fitq_srow_bytes'):
+                for key in ('descriptor_rows', 'native_info_version', 'codebook', 'fc2_dtype', 'fitq_abi'):
                     if key in meta:
                         variant[key] = meta[key]
                 if 'tile' in meta:
@@ -2636,8 +2631,8 @@ def build(args: argparse.Namespace) -> None:
             manifest['mul1_a8_qualification'] = list(args.bits)
         if codebook != 'mcg':
             manifest['codebook'] = codebook
-        if srow is not None:
-            manifest['fitq_srow_bytes'] = srow
+        if codebook == 'fitq':
+            manifest['fitq_abi'] = 1
         if requested_layouts:
             present = {v['directory'].split('/')[0] for v in variants}
             missing = sorted(set(requested_layouts) - present)
@@ -2682,7 +2677,6 @@ def main() -> None:
     create.add_argument('--loopback', action='store_true',
                         help='Build Spark-role layouts for the SM120 coordinator GPU (loopback worker tests)')
     create.add_argument('--capacities', default='1,16,80,128,256,1024,2048,2752,4096')
-    create.add_argument('--fitq-srow-bytes', type=int, choices=(2, 4))
     create.add_argument('--qualify-mul1-a8', action='store_true',
                         help='offline SM120 MUL1 prefill qualification only, ineligible for serving releases')
     create.add_argument('--fitq-q-a8', action='store_true',

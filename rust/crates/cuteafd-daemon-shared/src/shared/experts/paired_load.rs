@@ -217,7 +217,8 @@ mod tests {
     fn a_paired_fitq_read_refuses_input_scales_and_other_codebooks_keep_theirs() {
         let half = |values: &[u16]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
         let suh = "model.layers.3.mlp.experts.7.up_proj.suh";
-        for book in [Exl3Codebook::Fitq, Exl3Codebook::FitqF32] {
+        {
+            let book = Exl3Codebook::FitqF32;
             check_read(Some(book), suh, &half(&[0x3c00, 0xbc00, 0x3c00])).unwrap();
             for bad in [0x4000u16, 0x3800, 0x0000] {
                 let error = check_read(Some(book), suh, &half(&[0x3c00, 0xbc00, bad])).unwrap_err().to_string();
@@ -230,9 +231,8 @@ mod tests {
             assert!(check_read(codebook, suh, &half(&[0x7c00])).is_err());
         }
         // FITQ's other tensors are no signs; their own checks stay.
-        check_read(Some(Exl3Codebook::Fitq), "x.svh", &half(&[0x3c00, 0])).unwrap();
-        check_read(Some(Exl3Codebook::Fitq), "x.fitq_srow", &half(&[0x4000, 0x3800])).unwrap();
-        assert!(check_read(Some(Exl3Codebook::Fitq), "x.fitq_srow", &half(&[0x7e00])).is_err());
+        check_read(Some(Exl3Codebook::FitqF32), "x.svh", &half(&[0x3c00, 0])).unwrap();
+        assert!(check_read(Some(Exl3Codebook::FitqF32), "x.fitq_srow", &half(&[0x7e00])).is_err());
         let f32s = |values: &[f32]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
         check_read(Some(Exl3Codebook::FitqF32), "x.fitq_srow", &f32s(&[1.0, 0.25])).unwrap();
         assert!(check_read(Some(Exl3Codebook::FitqF32), "x.fitq_srow", &f32s(&[1.0, 0.0])).is_err());

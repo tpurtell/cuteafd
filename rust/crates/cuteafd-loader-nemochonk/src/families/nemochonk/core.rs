@@ -340,7 +340,7 @@ pub fn compact_projections(
             )
         })?;
         ensure!(
-            projection.codebook.marker_book() == codebook.marker_book(),
+            projection.codebook == codebook,
             "{stem}: trellis core codebook {}, the checkpoint declares {}",
             projection.codebook.marker(),
             codebook.marker()

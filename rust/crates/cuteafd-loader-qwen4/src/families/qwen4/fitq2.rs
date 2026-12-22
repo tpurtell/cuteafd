@@ -2666,10 +2666,10 @@ fn ensure_no_segments_program(dir: &Path) -> Result<()> {
 
 /// Fail-closed verification of all installed program keys for a Qwen4 MoE native FITQ 2.0 launch:
 /// 1. All 7 Qwen4 MoE compact-core stage programs (`EXPECTED_COMPACT_CORE_NAMES`) in `PROGRAMS.json`.
-/// 2. Dense `fq6` core programs (`fitq_q4k6`, `fitq_srow_bytes == 4`) via `CoreCharges::from_package`.
+/// 2. Dense `fq6` core programs (`fitq_q4k6`, `fitq_abi == 1`) via `CoreCharges::from_package`.
 /// 3. Installed RTX (`rtx-tp1`/`rtx-tp2`) and Spark (`tp1-rank0`, `tp2-rank0..1`, `tp4-rank0..3`,
 ///    `tp8-rank0..7`) EXL3 routed-expert program banks, enforcing `#31367`, three-state
-///    `a8_block_size`, `fitq_srow_bytes == 4`, and decode in A16 or its opt-in INT8 programs (`EXL3_DECODE`).
+///    `a8_block_size`, `fitq_abi == 1`, and decode in A16 or its opt-in INT8 programs (`EXL3_DECODE`).
 #[allow(clippy::too_many_arguments)]
 pub fn verify_program_bank(
     catalog: &Qwen4Fitq2Catalog,
@@ -2800,7 +2800,7 @@ pub fn verify_program_bank_with_draft(
         spark_reply,
     )?;
 
-    // 3. Verify dense `fq6` / `plain8` core programs in `PROGRAMS.json` (including `fitq_srow_bytes == 4`).
+    // 3. Verify dense `fq6` / `plain8` core programs in `PROGRAMS.json` (including `fitq_abi == 1`).
     let core_charges = {
         ensure!(
             !catalog.core_codes_present.is_empty()
@@ -3821,14 +3821,14 @@ pub mod test_fixture {
     }
 
     /// Install a complete synthetic `PROGRAMS.json` (7 compact-core stages + dense `fq6`
-    /// `fitq_srow_bytes=4` trellis programs + optional A8 dense prefill bundles) AND
+    /// `fitq_abi=1` trellis programs + optional A8 dense prefill bundles) AND
     /// `exl3/exl3-qwen4moe-k<tag>-fitq/` for `rtx-tp1`, `rtx-tp2`, and `1, 2, 4, 8` Sparks.
     pub fn install_fitq2_program_bank(
         root: &Path,
         pair: [usize; 2],
         rtx_ship_a8: bool,
         spark_ship_a8: bool,
-        dense_srow_bytes: u64,
+        dense_abi: u64,
         dense_ship_a8: bool,
     ) -> Result<PathBuf> {
         install_fitq2_program_bank_for_core(
@@ -3837,7 +3837,7 @@ pub mod test_fixture {
             "fq6",
             rtx_ship_a8,
             spark_ship_a8,
-            dense_srow_bytes,
+            dense_abi,
             dense_ship_a8,
         )
     }
@@ -3851,7 +3851,7 @@ pub mod test_fixture {
         core_code: &str,
         rtx_ship_a8: bool,
         spark_ship_a8: bool,
-        dense_srow_bytes: u64,
+        dense_abi: u64,
         dense_ship_a8: bool,
     ) -> Result<PathBuf> {
         install_fitq2_program_bank_with_tile_order(
@@ -3860,7 +3860,7 @@ pub mod test_fixture {
             core_code,
             rtx_ship_a8,
             spark_ship_a8,
-            dense_srow_bytes,
+            dense_abi,
             dense_ship_a8,
             cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor,
         )
@@ -3875,7 +3875,7 @@ pub mod test_fixture {
         core_code: &str,
         rtx_ship_a8: bool,
         spark_ship_a8: bool,
-        dense_srow_bytes: u64,
+        dense_abi: u64,
         dense_ship_a8: bool,
         tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
     ) -> Result<PathBuf> {
@@ -3885,7 +3885,7 @@ pub mod test_fixture {
             core_code,
             rtx_ship_a8,
             spark_ship_a8,
-            dense_srow_bytes,
+            dense_abi,
             dense_ship_a8,
             tile_order,
         )
@@ -3900,7 +3900,7 @@ pub mod test_fixture {
         class: SlotClass,
         tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
     ) -> Result<PathBuf> {
-        install_fitq2_routed_program_bank(root, Fitq2RoutedPrograms::Slots(SlotPrograms { class, c6_decode: false }), "fq6", true, true, 4, true,
+        install_fitq2_routed_program_bank(root, Fitq2RoutedPrograms::Slots(SlotPrograms { class, c6_decode: false }), "fq6", true, true, 1, true,
             tile_order)
     }
 
@@ -3911,7 +3911,7 @@ pub mod test_fixture {
         core_code: &str,
         rtx_ship_a8: bool,
         spark_ship_a8: bool,
-        dense_srow_bytes: u64,
+        dense_abi: u64,
         dense_ship_a8: bool,
         tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
     ) -> Result<PathBuf> {
@@ -4091,7 +4091,7 @@ pub mod test_fixture {
                     "split_k_blocks": 8,
                     "splits": k.div_ceil(1024),
                     "ctas_per_sm": 4,
-                    "fitq_srow_bytes": dense_srow_bytes,
+                    "fitq_abi": dense_abi,
                 },
                 "pointers": ptrs(&["rotated_inputs", "payload", "input_block_scales", "partial", "output"]),
                 "scalars": [json!({"type": "int32"}), json!({"type": "int32"}), json!({"type": "int32"})],
@@ -4137,7 +4137,7 @@ pub mod test_fixture {
                         "rotation_count": 1,
                         "max_rows": 4096,
                         "exact_row_cap": 4096,
-                        "fitq_srow_bytes": dense_srow_bytes,
+                        "fitq_abi": dense_abi,
                     },
                     "pointers": ptrs(&["x", "suh", "payload", "scratch", "output"]),
                     "scalars": [json!({"type": "int32"}), json!({"type": "int32"})],
@@ -4152,7 +4152,7 @@ pub mod test_fixture {
             "families": {
                 "dense_trellis_k6": {
                     "abi_version": 1,
-                    "fitq_srow_bytes": dense_srow_bytes,
+                    "fitq_abi": dense_abi,
                     "row_policies": row_policies,
                 },
             },
@@ -4234,7 +4234,7 @@ pub mod test_fixture {
                 "capacity_rows": 64,
                 "geometry": {"abi_version": 1, "activation_precision": "int8_k128", "input_dtype": "bf16",
                     "input_features": k, "output_features": n, "bits": policy["bits"], "codebook": policy["codebook"],
-                    "sharded_side": 1, "rotation_count": 1, "max_rows": 64, "exact_row_cap": 64, "fitq_srow_bytes": 4},
+                    "sharded_side": 1, "rotation_count": 1, "max_rows": 64, "exact_row_cap": 64, "fitq_abi": 1},
                 "pointers": pointers,
                 "scalars": [json!({"type": "int32"}), json!({"type": "int32"}), json!({"type": "int32"})],
                 "scratch_bytes_at_capacity": {"scratch": cuteafd_ffi::dense_trellis::fitq_a8_decode_scratch_bytes(64, k, n)?},
@@ -4412,7 +4412,7 @@ pub mod test_fixture {
                     "activation": "silu",
                     "swiglu_limit": Value::Null,
                     "codebook": "fitq",
-                    "fitq_srow_bytes": 4,
+                    "fitq_abi": 1,
                     "fitq2_routed_layout": layout_tag,
                     "bits": programs.bits(),
                     "output_dtype": output_dtype,
@@ -5437,7 +5437,7 @@ print(json.dumps([[(marker, pair, tags[pair]) for marker, pair in uniform.items(
         write_qwen4_fitq2_snapshot(dir.path(), &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR))?;
         let catalog = Qwen4Fitq2Catalog::open(&CheckpointView::select(dir.path(), CoreView::Original)?)?;
         let bank_dir = tempfile::tempdir()?;
-        let manifest = install_fitq2_program_bank(bank_dir.path(), QWEN4_FITQ2_3BPW_PAIR, true, false, 4, true)?;
+        let manifest = install_fitq2_program_bank(bank_dir.path(), QWEN4_FITQ2_3BPW_PAIR, true, false, 1, true)?;
         let build = |topology: &Qwen4Fitq2Topology, manifest: Option<&Path>| Qwen4Fitq2MemoryTable::build(&catalog, topology,
             None, Request::Auto, manifest, SparkReplyFormat::Bf16);
         let verify = |topology: &Qwen4Fitq2Topology| verify_program_bank(&catalog, topology, &manifest, Request::Auto,
@@ -5602,7 +5602,7 @@ print(json.dumps([[(marker, pair, tags[pair]) for marker, pair in uniform.items(
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
 
@@ -5806,7 +5806,7 @@ print(json.dumps([[(marker, pair, tags[pair]) for marker, pair in uniform.items(
         assert_eq!(cat.routed, Fitq2RoutedPrograms::Paired(QWEN4_FITQ2_FLAT_3P5_PAIR));
 
         let bank = tempfile::tempdir()?;
-        let manifest = install_fitq2_program_bank(bank.path(), QWEN4_FITQ2_FLAT_3P5_PAIR, true, false, 4, true)?;
+        let manifest = install_fitq2_program_bank(bank.path(), QWEN4_FITQ2_FLAT_3P5_PAIR, true, false, 1, true)?;
         let topo8 = Qwen4Fitq2Topology::new(1, 8, 0, 40, 2752, 3, 64, MountMode::DirectMount)?;
         verify_program_bank(&cat, &topo8, &manifest, Request::Auto, SparkReplyFormat::Bf16, &[188])?;
 
@@ -5815,15 +5815,15 @@ print(json.dumps([[(marker, pair, tags[pair]) for marker, pair in uniform.items(
         fs::remove_dir_all(pkg_root.join("tp8-rank7"))?;
         assert!(verify_program_bank(&cat, &topo8, &manifest, Request::Auto, SparkReplyFormat::Bf16, &[188]).is_err());
 
-        // Wrong dense core srow_bytes=2 fails closed.
-        let bad_srow = tempfile::tempdir()?;
-        let bad_manifest = install_fitq2_program_bank(bad_srow.path(), QWEN4_FITQ2_FLAT_3P5_PAIR, true, false, 2, true)?;
+        // Wrong dense core fitq_abi=2 fails closed.
+        let bad_abi = tempfile::tempdir()?;
+        let bad_manifest = install_fitq2_program_bank(bad_abi.path(), QWEN4_FITQ2_FLAT_3P5_PAIR, true, false, 2, true)?;
         let topo1 = Qwen4Fitq2Topology::new(1, 1, 0, 40, 2752, 3, 64, MountMode::DirectMount)?;
         assert!(verify_program_bank(&cat, &topo1, &bad_manifest, Request::Auto, SparkReplyFormat::Bf16, &[188]).is_err());
 
         // Missing compact-core stage program fails closed.
         let missing_stage = tempfile::tempdir()?;
-        let ms_manifest = install_fitq2_program_bank(missing_stage.path(), QWEN4_FITQ2_FLAT_3P5_PAIR, true, false, 4, true)?;
+        let ms_manifest = install_fitq2_program_bank(missing_stage.path(), QWEN4_FITQ2_FLAT_3P5_PAIR, true, false, 1, true)?;
         let mut doc: Value = serde_json::from_slice(&fs::read(&ms_manifest)?)?;
         doc["programs"]
             .as_array_mut()
@@ -5837,7 +5837,7 @@ print(json.dumps([[(marker, pair, tags[pair]) for marker, pair in uniform.items(
 
         // Decode capacity stamped as A8 fails closed (violates batch-invariant decode A16).
         let bad_dec = tempfile::tempdir()?;
-        let dec_manifest = install_fitq2_program_bank(bad_dec.path(), QWEN4_FITQ2_FLAT_3P5_PAIR, true, false, 4, true)?;
+        let dec_manifest = install_fitq2_program_bank(bad_dec.path(), QWEN4_FITQ2_FLAT_3P5_PAIR, true, false, 1, true)?;
         let m64_path = bad_dec
             .path()
             .join("exl3")
@@ -5853,7 +5853,7 @@ print(json.dumps([[(marker, pair, tags[pair]) for marker, pair in uniform.items(
 
         // Natural-order native_input (missing geometry.k_order == "fitq2") fails closed.
         let bad_korder = tempfile::tempdir()?;
-        let ko_manifest = install_fitq2_program_bank(bad_korder.path(), QWEN4_FITQ2_FLAT_3P5_PAIR, true, false, 4, true)?;
+        let ko_manifest = install_fitq2_program_bank(bad_korder.path(), QWEN4_FITQ2_FLAT_3P5_PAIR, true, false, 1, true)?;
         let mut ko_doc: Value = serde_json::from_slice(&fs::read(&ko_manifest)?)?;
         for prog in ko_doc["programs"].as_array_mut().unwrap() {
             if prog["name"].as_str().is_some_and(|n| n.contains("trellis_input_")) {
@@ -5891,7 +5891,7 @@ print(json.dumps([[(marker, pair, tags[pair]) for marker, pair in uniform.items(
                 [FITQ_FQ2, FITQ_FQ3],
                 true,
                 true,
-                4,
+                1,
                 true,
             )?;
 
@@ -6005,7 +6005,7 @@ print(json.dumps([[(marker, pair, tags[pair]) for marker, pair in uniform.items(
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
 
@@ -6101,7 +6101,7 @@ print(json.dumps([[(marker, pair, tags[pair]) for marker, pair in uniform.items(
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let manifest_file = snap_dir.path().join(cuteafd_loader_io::formats::fitq2::MANIFEST);

@@ -351,7 +351,7 @@ impl GlmModel {
         let shape = routed_shape(stem, self.spec.hidden, moe.intermediate)
             .ok_or("not a routed projection (gate/up/down_proj)")?;
         require(operand.logical == shape, || format!("experts are {shape:?}, found {}", describe(operand)))?;
-        if let Some((_, cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq)) = operand.exl3_codebook() {
+        if let Some((_, cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::FitqF32)) = operand.exl3_codebook() {
             return Err(format!(
                 "glm5 {stem}: EXL3 FITQ routed experts are not supported (FITQ routed experts run on GLM 5.3 Flash only)"
             ));
@@ -439,7 +439,7 @@ impl FamilyModel for GlmModel {
                 local,
             });
         }
-        if let Some((_, cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq)) = operand.exl3_codebook() {
+        if let Some((_, cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::FitqF32)) = operand.exl3_codebook() {
             return None;
         }
         if let Some((_, codebook)) = operand.exl3_routed() {

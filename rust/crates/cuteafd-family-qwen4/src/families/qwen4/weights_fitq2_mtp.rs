@@ -442,7 +442,7 @@ mod tests {
                 QWEN4_FITQ2_3BPW_PAIR,
                 false,
                 false,
-                4,
+                1,
                 false,
             )?;
         let bf16 = MtpNative::plan(&view, MtpNativeFormat::Bf16, order, device.id)?;

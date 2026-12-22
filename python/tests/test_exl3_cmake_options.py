@@ -88,40 +88,34 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                 result = self.cmake(root, build, config)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 rules = (build / 'build.ninja').read_text()
-                self.assertIn('--bits 10325 10235 --codebook fitq --fitq-srow-bytes 4', rules)
-                self.assertEqual(rules.count('--fitq-srow-bytes'), 1)
+                self.assertIn('--bits 10325 10235 --codebook fitq', rules)
+                self.assertNotIn('--fitq-srow-bytes', rules)
                 name = package.package_name('glmf', [10325, 10235], 'fitq')
                 self.assertIn(name + '/manifest.json', rules)
-                self.assertIn('|srow=4', (build / 'exl3_glmf_kq3k2p5q2k3p5_fitq_config.stamp').read_text())
-                fp16 = self.cmake(root, build, config + ['-DCUTEAFD_FITQ_SROW_BYTES=2'])
-                self.assertEqual(fp16.returncode, 0, fp16.stderr)
-                self.assertIn('|srow=2', (build / 'exl3_glmf_kq3k2p5q2k3p5_fitq_config.stamp').read_text())
-                self.assertNotEqual(self.cmake(root, build, config + ['-DCUTEAFD_FITQ_SROW_BYTES=3']).returncode, 0)
+                self.assertIn('|fitq_abi=1', (build / 'exl3_glmf_kq3k2p5q2k3p5_fitq_config.stamp').read_text())
 
-    def test_glmf_native_routed_a8_tracks_pin_and_srow_in_warm_build(self):
+    def test_glmf_native_routed_a8_tracks_pin_in_warm_build(self):
         # The real project populates these inputs from the verified SparkInfer tree.
         decoder = 'b12x/moe/_shared/kernels/w4a16/fitq2_routed.py'
         with tempfile.TemporaryDirectory() as temporary:
             root, build = Path(temporary), Path(temporary) / 'build'
             (root / 'CMakeLists.txt').write_text(harness('120'))
             families = 'glmf:exl3-kfq2fq3-fitq;glmf:exl3-k4q4k6-fitq;glmf:exl3-k34'
-            for arch, native, srow, enabled in (
-                ('120', False, 4, False), ('120', True, 4, True),
-                ('120', True, 2, False), ('121', True, 4, False),
+            for arch, native, enabled in (
+                ('120', False, False), ('120', True, True), ('121', True, False),
             ):
-                with self.subTest(arch=arch, native=native, srow=srow):
+                with self.subTest(arch=arch, native=native):
                     inputs = f'{root}/{decoder}' if native else ''
                     result = self.cmake(root, build, [
                         f'-DCUTEAFD_EXPERT_FAMILIES={families}',
                         f'-DCUTEAFD_CUDA_ARCHITECTURES={arch}',
-                        f'-DCUTEAFD_FITQ_SROW_BYTES={srow}',
                         f'-DCUTEAFD_SPARKINFER_SOURCE_DIR={root}',
                         f'-DCUTEAFD_SPARKINFER_EXPORT_INPUTS={inputs}',
                     ])
                     self.assertEqual(result.returncode, 0, result.stderr)
                     rules = (build / 'build.ninja').read_text()
                     self.assertEqual(rules.count('--fitq-q-a8'), int(enabled))
-                    self.assertEqual('--bits 2020 2030 --codebook fitq --fitq-srow-bytes 4 --fitq-q-a8'
+                    self.assertEqual('--bits 2020 2030 --codebook fitq --fitq-q-a8'
                                      in rules, enabled)
                     stamp = (build / 'exl3_glmf_kfq2fq3_fitq_config.stamp').read_text()
                     self.assertEqual('|fitq-q-a8' in stamp, enabled)
@@ -148,11 +142,6 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                 self.assertTrue(all('--geometry qwen4moe' in line and '--bits 10325 10235' in line for line in asked))
                 self.assertEqual({name for name, text in stamps.items() if '|fitq-a8-decode' in text},
                                  {'exl3_qwen4moe_kq3k2p5q2k3p5_fitq_config.stamp'} if arch == '120' else set())
-        for srow, configures in ((2, False), (4, True)):
-            result, _ = self.configure('-DCUTEAFD_FITQ_A8_DECODE=ON', f'-DCUTEAFD_FITQ_SROW_BYTES={srow}')
-            self.assertEqual(result.returncode == 0, configures, result.stderr)
-            if not configures:
-                self.assertIn('CUTEAFD_FITQ_A8_DECODE needs CUTEAFD_FITQ_SROW_BYTES=4', result.stderr)
 
     def test_default_keeps_disjoint_export(self):
         for architecture in ('120', '121'):
@@ -412,7 +401,7 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                 self.assertNotIn('--compact-companions', command)
                 self.assertIn('exl3-glmf-k4q4k6-fitq/manifest.json', rules)
                 stamp = (build / 'exl3_glmf_k4q4k6_fitq_config.stamp').read_text()
-                self.assertTrue(stamp.endswith('|codebook=fitq|srow=4\n'))
+                self.assertTrue(stamp.endswith('|codebook=fitq|fitq_abi=1\n'))
         # Explicit Spark counts: even worlds build exactly those layouts; an uneven world fails.
         for counts, layouts in (('glmf:exl3=4', [f'tp4-rank{rank}' for rank in range(4)]),
                                 ('glmf=2;glmf=8', [f'tp{world}-rank{rank}' for world in (2, 8) for rank in range(world)])):
@@ -476,7 +465,7 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                         command, = [line for line in (build / 'build.ninja').read_text().splitlines()
                                     if 'package_exl3_aot.py build' in line]
-                        self.assertIn(f'--bits {" ".join(map(str, menu))} --codebook fitq --fitq-srow-bytes 4', command)
+                        self.assertIn(f'--bits {" ".join(map(str, menu))} --codebook fitq', command)
                         self.assertIn(f'--require-layout {layouts}', command)
                         self.assertNotIn('--fitq-q-a8', command)
                         self.assertEqual('--fitq-a8-decode' in command, a8_decode and architecture == '120')
@@ -512,7 +501,7 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                 if is_qwen4_fitq_q:
                     self.assertIn('--fitq-q-a8', command)
                     stamp = (build / f'exl3_qwen4moe_k{tag}_fitq_config.stamp').read_text()
-                    self.assertTrue(stamp.endswith('|codebook=fitq|srow=4|fitq-q-a8\n'), stamp)
+                    self.assertTrue(stamp.endswith('|codebook=fitq|fitq_abi=1|fitq-q-a8\n'), stamp)
                 else:
                     self.assertNotIn('--fitq-q-a8', command)
                 self.assertIn(f'exl3-qwen4moe-k{tag}{suffix}/manifest.json', rules)
@@ -664,7 +653,7 @@ file(WRITE "{out}" "GEOM=${{CUTEAFD_PROGRAM_GEOMETRY}}\\nDENSE=${{CUTEAFD_DENSE_
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('CUTEAFD_ENABLE_NEMOCHONK_AOT=ON', ' '.join(result.stderr.split()))
 
-        # SM120 coordinator with CUTEAFD_ENABLE_NEMOCHONK_AOT=ON configures FITQ 2.0 Format 3 (srow=4 default).
+        # SM120 coordinator with CUTEAFD_ENABLE_NEMOCHONK_AOT=ON configures FITQ 2.0 Format 3.
         for geom in ('nemochonk_flash', 'nemochonk_nano'):
             with self.subTest(sm120=geom), tempfile.TemporaryDirectory() as temporary:
                 root, build = Path(temporary), Path(temporary) / 'build'
@@ -677,11 +666,11 @@ file(WRITE "{out}" "GEOM=${{CUTEAFD_PROGRAM_GEOMETRY}}\\nDENSE=${{CUTEAFD_DENSE_
                 rules = (build / 'build.ninja').read_text()
                 cmd = next(line for line in rules.splitlines() if 'package_exl3_aot.py build' in line)
                 self.assertIn(f'--geometry {geom}', cmd)
-                self.assertIn('--bits 10325 10235 --codebook fitq --fitq-srow-bytes 4', cmd)
+                self.assertIn('--bits 10325 10235 --codebook fitq', cmd)
                 self.assertIn('--require-layout rtx-tp1,rtx-tp2', cmd)
                 self.assertIn(f'exl3-{geom}-kq3k2p5q2k3p5-fitq/manifest.json', rules)
                 stamp = (build / f'exl3_{geom}_kq3k2p5q2k3p5_fitq_config.stamp').read_text()
-                self.assertTrue(stamp.endswith('|codebook=fitq|srow=4\n'))
+                self.assertTrue(stamp.endswith('|codebook=fitq|fitq_abi=1\n'))
 
         # SM121 Spark uses even H128 worlds by default (Flash: 1,2,4,7,8; Nano: 1,2,4,8),
         # omits --compact-companions, honors explicit even worlds, and refuses uneven worlds.
@@ -701,7 +690,7 @@ file(WRITE "{out}" "GEOM=${{CUTEAFD_PROGRAM_GEOMETRY}}\\nDENSE=${{CUTEAFD_DENSE_
                 expected_layouts = [f'tp{w}-rank{r}' for w in even_worlds for r in range(w)]
                 self.assertIn('--require-layout ' + ','.join(expected_layouts), cmd)
                 self.assertNotIn('--compact-companions', cmd)
-                self.assertIn('--fitq-srow-bytes 4', cmd)
+                self.assertNotIn('--fitq-srow-bytes', cmd)
 
             with self.subTest(sm121_narrow=geom), tempfile.TemporaryDirectory() as temporary:
                 root, build = Path(temporary), Path(temporary) / 'build'
@@ -726,22 +715,14 @@ file(WRITE "{out}" "GEOM=${{CUTEAFD_PROGRAM_GEOMETRY}}\\nDENSE=${{CUTEAFD_DENSE_
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('no compact storage', ' '.join(result.stderr.split()))
 
-    def test_muse_glimmer_aot_requires_fp32_fitq_srow_bytes(self):
-        # Combined build with CUTEAFD_ENABLE_MUSE_GLIMMER_AOT=ON defaults srow=4, accepts srow=4,
-        # and fails closed on srow=2 so Glimmer fq6 programs cannot compile with FP16 row scales.
+    def test_muse_glimmer_aot_uses_fitq_abi(self):
         with tempfile.TemporaryDirectory() as temporary:
             root, build = Path(temporary), Path(temporary) / 'build'
             (root / 'CMakeLists.txt').write_text(harness('120'))
             base = ['-DCUTEAFD_ENABLE_MUSE_GLIMMER_AOT=ON', '-DCUTEAFD_EXPERT_FAMILIES=glmf:exl3-k4q4k6-fitq']
             default = self.cmake(root, build, base)
             self.assertEqual(default.returncode, 0, default.stdout + default.stderr)
-            self.assertIn('|srow=4', (build / 'exl3_glmf_k4q4k6_fitq_config.stamp').read_text())
-            fp32 = self.cmake(root, build, base + ['-DCUTEAFD_FITQ_SROW_BYTES=4'])
-            self.assertEqual(fp32.returncode, 0, fp32.stdout + fp32.stderr)
-            fp16 = self.cmake(root, build, base + ['-DCUTEAFD_FITQ_SROW_BYTES=2'])
-            self.assertNotEqual(fp16.returncode, 0)
-            self.assertIn('CUTEAFD_ENABLE_MUSE_GLIMMER_AOT requires CUTEAFD_FITQ_SROW_BYTES=4',
-                          ' '.join(fp16.stderr.split()))
+            self.assertIn('|fitq_abi=1', (build / 'exl3_glmf_k4q4k6_fitq_config.stamp').read_text())
 
 
 if __name__ == '__main__':
