@@ -11220,7 +11220,7 @@ def _init_git_repo_for_checkouts(tmp_path: Path) -> tuple[Path, str, str]:
     return repo, sha1, sha2
 
 
-def test_superseded_wip_slot_closed_and_12h_quiet_simple_rule(cluster):
+def test_superseded_wip_slot_closed_and_12h_quiet_simple_rule(cluster, monkeypatch):
     """Review #3045 Finding 2 + Simple Rule:
     - Closed item superseded slot (<24h) -> reclaimed cleanly & reported in --plan.
     - Open item superseded slot with job ended 2h ago (frozen comparison arm, even >24h old!) -> KEPT.
@@ -11291,8 +11291,17 @@ def test_superseded_wip_slot_closed_and_12h_quiet_simple_rule(cluster):
     _make_sealed_wip_slot(root, 'noitemold', 's-noitem', revision=rev_old, age=age_2h)
     _write_wip_slot_reg(root, 'noitemold', 's-noitem', superseded_by={'wip_instance': 'c831new', 'slot': 's831-new'}, age=age_2h)
 
+    cleanup_calls = []
+
+    def cleanup(cache, deleted, locks):
+        assert cache == root and not deleted.exists()
+        cleanup_calls.append(deleted.relative_to(root).as_posix())
+        return ''
+
+    monkeypatch.setattr(agent, '_cleanup_sparknest_wip_area', cleanup)
     fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_834_1', cluster['tmp'] / 'dk_834_1.json', [])
     ec_p, rep_p, h_p = _run_raptor_gc(cluster, fake_dk, apply=False)
+    assert not cleanup_calls
     assert ec_p == 0, rep_p
     cands = {c['rel']: c for c in h_p['candidates']}
     kept = {k['rel']: k['reasons'] for k in h_p['kept']}
@@ -11308,6 +11317,7 @@ def test_superseded_wip_slot_closed_and_12h_quiet_simple_rule(cluster):
     assert 'protected: item job ended <12h ago' in human
 
     ec_a, rep_a, _ = _run_raptor_gc(cluster, fake_dk, apply=True)
+    assert sorted(cleanup_calls) == ['builds/wip-c831old', 'builds/wip-q833old', 'builds/wip/slots/shared-old']
     assert ec_a == 0, rep_a
     assert not (root / 'builds/wip-c831old').exists()
     assert not (root / 'builds/wip-q833old').exists()

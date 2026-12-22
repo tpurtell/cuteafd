@@ -2232,3 +2232,25 @@ def test_single_host_cron_mode_never_touches_commit_scoped_source_checkouts(tmp_
     assert checkout.name not in live.stdout
     assert checkout.exists()
     assert (checkout / 'README.md').is_file()
+
+
+def test_sparknest_cleanup_only_after_local_delete(tmp_path, monkeypatch):
+    root = tmp_path / 'cache'
+    wip = root / 'builds/wip-task'
+    make(wip / 'slots/old/spark-nest.json')
+    backdate(wip)
+    _, docker = _write_json_fake_docker(tmp_path / 'docker', [])
+    calls = []
+
+    def cleanup(cache, deleted, locks):
+        assert cache == root and not deleted.exists()
+        calls.append(deleted)
+        return ''
+
+    monkeypatch.setattr(gc, '_cleanup_sparknest_wip_area', cleanup)
+    args = type('Args', (), {'days': 1.0, 'dry_run': True, 'no_docker_prune': True})()
+    assert gc.collect(root, args, docker_bin=str(docker)) == 0
+    assert not calls and wip.exists()
+    args.dry_run = False
+    assert gc.collect(root, args, docker_bin=str(docker)) == 0
+    assert calls == [wip]
