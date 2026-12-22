@@ -91,13 +91,14 @@ and empty exports none.
 touching Docker, SSH or any container.
 
 --from-slot NAME first clones an existing slot into a fresh destination slot,
-then rebuilds the selected role. When slots/NAME/spark-nest.json points to an
-existing sealed SparkNest archive, coordinator-only clones re-seal and stage it
-via SparkNest without locking the original build host, and expert/both clones
-rebuild the Spark half on any free build host from the pool. Slots without
-spark-nest.json reuse the source slot's recorded seed (bounded seed probes find
-older slots); a conflicting explicit --seed fails instead of cloning on another
-host.
+then rebuilds the selected role. For --role coordinator, when
+slots/NAME/spark-nest.json points to an existing sealed SparkNest archive, the
+clone re-seals and stages it via SparkNest without locking the original build
+host; slots without spark-nest.json reuse the source slot's recorded seed
+(bounded seed probes find older slots), and a conflicting explicit --seed fails
+before cloning. For --role expert or --role both, the Spark half is rebuilt on
+any free build host from the pool (or explicit --seed) without touching the
+source slot's build host.
 This is useful for coordinator-only or expert-only A/B candidates.
 For a coordinator-only clone, wip.sh stops only the coordinator process and
 keeps resident Spark experts available for fingerprint-checked reuse.
@@ -730,8 +731,10 @@ wip_rollback_failed_clone() {
       if [[ -d "$state_dir/slots/$slot" && ! -L "$state_dir/slots/$slot" ]]; then
         rm -rf -- "$state_dir/slots/$slot" 2>/dev/null || true
       fi
-      if [[ -n "${wip_clone_created_nest_archive:-}" ]]; then
-        wip_nest_rm_path "$(wip_nest_slot_dir "$slot")"
+      if [[ -n "${wip_clone_created_nest_archive:-}" || "${wip_nest_staged:-0}" == 1 ]]; then
+        if declare -F wip_nest_rm_path >/dev/null 2>&1; then
+          wip_nest_rm_path "$(wip_nest_slot_dir "$slot")" || true
+        fi
         wip_clone_created_nest_archive=""
       fi
       rm -f -- "$owner_file" "$state_dir/slot-owners/$slot.meta.json" 2>/dev/null || true
@@ -946,14 +949,24 @@ wip_host_has_nest() {
 # and prune an emptied instance parent folder.
 wip_nest_rm_path() {
   wip_host_has_nest "" || return 0
-  local target="$1" base parent
+  local target="$1" base rel parent
   base="$(wip_nest_mountpoint)/build-cache/wip"
-  [[ -n "$target" && "$target" == "$base/"?* && "$target" != *..* ]] || return 0
+  if [[ -z "$target" || "$target" != "$base/"?* ]]; then
+    echo "WIP: refusing unsafe SparkNest removal path: ${target:-<empty>}" >&2
+    return 1
+  fi
+  rel="${target#"$base/"}"
+  if [[ ! "$rel" =~ ^(_default|[A-Za-z0-9][A-Za-z0-9._-]*)(/[A-Za-z0-9][A-Za-z0-9._-]*)?$ ]]; then
+    echo "WIP: refusing unsafe SparkNest removal path: $target" >&2
+    return 1
+  fi
   [[ -e "$target" || -L "$target" ]] || return 0
   nest rm -r "$target" >/dev/null 2>&1 || rm -rf -- "$target" 2>/dev/null || true
-  parent="$(dirname "$target")"
-  if [[ "$parent" != "$base" && -d "$parent" && -z "$(ls -A "$parent" 2>/dev/null)" ]]; then
-    nest rm -r "$parent" >/dev/null 2>&1 || rmdir "$parent" 2>/dev/null || true
+  if [[ "$rel" == */* ]]; then
+    parent="$(dirname "$target")"
+    if [[ "$parent" != "$base" && -d "$parent" && -z "$(ls -A "$parent" 2>/dev/null)" ]]; then
+      rmdir "$parent" 2>/dev/null || true
+    fi
   fi
 }
 
@@ -999,6 +1012,9 @@ cleanup_stage() {
   [[ -z "$partial" ]] || rm -f "$partial" 2>/dev/null || true
   if (( rc != 0 )) && [[ -n "$created_unsealed" ]]; then
     nest rm "$created_unsealed" >/dev/null 2>&1 || rm -f "$created_unsealed" 2>/dev/null || true
+  fi
+  if (( rc != 0 )); then
+    rmdir "$dir" 2>/dev/null || true
   fi
 }
 trap cleanup_stage EXIT
@@ -1142,26 +1158,13 @@ wip_resolve_from_slot_seed() {
   (( nest_rc <= 1 )) || exit "$nest_rc"
   if (( nest_rc == 0 )); then
     IFS=$'\t' read -r wip_from_slot_nest_archive wip_from_slot_nest_fingerprint _ <<<"$nest_info"
-    if [[ "$role" == coordinator ]]; then
-      wip_from_slot_nest_source=1
-      [[ -z "$recorded" ]] || seed_host="$recorded"
-      wip_seed_serves=0
-      wip_target_hosts=("${wip_hosts[@]}")
-      wip_container_hosts=("${wip_hosts[@]}")
-      wip_image_host="${wip_hosts[0]:-}"
-      echo "WIP source slot $from_slot: SparkNest archive $wip_from_slot_nest_archive (no build seed lock required)"
-      return 0
-    fi
-    # --role expert|both rebuilds spark-expert from scratch on any free build host.
-    if ((explicit)); then
-      wip_set_seed_host "$initial"
-      if [[ -n "$initial_addr" ]]; then WIP_SEED_ADDR="$initial_addr"; fi
-      seed_explicit=1
-    elif [[ -n "$recorded" ]] && release_is_lan_seed "$recorded"; then
-      wip_set_seed_host "$recorded"
-      seed_explicit=0
-    fi
-    echo "WIP source slot $from_slot: Spark half will be rebuilt on pool seed (no source seed lock required)"
+    wip_from_slot_nest_source=1
+    [[ -z "$recorded" ]] || seed_host="$recorded"
+    wip_seed_serves=0
+    wip_target_hosts=("${wip_hosts[@]}")
+    wip_container_hosts=("${wip_hosts[@]}")
+    wip_image_host="${wip_hosts[0]:-}"
+    echo "WIP source slot $from_slot: SparkNest archive $wip_from_slot_nest_archive (no build seed lock required)"
     return 0
   fi
   local -a candidates=("${release_lan_seed_hosts[@]}" "$initial" rhea moa "${wip_hosts[@]}")
@@ -1213,7 +1216,7 @@ wip_resolve_from_slot_seed() {
 # Once a LAN candidate wins, remain on that exact host until the expert phase
 # is sealed. No speculative pick, unleased fallback or migration at build time.
 wip_prepare_seed_access() {
-  if [[ -n "$from_slot" ]] && ((wip_spark_leg)); then
+  if [[ -n "$from_slot" && "$role" == coordinator ]] && ((wip_spark_leg)); then
     wip_resolve_from_slot_seed
   fi
   # Coordinator-only retry of a previously sealed expert slot: prefer a verified
@@ -2290,8 +2293,11 @@ if [[ -n "$wip_build_key" && "$wip_reuse_mode" == on ]]; then
   if [[ "$role" != expert ]] && wip_reuse_role coordinator "" "$(realpath "$state_dir")" "$wip_coordinator_key"; then
     wip_reused_coordinator=1
   fi
-  if [[ "$role" != coordinator && -n "$seed_wip_root" ]] && wip_reuse_role spark-expert "$seed_host" "$seed_wip_root" "$wip_expert_key"; then
-    wip_reused_expert=1
+  if [[ "$role" != coordinator && -n "$seed_wip_root" ]]; then
+    rm -f "$state_dir/slots/$slot/spark-nest.json"
+    if wip_reuse_role spark-expert "$seed_host" "$seed_wip_root" "$wip_expert_key"; then
+      wip_reused_expert=1
+    fi
   fi
   echo "WIP phase reuse: $((SECONDS - reuse_started))s (coordinator $wip_reused_coordinator, expert $wip_reused_expert)"
 fi
@@ -2989,6 +2995,7 @@ wip_stage_expert_to_nest() {
   IFS=$'\t' read -r bytes _ <<<"$meta_out"
   [[ "$bytes" =~ ^[1-9][0-9]*$ ]] ||
     release_die "SparkNest staging returned invalid metadata for $archive: $meta_out"
+  (( ${wip_clone_created_slot:-0} == 0 )) || wip_clone_created_nest_archive="$archive"
   local_host="$(hostname -s)"
   timeout --kill-after=10 1800 nest replicate --hosts "$local_host" --wait "$archive" >/dev/null ||
     release_die "sparknest could not replicate staged Spark WIP slot $archive to $local_host"
@@ -3185,8 +3192,8 @@ wip_build_selected_roles() {
   if ((early_seed == 0)); then
     ((wip_build_coordinator == 0)) || build_coordinator rust "$staging_dir"
   fi
+  [[ "$role" == coordinator ]] || rm -f "$state_dir/slots/$slot/spark-nest.json"
   if ((wip_build_expert)); then
-    rm -f "$state_dir/slots/$slot/spark-nest.json"
     if ((early_seed == 0)); then
       wip_build_resource_acquire || release_die "no Spark build resource available"
     fi
@@ -3194,7 +3201,7 @@ wip_build_selected_roles() {
   fi
   wip_retain_counterpart
   wip_stage_expert_to_nest
-  if ((wip_build_expert && !wip_nest_staged)); then
+  if [[ "$role" != coordinator ]] && ((!wip_nest_staged)); then
     wip_nest_rm_path "$(wip_nest_slot_dir "$slot")"
   fi
   wip_write_slot_records

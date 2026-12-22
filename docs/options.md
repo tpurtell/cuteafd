@@ -1403,8 +1403,8 @@ to the local fabric host, and writes `slots/NAME/seed-host` and
 Distribution then reads directly from SparkNest and locks only the serving
 Sparks, never re-acquiring the build host; fabric seeds (`rhea`, `moa`) stream
 directly without SparkNest staging. Slot cleanup (`--recreate`, failed clone
-rollback, `wip-cards.py --cleanup`, and `cache-gc`) deletes the slot's
-SparkNest archive folder.
+rollback, and `wip-cards.py --cleanup`) deletes the slot's SparkNest archive
+folder.
 
 
 A local `scripts/build/build-dev-images.sh` rebuild immediately moves the shared
@@ -1443,14 +1443,16 @@ bounds); `./wip.sh --dry-run` prints the resolved container memory flags,
 advisory coordinator worker preview, and native export locks.
 
 `./wip.sh --from-slot NAME` clones an existing slot within the selected
-`WIP_INSTANCE`/`WIP_ROOT`. When `slots/NAME/spark-nest.json` points to an
-existing sealed SparkNest archive, coordinator-only clones re-seal and stage
-the cloned Spark half via SparkNest without locking or contacting the original
-build host, and expert/both clones rebuild the Spark half on any free build
-host from the pool. Slots without `spark-nest.json` reuse `slots/NAME/seed-host`
-(older slots are located with bounded instance-container probes). An explicit
-`--seed HOST` that conflicts with the source seed fails with the host and
-source path before cloning.
+`WIP_INSTANCE`/`WIP_ROOT`. For `--role coordinator`, when
+`slots/NAME/spark-nest.json` points to an existing sealed SparkNest archive,
+the clone re-seals and stages the Spark half via SparkNest without locking or
+contacting the original build host; slots without `spark-nest.json` reuse
+`slots/NAME/seed-host` (older slots are located with bounded instance-container
+probes), and an explicit `--seed HOST` that conflicts with the source seed
+fails with the host and source path before cloning. For `--role expert` or
+`--role both`, the Spark half is rebuilt on any free build host from the pool
+(or explicit `--seed HOST`) without touching or locking the source slot's build
+host.
 
 Sealed `./wip.sh` slots and `--from-slot` clone destinations are immutable per
 clean commit and build options. Rebuilding the exact same clean commit and build

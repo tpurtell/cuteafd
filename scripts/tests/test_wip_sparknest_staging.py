@@ -6,7 +6,6 @@ import importlib.util
 import json
 from pathlib import Path
 import subprocess
-import sys
 import tarfile
 
 import pytest
@@ -14,7 +13,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 WIP = (ROOT / "wip.sh").read_text(encoding="utf-8")
 HELPERS = WIP[WIP.index("# The seed Spark's lock:"):WIP.index("\n\ndocker info")]
+RECREATE = WIP[WIP.index("\nif ((recreate)); then\n  check_remote_wip_root_ownership recreate"):WIP.index("\nif ((refresh_containers)); then")]
 CLONE_NEST = WIP[WIP.index("# Re-seal $from_slot's SparkNest archive"):WIP.index('\nif [[ -n "$from_slot" ]]; then')]
+REUSE_BLOCK = WIP[WIP.index("# Reuse needs each role's slot"):WIP.index("\nsync_local_source() {")]
 READ = WIP[WIP.index("wip_read_seed_artifact() {"):WIP.index("# Fetch the verified SM121")]
 DISTRIBUTE = WIP[WIP.index("wip_check_expert_readiness() {"):WIP.index("# Read the sealed worker's PROGRAMS.json")]
 BUILD_FLOW = WIP[WIP.index("wip_build_selected_roles() {"):WIP.index("\nwip_build_selected_roles\n")]
@@ -368,6 +369,9 @@ elif cmd == "replicate":
     state[path] = entry
     save_state(state)
 elif cmd == "rm":
+    if os.environ.get("FAIL_NEST_RM") == "1":
+        print("mock nest rm failure", file=sys.stderr)
+        sys.exit(1)
     recursive = "-r" in args[1:] or "--recursive" in args[1:]
     state = load_state()
     for target in args[1:]:
@@ -1018,8 +1022,9 @@ wip_build_resource_release explicit
 
 
 def test_finding3_slot_cleanup_deletes_sparknest_archive_folder(nest_fixture, monkeypatch):
-    """Finding 3: all slot cleanup paths (wip.sh rollback + wip_nest_rm_path/--recreate,
-    wip-cards.py per-slot cleanup, and cache_gc_host_agent) remove the slot's SparkNest archive folder.
+    """Finding 3: all slot cleanup paths in this PR (wip.sh rollback + wip_nest_rm_path
+    and wip-cards.py per-slot cleanup) remove the slot's SparkNest archive folder, and
+    wip-cards.py propagates nest rm failures instead of silently exiting 0.
     """
     env, _, nest_mount, _, tmp_path = nest_fixture
     state_dir = Path(env["STATE"])
@@ -1078,9 +1083,11 @@ exit 1
     (slot_a / "a.tar.zst").write_bytes(b"aaa")
     (slot_b / "b.tar.zst").write_bytes(b"bbb")
 
+    cards_env = dict(env)
+
     def fake_cards_run(cmd, *args, **kwargs):
         if cmd[0] == "bash" and len(cmd) > 3 and cmd[3] == "nest-area":
-            return subprocess.run(cmd, env=env, capture_output=True, text=True, check=True)
+            return subprocess.run(cmd, env=cards_env, capture_output=True, text=True, check=True)
         return subprocess.CompletedProcess(cmd, 0, "verified absent", "")
 
     monkeypatch.setattr(cards, "run", fake_cards_run)
@@ -1091,34 +1098,16 @@ exit 1
     assert not slot_a.exists()
     assert slot_b.is_dir() and (slot_b / "b.tar.zst").is_file()
 
+    # 3b. NIT 5: when nest rm fails, wip-cards.py MUST NOT silently return 0!
+    cards_env["FAIL_NEST_RM"] = "1"
+    with pytest.raises(subprocess.CalledProcessError):
+        cards.cleanup({"b": {"instance": "inst-mc", "slot": "slot-b", "staged_hosts": [], "seed_claims": []}}, "t2", False)
+    assert slot_b.is_dir() and (slot_b / "b.tar.zst").is_file()
+
+    cards_env.pop("FAIL_NEST_RM")
     cards.cleanup({"b": {"instance": "inst-mc", "slot": "slot-b", "staged_hosts": [], "seed_claims": []}}, "t2", False)
     assert not slot_b.exists()
     assert not (nest_wip / "inst-mc").exists()
-
-    # 4. cache_gc_host_agent._cleanup_sparknest_wip_area deletes slot folder (+ empty parent) and instance folder!
-    sys.path.insert(0, str(ROOT / "scripts/lib"))
-    import cache_gc_host_agent as gc_agent
-
-    nest_bin = str(Path(env["PATH"].split(":")[0]) / "nest")
-    gc_slot_1 = nest_wip / "inst-gc" / "s1"
-    gc_slot_2 = nest_wip / "inst-gc" / "s2"
-    gc_slot_1.mkdir(parents=True, exist_ok=True)
-    gc_slot_2.mkdir(parents=True, exist_ok=True)
-    (gc_slot_1 / "1.tar.zst").write_bytes(b"111")
-    (gc_slot_2 / "2.tar.zst").write_bytes(b"222")
-    monkeypatch.setenv("CALLS", env["CALLS"])
-    monkeypatch.setenv("NEST_MOUNT", env["NEST_MOUNT"])
-
-    assert gc_agent._cleanup_sparknest_wip_area(nest_wip, wip_instance="inst-gc", slot="s1", nest_bin=nest_bin) == ""
-    assert not gc_slot_1.exists() and gc_slot_2.is_dir()
-    assert gc_agent._cleanup_sparknest_wip_area(nest_wip, wip_instance="inst-gc", slot="s2", nest_bin=nest_bin) == ""
-    assert not gc_slot_2.exists() and not (nest_wip / "inst-gc").exists()
-
-    gc_inst = nest_wip / "inst-root" / "s3"
-    gc_inst.mkdir(parents=True, exist_ok=True)
-    (gc_inst / "3.tar.zst").write_bytes(b"333")
-    assert gc_agent._cleanup_sparknest_wip_area(nest_wip, wip_instance="inst-root", nest_bin=nest_bin) == ""
-    assert not (nest_wip / "inst-root").exists()
 
 
 def test_from_slot_both_with_sparknest_picks_free_pool_seed_without_hydrating_old_half(nest_fixture):
@@ -1221,3 +1210,421 @@ def test_staging_failure_cleans_partial_and_releases_build_lease(nest_fixture, f
     leftovers = list(slot_nest_dir.iterdir()) if slot_nest_dir.exists() else []
     assert leftovers == [], f"leftover files after failed staging: {leftovers}"
     assert not (Path(env["STATE"]) / "slots/target/spark-nest.json").exists()
+
+
+@pytest.mark.parametrize("role_name", ["both", "expert"])
+def test_r3_reused_expert_failed_seal_deletes_old_record_so_retry_never_ships_old_half(nest_fixture, role_name):
+    """Review #4198 [IMPORTANT] 3: with wip_reused_expert=1 (wip_build_expert=0),
+    spark-nest.json MUST be deleted before expert reuse publishes and before staging,
+    so if nest seal fails, a subsequent --role coordinator retry NEVER exits 0
+    distributing the old Spark half.
+    """
+    env, calls, nest_mount, hosts_root, tmp_path = nest_fixture
+    state_dir = Path(env["STATE"])
+
+    old_src = tmp_path / "old-src"
+    fp_old, _ = _make_sealed_slot_dir(old_src, slot="target", extra_files={"version.txt": "v1"})
+    old_archive, old_size = _pack_nest_archive(old_src, nest_mount, instance="fixture", slot="target", fp=fp_old)
+    _write_slot_meta_files(state_dir, slot="target", seed_host="kakapo", archive=old_archive, fp=fp_old, size=old_size)
+
+    # New reused expert slot published on kakapo has fp_new (v2).
+    fp_new, _ = _make_sealed_slot_dir(
+        hosts_root / "kakapo/wip/slots/target/spark-expert", slot="target", extra_files={"version.txt": "v2"}
+    )
+    assert fp_new != fp_old
+
+    # 1. Verify top-level REUSE_BLOCK deletes spark-nest.json strictly BEFORE wip_reuse_role spark-expert runs!
+    reuse_body = (
+        r'''
+wip_prepare_seed_access
+wip_build_key="deadbeef"
+wip_reuse_mode=on
+wip_coordinator_key="coord-key"
+wip_expert_key="expert-key"
+wip_reuse_role() {
+  if [[ "$1" == spark-expert ]]; then
+    [[ ! -e "$state_dir/slots/$slot/spark-nest.json" ]]
+    printf 'reuse-expert-checked-no-record\n' >>"$CALLS"
+    return 0
+  fi
+  return 1
+}
+'''
+        + REUSE_BLOCK
+        + r'''
+[[ "$wip_reused_expert" == 1 ]]
+wip_build_resource_release explicit
+'''
+    )
+    res_reuse, trace_reuse = _run(
+        nest_fixture,
+        reuse_body,
+        ROLE=role_name,
+        REQUESTED="kakapo",
+        EXPLICIT="1",
+        WIP_HOSTS="rhea,moa",
+    )
+    assert res_reuse.returncode == 0, res_reuse.stderr
+    assert "reuse-expert-checked-no-record" in trace_reuse
+    assert not (state_dir / "slots/target/spark-nest.json").exists()
+
+    # 2. Re-create old spark-nest.json and run wip_build_selected_roles directly with
+    #    wip_reused_expert=1 + FAIL_NEST_SEAL=1 -> old record MUST be deleted even though
+    #    wip_build_expert=0!
+    calls.unlink(missing_ok=True)
+    _write_slot_meta_files(state_dir, slot="target", seed_host="kakapo", archive=old_archive, fp=fp_old, size=old_size)
+    fail_seal_body = r'''
+wip_prepare_seed_access
+staging_dir="$state_dir"
+wip_reused_coordinator=0
+wip_reused_expert=1
+build_expert() { release_die "build_expert must not run when wip_reused_expert=1"; }
+wip_retain_counterpart() { :; }
+build_coordinator() { :; }
+wip_build_selected_roles
+'''
+    res_fail, trace_fail = _run(
+        nest_fixture,
+        fail_seal_body,
+        ROLE=role_name,
+        REQUESTED="kakapo",
+        EXPLICIT="1",
+        WIP_HOSTS="rhea,moa",
+        FAIL_NEST_SEAL="1",
+    )
+    assert res_fail.returncode != 0
+    assert "grant kakapo" in trace_fail and "release kakapo" in trace_fail
+    assert not (state_dir / "slots/target/spark-nest.json").exists()
+    assert not (nest_mount / "build-cache/wip/fixture/target" / f"{fp_new}.tar.zst").exists()
+
+    # 3. Coordinator retry while kakapo is busy MUST fail closed (NEVER exit 0 shipping fp_old)!
+    calls.unlink(missing_ok=True)
+    res_retry_busy, trace_retry_busy = _run(
+        nest_fixture,
+        "wip_prepare_seed_access\nwip_distribute_sealed_expert",
+        ROLE="coordinator",
+        SPARK_LEG="0",
+        SLOT="target",
+        WIP_HOSTS="rhea,moa",
+        DENIED="kakapo",
+    )
+    assert res_retry_busy.returncode != 0
+    assert "recorded Spark source seed lease unavailable" in res_retry_busy.stderr
+    assert trace_retry_busy == ["request kakapo"]
+
+    # 4. Once kakapo is free (and seal succeeds), retry stages and ships fp_new (v2), NEVER fp_old!
+    calls.unlink(missing_ok=True)
+    for h in ("rhea", "moa"):
+        (hosts_root / h / "wip/slot-owners/target").write_text("gen-fixture-1\n", encoding="utf-8")
+    res_retry_ok, _ = _run(
+        nest_fixture,
+        r'''
+wip_prepare_seed_access
+staging_dir="$state_dir"
+wip_reused_coordinator=0
+wip_reused_expert=0
+wip_retain_counterpart() { :; }
+build_coordinator() { :; }
+wip_build_selected_roles
+''',
+        ROLE="coordinator",
+        SPARK_LEG="0",
+        SLOT="target",
+        WIP_HOSTS="rhea,moa",
+    )
+    assert res_retry_ok.returncode == 0, res_retry_ok.stderr
+    for h in ("rhea", "moa"):
+        assert (hosts_root / h / "wip/slots/target/spark-expert/FINGERPRINT").read_text().strip() == fp_new
+        assert (hosts_root / h / "wip/slots/target/spark-expert/version.txt").read_text() == "v2"
+
+
+@pytest.mark.parametrize("role_name", ["both", "expert"])
+def test_r3_from_slot_both_or_expert_on_legacy_slot_skips_old_build_host(nest_fixture, role_name):
+    """Review #4198 [IMPORTANT] 4: --from-slot OLD --role both|expert on a legacy slot OLD
+    with seed-host=kakapo and NO spark-nest.json MUST NOT touch or lock kakapo (falls back
+    to any free pool seed, and allows a different explicit --seed).
+    """
+    env, calls, _, _, _ = nest_fixture
+    state_dir = Path(env["STATE"])
+    _write_slot_meta_files(state_dir, slot="legacy-old", seed_host="kakapo")
+    assert not (state_dir / "slots/legacy-old/spark-nest.json").exists()
+
+    # 1. Both LAN seeds busy -> falls back to free fabric pool seed rhea without ever touching kakapo!
+    res_pool, trace_pool = _run(
+        nest_fixture,
+        r'''
+wip_prepare_seed_access
+[[ "$seed_host" == rhea ]]
+wip_build_resource_release explicit
+''',
+        ROLE=role_name,
+        FROM_SLOT="legacy-old",
+        SLOT="cand-slot",
+        WIP_HOSTS="rhea,moa",
+        DENIED="kakapo,cassowary",
+    )
+    assert res_pool.returncode == 0, res_pool.stderr
+    lease_events = [line for line in trace_pool if line.startswith(("request ", "grant ", "release "))]
+    assert lease_events == ["request rhea", "grant rhea", "release rhea"], trace_pool
+    assert not any("kakapo" in line or "cassowary" in line for line in trace_pool), trace_pool
+
+    # 2. Only kakapo busy -> picks free LAN seed cassowary without ever touching kakapo!
+    calls.unlink(missing_ok=True)
+    res_lan, trace_lan = _run(
+        nest_fixture,
+        r'''
+wip_prepare_seed_access
+[[ "$seed_host" == cassowary ]]
+wip_build_resource_release explicit
+''',
+        ROLE=role_name,
+        FROM_SLOT="legacy-old",
+        SLOT="cand-slot",
+        WIP_HOSTS="rhea,moa",
+        DENIED="kakapo",
+    )
+    assert res_lan.returncode == 0, res_lan.stderr
+    lease_events_lan = [line for line in trace_lan if line.startswith(("request ", "grant ", "release "))]
+    assert lease_events_lan == ["request cassowary", "grant cassowary", "release cassowary"], trace_lan
+    assert not any("kakapo" in line for line in trace_lan), trace_lan
+
+    # 3. Explicit --seed cassowary does NOT conflict with legacy-old's seed-host=kakapo!
+    calls.unlink(missing_ok=True)
+    res_explicit, trace_explicit = _run(
+        nest_fixture,
+        r'''
+wip_prepare_seed_access
+[[ "$seed_host" == cassowary && "$seed_explicit" == 1 ]]
+wip_build_resource_release explicit
+''',
+        ROLE=role_name,
+        FROM_SLOT="legacy-old",
+        SLOT="cand-slot",
+        REQUESTED="cassowary",
+        EXPLICIT="1",
+        WIP_HOSTS="rhea,moa",
+        DENIED="kakapo",
+    )
+    assert res_explicit.returncode == 0, res_explicit.stderr
+    lease_events_explicit = [line for line in trace_explicit if line.startswith(("request ", "grant ", "release "))]
+    assert lease_events_explicit == ["request cassowary", "grant cassowary", "release cassowary"], trace_explicit
+    assert not any("kakapo" in line for line in trace_explicit), trace_explicit
+
+    # 4. Contrast: --role coordinator on that SAME legacy slot STILL requires kakapo!
+    calls.unlink(missing_ok=True)
+    res_coord, trace_coord = _run(
+        nest_fixture,
+        "wip_prepare_seed_access",
+        ROLE="coordinator",
+        FROM_SLOT="legacy-old",
+        SLOT="cand-slot",
+        WIP_HOSTS="rhea,moa",
+        DENIED="kakapo",
+    )
+    assert res_coord.returncode != 0
+    assert "required source WIP seed lease unavailable" in res_coord.stderr
+    assert trace_coord == ["request kakapo"]
+
+
+@pytest.mark.parametrize("role_name", ["both", "expert"])
+@pytest.mark.parametrize("fail_at", ["after_stage", "replicate"])
+def test_r3_failed_from_slot_both_or_expert_rollback_cleans_new_sparknest_archive(nest_fixture, role_name, fail_at):
+    """Review #4198 [NIT] 5: failed --from-slot with --role both|expert cleans up any newly
+    staged SparkNest archive for the failed slot (whether failure occurs during replicate or
+    later before sealing), without touching the source slot's archive.
+    """
+    env, _, nest_mount, hosts_root, tmp_path = nest_fixture
+    state_dir = Path(env["STATE"])
+
+    base_src = tmp_path / "base-src"
+    fp_base, _ = _make_sealed_slot_dir(base_src, slot="base-slot")
+    base_archive, base_size = _pack_nest_archive(base_src, nest_mount, instance="fixture", slot="base-slot", fp=fp_base)
+    _write_slot_meta_files(state_dir, slot="base-slot", seed_host="kakapo", archive=base_archive, fp=fp_base, size=base_size)
+
+    # New expert build produces cand-slot on kakapo.
+    fp_cand, _ = _make_sealed_slot_dir(hosts_root / "kakapo/wip/slots/cand-slot/spark-expert", slot="cand-slot")
+    assert fp_cand != fp_base
+
+    overrides = {
+        "ROLE": role_name,
+        "FROM_SLOT": "base-slot",
+        "SLOT": "cand-slot",
+        "REQUESTED": "kakapo",
+        "EXPLICIT": "1",
+        "WIP_HOSTS": "rhea,moa",
+    }
+    if fail_at == "replicate":
+        overrides["FAIL_NEST_REPLICATE"] = "1"
+
+    body = r'''
+trap wip_build_resource_release EXIT
+wip_slot_writer '' claim --root "$state_dir" --slot "$slot" --generation "$wip_generation"
+wip_prepare_seed_access
+wip_clone_created_slot=1
+mkdir -p "$state_dir/slots/$slot"
+staging_dir="$state_dir"
+wip_reused_coordinator=0
+wip_reused_expert=0
+build_expert() { wip_require_lan_seed_lease "$seed_host"; }
+wip_retain_counterpart() { :; }
+wip_distribute_sealed_expert() {
+  test -d "$(wip_nest_slot_dir "$slot")"
+  exit 1
+}
+build_coordinator() { :; }
+wip_build_selected_roles
+'''
+    res, _ = _run(nest_fixture, body, **overrides)
+    assert res.returncode != 0
+    assert not (state_dir / "slots/cand-slot").exists()
+    assert not (nest_mount / "build-cache/wip/fixture/cand-slot").exists()
+    assert base_archive.is_file()
+
+
+def test_r3_mutation_a_distribute_from_nest_rejects_unsealed_archive(nest_fixture):
+    """Mutation gap (a): disabling wip_nest_is_sealed check in distribute_expert_slot_from_nest
+    MUST fail loudly — an unsealed archive must never be extracted to serving Sparks.
+    """
+    _, _, nest_mount, hosts_root, tmp_path = nest_fixture
+    src_dir = tmp_path / "unsealed-src"
+    fp, _ = _make_sealed_slot_dir(src_dir, slot="target")
+    archive, _ = _pack_nest_archive(src_dir, nest_mount, instance="fixture", slot="target", fp=fp, sealed=False)
+    for h in ("rhea", "moa"):
+        (hosts_root / h / "wip/slot-owners/target").write_text("gen-fixture-1\n", encoding="utf-8")
+
+    body = f'''
+wip_nest_staged=1
+wip_nest_archive={str(archive)!r}
+wip_nest_fingerprint={fp!r}
+distribute_expert_slot_from_nest
+'''
+    res, _ = _run(nest_fixture, body, WIP_HOSTS="rhea,moa")
+    assert res.returncode != 0
+    assert "missing or unsealed" in res.stderr
+    for h in ("rhea", "moa"):
+        assert not (hosts_root / h / "wip/slots/target/spark-expert").exists()
+
+
+def test_r3_mutation_b_distribute_from_nest_rejects_mismatched_target_fingerprint(nest_fixture):
+    """Mutation gap (b): disabling the final FINGERPRINT check on serving Sparks in
+    distribute_expert_slot_from_nest MUST fail loudly when an archive's extracted
+    FINGERPRINT does not match the expected fingerprint.
+    """
+    _, _, nest_mount, hosts_root, tmp_path = nest_fixture
+    src_dir = tmp_path / "bad-fp-src"
+    fp_actual, _ = _make_sealed_slot_dir(src_dir, slot="target", extra_files={"version.txt": "wrong"})
+    archive, _ = _pack_nest_archive(src_dir, nest_mount, instance="fixture", slot="target", fp=fp_actual, sealed=True)
+    fp_expected = hashlib.sha256(b"different-expected-fingerprint").hexdigest()
+    assert fp_expected != fp_actual
+    for h in ("rhea", "moa"):
+        (hosts_root / h / "wip/slot-owners/target").write_text("gen-fixture-1\n", encoding="utf-8")
+
+    body = f'''
+wip_nest_staged=1
+wip_nest_archive={str(archive)!r}
+wip_nest_fingerprint={fp_expected!r}
+distribute_expert_slot_from_nest
+'''
+    res, _ = _run(nest_fixture, body, WIP_HOSTS="rhea,moa")
+    assert res.returncode != 0
+    assert "received a mismatched WIP slot fingerprint" in res.stderr
+
+
+@pytest.mark.parametrize(
+    "rel_target",
+    [
+        "build-cache/wip",
+        "build-cache/wip/",
+        "build-cache/wip//",
+        "build-cache/wip/.",
+        "build-cache/wip/..",
+        "build-cache/wip/fixture/",
+        "build-cache/wip/fixture/.",
+        "build-cache/wip/fixture/..",
+        "build-cache/wip/fixture//keep-slot",
+        "build-cache/wip/fixture/keep-slot/",
+        "build-cache/wip/fixture/keep-slot/extra",
+        "build-cache/wip/.hidden",
+        "build-cache/wip/fixture/.hidden",
+        "build-cache/outside",
+    ],
+)
+def test_r3_mutation_c_wip_nest_rm_path_rejects_unsafe_paths(nest_fixture, rel_target):
+    """Mutation gap (c) + NIT 5: disabling or weakening path validation in wip_nest_rm_path
+    (including wip// and wip/.) MUST fail loudly and NEVER delete files or whole areas.
+    """
+    _, _, nest_mount, _, _ = nest_fixture
+    keep_file = nest_mount / "build-cache/wip/fixture/keep-slot/keep.tar.zst"
+    keep_file.parent.mkdir(parents=True, exist_ok=True)
+    keep_file.write_bytes(b"keep-me")
+    other_file = nest_mount / "build-cache/wip/other-inst/other-slot/other.tar.zst"
+    other_file.parent.mkdir(parents=True, exist_ok=True)
+    other_file.write_bytes(b"other-inst")
+    outside_file = nest_mount / "build-cache/outside/secret.txt"
+    outside_file.parent.mkdir(parents=True, exist_ok=True)
+    outside_file.write_text("do-not-delete\n", encoding="utf-8")
+
+    target = str(nest_mount / rel_target)
+    if rel_target.endswith("//"):
+        target = str(nest_mount / "build-cache/wip") + "//"
+    elif rel_target.endswith("/"):
+        target = str(nest_mount / rel_target.rstrip("/")) + "/"
+    elif rel_target.endswith("/."):
+        target = str(nest_mount / rel_target[:-2]) + "/."
+    elif rel_target.endswith("/.."):
+        target = str(nest_mount / rel_target[:-3]) + "/.."
+    elif "//" in rel_target:
+        target = f"{nest_mount}/{rel_target}"
+
+    res, trace = _run(nest_fixture, f'wip_nest_rm_path {target!r}')
+    assert res.returncode != 0, f"expected refusal for {target!r}"
+    assert "refusing unsafe SparkNest removal path" in res.stderr
+    assert not any("nest[" in line and " rm " in line for line in trace), trace
+    assert keep_file.is_file()
+    assert other_file.is_file()
+    assert outside_file.is_file()
+
+
+@pytest.mark.parametrize(
+    "recreate_local,recreate_remote,expect_deleted",
+    [
+        (1, 1, True),   # --role both --recreate
+        (0, 1, True),   # --role expert --recreate
+        (1, 0, False),  # --role coordinator --recreate (Spark leg untouched)
+    ],
+)
+def test_r3_mutation_d_recreate_deletes_instance_sparknest_area(
+    nest_fixture, recreate_local, recreate_remote, expect_deleted
+):
+    """Mutation gap (d): removing SparkNest deletion from the --recreate block in wip.sh
+    MUST fail loudly; --recreate clears only this instance's SparkNest area when
+    recreate_remote=1 and preserves sibling instances (and preserves everything when
+    recreate_remote=0).
+    """
+    _, _, nest_mount, _, _ = nest_fixture
+    inst_file_1 = nest_mount / "build-cache/wip/fixture/slot-1/a.tar.zst"
+    inst_file_2 = nest_mount / "build-cache/wip/fixture/slot-2/b.tar.zst"
+    sibling_file = nest_mount / "build-cache/wip/other-inst/slot-1/c.tar.zst"
+    for p in (inst_file_1, inst_file_2, sibling_file):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"archive")
+
+    body = (
+        f'''
+recreate=1
+recreate_local={recreate_local}
+recreate_remote={recreate_remote}
+declare -A wip_remote_roots=([rhea]="/r/wip" [moa]="/m/wip" [kakapo]="/k/wip")
+check_remote_wip_root_ownership() {{ :; }}
+remove_wip_containers() {{ :; }}
+wip_remote_root() {{ :; }}
+'''
+        + RECREATE
+    )
+    res, _ = _run(nest_fixture, body, WIP_HOSTS="rhea,moa")
+    assert res.returncode == 0, res.stderr
+    assert sibling_file.is_file(), "sibling WIP_INSTANCE SparkNest archive must never be deleted"
+    if expect_deleted:
+        assert not (nest_mount / "build-cache/wip/fixture").exists()
+    else:
+        assert inst_file_1.is_file() and inst_file_2.is_file()
