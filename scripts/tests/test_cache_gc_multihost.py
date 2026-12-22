@@ -827,18 +827,58 @@ def cluster(tmp_path, monkeypatch):
     return _build_cluster_at(tmp_path, monkeypatch)
 
 
+def _build_relatime_cluster(base_dir, monkeypatch):
+    # #1108: small tmpfs inode numbers collide with unrelated host locks after
+    # reboot. All fixture stores share one filesystem. Probe the kernel lock
+    # device because on btrfs it can differ from stat().st_dev.
+    with tempfile.TemporaryFile(dir=base_dir) as probe:
+        fcntl.flock(probe, fcntl.LOCK_EX)
+        info = Path(f'/proc/self/fdinfo/{probe.fileno()}').read_text()
+        lock = next(line for line in info.splitlines() if line.startswith('lock:'))
+        device = lock.split()[-3].rsplit(':', 1)[0]
+
+    def fixture_lock_inodes():
+        inodes = set()
+        for line in Path('/proc/locks').read_text().splitlines():
+            dev, _, ino = line.split()[-3].rpartition(':')
+            if dev == device:
+                inodes.add(int(ino))
+        return inodes
+
+    monkeypatch.setattr(agent, 'held_lock_inodes', fixture_lock_inodes)
+    return _build_cluster_at(base_dir, monkeypatch)
+
+
 @pytest.fixture
 def relatime_cluster(tmp_path, monkeypatch):
     """Isolated cluster fixture guaranteed to sit on a non-noatime mount (uses /dev/shm when /tmp is noatime)."""
     if not agent._check_build_cache_mount_atime(tmp_path):
-        yield _build_cluster_at(tmp_path, monkeypatch)
+        yield _build_relatime_cluster(tmp_path, monkeypatch)
         return
     shm = Path('/dev/shm')
     if shm.is_dir() and not agent._check_build_cache_mount_atime(shm):
         with tempfile.TemporaryDirectory(dir=str(shm), prefix='cuteafd-gc-relatime-') as td:
-            yield _build_cluster_at(Path(td), monkeypatch)
+            yield _build_relatime_cluster(Path(td), monkeypatch)
             return
     pytest.skip('no non-noatime writable test filesystem available (/tmp and /dev/shm are both noatime)')
+
+
+def test_relatime_cluster_ignores_foreign_lock_with_same_inode(relatime_cluster, monkeypatch):
+    target = relatime_cluster['tmp'] / 'lock-target'
+    with target.open('wb') as fh:
+        ino = target.stat().st_ino
+        read_text = Path.read_text
+
+        def with_foreign_lock(path, *args, **kwargs):
+            text = read_text(path, *args, **kwargs)
+            if path == Path('/proc/locks'):
+                text += f'999: FLOCK ADVISORY WRITE 1 fff:fffff:{ino} 0 EOF\n'
+            return text
+
+        monkeypatch.setattr(Path, 'read_text', with_foreign_lock)
+        assert ino not in agent.held_lock_inodes()
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert ino in agent.held_lock_inodes()
 
 
 def test_host_inventory_and_group_expansion(cluster):
