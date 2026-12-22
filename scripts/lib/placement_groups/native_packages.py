@@ -76,7 +76,7 @@ def exl3_variants(package, geometry, args):
             if tile is not None:
                 options["tile"] = tile
             cooperative = package.cooperative_only_export(
-                codebook, bits, role, width=width, capacity=rows, compact=False)
+                codebook, bits, role, geometry=geometry, width=width, capacity=rows, compact=False)
             block = (package.cooperative_route_block if cooperative else package.route_block)(geometry, rows, role)
             eligible = geometry != "kimik3" or bits == (2, 3)
             ws = (len(bits) == 2 and tile is None and not cooperative and eligible

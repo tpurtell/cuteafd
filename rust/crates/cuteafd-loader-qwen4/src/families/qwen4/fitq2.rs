@@ -1769,12 +1769,12 @@ fn offline_capacity_manifest(recipe: OfflineRecipe, width: usize, experts: usize
     let width = width as u64;
     let rows = u64::from(capacity);
     let routes = rows * topk;
-    // General Q pairs ship cooperative A16, including large prefill. Only [4, q4k6] and
-    // the slot packages ship warp-specialized A16 on the coordinator.
+    // All Qwen4 FITQ pair packages (Q pairs and [4, q4k6]) ship warp-specialized A16
+    // prefill on the coordinator (`ws_route_block`: 32 at m256, 64 from m1024; #1114);
+    // Q A8 prefill and slot packages use 64-row blocks from m256.
     let block = match (rows, k4, a8) {
         (1..=128, _, _) => 8,
-        (256, false, false) if !slot_package => 8,
-        (256, true, _) => 32,
+        (256, true, _) | (256, false, false) if !slot_package => 32,
         _ => 64,
     };
     let packed = |n: u64| (n * block).min(n + experts * (block - 1));
@@ -1821,10 +1821,15 @@ fn offline_capacity_manifest(recipe: OfflineRecipe, width: usize, experts: usize
     } else {
         let rotation = routes * hidden * 2;
         // Large prefill rotates inside the FC1 tiles instead of storing two rotated copies.
+        // `[4, q4k6]` (`fitq_k46_large_sm120`) switches in-tile at width 512 (>= 128 MiB);
+        // Q pairs (`fitq_q_sm120`, #1099, #1114) and SM120 slot programs also switch in-tile
+        // at width 256 strictly above 128 MiB (m2752, m4096).
         let in_tile = match recipe {
-            OfflineRecipe::RtxPair { k4 } => k4 && width == 512 && 2 * rotation >= 128 << 20,
+            OfflineRecipe::RtxPair { k4: true } => width == 512 && 2 * rotation >= 128 << 20,
+            OfflineRecipe::RtxPair { k4: false } | OfflineRecipe::Slots { spark: false } => {
+                2 * rotation > (128 << 20) - u64::from(width == 512)
+            }
             OfflineRecipe::Slots { spark: true } => rows > 128,
-            OfflineRecipe::Slots { spark: false } => 2 * rotation > (128 << 20) - u64::from(width == 512),
         };
         add("rotation_gate", rotation, half, "rotation_gate");
         add("rotation_up", rotation, half, if in_tile { "rotation_gate" } else { "rotation_up" });
@@ -4440,8 +4445,14 @@ pub mod test_fixture {
                     "output_dtype": output_dtype,
                     "input_format": "bf16",
                     "direct": false,
-                    "route_block": if is_a8 || slots && prefill { 64 } else { 8 },
-                    "warp_specialized": is_a8 || slots && prefill,
+                    "route_block": if is_a8 || (prefill && (slots || is_spark || cap >= 1024)) {
+                        64
+                    } else if prefill {
+                        32
+                    } else {
+                        8
+                    },
+                    "warp_specialized": prefill,
                     "tile": [64, 256, 64, 256],
                     "blocks_per_sm": 1,
                     "descriptor_rows": 3,
@@ -5292,7 +5303,7 @@ print(json.dumps([[(marker, pair, tags[pair]) for marker, pair in uniform.items(
 
     #[test]
     fn fitq2_rtx_offline_matches_retained_export_bytes() -> Result<()> {
-        // package_exl3_aot.py, SM120 d2669d2b, srow=4. Each column retains
+        // package_exl3_aot.py, SM120 f856dc33 (#1099, #1114), srow=4. Each column retains
         // the full prefix through m1/16/80/128/256/1024/2048/2752/4096.
         let caps = Exl3RowPolicy::for_geometry(ExpertGeometry::QWEN4_MOE).capacities(4096)?;
         for (width, k4, policy, expected) in [
@@ -5305,11 +5316,11 @@ print(json.dumps([[(marker, pair, tags[pair]) for marker, pair in uniform.items(
             (256, true, Policy::Int8,
                 [1_406_204, 17_912_228, 29_199_596, 34_908_340, 42_316_484, 84_949_300, 148_042_036, 202_479_156, 296_782_900]),
             (512, false, Policy::Exact,
-                [1_680_636, 22_303_140, 32_541_932, 37_267_636, 49_862_268, 199_373_380, 300_076_668, 369_356_356, 501_484_044]),
+                [1_680_636, 22_303_140, 32_541_932, 37_267_636, 74_527_868, 199_372_980, 266_522_236, 312_733_252, 400_820_748]),
             (512, false, Policy::Int8,
                 [1_680_636, 22_303_140, 32_541_932, 37_267_636, 40_547_012, 58_603_828, 92_467_508, 126_809_652, 182_750_260]),
             (256, false, Policy::Exact,
-                [1_406_204, 17_912_228, 29_199_596, 34_908_340, 46_716_540, 186_790_468, 274_910_844, 335_539_780, 451_152_396]),
+                [1_406_204, 17_912_228, 29_199_596, 34_908_340, 67_187_836, 186_790_068, 274_910_844, 312_471_108, 384_043_532]),
             (256, false, Policy::Int8,
                 [1_406_204, 17_912_228, 29_199_596, 34_908_340, 38_154_948, 54_540_596, 86_176_052, 118_986_292, 172_002_356]),
         ] {
@@ -5319,6 +5330,17 @@ print(json.dumps([[(marker, pair, tags[pair]) for marker, pair in uniform.items(
                 assert_eq!(exl3_workspace_bytes(&retained, false, Exl3Epilogue::Sum)?, bytes,
                     "width={width} k4={k4} {policy} m{cap}");
             }
+        }
+        // #1114: Q-pair A16 prefill aliases rotation_up onto rotation_gate at in-tile capacities
+        // (width=512 from m2048; width=256 from m2752), while [4, q4k6] only does so at width=512.
+        for (width, k4, cap, aliased) in [
+            (512, false, 1024, false), (512, false, 2048, true), (512, false, 2752, true), (512, false, 4096, true),
+            (256, false, 1024, false), (256, false, 2048, false), (256, false, 2752, true), (256, false, 4096, true),
+            (256, true, 2048, false), (256, true, 2752, false), (256, true, 4096, false),
+        ] {
+            let m = rtx_capacity_manifest(width, k4, cap, Policy::Exact);
+            assert_eq!(m["buffers"]["rotation_up"]["allocation"] == "rotation_gate", aliased,
+                "width={width} k4={k4} m{cap}");
         }
         Ok(())
     }

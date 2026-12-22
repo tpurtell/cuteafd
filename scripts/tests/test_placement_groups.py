@@ -1679,6 +1679,22 @@ def test_grouped_exl3_matches_all_placement_constructions(tmp_path, monkeypatch)
             actual.append((f"{profile}/m{rows}{suffix}", json.dumps(
                 [width, experts, rows, topk, dtype, list(bits), options], sort_keys=True)))
         assert actual == baseline, name
+    # #1114: FITQ 2.0 native Q pairs agree between native_packages and compare-sm-exports
+    # (WS prefill on Qwen4/GLM Flash, cooperative-only on ungated NemoChonk).
+    for geom, ws_prefill in (("qwen4moe", True), ("glmf", True), ("nemochonk_nano", False), ("nemochonk_flash", False)):
+        extra = ["--role", "coordinator", "--geometry", geom, "--capacities", "128,256,1024,4096",
+                 "--bits", "10325,10235", "--codebook", "fitq"]
+        baseline = _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 0))
+        args = dict(zip(extra[::2], extra[1::2], strict=True))
+        actual = []
+        for profile, rows, suffix, width, experts, topk, dtype, bits, options in exl3_variants(
+                package, geom, args):
+            assert options.pop("compile_only") is True
+            if rows > 128:
+                assert bool(options.get("warp_specialized")) is ws_prefill, (geom, rows, options)
+            actual.append((f"{profile}/m{rows}{suffix}", json.dumps(
+                [width, experts, rows, topk, dtype, list(bits), options], sort_keys=True)))
+        assert actual == baseline, geom
 
 
 def test_pinned_miss_cannot_install_a_different_group(tmp_path, pair):
