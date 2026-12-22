@@ -57,7 +57,7 @@ pub const OFFICIAL_ROOTS: &[(&str, &[&str])] = &[
     (dataset::QWEN4_MOE_ROOT, &[dataset::QWEN4_MOE_ROOT, "Qwen/Qwen4-35B-A3B-FP8"]),
     ("Qwen/Qwen3.8-27B", &["Qwen/Qwen3.8-27B", "Qwen/Qwen3.8-27B-FP8"]),
     ("meta-models/Muse-Spark-Open-816B-A42B", &["meta-models/Muse-Spark-Open-816B-A42B"]),
-    ("mistralai/NemoChonk-Flash-422B-A24B-Preview", &["mistralai/NemoChonk-Flash-422B-A24B-Preview"]),
+    (dataset::NEMOCHONK_ROOT, &[dataset::NEMOCHONK_ROOT]),
     ("mistralai/Mistral-Large-4-1T-A52B", &["mistralai/Mistral-Large-4-1T-A52B"]),
     ("MiniMaxAI/MiniMax-M3.1-Flash", &["MiniMaxAI/MiniMax-M3.1-Flash"]),
     ("moonshotai/Kimi-K3.1-Pro", &["moonshotai/Kimi-K3.1-Pro"]),
@@ -509,7 +509,7 @@ mod tests {
     #[test]
     fn nemochonk_flash_stops_at_native_root_pending_publication() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = "mistralai/NemoChonk-Flash-422B-A24B-Preview";
+        let root = dataset::NEMOCHONK_ROOT;
         let quant = "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-2.75bpw";
         // Ancestry fields from the FITQ2 model card at 6a2e33b5684d.
         snapshot(tmp.path(), quant, Some("base_model: mistralai/NemoChonk-Flash-422B-A24B-Preview\nbase_model_relation: quantized"),

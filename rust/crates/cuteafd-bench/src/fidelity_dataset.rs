@@ -1054,6 +1054,43 @@ fn ernie55_flash_reference_sources(provenance: &Value, manifest: &Value) -> bool
         && ERNIE55_FLASH_SGLANG_FILES.iter().all(|(path, digest)| source["sglang_files"][*path] == *digest)
 }
 
+pub(crate) const NEMOCHONK_ROOT: &str = "mistralai/NemoChonk-Flash-422B-A24B-Preview";
+const NEMOCHONK_ROOT_REVISION: &str = "418b84aa0a1f4c912fe220f544f515a44b259389";
+
+/// The standalone reference runs BF16 core and MXFP4 routed weights in F32.
+/// The source config pin names config.py. The snapshot config pin names params.json.
+fn nemochonk_reference_sources(provenance: &Value, manifest: &Value) -> bool {
+    let identity = &provenance["snapshot_identity"];
+    let source = &provenance["source_pin"];
+    let gates = &provenance["gates"];
+    let forward = &provenance["official_forward"];
+    let files = [
+        ("config_sha256", "cbf5cbffefc5f4a2da0ce7c54ff6f325e19d23b4aa36a028c25d3697aae4cc70"),
+        ("golden_sha256", "a538a2f5401ed0ee5524c7b1bd63ce04c5bdfd4afa6615d9b41f413d2c4f264b"),
+        ("layer_major_sha256", "2d9d73ba45c87d7dedee31722a1aa252b2d0386627ee6aafb930975bd1518a8d"),
+        ("model_sha256", "eea04ec470493ffba9be978fc979c516b55a16010d9eaa5ee000caf68ec01dd7"),
+        ("ops_sha256", "024d238fa163e4f86aadf3b531acc447017c3fdc998712a66d3a3a58027fc710"),
+        ("shape_invariant_sha256", "c53d3932e2cb4d1d010c984320dc9f39544923071bf6864db8468f40ea0eaf03"),
+    ];
+    manifest["root_checkpoint"]["id"] == NEMOCHONK_ROOT
+        && manifest["root_checkpoint"]["revision"] == NEMOCHONK_ROOT_REVISION
+        && manifest["checkpoint"] == NEMOCHONK_ROOT && manifest["vocab"] == 262144
+        && identity["tokenizer_kind"] == "tekken"
+        && identity["tokenizer_sha256"] == "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"
+        && identity["config_sha256"] == "3221b7d58b504dac6e2761ea38259f5373edddf5edf35be4f7c6245cc1b7fc65"
+        && source["checkpoint"] == NEMOCHONK_ROOT && source["revision"] == NEMOCHONK_ROOT_REVISION
+        && files.iter().all(|(key, digest)| source[*key] == *digest)
+        && provenance["harness_commit"] == "a15d08b42a7141836e548e0e3550c6791dcc0b1e"
+        && gates["fixed_rows"] == 128 && gates["arithmetic"]["dtype"] == "float32"
+        && gates["arithmetic"]["matmul_precision"] == "highest"
+        && gates["arithmetic"]["torch_matmul_tf32"] == false && gates["arithmetic"]["cudnn_tf32"] == false
+        && gates["official_forward"] == *forward && forward["passed"] == true
+        && forward["layers"].as_array().is_some_and(|layers| layers.len() == 52)
+        && forward["top1"].as_f64().is_some_and(|x| (0.99..=1.0).contains(&x))
+        && forward["kl"].as_f64().is_some_and(|x| (0.0..=1e-4).contains(&x))
+        && forward["relative_logit_l2"].as_f64().is_some_and(|x| (0.0..=0.01).contains(&x))
+}
+
 pub(crate) const LING3_ROOT: &str = "inclusionAI/Ling-3.2-flash";
 const LING3_ROOT_REVISION: &str = "e3042e5f03c61d012b1574a0956bb03b16f464fc";
 const LING3_VLLM_FILES: [(&str, &str); 5] = [
@@ -2089,6 +2126,8 @@ fn qualification_label_with_equivalence(qualification: &Value, manifest: &Value,
             hy4_full_reference_sources(provenance, manifest)
         } else if manifest["family"] == "ernie55_flash" {
             ernie55_flash_reference_sources(provenance, manifest)
+        } else if manifest["family"] == "nemochonk" {
+            nemochonk_reference_sources(provenance, manifest)
         } else if manifest["family"] == "ling3" {
             ling3_reference_sources(provenance, manifest)
         } else if manifest["family"] == "inkling2" {
@@ -3621,6 +3660,33 @@ mod tests {
         let mut other = manifest.clone();
         other["vocab"] = json!(157185);
         assert!(qualification_label(&qualification, &other).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires the locally staged NemoChonk Flash reference"]
+    fn prepared_nemochonk_reference() {
+        let root = PathBuf::from(std::env::var_os("CUTEAFD_NEMOCHONK_REFERENCE_CONFIG").unwrap());
+        let bytes = std::fs::read(root.join("manifest.json")).unwrap();
+        assert_eq!(digest(&bytes), "1f1132ec0570ea5ef0671c01ffc2071392fa418543a94eae3972625d359f4931");
+        let manifest: Value = serde_json::from_slice(&bytes).unwrap();
+        let qualification: Value = serde_json::from_slice(&std::fs::read(root.join("qualification.json")).unwrap()).unwrap();
+        assert_eq!(qualification_label(&qualification, &manifest).unwrap(), "reference");
+        let reference = load(&root, &manifest).unwrap();
+        assert_eq!(reference.windows.len(), 76);
+        assert_eq!(quick_windows(&reference).unwrap().len(), 8);
+        for (shape, expected) in [("decode", 13900), ("prefill", 13722)] {
+            let windows = standard_windows(&reference, shape, true).unwrap();
+            assert_eq!(windows.len(), 38);
+            let generated = windows.iter().flat_map(|w| w.positions.iter().map(|p| &w.roles[p.pos]))
+                .filter(|role| *role == "gen").count();
+            assert_eq!(generated, expected);
+        }
+        for field in ["source_pin/shape_invariant_sha256", "gates/arithmetic/torch_matmul_tf32",
+            "snapshot_identity/tokenizer_kind", "official_forward/passed", "harness_commit"] {
+            let mut broken = qualification.clone();
+            *broken.pointer_mut(&format!("/reference_provenance/{field}")).unwrap() = Value::Null;
+            assert!(qualification_label(&broken, &manifest).is_err(), "{field}");
+        }
     }
 
     #[test]
