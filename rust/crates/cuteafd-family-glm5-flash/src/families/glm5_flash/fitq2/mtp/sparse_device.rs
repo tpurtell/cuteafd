@@ -6,7 +6,6 @@ use cuteafd_ffi::{NativeLibrary, programs::Scalar};
 use std::{env, fs, path::PathBuf};
 
 const HEADS: usize = 32;
-const ROWS: usize = 64;
 const CAPACITY: usize = 33 * 64;
 const WIDTH: usize = 2112;
 
@@ -95,16 +94,28 @@ fn oracle(count: usize, q: &[u8], weights: &[u8], cache: &[u8], slots: &[i32]) -
 #[test]
 #[ignore = "requires CUDA, native GLM Flash programs and private BF16 index inputs"]
 fn glmf_fitq2_sparse_device() -> Result<()> {
-    run_index(false)
+    run_index::<64>(false)
 }
 
 #[test]
 #[ignore = "requires CUDA, native GLM Flash programs and --capture index inputs"]
 fn glmf_fitq2_paired_sparse_device() -> Result<()> {
-    run_index(true)
+    run_index::<64>(true)
 }
 
-fn run_index(paired: bool) -> Result<()> {
+#[test]
+#[ignore = "requires CUDA, wide GLM Flash programs and private BF16 index inputs"]
+fn glmf_fitq2_wide_sparse_device() -> Result<()> {
+    run_index::<128>(false)
+}
+
+#[test]
+#[ignore = "requires CUDA, wide GLM Flash programs and --capture index inputs"]
+fn glmf_fitq2_paired_wide_sparse_device() -> Result<()> {
+    run_index::<128>(true)
+}
+
+fn run_index<const ROWS: usize>(paired: bool) -> Result<()> {
     let root = PathBuf::from(env::var("CUTEAFD_GLMF_INDEX_INPUT")?);
     let cfg = GlmNextConfig::from_hf(&serde_json::from_slice(&fs::read(
         root.join("config.json"),
@@ -135,8 +146,8 @@ fn run_index(paired: bool) -> Result<()> {
         &PathBuf::from(env::var("CUTEAFD_PROGRAMS")?),
         lib.sm_count()? as usize,
     )?;
-    let mut producer =
-        index::Producer::bind(&programs, &cfg, device, HEADS, ROWS, CAPACITY, "m64")?;
+    let cap = super::super::super::engine::decode_cap(ROWS);
+    let mut producer = index::Producer::bind(&programs, &cfg, device, HEADS, ROWS, CAPACITY, cap)?;
     let alloc = |bytes| Allocation::new(device, bytes, TEST);
     let input = |name: &str, elems: usize| -> Result<_> {
         let bytes = fs::read(root.join(name))?;

@@ -111,6 +111,7 @@ impl<'a> Producer<'a> {
             spec.capacity_rows as usize >= rows
                 && spec.scalar_kinds == [b'i']
                 && g["max_rows"] == spec.capacity_rows
+                && g["compensated_wk"] == true
                 && g["hidden"] == cfg.hidden
                 && g["index_heads"] == heads
                 && g["kpool"] == cfg.index_kpool
