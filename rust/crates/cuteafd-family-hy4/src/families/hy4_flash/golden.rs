@@ -131,7 +131,10 @@ fn load_published_hy4_reference(root: &Path, vocab: usize) -> Result<cuteafd_ben
     )
 }
 
-fn check_headers_only(args: &GoldenArgs) -> Result<()> {
+fn check_headers_only(
+    args: &GoldenArgs,
+    attention: cuteafd_loader_placement::placement::AttentionPlacement,
+) -> Result<()> {
     let view = args.attention.core_view;
     let selected = CheckpointView::select(&args.snapshot, view)?;
     let checkpoint = Checkpoint::open_view(&selected)?;
@@ -141,7 +144,7 @@ fn check_headers_only(args: &GoldenArgs) -> Result<()> {
     let modes = cuteafd_loader_hy4::placement::families::hy4_flash::layer_modes(
         &cfg,
         gpus,
-        cuteafd_loader_placement::placement::AttentionPlacement::Heads,
+        attention,
     );
     let arenas = cuteafd_loader_hy4::families::hy4_flash::weight_layout::target_arenas(
         &checkpoint,
@@ -152,7 +155,7 @@ fn check_headers_only(args: &GoldenArgs) -> Result<()> {
     )?;
     let total_arena_bytes: usize = arenas.iter().map(|a| a.arena.bytes()).sum();
     println!(
-        "hy4f-golden check-headers OK: view={view:?} gpus={} layers={} dsa={} swa={} engram_fp8=required target_arena_bytes={}",
+        "hy4f-golden check-headers OK: view={view:?} gpus={} attention={attention:?} layers={} dsa={} swa={} engram_fp8=required target_arena_bytes={}",
         gpus,
         cfg.layers,
         cfg.sparse_layers().len(),
@@ -169,8 +172,15 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
         ensure!(!args.check_headers && !args.decode && !args.verify_waves && args.resume_at.is_empty(),
             "Hy4 MUL1 qualification requires a prefill golden run");
     }
+    let mut device_ids = vec![args.device];
+    if let Some(second) = args.split_device {
+        ensure!(second != args.device, "--split-device must differ from --device");
+        device_ids.push(second);
+    }
+    let (_, attention) = super::serve::resolve_attention_placement(device_ids.len(), args.attention_placement.as_str())?;
+    let context_split = EnginePlacement::Golden(attention).context_split(device_ids.len(), formats)?;
     if args.check_headers {
-        return check_headers_only(&args);
+        return check_headers_only(&args, attention);
     }
     let view = args.attention.core_view;
     let selected = CheckpointView::select(&args.snapshot, view)?;
@@ -274,11 +284,6 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
     let library = Arc::new(unsafe { NativeLibrary::load(lib_path)? });
     let programs = library.programs()?.with_manifest(&args.manifest)?;
 
-    let mut device_ids = vec![args.device];
-    if let Some(second) = args.split_device {
-        ensure!(second != args.device, "--split-device must differ from --device");
-        device_ids.push(second);
-    }
     let devices: Vec<Device<'_>> = device_ids.iter().map(|&id| Device { library: &library, id }).collect();
     let decode_rows = cuteafd_loader_plan::plan::resolve_decode_rows("hy4_flash",
         cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest {
@@ -286,8 +291,6 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
             concurrency: if args.resume_at.is_empty() { 1 } else { 2 },
             decode_lanes: 1, rtx_gpus: devices.len(), draft_length: None,
         })? as usize;
-    let (_, attention) = super::serve::resolve_attention_placement(devices.len(), args.attention_placement.as_str())?;
-    let context_split = EnginePlacement::Golden(attention).context_split(devices.len(), formats)?;
     let target_prefill = if let Some(precision) = qualification {
         use cuteafd_loader_hy4::{families::hy4_flash::weight_layout, placement::families::hy4_flash::layer_modes};
         let model = hy4_plan::Model::open(&checkpoint)?;
@@ -1153,6 +1156,49 @@ mod tests {
         assert!(bms.check_golden_attention_placement(2, Layers).is_err());
         assert!(bms.check_golden_attention_placement(2, Heads).is_err());
         bms.check_golden_attention_placement(2, Context)?;
+        Ok(())
+    }
+
+    // A valid target arena is insufficient for execution. The live loader uses
+    // head shards on both ranks, while Layers needs one full-width owner.
+    #[test]
+    #[ignore = "requires installed Hy4-flash-EXL3-K4-MC checkpoint in HF_HOME"]
+    fn installed_flash_i8_layers_require_whole_rank_weights() -> anyhow::Result<()> {
+        use super::*;
+        use cuteafd_loader_hy4::{families::hy4_flash::weight_layout::target_arenas,
+            placement::families::hy4_flash::layer_modes};
+        use cuteafd_loader_placement::{placement::AttentionPlacement::{Heads, Layers}, plan::checkpoint::CoreView};
+
+        let home = std::env::var_os("HF_HOME").map(PathBuf::from)
+            .unwrap_or(PathBuf::from(std::env::var("HOME")?).join(".cache/huggingface"));
+        let snap = home.join("hub/models--wrldsuksgo2mars--Hy4-flash-EXL3-K4-MC/snapshots/cc72179113573d751ed3245e3e58d3640694378d");
+        let selected = CheckpointView::select(&snap, CoreView::K8Compact)?;
+        let checkpoint = Checkpoint::open_view(&selected)?;
+        let cfg = Hy4FlashConfig::read(&snap)?;
+        let model = hy4_plan::Model::open(&checkpoint)?;
+        let formats = KvFormats::launch(MlaKvLayout::I8, Some(cuteafd_core::KvPrecision::I8))?;
+        formats.check_golden_attention_placement(2, Layers)?;
+        for placement in [Layers, Heads] {
+            let modes = layer_modes(&cfg, 2, placement);
+            let ranks = target_arenas(&checkpoint, &cfg, &model.core, &modes, 2)?;
+            assert_eq!(ranks.len(), 2);
+            for layer in 0..cfg.layers {
+                let owner = usize::from(layer >= cfg.layers.div_ceil(2));
+                let sink = format!("model.layers.{layer}.self_attn.learnable_sink_param");
+                let tensor = checkpoint.tensors.iter().find(|t| t.meta.name == sink)
+                    .with_context(|| format!("missing checkpoint tensor {sink}"))?;
+                let width = usize::try_from(tensor.meta.byte_length)?;
+                assert_eq!(width, cfg.attention(layer).heads * std::mem::size_of::<f32>());
+                for (rank, layout) in ranks.iter().enumerate() {
+                    let expected = if placement == Heads { Some(width / 2) } else { (rank == owner).then_some(width) };
+                    assert_eq!(layout.layers.contains(&layer), expected.is_some());
+                    assert_eq!(layout.arena.view(&sink).map(|v| v.bytes()), expected,
+                        "{placement:?} layer={layer} rank={rank}");
+                }
+            }
+        }
+        assert!(EnginePlacement::Golden(Layers).context_split(2, formats).is_err());
+        assert!(EnginePlacement::Serving(Layers).context_split(2, formats).is_err());
         Ok(())
     }
 
