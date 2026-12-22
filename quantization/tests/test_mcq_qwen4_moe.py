@@ -1188,3 +1188,69 @@ else:
             assert compat.encode(text, add_special_tokens=False).ids == \
                 native.encode(text, add_special_tokens=False), text[:80]
         assert compat.get_vocab_size() <= json.loads((REAL / "config.json").read_text())["text_config"]["vocab_size"]
+
+    def test_offline_curve_encode(snapshot, tmp_path, monkeypatch):
+        import mcq_synthetic as synthetic
+        from mcq import allocate, predict
+        from mcq.curve import CurveStore, CurveVariant, PanelCurve
+
+        prompts = tiny.prompts([*tiny.PROMPTS, 13, 7])
+        records = [dict(tranche=name, tokens=len(ids), input_ids=ids.tolist())
+                   for name, ids in zip("AABCDE", prompts, strict=True)]
+        source = sourcing.SnapshotSource(snapshot)
+        contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=64)
+        options = dict(contract=contract, profile=profiles.profile("gb10"), device="cpu", workers=2)
+        store = CurveStore(tmp_path / "curve")
+        identity = dict(source=dict(source.identity(), config_sha256=hashlib.sha256(
+            (snapshot / "config.json").read_bytes()).hexdigest()))
+        log = journaling.Journal(tmp_path / "forward", store.root, identity, store.files)
+        adapter = qwen4_moe.Adapter(source, prompts)
+        plan = [read for unit in adapter.units() for read in adapter.read_plan(unit)]
+        with contextlib.closing(log), source.open(plan, tmp_path / "prefetch") as reader:
+            calibrate.CausalPass(adapter, reader, log, (), curve=PanelCurve(records, store), **options).run()
+
+        class Codec(synthetic.Codec):
+            def supports(self, bits):
+                return bits in (2, 3) or super().supports(bits)
+
+        def forbidden(*args, **kwargs):
+            pytest.fail("offline encode ran the source model")
+
+        adapter = qwen4_moe.Adapter(source, [], core_widths=(6,), expert_bits=3)
+        for method in ("build", "gather", "routes", "stages", "finish"):
+            monkeypatch.setattr(adapter, method, forbidden)
+        monkeypatch.setattr(predict, "predict", lambda codec, weight, raw, *a, **kw: float(raw["H"].trace()))
+        codec = Codec()
+        for variant, widths in (("A", None), ("AB", None), ("AD", None), ("ABC", (2, 3)), ("ABDE", (3, 4))):
+            offline = CurveVariant(store, variant)
+            mix = allocate.Ladder(widths, sum(widths) / 2, allocate.matrices(adapter), encode.Fitq2Codec()) if widths else None
+            seen, decisions = set(), {}
+            sink = SimpleNamespace(original=lambda *a: None, decide=decisions.update,
+                                   core=lambda unit, name, packed, metrics: seen.add(name),
+                                   experts=lambda unit, group, packed, metrics: seen.update(packed))
+            output = calibrate.Output(codec, sink, expert_bits=3 if not mix else None, mix=mix)
+            root = tmp_path / variant
+            log = journaling.Journal(root / "journal", root / "out", dict(curve=offline.identity()), [])
+            plan = [read for unit in adapter.units() for read in calibrate.read_plan(adapter, unit, mix=mix)]
+            with contextlib.closing(log), source.open(plan, tmp_path / "prefetch") as reader:
+                with pytest.raises(journaling.IdentityMismatch, match="curve identity"):
+                    wrong = CurveVariant(store, "AD" if variant == "A" else "A")
+                    calibrate.CausalPass(adapter, reader, log, [output], offline=wrong, **options)
+                calibrate.CausalPass(adapter, reader, log, [output], offline=offline, witness=True, **options).run()
+            assert seen == {module.name for unit in adapter.units() for module in adapter.modules(unit)}
+            assert log.edge_unit is None
+            for unit in adapter.units():
+                spec = adapter.expert_groups(unit)
+                if spec is None:
+                    continue
+                evidence = log.evidence(unit)
+                for name, witness in evidence["hessians"].items():
+                    module = name.split("+")[0]
+                    assert witness == calibrate.hessian_witness(store.raw(unit, module, variant))
+                count = sum(len(ids) - int(unit == "mtp") for row, ids in zip(records, prompts)
+                            if row["tranche"] in variant)
+                assert sum(row[0] for row in evidence["route_rows"]) == spec.top_k * count
+                assert all(sum(row) == max(64, row[0]) for row in evidence["route_rows"])
+                if mix:
+                    assert set(decisions[m.name] for m in mix.layers[unit]) == set(widths)
+                    assert sum(evidence["expert_uses"].values()) == spec.top_k * count

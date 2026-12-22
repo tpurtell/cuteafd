@@ -789,6 +789,9 @@ class CausalPass:
     each Hessian is accumulated once and encoded once per codebook. With no outputs the pass is
     the source forward alone: no Hessian is accumulated and nothing is encoded.
 
+    With ``offline`` (a ``curve.CurveVariant``), the completed source pass supplies every Hessian and route
+    count. Only source weights are read. There is no model forward, expert replay or activation edge.
+
     ``reply_ref`` (a ``reply_ref.LayerSums``) takes each routed decoder layer's ``DownInputMean``, accumulated as the
     experts are replayed and saved before the layer seals.
 
@@ -808,10 +811,14 @@ class CausalPass:
 
     def __init__(self, adapter, prefetcher, journal, outputs, *, contract, profile, device,
                  workers=None, cache=None, witness=False, hooks=None, reply_ref=None, carried=None,
-                 mix_room=0, attention_in_memory=False, beside_encode=False, curve=None):
+                 mix_room=0, attention_in_memory=False, beside_encode=False, curve=None, offline=None):
         self.adapter, self.prefetcher, self.journal = adapter, prefetcher, journal
         self.outputs, self.mix_room = tuple(outputs), mix_room
-        self.curve = curve
+        self.curve, self.offline = curve, offline
+        if offline is not None:
+            if not self.outputs or any(x is not None for x in (curve, cache, reply_ref, carried)):
+                raise ValueError("offline encodes require outputs and cannot run a forward pass or cache")
+            offline.prepare(adapter, journal, contract)
         if curve is not None:
             if self.outputs or cache is not None:
                 raise ValueError("a panel curve requires a source pass without encodes or cached Hessians")
@@ -957,7 +964,13 @@ class CausalPass:
             lease = self.prefetcher.take(plan[0].id)
             for output in self.outputs:
                 output.sink.original(unit, lease)
-            module = adapter.build(unit, lease.tensors, context)
+            if self.offline is None:
+                module = adapter.build(unit, lease.tensors, context)
+            else:
+                captures = self.offline.core(adapter, unit, lease.tensors, self.device)
+                if self.witness:
+                    for weights, raw, _ in captures:
+                        evidence["hessians"]["+".join(weights)] = hessian_witness(raw)
             if beside is not None:
                 beside.build(lease.tensors)
             lease.release(after=h2d_event(self.device))
@@ -967,18 +980,21 @@ class CausalPass:
             lease = self.prefetcher.take(read.id)
             for output in self.outputs:
                 output.sink.original(unit, lease)
-            adapter.gather(module, lease.tensors, context)
+            if self.offline is None:
+                adapter.gather(module, lease.tensors, context)
             if beside is not None:
                 beside.gather(lease.tensors)
             lease.release(after=h2d_event(self.device))
         timing.mark("load_ns")
         spec = adapter.expert_groups(unit)
-        routed = None if spec is None else dict(tokens=adapter.tokens(unit), width=spec.width, top_k=spec.top_k,
-                                                input_dtype=spec.input_dtype)
+        routed = None
+        if spec is not None and self.offline is None:
+            routed = dict(tokens=adapter.tokens(unit), width=spec.width, top_k=spec.top_k, input_dtype=spec.input_dtype)
         if routed and (self.outputs or self.curve is not None):
             context.place = lambda: RoutedInputs(journal.scratch(unit, "attention", memory=self.attention_in_memory),
                                                  device=self.device, **routed)
-        captures = self.captures(module, context, evidence)
+        if self.offline is None:
+            captures = self.captures(module, context, evidence)
         if beside is not None:
             beside.dense()
             if spec is None:
@@ -1009,10 +1025,10 @@ class CausalPass:
                                       for key, value in tensors.items()})
                         output.sink.core(unit, name, packed, metrics)
         combined = bank = boundary = None
-        if core is not None and (spec is None or not core.parallel):
+        if core is not None and (routed is None or not core.parallel):
             commit_core()
             core = None
-        if spec is not None:
+        if routed is not None:
             # Nothing runs between the start of the core encodes and this block that could leave them behind.
             with core if core is not None else contextlib.nullcontext():
                 timing.mark("encode_setup_ns")
@@ -1035,13 +1051,17 @@ class CausalPass:
             receipts = list(bank.receipts())
             evidence["routes"] = xxhash.xxh3_128_hexdigest(
                 "".join(row["selection_xxh3_128"] for row in receipts).encode())
+        if spec is not None:
+            math = adapter.expert_math(module, context)
+            if self.offline is not None:
+                self._release_cached()
+                receipts = list(self.offline.receipts(unit, math, spec))
             evidence["route_rows"] = [[row["natural_rows"], row["augmented_rows"], row["identity_rows"]]
                                       for row in receipts]
             timing.mark("core_finish_ns")
             journal.progress(phase="experts")
             timing.mark("experts_progress_ns")
-            reducer = bank.reducer()
-            math = adapter.expert_math(module, context)
+            reducer = bank.reducer() if bank is not None else None
             means = (DownInputMean(spec.count, math.intermediate, self.device)
                      if self.reply_ref is not None and unit in self.reply_ref.units else None)
 
@@ -1072,7 +1092,7 @@ class CausalPass:
                     output.sink.original(unit, lease)
 
             def routed_sum():
-                combined = reducer.finish()
+                combined = reducer.finish() if reducer is not None else None
                 if means is not None:
                     evidence["reply_ref"] = self.reply_ref.save(unit, means)
                 if beside is not None:
@@ -1083,7 +1103,9 @@ class CausalPass:
                 self.curve.experts, unit, bank, spec, math, self.contract)
             fit = functools.partial(encoding.fit_groups, bank, spec, math, prefetcher=self.prefetcher,
                                     contract=self.contract, workers=self.workers, device=self.device,
-                                    observer=mix, capture_only=capture)
+                                    observer=mix, capture_only=capture,
+                                    stored=None if self.offline is None else functools.partial(self.offline.raw, unit),
+                                    receipts=receipts)
             targets = self.targets
             if mix is not None:
                 # The source experts' replay needs no encode: it goes with the first read, the next boundary after it.
@@ -1103,22 +1125,23 @@ class CausalPass:
                 evidence["expert_energy"], evidence["expert_uses"] = mix.energy(), mix.uses()
                 evidence["hessians_kept"], evidence["hessians_rebuilt"] = mix.kept, mix.rebuilt
                 timing.mark("predict_ns")
-                if not self.beside_encode:      # written at once: the watchdog times it as replay, not as a group
-                    journal.progress(phase="replay")
-                boundary = Boundary(self._boundary(unit, module, context, combined, bank, evidence), self.device,
-                                    beside=self.beside_encode)
+                if self.offline is None:
+                    if not self.beside_encode:      # written at once: the watchdog times it as replay, not as a group
+                        journal.progress(phase="replay")
+                    boundary = Boundary(self._boundary(unit, module, context, combined, bank, evidence), self.device,
+                                        beside=self.beside_encode)
                 del combined
                 journal.progress(phase="experts", groups_done=0)
-                with boundary:
+                with boundary if boundary is not None else contextlib.nullcontext():
                     fit(groups, codecs=targets, commit=commit, reducer=None, witness=self.witness, progress=progress,
-                        original=original, stop=boundary.failed)
+                        original=original, stop=boundary.failed if boundary is not None else None)
                     journal.progress(phase="replay")
             else:
                 fit(groups, codecs=targets, commit=commit, reducer=reducer, witness=self.witness, progress=progress,
                     original=original, means=means, beside=beside)
                 journal.progress(phase="replay")
                 combined, reducer = routed_sum(), None
-        if boundary is None:
+        if boundary is None and self.offline is None:
             self._boundary(unit, module, context, combined, bank, evidence)()
             del combined
         del bank, module

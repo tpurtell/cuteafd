@@ -692,7 +692,7 @@ def group_bytes(width, intermediate, *, workers, group_size, chunk_rows, source_
 
 def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers, commit, reducer, device,
                witness=False, progress=None, stop=None, original=None, means=None, beside=None, observer=None,
-               capture_only=None):
+               capture_only=None, stored=None, receipts=None):
     """Fit expert groups on ``workers`` slot threads; commit and replay them strictly in order.
 
     ``units`` are the read units of the groups, in order (one unit per group of
@@ -707,6 +707,8 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
     cancels the pass: once it is set no group is dispatched, published or committed.
     ``observer`` (``predict.Mix``) sees every Hessian built here before its encode, and hands back those it kept from an
     earlier call. In a source-only pass, capture_only sees the original weights before replay.
+    For offline fits, ``stored(name, device)`` loads the stage Hessian by its first projection and
+    ``receipts`` supplies the natural row counts for prediction. There is no bank or reducer.
     """
     groups = [list(range(start, min(start + spec.group_size, spec.count)))
               for start in range(0, spec.count, spec.group_size)]
@@ -747,14 +749,19 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
         """One stage's Hessians of a group, for an observer those it kept first; None once ``stop`` is set."""
         experts, parts = groups[index], spec.stages[stage]
         kept = {} if observer is None else observer.take(experts, stage)
-        raws = capture_stage(bank, [expert for expert in experts if expert not in kept], native, stage, parts, math=math,
-                             contract=contract, buffers=buffers, workspace=workspace, stop=stop)
+        missing = [expert for expert in experts if expert not in kept]
+        if stored is None:
+            raws = capture_stage(bank, missing, native, stage, parts, math=math, contract=contract,
+                                 buffers=buffers, workspace=workspace, stop=stop)
+        else:
+            raws = {expert: stored(math.name(expert, parts[0]), device) for expert in missing}
         if raws is None:
             return None
         if observer is not None:
             for expert, raw in raws.items():
                 observer.seen(expert, stage, {part: math.name(expert, part) for part in parts}, native[expert], raw,
-                              uses=bank.selection(expert)[2], last=stage == len(spec.stages) - 1)
+                              uses=bank.selection(expert)[2] if stored is None else receipts[expert]["natural_rows"],
+                              last=stage == len(spec.stages) - 1)
         return raws | kept
 
     def fit(slot, index, lease):
@@ -765,7 +772,8 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
         from .calibrate import h2d_event
         try:
             if contexts[slot] is None:
-                contexts[slot] = (GatherBuffers.allocate(spec, device), math.workspace(device))
+                contexts[slot] = ((GatherBuffers.allocate(spec, device), math.workspace(device))
+                                  if stored is None else (None, None))
             buffers, workspace = contexts[slot]
             native = {}
             for expert in groups[index]:
@@ -829,7 +837,7 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
                         return
                     results = pending.pop(expected)
                     commit(expected, [(expert, fitted) for expert, fitted, _ in results])
-                    if buffers is None:
+                    if buffers is None and reducer is not None:
                         buffers, workspace = GatherBuffers.allocate(spec, device), math.workspace(device)
                     for expert, _, weights in results if reducer is not None else ():
                         reducer.add(expert, replay_expert(bank, expert, weights, math=math,

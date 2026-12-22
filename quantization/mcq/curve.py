@@ -1,4 +1,5 @@
-"""Opt-in additive panel Hessians for a source-only CausalPass."""
+"""Additive panel Hessians for a source-only pass and offline encoding of individual variants."""
+import hashlib
 from functools import partial
 from itertools import groupby
 from pathlib import Path
@@ -304,3 +305,69 @@ class CurveStore:
         if not bool(torch.isfinite(matrix).all()):
             raise ValueError("nonfinite composite panel Hessian")
         return dict(H=matrix, count=count + identity, identity_rows=identity, finalized=False)
+
+
+class CurveVariant:
+    """One offline encode from a completed, journal-bound Qwen4 CurveStore.
+
+    Include identity() as 'curve' in the private output journal's numeric identity.
+    Only the composed matrices and aggregate row counts enter MCQ's fit path.
+    """
+
+    def __init__(self, store, variant):
+        self.store, self.variant = store, variant
+
+    def identity(self):
+        # Source-only passes don't pack modules, so their journal chain alone
+        # cannot distinguish two sets of payloads. Bind every sealed index.
+        source = self.store.journal
+        return dict(source=source.key, variant=self.variant, indexes=journaling.digest([
+            source.evidence(unit)["curve"]["checksum"] for unit in source.sealed]))
+
+    def prepare(self, adapter, journal, contract):
+        from .adapters.qwen4_moe import Adapter
+
+        if not isinstance(adapter, Adapter) or not adapter.drafter:
+            raise ValueError("offline panel encodes require Qwen4 MoE with the MTP drafter")
+        source = self.store.journal
+        if source.sealed != adapter.units() or len(source.sealed) != adapter.layers + 3:
+            raise journaling.IdentityMismatch("offline encoding requires a complete source curve")
+        config = hashlib.sha256((adapter.source.snapshot / "config.json").read_bytes()).hexdigest()
+        if source.identity.get("source") != dict(adapter.source.identity(), config_sha256=config):
+            raise journaling.IdentityMismatch("offline source checkpoint differs")
+        if contract.identity() != self.store.contract.identity() or journal.identity.get("curve") != self.identity():
+            raise journaling.IdentityMismatch("offline contract or curve identity differs")
+        panel = self.store.index(source.sealed[0])["panel"]
+        for unit in source.sealed:
+            index = self.store.index(unit)
+            if index["panel"] != panel or self.variant not in index["variants"]:
+                raise journaling.IdentityMismatch("offline panel or variant differs")
+            if set(index["modules"]) != {module.name for module in adapter.modules(unit)}:
+                raise journaling.IdentityMismatch(f"offline projection inventory differs for {unit}")
+
+    def core(self, adapter, unit, tensors, device):
+        index = self.store.index(unit)
+        captures = []
+        for module in adapter.modules(unit):
+            if module.expert:
+                continue
+            key = index["modules"][module.name]
+            if module.name == key:
+                names = index["groups"][key]["names"]
+                weights = {name: tensors[name + ".weight"].to(device, copy=True, non_blocking=True) for name in names}
+                captures.append((weights, self.raw(unit, key, device), module.bits))
+        return captures
+
+    def raw(self, unit, name, device):
+        return self.store.raw(unit, name, self.variant, device)
+
+    def receipts(self, unit, math, spec):
+        index = self.store.index(unit)
+        for expert in range(spec.count):
+            name = math.name(expert, spec.stages[0][0])
+            group = index["groups"][index["modules"][name]]
+            natural = sum(group["slices"][t]["count"] for t in self.variant)
+            effective = max(natural, self.store.contract.min_expert_rows)
+            identity = group["recovery"].get(self.variant, {}).get("identity_rows", 0)
+            yield dict(expert=expert, natural_rows=natural, augmented_rows=effective - natural - identity,
+                       identity_rows=identity, effective_rows=effective)
