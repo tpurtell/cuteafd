@@ -74,7 +74,8 @@ struct CommitSpan {
 /// preserving per-slot `SlotCommit` semantics atomically:
 /// - Pre-validation errors fail before mutating any slot or calling `write`.
 /// - Before calling `write` (when `all_rows` is non-empty), every touched slot's
-///   certificate is withdrawn (`certified = None`), matching `SlotCommit::update`.
+///   certificate is withdrawn (`certified = None`) so a failed write cannot leave
+///   a stale certificate behind.
 /// - If `write` returns `Err`, NO slot advances `cold_end` or `certified`.
 /// - Only when `write` returns `Ok(())` do all touched slots publish their new
 ///   `cold_end` and `certified` intervals.

@@ -289,26 +289,6 @@ impl<'a> GlimmerDraft<'a> {
         })
     }
 
-    /// Commit verify or packed-prefill tap rows `tap_row..tap_row + rows` of
-    /// `slot` as context positions `first..first + rows`.
-    pub fn update_rows(&self, slot: usize, tap_row: usize, first: usize, rows: usize) -> Result<()> {
-        if rows == 0 {
-            return Ok(());
-        }
-        ensure!(
-            tap_row + rows <= TAP_ROWS,
-            "Glimmer drafter tap rows beyond {TAP_ROWS}"
-        );
-        let batch: Vec<_> = (0..rows)
-            .map(|r| ContextRow {
-                tap_row: tap_row + r,
-                slot,
-                position: first + r,
-            })
-            .collect();
-        self.update_batch(&batch)
-    }
-
     /// Commit a multi-sequence batch of kept tap rows in ONE `drafter.update` call
     /// (avoids per-sequence `fc`/`kv` weight re-reads and `copy_h2d_ordered` host stalls).
     pub fn update_batch(&self, rows: &[ContextRow]) -> Result<()> {

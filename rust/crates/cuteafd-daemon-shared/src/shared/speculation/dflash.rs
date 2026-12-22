@@ -3361,6 +3361,7 @@ impl<'a> DflashDrafter<'a> {
             }
             let drafted = if let Some(offsets) = &packed_offsets {
                 let total_drafted = *offsets.last().unwrap() as usize;
+                let head_span = self.timing.begin("head_topk", None, total_drafted, s)?;
                 // Compact only the live draft positions `1..=depth` per sequence from `w.n` into
                 // dead `w.delta` (zero anchor rows, zero discarded tail rows; bit-identical to
                 // full-block head/topk/select for fixed-route heads on positions `1..=depth`).
@@ -3378,7 +3379,6 @@ impl<'a> DflashDrafter<'a> {
                 for chunk in regions.chunks(cuteafd_ffi::peer_exchange::SM_COPY_MAX_REGIONS) {
                     l.sm_copy_regions(chunk, s)?;
                 }
-                let head_span = self.timing.begin("head_topk", None, total_drafted, s)?;
                 match &head {
                     HeadCall::Bf16(weight) if serving => crate::shared::draft::launch_bf16_head(
                         w.head()?.head.as_ref().context("BF16 draft projection was not prepared before serving")?,
@@ -3549,7 +3549,10 @@ impl<'a> DflashDrafter<'a> {
         Ok(out)
     }
 
-    /// Retained vocabulary-head rows, including the anchor row, before selection.
+    /// Retained vocabulary-head rows before selection (`sequences * block`,
+    /// including the anchor row, after an uncompacted draft call; after a
+    /// packed `depths` draft call only the leading `sum(depths)` packed draft
+    /// rows were overwritten).
     pub fn last_logits(&self, sequences: usize) -> Result<Vec<f32>> {
         let slot = self.workspace.borrow();
         let w = slot.as_ref().context("no draft step ran")?;
@@ -5793,8 +5796,19 @@ mod replay_mode_tests {
                 Ok(out)
             };
 
-            // 1. Per-request updates from poisoned rings.
+            let poison_peer_taps = |drafter: &DflashDrafter<'_>| -> Result<()> {
+                if let Some(split) = &drafter.head_split {
+                    split.peer.device.run(|| {
+                        let poison = vec![0x5Au8; split.peer.taps.buffer.bytes];
+                        library.copy_h2d(split.peer.taps.buffer, &poison)
+                    })?;
+                }
+                Ok(())
+            };
+
+            // 1. Per-request updates from poisoned rings and poisoned peer taps.
             poison_rings(&drafter)?;
+            poison_peer_taps(&drafter)?;
             lead_device.run(|| {
                 drafter.update(&req0)?;
                 drafter.update(&req2)?;
@@ -5802,8 +5816,10 @@ mod replay_mode_tests {
             })?;
             let per_request_rings = snapshot_rings(&drafter)?;
 
-            // 2. Single batched update with gaps from identical poisoned rings.
+            // 2. Single batched update with gaps from identical poisoned rings and re-poisoned peer taps
+            //    (proving the batched call itself pushes the lead taps to the peer rank).
             poison_rings(&drafter)?;
+            poison_peer_taps(&drafter)?;
             lead_device.run(|| drafter.update(&batched))?;
             let batched_rings = snapshot_rings(&drafter)?;
 
