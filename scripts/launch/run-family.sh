@@ -2387,37 +2387,17 @@ if [[ ${#RELEASE_COORDINATOR_GPU_INDICES[@]} -ge 2 && "$split" != off ]] \
 fi
 if [[ "$family" == ling3 && "$speculator" == auto ]]; then
   speculator=off
-  if ((ling3_coordinators == 1)) && python3 -c '
-import json, os, struct, sys
-snap, cfg_name = sys.argv[1], sys.argv[2]
-cfg = json.load(open(os.path.join(snap, cfg_name)))
-layers = (cfg.get("text_config") or cfg).get("num_hidden_layers")
-if type(layers) is not int or layers <= 0:
-    sys.exit(1)
-target = f"model.layers.{layers}.eh_proj.weight"
-idx = os.path.join(snap, "model.safetensors.index.json")
-if os.path.isfile(idx):
-    wm = json.load(open(idx)).get("weight_map") or {}
-    sys.exit(0 if target in wm else 1)
-for name in sorted(os.listdir(snap)):
-    if not name.endswith(".safetensors"):
-        continue
-    path = os.path.join(snap, name)
-    if not os.path.isfile(path):
-        continue
-    with open(path, "rb") as f:
-        raw = f.read(8)
-        if len(raw) != 8:
-            continue
-        n = struct.unpack("<Q", raw)[0]
-        if n > (64 << 20):
-            continue
-        hdr = json.loads(f.read(n))
-    if target in hdr:
-        sys.exit(0)
-sys.exit(1)
-' "$snapshot" "$selected_config"; then
-    speculator=mtp
+  if ((ling3_coordinators == 1)); then
+    # The planner owns NextN discovery. Resolve before --restart so depth
+    # validation can reject a bad override without stopping the service.
+    ling_defaults="$(docker run --rm --network none -e "HF_HOME=$container_hf_home" \
+      "${generic_worker_mounts[@]}" "${wip_mount_args[@]}" "$coordinator_image" cuteafd plan "$snapshot" \
+      --checkpoint-model-id "$model" --resolve-settings-only --speculator auto)" ||
+      release_die "Ling could not resolve the checkpoint speculator"
+    speculator="$(jq -er '.speculator | select(. == "mtp" or . == "off")' <<<"$ling_defaults")" ||
+      release_die "Ling planner did not resolve SPECULATOR=auto"
+  fi
+  if [[ "$speculator" == mtp ]]; then
     echo "note: Ling drafts with native MTP (default depth 3); SPECULATOR=off disables it" >&2
   fi
 fi
