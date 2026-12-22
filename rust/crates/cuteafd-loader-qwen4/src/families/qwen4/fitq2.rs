@@ -4188,24 +4188,45 @@ pub mod test_fixture {
     }
 
     /// Add what an export with `--fitq-a8-decode` adds to an installed bank: the dense INT8 decode core of every
-    /// projection but the head, and the routed `m<capacity>-a8-decode` siblings of both RTX layouts.
+    /// projection but the head, their input step per input width, and the routed `m<capacity>-a8-decode` siblings of both RTX layouts.
     pub fn add_int8_decode_programs(manifest_path: &Path, pair: [usize; 2]) -> Result<()> {
         let mut manifest: Value = serde_json::from_slice(&fs::read(manifest_path)?)?;
         let mut cores = Vec::new();
-        for policy in manifest["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().context("row policies")? {
+        let mut owners = BTreeMap::<usize, (usize, Value)>::new();
+        let policies = manifest["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().context("row policies")?;
+        for policy in policies.iter().filter(|policy| policy["shape"] != "qwen4moe_lm_head") {
+            let [k, n] = ["input_features", "output_features"].map(|key| policy[key].as_u64().unwrap_or(0) as usize);
+            let owner = owners.entry(k).or_insert((n, policy["codebook"].clone()));
+            owner.0 = owner.0.max(n);
+        }
+        for (&k, (n, codebook)) in &owners {
+            let pointers = ["x", "suh", "scratch"].map(|p| json!({"name": p}));
+            cores.push(json!({
+                "name": format!("dense_trellis_k6_trellis_input_k{k}_a8_decode"),
+                "capacity_rows": 64,
+                "geometry": {"activation_precision": "int8_k128", "input_features": k, "output_features": n,
+                    "codebook": codebook, "max_rows": 64, "exact_row_cap": 64},
+                "pointers": pointers,
+                "scalars": [json!({"type": "int32"}), json!({"type": "int32"})],
+                "scratch_bytes_at_capacity": {"scratch": cuteafd_ffi::dense_trellis::fitq_a8_decode_scratch_bytes(64, k, *n)?},
+            }));
+        }
+        for policy in policies {
             if policy["shape"] == "qwen4moe_lm_head" { continue; }
             let core = policy["native_program"].as_str().context("native program")?.to_owned();
             let [k, n] = ["input_features", "output_features"].map(|key| policy[key].as_u64().unwrap_or(0) as usize);
             policy["a8_decode_program"] = json!(format!("{core}_a8_decode"));
-            let pointers = ["rotated_inputs", "payload", "input_block_scales", "scratch", "output"].map(|p| json!({"name": p}));
+            policy["a8_decode_input"] = json!(format!("trellis_input_k{k}_a8_decode"));
+            let pointers = ["payload", "scratch", "output"].map(|p| json!({"name": p}));
             cores.push(json!({
                 "name": format!("dense_trellis_k6_{core}_a8_decode"),
                 "capacity_rows": 64,
                 "geometry": {"abi_version": 1, "activation_precision": "int8_k128", "input_dtype": "bf16",
                     "input_features": k, "output_features": n, "bits": policy["bits"], "codebook": policy["codebook"],
-                    "sharded_side": 1, "rotation_count": 1, "max_rows": 64, "exact_row_cap": 64, "fitq_srow_bytes": 4},
+                    "sharded_side": 1, "rotation_count": 1, "max_rows": 64, "exact_row_cap": 64, "fitq_srow_bytes": 4,
+                    "prequant_input": true, "counter_owner": owners[&k].0 == n},
                 "pointers": pointers,
-                "scalars": [json!({"type": "int32"}), json!({"type": "int32"}), json!({"type": "int32"})],
+                "scalars": [json!({"type": "int32"}), json!({"type": "int32"})],
                 "scratch_bytes_at_capacity": {"scratch": cuteafd_ffi::dense_trellis::fitq_a8_decode_scratch_bytes(64, k, n)?},
             }));
         }
@@ -5375,6 +5396,10 @@ print(json.dumps([(marker, pair, tags[pair]) for marker, pair in uniform.items()
             let added = verified.dense_core_programs.iter().filter(|p| !bank.dense_core_programs.contains(p)).collect::<Vec<_>>();
             assert!(!added.is_empty() && added.iter().all(|p| p.ends_with("_a8_decode")), "{added:?}");
             assert!(!added.iter().any(|p| p.contains("lm_head")), "the head decodes at 16 bits");
+            let widths = verified.core_charges.ranks.iter().flat_map(|rank| &rank.body).map(|w| w.shape()[1])
+                .collect::<BTreeSet<_>>();
+            assert_eq!(added.iter().filter(|p| p.contains("trellis_input_")).count(), widths.len(),
+                "one input step per input width: {added:?}");
             for (rank, (int8, exact)) in verified.core_charges.ranks.iter().zip(&bank.core_charges.ranks).enumerate() {
                 assert_eq!((&int8.projections[1], &int8.stages, &int8.target_head),
                     (&exact.projections[1], &exact.stages, &exact.target_head));

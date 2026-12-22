@@ -1051,31 +1051,45 @@ def fitq_a8_programs(shapes, shared):
 FITQ_A8_DECODE_MAX_ROWS = 64
 
 
-def add_fitq_a8_decode(work, family_manifest, families):
-    """Append the INT8 decode core of every FITQ core projection except the LM head, and name it in its row policy.
+def _a8_decode_input(k, book):
+    return f"trellis_input_k{k}_{book}_a8_decode"
 
-    It takes the exact core's rotated rows and writes the same F32 rows, so the policy's input and output programs
-    serve it unchanged. Existing programs and policies keep their bytes.
+
+def add_fitq_a8_decode(work, family_manifest, families):
+    """Append the INT8 decode programs of every FITQ core projection except the LM head, and name them in its row policy.
+
+    One input step per input width and codebook rotates and quantizes the rows; every core of that width reads its
+    scratch and writes the exact core's F32 rows, so the policy's output program serves it unchanged. The input step
+    resets the arrival counters of the widest output's core, the only one that may use them. Existing programs and
+    policies keep their bytes.
     """
     _sparkinfer_capabilities_module().require_fitq_a8_decode()
-    from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_a8_decode_aot
+    from b12x.integration.cuteafd.trellis_linear import (
+        compile_trellis_input_a8_decode_aot,
+        compile_trellis_linear_a8_decode_prequant_aot,
+    )
 
     shared = shared_codebooks(families)
     policies = {(row["shape"], row["codebook"], row.get("bits", 6)): row for row in family_manifest["row_policies"]}
-    for item in shapes_for(tuple(f for f in families if f != "ergo")):
+    cores = [(item, book) for item in shapes_for(tuple(f for f in families if f != "ergo"))
+             if not item[0].endswith("_lm_head")
+             for book in _codebooks(item[0], _bits(item), shared) if _is_fitq_codebook(book)]
+    owners = {}
+    for (_, k, n, *_), book in cores:
+        owners[(k, book)] = max(n, owners.get((k, book), 0))
+    for (k, book), n in sorted(owners.items()):
+        params = dict(input_features=k, output_features=n, codebook=book, max_rows=FITQ_A8_DECODE_MAX_ROWS)
+        work.append(("dense_trellis_k6", _a8_decode_input(k, book), "trellis_input_fitq_a8_decode", params,
+                     partial(compile_trellis_input_a8_decode_aot, **params)))
+    for item, book in cores:
         name, k, n, side = item[:4]
         bits = _bits(item)
-        if name.endswith("_lm_head"):
-            continue
-        for book in _codebooks(name, bits, shared):
-            if not _is_fitq_codebook(book):
-                continue
-            stem = f"trellis_{name}_{book}{_suffix(item)}_a8_decode"
-            params = dict(input_features=k, output_features=n, bits=bits, codebook=book, sharded_side=side,
-                          rotation_count=1, max_rows=FITQ_A8_DECODE_MAX_ROWS, input_dtype="bf16")
-            policies[(name, book, bits)]["a8_decode_program"] = stem
-            work.append(("dense_trellis_k6", stem, "trellis_linear_fitq_a8_decode", params,
-                         partial(compile_trellis_linear_a8_decode_aot, **params)))
+        stem = f"trellis_{name}_{book}{_suffix(item)}_a8_decode"
+        params = dict(input_features=k, output_features=n, bits=bits, codebook=book, sharded_side=side,
+                      max_rows=FITQ_A8_DECODE_MAX_ROWS, input_dtype="bf16", counter_owner=owners[(k, book)] == n)
+        policies[(name, book, bits)].update(a8_decode_input=_a8_decode_input(k, book), a8_decode_program=stem)
+        work.append(("dense_trellis_k6", stem, "trellis_linear_fitq_a8_decode_prequant", params,
+                     partial(compile_trellis_linear_a8_decode_prequant_aot, **params)))
 
 
 def bind_fitq_srow(work, family_manifest, width):

@@ -137,6 +137,21 @@ pub(super) struct CompactCore<'a> {
 /// The matrices of one layer that read the same rows, in launch order ([`Qwen4Engine::compact_linears`]).
 const SAME_INPUT: [&[&str]; 3] = [&["qkv", "z"], &["q", "k", "v", "index_qk"], &["shared.gate", "shared.up"]];
 
+/// The class of every sign vector `(address, stored signs, input program)`: one class per distinct signs and program.
+fn input_classes(inputs: impl IntoIterator<Item = (usize, Vec<u8>, String)>) -> BTreeMap<usize, usize> {
+    let mut classes = BTreeMap::new();
+    inputs.into_iter().map(|(address, signs, program)| {
+        let next = classes.len();
+        (address, *classes.entry((signs, program)).or_insert(next))
+    }).collect()
+}
+
+/// Whether a launch reads the input rows the slot's scratch holds: its own step is the held one, and its program may
+/// follow another matrix's input step ([`cuteafd_ffi::dense_trellis::DenseTrellisDispatch::reuses_input`]).
+fn reuses_held(step: Option<Held<'_>>, held: Option<Held<'_>>, reuses_input: bool) -> bool {
+    reuses_input && step.is_some() && step == held
+}
+
 /// How many launches of a group skip their input step: those whose class is the launch's before them. `None` is a
 /// fused launch, which leaves no rotated rows behind.
 fn reused_rotations(classes: &[Option<usize>]) -> usize {
@@ -325,15 +340,14 @@ impl<'a> Qwen4Engine<'a> {
         // Compared as stored, never assumed: packages with input scales keep one input step per matrix.
         let library = device.library;
         library.cuda_device_synchronize()?;
-        let mut classes = BTreeMap::new();
-        let mut ingress = BTreeMap::new();
+        let mut inputs = Vec::new();
         for weights in matrices() {
             let mut signs = vec![0u8; weights.suh.buffer.bytes];
             library.copy_d2h_quiescent(&mut signs, weights.suh.buffer)?;
             let program = projections[&key(weights)].program.policy().native_input.clone();
-            let next = classes.len();
-            ingress.insert(weights.suh.buffer.ptr as usize, *classes.entry((signs, program)).or_insert(next));
+            inputs.push((weights.suh.buffer.ptr as usize, signs, program));
         }
+        let ingress = input_classes(inputs);
         Ok(Rank { slots: [slot(0)?, slot(1)?], backend: Backend::Trellis(projections), ingress })
     }
 
@@ -490,14 +504,13 @@ impl<'a> Qwen4Engine<'a> {
             unsafe { mul1.launch(matrix, rows, input, weights, output, self.execution_stream())? };
             return Ok(None);
         }
-        let policy = projection.program.policy();
         let dispatch = if w.decode { DispatchStep::Decode } else { DispatchStep::Prefill };
         // FITQ A8 prefill: chosen by phase (the prefill slot), never by row count.
         let a8 = !w.decode && projection.has_a8();
-        let program = Some(policy.native_input.as_str())
+        let program = Some(projection.program.input_program(dispatch))
             .filter(|_| !a8 && projection.local_rotates_first(rows, false, dispatch));
         let step = rank.ingress.get(&(weights.suh.buffer.ptr as usize)).copied().zip(program);
-        let reuse = step.is_some() && step == held;
+        let reuse = reuses_held(step, held, projection.program.reuses_input(dispatch));
         if a8 {
             projection.local_a8(rows, input, weights, slot.projection()?, output, self.execution_stream())?;
         } else {
@@ -754,6 +767,26 @@ mod tests {
         }
         let startup = include_str!("mod.rs");
         assert_eq!(startup.matches(".log_input_rotations(").count(), startup.matches(".bind_compact_core(").count());
+    }
+
+    /// Matrices share an input step only when their stored signs are equal byte for byte and they name one program.
+    #[test]
+    fn only_equal_signs_and_programs_share_an_input_step() {
+        use super::{input_classes, reuses_held};
+        let signs = vec![0x3cu8; 4096];
+        let mut one_flipped = signs.clone();
+        one_flipped[4095] ^= 0x80;
+        let input = |address, signs: &Vec<u8>, program: &str| (address, signs.clone(), program.to_owned());
+        let classes = input_classes([input(1, &signs, "k2048"), input(2, &signs, "k2048"), input(3, &one_flipped, "k2048"),
+            input(4, &signs, "other")]);
+        assert_eq!([1, 2, 3, 4].map(|address| classes[&address]), [0, 0, 1, 2]);
+        let step = |address: usize, program| Some((classes[&address], program));
+        let held = step(1, "k2048");
+        assert!(reuses_held(step(2, "k2048"), held, true));
+        assert!(!reuses_held(step(3, "k2048"), held, true), "one sign differs: it runs its own input step");
+        assert!(!reuses_held(step(2, "16-bit"), held, true), "another input program");
+        assert!(!reuses_held(step(2, "k2048"), held, false), "the counters' owner");
+        assert!(!reuses_held(step(2, "k2048"), None, true) && !reuses_held(None, None, true), "nothing held");
     }
 
     #[test]
