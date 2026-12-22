@@ -57,6 +57,7 @@ pub const OFFICIAL_ROOTS: &[(&str, &[&str])] = &[
     (dataset::QWEN4_MOE_ROOT, &[dataset::QWEN4_MOE_ROOT, "Qwen/Qwen4-35B-A3B-FP8"]),
     ("Qwen/Qwen3.8-27B", &["Qwen/Qwen3.8-27B", "Qwen/Qwen3.8-27B-FP8"]),
     ("meta-models/Muse-Spark-Open-816B-A42B", &["meta-models/Muse-Spark-Open-816B-A42B"]),
+    ("mistralai/NemoChonk-Flash-422B-A24B-Preview", &["mistralai/NemoChonk-Flash-422B-A24B-Preview"]),
     ("mistralai/Mistral-Large-4-1T-A52B", &["mistralai/Mistral-Large-4-1T-A52B"]),
     ("MiniMaxAI/MiniMax-M3.1-Flash", &["MiniMaxAI/MiniMax-M3.1-Flash"]),
     ("moonshotai/Kimi-K3.1-Pro", &["moonshotai/Kimi-K3.1-Pro"]),
@@ -503,6 +504,24 @@ mod tests {
         assert_eq!((r.reference_root.as_str(), r.revision.as_str(), r.config.as_str()),
             (root, dataset::MUSE_SPARK_REVISION, dataset::MUSE_SPARK_CONFIG));
         assert!(resolve_in("someone/Muse-Spark-Open-816B-A42B-EXL3", None, tmp.path()).is_err());
+    }
+
+    #[test]
+    fn nemochonk_flash_stops_at_native_root_pending_publication() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = "mistralai/NemoChonk-Flash-422B-A24B-Preview";
+        let quant = "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-2.75bpw";
+        // Ancestry fields from the FITQ2 model card at 6a2e33b5684d.
+        snapshot(tmp.path(), quant, Some("base_model: mistralai/NemoChonk-Flash-422B-A24B-Preview\nbase_model_relation: quantized"),
+            json!({"quantization_config":{"quant_method":"fitq","version":"2.0-dev"}}));
+        assert_eq!(official_root(root), Some(root));
+        assert_eq!(official_root(quant), None);
+        assert_eq!(official_root("mistralai/NemoChonk-Nano-95B-A7B-Preview"), None);
+        assert_eq!(lineage_in(quant, None, tmp.path()), [quant, root]);
+        for id in [root, quant] {
+            let error = resolve_in(id, None, tmp.path()).unwrap_err();
+            assert_eq!(error.to_string(), format!("no published fidelity dataset for official root {root}"));
+        }
     }
 
     #[test]
