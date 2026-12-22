@@ -24,6 +24,8 @@ pub struct ServeArgs {
     #[arg(long, default_value_t = 0)] pub device: i32,
     #[arg(long)] pub split_device: Option<i32>,
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)] pub decode_graphs: bool,
+    #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
+    pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     #[arg(long)] pub pool_tokens: Option<u64>,
     #[arg(long = "max-context-tokens", value_parser = crate::shared::context::parse_tokens::<u64>)]
     pub max_context: Option<u64>,
@@ -55,6 +57,8 @@ pub struct ServeArgs {
     /// `DRAFT_KV_CACHE`: DFlash-2 windowed ring storage (`fp8` default, `bf16`, `i8`).
     #[arg(long, default_value = "fp8", value_parser = parse_draft_kv)]
     pub draft_kv_cache: cuteafd_core::WindowedPlaneKvLayout,
+    #[arg(long = "exl3-decode", env = "CUTEAFD_EXL3_DECODE", default_value = "exact")]
+    pub fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request,
     #[command(flatten)] pub draft_length: crate::shared::draft::length::DraftLength,
     #[command(flatten)] pub prefix: PrefixArgs,
     #[command(flatten)] pub loop_abort: crate::shared::loop_abort::LoopAbortArgs,
@@ -107,7 +111,14 @@ impl ServeArgs {
             Some(self.draft_kv_cache.label()),
         )?;
         self.kv_formats()?;
-        self.resolved_decode_rows()
+        let decode_rows = self.resolved_decode_rows()?;
+        cuteafd_loader_muse_glimmer::plan::admission::resolve_buckets(
+            self.decode_graph_buckets.into(),
+            self.devices().len(),
+            self.decode_graphs,
+            decode_rows,
+        )?;
+        Ok(decode_rows)
     }
 }
 
@@ -182,12 +193,14 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
     let view = args.attention.selected_view.clone().map(Ok)
         .unwrap_or_else(|| args.attention.select(&args.snapshot))?;
     args.attention.validate_view(&view)?;
-    args.fitq_prefill.check_checkpoint(
-        &args.snapshot,
-        FAMILY,
-        cuteafd_loader_placement::plan::fitq_prefill::declared_codebook(&view.config()?),
-    )?;
+    let codebook =
+        cuteafd_loader_placement::plan::fitq_prefill::declared_codebook(&view.config()?);
+    args.fitq_prefill
+        .check_checkpoint(&args.snapshot, FAMILY, codebook)?;
     args.fitq_prefill.for_decode_rows(decode_rows)?;
+    args.fitq_decode
+        .check_checkpoint(&args.snapshot, FAMILY, codebook)?;
+    args.fitq_decode.check_dense_rows(decode_rows as usize)?;
     args.attention.selected_view = Some(view);
     args.prefix.resolve_entries(usize::from(args.max_sequences));
     let api = args.api.load()?;

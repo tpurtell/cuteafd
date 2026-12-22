@@ -324,13 +324,15 @@ if(CUTEAFD_ENABLE_NEMOCHONK_AOT)
   endif()
 endif()
 if(CUTEAFD_ENABLE_MUSE_GLIMMER_AOT)
-  # Muse-Glimmer-1.5-30B FITQ 2.0 dense fq6 core (#1074) and native W4A16_NVFP4
-  # DFlash-2 drafter (#1098): export Glimmer's 10 TP1/TP2 H128-aligned FITQ fq6
-  # dense trellis shapes, target static BF16 projections, nvfp4_w4a16_linear
-  # programs, and Glimmer DFlash-2 BF16 conv/selector/assistant projections
-  # through the shared coordinator table (opt-in, SM120 only, fitq_abi=1).
+  # Muse-Glimmer-1.5-30B Stage B SparkInfer attention (glimmer/glimmer2),
+  # FITQ 2.0 dense fq6 core (#1074, #1085), and native W4A16_NVFP4 DFlash-2
+  # drafter (#1098): export Glimmer's TP1/TP2 D128 GQA attention + BMS sealers,
+  # 10 H128-aligned FITQ fq6 dense trellis shapes, target static BF16
+  # projections, nvfp4_w4a16_linear programs, and Glimmer DFlash-2 BF16
+  # conv/selector/assistant projections through the shared coordinator table
+  # (opt-in, SM120 only, fitq_abi=1).
   list(APPEND CUTEAFD_DENSE_TRELLIS_FAMILIES glimmer)
-  foreach(_geom dense_trellis_k6 nvfp4_w4a16)
+  foreach(_geom dense_trellis_k6 nvfp4_w4a16 glimmer glimmer2)
     if(NOT CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)${_geom}(,|$)")
       if(CUTEAFD_PROGRAM_GEOMETRY STREQUAL "")
         set(CUTEAFD_PROGRAM_GEOMETRY "${_geom}")
@@ -483,8 +485,18 @@ endif()
 if(CUTEAFD_DENSE_TRELLIS_FAMILIES)
   string(REPLACE ";" "," dense_trellis_families "${CUTEAFD_DENSE_TRELLIS_FAMILIES}")
   list(APPEND CUTEAFD_DSV4_EXPORT_ARGS --dense-trellis-families "${dense_trellis_families}")
-  if("qwen4moe" IN_LIST CUTEAFD_FITQ_A8_DECODE AND "qwen4moe" IN_LIST CUTEAFD_DENSE_TRELLIS_FAMILIES)
+  set(_fitq_a8_dense_families "")
+  foreach(_f IN ITEMS qwen4moe glimmer)
+    if("${_f}" IN_LIST CUTEAFD_FITQ_A8_DECODE AND "${_f}" IN_LIST CUTEAFD_DENSE_TRELLIS_FAMILIES)
+      list(APPEND _fitq_a8_dense_families "${_f}")
+    endif()
+  endforeach()
+  if(_fitq_a8_dense_families)
     list(APPEND CUTEAFD_DSV4_EXPORT_ARGS --fitq-a8-decode)
+    if(NOT _fitq_a8_dense_families STREQUAL "qwen4moe")
+      string(REPLACE ";" "," _fitq_a8_dense_csv "${_fitq_a8_dense_families}")
+      list(APPEND CUTEAFD_DSV4_EXPORT_ARGS --fitq-a8-decode-families "${_fitq_a8_dense_csv}")
+    endif()
   endif()
 endif()
 if(CUTEAFD_ENABLE_EXLR8_AOT)
@@ -541,6 +553,7 @@ add_custom_command(
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/lfm3_programs.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_ling3_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_ergo_aot.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_muse_glimmer_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_exlr8_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_exlr8_dense_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_dense_trellis_k6_aot.py"

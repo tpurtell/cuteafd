@@ -1769,6 +1769,63 @@ def verify_qwen4_moe_kit(
     )
 
 
+def muse_glimmer_manifest_ok(manifest):
+    """Seal the SM120 Muse-Glimmer Stage B coordinator attention + BMS program inventory (#1085).
+
+    Requires all 53 exact programs per TP rank (``glimmer`` and ``glimmer2``, 106 exact total),
+    their family metadata entries, plus either 0 or all 34 ``*_live`` twins per TP rank (68 total).
+    """
+    programs = [p for p in manifest.get('programs', []) if isinstance(p, dict)]
+    families = manifest.get('families', {})
+    if not isinstance(families, dict):
+        return False
+    full_tags = ('bf16', 'fp8', 'i8', 'i8_i4', 'i4', 'i8_i4m', 'i4m', 'i8_i4mr', 'i4mr')
+    swa_tags = ('bf16', 'fp8', 'i8')
+    bms_tags = ('i4m', 'i8_i4m')
+    ring_suffixes = ('', '_r2176')
+    exact_stems = {'attn_gate'}
+    live_stems = {'attn_gate_live'}
+    for tag in full_tags:
+        exact_stems.update((
+            f'qk_norm_nope_full_kv_{tag}',
+            f'attention_full_prefill_kv_{tag}',
+            f'attention_full_decode_kv_{tag}',
+        ))
+        live_stems.update((
+            f'qk_norm_nope_full_kv_{tag}_live',
+            f'attention_full_decode_kv_{tag}_live',
+        ))
+    for tag in swa_tags:
+        exact_stems.add(f'qk_norm_rope_swa_kv_{tag}')
+        live_stems.add(f'qk_norm_rope_swa_kv_{tag}_live')
+        for rs in ring_suffixes:
+            exact_stems.update((
+                f'attention_swa_prefill_kv_{tag}{rs}',
+                f'attention_swa_decode_kv_{tag}{rs}',
+                f'swa_commit_kv_{tag}{rs}',
+            ))
+            live_stems.update((
+                f'attention_swa_decode_kv_{tag}{rs}_live',
+                f'swa_commit_kv_{tag}{rs}_live',
+            ))
+    for tag in bms_tags:
+        exact_stems.update((f'bms_seal_kv_{tag}', f'bms_seal_from_kv_{tag}'))
+
+    for group in ('glimmer', 'glimmer2'):
+        if not isinstance(families.get(group), dict):
+            return False
+        members = [p for p in programs if p.get('family') == group]
+        exact = [p for p in members if not (p.get('params') or {}).get('live_rows')]
+        live = [p for p in members if (p.get('params') or {}).get('live_rows')]
+        expected_exact = {f'{group}_{stem}' for stem in exact_stems}
+        expected_live = {f'{group}_{stem}' for stem in live_stems}
+        if len(exact) != len(expected_exact) or {p.get('name') for p in exact} != expected_exact:
+            return False
+        if len(live) not in (0, len(expected_live)) or {p.get('name') for p in live} not in (set(), expected_live):
+            return False
+    return True
+
+
 def check_programs(family, path, role='coordinator', *,
                    require_spark: bool = False,
                    native_lib: Path | None = None,
@@ -1811,6 +1868,11 @@ def check_programs(family, path, role='coordinator', *,
                          f'twins other than exactly the hy4/hy4f live-rows namespace set')
     if family == 'lfm3' and not lfm3_manifest_ok(manifest):
         raise ValueError(f'cannot seal coordinator slot for {family}: {path} lacks the fused SM120 LFM3 programs')
+    if family == 'muse_glimmer' and not muse_glimmer_manifest_ok(manifest):
+        raise ValueError(
+            f'cannot seal coordinator slot for {family}: {path} lacks the SM120 Muse-Glimmer Stage B '
+            f'attention/BMS programs (glimmer/glimmer2); enable CUTEAFD_WIP_MUSE_GLIMMER_AOT=ON and rebuild'
+        )
     if family == 'ling3':
         present = {p.get('family') for p in programs if isinstance(p, dict)}
         missing = {'ling3', 'ling32'} - present

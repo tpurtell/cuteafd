@@ -2266,8 +2266,8 @@ def test_muse_glimmer_configs_are_rtx_only_and_linked(
     assert "docs/models/muse_glimmer.md" in text
     expected = {
         "MODEL_ID": model_id,
-        "GQA_KV_CACHE": "bf16",
-        "SWA_KV_CACHE": "bf16",
+        "GQA_KV_CACHE": "i8",
+        "SWA_KV_CACHE": "i8",
         "SPECULATOR": "dflash2",
         "SPECULATOR_MODEL_ID": "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
         "SPECULATOR_MODEL_REVISION": "29586efd3008f8df8f0c6fd573ec283e3cd85e43",

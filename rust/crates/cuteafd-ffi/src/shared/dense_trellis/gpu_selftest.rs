@@ -572,6 +572,7 @@ fn run_standalone_case(
             },
             accumulator: acc_dev.view(rows * n * 4),
             a8: CuteafdDeviceBuffer::default(),
+            a8_decode: CuteafdDeviceBuffer::default(),
         }
     };
 

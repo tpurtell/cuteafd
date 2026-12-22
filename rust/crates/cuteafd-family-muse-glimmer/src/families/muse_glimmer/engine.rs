@@ -1,50 +1,102 @@
-//! A rank owns stable addresses for one lane. TP2 splits at the two
-//! reductions per layer and the final vocabulary gather. Every rank is
-//! submitted before a consumer waits, including during graph startup.
+//! A rank owns stable addresses for one lane. Attention, QK-norm/RoPE, SWA ring
+//! commit, attention output gate, and BMS page sealing run through SparkInfer
+//! Stage B AOT programs (`PROGRAMS.json`, `glimmer` / `glimmer2`); embedding,
+//! RMSNorm / fused residual-norm, SwiGLU, and logit softcap stay in `text.cu`.
+//! TP2 splits at the two reductions per layer and the final vocabulary gather.
+//! Every rank is submitted before a consumer waits, including during graph startup.
 use super::{
     draft::GlimmerDraft,
-    graphs::{Graphs, Key, SITE},
+    graphs::{bucket_keys, expected_keys, keys_per_step, Graphs, Key, SITE},
+    live_rows,
+    programs::AttentionPrograms,
     weights::Weights,
 };
 use crate::shared::{
+    bms_kernels::{self, CommitSeals, SealPlane, WaveSeals},
+    bms_seal::{BmsSeal, PrefillSealer, FROM_STAGING},
     decode_graph::{self, device::Cycle},
     memory::{
         device::{Allocation, Device, Event, Stream},
         Tag,
     },
     rht128::Rht128SignArena,
-    speculation::dflash::TAP_ROWS,
 };
-use anyhow::{ensure, Result};
-use cuteafd_core::GqaRowServingLayout as Format;
+use anyhow::{ensure, Context, Result};
+use cuteafd_core::{
+    BmsStaging, GqaRowServingLayout as Format, KV_BMS_LAUNCH_ROWS_OWNER, KV_BMS_SEAL_LIST_OWNER,
+};
 use cuteafd_ffi::{
     muse_glimmer::{Batch, Op, Row},
-    CuteafdDeviceBuffer as Buffer,
+    programs::{Programs, Scalar},
+    CuteafdDeviceBuffer as Buffer, DecodeStepHeader, DecodeStepHeaderDeviceRef,
 };
-use cuteafd_loader_muse_glimmer::families::muse_glimmer::{Config, KvLayout, Layer, MuseKvFormats};
-use std::{ffi::c_void, ptr::null_mut, rc::Rc};
+use cuteafd_loader_muse_glimmer::{
+    families::muse_glimmer::{
+        attention_scratch_bytes, Config, KvLayout, Layer, MuseKvFormats, RankWorkspace,
+        DECODE_MAX_SPLITS, PAGE_ROWS, ROPE_HALF_DIM, SWA_DECODE_MAX_SPLITS,
+    },
+    plan::admission,
+};
+use cuteafd_loader_placement::serving_capacity::decode_graph_key::decode_page_stride;
+use std::{cell::RefCell, ffi::c_void, ops::Range, ptr::null_mut, rc::Rc};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stage {
+    Attention(usize),
+    FeedForward(usize),
+    Head,
+}
+
+impl Stage {
+    fn graph_key(self, layer_types: &[Layer], bucket_rows: usize, table_stride: usize) -> Key {
+        match self {
+            Self::Attention(layer) => {
+                let stride = if layer_types[layer] == Layer::FullAttention {
+                    table_stride
+                } else {
+                    0
+                };
+                Key::Attention(layer, bucket_rows, stride)
+            }
+            Self::FeedForward(layer) => Key::FeedForward(layer, bucket_rows),
+            Self::Head => unreachable!("vocabulary head runs outside bucketed body graphs"),
+        }
+    }
+}
 
 type Ptr = *mut c_void;
 
 // MuseGlimmerTextRotaryEmbedding computes the power and reciprocal in
 // separate CPU F32 operations. One ulp of device powf error is observable
 // after multiplying by a long position. Full layers skip rotation entirely.
-static INV_FREQ: std::sync::LazyLock<[f32; 64]> = std::sync::LazyLock::new(|| {
+static INV_FREQ: std::sync::LazyLock<[f32; ROPE_HALF_DIM]> = std::sync::LazyLock::new(|| {
     std::array::from_fn(|i| 1.0 / Config::ROPE_THETA.powf((2 * i) as f32 / 128.0))
 });
 
-fn format_id(format: Format) -> i32 {
-    match format {
-        Format::Bf16 => 0,
-        Format::Fp8 => 1,
-        Format::I8 => 2,
-        Format::I4 => 3,
-        Format::I8I4 => 4,
-        Format::I4m => 5,
-        Format::I8I4m => 6,
-        Format::I4mr => 7,
-        Format::I8I4mr => 8,
+#[inline]
+fn f32_to_bf16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
+}
+
+fn fill_rope_cos_sin(input: &[StepRow<'_>], cos: &mut Vec<u16>, sin: &mut Vec<u16>) {
+    cos.clear();
+    sin.clear();
+    cos.reserve(input.len() * ROPE_HALF_DIM);
+    sin.reserve(input.len() * ROPE_HALF_DIM);
+    for row in input {
+        let pos = row.position as f32;
+        for &inv in INV_FREQ.iter() {
+            let angle = pos * inv;
+            cos.push(f32_to_bf16_bits(angle.cos()));
+            sin.push(f32_to_bf16_bits(angle.sin()));
+        }
     }
+}
+
+fn as_bytes<T>(slice: &[T]) -> &[u8] {
+    // SAFETY: caller only passes POD integer/Row slices without uninitialized padding.
+    unsafe { std::slice::from_raw_parts(slice.as_ptr().cast(), std::mem::size_of_val(slice)) }
 }
 
 pub(super) fn view(b: Buffer, offset: usize, bytes: usize) -> Result<Buffer> {
@@ -167,69 +219,278 @@ pub struct StepRow<'a> {
     pub media: Option<&'a [u8]>,
 }
 
-fn metadata(
+#[derive(Debug, Clone)]
+struct PrefillMember {
+    rows: Range<usize>,
+    table_byte_offset: usize,
+    table_bytes: usize,
+}
+
+#[derive(Debug)]
+struct DecodeStepMeta {
+    rows: Vec<Row>,
+    positions: Vec<i64>,
+    full_slots: Vec<i64>,
+    ring_slots: Vec<i64>,
+    step_slots: Vec<i64>,
+    seq_first: Vec<i32>,
+    staging_slots: Option<Vec<i32>>,
+    table: Vec<i32>,
+    table_stride: usize,
+}
+
+fn build_decode_meta(
     input: &[StepRow<'_>],
-    rank: usize,
-    width: usize,
+    bucket_rows: usize,
     slots: usize,
     pages: usize,
     context: usize,
     vocab: usize,
-) -> Result<(Vec<Row>, Vec<u32>)> {
-    ensure!(input.len() <= width && rank < 2, "invalid Glimmer step");
-    let mut slots_seen = std::collections::BTreeMap::new();
-    let mut table = Vec::new();
-    let mut rows = vec![Row::PAD; width];
-    for (dst, r) in rows.iter_mut().zip(input) {
+    ring_rows: usize,
+    bms: bool,
+) -> Result<DecodeStepMeta> {
+    ensure!(input.len() <= bucket_rows, "invalid Glimmer decode step");
+    let max_pages = context.div_ceil(PAGE_ROWS as usize);
+    let max_used = input.iter().map(|r| r.pages.len()).max().unwrap_or(1);
+    ensure!(max_used <= max_pages, "Glimmer page table exceeds context");
+    let table_stride = decode_page_stride(max_used, pages.max(max_used), max_pages);
+
+    let mut rows = vec![Row::PAD; bucket_rows];
+    let mut positions = vec![-1i64; bucket_rows];
+    let mut full_slots = vec![-1i64; bucket_rows];
+    let mut ring_slots = vec![-1i64; bucket_rows];
+    let mut step_slots = vec![-1i64; bucket_rows];
+    let mut seq_first = vec![0i32; bucket_rows];
+    let mut staging_slots = bms.then(|| vec![-1i32; bucket_rows]);
+    let mut table = if input.is_empty() {
+        Vec::new()
+    } else {
+        vec![-1i32; bucket_rows * table_stride]
+    };
+
+    let mut seen_slots = std::collections::BTreeSet::new();
+    let mut row_idx = 0usize;
+    for group in input.chunk_by(|a, b| a.slot == b.slot) {
+        let slot = group[0].slot;
         ensure!(
-            (r.token as usize) < vocab
-                && r.slot < slots
-                && r.slot < u32::MAX as usize
-                && r.position < context
-                && r.pages.len() <= context.div_ceil(64)
-                && r.position / 64 < r.pages.len(),
-            "invalid Glimmer row"
+            slot < slots && slot < u32::MAX as usize && seen_slots.insert(slot),
+            "invalid or non-contiguous Glimmer decode slot {slot}"
         );
-        let (offset, last, ids) = slots_seen.entry(r.slot).or_insert_with(|| {
-            let start = table.len();
-            table.extend_from_slice(r.pages);
-            (start, None, r.pages)
-        });
+        let group_pages = group[0].pages;
         ensure!(
-            *ids == r.pages && last.is_none_or(|last: usize| last + 1 == r.position),
-            "inconsistent Glimmer step positions or pages"
+            group_pages.len() <= max_pages && group_pages.iter().all(|&p| (p as usize) < pages),
+            "Glimmer page out of range"
         );
-        *last = Some(r.position);
-        *dst = Row {
-            token: r.token,
-            position: r.position.try_into()?,
-            slot: r.slot.try_into()?,
-            page_offset: (*offset).try_into()?,
-            media: std::ptr::null(),
-        };
+        let first_i32 = i32::try_from(row_idx)?;
+        let ring_base = (slot * ring_rows) as i64;
+        let slot_i32 = i32::try_from(slot)?;
+        let mut prev_pos: Option<usize> = None;
+        for r in group {
+            ensure!(
+                (r.token as usize) < vocab
+                    && r.position < context
+                    && r.pages == group_pages
+                    && r.position / (PAGE_ROWS as usize) < group_pages.len()
+                    && prev_pos.is_none_or(|p| p + 1 == r.position),
+                "inconsistent Glimmer decode row"
+            );
+            prev_pos = Some(r.position);
+            let page = group_pages[r.position / (PAGE_ROWS as usize)];
+            rows[row_idx] = Row {
+                token: r.token,
+                slot: u32::try_from(slot)?,
+                media: std::ptr::null(),
+            };
+            positions[row_idx] = i64::try_from(r.position)?;
+            full_slots[row_idx] =
+                i64::from(page) * (PAGE_ROWS as i64) + (r.position % (PAGE_ROWS as usize)) as i64;
+            ring_slots[row_idx] = ring_base + (r.position % ring_rows) as i64;
+            step_slots[row_idx] = i64::try_from(row_idx)?;
+            seq_first[row_idx] = first_i32;
+            if let Some(stg) = &mut staging_slots {
+                stg[row_idx] = slot_i32;
+            }
+            let dst = &mut table[row_idx * table_stride..row_idx * table_stride + group_pages.len()];
+            for (d, &p) in dst.iter_mut().zip(group_pages) {
+                *d = i32::try_from(p)?;
+            }
+            row_idx += 1;
+        }
     }
-    ensure!(
-        table.iter().all(|&p| (p as usize) < pages),
-        "Glimmer page out of range"
-    );
-    Ok((rows, table))
+    Ok(DecodeStepMeta {
+        rows,
+        positions,
+        full_slots,
+        ring_slots,
+        step_slots,
+        seq_first,
+        staging_slots,
+        table,
+        table_stride,
+    })
 }
 
-/// Relative ranges into one prefill strip and the physical page (if any)
-/// to seal immediately after attending the range. A restored strip may
-/// complete its first page with just one row.
-fn page_pieces<'a>(
-    rows: &'a [StepRow<'_>],
-) -> impl Iterator<Item = (std::ops::Range<usize>, Option<(usize, u32)>)> + 'a {
-    let start = rows[0].position;
-    crate::shared::bms_seal::append_pieces(start..start + rows.len(), true).map(move |piece| {
-        let end = piece.end - start;
-        let seal = (piece.end % 64 == 0).then(|| {
-            let last = &rows[end - 1];
-            (last.slot, last.pages[last.position / 64])
+struct PrefillStepMeta {
+    rows: Vec<Row>,
+    positions: Vec<i64>,
+    full_slots: Vec<i64>,
+    ring_slots: Vec<i64>,
+    step_slots: Vec<i64>,
+    seq_first: Vec<i32>,
+    staging_slots: Option<Vec<i32>>,
+    table: Vec<i32>,
+    members: Vec<PrefillMember>,
+    sealer: Option<PrefillSealer>,
+}
+
+fn build_prefill_meta(
+    input: &[StepRow<'_>],
+    call_ends: &[(usize, usize)],
+    slots: usize,
+    pages: usize,
+    context: usize,
+    vocab: usize,
+    ring_rows: usize,
+    bms: bool,
+) -> Result<PrefillStepMeta> {
+    let count = input.len();
+    ensure!(count > 0, "empty Glimmer prefill unit");
+    let max_pages = context.div_ceil(PAGE_ROWS as usize);
+    let mut rows = Vec::with_capacity(count);
+    let mut positions = Vec::with_capacity(count);
+    let mut full_slots = Vec::with_capacity(count);
+    let mut ring_slots = Vec::with_capacity(count);
+    let mut step_slots = Vec::with_capacity(count);
+    // Each prefill member executes sliced to its contiguous range, so within
+    // the slice `seq_first` is identically 0.
+    let seq_first = vec![0i32; count];
+    let mut staging_slots = bms.then(|| Vec::with_capacity(count));
+    let mut table = Vec::new();
+    let mut members = Vec::new();
+    let mut sealer = bms.then(PrefillSealer::default);
+    let mut seen_slots = std::collections::BTreeSet::new();
+
+    let mut member_idx = 0usize;
+    let mut row_idx = 0usize;
+    for group in input.chunk_by(|a, b| a.slot == b.slot) {
+        let slot = group[0].slot;
+        ensure!(
+            slot < slots && slot < u32::MAX as usize && seen_slots.insert(slot),
+            "invalid or non-contiguous Glimmer prefill slot {slot}"
+        );
+        let group_pages = group[0].pages;
+        ensure!(
+            group_pages.len() <= max_pages && group_pages.iter().all(|&p| (p as usize) < pages),
+            "Glimmer prefill page out of range"
+        );
+        let start_row = row_idx;
+        let start_pos = group[0].position;
+        let end_pos = start_pos + group.len();
+        let call_end = if bms {
+            let &(end_slot, end) = call_ends
+                .get(member_idx)
+                .context("missing BMS prefill member call_end")?;
+            ensure!(
+                end_slot == slot && end_pos <= end,
+                "Glimmer BMS prefill member {slot} ({start_pos}..{end_pos}) exceeds call_end {end}"
+            );
+            end
+        } else {
+            end_pos
+        };
+        let table_byte_offset = table.len() * 4;
+        for &p in group_pages {
+            table.push(i32::try_from(p)?);
+        }
+        let table_bytes = group_pages.len() * 4;
+        let ring_base = (slot * ring_rows) as i64;
+        let slot_i32 = i32::try_from(slot)?;
+        let unit = start_pos..end_pos;
+        let mut prev_pos: Option<usize> = None;
+        for r in group {
+            ensure!(
+                (r.token as usize) < vocab
+                    && r.position < context
+                    && r.pages == group_pages
+                    && r.position / (PAGE_ROWS as usize) < group_pages.len()
+                    && prev_pos.is_none_or(|p| p + 1 == r.position),
+                "inconsistent Glimmer prefill row"
+            );
+            prev_pos = Some(r.position);
+            let page = group_pages[r.position / (PAGE_ROWS as usize)];
+            rows.push(Row {
+                token: r.token,
+                slot: u32::try_from(slot)?,
+                media: std::ptr::null(),
+            });
+            positions.push(i64::try_from(r.position)?);
+            full_slots.push(
+                i64::from(page) * (PAGE_ROWS as i64) + (r.position % (PAGE_ROWS as usize)) as i64,
+            );
+            ring_slots.push(ring_base + (r.position % ring_rows) as i64);
+            step_slots.push(i64::try_from(row_idx)?);
+            if let Some(stg) = &mut staging_slots {
+                stg.push(
+                    if cuteafd_core::prefill_stages(r.position, &unit, call_end) {
+                        slot_i32
+                    } else {
+                        -1
+                    },
+                );
+            }
+            row_idx += 1;
+        }
+        if let Some(s) = &mut sealer {
+            s.member(
+                slot_i32,
+                group_pages,
+                PAGE_ROWS as usize,
+                unit,
+                call_end,
+                start_row,
+            )?;
+        }
+        members.push(PrefillMember {
+            rows: start_row..row_idx,
+            table_byte_offset,
+            table_bytes,
         });
-        (piece.start - start..end, seal)
+        member_idx += 1;
+    }
+    ensure!(
+        !bms || member_idx == call_ends.len(),
+        "Glimmer BMS prefill member count disagrees with call_ends"
+    );
+    Ok(PrefillStepMeta {
+        rows,
+        positions,
+        full_slots,
+        ring_slots,
+        step_slots,
+        seq_first,
+        staging_slots,
+        table,
+        members,
+        sealer,
     })
+}
+
+struct RankBms<'a> {
+    launch_rows: Allocation<'a>,
+    _seal_banks: Allocation<'a>,
+    prefill_seal_bank: Buffer,
+    commit_seal_bank: Buffer,
+    staging_slots: Allocation<'a>,
+    staging_layout: BmsStaging,
+    staging_slot_stride: i64,
+    full_layer_staging: Vec<Buffer>,
+    full_layer_planes: Vec<Vec<SealPlane>>,
+}
+
+#[derive(Default)]
+struct PrefillState {
+    members: Vec<PrefillMember>,
+    wave_seals: Option<WaveSeals>,
 }
 
 pub struct Rank<'a> {
@@ -239,12 +500,26 @@ pub struct Rank<'a> {
     event: Event<'a>,
     pub kv: Rc<Kv<'a>>,
     weights: Rc<Weights<'a>>,
+    attention: AttentionPrograms<'a>,
     work: Allocation<'a>,
+    attn_scratch: Allocation<'a>,
+    kv_step: Allocation<'a>,
+    rope_cos: Allocation<'a>,
+    rope_sin: Allocation<'a>,
     rows: Allocation<'a>,
+    positions: Allocation<'a>,
+    full_slots: Allocation<'a>,
+    ring_slots: Allocation<'a>,
+    step_slots: Allocation<'a>,
+    seq_first: Allocation<'a>,
     table: Allocation<'a>,
+    step_header: Allocation<'a>,
+    bms: Option<RankBms<'a>>,
     partial: Allocation<'a>,
     gathered: Option<Allocation<'a>>,
     peer: Option<Allocation<'a>>,
+    full_ordinals: Vec<Option<usize>>,
+    prefill_state: RefCell<PrefillState>,
     rank: usize,
     ranks: usize,
     width: usize,
@@ -254,11 +529,13 @@ pub struct Rank<'a> {
 }
 
 impl<'a> Rank<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: Device<'a>,
         cfg: Rc<Config>,
         kv: Rc<Kv<'a>>,
         weights: Rc<Weights<'a>>,
+        programs: &'a Programs<'a>,
         rank: usize,
         ranks: usize,
         context: usize,
@@ -273,7 +550,6 @@ impl<'a> Rank<'a> {
                 && context <= cfg.max_position_embeddings,
             "invalid Glimmer rank geometry"
         );
-        // The CUDA attention and RoPE tables specialize D=128, GQA 16:1.
         ensure!(
             matches!(ranks, 1 | 2)
                 && cfg.head_dim == 128
@@ -283,18 +559,36 @@ impl<'a> Rank<'a> {
                 && cfg.vocab_size.is_multiple_of(ranks),
             "invalid Glimmer kernel geometry"
         );
+        let capacity = width.max(prefill);
+        let ws = RankWorkspace::new(&cfg, &kv.layout, ranks, width, capacity, kv.slots, context)?;
+        let attention = AttentionPrograms::bind(
+            device,
+            programs,
+            &cfg,
+            ranks,
+            &kv.layout,
+            kv.formats,
+            width,
+            capacity,
+        )?;
         let stream = Rc::new(Stream::new(device)?);
         let graphs = Graphs::new(&stream, reserve)?;
         let event = Event::new(device)?;
         let alloc = |bytes, name| Allocation::new(device, bytes, Tag::workspace(name));
-        let capacity = width.max(prefill);
         let h = cfg.hidden_size;
-        let work = alloc(
-            2 * capacity * (3 * h + 2 * cfg.intermediate_size / ranks),
-            "glimmer/lane",
-        )?;
-        let rows = alloc(capacity * size_of::<Row>(), "glimmer/rows")?;
-        let table = alloc(kv.slots * context.div_ceil(64) * 4, "glimmer/pages")?;
+        let work = alloc(ws.lane_bytes, "glimmer/lane")?;
+        let attn_scratch = alloc(ws.attn_scratch_bytes, "glimmer/attn-scratch")?;
+        let kv_step = alloc(ws.kv_step_bytes, "glimmer/kv-step")?;
+        let rope_cos = alloc(ws.rope_cos_bytes, "glimmer/rope-cos")?;
+        let rope_sin = alloc(ws.rope_sin_bytes, "glimmer/rope-sin")?;
+        let rows = alloc(ws.metadata_bytes, "glimmer/rows")?;
+        let positions = alloc(ws.positions_bytes, "glimmer/positions")?;
+        let full_slots = alloc(ws.full_slots_bytes, "glimmer/full-slots")?;
+        let ring_slots = alloc(ws.ring_slots_bytes, "glimmer/ring-slots")?;
+        let step_slots = alloc(ws.step_slots_bytes, "glimmer/step-slots")?;
+        let seq_first = alloc(ws.seq_first_bytes, "glimmer/seq-first")?;
+        let table = alloc(ws.pages_bytes, "glimmer/pages")?;
+        let step_header = alloc(ws.step_header_bytes, "glimmer/step-header")?;
         // TP reductions reuse the logits shard before vocabulary projection.
         let reduction = if ranks == 2 { capacity * h * 4 } else { 0 };
         let partial = alloc(
@@ -307,16 +601,106 @@ impl<'a> Rank<'a> {
         let peer = (ranks == 2)
             .then(|| alloc(capacity * h * 2, "glimmer/peer"))
             .transpose()?;
-        // No pinned staging creation inside a live step or a peer wait.
+
+        let mut full_ordinals = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut ord = 0usize;
+        for &kind in &cfg.layer_types {
+            if kind == Layer::FullAttention {
+                full_ordinals.push(Some(ord));
+                ord += 1;
+            } else {
+                full_ordinals.push(None);
+            }
+        }
+
+        let bms = match ws.bms {
+            Some(bms_ws) => {
+                let staging_arena = kv
+                    .staging
+                    .as_ref()
+                    .context("Glimmer BMS rank missing open-page staging allocation")?;
+                let seals = attention
+                    .bms_seals
+                    .as_ref()
+                    .context("Glimmer BMS rank missing bound seal programs")?;
+                let launch_rows = alloc(bms_ws.launch_rows_bytes, KV_BMS_LAUNCH_ROWS_OWNER)?;
+                let seal_banks =
+                    alloc(usize::try_from(bms_ws.seal_banks.bytes()?)?, KV_BMS_SEAL_LIST_OWNER)?;
+                let prefill_bytes = usize::try_from(bms_ws.seal_banks.prefill_bytes)?;
+                let commit_bytes = usize::try_from(bms_ws.seal_banks.commit_bytes)?;
+                let prefill_seal_bank = view(seal_banks.buffer, 0, prefill_bytes)?;
+                let commit_seal_bank = view(seal_banks.buffer, prefill_bytes, commit_bytes)?;
+                let staging_slots =
+                    alloc(bms_ws.staging_slots_bytes, "glimmer/bms-staging-slots")?;
+                let staging_slot_stride = bms_kernels::staging_slot_stride(bms_ws.staging)?;
+                let layer_bytes = bms_ws.staging.layer_bytes()?;
+                let mut full_layer_staging = Vec::with_capacity(ord);
+                let mut full_layer_planes = Vec::with_capacity(ord);
+                for (layer_idx, &opt_ord) in full_ordinals.iter().enumerate() {
+                    if let Some(full_ord) = opt_ord {
+                        let stg_off = full_ord * layer_bytes;
+                        // View spans from this layer's slot-0 offset to the end of staging
+                        // so `slot * staging_slot_stride` addresses every slot cleanly.
+                        let stg_buf = view(
+                            staging_arena.buffer,
+                            stg_off,
+                            staging_arena.buffer.bytes - stg_off,
+                        )?;
+                        let planes = seals.owner.layer_planes(
+                            stg_buf.ptr,
+                            launch_rows.buffer.ptr,
+                            &[kv.layers[layer_idx]],
+                        )?;
+                        full_layer_staging.push(stg_buf);
+                        full_layer_planes.push(planes);
+                    }
+                }
+                Some(RankBms {
+                    launch_rows,
+                    _seal_banks: seal_banks,
+                    prefill_seal_bank,
+                    commit_seal_bank,
+                    staging_slots,
+                    staging_layout: bms_ws.staging,
+                    staging_slot_stride,
+                    full_layer_staging,
+                    full_layer_planes,
+                })
+            }
+            None => None,
+        };
+
+        // Zero lane buffer once so padded rows in bucketed live-row steps never
+        // carry uninitialized garbage, and reserve all pinned upload mirrors.
         device.run(|| {
             // SAFETY: all upload destinations and this stream are owned by Rank.
-            for dst in [
-                rows.buffer,
-                table.buffer,
-                view(work.buffer, capacity * h * 2, capacity * h * 2)?,
-            ] {
-                unsafe {
+            unsafe {
+                device
+                    .library
+                    .cuda_zero_bytes_async(work.buffer, work.buffer.bytes, stream.raw)?;
+                for dst in [
+                    rows.buffer,
+                    view(work.buffer, 2 * capacity * h * 2, capacity * h * 2)?,
+                    rope_cos.buffer,
+                    rope_sin.buffer,
+                    positions.buffer,
+                    full_slots.buffer,
+                    ring_slots.buffer,
+                    step_slots.buffer,
+                    seq_first.buffer,
+                    table.buffer,
+                    step_header.buffer,
+                ] {
                     device.library.reserve_h2d_ordered(dst, stream.raw)?;
+                }
+                if let Some(bms) = &bms {
+                    for dst in [
+                        bms.prefill_seal_bank,
+                        bms.commit_seal_bank,
+                        bms.staging_slots.buffer,
+                    ] {
+                        device.library.reserve_h2d_ordered(dst, stream.raw)?;
+                    }
                 }
             }
             Ok(())
@@ -327,12 +711,26 @@ impl<'a> Rank<'a> {
             event,
             kv,
             weights,
+            attention,
             work,
+            attn_scratch,
+            kv_step,
+            rope_cos,
+            rope_sin,
             rows,
+            positions,
+            full_slots,
+            ring_slots,
+            step_slots,
+            seq_first,
             table,
+            step_header,
+            bms,
             partial,
             gathered,
             peer,
+            full_ordinals,
+            prefill_state: RefCell::new(PrefillState::default()),
             rank,
             ranks,
             width,
@@ -342,53 +740,249 @@ impl<'a> Rank<'a> {
         })
     }
 
-    pub(super) fn upload(&self, input: &[StepRow<'_>], count: usize) -> Result<()> {
-        ensure!(count <= self.capacity, "Glimmer upload exceeds lane");
-        let (mut rows, table) = metadata(
+    pub(super) fn missing_live_programs(&self) -> Vec<String> {
+        let mut missing = self.attention.missing_live().to_vec();
+        missing.extend(self.weights.missing_live_programs().iter().cloned());
+        missing.sort();
+        missing.dedup();
+        missing
+    }
+
+    fn initial_decode_stride(&self) -> usize {
+        decode_page_stride(1, self.kv.pages, self.context.div_ceil(PAGE_ROWS as usize))
+    }
+
+    fn upload_decode(
+        &self,
+        input: &[StepRow<'_>],
+        bucket_rows: usize,
+        live_rows: usize,
+        cycle: Cycle,
+        write_header: bool,
+    ) -> Result<usize> {
+        ensure!(bucket_rows <= self.width, "Glimmer decode upload exceeds width");
+        let mut meta = build_decode_meta(
             input,
-            self.rank,
-            count,
+            bucket_rows,
             self.kv.slots,
             self.kv.pages,
             self.context,
             self.cfg.vocab_size,
+            self.kv.layout.ring.rows as usize,
+            self.bms.is_some(),
         )?;
-        // The normalization plane is dead until after the embedding kernel.
-        // Reuse it for the device-side contiguous media rows.
         let h = self.cfg.hidden_size;
-        let plane = self.plane(h, h)?;
+        let plane = self.plane(2 * h, h)?;
         let mut features = Vec::new();
-        for (dst, src) in rows.iter_mut().zip(input) {
+        for (dst, src) in meta.rows.iter_mut().zip(input) {
             if let Some(feature) = src.media {
                 ensure!(feature.len() == 2 * h, "invalid Glimmer media row");
                 dst.media = plane.ptr.wrapping_byte_add(features.len());
                 features.extend_from_slice(feature);
             }
         }
+        let mut cos = Vec::new();
+        let mut sin = Vec::new();
+        if !input.is_empty() {
+            fill_rope_cos_sin(input, &mut cos, &mut sin);
+        }
+        let header = write_header
+            .then(|| DecodeStepHeader::new(live_rows, bucket_rows, cycle == Cycle::Verify))
+            .transpose()?;
         let d = self.stream.device;
         d.run(|| {
-            // SAFETY: Row has no padding (four u32 and one pointer); ordered
-            // uploads retain their own copy before these local vectors drop.
+            // SAFETY: all upload destinations were reserved at startup on this stream.
             unsafe {
                 if !features.is_empty() {
                     d.library
                         .copy_h2d_reserved(plane, &features, self.stream.raw)?;
                 }
+                d.library
+                    .copy_h2d_reserved(self.rows.buffer, as_bytes(&meta.rows), self.stream.raw)?;
                 d.library.copy_h2d_reserved(
-                    self.rows.buffer,
-                    std::slice::from_raw_parts(rows.as_ptr().cast(), rows.len() * size_of::<Row>()),
+                    self.positions.buffer,
+                    as_bytes(&meta.positions),
                     self.stream.raw,
                 )?;
-                if !table.is_empty() {
+                d.library.copy_h2d_reserved(
+                    self.full_slots.buffer,
+                    as_bytes(&meta.full_slots),
+                    self.stream.raw,
+                )?;
+                d.library.copy_h2d_reserved(
+                    self.ring_slots.buffer,
+                    as_bytes(&meta.ring_slots),
+                    self.stream.raw,
+                )?;
+                d.library.copy_h2d_reserved(
+                    self.step_slots.buffer,
+                    as_bytes(&meta.step_slots),
+                    self.stream.raw,
+                )?;
+                d.library.copy_h2d_reserved(
+                    self.seq_first.buffer,
+                    as_bytes(&meta.seq_first),
+                    self.stream.raw,
+                )?;
+                if !meta.table.is_empty() {
                     d.library.copy_h2d_reserved(
                         self.table.buffer,
-                        std::slice::from_raw_parts(table.as_ptr().cast(), table.len() * 4),
+                        as_bytes(&meta.table),
+                        self.stream.raw,
+                    )?;
+                }
+                if !cos.is_empty() {
+                    d.library.copy_h2d_reserved(
+                        self.rope_cos.buffer,
+                        as_bytes(&cos),
+                        self.stream.raw,
+                    )?;
+                    d.library.copy_h2d_reserved(
+                        self.rope_sin.buffer,
+                        as_bytes(&sin),
+                        self.stream.raw,
+                    )?;
+                }
+                if let (Some(bms), Some(stg)) = (&self.bms, &meta.staging_slots) {
+                    d.library.copy_h2d_reserved(
+                        bms.staging_slots.buffer,
+                        as_bytes(stg),
+                        self.stream.raw,
+                    )?;
+                }
+                if let Some(hdr) = &header {
+                    d.library.copy_h2d_reserved(
+                        self.step_header.buffer,
+                        hdr.as_bytes(),
                         self.stream.raw,
                     )?;
                 }
             }
             Ok(())
-        })
+        })?;
+        Ok(meta.table_stride)
+    }
+
+    pub(super) fn upload_prefill(
+        &self,
+        input: &[StepRow<'_>],
+        call_ends: &[(usize, usize)],
+    ) -> Result<()> {
+        ensure!(
+            !input.is_empty() && input.len() <= self.capacity,
+            "Glimmer prefill upload exceeds lane"
+        );
+        let mut meta = build_prefill_meta(
+            input,
+            call_ends,
+            self.kv.slots,
+            self.kv.pages,
+            self.context,
+            self.cfg.vocab_size,
+            self.kv.layout.ring.rows as usize,
+            self.bms.is_some(),
+        )?;
+        let h = self.cfg.hidden_size;
+        let plane = self.plane(2 * h, h)?;
+        let mut features = Vec::new();
+        for (dst, src) in meta.rows.iter_mut().zip(input) {
+            if let Some(feature) = src.media {
+                ensure!(feature.len() == 2 * h, "invalid Glimmer media row");
+                dst.media = plane.ptr.wrapping_byte_add(features.len());
+                features.extend_from_slice(feature);
+            }
+        }
+        let mut cos = Vec::new();
+        let mut sin = Vec::new();
+        fill_rope_cos_sin(input, &mut cos, &mut sin);
+
+        let prepared_seals = match (&self.bms, &meta.sealer) {
+            (Some(bms), Some(sealer)) if !sealer.is_empty() => Some(WaveSeals::prepare(
+                sealer,
+                bms.prefill_seal_bank,
+                self.kv.slots,
+                self.kv.pages,
+                input.len(),
+            )?),
+            _ => None,
+        };
+
+        let d = self.stream.device;
+        d.run(|| {
+            // SAFETY: all destinations were reserved at startup on this stream.
+            unsafe {
+                if !features.is_empty() {
+                    d.library
+                        .copy_h2d_reserved(plane, &features, self.stream.raw)?;
+                }
+                d.library
+                    .copy_h2d_reserved(self.rows.buffer, as_bytes(&meta.rows), self.stream.raw)?;
+                d.library.copy_h2d_reserved(
+                    self.positions.buffer,
+                    as_bytes(&meta.positions),
+                    self.stream.raw,
+                )?;
+                d.library.copy_h2d_reserved(
+                    self.full_slots.buffer,
+                    as_bytes(&meta.full_slots),
+                    self.stream.raw,
+                )?;
+                d.library.copy_h2d_reserved(
+                    self.ring_slots.buffer,
+                    as_bytes(&meta.ring_slots),
+                    self.stream.raw,
+                )?;
+                d.library.copy_h2d_reserved(
+                    self.step_slots.buffer,
+                    as_bytes(&meta.step_slots),
+                    self.stream.raw,
+                )?;
+                d.library.copy_h2d_reserved(
+                    self.seq_first.buffer,
+                    as_bytes(&meta.seq_first),
+                    self.stream.raw,
+                )?;
+                if !meta.table.is_empty() {
+                    d.library.copy_h2d_reserved(
+                        self.table.buffer,
+                        as_bytes(&meta.table),
+                        self.stream.raw,
+                    )?;
+                }
+                d.library.copy_h2d_reserved(
+                    self.rope_cos.buffer,
+                    as_bytes(&cos),
+                    self.stream.raw,
+                )?;
+                d.library.copy_h2d_reserved(
+                    self.rope_sin.buffer,
+                    as_bytes(&sin),
+                    self.stream.raw,
+                )?;
+                if let (Some(bms), Some(stg)) = (&self.bms, &meta.staging_slots) {
+                    d.library.copy_h2d_reserved(
+                        bms.staging_slots.buffer,
+                        as_bytes(stg),
+                        self.stream.raw,
+                    )?;
+                }
+                if let (Some(bms), Some((_, bytes))) = (&self.bms, &prepared_seals) {
+                    if !bytes.is_empty() {
+                        d.library.copy_h2d_reserved(
+                            bms.prefill_seal_bank,
+                            bytes,
+                            self.stream.raw,
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        *self.prefill_state.borrow_mut() = PrefillState {
+            members: meta.members,
+            wave_seals: prepared_seals.map(|(w, _)| w),
+        };
+        Ok(())
     }
 
     fn plane(&self, start: usize, n: usize) -> Result<Buffer> {
@@ -398,250 +992,537 @@ impl<'a> Rank<'a> {
             n * self.capacity * 2,
         )
     }
-    fn batch(&self, layer: usize) -> Result<Batch> {
+
+    fn text_batch(&self, count: usize) -> Result<Batch> {
         let c = &self.cfg;
-        let sliding = c.layer_types[layer] == Layer::SlidingAttention;
-        let signs = self.kv.signs.layer_ptrs(layer)?;
-        let (staged, slot_elements) = match (&self.kv.staging, self.kv.layout.open_page) {
-            (Some(arena), Some(segment)) if !sliding => {
-                let ordinal = c.layer_types[..layer]
-                    .iter()
-                    .filter(|&&v| v == Layer::FullAttention)
-                    .count();
-                let bytes = segment.bytes() / segment.layers;
-                (
-                    view(arena.buffer, ordinal * bytes, bytes)?.ptr,
-                    (segment.bytes() / 2) as u64,
-                )
-            }
-            _ => (null_mut(), 0),
-        };
         Ok(Batch {
-            staged,
-            slot_elements,
-            k_signs: signs.k_signs.unwrap_or(0) as *const u32,
-            v_signs: signs.v_signs.unwrap_or(0) as *const u32,
             rows: self.rows.buffer.ptr.cast(),
-            pages: self.table.buffer.ptr.cast(),
-            count: self.width as i32,
-            kv_heads: (c.num_key_value_heads / self.ranks).try_into()?,
+            count: count.try_into()?,
             hidden: c.hidden_size.try_into()?,
             local_intermediate: (c.intermediate_size / self.ranks).try_into()?,
             local_vocab: (c.vocab_size / self.ranks).try_into()?,
-            ring: self.kv.layout.ring.rows as i32,
-            window: if sliding { c.sliding_window as i32 } else { 0 },
-            format: format_id(if sliding {
-                self.kv.formats.sliding
-            } else {
-                self.kv.formats.full
-            }),
-            record_bytes: if sliding {
-                self.kv.layout.sliding_record_bytes
-            } else {
-                self.kv.layout.record_bytes
-            }
-            .try_into()?,
-            inv_freq: *INV_FREQ,
             eps: c.rms_norm_eps as f32,
             post_eps: c.post_norm_eps as f32,
-            q_scale: c.qk_scale_factor as f32,
             multiplier: c.output_multiplier as f32,
             cap: c.final_logit_softcapping as f32,
         })
     }
 
-    fn seal(&self, layer: usize, slot: usize, page: u32) -> Result<()> {
-        let b = self.batch(layer)?;
+    fn sign_buffer(&self, ptr: u64, bytes: usize) -> Result<Buffer> {
         ensure!(
-            !b.staged.is_null() && slot < self.kv.slots && (page as usize) < self.kv.pages,
-            "invalid Glimmer seal"
+            ptr != 0 && bytes > 0,
+            "Glimmer RHT-128 sign pointer is null or empty"
         );
-        let src = b
-            .staged
-            .wrapping_byte_add(slot * b.slot_elements as usize * 2);
-        let bytes = self.kv.layout.page_bytes as usize;
-        let dst = view(self.kv.layers[layer], page as usize * bytes, bytes)?;
-        // SAFETY: validated private page and staged layer, both on the lane stream.
-        unsafe {
-            self.stream.device.library.glimmer_text(
-                &b,
-                Op::Seal,
-                src,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                dst.ptr,
-                self.stream.raw,
-            )
+        Ok(Buffer {
+            ptr: ptr as Ptr,
+            bytes,
+            device_id: self.stream.device.id,
+            flags: 0,
+        })
+    }
+
+    fn seal_commit(&self, seals: &[BmsSeal]) -> Result<()> {
+        if seals.is_empty() {
+            return Ok(());
+        }
+        let bms = self
+            .bms
+            .as_ref()
+            .context("Glimmer commit seal on non-BMS rank")?;
+        let programs = self
+            .attention
+            .bms_seals
+            .as_ref()
+            .context("Glimmer commit seal missing bound seal programs")?;
+        for s in seals {
+            ensure!(
+                s.row == 0 && s.start == FROM_STAGING,
+                "invalid Glimmer commit seal"
+            );
+        }
+        let (commit, bytes) =
+            CommitSeals::prepare(seals, bms.commit_seal_bank, self.kv.slots, self.kv.pages)?;
+        let d = self.stream.device;
+        d.run(|| {
+            // SAFETY: commit bank was reserved at startup and planes outlive stream work.
+            unsafe {
+                if !bytes.is_empty() {
+                    d.library
+                        .copy_h2d_reserved(bms.commit_seal_bank, &bytes, self.stream.raw)?;
+                }
+                commit.launch(
+                    programs,
+                    &bms.full_layer_planes,
+                    bms.staging_slot_stride,
+                    self.stream.raw,
+                )
+            }
+        })
+    }
+
+    fn reduce_branch(
+        &self,
+        idx: usize,
+        kind: &str,
+        count: usize,
+        delta: Buffer,
+        step_header: Option<DecodeStepHeaderDeviceRef>,
+    ) -> Result<Buffer> {
+        let h = self.cfg.hidden_size;
+        let stream = self.stream.raw;
+        if let Some(peer) = &self.peer {
+            let local = self.plane(h, 2 * h)?;
+            let remote = self.plane(3 * h, 2 * h)?;
+            let inputs = if self.rank == 0 {
+                [local, remote]
+            } else {
+                [remote, local]
+            };
+            let projection = if kind == "attention" {
+                "self_attn.o_proj"
+            } else {
+                "mlp.down_proj"
+            };
+            self.weights.reduce(
+                &format!("model.language_model.layers.{idx}.{projection}"),
+                count,
+                h,
+                inputs,
+                view(self.partial.buffer, 0, count * h * 4)?,
+                peer.buffer,
+                step_header,
+                stream,
+            )?;
+            Ok(peer.buffer)
+        } else {
+            Ok(delta)
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn launch_attention(
+        &self,
+        layer: usize,
+        count: usize,
+        is_prefill: bool,
+        table_stride: usize,
+        live_rows_ptr: Option<Ptr>,
+        query: Buffer,
+        key: Buffer,
+        value: Buffer,
+        gate: Buffer,
+        attn_out: Buffer,
+    ) -> Result<()> {
+        let stream = self.stream.raw;
+        let count_i32 = i32::try_from(count)?;
+        let heads = self.cfg.num_attention_heads / self.ranks;
+        let q_stride_bytes = heads * self.cfg.head_dim * 2;
+        let swa_rec_bytes = usize::try_from(self.kv.layout.sliding_record_bytes)?;
+        let is_full = self.cfg.layer_types[layer] == Layer::FullAttention;
+
+        if is_full {
+            let signs = self.kv.signs.layer_ptrs(layer)?;
+            let full_ord = self.full_ordinals[layer]
+                .context("full attention layer missing full ordinal")?;
+            let is_rht = matches!(self.kv.formats.full, Format::I4mr | Format::I8I4mr);
+            let rotates_k = matches!(self.kv.formats.full, Format::I4mr);
+
+            // 1. Weightless D128 QK-norm (+3.87 Q scale, optional RHT-128) + full KV write.
+            let mut qk_bufs = vec![
+                query,
+                key,
+                value,
+                self.positions.buffer,
+                self.rope_cos.buffer,
+                self.rope_sin.buffer,
+                self.full_slots.buffer,
+                query,
+                self.kv.layers[layer],
+            ];
+            let mut qk_scalars = vec![Scalar::I32(count_i32)];
+            if let Some(bms) = &self.bms {
+                qk_bufs.extend([
+                    bms.full_layer_staging[full_ord],
+                    bms.staging_slots.buffer,
+                    bms.launch_rows.buffer,
+                ]);
+                if rotates_k {
+                    qk_bufs.push(self.sign_buffer(signs.require_k(layer)?, signs.k_bytes)?);
+                }
+                if is_rht {
+                    qk_bufs.push(self.sign_buffer(signs.require_v(layer)?, signs.v_bytes)?);
+                }
+                qk_scalars.extend(bms_kernels::writer_scalars(bms.staging_layout, is_prefill)?);
+            }
+            // SAFETY: all buffers live on this rank's device through stream retirement;
+            // in-place `q_out == q_raw` is warp-private per (row, head).
+            unsafe {
+                self.attention.launch_qk_norm_nope_full(
+                    &qk_bufs,
+                    &qk_scalars,
+                    live_rows_ptr,
+                    stream,
+                )?;
+            }
+
+            // 2. Full causal attention (wrapped with BMS WaveSeals on prefill).
+            let run_full_attn = || -> Result<()> {
+                if is_prefill {
+                    let state = self.prefill_state.borrow();
+                    ensure!(!state.members.is_empty(), "Glimmer prefill missing members");
+                    for member in &state.members {
+                        let seg_rows = member.rows.len();
+                        let q_seg =
+                            view(query, member.rows.start * q_stride_bytes, seg_rows * q_stride_bytes)?;
+                        let out_seg = view(
+                            attn_out,
+                            member.rows.start * q_stride_bytes,
+                            seg_rows * q_stride_bytes,
+                        )?;
+                        let pos_seg = view(
+                            self.positions.buffer,
+                            member.rows.start * 8,
+                            seg_rows * 8,
+                        )?;
+                        let tbl_seg =
+                            view(self.table.buffer, member.table_byte_offset, member.table_bytes)?;
+                        let mut bufs = vec![
+                            q_seg,
+                            self.kv.layers[layer],
+                            pos_seg,
+                            tbl_seg,
+                            out_seg,
+                            self.attn_scratch.buffer,
+                        ];
+                        if is_rht {
+                            bufs.push(self.sign_buffer(signs.require_v(layer)?, signs.v_bytes)?);
+                        }
+                        // SAFETY: disjoint member slices and validated page table row (`table_stride = 0`).
+                        unsafe {
+                            self.attention.launch_attention_full_prefill(
+                                &bufs,
+                                i32::try_from(seg_rows)?,
+                                0,
+                                stream,
+                            )?;
+                        }
+                    }
+                    Ok(())
+                } else {
+                    let needed = attention_scratch_bytes(heads, count, DECODE_MAX_SPLITS)?;
+                    ensure!(
+                        self.attn_scratch.buffer.bytes >= needed,
+                        "Glimmer attention scratch {} B below required {needed} B",
+                        self.attn_scratch.buffer.bytes
+                    );
+                    let mut bufs = vec![
+                        query,
+                        self.kv.layers[layer],
+                        self.positions.buffer,
+                        self.table.buffer,
+                        attn_out,
+                        self.attn_scratch.buffer,
+                    ];
+                    if is_rht {
+                        bufs.push(self.sign_buffer(signs.require_v(layer)?, signs.v_bytes)?);
+                    }
+                    // SAFETY: all operands and split-K scratch are validated for `count` rows.
+                    unsafe {
+                        self.attention.launch_attention_full_decode(
+                            &bufs,
+                            count_i32,
+                            i32::try_from(table_stride)?,
+                            live_rows_ptr,
+                            stream,
+                        )
+                    }
+                }
+            };
+
+            if is_prefill {
+                let state = self.prefill_state.borrow();
+                if let (Some(bms), Some(wave), Some(seals)) =
+                    (&self.bms, &state.wave_seals, &self.attention.bms_seals)
+                {
+                    let planes = bms.full_layer_planes[full_ord].clone();
+                    // SAFETY: `wave` bank bytes were uploaded in `upload_prefill` on this stream.
+                    unsafe {
+                        wave.around_attention(
+                            seals,
+                            planes,
+                            bms.staging_slot_stride,
+                            stream,
+                            run_full_attn,
+                        )?;
+                    }
+                } else {
+                    run_full_attn()?;
+                }
+            } else {
+                run_full_attn()?;
+            }
+        } else {
+            // SWA layer: QK-norm + split-half RoPE (using step-local cos/sin indexed by step_slots) -> kv_step.
+            let qk_bufs = [
+                query,
+                key,
+                value,
+                self.step_slots.buffer,
+                self.rope_cos.buffer,
+                self.rope_sin.buffer,
+                self.step_slots.buffer,
+                query,
+                self.kv_step.buffer,
+            ];
+            // SAFETY: step_slots indexes [0..live) in rope_cos/rope_sin/kv_step and -1 for pad.
+            unsafe {
+                self.attention.launch_qk_norm_rope_swa(
+                    &qk_bufs,
+                    count_i32,
+                    live_rows_ptr,
+                    stream,
+                )?;
+            }
+
+            if is_prefill {
+                // Multi-token prefill CTA requires one contiguous sequence per launch.
+                let state = self.prefill_state.borrow();
+                ensure!(!state.members.is_empty(), "Glimmer SWA prefill missing members");
+                for member in &state.members {
+                    let seg_rows = member.rows.len();
+                    let seg_i32 = i32::try_from(seg_rows)?;
+                    let q_seg =
+                        view(query, member.rows.start * q_stride_bytes, seg_rows * q_stride_bytes)?;
+                    let out_seg = view(
+                        attn_out,
+                        member.rows.start * q_stride_bytes,
+                        seg_rows * q_stride_bytes,
+                    )?;
+                    let kv_seg = view(
+                        self.kv_step.buffer,
+                        member.rows.start * swa_rec_bytes,
+                        seg_rows * swa_rec_bytes,
+                    )?;
+                    let pos_seg =
+                        view(self.positions.buffer, member.rows.start * 8, seg_rows * 8)?;
+                    let ring_seg =
+                        view(self.ring_slots.buffer, member.rows.start * 8, seg_rows * 8)?;
+                    let first_seg =
+                        view(self.seq_first.buffer, member.rows.start * 4, seg_rows * 4)?;
+                    // SAFETY: member slices cover one contiguous sequence; ring commit follows attention.
+                    unsafe {
+                        self.attention.launch_attention_swa_prefill(
+                            &[
+                                q_seg,
+                                kv_seg,
+                                self.kv.layers[layer],
+                                pos_seg,
+                                ring_seg,
+                                first_seg,
+                                out_seg,
+                                self.attn_scratch.buffer,
+                            ],
+                            seg_i32,
+                            stream,
+                        )?;
+                        self.attention.launch_swa_commit(
+                            &[kv_seg, self.kv.layers[layer], ring_seg, first_seg],
+                            seg_i32,
+                            None,
+                            stream,
+                        )?;
+                    }
+                }
+            } else {
+                let needed = attention_scratch_bytes(heads, count, SWA_DECODE_MAX_SPLITS)?;
+                ensure!(
+                    self.attn_scratch.buffer.bytes >= needed,
+                    "Glimmer SWA scratch {} B below required {needed} B",
+                    self.attn_scratch.buffer.bytes
+                );
+                // SAFETY: decode CTA uses tokens=1; handles multi-sequence batches via seq_first.
+                unsafe {
+                    self.attention.launch_attention_swa_decode(
+                        &[
+                            query,
+                            self.kv_step.buffer,
+                            self.kv.layers[layer],
+                            self.positions.buffer,
+                            self.ring_slots.buffer,
+                            self.seq_first.buffer,
+                            attn_out,
+                            self.attn_scratch.buffer,
+                        ],
+                        count_i32,
+                        live_rows_ptr,
+                        stream,
+                    )?;
+                    self.attention.launch_swa_commit(
+                        &[
+                            self.kv_step.buffer,
+                            self.kv.layers[layer],
+                            self.ring_slots.buffer,
+                            self.seq_first.buffer,
+                        ],
+                        count_i32,
+                        live_rows_ptr,
+                        stream,
+                    )?;
+                }
+            }
+        }
+
+        // 3. Elementwise BF16 sigmoid attention output gate (`gate = attn_out * sigmoid(gate)`).
+        // SAFETY: `_AttnGate` reads both inputs into registers before writing `gate` in-place.
+        unsafe {
+            self.attention
+                .launch_attn_gate(&[attn_out, gate, gate], count_i32, live_rows_ptr, stream)
+        }
+    }
+
+    fn emit_rank0_tap(
+        &self,
+        draft: Option<&GlimmerDraft<'a>>,
+        completed_layer: usize,
+        hidden: Buffer,
+        count: usize,
+        is_prefill: bool,
+        taps: &[(usize, usize, usize)],
+    ) -> Result<()> {
+        if self.rank != 0 {
+            return Ok(());
+        }
+        let Some(draft) = draft else {
+            return Ok(());
+        };
+        if !is_prefill {
+            // Decode / verify / score_eager: capture `count` rows (`bucket_rows`
+            // inside bucketed CUDA graphs, `live_rows` in eager `score_eager`,
+            // `self.width` when unbucketed) — never unconditionally `self.width`.
+            draft.tap(completed_layer, hidden, 0, count, 0)?;
+        } else {
+            // Prefill (single-unit, multi-unit BMS, or packed): each tuple is
+            // already projected onto this unit's rows with call-relative tap offset.
+            for &(first, n, to) in taps {
+                draft.tap(completed_layer, hidden, first, n, to)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn section(
         &self,
-        key: Key,
-        prefill: &[StepRow<'_>],
+        stage: Stage,
+        count: usize,
+        is_prefill: bool,
+        table_stride: usize,
+        live_rows_ptr: Option<Ptr>,
         heads: &[usize],
+        head_dst_row: usize,
+        fuse_final: bool,
         draft: Option<&GlimmerDraft<'a>>,
         taps: &[(usize, usize, usize)],
     ) -> Result<()> {
         let lib = self.stream.device.library;
         let stream = self.stream.raw;
-        let layer = match key {
-            Key::Attention(i) | Key::FeedForward(i) => i,
-            Key::Head => self.cfg.num_hidden_layers,
-            Key::Whole => unreachable!(),
+        let layers = self.cfg.num_hidden_layers;
+        let layer = match stage {
+            Stage::Attention(i) | Stage::FeedForward(i) => i,
+            Stage::Head => layers,
         };
-        let count = if prefill.is_empty() {
-            self.width
-        } else {
-            prefill.len()
-        };
-        let mut b = self.batch(layer.min(self.cfg.num_hidden_layers - 1))?;
-        b.count = count.try_into()?;
+        let b = self.text_batch(count)?;
         let h = self.cfg.hidden_size;
         let hidden = self.plane(0, h)?;
         let norm = self.plane(h, h)?;
         let delta = self.plane(2 * h, h)?;
-        let run = |op, x: Ptr, w: Ptr, y: Ptr| {
+        let run = |op, x: Ptr, w: Ptr, y: Ptr, gate: Ptr, pool: Ptr| {
             // SAFETY: internal section uses disjoint validated rank-local planes,
             // with in-place residual or activation only where the op requires it.
-            unsafe { lib.glimmer_text(&b, op, x, w, y, null_mut(), null_mut(), stream) }
+            unsafe { lib.glimmer_text(&b, op, x, w, y, gate, pool, stream) }
         };
-        if key == Key::Attention(0) {
-            run(
-                Op::Embed,
-                self.weights.tensor(
-                    "model.language_model.embed_tokens.weight",
-                    self.cfg.vocab_size * h,
-                )?,
-                null_mut(),
-                hidden.ptr,
-            )?;
-        } else {
-            let (idx, kind) = if matches!(key, Key::FeedForward(_)) {
-                (layer, "attention")
-            } else {
-                (layer - 1, "feedforward")
-            };
+        let step_header = live_rows_ptr
+            .map(|_| DecodeStepHeaderDeviceRef::from_buffer(self.step_header.buffer))
+            .transpose()?;
+        if stage == Stage::Head {
+            let last = layers - 1;
             let weight = self.weights.tensor(
-                &format!("model.language_model.layers.{idx}.post_{kind}_layernorm.weight"),
+                &format!("model.language_model.layers.{last}.post_feedforward_layernorm.weight"),
                 h,
             )?;
-            let branch = if let Some(peer) = &self.peer {
-                // At the TP boundary norm and delta form one FP32 partial.
-                // The dead QKV/MLP planes hold the peer partial; this rank's
-                // logits shard is free for the sum until the final head.
-                let local = self.plane(h, 2 * h)?;
-                let remote = self.plane(3 * h, 2 * h)?;
-                let inputs = if self.rank == 0 {
-                    [local, remote]
-                } else {
-                    [remote, local]
-                };
-                let projection = if kind == "attention" {
-                    "self_attn.o_proj"
-                } else {
-                    "mlp.down_proj"
-                };
-                self.weights.reduce(
-                    &format!("model.language_model.layers.{idx}.{projection}"),
-                    count,
-                    h,
-                    inputs,
-                    view(self.partial.buffer, 0, count * h * 4)?,
-                    peer.buffer,
-                    stream,
-                )?;
-                peer.buffer
-            } else {
-                delta
-            };
-            run(Op::PostAdd, branch.ptr, weight, hidden.ptr)?;
-            // Layer `idx`'s true completed output exists immediately after its
-            // deferred feedforward `Op::PostAdd` (start of Attention(idx+1) or Head).
-            // Decode/verify always taps fixed `self.width` rows inside graph capture
-            // (zero live-row dependence -> strict bitwise spec == decode invariance).
-            if kind == "feedforward" && self.rank == 0 {
-                if let Some(draft) = draft {
-                    if prefill.is_empty() {
-                        draft.tap(idx, hidden, 0, self.width, 0)?;
-                    } else if !taps.is_empty() {
-                        for &(first, n, to) in taps {
-                            draft.tap(idx, hidden, first, n, to)?;
-                        }
-                    } else {
-                        let n = count.min(TAP_ROWS);
-                        draft.tap(idx, hidden, count - n, n, 0)?;
-                    }
-                }
-            }
-        }
-        if key == Key::Head {
-            if !prefill.is_empty() && heads.is_empty() {
-                // Non-terminal prefill chunk invoked Head only to finalize/tap the
+            let branch = self.reduce_branch(last, "feedforward", count, delta, None)?;
+            run(
+                Op::PostAdd,
+                branch.ptr,
+                weight,
+                hidden.ptr,
+                null_mut(),
+                null_mut(),
+            )?;
+            self.emit_rank0_tap(draft, last, hidden, count, is_prefill, taps)?;
+            if is_prefill && heads.is_empty() {
+                // Non-terminal prefill unit invoked Head solely to finalize/tap the
                 // last target layer when `num_hidden_layers - 1` is tapped.
                 return Ok(());
             }
-            // Keep logits bounded by decode width. Packed requests select
-            // one terminal hidden row each, in scheduler order.
-            let (source, count) = if prefill.is_empty() {
-                (hidden, count)
+            ensure!(
+                !heads.is_empty()
+                    && head_dst_row + heads.len() <= self.width
+                    && heads.iter().all(|&i| i < count),
+                "invalid Glimmer head rows"
+            );
+            let bytes = h * 2;
+            let source = if heads.windows(2).all(|w| w[0] + 1 == w[1]) {
+                view(hidden, heads[0] * bytes, heads.len() * bytes)?
             } else {
-                ensure!(
-                    !heads.is_empty()
-                        && heads.len() <= self.width
-                        && heads.iter().all(|&i| i < count),
-                    "invalid Glimmer head rows"
-                );
-                let bytes = h * 2;
-                if heads.windows(2).all(|w| w[0] + 1 == w[1]) {
-                    (
-                        view(hidden, heads[0] * bytes, heads.len() * bytes)?,
-                        heads.len(),
-                    )
-                } else {
-                    let regions = heads
-                        .iter()
-                        .enumerate()
-                        .map(|(dst, &src)| {
-                            (
-                                delta.ptr.wrapping_byte_add(dst * bytes),
-                                hidden.ptr.wrapping_byte_add(src * bytes).cast_const(),
-                                bytes as u64,
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                    for copies in regions.chunks(64) {
-                        // SAFETY: checked indices above, delta is dead after PostAdd.
-                        unsafe { lib.sm_copy_regions(copies, stream)? };
-                    }
-                    (delta, heads.len())
+                let regions = heads
+                    .iter()
+                    .enumerate()
+                    .map(|(dst, &src)| {
+                        (
+                            delta.ptr.wrapping_byte_add(dst * bytes),
+                            hidden.ptr.wrapping_byte_add(src * bytes).cast_const(),
+                            bytes as u64,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                for copies in regions.chunks(64) {
+                    // SAFETY: checked indices above, delta is dead after PostAdd.
+                    unsafe { lib.sm_copy_regions(copies, stream)? };
                 }
+                delta
             };
-            let mut head_batch = b;
-            head_batch.count = count.try_into()?;
-            let weight = self.weights.tensor("model.language_model.norm.weight", h)?;
+            let head_rows = heads.len();
+            let head_batch = self.text_batch(head_rows)?;
+            let final_w = self.weights.tensor("model.language_model.norm.weight", h)?;
             // SAFETY: selected hidden rows fit the norm plane and logits allocation.
             unsafe {
                 lib.glimmer_text(
                     &head_batch,
                     Op::Final,
                     source.ptr,
-                    weight,
+                    final_w,
                     norm.ptr,
                     null_mut(),
                     null_mut(),
                     stream,
                 )?
             };
+            let local_vocab = self.cfg.vocab_size / self.ranks;
+            let logits_dst = view(
+                self.partial.buffer,
+                head_dst_row * local_vocab * 4,
+                head_rows * local_vocab * 4,
+            )?;
             self.weights.partial(
                 "lm_head",
-                count,
+                head_rows,
                 norm,
-                self.partial.buffer,
+                logits_dst,
                 h,
-                self.cfg.vocab_size / self.ranks,
+                local_vocab,
                 false,
+                None,
                 stream,
             )?;
             // SAFETY: same shard and row extent as the head projection.
@@ -649,7 +1530,7 @@ impl<'a> Rank<'a> {
                 lib.glimmer_text(
                     &head_batch,
                     Op::Logits,
-                    self.partial.buffer.ptr,
+                    logits_dst.ptr,
                     null_mut(),
                     null_mut(),
                     null_mut(),
@@ -659,19 +1540,47 @@ impl<'a> Rank<'a> {
             };
         }
         let prefix = format!("model.language_model.layers.{layer}");
-        let name = if matches!(key, Key::Attention(_)) {
-            "input"
+        if stage == Stage::Attention(0) {
+            run(
+                Op::EmbedPre,
+                self.weights.tensor(
+                    "model.language_model.embed_tokens.weight",
+                    self.cfg.vocab_size * h,
+                )?,
+                self.weights
+                    .tensor(&format!("{prefix}.input_layernorm.weight"), h)?,
+                hidden.ptr,
+                norm.ptr,
+                null_mut(),
+            )?;
         } else {
-            "pre_feedforward"
-        };
-        run(
-            Op::Pre,
-            hidden.ptr,
-            self.weights
-                .tensor(&format!("{prefix}.{name}_layernorm.weight"), h)?,
-            norm.ptr,
-        )?;
-        let is_prefill = !prefill.is_empty();
+            let (idx, kind, next_name) = if matches!(stage, Stage::FeedForward(_)) {
+                (layer, "attention", "pre_feedforward")
+            } else {
+                (layer - 1, "feedforward", "input")
+            };
+            let post_w = self.weights.tensor(
+                &format!("model.language_model.layers.{idx}.post_{kind}_layernorm.weight"),
+                h,
+            )?;
+            let next_w = self
+                .weights
+                .tensor(&format!("{prefix}.{next_name}_layernorm.weight"), h)?;
+            let branch = self.reduce_branch(idx, kind, count, delta, step_header)?;
+            run(
+                Op::PostAddPre,
+                branch.ptr,
+                post_w,
+                hidden.ptr,
+                next_w,
+                norm.ptr,
+            )?;
+            // Layer `layer - 1`'s true completed output now sits in `hidden` (before
+            // the fused `input_layernorm` written into `norm`). Tap `layer - 1` here.
+            if let Some(completed_layer) = tap_layer_after_post_add_pre(stage) {
+                self.emit_rank0_tap(draft, completed_layer, hidden, count, is_prefill, taps)?;
+            }
+        }
         let project = |stem: &str, x, y, k, n| {
             if n == h && self.ranks == 2 {
                 return self.weights.partial(
@@ -682,6 +1591,7 @@ impl<'a> Rank<'a> {
                     k,
                     n,
                     is_prefill,
+                    step_header,
                     stream,
                 );
             }
@@ -693,17 +1603,19 @@ impl<'a> Rank<'a> {
                 k,
                 n,
                 is_prefill,
+                step_header,
                 stream,
             )
         };
         let start = 3 * h;
-        if matches!(key, Key::Attention(_)) {
+        if matches!(stage, Stage::Attention(_)) {
             let q = self.cfg.num_attention_heads / self.ranks * self.cfg.head_dim;
             let k = self.cfg.num_key_value_heads / self.ranks * self.cfg.head_dim;
             let query = self.plane(start, q)?;
             let key = self.plane(start + q, k)?;
             let value = self.plane(start + q + k, k)?;
             let gate = self.plane(start + q + 2 * k, q)?;
+            let attn_out = self.plane(start + 2 * q + 2 * k, q)?;
             for (name, out, n) in [
                 ("self_attn.q", query, q),
                 ("self_attn.k", key, k),
@@ -712,47 +1624,18 @@ impl<'a> Rank<'a> {
             ] {
                 project(name, norm, out, h, n)?;
             }
-            let attention = |start: usize, count: usize| {
-                let mut part = b;
-                part.rows = b.rows.wrapping_add(start);
-                part.count = count.try_into()?;
-                let offset = |buf: Buffer, n| buf.ptr.wrapping_byte_add(start * n * 2);
-                // SAFETY: each piece is within the projected width. Positions
-                // name private records, and gate becomes this piece's output.
-                unsafe {
-                    lib.glimmer_text(
-                        &part,
-                        Op::Attention,
-                        offset(query, q),
-                        offset(key, k),
-                        offset(value, k),
-                        offset(gate, q),
-                        self.kv.layers[layer].ptr,
-                        stream,
-                    )
-                }
-            };
-            if !b.staged.is_null() && !prefill.is_empty() {
-                // A pack can contain different restored page offsets.
-                let mut offset = 0;
-                for member in prefill.chunk_by(|a, b| a.slot == b.slot) {
-                    for (piece, seal) in page_pieces(member) {
-                        attention(offset + piece.start, piece.len())?;
-                        if let Some((slot, page)) = seal {
-                            self.seal(layer, slot, page)?;
-                        }
-                    }
-                    offset += member.len();
-                }
-            } else if b.window != 0 {
-                // The append precedes attention on the same stream. No later
-                // strip can overwrite an earlier query's visible window.
-                for strip in sliding_strips(count, self.width) {
-                    attention(strip.start, strip.len())?;
-                }
-            } else {
-                attention(0, count)?;
-            }
+            self.launch_attention(
+                layer,
+                count,
+                is_prefill,
+                table_stride,
+                live_rows_ptr,
+                query,
+                key,
+                value,
+                gate,
+                attn_out,
+            )?;
             project("self_attn.o", gate, delta, q, h)
         } else {
             let i = self.cfg.intermediate_size / self.ranks;
@@ -760,53 +1643,159 @@ impl<'a> Rank<'a> {
             let up = self.plane(start + i, i)?;
             project("mlp.gate", norm, gate, h, i)?;
             project("mlp.up", norm, up, h, i)?;
-            run(Op::SwiGlu, gate.ptr, up.ptr, null_mut())?;
-            project("mlp.down", gate, delta, i, h)
+            run(
+                Op::SwiGlu,
+                gate.ptr,
+                up.ptr,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )?;
+            project("mlp.down", gate, delta, i, h)?;
+            if let Some(completed_layer) =
+                tap_layer_after_fused_final(stage, layers, self.ranks, fuse_final)
+            {
+                let post_w = self.weights.tensor(
+                    &format!("{prefix}.post_feedforward_layernorm.weight"),
+                    h,
+                )?;
+                let final_w = self.weights.tensor("model.language_model.norm.weight", h)?;
+                run(
+                    Op::PostAddFinal,
+                    delta.ptr,
+                    post_w,
+                    hidden.ptr,
+                    final_w,
+                    norm.ptr,
+                )?;
+                self.emit_rank0_tap(draft, completed_layer, hidden, count, is_prefill, taps)?;
+            }
+            Ok(())
         }
     }
-}
 
-fn sliding_strips(count: usize, width: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
-    (0..count)
-        .step_by(width)
-        .map(move |start| start..count.min(start + width))
-}
+    fn head_live(&self, live_rows: usize, draft: Option<&GlimmerDraft<'a>>) -> Result<()> {
+        ensure!(
+            live_rows > 0 && live_rows <= self.width,
+            "invalid Glimmer live head rows {live_rows} (width={})",
+            self.width
+        );
+        let lib = self.stream.device.library;
+        let stream = self.stream.raw;
+        let last = self.cfg.num_hidden_layers - 1;
+        let b = self.text_batch(live_rows)?;
+        let h = self.cfg.hidden_size;
+        let hidden = self.plane(0, h)?;
+        let norm = self.plane(h, h)?;
+        let delta = self.plane(2 * h, h)?;
+        if let Some(completed_layer) =
+            tap_layer_in_head_live(self.cfg.num_hidden_layers, self.peer.is_some())
+        {
+            let branch = self.reduce_branch(last, "feedforward", live_rows, delta, None)?;
+            let post_w = self.weights.tensor(
+                &format!("model.language_model.layers.{last}.post_feedforward_layernorm.weight"),
+                h,
+            )?;
+            let final_w = self.weights.tensor("model.language_model.norm.weight", h)?;
+            // SAFETY: branch (peer), hidden (plane 0), and norm (plane 1) are disjoint.
+            unsafe {
+                lib.glimmer_text(
+                    &b,
+                    Op::PostAddFinal,
+                    branch.ptr,
+                    post_w,
+                    hidden.ptr,
+                    final_w,
+                    norm.ptr,
+                    stream,
+                )?
+            };
+            self.emit_rank0_tap(draft, completed_layer, hidden, live_rows, false, &[])?;
+        }
+        self.weights.partial(
+            "lm_head",
+            live_rows,
+            norm,
+            self.partial.buffer,
+            h,
+            self.cfg.vocab_size / self.ranks,
+            false,
+            None,
+            stream,
+        )?;
+        // SAFETY: partial holds [live_rows, local_vocab] F32 logits on this stream.
+        unsafe {
+            lib.glimmer_text(
+                &b,
+                Op::Logits,
+                self.partial.buffer.ptr,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                stream,
+            )
+        }
+    }
 
-fn sections(n: usize) -> impl Iterator<Item = Key> {
-    (0..n)
-        .flat_map(|l| [Key::Attention(l), Key::FeedForward(l)])
-        .chain([Key::Head])
-}
-
-// Decode/verify graphs consume full-width reductions. Only the final gather
-// can discard padding: metadata packs live rows first, and no graph reads
-// the gathered buffer. Keep full-width first touch during startup.
-fn exchange_rows(key: Key, cycle: Cycle, width: usize, rows: usize, heads: usize) -> usize {
-    match (cycle, key) {
-        (Cycle::Prefill, Key::Head) => heads,
-        (Cycle::Prefill, _) | (Cycle::Decode | Cycle::Verify, Key::Head) => rows,
-        _ => width,
+    pub(super) fn route_thresholds(&self, max_rows: usize) -> Result<(Vec<usize>, Vec<usize>)> {
+        self.weights.route_thresholds(max_rows)
     }
 }
 
-fn require_prewarm(
-    rank: usize,
-    world: usize,
+fn tap_layer_after_post_add_pre(stage: Stage) -> Option<usize> {
+    match stage {
+        Stage::Attention(layer) if layer > 0 => Some(layer - 1),
+        _ => None,
+    }
+}
+
+fn tap_layer_after_fused_final(
+    stage: Stage,
     layers: usize,
-    cached: impl Fn(&Key) -> bool,
-) -> Result<()> {
-    let check = |key: Key| {
+    ranks: usize,
+    fuse_final: bool,
+) -> Option<usize> {
+    match stage {
+        Stage::FeedForward(layer) if fuse_final && ranks == 1 && layer + 1 == layers => Some(layer),
+        _ => None,
+    }
+}
+
+fn tap_layer_in_head_live(layers: usize, has_peer: bool) -> Option<usize> {
+    has_peer.then_some(layers - 1)
+}
+
+fn body_stages(n: usize) -> impl Iterator<Item = Stage> {
+    (0..n).flat_map(|l| [Stage::Attention(l), Stage::FeedForward(l)])
+}
+
+fn exchange_rows(
+    stage: Stage,
+    cycle: Cycle,
+    layers: usize,
+    bucket_rows: usize,
+    live_rows: usize,
+    heads: usize,
+) -> usize {
+    match (cycle, stage) {
+        (Cycle::Prefill, Stage::Head) => heads,
+        (Cycle::Prefill, _) => live_rows,
+        (_, Stage::Head) => live_rows,
+        (Cycle::Decode | Cycle::Verify, Stage::FeedForward(l)) if l + 1 == layers => live_rows,
+        (Cycle::Decode | Cycle::Verify, _) => bucket_rows,
+        (Cycle::Other | Cycle::Wave, _) => bucket_rows,
+    }
+}
+
+fn require_keys(rank: usize, keys: &[Key], cached: impl Fn(&Key) -> bool) -> Result<()> {
+    for &key in keys {
         ensure!(
             cached(&key),
             "Glimmer graph prewarm missing {key:?} on rank {rank} after capture and drain"
         );
-        Ok(())
-    };
-    if world == 1 {
-        check(Key::Whole)
-    } else {
-        sections(layers).try_for_each(check)
     }
+    Ok(())
 }
 
 pub struct Engine<'a> {
@@ -816,14 +1805,17 @@ pub struct Engine<'a> {
     // and its TP2 `PeerExchange` drop afterwards.
     ranks: Vec<Rank<'a>>,
     draft: Option<Rc<GlimmerDraft<'a>>>,
+    bucketed: bool,
 }
+
 impl<'a> Engine<'a> {
-    pub fn new(ranks: Vec<Rank<'a>>) -> Result<Self> {
-        Self::new_with_draft(ranks, None)
+    pub fn new(ranks: Vec<Rank<'a>>, bucketed: bool) -> Result<Self> {
+        Self::new_with_draft(ranks, bucketed, None)
     }
 
     pub fn new_with_draft(
         ranks: Vec<Rank<'a>>,
+        bucketed: bool,
         draft: Option<Rc<GlimmerDraft<'a>>>,
     ) -> Result<Self> {
         ensure!(
@@ -844,7 +1836,11 @@ impl<'a> Engine<'a> {
                 d.run(|| d.library.cuda_enable_peer(ranks[1 - i].stream.device.id))?;
             }
         }
-        Ok(Self { ranks, draft })
+        Ok(Self {
+            ranks,
+            draft,
+            bucketed,
+        })
     }
 
     pub fn draft(&self) -> Option<Rc<GlimmerDraft<'a>>> {
@@ -939,8 +1935,7 @@ impl<'a> Engine<'a> {
             };
             if self.ranks.len() == 1 {
                 r0.stream.device.run(|| {
-                    let mut head_batch = r0.batch(r0.cfg.num_hidden_layers - 1)?;
-                    head_batch.count = n.try_into()?;
+                    let head_batch = r0.text_batch(n)?;
                     r0.weights.partial(
                         "lm_head",
                         n,
@@ -949,6 +1944,7 @@ impl<'a> Engine<'a> {
                         h,
                         vocab,
                         false,
+                        None,
                         stream,
                     )?;
                     // SAFETY: logits_slice holds n * vocab FP32 values on rank 0's stream.
@@ -981,8 +1977,7 @@ impl<'a> Engine<'a> {
                 self.join()?;
                 for (rank, input) in [(r0, x_slice), (r1, r1_in)] {
                     rank.stream.device.run(|| {
-                        let mut head_batch = rank.batch(rank.cfg.num_hidden_layers - 1)?;
-                        head_batch.count = n.try_into()?;
+                        let head_batch = rank.text_batch(n)?;
                         rank.weights.partial(
                             "lm_head",
                             n,
@@ -991,6 +1986,7 @@ impl<'a> Engine<'a> {
                             h,
                             local_vocab,
                             false,
+                            None,
                             rank.stream.raw,
                         )?;
                         // SAFETY: partial holds n * local_vocab FP32 values on rank's stream.
@@ -1044,6 +2040,18 @@ impl<'a> Engine<'a> {
     pub fn width(&self) -> usize {
         self.ranks[0].width
     }
+    pub fn bucketed(&self) -> bool {
+        self.bucketed
+    }
+    pub fn verify_bucket_rows(&self, rows: usize) -> usize {
+        live_rows::bucket_rows(rows, self.width(), self.bucketed)
+    }
+    pub fn prewarm_rungs(&self) -> Vec<usize> {
+        admission::decode_graph_rungs(self.width(), self.bucketed)
+    }
+    pub fn keys_per_step(&self) -> usize {
+        keys_per_step(self.ranks.len(), self.layers())
+    }
     pub fn config(&self) -> &Config {
         &self.ranks[0].cfg
     }
@@ -1082,7 +2090,7 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
-    fn exchange(&mut self, key: Key, count: usize) -> Result<()> {
+    fn exchange(&self, stage: Stage, count: usize, head_dst_row: usize) -> Result<()> {
         if count == 0 {
             return Ok(());
         }
@@ -1091,22 +2099,23 @@ impl<'a> Engine<'a> {
             let d = r.stream.device;
             let other = &self.ranks[1 - i];
             let h = r.cfg.hidden_size;
-            if key == Key::Head {
+            if stage == Stage::Head {
                 if i != 0 {
                     continue;
                 }
                 let bytes = r.cfg.vocab_size * 4 / r.ranks;
                 let mut regions = Vec::with_capacity(2 * count);
                 for row in 0..count {
+                    let abs_row = head_dst_row + row;
                     for rank in &self.ranks {
                         regions.push((
                             self.logits()
                                 .ptr
-                                .wrapping_byte_add((row * 2 + rank.rank) * bytes),
+                                .wrapping_byte_add((abs_row * 2 + rank.rank) * bytes),
                             rank.partial
                                 .buffer
                                 .ptr
-                                .wrapping_byte_add(row * bytes)
+                                .wrapping_byte_add(abs_row * bytes)
                                 .cast_const(),
                             bytes as u64,
                         ));
@@ -1132,102 +2141,250 @@ impl<'a> Engine<'a> {
         self.join()
     }
 
+    /// Graphed decode/verify step: captures/replays the body at `(bucket_rows, table_stride)`
+    /// (passing `*live_rows_ptr` when `bucketed` is active) and executes the vocabulary head
+    /// outside capture at exact `live_rows = input.len()`.
+    ///
     /// # Safety
     /// The scheduler owns every page and slot and has joined prior users.
     pub unsafe fn enqueue(&mut self, input: &[StepRow<'_>], cycle: Cycle) -> Result<()> {
-        ensure!(!input.is_empty(), "empty Glimmer batch");
-        self.forward(input, cycle, matches!(cycle, Cycle::Decode | Cycle::Verify))
+        ensure!(
+            !input.is_empty() && input.len() <= self.width(),
+            "invalid Glimmer decode batch"
+        );
+        ensure!(
+            matches!(cycle, Cycle::Decode | Cycle::Verify),
+            "Glimmer graphed enqueue requires Cycle::Decode or Cycle::Verify"
+        );
+        let live_rows = input.len();
+        let bucket_rows = self.verify_bucket_rows(live_rows);
+        self.forward_body(input, bucket_rows, live_rows, cycle, true)?;
+        self.run_head_live(live_rows)
     }
-    fn forward(&mut self, input: &[StepRow<'_>], cycle: Cycle, capture: bool) -> Result<()> {
+
+    /// Eager decode-shaped scoring step (`Backend::score_device` contract):
+    /// never touches the decode graph bank and executes both body and vocabulary
+    /// head eagerly at exact `live_rows`.
+    ///
+    /// # Safety
+    /// The scheduler owns every page and slot and has joined prior users.
+    pub unsafe fn score_eager(&mut self, input: &[StepRow<'_>]) -> Result<()> {
+        ensure!(
+            !input.is_empty() && input.len() <= self.width(),
+            "invalid Glimmer score batch"
+        );
+        let live_rows = input.len();
+        let mut table_stride = 0usize;
         for rank in &self.ranks {
-            rank.upload(input, rank.width)?;
+            table_stride = rank.upload_decode(input, live_rows, live_rows, Cycle::Other, false)?;
         }
-        let layers = self.ranks[0].cfg.num_hidden_layers;
+        let layers = self.layers();
+        let draft = self.draft.as_deref();
         if self.ranks.len() == 1 {
             let r = &self.ranks[0];
-            let draft = self.draft.as_deref();
-            return r.stream.device.run(|| {
-                r.graphs.run(&r.stream, cycle, capture, Key::Whole, || {
-                    sections(layers).try_for_each(|key| r.section(key, &[], &[], draft, &[]))
+            r.stream.device.run(|| {
+                body_stages(layers).try_for_each(|stage| {
+                    r.section(
+                        stage,
+                        live_rows,
+                        false,
+                        table_stride,
+                        None,
+                        &[],
+                        0,
+                        true,
+                        draft,
+                        &[],
+                    )
                 })
+            })?;
+        } else {
+            for stage in body_stages(layers) {
+                for r in &self.ranks {
+                    r.stream.device.run(|| {
+                        r.section(
+                            stage,
+                            live_rows,
+                            false,
+                            table_stride,
+                            None,
+                            &[],
+                            0,
+                            false,
+                            draft,
+                            &[],
+                        )
+                    })?;
+                }
+                self.exchange(stage, live_rows, 0)?;
+            }
+        }
+        self.run_head_live(live_rows)
+    }
+
+    fn forward_body(
+        &mut self,
+        input: &[StepRow<'_>],
+        bucket_rows: usize,
+        live_rows: usize,
+        cycle: Cycle,
+        capture: bool,
+    ) -> Result<()> {
+        let mut table_stride = 0usize;
+        for rank in &self.ranks {
+            table_stride =
+                rank.upload_decode(input, bucket_rows, live_rows, cycle, self.bucketed)?;
+        }
+        let layers = self.layers();
+        let draft = self.draft.as_deref();
+        if self.ranks.len() == 1 {
+            let r = &self.ranks[0];
+            let live_ptr = self.bucketed.then_some(r.step_header.buffer.ptr);
+            return r.stream.device.run(|| {
+                r.graphs.run(
+                    &r.stream,
+                    cycle,
+                    capture,
+                    Key::Body(bucket_rows, table_stride),
+                    || {
+                        body_stages(layers).try_for_each(|stage| {
+                            r.section(
+                                stage,
+                                bucket_rows,
+                                false,
+                                table_stride,
+                                live_ptr,
+                                &[],
+                                0,
+                                true,
+                                draft,
+                                &[],
+                            )
+                        })
+                    },
+                )
             });
         }
-        for key in sections(layers) {
-            self.dispatch(key, cycle, capture, input, &[], &[])?;
+        for stage in body_stages(layers) {
+            let key = stage.graph_key(&self.ranks[0].cfg.layer_types, bucket_rows, table_stride);
+            for r in &self.ranks {
+                let live_ptr = self.bucketed.then_some(r.step_header.buffer.ptr);
+                r.stream.device.run(|| {
+                    r.graphs.run(&r.stream, cycle, capture, key, || {
+                        r.section(
+                            stage,
+                            bucket_rows,
+                            false,
+                            table_stride,
+                            live_ptr,
+                            &[],
+                            0,
+                            false,
+                            draft,
+                            &[],
+                        )
+                    })
+                })?;
+            }
+            let count = exchange_rows(stage, cycle, layers, bucket_rows, live_rows, 0);
+            self.exchange(stage, count, 0)?;
         }
         Ok(())
     }
 
-    pub(super) fn dispatch(
+    fn run_head_live(&mut self, live_rows: usize) -> Result<()> {
+        let draft = self.draft.as_deref();
+        for r in &self.ranks {
+            r.stream.device.run(|| r.head_live(live_rows, draft))?;
+        }
+        if self.ranks.len() == 2 {
+            self.exchange(Stage::Head, live_rows, 0)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn dispatch_prefill(
         &mut self,
-        key: Key,
-        cycle: Cycle,
-        capture: bool,
-        input: &[StepRow<'_>],
+        stage: Stage,
+        count: usize,
         heads: &[usize],
+        head_dst_row: usize,
         taps: &[(usize, usize, usize)],
     ) -> Result<()> {
-        // Rank-local replay geometry must never depend on live decode rows.
-        let prefill = if cycle == Cycle::Prefill { input } else { &[] };
         let draft = self.draft.as_deref();
         for r in &self.ranks {
             r.stream.device.run(|| {
-                r.graphs.run(&r.stream, cycle, capture, key, || {
-                    r.section(key, prefill, heads, draft, taps)
-                })
+                r.section(
+                    stage,
+                    count,
+                    true,
+                    0,
+                    None,
+                    heads,
+                    head_dst_row,
+                    false,
+                    draft,
+                    taps,
+                )
             })?;
         }
         if self.ranks.len() == 2 {
-            let count = exchange_rows(key, cycle, self.width(), input.len(), heads.len());
-            self.exchange(key, count)?;
+            let xfer =
+                exchange_rows(stage, Cycle::Prefill, self.layers(), count, count, heads.len());
+            self.exchange(stage, xfer, head_dst_row)?;
         }
         Ok(())
     }
 
-    pub(super) fn seal_committed(&self, seals: &[crate::shared::bms_seal::BmsSeal]) -> Result<()> {
+    pub(super) fn seal_committed(&self, seals: &[BmsSeal]) -> Result<()> {
         for r in &self.ranks {
-            r.stream.device.run(|| {
-                for seal in seals {
-                    ensure!(
-                        seal.row == 0 && seal.start == crate::shared::bms_seal::FROM_STAGING,
-                        "invalid Glimmer commit seal"
-                    );
-                    for (i, kind) in r.cfg.layer_types.iter().enumerate() {
-                        if *kind == Layer::FullAttention {
-                            r.seal(i, seal.slot.try_into()?, seal.unit)?;
-                        }
-                    }
-                }
-                Ok(())
-            })?;
+            r.seal_commit(seals)?;
         }
         Ok(())
     }
 
     pub(super) fn require_decode_graphs_resident(&self) -> Result<usize> {
-        // A capture refusal can fall back to eager execution. Check residency
-        // after draining all ranks so early keys evicted during warmup or
-        // runtime fail loudly too.
+        let rungs = self.prewarm_rungs();
+        let stride = self.ranks[0].initial_decode_stride();
+        let keys = expected_keys(
+            self.ranks.len(),
+            &self.config().layer_types,
+            &rungs,
+            stride,
+        );
         for rank in &self.ranks {
             let bank = rank.graphs.0.borrow();
-            require_prewarm(rank.rank, rank.ranks, rank.cfg.num_hidden_layers, |key| {
-                bank.contains(key)
-            })?;
+            require_keys(rank.rank, &keys, |key| bank.contains(key))?;
         }
-        Ok(if self.ranks.len() == 1 {
-            1
-        } else {
-            2 * self.ranks[0].cfg.num_hidden_layers + 1
-        })
+        Ok(keys.len())
+    }
+
+    pub(super) fn require_decode_graph_bucket_resident(&self, bucket_rows: usize) -> Result<usize> {
+        let stride = self.ranks[0].initial_decode_stride();
+        let keys = bucket_keys(
+            self.ranks.len(),
+            &self.config().layer_types,
+            bucket_rows,
+            stride,
+        );
+        for rank in &self.ranks {
+            let bank = rank.graphs.0.borrow();
+            require_keys(rank.rank, &keys, |key| bank.contains(key))?;
+        }
+        Ok(keys.len())
     }
 
     pub fn prewarm(&mut self, decode_graphs: bool) -> Result<()> {
-        // Eager first touch initializes lazy native bindings.
-        // Padding doesn't read the page table or change the KV pool.
-        self.forward(&[], Cycle::Other, false)?;
+        let rungs = self.prewarm_rungs();
+        for &rung in &rungs {
+            self.forward_body(&[], rung, rung, Cycle::Other, false)?;
+        }
+        self.run_head_live(1)?;
         self.finish()?;
         if decode_graphs && decode_graph::prewarm_enabled() {
-            self.forward(&[], Cycle::Other, true)?;
+            for &rung in &rungs {
+                self.forward_body(&[], rung, rung, Cycle::Other, true)?;
+            }
             self.finish()?;
             self.require_decode_graphs_resident()?;
         }
@@ -1240,6 +2397,7 @@ impl<'a> Engine<'a> {
         }
         self.observe()
     }
+
     pub(super) fn observe(&self) -> Result<()> {
         // SAFETY: called after scheduler selection has joined the rank streams,
         // or after the explicit startup drain.
@@ -1271,58 +2429,17 @@ impl Drop for Engine<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn full_prefill_and_tail_preserve_sliding_history() -> Result<()> {
-        use cuteafd_loader_muse_glimmer::families::muse_glimmer::GLIMMER_DEFAULT_KV;
-        let cfg = Config::parse(&serde_json::from_str(include_str!(
-            "../../../../cuteafd-loader-muse-glimmer/tests/4bc2b405-config.json"
-        ))?)?;
-        for width in [1, 16, 63, 64, 128] {
-            let ring = KvLayout::new(&cfg, 2, GLIMMER_DEFAULT_KV, width)?.ring;
-            assert_eq!(ring.step as usize, width as usize);
-            let stride = ring.rows as usize;
-            let mut records = vec![None; 2 * stride];
-            let mut history = [Vec::new(), Vec::new()];
-            // A full unit, then a packed tail. The member boundary falls
-            // inside a strip and slot 0 continues through its second wrap.
-            for members in [vec![(0usize, 4096)], vec![(1, 65), (0, 513)]] {
-                let mut rows = Vec::new();
-                for (slot, count) in members {
-                    let start = history[slot].len();
-                    rows.extend((start..start + count).map(|pos| (slot, pos)));
+
+    fn test_layers() -> Vec<Layer> {
+        (0..52)
+            .map(|i| {
+                if (i + 1) % 4 == 0 {
+                    Layer::FullAttention
+                } else {
+                    Layer::SlidingAttention
                 }
-                let mut next = 0;
-                for strip in sliding_strips(rows.len(), ring.step as usize) {
-                    assert_eq!(strip.start, next);
-                    assert!((1..=ring.step as usize).contains(&strip.len()));
-                    next = strip.end;
-                    let queries = &rows[strip];
-                    // text.cu appends the whole strip via record() before
-                    // attend() reads each query's causal window.
-                    for &(slot, pos) in queries {
-                        records[slot * stride + pos % stride] = Some((slot, pos));
-                        history[slot].push(Some((slot, pos)));
-                    }
-                    for &(slot, pos) in queries {
-                        let expected = &history[slot][pos.saturating_sub(2047)..=pos];
-                        let mut seen = 0;
-                        for run in ring.visible((pos + 1) as u64) {
-                            let start = slot * stride + run.slot as usize;
-                            let len = run.rows as usize;
-                            assert_eq!(
-                                records[start..start + len],
-                                expected[seen..seen + len],
-                                "width={width} slot={slot} pos={pos}"
-                            );
-                            seen += len;
-                        }
-                        assert_eq!(seen, expected.len());
-                    }
-                }
-                assert_eq!(next, rows.len());
-            }
-        }
-        Ok(())
+            })
+            .collect()
     }
 
     #[test]
@@ -1339,15 +2456,25 @@ mod tests {
             format!("{:x}", frequencies.finalize()),
             "dde15c31724177356ae954d6e11fb337e6fccef56e4520a905cac3f0d9885b34"
         );
+        let pages = [0u32; 16384];
+        let rows: Vec<StepRow<'_>> = [100000, 131071, 262143, 524287, 1048575]
+            .into_iter()
+            .map(|position| StepRow {
+                token: 1,
+                position,
+                slot: 0,
+                pages: &pages,
+                media: None,
+            })
+            .collect();
+        let mut cos = Vec::new();
+        let mut sin = Vec::new();
+        fill_rope_cos_sin(&rows, &mut cos, &mut sin);
         let mut pairs = Sha256::new();
-        for position in [100000, 131071, 262143, 524287, 1048575] {
-            for inv in *INV_FREQ {
-                let angle = position as f32 * inv;
-                for value in [angle.cos(), angle.sin()] {
-                    let bits = value.to_bits();
-                    let bf16 = ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16;
-                    pairs.update(bf16.to_le_bytes());
-                }
+        for r in 0..rows.len() {
+            for i in 0..ROPE_HALF_DIM {
+                pairs.update(cos[r * ROPE_HALF_DIM + i].to_le_bytes());
+                pairs.update(sin[r * ROPE_HALF_DIM + i].to_le_bytes());
             }
         }
         assert_eq!(
@@ -1358,7 +2485,7 @@ mod tests {
 
     #[test]
     fn decode_and_verify_share_metadata_and_do_not_write_padding() -> Result<()> {
-        let pages = [3, 9, 10];
+        let pages = [3u32, 9, 10];
         let row = StepRow {
             token: 200000,
             position: 63,
@@ -1372,22 +2499,90 @@ mod tests {
                 ..row
             })
             .collect::<Vec<_>>();
-        assert!(metadata(&[row], 0, 128, 1, 12, 192, 200000).is_err());
-        let (full, table) = metadata(&many, 0, 128, 1, 12, 192, 200001)?;
-        let (single, one) = metadata(&[row], 0, 128, 1, 12, 192, 200001)?;
-        assert_eq!(table, one);
-        assert_eq!(one, pages);
-        assert_eq!(single[0].position, full[0].position);
-        assert!(single[1..].iter().all(|r| r.slot == u32::MAX));
-        assert_eq!(full[127].position, 190);
-        assert!(metadata(&[row, row], 0, 128, 1, 12, 192, 200001).is_err());
-        assert!(metadata(&[row], 0, 128, 1, 10, 192, 200001).is_err());
+        assert!(build_decode_meta(&[row], 128, 1, 12, 192, 200000, 2176, false).is_err());
+        let full = build_decode_meta(&many, 128, 1, 12, 192, 200001, 2176, false)?;
+        let single = build_decode_meta(&[row], 128, 1, 12, 192, 200001, 2176, false)?;
+        assert_eq!(single.table_stride, full.table_stride);
+        assert_eq!(&single.table[..3], &[3, 9, 10]);
+        assert_eq!(single.positions[0], full.positions[0]);
+        assert_eq!(single.full_slots[0], 3 * 64 + 63);
+        assert!(single.rows[1..].iter().all(|r| r.slot == u32::MAX));
+        assert!(single.positions[1..].iter().all(|&p| p == -1));
+        assert!(single.full_slots[1..].iter().all(|&s| s == -1));
+        assert!(single.ring_slots[1..].iter().all(|&s| s == -1));
+        assert!(single.step_slots[1..].iter().all(|&s| s == -1));
+        assert_eq!(full.positions[127], 190);
+        assert!(build_decode_meta(&[row, row], 128, 1, 12, 192, 200001, 2176, false).is_err());
+        assert!(build_decode_meta(&[row], 128, 1, 10, 192, 200001, 2176, false).is_err());
         Ok(())
     }
+
     #[test]
-    fn restored_prefill_seals_after_last_open_query() {
-        let pages = [11, 2, 25];
-        let rows = (63..191)
+    fn grouped_multi_sequence_decode_sets_seq_first_and_rejects_interleaving() -> Result<()> {
+        for width in [64usize, 128] {
+            let stride = 2048 + width;
+            let pages = [
+                (0..40).collect::<Vec<u32>>(),
+                (40..80).collect::<Vec<u32>>(),
+            ];
+            let half = width / 2;
+            let mut input = Vec::with_capacity(width);
+            for slot in 0..2 {
+                for i in 0..half {
+                    input.push(StepRow {
+                        token: 200000,
+                        position: stride - 1 + i,
+                        slot,
+                        pages: &pages[slot],
+                        media: None,
+                    });
+                }
+            }
+            let meta = build_decode_meta(&input, width, 2, 80, 2560, 200001, stride, true)?;
+            assert!(meta.seq_first[..half].iter().all(|&f| f == 0));
+            assert!(meta.seq_first[half..].iter().all(|&f| f == half as i32));
+            let stg = meta.staging_slots.as_ref().unwrap();
+            assert!(stg[..half].iter().all(|&s| s == 0));
+            assert!(stg[half..].iter().all(|&s| s == 1));
+            let mut writes = std::collections::BTreeSet::new();
+            for r in 0..width {
+                let pos = meta.positions[r] as usize;
+                let slot = meta.rows[r].slot as usize;
+                assert_eq!(
+                    meta.table[r * meta.table_stride + pos / 64],
+                    pages[slot][pos / 64] as i32
+                );
+                assert!(writes.insert(meta.ring_slots[r]));
+                assert!((stride - 1 - 2048..stride - 1).all(|p| p % stride != pos % stride));
+            }
+            // Non-contiguous interleaved slots fail closed so seq_first stays exact.
+            let interleaved = vec![input[0], input[half], input[1]];
+            assert!(
+                build_decode_meta(&interleaved, width, 2, 80, 2560, 200001, stride, false).is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bms_prefill_meta_stages_only_open_and_resumed_pages() -> Result<()> {
+        let pages = [11u32, 2, 25];
+        // Unit 0: resumed mid-page (63..64) completes page 0 -> staged, seals after/before.
+        let lead = vec![StepRow {
+            token: 7,
+            position: 63,
+            slot: 3,
+            pages: &pages,
+            media: None,
+        }];
+        let m0 = build_prefill_meta(&lead, &[(3, 191)], 4, 30, 512, 100, 2112, true)?;
+        assert_eq!(m0.staging_slots.as_deref(), Some(&[3][..]));
+        let s0 = m0.sealer.as_ref().unwrap();
+        assert!(!s0.is_empty() && s0.resumes_page());
+
+        // Unit 1: page-aligned 64..191 (call_end=191) -> page 1 (64..128) seals from launch_rows
+        // (staging_slots == -1), while open tail page 2 (128..191) stages into slot 3.
+        let rest: Vec<_> = (64..191)
             .map(|position| StepRow {
                 token: 7,
                 position,
@@ -1395,91 +2590,138 @@ mod tests {
                 pages: &pages,
                 media: None,
             })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            page_pieces(&rows).collect::<Vec<_>>(),
-            vec![
-                (0..1, Some((3, 11))),
-                (1..65, Some((3, 2))),
-                (65..128, None)
-            ]
-        );
-        assert_eq!(
-            page_pieces(&rows[1..65]).collect::<Vec<_>>(),
-            vec![(0..64, Some((3, 2)))]
-        );
+            .collect();
+        let m1 = build_prefill_meta(&rest, &[(3, 191)], 4, 30, 512, 100, 2112, true)?;
+        let stg1 = m1.staging_slots.as_ref().unwrap();
+        assert!(stg1[..64].iter().all(|&s| s == -1));
+        assert!(stg1[64..].iter().all(|&s| s == 3));
+        let s1 = m1.sealer.as_ref().unwrap();
+        assert!(!s1.is_empty() && !s1.resumes_page());
+        Ok(())
     }
 
     #[test]
-    fn interleaved_slots_wrap_without_overwriting_the_visible_window() -> Result<()> {
-        for width in [64, 128] {
-            let stride = 2048 + width;
-            let pages = [
-                (0..40).collect::<Vec<u32>>(),
-                (40..80).collect::<Vec<u32>>(),
-            ];
-            let input = (0..width)
-                .map(|i| StepRow {
-                    token: 200000,
-                    position: stride - 1 + i / 2,
-                    slot: i % 2,
-                    pages: &pages[i % 2],
-                    media: None,
-                })
-                .collect::<Vec<_>>();
-            let (rows, table) = metadata(&input, 1, width, 2, 80, 2560, 200001)?;
-            let mut writes = std::collections::BTreeSet::new();
-            for row in rows {
-                let pos = row.position as usize;
-                let slot = row.slot as usize;
-                assert_eq!(
-                    table[row.page_offset as usize + pos / 64],
-                    pages[slot][pos / 64]
-                );
-                let addr = slot * stride + pos % stride;
-                assert!(writes.insert(addr));
-                assert!((stride - 1 - 2048..stride - 1).all(|p| p % stride != pos % stride));
-            }
+    fn prewarm_requires_every_resident_decode_key_across_buckets() {
+        let layers = test_layers();
+        let tp1_fixed = expected_keys(1, &layers, &[64], 64);
+        require_keys(0, &tp1_fixed, |k| *k == Key::Body(64, 64)).unwrap();
+        assert!(require_keys(0, &tp1_fixed, |k| *k != Key::Body(64, 64)).is_err());
+
+        let rungs = admission::decode_graph_rungs(64, true);
+        let tp1_bucketed = expected_keys(1, &layers, &rungs, 64);
+        assert_eq!(tp1_bucketed.len(), 7);
+        require_keys(0, &tp1_bucketed, |k| tp1_bucketed.contains(k)).unwrap();
+        for &missing in &tp1_bucketed {
+            let err = require_keys(0, &tp1_bucketed, |k| *k != missing).unwrap_err();
+            assert!(err.to_string().contains(&format!("{missing:?} on rank 0")));
         }
-        Ok(())
-    }
-    #[test]
-    fn prewarm_requires_every_resident_decode_key() {
-        require_prewarm(0, 1, 52, |k| *k == Key::Whole).unwrap();
-        assert!(require_prewarm(0, 1, 52, |k| *k != Key::Whole).is_err());
-        require_prewarm(1, 2, 52, |k| *k != Key::Whole).unwrap();
-        for missing in sections(52) {
-            let err = require_prewarm(1, 2, 52, |k| *k != missing).unwrap_err();
+
+        let tp2_single = bucket_keys(2, &layers, 16, 64);
+        assert_eq!(tp2_single.len(), 104);
+        require_keys(1, &tp2_single, |k| tp2_single.contains(k)).unwrap();
+        for &missing in &[Key::Attention(0, 16, 0), Key::Attention(3, 16, 64), Key::FeedForward(51, 16)] {
+            let err = require_keys(1, &tp2_single, |k| *k != missing).unwrap_err();
             assert!(err.to_string().contains(&format!("{missing:?} on rank 1")));
         }
     }
 
     #[test]
-    fn tp2_gathers_only_live_logits_after_fixed_width_reductions() {
+    fn tp2_exchanges_bucket_body_and_live_tail_and_head_rows() {
         for cycle in [Cycle::Decode, Cycle::Verify] {
-            for live in [1, 17, 32, 33, 64] {
-                for key in sections(52) {
-                    let expected = if key == Key::Head { live } else { 64 };
-                    assert_eq!(exchange_rows(key, cycle, 64, live, 0), expected);
+            for (live, bucket) in [(1, 1), (5, 8), (17, 32), (33, 48), (64, 64)] {
+                for stage in body_stages(52).chain([Stage::Head]) {
+                    let expected = match stage {
+                        Stage::Head => live,
+                        Stage::FeedForward(51) => live,
+                        _ => bucket,
+                    };
+                    assert_eq!(
+                        exchange_rows(stage, cycle, 52, bucket, live, 0),
+                        expected,
+                        "cycle={cycle:?} stage={stage:?} live={live} bucket={bucket}"
+                    );
                 }
             }
         }
-        assert_eq!(exchange_rows(Key::Head, Cycle::Other, 64, 0, 0), 64);
-        assert_eq!(exchange_rows(Key::Head, Cycle::Prefill, 64, 4096, 3), 3);
+        assert_eq!(exchange_rows(Stage::Head, Cycle::Other, 52, 64, 1, 0), 1);
         assert_eq!(
-            exchange_rows(Key::FeedForward(0), Cycle::Prefill, 64, 4096, 3),
+            exchange_rows(Stage::FeedForward(51), Cycle::Other, 52, 16, 16, 0),
+            16
+        );
+        assert_eq!(exchange_rows(Stage::Head, Cycle::Prefill, 52, 64, 4096, 3), 3);
+        assert_eq!(
+            exchange_rows(Stage::FeedForward(0), Cycle::Prefill, 52, 64, 4096, 3),
             4096
         );
     }
 
     #[test]
-    fn sections_cover_all_reductions() {
-        let keys = sections(52).collect::<Vec<_>>();
-        assert_eq!(keys.len(), 105);
+    fn body_stages_cover_all_52_layers_without_head() {
+        let stages = body_stages(52).collect::<Vec<_>>();
+        assert_eq!(stages.len(), 104);
+        assert_eq!(stages[0], Stage::Attention(0));
         assert_eq!(
-            &keys[102..],
-            &[Key::Attention(51), Key::FeedForward(51), Key::Head]
+            &stages[102..],
+            &[Stage::Attention(51), Stage::FeedForward(51)]
         );
+        assert!(stages.iter().all(|&s| s != Stage::Head));
+    }
+
+    #[test]
+    fn stage_b_post_add_pre_and_final_tap_schedule_covers_all_layers_and_dflash_targets() {
+        let layers = 52usize;
+        // Trace every completed layer tap emitted by Stage B across TP1/TP2 decode/verify
+        // (body_stages + head_live) and prefill (body_stages + Stage::Head).
+        for (label, ranks, is_prefill) in [
+            ("tp1_decode", 1usize, false),
+            ("tp2_decode", 2, false),
+            ("tp1_prefill", 1, true),
+            ("tp2_prefill", 2, true),
+        ] {
+            let fuse_final = !is_prefill && ranks == 1;
+            let mut tapped: Vec<(Stage, usize)> = Vec::new();
+            for stage in body_stages(layers) {
+                if let Some(l) = tap_layer_after_post_add_pre(stage) {
+                    tapped.push((stage, l));
+                }
+                if let Some(l) = tap_layer_after_fused_final(stage, layers, ranks, fuse_final) {
+                    tapped.push((stage, l));
+                }
+            }
+            if is_prefill {
+                // Prefill runs `Stage::Head` (`Op::PostAdd` on layer `layers - 1`).
+                tapped.push((Stage::Head, layers - 1));
+            } else if let Some(l) = tap_layer_in_head_live(layers, ranks == 2) {
+                tapped.push((Stage::Head, l));
+            }
+            let tapped_layers: Vec<usize> = tapped.iter().map(|&(_, l)| l).collect();
+            let expected: Vec<usize> = (0..layers).collect();
+            assert_eq!(
+                tapped_layers, expected,
+                "{label}: every layer 0..{layers} must be tapped exactly once in order"
+            );
+            // Explicitly verify official DFlash-2 targets `[1, 13, 25, 37, 49]` plus layer 0
+            // tap immediately after the next layer's `Op::PostAddPre`.
+            for target in [0usize, 1, 13, 25, 37, 49] {
+                assert!(
+                    tapped.contains(&(Stage::Attention(target + 1), target)),
+                    "{label}: layer {target} must be tapped at Stage::Attention({}) after Op::PostAddPre",
+                    target + 1
+                );
+            }
+            // Verify final layer (51) taps after fused PostAddFinal (TP1 decode),
+            // head_live PostAddFinal (TP2 decode), or Stage::Head PostAdd (prefill).
+            let final_stage = if !is_prefill && ranks == 1 {
+                Stage::FeedForward(layers - 1)
+            } else {
+                Stage::Head
+            };
+            assert!(
+                tapped.contains(&(final_stage, layers - 1)),
+                "{label}: final layer {} missing at {final_stage:?}",
+                layers - 1
+            );
+        }
     }
 
     #[test]

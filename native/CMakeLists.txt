@@ -85,8 +85,8 @@ set(CUTEAFD_GENERIC_SPARK_COUNTS "" CACHE STRING
 option(CUTEAFD_V41_VOCAB_ROW_EXPERIMENT "Use experimental single-row FP32 vocabulary projection" OFF)
 option(CUTEAFD_HY4F_LIVE_CORE "Add live-row Hy4-Flash m80 route, core and sum programs" OFF)
 set(CUTEAFD_FITQ_A8_DECODE "qwen4moe" CACHE STRING
-  "Families whose FITQ INT8 decode programs SM120 builds export (semicolon list): qwen4moe's dense core and routed experts, the paired routed experts of glmf, nemochonk_nano and nemochonk_flash; empty exports none")
-set(fitq_a8_decode_families qwen4moe glmf nemochonk_nano nemochonk_flash)
+  "Families whose FITQ INT8 decode programs SM120 builds export (semicolon list): qwen4moe's dense core and routed experts, glimmer's dense core, the paired routed experts of glmf, nemochonk_nano and nemochonk_flash; empty exports none")
+set(fitq_a8_decode_families qwen4moe glmf nemochonk_nano nemochonk_flash glimmer)
 foreach(family IN LISTS CUTEAFD_FITQ_A8_DECODE)
   if(NOT family IN_LIST fitq_a8_decode_families)
     message(FATAL_ERROR "CUTEAFD_FITQ_A8_DECODE names ${family}, which has no FITQ INT8 decode programs; it takes ${fitq_a8_decode_families}")
@@ -141,7 +141,7 @@ set(CUTEAFD_DSV4_DECODE_ROWS "64")  # decode program capacity (below 96 keeps mH
 set(CUTEAFD_DSV4_PREFILL_ROWS "4096")  # prefill program capacity; recipe, not cached
 set(CUTEAFD_GLMF_WIDE_DECODE_ROWS "128" CACHE STRING
   "GLM 5.3 Flash wide decode and verify program capacity (serve --decode-rows 128); 0 exports none")
-set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;minimax;dsv4;glm;ml4;step5;mimo;qwen4;qwen4moe;kimik3;ernie55f;lfm3;hy4;hy4f;muse;ergo;inkling2" CACHE STRING
+set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;minimax;dsv4;glm;ml4;step5;mimo;qwen4;qwen4moe;kimik3;ernie55f;lfm3;hy4;hy4f;muse;ergo;inkling2;glimmer" CACHE STRING
   "Semicolon-separated coordinator namespaces that export zero-waste *_live decode programs for bucketed decode graphs (#300; default: the qualified families; empty disables)")
 set(CUTEAFD_CONTEXT_SPLIT_AOT "OFF" CACHE STRING
   "Token-split attention primitives (scored top-k, candidate merge, partial, combine, gather) for the flash/pro/glm/glmf program geometries: OFF, ON (after every other program) or ONLY")

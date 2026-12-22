@@ -613,7 +613,7 @@ def test_decode_graph_buckets_defaults_to_auto_and_gates_qualification():
     qualified_families = launcher_list("DECODE_GRAPH_BUCKET_QUALIFIED_FAMILIES")
     wired_families = launcher_list("DECODE_GRAPH_BUCKET_WIRED_FAMILIES")
     assert qualified_families and wired_families and not set(qualified_families) & set(wired_families)
-    known = set(FAMILIES.values()) | {"qwen4_moe"}
+    known = set(FAMILIES.values()) | {"qwen4_moe", "muse_glimmer"}
     assert set(qualified_families) | set(wired_families) <= known
     unqualified_families = sorted(known - set(qualified_families) - set(wired_families))
     assert unqualified_families

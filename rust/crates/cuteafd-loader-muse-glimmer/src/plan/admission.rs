@@ -1,6 +1,9 @@
 //! The same physical owners feed offline forecasts and measured startup budgets.
-use super::{drafter::{self, GlimmerDrafter}, Config, Family, KvLayout, WeightLayout, ID, MUSE_GLIMMER};
-use crate::families::muse_glimmer::{weights, PAGE_ROWS};
+use super::{
+    drafter::{self, GlimmerDrafter},
+    Config, Family, KvLayout, WeightLayout, ID, MUSE_GLIMMER,
+};
+use crate::families::muse_glimmer::{weights, AttentionProgramNames, RankWorkspace, PAGE_ROWS};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{
     memory_layout::{
@@ -12,7 +15,7 @@ use cuteafd_loader_io::media::muse_vision;
 use cuteafd_loader_placement::{
     formats::{fitq2::DenseProjectionStaging, trellis_core::ProjectionScratchLayout},
     placement::{self, graph_reserve, planner as p, FfnMode, LayerMode},
-    plan::{checkpoint::Checkpoint, fitq_prefill},
+    plan::{checkpoint::Checkpoint, fitq_decode, fitq_prefill},
     serving_capacity::decode_graph_buckets::BucketsMode,
     shared::dense_read::{MountLoad, ReadBatch, STEP_BYTES},
 };
@@ -25,12 +28,515 @@ use cuteafd_loader_plan::plan::{
 /// Compiled row capacity of exported `trellis_glimmer_*_fitq_q4k6_a8` kernels.
 pub const FITQ_A8_COMPILED_ROWS: usize = 4096;
 
+/// Compiled per-launch row capacity of exported `trellis_glimmer_*_fitq_q4k6_a8_decode` kernels
+/// (`64` rows per launch; `65..=128` decode rows tile cleanly across two 64-row stripes).
+pub const FITQ_A8_DECODE_COMPILED_ROWS: usize =
+    cuteafd_ffi::dense_trellis::FITQ_A8_DECODE_MAX_ROWS;
+
+/// Whether Muse-Glimmer 1× RTX (TP1) bucketed decode/verify graphs have cleared live
+/// hardware qualification (`#1085`). `DECODE_GRAPH_BUCKETS=auto` resolves ON on 1× RTX
+/// (shared ladder `[1, 4, 8, 16, 32, 48, 64]`, plus `[96, 128]` for wide decode) and stays
+/// OFF on 2× RTX (TP2) until TP2 golden and graph-census qualification clears (`#1086`).
+pub const BUCKETS_QUALIFIED: bool = true;
+
+/// Resolve whether Muse-Glimmer uses bucketed decode/verify graphs at planning and startup.
+/// `auto` enables bucketed graphs on qualified 1× RTX (TP1) launches and keeps single-graph
+/// mode on 2× RTX (TP2) until TP2 golden and census pass (`#1086`).
+/// Fails closed when `BucketsMode::On` is requested with `decode_graphs = false` or zero width.
+pub fn resolve_buckets(
+    requested: BucketsMode,
+    world: usize,
+    decode_graphs: bool,
+    decode_rows: u32,
+) -> Result<bool> {
+    match requested {
+        BucketsMode::Off => Ok(false),
+        BucketsMode::Auto => Ok(BUCKETS_QUALIFIED && world == 1 && decode_graphs && decode_rows > 0),
+        BucketsMode::On => {
+            ensure!(
+                decode_graphs,
+                "muse_glimmer: DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"
+            );
+            ensure!(
+                decode_rows > 0,
+                "muse_glimmer: DECODE_GRAPH_BUCKETS=on requires positive DECODE_ROWS"
+            );
+            Ok(true)
+        }
+    }
+}
+
+/// Reachable body-graph bucket widths for a Muse-Glimmer launch: the shared clamped
+/// zero-waste ladder when `bucketed` is active, else the single fixed masked width.
+pub fn decode_graph_rungs(decode_rows: usize, bucketed: bool) -> Vec<usize> {
+    if decode_rows == 0 {
+        return Vec::new();
+    }
+    if bucketed {
+        cuteafd_loader_placement::serving_capacity::decode_graph_buckets::effective_zero_waste_row_buckets(
+            decode_rows,
+        )
+    } else {
+        vec![decode_rows]
+    }
+}
+
+/// Number of captured body-graph executables per bucket rung on one rank:
+/// 1 whole-body graph on TP1 (`Key::Body(rows)`), or `2 * layers` rank-local
+/// attention/FFN sections on TP2 (`Key::Attention`/`Key::FeedForward`). The
+/// vocabulary head (`lm_head` + softcap) always executes outside capture at exact
+/// `live_rows` (`BucketedTailCapturePolicy::ExactRowOutsideGraph`).
+pub fn graph_keys_per_rung(world: usize, layers: usize) -> usize {
+    if world == 1 {
+        1
+    } else {
+        2 * layers
+    }
+}
+
+/// Provisional per-rank TP2 graph-reserve estimate (2 MiB aligned) for
+/// `decode_graph_rungs(decode_rows, bucketed).len() * 2 * layers` body sections.
+pub fn tp2_graph_reserve_estimate_bytes(
+    layers: usize,
+    bucketed: bool,
+    decode_rows: usize,
+    rtx_bytes: u64,
+) -> Result<u64> {
+    let rungs = decode_graph_rungs(decode_rows, bucketed).len() as u64;
+    ensure!(rungs > 0, "muse_glimmer: empty decode-graph bucket ladder");
+    let count = rungs
+        .checked_mul(graph_keys_per_rung(2, layers) as u64)
+        .context("Glimmer TP2 graph executable count overflow")?;
+    let arch = placement::ArchContext::coordinator(rtx_bytes, None);
+    Ok(count
+        .checked_mul(arch.graph_executable_bytes)
+        .context("Glimmer TP2 graph reserve overflow")?
+        .next_multiple_of(graph_reserve::GRAPH_CHUNK))
+}
+
+const MIB: u64 = 1 << 20;
+
+/// SM120 RTX PRO 6000 `PROFILE=census` measured 7-rung (`[1, 4, 8, 16, 32, 48, 64]`)
+/// bucketed decode-graph working set for 1× RTX FITQ2-K6 (#1085, job `#31912`,
+/// `other_bytes == 0`): `graph_cache.charged = 48,234,496 B` (`46 MiB`, 23 × 2 MiB slabs,
+/// `live_nodes = 14,476`, `live_execs = 7`; ~6.57 MiB/rung -> `8 MiB` single-rung growth).
+/// Shared working-set policy (`resolve_working_set`) yields `soft = 142 MiB`,
+/// `headroom = 16 MiB`, `hard = 158 MiB` (`165,675,008 B`) at D64 (`204 MiB` scaled at D128).
+pub const TP1_BUCKETED_FITQ2_WORKING_SET: graph_reserve::WorkingSet = graph_reserve::WorkingSet {
+    w1: 46 * MIB,
+    step_growth: 8 * MIB,
+    capture_growth: 8 * MIB,
+};
+
+/// SM120 RTX PRO 6000 `PROFILE=census` measured 7-rung (`[1, 4, 8, 16, 32, 48, 64]`)
+/// bucketed decode-graph working set for 1× RTX BF16 (#1085, job `#31921`,
+/// `other_bytes == 0`): `graph_cache.charged = 14,680,064 B` (`14 MiB`, 7 × 2 MiB slabs,
+/// `live_nodes = 5,740`, `live_execs = 7`; `2 MiB`/rung).
+/// Shared working-set policy (`resolve_working_set`) yields `soft = 110 MiB`,
+/// `headroom = 4 MiB`, `hard = 114 MiB` (`119,537,664 B`) at D64 (`128 MiB` scaled at D128).
+pub const TP1_BUCKETED_BF16_WORKING_SET: graph_reserve::WorkingSet = graph_reserve::WorkingSet {
+    w1: 14 * MIB,
+    step_growth: 2 * MIB,
+    capture_growth: 2 * MIB,
+};
+
+/// Minimum resident graph-cache reserve (bytes per rank) required to prewarm
+/// Muse-Glimmer decode/verify graphs without startup prewarm failure:
+/// - TP1 bucketed: measured SM120 `W1` (`14 MiB` BF16 / `46 MiB` FITQ2 @ D64,
+///   scaled proportionally at D128 to `28 MiB` / `92 MiB`).
+/// - TP1 single-graph: `2 MiB` BF16 (1 slab; old `4 MiB` reserve fits cleanly),
+///   `8 MiB` FITQ2 @ D64 / `16 MiB` @ D128.
+/// - TP2: provisional per-rank estimate (`16 MiB` single-graph, `104 MiB` BF16 /
+///   `158 MiB` FITQ2 floor bucketed @ D64).
+pub fn min_graph_reserve_bytes(
+    world: usize,
+    layers: usize,
+    bucketed: bool,
+    decode_rows: usize,
+    is_fitq: bool,
+    rtx_bytes: u64,
+) -> Result<u64> {
+    let rows_u32 = u32::try_from(decode_rows).context("Glimmer decode_rows overflow")?;
+    if world == 1 {
+        if bucketed {
+            let base = if is_fitq {
+                TP1_BUCKETED_FITQ2_WORKING_SET
+            } else {
+                TP1_BUCKETED_BF16_WORKING_SET
+            };
+            Ok(graph_reserve::scale_working_set_for_rows(base, rows_u32).w1)
+        } else if is_fitq {
+            Ok((if decode_rows > 64 { 16 } else { 8 }) * MIB)
+        } else {
+            Ok(graph_reserve::GRAPH_CHUNK)
+        }
+    } else if world == 2 {
+        let mut estimate =
+            tp2_graph_reserve_estimate_bytes(layers, bucketed, decode_rows, rtx_bytes)?;
+        if is_fitq && bucketed {
+            let tp1_fitq = graph_reserve::resolve_working_set(
+                None,
+                None,
+                None,
+                0,
+                graph_reserve::scale_working_set_for_rows(TP1_BUCKETED_FITQ2_WORKING_SET, rows_u32),
+            )?;
+            estimate = estimate.max(tp1_fitq.bytes);
+        }
+        Ok(estimate)
+    } else {
+        Ok(graph_reserve::envelope_bytes(
+            graph_reserve::GraphFamily::MuseGlimmer,
+            world,
+            0,
+        ))
+    }
+}
+
+/// Resolve one rank's decode-graph reserve policy from explicit override strings
+/// (`GPU_GRAPH_RESERVE`, `GPU_GRAPH_RESERVE_EXTRA`, `GPU_GRAPH_RESERVE_EXTRA_CAP`).
+#[allow(clippy::too_many_arguments)]
+pub fn graph_policy_with(
+    text: Option<&str>,
+    extra: Option<&str>,
+    cap: Option<&str>,
+    world: usize,
+    rank: usize,
+    layers: usize,
+    decode_graphs: bool,
+    bucketed: bool,
+    decode_rows: usize,
+    is_fitq: bool,
+    rtx_bytes: u64,
+) -> Result<(graph_reserve::Resolved, bool)> {
+    if !decode_graphs {
+        return Ok((graph_reserve::disabled(rank), false));
+    }
+    let rungs = decode_graph_rungs(decode_rows, bucketed).len() as u64;
+    ensure!(rungs > 0, "muse_glimmer: empty decode-graph bucket ladder");
+    let rows_u32 = u32::try_from(decode_rows).context("Glimmer decode_rows overflow")?;
+    if world == 1 {
+        if bucketed {
+            let base = if is_fitq {
+                TP1_BUCKETED_FITQ2_WORKING_SET
+            } else {
+                TP1_BUCKETED_BF16_WORKING_SET
+            };
+            let measured = graph_reserve::scale_working_set_for_rows(base, rows_u32);
+            let policy = graph_reserve::resolve_working_set(text, extra, cap, rank, measured)?;
+            let assumed = decode_rows > 64 && !policy.is_user_total();
+            Ok((policy, assumed))
+        } else if is_fitq {
+            let base = if decode_rows > 64 { 7 } else { 3 } * graph_reserve::GRAPH_CHUNK;
+            let policy = graph_reserve::resolve_with_extra(
+                text,
+                extra,
+                cap,
+                rank,
+                false,
+                base,
+                graph_reserve::GRAPH_CHUNK,
+            )?;
+            Ok((policy, !policy.is_user_total()))
+        } else {
+            let policy = graph_reserve::resolve_with_extra(
+                text,
+                extra,
+                cap,
+                rank,
+                false,
+                0,
+                graph_reserve::GRAPH_CHUNK,
+            )?;
+            let assumed = decode_rows > 64 && !policy.is_user_total();
+            Ok((policy, assumed))
+        }
+    } else if world == 2 {
+        let mut estimate =
+            tp2_graph_reserve_estimate_bytes(layers, bucketed, decode_rows, rtx_bytes)?;
+        if is_fitq && bucketed {
+            let tp1_fitq = graph_reserve::resolve_working_set(
+                None,
+                None,
+                None,
+                rank,
+                graph_reserve::scale_working_set_for_rows(TP1_BUCKETED_FITQ2_WORKING_SET, rows_u32),
+            )?;
+            estimate = estimate.max(tp1_fitq.bytes);
+        }
+        let policy = graph_reserve::resolve_envelope(text, extra, cap, rank, estimate)?;
+        Ok((policy, !policy.is_user_total()))
+    } else {
+        let estimate = graph_reserve::envelope_bytes(
+            graph_reserve::GraphFamily::MuseGlimmer,
+            world,
+            rank,
+        );
+        let policy = graph_reserve::resolve_envelope(text, extra, cap, rank, estimate)?;
+        Ok((policy, !policy.is_user_total()))
+    }
+}
+
+/// Resolve one rank's decode-graph reserve policy and whether its default is provisional.
+#[allow(clippy::too_many_arguments)]
+pub fn graph_policy(
+    world: usize,
+    rank: usize,
+    layers: usize,
+    decode_graphs: bool,
+    bucketed: bool,
+    decode_rows: usize,
+    is_fitq: bool,
+    rtx_bytes: u64,
+) -> Result<(graph_reserve::Resolved, bool)> {
+    if !decode_graphs {
+        return Ok((graph_reserve::disabled(rank), false));
+    }
+    let text = graph_reserve::read_env("GPU_GRAPH_RESERVE")?;
+    let extra = graph_reserve::read_env("GPU_GRAPH_RESERVE_EXTRA")?;
+    let cap = graph_reserve::read_env("GPU_GRAPH_RESERVE_EXTRA_CAP")?;
+    graph_policy_with(
+        text.as_deref(),
+        extra.as_deref(),
+        cap.as_deref(),
+        world,
+        rank,
+        layers,
+        decode_graphs,
+        bucketed,
+        decode_rows,
+        is_fitq,
+        rtx_bytes,
+    )
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedGraphPlan {
+    pub bucketed: bool,
+    pub rungs: Vec<usize>,
+    pub policies: Vec<(graph_reserve::Resolved, bool)>,
+    pub fallback_note: Option<String>,
+}
+
+/// Resolve bucket mode and per-rank graph reserves jointly at plan time, checking
+/// any explicit `GPU_GRAPH_RESERVE` against the measured multi-rung / single-graph
+/// minimum before startup prewarm can fail:
+/// - Under `DECODE_GRAPH_BUCKETS=auto`, an explicit reserve smaller than the multi-rung
+///   working set drops cleanly to single-graph mode when it still covers single-graph
+///   prewarm (e.g., an old `4 MiB` BF16 reserve), or fails closed naming the required
+///   size in MiB when it cannot fit even a single graph (e.g., `4 MiB` on FITQ2).
+/// - Under explicit `DECODE_GRAPH_BUCKETS=on`, an explicit reserve smaller than the
+///   multi-rung working set fails closed at plan time naming the required size in MiB.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_graph_plan_with(
+    text: Option<&str>,
+    extra: Option<&str>,
+    cap: Option<&str>,
+    requested_buckets: BucketsMode,
+    world: usize,
+    layers: usize,
+    decode_graphs: bool,
+    decode_rows: usize,
+    is_fitq: bool,
+    rtx_bytes: &[u64],
+) -> Result<ResolvedGraphPlan> {
+    ensure!(
+        rtx_bytes.len() == world,
+        "Glimmer graph plan rtx_bytes ({}) != world ({world})",
+        rtx_bytes.len()
+    );
+    let rows_u32 = u32::try_from(decode_rows).context("Glimmer decode_rows overflow")?;
+    let requested_bucketed = resolve_buckets(requested_buckets, world, decode_graphs, rows_u32)?;
+    if !decode_graphs {
+        return Ok(ResolvedGraphPlan {
+            bucketed: false,
+            rungs: decode_graph_rungs(decode_rows, false),
+            policies: (0..world)
+                .map(|rank| (graph_reserve::disabled(rank), false))
+                .collect(),
+            fallback_note: None,
+        });
+    }
+    let build_policies = |bucketed: bool| -> Result<Vec<(graph_reserve::Resolved, bool)>> {
+        (0..world)
+            .map(|rank| {
+                graph_policy_with(
+                    text,
+                    extra,
+                    cap,
+                    world,
+                    rank,
+                    layers,
+                    true,
+                    bucketed,
+                    decode_rows,
+                    is_fitq,
+                    rtx_bytes[rank],
+                )
+            })
+            .collect()
+    };
+    let mut bucketed = requested_bucketed;
+    let mut policies = build_policies(bucketed)?;
+    let mut fallback_note = None;
+
+    if policies.iter().all(|(p, _)| p.bytes == 0) {
+        if requested_buckets == BucketsMode::On {
+            let need = min_graph_reserve_bytes(world, layers, true, decode_rows, is_fitq, rtx_bytes[0])?;
+            anyhow::bail!(
+                "muse_glimmer: DECODE_GRAPH_BUCKETS=on requires a non-zero GPU_GRAPH_RESERVE \
+                 (at least {} MiB for {}-rung bucketed decode graphs; got 0 MiB)",
+                need.div_ceil(MIB),
+                decode_graph_rungs(decode_rows, true).len()
+            );
+        }
+        bucketed = false;
+        return Ok(ResolvedGraphPlan {
+            bucketed,
+            rungs: decode_graph_rungs(decode_rows, false),
+            policies,
+            fallback_note: None,
+        });
+    }
+
+    if bucketed {
+        let bucket_rungs = decode_graph_rungs(decode_rows, true).len();
+        let mut short_bucket: Option<(usize, u64, u64)> = None;
+        for (rank, (policy, _)) in policies.iter().enumerate() {
+            if !policy.is_user_total() {
+                continue;
+            }
+            let need = min_graph_reserve_bytes(
+                world,
+                layers,
+                true,
+                decode_rows,
+                is_fitq,
+                rtx_bytes[rank],
+            )?;
+            if policy.bytes < need {
+                short_bucket = Some((rank, policy.bytes, need));
+                break;
+            }
+        }
+        if let Some((rank, got, need)) = short_bucket {
+            let got_mib = got as f64 / MIB as f64;
+            let need_mib = need.div_ceil(MIB);
+            if requested_buckets == BucketsMode::On {
+                anyhow::bail!(
+                    "muse_glimmer: explicit GPU_GRAPH_RESERVE ({got_mib:.1} MiB on rank {rank}) is below \
+                     the {need_mib} MiB required for {bucket_rungs}-rung bucketed decode graphs \
+                     (raise GPU_GRAPH_RESERVE to at least {need_mib} MiB, unset it for the calibrated \
+                     default, or set DECODE_GRAPH_BUCKETS=off)"
+                );
+            }
+            // DECODE_GRAPH_BUCKETS=auto: drop to single-graph mode if every explicit override
+            // covers the single-graph minimum (or is 0); otherwise fail closed naming both sizes.
+            let single_policies = build_policies(false)?;
+            for (s_rank, (s_policy, _)) in single_policies.iter().enumerate() {
+                if !s_policy.is_user_total() || s_policy.bytes == 0 {
+                    continue;
+                }
+                let single_need = min_graph_reserve_bytes(
+                    world,
+                    layers,
+                    false,
+                    decode_rows,
+                    is_fitq,
+                    rtx_bytes[s_rank],
+                )?;
+                if s_policy.bytes < single_need {
+                    anyhow::bail!(
+                        "muse_glimmer: explicit GPU_GRAPH_RESERVE ({:.1} MiB on rank {s_rank}) is below \
+                         the {} MiB required for single-graph decode (and {need_mib} MiB for \
+                         {bucket_rungs}-rung bucketed decode graphs); raise GPU_GRAPH_RESERVE, unset \
+                         it for the calibrated default, or set DECODE_GRAPHS=off",
+                        s_policy.bytes as f64 / MIB as f64,
+                        single_need.div_ceil(MIB),
+                    );
+                }
+            }
+            let note = format!(
+                "DECODE_GRAPH_BUCKETS=auto dropped to single-graph decode: explicit GPU_GRAPH_RESERVE \
+                 ({got_mib:.1} MiB on rank {rank}) is below the {need_mib} MiB required for \
+                 {bucket_rungs}-rung bucketed graphs."
+            );
+            bucketed = false;
+            policies = single_policies;
+            fallback_note = Some(note);
+        }
+    } else {
+        for (rank, (policy, _)) in policies.iter().enumerate() {
+            if !policy.is_user_total() || policy.bytes == 0 {
+                continue;
+            }
+            let single_need = min_graph_reserve_bytes(
+                world,
+                layers,
+                false,
+                decode_rows,
+                is_fitq,
+                rtx_bytes[rank],
+            )?;
+            if policy.bytes < single_need {
+                anyhow::bail!(
+                    "muse_glimmer: explicit GPU_GRAPH_RESERVE ({:.1} MiB on rank {rank}) is below \
+                     the {} MiB required for single-graph decode; raise GPU_GRAPH_RESERVE, unset it \
+                     for the calibrated default, or set DECODE_GRAPHS=off",
+                    policy.bytes as f64 / MIB as f64,
+                    single_need.div_ceil(MIB),
+                );
+            }
+        }
+    }
+
+    Ok(ResolvedGraphPlan {
+        bucketed,
+        rungs: decode_graph_rungs(decode_rows, bucketed),
+        policies,
+        fallback_note,
+    })
+}
+
+/// Resolve bucket mode and per-rank graph reserves jointly from the process environment.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_graph_plan(
+    requested_buckets: BucketsMode,
+    world: usize,
+    layers: usize,
+    decode_graphs: bool,
+    decode_rows: usize,
+    is_fitq: bool,
+    rtx_bytes: &[u64],
+) -> Result<ResolvedGraphPlan> {
+    let text = graph_reserve::read_env("GPU_GRAPH_RESERVE")?;
+    let extra = graph_reserve::read_env("GPU_GRAPH_RESERVE_EXTRA")?;
+    let cap = graph_reserve::read_env("GPU_GRAPH_RESERVE_EXTRA_CAP")?;
+    resolve_graph_plan_with(
+        text.as_deref(),
+        extra.as_deref(),
+        cap.as_deref(),
+        requested_buckets,
+        world,
+        layers,
+        decode_graphs,
+        decode_rows,
+        is_fitq,
+        rtx_bytes,
+    )
+}
+
 pub struct Admission {
     pub plan: p::ResolvedPlan,
     pub graph_policies: Vec<graph_reserve::Resolved>,
+    pub decode_graph_buckets: bool,
+    pub decode_graph_rungs: Vec<usize>,
+    pub graph_fallback_note: Option<String>,
     pub fitq_prefill: fitq_prefill::Policy,
+    pub fitq_decode: fitq_decode::Policy,
     pub dense_scratch: Vec<Option<ProjectionScratchLayout>>,
     pub drafter: Option<GlimmerDrafter>,
+    pub workspace: RankWorkspace,
     pub kv: KvLayout,
     pub slots: u64,
     pub marks: u64,
@@ -39,61 +545,44 @@ pub struct Admission {
     pub encoder: EncoderPlacement,
 }
 
-/// Resolve Muse-Glimmer's per-rank decode-graph reserve policy, shared by `cuteafd plan`,
-/// live startup admission, and the graph-reserve envelope coverage tests.
-pub fn graph_policy(
-    world: usize,
-    rank: usize,
-    num_layers: usize,
-    rtx_bytes: u64,
-    decode_graphs: bool,
-    decode_graph_buckets: BucketsMode,
-) -> Result<graph_reserve::Resolved> {
-    if !decode_graphs {
-        return Ok(graph_reserve::disabled(rank));
+fn dense_geometries(
+    dense: &[DenseProjectionStaging],
+) -> std::collections::BTreeSet<(usize, usize, usize)> {
+    use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
+    let mut geometries = std::collections::BTreeSet::new();
+    for d in dense {
+        let [n, k] = d.local_shape;
+        let side = if d.side == TrellisSide::Input { 2 } else { 1 };
+        geometries.insert((k, n, side));
     }
-    ensure!(
-        decode_graph_buckets != BucketsMode::On,
-        "Glimmer uses a single masked row width and has no bucketed graph twins"
-    );
-    if world == 1 {
-        // SM120 BF16 D64 census (2026-12-21, #1073): one 888-node
-        // whole graph, zero visible driver growth through 46 replays.
-        // The shared tail covers the bank's one-chunk bootstrap.
-        Ok(graph_reserve::current(
-            rank,
-            false,
-            0,
-            graph_reserve::GRAPH_CHUNK,
-        )?)
-    } else if world == 2 {
-        // Provisional TP2 envelope until segmented captures are measured.
-        let count = 2 * num_layers as u64 + 1;
-        let arch = placement::ArchContext::coordinator(rtx_bytes, None);
-        Ok(graph_reserve::current_envelope_bytes(
-            rank,
-            count * arch.graph_executable_bytes,
-        )?)
-    } else {
-        Ok(graph_reserve::current_envelope(
-            graph_reserve::GraphFamily::MuseGlimmer,
-            world,
-            rank,
-        )?)
-    }
+    geometries
 }
 
-/// Resolve Muse-Glimmer's dense FITQ2-K6 prefill policy from `EXL3_PREFILL`.
-/// On FITQ2-K6 checkpoints, `auto` (and explicit `int8` / `core:int8`) resolves to
-/// `Policy::Int8` (fused H128+INT8 prefill while decode and verify remain exact A16);
-/// explicit `exact` (or `core:exact`) stays on exact A16. BF16 checkpoints stay on
-/// `Policy::Exact` under `auto` and `exact` and refuse `int8` / `core:int8`.
-/// Launches with `DECODE_ROWS > 128` stay on `Policy::Exact` under `auto` and refuse
-/// explicit `int8` / `core:int8` via [`fitq_prefill::Request::for_decode_rows`].
+/// Resolve Muse-Glimmer's dense FITQ2-K6 prefill policy from `EXL3_PREFILL` without a manifest
+/// (offline planning / `--check-headers`). On FITQ2-K6, `auto` resolves to `Policy::Int8`
+/// (refusing packages lacking Glimmer A8 prefill programs with no 16-bit fallback); explicit
+/// `exact` / `core:exact` stays A16.
 pub fn fitq_prefill_policy(
     source: &Checkpoint,
     request: fitq_prefill::Request,
     decode_rows: u32,
+) -> Result<fitq_prefill::Policy> {
+    fitq_prefill_policy_with_manifest(source, request, decode_rows, None, None, 4096)
+}
+
+/// Resolve Muse-Glimmer's dense FITQ2-K6 prefill policy from `EXL3_PREFILL` against an optional
+/// loaded manifest:
+/// - On FITQ2-K6: `auto` selects `Policy::Int8` when the package carries all Glimmer `a8_program`
+///   entries (or when `manifest` is `None`), else `Policy::Exact`; explicit `int8`/`core:int8`
+///   fails closed if absent; `exact` stays A16. Malformed entries always fail closed.
+/// - On BF16 checkpoints: `auto` and `exact` select `Policy::Exact`; `int8`/`core:int8` fails closed.
+pub fn fitq_prefill_policy_with_manifest(
+    source: &Checkpoint,
+    request: fitq_prefill::Request,
+    decode_rows: u32,
+    dense: Option<&[DenseProjectionStaging]>,
+    manifest: Option<&serde_json::Value>,
+    capacity: usize,
 ) -> Result<fitq_prefill::Policy> {
     let codebook = fitq_prefill::declared_codebook(&source.config);
     request.check_checkpoint(&source.snapshot, ID, codebook)?;
@@ -107,24 +596,170 @@ pub fn fitq_prefill_policy(
         );
         return Ok(fitq_prefill::Policy::Exact);
     }
-    Ok(request.fitq_core())
+    if request.core() == fitq_prefill::Request::Exact {
+        return Ok(fitq_prefill::Policy::Exact);
+    }
+    let ships_a8 = match (manifest, dense) {
+        (Some(manifest), Some(dense)) if !dense.is_empty() => {
+            let geometries = dense_geometries(dense);
+            let mut present = 0usize;
+            for &(k, n, side) in &geometries {
+                if cuteafd_ffi::dense_trellis::validate_package_a8(
+                    manifest,
+                    k,
+                    n,
+                    side,
+                    6,
+                    "fitq_q4k6",
+                    capacity,
+                )?
+                .is_some()
+                {
+                    present += 1;
+                }
+            }
+            ensure!(
+                present == 0 || present == geometries.len(),
+                "Muse-Glimmer FITQ2-K6 manifest ships partial A8 prefill programs ({present}/{})",
+                geometries.len()
+            );
+            present == geometries.len()
+        }
+        _ => true,
+    };
+    ensure!(
+        ships_a8,
+        "int8 prefill: the package has no FITQ A8 prefill programs for Muse-Glimmer; \
+         use placement inputs exported with the A8 ABI or set EXL3_PREFILL=exact"
+    );
+    Ok(fitq_prefill::Policy::Int8)
 }
 
-/// Exact FITQ2-K6 dense projection scratch layout for one rank under `policy`.
+/// Adjust requested `DECODE_GRAPH_BUCKETS` for Wave 117 `#1111` prequant INT8 decode
+/// (`trellis_input_fitq_a8_decode` + `trellis_linear_fitq_a8_decode_prequant`), which has no
+/// `*_live` twins on SparkInfer `36ae6875`:
+/// - `exact` decode leaves `requested` untouched.
+/// - `int8` decode with `BucketsMode::On` fails closed cleanly.
+/// - `int8` decode with `BucketsMode::Auto` drops to `BucketsMode::Off` with an explicit note.
+pub fn buckets_for_fitq_decode(
+    requested: BucketsMode,
+    decode: fitq_decode::Policy,
+) -> Result<(BucketsMode, Option<String>)> {
+    if !decode.is_int8() {
+        return Ok((requested, None));
+    }
+    match requested {
+        BucketsMode::Off => Ok((BucketsMode::Off, None)),
+        BucketsMode::Auto => Ok((
+            BucketsMode::Off,
+            Some(
+                "EXL3_DECODE=int8 uses #1111 prequant input+core kernels without *_live twins; \
+                 keeping single fixed-width decode graph"
+                    .into(),
+            ),
+        )),
+        BucketsMode::On => anyhow::bail!(
+            "muse_glimmer: DECODE_GRAPH_BUCKETS=on is incompatible with EXL3_DECODE=int8 \
+             (#1111 prequant INT8 decode has no *_live twins on SparkInfer 36ae6875); \
+             set DECODE_GRAPH_BUCKETS=off/auto or EXL3_DECODE=exact"
+        ),
+    }
+}
+
+/// Resolve Muse-Glimmer's dense FITQ2-K6 decode policy from `EXL3_DECODE` without a manifest
+/// (offline planning / `--check-headers`, assuming exported Glimmer A8 decode programs exist).
+pub fn fitq_decode_policy(
+    source: &Checkpoint,
+    request: fitq_decode::Request,
+    decode_rows: u32,
+) -> Result<fitq_decode::Policy> {
+    fitq_decode_policy_with_manifest(source, request, decode_rows, None, None)
+}
+
+/// Resolve Muse-Glimmer's dense FITQ2-K6 decode policy from `EXL3_DECODE` against an optional
+/// loaded manifest (`EXL3_DECODE=auto` resolves to `exact` on Muse-Glimmer; opt-in `int8` /
+/// `core:int8` fails closed on BF16 checkpoints, `DECODE_ROWS > 128`, or packages lacking
+/// Glimmer `#1111` `a8_decode_input` + `a8_decode_program` entries; malformed entries always
+/// fail closed).
+pub fn fitq_decode_policy_with_manifest(
+    source: &Checkpoint,
+    request: fitq_decode::Request,
+    decode_rows: u32,
+    dense: Option<&[DenseProjectionStaging]>,
+    manifest: Option<&serde_json::Value>,
+) -> Result<fitq_decode::Policy> {
+    let codebook = fitq_prefill::declared_codebook(&source.config);
+    request.check_checkpoint(&source.snapshot, ID, codebook)?;
+    let decode = request.opt_in();
+    decode.check_dense_rows(decode_rows as usize)?;
+    if decode.core == fitq_decode::Policy::Exact {
+        return Ok(fitq_decode::Policy::Exact);
+    }
+    let is_fitq = source.view.as_ref().is_some_and(|v| v.fitq2().is_some());
+    ensure!(
+        is_fitq,
+        "EXL3_DECODE={request} requires a Muse-Glimmer FITQ2-K6 checkpoint; \
+         set EXL3_DECODE to exact to decode at 16 bits"
+    );
+    let ships_a8_decode = match (manifest, dense) {
+        (Some(manifest), Some(dense)) if !dense.is_empty() => {
+            let geometries = dense_geometries(dense);
+            let mut present = 0usize;
+            for &(k, n, side) in &geometries {
+                if cuteafd_ffi::dense_trellis::validate_package_a8_decode_striped(
+                    manifest,
+                    k,
+                    n,
+                    side,
+                    6,
+                    "fitq_q4k6",
+                    decode_rows as usize,
+                )?
+                .is_some()
+                {
+                    present += 1;
+                }
+            }
+            ensure!(
+                present == 0 || present == geometries.len(),
+                "Muse-Glimmer FITQ2-K6 manifest ships partial A8 decode programs ({present}/{})",
+                geometries.len()
+            );
+            present == geometries.len()
+        }
+        _ => true,
+    };
+    ensure!(
+        ships_a8_decode,
+        "int8 decode: the package has no FITQ A8 decode programs for Muse-Glimmer; \
+         rebuild with CUTEAFD_FITQ_A8_DECODE including glimmer or set EXL3_DECODE=exact"
+    );
+    Ok(fitq_decode::Policy::Int8)
+}
+
+/// Offline owner output width of Glimmer's shared `#1111` `trellis_input_k*_fitq_q4k6_a8_decode`
+/// program (widest `N` across `GLIMMER_SHAPES` of input width `k`: `19968` for `K=6656`).
+const fn glimmer_a8_decode_owner(k: usize, n: usize) -> usize {
+    if k == 6656 && n < 19968 {
+        19968
+    } else {
+        n
+    }
+}
+
+/// Exact FITQ2-K6 dense projection scratch layout for one rank under `(prefill_policy, decode_policy)`.
 /// When `manifest` is supplied, validates `fitq_abi == 1`, all required exact
-/// `fitq_q4k6` programs (including `k_order == "fitq2"`), and (under `Policy::Int8`) all
-/// required `a8_program` entries.
-///
-/// Under `Policy::Int8`, prefill runs fused A8 (`a8` + `accumulator` at `capacity`) while
-/// decode/verify/prewarm stay on the exact A16 chain (`rotated` + `partial` at `decode_width`).
+/// `fitq_q4k6` programs (including `k_order == "fitq2"`), all required `a8_program` entries
+/// under `prefill_policy.dense()`, and all required `#1111` `a8_decode_input` + `a8_decode_program`
+/// entries under `decode_policy.is_int8()`.
 pub fn dense_scratch_layout(
     dense: &[DenseProjectionStaging],
     decode_width: usize,
     capacity: usize,
-    policy: fitq_prefill::Policy,
+    prefill_policy: fitq_prefill::Policy,
+    decode_policy: fitq_decode::Policy,
     manifest: Option<&serde_json::Value>,
 ) -> Result<Option<ProjectionScratchLayout>> {
-    use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
     if dense.is_empty() {
         return Ok(None);
     }
@@ -132,15 +767,17 @@ pub fn dense_scratch_layout(
         (1..=capacity).contains(&decode_width) && capacity <= 4096,
         "invalid Muse-Glimmer FITQ scratch row geometry (decode_width={decode_width}, capacity={capacity})"
     );
+    if decode_policy.is_int8() {
+        ensure!(
+            decode_width <= cuteafd_ffi::dense_trellis::FITQ_A8_DECODE_STRIPED_MAX_ROWS,
+            "EXL3_DECODE=int8 requires decode_width <= {}, got {decode_width}",
+            cuteafd_ffi::dense_trellis::FITQ_A8_DECODE_STRIPED_MAX_ROWS
+        );
+    }
     if let Some(manifest) = manifest {
         cuteafd_ffi::dense_trellis::validate_fitq_abi(manifest)?;
     }
-    let mut geometries = std::collections::BTreeSet::new();
-    for d in dense {
-        let [n, k] = d.local_shape;
-        let side = if d.side == TrellisSide::Input { 2 } else { 1 };
-        geometries.insert((k, n, side));
-    }
+    let geometries = dense_geometries(dense);
     let mut scratch: Option<ProjectionScratchLayout> = None;
     for (k, n, side) in geometries {
         if let Some(manifest) = manifest {
@@ -166,8 +803,8 @@ pub fn dense_scratch_layout(
                 )
             })?;
         }
-        let layout = if policy.dense() {
-            let a8_bytes = if let Some(manifest) = manifest {
+        let a8_bytes = if prefill_policy.dense() {
+            Some(if let Some(manifest) = manifest {
                 let bundle = cuteafd_ffi::dense_trellis::validate_package_a8(
                     manifest,
                     k,
@@ -190,8 +827,41 @@ pub fn dense_scratch_layout(
                     FITQ_A8_COMPILED_ROWS.max(capacity),
                     k,
                 )?
-            };
-            ProjectionScratchLayout::for_a8_prefill_exact_decode(
+            })
+        } else {
+            None
+        };
+        let a8_decode_bytes = if decode_policy.is_int8() {
+            Some(if let Some(manifest) = manifest {
+                let bundle = cuteafd_ffi::dense_trellis::validate_package_a8_decode_striped(
+                    manifest,
+                    k,
+                    n,
+                    side,
+                    6,
+                    "fitq_q4k6",
+                    decode_width,
+                )?
+                .with_context(|| {
+                    format!(
+                        "int8 decode: the package has no FITQ A8 decode program for \
+                         Muse-Glimmer (fitq_q4k6 K{k} N{n} side {side}); rebuild with \
+                         Muse-Glimmer A8 decode exports or set EXL3_DECODE=exact"
+                    )
+                })?;
+                bundle.scratch
+            } else {
+                cuteafd_ffi::dense_trellis::fitq_a8_decode_scratch_bytes(
+                    FITQ_A8_DECODE_COMPILED_ROWS,
+                    k,
+                    glimmer_a8_decode_owner(k, n),
+                )?
+            })
+        } else {
+            None
+        };
+        let layout = match (a8_bytes, a8_decode_bytes) {
+            (Some(a8), Some(a8d)) => ProjectionScratchLayout::for_a8_prefill_a8_decode(
                 k,
                 n,
                 decode_width,
@@ -199,10 +869,26 @@ pub fn dense_scratch_layout(
                 false,
                 "fitq_q4k6",
                 6,
-                a8_bytes,
-            )?
-        } else {
-            ProjectionScratchLayout::for_exact_core(k, n, capacity, false, "fitq_q4k6", 6)?
+                a8,
+                a8d,
+            )?,
+            (Some(a8), None) => ProjectionScratchLayout::for_a8_prefill_exact_decode(
+                k,
+                n,
+                decode_width,
+                capacity,
+                false,
+                "fitq_q4k6",
+                6,
+                a8,
+            )?,
+            (None, Some(a8d)) => {
+                ProjectionScratchLayout::for_exact_core(k, n, capacity, false, "fitq_q4k6", 6)?
+                    .with_a8_decode(a8d)?
+            }
+            (None, None) => {
+                ProjectionScratchLayout::for_exact_core(k, n, capacity, false, "fitq_q4k6", 6)?
+            }
         };
         if let Some(s) = &mut scratch {
             s.merge(&layout)?;
@@ -211,6 +897,51 @@ pub fn dense_scratch_layout(
         }
     }
     Ok(scratch)
+}
+
+fn validate_dense_live_manifest(
+    manifest: &serde_json::Value,
+    dense: &[DenseProjectionStaging],
+    decode_policy: fitq_decode::Policy,
+) -> Result<()> {
+    ensure!(
+        !decode_policy.is_int8(),
+        "muse_glimmer: DECODE_GRAPH_BUCKETS=on is incompatible with EXL3_DECODE=int8 \
+         (#1111 prequant INT8 decode has no *_live twins on SparkInfer 36ae6875); \
+         set DECODE_GRAPH_BUCKETS=off/auto or EXL3_DECODE=exact"
+    );
+    let entries = manifest["programs"]
+        .as_array()
+        .context("Glimmer manifest missing programs array")?;
+    let has_live = |name: &str| {
+        let live_name = cuteafd_ffi::live_program_name(name);
+        entries.iter().any(|entry| {
+            entry["name"].as_str() == Some(live_name.as_str())
+                && entry["geometry"]["live_rows"].as_bool() == Some(true)
+        })
+    };
+    for (k, n, side) in dense_geometries(dense) {
+        let policy = cuteafd_ffi::dense_trellis::DenseTrellisPolicy::from_geometry_metadata(
+            &manifest["families"]["dense_trellis_k6"],
+            k,
+            n,
+            side,
+            6,
+            "fitq_q4k6",
+        )?;
+        for base in [
+            policy.native_input.as_str(),
+            policy.native.as_str(),
+            policy.output_program.as_str(),
+        ] {
+            ensure!(
+                has_live(base),
+                "Muse-Glimmer DECODE_GRAPH_BUCKETS=on requires {} in manifest",
+                cuteafd_ffi::live_program_name(base)
+            );
+        }
+    }
+    Ok(())
 }
 
 struct Prepared(p::Contract);
@@ -307,24 +1038,71 @@ pub fn solve_with_sms(
         slots <= rows,
         "Glimmer needs at least one decode row per active sequence"
     );
-    let fitq_prefill = fitq_prefill_policy(source, opts.fitq_prefill, opts.decode_rows)?;
-    let needs_manifest = source.view.as_ref().is_some_and(|v| v.fitq2().is_some())
-        || opts.glimmer_drafter_snapshot.is_some();
-    let manifest_json = if needs_manifest {
-        opts.workspace_manifest
-            .as_deref()
-            .map(|path| -> Result<serde_json::Value> {
-                let bytes = std::fs::read(path).with_context(|| {
-                    format!("read Glimmer workspace manifest {}", path.display())
-                })?;
-                serde_json::from_slice(&bytes).with_context(|| {
-                    format!("parse Glimmer workspace manifest {}", path.display())
-                })
+    let manifest_json = opts
+        .workspace_manifest
+        .as_deref()
+        .map(|path| -> Result<serde_json::Value> {
+            let bytes = std::fs::read(path).with_context(|| {
+                format!("read Glimmer workspace manifest {}", path.display())
+            })?;
+            serde_json::from_slice(&bytes).with_context(|| {
+                format!("parse Glimmer workspace manifest {}", path.display())
             })
-            .transpose()?
+        })
+        .transpose()?;
+    let kv = KvLayout::new(&cfg, world, opts.glimmer_kv, rows)?;
+    let workspace = RankWorkspace::new(
+        &cfg,
+        &kv,
+        world,
+        rows as usize,
+        capacity as usize,
+        slots as usize,
+        context.maximum as usize,
+    )?;
+    let is_fitq = source.view.as_ref().is_some_and(|v| v.fitq2().is_some());
+    let weight_layouts = (0..world)
+        .map(|rank| WeightLayout::new(source, &cfg, rank, world))
+        .collect::<Result<Vec<_>>>()?;
+    let fitq_manifest = if is_fitq {
+        manifest_json.as_ref()
     } else {
         None
     };
+    let fitq_dense = is_fitq.then_some(weight_layouts[0].dense.as_slice());
+    let fitq_prefill = fitq_prefill_policy_with_manifest(
+        source,
+        opts.fitq_prefill,
+        opts.decode_rows,
+        fitq_dense,
+        fitq_manifest,
+        capacity as usize,
+    )?;
+    let fitq_decode = fitq_decode_policy_with_manifest(
+        source,
+        opts.fitq_decode,
+        opts.decode_rows,
+        fitq_dense,
+        fitq_manifest,
+    )?;
+    let (effective_buckets, decode_bucket_note) =
+        buckets_for_fitq_decode(opts.decode_graph_buckets, fitq_decode)?;
+    let graph_plan = resolve_graph_plan(
+        effective_buckets,
+        world,
+        cfg.num_hidden_layers,
+        opts.decode_graphs,
+        rows as usize,
+        is_fitq,
+        &opts.rtx_bytes,
+    )?;
+    let decode_graph_buckets = graph_plan.bucketed;
+    let decode_graph_rungs = graph_plan.rungs;
+    let graph_fallback_note = graph_plan.fallback_note.or(decode_bucket_note);
+    if let Some(manifest) = manifest_json.as_ref() {
+        let names = AttentionProgramNames::for_config(world, opts.glimmer_kv, kv.ring.rows)?;
+        names.validate_manifest(manifest, decode_graph_buckets)?;
+    }
     let drafter = match opts.glimmer_drafter_snapshot.as_deref() {
         Some(snapshot) => {
             let draft_kv = opts.windowed_draft_format();
@@ -350,7 +1128,11 @@ pub fn solve_with_sms(
         }
         None => None,
     };
-    let kv = KvLayout::new(&cfg, world, opts.glimmer_kv, rows)?;
+    if decode_graph_buckets {
+        if let (Some(manifest), Some(dense)) = (fitq_manifest, fitq_dense) {
+            validate_dense_live_manifest(manifest, dense, fitq_decode)?;
+        }
+    }
     let rank_geometry = &kv.geometry.ranks[0];
     let page = rank_geometry.persistent_unit_bytes;
     let host = HostCacheGeometry {
@@ -466,9 +1248,8 @@ pub fn solve_with_sms(
     let mut mount = MountLoad::default();
     let mut transient = 0;
     let life = p::Lifetime::RESIDENT;
-    for rank in 0..world {
+    for (rank, weights) in weight_layouts.iter().enumerate() {
         let gpu = p::Location::coordinator(rank as u8);
-        let weights = WeightLayout::new(source, &cfg, rank, world)?;
         components.extend(p::weight_arena_components(
             &weights.arena,
             gpu,
@@ -559,28 +1340,101 @@ pub fn solve_with_sms(
             Category::Prefix,
             "device prefix marks",
         );
-        // Only the append ring and vocabulary head stay decode-sized.
+        // Only the append ring, split-K attention scratch, and vocabulary head stay decode-sized.
         let h = cfg.hidden_size as u64;
-        let ffn = 2 * cfg.intermediate_size;
-        let qkv = (3 * cfg.num_attention_heads + 2 * cfg.num_key_value_heads) * cfg.head_dim;
+        add("lane", workspace.lane_bytes as u64, Category::Workspace, "target lane");
         add(
-            "lane",
-            2 * capacity * (3 * h + (ffn.max(qkv) / world) as u64),
+            "attn-scratch",
+            workspace.attn_scratch_bytes as u64,
             Category::Workspace,
-            "target lane",
+            "attention split-K scratch",
+        );
+        add(
+            "kv-step",
+            workspace.kv_step_bytes as u64,
+            Category::Workspace,
+            "sliding step KV records",
+        );
+        add(
+            "rope-cos",
+            workspace.rope_cos_bytes as u64,
+            Category::Workspace,
+            "step rotary cos/sin",
+        );
+        add(
+            "rope-sin",
+            workspace.rope_sin_bytes as u64,
+            Category::Workspace,
+            "step rotary cos/sin",
         );
         add(
             "metadata",
-            24 * capacity,
+            workspace.metadata_bytes as u64,
             Category::Workspace,
             "row descriptors",
         );
         add(
+            "positions",
+            workspace.positions_bytes as u64,
+            Category::Workspace,
+            "step positions",
+        );
+        add(
+            "full-slots",
+            workspace.full_slots_bytes as u64,
+            Category::Workspace,
+            "full KV write slots",
+        );
+        add(
+            "ring-slots",
+            workspace.ring_slots_bytes as u64,
+            Category::Workspace,
+            "sliding ring write slots",
+        );
+        add(
+            "step-slots",
+            workspace.step_slots_bytes as u64,
+            Category::Workspace,
+            "sliding step slots",
+        );
+        add(
+            "seq-first",
+            workspace.seq_first_bytes as u64,
+            Category::Workspace,
+            "sequence start rows",
+        );
+        add(
             "pages",
-            4 * slots * context.maximum.div_ceil(PAGE_ROWS),
+            workspace.pages_bytes as u64,
             Category::Workspace,
             "full KV page table",
         );
+        add(
+            "step-header",
+            workspace.step_header_bytes as u64,
+            Category::Workspace,
+            "decode live-rows header",
+        );
+        if let Some(bms) = workspace.bms {
+            add(
+                "bms-launch-rows",
+                bms.launch_rows_bytes as u64,
+                Category::Workspace,
+                cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER,
+            );
+            add(
+                "bms-seal-list",
+                bms.seal_banks.bytes()?,
+                Category::Workspace,
+                cuteafd_core::KV_BMS_SEAL_LIST_OWNER,
+            );
+            add(
+                "bms-staging-slots",
+                bms.staging_slots_bytes as u64,
+                Category::Workspace,
+                "bms staging slots",
+            );
+        }
         if rank == 0 {
             add(
                 "logits",
@@ -608,7 +1462,8 @@ pub fn solve_with_sms(
             rows as usize,
             capacity as usize,
             fitq_prefill,
-            manifest_json.as_ref(),
+            fitq_decode,
+            fitq_manifest,
         )?;
         if let Some(layout) = &scratch {
             for (name, bytes) in layout.storage()?.owners {
@@ -623,10 +1478,18 @@ pub fn solve_with_sms(
         dense_scratch.push(scratch);
         // Rank::new reserves a pinned upload per stable destination before
         // serving. Media shares the dead normalization plane on the GPU.
-        for (name, bytes) in [
-            ("metadata", 24 * capacity),
-            ("pages", 4 * slots * context.maximum.div_ceil(PAGE_ROWS)),
-            ("media", 2 * capacity * h),
+        for (name, bytes, group) in [
+            ("metadata", workspace.metadata_bytes as u64, "ordered text uploads"),
+            ("media", workspace.media_upload_bytes as u64, "ordered text uploads"),
+            ("rope-cos", workspace.rope_cos_bytes as u64, "ordered text uploads"),
+            ("rope-sin", workspace.rope_sin_bytes as u64, "ordered text uploads"),
+            ("positions", workspace.positions_bytes as u64, "ordered text uploads"),
+            ("full-slots", workspace.full_slots_bytes as u64, "ordered text uploads"),
+            ("ring-slots", workspace.ring_slots_bytes as u64, "ordered text uploads"),
+            ("step-slots", workspace.step_slots_bytes as u64, "ordered text uploads"),
+            ("seq-first", workspace.seq_first_bytes as u64, "ordered text uploads"),
+            ("pages", workspace.pages_bytes as u64, "ordered text uploads"),
+            ("step-header", workspace.step_header_bytes as u64, "ordered text uploads"),
         ] {
             allocations.push(p::Allocation::buffer(
                 format!("glimmer.r{rank}.upload.{name}"),
@@ -634,17 +1497,26 @@ pub fn solve_with_sms(
                 bytes,
                 life,
                 Category::Staging,
-                "ordered text uploads",
+                group,
             ));
         }
-        let policy = graph_policy(
-            world,
-            rank,
-            cfg.num_hidden_layers,
-            opts.rtx_bytes[rank],
-            opts.decode_graphs,
-            opts.decode_graph_buckets,
-        )?;
+        if let Some(bms) = workspace.bms {
+            for (name, bytes) in [
+                ("bms-prefill-seals", bms.seal_banks.prefill_bytes),
+                ("bms-commit-seals", bms.seal_banks.commit_bytes),
+                ("bms-staging-slots", bms.staging_slots_bytes as u64),
+            ] {
+                allocations.push(p::Allocation::buffer(
+                    format!("glimmer.r{rank}.upload.{name}"),
+                    p::Location::PINNED,
+                    bytes,
+                    life,
+                    Category::Staging,
+                    cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER,
+                ));
+            }
+        }
+        let (policy, assumed) = graph_plan.policies[rank];
         if policy.bytes > 0 {
             allowances.push(p::Allowance {
                 location: gpu,
@@ -654,7 +1526,7 @@ pub fn solve_with_sms(
                     last: p::Phase::Growth,
                 },
                 source: graph_reserve::source(&format!("glimmer.graphs.{rank}")),
-                assumed: world == 2 && !policy.is_user_total(),
+                assumed,
             });
         }
         graph_policies.push(policy);
@@ -800,9 +1672,14 @@ pub fn solve_with_sms(
     Ok(Admission {
         plan,
         graph_policies,
+        decode_graph_buckets,
+        decode_graph_rungs,
+        graph_fallback_note,
         fitq_prefill,
+        fitq_decode,
         dense_scratch,
         drafter,
+        workspace,
         kv,
         slots,
         marks,
@@ -916,6 +1793,9 @@ pub(super) fn layout(
         extent,
         "Offline SM120 module and graph forecasts require reconciliation against startup measurements.".into(),
     ];
+    if let Some(note) = admitted.graph_fallback_note {
+        notes.push(note);
+    }
     if let Some(drafter) = &admitted.drafter {
         notes.push(format!(
             "Glimmer DFlash-2 drafter: {:?}, TP{}, block {}, {} draft sequences, {} KV ring.",
