@@ -52,7 +52,9 @@ pub fn fitq_a8_scratch_bytes(max_rows: usize, input: usize) -> Result<usize> {
         .ok_or(DenseTrellisError::Invalid("FITQ A8 scratch overflow"))
 }
 
-const A8_DECODE_CORE: &[&str] = &["rotated_inputs", "payload", "input_block_scales", "scratch", "output"];
+/// The INT8 decode input step (rotate and quantize in one launch) and the core on its scratch.
+const A8_DECODE_INPUT: &[&str] = &["x", "suh", "scratch"];
+const A8_DECODE_CORE: &[&str] = &["payload", "scratch", "output"];
 /// The row cap of the FITQ INT8 decode kernel (`_fitq_a8_decode.A8D_MAX_ROWS`).
 pub const FITQ_A8_DECODE_MAX_ROWS: usize = 64;
 
@@ -1813,7 +1815,7 @@ mod tests {
             json!({"features": n, "output_dtype": "bf16", "max_rows": 4096}));
         let policy = DenseTrellisPolicy { shape: "x".into(), input: k, output: n, side: 1, bits: 6,
             codebook: "mul1".into(), native: "core".into(), native_input: "in".into(), output_program: "out".into(),
-            fused_program: None, fused_f32_program: None, a8_program: None, a8_decode_program: None };
+            fused_program: None, fused_f32_program: None, a8_program: None, a8_decode: None };
         let exact = || vec![input("in"), core("core", 4096), output("out"), core("core_live", 64), output("out_live")];
         for with_input in [false, true] {
             let mut entries = exact();
@@ -1856,7 +1858,7 @@ mod tests {
         ];
         let policy = DenseTrellisPolicy { shape: "x".into(), input: k, output: n, side: 1, bits: 6,
             codebook: "fitq_q4k6".into(), native: "core".into(), native_input: "in".into(), output_program: "out".into(),
-            fused_program: None, fused_f32_program: None, a8_program: None, a8_decode_program: None };
+            fused_program: None, fused_f32_program: None, a8_program: None, a8_decode: None };
         fixture.register_programs(&library, &entries).unwrap();
         let programs = library.programs().unwrap().with_manifest_value(json!({"programs": entries})).unwrap();
         let d = DenseTrellisDispatch::load(&programs, policy, 128, TrellisDType::Bf16).unwrap();
@@ -1918,7 +1920,7 @@ mod tests {
                 "ctas_per_sm": 4, "exact_row_cap": cap, "decode_route_thresholds": []}), live)});
         let policy = DenseTrellisPolicy { shape: "x".into(), input: k, output: n, side, bits: 8,
             codebook: "mul1".into(), native: "core".into(), native_input: "in".into(), output_program: "out".into(),
-            fused_program: Some("fused".into()), fused_f32_program: None, a8_program: None, a8_decode_program: None };
+            fused_program: Some("fused".into()), fused_f32_program: None, a8_program: None, a8_decode: None };
         let load = |entries: Vec<serde_json::Value>, test: &dyn Fn(Result<DenseTrellisDispatch<'_>>)| {
             fixture.register_programs(&library, &entries).unwrap();
             let programs = library.programs().unwrap().with_manifest_value(json!({"programs": entries})).unwrap();
@@ -2487,9 +2489,14 @@ pub struct DenseTrellisPolicy {
     /// The FITQ fused H128 + A8 (INT8 IMMA) prefill program, bound only on request
     /// ([`DenseTrellisDispatch::bind_a8`]).
     pub a8_program: Option<String>,
-    /// The FITQ INT8 decode core, bound only on request ([`DenseTrellisDispatch::bind_a8_decode`]).
-    pub a8_decode_program: Option<String>,
+    /// The FITQ INT8 decode core and the input step whose scratch it reads, bound only on request
+    /// ([`DenseTrellisDispatch::bind_a8_decode`]). Matrices of one input width name the same input step.
+    pub a8_decode: Option<A8DecodeNames>,
 }
+
+/// The two programs of an INT8 decode launch ([`DenseTrellisPolicy::a8_decode`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct A8DecodeNames { pub input: String, pub core: String }
 
 impl DenseTrellisPolicy {
     pub fn parse(value: &serde_json::Value) -> Result<Self> {
@@ -2509,7 +2516,11 @@ impl DenseTrellisPolicy {
             fused_program: opt_text("fused_program")?,
             fused_f32_program: opt_text("fused_f32_program")?,
             a8_program: opt_text("a8_program")?,
-            a8_decode_program: opt_text("a8_decode_program")? };
+            a8_decode: match (opt_text("a8_decode_input")?, opt_text("a8_decode_program")?) {
+                (Some(input), Some(core)) => Some(A8DecodeNames { input, core }),
+                (None, None) => None,
+                _ => return Err(DenseTrellisError::Invalid("FITQ INT8 decode needs its input step and its core")),
+            } };
         if !rotates_in_128(value) { return Err(DenseTrellisError::Invalid(ROTATION_REFUSED)); }
         policy.validate()?;
         Ok(policy)
@@ -2522,7 +2533,7 @@ impl DenseTrellisPolicy {
             || self.fused_program.as_deref().is_some_and(|n| n.is_empty() || self.bits != 8)
             || self.fused_f32_program.as_deref().is_some_and(|n| n.is_empty() || self.bits != 8 || self.side != 1)
             // The INT8 programs decode FITQ payloads only.
-            || [&self.a8_program, &self.a8_decode_program].into_iter().flatten()
+            || self.a8_program.iter().chain(self.a8_decode.iter().flat_map(|a| [&a.input, &a.core]))
                 .any(|n| n.is_empty() || !fitq_codebook(&self.codebook, self.bits)) {
             return Err(DenseTrellisError::Invalid("row-policy geometry/route/scratch"));
         }
@@ -2587,7 +2598,7 @@ impl DenseTrellisPolicy {
             input, output, side, bits, codebook: codebook.to_owned(),
         })?)?;
         if matches.next().is_some() || policy.fused_program.is_some() || policy.fused_f32_program.is_some()
-            || policy.a8_program.is_some() || policy.a8_decode_program.is_some() {
+            || policy.a8_program.is_some() || policy.a8_decode.is_some() {
             return Err(DenseTrellisError::Invalid("duplicate or fused static policy"));
         }
         for name in [&mut policy.native, &mut policy.native_input, &mut policy.output_program] {
@@ -2608,7 +2619,7 @@ impl DenseTrellisPolicy {
         for name in [&mut policy.fused_program,&mut policy.fused_f32_program].into_iter().flatten() {
             *name=format!("dense_trellis_k6_{name}");
         }
-        for name in [&mut policy.a8_program, &mut policy.a8_decode_program].into_iter().flatten() {
+        for name in policy.a8_program.iter_mut().chain(policy.a8_decode.iter_mut().flat_map(|a| [&mut a.input, &mut a.core])) {
             *name = format!("dense_trellis_k6_{name}");
         }
         Ok(policy)
@@ -2624,15 +2635,16 @@ impl DenseTrellisPolicy {
 pub struct DenseTrellisDispatch<'a> {
     native: DenseTrellis<'a>, policy: DenseTrellisPolicy,
     a8: Option<A8Route<'a>>,
-    /// The INT8 decode core in place of the exact one in every [`DispatchStep::Decode`] launch.
-    a8_decode: Option<A8Route<'a>>,
+    /// The INT8 decode programs in place of the exact ones in every [`DispatchStep::Decode`] launch.
+    a8_decode: Option<A8Decode<'a>>,
 }
 /// How a launch comes by its rotated rows ([`DenseTrellisDispatch::local_from`]).
 #[derive(Debug, Clone, Copy)]
 pub enum InputStep {
     /// It rotates its own input rows.
     Rotate,
-    /// The launch before it on this scratch rotated the same rows with the same signs and input program.
+    /// The launch before it on this scratch rotated the same rows with the same signs and input program
+    /// ([`DenseTrellisDispatch::input_program`]).
     Reuse,
 }
 /// Whether a dense-trellis launch is executing a decode/verify step or a prefill step.
@@ -2654,9 +2666,11 @@ pub struct DenseTrellisBuffers {
     pub a8: Buffer,
 }
 
-/// A bound FITQ INT8 program of one projection, prefill or decode, and its capacity scratch
+/// The bound FITQ INT8 prefill program of one projection and its capacity scratch
 /// (region offsets follow the compiled row capacity).
 struct A8Route<'a> { program: Program<'a>, max_rows: usize, scratch: usize }
+/// A projection's bound INT8 decode: the input step, the core, and what the pair needs.
+struct A8Decode<'a> { input: Program<'a>, core: Program<'a>, pair: A8DecodePair }
 
 /// Validate the A8 prefill record of a projection; returns its compiled row capacity. BF16 in, F32 out
 /// (the exact core's accumulator), whole-capacity scratch.
@@ -2684,29 +2698,52 @@ fn validate_a8_manifest(spec: &ProgramSpec, policy: &DenseTrellisPolicy) -> Resu
     Ok(rows)
 }
 
-/// Validate the INT8 decode record of a projection; returns its compiled row capacity. The exact core's rotated
-/// BF16 rows in and its F32 accumulator out, with a whole-capacity scratch in place of the partial.
-fn validate_a8_decode_manifest(spec: &ProgramSpec, policy: &DenseTrellisPolicy) -> Result<usize> {
-    let geom = &spec.geometry;
-    let rows = spec.capacity_rows as usize;
-    if !rotates_in_128(geom) { return Err(DenseTrellisError::Invalid(ROTATION_REFUSED)); }
+/// What an INT8 decode pair's records say ([`validate_a8_decode_manifests`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct A8DecodePair {
+    max_rows: usize,
+    /// The larger of the two programs' scratch.
+    scratch: usize,
+    /// The core's cross-CTA route uses arrival counters, which its input step resets for one launch: this core
+    /// always follows an input step of its own.
+    counter_owner: bool,
+}
+
+/// Validate the INT8 decode records of a projection: BF16 rows and signs into the scratch, the scratch into the exact
+/// core's F32 accumulator. The core reads the scratch at offsets that follow the input width and the row capacity, so
+/// both records must agree on them.
+fn validate_a8_decode_manifests(input: &ProgramSpec, core: &ProgramSpec, policy: &DenseTrellisPolicy) -> Result<A8DecodePair> {
+    const BAD: DenseTrellisError = DenseTrellisError::Invalid("FITQ INT8 decode manifest geometry/pointers/scratch");
+    let rows = core.capacity_rows as usize;
+    let number = |spec: &ProgramSpec, key: &str| spec.geometry[key].as_u64();
+    let common = |spec: &ProgramSpec, pointers: &[&str], output: usize| -> Result<Option<usize>> {
+        let geom = &spec.geometry;
+        if !rotates_in_128(geom) { return Err(DenseTrellisError::Invalid(ROTATION_REFUSED)); }
+        let scratch = fitq_a8_decode_scratch_bytes(rows, policy.input, output)?;
+        Ok((spec.capacity_rows as usize == rows
+            && spec.scalar_kinds.as_slice() == b"ii"
+            && spec.pointers.iter().map(String::as_str).eq(pointers.iter().copied())
+            && geom["activation_precision"].as_str() == Some("int8_k128")
+            && geom["codebook"].as_str() == Some(policy.codebook.as_str())
+            && [("input_features", policy.input), ("output_features", output), ("max_rows", rows), ("exact_row_cap", rows)]
+                .iter().all(|&(key, value)| number(spec, key) == Some(value as u64))
+            && spec.scratch.len() == 1 && spec.scratch.get("scratch").copied() == Some(scratch as u64))
+            .then_some(scratch))
+    };
+    let counter_owner = core.geometry["counter_owner"].as_bool().ok_or(BAD)?;
+    // The input step resets the counters of the matrix it is compiled for.
+    let owner = number(input, "output_features").and_then(|n| usize::try_from(n).ok()).ok_or(BAD)?;
     if !(1..=FITQ_A8_DECODE_MAX_ROWS).contains(&rows)
         || !fitq_codebook(&policy.codebook, policy.bits)
-        || spec.scalar_kinds.as_slice() != b"iii"
-        || spec.pointers.iter().map(String::as_str).ne(A8_DECODE_CORE.iter().copied())
-        || geom["activation_precision"].as_str() != Some("int8_k128")
-        || geom["input_dtype"].as_str() != Some("bf16")
-        || geom["codebook"].as_str() != Some(policy.codebook.as_str())
-        || [("abi_version", 1), ("input_features", policy.input), ("output_features", policy.output),
-            ("bits", policy.bits), ("sharded_side", policy.side), ("rotation_count", 1), ("max_rows", rows),
-            ("exact_row_cap", rows)]
-            .iter().any(|&(key, value)| geom[key].as_u64() != Some(value as u64))
-        || spec.scratch.len() != 1
-        || spec.scratch.get("scratch").copied()
-            != Some(fitq_a8_decode_scratch_bytes(rows, policy.input, policy.output)? as u64) {
-        return Err(DenseTrellisError::Invalid("FITQ INT8 decode manifest geometry/pointers/scratch"));
+        || core.geometry["prequant_input"].as_bool() != Some(true)
+        || core.geometry["input_dtype"].as_str() != Some("bf16")
+        || [("abi_version", 1), ("bits", policy.bits), ("sharded_side", policy.side), ("rotation_count", 1)]
+            .iter().any(|&(key, value)| number(core, key) != Some(value as u64))
+        || counter_owner && owner != policy.output {
+        return Err(BAD);
     }
-    Ok(rows)
+    let scratch = common(core, A8_DECODE_CORE, policy.output)?.zip(common(input, A8_DECODE_INPUT, owner)?).ok_or(BAD)?;
+    Ok(A8DecodePair { max_rows: rows, scratch: scratch.0.max(scratch.1), counter_owner })
 }
 
 /// The A8 prefill bundle of one FITQ projection for offline admission: kept apart from the
@@ -2734,21 +2771,21 @@ pub fn validate_package_a8(manifest: &serde_json::Value, input: usize, output: u
         scratch: fitq_a8_scratch_bytes(capacity_rows, policy.input)? }))
 }
 
-/// Offline admission view of a FITQ projection's INT8 decode core, or `None` when its row policy names none
+/// Offline admission view of a FITQ projection's INT8 decode programs, or `None` when its row policy names none
 /// (a package exported without `--fitq-a8-decode`).
 pub fn validate_package_a8_decode(manifest: &serde_json::Value, input: usize, output: usize, side: usize,
     bits: usize, codebook: &str, rows: usize) -> Result<Option<A8Bundle>> {
     let family = &manifest["families"]["dense_trellis_k6"];
     let policy = DenseTrellisPolicy::from_geometry_metadata(family, input, output, side, bits, codebook)?;
-    let Some(program) = &policy.a8_decode_program else { return Ok(None) };
+    let Some(names) = &policy.a8_decode else { return Ok(None) };
     let entries = manifest["programs"].as_array().ok_or(DenseTrellisError::Invalid("program inventory"))?;
-    let spec = parse_manifest_spec(entries, program)?;
+    let (input, core) = (parse_manifest_spec(entries, &names.input)?, parse_manifest_spec(entries, &names.core)?);
     require_fitq_abi(family)?;
-    require_fitq_abi(&spec.geometry)?;
-    let capacity_rows = validate_a8_decode_manifest(&spec, &policy)?;
-    if rows == 0 || rows > capacity_rows { return Err(DenseTrellisError::Invalid("FITQ INT8 decode row capacity")); }
-    Ok(Some(A8Bundle { programs: vec![program.clone()], capacity_rows,
-        scratch: fitq_a8_decode_scratch_bytes(capacity_rows, policy.input, policy.output)? }))
+    require_fitq_abi(&core.geometry)?;
+    let pair = validate_a8_decode_manifests(&input, &core, &policy)?;
+    if rows == 0 || rows > pair.max_rows { return Err(DenseTrellisError::Invalid("FITQ INT8 decode row capacity")); }
+    Ok(Some(A8Bundle { programs: vec![names.input.clone(), names.core.clone()], capacity_rows: pair.max_rows,
+        scratch: pair.scratch }))
 }
 
 impl<'a> DenseTrellisDispatch<'a> {
@@ -3310,42 +3347,62 @@ impl<'a> DenseTrellisDispatch<'a> {
             &[Scalar::I32(rows as i32), Scalar::I32(self.native.ctas)], stream)?; }
         Ok(())
     }
-    /// Resolve this FITQ projection's INT8 decode core on the caller's current device; from then on every
-    /// [`DispatchStep::Decode`] launch runs it. `rows` is the widest decode or verify step. Fails when the row
-    /// policy names none, its record disagrees with the projection, or it covers fewer rows.
+    /// Resolve this FITQ projection's INT8 decode programs on the caller's current device; from then on every
+    /// [`DispatchStep::Decode`] launch runs them. `rows` is the widest decode or verify step. Fails when the row
+    /// policy names none, their records disagree with the projection or each other, or they cover fewer rows.
     pub fn bind_a8_decode(&mut self, programs: &'a Programs<'a>, rows: usize) -> Result<()> {
         if self.policy.side == 2 {
             return Err(DenseTrellisError::Invalid("FITQ INT8 decode of a K-split projection"));
         }
-        let name = self.policy.a8_decode_program.clone()
-            .ok_or(DenseTrellisError::Invalid("FITQ INT8 decode program absent from the row policy"))?;
-        let spec = programs.spec(&name)?;
-        check_fitq_abi(&self.native.core.spec().geometry, &spec.geometry)?;
-        let max_rows = validate_a8_decode_manifest(spec, &self.policy)?;
-        if rows == 0 || rows > max_rows { return Err(DenseTrellisError::Invalid("FITQ INT8 decode row capacity")); }
-        let scratch = fitq_a8_decode_scratch_bytes(max_rows, self.policy.input, self.policy.output)?;
-        self.a8_decode = Some(A8Route { program: programs.program(&name, A8_DECODE_CORE)?, max_rows, scratch });
+        let names = self.policy.a8_decode.clone()
+            .ok_or(DenseTrellisError::Invalid("FITQ INT8 decode programs absent from the row policy"))?;
+        let (input, core) = (programs.spec(&names.input)?, programs.spec(&names.core)?);
+        check_fitq_abi(&self.native.core.spec().geometry, &core.geometry)?;
+        let pair = validate_a8_decode_manifests(input, core, &self.policy)?;
+        if rows == 0 || rows > pair.max_rows { return Err(DenseTrellisError::Invalid("FITQ INT8 decode row capacity")); }
+        self.a8_decode = Some(A8Decode { input: programs.program(&names.input, A8_DECODE_INPUT)?,
+            core: programs.program(&names.core, A8_DECODE_CORE)?, pair });
         Ok(())
     }
-    /// Capacity scratch the bound INT8 decode core needs.
-    pub fn a8_decode_scratch_bytes(&self) -> Option<usize> { self.a8_decode.as_ref().map(|a| a.scratch) }
-    /// The INT8 decode core over the exact chain's rotated rows ([`InputStep`]), into its F32 accumulator.
-    fn core_a8_decode(&self, a8: &A8Route<'_>, rows: usize, b: DenseTrellisBuffers, step: InputStep,
-        stream: *mut c_void) -> Result<()> {
-        // The kernel skips row counts above its compiled capacity without an error.
-        if rows > a8.max_rows { return Err(DenseTrellisError::Invalid("FITQ INT8 decode row capacity")); }
-        let p = &self.policy;
-        buffers("INT8 decode core", &[("rotated", b.rotated, rows*p.input*2), ("pointer_table", b.pointer_table, 8),
-            ("payload", b.payload, self.native.payload_bytes()), ("scales", b.scales, p.input/128*2),
-            ("a8", b.a8, a8.scratch), ("accumulator", b.accumulator, rows*p.output*4)])?;
-        disjoint(&[b.rotated, b.pointer_table, b.payload, b.scales, b.a8, b.accumulator])?;
-        if matches!(step, InputStep::Rotate) {
-            self.native.input(rows, b.input, b.suh, b.rotated, b.scales, stream)?;
+    /// Capacity scratch the bound INT8 decode programs need.
+    pub fn a8_decode_scratch_bytes(&self) -> Option<usize> { self.a8_decode.as_ref().map(|a| a.pair.scratch) }
+    /// The input step an unfused launch of `dispatch` runs. Two launches can share it ([`InputStep::Reuse`]) when they
+    /// name the same one.
+    pub fn input_program(&self, dispatch: DispatchStep) -> &str {
+        match &self.a8_decode {
+            Some(a8) if dispatch == DispatchStep::Decode => &a8.input.spec().name,
+            _ => &self.policy.native_input,
         }
-        // SAFETY: extents, devices and nonaliasing checked and rows within the compiled capacity; the caller owns
-        // the initialized pointer table and keeps every buffer and the stream live until the work has drained.
-        unsafe { a8.program.launch(&[b.pointer_table.ptr, b.payload.ptr, b.scales.ptr, b.a8.ptr, b.accumulator.ptr],
-            &[Scalar::I32(rows as i32), Scalar::I32(0), Scalar::I32(self.native.ctas)], stream)?; }
+    }
+    /// Whether a launch may take [`InputStep::Reuse`]. The INT8 decode core that uses its input step's counters may not.
+    pub fn reuses_input(&self, dispatch: DispatchStep) -> bool {
+        dispatch == DispatchStep::Prefill || !self.a8_decode.as_ref().is_some_and(|a8| a8.pair.counter_owner)
+    }
+    /// The INT8 decode programs: the input step unless the scratch holds it already ([`InputStep`]), then the core into
+    /// the F32 accumulator.
+    fn core_a8_decode(&self, a8: &A8Decode<'_>, rows: usize, b: DenseTrellisBuffers, step: InputStep,
+        stream: *mut c_void) -> Result<()> {
+        // The kernels skip row counts above their compiled capacity without an error.
+        if rows > a8.pair.max_rows { return Err(DenseTrellisError::Invalid("FITQ INT8 decode row capacity")); }
+        let p = &self.policy;
+        buffers("INT8 decode core", &[("payload", b.payload, self.native.payload_bytes()), ("a8", b.a8, a8.pair.scratch),
+            ("accumulator", b.accumulator, rows*p.output*4)])?;
+        disjoint(&[b.payload, b.a8, b.accumulator])?;
+        let scalars = [Scalar::I32(rows as i32), Scalar::I32(self.native.ctas)];
+        match step {
+            InputStep::Rotate => {
+                buffers("INT8 decode input", &[("input", b.input, rows*p.input*2), ("suh", b.suh, p.input*2)])?;
+                disjoint(&[b.input, b.suh, b.a8])?;
+                // SAFETY: extents, devices and nonaliasing checked and rows within the compiled capacity; the caller
+                // keeps every buffer and the stream live until the work has drained.
+                unsafe { a8.input.launch(&[b.input.ptr, b.suh.ptr, b.a8.ptr], &scalars, stream)?; }
+            }
+            InputStep::Reuse if a8.pair.counter_owner =>
+                return Err(DenseTrellisError::Invalid("this INT8 decode core needs an input step of its own")),
+            InputStep::Reuse => {}
+        }
+        // SAFETY: as above.
+        unsafe { a8.core.launch(&[b.payload.ptr, b.a8.ptr, b.accumulator.ptr], &scalars, stream)?; }
         Ok(())
     }
     /// [`Self::core_a8`] then the projection's svh/H128 egress (side 1 only).
@@ -4059,7 +4116,7 @@ mod grouped_tests {
                 codebook: codebook.into(), native: format!("dense_trellis_k6_core_{codebook}{suffix}"),
                 native_input: format!("dense_trellis_k6_in_{k}"),
                 output_program: format!("dense_trellis_k6_out_{n}"),
-                fused_program: None, fused_f32_program: None, a8_program: None, a8_decode_program: None,
+                fused_program: None, fused_f32_program: None, a8_program: None, a8_decode: None,
             };
             let grouped_policy = GroupedPolicy {
                 groups: GROUPS, max_rows: 4096,
@@ -4385,7 +4442,7 @@ mod two_stripe_tests {
             let policy = DenseTrellisPolicy {
                 shape: "fixture".into(), input: k, output: n, side, bits: 6, codebook: "mcg".into(),
                 native: "core".into(), native_input: "in".into(), output_program: "out".into(),
-                fused_program: None, fused_f32_program: None, a8_program: None, a8_decode_program: None,
+                fused_program: None, fused_f32_program: None, a8_program: None, a8_decode: None,
             };
 
             let entries = vec![
@@ -4659,7 +4716,7 @@ mod two_stripe_tests {
         let policy = DenseTrellisPolicy {
             shape: "fixture_tp2".into(), input: k, output: n, side: 2, bits: 6, codebook: "mcg".into(),
             native: "core".into(), native_input: "in".into(), output_program: "out".into(),
-            fused_program: None, fused_f32_program: None, a8_program: None, a8_decode_program: None,
+            fused_program: None, fused_f32_program: None, a8_program: None, a8_decode: None,
         };
 
         let mut add = library.bf16_f32_add().unwrap();
@@ -4825,7 +4882,7 @@ mod two_stripe_tests {
             let policy = DenseTrellisPolicy {
                 shape: format!("wide_{codebook}_k{bits}_s{side}"), input: k, output: n, side, bits,
                 codebook: codebook.into(), native: "core".into(), native_input: "in".into(),
-                output_program: "out".into(), fused_program: None, fused_f32_program: None, a8_program: None, a8_decode_program: None,
+                output_program: "out".into(), fused_program: None, fused_f32_program: None, a8_program: None, a8_decode: None,
             };
 
             // 1. Valid exact-64 live twin admits wide 1..=128 via public bind_live & live_covers,
@@ -5052,16 +5109,20 @@ mod a8_tests {
         }
     }
 
-    fn decode_entry(policy: &serde_json::Value, name: &str, rows: usize) -> serde_json::Value {
+    /// The records of an INT8 decode pair: the core of `policy`, and an input step compiled for `owner` outputs.
+    fn decode_entries(policy: &serde_json::Value, [input, core]: [&str; 2], rows: usize, owner: usize) -> [serde_json::Value; 2] {
         let [k, n] = ["input_features", "output_features"].map(|key| policy[key].as_u64().unwrap() as usize);
-        json!({"name": name, "capacity_rows": rows,
-            "pointers": A8_DECODE_CORE.iter().map(|n| json!({"name": n})).collect::<Vec<_>>(),
-            "scalars": [{"type": "int32"}, {"type": "int32"}, {"type": "int32"}],
-            "scratch_bytes_at_capacity": {"scratch": fitq_a8_decode_scratch_bytes(rows, k, n).unwrap()},
-            "geometry": {"abi_version": 1, "fitq_abi": 1, "input_features": k, "output_features": n,
-                "bits": policy["bits"], "codebook": policy["codebook"], "sharded_side": policy["sharded_side"],
-                "rotation_count": 1, "max_rows": rows, "exact_row_cap": rows, "input_dtype": "bf16",
-                "activation_precision": "int8_k128"}})
+        let entry = |name: &str, pointers: &[&str], n: usize, more: serde_json::Value| {
+            let mut geometry = json!({"input_features": k, "output_features": n, "codebook": policy["codebook"],
+                "max_rows": rows, "exact_row_cap": rows, "activation_precision": "int8_k128"});
+            geometry.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            json!({"name": name, "capacity_rows": rows, "pointers": pointers.iter().map(|n| json!({"name": n})).collect::<Vec<_>>(),
+                "scalars": [{"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {"scratch": fitq_a8_decode_scratch_bytes(rows, k, n).unwrap()}, "geometry": geometry})
+        };
+        [entry(input, A8_DECODE_INPUT, owner, json!({})),
+            entry(core, A8_DECODE_CORE, n, json!({"abi_version": 1, "fitq_abi": 1, "bits": policy["bits"], "sharded_side": policy["sharded_side"],
+                "rotation_count": 1, "input_dtype": "bf16", "prequant_input": true, "counter_owner": owner == n}))]
     }
 
     #[test]
@@ -5070,27 +5131,45 @@ mod a8_tests {
         let validate = |value: &serde_json::Value, rows| validate_package_a8_decode(value, 4096, 1024, 1, 6, "fitq_q4k6", rows);
         assert_eq!(validate(&manifest(policy.clone(), vec![]), 64).unwrap(), None, "a package without the programs");
         policy["a8_decode_program"] = json!("core_a8_decode");
-        let name = "dense_trellis_k6_core_a8_decode";
-        let ok = manifest(policy.clone(), vec![decode_entry(&policy, name, 64)]);
-        assert_eq!(validate(&ok, 64).unwrap().unwrap(), A8Bundle { programs: vec![name.into()], capacity_rows: 64,
-            scratch: fitq_a8_decode_scratch_bytes(64, 4096, 1024).unwrap() });
-        assert!(validate(&ok, 65).is_err() && validate(&ok, 0).is_err());
-        assert!(validate(&manifest(policy.clone(), vec![]), 64).is_err(), "a named but missing record");
-        for (path, value) in [("/scratch_bytes_at_capacity/scratch", json!(256)), ("/capacity_rows", json!(128)),
-            ("/geometry/fitq_abi", json!(2)), ("/geometry/activation_precision", json!("bf16")), ("/geometry/codebook", json!("mul1")),
-            ("/geometry/output_features", json!(2048)), ("/geometry/exact_row_cap", json!(32)),
-            ("/geometry/rotation_count", json!(2)), ("/pointers/0/name", json!("input"))] {
-            let mut entry = decode_entry(&policy, name, 64);
-            *entry.pointer_mut(path).unwrap() = value;
-            assert!(validate(&manifest(policy.clone(), vec![entry]), 64).is_err(), "{path}");
+        assert!(DenseTrellisPolicy::parse(&policy).is_err(), "a core without its input step");
+        policy["a8_decode_input"] = json!("input_a8_decode");
+        let names = ["dense_trellis_k6_input_a8_decode", "dense_trellis_k6_core_a8_decode"];
+        for owner in [1024, 2048] {
+            let ok = manifest(policy.clone(), decode_entries(&policy, names, 64, owner).into());
+            assert_eq!(validate(&ok, 64).unwrap().unwrap(), A8Bundle { programs: names.map(String::from).into(), capacity_rows: 64,
+                scratch: fitq_a8_decode_scratch_bytes(64, 4096, owner).unwrap() }, "the larger scratch of the pair");
+            assert!(validate(&ok, 65).is_err() && validate(&ok, 0).is_err());
+        }
+        assert!(validate(&manifest(policy.clone(), vec![]), 64).is_err(), "named but missing records");
+        // Each record against the projection, and the input step against the core: width, capacity, precision, owner.
+        for (index, path, value) in [(1, "/scratch_bytes_at_capacity/scratch", json!(256)), (1, "/capacity_rows", json!(128)),
+            (1, "/geometry/fitq_abi", json!(2)), (1, "/geometry/activation_precision", json!("bf16")), (1, "/geometry/codebook", json!("mul1")),
+            (1, "/geometry/output_features", json!(2048)), (1, "/geometry/exact_row_cap", json!(32)),
+            (1, "/geometry/rotation_count", json!(2)), (1, "/pointers/0/name", json!("input")),
+            (1, "/geometry/prequant_input", json!(false)), (1, "/geometry/counter_owner", json!(null)),
+            (0, "/geometry/input_features", json!(2048)), (0, "/geometry/output_features", json!(2048)),
+            (0, "/geometry/max_rows", json!(32)), (0, "/capacity_rows", json!(32)), (0, "/geometry/activation_precision", json!("bf16")),
+            (0, "/geometry/codebook", json!("fitq_plain8")), (0, "/scratch_bytes_at_capacity/scratch", json!(256)),
+            (0, "/pointers/1/name", json!("svh"))] {
+            let mut entries = decode_entries(&policy, names, 64, 1024);
+            *entries[index].pointer_mut(path).unwrap() = value;
+            assert!(validate(&manifest(policy.clone(), entries.into()), 64).is_err(), "{index} {path}");
+        }
+        // A whole input step of another capacity, or one whose counters belong to another matrix.
+        let [short, _] = decode_entries(&policy, names, 32, 1024);
+        let [foreign, _] = decode_entries(&policy, names, 64, 2048);
+        for input in [short, foreign] {
+            let [_, core] = decode_entries(&policy, names, 64, 1024);
+            assert!(validate(&manifest(policy.clone(), vec![input, core]), 64).is_err());
         }
         let mut mcg = row("mcg", 6, 1, false);
+        mcg["a8_decode_input"] = json!("input_a8_decode");
         mcg["a8_decode_program"] = json!("core_a8_decode");
         assert!(DenseTrellisPolicy::parse(&mcg).is_err());
     }
 
-    /// Bound, the INT8 core takes the exact core's place in every decode launch and in no prefill one, after the same
-    /// input step (or a reused one) and before the same egress.
+    /// Bound, the INT8 input step and core take the exact ones' place in every decode launch and in no prefill one,
+    /// before the same egress. A reused input step is not launched, and the counters' owner never reuses one.
     #[test]
     fn a_bound_int8_decode_core_serves_every_decode_launch_and_no_prefill() {
         let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests().unwrap();
@@ -5104,7 +5183,8 @@ mod a8_tests {
         };
         let policy = DenseTrellisPolicy { shape: "x".into(), input: k, output: n, side: 1, bits: 6,
             codebook: "fitq_q4k6".into(), native: "core".into(), native_input: "in".into(), output_program: "out".into(),
-            fused_program: None, fused_f32_program: None, a8_program: None, a8_decode_program: Some("int8".into()) };
+            fused_program: None, fused_f32_program: None, a8_program: None,
+            a8_decode: Some(A8DecodeNames { input: "int8_in".into(), core: "int8".into() }) };
         let record = json!({"input_features": k, "output_features": n, "bits": 6, "codebook": "fitq_q4k6", "sharded_side": 1});
         let entries = vec![
             exact("in", INPUT, 2, json!({}), json!({"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096, "k_order": "fitq2"})),
@@ -5112,16 +5192,22 @@ mod a8_tests {
                 "output_features": n, "bits": 6, "codebook": "fitq_q4k6", "sharded_side": 1, "rotation_count": 1,
                 "max_rows": 4096, "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16", "ctas_per_sm": 4})),
             exact("out", OUTPUT, 2, json!({}), json!({"features": n, "output_dtype": "bf16", "max_rows": 4096})),
-            decode_entry(&record, "int8", 64),
         ];
+        // The input step is compiled for a wider matrix of the group (as qkv's serves z), or for this one.
+        let shared = decode_entries(&record, ["int8_in", "int8"], 64, 2 * n);
+        let owner = decode_entries(&record, ["own_in", "own"], 64, n);
+        let entries = [entries, shared.into(), owner.into()].concat();
         fixture.register_programs(&library, &entries).unwrap();
         let programs = library.programs().unwrap().with_manifest_value(json!({"programs": entries})).unwrap();
+        let own = DenseTrellisPolicy { a8_decode: Some(A8DecodeNames { input: "own_in".into(), core: "own".into() }), ..policy.clone() };
         let mut d = DenseTrellisDispatch::load(&programs, policy, 128, TrellisDType::Bf16).unwrap();
-        assert_eq!(d.a8_decode_scratch_bytes(), None);
+        assert_eq!((d.a8_decode_scratch_bytes(), d.input_program(DispatchStep::Decode)), (None, "in"));
         assert!(d.bind_a8_decode(&programs, 65).is_err() && d.bind_a8_decode(&programs, 0).is_err());
         d.bind_a8_decode(&programs, 64).unwrap();
         let scratch = d.a8_decode_scratch_bytes().unwrap();
-        assert_eq!(scratch, fitq_a8_decode_scratch_bytes(64, k, n).unwrap());
+        assert_eq!(scratch, fitq_a8_decode_scratch_bytes(64, k, 2 * n).unwrap(), "the input step's, the larger one");
+        assert_eq!([DispatchStep::Decode, DispatchStep::Prefill].map(|step| d.input_program(step)), ["int8_in", "in"]);
+        assert!(d.reuses_input(DispatchStep::Decode));
         let mut base = 0x1000_0000usize;
         let mut buf = |bytes: usize| {
             let b = Buffer { ptr: std::ptr::without_provenance_mut(base), bytes, device_id: 0, flags: 0 };
@@ -5138,23 +5224,29 @@ mod a8_tests {
             fixture.record_program_launches(&library).unwrap();
             d.local_from(rows, b, step, dispatch, out, None, std::ptr::null_mut()).map(|()| {
                 let launches = fixture.program_launches(&library).unwrap();
-                (launches.len(), launches[launches.len() - 2].ptrs.clone(), launches[launches.len() - 2].scalars[0])
+                (launches.iter().map(|l| l.ptrs[..3].to_vec()).collect::<Vec<_>>(), launches[launches.len() - 2].scalars[0])
             })
         };
-        let int8 = [b.pointer_table, b.payload, b.scales, b.a8, b.accumulator].map(|b| b.ptr as usize);
+        let [input, core, egress] = [[b.input, b.suh, b.a8], [b.payload, b.a8, b.accumulator], [b.accumulator, b.svh, out]]
+            .map(|launch| launch.map(|b| b.ptr as usize).to_vec());
         for rows in [1usize, 8, 17, 64] {
             assert!(d.local_rotates_first(rows, false, DispatchStep::Decode));
-            for (step, launches) in [(InputStep::Rotate, 3), (InputStep::Reuse, 2)] {
-                let (count, pointers, live) = core_pointers(step, DispatchStep::Decode, rows).unwrap();
-                assert_eq!((count, live), (launches, rows as u64));
-                assert_eq!(pointers[..5], int8, "rows {rows}");
+            for (step, launches) in [(InputStep::Rotate, vec![input.clone(), core.clone(), egress.clone()]),
+                (InputStep::Reuse, vec![core.clone(), egress.clone()])] {
+                assert_eq!(core_pointers(step, DispatchStep::Decode, rows).unwrap(), (launches, rows as u64), "rows {rows}");
             }
         }
         assert!(core_pointers(InputStep::Rotate, DispatchStep::Decode, 65).is_err(), "never the 16-bit core instead");
-        let (_, pointers, _) = core_pointers(InputStep::Rotate, DispatchStep::Prefill, 128).unwrap();
-        assert!(!pointers.contains(&(b.a8.ptr as usize)), "prefill keeps its own core");
+        let (prefill, _) = core_pointers(InputStep::Rotate, DispatchStep::Prefill, 128).unwrap();
+        assert!(!prefill.concat().contains(&(b.a8.ptr as usize)), "prefill keeps its own core");
         let header = crate::DecodeStepHeaderDeviceRef::from_buffer(buf(16)).unwrap();
         assert!(d.local_from(8, b, InputStep::Rotate, DispatchStep::Decode, out, Some(header), std::ptr::null_mut()).is_err());
+        // The counters' owner launches after its own input step only.
+        let mut d = DenseTrellisDispatch::load(&programs, own, 128, TrellisDType::Bf16).unwrap();
+        d.bind_a8_decode(&programs, 64).unwrap();
+        assert!(!d.reuses_input(DispatchStep::Decode) && d.reuses_input(DispatchStep::Prefill));
+        d.local_from(8, b, InputStep::Rotate, DispatchStep::Decode, out, None, std::ptr::null_mut()).unwrap();
+        assert!(d.local_from(8, b, InputStep::Reuse, DispatchStep::Decode, out, None, std::ptr::null_mut()).is_err());
     }
 
     #[test]

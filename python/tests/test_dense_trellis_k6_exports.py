@@ -705,11 +705,12 @@ def test_int8_decode_exports_require_supported_tiers_replies_and_rows(monkeypatc
             routed.export(Path("/unused"), 512, 256, routing="packed", **asked)
 
 
-def test_fitq_int8_decode_only_adds_one_core_per_fitq_projection(monkeypatch):
+def test_fitq_int8_decode_only_adds_input_steps_and_one_core_per_fitq_projection(monkeypatch):
     module = _fitq_exporter(monkeypatch, True, a8=True)
     caps = module["row_policies"].__globals__["_sparkinfer_capabilities_module"]()
     caps.require_fitq_a8_decode = lambda: None
-    sys.modules["b12x.integration.cuteafd.trellis_linear"].compile_trellis_linear_a8_decode_aot = lambda **params: params
+    api = sys.modules["b12x.integration.cuteafd.trellis_linear"]
+    api.compile_trellis_linear_a8_decode_prequant_aot = api.compile_trellis_input_a8_decode_aot = lambda **params: params
     families = ("glmf", "qwen4moe")
     work = [("dense_trellis_k6", *item) for item in module["programs"](families=families, input_dtype="bf16")]
     manifest = {"row_policies": module["row_policies"](families)}
@@ -717,20 +718,31 @@ def test_fitq_int8_decode_only_adds_one_core_per_fitq_projection(monkeypatch):
     module["add_fitq_a8_decode"](work, manifest, families)
     added = work[len(exact_work):]
     assert work[:len(exact_work)] == exact_work
-    assert [{k: v for k, v in p.items() if k != "a8_decode_program"} for p in manifest["row_policies"]] == exact_policies
+    assert [{k: v for k, v in p.items() if not k.startswith("a8_decode_")} for p in manifest["row_policies"]] == exact_policies
     named = {p["a8_decode_program"]: p for p in manifest["row_policies"] if "a8_decode_program" in p}
-    assert set(named) == {item[1] for item in added} and len(added) == len(named)
+    inputs = {item[1]: item for item in added if item[2] == "trellis_input_fitq_a8_decode"}
+    cores = [item for item in added if item[2] == "trellis_linear_fitq_a8_decode_prequant"]
+    assert len(added) == len(inputs) + len(cores) == len({item[1] for item in added})
+    assert set(named) == {item[1] for item in cores} and len(cores) == len(named)
     assert {p["shape"] for p in manifest["row_policies"] if p["codebook"].startswith("fitq") and "a8_decode_program" not in p} \
         == {"glmf_lm_head", "qwen4moe_lm_head"}, "every FITQ projection but the heads"
-    for _, stem, op, params, compile_program in added:
+    readers = {stem: [p for p in named.values() if p["a8_decode_input"] == stem] for stem in inputs}
+    assert sum(map(len, readers.values())) == len(named), "every core names an exported input step"
+    for stem, (_, _, _, params, compile_program) in inputs.items():
+        assert compile_program() == params and readers[stem]
+        assert {(p["input_features"], p["codebook"]) for p in readers[stem]} == {(params["input_features"], params["codebook"])}
+        assert params["output_features"] == max(p["output_features"] for p in readers[stem]) and params["max_rows"] == 64
+    for _, stem, op, params, compile_program in cores:
         policy = named[stem]
         assert policy["codebook"].startswith("fitq") and stem == policy["native_program"] + "_a8_decode"
-        assert op == "trellis_linear_fitq_a8_decode" and compile_program() == params
+        assert compile_program() == params
         assert params == dict(input_features=policy["input_features"], output_features=policy["output_features"],
                               bits=policy.get("bits", 6), codebook=policy["codebook"], sharded_side=policy["sharded_side"],
-                              rotation_count=1, max_rows=64, input_dtype="bf16")
+                              max_rows=64, input_dtype="bf16",
+                              counter_owner=inputs[policy["a8_decode_input"]][3]["output_features"] == policy["output_features"])
     module["bind_fitq_abi"](work, manifest)
-    assert all(item[3]["fitq_abi"] == 1 for item in work[len(exact_work):]), "with the checkpoint's row scales"
+    bound = {item[1]: item[3].get("fitq_abi") for item in work[len(exact_work):]}
+    assert bound == {stem: None if stem in inputs else 1 for stem in bound}, "cores read the checkpoint's row scales"
 
 
 QWEN4MOE_GEOMETRIES = {(2048, 8192, 1), (2048, 4096, 1), (4096, 2048, 1), (2048, 512, 1), (2048, 640, 1),
