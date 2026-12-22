@@ -1176,7 +1176,7 @@ def test_live_sparkinfer_offline_aot_compile_and_rust_abi_parity(tmp_path: Path)
             for key, want in (("outputs", "output_features"), ("reduction", "reduction")):
                 assert prog.geometry[key] == desc.params[want], (name, prog.geometry)
             assert prog.geometry["decode_rows"] == 128, (name, prog.geometry)
-            assert prog.geometry["x_tile_rows"] == {"split_k": 8, "ordered_k16": 32}[desc.params["reduction"]]
+            assert prog.geometry["x_tile_rows"] == {"split_k": 1, "ordered_k16": 32}[desc.params["reduction"]]
         if desc.op == "index_topk":
             assert prog.geometry["deterministic"] is True, (name, prog.geometry)
             assert prog.geometry["runtime_sm_count"] is False, (name, prog.geometry)

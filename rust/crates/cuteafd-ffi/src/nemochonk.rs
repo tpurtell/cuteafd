@@ -1881,13 +1881,13 @@ impl NemoChonkBf16Pair {
         if self.split_k { "split_k" } else { "ordered_k16" }
     }
 
-    /// Rows of `x` the launch reads: whole tiles up to the decode budget, however few rows are live.
+    /// Rows of `x` the launch reads: the chain reads whole tiles up to the decode budget, however few rows are live.
     pub const fn x_rows(self, rows: usize) -> usize {
         if rows <= WIDE_DECODE_ROWS { rows.next_multiple_of(self.x_tile_rows()) } else { rows }
     }
 
     const fn x_tile_rows(self) -> usize {
-        if self.split_k { 8 } else { 32 }
+        if self.split_k { 1 } else { 32 }
     }
 }
 
@@ -7520,7 +7520,7 @@ mod tests {
                 assert!(refused("decode_rows", json!(DECODE_ROWS)));
                 assert!(refused("x_tile_rows", json!(2 * pair.x_rows(1))));
                 let read = [1, 8, 9, 33, 64, 127, 128, 129].map(|rows| pair.x_rows(rows));
-                assert_eq!(read, if pair.split_k { [8, 8, 16, 40, 64, 128, 128, 129] } else { [32, 32, 32, 64, 64, 128, 128, 129] });
+                assert_eq!(read, if pair.split_k { [1, 8, 9, 33, 64, 127, 128, 129] } else { [32, 32, 32, 64, 64, 128, 128, 129] });
             }
         }
 
