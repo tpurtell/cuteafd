@@ -90,6 +90,11 @@ fn select(args: &GoldenArgs, resolved: &super::options::Resolved, prefix: &Prefi
     ensure!(resolved.decode_graphs || !args.identity,
         "--identity compares graph decode with eager decode: keep --decode-graphs on");
     ensure!(prefix.prefix_cache_entries > 0 || args.resume_at.is_empty(), "--resume-at needs the prefix cache");
+    if let Some(&cut) = args.resume_at.iter().min() {
+        let minimum = prefix.prefix_cache_min_tokens.max(1);
+        ensure!(cut >= minimum,
+            "--resume-at {cut} is below the prefix cache minimum of {minimum} tokens (--prefix-cache-min-tokens)");
+    }
     let windows = if !args.nll { Vec::new() }
         else if args.window.is_empty() { fidelity_dataset::quick_windows(&reference)? }
         else {
