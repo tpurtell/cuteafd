@@ -233,11 +233,15 @@ cargo_feature_args=()
 wip_rust_fingerprint="$(printf '%s %s features=%s\n' "$(wip_tree_fingerprint "$source_dir/rust")" "$transformers_source_digest" "$cargo_features" | sha256sum | awk '{print $1}')"
 wip_native_cpp_fingerprint="$(wip_tree_fingerprint "$source_dir/native")"
 wip_native_aot_fingerprint="$(wip_tree_fingerprint "$source_dir/python/tools/aot" "$source_dir/python/tools/lib")"
+# verify-sparkinfer-source.py already binds third_party/sparkinfer to its lockfile,
+# and every SparkInfer CMake export target depends on CUTEAFD_SPARKINFER_LOCK_FILE.
+wip_sparkinfer_fingerprint="$(sha256sum "$source_dir/third_party/sparkinfer.lock.json" | awk '{print $1}')"
 wip_fingerprint_marker="$build_dir/.source-content-fingerprint"
 wip_previous_fingerprint="$(cat "$wip_fingerprint_marker" 2>/dev/null || true)"
 wip_previous_rust="$(cut -d' ' -f1 <<<"$wip_previous_fingerprint")"
 wip_previous_native_cpp="$(cut -d' ' -f2 <<<"$wip_previous_fingerprint")"
 wip_previous_native_aot="$(cut -d' ' -f3 <<<"$wip_previous_fingerprint")"
+wip_previous_sparkinfer="$(cut -d' ' -f4 <<<"$wip_previous_fingerprint")"
 if [[ -z "$wip_previous_fingerprint" || "$wip_previous_rust" != "$wip_rust_fingerprint" ]]; then
   find "$source_dir/rust" "$source_dir/third_party/transformers/src" -type f -exec touch {} +
 fi
@@ -247,7 +251,10 @@ fi
 if [[ -z "$wip_previous_fingerprint" || "$wip_previous_native_aot" != "$wip_native_aot_fingerprint" ]]; then
   find "$source_dir/python/tools/aot" "$source_dir/python/tools/lib" -type f -exec touch {} +
 fi
-wip_current_fingerprint="$wip_rust_fingerprint $wip_native_cpp_fingerprint $wip_native_aot_fingerprint"
+if [[ -z "$wip_previous_fingerprint" || "$wip_previous_sparkinfer" != "$wip_sparkinfer_fingerprint" ]]; then
+  touch "$source_dir/third_party/sparkinfer.lock.json"
+fi
+wip_current_fingerprint="$wip_rust_fingerprint $wip_native_cpp_fingerprint $wip_native_aot_fingerprint $wip_sparkinfer_fingerprint"
 
 renice -n 19 -p "$$" >/dev/null 2>&1 || true
 if [[ -z "${CARGO_BUILD_JOBS:-}" ]]; then
@@ -450,8 +457,11 @@ if ((native_hit)); then
   cp -a "$native_entry/output/." "$output_dir/"
   touch "$native_entry/COMPLETE"
   # The build tree is untouched: keep its native fingerprints, record the new Rust one.
-  printf '%s %s %s' "$wip_rust_fingerprint" "$wip_previous_native_cpp" "$wip_previous_native_aot" >"$wip_fingerprint_marker"
+  printf '%s %s %s %s' "$wip_rust_fingerprint" "$wip_previous_native_cpp" "$wip_previous_native_aot" "$wip_previous_sparkinfer" >"$wip_fingerprint_marker"
 else
+# Clear the native fingerprint fields before mutating $build_dir/native so an
+# interrupted build cannot leave newer outputs behind while claiming the prior pin.
+printf '%s   ' "$([[ "$phase" == export ]] && echo "$wip_previous_rust" || echo "$wip_rust_fingerprint")" >"$wip_fingerprint_marker"
 # Hardware admission and lifetime are owned by wip.sh on the host.
 cmake \
   "${compiler_cache_cmake_args[@]}" \
