@@ -541,12 +541,12 @@ mod tests {
     #[test]
     fn fitq_row_scales_slice_on_the_output_axis() -> Result<()> {
         use cuteafd_loader_io::Exl3Codebook;
-        for (kind, stride) in [V41Exl3ProjectionKind::Gate, V41Exl3ProjectionKind::Up, V41Exl3ProjectionKind::Down]
-            .into_iter().flat_map(|kind| [(kind, 2), (kind, 4)]) {
+        let stride = 4;
+        for kind in [V41Exl3ProjectionKind::Gate, V41Exl3ProjectionKind::Up, V41Exl3ProjectionKind::Down] {
             let down = kind == V41Exl3ProjectionKind::Down;
             let (input, output) = if down { (2048, 4096) } else { (4096, 2048) };
             let projection = V41Exl3Projection { name: "test".into(), kind,
-                codebook: if stride == 4 { Exl3Codebook::FitqF32 } else { Exl3Codebook::Fitq }, bits: 4,
+                codebook: Exl3Codebook::FitqF32, bits: 4,
                 input_features: input, output_features: output };
             for world in [1, 2] {
                 for rank in 0..world {

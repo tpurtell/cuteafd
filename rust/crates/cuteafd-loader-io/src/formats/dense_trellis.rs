@@ -162,20 +162,11 @@ pub fn validate_fitq_input_signs(stem: &str, bytes: &[u8]) -> anyhow::Result<()>
 /// Validate at the stored precision without converting the payload.
 pub fn validate_fitq_row_scale(stem: &str, bytes: &[u8], book: super::exl3_storage::Exl3Codebook) -> anyhow::Result<()> {
     anyhow::ensure!(book.is_fitq(), "{stem}: unexpected FITQ row scales");
-    if book == super::exl3_storage::Exl3Codebook::FitqF32 {
-        anyhow::ensure!(bytes.len() % 4 == 0, "{stem}.fitq_srow: invalid F32 byte extent");
-        for (index, word) in bytes.chunks_exact(4).enumerate() {
-            let scale = f32::from_le_bytes(word.try_into()?);
-            anyhow::ensure!(scale.is_normal() && scale > 0.0,
-                "{stem}.fitq_srow[{index}]: FITQ row scale {scale} is not normal and positive");
-        }
-        return Ok(());
-    }
-    anyhow::ensure!(bytes.len() % 2 == 0, "{stem}.fitq_srow: odd F16 byte extent");
-    for (index, pair) in bytes.chunks_exact(2).enumerate() {
-        let half = u16::from_le_bytes([pair[0], pair[1]]);
-        anyhow::ensure!(half & 0x8000 == 0 && half & 0x7c00 != 0x7c00 && half != 0,
-            "{stem}.fitq_srow[{index}]: FITQ row scale {half:#06x} is not finite and positive");
+    anyhow::ensure!(bytes.len() % 4 == 0, "{stem}.fitq_srow: invalid F32 byte extent");
+    for (index, word) in bytes.chunks_exact(4).enumerate() {
+        let scale = f32::from_le_bytes(word.try_into()?);
+        anyhow::ensure!(scale.is_normal() && scale > 0.0,
+            "{stem}.fitq_srow[{index}]: FITQ row scale {scale} is not normal and positive");
     }
     Ok(())
 }
@@ -186,14 +177,14 @@ mod tests {
 
     #[test]
     fn fitq_scales_follow_the_declared_precision_floor() {
-        use crate::formats::exl3_storage::Exl3Codebook::{Fitq, FitqF32};
+        use crate::formats::exl3_storage::Exl3Codebook::FitqF32;
         let check = |x: f32| validate_fitq_row_scale("m", &x.to_le_bytes(), FitqF32);
         for x in [0., -1., f32::from_bits(1), f32::NAN, f32::INFINITY] {
             assert!(check(x).is_err());
         }
         check(f32::MIN_POSITIVE).unwrap();
         check(f32::MAX).unwrap();
-        validate_fitq_row_scale("m", &1u16.to_le_bytes(), Fitq).unwrap();
+        assert!(validate_fitq_row_scale("m", &1u16.to_le_bytes(), FitqF32).is_err());
     }
 
     #[test]
@@ -281,17 +272,17 @@ mod tests {
         for key in [4usize, 10345, 1035, 10355, FITQ_Q4K6, 8] {
             let bits = core_width(key);
             let words = super::super::exl3_storage::trellis_width(key);
-            let module = Exl3Module { codebook: Exl3Codebook::Fitq, bits: key, input_features: k, output_features: n,
+            let module = Exl3Module { codebook: Exl3Codebook::FitqF32, bits: key, input_features: k, output_features: n,
                 tensors: BTreeMap::from([
                     ("trellis".into(), Exl3StoredTensor { dtype: DType::I16, shape: vec![k / 16, n / 16, words] }),
                     ("suh".into(), Exl3StoredTensor { dtype: DType::F16, shape: vec![k] }),
                     ("svh".into(), Exl3StoredTensor { dtype: DType::F16, shape: vec![n] }),
-                    ("fitq_srow".into(), Exl3StoredTensor { dtype: DType::F16, shape: vec![n] }),
+                    ("fitq_srow".into(), Exl3StoredTensor { dtype: DType::F32, shape: vec![n] }),
                     ("fitq".into(), Exl3StoredTensor { dtype: DType::I32, shape: vec![] })]) };
-            // Distinct finite positive F16 scales (0x3c00 = 1.0 upward), and distinct tile bytes.
-            let scales = (0..n as u16).flat_map(|i| (0x3c00 + i).to_le_bytes()).collect::<Vec<_>>();
+            // Distinct positive FP32 scales and tile bytes.
+            let scales = (0..n).flat_map(|i| (i as f32 + 1.0).to_le_bytes()).collect::<Vec<_>>();
             let tiles = (0..n * k / 256 * 2 * words).map(|i| (i ^ (i >> 8)) as u8).collect::<Vec<_>>();
-            let read = |name: &str, marker: u32, scale: Option<(usize, u16)>| -> anyhow::Result<crate::LoadedTensor> {
+            let read = |name: &str, marker: u32, scale: Option<(usize, f32)>| -> anyhow::Result<crate::LoadedTensor> {
                 let suffix = name.strip_prefix("fixture.").unwrap();
                 let meta = &module.tensors[suffix];
                 let bytes = match suffix {
@@ -299,7 +290,7 @@ mod tests {
                     "trellis" => tiles.clone(),
                     "fitq_srow" => {
                         let mut bytes = scales.clone();
-                        if let Some((at, value)) = scale { bytes[2 * at..2 * at + 2].copy_from_slice(&value.to_le_bytes()); }
+                        if let Some((at, value)) = scale { bytes[4 * at..4 * at + 4].copy_from_slice(&value.to_le_bytes()); }
                         bytes
                     }
                     // Input signs +-1, as FITQ stores them; output signs are not checked at this load.
@@ -323,8 +314,8 @@ mod tests {
                         // The tiles are exactly the MCG/MUL1 shard order; the tail is this shard's outputs.
                         assert_eq!(loaded.shard.payload[..tile_bytes], plain.native_shard(side, rank, ranks).unwrap().payload);
                         let n0 = if side == TrellisSide::Output { rank * local_n } else { 0 };
-                        assert_eq!(loaded.shard.payload[tile_bytes..], scales[2 * n0..2 * (n0 + local_n)]);
-                        assert_eq!(loaded.codebook, Exl3Codebook::Fitq);
+                        assert_eq!(loaded.shard.payload[tile_bytes..], scales[4 * n0..4 * (n0 + local_n)]);
+                        assert_eq!(loaded.codebook, Exl3Codebook::FitqF32);
                     }
                 }
             }
@@ -353,7 +344,7 @@ mod tests {
                 Ok(tensor)
             }).unwrap_err();
             assert!(error.to_string().contains("fixture.fitq_srow") && error.to_string().contains("outputs"), "{error}");
-            for bad in [0x0000u16, 0x8000, 0xbc00, 0x7c00, 0x7e00, 0xfc00] {
+            for bad in [0.0f32, -0.0, -1.0, f32::INFINITY, f32::NAN, f32::NEG_INFINITY] {
                 let error = load_native_shard("fixture", &module, TrellisSide::Input, 1, 2,
                     |name| read(name, key as u32, Some((n - 1, bad)))).unwrap_err();
                 assert!(error.to_string().contains("fixture.fitq_srow[255]"), "{error}");

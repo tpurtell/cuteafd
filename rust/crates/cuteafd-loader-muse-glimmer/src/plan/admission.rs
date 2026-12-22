@@ -111,7 +111,7 @@ pub fn fitq_prefill_policy(
 }
 
 /// Exact FITQ2-K6 dense projection scratch layout for one rank under `policy`.
-/// When `manifest` is supplied, validates `fitq_srow_bytes == 4`, all required exact
+/// When `manifest` is supplied, validates `fitq_abi == 1`, all required exact
 /// `fitq_q4k6` programs (including `k_order == "fitq2"`), and (under `Policy::Int8`) all
 /// required `a8_program` entries.
 ///
@@ -133,7 +133,7 @@ pub fn dense_scratch_layout(
         "invalid Muse-Glimmer FITQ scratch row geometry (decode_width={decode_width}, capacity={capacity})"
     );
     if let Some(manifest) = manifest {
-        cuteafd_ffi::dense_trellis::validate_fitq_srow(manifest, 4)?;
+        cuteafd_ffi::dense_trellis::validate_fitq_abi(manifest)?;
     }
     let mut geometries = std::collections::BTreeSet::new();
     for d in dense {

@@ -2234,8 +2234,8 @@ fn qwen4_fitq2_deployment(
 ///   inventory-only fail-closed behavior).
 /// - Fails closed (`fits = false`, `placement_supported = false`, `runtime = Planned`)
 ///   when `--layout` is omitted, when the installed FITQ 2.0 AOT program bank
-///   (`fitq_srow_bytes = 4` + 7 compact-core stages + `exl3-qwen4moe-k<tag>-fitq`) is
-///   missing or incompatible (e.g. pre-C5/C6 `fitq_srow_bytes = 2`), or when launch
+///   (`fitq_abi = 1` + 7 compact-core stages + `exl3-qwen4moe-k<tag>-fitq`) is
+///   missing or incompatible (e.g. missing `fitq_abi`), or when launch
 ///   options violate Qwen4 MoE FITQ 2.0 invariants.
 /// - Produces the full solved [`MemoryLayout`] (exact tensors, dense `fq6`/`plain8` core,
 ///   routed expert arenas/workspaces, compact stages & trellis projection scratch, GDN/GQA
@@ -2313,7 +2313,7 @@ pub fn executable_plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePl
                 what: "Qwen4 MoE native FITQ 2.0 executable admission requires --layout (device budgets and verified FITQ 2.0 PROGRAMS.json)".into(),
                 how: format!(
                     "Supply --layout with RTX{} budgets and --workspace-manifest pointing to verified \
-                     C5/C6 FITQ 2.0 PROGRAMS.json (fitq_srow_bytes=4) beside exl3/{}.",
+                     C5/C6 FITQ 2.0 PROGRAMS.json (fitq_abi=1) beside exl3/{}.",
                     if sparks > 0 { "/Spark" } else { "" },
                     catalog.package_name()
                 ),
@@ -2527,7 +2527,7 @@ pub fn executable_plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePl
         None => (None, None),
     };
 
-    // Verify installed FITQ 2.0 AOT program bank (`fitq_srow_bytes == 4` + C5/C6 ABI +
+    // Verify installed FITQ 2.0 AOT program bank (`fitq_abi == 1` + C5/C6 ABI +
     // 7 compact-core stages + optional DFlash2 `draft_bf16_*` + RTX/Spark `v41_exl3.json` manifests).
     let manifest_path = layout
         .workspace_manifest
@@ -2551,7 +2551,7 @@ pub fn executable_plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePl
             return refusal_plan(
                 format!("Qwen4 MoE native FITQ 2.0 program bank missing or incompatible: {err:#}"),
                 format!(
-                    "Install verified C5/C6 FITQ 2.0 PROGRAMS.json (fitq_srow_bytes=4) and exl3/{} \
+                    "Install verified C5/C6 FITQ 2.0 PROGRAMS.json (fitq_abi=1) and exl3/{} \
                      beside --workspace-manifest.",
                     catalog.package_name()
                 ),
@@ -4475,7 +4475,7 @@ mod tests {
                 spec.core_code,
                 true,
                 *pair == [4, FITQ_Q4K6],
-                4,
+                1,
                 true,
             )?;
 
@@ -4630,7 +4630,7 @@ mod tests {
                 *pair,
                 true,
                 *spark_a8,
-                4,
+                1,
                 true,
             )?;
 
@@ -4791,7 +4791,7 @@ mod tests {
                 }
             }
 
-            // Pre-C5/C6 MC-FITQ program bank (`fitq_srow_bytes = 2`) MUST fail closed
+            // Pre-C5/C6 MC-FITQ program bank (`fitq_abi = 2`) MUST fail closed
             // (`fits = false`, `placement_supported = false`, `runtime = Planned`).
             let old_bank = tempfile::tempdir()?;
             let old_manifest = install_fitq2_program_bank(
@@ -4799,7 +4799,7 @@ mod tests {
                 *pair,
                 true,
                 *spark_a8,
-                2, // legacy pre-C5/C6 FP16 row scales!
+                2, // unsupported FITQ ABI
                 true,
             )?;
             let old_opts = PlanOptions {
@@ -4830,7 +4830,7 @@ mod tests {
                 old_exec
                     .hints
                     .iter()
-                    .any(|h| h.what.contains("program bank") && h.how.contains("fitq_srow_bytes=4")),
+                    .any(|h| h.what.contains("program bank") && h.how.contains("fitq_abi=1")),
                 "expected clear FITQ 2.0 bank refusal hint, got {:?}",
                 old_exec.hints
             );
@@ -4911,7 +4911,7 @@ mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let input = PlanInput::open_with_families(snap_dir.path(), crate::FAMILIES)?;
@@ -4996,7 +4996,7 @@ mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
@@ -5334,7 +5334,7 @@ mod tests {
             [4, FITQ_Q4K6],
             true,
             true,
-            4,
+            1,
             true,
         )?;
 
@@ -5495,7 +5495,7 @@ mod tests {
             [4, FITQ_Q4K6],
             true,
             true,
-            4,
+            1,
             true,
         )?;
         let pkg = crate::families::qwen4::fitq2::package_name(&[4, FITQ_Q4K6]);
@@ -5545,7 +5545,7 @@ mod tests {
             [4, FITQ_Q4K6],
             true,
             true,
-            4,
+            1,
             true,
         )?;
 
@@ -5692,7 +5692,7 @@ mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
@@ -6262,7 +6262,7 @@ mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let pkg = super::super::package_name(&QWEN4_FITQ2_3BPW_PAIR);
@@ -6713,7 +6713,7 @@ mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
@@ -6861,7 +6861,7 @@ mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
 
@@ -7114,7 +7114,7 @@ mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
@@ -7214,7 +7214,7 @@ mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
@@ -7296,7 +7296,7 @@ mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let draft_dir = tempfile::tempdir()?;
@@ -7713,7 +7713,7 @@ mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let draft_dir = tempfile::tempdir()?;
@@ -7914,7 +7914,7 @@ mod tests {
                 bank_pair,
                 true,
                 false,
-                4,
+                1,
                 true,
             )?;
             let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
@@ -8054,7 +8054,7 @@ mod tests {
             QWEN4_FITQ2_3BPW_PAIR,
             true,
             false,
-            4,
+            1,
             true,
         )?;
         let fitq_view = CheckpointView::select(fitq_snap.path(), CoreView::Original)?;
@@ -8478,7 +8478,7 @@ mod tests {
             let view = CheckpointView::select(dir.path(), CoreView::Original)?;
             let catalog = Qwen4Fitq2Catalog::open(&view)?;
             let bank_dir = tempfile::tempdir()?;
-            let manifest = install_fitq2_program_bank(bank_dir.path(), pair, true, false, 4, true)?;
+            let manifest = install_fitq2_program_bank(bank_dir.path(), pair, true, false, 1, true)?;
             digest.update(catalog.package_name().as_bytes());
             for (rtx, sparks, onboard) in [(1, 0, 40), (2, 0, 40), (1, 1, 20), (2, 2, 0), (1, 4, 0), (2, 8, 10)] {
                 let (rows, waves) = if sparks == 0 { (4096, 1) } else { (2752, 3) };
@@ -8669,7 +8669,7 @@ mod tests {
             assert!(verify_program_bank(&catalog, &topology, &other_manifest, Request::Auto, SparkReplyFormat::Bf16,
                 &[188]).is_err());
             let pair_dir = tempfile::tempdir()?;
-            let pair_manifest = install_fitq2_program_bank(pair_dir.path(), QWEN4_FITQ2_3BPW_PAIR, false, false, 4,
+            let pair_manifest = install_fitq2_program_bank(pair_dir.path(), QWEN4_FITQ2_3BPW_PAIR, false, false, 1,
                 true)?;
             assert!(verify_program_bank(&catalog, &topology, &pair_manifest, Request::Auto, SparkReplyFormat::Bf16,
                 &[188]).is_err());

@@ -406,13 +406,13 @@ pub fn compact_core_plan_for_rank(
                 let family_meta = programs.family_metadata("dense_trellis_k6").context(
                     "PROGRAMS.json lacks families.dense_trellis_k6 metadata required for FITQ 2.0",
                 )?;
-                let family_srow = family_meta
-                    .get("fitq_srow_bytes")
+                let family_abi = family_meta
+                    .get("fitq_abi")
                     .and_then(serde_json::Value::as_u64);
                 ensure!(
-                    family_srow == Some(4),
+                    family_abi == Some(1),
                     "NemoChonk FITQ 2.0 dense core requires FP32 row-scale C5/C6 AOT bank \
-                     (families.dense_trellis_k6.fitq_srow_bytes == 4, found {family_srow:?}); \
+                     (families.dense_trellis_k6.fitq_abi == 1, found {family_abi:?}); \
                      refusing pre-C5/C6 MC-FITQ program bank"
                 );
             }
@@ -516,14 +516,14 @@ pub fn compact_core_plan_for_rank(
                             policy.native
                         )
                     })?;
-                    let native_srow = native_spec
+                    let native_abi = native_spec
                         .geometry
-                        .get("fitq_srow_bytes")
+                        .get("fitq_abi")
                         .and_then(serde_json::Value::as_u64);
                     ensure!(
-                        native_srow == Some(4),
-                        "NemoChonk FITQ 2.0 dense program {} has geometry.fitq_srow_bytes={native_srow:?}; \
-                         expected 4 (FP32 s_row), refusing pre-C5/C6 MC-FITQ program bank",
+                        native_abi == Some(1),
+                        "NemoChonk FITQ 2.0 dense program {} has geometry.fitq_abi={native_abi:?}; \
+                         expected ABI 1 (FP32 s_row), refusing pre-C5/C6 MC-FITQ program bank",
                         policy.native
                     );
                     if let Some(f) = fused {
@@ -532,14 +532,14 @@ pub fn compact_core_plan_for_rank(
                                 "PROGRAMS.json lacks spec for NemoChonk FITQ 2.0 fused program {f}"
                             )
                         })?;
-                        let fused_srow = fused_spec
+                        let fused_abi = fused_spec
                             .geometry
-                            .get("fitq_srow_bytes")
+                            .get("fitq_abi")
                             .and_then(serde_json::Value::as_u64);
                         ensure!(
-                            fused_srow == Some(4),
-                            "NemoChonk FITQ 2.0 fused program {f} has geometry.fitq_srow_bytes={fused_srow:?}; \
-                             expected 4 (FP32 s_row), refusing pre-C5/C6 MC-FITQ program bank"
+                            fused_abi == Some(1),
+                            "NemoChonk FITQ 2.0 fused program {f} has geometry.fitq_abi={fused_abi:?}; \
+                             expected ABI 1 (FP32 s_row), refusing pre-C5/C6 MC-FITQ program bank"
                         );
                     }
                 }
@@ -1712,7 +1712,7 @@ mod tests {
             let mut seen_entries = BTreeSet::new();
             let mut push_prog = |name: String, cap: usize, k_order: Option<&str>| {
                 if seen_entries.insert(name.clone()) {
-                    let mut geom = json!({ "fitq_srow_bytes": 4 });
+                    let mut geom = json!({ "fitq_abi": 1 });
                     if let Some(order) = k_order {
                         geom["k_order"] = json!(order);
                     }
@@ -1750,7 +1750,7 @@ mod tests {
                 "families": {
                     "dense_trellis_k6": {
                         "abi_version": 1,
-                        "fitq_srow_bytes": 4,
+                        "fitq_abi": 1,
                         "row_policies": row_policies,
                     }
                 },
@@ -1824,13 +1824,13 @@ mod tests {
                 "{label}: expected missing-program refusal, got {err:#}"
             );
 
-            // Fail-closed refusal on pre-C5/C6 MC-FITQ program banks (`fitq_srow_bytes == 2` or
+            // Fail-closed refusal on pre-C5/C6 MC-FITQ program banks (`fitq_abi == 2` or
             // omitted on either `families.dense_trellis_k6` or an individual native program spec)!
             for (tag, mutate_family, mutate_prog) in [
-                ("family fitq_srow_bytes=2", Some(Some(2u64)), None),
-                ("family fitq_srow_bytes omitted", Some(None), None),
-                ("program fitq_srow_bytes=2", None, Some(Some(2u64))),
-                ("program fitq_srow_bytes omitted", None, Some(None)),
+                ("family fitq_abi=2", Some(Some(2u64)), None),
+                ("family fitq_abi omitted", Some(None), None),
+                ("program fitq_abi=2", None, Some(Some(2u64))),
+                ("program fitq_abi omitted", None, Some(None)),
             ] {
                 let mut pre_manifest = manifest.clone();
                 let mut pre_entries = entries.clone();
@@ -1840,10 +1840,10 @@ mod tests {
                         .unwrap();
                     match fam_val {
                         Some(v) => {
-                            obj.insert("fitq_srow_bytes".into(), json!(v));
+                            obj.insert("fitq_abi".into(), json!(v));
                         }
                         None => {
-                            obj.remove("fitq_srow_bytes");
+                            obj.remove("fitq_abi");
                         }
                     }
                 }
@@ -1856,10 +1856,10 @@ mod tests {
                             let geom = entry["geometry"].as_object_mut().unwrap();
                             match prog_val {
                                 Some(v) => {
-                                    geom.insert("fitq_srow_bytes".into(), json!(v));
+                                    geom.insert("fitq_abi".into(), json!(v));
                                 }
                                 None => {
-                                    geom.remove("fitq_srow_bytes");
+                                    geom.remove("fitq_abi");
                                 }
                             }
                         }
@@ -1880,9 +1880,9 @@ mod tests {
                 )
                 .unwrap_err();
                 assert!(
-                    err.to_string().contains("fitq_srow_bytes")
+                    err.to_string().contains("fitq_abi")
                         && err.to_string().contains("pre-C5/C6"),
-                    "{label} ({tag}): expected pre-C5/C6 fitq_srow_bytes refusal, got {err:#}"
+                    "{label} ({tag}): expected pre-C5/C6 fitq_abi refusal, got {err:#}"
                 );
             }
 
@@ -1998,7 +1998,7 @@ mod tests {
         let mut seen_entries = BTreeSet::new();
         let mut push_prog = |name: String, cap: usize, k_order: Option<&str>| {
             if seen_entries.insert(name.clone()) {
-                let mut geom = json!({ "fitq_srow_bytes": 4 });
+                let mut geom = json!({ "fitq_abi": 1 });
                 if let Some(order) = k_order {
                     geom["k_order"] = json!(order);
                 }
@@ -2059,7 +2059,7 @@ mod tests {
             "families": {
                 "dense_trellis_k6": {
                     "abi_version": 1,
-                    "fitq_srow_bytes": 4,
+                    "fitq_abi": 1,
                     "row_policies": row_policies,
                 }
             },
@@ -2082,7 +2082,7 @@ mod tests {
 
         let head_gpu = weights::head_rank(ranks);
 
-        // Baseline: family == 4, all native specs == 4, and both fused specs == 4 -> accepted!
+        // Baseline: family, native and fused specs all use ABI 1.
         {
             let fixture = Fixture::build_for_tests()?;
             let library = fixture.load()?;
@@ -2101,8 +2101,8 @@ mod tests {
             );
         }
 
-        // Mutate ONLY the selected fused program's `geometry.fitq_srow_bytes` (leaving
-        // `families.dense_trellis_k6.fitq_srow_bytes == 4` and EVERY native spec at `4`),
+        // Mutate ONLY the selected fused program's `geometry.fitq_abi` (leaving
+        // `families.dense_trellis_k6.fitq_abi == 1` and every native spec at `1`),
         // testing both `2` and omitted (`None`) on both BF16 `fused_program` and F32 `fused_f32_program`.
         for (target_label, target_name) in [
             ("BF16 fused_program", fused_bf16_full.as_str()),
@@ -2116,10 +2116,10 @@ mod tests {
                         let geom = entry["geometry"].as_object_mut().unwrap();
                         match mutate_val {
                             Some(v) => {
-                                geom.insert("fitq_srow_bytes".into(), json!(v));
+                                geom.insert("fitq_abi".into(), json!(v));
                             }
                             None => {
-                                geom.remove("fitq_srow_bytes");
+                                geom.remove("fitq_abi");
                             }
                         }
                         mutated_count += 1;
@@ -2128,10 +2128,10 @@ mod tests {
                 assert_eq!(mutated_count, 1, "{target_label}: expected exactly one fused spec");
                 let mut mutated_manifest = manifest.clone();
                 mutated_manifest["programs"] = json!(mutated_entries);
-                // Confirm family and all native specs remain at 4.
+                // Confirm family and all native specs remain at ABI 1.
                 assert_eq!(
-                    mutated_manifest["families"]["dense_trellis_k6"]["fitq_srow_bytes"],
-                    json!(4)
+                    mutated_manifest["families"]["dense_trellis_k6"]["fitq_abi"],
+                    json!(1)
                 );
 
                 let fixture = Fixture::build_for_tests()?;
@@ -2151,9 +2151,9 @@ mod tests {
                 assert!(
                     msg.contains("fused program")
                         && msg.contains(target_name)
-                        && msg.contains("fitq_srow_bytes")
+                        && msg.contains("fitq_abi")
                         && msg.contains("pre-C5/C6"),
-                    "{target_label} (fitq_srow_bytes={val_label}): expected fused pre-C5/C6 refusal naming {target_name}, got: {msg}"
+                    "{target_label} (fitq_abi={val_label}): expected fused pre-C5/C6 refusal naming {target_name}, got: {msg}"
                 );
             }
         }

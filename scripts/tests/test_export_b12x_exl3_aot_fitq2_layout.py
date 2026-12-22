@@ -4,12 +4,12 @@ Exercises ``python/tools/aot/export_b12x_exl3_aot.py::export()`` all the way thr
 ``v41_exl3.json`` + ``v41_exl3_bridge.cc`` emission on pure CPU (zero GPU access):
 
 1. Every genuine C6 Option-C FITQ 2.0 routed export (all 12 native ``FITQ_Q_BITS`` and
-   ``FITQ_K4_PAIR`` pairs with ``fitq_srow_bytes == 4``, non-row-addressed, SM120/SM121,
+   ``FITQ_K4_PAIR`` pairs, non-row-addressed, SM120/SM121,
    A16/WS A8, gated SiLU and ungated ``clamped_relu2`` for GLM Flash, Qwen4 MoE, and
    NemoChonk Nano/Flash) emits ``"fitq2_routed_layout": "option_c_input_major"``.
 2. Row-addressed/segments exports (``row_addresses=True``) NEVER emit
    ``"fitq2_routed_layout"`` (both A16 and WS A8).
-3. MC-FITQ / pre-C6 exports (``fitq_srow_bytes == 2`` or pre-C6 SparkInfer tree without
+3. pre-C6 exports (pre-C6 SparkInfer tree without
    ``fitq2_routed.py``) NEVER emit ``"fitq2_routed_layout"`` and stay byte-identical.
 4. Non-FITQ codebooks (``mcg``, ``mul1``, ``mxfp4``) NEVER emit ``"fitq2_routed_layout"``.
 5. Cross-checks the pinned ``third_party/sparkinfer`` C6 routed FITQ kernel modules directly.
@@ -179,7 +179,6 @@ def _setup_exporter(monkeypatch: pytest.MonkeyPatch, sparkinfer_source: Path, co
         row_addresses = bool(kwargs.get("row_addresses", False))
         broadcast_suh = bool(kwargs.get("broadcast_suh", False))
         shared_rot = bool(kwargs.get("ws_shared_fc1_rotation", False))
-        fitq_srow_bytes = kwargs.get("fitq_srow_bytes", 2)
         fitq_q_codes = tuple(FITQ_Q_CODES.get(k) for k in bits) if codebook == "fitq" else (None, None)
 
         is_fitq_a8 = codebook == "fitq" and activations == "a8"
@@ -223,7 +222,6 @@ def _setup_exporter(monkeypatch: pytest.MonkeyPatch, sparkinfer_source: Path, co
             activations=activations,
             row_addresses=row_addresses,
             fc2_dtype=kwargs.get("fc2_dtype", "fp16"),
-            fitq_srow_bytes=fitq_srow_bytes,
             tier_keys=bits,
             fitq_q_codes=fitq_q_codes,
             broadcast_suh=broadcast_suh,
@@ -344,91 +342,91 @@ def test_c6_option_c_layout_stamped_for_all_glmf_qwen4_and_nemochonk_fitq2_expor
         ("glmf-sm120-a16", (12, 0), dict(
             intermediate=2048, experts=288, capacity=16, bits=(2020, 2030), routing="packed",
             topk=8, output_dtype="fp32", hidden=4096, swiglu_limit=10.0,
-            codebook="fitq", fitq_srow_bytes=4,
+            codebook="fitq",
         )),
         ("glmf-sm120-a8", (12, 0), dict(
             intermediate=2048, experts=288, capacity=256, bits=(2020, 2030), routing="packed",
             topk=8, output_dtype="fp32", hidden=4096, swiglu_limit=10.0,
             codebook="fitq", activations="a8", warp_specialized=True, route_block=64,
-            broadcast_suh=True, fitq_q_geometry="glmf", fitq_srow_bytes=4,
+            broadcast_suh=True, fitq_q_geometry="glmf",
         )),
         ("glmf-sm120-direct-a16", (12, 0), dict(
             intermediate=2048, experts=288, capacity=16, bits=(2020, 2030), routing="direct",
             topk=8, output_dtype="fp32", hidden=4096, swiglu_limit=10.0,
-            codebook="fitq", fitq_srow_bytes=4,
+            codebook="fitq",
         )),
         ("glmf-sm121-a16", (12, 1), dict(
             intermediate=1024, experts=288, capacity=256, bits=(2020, 2030), routing="packed",
             topk=8, output_dtype="bf16", hidden=4096, swiglu_limit=10.0,
-            codebook="fitq", warp_specialized=True, route_block=64, fitq_srow_bytes=4,
+            codebook="fitq", warp_specialized=True, route_block=64,
         )),
         # Qwen4 MoE: fq4+fq6 (also flat fq6 with empty tier 0), fq2p5+fq3p5, fq2+fq3, SM120/SM121 A16 & A8
         ("qwen4-fq4fq6-sm120-a16", (12, 0), dict(
             intermediate=512, experts=256, capacity=16, bits=(4, 1046), routing="packed",
             topk=8, output_dtype="fp32", hidden=2048, swiglu_limit=None,
-            codebook="fitq", fitq_srow_bytes=4,
+            codebook="fitq",
         )),
         ("qwen4-fq4fq6-sm121-ws-a16-fused", (12, 1), dict(
             intermediate=256, experts=256, capacity=256, bits=(4, 1046), routing="packed",
             topk=8, output_dtype="bf16", hidden=2048, swiglu_limit=None,
-            codebook="fitq", warp_specialized=True, route_block=64, fitq_srow_bytes=4,
+            codebook="fitq", warp_specialized=True, route_block=64,
         )),
         ("qwen4-fq4fq6-sm120-a8", (12, 0), dict(
             intermediate=512, experts=256, capacity=1024, bits=(4, 1046), routing="packed",
             topk=8, output_dtype="fp32", hidden=2048, swiglu_limit=None,
             codebook="fitq", activations="a8", warp_specialized=True, route_block=64,
-            broadcast_suh=True, fitq_srow_bytes=4,
+            broadcast_suh=True,
         )),
         ("qwen4-fq2p5fq3p5-sm120-a16", (12, 0), dict(
             intermediate=512, experts=256, capacity=16, bits=(10325, 10235), routing="packed",
             topk=8, output_dtype="fp32", hidden=2048, swiglu_limit=None,
-            codebook="fitq", fitq_srow_bytes=4,
+            codebook="fitq",
         )),
         ("qwen4-fq2p5fq3p5-sm120-a8", (12, 0), dict(
             intermediate=512, experts=256, capacity=256, bits=(10325, 10235), routing="packed",
             topk=8, output_dtype="fp32", hidden=2048, swiglu_limit=None,
             codebook="fitq", activations="a8", warp_specialized=True, route_block=64,
-            broadcast_suh=True, fitq_srow_bytes=4,
+            broadcast_suh=True,
         )),
         ("qwen4-fq2p5fq3p5-sm121-a16", (12, 1), dict(
             intermediate=128, experts=128, capacity=256, bits=(10325, 10235), routing="packed",
             topk=8, output_dtype="bf16", hidden=2048, swiglu_limit=None,
-            codebook="fitq", warp_specialized=True, route_block=64, fitq_srow_bytes=4,
+            codebook="fitq", warp_specialized=True, route_block=64,
         )),
         ("qwen4-fq2p5fq3p5-sm121-spark-a8", (12, 1), dict(
             intermediate=256, experts=256, capacity=256, bits=(10325, 10235), routing="packed",
             topk=8, output_dtype="bf16", hidden=2048, swiglu_limit=None,
             codebook="fitq", activations="a8", warp_specialized=True, route_block=64,
-            shared_fc1_rotation=True, fitq_srow_bytes=4,
+            shared_fc1_rotation=True,
         )),
         # NemoChonk Nano & Flash ungated clamped_relu2(16.0): fq2p5+fq3p5 and fq4+fq6 (MTP / flat fq6)
         ("nemochonk-flash-fq2p5fq3p5-sm120-a16", (12, 0), dict(
             intermediate=7168, experts=512, capacity=16, bits=(10325, 10235), routing="packed",
             topk=10, output_dtype="fp32", hidden=1536, swiglu_limit=16.0,
-            activation="clamped_relu2", codebook="fitq", fitq_srow_bytes=4,
+            activation="clamped_relu2", codebook="fitq",
         )),
         ("nemochonk-flash-fq2p5fq3p5-sm120-a8", (12, 0), dict(
             intermediate=3584, experts=512, capacity=256, bits=(10325, 10235), routing="packed",
             topk=10, output_dtype="fp32", hidden=1536, swiglu_limit=16.0,
             activation="clamped_relu2", codebook="fitq", activations="a8",
-            warp_specialized=True, route_block=64, broadcast_suh=True, fitq_srow_bytes=4,
+            warp_specialized=True, route_block=64, broadcast_suh=True,
         )),
         ("nemochonk-nano-fq4fq6-sm120-a16", (12, 0), dict(
             intermediate=4096, experts=512, capacity=16, bits=(4, 1046), routing="packed",
             topk=10, output_dtype="fp32", hidden=768, swiglu_limit=16.0,
-            activation="clamped_relu2", codebook="fitq", fitq_srow_bytes=4,
+            activation="clamped_relu2", codebook="fitq",
         )),
         ("nemochonk-flash-fq2p5fq3p5-sm121-a16", (12, 1), dict(
             intermediate=1792, experts=512, capacity=256, bits=(10325, 10235), routing="packed",
             topk=10, output_dtype="bf16", hidden=1536, swiglu_limit=16.0,
             activation="clamped_relu2", codebook="fitq", warp_specialized=True,
-            route_block=64, fitq_srow_bytes=4,
+            route_block=64,
         )),
         ("nemochonk-nano-fq4fq6-sm121-a16", (12, 1), dict(
             intermediate=2048, experts=512, capacity=256, bits=(4, 1046), routing="packed",
             topk=10, output_dtype="bf16", hidden=768, swiglu_limit=16.0,
             activation="clamped_relu2", codebook="fitq", warp_specialized=True,
-            route_block=64, fitq_srow_bytes=4,
+            route_block=64,
         )),
     ]
 
@@ -448,7 +446,7 @@ def test_c6_option_c_layout_stamped_for_all_glmf_qwen4_and_nemochonk_fitq2_expor
         manifest = exporter.export(
             out, intermediate=512, experts=256, capacity=16, bits=pair, routing="packed",
             topk=8, output_dtype="fp32", hidden=2048, swiglu_limit=None,
-            codebook="fitq", fitq_srow_bytes=4,
+            codebook="fitq",
         )
         assert manifest.get("fitq2_routed_layout") == "option_c_input_major", pair
 
@@ -479,7 +477,7 @@ def test_row_addressed_segments_never_emit_fitq2_routed_layout(
             hidden=4096,
             swiglu_limit=10.0,
             codebook="fitq",
-            fitq_srow_bytes=4,
+
             warp_specialized=True,
             route_block=64,
             ws_dynamic_tiles=True,
@@ -488,7 +486,7 @@ def test_row_addressed_segments_never_emit_fitq2_routed_layout(
         )
         disk = json.loads((out / "v41_exl3.json").read_text(encoding="utf-8"))
         assert manifest["row_addresses"] is True
-        assert manifest["fitq_srow_bytes"] == 4
+        assert manifest["fitq_abi"] == 1
         assert "fitq2_routed_layout" not in manifest, label
         assert "fitq2_routed_layout" not in disk, label
 
@@ -506,48 +504,17 @@ def test_row_addressed_segments_never_emit_fitq2_routed_layout(
             hidden=2048,
             swiglu_limit=None,
             codebook="fitq",
-            fitq_srow_bytes=4,
+
             warp_specialized=True,
             route_block=64,
             row_addresses=True,
         )
 
 
-def test_mc_fitq_srow2_and_pre_c6_pins_never_emit_layout_and_stay_byte_identical(
+def test_pre_c6_pins_never_emit_layout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Existing MC-FITQ (fitq_srow_bytes=2) manifests never emit fitq2_routed_layout and stay
-    byte-identical across pre-C6 and C6 pins; pre-C6 pins never stamp fitq2_routed_layout even
-    for fitq_srow_bytes=4."""
-    c6_tree = _make_fake_c6_tree(tmp_path, has_fitq2_routed=True)
     pre_c6_tree = _make_fake_c6_tree(tmp_path, has_fitq2_routed=False)
-
-    mc_cases = [
-        ("mc-fq2fq3", (12, 0), dict(
-            intermediate=2048, experts=288, capacity=16, bits=(2020, 2030), routing="packed",
-            topk=8, output_dtype="fp32", hidden=4096, swiglu_limit=10.0,
-            codebook="fitq", fitq_srow_bytes=2,
-        )),
-        ("mc-fq4fq6", (12, 1), dict(
-            intermediate=1024, experts=288, capacity=256, bits=(4, 1046), routing="packed",
-            topk=8, output_dtype="bf16", hidden=4096, swiglu_limit=10.0,
-            codebook="fitq", warp_specialized=True, route_block=64, fitq_srow_bytes=2,
-        )),
-        ("mc-fq2p5fq3p5-clamped", (12, 0), dict(
-            intermediate=4096, experts=512, capacity=16, bits=(10325, 10235), routing="packed",
-            topk=10, output_dtype="fp32", hidden=768, swiglu_limit=16.0,
-            activation="clamped_relu2", codebook="fitq", fitq_srow_bytes=2,
-        )),
-    ]
-    for label, compute, kwargs in mc_cases:
-        out_c6 = tmp_path / f"{label}-c6"
-        out_pre = tmp_path / f"{label}-pre"
-        m_c6 = _setup_exporter(monkeypatch, c6_tree, compute=compute).export(out_c6, **kwargs)
-        m_pre = _setup_exporter(monkeypatch, pre_c6_tree, compute=compute).export(out_pre, **kwargs)
-        assert "fitq2_routed_layout" not in m_c6, label
-        assert "fitq2_routed_layout" not in m_pre, label
-        assert (out_c6 / "v41_exl3.json").read_bytes() == (out_pre / "v41_exl3.json").read_bytes(), label
-
     # Pre-C6 SparkInfer pin (no fitq2_routed.py) never stamps fitq2_routed_layout even for srow=4.
     pre_exporter = _setup_exporter(monkeypatch, pre_c6_tree, compute=(12, 0))
     for bits in ((2020, 2030), (10325, 10235), (4, 1046)):
@@ -564,9 +531,9 @@ def test_mc_fitq_srow2_and_pre_c6_pins_never_emit_layout_and_stay_byte_identical
             hidden=2048,
             swiglu_limit=None,
             codebook="fitq",
-            fitq_srow_bytes=4,
+
         )
-        assert manifest["fitq_srow_bytes"] == 4
+        assert manifest["fitq_abi"] == 1
         assert "fitq2_routed_layout" not in manifest, bits
 
 
@@ -595,28 +562,23 @@ def test_non_fitq_codebooks_and_invalid_inputs_never_emit_fitq2_routed_layout(
             hidden=5120,
             swiglu_limit=10.0,
             codebook=codebook,
-            fitq_srow_bytes=None,
+
         )
         disk = json.loads((out / "v41_exl3.json").read_text(encoding="utf-8"))
         assert "fitq2_routed_layout" not in manifest, label
         assert "fitq2_routed_layout" not in disk, label
 
-    # Direct helper checks cover mxfp4, omitted/2-byte srow, row_addresses, wire_input,
+    # Direct helper checks cover mxfp4, row_addresses, wire_input,
     # compact_weights, and non-canonical tier tuples.
     for codebook in ("mcg", "mul1", "mxfp4"):
-        for srow in (None, 2, 4):
-            assert exporter.fitq2_routed_layout(codebook, (2020, 2030), srow) is None
-            assert exporter.fitq2_routed_layout(codebook, (4, 1046), srow) is None
-    for srow in (None, 2, 4.0):
-        assert exporter.fitq2_routed_layout("fitq", (2020, 2030), srow) is None
-        assert exporter.fitq2_routed_layout("fitq", (10325, 10235), srow) is None
-        assert exporter.fitq2_routed_layout("fitq", (4, 1046), srow) is None
-    assert exporter.fitq2_routed_layout("fitq", (4, 1046), 4, row_addresses=True) is None
-    assert exporter.fitq2_routed_layout("fitq", (2020, 2030), 4, row_addresses=True) is None
-    assert exporter.fitq2_routed_layout("fitq", (2020, 2030), 4, wire_input=True) is None
-    assert exporter.fitq2_routed_layout("fitq", (2020, 2030), 4, compact_weights=True) is None
+        assert exporter.fitq2_routed_layout(codebook, (2020, 2030)) is None
+        assert exporter.fitq2_routed_layout(codebook, (4, 1046)) is None
+    assert exporter.fitq2_routed_layout("fitq", (4, 1046), row_addresses=True) is None
+    assert exporter.fitq2_routed_layout("fitq", (2020, 2030), row_addresses=True) is None
+    assert exporter.fitq2_routed_layout("fitq", (2020, 2030), wire_input=True) is None
+    assert exporter.fitq2_routed_layout("fitq", (2020, 2030), compact_weights=True) is None
     for bad_bits in ((1046,), (2025, 2035), (4, 5), (2030, 2020), (1046, 4)):
-        assert exporter.fitq2_routed_layout("fitq", bad_bits, 4) is None
+        assert exporter.fitq2_routed_layout("fitq", bad_bits) is None
 
 
 def test_pinned_sparkinfer_c6_routed_kernels_all_route_through_fitq2_routed(
@@ -648,8 +610,7 @@ def test_pinned_sparkinfer_c6_routed_kernels_all_route_through_fitq2_routed(
 
     # Also prove the real _pinned_sparkinfer.SOURCE resolves option_c_input_major on the pinned tree.
     exporter = _setup_exporter(monkeypatch, ROOT / "third_party/sparkinfer", compute=(12, 0))
-    assert exporter.fitq2_routed_layout("fitq", (2020, 2030), 4) == "option_c_input_major"
-    assert exporter.fitq2_routed_layout("fitq", (10325, 10235), 4) == "option_c_input_major"
-    assert exporter.fitq2_routed_layout("fitq", (4, 1046), 4) == "option_c_input_major"
-    assert exporter.fitq2_routed_layout("fitq", (4, 1046), 4, row_addresses=True) is None
-    assert exporter.fitq2_routed_layout("fitq", (4, 1046), 2) is None
+    assert exporter.fitq2_routed_layout("fitq", (2020, 2030)) == "option_c_input_major"
+    assert exporter.fitq2_routed_layout("fitq", (10325, 10235)) == "option_c_input_major"
+    assert exporter.fitq2_routed_layout("fitq", (4, 1046)) == "option_c_input_major"
+    assert exporter.fitq2_routed_layout("fitq", (4, 1046), row_addresses=True) is None

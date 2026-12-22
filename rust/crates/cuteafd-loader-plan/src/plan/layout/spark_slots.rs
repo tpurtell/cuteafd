@@ -448,7 +448,7 @@ fn validate_exl3_owner_manifests(
                 && tiers.is_none_or(|t| m["bits"] == serde_json::json!(t)),
                 "invalid DeepSeek V4.1 SM121 EXL3 manifest for width{width}/m{cap}");
             if let Some(codebook) = codebook {
-                codebook.check_aot_manifest(m)?;
+                codebook.check_aot_codebook(m)?;
                 check_activations("DeepSeek V4.1", codebook, m, width, cap, fitq_prefill)?;
             }
         }
@@ -468,7 +468,7 @@ fn validate_exl3_owner_manifests(
                 "invalid Qwen4 MoE SM121 EXL3 manifest for width{width}/m{cap}"
             );
             if let Some(cb) = codebook {
-                cb.check_aot_manifest(m)?;
+                cb.check_aot_codebook(m)?;
                 check_activations("Qwen4 MoE", cb, m, width, cap, fitq_prefill)?;
             }
         }
@@ -490,7 +490,7 @@ fn validate_exl3_owner_manifests(
                 "invalid NemoChonk SM121 EXL3 manifest for width{width}/m{cap}"
             );
             if let Some(cb) = codebook {
-                cb.check_aot_manifest(m)?;
+                cb.check_aot_codebook(m)?;
                 check_activations("NemoChonk", cb, m, width, cap, fitq_prefill)?;
             }
         }
@@ -663,10 +663,10 @@ pub fn recorded_exl3_owner(rows: &[serde_json::Value], family: &str,
     let (manifests, fitq_prefill) = select_recorded_exl3_manifests(
         rows, family, geometry, width, compact, codebook, tiers, &capacities, requested,
     )?;
-    // Static rows describe scratch shared by both scale widths. Installed packages
-    // still require the exact checkpoint codebook and scale width.
+    // Recorded rows describe scratch. Installed kernels additionally pass the ABI
+    // check in routed_capacity_manifest before owner validation.
     validate_exl3_owner_manifests(&manifests, geometry, width, compact,
-        codebook.map(cuteafd_loader_io::Exl3Codebook::marker_book), tiers, &capacities, fitq_prefill)?;
+        codebook, tiers, &capacities, fitq_prefill)?;
     Ok((exl3_owner_bytes_from_manifests(&manifests, geometry, width, world, compact, extent)?, fitq_prefill))
 }
 

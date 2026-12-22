@@ -259,14 +259,14 @@ fn mc_expert_catalog_selects_the_qwen4moe_package_per_quant() -> anyhow::Result<
 /// The routed packages the plan names, per stored expert width and codebook.
 #[test]
 fn mc_package_follows_the_routed_width_family() {
-    use cuteafd_loader_io::{Exl3Codebook::Fitq, Exl3Codebook::Mcg, Exl3Codebook::Mul1};
+    use cuteafd_loader_io::{Exl3Codebook::FitqF32, Exl3Codebook::Mcg, Exl3Codebook::Mul1};
     for (bits, codebook, package) in [(4, Mcg, Some("qwen4moe:exl3-k45")), (5, Mul1, Some("qwen4moe:exl3-k45-mul1")),
         (2, Mcg, Some("qwen4moe:exl3-k23")), (2, Mul1, Some("qwen4moe:exl3-k23-mul1")),
         // Uniform MCG/MUL1 K3 runs on the K2/K3 package's K3 tier (#796 C4).
         (3, Mcg, Some("qwen4moe:exl3-k23")), (3, Mul1, Some("qwen4moe:exl3-k23-mul1")),
-        (4, Fitq, Some("qwen4moe:exl3-k4q4k6-fitq")), (1046, Fitq, Some("qwen4moe:exl3-k4q4k6-fitq")), (6, Fitq, None),
-        (2, Fitq, None), (3, Fitq, None), (25, Fitq, None),
-        (6, Mcg, None), (5, Fitq, None), (8, Fitq, None),
+        (4, FitqF32, Some("qwen4moe:exl3-k4q4k6-fitq")), (1046, FitqF32, Some("qwen4moe:exl3-k4q4k6-fitq")), (6, FitqF32, None),
+        (2, FitqF32, None), (3, FitqF32, None), (25, FitqF32, None),
+        (6, Mcg, None), (5, FitqF32, None), (8, FitqF32, None),
         (25, Mcg, None), (25, Mul1, None)] {
         assert_eq!(mc_package(Some([4, 1046]), bits, codebook).as_deref(), package, "K{bits} {codebook:?}");
     }

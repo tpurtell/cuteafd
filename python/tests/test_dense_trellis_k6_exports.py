@@ -624,28 +624,33 @@ def test_pinned_sparkinfer_trellis_input_emits_k_order_fitq2():
     assert 'g["k_order"] = "fitq2"' in text
 
 
-@pytest.mark.parametrize("width", [2, 4])
-def test_fitq_srow_specializes_weight_readers_including_live(monkeypatch, width):
+def test_fitq_weight_readers_use_fixed_abi_including_live(monkeypatch):
     module = _fitq_exporter(monkeypatch, True, fused=True, a8=True, q4k6=True)
     families = ("glmf", "qwen4moe")
     programs = module["programs"](families=families, input_dtype="bf16")
     programs += module["glmf_fused_k8_live_programs"](families=families)
-    original = [("dense_trellis_k6", *item) for item in programs]
-    work, manifest = original.copy(), {}
-    module["bind_fitq_srow"](work, manifest, width)
-    assert manifest == {"fitq_srow_bytes": width}
+    work = [("dense_trellis_k6", *item) for item in programs]
+    manifest = {}
+    module["bind_fitq_abi"](work, manifest)
+    assert manifest == {"fitq_abi": 1}
     specialized = set()
-    for old, new in zip(original, work, strict=True):
-        _, stem, op, params, compile_program = new
+    for _, stem, op, params, compile_program in work:
         if "fitq_" not in stem or op.startswith("trellis_input"):
-            assert new == old
+            assert "fitq_abi" not in params
             continue
-        assert params == {**old[3], "fitq_srow_bytes": width}
-        assert compile_program() == params
+        assert "fitq_srow_bytes" not in params
+        assert {**compile_program(), "fitq_abi": 1} == params
         specialized.add((op, stem.endswith("_live")))
     assert {("trellis_linear", False), ("trellis_linear_fused", True),
             ("trellis_linear_fitq_h128_a8", False)} <= specialized
 
+    def legacy_compiler(*, fitq_srow_bytes=2):
+        raise AssertionError("must reject before compilation")
+
+    with pytest.raises(ValueError, match="legacy SparkInfer"):
+        module["bind_fitq_abi"]([
+            ("dense_trellis_k6", "old", "trellis_linear", {"codebook": "fitq_t4"}, legacy_compiler),
+        ], {})
 
 def test_glmf_fitq_a8_prefill_programs_follow_the_pinned_tree(monkeypatch):
     families = _glmf_build(monkeypatch)
@@ -678,7 +683,7 @@ def test_glmf_fitq_a8_prefill_programs_follow_the_pinned_tree(monkeypatch):
     assert len(names) == len(set(names)) == 2 * 18
 
 
-def test_int8_decode_exports_need_the_row_scales_and_replies_the_engine_runs(monkeypatch, capsys):
+def test_int8_decode_exports_require_supported_tiers_replies_and_rows(monkeypatch):
     tools = Path(__file__).resolve().parents[1] / "tools"
     for folder in ("aot", "lib"):
         monkeypatch.syspath_prepend(str(tools / folder))
@@ -692,13 +697,9 @@ def test_int8_decode_exports_need_the_row_scales_and_replies_the_engine_runs(mon
 
     dense, routed = load("export_b12x_dsv4_aot"), load("export_b12x_exl3_aot")
     common = ["--output-dir", "/unused", "--fitq-a8-decode"]
-    assert dense.parse_args([*common, "--fitq-srow-bytes", "4"]).fitq_a8_decode
-    for scales in ([], ["--fitq-srow-bytes", "2"]):
-        with pytest.raises(SystemExit):
-            dense.parse_args([*common, *scales])
-        assert "--fitq-a8-decode requires --fitq-srow-bytes 4" in capsys.readouterr().err
-    options = dict(codebook="fitq", activations="a8", a8_decode=True, output_dtype="fp32", fitq_srow_bytes=4)
-    for change in (dict(fitq_srow_bytes=2), dict(output_dtype="bf16"), dict(capacity=80), dict(bits=(4, 1035))):
+    assert dense.parse_args(common).fitq_a8_decode
+    options = dict(codebook="fitq", activations="a8", a8_decode=True, output_dtype="fp32")
+    for change in (dict(output_dtype="bf16"), dict(capacity=80), dict(bits=(4, 1035))):
         asked = {**dict(capacity=16, bits=(10325, 10235)), **options, **change}
         with pytest.raises(ValueError, match="EXL3 INT8 decode requires"):
             routed.export(Path("/unused"), 512, 256, routing="packed", **asked)
@@ -728,8 +729,8 @@ def test_fitq_int8_decode_only_adds_one_core_per_fitq_projection(monkeypatch):
         assert params == dict(input_features=policy["input_features"], output_features=policy["output_features"],
                               bits=policy.get("bits", 6), codebook=policy["codebook"], sharded_side=policy["sharded_side"],
                               rotation_count=1, max_rows=64, input_dtype="bf16")
-    module["bind_fitq_srow"](work, manifest, 4)
-    assert all(item[3]["fitq_srow_bytes"] == 4 for item in work[len(exact_work):]), "with the checkpoint's row scales"
+    module["bind_fitq_abi"](work, manifest)
+    assert all(item[3]["fitq_abi"] == 1 for item in work[len(exact_work):]), "with the checkpoint's row scales"
 
 
 QWEN4MOE_GEOMETRIES = {(2048, 8192, 1), (2048, 4096, 1), (4096, 2048, 1), (2048, 512, 1), (2048, 640, 1),
@@ -1662,7 +1663,7 @@ def test_nemochonk_dense_trellis_fitq_and_zero_collateral_drift(monkeypatch, tmp
 def test_muse_glimmer_fitq2_dense_k6_shapes_and_zero_collateral_drift(monkeypatch):
     """#1074 Muse-Glimmer-1.5-30B FITQ 2.0 dense fq6 shapes: 10 exact H128-aligned TP1/TP2
     geometries, F32 egress on TP2 side=2 reductions, FITQ q4k6 + A8 prefill only (no MCG/MUL1/K8),
-    fitq_srow_bytes=4 binding, clean empty export when dense FITQ is unsupported, and zero drift on
+    fitq_abi=1 binding, clean empty export when dense FITQ is unsupported, and zero drift on
     every existing family."""
     plain = _fitq_exporter(monkeypatch, True, fused=True, a8=True, q4k6=True)
 
@@ -1708,16 +1709,16 @@ def test_muse_glimmer_fitq2_dense_k6_shapes_and_zero_collateral_drift(monkeypatc
         assert len(f"dense_trellis_k6_{policy['native_program']}".encode("utf-8")) < 128
         assert len(f"dense_trellis_k6_{policy['a8_program']}".encode("utf-8")) < 128
 
-    # bind_fitq_srow(..., 4) binds FP32 row scales to all 20 FITQ linears (10 A16 + 10 A8) and leaves transforms alone.
+    # bind_fitq_abi(...) binds FP32 row scales to all 20 FITQ linears (10 A16 + 10 A8) and leaves transforms alone.
     work = [("dense_trellis_k6", *item) for item in progs]
     fam_manifest = {}
-    plain["bind_fitq_srow"](work, fam_manifest, 4)
-    assert fam_manifest == {"fitq_srow_bytes": 4}
+    plain["bind_fitq_abi"](work, fam_manifest)
+    assert fam_manifest == {"fitq_abi": 1}
     fitq_entries = [entry for entry in work if entry[2].startswith("trellis_linear")]
     transform_entries = [entry for entry in work if not entry[2].startswith("trellis_linear")]
     assert len(fitq_entries) == 20
-    assert all(entry[3]["fitq_srow_bytes"] == 4 for entry in fitq_entries)
-    assert all("fitq_srow_bytes" not in entry[3] for entry in transform_entries)
+    assert all(entry[3]["fitq_abi"] == 1 for entry in fitq_entries)
+    assert all("fitq_abi" not in entry[3] for entry in transform_entries)
 
     # Older pin without dense FITQ emits zero policies and zero orphaned transforms for glimmer.
     no_fitq = _fitq_exporter(monkeypatch, False)

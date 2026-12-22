@@ -17,7 +17,7 @@ pub const KEY: &str = "EXL3_PREFILL";
 /// Codebooks whose int8 prefill passed the engine's fidelity check, so `auto` runs it. MUL1's is DeepSeek V4.1's,
 /// and only without Sparks ([`Request::for_v41_sparks`], #898).
 pub const AUTO_INT8: &[cuteafd_loader_io::Exl3Codebook] =
-    &[cuteafd_loader_io::Exl3Codebook::Fitq, cuteafd_loader_io::Exl3Codebook::Mul1];
+    &[cuteafd_loader_io::Exl3Codebook::FitqF32, cuteafd_loader_io::Exl3Codebook::Mul1];
 
 /// What a launch asks for: one mode for every part, or `core:<mode>,rtx:<mode>` ([`Request::Parts`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -150,12 +150,12 @@ impl Request {
     /// What the routed experts of a checkpoint run: `codebook` of its EXL3 experts (`None`: it has none), from a
     /// package that `ships_a8` (carries `m<capacity>-a8` prefill programs).
     pub fn routed_for(self, codebook: Option<cuteafd_loader_io::Exl3Codebook>, ships_a8: bool) -> anyhow::Result<Policy> {
-        use cuteafd_loader_io::Exl3Codebook::{Fitq, Mul1};
+        use cuteafd_loader_io::Exl3Codebook::{FitqF32, Mul1};
         // MCG has no int8 form, whatever a package claims.
-        let runs = ships_a8 && codebook.is_some_and(|codebook| matches!(codebook.marker_book(), Fitq | Mul1));
+        let runs = ships_a8 && codebook.is_some_and(|codebook| matches!(codebook, FitqF32 | Mul1));
         match self.modes().1 {
             Mode::Exact => Ok(Policy::Exact),
-            Mode::Auto if runs && codebook.is_some_and(|codebook| AUTO_INT8.contains(&codebook.marker_book())) => Ok(Policy::Int8),
+            Mode::Auto if runs && codebook.is_some_and(|codebook| AUTO_INT8.contains(&codebook)) => Ok(Policy::Int8),
             Mode::Auto => Ok(Policy::Exact),
             Mode::Int8 if runs => Ok(Policy::Int8),
             Mode::Int8 => Err(no_int8(&match codebook {
@@ -179,28 +179,28 @@ impl Request {
         ships_a8: bool,
     ) -> anyhow::Result<Policy> {
         use cuteafd_loader_io::formats::exl3_storage::{fitq_supports_spark_a8, tier_tag};
-        use cuteafd_loader_io::Exl3Codebook::{Fitq, Mul1};
+        use cuteafd_loader_io::Exl3Codebook::{FitqF32, Mul1};
         let fitq_a8_eligible = !codebook.is_some_and(cuteafd_loader_io::Exl3Codebook::is_fitq)
             || fitq_supports_spark_a8(tiers);
         let runs = ships_a8
             && is_gated
             && fitq_a8_eligible
-            && codebook.is_some_and(|c| matches!(c.marker_book(), Fitq | Mul1));
+            && codebook.is_some_and(|c| matches!(c, FitqF32 | Mul1));
         match self.modes().1 {
             Mode::Exact => Ok(Policy::Exact),
-            Mode::Auto if runs && codebook.is_some_and(|c| AUTO_INT8.contains(&c.marker_book())) => {
+            Mode::Auto if runs && codebook.is_some_and(|c| AUTO_INT8.contains(&c)) => {
                 Ok(Policy::Int8)
             }
             Mode::Auto => Ok(Policy::Exact),
             Mode::Int8 if runs => Ok(Policy::Int8),
             Mode::Int8 => {
-                let why = match codebook.map(cuteafd_loader_io::Exl3Codebook::marker_book) {
+                let why = match codebook {
                     None => "this launch runs no EXL3 experts".into(),
-                    Some(Fitq) if !is_gated => format!(
+                    Some(FitqF32) if !is_gated => format!(
                         "ungated FITQ K{} Spark routed experts run A16 only (no Spark A8 kernel)",
                         tier_tag(tiers)
                     ),
-                    Some(Fitq) if !fitq_a8_eligible => format!(
+                    Some(FitqF32) if !fitq_a8_eligible => format!(
                         "general FITQ K{} Spark routed experts run A16 only (Spark A8 is restricted to shipped fq2/fq3 and t4/q4k6 pairs)",
                         tier_tag(tiers)
                     ),
@@ -263,7 +263,7 @@ impl Request {
             match int8_codebook(family) {
                 _ if routed != Self::Int8 => Ok(()),
                 None => Err(no_int8(&format!("CuteAFD has none for {family}"))),
-                Some(has) => routed.routed_for(codebook, codebook.is_some_and(|book| book.marker_book() == has)).map(drop),
+                Some(has) => routed.routed_for(codebook, codebook.is_some_and(|book| book == has)).map(drop),
             }
         };
         check.and_then(|()| match self {
@@ -285,10 +285,10 @@ fn dense_only_int8(family: &str) -> bool {
 /// Whether `family` runs a dense core of a checkpoint in `codebook` with int8 prefill: FITQ's core and MUL1's dense
 /// core of GLM 5.3 Flash and Qwen4 MoE, and the FITQ2-K6 dense core of Muse-Glimmer.
 pub fn dense_int8(family: &str, codebook: Option<cuteafd_loader_io::Exl3Codebook>) -> bool {
-    use cuteafd_loader_io::Exl3Codebook::{Fitq, Mul1};
+    use cuteafd_loader_io::Exl3Codebook::{FitqF32, Mul1};
     match family {
-        "glm5_flash" | "qwen4_moe" => codebook.is_some_and(|book| matches!(book.marker_book(), Fitq | Mul1)),
-        "muse_glimmer" => codebook.is_some_and(|book| book.marker_book() == Fitq),
+        "glm5_flash" | "qwen4_moe" => codebook.is_some_and(|book| matches!(book, FitqF32 | Mul1)),
+        "muse_glimmer" => codebook.is_some_and(|book| book == FitqF32),
         _ => false,
     }
 }
@@ -301,7 +301,7 @@ pub const V41_INT8_SPARKS: [usize; 3] = [2, 3, 6];
 /// The codebook whose experts `family` can prefill in int8. `None`: it has no int8 prefill path.
 pub fn int8_codebook(family: &str) -> Option<cuteafd_loader_io::Exl3Codebook> {
     match family {
-        "glm5_flash" | "qwen4_moe" => Some(cuteafd_loader_io::Exl3Codebook::Fitq),
+        "glm5_flash" | "qwen4_moe" => Some(cuteafd_loader_io::Exl3Codebook::FitqF32),
         "deepseek_v41" => Some(cuteafd_loader_io::Exl3Codebook::Mul1),
         _ => None,
     }
@@ -446,9 +446,9 @@ mod tests {
 
     #[test]
     fn auto_runs_int8_only_where_the_codebook_passed_and_the_package_has_it() {
-        use cuteafd_loader_io::Exl3Codebook::{Fitq, Mcg, Mul1};
+        use cuteafd_loader_io::Exl3Codebook::{FitqF32, Mcg, Mul1};
         assert_eq!(Request::default(), Request::Auto);
-        for (codebook, ships_a8, auto) in [(Some(Fitq), true, Policy::Int8), (Some(Fitq), false, Policy::Exact),
+        for (codebook, ships_a8, auto) in [(Some(FitqF32), true, Policy::Int8), (Some(FitqF32), false, Policy::Exact),
             (Some(Mul1), true, Policy::Int8), (Some(Mul1), false, Policy::Exact),
             (Some(Mcg), true, Policy::Exact), (Some(Mcg), false, Policy::Exact), (None, false, Policy::Exact)] {
             assert_eq!(Request::Auto.routed_for(codebook, ships_a8).unwrap(), auto, "{codebook:?} {ships_a8}");
@@ -525,14 +525,14 @@ mod tests {
         assert_eq!((parts.core(), parts.routed()), (Request::Int8, Request::Exact));
         for request in [Request::Auto, Request::Int8, Request::Exact] { assert_eq!((request.core(), request.routed()), (request, request)); }
         // The cores take the core part, the routed experts the routed part.
-        use cuteafd_loader_io::Exl3Codebook::{Fitq, Mul1};
+        use cuteafd_loader_io::Exl3Codebook::{FitqF32, Mul1};
         assert_eq!((parts.fitq_core(), parts.mul1_core()), (Policy::Int8, Policy::Int8));
         assert_eq!(parts.routed_for(Some(Mul1), true).unwrap(), Policy::Exact);
         assert_eq!(parts.routed_for_spark_tiers(Some(Mul1), &[4, 5], true, true).unwrap(), Policy::Exact);
         let routed_only = Request::Parts { core: M::Exact, routed: M::Int8 };
         assert_eq!((routed_only.fitq_core(), routed_only.mul1_core()), (Policy::Exact, Policy::Exact));
-        assert_eq!(routed_only.routed_for(Some(Fitq), true).unwrap(), Policy::Int8);
-        assert!(routed_only.routed_for(Some(Fitq), false).unwrap_err().to_string().contains("needs int8 prefill programs"));
+        assert_eq!(routed_only.routed_for(Some(FitqF32), true).unwrap(), Policy::Int8);
+        assert!(routed_only.routed_for(Some(FitqF32), false).unwrap_err().to_string().contains("needs int8 prefill programs"));
         // A MUL1 dense core runs int8 only when asked: `auto` keeps it at 16 bits.
         for (request, core) in [(Request::Auto, Policy::Exact), (Request::Exact, Policy::Exact), (Request::Int8, Policy::Int8),
             (Request::Parts { core: M::Auto, routed: M::Int8 }, Policy::Exact)] {
@@ -557,12 +557,12 @@ mod tests {
     /// MUL1's, of GLM 5.3 Flash and Qwen4 MoE.
     #[test]
     fn parts_are_checked_against_the_checkpoint_each() {
-        use cuteafd_loader_io::Exl3Codebook::{Fitq, FitqF32, Mcg, Mul1};
+        use cuteafd_loader_io::Exl3Codebook::{FitqF32, Mcg, Mul1};
         use Mode as M;
         let snapshot = std::path::Path::new("/hub/models--org--Model/snapshots/abc");
         for family in ["glm5_flash", "qwen4_moe", "deepseek_v41", "kimi_k3"] {
-            for codebook in [None, Some(Fitq), Some(FitqF32), Some(Mcg), Some(Mul1)] {
-                let dense = matches!(family, "glm5_flash" | "qwen4_moe") && matches!(codebook, Some(Fitq | FitqF32 | Mul1));
+            for codebook in [None, Some(FitqF32), Some(Mcg), Some(Mul1)] {
+                let dense = matches!(family, "glm5_flash" | "qwen4_moe") && matches!(codebook, Some(FitqF32 | Mul1));
                 assert_eq!(dense_int8(family, codebook), dense, "{family} {codebook:?}");
                 for routed in [M::Auto, M::Exact] {
                     let asked = Request::Parts { core: M::Int8, routed }.check_checkpoint(snapshot, family, codebook);
@@ -594,7 +594,7 @@ mod tests {
     /// and for every checkpoint of the others without experts in their codebook. `auto` and `exact` pass everywhere.
     #[test]
     fn int8_is_refused_by_model_name_wherever_no_package_could_run_it() {
-        use cuteafd_loader_io::Exl3Codebook::{Fitq, Mcg, Mul1};
+        use cuteafd_loader_io::Exl3Codebook::{FitqF32, Mcg, Mul1};
         let snapshot = std::path::Path::new("/hub/models--org--Model/snapshots/abc");
         let declared = |quant: serde_json::Value| declared_codebook(&serde_json::json!({"quantization_config": quant}));
         use serde_json::json;
@@ -602,8 +602,8 @@ mod tests {
             json!({"quant_method": "exl3"}), json!({"quant_method": "fp8"}), json!(null)].map(declared),
             [None, Some(Mul1), Some(Mcg), None, None]);
         for family in ["glm5_flash", "qwen4_moe", "qwen4", "kimi_k3", "hy4", "inkling2", "deepseek_v41", "lfm3", "unknown"] {
-            let has = match family { "glm5_flash" | "qwen4_moe" => Some(Fitq), "deepseek_v41" => Some(Mul1), _ => None };
-            for codebook in [None, Some(Fitq), Some(Mcg), Some(Mul1)] {
+            let has = match family { "glm5_flash" | "qwen4_moe" => Some(FitqF32), "deepseek_v41" => Some(Mul1), _ => None };
+            for codebook in [None, Some(FitqF32), Some(Mcg), Some(Mul1)] {
                 for request in [Request::Auto, Request::Exact] { request.check_checkpoint(snapshot, family, codebook).unwrap(); }
                 let asked = Request::Int8.check_checkpoint(snapshot, family, codebook);
                 if has.is_some() && codebook == has { asked.unwrap(); continue; }
@@ -637,7 +637,7 @@ mod tests {
             if core { parts.push(("core", request.fitq_core())); }
             for (part, ships_a8) in [("rtx", rtx), ("sparks", sparks)] {
                 if let Some(ships_a8) = ships_a8 {
-                    parts.push((part, request.routed_for(Some(cuteafd_loader_io::Exl3Codebook::Fitq), ships_a8)?));
+                    parts.push((part, request.routed_for(Some(cuteafd_loader_io::Exl3Codebook::FitqF32), ships_a8)?));
                 }
             }
             Ok(parts)
@@ -746,28 +746,28 @@ mod tests {
     /// FC2 finalizes the top-k sum (#647). Neither leaves FC2 rows for a compressed reply.
     #[test]
     fn fitq_refuses_compressed_spark_prefill_replies_only_with_spark_layers() {
-        use cuteafd_loader_io::Exl3Codebook::{Fitq, Mcg, Mul1};
+        use cuteafd_loader_io::Exl3Codebook::{FitqF32, Mcg, Mul1};
         use cuteafd_core::SparkReplyFormat::{Bf16, Fp8, Nvfp4};
         for format in [Fp8, Nvfp4] {
             for policy in [Request::Auto, Request::Int8, Request::Exact] {
-                let error = check_spark_replies(policy, Some(Fitq), true, format).unwrap_err().to_string();
+                let error = check_spark_replies(policy, Some(FitqF32), true, format).unwrap_err().to_string();
                 assert!(error.contains("SPARK_PREFILL_REPLY_FORMAT") && error.contains(&format!("EXL3_PREFILL={policy}"))
                     && error.contains("no FC2 rows"), "{error}");
                 // A placement with no routed layer on a Spark, and other codebooks.
-                check_spark_replies(policy, Some(Fitq), false, format).unwrap();
+                check_spark_replies(policy, Some(FitqF32), false, format).unwrap();
                 for codebook in [Some(Mcg), Some(Mul1), None] {
                     check_spark_replies(policy, codebook, true, format).unwrap();
                 }
             }
         }
         for policy in [Request::Auto, Request::Int8, Request::Exact] {
-            check_spark_replies(policy, Some(Fitq), true, Bf16).unwrap();
+            check_spark_replies(policy, Some(FitqF32), true, Bf16).unwrap();
         }
     }
 
     /// Locked contract (#31367): `auto` selects Spark A16 for general FITQ pairs including
     /// `2.5+3.5` (and for ungated experts), preserves shipped `fq2/fq3` and `t4/q4k6` A8
-    /// where supported (for both F16 and F32 row scales), and rejects forced `EXL3_PREFILL=int8`
+    /// where supported, and rejects forced `EXL3_PREFILL=int8`
     /// wherever unsupported.
     #[test]
     fn spark_a16_auto_for_general_fitq_preserves_legacy_q_and_refuses_forced_a8() {
@@ -775,10 +775,11 @@ mod tests {
             FITQ_FQ2, FITQ_FQ3, FITQ_FQ_TIERS, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K2P5_Q2K3P5_TIERS,
             FITQ_Q3K4P5, FITQ_SPLIT_TIERS,
         };
-        use cuteafd_loader_io::Exl3Codebook::{Fitq, FitqF32, Mcg, Mul1};
+        use cuteafd_loader_io::Exl3Codebook::{FitqF32, Mcg, Mul1};
 
         // General / half-step FITQ pairs including 2.5+3.5: auto -> A16, forced int8 -> Err.
-        for book in [Fitq, FitqF32] {
+        {
+            let book = FitqF32;
             for tiers in [
                 &FITQ_Q3K2P5_Q2K3P5_TIERS[..],
                 &[FITQ_Q3K2P5][..],
@@ -853,29 +854,28 @@ mod tests {
 
     #[test]
     fn muse_glimmer_accepts_dense_int8_only_on_fitq_and_refuses_routed_int8() {
-        use cuteafd_loader_io::Exl3Codebook::{Fitq, FitqF32, Mcg, Mul1};
+        use cuteafd_loader_io::Exl3Codebook::{FitqF32, Mcg, Mul1};
         use Mode as M;
         let snapshot = std::path::Path::new("/hub/models--meta-models--Muse-Glimmer-1.5-30B/snapshots/abc");
-        for book in [Some(Fitq), Some(FitqF32)] {
-            assert!(dense_int8("muse_glimmer", book));
-            for ok in [
-                Request::Auto,
-                Request::Exact,
-                Request::Int8,
-                Request::Parts { core: M::Int8, routed: M::Auto },
-                Request::Parts { core: M::Int8, routed: M::Exact },
-                Request::Parts { core: M::Exact, routed: M::Auto },
-            ] {
-                ok.check_checkpoint(snapshot, "muse_glimmer", book).unwrap();
-            }
-            for routed_int8 in [
-                Request::Parts { core: M::Auto, routed: M::Int8 },
-                Request::Parts { core: M::Exact, routed: M::Int8 },
-                Request::Parts { core: M::Int8, routed: M::Int8 },
-            ] {
-                let err = routed_int8.check_checkpoint(snapshot, "muse_glimmer", book).unwrap_err().to_string();
-                assert!(err.contains("CuteAFD has none for muse_glimmer"), "{routed_int8}: {err}");
-            }
+        let book = Some(FitqF32);
+        assert!(dense_int8("muse_glimmer", book));
+        for ok in [
+            Request::Auto,
+            Request::Exact,
+            Request::Int8,
+            Request::Parts { core: M::Int8, routed: M::Auto },
+            Request::Parts { core: M::Int8, routed: M::Exact },
+            Request::Parts { core: M::Exact, routed: M::Auto },
+        ] {
+            ok.check_checkpoint(snapshot, "muse_glimmer", book).unwrap();
+        }
+        for routed_int8 in [
+            Request::Parts { core: M::Auto, routed: M::Int8 },
+            Request::Parts { core: M::Exact, routed: M::Int8 },
+            Request::Parts { core: M::Int8, routed: M::Int8 },
+        ] {
+            let err = routed_int8.check_checkpoint(snapshot, "muse_glimmer", book).unwrap_err().to_string();
+            assert!(err.contains("CuteAFD has none for muse_glimmer"), "{routed_int8}: {err}");
         }
         for book in [None, Some(Mcg), Some(Mul1)] {
             assert!(!dense_int8("muse_glimmer", book));

@@ -82,7 +82,7 @@ def _slot_exporter(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, compute=(12,
             path=("a8_" if a8 else "a16_") + ("prefill" if prefill else "decode"),
             slot_kernel=kwargs.get("slot_kernel", "a8"),
             total_experts=kwargs["route_num_experts"], route_num_experts=kwargs["route_num_experts"],
-            tile_order=tile, fitq_srow_bytes=kwargs["fitq_srow_bytes"], code_menu=menu, fitq_code_menu=mask,
+            tile_order=tile, code_menu=menu, fitq_code_menu=mask,
             fitq2_routed_layout="option_c_input_major" if tile == "input_major" else "option_c_n64_major",
             broadcast_suh=kwargs.get("broadcast_suh", False), row_addresses=False,
             fitq_ws_a8_fused_reduce=reduce, fitq_ws_a8_in_kernel_finalize=False, fitq_ws_a8_prerotate=True,
@@ -115,14 +115,15 @@ def test_slot_class_export_records_its_class_and_writes_slot_info_words(
     manifest = exporter.export_slots(out, g.pop("intermediate"), g.pop("experts"), g.pop("capacity"), cls, "a8_decode",
                                      output_dtype="fp32", tile_order=tile, **g)
     (call,) = calls
-    assert (call["slot_class"], call["route_num_experts"], call["tile_order"], call["fitq_srow_bytes"],
-            call["moe_block_size"]) == (cls, manifest["experts"], tile, 4, 8)
+    assert "fitq_srow_bytes" not in call
+    assert (call["slot_class"], call["route_num_experts"], call["tile_order"],
+            call["moe_block_size"]) == (cls, manifest["experts"], tile, 8)
     assert manifest["fitq2_slots"] == {"abi_version": 1, "slot_count": 4, "slot_class": cls,
                                        "menu": list(_MENUS[cls]), "fitq_code_menu": _MASKS[cls],
                                        "tile_order": tile, "path": "a8_decode"}
     assert manifest["bits"] == list(_MENUS[cls]) and manifest["native_info_version"] == 4
-    assert (manifest["codebook"], manifest["fitq_srow_bytes"], manifest["activations"], manifest["direct"],
-            manifest["decode_capacity"]) == ("fitq", 4, "a8", False, True)
+    assert (manifest["codebook"], manifest["fitq_abi"], manifest["activations"], manifest["direct"],
+            manifest["decode_capacity"]) == ("fitq", 1, "a8", False, True)
     assert manifest["a8_decode"] is True
     assert not {"fitq_ws_a8", "warp_specialized", "route_block"} & set(manifest)
     assert manifest.get("descriptor_bits") == (10 if manifest["experts"] > 512 else None)
@@ -259,18 +260,18 @@ def _paired_digest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
     digest = hashlib.sha256()
     cases = [
         ((12, 0), dict(intermediate=512, experts=256, capacity=16, bits=(4, 1046), routing="packed", topk=8,
-                       output_dtype="fp32", hidden=2048, swiglu_limit=None, codebook="fitq", fitq_srow_bytes=4)),
+                       output_dtype="fp32", hidden=2048, swiglu_limit=None, codebook="fitq")),
         ((12, 0), dict(intermediate=512, experts=256, capacity=1024, bits=(4, 1046), routing="packed", topk=8,
                        output_dtype="fp32", hidden=2048, swiglu_limit=None, codebook="fitq", activations="a8",
-                       warp_specialized=True, route_block=64, broadcast_suh=True, fitq_srow_bytes=4)),
+                       warp_specialized=True, route_block=64, broadcast_suh=True)),
         ((12, 1), dict(intermediate=256, experts=256, capacity=256, bits=(4, 1046), routing="packed", topk=8,
                        output_dtype="bf16", hidden=2048, swiglu_limit=None, codebook="fitq",
-                       warp_specialized=True, route_block=64, fitq_srow_bytes=4)),
+                       warp_specialized=True, route_block=64)),
         ((12, 0), dict(intermediate=7168, experts=512, capacity=16, bits=(10325, 10235), routing="packed",
                        topk=10, output_dtype="fp32", hidden=1536, swiglu_limit=16.0, activation="clamped_relu2",
-                       codebook="fitq", fitq_srow_bytes=4)),
+                       codebook="fitq")),
         ((12, 0), dict(intermediate=2048, experts=288, capacity=16, bits=(2020, 2030), routing="direct", topk=8,
-                       output_dtype="fp32", hidden=4096, swiglu_limit=10.0, codebook="fitq", fitq_srow_bytes=4)),
+                       output_dtype="fp32", hidden=4096, swiglu_limit=10.0, codebook="fitq")),
     ]
     tree = harness._make_fake_c6_tree(tmp_path, has_fitq2_routed=True)
     for index, (compute, kwargs) in enumerate(cases):
@@ -282,5 +283,5 @@ def _paired_digest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
 
 
 def test_paired_exports_stay_byte_identical(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # Taken from the exporter before the slot mode (origin/dev 1b4d88fe3b).
-    assert _paired_digest(tmp_path, monkeypatch) == "ff6039166f209a4c79e06e7316174f90a8d5e508271786881dc6d76c29a53c0a"
+    # Paired output from 1b4d88fe3b with only the fixed FITQ ABI tag substituted.
+    assert _paired_digest(tmp_path, monkeypatch) == "7d7cb5b85691a7b924ae16913c6967364e7bb210f85284c65c17ff864d2ae820"

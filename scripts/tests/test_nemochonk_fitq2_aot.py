@@ -7,7 +7,7 @@ Covers:
    SM121 refusal).
 2. wip_aot_scopes.py NemoChonk Flash & Nano FITQ 2.0 Format 3 scope derivation
    (`layers.{sub}.experts.{e}.w{1,2}`, `CUTEAFD_WIP_NEMOCHONK_AOT=ON`,
-   `CUTEAFD_WIP_FITQ_SROW_BYTES=4`, even Spark counts admitted / uneven refused, official
+   even Spark counts admitted / uneven refused, official
    MXFP4 checkpoints unchanged, zero collateral drift on non-NemoChonk scopes).
 """
 from __future__ import annotations
@@ -36,65 +36,11 @@ def _make_nemochonk_fitq2_snapshot(
     root: Path,
     *,
     variant: str = "flash",
-    fitq_format: int = 3,
-    codes: tuple[str, str] = ("fitq_q3k2p5", "fitq_q2k3p5"),
 ) -> Path:
-    root.mkdir(parents=True, exist_ok=True)
-    if variant == "flash":
-        dim, latent, inter = 5632, 1536, 7168
-    else:
-        dim, latent, inter = 3072, 768, 4096
-    srow_dtype = "float32" if fitq_format == 3 else "float16"
-    config = {
-        "dim": dim,
-        "n_layers": 6,
-        "hybrid_layer_pattern": "M-M*ME",
-        "gdp": {"n_heads": 24, "head_dim": 128},
-        "residual": {"wide_residual": {"n_streams": 3}},
-        "moe": {
-            "num_experts": 512,
-            "num_experts_per_tok": 10,
-            "expert_latent_dim": latent,
-            "expert_hidden_dim": inter,
-        },
-        "quantization_config": {
-            "quant_method": "exl3",
-            "codebook": "fitq",
-            "fitq_format": fitq_format,
-            "bits": 2.75,
-        },
-    }
-    (root / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
-    weight_map = {}
-    tensor_storage = {}
-    for e, code in enumerate(codes):
-        for proj, out_dim in (("w1", inter), ("w2", latent)):
-            stem = f"layers.5.experts.{e}.{proj}"
-            for suffix in ("trellis", "suh", "svh", "fitq_srow", "fitq"):
-                weight_map[f"{stem}.{suffix}"] = "model-00001-of-00001.safetensors"
-            tensor_storage[stem] = {
-                "quant_format": "exl3",
-                "codebook": code,
-                "stored_tensors": {
-                    f"{stem}.fitq_srow": {"torch_dtype": srow_dtype, "shape": [out_dim]},
-                },
-            }
-    # MTP routed experts must be ignored by fitq_native_scope without poisoning backbone codes.
-    tensor_storage["mtp_layers.0.experts.0.w1"] = {
-        "quant_format": "exl3",
-        "codebook": "fitq_q4k6",
-        "stored_tensors": {
-            "mtp_layers.0.experts.0.w1.fitq_srow": {"torch_dtype": srow_dtype, "shape": [inter]},
-        },
-    }
-    (root / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": weight_map}, indent=2), encoding="utf-8"
+    fixtures = _load("fitq_wip_fixtures", ROOT / "scripts/tests/test_wip_aot_scopes.py")
+    return fixtures._write_fitq2_snapshot(
+        root, family="nemochonk", variant=variant, routed_codes=("fq2p5", "fq3p5"),
     )
-    (root / "quantize_config.json").write_text(
-        json.dumps({"fitq_format": fitq_format, "tensor_storage": tensor_storage}, indent=2),
-        encoding="utf-8",
-    )
-    return root
 
 
 def test_wip_aot_scopes_nemochonk_flash_and_nano_fitq2_format3(tmp_path: Path) -> None:
@@ -105,11 +51,10 @@ def test_wip_aot_scopes_nemochonk_flash_and_nano_fitq2_format3(tmp_path: Path) -
         ("flash", "nemochonk_flash", "2", "3"),
         ("nano", "nemochonk_nano", "4", "3"),
     ):
-        snap = _make_nemochonk_fitq2_snapshot(tmp_path / f"ckpt-{variant}", variant=variant, fitq_format=3)
+        snap = _make_nemochonk_fitq2_snapshot(tmp_path / f"ckpt-{variant}", variant=variant)
         family, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": even_tp})
         assert family == "nemochonk"
         assert scopes["CUTEAFD_WIP_NEMOCHONK_AOT"] == "ON"
-        assert scopes["CUTEAFD_WIP_FITQ_SROW_BYTES"] == "4"
         assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == f"{geom}:exl3-kq3k2p5q2k3p5-fitq"
         assert scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == f"{geom}:exl3-kq3k2p5q2k3p5-fitq"
         assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == f"{geom}:fitq={even_tp}"
@@ -128,10 +73,6 @@ def test_wip_aot_scopes_nemochonk_flash_and_nano_fitq2_format3(tmp_path: Path) -
         layouts = wip.exl3_spark_layouts(f"{geom}:exl3-kq3k2p5q2k3p5-fitq", int(even_tp))
         assert layouts == [f"tp{even_tp}-rank{r}/m1" for r in range(int(even_tp))]
 
-    # Format 2 FP16 row scales resolve CUTEAFD_WIP_FITQ_SROW_BYTES=2.
-    snap_f2 = _make_nemochonk_fitq2_snapshot(tmp_path / "ckpt-f2", variant="flash", fitq_format=2)
-    _, f2_scopes = wip.config_scopes({"MODEL_ID": str(snap_f2), "RTX_GPUS": "1", "SPARK_COUNT": "2"})
-    assert f2_scopes["CUTEAFD_WIP_FITQ_SROW_BYTES"] == "2"
 
     # Official MXFP4 NemoChonk params.json keeps MXFP4 scope with zero EXL3/FITQ drift.
     mxfp4 = tmp_path / "nemochonk-mxfp4"
@@ -159,7 +100,6 @@ def test_wip_aot_scopes_nemochonk_flash_and_nano_fitq2_format3(tmp_path: Path) -
     assert scopes_mx["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == "nemochonk_flash:mxfp4"
     assert scopes_mx["CUTEAFD_WIP_EXPERT_FAMILIES"] == "nemochonk_flash:mxfp4"
     assert scopes_mx["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == "nemochonk_flash=2"
-    assert "CUTEAFD_WIP_FITQ_SROW_BYTES" not in scopes_mx
 
 
 def test_wip_aot_scopes_nemochonk_rejects_unsupported_expert_hidden_dim_and_falls_back_when_missing(
@@ -171,7 +111,7 @@ def test_wip_aot_scopes_nemochonk_rejects_unsupported_expert_hidden_dim_and_fall
     # name contains "nano" (never silently fall back to the 4096-wide Nano package).
     for bad_width in (5120, 0, False, "4096"):
         bad_snap = _make_nemochonk_fitq2_snapshot(
-            tmp_path / f"nemochonk-nano-bad-{bad_width}", variant="nano", fitq_format=3
+            tmp_path / f"nemochonk-nano-bad-{bad_width}", variant="nano"
         )
         cfg = json.loads((bad_snap / "config.json").read_text(encoding="utf-8"))
         cfg["moe"]["expert_hidden_dim"] = bad_width
@@ -188,7 +128,6 @@ def test_wip_aot_scopes_nemochonk_rejects_unsupported_expert_hidden_dim_and_fall
             snap = _make_nemochonk_fitq2_snapshot(
                 tmp_path / f"{slug}-{mode}",
                 variant="nano" if "nano" in slug else "flash",
-                fitq_format=3,
             )
             cfg = json.loads((snap / "config.json").read_text(encoding="utf-8"))
             if mode == "omitted":
@@ -202,7 +141,7 @@ def test_wip_aot_scopes_nemochonk_rejects_unsupported_expert_hidden_dim_and_fall
             assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == f"{expected_geom}:fitq={tp}"
 
     # Missing moe.expert_hidden_dim without nano/flash in the slug still fails closed.
-    ambiguous = _make_nemochonk_fitq2_snapshot(tmp_path / "nemochonk-unknown-ckpt", variant="nano", fitq_format=3)
+    ambiguous = _make_nemochonk_fitq2_snapshot(tmp_path / "nemochonk-unknown-ckpt", variant="nano")
     cfg = json.loads((ambiguous / "config.json").read_text(encoding="utf-8"))
     cfg["moe"].pop("expert_hidden_dim")
     (ambiguous / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
@@ -241,7 +180,7 @@ def test_export_b12x_exl3_aot_clamped_relu2_validation_and_pin_gate(
             exporter.export(
                 tmp_path / "out", 7168, 512, 16, (10325, 10235), "packed",
                 topk=10, output_dtype="fp32", hidden=1536, swiglu_limit=16.0,
-                activation="clamped_relu2", codebook="fitq", fitq_srow_bytes=4,
+                activation="clamped_relu2", codebook="fitq",
             )
 
         # 2. With upgraded pin capability, invalid option combinations still fail closed before CUDA/torch.
@@ -250,7 +189,7 @@ def test_export_b12x_exl3_aot_clamped_relu2_validation_and_pin_gate(
             output=tmp_path / "out", intermediate=7168, experts=512, capacity=256,
             bits=(10325, 10235), routing="packed", topk=10, output_dtype="fp32",
             hidden=1536, swiglu_limit=16.0, activation="clamped_relu2",
-            codebook="fitq", fitq_srow_bytes=4,
+            codebook="fitq",
         )
         for bad_kwargs, pattern in (
             ({"swiglu_limit": None}, "requires a positive clamp limit"),
@@ -446,7 +385,7 @@ def test_export_b12x_exl3_aot_nemochonk_nano_and_flash_fitq2_srow_f32_contracts(
                 swiglu_limit=16.0,
                 activation="clamped_relu2",
                 codebook="fitq",
-                fitq_srow_bytes=4,
+
             )
             # Non-WS A8 fails closed (#31367 Spark A16-only contract).
             with pytest.raises(ValueError, match="warp-specialized"):
@@ -456,27 +395,12 @@ def test_export_b12x_exl3_aot_nemochonk_nano_and_flash_fitq2_srow_f32_contracts(
                 exporter.export(
                     **{**base, "activations": "a8", "warp_specialized": True, "route_block": 64, "broadcast_suh": True}
                 )
-            # fitq_srow_bytes on non-FITQ codebook fails closed.
-            with pytest.raises(ValueError, match="fitq_srow_bytes requires a FITQ package"):
-                exporter.export(
-                    **{
-                        **base,
-                        "codebook": "mul1",
-                        "bits": (4,),
-                        "fitq_srow_bytes": 4,
-                        "activations": "a8",
-                        "warp_specialized": True,
-                        "route_block": 64,
-                    }
-                )
-            # Non-FITQ A8 on clamped_relu2 fails closed.
             with pytest.raises(ValueError, match="clamped_relu2 EXL3 A8 exports require fitq codebook"):
                 exporter.export(
                     **{
                         **base,
                         "codebook": "mul1",
                         "bits": (3, 4),
-                        "fitq_srow_bytes": None,
                         "activations": "a8",
                         "warp_specialized": True,
                         "route_block": 64,

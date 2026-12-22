@@ -438,7 +438,7 @@ impl Fitq2SparkSource {
     }
 
     /// Validate every required capacity manifest inside `directory` against SM121 `[12, 1]`,
-    /// Option-C `fitq2_routed_layout`, `fitq_srow_bytes == 4`, `output_dtype == "bf16"`, and
+    /// Option-C `fitq2_routed_layout`, `fitq_abi == 1`, `output_dtype == "bf16"`, and
     /// no row-addressed segments, returning the single consistent `ExpertTileOrder`.
     pub(super) fn validate_package_and_tile_order(
         &self,
@@ -1709,7 +1709,7 @@ mod tests {
     #[test]
     fn routed_prefill_follows_the_coordinator_selection() -> Result<()> {
         use crate::shared::experts::exl3::execution::Exl3Prefill;
-        use cuteafd_loader_io::Exl3Codebook::{Fitq, Mcg, Mul1};
+        use cuteafd_loader_io::Exl3Codebook::{FitqF32, Mcg, Mul1};
         use cuteafd_loader_placement::plan::fitq_prefill::Policy;
         let snapshot = tempfile::tempdir()?;
         std::fs::write(snapshot.path().join("config.json"), "{}")?;
@@ -1717,14 +1717,14 @@ mod tests {
         let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
         let mut worker = config(2, 0);
         worker.snapshot = snapshot.path().into();
-        assert!(worker.exl3_exports(Fitq).unwrap_err().to_string().contains("names no FITQ routed prefill"));
+        assert!(worker.exl3_exports(FitqF32).unwrap_err().to_string().contains("names no FITQ routed prefill"));
         for unsealed in [Mcg, Mul1] { assert_eq!(worker.exl3_exports(unsealed)?.prefill, Exl3Prefill::A16); }
         for (sealed, prefill) in [(Policy::Int8, Exl3Prefill::A8), (Policy::Exact, Exl3Prefill::A16)] {
             select_prefill(&mut worker, geometry, Some(sealed))?;
-            for codebook in [Fitq, Mul1] { assert_eq!(worker.exl3_exports(codebook)?.prefill, prefill); }
+            for codebook in [FitqF32, Mul1] { assert_eq!(worker.exl3_exports(codebook)?.prefill, prefill); }
         }
         select_prefill(&mut worker, geometry, None)?;
-        assert!(worker.exl3_exports(Fitq).is_err(), "a later selection without a mode leaves none behind");
+        assert!(worker.exl3_exports(FitqF32).is_err(), "a later selection without a mode leaves none behind");
         assert_eq!(worker.exl3_exports(Mul1)?.prefill, Exl3Prefill::A16);
         Ok(())
     }
@@ -2838,7 +2838,7 @@ mod fitq2_service_tests {
         tiers: &[usize],
         intermediate: usize,
         experts: usize,
-        srow_bytes: u64,
+        abi_version: u64,
         compute: [u64; 2],
         tile_order: &str,
     ) -> Result<()> {
@@ -2867,7 +2867,7 @@ mod fitq2_service_tests {
                 "output_dtype": "bf16",
                 "activation": activation,
                 "codebook": "fitq",
-                "fitq_srow_bytes": srow_bytes,
+                "fitq_abi": abi_version,
                 "fitq2_routed_layout": tile_order,
                 "bits": tiers,
                 "swiglu_limit": geometry.swiglu_limit(),
@@ -3043,7 +3043,7 @@ mod fitq2_service_tests {
             &[FITQ_Q3K2P5, FITQ_Q2K3P5],
             256,
             256,
-            4,
+            1,
             [12, 1],
             "option_c_input_major",
         )?;
@@ -3075,7 +3075,7 @@ mod fitq2_service_tests {
             &[FITQ_Q3K2P5, FITQ_Q2K3P5],
             128,
             128,
-            4,
+            1,
             [12, 1],
             "option_c_input_major",
         )?;
@@ -3085,7 +3085,7 @@ mod fitq2_service_tests {
         assert_eq!((plan8.ep_groups, plan8.routed_tp), (2, 4));
         assert!(plan8.resident_bytes < plan2.resident_bytes);
 
-        // Tampered pre-C5/C6 srow=2 or SM120 compute=[12,0] or segments dir MUST fail closed.
+        // Tampered pre-C5/C6 fitq_abi=2 or SM120 compute=[12,0] or segments dir MUST fail closed.
         let bad_pkg = tempfile::tempdir()?;
         write_sm121_fitq2_manifests(
             bad_pkg.path(),
@@ -3106,7 +3106,7 @@ mod fitq2_service_tests {
             &[FITQ_Q3K2P5, FITQ_Q2K3P5],
             256,
             256,
-            4,
+            1,
             [12, 0],
             "option_c_input_major",
         )?;
@@ -3174,7 +3174,7 @@ mod fitq2_service_tests {
             &[FITQ_Q3K2P5, FITQ_Q2K3P5],
             (ExpertGeometry::NEMOCHONK_NANO.intermediate as usize) / 2,
             ExpertGeometry::NEMOCHONK_NANO.experts as usize,
-            4,
+            1,
             [12, 1],
             "option_c_input_major",
         )?;

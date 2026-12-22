@@ -269,7 +269,7 @@ fn validate_whole_package(package: &Path, rows: usize, policy: Exl3RowPolicy,
 fn validate_shard_package(package: &Path, rows: usize, policy: Exl3RowPolicy,
     selection: RtxSelectionPolicy, geometry: ExpertGeometry, intermediate: u64, prefill: Exl3Prefill) -> Result<()> {
     let package_name = package.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()).unwrap_or("");
-    let expected_codebook = [cuteafd_loader_io::Exl3Codebook::Mul1, cuteafd_loader_io::Exl3Codebook::Fitq].into_iter()
+    let expected_codebook = [cuteafd_loader_io::Exl3Codebook::Mul1, cuteafd_loader_io::Exl3Codebook::FitqF32].into_iter()
         .find(|codebook| package_name.ends_with(codebook.package_suffix()))
         .unwrap_or(cuteafd_loader_io::Exl3Codebook::Mcg);
     let mut package_book = None;
@@ -281,7 +281,7 @@ fn validate_shard_package(package: &Path, rows: usize, policy: Exl3RowPolicy,
         // The directory suffix identifies FITQ only. Its exports must agree on
         // scale width, then dispatch compares that width to the actual residency.
         let book = if expected_codebook.is_fitq() {
-            cuteafd_loader_io::Exl3Codebook::fitq_export(meta["fitq_srow_bytes"].as_u64())?
+            cuteafd_loader_io::Exl3Codebook::fitq_export(meta["fitq_abi"].as_u64())?
         } else { expected_codebook };
         package_book.get_or_insert(book).check_aot_manifest(&meta)?;
         programs(selection, prefill).check_export(capacity, &meta).with_context(|| path.display().to_string())?;

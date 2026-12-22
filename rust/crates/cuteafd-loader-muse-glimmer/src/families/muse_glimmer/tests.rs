@@ -409,7 +409,7 @@ fn vision_owner_matches_tp2_admission() -> Result<()> {
 
 use super::testing::GLIMMER_EXPORT_SHAPES;
 
-fn glimmer_manifest(with_a8: bool, srow_bytes: u64, fitq2_input: bool) -> serde_json::Value {
+fn glimmer_manifest(with_a8: bool, abi: u64, fitq2_input: bool) -> serde_json::Value {
     use serde_json::json;
     let mut policies = Vec::new();
     let mut programs = Vec::new();
@@ -446,7 +446,7 @@ fn glimmer_manifest(with_a8: bool, srow_bytes: u64, fitq2_input: bool) -> serde_
                 "abi_version": 1, "input_features": k, "output_features": n, "bits": 6,
                 "codebook": "fitq_q4k6", "sharded_side": side, "rotation_count": 1,
                 "max_rows": 4096, "split_k_blocks": 8, "splits": k.div_ceil(1024),
-                "input_dtype": "bf16", "ctas_per_sm": 4, "fitq_srow_bytes": srow_bytes
+                "input_dtype": "bf16", "ctas_per_sm": 4, "fitq_abi": abi
             }
         }));
         if with_a8 {
@@ -467,7 +467,7 @@ fn glimmer_manifest(with_a8: bool, srow_bytes: u64, fitq2_input: bool) -> serde_
                     "codebook": "fitq_q4k6", "sharded_side": side, "rotation_count": 1,
                     "activation_precision": "int8_k128", "fused_h128_ingress": true,
                     "max_rows": 4096, "exact_row_cap": 4096,
-                    "input_dtype": "bf16", "ctas_per_sm": 4, "fitq_srow_bytes": srow_bytes
+                    "input_dtype": "bf16", "ctas_per_sm": 4, "fitq_abi": abi
                 }
             }));
         }
@@ -505,7 +505,7 @@ fn glimmer_manifest(with_a8: bool, srow_bytes: u64, fitq2_input: bool) -> serde_
         "families": {
             "dense_trellis_k6": {
                 "abi_version": 1,
-                "fitq_srow_bytes": srow_bytes,
+                "fitq_abi": abi,
                 "row_policies": policies,
             }
         },
@@ -690,10 +690,10 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
     )
     .is_err());
 
-    let with_a8 = glimmer_manifest(true, 4, true);
-    let without_a8 = glimmer_manifest(false, 4, true);
-    let wrong_srow = glimmer_manifest(true, 2, true);
-    let natural_input = glimmer_manifest(true, 4, false);
+    let with_a8 = glimmer_manifest(true, 1, true);
+    let without_a8 = glimmer_manifest(false, 1, true);
+    let wrong_abi = glimmer_manifest(true, 2, true);
+    let natural_input = glimmer_manifest(true, 1, false);
     let a8_path = dir.path().join("PROGRAMS_a8.json");
     let no_a8_path = dir.path().join("PROGRAMS_no_a8.json");
     let natural_path = dir.path().join("PROGRAMS_natural.json");
@@ -822,13 +822,13 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
         .to_string();
         assert!(err.contains("EXL3_PREFILL=exact") && err.contains("A8"), "{err}");
 
-        // Mismatched fitq_srow_bytes (2 vs FITQ2's 4) fails closed on both exact and int8.
+        // Mismatched fitq_abi (2 vs 1) fails closed on both exact and int8.
         assert!(dense_scratch_layout(
             &weights.dense,
             decode_width,
             capacity,
             Policy::Exact,
-            Some(&wrong_srow),
+            Some(&wrong_abi),
         )
         .is_err());
         assert!(dense_scratch_layout(
@@ -836,7 +836,7 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
             decode_width,
             capacity,
             Policy::Int8,
-            Some(&wrong_srow),
+            Some(&wrong_abi),
         )
         .is_err());
 
@@ -1092,16 +1092,16 @@ fn drafter_contract_validates_nvfp4_bf16_softcap_and_manifest() -> Result<()> {
     assert_eq!(bf16_tp1.required_bf16_shapes()?.len(), 8);
 
     // Manifest fail-closed validation.
-    let full_manifest = manifest_with_glimmer_draft(glimmer_manifest(true, 4, true), true, None);
+    let full_manifest = manifest_with_glimmer_draft(glimmer_manifest(true, 1, true), true, None);
     nvfp4_tp1.validate_manifest(&full_manifest)?;
     nvfp4_tp2.validate_manifest(&full_manifest)?;
     bf16_tp1.validate_manifest(&full_manifest)?;
 
-    let no_nvfp4 = manifest_with_glimmer_draft(glimmer_manifest(true, 4, true), false, None);
+    let no_nvfp4 = manifest_with_glimmer_draft(glimmer_manifest(true, 1, true), false, None);
     assert!(nvfp4_tp1.validate_manifest(&no_nvfp4).is_err());
     bf16_tp1.validate_manifest(&no_nvfp4)?;
 
-    let no_conv = manifest_with_glimmer_draft(glimmer_manifest(true, 4, true), true, Some("draft_bf16_k6656_n1664"));
+    let no_conv = manifest_with_glimmer_draft(glimmer_manifest(true, 1, true), true, Some("draft_bf16_k6656_n1664"));
     assert!(nvfp4_tp1.validate_manifest(&no_conv).is_err());
     assert!(bf16_tp1.validate_manifest(&no_conv).is_err());
 

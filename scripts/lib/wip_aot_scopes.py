@@ -40,11 +40,9 @@ LFM3_RELEASES = ('LiquidAI/LFM3-1.7B-NVFP4',)
 # Official and draft Ergo checkpoints, for offline scope derivation without local config.json.
 ERGO_RELEASES = ('Amazon-FMR/Ergo', 'wrldsuksgo2mars/Ergo-EXL3-K4-MC')
 # Official Qwen4-35B-A3B releases, for offline scope derivation without local config.json.
-QWEN4_MOE_RELEASES = ('Qwen/Qwen4-35B-A3B-FP8', 'wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC',
-                      'wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC')
+QWEN4_MOE_RELEASES = ('Qwen/Qwen4-35B-A3B-FP8', 'wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC')
 QWEN4_MOE_RELEASE_BITS = {
     'wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC': 4,
-    'wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC': 4,
 }
 MUSE_GLIMMER_RELEASES = (
     'meta-models/Muse-Glimmer-1.5-30B',
@@ -478,7 +476,7 @@ def exl3_codebook_suffix(family, values):
                          'EXL3 codebook is derived from checkpoint tensor inventory')
     model = str(values.get('MODEL_ID') or values.get('MODEL') or '').strip()
     source_path, tensor_names = resolve_checkpoint_tensor_names(family, values)
-    trellis_stems, mcg_stems, mul1_stems, fitq_stems, unknown_markers = set(), set(), set(), set(), set()
+    trellis_stems, mcg_stems, mul1_stems, unknown_markers = set(), set(), set(), set()
     for name in tensor_names:
         if not isinstance(name, str) or not is_routed_tensor(name):
             continue
@@ -495,25 +493,19 @@ def exl3_codebook_suffix(family, values):
             mcg_stems.add(stem)
         elif suffix == 'mul1':
             mul1_stems.add(stem)
-        elif suffix == 'fitq':
-            fitq_stems.add(stem)
-        elif suffix == '3inst':
+        elif suffix in ('3inst', 'fitq', 'fitq_srow'):
             unknown_markers.add(name)
     if unknown_markers:
         raise ValueError(f'unsupported routed EXL3 codebook marker in {source_path}: {sorted(unknown_markers)[0]}')
-    present = [name for name, stems in (('.mcg', mcg_stems), ('.mul1', mul1_stems), ('.fitq', fitq_stems)) if stems]
+    present = [name for name, stems in (('.mcg', mcg_stems), ('.mul1', mul1_stems)) if stems]
     if len(present) > 1:
         raise ValueError(f'mixed routed EXL3 codebooks ({" and ".join(present)}) in {source_path}')
     if not present:
         raise ValueError(f'cannot derive WIP AOT EXL3 codebook for {family} ({model}): '
-                         f'{source_path} has no routed .mcg, .mul1 or .fitq markers')
-    if not trellis_stems or trellis_stems != (mcg_stems | mul1_stems | fitq_stems):
+                         f'{source_path} has no routed .mcg or .mul1 markers')
+    if not trellis_stems or trellis_stems != (mcg_stems | mul1_stems):
         raise ValueError(f'incomplete routed EXL3 codebook markers in {source_path}')
-    if fitq_stems and family not in ('glm5_flash', 'qwen4_moe', 'nemochonk'):
-        raise ValueError(
-            f'routed EXL3 FITQ experts run on GLM 5.3 Flash, Qwen4 MoE and NemoChonk only, not {family} ({source_path})'
-        )
-    return {'.mcg': '', '.mul1': '-mul1', '.fitq': '-fitq'}[present[0]]
+    return {'.mcg': '', '.mul1': '-mul1'}[present[0]]
 
 
 def _safetensors_metadata(path: Path) -> dict:
@@ -827,61 +819,6 @@ def qwen4_moe_exl3_bits(values):
     return bits
 
 
-def fitq_native_scope(values, env):
-    """Read the MC writer's per-tensor storage map, including the scale ABI of the core."""
-    snapshot = checkpoint_snapshot(values, default_model='')
-    path = snapshot / 'quantize_config.json' if snapshot is not None else None
-    metadata = json.loads(path.read_text()) if path is not None and path.is_file() else {}
-    storage = metadata.get('tensor_storage') or {}
-    codes, dtypes = set(), set()
-    for name, entry in storage.items():
-        if not isinstance(entry, dict) or name.startswith(('mtp.', 'model.mtp.', 'mtp_layers.')):
-            continue
-        if '.mlp.experts.' in name or is_routed_tensor(name):
-            codes.add(entry.get('codebook'))
-        for tensor, record in (entry.get('stored_tensors') or {}).items():
-            if tensor.endswith('.fitq_srow'):
-                dtypes.add(record.get('torch_dtype'))
-    config = checkpoint_config(values, default_model='') or {}
-    declarations = (metadata, config.get('quantization_config') or {},
-                    (config.get('text_config') or {}).get('quantization_config') or {})
-    formats = [record['fitq_format'] for record in declarations if 'fitq_format' in record]
-    if (any(type(version) is not int or version not in (2, 3) for version in formats)
-            or len(set(formats)) > 1
-            or (formats and any(record and 'fitq_format' not in record for record in declarations))):
-        raise ValueError(f'unsupported or conflicting fitq_format declarations in {snapshot}: {formats}')
-    # FITQ storage without a declaration is format 1.0, which is retired (#874).
-    if storage and not formats:
-        raise ValueError(f'FITQ storage in {path} declares no fitq_format: format 1.0 is retired (2 or 3 only)')
-    # An index alone may identify a published FP16 K4 release. An explicit
-    # declaration must agree with the stored rows, including compact cores.
-    expected = 'float32' if formats and formats[0] == 3 else 'float16'
-    if dtypes and dtypes != {expected}:
-        raise ValueError(f'fitq_format {formats[0]} requires {expected} FITQ row scales in {path}')
-    width = '4' if expected == 'float32' else '2'
-    if env.setdefault('CUTEAFD_WIP_FITQ_SROW_BYTES', width) != width:
-        raise ValueError('FITQ checkpoints with different row-scale widths need separate WIP slots')
-    if not codes:
-        return None
-    # Use the same ordered marker pairs as CMake and the offline package validator.
-    registry = _load_fitq_aot_registry()
-    # Mirror FITQ_UNIFORM_PAIRS with the registry's code names. The unused
-    # tier still participates in the exported package identity.
-    if len(codes) == 1:
-        partner = {
-            'fitq_fq2': 'fitq_fq3', 'fitq_fq3': 'fitq_fq2',
-            'fitq_t4': 'fitq_q4k6', 'fitq_q4k6': 'fitq_t4',
-            'fitq_q3k2p5': 'fitq_fq3', 'fitq_q2k3p5': 'fitq_t4',
-            'fitq_q3k4p5': 'fitq_t4', 'fitq_q3k5': 'fitq_t4',
-        }.get(next(iter(codes)))
-        if partner:
-            codes.add(partner)
-    for pair, tag in registry.FITQ_NATIVE_TAGS.items():
-        if codes == {registry.FITQ_Q_CODES[key] or 'fitq_t4' for key in pair}:
-            return f':exl3-k{tag}-fitq'
-    raise ValueError(f'Expected a supported FITQ 2.0 expert pair in {path}, got {codes}')
-
-
 def _load_fitq2_manifest_container(manifest_path: Path, *, require_tile_order: bool) -> dict:
     """Load and validate the shared FITQ 2.0 manifest container header and required_features."""
     if os.path.islink(manifest_path) and not manifest_path.exists():
@@ -909,26 +846,18 @@ def _load_fitq2_manifest_container(manifest_path: Path, *, require_tile_order: b
     return manifest
 
 
-def _dense_fitq2_srow_bytes(values) -> str | None:
-    """Derive dense FITQ 2.0 row-scale byte width ('4' for FP32 s_row), or None if not FITQ 2.0.
-
-    Reuses `_validate_fitq2_config`, `model_id_format`, and `_load_fitq2_manifest_container`
-    (keying on container `format == "FITQ"`, `version == 2`, and `meta.required_features`).
-    """
-    snapshot = checkpoint_snapshot(values, default_model='')
+def _validate_dense_fitq2(values):
     config = checkpoint_config(values, default_model='')
-    if config is not None:
-        if _validate_fitq2_config(config) is None:
-            return None
-        manifest_path = snapshot / _FITQ2_MANIFEST if snapshot is not None else None
-        if manifest_path is not None and (manifest_path.is_file() or os.path.islink(manifest_path)):
+    if config is None or _validate_fitq2_config(config) is None:
+        return
+    snapshot = checkpoint_snapshot(values, default_model='')
+    if snapshot is not None:
+        manifest_path = snapshot / _FITQ2_MANIFEST
+        if manifest_path.is_file() or manifest_path.is_symlink():
             _load_fitq2_manifest_container(manifest_path, require_tile_order=False)
-        return '4'
-    model = str(values.get('MODEL_ID') or values.get('MODEL') or '').strip()
-    return '4' if model and model_id_format(model) == 'fitq' else None
 
 
-def fitq2_native_scope(family, values, env) -> str:
+def fitq2_native_scope(family, values) -> str:
     """Derive the routed FITQ 2.0 AOT package suffix and FP32 row-scale width from fitq_manifest.json."""
     if family not in _FITQ2_FAMILIES:
         raise ValueError(
@@ -1067,8 +996,6 @@ def fitq2_native_scope(family, values, env) -> str:
             raise ValueError(f'no exported FITQ 2.0 routed AOT package holds the codes {sorted(routed_codes)} '
                              f'of {manifest_path} for {family}')
         tag = registry.FITQ_SLOT_TAGS[menu]
-    if env.setdefault('CUTEAFD_WIP_FITQ_SROW_BYTES', '4') != '4':
-        raise ValueError('FITQ checkpoints with different row-scale widths need separate WIP slots')
     return f':exl3-k{tag}-fitq'
 
 
@@ -1076,9 +1003,7 @@ def qwen4_moe_exl3_package(values, suffix):
     """Select the conventional two-tier package when no native pair was recorded."""
     bits = qwen4_moe_exl3_bits(values)
     if bits == 4:
-        return 'qwen4moe:exl3-k4q4k6-fitq' if suffix == '-fitq' else 'qwen4moe:exl3-k45' + suffix
-    if suffix == "-fitq":
-        raise ValueError("Expected a supported FITQ 2.0 expert pair")
+        return 'qwen4moe:exl3-k45' + suffix
     return 'qwen4moe:exl3-k23' + suffix
 
 
@@ -1177,9 +1102,7 @@ def family_scopes(cards, config_reader):
             if count or values.get('SPARK_HOSTS') or values.get('EXPERT_BACKEND') == 'spark':
                 raise ValueError('Muse-Glimmer is a 0-Spark dense model and has no Spark expert layout')
             env['CUTEAFD_WIP_MUSE_GLIMMER_AOT'] = 'ON'
-            srow = _dense_fitq2_srow_bytes(values)
-            if srow is not None and env.setdefault('CUTEAFD_WIP_FITQ_SROW_BYTES', srow) != srow:
-                raise ValueError('FITQ checkpoints with different row-scale widths need separate WIP slots')
+            _validate_dense_fitq2(values)
         if family == 'ling3':
             env['CUTEAFD_WIP_LING3_AOT'] = 'ON'
             if not 0 <= count <= 8:
@@ -1360,7 +1283,7 @@ def family_scopes(cards, config_reader):
                 )
             fmt = expert_format(family, values)
             if fmt == 'fitq':
-                native = fitq2_native_scope(family, values, env)
+                native = fitq2_native_scope(family, values)
                 scopes.add(geom + native)
                 if count:
                     blocks = (4096 if geom == 'nemochonk_nano' else 7168) // 128
@@ -1371,21 +1294,7 @@ def family_scopes(cards, config_reader):
                         )
                     counts.add(f'{geom}:fitq={count}')
             elif fmt == 'exl3':
-                suffix = exl3_codebook_suffix(family, values)
-                if suffix != '-fitq':
-                    raise ValueError(f'NemoChonk EXL3 WIP AOT scopes require FITQ 2.0 checkpoints, not {suffix or "mcg"}')
-                native = fitq_native_scope(values, env)
-                if not native:
-                    raise ValueError('NemoChonk FITQ routed experts require a supported FITQ 2.0 expert pair in quantize_config.json')
-                scopes.add(geom + native)
-                if count:
-                    blocks = (4096 if geom == 'nemochonk_nano' else 7168) // 128
-                    if blocks % count != 0:
-                        raise ValueError(
-                            f'NemoChonk {geom} FITQ Spark experts require an even H128 world '
-                            f'(dividing {blocks} blocks), not {count}'
-                        )
-                    counts.add(f'{geom}:fitq={count}')
+                raise ValueError('NemoChonk EXL3 WIP AOT scopes require FITQ 2.0 checkpoints')
             else:
                 scopes.add(geom + ':mxfp4')
                 if count:
@@ -1404,7 +1313,7 @@ def family_scopes(cards, config_reader):
             env['CUTEAFD_WIP_QWEN4_MOE_AOT'] = 'ON'
             fmt = expert_format(family, values)
             if fmt == 'fitq':
-                native = fitq2_native_scope(family, values, env)
+                native = fitq2_native_scope(family, values)
                 scopes.add('qwen4moe' + native)
                 if count:
                     if count not in (1, 2, 4):
@@ -1412,12 +1321,10 @@ def family_scopes(cards, config_reader):
                     counts.add(f'qwen4moe={count}')
             elif fmt == 'exl3':
                 suffix = exl3_codebook_suffix(family, values)
-                native = fitq_native_scope(values, env) if suffix == '-fitq' else None
-                package = 'qwen4moe' + native if native else qwen4_moe_exl3_package(values, suffix)
+                package = qwen4_moe_exl3_package(values, suffix)
                 scopes.add(package)
                 if count:
-                    if not native and package not in ('qwen4moe:exl3-k45', 'qwen4moe:exl3-k45-mul1',
-                                                     "qwen4moe:exl3-k4q4k6-fitq"):
+                    if package not in ('qwen4moe:exl3-k45', 'qwen4moe:exl3-k45-mul1'):
                         raise ValueError(f'Qwen4 MoE MC {package} experts have no Spark layout yet (#630; Spark TP {count})')
                     if count not in (1, 2, 4):
                         raise ValueError(f'Qwen4 MoE MC EXL3 Spark experts need 1, 2 or 4 Sparks, not {count}')
@@ -1443,7 +1350,7 @@ def family_scopes(cards, config_reader):
                 if fam == 'glm5_flash' and fmt == 'fitq':
                     if not 0 <= count <= 8:
                         raise ValueError(f'invalid Spark TP {count}')
-                    native = fitq2_native_scope(family, values, env)
+                    native = fitq2_native_scope(family, values)
                     scopes.add('glmf' + native)
                     if count:
                         blocks = 2048 // 128
@@ -1483,9 +1390,8 @@ def family_scopes(cards, config_reader):
                     scopes.add('glmfdense:nvfp4')
                 if fmt == 'exl3':
                     suffix = exl3_codebook_suffix(family, values)
-                    native = fitq_native_scope(values, env) if suffix == '-fitq' else None
-                    tiers = ':exl3-k4q4k6' if suffix == '-fitq' else ':exl3-k34' if tag == 'glmf' else ':exl3-k45'
-                    scopes.add(tag + (native or tiers + suffix))
+                    tiers = ':exl3-k34' if tag == 'glmf' else ':exl3-k45'
+                    scopes.add(tag + tiers + suffix)
                 if fam == 'mimo_v2':
                     # MiMo places its audio tower unless the card turns audio off.
                     if values.get('AUDIO', 'auto') != 'off':

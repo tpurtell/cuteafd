@@ -280,7 +280,7 @@ impl CoreCharges {
         let (mut a8, mut a8_decode) = (BTreeMap::new(), BTreeMap::new());
         let mut mul1_fused_head = false;
         for (weight, is_head) in bodies.iter().flatten().map(|w| (w, false)).chain(head.iter().map(|w| (w, true))) {
-            cuteafd_ffi::dense_trellis::validate_fitq_srow(manifest, weight.codebook.row_scale_bytes(1))?;
+            if weight.codebook.is_fitq() { cuteafd_ffi::dense_trellis::validate_fitq_abi(manifest)?; }
             let book = weight.codebook.native_name(weight.bits);
             let [n, k] = weight.shape;
             if is_head && weight.codebook == Exl3Codebook::Mul1 {

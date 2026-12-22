@@ -259,16 +259,14 @@ tier pair, so K2 is unchanged and K4 still resolves [4, 5]. RTX-only, like MCG/M
 
 The FITQp K4 routed package uses the `fitq_t4` and `fitq_q4k6` marker pair (4 and 1046).
 The `k6-compact` core uses `fitq_q4k6`, and `k8-compact` uses `fitq_plain8`.
-The build selects FP16 or FP32 row scales from the checkpoint’s `.fitq_srow` metadata.
-Use separate WIP slots for checkpoints with different scale widths.
+FITQ 2.0 uses FP32 row scales. Dense and routed programs declare `fitq_abi = 1`.
 
 Every FITQ code's `suh` holds the input signs alone (+-1): FITQ stores no input-channel scales,
 and the FITQ loaders refuse any other value. INT8 prefill shares the FC1 rotation across the
 experts in a layer. Use `EXL3_PREFILL=exact` when gate and up projections require different
 rotations across experts.
 
-FITQ packages state `"fitq_format": 2` for FP16 row scales or `"fitq_format": 3` for FP32 row scales. The
-checkpoint stores `suh` as `[K / 128, 128]` and `svh` as `[N / 128, 128]`, and the storage map repeats both as
+The checkpoint stores `suh` as `[K / 128, 128]` and `svh` as `[N / 128, 128]`, and the storage map repeats both as
 `rotation`: every input and output rotates in blocks of 128. A FITQ input rotation other than 128 is refused as a
 technical limit. Matrices that read the same rows with equal stored signs (`qkv` and `z`; `q`, `k`, `v` and
 `index_qk`; the shared gate and up) rotate them once in the split decode chain. The fused K8 programs rotate

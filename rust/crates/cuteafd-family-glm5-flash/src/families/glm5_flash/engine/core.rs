@@ -731,6 +731,13 @@ impl<'a> GlmfEngine<'a> {
 mod tests {
     use super::*;
 
+    /// FITQ programs name their row-scale ABI, as an export does.
+    fn tag_fitq_abi(entries: &mut [serde_json::Value]) {
+        for geometry in entries.iter_mut().map(|entry| &mut entry["geometry"]) {
+            if geometry["codebook"].as_str().is_some_and(|book| book.starts_with("fitq_")) { geometry["fitq_abi"] = 1.into(); }
+        }
+    }
+
     #[test]
     fn native_tp2_cores_reduce_in_rank_order_before_one_egress() -> Result<()> {
         let narrow = |x: f32| {
@@ -831,13 +838,13 @@ mod tests {
         /// A matrix whose signs are all plus, or differ in the last one alone.
         fn matrix<'a>(device: Device<'a>, stem: &str, bits: usize, flipped: bool) -> Result<CoreWeights<'a>> {
             let layout = crate::shared::dense_trellis::CoreWeightLayout::new(&CoreProjection { stem: stem.into(), bits,
-                codebook: Exl3Codebook::Fitq, shape: [N, K], stored_outputs: N, split: CoreSplit::Output, source_bytes: 0 },
+                codebook: Exl3Codebook::FitqF32, shape: [N, K], stored_outputs: N, split: CoreSplit::Output, source_bytes: 0 },
                 TrellisSide::Output, 0, 1)?;
             let plus = |n: usize| 0x3c00u16.to_le_bytes().repeat(n);
             let mut suh = plus(K);
             if flipped { suh[2 * K - 1] |= 0x80; }
             let payload = vec![0; layout.bytes - 2 * (K + N)];
-            layout.upload(device, LoadedDenseTrellis { codebook: Exl3Codebook::Fitq,
+            layout.upload(device, LoadedDenseTrellis { codebook: Exl3Codebook::FitqF32,
                 shard: NativeTrellisShard { shape: [N, K], side: TrellisSide::Output, payload, suh, svh: plus(N) } })
         }
         fn layer<'a>(device: Device<'a>, attention: GlmNextAttention, bits: usize, matrices: &[(&str, bool)]) -> Result<GlmfLayer<'a>> {
@@ -927,6 +934,7 @@ mod tests {
             entries.push(json!({"name": format!("glmf_{name}"), "capacity_rows": 4096, "geometry": {}, "pointers": [], "scalars": [],
                 "scratch_bytes_at_capacity": {}}));
         }
+        tag_fitq_abi(&mut entries);
         fixture.register_programs(&library, &entries)?;
         fixture.accept_program_launches(&library)?;
         let manifest = json!({"families": {"dense_trellis_k6": {"abi_version": 1, "row_policies": policies}}, "programs": entries});
@@ -1165,7 +1173,7 @@ mod tests {
         let mut entries = Vec::new();
         let mut policies = Vec::new();
         for (bits, marker) in [(6usize, FITQ_Q4K6), (8, 8)] {
-            for book in ["mcg", "mul1", Exl3Codebook::Fitq.native_name(marker)] {
+            for book in ["mcg", "mul1", Exl3Codebook::FitqF32.native_name(marker)] {
                 let shape = format!("glmf_test_k{bits}_{book}");
                 let routes = [format!("input_{shape}"), format!("core_{shape}"), format!("output_{shape}")];
                 policies.push(json!({"shape": shape, "input_features": k, "output_features": n,
@@ -1195,6 +1203,7 @@ mod tests {
                 }
             }
         }
+        tag_fitq_abi(&mut entries);
         fixture.register_programs(&library, &entries)?;
         let dir = tempfile::tempdir()?;
         let write_manifest = |name: &str, keep: Option<&str>| -> Result<std::path::PathBuf> {
@@ -1250,8 +1259,8 @@ mod tests {
             assert!(mcg_proj.core_into(1, input.buffer, &mul1_w, &scratch, accum.buffer, std::ptr::null_mut()).is_err());
 
             // FITQ weights select only their own width-bound program, and it refuses other codebooks.
-            let fitq_key = key(&CoreWeights { bits: marker, ..make_weights(bits, Exl3Codebook::Fitq)? });
-            assert_eq!(fitq_key.3, Exl3Codebook::Fitq.native_name(marker));
+            let fitq_key = key(&CoreWeights { bits: marker, ..make_weights(bits, Exl3Codebook::FitqF32)? });
+            assert_eq!(fitq_key.3, Exl3Codebook::FitqF32.native_name(marker));
             let fitq_proj = Projection::load_geometry_bits(&dual_programs,
                 fitq_key.0, fitq_key.1, fitq_key.2, fitq_key.4, fitq_key.3, rows, TrellisDType::Bf16)?;
             assert_eq!(fitq_proj.program.policy().codebook, fitq_key.3);
@@ -1452,7 +1461,7 @@ mod tests {
                 }));
             }
             for (side, shape) in [(1usize, "glmf_kda_o"), (2usize, "glmf_kda_o_tp2")] {
-                for book in ["mul1", Exl3Codebook::Fitq.native_name(8)] {
+                for book in ["mul1", Exl3Codebook::FitqF32.native_name(8)] {
                     let core_stem = format!("trellis_{shape}_{book}_k8");
                     let fused_stem = format!("{core_stem}_fused");
                     let native_input = if book.starts_with("fitq_") { &in_stem_fitq } else { &in_stem };
@@ -1509,6 +1518,7 @@ mod tests {
                     }
                 }
             }
+            tag_fitq_abi(&mut entries);
             Ok(vec![json!({
                 "families": {"dense_trellis_k6": {"abi_version": 1, "row_policies": policies}},
                 "programs": entries,
@@ -1594,7 +1604,7 @@ mod tests {
 
         // Case 1 (#571 exact repro): fused_live present, trellis_output_*_live ABSENT.
         let progs_no_out = load_programs(true, false)?;
-        for book in [Exl3Codebook::Mul1, Exl3Codebook::Fitq] {
+        for book in [Exl3Codebook::Mul1, Exl3Codebook::FitqF32] {
             let book_name = book.native_name(8);
             // 1x RTX (side=1): fused_local_live does not need output_live -> buckets active & local_live runs.
             let tp1 = Projection::load_geometry_bits(&progs_no_out, k, n, 1, 8, book_name, max_rows, TrellisDType::Bf16)?;
@@ -1711,7 +1721,7 @@ mod tests {
         // Case 4: BOTH fused_live (cap 129) AND trellis_output_*_live (cap 4096) present ->
         // 2x RTX TP2 admits buckets (Auto and On) and executes reduced_live at rows=8 and rows=64!
         let progs_full = load_programs(true, true)?;
-        for book in [Exl3Codebook::Mul1, Exl3Codebook::Fitq] {
+        for book in [Exl3Codebook::Mul1, Exl3Codebook::FitqF32] {
             let book_name = book.native_name(8);
             let tp2_full = Projection::load_geometry_bits(&progs_full, k, n, 2, 8, book_name, max_rows, TrellisDType::Bf16)?;
             assert!(classify_trellis_live_requirements(&tp2_full.program, 64).is_empty(), "{book_name} full@64");
@@ -1841,7 +1851,7 @@ mod tests {
                 }));
             }
             let mut policies = Vec::new();
-            for book in ["mul1", Exl3Codebook::Fitq.native_name(8)] {
+            for book in ["mul1", Exl3Codebook::FitqF32.native_name(8)] {
                 let core_stem = format!("trellis_glmf_kda_o_tp2_{book}_k8");
                 let fused_stem = format!("{core_stem}_fused");
                 let native_input = if book.starts_with("fitq_") { &in_stem_fitq } else { &in_stem };
@@ -1902,6 +1912,7 @@ mod tests {
                     "scratch_bytes_at_capacity": {"scratch": fused_scratch},
                 }));
             }
+            tag_fitq_abi(&mut entries);
             fixture.register_programs(&library, &entries)?;
             for (idx, entry) in entries.iter().enumerate() {
                 let name = entry["name"].as_str().unwrap_or("");
@@ -1954,7 +1965,7 @@ mod tests {
         //    admits 1..=64 and 65..=128 cleanly, emits no spurious 64-row stripe edge, and executes
         //    fused_raw_live ('F') + reduced_live ('O') across [8, 64, 96, 128].
         let progs_wide = load_union_programs(129, true, true)?;
-        for book in [Exl3Codebook::Mul1, Exl3Codebook::Fitq] {
+        for book in [Exl3Codebook::Mul1, Exl3Codebook::FitqF32] {
             let book_name = book.native_name(8);
             let tp2 = Projection::load_geometry_bits(&progs_wide, k, n, 2, 8, book_name, max_rows, TrellisDType::Bf16)?;
             assert!(classify_trellis_live_requirements(&tp2.program, 64).is_empty(), "{book_name} @64");

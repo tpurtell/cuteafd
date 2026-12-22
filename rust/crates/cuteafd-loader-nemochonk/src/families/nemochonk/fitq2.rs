@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{DType, ExpertActivation};
-use cuteafd_ffi::dense_trellis::{validate_fitq_srow, DenseTrellisPolicy, TrellisDType};
+use cuteafd_ffi::dense_trellis::{validate_fitq_abi, DenseTrellisPolicy, TrellisDType};
 use cuteafd_loader_io::{
     formats::{
         dense_trellis::TrellisSide,
@@ -1460,7 +1460,7 @@ pub(crate) fn reject_fitq2_segments_directory(layout_dir: &Path) -> Result<()> {
 
 /// Fail-closed pure-CPU validation of an exported `v41_exl3.json` manifest for NemoChonk
 /// native FITQ 2.0 ungated `clamped_relu2` routed experts:
-/// - `codebook == "fitq"`, `fitq_srow_bytes == 4` (FP32 `s_row`, refusing pre-C5/C6 FP16),
+/// - `codebook == "fitq"`, `fitq_abi == 1` (FP32 `s_row`, refusing pre-C5/C6 FP16),
 ///   and Option-C `fitq2_routed_layout` (`"option_c_input_major"` or `"option_c_n64_major"`)
 /// - non-segment (`row_addresses` omitted or `false`) and BF16-core `input_format` (omitted or `"bf16"`)
 /// - `activation == "clamped_relu2"` with positive finite `swiglu_limit == cfg.squared_relu_tanh_clamp_scale`
@@ -1597,7 +1597,7 @@ pub fn verify_fitq2_routed_manifest(
 
 /// Request parameters for verifying that an installed AOT program bank (`PROGRAMS.json` +
 /// adjacent `exl3/exl3-nemochonk_{nano,flash}-k<tiers>-fitq/` packages) satisfies the native
-/// FITQ 2.0 C5/C6 ABI (`fitq_srow_bytes == 4` on both dense and routed programs).
+/// FITQ 2.0 C5/C6 ABI (`fitq_abi == 1` on both dense and routed programs).
 #[derive(Debug, Clone)]
 pub struct Fitq2ProgramBankRequest<'a> {
     pub manifest_path: &'a Path,
@@ -2409,11 +2409,11 @@ fn verify_fitq2_routed_export_artifacts(
 }
 
 /// Verify fail-closed that `req.manifest_path` (`PROGRAMS.json`) and adjacent routed packages
-/// provide verified FITQ 2.0 C5/C6 AOT binaries (`fitq_srow_bytes == 4`, all rank-owned dense
+/// provide verified FITQ 2.0 C5/C6 AOT binaries (`fitq_abi == 1`, all rank-owned dense
 /// `fitq_q4k6` / `fitq_plain8` row policies + programs, and all required RTX / MTP / Spark
 /// ungated `clamped_relu2` `v41_exl3.json` manifests plus runtime-required `libcuteafd_exl3.so`,
 /// trellis LUT, and packed route library/manifest artifacts). Refuses missing or pre-C5/C6
-/// MC-FITQ (`fitq_srow_bytes == 2` or omitted) program banks cleanly.
+/// MC-FITQ (`fitq_abi == 2` or omitted) program banks cleanly.
 pub fn verify_fitq2_program_bank(
     cfg: &NemoChonkConfig,
     catalog: &Fitq2Catalog,
@@ -2441,11 +2441,11 @@ pub fn verify_fitq2_program_bank(
         )
     })?;
 
-    // 1. Verify dense_trellis_k6 family metadata enforces FP32 row scales (`fitq_srow_bytes == 4`).
-    validate_fitq_srow(&manifest, 4).map_err(|err| {
+    // 1. Verify dense_trellis_k6 family metadata enforces FP32 row scales (`fitq_abi == 1`).
+    validate_fitq_abi(&manifest).map_err(|err| {
         anyhow::anyhow!(
             "NemoChonk FITQ 2.0 requires C5/C6 FP32 dense program bank \
-             (families.dense_trellis_k6.fitq_srow_bytes == 4): {err}"
+             (families.dense_trellis_k6.fitq_abi == 1): {err}"
         )
     })?;
     let dense_family = manifest
@@ -2554,11 +2554,11 @@ pub fn verify_fitq2_program_bank(
             verified_dense_programs.insert(req_name.clone());
         }
         let native_spec = programs_by_name[native_name.as_str()];
-        let native_srow = native_spec.pointer("/geometry/fitq_srow_bytes").and_then(Value::as_u64);
+        let native_abi = native_spec.pointer("/geometry/fitq_abi").and_then(Value::as_u64);
         ensure!(
-            native_srow == Some(4),
-            "NemoChonk FITQ 2.0 dense program {native_name} has geometry.fitq_srow_bytes={native_srow:?}; \
-             expected 4 (FP32 s_row), refusing pre-C5/C6 MC-FITQ program bank"
+            native_abi == Some(1),
+            "NemoChonk FITQ 2.0 dense program {native_name} has geometry.fitq_abi={native_abi:?}; \
+             expected ABI 1 (FP32 s_row), refusing pre-C5/C6 MC-FITQ program bank"
         );
         let input_spec = programs_by_name[input_name.as_str()];
         cuteafd_ffi::dense_trellis::validate_input_k_order(&input_spec["geometry"], book, width)
@@ -2577,11 +2577,11 @@ pub fn verify_fitq2_program_bank(
             let fused_spec = programs_by_name.get(fused_name.as_str()).with_context(|| {
                 format!("PROGRAMS.json lacks NemoChonk FITQ 2.0 fused dense program {fused_name}")
             })?;
-            let fused_srow = fused_spec.pointer("/geometry/fitq_srow_bytes").and_then(Value::as_u64);
+            let fused_abi = fused_spec.pointer("/geometry/fitq_abi").and_then(Value::as_u64);
             ensure!(
-                fused_srow == Some(4),
-                "NemoChonk FITQ 2.0 fused program {fused_name} has geometry.fitq_srow_bytes={fused_srow:?}; \
-                 expected 4 (FP32 s_row), refusing pre-C5/C6 MC-FITQ program bank"
+                fused_abi == Some(1),
+                "NemoChonk FITQ 2.0 fused program {fused_name} has geometry.fitq_abi={fused_abi:?}; \
+                 expected ABI 1 (FP32 s_row), refusing pre-C5/C6 MC-FITQ program bank"
             );
             verified_dense_programs.insert(fused_name);
         }

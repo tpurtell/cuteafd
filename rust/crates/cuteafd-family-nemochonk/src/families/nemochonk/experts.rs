@@ -974,7 +974,7 @@ impl<'a> MtpExpertsBackend<'a> {
 
     /// Load native FITQ 2.0 MTP layer 0 (`mtp_layers.0`, `V41Exl3Layer::Dspark(0)`) straight
     /// into one admitted `DeviceWeightArena` through shared `Exl3Tp2Weights::load_fitq2`
-    /// (zero legacy `Exl3Catalog`, zero repacking, fail-closed `fitq_srow_bytes == 4` and
+    /// (zero legacy `Exl3Catalog`, zero repacking, fail-closed `fitq_abi == 1` and
     /// Option-C `fitq2_routed_layout`).
     #[allow(clippy::too_many_arguments)]
     pub fn load_fitq2(
@@ -1253,7 +1253,7 @@ impl<'a> RoutedExperts<'a> {
 
     /// Static package metadata query returning separate scratch and FP32 output requests
     /// for onboarded native FITQ 2.0 trunk routed layers on 1 or 2 RTX GPUs
-    /// (`fitq2_rtx_workspace_requests`: enforces SM120, FP32 output, `fitq_srow_bytes == 4`,
+    /// (`fitq2_rtx_workspace_requests`: enforces SM120, FP32 output, `fitq_abi == 1`,
     /// Option-C `fitq2_routed_layout`, `clamped_relu2`, and `Exl3ReductionPlan`).
     pub fn plan_trunk_fitq2_workspace(
         package: &Path,
@@ -1279,7 +1279,7 @@ impl<'a> RoutedExperts<'a> {
     /// 2 (`RtxShard::Tp2`) RTX coordinator GPUs straight from `#1061` [`RoutedLayerStaging`]
     /// plans into ONE rank-wide `DeviceWeightArena` per GPU via shared
     /// [`Exl3Tp2Weights::load_fitq2`] (zero legacy `Exl3Catalog`, zero per-layer allocations,
-    /// fail-closed `fitq_srow_bytes == 4` and Option-C `fitq2_routed_layout`).
+    /// fail-closed `fitq_abi == 1` and Option-C `fitq2_routed_layout`).
     #[allow(clippy::too_many_arguments)]
     pub fn load_trunk_fitq2(
         devices: &[Device<'a>],
@@ -2025,7 +2025,7 @@ mod tests {
         let err = exl3_package_directory(
             &manifest,
             &flash,
-            Exl3Codebook::Fitq,
+            Exl3Codebook::FitqF32,
             &[FITQ_Q3K2P5, FITQ_Q2K3P5],
             1,
         )
@@ -2075,7 +2075,7 @@ mod tests {
             let valid = json!({
                 "schema": "cuteafd.v41-exl3-aot.v1",
                 "codebook": "fitq",
-                "fitq_srow_bytes": 4,
+                "fitq_abi": 1,
                 "fitq2_routed_layout": "option_c_input_major",
                 "activation": "clamped_relu2",
                 "swiglu_limit": cfg.squared_relu_tanh_clamp_scale,
@@ -2163,9 +2163,9 @@ mod tests {
                 }
             }
 
-            // FP16 fitq_srow_bytes=2 fails closed on FITQ 2.0 (FP32 s_row required).
+            // FP16 fitq_abi=2 fails closed on FITQ 2.0 (FP32 s_row required).
             let mut f16_srow = valid.clone();
-            f16_srow["fitq_srow_bytes"] = json!(2);
+            f16_srow["fitq_abi"] = json!(2);
             assert!(
                 validate_fitq2_routed_manifest(
                     &f16_srow,

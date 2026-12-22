@@ -178,7 +178,7 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("mix MCG and MUL1 codebooks"));
-        assert!(refuse_routed_fitq("Test", Some(Exl3Codebook::Fitq))
+        assert!(refuse_routed_fitq("Test", Some(Exl3Codebook::FitqF32))
             .unwrap_err()
             .to_string()
             .contains("unsupported Test routed EXL3 FITQ codebook"));

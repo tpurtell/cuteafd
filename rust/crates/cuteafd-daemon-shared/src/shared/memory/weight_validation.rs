@@ -96,7 +96,7 @@ mod tests {
 
         // FITQ markers hold the projection's code key.
         let fitq_layout = ValidationLayout {
-            entries: vec![("projection.fitq".into(), cuteafd_loader_io::Exl3Codebook::Fitq.marker_value(1046))],
+            entries: vec![("projection.fitq".into(), cuteafd_loader_io::Exl3Codebook::FitqF32.marker_value(1046))],
             base: 0,
         };
         assert!(fitq_layout.validate(&4u32.to_le_bytes()).is_err());

@@ -1651,7 +1651,7 @@ pub fn open(args: &EngineArgs) -> Result<Opened> {
                         cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::MountMode::DirectMount
                     }
                 };
-            // Verify CLI, catalog, Option-C + fitq_srow_bytes == 4 program bank, #1061
+            // Verify CLI, catalog, Option-C + fitq_abi == 1 program bank, #1061
             // staging plan, RTX routed preflight, and SparkAdmission::plan_fitq2 strictly
             // BEFORE loading NativeLibrary or touching any GPU (zero legacy Exl3Catalog).
             let opened_fitq2 =
@@ -3009,7 +3009,7 @@ impl Opened {
     }
 
     /// Live native FITQ 2.0 execution path for `Qwen4Architecture::Moe` (`#930` Part 3):
-    /// ZERO legacy `Exl3Catalog`, verified C5/C6 (`fitq_srow_bytes == 4`) Option-C bank &
+    /// ZERO legacy `Exl3Catalog`, verified C5/C6 (`fitq_abi == 1`) Option-C bank &
     /// `#1061` staging plan, live RTX/Spark memory admission (`solve_fitq2_memory_layout`),
     /// `#1061` dense core + exact coordinator mounting, `Exl3Tp2Weights::load_fitq2` for
     /// `1x`/`2x` RTX routed experts, and `SparkAdmission::plan_fitq2` for `1/2/4/8` Sparks

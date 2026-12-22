@@ -119,7 +119,7 @@ impl V41Exl3Projection {
             ),
             // FITQ's per-output row scale, copied raw beside the tier payload.
             "fitq_srow" if self.codebook.is_fitq() => (
-                if self.codebook == cuteafd_loader_io::Exl3Codebook::FitqF32 { DType::F32 } else { DType::F16 },
+                DType::F32,
                 vec![self.output_features],
                 self.codebook.row_scale_bytes(self.output_features),
             ),
@@ -350,11 +350,8 @@ const FITQ_UNIFORM_PAIRS: &[(usize, [usize; 2])] = {
 
 /// Decode the union of routed projection keys, never their numeric sort order.
 /// Uniform checkpoints map each established or half-step code to its canonical
-/// exported decoder pair with an empty second tier. The ten FITQ 2.0 pairs and
-/// flat half steps require FP32 row scales (`FitqF32`); `[2020, 2030]` and
-/// `[4, 1046]` retain both FP16 and FP32 row-scale support.
+/// exported decoder pair with an empty second tier.
 pub fn fitq_decoder_pair(keys: &BTreeSet<usize>, book: cuteafd_loader_io::Exl3Codebook) -> Result<[usize; 2]> {
-    use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ_TIERS, FITQ_SPLIT_TIERS};
     let pair = match keys.len() {
         1 => {
             let key = *keys.first().expect("nonempty FITQ routed marker set");
@@ -388,7 +385,7 @@ pub fn fitq_decoder_pair(keys: &BTreeSet<usize>, book: cuteafd_loader_io::Exl3Co
         cuteafd_ffi::FITQ_ROUTED_PAIRS.contains(&pair),
         "unexported FITQ decoder pair {pair:?}"
     );
-    ensure!(book == cuteafd_loader_io::Exl3Codebook::FitqF32 || matches!(pair, FITQ_SPLIT_TIERS | FITQ_FQ_TIERS),
+    ensure!(book.is_fitq(),
         "FITQ 2.0 decoder pair {pair:?} requires FP32 row scales");
     Ok(pair)
 }
@@ -693,7 +690,7 @@ fn read_deepseek_v4_exl3_manifest_view_with_role<'a>(
     if let Some(declared) = compact.get("codebook").and_then(Value::as_str) {
         if let Some(codebook) = cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::from_marker(declared) {
             ensure!(
-                derived.values().any(|module| module.codebook.marker_book() == codebook),
+                derived.values().any(|module| module.codebook == codebook),
                 "quantization_config.codebook={declared:?} disagrees with the safetensors headers ({})",
                 manifest.codebook.marker()
             );

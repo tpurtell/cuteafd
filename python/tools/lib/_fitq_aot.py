@@ -19,7 +19,6 @@ FITQ_Q_BITS = FITQ_NATIVE_PAIRS
 FITQ_A8_DECODE_CAPACITIES = (1, 16, 64)
 # What the engine runs: the geometries with INT8 decode, and FITQ 2.0's FP32 row scales.
 FITQ_A8_DECODE_GEOMETRIES = ("qwen4moe",)
-FITQ_A8_DECODE_SROW_BYTES = 4
 FITQ_A8_DECODE_PAIRS = tuple(pair for pair in (*FITQ_NATIVE_PAIRS, FITQ_K4_PAIR) if 1035 not in pair)
 # Mirror exl3_storage::tier_tag.
 FITQ_NATIVE_TAGS = {
@@ -45,16 +44,6 @@ def fitq_slot_class(codebook, bits):
     """The width class of a slot package, or None for every other package."""
     return next((name for name, menu in FITQ_SLOT_CLASSES.items()
                  if codebook == "fitq" and tuple(bits) == menu), None)
-
-
-def validate_srow(codebook, bits, width):
-    """Require the stored row-scale ABI for every native FITQ pair."""
-    if width is not None and (codebook != "fitq" or type(width) is not int or width not in (2, 4)):
-        raise ValueError("fitq_srow_bytes requires a FITQ package with 2 or 4 bytes per row")
-    if codebook == "fitq" and tuple(bits) in FITQ_NATIVE_TAGS and width is None:
-        raise ValueError("native FITQ pairs require an explicit fitq_srow_bytes")
-    if fitq_slot_class(codebook, bits) and width != 4:
-        raise ValueError("FITQ 2.0 slot packages store FP32 row scales (fitq_srow_bytes 4)")
 
 
 if __name__ == "__main__":

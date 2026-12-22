@@ -2,7 +2,7 @@
 //!
 //! Binds preplanned `#1061` [`RoutedLayerStaging`] descriptors directly into one
 //! admitted rank-wide [`DeviceWeightArena`] with zero legacy `Exl3Catalog`, zero
-//! repacking, and explicit Option-C + `fitq_srow_bytes == 4` manifest enforcement.
+//! repacking, and explicit Option-C + `fitq_abi == 1` manifest enforcement.
 //!
 //! Shared across gated (Qwen4 MoE, GLM Flash, etc.) and ungated (NemoChonk trunk
 //! & MTP) geometries, both `InputMajor` and `N64Major` tile layouts, and both
@@ -28,7 +28,7 @@ use std::{path::Path, rc::Rc};
 
 /// Validate every required capacity manifest in `package` against `(geometry, tp,
 /// policy, tile_order)` (SM120, FP32 sums, Option-C `fitq2_routed_layout`,
-/// `fitq_srow_bytes == 4`, canonical decode reduction) and return the aligned RTX
+/// `fitq_abi == 1`, canonical decode reduction) and return the aligned RTX
 /// workspace byte budget.
 pub fn fitq2_rtx_workspace_bytes(
     geometry: ExpertGeometry,
@@ -355,7 +355,7 @@ pub mod fixture {
                 "output_dtype": output_dtype,
                 "activation": activation,
                 "codebook": "fitq",
-                "fitq_srow_bytes": 4,
+                "fitq_abi": 1,
                 "fitq2_routed_layout": layout_tag,
                 "bits": bits,
                 "swiglu_limit": geometry.swiglu_limit(),
@@ -482,7 +482,7 @@ mod tests {
                 || plan.execution_index(rows, rows, capacities.iter().map(|&c| c as usize)))?;
             assert_eq!(capacities[index], capacity, "{rows} rows");
         }
-        for (key, value) in [("a8_decode", serde_json::json!(false)), ("activations", "a16".into()), ("fitq_srow_bytes", 2.into()),
+        for (key, value) in [("a8_decode", serde_json::json!(false)), ("activations", "a16".into()), ("fitq_abi", 2.into()),
             ("route_block", 64.into()), ("objects", serde_json::json!([base["objects"][0]]))] {
             write(16, &|doc| doc[key] = value.clone())?;
             assert!(requests(1024, int8).is_err(), "{key}");

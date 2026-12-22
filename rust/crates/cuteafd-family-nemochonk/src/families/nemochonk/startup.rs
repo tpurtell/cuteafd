@@ -405,7 +405,7 @@ fn rank_program_names(
 /// Build native FITQ 2.0 per-rank `#1061` [`RoutedLayerStaging`] inputs from
 /// [`fitq2::plan_trunk_routed_staging`] and admit Spark ranks through shared
 /// [`SparkAdmission::plan_fitq2`] (zero legacy `Exl3Catalog`, zero `other_bytes`,
-/// fail-closed Option-C + `fitq_srow_bytes == 4` + SM121 BF16 contract).
+/// fail-closed Option-C + `fitq_abi == 1` + SM121 BF16 contract).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_fitq2_spark_admission(
     cfg: &NemoChonkConfig,
@@ -1285,7 +1285,7 @@ pub(super) fn with_runtime<T>(
                 .context("NemoChonk placement has no Spark link")?,
         )
     };
-    // Verify native FITQ 2.0 C5/C6 AOT program bank (`fitq_srow_bytes == 4` dense policies,
+    // Verify native FITQ 2.0 C5/C6 AOT program bank (`fitq_abi == 1` dense policies,
     // ungated clamped_relu2 routed manifests, and runtime-required ELF64 libraries/LUTs) AND
     // reject unsupported native FITQ 2.0 routed placements BEFORE connecting to Sparks or
     // mounting trunk/vision/MTP weights onto GPUs.
@@ -2878,9 +2878,9 @@ mod tests {
                     rtx_worlds: vec![rtx_gpus],
                     spark_worlds: if sparks > 0 { vec![sparks] } else { vec![] },
                     include_mtp: true,
-                    dense_family_srow_bytes: Some(4),
-                    dense_program_srow_bytes: Some(4),
-                    routed_srow_bytes: Some(4),
+                    dense_family_abi: Some(1),
+                    dense_program_abi: Some(1),
+                    routed_abi: Some(1),
                     ..Default::default()
                 },
             );
@@ -2902,23 +2902,23 @@ mod tests {
             assert!(report.mtp_routed_manifests_verified > 0, "{label}");
             assert_eq!(report.spark_routed_manifests_verified > 0, sparks > 0, "{label}");
 
-            // Pre-C5/C6 MC-FITQ bank (`fitq_srow_bytes = 2` on dense or routed) MUST fail closed!
+            // Pre-C5/C6 MC-FITQ bank (`fitq_abi = 2` on dense or routed) MUST fail closed!
             for (tag, bad_opts) in [
                 (
-                    "pre-C5/C6 dense family srow=2",
+                    "pre-C5/C6 dense family fitq_abi=2",
                     Fitq2BankFixtureOpts {
                         rtx_worlds: vec![rtx_gpus],
                         spark_worlds: if sparks > 0 { vec![sparks] } else { vec![] },
-                        dense_family_srow_bytes: Some(2),
+                        dense_family_abi: Some(2),
                         ..Default::default()
                     },
                 ),
                 (
-                    "pre-C5/C6 routed srow=2",
+                    "pre-C5/C6 routed fitq_abi=2",
                     Fitq2BankFixtureOpts {
                         rtx_worlds: vec![rtx_gpus],
                         spark_worlds: if sparks > 0 { vec![sparks] } else { vec![] },
-                        routed_srow_bytes: Some(2),
+                        routed_abi: Some(2),
                         ..Default::default()
                     },
                 ),
@@ -3152,22 +3152,22 @@ mod tests {
         }
         for (tag, bad_opts, fault, want_substr) in [
             (
-                "pre-C5/C6 dense family srow=2",
+                "pre-C5/C6 dense family fitq_abi=2",
                 Fitq2BankFixtureOpts {
                     rtx_worlds: vec![1],
                     spark_worlds: vec![],
-                    dense_family_srow_bytes: Some(2),
+                    dense_family_abi: Some(2),
                     ..Default::default()
                 },
                 BankFault::None,
-                "fitq_srow_bytes",
+                "fitq_abi",
             ),
             (
-                "pre-C5/C6 routed srow=2",
+                "pre-C5/C6 routed fitq_abi=2",
                 Fitq2BankFixtureOpts {
                     rtx_worlds: vec![1],
                     spark_worlds: vec![],
-                    routed_srow_bytes: Some(2),
+                    routed_abi: Some(2),
                     ..Default::default()
                 },
                 BankFault::None,
@@ -4075,7 +4075,7 @@ mod tests {
             }
         }
 
-        // 2. Fail-closed checks on pre-C6 (missing Option-C layout or srow=2) and SM120 package
+        // 2. Fail-closed checks on pre-C6 (missing Option-C layout or fitq_abi=2) and SM120 package
         //    presented as a Spark rank package.
         let nano_ckpt = tempfile::tempdir()?;
         let nano_cfg = write_fitq2_nemochonk_snapshot_with_sha(
@@ -4158,11 +4158,11 @@ mod tests {
                 },
             ),
             (
-                "pre-C6 srow=2",
+                "pre-C6 fitq_abi=2",
                 Fitq2BankFixtureOpts {
                     rtx_worlds: vec![1],
                     spark_worlds: vec![2],
-                    routed_srow_bytes: Some(2),
+                    routed_abi: Some(2),
                     ..Default::default()
                 },
             ),
@@ -4600,7 +4600,7 @@ mod tests {
                         "input_format": "bf16",
                         "activation": "clamped_relu2",
                         "codebook": "fitq",
-                        "fitq_srow_bytes": 4,
+                        "fitq_abi": 1,
                         "fitq2_routed_layout": "option_c_input_major",
                         "bits": tiers,
                         "swiglu_limit": real_cfg.squared_relu_tanh_clamp_scale,
@@ -4703,7 +4703,7 @@ mod tests {
                     activation: cuteafd_core::ExpertActivation::ClampedRelu2,
                 },
                 naming: V41Exl3Naming::NemoChonk,
-                codebook: Exl3Codebook::Fitq,
+                codebook: Exl3Codebook::FitqF32,
                 projections: BTreeMap::new(),
                 decoder_tiers: trunk,
                 draft_decoder_tiers: draft,
@@ -4717,11 +4717,11 @@ mod tests {
         // Case 1: distinct draft tier `[4]` beside trunk `[2020, 2030]`.
         let trunk_pkg = exl3_root.join(format!(
             "{}/rtx-tp1",
-            Exl3Codebook::Fitq.package_name("nemochonk_nano", &[2020, 2030])
+            Exl3Codebook::FitqF32.package_name("nemochonk_nano", &[2020, 2030])
         ));
         let draft_pkg = exl3_root.join(format!(
             "{}/rtx-tp1",
-            Exl3Codebook::Fitq.package_name("nemochonk_nano", &[4])
+            Exl3Codebook::FitqF32.package_name("nemochonk_nano", &[4])
         ));
         assert_ne!(trunk_pkg, draft_pkg);
         std::fs::create_dir_all(&trunk_pkg)?;
@@ -4731,7 +4731,7 @@ mod tests {
             resolve_legacy_mtp_exl3_package_dir(
                 &native_lib,
                 &cfg,
-                Exl3Codebook::Fitq,
+                Exl3Codebook::FitqF32,
                 &[2020, 2030],
                 Some(&distinct_manifest),
             )
@@ -4742,7 +4742,7 @@ mod tests {
         let resolved_distinct = resolve_legacy_mtp_exl3_package_dir(
             &native_lib,
             &cfg,
-            Exl3Codebook::Fitq,
+            Exl3Codebook::FitqF32,
             &[2020, 2030],
             Some(&distinct_manifest),
         )?;
@@ -4753,7 +4753,7 @@ mod tests {
         let resolved_matching = resolve_legacy_mtp_exl3_package_dir(
             &native_lib,
             &cfg,
-            Exl3Codebook::Fitq,
+            Exl3Codebook::FitqF32,
             &[2020, 2030],
             Some(&matching_manifest),
         )?;

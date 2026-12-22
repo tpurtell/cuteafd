@@ -737,7 +737,7 @@ mod fused_stem_tests {
             companions: companions.iter().map(|s| (*s).into()).collect(), expert_scale: None };
         let fitq = operand(&["fitq", "suh", "svh", "fitq_srow"]);
         assert_eq!(fitq.exl3_routed(), None);
-        assert_eq!(fitq.exl3_codebook(), Some((4, Exl3Codebook::Fitq)));
+        assert_eq!(fitq.exl3_codebook(), Some((4, Exl3Codebook::FitqF32)));
         assert_eq!(fitq.exl3_bits(), None);
         for (marker, codebook) in [("mcg", Exl3Codebook::Mcg), ("mul1", Exl3Codebook::Mul1)] {
             let known = operand(&[marker, "suh", "svh"]);

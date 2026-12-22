@@ -1778,8 +1778,7 @@ pub fn qwen4_moe_compact_programs(
     core: &std::collections::BTreeMap<String, crate::formats::trellis_core::CoreProjection>) -> Value {
     let mut policies = std::collections::BTreeMap::new();
     let mut programs = Vec::new();
-    let fitq_srow_bytes = core.values().find(|p| p.codebook.is_fitq())
-        .map(|p| p.codebook.row_scale_bytes(1));
+    let has_fitq = core.values().any(|p| p.codebook.is_fitq());
     for (stem, projection) in core {
         let [n, k] = projection.shape;
         let bits = projection.width();
@@ -1797,7 +1796,7 @@ pub fn qwen4_moe_compact_programs(
                 "splits":k.div_ceil(1024),"ctas_per_sm":4}),
             json!({"features":n,"output_dtype":output,"max_rows":4096})];
         if projection.codebook.is_fitq() { geometries[0]["k_order"] = json!("fitq2"); }
-        if fitq_srow_bytes == Some(4) { geometries[1]["fitq_srow_bytes"] = json!(4); }
+        if projection.codebook.is_fitq() { geometries[1]["fitq_abi"] = json!(1); }
         let pointers = [vec!["input", "suh", "rotated", "input_block_scales"],
             vec!["rotated_inputs", "payload", "input_block_scales", "partial", "output"],
             vec!["input", "svh", "output"]];
@@ -1810,7 +1809,7 @@ pub fn qwen4_moe_compact_programs(
         }
     }
     let mut family = json!({"abi_version":1, "row_policies":policies.into_values().collect::<Vec<_>>()});
-    if fitq_srow_bytes == Some(4) { family["fitq_srow_bytes"] = json!(4); }
+    if has_fitq { family["fitq_abi"] = json!(1); }
     json!({"families":{"dense_trellis_k6":family},"programs":programs})
 }
 
@@ -2008,21 +2007,7 @@ pub fn write_mistral_large4_snapshot(dir: &Path, expert_layers: Option<&[usize]>
 pub fn install_qwen4_moe_exl3_rtx_package(manifest: &Path, codebook: &str, bits: [usize; 2]) {
     use cuteafd_loader_io::formats::exl3_storage::FITQ_SPLIT_TIERS;
     let book = cuteafd_loader_io::Exl3Codebook::from_marker(codebook).expect("EXL3 codebook");
-    let a8 = book.is_fitq() && bits == FITQ_SPLIT_TIERS;
-    install_qwen4_moe_exl3_rtx_package_with_srow(manifest, codebook, bits, None, a8);
-}
-
-/// Like [`install_qwen4_moe_exl3_rtx_package`] with explicit `fitq_srow_bytes` (`None` omits the
-/// key for legacy FP16 defaults; `Some(4)` stamps FITQ Format 3 FP32 row scales) and explicit A8
-/// prefill sibling presence.
-pub fn install_qwen4_moe_exl3_rtx_package_with_srow(
-    manifest: &Path,
-    codebook: &str,
-    bits: [usize; 2],
-    fitq_srow_bytes: Option<u64>,
-    ship_a8: bool,
-) {
-    let book = cuteafd_loader_io::Exl3Codebook::from_marker(codebook).expect("EXL3 codebook");
+    let ship_a8 = book.is_fitq() && bits == FITQ_SPLIT_TIERS;
     let package = book.package_name("qwen4moe", &bits);
     for (tp, intermediate) in [(1u64, 512u64), (2, 256)] {
         let root = manifest.parent().unwrap().join(format!("exl3/{package}/rtx-tp{tp}"));
@@ -2040,7 +2025,7 @@ pub fn install_qwen4_moe_exl3_rtx_package_with_srow(
                         "bytes": capacity * intermediate * if activations.is_some() { 3 } else { 2 },
                         "zero_on_create": false}}});
                 if codebook != "mcg" { value["codebook"] = json!(codebook); }
-                if let Some(srow) = fitq_srow_bytes { value["fitq_srow_bytes"] = json!(srow); }
+                if book.is_fitq() { value["fitq_abi"] = json!(1); }
                 if let Some(activations) = activations { value["activations"] = json!(activations); }
                 fs::write(path.join("v41_exl3.json"), serde_json::to_vec(&value).unwrap()).unwrap();
             }

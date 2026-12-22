@@ -39,7 +39,6 @@ set(CUTEAFD_EXL3_TOOL "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/package_e
 # EXL3 exports run on CPU with meta buffers and host-wide CPU worker admission
 # (python/tools/lib/_export_jobs.py), so families do not need GPU-arena chaining.
 set(CUTEAFD_EXL3_FAMILY_MANIFESTS)
-include("${CMAKE_CURRENT_LIST_DIR}/fitq_srow.cmake")
 set(fitq_registry "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/lib/_fitq_aot.py")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${fitq_registry}")
 # Other expert geometries: CUTEAFD_EXPERT_FAMILIES entries FAMILY:exl3-kTIERS
@@ -243,9 +242,8 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
   if(NOT CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "")
     string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|codebook=${CUTEAFD_EXL3_CODEBOOK}")
   endif()
-  if(CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq" AND DEFINED CUTEAFD_FITQ_SROW_BYTES)
-    list(APPEND CUTEAFD_EXL3_CODEBOOK_ARGS --fitq-srow-bytes "${CUTEAFD_FITQ_SROW_BYTES}")
-    string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|srow=${CUTEAFD_FITQ_SROW_BYTES}")
+  if(CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq")
+    string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|fitq_abi=1")
   endif()
   # A FITQ 2.0 slot package (#1053) names the codes of its class, more than two, and always holds the
   # INT8 prefill programs its engine runs.
@@ -262,7 +260,6 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
      AND tier_count EQUAL 2
      AND (CUTEAFD_EXL3_GEOMETRY STREQUAL "qwen4moe"
           OR (CUTEAFD_EXL3_GEOMETRY STREQUAL "glmf"
-              AND CUTEAFD_FITQ_SROW_BYTES STREQUAL "4"
               AND "${CUTEAFD_SPARKINFER_SOURCE_DIR}/b12x/moe/_shared/kernels/w4a16/fitq2_routed.py"
                   IN_LIST CUTEAFD_SPARKINFER_EXPORT_INPUTS)))
     list(APPEND CUTEAFD_EXL3_CODEBOOK_ARGS --fitq-q-a8)

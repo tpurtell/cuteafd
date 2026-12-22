@@ -497,7 +497,7 @@ mod tests {
     /// runs; `exact` on a package that would run int8 shows (#898).
     #[test]
     fn resolved_exl3_prefill_is_a_changed_option_only_when_auto_would_run_another_mode() {
-        use cuteafd_loader_io::Exl3Codebook::Fitq;
+        use cuteafd_loader_io::Exl3Codebook::FitqF32;
         use cuteafd_loader_placement::plan::fitq_prefill::{reported, Request};
         for ships_a8 in [true, false] {
             for (request, source, changed) in [(Request::Auto, "default", false), (Request::Auto, "env", false),
@@ -506,8 +506,8 @@ mod tests {
                 let mut context = ServerContext { settings: vec![s("exl3-prefill", &launch, Some("auto"), source)], ..Default::default() };
                 let info = |context: &ServerContext| ServerInfo { configuration: configuration(context, &Hardware::default()), ..Default::default() };
                 let unset = fingerprint(&ServerInfo { configuration: configuration(&ServerContext::default(), &Hardware::default()), ..Default::default() });
-                let (value, default) = reported(request, |request| Ok(vec![("core", request.routed_for(Some(Fitq), ships_a8)?),
-                    ("rtx", request.routed_for(Some(Fitq), ships_a8)?)])).unwrap();
+                let (value, default) = reported(request, |request| Ok(vec![("core", request.routed_for(Some(FitqF32), ships_a8)?),
+                    ("rtx", request.routed_for(Some(FitqF32), ships_a8)?)])).unwrap();
                 context.resolve_with_default("exl3-prefill", &value, &default);
                 assert_eq!(value, if ships_a8 && request == Request::Auto { "int8" } else { "exact" });
                 assert_eq!(info(&context).configuration.non_default().count(), usize::from(changed), "{launch} {source} {ships_a8}");

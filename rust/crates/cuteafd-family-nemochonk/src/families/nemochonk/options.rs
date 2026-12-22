@@ -989,7 +989,7 @@ pub(super) mod tests {
         let flash = flash_config();
         let nano = nano_config();
         let fitqp = RoutedBackend::Exl3 {
-            codebook: Exl3Codebook::Fitq,
+            codebook: Exl3Codebook::FitqF32,
             tiers: vec![FITQ_Q3K2P5, FITQ_Q2K3P5],
         };
 

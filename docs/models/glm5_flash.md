@@ -89,8 +89,8 @@ routers, embeddings, the vision tower and routed experts unchanged.
 The v6 original max comparison used FP8-QK MLA attention. The v7 study
 compares every view with the same attention settings as the K8 base.
 
-FITQ packages state `"fitq_format": 2` or `3` ([format](../mc-checkpoints.md)). Every matrix's input and output
-rotate in blocks of 128; a FITQ input rotation other than 128 is refused as a technical limit.
+FITQ 2.0 uses FP32 row scales. Every matrix rotates inputs and outputs in blocks of 128.
+The loader rejects other FITQ input rotation sizes.
 Matrices that read the same rows with equal stored signs (KDA `q`, `k` and `v`; MLA `q_a` and `kv_a`; the
 dense or shared gate and up) rotate them once in the K6 chain. The fused K8 programs rotate inside the launch
 and do not share.

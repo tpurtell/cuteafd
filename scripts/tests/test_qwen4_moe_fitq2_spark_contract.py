@@ -1,12 +1,12 @@
 """Pure-CPU contract tests for Qwen4 MoE Native FITQ 2.0 Spark & RTX packaging and exporter ABI (#930).
 
 Covers:
-1. `_fitq_aot.py` canonical pairs/tags and `fitq_srow_bytes=4` validation for Ask #333
+1. `_fitq_aot.py` canonical pairs/tags and `fitq_abi=1` validation for Ask #333
    Qwen4 FITQ 2.0 mixes (`fq2p5+fq3p5` 3 bpw, `fq3p5+fq4p5` 4 bpw, `fq3+fq3p5` 3.25,
    `fq3p5+fq4` / flat `fq3p5` 3.5/3.75, legacy `fq2+fq3`, split `4+q4k6`, and all 12 pairs).
 2. `export_b12x_exl3_aot.py` pre-compile argument validation for Qwen4 MoE SM120 (`rtx-tp1/2`)
    and SM121 (`1, 2, 4` Sparks pure TP and `8` Sparks EP2xTP4 `width=128, experts=128`), plus
-   fail-closed rejection of naive TP8 `intermediate=64`, missing `fitq_srow_bytes`, compact
+   fail-closed rejection of naive TP8 `intermediate=64`, compact
    weights, row-addressed Q forms, and A8 on decode capacities (`<= 128`).
 3. `package_exl3_aot.py` Qwen4 MoE codebook, geometry, and even-world checks.
 4. `package-qwen4moe-program-kit.py` compact-core (`fq6` core stage programs) verification
@@ -126,7 +126,7 @@ def _install_synthetic_fitq2_bank(
     rtx_worlds: tuple[int, ...] = (1, 2),
     capacities: tuple[int, ...] = (1, 16, 80, 128, 256, 1024, 2048, 2752, 4096),
     spark_ship_a8: bool = False,
-    srow_bytes: int = 4,
+    abi: int = 1,
 ) -> Path:
     pkg_dir = root / "pkg"
     for rtx in rtx_worlds:
@@ -143,7 +143,7 @@ def _install_synthetic_fitq2_bank(
                 "experts": 256,
                 "top_k": 8,
                 "codebook": "fitq",
-                "fitq_srow_bytes": srow_bytes,
+                "fitq_abi": abi,
                 "bits": list(bits),
                 "output_dtype": "fp32",
                 "input_format": "bf16",
@@ -171,7 +171,7 @@ def _install_synthetic_fitq2_bank(
                         "experts": experts,
                         "top_k": 8,
                         "codebook": "fitq",
-                        "fitq_srow_bytes": srow_bytes,
+                        "fitq_abi": abi,
                         "bits": list(bits),
                         "output_dtype": "bf16",
                         "input_format": "bf16",
@@ -200,11 +200,6 @@ def test_fitq_aot_covers_all_qwen4_fitq2_pairs_and_fp32_srow(fitq_aot) -> None:
     assert len(fitq_aot.FITQ_NATIVE_TAGS) == 12
     for pair, tag in expected.items():
         assert fitq_aot.FITQ_NATIVE_TAGS[pair] == tag
-        fitq_aot.validate_srow("fitq", pair, 4)
-        with pytest.raises(ValueError, match="fitq_srow_bytes"):
-            fitq_aot.validate_srow("fitq", pair, None)
-        with pytest.raises(ValueError, match="fitq_srow_bytes"):
-            fitq_aot.validate_srow("fitq", pair, 8)
 
 
 def test_package_exl3_aot_qwen4moe_geometry_codebooks_and_worlds(fitq_aot, exl3_packager) -> None:
@@ -283,7 +278,7 @@ def test_exporter_validates_qwen4_fitq2_spark_1_2_4_8_and_refuses_tp8_width64(
         exl3_exporter = _load("qwen4_fitq2_exl3_exporter", ROOT / "python/tools/aot/export_b12x_exl3_aot.py")
 
         # All Qwen4 FITQ 2.0 pairs pass pre-compile validation across 1/2/4 Sparks (E=256, I=512/256/128)
-        # and 8 Sparks EP2xTP4 (E=128, I=128) with fitq_srow_bytes=4!
+        # and 8 Sparks EP2xTP4 (E=128, I=128) with fitq_abi=1!
         for bits in ((10325, 10235), (10235, 10345), (2030, 10235), (10235, 4), (2020, 2030), (4, 1046)):
             for width, experts in ((512, 256), (256, 256), (128, 256), (128, 128)):
                 with pytest.raises(_ReachedCudaBoundary):
@@ -300,7 +295,6 @@ def test_exporter_validates_qwen4_fitq2_spark_1_2_4_8_and_refuses_tp8_width64(
                         hidden=2048,
                         codebook="fitq",
                         activations="a16",
-                        fitq_srow_bytes=4,
                         warp_specialized=True,
                         route_block=64,
                     )
@@ -320,32 +314,24 @@ def test_exporter_validates_qwen4_fitq2_spark_1_2_4_8_and_refuses_tp8_width64(
                 hidden=2048,
                 codebook="fitq",
                 activations="a16",
-                fitq_srow_bytes=4,
                 warp_specialized=True,
                 route_block=64,
             )
 
-        # Compact weights, wire input, row_addresses on Q pairs, and missing srow fail closed.
-        with pytest.raises(ValueError, match="fitq_srow_bytes"):
-            exl3_exporter.export(
-                tmp_path / "out-nosrow",
-                intermediate=256, experts=256, capacity=2752, bits=(10325, 10235),
-                routing="packed", topk=8, output_dtype="bf16", blocks_per_sm=1, hidden=2048,
-                codebook="fitq", activations="a16", fitq_srow_bytes=None,
-            )
+        # Compact weights, wire input, row_addresses on Q pairs fail closed.
         with pytest.raises(ValueError, match="native marker pairs"):
             exl3_exporter.export(
                 tmp_path / "out-compact",
                 intermediate=256, experts=256, capacity=2752, bits=(10325, 10235),
                 routing="packed", topk=8, output_dtype="bf16", blocks_per_sm=1, hidden=2048,
-                codebook="fitq", compact_weights=True, fitq_srow_bytes=4,
+                codebook="fitq", compact_weights=True,
             )
         with pytest.raises(ValueError, match="row-address"):
             exl3_exporter.export(
                 tmp_path / "out-seg",
                 intermediate=256, experts=256, capacity=8192, bits=(10325, 10235),
                 routing="packed", topk=8, output_dtype="bf16", blocks_per_sm=1, hidden=2048,
-                codebook="fitq", row_addresses=True, warp_specialized=True, fitq_srow_bytes=4,
+                codebook="fitq", row_addresses=True, warp_specialized=True,
             )
         # Decode capacity <= 128 refuses FITQ Q A8 (batch-invariant decode A16).
         with pytest.raises(ValueError, match="prefill"):
@@ -354,7 +340,7 @@ def test_exporter_validates_qwen4_fitq2_spark_1_2_4_8_and_refuses_tp8_width64(
                 intermediate=256, experts=256, capacity=64, bits=(2020, 2030),
                 routing="packed", topk=8, output_dtype="bf16", blocks_per_sm=1, hidden=2048,
                 codebook="fitq", activations="a8", shared_fc1_rotation=True,
-                warp_specialized=True, route_block=64, fitq_srow_bytes=4,
+                warp_specialized=True, route_block=64,
             )
     finally:
         for mod in set(sys.modules) - before:
@@ -462,8 +448,8 @@ def test_verify_fitq2_spark_bank_covers_1_2_4_8_sparks_pairs_and_refusals(
                 package_dir=legacy_pkg, bits=(2020, 2030), spark_world=bad_world
             )
 
-    srow2_pkg = _install_synthetic_fitq2_bank(tmp_path / "bank-srow2", (10325, 10235), srow_bytes=2)
-    with pytest.raises(ValueError, match="fitq_srow_bytes=4"):
+    srow2_pkg = _install_synthetic_fitq2_bank(tmp_path / "bank-srow2", (10325, 10235), abi=2)
+    with pytest.raises(ValueError, match="fitq_abi=1"):
         kit_packager.verify_fitq2_spark_bank(
             package_dir=srow2_pkg, bits=(10325, 10235), spark_world=2
         )

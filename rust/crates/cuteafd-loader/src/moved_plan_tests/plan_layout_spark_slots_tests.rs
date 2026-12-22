@@ -1037,19 +1037,29 @@ mod tests {
                 assert_eq!(dec_default.io, expected_io_64, "{codebook} TP{world} decode BF16 io");
             }
         }
-        // Row scales live in weights. The same recorded scratch serves both formats.
-        for world in [1, 2, 4] {
-            for (extent, policy) in [(decode, Request::Exact), (prefill, Request::Auto), (prefill, Request::Exact)] {
-                let price = |cb| recorded_exl3_owner_bytes_for(rows, "qwen4_moe", geom, 512 / world as u32,
-                    world, false, Some(cb), Some(&[4, 1046]), policy, extent);
-                assert_eq!(price(Exl3Codebook::Fitq)?, price(Exl3Codebook::FitqF32)?);
+        // [4, 1046] recorded BF16-ingress owners, summing the retained LUTs,
+        // private buffers and per-name shared maxima from spark_slot_census.json.
+        for (world, decode_bytes, auto_bytes, exact_bytes) in [
+            (1, 13_857_452, 54_186_804, 198_722_628),
+            (2, 12_874_412, 47_149_876, 164_971_076),
+            (4, 12_382_892, 43_807_540, 148_344_900),
+        ] {
+            for (extent, policy, scratch, io, pinned) in [
+                (decode, Request::Exact, decode_bytes, expected_io_64, 4_096),
+                (prefill, Request::Auto, auto_bytes, expected_io_2752, 176_128),
+                (prefill, Request::Exact, exact_bytes, expected_io_2752, 176_128),
+            ] {
+                let price = recorded_exl3_owner_bytes_for(rows, "qwen4_moe", geom, 512 / world as u32,
+                    world, false, Some(Exl3Codebook::FitqF32), Some(&[4, 1046]), policy, extent)?;
+                assert_eq!((price.scratch, price.io, price.pinned_staging), (scratch, io, pinned),
+                    "FITQ TP{world} {policy:?} m{}", extent.compiled);
             }
         }
         // Missing or retired FITQ tiers and MCG/MUL1 K2/K3 all fail closed.
         assert!(recorded_exl3_owner_bytes_for(rows, "qwen4_moe", geom, 256, 2, false,
-            Some(Exl3Codebook::Fitq), None, Request::Auto, prefill).is_err());
+            Some(Exl3Codebook::FitqF32), None, Request::Auto, prefill).is_err());
         assert!(recorded_exl3_owner_bytes_for(rows, "qwen4_moe", geom, 256, 2, false,
-            Some(Exl3Codebook::Fitq), Some(&[25, 3]), Request::Exact, prefill).is_err());
+            Some(Exl3Codebook::FitqF32), Some(&[25, 3]), Request::Exact, prefill).is_err());
         assert!(recorded_exl3_owner_bytes_for(rows, "qwen4_moe", geom, 256, 2, false,
             Some(Exl3Codebook::Mcg), Some(&[2, 3]), Request::Exact, prefill).is_err());
         assert!(recorded_exl3_owner_bytes_for(rows, "qwen4_moe", geom, 256, 2, false,

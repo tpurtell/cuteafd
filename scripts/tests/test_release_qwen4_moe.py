@@ -76,13 +76,13 @@ def test_kit_contract_is_the_packagers_inventory(release, packager):
 
 @pytest.fixture(scope="module")
 def grown(release, tmp_path_factory):
-    """The release scope before the FITQ and MUL1 entries, with the FITQ ones, as it ships, and without Ergo."""
+    """Release scopes before Qwen4 MUL1, as shipped, and without Ergo."""
     payload = json.loads(MATRIX.read_text())
     folder = tmp_path_factory.mktemp("matrix") / "scripts/bench"
     folder.mkdir(parents=True)
     folder.joinpath("release-smoke-v6.json").write_bytes(MATRIX.with_name("release-smoke-v6.json").read_bytes())
     scopes = []
-    for left_out in (("-fitq-", "-moe-k45-mul1-"), ("-moe-k45-mul1-",), (), ("ergo-",)):
+    for left_out in (("-moe-k45-mul1-",), (), ("ergo-",)):
         entries = [entry for entry in payload["export_only_entries"] if not any(key in entry["name"] for key in left_out)]
         matrix = folder / MATRIX.name
         matrix.write_text(json.dumps({**payload, "export_only_entries": entries}))
@@ -100,27 +100,13 @@ def _added(release, before, after):
             for key in new if new[key] != old[key]}, {name: wanted[name] for name in wanted if name not in old_wanted}
 
 
-def test_release_scope_adds_only_the_fitq_packages(release, grown):
-    changed, wanted = _added(release, *grown[:2])
-    assert changed == {
-        "FITQ_SROW_BYTES": ({"2"}, set()),
-        "QWEN4_MOE_AOT": ({"ON"}, {"OFF"}),
-        "EXPERT_FAMILIES": ({"qwen4moe:exl3-k4q4k6-fitq"}, set()),
-        "GENERIC_SPARK_COUNTS": ({"qwen4moe=1", "qwen4moe:fitq=1", "qwen4moe:fitq=2", "qwen4moe:fitq=4"}, set()),
-    }
-    assert len(wanted) == 2
-    package = "qwen4moe:exl3-k4q4k6-fitq"
-    spark, dual = (wanted[f"qwen4-moe-k4q4k6-fitq-export-{layout}"] for layout in ("1rtx-1spark", "2rtx"))
-    assert spark["experts"] == spark["spark_experts"] == dual["experts"] == [package] and dual["dual"]
-    assert spark["spark_layouts"] == {package: ["tp1-rank0"]}
-
-
 def test_release_scope_adds_only_the_qwen4_mul1_package(release, grown):
-    changed, wanted = _added(release, *grown[1:3])
+    changed, wanted = _added(release, *grown[:2])
     package = "qwen4moe:exl3-k45-mul1"
     assert changed == {
+        "QWEN4_MOE_AOT": ({"ON"}, {"OFF"}),
         "EXPERT_FAMILIES": ({package}, set()),
-        "GENERIC_SPARK_COUNTS": ({"qwen4moe:exl3=1", "qwen4moe:exl3=2", "qwen4moe:exl3=4"}, set()),
+        "GENERIC_SPARK_COUNTS": ({"qwen4moe=1", "qwen4moe:exl3=1", "qwen4moe:exl3=2", "qwen4moe:exl3=4"}, set()),
     }
     assert set(wanted) == {"qwen4-moe-k45-mul1-export-1rtx-1spark", "qwen4-moe-k45-mul1-export-2rtx"}
     spark, dual = (wanted[f"qwen4-moe-k45-mul1-export-{layout}"] for layout in ("1rtx-1spark", "2rtx"))
@@ -129,7 +115,7 @@ def test_release_scope_adds_only_the_qwen4_mul1_package(release, grown):
 
 
 def test_release_scope_adds_only_ergo_for_its_four_cards(release, grown):
-    changed, wanted = _added(release, grown[3], grown[2])
+    changed, wanted = _added(release, grown[2], grown[1])
     package = "ergo:exl3-k45-mul1"
     assert changed == {
         "ERGO_AOT": ({"ON"}, {"OFF"}),
@@ -148,7 +134,7 @@ def test_release_scope_adds_only_ergo_for_its_four_cards(release, grown):
 def test_publication_requirements_derive_the_kit_contract_from_the_revision(release):
     head = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
     wanted = {entry["name"]: entry for entry in release.revision_requirements(ROOT, head)}
-    assert wanted["qwen4-moe-k4q4k6-fitq-export-2rtx"]["qwen4_moe_kit"] == \
+    assert wanted["qwen4-moe-k45-mul1-export-2rtx"]["qwen4_moe_kit"] == \
         release.scopes_module(ROOT).qwen4_moe_kit_contract()
 
 
@@ -397,3 +383,24 @@ build_coordinator_image() {
     assert kit["roles"]["spark"]["library_sha256"] == hashlib.sha256(
         (spark / "libcuteafd_native.so").read_bytes()).hexdigest()
     release.check_qwen4_moe_kit(tmp_path / "image", "coordinator", release.scopes_module(ROOT).qwen4_moe_kit_contract())
+
+
+def test_dense_glimmer_fitq_requires_abi_without_experts(release, tmp_path):
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text(json.dumps({"entries": [
+        {"name": code, "config": f"examples/configs/muse-glimmer-1.5-30b-{code}-min.config"}
+        for code in ("fitq2-k6", "bf16")
+    ]}))
+    fitq, bf16 = release.requirements(ROOT, matrix, "fitq2-k6,bf16")
+    assert not fitq["experts"] and not bf16["experts"]
+    assert "dense_trellis_k6" not in bf16["programs"]
+    share = tmp_path / "share"
+    share.mkdir()
+    manifest = {"programs": [{"family": "dense_trellis_k6"}], "families": {"dense_trellis_k6": {}}}
+    path = share / "PROGRAMS.json"
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="FITQ ABI mismatch"):
+        release.check_inventory(tmp_path, "coordinator", [fitq], symbols=set())
+    manifest["families"]["dense_trellis_k6"]["fitq_abi"] = 1
+    path.write_text(json.dumps(manifest))
+    release.check_inventory(tmp_path, "coordinator", [fitq], symbols=set())

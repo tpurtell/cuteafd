@@ -37,88 +37,89 @@ pub const EXL3_MUL1_MULTIPLIER: u64 = 0x83dc_d12d;
 #[serde(rename_all = "lowercase")]
 pub enum Exl3Codebook {
     Mcg, Mul1,
-    /// FITQ packages carry the same marker and code ids at both row-scale widths.
-    Fitq,
     FitqF32,
 }
 impl Exl3Codebook {
     /// Every codebook marker suffix; a module carries at most one.
     pub const MARKERS: [&'static str; 3] = ["mcg", "mul1", "fitq"];
-    pub fn marker(self) -> &'static str { match self { Self::Mcg => "mcg", Self::Mul1 => "mul1", Self::Fitq | Self::FitqF32 => "fitq" } }
+    pub fn marker(self) -> &'static str { match self { Self::Mcg => "mcg", Self::Mul1 => "mul1", Self::FitqF32 => "fitq" } }
     pub fn from_marker(marker: &str) -> Option<Self> {
         match marker {
             "mcg" => Some(Self::Mcg),
             "mul1" => Some(Self::Mul1),
-            "fitq" => Some(Self::Fitq),
+            "fitq" => Some(Self::FitqF32),
             _ => None,
         }
     }
     /// The marker multiplier. FITQ has none (its marker holds the bit width,
     /// see [`Self::marker_value`]); zero never equals a FITQ marker payload.
     pub fn multiplier(self) -> u32 {
-        match self { Self::Mcg => EXL3_MCG_MULTIPLIER as u32, Self::Mul1 => EXL3_MUL1_MULTIPLIER as u32, Self::Fitq | Self::FitqF32 => 0 }
+        match self { Self::Mcg => EXL3_MCG_MULTIPLIER as u32, Self::Mul1 => EXL3_MUL1_MULTIPLIER as u32, Self::FitqF32 => 0 }
     }
     /// The four marker bytes a `bits`-wide module of this codebook stores: FITQ's is the
     /// code id.
     pub fn marker_value(self, bits: usize) -> u32 {
-        match self { Self::Fitq | Self::FitqF32 => bits as u32, _ => self.multiplier() }
+        match self { Self::FitqF32 => bits as u32, _ => self.multiplier() }
     }
     /// The native trellis kernel codebook id of a `bits`-wide module. FITQ's
     /// code follows from the marker. No export carries the bare FITQ name.
     pub fn native_name(self, bits: usize) -> &'static str {
-        match (self.marker_book(), bits) {
-            (Self::Fitq, FITQ_FQ2) => "fitq_fq2",
-            (Self::Fitq, FITQ_FQ3) => "fitq_fq3",
-            (Self::Fitq, FITQ_Q3K2P5) => "fitq_q3k2p5",
-            (Self::Fitq, FITQ_Q2K3P5) => "fitq_q2k3p5",
-            (Self::Fitq, FITQ_Q3K4P5) => "fitq_q3k4p5",
-            (Self::Fitq, FITQ_Q3K5) => "fitq_q3k5",
-            (Self::Fitq, FITQ_Q3K5P5) => "fitq_q3k5p5",
-            (Self::Fitq, 4) => "fitq_t4",
-            (Self::Fitq, 8) => "fitq_plain8",
-            (Self::Fitq, FITQ_Q4K6) => "fitq_q4k6",
-            (Self::Fitq, FITQ_FQ0P5) => "fitq_fq0p5",
-            (Self::Fitq, FITQ_FQ0P75) => "fitq_fq0p75",
-            (Self::Fitq, FITQ_FQ1) => "fitq_fq1",
-            (Self::Fitq, FITQ_FQ1P25) => "fitq_fq1p25",
-            (Self::Fitq, FITQ_FQ1P5) => "fitq_fq1p5",
-            (Self::Fitq, FITQ_FQ1P75) => "fitq_fq1p75",
+        match (self, bits) {
+            (Self::FitqF32, FITQ_FQ2) => "fitq_fq2",
+            (Self::FitqF32, FITQ_FQ3) => "fitq_fq3",
+            (Self::FitqF32, FITQ_Q3K2P5) => "fitq_q3k2p5",
+            (Self::FitqF32, FITQ_Q2K3P5) => "fitq_q2k3p5",
+            (Self::FitqF32, FITQ_Q3K4P5) => "fitq_q3k4p5",
+            (Self::FitqF32, FITQ_Q3K5) => "fitq_q3k5",
+            (Self::FitqF32, FITQ_Q3K5P5) => "fitq_q3k5p5",
+            (Self::FitqF32, 4) => "fitq_t4",
+            (Self::FitqF32, 8) => "fitq_plain8",
+            (Self::FitqF32, FITQ_Q4K6) => "fitq_q4k6",
+            (Self::FitqF32, FITQ_FQ0P5) => "fitq_fq0p5",
+            (Self::FitqF32, FITQ_FQ0P75) => "fitq_fq0p75",
+            (Self::FitqF32, FITQ_FQ1) => "fitq_fq1",
+            (Self::FitqF32, FITQ_FQ1P25) => "fitq_fq1p25",
+            (Self::FitqF32, FITQ_FQ1P5) => "fitq_fq1p5",
+            (Self::FitqF32, FITQ_FQ1P75) => "fitq_fq1p75",
             _ => self.marker(),
         }
     }
-    pub fn is_fitq(self) -> bool { matches!(self, Self::Fitq | Self::FitqF32) }
+    pub fn is_fitq(self) -> bool { matches!(self, Self::FitqF32) }
 
     pub fn supports_routed_code(self, bits: usize) -> bool {
         if self.is_fitq() { return fitq_routed_code(bits); }
         (2..=6).contains(&bits) || (self == Self::Mul1 && bits == EXL3_K2P5)
     }
 
-    /// For comparisons with marker-only declarations. Never erase the width at dispatch.
-    pub fn marker_book(self) -> Self { if self.is_fitq() { Self::Fitq } else { self } }
 
-    pub fn fitq_export(width: Option<u64>) -> anyhow::Result<Self> {
-        match width {
-            None | Some(2) => Ok(Self::Fitq),
-            Some(4) => Ok(Self::FitqF32),
-            Some(other) => anyhow::bail!("unsupported FITQ export fitq_srow_bytes={other}"),
-        }
+    pub fn fitq_export(abi: Option<u64>) -> anyhow::Result<Self> {
+        anyhow::ensure!(abi == Some(1), "expected FitqF32 export fitq_abi=1, got {abi:?}");
+        Ok(Self::FitqF32)
     }
 
     /// Bytes of the per-output FITQ row scale (`fitq_srow`) that follow
     /// the native tile payload of `outputs` output features; zero otherwise.
     pub fn row_scale_bytes(self, outputs: usize) -> usize {
-        match self { Self::Fitq => 2 * outputs, Self::FitqF32 => 4 * outputs, _ => 0 }
+        match self { Self::FitqF32 => 4 * outputs, _ => 0 }
     }
-    pub fn package_suffix(self) -> &'static str { match self { Self::Mcg => "", Self::Mul1 => "-mul1", Self::Fitq | Self::FitqF32 => "-fitq" } }
+    pub fn package_suffix(self) -> &'static str { match self { Self::Mcg => "", Self::Mul1 => "-mul1", Self::FitqF32 => "-fitq" } }
     pub fn package_name(self, family: &str, tiers: &[usize]) -> String {
         format!("exl3-{family}-k{}{}", tier_tag(tiers), self.package_suffix())
     }
     pub fn check_aot_manifest(self, manifest: &Value) -> anyhow::Result<()> {
+        self.check_aot_codebook(manifest)?;
+        if self.is_fitq() {
+            Self::fitq_export(manifest["fitq_abi"].as_u64())?;
+        }
+        Ok(())
+    }
+
+    /// Scratch census rows carry the codebook identity but are never loaded as kernels.
+    pub fn check_aot_codebook(self, manifest: &Value) -> anyhow::Result<()> {
         let actual = match manifest.get("codebook") {
-            None => Self::Mcg,
+            Some(Value::String(s)) if s == "fitq" => Self::FitqF32,
             Some(Value::String(s)) if s == "mul1" => Self::Mul1,
-            Some(Value::String(s)) if s == "fitq" => Self::fitq_export(manifest.get("fitq_srow_bytes")
-                .map(|v| v.as_u64().ok_or_else(|| anyhow::anyhow!("invalid fitq_srow_bytes {v}"))).transpose()?)?,
+            None => Self::Mcg,
             Some(other) => anyhow::bail!("invalid EXL3 AOT manifest codebook {other}"),
         };
         anyhow::ensure!(
@@ -320,7 +321,7 @@ pub fn bits_per_weight(bits: usize) -> f64 {
 /// `q4k6` for the second 6-bit code, the integer otherwise.
 pub fn bits_tag(bits: usize) -> String {
     if FITQ_STREAMS.contains(&bits) || fitq_low_code(bits) {
-        Exl3Codebook::Fitq.native_name(bits).trim_start_matches("fitq_").into()
+        Exl3Codebook::FitqF32.native_name(bits).trim_start_matches("fitq_").into()
     }
     else if bits == EXL3_K2P5 { "2p5".into() }
     else if fitq_shares_width(bits) { format!("q{}k{}", bits / 10 % 10, bits % 10) }
@@ -978,7 +979,7 @@ mod tests {
             assert_eq!(trellis_bytes(256, 128, marker), 16 * 8 * bytes, "{tag}");
             assert_eq!(bits_per_weight(marker), bpw, "{tag}");
             assert_eq!(bits_tag(marker), tag);
-            assert_eq!(Exl3Codebook::Fitq.native_name(marker), format!("fitq_{tag}"));
+            assert_eq!(Exl3Codebook::FitqF32.native_name(marker), format!("fitq_{tag}"));
             assert!(declares_bits(&serde_json::json!(bpw), marker) && !declares_bits(&serde_json::json!(2.0), marker));
             assert_eq!(fitq_srow_header_bytes(marker), FITQ_Q_SROW_HEADER_BYTES, "{tag}");
             assert_eq!(fitq_fixed_factor(marker), Some((f32::from_bits(unit) * 0.5).to_bits()), "{tag}");
@@ -1108,15 +1109,15 @@ mod tests {
         assert_eq!(book.native_name(4), "fitq_t4");
         assert_eq!(book.row_scale_bytes(256), 1024);
         let legacy = serde_json::json!({"codebook":"fitq"});
-        let native = serde_json::json!({"codebook":"fitq","fitq_srow_bytes":4});
+        let native = serde_json::json!({"codebook":"fitq","fitq_abi":1});
         book.check_aot_manifest(&native).unwrap();
         assert!(book.check_aot_manifest(&legacy).is_err());
-        assert!(Exl3Codebook::Fitq.check_aot_manifest(&native).is_err());
+        assert!(book.check_aot_manifest(&serde_json::json!({"codebook":"fitq","fitq_abi":2})).is_err());
     }
 
     #[test]
     fn fitq_q4k6_preserves_its_native_code_and_tile_width() {
-        let code = Exl3Codebook::Fitq.native_name(FITQ_Q4K6);
+        let code = Exl3Codebook::FitqF32.native_name(FITQ_Q4K6);
         assert_eq!(fitq_declared_key(code), Some(FITQ_Q4K6));
         assert_eq!(fitq_srow_header_bytes(FITQ_Q4K6), 0);
         assert_eq!((trellis_width(FITQ_Q4K6), core_width(FITQ_Q4K6), trellis_bytes(512, 256, FITQ_Q4K6)), (96, 6, 512 * 256 * 6 / 8));

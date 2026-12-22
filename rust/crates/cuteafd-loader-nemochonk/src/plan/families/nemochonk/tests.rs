@@ -2973,22 +2973,22 @@ pub fn write_synthetic_nemochonk_sm121_exl3_package(
     sparks: usize,
     compact: bool,
 ) -> (std::path::PathBuf, std::path::PathBuf) {
-    write_synthetic_nemochonk_sm121_exl3_package_with_srow(kit_root, cfg, tiers, sparks, compact, None)
+    write_synthetic_nemochonk_sm121_exl3_package_with_abi(kit_root, cfg, tiers, sparks, compact, None)
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub fn write_synthetic_nemochonk_sm121_exl3_package_with_srow(
+pub fn write_synthetic_nemochonk_sm121_exl3_package_with_abi(
     kit_root: &Path,
     cfg: &NemoChonkConfig,
     tiers: &[usize],
     sparks: usize,
     compact: bool,
-    fitq_srow_bytes: Option<u64>,
+    fitq_abi: Option<u64>,
 ) -> (std::path::PathBuf, std::path::PathBuf) {
     let geometry = crate::placement::families::nemochonk::geometry(cfg);
     let family = geometry.family().expect("NemoChonk geometry family");
     let tag = cuteafd_loader_io::formats::exl3_storage::tier_tag(tiers);
-    let codebook = if fitq_srow_bytes.is_some() { "fitq" } else { "mul1" };
+    let codebook = if fitq_abi.is_some() { "fitq" } else { "mul1" };
     let stem = format!("exl3-{family}-k{tag}-{codebook}");
     let share = kit_root.join("share");
     let pkg_root = share.join("exl3").join(&stem);
@@ -3108,10 +3108,10 @@ pub fn write_synthetic_nemochonk_sm121_exl3_package_with_srow(
                     }
                 }
             });
-            if let Some(bytes) = fitq_srow_bytes {
-                manifest["fitq_srow_bytes"] = json!(bytes);
+            if let Some(bytes) = fitq_abi {
+                manifest["fitq_abi"] = json!(bytes);
             }
-            if fitq_srow_bytes == Some(4) {
+            if fitq_abi == Some(1) {
                 manifest["fitq2_routed_layout"] = json!("option_c_input_major");
             }
             std::fs::write(
@@ -4365,12 +4365,12 @@ pub struct Fitq2BankFixtureOpts {
     pub rtx_worlds: Vec<usize>,
     pub spark_worlds: Vec<usize>,
     pub include_mtp: bool,
-    /// `families.dense_trellis_k6.fitq_srow_bytes` (`Some(4)` for C5/C6 FP32, `Some(2)` or `None` for pre-C5/C6).
-    pub dense_family_srow_bytes: Option<u64>,
-    /// Per-program `geometry.fitq_srow_bytes` on native dense programs.
-    pub dense_program_srow_bytes: Option<u64>,
-    /// `fitq_srow_bytes` on routed `v41_exl3.json` manifests (`Some(4)` for C5/C6 FP32, `Some(2)` or `None` for pre-C5/C6).
-    pub routed_srow_bytes: Option<u64>,
+    /// `families.dense_trellis_k6.fitq_abi` (`Some(1)` for the fixed ABI, `Some(2)` or `None` for a mismatched or missing version).
+    pub dense_family_abi: Option<u64>,
+    /// Per-program `geometry.fitq_abi` on native dense programs.
+    pub dense_program_abi: Option<u64>,
+    /// `fitq_abi` on routed `v41_exl3.json` manifests (`Some(1)` for the fixed ABI, `Some(2)` or `None` for a mismatched or missing version).
+    pub routed_abi: Option<u64>,
     /// Option-C `fitq2_routed_layout` tag on routed `v41_exl3.json` manifests
     /// (`Some("option_c_input_major")` or `Some("option_c_n64_major")`, `None` for pre-C6).
     pub routed_layout: Option<&'static str>,
@@ -4383,9 +4383,9 @@ impl Default for Fitq2BankFixtureOpts {
             rtx_worlds: vec![1],
             spark_worlds: Vec::new(),
             include_mtp: true,
-            dense_family_srow_bytes: Some(4),
-            dense_program_srow_bytes: Some(4),
-            routed_srow_bytes: Some(4),
+            dense_family_abi: Some(1),
+            dense_program_abi: Some(1),
+            routed_abi: Some(1),
             routed_layout: Some("option_c_input_major"),
         }
     }
@@ -4529,7 +4529,7 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
         if seen_programs.insert(name.clone()) {
             let mut geom = serde_json::Map::new();
             if let Some(bytes) = srow {
-                geom.insert("fitq_srow_bytes".into(), json!(bytes));
+                geom.insert("fitq_abi".into(), json!(bytes));
             }
             if let Some(order) = k_order {
                 geom.insert("k_order".into(), json!(order));
@@ -4568,7 +4568,7 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
         push_program(
             format!("dense_trellis_k6_{native}"),
             4096,
-            opts.dense_program_srow_bytes,
+            opts.dense_program_abi,
             None,
         );
         push_program(
@@ -4582,8 +4582,8 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
 
     let mut dense_family = serde_json::Map::new();
     dense_family.insert("abi_version".into(), json!(1));
-    if let Some(bytes) = opts.dense_family_srow_bytes {
-        dense_family.insert("fitq_srow_bytes".into(), json!(bytes));
+    if let Some(bytes) = opts.dense_family_abi {
+        dense_family.insert("fitq_abi".into(), json!(bytes));
     }
     dense_family.insert("row_policies".into(), Value::Array(row_policies));
     let programs_json = share.join("PROGRAMS.json");
@@ -4743,8 +4743,8 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
                     }
                 }
             });
-            if let Some(bytes) = opts.routed_srow_bytes {
-                doc["fitq_srow_bytes"] = json!(bytes);
+            if let Some(bytes) = opts.routed_abi {
+                doc["fitq_abi"] = json!(bytes);
             }
             if let Some(layout) = opts.routed_layout {
                 doc["fitq2_routed_layout"] = json!(layout);
@@ -5415,21 +5415,21 @@ mod fitq2_native_tests {
             "expected fq6 core ({flash_fq6_core}) < plain8 core ({flash_p8_core})"
         );
 
-        // 3. Installed synthetic SM121 FITQ 2.0 package (`fitq_srow_bytes: 4`) workspace derivation
-        //    + fail-closed rejection on wrong `fitq_srow_bytes: 2`.
+        // 3. Installed synthetic SM121 FITQ 2.0 package (`fitq_abi: 1`) workspace derivation
+        //    + fail-closed rejection on wrong `fitq_abi: 2`.
         let kit_f32 = tempfile::tempdir().unwrap();
         let tiers = &[FITQ_Q3K2P5, FITQ_Q2K3P5];
-        let (programs_f32, _) = write_synthetic_nemochonk_sm121_exl3_package_with_srow(
+        let (programs_f32, _) = write_synthetic_nemochonk_sm121_exl3_package_with_abi(
             kit_f32.path(),
             &flash_cfg,
             tiers,
             2,
             false,
-            Some(4),
+            Some(1),
         );
         let (plan_with_pkg, _) =
             solve_fitq2_contract(&flash_cfg, &flash_view, 1, 2, true, Some(programs_f32.clone()))
-                .expect("Flash FITQ 2.0 with installed SM121 fitq_srow_bytes=4 package");
+                .expect("Flash FITQ 2.0 with installed SM121 fitq_abi=1 package");
         let spark0_items = plan_with_pkg
             .items(p::Location {
                 device: p::Device::Spark(0),
@@ -5444,7 +5444,7 @@ mod fitq2_native_tests {
         );
 
         let kit_f16 = tempfile::tempdir().unwrap();
-        let (programs_f16, _) = write_synthetic_nemochonk_sm121_exl3_package_with_srow(
+        let (programs_stale, _) = write_synthetic_nemochonk_sm121_exl3_package_with_abi(
             kit_f16.path(),
             &flash_cfg,
             tiers,
@@ -5472,10 +5472,10 @@ mod fitq2_native_tests {
                 &execs,
                 fitq_prefill::Request::Auto,
                 Some(A8Block::Default),
-                Some(&programs_f16),
+                Some(&programs_stale),
             )
             .is_err(),
-            "FITQ 2.0 must reject SM121 package with FP16 fitq_srow_bytes=2"
+            "FITQ 2.0 must reject SM121 package with unsupported fitq_abi=2"
         );
 
         // 4. End-to-end `PlanInput::plan` FITQ 2.0 inventory hook on 0-Spark Nano (`fq2p5+fq3p5`)
@@ -5803,9 +5803,9 @@ mod fitq2_native_tests {
                     rtx_worlds: vec![1, 2],
                     spark_worlds: vec![1, 2, 4, 8],
                     include_mtp: true,
-                    dense_family_srow_bytes: Some(4),
-                    dense_program_srow_bytes: Some(4),
-                    routed_srow_bytes: Some(4),
+                    dense_family_abi: Some(1),
+                    dense_program_abi: Some(1),
+                    routed_abi: Some(1),
                     ..Default::default()
                 },
             );
@@ -5881,42 +5881,42 @@ mod fitq2_native_tests {
                 );
             }
 
-            // Pre-C5/C6 banks (fitq_srow_bytes = 2 or omitted on dense family, dense prog, or routed)
+            // Pre-C5/C6 banks (fitq_abi = 2 or omitted on dense family, dense prog, or routed)
             // MUST fail closed (`fits=false`, `placement_supported=false`, `executable()=false`),
             // while still reporting exact `ResidentAccounting` (`other_bytes == 0`) & solved layout!
             for (bad_label, bad_opts) in [
                 (
-                    "dense family fitq_srow_bytes=2",
+                    "dense family fitq_abi=2",
                     Fitq2BankFixtureOpts {
-                        dense_family_srow_bytes: Some(2),
+                        dense_family_abi: Some(2),
                         ..Default::default()
                     },
                 ),
                 (
-                    "dense family fitq_srow_bytes omitted",
+                    "dense family fitq_abi omitted",
                     Fitq2BankFixtureOpts {
-                        dense_family_srow_bytes: None,
+                        dense_family_abi: None,
                         ..Default::default()
                     },
                 ),
                 (
-                    "dense program fitq_srow_bytes=2",
+                    "dense program fitq_abi=2",
                     Fitq2BankFixtureOpts {
-                        dense_program_srow_bytes: Some(2),
+                        dense_program_abi: Some(2),
                         ..Default::default()
                     },
                 ),
                 (
-                    "routed fitq_srow_bytes=2",
+                    "routed fitq_abi=2",
                     Fitq2BankFixtureOpts {
-                        routed_srow_bytes: Some(2),
+                        routed_abi: Some(2),
                         ..Default::default()
                     },
                 ),
                 (
-                    "routed fitq_srow_bytes omitted",
+                    "routed fitq_abi omitted",
                     Fitq2BankFixtureOpts {
-                        routed_srow_bytes: None,
+                        routed_abi: None,
                         ..Default::default()
                     },
                 ),
@@ -6073,9 +6073,9 @@ mod fitq2_native_tests {
                     rtx_worlds: vec![1, 2],
                     spark_worlds: vec![1, 2, 4, 7, 8],
                     include_mtp: true,
-                    dense_family_srow_bytes: Some(4),
-                    dense_program_srow_bytes: Some(4),
-                    routed_srow_bytes: Some(4),
+                    dense_family_abi: Some(1),
+                    dense_program_abi: Some(1),
+                    routed_abi: Some(1),
                     ..Default::default()
                 },
             );
@@ -8034,9 +8034,9 @@ mod fitq2_native_tests {
                 rtx_worlds: vec![1, 2],
                 spark_worlds: vec![2],
                 include_mtp: true,
-                dense_family_srow_bytes: Some(4),
-                dense_program_srow_bytes: Some(4),
-                routed_srow_bytes: Some(4),
+                dense_family_abi: Some(1),
+                dense_program_abi: Some(1),
+                routed_abi: Some(1),
                 ..Default::default()
             },
         );
@@ -8214,7 +8214,7 @@ mod fitq2_native_tests {
             "tile": [64, 256, 64, 256],
             "blocks_per_sm": 1,
             "codebook": "fitq",
-            "fitq_srow_bytes": 4,
+            "fitq_abi": 1,
             "fitq2_routed_layout": "option_c_input_major",
             "activation": "clamped_relu2",
             "row_addresses": false,

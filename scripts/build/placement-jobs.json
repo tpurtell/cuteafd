@@ -17,8 +17,6 @@
     "--p3c-k3-kv",
     "--dense-trellis-families",
     "kimik3,glm,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,qwen4moe,v41,nemochonk",
-    "--fitq-srow-bytes",
-    "2",
     "--exlr8-family",
     "glm,glmf",
     "--exlr8-role",
@@ -126,9 +124,7 @@
     "--role",
     "coordinator",
     "--codebook",
-    "fitq",
-    "--fitq-srow-bytes",
-    "2"
+    "fitq"
    ]
   ],
   [
@@ -374,9 +370,7 @@
     "--role",
     "coordinator",
     "--codebook",
-    "fitq",
-    "--fitq-srow-bytes",
-    "2"
+    "fitq"
    ]
   ],
   [

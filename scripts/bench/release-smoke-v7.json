@@ -47,28 +47,6 @@
       "config": "examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-max.config"
     },
     {
-      "name": "qwen4-moe-k4q4k6-fitq-export-1rtx-1spark",
-      "family": "qwen4_moe",
-      "config": "cuteafd.config",
-      "set": {
-        "MODEL_ID": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC",
-        "MODEL_REVISION": "7a2c9992eb056754df4e73177d2b74fa3ebc054f",
-        "RTX_GPUS": "1",
-        "SPARK_COUNT": "1"
-      }
-    },
-    {
-      "name": "qwen4-moe-k4q4k6-fitq-export-2rtx",
-      "family": "qwen4_moe",
-      "config": "cuteafd.config",
-      "set": {
-        "MODEL_ID": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC",
-        "MODEL_REVISION": "7a2c9992eb056754df4e73177d2b74fa3ebc054f",
-        "RTX_GPUS": "2",
-        "SPARK_COUNT": "0"
-      }
-    },
-    {
       "name": "ergo-mxfp4-export-min",
       "family": "ergo",
       "config": "examples/configs/ergo-mxfp4-min.config"

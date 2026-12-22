@@ -1078,20 +1078,19 @@ def add_fitq_a8_decode(work, family_manifest, families):
                          partial(compile_trellis_linear_a8_decode_aot, **params)))
 
 
-def bind_fitq_srow(work, family_manifest, width):
-    """Specialize all FITQ weight readers after live twins have been appended.
+def bind_fitq_abi(work, family_manifest):
+    """Separate fixed FP32 readers from untagged legacy cache entries.
 
-    Input rotations and quantizers share the codebook but never read a weight
-    payload. Leave their program identities, and all non-FITQ identities, alone.
+    Older compilers default to FP16 and omit the scale width from geometry.
+    Check their signatures before lookup, even on an object-cache hit.
     """
-    if type(width) is not int or width not in (2, 4):
-        raise ValueError("fitq_srow_bytes must be 2 or 4")
     for index, (family, stem, op, params, compile_program) in enumerate(work):
         if (family == "dense_trellis_k6" and op.startswith("trellis_linear")
                 and params.get("codebook", "").startswith("fitq_")):
-            params = dict(params, fitq_srow_bytes=width)
-            work[index] = (family, stem, op, params, partial(compile_program, fitq_srow_bytes=width))
-            family_manifest["fitq_srow_bytes"] = width
+            if "fitq_srow_bytes" in inspect.signature(compile_program).parameters:
+                raise ValueError(f"{stem}: legacy SparkInfer FITQ compiler")
+            work[index] = (family, stem, op, dict(params, fitq_abi=1), compile_program)
+            family_manifest["fitq_abi"] = 1
 
 
 def glmf_fused_k8_live_programs(*, families=("glmf",), max_rows=4096, f32_outputs=F32_OUTPUTS):

@@ -725,16 +725,10 @@ impl<'a> Exl3Weights<'a> {
             Ok(host)
         };
         let halves = |bytes: &[u8]| bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>();
-        let stride = self.layout.codebook.row_scale_bytes(1);
         let magnitudes = |rows: &[u8]| -> Result<Vec<f32>> {
-            ensure!(rows.len() % stride == 0, "unaligned FITQ WS A8 FC2 scale table");
-            rows.chunks_exact(stride).map(|word| {
-                if stride == 4 {
-                    Ok(f32::from_le_bytes(word.try_into()?))
-                } else {
-                    use fitq_ws_a8::Scale;
-                    u16::from_le_bytes(word.try_into()?).magnitude().context("nonfinite FITQ WS A8 scale")
-                }
+            ensure!(rows.len() % 4 == 0, "unaligned FITQ WS A8 FC2 scale table");
+            rows.chunks_exact(4).map(|word| {
+                Ok(f32::from_le_bytes(word.try_into()?))
             }).collect()
         };
         let scales = |tier: usize| -> Result<_> {
@@ -742,7 +736,7 @@ impl<'a> Exl3Weights<'a> {
             let spec = self.layout.buffers.iter().find(|buffer| buffer.name == name)
                 .context("FITQ WS A8 missing FC2 table")?;
             let raw = read(&name)?;
-            let (rows, factor) = fitq_ws_a8::w2_rows(bits[tier], spec, &raw, self.layout.projection_counts[tier][2], hidden, stride)?;
+            let (rows, factor) = fitq_ws_a8::w2_rows(bits[tier], spec, &raw, self.layout.projection_counts[tier][2], hidden)?;
             Ok((magnitudes(rows)?, factor))
         };
         let tiers = (0..bits.len()).map(scales).collect::<Result<Vec<_>>>()?;

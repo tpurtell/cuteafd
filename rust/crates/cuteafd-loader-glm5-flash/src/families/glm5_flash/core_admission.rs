@@ -140,7 +140,7 @@ impl CoreCharges {
         let mut a8_bytes = BTreeMap::new();
         let mut mul1_fused_head = false;
         for weight in bodies.iter().flatten().chain(head.iter()) {
-            cuteafd_ffi::dense_trellis::validate_fitq_srow(manifest, weight.codebook.row_scale_bytes(1))?;
+            if weight.codebook.is_fitq() { cuteafd_ffi::dense_trellis::validate_fitq_abi(manifest)?; }
             let book = weight.codebook.native_name(weight.bits);
             let side = if weight.side == TrellisSide::Input { 2 } else { 1 };
             let is_head = weight.stem == "lm_head";

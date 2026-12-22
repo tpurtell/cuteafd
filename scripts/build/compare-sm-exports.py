@@ -875,11 +875,6 @@ def _export_exl3(extra, output, compute=None):
     codebook = extra[extra.index("--codebook") + 1] if "--codebook" in extra else "mcg"
     if codebook not in ("mcg", "mul1", "fitq"):
         raise ValueError(f"unsupported EXL3 codebook: {codebook}")
-    srow = {}
-    if "--fitq-srow-bytes" in extra:
-        srow["fitq_srow_bytes"] = int(extra[extra.index("--fitq-srow-bytes") + 1])
-    if hasattr(package, "validate_srow"):
-        package.validate_srow(codebook, bits, srow.get("fitq_srow_bytes"))
     compact = "--compact-companions" in extra
     role = extra[extra.index("--role") + 1] if "--role" in extra else "coordinator"
     # FITQ coordinator Q pairs, and MUL1 K=2.5 outside its warp-specialized cells run the cooperative
@@ -911,7 +906,7 @@ def _export_exl3(extra, output, compute=None):
     for profile, width, experts, topk, dtype, _ in profiles:
         for rows in capacities:
             cooperative_only = cooperative_cell(width, rows)
-            options = {"compile_only": True, **srow}
+            options = {"compile_only": True}
             if codebook != "mcg":
                 options["codebook"] = codebook
             if compact:
@@ -991,7 +986,7 @@ def _export_exl3(extra, output, compute=None):
             a8 = getattr(package, "fitq_ws_a8_export", None)
             if q_a8 and role == "coordinator" and rows > 128:
                 recorded_construction(export, output / profile / f"m{rows}-a8", width, experts, rows, bits, "auto", topk,
-                       dtype, **srow, compile_only=True, hidden=options["hidden"], codebook=codebook,
+                       dtype, compile_only=True, hidden=options["hidden"], codebook=codebook,
                        swiglu_limit=package.swiglu_limit(geometry), warp_specialized=True, route_block=64,
                        ws_dynamic_tiles=True, activations="a8", broadcast_suh=True, fitq_q_geometry=geometry)
             elif (not fitq_q or q_a8) and a8 is not None and a8(role, profile, codebook, compact, default_options):
@@ -1023,13 +1018,13 @@ def _export_exl3(extra, output, compute=None):
             if options is not None:
                 recorded_construction(export, output / profile / f'm{package.SEGMENT_MAX_ROWS}-segments',
                                       width, experts, package.SEGMENT_MAX_ROWS, bits, 'auto', topk,
-                                      'bf16', compile_only=True, **srow, **options)
+                                      'bf16', compile_only=True, **options)
                 # The FITQ merged-wave A8 twin (#659); a baseline that predates it has no selector.
                 twin = getattr(package, 'fitq_segment_a8_options', None)
                 if codebook == 'fitq' and twin is not None and (a8_options := twin(options)) is not None:
                     recorded_construction(export, output / profile / f'm{package.SEGMENT_MAX_ROWS}-segments-a8',
                                           width, experts, package.SEGMENT_MAX_ROWS, bits, 'auto', topk,
-                                          'bf16', compile_only=True, **srow, **a8_options)
+                                          'bf16', compile_only=True, **a8_options)
 
 
 def export_exl3_routes(extra, output):

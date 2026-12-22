@@ -1497,7 +1497,7 @@ pub fn spark_exl3_workspaces_from_catalog_if_installed(
 /// Derive exact package-backed SM121 Spark FITQ 2.0 workspaces for all `sparks` ranks from
 /// installed `exl3/exl3-nemochonk_{nano,flash}-k<tiers>-fitq/<layout>/m<cap>/v41_exl3.json`
 /// manifests (without requiring a legacy `OfficialV41Catalog`). Enforces `#31367` + `a8_block`,
-/// `Exl3Codebook::FitqF32.check_aot_manifest` (`fitq_srow_bytes == 4`), and even H128 Spark
+/// `Exl3Codebook::FitqF32.check_aot_manifest` (`fitq_abi == 1`), and even H128 Spark
 /// worlds. Returns `Ok(None)` when no SM121 package directory is installed yet (pre-export
 /// offline planning); fails closed on partial or malformed packages.
 #[allow(clippy::too_many_arguments)]

@@ -103,7 +103,7 @@ include("{shared / 'dsv4_programs.cmake'}")
 
 def test_nemochonk_fitq2_wip_exports_coordinator_geometries_and_live_rows(tmp_path: Path):
     """FITQ 2.0 NemoChonk WIP builds pass :exl3-*-fitq (without :mxfp4) and must still export
-    coordinator geometries, live-row twins, dense_trellis_k6, and --fitq-srow-bytes 4 (#993)."""
+    coordinator geometries, live-row twins, dense_trellis_k6, and FP32 scales (#993)."""
     shared = ROOT / "native/cmake/shared"
     cases = [
         (
@@ -131,7 +131,6 @@ set(CUTEAFD_CUDA_ARCHITECTURES 120)
 set(CUTEAFD_CONTEXT_SPLIT_AOT OFF)
 set(CUTEAFD_ENABLE_NEMOCHONK_AOT ON)
 set(CUTEAFD_ENABLE_EXL3_PACKAGES ON)
-set(CUTEAFD_FITQ_SROW_BYTES 4)
 set(CUTEAFD_EXPERT_FAMILIES "{expert_families}")
 set(CUTEAFD_LIVE_ROW_FAMILIES nemochonk)
 add_custom_target(cuteafd_verify_sparkinfer_source)
@@ -143,7 +142,7 @@ include("{shared / 'dsv4_programs.cmake'}")
         argv = (build / "dsv4_programs.stamp").read_text().strip().split("|", 1)[1].split(";")
         assert argv[argv.index("--geometry") + 1].split(",") == expected_geom, name
         assert argv[argv.index("--live-rows") + 1] == "nemochonk", name
-        assert argv[argv.index("--fitq-srow-bytes") + 1] == "4", name
+        assert "--fitq-srow-bytes" not in argv, name
         assert argv[argv.index("--dense-trellis-families") + 1] == "nemochonk", name
 
 
@@ -440,7 +439,6 @@ def test_fitq2_qwen4_moe_3bpw_4bpw_k3p5_local_and_hf_repo_ids(tmp_path: Path, mo
         assert fam0 == "qwen4_moe"
         assert local_scopes["CUTEAFD_WIP_QWEN4_MOE_AOT"] == "ON"
         assert local_scopes["CUTEAFD_WIP_VISION_ATTENTION_AOT"] == "ON"
-        assert local_scopes["CUTEAFD_WIP_FITQ_SROW_BYTES"] == "4"
         assert local_scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_pkg
         assert local_scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == ""
         assert local_scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == ""
@@ -448,7 +446,6 @@ def test_fitq2_qwen4_moe_3bpw_4bpw_k3p5_local_and_hf_repo_ids(tmp_path: Path, mo
         for sparks in (1, 2, 4):
             fam, scopes = wip.config_scopes({"MODEL_ID": repo_id, "RTX_GPUS": "1", "SPARK_COUNT": str(sparks)})
             assert fam == "qwen4_moe"
-            assert scopes["CUTEAFD_WIP_FITQ_SROW_BYTES"] == "4"
             assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_pkg
             assert scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == expected_pkg
             assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == f"qwen4moe={sparks}"
@@ -474,7 +471,6 @@ def test_fitq2_qwen4_moe_3bpw_4bpw_k3p5_local_and_hf_repo_ids(tmp_path: Path, mo
         parsed = dict(line.split("=", 1) for line in res.stdout.splitlines())
         assert parsed["CUTEAFD_WIP_PROGRAM_FAMILY"] == "qwen4_moe"
         assert parsed["CUTEAFD_WIP_QWEN4_MOE_AOT"] == "ON"
-        assert parsed["CUTEAFD_WIP_FITQ_SROW_BYTES"] == "4"
         assert parsed["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_pkg
         assert parsed["CUTEAFD_WIP_EXPERT_FAMILIES"] == expected_pkg
         assert parsed["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == "qwen4moe=2"
@@ -502,7 +498,6 @@ def test_fitq2_all_12_pairs_and_8_uniform_codes_match_fitq_aot_registry(tmp_path
             )
             fam, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
             assert fam == "qwen4_moe"
-            assert scopes["CUTEAFD_WIP_FITQ_SROW_BYTES"] == "4"
             assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == f"qwen4moe:exl3-k{tag}-fitq"
 
     # All 8 uniform single-tier codes.
@@ -524,7 +519,6 @@ def test_fitq2_all_12_pairs_and_8_uniform_codes_match_fitq_aot_registry(tmp_path
             mtp_code=None,
         )
         _, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
-        assert scopes["CUTEAFD_WIP_FITQ_SROW_BYTES"] == "4"
         assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == f"qwen4moe:exl3-k{tag}-fitq"
 
 
@@ -547,7 +541,6 @@ def test_fitq2_nemochonk_flash_and_nano_native_scopes(tmp_path: Path) -> None:
         fam0, local = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
         assert fam0 == "nemochonk"
         assert local["CUTEAFD_WIP_NEMOCHONK_AOT"] == "ON"
-        assert local["CUTEAFD_WIP_FITQ_SROW_BYTES"] == "4"
         assert local["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_pkg
         assert local["CUTEAFD_WIP_EXPERT_FAMILIES"] == ""
         assert local["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == ""
@@ -555,7 +548,6 @@ def test_fitq2_nemochonk_flash_and_nano_native_scopes(tmp_path: Path) -> None:
         for tp in even_worlds:
             fam, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": str(tp)})
             assert fam == "nemochonk"
-            assert scopes["CUTEAFD_WIP_FITQ_SROW_BYTES"] == "4"
             assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_pkg
             assert scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == expected_pkg
             assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == f"{geom}:fitq={tp}"
@@ -587,7 +579,6 @@ def test_fitq2_glm5_flash_fq2_fq3_and_fq2p5_fq3p5_native_scopes(tmp_path: Path) 
         assert fam0 == "glm5_flash"
         assert local["CUTEAFD_WIP_GLMF_AOT"] == "ON"
         assert local["CUTEAFD_WIP_CONTEXT_SPLIT_AOT"] == "ON"
-        assert local["CUTEAFD_WIP_FITQ_SROW_BYTES"] == "4"
         assert local["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_pkg
         assert local["CUTEAFD_WIP_EXPERT_FAMILIES"] == ""
         assert local["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == ""
@@ -595,7 +586,6 @@ def test_fitq2_glm5_flash_fq2_fq3_and_fq2p5_fq3p5_native_scopes(tmp_path: Path) 
         for tp in (1, 2, 4, 8):
             fam, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "2", "SPARK_COUNT": str(tp)})
             assert fam == "glm5_flash"
-            assert scopes["CUTEAFD_WIP_FITQ_SROW_BYTES"] == "4"
             assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_pkg
             assert scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == expected_pkg
             assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == f"glmf:fitq={tp}"
@@ -628,7 +618,6 @@ def test_fitq2_glm5_flash_fq2_fq3_and_fq2p5_fq3p5_native_scopes(tmp_path: Path) 
         ],
         None,
     )
-    assert combined["CUTEAFD_WIP_FITQ_SROW_BYTES"] == "4"
     assert combined["CUTEAFD_WIP_EXPERT_FAMILIES"] == "glmf:exl3-kfq2fq3-fitq;glmf:fp8"
     assert combined["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == "glmf:fitq=4;glmf=3"
 
@@ -661,7 +650,6 @@ project(fitq2_scope_{name}_{role} NONE)
 set(CUTEAFD_ENABLE_CUDA ON)
 set(CUTEAFD_CUDA_ARCHITECTURES {arch})
 set(CUTEAFD_ENABLE_NEMOCHONK_AOT {nemo_on})
-set(CUTEAFD_FITQ_SROW_BYTES "{scopes['CUTEAFD_WIP_FITQ_SROW_BYTES']}")
 set(CUTEAFD_EXPERT_FAMILIES "{scopes[families_key]}")
 set(CUTEAFD_GENERIC_SPARK_COUNTS "{scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS']}")
 set(CUDAToolkit_INCLUDE_DIRS "/usr/include")
@@ -688,7 +676,7 @@ include("{shared / 'exl3.cmake'}")
             assert f"layouts={expected_layouts}" in stamp, stamp
             assert f"tiers={expected_tiers}" in stamp, stamp
             assert "codebook=fitq" in stamp, stamp
-            assert "srow=4" in stamp, stamp
+            assert "fitq_abi=1" in stamp, stamp
 
     # Combined GLM-5.3-Flash FP8 (uneven TP3) + FITQ 2.0 (even TP4) configures exl3.cmake cleanly
     # on SM121 Spark without letting glmf=3 poison the FITQ package's even-world check.
@@ -716,7 +704,6 @@ include("{shared / 'exl3.cmake'}")
 project(fitq2_scope_glmf_combo_spark NONE)
 set(CUTEAFD_ENABLE_CUDA ON)
 set(CUTEAFD_CUDA_ARCHITECTURES 121)
-set(CUTEAFD_FITQ_SROW_BYTES "{combo['CUTEAFD_WIP_FITQ_SROW_BYTES']}")
 set(CUTEAFD_EXPERT_FAMILIES "{combo['CUTEAFD_WIP_EXPERT_FAMILIES']}")
 set(CUTEAFD_GENERIC_SPARK_COUNTS "{combo['CUTEAFD_WIP_GENERIC_SPARK_COUNTS']}")
 set(CUDAToolkit_INCLUDE_DIRS "/usr/include")
@@ -741,7 +728,7 @@ include("{shared / 'exl3.cmake'}")
     assert res.returncode == 0, res.stdout + res.stderr
     combo_stamp = (combo_build / "exl3_glmf_kfq2fq3_fitq_config.stamp").read_text(encoding="utf-8")
     assert "layouts=tp4-rank0,tp4-rank1,tp4-rank2,tp4-rank3" in combo_stamp, combo_stamp
-    assert "srow=4" in combo_stamp, combo_stamp
+    assert "fitq_abi=1" in combo_stamp, combo_stamp
 
 
 def test_fitq2_checked_in_writer_fixtures_contract(tmp_path: Path) -> None:
@@ -774,7 +761,6 @@ def test_fitq2_checked_in_writer_fixtures_contract(tmp_path: Path) -> None:
     )
     fam, scopes = wip.config_scopes({"MODEL_ID": str(promoted), "RTX_GPUS": "1", "SPARK_COUNT": "4"})
     assert fam == "nemochonk"
-    assert scopes["CUTEAFD_WIP_FITQ_SROW_BYTES"] == "4"
     assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == "nemochonk_flash:exl3-kq3k2p5q2k3p5-fitq"
     assert scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == "nemochonk_flash:exl3-kq3k2p5q2k3p5-fitq"
     assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == "nemochonk_flash:fitq=4"
@@ -948,9 +934,8 @@ def test_fitq2_fails_closed_on_malformed_ambiguous_missing_and_unsupported(tmp_p
     assert fam_fp8 == "qwen4_moe"
     assert scopes_fp8["CUTEAFD_WIP_QWEN4_MOE_AOT"] == "ON"
     assert scopes_fp8["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == ""
-    assert "CUTEAFD_WIP_FITQ_SROW_BYTES" not in scopes_fp8
 
-    # 9. Multi-card row-scale conflict: FITQ 2.0 (srow=4) + legacy format-2 MC FITQ (srow=2) fails closed.
+    # 9. Combining FITQ 2.0 with legacy MC FITQ fails closed.
     legacy_f2 = tmp_path / "legacy-f2"
     legacy_f2.mkdir()
     routed_stem = "model.language_model.layers.1.mlp.experts.0.gate_proj"
@@ -969,7 +954,7 @@ def test_fitq2_fails_closed_on_malformed_ambiguous_missing_and_unsupported(tmp_p
     (legacy_f2 / "model.safetensors.index.json").write_text(json.dumps({
         "weight_map": {f"{routed_stem}.{s}": "s1.safetensors" for s in ("trellis", "fitq", "fitq_srow")},
     }), encoding="utf-8")
-    with pytest.raises(ValueError, match="different row-scale widths"):
+    with pytest.raises(ValueError, match="unsupported routed EXL3"):
         wip.family_scopes(
             [
                 {"family": "qwen4_moe", "resolved_values": {"MODEL_ID": str(legacy_f2), "RTX_GPUS": "1", "SPARK_COUNT": "0"}},
@@ -1047,7 +1032,7 @@ def test_muse_glimmer_wip_scopes_bf16_fitq2_vision_and_spark_refusal(tmp_path: P
     fam_f, scopes_f = wip.config_scopes({"MODEL_ID": str(fitq_snap), "RTX_GPUS": "2"})
     assert fam_f == "muse_glimmer"
     assert scopes_f["CUTEAFD_WIP_MUSE_GLIMMER_AOT"] == "ON"
-    assert scopes_f["CUTEAFD_WIP_FITQ_SROW_BYTES"] == "4"
+    assert "CUTEAFD_WIP_FITQ_SROW_BYTES" not in scopes_f
     assert scopes_f["CUTEAFD_WIP_VISION_ATTENTION_AOT"] == "ON"
     assert wip.config_quant_format(json.loads((fitq_snap / "config.json").read_text())) == "fitq"
 
@@ -1074,7 +1059,7 @@ def test_muse_glimmer_wip_scopes_bf16_fitq2_vision_and_spark_refusal(tmp_path: P
     fam_off_fitq, scopes_off_fitq = wip.config_scopes({"MODEL_ID": "wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6", "RTX_GPUS": "1"})
     assert fam_off_fitq == "muse_glimmer"
     assert scopes_off_fitq["CUTEAFD_WIP_MUSE_GLIMMER_AOT"] == "ON"
-    assert scopes_off_fitq["CUTEAFD_WIP_FITQ_SROW_BYTES"] == "4"
+    assert "CUTEAFD_WIP_FITQ_SROW_BYTES" not in scopes_off_fitq
 
     # 4. 0-Spark dense model refuses Spark expert layouts.
     for extra in ({"SPARK_COUNT": "1"}, {"SPARK_HOSTS": "moa"}, {"EXPERT_BACKEND": "spark"}):
@@ -1093,21 +1078,19 @@ set(CUTEAFD_CONTEXT_SPLIT_AOT OFF)
 set(CUTEAFD_ENABLE_MUSE_GLIMMER_AOT ON)
 add_custom_target(cuteafd_verify_sparkinfer_source)
 include("{shared / 'dsv4_programs.cmake'}")
-file(WRITE "${{CMAKE_BINARY_DIR}}/scope.txt" "${{CUTEAFD_PROGRAM_GEOMETRY}}|${{CUTEAFD_DENSE_TRELLIS_FAMILIES}}|${{CUTEAFD_FITQ_SROW_BYTES}}")
+file(WRITE "${{CMAKE_BINARY_DIR}}/scope.txt" "${{CUTEAFD_PROGRAM_GEOMETRY}}|${{CUTEAFD_DENSE_TRELLIS_FAMILIES}}")
 """)
     build = src_sm120 / "build"
     subprocess.run(["cmake", "-S", str(src_sm120), "-B", str(build)], check=True, timeout=60)
-    assert (build / "scope.txt").read_text() == "dense_trellis_k6,nvfp4_w4a16,expert_reply|glimmer|4"
+    assert (build / "scope.txt").read_text() == "dense_trellis_k6,nvfp4_w4a16,expert_reply|glimmer"
     argv = (build / "dsv4_programs.stamp").read_text().strip().split("|", 1)[1].split(";")
     assert argv[argv.index("--dense-trellis-families") + 1] == "glimmer"
-    assert argv[argv.index("--fitq-srow-bytes") + 1] == "4"
+    assert "--fitq-srow-bytes" not in argv
 
-    # SM121, context-split ONLY, and CUTEAFD_FITQ_SROW_BYTES=2 fail closed when CUTEAFD_ENABLE_MUSE_GLIMMER_AOT=ON.
+    # SM121 and context-split ONLY fail closed when CUTEAFD_ENABLE_MUSE_GLIMMER_AOT=ON.
     for label, arch, split, extra_cmake, needle in (
         ("sm121", 121, "OFF", "", "coordinator programs require the SM120 build"),
         ("split_only", 120, "ONLY", "", "Muse-Glimmer dense core programs cannot be exported with context-split ONLY"),
-        ("srow2", 120, "OFF", "set(CUTEAFD_FITQ_SROW_BYTES 2)",
-         "CUTEAFD_ENABLE_MUSE_GLIMMER_AOT requires CUTEAFD_FITQ_SROW_BYTES=4"),
     ):
         src = tmp_path / label
         src.mkdir()

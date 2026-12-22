@@ -53,7 +53,7 @@ def _build(tmp: Path, capacities: str, *extra: str) -> tuple[Path, Path]:
                                  check=True, capture_output=True, text=True).stdout.strip()
     build, package = tmp / "build", tmp / "exl3-glmf-k4q4k6-fitq"
     command = [sys.executable, "-B", str(AOT / "package_exl3_aot.py"), "build",
-               "--role", "spark", "--geometry", "glmf", "--bits", "4", "1046", "--codebook", "fitq", "--fitq-srow-bytes", "2",
+               "--role", "spark", "--geometry", "glmf", "--bits", "4", "1046", "--codebook", "fitq",
                "--profile", PROFILE, "--capacities", capacities, *extra,
                "--build-dir", str(build), "--output", str(package),
                "--cxx", shutil.which("c++"), "--cuda-include", str(CUDA / "include"),
