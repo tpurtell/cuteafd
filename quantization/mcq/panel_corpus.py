@@ -1175,6 +1175,7 @@ def _load_split_records(root, manifest, split, *, prefixes):
 
 
 _LOCAL_SCHEMA = "private-panel-1103-local-v1"
+_LOCAL_BUDGETS = (("D", 500_000), ("E", 300_000))
 
 
 def _pinned_json(path, digest):
@@ -1189,7 +1190,7 @@ def load_local_token_records(
 ) -> list[dict[str, Any]]:
     """Verify private D and E additions using a separately trusted inventory digest.
 
-    Each tranche has its own offsets. Append the returned records after C only
+    Each tranche has its own offsets. Returned rows have local=True. Append the returned records after C only
     for local calibration. The public corpus loader never discovers these files.
     """
     root, public_root = Path(root), Path(public_root)
@@ -1205,7 +1206,7 @@ def load_local_token_records(
     seen_ids = {r["id"] for r in previous}
     seen_tokens = {r["input_ids_sha256"] for r in previous}
     result = []
-    for name, budget in (("D", 500_000), ("E", 300_000)):
+    for name, budget in _LOCAL_BUDGETS:
         tier = inventory["tiers"][name]
         folder = root / name
         manifest = _pinned_json(folder / "manifest.json", tier["manifest_sha256"])
@@ -1240,8 +1241,8 @@ def load_local_token_records(
                 raise ValueError("local component size differs")
         if offset != budget or cursor != report["count"]:
             raise ValueError("local tranche boundary differs")
-        result.extend(_load_split_records(folder, manifest, "calibration",
-                                         prefixes={cursor: tier["token_stream_sha256"]}))
+        rows = _load_split_records(folder, manifest, "calibration", prefixes={cursor: tier["token_stream_sha256"]})
+        result.extend(dict(row, local=True) for row in rows)
     return result
 
 

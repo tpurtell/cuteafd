@@ -533,7 +533,7 @@ def _pack_tool_tiers(root, monkeypatch, tamper=None):
                            token_stream_sha256=report["token_stream_sha256"])
         if name == "C" and tamper:
             tamper(report["records"], tiers)
-        manifest = dict(schema=pc.V4_PREPARED_SCHEMA, through=name, status="passed",
+        manifest = dict(schema=pc.V4_PREPARED_SCHEMA, through=name, status="passed", checkpoint="tool-sample",
                         tokenizer=dict(vocab_size=256), components=dict(tools={}),
                         splits=dict(calibration=report))
         raw = pc.canonical(manifest)
@@ -652,3 +652,59 @@ def test_private_slices_require_independent_pin(v4_inventory, tmp_path):
     with pytest.raises(ValueError, match="contract differs"):
         pc.load_local_token_records(tmp_path, inventory_sha256=pc.sha256_file(tmp_path / "inventory.json"),
                                     public_root=v4_inventory)
+
+
+def _pack_local_tools(root, monkeypatch, fault=None):
+    public = _pack_tool_tiers(root, monkeypatch)
+    local = root / "local"
+    local.mkdir()
+    target = "another-panel" if fault == "panel" else pc.V4_INVENTORY_SHA256
+    (local / "inputs.json").write_bytes(pc.canonical(dict(inventory=target)))
+    inputs = pc.sha256_file(local / "inputs.json")
+    tiers = {}
+    for name, pair in zip("DE", (public[:2], public[2:4]), strict=True):
+        folder = local / name
+        folder.mkdir()
+        # Reuse the generated tools' messages, distinct from the full public records.
+        items = [(f"{name}-{rid}", component, list(pc.canonical(json.loads(bytes(ids))["messages"])))
+                 for (rid, _, ids), component in zip(pair, ("local_code", "local_convo"), strict=True)]
+        if name == "E" and fault in ("id", "tokens"):
+            rid, component, ids = items[0]
+            items[0] = (public[-1][0] if fault == "id" else rid, component,
+                        public[-1][2] if fault == "tokens" else ids)
+        report = _build_split(folder, "calibration", items)
+        first, second = report["records"]
+        first.update(tranche=name, offset=0)
+        second.update(tranche=name, offset=first["tokens"])
+        components = {r["component"]: dict(count=1, tokens=r["tokens"]) for r in report["records"]}
+        if name == "E" and fault in ("offset", "component", "tranche"):
+            second[fault] = dict(offset=0, component="tools", tranche="D")[fault]
+        manifest = dict(private=True, schema=pc._LOCAL_SCHEMA, status="passed", through=name,
+                        checkpoint="tool-sample", tokenizer=dict(vocab_size=256), inputs_sha256=inputs,
+                        flags=dict(add_special_tokens=False), components=components, splits=dict(calibration=report))
+        (folder / "manifest.json").write_bytes(pc.canonical(manifest))
+        tiers[name] = {k: v for k, v in report.items() if k != "records"}
+        tiers[name].update(components=components, manifest_sha256=pc.sha256_file(folder / "manifest.json"))
+    monkeypatch.setattr(pc, "_LOCAL_BUDGETS", tuple((k, v["tokens"]) for k, v in tiers.items()))
+    inventory = dict(private=True, inputs_sha256=inputs, tiers=tiers)
+    (local / "inventory.json").write_bytes(pc.canonical(inventory))
+    return local, pc.sha256_file(local / "inventory.json")
+
+
+def test_local_loader_is_explicit_and_marks_records(tmp_path, monkeypatch):
+    local, pin = _pack_local_tools(tmp_path, monkeypatch)
+    rows = pc.load_local_token_records(local, inventory_sha256=pin, public_root=tmp_path)
+    assert "".join(r["tranche"] for r in rows) == "DDEE"
+    assert all(r["local"] is True for r in rows)
+    with pytest.raises(ValueError, match="hash differs"):
+        pc.load_local_token_records(local, inventory_sha256=pc.V4_INVENTORY_SHA256, public_root=tmp_path)
+    with pytest.raises(ValueError, match="requires load_local_token_records"):
+        pc.load_token_records(local / "D", schema=pc._LOCAL_SCHEMA)
+
+
+@pytest.mark.parametrize("fault", ["id", "tokens", "offset", "tranche", "component", "panel"])
+def test_local_loader_rejects_repinned_inconsistency(tmp_path, monkeypatch, fault):
+    local, pin = _pack_local_tools(tmp_path, monkeypatch, fault)
+    error = "another calibration panel" if fault == "panel" else "duplicate or misplaced"
+    with pytest.raises(ValueError, match=error):
+        pc.load_local_token_records(local, inventory_sha256=pin, public_root=tmp_path)
