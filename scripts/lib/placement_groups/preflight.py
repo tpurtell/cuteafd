@@ -57,13 +57,15 @@ PACKAGE_DIRS = tuple(map(Path, ('/usr/bin', '/usr/sbin', '/usr/lib', '/usr/libex
 # Freeze and parity archive collectors (#670). Compare deployed bytes, including
 # uncommitted changes, even on hosts without a Git checkout.
 GC_AGENT = 'scripts/lib/cache_gc_host_agent.py'
-# #1138: retire this exact prior agent once every deployed checkout has rolled.
+GC_MULTIHOST = 'scripts/lib/cache_gc_multihost.py'
+# #1138: retire this exact prior pair once every deployed checkout has rolled.
+PREVIOUS_GC_MULTIHOST_SHA = 'e5832474ce50b3255702eeccbf8b39422c226799b3a1335d8c01425c7f1669f3'
 PREVIOUS_GC_AGENT_SHA = '46d8d864ee8bd8fcf32a45616aa62477457d513a99a3eb377f9637a92f909a12'
 GC_SCRIPTS = {
     'scripts/dev/cache-gc': 'e70b4fb28024278e00eeb2ebba2b3a1bc99afe1b4fdcc96e170765ecf09cbd26',
     'scripts/dev/prune-placement-inputs': '36ada459272220996d7a32c52d6ede10bf7b8e257bfa78ec2b8c259c20107442',
-    'scripts/lib/cache_gc_multihost.py': 'e5832474ce50b3255702eeccbf8b39422c226799b3a1335d8c01425c7f1669f3',
-    GC_AGENT: 'c9a699281b42fac552b4cffc1782cf26c55f66ef7733c537645e6c2bebaaf0c1',
+    GC_MULTIHOST: '08024e65bd0986df9f97fa81a3740bf29075a529be84922209b074e1cbad8b5d',
+    GC_AGENT: 'f4d90244db7019d2ef2729927f31257e4a2cd4d2c097bf09e303de6d1e9f029a',
 }
 
 # Roll this pin with the archive pair. The manifest is data, never a launcher.
@@ -72,7 +74,9 @@ GC_FILES = {**GC_SCRIPTS, PARITY_MANIFEST: '7ec6d3d436622c88c86f2f7a2ebfdc76e0a4
 
 
 def protected_gc(files):
-    return files == GC_FILES or files == {**GC_FILES, GC_AGENT: PREVIOUS_GC_AGENT_SHA}
+    return files == GC_FILES or files == {
+        **GC_FILES, GC_AGENT: PREVIOUS_GC_AGENT_SHA, GC_MULTIHOST: PREVIOUS_GC_MULTIHOST_SHA,
+    }
 
 
 def require(ok, message):

@@ -9456,116 +9456,185 @@ def _nest_wip_authority(root: Path) -> bool:
     )
 
 
-def _nest_wip_references(builds: Path) -> set[Path]:
-    """Include cross-instance references and custom WIP_ROOTs nested under builds."""
-    refs = set()
+def _nest_version(info):
+    return [info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size]
 
-    def fail(error):
-        raise error
 
-    for directory, dirs, files in os.walk(builds, onerror=fail):
-        here = Path(directory)
-        if here == builds:
-            for name in dirs + files:
-                if (name == 'wip' or name.startswith('wip-')) and (here / name).is_symlink():
-                    raise ValueError(f'indirect WIP root: {here / name}')
-        if 'slots' not in dirs:
-            if 'slots' in files and (here / 'slots').is_symlink():
-                raise ValueError(f'indirect slots directory: {here}')
+def _nest_wip_references(builds: Path):
+    """Read canonical WIP records once. Watch directories too, including absent records."""
+    refs = {}
+    watched = {}
+
+    def watch(path, mode):
+        info = path.lstat()
+        if not mode(info.st_mode):
+            raise ValueError(f'invalid or indirect WIP state: {path}')
+        watched[path] = _nest_version(info)
+
+    watch(builds, stat.S_ISDIR)
+    for state in builds.iterdir():
+        if state.name != 'wip' and not state.name.startswith('wip-'):
             continue
-        dirs.remove('slots')
-        slots = here / 'slots'
-        if slots.is_symlink():
-            raise ValueError(f'indirect slots directory: {slots}')
+        watch(state, stat.S_ISDIR)
+        slots = state / 'slots'
+        try:
+            watch(slots, stat.S_ISDIR)
+        except FileNotFoundError:
+            continue
         for slot in slots.iterdir():
-            mode = slot.lstat().st_mode
-            if stat.S_ISLNK(mode):
-                raise ValueError(f'indirect slot: {slot}')
-            if not stat.S_ISDIR(mode):
-                continue
+            watch(slot, stat.S_ISDIR)
             record = slot / 'spark-nest.json'
             try:
-                info = record.lstat()
+                watch(record, stat.S_ISREG)
             except FileNotFoundError:
                 continue
-            if not stat.S_ISREG(info.st_mode):
-                raise ValueError(f'invalid WIP record: {record}')
             data = json.loads(_read_regular_bytes_file(record), object_pairs_hook=_reject_duplicate_json_keys)
             archive = data.get('archive') if isinstance(data, dict) else None
-            if (not isinstance(archive, str) or not isinstance(data.get('fingerprint'), str)
-                    or not data['fingerprint'].strip()):
+            if not isinstance(archive, str) or not Path(archive).is_absolute():
                 raise ValueError(f'invalid WIP record: {record}')
-            path = Path(archive)
-            if (not path.is_absolute() or not path.is_relative_to(_NEST_WIP)
-                    or len(path.relative_to(_NEST_WIP).parts) != 3 or path.resolve() != path):
-                raise ValueError(f'invalid archive path: {record}')
-            refs.add(path.parent)
-    return refs
+            path = Path(archive).resolve()
+            if not path.is_relative_to(_NEST_WIP):
+                continue
+            if (len(path.relative_to(_NEST_WIP).parts) != 3 or path != Path(archive)
+                    or not isinstance(data.get('fingerprint'), str) or not data['fingerprint'].strip()):
+                raise ValueError(f'invalid archive path or fingerprint: {record}')
+            refs.setdefault(path.parent, set()).add(slot)
+    return refs, watched
 
 
-def _cleanup_sparknest_wip_area(root: Path, deleted: Path, lock_fds: list[int]) -> str:
-    """Follow only a successful local WIP deletion, before dropping its locks."""
+def _nest_slot_snapshot(target):
+    info = target.lstat()
+    if not stat.S_ISDIR(info.st_mode) or target.resolve(strict=True) != target:
+        raise ValueError(f'indirect archive slot: {target}')
+    files = {}
+    for path in target.iterdir():
+        entry = path.lstat()
+        if not stat.S_ISREG(entry.st_mode) or not path.name.endswith('.tar.zst'):
+            raise ValueError(f'partial or unexpected archive entry: {path}')
+        files[path.name] = _nest_version(entry)
+    return {'slot': _nest_version(info), 'files': files}
+
+
+def _nest_wip_plan(root, local_inodes, warnings):
+    """Derive slot targets only from local WIP candidates, never a global archive sweep."""
     builds = root / 'builds'
-    if deleted.parent == builds and deleted.name.startswith('wip-'):
-        state, slot = deleted, None
-    elif deleted.parent.name == 'slots' and deleted.parent.parent.parent == builds:
-        state, slot = deleted.parent.parent, deleted.name
-        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', slot):
-            return ''
-    else:
-        return ''
-    if not re.fullmatch(r'wip(?:-[A-Za-z0-9][A-Za-z0-9._-]{0,40})?', state.name):
-        return ''
-    instance = _wip_instance_from_build_name(state.name) or '_default'
-    parent = _NEST_WIP / instance
+    result = []
     try:
-        if not _nest_wip_authority(root) or not os.path.ismount(_NEST_WIP.parent.parent):
-            return ''
-        try:
-            parent_stat = parent.lstat()
-        except FileNotFoundError:
-            return ''
-        if (not stat.S_ISDIR(parent_stat.st_mode) or parent.resolve(strict=True) != parent
-                or builds.resolve(strict=True) != builds):
-            raise ValueError(f'indirect WIP path: {parent} or {builds}')
-
-        # Multi-host apply already holds existing instance locks. Legacy
-        # collect and unnamed slots may need to acquire the writer lock here.
-        lock = builds / f'.cuteafd-coordinator-{state.name}.lock'
-        with os.fdopen(os.open(lock, _LOCK_OPEN_FLAGS | os.O_CREAT, 0o600), 'r+b') as writer:
-            info = os.fstat(writer.fileno())
-            if not stat.S_ISREG(info.st_mode) or not _same_inode(info, lock.lstat()):
-                raise ValueError(f'invalid WIP lock: {lock}')
-            if not any(_same_inode(info, os.fstat(fd)) for fd in lock_fds):
-                fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            refs = _nest_wip_references(builds)
+        if (not local_inodes or not _nest_wip_authority(root)
+                or not os.path.ismount(_NEST_WIP.parent.parent)):
+            return [], {}
+        refs, watched = _nest_wip_references(builds)
+        for local, inode in local_inodes.items():
+            if local.parent == builds and local.name.startswith('wip-'):
+                state, slot = local, None
+            elif local.parent.name == 'slots' and local.parent.parent.parent == builds:
+                state, slot = local.parent.parent, local.name
+            else:
+                continue
+            if not re.fullmatch(r'wip(?:-[A-Za-z0-9][A-Za-z0-9._-]{0,40})?', state.name):
+                continue
+            instance = _wip_instance_from_build_name(state.name) or '_default'
+            parent = _NEST_WIP / instance
+            try:
+                info = parent.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISDIR(info.st_mode) or parent.resolve(strict=True) != parent:
+                raise ValueError(f'indirect archive parent: {parent}')
             for target in sorted(parent.iterdir()):
                 if slot is not None and target.name != slot:
                     continue
-                if target in refs or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', target.name):
+                if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', target.name):
                     continue
-                if (not stat.S_ISDIR(target.lstat().st_mode)
-                        or any(not stat.S_ISREG(p.lstat().st_mode) or not p.name.endswith('.tar.zst')
-                               for p in target.iterdir())):
+                if any(not owner.is_relative_to(local) for owner in refs.get(target, ())):
                     continue
                 try:
-                    deleted.lstat()
-                except FileNotFoundError:
-                    pass
-                else:
-                    raise ValueError(f'WIP path recreated: {deleted}')
-                if (not _same_inode(parent_stat, parent.lstat()) or not _same_inode(info, lock.lstat())
-                        or target.resolve(strict=True) != target):
-                    raise ValueError(f'WIP path changed: {target}')
-                subprocess.run(['nest', 'rm', '-r', str(target)], check=True, capture_output=True, timeout=60)
+                    snapshot = _nest_slot_snapshot(target)
+                except (OSError, ValueError) as error:
+                    warnings.append(f'SparkNest keeping {target}: {error}')
+                    continue
+                result.append({
+                    'kind': 'sparknest_wip', 'cleanup_class': 'scraps', 'target': str(target),
+                    'bytes': sum(version[-1] for version in snapshot['files'].values()),
+                    'reason': f'after deleting {local}, --plan-in only, rmdir empty {parent}',
+                    'meta': {'local': str(local), 'local_inode': list(inode), 'state': state.name,
+                             'parent_inode': [info.st_dev, info.st_ino], **snapshot},
+                })
+        return result, watched
+    except (OSError, ValueError, RuntimeError) as error:
+        warnings.append(f'SparkNest cleanup skipped: {error}')
+        return [], {}
+
+
+def _apply_nest_wip(root, deleted, reviewed, warnings, audit):
+    """After local GC, intersect the reviewed slots with a fresh plan under the same GC lease."""
+    if not reviewed:
+        return []
+    candidates, watched = _nest_wip_plan(root, deleted, warnings)
+    removed = []
+    for item in candidates:
+        if item not in reviewed:
+            continue
+        target = Path(item['target'])
+        meta = item['meta']
+        parent = target.parent
+        lock = root / 'builds' / f".cuteafd-coordinator-{meta['state']}.lock"
+        try:
+            writer = os.fdopen(os.open(lock, _LOCK_OPEN_FLAGS), 'r+b')
+        except OSError as error:
+            warnings.append(f'SparkNest keeping {target}: {error}')
+            continue
+        with writer:
             try:
-                parent.rmdir()
-            except OSError as error:
-                if error.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):
-                    raise
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-        return f'SparkNest cleanup skipped for {parent}: {error}'
-    return ''
+                info = os.fstat(writer.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError(f'invalid WIP lock: {lock}')
+                fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except (OSError, ValueError) as error:
+                warnings.append(f'SparkNest keeping {target}: {error}')
+                continue
+            for path in (target, parent):
+                if path == parent:
+                    try:
+                        if any(parent.iterdir()):
+                            break
+                    except OSError as error:
+                        warnings.append(f'SparkNest parent check: {error}')
+                        break
+                row = item if path == target else {
+                    'kind': 'sparknest_empty_parent', 'target': str(parent),
+                    'reason': 'empty after reviewed slot removal', 'bytes': 0,
+                }
+                audit({**row, 'event': 'gc.delete_intent'})
+                try:
+                    # Check after durable intent too. Never trust the plan for liveness.
+                    current = parent.lstat()
+                    if ([current.st_dev, current.st_ino] != meta['parent_inode']
+                            or parent.resolve(strict=True) != parent
+                            or not _same_inode(info, lock.lstat())
+                            or not os.path.ismount(_NEST_WIP.parent.parent)):
+                        raise ValueError('archive parent, mount or lock changed')
+                    if any(_nest_version(p.lstat()) != v for p, v in watched.items()):
+                        raise ValueError('WIP reference state changed')
+                    try:
+                        Path(meta['local']).lstat()
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        raise ValueError('local WIP path recreated')
+                    if path == target:
+                        if _nest_slot_snapshot(target) != {'slot': meta['slot'], 'files': meta['files']}:
+                            raise ValueError('archive contents changed')
+                        subprocess.run(['nest', 'rm', '-r', str(target)], check=True, capture_output=True, timeout=60)
+                    else:
+                        parent.rmdir()
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                    warnings.append(f'SparkNest cleanup skipped for {path}: {error}')
+                    audit({**row, 'event': 'gc.delete_result', 'result': 'error', 'error': str(error)})
+                    break
+                audit({**row, 'event': 'gc.delete_result', 'result': 'removed'})
+                removed.append({**row, 'result': 'removed'})
+    return removed
 
 
 def collect(
@@ -9629,6 +9698,15 @@ def collect(
         before = free_bytes(root)
         deleted, deleted_allocated, errors, emptied_inodes = 0, 0, [], set()
         deleted_wip_paths: set[Path] = set()
+        if args.dry_run:
+            nest_warnings = []
+            nest_plan, _ = _nest_wip_plan(root, {
+                c.path: () for c in chosen if c.kind == 'build' and c.path.name.startswith('wip-')
+            }, nest_warnings)
+            for warning in nest_warnings:
+                log(f'WARNING: {warning}')
+            for item in nest_plan:
+                print(f"review only sparknest_wip {item['target']} ({item['reason']})")
         for candidate in chosen:
             age = (now - candidate.newest) / 86400
             line = f'{candidate.kind:8} {gib(candidate.allocated):>10}  idle {age:5.1f} d  {candidate.path}'
@@ -9742,9 +9820,6 @@ def collect(
                 emptied_inodes.update(ancestor_inodes)
                 if candidate.kind == 'wip-run':
                     deleted_wip_paths.add(candidate.path)
-                if candidate.kind == 'build':
-                    if warning := _cleanup_sparknest_wip_area(root, candidate.path, lock_fds):
-                        log(f'WARNING: {warning}')
                 print('deleted ' + line)
             except _ReusedDuringDelete as reused:
                 kept.append(Candidate(candidate.path, candidate.kind, reason=str(reused)))
@@ -15240,6 +15315,10 @@ def run_host_agent(payload: dict) -> dict:
             if c.inode_id is not None:
                 item['inode'] = {'dev': c.inode_id[0], 'ino': c.inode_id[1]}
             candidates_out.append(item)
+        nest_plan, _ = _nest_wip_plan(cache_root, {
+            c.path: c.inode_id for c in fs_reclaimable if c.kind in ('wip_slot', 'wip_root') and c.inode_id
+        }, warnings)
+        candidates_out.extend(nest_plan)
         candidates_out.extend(bc_reclaimable)
         candidates_out.extend(docker_reclaimable)
         candidates_out.extend(trash_reclaimable)
@@ -15264,6 +15343,7 @@ def run_host_agent(payload: dict) -> dict:
         reclaimable_docker_bytes = sum(int(d.get('bytes', 0)) for d in docker_reclaimable)
         reclaimable_bytes = (
             sum(c.allocated for c in fs_reclaimable)
+            + sum(c['bytes'] for c in nest_plan)
             + sum(int(b.get('bytes', 0)) for b in bc_reclaimable)
             + reclaimable_docker_bytes
             + sum(int(t.get('bytes', 0)) for t in trash_reclaimable)
@@ -15295,7 +15375,7 @@ def run_host_agent(payload: dict) -> dict:
             'errors': [],
             'totals': {
                 'reclaimable_containers': len(reclaimable_containers),
-                'reclaimable_paths': len(fs_reclaimable) + len(bc_reclaimable) + len(trash_reclaimable),
+                'reclaimable_paths': len(fs_reclaimable) + len(bc_reclaimable) + len(trash_reclaimable) + len(nest_plan),
                 'reclaimable_build_caches': len(bc_reclaimable),
                 'reclaimable_docker_images': reclaimable_docker_images,
                 'reclaimable_docker_bytes': reclaimable_docker_bytes,
@@ -15884,6 +15964,7 @@ def run_host_agent(payload: dict) -> dict:
                 'bytes': c.allocated, 'reasons': c.reasons, 'meta': c.meta,
             })
 
+        deleted_wip = {}
         approved_path_set = set(approved_paths) if approved_paths is not None else None
         emptied_wip_inodes: set[tuple[int, int]] = set()
         emptied_wip_slots_parents: set[Path] = set()
@@ -16366,8 +16447,7 @@ def run_host_agent(payload: dict) -> dict:
                                 if prune_err:
                                     warnings.append(prune_err)
                             if cand.kind in ('wip_root', 'wip_slot'):
-                                if warning := _cleanup_sparknest_wip_area(real_root, cand.path, lock_fds):
-                                    warnings.append(warning)
+                                deleted_wip[cand.path] = (target_stat.st_dev, target_stat.st_ino)
                             removed.append({
                                 'kind': cand.kind,
                                 'target': str(cand.path),
@@ -16500,6 +16580,20 @@ def run_host_agent(payload: dict) -> dict:
                     except OSError:
                         pass
                 os.close(root_fd)
+
+        def audit_nest(row):
+            _write_host_audit({**row, 'timestamp_utc': utc_stamp(), 'run_id': run_id, 'phase': 'sparknest',
+                               'actor': actor, 'actor_source': actor_source, 'host': host})
+
+        try:
+            nest_removed = _apply_nest_wip(
+                cache_root, deleted_wip, payload.get('reviewed_nest_wip'), warnings, audit_nest,
+            )
+        except OSError as error:
+            return _abort_result(f'failed writing durable SparkNest audit: {error}')
+        removed.extend(nest_removed)
+        removed_paths += len(nest_removed)
+        reclaimed_alloc += sum(item['bytes'] for item in nest_removed)
 
         # Sweep aged crash-leftover .gc-trash-* directories (under cache-gc.lock so no concurrent
         # cache-gc on this host can own an active .gc-trash-*; requires O_NOFOLLOW real dir, owned

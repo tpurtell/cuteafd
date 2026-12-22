@@ -2234,23 +2234,24 @@ def test_single_host_cron_mode_never_touches_commit_scoped_source_checkouts(tmp_
     assert (checkout / 'README.md').is_file()
 
 
-def test_sparknest_cleanup_only_after_local_delete(tmp_path, monkeypatch):
+def test_sparknest_legacy_preview_only(tmp_path, monkeypatch, capsys):
     root = tmp_path / 'cache'
     wip = root / 'builds/wip-task'
     make(wip / 'slots/old/spark-nest.json')
     backdate(wip)
     _, docker = _write_json_fake_docker(tmp_path / 'docker', [])
-    calls = []
-
-    def cleanup(cache, deleted, locks):
-        assert cache == root and not deleted.exists()
-        calls.append(deleted)
-        return ''
-
-    monkeypatch.setattr(gc, '_cleanup_sparknest_wip_area', cleanup)
+    nest = tmp_path / 'nest/wip'
+    target = nest / 'task/old'
+    target.mkdir(parents=True)
+    (target / 'fp.tar.zst').touch()
+    (wip / 'slots/old/spark-nest.json').unlink()
+    backdate(wip)
+    monkeypatch.setattr(gc, '_NEST_WIP', nest)
+    monkeypatch.setattr(gc, '_nest_wip_authority', lambda path: path == root)
+    monkeypatch.setattr(gc.os.path, 'ismount', lambda p: p == tmp_path)
     args = type('Args', (), {'days': 1.0, 'dry_run': True, 'no_docker_prune': True})()
     assert gc.collect(root, args, docker_bin=str(docker)) == 0
-    assert not calls and wip.exists()
+    assert str(target) in capsys.readouterr().out and wip.exists()
     args.dry_run = False
     assert gc.collect(root, args, docker_bin=str(docker)) == 0
-    assert calls == [wip]
+    assert target.is_dir() and not wip.exists()

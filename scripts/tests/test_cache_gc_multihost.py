@@ -11180,9 +11180,10 @@ def _write_wip_slot_reg(
     return path
 
 
-def _run_raptor_gc(cluster: dict, fake_dk: Path, *, apply: bool = False) -> tuple[int, dict, dict]:
+def _run_raptor_gc(cluster: dict, fake_dk: Path, *, apply: bool = False, **options) -> tuple[int, dict, dict]:
     raptor_cache = cluster['raptor_cache']
     ec, rep = mh.run_multihost_gc(
+        **options,
         cache_root=raptor_cache,
         config_path=cluster['config'],
         hosts_spec='raptor',
@@ -11220,7 +11221,8 @@ def _init_git_repo_for_checkouts(tmp_path: Path) -> tuple[Path, str, str]:
     return repo, sha1, sha2
 
 
-def test_superseded_wip_slot_closed_and_12h_quiet_simple_rule(cluster, monkeypatch):
+@pytest.mark.parametrize('reviewed', [False, True])
+def test_superseded_wip_slot_closed_and_12h_quiet_simple_rule(cluster, monkeypatch, reviewed):
     """Review #3045 Finding 2 + Simple Rule:
     - Closed item superseded slot (<24h) -> reclaimed cleanly & reported in --plan.
     - Open item superseded slot with job ended 2h ago (frozen comparison arm, even >24h old!) -> KEPT.
@@ -11291,19 +11293,36 @@ def test_superseded_wip_slot_closed_and_12h_quiet_simple_rule(cluster, monkeypat
     _make_sealed_wip_slot(root, 'noitemold', 's-noitem', revision=rev_old, age=age_2h)
     _write_wip_slot_reg(root, 'noitemold', 's-noitem', superseded_by={'wip_instance': 'c831new', 'slot': 's831-new'}, age=age_2h)
 
-    cleanup_calls = []
+    nest = cluster['tmp'] / 'nest/build-cache/wip'
+    target = nest / 'c831old/s831-old'
+    target.mkdir(parents=True)
+    (target / 'fp.tar.zst').touch()
+    lock = root / 'builds/.cuteafd-coordinator-wip-c831old.lock'
+    lock.touch()
+    os.utime(lock, (OLD_TS, OLD_TS))
+    monkeypatch.setattr(agent, '_NEST_WIP', nest)
+    monkeypatch.setattr(agent, '_nest_wip_authority', lambda path: path == root)
+    ismount = os.path.ismount
+    monkeypatch.setattr(agent.os.path, 'ismount', lambda p: p == nest.parent.parent or ismount(p))
+    run = subprocess.run
 
-    def cleanup(cache, deleted, locks):
-        assert cache == root and not deleted.exists()
-        cleanup_calls.append(deleted.relative_to(root).as_posix())
-        return ''
+    def fake_nest(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and cmd[0] == 'nest':
+            assert reviewed and cmd == ['nest', 'rm', '-r', str(target)]
+            assert not (root / 'builds/wip-c831old').exists()
+            (target / 'fp.tar.zst').unlink()
+            target.rmdir()
+            return subprocess.CompletedProcess(cmd, 0)
+        return run(cmd, *args, **kwargs)
 
-    monkeypatch.setattr(agent, '_cleanup_sparknest_wip_area', cleanup)
+    monkeypatch.setattr(agent.subprocess, 'run', fake_nest)
+    plan_file = cluster['tmp'] / 'plan.json'
     fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_834_1', cluster['tmp'] / 'dk_834_1.json', [])
-    ec_p, rep_p, h_p = _run_raptor_gc(cluster, fake_dk, apply=False)
-    assert not cleanup_calls
+    ec_p, rep_p, h_p = _run_raptor_gc(cluster, fake_dk, apply=False, plan_out=plan_file)
+    assert target.is_dir()
+    assert str(target) in mh.format_human_report(rep_p)
     assert ec_p == 0, rep_p
-    cands = {c['rel']: c for c in h_p['candidates']}
+    cands = {c.get('rel'): c for c in h_p['candidates']}
     kept = {k['rel']: k['reasons'] for k in h_p['kept']}
     assert 'builds/wip-c831old' in cands and 'superseded_by=c831new:s831-new, item=831 closed' == cands['builds/wip-c831old']['reason']
     assert 'builds/wip-q833old' in cands and 'superseded_by=q833new:s833-new, item=833 idle>=12h' == cands['builds/wip-q833old']['reason']
@@ -11316,8 +11335,14 @@ def test_superseded_wip_slot_closed_and_12h_quiet_simple_rule(cluster, monkeypat
     assert 'superseded_by=c831new:s831-new, item=831 closed' in human
     assert 'protected: item job ended <12h ago' in human
 
-    ec_a, rep_a, _ = _run_raptor_gc(cluster, fake_dk, apply=True)
-    assert sorted(cleanup_calls) == ['builds/wip-c831old', 'builds/wip-q833old', 'builds/wip/slots/shared-old']
+    ec_a, rep_a, h_a = _run_raptor_gc(cluster, fake_dk, apply=True, plan_in=plan_file if reviewed else None)
+    assert target.exists() != reviewed, rep_a
+    if reviewed:
+        audit = [json.loads(row) for row in (root / agent.AUDIT_LOG_FILE).read_text().splitlines()]
+        assert [row['event'] for row in audit if row.get('target') == str(target)] == [
+            'gc.delete_intent', 'gc.delete_result', 'gc.remove',
+        ]
+        assert any(row['target'] == str(target) for row in h_a['removed'])
     assert ec_a == 0, rep_a
     assert not (root / 'builds/wip-c831old').exists()
     assert not (root / 'builds/wip-q833old').exists()
