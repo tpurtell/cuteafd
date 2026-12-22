@@ -987,7 +987,9 @@ fn check_prefill_rounding_stats(
                 && stats.min_cos >= PREFILL_ROUNDING_MIN_ROW_COS
                 && (stats.scored_rows == 0 || nll_delta <= PREFILL_ROUNDING_MAX_NLL_DELTA)
                 && stats.mean_kl < PREFILL_ROUNDING_CONTEXT_MAX_KL,
-            "muse-glimmer-golden --check-prefill-rounding exceeded split-KV integrity bar: mean_cos={:.6} (min {:.6}), mean_kl={:.6}, top1={:.2}%, nll={:.5} vs dec {:.5} (delta={:.5}), max_abs={:.4e}",
+            "muse-glimmer-golden --check-prefill-rounding exceeded split-KV integrity bar: diff_rows={}/{}, mean_cos={:.6} (min {:.6}), mean_kl={:.6}, top1={:.2}%, nll={:.5} vs dec {:.5} (delta={:.5}), max_abs={:.4e}",
+            stats.rows_ge_1024_diffs,
+            stats.rows_ge_1024,
             stats.mean_cos,
             stats.min_cos,
             stats.mean_kl,
@@ -1769,6 +1771,26 @@ fn prefill_silent(
     Ok(())
 }
 
+/// Rows to step in a single golden call at `before` with `rem` tokens left.
+/// Over BMS pages (`bms`), decode/verify steps never cross a 64-token page end
+/// (verify clamp) and prefill steps resuming mid-page first finish their open
+/// page so page sealing happens after attention (RFC #402 C4), matching
+/// `N=1` decode bit-for-bit.
+fn golden_step_take(
+    before: usize,
+    rem: usize,
+    chunk: usize,
+    bms: bool,
+    mode: ExecMode,
+) -> usize {
+    let mut take = chunk.min(rem);
+    if bms && (!matches!(mode, ExecMode::Prefill) || !before.is_multiple_of(KV_BMS_SEAL_ROWS)) {
+        let room = KV_BMS_SEAL_ROWS - (before % KV_BMS_SEAL_ROWS);
+        take = take.min(room);
+    }
+    take
+}
+
 fn step_sequence(
     backend: &Glimmer<'_, NoMedia>,
     placement: &mut Placement,
@@ -1786,11 +1808,7 @@ fn step_sequence(
     let mut steps = 0usize;
     while offset < tokens.len() {
         let before = placement.len;
-        let mut take = chunk.min(tokens.len() - offset);
-        if bms && !matches!(mode, ExecMode::Prefill) {
-            let room = KV_BMS_SEAL_ROWS - (before % KV_BMS_SEAL_ROWS);
-            take = take.min(room);
-        }
+        let take = golden_step_take(before, tokens.len() - offset, chunk, bms, mode);
         let slice = &tokens[offset..offset + take];
         let logit_rows = match mode {
             ExecMode::Prefill => take.min(decode_width),
@@ -4404,5 +4422,32 @@ mod tests {
         bad_kl.mean_kl = 0.60;
         assert!(check_prefill_rounding_stats(&bad_kl, 64, true, true).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn golden_step_take_clamps_bms_mid_page_prefill_and_all_decode_steps() {
+        // Non-BMS never clamps below chunk.
+        assert_eq!(golden_step_take(48, 144, 48, false, ExecMode::Prefill), 48);
+        assert_eq!(golden_step_take(48, 144, 48, false, ExecMode::DecodeEager), 48);
+
+        // BMS prefill starting at page boundary takes full chunk; resuming mid-page finishes
+        // the open 64-token page before advancing to the next page (matching N=1 seal timing).
+        let mut pos = 0usize;
+        let mut takes = Vec::new();
+        while pos < 192 {
+            let t = golden_step_take(pos, 192 - pos, 48, true, ExecMode::Prefill);
+            takes.push((pos, t));
+            pos += t;
+        }
+        assert_eq!(
+            takes,
+            vec![(0, 48), (48, 16), (64, 48), (112, 16), (128, 48), (176, 16)]
+        );
+
+        // BMS prefill starting at a page boundary with chunk > 64 stays intact for wide prefill.
+        assert_eq!(golden_step_take(0, 192, 192, true, ExecMode::Prefill), 192);
+        // BMS decode/graph always clamps at the 64-token page boundary.
+        assert_eq!(golden_step_take(0, 192, 128, true, ExecMode::DecodeEager), 64);
+        assert_eq!(golden_step_take(48, 144, 48, true, ExecMode::DecodeGraph), 16);
     }
 }
