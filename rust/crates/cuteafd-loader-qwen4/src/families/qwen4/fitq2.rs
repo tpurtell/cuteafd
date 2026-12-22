@@ -4227,7 +4227,8 @@ pub mod test_fixture {
                     "prequant_input": true, "counter_owner": owners[&k].0 == n},
                 "pointers": pointers,
                 "scalars": [json!({"type": "int32"}), json!({"type": "int32"})],
-                "scratch_bytes_at_capacity": {"scratch": cuteafd_ffi::dense_trellis::fitq_a8_decode_scratch_bytes(64, k, n)?},
+                "scratch_bytes_at_capacity": {"scratch": cuteafd_ffi::dense_trellis::fitq_a8_decode_core_scratch_bytes(
+                    64, k, n, owners[&k].0 == n)?},
             }));
         }
         manifest["programs"].as_array_mut().context("programs")?.extend(cores);
