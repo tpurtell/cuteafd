@@ -26,10 +26,14 @@
 //! EXL3_PREFILL=int8 binds each FITQ projection's fused A8 program, run by the prefill slot
 //! only: the route depends on the phase, never on the row count. Compact views run exact-row
 //! decode graphs; bucketed live graphs are not qualified for them.
+//!
+//! EXL3_DECODE=int8 runs the attention's four input projections, and the shared expert's gate and
+//! up, each as one launch over the matrices' own weights ([`A8_STACKS`]) where they have one code and
+//! equal input signs. Its rows lie as `attn_post_c` and the SwiGLU read them, so no pack follows.
 use super::*;
 use crate::shared::dense_trellis::{codebook, CoreHead, CoreWeights, Projection, ProjectionLayout, ProjectionScratch};
 use crate::families::qwen4::weights::SplitWeights;
-use cuteafd_ffi::{dense_trellis::{DispatchStep, InputStep, TrellisDType}, draft_projection::ProjectionOutput,
+use cuteafd_ffi::{dense_trellis::{A8Stack, A8StackBuffers, DispatchStep, InputStep, TrellisDType}, draft_projection::ProjectionOutput,
     native_attention::Fp8Projections, CuteafdDeviceBuffer as Buffer};
 use cuteafd_loader_qwen4::{families::qwen4::core_admission::fp8_scratch, families::qwen4::core_admission::CoreCharges, families::qwen4::core_admission::CoreStageLayout, families::qwen4::core_admission::CoreWeight};
 use crate::shared::dense_trellis::mul1_prefill::{self, Mul1Prefill, Mul1PrefillScratch};
@@ -37,6 +41,7 @@ use cuteafd_loader_placement::formats::mul1_prefill::{Dense, OwnerLayout, Output
 use cuteafd_loader_placement::plan::fitq_prefill::{CorePrecision, Policy};
 use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
 use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
+use cuteafd_loader_qwen4::families::qwen4::core_admission::{a8_stack_key, A8_JOINED_ACT, A8_STACKS};
 use std::collections::BTreeMap;
 
 /// `(K, N, codebook, bits per weight)` of a whole trellis projection.
@@ -114,7 +119,21 @@ struct Rank<'a> {
     /// Per resident sign vector (its device address), the class of equal stored signs. Matrices of one class that read
     /// the same rows and run the same input program share one rotation ([`Held`]).
     ingress: BTreeMap<usize, usize>,
+    /// The stacked INT8 decode launches of the decode slot.
+    stacks: Vec<A8Stack<'a>>,
     slots: [Slot<'a>; 2],
+}
+
+impl<'a> Rank<'a> {
+    /// The one launch that serves these matrices of a layer in the decode slot: they have one code, their stored input
+    /// signs are equal, and the slot decodes in INT8. Otherwise they run one by one.
+    fn stack(&self, matrices: &[&CoreWeights<'_>]) -> Option<&A8Stack<'a>> {
+        let mut classes = matrices.iter().map(|w| self.ingress.get(&(w.suh.buffer.ptr as usize)));
+        let first = classes.next()??;
+        if !classes.all(|class| class == Some(first)) { return None; }
+        let key = a8_stack_key(&matrices.iter().map(|w| key(w)).collect::<Vec<_>>())?;
+        self.stacks.iter().find(|stack| *stack.key() == key)
+    }
 }
 
 /// The LM head of a split core: the trellis head through its own admitted scratch, or the
@@ -166,6 +185,8 @@ struct InputRotations {
     core_matrices: usize,
     /// Core matrices that reuse the rotated rows of the one before them in a one-row decode step.
     reused: usize,
+    /// Groups of matrices that a decode step runs as one INT8 launch. Their matrices are not among the reused.
+    stacked: usize,
 }
 
 impl InputRotations {
@@ -175,7 +196,7 @@ impl InputRotations {
 impl<'a> Qwen4Engine<'a> {
     /// One line per launch with trellis weights: core matrices and whether they share a rotation.
     pub fn log_input_rotations(&self) {
-        let (mut core_matrices, mut reused) = (0, 0);
+        let (mut core_matrices, mut reused, mut stacked) = (0, 0, 0);
         for (index, layer) in self.weights.layers.iter().enumerate() {
             core_matrices += layer.trellis_projections().count();
             let Some(rank) = self.compact.as_ref().and_then(|c| c.ranks.get(self.state_map.layers[index].owner)) else { continue };
@@ -185,12 +206,17 @@ impl<'a> Qwen4Engine<'a> {
                 let projection = projections.get(&key(weights)).filter(|p| p.local_rotates_first(1, false, DispatchStep::Decode))?;
                 Some((*rank.ingress.get(&(weights.suh.buffer.ptr as usize))?, projection.program.input_program(DispatchStep::Decode)))
             };
-            for group in SAME_INPUT { reused += reused_rotations(&group.iter().map(step).collect::<Vec<_>>()); }
+            let one = A8_STACKS.iter().filter(|group| Self::layer_stack(rank, layer, group).is_some())
+                .map(|group| group[0].0).collect::<Vec<_>>();
+            stacked += one.len();
+            for group in SAME_INPUT.iter().filter(|group| !one.contains(&group[0])) {
+                reused += reused_rotations(&group.iter().map(step).collect::<Vec<_>>());
+            }
         }
         if let Qwen4Head::Trellis(_) = &self.weights.head { core_matrices += 1; }
         if core_matrices == 0 { return; }
-        let r = InputRotations { core_matrices, reused };
-        tracing::info!(core_matrices = r.core_matrices, shared_rotation = r.sharing(), reused_per_decode_step = r.reused,
+        let r = InputRotations { core_matrices, reused, stacked };
+        tracing::info!(core_matrices = r.core_matrices, shared_rotation = r.sharing(), reused_per_decode_step = r.reused, int8_decode_stacks = r.stacked,
             "Qwen4 trellis input rotations");
     }
 
@@ -314,6 +340,10 @@ impl<'a> Qwen4Engine<'a> {
         admitted_body.dedup();
         ensure!(admitted_body == projections.keys().copied().collect::<Vec<_>>(),
             "Qwen4 MoE rank {rank} compact projections differ from admission");
+        ensure!(admitted.a8_stacks.is_empty() || prefill.fitq_decode == Policy::Int8,
+            "Qwen4 MoE rank {rank} admitted INT8 decode stacks for a 16-bit decode");
+        let stacks = admitted.a8_stacks.iter().map(|key| A8Stack::load(programs, key.clone(), sizing.decode_rows)
+            .with_context(|| format!("stacked int8 decode for {key:?}"))).collect::<Result<Vec<_>>>()?;
         let slot = |index: usize| -> Result<Slot<'a>> {
             let rows = sizing.slot_rows(index);
             // A MUL1 prefill slot runs the matrices some unit routes on its owner; at 16 bits the exact chain serves every
@@ -333,6 +363,10 @@ impl<'a> Qwen4Engine<'a> {
                 };
                 match &mut actual { Some(actual) => actual.merge(&next)?, None => actual = Some(next) }
             }
+            for stack in stacks.iter().filter(|_| index == 0) {
+                actual.as_mut().context("stacked INT8 decode without the exact chain")?
+                    .cover_a8_stack(stack.key().output(), stack.scratch_bytes())?;
+            }
             ensure!(actual.is_some() || owner.is_some(), "Qwen4 MoE compact rank without projections");
             ensure!(admitted.projections[index].chain() == actual.as_ref(),
                 "Qwen4 MoE rank {rank} loaded/admitted compact projection scratch differs");
@@ -350,7 +384,7 @@ impl<'a> Qwen4Engine<'a> {
             inputs.push((weights.suh.buffer.ptr as usize, signs));
         }
         let ingress = input_classes(inputs);
-        Ok(Rank { slots: [slot(0)?, slot(1)?], backend: Backend::Trellis(projections), ingress })
+        Ok(Rank { slots: [slot(0)?, slot(1)?], backend: Backend::Trellis(projections), ingress, stacks })
     }
 
     /// fp8-compact: every `(K, N)` of the rank's layers bound at the decode slot's GEMV stage
@@ -380,7 +414,7 @@ impl<'a> Qwen4Engine<'a> {
                 "Qwen4 MoE rank {rank} loaded/admitted fp8-compact projection scratch differs");
             self.compact_slot_alloc(rank, device, admitted, index, rows, Some(projection), None)
         };
-        Ok(Rank { slots: [slot(0)?, slot(1)?], backend: Backend::Fp8(bound), ingress: BTreeMap::new() })
+        Ok(Rank { slots: [slot(0)?, slot(1)?], backend: Backend::Fp8(bound), ingress: BTreeMap::new(), stacks: Vec::new() })
     }
 
     /// A prefill slot's shared MUL1 prefill owner: the one its routed matrices, this GPU's SM count and the admitted
@@ -449,6 +483,32 @@ impl<'a> Qwen4Engine<'a> {
             held = self.compact_linear_after(w, layer, name, input, output, rows, held)?;
         }
         Ok(())
+    }
+
+    /// The one launch of a group of [`A8_STACKS`] in `layer`, and its matrices in row order.
+    fn layer_stack<'r, 'l, 'w>(rank: &'r Rank<'a>, layer: &'l Qwen4Layer<'w>, group: &[(&str, &str)])
+        -> Option<(&'r A8Stack<'a>, Vec<&'l CoreWeights<'w>>)> {
+        let matrices = group.iter().map(|(name, _)| layer.trellis_projections().find(|(n, _)| n == name).map(|(_, w)| w))
+            .collect::<Option<Vec<_>>>()?;
+        Some((rank.stack(&matrices)?, matrices))
+    }
+
+    /// The BF16 rows of every matrix of `group`, side by side in `output`, by one stacked INT8 decode launch. `false`:
+    /// this slot or these matrices have none, and nothing was launched.
+    fn compact_stacked(&self, w: &Workspace<'_>, layer: &Qwen4Layer<'_>, group: &[(&str, &str)], input: *mut c_void,
+        output: Buffer, rows: usize) -> Result<bool> {
+        if !w.decode { return Ok(false); }
+        let (rank, slot) = self.compact_slot(w)?;
+        let Some((stack, matrices)) = Self::layer_stack(rank, layer, group) else { return Ok(false) };
+        ensure!(self.live_rows_ptr.get().is_null(), "Qwen4 MoE compact projections run exact-row graphs only");
+        let planes = &slot.projection()?.buffers;
+        let plane = |name: &str| planes.get(name).copied().with_context(|| format!("stacked INT8 decode without {name}"));
+        let (payloads, svhs): (Vec<_>, Vec<_>) = matrices.iter().map(|m| (m.payload.buffer, m.svh.buffer)).unzip();
+        stack.launch(rows, A8StackBuffers { input: self.buffer(input, rows * stack.key().input * 2),
+            suh: matrices[0].suh.buffer, payloads: &payloads, svhs: &svhs, scratch: plane("a8")?,
+            accumulator: plane("accumulator")?, output }, self.execution_stream())
+            .with_context(|| format!("stacked INT8 decode of {} at {rows} rows", group[0].0))?;
+        Ok(true)
     }
 
     /// `output = input @ W^T` through `layer`'s split projection `name` (BF16 rows).
@@ -568,6 +628,7 @@ impl<'a> Qwen4Engine<'a> {
             "Qwen4 MoE step scratch below the packed attention projection");
         let (_, slot) = self.compact_slot(w)?;
         let x = w.live(&w.x, self.cfg.hidden * 2);
+        if self.compact_stacked(w, layer, A8_STACKS[0], x, w.scratch.buffer, n)? { return Ok(()); }
         let planes = [("q", slot.stage("qkv")?), ("k", slot.stage("k")?), ("v", slot.stage("v")?),
             ("index_qk", slot.stage("index_qk")?)];
         self.compact_linears(w, layer, &planes, x, n)?;
@@ -594,11 +655,16 @@ impl<'a> Qwen4Engine<'a> {
         let (gate, up, hidden) = (slot.stage("gate")?, slot.stage("up")?, slot.stage("hidden")?);
         let (down, logit) = (slot.stage("down")?, slot.stage("logit")?);
         let x = w.live(&w.x, h * 2);
-        self.compact_linears(w, layer, &[("shared.gate", gate), ("shared.up", up)], x, n)?;
         let namespace = prefix(self.cfg.architecture);
-        self.run(&format!("{namespace}shared_act"), &[("x", x), ("gate", gate), ("up", up),
-            ("w_gate", layer.ptr("shared.w_gate")?), ("hidden", hidden), ("logit", logit),
-            ("scratch", w.scratch.buffer.ptr)], &[rows])?;
+        let w_gate = layer.ptr("shared.w_gate")?;
+        if self.compact_stacked(w, layer, A8_STACKS[1], x, w.scratch.buffer, n)? {
+            self.run(A8_JOINED_ACT, &[("x", x), ("gate_up", w.scratch.buffer.ptr), ("w_gate", w_gate),
+                ("hidden", hidden), ("logit", logit)], &[rows])?;
+        } else {
+            self.compact_linears(w, layer, &[("shared.gate", gate), ("shared.up", up)], x, n)?;
+            self.run(&format!("{namespace}shared_act"), &[("x", x), ("gate", gate), ("up", up),
+                ("w_gate", w_gate), ("hidden", hidden), ("logit", logit), ("scratch", w.scratch.buffer.ptr)], &[rows])?;
+        }
         self.compact_linear(w, layer, "shared.down", hidden, down, n)?;
         self.run(&format!("{namespace}shared_gate"), &[("logit", logit), ("down", down),
             ("out", w.live(&w.shared, h * 2))], &[rows])
@@ -758,9 +824,9 @@ mod tests {
         };
         // A FITQ core whose neighbours share signs skips 100 input steps per decode step; an all-fused core none.
         assert_eq!(reuse(Some(0)), 100);
-        let shared = InputRotations { core_matrices: 261, reused: reuse(Some(0)) };
+        let shared = InputRotations { core_matrices: 261, reused: reuse(Some(0)), stacked: 0 };
         assert_eq!(shared.sharing(), "on");
-        assert_eq!(InputRotations { core_matrices: 261, reused: reuse(None) }.sharing(), "off");
+        assert_eq!(InputRotations { core_matrices: 261, reused: reuse(None), stacked: 0 }.sharing(), "off");
         // The groups are the ones the engine launches together, and every launch logs the line once.
         let source = include_str!("engine_compact.rs").split("mod tests {").next().unwrap();
         for launch in [r#"&[("qkv", qkv), ("z", z)]"#, r#"[("q", slot.stage("qkv")?), ("k", slot.stage("k")?), ("v", slot.stage("v")?),"#,

@@ -314,6 +314,17 @@ impl ProjectionScratchLayout {
         self.bytes()?;
         Ok(self)
     }
+    /// Room for a stacked INT8 decode launch (#1119) of `n` outputs in a slot whose matrices decode in INT8: its F32
+    /// rows in the accumulator and its programs' `bytes` of INT8 scratch. It uses no other plane.
+    pub fn cover_a8_stack(&mut self, n: usize, bytes: usize) -> Result<()> {
+        let accumulator = self.rows.checked_mul(n).and_then(|v| v.checked_mul(4)).context("stacked accumulator overflow")?;
+        for (name, bytes) in [("a8", bytes), ("accumulator", accumulator)] {
+            let extent = self.extents.get_mut(name).with_context(|| format!("stacked INT8 decode without a slot {name}"))?;
+            *extent = (*extent).max(bytes);
+        }
+        self.bytes()?;
+        Ok(())
+    }
     pub fn merge(&mut self, other: &Self) -> Result<()> {
         ensure!(self.rows == other.rows, "dense trellis scratch row capacities differ");
         ensure!(
@@ -531,6 +542,21 @@ mod tests {
             shape: [n, k], stored_outputs: n, split, source_bytes: 0 }
     }
 
+    #[test]
+    fn a_stacked_int8_launch_widens_only_its_two_planes() -> Result<()> {
+        let plain = ProjectionScratchLayout::new_with_fused(2048, 8192, 64, false)?;
+        assert!(plain.clone().cover_a8_stack(9856, 512).is_err(), "a slot that decodes at 16 bits");
+        let slot = plain.with_a8(1024)?;
+        let mut wide = slot.clone();
+        wide.cover_a8_stack(9856, 4096)?;
+        let mut want = slot.clone();
+        want.extents.insert("a8", 4096);
+        want.extents.insert("accumulator", 64 * 9856 * 4);
+        assert_eq!(wide, want);
+        wide.cover_a8_stack(1024, 256)?;
+        assert_eq!(wide, want, "a narrower stack fits");
+        Ok(())
+    }
     #[test]
     fn static_scratch_has_no_route_arena_and_cannot_mix_legacy() -> Result<()> {
         let mut fixed = ProjectionScratchLayout::new_static(8192, 262144, 64)?;
