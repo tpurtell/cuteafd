@@ -324,8 +324,12 @@ def run(a, family, *, extras_root=None, media_adapter=None):
     """Full layer-major panel (or a nested prefix probe) for one family."""
     import numpy as np
     import torch
-    import transformers
     import tokenizers
+    if getattr(family, "standalone_torch", False):
+        transformers_version = None
+    else:
+        import transformers
+        transformers_version = transformers.__version__
     from shape_invariant import qualify
 
     trace = os.environ.get("CUTEAFD_ACTIVATION_TRACE_POSITION") is not None
@@ -411,7 +415,7 @@ def run(a, family, *, extras_root=None, media_adapter=None):
             windows.append(short)
     state_root = a.out.parent / (a.out.name + "-layer-state")
     binding = {"set_sha256": manifest["set_sha256"], "source_pin": pins, "snapshot_identity": snapshot,
-               "torch": torch.__version__, "transformers": transformers.__version__,
+               "torch": torch.__version__, "transformers": transformers_version,
                "compute_capability": list(torch.cuda.get_device_capability()) if DEVICE == "cuda" else [],
                "image_sha256": os.environ.get("CUTEAFD_REFERENCE_IMAGE_SHA256", ""),
                "arithmetic": arithmetic, "state_dtype": "float32",
@@ -554,7 +558,7 @@ def run(a, family, *, extras_root=None, media_adapter=None):
     if official_full or independent:
         comparison = None
     elif checking:
-        comparison = official_check(a.out, short_logits, state.latest["checks"])
+        comparison = official_check(a.out, short_logits, state.latest["checks"], getattr(family, "geometry_comparison", None))
     else:
         evidence = a.out / json.loads(marker.read_bytes())["gate"] / "official-forward.json"
         if not evidence.exists():
@@ -582,7 +586,7 @@ def run(a, family, *, extras_root=None, media_adapter=None):
     finish_golden(a.out, manifest, entries, snapshot_identity=snapshot, source_pin=pins,
                   nll=total_nll / total_rows, scored_tokens=total_rows, seconds=time.monotonic() - started,
                   seconds_per_layer=state.latest["seconds_per_layer"],
-                  torch=torch.__version__, transformers=transformers.__version__, tokenizers=tokenizers.__version__,
+                  torch=torch.__version__, transformers=transformers_version, tokenizers=tokenizers.__version__,
                   attention="eager", mtp=False, use_cache=False, **geometry_meta,
                   arithmetic=arithmetic, **golden_meta,
                   harness_commit=os.environ.get("CUTEAFD_REFERENCE_HARNESS_COMMIT", ""),
@@ -662,7 +666,7 @@ def logit_comparison(native, adapted):
             "max_abs_logit_difference": maximum}
 
 
-def official_check(out, logits, per_layer):
+def official_check(out, logits, per_layer, comparison=None):
     """Untiled official geometry vs fixed geometry on the same short window."""
     import numpy as np
     native, adapted = logits["official_short"], logits["adapted_short"]
@@ -676,7 +680,7 @@ def official_check(out, logits, per_layer):
     result = {"schema": "cuteafd.layer-major.official-forward/1", "tokens": len(native),
               "top1": top1, "kl": kl, "relative_logit_l2": relative,
               "max_abs_logit_difference": float(np.abs(native - adapted).max()),
-              "comparison": "independent streams: official eager attention, official linears, official indexer "
+              "comparison": comparison or "independent streams: official eager attention, official linears, official indexer "
                             "versus fixed-M128 linears and 128-row causal tiles; same checkpoint weights and family arithmetic",
               "passed": top1 >= .99 and kl <= 1e-4 and relative <= .01,
               "limits": {"top1_min": .99, "kl_max": 1e-4, "relative_logit_l2_max": .01},

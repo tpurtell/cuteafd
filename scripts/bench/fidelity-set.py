@@ -28,7 +28,7 @@ from checkpoint_tokenizer import load_tokenizer, tokenizer_identity
 from fidelity_generation import token_ids
 
 FAMILIES = ("deepseek_v41", "mimo_v2", "qwen4", "qwen4_moe", "qwen3_5", "glm5_flash", "deepseek_v4", "glm5", "step5", "kimi_k3", "kimi_k31",
-            "muse_spark", "mistral_large4", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash", "lfm3", "ergo", "ling3")
+            "muse_spark", "mistral_large4", "nemochonk", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash", "lfm3", "ergo", "ling3")
 # Ling's tokenizer_config.json chat_template defaults enable_thinking to false while its
 # chat_template.jinja defaults to true; pin the thinking-on, preserved-thinking recipe.
 TEMPLATE_KWARGS = {"ling3": {"enable_thinking": True, "preserve_thinking": True}}
@@ -1407,8 +1407,19 @@ def main(argv=None):
         p.error("text recipe requires --legacy-reference; use the sealed legacy window from a published manifest")
     if not a.retokenize_text and any((a.legacy_source, a.legacy_source_sha256, a.legacy_source_revision)):
         p.error("legacy extension inputs require --retokenize-text")
-    from tokenizers import Tokenizer
+    if a.family == "nemochonk":
+        from families.nemochonk.sources import CHECKPOINT, identity
+        if (a.backend != "probe" or a.checkpoint != CHECKPOINT or a.model != CHECKPOINT
+                or not a.legacy_reference or a.media_fixtures or a.pinned_text or a.retokenize_text):
+            p.error("NemoChonk requires the official Flash probe and a scored legacy reference")
+        pin = identity(a.tokenizer.parent)
+        legacy_input_doc = json.loads(a.legacy_reference.read_bytes())
+        if (legacy_input_doc.get("schema") != "cuteafd.bench.reference/1"
+                or legacy_input_doc.get("tokenizer_sha256") != pin["tokenizer_sha256"]
+                or legacy_input_doc.get("source", {}).get("snapshot_identity") != pin):
+            p.error("expected a scored legacy reference from the pinned Flash checkpoint")
     if a.retokenize_text:
+        from tokenizers import Tokenizer
         if (not a.source_tokenizer or not a.source_sha256 or a.pinned_text or a.media_fixtures
                 or a.recording or a.file_list or a.legacy_reference or a.family != "step5"):
             p.error("--retokenize-text requires Step-5, source tokenizer/hash and no generation inputs")
@@ -1454,6 +1465,11 @@ def main(argv=None):
             vision_manifest=a.vision_manifest, snapshot=a.snapshot)
     else:
         arm = json.loads(a.arm_manifest.read_text())
+        if a.family == "nemochonk":
+            arm_policy(arm, CHECKPOINT)
+            if any(arm.get(k, v) != v for k, v in pin.items()):
+                p.error("generation arm differs from the official Flash snapshot")
+            arm.update(pin)
         probe = ProbeClient(a.base_url, a.bench_token, a.timeout)
         if a.backend != "probe":
             if not a.response_cache or a.checkpoint != a.model:

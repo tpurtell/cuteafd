@@ -334,6 +334,10 @@ ROOT_PRECISIONS = [
 
 
 def reference_precision(meta, panel):
+    if panel.get('family') == 'nemochonk':
+        if meta.get('root_arithmetic') != golden_root('nemochonk'):
+            raise ValueError('invalid NemoChonk Flash root arithmetic')
+        return 'official BF16 core and MXFP4 routed experts (F32 computation)'
     if panel.get('family') == 'qwen4_moe':
         if meta.get('geometry') == NATIVE_QWEN4_GEOMETRY:
             from families.qwen4_moe.native_contract import ROOT_ARITHMETIC

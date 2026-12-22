@@ -412,7 +412,8 @@ def verify_snapshot(manifest: dict, snapshot: Path) -> dict:
     from checkpoint_tokenizer import tokenizer_identity
     tokenizer = tokenizer_identity(snapshot)
     tokenizer_sha = tokenizer["tokenizer_sha256"]
-    config_sha = hashlib.sha256((snapshot / "config.json").read_bytes()).hexdigest()
+    config_name = "params.json" if tokenizer.get("tokenizer_kind") == "tekken" else "config.json"
+    config_sha = hashlib.sha256((snapshot / config_name).read_bytes()).hexdigest()
     if manifest.get("tokenizer_sha256") not in (None, tokenizer_sha):
         raise ValueError("snapshot tokenizer differs from the pinned fidelity set")
     arm = manifest.get("reference_snapshot", manifest.get("generation_arm", {}))

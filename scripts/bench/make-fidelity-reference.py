@@ -266,7 +266,7 @@ def main() -> None:
         "expect": {"kl_max": args.kl_max, "top1_min": args.top1_min},
     }
     if args.legacy_window:
-        if meta["snapshot_identity"].get("tokenizer_kind") == "checkpoint_python":
+        if meta["snapshot_identity"].get("tokenizer_kind") in ("checkpoint_python", "tekken"):
             reference["tokenizer_sha256"] = meta["snapshot_identity"]["tokenizer_sha256"]
         reference["source"].update(window=args.legacy_window, set_sha256=manifest["set_sha256"],
             snapshot_identity=meta["snapshot_identity"], **geometry)

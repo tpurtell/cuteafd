@@ -50,6 +50,8 @@ def tokenizer_identity(snapshot):
     fast = snapshot / "tokenizer.json"
     if fast.is_file():
         return {"tokenizer_sha256": _digest(fast)}
+    if (snapshot / "tekken.json").is_file() and (snapshot / "params.json").is_file():
+        return {"tokenizer_sha256": _digest(snapshot / "tekken.json"), "tokenizer_kind": "tekken"}
     files = _native_files(snapshot)
     payload = json.dumps(files, sort_keys=True, separators=(",", ":")).encode()
     return {"tokenizer_sha256": hashlib.sha256(payload).hexdigest(),
@@ -146,6 +148,19 @@ def load_tokenizer(path, *, chat=False):
     path = Path(path)
     snapshot = path if path.is_dir() else path.parent
     identity = tokenizer_identity(snapshot)
+    if identity.get("tokenizer_kind") == "tekken":
+        if chat or (not path.is_dir() and path.name != "tekken.json"):
+            raise ValueError("Tekken fidelity requires a native probe for chat and tekken.json for raw text")
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from quantization.mcq.tekken import ChatTokenizer
+
+        class PlainTekken(ChatTokenizer):
+            def encode(self, text, *, add_special_tokens=False):
+                if add_special_tokens:
+                    raise ValueError("plain Tekken encoding excludes control tokens")
+                return self.raw.encode(text, bos=False, eos=False)
+
+        return PlainTekken(snapshot)
     if identity.get("tokenizer_kind") == "checkpoint_python":
         if not path.is_dir() and path.name not in identity["tokenizer_files"]:
             raise ValueError("tokenizer path is not a pinned checkpoint resource")

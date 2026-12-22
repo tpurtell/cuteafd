@@ -1563,3 +1563,37 @@ def test_routed_branch_pieces_compose_forward_routed_in_any_row_split(variant: s
         mixed, mtp_routed_in, _ = mtp_layer.forward_mixer(hidden)
         assert torch.equal(mixed, residual)
         assert torch.equal(mtp_layer.forward_ffn(mixed, mtp_layer.mlp.forward_routed(mtp_routed_in)), ffn_out)
+
+
+def test_flash_layer_major_f32_matches_whole_model(tmp_path, monkeypatch):
+    """Use the existing checkpoint generator to exercise the actual block bindings and head."""
+    import json
+    from families.nemochonk import golden
+
+    monkeypatch.setattr(golden.layer_major, "DEVICE", "cpu")
+    raw = _tiny_params(variant="flash")
+    (tmp_path / "params.json").write_text(json.dumps(raw))
+    source = NemoChonkForConditionalGeneration(NemoChonkConfig.from_dict(raw))
+    _init_random_model(source, seed=400)
+    tensors = source.checkpoint_tensor_bindings()
+    shard = "consolidated-00001-of-00001.safetensors"
+    _write_safetensors(tmp_path / shard, tensors)
+    (tmp_path / "consolidated.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {k: shard for k in tensors}}))
+    family = golden.Family(tmp_path)
+    assert not family.config.dsa.fp8_indexer and not family.config.dsa.fp8_kv_cache
+    whole = NemoChonkForCausalLM(family.config)
+    whole.load_state_dict(source.language_model.state_dict())
+    tokens = torch.tensor([1, 4, 15, 29, 7])
+    with torch.inference_mode():
+        expected = whole.float()(tokens, gdp_mode="chunked", routed_act_quant="bf16")
+        hidden = family.embed(tokens.tolist())
+        family.release_outer()
+        for index in range(family.layers):
+            family.check_layer(index)
+            block = family.load_layer(index)
+            hidden, _, _ = family.forward(block, index, hidden, {})
+        family.load_final()
+        assert torch.equal(family.final(hidden[0]), expected)
+        torch.testing.assert_close(family.official_final(hidden[0]), expected)
+        family.release_final()
