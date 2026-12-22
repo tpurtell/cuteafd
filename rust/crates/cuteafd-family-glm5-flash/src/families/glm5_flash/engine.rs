@@ -602,8 +602,8 @@ pub struct LocalExl3<'a> {
     pub layers: Vec<usize>,
     pub max_rows: usize,
     pub budget: usize,
-    /// FITQ routed prefill activations of the whole-layer package (`EXL3_PREFILL`).
-    pub prefill: crate::shared::experts::exl3::execution::Exl3Prefill,
+    /// FITQ routed prefill and decode policies of the whole-layer package (`EXL3_PREFILL` / `EXL3_DECODE`).
+    pub programs: cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms,
     pub loads: RefCell<usize>,
 }
 
@@ -621,7 +621,7 @@ impl LocalExl3<'_> {
         let layers = &self.layers[slot..slot + self.window.min(self.layers.len() - slot)];
         let started = std::time::Instant::now();
         let local = crate::shared::experts::exl3::local::LocalExperts::load(self.library, &self.native_lib, self.catalog, 0,
-            layers, self.max_rows, self.budget, stream, self.prefill)?
+            layers, self.max_rows, self.budget, stream, self.programs)?
             .context("no coordinator EXL3 package for this checkpoint (build glmf:exl3-k<tiers>)")?;
         let layers = local.layers().to_vec();
         ensure!(layers.binary_search(&layer).is_ok(), "EXL3 expert layer {layer} does not fit the budget");

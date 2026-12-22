@@ -33,10 +33,19 @@ impl Request {
     /// The check every plan and every engine makes before anything else: int8 is refused, with the name of the model
     /// at `snapshot`, where no package could have the programs for it.
     pub fn check_checkpoint(self, snapshot: &std::path::Path, family: &str, codebook: Option<Exl3Codebook>) -> Result<()> {
-        ensure!(!self.int8() || family == "qwen4_moe" && codebook == Some(Exl3Codebook::FitqF32),
-            "{}: {KEY}={self} needs int8 decode programs, and CuteAFD has them for the FITQ 2.0 checkpoints of \
-             qwen4_moe only, not for this {} checkpoint of {family}; set {KEY} to exact to decode at 16 bits",
-            super::checkpoint::model_name(snapshot),
+        if !self.int8() { return Ok(()); }
+        let model = super::checkpoint::model_name(snapshot);
+        if matches!(family, "glm5_flash" | "nemochonk") && codebook == Some(Exl3Codebook::FitqF32) {
+            ensure!(self.core == Policy::Exact,
+                "{model}: {KEY}={self} needs int8 decode programs for the dense core, which CuteAFD has for \
+                 qwen4_moe only (not {family}; dense-core int8 decode for {family} waits on stacked-launch \
+                 measurements); set {KEY}=rtx:int8 for routed-only int8 decode or {KEY}=exact to decode at 16 bits");
+            return Ok(());
+        }
+        ensure!(family == "qwen4_moe" && codebook == Some(Exl3Codebook::FitqF32),
+            "{model}: {KEY}={self} needs int8 decode programs, and CuteAFD has them for the FITQ 2.0 checkpoints of \
+             qwen4_moe (core and routed) and glm5_flash / nemochonk (routed-only via {KEY}=rtx:int8), not for this {} \
+             checkpoint of {family}; set {KEY} to exact to decode at 16 bits",
             codebook.map_or("non-EXL3".into(), |book| book.marker().to_uppercase()));
         Ok(())
     }
@@ -110,6 +119,15 @@ impl RoutedPrograms {
         else if capacity <= ROUTED_DECODE_ROWS { SlotKernel::A16Decode }
         else if self.prefill.routed_a8(capacity) { SlotKernel::A8Prefill }
         else { SlotKernel::A16Prefill }
+    }
+
+    /// Minimum compiled capacity required for `rows` live rows under these routed programs.
+    /// Under INT8 decode, the decode ladder is `[1, 16, 64]` (no `m80`), so capacity lookups
+    /// such as `group_rows` match live `rows` directly instead of `GlmFlashK64`'s 16-bit
+    /// `2..=16 -> 80` rule. (`ExpertReductionPlan::execution_index` already selects decode
+    /// steps up to 64 by live `rows`.)
+    pub fn required_capacity(self, ladder: cuteafd_core::Exl3RowPolicy, rows: usize) -> usize {
+        if self.decode == Policy::Int8 { rows } else { ladder.required_capacity(rows) }
     }
 
     /// The capacities an executor of `rows` rows binds, by ascending rows. With INT8 decode, steps above [`MAX_ROWS`]
@@ -235,10 +253,21 @@ mod tests {
                 Request::EXACT.check_checkpoint(snapshot, family, codebook).unwrap();
                 for request in [INT8, CORE, ROUTED] {
                     let asked = request.check_checkpoint(snapshot, family, codebook);
-                    if family == "qwen4_moe" && codebook == Some(FitqF32) { asked.unwrap(); continue; }
+                    if codebook == Some(FitqF32)
+                        && (family == "qwen4_moe"
+                            || (matches!(family, "glm5_flash" | "nemochonk") && request == ROUTED))
+                    {
+                        asked.unwrap();
+                        continue;
+                    }
                     let error = asked.unwrap_err().to_string();
                     assert!(error.starts_with(&format!("org/Model: EXL3_DECODE={request} needs int8 decode programs"))
-                        && error.contains(&format!("checkpoint of {family}")) && error.contains("set EXL3_DECODE to exact"), "{error}");
+                        && error.contains(family), "{error}");
+                    if matches!(family, "glm5_flash" | "nemochonk") && codebook == Some(FitqF32) {
+                        assert!(error.contains("EXL3_DECODE=rtx:int8") && error.contains("EXL3_DECODE=exact"), "{error}");
+                    } else {
+                        assert!(error.contains(&format!("checkpoint of {family}")) && error.contains("set EXL3_DECODE to exact"), "{error}");
+                    }
                 }
             }
         }
@@ -263,7 +292,10 @@ mod tests {
                     let programs = RoutedPrograms::from(prefill);
                     let capacities = programs.capacities(ladder, rows).unwrap();
                     assert_eq!(capacities, ladder.capacities(rows).unwrap());
+                    assert_eq!(programs.required_capacity(ladder, rows), ladder.required_capacity(rows));
                     assert!(capacities.iter().all(|&capacity| programs.export(capacity) == prefill.routed_export(capacity)));
+                    let int8_prog = RoutedPrograms { decode: Policy::Int8, ..programs };
+                    assert_eq!(int8_prog.required_capacity(ladder, rows), rows);
                 }
             }
         }

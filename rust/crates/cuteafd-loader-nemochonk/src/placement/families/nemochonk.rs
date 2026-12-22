@@ -21,7 +21,7 @@
 use cuteafd_core::memory_layout::{Category, DriverPageTableModel, MemoryKind};
 use cuteafd_loader_placement::family_options::NemoChonkKvFormats;
 use cuteafd_loader_placement::formats::trellis_core::CoreProjection;
-use cuteafd_loader_placement::plan::fitq_prefill;
+use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill};
 use cuteafd_loader_placement::placement::{
     self,
     planner::{
@@ -209,6 +209,80 @@ pub fn check_fitq2_prefill(
     Ok(policy)
 }
 
+/// Resolve and validate `EXL3_DECODE` for NemoChonk (`#1115`):
+/// - `exact` (default) always resolves cleanly.
+/// - `rtx:int8` (`core:exact,rtx:int8`) is accepted for native FITQ 2.0 paired routed packages
+///   on 1 or 2 RTX GPUs (`sparks == 0`, `decode_rows <= 64`, `a8_block_size` compatible with 128,
+///   non-`fq5` paired trunk and active MTP tiers).
+/// - `int8` and `core:int8` are refused (NemoChonk dense-core INT8 decode waits on `#1119`
+///   stacked-launch measurements).
+/// - Slot packages (`!is_paired` on either trunk or active MTP drafter) are refused for now
+///   (deferred pending paired 2x RTX whole-step measurements).
+/// - Non-FITQ 2.0 checkpoints, any Spark rank (`sparks > 0`, including vision-only Sparks),
+///   `decode_rows > 64`, and `fq5`/`fq5p5` tiers fail closed.
+#[allow(clippy::too_many_arguments)]
+pub fn check_fitq2_decode(
+    request: fitq_decode::Request,
+    snapshot: &std::path::Path,
+    routed: &RoutedBackend,
+    is_native_fitq2: bool,
+    is_slot_package: bool,
+    mtp_tiers: Option<&[usize]>,
+    a8_block: Option<cuteafd_loader_io::formats::fitq2::A8Block>,
+    decode_rows: usize,
+    sparks: usize,
+) -> anyhow::Result<fitq_decode::Request> {
+    use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
+    let is_slot_tiers = |tiers: &[usize]| {
+        tiers.len() > 2 || SlotClass::ALL.iter().any(|class| class.menu() == tiers)
+    };
+    if !request.int8() {
+        return Ok(fitq_decode::Request::EXACT);
+    }
+    request.check_checkpoint(snapshot, "nemochonk", routed.codebook())?;
+    anyhow::ensure!(
+        is_native_fitq2,
+        "NemoChonk {}={request} requires a native FITQ 2.0 checkpoint; set {}=exact",
+        fitq_decode::KEY,
+        fitq_decode::KEY
+    );
+    request.check_shape(decode_rows, false)?;
+    anyhow::ensure!(
+        sparks == 0,
+        "NemoChonk FITQ 2.0 {}={request} refused: requires 0 Sparks (got {sparks}; any Spark rank, \
+         including a vision-only Spark, is refused); omit Sparks (set SPARK_COUNT=0 and place vision \
+         on RTX or off) or set {}=exact",
+        fitq_decode::KEY,
+        fitq_decode::KEY
+    );
+    let routed_slot = matches!(routed, RoutedBackend::Exl3 { tiers, .. } if is_slot_tiers(tiers));
+    let mtp_slot = mtp_tiers.is_some_and(is_slot_tiers);
+    anyhow::ensure!(
+        !is_slot_package && !routed_slot && !mtp_slot,
+        "NemoChonk FITQ 2.0 {}={request} refused: slot-package INT8 decode is deferred pending \
+         paired 2x RTX whole-step measurements (both trunk and active MTP drafter must use paired \
+         packages); set {}=exact",
+        fitq_decode::KEY,
+        fitq_decode::KEY
+    );
+    if let Some(a8) = a8_block {
+        a8.require_a8().map_err(|err| {
+            anyhow::anyhow!(
+                "NemoChonk FITQ 2.0 {}={request} refused: {err}; set {}=exact",
+                fitq_decode::KEY,
+                fitq_decode::KEY
+            )
+        })?;
+    }
+    if let RoutedBackend::Exl3 { tiers, .. } = routed {
+        request.check_tiers(tiers)?;
+    }
+    if let Some(draft_tiers) = mtp_tiers {
+        request.check_tiers(draft_tiers)?;
+    }
+    Ok(request)
+}
+
 /// Admitted SM121 Spark executions for NemoChonk (`decode_rows`, `unit_rows`, `waves`, backend).
 pub fn spark_executions_for(
     cfg: &NemoChonkConfig,
@@ -368,6 +442,8 @@ pub struct Settings {
     pub mtp_expert_workspace: Option<workspace::RtxExpertWorkspace>,
     /// `EXL3_PREFILL` request (`auto`, `int8`, `exact`); `auto` picks Spark A16 for NemoChonk.
     pub fitq_prefill: fitq_prefill::Request,
+    /// `EXL3_DECODE` request (`exact` default, or `rtx:int8` for paired FITQ 2.0 routed experts on RTX).
+    pub fitq_decode: fitq_decode::Request,
     /// Optional per-GPU exact dense trellis body scratch overrides (`nemochonk.r{g}.trellis.scratch`).
     pub trellis_scratch: Option<Vec<u64>>,
     /// Optional exact target vocabulary head dense trellis scratch override (`nemochonk.head.trellis.scratch`).
@@ -964,7 +1040,13 @@ pub fn contract(
         let mtp_ws = match (s.mtp_expert_workspace, &inv.mtp_expert_backend) {
             (Some(ws), _) => ws,
             (None, MtpExpertBackend::Exl3 { tiers, .. }) => {
-                workspace::mtp_exl3_workspace_parts(cfg, tiers, s.decode_rows).map_err(refusal)?
+                workspace::mtp_exl3_workspace_parts_for_decode(
+                    cfg,
+                    tiers,
+                    s.decode_rows,
+                    s.fitq_decode.routed,
+                )
+                .map_err(refusal)?
             }
             (None, MtpExpertBackend::Mxfp4) => {
                 workspace::mtp_mxfp4_workspace_parts(cfg, s.decode_rows).map_err(refusal)?
@@ -1115,11 +1197,12 @@ pub fn contract(
             let rtx_ws = match s.rtx_expert_workspace {
                 Some(ws) => ws,
                 None if inv.routed_backend.is_exl3() => {
-                    workspace::rtx_exl3_workspace_parts_for_backend(
+                    workspace::rtx_exl3_workspace_parts_for_backend_with_decode(
                         cfg,
                         expert_width,
                         rows.max(s.decode_rows),
                         &inv.routed_backend,
+                        s.fitq_decode.routed,
                     )
                     .map_err(refusal)?
                 }

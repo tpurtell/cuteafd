@@ -94,6 +94,10 @@ The loader rejects other FITQ input rotation sizes.
 Matrices that read the same rows with equal stored signs (KDA `q`, `k` and `v`; MLA `q_a` and `kv_a`; the
 dense or shared gate and up) rotate them once in the K6 chain. The fused K8 programs rotate inside the launch
 and do not share.
+Opt-in routed-only INT8 decode (`EXL3_DECODE=rtx:int8`, `EXL3_DECODE=exact` default, built with
+`CUTEAFD_FITQ_A8_DECODE=ON`) for paired FITQ 2.0 checkpoints on 1 or 2 RTX cards (0 Sparks, `DECODE_ROWS <= 64`, no
+`fq5` tiers) is prepared, waits for GLM FITQ 2.0 serving; dense-core INT8 decode (`EXL3_DECODE=int8` / `core:int8`)
+also waits on stacked-launch measurements (see [FITQ INT8 decode](../options.md#fitq-int8-decode)).
 
 ## FITQp K4 fidelity
 

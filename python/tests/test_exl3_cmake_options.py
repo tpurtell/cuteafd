@@ -120,13 +120,28 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                     stamp = (build / 'exl3_glmf_kfq2fq3_fitq_config.stamp').read_text()
                     self.assertEqual('|fitq-q-a8' in stamp, enabled)
 
-    def test_fitq_int8_decode_is_an_option_of_qwen4_coordinator_packages(self):
-        families = 'qwen4moe:exl3-kq3k2p5q2k3p5-fitq;qwen4moe:exl3-k4q3k5-fitq;glmf:exl3-kq3k2p5q2k3p5-fitq;qwen4moe:exl3-k34'
+    def test_fitq_int8_decode_is_an_option_of_paired_and_qwen4_slot_coordinator_packages(self):
+        slot_l = package.FITQ_SLOT_TAGS[package.FITQ_SLOT_CLASSES['L']]
+        families = ';'.join([
+            'qwen4moe:exl3-kq3k2p5q2k3p5-fitq',
+            'qwen4moe:exl3-k4q3k5-fitq',
+            'glmf:exl3-kq3k2p5q2k3p5-fitq',
+            'glmf:exl3-k4q3k5-fitq',
+            'nemochonk_nano:exl3-kq3k2p5q2k3p5-fitq',
+            'nemochonk_flash:exl3-kq3k2p5q2k3p5-fitq',
+            f'nemochonk_nano:exl3-k{slot_l}-fitq',
+            f'nemochonk_flash:exl3-k{slot_l}-fitq',
+            'qwen4moe:exl3-k34',
+        ])
         def commands(arch, *options):
             with tempfile.TemporaryDirectory() as temporary:
                 root, build = Path(temporary), Path(temporary) / 'build'
                 (root / 'CMakeLists.txt').write_text(harness(arch))
-                result = self.cmake(root, build, [f'-DCUTEAFD_EXPERT_FAMILIES={families}', *options])
+                result = self.cmake(root, build, [
+                    f'-DCUTEAFD_EXPERT_FAMILIES={families}',
+                    '-DCUTEAFD_ENABLE_NEMOCHONK_AOT=ON',
+                    *options,
+                ])
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 stamps = {path.name: path.read_text().replace(temporary, '') for path in build.glob('exl3_*_config.stamp')}
                 rules = (build / 'build.ninja').read_text().replace(temporary, '')
@@ -138,10 +153,17 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                 self.assertFalse(any('a8-decode' in line for line in default[0] + list(default[1].values())))
                 on, stamps = commands(arch, '-DCUTEAFD_FITQ_A8_DECODE=ON')
                 asked = [line for line in on if '--fitq-a8-decode' in line]
-                self.assertEqual(len(asked), int(arch == '120'))
-                self.assertTrue(all('--geometry qwen4moe' in line and '--bits 10325 10235' in line for line in asked))
-                self.assertEqual({name for name, text in stamps.items() if '|fitq-a8-decode' in text},
-                                 {'exl3_qwen4moe_kq3k2p5q2k3p5_fitq_config.stamp'} if arch == '120' else set())
+                self.assertEqual(len(asked), 4 if arch == '120' else 0)
+                self.assertTrue(all('--bits 10325 10235' in line for line in asked))
+                self.assertEqual(
+                    {name for name, text in stamps.items() if '|fitq-a8-decode' in text},
+                    {
+                        'exl3_qwen4moe_kq3k2p5q2k3p5_fitq_config.stamp',
+                        'exl3_glmf_kq3k2p5q2k3p5_fitq_config.stamp',
+                        'exl3_nemochonk_nano_kq3k2p5q2k3p5_fitq_config.stamp',
+                        'exl3_nemochonk_flash_kq3k2p5q2k3p5_fitq_config.stamp',
+                    } if arch == '120' else set(),
+                )
 
     def test_default_keeps_disjoint_export(self):
         for architecture in ('120', '121'):

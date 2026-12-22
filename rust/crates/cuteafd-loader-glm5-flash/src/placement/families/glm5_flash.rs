@@ -597,14 +597,43 @@ pub fn expert_workspace(catalog: &cuteafd_loader_placement::OfficialV41Catalog, 
 /// sizes the `m<capacity>-a8` routed prefill exports its lanes bind (whole layer and TP2), unless `exact`.
 pub fn expert_workspace_for(catalog: &cuteafd_loader_placement::OfficialV41Catalog, manifest: Option<&std::path::Path>, rows: u64,
     tp: usize, fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request) -> anyhow::Result<u64> {
+    expert_workspace_for_decode(
+        catalog,
+        manifest,
+        rows,
+        tp,
+        fitq_prefill,
+        cuteafd_loader_placement::plan::fitq_decode::Request::EXACT,
+    )
+}
+
+/// [`expert_workspace_for`] under both `EXL3_PREFILL` and `EXL3_DECODE`: when `fitq_decode` asks
+/// for routed INT8 decode (`rtx:int8`), sizes the `m{1,16,64}-a8-decode` siblings in place of the
+/// 16-bit decode capacities.
+pub fn expert_workspace_for_decode(
+    catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+    manifest: Option<&std::path::Path>,
+    rows: u64,
+    tp: usize,
+    fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
+    fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request,
+) -> anyhow::Result<u64> {
     if catalog.exl3().is_none() {
         return cuteafd_loader_placement::placement::rtx_onboard::expert_workspace(catalog, manifest, rows, tp, "glmf");
     }
     anyhow::ensure!([1, 2].contains(&tp), "RTX experts need TP1 or TP2");
     anyhow::ensure!((1..=4096).contains(&rows), "RTX expert capacity must be 1..=4096 rows");
-    cuteafd_loader_placement::placement::rtx_onboard::exl3_workspace(catalog, manifest, rows, tp, fitq_prefill)?.into_iter()
-        .try_fold(0u64, |sum, (_, bytes)| sum.checked_add(bytes))
-        .ok_or_else(|| anyhow::anyhow!("RTX workspace sum overflow"))
+    cuteafd_loader_placement::placement::rtx_onboard::exl3_workspace_with_decode(
+        catalog,
+        manifest,
+        rows,
+        tp,
+        fitq_prefill,
+        fitq_decode,
+    )?
+    .into_iter()
+    .try_fold(0u64, |sum, (_, bytes)| sum.checked_add(bytes))
+    .ok_or_else(|| anyhow::anyhow!("RTX workspace sum overflow"))
 }
 
 /// Family-specific canonical selection and solved-home validation over the shared set.

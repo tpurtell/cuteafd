@@ -1618,6 +1618,7 @@ fn sm121_spark_mxfp4_workspace_matches_manifest_capacities_and_live_tp2_receipts
         rtx_expert_workspace: None,
         mtp_expert_workspace: None,
         fitq_prefill: Default::default(),
+        fitq_decode: Default::default(),
         trellis_scratch: None,
         head_trellis_scratch: None,
         mtp_trellis_scratch: None,
@@ -2071,6 +2072,7 @@ fn rtx_and_mtp_expert_workspaces_charge_separate_scratch_and_output_granularity(
             output: 196_608,
         }),
         fitq_prefill: Default::default(),
+        fitq_decode: Default::default(),
         trellis_scratch: None,
         head_trellis_scratch: None,
         mtp_trellis_scratch: None,
@@ -2302,6 +2304,7 @@ fn spark_vision_replica_charges_sm121_blas_on_tight_budget_and_deduplicates_per_
         rtx_expert_workspace: None,
         mtp_expert_workspace: None,
         fitq_prefill: Default::default(),
+        fitq_decode: Default::default(),
         trellis_scratch: None,
         head_trellis_scratch: None,
         mtp_trellis_scratch: None,
@@ -2487,6 +2490,7 @@ fn pinned_vision_peer_ranks_constrain_3_spark_solve_and_refuse_drift() {
         rtx_expert_workspace: None,
         mtp_expert_workspace: None,
         fitq_prefill: Default::default(),
+        fitq_decode: Default::default(),
         trellis_scratch: None,
         head_trellis_scratch: None,
         mtp_trellis_scratch: None,
@@ -4816,6 +4820,102 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
     programs_json
 }
 
+/// Add synthetic SM120 paired `m{1,16,64}-a8-decode` routed exports (`activations = "a8"`,
+/// `a8_decode = true`, no `route_block`, plus ELF64 libraries, LUT, and route manifests)
+/// alongside an existing synthetic FITQ 2.0 bank written by
+/// [`write_synthetic_nemochonk_fitq2_program_bank`].
+#[cfg(any(test, feature = "test-support"))]
+pub fn add_synthetic_nemochonk_fitq2_a8_decode_exports(
+    kit_root: &Path,
+    cfg: &NemoChonkConfig,
+    catalog: &crate::families::nemochonk::fitq2::Fitq2Catalog,
+    rtx_worlds: &[usize],
+    include_mtp: bool,
+) {
+    use cuteafd_loader_io::Exl3Codebook;
+    use cuteafd_loader_placement::plan::fitq_decode;
+
+    let share = kit_root.join("share");
+    let family = super::exl3_package_family(cfg).expect("Nano or Flash geometry for bank fixture");
+    let hidden = cfg.moe.expert_latent_dim;
+    let inter = cfg.moe.expert_hidden_dim;
+    let topk = cfg.moe.num_experts_per_tok;
+
+    let add_layout = |pkg_tiers: &[usize], layout_name: &str, width: usize| {
+        let pkg_name = Exl3Codebook::FitqF32.package_name(family, pkg_tiers);
+        let layout_dir = share.join("exl3").join(&pkg_name).join(layout_name);
+        let base_dir = layout_dir.join("m1");
+        let base_doc: Value = serde_json::from_slice(
+            &std::fs::read(base_dir.join("v41_exl3.json")).expect("base m1 manifest"),
+        )
+        .unwrap();
+        let elf_bytes = std::fs::read(base_dir.join("libcuteafd_exl3.so")).unwrap();
+        let lut_bytes = std::fs::read(base_dir.join("trellis_lut.bin")).unwrap();
+        let route_elf_bytes = std::fs::read(base_dir.join("routes/libv41_exl3_routes.so")).unwrap();
+
+        for cap in fitq_decode::ROUTED_CAPACITIES {
+            let cap_usize = cap as usize;
+            let routed = cap_usize * topk;
+            let dir = layout_dir.join(format!("m{cap}-a8-decode"));
+            let routes_dir = dir.join("routes");
+            std::fs::create_dir_all(&routes_dir).unwrap();
+            std::fs::write(dir.join("libcuteafd_exl3.so"), &elf_bytes).unwrap();
+            std::fs::write(dir.join("trellis_lut.bin"), &lut_bytes).unwrap();
+            let route_manifest_bytes = serde_json::to_vec_pretty(&json!({
+                "schema": "cuteafd.v41-exl3-routes.v1",
+                "capacity": cap,
+            }))
+            .unwrap();
+            let route_sha256 =
+                cuteafd_core::reply_ref_table::table_sha256_hex(&route_manifest_bytes);
+            std::fs::write(
+                routes_dir.join("v41_exl3_routes.json"),
+                &route_manifest_bytes,
+            )
+            .unwrap();
+            std::fs::write(routes_dir.join("libv41_exl3_routes.so"), &route_elf_bytes).unwrap();
+
+            let mut doc = base_doc.clone();
+            doc["capacity"] = json!(cap);
+            doc["decode_capacity"] = json!(true);
+            doc["activations"] = json!("a8");
+            doc["a8_decode"] = json!(true);
+            doc.as_object_mut().unwrap().remove("route_block");
+            doc["route_preparation"]["sha256"] = json!(route_sha256);
+            for (name, cols, elem_bytes, shape_rows) in [
+                ("rotation_gate", hidden, 2usize, routed),
+                ("rotation_up", hidden, 2usize, routed),
+                ("fc1", width, 2usize, routed),
+                ("activated", width, 2usize, routed),
+                ("fc2", hidden, 2usize, routed),
+                ("output", hidden, 4usize, cap_usize),
+            ] {
+                doc["buffers"][name]["shape"] = json!([shape_rows, cols]);
+                doc["buffers"][name]["bytes"] = json!(shape_rows * cols * elem_bytes);
+            }
+            std::fs::write(
+                dir.join("v41_exl3.json"),
+                serde_json::to_vec_pretty(&doc).unwrap(),
+            )
+            .unwrap();
+        }
+    };
+
+    if catalog.routed.abi().is_paired() {
+        let trunk_tiers = catalog.routed_manifest.decoder_tiers();
+        for &rtx in rtx_worlds {
+            add_layout(trunk_tiers, &format!("rtx-tp{rtx}"), inter / rtx);
+        }
+    }
+    if include_mtp
+        && catalog.has_mtp
+        && catalog.mtp_routed_is_fitq2
+        && catalog.routed_manifest.draft_fitq2_abi.is_paired()
+    {
+        add_layout(catalog.routed_manifest.draft_decoder_tiers(), "rtx-tp1", inter);
+    }
+}
+
 #[cfg(test)]
 fn slots(class: cuteafd_loader_io::formats::fitq2::slots::SlotClass) -> cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms {
     use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
@@ -4964,6 +5064,7 @@ mod fitq2_native_tests {
             rtx_expert_workspace: None,
             mtp_expert_workspace: None,
             fitq_prefill: opts.fitq_prefill,
+            fitq_decode: Default::default(),
             trellis_scratch: None,
             head_trellis_scratch: None,
             mtp_trellis_scratch: None,
@@ -5279,6 +5380,7 @@ mod fitq2_native_tests {
             prefill_rows: if sparks == 0 { 4096 } else { 2752 },
             prefill_waves: if sparks == 0 { 1 } else { 3 },
             fitq_prefill: fitq_prefill::Request::Auto,
+            fitq_decode: Default::default(),
         };
         for (rtx, sparks, onboard) in [(1, 0, moe), (2, 0, moe), (1, 2, 6), (2, 2, 0)] {
             let report = verify_fitq2_program_bank(&cfg, &cat, &request(rtx, sparks, onboard))
@@ -6386,6 +6488,7 @@ mod fitq2_native_tests {
                 prefill_rows: 4096,
                 prefill_waves: 1,
                 fitq_prefill: fitq_prefill::Request::Auto,
+                fitq_decode: Default::default(),
             };
             let err = verify_fitq2_program_bank(&nano_cfg, &nano_cat, &req)
                 .expect_err(&format!("{tag}: verify_fitq2_program_bank must refuse"));
@@ -6454,6 +6557,7 @@ mod fitq2_native_tests {
                 prefill_rows: 4096,
                 prefill_waves: 1,
                 fitq_prefill: fitq_prefill::Request::Auto,
+                fitq_decode: Default::default(),
             };
             let err = verify_fitq2_program_bank(&nano_cfg, &nano_cat_tp2, &req)
                 .expect_err(&format!("{tag}: verify_fitq2_program_bank must refuse"));
@@ -6535,6 +6639,7 @@ mod fitq2_native_tests {
                 prefill_rows: 2752,
                 prefill_waves: 3,
                 fitq_prefill: fitq_prefill::Request::Auto,
+                fitq_decode: Default::default(),
             };
             let err = verify_fitq2_program_bank(&flash_cfg, &flash_cat, &req)
                 .expect_err(&format!("{tag}: verify_fitq2_program_bank must refuse"));
@@ -6593,6 +6698,7 @@ mod fitq2_native_tests {
                 prefill_rows: 4096,
                 prefill_waves: 1,
                 fitq_prefill: fitq_prefill::Request::Auto,
+                fitq_decode: Default::default(),
             };
             verify_fitq2_program_bank(&nano_cfg, &nano_cat, &req)
                 .expect("direct=true export without routes/ must pass when core .so + LUT exist");
@@ -6633,6 +6739,7 @@ mod fitq2_native_tests {
                 prefill_rows: 4096,
                 prefill_waves: 1,
                 fitq_prefill: fitq_prefill::Request::Auto,
+                fitq_decode: Default::default(),
             };
             verify_fitq2_program_bank(&nano_cfg, &nano_cat, &req)
                 .expect("../lib/exl3 layout must verify cleanly");
@@ -6869,6 +6976,7 @@ mod fitq2_native_tests {
                         prefill_rows: 4096,
                         prefill_waves: 1,
                         fitq_prefill: fitq_prefill::Request::Auto,
+                        fitq_decode: Default::default(),
                     };
                     let tag = format!("{lib_tag}: {case_tag}");
                     let err = verify_fitq2_program_bank(&nano_cfg, &nano_cat, &req)
@@ -6937,6 +7045,7 @@ mod fitq2_native_tests {
                     prefill_rows: 4096,
                     prefill_waves: 1,
                     fitq_prefill: fitq_prefill::Request::Auto,
+                    fitq_decode: Default::default(),
                 };
                 verify_fitq2_program_bank(&nano_cfg, &nano_cat, &req)
                     .expect("biased PT_LOAD/PT_DYNAMIC DSO must pass verify_fitq2_program_bank");
@@ -7065,6 +7174,7 @@ mod fitq2_native_tests {
                     prefill_rows: 4096,
                     prefill_waves: 1,
                     fitq_prefill: fitq_prefill::Request::Auto,
+                    fitq_decode: Default::default(),
                 };
                 verify_fitq2_program_bank(&nano_cfg, &nano_cat, &req)
                     .expect("valid 1024-phdr ELF64 DSO must pass verify_fitq2_program_bank");
@@ -7134,6 +7244,7 @@ mod fitq2_native_tests {
                             prefill_rows: 4096,
                             prefill_waves: 1,
                             fitq_prefill: fitq_prefill::Request::Auto,
+                            fitq_decode: Default::default(),
                         };
                         let tag = format!("{lib_tag}: {case_tag}");
                         let err = verify_fitq2_program_bank(&nano_cfg, &nano_cat, &req)
@@ -7195,6 +7306,7 @@ mod fitq2_native_tests {
                     prefill_rows: 4096,
                     prefill_waves: 1,
                     fitq_prefill: fitq_prefill::Request::Auto,
+                    fitq_decode: Default::default(),
                 };
                 let err = verify_fitq2_program_bank(&nano_cfg, &nano_cat_tp2, &req)
                     .expect_err(&format!("{tag}: verify_fitq2_program_bank must refuse"));
@@ -7254,6 +7366,7 @@ mod fitq2_native_tests {
                     prefill_rows: 2752,
                     prefill_waves: 3,
                     fitq_prefill: fitq_prefill::Request::Auto,
+                    fitq_decode: Default::default(),
                 };
                 let err = verify_fitq2_program_bank(&flash_cfg, &flash_cat, &req)
                     .expect_err(&format!("{tag}: verify_fitq2_program_bank must refuse"));
@@ -7329,6 +7442,7 @@ mod fitq2_native_tests {
                 prefill_rows: 4096,
                 prefill_waves: 1,
                 fitq_prefill: fitq_prefill::Request::Auto,
+                fitq_decode: Default::default(),
             };
             let report = verify_fitq2_program_bank(&hybrid_cfg, &hybrid_cat, &req)
                 .expect("valid hybrid-MTP 2xRTX bank with mtp=true must verify cleanly");
@@ -7431,6 +7545,7 @@ mod fitq2_native_tests {
                 prefill_rows: 2752,
                 prefill_waves: 3,
                 fitq_prefill: fitq_prefill::Request::Auto,
+                fitq_decode: Default::default(),
             };
             let report = verify_fitq2_program_bank(&cfg, &cat, &req).unwrap();
             assert_eq!(report.rtx_tile_order, Some(expected_order));
@@ -7492,6 +7607,7 @@ mod fitq2_native_tests {
                 prefill_rows: 2752,
                 prefill_waves: 3,
                 fitq_prefill: fitq_prefill::Request::Auto,
+                fitq_decode: Default::default(),
             };
             let err = verify_fitq2_program_bank(&cfg, &cat, &req)
                 .expect_err("missing/non-Option-C fitq2_routed_layout must fail closed");
@@ -7534,6 +7650,7 @@ mod fitq2_native_tests {
                 prefill_rows: 2752,
                 prefill_waves: 3,
                 fitq_prefill: fitq_prefill::Request::Auto,
+                fitq_decode: Default::default(),
             };
             let err = verify_fitq2_program_bank(&cfg, &cat, &req)
                 .expect_err("mixed Option-C layouts across capacities must fail closed");
@@ -7575,6 +7692,7 @@ mod fitq2_native_tests {
                 prefill_rows: 2752,
                 prefill_waves: 3,
                 fitq_prefill: fitq_prefill::Request::Auto,
+                fitq_decode: Default::default(),
             };
             let err = verify_fitq2_program_bank(&cfg, &cat, &req)
                 .expect_err("wrong output_dtype must fail closed");
@@ -7677,6 +7795,7 @@ mod fitq2_native_tests {
                 prefill_rows: 2752,
                 prefill_waves: 3,
                 fitq_prefill: fitq_prefill::Request::Auto,
+                fitq_decode: Default::default(),
             };
             let err = verify_fitq2_program_bank(&cfg, &cat, &req)
                 .expect_err(&format!("{tag}: verify_fitq2_program_bank must fail closed"));
@@ -7743,6 +7862,7 @@ mod fitq2_native_tests {
                 prefill_rows: 2752,
                 prefill_waves: 3,
                 fitq_prefill: fitq_prefill::Request::Auto,
+                fitq_decode: Default::default(),
             };
             let err = verify_fitq2_program_bank(&cfg, &cat, &req)
                 .expect_err("segments directory must fail closed in verify_fitq2_program_bank");
@@ -8678,5 +8798,571 @@ mod fitq2_native_tests {
             let pair = offline(&fitq_tiers).scratch + guards as u64 * sentinel_bytes;
             assert_eq!(offline(slot_tiers).scratch == pair, !matches!(rows, 256 | 1024), "{rows} rows");
         }
+    }
+
+    #[test]
+    fn nemochonk_fitq2_routed_int8_decode_workspace_parity_and_refusals() {
+        use cuteafd_loader_io::{
+            formats::{
+                exl3_storage::{FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K5},
+                fitq2::{slots::SlotClass, A8Block},
+            },
+            Exl3Codebook,
+        };
+        use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill};
+
+        let nano_cfg = NemoChonkConfig::from_params(&nano_params_json()).unwrap();
+        let flash_cfg = NemoChonkConfig::from_params(&flash_params_json()).unwrap();
+        const EXL3_CAPACITIES: [u32; 9] = [1, 16, 80, 128, 256, 1024, 2048, 2752, 4096];
+        let fitq_tiers = [FITQ_Q3K2P5, FITQ_Q2K3P5];
+        let fq5_tiers = [4usize, FITQ_Q3K5];
+        let rtx_int8: fitq_decode::Request = "rtx:int8".parse().unwrap();
+        let full_int8: fitq_decode::Request = "int8".parse().unwrap();
+        let core_int8: fitq_decode::Request = "core:int8".parse().unwrap();
+        let paired_backend = crate::families::nemochonk::weights::RoutedBackend::Exl3 {
+            codebook: Exl3Codebook::FitqF32,
+            tiers: fitq_tiers.to_vec(),
+        };
+        let fq5_backend = crate::families::nemochonk::weights::RoutedBackend::Exl3 {
+            codebook: Exl3Codebook::FitqF32,
+            tiers: fq5_tiers.to_vec(),
+        };
+        let snap = std::path::Path::new("/hub/models--org--NemoChonk-FITQ2/snapshots/abc");
+
+        // 1. Policy acceptance & fail-closed refusal matrix.
+        assert_eq!(
+            recipe::check_fitq2_decode(
+                rtx_int8, snap, &paired_backend, true, false, Some(&fitq_tiers), Some(A8Block::Default), 64, 0
+            )
+            .unwrap(),
+            rtx_int8
+        );
+        assert_eq!(
+            recipe::check_fitq2_decode(
+                rtx_int8, snap, &paired_backend, true, false, Some(&fitq_tiers), Some(A8Block::Block(128)), 16, 0
+            )
+            .unwrap(),
+            rtx_int8
+        );
+        // Dense-core INT8 (`int8` / `core:int8`) refused (waits on stacked-launch numbers).
+        for req in [full_int8, core_int8] {
+            let err = recipe::check_fitq2_decode(
+                req, snap, &paired_backend, true, false, None, Some(A8Block::Default), 64, 0,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("dense core") && err.contains("stacked-launch") && err.contains("rtx:int8"),
+                "{req}: {err}"
+            );
+        }
+        // Sparks (including a vision-only Spark), DECODE_ROWS > 64, slot packages (trunk OR MTP),
+        // fq5 trunk/MTP, incompatible a8_block, non-FITQ2 all refuse.
+        let spark_err = recipe::check_fitq2_decode(
+            rtx_int8, snap, &paired_backend, true, false, None, Some(A8Block::Default), 64, 1,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            spark_err.contains("0 Sparks")
+                && spark_err.contains("vision-only")
+                && !spark_err.contains("run every layer on the RTX cards"),
+            "unexpected Spark refusal: {spark_err}"
+        );
+        assert!(recipe::check_fitq2_decode(rtx_int8, snap, &paired_backend, true, false, None, Some(A8Block::Default), 128, 0).is_err());
+        assert!(recipe::check_fitq2_decode(rtx_int8, snap, &paired_backend, true, true, None, Some(A8Block::Default), 64, 0).is_err());
+        // Paired trunk + slot MTP drafter must be refused even when caller passes is_slot_package=false.
+        let mtp_slot_err = recipe::check_fitq2_decode(
+            rtx_int8, snap, &paired_backend, true, false, Some(SlotClass::L.menu()), Some(A8Block::Default), 64, 0,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            mtp_slot_err.contains("slot-package") && mtp_slot_err.contains("MTP"),
+            "unexpected slot MTP refusal: {mtp_slot_err}"
+        );
+        assert!(recipe::check_fitq2_decode(rtx_int8, snap, &fq5_backend, true, false, None, Some(A8Block::Default), 64, 0).is_err());
+        assert!(recipe::check_fitq2_decode(rtx_int8, snap, &paired_backend, true, false, Some(&fq5_tiers), Some(A8Block::Default), 64, 0).is_err());
+        assert!(recipe::check_fitq2_decode(rtx_int8, snap, &paired_backend, true, false, None, Some(A8Block::WholeToken), 64, 0).is_err());
+        assert!(recipe::check_fitq2_decode(rtx_int8, snap, &paired_backend, true, false, None, Some(A8Block::Block(64)), 64, 0).is_err());
+        assert!(recipe::check_fitq2_decode(rtx_int8, snap, &paired_backend, false, false, None, None, 64, 0).is_err());
+        assert!(recipe::check_fitq2_decode(rtx_int8, snap, &crate::families::nemochonk::weights::RoutedBackend::Mxfp4, false, false, None, None, 64, 0).is_err());
+
+        // 2. Installed SM120 `m{1,16,64}-a8-decode` + prefill bank matches offline formula BYTE-FOR-BYTE
+        //    across Nano and Flash, TP1 and TP2, trunk (64 / 2752 / 4096) and MTP (64).
+        let tmp = tempfile::tempdir().unwrap();
+        let share = tmp.path().join("share");
+        std::fs::create_dir_all(&share).unwrap();
+        let programs_json = share.join("PROGRAMS.json");
+        std::fs::write(&programs_json, b"{}").unwrap();
+
+        for (family, cfg) in [("nemochonk_nano", &nano_cfg), ("nemochonk_flash", &flash_cfg)] {
+            let pkg = share
+                .join("exl3")
+                .join(Exl3Codebook::FitqF32.package_name(family, &fitq_tiers));
+            for rtx_gpus in [1usize, 2] {
+                let width = cfg.moe.expert_hidden_dim / rtx_gpus;
+                for &cap in &EXL3_CAPACITIES {
+                    let bm = if cap >= 1024 { 64 } else { 8 };
+                    let dir = pkg.join(format!("rtx-tp{rtx_gpus}")).join(format!("m{cap}"));
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let doc = build_real_nemochonk_exl3_manifest(
+                        cfg, width, cap, [12, 0], bm, false, &fitq_tiers, None,
+                    );
+                    std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec_pretty(&doc).unwrap())
+                        .unwrap();
+                }
+                for cap in fitq_decode::ROUTED_CAPACITIES {
+                    let dir = pkg.join(format!("rtx-tp{rtx_gpus}")).join(format!("m{cap}-a8-decode"));
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let mut doc = build_real_nemochonk_exl3_manifest(
+                        cfg, width, cap, [12, 0], 8, false, &fitq_tiers, None,
+                    );
+                    doc["activations"] = "a8".into();
+                    doc["a8_decode"] = true.into();
+                    doc.as_object_mut().unwrap().remove("route_block");
+                    std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec_pretty(&doc).unwrap())
+                        .unwrap();
+                }
+
+                for max_rows in [64u64, 2752, 4096] {
+                    let installed = workspace::rtx_exl3_workspace_from_fitq2_if_installed_with_decode(
+                        cfg,
+                        Exl3Codebook::FitqF32,
+                        &fitq_tiers,
+                        rtx_gpus,
+                        max_rows,
+                        fitq_prefill::Request::Auto,
+                        rtx_int8,
+                        Some(A8Block::Default),
+                        Some(&programs_json),
+                    )
+                    .unwrap()
+                    .expect("installed SM120 a8-decode pair package");
+                    let offline = workspace::rtx_exl3_workspace_parts_for_backend_with_decode(
+                        cfg,
+                        width as u64,
+                        max_rows,
+                        &paired_backend,
+                        fitq_prefill::Policy::Int8,
+                    )
+                    .unwrap();
+                    let exact = workspace::rtx_exl3_workspace_parts_for_backend(
+                        cfg,
+                        width as u64,
+                        max_rows,
+                        &paired_backend,
+                    )
+                    .unwrap();
+                    assert_eq!(installed, offline, "{family} tp{rtx_gpus} rows={max_rows}");
+                    assert_eq!(installed.output, exact.output, "{family} tp{rtx_gpus} rows={max_rows}");
+                    assert!(
+                        installed.scratch < exact.scratch,
+                        "{family} tp{rtx_gpus} rows={max_rows}: int8 decode scratch {} must be strictly < exact {}",
+                        installed.scratch,
+                        exact.scratch
+                    );
+                }
+                if rtx_gpus == 1 {
+                    let mtp_int8 = workspace::mtp_exl3_workspace_parts_for_decode(
+                        cfg,
+                        &fitq_tiers,
+                        64,
+                        fitq_prefill::Policy::Int8,
+                    )
+                    .unwrap();
+                    let mtp_installed = workspace::rtx_exl3_workspace_from_fitq2_if_installed_with_decode(
+                        cfg,
+                        Exl3Codebook::FitqF32,
+                        &fitq_tiers,
+                        1,
+                        64,
+                        fitq_prefill::Request::Auto,
+                        rtx_int8,
+                        Some(A8Block::Default),
+                        Some(&programs_json),
+                    )
+                    .unwrap()
+                    .unwrap();
+                    assert_eq!(mtp_int8, mtp_installed, "{family} MTP 64 parity");
+                }
+            }
+        }
+
+        // 3. Missing m64-a8-decode and slot packages fail closed under rtx:int8.
+        let nano_m64 = share
+            .join("exl3")
+            .join(Exl3Codebook::FitqF32.package_name("nemochonk_nano", &fitq_tiers))
+            .join("rtx-tp1/m64-a8-decode");
+        std::fs::remove_dir_all(&nano_m64).unwrap();
+        assert!(workspace::rtx_exl3_workspace_from_fitq2_if_installed_with_decode(
+            &nano_cfg,
+            Exl3Codebook::FitqF32,
+            &fitq_tiers,
+            1,
+            64,
+            fitq_prefill::Request::Auto,
+            rtx_int8,
+            Some(A8Block::Default),
+            Some(&programs_json),
+        )
+        .is_err());
+
+        let slot_tiers = SlotClass::L.menu();
+        assert!(workspace::rtx_exl3_workspace_from_fitq2_if_installed_with_decode(
+            &nano_cfg,
+            Exl3Codebook::FitqF32,
+            slot_tiers,
+            1,
+            64,
+            fitq_prefill::Request::Auto,
+            rtx_int8,
+            Some(A8Block::Default),
+            Some(&programs_json),
+        )
+        .is_err());
+    }
+
+    /// End-to-end NemoChonk INT8 wiring regression test (Review #4166 `[IMPORTANT] 2`):
+    /// catches mutations that (a) disable `is_a8_decode == expect_a8_decode` in
+    /// `verify_fitq2_routed_manifest_for`, or (b) make `verify_fitq2_program_bank` / `plan()`
+    /// read 16-bit exports instead of `m{1,16,64}-a8-decode` under `EXL3_DECODE=rtx:int8`.
+    #[test]
+    fn nemochonk_fitq2_int8_program_bank_and_full_plan_wiring() {
+        use crate::families::nemochonk::fitq2::{
+            verify_fitq2_program_bank, Fitq2ProgramBankRequest,
+        };
+        use cuteafd_loader_io::Exl3Codebook;
+        use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill};
+
+        let rtx_int8: fitq_decode::Request = "rtx:int8".parse().unwrap();
+        let snap_dir = tempfile::tempdir().unwrap();
+        let base = NemoChonkConfig::from_params(&nano_params_json()).unwrap();
+        // Distinct paired codes for trunk (`fq2p5, fq3p5`) vs MTP (`fq2, fq3`) so trunk and MTP
+        // banks live in separate package directories and both are verified independently.
+        let cfg = write_fitq2(
+            snap_dir.path(),
+            &nano_params_json(),
+            &Fitq2FixtureOpts {
+                core_code: "fq6",
+                routed_codes: vec!["fq2p5", "fq3p5"],
+                layer_routed_codes: vec![(base.n_layers, vec!["fq2", "fq3"])],
+                include_mtp: true,
+                ..Default::default()
+            },
+        );
+        let view = CheckpointView::select(snap_dir.path(), CoreView::Original).unwrap();
+        let cat = Fitq2Catalog::open(&cfg, &view, 1).unwrap();
+        assert!(cat.routed.abi().is_paired());
+        assert!(cat.routed_manifest.draft_fitq2_abi.is_paired());
+        assert_ne!(
+            cat.routed_manifest.decoder_tiers(),
+            cat.routed_manifest.draft_decoder_tiers()
+        );
+        let input = PlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
+        let moe_layers = cfg.moe_blocks().len();
+
+        let build_bank = |with_a8_decode: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let manifest = write_synthetic_nemochonk_fitq2_program_bank(
+                dir.path(),
+                &cfg,
+                &cat,
+                &Fitq2BankFixtureOpts {
+                    rtx_worlds: vec![1, 2],
+                    spark_worlds: vec![],
+                    include_mtp: true,
+                    ..Default::default()
+                },
+            );
+            if with_a8_decode {
+                add_synthetic_nemochonk_fitq2_a8_decode_exports(
+                    dir.path(),
+                    &cfg,
+                    &cat,
+                    &[1, 2],
+                    true,
+                );
+            }
+            (dir, manifest)
+        };
+        let verify_bank = |manifest: &Path, rtx_gpus: usize, fitq_decode: fitq_decode::Request| {
+            verify_fitq2_program_bank(
+                &cfg,
+                &cat,
+                &Fitq2ProgramBankRequest {
+                    manifest_path: manifest,
+                    rtx_gpus,
+                    sparks: 0,
+                    onboard_layers: moe_layers,
+                    mtp: true,
+                    decode_rows: 64,
+                    prefill_rows: 4096,
+                    prefill_waves: 1,
+                    fitq_prefill: fitq_prefill::Request::Auto,
+                    fitq_decode,
+                },
+            )
+        };
+        let make_plan_opts = |rtx: usize, sparks: usize, manifest: PathBuf, decode: fitq_decode::Request| {
+            let mut opts = plan_options(rtx, sparks, 16, 64);
+            opts.vision = MediaMode::Off;
+            opts.fitq_decode = decode;
+            let layout = opts.layout.as_mut().unwrap();
+            layout.spark_rank_bytes = vec![115u64 << 30; sparks];
+            layout.native_mtp_layers = 3;
+            layout.decode_graphs = false;
+            layout.host_cache_bytes = Some(0);
+            layout.workspace_manifest = Some(manifest);
+            layout.fitq_decode = decode;
+            opts
+        };
+
+        let trunk_pkg = Exl3Codebook::FitqF32.package_name(
+            "nemochonk_nano",
+            cat.routed_manifest.decoder_tiers(),
+        );
+        let mtp_pkg = Exl3Codebook::FitqF32.package_name(
+            "nemochonk_nano",
+            cat.routed_manifest.draft_decoder_tiers(),
+        );
+
+        // 1. Complete rtx:int8 bank passes verify_fitq2_program_bank AND full plan() on 1x & 2x RTX.
+        let (complete_dir, complete_manifest) = build_bank(true);
+        for rtx in [1usize, 2] {
+            let report = verify_bank(&complete_manifest, rtx, rtx_int8)
+                .unwrap_or_else(|e| panic!("rtx={rtx} complete int8 bank failed: {e:#}"));
+            assert!(report.rtx_routed_manifests_verified > 0);
+            assert!(report.mtp_routed_manifests_verified > 0);
+
+            let plan_exact = input
+                .plan(&make_plan_opts(rtx, 0, complete_manifest.clone(), fitq_decode::Request::EXACT))
+                .unwrap();
+            assert!(plan_exact.executable(), "rtx={rtx} exact hints={:?}", plan_exact.hints);
+            let plan_int8 = input
+                .plan(&make_plan_opts(rtx, 0, complete_manifest.clone(), rtx_int8))
+                .unwrap();
+            assert!(plan_int8.executable(), "rtx={rtx} rtx:int8 hints={:?}", plan_int8.hints);
+            // Full plan() must also size the MTP scratch from m64-a8-decode (strictly < exact m80).
+            let mtp_scratch = |plan: &cuteafd_loader_plan::plan::PlanReport| -> u64 {
+                plan.memory_layout
+                    .as_ref()
+                    .unwrap()
+                    .devices
+                    .iter()
+                    .flat_map(|d| &d.items)
+                    .find(|a| a.group == "MTP routed expert scratch")
+                    .expect("MTP routed expert scratch item")
+                    .bytes
+            };
+            assert!(
+                mtp_scratch(&plan_int8) < mtp_scratch(&plan_exact),
+                "rtx={rtx}: full plan() under rtx:int8 must shrink MTP scratch (int8={} vs exact={})",
+                mtp_scratch(&plan_int8),
+                mtp_scratch(&plan_exact),
+            );
+        }
+        // Removing 16-bit m1/m16/m80/m128 while keeping m{1,16,64}-a8-decode + prefill exports
+        // must still pass rtx:int8 (proving neither bank verification nor plan() reads 16-bit decode).
+        for rel_pkg in [&trunk_pkg, &mtp_pkg] {
+            for cap in [1u32, 16, 80, 128] {
+                let d = complete_dir.path().join("share/exl3").join(rel_pkg).join(format!("rtx-tp1/m{cap}"));
+                if d.is_dir() {
+                    std::fs::remove_dir_all(&d).unwrap();
+                }
+            }
+        }
+        verify_bank(&complete_manifest, 1, rtx_int8)
+            .expect("rtx:int8 bank without 16-bit decode exports must still verify");
+        assert!(
+            verify_bank(&complete_manifest, 1, fitq_decode::Request::EXACT).is_err(),
+            "exact must fail when 16-bit decode exports are removed"
+        );
+        let plan_int8_only = input
+            .plan(&make_plan_opts(1, 0, complete_manifest.clone(), rtx_int8))
+            .unwrap();
+        assert!(plan_int8_only.executable(), "hints={:?}", plan_int8_only.hints);
+
+        // 2. Missing m16-a8-decode (with complete 16-bit exports still present) MUST fail BOTH
+        //    verify_fitq2_program_bank AND full plan() under rtx:int8 (for trunk and MTP alike).
+        for (label, rel_path) in [
+            ("trunk missing m16-a8-decode", format!("{trunk_pkg}/rtx-tp1/m16-a8-decode")),
+            ("mtp missing m16-a8-decode", format!("{mtp_pkg}/rtx-tp1/m16-a8-decode")),
+        ] {
+            let (dir, manifest) = build_bank(true);
+            std::fs::remove_dir_all(dir.path().join("share/exl3").join(&rel_path)).unwrap();
+            verify_bank(&manifest, 1, fitq_decode::Request::EXACT)
+                .unwrap_or_else(|e| panic!("{label}: exact must still pass: {e:#}"));
+            let err = verify_bank(&manifest, 1, rtx_int8)
+                .expect_err(&format!("{label}: rtx:int8 must fail when m16-a8-decode is missing"));
+            assert!(format!("{err:#}").contains("m16-a8-decode"), "{label}: {err:#}");
+            let report = input.plan(&make_plan_opts(1, 0, manifest, rtx_int8)).unwrap();
+            assert!(!report.executable(), "{label}: full plan() must fail closed");
+            assert!(
+                report.hints.iter().any(|h| h.what.contains("m16-a8-decode")),
+                "{label}: hints={:?}",
+                report.hints
+            );
+        }
+
+        // 3. 16-bit content disguised under m16-a8-decode MUST fail BOTH verify_fitq2_program_bank
+        //    AND full plan() under rtx:int8 (catches disabling is_a8_decode == expect_a8_decode).
+        for (label, pkg) in [("trunk disguised m16-a8-decode", &trunk_pkg), ("mtp disguised m16-a8-decode", &mtp_pkg)] {
+            let (dir, manifest) = build_bank(true);
+            let layout_dir = dir.path().join("share/exl3").join(pkg).join("rtx-tp1");
+            std::fs::copy(
+                layout_dir.join("m16/v41_exl3.json"),
+                layout_dir.join("m16-a8-decode/v41_exl3.json"),
+            )
+            .unwrap();
+            let err = verify_bank(&manifest, 1, rtx_int8)
+                .expect_err(&format!("{label}: disguised 16-bit manifest must fail closed"));
+            assert!(
+                format!("{err:#}").contains("is not an int8 decode program"),
+                "{label}: {err:#}"
+            );
+            let report = input.plan(&make_plan_opts(1, 0, manifest, rtx_int8)).unwrap();
+            assert!(!report.executable(), "{label}: full plan() must reject disguised 16-bit manifest");
+            assert!(
+                report.hints.iter().any(|h| h.what.contains("is not an int8 decode program")),
+                "{label}: hints={:?}",
+                report.hints
+            );
+        }
+
+        // 4. Reverse check: a8_decode content disguised under 16-bit m16 fails exact verification.
+        {
+            let (dir, manifest) = build_bank(true);
+            let layout_dir = dir.path().join("share/exl3").join(&trunk_pkg).join("rtx-tp1");
+            std::fs::copy(
+                layout_dir.join("m16-a8-decode/v41_exl3.json"),
+                layout_dir.join("m16/v41_exl3.json"),
+            )
+            .unwrap();
+            let err = verify_bank(&manifest, 1, fitq_decode::Request::EXACT)
+                .expect_err("a8-decode disguised under exact m16 must fail closed");
+            assert!(
+                format!("{err:#}").contains("is an int8 decode program"),
+                "unexpected error: {err:#}"
+            );
+        }
+
+        // 5. A 16-bit-only bank (no a8-decode exports at all) passes exact plan() and fails rtx:int8 plan().
+        let (_exact_dir, exact_manifest) = build_bank(false);
+        assert!(input
+            .plan(&make_plan_opts(1, 0, exact_manifest.clone(), fitq_decode::Request::EXACT))
+            .unwrap()
+            .executable());
+        let refused_no_a8 = input
+            .plan(&make_plan_opts(1, 0, exact_manifest, rtx_int8))
+            .unwrap();
+        assert!(!refused_no_a8.executable());
+        assert!(
+            refused_no_a8.hints.iter().any(|h| h.what.contains("a8-decode")),
+            "hints={:?}",
+            refused_no_a8.hints
+        );
+    }
+
+    /// Part 3 (`51d2f7970b72`) interaction: a checkpoint with a paired trunk and a 3-code slot
+    /// MTP drafter must refuse `EXL3_DECODE=rtx:int8` cleanly whenever the MTP drafter is enabled,
+    /// while still permitting `EXL3_DECODE=exact` (with MTP) and `EXL3_DECODE=rtx:int8` when MTP
+    /// is disabled (`native_mtp_layers = 0` / `req.mtp = false`).
+    #[test]
+    fn nemochonk_fitq2_int8_refuses_paired_trunk_with_slot_mtp_drafter() {
+        use crate::families::nemochonk::fitq2::{
+            verify_fitq2_program_bank, Fitq2ProgramBankRequest,
+        };
+        use cuteafd_loader_placement::{
+            formats::fitq2::Fitq2RoutedAbi,
+            plan::{fitq_decode, fitq_prefill},
+        };
+
+        let rtx_int8: fitq_decode::Request = "rtx:int8".parse().unwrap();
+        let snap_dir = tempfile::tempdir().unwrap();
+        let base = NemoChonkConfig::from_params(&nano_params_json()).unwrap();
+        let cfg = write_fitq2(
+            snap_dir.path(),
+            &nano_params_json(),
+            &Fitq2FixtureOpts {
+                core_code: "fq6",
+                routed_codes: vec!["fq2p5", "fq3p5"],
+                layer_routed_codes: vec![(base.n_layers, vec!["fq1p25", "fq1p75", "fq2"])],
+                include_mtp: true,
+                ..Default::default()
+            },
+        );
+        let view = CheckpointView::select(snap_dir.path(), CoreView::Original).unwrap();
+        let cat = Fitq2Catalog::open(&cfg, &view, 1).unwrap();
+        assert_eq!(cat.routed.abi(), Fitq2RoutedAbi::Paired);
+        assert_eq!(cat.routed_manifest.draft_fitq2_abi, Fitq2RoutedAbi::Slots);
+        let input = PlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
+
+        let bank_dir = tempfile::tempdir().unwrap();
+        let manifest = write_synthetic_nemochonk_fitq2_program_bank(
+            bank_dir.path(),
+            &cfg,
+            &cat,
+            &Fitq2BankFixtureOpts {
+                rtx_worlds: vec![1],
+                spark_worlds: vec![],
+                include_mtp: true,
+                ..Default::default()
+            },
+        );
+        add_synthetic_nemochonk_fitq2_a8_decode_exports(bank_dir.path(), &cfg, &cat, &[1], true);
+
+        let moe_layers = cfg.moe_blocks().len();
+        let make_req = |mtp: bool, fitq_decode: fitq_decode::Request| Fitq2ProgramBankRequest {
+            manifest_path: &manifest,
+            rtx_gpus: 1,
+            sparks: 0,
+            onboard_layers: moe_layers,
+            mtp,
+            decode_rows: 64,
+            prefill_rows: 4096,
+            prefill_waves: 1,
+            fitq_prefill: fitq_prefill::Request::Auto,
+            fitq_decode,
+        };
+        let make_plan_opts = |mtp_layers: usize, decode: fitq_decode::Request| {
+            let mut opts = plan_options(1, 0, 16, 64);
+            opts.vision = MediaMode::Off;
+            opts.fitq_decode = decode;
+            let layout = opts.layout.as_mut().unwrap();
+            layout.native_mtp_layers = mtp_layers;
+            layout.decode_graphs = false;
+            layout.host_cache_bytes = Some(0);
+            layout.workspace_manifest = Some(manifest.clone());
+            layout.fitq_decode = decode;
+            opts
+        };
+
+        // 1. Active slot MTP drafter + rtx:int8 MUST fail closed in both verify_fitq2_program_bank and plan().
+        let bank_err = verify_fitq2_program_bank(&cfg, &cat, &make_req(true, rtx_int8))
+            .expect_err("paired trunk + slot MTP drafter must refuse rtx:int8");
+        assert!(
+            format!("{bank_err:#}").contains("slot-package"),
+            "unexpected bank refusal: {bank_err:#}"
+        );
+        let plan_refused = input.plan(&make_plan_opts(3, rtx_int8)).unwrap();
+        assert!(!plan_refused.executable());
+        assert!(
+            plan_refused.hints.iter().any(|h| h.what.contains("slot-package")),
+            "hints={:?}",
+            plan_refused.hints
+        );
+
+        // 2. Same checkpoint under exact with MTP active succeeds.
+        verify_fitq2_program_bank(&cfg, &cat, &make_req(true, fitq_decode::Request::EXACT))
+            .expect("paired trunk + slot MTP drafter under exact must verify");
+        let plan_exact = input.plan(&make_plan_opts(3, fitq_decode::Request::EXACT)).unwrap();
+        assert!(plan_exact.executable(), "hints={:?}", plan_exact.hints);
+
+        // 3. Same checkpoint under rtx:int8 with MTP disabled succeeds (trunk is paired).
+        verify_fitq2_program_bank(&cfg, &cat, &make_req(false, rtx_int8))
+            .expect("paired trunk with slot MTP disabled must verify under rtx:int8");
+        let plan_no_mtp = input.plan(&make_plan_opts(0, rtx_int8)).unwrap();
+        assert!(plan_no_mtp.executable(), "hints={:?}", plan_no_mtp.hints);
     }
 }

@@ -33,8 +33,12 @@ pub(super) fn check(args: &EngineArgs, opened: &Opened, max_rows: usize) -> Resu
         max_rows,
         free.saturating_sub(4 << 30),
         stream.raw,
-        // Decode-width rows only: every capacity here is an A16 export.
-        crate::shared::experts::exl3::execution::Exl3Prefill::A16,
+        // Decode-width rows only: prefill is always A16; opt-in `EXL3_DECODE=rtx:int8` checks `m*-a8-decode`.
+        cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms {
+            prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact,
+            decode: args.fitq_decode.routed,
+            c6_decode: false,
+        },
     )?
     .context("no local expert package for this checkpoint")?;
     let (hidden, topk, count) = (shape.hidden, shape.topk, shape.experts);

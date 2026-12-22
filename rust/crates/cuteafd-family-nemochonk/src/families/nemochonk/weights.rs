@@ -2472,6 +2472,7 @@ mod tests {
             rtx_expert_workspace: None,
             mtp_expert_workspace: None,
             fitq_prefill: fitq_prefill::Request::Auto,
+            fitq_decode: Default::default(),
             trellis_scratch: None,
             head_trellis_scratch: None,
             mtp_trellis_scratch: None,

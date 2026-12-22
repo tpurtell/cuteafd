@@ -490,6 +490,74 @@ mod tests {
         Ok(())
     }
 
+    /// GLM 5.3 Flash (`GlmFlashK64`) and NemoChonk Nano/Flash (`NemoChonk`) INT8 decode replace
+    /// the 16-bit decode ladder with `m{1,16,64}-a8-decode`: `ExpertReductionPlan::execution_index`
+    /// selects decode steps up to 64 by live rows (so 2..=16 rows run `m16-a8-decode`), while
+    /// `RoutedPrograms::required_capacity` keeps capacity-lookup callers (`group_rows`) consistent
+    /// with the INT8 decode ladder where `m80` is absent.
+    #[test]
+    fn int8_decode_covers_glmf_and_nemochonk_geometries_and_glmf_m16_dispatch() -> Result<()> {
+        use crate::shared::experts::exl3::execution::Exl3ReductionPlan;
+        let order = ExpertTileOrder::InputMajor;
+        let int8 = RoutedPrograms { decode: Policy::Int8, ..Policy::Exact.into() };
+        for (geom, tp, bits) in [
+            (ExpertGeometry::GLM5_FLASH, 1, [FITQ_FQ2, FITQ_FQ3]),
+            (ExpertGeometry::GLM5_FLASH, 2, [FITQ_FQ2, FITQ_FQ3]),
+            (ExpertGeometry::NEMOCHONK_NANO, 1, [FITQ_Q3K2P5, FITQ_Q2K3P5]),
+            (ExpertGeometry::NEMOCHONK_NANO, 2, [FITQ_Q3K2P5, FITQ_Q2K3P5]),
+            (ExpertGeometry::NEMOCHONK_FLASH, 1, [FITQ_Q3K2P5, FITQ_Q2K3P5]),
+            (ExpertGeometry::NEMOCHONK_FLASH, 2, [FITQ_Q3K2P5, FITQ_Q2K3P5]),
+        ] {
+            let tmp = tempfile::tempdir()?;
+            write_rtx_package(tmp.path(), geom, tp, bits, order, [12, 0], "fp32", false)?;
+            assert!(fitq2_rtx_workspace_requests(geom, tmp.path(), tp, 1024, int8, order).is_err());
+            let base: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(tmp.path().join("m1/v41_exl3.json"))?)?;
+            for cap in [1u64, 16, 64] {
+                let mut doc = base.clone();
+                doc["capacity"] = cap.into();
+                for name in ["fc2", "output"] {
+                    doc["buffers"][name]["bytes"] =
+                        (base["buffers"][name]["bytes"].as_u64().unwrap() * cap).into();
+                }
+                doc["activations"] = "a8".into();
+                doc["a8_decode"] = true.into();
+                doc.as_object_mut().unwrap().remove("route_block");
+                let dir = tmp.path().join(format!("m{cap}-a8-decode"));
+                std::fs::create_dir_all(&dir)?;
+                std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec(&doc)?)?;
+            }
+            let exact_64 = fitq2_rtx_workspace_requests(geom, tmp.path(), tp, 64, Policy::Exact, order)?;
+            let int8_64 = fitq2_rtx_workspace_requests(geom, tmp.path(), tp, 64, int8, order)?;
+            assert_eq!(int8_64[1], exact_64[1]);
+            assert!(int8_64[0] < exact_64[0], "{geom:?} tp{tp}: m64 < m80");
+
+            let exact_1024 = fitq2_rtx_workspace_requests(geom, tmp.path(), tp, 1024, Policy::Exact, order)?;
+            let int8_1024 = fitq2_rtx_workspace_requests(geom, tmp.path(), tp, 1024, int8, order)?;
+            assert_eq!(int8_1024[1], exact_1024[1]);
+            assert!(int8_1024[0] <= exact_1024[0], "{geom:?} tp{tp}: a8 decode <= a16 decode");
+
+            let ladder = Exl3RowPolicy::for_geometry(geom);
+            let capacities = int8.capacities(ladder, 1024)?;
+            assert_eq!(capacities, [1, 16, 64, 256, 1024], "{geom:?}");
+            let plan = Exl3ReductionPlan::new(
+                &capacities.iter().map(|&c| tmp.path().join(int8.export(c))).collect::<Vec<_>>(),
+            )?;
+            for (rows, expected_cap) in [(1, 1), (2, 16), (8, 16), (16, 16), (17, 64), (64, 64), (65, 256), (257, 1024)] {
+                let required = int8.required_capacity(ladder, rows);
+                assert_eq!(required, rows, "{geom:?} rows={rows}");
+                let index = RtxSelectionPolicy::Int8Decode.execution_index(
+                    rows,
+                    required,
+                    capacities.iter().map(|&c| c as usize),
+                    || plan.execution_index(rows, required, capacities.iter().map(|&c| c as usize)),
+                )?;
+                assert_eq!(capacities[index], expected_cap, "{geom:?} tp{tp} rows={rows}");
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn fitq2_rtx_workspace_validates_qwen4_nemochonk_glmf_and_rejects_mismatches() -> Result<()> {
         for (geom, tp, bits, order, with_a8) in [

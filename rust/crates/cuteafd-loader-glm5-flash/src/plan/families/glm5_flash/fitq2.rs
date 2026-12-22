@@ -628,6 +628,42 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
     );
 
     let order = ExpertTileOrder::InputMajor;
+    let decode = ctx
+        .options
+        .layout
+        .as_ref()
+        .map_or(ctx.options.fitq_decode, |l| l.fitq_decode);
+    if decode.int8() {
+        decode.check_checkpoint(
+            ctx.view.snapshot(),
+            "glm5_flash",
+            Some(cuteafd_loader_io::Exl3Codebook::FitqF32),
+        )?;
+        let decode_rows = match ctx.options.layout.as_ref() {
+            Some(l) => usize::try_from(l.decode_rows.max(1))?,
+            None => usize::try_from(
+                ctx.options
+                    .decode_rows
+                    .unwrap_or(crate::serving_capacity::GLMF_DECODE_ROWS as u32)
+                    .max(1),
+            )?,
+        };
+        decode.check_shape(decode_rows, ctx.options.placement.spark_ranks() > 0)?;
+        ctx.view
+            .fitq2()
+            .context("GLM Flash FITQ 2.0 manifest missing")?
+            .a8
+            .require_a8()?;
+        for codes in inv.routed_codes.values() {
+            decode.check_tiers(codes)?;
+        }
+        ensure!(
+            inv.routed_abi.is_paired(),
+            "GLM Flash FITQ 2.0 {}={decode} refused: slot-package INT8 decode is not supported; set {}=exact",
+            cuteafd_loader_placement::plan::fitq_decode::KEY,
+            cuteafd_loader_placement::plan::fitq_decode::KEY,
+        );
+    }
     let prefill = ctx
         .options
         .layout

@@ -332,6 +332,7 @@ fn settings(
         rtx_expert_workspace,
         mtp_expert_workspace,
         fitq_prefill: resolved.fitq_prefill,
+        fitq_decode: resolved.fitq_decode,
         trellis_scratch: trellis_plans
             .as_ref()
             .map(|plans| plans.iter().map(|t| t.body).collect()),
@@ -680,6 +681,117 @@ fn resolve_fitq2_spark_exl3_workspaces(
     )
 }
 
+struct Fitq2RoutedStartupPlan {
+    programs: cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms,
+    selection: RtxSelectionPolicy,
+    trunk: Option<(
+        cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+        cuteafd_loader_placement::formats::fitq2::RtxWorkspace,
+        workspace::RtxExpertWorkspace,
+    )>,
+    mtp: Option<(
+        cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+        cuteafd_loader_placement::formats::fitq2::RtxWorkspace,
+        workspace::RtxExpertWorkspace,
+    )>,
+}
+
+fn rtx_routed_decode_wiring(
+    resolved: &Resolved,
+) -> (
+    cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms,
+    RtxSelectionPolicy,
+) {
+    let programs = cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms {
+        prefill: resolved.routed_prefill,
+        decode: resolved.fitq_decode.routed,
+        c6_decode: false,
+    };
+    let selection = if programs.decode == cuteafd_loader_placement::plan::fitq_prefill::Policy::Int8
+    {
+        RtxSelectionPolicy::Int8Decode
+    } else {
+        RtxSelectionPolicy::CanonicalDecode
+    };
+    (programs, selection)
+}
+
+fn plan_fitq2_routed_startup(
+    resolved: &Resolved,
+    geom: ExpertGeometry,
+    ranks: usize,
+    trunk_pkg: Option<&std::path::Path>,
+    max_expert_rows: usize,
+    mtp_pkg: Option<&std::path::Path>,
+) -> Result<Fitq2RoutedStartupPlan> {
+    let charge_fitq2 = |[scratch, output]: [usize; 2]| -> Result<workspace::RtxExpertWorkspace> {
+        Ok(workspace::RtxExpertWorkspace {
+            scratch: u64::try_from(scratch)?,
+            output: u64::try_from(output)?,
+        })
+    };
+    let (programs, selection) = rtx_routed_decode_wiring(resolved);
+    let trunk = if let Some(pkg) = trunk_pkg {
+        let tile_order =
+            fitq2::fitq2_package_tile_order_for(pkg, geom, max_expert_rows, programs)?;
+        let workspace = RoutedExperts::plan_trunk_fitq2_workspace(
+            pkg,
+            geom,
+            ranks,
+            max_expert_rows,
+            programs,
+            tile_order,
+        )?;
+        let charged = charge_fitq2(workspace.requests)?;
+        Some((tile_order, workspace, charged))
+    } else {
+        None
+    };
+    let mtp = if let Some(pkg) = mtp_pkg {
+        let tile_order =
+            fitq2::fitq2_package_tile_order_for(pkg, geom, resolved.decode_rows, programs)?;
+        let workspace = MtpExpertsBackend::plan_fitq2_workspace(
+            pkg,
+            geom,
+            resolved.decode_rows,
+            programs,
+            tile_order,
+        )?;
+        let charged = charge_fitq2(workspace.requests)?;
+        Some((tile_order, workspace, charged))
+    } else {
+        None
+    };
+    Ok(Fitq2RoutedStartupPlan {
+        programs,
+        selection,
+        trunk,
+        mtp,
+    })
+}
+
+fn fitq2_program_bank_request<'a>(
+    manifest_path: &'a std::path::Path,
+    ranks: usize,
+    sparks: usize,
+    onboard_layers: usize,
+    drafting: bool,
+    resolved: &Resolved,
+) -> cuteafd_loader_nemochonk::families::nemochonk::fitq2::Fitq2ProgramBankRequest<'a> {
+    cuteafd_loader_nemochonk::families::nemochonk::fitq2::Fitq2ProgramBankRequest {
+        manifest_path,
+        rtx_gpus: ranks,
+        sparks,
+        onboard_layers,
+        mtp: drafting,
+        decode_rows: resolved.decode_rows,
+        prefill_rows: resolved.prefill.unit_rows,
+        prefill_waves: resolved.prefill.waves,
+        fitq_prefill: resolved.fitq_prefill,
+        fitq_decode: resolved.fitq_decode,
+    }
+}
+
 pub(super) fn with_runtime<T>(
     request: Request<'_>,
     run: impl for<'r, 'a> FnOnce(Runtime<'r, 'a>) -> Result<T>,
@@ -934,12 +1046,22 @@ pub(super) fn with_runtime<T>(
         None
     };
 
-    let charge_fitq2 = |[scratch, output]: [usize; 2]| -> Result<workspace::RtxExpertWorkspace> {
-        Ok(workspace::RtxExpertWorkspace {
-            scratch: u64::try_from(scratch)?,
-            output: u64::try_from(output)?,
-        })
+    let mut fitq2_startup = if fitq2_catalog.is_some() {
+        Some(plan_fitq2_routed_startup(
+            &resolved,
+            geom,
+            ranks,
+            onboard_may_run.then(|| trunk_exl3_pkg.as_deref().expect("resolved trunk exl3 package")),
+            max_expert_rows,
+            (drafting && mtp_is_exl3)
+                .then(|| mtp_exl3_pkg.as_deref().expect("resolved mtp exl3 package")),
+        )?)
+    } else {
+        None
     };
+    let rtx_selection = fitq2_startup
+        .as_ref()
+        .map_or(RtxSelectionPolicy::CanonicalDecode, |p| p.selection);
     let mut trunk_fitq2_plan = None;
     let rtx_expert_ws = if onboard_may_run {
         Some(match &routed_backend {
@@ -954,20 +1076,13 @@ pub(super) fn with_runtime<T>(
                 )?
             }
             RoutedBackend::Exl3 { .. } => {
-                let pkg = trunk_exl3_pkg.as_deref().expect("resolved trunk exl3 package");
-                if fitq2_catalog.is_some() {
-                    let tile_order = fitq2::fitq2_package_tile_order(
-                        pkg,
-                        geom,
-                        max_expert_rows,
-                        resolved.routed_prefill,
-                    )?;
-                    let workspace = RoutedExperts::plan_trunk_fitq2_workspace(
-                        pkg, geom, ranks, max_expert_rows, resolved.routed_prefill, tile_order,
-                    )?;
+                if let Some((tile_order, workspace, charged)) =
+                    fitq2_startup.as_mut().and_then(|p| p.trunk.take())
+                {
                     trunk_fitq2_plan = Some((tile_order, workspace));
-                    charge_fitq2(workspace.requests)?
+                    charged
                 } else {
+                    let pkg = trunk_exl3_pkg.as_deref().expect("resolved trunk exl3 package");
                     ensure!(
                         ranks == 1,
                         "NemoChonk legacy EXL3/FITQ RTX onboarding currently supports 1 GPU (got {ranks})"
@@ -990,20 +1105,13 @@ pub(super) fn with_runtime<T>(
     let mut mtp_fitq2_plan = None;
     let mtp_expert_ws = if drafting {
         if mtp_is_exl3 {
-            let pkg = mtp_exl3_pkg.as_deref().expect("resolved mtp exl3 package");
-            if fitq2_catalog.is_some() {
-                let tile_order = fitq2::fitq2_package_tile_order(
-                    pkg,
-                    geom,
-                    resolved.decode_rows,
-                    resolved.routed_prefill,
-                )?;
-                let workspace = MtpExpertsBackend::plan_fitq2_workspace(
-                    pkg, geom, resolved.decode_rows, resolved.routed_prefill, tile_order,
-                )?;
+            if let Some((tile_order, workspace, charged)) =
+                fitq2_startup.as_mut().and_then(|p| p.mtp.take())
+            {
                 mtp_fitq2_plan = Some((tile_order, workspace));
-                Some(charge_fitq2(workspace.requests)?)
+                Some(charged)
             } else {
+                let pkg = mtp_exl3_pkg.as_deref().expect("resolved mtp exl3 package");
                 Some(workspace::RtxExpertWorkspace {
                     scratch: MtpExpertsBackend::plan_exl3_workspace_bytes(
                         pkg,
@@ -1146,7 +1254,7 @@ pub(super) fn with_runtime<T>(
                         pkg,
                         rows,
                         geom,
-                        RtxSelectionPolicy::CanonicalDecode,
+                        rtx_selection,
                     )?);
                 } else if ranks == 2 {
                     preloaded_trunk_exl3[rank] = Some(Exl3Tp2::preload_tp2_modules(
@@ -1154,7 +1262,7 @@ pub(super) fn with_runtime<T>(
                         pkg,
                         rows,
                         geom,
-                        RtxSelectionPolicy::CanonicalDecode,
+                        rtx_selection,
                     )?);
                 }
             }
@@ -1179,7 +1287,7 @@ pub(super) fn with_runtime<T>(
                         pkg,
                         rows,
                         geom,
-                        RtxSelectionPolicy::CanonicalDecode,
+                        rtx_selection,
                     )?);
                 }
             }
@@ -1294,17 +1402,14 @@ pub(super) fn with_runtime<T>(
         (
             cfg,
             fitq2,
-            cuteafd_loader_nemochonk::families::nemochonk::fitq2::Fitq2ProgramBankRequest {
-                manifest_path: &args.manifest,
-                rtx_gpus: ranks,
-                sparks: peers.len(),
-                onboard_layers: onboard,
-                mtp: drafting,
-                decode_rows: resolved.decode_rows,
-                prefill_rows: resolved.prefill.unit_rows,
-                prefill_waves: resolved.prefill.waves,
-                fitq_prefill: resolved.fitq_prefill,
-            },
+            fitq2_program_bank_request(
+                &args.manifest,
+                ranks,
+                peers.len(),
+                onboard,
+                drafting,
+                &resolved,
+            ),
             Fitq2RoutedPlacementCheck {
                 has_legacy_expert_catalog: catalog.is_some(),
                 drafting,
@@ -1847,6 +1952,7 @@ pub(super) fn serve(
             vision: runtime.vision_placement.as_ref().is_some_and(EncoderPlacement::vision_on),
             kv: runtime.resolved.kv,
             host_prefix: runtime.adapter.shape().host_prefix_bytes > 0,
+            fitq_decode: runtime.resolved.fitq_decode,
         };
         let ready_media = ReadyMedia {
             placement: runtime.vision_placement,
@@ -2218,6 +2324,7 @@ mod tests {
             rtx_expert_workspace: None,
             mtp_expert_workspace: None,
             fitq_prefill: Default::default(),
+            fitq_decode: Default::default(),
             trellis_scratch: None,
             head_trellis_scratch: None,
             mtp_trellis_scratch: None,
@@ -2507,6 +2614,7 @@ mod tests {
             rtx_expert_workspace: None,
             mtp_expert_workspace: None,
             fitq_prefill: fitq_prefill::Request::Auto,
+            fitq_decode: Default::default(),
             trellis_scratch: None,
             head_trellis_scratch: None,
             mtp_trellis_scratch: None,
@@ -2894,6 +3002,7 @@ mod tests {
                 prefill_rows: if sparks > 0 { 2752 } else { 4096 },
                 prefill_waves: if sparks > 0 { 3 } else { 1 },
                 fitq_prefill: fitq_prefill::Request::Auto,
+                fitq_decode: Default::default(),
             };
             let report = verify_fitq2_program_bank(&cfg, &catalog, &req)?;
             assert!(report.dense_policies_verified > 0, "{label}");
@@ -3142,6 +3251,7 @@ mod tests {
             prefill_rows: 4096,
             prefill_waves: 1,
             fitq_prefill: fitq_prefill::Request::Auto,
+            fitq_decode: Default::default(),
         };
         const WRONG_HOST_ELF_MACHINE: u16 = if HOST_ELF_MACHINE == 62 { 183 } else { 62 };
         let wrong_arch_elf = synthetic_elf64_shared_object(WRONG_HOST_ELF_MACHINE);
@@ -3349,6 +3459,7 @@ mod tests {
                     prefill_rows: if sparks > 0 { 2752 } else { 4096 },
                     prefill_waves: if sparks > 0 { 3 } else { 1 },
                     fitq_prefill: fitq_prefill::Request::Auto,
+                    fitq_decode: Default::default(),
                 };
                 let placement = Fitq2RoutedPlacementCheck {
                     has_legacy_expert_catalog: false,
@@ -3439,6 +3550,7 @@ mod tests {
                 prefill_rows: 4096,
                 prefill_waves: 1,
                 fitq_prefill: fitq_prefill::Request::Auto,
+                fitq_decode: Default::default(),
             };
             let verified = verify_fitq2_program_bank(&hybrid_cfg, &hybrid_cat, &hybrid_req)?;
             assert!(verified.dense_policies_verified > 0);
@@ -3527,6 +3639,7 @@ mod tests {
                 prefill_rows: 4096,
                 prefill_waves: 1,
                 fitq_prefill: fitq_prefill::Request::Auto,
+                fitq_decode: Default::default(),
             };
             let (incomplete_res, incomplete_events) = run_with_hooks(Some((
                 &flash_hybrid_cfg,
@@ -3680,6 +3793,7 @@ mod tests {
             rtx_expert_workspace: None,
             mtp_expert_workspace: None,
             fitq_prefill: fitq_prefill::Request::Auto,
+            fitq_decode: Default::default(),
             trellis_scratch: None,
             head_trellis_scratch: None,
             mtp_trellis_scratch: None,
@@ -3842,6 +3956,7 @@ mod tests {
                 rtx_expert_workspace: None,
                 mtp_expert_workspace: None,
                 fitq_prefill: fitq_prefill::Request::Auto,
+                fitq_decode: Default::default(),
                 trellis_scratch: None,
                 head_trellis_scratch: None,
                 mtp_trellis_scratch: None,
@@ -4128,6 +4243,7 @@ mod tests {
             rtx_expert_workspace: None,
             mtp_expert_workspace: None,
             fitq_prefill: fitq_prefill::Request::Auto,
+            fitq_decode: Default::default(),
             trellis_scratch: None,
             head_trellis_scratch: None,
             mtp_trellis_scratch: None,
@@ -4491,6 +4607,7 @@ mod tests {
                 rtx_expert_workspace: None,
                 mtp_expert_workspace: None,
                 fitq_prefill: fitq_prefill::Request::Auto,
+                fitq_decode: Default::default(),
                 trellis_scratch: None,
                 head_trellis_scratch: None,
                 mtp_trellis_scratch: None,
@@ -4840,6 +4957,7 @@ mod tests {
             prefill_rows: 2752,
             prefill_waves: 3,
             fitq_prefill: fitq_prefill::Request::Exact,
+            fitq_decode: Default::default(),
         };
         let report_tp2 = gate_fitq2_native_before_mount(
             &cfg,
@@ -4879,6 +4997,7 @@ mod tests {
             rtx_expert_workspace: None,
             mtp_expert_workspace: None,
             fitq_prefill: fitq_prefill::Request::Exact,
+            fitq_decode: Default::default(),
             trellis_scratch: None,
             head_trellis_scratch: None,
             mtp_trellis_scratch: None,
@@ -4974,6 +5093,7 @@ mod tests {
             prefill_rows: 2752,
             prefill_waves: 3,
             fitq_prefill: fitq_prefill::Request::Exact,
+            fitq_decode: Default::default(),
         };
         let report_4 = gate_fitq2_native_before_mount(
             &cfg,
@@ -5323,6 +5443,7 @@ mod tests {
                 rtx_expert_workspace: None,
                 mtp_expert_workspace: None,
                 fitq_prefill: fitq_prefill::Request::Exact,
+                fitq_decode: Default::default(),
                 trellis_scratch: None,
                 head_trellis_scratch: None,
                 mtp_trellis_scratch: None,
@@ -5356,6 +5477,7 @@ mod tests {
                 prefill_rows: 2752,
                 prefill_waves: 3,
                 fitq_prefill: fitq_prefill::Request::Exact,
+                fitq_decode: Default::default(),
             };
             let gate_report = gate_fitq2_native_before_mount(
                 &cfg,
@@ -5434,6 +5556,240 @@ mod tests {
                 "world={world}: +1 B pinned workspace must fail reconciliation"
             );
         }
+        Ok(())
+    }
+
+    /// Regression test for Review #4166 `[IMPORTANT] 2`:
+    /// verifies that NemoChonk startup (`plan_fitq2_routed_startup`, `rtx_routed_decode_wiring`,
+    /// `fitq2_program_bank_request`, and `settings`) actually selects `Policy::Int8` /
+    /// `RtxSelectionPolicy::Int8Decode` and verifies `m*-a8-decode` exports when
+    /// `EXL3_DECODE=rtx:int8` is requested. Forcing `decode: Policy::Exact` at startup fails this test.
+    #[test]
+    fn fitq2_startup_rtx_int8_wiring_selects_int8_decode_and_rejects_missing_or_disguised_a8()
+        -> Result<()>
+    {
+        use super::super::options;
+        use clap::Parser;
+        use cuteafd_loader_nemochonk::families::nemochonk::fitq2::Fitq2Catalog;
+        use cuteafd_loader_nemochonk::plan::families::nemochonk::tests::{
+            add_synthetic_nemochonk_fitq2_a8_decode_exports, nano_params_json,
+            write_fitq2_nemochonk_snapshot_with_sha, write_synthetic_nemochonk_fitq2_program_bank,
+            Fitq2BankFixtureOpts, Fitq2FixtureOpts,
+        };
+        use cuteafd_loader_placement::plan::{
+            checkpoint::{CheckpointView, CoreView},
+            fitq_decode, fitq_prefill,
+        };
+        use sha2::{Digest, Sha256};
+
+        #[derive(clap::Parser)]
+        struct ServeCli {
+            #[command(flatten)]
+            args: ServeArgs,
+        }
+
+        let snap_dir = tempfile::tempdir()?;
+        let base = NemoChonkConfig::from_params(&nano_params_json())?;
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let cfg = write_fitq2_nemochonk_snapshot_with_sha(
+            snap_dir.path(),
+            &nano_params_json(),
+            &Fitq2FixtureOpts {
+                core_code: "fq6",
+                routed_codes: vec!["fq2p5", "fq3p5"],
+                layer_routed_codes: vec![(base.n_layers, vec!["fq2", "fq3"])],
+                include_mtp: true,
+                ..Default::default()
+            },
+            &sha,
+        );
+        let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+        let cat = Fitq2Catalog::open(&cfg, &view, 1)?;
+        let geom = recipe::geometry(&cfg);
+        let moe_layers = cfg.moe_blocks().len();
+
+        let bank_dir = tempfile::tempdir()?;
+        let manifest = write_synthetic_nemochonk_fitq2_program_bank(
+            bank_dir.path(),
+            &cfg,
+            &cat,
+            &Fitq2BankFixtureOpts {
+                rtx_worlds: vec![1, 2],
+                spark_worlds: vec![],
+                include_mtp: true,
+                ..Default::default()
+            },
+        );
+        add_synthetic_nemochonk_fitq2_a8_decode_exports(bank_dir.path(), &cfg, &cat, &[1, 2], true);
+
+        let parse_and_resolve = |extra: &[&str]| -> Result<(ServeArgs, Resolved)> {
+            let mut argv = vec![
+                "serve-nemochonk",
+                "--snapshot",
+                snap_dir.path().to_str().unwrap(),
+                "--native-lib",
+                "/tmp/fake.so",
+                "--host-cache-bytes",
+                "0",
+                "--vision",
+                "off",
+            ];
+            argv.extend_from_slice(extra);
+            let serve_args = ServeCli::try_parse_from(argv)?.args;
+            let resolved = options::resolve_for_checkpoint_view(
+                &serve_args.engine,
+                &cfg,
+                &view,
+                cat.has_mtp,
+                0,
+                &cat.routed_backend(),
+            )?;
+            Ok((serve_args, resolved))
+        };
+
+        let (_args_exact, resolved_exact) = parse_and_resolve(&[])?;
+        let (args_int8, resolved_int8) = parse_and_resolve(&["--exl3-decode", "rtx:int8"])?;
+        let rtx_int8: fitq_decode::Request = "rtx:int8".parse().unwrap();
+        assert_eq!(resolved_exact.fitq_decode, fitq_decode::Request::EXACT);
+        assert_eq!(resolved_int8.fitq_decode, rtx_int8);
+
+        // 1. Wiring selects Int8 + RtxSelectionPolicy::Int8Decode for rtx:int8, Exact + CanonicalDecode for exact.
+        let (exact_progs, exact_sel) = rtx_routed_decode_wiring(&resolved_exact);
+        assert_eq!(exact_progs.decode, fitq_prefill::Policy::Exact);
+        assert_eq!(exact_sel, RtxSelectionPolicy::CanonicalDecode);
+
+        let (int8_progs, int8_sel) = rtx_routed_decode_wiring(&resolved_int8);
+        assert_eq!(int8_progs.decode, fitq_prefill::Policy::Int8);
+        assert_eq!(int8_sel, RtxSelectionPolicy::Int8Decode);
+
+        let trunk_pkg = fitq2::fitq2_layout_directory(
+            &manifest,
+            None,
+            &cfg,
+            cat.routed_manifest.decoder_tiers(),
+            "rtx-tp1",
+        )?;
+        let mtp_pkg = fitq2::fitq2_layout_directory(
+            &manifest,
+            None,
+            &cfg,
+            cat.routed_manifest.draft_decoder_tiers(),
+            "rtx-tp1",
+        )?;
+
+        // 2. Startup FITQ 2.0 routed planning picks Int8 policy and m64-a8-decode workspace (< exact m80).
+        let exact_plan = plan_fitq2_routed_startup(
+            &resolved_exact,
+            geom,
+            1,
+            Some(&trunk_pkg),
+            4096,
+            Some(&mtp_pkg),
+        )?;
+        let int8_plan = plan_fitq2_routed_startup(
+            &resolved_int8,
+            geom,
+            1,
+            Some(&trunk_pkg),
+            4096,
+            Some(&mtp_pkg),
+        )?;
+        assert_eq!(int8_plan.programs.decode, fitq_prefill::Policy::Int8);
+        assert_eq!(int8_plan.selection, RtxSelectionPolicy::Int8Decode);
+        let (_, trunk_ws_int8, _) = int8_plan.trunk.expect("trunk fitq2 startup plan");
+        let (_, mtp_ws_int8, mtp_charged_int8) = int8_plan.mtp.expect("mtp fitq2 startup plan");
+        let (_, _, mtp_charged_exact) = exact_plan.mtp.expect("exact mtp startup plan");
+        assert_eq!(trunk_ws_int8.policy.decode, fitq_prefill::Policy::Int8);
+        assert_eq!(mtp_ws_int8.policy.decode, fitq_prefill::Policy::Int8);
+        assert!(
+            mtp_charged_int8.scratch < mtp_charged_exact.scratch,
+            "MTP int8 scratch {} must be < exact scratch {}",
+            mtp_charged_int8.scratch,
+            mtp_charged_exact.scratch
+        );
+
+        // 3. Startup Fitq2ProgramBankRequest carries rtx:int8 and passes gate on the complete bank.
+        let gate_req = fitq2_program_bank_request(&manifest, 1, 0, moe_layers, true, &resolved_int8);
+        assert_eq!(gate_req.fitq_decode, rtx_int8);
+        let placement = Fitq2RoutedPlacementCheck {
+            has_legacy_expert_catalog: false,
+            drafting: true,
+            mtp_is_exl3: true,
+        };
+        gate_fitq2_native_before_mount(&cfg, &cat, &gate_req, placement)?;
+
+        // 4. Settings propagation carries rtx:int8.
+        let s = settings(
+            &args_int8,
+            &cfg,
+            &resolved_int8,
+            cache::PrefixBudget {
+                marks: 0,
+                host_prefix: None,
+            },
+            128u64 << 30,
+            None,
+            Some(mtp_charged_int8),
+            None,
+            None,
+        );
+        assert_eq!(s.fitq_decode, rtx_int8);
+
+        // 5. Removing m16-a8-decode (while keeping 16-bit m16/m80 intact) fails BOTH startup
+        //    routed workspace planning AND the pre-mount bank gate under rtx:int8, while exact passes.
+        let trunk_m16_a8 = trunk_pkg.join("m16-a8-decode");
+        let backup_m16_a8 = bank_dir.path().join("m16-a8-decode.bak");
+        std::fs::rename(&trunk_m16_a8, &backup_m16_a8)?;
+        assert!(
+            plan_fitq2_routed_startup(
+                &resolved_int8,
+                geom,
+                1,
+                Some(&trunk_pkg),
+                4096,
+                Some(&mtp_pkg),
+            )
+            .is_err(),
+            "startup routed planning under rtx:int8 must fail when m16-a8-decode is missing"
+        );
+        assert!(
+            gate_fitq2_native_before_mount(&cfg, &cat, &gate_req, placement).is_err(),
+            "pre-mount bank gate under rtx:int8 must fail when m16-a8-decode is missing"
+        );
+        // Exact startup planning still succeeds on the same directory.
+        plan_fitq2_routed_startup(
+            &resolved_exact,
+            geom,
+            1,
+            Some(&trunk_pkg),
+            4096,
+            Some(&mtp_pkg),
+        )?;
+        std::fs::rename(&backup_m16_a8, &trunk_m16_a8)?;
+
+        // 6. Disguising 16-bit m16/v41_exl3.json under m16-a8-decode fails BOTH startup planning and bank gate.
+        std::fs::copy(
+            trunk_pkg.join("m16/v41_exl3.json"),
+            trunk_m16_a8.join("v41_exl3.json"),
+        )?;
+        assert!(
+            plan_fitq2_routed_startup(
+                &resolved_int8,
+                geom,
+                1,
+                Some(&trunk_pkg),
+                4096,
+                Some(&mtp_pkg),
+            )
+            .is_err(),
+            "startup routed planning under rtx:int8 must reject 16-bit manifest under m16-a8-decode"
+        );
+        let gate_err = gate_fitq2_native_before_mount(&cfg, &cat, &gate_req, placement)
+            .expect_err("bank gate under rtx:int8 must reject disguised 16-bit m16-a8-decode");
+        assert!(
+            format!("{gate_err:#}").contains("is not an int8 decode program"),
+            "unexpected gate error: {gate_err:#}"
+        );
         Ok(())
     }
 }

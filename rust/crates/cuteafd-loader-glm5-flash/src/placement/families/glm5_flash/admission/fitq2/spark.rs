@@ -219,7 +219,7 @@ pub fn admit_workers<'a, T>(
         "incomplete FITQ Spark workspace inventory"
     );
     let caps = process.spark_rank_caps[..world].to_vec();
-    let (_, inventory) = routed_slices(view, world, true, rtx.policy.routed())?;
+    let (_, inventory) = routed_slices(view, world, true, rtx.policy.prefill.routed())?;
     let n = working.spark_layers.len();
     let mut candidates = BTreeMap::new();
     if input.onboard == Onboard::Auto {
@@ -232,7 +232,7 @@ pub fn admit_workers<'a, T>(
             world,
             rank,
             true,
-            rtx.policy.routed(),
+            rtx.policy.prefill.routed(),
             ExpertTileOrder::InputMajor,
         )?;
         let layers = routed_layers(input.cfg, &routed, &inventory)?
