@@ -6081,7 +6081,7 @@ mod replay_mode_tests {
         let drafter = device.run(|| {
             DflashDrafter::load_with(
                 &library, &programs, TargetProjection::Native, &snap_dir, st_bytes,
-                stream.raw, seq_count, seq_count, mask_row, true,
+                stream.raw, seq_count, seq_count, mask_row.clone(), true,
                 GlmDraftRepresentation::Bf16Only, fp8_linear::Fp8Scales::Amax,
                 fp8_linear::Fp8Rows::W8a16, cuteafd_core::WindowedPlaneKvLayout::Bf16,
                 |id, _name, bytes| Allocation::new(Device { library: &library, id }, bytes, crate::shared::memory::TEST),
@@ -6157,7 +6157,8 @@ mod replay_mode_tests {
 
         // 2. Error-path safety: when `TargetHead::Launch` fails AFTER `stage_packed_offsets` armed
         //    `LandingDmaGuard`, Drop must synchronize `self.stream` ('S') before returning Err,
-        //    and a subsequent healthy call with different anchors & depths must stay bit-identical.
+        //    leave `head.landing` intact (no early overwrite), and keep a subsequent healthy call
+        //    with different anchors & depths bit-identical.
         let before_err = fixture.events()?.len();
         let err = device
             .run(|| drafter.draft_raw_table_depths(&seqs_b, &[2; 8], embed_table.buffer, make_head(true)))
@@ -6173,6 +6174,17 @@ mod replay_mode_tests {
             after_g[q_err + 1..].contains('s') || after_g[q_err + 1..].contains('S'),
             "LandingDmaGuard must synchronize stream on mid-step error after staging landing H2D: {after_g}"
         );
+        {
+            let expected_err_offsets: [u32; 9] = [0, 2, 4, 6, 8, 10, 12, 14, 16];
+            let expected_err_bytes = bytes_of(&expected_err_offsets);
+            let slot = drafter.workspace.borrow();
+            let head = slot.as_ref().unwrap().head()?;
+            assert_eq!(
+                &head.landing.bytes()[..expected_err_bytes.len()],
+                expected_err_bytes,
+                "head.landing must retain packed offsets untouched through mid-step error drain"
+            );
+        }
         fixture.quiet_events(&library, true)?;
 
         let depths_b = [1, 6, 2, 7, 3, 5, 2, 4];
@@ -6192,46 +6204,189 @@ mod replay_mode_tests {
             );
         }
 
-        // 3. Direct fail-closed capacity bounds on `stage_packed_offsets`.
+        // 3. Deferred-copy fixture (`immediate_copies == 0`): async H2D reads `head.landing` only
+        //    at `cuda_stream_synchronize` / `cuda_event_synchronize`, so any host overwrite of
+        //    `head.landing` before `LandingDmaGuard` drop or `round.wait` visibly corrupts
+        //    `head.ids` and fails this test.
         {
-            let mut slot = drafter.workspace.borrow_mut();
-            let head = slot.as_mut().unwrap().head_mut()?;
-            let mut guard = LandingDmaGuard::new(&library, stream.raw);
-
-            assert!(stage_packed_offsets(&library, head, &[], stream.raw, &mut guard).is_err());
-            assert!(!guard.armed, "empty offsets failure must not arm LandingDmaGuard");
-
-            let too_many_ids = vec![0u32; head.ids.buffer.bytes / 4 + 1];
-            let err_ids = stage_packed_offsets(&library, head, &too_many_ids, stream.raw, &mut guard)
-                .unwrap_err()
-                .to_string();
-            assert!(err_ids.contains("exceed ids buffer"), "{err_ids}");
-            assert!(!guard.armed, "ids overflow failure must not arm LandingDmaGuard");
-
-            // Shrink `head.landing` view temporarily via a standalone minimal HeadWorkspace check
-            // by testing a landing smaller than ids (e.g. 8 bytes vs 16 bytes ids).
-            let tiny_landing = crate::shared::memory::HostAllocation::new(
-                &library, 8, crate::shared::memory::TEST,
-            )?;
-            let old_landing = std::mem::replace(&mut head.landing, tiny_landing);
-            let err_landing = stage_packed_offsets(&library, head, &[0, 1, 2], stream.raw, &mut guard)
-                .unwrap_err()
-                .to_string();
-            assert!(err_landing.contains("exceed pinned landing buffer"), "{err_landing}");
-            assert!(!guard.armed, "landing overflow failure must not arm LandingDmaGuard");
-            // Exact boundary (8 bytes == 2 u32s) succeeds and copies exact LE bytes to `head.ids`.
-            stage_packed_offsets(&library, head, &[0, 7], stream.raw, &mut guard)?;
-            assert!(guard.armed);
-            let mut readback = [0u8; 8];
-            device.run(|| {
-                library.copy_d2h_quiescent(
-                    &mut readback,
-                    CuteafdDeviceBuffer { bytes: 8, ..head.ids.buffer },
+            let def_fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+            let def_lib = def_fixture.load()?;
+            def_fixture.execute_bf16_linear(&def_lib)?;
+            def_fixture.quiet_events(&def_lib, true)?;
+            def_fixture.configure_memory(&def_lib, 0, 16usize << 30)?;
+            def_fixture.register_programs(&def_lib, manifest["programs"].as_array().unwrap())?;
+            let def_programs = def_lib.programs()?.with_manifest(&manifest_path)?;
+            let def_device = Device { library: &def_lib, id: 0 };
+            let def_stream = Stream::new(def_device)?;
+            let def_drafter = def_device.run(|| {
+                DflashDrafter::load_with(
+                    &def_lib, &def_programs, TargetProjection::Native, &snap_dir,
+                    std::fs::read(&st_path)?, def_stream.raw, seq_count, seq_count,
+                    mask_row.clone(), true, GlmDraftRepresentation::Bf16Only,
+                    fp8_linear::Fp8Scales::Amax, fp8_linear::Fp8Rows::W8a16,
+                    cuteafd_core::WindowedPlaneKvLayout::Bf16,
+                    |id, _name, bytes| Allocation::new(Device { library: &def_lib, id }, bytes, crate::shared::memory::TEST),
                 )
             })?;
-            assert_eq!(readback, bytes_of(&[0u32, 7u32]));
-            guard.disarm();
-            head.landing = old_landing;
+            let def_ws = def_device.run(|| def_drafter.workspace(seq_count))?;
+            *def_drafter.workspace.borrow_mut() = Some(def_ws);
+
+            // 3a. Fail-closed bounds + deferred-copy `LandingDmaGuard` drain proof.
+            {
+                let mut slot = def_drafter.workspace.borrow_mut();
+                let head = slot.as_mut().unwrap().head_mut()?;
+                let mut guard = LandingDmaGuard::new(&def_lib, def_stream.raw);
+
+                assert!(stage_packed_offsets(&def_lib, head, &[], def_stream.raw, &mut guard).is_err());
+                assert!(!guard.armed, "empty offsets failure must not arm LandingDmaGuard");
+
+                let too_many_ids = vec![0u32; head.ids.buffer.bytes / 4 + 1];
+                let err_ids = stage_packed_offsets(&def_lib, head, &too_many_ids, def_stream.raw, &mut guard)
+                    .unwrap_err()
+                    .to_string();
+                assert!(err_ids.contains("exceed ids buffer"), "{err_ids}");
+                assert!(!guard.armed, "ids overflow failure must not arm LandingDmaGuard");
+
+                let tiny_landing = crate::shared::memory::HostAllocation::new(
+                    &def_lib, 8, crate::shared::memory::TEST,
+                )?;
+                let old_landing = std::mem::replace(&mut head.landing, tiny_landing);
+                let err_landing = stage_packed_offsets(&def_lib, head, &[0, 1, 2], def_stream.raw, &mut guard)
+                    .unwrap_err()
+                    .to_string();
+                assert!(err_landing.contains("exceed pinned landing buffer"), "{err_landing}");
+                assert!(!guard.armed, "landing overflow failure must not arm LandingDmaGuard");
+
+                // Poison `head.ids`, stage `[0, 7]` into `tiny_landing`, prove the copy is still
+                // deferred before drain, then drop armed `guard` (drains stream), immediately
+                // clobber and drop `tiny_landing`, resync, and assert exact `[0, 7]` landed.
+                let sentinel = bytes_of(&[0xDEAD_BEEFu32, 0xCAFE_BABEu32]).to_vec();
+                def_device.run(|| {
+                    def_lib.copy_h2d(CuteafdDeviceBuffer { bytes: 8, ..head.ids.buffer }, &sentinel)
+                })?;
+                stage_packed_offsets(&def_lib, head, &[0, 7], def_stream.raw, &mut guard)?;
+                assert!(guard.armed);
+
+                let mut before_drain = [0u8; 8];
+                def_device.run(|| {
+                    def_lib.copy_d2h_quiescent(
+                        &mut before_drain,
+                        CuteafdDeviceBuffer { bytes: 8, ..head.ids.buffer },
+                    )
+                })?;
+                assert_eq!(
+                    before_drain.as_slice(),
+                    sentinel.as_slice(),
+                    "deferred-copy fixture must keep head.ids unchanged until stream/event sync"
+                );
+
+                drop(guard);
+                head.landing.bytes_mut().fill(0xEE);
+                head.landing = old_landing; // drops `tiny_landing`
+                // SAFETY: `def_stream` is a live fixture stream; resync catches any undrained copy.
+                unsafe { def_lib.cuda_stream_synchronize(def_stream.raw)?; }
+                let mut after_drain = [0u8; 8];
+                def_device.run(|| {
+                    def_lib.copy_d2h_quiescent(
+                        &mut after_drain,
+                        CuteafdDeviceBuffer { bytes: 8, ..head.ids.buffer },
+                    )
+                })?;
+                assert_eq!(after_drain, bytes_of(&[0u32, 7u32]));
+
+                // 3b. Deferred-copy normal completion path: `round.wait(stream)` flushes before
+                //     `guard.disarm()` and subsequent host reuse of `head.landing`.
+                let sentinel_b = bytes_of(&[0x1122_3344u32, 0x5566_7788u32]).to_vec();
+                def_device.run(|| {
+                    def_lib.copy_h2d(CuteafdDeviceBuffer { bytes: 8, ..head.ids.buffer }, &sentinel_b)
+                })?;
+                let mut guard_b = LandingDmaGuard::new(&def_lib, def_stream.raw);
+                stage_packed_offsets(&def_lib, head, &[3, 11], def_stream.raw, &mut guard_b)?;
+                assert!(guard_b.armed);
+
+                let mut before_wait = [0u8; 8];
+                def_device.run(|| {
+                    def_lib.copy_d2h_quiescent(
+                        &mut before_wait,
+                        CuteafdDeviceBuffer { bytes: 8, ..head.ids.buffer },
+                    )
+                })?;
+                assert_eq!(before_wait.as_slice(), sentinel_b.as_slice());
+
+                // SAFETY: `def_stream` is this drafter's live owned stream.
+                unsafe { def_drafter.round.borrow_mut().wait(def_stream.raw)?; }
+                guard_b.disarm();
+                head.landing.bytes_mut()[..8].fill(0xCC);
+                // SAFETY: `def_stream` is a live fixture stream; resync catches any undrained copy.
+                unsafe { def_lib.cuda_stream_synchronize(def_stream.raw)?; }
+                let mut after_wait = [0u8; 8];
+                def_device.run(|| {
+                    def_lib.copy_d2h_quiescent(
+                        &mut after_wait,
+                        CuteafdDeviceBuffer { bytes: 8, ..head.ids.buffer },
+                    )
+                })?;
+                assert_eq!(after_wait, bytes_of(&[3u32, 11u32]));
+            }
+
+            // 3c. End-to-end `draft_depths` in deferred-copy mode: `stage_packed_offsets` queues
+            //     a deferred H2D from `head.landing` to `head.ids`, the next op (`sm_copy_regions`)
+            //     errors on the deferred-copy fixture, and `LandingDmaGuard::drop` drains the
+            //     deferred copy before returning `Err`. Immediately overwriting `head.landing`
+            //     after `Err` must NOT corrupt the offsets that landed in `head.ids`.
+            let mut expected_offsets = Vec::with_capacity(seq_count + 1);
+            expected_offsets.push(0u32);
+            for &d in &depths_a {
+                expected_offsets.push(*expected_offsets.last().unwrap() + d as u32);
+            }
+            let expected_bytes = bytes_of(&expected_offsets).to_vec();
+            {
+                let slot = def_drafter.workspace.borrow();
+                let head = slot.as_ref().unwrap().head()?;
+                let poison = vec![0xA5u8; expected_bytes.len()];
+                def_device.run(|| {
+                    def_lib.copy_h2d(
+                        CuteafdDeviceBuffer { bytes: expected_bytes.len(), ..head.ids.buffer },
+                        &poison,
+                    )
+                })?;
+            }
+            let anchor_rows: Vec<u8> = (0..seq_count)
+                .flat_map(|s| {
+                    let tok = seqs_a[s].anchor as usize;
+                    embed_bytes[tok * hidden * 2..(tok + 1) * hidden * 2].iter().copied()
+                })
+                .collect();
+            let def_err = def_device
+                .run(|| def_drafter.draft_depths(&seqs_a, &depths_a, &anchor_rows, make_head(false)))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                def_err.contains("SM region copy failed"),
+                "expected deferred-copy sm_copy_regions error after stage_packed_offsets, got: {def_err}"
+            );
+            {
+                let mut slot = def_drafter.workspace.borrow_mut();
+                let head = slot.as_mut().unwrap().head_mut()?;
+                head.landing.bytes_mut().fill(0xCC);
+                // SAFETY: `def_stream` is a live fixture stream; resync exposes any undrained copy.
+                unsafe { def_lib.cuda_stream_synchronize(def_stream.raw)?; }
+                let mut landed = vec![0u8; expected_bytes.len()];
+                def_device.run(|| {
+                    def_lib.copy_d2h_quiescent(
+                        &mut landed,
+                        CuteafdDeviceBuffer { bytes: expected_bytes.len(), ..head.ids.buffer },
+                    )
+                })?;
+                assert_eq!(
+                    landed, expected_bytes,
+                    "deferred-copy drain must transfer untouched packed offsets before landing reuse"
+                );
+            }
+
+            drop(def_drafter);
+            def_fixture.finish_ordered_uploads(&def_lib)?;
+            assert_eq!(def_fixture.mapped_bytes(&def_lib)?, 0);
         }
 
         drop(embed_table);
