@@ -149,11 +149,12 @@ class PackageProfileTests(unittest.TestCase):
                       capacities=(1, 80), compact=False, profiles=(), segments=False,
                       codebook='mcg', loopback=False, fitq_q_a8=False, fitq_srow_bytes=None,
                       mul1_k2p5_pin=True, mul1_sm120_decode_pin=True, hy4f_live_core=False,
-                      ml4_compact_pin=True, nemochonk_fitq_pin=True, qualify_mul1_a8=False):
+                      ml4_compact_pin=True, nemochonk_fitq_pin=True, qualify_mul1_a8=False,
+                      fitq_a8_decode=False):
         if codebook == "fitq" and fitq_srow_bytes is None:
             fitq_srow_bytes = 4
         args = argparse.Namespace(
-            qualify_mul1_a8=qualify_mul1_a8,
+            qualify_mul1_a8=qualify_mul1_a8, fitq_a8_decode=fitq_a8_decode,
             fitq_srow_bytes=fitq_srow_bytes, hy4f_live_core=hy4f_live_core, fitq_q_a8=fitq_q_a8, output=root / 'package', build_dir=root / 'build', role=role, geometry=geometry,
             bits=list(bits), capacities=','.join(map(str, capacities)),
             require_layout=list(require), tile=list(tiles), loopback=loopback,
@@ -172,6 +173,7 @@ class PackageProfileTests(unittest.TestCase):
         caps.require_routed_fitq = Mock()
         caps.require_routed_fitq_q = Mock()
         caps.require_routed_fitq_q_a8 = Mock()
+        caps.require_routed_fitq_a8_decode = Mock()
         caps.require_routed_fitq_q_spark_a8 = Mock()
         caps.require_routed_ungated_clamped_relu2_fitq = Mock(
             side_effect=None if nemochonk_fitq_pin else ValueError(
@@ -206,6 +208,7 @@ class PackageProfileTests(unittest.TestCase):
             expected_routing = (
                 'packed'
                 if package.activation(geometry) in package.UNGATED_ACTIVATIONS or options.get('live_core')
+                or options.get('a8_decode')
                 else 'auto'
             )
             self.assertEqual(routing, expected_routing)
@@ -234,9 +237,12 @@ class PackageProfileTests(unittest.TestCase):
                        'wire_input', 'ws_input_stages', 'ws_dynamic_tiles', 'activation',
                        'row_addresses', 'codebook', 'activations',
                        'shared_fc1_rotation', 'broadcast_suh', 'mul1_routed_decode'}
-            if fitq_q_a8 and role == 'coordinator' and options.get('activations') == 'a8':
+            if fitq_q_a8 and role == 'coordinator' and options.get('activations') == 'a8' \
+                    and not options.get('a8_decode'):
                 allowed.add('fitq_q_geometry')
                 self.assertEqual(options['fitq_q_geometry'], geometry)
+            if fitq_a8_decode:
+                allowed.add('a8_decode')
             if geometry == 'ergo':
                 allowed.add('fc2_dtype')
             if hy4f_live_core and capacity == 80:
@@ -256,6 +262,9 @@ class PackageProfileTests(unittest.TestCase):
             if options.get('activations') == 'a8' and options.get('codebook') == 'mul1':
                 self.assertTrue(options.get('warp_specialized'))
                 meta.update(activations='a8', a8_form='fc2_rows')
+            elif options.get('a8_decode'):
+                self.assertFalse(options.get('warp_specialized') or 'route_block' in options)
+                meta.update(activations='a8', a8_decode=True)
             elif options.get('activations') == 'a8':
                 self.assertEqual((options.get('codebook'), options.get('warp_specialized')), ('fitq', True))
                 meta['activations'] = 'a8'
@@ -2382,6 +2391,41 @@ class PackageProfileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             self.build_fixture(Path(root), 'coordinator', (4, 1046), geometry='qwen4moe', capacities=(1,), codebook='fitq')
             self.caps.require_routed_fitq_q.assert_not_called()
+
+    def test_int8_decode_siblings_are_opt_in_and_change_no_other_variant(self):
+        capacities = (1, 16, 80, 128, 256, 1024)
+        for bits in ((10325, 10235), (10235, 4), (4, 1046)):
+            with self.subTest(bits=bits), tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as plain:
+                common = dict(geometry='qwen4moe', capacities=capacities, codebook='fitq', fitq_q_a8=bits != (4, 1046))
+                _, exact, _, _ = self.build_fixture(Path(plain), 'coordinator', bits, **common)
+                self.caps.require_routed_fitq_a8_decode.assert_not_called()
+                out, manifest, _, _ = self.build_fixture(Path(root), 'coordinator', bits, fitq_a8_decode=True, **common)
+                self.caps.require_routed_fitq_a8_decode.assert_called_once_with()
+                decode = [v for v in manifest['variants'] if v['directory'].endswith('-a8-decode')]
+                self.assertEqual([v for v in manifest['variants'] if v not in decode], exact['variants'])
+                self.assertEqual({v['directory'] for v in decode},
+                                 {f'{layout}/m{c}-a8-decode' for layout in ('rtx-tp1', 'rtx-tp2') for c in (1, 16, 64)})
+                self.assertEqual({tuple(v['tile']) for v in decode}, {(64, 256, 64, 256)}, 'one reduction for every capacity')
+                self.assertEqual(package.verify(out)['codebook'], 'fitq')
+                directory = 'rtx-tp1/m16-a8-decode'
+                path = out / directory / 'v41_exl3.json'
+                original = json.loads(path.read_text())
+                for change in ({'a8_decode': False}, {'activations': 'a16'}, {'warp_specialized': True}, {'capacity': 80},
+                               {'output_dtype': 'bf16'}, {'direct': True}, {'route_block': 64}, {'a8_decode': None}):
+                    path.write_text(json.dumps({**original, **change}))
+                    signed = json.loads(json.dumps(manifest))
+                    next(v for v in signed['variants'] if v['directory'] == directory).update(change)
+                    signed['files'][str(path.relative_to(out))] = {'bytes': path.stat().st_size, 'sha256': package.digest(path)}
+                    (out / 'manifest.json').write_text(json.dumps(signed))
+                    with self.assertRaises(ValueError, msg=str(change)):
+                        package.verify(out)
+        # A code without an INT8 form, a Spark package and another codebook refuse the option.
+        for role, bits, codebook in (('coordinator', (4, 1035), 'fitq'), ('spark', (10325, 10235), 'fitq'),
+                                     ('coordinator', (3, 4), 'mul1')):
+            with self.subTest(refused=(role, bits, codebook)), tempfile.TemporaryDirectory() as root:
+                with self.assertRaisesRegex(ValueError, '--fitq-a8-decode requires'):
+                    self.build_fixture(Path(root), role, bits, geometry='qwen4moe', capacities=(1,), codebook=codebook,
+                                       fitq_a8_decode=True)
 
     def test_fitq_q_ws_a8_refuses_mismatched_siblings_and_wrong_rotation(self):
         with tempfile.TemporaryDirectory() as root:

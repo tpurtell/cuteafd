@@ -84,6 +84,7 @@ set(CUTEAFD_GENERIC_SPARK_COUNTS "" CACHE STRING
   "Opt-in generic EXL3/FP8/NVFP4 Spark TP counts (1..6, semicolon list); empty preserves packaged defaults")
 option(CUTEAFD_V41_VOCAB_ROW_EXPERIMENT "Use experimental single-row FP32 vocabulary projection" OFF)
 option(CUTEAFD_HY4F_LIVE_CORE "Add live-row Hy4-Flash m80 route, core and sum programs" OFF)
+option(CUTEAFD_FITQ_A8_DECODE "Add the opt-in FITQ INT8 decode programs: the dense core and Qwen4 MoE routed experts on SM120" OFF)
 option(CUTEAFD_ENABLE_EXL3_PACKAGES "Build loadable mixed EXL3 expert packages" OFF)
 option(CUTEAFD_ENABLE_V41_NVFP4_AOT "Build W4A4 ModelOpt NVFP4 expert AOT kernels" OFF)
 option(CUTEAFD_ENABLE_V41_EXPERT_AOT "Build native V4.1 expert AOT kernels" OFF)

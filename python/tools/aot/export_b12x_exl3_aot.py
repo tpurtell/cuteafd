@@ -20,7 +20,9 @@ from pathlib import Path
 import re
 
 import _pinned_sparkinfer
-from _fitq_aot import FITQ_K4_PAIR, FITQ_Q_BITS, FITQ_Q_CODES, validate_srow
+from _fitq_aot import (
+    FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_PAIRS, FITQ_K4_PAIR, FITQ_Q_BITS, FITQ_Q_CODES, validate_srow,
+)
 
 # MUL1 half-rate K=2.5 (#887): width key 25 (10 x 2.5 bpw, KA=2, MASK=0xAAAA), decoded beside K=3
 # in the tier order [25, 3]: the cooperative A16 kernel, and over ordinary weights the warp-specialized prefill
@@ -510,7 +512,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
            fitq_srow_bytes: int | None = None, ling_identity=None, fc2_dtype: str = "fp16",
            shared_fc1_rotation: bool = False, broadcast_suh: bool = False,
            mul1_routed_decode: bool = False, live_sum: bool = False, live_core: bool = False,
-           fitq_q_geometry: str | None = None, qualify_sm121_mul1_routed_decode: bool = False) -> dict:
+           fitq_q_geometry: str | None = None, qualify_sm121_mul1_routed_decode: bool = False,
+           a8_decode: bool = False) -> dict:
     if mul1_routed_decode and qualify_sm121_mul1_routed_decode:
         raise ValueError("choose only one persistent MUL1 routed decode target")
     persistent = mul1_routed_decode or qualify_sm121_mul1_routed_decode
@@ -535,15 +538,26 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
             raise ValueError("Ling EXL3 options differ from explicit class")
     if codebook not in ("mcg", "mul1", "fitq"):
         raise ValueError("EXL3 codebook must be mcg, mul1 or fitq")
-    # INT8 activations, for packed-route prefill exports only; decode stays A16. FITQ WS A8 (#490) feeds
-    # the fused direct-reduce FC2; MUL1 leaves its FC2 rows to the separate top-k sum (#898).
+    # INT8 activations of packed-route prefill exports. FITQ WS A8 (#490) feeds the fused direct-reduce FC2;
+    # MUL1 leaves its FC2 rows to the separate top-k sum (#898). `a8_decode` is the cooperative decode's own form
+    # (#1057): the A16 decode's buffers, FC2 rows and top-k sum around INT8 products.
     if activations not in ("a16", "a8"):
         raise ValueError("EXL3 activations must be a16 or a8")
     caps = None
     if (activations == "a8" or shared_fc1_rotation or persistent
             or codebook in ("mul1", "fitq") or activation == "clamped_relu2"):
         import _sparkinfer_capabilities as caps
-    if activations == "a8":
+    if a8_decode:
+        if (activations != "a8" or codebook != "fitq" or tuple(bits) not in FITQ_A8_DECODE_PAIRS
+                or capacity not in FITQ_A8_DECODE_CAPACITIES or routing != "packed" or route_block != 8
+                or any((warp_specialized, token_major_rotation, wire_input, compact_weights, row_addresses,
+                        shared_fc1_rotation, broadcast_suh, live_sum, live_core))
+                or blocks_per_sm is not None or decode_schedule is not None):
+            raise ValueError(f"EXL3 INT8 decode requires a FITQ pair without fq5, capacities "
+                             f"{FITQ_A8_DECODE_CAPACITIES} and packed cooperative routes of 8 rows, got tiers "
+                             f"{tuple(bits)} at capacity {capacity}")
+        caps.require_routed_fitq_a8_decode()
+    elif activations == "a8":
         if codebook not in ("fitq", "mul1") or not warp_specialized or routing == "direct" or wire_input:
             raise ValueError("EXL3 A8 activations require a FITQ or MUL1 warp-specialized packed-route "
                              "BF16-input export")
@@ -601,7 +615,7 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
                         or activation != "silu" or swiglu_limit is not None):
                     raise ValueError("FITQ Q WS A8 with one shared FC1 row requires BF16 SiLU Spark prefill "
                                      "with route block 64")
-            elif activations == "a8":
+            elif activations == "a8" and not a8_decode:
                 caps.require_routed_fitq_q_a8()
                 if activation == "clamped_relu2":
                     caps.require_routed_ungated_clamped_relu2_fitq()
@@ -743,6 +757,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         raise RuntimeError("Ling EXL3 offline target has initialized CUDA")
     if (props.major, props.minor) not in ((12, 0), (12, 1)):
         raise ValueError("V4.1 export requires native SM120 or SM121")
+    if a8_decode and (props.major, props.minor) != (12, 0):
+        raise ValueError("EXL3 INT8 decode exports are SM120 coordinator programs")
     if fitq_q and activations == "a8" and not shared_fc1_rotation and (props.major, props.minor) != (12, 0):
         raise ValueError("FITQ Q WS A8 with separate FC1 rows requires SM120")
     override = mul1_decode_override((props.major, props.minor), sm120=mul1_routed_decode,
@@ -799,7 +815,9 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         if direct:
             raise ValueError("EXL3 A8 activations require packed routes")
         rotation.update(activations="a8")
-        if codebook == "fitq":
+        if a8_decode:
+            rotation.update(a8_decode=True)
+        elif codebook == "fitq":
             # The fused direct-reduce schedule or nothing: never the retrofit fallback.
             rotation.update(a8_schedule="fused")
         if shared_fc1_rotation:
@@ -823,9 +841,11 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         expected = tuple(FITQ_Q_CODES[key] for key in bits)
         if getattr(launch, "fitq_q_codes", None) != expected:
             raise ValueError(f"FITQ Q compiler did not bind {expected}")
-        if activations == "a8" and (not launch.broadcast_suh
+        if activations == "a8" and not a8_decode and (not launch.broadcast_suh
                                     or launch.fitq_ws_a8_shared_rotation != shared_fc1_rotation):
             raise ValueError(f"FITQ Q WS A8 compiler did not bind {expected} with broadcast SUH")
+    if a8_decode and not launch.fitq_a8_decode:
+        raise ValueError("FITQ compiler did not bind the routed INT8 decode")
     output.mkdir(parents=True, exist_ok=True)
     objects = []
     # SM121 FITQ WS A16 (#647): FC2 finalizes the exact top-k sum into the output
@@ -947,7 +967,9 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         manifest["fitq2_routed_layout"] = routed_layout
     if activations == "a8":
         manifest["activations"] = "a8"
-        if codebook == "mul1":
+        if a8_decode:
+            manifest["a8_decode"] = True
+        elif codebook == "mul1":
             manifest["a8_form"] = mul1_a8_form(launch, buffers, layouts, objects)
         else:
             manifest["fitq_ws_a8"] = fitq_ws_a8_record(launch, buffers, layouts)
@@ -1052,6 +1074,8 @@ def main() -> None:
                         help="EXL3 routed-expert codebook (default: mcg)")
     parser.add_argument("--activations", choices=("a16", "a8"), default="a16",
                         help="FITQ WS prefill activations: a8 = #490 INT8 fused direct-reduce (default: a16)")
+    parser.add_argument("--a8-decode", action="store_true",
+                        help="A8: the routed FITQ INT8 decode (capacities 1, 16 and 64, packed routes)")
     parser.add_argument("--shared-fc1-rotation", action="store_true",
                         help="A8: one INT8 row per token for both FC1 projections (needs one SUH for every expert)")
     parser.add_argument("--fitq-q-geometry", help="FITQ Q coordinator A8 geometry (glmf requires the SiLU clamp at 10)")
@@ -1081,7 +1105,7 @@ def main() -> None:
            activations=args.activations, fc2_dtype=args.fc2_dtype,
            shared_fc1_rotation=args.shared_fc1_rotation, broadcast_suh=args.broadcast_suh,
            mul1_routed_decode=args.mul1_routed_decode, fitq_q_geometry=args.fitq_q_geometry,
-           qualify_sm121_mul1_routed_decode=args.qualify_sm121_mul1_routed_decode)
+           qualify_sm121_mul1_routed_decode=args.qualify_sm121_mul1_routed_decode, a8_decode=args.a8_decode)
     if torch.cuda.is_initialized():
         raise RuntimeError("offline EXL3 export initialized CUDA")
 

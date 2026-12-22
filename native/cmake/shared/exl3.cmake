@@ -261,6 +261,12 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
     list(APPEND CUTEAFD_EXL3_CODEBOOK_ARGS --fitq-q-a8)
     string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|fitq-q-a8")
   endif()
+  # The routed INT8 decode kernel has no fq5 or fq5p5 form.
+  if(CUTEAFD_FITQ_A8_DECODE AND CUTEAFD_EXL3_ROLE STREQUAL "coordinator" AND CUTEAFD_EXL3_GEOMETRY STREQUAL "qwen4moe"
+     AND CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq" AND NOT CUTEAFD_EXL3_FAMILY_TIERS MATCHES "(^|;)10355?($|;)")
+    list(APPEND CUTEAFD_EXL3_CODEBOOK_ARGS --fitq-a8-decode)
+    string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|fitq-a8-decode")
+  endif()
   if(CUTEAFD_HY4F_LIVE_CORE AND CUTEAFD_EXL3_ROLE STREQUAL "coordinator" AND entry STREQUAL "hy4f:exl3-k45-mul1")
     list(APPEND CUTEAFD_EXL3_PROFILE_ARGS --hy4f-live-core)
     string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|hy4f-live-core")

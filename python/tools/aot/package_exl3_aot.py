@@ -20,7 +20,9 @@ import shutil
 import subprocess
 import tempfile
 
-from _fitq_aot import FITQ_K4_PAIR, FITQ_NATIVE_TAGS, FITQ_Q_BITS, validate_srow
+from _fitq_aot import (
+    FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_PAIRS, FITQ_K4_PAIR, FITQ_NATIVE_TAGS, FITQ_Q_BITS, validate_srow,
+)
 
 
 def digest(path: Path) -> str:
@@ -98,6 +100,7 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
         if manifest['compute'] != [12, 0] or not manifest.get('requested_layouts'):
             raise ValueError('MUL1 A8 qualification requires explicit SM120 layouts')
     required_fp32, shipped_fp32 = set(), set()
+    a8_decode_capacities: dict[str, set[int]] = {}
     required_partial, shipped_partial = set(), set()
     canonical_widths: dict[tuple[str, str], dict[str, int]] = {}
     compact_widths: dict[str, dict[str, int]] = {}
@@ -130,7 +133,7 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
         if package_codebook == 'fitq':
             check_codebook(manifest['geometry'], 'fitq', meta['bits'], manifest['role'])
             q = fitq_q('fitq', meta['bits'])
-            if q and meta.get('activations') == 'a8':
+            if q and meta.get('activations') == 'a8' and not meta.get('a8_decode'):
                 contract = meta.get('fitq_ws_a8') or {}
                 # The two forms of one input rotation: the coordinator's INT8 row per FC1 projection,
                 # the Spark's single row for both (#830). Ungated clamped_relu2 ships SM120 coordinator
@@ -157,7 +160,7 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                         or not valid_act):
                     raise ValueError(f'EXL3 FITQ Q WS A8 requires packed prefill with one SUH for every expert '
                                      f'(no PerExpertGU) in its {manifest["role"]} form: {directory}')
-            elif fitq_cooperative_only('fitq', meta['bits'], manifest['role']) and (
+            elif fitq_cooperative_only('fitq', meta['bits'], manifest['role']) and not meta.get('a8_decode') and (
                     meta.get('warp_specialized') or meta.get('activations', 'a16') != 'a16'):
                 raise ValueError(f'EXL3 FITQ coordinator Q exact exports are cooperative A16 only: {directory}')
             if q and meta['capacity'] > 128:
@@ -420,6 +423,11 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                 slots = set(core.get('pointer_slots', ())) | set(core.get('scalar_slots', ()))
                 if slots & {'output_ptr', 'down_svh_ptr', 'accum_shift'}:
                     raise ValueError(f'EXL3 MUL1 A8 qualification requires a separate sum: {directory}')
+        a8_decode = meta.get('a8_decode', False)
+        if (a8_decode is not False or schedule == A8_DECODE_SCHEDULE) and not a8_decode_contract(manifest, variant, meta):
+            raise ValueError(f'EXL3 invalid FITQ INT8 decode contract: {directory}')
+        if a8_decode:
+            a8_decode_capacities.setdefault(directory.split('/', 1)[0], set()).add(meta['capacity'])
         mul1_a8 = a8 and meta.get('codebook') == 'mul1'
         if (meta.get('a8_form') is not None) != mul1_a8 or (mul1_a8 and (
                 meta['a8_form'] != MUL1_A8_FORM or 'fitq_ws_a8' in meta
@@ -433,13 +441,13 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                 or meta.get('direct') is not False or meta.get('decode_schedule') is not None)):
             raise ValueError(f'EXL3 invalid MUL1 A8 contract: {directory}')
         a8_schedule = MUL1_A8_QUALIFICATION if qualify else 'a8'
-        if (not segments and a8 != (schedule == a8_schedule)) or (a8 and not mul1_a8 and (
+        if not a8_decode and ((not segments and a8 != (schedule == a8_schedule)) or (a8 and not mul1_a8 and (
                 manifest['role'] not in FITQ_WS_A8_ROLES or meta.get('codebook') != 'fitq'
                 or meta['output_dtype'] != ('bf16' if manifest['role'] == 'spark' else 'fp32')
                 or not meta.get('warp_specialized') or meta['capacity'] <= 128
                 or meta.get('input_format', 'bf16') != 'bf16' or meta.get('decode_schedule') is not None
                 or not (meta.get('fitq_ws_a8') or {}).get('zero_initialized')
-                or not meta['fitq_ws_a8'].get('exclusive_owner'))):
+                or not meta['fitq_ws_a8'].get('exclusive_owner')))):
             raise ValueError(f'EXL3 invalid FITQ WS A8 contract: {directory}')
         if (qualify and meta['capacity'] > 128) or mul1_a8_export(
                 manifest['geometry'], package_codebook, meta['bits'], meta.get('descriptor_rows', 3) != 3,
@@ -486,6 +494,9 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
     # Likewise MUL1 (#898), over the widths that have int8 prefill at all.
     if (qualify or 'a8' in mul1_twins) and (unmatched := mul1_twins.get('a8', set()) ^ mul1_twins.get('a16', set())):
         raise ValueError(f'EXL3 MUL1 A8 prefill requires matched A16 and A8 siblings: {sorted(unmatched)}')
+    for layout, shipped in a8_decode_capacities.items():
+        if shipped != set(FITQ_A8_DECODE_CAPACITIES):
+            raise ValueError(f'EXL3 FITQ INT8 decode requires capacities {FITQ_A8_DECODE_CAPACITIES}: {layout}')
     if missing := required_segments - seen:
         raise ValueError(f'EXL3 package is missing compact segments: {sorted(missing)}')
     # Only validated row-addressed programs count: a schedule sibling named
@@ -1310,6 +1321,36 @@ PURE_EVICT_FIRST = 'l2=2,pf1=0,pf2=0,pdl=1'
 # `Exl3Prefill`): both coordinator layouts (the 2-RTX TP2 lane and the 1-RTX
 # whole layer, SM120, FP32 sums) and every Spark layout (SM121, BF16 replies).
 FITQ_WS_A8_ROLES = ('coordinator', 'spark')
+
+
+# The opt-in INT8 decode siblings `m<c>-a8-decode` of a FITQ coordinator package (#1057), at the kernel's own
+# capacities. Never `m<c>-a8`: that suffix is the prefill sibling of a capacity above 128 rows.
+A8_DECODE_SCHEDULE = 'a8-decode'
+
+
+def a8_decode_contract(manifest: dict, variant: dict, meta: dict) -> bool:
+    """Whether a variant is a well-formed INT8 decode sibling: SM120 coordinator, packed routes of 8 rows, the A16
+    decode's FC2 rows and separate sum, FP32 replies."""
+    return (meta.get('a8_decode') is True and variant.get('schedule') == A8_DECODE_SCHEDULE
+            and meta.get('activations') == 'a8' and manifest['role'] == 'coordinator'
+            and meta.get('compute') == [12, 0] and meta.get('codebook') == 'fitq'
+            and tuple(meta['bits']) in FITQ_A8_DECODE_PAIRS and meta['capacity'] in FITQ_A8_DECODE_CAPACITIES
+            and meta['output_dtype'] == 'fp32' and meta.get('direct') is False
+            and meta.get('requires_route_preparation') is True and 'route_block' not in meta
+            and not any(meta.get(key) for key in ('warp_specialized', 'token_major_rotation', 'row_addresses',
+                                                  'fitq_ws_a8', 'a8_form', 'decode_schedule'))
+            and meta.get('input_format', 'bf16') == 'bf16' and meta.get('descriptor_rows', 3) == 3)
+
+
+def a8_decode_options(geometry: str, width: int, bits) -> dict:
+    """Export options every INT8 decode capacity shares, so that all of them reduce alike."""
+    options = dict(hidden=GEOMETRIES[geometry][0], codebook='fitq', swiglu_limit=swiglu_limit(geometry),
+                   routing='packed', activations='a8', a8_decode=True)
+    if activation(geometry) != 'silu':
+        options['activation'] = activation(geometry)
+    tile_n = 256 if width % 256 == 0 and GEOMETRIES[geometry][0] % 256 == 0 else 128
+    options['tile'] = (64, tile_n, 64, tile_n)
+    return options
 
 
 def fitq_ws_a8_export(role: str, profile: str, codebook: str, compact: bool, options: dict) -> bool:
@@ -2191,6 +2232,11 @@ def build(args: argparse.Namespace) -> None:
                 caps.require_routed_fitq_q_spark_a8()
             else:
                 caps.require_routed_fitq_q_a8()
+    a8_decode = getattr(args, 'fitq_a8_decode', False)
+    if a8_decode:
+        if args.role != 'coordinator' or codebook != 'fitq' or tuple(args.bits) not in FITQ_A8_DECODE_PAIRS:
+            raise ValueError('--fitq-a8-decode requires a coordinator FITQ pair without fq5')
+        _sparkinfer_capabilities_module().require_routed_fitq_a8_decode()
     # --loopback: Spark layouts compiled for SM120, for worker tests on raptor;
     # the manifest records compute 12.0, so no Spark takes it.
     expected_compute = (12, 1) if args.role == 'spark' and not getattr(args, 'loopback', False) else (12, 0)
@@ -2298,6 +2344,9 @@ def build(args: argparse.Namespace) -> None:
                 for schedule, run_options in exports:
                     pending.append((width, experts, capacity, topk, dtype, run_options,
                                     destinations, schedule, requested))
+            if a8_decode:
+                pending += [(width, experts, capacity, topk, dtype, a8_decode_options(geometry, width, args.bits),
+                             destinations, A8_DECODE_SCHEDULE, None) for capacity in FITQ_A8_DECODE_CAPACITIES]
             segment_options = segment_export_options(
                 geometry, args.role, width, compact=compact, codebook=codebook,
                 world=profile_world(profile), bits=args.bits)
@@ -2483,6 +2532,8 @@ def main() -> None:
                         help='offline SM120 MUL1 prefill qualification only, ineligible for serving releases')
     create.add_argument('--fitq-q-a8', action='store_true',
                         help='include the INT8 prefill siblings of a FITQ Q pair')
+    create.add_argument('--fitq-a8-decode', action='store_true',
+                        help='include the opt-in INT8 decode siblings of a coordinator FITQ pair')
     create.add_argument('--bits', type=int, nargs='+', default=[3, 4])
     create.add_argument('--codebook', choices=CODEBOOKS, default='mcg',
                         help='EXL3 routed-expert codebook (default: mcg)')

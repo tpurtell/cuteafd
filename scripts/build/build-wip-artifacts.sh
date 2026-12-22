@@ -89,6 +89,8 @@ done
 # native expert path does not require the EXL3 package.
 hy4f_live_core="${CUTEAFD_WIP_HY4F_LIVE_CORE:-OFF}"
 case "$hy4f_live_core" in ON|OFF) ;; *) echo "CUTEAFD_WIP_HY4F_LIVE_CORE must be ON or OFF" >&2; exit 2 ;; esac
+fitq_a8_decode="${CUTEAFD_WIP_FITQ_A8_DECODE:-OFF}"
+case "$fitq_a8_decode" in ON|OFF) ;; *) echo "CUTEAFD_WIP_FITQ_A8_DECODE must be ON or OFF" >&2; exit 2 ;; esac
 exl3_aot="${CUTEAFD_WIP_EXL3_AOT:-ON}"
 nvfp4_aot="${CUTEAFD_WIP_NVFP4_AOT:-ON}"
 audio_aot="${CUTEAFD_WIP_AUDIO_AOT:-OFF}"
@@ -358,6 +360,7 @@ wip_native_key() {
     printf 'host-isas %s\n' "${host_isas[*]}"
     [[ "${CUTEAFD_WIP_ERGO_BMS:-OFF}" != ON ]] || printf 'ergo-bms ON\n'
     [[ "${hy4f_live_core:-OFF}" != ON || "$role" != coordinator ]] || printf 'hy4f-live-core ON\n'
+    [[ "${fitq_a8_decode:-OFF}" != ON || "$role" != coordinator ]] || printf 'fitq-a8-decode ON\n'
     [[ -z "${CUTEAFD_WIP_FITQ_SROW_BYTES:-}" ]] || printf 'fitq-srow-bytes %s\n' "$CUTEAFD_WIP_FITQ_SROW_BYTES"
     printf 'expert-families %s\n' "$(_wip_sorted_tokens "$expert_families")"
     if [[ "$exlr8_aot" == ON ]]; then
@@ -468,6 +471,7 @@ cmake \
   -DCUTEAFD_FP8_MOE_BF16_FAMILIES="$bf16_families" \
   -DCUTEAFD_ENABLE_V41_NVFP4_AOT="$v41_nvfp4_aot" \
   -DCUTEAFD_HY4F_LIVE_CORE="$hy4f_live_core" \
+  -DCUTEAFD_FITQ_A8_DECODE="$fitq_a8_decode" \
   -DCUTEAFD_ENABLE_EXL3_PACKAGES="$exl3_aot" \
   -DCUTEAFD_ENABLE_V41_LOCAL_EXPERT_AOT="$v41_coordinator_aot" \
   -DCUTEAFD_ENABLE_V41_TP2_EXPERT_AOT="$v41_coordinator_aot" \
