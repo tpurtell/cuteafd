@@ -63,15 +63,29 @@ pub const FITQ_A8_DECODE_MAX_ROWS: usize = 64;
 /// factors, 32 F32 chain values per row, the F32 split totals and one arrival counter per 64 outputs, each region
 /// rounded to 256 bytes. The offsets follow the compiled capacity's row bucket, never the live rows.
 pub fn fitq_a8_decode_scratch_bytes(max_rows: usize, input: usize, output: usize) -> Result<usize> {
+    Ok(fitq_a8_decode_scratch(max_rows, input, output)?.0)
+}
+
+/// The scratch a core declares (`_fitq_a8_decode.a8d_input_bytes`): the whole of it with arrival counters, else the
+/// activations, factors and chain values alone, which no output width changes.
+pub fn fitq_a8_decode_core_scratch_bytes(max_rows: usize, input: usize, output: usize, counter_owner: bool) -> Result<usize> {
+    let (all, activations) = fitq_a8_decode_scratch(max_rows, input, output)?;
+    Ok(if counter_owner { all } else { activations })
+}
+
+/// Bytes of the whole scratch and of its activation part.
+fn fitq_a8_decode_scratch(max_rows: usize, input: usize, output: usize) -> Result<(usize, usize)> {
     const OVERFLOW: DenseTrellisError = DenseTrellisError::Invalid("FITQ INT8 decode scratch overflow");
     let bucket = [8usize, 16, 32, 48, 64].into_iter().find(|&bucket| bucket >= max_rows)
         .filter(|_| max_rows > 0 && input > 0 && input % 128 == 0 && output > 0 && output % 64 == 0)
         .ok_or(DenseTrellisError::Invalid("FITQ INT8 decode scratch geometry"))?;
     let region = |factors: [usize; 4]| factors.into_iter().try_fold(1usize, usize::checked_mul)
         .and_then(|bytes| bytes.checked_next_multiple_of(256));
-    [region([bucket, input, 1, 1]), region([input / 128, bucket, 4, 1]), region([bucket, 32, 4, 1]),
-        region([input.div_ceil(1024), bucket, output, 4]), region([output / 64, 4, 1, 1])]
-        .into_iter().try_fold(0usize, |sum, bytes| sum.checked_add(bytes?)).ok_or(OVERFLOW)
+    let sum = |start: usize, regions: &[Option<usize>]| regions.iter()
+        .try_fold(start, |sum, bytes| sum.checked_add((*bytes)?)).ok_or(OVERFLOW);
+    let activations = sum(0, &[region([bucket, input, 1, 1]), region([input / 128, bucket, 4, 1]), region([bucket, 32, 4, 1])])?;
+    let all = sum(activations, &[region([input.div_ceil(1024), bucket, output, 4]), region([output / 64, 4, 1, 1])])?;
+    Ok((all, activations))
 }
 
 /// Single contiguous scratch extent for the fused K8 decode kernel:
@@ -2702,7 +2716,7 @@ fn validate_a8_manifest(spec: &ProgramSpec, policy: &DenseTrellisPolicy) -> Resu
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct A8DecodePair {
     max_rows: usize,
-    /// The larger of the two programs' scratch.
+    /// The input step's scratch, which covers the core's.
     scratch: usize,
     /// The core's cross-CTA route uses arrival counters, which its input step resets for one launch: this core
     /// always follows an input step of its own.
@@ -2716,11 +2730,10 @@ fn validate_a8_decode_manifests(input: &ProgramSpec, core: &ProgramSpec, policy:
     const BAD: DenseTrellisError = DenseTrellisError::Invalid("FITQ INT8 decode manifest geometry/pointers/scratch");
     let rows = core.capacity_rows as usize;
     let number = |spec: &ProgramSpec, key: &str| spec.geometry[key].as_u64();
-    let common = |spec: &ProgramSpec, pointers: &[&str], output: usize| -> Result<Option<usize>> {
+    let common = |spec: &ProgramSpec, pointers: &[&str], output: usize, scratch: usize| -> Result<bool> {
         let geom = &spec.geometry;
         if !rotates_in_128(geom) { return Err(DenseTrellisError::Invalid(ROTATION_REFUSED)); }
-        let scratch = fitq_a8_decode_scratch_bytes(rows, policy.input, output)?;
-        Ok((spec.capacity_rows as usize == rows
+        Ok(spec.capacity_rows as usize == rows
             && spec.scalar_kinds.as_slice() == b"ii"
             && spec.pointers.iter().map(String::as_str).eq(pointers.iter().copied())
             && geom["activation_precision"].as_str() == Some("int8_k128")
@@ -2728,10 +2741,9 @@ fn validate_a8_decode_manifests(input: &ProgramSpec, core: &ProgramSpec, policy:
             && [("input_features", policy.input), ("output_features", output), ("max_rows", rows), ("exact_row_cap", rows)]
                 .iter().all(|&(key, value)| number(spec, key) == Some(value as u64))
             && spec.scratch.len() == 1 && spec.scratch.get("scratch").copied() == Some(scratch as u64))
-            .then_some(scratch))
     };
     let counter_owner = core.geometry["counter_owner"].as_bool().ok_or(BAD)?;
-    // The input step resets the counters of the matrix it is compiled for.
+    // The input step resets the counters of the matrix it is compiled for: that core, and no other, may use them.
     let owner = number(input, "output_features").and_then(|n| usize::try_from(n).ok()).ok_or(BAD)?;
     if !(1..=FITQ_A8_DECODE_MAX_ROWS).contains(&rows)
         || !fitq_codebook(&policy.codebook, policy.bits)
@@ -2739,11 +2751,16 @@ fn validate_a8_decode_manifests(input: &ProgramSpec, core: &ProgramSpec, policy:
         || core.geometry["input_dtype"].as_str() != Some("bf16")
         || [("abi_version", 1), ("bits", policy.bits), ("sharded_side", policy.side), ("rotation_count", 1)]
             .iter().any(|&(key, value)| number(core, key) != Some(value as u64))
-        || counter_owner && owner != policy.output {
+        || counter_owner != (owner == policy.output) {
         return Err(BAD);
     }
-    let scratch = common(core, A8_DECODE_CORE, policy.output)?.zip(common(input, A8_DECODE_INPUT, owner)?).ok_or(BAD)?;
-    Ok(A8DecodePair { max_rows: rows, scratch: scratch.0.max(scratch.1), counter_owner })
+    // The input step's scratch holds the core's: the whole of the owner's, the activations of any other.
+    let scratch = fitq_a8_decode_scratch_bytes(rows, policy.input, owner)?;
+    let core_scratch = fitq_a8_decode_core_scratch_bytes(rows, policy.input, policy.output, counter_owner)?;
+    if !common(core, A8_DECODE_CORE, policy.output, core_scratch)? || !common(input, A8_DECODE_INPUT, owner, scratch)? {
+        return Err(BAD);
+    }
+    Ok(A8DecodePair { max_rows: rows, scratch, counter_owner })
 }
 
 /// The A8 prefill bundle of one FITQ projection for offline admission: kept apart from the
@@ -5104,6 +5121,13 @@ mod a8_tests {
         for (rows, k, n, bytes) in [(64, 2048, 16384, 8532992), (64, 8192, 2048, 4743424), (64, 384, 512, 164864), (17, 2048, 512, 203008), (1, 128, 64, 4608), (48, 1024, 1024, 253696)] {
             assert_eq!(fitq_a8_decode_scratch_bytes(rows, k, n).unwrap(), bytes, "rows {rows} K {k} N {n}");
         }
+        // `a8d_input_bytes`: the same at every output width.
+        for (rows, k, bytes) in [(64, 2048, 143360), (64, 8192, 548864), (17, 512, 20992)] {
+            for n in [512, 8192] {
+                assert_eq!(fitq_a8_decode_core_scratch_bytes(rows, k, n, false).unwrap(), bytes, "rows {rows} K {k}");
+                assert_eq!(fitq_a8_decode_core_scratch_bytes(rows, k, n, true).unwrap(), fitq_a8_decode_scratch_bytes(rows, k, n).unwrap());
+            }
+        }
         for (rows, k, n) in [(0, 128, 64), (65, 128, 64), (16, 100, 64), (16, 128, 100), (16, 0, 64)] {
             assert!(fitq_a8_decode_scratch_bytes(rows, k, n).is_err());
         }
@@ -5112,17 +5136,17 @@ mod a8_tests {
     /// The records of an INT8 decode pair: the core of `policy`, and an input step compiled for `owner` outputs.
     fn decode_entries(policy: &serde_json::Value, [input, core]: [&str; 2], rows: usize, owner: usize) -> [serde_json::Value; 2] {
         let [k, n] = ["input_features", "output_features"].map(|key| policy[key].as_u64().unwrap() as usize);
-        let entry = |name: &str, pointers: &[&str], n: usize, more: serde_json::Value| {
+        let entry = |name: &str, pointers: &[&str], n: usize, scratch: usize, more: serde_json::Value| {
             let mut geometry = json!({"input_features": k, "output_features": n, "codebook": policy["codebook"],
                 "max_rows": rows, "exact_row_cap": rows, "activation_precision": "int8_k128"});
             geometry.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
             json!({"name": name, "capacity_rows": rows, "pointers": pointers.iter().map(|n| json!({"name": n})).collect::<Vec<_>>(),
                 "scalars": [{"type": "int32"}, {"type": "int32"}],
-                "scratch_bytes_at_capacity": {"scratch": fitq_a8_decode_scratch_bytes(rows, k, n).unwrap()}, "geometry": geometry})
+                "scratch_bytes_at_capacity": {"scratch": scratch}, "geometry": geometry})
         };
-        [entry(input, A8_DECODE_INPUT, owner, json!({})),
-            entry(core, A8_DECODE_CORE, n, json!({"abi_version": 1, "fitq_abi": 1, "bits": policy["bits"], "sharded_side": policy["sharded_side"],
-                "rotation_count": 1, "input_dtype": "bf16", "prequant_input": true, "counter_owner": owner == n}))]
+        [entry(input, A8_DECODE_INPUT, owner, fitq_a8_decode_scratch_bytes(rows, k, owner).unwrap(), json!({})),
+            entry(core, A8_DECODE_CORE, n, fitq_a8_decode_core_scratch_bytes(rows, k, n, owner == n).unwrap(),
+                json!({"abi_version": 1, "fitq_abi": 1, "bits": policy["bits"], "sharded_side": policy["sharded_side"], "rotation_count": 1, "input_dtype": "bf16", "prequant_input": true, "counter_owner": owner == n}))]
     }
 
     #[test]
@@ -5134,11 +5158,18 @@ mod a8_tests {
         assert!(DenseTrellisPolicy::parse(&policy).is_err(), "a core without its input step");
         policy["a8_decode_input"] = json!("input_a8_decode");
         let names = ["dense_trellis_k6_input_a8_decode", "dense_trellis_k6_core_a8_decode"];
-        for owner in [1024, 2048] {
+        // The projection's own input step, a wider matrix's and a narrower one's.
+        for owner in [1024, 2048, 512] {
             let ok = manifest(policy.clone(), decode_entries(&policy, names, 64, owner).into());
             assert_eq!(validate(&ok, 64).unwrap().unwrap(), A8Bundle { programs: names.map(String::from).into(), capacity_rows: 64,
-                scratch: fitq_a8_decode_scratch_bytes(64, 4096, owner).unwrap() }, "the larger scratch of the pair");
+                scratch: fitq_a8_decode_scratch_bytes(64, 4096, owner).unwrap() }, "the input step's scratch");
             assert!(validate(&ok, 65).is_err() && validate(&ok, 0).is_err());
+            // The counters' owner is the core of the input step's own matrix, no other and no less.
+            let mut wrong = decode_entries(&policy, names, 64, owner);
+            wrong[1]["geometry"]["counter_owner"] = json!(owner != 1024);
+            wrong[1]["scratch_bytes_at_capacity"]["scratch"] =
+                json!(fitq_a8_decode_core_scratch_bytes(64, 4096, 1024, owner != 1024).unwrap());
+            assert!(validate(&manifest(policy.clone(), wrong.into()), 64).is_err(), "owner {owner}");
         }
         assert!(validate(&manifest(policy.clone(), vec![]), 64).is_err(), "named but missing records");
         // Each record against the projection, and the input step against the core: width, capacity, precision, owner.
@@ -5205,7 +5236,7 @@ mod a8_tests {
         assert!(d.bind_a8_decode(&programs, 65).is_err() && d.bind_a8_decode(&programs, 0).is_err());
         d.bind_a8_decode(&programs, 64).unwrap();
         let scratch = d.a8_decode_scratch_bytes().unwrap();
-        assert_eq!(scratch, fitq_a8_decode_scratch_bytes(64, k, 2 * n).unwrap(), "the input step's, the larger one");
+        assert_eq!(scratch, fitq_a8_decode_scratch_bytes(64, k, 2 * n).unwrap(), "the input step's");
         assert_eq!([DispatchStep::Decode, DispatchStep::Prefill].map(|step| d.input_program(step)), ["int8_in", "in"]);
         assert!(d.reuses_input(DispatchStep::Decode));
         let mut base = 0x1000_0000usize;
