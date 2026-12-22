@@ -12,7 +12,7 @@ use cuteafd_loader_placement::{formats::trellis_core::CoreProjection, formats::t
 use cuteafd_loader_placement::formats::native_attention::NativeLayout;
 use cuteafd_loader_placement::formats::mul1_prefill::{self, Dense, OwnerLayout, Output, Precision};
 use cuteafd_loader_placement::plan::fitq_prefill::{CorePrecision, Policy};
-use cuteafd_ffi::draft_projection::ProjectionOutput;
+use cuteafd_ffi::{dense_trellis::A8StackKey, draft_projection::ProjectionOutput};
 use anyhow::{ensure, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,6 +21,38 @@ const LAYERS: &str = "model.language_model.layers.";
 /// The target layer a keep-list stem belongs to (`None` for `lm_head`).
 pub fn stem_layer(stem: &str) -> Option<usize> {
     stem.strip_prefix(LAYERS)?.split_once('.')?.0.parse().ok()
+}
+
+/// Matrices of a layer that INT8 decode runs in one launch (#1119), `(engine name, checkpoint leaf)` in the row order the
+/// stage after them reads: the attention's packed `q | k | v | index_qk` rows and the shared expert's `gate | up`.
+pub const A8_STACKS: [&[(&str, &str)]; 2] = [
+    &[("q", "self_attn.q_proj"), ("k", "self_attn.k_proj"), ("v", "self_attn.v_proj"),
+        ("index_qk", "self_attn.indexer.index_qk_proj")],
+    &[("shared.gate", "mlp.shared_expert.gate_proj"), ("shared.up", "mlp.shared_expert.up_proj")],
+];
+
+/// `qwen4moe_shared_act` on gate and up rows that already lie side by side, exported with the INT8 decode programs.
+pub const A8_JOINED_ACT: &str = "dense_trellis_k6_qwen4moe_shared_act_joined";
+
+/// The stack of whole FITQ matrices `(K, N, codebook, bits)` in row order; `None` unless all have one input width and one
+/// code. Whether a layer's matrices also have equal input signs is known at load only: such a layer then launches them
+/// one by one, on scratch that covers both.
+pub fn a8_stack_key(matrices: &[(usize, usize, &str, usize)]) -> Option<A8StackKey> {
+    let &(input, _, codebook, bits) = matrices.first()?;
+    (codebook.starts_with("fitq_") && matrices.iter().all(|m| (m.0, m.2, m.3) == (input, codebook, bits)))
+        .then(|| A8StackKey { input, widths: matrices.iter().map(|m| m.1).collect(), bits, codebook: codebook.to_owned() })
+}
+
+/// Every stack of the layers in `body`.
+fn body_stacks(body: &[CoreWeightLayout]) -> BTreeSet<A8StackKey> {
+    let matrices = body.iter().map(|w| (w.stem.as_str(), (w.shape[1], w.shape[0], w.codebook.native_name(w.bits), w.width())))
+        .collect::<BTreeMap<_, _>>();
+    body.iter().filter_map(|w| Some((w.stem.as_str(), A8_STACKS.iter().find(|stack| w.stem.ends_with(stack[0].1))?)))
+        .filter_map(|(first, stack)| {
+            let layer = first.strip_suffix(stack[0].1)?;
+            let group = stack.iter().map(|(_, leaf)| matrices.get(format!("{layer}{leaf}").as_str()).copied()).collect::<Option<Vec<_>>>()?;
+            a8_stack_key(&group)
+        }).collect()
 }
 
 /// How a split core view stores its keep-list.
@@ -148,6 +180,8 @@ impl SlotScratch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreRankLayout {
     pub body: Vec<CoreWeight>,
+    /// The stacked INT8 decode launches the decode slot has programs and room for; empty when it decodes at 16 bits.
+    pub a8_stacks: Vec<A8StackKey>,
     pub stages: [CoreStageLayout; 2],
     pub projections: [SlotScratch; 2],
     /// The LM head's target scratch (rank 0 only): the trellis head at the decode width, the
@@ -383,7 +417,26 @@ impl CoreCharges {
             mul1_programs.extend(layout.programs().into_iter().map(|name| format!("{}{name}", cuteafd_ffi::v41_core::PREFIX)));
             Ok(Some(layout))
         };
+        let mut stacks = BTreeMap::new();
+        if prefill.fitq_decode == Policy::Int8 {
+            for key in bodies.iter().flat_map(|body| body_stacks(body)).collect::<BTreeSet<_>>() {
+                let bundle = cuteafd_ffi::dense_trellis::package_a8_stack(manifest, &key, decode_rows)?
+                    .with_context(|| format!("int8 decode: the package has no stacked FITQ INT8 decode program for K{} N{:?} \
+                        ({}); use placement inputs exported with --fitq-a8-decode by this version or set EXL3_DECODE=exact",
+                        key.input, key.widths, key.codebook))?;
+                programs.extend(bundle.programs);
+                if key.widths == [cfg.shared_intermediate; 2] {
+                    ensure!(manifest["programs"].as_array().is_some_and(|all| all.iter().any(|p| p["name"] == A8_JOINED_ACT)),
+                        "int8 decode: the package lacks {A8_JOINED_ACT}, which reads the stacked gate and up rows");
+                    programs.insert(A8_JOINED_ACT.to_owned());
+                }
+                stacks.insert(key, bundle.scratch);
+            }
+        }
         let ranks = bodies.into_iter().enumerate().map(|(rank, body)| -> Result<CoreRankLayout> {
+            let a8_stacks = if stacks.is_empty() { BTreeSet::new() } else { body_stacks(&body) };
+            let mut decode = projection(&body, decode_rows, false)?;
+            for key in &a8_stacks { decode.cover_a8_stack(key.output(), stacks[key])?; }
             let prefill = match mul1_route(&body, sms[rank])? {
                 Some(owner) => SlotScratch::Mul1 { chain: (owner.precision == Precision::A16)
                     .then(|| projection(&body, prefill_rows, true)).transpose()?, owner },
@@ -391,7 +444,8 @@ impl CoreCharges {
             };
             Ok(CoreRankLayout {
                 stages: [CoreStageLayout::new(cfg, decode_rows)?, CoreStageLayout::new(cfg, prefill_rows)?],
-                projections: [SlotScratch::Chain(projection(&body, decode_rows, false)?), prefill],
+                projections: [SlotScratch::Chain(decode), prefill],
+                a8_stacks: a8_stacks.into_iter().collect(),
                 target_head: if rank == 0 { head_scratch(decode_rows)? } else { None },
                 body: body.into_iter().map(CoreWeight::Trellis).collect(),
             })
@@ -449,6 +503,7 @@ impl CoreCharges {
                 stages: [CoreStageLayout::new(cfg, decode_rows)?, CoreStageLayout::new(cfg, prefill_rows)?],
                 projections: [SlotScratch::Chain(fp8_scratch(decode_rows)), SlotScratch::Chain(fp8_scratch(prefill_rows))],
                 target_head: (rank == 0).then(|| fp8_scratch(head_rows)),
+                a8_stacks: Vec::new(),
                 body: body.into_iter().map(CoreWeight::Fp8).collect(),
             })
         }).collect::<Result<Vec<_>>>()?;
@@ -476,6 +531,29 @@ mod tests {
     fn cfg() -> Result<Qwen4Config> {
         let config = serde_json::from_str(include_str!("../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"))?;
         Ok(Qwen4Config::from_moe_hf(&config)?)
+    }
+
+    /// A layer stacks a group only when every matrix of it is there, in one FITQ code and one input width.
+    #[test]
+    fn stacks_need_a_whole_group_of_one_code() {
+        let weight = |layer: &str, leaf: &str, n: usize, bits: usize, codebook| CoreWeightLayout { stem: format!("{layer}{leaf}"),
+            side: TrellisSide::Output, rank: 0, ranks: 1, shape: [n, 2048], bytes: 0, bits, codebook };
+        let attention = |layer: &str, bits: [usize; 4], book| A8_STACKS[0].iter().zip([8192, 512, 512, 640]).zip(bits)
+            .map(|(((_, leaf), n), bits)| weight(layer, leaf, n, bits, book)).collect::<Vec<_>>();
+        let widths = |body: &[CoreWeightLayout]| body_stacks(body).into_iter().map(|key| key.widths).collect::<Vec<_>>();
+        let (fitq, q4k6) = (Exl3Codebook::FitqF32, cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6);
+        let full = attention("model.language_model.layers.3.", [q4k6; 4], fitq);
+        assert_eq!(widths(&full), [vec![8192, 512, 512, 640]]);
+        assert_eq!(widths(&[full.clone(), attention("model.language_model.layers.7.", [q4k6; 4], fitq)].concat()).len(), 1, "one per shape");
+        // `k_proj` of another layer never completes a group, and neither code nor codebook may differ.
+        assert!(widths(&full[..3]).is_empty());
+        let mut split = full.clone();
+        split[1].stem = "model.language_model.layers.4.self_attn.k_proj".into();
+        assert!(widths(&split).is_empty());
+        assert!(widths(&attention("model.language_model.layers.3.", [q4k6, 8, q4k6, q4k6], fitq)).is_empty());
+        assert!(widths(&attention("model.language_model.layers.3.", [q4k6; 4], Exl3Codebook::Mul1)).is_empty());
+        let shared = A8_STACKS[1].iter().map(|(_, leaf)| weight("mtp.layers.0.", leaf, 512, q4k6, fitq)).collect::<Vec<_>>();
+        assert_eq!(widths(&shared), [vec![512, 512]], "the draft layer's too");
     }
 
     #[test]

@@ -4262,6 +4262,42 @@ pub mod test_fixture {
                     64, k, n, owners[&k].0 == n)?},
             }));
         }
+        // One launch for the shared expert's gate and up, and one for the attention's four input projections.
+        let mut stacks = Vec::new();
+        for (stem, widths, counters) in [("shared_gate_up", vec![512usize, 512], false), ("qkv_index", vec![8192, 512, 512, 640], true)] {
+            let (k, n) = (2048usize, widths.iter().sum::<usize>());
+            let (owner, codebook) = (if counters { n } else { owners[&k].0 }, &owners[&k].1);
+            let bits = manifest["families"]["dense_trellis_k6"]["row_policies"].as_array().context("row policies")?.iter()
+                .find(|p| p["codebook"] == *codebook).context("codebook")?["bits"].clone();
+            let step = if counters { format!("trellis_input_{stem}_a8_decode") } else { format!("trellis_input_k{k}_a8_decode") };
+            stacks.push(json!({"stack": stem, "input_features": k, "output_widths": widths, "bits": bits, "codebook": codebook,
+                "input_program": step, "input_owner": owner, "core_program": format!("trellis_{stem}_a8_decode"),
+                "output_program": format!("trellis_output_{stem}")}));
+            let mut record = |name: String, pointers: Vec<String>, scratch: Value, geometry: Value| cores.push(json!({
+                "name": format!("dense_trellis_k6_{name}"), "capacity_rows": 64, "geometry": geometry,
+                "pointers": pointers.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                "scalars": [json!({"type": "int32"}), json!({"type": "int32"})], "scratch_bytes_at_capacity": scratch}));
+            let numbered = |name: &str| (0..widths.len()).map(|i| format!("{name}_{i}")).collect::<Vec<_>>();
+            let named = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+            if counters {
+                record(step, named(&["x", "suh", "scratch"]),
+                    json!({"scratch": cuteafd_ffi::dense_trellis::fitq_a8_decode_scratch_bytes(64, k, n)?}),
+                    json!({"activation_precision": "int8_k128", "input_features": k, "output_features": n,
+                        "codebook": codebook, "max_rows": 64, "exact_row_cap": 64}));
+            }
+            record(format!("trellis_{stem}_a8_decode"), [numbered("payload"), named(&["scratch", "output"])].concat(),
+                json!({"scratch": cuteafd_ffi::dense_trellis::fitq_a8_decode_core_scratch_bytes(64, k, n, counters)?}),
+                json!({"abi_version": 1, "activation_precision": "int8_k128", "input_dtype": "bf16", "input_features": k,
+                    "output_features": n, "output_widths": widths, "bits": bits, "codebook": codebook, "sharded_side": 1,
+                    "rotation_count": 1, "max_rows": 64, "exact_row_cap": 64, "fitq_abi": 1, "prequant_input": true,
+                    "counter_owner": counters}));
+            record(format!("trellis_output_{stem}"), [named(&["input"]), numbered("svh"), named(&["output"])].concat(), json!({}),
+                json!({"features": n, "widths": widths, "output_dtype": "bf16", "max_rows": 64, "exact_row_cap": 64}));
+        }
+        cores.push(json!({"name": super::super::core_admission::A8_JOINED_ACT, "capacity_rows": 4096,
+            "geometry": {"hidden": 2048, "inter": 512}, "scalars": [json!({"type": "int32"})], "scratch_bytes_at_capacity": {},
+            "pointers": [{"name": "x"}, {"name": "gate_up"}, {"name": "w_gate"}, {"name": "hidden"}, {"name": "logit"}]}));
+        manifest["families"]["dense_trellis_k6"]["a8_decode_stacks"] = json!(stacks);
         manifest["programs"].as_array_mut().context("programs")?.extend(cores);
         fs::write(manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
         let package = package_root_beside(manifest_path, &package_name(&pair))?;
@@ -5480,6 +5516,11 @@ print(json.dumps([[(marker, pair, tags[pair]) for marker, pair in uniform.items(
             let int8 = topology(rtx)?.with_decode(&catalog, request("int8")?)?;
             let (verified, priced) = (verify(&int8)?, build(&int8, Some(&manifest))?);
             let added = verified.dense_core_programs.iter().filter(|p| !bank.dense_core_programs.contains(p)).collect::<Vec<_>>();
+            let stacked = ["trellis_input_qkv_index_a8_decode", "trellis_qkv_index_a8_decode", "trellis_output_qkv_index",
+                "trellis_shared_gate_up_a8_decode", "trellis_output_shared_gate_up", "qwen4moe_shared_act_joined"]
+                .map(|name| format!("dense_trellis_k6_{name}"));
+            assert!(stacked.iter().all(|name| added.contains(&name)), "{added:?}");
+            let added = added.into_iter().filter(|p| !stacked.contains(p)).collect::<Vec<_>>();
             assert!(!added.is_empty() && added.iter().all(|p| p.ends_with("_a8_decode")), "{added:?}");
             assert!(!added.iter().any(|p| p.contains("lm_head")), "the head decodes at 16 bits");
             let widths = verified.core_charges.ranks.iter().flat_map(|rank| &rank.body).map(|w| w.shape()[1])
@@ -5491,12 +5532,18 @@ print(json.dumps([[(marker, pair, tags[pair]) for marker, pair in uniform.items(
                     (&exact.projections[1], &exact.stages, &exact.target_head));
                 let widest = int8.body.iter().map(|w| cuteafd_ffi::dense_trellis::fitq_a8_decode_scratch_bytes(64,
                     w.shape()[1], w.shape()[0]).unwrap()).max().unwrap();
+                assert_eq!(int8.a8_stacks.iter().map(|s| s.widths.clone()).collect::<Vec<_>>(),
+                    [vec![512, 512], vec![8192, 512, 512, 640]], "rank {rank}");
+                assert!(exact.a8_stacks.is_empty());
+                // q, k, v and index_qk side by side are the widest INT8 launch of K2048.
+                let widest = widest.max(cuteafd_ffi::dense_trellis::fitq_a8_decode_scratch_bytes(64, 2048, 9856).unwrap());
                 let mut expected = exact.projections[0].chain().unwrap().clone();
                 expected.extents.insert("a8", widest);
+                let accumulator = expected.extents.insert("accumulator", 64 * 9856 * 4).unwrap();
                 assert_eq!(int8.projections[0].chain().unwrap(), &expected, "rank {rank}");
                 let sum = |layout: &super::super::core_admission::CoreRankLayout| layout.requests().unwrap().iter()
                     .map(|(_, bytes)| bytes).sum::<u64>();
-                assert_eq!(sum(int8), sum(exact) + widest as u64, "rank {rank}");
+                assert_eq!(sum(int8), sum(exact) + (widest + 64 * 9856 * 4 - accumulator) as u64, "rank {rank}");
             }
             for (int8, exact) in priced.rtx_ranks.iter().zip(&table.rtx_ranks) {
                 let (int8_ws, exact_ws) = (int8.routed_workspace.unwrap(), exact.routed_workspace.unwrap());
