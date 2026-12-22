@@ -356,6 +356,10 @@ pub struct ProbeRecord {
     /// Executed unit count of the final prefill call; unknown unless reported by the engine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_prefill_units: Option<usize>,
+    /// The rows of each prefill step that carried this prompt, with those of the prompts packed beside it. Empty
+    /// unless the engine reports them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefill_steps: Vec<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub states: Vec<ProbeState>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -436,6 +440,11 @@ impl Probe {
 
     pub fn prefill_units(&self, units: usize) {
         self.with(|r| r.last_prefill_units = Some(units));
+    }
+
+    /// One more prefill step that carried this prompt, by all of its rows.
+    pub fn prefill_step(&self, rows: usize) {
+        self.with(|r| r.prefill_steps.push(rows));
     }
 
     /// Echo verified descriptors only, never the image's data URL.
@@ -736,6 +745,17 @@ mod tests {
         let mut legacy = value;
         legacy.as_object_mut().unwrap().remove("last_prefill_units");
         assert_eq!(serde_json::from_value::<ProbeRecord>(legacy).unwrap().last_prefill_units, None);
+    }
+
+    #[test]
+    fn prefill_steps_are_absent_until_reported_and_keep_their_order() {
+        let probe = Probe::new(ProbeSpec::default());
+        assert!(serde_json::to_value(probe.record()).unwrap().get("prefill_steps").is_none());
+        probe.prefill_step(4096);
+        probe.prefill_step(39);
+        let value = serde_json::to_value(probe.record()).unwrap();
+        assert_eq!(value["prefill_steps"], serde_json::json!([4096, 39]));
+        assert_eq!(serde_json::from_value::<ProbeRecord>(value).unwrap().prefill_steps, [4096, 39]);
     }
 
     #[test]

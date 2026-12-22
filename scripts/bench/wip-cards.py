@@ -3122,7 +3122,7 @@ def classify(row, launched):
         return 'preflight'
     if not launched:
         return 'launch'
-    if (row.get('quality') in ('fail', 'failed') and not row.get('opt_in_kv_quality')) or any(isinstance(row.get(k), dict) and row[k].get('status') in ('fail', 'failed') for k in ('cache', 'spec', 'lossless_set')):
+    if (row.get('quality') in ('fail', 'failed') and not row.get('opt_in_kv_quality')) or any(isinstance(row.get(k), dict) and row[k].get('status') in ('fail', 'failed', 'incomplete') for k in ('cache', 'spec', 'lossless_set')):
         return 'quality'
     return 'measurement'
 
@@ -3490,7 +3490,8 @@ def summarize_job(job, exit_code):
         lossless = lossless_set_result(report)
         if lossless:
             row['lossless_set'] = lossless
-            if lossless['status'] == 'fail':
+            if lossless['status'] not in ('pass', 'skipped'):
+                # An incomplete set (cases whose arms never got the same prefill) is no pass either.
                 fail(row, 'quality: spec_lossless_set: ' + lossless['summary'][:400], 'quality')
             if job['entry'].get('lossless_dump') and lossless['status'] != 'skipped' and not lossless.get('row_dump'):
                 # A server image without the option ignores it; the requested rows must exist.
@@ -3722,8 +3723,8 @@ def summarize_job(job, exit_code):
 
 
 def lossless_set_result(report):
-    """The spec_lossless_set panel's verdict: its gate over every case, or a
-    failure when the panel errored or produced no pass. Case evidence stays in
+    """The spec_lossless_set panel's verdict: its gate over every case (`pass`,
+    `fail` or `incomplete`), or a failure when the panel errored or produced no pass. Case evidence stays in
     report.json."""
     panel = next((p for p in report.get('panels', []) if p.get('id') == 'spec_lossless_set'), None)
     if panel is None:
@@ -3734,7 +3735,7 @@ def lossless_set_result(report):
     if not passes:
         return {'status': 'fail', 'summary': panel.get('error') or 'no pass recorded'}
     last = passes[-1]
-    result = {'status': 'pass' if last.get('gate') == 'pass' else 'fail', 'summary': last.get('summary', ''),
+    result = {'status': last['gate'] if last.get('gate') in ('pass', 'incomplete') else 'fail', 'summary': last.get('summary', ''),
               'passed': last.get('passed'), 'total': last.get('total'), 'set': last.get('set'),
               'failing': [r['id'] for r in last.get('rows', []) if not r.get('pass')]}
     if last.get('row_dump'):

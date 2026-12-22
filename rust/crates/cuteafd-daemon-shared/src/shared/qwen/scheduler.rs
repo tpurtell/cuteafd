@@ -1018,6 +1018,7 @@ mod readiness_tests {
         assert!(group.contains("probe::prefill_units(&p.job.probe, units)"));
         assert!(schedule.contains("PrefillUnitObserver::begin()"));
         assert!(schedule.contains("probe::prefill_units(&p.job.probe, units)"));
+        assert!(schedule.contains("probe::prefill_step(&p.job.probe, count)"), "a prompt that runs alone reports its own rows");
         Ok(())
     }
 }
@@ -1176,6 +1177,7 @@ fn prefill_group<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix,
     }
     let ends = group.iter().map(|p| p.plan.chunks.get(p.chunks).copied().unwrap_or(p.tokens.len())).collect::<Vec<_>>();
     let counts = group.iter().zip(&ends).map(|(p, end)| end - p.done).collect::<Vec<_>>();
+    let step_rows = counts.iter().sum();
     let caching = cache.enabled();
     let (result, phases) = isolated_phases(engine.profile(), || {
         let mut sequences = Vec::with_capacity(group.len());
@@ -1228,6 +1230,7 @@ fn prefill_group<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix,
                 p.failure = PrefillFailure::FailedPass;
             }
             p.commit_chunk(end, outcome)?;
+            probe::prefill_step(&p.job.probe, step_rows);
             p.ticket.prefill(count, p.chunks, p.plan.chunks.len(), timer);
             if let Some(units) = units.filter(|_| end == p.tokens.len()) {
                 probe::prefill_units(&p.job.probe, units);
@@ -1617,6 +1620,7 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 p.busy += timer.elapsed().as_secs_f64();
                 let outcome = result.inspect_err(|_| p.failure = PrefillFailure::FailedPass)?;
                 p.commit_chunk(end, outcome)?;
+                probe::prefill_step(&p.job.probe, count);
                 p.ticket.prefill(count, p.chunks, p.plan.chunks.len(), timer);
                 finish_point(engine, &family, &mut cache, p, neural)?;
                 Ok(if p.done == p.tokens.len() { Chunk::Done } else { Chunk::More })
@@ -3068,8 +3072,9 @@ mod probed_decode_tests {
             entries: 2, mark_slots: 0, keep_logits: false, min_tokens: 0 }, None)?;
         let mut receivers = Vec::new();
         let mut group = Vec::new();
+        let probes = [(); 2].map(|()| Probe::new(ProbeSpec::default()));
         for slot in 0..2 {
-            let (active, rx) = request(&dir, slot, None);
+            let (active, rx) = request(&dir, slot, Some(probes[slot as usize].clone()));
             receivers.push(rx);
             let tokens = vec![1 + slot as u32; 72];
             let placement = cache.admit_cold(&family, 64, 64, |pages| Placed { pages, len: 0, slot })?.placement;
@@ -3084,6 +3089,8 @@ mod probed_decode_tests {
         for outcome in prefill_group(&engine, &family, &mut cache, &mut selector, &mut group, true) {
             assert!(matches!(outcome?, Chunk::More));
         }
+        // Both members' chunks of 64 rows ran as one step.
+        assert!(probes.iter().all(|probe| probe.record().prefill_steps == [128]));
         assert_eq!(cache.peek(&group[0].tokens, true), 64);
         assert_eq!(cache.peek(&group[1].tokens, true), 0);
         assert_eq!(*engine.hint_events.borrow(), [

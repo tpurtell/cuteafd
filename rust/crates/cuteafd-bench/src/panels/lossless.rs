@@ -5,6 +5,13 @@
 //! a row that differs without a flip fails, so a lucky prompt cannot pass the
 //! gate. Fixed nonces make every failure replayable, and each case keeps its
 //! probe pair in the pass's `evidence` (report.json only, never rendered).
+//!
+//! Prompts that arrive together share a prefill step, and the step's size may
+//! change the last bits of a prefill (packed prefill is not batch-invariant).
+//! When a case's arms already part in the prefill's own row and were prefilled
+//! in steps of other sizes, the pair says nothing about speculation: its wave
+//! runs again, at most [`REPEATS`] times, and a case that never becomes
+//! comparable leaves the gate `incomplete`, not passed.
 use super::common::{plain, table};
 use super::{Ctx, Panel, Rates};
 use crate::baseline::{honoured, probe_of, top_two_margin, RowNoise};
@@ -20,6 +27,8 @@ pub const TOKENS: u64 = 128;
 pub const DEFAULT_NAME: &str = "spec-lossless-set-v1";
 const DEFAULT: &str = include_str!("../../../../../scripts/bench/fixtures/spec-lossless-set-v1.json");
 const MAX_CASES: usize = 64;
+/// How often a wave runs again for a case whose arms were prefilled in steps of other sizes.
+const REPEATS: usize = 2;
 /// Most cases in flight at once per arm.
 pub const MAX_CONCURRENCY: usize = 64;
 const MAX_PROMPT_BYTES: usize = 32 * 1024;
@@ -242,10 +251,34 @@ pub struct Verdict {
     pub prefix_noise_max: f64,
     pub prefix_noise_median: f64,
     pub reason: String,
+    /// `[drafts on, drafts off]` rows of the prefill steps, when they make this failing pair not comparable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incomparable_steps: Option<[Vec<usize>; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cached_tokens: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_identical: Option<bool>,
+}
+
+impl Verdict {
+    /// A failure that speculation has to answer for.
+    fn failed(&self) -> bool { !self.pass && self.incomparable_steps.is_none() }
+
+    /// Takes the verdict of a repeat. A failure stands whatever a repeat says, and so does a pass unless the repeat
+    /// fails.
+    fn superseded_by(&self, repeat: &Self) -> bool { !self.failed() && (repeat.failed() || !self.pass) }
+
+    fn label(&self) -> &'static str {
+        if self.pass { "lossless" } else if self.failed() { "FAIL" } else { "not comparable" }
+    }
+}
+
+/// The steps of a pair that parts because of its prefill: the row the prefill itself computed differs, and the
+/// engine reports steps of other sizes for the two arms.
+fn incomparable_steps(on: &ProbeRecord, off: &ProbeRecord, first_row: Option<usize>) -> Option<[Vec<usize>; 2]> {
+    let steps = [&on.prefill_steps, &off.prefill_steps];
+    (first_row == Some(0) && steps.iter().all(|steps| !steps.is_empty()) && steps[0] != steps[1])
+        .then(|| steps.map(Clone::clone))
 }
 
 /// Strict lossless judgment: equal ids, every off row present in the drafted
@@ -293,18 +326,27 @@ pub fn judge(id: &str, on: &ProbeRecord, off: &ProbeRecord) -> Verdict {
     } else {
         format!("ids identical, but drafts on recorded {} of {} rows ({missing} missing)", on.rows.len(), off.rows.len())
     };
+    let incomparable_steps = incomparable_steps(on, off, first_row);
+    let reason = match &incomparable_steps {
+        Some([on, off]) => format!("not comparable, prefilled in steps of {on:?} rows with drafts on and {off:?} off: {reason}"),
+        None => reason,
+    };
     Verdict { id: id.into(), pass, tokens: b.len(), identical_prefix: same, first_token_divergence: first_token,
         divergent_tokens: first_token.map(|at| [a.get(at).copied(), b.get(at).copied()]), rows_compared: compared,
         rows_differ: differ.len(), first_row_divergence: first_row, margin_off, margin_on,
         prefix_rows_compared: noise.compared, prefix_rows_identical: noise.identical, prefix_noise_max: noise.max,
-        prefix_noise_median: noise.median, reason, cached_tokens: None, output_identical: None }
+        prefix_noise_median: noise.median, reason, incomparable_steps, cached_tokens: None, output_identical: None }
 }
 
 /// The probe pair as kept evidence: ids, row hashes and top two per row.
 pub(crate) fn evidence(configuration: &crate::report::Configuration, case: &Case, on: &ProbeRecord, off: &ProbeRecord) -> Value {
-    let record = |r: &ProbeRecord| json!({"engine": r.engine, "cold": r.cold, "no_speculation": r.no_speculation,
-        "generated": r.generated, "rows": r.rows.iter().map(|row| json!({"position": row.position, "hash": row.hash,
-            "top": row.top})).collect::<Vec<_>>()});
+    let record = |r: &ProbeRecord| {
+        let mut value = json!({"engine": r.engine, "cold": r.cold, "no_speculation": r.no_speculation,
+            "generated": r.generated, "rows": r.rows.iter().map(|row| json!({"position": row.position, "hash": row.hash,
+                "top": row.top})).collect::<Vec<_>>()});
+        if !r.prefill_steps.is_empty() { value["prefill_steps"] = json!(r.prefill_steps); }
+        value
+    };
     crate::request::thinking_off(configuration, json!({"nonce": case.nonce, "text": case.text(), "max_tokens": TOKENS, "thinking": "disabled", "temperature": 0,
         "prompt_ids": off.prompt_ids, "on": record(on), "off": record(off)}))
 }
@@ -314,14 +356,17 @@ pub fn aggregate(set: &CaseSet, speculator: &str, verdicts: &[Verdict], evidence
     let passed = verdicts.iter().filter(|v| v.pass).count();
     let total = set.cases.len();
     let complete = verdicts.len() == total;
-    let gate = if complete && passed == total { "pass" } else { "fail" };
+    let gate = if complete && passed == total { "pass" }
+        else if complete && !verdicts.iter().any(Verdict::failed) { "incomplete" }
+        else { "fail" };
     let failing: Vec<String> = verdicts.iter().filter(|v| !v.pass).map(|v| format!("{}: {}", v.id, v.reason)).collect();
     let summary = if gate == "pass" {
         format!("{speculator}: {passed}/{total} cases lossless (ids and row hashes identical)")
     } else if failing.is_empty() {
         format!("{speculator}: {passed}/{total} cases ran")
     } else {
-        format!("{speculator}: {passed}/{total} lossless; {}", failing.join("; "))
+        let incomplete = if gate == "incomplete" { ", incomplete" } else { "" };
+        format!("{speculator}: {passed}/{total} lossless{incomplete}; {}", failing.join("; "))
     };
     let cases: std::collections::HashMap<&str, &Case> = set.cases.iter().map(|c| (c.id.as_str(), c)).collect();
     let rows: Vec<Value> = verdicts.iter().map(|v| {
@@ -338,7 +383,7 @@ pub fn aggregate(set: &CaseSet, speculator: &str, verdicts: &[Verdict], evidence
         }
         row
     }).collect();
-    let table_rows = verdicts.iter().map(|v| vec![json!(v.id), json!(if v.pass { "lossless" } else { "FAIL" }),
+    let table_rows = verdicts.iter().map(|v| vec![json!(v.id), json!(v.label()),
         json!(v.first_token_divergence), json!(v.first_row_divergence), json!(v.margin_off.or(v.margin_on)),
         json!(format!("{}/{}", v.prefix_rows_identical, v.prefix_rows_compared)), json!(v.prefix_noise_max),
         json!(v.reason)]).collect();
@@ -417,56 +462,57 @@ fn run_cases(ctx: &Ctx<'_>, dump: Option<(&RowDump, &std::path::Path)>) -> Resul
             schedule.extend((0..total).step_by(n).map(|i| (off, i..(i + n).min(total))));
         }
     }
-    {
-        for (w, (off, range)) in schedule.into_iter().enumerate() {
-            let label = if off { "off" } else { "on" };
-            let wave = &set.cases[range.clone()];
-            ctx.progress.step(w as f64 / (2.0 * total as f64 / wave.len() as f64).max(1.0),
-                format!("lossless {label} {}-{}/{total}", range.start + 1, range.end));
-            let in_flight = std::sync::atomic::AtomicUsize::new(0);
-            let max = std::sync::atomic::AtomicUsize::new(0);
-            let results: Vec<Result<crate::client::Chat>> = std::thread::scope(|scope| {
-                let handles: Vec<_> = wave.iter().map(|case| {
-                    let (in_flight, max, spec) = (&in_flight, &max, arm_spec(case, off));
-                    scope.spawn(move || -> Result<crate::client::Chat> {
-                        use std::sync::atomic::Ordering::SeqCst;
-                        max.fetch_max(in_flight.fetch_add(1, SeqCst) + 1, SeqCst);
-                        if warm && !off {
-                            let prime = ctx.client.chat(plain(ctx.client, &case.text(), TOKENS), Some(ProbeSpec {
-                                cold: false, pair_exempt: true, ..ProbeSpec::default()
-                            })).with_context(|| format!("{} cache prime", case.id))?;
-                            let record = probe_of(&prime)?;
-                            anyhow::ensure!(honoured(record) && !record.cold && !record.no_speculation,
-                                "{}: engine did not honour cache-eligible speculation-on priming", case.id);
-                            anyhow::ensure!(record.prompt_ids.len() as u64 >= retention.saturating_mul(2).max(1024),
-                                "{}: warm prompt did not exceed retention minimum", case.id);
-                        }
-                        let reply = ctx.client.chat(plain(ctx.client, &case.text(), TOKENS), Some(spec));
-                        in_flight.fetch_sub(1, SeqCst);
-                        let reply = reply.with_context(|| format!("{} drafts {label}", case.id))?;
-                        probe_of(&reply)?;
-                        Ok(reply)
-                    })
-                }).collect();
-                handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("request thread panicked")))).collect()
-            });
-            for (i, result) in range.clone().zip(results) {
-                let record = result?;
-                if !off {
-                    anyhow::ensure!(honoured(probe_of(&record)?), "this engine does not run benchmark probes");
-                }
-                arms[off as usize][i] = Some(record);
+    let steps = schedule.len();
+    let mut run_wave = |w: usize, off: bool, range: std::ops::Range<usize>, repeat: usize| -> Result<Vec<crate::client::Chat>> {
+        let label = if off { "off" } else { "on" };
+        let wave = &set.cases[range.clone()];
+        let shown = format!("lossless {label} {}-{}/{total}", range.start + 1, range.end);
+        if repeat == 0 { ctx.progress.step(w as f64 / steps as f64, shown) }
+        else { ctx.progress.step(1.0, format!("{shown}, repeat {repeat}")) }
+        let in_flight = std::sync::atomic::AtomicUsize::new(0);
+        let max = std::sync::atomic::AtomicUsize::new(0);
+        let results: Vec<Result<crate::client::Chat>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = wave.iter().map(|case| {
+                let (in_flight, max, spec) = (&in_flight, &max, arm_spec(case, off));
+                scope.spawn(move || -> Result<crate::client::Chat> {
+                    use std::sync::atomic::Ordering::SeqCst;
+                    max.fetch_max(in_flight.fetch_add(1, SeqCst) + 1, SeqCst);
+                    if warm && !off {
+                        let prime = ctx.client.chat(plain(ctx.client, &case.text(), TOKENS), Some(ProbeSpec {
+                            cold: false, pair_exempt: true, ..ProbeSpec::default()
+                        })).with_context(|| format!("{} cache prime", case.id))?;
+                        let record = probe_of(&prime)?;
+                        anyhow::ensure!(honoured(record) && !record.cold && !record.no_speculation,
+                            "{}: engine did not honour cache-eligible speculation-on priming", case.id);
+                        anyhow::ensure!(record.prompt_ids.len() as u64 >= retention.saturating_mul(2).max(1024),
+                            "{}: warm prompt did not exceed retention minimum", case.id);
+                    }
+                    let reply = ctx.client.chat(plain(ctx.client, &case.text(), TOKENS), Some(spec));
+                    in_flight.fetch_sub(1, SeqCst);
+                    let reply = reply.with_context(|| format!("{} drafts {label}", case.id))?;
+                    probe_of(&reply)?;
+                    Ok(reply)
+                })
+            }).collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("request thread panicked")))).collect()
+        });
+        let records = results.into_iter().map(|result| {
+            let record = result?;
+            if !off {
+                anyhow::ensure!(honoured(probe_of(&record)?), "this engine does not run benchmark probes");
             }
-            waves.push(json!({"arm": label, "wave": w, "cases": wave.len(),
-                "max_in_flight": max.load(std::sync::atomic::Ordering::SeqCst)}));
-        }
+            Ok(record)
+        }).collect::<Result<Vec<_>>>()?;
+        let mut wave = json!({"arm": label, "wave": w, "cases": wave.len(),
+            "max_in_flight": max.load(std::sync::atomic::Ordering::SeqCst)});
+        if repeat > 0 { wave["repeat"] = json!(repeat); }
+        waves.push(wave);
+        Ok(records)
+    };
+    for (w, (off, range)) in schedule.into_iter().enumerate() {
+        for (i, record) in range.clone().zip(run_wave(w, off, range, 0)?) { arms[off as usize][i] = Some(record); }
     }
-    let mut dumped = Vec::new();
-    let mut verdicts = Vec::new();
-    let mut kept = serde_json::Map::new();
-    for (i, case) in set.cases.iter().enumerate() {
-        let selected = dump.filter(|(d, _)| d.cases.contains(&case.id)).map(|(d, _)| d);
-        let (on_chat, off_chat) = (arms[0][i].as_ref().unwrap(), arms[1][i].as_ref().unwrap());
+    let verdict_of = |case: &Case, on_chat: &crate::client::Chat, off_chat: &crate::client::Chat| -> Result<Verdict> {
         let (on, off) = (probe_of(on_chat)?, probe_of(off_chat)?);
         let mut verdict = judge(&case.id, on, off);
         if verdict.pass && !(on.cold == !warm && off.cold && off.no_speculation && !on.no_speculation) {
@@ -481,6 +527,7 @@ fn run_cases(ctx: &Ctx<'_>, dump: Option<(&RowDump, &std::path::Path)>) -> Resul
             verdict.output_identical = Some(identical);
             if on.cached_tokens < off.prompt_ids.len() {
                 verdict.pass = false;
+                verdict.incomparable_steps = None;
                 verdict.reason = format!("full prompt restore not exercised: cached {} of {} prompt tokens",
                     on.cached_tokens, off.prompt_ids.len());
             } else if !identical {
@@ -488,6 +535,36 @@ fn run_cases(ctx: &Ctx<'_>, dump: Option<(&RowDump, &std::path::Path)>) -> Resul
                 verdict.reason = format!("restored drafts-on output bytes differ from cold drafts-off; {}", verdict.reason);
             }
         }
+        Ok(verdict)
+    };
+    let [on, off] = arms;
+    let mut pairs = on.into_iter().zip(off).map(|(on, off)| Some([on?, off?])).collect::<Option<Vec<_>>>()
+        .context("a lossless wave returned no record")?;
+    let mut verdicts = set.cases.iter().zip(&pairs).map(|(case, [on, off])| verdict_of(case, on, off)).collect::<Result<Vec<_>>>()?;
+    // What the repeats replaced. A row dump shows one attempt, whose leaves are never written twice, so it isn't repeated.
+    let mut set_aside = Vec::new();
+    for repeat in 1..=if dump.is_some() { 0 } else { REPEATS } {
+        for start in (0..total).step_by(n) {
+            let range = start..(start + n).min(total);
+            if verdicts[range.clone()].iter().all(|v| v.incomparable_steps.is_none()) { continue; }
+            let on = run_wave(start / n, false, range.clone(), repeat)?;
+            let off = run_wave(start / n, true, range.clone(), repeat)?;
+            for (i, pair) in range.zip(on.into_iter().zip(off)) {
+                let pair = [pair.0, pair.1];
+                let verdict = verdict_of(&set.cases[i], &pair[0], &pair[1])?;
+                if !verdicts[i].superseded_by(&verdict) { continue; }
+                if let Some(steps) = &verdicts[i].incomparable_steps {
+                    set_aside.push(json!({"id": verdicts[i].id, "attempt": repeat, "prefill_steps": steps}));
+                }
+                (verdicts[i], pairs[i]) = (verdict, pair);
+            }
+        }
+    }
+    let mut dumped = Vec::new();
+    let mut kept = serde_json::Map::new();
+    for (i, (case, verdict)) in set.cases.iter().zip(&verdicts).enumerate() {
+        let selected = dump.filter(|(d, _)| d.cases.contains(&case.id)).map(|(d, _)| d);
+        let (on, off) = (probe_of(&pairs[i][0])?, probe_of(&pairs[i][1])?);
         if let (Some(d), Some(dir)) = (selected, &run_dir) {
             dumped.push(json!({"id": case.id, "nonce": case.nonce, "prompt_tokens": off.prompt_ids.len(),
                 "first_token_divergence": verdict.first_token_divergence,
@@ -500,8 +577,7 @@ fn run_cases(ctx: &Ctx<'_>, dump: Option<(&RowDump, &std::path::Path)>) -> Resul
             std::fs::write(dir.join("manifest.json"), serde_json::to_vec_pretty(&manifest)?)?;
         }
         kept.insert(case.id.clone(), evidence(&ctx.info.configuration, case, on, off));
-        verdicts.push(verdict);
-        ctx.progress.partial(aggregate(set, &speculator, &verdicts, serde_json::Map::new()));
+        ctx.progress.partial(aggregate(set, &speculator, &verdicts[..=i], serde_json::Map::new()));
     }
     let mut value = aggregate(set, &speculator, &verdicts, kept);
     if warm {
@@ -511,6 +587,7 @@ fn run_cases(ctx: &Ctx<'_>, dump: Option<(&RowDump, &std::path::Path)>) -> Resul
             row.as_array_mut().unwrap().extend([json!(verdict.cached_tokens), json!(verdict.identical_prefix), json!(verdict.output_identical)]);
         }
     }
+    if !set_aside.is_empty() { value["set_aside"] = json!(set_aside); }
     if n > 1 {
         value["concurrency"] = json!({"n": n, "waves": waves});
     }
@@ -571,6 +648,125 @@ mod tests {
             probe.spec.clone()
         }).collect());
         (base, worker)
+    }
+
+    /// An engine whose prompts arrive in waves of `wave` and are prefilled together, except those `alone` names by
+    /// attempt (0 the first run of a case) and arm; a prompt prefilled alone gets other bits in every row. `fault` plants a decode
+    /// fault from row 50 of a drafts-on answer.
+    fn packing_engine(requests: usize, alone: impl Fn(&str, usize, bool) -> bool + Send + 'static,
+        fault: impl Fn(&str, usize) -> bool + Send + 'static) -> (String, std::thread::JoinHandle<Vec<(String, bool)>>) {
+        use std::io::{BufRead, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let mut seen: Vec<(String, bool)> = Vec::new();
+            for _ in 0..requests {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
+                let (mut id, mut length) = (String::new(), 0usize);
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" { break; }
+                    let lower = line.to_lowercase();
+                    if let Some(v) = lower.strip_prefix(&format!("{}:", cuteafd_api::openai::probe::HEADER)) { id = v.trim().into(); }
+                    if let Some(v) = lower.strip_prefix("content-length:") { length = v.trim().parse().unwrap(); }
+                }
+                let mut bytes = vec![0; length];
+                reader.read_exact(&mut bytes).unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                let text = body["messages"][0]["content"].as_str().unwrap();
+                let case = text[2..text.find(']').unwrap()].to_string(); // "[n3] p"
+                let probe = cuteafd_api::openai::probe::registry().claim(&id).expect("registered probe");
+                let off = probe.spec.no_speculation;
+                let attempt = seen.iter().filter(|(c, o)| *c == case && *o == off).count();
+                let single = alone(&case, attempt, off);
+                probe.admitted("fake", &[9; 10], 0);
+                probe.prefill_step(if single { 10 } else { 30 });
+                for i in 0..TOKENS as usize {
+                    let lift = if single { 1e-2 } else { 0.0 } + if !off && i >= 50 && fault(&case, attempt) { 1e-3 } else { 0.0 };
+                    probe.row(10 + i, &[2.0 + lift, 1.0]);
+                    probe.token(0);
+                }
+                seen.push((case, off));
+                let event = json!({"choices": [{"delta": {"content": "x"}, "finish_reason": "stop"}]});
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+                    data: {event}\n\ndata: [DONE]\n\n").unwrap();
+            }
+            seen
+        });
+        (base, worker)
+    }
+
+    fn labels(value: &Value) -> Vec<&str> {
+        value["table"]["rows"].as_array().unwrap().iter().map(|row| row[1].as_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn a_pair_prefilled_in_steps_of_other_sizes_is_repeated_and_then_judged() {
+        let s = set(6);
+        // Only wave 1 (c3 to c5) runs again, both arms.
+        let (base, engine) = packing_engine(12 + 6, |case, attempt, off| case == "4" && attempt == 0 && off, |_, _| false);
+        let value = run_against(&base, &s, None, 3);
+        let seen = engine.join().unwrap();
+        assert_eq!((value["gate"].as_str(), value["passed"].as_u64()), (Some("pass"), Some(6)), "{value}");
+        let mut again: Vec<&(String, bool)> = seen[12..].iter().collect();
+        again.sort_by_key(|(case, off)| (*off, case.clone()));
+        assert_eq!(again.iter().map(|(case, off)| (case.as_str(), *off)).collect::<Vec<_>>(),
+            [("3", false), ("4", false), ("5", false), ("3", true), ("4", true), ("5", true)]);
+        assert_eq!(value["set_aside"], json!([{"id": "c4", "attempt": 1, "prefill_steps": [[30], [10]]}]));
+        assert_eq!(value["concurrency"]["waves"][4]["repeat"], 1);
+        assert_eq!(value["evidence"]["c4"]["off"]["prefill_steps"], json!([30]), "the evidence is the judged pair's");
+    }
+
+    #[test]
+    fn a_case_that_never_becomes_comparable_leaves_the_gate_incomplete() {
+        let s = set(3);
+        let (base, engine) = packing_engine(6 * (1 + REPEATS), |case, _, off| case == "1" && off, |_, _| false);
+        let value = run_against(&base, &s, None, 3);
+        engine.join().unwrap();
+        assert_eq!((value["gate"].as_str(), value["passed"].as_u64()), (Some("incomplete"), Some(2)), "{value}");
+        assert_eq!(labels(&value), ["lossless", "not comparable", "lossless"]);
+        let summary = value["summary"].as_str().unwrap();
+        assert!(summary.starts_with("dflash: 2/3 lossless, incomplete; c1: not comparable, prefilled in steps of [30] rows \
+            with drafts on and [10] off: "), "{summary}");
+    }
+
+    #[test]
+    fn a_decode_fault_fails_at_once_whatever_the_packing() {
+        let s = set(3);
+        // With the same steps in both arms nothing is repeated.
+        let (base, engine) = packing_engine(6, |_, _, _| false, |case, _| case == "1");
+        let value = run_against(&base, &s, None, 3);
+        engine.join().unwrap();
+        assert_eq!((value["gate"].as_str(), labels(&value)), (Some("fail"), vec!["lossless", "FAIL", "lossless"]), "{value}");
+        assert_eq!(value["rows"][1]["first_row_divergence"], 50);
+        // Repeating c0's wave clears no failure and may add one: c1 fails in the first run only, c2 in the repeat only.
+        let (base, engine) = packing_engine(12, |case, attempt, off| case == "0" && attempt == 0 && off,
+            |case, attempt| case == "1" && attempt == 0 || case == "2" && attempt == 1);
+        let value = run_against(&base, &s, None, 3);
+        engine.join().unwrap();
+        assert_eq!((value["gate"].as_str(), labels(&value)), (Some("fail"), vec!["lossless", "FAIL", "FAIL"]), "{value}");
+    }
+
+    #[test]
+    fn only_a_pair_that_parts_in_the_prefills_own_row_is_not_comparable() {
+        let with = |hashes: &[&str], steps: &[usize], off: bool| ProbeRecord { prefill_steps: steps.to_vec(),
+            ..record(&[1, 2, 3], hashes, off) };
+        let case = |on: (&[&str], &[usize]), off: (&[&str], &[usize])| judge("a", &with(on.0, on.1, false), &with(off.0, off.1, true));
+        let (plain, moved, late) = (["x", "y", "z"], ["p", "q", "r"], ["x", "y", "r"]);
+        for (on, off, failed, why) in [
+            ((&moved, &[942][..]), (&plain, &[64][..]), false, "other steps and another prefill row"),
+            ((&moved, &[64]), (&plain, &[64]), true, "the same steps"),
+            ((&late, &[942]), (&plain, &[64]), true, "the prefill came out the same, so decode parted"),
+            ((&moved, &[]), (&plain, &[]), true, "an engine that reports no steps"),
+            ((&moved, &[942]), (&plain, &[]), true, "one arm without steps, such as a restored prompt"),
+            ((&moved, &[4096, 39]), (&plain, &[4096, 100]), false, "another last step"),
+        ] {
+            let verdict = case((on.0, on.1), (off.0, off.1));
+            assert!(!verdict.pass && verdict.failed() == failed, "{why}: {verdict:?}");
+        }
+        assert!(case((&plain, &[942]), (&plain, &[64])).pass, "identical rows pass whatever the packing");
     }
 
     fn run_fake(set: &CaseSet, dump: Option<(&RowDump, &std::path::Path)>) -> (Value, Vec<ProbeSpec>) {

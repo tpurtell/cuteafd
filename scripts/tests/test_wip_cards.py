@@ -2739,3 +2739,13 @@ def test_prefill_schema_error_preserves_card_summary(tmp_path):
     assert row['prefill_timing_error'] == 'KeyError'
     assert row['status'] == 'pass' and row['exit_code'] == 0
     assert row['quality'] == 'fail' and row['opt_in_kv_quality']
+
+
+@pytest.mark.parametrize('gate, status', [('pass', 'pass'), ('incomplete', 'incomplete'), ('fail', 'fail'), (None, 'fail')])
+def test_a_lossless_set_that_is_not_passed_is_a_quality_failure(gate, status):
+    rows = [{'id': 'c0', 'pass': True}, {'id': 'c1', 'pass': gate == 'pass'}]
+    report = {'panels': [{'id': 'spec_lossless_set', 'passes': [{'gate': gate, 'passed': 1, 'total': 2, 'summary': 's', 'rows': rows}]}]}
+    result = cards.lossless_set_result(report)
+    assert result['status'] == status and result['failing'] == ([] if gate == 'pass' else ['c1'])
+    row = {'status': 'fail', 'lossless_set': result}
+    assert (cards.classify(row, True) == 'quality') == (status != 'pass')
