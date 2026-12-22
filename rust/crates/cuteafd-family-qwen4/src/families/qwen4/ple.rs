@@ -245,7 +245,7 @@ impl<'a> PleTable<'a> {
         if !ple.is_spark_backed() {
             ple.lock = Some(TableLock::start("ple", Arc::clone(ple.mapped.token_table()), |table| table.table(),
                 || cuteafd_bench::context::readiness_s().is_some(), || crate::shared::console::totals::active() > 0,
-                crate::shared::memory::budget::unfilled_host_prefix_bytes)?);
+                crate::shared::memory::budget::unfilled_host_cache_bytes)?);
         }
         Ok(ple)
     }

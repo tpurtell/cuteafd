@@ -150,12 +150,20 @@ fn sample_host_layout(cache: u64, tables: &[(&str, u64)], formulas: &[(&str, u64
     host_layout(memory, resident, cache, tables, deferred_logits, headroom)
 }
 
-/// Host prefix-cache bytes granted to this process but not allocated yet. The
-/// shared pool pins its whole quota before readiness, so this is zero then
-/// (less one chunk of rounding); an owner that fills later is still counted.
-pub fn unfilled_host_prefix_bytes() -> u64 {
+/// Budget of the media embedding cache, which fills with requests.
+static MEDIA_CACHE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A serving media encoder's embedding cache may grow to `bytes`.
+pub fn set_media_cache_bytes(bytes: u64) { MEDIA_CACHE_BYTES.store(bytes, std::sync::atomic::Ordering::Relaxed); }
+
+/// Host bytes granted to this process's caches at readiness but not taken yet:
+/// the media embedding cache, which is empty then, and the prefix cache's rest.
+/// The shared prefix pool pins its whole quota before readiness, so its rest is
+/// only chunk rounding; an owner that fills later is still counted.
+pub fn unfilled_host_cache_bytes() -> u64 {
     let quota = cuteafd_bench::context::kv().and_then(|kv| kv.host_bytes).unwrap_or(0);
     unfilled_host_prefix(quota, &cuteafd_ffi::memory_ledger::snapshot())
+        .saturating_add(MEDIA_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 fn unfilled_host_prefix(quota: u64, snapshot: &cuteafd_ffi::memory_ledger::Snapshot) -> u64 {
@@ -251,6 +259,11 @@ mod tests {
         assert_eq!(unfilled_host_prefix(100, &snapshot), 40);
         assert_eq!(unfilled_host_prefix(60, &snapshot), 0);
         assert_eq!(unfilled_host_prefix(0, &Snapshot::default()), 0);
+        // No other test of this binary serves media.
+        let before = unfilled_host_cache_bytes();
+        set_media_cache_bytes(9);
+        assert_eq!(unfilled_host_cache_bytes(), before + 9);
+        set_media_cache_bytes(0);
     }
 
     #[test]

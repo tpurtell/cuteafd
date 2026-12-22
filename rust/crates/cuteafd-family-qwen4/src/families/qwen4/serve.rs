@@ -355,6 +355,7 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
         let media_push = vision.as_mut().map(|vision| std::mem::take(&mut vision.push)).unwrap_or_default();
         media_push.commit()?;
         let preparer = vision.as_ref().map(|vision| vision.preparer.clone());
+        crate::shared::memory::budget::set_media_cache_bytes(if vision.is_some() { bytes as u64 } else { 0 });
         let encoder = vision.map_or(crate::shared::qwen::Encoder::Off, |vision| vision.encoder);
         let health = encoder.health_handle();
         let mut media = MediaAdmission::new(EmbeddingCache::new(bytes), encoder, 16);

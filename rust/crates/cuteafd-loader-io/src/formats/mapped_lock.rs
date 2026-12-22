@@ -90,7 +90,7 @@ pub struct LockHost<'a> {
     /// Bytes read and locked between two margin checks.
     pub piece: usize,
     pub ready: &'a dyn Fn() -> bool,
-    /// Host bytes this process has promised to other owners but not taken yet.
+    /// Host bytes this process has promised to its caches but not taken yet, read once at readiness.
     pub promised: &'a dyn Fn() -> u64,
     /// Requests are running: the lock then reads a tenth of the time.
     pub busy: &'a dyn Fn() -> bool,
