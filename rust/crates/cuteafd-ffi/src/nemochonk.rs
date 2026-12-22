@@ -6778,7 +6778,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        // Flash has 4 more programs than Nano (111 vs 107) because dsa_q_dim=8192 != shared_inter=7168,
+        // Flash has 4 more programs than Nano (104 vs 100) because dsa_q_dim=8192 != shared_inter=7168,
         // whereas Nano deduplicates dsa_q_dim=4096 == shared_inter=4096 (2 exact + 2 live).
         assert_eq!(flash_orig.len(), 104);
         let flash_all = NemoChonkGeometry::FLASH
@@ -6807,7 +6807,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(nano2_orig.len(), 116);
+        assert_eq!(nano2_orig.len(), 118);
         let nano2_all = NemoChonkGeometry::NANO_TP2
             .program_names(
                 &NemoChonkKvFormat::ALL,
@@ -6820,7 +6820,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(nano2_all.len(), 162);
+        assert_eq!(nano2_all.len(), 164);
 
         let flash2_orig = NemoChonkGeometry::FLASH_TP2
             .program_names(
@@ -6863,7 +6863,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(union_all.len(), 318);
+        assert_eq!(union_all.len(), 320);
         for name in &union_all {
             validate_program_name(name).unwrap();
         }

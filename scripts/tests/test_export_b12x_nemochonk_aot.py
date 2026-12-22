@@ -9,7 +9,7 @@ Covers:
 3. Stubbed factory dispatch across all 21 ``op`` builders (zero torch/CUDA required).
 4. Cross-language lockstep verification against ``rust/crates/cuteafd-ffi/src/nemochonk.rs``.
 5. Live offline SparkInfer SM120 AOT compile + C-header + operand/scalar/scratch/geometry
-   parity test across all 21 unique ``compile_*_aot`` builders (cleanly skipped when the
+   parity test across all 22 unique ``compile_*_aot`` builders (cleanly skipped when the
    pinned SparkInfer checkout does not yet ship ``nemochonk_{gdp,router,attn}``).
 """
 
@@ -64,13 +64,13 @@ def test_nemochonk_inventory_counts_dedup_and_name_bounds():
     expected_counts = [
         (("nano",), "original", 100),
         (("nano",), "all", 142),
-        (("nano2",), "original", 116),
-        (("nano2",), "all", 162),
+        (("nano2",), "original", 118),
+        (("nano2",), "all", 164),
         (("flash",), "original", 104),
         (("flash",), "all", 104),
         (("flash2",), "original", 130),
         (("flash2",), "all", 130),
-        (exporter.SUPPORTED_GEOMETRIES, "all", 318),
+        (exporter.SUPPORTED_GEOMETRIES, "all", 320),
     ]
     for geoms, view, want in expected_counts:
         plan = exporter.plan_programs(geometries=geoms, core_view=view)
