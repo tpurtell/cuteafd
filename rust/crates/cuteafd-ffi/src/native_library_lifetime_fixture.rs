@@ -36,6 +36,19 @@ pub struct PeerOperation { pub stream: usize, pub dst: usize, pub src: usize, pu
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamEventOp { pub stream: usize, pub event: usize, pub is_wait: bool }
 
+/// One recorded `cuteafd_router_select_softmax` call in [`Fixture::peer_ordering_model`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouterSelectOp {
+    pub device: i32,
+    pub stream: usize,
+    pub logits: usize,
+    pub ids: usize,
+    pub routing: usize,
+    pub rows: i32,
+    pub experts: i32,
+    pub topk: i32,
+}
+
 impl Fixture {
     pub fn directory(&self) -> &std::path::Path {
         self.module.parent().expect("fixture module has a directory")
@@ -524,6 +537,64 @@ impl Fixture {
             let (mut stream, mut event, mut is_wait) = (std::ptr::null_mut(), std::ptr::null_mut(), 0);
             if unsafe { fetch(ops.len(), &mut stream, &mut event, &mut is_wait) } != 0 { return Ok(ops); }
             ops.push(StreamEventOp { stream: stream as usize, event: event as usize, is_wait: is_wait != 0 });
+        }
+    }
+
+    /// Every peer-model `cuda_stream_synchronize` stream handle so far, in order: one for each `s` of [`Self::events`].
+    pub fn peer_syncs(&self, library: &NativeLibrary) -> Result<Vec<usize>> {
+        type Fetch = unsafe extern "C" fn(usize, *mut *mut c_void) -> i32;
+        // SAFETY: the fixture's export has this signature and writes one stream handle when it returns 0.
+        let fetch = unsafe { library.lib.get::<Fetch>(b"fixture_peer_sync")? };
+        let mut streams = Vec::new();
+        loop {
+            let mut stream = std::ptr::null_mut();
+            if unsafe { fetch(streams.len(), &mut stream) } != 0 { return Ok(streams); }
+            streams.push(stream as usize);
+        }
+    }
+
+    /// Every freed device buffer base pointer so far, in order: one for each `d` of [`Self::events`].
+    pub fn device_frees(&self, library: &NativeLibrary) -> Result<Vec<usize>> {
+        type Fetch = unsafe extern "C" fn(usize, *mut *const c_void) -> i32;
+        // SAFETY: the fixture's export has this signature and writes one freed pointer when it returns 0.
+        let fetch = unsafe { library.lib.get::<Fetch>(b"fixture_device_free")? };
+        let mut ptrs = Vec::new();
+        loop {
+            let mut ptr = std::ptr::null();
+            if unsafe { fetch(ptrs.len(), &mut ptr) } != 0 { return Ok(ptrs); }
+            ptrs.push(ptr as usize);
+        }
+    }
+
+    /// Every `cuteafd_router_select_softmax` call recorded in [`Self::peer_ordering_model`], in order.
+    pub fn router_select_ops(&self, library: &NativeLibrary) -> Result<Vec<RouterSelectOp>> {
+        type Fetch = unsafe extern "C" fn(
+            usize, *mut i32, *mut *mut c_void, *mut *const c_void, *mut *mut c_void,
+            *mut *mut c_void, *mut i32, *mut i32, *mut i32,
+        ) -> i32;
+        // SAFETY: the fixture's export has this signature and writes the eight outputs when it returns 0.
+        let fetch = unsafe { library.lib.get::<Fetch>(b"fixture_router_select_op")? };
+        let mut ops = Vec::new();
+        loop {
+            let (mut device, mut stream) = (0i32, std::ptr::null_mut());
+            let (mut logits, mut ids, mut routing) = (std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut());
+            let (mut rows, mut experts, mut topk) = (0i32, 0i32, 0i32);
+            if unsafe {
+                fetch(ops.len(), &mut device, &mut stream, &mut logits, &mut ids, &mut routing,
+                    &mut rows, &mut experts, &mut topk)
+            } != 0 {
+                return Ok(ops);
+            }
+            ops.push(RouterSelectOp {
+                device,
+                stream: stream as usize,
+                logits: logits as usize,
+                ids: ids as usize,
+                routing: routing as usize,
+                rows,
+                experts,
+                topk,
+            });
         }
     }
 
