@@ -639,8 +639,11 @@ const KERNEL_BACKENDS: &[&str] = &["grouped", "rank"];
 
 /// Deployment-only settings any pair may change: the listen address, the console
 /// unlock-link command (which embeds that port), and the memory observer context file path.
-/// None of these reaches a scored row.
-const DEPLOYMENT_SETTINGS: &[&str] = &["listen", "CUTEAFD_CONSOLE_LINK_COMMAND", "CUTEAFD_OBSERVER_CONTEXT_FILE"];
+/// None of these reaches a scored row. [`DUMP_ROOT_SETTING`] names the folder the scored rows are written to
+/// and read from; its path may differ, but both arms must set it or neither.
+const DEPLOYMENT_SETTINGS: &[&str] = &["listen", "CUTEAFD_CONSOLE_LINK_COMMAND", "CUTEAFD_OBSERVER_CONTEXT_FILE",
+    DUMP_ROOT_SETTING];
+const DUMP_ROOT_SETTING: &str = "CUTEAFD_PROBE_DUMP_ROOT";
 
 /// The Spark workers' endpoints, `host:port` separated by commas. The ports are deployment; the
 /// hosts, their number and their order are the layout.
@@ -911,6 +914,7 @@ fn comparison_settings(server: &serde_json::Value, cross_checkpoint: bool) -> Re
                 continue;
             }
             seen.insert(name.to_owned(), value.clone());
+            if name == DUMP_ROOT_SETTING && value.as_str() != Some("") { fixed.insert(name.to_owned(), true.into()); }
             // A listed name may also be absent on one arm (an option only one checkpoint takes).
             if !PRECISION_SETTINGS.contains(&name) && !DEPLOYMENT_SETTINGS.contains(&name)
                 && !(cross_checkpoint && QUANT_SELECTION_SETTINGS.contains(&name)) {
@@ -1996,6 +2000,29 @@ mod tests {
         assert!(compare(&with(&[(0, "int8"), (1, "int8"), (2, "6941000")]), &b, 0.005, 0.005, 100, 1).unwrap().pass);
         for only in [&[(2, "6941000")][..], &[(0, "int8"), (1, "int8"), (3, "2752")]] {
             assert!(compare(&with(only), &b, 0.005, 0.005, 100, 1).is_err(), "{only:?}");
+        }
+    }
+
+    /// Each arm of a pair may dump its scored rows into its own folder, but both or neither dump them.
+    #[test]
+    fn pairing_accepts_another_dump_folder_but_not_an_arm_without_one() {
+        const ROOT: &str = "CUTEAFD_PROBE_DUMP_ROOT";
+        let with = |settings: &[(&str, &str)]| {
+            let mut run = run(3, 8);
+            run.settings = serde_json::json!({"model": "checkpoint", "settings": settings.iter()
+                .map(|(name, value)| serde_json::json!({"name": name, "value": value, "source": "env"})).collect::<Vec<_>>()});
+            run
+        };
+        let b = with(&[("exl3-decode", "exact"), ("prefill-rows", "4096"), (ROOT, "/data/exact/probe-dumps")]);
+        let a = with(&[("exl3-decode", "int8"), ("prefill-rows", "4096"), (ROOT, "/data/int8/probe-dumps")]);
+        assert!(compare(&a, &b, 0.005, 0.005, 100, 1).unwrap().pass);
+        // Refused: one arm without a folder, on either side, and another setting beside the folder.
+        let without = with(&[("exl3-decode", "int8"), ("prefill-rows", "4096")]);
+        let empty = with(&[("exl3-decode", "int8"), ("prefill-rows", "4096"), (ROOT, "")]);
+        let other = with(&[("exl3-decode", "int8"), ("prefill-rows", "2752"), (ROOT, "/data/int8/probe-dumps")]);
+        for (a, b) in [(&without, &b), (&b, &without), (&empty, &b), (&other, &b)] {
+            let error = compare(a, b, 0.005, 0.005, 100, 1).unwrap_err().to_string();
+            assert!(error.contains("different nonprecision server settings"), "{error}");
         }
     }
 
