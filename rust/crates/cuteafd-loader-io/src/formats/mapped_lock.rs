@@ -24,6 +24,8 @@ use std::time::{Duration, Instant};
 
 /// [`LockHost::piece`] of a served table.
 pub const PIECE_BYTES: usize = 4 << 20;
+/// [`LockHost::slice`] of a served table.
+const SLICE_BYTES: usize = 1 << 20;
 /// While requests run, each piece is followed by a pause of this many times its read time.
 const BUSY_PAUSE: u32 = 9;
 /// How often the margin is checked. One check reads a few small kernel files,
@@ -69,6 +71,8 @@ pub struct LockHost<'a> {
     pub policy: LockPolicy,
     /// Bytes read and locked between two margin checks.
     pub piece: usize,
+    /// Bytes of one read; a stop waits for at most one.
+    pub slice: usize,
     pub ready: &'a dyn Fn() -> bool,
     /// Host bytes this process has promised to its caches but not taken yet, read once at readiness.
     pub promised: &'a dyn Fn() -> u64,
@@ -93,7 +97,7 @@ pub fn lock_when_ready(name: &str, table: &MappedTable, stop: &AtomicBool, host:
         Err(error) => Some(format!("available memory is unknown: {error:#}")),
     };
     let started = Instant::now();
-    let ended = lock_pieces(table, stop, host, &shortage);
+    let ended = lock_pieces(table, stop, host, &shortage, &|slice, buffer| table.read_piece(slice, buffer));
     if ended.is_none() {
         tracing::info!(table = name, locked_bytes = total, seconds = started.elapsed().as_secs_f64(), "mapped table locked in memory");
     }
@@ -121,22 +125,33 @@ pub fn lock_when_ready(name: &str, table: &MappedTable, stop: &AtomicBool, host:
 
 enum End { Stop, Short(String) }
 
+/// A payload range: part, offset in it, bytes.
+type Piece = (usize, u64, usize);
+
 /// Lock every piece, or say why not. A second thread reads the pieces, so that
-/// a read stuck in storage does not keep this one from checking the margin.
-fn lock_pieces(table: &MappedTable, stop: &AtomicBool, host: &LockHost<'_>, shortage: &dyn Fn(u64) -> Option<String>) -> Option<End> {
+/// a slow read does not keep this one from checking the margin. An early end
+/// unlocks at once and then waits for the slice being read, as dropping a warm
+/// waits for its chunk. Storage that never answers blocks both, and row reads too.
+fn lock_pieces(table: &MappedTable, stop: &AtomicBool, host: &LockHost<'_>, shortage: &dyn Fn(u64) -> Option<String>,
+    read: &(dyn Fn(Piece, &mut [u8]) -> Result<()> + Sync)) -> Option<End> {
     let promised = (host.promised)();
     if let Some(reason) = shortage(promised.saturating_add(table.warm_bytes())) { return Some(End::Short(reason)); }
     let pieces = table.lock_pieces(host.piece);
-    let mut left = pieces.len();
+    let (mut left, slice, over) = (pieces.len(), host.slice, &AtomicBool::new(false));
     thread::scope(|scope| {
         let (send, receive) = mpsc::sync_channel(0);
         scope.spawn(move || {
-            let mut buffer = vec![0; pieces.iter().map(|piece| piece.2).max().unwrap_or(0)];
-            for piece in pieces {
+            let mut buffer = vec![0; slice];
+            for piece @ (part, offset, length) in pieces {
                 let started = Instant::now();
-                let read = table.read_piece(piece, &mut buffer);
-                let failed = read.is_err();
-                if send.send((read.map(|()| piece), started.elapsed())).is_err() || failed { return; }
+                let mut result = Ok(());
+                for at in (0..length).step_by(slice) {
+                    if over.load(Ordering::Acquire) { return; }
+                    result = read((part, offset + at as u64, slice.min(length - at)), &mut buffer);
+                    if result.is_err() { break; }
+                }
+                let failed = result.is_err();
+                if send.send((result.map(|()| piece), started.elapsed())).is_err() || failed { return; }
             }
         });
         let mut resume = Instant::now();
@@ -161,7 +176,8 @@ fn lock_pieces(table: &MappedTable, stop: &AtomicBool, host: &LockHost<'_>, shor
             left -= 1;
             if (host.busy)() { resume = Instant::now() + BUSY_PAUSE * took; }
         };
-        // The scope waits for the reader's current read; the pages must not.
+        over.store(true, Ordering::Release);
+        // The scope waits for the reader's current slice; the pages must not.
         if ended.is_some() { table.unlock(); }
         ended
     })
@@ -176,7 +192,7 @@ impl TableLock {
         ready: impl Fn() -> bool + Send + 'static, busy: impl Fn() -> bool + Send + 'static,
         promised: impl Fn() -> u64 + Send + 'static) -> Result<Self> {
         let thread = TableWarm::spawn(&format!("{name}-lock"), move |stop| {
-            lock_when_ready(name, table(&owner), stop, &LockHost { policy: LockPolicy::default(), piece: PIECE_BYTES, ready: &ready, busy: &busy,
+            lock_when_ready(name, table(&owner), stop, &LockHost { policy: LockPolicy::default(), piece: PIECE_BYTES, slice: SLICE_BYTES, ready: &ready, busy: &busy,
                 promised: &promised, levels: &cuteafd_ffi::memory_levels, poll: READY_POLL });
         })?;
         Ok(Self { _thread: thread })
@@ -210,7 +226,7 @@ mod tests {
         levels: impl Fn(u64) -> anyhow::Result<Vec<MemoryLevel>>) -> (LockOutcome, u64) {
         let most = Cell::new(0);
         let outcome = lock_when_ready("test", table, stop, &LockHost { policy: LockPolicy { floor: MARGIN, share: 4 },
-            piece: PIECE as usize, ready: &|| true, busy: &|| true, promised: &|| promised,
+            piece: PIECE as usize, slice: PIECE as usize / 2, ready: &|| true, busy: &|| true, promised: &|| promised,
             levels: &|| { most.set(most.get().max(locked(table))); levels(locked(table)) }, poll: Duration::from_millis(1) });
         assert_eq!(locked(table), 0, "nothing stays locked");
         (outcome, most.get())
@@ -294,6 +310,39 @@ mod tests {
         });
         assert!(matches!(&outcome, LockOutcome::NotLocked { reason } if reason.contains("read")), "{outcome:?}");
         assert_eq!(most, 2 * PIECE);
+        Ok(())
+    }
+
+    #[test]
+    fn an_early_end_during_a_slow_read_unlocks_first_and_reads_no_further_slice() -> TestResult {
+        let (_file, table) = table()?;
+        for short in [false, true] {
+            let (stop, slices) = (AtomicBool::new(false), std::sync::atomic::AtomicUsize::new(0));
+            let (reading, unlocked) = (AtomicBool::new(false), AtomicBool::new(false));
+            // The first piece is read and locked. The first slice of the second then takes until the table is unlocked.
+            let read = |(_, offset, _): Piece, _: &mut [u8]| -> Result<()> {
+                slices.fetch_add(1, Ordering::Relaxed);
+                if offset < PIECE { return Ok(()); }
+                while locked(&table) != PIECE && !reading.load(Ordering::Acquire) { thread::yield_now(); }
+                reading.store(true, Ordering::Release);
+                let started = Instant::now();
+                while locked(&table) != 0 && started.elapsed() < Duration::from_secs(20) { thread::yield_now(); }
+                unlocked.store(locked(&table) == 0, Ordering::Release);
+                Ok(())
+            };
+            let shortage = |_: u64| {
+                if !reading.load(Ordering::Acquire) { return None; }
+                if short { return Some("short".to_string()); }
+                stop.store(true, Ordering::Release);
+                None
+            };
+            let host = LockHost { policy: LockPolicy::default(), piece: PIECE as usize, slice: PIECE as usize / 4, ready: &|| true,
+                busy: &|| false, promised: &|| 0, levels: &|| Ok(Vec::new()), poll: READY_POLL };
+            let ended = lock_pieces(&table, &stop, &host, &shortage, &read);
+            assert!(matches!((&ended, short), (Some(End::Stop), false) | (Some(End::Short(_)), true)));
+            assert!(unlocked.load(Ordering::Acquire), "the pages do not wait for the read");
+            assert_eq!(slices.load(Ordering::Relaxed), 4 + 1, "a whole piece, then one slice of the next");
+        }
         Ok(())
     }
 
