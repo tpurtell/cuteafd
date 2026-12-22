@@ -1904,6 +1904,20 @@ int cuteafd_cuda_embed_gather_bf16_async(const uint16_t *table, size_t vocab, si
     (void)vocab; (void)hidden; (void)index; (void)copies; (void)fallback; (void)stream;
     return peer_model && table && ids && out && rows > 0 ? 0 : 1;
 }
+int cuteafd_cuda_embedding_lookup_bf16_async(const uint16_t *table, const uint32_t *ids, uint16_t *out,
+    size_t rows, size_t vocab, size_t hidden, void *stream) {
+    (void)stream;
+    if (!table || !ids || !out || rows == 0 || vocab == 0 || hidden == 0) return 1;
+    if (extent_only) return 0;
+    if (!immediate_copies) return 1;
+    for (size_t r = 0; r < rows; ++r) {
+        uint32_t id = ids[r];
+        if ((size_t)id >= vocab) return 1;
+        fixture_copy(out + r * hidden, table + (size_t)id * hidden, hidden * sizeof(uint16_t));
+    }
+    event('G');
+    return 0;
+}
 int cuteafd_cuda_logits_greedy_f32_async(const float *logits, size_t rows, size_t vocab, size_t stride,
     uint32_t *ids, float *logprob, uint32_t *status, void *stream) {
     (void)logprob; (void)stream;
