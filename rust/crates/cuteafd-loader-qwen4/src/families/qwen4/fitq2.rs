@@ -1117,7 +1117,7 @@ impl Qwen4Fitq2Topology {
     /// This topology decoding as `request` asks, refused where the launch or `catalog` has no int8 decode.
     pub fn with_decode(mut self, catalog: &Qwen4Fitq2Catalog, request: fitq_decode::Request) -> Result<Self> {
         if request.int8() {
-            request.check_shape(self.decode_rows, self.bound_rows(), self.has_spark_layers())?;
+            request.check_shape(self.decode_rows, self.has_spark_layers())?;
             request.check_tiers(catalog.routed.bits())?;
             ensure!(
                 request.routed == Policy::Exact || catalog.routed.abi() == Fitq2RoutedAbi::Paired,
@@ -1230,6 +1230,14 @@ impl Qwen4Fitq2Topology {
 
     pub fn bound_rows(&self) -> usize {
         self.prefill_rows.max(self.decode_rows)
+    }
+
+    /// The EXL3 ladder up to the widest routed program this launch binds: the programs its package must have, and
+    /// those that decide whether routed prefill can run INT8. The widest does not depend on the prefill mode.
+    pub fn bound_capacities(&self) -> Result<Vec<u32>> {
+        let ladder = Exl3RowPolicy::for_geometry(ExpertGeometry::QWEN4_MOE);
+        let programs = self.routed_programs(Policy::Exact).capacities(ladder, self.bound_rows())?;
+        Ok(ladder.capacities(*programs.last().context("no routed capacity")? as usize)?)
     }
 }
 
@@ -2126,7 +2134,7 @@ impl Qwen4Fitq2MemoryTable {
 
         let geometry = ExpertGeometry::QWEN4_MOE;
         let bound_rows = topology.bound_rows();
-        let bound_caps = Exl3RowPolicy::for_geometry(geometry).capacities(bound_rows)?;
+        let bound_caps = topology.bound_capacities()?;
 
         let resolved_prefill = resolve_bank_prefill_policy(
             catalog,
@@ -2745,8 +2753,7 @@ pub fn verify_program_bank_with_draft(
         pkg_root.display()
     );
 
-    let geometry = ExpertGeometry::QWEN4_MOE;
-    let capacities = Exl3RowPolicy::for_geometry(geometry).capacities(topology.bound_rows())?;
+    let capacities = topology.bound_capacities()?;
     let rtx_part0 = topology.rtx_partition(&catalog.geometry, 0)?;
     let rtx_dir = pkg_root.join(&rtx_part0.layout_name);
 
@@ -5387,6 +5394,24 @@ print(json.dumps([(marker, pair, tags[pair]) for marker, pair in uniform.items()
         }
         let int8 = topology(1)?.with_decode(&catalog, request("int8")?)?;
         assert!(build(&int8, None).unwrap_err().to_string().contains("needs an installed routed package"));
+        // Prefill units of 128 rows run m256 beside INT8 decode, and prefill in INT8 when the package can.
+        for (rows, exact_prefill, prefill) in [(128, Policy::Exact, Policy::Int8), (64, Policy::Exact, Policy::Exact)] {
+            let units = |text| Qwen4Fitq2Topology::new(1, 0, 40, 40, rows, 1, 64, MountMode::DirectMount)?
+                .with_decode(&catalog, request(text)?);
+            let policy = |topology: &Qwen4Fitq2Topology| -> Result<Policy> {
+                let resolved = verify(topology)?.resolved_prefill.rtx_routed;
+                assert_eq!(build(topology, Some(&manifest))?.rtx_ranks[0].routed_workspace.unwrap().policy,
+                    topology.routed_programs(resolved), "plan and bank agree at {rows} rows");
+                Ok(resolved)
+            };
+            assert_eq!((policy(&units("exact")?)?, policy(&units("int8")?)?), (exact_prefill, prefill), "{rows} rows");
+        }
+        let narrow = Qwen4Fitq2Topology::new(1, 0, 40, 40, 128, 1, 64, MountMode::DirectMount)?
+            .with_decode(&catalog, request("int8")?)?;
+        let wide = package_root_beside(&manifest, &catalog.package_name())?.join("rtx-tp1/m256");
+        fs::rename(&wide, wide.with_extension("away"))?;
+        assert!(format!("{:#}", verify(&narrow).unwrap_err()).contains("m256"), "the bank check covers the program it runs");
+        fs::rename(wide.with_extension("away"), &wide)?;
         // The m64 program is one of the three the ladder needs.
         let package = package_root_beside(&manifest, &catalog.package_name())?.join("rtx-tp1");
         for (dir, key, value) in [("m64-a8-decode", "a8_decode", Value::Null), ("m16-a8-decode", "activations", serde_json::json!("a16")),

@@ -2282,8 +2282,7 @@ pub fn executable_plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePl
         .with_decode(&catalog, ctx.options.fitq_decode)?;
         let spark_reply =
             SparkReplyFormat::resolve(cuteafd_core::spark_reply::requested().prefill, false);
-        let caps = Exl3RowPolicy::for_geometry(ExpertGeometry::QWEN4_MOE)
-            .capacities(topology.bound_rows())?;
+        let caps = topology.bound_capacities()?;
         let prefill = resolve_bank_prefill_policy(
             &catalog,
             &topology,
@@ -2379,8 +2378,7 @@ pub fn executable_plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePl
 
     // Helper for computing exact staging accounting on non-launchable refusals.
     let refusal_plan = |what: String, how: String| -> Result<Option<ExecutablePlan>> {
-        let caps = Exl3RowPolicy::for_geometry(ExpertGeometry::QWEN4_MOE)
-            .capacities(topology.bound_rows())?;
+        let caps = topology.bound_capacities()?;
         let offline_prefill = resolve_bank_prefill_policy(
             &catalog,
             &topology,

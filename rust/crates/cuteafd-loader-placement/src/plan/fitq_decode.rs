@@ -40,18 +40,14 @@ impl Request {
         Ok(())
     }
 
-    /// The check of a launch's shape: decode lanes of `decode_rows`, prefill units of `prefill_rows`, and experts on
-    /// Sparks (`spark_layers`).
-    pub fn check_shape(self, decode_rows: usize, prefill_rows: usize, spark_layers: bool) -> Result<()> {
+    /// The check of a launch's shape: decode lanes of `decode_rows`, and experts on Sparks (`spark_layers`).
+    pub fn check_shape(self, decode_rows: usize, spark_layers: bool) -> Result<()> {
         if !self.int8() { return Ok(()); }
         ensure!((1..=MAX_ROWS as usize).contains(&decode_rows),
             "{KEY}={self} needs DECODE_ROWS of at most {MAX_ROWS}, got {decode_rows}: the int8 decode kernels stop there");
         if self.routed == Policy::Int8 {
             ensure!(!spark_layers, "{KEY}={self} refused: experts on Sparks have no int8 decode path yet; run every \
                 layer on the RTX cards, or set the routed part to exact");
-            ensure!(!(MAX_ROWS as usize + 1..=ROUTED_DECODE_ROWS as usize).contains(&prefill_rows),
-                "{KEY}={self} refused: prefill units of {prefill_rows} rows fall between the int8 decode programs \
-                 (up to {MAX_ROWS} rows) and the prefill programs (above {ROUTED_DECODE_ROWS} rows)");
         }
         Ok(())
     }
@@ -98,17 +94,18 @@ impl RoutedPrograms {
     /// Whether a capacity is one of the INT8 decode exports.
     pub fn a8_decode(self, capacity: u32) -> bool { self.decode == Policy::Int8 && capacity <= MAX_ROWS }
 
-    /// The capacities an executor of `rows` rows binds, by ascending rows.
+    /// The capacities an executor of `rows` rows binds, by ascending rows. With INT8 decode, steps above [`MAX_ROWS`]
+    /// rows run the prefill programs, so an executor of 65 to [`ROUTED_DECODE_ROWS`] rows (prefill units of 128)
+    /// binds the first of those, m256.
     pub fn capacities(self, ladder: cuteafd_core::Exl3RowPolicy, rows: usize) -> Result<Vec<u32>> {
-        let exact = ladder.capacities(rows)?;
-        if self.decode == Policy::Exact { return Ok(exact); }
+        if self.decode == Policy::Exact { return Ok(ladder.capacities(rows)?); }
         if rows <= MAX_ROWS as usize {
             let top = ROUTED_CAPACITIES.into_iter().find(|&capacity| capacity as usize >= rows)
                 .context("no int8 decode capacity")?;
             return Ok(ROUTED_CAPACITIES.into_iter().filter(|&capacity| capacity <= top).collect());
         }
-        ensure!(rows > ROUTED_DECODE_ROWS as usize, "no int8 decode or prefill program serves {rows}-row steps");
-        Ok(ROUTED_CAPACITIES.into_iter().chain(exact.into_iter().filter(|&capacity| capacity > ROUTED_DECODE_ROWS)).collect())
+        let prefill = ladder.capacities(rows.max(ROUTED_DECODE_ROWS as usize + 1))?;
+        Ok(ROUTED_CAPACITIES.into_iter().chain(prefill.into_iter().filter(|&capacity| capacity > ROUTED_DECODE_ROWS)).collect())
     }
 
     /// The programs' name in a memory table.
@@ -204,16 +201,15 @@ mod tests {
             }
         }
         for request in [INT8, CORE, ROUTED] {
-            request.check_shape(64, 4096, false).unwrap();
-            assert!(request.check_shape(65, 4096, false).unwrap_err().to_string().contains("DECODE_ROWS of at most 64, got 65"));
-            assert_eq!(request.check_shape(64, 2752, true).is_err(), request.routed == Policy::Int8, "Spark experts");
-            assert_eq!(request.check_shape(64, 128, false).is_err(), request.routed == Policy::Int8, "a gap in the ladder");
+            request.check_shape(64, false).unwrap();
+            assert!(request.check_shape(65, false).unwrap_err().to_string().contains("DECODE_ROWS of at most 64, got 65"));
+            assert_eq!(request.check_shape(64, true).is_err(), request.routed == Policy::Int8, "Spark experts");
             for tier in [1035, 10355] {
                 assert_eq!(request.check_tiers(&[10345, tier]).is_err(), request.routed == Policy::Int8);
             }
             request.check_tiers(&[10235, 4]).unwrap();
         }
-        Request::EXACT.check_shape(128, 128, true).unwrap();
+        Request::EXACT.check_shape(128, true).unwrap();
         Request::EXACT.check_tiers(&[4, 1035]).unwrap();
     }
 
@@ -235,7 +231,10 @@ mod tests {
         assert_eq!(exports(1), ["m1-a8-decode"]);
         assert_eq!(exports(17), ["m1-a8-decode", "m16-a8-decode", "m64-a8-decode"]);
         assert_eq!(exports(1024), ["m1-a8-decode", "m16-a8-decode", "m64-a8-decode", "m256-a8", "m1024-a8"]);
-        assert!(programs.capacities(Exl3RowPolicy::Nearest, 100).is_err());
+        // Between the INT8 decode programs and the 16-bit decode cap (`PREFILL_ROWS=128`), the next prefill program serves.
+        for rows in [65, 80, 100, 128, 129, 256] {
+            assert_eq!(exports(rows), ["m1-a8-decode", "m16-a8-decode", "m64-a8-decode", "m256-a8"], "{rows} rows");
+        }
         let exact_prefill = RoutedPrograms { prefill: Policy::Exact, decode: Policy::Int8 };
         assert_eq!(exact_prefill.export(256), "m256");
     }

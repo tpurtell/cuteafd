@@ -466,7 +466,12 @@ mod tests {
         let (narrow, wide) = (requests(1024, int8)?, requests(1024, Policy::Exact.into())?);
         assert!(narrow[1] == wide[1] && narrow[0] <= wide[0], "{narrow:?} against {wide:?}");
         assert!(requests(64, int8)?[0] < requests(64, Policy::Exact.into())?[0], "m64 against the ladder's m80");
-        assert!(requests(100, int8).is_err(), "no INT8 program between 64 rows and the prefill ones");
+        // An executor of 65 to 128 rows runs m256: that program's scratch, and the replies of its own rows.
+        for rows in [65, 100, 128] {
+            let [scratch, output] = requests(rows, int8)?;
+            assert_eq!(scratch, requests(256, int8)?[0], "{rows} rows");
+            assert_eq!(output, requests(rows, Policy::Exact.into())?[1], "{rows} rows");
+        }
         let capacities = int8.capacities(Exl3RowPolicy::for_geometry(geom), 1024)?;
         assert_eq!(capacities, [1, 16, 64, 256, 1024]);
         let plan = Exl3ReductionPlan::new(&capacities.iter().map(|&c| tmp.path().join(int8.export(c))).collect::<Vec<_>>())?;

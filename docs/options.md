@@ -1830,7 +1830,8 @@ one part at INT8 is a diagnostic, not INT8 decode.
   (`trellis_..._a8_decode`) and the routed exports `m1-a8-decode`, `m16-a8-decode` and `m64-a8-decode`.
 - **How a step picks its program:** the dense core goes by phase, so every decode and verify step runs the INT8 core and
   prefill keeps its own. The routed experts go by row count, as at 16 bits: steps of up to 64 rows run the INT8 decode
-  exports, so the short last step of a prompt does too, and wider steps run the smallest prefill export that holds them.
+  exports, so the short last step of a prompt does too, and wider steps run the smallest prefill export that holds them
+  (`m256` and up, also with `PREFILL_ROWS=128`).
 - **Stays at 16 bits:** the LM head and an external drafter.
 - **Memory:** the decode slot of each card gets one INT8 scratch buffer sized for 64 rows. The routed INT8 exports use
   the buffers of the 16-bit ones.
