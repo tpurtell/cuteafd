@@ -507,3 +507,47 @@ def test_prepare_windowed_default_splits_identity_and_full_mode(tmp_path):
     (tmp_path / "w1/manifest.json").write_bytes(pc.canonical(bad))
     with pytest.raises(ValueError, match="window contract differs"):
         pc.load_token_records(tmp_path / "w1", "calibration")
+
+
+@pytest.fixture
+def v4_inventory():
+    path = os.environ.get("MCQ_TEST_V4_INVENTORY")
+    if not path:
+        pytest.skip("set MCQ_TEST_V4_INVENTORY to the pinned private panel directory")
+    return Path(path)
+
+
+def test_v4_whole_calibration_tranches(v4_inventory):
+    first = next(pc.load_token_batches(v4_inventory / "A", schema=pc.V4_PREPARED_SCHEMA,
+                                       long_context_mode="full"))
+    assert first["tranche"] == "A" and first["input_ids"].shape == (1, first["tokens"])
+    previous = []
+    for name, count, tokens in (("A", 2120, 2300000), ("B", 3092, 3800000), ("C", 4085, 5300000)):
+        rows = pc.load_token_records(v4_inventory / name, schema=pc.V4_PREPARED_SCHEMA,
+                                     long_context_mode="full", require_components=pc.V4_COMPONENT_ORDER)
+        assert len(rows) == count
+        assert rows[:len(previous)] == previous
+        assert all(row["tranche"] == name for row in rows[len(previous):])
+        assert sum(len(row["input_ids"]) for row in rows) == tokens
+        previous = rows
+    assert max(len(row["input_ids"]) for row in previous if row["component"] == "long_context") == 38214
+
+
+def test_v4_requires_pinned_whole_calibration(v4_inventory, tmp_path):
+    root = v4_inventory / "C"
+    for kwargs in ({}, {"schema": None}, {"schema": pc.V4_PREPARED_SCHEMA},
+                   {"schema": pc.V4_PREPARED_SCHEMA, "long_context_mode": "full", "split": "heldout"},
+                   {"schema": pc.V4_PREPARED_SCHEMA, "long_context_mode": "full", "require_components": ["agentic"]}):
+        with pytest.raises(ValueError):
+            pc.load_token_records(root, **kwargs)
+
+    tier = tmp_path / "C"
+    tier.mkdir()
+    manifest = json.loads((root / "manifest.json").read_bytes())
+    manifest["splits"]["calibration"]["records"][0]["tranche"] = "B"
+    (tier / "manifest.json").write_bytes(pc.canonical(manifest))
+    inventory = (v4_inventory / "inventory.json").read_bytes()
+    for data, error in ((inventory + b" ", "inventory hash"), (inventory, "tier manifest")):
+        (tmp_path / "inventory.json").write_bytes(data)
+        with pytest.raises(ValueError, match=error):
+            pc.load_token_records(tier, schema=pc.V4_PREPARED_SCHEMA, long_context_mode="full")

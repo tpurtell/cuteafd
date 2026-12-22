@@ -80,6 +80,9 @@ LONG_CONTEXT_SCHEMA = "agentic-quant-panel-v3-long-context-v1"
 EXL3_STANDARD_PACKER = "reproduction/pack_exl3_standard.py"
 EXL3_STANDARD_CONTRACT = "exl3-standard-pack-v1"
 PREPARED_SCHEMA = "cuteafd-panel-corpus-v3"
+V4_PREPARED_SCHEMA = "private-panel-1103-inventory-v1"
+V4_INVENTORY_SHA256 = "2997b536b4409270fae6a5a271014b6fce39ec0ea2fd09cd88c67aba599882f2"
+V4_COMPONENT_ORDER = ("exam", "creative", "long_context", "tools", "tail")
 
 LongContextMode = Literal["windowed", "full"]
 LONG_CONTEXT_MODES: tuple[str, ...] = ("windowed", "full")
@@ -1039,6 +1042,47 @@ def _verify_components(records: list[dict[str, Any]], manifest: Mapping[str, Any
                 raise ValueError("long_context heldout provenance differs from manifest")
 
 
+def _v4_prefixes(root, manifest, raw_manifest, require_components):
+    """Bind the tier to its inventory and check tranche-local component order."""
+    raw = (root.parent / "inventory.json").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != V4_INVENTORY_SHA256:
+        raise ValueError("v4 inventory hash differs")
+    tiers = json.loads(raw)["tiers"]
+    through = manifest.get("through")
+    if (through != root.name or through not in tiers
+            or hashlib.sha256(raw_manifest).hexdigest() != tiers[through]["manifest_sha256"]):
+        raise ValueError("v4 tier manifest differs")
+    if require_components is not None and set(require_components) - set(manifest["components"]):
+        raise ValueError("v4 tier missing required components")
+
+    rows = manifest["splits"]["calibration"]["records"]
+    prefixes = {}
+    cursor = offset = 0
+    for tranche in "ABC":
+        tier = tiers[tranche]
+        for component in V4_COMPONENT_ORDER:
+            info = tier["increment"].get(component)
+            if info is None:
+                continue
+            start = offset
+            for row in rows[cursor:cursor + info["count"]]:
+                if (row["tranche"] != tranche or row["component"] != component
+                        or row["offset"] != offset or row.get("split", "calibration") != "calibration"):
+                    raise ValueError("v4 tranche order or offset differs")
+                offset += row["tokens"]
+                cursor += 1
+            if offset - start != info["tokens"]:
+                raise ValueError("v4 component size differs")
+        if cursor != tier["count"] or offset != tier["tokens"]:
+            raise ValueError("v4 tranche boundary differs")
+        prefixes[cursor] = tier["token_stream_sha256"]
+        if tranche == through:
+            break
+    if cursor != len(rows):
+        raise ValueError("unexpected records after v4 tier")
+    return prefixes
+
+
 def load_token_records(
     root: Path | str,
     split: str = "calibration",
@@ -1054,6 +1098,9 @@ def load_token_records(
 
     ``long_context_mode`` must match the prepared corpus: ``"windowed"`` (default,
     weight quants) or ``"full"`` (QMLA long-context evaluation).
+
+    For a pinned v4 tier pass its A, B or C directory, schema=V4_PREPARED_SCHEMA
+    and long_context_mode="full". Records retain their tranche and source metadata.
     """
     import torch
     from safetensors.torch import load_file
@@ -1061,12 +1108,19 @@ def load_token_records(
     if split not in SPLITS:
         raise ValueError(f"unknown split: {split}")
     root = Path(root)
-    manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    raw_manifest = (root / "manifest.json").read_bytes()
+    manifest = json.loads(raw_manifest)
     if (manifest.get("status") != "passed"
             or (schema is not None and manifest.get("schema") != schema)
             or (contract is not None and manifest.get("contract") != dict(contract))
             or (dataset is not None and manifest.get("dataset") != dict(dataset))):
         raise ValueError("prepared corpus contract differs")
+
+    prefixes = {}
+    if manifest.get("schema") == V4_PREPARED_SCHEMA:
+        if schema != V4_PREPARED_SCHEMA or split != "calibration" or long_context_mode != "full":
+            raise ValueError("v4 requires explicit schema and whole calibration records")
+        prefixes = _v4_prefixes(root, manifest, raw_manifest, require_components)
 
     report = manifest["splits"][split]
     path = root / report["file"]
@@ -1087,6 +1141,11 @@ def load_token_records(
         if len(ids) != row["tokens"] or ids_sha256(ids) != row["input_ids_sha256"] or any(not 0 <= t < vocab for t in ids):
             raise ValueError("prepared record token identity differs")
         stream.update(canonical({"id": row["id"], "input_ids": ids}) + b"\n")
+        if prefixes:
+            if idx + 1 in prefixes and stream.hexdigest() != prefixes[idx + 1]:
+                raise ValueError("v4 cumulative token prefix differs")
+            result.append(dict(row, input_ids=ids))
+            continue
         entry = dict(id=row["id"], component=_record_component(row, idx, manifest, split), input_ids=ids)
         for key in ("length_class", "split", "record_id", "window"):
             if key in row:
@@ -1099,8 +1158,9 @@ def load_token_records(
             or report["token_stream_sha256"] != stream.hexdigest()):
         raise ValueError("prepared split token summary differs")
 
-    _verify_components(result, manifest, split, require_components=require_components, full=full,
-                       long_context_mode=long_context_mode)
+    if not prefixes:
+        _verify_components(result, manifest, split, require_components=require_components, full=full,
+                           long_context_mode=long_context_mode)
     return result
 
 
@@ -1123,7 +1183,10 @@ def load_token_batches(
         require_components=require_components, full=full, long_context_mode=long_context_mode,
     ):
         ids = torch.tensor([row["input_ids"]], dtype=torch.int64)
-        yield dict(id=row["id"], component=row["component"], input_ids=ids, attention_mask=torch.ones_like(ids))
+        if schema == V4_PREPARED_SCHEMA:
+            yield dict(row, input_ids=ids, attention_mask=torch.ones_like(ids))
+        else:
+            yield dict(id=row["id"], component=row["component"], input_ids=ids, attention_mask=torch.ones_like(ids))
 
 
 def load_component_records(
