@@ -334,6 +334,11 @@ impl<'a> Weights<'a> {
         Ok(self.buffer(name, values)?.ptr)
     }
 
+    /// Exported per-launch row capacity of an exact F32 projection (e.g. `lm_head`).
+    pub(super) fn f32_capacity(&self, k: usize, n: usize) -> Result<usize> {
+        Ok(self.projections.f32.capacity_rows(k, n)?)
+    }
+
     // Keep each input-split partial in FP32. FITQ reduces the raw core,
     // before applying the one shared H128 transform and output signs.
     #[allow(clippy::too_many_arguments)]

@@ -75,7 +75,7 @@ static int extent_only;
 static int peer_abort_initialization;
 void fixture_peer_abort_initialization(void) { peer_abort_initialization = 1; }
 /* Opt-in CPU ordering/fault model, not a CUDA numerical implementation. */
-static int peer_model, peer_model_cancelled;
+static int peer_model, peer_immediate, peer_model_cancelled;
 static void *peer_model_fault_stream;
 struct peer_model_op {
     void *stream, *dst;
@@ -95,6 +95,7 @@ void fixture_split_head_model(void) { split_head_model = 1; }
 static struct peer_model_op peer_model_ops[PEER_MODEL_OPS];
 static size_t peer_model_count;
 void fixture_peer_model(void) { peer_model = 1; immediate_copies = 1; }
+void fixture_peer_immediate(void) { peer_model = 1; peer_immediate = 1; immediate_copies = 1; }
 void fixture_peer_model_fault(void *stream) {
     peer_model_fault_stream = stream;
     peer_model_cancelled = 0;
@@ -163,6 +164,12 @@ int cuteafd_peer_push_signal(void *dst, const void *src, uint64_t bytes,
     (void)blocks;
     if (!peer_model) return 1;
     event('p');
+    if (peer_immediate) {
+        if (bytes) fixture_copy(dst, src, (size_t)bytes);
+        if (!flag || !state) return 1;
+        *flag = ++*state;
+        return 0;
+    }
     return peer_model_enqueue((struct peer_model_op){ .stream = stream, .dst = dst,
         .src = src, .bytes = bytes, .flag = flag, .state = state, .kind = 1 });
 }
@@ -170,6 +177,12 @@ int cuteafd_peer_wait_abortable(const uint32_t *flag, uint32_t *state,
     const uint32_t *aborted, void *stream) {
     if (!peer_model) return 1;
     event('w');
+    if (peer_immediate) {
+        if (aborted && *aborted) return 0;
+        if (!flag || !state || *flag <= *state) return 1;
+        ++*state;
+        return 0;
+    }
     return peer_model_enqueue((struct peer_model_op){ .stream = stream,
         .flag = (uint32_t *)flag, .state = state, .aborted = aborted, .kind = 2 });
 }
@@ -1214,6 +1227,11 @@ int cuteafd_copy_d2d_async(struct device_buffer dst, struct device_buffer src,
                            size_t bytes, void *stream) {
     if (bytes > dst.bytes || bytes > src.bytes) return 1;
     if (hc_is_recording(stream)) return pack_status;
+    if (peer_immediate) {
+        fixture_copy(dst.ptr, src.ptr, bytes);
+        event('C');
+        return pack_status;
+    }
     if (peer_model && dst.device_id != src.device_id) {
         if (src.device_id != current_device) return 1;
         event('c');
@@ -1930,6 +1948,20 @@ int cuteafd_cuda_embed_gather_bf16_async(const uint16_t *table, size_t vocab, si
     const uint32_t *index, size_t rows, size_t copies, const uint16_t *fallback, uint16_t *out, void *stream) {
     (void)vocab; (void)hidden; (void)index; (void)copies; (void)fallback; (void)stream;
     return peer_model && table && ids && out && rows > 0 ? 0 : 1;
+}
+int cuteafd_cuda_embedding_lookup_bf16_async(const uint16_t *table, const uint32_t *ids, uint16_t *out,
+    size_t rows, size_t vocab, size_t hidden, void *stream) {
+    (void)stream;
+    if (!table || !ids || !out || rows == 0 || vocab == 0 || hidden == 0) return 1;
+    if (extent_only) return 0;
+    if (!immediate_copies) return 1;
+    for (size_t r = 0; r < rows; ++r) {
+        uint32_t id = ids[r];
+        if ((size_t)id >= vocab) return 1;
+        fixture_copy(out + r * hidden, table + (size_t)id * hidden, hidden * sizeof(uint16_t));
+    }
+    event('G');
+    return 0;
 }
 int cuteafd_cuda_logits_greedy_f32_async(const float *logits, size_t rows, size_t vocab, size_t stride,
     uint32_t *ids, float *logprob, uint32_t *status, void *stream) {

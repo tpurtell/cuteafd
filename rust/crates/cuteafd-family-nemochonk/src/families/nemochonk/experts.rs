@@ -59,7 +59,11 @@ use cuteafd_loader_placement::{
         fitq2::{ExpertTileOrder, RtxWorkspace},
         fp8_experts::{ExpertFormat, Fp8ExpertTensors},
     },
-    plan::{checkpoint::CheckpointView, fitq_prefill},
+    plan::{
+        checkpoint::CheckpointView,
+        fitq_decode::{self, RoutedPrograms},
+        fitq_prefill,
+    },
     OfficialV41Catalog, V41Exl3Layer,
 };
 use cuteafd_transport::ExpertV2SourceKind;
@@ -935,15 +939,24 @@ impl<'a> MtpExpertsBackend<'a> {
         package: &Path,
         geometry: ExpertGeometry,
         max_rows: usize,
-        policy: fitq_prefill::Policy,
+        policy: impl Into<RoutedPrograms>,
         tile_order: ExpertTileOrder,
     ) -> Result<RtxWorkspace> {
+        let policy = policy.into();
         ensure!(
-            policy == fitq_prefill::Policy::Exact,
-            "NemoChonk native FITQ 2.0 MTP routed experts run A16 only (got {policy})"
+            policy.prefill == fitq_prefill::Policy::Exact && !policy.c6_decode,
+            "NemoChonk native FITQ 2.0 MTP routed experts run A16 prefill only (got {})",
+            policy.label()
         );
+        if policy.decode == fitq_prefill::Policy::Int8 {
+            ensure!(
+                max_rows <= fitq_decode::MAX_ROWS as usize,
+                "NemoChonk native FITQ 2.0 MTP INT8 decode requires DECODE_ROWS <= {}, got {max_rows}",
+                fitq_decode::MAX_ROWS
+            );
+        }
         let requests = fitq2_rtx_workspace_requests(geometry, package, 1, max_rows, policy, tile_order)?;
-        Ok(RtxWorkspace { rows: max_rows, policy: policy.into(), requests })
+        Ok(RtxWorkspace { rows: max_rows, policy, requests })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -996,10 +1009,27 @@ impl<'a> MtpExpertsBackend<'a> {
         );
         let policy = workspace.policy;
         ensure!(
-            policy == fitq_prefill::Policy::Exact.into(),
-            "NemoChonk native FITQ 2.0 MTP routed experts run A16 only (got {})",
+            policy.prefill == fitq_prefill::Policy::Exact && !policy.c6_decode,
+            "NemoChonk native FITQ 2.0 MTP routed experts run A16 prefill only (got {})",
             policy.label()
         );
+        if policy.decode == fitq_prefill::Policy::Int8 {
+            ensure!(
+                catalog.routed.abi().is_paired() && catalog.routed_manifest.draft_fitq2_abi.is_paired(),
+                "NemoChonk FITQ 2.0 MTP INT8 decode is paired-only; slot packages are deferred"
+            );
+            ensure!(
+                workspace.rows <= fitq_decode::MAX_ROWS as usize,
+                "NemoChonk FITQ 2.0 MTP INT8 decode requires DECODE_ROWS <= {}, got {}",
+                fitq_decode::MAX_ROWS,
+                workspace.rows
+            );
+            fitq_decode::Decode {
+                core: fitq_prefill::Policy::Exact,
+                routed: fitq_prefill::Policy::Int8,
+            }
+            .check_tiers(catalog.routed_manifest.draft_decoder_tiers())?;
+        }
         let mtp_plan = cuteafd_loader_nemochonk::families::nemochonk::fitq2::plan_mtp_routed_staging(
             catalog, view, tile_order,
         )?
@@ -1261,19 +1291,21 @@ impl<'a> RoutedExperts<'a> {
         geometry: ExpertGeometry,
         tp: usize,
         max_rows: usize,
-        policy: fitq_prefill::Policy,
+        policy: impl Into<RoutedPrograms>,
         tile_order: ExpertTileOrder,
     ) -> Result<RtxWorkspace> {
         ensure!(
             matches!(tp, 1 | 2),
             "NemoChonk native FITQ 2.0 RTX trunk onboarding supports 1 or 2 GPUs, not {tp}"
         );
+        let policy = policy.into();
         ensure!(
-            policy == fitq_prefill::Policy::Exact,
-            "NemoChonk native FITQ 2.0 trunk routed experts run A16 only (got {policy})"
+            policy.prefill == fitq_prefill::Policy::Exact && !policy.c6_decode,
+            "NemoChonk native FITQ 2.0 trunk routed experts run A16 prefill only (got {})",
+            policy.label()
         );
         let requests = fitq2_rtx_workspace_requests(geometry, package, tp, max_rows, policy, tile_order)?;
-        Ok(RtxWorkspace { rows: max_rows, policy: policy.into(), requests })
+        Ok(RtxWorkspace { rows: max_rows, policy, requests })
     }
 
     /// Load onboarded native FITQ 2.0 trunk routed experts onto 1 (`RtxShard::Whole`) or
@@ -1310,10 +1342,21 @@ impl<'a> RoutedExperts<'a> {
         );
         let policy = workspace.policy;
         ensure!(
-            policy == fitq_prefill::Policy::Exact.into(),
-            "NemoChonk native FITQ 2.0 trunk routed experts run A16 only (got {})",
+            policy.prefill == fitq_prefill::Policy::Exact && !policy.c6_decode,
+            "NemoChonk native FITQ 2.0 trunk routed experts run A16 prefill only (got {})",
             policy.label()
         );
+        if policy.decode == fitq_prefill::Policy::Int8 {
+            ensure!(
+                catalog.routed.abi().is_paired(),
+                "NemoChonk FITQ 2.0 trunk INT8 decode is paired-only; slot packages are deferred"
+            );
+            fitq_decode::Decode {
+                core: fitq_prefill::Policy::Exact,
+                routed: fitq_prefill::Policy::Int8,
+            }
+            .check_tiers(catalog.routed_manifest.decoder_tiers())?;
+        }
 
         let mut loaded = Vec::with_capacity(world);
         for rank in 0..world {

@@ -323,6 +323,14 @@ impl Fixture {
         Ok(())
     }
 
+    /// Execute peer push/signal/wait and cross-device copies immediately on host memory
+    /// (for end-to-end TP2 CPU numerical tests).
+    pub fn peer_immediate(&self, library: &NativeLibrary) -> Result<()> {
+        // SAFETY: private fixture hook enables only its host-memory immediate peer mode.
+        unsafe { library.lib.get::<unsafe extern "C" fn()>(b"fixture_peer_immediate")?(); }
+        Ok(())
+    }
+
     /// Model the device's abortable-wait timeout in this DSO's private record:
     /// a blocked abortable wait at a drain times out as the device's would.
     pub fn peer_wait_timeouts(&self, library: &NativeLibrary) -> Result<()> {
@@ -528,6 +536,14 @@ impl Fixture {
         let kernels = self.kernels_lib(library)?;
         // SAFETY: this private fixture export only sets a flag.
         unsafe { kernels.raw_library().get::<unsafe extern "C" fn()>(b"fixture_accept_program_launches")?(); }
+        Ok(())
+    }
+
+    /// Execute `draft_bf16_k{k}_n{n}` launches as real CPU BF16 GEMMs over host memory.
+    pub fn execute_bf16_linear(&self, library: &NativeLibrary) -> Result<()> {
+        let kernels = self.kernels_lib(library)?;
+        // SAFETY: this private fixture export only sets a flag.
+        unsafe { kernels.raw_library().get::<unsafe extern "C" fn()>(b"fixture_execute_bf16_linear")?(); }
         Ok(())
     }
 

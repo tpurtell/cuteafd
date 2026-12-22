@@ -226,6 +226,24 @@ fn programs(selection: RtxSelectionPolicy, prefill: Exl3Prefill) -> RoutedProgra
         c6_decode: selection == RtxSelectionPolicy::C6Decode }
 }
 
+fn select_group_rows_index(
+    capacities: &[usize],
+    rows: usize,
+    max_rows: usize,
+    row_policy: Exl3RowPolicy,
+    selection: RtxSelectionPolicy,
+    prefill: Exl3Prefill,
+) -> Result<usize> {
+    ensure!(rows <= max_rows, "invalid EXL3 TP2 grouping row count");
+    if rows == 0 || selection == RtxSelectionPolicy::FixedCapacity {
+        capacities.len().checked_sub(1)
+    } else {
+        let required = programs(selection, prefill).required_capacity(row_policy, rows);
+        capacities.iter().position(|&capacity| capacity >= required)
+    }
+    .context("no EXL3 TP2 capacity for this many rows")
+}
+
 fn selected_capacities(
     max_rows: usize,
     row_policy: Exl3RowPolicy,
@@ -1029,7 +1047,7 @@ impl<'a> Exl3Tp2<'a> {
     }
 
     fn execution_index(&self, rows: usize) -> Result<usize> {
-        let required = self.row_policy.required_capacity(rows);
+        let required = programs(self.selection, self.prefill).required_capacity(self.row_policy, rows);
         let executions = self
             .executions
             .as_ref()
@@ -1130,21 +1148,20 @@ impl RtxExpertLayer for Exl3Tp2<'_> {
         self.workspace_bytes
     }
     fn group_rows(&self, rows: usize) -> Result<usize> {
-        ensure!(rows <= self.max_rows, "invalid EXL3 TP2 grouping row count");
         let executions = self
             .executions
             .as_ref()
             .context("uninitialized EXL3 rank")?;
-        let selected = if rows == 0 || self.selection == RtxSelectionPolicy::FixedCapacity {
-            executions.last()
-        } else {
-            executions
-                .iter()
-                .find(|e| e.capacity() >= self.row_policy.required_capacity(rows))
-        };
-        Ok(selected
-            .context("no EXL3 TP2 capacity for this many rows")?
-            .group_rows())
+        let capacities: Vec<usize> = executions.iter().map(|e| e.capacity()).collect();
+        let index = select_group_rows_index(
+            &capacities,
+            rows,
+            self.max_rows,
+            self.row_policy,
+            self.selection,
+            self.prefill,
+        )?;
+        Ok(executions[index].group_rows())
     }
     fn output(&self) -> *mut c_void {
         self.output
@@ -1707,6 +1724,78 @@ mod tests {
             ).err().expect("empty preload set must fail closed");
             assert!(err.to_string().contains("missing export"), "{err:#}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn group_rows_routing_handles_glmf_int8_decode_max_rows_64_and_1024() -> Result<()> {
+        let policy = Exl3RowPolicy::GlmFlashK64;
+        // GLM Flash INT8 decode at max_rows = 64 binds [1, 16, 64] (no m80).
+        // Grouping 2..=16 rows must select m16-a8-decode rather than failing on 16-bit m80 lookup.
+        let caps_64: Vec<usize> =
+            selected_capacities(64, policy, RtxSelectionPolicy::Int8Decode)?
+                .into_iter()
+                .map(|c| c as usize)
+                .collect();
+        assert_eq!(caps_64, [1, 16, 64]);
+        for (rows, expected_cap) in [(0, 64), (1, 1), (2, 16), (8, 16), (16, 16), (17, 64), (64, 64)]
+        {
+            let idx = select_group_rows_index(
+                &caps_64,
+                rows,
+                64,
+                policy,
+                RtxSelectionPolicy::Int8Decode,
+                Exl3Prefill::A16,
+            )?;
+            assert_eq!(caps_64[idx], expected_cap, "max_rows=64 rows={rows}");
+        }
+        assert!(select_group_rows_index(
+            &caps_64,
+            65,
+            64,
+            policy,
+            RtxSelectionPolicy::Int8Decode,
+            Exl3Prefill::A16,
+        )
+        .is_err());
+
+        // With prefill capacities also present, 2..=16 rows still route to m16-a8-decode (not m256).
+        let caps_1024: Vec<usize> =
+            selected_capacities(1024, policy, RtxSelectionPolicy::Int8Decode)?
+                .into_iter()
+                .map(|c| c as usize)
+                .collect();
+        assert_eq!(caps_1024, [1, 16, 64, 256, 1024]);
+        for (rows, expected_cap) in [(0, 1024), (1, 1), (2, 16), (16, 16), (17, 64), (64, 64), (65, 256)]
+        {
+            let idx = select_group_rows_index(
+                &caps_1024,
+                rows,
+                1024,
+                policy,
+                RtxSelectionPolicy::Int8Decode,
+                Exl3Prefill::A16,
+            )?;
+            assert_eq!(caps_1024[idx], expected_cap, "max_rows=1024 rows={rows}");
+        }
+
+        // 16-bit CanonicalDecode preserves GlmFlashK64's 2..=16 -> m80 rule.
+        let caps_exact: Vec<usize> =
+            selected_capacities(80, policy, RtxSelectionPolicy::CanonicalDecode)?
+                .into_iter()
+                .map(|c| c as usize)
+                .collect();
+        assert_eq!(caps_exact, [1, 80]);
+        let idx = select_group_rows_index(
+            &caps_exact,
+            2,
+            80,
+            policy,
+            RtxSelectionPolicy::CanonicalDecode,
+            Exl3Prefill::A16,
+        )?;
+        assert_eq!(caps_exact[idx], 80);
         Ok(())
     }
 }

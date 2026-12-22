@@ -863,6 +863,31 @@ impl<'a> Engine<'a> {
         )
     }
 
+    /// Maximum rows `project_draft_head` can project in one `lm_head` + `Op::Logits`
+    /// launch without extra head scratch: bounded by the exported static head program's
+    /// `capacity_rows` (`128` today -> 2 passes at 240 rows vs 4; `256+` -> 1 pass),
+    /// `Op::Logits`'s `int32` element ceiling (`8192` rows / `(INT32_MAX - 255) / local_vocab`),
+    /// and on TP2 the already-admitted `rank.partial` and `r1.plane(h, h)` capacities.
+    fn draft_head_chunk_rows(
+        ranks: usize,
+        program_cap: usize,
+        partial_bytes: usize,
+        r1_capacity: usize,
+        local_vocab: usize,
+    ) -> usize {
+        if local_vocab == 0 || program_cap == 0 {
+            return 0;
+        }
+        let logits_op_cap = 8192usize.min((i32::MAX as usize - 255) / local_vocab);
+        let cap = program_cap.min(logits_op_cap);
+        if ranks == 1 {
+            cap
+        } else {
+            let partial_rows = partial_bytes / (local_vocab * 4);
+            cap.min(partial_rows).min(r1_capacity)
+        }
+    }
+
     pub(super) fn project_draft_head(
         &self,
         x: *const c_void,
@@ -877,7 +902,26 @@ impl<'a> Engine<'a> {
         );
         let h = r0.cfg.hidden_size;
         let vocab = r0.cfg.vocab_size;
-        let chunk = self.width();
+        let local_vocab = vocab / self.ranks.len();
+        let program_cap = r0.weights.f32_capacity(h, local_vocab)?;
+        let (partial_bytes, r1_capacity) = if self.ranks.len() == 1 {
+            (0, 0)
+        } else {
+            let min_partial = self
+                .ranks
+                .iter()
+                .map(|r| r.partial.buffer.bytes)
+                .min()
+                .unwrap_or(0);
+            (min_partial, self.ranks[1].capacity)
+        };
+        let chunk = Self::draft_head_chunk_rows(
+            self.ranks.len(),
+            program_cap,
+            partial_bytes,
+            r1_capacity,
+            local_vocab,
+        );
         ensure!(rows > 0 && chunk > 0, "invalid Glimmer draft head rows");
         for offset in (0..rows).step_by(chunk) {
             let n = chunk.min(rows - offset);
@@ -1436,5 +1480,36 @@ mod tests {
             &keys[102..],
             &[Key::Attention(51), Key::FeedForward(51), Key::Head]
         );
+    }
+
+    #[test]
+    fn draft_head_chunk_uses_admitted_program_and_partial_capacity() {
+        // TP1: bounded by exported static head program capacity (128 today -> 2 passes at 240
+        // rows vs 4 with width=64; 256+ -> 1 single pass for all 240/256 rows).
+        assert_eq!(Engine::draft_head_chunk_rows(1, 128, 0, 0, 202_048), 128);
+        assert_eq!(Engine::draft_head_chunk_rows(1, 256, 0, 0, 202_048), 256);
+        assert_eq!(Engine::draft_head_chunk_rows(1, 4096, 0, 0, 202_048), 4096);
+        // TP2 at serving prefill=4096: partial holds 4096 * 6656 * 4 = 109,051,904 bytes -> 269 rows
+        // of local_vocab=101,024 FP32 logits with zero extra allocations.
+        let serving_partial = 4096 * 6656 * 4;
+        assert_eq!(
+            Engine::draft_head_chunk_rows(2, 128, serving_partial, 4096, 101_024),
+            128
+        );
+        assert_eq!(
+            Engine::draft_head_chunk_rows(2, 256, serving_partial, 4096, 101_024),
+            256
+        );
+        assert_eq!(
+            Engine::draft_head_chunk_rows(2, 4096, serving_partial, 4096, 101_024),
+            269
+        );
+        // Small prefill lane (e.g. width=64, prefill=64): gracefully stays within partial buffer.
+        let small_partial = 64 * 101_024 * 4;
+        assert_eq!(
+            Engine::draft_head_chunk_rows(2, 256, small_partial, 64, 101_024),
+            64
+        );
+        assert_eq!(Engine::draft_head_chunk_rows(1, 0, 0, 0, 202_048), 0);
     }
 }

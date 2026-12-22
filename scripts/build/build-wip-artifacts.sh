@@ -89,8 +89,8 @@ done
 # native expert path does not require the EXL3 package.
 hy4f_live_core="${CUTEAFD_WIP_HY4F_LIVE_CORE:-OFF}"
 case "$hy4f_live_core" in ON|OFF) ;; *) echo "CUTEAFD_WIP_HY4F_LIVE_CORE must be ON or OFF" >&2; exit 2 ;; esac
-fitq_a8_decode="${CUTEAFD_WIP_FITQ_A8_DECODE:-OFF}"
-case "$fitq_a8_decode" in ON|OFF) ;; *) echo "CUTEAFD_WIP_FITQ_A8_DECODE must be ON or OFF" >&2; exit 2 ;; esac
+# Families with FITQ INT8 decode programs in this build; empty for none.
+fitq_a8_decode="${CUTEAFD_WIP_FITQ_A8_DECODE-qwen4moe}"
 exl3_aot="${CUTEAFD_WIP_EXL3_AOT:-ON}"
 nvfp4_aot="${CUTEAFD_WIP_NVFP4_AOT:-ON}"
 audio_aot="${CUTEAFD_WIP_AUDIO_AOT:-OFF}"
@@ -367,7 +367,7 @@ wip_native_key() {
     printf 'host-isas %s\n' "${host_isas[*]}"
     [[ "${CUTEAFD_WIP_ERGO_BMS:-OFF}" != ON ]] || printf 'ergo-bms ON\n'
     [[ "${hy4f_live_core:-OFF}" != ON || "$role" != coordinator ]] || printf 'hy4f-live-core ON\n'
-    [[ "${fitq_a8_decode:-OFF}" != ON || "$role" != coordinator ]] || printf 'fitq-a8-decode ON\n'
+    [[ "${fitq_a8_decode-qwen4moe}" == qwen4moe || "$role" != coordinator ]] || printf 'fitq-a8-decode %s\n' "$(_wip_sorted_tokens "$fitq_a8_decode")"
     printf 'expert-families %s\n' "$(_wip_sorted_tokens "$expert_families")"
     if [[ "$exlr8_aot" == ON ]]; then
       printf 'exlr8-families %s\n' "$(_wip_sorted_tokens "${CUTEAFD_WIP_EXLR8_FAMILIES:-}")"

@@ -1,14 +1,17 @@
 //! Native FITQ target alternatives for the GLM Flash physical solver.
 use super::*;
 mod spark;
-use crate::plan::families::glm5_flash::fitq2::{DenseRank, EMBEDDING, routed_layers};
+use crate::plan::families::glm5_flash::fitq2::{
+    DenseRank, EMBEDDING, routed_layers, routed_programs,
+};
 use anyhow::{Context, Result, ensure};
 use cuteafd_loader_placement::{
     formats::fitq2::{
-        ExpertTileOrder, plan_routed_staging, rank_arena_layout, routed_slices,
+        ExpertTileOrder, plan_routed_staging_abi, rank_arena_layout, routed_slices,
         verify_fitq2_ep_expert_block,
     },
     plan::checkpoint::CheckpointView,
+    plan::fitq_decode::{self, RoutedPrograms},
     plan::fitq_prefill::Policy,
     serving_capacity::WeightArenaLayout,
 };
@@ -18,7 +21,7 @@ use std::{collections::BTreeMap, rc::Rc};
 /// Logical ranks index placement. Physical CUDA ordinals identify arena receipts.
 pub struct Rtx<'a> {
     pub devices: &'a [i32],
-    pub policy: Policy,
+    pub policy: RoutedPrograms,
     /// Physical scratch owners and FP32 output, named by the RTX executor.
     pub requests: Vec<(String, usize)>,
 }
@@ -95,18 +98,21 @@ impl Routed {
             "missing FITQ workspace request"
         );
         // Independent manifest inventory used by the executable planner for EP1.
-        let (_, inventory) = routed_slices(view, ranks, false, rtx.policy.routed())?;
+        let programs =
+            routed_programs(view)?.context("missing GLM Flash FITQ routed layers")?;
+        let (_, inventory) = routed_slices(view, ranks, false, rtx.policy.prefill.routed())?;
         for (rank, &device) in rtx.devices.iter().enumerate() {
-            let routed = plan_routed_staging(
+            let routed = plan_routed_staging_abi(
                 view,
                 ranks,
                 rank,
                 false,
-                rtx.policy.routed(),
+                rtx.policy.prefill.routed(),
                 ExpertTileOrder::InputMajor,
+                programs.abi(),
             )?;
-            let layers = routed_layers(input.cfg, &routed, &inventory)?
-                .context("missing GLM Flash FITQ Q2/Q3 layers")?;
+            let layers = routed_layers(input.cfg, &routed, &inventory, programs)?
+                .context("missing GLM Flash FITQ routed layers")?;
             let layers = &layers[..count];
             let layout = rank_arena_layout(device, "fitq2", layers)?;
             let mut end = 0;
@@ -455,12 +461,32 @@ fn admit_target<'a>(
     // Apply the same two-GPU contract as the launch planner before building
     // either whole-MLA profile. TP1 uses Heads with whole tensors.
     resolve_attention(Some(input.attention.mode), ranks, Some(input.attention))?;
+    let programs = routed_programs(view)?;
+    if rtx.policy.decode == Policy::Int8 {
+        if programs.is_some_and(|p| !p.abi().is_paired()) {
+            anyhow::bail!(
+                "GLM Flash FITQ 2.0 {}={} refused: slot-package INT8 decode is not supported; set {}=exact",
+                fitq_decode::KEY,
+                fitq_decode::Decode {
+                    core: Policy::Exact,
+                    routed: Policy::Int8,
+                },
+                fitq_decode::KEY,
+            );
+        }
+        fitq_decode::Decode {
+            core: Policy::Exact,
+            routed: Policy::Int8,
+        }
+        .check_shape(usize::try_from(input.decode_rows)?, false)?;
+    }
+    let routed_policy = programs.map_or(rtx.policy, |p| p.rtx(rtx.policy.prefill, rtx.policy.decode));
     let workspace = cuteafd_loader_placement::formats::fitq2::RtxWorkspace {
         rows: usize::try_from(crate::serving_capacity::glmf_expert_rows(
             input.prefill_rows,
             input.decode_rows,
         ))?,
-        policy: rtx.policy.into(),
+        policy: routed_policy,
         requests: rtx.requests.iter().try_fold(
             [0usize; 2],
             |mut totals, (name, bytes)| -> Result<_> {
@@ -495,6 +521,16 @@ fn admit_target<'a>(
         profiles.push(profile);
     }
     let mut admitted = prepare_targets(&input, sms, true, process, Some(&profiles))?.admit()?;
+    if workspace.policy.decode == Policy::Int8 {
+        fitq_decode::Decode {
+            core: Policy::Exact,
+            routed: Policy::Int8,
+        }
+        .check_shape(
+            usize::try_from(input.decode_rows)?,
+            !admitted.working.spark_layers.is_empty(),
+        )?;
+    }
     admitted.fitq2_workspace = (!admitted.working.rtx_layers.is_empty()).then_some(workspace);
     let placement = &admitted.placement;
     let home = usize::from(embedding_home(placement));
@@ -545,7 +581,7 @@ mod tests {
             188,
             Rtx {
                 devices: &[0],
-                policy: Policy::Exact,
+                policy: Policy::Exact.into(),
                 requests: vec![("scratch".into(), 1), ("output".into(), 1)],
             },
             process,
@@ -576,7 +612,7 @@ mod tests {
             &mut input,
             Rtx {
                 devices: &[1, 1],
-                policy: Policy::Exact,
+                policy: Policy::Exact.into(),
                 requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
             },
         )
@@ -600,7 +636,7 @@ mod tests {
             &mut input,
             Rtx {
                 devices: &[0, 1],
-                policy: Policy::Exact,
+                policy: Policy::Exact.into(),
                 requests: vec![("scratch".into(), 256), ("output".into(), 256)],
             },
         )
@@ -608,14 +644,23 @@ mod tests {
         .context("accepted legacy workspace")?;
         assert!(err.to_string().contains("legacy expert workspace"));
 
+        let programs = routed_programs(view)?.unwrap();
         let (_, mut inventory) = routed_slices(view, 2, false, false)?;
-        let routed = plan_routed_staging(view, 2, 1, false, false, ExpertTileOrder::InputMajor)?;
-        assert!(routed_layers(&cfg, &routed, &inventory)?.is_some());
+        let routed = plan_routed_staging_abi(
+            view,
+            2,
+            1,
+            false,
+            false,
+            ExpertTileOrder::InputMajor,
+            programs.abi(),
+        )?;
+        assert!(routed_layers(&cfg, &routed, &inventory, programs)?.is_some());
         // Preserve the rank total but move payload between layers.
         let mut layers = inventory.values_mut();
         layers.next().unwrap().tiles += 256;
         layers.next().unwrap().tiles -= 256;
-        let err = routed_layers(&cfg, &routed, &inventory).unwrap_err();
+        let err = routed_layers(&cfg, &routed, &inventory, programs).unwrap_err();
         assert!(err.to_string().contains("disagrees with inventory"));
         Ok(())
     }
@@ -660,7 +705,7 @@ mod tests {
                 188,
                 Rtx {
                     devices: &[1, 0],
-                    policy: Policy::Exact,
+                    policy: Policy::Exact.into(),
                     requests: vec![],
                 },
                 process,
@@ -725,7 +770,7 @@ mod tests {
             let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
             let rtx = || Rtx {
                 devices: &[3, 1][..ranks],
-                policy: Policy::Exact,
+                policy: Policy::Exact.into(),
                 requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
             };
             assert!(admit_rtx_with_mtp(view, input.clone(), 188, rtx(), process.clone()).is_err());
@@ -846,7 +891,7 @@ mod tests {
                 188,
                 Rtx {
                     devices,
-                    policy,
+                    policy: policy.into(),
                     requests: vec![
                         ("scratch".into(), requests[0]),
                         ("output".into(), requests[1]),
@@ -1008,6 +1053,205 @@ mod tests {
                 whole = combined;
             } else {
                 assert_eq!(combined, whole);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn glmf_fitq2_admit_rtx_routed_int8_decode_policy_and_decode_rows_cap() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        generate_with_geometry(dir.path(), 512, 8192)?;
+        let source = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+        let view = source.checkpoint().view.as_ref().unwrap();
+        let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+        let int8 = RoutedPrograms {
+            prefill: Policy::Exact,
+            decode: Policy::Int8,
+            c6_decode: false,
+        };
+        let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
+        input.spark_ranks = 0;
+        input.prefill_lanes = 1;
+        input.decode_rows = 64;
+        input.drafter_bytes = 0;
+        input.drafter_weights = ResidentWeights(0);
+        input.experts.clear();
+        input.expert_workspace = 0;
+        input.tp2_workspace = [0; 2];
+        let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
+        let (admitted, _) = admit_rtx(
+            view,
+            input.clone(),
+            188,
+            Rtx {
+                devices: &[0, 1],
+                policy: int8,
+                requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
+            },
+            process.clone(),
+        )?;
+        assert_eq!(admitted.fitq2_workspace.unwrap().policy, int8);
+
+        // DECODE_ROWS > 64 fails closed under routed INT8 decode.
+        input.decode_rows = 128;
+        let err = admit_rtx(
+            view,
+            input,
+            188,
+            Rtx {
+                devices: &[0, 1],
+                policy: int8,
+                requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
+            },
+            process,
+        )
+        .err()
+        .context("accepted decode_rows=128 with routed INT8 decode")?;
+        assert!(err.to_string().contains("DECODE_ROWS"), "{err:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn glmf_fitq2_slot_local_admission_exact_arena_bytes() -> Result<()> {
+        use crate::plan::families::glm5_flash::fitq2::generate_fixture_with_codes;
+        use cuteafd_loader_io::formats::exl3_storage::{
+            FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2, FITQ_FQ3, FITQ_Q3K2P5, tile_bytes,
+        };
+        use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedAbi;
+
+        // Layer 0 uses 3 codes, layer 1 uses 1 code (heterogeneous per-layer code sets):
+        // - Case A: [fq1p25, fq1p75, fq2] + [fq2] -> Class L, c6_decode = true
+        // - Case B: [fq2, fq2p5, fq3] + [fq2]     -> Class M, c6_decode = false
+        for (label, layer0_codes, layer0_markers, expected_c6) in [
+            (
+                "slots-L-c6",
+                &["fq1p25", "fq1p75", "fq2"][..],
+                &[FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2][..],
+                true,
+            ),
+            (
+                "slots-M-generic",
+                &["fq2", "fq2p5", "fq3"][..],
+                &[FITQ_FQ2, FITQ_Q3K2P5, FITQ_FQ3][..],
+                false,
+            ),
+        ] {
+            let dir = tempfile::tempdir()?;
+            generate_fixture_with_codes(
+                dir.path(),
+                512,
+                8192,
+                0,
+                None,
+                &[layer0_codes, &["fq2"]],
+                &[],
+            )?;
+            let source = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+            let view = source.checkpoint().view.as_ref().unwrap();
+            let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+            assert_eq!(cfg.experts, 3);
+            let programs = routed_programs(view)?.unwrap();
+            assert_eq!(programs.abi(), Fitq2RoutedAbi::Slots, "{label}");
+
+            for ranks in 1..=2 {
+                let mut input = inputs(&cfg, ranks, inventory::PRO_TOTAL_BYTES);
+                input.spark_ranks = 0;
+                input.prefill_lanes = 1;
+                input.drafter_bytes = 0;
+                input.drafter_weights = ResidentWeights(0);
+                input.experts.clear();
+                input.expert_workspace = 0;
+                input.tp2_workspace = [0; 2];
+                let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
+                let requests = [4 << 20, 2 << 20];
+                let (admitted, _) = admit_rtx(
+                    view,
+                    input,
+                    188,
+                    Rtx {
+                        devices: &[3, 1][..ranks],
+                        policy: Policy::Exact.into(),
+                        requests: vec![
+                            ("scratch".into(), requests[0]),
+                            ("output".into(), requests[1]),
+                        ],
+                    },
+                    process,
+                )?;
+                let ws = admitted.fitq2_workspace.expect(label);
+                assert_eq!(ws.policy.c6_decode, expected_c6, "{label} ranks={ranks}");
+
+                // Independently hand-compute exact slot-ABI arena bytes on one rank:
+                // - H = 256, I_local = 256 / ranks, E = 3 experts
+                // - Slot ABI has ONE E-row rotation set (not E x T!), 3 x E descriptors (36 B -> padded to 256 B),
+                //   E global_to_combined (12 B -> padded to 256 B), plus per-slot tiles + 16 B srow header + srow
+                //   (no dummy weight buffer, no separate unit table: each Q slot carries its 16 B srow header).
+                let h = 256u64;
+                let i = 256u64 / ranks as u64;
+                let tiles_for = |marker: usize| -> u64 {
+                    let tb = tile_bytes(marker) as u64;
+                    // gate_proj [I, H] + up_proj [I, H] + down_proj [H, I] = 3 * (I/16)*(H/16) tiles
+                    3 * (i / 16) * (h / 16) * tb
+                };
+                let align256 = |n: u64| n.next_multiple_of(256);
+                // Layer 0: 3 slots (1 expert each); Layer 1: 1 slot (all 3 experts = fq2).
+                let staged = plan_routed_staging_abi(
+                    view,
+                    ranks,
+                    0,
+                    false,
+                    false,
+                    ExpertTileOrder::InputMajor,
+                    Fitq2RoutedAbi::Slots,
+                )?;
+                let l0 = &staged["model.layers.0.mlp"];
+                let l1 = &staged["model.language_model.layers.1.mlp"];
+                assert_eq!(l0.tiers.len(), 3);
+                assert_eq!(l1.tiers.len(), 1);
+                // Verify exact tile bytes match hand formula for every slot.
+                let l0_tiles: u64 = layer0_markers.iter().map(|&m| tiles_for(m)).sum();
+                let l1_tiles: u64 = 3 * tiles_for(FITQ_FQ2);
+                assert_eq!(l0.matrix_bytes.tiles, l0_tiles, "{label}");
+                assert_eq!(l1.matrix_bytes.tiles, l1_tiles, "{label}");
+                // Verify exact single-E rotation set (3 * E * (H + I) * 2 bytes, independent of slot count!).
+                let rot_bytes = 3 * 3 * (h + i) * 2;
+                assert_eq!(
+                    l0.matrix_bytes.input_signs + l0.matrix_bytes.output_signs,
+                    rot_bytes,
+                    "{label}"
+                );
+                assert_eq!(
+                    l1.matrix_bytes.input_signs + l1.matrix_bytes.output_signs,
+                    rot_bytes,
+                    "{label}"
+                );
+                // Independently walk every arena region across both layers (256-byte aligned except no tail pad).
+                let all_regions: Vec<u64> = l0
+                    .arena_regions
+                    .iter()
+                    .chain(&l1.arena_regions)
+                    .map(|(_, bytes)| *bytes as u64)
+                    .collect();
+                let mut expected_arena = 0u64;
+                for (idx, &sz) in all_regions.iter().enumerate() {
+                    if idx + 1 < all_regions.len() {
+                        expected_arena += align256(sz);
+                    } else {
+                        expected_arena += sz;
+                    }
+                }
+                let facts = &admitted.solved.facts;
+                for rank in 0..ranks {
+                    let loc = p::Location::coordinator(rank as u8);
+                    let weights: Vec<_> = facts
+                        .allocations
+                        .iter()
+                        .filter(|a| a.location == loc && a.category == Category::Experts)
+                        .collect();
+                    assert_eq!(weights.len(), 1);
+                    assert_eq!(weights[0].bytes, expected_arena, "{label} rank={rank}");
+                }
             }
         }
         Ok(())

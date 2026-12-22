@@ -5,7 +5,8 @@ use cuteafd_loader_io::formats::{
     dense_trellis::TrellisSide, exl3_storage::FITQ_Q4K6, fitq2::Kind,
 };
 use cuteafd_loader_placement::formats::fitq2::{
-    PhysicalPart, plan_dense_projection, plan_routed_layer_staging,
+    Fitq2RoutedPrograms, PhysicalPart, fitq2_routed_tiers, plan_dense_projection,
+    plan_routed_layer_staging_abi,
 };
 use cuteafd_loader_placement::plan::checkpoint::usize_field;
 
@@ -127,15 +128,48 @@ impl<'a> DenseRank<'a> {
             remaining.len() == exact_leaves.len() + usize::from(native_eh),
             "unexpected GLM Flash MTP exact tensors"
         );
-        let routed =
-            plan_routed_layer_staging(view, &format!("{root}.mlp"), 1, 0, false, false, order)?;
+        let routed_prefix = format!("{root}.mlp");
+        let expert_prefix = format!("{routed_prefix}.experts.");
+        let codes = manifest
+            .records
+            .iter()
+            .filter(|(name, _)| name.starts_with(&expert_prefix))
+            .filter_map(|(_, record)| match record.kind {
+                Kind::Linear { marker, .. } => Some(marker as usize),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        let pair = fitq2_routed_tiers(&codes).and_then(|tiers| {
+            cuteafd_ffi::FITQ_ROUTED_PAIRS
+                .iter()
+                .copied()
+                .find(|pair| pair.as_slice() == tiers.as_slice())
+                .with_context(|| format!("no exported FITQ pair decodes MTP codes {codes:?}"))
+        });
+        let programs =
+            Fitq2RoutedPrograms::resolve(pair, [(routed_prefix.clone(), &codes)], true)
+                .context("GLM Flash FITQ MTP draft experts")?;
+        let routed = plan_routed_layer_staging_abi(
+            view,
+            &routed_prefix,
+            1,
+            0,
+            1,
+            0,
+            false,
+            false,
+            order,
+            programs.abi(),
+        )?;
         ensure!(
             routed.gated
                 && routed.hidden == h
                 && routed.experts == cfg.experts
-                && routed.global_intermediate == m,
-            "invalid GLM Flash FITQ MTP expert geometry"
+                && routed.global_intermediate == m
+                && routed.abi == programs.abi(),
+            "invalid GLM Flash FITQ MTP expert geometry or ABI"
         );
+        routed.verify_accounting()?;
         Self::assemble(
             view,
             "glmf/fitq2/mtp".into(),

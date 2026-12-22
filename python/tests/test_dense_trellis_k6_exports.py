@@ -10,7 +10,7 @@ import pytest
 from pathlib import Path
 import runpy
 import sys
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/lib"))
 from capability_stub import capability_stub  # noqa: E402
@@ -705,12 +705,43 @@ def test_int8_decode_exports_require_supported_tiers_replies_and_rows(monkeypatc
             routed.export(Path("/unused"), 512, 256, routing="packed", **asked)
 
 
-def test_fitq_int8_decode_only_adds_input_steps_and_one_core_per_fitq_projection(monkeypatch):
+def test_int8_decode_needs_every_stacked_program(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(ROOT / "python/tools/lib"))
+    monkeypatch.delitem(sys.modules, "_pinned_sparkinfer", raising=False)
+    spec = importlib.util.spec_from_file_location("stack_capabilities", ROOT / "python/tools/lib/_sparkinfer_capabilities.py")
+    caps = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(caps)
+    root = tmp_path / "b12x" / "integration" / "cuteafd"
+    root.mkdir(parents=True)
+    programs = [("trellis_linear.py", "trellis_linear_a8_decode_prequant"), ("trellis_linear.py", "trellis_linear_a8_decode_stacked"),
+                ("trellis_transform.py", "trellis_output_stacked"), ("qwen4moe_split.py", "qwen4moe_shared_act_joined")]
+
+    def write(items):
+        for file in {file for file, _ in programs}:
+            (root / file).write_text("".join(f"def compile_{name}_aot():\n    pass\n" for f, name in items if f == file))
+
+    write(programs)
+    assert caps.supports_fitq_a8_decode(tmp_path)
+    for missing in programs:
+        write([item for item in programs if item != missing])
+        assert not caps.supports_fitq_a8_decode(tmp_path), missing
+    write(programs)
+    (root / "qwen4moe_split.py").unlink()
+    assert not caps.supports_fitq_a8_decode(tmp_path)
+
+
+def test_fitq_int8_decode_only_adds_input_steps_cores_and_stacks_of_qwen4_moe(monkeypatch):
     module = _fitq_exporter(monkeypatch, True, a8=True)
     caps = module["row_policies"].__globals__["_sparkinfer_capabilities_module"]()
     caps.require_fitq_a8_decode = lambda: None
     api = sys.modules["b12x.integration.cuteafd.trellis_linear"]
-    api.compile_trellis_linear_a8_decode_prequant_aot = api.compile_trellis_input_a8_decode_aot = lambda **params: params
+    same = lambda **params: params
+    api.compile_trellis_linear_a8_decode_prequant_aot = api.compile_trellis_input_a8_decode_aot = same
+    api.compile_trellis_linear_a8_decode_stacked_aot = same
+    split = SimpleNamespace(compile_qwen4moe_shared_act_joined_aot=same)
+    monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd.qwen4moe_split", split)
+    transform = sys.modules["b12x.integration.cuteafd.trellis_transform"]
+    monkeypatch.setattr(transform, "compile_trellis_output_stacked_aot", same, raising=False)
     families = ("glmf", "qwen4moe")
     work = [("dense_trellis_k6", *item) for item in module["programs"](families=families, input_dtype="bf16")]
     manifest = {"row_policies": module["row_policies"](families)}
@@ -718,14 +749,40 @@ def test_fitq_int8_decode_only_adds_input_steps_and_one_core_per_fitq_projection
     module["add_fitq_a8_decode"](work, manifest, families)
     added = work[len(exact_work):]
     assert work[:len(exact_work)] == exact_work
+    stacks = manifest["a8_decode_stacks"]
+    stacked = {item[1]: item for item in added if item[2] in ("trellis_linear_fitq_a8_decode_stacked", "trellis_output_stacked",
+                                                              "qwen4moe_shared_act_joined")}
+    own_steps = {s["input_program"] for s in stacks if s["input_owner"] == sum(s["output_widths"])}
+    # Gate and up share the input step of K2048; the attention's four matrices have counters, so a step of their own.
+    assert sorted((s["stack"], s["codebook"], s["bits"], s["input_owner"], s["output_widths"]) for s in stacks) == [
+        ("qkv_index", "fitq_plain8", 8, 9856, [8192, 512, 512, 640]), ("qkv_index", "fitq_q4k6", 6, 9856, [8192, 512, 512, 640]),
+        ("shared_gate_up", "fitq_plain8", 8, 8192, [512, 512]), ("shared_gate_up", "fitq_q4k6", 6, 8192, [512, 512])]
+    assert set(stacked) == {s[key] for s in stacks for key in ("core_program", "output_program")} | {"qwen4moe_shared_act_joined"}
+    assert {s["input_program"] for s in stacks} <= {item[1] for item in added}
+    for s in stacks:
+        params = dict(input_features=2048, output_widths=tuple(s["output_widths"]), codebook=s["codebook"], max_rows=64,
+                      counter_owner=s["stack"] == "qkv_index")
+        assert stacked[s["core_program"]][3] == params == stacked[s["core_program"]][4]()
+        assert stacked[s["output_program"]][3] == dict(widths=tuple(s["output_widths"]), max_rows=64)
+    without = {"row_policies": module["row_policies"](("glmf",))}
+    module["add_fitq_a8_decode"]([], without, ("glmf",))
+    assert without["a8_decode_stacks"] == [], "other families stack nothing"
+    added = [item for item in added if item[1] not in stacked and item[1] not in own_steps]
     assert [{k: v for k, v in p.items() if not k.startswith("a8_decode_")} for p in manifest["row_policies"]] == exact_policies
     named = {p["a8_decode_program"]: p for p in manifest["row_policies"] if "a8_decode_program" in p}
     inputs = {item[1]: item for item in added if item[2] == "trellis_input_fitq_a8_decode"}
     cores = [item for item in added if item[2] == "trellis_linear_fitq_a8_decode_prequant"]
     assert len(added) == len(inputs) + len(cores) == len({item[1] for item in added})
     assert set(named) == {item[1] for item in cores} and len(cores) == len(named)
-    assert {p["shape"] for p in manifest["row_policies"] if p["codebook"].startswith("fitq") and "a8_decode_program" not in p} \
-        == {"glmf_lm_head", "qwen4moe_lm_head"}, "every FITQ projection but the heads"
+    key, shapes_for = module["_key"], module["shapes_for"]
+    qwen = {key(item) for item in shapes_for(("qwen4moe",)) if not item[0].endswith("_lm_head")}
+    expected = {(item[0], module["_bits"](item)) for item in shapes_for(families) if key(item) in qwen}
+    assert {(p["shape"], p.get("bits", 6)) for p in named.values()} == expected, "Qwen4 MoE's projections but the head"
+    without = dict(row_policies=module["row_policies"](("glmf",)))
+    glmf = [("dense_trellis_k6", *item) for item in module["programs"](families=("glmf",), input_dtype="bf16")]
+    before = list(glmf)
+    module["add_fitq_a8_decode"](glmf, without, ("glmf",))
+    assert glmf == before and not any("a8_decode_program" in p for p in without["row_policies"]), "no other family has them"
     readers = {stem: [p for p in named.values() if p["a8_decode_input"] == stem] for stem in inputs}
     assert sum(map(len, readers.values())) == len(named), "every core names an exported input step"
     for stem, (_, _, _, params, compile_program) in inputs.items():
@@ -742,7 +799,8 @@ def test_fitq_int8_decode_only_adds_input_steps_and_one_core_per_fitq_projection
                               counter_owner=inputs[policy["a8_decode_input"]][3]["output_features"] == policy["output_features"])
     module["bind_fitq_abi"](work, manifest)
     bound = {item[1]: item[3].get("fitq_abi") for item in work[len(exact_work):]}
-    assert bound == {stem: None if stem in inputs else 1 for stem in bound}, "cores read the checkpoint's row scales"
+    assert {stem for stem, abi in bound.items() if abi == 1} == {item[1] for item in cores} | {s["core_program"] for s in stacks}, \
+        "cores read the checkpoint's row scales"
 
 
 QWEN4MOE_GEOMETRIES = {(2048, 8192, 1), (2048, 4096, 1), (4096, 2048, 1), (2048, 512, 1), (2048, 640, 1),
@@ -1633,7 +1691,6 @@ def test_nemochonk_dense_trellis_fitq_and_zero_collateral_drift(monkeypatch, tmp
 
     # Review #3397: NemoChonk native FP8 compact core emits both m64 and m128 head (F32) and
     # body (BF16) stages plus m4096 prefill under the shipped DSV4 decode_rows=64 recipe.
-    from types import SimpleNamespace
     sys.modules["_pinned_sparkinfer"].REVISION = "0" * 40
     fake_torch = ModuleType("torch")
     fake_torch.bfloat16, fake_torch.float32, fake_torch.uint32, fake_torch.uint8 = "bf16", "f32", "u32", "u8"

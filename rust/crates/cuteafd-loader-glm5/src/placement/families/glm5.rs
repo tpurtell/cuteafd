@@ -1753,4 +1753,93 @@ mod tests {
         assert!(step_scratch(&cfg, false, true, |_| None).is_err());
         assert_eq!(default_onboard(), Onboard::Auto);
     }
+
+    #[test]
+    fn glmf_fitq2_paired_ws_rtx_scratch_deltas_match_sparkinfer_f59acd76() {
+        // Review #4152 [NIT] 5: GLM 5.3 Flash (H=4096, I=2048, E=288, k=8, sms=188) reads RTX
+        // scratch from installed EXL3 manifests via `exl3_workspace_bytes(&manifests, true, Sum)`.
+        // Verify exact byte totals and deltas of paired FITQ 2.0 WS A16 (block=64 from m256;
+        // TP1 keeps prerotate, TP2 aliases rotation_up onto rotation_gate from m2048 where
+        // 2 * routes * H * 2 > 128 MiB) against shipped cooperative A16 (block=8 at every cap).
+        use cuteafd_core::EXL3_CAPACITIES;
+        use cuteafd_loader_placement::serving_capacity::{exl3_workspace_bytes, Exl3Epilogue};
+
+        let make_manifest = |width: u64, cap: u64, ws: bool| -> serde_json::Value {
+            let (hidden, experts, topk, sms) = (4096_u64, 288_u64, 8_u64, 188_u64);
+            let routes = cap * topk;
+            let block: u64 = if ws { 64 } else { 8 };
+            let packed = |n: u64| (n * block).min(n + experts * (block - 1));
+            let slots = packed(cap.next_power_of_two() * topk);
+            let scratch = |cols: u64| {
+                (cols * packed(routes)).min(sms * 4 * block * 256) * if block == 8 { 8 } else { 4 }
+            };
+            let rotation = routes * hidden * 2;
+            let in_tile = ws && width == 1024 && 2 * rotation > (128 << 20);
+            let mut buffers = serde_json::Map::new();
+            let mut add = |name: &str, bytes: u64, dtype: &str, allocation: &str| {
+                buffers.insert(name.into(), serde_json::json!({
+                    "bytes": bytes, "dtype": dtype, "allocation": allocation,
+                    "zero_on_create": name == "workspace",
+                }));
+            };
+            add("output", cap * hidden * 4, "torch.float32", "output");
+            add("packed_route_indices", slots * 4, "torch.int32", "packed_route_indices");
+            add("block_expert_ids", slots.div_ceil(block) * 4, "torch.int32", "block_expert_ids");
+            add("packed_route_count", 4, "torch.int32", "packed_route_count");
+            add("expert_offsets", (experts + 1) * 4, "torch.int32", "expert_offsets");
+            add("expert_counts", experts * 4, "torch.int32", "expert_counts");
+            add("rotation_gate", rotation, "torch.float16", "rotation_gate");
+            add("rotation_up", rotation, "torch.float16", if in_tile { "rotation_gate" } else { "rotation_up" });
+            add("fc1", routes * 2 * width * 2, "torch.float16", "fc1");
+            add("activated", routes * width * 2, "torch.float16", "activated");
+            add("fc2", rotation, "torch.float16", "rotation_gate");
+            add("fc1_scratch", scratch(2 * width), "torch.float32", "fc1_scratch");
+            add("fc2_scratch", scratch(hidden), "torch.float32", "fc2_scratch");
+            add("workspace", (sms * 4 + 2) * 4, "torch.int32", "workspace");
+            serde_json::json!({
+                "capacity": cap, "hidden": hidden, "buffers": buffers,
+                "trellis_lut": {"bytes": 4096},
+            })
+        };
+
+        // Verified 0-byte against b12x @ f59acd76fc8f (`make_mixed_trellis_buffers` + `canonical_route_metadata`).
+        // TP1 delta at m2752/m4096: +73,974,912 B (+70.55 MiB) from block 8 -> 64 scratch growth.
+        for (width, expected) in [
+            (2048_u64, [
+                (4_457_980_u64, 4_457_980_u64, 0_i64),
+                (28_725_924, 28_725_924, 0),
+                (44_995_036, 44_995_036, 0),
+                (57_191_844, 57_191_844, 0),
+                (89_709_420, 163_698_028, 73_988_608),
+                (284_779_316, 358_764_980, 73_985_664),
+                (544_870_140, 618_852_220, 73_982_080),
+                (723_733_188, 797_708_100, 73_974_912),
+                (1_065_051_788, 1_139_026_700, 73_974_912),
+            ]),
+            (1024_u64, [
+                (3_360_252_u64, 3_360_252_u64, 0_i64),
+                (27_939_492, 27_939_492, 0),
+                (41_062_876, 41_062_876, 0),
+                (50_900_388, 50_900_388, 0),
+                (77_126_508, 151_115_116, 73_988_608),
+                (234_447_668, 308_433_332, 73_985_664),
+                (444_206_844, 451_080_060, 6_873_216),
+                (588_466_884, 549_195_588, -39_271_296),
+                (863_725_196, 736_373_516, -127_351_680),
+            ]),
+        ] {
+            let mut coop = Vec::new();
+            let mut ws = Vec::new();
+            for (&cap, (exp_coop, exp_ws, exp_delta)) in EXL3_CAPACITIES.iter().zip(expected) {
+                let cap = u64::from(cap);
+                coop.push(make_manifest(width, cap, false));
+                ws.push(make_manifest(width, cap, cap > 128));
+                let b_coop = exl3_workspace_bytes(&coop, true, Exl3Epilogue::Sum).unwrap();
+                let b_ws = exl3_workspace_bytes(&ws, true, Exl3Epilogue::Sum).unwrap();
+                assert_eq!(b_coop, exp_coop, "glmf width={width} coop m{cap}");
+                assert_eq!(b_ws, exp_ws, "glmf width={width} ws m{cap}");
+                assert_eq!(b_ws as i64 - b_coop as i64, exp_delta, "glmf width={width} delta m{cap}");
+            }
+        }
+    }
 }

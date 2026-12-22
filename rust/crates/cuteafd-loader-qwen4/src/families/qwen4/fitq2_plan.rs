@@ -10,7 +10,7 @@
 
 use super::{
     layer_routed_arena_layout, manifest_shard_inventory_sha256, resolve_bank_prefill_policy,
-    resolve_exact_tensor_layer, verify_program_bank_with_draft,
+    resolve_decode, resolve_exact_tensor_layer,
     Fitq2ExternalDraftBank, ProgramBankVerification, Qwen4Fitq2Catalog, Qwen4Fitq2MemoryTable,
     Qwen4Fitq2RankPartition, Qwen4Fitq2Topology, ResolvedFitq2Prefill, FITQ2_DECODE_ROWS,
     FITQ2_RTX_WORLDS, FITQ2_SPARK_WORLDS,
@@ -82,7 +82,7 @@ use cuteafd_loader_placement::{
     },
     plan::{
         checkpoint::{Checkpoint, CheckpointView, CoreView},
-        fitq_decode::RoutedPrograms,
+        fitq_decode::{self, RoutedPrograms},
         fitq_prefill::{Policy, Request},
     },
     serving_capacity::{
@@ -2220,6 +2220,7 @@ fn qwen4_fitq2_deployment(
         spec: Some(qwen4_fitq2_model_spec(&catalog.geometry, checkpoint)),
         speculator,
         encoder: None,
+        exl3_decode: None,
     }
 }
 
@@ -2237,7 +2238,28 @@ fn qwen4_fitq2_deployment(
 ///   routed expert arenas/workspaces, compact stages & trellis projection scratch, GDN/GQA
 ///   step workspaces, GDN/PLE state & marks, CUDA graph reserve, GQA KV pool, and Spark
 ///   arenas/owners/RDMA/process resident, with `other_bytes == 0`) when verified.
+///
+/// `EXL3_DECODE=auto` runs int8 where the launch can ([`super::resolve_decode`]), and never at the cost of a launch
+/// that 16-bit decode fits: the int8 programs hold a few MiB of scratch.
 pub fn executable_plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>> {
+    let request = ctx.options.layout.as_ref().map_or(ctx.options.fitq_decode, |layout| layout.fitq_decode);
+    let exact = request.with_auto(Policy::Exact);
+    let Some(plan) = plan_decoding(ctx, request)? else { return Ok(None) };
+    // Without a decision the launch is refused for another reason.
+    if plan.fits || plan.deployment.exl3_decode.as_ref().is_none_or(|decision| decision.decode == exact)
+        || request == exact.into() { return Ok(Some(plan)); }
+    match plan_decoding(ctx, exact.into())? {
+        Some(mut exact) if exact.fits => {
+            if let Some(decision) = &mut exact.deployment.exl3_decode {
+                decision.why_exact = Some("the int8 decode programs' scratch does not fit beside this launch".into());
+            }
+            Ok(Some(exact))
+        }
+        _ => Ok(Some(plan)),
+    }
+}
+
+fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Result<Option<ExecutablePlan>> {
     // Minimal/partial inventory fixtures (no dense keep-list) remain inventory-only (`Ok(None)`).
     if ctx.inventory.dense_bytes == 0 {
         return Ok(None);
@@ -2276,7 +2298,8 @@ pub fn executable_plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePl
             FITQ2_DECODE_ROWS,
             MountMode::DirectMount,
         )?
-        .with_decode(&catalog, ctx.options.fitq_decode)?;
+        // Without a package nothing decides `auto`, and the resident bytes are the same either way.
+        .with_decode(&catalog, decode.with_auto(Policy::Exact))?;
         let spark_reply =
             SparkReplyFormat::resolve(cuteafd_core::spark_reply::requested().prefill, false);
         let caps = topology.bound_capacities()?;
@@ -2366,8 +2389,7 @@ pub fn executable_plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePl
         usize::try_from(resolved_prefill_shape.waves)?,
         FITQ2_DECODE_ROWS,
         MountMode::DirectMount,
-    )?
-    .with_decode(&catalog, layout.fitq_decode)?;
+    )?;
 
     let request = layout.fitq_prefill;
     let spark_reply = layout.resolved_spark_reply_format(false);
@@ -2533,16 +2555,23 @@ pub fn executable_plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePl
         parsed,
         sequences,
     });
-    let bank = match verify_program_bank_with_draft(
+    let (topology, bank, why_exact) = match resolve_decode(
         &catalog,
         &topology,
         &manifest_path,
+        decode,
         request,
         spark_reply,
         &rank_sms,
         external_bank,
     ) {
-        Ok(bank) => bank,
+        Ok(resolved) => resolved,
+        Err(err) if err.is::<fitq_decode::NoInt8>() => {
+            return refusal_plan(
+                format!("{err:#}"),
+                format!("Leave {} at auto or set it to exact.", fitq_decode::KEY),
+            );
+        }
         Err(err) => {
             return refusal_plan(
                 format!("Qwen4 MoE native FITQ 2.0 program bank missing or incompatible: {err:#}"),
@@ -2623,17 +2652,20 @@ pub fn executable_plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePl
         placement_supported: true,
         fits,
         hints,
-        deployment: qwen4_fitq2_deployment(
-            &catalog,
-            ctx.input.checkpoint(),
-            resolved_prefill_shape.unit_rows,
-            resolved_prefill_shape.waves,
-            resolved_prefill_shape.span_rows,
-            prefill_reserve_rows,
-            onboard_layers,
-            sparks,
-            external_drafter.as_ref().map(|_| "dflash2"),
-        ),
+        deployment: ExecutableDeployment {
+            exl3_decode: Some(fitq_decode::Decision { decode: topology.decode, why_exact }),
+            ..qwen4_fitq2_deployment(
+                &catalog,
+                ctx.input.checkpoint(),
+                resolved_prefill_shape.unit_rows,
+                resolved_prefill_shape.waves,
+                resolved_prefill_shape.span_rows,
+                prefill_reserve_rows,
+                onboard_layers,
+                sparks,
+                external_drafter.as_ref().map(|_| "dflash2"),
+            )
+        },
     }))
 }
 
@@ -4268,7 +4300,7 @@ mod tests {
             write_compact_qwen4_fitq2_patterned_snapshot, write_qwen4_fitq2_snapshot,
             Qwen4Fitq2FixtureSpec,
         },
-        verify_program_bank, QWEN4_FITQ2_3BPW_PAIR, QWEN4_FITQ2_4BPW_PAIR,
+        verify_program_bank, verify_program_bank_with_draft, QWEN4_FITQ2_3BPW_PAIR, QWEN4_FITQ2_4BPW_PAIR,
         QWEN4_FITQ2_FLAT_3P5_PAIR,
     };
     use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q4K6};
@@ -4452,7 +4484,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_input_end_to_end_rtx_all_pairs_and_sparks_4_6_and_plain8_core() -> Result<()> {
+    fn plan_input_end_to_end_rtx_and_sparks_all_pairs_and_plain8_core() -> Result<()> {
         // 1. Full 40-layer Qwen4 MoE FITQ 2.0 through `PlanInput::plan_spark_count`:
         //    - 1x RTX & 2x RTX local across fq2p5+fq3p5, fq3p5+fq4p5, flat fq3p5, fq4+fq6, and plain8 core.
         let rtx_cases: &[(&str, Qwen4Fitq2FixtureSpec, [usize; 2])] = &[
@@ -4579,33 +4611,29 @@ mod tests {
                 );
             }
 
-            // For `4+6` (`FITQ_SPLIT_TIERS`), also run `PlanInput::plan_spark_count` end-to-end
-            // on 1, 2, and 4 Sparks!
-            if *pair == [4, FITQ_Q4K6] {
-                for sparks in [1usize, 2, 4] {
-                    let options = PlanOptions {
-                        layout: Some(make_layout_options(
-                            vec![96 << 30],
-                            128 << 30,
-                            Some(manifest.clone()),
-                        )),
-                        inventory_host_memory: Some((256 << 30, 128 << 30)),
-                        ..Default::default()
-                    };
-                    let report = input.plan_spark_count(&options, sparks, Some(sparks))?;
-                    assert!(
-                        report.fits && report.placement_supported && report.executable(),
-                        "{label} {sparks}sparks: hints={:?}",
-                        report.hints
-                    );
-                    let mem = report.memory_layout.as_ref().unwrap();
-                    assert_eq!(mem.devices.len(), 1 + sparks);
-                    assert!(mem.pool_tokens > 0);
-                    assert_eq!(report.fitq2.as_ref().unwrap().resident_accounting.as_ref().unwrap().other_bytes, 0);
-                    for dev in &mem.devices {
-                        assert!(dev.used_bytes() <= dev.capacity_bytes);
-                        assert!(dev.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other")));
-                    }
+            for sparks in [1usize, 2, 4] {
+                let options = PlanOptions {
+                    layout: Some(make_layout_options(
+                        vec![96 << 30],
+                        128 << 30,
+                        Some(manifest.clone()),
+                    )),
+                    inventory_host_memory: Some((256 << 30, 128 << 30)),
+                    ..Default::default()
+                };
+                let report = input.plan_spark_count(&options, sparks, Some(sparks))?;
+                assert!(
+                    report.fits && report.placement_supported && report.executable(),
+                    "{label} {sparks}sparks: hints={:?}",
+                    report.hints
+                );
+                let mem = report.memory_layout.as_ref().unwrap();
+                assert_eq!(mem.devices.len(), 1 + sparks);
+                assert!(mem.pool_tokens > 0);
+                assert_eq!(report.fitq2.as_ref().unwrap().resident_accounting.as_ref().unwrap().other_bytes, 0);
+                for dev in &mem.devices {
+                    assert!(dev.used_bytes() <= dev.capacity_bytes);
+                    assert!(dev.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other")));
                 }
             }
         }
@@ -8656,8 +8684,8 @@ mod tests {
                 }
             }
             // INT8 decode, opt-in: its own programs up to 64 rows, whatever the 16-bit decode would run.
-            let request = "rtx:int8".parse().map_err(|error: String| anyhow::anyhow!(error))?;
-            let int8_decode = onboard.clone().with_decode(&catalog, request)?;
+            let routed = fitq_decode::Decode { routed: Policy::Int8, ..fitq_decode::Decode::EXACT };
+            let int8_decode = onboard.clone().with_decode(&catalog, routed)?;
             let table = Qwen4Fitq2MemoryTable::build(&catalog, &int8_decode, None, Request::Auto, Some(&manifest),
                 SparkReplyFormat::Bf16)?;
             let policy = table.rtx_ranks[0].routed_workspace.context("RTX workspace")?.policy;
@@ -8675,6 +8703,173 @@ mod tests {
             assert!(verify_program_bank(&catalog, &topology, &pair_manifest, Request::Auto, SparkReplyFormat::Bf16,
                 &[188]).is_err());
         }
+        Ok(())
+    }
+
+    /// `EXL3_DECODE` over every kind of launch (#1128): what decodes, why it's 16 bits where `auto` can't run int8, and
+    /// that `auto` never refuses or shrinks a launch that `exact` serves. A setting by name starts or is refused.
+    #[test]
+    fn exl3_decode_runs_int8_by_default_wherever_the_launch_can_and_never_refuses_one() -> Result<()> {
+        use crate::families::qwen4::fitq2::test_fixture::{add_int8_decode_cores, add_int8_decode_experts,
+            add_int8_decode_programs, install_fitq2_slot_program_bank};
+        use cuteafd_loader_io::formats::{exl3_storage::{FITQ_FQ1P25, FITQ_FQ1P75, FITQ_Q3K2P5, FITQ_Q3K5},
+            fitq2::slots::SlotClass};
+        #[derive(Clone, Copy, Debug)]
+        enum Programs { All, None, CoreOnly, ExpertsOnly, NoStacks }
+        let pair = Qwen4Fitq2FixtureSpec::for_pair;
+        let blocks = |size| Qwen4Fitq2FixtureSpec { a8_block_size: Some(size), ..pair(QWEN4_FITQ2_3BPW_PAIR) };
+        let slots = |codes: &[usize]| Qwen4Fitq2FixtureSpec { routed_codes: codes.to_vec(),
+            ..Qwen4Fitq2FixtureSpec::for_flat(codes[0]) };
+        let cases: [(&str, Qwen4Fitq2FixtureSpec, Option<SlotClass>, Programs, &[(usize, usize)], Option<&str>); 13] = [
+            ("3 bpw", pair(QWEN4_FITQ2_3BPW_PAIR), None, Programs::All, &[(1, 0), (2, 0)], None),
+            ("4 bpw", pair(QWEN4_FITQ2_4BPW_PAIR), None, Programs::All, &[(1, 0), (2, 0)], None),
+            ("flat 3.5", Qwen4Fitq2FixtureSpec::for_flat(FITQ_Q2K3P5), None, Programs::All, &[(1, 0), (2, 0)], None),
+            ("Sparks", pair(QWEN4_FITQ2_3BPW_PAIR), None, Programs::All, &[(1, 1), (1, 2)], Some("experts on Sparks")),
+            ("an older package", pair(QWEN4_FITQ2_3BPW_PAIR), None, Programs::None, &[(1, 0), (2, 0)],
+                Some("no int8 decode program for")),
+            ("no expert programs", pair(QWEN4_FITQ2_3BPW_PAIR), None, Programs::CoreOnly, &[(1, 0), (2, 0)],
+                Some("m1-a8-decode")),
+            ("no core programs", pair(QWEN4_FITQ2_3BPW_PAIR), None, Programs::ExpertsOnly, &[(1, 0), (2, 0)],
+                Some("no int8 decode program for")),
+            ("no stacked programs", pair(QWEN4_FITQ2_3BPW_PAIR), None, Programs::NoStacks, &[(1, 0), (2, 0)],
+                Some("no stacked int8 decode program")),
+            ("two sign records", Qwen4Fitq2FixtureSpec { own_sign: Some("model.language_model.layers.5.mlp.shared_expert.up_proj"),
+                ..pair(QWEN4_FITQ2_3BPW_PAIR) }, None, Programs::All, &[(1, 0), (2, 0)], Some("different sign_in records")),
+            ("fq5 experts", pair([4, FITQ_Q3K5]), None, Programs::CoreOnly, &[(1, 0), (2, 0)], Some("fq5")),
+            ("blocks of 64", blocks(Some(64)), None, Programs::All, &[(1, 0), (2, 0)], Some("activation blocks")),
+            ("whole-token blocks", blocks(None), None, Programs::All, &[(1, 0), (2, 0)], Some("activation blocks")),
+            ("a slot package", slots(&[FITQ_FQ1P25, FITQ_FQ1P75, FITQ_Q3K2P5]), Some(SlotClass::L), Programs::CoreOnly,
+                &[(1, 0), (2, 0)], None),
+        ];
+        for (label, spec, slot_class, programs, layouts, why) in &cases {
+            let snap = tempfile::tempdir()?;
+            write_qwen4_fitq2_snapshot(snap.path(), spec)?;
+            let kit = tempfile::tempdir()?;
+            let codes = [spec.routed_codes[0], *spec.routed_codes.last().unwrap()];
+            let manifest = match slot_class {
+                Some(class) => install_fitq2_slot_program_bank(kit.path(), *class, ExpertTileOrder::InputMajor)?,
+                None => install_fitq2_program_bank(kit.path(),
+                    if codes[0] == codes[1] { QWEN4_FITQ2_FLAT_3P5_PAIR } else { codes }, true, false, 1, true)?,
+            };
+            let experts = if codes[0] == codes[1] { QWEN4_FITQ2_FLAT_3P5_PAIR } else { codes };
+            match programs {
+                Programs::All => add_int8_decode_programs(&manifest, experts)?,
+                Programs::CoreOnly => add_int8_decode_cores(&manifest)?,
+                Programs::ExpertsOnly => add_int8_decode_experts(&manifest, experts)?,
+                Programs::NoStacks => {
+                    add_int8_decode_programs(&manifest, experts)?;
+                    let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
+                    doc["families"]["dense_trellis_k6"]["a8_decode_stacks"] = serde_json::json!([]);
+                    std::fs::write(&manifest, serde_json::to_vec(&doc)?)?;
+                }
+                Programs::None => {}
+            }
+            let input = PlanInput::open_with_families(snap.path(), crate::FAMILIES)?;
+            for &(rtx, sparks) in *layouts {
+                let plan = |request: &str| {
+                    let mut layout = make_layout_options(vec![96 << 30; rtx], 128 << 30, Some(manifest.clone()));
+                    layout.fitq_decode = request.parse().map_err(anyhow::Error::msg)?;
+                    input.plan_spark_count(&PlanOptions {
+                        placement: ExpertPlacement::from_spark_ranks(sparks),
+                        fitq_decode: layout.fitq_decode,
+                        layout: Some(layout),
+                        spark_budget_bytes: Some(128 << 30),
+                        inventory_host_memory: Some((256 << 30, 128 << 30)),
+                        ..Default::default()
+                    }, sparks, Some(sparks)).map_err(anyhow::Error::from)
+                };
+                let at = format!("{label}, {rtx} RTX, {sparks} Sparks");
+                let exact = plan("exact")?;
+                assert!(exact.fits && exact.executable(), "{at}: {:?}", exact.hints);
+                let exact_decision = exact.exl3_decode.clone().context("exact reports its decode")?;
+                assert_eq!((exact_decision.decode, exact_decision.why_exact), (fitq_decode::Decode::EXACT, None), "{at}");
+                let auto = plan("auto")?;
+                assert!(auto.fits && auto.executable(), "{at}: {:?}", auto.hints);
+                let decision = auto.exl3_decode.clone().context("auto reports its decode")?;
+                assert_eq!(decision.decode.to_string(), if why.is_none() { "int8" } else { "exact" }, "{at}: {decision:?}");
+                match (why, &decision.why_exact) {
+                    (None, None) => {}
+                    (Some(why), Some(said)) => assert!(said.contains(why) && !said.contains("EXL3_DECODE"), "{at}: {said}"),
+                    other => panic!("{at}: {other:?}"),
+                }
+                let int8 = plan("int8")?;
+                match why {
+                    // By name or by default, the same plan.
+                    None => assert_eq!(int8.memory_layout, auto.memory_layout, "{at}"),
+                    Some(why) => {
+                        assert!(!int8.fits && !int8.placement_supported, "{at}: int8 by name is refused");
+                        assert!(int8.hints.iter().any(|hint| hint.what.contains(why)
+                            && hint.what.contains("EXL3_DECODE asks for int8")), "{at}: {:?}", int8.hints);
+                        assert_eq!(auto.memory_layout, exact.memory_layout, "{at}: 16 bits by default is the 16-bit launch");
+                    }
+                }
+                // One part by name: the other stays at 16 bits.
+                for (request, starts) in [
+                    ("core:int8", why.is_none() || matches!(*label, "Sparks" | "no expert programs" | "fq5 experts")),
+                    ("rtx:int8", why.is_none() || matches!(*label, "no core programs" | "no stacked programs" | "two sign records")),
+                ] {
+                    let part = plan(request)?;
+                    assert_eq!(part.fits && part.placement_supported, starts, "{at}: {request}: {:?}", part.hints);
+                    if starts {
+                        let runs = request.parse::<fitq_decode::Request>().unwrap().to_string();
+                        assert_eq!(part.exl3_decode.context(at.clone())?.decode.to_string(), runs);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The INT8 programs' few MiB of scratch never cost a launch: on the smallest card that 16-bit decode fits, `auto`
+    /// decodes at 16 bits and says why, and one step up it runs int8.
+    #[test]
+    fn auto_decode_gives_way_where_only_16_bits_fits() -> Result<()> {
+        let snap = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(snap.path(), &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR))?;
+        let kit = tempfile::tempdir()?;
+        let manifest = install_fitq2_program_bank(kit.path(), QWEN4_FITQ2_3BPW_PAIR, true, false, 1, true)?;
+        crate::families::qwen4::fitq2::test_fixture::add_int8_decode_programs(&manifest, QWEN4_FITQ2_3BPW_PAIR)?;
+        let input = PlanInput::open_with_families(snap.path(), crate::FAMILIES)?;
+        let plan = |mib: u64, request: &str| {
+            let mut layout = make_layout_options(vec![mib << 20], 128 << 30, Some(manifest.clone()));
+            layout.fitq_decode = request.parse().map_err(anyhow::Error::msg)?;
+            input.plan_spark_count(&PlanOptions {
+                placement: ExpertPlacement::from_spark_ranks(0),
+                layout: Some(layout),
+                inventory_host_memory: Some((256 << 30, 128 << 30)),
+                ..Default::default()
+            }, 0, Some(0)).map_err(anyhow::Error::from)
+        };
+        // The smallest card in MiB that `request` fits.
+        let smallest = |request: &str| -> Result<u64> {
+            let (mut no, mut yes) = (8 << 10, 96 << 10);
+            while yes - no > 1 {
+                let middle = (no + yes) / 2;
+                if plan(middle, request)?.fits { yes = middle } else { no = middle }
+            }
+            Ok(yes)
+        };
+        let (exact, int8) = (smallest("exact")?, smallest("int8")?);
+        assert!(exact < int8, "int8 needs its scratch: {exact} against {int8} MiB");
+        assert!(!plan(exact - 1, "auto")?.fits);
+        for (mib, runs) in [(exact, "exact"), (int8 - 1, "exact"), (int8, "int8")] {
+            let auto = plan(mib, "auto")?;
+            assert!(auto.fits, "{mib} MiB: {:?}", auto.hints);
+            let decision = auto.exl3_decode.clone().context("decision")?;
+            assert_eq!(decision.decode.to_string(), runs, "{mib} MiB");
+            assert_eq!(decision.why_exact.is_some_and(|why| why.contains("does not fit")), runs == "exact", "{mib} MiB");
+            assert_eq!(auto.memory_layout, plan(mib, runs)?.memory_layout, "{mib} MiB");
+        }
+        // A package that can't be read is an error, not a reason for 16 bits, and no concern of a 16-bit launch.
+        let broken = crate::families::qwen4::fitq2::package_root_beside(&manifest,
+            &crate::families::qwen4::fitq2::package_name(&QWEN4_FITQ2_3BPW_PAIR))?.join("rtx-tp1/m16-a8-decode/v41_exl3.json");
+        std::fs::write(&broken, "{")?;
+        for request in ["auto", "int8"] {
+            let refused = plan(96 << 10, request)?;
+            assert!(!refused.fits && refused.exl3_decode.is_none(), "{request}");
+            assert!(refused.hints.iter().any(|hint| hint.what.contains("m16-a8-decode/v41_exl3.json")), "{request}: {:?}", refused.hints);
+        }
+        assert!(plan(96 << 10, "exact")?.fits);
         Ok(())
     }
 

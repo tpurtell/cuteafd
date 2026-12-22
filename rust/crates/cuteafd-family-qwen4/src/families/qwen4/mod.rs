@@ -51,8 +51,9 @@ pub struct EngineArgs {
     #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
     pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
     /// Int8 decode of a Qwen4 MoE FITQ 2.0 quant: int8 runs decode and verify steps on INT8 activations, in the dense
-    /// core and in the routed experts, and refuses a package without the programs. exact decodes at 16 bits.
-    #[arg(long = "exl3-decode", env = "CUTEAFD_EXL3_DECODE", default_value = "exact")]
+    /// core and in the routed experts, and is refused where the launch or its package can't. auto runs int8 where int8
+    /// would start and 16 bits elsewhere; exact decodes at 16 bits.
+    #[arg(long = "exl3-decode", env = "CUTEAFD_EXL3_DECODE", default_value = "auto")]
     pub fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request,
     /// Bounded rank-local decode/verify graph replay; off runs decode eagerly and charges no reserve.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -2649,7 +2650,7 @@ impl Opened {
                 speculator: if draft_config.is_some() { "dflash2" } else if plan.mtp { "mtp" } else { "off" },
                 kv: args.kv_format,
                 fitq_prefill: args.fitq_prefill.fitq_core(),
-                fitq_decode: args.fitq_decode,
+                fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Decode::EXACT,
                 vision: plan.encoder.as_ref().is_some_and(|encoder| encoder.vision_on()),
             }).unmeasured() {
                 warning.emit();
@@ -3087,6 +3088,7 @@ impl Opened {
         let (catalog, topology) = fitq2_startup::validate_execution(
             args, &self.cfg, &fitq2.view, mount_mode, draft,
         )?;
+        let topology = topology.with_decode(&catalog, fitq2.topology.decode)?;
         let mut device_ids = vec![args.device];
         if let Some(peer) = args.split_device {
             device_ids.push(peer);
@@ -3458,8 +3460,8 @@ impl Opened {
             &reported_value,
             &reported_value,
         );
-        let decode = live_fitq2.topology.decode;
-        cuteafd_bench::context::set_resolved_with_default("exl3-decode", &decode.to_string(), "exact");
+        let decode = live_fitq2.topology.decode.to_string();
+        cuteafd_bench::context::set_resolved_with_default("exl3-decode", &decode, &decode);
         cuteafd_bench::context::set_rtx_expert_layers(live_fitq2.topology.onboard_layers);
         let active_spark_world = if live_fitq2.topology.has_spark_layers() {
             live_fitq2.topology.spark_ranks

@@ -16,7 +16,7 @@ use crate::shared::{
         scheduler::{self, Backend},
         Encoder,
     },
-    speculation::dflash::{DraftSeq as DflashSeq, TAP_ROWS},
+    speculation::dflash::{ContextRow, DraftSeq as DflashSeq, TAP_ROWS},
     token_io::{DeviceLogits, TokenSelector},
 };
 use anyhow::{ensure, Context, Result};
@@ -514,24 +514,7 @@ impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
             .step(&mut inputs, Cycle::Prefill, pool, members, segments, &taps)?
             .context("missing Glimmer packed logits")?;
         if let Some(draft) = draft {
-            for (sequence, segment) in sequences.iter_mut().zip(&planned) {
-                if sequence.neural && segment.tap_rows > 0 {
-                    draft.update_rows(
-                        sequence.placement.slot,
-                        segment.tap_offset,
-                        segment.start + segment.rows - segment.tap_rows,
-                        segment.tap_rows,
-                    )?;
-                    if !sequence.draft.ready && sequence.draft.valid_from > segment.start {
-                        sequence.draft.valid_from = segment.start;
-                    }
-                    if segment.start == 0 {
-                        sequence.draft.valid_from = 0;
-                    }
-                    sequence.draft.ready = true;
-                    sequence.draft.anchor = sequence.next;
-                }
-            }
+            commit_prefill_packed_draft(sequences, &planned, |rows| draft.update_batch(rows))?;
         }
         prefill_packing::finish_members(
             members,
@@ -695,24 +678,27 @@ impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
                         position: seq.placement.len,
                         valid_from: seq.seq.valid_from,
                     },
+                    seq.depth,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
         let engine = self.engine.borrow();
         for batch in selected.chunks(draft.drafter.max_batch_sequences()) {
-            let rows: Vec<_> = batch.iter().map(|(_, seq)| *seq).collect();
-            let proposals = draft.draft(&engine, &rows)?;
+            let rows: Vec<_> = batch.iter().map(|(_, seq, _)| *seq).collect();
+            let depths: Vec<_> = batch.iter().map(|(_, _, depth)| *depth).collect();
+            let proposals = draft.draft_depths(&engine, &rows, &depths)?;
             ensure!(
                 proposals.len() == batch.len(),
                 "Glimmer draft output count differs from its batch"
             );
-            for ((index, _), proposal) in batch.iter().zip(proposals) {
+            for ((index, _, depth), proposal) in batch.iter().zip(proposals) {
+                ensure!(
+                    proposal.tokens.len() == *depth,
+                    "Glimmer draft token count {} differs from requested depth {depth}",
+                    proposal.tokens.len()
+                );
                 sequences[*index].seq.confidence = proposal.confidence;
-                output[*index] = proposal
-                    .tokens
-                    .into_iter()
-                    .take(sequences[*index].depth)
-                    .collect();
+                output[*index] = proposal.tokens;
             }
             timing.steps += 1;
         }
@@ -739,55 +725,120 @@ impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
         speculative: bool,
     ) -> Result<()> {
         let draft = self.engine.borrow().draft();
-        commit_verified(
-            verified,
-            draft.is_some(),
-            speculative,
-            |slot, tap_row, first, rows| {
-                draft
-                    .as_ref()
-                    .context("Glimmer drafter missing during accept")?
-                    .update_rows(slot, tap_row, first, rows)
-            },
-        )?;
+        commit_verified(verified, draft.is_some(), speculative, |rows| {
+            draft
+                .as_ref()
+                .context("Glimmer drafter missing during accept")?
+                .update_batch(rows)
+        })?;
         // The scheduler has consumed the rank-zero selection after the final peer join.
         self.engine.borrow().observe()
     }
 }
 
+/// Commit all neural packed-prefill tap tails in ONE batched drafter context
+/// update, advancing `valid_from`/`ready`/`anchor` only after the update succeeds.
+fn commit_prefill_packed_draft(
+    sequences: &mut [scheduler::PrefillSeq<'_, Placement, DraftState>],
+    planned: &[prefill_packing::Segment],
+    update_draft_batch: impl FnOnce(&[ContextRow]) -> Result<()>,
+) -> Result<()> {
+    let mut context_rows = Vec::new();
+    for (sequence, segment) in sequences.iter().zip(planned) {
+        if sequence.neural && segment.tap_rows > 0 {
+            ensure!(
+                segment
+                    .tap_offset
+                    .checked_add(segment.tap_rows)
+                    .is_some_and(|end| end <= TAP_ROWS),
+                "Glimmer packed prefill tap rows beyond {TAP_ROWS}"
+            );
+            let first = segment.start + segment.rows - segment.tap_rows;
+            context_rows.extend((0..segment.tap_rows).map(|r| ContextRow {
+                tap_row: segment.tap_offset + r,
+                slot: sequence.placement.slot,
+                position: first + r,
+            }));
+        }
+    }
+    if !context_rows.is_empty() {
+        update_draft_batch(&context_rows)?;
+    }
+    for (sequence, segment) in sequences.iter_mut().zip(planned) {
+        if sequence.neural && segment.tap_rows > 0 {
+            if !sequence.draft.ready && sequence.draft.valid_from > segment.start {
+                sequence.draft.valid_from = segment.start;
+            }
+            if segment.start == 0 {
+                sequence.draft.valid_from = 0;
+            }
+            sequence.draft.ready = true;
+            sequence.draft.anchor = sequence.next;
+        }
+    }
+    Ok(())
+}
+
 /// Commit accepted verify rows onto target placements and drafter state, rolling
 /// back any rejected suffix so the next decode step overwrites those KV positions
-/// and only accepted tap rows enter the drafter KV ring.
+/// and committing all accepted tap rows across sequences in ONE batched drafter
+/// context update (avoiding per-sequence context projection & upload sync stalls).
 fn commit_verified(
     verified: &mut [scheduler::Verified<'_, Placement, DraftState, ()>],
     has_draft: bool,
     speculative: bool,
-    mut update_draft_rows: impl FnMut(usize, usize, usize, usize) -> Result<()>,
+    mut update_draft_batch: impl FnMut(&[ContextRow]) -> Result<()>,
 ) -> Result<()> {
     ensure!(
         !speculative || has_draft,
         "Glimmer speculative accept without a drafter"
     );
-    for seq in verified.iter_mut() {
+    for seq in verified.iter() {
         let keep = seq.kept.map_or(0, |(n, _)| n);
         ensure!(
             keep <= seq.rows.len(),
             "Glimmer accept beyond proposed rows"
         );
+        if has_draft {
+            if let Some((neural_keep, _)) = seq.neural_kept() {
+                ensure!(
+                    neural_keep > 0 && neural_keep == keep,
+                    "Glimmer draft accept differs from the committed target state"
+                );
+                ensure!(
+                    seq.first_row
+                        .checked_add(neural_keep)
+                        .is_some_and(|end| end <= TAP_ROWS),
+                    "Glimmer drafter tap rows beyond {TAP_ROWS}"
+                );
+            }
+        }
+    }
+    for seq in verified.iter_mut() {
+        let keep = seq.kept.map_or(0, |(n, _)| n);
         seq.placement.len = seq.start + keep;
     }
     if has_draft {
-        for seq in verified.iter_mut() {
+        let mut context_rows = Vec::new();
+        let mut updates = Vec::new();
+        for (index, seq) in verified.iter().enumerate() {
             let Some((keep, after)) = seq.neural_kept() else {
                 continue;
             };
-            ensure!(
-                keep > 0 && seq.placement.len == seq.start + keep,
-                "Glimmer draft accept differs from the committed target state"
-            );
-            update_draft_rows(seq.placement.slot, seq.first_row, seq.start, keep)?;
-            seq.seq.ready = true;
-            seq.seq.anchor = Some(after);
+            let slot = seq.placement.slot;
+            context_rows.extend((0..keep).map(|r| ContextRow {
+                tap_row: seq.first_row + r,
+                slot,
+                position: seq.start + r,
+            }));
+            updates.push((index, after));
+        }
+        if !context_rows.is_empty() {
+            update_draft_batch(&context_rows)?;
+        }
+        for (index, after) in updates {
+            verified[index].seq.ready = true;
+            verified[index].seq.anchor = Some(after);
         }
     }
     Ok(())
@@ -972,10 +1023,10 @@ mod tests {
         let verify_rows_1 = step_rows(&p1, &[20, 21, 22, 23], &pool, 6656)?;
         assert_eq!(verify_rows_1.iter().map(|r| r.position).collect::<Vec<_>>(), vec![62, 63, 64, 65]);
 
-        let mut committed_taps = Vec::new();
+        let mut batches: Vec<Vec<ContextRow>> = Vec::new();
         {
             let mut batch = [
-                // Partial rejection: keep 2 of 4 (anchor + d1 accepted; d2, d3 rejected).
+                // Partial rejection: keep 2 of 4 (anchor + d1 accepted; d2, d3 rejected -> gap at tap_rows 2..4).
                 scheduler::Verified {
                     placement: &mut p0,
                     seq: &mut d0,
@@ -987,33 +1038,33 @@ mod tests {
                     finished: false,
                     neural: true,
                 },
-                // Full draft rejection: only anchor accepted (1 of 4); all 3 drafts rejected.
-                scheduler::Verified {
-                    placement: &mut p1,
-                    seq: &mut d1,
-                    start: 62,
-                    history: (),
-                    rows: &[20, 21, 22, 23],
-                    first_row: 4,
-                    kept: Some((1, 88)),
-                    finished: false,
-                    neural: true,
-                },
-                // Zero-kept / cancelled verification: rolls back completely to start (100).
+                // Zero-kept / cancelled verification in the middle: rolls back completely to start (100) and creates gap at tap_rows 4..7.
                 scheduler::Verified {
                     placement: &mut p2,
                     seq: &mut d2,
                     start: 100,
                     history: (),
                     rows: &[30, 31, 32],
-                    first_row: 8,
+                    first_row: 4,
                     kept: None,
                     finished: true,
                     neural: true,
                 },
+                // Full draft rejection after the cancelled request: only anchor accepted (1 of 4 at tap_row 7).
+                scheduler::Verified {
+                    placement: &mut p1,
+                    seq: &mut d1,
+                    start: 62,
+                    history: (),
+                    rows: &[20, 21, 22, 23],
+                    first_row: 7,
+                    kept: Some((1, 88)),
+                    finished: false,
+                    neural: true,
+                },
             ];
-            commit_verified(&mut batch, true, true, |slot, tap_row, first, rows| {
-                committed_taps.push((slot, tap_row, first, rows));
+            commit_verified(&mut batch, true, true, |rows| {
+                batches.push(rows.to_vec());
                 Ok(())
             })?;
         }
@@ -1023,8 +1074,17 @@ mod tests {
         assert_eq!(p1.len, 63);
         assert_eq!(p2.len, 100);
 
-        // 2. Drafter KV ring commits ONLY accepted tap slices (never rejected draft suffixes or cancelled seqs).
-        assert_eq!(committed_taps, vec![(0, 0, 2108, 2), (1, 4, 62, 1)]);
+        // 2. Drafter KV ring commits ALL accepted tap rows in ONE batched call (preserving rejection
+        //    and middle-cancellation tap gaps so update_with marks gaps as slot = -1).
+        assert_eq!(batches.len(), 1, "accept must issue ONE batched drafter.update call");
+        assert_eq!(
+            batches[0],
+            vec![
+                ContextRow { tap_row: 0, slot: 0, position: 2108 },
+                ContextRow { tap_row: 1, slot: 0, position: 2109 },
+                ContextRow { tap_row: 7, slot: 1, position: 62 },
+            ]
+        );
         assert!(d0.ready && d0.anchor == Some(99) && d0.valid_from == 0);
         assert!(d1.ready && d1.anchor == Some(88) && d1.valid_from == 0);
         assert!(d2.ready && d2.anchor == Some(30));
@@ -1051,7 +1111,48 @@ mod tests {
         d0.restored(p0.len);
         assert!(!d0.ready && d0.valid_from == 2110 && d0.pending_rows() == 0);
 
-        // 5. Fail-closed guards: speculative without drafter, keep > rows.len(), and neural keep == 0.
+        // 5. Atomic failure: if the single batched drafter update fails, NO sequence updates ready/anchor.
+        let mut d1_before = DraftState {
+            anchor: Some(77),
+            ready: false,
+            valid_from: 0,
+            confidence: Vec::new(),
+        };
+        let mut fail_batch = [
+            scheduler::Verified {
+                placement: &mut p0,
+                seq: &mut d0,
+                start: 2110,
+                history: (),
+                rows: &[99, 100],
+                first_row: 0,
+                kept: Some((2, 101)),
+                finished: false,
+                neural: true,
+            },
+            scheduler::Verified {
+                placement: &mut p1,
+                seq: &mut d1_before,
+                start: 63,
+                history: (),
+                rows: &[88, 89],
+                first_row: 2,
+                kept: Some((1, 90)),
+                finished: false,
+                neural: true,
+            },
+        ];
+        let mut fail_calls = 0usize;
+        assert!(commit_verified(&mut fail_batch, true, true, |_| {
+            fail_calls += 1;
+            anyhow::bail!("injected drafter update failure")
+        })
+        .is_err());
+        assert_eq!(fail_calls, 1);
+        assert!(!d0.ready && d0.anchor == Some(99));
+        assert!(!d1_before.ready && d1_before.anchor == Some(77));
+
+        // 6. Fail-closed guards: speculative without drafter, keep > rows.len(), and neural keep == 0.
         let mut over = [scheduler::Verified {
             placement: &mut p0,
             seq: &mut d0,
@@ -1063,8 +1164,8 @@ mod tests {
             finished: false,
             neural: true,
         }];
-        assert!(commit_verified(&mut over, false, true, |_, _, _, _| Ok(())).is_err());
-        assert!(commit_verified(&mut over, true, true, |_, _, _, _| Ok(())).is_err());
+        assert!(commit_verified(&mut over, false, true, |_| Ok(())).is_err());
+        assert!(commit_verified(&mut over, true, true, |_| Ok(())).is_err());
 
         let mut zero_neural = [scheduler::Verified {
             placement: &mut p0,
@@ -1077,7 +1178,60 @@ mod tests {
             finished: false,
             neural: true,
         }];
-        assert!(commit_verified(&mut zero_neural, true, true, |_, _, _, _| Ok(())).is_err());
+        assert!(commit_verified(&mut zero_neural, true, true, |_| Ok(())).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_packed_batches_drafter_updates_and_rolls_back_atomically_on_error() -> Result<()> {
+        let mut p0 = Placement { slot: 0, len: 0, ..Default::default() };
+        let mut p1 = Placement { slot: 1, len: 50, ..Default::default() };
+        let mut p2 = Placement { slot: 2, len: 100, ..Default::default() };
+        let mut d0 = DraftState { anchor: None, ready: false, valid_from: 999, confidence: Vec::new() };
+        let mut d1 = DraftState { anchor: Some(11), ready: false, valid_from: 50, confidence: Vec::new() };
+        let mut d2 = DraftState { anchor: None, ready: false, valid_from: 200, confidence: Vec::new() };
+        let planned = [
+            prefill_packing::Segment { first: 0, rows: 3, start: 0, tap_offset: 0, tap_rows: 2 },
+            prefill_packing::Segment { first: 3, rows: 4, start: 50, tap_offset: 2, tap_rows: 0 },
+            prefill_packing::Segment { first: 7, rows: 5, start: 100, tap_offset: 6, tap_rows: 3 },
+        ];
+        let mut batches: Vec<Vec<ContextRow>> = Vec::new();
+        {
+            let mut seqs = [
+                scheduler::PrefillSeq { placement: &mut p0, tokens: &[1; 3], start: 0, next: Some(41), draft: &mut d0, neural: true },
+                scheduler::PrefillSeq { placement: &mut p1, tokens: &[2; 4], start: 50, next: Some(42), draft: &mut d1, neural: false },
+                scheduler::PrefillSeq { placement: &mut p2, tokens: &[3; 5], start: 100, next: Some(43), draft: &mut d2, neural: true },
+            ];
+            commit_prefill_packed_draft(&mut seqs, &planned, |rows| {
+                batches.push(rows.to_vec());
+                Ok(())
+            })?;
+        }
+        assert_eq!(batches.len(), 1, "packed prefill must issue ONE batched drafter.update call");
+        assert_eq!(batches[0], vec![
+            ContextRow { tap_row: 0, slot: 0, position: 1 },
+            ContextRow { tap_row: 1, slot: 0, position: 2 },
+            ContextRow { tap_row: 6, slot: 2, position: 102 },
+            ContextRow { tap_row: 7, slot: 2, position: 103 },
+            ContextRow { tap_row: 8, slot: 2, position: 104 },
+        ]);
+        assert!(d0.ready && d0.valid_from == 0 && d0.anchor == Some(41));
+        assert!(!d1.ready && d1.valid_from == 50 && d1.anchor == Some(11));
+        assert!(d2.ready && d2.valid_from == 100 && d2.anchor == Some(43));
+
+        // Failure leaves no sequence's draft state mutated.
+        d0.ready = false; d0.valid_from = 999; d0.anchor = None;
+        d2.ready = false; d2.valid_from = 200; d2.anchor = None;
+        let mut seqs = [
+            scheduler::PrefillSeq { placement: &mut p0, tokens: &[1; 3], start: 0, next: Some(51), draft: &mut d0, neural: true },
+            scheduler::PrefillSeq { placement: &mut p2, tokens: &[3; 5], start: 100, next: Some(53), draft: &mut d2, neural: true },
+        ];
+        assert!(commit_prefill_packed_draft(&mut seqs, &[planned[0], planned[2]], |_| {
+            anyhow::bail!("injected packed prefill failure")
+        })
+        .is_err());
+        assert!(!d0.ready && d0.valid_from == 999 && d0.anchor.is_none());
+        assert!(!d2.ready && d2.valid_from == 200 && d2.anchor.is_none());
         Ok(())
     }
 }

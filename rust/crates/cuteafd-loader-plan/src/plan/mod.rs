@@ -383,6 +383,9 @@ pub struct PlanReport {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub pmul_artifact_bytes: BTreeMap<&'static str, cuteafd_ffi::pmul1x::ArtifactBytes>,
     pub fp8_prefill: Vec<fp8_prefill::Resolution>,
+    /// `EXL3_DECODE` as this plan resolved it, for a family that can decode in int8.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exl3_decode: Option<cuteafd_loader_placement::plan::fitq_decode::Decision>,
     pub mapped_placement: cuteafd_loader_io::formats::mapped_preload::MappedPlacement,
     /// Offline V4.1 HostCache placement decision (`None` for non-V4.1 or unlaid-out reports).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1228,7 +1231,7 @@ pub fn family_layout(model: &dyn FamilyModel, input: &PlanInput, report: &mut Pl
     if let Err(error) = options.fitq_decode.check_checkpoint(&input.checkpoint().snapshot, family,
         cuteafd_loader_placement::plan::fitq_prefill::declared_codebook(&input.checkpoint().config)) {
         let reason = error.to_string();
-        report.refuse_placement(reason.clone(), "Leave EXL3_DECODE at exact.");
+        report.refuse_placement(reason.clone(), "Leave EXL3_DECODE at auto or set it to exact.");
         return Ok(cuteafd_core::memory_layout::MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![reason] });
     }
     if options.mimo_prefix_entries == u64::MAX {
@@ -1325,6 +1328,7 @@ pub fn empty_report(input: &PlanInput, options: &PlanOptions) -> anyhow::Result<
         pmul_roles: None,
         pmul_artifact_bytes: BTreeMap::new(),
         fp8_prefill: Vec::new(),
+        exl3_decode: None,
         mapped_placement: Default::default(),
         host_cache_placement: None,
         engram_placement: None,

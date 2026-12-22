@@ -191,15 +191,17 @@ exl3_prefill_part='(core|rtx|sparks):(auto|int8|exact)'
 # The plan gets the same value, so that it refuses and prices what the server will run. auto is its default too.
 exl3_plan_args=()
 [[ "$fitq_prefill" == auto ]] || exl3_plan_args=(--exl3-prefill "$fitq_prefill")
-# EXL3_DECODE: exact (default) decodes at 16 bits; int8 runs decode and verify steps on INT8 activations, or
-# part:mode items as above. Only Qwen4 MoE's FITQ 2.0 checkpoints on RTX cards have it, from a package exported with
-# the INT8 decode programs; the plan refuses everything else.
-fitq_decode="$(get EXL3_DECODE exact)"
-exl3_decode_part='(core|rtx|sparks):(int8|exact)'
-[[ "$fitq_decode" =~ ^(int8|exact)$ || "$fitq_decode" =~ ^$exl3_decode_part(,$exl3_decode_part)*$ ]] ||
-  release_die "EXL3_DECODE must be exact or int8, or part:mode items separated by commas (parts core, rtx and sparks; modes exact and int8)"
+# EXL3_DECODE: auto (default) runs decode and verify steps on INT8 activations where the launch can, which is Qwen4
+# MoE's FITQ 2.0 checkpoints with every expert on RTX cards and a package with the INT8 decode programs, and at 16
+# bits elsewhere. int8 asks for it, and the plan refuses it where it can't run; NemoChonk's paired FITQ 2.0
+# checkpoints have it for the routed experts only (rtx:int8; GLM 5.3 Flash's waits for GLM FITQ 2.0 serving). exact
+# decodes at 16 bits. part:mode items as above. The plan resolves auto, and the server gets its answer.
+fitq_decode="$(get EXL3_DECODE auto)"
+exl3_decode_part='(core|rtx|sparks):(auto|int8|exact)'
+[[ "$fitq_decode" =~ ^(auto|int8|exact)$ || "$fitq_decode" =~ ^$exl3_decode_part(,$exl3_decode_part)*$ ]] ||
+  release_die "EXL3_DECODE must be auto, int8 or exact, or part:mode items separated by commas (parts core, rtx and sparks; modes auto, int8 and exact)"
 exl3_request=("EXL3_PREFILL=$fitq_prefill")
-if [[ "$fitq_decode" != exact ]]; then
+if [[ "$fitq_decode" != auto ]]; then
   exl3_plan_args+=(--exl3-decode "$fitq_decode")
   exl3_request+=("EXL3_DECODE=$fitq_decode")
 fi
@@ -370,7 +372,8 @@ shared_env_args=(-e "HF_HOME=$container_hf_home" -e "CUTEAFD_SPARK_INTAKE=$intak
   -e "CUTEAFD_ATTENTION_PLACEMENT=$attention_placement" -e "CUTEAFD_FP8_PREFILL=$fp8_prefill"
   -e "CUTEAFD_EXL3_PREFILL=$fitq_prefill"
   -e "CUTEAFD_SPARK_ADMISSION_TIMEOUT_SECONDS=${CUTEAFD_RELEASE_READY_TIMEOUT_SECONDS:-900}")
-if [[ $fitq_decode != exact ]]; then
+# Called after the plan, whose answer has replaced `auto` in fitq_decode; without an answer the server keeps its own default.
+if [[ $fitq_decode != *auto* ]]; then
   shared_env_args+=(-e "CUTEAFD_EXL3_DECODE=$fitq_decode")
 fi
 if [[ -n $spark_prefill_reply_format ]]; then
@@ -1754,8 +1757,8 @@ esac
   { echo "--family $family does not match the checkpoint ($detected, model_type $model_type)" >&2; exit 2; }
 family="$detected"
 if [[ "$family" == qwen4_moe && ${#ring_profile_env[@]} -gt 0 ]]; then
-  jq -e '.quantization_config.quant_method == "exl3" or .quantization_config.quant_method == "fitq"' "$snapshot/$selected_config" >/dev/null ||
-    release_die "Spark ring overrides require a Qwen4 MoE EXL3 or FITQ checkpoint"
+  jq -e '.quantization_config.quant_method | . == "fp8" or . == "exl3" or . == "fitq"' "$snapshot/$selected_config" >/dev/null ||
+    release_die "Spark ring overrides require a Qwen4 MoE FP8, EXL3 or FITQ checkpoint"
 fi
 # The checkpoint's own family names its deployment plan; Mistral Large 4 runs
 # the GLM 5.3 engine (serve-glm, its keys and lanes) as the engine's ml4 variant. Two GPUs:
@@ -2384,37 +2387,17 @@ if [[ ${#RELEASE_COORDINATOR_GPU_INDICES[@]} -ge 2 && "$split" != off ]] \
 fi
 if [[ "$family" == ling3 && "$speculator" == auto ]]; then
   speculator=off
-  if ((ling3_coordinators == 1)) && python3 -c '
-import json, os, struct, sys
-snap, cfg_name = sys.argv[1], sys.argv[2]
-cfg = json.load(open(os.path.join(snap, cfg_name)))
-layers = (cfg.get("text_config") or cfg).get("num_hidden_layers")
-if type(layers) is not int or layers <= 0:
-    sys.exit(1)
-target = f"model.layers.{layers}.eh_proj.weight"
-idx = os.path.join(snap, "model.safetensors.index.json")
-if os.path.isfile(idx):
-    wm = json.load(open(idx)).get("weight_map") or {}
-    sys.exit(0 if target in wm else 1)
-for name in sorted(os.listdir(snap)):
-    if not name.endswith(".safetensors"):
-        continue
-    path = os.path.join(snap, name)
-    if not os.path.isfile(path):
-        continue
-    with open(path, "rb") as f:
-        raw = f.read(8)
-        if len(raw) != 8:
-            continue
-        n = struct.unpack("<Q", raw)[0]
-        if n > (64 << 20):
-            continue
-        hdr = json.loads(f.read(n))
-    if target in hdr:
-        sys.exit(0)
-sys.exit(1)
-' "$snapshot" "$selected_config"; then
-    speculator=mtp
+  if ((ling3_coordinators == 1)); then
+    # The planner owns NextN discovery. Resolve before --restart so depth
+    # validation can reject a bad override without stopping the service.
+    ling_defaults="$(docker run --rm --network none -e "HF_HOME=$container_hf_home" \
+      "${generic_worker_mounts[@]}" "${wip_mount_args[@]}" "$coordinator_image" cuteafd plan "$snapshot" \
+      --checkpoint-model-id "$model" --resolve-settings-only --speculator auto)" ||
+      release_die "Ling could not resolve the checkpoint speculator"
+    speculator="$(jq -er '.speculator | select(. == "mtp" or . == "off")' <<<"$ling_defaults")" ||
+      release_die "Ling planner did not resolve SPECULATOR=auto"
+  fi
+  if [[ "$speculator" == mtp ]]; then
     echo "note: Ling drafts with native MTP (default depth 3); SPECULATOR=off disables it" >&2
   fi
 fi
@@ -3907,6 +3890,11 @@ audio_encoder_hash=""
       [[ "$nemochonk_mtp_depth" =~ ^[1-3]$ ]] || release_die "NemoChonk deployment resolved SPECULATOR=$speculator with native_mtp_layers=$nemochonk_mtp_depth"
     fi
     family_args+=(--mtp "$nemochonk_mtp_depth")
+  fi
+  planned_decode="$(jq -r '.resolved_settings.exl3_decode.value // empty' <<<"$deployment_json")"
+  if [[ "$fitq_decode" == *auto* && -n "$planned_decode" ]]; then
+    echo "EXL3_DECODE=$fitq_decode -> $planned_decode ($(jq -r '.resolved_settings.exl3_decode.provenance' <<<"$deployment_json"))" >&2
+    fitq_decode="$planned_decode"
   fi
   weight_budget_args=(--coordinator-weight-budget-gib "$(jq -er '.resolved_settings.coordinator_weight_budget_gib.value' <<<"$deployment_json")")
   if [[ "$family" == ernie55_flash ]]; then

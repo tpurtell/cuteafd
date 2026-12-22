@@ -2636,8 +2636,20 @@ def test_fitq_q_exports_a8_only_with_its_flag(monkeypatch, tmp_path, bits, q_a8,
         if rows == 16:
             expected_tile = [64, 256, 64, 256] if width % 256 == 0 else [64, 128, 64, 128]
             assert options.get("tile") == expected_tile, (target, options)
+        elif role == "coordinator" and rows > 128 and not target.endswith("-a8"):
+            assert options.get("tile") == [64, 256, 64, 256], (target, options)
         else:
             assert "tile" not in options, (target, options)
+        if not target.endswith("-a8"):
+            if rows <= 128:
+                assert not options.get("warp_specialized"), (target, options)
+                assert options.get("route_block", 8) == 8, (target, options)
+            else:
+                assert options.get("warp_specialized") is True, (target, options)
+                expected_block = 32 if (role == "coordinator" and rows == 256) else 64
+                assert options.get("route_block") == expected_block, (target, options)
+                if role == "coordinator":
+                    assert options.get("ws_dynamic_tiles") is True, (target, options)
     assert sorted(construction for _, construction in recorded) == sorted(shipped)
 
 
@@ -2657,19 +2669,50 @@ def test_glmf_fitq_q_clamp_requires_explicit_geometry(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("q_a8", [False, True])
 def test_glmf_fitq_q_prefill_preserves_clamp_in_both_exporters(monkeypatch, tmp_path, q_a8):
-    extra = ["--geometry", "glmf", "--bits", "2020,2030", "--capacities", "128,1024,4096",
+    extra = ["--geometry", "glmf", "--bits", "2020,2030", "--capacities", "128,256,1024,4096",
              "--role", "coordinator", "--codebook", "fitq",
              *(["--fitq-q-a8"] if q_a8 else [])]
     package = _fitq_package()
     recorded = _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 0))
     assert sorted(spec for _, spec in recorded) == sorted(_shipped_exl3(monkeypatch, package, extra, tmp_path))
+    exact_prefill = [json.loads(spec) for target, spec in recorded
+                     if not target.endswith("-a8") and json.loads(spec)[2] > 128]
+    assert len(exact_prefill) == 6
+    for width, experts, rows, topk, dtype, bits, options in exact_prefill:
+        assert width in (1024, 2048) and rows in (256, 1024, 4096)
+        assert (experts, topk, dtype) == (288, 8, "fp32")
+        assert options.get("warp_specialized") is True and options.get("ws_dynamic_tiles") is True
+        assert options.get("route_block") == 64 and options.get("tile") == [64, 256, 64, 256]
     siblings = [json.loads(spec) for target, spec in recorded if target.endswith("-a8")]
-    assert len(siblings) == (4 if q_a8 else 0)
+    assert len(siblings) == (6 if q_a8 else 0)
     for width, experts, rows, topk, dtype, bits, options in siblings:
-        assert width in (1024, 2048) and rows in (1024, 4096)
+        assert width in (1024, 2048) and rows in (256, 1024, 4096)
         assert (experts, topk, dtype) == (288, 8, "fp32")
         assert options["fitq_q_geometry"] == "glmf"
         assert options["swiglu_limit"] == 10.0 and options["broadcast_suh"] is True
+
+
+def test_nemochonk_fitq_q_coordinator_stays_cooperative_and_legacy_3arg_baseline_works(monkeypatch, tmp_path):
+    package = _fitq_package()
+    for geom in ("nemochonk_nano", "nemochonk_flash"):
+        extra = ["--geometry", geom, "--bits", "10325,10235", "--capacities", "128,256,1024,4096",
+                 "--role", "coordinator", "--codebook", "fitq"]
+        recorded = _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 0))
+        assert len(recorded) == 8
+        for target, construction in recorded:
+            _, _, rows, *_, options = json.loads(construction)
+            assert not options.get("warp_specialized"), (geom, target, options)
+            assert options.get("route_block", 8) == (64 if rows >= 1024 else 8), (geom, target, options)
+    # Older baseline packagers had a 3-arg fitq_cooperative_only(codebook, bits, role).
+    monkeypatch.setattr(package, "fitq_cooperative_only",
+                        lambda codebook, bits, role: package.fitq_q(codebook, bits) and role == "coordinator")
+    legacy = _recorded_exl3(
+        monkeypatch, package,
+        ["--geometry", "glmf", "--bits", "10325,10235", "--capacities", "128,1024",
+         "--role", "coordinator", "--codebook", "fitq"],
+        tmp_path, (12, 0),
+    )
+    assert all(not json.loads(spec)[-1].get("warp_specialized") for _, spec in legacy)
 
 
 def test_fitq_q_a8_needs_a_q_pair(monkeypatch, tmp_path):

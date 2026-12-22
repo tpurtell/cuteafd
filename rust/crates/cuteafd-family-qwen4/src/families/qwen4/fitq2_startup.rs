@@ -48,7 +48,7 @@ use cuteafd_loader_placement::{
         },
         reserve, AttentionPlacement, Onboard, SparkWorkingSet,
     },
-    plan::checkpoint::{Checkpoint, CheckpointTensor, CheckpointView, CoreView},
+    plan::{checkpoint::{Checkpoint, CheckpointTensor, CheckpointView, CoreView}, fitq_decode, fitq_prefill::Policy},
     V41Exl3Layer,
 };
 use cuteafd_loader_plan::plan::spark_executions::SparkBackend;
@@ -58,7 +58,7 @@ use cuteafd_loader_qwen4::{
         fitq2::{
             build_fitq2_qwen_host, fitq2_ple_table_info_from_checkpoint, package_root_beside,
             solve_fitq2_memory_layout_with_draft, spark_census_workspace_bound,
-            verify_program_bank_with_draft, Fitq2DraftAdmission,
+            resolve_decode, Fitq2DraftAdmission,
             Fitq2ExternalDraftBank, Fitq2LiveRtxSample, Fitq2LiveSamples, Fitq2LiveSparkSample,
             ProgramBankVerification, Qwen4Fitq2Catalog, Qwen4Fitq2MemoryTable,
             Qwen4Fitq2StagingPlan, Qwen4Fitq2Topology,
@@ -101,7 +101,7 @@ pub struct ValidatedFitq2PreflightEstimate {
 }
 
 /// Validate CLI flags, `CORE_VIEW`, batch-invariant decode invariants, and the FITQ 2.0
-/// checkpoint catalog + topology.
+/// checkpoint catalog + topology, whose decode is not resolved yet (`resolve_decode`).
 pub fn validate_qwen4_fitq2_cli_and_catalog(
     args: &EngineArgs,
     cfg: &Qwen4Config,
@@ -226,8 +226,7 @@ pub(super) fn validate_execution(
         usize::try_from(prefill.waves)?,
         decode_rows,
         mount_mode,
-    )?
-    .with_decode(&catalog, args.fitq_decode)?;
+    )?;
     Ok((catalog, topology))
 }
 
@@ -256,10 +255,11 @@ pub fn validate_qwen4_fitq2_preflight_estimate(
         parsed,
         sequences,
     });
-    let bank = verify_program_bank_with_draft(
+    let (topology, bank, _) = resolve_decode(
         &catalog,
         &topology,
         &req.args.manifest,
+        req.args.fitq_decode,
         req.args.fitq_prefill,
         req.spark_reply,
         req.rank_sms,
@@ -729,6 +729,22 @@ pub fn plan_fitq2_spark_admissions(
     })
 }
 
+/// The launch's decode with its program bank, by the check of its plan ([`resolve_decode`]). Logs what decode and verify
+/// steps run and, where `auto` takes 16 bits, why. The launcher passes the plan's decode by name and prints its reason.
+fn resolve_launch_decode(
+    args: &EngineArgs,
+    catalog: &Qwen4Fitq2Catalog,
+    topology: &Qwen4Fitq2Topology,
+    spark_reply: SparkReplyFormat,
+    rank_sms: &[usize],
+    external_bank: Option<Fitq2ExternalDraftBank<'_>>,
+) -> Result<(Qwen4Fitq2Topology, ProgramBankVerification)> {
+    let (topology, bank, why_exact) = resolve_decode(catalog, topology, &args.manifest, args.fitq_decode, args.fitq_prefill,
+        spark_reply, rank_sms, external_bank)?;
+    tracing::info!(requested = %args.fitq_decode, decode = %topology.decode, why_exact = why_exact.as_deref(), "EXL3 decode");
+    Ok((topology, bank))
+}
+
 /// Verified bank + staging-plan + Option-C RTX/Spark execution gate run strictly BEFORE
 /// `NativeLibrary::load` or any GPU allocation during Qwen4 MoE native FITQ 2.0 startup.
 pub fn prepare_fitq2_execution_gate(
@@ -750,15 +766,8 @@ pub fn prepare_fitq2_execution_gate(
         parsed,
         sequences,
     });
-    let bank = verify_program_bank_with_draft(
-        &catalog,
-        &topology,
-        &args.manifest,
-        args.fitq_prefill,
-        spark_reply,
-        rank_sms,
-        external_bank,
-    )?;
+    let (topology, bank) = resolve_launch_decode(
+        args, &catalog, &topology, spark_reply, rank_sms, external_bank)?;
     let staging = Qwen4Fitq2StagingPlan::build(
         &view,
         &catalog,
@@ -951,7 +960,11 @@ pub fn admit_fitq2_live_memory_with_host_memory(
         draft,
     )?;
     if !fits {
-        let reasons: Vec<String> = hints.into_iter().map(|h| h.what).collect();
+        let mut reasons: Vec<String> = hints.into_iter().map(|h| h.what).collect();
+        // Only the plan falls back to 16 bits for memory; this start has bound its programs.
+        if live_fitq2.topology.decode.int8() {
+            reasons.push(format!("int8 decode holds a few MiB of scratch on each card, which {}=exact leaves free", fitq_decode::KEY));
+        }
         anyhow::bail!(
             "Qwen4 MoE native FITQ 2.0 admission refused launch: {}",
             reasons.join("; ")
@@ -1688,6 +1701,76 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// A server resolves `EXL3_DECODE` as its plan does ([`resolve_decode`]). A package it can't read is an error where
+    /// int8 is asked for or automatic, and no concern of a launch that asks for 16 bits.
+    #[test]
+    fn the_server_resolves_auto_decode_by_the_check_of_its_plan() -> Result<()> {
+        let snap = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(snap.path(), &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR))?;
+        let kits = [tempfile::tempdir()?, tempfile::tempdir()?];
+        let manifests = [&kits[0], &kits[1]].map(|kit|
+            install_fitq2_program_bank(kit.path(), QWEN4_FITQ2_3BPW_PAIR, true, false, 1, true).unwrap());
+        add_int8_decode_programs(&manifests[1], QWEN4_FITQ2_3BPW_PAIR)?;
+        let peers = spark_peers(2);
+        let (one, two, sparks) = (vec!["--local-experts"], vec!["--local-experts", "--split-device", "1"],
+            vec!["--peers", peers.as_str()]);
+        for (programs, layout, asked, runs) in [
+            (1, &one, None, Some("int8")),
+            (1, &two, None, Some("int8")),
+            (1, &one, Some("auto"), Some("int8")),
+            (1, &one, Some("int8"), Some("int8")),
+            (1, &two, Some("exact"), Some("exact")),
+            (1, &one, Some("rtx:int8"), Some("core:exact,rtx:int8")),
+            (1, &sparks, None, Some("exact")),
+            (1, &sparks, Some("int8"), None),
+            (0, &one, None, Some("exact")),
+            (0, &two, Some("exact"), Some("exact")),
+            (0, &one, Some("int8"), None),
+        ] {
+            let at = format!("programs {programs}, {layout:?}, {asked:?}");
+            let mut extra = layout.clone();
+            if let Some(asked) = asked { extra.extend(["--exl3-decode", asked]); }
+            let args = make_args(snap.path(), &manifests[programs], &extra)?;
+            let cfg = Qwen4Config::read(snap.path())?;
+            let view = CheckpointView::select(snap.path(), CoreView::Original)?;
+            let (catalog, topology) = validate_execution(&args, &cfg, &view, MountMode::DirectMount, None)?;
+            let sms = vec![188; topology.rtx_ranks];
+            let resolved = resolve_launch_decode(&args, &catalog, &topology, SparkReplyFormat::Bf16, &sms, None);
+            let Some(runs) = runs else {
+                let error = format!("{:#}", resolved.err().with_context(|| at.clone())?);
+                assert!(error.contains("EXL3_DECODE asks for int8 decode"), "{at}: {error}");
+                continue;
+            };
+            let (topology, bank) = resolved.with_context(|| at.clone())?;
+            assert_eq!(topology.decode.to_string(), runs, "{at}");
+            assert_eq!(bank, cuteafd_loader_qwen4::families::qwen4::fitq2::verify_program_bank(&catalog, &topology,
+                &args.manifest, args.fitq_prefill, SparkReplyFormat::Bf16, &sms)?, "{at}: the bank of that decode");
+        }
+        let layouts = manifests[1].parent().context("kit")?.join("exl3")
+            .join(cuteafd_loader_qwen4::families::qwen4::fitq2::package_name(&QWEN4_FITQ2_3BPW_PAIR)).join("rtx-tp1/m16-a8-decode/v41_exl3.json");
+        let whole = std::fs::read(&layouts)?;
+        let cfg = Qwen4Config::read(snap.path())?;
+        let view = CheckpointView::select(snap.path(), CoreView::Original)?;
+        let start = |asked| -> Result<String> {
+            let args = make_args(snap.path(), &manifests[1], &["--local-experts", "--exl3-decode", asked])?;
+            let (catalog, topology) = validate_execution(&args, &cfg, &view, MountMode::DirectMount, None)?;
+            Ok(resolve_launch_decode(&args, &catalog, &topology, SparkReplyFormat::Bf16, &[188], None)?.0.decode.to_string())
+        };
+        std::fs::write(&layouts, &whole[..whole.len() / 2])?;
+        for asked in ["auto", "int8", "core:exact,rtx:auto"] {
+            let error = format!("{:#}", start(asked).unwrap_err());
+            assert!(error.contains("m16-a8-decode/v41_exl3.json") && !error.contains("asks for int8"), "{asked}: {error}");
+        }
+        assert_eq!(start("exact")?, "exact");
+        // Something that is there and can't be read is no missing program.
+        std::fs::remove_file(&layouts)?;
+        std::fs::create_dir(&layouts)?;
+        assert!(format!("{:#}", start("auto").unwrap_err()).contains("m16-a8-decode/v41_exl3.json"));
+        std::fs::remove_dir(&layouts)?;
+        assert_eq!(start("auto")?, "exact");
+        Ok(())
+    }
+
     #[test]
     fn qwen4_fitq2_startup_refuses_forced_a8_core_view_missing_spark_keys_and_contract_violations(
     ) -> Result<()> {
@@ -1959,7 +2042,8 @@ pub(super) mod tests {
             let topology = Qwen4Fitq2Topology::new(
                 ranks, sparks, layers, 40, rows, 1, 64, MountMode::DirectMount,
             )?
-            .with_decode(&catalog, decode.parse().map_err(anyhow::Error::msg)?)?;
+            .with_decode(&catalog, decode.parse::<fitq_decode::Request>().map_err(anyhow::Error::msg)?
+                .with_auto(Policy::Exact))?;
             let bank = verify_program_bank(
                 &catalog, &topology, &manifest, Request::Auto, reply, &vec![188; ranks],
             )?;
