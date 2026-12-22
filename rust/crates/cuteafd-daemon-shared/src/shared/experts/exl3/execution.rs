@@ -3007,6 +3007,10 @@ impl<'a> Exl3Execution<'a> {
 mod shared_tests;
 
 #[cfg(test)]
+#[path = "execution/fitq2_slot_device_tests.rs"]
+mod fitq2_slot_device_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

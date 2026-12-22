@@ -33,6 +33,12 @@ STEMS = {"qkv": "linear_attn.in_proj_qkv", "z": "linear_attn.in_proj_z", "out": 
          "shared.down": "mlp.shared_expert.down_proj"}
 
 
+def reference(code: str):
+    """SparkInfer's CPU reference of a code: ``fitq2_lowbit`` below 2 bits, ``fitq2_trellis`` from 2 bits up."""
+    from tests._reference import fitq2_lowbit, fitq2_trellis
+    return fitq2_lowbit if code in fitq2_lowbit.CODES else fitq2_trellis
+
+
 class Checkpoint:
     def __init__(self, snapshot: Path):
         from safetensors import safe_open
@@ -54,9 +60,9 @@ class Checkpoint:
 
     def module(self, stem: str):
         """``(code, q [K, N] unsigned, s_row [N], input signs [K], output signs [N])``."""
-        from tests._reference import fitq2_trellis as ref
         name = f"model.language_model.layers.{stem}.weight"
         record = self.modules[name]
+        ref = reference(record["code"])
         n, k = record["shape"]
         parts = {part: self.tensor(key) for part, key in record["parts"].items()}
         q = ref.untile(ref.decode_codes(parts["streams"].astype(np.int64), record["code"])).T
@@ -144,12 +150,39 @@ def check_dense(checkpoint: Checkpoint, out: Path, dense) -> bool:
     return good
 
 
-def check_routed(out: Path, routed) -> bool:
+def routed_int8(x: torch.Tensor, ids: np.ndarray, weights: torch.Tensor, experts: dict) -> torch.Tensor:
+    """The FP32 route sums ``[rows, H]`` of the INT8 decode reference, for BF16 ``x`` and FP32 ``weights`` on a GPU."""
     from b12x.moe._shared.kernels.w4a16.fitq2_routed_a8_decode import a8r_fragment
     from tests._reference import fitq2_routed_a8_decode as a8ref
-    from tests._reference import fitq2_trellis as ref
     from tests.moe.test_mul1_routed_experts import (_run_exact_fc2_rot_f32, _run_exact_had128_f32,
                                                     _run_exact_inter_rot_act_f16)
+
+    def gemm(a16, module):
+        mul, offset = a8r_fragment(module["code"])
+        ref = reference(module["code"])
+        unit = ref.f32(ref.CODES[module["code"]].unit_bits)
+        half = unit if mul == 1 else unit * torch.tensor(0.5, dtype=torch.float32)
+        fragment = mul * module["q"].to(torch.int64) - offset
+        return torch.from_numpy(a8ref.gemm(a16, fragment, module["s_row"].float() * half)).cuda()
+
+    routes = torch.zeros((*ids.shape, HIDDEN), dtype=torch.float32, device="cuda")
+    for expert in sorted(set(ids.flatten().tolist())):
+        token, slot = (torch.from_numpy(at).cuda() for at in np.nonzero(ids == expert))
+        gate, up, down = (experts[f"{expert}.{p}"] for p in ("gate", "up", "down"))
+        half = lambda signs: signs.to(torch.float16).cuda()
+        rows = x.index_select(0, token).to(torch.float16).float()
+        rotate = lambda m: _run_exact_had128_f32((rows * half(m["sign_in"]).float()).half().float()).half()
+        act = _run_exact_inter_rot_act_f16(gemm(rotate(gate), gate), gemm(rotate(up), up),
+                                           torch.cat([half(gate["sign_out"]), half(up["sign_out"]), half(down["sign_in"])]),
+                                           activation="silu", swiglu_limit=None)
+        routes[token, slot] = _run_exact_fc2_rot_f32(gemm(act, down), half(down["sign_out"]))
+    total = torch.zeros((ids.shape[0], HIDDEN), dtype=torch.float32, device="cuda")
+    for s in range(ids.shape[1]):
+        total = torch.addcmul(total, routes[:, s], weights[:, s:s + 1])
+    return total
+
+
+def check_routed(out: Path, routed) -> bool:
     torch.cuda.set_per_process_memory_fraction(0.2)
     good = True
     for layer in routed:
@@ -157,28 +190,7 @@ def check_routed(out: Path, routed) -> bool:
         ids = np.fromfile(out / f"routed.{layer}.ids.bin", dtype=np.int32).reshape(MOST, TOPK)
         weights = torch.from_numpy(np.fromfile(out / f"routed.{layer}.weights.bin", dtype=np.float32)).reshape(MOST, TOPK).cuda()
         experts = torch.load(out / f"routed.{layer}.experts.pt")
-
-        def gemm(a16, module):
-            mul, offset = a8r_fragment(module["code"])
-            unit = ref.f32(ref.CODES[module["code"]].unit_bits)
-            half = unit if mul == 1 else unit * torch.tensor(0.5, dtype=torch.float32)
-            fragment = mul * module["q"].to(torch.int64) - offset
-            return torch.from_numpy(a8ref.gemm(a16, fragment, module["s_row"].float() * half)).cuda()
-
-        routes = torch.zeros((MOST, TOPK, HIDDEN), dtype=torch.float32, device="cuda")
-        for expert in sorted(set(ids.flatten().tolist())):
-            token, slot = (torch.from_numpy(at).cuda() for at in np.nonzero(ids == expert))
-            gate, up, down = (experts[f"{expert}.{p}"] for p in ("gate", "up", "down"))
-            half = lambda signs: signs.to(torch.float16).cuda()
-            rows = x.index_select(0, token).to(torch.float16).float()
-            rotate = lambda m: _run_exact_had128_f32((rows * half(m["sign_in"]).float()).half().float()).half()
-            act = _run_exact_inter_rot_act_f16(gemm(rotate(gate), gate), gemm(rotate(up), up),
-                                               torch.cat([half(gate["sign_out"]), half(up["sign_out"]), half(down["sign_in"])]),
-                                               activation="silu", swiglu_limit=None)
-            routes[token, slot] = _run_exact_fc2_rot_f32(gemm(act, down), half(down["sign_out"]))
-        total = torch.zeros((MOST, HIDDEN), dtype=torch.float32, device="cuda")
-        for s in range(TOPK):
-            total = torch.addcmul(total, routes[:, s], weights[:, s:s + 1])
+        total = routed_int8(x, ids, weights, experts)
         want = (total + 0.0).to(torch.bfloat16).cpu()  # the engine adds the shared expert, zero here, and rounds once
         for rows in ROWS:
             got = read(out / f"routed.{layer}.m{rows}.out.bin", torch.bfloat16, (rows, HIDDEN))
