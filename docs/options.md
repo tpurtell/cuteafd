@@ -1409,10 +1409,10 @@ folder.
 On raptor, the main checkout's `scripts/dev/cache-gc --hosts local --plan`
 lists SparkNest slots alongside eligible local WIP removals. Only a reviewed
 `--apply --plan-in` can remove those archives. The reference check covers
-`builds/wip[-INSTANCE]/slots` in the canonical cache. Records under custom
-`WIP_ROOT`, `CUTEAFD_CACHE_ROOT` or `PEERSWARM_CACHES` locations are outside
-that check and may need the seed host again. Review shared archive use before
-applying the plan.
+`builds/*/slots` in the canonical cache, including direct custom WIP roots.
+Records under deeper `WIP_ROOT` paths or alternate `CUTEAFD_CACHE_ROOT` or
+`PEERSWARM_CACHES` locations are outside that check and may need the seed host
+again. Review shared archive use before applying the plan.
 
 A local `scripts/build/build-dev-images.sh` rebuild immediately moves the shared
 coordinator and Spark default image tags, even before its branch merges. Existing

@@ -65,7 +65,7 @@ GC_SCRIPTS = {
     'scripts/dev/cache-gc': 'e70b4fb28024278e00eeb2ebba2b3a1bc99afe1b4fdcc96e170765ecf09cbd26',
     'scripts/dev/prune-placement-inputs': '36ada459272220996d7a32c52d6ede10bf7b8e257bfa78ec2b8c259c20107442',
     GC_MULTIHOST: '08024e65bd0986df9f97fa81a3740bf29075a529be84922209b074e1cbad8b5d',
-    GC_AGENT: 'f4d90244db7019d2ef2729927f31257e4a2cd4d2c097bf09e303de6d1e9f029a',
+    GC_AGENT: 'd8d1a29188a3a555c50109e7ef5406d2caa591e3945fec88eb2865d2ced75c68',
 }
 
 # Roll this pin with the archive pair. The manifest is data, never a launcher.

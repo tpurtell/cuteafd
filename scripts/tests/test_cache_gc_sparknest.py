@@ -49,7 +49,16 @@ def world(tmp_path, monkeypatch):
 def plan(w, deleted=None):
     local = deleted or w.deleted
     warnings = []
+    slot = local / 'slots/old' if local.parent == w.builds else local
+    created = []
+    while not slot.exists():
+        created.append(slot)
+        slot = slot.parent
+    for path in reversed(created):
+        path.mkdir()
     items, _ = gc._nest_wip_plan(w.root, {local: (1, 2)}, warnings)
+    for path in created:
+        path.rmdir()
     return items, warnings
 
 
@@ -59,7 +68,8 @@ def cleanup(w, deleted=None, reviewed=None, audit=None):
         reviewed, warnings = plan(w, local)
     else:
         warnings = []
-    gc._apply_nest_wip(w.root, {local: (1, 2)}, reviewed, warnings, audit or (lambda row: None))
+    slots = {local / 'slots/old'} if local.parent == w.builds else {local}
+    gc._apply_nest_wip(w.root, {local: (1, 2)}, slots, reviewed, warnings, audit or (lambda row: None))
     return ' '.join(warnings)
 
 
@@ -110,6 +120,8 @@ def test_authority(world, monkeypatch, guard):
         root = world.root / 'other'
         (root / 'builds').mkdir(parents=True)
         monkeypatch.setenv(guard, str(root))
+    (root / 'builds/wip-task/slots/old').mkdir(parents=True)
+    (root / 'builds/.cuteafd-coordinator-wip-task.lock').touch()
     assert not gc._nest_wip_plan(root, {root / 'builds/wip-task': (1, 2)}, [])[0]
     assert not world.calls
 
@@ -179,7 +191,8 @@ def test_scan_only_wip_once_and_fail_closed(world, monkeypatch):
 
     monkeypatch.setattr(Path, 'iterdir', count)
     items, warnings = plan(w)
-    assert len(items) == 2 and len(scans) == 1 and not warnings
+    assert [item['target'] for item in items] == [str(w.target)]
+    assert len(scans) == 1 and not warnings
 
     def denied(path):
         if path == record.parent.parent:
@@ -231,7 +244,7 @@ def test_only_reviewed_contents_and_targets(world):
     reviewed, _ = plan(w)
     (w.target.parent / 'unplanned').mkdir()
     (w.target / 'new.tar.zst').touch()
-    cleanup(w, reviewed=reviewed)
+    assert "reviewed archive changed" in cleanup(w, reviewed=reviewed)
     assert not w.calls
     (w.target / '.fp.partial-1').touch()
     assert 'partial' in cleanup(w, reviewed=reviewed)
@@ -254,3 +267,85 @@ def test_rmdir_never_removes_new_child(world):
 
     assert cleanup(world, audit=audit)
     assert world.calls == [world.target] and (world.target.parent / 'new').is_dir()
+
+
+def test_custom_direct_root_protects_reviewed_slot(world):
+    w = world
+    reviewed, _ = plan(w)
+    assert len(reviewed) == 1
+    record = w.builds / 'mycustom/slots/old/spark-nest.json'
+    record.parent.mkdir(parents=True)
+    record.write_text(json.dumps(dict(archive=str(w.target / 'fp.tar.zst'), fingerprint='fp')))
+    assert plan(w) == ([], [])
+    assert 'no longer eligible' in cleanup(w, reviewed=reviewed)
+    assert not w.calls
+
+
+@pytest.mark.parametrize('add_slots', [False, True])
+def test_new_custom_root_during_intent(world, add_slots):
+    w = world
+
+    def audit(row):
+        if row['kind'] == 'sparknest_wip' and row['event'] == 'gc.delete_intent':
+            custom = w.builds / 'unrelated'
+            custom.mkdir()
+            if add_slots:
+                record = custom / 'slots/other/spark-nest.json'
+                record.parent.mkdir(parents=True)
+                record.write_text(json.dumps(dict(archive=str(w.target / 'fp.tar.zst'), fingerprint='fp')))
+
+    reason = cleanup(w, audit=audit)
+    if add_slots:
+        assert 'reference state changed' in reason and not w.calls
+    else:
+        assert not reason and w.calls == [w.target]
+
+
+@pytest.mark.parametrize('busy', [False, True])
+def test_missing_or_busy_lock_visible_in_plan(world, busy):
+    w = world
+    reviewed, _ = plan(w)
+    with w.lock.open('r+b') as lock:
+        if busy:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        else:
+            w.lock.unlink()
+        items, warnings = plan(w)
+        assert not items and 'unavailable writer lock' in warnings[0]
+        assert 'writer lock' in cleanup(w, reviewed=reviewed)
+        assert not w.calls
+
+
+def test_unreadable_custom_slots_stat_is_not_absent(world, monkeypatch):
+    w = world
+    slots = w.builds / 'custom/slots'
+    slots.mkdir(parents=True)
+    original = Path.lstat
+
+    def deny(path):
+        if path == slots:
+            raise PermissionError('no slot metadata')
+        return original(path)
+
+    monkeypatch.setattr(Path, 'lstat', deny)
+    items, warnings = plan(w)
+    assert not items and 'no slot metadata' in warnings[0]
+
+
+@pytest.mark.parametrize('bad', ['task/old', 'task/old/sub/file.tar.zst', 'task/old/invalid', '../file'])
+def test_malformed_in_area_path_fails_closed(world, bad):
+    w = world
+    record = w.builds / 'wip-live/slots/x/spark-nest.json'
+    record.parent.mkdir(parents=True)
+    record.write_text(json.dumps(dict(archive=str(w.nest / bad), fingerprint='fp')))
+    items, warnings = plan(w)
+    assert not items and 'invalid archive path' in warnings[0]
+
+
+def test_slot_disappeared_before_root_removal(world):
+    w = world
+    reviewed, _ = plan(w)
+    assert reviewed
+    warnings = []
+    assert not gc._apply_nest_wip(w.root, {w.deleted: (1, 2)}, set(), reviewed, warnings, None)
+    assert not w.calls and warnings

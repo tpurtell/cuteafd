@@ -2240,6 +2240,7 @@ def test_sparknest_legacy_preview_only(tmp_path, monkeypatch, capsys):
     make(wip / 'slots/old/spark-nest.json')
     backdate(wip)
     _, docker = _write_json_fake_docker(tmp_path / 'docker', [])
+    (root / 'builds/.cuteafd-coordinator-wip-task.lock').touch()
     nest = tmp_path / 'nest/wip'
     target = nest / 'task/old'
     target.mkdir(parents=True)
