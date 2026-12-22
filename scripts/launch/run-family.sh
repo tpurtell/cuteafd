@@ -191,17 +191,17 @@ exl3_prefill_part='(core|rtx|sparks):(auto|int8|exact)'
 # The plan gets the same value, so that it refuses and prices what the server will run. auto is its default too.
 exl3_plan_args=()
 [[ "$fitq_prefill" == auto ]] || exl3_plan_args=(--exl3-prefill "$fitq_prefill")
-# EXL3_DECODE: exact (default) decodes at 16 bits; int8 runs decode and verify steps on INT8 activations, or
-# part:mode items as above. Qwen4 MoE FITQ 2.0 checkpoints support core and routed on RTX cards; NemoChonk
-# FITQ 2.0 checkpoints support paired routed-only INT8 decode on RTX cards via EXL3_DECODE=rtx:int8 (GLM 5.3 Flash
-# rtx:int8 is prepared and waits for GLM FITQ 2.0 serving), from a package exported with the INT8 decode programs;
-# the plan refuses everything else.
-fitq_decode="$(get EXL3_DECODE exact)"
-exl3_decode_part='(core|rtx|sparks):(int8|exact)'
-[[ "$fitq_decode" =~ ^(int8|exact)$ || "$fitq_decode" =~ ^$exl3_decode_part(,$exl3_decode_part)*$ ]] ||
-  release_die "EXL3_DECODE must be exact or int8, or part:mode items separated by commas (parts core, rtx and sparks; modes exact and int8)"
+# EXL3_DECODE: auto (default) runs decode and verify steps on INT8 activations where the launch can, which is Qwen4
+# MoE's FITQ 2.0 checkpoints with every expert on RTX cards and a package with the INT8 decode programs, and at 16
+# bits elsewhere. int8 asks for it, and the plan refuses it where it can't run; NemoChonk's paired FITQ 2.0
+# checkpoints have it for the routed experts only (rtx:int8; GLM 5.3 Flash's waits for GLM FITQ 2.0 serving). exact
+# decodes at 16 bits. part:mode items as above. The plan resolves auto, and the server gets its answer.
+fitq_decode="$(get EXL3_DECODE auto)"
+exl3_decode_part='(core|rtx|sparks):(auto|int8|exact)'
+[[ "$fitq_decode" =~ ^(auto|int8|exact)$ || "$fitq_decode" =~ ^$exl3_decode_part(,$exl3_decode_part)*$ ]] ||
+  release_die "EXL3_DECODE must be auto, int8 or exact, or part:mode items separated by commas (parts core, rtx and sparks; modes auto, int8 and exact)"
 exl3_request=("EXL3_PREFILL=$fitq_prefill")
-if [[ "$fitq_decode" != exact ]]; then
+if [[ "$fitq_decode" != auto ]]; then
   exl3_plan_args+=(--exl3-decode "$fitq_decode")
   exl3_request+=("EXL3_DECODE=$fitq_decode")
 fi
@@ -372,7 +372,7 @@ shared_env_args=(-e "HF_HOME=$container_hf_home" -e "CUTEAFD_SPARK_INTAKE=$intak
   -e "CUTEAFD_ATTENTION_PLACEMENT=$attention_placement" -e "CUTEAFD_FP8_PREFILL=$fp8_prefill"
   -e "CUTEAFD_EXL3_PREFILL=$fitq_prefill"
   -e "CUTEAFD_SPARK_ADMISSION_TIMEOUT_SECONDS=${CUTEAFD_RELEASE_READY_TIMEOUT_SECONDS:-900}")
-if [[ $fitq_decode != exact ]]; then
+if [[ $fitq_decode != *auto* ]]; then
   shared_env_args+=(-e "CUTEAFD_EXL3_DECODE=$fitq_decode")
 fi
 if [[ -n $spark_prefill_reply_format ]]; then
@@ -3909,6 +3909,11 @@ audio_encoder_hash=""
       [[ "$nemochonk_mtp_depth" =~ ^[1-3]$ ]] || release_die "NemoChonk deployment resolved SPECULATOR=$speculator with native_mtp_layers=$nemochonk_mtp_depth"
     fi
     family_args+=(--mtp "$nemochonk_mtp_depth")
+  fi
+  planned_decode="$(jq -r '.resolved_settings.exl3_decode.value // empty' <<<"$deployment_json")"
+  if [[ "$fitq_decode" == *auto* && -n "$planned_decode" ]]; then
+    echo "EXL3_DECODE=$fitq_decode -> $planned_decode ($(jq -r '.resolved_settings.exl3_decode.provenance' <<<"$deployment_json"))" >&2
+    fitq_decode="$planned_decode"
   fi
   weight_budget_args=(--coordinator-weight-budget-gib "$(jq -er '.resolved_settings.coordinator_weight_budget_gib.value' <<<"$deployment_json")")
   if [[ "$family" == ernie55_flash ]]; then

@@ -210,7 +210,7 @@ pub fn check_fitq2_prefill(
 }
 
 /// Resolve and validate `EXL3_DECODE` for NemoChonk (`#1115`):
-/// - `exact` (default) always resolves cleanly.
+/// - `auto` (default) and `exact` decode at 16 bits.
 /// - `rtx:int8` (`core:exact,rtx:int8`) is accepted for native FITQ 2.0 paired routed packages
 ///   on 1 or 2 RTX GPUs (`sparks == 0`, `decode_rows <= 64`, `a8_block_size` compatible with 128,
 ///   non-`fq5` paired trunk and active MTP tiers).
@@ -231,13 +231,13 @@ pub fn check_fitq2_decode(
     a8_block: Option<cuteafd_loader_io::formats::fitq2::A8Block>,
     decode_rows: usize,
     sparks: usize,
-) -> anyhow::Result<fitq_decode::Request> {
+) -> anyhow::Result<fitq_decode::Decode> {
     use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
     let is_slot_tiers = |tiers: &[usize]| {
         tiers.len() > 2 || SlotClass::ALL.iter().any(|class| class.menu() == tiers)
     };
     if !request.int8() {
-        return Ok(fitq_decode::Request::EXACT);
+        return Ok(fitq_decode::Decode::EXACT);
     }
     request.check_checkpoint(snapshot, "nemochonk", routed.codebook())?;
     anyhow::ensure!(
@@ -246,7 +246,8 @@ pub fn check_fitq2_decode(
         fitq_decode::KEY,
         fitq_decode::KEY
     );
-    request.check_shape(decode_rows, false)?;
+    let decode = request.opt_in();
+    decode.check_shape(decode_rows, false)?;
     anyhow::ensure!(
         sparks == 0,
         "NemoChonk FITQ 2.0 {}={request} refused: requires 0 Sparks (got {sparks}; any Spark rank, \
@@ -275,12 +276,12 @@ pub fn check_fitq2_decode(
         })?;
     }
     if let RoutedBackend::Exl3 { tiers, .. } = routed {
-        request.check_tiers(tiers)?;
+        decode.check_tiers(tiers)?;
     }
     if let Some(draft_tiers) = mtp_tiers {
-        request.check_tiers(draft_tiers)?;
+        decode.check_tiers(draft_tiers)?;
     }
-    Ok(request)
+    Ok(decode)
 }
 
 /// Admitted SM121 Spark executions for NemoChonk (`decode_rows`, `unit_rows`, `waves`, backend).
@@ -443,7 +444,7 @@ pub struct Settings {
     /// `EXL3_PREFILL` request (`auto`, `int8`, `exact`); `auto` picks Spark A16 for NemoChonk.
     pub fitq_prefill: fitq_prefill::Request,
     /// `EXL3_DECODE` request (`exact` default, or `rtx:int8` for paired FITQ 2.0 routed experts on RTX).
-    pub fitq_decode: fitq_decode::Request,
+    pub fitq_decode: fitq_decode::Decode,
     /// Optional per-GPU exact dense trellis body scratch overrides (`nemochonk.r{g}.trellis.scratch`).
     pub trellis_scratch: Option<Vec<u64>>,
     /// Optional exact target vocabulary head dense trellis scratch override (`nemochonk.head.trellis.scratch`).

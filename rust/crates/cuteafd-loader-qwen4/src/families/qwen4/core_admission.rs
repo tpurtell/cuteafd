@@ -11,7 +11,7 @@ use cuteafd_loader_io::{formats::dense_trellis::TrellisSide, formats::exl3_stora
 use cuteafd_loader_placement::{formats::trellis_core::CoreProjection, formats::trellis_core::CoreWeightLayout, formats::trellis_core::ProjectionScratchLayout};
 use cuteafd_loader_placement::formats::native_attention::NativeLayout;
 use cuteafd_loader_placement::formats::mul1_prefill::{self, Dense, OwnerLayout, Output, Precision};
-use cuteafd_loader_placement::plan::fitq_prefill::{CorePrecision, Policy};
+use cuteafd_loader_placement::plan::{fitq_decode::NoInt8, fitq_prefill::{CorePrecision, Policy}};
 use cuteafd_ffi::{dense_trellis::A8StackKey, draft_projection::ProjectionOutput};
 use anyhow::{ensure, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,41 +35,42 @@ pub const A8_STACKS: [&[(&str, &str)]; 2] = [
 pub const A8_JOINED_ACT: &str = "dense_trellis_k6_qwen4moe_shared_act_joined";
 
 /// The stack of whole FITQ matrices `(K, N, codebook, bits)` in row order; `None` unless all have one input width and one
-/// code. [`check_stack_signs`] has made sure that they also have one vector of input signs.
+/// code. [`check_stack_signs`] makes sure that a stack also has one vector of input signs.
 pub fn a8_stack_key(matrices: &[(usize, usize, &str, usize)]) -> Option<A8StackKey> {
     let &(input, _, codebook, bits) = matrices.first()?;
     matrices.iter().all(|m| (m.0, m.2, m.3) == (input, codebook, bits))
         .then(|| A8StackKey::new(input, matrices.iter().map(|m| m.1).collect(), bits, codebook)).flatten()
 }
 
+/// Every stack of the layers in `body`, with its matrices in row order.
+fn body_stacks<'b>(body: impl IntoIterator<Item = &'b CoreWeightLayout>) -> Vec<(A8StackKey, Vec<&'b CoreWeightLayout>)> {
+    let matrices = body.into_iter().map(|w| (w.stem.as_str(), w)).collect::<BTreeMap<_, _>>();
+    matrices.keys().filter_map(|first| {
+        let stack = A8_STACKS.iter().find(|stack| first.ends_with(stack[0].1))?;
+        let layer = first.strip_suffix(stack[0].1)?;
+        let group = stack.iter().map(|(_, leaf)| matrices.get(format!("{layer}{leaf}").as_str()).copied()).collect::<Option<Vec<_>>>()?;
+        let key = a8_stack_key(&group.iter().map(|w| (w.shape[1], w.shape[0], w.codebook.native_name(w.bits), w.width())).collect::<Vec<_>>())?;
+        Some((key, group))
+    }).collect()
+}
+
+fn stack_keys(body: &[CoreWeightLayout]) -> BTreeSet<A8StackKey> { body_stacks(body).into_iter().map(|(key, _)| key).collect() }
+
 /// INT8 decode runs the matrices of a stack behind one input step, so they need one vector of input signs. FITQ 2.0
-/// checkpoints store it as one `sign_in` record for all matrices of an input; INT8 decode of any other is refused, by the
-/// planner and the engine alike, before anything is priced. `matrices`: `(stem, sign_in record)`.
-pub fn check_stack_signs<'a>(matrices: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<()> {
-    let signs = matrices.into_iter().collect::<BTreeMap<_, _>>();
-    for (first, sign) in &signs {
-        for stack in A8_STACKS {
-            let Some(layer) = first.strip_suffix(stack[0].1) else { continue };
-            for (_, leaf) in &stack[1..] {
-                let other = signs.get(format!("{layer}{leaf}").as_str());
-                ensure!(other.is_none_or(|other| other == sign), "int8 decode: {first} ({sign}) and {layer}{leaf} ({}) read \
-                    the same input and must share one sign_in record; set EXL3_DECODE=exact", other.unwrap_or(sign));
-            }
+/// checkpoints store it as one `sign_in` record for all matrices of an input; INT8 decode of a stack with several is
+/// refused, by the planner and the engine alike, before anything is priced. Matrices that run one by one, as those of
+/// different codes do, may differ. `matrices`: `(matrix, sign_in record)`.
+pub fn check_stack_signs(matrices: &[(CoreWeightLayout, &str)]) -> Result<()> {
+    let signs = matrices.iter().map(|(w, sign)| (w.stem.as_str(), *sign)).collect::<BTreeMap<_, _>>();
+    for (_, group) in body_stacks(matrices.iter().map(|(w, _)| w)) {
+        let (first, sign) = (&group[0].stem, signs[group[0].stem.as_str()]);
+        for other in &group[1..] {
+            let own = signs[other.stem.as_str()];
+            ensure!(own == sign, NoInt8(format!("{first} ({sign}) and {} ({own}) read the same input with different \
+                sign_in records", other.stem)));
         }
     }
     Ok(())
-}
-
-/// Every stack of the layers in `body`.
-fn body_stacks(body: &[CoreWeightLayout]) -> BTreeSet<A8StackKey> {
-    let matrices = body.iter().map(|w| (w.stem.as_str(), (w.shape[1], w.shape[0], w.codebook.native_name(w.bits), w.width())))
-        .collect::<BTreeMap<_, _>>();
-    body.iter().filter_map(|w| Some((w.stem.as_str(), A8_STACKS.iter().find(|stack| w.stem.ends_with(stack[0].1))?)))
-        .filter_map(|(first, stack)| {
-            let layer = first.strip_suffix(stack[0].1)?;
-            let group = stack.iter().map(|(_, leaf)| matrices.get(format!("{layer}{leaf}").as_str()).copied()).collect::<Option<Vec<_>>>()?;
-            a8_stack_key(&group)
-        }).collect()
 }
 
 /// How a split core view stores its keep-list.
@@ -313,7 +314,7 @@ impl CoreCharges {
         let mut bodies = self.ranks.iter().map(|rank| rank.body.iter().map(trellis).collect::<Result<Vec<_>>>())
             .collect::<Result<Vec<_>>>()?;
         if precision.fitq_decode == Policy::Int8 {
-            check_stack_signs(plan.dense().iter().map(|p| (p.stem.as_str(), p.sign_in_record.as_str())))?;
+            check_stack_signs(&plan.dense().iter().map(|p| (p.core_weight_layout(), p.sign_in_record.as_str())).collect::<Vec<_>>())?;
         }
         bodies[0].extend(plan.dense().iter().map(|p| p.core_weight_layout()));
         Self::trellis_charges(plan.geometry(), bodies, self.head.as_ref().map(trellis).transpose()?,
@@ -370,9 +371,8 @@ impl CoreCharges {
             // FITQ INT8 decode, likewise: the decode slot's core (the head decodes at 16 bits).
             if prefill.fitq_decode == Policy::Int8 && !is_head && weight.codebook.is_fitq() {
                 let bundle = cuteafd_ffi::dense_trellis::validate_package_a8_decode(manifest, k, n, 1, weight.width(),
-                    book, decode_rows)?.with_context(|| format!("int8 decode: the package has no FITQ INT8 decode \
-                        program for {} ({book} K{k} N{n}); use placement inputs exported with --fitq-a8-decode or set \
-                        EXL3_DECODE=exact", weight.stem))?;
+                    book, decode_rows)?.ok_or_else(|| NoInt8(format!("this build has no int8 decode program for {} \
+                        ({book} K{k} N{n}), as CUTEAFD_FITQ_A8_DECODE exports them", weight.stem)))?;
                 a8_decode.insert((k, n, weight.width(), book), bundle.scratch);
                 programs.extend(bundle.programs);
             }
@@ -439,22 +439,21 @@ impl CoreCharges {
         };
         let mut stacks = BTreeMap::new();
         if prefill.fitq_decode == Policy::Int8 {
-            for key in bodies.iter().flat_map(|body| body_stacks(body)).collect::<BTreeSet<_>>() {
+            for key in bodies.iter().flat_map(|body| stack_keys(body)).collect::<BTreeSet<_>>() {
                 let bundle = cuteafd_ffi::dense_trellis::package_a8_stack(manifest, &key, decode_rows)?
-                    .with_context(|| format!("int8 decode: the package has no stacked FITQ INT8 decode program for K{} N{:?} \
-                        ({}); use placement inputs exported with --fitq-a8-decode by this version or set EXL3_DECODE=exact",
-                        key.input(), key.widths(), key.codebook()))?;
+                    .ok_or_else(|| NoInt8(format!("this build has no stacked int8 decode program for K{} N{:?} ({}), as \
+                        CUTEAFD_FITQ_A8_DECODE exports them", key.input(), key.widths(), key.codebook())))?;
                 programs.extend(bundle.programs);
                 if key.widths() == [cfg.shared_intermediate; 2] {
                     ensure!(manifest["programs"].as_array().is_some_and(|all| all.iter().any(|p| p["name"] == A8_JOINED_ACT)),
-                        "int8 decode: the package lacks {A8_JOINED_ACT}, which reads the stacked gate and up rows");
+                        NoInt8(format!("this build lacks {A8_JOINED_ACT}, which reads the stacked gate and up rows")));
                     programs.insert(A8_JOINED_ACT.to_owned());
                 }
                 stacks.insert(key, bundle.scratch);
             }
         }
         let ranks = bodies.into_iter().enumerate().map(|(rank, body)| -> Result<CoreRankLayout> {
-            let a8_stacks = if stacks.is_empty() { BTreeSet::new() } else { body_stacks(&body) };
+            let a8_stacks = if stacks.is_empty() { BTreeSet::new() } else { stack_keys(&body) };
             let mut decode = projection(&body, decode_rows, false)?;
             for key in &a8_stacks { decode.cover_a8_stack(key.output(), stacks[key])?; }
             let prefill = match mul1_route(&body, sms[rank])? {
@@ -560,7 +559,7 @@ mod tests {
             side: TrellisSide::Output, rank: 0, ranks: 1, shape: [n, 2048], bytes: 0, bits, codebook };
         let attention = |layer: &str, bits: [usize; 4], book| A8_STACKS[0].iter().zip([8192, 512, 512, 640]).zip(bits)
             .map(|(((_, leaf), n), bits)| weight(layer, leaf, n, bits, book)).collect::<Vec<_>>();
-        let widths = |body: &[CoreWeightLayout]| body_stacks(body).into_iter().map(|key| key.widths().to_vec()).collect::<Vec<_>>();
+        let widths = |body: &[CoreWeightLayout]| stack_keys(body).into_iter().map(|key| key.widths().to_vec()).collect::<Vec<_>>();
         let (fitq, q4k6) = (Exl3Codebook::FitqF32, cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6);
         let full = attention("model.language_model.layers.3.", [q4k6; 4], fitq);
         assert_eq!(widths(&full), [vec![8192, 512, 512, 640]]);
@@ -576,20 +575,28 @@ mod tests {
         assert_eq!(widths(&shared), [vec![512, 512]], "the draft layer's too");
     }
 
+    /// Only matrices that run as one launch need one record, in the target and in the draft layer.
     #[test]
-    fn int8_decode_needs_one_sign_record_per_input() {
+    fn int8_decode_needs_one_sign_record_per_stack() {
+        let q4k6 = cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6;
+        let leaves = A8_STACKS.iter().flat_map(|stack| stack.iter()).map(|(_, leaf)| *leaf).zip([8192, 512, 512, 640, 512, 512]);
         for layer in ["model.language_model.layers.3.", "mtp.layers.0."] {
-            let stems = A8_STACKS.iter().flat_map(|stack| stack.iter()).map(|(_, leaf)| format!("{layer}{leaf}")).collect::<Vec<_>>();
-            let with = |changed: Option<usize>| check_stack_signs(stems.iter().enumerate()
-                .map(|(i, stem)| (stem.as_str(), if Some(i) == changed { "other" } else if i < 4 { "attention" } else { "mlp" })));
-            with(None).unwrap();
-            for changed in 0..stems.len() {
-                let error = with(Some(changed)).unwrap_err().to_string();
-                assert!(error.contains(&stems[changed]) && error.contains("EXL3_DECODE=exact"), "{error}");
+            // `code`: matrix `.0` has the code `.1`; `sign`: that matrix has a record of its own.
+            let with = |code: Option<(usize, usize)>, sign: Option<usize>| check_stack_signs(&leaves.clone().enumerate().map(|(i, (leaf, n))|
+                (CoreWeightLayout { stem: format!("{layer}{leaf}"), side: TrellisSide::Output, rank: 0, ranks: 1, shape: [n, 2048], bytes: 0,
+                    bits: code.filter(|code| code.0 == i).map_or(q4k6, |code| code.1), codebook: Exl3Codebook::FitqF32 },
+                    if Some(i) == sign { "other" } else if i < 4 { "attention" } else { "mlp" })).collect::<Vec<_>>());
+            with(None, None).unwrap();
+            for (own, (leaf, _)) in leaves.clone().enumerate() {
+                let error = with(None, Some(own)).unwrap_err();
+                assert!(error.is::<NoInt8>(), "{error}");
+                let error = error.to_string();
+                assert!(error.contains(&format!("{layer}{leaf} (other)")) && error.contains("EXL3_DECODE=exact"), "{error}");
+                // With another code the group runs one by one, whichever matrix has the record of its own.
+                let group = if own < 4 { 0..4 } else { 4..6 };
+                for coded in 0..6 { assert_eq!(with(Some((coded, 8)), Some(own)).is_ok(), group.contains(&coded), "{own} {coded}"); }
             }
         }
-        // Another layer's record, or a matrix that is not there, is no conflict.
-        check_stack_signs([("a.self_attn.q_proj", "a"), ("a.self_attn.k_proj", "a"), ("b.self_attn.q_proj", "b"), ("b.self_attn.o_proj", "c")]).unwrap();
     }
 
     #[test]

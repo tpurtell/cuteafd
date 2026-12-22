@@ -287,8 +287,8 @@ pub struct EngineArgs {
     /// prefills at 16 bits, and `int8` refuses every other checkpoint. Decode and verify stay exact.
     #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
     pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
-    /// Opt-in routed INT8 decode for FITQ 2.0 checkpoints on RTX (`exact` default, or `rtx:int8`).
-    #[arg(long = "exl3-decode", env = "CUTEAFD_EXL3_DECODE", default_value = "exact")]
+    /// Opt-in routed INT8 decode for FITQ 2.0 checkpoints on RTX with `rtx:int8`; `auto` (default) decodes at 16 bits.
+    #[arg(long = "exl3-decode", env = "CUTEAFD_EXL3_DECODE", default_value = "auto")]
     pub fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request,
     /// Profiling only: MoE layers run the router, the expert wire rows and the
     /// shared expert; the routed experts contribute nothing.
@@ -786,13 +786,13 @@ mod draft_cli_tests {
     }
 
     #[test]
-    fn exl3_decode_defaults_to_exact_and_selects_routed_int8_only() {
+    fn exl3_decode_defaults_to_16_bits_and_selects_routed_int8_only() {
         use crate::shared::experts::rtx::RtxSelectionPolicy;
         use cuteafd_loader_io::Exl3Codebook;
         use cuteafd_loader_placement::plan::fitq_decode::Request;
 
         let default_args = parse(&[]);
-        assert_eq!(default_args.fitq_decode, Request::EXACT);
+        assert_eq!(default_args.fitq_decode, Request::AUTO);
         assert_eq!(rtx_selection(&default_args), RtxSelectionPolicy::CanonicalDecode);
 
         let routed_args = parse(&["--exl3-decode", "rtx:int8"]);
@@ -800,9 +800,9 @@ mod draft_cli_tests {
         assert_eq!(rtx_selection(&routed_args), RtxSelectionPolicy::Int8Decode);
         let snap = std::path::Path::new("/hub/models--org--GLM-5.3-Flash-FITQ2/snapshots/abc");
         routed_args.fitq_decode.check_checkpoint(snap, "glm5_flash", Some(Exl3Codebook::FitqF32)).unwrap();
-        routed_args.fitq_decode.check_shape(64, false).unwrap();
-        assert!(routed_args.fitq_decode.check_shape(128, false).is_err());
-        assert!(routed_args.fitq_decode.check_shape(64, true).is_err());
+        routed_args.fitq_decode.opt_in().check_shape(64, false).unwrap();
+        assert!(routed_args.fitq_decode.opt_in().check_shape(128, false).is_err());
+        assert!(routed_args.fitq_decode.opt_in().check_shape(64, true).is_err());
         assert!(routed_args.fitq_decode.check_checkpoint(snap, "glm5_flash", Some(Exl3Codebook::Mul1)).is_err());
 
         for flag in ["int8", "core:int8"] {
@@ -2801,7 +2801,7 @@ fn rtx_prefill(args: &EngineArgs, catalog: &cuteafd_loader_placement::OfficialV4
 
 /// The RTX routed decode selection policy under this launch's `EXL3_DECODE`.
 fn rtx_selection(args: &EngineArgs) -> crate::shared::experts::rtx::RtxSelectionPolicy {
-    if args.fitq_decode.routed == cuteafd_loader_placement::plan::fitq_prefill::Policy::Int8 {
+    if args.fitq_decode.opt_in().routed == cuteafd_loader_placement::plan::fitq_prefill::Policy::Int8 {
         crate::shared::experts::rtx::RtxSelectionPolicy::Int8Decode
     } else {
         crate::shared::experts::rtx::RtxSelectionPolicy::CanonicalDecode
@@ -2813,7 +2813,7 @@ fn rtx_programs(args: &EngineArgs, catalog: &cuteafd_loader_placement::OfficialV
     -> Result<cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms> {
     Ok(cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms {
         prefill: rtx_prefill(args, catalog, tp)?,
-        decode: args.fitq_decode.routed,
+        decode: args.fitq_decode.opt_in().routed,
         c6_decode: false,
     })
 }
@@ -2951,9 +2951,9 @@ pub fn open(args: &EngineArgs) -> Result<Opened> {
     args.fitq_decode.check_checkpoint(&args.snapshot, cfg.family_id(), codebook)?;
     if args.fitq_decode.int8() {
         ensure!(!native, "EXLR8 GLM Flash does not support {}={}", cuteafd_loader_placement::plan::fitq_decode::KEY, args.fitq_decode);
-        args.fitq_decode.check_shape(args.resolved_decode_rows(), false)?;
+        args.fitq_decode.opt_in().check_shape(args.resolved_decode_rows(), false)?;
         if let Some(exl3) = experts.as_ref().and_then(|catalog| catalog.exl3()) {
-            args.fitq_decode.check_tiers(exl3.decoder_tiers())?;
+            args.fitq_decode.opt_in().check_tiers(exl3.decoder_tiers())?;
         }
     }
     // SAFETY: the library is the cuteafd native shim built for this engine.
@@ -3215,7 +3215,7 @@ impl Opened {
                     tp2_workspace = [exl3_tp2_workspace(args, catalog, self.cfg.hidden)?; 2];
                 }
             } else { expert_workspace = admission::expert_workspace_for_decode(catalog, Some(&args.manifest), args.expert_rows() as u64, 1,
-                args.fitq_prefill, args.fitq_decode)?; }
+                args.fitq_prefill, args.fitq_decode.opt_in())?; }
         }
         let sms = inventory.gpus[0].sms as usize;
         let draft_sms: Vec<_> = inventory.gpus.iter().map(|gpu| gpu.sms as u64).collect();
@@ -3733,8 +3733,8 @@ impl Opened {
         let (prefill, prefill_default) = reported_prefill(args, &core, self.experts.as_ref(), rtx_tp,
             !spark_layers.is_empty())?;
         cuteafd_bench::context::set_resolved_with_default("exl3-prefill", &prefill, &prefill_default);
-        args.fitq_decode.check_shape(args.resolved_decode_rows(), !spark_layers.is_empty())?;
-        cuteafd_bench::context::set_resolved_with_default("exl3-decode", &args.fitq_decode.to_string(), "exact");
+        args.fitq_decode.opt_in().check_shape(args.resolved_decode_rows(), !spark_layers.is_empty())?;
+        cuteafd_bench::context::set_resolved_with_default("exl3-decode", &args.fitq_decode.opt_in().to_string(), "exact");
         let devices: Vec<_> = std::iter::once(args.device).chain(peer_stream.map(|(d, _)| d))
             .map(|id| crate::shared::memory::device::Device { library: &self.library, id }).collect();
         let layouts = if let Some(native) = &native_admission {
@@ -4080,7 +4080,7 @@ impl Opened {
         tracing::info!(layers, gib = resident as f64 / (1u64 << 30) as f64,
             split_gib = peer_resident as f64 / (1u64 << 30) as f64,
             kda_fp8 = ?args.kda_fp8, fp8_prefill = %args.fp8_prefill, fitq_prefill = %args.fitq_prefill,
-            fitq_decode = %args.fitq_decode,
+            fitq_decode = %args.fitq_decode.opt_in(),
             kda_bf16_mib = mib(single.kda_bf16), kda_fp8_mib = mib(single.kda_fp8),
             head = model.head.name(), head_mib = mib(single.head_bf16 + single.head_fp8 + single.head_packed),
             elapsed_ms = started.elapsed().as_millis() as u64,

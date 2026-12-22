@@ -11,7 +11,7 @@ use cuteafd_core::ExpertGeometry;
 use cuteafd_loader_placement::shared::dense_read::{MountLoad, ReadBatch, STEP_BYTES};
 use cuteafd_loader_placement::{
     formats::fitq2::{RtxWorkspace, rank_arena_layout},
-    plan::{checkpoint::CheckpointView, fitq_decode::RoutedPrograms, fitq_prefill::Policy},
+    plan::{checkpoint::CheckpointView, fitq_decode::{Decode, RoutedPrograms}, fitq_prefill::Policy},
 };
 use cuteafd_loader_qwen4::families::qwen4::fitq2::MtpNative;
 use cuteafd_loader_qwen4::families::qwen4::fitq2::{package_name, package_root_beside};
@@ -62,7 +62,7 @@ impl<'a> DraftExecution<'a> {
         plan: &'a MtpNative,
         manifest: &Path,
         rows: usize,
-        decode: cuteafd_loader_placement::plan::fitq_decode::Request,
+        decode: Decode,
     ) -> Result<Self> {
         ensure!(
             view.snapshot() == plan.checkpoint().snapshot,
@@ -473,7 +473,7 @@ mod tests {
             device.run(|| library.copy_d2h_quiescent(&mut bytes, a.buffer))?;
             Ok(bytes)
         };
-        let draft = DraftExecution::plan(&view, &bf16, &manifest, 2048, Default::default())?
+        let draft = DraftExecution::plan(&view, &bf16, &manifest, 2048, Decode::EXACT)?
             .mount(device, std::ptr::null_mut())?;
         assert_eq!(draft.experts.layers(), &[cfg.layers]);
         let w = draft.weights;
@@ -486,7 +486,7 @@ mod tests {
         assert_eq!(read(hidden_fc)?, source);
         let norm = read(&w.norm_hidden)?;
         drop(w);
-        let execution = DraftExecution::plan(&view, &fp8, &manifest, 2048, Default::default())?;
+        let execution = DraftExecution::plan(&view, &fp8, &manifest, 2048, Decode::EXACT)?;
         crate::families::qwen4::fitq2_startup::tests::check_draft_admission(&view, &fp8)?;
         let draft = execution.mount(device, std::ptr::null_mut())?;
         assert_eq!(draft.experts.layers(), &[cfg.layers]);
@@ -597,7 +597,7 @@ mod tests {
             assert_eq!(owner.id, layout.id());
             assert_eq!(owner.bytes, layout.bytes() as u64);
         }
-        let execution = DraftExecution::plan(&view, &plan, &manifest, 2048, Default::default())?;
+        let execution = DraftExecution::plan(&view, &plan, &manifest, 2048, Decode::EXACT)?;
         let placement = execution.placement(&cfg, &view, 2048)?;
         assert_eq!(placement.layers, [cfg.layers]);
         assert_eq!(placement.arena_bytes, plan.expert_arena().bytes() as u64);
@@ -694,12 +694,12 @@ mod tests {
         assert_eq!(slots.programs, Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::L, c6_decode: true }));
         assert_eq!(slots.routed.abi, Fitq2RoutedAbi::Slots);
         assert_eq!(slots.routed.tiers.len(), 3);
-        let error = DraftExecution::plan(&view, &slots, &manifest, 2048, Default::default())
+        let error = DraftExecution::plan(&view, &slots, &manifest, 2048, Decode::EXACT)
             .err().context("a pair bank has no slot package")?;
         assert!(format!("{error:#}").contains(&package_name(SlotClass::L.menu())), "{error:#}");
         let bank = tempfile::tempdir_in(fixture.directory())?;
         let manifest = install_fitq2_slot_program_bank(bank.path(), SlotClass::L, order)?;
-        let execution = DraftExecution::plan(&view, &slots, &manifest, 2048, Default::default())?;
+        let execution = DraftExecution::plan(&view, &slots, &manifest, 2048, Decode::EXACT)?;
         assert!(execution.workspace().policy.c6_decode);
         crate::families::qwen4::fitq2_startup::tests::check_draft_admission(&view, &slots)?;
         let draft = execution.mount(device, std::ptr::null_mut())?;

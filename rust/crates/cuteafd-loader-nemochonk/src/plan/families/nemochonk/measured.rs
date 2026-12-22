@@ -21,7 +21,7 @@ pub struct ServingCell<'a> {
     pub vision: bool,
     pub kv: NemoChonkKvFormats,
     pub host_prefix: bool,
-    pub fitq_decode: fitq_decode::Request,
+    pub fitq_decode: fitq_decode::Decode,
 }
 
 impl ServingCell<'_> {

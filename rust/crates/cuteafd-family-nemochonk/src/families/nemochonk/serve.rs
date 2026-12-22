@@ -93,7 +93,7 @@ pub(super) fn checked(
             )?;
             let mtp_fitq2_active = resolved.mtp > 0 && catalog.mtp_routed_is_fitq2;
             cuteafd_loader_nemochonk::placement::families::nemochonk::check_fitq2_decode(
-                resolved.fitq_decode,
+                resolved.fitq_decode.into(),
                 checkpoint.snapshot.as_path(),
                 &backend,
                 true,

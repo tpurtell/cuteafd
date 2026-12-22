@@ -1040,8 +1040,8 @@ pub struct Qwen4Fitq2Topology {
     pub prefill_waves: usize,
     pub decode_rows: usize,
     pub mount_mode: MountMode,
-    /// `EXL3_DECODE`: what decode and verify steps run.
-    pub decode: fitq_decode::Request,
+    /// `EXL3_DECODE` resolved ([`resolve_decode`]): what decode and verify steps run.
+    pub decode: fitq_decode::Decode,
 }
 
 impl Qwen4Fitq2Topology {
@@ -1097,28 +1097,28 @@ impl Qwen4Fitq2Topology {
             prefill_waves,
             decode_rows,
             mount_mode,
-            decode: fitq_decode::Request::EXACT,
+            decode: fitq_decode::Decode::EXACT,
         })
     }
 
-    /// This topology decoding as `request` asks, refused where the launch or `catalog` has no int8 decode.
-    pub fn with_decode(mut self, catalog: &Qwen4Fitq2Catalog, request: fitq_decode::Request) -> Result<Self> {
-        if request.int8() {
-            request.check_shape(self.decode_rows, self.has_spark_layers())?;
+    /// This topology running `decode`, refused where the launch or `catalog` has no int8 decode.
+    pub fn with_decode(mut self, catalog: &Qwen4Fitq2Catalog, decode: fitq_decode::Decode) -> Result<Self> {
+        if decode.int8() {
+            decode.check_shape(self.decode_rows, self.has_spark_layers())?;
             // A slot package's `bits` are its class menu, so ask about the checkpoint's own codes.
             let codes = catalog.routed_codes_present.iter().copied().collect::<Vec<_>>();
-            request.check_tiers(if catalog.routed.abi() == Fitq2RoutedAbi::Slots { &codes } else { catalog.routed.bits() })?;
+            decode.check_tiers(if catalog.routed.abi() == Fitq2RoutedAbi::Slots { &codes } else { catalog.routed.bits() })?;
             // Either part: the dense kernel quantizes activations per (row, K128) like the routed one, and INT8
             // prefill of the core has the same condition. A checkpoint that declares no block size has 128.
-            catalog.a8_block.require_a8().with_context(|| {
-                format!("Qwen4 MoE FITQ 2.0 {}={request} refused; use exact", fitq_decode::KEY)
-            })?;
-            if request.core == Policy::Int8 {
-                super::core_admission::check_stack_signs(catalog.core_projections.values()
-                    .map(|p| (p.stem.as_str(), p.sign_in.as_str())))?;
+            catalog.a8_block.require_a8().map_err(|error| fitq_decode::NoInt8(format!("the checkpoint's activation \
+                blocks rule it out ({error:#})")))?;
+            if decode.core == Policy::Int8 {
+                let matrices = catalog.core_projections.values().map(|p| Ok((CoreWeightLayout::new(
+                    &p.as_trellis_core_projection()?, TrellisSide::Output, 0, 1)?, p.sign_in.as_str()))).collect::<Result<Vec<_>>>()?;
+                super::core_admission::check_stack_signs(&matrices)?;
             }
         }
-        self.decode = request;
+        self.decode = decode;
         Ok(self)
     }
 
@@ -2659,6 +2659,29 @@ pub fn verify_program_bank(
     )
 }
 
+/// `EXL3_DECODE` resolved for one launch ([`fitq_decode::Request::resolve`]): `topology` with the decode it runs, the
+/// program bank verified for that, and why an `auto` part runs at 16 bits. Plan and engine both decide here, so
+/// `auto` runs int8 exactly where an explicit `int8` would start.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_decode(
+    catalog: &Qwen4Fitq2Catalog,
+    topology: &Qwen4Fitq2Topology,
+    manifest_path: &Path,
+    decode: fitq_decode::Request,
+    prefill: Request,
+    spark_reply: SparkReplyFormat,
+    rank_sms: &[usize],
+    external_draft: Option<Fitq2ExternalDraftBank<'_>>,
+) -> Result<(Qwen4Fitq2Topology, ProgramBankVerification, Option<String>)> {
+    let ((topology, bank), why_exact) = decode.resolve(|decode| {
+        let topology = topology.clone().with_decode(catalog, decode)?;
+        let bank = verify_program_bank_with_draft(catalog, &topology, manifest_path, prefill, spark_reply, rank_sms,
+            external_draft)?;
+        Ok((topology, bank))
+    })?;
+    Ok((topology, bank, why_exact))
+}
+
 /// Variant of [`verify_program_bank`] that also validates an optional external DFlash2 drafter's
 /// `draft_bf16_*` projection programs (ordered-K16 ABI and row capacity) and trellis `lm_head`
 /// draft head scratch (`block_size * sequences` rows) in `PROGRAMS.json`.
@@ -2804,7 +2827,7 @@ pub fn verify_program_bank_with_draft(
             &sms,
             &manifest,
         )
-        .context("Qwen4 MoE FITQ 2.0 dense core program verification")?
+        .with_context(|| format!("Qwen4 MoE FITQ 2.0 dense core program verification ({})", manifest_path.display()))?
     };
     if let Some(head_rows) = draft_head_rows {
         ensure!(
@@ -2886,28 +2909,15 @@ pub fn verify_program_bank_with_draft(
             }
         }
         let programs = topology.routed_programs(catalog.routed, resolved_prefill.rtx_routed);
-        // A slot package: every program this launch binds is the kernel its capacity needs.
-        if catalog.routed.abi() == Fitq2RoutedAbi::Slots {
-            for cap in programs.capacities(Exl3RowPolicy::for_geometry(ExpertGeometry::QWEN4_MOE), topology.bound_rows())? {
-                let path = rtx_dir.join(programs.export(cap)).join("v41_exl3.json");
-                let value: Value = serde_json::from_slice(
-                    &fs::read(&path).with_context(|| format!("missing RTX program key {}", path.display()))?)?;
-                programs.check_export(cap, &value).with_context(|| path.display().to_string())?;
-                record_tile_order(validate_exl3_manifest_entry(&value, &path, [12, 0], None, rtx_part0.width,
-                    rtx_part0.expert_count, catalog.routed, "fp32", cap, programs.slot_kernel(cap), false)?, &path)?;
-            }
-        }
         if topology.decode.routed == Policy::Int8 {
             for cap in fitq_decode::ROUTED_CAPACITIES {
                 let path = rtx_dir.join(programs.export(cap)).join("v41_exl3.json");
-                let value: Value = serde_json::from_slice(&fs::read(&path).with_context(|| {
-                    format!(
-                        "missing RTX int8 decode program key {}; use placement inputs exported with \
-                         --fitq-a8-decode or set {}=exact",
-                        path.display(),
-                        fitq_decode::KEY
-                    )
-                })?)?;
+                let bytes = match fs::read(&path) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => bail!(fitq_decode::NoInt8(format!(
+                        "this build has no routed int8 decode program {}, as CUTEAFD_FITQ_A8_DECODE exports them", path.display()))),
+                    read => read.with_context(|| path.display().to_string())?,
+                };
+                let value: Value = serde_json::from_slice(&bytes).with_context(|| path.display().to_string())?;
                 let order = validate_exl3_manifest_entry(
                     &value,
                     &path,
@@ -2922,6 +2932,17 @@ pub fn verify_program_bank_with_draft(
                     false,
                 )?;
                 record_tile_order(order, &path)?;
+            }
+        }
+        // A slot package: every program this launch binds is the kernel its capacity needs.
+        if catalog.routed.abi() == Fitq2RoutedAbi::Slots {
+            for cap in programs.capacities(Exl3RowPolicy::for_geometry(ExpertGeometry::QWEN4_MOE), topology.bound_rows())? {
+                let path = rtx_dir.join(programs.export(cap)).join("v41_exl3.json");
+                let value: Value = serde_json::from_slice(
+                    &fs::read(&path).with_context(|| format!("missing RTX program key {}", path.display()))?)?;
+                programs.check_export(cap, &value).with_context(|| path.display().to_string())?;
+                record_tile_order(validate_exl3_manifest_entry(&value, &path, [12, 0], None, rtx_part0.width,
+                    rtx_part0.expert_count, catalog.routed, "fp32", cap, programs.slot_kernel(cap), false)?, &path)?;
             }
         }
         rtx_layouts.push(rtx_part0.layout_name);
@@ -3087,6 +3108,8 @@ pub mod test_fixture {
         /// Three-state `a8_block_size`: `None` omits field (`Default`),
         /// `Some(None)` sets `null` (`WholeToken`), `Some(Some(n))` sets integer `n`.
         pub a8_block_size: Option<Option<u64>>,
+        /// A core matrix (stem) with a `sign_in` record of its own, apart from the matrices that read the same input.
+        pub own_sign: Option<&'static str>,
         /// Emit fused `gate_up_proj` `[2*I, H]` instead of separate `gate_proj`/`up_proj`.
         pub fused_gate_up: bool,
         /// Include an inactive `mtp.layers.0.mlp.experts.0.down_proj.weight` record.
@@ -3109,6 +3132,7 @@ pub mod test_fixture {
                 down_code_shift: 0,
                 core_code: "fq6",
                 a8_block_size: None,
+                own_sign: None,
                 fused_gate_up: false,
                 include_mtp: true,
                 routed_codes_by_contiguous_ep_half: false,
@@ -3123,6 +3147,7 @@ pub mod test_fixture {
                 down_code_shift: 0,
                 core_code: "fq6",
                 a8_block_size: None,
+                own_sign: None,
                 fused_gate_up: false,
                 include_mtp: true,
                 routed_codes_by_contiguous_ep_half: false,
@@ -3459,6 +3484,9 @@ pub mod test_fixture {
 
         // Shared deduplicated input sign vectors (K = 2048, 4096, 512).
         add_signs(&mut part_id, 0, "signs.hidden.2048", cfg.hidden, -1, &mut shards, &mut weight_map, &mut tensors);
+        if spec.own_sign.is_some() {
+            add_signs(&mut part_id, 0, "signs.own.2048", cfg.hidden, -1, &mut shards, &mut weight_map, &mut tensors);
+        }
         add_signs(&mut part_id, 0, "signs.value.4096", 4096, -1, &mut shards, &mut weight_map, &mut tensors);
         add_signs(&mut part_id, 0, "signs.inter.512", cfg.moe_intermediate, -1, &mut shards, &mut weight_map, &mut tensors);
 
@@ -3612,6 +3640,7 @@ pub mod test_fixture {
                 .unwrap_or(-1);
             let shard_idx = if layer < 0 { 0 } else { (layer as usize / 10).min(total_shards - 1) };
             let sign_in = match k {
+                2048 if spec.own_sign == Some(stem) => "signs.own.2048",
                 2048 => "signs.hidden.2048",
                 4096 => "signs.value.4096",
                 512 => "signs.inter.512",
@@ -4190,6 +4219,11 @@ pub mod test_fixture {
     /// Add what an export with `--fitq-a8-decode` adds to an installed bank: the dense INT8 decode core of every
     /// projection but the head, their input step per input width, and the routed `m<capacity>-a8-decode` siblings of both RTX layouts.
     pub fn add_int8_decode_programs(manifest_path: &Path, pair: [usize; 2]) -> Result<()> {
+        add_int8_decode_cores(manifest_path)?;
+        add_int8_decode_experts(manifest_path, pair)
+    }
+
+    pub fn add_int8_decode_cores(manifest_path: &Path) -> Result<()> {
         let mut manifest: Value = serde_json::from_slice(&fs::read(manifest_path)?)?;
         let mut cores = Vec::new();
         let mut owners = BTreeMap::<usize, (usize, Value)>::new();
@@ -4268,7 +4302,10 @@ pub mod test_fixture {
             "pointers": [{"name": "x"}, {"name": "gate_up"}, {"name": "w_gate"}, {"name": "hidden"}, {"name": "logit"}]}));
         manifest["families"]["dense_trellis_k6"]["a8_decode_stacks"] = json!(stacks);
         manifest["programs"].as_array_mut().context("programs")?.extend(cores);
-        fs::write(manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
+        Ok(fs::write(manifest_path, serde_json::to_vec_pretty(&manifest)?)?)
+    }
+
+    pub fn add_int8_decode_experts(manifest_path: &Path, pair: [usize; 2]) -> Result<()> {
         let package = package_root_beside(manifest_path, &package_name(&pair))?;
         for (layout, width) in [("rtx-tp1", 512usize), ("rtx-tp2", 256)] {
             let staged = package.join(layout).join("staged");
@@ -5476,7 +5513,7 @@ print(json.dumps([[(marker, pair, tags[pair]) for marker, pair in uniform.items(
     /// nothing of the programs a package may carry.
     #[test]
     fn int8_decode_charges_its_programs_and_refuses_what_has_none() -> Result<()> {
-        use fitq_decode::Request as Decode;
+        use fitq_decode::Decode;
         let dir = tempfile::tempdir()?;
         write_qwen4_fitq2_snapshot(dir.path(), &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR))?;
         let catalog = Qwen4Fitq2Catalog::open(&CheckpointView::select(dir.path(), CoreView::Original)?)?;
@@ -5487,9 +5524,11 @@ print(json.dumps([[(marker, pair, tags[pair]) for marker, pair in uniform.items(
         let verify = |topology: &Qwen4Fitq2Topology| verify_program_bank(&catalog, topology, &manifest, Request::Auto,
             SparkReplyFormat::Bf16, &vec![188; topology.rtx_ranks]);
         let topology = |rtx| Qwen4Fitq2Topology::new(rtx, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount);
-        let request = |text: &str| text.parse::<Decode>().map_err(anyhow::Error::msg);
+        let request = |text: &str| text.parse::<fitq_decode::Request>().map(|asked| asked.with_auto(Policy::Exact))
+            .map_err(anyhow::Error::msg);
         let plain = [1, 2].map(|rtx| topology(rtx).and_then(|t| Ok((verify(&t)?, build(&t, Some(&manifest))?))).unwrap());
-        for (part, named) in [("core:int8", "--fitq-a8-decode"), ("rtx:int8", "m1-a8-decode"), ("int8", "--fitq-a8-decode")] {
+        for (part, named) in [("core:int8", "no int8 decode program for"), ("rtx:int8", "m1-a8-decode"),
+            ("int8", "no int8 decode program for")] {
             let asked = topology(1)?.with_decode(&catalog, request(part)?)?;
             let error = format!("{:#}", verify(&asked).unwrap_err());
             assert!(error.contains(named) && error.contains("EXL3_DECODE=exact"), "{part}: {error}");
@@ -5609,7 +5648,8 @@ print(json.dumps([[(marker, pair, tags[pair]) for marker, pair in uniform.items(
             let catalog = Qwen4Fitq2Catalog::open(&CheckpointView::select(dir.path(), CoreView::Original)?)?;
             for part in ["core:int8", "rtx:int8", "int8"] {
                 let asked = Qwen4Fitq2Topology::new(1, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?
-                    .with_decode(&catalog, part.parse().map_err(anyhow::Error::msg)?);
+                    .with_decode(&catalog, part.parse::<fitq_decode::Request>().map_err(anyhow::Error::msg)?
+                        .with_auto(Policy::Exact));
                 assert_eq!(asked.is_ok(), admitted, "{part} with a8_block_size {declared:?}");
                 if let Err(error) = asked { assert!(format!("{error:#}").contains("a8_block_size=128"), "{error:#}"); }
             }
@@ -5620,12 +5660,12 @@ print(json.dumps([[(marker, pair, tags[pair]) for marker, pair in uniform.items(
     /// Planner and engine both ask here, so a checkpoint whose stacked matrices have different signs is refused before
     /// anything is priced; without an INT8 core it is as good as any other.
     #[test]
-    fn int8_core_decode_refuses_a_group_with_two_sign_records() -> Result<()> {
+    fn int8_core_decode_refuses_a_stack_with_two_sign_records() -> Result<()> {
         let dir = tempfile::tempdir()?;
         write_qwen4_fitq2_snapshot(dir.path(), &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR))?;
         let mut catalog = Qwen4Fitq2Catalog::open(&CheckpointView::select(dir.path(), CoreView::Original)?)?;
         let ask = |catalog: &Qwen4Fitq2Catalog, part: &str| Qwen4Fitq2Topology::new(1, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?
-            .with_decode(catalog, part.parse().map_err(anyhow::Error::msg)?);
+            .with_decode(catalog, part.parse::<fitq_decode::Request>().map_err(anyhow::Error::msg)?.with_auto(Policy::Exact));
         for part in ["core:int8", "int8"] { ask(&catalog, part)?; }
         let up = catalog.core_projections.values_mut().find(|p| p.stem.ends_with("layers.5.mlp.shared_expert.up_proj"))
             .context("no shared up_proj")?;
@@ -5635,6 +5675,10 @@ print(json.dumps([[(marker, pair, tags[pair]) for marker, pair in uniform.items(
             assert!(error.contains("layers.5.mlp.shared_expert.up_proj (signs.other.2048)") && error.contains("EXL3_DECODE=exact"), "{error}");
         }
         for part in ["rtx:int8", "exact"] { ask(&catalog, part)?; }
+        // In another code than its gate it runs a launch of its own, with its own signs.
+        let up = catalog.core_projections.values_mut().find(|p| p.sign_in == "signs.other.2048").context("no shared up_proj")?;
+        up.marker = 8;
+        for part in ["core:int8", "int8"] { ask(&catalog, part)?; }
         Ok(())
     }
 
@@ -5865,7 +5909,7 @@ print(json.dumps([[(marker, pair, tags[pair]) for marker, pair in uniform.items(
         let fq5 = Qwen4Fitq2Catalog::open(&CheckpointView::select(fq5_dir.path(), CoreView::Original)?)?;
         assert_eq!(fq5.routed, three.routed);
         let local = Qwen4Fitq2Topology::new(1, 0, 40, 40, 2752, 1, 64, MountMode::DirectMount)?;
-        let int8 = fitq_decode::Request { routed: Policy::Int8, ..Default::default() };
+        let int8 = fitq_decode::Decode { routed: Policy::Int8, ..fitq_decode::Decode::EXACT };
         local.clone().with_decode(&three, int8)?;
         let err = format!("{:#}", local.with_decode(&fq5, int8).unwrap_err());
         assert!(err.contains("no fq5 or fq5p5 form"), "{err}");

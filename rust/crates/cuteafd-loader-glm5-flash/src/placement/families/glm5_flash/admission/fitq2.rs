@@ -467,14 +467,14 @@ fn admit_target<'a>(
             anyhow::bail!(
                 "GLM Flash FITQ 2.0 {}={} refused: slot-package INT8 decode is not supported; set {}=exact",
                 fitq_decode::KEY,
-                fitq_decode::Request {
+                fitq_decode::Decode {
                     core: Policy::Exact,
                     routed: Policy::Int8,
                 },
                 fitq_decode::KEY,
             );
         }
-        fitq_decode::Request {
+        fitq_decode::Decode {
             core: Policy::Exact,
             routed: Policy::Int8,
         }
@@ -522,7 +522,7 @@ fn admit_target<'a>(
     }
     let mut admitted = prepare_targets(&input, sms, true, process, Some(&profiles))?.admit()?;
     if workspace.policy.decode == Policy::Int8 {
-        fitq_decode::Request {
+        fitq_decode::Decode {
             core: Policy::Exact,
             routed: Policy::Int8,
         }

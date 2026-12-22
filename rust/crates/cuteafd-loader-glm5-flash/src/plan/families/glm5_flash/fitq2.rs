@@ -697,14 +697,14 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
                     .max(1),
             )?,
         };
-        decode.check_shape(decode_rows, ctx.options.placement.spark_ranks() > 0)?;
+        decode.opt_in().check_shape(decode_rows, ctx.options.placement.spark_ranks() > 0)?;
         ctx.view
             .fitq2()
             .context("GLM Flash FITQ 2.0 manifest missing")?
             .a8
             .require_a8()?;
         for codes in inv.routed_codes.values() {
-            decode.check_tiers(codes)?;
+            decode.opt_in().check_tiers(codes)?;
         }
         ensure!(
             inv.routed_abi.is_paired(),

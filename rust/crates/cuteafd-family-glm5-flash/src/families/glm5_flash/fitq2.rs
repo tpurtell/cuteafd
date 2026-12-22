@@ -85,7 +85,7 @@ fn rtx_requests(
         anyhow::bail!(
             "GLM Flash FITQ 2.0 {}={} refused: slot-package INT8 decode is not supported; set {}=exact",
             cuteafd_loader_placement::plan::fitq_decode::KEY,
-            cuteafd_loader_placement::plan::fitq_decode::Request {
+            cuteafd_loader_placement::plan::fitq_decode::Decode {
                 core: Policy::Exact,
                 routed: Policy::Int8,
             },

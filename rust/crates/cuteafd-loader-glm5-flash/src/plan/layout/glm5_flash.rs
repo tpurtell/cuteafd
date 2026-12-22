@@ -239,9 +239,10 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             );
             options
                 .fitq_decode
+                .opt_in()
                 .check_shape(usize::try_from(decode_rows_req)?, false)?;
             if let Some(exl3) = catalog.exl3() {
-                options.fitq_decode.check_tiers(exl3.decoder_tiers())?;
+                options.fitq_decode.opt_in().check_tiers(exl3.decoder_tiers())?;
             }
         }
         let shape = catalog.routed_experts();
@@ -252,7 +253,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         let scratch = if let Some((_, metadata)) = exlr8 {
             crate::families::glm5_flash::exlr8_native::flash_routed_workspace(metadata, &cfg,
                 manifest.context("native Flash requires PROGRAMS.json")?, ranks, max_rows)
-        } else { glmf::expert_workspace_for_decode(&catalog, options.workspace_manifest.as_deref(), max_rows, tp, options.fitq_prefill, options.fitq_decode) };
+        } else { glmf::expert_workspace_for_decode(&catalog, options.workspace_manifest.as_deref(), max_rows, tp, options.fitq_prefill, options.fitq_decode.opt_in()) };
         let needed = spark_ranks == 0 || (onboard != Onboard::Auto && onboard.layers(shape.layers - shape.first_layer) != Some(0));
         // An RTX package that only lacks int8 programs this launch runs is refused, as the engine refuses it, also
         // when it has some of them under `auto`. Falling through would move every routed layer to the Sparks.
@@ -557,6 +558,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             !working.spark_layers.is_empty(), options.resolved_spark_reply_format(false))?;
         options
             .fitq_decode
+            .opt_in()
             .check_shape(usize::try_from(decode_rows_req)?, !working.spark_layers.is_empty())?;
         Ok((placed, working))
     })();

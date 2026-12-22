@@ -1491,7 +1491,7 @@ pub fn verify_fitq2_routed_manifest(
         expected_compute,
         a8_block,
         requested,
-        fitq_decode::Request::EXACT,
+        fitq_decode::Decode::EXACT,
         None,
     )
 }
@@ -1509,7 +1509,7 @@ pub fn verify_fitq2_routed_manifest_for(
     expected_compute: Option<[u64; 2]>,
     a8_block: Option<A8Block>,
     requested: fitq_prefill::Request,
-    fitq_decode: fitq_decode::Request,
+    fitq_decode: fitq_decode::Decode,
     expected_capacity: Option<u32>,
 ) -> Result<fitq_prefill::Policy> {
     let routed = RoutedBackend::Exl3 {
@@ -1520,7 +1520,7 @@ pub fn verify_fitq2_routed_manifest_for(
         crate::placement::families::nemochonk::check_fitq2_prefill(requested, &routed, a8_block)?;
     if fitq_decode.int8() {
         crate::placement::families::nemochonk::check_fitq2_decode(
-            fitq_decode,
+            fitq_decode.into(),
             Path::new("nemochonk"),
             &routed,
             true,
@@ -1699,7 +1699,7 @@ pub struct Fitq2ProgramBankRequest<'a> {
     pub prefill_rows: u64,
     pub prefill_waves: u64,
     pub fitq_prefill: fitq_prefill::Request,
-    pub fitq_decode: fitq_decode::Request,
+    pub fitq_decode: fitq_decode::Decode,
 }
 
 /// Summary of verified native FITQ 2.0 C5/C6 AOT bank artifacts.
@@ -2537,7 +2537,7 @@ pub fn verify_fitq2_program_bank(
     let is_slot_package = !catalog.routed.abi().is_paired()
         || (mtp_fitq2_active && !catalog.routed_manifest.draft_fitq2_abi.is_paired());
     let decode = crate::placement::families::nemochonk::check_fitq2_decode(
-        req.fitq_decode,
+        req.fitq_decode.into(),
         Path::new("nemochonk"),
         &catalog.routed_backend(),
         true,

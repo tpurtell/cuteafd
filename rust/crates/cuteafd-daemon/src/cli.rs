@@ -325,8 +325,9 @@ pub(crate) struct PlanArgs {
     /// Int8 prefill of EXL3 checkpoints: auto (where its quality is checked), int8 (refuses a package without it) or exact.
     #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
     pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
-    /// Int8 decode of FITQ 2.0 checkpoints: exact, or int8 (refuses a checkpoint or package without it).
-    #[arg(long = "exl3-decode", env = "CUTEAFD_EXL3_DECODE", default_value = "exact")]
+    /// Int8 decode of FITQ 2.0 checkpoints: auto (Qwen4 MoE runs it where the launch can), int8 (refused where it can't
+    /// run) or exact.
+    #[arg(long = "exl3-decode", env = "CUTEAFD_EXL3_DECODE", default_value = "auto")]
     pub fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request,
     #[command(flatten)]
     pub attention: CoreViewArgs,

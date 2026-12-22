@@ -71,7 +71,7 @@ pub struct ServingCell<'a> {
     pub speculator: &'static str,
     pub kv: GqaRowServingLayout,
     pub fitq_prefill: fitq_prefill::Policy,
-    pub fitq_decode: fitq_decode::Request,
+    pub fitq_decode: fitq_decode::Decode,
     pub vision: bool,
 }
 
@@ -114,7 +114,7 @@ mod tests {
 
     fn areas(config: &Value, core: CoreView, (rtx, sparks): (usize, usize), speculator: &'static str) -> Vec<&'static str> {
         ServingCell { config, core, rtx, sparks, speculator, kv: GqaRowServingLayout::Fp8,
-            fitq_prefill: fitq_prefill::Policy::Int8, fitq_decode: Default::default(), vision: false }.unmeasured().iter().map(|w| w.area).collect()
+            fitq_prefill: fitq_prefill::Policy::Int8, fitq_decode: fitq_decode::Decode::EXACT, vision: false }.unmeasured().iter().map(|w| w.area).collect()
     }
 
     fn exl3(codebook: &str, bits: u32, format: Option<u32>) -> Value {
@@ -147,7 +147,7 @@ mod tests {
         use fitq_prefill::Policy::{Exact, Int8};
         let config = exl3("fitq", 4, Some(2));
         for (core, routed) in [(Exact, Exact), (Int8, Exact), (Exact, Int8), (Int8, Int8)] {
-            let decode = fitq_decode::Request { core, routed };
+            let decode = fitq_decode::Decode { core, routed };
             let warnings = ServingCell { config: &config, core: CoreView::K6Compact, rtx: 1, sparks: 0, speculator: "dflash2",
                 kv: GqaRowServingLayout::Fp8, fitq_prefill: Int8, fitq_decode: decode, vision: false }.unmeasured();
             assert_eq!(warnings.len(), if decode.int8() { 3 } else { 0 }, "{decode}");

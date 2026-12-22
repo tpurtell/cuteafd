@@ -1024,7 +1024,7 @@ impl<'a> MtpExpertsBackend<'a> {
                 fitq_decode::MAX_ROWS,
                 workspace.rows
             );
-            fitq_decode::Request {
+            fitq_decode::Decode {
                 core: fitq_prefill::Policy::Exact,
                 routed: fitq_prefill::Policy::Int8,
             }
@@ -1351,7 +1351,7 @@ impl<'a> RoutedExperts<'a> {
                 catalog.routed.abi().is_paired(),
                 "NemoChonk FITQ 2.0 trunk INT8 decode is paired-only; slot packages are deferred"
             );
-            fitq_decode::Request {
+            fitq_decode::Decode {
                 core: fitq_prefill::Policy::Exact,
                 routed: fitq_prefill::Policy::Int8,
             }

@@ -70,7 +70,7 @@ impl<'a> DraftBank<'a> {
         match self.abi() {
             Fitq2RoutedAbi::Paired => {
                 if decode == Policy::Int8 {
-                    fitq_decode::Request {
+                    fitq_decode::Decode {
                         core: Policy::Exact,
                         routed: Policy::Int8,
                     }

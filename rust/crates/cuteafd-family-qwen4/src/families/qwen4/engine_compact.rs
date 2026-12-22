@@ -125,7 +125,7 @@ struct Rank<'a> {
 
 impl<'a> Rank<'a> {
     /// The one launch that serves these matrices of a layer in the decode slot: they have one code, and the slot decodes
-    /// in INT8. Otherwise they run one by one. Admission (`check_stack_signs`) and the load made sure that their signs are equal.
+    /// in INT8. Otherwise they run one by one. For a stack, admission (`check_stack_signs`) and the load made sure that the signs are equal.
     fn stack(&self, matrices: &[&CoreWeights<'_>]) -> Option<&A8Stack<'a>> {
         let key = a8_stack_key(&matrices.iter().map(|w| key(w)).collect::<Vec<_>>())?;
         self.stacks.iter().find(|stack| *stack.key() == key)

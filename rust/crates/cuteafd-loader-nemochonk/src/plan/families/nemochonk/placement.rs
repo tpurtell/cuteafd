@@ -561,7 +561,7 @@ fn solve(
         rtx_expert_workspace: None,
         mtp_expert_workspace: None,
         fitq_prefill: opts.fitq_prefill,
-        fitq_decode: opts.fitq_decode,
+        fitq_decode: opts.fitq_decode.opt_in(),
         trellis_scratch: None,
         head_trellis_scratch: None,
         mtp_trellis_scratch: None,
@@ -691,7 +691,7 @@ fn solve(
         vision: vision_active,
         kv,
         host_prefix: host_prefix.is_some(),
-        fitq_decode: opts.fitq_decode,
+        fitq_decode: opts.fitq_decode.opt_in(),
     };
     report.unqualified_work_warnings.extend(cell.unmeasured());
 
@@ -812,7 +812,7 @@ pub(super) fn solve_fitq2(
     ctx: &cuteafd_loader_plan::plan::fitq2::Fitq2PlanContext<'_>,
     opts: &LayoutOptions,
     effective_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
-    effective_decode: cuteafd_loader_placement::plan::fitq_decode::Request,
+    effective_decode: cuteafd_loader_placement::plan::fitq_decode::Decode,
 ) -> Result<Fitq2SolveOutcome> {
     let gpus = opts.rtx_bytes.len();
     let sparks = ctx.options.placement.spark_ranks();

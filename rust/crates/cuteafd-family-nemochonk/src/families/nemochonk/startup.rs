@@ -5650,8 +5650,8 @@ mod tests {
 
         let (_args_exact, resolved_exact) = parse_and_resolve(&[])?;
         let (args_int8, resolved_int8) = parse_and_resolve(&["--exl3-decode", "rtx:int8"])?;
-        let rtx_int8: fitq_decode::Request = "rtx:int8".parse().unwrap();
-        assert_eq!(resolved_exact.fitq_decode, fitq_decode::Request::EXACT);
+        let rtx_int8 = "rtx:int8".parse::<fitq_decode::Request>().unwrap().opt_in();
+        assert_eq!(resolved_exact.fitq_decode, fitq_decode::Decode::EXACT);
         assert_eq!(resolved_int8.fitq_decode, rtx_int8);
 
         // 1. Wiring selects Int8 + RtxSelectionPolicy::Int8Decode for rtx:int8, Exact + CanonicalDecode for exact.

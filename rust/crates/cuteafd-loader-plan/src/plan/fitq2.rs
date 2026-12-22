@@ -111,6 +111,8 @@ pub struct ExecutableDeployment {
     pub spec: Option<super::spec::ModelSpec>,
     pub speculator: Option<&'static str>,
     pub encoder: Option<super::encoder::EncoderPlacement>,
+    /// `EXL3_DECODE` as this plan resolved it.
+    pub exl3_decode: Option<cuteafd_loader_placement::plan::fitq_decode::Decision>,
 }
 
 /// Executable native FITQ 2.0 staging and memory admission plan returned by an opting-in family.
@@ -562,6 +564,7 @@ pub(super) fn apply_executable(
         spec,
         speculator,
         encoder,
+        exl3_decode,
     } = executable.deployment;
     if let Some(reserve) = prefill_reserve_rows {
         use cuteafd_loader_placement::serving_capacity::prefill_waves::{RESERVE_ROWS, ROW_PAGE};
@@ -583,6 +586,7 @@ pub(super) fn apply_executable(
         report.speculator = Some(speculator);
     }
     report.encoder = encoder;
+    report.exl3_decode = exl3_decode;
     let inventory = report
         .fitq2
         .as_mut()

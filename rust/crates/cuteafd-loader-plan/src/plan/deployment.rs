@@ -312,6 +312,7 @@ mod tests {
             pmul_roles: None,
             pmul_artifact_bytes: BTreeMap::new(),
             fp8_prefill: Vec::new(),
+            exl3_decode: None,
             mapped_placement: MappedPlacement::default(),
             host_cache_placement: None,
             engram_placement: None,

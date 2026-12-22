@@ -1,8 +1,12 @@
 //! Int8 decode of FITQ 2.0 checkpoints (`EXL3_DECODE`, #1057): decode and verify steps run INT8 activations on the
-//! INT8 weight codes. It is opt-in, takes the form of [`EXL3_PREFILL`](super::fitq_prefill) without `auto`, and is
-//! independent of it. The dense core switches by phase: its decode slot binds an INT8 core of at most [`MAX_ROWS`]
-//! rows. The routed experts switch by row count, as they always did: the `m<capacity>-a8-decode` exports serve steps
-//! of up to [`MAX_ROWS`] rows and the prefill exports the wider ones. Whatever has no INT8 programs is refused.
+//! INT8 weight codes. It takes the form of [`EXL3_PREFILL`](super::fitq_prefill) and is independent of it. The dense
+//! core switches by phase: its decode slot binds an INT8 core of at most [`MAX_ROWS`] rows. The routed experts switch
+//! by row count, as they always did: the `m<capacity>-a8-decode` exports serve steps of up to [`MAX_ROWS`] rows and
+//! the prefill exports the wider ones.
+//!
+//! A launch asks for a [`Request`]; [`Request::resolve`] makes it the [`Decode`] that is priced and bound, once per
+//! launch. `auto` runs int8 where the launch can (#1128) and 16 bits elsewhere, `int8` is refused where it can't run,
+//! and `exact` is always 16 bits.
 use super::fitq_prefill::{Mode, Policy, ROUTED_DECODE_ROWS};
 use anyhow::{ensure, Context, Result};
 use crate::formats::fitq2::Fitq2SlotsRecord;
@@ -20,15 +24,40 @@ pub const ROUTED_CAPACITIES: [u32; 3] = [1, 16, MAX_ROWS];
 /// What a launch asks for, by part. A part not named is exact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Request {
-    pub core: Policy,
-    pub routed: Policy,
+    pub core: Mode,
+    pub routed: Mode,
 }
 
 impl Request {
-    pub const EXACT: Self = Self { core: Policy::Exact, routed: Policy::Exact };
+    pub const AUTO: Self = Self { core: Mode::Auto, routed: Mode::Auto };
 
-    /// Whether any part asks for int8.
-    pub fn int8(self) -> bool { self != Self::EXACT }
+    /// Whether any part asks for int8. `auto` never does: it takes int8 where it runs.
+    pub fn int8(self) -> bool { [self.core, self.routed].contains(&Mode::Int8) }
+
+    /// What the launch decodes with when every `auto` part runs `auto`.
+    pub fn with_auto(self, auto: Policy) -> Decode {
+        let policy = |mode| match mode { Mode::Auto => auto, Mode::Int8 => Policy::Int8, Mode::Exact => Policy::Exact };
+        Decode { core: policy(self.core), routed: policy(self.routed) }
+    }
+
+    /// What a family decodes with whose INT8 is opt-in: `auto` is 16 bits.
+    pub fn opt_in(self) -> Decode { self.with_auto(Policy::Exact) }
+
+    /// The one decision of plan and engine: `launch` checks a decode against everything this launch has (its shape,
+    /// the checkpoint's codes and the installed programs) and returns what it found. The `auto` parts run int8 if it
+    /// accepts that, and 16 bits if it refuses with [`NoInt8`], which is then the reason. Any other error, such as a
+    /// package that can't be read, is returned as it is. What is asked by name is refused where it can't run.
+    pub fn resolve<T>(self, launch: impl Fn(Decode) -> Result<T>) -> Result<(T, Option<String>)> {
+        let (int8, exact) = (self.with_auto(Policy::Int8), self.with_auto(Policy::Exact));
+        if int8 == exact { return Ok((launch(exact)?, None)); }
+        match launch(int8) {
+            Ok(found) => Ok((found, None)),
+            Err(error) => match error.downcast::<NoInt8>() {
+                Ok(NoInt8(why)) => Ok((launch(exact)?, Some(why))),
+                Err(error) => Err(error),
+            },
+        }
+    }
 
     /// The check every plan and every engine makes before anything else: int8 is refused, with the name of the model
     /// at `snapshot`, where no package could have the programs for it.
@@ -36,7 +65,7 @@ impl Request {
         if !self.int8() { return Ok(()); }
         let model = super::checkpoint::model_name(snapshot);
         if matches!(family, "glm5_flash" | "nemochonk") && codebook == Some(Exl3Codebook::FitqF32) {
-            ensure!(self.core == Policy::Exact,
+            ensure!(self.core != Mode::Int8,
                 "{model}: {KEY}={self} needs int8 decode programs for the dense core, which CuteAFD has for \
                  qwen4_moe only (not {family}; dense-core int8 decode for {family} waits on stacked-launch \
                  measurements); set {KEY}=rtx:int8 for routed-only int8 decode or {KEY}=exact to decode at 16 bits");
@@ -49,16 +78,33 @@ impl Request {
             codebook.map_or("non-EXL3".into(), |book| book.marker().to_uppercase()));
         Ok(())
     }
+}
+
+/// Why a launch can't decode at INT8: `int8` is refused with it, and it is the reason `auto` gives for 16 bits.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{KEY} asks for int8 decode, but {0}; set {KEY}=exact to decode at 16 bits")]
+pub struct NoInt8(pub String);
+
+/// What a launch decodes with: a resolved [`Request`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Decode {
+    pub core: Policy,
+    pub routed: Policy,
+}
+
+impl Decode {
+    pub const EXACT: Self = Self { core: Policy::Exact, routed: Policy::Exact };
+
+    /// Whether any part runs int8.
+    pub fn int8(self) -> bool { self != Self::EXACT }
 
     /// The check of a launch's shape: decode lanes of `decode_rows`, and experts on Sparks (`spark_layers`).
     pub fn check_shape(self, decode_rows: usize, spark_layers: bool) -> Result<()> {
         if !self.int8() { return Ok(()); }
-        ensure!((1..=MAX_ROWS as usize).contains(&decode_rows),
-            "{KEY}={self} needs DECODE_ROWS of at most {MAX_ROWS}, got {decode_rows}: the int8 decode kernels stop there");
-        if self.routed == Policy::Int8 {
-            ensure!(!spark_layers, "{KEY}={self} refused: experts on Sparks have no int8 decode path yet; run every \
-                layer on the RTX cards, or set the routed part to exact");
-        }
+        ensure!((1..=MAX_ROWS as usize).contains(&decode_rows), NoInt8(format!("DECODE_ROWS is {decode_rows} and the \
+            int8 decode kernels stop at {MAX_ROWS}")));
+        ensure!(self.routed == Policy::Exact || !spark_layers,
+            NoInt8("this launch has experts on Sparks, which have no int8 decode path".into()));
         Ok(())
     }
 
@@ -66,28 +112,56 @@ impl Request {
     /// off its INT8 weights.
     pub fn check_tiers(self, tiers: &[usize]) -> Result<()> {
         ensure!(self.routed == Policy::Exact || !tiers.iter().any(|tier| [FITQ_Q3K5, FITQ_Q3K5P5].contains(tier)),
-            "{KEY}={self} refused: the routed int8 decode kernel has no fq5 or fq5p5 form (this checkpoint's experts \
-             use tiers {tiers:?}); set the routed part to exact");
+            NoInt8(format!("the routed int8 decode kernel has no fq5 or fq5p5 form (this checkpoint's experts use \
+                tiers {tiers:?})")));
         Ok(())
     }
 }
 
-impl Default for Request {
+impl Default for Decode {
     fn default() -> Self { Self::EXACT }
+}
+impl From<Decode> for Request {
+    fn from(decode: Decode) -> Self {
+        let mode = |policy| if policy == Policy::Int8 { Mode::Int8 } else { Mode::Exact };
+        Self { core: mode(decode.core), routed: mode(decode.routed) }
+    }
+}
+
+/// [`Request::resolve`]d for one launch, as a plan reports it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Decision {
+    #[serde(serialize_with = "serialize_shown")]
+    pub decode: Decode,
+    /// Why an `auto` part runs at 16 bits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why_exact: Option<String>,
+}
+
+fn serialize_shown<S: serde::Serializer>(decode: &Decode, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(decode)
+}
+
+impl Default for Request {
+    fn default() -> Self { Self::AUTO }
 }
 impl FromStr for Request {
     type Err = String;
-    /// `exact` or `int8`, or `part:mode` items separated by commas: parts `core`, `rtx` and `sparks`.
+    /// `auto`, `int8` or `exact`, or `part:mode` items separated by commas: parts `core`, `rtx` and `sparks`.
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let policy = |mode: Option<Mode>| if mode == Some(Mode::Int8) { Policy::Int8 } else { Policy::Exact };
-        super::fitq_prefill::parse_parts(KEY, &[Mode::Exact, Mode::Int8], value)
-            .map(|(core, routed)| Self { core: policy(core), routed: policy(routed) })
+        let mode = |mode: Option<Mode>| mode.unwrap_or(Mode::Exact);
+        super::fitq_prefill::parse_parts(KEY, &[Mode::Auto, Mode::Int8, Mode::Exact], value)
+            .map(|(core, routed)| Self { core: mode(core), routed: mode(routed) })
     }
 }
+fn show_parts<T: fmt::Display + PartialEq>(f: &mut fmt::Formatter<'_>, core: T, routed: T) -> fmt::Result {
+    if core == routed { core.fmt(f) } else { write!(f, "core:{core},rtx:{routed}") }
+}
 impl fmt::Display for Request {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.core == self.routed { self.core.fmt(f) } else { write!(f, "core:{},rtx:{}", self.core, self.routed) }
-    }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { show_parts(f, self.core, self.routed) }
+}
+impl fmt::Display for Decode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { show_parts(f, self.core, self.routed) }
 }
 
 /// The programs a launch's routed experts run on the RTX cards: prefill and decode, each resolved.
@@ -221,27 +295,76 @@ mod tests {
     use cuteafd_core::Exl3RowPolicy;
     use serde_json::json;
 
-    const INT8: Request = Request { core: Policy::Int8, routed: Policy::Int8 };
-    const CORE: Request = Request { core: Policy::Int8, routed: Policy::Exact };
-    const ROUTED: Request = Request { core: Policy::Exact, routed: Policy::Int8 };
+    const EXACT: Request = Request { core: Mode::Exact, routed: Mode::Exact };
+    const INT8: Request = Request { core: Mode::Int8, routed: Mode::Int8 };
+    const CORE: Request = Request { core: Mode::Int8, routed: Mode::Exact };
+    const ROUTED: Request = Request { core: Mode::Exact, routed: Mode::Int8 };
 
     #[test]
-    fn the_key_takes_the_prefill_form_without_auto_and_defaults_to_exact() {
-        assert_eq!(Request::default(), Request::EXACT);
-        for (value, request, shown) in [("exact", Request::EXACT, "exact"), ("int8", INT8, "int8"),
+    fn the_key_takes_the_prefill_form_and_defaults_to_auto() {
+        assert_eq!(Request::default(), Request::AUTO);
+        for (value, request, shown) in [("auto", Request::AUTO, "auto"), ("exact", EXACT, "exact"), ("int8", INT8, "int8"),
             ("core:int8", CORE, "core:int8,rtx:exact"), ("rtx:int8", ROUTED, "core:exact,rtx:int8"),
             ("sparks:int8", ROUTED, "core:exact,rtx:int8"), ("core:int8,rtx:int8", INT8, "int8"),
-            ("core:exact", Request::EXACT, "exact")] {
+            ("core:auto,rtx:auto", Request::AUTO, "auto"), ("core:exact", EXACT, "exact"),
+            ("core:auto", Request { core: Mode::Auto, ..EXACT }, "core:auto,rtx:exact"),
+            ("core:int8,rtx:auto", Request { routed: Mode::Auto, ..CORE }, "core:int8,rtx:auto")] {
             assert_eq!(value.parse::<Request>().unwrap(), request, "{value}");
             assert_eq!(request.to_string(), shown);
             assert_eq!(shown.parse::<Request>().unwrap(), request, "{shown} round trips");
         }
-        for (value, why) in [("auto", ""), ("", ""), ("a8", ""), ("core:auto", "unknown mode \"auto\""),
+        for (value, why) in [("", ""), ("a8", ""), ("core:a8", "unknown mode \"a8\""),
             ("gpu:int8", "unknown part \"gpu\""), ("rtx:int8,sparks:exact", "run one mode"), ("core:int8,core:int8", "given twice")] {
             let error = value.parse::<Request>().unwrap_err();
-            assert!(error.starts_with("EXL3_DECODE must be exact or int8, or part:mode items separated by commas \
-                (parts core, rtx and sparks; modes exact and int8), got") && error.contains(why), "{value}: {error}");
+            assert!(error.starts_with("EXL3_DECODE must be auto, int8 or exact, or part:mode items separated by commas \
+                (parts core, rtx and sparks; modes auto, int8 and exact), got") && error.contains(why), "{value}: {error}");
         }
+    }
+
+    #[test]
+    fn auto_parts_take_int8_where_the_launch_can_and_nothing_else_changes() {
+        // A launch by which parts it can run at int8.
+        let launch = |core: bool, routed: bool| move |decode: Decode| {
+            ensure!(core || decode.core == Policy::Exact, NoInt8("no core program".into()));
+            ensure!(routed || decode.routed == Policy::Exact, NoInt8("no routed program".into()));
+            Ok(decode)
+        };
+        for (asked, core, routed, runs, why) in [
+            ("auto", true, true, "int8", None),
+            ("auto", true, false, "exact", Some("no routed program")), // one part alone is no int8 decode
+            ("auto", false, true, "exact", Some("no core program")),
+            ("exact", true, true, "exact", None),
+            ("exact", false, false, "exact", None),
+            ("int8", true, true, "int8", None),
+            ("rtx:int8", false, true, "core:exact,rtx:int8", None),
+            ("core:int8", true, false, "core:int8,rtx:exact", None),
+            ("core:auto", true, false, "core:int8,rtx:exact", None),
+            ("core:auto,rtx:int8", false, true, "core:exact,rtx:int8", Some("no core program")),
+        ] {
+            let request: Request = asked.parse().unwrap();
+            let (decode, reason) = request.resolve(launch(core, routed)).unwrap();
+            assert_eq!((decode.to_string().as_str(), reason.as_deref()), (runs, why), "{asked}, core {core}, routed {routed}");
+            // What was resolved, asked for by name, starts and stays what it is.
+            let (again, reason) = Request::from(decode).resolve(launch(core, routed)).unwrap();
+            assert_eq!((again, reason), (decode, None));
+        }
+        for (asked, core, routed) in [("int8", true, false), ("int8", false, true), ("rtx:int8", true, false),
+            ("core:int8", false, true), ("core:auto,rtx:int8", true, false)] {
+            let error = asked.parse::<Request>().unwrap().resolve(launch(core, routed)).unwrap_err();
+            assert!(error.is::<NoInt8>() && error.to_string().contains("set EXL3_DECODE=exact"), "{asked}: {error}");
+        }
+        // A launch that can't start at all fails with its own error, not with one about int8.
+        let error = Request::AUTO.resolve(|decode| -> Result<()> {
+            ensure!(!decode.int8(), NoInt8("no program".into()));
+            anyhow::bail!("the package is missing")
+        }).unwrap_err();
+        assert_eq!(error.to_string(), "the package is missing");
+        // A broken package is no reason for 16 bits, though they could start.
+        let error = Request::AUTO.resolve(|decode| {
+            ensure!(!decode.int8(), "m16-a8-decode/v41_exl3.json: EOF while parsing");
+            Ok(())
+        }).unwrap_err();
+        assert!(error.to_string().starts_with("m16-a8-decode/v41_exl3.json"), "{error}");
     }
 
     #[test]
@@ -250,7 +373,7 @@ mod tests {
         let snapshot = std::path::Path::new("/hub/models--org--Model/snapshots/abc");
         for family in ["qwen4_moe", "glm5_flash", "nemochonk", "deepseek_v41"] {
             for codebook in [None, Some(FitqF32), Some(Mcg), Some(Mul1)] {
-                Request::EXACT.check_checkpoint(snapshot, family, codebook).unwrap();
+                for request in [Request::AUTO, EXACT] { request.check_checkpoint(snapshot, family, codebook).unwrap(); }
                 for request in [INT8, CORE, ROUTED] {
                     let asked = request.check_checkpoint(snapshot, family, codebook);
                     if codebook == Some(FitqF32)
@@ -271,17 +394,18 @@ mod tests {
                 }
             }
         }
-        for request in [INT8, CORE, ROUTED] {
-            request.check_shape(64, false).unwrap();
-            assert!(request.check_shape(65, false).unwrap_err().to_string().contains("DECODE_ROWS of at most 64, got 65"));
-            assert_eq!(request.check_shape(64, true).is_err(), request.routed == Policy::Int8, "Spark experts");
+        for decode in [INT8, CORE, ROUTED].map(|request| request.with_auto(Policy::Exact)) {
+            decode.check_shape(64, false).unwrap();
+            assert!(decode.check_shape(128, false).unwrap_err().to_string().contains("DECODE_ROWS is 128 and the int8 decode \
+                kernels stop at 64"));
+            assert_eq!(decode.check_shape(64, true).is_err(), decode.routed == Policy::Int8, "Spark experts");
             for tier in [1035, 10355] {
-                assert_eq!(request.check_tiers(&[10345, tier]).is_err(), request.routed == Policy::Int8);
+                assert_eq!(decode.check_tiers(&[10345, tier]).is_err(), decode.routed == Policy::Int8);
             }
-            request.check_tiers(&[10235, 4]).unwrap();
+            decode.check_tiers(&[10235, 4]).unwrap();
         }
-        Request::EXACT.check_shape(128, true).unwrap();
-        Request::EXACT.check_tiers(&[4, 1035]).unwrap();
+        Decode::EXACT.check_shape(128, true).unwrap();
+        Decode::EXACT.check_tiers(&[4, 1035]).unwrap();
     }
 
     #[test]

@@ -34,10 +34,10 @@ cache. Auto speculation selects three MTP steps when the
 checkpoint contains the weights. Keep `PREFIX_PARTIAL=off` for exact GDP
 frontiers. Native FITQ 2.0 paired checkpoints on 1 or 2 RTX cards (0 Sparks,
 `DECODE_ROWS <= 64`, no `fq5` tiers) also accept opt-in routed-only INT8 decode
-via `EXL3_DECODE=rtx:int8` (`EXL3_DECODE=exact` stays the default, covering
+via `EXL3_DECODE=rtx:int8` (the default `auto` decodes at 16 bits; INT8 covers
 trunk and paired native FITQ 2.0 MTP routed experts; both trunk and active MTP
 drafter must use paired packages) from a coordinator build with
-`CUTEAFD_FITQ_A8_DECODE=ON`; dense-core INT8 decode waits on stacked-launch
+`nemochonk_nano` or `nemochonk_flash` in `CUTEAFD_FITQ_A8_DECODE`; dense-core INT8 decode waits on stacked-launch
 measurements and slot-package INT8 decode waits on paired 2× RTX whole-step
 measurements. See [launch options](../options.md#nemochonk-nano) and
 [FITQ INT8 decode](../options.md#fitq-int8-decode).

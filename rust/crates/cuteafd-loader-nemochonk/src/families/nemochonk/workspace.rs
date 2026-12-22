@@ -1316,7 +1316,7 @@ pub fn rtx_exl3_workspace_from_fitq2_if_installed(
         rtx_gpus,
         max_rows,
         requested,
-        cuteafd_loader_placement::plan::fitq_decode::Request::EXACT,
+        cuteafd_loader_placement::plan::fitq_decode::Decode::EXACT,
         a8_block,
         manifest,
     )
@@ -1333,7 +1333,7 @@ pub fn rtx_exl3_workspace_from_fitq2_if_installed_with_decode(
     rtx_gpus: usize,
     max_rows: u64,
     requested: cuteafd_loader_placement::plan::fitq_prefill::Request,
-    fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request,
+    fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Decode,
     a8_block: Option<cuteafd_loader_io::formats::fitq2::A8Block>,
     manifest: Option<&std::path::Path>,
 ) -> Result<Option<RtxExpertWorkspace>> {
@@ -1352,7 +1352,7 @@ pub fn rtx_exl3_workspace_from_fitq2_if_installed_with_decode(
     )?;
     if fitq_decode.int8() {
         crate::placement::families::nemochonk::check_fitq2_decode(
-            fitq_decode,
+            fitq_decode.into(),
             std::path::Path::new("nemochonk"),
             &routed,
             codebook == cuteafd_loader_io::Exl3Codebook::FitqF32,

@@ -1210,7 +1210,7 @@ impl Family for NemoChonk {
         let effective_decode = match layout_decode {
             Some(req) if req.int8() => req,
             _ => ctx.options.fitq_decode,
-        };
+        }.opt_in();
         let planned_decode_rows = ctx
             .options
             .layout
@@ -1395,6 +1395,7 @@ impl Family for NemoChonk {
             )),
             speculator: Some(if outcome.mtp { "mtp" } else { "off" }),
             encoder: outcome.encoder,
+            exl3_decode: None,
         };
 
         if hints.is_empty() {

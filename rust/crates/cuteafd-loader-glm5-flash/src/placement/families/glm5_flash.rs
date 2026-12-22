@@ -603,7 +603,7 @@ pub fn expert_workspace_for(catalog: &cuteafd_loader_placement::OfficialV41Catal
         rows,
         tp,
         fitq_prefill,
-        cuteafd_loader_placement::plan::fitq_decode::Request::EXACT,
+        cuteafd_loader_placement::plan::fitq_decode::Decode::EXACT,
     )
 }
 
@@ -616,7 +616,7 @@ pub fn expert_workspace_for_decode(
     rows: u64,
     tp: usize,
     fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
-    fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request,
+    fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Decode,
 ) -> anyhow::Result<u64> {
     if catalog.exl3().is_none() {
         return cuteafd_loader_placement::placement::rtx_onboard::expert_workspace(catalog, manifest, rows, tp, "glmf");

@@ -36,7 +36,7 @@ pub(super) fn check(args: &EngineArgs, opened: &Opened, max_rows: usize) -> Resu
         // Decode-width rows only: prefill is always A16; opt-in `EXL3_DECODE=rtx:int8` checks `m*-a8-decode`.
         cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms {
             prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact,
-            decode: args.fitq_decode.routed,
+            decode: args.fitq_decode.opt_in().routed,
             c6_decode: false,
         },
     )?
