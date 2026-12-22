@@ -83,68 +83,39 @@ __device__ __forceinline__ Bf16x8 zero_bf16x8() {
 }
 
 enum Op {
-  Embed = 0,
-  Pre = 1,
-  PostAdd = 2,
-  Final = 3,
-  SwiGLU = 4,
-  Logits = 5,
-  EmbedPre = 6,
-  PostAddPre = 7,
-  PostAddFinal = 8,
+  PostAdd = 0,
+  Final = 1,
+  SwiGLU = 2,
+  Logits = 3,
+  EmbedPre = 4,
+  PostAddPre = 5,
+  PostAddFinal = 6,
 };
 
 __global__ void norm(Batch b, int op, const B* x, const B* w, B* y) {
   __shared__ float part[8];
   int r = blockIdx.x;
   int n = b.hidden;
+  x += size_t(r) * n;
   y += size_t(r) * n;
-  if (op == Embed) {
-    Row row = b.rows[r];
-    if (row.slot == UINT32_MAX) {
-      if (((n & 7) == 0) && aligned16(y)) {
-        Bf16x8* y8 = reinterpret_cast<Bf16x8*>(y);
-        Bf16x8 z = zero_bf16x8();
-        for (int c = threadIdx.x; c < (n >> 3); c += blockDim.x) y8[c] = z;
-      } else {
-        for (int i = threadIdx.x; i < n; i += blockDim.x) y[i] = B(0.f);
-      }
-      return;
-    }
-    if (row.media) {
-      if (((n & 7) == 0) && aligned16(row.media) && aligned16(y)) {
-        const Bf16x8* m8 = reinterpret_cast<const Bf16x8*>(row.media);
-        Bf16x8* y8 = reinterpret_cast<Bf16x8*>(y);
-        for (int c = threadIdx.x; c < (n >> 3); c += blockDim.x) y8[c] = m8[c];
-      } else {
-        for (int i = threadIdx.x; i < n; i += blockDim.x) y[i] = row.media[i];
-      }
-      return;
-    }
-    x += size_t(row.token) * n;
-  } else {
-    x += size_t(r) * n;
-  }
   float a = inv_rms_hidden(x, n, op == PostAdd ? b.post_eps : b.eps, part);
-  bool vec8 = ((n & 7) == 0) && aligned16(x) && aligned16(y) && (op == Embed || aligned16(w));
+  bool vec8 = ((n & 7) == 0) && aligned16(x) && aligned16(w) && aligned16(y);
   if (vec8) {
     const Bf16x8* x8 = reinterpret_cast<const Bf16x8*>(x);
-    const Bf16x8* w8 = op == Embed ? nullptr : reinterpret_cast<const Bf16x8*>(w);
+    const Bf16x8* w8 = reinterpret_cast<const Bf16x8*>(w);
     Bf16x8* y8 = reinterpret_cast<Bf16x8*>(y);
     float bias = op == Final ? 0.f : 1.f;
     for (int c = threadIdx.x; c < (n >> 3); c += blockDim.x) {
       Bf16x8 vx = x8[c];
-      Bf16x8 vw = w8 ? w8[c] : zero_bf16x8();
+      Bf16x8 vw = w8[c];
       Bf16x8 vy = op == PostAdd ? y8[c] : zero_bf16x8();
       Bf16x8 vo;
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
         float2 fx = __bfloat1622float2(vx.p[k]);
-        float2 fw = w8 ? __bfloat1622float2(vw.p[k]) : make_float2(0.f, 0.f);
-        float s0 = op == Embed ? 1.f : (fw.x + bias);
-        float s1 = op == Embed ? 1.f : (fw.y + bias);
-        B n0 = B(fx.x * a * s0);
-        B n1 = B(fx.y * a * s1);
+        float2 fw = __bfloat1622float2(vw.p[k]);
+        B n0 = B(fx.x * a * (fw.x + bias));
+        B n1 = B(fx.y * a * (fw.y + bias));
         if (op == PostAdd) {
           float2 fy = __bfloat1622float2(vy.p[k]);
           n0 = B(fy.x + float(n0));
@@ -155,9 +126,9 @@ __global__ void norm(Batch b, int op, const B* x, const B* w, B* y) {
       y8[c] = vo;
     }
   } else {
+    float bias = op == Final ? 0.f : 1.f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
-      float scale = op == Embed ? 1.f : float(w[i]) + (op == Final ? 0.f : 1.f);
-      B nv = B(float(x[i]) * a * scale);
+      B nv = B(float(x[i]) * a * (float(w[i]) + bias));
       y[i] = op == PostAdd ? B(float(y[i]) + float(nv)) : nv;
     }
   }
@@ -425,9 +396,8 @@ extern "C" __attribute__((visibility("default"))) int cuteafd_glimmer_text_v6(
     return int(cudaErrorInvalidValue);
   }
   switch (op) {
-    case Embed: case Pre: case PostAdd: case Final:
-      if (!y || (op != Embed && !w)) return int(cudaErrorInvalidValue);
-      if (op == Embed && !b.rows) return int(cudaErrorInvalidValue);
+    case PostAdd: case Final:
+      if (!y || !w) return int(cudaErrorInvalidValue);
       norm<<<b.count, 256, 0, stream>>>(b, op, x, w, y);
       break;
     case EmbedPre:

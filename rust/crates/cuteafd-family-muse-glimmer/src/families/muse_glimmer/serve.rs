@@ -114,6 +114,7 @@ impl ServeArgs {
         let decode_rows = self.resolved_decode_rows()?;
         cuteafd_loader_muse_glimmer::plan::admission::resolve_buckets(
             self.decode_graph_buckets.into(),
+            self.devices().len(),
             self.decode_graphs,
             decode_rows,
         )?;

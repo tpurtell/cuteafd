@@ -2,7 +2,7 @@
 //! the shared `--decode-graph-buckets` switch (`shared::decode_graph`), its
 //! route-threshold registry, and its live-row vocabulary head contract.
 //!
-//! Bucketed (`DECODE_GRAPH_BUCKETS=on`, or `auto` once [`QUALIFIED`] flips):
+//! Bucketed (`DECODE_GRAPH_BUCKETS=on`, or `auto` on qualified 1× RTX TP1):
 //! - Decode/verify body graphs are keyed on the shared clamped ladder
 //!   `[1, 4, 8, 16, 32, 48, 64]` (plus `[96, 128]` for wide decode), capturing
 //!   `Key::Body(bucket_rows)` on TP1 (one whole-body graph) or
@@ -77,22 +77,26 @@ pub fn thresholds(bf16_edges: &[usize], dense_edges: &[usize]) -> Vec<Projection
 /// Resolve `--decode-graph-buckets` through the shared resolver on the banks'
 /// effective [`DecodeGraphState`]. `on` fails closed on `--decode-graphs false`,
 /// a zero graph reserve on every rank, an ineligible launch, or a straddled
-/// projection route edge; `auto` keeps fixed-width masked graphs until
-/// [`QUALIFIED`] flips to `true`.
+/// projection route edge; `auto` enables bucketed graphs on qualified 1× RTX
+/// (`world == 1`) launches and keeps single-graph fixed-width mode on 2× RTX
+/// (`world == 2`) until TP2 golden and census pass (`#1086`).
 pub fn resolve(
     requested: DecodeGraphBuckets,
+    world: usize,
     qualified: bool,
     graphs: impl Into<DecodeGraphState>,
     decode_rows: usize,
     requirements: impl FnOnce() -> LiveDecodeRequirements,
     thresholds: &[ProjectionThreshold],
 ) -> Result<bool> {
-    let unqualified_auto = requested == DecodeGraphBuckets::Auto && !qualified;
+    let qualified_for_world = qualified && world == 1;
+    let unqualified_auto = requested == DecodeGraphBuckets::Auto && !qualified_for_world;
     if unqualified_auto {
         tracing::info!(
             family = FAMILY,
+            world,
             ?requested,
-            "decode graph buckets: auto keeps fixed-width masked graph until Muse-Glimmer qualifies"
+            "decode graph buckets: auto keeps fixed-width masked graph on TP{world} until qualified"
         );
     }
     let active = resolve_decode_graph_buckets_with_preflight(
@@ -182,6 +186,7 @@ mod tests {
                 .collect();
             assert!(resolve(
                 DecodeGraphBuckets::On,
+                1,
                 QUALIFIED,
                 true,
                 max_rows,
@@ -192,6 +197,7 @@ mod tests {
         }
         assert!(resolve(
             DecodeGraphBuckets::On,
+            1,
             QUALIFIED,
             true,
             64,
@@ -204,6 +210,7 @@ mod tests {
         let straddled = thresholds(&[], &[24]);
         let err = resolve(
             DecodeGraphBuckets::On,
+            1,
             QUALIFIED,
             true,
             64,
@@ -215,6 +222,7 @@ mod tests {
         assert!(err.contains("24") && err.contains("fitq_dense_projection"), "{err}");
         assert!(!resolve(
             DecodeGraphBuckets::Auto,
+            1,
             true,
             true,
             64,
@@ -229,35 +237,46 @@ mod tests {
         assert!(QUALIFIED);
         assert!(!TAIL_CAPTURE_POLICY.captures_in_bucketed_graph());
 
-        // Off and unqualified Auto never probe.
-        for (mode, qualified) in [
-            (DecodeGraphBuckets::Off, true),
-            (DecodeGraphBuckets::Off, false),
-            (DecodeGraphBuckets::Auto, false),
+        // Off, TP2 Auto, and unqualified Auto never probe.
+        for (mode, world, qualified) in [
+            (DecodeGraphBuckets::Off, 1, true),
+            (DecodeGraphBuckets::Off, 2, true),
+            (DecodeGraphBuckets::Off, 1, false),
+            (DecodeGraphBuckets::Auto, 1, false),
+            (DecodeGraphBuckets::Auto, 2, true),
         ] {
-            assert!(!resolve(mode, qualified, true, 64, || panic!("{mode:?} probed"), &[]).unwrap());
+            assert!(!resolve(mode, world, qualified, true, 64, || panic!("{mode:?} TP{world} probed"), &[]).unwrap());
         }
 
         // Graphs off or zero reserve fails closed on `on`, stays off on `auto`.
         for state in [DecodeGraphState::Off, DecodeGraphState::NoReserve] {
-            assert!(resolve(DecodeGraphBuckets::On, QUALIFIED, state, 64, ready, &[]).is_err());
-            assert!(!resolve(DecodeGraphBuckets::Auto, true, state, 64, ready, &[]).unwrap());
+            assert!(resolve(DecodeGraphBuckets::On, 1, QUALIFIED, state, 64, ready, &[]).is_err());
+            assert!(resolve(DecodeGraphBuckets::On, 2, QUALIFIED, state, 64, ready, &[]).is_err());
+            assert!(!resolve(DecodeGraphBuckets::Auto, 1, true, state, 64, ready, &[]).unwrap());
         }
 
-        // Planner (`resolve_buckets`) and runtime (`live_rows::resolve`) agree across all cells.
-        for mode in [
-            DecodeGraphBuckets::Off,
-            DecodeGraphBuckets::Auto,
-            DecodeGraphBuckets::On,
-        ] {
-            for graphs in [false, true] {
-                for rows in [1usize, 16, 64, 128] {
-                    let planned = resolve_buckets(BucketsMode::from(mode), graphs, rows as u32);
-                    let runtime = resolve(mode, QUALIFIED, graphs, rows, ready, &[]);
-                    match (planned, runtime) {
-                        (Ok(p), Ok(r)) => assert_eq!(p, r, "{mode:?} graphs={graphs} rows={rows}"),
-                        (Err(_), Err(_)) => {}
-                        (p, r) => panic!("{mode:?} graphs={graphs} rows={rows}: {p:?} vs {r:?}"),
+        // Planner (`resolve_buckets`) and runtime (`live_rows::resolve`) agree across all TP1 & TP2 cells.
+        for world in [1usize, 2] {
+            for mode in [
+                DecodeGraphBuckets::Off,
+                DecodeGraphBuckets::Auto,
+                DecodeGraphBuckets::On,
+            ] {
+                for graphs in [false, true] {
+                    for rows in [1usize, 16, 64, 128] {
+                        let planned =
+                            resolve_buckets(BucketsMode::from(mode), world, graphs, rows as u32);
+                        let runtime = resolve(mode, world, QUALIFIED, graphs, rows, ready, &[]);
+                        match (planned, runtime) {
+                            (Ok(p), Ok(r)) => assert_eq!(
+                                p, r,
+                                "world={world} {mode:?} graphs={graphs} rows={rows}"
+                            ),
+                            (Err(_), Err(_)) => {}
+                            (p, r) => panic!(
+                                "world={world} {mode:?} graphs={graphs} rows={rows}: {p:?} vs {r:?}"
+                            ),
+                        }
                     }
                 }
             }

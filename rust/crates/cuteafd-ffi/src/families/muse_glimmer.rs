@@ -14,7 +14,7 @@ pub struct Row {
 }
 
 impl Row {
-    /// Padding zeroes output in `Embed`/`EmbedPre` without touching any table.
+    /// Padding zeroes output in `EmbedPre` without touching any table.
     pub const PAD: Self = Self {
         token: 0,
         slot: u32::MAX,
@@ -41,26 +41,24 @@ const _: () = assert!(size_of::<Row>() == 16 && size_of::<Batch>() == 40);
 #[repr(i32)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Op {
-    Embed = 0,
-    Pre = 1,
-    PostAdd = 2,
-    Final = 3,
-    SwiGlu = 4,
-    Logits = 5,
-    EmbedPre = 6,
-    PostAddPre = 7,
-    PostAddFinal = 8,
+    PostAdd = 0,
+    Final = 1,
+    SwiGlu = 2,
+    Logits = 3,
+    EmbedPre = 4,
+    PostAddPre = 5,
+    PostAddFinal = 6,
 }
 
 impl NativeLibrary {
     /// # Safety
-    /// All pointers are on the stream device through completion. Embed takes
-    /// [vocab,hidden] -> [rows,hidden], norms use the same hidden width.
-    /// EmbedPre takes embed (x), pre_w (w), hidden (y), and pre-norm out (gate).
-    /// PostAddPre/PostAddFinal take branch (x), post_w (w), hidden in-place (y),
-    /// next_w (gate), and next-norm out (pool).
-    /// SwiGlu takes two [rows,local_intermediate] planes. Logits operates
-    /// in-place on F32 [rows,local_vocab]. Metadata indices must be valid.
+    /// All pointers are on the stream device through completion. `EmbedPre` takes
+    /// embed `[vocab, hidden]` (`x`), `pre_w` (`w`), `hidden` (`y`), and pre-norm out (`gate`).
+    /// `PostAdd` / `Final` take hidden-width `[rows, hidden]` operands.
+    /// `PostAddPre` / `PostAddFinal` take branch (`x`), `post_w` (`w`), `hidden` in-place (`y`),
+    /// `next_w` (`gate`), and next-norm out (`pool`).
+    /// `SwiGlu` takes two `[rows, local_intermediate]` planes. `Logits` operates
+    /// in-place on F32 `[rows, local_vocab]`. Metadata indices must be valid.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn glimmer_text(
         &self,

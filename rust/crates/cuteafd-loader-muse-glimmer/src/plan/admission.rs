@@ -33,23 +33,25 @@ pub const FITQ_A8_COMPILED_ROWS: usize = 4096;
 pub const FITQ_A8_DECODE_COMPILED_ROWS: usize =
     cuteafd_ffi::dense_trellis::FITQ_A8_DECODE_MAX_ROWS;
 
-/// Whether Muse-Glimmer bucketed decode/verify graphs have cleared live hardware
-/// qualification (11/11 bitwise N=1 vs N goldens across D64/D128, 4/4 M5 F32 fidelity,
-/// `PROFILE=census` `other_bytes == 0`, C1..C64 + 8K/64K cards; #1085). `DECODE_GRAPH_BUCKETS=auto`
-/// resolves to bucketed graphs on the shared ladder `[1, 4, 8, 16, 32, 48, 64]` (plus `[96, 128]`
-/// for wide decode).
+/// Whether Muse-Glimmer 1× RTX (TP1) bucketed decode/verify graphs have cleared live
+/// hardware qualification (`#1085`). `DECODE_GRAPH_BUCKETS=auto` resolves ON on 1× RTX
+/// (shared ladder `[1, 4, 8, 16, 32, 48, 64]`, plus `[96, 128]` for wide decode) and stays
+/// OFF on 2× RTX (TP2) until TP2 golden and graph-census qualification clears (`#1086`).
 pub const BUCKETS_QUALIFIED: bool = true;
 
 /// Resolve whether Muse-Glimmer uses bucketed decode/verify graphs at planning and startup.
+/// `auto` enables bucketed graphs on qualified 1× RTX (TP1) launches and keeps single-graph
+/// mode on 2× RTX (TP2) until TP2 golden and census pass (`#1086`).
 /// Fails closed when `BucketsMode::On` is requested with `decode_graphs = false` or zero width.
 pub fn resolve_buckets(
     requested: BucketsMode,
+    world: usize,
     decode_graphs: bool,
     decode_rows: u32,
 ) -> Result<bool> {
     match requested {
         BucketsMode::Off => Ok(false),
-        BucketsMode::Auto => Ok(BUCKETS_QUALIFIED && decode_graphs && decode_rows > 0),
+        BucketsMode::Auto => Ok(BUCKETS_QUALIFIED && world == 1 && decode_graphs && decode_rows > 0),
         BucketsMode::On => {
             ensure!(
                 decode_graphs,
@@ -138,20 +140,66 @@ pub const TP1_BUCKETED_BF16_WORKING_SET: graph_reserve::WorkingSet = graph_reser
     capture_growth: 2 * MIB,
 };
 
-/// Resolve one rank's decode-graph reserve policy and whether its default is provisional.
-///
-/// - `decode_graphs = false`: disabled (0 B).
-/// - TP1 bucketed (`DECODE_GRAPH_BUCKETS=auto|on`): measured SM120 `WorkingSet` through the
-///   shared working-set resolver (`scale_working_set_for_rows` above 64 rows):
-///   - FITQ2-K6 (`#31912`): `W1 = 46 MiB` -> `158 MiB` hard (`142 MiB` soft) @ D64; `204 MiB` @ D128.
-///   - BF16 (`#31921`): `W1 = 14 MiB` -> `114 MiB` hard (`110 MiB` soft) @ D64; `128 MiB` @ D128.
-/// - TP1 unbucketed (`DECODE_GRAPH_BUCKETS=off`, 1 whole-body graph):
-///   - BF16 (`#1073`): measured 2 MiB chunk + 2 MiB capped extra = `4 MiB`.
-///   - FITQ2-K6: provisional 1-rung reserve (`16 MiB` @ D64, `32 MiB` @ D128 for 2-stripe).
-/// - TP2 (`R * 2 * layers` body sections): provisional 2 MiB-aligned executable envelope
-///   (`16 MiB` unbucketed, `104 MiB` BF16 / `158 MiB` FITQ2 floor at D64 7-bucket) until live TP2 census.
+/// Minimum resident graph-cache reserve (bytes per rank) required to prewarm
+/// Muse-Glimmer decode/verify graphs without startup prewarm failure:
+/// - TP1 bucketed: measured SM120 `W1` (`14 MiB` BF16 / `46 MiB` FITQ2 @ D64,
+///   scaled proportionally at D128 to `28 MiB` / `92 MiB`).
+/// - TP1 single-graph: `2 MiB` BF16 (1 slab; old `4 MiB` reserve fits cleanly),
+///   `8 MiB` FITQ2 @ D64 / `16 MiB` @ D128.
+/// - TP2: provisional per-rank estimate (`16 MiB` single-graph, `104 MiB` BF16 /
+///   `158 MiB` FITQ2 floor bucketed @ D64).
+pub fn min_graph_reserve_bytes(
+    world: usize,
+    layers: usize,
+    bucketed: bool,
+    decode_rows: usize,
+    is_fitq: bool,
+    rtx_bytes: u64,
+) -> Result<u64> {
+    let rows_u32 = u32::try_from(decode_rows).context("Glimmer decode_rows overflow")?;
+    if world == 1 {
+        if bucketed {
+            let base = if is_fitq {
+                TP1_BUCKETED_FITQ2_WORKING_SET
+            } else {
+                TP1_BUCKETED_BF16_WORKING_SET
+            };
+            Ok(graph_reserve::scale_working_set_for_rows(base, rows_u32).w1)
+        } else if is_fitq {
+            Ok((if decode_rows > 64 { 16 } else { 8 }) * MIB)
+        } else {
+            Ok(graph_reserve::GRAPH_CHUNK)
+        }
+    } else if world == 2 {
+        let mut estimate =
+            tp2_graph_reserve_estimate_bytes(layers, bucketed, decode_rows, rtx_bytes)?;
+        if is_fitq && bucketed {
+            let tp1_fitq = graph_reserve::resolve_working_set(
+                None,
+                None,
+                None,
+                0,
+                graph_reserve::scale_working_set_for_rows(TP1_BUCKETED_FITQ2_WORKING_SET, rows_u32),
+            )?;
+            estimate = estimate.max(tp1_fitq.bytes);
+        }
+        Ok(estimate)
+    } else {
+        Ok(graph_reserve::envelope_bytes(
+            graph_reserve::GraphFamily::MuseGlimmer,
+            world,
+            0,
+        ))
+    }
+}
+
+/// Resolve one rank's decode-graph reserve policy from explicit override strings
+/// (`GPU_GRAPH_RESERVE`, `GPU_GRAPH_RESERVE_EXTRA`, `GPU_GRAPH_RESERVE_EXTRA_CAP`).
 #[allow(clippy::too_many_arguments)]
-pub fn graph_policy(
+pub fn graph_policy_with(
+    text: Option<&str>,
+    extra: Option<&str>,
+    cap: Option<&str>,
     world: usize,
     rank: usize,
     layers: usize,
@@ -175,20 +223,37 @@ pub fn graph_policy(
                 TP1_BUCKETED_BF16_WORKING_SET
             };
             let measured = graph_reserve::scale_working_set_for_rows(base, rows_u32);
-            let policy = graph_reserve::current_working_set(rank, measured)?;
+            let policy = graph_reserve::resolve_working_set(text, extra, cap, rank, measured)?;
             let assumed = decode_rows > 64 && !policy.is_user_total();
             Ok((policy, assumed))
         } else if is_fitq {
             let base = if decode_rows > 64 { 7 } else { 3 } * graph_reserve::GRAPH_CHUNK;
-            let policy = graph_reserve::current(rank, false, base, graph_reserve::GRAPH_CHUNK)?;
+            let policy = graph_reserve::resolve_with_extra(
+                text,
+                extra,
+                cap,
+                rank,
+                false,
+                base,
+                graph_reserve::GRAPH_CHUNK,
+            )?;
             Ok((policy, !policy.is_user_total()))
         } else {
-            let policy = graph_reserve::current(rank, false, 0, graph_reserve::GRAPH_CHUNK)?;
+            let policy = graph_reserve::resolve_with_extra(
+                text,
+                extra,
+                cap,
+                rank,
+                false,
+                0,
+                graph_reserve::GRAPH_CHUNK,
+            )?;
             let assumed = decode_rows > 64 && !policy.is_user_total();
             Ok((policy, assumed))
         }
     } else if world == 2 {
-        let mut estimate = tp2_graph_reserve_estimate_bytes(layers, bucketed, decode_rows, rtx_bytes)?;
+        let mut estimate =
+            tp2_graph_reserve_estimate_bytes(layers, bucketed, decode_rows, rtx_bytes)?;
         if is_fitq && bucketed {
             let tp1_fitq = graph_reserve::resolve_working_set(
                 None,
@@ -199,16 +264,266 @@ pub fn graph_policy(
             )?;
             estimate = estimate.max(tp1_fitq.bytes);
         }
-        let policy = graph_reserve::current_envelope_bytes(rank, estimate)?;
+        let policy = graph_reserve::resolve_envelope(text, extra, cap, rank, estimate)?;
         Ok((policy, !policy.is_user_total()))
     } else {
-        let policy = graph_reserve::current_envelope(
+        let estimate = graph_reserve::envelope_bytes(
             graph_reserve::GraphFamily::MuseGlimmer,
             world,
             rank,
-        )?;
+        );
+        let policy = graph_reserve::resolve_envelope(text, extra, cap, rank, estimate)?;
         Ok((policy, !policy.is_user_total()))
     }
+}
+
+/// Resolve one rank's decode-graph reserve policy and whether its default is provisional.
+#[allow(clippy::too_many_arguments)]
+pub fn graph_policy(
+    world: usize,
+    rank: usize,
+    layers: usize,
+    decode_graphs: bool,
+    bucketed: bool,
+    decode_rows: usize,
+    is_fitq: bool,
+    rtx_bytes: u64,
+) -> Result<(graph_reserve::Resolved, bool)> {
+    if !decode_graphs {
+        return Ok((graph_reserve::disabled(rank), false));
+    }
+    let text = graph_reserve::read_env("GPU_GRAPH_RESERVE")?;
+    let extra = graph_reserve::read_env("GPU_GRAPH_RESERVE_EXTRA")?;
+    let cap = graph_reserve::read_env("GPU_GRAPH_RESERVE_EXTRA_CAP")?;
+    graph_policy_with(
+        text.as_deref(),
+        extra.as_deref(),
+        cap.as_deref(),
+        world,
+        rank,
+        layers,
+        decode_graphs,
+        bucketed,
+        decode_rows,
+        is_fitq,
+        rtx_bytes,
+    )
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedGraphPlan {
+    pub bucketed: bool,
+    pub rungs: Vec<usize>,
+    pub policies: Vec<(graph_reserve::Resolved, bool)>,
+    pub fallback_note: Option<String>,
+}
+
+/// Resolve bucket mode and per-rank graph reserves jointly at plan time, checking
+/// any explicit `GPU_GRAPH_RESERVE` against the measured multi-rung / single-graph
+/// minimum before startup prewarm can fail:
+/// - Under `DECODE_GRAPH_BUCKETS=auto`, an explicit reserve smaller than the multi-rung
+///   working set drops cleanly to single-graph mode when it still covers single-graph
+///   prewarm (e.g., an old `4 MiB` BF16 reserve), or fails closed naming the required
+///   size in MiB when it cannot fit even a single graph (e.g., `4 MiB` on FITQ2).
+/// - Under explicit `DECODE_GRAPH_BUCKETS=on`, an explicit reserve smaller than the
+///   multi-rung working set fails closed at plan time naming the required size in MiB.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_graph_plan_with(
+    text: Option<&str>,
+    extra: Option<&str>,
+    cap: Option<&str>,
+    requested_buckets: BucketsMode,
+    world: usize,
+    layers: usize,
+    decode_graphs: bool,
+    decode_rows: usize,
+    is_fitq: bool,
+    rtx_bytes: &[u64],
+) -> Result<ResolvedGraphPlan> {
+    ensure!(
+        rtx_bytes.len() == world,
+        "Glimmer graph plan rtx_bytes ({}) != world ({world})",
+        rtx_bytes.len()
+    );
+    let rows_u32 = u32::try_from(decode_rows).context("Glimmer decode_rows overflow")?;
+    let requested_bucketed = resolve_buckets(requested_buckets, world, decode_graphs, rows_u32)?;
+    if !decode_graphs {
+        return Ok(ResolvedGraphPlan {
+            bucketed: false,
+            rungs: decode_graph_rungs(decode_rows, false),
+            policies: (0..world)
+                .map(|rank| (graph_reserve::disabled(rank), false))
+                .collect(),
+            fallback_note: None,
+        });
+    }
+    let build_policies = |bucketed: bool| -> Result<Vec<(graph_reserve::Resolved, bool)>> {
+        (0..world)
+            .map(|rank| {
+                graph_policy_with(
+                    text,
+                    extra,
+                    cap,
+                    world,
+                    rank,
+                    layers,
+                    true,
+                    bucketed,
+                    decode_rows,
+                    is_fitq,
+                    rtx_bytes[rank],
+                )
+            })
+            .collect()
+    };
+    let mut bucketed = requested_bucketed;
+    let mut policies = build_policies(bucketed)?;
+    let mut fallback_note = None;
+
+    if policies.iter().all(|(p, _)| p.bytes == 0) {
+        if requested_buckets == BucketsMode::On {
+            let need = min_graph_reserve_bytes(world, layers, true, decode_rows, is_fitq, rtx_bytes[0])?;
+            anyhow::bail!(
+                "muse_glimmer: DECODE_GRAPH_BUCKETS=on requires a non-zero GPU_GRAPH_RESERVE \
+                 (at least {} MiB for {}-rung bucketed decode graphs; got 0 MiB)",
+                need.div_ceil(MIB),
+                decode_graph_rungs(decode_rows, true).len()
+            );
+        }
+        bucketed = false;
+        return Ok(ResolvedGraphPlan {
+            bucketed,
+            rungs: decode_graph_rungs(decode_rows, false),
+            policies,
+            fallback_note: None,
+        });
+    }
+
+    if bucketed {
+        let bucket_rungs = decode_graph_rungs(decode_rows, true).len();
+        let mut short_bucket: Option<(usize, u64, u64)> = None;
+        for (rank, (policy, _)) in policies.iter().enumerate() {
+            if !policy.is_user_total() {
+                continue;
+            }
+            let need = min_graph_reserve_bytes(
+                world,
+                layers,
+                true,
+                decode_rows,
+                is_fitq,
+                rtx_bytes[rank],
+            )?;
+            if policy.bytes < need {
+                short_bucket = Some((rank, policy.bytes, need));
+                break;
+            }
+        }
+        if let Some((rank, got, need)) = short_bucket {
+            let got_mib = got as f64 / MIB as f64;
+            let need_mib = need.div_ceil(MIB);
+            if requested_buckets == BucketsMode::On {
+                anyhow::bail!(
+                    "muse_glimmer: explicit GPU_GRAPH_RESERVE ({got_mib:.1} MiB on rank {rank}) is below \
+                     the {need_mib} MiB required for {bucket_rungs}-rung bucketed decode graphs \
+                     (raise GPU_GRAPH_RESERVE to at least {need_mib} MiB, unset it for the calibrated \
+                     default, or set DECODE_GRAPH_BUCKETS=off)"
+                );
+            }
+            // DECODE_GRAPH_BUCKETS=auto: drop to single-graph mode if every explicit override
+            // covers the single-graph minimum (or is 0); otherwise fail closed naming both sizes.
+            let single_policies = build_policies(false)?;
+            for (s_rank, (s_policy, _)) in single_policies.iter().enumerate() {
+                if !s_policy.is_user_total() || s_policy.bytes == 0 {
+                    continue;
+                }
+                let single_need = min_graph_reserve_bytes(
+                    world,
+                    layers,
+                    false,
+                    decode_rows,
+                    is_fitq,
+                    rtx_bytes[s_rank],
+                )?;
+                if s_policy.bytes < single_need {
+                    anyhow::bail!(
+                        "muse_glimmer: explicit GPU_GRAPH_RESERVE ({:.1} MiB on rank {s_rank}) is below \
+                         the {} MiB required for single-graph decode (and {need_mib} MiB for \
+                         {bucket_rungs}-rung bucketed decode graphs); raise GPU_GRAPH_RESERVE, unset \
+                         it for the calibrated default, or set DECODE_GRAPHS=off",
+                        s_policy.bytes as f64 / MIB as f64,
+                        single_need.div_ceil(MIB),
+                    );
+                }
+            }
+            let note = format!(
+                "DECODE_GRAPH_BUCKETS=auto dropped to single-graph decode: explicit GPU_GRAPH_RESERVE \
+                 ({got_mib:.1} MiB on rank {rank}) is below the {need_mib} MiB required for \
+                 {bucket_rungs}-rung bucketed graphs."
+            );
+            bucketed = false;
+            policies = single_policies;
+            fallback_note = Some(note);
+        }
+    } else {
+        for (rank, (policy, _)) in policies.iter().enumerate() {
+            if !policy.is_user_total() || policy.bytes == 0 {
+                continue;
+            }
+            let single_need = min_graph_reserve_bytes(
+                world,
+                layers,
+                false,
+                decode_rows,
+                is_fitq,
+                rtx_bytes[rank],
+            )?;
+            if policy.bytes < single_need {
+                anyhow::bail!(
+                    "muse_glimmer: explicit GPU_GRAPH_RESERVE ({:.1} MiB on rank {rank}) is below \
+                     the {} MiB required for single-graph decode; raise GPU_GRAPH_RESERVE, unset it \
+                     for the calibrated default, or set DECODE_GRAPHS=off",
+                    policy.bytes as f64 / MIB as f64,
+                    single_need.div_ceil(MIB),
+                );
+            }
+        }
+    }
+
+    Ok(ResolvedGraphPlan {
+        bucketed,
+        rungs: decode_graph_rungs(decode_rows, bucketed),
+        policies,
+        fallback_note,
+    })
+}
+
+/// Resolve bucket mode and per-rank graph reserves jointly from the process environment.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_graph_plan(
+    requested_buckets: BucketsMode,
+    world: usize,
+    layers: usize,
+    decode_graphs: bool,
+    decode_rows: usize,
+    is_fitq: bool,
+    rtx_bytes: &[u64],
+) -> Result<ResolvedGraphPlan> {
+    let text = graph_reserve::read_env("GPU_GRAPH_RESERVE")?;
+    let extra = graph_reserve::read_env("GPU_GRAPH_RESERVE_EXTRA")?;
+    let cap = graph_reserve::read_env("GPU_GRAPH_RESERVE_EXTRA_CAP")?;
+    resolve_graph_plan_with(
+        text.as_deref(),
+        extra.as_deref(),
+        cap.as_deref(),
+        requested_buckets,
+        world,
+        layers,
+        decode_graphs,
+        decode_rows,
+        is_fitq,
+        rtx_bytes,
+    )
 }
 
 pub struct Admission {
@@ -216,6 +531,7 @@ pub struct Admission {
     pub graph_policies: Vec<graph_reserve::Resolved>,
     pub decode_graph_buckets: bool,
     pub decode_graph_rungs: Vec<usize>,
+    pub graph_fallback_note: Option<String>,
     pub fitq_prefill: fitq_prefill::Policy,
     pub fitq_decode: fitq_decode::Policy,
     pub dense_scratch: Vec<Option<ProjectionScratchLayout>>,
@@ -702,16 +1018,26 @@ pub fn solve_with_sms(
         slots as usize,
         context.maximum as usize,
     )?;
-    let decode_graph_buckets_requested =
-        resolve_buckets(opts.decode_graph_buckets, opts.decode_graphs, opts.decode_rows)?;
+    let is_fitq = source.view.as_ref().is_some_and(|v| v.fitq2().is_some());
+    let graph_plan = resolve_graph_plan(
+        opts.decode_graph_buckets,
+        world,
+        cfg.num_hidden_layers,
+        opts.decode_graphs,
+        rows as usize,
+        is_fitq,
+        &opts.rtx_bytes,
+    )?;
+    let decode_graph_buckets = graph_plan.bucketed;
+    let decode_graph_rungs = graph_plan.rungs;
+    let graph_fallback_note = graph_plan.fallback_note;
     if let Some(manifest) = manifest_json.as_ref() {
         let names = AttentionProgramNames::for_config(world, opts.glimmer_kv, kv.ring.rows)?;
-        names.validate_manifest(manifest, decode_graph_buckets_requested)?;
+        names.validate_manifest(manifest, decode_graph_buckets)?;
     }
     let weight_layouts = (0..world)
         .map(|rank| WeightLayout::new(source, &cfg, rank, world))
         .collect::<Result<Vec<_>>>()?;
-    let is_fitq = source.view.as_ref().is_some_and(|v| v.fitq2().is_some());
     let fitq_manifest = if is_fitq {
         manifest_json.as_ref()
     } else {
@@ -758,7 +1084,7 @@ pub fn solve_with_sms(
         fitq_dense,
         fitq_manifest,
     )?;
-    if decode_graph_buckets_requested {
+    if decode_graph_buckets {
         if let (Some(manifest), Some(dense)) = (fitq_manifest, fitq_dense) {
             validate_dense_live_manifest(manifest, dense, fitq_decode)?;
         }
@@ -851,7 +1177,6 @@ pub fn solve_with_sms(
         reason: "VISION=off".into(),
         shortfall: 0,
     };
-    let mut decode_graph_buckets = decode_graph_buckets_requested;
     let owner = vision_owner(vision, opts.vision_replicas, world)?;
     let media_cache_bytes = if owner.is_some() {
         opts.media_cache_bytes
@@ -1147,16 +1472,7 @@ pub fn solve_with_sms(
                 ));
             }
         }
-        let (policy, assumed) = graph_policy(
-            world,
-            rank,
-            cfg.num_hidden_layers,
-            opts.decode_graphs,
-            decode_graph_buckets,
-            rows as usize,
-            is_fitq,
-            opts.rtx_bytes[rank],
-        )?;
+        let (policy, assumed) = graph_plan.policies[rank];
         if policy.bytes > 0 {
             allowances.push(p::Allowance {
                 location: gpu,
@@ -1232,15 +1548,6 @@ pub fn solve_with_sms(
             }
         }
     }
-    if decode_graph_buckets && graph_policies.iter().all(|policy| policy.bytes == 0) {
-        ensure!(
-            opts.decode_graph_buckets != BucketsMode::On,
-            "muse_glimmer: DECODE_GRAPH_BUCKETS=on requires a non-zero GPU_GRAPH_RESERVE \
-             (a zero reserve runs decode eagerly)"
-        );
-        decode_graph_buckets = false;
-    }
-    let decode_graph_rungs = decode_graph_rungs(rows as usize, decode_graph_buckets);
     allocations.extend(mount.allocations("glimmer.mount"));
     if transient > 0 {
         allocations.push(p::Allocation::buffer(
@@ -1323,6 +1630,7 @@ pub fn solve_with_sms(
         graph_policies,
         decode_graph_buckets,
         decode_graph_rungs,
+        graph_fallback_note,
         fitq_prefill,
         fitq_decode,
         dense_scratch,
@@ -1441,6 +1749,9 @@ pub(super) fn layout(
         extent,
         "Offline SM120 module and graph forecasts require reconciliation against startup measurements.".into(),
     ];
+    if let Some(note) = admitted.graph_fallback_note {
+        notes.push(note);
+    }
     if let Some(drafter) = &admitted.drafter {
         notes.push(format!(
             "Glimmer DFlash-2 drafter: {:?}, TP{}, block {}, {} draft sequences, {} KV ring.",

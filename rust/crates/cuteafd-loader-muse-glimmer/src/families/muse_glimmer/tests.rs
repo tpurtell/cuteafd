@@ -1716,7 +1716,8 @@ fn real_checkpoint_dflash2_admission_and_memory_breakdown() -> Result<()> {
 #[test]
 fn bucketed_decode_graphs_admission_reserves_and_tp_parity() -> Result<()> {
     use crate::plan::admission::{
-        decode_graph_rungs, graph_keys_per_rung, graph_policy, resolve_buckets, BUCKETS_QUALIFIED,
+        decode_graph_rungs, graph_keys_per_rung, graph_policy, min_graph_reserve_bytes,
+        resolve_buckets, resolve_graph_plan_with, BUCKETS_QUALIFIED,
     };
     use cuteafd_loader_placement::{
         placement::graph_reserve, serving_capacity::decode_graph_buckets::BucketsMode,
@@ -1724,13 +1725,173 @@ fn bucketed_decode_graphs_admission_reserves_and_tp_parity() -> Result<()> {
     use cuteafd_loader_plan::plan::testing::{BudgetedPlanInput, SimCluster};
 
     assert!(BUCKETS_QUALIFIED);
-    assert!(!resolve_buckets(BucketsMode::Off, true, 64)?);
-    assert!(!resolve_buckets(BucketsMode::Off, false, 64)?);
-    assert!(resolve_buckets(BucketsMode::Auto, true, 64)?);
-    assert!(!resolve_buckets(BucketsMode::Auto, false, 64)?);
-    assert!(resolve_buckets(BucketsMode::On, true, 64)?);
-    assert!(resolve_buckets(BucketsMode::On, false, 64).is_err());
-    assert!(resolve_buckets(BucketsMode::On, true, 0).is_err());
+    // TP1: Auto -> on; TP2: Auto -> off until TP2 golden & census clear (#1086); On stays explicit.
+    assert!(!resolve_buckets(BucketsMode::Off, 1, true, 64)?);
+    assert!(!resolve_buckets(BucketsMode::Off, 2, true, 64)?);
+    assert!(!resolve_buckets(BucketsMode::Off, 1, false, 64)?);
+    assert!(resolve_buckets(BucketsMode::Auto, 1, true, 64)?);
+    assert!(!resolve_buckets(BucketsMode::Auto, 2, true, 64)?);
+    assert!(!resolve_buckets(BucketsMode::Auto, 1, false, 64)?);
+    assert!(resolve_buckets(BucketsMode::On, 1, true, 64)?);
+    assert!(resolve_buckets(BucketsMode::On, 2, true, 64)?);
+    assert!(resolve_buckets(BucketsMode::On, 1, false, 64).is_err());
+    assert!(resolve_buckets(BucketsMode::On, 2, false, 64).is_err());
+    assert!(resolve_buckets(BucketsMode::On, 1, true, 0).is_err());
+
+    // Plan-time explicit GPU_GRAPH_RESERVE validation against measured multi-rung/single-graph needs:
+    // 1. Old 4 MiB reserve on BF16 TP1: fits single-graph (min 2 MiB) but below 7-rung 14 MiB ->
+    //    `auto` drops cleanly to single-graph with a note; `on` fails closed naming 14 MiB.
+    assert_eq!(min_graph_reserve_bytes(1, 52, true, 64, false, 96 << 30)?, 14 << 20);
+    assert_eq!(min_graph_reserve_bytes(1, 52, false, 64, false, 96 << 30)?, 2 << 20);
+    assert_eq!(min_graph_reserve_bytes(1, 52, true, 64, true, 96 << 30)?, 46 << 20);
+    assert_eq!(min_graph_reserve_bytes(1, 52, false, 64, true, 96 << 30)?, 8 << 20);
+    let bf16_4m_auto = resolve_graph_plan_with(
+        Some("4MiB"),
+        None,
+        None,
+        BucketsMode::Auto,
+        1,
+        52,
+        true,
+        64,
+        false,
+        &[96 << 30],
+    )?;
+    assert!(!bf16_4m_auto.bucketed);
+    assert_eq!(bf16_4m_auto.rungs, vec![64]);
+    assert_eq!(bf16_4m_auto.policies[0].0.bytes, 4 << 20);
+    assert!(bf16_4m_auto
+        .fallback_note
+        .as_deref()
+        .is_some_and(|n| n.contains("14 MiB")));
+    let bf16_4m_on_err = resolve_graph_plan_with(
+        Some("4MiB"),
+        None,
+        None,
+        BucketsMode::On,
+        1,
+        52,
+        true,
+        64,
+        false,
+        &[96 << 30],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(bf16_4m_on_err.contains("14 MiB"), "{bf16_4m_on_err}");
+
+    // 2. Old 4 MiB reserve on FITQ2 TP1: below both 46 MiB bucketed and 8 MiB single-graph ->
+    //    both `auto` and `on` refuse at plan time naming the required sizes.
+    let fitq_4m_auto_err = resolve_graph_plan_with(
+        Some("4MiB"),
+        None,
+        None,
+        BucketsMode::Auto,
+        1,
+        52,
+        true,
+        64,
+        true,
+        &[96 << 30],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        fitq_4m_auto_err.contains("8 MiB") && fitq_4m_auto_err.contains("46 MiB"),
+        "{fitq_4m_auto_err}"
+    );
+    let fitq_4m_on_err = resolve_graph_plan_with(
+        Some("4MiB"),
+        None,
+        None,
+        BucketsMode::On,
+        1,
+        52,
+        true,
+        64,
+        true,
+        &[96 << 30],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(fitq_4m_on_err.contains("46 MiB"), "{fitq_4m_on_err}");
+
+    // 3. Explicit 16 MiB on FITQ2 TP1: fits single-graph (8 MiB) but below 46 MiB -> `auto` drops to
+    //    1-graph cleanly, `on` refuses naming 46 MiB. Explicit 46 MiB enables buckets for both.
+    let fitq_16m_auto = resolve_graph_plan_with(
+        Some("16MiB"),
+        None,
+        None,
+        BucketsMode::Auto,
+        1,
+        52,
+        true,
+        64,
+        true,
+        &[96 << 30],
+    )?;
+    assert!(!fitq_16m_auto.bucketed);
+    assert_eq!(fitq_16m_auto.policies[0].0.bytes, 16 << 20);
+    for mode in [BucketsMode::Auto, BucketsMode::On] {
+        let ok = resolve_graph_plan_with(
+            Some("46MiB"),
+            None,
+            None,
+            mode,
+            1,
+            52,
+            true,
+            64,
+            true,
+            &[96 << 30],
+        )?;
+        assert!(ok.bucketed && ok.rungs.len() == 7 && ok.fallback_note.is_none());
+    }
+    // 4. Explicit 14 MiB on BF16 TP1 enables 7-rung buckets cleanly.
+    for mode in [BucketsMode::Auto, BucketsMode::On] {
+        let ok = resolve_graph_plan_with(
+            Some("14MiB"),
+            None,
+            None,
+            mode,
+            1,
+            52,
+            true,
+            64,
+            false,
+            &[96 << 30],
+        )?;
+        assert!(ok.bucketed && ok.rungs.len() == 7 && ok.fallback_note.is_none());
+    }
+    // 5. Explicit 0 disables buckets under auto and fails closed under on naming required MiB.
+    let zero_auto = resolve_graph_plan_with(
+        Some("0"),
+        None,
+        None,
+        BucketsMode::Auto,
+        1,
+        52,
+        true,
+        64,
+        false,
+        &[96 << 30],
+    )?;
+    assert!(!zero_auto.bucketed && zero_auto.policies[0].0.bytes == 0);
+    let zero_on_err = resolve_graph_plan_with(
+        Some("0"),
+        None,
+        None,
+        BucketsMode::On,
+        1,
+        52,
+        true,
+        64,
+        false,
+        &[96 << 30],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(zero_on_err.contains("14 MiB"), "{zero_on_err}");
 
     assert_eq!(decode_graph_rungs(64, false), vec![64]);
     assert_eq!(decode_graph_rungs(64, true), vec![1, 4, 8, 16, 32, 48, 64]);
@@ -1786,18 +1947,19 @@ fn bucketed_decode_graphs_admission_reserves_and_tp_parity() -> Result<()> {
     })?;
 
     // Full planner integration across TP1 and TP2 with canonical graph reserve owners and other_bytes == 0.
-    // Fixture is FITQ2-K6; Auto now resolves to bucketed graphs (BUCKETS_QUALIFIED = true).
+    // Fixture is FITQ2-K6: TP1 Auto resolves to bucketed graphs (158 MiB), while TP2 Auto stays
+    // unbucketed (16 MiB) until live TP2 golden & census clear (#1086); explicit On stays 158 MiB.
     let dir = tempfile::tempdir()?;
     fixture(dir.path())?;
     let input = BudgetedPlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
-    for (ranks, expected_fixed, expected_bucketed) in [
-        (1usize, 16u64 << 20, 158u64 << 20),
-        (2usize, 16u64 << 20, 158u64 << 20),
+    for (ranks, expected_fixed, expected_auto, expected_on) in [
+        (1usize, 16u64 << 20, 158u64 << 20, 158u64 << 20),
+        (2usize, 16u64 << 20, 16u64 << 20, 158u64 << 20),
     ] {
         for (mode, expected_reserve) in [
             (BucketsMode::Off, expected_fixed),
-            (BucketsMode::Auto, expected_bucketed),
-            (BucketsMode::On, expected_bucketed),
+            (BucketsMode::Auto, expected_auto),
+            (BucketsMode::On, expected_on),
         ] {
             let mut opts = SimCluster::zero_spark(ranks).context(32768).plan_options();
             opts.layout.as_mut().unwrap().decode_graph_buckets = mode;

@@ -1043,10 +1043,11 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires GLIMMER_STAGEB_SMOKE_MANIFEST pointing to a built PROGRAMS.json"]
     fn validate_real_exported_manifest_when_provided() -> Result<()> {
-        let Ok(path) = std::env::var("GLIMMER_STAGEB_SMOKE_MANIFEST") else {
-            return Ok(());
-        };
+        let path = std::env::var("GLIMMER_STAGEB_SMOKE_MANIFEST").context(
+            "set GLIMMER_STAGEB_SMOKE_MANIFEST=/path/to/PROGRAMS.json when running this --ignored manifest audit",
+        )?;
         let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
         let specs = parse_manifest_specs(&raw)?;
         let c = cfg();

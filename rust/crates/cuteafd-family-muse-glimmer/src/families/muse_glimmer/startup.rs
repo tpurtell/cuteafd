@@ -241,12 +241,14 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
     )?
     .ring
     .rows;
-    let attn_filter = AttentionProgramFilter::for_rank(
+    let want_live_programs = admission::resolve_buckets(
+        args.decode_graph_buckets.into(),
         world,
-        kv_formats,
-        kv_ring,
-        args.decode_graph_buckets != DecodeGraphBuckets::Off,
+        args.decode_graphs,
+        width as u32,
     )?;
+    let attn_filter =
+        AttentionProgramFilter::for_rank(world, kv_formats, kv_ring, want_live_programs)?;
     let mut vision_modules = None;
     let inventory = RuntimeInventory::measure(&lib, &ids, InventoryPhase::PreWeight, |id| {
         let rank = ids
@@ -478,7 +480,8 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
             DeviceWeightArena::new(d, l.arena.clone(), ArenaTag::weights("glimmer/target"))
         })
         .collect::<Result<Vec<_>>>()?;
-    let live_buckets = (args.decode_graph_buckets != DecodeGraphBuckets::Off)
+    let live_buckets = admitted
+        .decode_graph_buckets
         .then(|| admission::decode_graph_rungs(width, true));
     let mut ranks = Vec::new();
     let mut bf16_edges = Vec::new();
@@ -541,8 +544,33 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
     missing_live.sort();
     missing_live.dedup();
     let graph_state = DecodeGraphState::effective(args.decode_graphs, policies.iter().copied());
+    // When admission dropped `DECODE_GRAPH_BUCKETS=auto` to single-graph mode (TP2 or an
+    // explicit `GPU_GRAPH_RESERVE` below the multi-rung working set), keep runtime aligned.
+    let runtime_buckets_mode = if args.decode_graph_buckets == DecodeGraphBuckets::Auto
+        && !admitted.decode_graph_buckets
+    {
+        if world != 1 {
+            tracing::info!(
+                world,
+                "muse_glimmer: DECODE_GRAPH_BUCKETS=auto resolved to single-graph decode on TP{world} (use DECODE_GRAPH_BUCKETS=on to force bucketed graphs)"
+            );
+        } else {
+            let explicit_mib: Vec<f64> = policies
+                .iter()
+                .map(|p| p.bytes as f64 / (1024.0 * 1024.0))
+                .collect();
+            tracing::warn!(
+                ?explicit_mib,
+                "muse_glimmer: DECODE_GRAPH_BUCKETS=auto dropped to single-graph decode because explicit GPU_GRAPH_RESERVE is below the multi-rung working-set minimum"
+            );
+        }
+        DecodeGraphBuckets::Off
+    } else {
+        args.decode_graph_buckets
+    };
     let bucketed = live_rows::resolve(
-        args.decode_graph_buckets,
+        runtime_buckets_mode,
+        world,
         live_rows::QUALIFIED,
         graph_state,
         width,

@@ -50,11 +50,51 @@ pub struct Glimmer<'a, M> {
     packing: PackingMode,
 }
 
+/// Graphed step cycle: restricted at the type level to serving decode/verify so
+/// `Cycle::Other` can never enter the serving graph bank from `backend.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecodeCycle {
+    Decode,
+    Verify,
+}
+
+impl DecodeCycle {
+    const fn into_cycle(self) -> Cycle {
+        match self {
+            Self::Decode => Cycle::Decode,
+            Self::Verify => Cycle::Verify,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StepMode {
     Prefill,
-    Graphed(Cycle),
+    Graphed(DecodeCycle),
     ScoreEager,
+}
+
+impl StepMode {
+    const fn verify(speculative: bool) -> Self {
+        Self::Graphed(if speculative {
+            DecodeCycle::Verify
+        } else {
+            DecodeCycle::Decode
+        })
+    }
+
+    const fn score() -> Self {
+        Self::ScoreEager
+    }
+
+    #[cfg(test)]
+    const fn uses_graph_bank(self) -> bool {
+        matches!(self, Self::Graphed(_))
+    }
+
+    const fn advances_frontier(self) -> bool {
+        !matches!(self, Self::Graphed(DecodeCycle::Verify))
+    }
 }
 
 /// Fail-closed BMS open-page guard for decode, verify, and direct `score_device`
@@ -237,7 +277,7 @@ impl<'a, M> Glimmer<'a, M> {
             StepMode::Graphed(cycle) => {
                 // SAFETY: the scheduler reserved every page and slot. step_rows
                 // checked write ownership, and prior copies join the lane stream.
-                unsafe { engine.enqueue(&rows, cycle)? };
+                unsafe { engine.enqueue(&rows, cycle.into_cycle())? };
             }
             StepMode::ScoreEager => {
                 // SAFETY: same ownership contract; runs eager at exact live_rows
@@ -245,7 +285,7 @@ impl<'a, M> Glimmer<'a, M> {
                 unsafe { engine.score_eager(&rows)? };
             }
         }
-        if !matches!(mode, StepMode::Graphed(Cycle::Verify)) {
+        if mode.advances_frontier() {
             for (placement, tokens) in sequences {
                 placement.len += tokens.len();
             }
@@ -725,11 +765,7 @@ impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
         let rows = sequences.iter().map(|(_, t)| t.len()).sum();
         self.step(
             sequences,
-            StepMode::Graphed(if speculative {
-                Cycle::Verify
-            } else {
-                Cycle::Decode
-            }),
+            StepMode::verify(speculative),
             pool,
             rows,
             Vec::new(),
@@ -745,7 +781,7 @@ impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
         pool: &RefPagePool,
     ) -> Result<Option<DeviceLogits>> {
         let rows = sequences.iter().map(|(_, t)| t.len()).sum();
-        self.step(sequences, StepMode::ScoreEager, pool, rows, Vec::new(), &[])
+        self.step(sequences, StepMode::score(), pool, rows, Vec::new(), &[])
     }
     fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize {
         self.engine.borrow().verify_bucket_rows(rows)
@@ -1312,28 +1348,25 @@ mod tests {
     }
 
     #[test]
-    fn score_device_stays_eager_and_never_uses_cycle_other() {
-        let source = include_str!("backend.rs")
-            .split_once("#[cfg(test)]")
-            .unwrap()
-            .0;
-        let verify = source
-            .split_once("    fn verify_device(")
-            .unwrap()
-            .1
-            .split_once("    fn score_device(")
-            .unwrap()
-            .0;
-        let score = source
-            .split_once("    fn score_device(")
-            .unwrap()
-            .1
-            .split_once("    fn verify_bucket_rows(")
-            .unwrap()
-            .0;
-        assert!(verify.contains("StepMode::Graphed(") && verify.contains("Cycle::Decode"));
-        assert!(score.contains("StepMode::ScoreEager"));
-        assert!(!score.contains("Cycle::Other") && !score.contains("StepMode::Graphed"));
-        assert!(!source.contains("Cycle::Other"));
+    fn step_mode_routing_keeps_score_device_eager_and_restricts_graphed_cycles() {
+        let decode = StepMode::verify(false);
+        let verify = StepMode::verify(true);
+        let score = StepMode::score();
+        let prefill = StepMode::Prefill;
+
+        assert_eq!(decode, StepMode::Graphed(DecodeCycle::Decode));
+        assert_eq!(verify, StepMode::Graphed(DecodeCycle::Verify));
+        assert_eq!(score, StepMode::ScoreEager);
+
+        assert!(decode.uses_graph_bank() && verify.uses_graph_bank());
+        assert!(!score.uses_graph_bank() && !prefill.uses_graph_bank());
+
+        assert!(decode.advances_frontier() && score.advances_frontier() && prefill.advances_frontier());
+        assert!(!verify.advances_frontier());
+
+        assert_eq!(DecodeCycle::Decode.into_cycle(), Cycle::Decode);
+        assert_eq!(DecodeCycle::Verify.into_cycle(), Cycle::Verify);
+        assert_ne!(DecodeCycle::Decode.into_cycle(), Cycle::Other);
+        assert_ne!(DecodeCycle::Verify.into_cycle(), Cycle::Other);
     }
 }

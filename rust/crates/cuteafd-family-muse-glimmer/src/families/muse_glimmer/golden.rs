@@ -1,17 +1,9 @@
 //! `muse-glimmer-golden`: byte-exact `N=1` vs `N` logits + committed KV cache verification,
 //! wide prefill (`rows > decode_rows`, up to 4096) and packed multi-sequence prefill checks,
-//! non-vacuous decode-graph parity, exact prefix-restore check against cold `N=1`, and optional
+//! non-vacuous bucketed decode-graph parity (including rung `1` and multi-sequence steps),
+//! prefill-vs-decode split-KV rounding check past 1,024 keys, exact prefix-restore check
+//! against prefilled source (and cold `N=1` within single-split bounds), and optional
 //! reference NLL/KL scoring for BF16 and FITQ2-K6 Muse-Glimmer checkpoints.
-//!
-//! Hardware qualification status (Stage A): 1× RTX PRO 6000 (TP1) live Gates A, B, D, and E plus
-//! M5 strict IEEE F32 golden fidelity passed for BF16 and FITQ2-K6 (`bf16/bf16` KV default;
-//! FITQ2-K6 `exact` and `int8` prefill; `muse-glimmer-golden` exact `N=1` vs `N` logits + KV +
-//! decode-graph + wide/packed prefill across the second SWA wrap + prefix-restore). Gate C
-//! end-to-end 50-layer vision-tower FP32 yardstick parity remains open under `#1078` (moving-video
-//! group 1 `1.2032` and landscape still `1.4357` vs `1.10` limit, while isolated stages are
-//! `<= 1.0285` and live MP4/image requests answer correctly). 2× RTX TP2, remaining 4-bit KV
-//! combinations, and Stage B dense INT8 decode + fast `i8` KV (`#1085`) remain pending live
-//! hardware qualification.
 use super::{
     backend::{DraftState, Glimmer, Media},
     engine::{view, Engine, Kv, Rank},
@@ -181,9 +173,10 @@ pub struct GoldenArgs {
     /// `kv_records` on CPU without CUDA.
     #[arg(long)]
     pub check_headers: bool,
-    /// Batch/chunk width(s) `N >= 2` to compare byte-for-byte against serial `N=1` on both logits
-    /// and committed KV state. Refuses `N=1` (`N=1` is the serial reference arm). Defaults to
-    /// `[min(max_batch, compare_rows)]`.
+    /// Batch/chunk width(s) to compare byte-for-byte against serial `N=1` on both logits and
+    /// committed KV state. Requires `N >= 2` for eager-only comparisons, and also allows `N = 1`
+    /// when `--check-decode-graphs true` to verify rung 1 (`DecodeGraph(N=1)` vs eager `N=1`).
+    /// Defaults to `[min(max_batch, compare_rows)]`.
     #[arg(long = "batch-widths", value_delimiter = ',')]
     pub batch_widths: Vec<usize>,
     /// Execution route(s) to compare against `N=1`: `prefill`, `decode`, `packed`, `both`, or `all`.
@@ -211,9 +204,21 @@ pub struct GoldenArgs {
     pub check_packed_prefill: bool,
     /// Optional prefix-restore check boundary `P`: capture at `P`, fork/restore into a fresh slot
     /// (zeroing only private forked pages before `copy_rows`), assert byte-identical KV state at `P`,
-    /// and compare continuation logits + final KV bytes against both warm source and cold `N=1`.
+    /// and compare continuation logits + final KV bytes against the warm prefilled source (always
+    /// 0-bit byte-identical) and cold `N=1` (0-bit exact when `P <= 1024` or `prefix_len >= P`;
+    /// split-KV rounding metrics past 1,024 keys).
     #[arg(long)]
     pub prefix_check_at: Option<usize>,
+    /// Also verify concurrent multi-sequence batched decode/verify steps (3 sequences across
+    /// distinct slots/pages hitting multiple bucket rungs, eager and graphed) bitwise against
+    /// isolated single-sequence `N=1` for both logits and committed KV bytes.
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    pub check_multi_seq: bool,
+    /// Also measure single-split `Cycle::Prefill` against token-by-token split-KV `DecodeEager(N=1)`
+    /// via `RowMetrics` (KL, top-1 agreement, NLL, max_abs) to confirm differences past 1,024 keys
+    /// are normal split-KV reduction rounding while rows `< 1024` stay 0-bit exact.
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    pub check_prefill_rounding: bool,
     /// Compute NLL / KL / top-1 metrics when `--golden` provides reference logits or a fidelity set.
     #[arg(long)]
     pub nll: bool,
@@ -269,6 +274,14 @@ impl GoldenArgs {
         }
     }
 
+    fn min_batch_width(&self) -> usize {
+        if self.check_decode_graphs {
+            1
+        } else {
+            2
+        }
+    }
+
     fn validate_common(&self) -> Result<(Vec<i32>, usize, usize, MuseKvFormats)> {
         ensure!(
             self.device >= 0
@@ -292,6 +305,7 @@ impl GoldenArgs {
         );
         admission::resolve_buckets(
             self.decode_graph_buckets.into(),
+            devices.len(),
             self.check_decode_graphs,
             width as u32,
         )?;
@@ -307,18 +321,25 @@ impl GoldenArgs {
                 "muse-glimmer-golden packed prefill requires --decode-rows >= 2 and --prefill-rows >= 2"
             );
         }
+        if self.check_multi_seq {
+            ensure!(
+                width >= 4,
+                "muse-glimmer-golden --check-multi-seq requires --decode-rows >= 4"
+            );
+        }
         let formats = self.kv_formats()?;
         let max_batch = self.max_batch_width(width);
+        let min_batch = self.min_batch_width();
         for &n in &self.batch_widths {
             ensure!(
-                (2..=max_batch).contains(&n),
-                "muse-glimmer-golden --batch-widths entry {n} must be in 2..={max_batch} (N=1 is the serial reference arm)"
+                (min_batch..=max_batch).contains(&n),
+                "muse-glimmer-golden --batch-widths entry {n} must be in {min_batch}..={max_batch} (N=1 requires --check-decode-graphs true)"
             );
         }
         if self.batch_widths.is_empty() && self.needs_batch_widths() {
             ensure!(
-                max_batch >= 2,
-                "muse-glimmer-golden needs batch capacity >= 2 to compare N=1 against N (got {max_batch})"
+                max_batch >= min_batch,
+                "muse-glimmer-golden needs batch capacity >= {min_batch} (got {max_batch})"
             );
         }
         Ok((devices, width, prefill, formats))
@@ -566,6 +587,7 @@ fn resolved_batch_widths(
     compare_rows: usize,
     max_batch: usize,
     required: bool,
+    allow_width_one: bool,
 ) -> Result<Vec<usize>> {
     ensure!(
         compare_rows > 0,
@@ -574,19 +596,20 @@ fn resolved_batch_widths(
     if !required && requested.is_empty() {
         return Ok(Vec::new());
     }
+    let min_batch = if allow_width_one { 1 } else { 2 };
     if requested.is_empty() {
         let default_n = max_batch.min(compare_rows);
         ensure!(
-            default_n >= 2,
-            "muse-glimmer-golden needs compare_rows >= 2 and batch capacity >= 2 to compare N=1 against N (got compare_rows={compare_rows}, max_batch={max_batch})"
+            default_n >= min_batch,
+            "muse-glimmer-golden needs compare_rows >= {min_batch} and batch capacity >= {min_batch} (got compare_rows={compare_rows}, max_batch={max_batch})"
         );
         return Ok(vec![default_n]);
     }
     let mut out = Vec::with_capacity(requested.len());
     for &n in requested {
         ensure!(
-            (2..=max_batch).contains(&n),
-            "muse-glimmer-golden batch width {n} must be in 2..={max_batch} (N=1 is the serial reference arm)"
+            (min_batch..=max_batch).contains(&n),
+            "muse-glimmer-golden batch width {n} must be in {min_batch}..={max_batch} (N=1 requires --check-decode-graphs true)"
         );
         if !out.contains(&n) {
             out.push(n);
@@ -729,7 +752,7 @@ fn plan_compare_arms(
                 width: n,
             });
         }
-        if route.includes_decode() {
+        if route.includes_decode() && n >= 2 {
             arms.push(CompareArm {
                 route_name: "decode",
                 mode: ExecMode::DecodeEager,
@@ -767,6 +790,96 @@ fn plan_compare_arms(
         });
     }
     arms
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MultiSeqPlan {
+    starts: [usize; 3],
+    steps: Vec<[usize; 3]>,
+}
+
+impl MultiSeqPlan {
+    fn totals(&self) -> [usize; 3] {
+        let mut t = [0usize; 3];
+        for s in &self.steps {
+            for i in 0..3 {
+                t[i] += s[i];
+            }
+        }
+        t
+    }
+}
+
+/// Plan a concurrent 3-sequence decode/verify workload hitting multiple bucket
+/// rungs (`4`, padded `6 -> 8`, `16`, and `48` when capacity & token budget allow)
+/// at distinct context offsets (including past the 2,048-token SWA wrap when
+/// `total_tokens >= 2160`) while respecting the single-open-page BMS limit.
+fn plan_multi_seq_steps(total_tokens: usize, decode_width: usize, bms: bool) -> Result<MultiSeqPlan> {
+    ensure!(
+        decode_width >= 4 && total_tokens >= 16,
+        "muse-glimmer-golden --check-multi-seq requires decode_width >= 4 and >= 16 tokens (got width={decode_width}, tokens={total_tokens})"
+    );
+    let starts = if total_tokens >= 2160 {
+        [2048usize, 128, 16]
+    } else if total_tokens >= 200 {
+        [64, 16, 0]
+    } else {
+        [0, total_tokens / 4, total_tokens / 2]
+    };
+    let mut pos = starts;
+    let desired: &[[usize; 3]] = &[
+        [1, 1, 2],    // 4 rows -> rung 4
+        [1, 2, 3],    // 6 rows -> rung 8 (2 padded rows)
+        [4, 5, 7],    // 16 rows -> rung 16
+        [16, 16, 16], // 48 rows -> rung 48
+    ];
+    let mut steps = Vec::new();
+    for &want in desired {
+        let total_want: usize = want.iter().sum();
+        if total_want > decode_width {
+            continue;
+        }
+        let mut step = [0usize; 3];
+        let mut ok = true;
+        for i in 0..3 {
+            let rem = total_tokens.saturating_sub(pos[i]);
+            let page_cap = if bms {
+                (PAGE_ROWS as usize) - (pos[i] % PAGE_ROWS as usize)
+            } else {
+                rem
+            };
+            let take = want[i].min(rem).min(page_cap);
+            if take == 0 {
+                ok = false;
+                break;
+            }
+            step[i] = take;
+        }
+        if !ok {
+            continue;
+        }
+        let sum: usize = step.iter().sum();
+        if sum > decode_width {
+            continue;
+        }
+        for i in 0..3 {
+            pos[i] += step[i];
+        }
+        steps.push(step);
+    }
+    ensure!(
+        !steps.is_empty(),
+        "muse-glimmer-golden --check-multi-seq could not schedule any legal multi-sequence step"
+    );
+    Ok(MultiSeqPlan { starts, steps })
+}
+
+/// Whether `--prefix-check-at at` is expected to match cold `DecodeEager(N=1)`
+/// bit-for-bit: true up to 1,024 keys (where `Cycle::Prefill` `max_splits=1` and
+/// `DecodeEager` `1,024`-key split-KV execute the exact same single split) or
+/// when `prefix_len >= at` (both arms share the exact same prefix prefill).
+fn prefix_restore_expects_cold_exact(at: usize, prefix_len: usize) -> bool {
+    at <= 1024 || prefix_len >= at
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1250,6 +1363,7 @@ pub fn check_headers(args: &GoldenArgs) -> Result<CheckHeadersSummary> {
             compare_rows,
             args.max_batch_width(width),
             args.needs_batch_widths(),
+            args.check_decode_graphs,
         )?;
         if args.runs_packed() {
             packed_inputs(args, cfg, &loaded.tokens, kv.ring.rows as usize)?;
@@ -1403,6 +1517,41 @@ fn read_region(
     let d = stream.device;
     // SAFETY: `copy_d2h` is stream-ordered on the rank's producing stream and `dst` matches `buf.bytes`.
     d.run(|| unsafe { d.library.copy_d2h(dst, buf, stream.raw) })
+}
+
+fn hash_kv_slot(
+    handles: &[(Rc<Stream<'_>>, Rc<Kv<'_>>)],
+    cfg: &Config,
+    slot: usize,
+    pages: &[u32],
+    len: usize,
+) -> Result<(String, String, String)> {
+    let mut full_hash = Sha256::new();
+    let mut sliding_hash = Sha256::new();
+    let mut staging_hash = Sha256::new();
+    let mut buf = Vec::new();
+    for (stream, kv) in handles {
+        let regions = kv_regions_for_sequence(cfg, &kv.layout, slot, pages, len)?;
+        for region in regions {
+            read_region(stream, kv, region, &mut buf)?;
+            match region.kind {
+                KvRegionKind::FullSealedPage { .. } | KvRegionKind::FullTailRows { .. } => {
+                    full_hash.update(&buf);
+                }
+                KvRegionKind::SlidingRingRun { .. } => {
+                    sliding_hash.update(&buf);
+                }
+                KvRegionKind::BmsOpenPageStaging { .. } => {
+                    staging_hash.update(&buf);
+                }
+            }
+        }
+    }
+    Ok((
+        format!("{:x}", full_hash.finalize()),
+        format!("{:x}", sliding_hash.finalize()),
+        format!("{:x}", staging_hash.finalize()),
+    ))
 }
 
 fn compare_kv_slots(
@@ -1638,13 +1787,17 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         .as_ref()
         .is_some_and(|v| v.fitq2().is_some());
     let cfg = Rc::new(checkpoint.config.clone());
+    let planned_bucketed = admission::resolve_buckets(
+        args.decode_graph_buckets.into(),
+        world,
+        args.check_decode_graphs,
+        width as u32,
+    )?;
     let policies = current_graph_policies(
         world,
         cfg.num_hidden_layers,
         args.check_decode_graphs,
-        matches!(args.decode_graph_buckets, DecodeGraphBuckets::On)
-            || (matches!(args.decode_graph_buckets, DecodeGraphBuckets::Auto)
-                && live_rows::QUALIFIED),
+        planned_bucketed,
         width,
         is_fitq,
     )?;
@@ -1668,6 +1821,7 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         compare_rows,
         args.max_batch_width(width),
         args.needs_batch_widths(),
+        args.check_decode_graphs,
     )?;
     let kv_layout = KvLayout::new(&cfg, world, formats, width as u64)?;
     let (packed_plan, peer) = if args.runs_packed() {
@@ -1734,12 +1888,8 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let attn_filter = AttentionProgramFilter::for_rank(
-        world,
-        formats,
-        kv_layout.ring.rows,
-        args.check_decode_graphs && args.decode_graph_buckets != DecodeGraphBuckets::Off,
-    )?;
+    let attn_filter =
+        AttentionProgramFilter::for_rank(world, formats, kv_layout.ring.rows, planned_bucketed)?;
     let mut projections = Vec::with_capacity(world);
     for (rank, d) in devices.iter().enumerate() {
         let proj = d.run(|| {
@@ -1767,7 +1917,7 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
     }
 
     let seq_pages = total_tokens.div_ceil(PAGE_ROWS as usize);
-    let slots = if peer.is_some() {
+    let slots = if peer.is_some() || args.check_multi_seq {
         4
     } else if args.prefix_check_at.is_some() || packed_plan.is_some() {
         3
@@ -1786,9 +1936,7 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let live_buckets = (args.check_decode_graphs
-        && args.decode_graph_buckets != DecodeGraphBuckets::Off)
-        .then(|| admission::decode_graph_rungs(width, true));
+    let live_buckets = planned_bucketed.then(|| admission::decode_graph_rungs(width, true));
     let mut ranks = Vec::with_capacity(world);
     let mut bf16_edges = Vec::new();
     let mut dense_edges = Vec::new();
@@ -1845,6 +1993,7 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         DecodeGraphState::effective(args.check_decode_graphs, policies.iter().copied());
     let bucketed = live_rows::resolve(
         args.decode_graph_buckets,
+        world,
         live_rows::QUALIFIED,
         graph_state,
         width,
@@ -2513,6 +2662,8 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
             let mut res_src_diffs = 0usize;
             let mut res_cold_diffs = 0usize;
             let mut cold_n1_checked_rows = 0usize;
+            let mut res_cold_metrics = RowMetrics::default();
+            let mut res_cold_max_abs = 0.0f32;
             let mut res_overall = Sha256::new();
             step_sequence(
                 &backend,
@@ -2534,6 +2685,17 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
                         if h != n1_row_hashes[cold_idx] {
                             res_cold_diffs += 1;
                         }
+                        if let Some(exact) = &n1_exact {
+                            let base = &exact[cold_idx * vocab..(cold_idx + 1) * vocab];
+                            for (&a, &b) in base.iter().zip(row) {
+                                res_cold_max_abs = res_cold_max_abs.max((a - b).abs());
+                            }
+                            res_cold_metrics.push(
+                                row,
+                                Some(base),
+                                tokens.get(at + rel + 1).copied(),
+                            )?;
+                        }
                     }
                     Ok(())
                 },
@@ -2547,7 +2709,8 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
                 &restored.pages,
                 total_tokens,
             )?;
-            let end_kv_cold = if args.check_kv {
+            let expect_cold_exact = prefix_restore_expects_cold_exact(at, args.prefix_len);
+            let end_kv_cold = if args.check_kv && expect_cold_exact {
                 Some(compare_kv_slots(
                     &kv_handles,
                     &cfg,
@@ -2560,20 +2723,38 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
             } else {
                 None
             };
+            // Restored vs warm prefilled source is ALWAYS 0-bit byte-identical (state KV,
+            // continuation logits, and final KV) at every frontier including past SWA wrap (> 2112).
             ensure!(
-                cold_n1_checked_rows > 0
-                    && src_cold_diffs == 0
-                    && res_cold_diffs == 0
-                    && res_src_diffs == 0
-                    && end_kv_src.mismatch.is_none()
-                    && end_kv_cold.as_ref().is_none_or(|c| c.mismatch.is_none()),
-                "muse-glimmer-golden resume at {at}: continuation mismatch (cold_n1_checked={cold_n1_checked_rows}, src_vs_cold_diffs={src_cold_diffs}, res_vs_cold_diffs={res_cold_diffs}, res_vs_src_diffs={res_src_diffs}, kv_vs_src={:?}, kv_vs_cold={:?})",
+                res_src_diffs == 0 && end_kv_src.mismatch.is_none(),
+                "muse-glimmer-golden resume at {at}: restored differs from warm prefilled source (res_vs_src_diffs={res_src_diffs}, kv_vs_src={:?})",
                 end_kv_src.mismatch,
-                end_kv_cold.as_ref().and_then(|c| c.mismatch.as_deref()),
             );
+            if expect_cold_exact {
+                ensure!(
+                    cold_n1_checked_rows > 0
+                        && src_cold_diffs == 0
+                        && res_cold_diffs == 0
+                        && end_kv_cold.as_ref().is_none_or(|c| c.mismatch.is_none()),
+                    "muse-glimmer-golden resume at {at}: cold N=1 mismatch within single-split bound (cold_n1_checked={cold_n1_checked_rows}, src_vs_cold_diffs={src_cold_diffs}, res_vs_cold_diffs={res_cold_diffs}, kv_vs_cold={:?})",
+                    end_kv_cold.as_ref().and_then(|c| c.mismatch.as_deref()),
+                );
+            }
             let cont_digest = format!("{:x}", res_overall.finalize());
+            let cold_note = if expect_cold_exact {
+                format!("and cold N=1 ({cold_n1_checked_rows} rows 0-bit identical)")
+            } else if res_cold_metrics.rows > 0 {
+                let r = res_cold_metrics.rows as f64;
+                format!(
+                    "(past 1024 split-KV boundary vs cold N=1: diff_rows={res_cold_diffs}/{cold_n1_checked_rows}, mean_kl={:.6}, top1={:.2}%, max_abs={res_cold_max_abs:.4e})",
+                    res_cold_metrics.kl / r,
+                    res_cold_metrics.agree as f64 / r * 100.0,
+                )
+            } else {
+                format!("(past 1024 split-KV boundary vs cold N=1: diff_rows={res_cold_diffs}/{cold_n1_checked_rows})")
+            };
             println!(
-                "muse-glimmer-golden resume at {at} of {total_tokens} (copied_tail={copied_tail_rows}, chunk={cont_chunk}, cold_n1_rows={cold_n1_checked_rows}): state byte-identical, continuation logits and final KV byte-identical vs warm source and cold N=1 (digest={cont_digest})"
+                "muse-glimmer-golden resume at {at} of {total_tokens} (copied_tail={copied_tail_rows}, chunk={cont_chunk}): state, continuation logits, and final KV 0-bit byte-identical vs warm prefilled source {cold_note} (digest={cont_digest})"
             );
             prefix_summary = serde_json::json!({
                 "frontier": at,
@@ -2582,14 +2763,297 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
                 "copied_tail_rows": copied_tail_rows,
                 "continuation_rows": total_tokens - at,
                 "cold_n1_checked_rows": cold_n1_checked_rows,
+                "expect_cold_exact": expect_cold_exact,
                 "state_byte_identical": true,
                 "continuation_logits_byte_identical": true,
-                "cold_n1_logits_byte_identical": true,
-                "cold_n1_kv_byte_identical": end_kv_cold.as_ref().is_none_or(|c| c.mismatch.is_none()),
+                "final_kv_byte_identical_vs_source": true,
+                "cold_n1_logits_byte_identical": src_cold_diffs == 0 && res_cold_diffs == 0,
+                "cold_n1_kv_byte_identical": end_kv_cold.as_ref().map(|c| c.mismatch.is_none()),
+                "cold_n1_mean_kl": (res_cold_metrics.rows > 0).then(|| res_cold_metrics.kl / res_cold_metrics.rows as f64),
+                "cold_n1_top1": (res_cold_metrics.rows > 0).then(|| res_cold_metrics.agree as f64 / res_cold_metrics.rows as f64),
                 "continuation_digest": cont_digest,
             });
             pool.release(&restored.pages);
             pool.release(&source.pages);
+        }
+
+        // Optional concurrent multi-sequence decode/verify check across bucket rungs.
+        let mut multi_seq_summary = serde_json::Value::Null;
+        if args.check_multi_seq {
+            let bms = kv_layout.open_page.is_some();
+            let ms_plan = plan_multi_seq_steps(total_tokens, width, bms)?;
+            let totals = ms_plan.totals();
+            // 1. Collect isolated single-sequence `DecodeEager(N=1)` reference hashes + final KV hashes.
+            let mut ref_row_hashes: [Vec<[u8; 32]>; 3] = Default::default();
+            let mut ref_kv_hashes: [(String, String, String); 3] = Default::default();
+            let tmp_pages = pool.alloc(seq_pages)?;
+            for i in 0..3 {
+                zero_slot_kv(&kv_handles, &cfg, 1, &tmp_pages)?;
+                let mut iso = Placement {
+                    slot: 1,
+                    pages: tmp_pages.clone(),
+                    len: 0,
+                    media: None,
+                };
+                if ms_plan.starts[i] > 0 {
+                    prefill_silent(&backend, &mut iso, &tokens[..ms_plan.starts[i]], prefill, &pool)?;
+                }
+                let end = ms_plan.starts[i] + totals[i];
+                step_sequence(
+                    &backend,
+                    &mut iso,
+                    &tokens[ms_plan.starts[i]..end],
+                    ExecMode::DecodeEager,
+                    1,
+                    &pool,
+                    |_rel, row| {
+                        ref_row_hashes[i].push(row_sha256(row));
+                        Ok(())
+                    },
+                )?;
+                if args.check_kv {
+                    ref_kv_hashes[i] = hash_kv_slot(&kv_handles, &cfg, 1, &iso.pages, end)?;
+                }
+            }
+            pool.release(&tmp_pages);
+
+            // 2. Run concurrent 3-sequence batched steps in eager `score_device` and (when enabled)
+            //    graphed `verify_device` modes, asserting 0-bit identical logits and final KV bytes.
+            let p1_pages = pool.alloc(seq_pages)?;
+            let p2_pages = pool.alloc(seq_pages)?;
+            let p3_pages = pool.alloc(seq_pages)?;
+            let mut mode_reports = Vec::new();
+            let modes: &[(&str, bool)] = if args.check_decode_graphs {
+                &[("multi_seq_eager", false), ("multi_seq_graph", true)]
+            } else {
+                &[("multi_seq_eager", false)]
+            };
+            for &(label, graphed) in modes {
+                zero_slot_kv(&kv_handles, &cfg, 1, &p1_pages)?;
+                zero_slot_kv(&kv_handles, &cfg, 2, &p2_pages)?;
+                zero_slot_kv(&kv_handles, &cfg, 3, &p3_pages)?;
+                let mut p1 = Placement { slot: 1, pages: p1_pages.clone(), len: 0, media: None };
+                let mut p2 = Placement { slot: 2, pages: p2_pages.clone(), len: 0, media: None };
+                let mut p3 = Placement { slot: 3, pages: p3_pages.clone(), len: 0, media: None };
+                if ms_plan.starts[0] > 0 {
+                    prefill_silent(&backend, &mut p1, &tokens[..ms_plan.starts[0]], prefill, &pool)?;
+                }
+                if ms_plan.starts[1] > 0 {
+                    prefill_silent(&backend, &mut p2, &tokens[..ms_plan.starts[1]], prefill, &pool)?;
+                }
+                if ms_plan.starts[2] > 0 {
+                    prefill_silent(&backend, &mut p3, &tokens[..ms_plan.starts[2]], prefill, &pool)?;
+                }
+                let before_graphs = graphed.then(|| snapshot_decode_counters(&ids));
+                let mut offsets = [0usize; 3];
+                let mut touched_buckets = Vec::new();
+                for &step in &ms_plan.steps {
+                    let s0 = ms_plan.starts[0] + offsets[0];
+                    let s1 = ms_plan.starts[1] + offsets[1];
+                    let s2 = ms_plan.starts[2] + offsets[2];
+                    let t0 = &tokens[s0..s0 + step[0]];
+                    let t1 = &tokens[s1..s1 + step[1]];
+                    let t2 = &tokens[s2..s2 + step[2]];
+                    let total_rows = step[0] + step[1] + step[2];
+                    touched_buckets.push(backend.verify_bucket_rows(total_rows, false));
+                    let before_lens = [p1.len, p2.len, p3.len];
+                    let logits = {
+                        let mut batch = [(&mut p1, t0), (&mut p2, t1), (&mut p3, t2)];
+                        if graphed {
+                            backend.verify_device(&mut batch, false, &pool)?
+                        } else {
+                            backend.score_device(&mut batch, &pool)?
+                        }
+                        .context("missing multi-seq logits")?
+                    };
+                    if let Some(sealer) = backend.bms_sealer() {
+                        for (p, before_len) in [(&p1, before_lens[0]), (&p2, before_lens[1]), (&p3, before_lens[2])] {
+                            let seals = commit_seals(
+                                i32::try_from(p.slot)?,
+                                &p.pages,
+                                PAGE_ROWS as usize,
+                                before_len,
+                                p.len,
+                            )?;
+                            seal_commits(sealer, &seals)?;
+                        }
+                    }
+                    let host = logits.to_host(backend.library())?;
+                    ensure!(
+                        host.len() == total_rows * vocab,
+                        "{label}: unexpected logits len {} (expected {})",
+                        host.len(),
+                        total_rows * vocab
+                    );
+                    let mut row_base = 0usize;
+                    for i in 0..3 {
+                        for r in 0..step[i] {
+                            let row = &host[(row_base + r) * vocab..(row_base + r + 1) * vocab];
+                            ensure!(
+                                row.iter().all(|v| v.is_finite()),
+                                "{label}: non-finite logit for seq {i} row {}",
+                                offsets[i] + r
+                            );
+                            ensure!(
+                                row_sha256(row) == ref_row_hashes[i][offsets[i] + r],
+                                "{label}: multi-seq logit mismatch vs isolated N=1 on seq {i} step {step:?} rel_row {}",
+                                offsets[i] + r
+                            );
+                        }
+                        row_base += step[i];
+                        offsets[i] += step[i];
+                    }
+                }
+                if let Some(before) = before_graphs {
+                    backend.finish_and_observe()?;
+                    for &bucket in &touched_buckets {
+                        backend.require_decode_graph_bucket_resident(bucket)?;
+                    }
+                    let after = snapshot_decode_counters(&ids);
+                    let keys_per_step = backend.keys_per_step();
+                    let arm_label = if graphs_prewarmed {
+                        "decode_graph_replay"
+                    } else {
+                        "decode_graph_capture"
+                    };
+                    verify_graph_arm_deltas(
+                        arm_label,
+                        &before,
+                        &after,
+                        ms_plan.steps.len(),
+                        keys_per_step,
+                    )?;
+                }
+                if args.check_kv {
+                    for (i, p) in [(0, &p1), (1, &p2), (2, &p3)] {
+                        let actual = hash_kv_slot(&kv_handles, &cfg, p.slot, &p.pages, p.len)?;
+                        ensure!(
+                            actual == ref_kv_hashes[i],
+                            "{label}: multi-seq seq {i} KV mismatch vs isolated N=1 (expected {:?}, actual {:?})",
+                            ref_kv_hashes[i],
+                            actual
+                        );
+                    }
+                }
+                println!(
+                    "muse-glimmer-golden {label}: 3 concurrent seqs (starts={:?}, steps={:?}, buckets={touched_buckets:?}) logits + KV 0-bit byte-identical vs isolated N=1",
+                    ms_plan.starts, ms_plan.steps
+                );
+                mode_reports.push(serde_json::json!({
+                    "mode": label,
+                    "buckets": touched_buckets,
+                    "logits_byte_identical": true,
+                    "kv_byte_identical": args.check_kv,
+                }));
+            }
+            pool.release(&p1_pages);
+            pool.release(&p2_pages);
+            pool.release(&p3_pages);
+            multi_seq_summary = serde_json::json!({
+                "starts": ms_plan.starts,
+                "steps": ms_plan.steps,
+                "modes": mode_reports,
+            });
+        }
+
+        // Optional prefill-vs-decode split-KV rounding check past 1,024 tokens.
+        let mut prefill_rounding_summary = serde_json::Value::Null;
+        if args.check_prefill_rounding {
+            let exact = n1_exact.as_ref().context(
+                "muse-glimmer-golden --check-prefill-rounding requires compare_rows <= 512 (set --prefix-len appropriately)",
+            )?;
+            let pre_pages = pool.alloc(seq_pages)?;
+            zero_slot_kv(&kv_handles, &cfg, 1, &pre_pages)?;
+            let mut p_pre = Placement {
+                slot: 1,
+                pages: pre_pages.clone(),
+                len: 0,
+                media: None,
+            };
+            if args.prefix_len > 0 {
+                prefill_silent(&backend, &mut p_pre, &tokens[..args.prefix_len], prefill, &pool)?;
+            }
+            let mut pre_lt1024_diffs = 0usize;
+            let mut pre_ge1024_diffs = 0usize;
+            let mut pre_ge1024_rows = 0usize;
+            let mut max_abs = 0.0f32;
+            let mut metrics = RowMetrics::default();
+            let pre_chunk = compare_rows.min(prefill);
+            step_sequence(
+                &backend,
+                &mut p_pre,
+                &tokens[args.prefix_len..],
+                ExecMode::Prefill,
+                pre_chunk,
+                &pool,
+                |rel_row, row| {
+                    let pos = args.prefix_len + rel_row;
+                    let base = &exact[rel_row * vocab..(rel_row + 1) * vocab];
+                    let differs = row_sha256(row) != n1_row_hashes[rel_row];
+                    if pos < 1024 {
+                        if differs {
+                            pre_lt1024_diffs += 1;
+                        }
+                    } else {
+                        pre_ge1024_rows += 1;
+                        if differs {
+                            pre_ge1024_diffs += 1;
+                        }
+                        for (&a, &b) in base.iter().zip(row) {
+                            max_abs = max_abs.max((a - b).abs());
+                        }
+                        metrics.push(row, Some(base), tokens.get(pos + 1).copied())?;
+                    }
+                    Ok(())
+                },
+            )?;
+            pool.release(&pre_pages);
+            if fitq_prefill == fitq_prefill::Policy::Exact {
+                ensure!(
+                    pre_lt1024_diffs == 0,
+                    "muse-glimmer-golden --check-prefill-rounding: {pre_lt1024_diffs} rows below pos 1024 differed between prefill and decode"
+                );
+            }
+            let mean_kl = if metrics.rows > 0 {
+                metrics.kl / metrics.rows as f64
+            } else {
+                0.0
+            };
+            let top1 = if metrics.rows > 0 {
+                metrics.agree as f64 / metrics.rows as f64
+            } else {
+                1.0
+            };
+            let mean_nll = if metrics.scored > 0 {
+                metrics.nll / metrics.scored as f64
+            } else {
+                0.0
+            };
+            let ref_nll = if metrics.scored > 0 {
+                metrics.reference_nll / metrics.scored as f64
+            } else {
+                0.0
+            };
+            ensure!(
+                mean_kl < 0.005 && top1 >= 0.95,
+                "muse-glimmer-golden --check-prefill-rounding exceeded split-KV rounding bar: mean_kl={mean_kl:.6}, top1={:.2}%, max_abs={max_abs:.4e}",
+                top1 * 100.0
+            );
+            println!(
+                "muse-glimmer-golden prefill-vs-decode rounding (chunk={pre_chunk}): rows<1024_diffs={pre_lt1024_diffs}, rows>=1024={pre_ge1024_rows} (diff_rows={pre_ge1024_diffs}, mean_kl={mean_kl:.6}, top1={:.2}%, nll={mean_nll:.5} vs dec {ref_nll:.5}, max_abs={max_abs:.4e}) PASS",
+                top1 * 100.0,
+            );
+            prefill_rounding_summary = serde_json::json!({
+                "chunk": pre_chunk,
+                "rows_lt_1024_diffs": pre_lt1024_diffs,
+                "rows_ge_1024": pre_ge1024_rows,
+                "rows_ge_1024_diffs": pre_ge1024_diffs,
+                "mean_kl": mean_kl,
+                "top1": top1,
+                "mean_nll": mean_nll,
+                "decode_nll": ref_nll,
+                "max_abs": max_abs,
+            });
         }
         pool.release(&pages_n1);
 
@@ -2691,6 +3155,8 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
             "arms": arms_summary,
             "packed_prefill": packed_summary,
             "prefix_check": prefix_summary,
+            "multi_seq": multi_seq_summary,
+            "prefill_rounding": prefill_rounding_summary,
             "nll": nll_summary,
         });
         for dir in [args.save_logits.as_deref(), args.dump_dir.as_deref()]
@@ -2831,11 +3297,29 @@ mod tests {
         let bad_prefill_hi = parse(&["--snapshot", "/s", "--prefill-rows", "4097"])?;
         assert!(bad_prefill_hi.validate_common().is_err());
 
-        // N3: --batch-widths 1 compares N=1 against itself and must be refused cleanly.
+        // N3: --batch-widths 1 without --check-decode-graphs compares eager N=1 against itself
+        // and must be refused cleanly, while --check-decode-graphs true allows width 1 to verify
+        // bucket rung 1 (`DecodeGraph(N=1)` vs eager `N=1`).
         let bad_n1 = parse(&["--snapshot", "/s", "--batch-widths", "1"])?;
         assert!(bad_n1.validate_common().is_err());
         let bad_n1_mixed = parse(&["--snapshot", "/s", "--batch-widths", "1,17"])?;
         assert!(bad_n1_mixed.validate_common().is_err());
+        let ok_n1_graph = parse(&[
+            "--snapshot",
+            "/s",
+            "--route",
+            "decode",
+            "--check-decode-graphs",
+            "true",
+            "--batch-widths",
+            "1,4,16,48,64",
+            "--check-multi-seq",
+            "true",
+            "--check-prefill-rounding",
+            "true",
+        ])?;
+        assert!(ok_n1_graph.validate_common().is_ok());
+        assert!(ok_n1_graph.check_multi_seq && ok_n1_graph.check_prefill_rounding);
 
         // Decode/both routes cap --batch-widths at --decode-rows; prefill-only allows up to --prefill-rows.
         let bad_width = parse(&["--snapshot", "/s", "--decode-rows", "64", "--batch-widths", "65"])?;
@@ -2981,10 +3465,11 @@ mod tests {
         );
         assert_eq!(graph_arm_labels(false, false), &["decode_graph_replay"]);
 
-        // Bucketed non-prewarmed arms capture once per newly introduced bucket rung.
+        // Bucketed non-prewarmed arms capture once per newly introduced bucket rung,
+        // and width=1 schedules DecodeGraph(1) (rung 1) without duplicating DecodeEager(1).
         let bucketed_arms = plan_compare_arms(
             CompareRoute::Decode,
-            &[4, 17, 18],
+            &[1, 4, 16, 48, 17, 18],
             64,
             64,
             4096,
@@ -2992,18 +3477,31 @@ mod tests {
             false,
             true,
         );
+        let eager_widths: Vec<usize> = bucketed_arms
+            .iter()
+            .filter(|a| matches!(a.mode, ExecMode::DecodeEager))
+            .map(|a| a.width)
+            .collect();
+        assert_eq!(eager_widths, vec![4, 16, 48, 17, 18]);
         let graph_only: Vec<(&str, usize)> = bucketed_arms
             .iter()
             .filter(|a| matches!(a.mode, ExecMode::DecodeGraph))
             .map(|a| (a.route_name, a.width))
             .collect();
-        // width=4 -> bucket 4 (new); width=17 -> buckets 32 & 16 (tail 13 -> 16, new);
-        // width=18 -> buckets 32 & 16 (tail 10 -> 16, already resident!).
+        // width=1 -> rung 1 (new); width=4 -> rung 4 (new); width=16 -> rung 16 (new);
+        // width=48 -> rungs 48 & 16 (new); width=17 -> rungs 32 & 16 (32 new);
+        // width=18 -> rungs 32 & 16 (both already resident!).
         assert_eq!(
             graph_only,
             vec![
+                ("decode_graph_capture", 1),
+                ("decode_graph_replay", 1),
                 ("decode_graph_capture", 4),
                 ("decode_graph_replay", 4),
+                ("decode_graph_capture", 16),
+                ("decode_graph_replay", 16),
+                ("decode_graph_capture", 48),
+                ("decode_graph_replay", 48),
                 ("decode_graph_capture", 17),
                 ("decode_graph_replay", 17),
                 ("decode_graph_replay", 18),
@@ -3546,19 +4044,63 @@ mod tests {
     }
 
     #[test]
-    fn resolved_batch_widths_deduplicates_defaults_and_refuses_n1() -> Result<()> {
-        assert_eq!(resolved_batch_widths(&[], 128, 64, true)?, vec![64]);
-        assert_eq!(resolved_batch_widths(&[], 17, 64, true)?, vec![17]);
+    fn resolved_batch_widths_deduplicates_defaults_and_handles_n1_graph_arm() -> Result<()> {
+        assert_eq!(resolved_batch_widths(&[], 128, 64, true, false)?, vec![64]);
+        assert_eq!(resolved_batch_widths(&[], 17, 64, true, false)?, vec![17]);
         assert_eq!(
-            resolved_batch_widths(&[4, 17, 4, 64], 128, 64, true)?,
+            resolved_batch_widths(&[4, 17, 4, 64], 128, 64, true, false)?,
             vec![4, 17, 64]
         );
-        assert_eq!(resolved_batch_widths(&[], 17, 64, false)?, Vec::<usize>::new());
-        assert!(resolved_batch_widths(&[1], 128, 64, true).is_err());
-        assert!(resolved_batch_widths(&[], 1, 64, true).is_err());
-        assert!(resolved_batch_widths(&[], 128, 1, true).is_err());
-        assert!(resolved_batch_widths(&[65], 128, 64, true).is_err());
-        assert!(resolved_batch_widths(&[], 0, 64, true).is_err());
+        assert_eq!(
+            resolved_batch_widths(&[1, 4, 16, 48, 64], 128, 64, true, true)?,
+            vec![1, 4, 16, 48, 64]
+        );
+        assert_eq!(resolved_batch_widths(&[], 1, 64, true, true)?, vec![1]);
+        assert_eq!(
+            resolved_batch_widths(&[], 17, 64, false, false)?,
+            Vec::<usize>::new()
+        );
+        assert!(resolved_batch_widths(&[1], 128, 64, true, false).is_err());
+        assert!(resolved_batch_widths(&[], 1, 64, true, false).is_err());
+        assert!(resolved_batch_widths(&[], 128, 1, true, false).is_err());
+        assert!(resolved_batch_widths(&[65], 128, 64, true, false).is_err());
+        assert!(resolved_batch_widths(&[], 0, 64, true, false).is_err());
+
+        // Multi-sequence step planner hits rungs 4, 8 (padded), 16, and 48 and respects BMS open pages.
+        let long_non_bms = plan_multi_seq_steps(2250, 64, false)?;
+        assert_eq!(long_non_bms.starts, [2048, 128, 16]);
+        let row_sums: Vec<usize> = long_non_bms
+            .steps
+            .iter()
+            .map(|s| s.iter().sum::<usize>())
+            .collect();
+        assert_eq!(row_sums, vec![4, 6, 16, 48]);
+        let buckets: Vec<usize> = row_sums
+            .iter()
+            .map(|&r| live_rows::bucket_rows(r, 64, true))
+            .collect();
+        assert_eq!(buckets, vec![4, 8, 16, 48]);
+
+        let long_bms = plan_multi_seq_steps(2250, 64, true)?;
+        let mut pos = long_bms.starts;
+        for step in &long_bms.steps {
+            for i in 0..3 {
+                assert!(
+                    pos[i] % 64 + step[i] <= 64,
+                    "BMS multi-seq step crossed 64-token page boundary at pos={} step={}",
+                    pos[i],
+                    step[i]
+                );
+                pos[i] += step[i];
+            }
+        }
+
+        // Prefix restore cold-exact boundary matches 1,024-key split-KV split.
+        assert!(prefix_restore_expects_cold_exact(512, 0));
+        assert!(prefix_restore_expects_cold_exact(1024, 0));
+        assert!(!prefix_restore_expects_cold_exact(1025, 0));
+        assert!(!prefix_restore_expects_cold_exact(2112, 2040));
+        assert!(prefix_restore_expects_cold_exact(2112, 2112));
         Ok(())
     }
 }
