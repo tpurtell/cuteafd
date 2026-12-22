@@ -747,6 +747,8 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
 
     def capture(index, stage, native, buffers, workspace):
         """One stage's Hessians of a group, for an observer those it kept first; None once ``stop`` is set."""
+        if stop.is_set():
+            return None
         experts, parts = groups[index], spec.stages[stage]
         kept = {} if observer is None else observer.take(experts, stage)
         missing = [expert for expert in experts if expert not in kept]
@@ -754,15 +756,21 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
             raws = capture_stage(bank, missing, native, stage, parts, math=math, contract=contract,
                                  buffers=buffers, workspace=workspace, stop=stop)
         else:
-            raws = {expert: stored(math.name(expert, parts[0]), device) for expert in missing}
-        if raws is None:
+            raws = {}
+            for expert in missing:
+                if stop.is_set():
+                    return None
+                raws[expert] = stored(math.name(expert, parts[0]), device)
+        if raws is None or stop.is_set():
             return None
         if observer is not None:
             for expert, raw in raws.items():
+                if stop.is_set():
+                    return None
                 observer.seen(expert, stage, {part: math.name(expert, part) for part in parts}, native[expert], raw,
                               uses=bank.selection(expert)[2] if stored is None else receipts[expert]["natural_rows"],
                               last=stage == len(spec.stages) - 1)
-        return raws | kept
+        return None if stop.is_set() else raws | kept
 
     def fit(slot, index, lease):
         """A slot's capture thread. Each captured stage goes to the slot's encode thread, so the next

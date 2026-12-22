@@ -368,6 +368,12 @@ class CurveVariant:
             group = index["groups"][index["modules"][name]]
             natural = sum(group["slices"][t]["count"] for t in self.variant)
             effective = max(natural, self.store.contract.min_expert_rows)
-            identity = group["recovery"].get(self.variant, {}).get("identity_rows", 0)
-            yield dict(expert=expert, natural_rows=natural, augmented_rows=effective - natural - identity,
+            extra = group["recovery"].get(self.variant)
+            augmented = identity = 0
+            if extra is not None:
+                augmented = sum(chunk["shape"][0] for chunk in extra["chunks"])
+                identity = extra["identity_rows"]
+            if identity < 0 or natural + augmented + identity != effective:
+                raise journaling.JournalCorrupt("invalid curve recovery receipt")
+            yield dict(expert=expert, natural_rows=natural, augmented_rows=augmented,
                        identity_rows=identity, effective_rows=effective)

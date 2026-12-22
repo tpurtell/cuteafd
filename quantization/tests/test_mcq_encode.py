@@ -418,7 +418,7 @@ def routed_layer(*, tranches=None, selected=slice(None)):
 
 @torch.inference_mode()
 def test_panel_curve_matches_independent_expert_captures(tmp_path):
-    from mcq.curve import PanelCurve, CurveStore
+    from mcq.curve import PanelCurve, CurveStore, CurveVariant
     from mcq import journal as journaling
 
     lengths = dict(zip("ABCDE", (7, 63, 100, 20, 110)))
@@ -454,6 +454,9 @@ def test_panel_curve_matches_independent_expert_captures(tmp_path):
     for name in ("A", "AB", "ABC", "AD", "ABDE"):
         selected = torch.cat([indices[key] for key in name])
         direct, *_ = routed_layer(selected=selected)
+        offline = CurveVariant(store, name).receipts("layer-0", math, spec)
+        for actual, expected in zip(offline, direct.receipts(), strict=True):
+            assert actual == {key: expected[key] for key in actual}
         for stage, parts in enumerate(spec.stages):
             reference = encode.capture_stage(direct, list(weights), weights, stage, parts,
                                              math=math, contract=contract, buffers=buffers, workspace=None)
@@ -678,6 +681,24 @@ class Unstaged(Leases):
         while not cancel.is_set():
             time.sleep(0.005)
         return None
+
+
+def test_stop_during_offline_prediction_cancels_remaining_loads_and_observation():
+    _, math, tensors, spec, units = routed_layer()
+    stop, leases = threading.Event(), Leases(tensors)
+    loaded, seen, committed = [], [], []
+
+    def stored(name, device):
+        loaded.append(name)
+        stop.set()
+
+    observer = SimpleNamespace(take=lambda experts, stage: {}, seen=lambda *args, **kwargs: seen.append(args))
+    encode.fit_groups(None, spec, math, units, leases, codecs=(), workers=1, device="cpu", contract=None,
+                      reducer=None, commit=lambda index, results: committed.append(index), observer=observer,
+                      stored=stored, receipts=[dict(natural_rows=0)] * spec.count, stop=stop)
+    assert loaded == [math.name(0, "up")]
+    assert not seen and not committed
+    assert leases.taken == leases.released == [units[0].id]
 
 
 def test_a_stop_set_while_the_dispatcher_waits_for_an_unstaged_unit_ends_the_pass():

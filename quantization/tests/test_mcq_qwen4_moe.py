@@ -1198,7 +1198,7 @@ else:
         records = [dict(tranche=name, tokens=len(ids), input_ids=ids.tolist())
                    for name, ids in zip("AABCDE", prompts, strict=True)]
         source = sourcing.SnapshotSource(snapshot)
-        contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=64)
+        contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=16)
         options = dict(contract=contract, profile=profiles.profile("gb10"), device="cpu", workers=2)
         store = CurveStore(tmp_path / "curve")
         identity = dict(source=dict(source.identity(), config_sha256=hashlib.sha256(
@@ -1250,7 +1250,10 @@ else:
                 count = sum(len(ids) - int(unit == "mtp") for row, ids in zip(records, prompts)
                             if row["tranche"] in variant)
                 assert sum(row[0] for row in evidence["route_rows"]) == spec.top_k * count
-                assert all(sum(row) == max(64, row[0]) for row in evidence["route_rows"])
+                for natural, augmented, identity in evidence["route_rows"]:
+                    assert natural + augmented + identity == max(contract.min_expert_rows, natural)
+                    if natural >= contract.min_expert_rows:
+                        assert augmented == identity == 0
                 if mix:
                     assert set(decisions[m.name] for m in mix.layers[unit]) == set(widths)
                     assert sum(evidence["expert_uses"].values()) == spec.top_k * count
