@@ -32,7 +32,8 @@ def parse(records, family, case):
 @pytest.mark.parametrize("family", rings.CARDS)
 @pytest.mark.parametrize("case", rings.CASES)
 def test_real_controls_and_bounded_launch_matrix(tmp_path, family, case):
-    control, = [c for c in CONTROLS if c["name"] == family and c["rings"]["depth"] == rings.CASES[case][0]]
+    control, = [c for c in CONTROLS if c["name"] == family
+                and (c["rings"]["depth"], c["rings"]["slot_bytes"]) == rings.CASES[case]]
     records = envelopes(control)
     report = parse(records, family, case)
     assert len(report["mapped_bytes_by_rank"]) == control["world"]
@@ -101,6 +102,11 @@ def test_stage_through_wip_card_generation(tmp_path, family):
     argv = cards.smoke_command("cuteafd", rings.ROOT, job)
     generated, = json.loads(Path(argv[argv.index("--matrix") + 1]).read_text())["entries"]
     settings = generated["set"]
+    if family == rings.FP8:
+        assert generated["family"] == "qwen4_moe"
+        assert (settings["MODEL_ID"], settings["MODEL_REVISION"], settings["CORE_VIEW"]) == rings.PINS[family]
+        assert settings["SPECULATOR"] == "off" and settings["RTX_EXPERT_LAYERS"] == "0"
+        assert settings["PREFILL_ROWS"] == "2752"
     _, world, port, _, _ = rings.CARDS[family]
     assert generated["run_args"] == ["--wip", "codex-slot"]
     assert settings["SPARK_COUNT"] == str(world)
@@ -228,3 +234,35 @@ def test_native_ring_dimensions_and_budget(tmp_path):
         worker.write_text(original.replace(field, field + "0"))
         with pytest.raises(ValueError, match=message):
             rings.native_rings(tmp_path, entry, control["links"])
+
+
+def test_fp8_wide_override_and_identity(tmp_path):
+    fp8 = rings.FP8
+    control, = [c for c in CONTROLS if c["name"] == fp8 and c["rings"]["slot_bytes"] == 33554432]
+    records = envelopes(control)
+    assert parse(records, fp8, "wide")["mapped_bytes_by_rank"] == {0: 201326592}
+    plan = rings.stage(tmp_path / "wide", fp8, "wide", "rings859", "codex-rings859-fp8")
+    assert plan["env"] == {"CUTEAFD_VERBS_HOST_RING_DEPTH": "3", "CUTEAFD_VERBS_HOST_RING_SLOT_BYTES": "33554432"}
+    with pytest.raises(ValueError, match="wrong case"):
+        rings.stage(tmp_path / "wrong", "qwen4_moe", "wide", "rings859", "codex-rings859-fp8")
+    with pytest.raises(ValueError, match="ring settings"):
+        parse(records, fp8, "large")
+    for profile, other in ((fp8, "qwen4_moe"), ("qwen4_moe", fp8)):
+        default, = [c for c in CONTROLS if c["name"] == profile and c["rings"]["depth"] == 8]
+        with pytest.raises(ValueError, match="checkpoint"):
+            parse(envelopes(default), other, "default")
+
+
+@pytest.mark.parametrize("key,value,error", [
+    ("rank", 1, "outside card"), ("world", 2, "world"),
+    ("ingress", "fp8_k32", "ingress"), ("capacity", 2048, "endpoint rows"),
+    ("mapped_ring_bytes", 100663296, "mapped budget"),
+])
+def test_fp8_requires_combined_bf16_link(key, value, error):
+    control, = [c for c in CONTROLS if c["name"] == rings.FP8 and c["rings"]["slot_bytes"] == 33554432]
+    records = envelopes(control)
+    admission = records[0]["admission"]
+    target = admission["endpoints"][0] if key in ("ingress", "capacity") else admission
+    target[key] = value
+    with pytest.raises(ValueError, match=error):
+        parse(records, rings.FP8, "wide")
