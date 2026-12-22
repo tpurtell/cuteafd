@@ -1125,6 +1125,8 @@ impl Qwen4Fitq2Topology {
                  set the routed part to exact",
                 fitq_decode::KEY
             );
+            // Either part: the dense kernel quantizes activations per (row, K128) like the routed one, and INT8
+            // prefill of the core has the same condition. A checkpoint that declares no block size has 128.
             catalog.a8_block.require_a8().with_context(|| {
                 format!("Qwen4 MoE FITQ 2.0 {}={request} refused; use exact", fitq_decode::KEY)
             })?;
@@ -1916,8 +1918,15 @@ fn load_installed_manifests(
             let path = layout_root.join(programs.export(cap)).join("v41_exl3.json");
             let raw = fs::read(&path)
                 .with_context(|| format!("missing installed EXL3 manifest {}", path.display()))?;
-            serde_json::from_slice(&raw)
-                .with_context(|| format!("parse installed EXL3 manifest {}", path.display()))
+            let manifest = serde_json::from_slice(&raw)
+                .with_context(|| format!("parse installed EXL3 manifest {}", path.display()))?;
+            if programs.a8_decode(cap) {
+                programs.check_export(cap, &manifest)
+            } else {
+                fitq_decode::check_capacity(cap, &manifest)
+            }
+            .with_context(|| path.display().to_string())?;
+            Ok(manifest)
         })
         .collect()
 }
@@ -5424,6 +5433,16 @@ print(json.dumps([(marker, pair, tags[pair]) for marker, pair in uniform.items()
             assert!(verify(&int8).is_err(), "{dir} {key}");
             fs::write(&path, original)?;
         }
+        // The memory table reads the files itself: a file of another capacity is never priced under a name.
+        for (dir, other) in [("m16-a8-decode", "m1-a8-decode"), ("m1024", "m256")] {
+            let path = package.join(dir).join("v41_exl3.json");
+            let original = fs::read(&path)?;
+            fs::copy(package.join(other).join("v41_exl3.json"), &path)?;
+            let table = Qwen4Fitq2MemoryTable::build(&catalog, &int8, None, Request::Exact, Some(&manifest), SparkReplyFormat::Bf16);
+            let error = format!("{:#}", table.expect_err(dir));
+            assert!(error.contains(dir) && error.contains("capacity"), "{error}");
+            fs::write(&path, original)?;
+        }
         verify(&int8)?;
         fs::remove_dir_all(package.join("m64-a8-decode"))?;
         assert!(format!("{:#}", verify(&int8).unwrap_err()).contains("m64-a8-decode"));
@@ -5431,6 +5450,26 @@ print(json.dumps([(marker, pair, tags[pair]) for marker, pair in uniform.items()
         let sparks = Qwen4Fitq2Topology::new(1, 2, 0, 40, 2752, 3, 64, MountMode::DirectMount)?;
         assert!(sparks.clone().with_decode(&catalog, request("int8")?).unwrap_err().to_string().contains("Sparks"));
         sparks.with_decode(&catalog, request("core:int8")?)?;
+        Ok(())
+    }
+
+    /// The dense INT8 kernel quantizes activations per (row, K128) like the routed ones, so `a8_block_size` covers both
+    /// parts, for decode as for prefill. A checkpoint that declares nothing has the default of 128.
+    #[test]
+    fn int8_decode_of_either_part_needs_activation_blocks_of_128() -> Result<()> {
+        for (declared, admitted) in [(None, true), (Some(Some(128)), true), (Some(None), false), (Some(Some(64)), false)] {
+            let dir = tempfile::tempdir()?;
+            let mut spec = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);
+            spec.a8_block_size = declared;
+            write_qwen4_fitq2_snapshot(dir.path(), &spec)?;
+            let catalog = Qwen4Fitq2Catalog::open(&CheckpointView::select(dir.path(), CoreView::Original)?)?;
+            for part in ["core:int8", "rtx:int8", "int8"] {
+                let asked = Qwen4Fitq2Topology::new(1, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?
+                    .with_decode(&catalog, part.parse().map_err(anyhow::Error::msg)?);
+                assert_eq!(asked.is_ok(), admitted, "{part} with a8_block_size {declared:?}");
+                if let Err(error) = asked { assert!(format!("{error:#}").contains("a8_block_size=128"), "{error:#}"); }
+            }
+        }
         Ok(())
     }
 

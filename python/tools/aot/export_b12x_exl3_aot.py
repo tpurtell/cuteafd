@@ -21,7 +21,7 @@ import re
 
 import _pinned_sparkinfer
 from _fitq_aot import (
-    FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_PAIRS, FITQ_K4_PAIR, FITQ_Q_BITS, FITQ_Q_CODES, validate_srow,
+    FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_PAIRS, FITQ_A8_DECODE_SROW_BYTES, FITQ_K4_PAIR, FITQ_Q_BITS, FITQ_Q_CODES, validate_srow,
 )
 
 # MUL1 half-rate K=2.5 (#887): width key 25 (10 x 2.5 bpw, KA=2, MASK=0xAAAA), decoded beside K=3
@@ -549,13 +549,15 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         import _sparkinfer_capabilities as caps
     if a8_decode:
         if (activations != "a8" or codebook != "fitq" or tuple(bits) not in FITQ_A8_DECODE_PAIRS
+                or fitq_srow_bytes != FITQ_A8_DECODE_SROW_BYTES or output_dtype != "fp32"
                 or capacity not in FITQ_A8_DECODE_CAPACITIES or routing != "packed" or route_block != 8
                 or any((warp_specialized, token_major_rotation, wire_input, compact_weights, row_addresses,
                         shared_fc1_rotation, broadcast_suh, live_sum, live_core))
                 or blocks_per_sm is not None or decode_schedule is not None):
-            raise ValueError(f"EXL3 INT8 decode requires a FITQ pair without fq5, capacities "
-                             f"{FITQ_A8_DECODE_CAPACITIES} and packed cooperative routes of 8 rows, got tiers "
-                             f"{tuple(bits)} at capacity {capacity}")
+            raise ValueError(f"EXL3 INT8 decode requires a FITQ pair without fq5, {FITQ_A8_DECODE_SROW_BYTES}-byte "
+                             f"row scales, FP32 output, capacities {FITQ_A8_DECODE_CAPACITIES} and packed cooperative "
+                             f"routes of 8 rows, got tiers {tuple(bits)} at capacity {capacity}, row scales of "
+                             f"{fitq_srow_bytes} bytes and {output_dtype} output")
         caps.require_routed_fitq_a8_decode()
     elif activations == "a8":
         if codebook not in ("fitq", "mul1") or not warp_specialized or routing == "direct" or wire_input:

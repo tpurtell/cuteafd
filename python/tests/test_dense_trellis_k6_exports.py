@@ -1,5 +1,6 @@
 """CPU-only contracts for Kimi/GLM core shapes and shared ABI exports."""
 import ast
+import importlib.util
 import json
 import os
 import re
@@ -675,6 +676,32 @@ def test_glmf_fitq_a8_prefill_programs_follow_the_pinned_tree(monkeypatch):
         assert by_name[stem + "_a8"][1:3] == ("trellis_linear_fitq_h128_a8", params)
     names = [p[0] for p in programs if p[0].endswith("_a8")]
     assert len(names) == len(set(names)) == 2 * 18
+
+
+def test_int8_decode_exports_need_the_row_scales_and_replies_the_engine_runs(monkeypatch, capsys):
+    tools = Path(__file__).resolve().parents[1] / "tools"
+    for folder in ("aot", "lib"):
+        monkeypatch.syspath_prepend(str(tools / folder))
+
+    def load(name):
+        spec = importlib.util.spec_from_file_location(f"int8_decode_{name}", tools / f"aot/{name}.py")
+        module = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, spec.name, module)
+        spec.loader.exec_module(module)
+        return module
+
+    dense, routed = load("export_b12x_dsv4_aot"), load("export_b12x_exl3_aot")
+    common = ["--output-dir", "/unused", "--fitq-a8-decode"]
+    assert dense.parse_args([*common, "--fitq-srow-bytes", "4"]).fitq_a8_decode
+    for scales in ([], ["--fitq-srow-bytes", "2"]):
+        with pytest.raises(SystemExit):
+            dense.parse_args([*common, *scales])
+        assert "--fitq-a8-decode requires --fitq-srow-bytes 4" in capsys.readouterr().err
+    options = dict(codebook="fitq", activations="a8", a8_decode=True, output_dtype="fp32", fitq_srow_bytes=4)
+    for change in (dict(fitq_srow_bytes=2), dict(output_dtype="bf16"), dict(capacity=80), dict(bits=(4, 1035))):
+        asked = {**dict(capacity=16, bits=(10325, 10235)), **options, **change}
+        with pytest.raises(ValueError, match="EXL3 INT8 decode requires"):
+            routed.export(Path("/unused"), 512, 256, routing="packed", **asked)
 
 
 def test_fitq_int8_decode_only_adds_one_core_per_fitq_projection(monkeypatch):

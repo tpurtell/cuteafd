@@ -148,6 +148,11 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                 self.assertTrue(all('--geometry qwen4moe' in line and '--bits 10325 10235' in line for line in asked))
                 self.assertEqual({name for name, text in stamps.items() if '|fitq-a8-decode' in text},
                                  {'exl3_qwen4moe_kq3k2p5q2k3p5_fitq_config.stamp'} if arch == '120' else set())
+        for srow, configures in ((2, False), (4, True)):
+            result, _ = self.configure('-DCUTEAFD_FITQ_A8_DECODE=ON', f'-DCUTEAFD_FITQ_SROW_BYTES={srow}')
+            self.assertEqual(result.returncode == 0, configures, result.stderr)
+            if not configures:
+                self.assertIn('CUTEAFD_FITQ_A8_DECODE needs CUTEAFD_FITQ_SROW_BYTES=4', result.stderr)
 
     def test_default_keeps_disjoint_export(self):
         for architecture in ('120', '121'):

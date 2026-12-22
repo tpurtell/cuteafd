@@ -4788,6 +4788,8 @@ def parse_args(argv=None):
     if args.context_split_only:
         args.context_split = "only"
     args.context_split_only = args.context_split == "only"
+    if args.fitq_a8_decode and args.fitq_srow_bytes != 4:
+        parser.error("--fitq-a8-decode requires --fitq-srow-bytes 4: only FITQ 2.0 checkpoints decode in INT8")
     return args
 
 

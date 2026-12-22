@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import shutil
 import sys
 
 import numpy as np
@@ -81,8 +82,16 @@ def rows_of(generator, k: int, scale: float) -> torch.Tensor:
     return x
 
 
-def prepare(checkpoint: Checkpoint, out: Path, dense, routed) -> None:
+def fresh(out: Path) -> None:
+    """An empty case folder: files of an earlier run, engine outputs above all, must not be compared."""
+    if out.exists() and any(out.iterdir()) and not (out / "case.json").is_file():
+        raise SystemExit(f"{out} is not a case folder; choose another")
+    shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
+
+
+def prepare(checkpoint: Checkpoint, out: Path, dense, routed) -> None:
+    fresh(out)
     generator = torch.Generator().manual_seed(1057)
     for k in sorted({checkpoint.modules[f"model.language_model.layers.{layer}.{STEMS[name]}.weight"]["shape"][1]
                      for layer, name in dense}):

@@ -264,7 +264,7 @@ class PackageProfileTests(unittest.TestCase):
                 meta.update(activations='a8', a8_form='fc2_rows')
             elif options.get('a8_decode'):
                 self.assertFalse(options.get('warp_specialized') or 'route_block' in options)
-                meta.update(activations='a8', a8_decode=True)
+                meta.update(activations='a8', a8_decode=True, decode_capacity=True)
             elif options.get('activations') == 'a8':
                 self.assertEqual((options.get('codebook'), options.get('warp_specialized')), ('fitq', True))
                 meta['activations'] = 'a8'
@@ -2411,7 +2411,8 @@ class PackageProfileTests(unittest.TestCase):
                 path = out / directory / 'v41_exl3.json'
                 original = json.loads(path.read_text())
                 for change in ({'a8_decode': False}, {'activations': 'a16'}, {'warp_specialized': True}, {'capacity': 80},
-                               {'output_dtype': 'bf16'}, {'direct': True}, {'route_block': 64}, {'a8_decode': None}):
+                               {'output_dtype': 'bf16'}, {'direct': True}, {'route_block': 64}, {'a8_decode': None},
+                               {'decode_capacity': False}):
                     path.write_text(json.dumps({**original, **change}))
                     signed = json.loads(json.dumps(manifest))
                     next(v for v in signed['variants'] if v['directory'] == directory).update(change)
@@ -2419,6 +2420,26 @@ class PackageProfileTests(unittest.TestCase):
                     (out / 'manifest.json').write_text(json.dumps(signed))
                     with self.assertRaises(ValueError, msg=str(change)):
                         package.verify(out)
+                path.write_text(json.dumps(original))
+                variant = next(v for v in manifest['variants'] if v['directory'] == directory)
+                self.assertTrue(package.a8_decode_contract(manifest, variant, original))
+                self.assertFalse(package.a8_decode_contract({**manifest, 'geometry': 'glmf'}, variant, original))
+                # Row scales of 2 bytes, consistent through the whole package, still have no engine.
+                manifest['fitq_srow_bytes'] = 2
+                for variant in manifest['variants']:
+                    path = out / variant['directory'] / 'v41_exl3.json'
+                    path.write_text(json.dumps({**json.loads(path.read_text()), 'fitq_srow_bytes': 2}))
+                    variant['fitq_srow_bytes'] = 2
+                    manifest['files'][str(path.relative_to(out))] = {'bytes': path.stat().st_size, 'sha256': package.digest(path)}
+                (out / 'manifest.json').write_text(json.dumps(manifest))
+                with self.assertRaisesRegex(ValueError, 'INT8 decode contract'):
+                    package.verify(out)
+        # 2-byte row scales and a geometry whose engine has no INT8 decode are refused before any export.
+        for geometry, srow in (('qwen4moe', 2), ('glmf', 4)):
+            with self.subTest(refused=(geometry, srow)), tempfile.TemporaryDirectory() as root:
+                with self.assertRaisesRegex(ValueError, '--fitq-a8-decode requires'):
+                    self.build_fixture(Path(root), 'coordinator', (10325, 10235), geometry=geometry, capacities=(1,),
+                                       codebook='fitq', fitq_srow_bytes=srow, fitq_a8_decode=True)
         # A code without an INT8 form, a Spark package and another codebook refuse the option.
         for role, bits, codebook in (('coordinator', (4, 1035), 'fitq'), ('spark', (10325, 10235), 'fitq'),
                                      ('coordinator', (3, 4), 'mul1')):

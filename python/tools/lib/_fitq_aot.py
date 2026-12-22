@@ -17,6 +17,9 @@ FITQ_Q_BITS = FITQ_NATIVE_PAIRS
 # The routed INT8 decode kernel (#1064): its row cap, and the exports that cover 1..64 rows. fq5's half-step
 # centre has no INT8 form.
 FITQ_A8_DECODE_CAPACITIES = (1, 16, 64)
+# What the engine runs: the geometries with INT8 decode, and FITQ 2.0's FP32 row scales.
+FITQ_A8_DECODE_GEOMETRIES = ("qwen4moe",)
+FITQ_A8_DECODE_SROW_BYTES = 4
 FITQ_A8_DECODE_PAIRS = tuple(pair for pair in (*FITQ_NATIVE_PAIRS, FITQ_K4_PAIR) if 1035 not in pair)
 # Mirror exl3_storage::tier_tag.
 FITQ_NATIVE_TAGS = {

@@ -21,7 +21,7 @@ import subprocess
 import tempfile
 
 from _fitq_aot import (
-    FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_PAIRS, FITQ_K4_PAIR, FITQ_NATIVE_TAGS, FITQ_Q_BITS, validate_srow,
+    FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_GEOMETRIES, FITQ_A8_DECODE_PAIRS, FITQ_A8_DECODE_SROW_BYTES, FITQ_K4_PAIR, FITQ_NATIVE_TAGS, FITQ_Q_BITS, validate_srow,
 )
 
 
@@ -423,8 +423,8 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                 slots = set(core.get('pointer_slots', ())) | set(core.get('scalar_slots', ()))
                 if slots & {'output_ptr', 'down_svh_ptr', 'accum_shift'}:
                     raise ValueError(f'EXL3 MUL1 A8 qualification requires a separate sum: {directory}')
-        a8_decode = meta.get('a8_decode', False)
-        if (a8_decode is not False or schedule == A8_DECODE_SCHEDULE) and not a8_decode_contract(manifest, variant, meta):
+        a8_decode = 'a8_decode' in meta
+        if (a8_decode or schedule == A8_DECODE_SCHEDULE) and not a8_decode_contract(manifest, variant, meta):
             raise ValueError(f'EXL3 invalid FITQ INT8 decode contract: {directory}')
         if a8_decode:
             a8_decode_capacities.setdefault(directory.split('/', 1)[0], set()).add(meta['capacity'])
@@ -1329,12 +1329,15 @@ A8_DECODE_SCHEDULE = 'a8-decode'
 
 
 def a8_decode_contract(manifest: dict, variant: dict, meta: dict) -> bool:
-    """Whether a variant is a well-formed INT8 decode sibling: SM120 coordinator, packed routes of 8 rows, the A16
-    decode's FC2 rows and separate sum, FP32 replies."""
+    """Whether a variant is an INT8 decode sibling the engine runs (`fitq_decode::manifest_a8_decode`): SM120
+    coordinator, FP32 row scales, packed routes of 8 rows, the A16 decode's FC2 rows and separate sum, FP32 replies."""
     return (meta.get('a8_decode') is True and variant.get('schedule') == A8_DECODE_SCHEDULE
             and meta.get('activations') == 'a8' and manifest['role'] == 'coordinator'
             and meta.get('compute') == [12, 0] and meta.get('codebook') == 'fitq'
+            and manifest['geometry'] in FITQ_A8_DECODE_GEOMETRIES
+            and meta.get('fitq_srow_bytes') == FITQ_A8_DECODE_SROW_BYTES
             and tuple(meta['bits']) in FITQ_A8_DECODE_PAIRS and meta['capacity'] in FITQ_A8_DECODE_CAPACITIES
+            and meta.get('decode_capacity') is True
             and meta['output_dtype'] == 'fp32' and meta.get('direct') is False
             and meta.get('requires_route_preparation') is True and 'route_block' not in meta
             and not any(meta.get(key) for key in ('warp_specialized', 'token_major_rotation', 'row_addresses',
@@ -2234,8 +2237,10 @@ def build(args: argparse.Namespace) -> None:
                 caps.require_routed_fitq_q_a8()
     a8_decode = getattr(args, 'fitq_a8_decode', False)
     if a8_decode:
-        if args.role != 'coordinator' or codebook != 'fitq' or tuple(args.bits) not in FITQ_A8_DECODE_PAIRS:
-            raise ValueError('--fitq-a8-decode requires a coordinator FITQ pair without fq5')
+        if (args.role != 'coordinator' or geometry not in FITQ_A8_DECODE_GEOMETRIES or codebook != 'fitq'
+                or tuple(args.bits) not in FITQ_A8_DECODE_PAIRS or srow != FITQ_A8_DECODE_SROW_BYTES):
+            raise ValueError(f'--fitq-a8-decode requires a coordinator FITQ pair without fq5 of '
+                             f'{FITQ_A8_DECODE_GEOMETRIES} with {FITQ_A8_DECODE_SROW_BYTES}-byte row scales')
         _sparkinfer_capabilities_module().require_routed_fitq_a8_decode()
     # --loopback: Spark layouts compiled for SM120, for worker tests on raptor;
     # the manifest records compute 12.0, so no Spark takes it.

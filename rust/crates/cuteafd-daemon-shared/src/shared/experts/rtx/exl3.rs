@@ -1352,7 +1352,7 @@ mod tests {
         for (geometry, activation) in [(ExpertGeometry::GLM5, "silu"),
             (ExpertGeometry::KIMI_K3, "situ"), (ExpertGeometry::STEP5, "silu_post_clamp")] {
             for intermediate in [geometry.intermediate, geometry.intermediate / 2] {
-                let mut meta = serde_json::json!({"hidden":geometry.hidden,
+                let mut meta = serde_json::json!({"capacity":1,"hidden":geometry.hidden,
                     "intermediate":intermediate,"experts":geometry.experts,
                     "top_k":geometry.topk,"output_dtype":"fp32"});
                 let validate = |meta: &serde_json::Value| -> Result<()> {
@@ -1381,7 +1381,7 @@ mod tests {
         let directory = temp.path().join("m1");
         std::fs::create_dir(&directory)?;
         let geometry = ExpertGeometry::KIMI_K3;
-        let mut meta = serde_json::json!({"hidden":geometry.hidden,
+        let mut meta = serde_json::json!({"capacity":1,"hidden":geometry.hidden,
             "intermediate":geometry.intermediate,"experts":geometry.experts,
             "top_k":geometry.topk,"output_dtype":"fp32","activation":"situ"});
         let write = |meta: &serde_json::Value| -> Result<()> {
@@ -1414,7 +1414,7 @@ mod tests {
         let directory = temp.path().join("m1");
         std::fs::create_dir(&directory)?;
         let geometry = ExpertGeometry::KIMI_K3;
-        let good = serde_json::json!({"hidden":3584, "intermediate":1536, "experts":896,
+        let good = serde_json::json!({"capacity":1,"hidden":3584, "intermediate":1536, "experts":896,
             "top_k":16, "output_dtype":"fp32", "activation":"situ"});
         let validate = |meta: &serde_json::Value| -> Result<()> {
             std::fs::write(directory.join("v41_exl3.json"), serde_json::to_vec(meta)?)?;

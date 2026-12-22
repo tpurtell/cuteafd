@@ -121,8 +121,9 @@ impl RoutedPrograms {
         if self.a8_decode(capacity) { format!("m{capacity}-a8-decode") } else { self.prefill.routed_export(capacity) }
     }
 
-    /// The export of a capacity records the activations and the phase it runs.
+    /// The export of a capacity records that capacity, and the activations and the phase it runs.
     pub fn check_export(self, capacity: u32, manifest: &serde_json::Value) -> Result<()> {
+        check_capacity(capacity, manifest)?;
         let decode = manifest_a8_decode(manifest)?;
         ensure!(decode == self.a8_decode(capacity), "EXL3 m{capacity} export {} an int8 decode program, and the launch \
             needs {}", if decode { "is" } else { "is not" }, self.export(capacity));
@@ -132,6 +133,14 @@ impl RoutedPrograms {
             self.prefill);
         super::fitq_prefill::check_a8_form(manifest)
     }
+}
+
+/// An export under the name of a capacity is a program of that capacity: another's buffers would be priced, and its
+/// kernel skips rows above its own.
+pub fn check_capacity(capacity: u32, manifest: &serde_json::Value) -> Result<()> {
+    ensure!(manifest["capacity"].as_u64() == Some(capacity.into()), "the EXL3 m{capacity} export records capacity {}",
+        manifest["capacity"]);
+    Ok(())
 }
 
 /// Whether an EXL3 export is a routed INT8 decode program (`a8_decode`). A record that contradicts itself is an error,
@@ -249,6 +258,10 @@ mod tests {
         int8.check_export(16, &decode).unwrap();
         exact.check_export(16, &a16).unwrap();
         assert!(int8.check_export(16, &a16).is_err() && exact.check_export(16, &decode).is_err());
+        for (programs, manifest) in [(int8, &decode), (exact, &a16)] {
+            let error = programs.check_export(1, manifest).unwrap_err().to_string();
+            assert!(error.contains("m1 export") && error.contains("16"), "another capacity's file: {error}");
+        }
         assert!(super::super::fitq_prefill::manifest_a8(&decode).unwrap(), "no 16-bit check may take it");
         for (key, value) in [("a8_decode", json!(1)), ("activations", json!("a16")), ("codebook", json!("mul1")),
             ("fitq_srow_bytes", json!(2)), ("decode_capacity", json!(false)), ("direct", json!(true)),

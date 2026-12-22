@@ -267,7 +267,8 @@ mod tests {
         let write = |name: &str, codebook: Option<&str>, a8: bool| -> Result<()> {
             let directory = root.path().join(name);
             std::fs::create_dir_all(&directory)?;
-            let mut manifest = serde_json::json!({"marker": name});
+            let capacity: u32 = name[1..].split('-').next().unwrap().parse()?;
+            let mut manifest = serde_json::json!({"marker": name, "capacity": capacity});
             if let Some(codebook) = codebook { manifest["codebook"] = codebook.into(); }
             if a8 { manifest["activations"] = "a8".into(); }
             Ok(std::fs::write(directory.join("v41_exl3.json"), serde_json::to_vec(&manifest)?)?)
@@ -303,7 +304,7 @@ mod tests {
         for (label, accepted) in [(serde_json::json!("a16"), true), (serde_json::Value::Null, true),
             (serde_json::json!("A16"), false), (serde_json::json!("int8"), false), (serde_json::json!(16), false)] {
             std::fs::write(root.path().join("m128/v41_exl3.json"), serde_json::to_vec(&serde_json::json!({
-                "marker": "m128", "codebook": "fitq", "activations": label}))?)?;
+                "marker": "m128", "capacity": 128, "codebook": "fitq", "activations": label}))?)?;
             for policy in [Policy::Int8, Policy::Exact] {
                 assert_eq!(read(Exl3Codebook::Fitq, 128, policy).is_ok(), accepted, "{label} {policy}");
             }
@@ -315,7 +316,7 @@ mod tests {
         let unnamed = format!("{:#}", read(Exl3Codebook::Mul1, 256, Policy::Int8).unwrap_err());
         assert!(unnamed.contains("fc2_rows") && unnamed.contains("names none"), "{unnamed}");
         std::fs::write(root.path().join("m256-a8/v41_exl3.json"), serde_json::to_vec(&serde_json::json!({
-            "marker": "m256-a8", "codebook": "mul1", "activations": "a8", "a8_form": "fc2_rows"}))?)?;
+            "marker": "m256-a8", "capacity": 256, "codebook": "mul1", "activations": "a8", "a8_form": "fc2_rows"}))?)?;
         assert_eq!(read(Exl3Codebook::Mul1, 256, Policy::Int8)?["marker"], "m256-a8");
         Ok(())
     }
