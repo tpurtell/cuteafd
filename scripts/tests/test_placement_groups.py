@@ -28,7 +28,7 @@ LOCK = json.loads((ROOT / "third_party/sparkinfer.lock.json").read_bytes())
 # Generic partitioning is fixed by the reviewed taxonomy. Packages follow the
 # checked-in invocation inventory.
 PACKAGES = len(JOBS["all"]) - 1 + len(JOBS["v4"]) - len(catalog.CONTEXTS)
-GENERIC_GROUPS = 37
+GENERIC_GROUPS = 38
 GROUPS = GENERIC_GROUPS + PACKAGES
 
 
