@@ -22,7 +22,8 @@ import tempfile
 
 from _fitq_aot import (
     FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_GEOMETRIES, FITQ_A8_DECODE_PAIRS, FITQ_A8_DECODE_SROW_BYTES, FITQ_K4_PAIR,
-    FITQ_NATIVE_TAGS, FITQ_Q_BITS, FITQ_SLOT_CLASSES, FITQ_SLOT_GEOMETRIES, FITQ_SLOT_TAGS, fitq_slot_class, validate_srow,
+    FITQ_NATIVE_TAGS, FITQ_Q_BITS, FITQ_SLOT_CLASSES, FITQ_SLOT_GEOMETRIES, FITQ_SLOT_TAGS, fitq_slot_arguments, fitq_slot_class,
+    validate_srow,
 )
 
 
@@ -1456,36 +1457,30 @@ def check_slot_variant(manifest: dict, variant: dict, meta: dict, slot_class: st
     wrong += [key for key, (value, default) in defaults.items() if meta.get(key, default) != value]
     wrong += ['tile'] if 'tile' in options and meta.get('tile') != list(options['tile']) else []
     wrong += [key for key in ('row_addresses', 'token_major_rotation', 'decode_schedule', 'a8_form',
-                              'fitq_ws_a16_fused_sum', 'fc2_dtype', 'mul1_routed_decode') if meta.get(key)]
+                              'fitq_ws_a16_fused_sum', 'fc2_dtype', 'mul1_routed_decode', 'header_core', 'header_sum',
+                              'segment_geometry') if meta.get(key)]
     if wrong:
         refuse(', '.join(wrong))
-    # The runtime arguments of the slot ABI, and of the INT8 prefill's reduction inside the core.
-    objects = meta.get('objects') or []
-    if tuple(entry.get('label') for entry in objects) != EXL3_OBJECTS:
-        refuse('objects')
-    core, total = objects
-    pointers, scalars = set(core.get('pointer_slots', ())), set(core.get('scalar_slots', ()))
-    slots = range(4)
-    if (not {f't{s}_{part}_ptr' for s in slots for part in (
-            'w13', 'w2', 'w13_scales', 'w2_scales', 'w13_global', 'w2_global')} <= pointers
-            or not {f'tier{s}_{part}' for s in slots for part in (
-                'code', 'gate_experts', 'up_experts', 'fc2_experts')} <= scalars
-            or {'down_svh_ptr', 'output_ptr'} & pointers != ({'down_svh_ptr', 'output_ptr'} if int8_prefill else set())
-            or ('accum_shift' in scalars, 'accum_shift' in total.get('scalar_slots', ())) != (int8_prefill,) * 2):
+    objects = [(entry.get('label'), entry.get('pointer_slots'), entry.get('scalar_slots'))
+               for entry in meta.get('objects') or []]
+    if objects != [(label, *arguments) for label, arguments in zip(EXL3_OBJECTS, fitq_slot_arguments(int8_prefill))]:
         refuse('program arguments')
     contract = meta.get('fitq_ws_a8')
     if (contract is not None) != int8_prefill:
         refuse('fitq_ws_a8')
     if int8_prefill:
+        # As the engine's `fitq_ws_a8::Contract::validate`: the core reduces into the workspace, after its counters,
+        # or (Spark) finalizes into the FC2 rows. 16-byte rows of packed INT8 and one FP16 scale for every 16 values.
         workspace = (meta.get('buffers') or {}).get('workspace', {})
+        words, tokens = contract.get('workspace_words'), contract.get('tok_exp_off')
         wanted = dict(schedule='fused', accum_bits=32, prerotate=True, prefill_only=True, zero_initialized=True,
-                      exclusive_owner=True, in_kernel_finalize=spark)
+                      exclusive_owner=True, in_kernel_finalize=spark, activated_stride_bytes=(width + width // 16 + 15) & ~15,
+                      sum_input=dict(buffer='fc2', offset_bytes=0) if spark else dict(buffer='workspace', offset_bytes=1536))
         if (any(contract.get(key) != value for key, value in wanted.items())
                 or (bool(contract.get('shared_fc1_rotation')), bool(contract.get('broadcast_suh'))) != (spark, not spark)
-                or (contract.get('sum_input') or {}).get('buffer') != ('fc2' if spark else 'workspace')
-                or not isinstance(contract.get('workspace_words'), int)
-                or not 0 < contract['workspace_words'] * 4 <= workspace.get('bytes', 0)
-                or workspace.get('zero_on_create') is not True):
+                or not isinstance(words, int) or not isinstance(tokens, int) or not 1536 <= tokens < words * 4
+                or (workspace.get('bytes'), workspace.get('dtype'), workspace.get('allocation'),
+                    workspace.get('zero_on_create')) != (words * 4, 'torch.int32', 'workspace', True)):
             refuse('fitq_ws_a8')
 
 
