@@ -124,8 +124,8 @@ are the release configurations for FP8. Their first release-smoke cards (dev
 (`#774`); because the original launch logs are gone, their `Drafter`
 layout (`GPU 0`, `1,171,105,984` bytes / `1.17 GB`) was computed after
 the run by running `cuteafd plan --layout --json` on the sealed
-`eea95274` binary with the recorded settings. Both explicitly set `DECODE_GRAPHS=off` pending
-#324; admission and package checks remain fail-closed. The
+`eea95274` binary with the recorded settings. Both ran with `DECODE_GRAPHS=off`;
+admission and package checks remain fail-closed. The
 [1 RTX + 1 Spark](../../examples/configs/qwen4-35b-a3b-fp8-1rtx-1spark.config)
 recipe was added for the retired one-time v9 RTX-vs-Spark expert comparison
 (serving support remains), while

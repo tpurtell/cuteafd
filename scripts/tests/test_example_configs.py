@@ -1690,7 +1690,8 @@ def test_qwen4_moe_v9_matrix_rows_and_fp8_configs() -> None:
         assert values["MODEL_ID"] == "Qwen/Qwen4-35B-A3B-FP8"
         assert values["MODEL_REVISION"] == "96ea0a8503cae69ab63ba4710bce595e50d2998e"
         assert not REPEATED_DEFAULTS & values.keys(), name
-        assert values["DECODE_GRAPHS"] == "off"
+        # Off only where the planner's automatic native MTP needs it (`qwen4_moe_non_bms_layout_qualified`, #557).
+        assert values.get("DECODE_GRAPHS") == (None if name == "qwen4-35b-a3b-fp8-min.config" else "off"), name
         # The default path: DFlash2 on the qualified 1 RTX layout, the planner's auto elsewhere (#551).
         assert "SPECULATOR" not in values, name
         assert values["VISION"] == "off" and values["AUDIO"] == "off"
@@ -1733,7 +1734,6 @@ def test_qwen4_moe_mc_draft_configs_serve_the_original_core_locally(codebook, si
     expected = {
         "MODEL_ID": f"wrldsuksgo2mars/Qwen4-35B-A3B-{codebook}-K4-MC",
         "FAMILY": "qwen4_moe",
-        "DECODE_GRAPHS": "off",
         "VISION": "off",
         "AUDIO": "off",
         "EXPERT_BACKEND": "local",
@@ -1770,7 +1770,6 @@ def test_qwen4_moe_mc_spark_configs_put_every_routed_layer_on_an_even_spark_worl
         "MODEL_ID": f"wrldsuksgo2mars/Qwen4-35B-A3B-{codebook}-K4-MC",
         "MODEL_REVISION": revision or pinned_revision(QWEN4_MOE_FITQP_K4),
         "SPECULATOR": "off",
-        "DECODE_GRAPHS": "off",
         "VISION": "off",
         "AUDIO": "off",
         "EXPERT_BACKEND": "spark",
@@ -2191,7 +2190,6 @@ def test_qwen4_moe_k6_1rtx_1spark_comparison_configs(name: str, model_id: str, r
         "MODEL_REVISION": revision or pinned_revision(model_id),
         "CORE_VIEW": "k6-compact",
         "SPECULATOR": "off",
-        "DECODE_GRAPHS": "off",
         "VISION": "off",
         "AUDIO": "off",
         "EXPERT_BACKEND": "spark",
