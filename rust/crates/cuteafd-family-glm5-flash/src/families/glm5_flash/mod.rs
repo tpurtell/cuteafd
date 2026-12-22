@@ -1187,6 +1187,7 @@ mod draft_cli_tests {
             assert!(glmf_startup_program(&live, false, true) && !glmf_startup_program(&live, false, false), "{live}");
         }
         assert!(glmf_startup_program("glmf_kda_m64_live", false, false));
+        assert!(!glmf_startup_program("glmf_stage_nextn_index_m64", false, false));
         assert!(glmf_startup_program("glmf_sparse_mla_decode_m64_bf16_live", false, false));
         assert!(!glmf_startup_program("glmf_sparse_mla_decode_m128_bf16", false, false));
         assert!(!glmf_startup_program("glmf_sparse_mla_decode_m128_bf16_live", false, false));
@@ -2546,6 +2547,10 @@ fn step_settings(args: &EngineArgs, index_cache: engine::IndexCache) -> engine::
 /// Every program a step can launch inside a decode graph capture is loaded; the engine launches no
 /// other family's program.
 pub fn glmf_startup_program(name: &str, split: bool, wide: bool) -> bool {
+    // The NextN workspace binds its own index kernel only when needed.
+    if name.starts_with("glmf_stage_nextn_index_") {
+        return false;
+    }
     let base = name.strip_suffix("_live").unwrap_or(name);
     let stem = base.strip_suffix("_bf16").unwrap_or(base);
     cuteafd_core::coordinator_programs::fp8_base_record(base) == cuteafd_core::MlaKvLayout::Fp8

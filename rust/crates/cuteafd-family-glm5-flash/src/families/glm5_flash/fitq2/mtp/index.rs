@@ -81,7 +81,7 @@ impl<'a> Producer<'a> {
         capacity: usize,
         cap: &str,
     ) -> Result<Self> {
-        let name = format!("glmf_index_producer_{cap}");
+        let name = format!("glmf_stage_nextn_index_{cap}");
         let program = device.run(|| {
             programs.program(
                 &name,

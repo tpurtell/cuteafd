@@ -265,6 +265,12 @@ def test_flash_native_rank_writer_shared_across_head_layouts(exporter, whole_req
     work = exporter.glmf_stage_worklist("glmf2_stage", half, whole, 128, 4096, whole_requested)
     if whole_requested:
         work += exporter.glmf_stage_worklist("glmf_stage", whole, whole, 128, 4096, True)
+    nextn = [(family, suffix, thunk()) for family, suffix, _, _, thunk in work
+             if suffix.startswith("nextn_index_")]
+    assert nextn == [
+        ("glmf_stage", f"nextn_index_m{rows}", ("glmf", "compile_glmf_index_producer_aot",
+                                                (whole,), {"max_rows": rows, "compensated_wk": True}))
+        for rows in (64, 128)]
     writers = [(family, suffix, thunk()) for family, suffix, _, _, thunk in work
                if suffix.startswith("rank_norm_")]
     assert [(family, suffix) for family, suffix, _ in writers] == [
