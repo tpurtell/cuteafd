@@ -248,9 +248,11 @@ def test_glm_serving_admits_and_precreates_all_reachable_workspaces():
     assert startup < opening.index("|| body(&engine)")
     assert "if args.serving_graph_policy.is_some()" in opening
     drafter = (shared_dir(ROOT) / "speculation/dflash.rs").read_text()
-    prepare = drafter.split("pub fn prepare_workspace(", 1)[1].split("pub fn prime_remote(", 1)[0]
+    from test_resolved_report_settings import production
+    drafter_prod, _ = production(drafter)
+    prepare = drafter_prod.split("pub fn prepare_workspace(", 1)[1].split("pub fn prime_remote(", 1)[0]
     assert "self.prime_remote()" in prepare
-    prime, existing = drafter.split("pub fn prime_remote(", 1)[1].split("fn workspace(", 1)
+    prime, existing = drafter_prod.split("pub fn prime_remote(", 1)[1].split("fn workspace(", 1)
     assert "self.workspace(self.max_sequences)" in prime
     assert "if self.startup_primed.get() { return Ok(()); }" in prime
     assert "self.prime_metadata()?" in prime
@@ -262,6 +264,6 @@ def test_glm_serving_admits_and_precreates_all_reachable_workspaces():
     assert prime.index("split.peer.prime_remote()") < prime.index("split.exchange.add(")
     assert prime.index("self.discard_context(slot)?") < prime.index("self.startup_primed.set(true)")
     assert "prepare_workspace()" not in existing
-    assert "prepare_workspace()" not in drafter.split("pub fn prepare_workspace(", 1)[0]
+    assert "prepare_workspace()" not in drafter_prod.split("pub fn prepare_workspace(", 1)[0]
     assert 'if let Some(dspark::Drafter::RemoteDflash(draft))' in opening
     assert opening.index("draft.prime(&engine.embedding, engine.draft_head())?") < startup

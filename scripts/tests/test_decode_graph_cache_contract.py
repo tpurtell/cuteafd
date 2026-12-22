@@ -9,13 +9,48 @@ ROOT = Path(__file__).resolve().parents[2]
 GRAPH = shared_dir(ROOT) / "decode_graph"
 
 
+def _cfg_test_only_files(files: list[Path]) -> set[Path]:
+    """Files included strictly behind #[cfg(test)] in their parent module."""
+    decl = re.compile(
+        r'#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*'
+        r'(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;',
+        re.S,
+    )
+    path_attr = re.compile(r'#\[path\s*=\s*"([^"]+)"\]')
+    candidates: dict[Path, list[tuple[str, str]]] = {}
+    prod_sources: list[tuple[str, str]] = []
+    for parent in files:
+        text = parent.read_text()
+        for match in decl.finditer(text):
+            mod_name = match.group(1)
+            attr = path_attr.search(match.group(0))
+            rel = attr.group(1) if attr else f"{mod_name}.rs"
+            base = parent.parent if (attr or parent.stem in ("mod", "lib", "main")) else parent.parent / parent.stem
+            target = (base / rel).resolve()
+            candidates.setdefault(target, []).append((rel, mod_name))
+        stripped = decl.sub("", text)
+        prod_sources.append(production(stripped))
+    included_only_in_test: set[Path] = set()
+    for target, refs in candidates.items():
+        if not any(
+            re.search(rf'#\[path\s*=\s*"{re.escape(rel)}"\]', src)
+            or re.search(rf'\bmod\s+{re.escape(mod_name)}\s*;', masked)
+            for src, masked in prod_sources
+            for rel, mod_name in refs
+        ):
+            included_only_in_test.add(target)
+    return included_only_in_test
+
+
 def test_raw_cuda_graph_calls_stay_in_shared_cache_or_test_oracles():
+    files = daemon_rs_files(ROOT)
+    cfg_test_files = _cfg_test_only_files(files)
     violations = []
-    for path in daemon_rs_files(ROOT):
+    for path in files:
         if path.is_relative_to(GRAPH) or path == GRAPH.with_suffix(".rs"):
             continue
         # These modules are included only behind cfg(test) in their parents.
-        if path.stem == "tests" or path.stem.endswith("_tests"):
+        if path.stem == "tests" or path.stem.endswith("_tests") or path.resolve() in cfg_test_files:
             continue
         _, masked = production(path.read_text())
         for match in re.finditer(r"\b(?:cuda_graph_begin_capture|cuda_graph_launch)\s*\(", masked):
