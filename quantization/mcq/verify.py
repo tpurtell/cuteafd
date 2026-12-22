@@ -400,12 +400,12 @@ def _reference_module(name):
 class FitqReference:
     """FITQ 2.0 tiles of the pinned fork's ``fitq`` codebook: FP32 format values at unit row scale, ``[tiles, 16 inputs,
     16 outputs]``. Every tile's code values come from the tool's own 2.0 decoder (``fitq_reference``) and must equal the
-    engine oracle's (SparkInfer ``fitq_trellis``: a tile's values in stream order, which the 2.0 placement does not
-    change) before they are placed in 2.0 order. ``plain8`` is stored as raw ``[N, K]`` bytes, not tiles."""
+    engine oracle's (SparkInfer ``fitq2_trellis``: a tile's values in 2.0 order) before they are placed in 2.0 order.
+    ``plain8`` is stored as raw ``[N, K]`` bytes, not tiles."""
     dtype, comparison = "float32", "plugin-FP32-unit-scale-vs-tool-reference-and-engine-oracle-exact"
 
     def __init__(self, codebook):
-        self.oracle, self.code = _reference_module("fitq_trellis.py"), codebook.code
+        self.oracle, self.code = _reference_module("fitq2_trellis.py"), codebook.code
 
     def decode_tiles(self, data, bits):
         import numpy as np

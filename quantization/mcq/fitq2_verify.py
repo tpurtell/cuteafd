@@ -11,8 +11,8 @@
   geometry, extents), outside every index.
 - Every row scale (``s_row``) a positive normal FP32 value (FITQ 2.0 rule 9).
 - A decode sample: tiles of the first records of every code decoded by MCQ's reference (``fitq_reference``, written
-  from the 2.0 spec) and by the engine's independent oracle (SparkInfer ``tests/_reference/fitq_trellis.py``, the
-  code values of each tile, placed in 2.0 order), bit for bit, codes and rotated FP32 values; and whole matrices by the
+  from the 2.0 spec) and by the engine's independent oracle (SparkInfer ``tests/_reference/fitq2_trellis.py``, the
+  code values of each tile in 2.0 order), bit for bit, codes and rotated FP32 values; and whole matrices by the
   pinned fork's 2.0 decoder (``fork_decoder``: ``fitq2.reconstruct_rotated``, C2 #1035), which ``verify-fitq2`` runs.
   The codes below 2 bits (#1051) have no engine oracle yet (``ORACLE_CODES``): MCQ's reference and the fork's decoder
   hold each other to the bit, and the row says the oracle was not run.
@@ -576,7 +576,7 @@ def _oracle():
     """The engine's oracle module (pinned SparkInfer, no kernel imports); None where the submodule is absent."""
     from .fork import REPOSITORY
     import importlib.util
-    path = REPOSITORY / "third_party/sparkinfer/tests/_reference/fitq_trellis.py"
+    path = REPOSITORY / "third_party/sparkinfer/tests/_reference/fitq2_trellis.py"
     if not path.is_file():
         return None
     spec = importlib.util.spec_from_file_location("_mcq_fitq2_oracle", path)
@@ -585,17 +585,8 @@ def _oracle():
     return module
 
 
-def mc_words(words, code):
-    """2.0 planar tile words in the MC interleave the oracle reads for fq4 (C, F pairs) and fq6 (C, F, F triples);
-    every other code is planar in both. Words only move: the code values are the same."""
-    if code not in ("fq4", "fq6"):
-        return words
-    coarse, fine = words[:, :16], words[:, 16:]
-    per = fine.shape[1] // 16
-    return np.concatenate([coarse[:, :, None], fine.reshape(len(words), 16, per)], axis=2).reshape(len(words), -1)
-
-
 def _oracle_values(module, words, code):
-    name = ORACLE_CODES[code]
-    values = module.decode_codes(np.ascontiguousarray(mc_words(words, code), "<u4").tobytes(), name)
+    if code not in ORACLE_CODES:
+        raise KeyError(code)
+    values = module.decode_codes(np.ascontiguousarray(words, "<u4").tobytes(), code)
     return values.numpy().astype(np.uint8)

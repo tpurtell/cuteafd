@@ -251,7 +251,7 @@ else:
             encoded = {code: encoder.encode_projection(head.head, calibrate.raw_hessian(acc), code, device="cpu",
                                                        keep=1)
                        for code in ("fq4p5", "fq5", "fq5p5")}
-        oracle = verify._reference_module("fitq_trellis.py")
+        oracle = verify._reference_module("fitq2_trellis.py")
         names = dict(embedding=PREFIX + "embed_tokens.weight", experts="mlp.experts", head="lm_head.weight",
                      layers=PREFIX + "layers.")
         package_source = SimpleNamespace(source=source, document=adapter.document, assets=(), name="qwen4-head",
