@@ -341,6 +341,13 @@ def test_standard_generated_rows_are_informational_for_every_panel(decode_gen, p
     assert 'per-position rates' in note
 
 
+def test_published_quick_note_tracks_the_rust_bench_subset():
+    rust = (ROOT / 'rust/crates/cuteafd-bench/src/fidelity_dataset.rs').read_text()
+    sealed = re.search(r'pub const QUICK_WINDOWS:.*?= \[(.*?)\];', rust).group(1)
+    ids = re.findall(r'"([^"]+)"', sealed)
+    assert packager.bench_quick_note() == f'The bench quick subset is {",".join(ids)} (4,096 rows).\n\n'
+
+
 def test_new_sets_need_ten_thousand_generated_rows_per_half():
     rows = lambda decode, prefill: dict(decode_generated_positions=decode, prefill_generated_positions=prefill)
     packager.require_new_set_generated_rows(rows(10_000, 10_000))

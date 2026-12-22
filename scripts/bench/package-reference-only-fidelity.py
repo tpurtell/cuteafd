@@ -143,6 +143,12 @@ def standard_generated_rows(panel):
                 max_min_ratio=large / small if small else None, informational_only=True)
 
 
+def bench_quick_note():
+    # Published datasets use the sealed bench-v1 subset even when the raw
+    # reference records a larger quick_windows list for local JSON scoring.
+    return f'The bench quick subset is {",".join(QUICK)} ({512 * len(QUICK):,} rows).\n\n'
+
+
 def standard_generated_note(counts):
     ratio = counts['max_min_ratio']
     ratio_text = f'{ratio:.6f}' if ratio is not None else 'undefined (zero generated rows)'
@@ -973,7 +979,7 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
             f'{qwen_root_equivalence_note(root_lineage)}'
             f'{text_description}'
             f'{panel_description}'
-            f'The bench quick subset is {",".join(panel["quick_windows"])} ({512 * len(panel["quick_windows"]):,} rows).\n\n'
+            f'{bench_quick_note()}'
             '## Qualification\n\n'
             f'{meta["scored_tokens"]:,} scored positions; reference NLL {meta["nll"]:.15f} nat/token.\n'
             f'{reference_role_note(role_metrics, provider_limitation=provider_limitation)}'
