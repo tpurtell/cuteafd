@@ -676,6 +676,22 @@ mod tests {
     }
 
     #[test]
+    fn widened_views_stay_inside_their_plane() -> Result<()> {
+        let cfg = nano_config();
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let ws = Workspace::mtp(Device { library: &library, id: 0 }, &cfg, 256, 64, 64)?;
+        let stride = cfg.dim * 2;
+        let x = ws.rows("x", 0, 4, cfg.dim, 2)?;
+        let wide = ws.widen(x, 16, stride)?;
+        assert_eq!((wide.ptr, wide.bytes), (x.ptr, 16 * stride));
+        assert_eq!(ws.widen(ws.rows("x", 0, 40, cfg.dim, 2)?, 16, stride)?.bytes, 40 * stride);
+        assert!(ws.widen(x, 65, stride).is_err());
+        assert!(ws.widen(ws.rows("x", 1, 4, cfg.dim, 2)?, 16, stride).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn mtp_draft_staging_drop_while_in_flight_or_dirty_retains_without_freeing() -> Result<()> {
         use crate::shared::memory::device::Stream;
 
