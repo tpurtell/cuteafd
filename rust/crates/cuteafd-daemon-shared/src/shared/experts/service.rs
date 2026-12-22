@@ -2962,6 +2962,156 @@ mod fitq2_service_tests {
         Ok(())
     }
 
+    /// A worker rank builds its executions from the package it was admitted with, and that is the
+    /// package the deployment preflight looks for on the Spark: for a pair, and for slot packages,
+    /// whose layers hold codes that name no package (three codes, or one of them alone).
+    #[test]
+    fn fitq2_spark_executions_use_the_admitted_package_the_preflight_checks() -> Result<()> {
+        use crate::shared::experts::service::modules::WarmModules;
+        use cuteafd_loader_io::formats::{
+            exl3_storage::{FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2},
+            fitq2::slots::SlotClass,
+        };
+        use cuteafd_loader_placement::{formats::fitq2::ExpertTileOrder, plan::fitq_prefill::Request};
+        use cuteafd_loader_plan::plan::{
+            deployment::{DeploymentOptions, DeploymentSpec},
+            testing::SimulatedHost,
+            Family, PlanInput, PlanOptions,
+        };
+        use cuteafd_loader_qwen4::families::qwen4::fitq2::{
+            package_name,
+            test_fixture::{
+                install_fitq2_program_bank, install_fitq2_slot_program_bank, write_qwen4_fitq2_snapshot,
+                Qwen4Fitq2FixtureSpec,
+            },
+            QWEN4_FITQ2_3BPW_PAIR,
+        };
+        static FAMILIES: [&dyn Family; 1] = [&cuteafd_loader_qwen4::plan::families::qwen4_moe::QWEN4_MOE];
+
+        for slots in [false, true] {
+            let snapshot = tempfile::tempdir()?;
+            let mut spec = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);
+            if slots {
+                spec.routed_codes = vec![FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2];
+                spec.layer_routed_codes.insert(1, vec![FITQ_FQ2]);
+            }
+            write_qwen4_fitq2_snapshot(snapshot.path(), &spec)?;
+            let bank = tempfile::tempdir()?;
+            let (menu, manifest) = if slots {
+                (SlotClass::L.menu(), install_fitq2_slot_program_bank(bank.path(), SlotClass::L, ExpertTileOrder::InputMajor)?)
+            } else {
+                (&QWEN4_FITQ2_3BPW_PAIR[..],
+                    install_fitq2_program_bank(bank.path(), QWEN4_FITQ2_3BPW_PAIR, true, false, 1, true)?)
+            };
+
+            // What the launcher's preflight looks for on each Spark.
+            let mut layout = SimulatedHost::raptor().layout();
+            layout.rtx_bytes = vec![96 << 30];
+            layout.spark_bytes = 128 << 30;
+            layout.spark_rank_bytes = vec![128 << 30; 8];
+            layout.workspace_manifest = Some(manifest);
+            layout.fitq_prefill = Request::Auto;
+            layout.native_mtp_layers = 0;
+            let report = PlanInput::open_with_families(snapshot.path(), &FAMILIES)?.plan_spark_count(
+                &PlanOptions {
+                    spark_budget_bytes: Some(128 << 30),
+                    inventory_host_memory: Some((256 << 30, 192 << 30)),
+                    layout: Some(layout),
+                    ..Default::default()
+                }, 6, Some(2))?;
+            let options = DeploymentOptions { rtx_gpus: 1, speculator: "off".into(), ..Default::default() };
+            let deployment = DeploymentSpec::from_report(&report, &options)?;
+            let checked = deployment.artifact_requirements.spark_packages;
+            assert_eq!(checked.keys().collect::<Vec<_>>(), [&format!("exl3/{}", package_name(menu))]);
+
+            let view = CheckpointView::select(snapshot.path(), CoreView::Original)?;
+            for rank in 0..2 {
+                let mut config = test_service_config(snapshot.path().into(),
+                    bank.path().join("libcuteafd_native.so"), None, 2, rank)?;
+                let experts = Experts::open(&config, &view, "qwen4_moe")?;
+                let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected the FITQ 2.0 worker") };
+                config.selected_layers = Some(vec![0, 1]);
+                config.fitq_prefill = Some(Policy::Exact);
+                let admitted = source.package_directory(&config)?;
+                let (package, layouts) = checked.iter().next().context("no Spark package to check")?;
+                assert_eq!(admitted.join("m1"), bank.path().join(package).join(&layouts[rank]));
+                let (_, plan) = source.plan_rank_staging(&config, ExpertTileOrder::InputMajor)?;
+                let modules = WarmModules::Fitq2 { modules: None, directory: admitted.clone(), prepared: None };
+                assert_eq!(plan.residencies.len(), 2);
+                for residency in &plan.residencies {
+                    assert_eq!(modules.exl3_directory(&config, residency), admitted, "tiers {:?}", residency.tiers);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Start one Spark rank as the worker does, up to its bound execution owners, without peers or an
+    /// RTX card: admission, module warm-up, weight mount, then every decode and prefill owner. Run it alone
+    /// in a fresh process per rank, with the native library in place beside its `exl3/` packages.
+    #[test]
+    #[ignore = "requires an SM121 GPU, CUTEAFD_FITQ2_SNAPSHOT (Qwen4 MoE), CUTEAFD_NATIVE_LIB (beside its exl3/ packages), \
+        CUTEAFD_FITQ2_WORLD and CUTEAFD_FITQ2_RANK"]
+    fn fitq2_spark_worker_starts_on_a_device() -> Result<()> {
+        use crate::shared::experts::service::modules::WarmModules;
+        use cuteafd_loader_plan::plan::{
+            layout::spark_rings_for_ranks,
+            spark_executions::{admit_family, SparkBackend},
+        };
+        let var = |name: &str| std::env::var(name).with_context(|| format!("{name} is not set"));
+        let (snapshot, native) = (var("CUTEAFD_FITQ2_SNAPSHOT")?, var("CUTEAFD_NATIVE_LIB")?);
+        let (world, rank): (usize, usize) = (var("CUTEAFD_FITQ2_WORLD")?.parse()?, var("CUTEAFD_FITQ2_RANK")?.parse()?);
+        let geometry = ExpertGeometry::QWEN4_MOE;
+        // SAFETY: this opt-in test loads only operator-selected build artifacts.
+        let library = unsafe { NativeLibrary::load_for_experts(&native, geometry)? };
+        library.cuda_set_device(0)?;
+        let view = CheckpointView::select(std::path::Path::new(&snapshot), CoreView::Original)?;
+        let topology = crate::shared::spark_topology::world(world)?;
+        let backend = SparkBackend::Exl3(Exl3RowPolicy::for_geometry(geometry));
+        let layers = (0..geometry.layers as usize).collect::<Vec<_>>();
+        for prefill in [Policy::Exact, Policy::Int8] {
+            let executions = admit_family("qwen4_moe", &backend.exports(), Some(backend.decode_handoff_rows(64)), 2752, 3)?;
+            let endpoint = SparkEndpoint { ring_depth: None, capacity: executions.capacity(), ingress: SparkIngress::Bf16,
+                partial_reply_bytes: None };
+            let model = ModelAdmission::for_clients(geometry, endpoint, spark_rings_for_ranks(world)?, 1, executions)?;
+            let identity = WorkerIdentity::from_view_programs(&view, geometry, topology, None, None)?;
+            let selection = WorkerSelection::new(identity, &layers)?.with_model(model.clone())?.with_fitq_prefill(prefill);
+            let mut config = test_service_config(snapshot.clone().into(), native.clone().into(), None, world, rank)?;
+            config.device_budget = library.cuda_allocatable_memory_info()?.0;
+            let experts = Experts::open(&config, &view, "qwen4_moe")?;
+            experts.require_wire(topology)?;
+            experts.admit_selection(&mut config, &selection)?;
+            let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected the FITQ 2.0 worker") };
+            let mut modules = WarmModules::load_fitq2(&library, source, &config, None)?;
+            let prepared = modules.take_fitq2_plan()?;
+            let tiers = prepared.rank_plan.residencies.iter().map(|r| r.tiers.clone()).collect::<std::collections::BTreeSet<_>>();
+            let (weights, mut remaining) = backend::load_fitq2(&library, source, &config, prepared, None)?;
+            library.release_sync_h2d_staging()?;
+            assert_eq!(weights.layer_ids()?, layers);
+            weights.validate_ingress(&library, &model)?;
+            let device_bytes = || cuteafd_ffi::memory_ledger::snapshot().total(cuteafd_ffi::memory_ledger::Space::Device, 0);
+            // The widest owner consumes the warmed modules, as in the worker.
+            let mut extents = model.executions.owners().collect::<Vec<_>>();
+            extents.rotate_right(1);
+            let mut owners = Vec::new();
+            for extent in extents {
+                let before = device_bytes();
+                let mut owner_config = config.clone();
+                owner_config.capacity = extent.capacity;
+                let mut execution = weights.execution(&library, &owner_config, extent.compiled, extent, remaining, &mut modules,
+                    experts.epilogue(), None)?;
+                execution.defer(usize::from(extent.buffered_units), extent.staging_rows as usize, extent.owner)?;
+                execution.prepare_waves(extent)?;
+                for index in 0..layers.len() { execution.bind_layer(&weights, index)?; }
+                remaining = remaining.checked_sub(device_bytes().saturating_sub(before))
+                    .context("Spark execution owners exceed admitted workspace")?;
+                owners.push(execution);
+            }
+            println!("rank {rank}/{world} {prefill:?}: {} layers, {} owners, codes {tiers:?}", layers.len(), owners.len());
+        }
+        Ok(())
+    }
+
     #[test]
     fn fitq2_spark_worker_opens_admits_and_plans_qwen4_and_nemochonk_and_fails_closed() -> Result<()>
     {

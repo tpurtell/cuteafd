@@ -325,12 +325,7 @@ impl<'a> Weights<'a> {
             Self::Exl3(weights) => {
                 let first = weights.first().context("EXL3 worker has no resident weights")?;
                 let plan = &first.layout;
-                let layout = if first.is_fitq2_spark() {
-                    format!("tp{}-rank{}", config.world, config.rank)
-                } else {
-                    plan.aot_layout()
-                };
-                let directory = config.exl3_directory_for(&plan.tiers, plan.codebook, &layout);
+                let directory = modules.exl3_directory(config, plan);
                 let execution = Exl3Worker::with_modules_and_extent(
                     library,
                     weights.clone(),
