@@ -66,11 +66,11 @@ class PanelCurve:
 
     def prepare(self, adapter, journal, contract):
         self.check(adapter.prompts)
+        self.adapter = adapter
         if self.store is not None:
             self.store.resume(journal, contract)
             if journal.sealed != list(adapter.units())[:len(journal.sealed)]:
                 raise journaling.IdentityMismatch("sealed curve units are not a prefix of the source pass")
-            self.adapter = adapter
             self.panel = journaling.digest([
                 (row["tranche"], journaling.tensor_digest(ids)) for row, ids in zip(self.records, adapter.prompts)])
             for unit in journal.sealed:
@@ -91,7 +91,13 @@ class PanelCurve:
                 raise ValueError("panel record differs from the source sequence")
 
     def _layout(self, unit):
-        return tuple((row["tranche"], row["tokens"] - int(unit == "mtp")) for row in self.records)
+        # The embedding layout is also used for corpus preflight before prepare().
+        total = sum(row["tokens"] for row in self.records)
+        tokens = total if unit == "embed" else self.adapter.tokens(unit)
+        shift, remainder = divmod(total - tokens, len(self.records))
+        if remainder or shift not in (0, 1):
+            raise ValueError("expected one row per token or one fewer row per sequence")
+        return tuple((row["tranche"], row["tokens"] - shift) for row in self.records)
 
     def routed(self, unit, batches):
         for (_, count), batch in zip(self._layout(unit), batches, strict=True):
@@ -121,6 +127,7 @@ class PanelCurve:
         if self.store is None:
             self._compose(context.unit, capture.modules, acc.sums)
 
+    @torch.inference_mode()
     def experts(self, unit, bank, spec, math, contract, experts, native, buffers, workspace, stop=None):
         for expert in experts:
             rows, gamma = bank.natural(expert)
@@ -170,6 +177,8 @@ class PanelCurve:
                     count += len(rows)
                 identity = bank.minimum - count
                 matrix.diagonal().add_(identity)
+            if count + identity <= 0:
+                raise ValueError("expected a positive effective Hessian row count")
             if not bool(torch.isfinite(matrix).all()):
                 raise ValueError(f"nonfinite panel Hessian for {variant}")
             raw = dict(H=matrix, count=count + identity, identity_rows=identity, finalized=False)
@@ -225,19 +234,27 @@ class CurveStore:
                 if not bool(torch.isfinite(chunk).all()):
                     raise ValueError("nonfinite recovery input")
                 extra["chunks"].append(self._write(chunk.float()))
-        self.groups[next(iter(modules))]["recovery"][variant] = extra
+        with self.lock:
+            self.groups[next(iter(modules))]["recovery"][variant] = extra
 
     def finish(self, names, lengths, variants, panel):
         modules = {name: key for key, group in self.groups.items() for name in group["names"]}
         if set(modules) != names or any(set(g["slices"]) != set(lengths) for g in self.groups.values()):
             raise ValueError("incomplete curve projection inventory")
+        for group in self.groups.values():
+            if group["routed"]:
+                needed = {variant for variant in variants
+                          if sum(group["slices"][key]["count"] for key in variant) < self.contract.min_expert_rows}
+                if needed != set(group["recovery"]):
+                    raise ValueError("incomplete curve recovery inventory")
         index = dict(schema=self.schema, panel=panel, contract=self.contract.identity(), lengths=lengths,
                      variants=list(variants), modules=modules, groups=self.groups)
         self.groups = {}
         return dict(index=index, checksum=journaling.digest(index))
 
     def index(self, unit):
-        if self.cached is None or self.cached[0] != unit:
+        cached = self.cached
+        if cached is None or cached[0] != unit:
             record = self.journal.evidence(unit).get("curve")
             if not record or journaling.digest(record["index"]) != record["checksum"]:
                 raise journaling.JournalCorrupt(f"missing or damaged curve index for {unit}")
@@ -246,7 +263,7 @@ class CurveStore:
                 raise journaling.IdentityMismatch("curve schema or numeric contract differs")
             self.cached = unit, index
             return index
-        return self.cached[1]
+        return cached[1]
 
     def _read(self, entry, device, dtype=torch.float32):
         tensor = torch.empty(entry["shape"], dtype=dtype, device="cpu")
@@ -282,6 +299,8 @@ class CurveStore:
             if count + identity != self.contract.min_expert_rows:
                 raise journaling.JournalCorrupt("invalid curve recovery count")
             matrix.diagonal().add_(identity)
+        if count + identity <= 0:
+            raise ValueError("expected a positive effective Hessian row count")
         if not bool(torch.isfinite(matrix).all()):
             raise ValueError("nonfinite composite panel Hessian")
         return dict(H=matrix, count=count + identity, identity_rows=identity, finalized=False)

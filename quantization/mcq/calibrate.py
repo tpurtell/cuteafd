@@ -975,7 +975,7 @@ class CausalPass:
         spec = adapter.expert_groups(unit)
         routed = None if spec is None else dict(tokens=adapter.tokens(unit), width=spec.width, top_k=spec.top_k,
                                                 input_dtype=spec.input_dtype)
-        if routed and self.outputs:
+        if routed and (self.outputs or self.curve is not None):
             context.place = lambda: RoutedInputs(journal.scratch(unit, "attention", memory=self.attention_in_memory),
                                                  device=self.device, **routed)
         captures = self.captures(module, context, evidence)

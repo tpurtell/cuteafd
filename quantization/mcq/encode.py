@@ -780,6 +780,8 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
             if not targets:
                 if capture_only is not None:
                     capture_only(groups[index], native, buffers, workspace, stop)
+                    if stop.is_set():
+                        return
                 for stage in range(0 if observer is None else len(spec.stages)):
                     if capture(index, stage, native, buffers, workspace) is None:
                         return
