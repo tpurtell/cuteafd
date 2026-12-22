@@ -438,13 +438,14 @@ def reject_local_endpoints(value):
         for item in value:
             reject_local_endpoints(item)
     elif isinstance(value, str):
-        # Parse literals, including addresses in URLs and host:port lists. Leave
-        # arbitrary scored text alone; this check is only for published metadata.
-        # Match whole literals so namespaces and longer version strings
-        # cannot yield fragments such as "::" or an IPv4-looking suffix.
+        # Check all JSON strings, including readable window text and prompts.
+        # Treat underscores as host-label separators and a final period as
+        # punctuation. Keep namespace names and longer dotted versions intact.
         ipv4 = r'(?:[0-9]{1,3}\.){3}[0-9]{1,3}'
         ipv6 = rf'(?:[0-9a-fA-F]{{0,4}}:){{2,7}}(?:{ipv4}|[0-9a-fA-F]{{0,4}})'
-        for candidate in re.findall(rf'(?<![\w.])(?:{ipv4}|(?<!:){ipv6}(?!:))(?![\w.])', value):
+        start = r'(?<![^\W_])(?<!\.)'
+        end = r'(?![^\W_]|\.\w)'
+        for candidate in re.findall(rf'{start}(?:{ipv4}|(?<!:){ipv6}(?!:)){end}', value):
             try:
                 address = ipaddress.ip_address(candidate)
             except ValueError:
