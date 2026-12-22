@@ -294,6 +294,16 @@ or `--audio rtx` requests coordinator placement directly. Qualification is on #9
   a 30 s signal and speech (512 generated rows each); restores exact. Its
   cumulative tower-level silence check stays open (RMS ratio 1.65 against
   the official BF16 error); it does not show in served output.
+- **Audio caveats (upstream model behavior):** Muse Spark Open may refuse to
+  transcribe very short speech clips (~1–2 s) in user-facing replies—claiming
+  no audio was provided—even while decoding the spoken words accurately in
+  `reasoning_content`. Prompt token IDs, markers (`<|soft_audio_start|>`,
+  `<|audio|>`, `<|soft_audio_end|>`), and chunked PCM audio embeddings match
+  official `transformers 5.22.1`; longer clips (e.g., ~7 s speech) transcribe
+  verbatim. In mixed image+audio turns, place audio after large images so the
+  audio span stays inside the 2048-token sliding attention window used by 46 of
+  the 62 layers, and lower `reasoning_effort` (or raise `max_tokens`) when
+  thinking is enabled since the template defaults to `xhigh` (`512`).
 - **Latency (min, first use):** image 5.86 s, speech 11–15 ms.
 
 ## Numerics references
