@@ -169,12 +169,24 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
             elif q and not meta.get('a8_decode'):
                 if meta.get('activations', 'a16') != 'a16':
                     raise ValueError(f'EXL3 FITQ Q exact exports require A16 activations: {directory}')
-                if meta.get('warp_specialized') and (
-                        fitq_cooperative_only('fitq', meta['bits'], manifest['role'], manifest['geometry'])
-                        or meta['capacity'] <= 128):
-                    raise ValueError(f'EXL3 FITQ coordinator Q exact exports are cooperative A16 only: {directory}')
-                if meta.get('warp_specialized') and meta.get('route_block', 8) < 16:
-                    raise ValueError(f'EXL3 FITQ Q warp-specialized A16 requires 16+ row blocks: {directory}')
+                if meta.get('warp_specialized'):
+                    if (fitq_cooperative_only('fitq', meta['bits'], manifest['role'], manifest['geometry'])
+                            or meta['capacity'] <= 128):
+                        raise ValueError(f'EXL3 FITQ coordinator Q exact exports are cooperative A16 only: {directory}')
+                    expected_block = ws_route_block(
+                        manifest['geometry'], manifest['role'], meta['intermediate'], meta['capacity'])
+                    tiling = ws_tiling_options(
+                        manifest['geometry'], manifest['role'], '', meta['intermediate'], meta['capacity'],
+                        meta['bits'], 'fitq', tuple(meta['compute']))
+                    if (meta.get('direct') is not False or not meta.get('requires_route_preparation')
+                            or meta.get('route_block', 8) != expected_block
+                            or bool(meta.get('ws_dynamic_tiles', False)) != bool(tiling.get('ws_dynamic_tiles', False))
+                            or ('tile' in tiling and 'tile_requested' not in variant
+                                and meta.get('tile') != list(tiling['tile']))):
+                        raise ValueError(
+                            f'EXL3 FITQ Q warp-specialized A16 must match its {manifest["role"]} '
+                            f'route_block ({expected_block}), ws_dynamic_tiles and tile contract: {directory}'
+                        )
             if q and meta['capacity'] > 128:
                 layout = directory.rsplit('/', 1)[0]
                 identity = tuple(meta[k] for k in ('bits', 'intermediate', 'experts', 'top_k', 'output_dtype'))
@@ -1031,7 +1043,11 @@ def spark_ws_cell(geometry: str, role: str, width: int, capacity: int) -> dict |
 def ws_route_block(geometry: str, role: str, width: int, capacity: int) -> int:
     """Packed-route M block of a warp-specialized prefill export (see
     `warp_specialized`); every cell whose measured arm split the block by
-    capacity carries its own row count here."""
+    capacity carries its own row count here.
+
+    Note: ``CUTEAFD_EXL3_ROUTE_BLOCKS`` applies to cooperative exports only
+    (``route_block`` / ``cooperative_route_block``) and intentionally does not
+    override warp-specialized prefill, including paired FITQ 2.0 Q WS prefill."""
     cell = (coordinator_ws_cell(geometry, role, width, capacity)
             or spark_ws_cell(geometry, role, width, capacity))
     return cell.get('route_block', 64) if cell else 64
@@ -1257,14 +1273,13 @@ def ws_tiling_options(geometry: str, role: str, profile: str, width: int, capaci
             and capacity == 4096 and compute == (12, 1) and codebook == 'mul1'
             and tuple(bits) == (4, 5) and not compact):
         return {'tile': requested or (64, 192, 64, 256), 'ws_dynamic_tiles': True}
-    # Coordinator FITQ 2.0 Q pairs (#1099, #1114): omit the generic `_WS_S14` 128-wide FC1 tile
-    # fallback so SparkInfer keeps 256-wide tiles and 256-thread rotation/activation CTAs
-    # (matching the measured #1099 Arm C and FITQ 2.0 slot prefill programs).
+    # Coordinator FITQ 2.0 Q pairs (#1099, #1114): replace the generic `_WS_S14` 128-wide FC1 tile
+    # fallback with the canonical 256-wide tile so SparkInfer keeps 256-wide tiles and 256-thread
+    # rotation/activation CTAs (matching #1099 Arm C's exact compile cache key and FITQ 2.0 slot
+    # prefill) while letting `verify()` enforce the exact tiling contract without importing torch.
     if role == 'coordinator' and codebook == 'fitq' and tuple(bits) in FITQ_Q_BITS and not compact:
-        options = {'ws_dynamic_tiles': True}
-        if requested is not None:
-            options['tile'] = requested
-        return options
+        tile_n = 256 if width % 256 == 0 and GEOMETRIES[geometry][0] % 256 == 0 else 128
+        return {'ws_dynamic_tiles': True, 'tile': requested or (64, tile_n, 64, tile_n)}
     options = {}
     if ws_dynamic_tiles(geometry, role, width, capacity, compact=compact):
         options['ws_dynamic_tiles'] = True
