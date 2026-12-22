@@ -1040,24 +1040,6 @@ pub fn check_target_head_source(t: &SafetensorsTensorMetadata, hidden: usize, vo
     Ok(())
 }
 
-#[cfg(test)]
-fn check_checkpoint_headers(cfg: &DflashConfig, tensors: &HashMap<String, SafetensorsTensorMetadata>,
-    file_bytes: u64) -> Result<()> {
-    for (name, shape) in cfg.tensor_shapes() {
-        let t = tensors.get(&name).with_context(|| format!("DFlash2 checkpoint has no {name}"))?;
-        ensure!(t.dtype == DType::Bf16,
-            "{name}: DFlash2 checkpoint must be BF16, found {:?}; source-native FP8 requires \
-             a direct fragment packer, other value types are unsupported", t.dtype);
-        let bytes = shape.iter().try_fold(2u64, |n, &d| n.checked_mul(d as u64))
-            .with_context(|| format!("{name}: BF16 tensor byte count overflow"))?;
-        ensure!(t.shape == shape && t.byte_length == bytes,
-            "{name}: shape {:?}/{} bytes, expected BF16 {shape:?}/{bytes} bytes", t.shape, t.byte_length);
-        let end = t.byte_offset.checked_add(t.byte_length).with_context(|| format!("{name}: tensor range overflow"))?;
-        ensure!(end <= file_bytes, "{name} lies past the DFlash2 checkpoint file");
-    }
-    Ok(())
-}
-
 impl<'a> DflashDrafter<'a> {
     pub fn is_head_split(&self) -> bool { self.head_split.is_some() }
 
@@ -1259,6 +1241,9 @@ impl<'a> DflashDrafter<'a> {
         rank: usize, ranks: usize, allocate: &mut super::weights::WeightAllocator<'a, '_>) -> Result<Self> {
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("drafter");
         let source_cfg = DflashConfig { row_window, ..config.clone() };
+        if target_projection == TargetProjection::Bf16 {
+            source_cfg.require_bf16_head_supported()?;
+        }
         let cfg = source_cfg.for_tp(ranks)?;
         let projections = Self::load_projections(programs, &cfg, representation, false, false, max_sequences)?;
         let nvfp4_linear = Self::load_nvfp4_linear(programs, &cfg, representation, false, false, max_sequences)?;
@@ -3012,8 +2997,12 @@ impl<'a> DflashDrafter<'a> {
 
     fn head_call<'h>(&self, head: &'h TargetHead<'h>) -> Result<HeadCall<'h>> {
         Ok(match head {
-            TargetHead::Bf16(owner) => HeadCall::Bf16(self.borrowed_head(owner.buffer)?),
+            TargetHead::Bf16(owner) => {
+                self.cfg.require_bf16_head_supported()?;
+                HeadCall::Bf16(self.borrowed_head(owner.buffer)?)
+            }
             TargetHead::Bf16Buffer(buffer) => {
+                self.cfg.require_bf16_head_supported()?;
                 ensure!(buffer.device_id == self.library.cuda_get_device()?, "draft head borrow on wrong device");
                 HeadCall::Bf16(self.borrowed_head(**buffer)?)
             }
@@ -3037,6 +3026,9 @@ impl<'a> DflashDrafter<'a> {
 
     fn draft_from_rank(&self, sequences: &[DraftSeq], input: DraftInput<'_, '_>, head: HeadCall<'_>,
         serving: bool, paired: bool) -> Result<Vec<Draft>> {
+        if matches!(head, HeadCall::Bf16(_)) {
+            self.cfg.require_bf16_head_supported()?;
+        }
         ensure!(!matches!(head, HeadCall::Bf16(p) if p.is_null()), "DFlash has no borrowed target head");
         let selector = self.score_source() == cuteafd_core::HeadScore::CandidateProbability;
         let trace_features = selector && (!serving || self.trace_features.get());
@@ -4394,48 +4386,180 @@ mod checkpoint_header_tests {
         assert!(draft_input_ids(&[], 17, 8).is_empty());
     }
 
-    fn small_config() -> DflashConfig {
-        DflashConfig { hidden: 128, intermediate: 128, layers: 2, heads: 1, kv_heads: 1, head_dim: 128,
-            eps: 1e-6, theta: 10000., block: 8, group: 16, mask_token: 0, rank: 256,
-            taps: vec![0], vocab: 16, window: RING, row_window: false, sample_from_anchor: false, post_selector_softcap: None, causal: false }
+    fn small_config_json(nvfp4: bool) -> serde_json::Value {
+        let mut raw = serde_json::json!({
+            "hidden_size": 128,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 1,
+            "num_key_value_heads": 1,
+            "head_dim": 128,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10000.0,
+            "sliding_window": RING,
+            "vocab_size": 16,
+            "dflash_config": {
+                "block_size": 8,
+                "conv_group_size": 16,
+                "conv_kernel_size": 2,
+                "mask_token_id": 0,
+                "selector_rank": 256,
+                "selector_top_k": 16,
+                "target_layer_ids": [0]
+            }
+        });
+        if nvfp4 {
+            raw["quantization_config"] = serde_json::json!({
+                "quant_method": "modelopt",
+                "quant_algo": "W4A16_NVFP4",
+                "group_size": 16
+            });
+        }
+        raw
     }
 
-    fn complete_headers(cfg: &DflashConfig) -> (HashMap<String, SafetensorsTensorMetadata>, u64) {
-        let mut end = 0u64;
-        let tensors = cfg.tensor_shapes().into_iter().map(|(name, shape)| {
-            let bytes = shape.iter().product::<usize>() as u64 * 2;
-            let tensor = SafetensorsTensorMetadata { name: name.clone(), dtype: DType::Bf16,
-                shape, byte_offset: end, byte_length: bytes };
-            end += bytes;
-            (name, tensor)
-        }).collect();
-        (tensors, end)
+    fn write_bf16_fixture(snapshot: &Path, raw: &serde_json::Value,
+        mutate: impl FnOnce(&mut Vec<(String, &'static str, Vec<usize>)>)) -> Result<u64> {
+        use cuteafd_loader_placement::plan::testing::{t, write_safetensors};
+        std::fs::write(snapshot.join("config.json"), serde_json::to_vec(raw)?)?;
+        let cfg = DflashConfig::from_value(raw)?;
+        let mut specs: Vec<(String, &'static str, Vec<usize>)> = cfg
+            .tensor_shapes()
+            .into_iter()
+            .map(|(name, shape)| (name, "BF16", shape))
+            .collect();
+        mutate(&mut specs);
+        let st = snapshot.join("model.safetensors");
+        let entries: Vec<_> = specs.iter().map(|(n, dt, s)| t(n, dt, s)).collect();
+        write_safetensors(&st, &entries);
+        Ok(std::fs::metadata(&st)?.len())
+    }
+
+    fn write_nvfp4_fixture(snapshot: &Path, raw: &serde_json::Value,
+        mutate: impl FnOnce(&mut Vec<(String, &'static str, Vec<usize>)>)) -> Result<u64> {
+        use cuteafd_loader_plan::{
+            draft_physical::gqa_weight_recipe_with_kind,
+            draft_representation::{gqa_matrix_storage, GqaMatrixStorage},
+        };
+        use cuteafd_loader_placement::plan::testing::{t, write_safetensors};
+        std::fs::write(snapshot.join("config.json"), serde_json::to_vec(raw)?)?;
+        let cfg = DflashConfig::from_value(raw)?;
+        let specs = std::cell::RefCell::new(Vec::<(String, &'static str, Vec<usize>)>::new());
+        gqa_weight_recipe_with_kind(
+            &cfg, 0, 1,
+            |name, shape| { specs.borrow_mut().push((name.to_owned(), "BF16", shape.to_vec())); Ok(()) },
+            |parts, cols, _axis, kind| {
+                match gqa_matrix_storage(GlmDraftRepresentation::Nvfp4W4a16, kind) {
+                    GqaMatrixStorage::Bf16 => {
+                        for &(name, rows) in parts {
+                            specs.borrow_mut().push((name.to_owned(), "BF16", vec![rows, cols]));
+                        }
+                    }
+                    GqaMatrixStorage::Nvfp4W4a16 => {
+                        for &(name, rows) in parts {
+                            let stem = name.strip_suffix(".weight").unwrap();
+                            specs.borrow_mut().push((name.to_owned(), "U8", vec![rows, cols / 2]));
+                            specs.borrow_mut().push((format!("{stem}.weight_scale"), "F8_E4M3", vec![rows, cols / 16]));
+                            specs.borrow_mut().push((format!("{stem}.weight_scale_2"), "F32", vec![]));
+                        }
+                    }
+                    GqaMatrixStorage::Fp8 => unreachable!(),
+                }
+                Ok(())
+            },
+        )?;
+        let mut specs = specs.into_inner();
+        mutate(&mut specs);
+        let st = snapshot.join("model.safetensors");
+        let entries: Vec<_> = specs.iter().map(|(n, dt, s)| t(n, dt, s)).collect();
+        write_safetensors(&st, &entries);
+        Ok(std::fs::metadata(&st)?.len())
     }
 
     #[test]
-    fn all_checkpoint_headers_are_validated_without_device_allocation() {
-        let cfg = small_config();
-        let (mut tensors, file_bytes) = complete_headers(&cfg);
-        check_checkpoint_headers(&cfg, &tensors, file_bytes).unwrap();
+    fn all_checkpoint_headers_are_validated_without_device_allocation() -> Result<()> {
+        // Regression (#4091 Finding #3): exercise production `check_checkpoint` directly on
+        // on-disk fixtures across BF16, FP8, and NVFP4 instead of a duplicate test-only copy.
+        let dir = tempfile::tempdir()?;
+        let bf16_raw = small_config_json(false);
+        write_bf16_fixture(dir.path(), &bf16_raw, |_| {})?;
+        for fp8 in [None, Some(false), Some(true)] {
+            check_checkpoint(dir.path(), fp8, Some(4), 2)?;
+        }
         let name = "layers.1.self_attn.o_proj.weight";
-        tensors.get_mut(name).unwrap().dtype = DType::F8E4M3;
-        let error = check_checkpoint_headers(&cfg, &tensors, file_bytes).unwrap_err().to_string();
-        assert!(error.contains(name) && error.contains("source-native FP8"));
+        write_bf16_fixture(dir.path(), &bf16_raw, |specs| {
+            specs.iter_mut().find(|(n, _, _)| n == name).unwrap().1 = "F8_E4M3";
+        })?;
+        for fp8 in [None, Some(false), Some(true)] {
+            let error = check_checkpoint(dir.path(), fp8, Some(4), 2).unwrap_err().to_string();
+            assert!(error.contains(name) && error.contains("BF16"), "fp8={fp8:?}: {error}");
+        }
+
+        let nvfp4_dir = tempfile::tempdir()?;
+        let nvfp4_raw = small_config_json(true);
+        write_nvfp4_fixture(nvfp4_dir.path(), &nvfp4_raw, |_| {})?;
+        check_checkpoint(nvfp4_dir.path(), None, Some(4), 2)?;
+        write_nvfp4_fixture(nvfp4_dir.path(), &nvfp4_raw, |specs| {
+            specs.iter_mut().find(|(n, _, _)| n == name).unwrap().1 = "BF16";
+        })?;
+        let error = check_checkpoint(nvfp4_dir.path(), None, Some(4), 2).unwrap_err().to_string();
+        assert!(error.contains(name) && error.contains("U8"), "{error}");
+        Ok(())
     }
 
     #[test]
-    fn later_checkpoint_shape_missing_and_truncated_inputs_are_named() {
-        let cfg = small_config();
-        let (mut tensors, file_bytes) = complete_headers(&cfg);
+    fn later_checkpoint_shape_missing_and_truncated_inputs_are_named() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let bf16_raw = small_config_json(false);
         let name = "layers.1.mlp.down_proj.weight";
-        tensors.get_mut(name).unwrap().shape = vec![64, 256];
-        let error = check_checkpoint_headers(&cfg, &tensors, file_bytes).unwrap_err().to_string();
-        assert!(error.contains(name) && error.contains("shape"));
-        let (mut tensors, file_bytes) = complete_headers(&cfg);
-        tensors.remove(name);
-        assert!(check_checkpoint_headers(&cfg, &tensors, file_bytes).unwrap_err().to_string().contains(name));
-        let (tensors, file_bytes) = complete_headers(&cfg);
-        assert!(check_checkpoint_headers(&cfg, &tensors, file_bytes - 1).unwrap_err().to_string().contains("past"));
+        write_bf16_fixture(dir.path(), &bf16_raw, |specs| {
+            specs.iter_mut().find(|(n, _, _)| n == name).unwrap().2 = vec![64, 256];
+        })?;
+        for fp8 in [None, Some(false), Some(true)] {
+            let error = check_checkpoint(dir.path(), fp8, Some(4), 2).unwrap_err().to_string();
+            assert!(error.contains(name) && error.contains("shape"), "fp8={fp8:?}: {error}");
+        }
+        write_bf16_fixture(dir.path(), &bf16_raw, |specs| {
+            specs.retain(|(n, _, _)| n != name);
+        })?;
+        for fp8 in [None, Some(false), Some(true)] {
+            let error = check_checkpoint(dir.path(), fp8, Some(4), 2).unwrap_err().to_string();
+            assert!(error.contains(name), "fp8={fp8:?}: {error}");
+        }
+        let file_bytes = write_bf16_fixture(dir.path(), &bf16_raw, |_| {})?;
+        std::fs::OpenOptions::new().write(true).open(dir.path().join("model.safetensors"))?
+            .set_len(file_bytes - 1)?;
+        for fp8 in [None, Some(false), Some(true)] {
+            let error = check_checkpoint(dir.path(), fp8, Some(4), 2).unwrap_err().to_string();
+            assert!(
+                error.contains(name) && (error.contains("beyond") || error.contains("past")),
+                "fp8={fp8:?}: {error}"
+            );
+        }
+
+        // Same malformed-header coverage on production NVFP4 admission.
+        let nvfp4_dir = tempfile::tempdir()?;
+        let nvfp4_raw = small_config_json(true);
+        write_nvfp4_fixture(nvfp4_dir.path(), &nvfp4_raw, |specs| {
+            specs.iter_mut().find(|(n, _, _)| n == name).unwrap().2 = vec![64, 128];
+        })?;
+        let error = check_checkpoint(nvfp4_dir.path(), None, Some(4), 2).unwrap_err().to_string();
+        assert!(error.contains(name) && error.contains("shape"), "{error}");
+        write_nvfp4_fixture(nvfp4_dir.path(), &nvfp4_raw, |specs| {
+            specs.retain(|(n, _, _)| n != "layers.1.mlp.down_proj.weight_scale_2");
+        })?;
+        assert!(
+            check_checkpoint(nvfp4_dir.path(), None, Some(4), 2)
+                .unwrap_err()
+                .to_string()
+                .contains("layers.1.mlp.down_proj.weight_scale_2")
+        );
+        let nvfp4_bytes = write_nvfp4_fixture(nvfp4_dir.path(), &nvfp4_raw, |_| {})?;
+        std::fs::OpenOptions::new().write(true).open(nvfp4_dir.path().join("model.safetensors"))?
+            .set_len(nvfp4_bytes - 1)?;
+        let nvfp4_trunc = check_checkpoint(nvfp4_dir.path(), None, Some(4), 2).unwrap_err().to_string();
+        assert!(nvfp4_trunc.contains("beyond") || nvfp4_trunc.contains("past"), "{nvfp4_trunc}");
+        Ok(())
     }
 
     #[test]
@@ -4778,8 +4902,12 @@ mod replay_mode_tests {
             assert!(drafter.has_nvfp4_live(), "nvfp4_w4a16_linear_bf16_live must bind");
             assert!(drafter.fp8_workspace.is_none(), "NVFP4 drafter has zero FP8 scratch");
             drop(arena);
+            device.run(|| {
+                *drafter.workspace.borrow_mut() = Some(drafter.workspace(2)?);
+                drafter.prime_metadata()
+            })?;
 
-            // Reconcile weight receipts against GlmDflashPhysicalLayout (`other_bytes == 0`).
+            // Reconcile EVERY receipt against GlmDflashPhysicalLayout + WeightArenaLayout (`other_bytes == 0`).
             let cap = GlmDraftCapacity::new(4, 2, cfg.block)?;
             let physical = GlmDflashPhysicalLayout::read_tp_with_config(
                 snapshot, &cfg, GlmDraftRepresentation::Nvfp4W4a16, cap, library.sm_count()?, 0,
@@ -4788,29 +4916,197 @@ mod replay_mode_tests {
             let receipts = device.run(|| {
                 drafter.allocation_receipts(CoordinatorDevices::new(&[1])?, "draft")
             })?;
-            let expected_weights: std::collections::BTreeMap<String, u64> = physical
+            let expected_weights: std::collections::BTreeMap<String, (Location, u64, cuteafd_core::memory_layout::Category)> = physical
                 .weight_owners()
-                .map(|a| (format!("draft.{}", a.id), a.bytes))
+                .map(|a| (format!("draft.{}", a.id), (Location::coordinator(0), a.bytes, a.category)))
                 .collect();
-            let actual_weights: std::collections::BTreeMap<String, u64> = receipts
-                .iter()
-                .filter(|r| r.allocation.view.is_some())
-                .map(|r| (r.allocation.id.clone(), r.allocation.bytes))
-                .collect();
+            let mut actual_weights = std::collections::BTreeMap::new();
+            let mut backing = Vec::new();
+            let mut actual_remaining = std::collections::BTreeMap::new();
+            for r in &receipts {
+                if let Some(view) = &r.allocation.view {
+                    assert_eq!(
+                        view.backing,
+                        planned.id(),
+                        "TP{ranks} rank {rank}: weight view {} points to unexpected backing {}",
+                        r.allocation.id,
+                        view.backing
+                    );
+                    assert!(
+                        actual_weights
+                            .insert(
+                                r.allocation.id.clone(),
+                                (r.allocation.location, r.allocation.bytes, r.allocation.category),
+                            )
+                            .is_none(),
+                        "duplicate weight view receipt {}",
+                        r.allocation.id
+                    );
+                } else if r.allocation.id == planned.id() {
+                    backing.push(r);
+                } else {
+                    assert!(
+                        actual_remaining
+                            .insert(
+                                r.allocation.id.clone(),
+                                (r.allocation.location, r.allocation.bytes, r.allocation.category),
+                            )
+                            .is_none(),
+                        "duplicate non-view receipt {}",
+                        r.allocation.id
+                    );
+                }
+            }
             assert_eq!(actual_weights, expected_weights, "TP{ranks} rank {rank} weight receipts");
-            // Backing arena allocation total equals planned arena bytes with zero unexplained bytes.
-            let backing: Vec<_> = receipts
-                .iter()
-                .filter(|r| r.allocation.location == Location::coordinator(0) && r.allocation.id.ends_with(".arena") || r.allocation.bytes == planned.bytes() as u64)
+            // Regression (#4091 Finding #4): assert EXACTLY ONE non-view backing receipt with
+            // expected ID, device location, and arena size, and reconcile every remaining receipt
+            // against the physical plan to prove zero unexplained/extra bytes.
+            assert_eq!(backing.len(), 1, "TP{ranks} rank {rank} must have exactly one backing arena receipt");
+            assert!(backing[0].allocation.view.is_none());
+            assert_eq!(backing[0].allocation.id, planned.id());
+            assert_eq!(backing[0].allocation.location, Location::coordinator(0));
+            assert_eq!(backing[0].allocation.bytes, planned.bytes() as u64);
+            let expected_remaining: std::collections::BTreeMap<String, (Location, u64, cuteafd_core::memory_layout::Category)> = physical
+                .allocations("draft", Location::coordinator(0))
+                .into_iter()
+                .filter(|a| !expected_weights.contains_key(&a.id))
+                // `load_rank` is called directly without `load_tp2`'s `GqaHeadSplit`, which owns `workspace.reduced`.
+                .filter(|a| !(ranks == 2 && a.id == "draft.workspace.reduced"))
+                .map(|a| (a.id, (a.location, a.bytes, a.category)))
                 .collect();
-            assert!(!backing.is_empty());
             assert_eq!(
-                expected_weights.values().sum::<u64>(),
+                actual_remaining, expected_remaining,
+                "TP{ranks} rank {rank} non-weight receipts must match physical layout with zero extra bytes"
+            );
+            assert_eq!(
+                actual_weights.len() + backing.len() + actual_remaining.len(),
+                receipts.len(),
+                "every receipt must be accounted for"
+            );
+            assert_eq!(
+                expected_weights.values().map(|(_, b, _)| *b).sum::<u64>(),
                 planned.payload_bytes() as u64,
                 "TP{ranks} rank {rank} resident weights match WeightArenaLayout"
             );
             stream.drain()?;
             drop(drafter);
+            fixture.finish_ordered_uploads(&library)?;
+            assert_eq!(fixture.mapped_bytes(&library)?, 0);
+        }
+
+        // Regression (#4091 Finding #8): verify runtime fail-closed enforcement for non-unit
+        // `dflash_config.output_multiplier` on the shared BF16 head path (and acceptance on the
+        // target-owned `TargetProjection::Native` + `TargetHead::Launch` path), plus the exact
+        // selector-score divergence prevented by rejecting unscaled BF16 head logits.
+        {
+            let mut scaled_raw = raw_cfg.clone();
+            scaled_raw["dflash_config"]["output_multiplier"] = serde_json::json!(0.19611614);
+            let scaled_cfg = DflashConfig::from_value(&scaled_raw)?;
+            assert_eq!(scaled_cfg.head_logit_multiplier, Some(0.19611614));
+
+            let mut unit_raw = raw_cfg.clone();
+            unit_raw["dflash_config"]["output_multiplier"] = serde_json::json!(1.0);
+            let unit_cfg = DflashConfig::from_value(&unit_raw)?;
+            assert_eq!(unit_cfg.head_logit_multiplier, Some(1.0));
+
+            let reqs = gqa_checkpoint_arena_requests_with_config(
+                snapshot, &scaled_cfg, GlmDraftRepresentation::Nvfp4W4a16, 0, 1,
+            )?;
+            let planned = WeightArenaLayout::new("test/nvfp4-mult", reqs)?;
+            let stream = Stream::new(device)?;
+
+            // 1. `TargetProjection::Bf16` rejects non-unit `output_multiplier` at load time.
+            let arena_reject = DeviceWeightArena::new(device, planned.clone(), crate::shared::memory::TEST_ARENA)?;
+            let mut alloc_reject = |physical: i32, name: &str, bytes: usize| {
+                assert_eq!(physical, 1);
+                arena_reject.view(name, bytes)
+            };
+            let bf16_err = device.run(|| {
+                DflashDrafter::load_rank(
+                    &library, &programs, TargetProjection::Bf16, snapshot, &scaled_cfg, None, stream.raw,
+                    4, 2, vec![0u8; scaled_cfg.hidden * 2], false, GlmDraftRepresentation::Nvfp4W4a16,
+                    fp8_linear::Fp8Scales::Best, fp8_linear::Fp8Rows::W8a16,
+                    cuteafd_core::WindowedPlaneKvLayout::Fp8, 0, 1, &mut alloc_reject,
+                )
+            });
+            let err_msg = bf16_err.err().expect("non-unit output_multiplier must fail on TargetProjection::Bf16").to_string();
+            assert!(err_msg.contains("output_multiplier") && err_msg.contains("TargetHead::Launch"), "{err_msg}");
+            drop(arena_reject);
+
+            // 2. Unit `output_multiplier = 1.0` IS accepted on `TargetProjection::Bf16`.
+            let arena_unit = DeviceWeightArena::new(device, planned.clone(), crate::shared::memory::TEST_ARENA)?;
+            let mut alloc_unit = |physical: i32, name: &str, bytes: usize| {
+                assert_eq!(physical, 1);
+                arena_unit.view(name, bytes)
+            };
+            let unit_drafter = device.run(|| {
+                DflashDrafter::load_rank(
+                    &library, &programs, TargetProjection::Bf16, snapshot, &unit_cfg, None, stream.raw,
+                    4, 2, vec![0u8; unit_cfg.hidden * 2], false, GlmDraftRepresentation::Nvfp4W4a16,
+                    fp8_linear::Fp8Scales::Best, fp8_linear::Fp8Rows::W8a16,
+                    cuteafd_core::WindowedPlaneKvLayout::Fp8, 0, 1, &mut alloc_unit,
+                )
+            })?;
+            drop(arena_unit);
+            drop(unit_drafter);
+
+            // 3. Non-unit `output_multiplier` loads on `TargetProjection::Native`, rejects
+            // `TargetHead::Bf16Buffer` / `ReplayDrafter::draft_tokens` (BF16 head path), and
+            // admits `TargetHead::Launch` so the target head applies its multiplier before top-k.
+            let arena_native = DeviceWeightArena::new(device, planned, crate::shared::memory::TEST_ARENA)?;
+            let mut alloc_native = |physical: i32, name: &str, bytes: usize| {
+                assert_eq!(physical, 1);
+                arena_native.view(name, bytes)
+            };
+            let native_drafter = device.run(|| {
+                DflashDrafter::load_rank(
+                    &library, &programs, TargetProjection::Native, snapshot, &scaled_cfg, None, stream.raw,
+                    4, 2, vec![0u8; scaled_cfg.hidden * 2], false, GlmDraftRepresentation::Nvfp4W4a16,
+                    fp8_linear::Fp8Scales::Best, fp8_linear::Fp8Rows::W8a16,
+                    cuteafd_core::WindowedPlaneKvLayout::Fp8, 0, 1, &mut alloc_native,
+                )
+            })?;
+            drop(arena_native);
+            let dummy_head = CuteafdDeviceBuffer {
+                ptr: 256usize as *mut c_void,
+                bytes: scaled_cfg.vocab * scaled_cfg.hidden * 2,
+                device_id: 1,
+                flags: 0,
+            };
+            let seqs = [DraftSeq { slot: 0, anchor: 1, position: 0, valid_from: 0 }];
+            let anchor_rows = vec![0u8; scaled_cfg.hidden * 2];
+            device.run(|| {
+                let err = native_drafter
+                    .draft(&seqs, &anchor_rows, TargetHead::Bf16Buffer(&dummy_head))
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("output_multiplier"), "TargetHead::Bf16Buffer must fail closed: {err}");
+                let replay_err = ReplayDrafter::draft_tokens(
+                    &native_drafter,
+                    &[(0, 1, 0)],
+                    &anchor_rows,
+                    dummy_head.ptr,
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(replay_err.contains("output_multiplier"), "ReplayDrafter BF16 head must fail closed: {replay_err}");
+                assert!(native_drafter.head_call(&TargetHead::Launch(Box::new(|_, _, _, _| Ok(())))).is_ok());
+                Ok(())
+            })?;
+            // Demonstrate the exact selector scoring difference guarded by this check:
+            // raw unary logits [10.0, 6.0] + learned selector corrections [0.0, 1.5]
+            // choose token 0 without `output_multiplier = 0.19611614` (10.0 > 7.5),
+            // whereas multiplying unary logits first yields [1.961, 2.677] -> token 1.
+            let mult = scaled_cfg.head_logit_multiplier.unwrap();
+            let raw_unary = [10.0f32, 6.0f32];
+            let selector_corr = [0.0f32, 1.5f32];
+            let unscaled_scores = [raw_unary[0] + selector_corr[0], raw_unary[1] + selector_corr[1]];
+            let scaled_scores = [raw_unary[0] * mult + selector_corr[0], raw_unary[1] * mult + selector_corr[1]];
+            assert!(unscaled_scores[0] > unscaled_scores[1]);
+            assert!(scaled_scores[1] > scaled_scores[0]);
+
+            stream.drain()?;
+            drop(native_drafter);
             fixture.finish_ordered_uploads(&library)?;
             assert_eq!(fixture.mapped_bytes(&library)?, 0);
         }

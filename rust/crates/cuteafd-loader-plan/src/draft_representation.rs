@@ -353,6 +353,21 @@ impl GlmDraftRuntimeLayout {
                     sum(conv_layer.iter().map(|s| Ok::<_, GlmDraftStorageError>(alloc(mul(2, mul(s.k, s.n)?)?))).collect::<Result<Vec<_>, _>>()?)?,
                 )?,
             )?;
+            // Apply the 256-byte device allocation floor per auxiliary tensor and codebook
+            // (matches `gqa_arena_requests` and `GlmDflashPhysicalLayout`, including small
+            // `head_dim = 64` geometries where 128-byte Q/K norms floor to 256 B each).
+            let nvfp4_bf16_auxiliary = add(
+                mul(2, alloc(mul(2, h)?))?,
+                mul(
+                    g.layers,
+                    sum([
+                        mul(2, alloc(mul(2, h)?))?,
+                        mul(2, alloc(mul(8, h)?))?,
+                        mul(2, alloc(mul(2, g.head_dim)?))?,
+                    ])?,
+                )?,
+            )?;
+            let nvfp4_bf16_codebooks = mul(2, alloc(mul(2, mul(g.vocab, g.selector_rank)?)?))?;
             GlmDraftWeightLayout {
                 bf16_values,
                 fp8_values: 0,
@@ -360,8 +375,8 @@ impl GlmDraftRuntimeLayout {
                 nvfp4_values,
                 nvfp4_scales,
                 nvfp4_scale2,
-                bf16_auxiliary,
-                bf16_codebooks,
+                bf16_auxiliary: nvfp4_bf16_auxiliary,
+                bf16_codebooks: nvfp4_bf16_codebooks,
                 max_load_staging: 0,
             }
         } else {
@@ -1019,5 +1034,24 @@ mod tests {
             &flash_dspark(), 20, 8, 188, GlmDraftRepresentation::Nvfp4W4a16, 0,
             cuteafd_core::GqaPlaneKvLayout::Bf16
         ).is_err());
+
+        // Small head_dim=64 geometry (2 query heads -> o_proj K=128): each 128 B Q/K norm
+        // floors to 256 B (+256 B/layer over the unfloored aggregate).
+        let small = GlmDraftGeometry {
+            hidden: 128,
+            intermediate: 128,
+            layers: 3,
+            heads: 2,
+            kv_heads: 1,
+            head_dim: 64,
+            taps: 1,
+            vocab: 16,
+            conv_group: 16,
+            selector_rank: 256,
+        };
+        let small_cap = GlmDraftCapacity::new(4, 2, 8).unwrap();
+        let small_nvfp4 = GlmDraftRuntimeLayout::new(small, GlmDraftRepresentation::Nvfp4W4a16, small_cap, 2048).unwrap();
+        let unfloored_aux = 2 * (2 * small.hidden + small.layers * (10 * small.hidden + 2 * small.head_dim));
+        assert_eq!(small_nvfp4.weights.bf16_auxiliary, unfloored_aux + 256 * small.layers);
     }
 }

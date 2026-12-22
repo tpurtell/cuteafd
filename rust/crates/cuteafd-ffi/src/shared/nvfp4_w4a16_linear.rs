@@ -487,7 +487,27 @@ fn validate_base_spec(spec: &ProgramSpec) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// Validate one raw manifest entry during `Programs::attach` (after `live_twin_exact_form`
+/// Validate one raw manifest entry (exact or `_live` twin) using the exact same
+/// normalized-entry contract across `Programs::attach` and CPU-only placement.
+pub(crate) fn validate_manifest_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> anyhow::Result<()> {
+    let exact = crate::programs::live_twin_exact_form(spec, entry)?;
+    if exact.is_some() {
+        ensure!(
+            entry["pointers"].as_array().and_then(|p| p.last()).is_some_and(|p| {
+                p["name"] == crate::LIVE_ROWS_POINTER
+                    && p["dtype"] == "int32"
+                    && p["shape"] == "[1]"
+                    && p["role"] == "in"
+            }),
+            "{}: invalid nvfp4_w4a16_linear live_rows_ptr",
+            spec.name
+        );
+    }
+    let (spec, base) = exact.as_ref().map_or((spec, entry), |(s, e)| (s, e));
+    validate_entry(spec, base)
+}
+
+/// Validate one normalized exact-row manifest entry (after `live_twin_exact_form`
 /// strips any `_live` twin back to its exact form).
 pub(crate) fn validate_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> anyhow::Result<()> {
     validate_base_spec(spec).map_err(|reason| anyhow::anyhow!("{}: {reason}", spec.name))?;
@@ -577,7 +597,7 @@ fn parse_manifest_entry(manifest: &serde_json::Value, target_name: &str) -> Resu
 /// Fail closed on the `nvfp4_w4a16_linear_bf16` ABI during CPU-only placement.
 pub fn validate_package_geometry(manifest: &serde_json::Value, max_rows: usize) -> Result<String> {
     let (spec, entry) = parse_manifest_entry(manifest, BASE_NAME)?;
-    validate_entry(&spec, &entry).map_err(|e| contract(BASE_NAME.to_owned(), e.to_string()))?;
+    validate_manifest_entry(&spec, &entry).map_err(|e| contract(BASE_NAME.to_owned(), e.to_string()))?;
     require_rows(&spec, max_rows)?;
     Ok(BASE_NAME.to_owned())
 }
@@ -585,22 +605,12 @@ pub fn validate_package_geometry(manifest: &serde_json::Value, max_rows: usize) 
 /// Fail closed on the `nvfp4_w4a16_linear_bf16_live` twin during CPU-only placement.
 pub fn validate_package_live_twin(manifest: &serde_json::Value, max_rows: usize) -> Result<String> {
     let (base_spec, base_entry) = parse_manifest_entry(manifest, BASE_NAME)?;
-    validate_entry(&base_spec, &base_entry).map_err(|e| contract(BASE_NAME.to_owned(), e.to_string()))?;
+    validate_manifest_entry(&base_spec, &base_entry).map_err(|e| contract(BASE_NAME.to_owned(), e.to_string()))?;
     require_rows(&base_spec, max_rows)?;
     let (live_spec, live_entry) = parse_manifest_entry(manifest, LIVE_NAME)?;
+    validate_manifest_entry(&live_spec, &live_entry).map_err(|e| contract(LIVE_NAME.to_owned(), e.to_string()))?;
     crate::validate_live_twin(&base_spec, &live_spec, &[])
         .map_err(|e| contract(LIVE_NAME.to_owned(), e.to_string()))?;
-    let live_ptrs = live_entry["pointers"]
-        .as_array()
-        .ok_or_else(|| contract(LIVE_NAME.to_owned(), "program pointers".into()))?;
-    if !live_ptrs.last().is_some_and(|p| {
-        p["name"] == crate::LIVE_ROWS_POINTER
-            && p["dtype"] == "int32"
-            && p["shape"] == "[1]"
-            && p["role"] == "in"
-    }) {
-        return Err(contract(LIVE_NAME.to_owned(), "invalid live_rows_ptr metadata".into()));
-    }
     Ok(LIVE_NAME.to_owned())
 }
 
@@ -771,11 +781,43 @@ mod tests {
         std::fs::write(&bad_path, serde_json::to_vec(&bad)?)?;
         assert!(library.programs()?.with_manifest(&bad_path).is_err());
 
-        let mut bad_live = manifest;
+        let mut bad_live = manifest.clone();
         bad_live["programs"][1]["pointers"][5]["dtype"] = serde_json::json!("int64");
         let bad_live_path = fixture.directory().join("nvfp4_w4a16_linear_bad_live.json");
         std::fs::write(&bad_live_path, serde_json::to_vec(&bad_live)?)?;
         assert!(library.programs()?.with_manifest(&bad_live_path).is_err());
+
+        // Regression (#4091 Finding #1): mutating ONLY the live entry (`programs[1]`) across
+        // pointer dtype/shape/role on the first five pointers, scalar names, or live_rows_ptr
+        // metadata must fail closed identically in CPU-only `validate_package_live_twin` AND
+        // `Programs::attach`.
+        let live_only_cases: [(&str, Box<dyn Fn(&mut serde_json::Value)>); 8] = [
+            ("live_x_dtype", Box::new(|m| m["programs"][1]["pointers"][0]["dtype"] = serde_json::json!("float16"))),
+            ("live_weight_shape", Box::new(|m| m["programs"][1]["pointers"][1]["shape"] = serde_json::json!("[n,k]"))),
+            ("live_scale_role", Box::new(|m| m["programs"][1]["pointers"][2]["role"] = serde_json::json!("out"))),
+            ("live_scale2_dtype", Box::new(|m| m["programs"][1]["pointers"][3]["dtype"] = serde_json::json!("bfloat16"))),
+            ("live_out_role", Box::new(|m| m["programs"][1]["pointers"][4]["role"] = serde_json::json!("in"))),
+            ("live_scalar_name", Box::new(|m| m["programs"][1]["scalars"][3]["name"] = serde_json::json!("stride"))),
+            ("live_rows_ptr_shape", Box::new(|m| m["programs"][1]["pointers"][5]["shape"] = serde_json::json!("[rows]"))),
+            ("live_rows_ptr_role", Box::new(|m| m["programs"][1]["pointers"][5]["role"] = serde_json::json!("out"))),
+        ];
+        for (label, mutate) in live_only_cases {
+            let mut mutated = manifest.clone();
+            mutate(&mut mutated);
+            // Base entry is untouched and still passes base validation.
+            assert!(validate_package_geometry(&mutated, 16).is_ok(), "{label}: base unexpectedly failed");
+            // Both CPU-only placement and Programs::attach must reject the malformed live entry.
+            assert!(
+                validate_package_live_twin(&mutated, 16).is_err(),
+                "{label}: validate_package_live_twin must reject malformed live entry"
+            );
+            let bad_path = fixture.directory().join(format!("nvfp4_w4a16_{label}.json"));
+            std::fs::write(&bad_path, serde_json::to_vec(&mutated)?)?;
+            assert!(
+                library.programs()?.with_manifest(&bad_path).is_err(),
+                "{label}: Programs::attach must reject malformed live entry"
+            );
+        }
         Ok(())
     }
 }

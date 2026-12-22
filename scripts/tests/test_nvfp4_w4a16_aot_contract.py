@@ -125,6 +125,61 @@ def test_nvfp4_w4a16_standalone_worklist_and_capability_gating(monkeypatch, tmp_
     assert work_sm121 == []
 
 
+def test_nvfp4_w4a16_combined_with_ergo_attention_preserves_every_ergo_index(monkeypatch, tmp_path: Path) -> None:
+    """Regression (#4091 Finding #2): selecting nvfp4_w4a16 + ergo_attention on SM120
+    must append nvfp4_w4a16 strictly after the Ergo tail so zero Ergo indices shift."""
+    mod, _ = _load_dsv4_exporter(monkeypatch, supports_nvfp4=True)
+    # Stub Ergo producer modules just enough for CPU-only build_worklist enumeration.
+    import export_b12x_ergo_aot as ergo
+
+    monkeypatch.setattr(ergo, "_wire_quantizer", lambda: ("wire", {"hidden": 8192}))
+    widths = (512, 640, 768, 1024, 2048, 4096)
+    for submod, symbols in {
+        "integration.cuteafd.ergo_attention": (
+            "compile_ergo_qkv_post_aot",
+            "compile_ergo_attention_aot",
+            "compile_ergo_swa_commit_aot",
+        ),
+        "integration.cuteafd.ergo_residual": (
+            "compile_ergo_norm_aot",
+            "compile_ergo_residual_gate_aot",
+        ),
+        "integration.cuteafd.rope": ("compile_rope_tables_aot",),
+    }.items():
+        stub = types.ModuleType("b12x." + submod)
+        stub.WIDTHS = widths
+        stub.LOCAL_WIDTHS = (2048, 4096)
+        for symbol in symbols:
+            setattr(stub, symbol, lambda _symbol=symbol, **kw: (_symbol, kw))
+        monkeypatch.setitem(sys.modules, stub.__name__, stub)
+
+    props = SimpleNamespace(major=12, minor=0, multi_processor_count=188)
+    args_ergo = mod.parse_args(["--output-dir", str(tmp_path), "--geometry", "ergo_attention"])
+    _, work_ergo = mod.build_worklist(args_ergo, props)
+    stems_ergo = [mod.program_stem(f, s, op) for f, s, op, *_ in work_ergo]
+    assert "ergo_attention_gqa_h64_full_bf16" in stems_ergo
+    assert "draft_bf16_k8192_n32768" in stems_ergo
+    assert "draft_bf16_k16384_n8192" in stems_ergo
+
+    args_combined = mod.parse_args(
+        ["--output-dir", str(tmp_path), "--geometry", "ergo_attention,nvfp4_w4a16"]
+    )
+    _, work_combined = mod.build_worklist(args_combined, props)
+    stems_combined = [mod.program_stem(f, s, op) for f, s, op, *_ in work_combined]
+
+    assert stems_combined[: len(stems_ergo)] == stems_ergo
+    assert stems_combined[len(stems_ergo) :] == [
+        "nvfp4_w4a16_linear_bf16",
+        "nvfp4_w4a16_linear_bf16_live",
+    ]
+    for stem in (
+        "ergo_attention_gqa_h64_full_bf16",
+        "draft_bf16_k8192_n32768",
+        "draft_bf16_k16384_n8192",
+    ):
+        assert stems_combined.index(stem) == stems_ergo.index(stem)
+
+
 def test_nvfp4_w4a16_placement_group_assignment_and_manifest_fixture() -> None:
     sys.path.insert(0, str(ROOT / "scripts/lib"))
     from placement_groups import catalog

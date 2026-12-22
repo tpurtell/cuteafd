@@ -299,7 +299,7 @@ pub struct ProgramSpec {
 /// The exact-row form of a zero-waste `*_live` twin entry: the name without
 /// `_live`, the trailing `live_rows_ptr` dropped and `live_rows` removed from the
 /// geometry. `None` for an exact-row entry.
-fn live_twin_exact_form(spec: &ProgramSpec, entry: &serde_json::Value)
+pub(crate) fn live_twin_exact_form(spec: &ProgramSpec, entry: &serde_json::Value)
     -> Result<Option<(ProgramSpec, serde_json::Value)>> {
     if entry["geometry"].get("live_rows").is_none_or(|live| live == false) {
         ensure!(!spec.name.ends_with("_live"), "{}: a _live program must declare live_rows: true", spec.name);
@@ -736,16 +736,7 @@ impl<'a> Programs<'a> {
                 // The private reader requires an exact row count. Reject twins before stripping _live.
                 crate::ergo::bms_reader::validate_entry(spec, entry)?;
             } else if name.starts_with("nvfp4_w4a16_linear_") {
-                let exact = live_twin_exact_form(spec, entry)?;
-                let (spec, base) = exact.as_ref().map_or((&*spec, entry), |(spec, entry)| (spec, entry));
-                if exact.is_some() {
-                    ensure!(
-                        entry["pointers"].as_array().and_then(|p| p.last()).is_some_and(|p|
-                            p["dtype"] == "int32" && p["shape"] == "[1]" && p["role"] == "in"),
-                        "{name}: invalid nvfp4_w4a16_linear live_rows_ptr"
-                    );
-                }
-                super::nvfp4_w4a16_linear::validate_entry(spec, base)?;
+                super::nvfp4_w4a16_linear::validate_manifest_entry(spec, entry)?;
             } else if name.starts_with("ergo_") {
                 // An Ergo `*_live` twin (#320) validates as its exact form; its binding
                 // re-checks it against the exact program (`validate_live_twin`).

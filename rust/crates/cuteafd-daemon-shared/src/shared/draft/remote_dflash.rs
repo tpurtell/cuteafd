@@ -46,6 +46,9 @@ impl<'a> RemoteDflash<'a> {
         let library = draft.device.library;
         ensure!(draft.device.id == prepared.stream.device.id, "remote draft owner disagrees with prepared stream");
         let c = &draft.cfg;
+        if target_projection == TargetProjection::Bf16 {
+            c.require_bf16_head_supported()?;
+        }
         let rows = draft.max_batch_sequences().checked_mul(c.block)
             .ok_or_else(|| anyhow::anyhow!("remote draft rows overflow"))?;
         let inventory = cuteafd_loader_plan::placement::draft::remote_dflash_bridge_demands(
@@ -107,11 +110,13 @@ impl<'a> RemoteDflash<'a> {
         rows: usize, serving: bool, stream: *mut c_void) -> Result<()> {
         self.target.device.run(|| match head {
             TargetHead::Bf16(weight) if serving => {
+                self.draft.cfg.require_bf16_head_supported()?;
                 // SAFETY: target-owned weight and admitted scratch stay live on this stream.
                 unsafe { crate::shared::draft::launch_bf16_head(self.target.head.as_ref().ok_or_else(|| anyhow::anyhow!("BF16 bridge head was not prepared before serving"))?,
                     hidden.cast(), weight.buffer.ptr.cast(), logits.cast(), rows, stream) }
             }
             TargetHead::Bf16(weight) => {
+                self.draft.cfg.require_bf16_head_supported()?;
                 // SAFETY: target head and admitted operands share the target stream.
                 unsafe { crate::shared::speculation::dflash::launch_draft_head(self.draft.device.library,
                     self.target.head.as_ref().ok_or_else(|| anyhow::anyhow!("BF16 bridge head was not prepared before serving"))?, hidden, weight.buffer.ptr.cast_const(), logits.cast(), rows,

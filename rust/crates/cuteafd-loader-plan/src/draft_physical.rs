@@ -81,6 +81,11 @@ pub struct GlmDflashConfig {
     pub sample_from_anchor: bool,
     /// The selector applies this cap to the corrected score, not the unary logit.
     pub post_selector_softcap: Option<f32>,
+    /// Optional multiplicative scale on target vocabulary-head logits (`dflash_config.output_multiplier`).
+    /// Non-unit values (`!= 1.0`) require `TargetProjection::Native` + `TargetHead::Launch` so the
+    /// target head applies the multiplier before top-k / selector correction; the shared BF16 head
+    /// path fails closed via [`Self::require_bf16_head_supported`].
+    pub head_logit_multiplier: Option<f32>,
     /// Block row r attends to block rows 0..=r only ([`crate::formats::dflash::block_causal`]).
     pub causal: bool,
 }
@@ -147,8 +152,22 @@ impl GlmDflashConfig {
             row_window: false,
             sample_from_anchor: false,
             post_selector_softcap,
+            head_logit_multiplier: d.output_multiplier,
             causal,
         })
+    }
+
+    /// Fail closed when the shared BF16 head path (`TargetProjection::Bf16` / `TargetHead::Bf16*`)
+    /// cannot apply this checkpoint's `dflash_config.output_multiplier`.
+    pub fn require_bf16_head_supported(&self) -> Result<()> {
+        if let Some(mult) = self.head_logit_multiplier {
+            ensure!(
+                mult == 1.0,
+                "DFlash2 shared BF16 head path does not support non-unit dflash_config.output_multiplier={mult}; \
+                 use TargetProjection::Native + TargetHead::Launch so the target head applies its multiplier"
+            );
+        }
+        Ok(())
     }
 
     pub fn mla(cfg: &crate::formats::dflash::MlaDflashConfig) -> Self {
@@ -157,6 +176,7 @@ impl GlmDflashConfig {
             eps: cfg.eps as f32, theta: 0.0, block: cfg.block, group: cfg.group,
             mask_token: cfg.mask_token, rank: cfg.selector_rank, taps: cfg.taps.clone(), vocab: cfg.vocab,
             window: 0, row_window: false, sample_from_anchor: cfg.drafts() == cfg.block, post_selector_softcap: None,
+            head_logit_multiplier: None,
             causal: cfg.kind == cuteafd_core::coordinator_programs::MlaDraftKind::CausalDflash2 }
     }
 
@@ -698,7 +718,7 @@ mod arena_tests {
         use crate::{draft_representation::draft_weight_role, draft_representation::DraftWeightRole};
         let cfg = GlmDflashConfig { hidden:256,intermediate:256,layers:2,heads:2,kv_heads:1,head_dim:128,
             eps:1e-6,theta:10000.,block:8,group:16,mask_token:0,rank:256,taps:vec![0,1],vocab:32,
-            window:2048,row_window:true,sample_from_anchor:false, post_selector_softcap: None, causal: false };
+            window:2048,row_window:true,sample_from_anchor:false, post_selector_softcap: None, head_logit_multiplier: None, causal: false };
         let native = gqa_arena_requests(&cfg,GlmDraftRepresentation::Bf16Only,0,1)?
             .into_iter().collect::<std::collections::BTreeMap<_,_>>();
         let fp8 = gqa_arena_requests(&cfg,GlmDraftRepresentation::Fp8Only,0,1)?
@@ -907,10 +927,24 @@ mod arena_tests {
         verify_muse_glimmer_snapshot(root.path())?;
 
         // Validate optional `final_logit_softcapping` and `output_multiplier` in `dflash_config`.
+        assert_eq!(cfg.head_logit_multiplier, None);
+        assert!(cfg.require_bf16_head_supported().is_ok());
+
+        let mut with_unit = raw.clone();
+        with_unit["dflash_config"]["output_multiplier"] = serde_json::json!(1.0);
+        let unit_cfg = GlmDflashConfig::from_value(&with_unit)?;
+        assert_eq!(unit_cfg.head_logit_multiplier, Some(1.0));
+        assert!(unit_cfg.require_bf16_head_supported().is_ok());
+
         let mut with_opts = raw.clone();
         with_opts["dflash_config"]["final_logit_softcapping"] = serde_json::json!(20.0);
         with_opts["dflash_config"]["output_multiplier"] = serde_json::json!(0.19611614);
-        assert!(GlmDflashConfig::from_value(&with_opts).is_ok());
+        let scaled_cfg = GlmDflashConfig::from_value(&with_opts)?;
+        assert_eq!(scaled_cfg.head_logit_multiplier, Some(0.19611614));
+        assert!(
+            scaled_cfg.require_bf16_head_supported().is_err(),
+            "non-unit output_multiplier must fail closed on the shared BF16 head path"
+        );
         for (key, bad) in [
             ("final_logit_softcapping", serde_json::json!(0.0)),
             ("final_logit_softcapping", serde_json::json!(-5.0)),
@@ -1005,6 +1039,42 @@ mod arena_tests {
         let small = GlmDflashConfig { heads: 2, kv_heads: 2, head_dim: 64, intermediate: 128, ..cfg.clone() };
         assert!(gqa_arena_requests(&small, GlmDraftRepresentation::Nvfp4W4a16, 0, 1).is_ok());
         assert!(gqa_arena_requests(&small, GlmDraftRepresentation::Nvfp4W4a16, 0, 2).is_err());
+
+        // Regression (#4091 Finding #7): small head_dim=64 geometry (2 query heads -> o_proj K=128)
+        // must reconcile runtime resident total against WeightArenaLayout and GlmDflashPhysicalLayout
+        // with zero delta (each 128 B Q/K norm floors to 256 B).
+        let small_d64 = GlmDflashConfig {
+            hidden: 128,
+            intermediate: 128,
+            layers: 2,
+            heads: 2,
+            kv_heads: 1,
+            head_dim: 64,
+            ..cfg.clone()
+        };
+        let small_cap = GlmDraftCapacity::new(4, 2, small_d64.block)?;
+        let small_runtime = small_d64.runtime_layout(GlmDraftRepresentation::Nvfp4W4a16, small_cap)?;
+        let small_reqs = gqa_arena_requests(&small_d64, GlmDraftRepresentation::Nvfp4W4a16, 0, 1)?;
+        let small_arena = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new("small-d64", small_reqs)?;
+        let small_physical = GlmDflashPhysicalLayout::new(
+            &small_d64,
+            GlmDraftRepresentation::Nvfp4W4a16,
+            small_cap,
+            188,
+            0,
+            cuteafd_core::WindowedPlaneKvLayout::Fp8,
+        )?;
+        assert_eq!(small_arena.padding_bytes(), 0);
+        assert_eq!(
+            small_runtime.weights.resident_bytes()?,
+            small_arena.bytes() as u64,
+            "head_dim=64 runtime resident total must match WeightArenaLayout with delta == 0"
+        );
+        assert_eq!(
+            small_runtime.weights.resident_bytes()?,
+            small_physical.resident_weights().0,
+            "head_dim=64 runtime resident total must match GlmDflashPhysicalLayout"
+        );
 
         // MLA drafter fails closed on Nvfp4W4a16.
         let mla_cfg = crate::formats::dflash::MlaDflashConfig {

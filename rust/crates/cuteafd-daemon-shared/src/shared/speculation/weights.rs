@@ -205,15 +205,17 @@ pub struct Nvfp4LaunchSlice {
     pub n: usize,
 }
 
-/// Compute exact packed weight (`first * (k / 2)`), group-scale (`first * (k / 16)`),
-/// scalar `weight_scale_2`, and BF16 output byte offsets for `rows[first..first + n]`.
-pub fn plan_nvfp4_slices(
+/// Validate and visit exact packed weight (`first * (k / 2)`), group-scale (`first * (k / 16)`),
+/// scalar `weight_scale_2`, and BF16 output byte offsets for `rows[first..first + n]` with zero
+/// heap allocation. Always validates complete contiguous coverage before invoking `visit`.
+pub fn visit_nvfp4_slices(
     parts: &[Nvfp4Part],
     total_rows: usize,
     k: usize,
     first: usize,
     n: usize,
-) -> Result<Vec<Nvfp4LaunchSlice>> {
+    mut visit: impl FnMut(Nvfp4LaunchSlice) -> Result<()>,
+) -> Result<()> {
     ensure!(k > 0 && k % 128 == 0, "NVFP4 W4A16 K={k} must be a positive multiple of 128");
     ensure!(
         n > 0 && first.checked_add(n).is_some_and(|end| end <= total_rows),
@@ -223,34 +225,77 @@ pub fn plan_nvfp4_slices(
     let weight_row_bytes = k / 2;
     let scale_row_bytes = k / 16;
     let end = first + n;
+    // Common fused fast path: one partition covering the whole matrix.
+    if let [part] = parts {
+        ensure!(
+            part.row_offset == 0 && part.rows == total_rows,
+            "NVFP4 weight single part {}..+{} does not cover 0..{total_rows}",
+            part.row_offset,
+            part.rows
+        );
+        let weight_byte_offset = first
+            .checked_mul(weight_row_bytes)
+            .context("NVFP4 weight byte offset overflow")?;
+        let scale_byte_offset = first
+            .checked_mul(scale_row_bytes)
+            .context("NVFP4 scale byte offset overflow")?;
+        return visit(Nvfp4LaunchSlice {
+            weight_byte_offset,
+            scale_byte_offset,
+            scale2_byte_offset: part.scale2_byte_offset,
+            out_byte_offset: 0,
+            n,
+        });
+    }
+    // Multi-part path: validate complete contiguous coverage and arithmetic before visiting.
     let mut covered = first;
-    let mut slices = Vec::with_capacity(parts.len());
     for part in parts {
         let part_end = part.row_offset.checked_add(part.rows).context("NVFP4 part row overflow")?;
         let lo = first.max(part.row_offset);
         let hi = end.min(part_end);
         if lo < hi {
             ensure!(lo == covered, "NVFP4 weight parts have a gap or overlap at row {lo}");
-            let weight_byte_offset = lo
-                .checked_mul(weight_row_bytes)
+            lo.checked_mul(weight_row_bytes)
                 .context("NVFP4 weight byte offset overflow")?;
-            let scale_byte_offset = lo
-                .checked_mul(scale_row_bytes)
+            lo.checked_mul(scale_row_bytes)
                 .context("NVFP4 scale byte offset overflow")?;
-            let out_byte_offset = (lo - first)
+            (lo - first)
                 .checked_mul(2)
                 .context("NVFP4 output byte offset overflow")?;
-            slices.push(Nvfp4LaunchSlice {
-                weight_byte_offset,
-                scale_byte_offset,
-                scale2_byte_offset: part.scale2_byte_offset,
-                out_byte_offset,
-                n: hi - lo,
-            });
             covered = hi;
         }
     }
     ensure!(covered == end, "NVFP4 weight parts did not cover requested slice {first}..{end}");
+    for part in parts {
+        let part_end = part.row_offset + part.rows;
+        let lo = first.max(part.row_offset);
+        let hi = end.min(part_end);
+        if lo < hi {
+            visit(Nvfp4LaunchSlice {
+                weight_byte_offset: lo * weight_row_bytes,
+                scale_byte_offset: lo * scale_row_bytes,
+                scale2_byte_offset: part.scale2_byte_offset,
+                out_byte_offset: (lo - first) * 2,
+                n: hi - lo,
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Collect checked [`Nvfp4LaunchSlice`] plans for `rows[first..first + n]`.
+pub fn plan_nvfp4_slices(
+    parts: &[Nvfp4Part],
+    total_rows: usize,
+    k: usize,
+    first: usize,
+    n: usize,
+) -> Result<Vec<Nvfp4LaunchSlice>> {
+    let mut slices = Vec::with_capacity(parts.len());
+    visit_nvfp4_slices(parts, total_rows, k, first, n, |slice| {
+        slices.push(slice);
+        Ok(())
+    })?;
     Ok(slices)
 }
 
@@ -310,18 +355,27 @@ impl Nvfp4Weight<'_> {
             "NVFP4 W4A16 weight input width {} differs from call K={k}",
             self.cols
         );
-        let slices = plan_nvfp4_slices(&self.parts, self.rows, k, first, n)?;
-        let w_base = self.weight.buffer.ptr.cast::<u8>();
-        let s_base = self.weight_scale.buffer.ptr.cast::<u8>();
-        let s2_base = self.weight_scale_2.buffer.ptr.cast::<u8>();
-        let o_base = out.cast::<u8>();
-        for slice in slices {
+        let check_slice_bounds = |slice: Nvfp4LaunchSlice| -> Result<()> {
             ensure!(
                 slice.weight_byte_offset.checked_add(slice.n * (k / 2)).is_some_and(|e| e <= self.weight.buffer.bytes)
                     && slice.scale_byte_offset.checked_add(slice.n * (k / 16)).is_some_and(|e| e <= self.weight_scale.buffer.bytes)
                     && slice.scale2_byte_offset.checked_add(4).is_some_and(|e| e <= self.weight_scale_2.buffer.bytes),
                 "NVFP4 W4A16 slice exceeds allocated weight buffers"
             );
+            Ok(())
+        };
+        if self.parts.len() > 1 {
+            // Fail closed on any out-of-bounds slice before dispatching the first launch.
+            visit_nvfp4_slices(&self.parts, self.rows, k, first, n, check_slice_bounds)?;
+        }
+        let w_base = self.weight.buffer.ptr.cast::<u8>();
+        let s_base = self.weight_scale.buffer.ptr.cast::<u8>();
+        let s2_base = self.weight_scale_2.buffer.ptr.cast::<u8>();
+        let o_base = out.cast::<u8>();
+        visit_nvfp4_slices(&self.parts, self.rows, k, first, n, |slice| {
+            if self.parts.len() == 1 {
+                check_slice_bounds(slice)?;
+            }
             // SAFETY: offsets and byte ranges were checked against the retained weight allocations above.
             let w_ptr = unsafe { w_base.add(slice.weight_byte_offset) }.cast();
             let s_ptr = unsafe { s_base.add(slice.scale_byte_offset) }.cast();
@@ -343,8 +397,8 @@ impl Nvfp4Weight<'_> {
                     stream,
                 )?;
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
@@ -1172,7 +1226,7 @@ mod tests {
         super::super::dflash::DflashConfig { hidden: 128, intermediate: 128, layers: 2,
             heads: 1, kv_heads: 1, head_dim: 128, eps: 1e-6, theta: 10000., block: 8,
             group: 16, mask_token: 0, rank: 256, taps: vec![0], vocab: 16,
-            window: 2048, row_window: true, sample_from_anchor: false, post_selector_softcap: None, causal: false }
+            window: 2048, row_window: true, sample_from_anchor: false, post_selector_softcap: None, head_logit_multiplier: None, causal: false }
     }
 
     fn write_drafter(root: &Path) -> Result<()> {
@@ -2146,6 +2200,336 @@ mod tests {
             load.nvfp4_matrix(&[("fc.weight", cfg.hidden)], cfg.hidden * cfg.taps.len(), None, 0, 1).map(|_| ())
         });
         assert!(err.is_err(), "NaN weight_scale_2 must fail closed during load");
+        Ok(())
+    }
+
+    #[test]
+    fn nvfp4_distinct_sibling_scales_tp1_and_tp2_kv_suffix_match_independent_projections() -> Result<()> {
+        // Regression (#4091 Finding #6): exercise actual `Nvfp4Weight::apply_rows` launches
+        // through `Nvfp4W4a16Linear` with distinct sibling `weight_scale_2` scalars on TP1 and
+        // TP2 (both exact-row and `_live` paths), executing exact ModelOpt W4A16 E2M1 + E4M3FN +
+        // scale2 dequant-dot arithmetic directly over the captured FFI pointers and `out_stride`.
+        fn decode_bf16(bits: u16) -> f32 {
+            f32::from_bits(u32::from(bits) << 16)
+        }
+        fn encode_bf16(val: f32) -> u16 {
+            let bits = val.to_bits();
+            if val.is_nan() {
+                return ((bits >> 16) as u16) | 0x0040;
+            }
+            let lsb = (bits >> 16) & 1;
+            let rounding_bias = 0x7FFF + lsb;
+            (bits.wrapping_add(rounding_bias) >> 16) as u16
+        }
+        fn decode_e2m1(nibble: u8) -> f32 {
+            const MAG: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+            let m = MAG[(nibble & 0x7) as usize];
+            if (nibble & 0x8) != 0 { -m } else { m }
+        }
+        fn decode_e4m3fn(byte: u8) -> f32 {
+            let sign = if (byte & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+            let exp = (byte >> 3) & 0x0F;
+            let mant = byte & 0x07;
+            if exp == 15 && mant == 7 {
+                return f32::NAN;
+            }
+            if exp == 0 {
+                return sign * (mant as f32 / 8.0) * 2.0f32.powi(-6);
+            }
+            sign * (1.0 + mant as f32 / 8.0) * 2.0f32.powi(exp as i32 - 7)
+        }
+        // Execute captured FFI `nvfp4_w4a16_linear_bf16[_live]` launches directly against the
+        // host-backed fixture buffers using exact W4A16 dequantization and `out_stride` writes.
+        fn execute_captured_nvfp4_launches(
+            launches: &[cuteafd_ffi::native_library_lifetime_fixture::RecordedProgramLaunch],
+            expect_live: bool,
+        ) {
+            assert!(!launches.is_empty(), "expected at least one NVFP4 launch");
+            for launch in launches {
+                assert_eq!(launch.index, if expect_live { 1 } else { 0 });
+                assert_eq!(launch.ptrs.len(), if expect_live { 6 } else { 5 });
+                assert_eq!(launch.scalars.len(), 4);
+                let rows = launch.scalars[0] as usize;
+                let k = launch.scalars[1] as usize;
+                let n = launch.scalars[2] as usize;
+                let out_stride = launch.scalars[3] as usize;
+                assert!(rows > 0 && k > 0 && k % 128 == 0 && n > 0 && out_stride >= n);
+                let x_ptr = launch.ptrs[0] as *const u16;
+                let w_ptr = launch.ptrs[1] as *const u8;
+                let s_ptr = launch.ptrs[2] as *const u8;
+                let s2_ptr = launch.ptrs[3] as *const f32;
+                let out_ptr = launch.ptrs[4] as *mut u16;
+                let active_rows = if expect_live {
+                    // SAFETY: live_rows_ptr points to host-backed fixture device allocation.
+                    let live = unsafe { *(launch.ptrs[5] as *const u32) } as usize;
+                    assert!(live <= rows);
+                    live
+                } else {
+                    rows
+                };
+                // SAFETY: all pointers come from live `immediate_copies` allocations retained by test.
+                let scale2 = unsafe { *s2_ptr };
+                assert!(scale2.is_finite());
+                for r in 0..active_rows {
+                    for c in 0..n {
+                        let mut acc = 0.0f32;
+                        for col in 0..k {
+                            let x_val = decode_bf16(unsafe { *x_ptr.add(r * k + col) });
+                            let packed = unsafe { *w_ptr.add(c * (k / 2) + col / 2) };
+                            let nibble = if col % 2 == 0 { packed & 0x0F } else { packed >> 4 };
+                            let group_scale = decode_e4m3fn(unsafe { *s_ptr.add(c * (k / 16) + col / 16) });
+                            acc += x_val * (decode_e2m1(nibble) * group_scale * scale2);
+                        }
+                        unsafe {
+                            *out_ptr.add(r * out_stride + c) = encode_bf16(acc);
+                        }
+                    }
+                }
+            }
+        }
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        fixture.configure_memory(&library, 1, 1 << 30)?;
+        let device = Device { library: &library, id: 1 };
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../cuteafd-ffi/tests/fixtures/nvfp4_w4a16_linear_sm120.json"
+        ))?;
+        let entries = manifest["programs"].as_array().unwrap();
+        fixture.register_programs(&library, entries)?;
+        fixture.accept_program_launches(&library)?;
+        let manifest_path = fixture.directory().join("nvfp4_launch_ref.json");
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+        let programs = library.programs()?.with_manifest(&manifest_path)?;
+        let nvfp4_program = cuteafd_ffi::nvfp4_w4a16_linear::Nvfp4W4a16Linear::load(&programs, 4096)?;
+        assert!(nvfp4_program.has_live());
+
+        // Geometry: K=128, Q=32, K_out=16, V_out=16 (divisible across TP1 and TP2).
+        let (k, q_rows, kv_rows, rows) = (128usize, 32usize, 16usize, 3usize);
+        let q_name = "layers.0.self_attn.q_proj.weight";
+        let k_name = "layers.0.self_attn.k_proj.weight";
+        let v_name = "layers.0.self_attn.v_proj.weight";
+        let scales2 = [(q_name, 0.25f32), (k_name, 0.125f32), (v_name, 0.75f32)];
+        let root = tempfile::tempdir_in(fixture.directory())?;
+        let st_path = root.path().join("model.safetensors");
+        let mut specs = Vec::new();
+        for &(w_name, _) in &scales2 {
+            let n = if w_name == q_name { q_rows } else { kv_rows };
+            let stem = w_name.strip_suffix(".weight").unwrap();
+            specs.push(t(w_name, "U8", &[n, k / 2]));
+            specs.push(t(format!("{stem}.weight_scale"), "F8_E4M3", &[n, k / 16]));
+            specs.push(t(format!("{stem}.weight_scale_2"), "F32", &[]));
+        }
+        write_safetensors(&st_path, &specs);
+        let file = std::fs::OpenOptions::new().write(true).open(&st_path)?;
+        // Valid positive E4M3FN exponents (0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0) so no NaNs/zeros.
+        const VALID_E4M3: [u8; 7] = [0x28, 0x30, 0x34, 0x38, 0x3C, 0x40, 0x44];
+        for (tensor_idx, meta) in read_safetensors_metadata(&st_path)?.into_iter().enumerate() {
+            let bytes = if meta.name.ends_with(".weight_scale_2") {
+                let s2 = scales2
+                    .iter()
+                    .find(|(w, _)| meta.name == format!("{}.weight_scale_2", w.strip_suffix(".weight").unwrap()))
+                    .unwrap()
+                    .1;
+                s2.to_le_bytes().to_vec()
+            } else if meta.name.ends_with(".weight_scale") {
+                (0..meta.byte_length as usize)
+                    .map(|i| VALID_E4M3[(i * 3 + tensor_idx * 5) % VALID_E4M3.len()])
+                    .collect()
+            } else {
+                // Non-zero nibbles in both lo and hi halves.
+                (0..meta.byte_length as usize)
+                    .map(|i| {
+                        let lo = (((i + tensor_idx * 7) % 15) + 1) as u8;
+                        let hi = (((i * 3 + tensor_idx * 11) % 15) + 1) as u8;
+                        (hi << 4) | lo
+                    })
+                    .collect()
+            };
+            file.write_all_at(&bytes, meta.byte_offset)?;
+        }
+
+        // Non-trivial BF16 activations `[rows, k]`.
+        let x_bf16: Vec<u16> = (0..rows * k)
+            .map(|i| {
+                let r = i / k;
+                let c = i % k;
+                let v = (((r * 19 + c * 7) % 23) as f32 - 11.0) * 0.0625;
+                encode_bf16(v)
+            })
+            .collect();
+        let x_bytes: Vec<u8> = x_bf16.iter().flat_map(|u| u.to_le_bytes()).collect();
+
+        let run_rank = |ranks: usize, rank: usize, live_rows: Option<u32>| -> Result<(Vec<u16>, Vec<u16>, Vec<u16>)> {
+            device.run(|| {
+                let load = Load::open(&library, root.path())?;
+                let qkv = load.nvfp4_matrix(
+                    &[(q_name, q_rows), (k_name, kv_rows), (v_name, kv_rows)],
+                    k,
+                    Some(ShardAxis::Rows),
+                    rank,
+                    ranks,
+                )?;
+                assert!(!qkv.is_fused() && qkv.parts.len() == 3);
+                assert_eq!(qkv.parts.iter().map(|p| p.scale2_byte_offset).collect::<Vec<_>>(), vec![0, 4, 8]);
+                let k_indep = load.nvfp4_matrix(&[(k_name, kv_rows)], k, Some(ShardAxis::Rows), rank, ranks)?;
+                let v_indep = load.nvfp4_matrix(&[(v_name, kv_rows)], k, Some(ShardAxis::Rows), rank, ranks)?;
+                assert!(k_indep.is_fused() && v_indep.is_fused());
+
+                let local_q = q_rows / ranks;
+                let local_kv = kv_rows / ranks;
+                let local_qkv = local_q + 2 * local_kv;
+
+                let x_dev = DeviceAllocation::new(&library, x_bytes.len().max(256), crate::shared::memory::TEST)?;
+                library.copy_h2d(view(x_dev.buffer, 0, x_bytes.len())?, &x_bytes)?;
+
+                let live_dev = if let Some(lr) = live_rows {
+                    let alloc = DeviceAllocation::new(&library, 256, crate::shared::memory::TEST)?;
+                    library.copy_h2d(view(alloc.buffer, 0, 4)?, &lr.to_le_bytes())?;
+                    Some(alloc)
+                } else {
+                    None
+                };
+                let live_ptr = live_dev
+                    .as_ref()
+                    .map_or(std::ptr::null(), |a| a.buffer.ptr.cast::<u32>());
+
+                let alloc_poisoned = |elems: usize| -> Result<DeviceAllocation<'_>> {
+                    let alloc = DeviceAllocation::new(&library, (elems * 2).max(256), crate::shared::memory::TEST)?;
+                    let poison: Vec<u8> = (0..elems).flat_map(|_| 0xBEEFu16.to_le_bytes()).collect();
+                    library.copy_h2d(view(alloc.buffer, 0, elems * 2)?, &poison)?;
+                    Ok(alloc)
+                };
+                let read_bf16 = |alloc: &DeviceAllocation<'_>, elems: usize| -> Result<Vec<u16>> {
+                    let mut raw = vec![0u8; elems * 2];
+                    library.copy_d2h_quiescent(&mut raw, view(alloc.buffer, 0, elems * 2)?)?;
+                    Ok(raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
+                };
+
+                let out_qkv = alloc_poisoned(rows * local_qkv)?;
+                let out_kv_suffix = alloc_poisoned(rows * 2 * local_kv)?;
+                let out_k = alloc_poisoned(rows * local_kv)?;
+                let out_v = alloc_poisoned(rows * local_kv)?;
+
+                // 1. Launch context K/V suffix (`first = local_q, n = 2 * local_kv`) -> 2 slices with out_stride = 2 * local_kv.
+                fixture.record_program_launches(&library)?;
+                unsafe {
+                    qkv.apply_rows(
+                        &nvfp4_program,
+                        x_dev.buffer.ptr,
+                        local_q,
+                        out_kv_suffix.buffer.ptr,
+                        rows,
+                        k,
+                        2 * local_kv,
+                        live_ptr,
+                        std::ptr::null_mut(),
+                    )?;
+                }
+                let kv_launches = fixture.program_launches(&library)?;
+                assert_eq!(kv_launches.len(), 2, "distinct K/V weight_scale_2 must dispatch 2 slices");
+                assert_eq!(kv_launches[0].scalars, vec![rows as u64, k as u64, local_kv as u64, (2 * local_kv) as u64]);
+                assert_eq!(kv_launches[1].scalars, vec![rows as u64, k as u64, local_kv as u64, (2 * local_kv) as u64]);
+                assert_eq!(kv_launches[1].ptrs[4] - kv_launches[0].ptrs[4], local_kv * 2, "V destination shifted by local_kv BF16 elems");
+                assert_eq!(kv_launches[1].ptrs[3] - kv_launches[0].ptrs[3], 4, "V uses next FP32 weight_scale_2 slot");
+                execute_captured_nvfp4_launches(&kv_launches, live_rows.is_some());
+
+                // 2. Launch full QKV (`first = 0, n = local_qkv`) -> 3 slices with out_stride = local_qkv.
+                fixture.record_program_launches(&library)?;
+                unsafe {
+                    qkv.apply_rows(
+                        &nvfp4_program,
+                        x_dev.buffer.ptr,
+                        0,
+                        out_qkv.buffer.ptr,
+                        rows,
+                        k,
+                        local_qkv,
+                        live_ptr,
+                        std::ptr::null_mut(),
+                    )?;
+                }
+                let qkv_launches = fixture.program_launches(&library)?;
+                assert_eq!(qkv_launches.len(), 3, "distinct Q/K/V weight_scale_2 must dispatch 3 slices");
+                execute_captured_nvfp4_launches(&qkv_launches, live_rows.is_some());
+
+                // 3. Launch independent K and V projections (`first = 0, n = local_kv`, out_stride = local_kv).
+                fixture.record_program_launches(&library)?;
+                unsafe {
+                    k_indep.apply_rows(
+                        &nvfp4_program,
+                        x_dev.buffer.ptr,
+                        0,
+                        out_k.buffer.ptr,
+                        rows,
+                        k,
+                        local_kv,
+                        live_ptr,
+                        std::ptr::null_mut(),
+                    )?;
+                    v_indep.apply_rows(
+                        &nvfp4_program,
+                        x_dev.buffer.ptr,
+                        0,
+                        out_v.buffer.ptr,
+                        rows,
+                        k,
+                        local_kv,
+                        live_ptr,
+                        std::ptr::null_mut(),
+                    )?;
+                }
+                let indep_launches = fixture.program_launches(&library)?;
+                assert_eq!(indep_launches.len(), 2);
+                execute_captured_nvfp4_launches(&indep_launches, live_rows.is_some());
+
+                let got_qkv = read_bf16(&out_qkv, rows * local_qkv)?;
+                let got_kv = read_bf16(&out_kv_suffix, rows * 2 * local_kv)?;
+                let got_k = read_bf16(&out_k, rows * local_kv)?;
+                let got_v = read_bf16(&out_v, rows * local_kv)?;
+
+                let active = live_rows.map_or(rows, |v| v as usize);
+                for r in 0..active {
+                    let kv_row = &got_kv[r * 2 * local_kv..(r + 1) * 2 * local_kv];
+                    let qkv_row = &got_qkv[r * local_qkv..(r + 1) * local_qkv];
+                    let k_row = &got_k[r * local_kv..(r + 1) * local_kv];
+                    let v_row = &got_v[r * local_kv..(r + 1) * local_kv];
+                    // Context K/V suffix matches independent K and V projections bit-for-bit.
+                    assert_eq!(&kv_row[..local_kv], k_row, "TP{ranks} rank {rank} row {r} K mismatch");
+                    assert_eq!(&kv_row[local_kv..], v_row, "TP{ranks} rank {rank} row {r} V mismatch");
+                    // Full QKV's K/V tail also matches context K/V suffix bit-for-bit.
+                    assert_eq!(&qkv_row[local_q..], kv_row, "TP{ranks} rank {rank} row {r} QKV tail mismatch");
+                    // Non-trivial outputs and sensitivity to distinct K (0.125) vs V (0.75) weight_scale_2.
+                    assert!(k_row.iter().any(|&b| b != 0 && b != 0xBEEF));
+                    assert!(v_row.iter().any(|&b| b != 0 && b != 0xBEEF));
+                    assert_ne!(k_row, v_row);
+                }
+                for r in active..rows {
+                    // Inactive bucket rows stay untouched under `_live`.
+                    let kv_row = &got_kv[r * 2 * local_kv..(r + 1) * 2 * local_kv];
+                    assert!(kv_row.iter().all(|&b| b == 0xBEEF), "inactive live row {r} was overwritten");
+                }
+                Ok((got_kv, got_k, got_v))
+            })
+        };
+
+        for live_rows in [None, Some(2u32)] {
+            let (_tp1_kv, tp1_k, tp1_v) = run_rank(1, 0, live_rows)?;
+            let (_tp2_r0_kv, tp2_r0_k, tp2_r0_v) = run_rank(2, 0, live_rows)?;
+            let (_tp2_r1_kv, tp2_r1_k, tp2_r1_v) = run_rank(2, 1, live_rows)?;
+            // TP2 rank 0 + rank 1 shards reconstruct TP1 K and V bit-for-bit across every active row.
+            let half = kv_rows / 2;
+            let active = live_rows.map_or(rows, |v| v as usize);
+            for r in 0..active {
+                let tp1_k_row = &tp1_k[r * kv_rows..(r + 1) * kv_rows];
+                assert_eq!(&tp1_k_row[..half], &tp2_r0_k[r * half..(r + 1) * half]);
+                assert_eq!(&tp1_k_row[half..], &tp2_r1_k[r * half..(r + 1) * half]);
+                let tp1_v_row = &tp1_v[r * kv_rows..(r + 1) * kv_rows];
+                assert_eq!(&tp1_v_row[..half], &tp2_r0_v[r * half..(r + 1) * half]);
+                assert_eq!(&tp1_v_row[half..], &tp2_r1_v[r * half..(r + 1) * half]);
+            }
+        }
         Ok(())
     }
 }

@@ -4524,14 +4524,6 @@ def build_worklist(args, props):
             "source_tree_sha256": _pinned_sparkinfer.LOCK_DATA["source_tree_sha256"],
         }
         work.extend(canonical_work())
-    if (
-        not args.context_split_only
-        and props.minor == 0
-        and "nvfp4_w4a16" in geometries
-        and _supports_nvfp4_w4a16_linear()
-    ):
-        existing = {(family, suffix) for family, suffix, *_ in work}
-        work += [item for item in nvfp4_w4a16_linear_work(include_live=True) if item[:2] not in existing]
     if "ergo_attention" in geometries and props.minor == 0:
         # The coordinator-resident Ergo dSpark drafter takes the shared drafter projections
         # it lacks, then its own shapes, after every existing object: no index moves.
@@ -4541,6 +4533,14 @@ def build_worklist(args, props):
             # Append after live twin discovery. The private programs are exact-row only.
             from export_b12x_ergo_aot import private_bms_work
             work.extend(private_bms_work())
+    if (
+        not args.context_split_only
+        and props.minor == 0
+        and "nvfp4_w4a16" in geometries
+        and _supports_nvfp4_w4a16_linear()
+    ):
+        existing = {(family, suffix) for family, suffix, *_ in work}
+        work += [item for item in nvfp4_w4a16_linear_work(include_live=True) if item[:2] not in existing]
     return manifest, work
 
 
