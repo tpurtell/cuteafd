@@ -33,7 +33,7 @@ pub fn exercise_distributed_decode<'t, 'd, 'a: 'd>(lib: &'a NativeLibrary,
     let mut prefixes = PrefixCache::disabled();
     let image_keys = super::prefix::media_keys(tokens, &[])?;
     let mut request = Active { constraint: None, ticket: console::Ticket::new(id, 0, None), lease,
-        job: NativeRequest { prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(), literal_spans: Vec::new(), prompt: String::new(), constraint: None, images: Vec::new(), media: Vec::new(), audio: Vec::new(), max_tokens: 4, sampling: Default::default(), stop_token_ids: Vec::new(), events, usage: None, probe: None },
+        job: NativeRequest { ignore_eos: false, min_tokens: 0, prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(), literal_spans: Vec::new(), prompt: String::new(), constraint: None, images: Vec::new(), media: Vec::new(), audio: Vec::new(), max_tokens: 4, sampling: Default::default(), stop_token_ids: Vec::new(), events, usage: None, probe: None },
         decoder: cuteafd_loader_io::streaming_token_decoder(snapshot, false)?, anchor,
         generated: 0, buffered: 0, finished: false, cacheable: false, failed: false,
         tokens: tokens.to_vec(), image_keys, next_after_commit: None,
@@ -106,19 +106,24 @@ impl Active<'_> {
         crate::shared::probe::token(&self.job.probe, token);
         self.anchor = token;
         self.tokens.push(token);
+        let generated_before = self.generated;
         self.generated += 1;
+        let is_eos = token == 1;
+        let suppressed = self.job.stop_policy().eos_stop_suppressed(generated_before);
+        let grammar_terminated = self.constraint.as_ref().is_some_and(|c| c.terminated());
+        let stop = (is_eos && !suppressed) || grammar_terminated;
         let looped = self.loop_abort.push(token);
         self.buffered += 1;
         let mut chunks = [None, None, None];
         let mut count = 0;
         let mut push = |chunk| { chunks[count] = Some(chunk); count += 1; };
-        if token != 1 {
+        if !is_eos {
             if let Some(content) = self.decoder.step(token)? {
                 push(InferenceChunk::Text { content, content_tokens: self.buffered });
                 self.buffered = 0;
             }
         }
-        if token == 1 || self.generated == self.job.max_tokens || looped {
+        if stop || self.generated == self.job.max_tokens || looped {
             if let Some(content) = self.decoder.finish()? {
                 push(InferenceChunk::Text { content, content_tokens: self.buffered });
                 self.buffered = 0;
@@ -127,7 +132,7 @@ impl Active<'_> {
                 push(InferenceChunk::Text { content: String::new(), content_tokens: self.buffered });
                 self.buffered = 0;
             }
-            push(InferenceChunk::Finish { finish_reason: if token == 1 { InferenceFinishReason::Stop }
+            push(InferenceChunk::Finish { finish_reason: if stop { InferenceFinishReason::Stop }
                 else { InferenceFinishReason::Length } });
             self.finished = true;
             self.ticket.finishing();
@@ -776,7 +781,7 @@ pub fn exercise_packed_prefill<'w, 'a: 'w>(
         if let Some(draft) = draft.as_deref_mut() { draft.admit(id)?; }
         let (events, receive) = mpsc::unbounded_channel();
         receivers.push(receive);
-        let job = NativeRequest { prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(), literal_spans: Vec::new(),
+        let job = NativeRequest { ignore_eos: false, min_tokens: 0, prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(), literal_spans: Vec::new(),
             prompt: String::new(), constraint: None, images: Vec::new(), media: Vec::new(), audio: Vec::new(),
             max_tokens: 1, sampling: Default::default(), stop_token_ids: Vec::new(), events, usage: None, probe: None };
         let images = super::prefix::media_keys(tokens, &[])?;
@@ -937,9 +942,10 @@ impl<'w, 'a, P: ServingTarget<'w, 'a>> queue::Host<Waiting<'a>, super::prefill_t
                 }
             }
             tracing::debug!(request_id=id, prompt_tokens=prompt.len(), cached_tokens=cached, "native prefix admission");
-            let mask = constraint.as_mut().map(|state| state.mask()).transpose()?.flatten();
+            let grammar_mask = constraint.as_mut().map(|state| state.mask()).transpose()?.flatten();
+            let mask = job.stop_policy().apply_logit_mask_cow(grammar_mask, VOCAB, &[1], 0);
             // The first generated token is emitted-token index 0.
-            Ok((scores.sample(mask, job.sampling, 0)?, Some(scores)))
+            Ok((scores.sample(mask.as_deref(), job.sampling, 0)?, Some(scores)))
         })();
         let (anchor, next_after_commit) = match result {
             Ok(value) => value,
@@ -2188,9 +2194,11 @@ pub(super) fn round_sampling_path<'a>(
         logit_trace,
         probe_rows_wanted(active, members),
         members.iter().filter_map(|&slot| {
-            active[slot]
-                .as_ref()
-                .map(|request| (request.constraint.is_some(), request.job.sampling))
+            active[slot].as_ref().map(|request| {
+                let masked = request.constraint.is_some()
+                    || request.job.stop_policy().eos_logit_masked(request.generated);
+                (masked, request.job.sampling)
+            })
         }),
     )
 }
@@ -2236,11 +2244,17 @@ fn build_sampling_round<'a>(active: &[Option<Active<'a>>], members: &[usize],
     let mut resolved: Vec<SamplingMember> = Vec::with_capacity(members.len());
     for (&slot, input) in members.iter().zip(inputs) {
         let request = active[slot].as_ref().unwrap();
-        let row_masks = match request.constraint.as_ref() {
+        let mut row_masks = match request.constraint.as_ref() {
             Some(constraint) => constraint.prepare_verification_masks(input)
                 .map_err(|error| crate::shared::serve::RequestFailure::new(request.id(), error))?,
             None => vec![None; input.len()],
         };
+        let policy = request.job.stop_policy();
+        if policy.any_row_logit_masked(request.generated, input.len()) {
+            for (j, mask) in row_masks.iter_mut().enumerate() {
+                *mask = policy.apply_logit_mask(mask.take(), VOCAB, &[1], request.generated + j);
+            }
+        }
         // These extents still have an owning request, before any kernel reads
         // the packed arena. Aggregate output extents below remain round faults.
         if row_masks.len() != input.len() || row_masks.iter().flatten().any(|mask| mask.len() != VOCAB.div_ceil(32)) {
@@ -2984,26 +2998,60 @@ fn prepare_commit_lane<'a, C: DraftChain<'a>>(lane: usize,
         // its downloaded logits. The closure below is consulted only for a row
         // with no device route at all (a whole-round CPU path), so the
         // device-selection property stays testable rather than incidental.
+        let policy = request.job.stop_policy();
         let selected = select_routed(next, round, offset, offset, input.len(), || {
             let state = request.constraint.as_ref();
-            if params.is_greedy() {
-                match state {
-                    Some(state) => state.select_verification(next, offset, input),
-                    None => Ok(next.best[offset..offset + input.len()].to_vec()),
+            if !policy.any_row_logit_masked(request.generated, input.len()) {
+                if params.is_greedy() {
+                    match state {
+                        Some(state) => state.select_verification(next, offset, input),
+                        None => Ok(next.best[offset..offset + input.len()].to_vec()),
+                    }
+                } else {
+                    match state {
+                        Some(state) => {
+                            state.select_verification_sampled(next, offset, input, params, base_position)
+                        }
+                        None => sample_target_rows(next, offset, input, params, base_position),
+                    }
                 }
             } else {
-                match state {
-                    Some(state) => {
-                        state.select_verification_sampled(next, offset, input, params, base_position)
-                    }
-                    None => sample_target_rows(next, offset, input, params, base_position),
+                let mut row_masks = match state {
+                    Some(state) => state.prepare_verification_masks(input)?,
+                    None => vec![None; input.len()],
+                };
+                for (j, mask) in row_masks.iter_mut().enumerate() {
+                    *mask = policy.apply_logit_mask(mask.take(), VOCAB, &[1], request.generated + j);
                 }
+                row_masks
+                    .iter()
+                    .enumerate()
+                    .map(|(index, mask)| {
+                        if params.is_greedy() {
+                            next.select(offset + index, mask.as_deref())
+                        } else {
+                            next.sample(offset + index, mask.as_deref(), params, base_position + index as u64)
+                        }
+                    })
+                    .collect()
             }
         })?;
         let selected: &[u32] = &selected;
-        let decision = cuteafd_core::verify_dspark_greedy(input,
-            selected, 1, request.job.max_tokens - request.generated)
-            .map_err(anyhow::Error::msg)?;
+        let verify_policy = if request.constraint.is_some() {
+            cuteafd_core::StopPolicy::default()
+        } else {
+            policy
+        };
+        let decision = cuteafd_core::verify_dspark_greedy_policy(
+            input,
+            selected,
+            Some(1),
+            request.job.max_tokens - request.generated,
+            VOCAB,
+            request.generated,
+            verify_policy,
+        )
+        .map_err(anyhow::Error::msg)?;
         if tracing::enabled!(target: "cuteafd::logit_trace", tracing::Level::DEBUG) {
             let top_two = (offset..offset + input.len())
                 .map(|row| next.top_two(row)).collect::<Result<Vec<_>>>()?;
@@ -3037,7 +3085,8 @@ fn prepare_commit_lane<'a, C: DraftChain<'a>>(lane: usize,
         }
         accepted_drafts += decision.accepted_inputs - 1;
         emitted += decision.emitted.len();
-        let finishing = decision.emitted.contains(&1)
+        let finishing = decision.eos
+            || decision.length_limit
             || request.generated + decision.emitted.len() >= request.job.max_tokens;
         let frontier = offset + decision.accepted_inputs as usize - 1;
         // Chunk-4b retention gate. Retention is the only reader of a finishing
@@ -3066,10 +3115,11 @@ fn prepare_commit_lane<'a, C: DraftChain<'a>>(lane: usize,
                 // prefix, so a constrained row retains against its grammar
                 // mask rather than the plain argmax.
                 let row_in_round = frontier - offset;
-                let mask = match request.constraint.as_ref() {
+                let mut mask = match request.constraint.as_ref() {
                     Some(state) => state.prepare_verification_mask_row(input, row_in_round)?,
                     None => None,
                 };
+                mask = policy.apply_logit_mask(mask, VOCAB, &[1], request.generated + row_in_round);
                 // A non-greedy frontier in a device round is a *draw* from
                 // whichever producer selected it, so its retention must not run
                 // the greedy argmax cross-check; a greedy row keeps it. See
@@ -3455,7 +3505,7 @@ mod sampling_tests {
     fn prepared(prompt: &[u32]) -> admission::Prepared {
         let (events, _output) = mpsc::unbounded_channel();
         admission::Prepared {
-            job: NativeRequest { prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(),
+            job: NativeRequest { ignore_eos: false, min_tokens: 0, prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(),
                 finish_detail: Default::default(), literal_spans: Vec::new(), prompt: String::new(),
                 constraint: None, images: Vec::new(), media: Vec::new(), audio: Vec::new(), max_tokens: 1,
                 sampling: Default::default(), stop_token_ids: Vec::new(), events, usage: None, probe: None },
@@ -4016,7 +4066,7 @@ mod sampling_tests {
 
         let make_active = |id: u64, sampling: P, probe: Option<std::sync::Arc<Probe>>, generated: usize| {
             let (events, _rx) = mpsc::unbounded_channel();
-            let job = NativeRequest { prefill_timing: None,
+            let job = NativeRequest { ignore_eos: false, min_tokens: 0, prefill_timing: None,
                 image_groups: Vec::new(), prefix_cache_source: Default::default(),
                 finish_detail: Default::default(), literal_spans: Vec::new(), prompt: String::new(),
                 constraint: None, images: Vec::new(), media: Vec::new(), audio: Vec::new(),
@@ -4624,8 +4674,14 @@ mod loop_abort_tests {
 
     fn active(dir: &tempfile::TempDir, max_tokens: usize, config: crate::shared::loop_abort::LoopAbortConfig)
         -> (Active<'static>, mpsc::UnboundedReceiver<Result<InferenceChunk, cuteafd_api::openai::NativeFailure>>) {
+        active_with_stop(dir, max_tokens, false, 0, config)
+    }
+
+    fn active_with_stop(dir: &tempfile::TempDir, max_tokens: usize, ignore_eos: bool, min_tokens: usize,
+        config: crate::shared::loop_abort::LoopAbortConfig,
+    ) -> (Active<'static>, mpsc::UnboundedReceiver<Result<InferenceChunk, cuteafd_api::openai::NativeFailure>>) {
         let (events, receive) = mpsc::unbounded_channel();
-        let job = NativeRequest { prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(),
+        let job = NativeRequest { ignore_eos, min_tokens, prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(),
             literal_spans: Vec::new(), prompt: String::new(), constraint: None, images: Vec::new(),
             media: Vec::new(), audio: Vec::new(), max_tokens, sampling: Default::default(),
             stop_token_ids: Vec::new(), events, usage: None, probe: None };
@@ -4717,6 +4773,60 @@ mod loop_abort_tests {
                 assert_eq!(*finish_reason, InferenceFinishReason::Stop),
             other => panic!("last chunk is not Finish: {other:?}"),
         }
+    }
+
+    #[test]
+    fn ignore_eos_and_min_tokens_govern_v41_emission_and_sampling_routing() {
+        let dir = byte_tokenizer();
+
+        // 1. min_tokens=3 suppresses EOS at 0-based indices 0, 1, 2 and permits EOS at index 3.
+        let (mut request, _receive) = active_with_stop(&dir, 100, false, 3, shipped());
+        let chunks = feed(&mut request, &[1, 65, 1, 1, 66]);
+        assert!(request.finished);
+        assert_eq!(request.generated, 4);
+        assert!(matches!(chunks.last(), Some(InferenceChunk::Finish { finish_reason: InferenceFinishReason::Stop })));
+
+        // 2. min_tokens == max_tokens finishes with Length even if EOS arrives on the final token.
+        let (mut request, _receive) = active_with_stop(&dir, 3, false, 3, shipped());
+        let chunks = feed(&mut request, &[65, 66, 1]);
+        assert!(request.finished);
+        assert_eq!(request.generated, 3);
+        assert!(matches!(chunks.last(), Some(InferenceChunk::Finish { finish_reason: InferenceFinishReason::Length })));
+
+        // 3. ignore_eos=true runs past EOS to max_tokens with finish_reason Length and counts all tokens.
+        let (mut request, _receive) = active_with_stop(&dir, 4, true, 0, shipped());
+        let chunks = feed(&mut request, &[1, 65, 1, 1, 66]);
+        assert!(request.finished);
+        assert_eq!(request.generated, 4);
+        let counted: usize = chunks.iter().map(|c| match c {
+            InferenceChunk::Text { content_tokens, .. } => *content_tokens,
+            _ => 0,
+        }).sum();
+        assert_eq!(counted, 4);
+        assert!(matches!(chunks.last(), Some(InferenceChunk::Finish { finish_reason: InferenceFinishReason::Length })));
+
+        // 4. round_sampling_path routes greedy+min_tokens through DeviceSampled while masked,
+        //    then back to CompactGreedy once generated >= min_tokens; ignore_eos alone stays CompactGreedy.
+        let (mut min_req, _rx1) = active_with_stop(&dir, 16, false, 3, shipped());
+        min_req.generated = 1;
+        let active_slots: [Option<Active<'static>>; 1] = [Some(min_req)];
+        assert_eq!(round_sampling_path(true, &active_slots, &[0], false), RoundSamplingPath::DeviceSampled);
+        assert_eq!(round_sampling_path(false, &active_slots, &[0], false), RoundSamplingPath::CpuFallback);
+        // Build a sampling round crossing min_tokens=3: rows 0, 1 masked (indices 1, 2); row 2 unmasked (index 3).
+        let round = build_sampling_round(&active_slots, &[0], &[vec![65, 66, 67]], false).unwrap();
+        assert!(round.plan.mask[0].is_some());
+        assert!(round.plan.mask[1].is_some());
+        assert!(round.plan.mask[2].is_none());
+        assert_eq!(round.plan.mask[0].as_ref().unwrap()[0] & (1 << 1), 0, "EOS token 1 must be cleared");
+
+        let (mut past_min, _rx2) = active_with_stop(&dir, 16, false, 3, shipped());
+        past_min.generated = 3;
+        let past_slots: [Option<Active<'static>>; 1] = [Some(past_min)];
+        assert_eq!(round_sampling_path(true, &past_slots, &[0], false), RoundSamplingPath::CompactGreedy);
+
+        let (ignore_only, _rx3) = active_with_stop(&dir, 16, true, 0, shipped());
+        let ignore_slots: [Option<Active<'static>>; 1] = [Some(ignore_only)];
+        assert_eq!(round_sampling_path(true, &ignore_slots, &[0], false), RoundSamplingPath::CompactGreedy);
     }
 }
 

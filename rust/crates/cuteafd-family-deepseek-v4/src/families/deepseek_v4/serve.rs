@@ -315,12 +315,16 @@ impl Active<'_> {
     fn emit(&mut self, token: u32, eos: u32) -> Result<bool> {
         probe::token(&self.job.probe, token);
         self.history.push(token);
+        let generated_before = self.generated;
         self.generated += 1;
         self.looped = self.loop_abort.push(token);
         self.buffered += 1;
+        let is_stop_token = token == eos || self.job.stop_token_ids.contains(&token);
+        let suppressed = self.job.stop_policy().eos_stop_suppressed(generated_before);
         // A grammar that accepted its stop token has ended the request.
-        let stop = token == eos || self.constraint.as_ref().is_some_and(|state| state.terminated());
-        if !stop {
+        let stop = (is_stop_token && !suppressed)
+            || self.constraint.as_ref().is_some_and(|state| state.terminated());
+        if !is_stop_token && !stop {
             if let Some(content) = self.decoder.step(token)? {
                 self.send(InferenceChunk::Text { content, content_tokens: self.buffered })?;
                 self.buffered = 0;
@@ -371,20 +375,31 @@ fn take(constraint: Option<&mut crate::shared::constraints::State<'_>>, selected
     Ok(token)
 }
 
-/// Selects (and commits) a token from host logits: a whole-prompt prefix hit's retained row.
-fn select_host(constraint: Option<&mut crate::shared::constraints::State<'_>>,
-    sampling: cuteafd_core::TargetSamplingParams, logits: &[f32], position: u64) -> Result<u32> {
-    let mut constraint = constraint;
-    let mask = match constraint.as_deref_mut() {
-        Some(state) => state.mask()?.map(<[u32]>::to_vec),
-        None => None,
-    };
-    let token = sampling.select_token(logits, mask.as_deref(), position)
-        .map_err(|e| anyhow::anyhow!("sampling: {e:?}"))? as u32;
-    if let Some(state) = constraint {
-        state.accept(token)?;
+/// Effective model stop token IDs for DeepSeek V4: always includes the
+/// checkpoint `eos` plus any `stop_token_ids` carried on the request.
+fn effective_stops(eos: u32, extra: &[u32]) -> Vec<u32> {
+    let mut stops = Vec::with_capacity(1 + extra.len());
+    stops.push(eos);
+    for &id in extra {
+        if id != eos {
+            stops.push(id);
+        }
     }
-    Ok(token)
+    stops
+}
+
+/// Selects (and commits) a token from host logits: a whole-prompt prefix hit's retained row.
+fn select_host(
+    constraint: Option<&mut crate::shared::constraints::State<'_>>,
+    sampling: cuteafd_core::TargetSamplingParams,
+    logits: &[f32],
+    position: u64,
+    stop_token_ids: &[u32],
+    policy: cuteafd_core::StopPolicy,
+) -> Result<u32> {
+    crate::shared::token_io::select_host_with_stop(
+        constraint, sampling, logits, position, stop_token_ids, 0, policy,
+    )
 }
 
 /// Emits `token` for `request`; on a normal finish with `caching`, keeps the
@@ -419,10 +434,15 @@ fn finish_row_status(request: &mut Active<'_>, token: Result<u32>, eos: u32, log
 /// drafts. A sequence whose grammar fails gets its error (and unmasked rows):
 /// it fails alone, never the batch.
 fn select_rows(selector: &mut TokenSelector<'_>, logits: &crate::shared::token_io::DeviceLogits, active: &[Active<'_>],
-    sequences: &[Vec<u32>], starts: &[usize]) -> Result<(Vec<RowResult>, Vec<Option<String>>)> {
+    sequences: &[Vec<u32>], starts: &[usize], eos: u32) -> Result<(Vec<RowResult>, Vec<Option<String>>)> {
     let mut batch = SelectBatch::default();
-    let poisoned = active.iter().zip(sequences).zip(starts).map(|((a, rows), &start)|
-        batch.push_sequence_isolated(a.job.sampling, a.constraint.as_ref(), rows, start as u64 + 1)).collect();
+    let poisoned = active.iter().zip(sequences).zip(starts).map(|((a, rows), &start)| {
+        let stops = effective_stops(eos, &a.job.stop_token_ids);
+        batch.push_sequence_isolated_with_stop(
+            a.job.sampling, a.constraint.as_ref(), rows, start as u64 + 1,
+            logits.vocab, &stops, a.generated, a.job.stop_policy(),
+        )
+    }).collect();
     Ok((selector.select(logits, &batch)?, poisoned))
 }
 
@@ -523,7 +543,7 @@ fn speculative_step(
         .map(|(a, tokens)| (&mut a.placement, tokens.as_slice())).collect();
     let timer = Instant::now();
     let verified = engine.verify_device(&mut rows, transports, runtime).and_then(|logits| {
-        let (selected, poisoned) = select_rows(selector, &logits, active, &sequences, &starts)?;
+        let (selected, poisoned) = select_rows(selector, &logits, active, &sequences, &starts, eos)?;
         crate::shared::spark_waves::healthy()?;
         Ok((logits, selected, poisoned))
     });
@@ -647,7 +667,7 @@ fn packed_chunk(p: &Prefill<'_>) -> Option<(usize, usize)> {
 fn prefill_group(engine: &super::engine::Engine<'_>, loaded: &super::Loaded,
     family: &Dsv4Prefix<'_, '_>, cache: &mut PrefixCache<HostCopyEngine<'_>>,
     selector: &mut TokenSelector<'_>, transports: &mut [crate::shared::spark_intake::SparkLink<'_>],
-    group: &mut [Prefill<'_>]) -> Vec<Result<Chunk>> {
+    eos: u32, group: &mut [Prefill<'_>]) -> Vec<Result<Chunk>> {
     let timer = Instant::now();
     for p in group.iter() {
         crate::shared::phase_stats::GLOBAL.record_first_chunk_wait(p.chunks, p.started, timer);
@@ -669,7 +689,11 @@ fn prefill_group(engine: &super::engine::Engine<'_>, loaded: &super::Loaded,
             if job.events.is_closed() { return Ok(Err(anyhow::anyhow!("client went away"))); }
             if end != len { return Ok(Ok(())); }
             let mut batch = SelectBatch::default();
-            if let Err(error) = batch.push_next(job.sampling, constraint.as_mut(), *end as u64) {
+            let stops = effective_stops(eos, &job.stop_token_ids);
+            if let Err(error) = batch.push_next_with_stop(
+                job.sampling, constraint.as_mut(), *end as u64,
+                engine.cfg.vocab_size, &stops, job.stop_policy(),
+            ) {
                 return Ok(Err(error));
             }
             let selected = selector.select(&logits, &batch)?;
@@ -904,7 +928,7 @@ fn schedule(
                     .filter_map(packed_chunk).collect::<Vec<_>>()).is_ok(),
                 |group| {
                     if group.len() > 1 && group.iter().all(|p| packed_chunk(p).is_some()) {
-                        return prefill_group(engine, loaded, &family, &mut cache, selector, transports, group);
+                        return prefill_group(engine, loaded, &family, &mut cache, selector, transports, eos, group);
                     }
                     group.iter_mut().map(|p| {
                         if p.placement.len == p.tokens.len() {
@@ -931,7 +955,11 @@ fn schedule(
                                 probe::device_rows(&loaded.library, &p.job.probe, &logits, 0, 1, p.tokens.len())?;
                             }
                             let mut batch = SelectBatch::default();
-                            batch.push_next(p.job.sampling, p.constraint.as_mut(), p.placement.len as u64)?;
+                            let stops = effective_stops(eos, &p.job.stop_token_ids);
+                            batch.push_next_with_stop(
+                                p.job.sampling, p.constraint.as_mut(), p.placement.len as u64,
+                                engine.cfg.vocab_size, &stops, p.job.stop_policy(),
+                            )?;
                             let selected = selector.select(&logits, &batch)?;
                             p.first = Some(take(p.constraint.as_mut(), &selected[0])?);
                         }
@@ -975,7 +1003,9 @@ fn schedule(
                         if probe::wants_first(&p.job.probe) {
                             probe::host_row(&p.job.probe, p.tokens.len(), logits);
                         }
-                        select_host(p.constraint.as_mut(), p.job.sampling, logits, p.placement.len as u64)
+                        let stops = effective_stops(eos, &p.job.stop_token_ids);
+                        select_host(p.constraint.as_mut(), p.job.sampling, logits, p.placement.len as u64,
+                            &stops, p.job.stop_policy())
                     }
                     (None, None) => Err(anyhow::anyhow!("prefill produced no logits")),
                 };
@@ -1139,7 +1169,7 @@ async fn decode_round(lease: LaneLease<'_>, engine: &super::engine::Engine<'_>, 
         let mut rows: Vec<(&mut Placement, u32)> = active.iter_mut().map(|a| (&mut a.placement, a.next)).collect();
         let timer = Instant::now();
         engine.decode_device(&mut rows, transports.first_mut(), runtime).and_then(|logits| {
-            let (selected, mut poisoned) = select_rows(selector, &logits, active, &sequences, &starts)?;
+            let (selected, mut poisoned) = select_rows(selector, &logits, active, &sequences, &starts, eos)?;
             crate::shared::spark_waves::healthy()?;
             shape.verify_us = console::us(timer);
             Ok(active.iter_mut().zip(&selected).enumerate().map(|(row, (request, selected))| {

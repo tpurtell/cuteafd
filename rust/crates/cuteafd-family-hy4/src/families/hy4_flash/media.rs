@@ -79,7 +79,7 @@ mod tests {
         (cfg, contract)
     }
     fn request(media: Vec<Arc<PreparedImage>>) -> NativeRequest {
-        NativeRequest { prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(),
+        NativeRequest { ignore_eos: false, min_tokens: 0, prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(),
             literal_spans: Vec::new(), prompt: String::new(), constraint: None, images: Vec::new(), media, audio: Vec::new(),
             max_tokens: 8, sampling: Default::default(), stop_token_ids: Vec::new(),
             events: tokio::sync::mpsc::unbounded_channel().0, usage: None, probe: None }

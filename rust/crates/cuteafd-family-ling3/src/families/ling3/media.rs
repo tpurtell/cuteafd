@@ -530,6 +530,8 @@ mod tests {
 
     fn request(images: Vec<Arc<PreparedImage>>) -> NativeRequest {
         NativeRequest {
+            ignore_eos: false,
+            min_tokens: 0,
             prefill_timing: None,
             image_groups: Vec::new(),
             prefix_cache_source: Default::default(),

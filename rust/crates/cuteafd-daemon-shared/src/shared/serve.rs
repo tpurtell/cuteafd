@@ -215,4 +215,33 @@ mod retirement_tests {
         assert!(schedule.contains("if request.emit_first(|placement| retain_prompt(&mut cache, placement), &mut requests, &mut generated_total)"));
         assert_eq!(schedule.matches("serve::retire(&mut request.ticket, request.generated,").count(), 2);
     }
+
+    #[test]
+    fn every_scheduler_honors_ignore_eos_and_min_tokens() {
+        // Every non-V4.1 standalone scheduler + shared Qwen scheduler (covering 16 families)
+        // must wire both emission-time stop suppression and selection-time min_tokens masking,
+        // leaving zero bare unmasked `batch.push_next(` / `batch.push_sequence_isolated(` sites.
+        for (name, source) in [
+            ("shared/qwen/scheduler.rs", include_str!("qwen/scheduler.rs").to_owned()),
+            ("deepseek_v4/serve.rs", crate::shared::source_paths::read_family_source("deepseek_v4", "serve.rs")),
+            ("glm5/serve.rs", crate::shared::source_paths::read_family_source("glm5", "serve.rs")),
+            ("glm5_flash/serve.rs", crate::shared::source_paths::read_family_source("glm5_flash", "serve.rs")),
+            ("mimo_v2/serve.rs", crate::shared::source_paths::read_family_source("mimo_v2", "serve.rs")),
+        ] {
+            assert!(source.contains("eos_stop_suppressed("), "{name} missing eos_stop_suppressed");
+            assert!(source.contains("push_next_with_stop("), "{name} missing push_next_with_stop");
+            assert!(source.contains("push_sequence_isolated_with_stop("), "{name} missing push_sequence_isolated_with_stop");
+            assert!(source.contains("select_host_with_stop("), "{name} missing select_host_with_stop");
+            assert!(!source.contains("batch.push_next("), "{name} still has bare batch.push_next(");
+            assert!(!source.contains("batch.push_sequence_isolated("), "{name} still has bare batch.push_sequence_isolated(");
+        }
+        // DeepSeek V4.1 scheduler covers both single-lane and independent dual-lane execution.
+        let v41 = crate::shared::source_paths::read_family_source("deepseek_v41", "v41_native_serve/scheduler.rs");
+        let v41_code = v41.split("#[cfg(test)]\nmod sampling_tests").next().unwrap();
+        assert!(v41_code.contains("eos_stop_suppressed("), "v41 missing eos_stop_suppressed");
+        assert!(v41_code.contains("apply_logit_mask_cow("), "v41 missing prefill apply_logit_mask_cow");
+        assert!(v41_code.contains("apply_logit_mask("), "v41 missing decode apply_logit_mask");
+        assert!(v41_code.contains("verify_dspark_greedy_policy("), "v41 missing verify_dspark_greedy_policy");
+        assert!(!v41_code.contains("verify_dspark_greedy("), "v41 still has bare verify_dspark_greedy(");
+    }
 }

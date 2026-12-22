@@ -309,19 +309,17 @@ fn take(constraint: Option<&mut crate::shared::constraints::State<'_>>, selected
 }
 
 /// Selects (and commits) a token from host logits: a whole-prompt prefix hit's retained row.
-fn select_host(constraint: Option<&mut crate::shared::constraints::State<'_>>,
-    sampling: cuteafd_core::TargetSamplingParams, logits: &[f32], position: u64) -> Result<u32> {
-    let mut constraint = constraint;
-    let mask = match constraint.as_deref_mut() {
-        Some(state) => state.mask()?.map(<[u32]>::to_vec),
-        None => None,
-    };
-    let token = sampling.select_token(logits, mask.as_deref(), position)
-        .map_err(|e| anyhow::anyhow!("sampling: {e:?}"))? as u32;
-    if let Some(state) = constraint {
-        state.accept(token)?;
-    }
-    Ok(token)
+fn select_host(
+    constraint: Option<&mut crate::shared::constraints::State<'_>>,
+    sampling: cuteafd_core::TargetSamplingParams,
+    logits: &[f32],
+    position: u64,
+    stop_token_ids: &[u32],
+    policy: cuteafd_core::StopPolicy,
+) -> Result<u32> {
+    crate::shared::token_io::select_host_with_stop(
+        constraint, sampling, logits, position, stop_token_ids, 0, policy,
+    )
 }
 
 impl<P: Placement, D> Reserving for Active<'_, P, D> {
@@ -355,10 +353,13 @@ impl<P: Placement, D> Active<'_, P, D> {
         probe::token(&self.job.probe, token);
         self.history.push(token);
         self.keyed_history.push(token);
+        let generated_before = self.generated;
         self.generated += 1;
         self.looped = self.loop_abort.push(token);
+        let is_stop_token = self.job.stop_token_ids.contains(&token);
+        let suppressed = self.job.stop_policy().eos_stop_suppressed(generated_before);
         // A grammar that accepted one of its stop tokens has ended the request.
-        let stop = self.job.stop_token_ids.contains(&token)
+        let stop = (is_stop_token && !suppressed)
             || self.constraint.as_ref().is_some_and(|state| state.terminated());
         let chunk = match &mut self.output {
             // Emit the original stop/control ID too: the API token parser owns
@@ -366,7 +367,7 @@ impl<P: Placement, D> Active<'_, P, D> {
             Output::TokenIds => Some(InferenceChunk::Token { token_id: token }),
             Output::Text { decoder, buffered } => {
                 *buffered += 1;
-                if stop {
+                if is_stop_token || stop {
                     None
                 } else if let Some(content) = decoder.step(token)? {
                     Some(InferenceChunk::Text { content, content_tokens: std::mem::take(buffered) })
@@ -1187,7 +1188,9 @@ fn prefill_group<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix,
                 probe::device_rows(engine.library(), &job.probe, &logits, 0, 1, *len)?;
             }
             let mut batch = SelectBatch::default();
-            if let Err(error) = batch.push_next(job.sampling, constraint.as_mut(), *end as u64) {
+            if let Err(error) = batch.push_next_with_stop(
+                job.sampling, constraint.as_mut(), *end as u64, logits.vocab, &job.stop_token_ids, job.stop_policy(),
+            ) {
                 return Ok(Err(error));
             }
             let selected = selector.select(&logits, &batch)?;
@@ -1578,7 +1581,10 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                             probe::device_rows(engine.library(), &p.job.probe, &logits, 0, 1, p.tokens.len())?;
                         }
                         let mut batch = SelectBatch::default();
-                        if let Err(error) = batch.push_next(p.job.sampling, p.constraint.as_mut(), p.placement.len() as u64) {
+                        if let Err(error) = batch.push_next_with_stop(
+                            p.job.sampling, p.constraint.as_mut(), p.placement.len() as u64,
+                            geometry.vocab_size, &p.job.stop_token_ids, p.job.stop_policy(),
+                        ) {
                             return Ok(Err(error));
                         }
                         let selected = selector.select(&logits, &batch)?;
@@ -1624,7 +1630,8 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         if probe::wants_first(&p.job.probe) {
                             probe::host_row(&p.job.probe, p.tokens.len(), logits);
                         }
-                        select_host(p.constraint.as_mut(), p.job.sampling, logits, p.placement.len() as u64)
+                        select_host(p.constraint.as_mut(), p.job.sampling, logits, p.placement.len() as u64,
+                            &p.job.stop_token_ids, p.job.stop_policy())
                     }
                     (None, None) => Err(anyhow::anyhow!("prefill produced no logits")),
                 };
@@ -1989,7 +1996,10 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
             let mut batch = SelectBatch::default();
             for (i, ((a, rows), &start)) in active.iter().zip(&sequences).zip(&starts).enumerate() {
                 // A grammar failure fails that sequence alone, after the step.
-                poisoned[i] = batch.push_sequence_isolated(a.job.sampling, a.constraint.as_ref(), rows, start as u64 + 1);
+                poisoned[i] = batch.push_sequence_isolated_with_stop(
+                    a.job.sampling, a.constraint.as_ref(), rows, start as u64 + 1,
+                    geometry.vocab_size, &a.job.stop_token_ids, a.generated, a.job.stop_policy(),
+                );
             }
             Ok((selector.select(&logits, &batch)?, logits))
         });
@@ -2484,7 +2494,7 @@ mod loop_abort_tests {
     fn active(dir: &tempfile::TempDir, max_tokens: usize, config: crate::shared::loop_abort::LoopAbortConfig)
         -> (Active<'static, TestPlacement, TestDraft>, mpsc::UnboundedReceiver<Result<InferenceChunk, cuteafd_api::openai::NativeFailure>>) {
         let (events, receive) = mpsc::unbounded_channel();
-        let job = NativeRequest { prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(),
+        let job = NativeRequest { ignore_eos: false, min_tokens: 0, prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(),
             literal_spans: Vec::new(), prompt: String::new(), constraint: None, images: Vec::new(),
             media: Vec::new(), audio: Vec::new(), max_tokens, sampling: Default::default(),
             stop_token_ids: Vec::new(), events, usage: None, probe: None };
@@ -2756,6 +2766,61 @@ mod loop_abort_tests {
             other => panic!("last chunk is not Finish: {other:?}"),
         }
     }
+
+    #[test]
+    fn ignore_eos_and_min_tokens_govern_shared_scheduler_emission() {
+        let dir = byte_tokenizer();
+        // 1. ignore_eos=true continues past stop tokens to max_tokens, skips decoding stop
+        //    tokens into text (preventing downstream marker stops), and preserves exact token count.
+        let (mut request, mut receive) = active(&dir, 4, disabled());
+        request.job.stop_token_ids = vec![66]; // 'B' is stop token
+        request.job.ignore_eos = true;
+        let (chunks, finished) = feed(&mut request, &mut receive, &[65, 66, 67, 66, 68]);
+        assert!(finished);
+        assert_eq!(request.generated, 4);
+        assert!(matches!(chunks.last(), Some(InferenceChunk::Finish { finish_reason: InferenceFinishReason::Length })));
+        let total_tokens: usize = chunks.iter().map(|c| match c {
+            InferenceChunk::Text { content_tokens, .. } => *content_tokens,
+            _ => 0,
+        }).sum();
+        let text: String = chunks.iter().filter_map(|c| match c {
+            InferenceChunk::Text { content, .. } => Some(content.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(total_tokens, 4, "suppressed stop tokens still count toward completion_tokens");
+        assert_eq!(text, "AC", "suppressed stop token must not be decoded into parser-visible text");
+
+        // 2. min_tokens=3 suppresses stop tokens at 0-based indices 0, 1, 2 and stops at index 3.
+        let (mut request, mut receive) = active(&dir, 10, disabled());
+        request.job.stop_token_ids = vec![66];
+        request.job.min_tokens = 3;
+        let (chunks, finished) = feed(&mut request, &mut receive, &[66, 65, 66, 66, 67]);
+        assert!(finished);
+        assert_eq!(request.generated, 4);
+        assert!(matches!(chunks.last(), Some(InferenceChunk::Finish { finish_reason: InferenceFinishReason::Stop })));
+
+        // 3. min_tokens == max_tokens finishes with Length even if a stop token occurs at the final slot.
+        let (mut request, mut receive) = active(&dir, 3, disabled());
+        request.job.stop_token_ids = vec![66];
+        request.job.min_tokens = 3;
+        let (chunks, finished) = feed(&mut request, &mut receive, &[65, 67, 66]);
+        assert!(finished);
+        assert_eq!(request.generated, 3);
+        assert!(matches!(chunks.last(), Some(InferenceChunk::Finish { finish_reason: InferenceFinishReason::Length })));
+
+        // 4. TokenIds mode (Qwen4MoE) emits all token IDs and runs to max_tokens under ignore_eos.
+        let (mut request, mut receive) = active(&dir, 3, disabled());
+        request.output = Output::TokenIds;
+        request.job.stop_token_ids = vec![248046];
+        request.job.ignore_eos = true;
+        let (chunks, finished) = feed(&mut request, &mut receive, &[248046, 65, 248046]);
+        assert!(finished);
+        assert_eq!(request.generated, 3);
+        assert!(matches!(chunks[0], InferenceChunk::Token { token_id: 248046 }));
+        assert!(matches!(chunks[1], InferenceChunk::Token { token_id: 65 }));
+        assert!(matches!(chunks[2], InferenceChunk::Token { token_id: 248046 }));
+        assert!(matches!(chunks[3], InferenceChunk::Finish { finish_reason: InferenceFinishReason::Length }));
+    }
 }
 
 /// #2898: a probed request decodes on the served (graphed) step, batched with
@@ -2958,7 +3023,7 @@ mod probed_decode_tests {
     fn request(dir: &tempfile::TempDir, slot: i32, probe: Option<Arc<Probe>>)
         -> (Active<'static, Placed, Draft>, mpsc::UnboundedReceiver<Result<InferenceChunk, NativeFailure>>) {
         let (events, receive) = mpsc::unbounded_channel();
-        let job = NativeRequest { prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(),
+        let job = NativeRequest { ignore_eos: false, min_tokens: 0, prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(),
             finish_detail: Default::default(), literal_spans: Vec::new(), prompt: String::new(), constraint: None,
             images: Vec::new(), media: Vec::new(), audio: Vec::new(), max_tokens: 64, sampling: Default::default(),
             stop_token_ids: Vec::new(), events, usage: None, probe };

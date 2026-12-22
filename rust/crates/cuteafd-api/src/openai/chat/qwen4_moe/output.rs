@@ -204,6 +204,7 @@ pub struct OutputParser {
     stops: Vec<String>,
     visible: String,
     stopped: Option<GlmStop>,
+    ignore_eos: bool,
     error: Option<String>,
 }
 
@@ -226,8 +227,14 @@ impl OutputParser {
             stops: stops.into_iter().filter(|s| !s.is_empty()).collect(),
             visible: String::new(),
             stopped: None,
+            ignore_eos: false,
             error: None,
         }
+    }
+
+    pub fn with_ignore_eos(mut self, ignore_eos: bool) -> Self {
+        self.ignore_eos = ignore_eos;
+        self
     }
 
     pub fn with_tools(mut self, names: Vec<String>, parallel: bool) -> Self {
@@ -528,6 +535,7 @@ impl OutputParser {
             return Ok(out);
         }
         match (self.phase, id) {
+            (_, 248046 | 248044) if self.ignore_eos => {}
             (_, 248046 | 248044) => {
                 self.end(&mut out)?;
                 if self.stopped.is_none() {
@@ -1525,5 +1533,51 @@ mod tests {
         for (_, args) in assembled_calls(&chunks) {
             assert!(serde_json::from_str::<serde_json::Value>(&args).is_err());
         }
+    }
+
+    #[test]
+    fn ignore_eos_keeps_qwen4_moe_token_parser_open_across_eos_ids() {
+        let enc = super::super::fixtures::encoding();
+        // Without ignore_eos: EOS (248046) in Content immediately sets GlmStop::Marker("EOS").
+        let mut normal = OutputParser::new(&enc, false, Vec::new());
+        let mut out = Vec::new();
+        for id in bytes("hi").into_iter().chain([248046]).chain(bytes("more")) {
+            out.extend(normal.push_token(id).unwrap());
+        }
+        assert!(matches!(normal.stop(), Some(GlmStop::Marker(_))));
+        assert_eq!(normal.error(), None);
+        let text: String = out
+            .iter()
+            .filter_map(|c| match c {
+                OutputChunk::Raw { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "hi");
+
+        // With ignore_eos: both EOS IDs (248046, 248044) are ignored without stopping or
+        // erroring even during Reasoning, and subsequent tokens continue streaming until Length.
+        let mut ignored = OutputParser::new(&enc, true, Vec::new()).with_ignore_eos(true);
+        let mut out = Vec::new();
+        for id in bytes("plan")
+            .into_iter()
+            .chain([248046, THINK_CLOSE])
+            .chain(bytes("hi"))
+            .chain([248044])
+            .chain(bytes("more"))
+        {
+            out.extend(ignored.push_token(id).unwrap());
+        }
+        assert!(ignored.stop().is_none(), "ignore_eos must not halt Qwen4MoE parser");
+        assert_eq!(ignored.error(), None);
+        out.extend(ignored.finish_length());
+        let answer: String = out
+            .iter()
+            .filter_map(|c| match c {
+                OutputChunk::Raw { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answer, "himore");
     }
 }
