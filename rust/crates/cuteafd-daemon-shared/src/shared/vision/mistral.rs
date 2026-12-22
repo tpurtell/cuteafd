@@ -24,9 +24,11 @@ use std::{
 };
 
 fn catalog(snapshot: &Path) -> Result<BTreeMap<String, (PathBuf, SafetensorsTensorMetadata)>> {
-    let index: serde_json::Value = cuteafd_loader_io::read_json_file(&snapshot.join("consolidated.safetensors.index.json"))?;
+    let index_path = cuteafd_loader_placement::plan::checkpoint::index_path(snapshot)
+        .map_err(|e| VisionError::Unsupported(e.to_string()))?;
+    let index: serde_json::Value = cuteafd_loader_io::read_json_file(&index_path)?;
     let map = index["weight_map"].as_object()
-        .ok_or_else(|| VisionError::Unsupported("consolidated weight_map absent".into()))?;
+        .ok_or_else(|| VisionError::Unsupported(format!("{} weight_map absent", index_path.display())))?;
     let wanted = |name: &str| ["vision_encoder.", "patch_merger.", "pre_mm_projector_norm.",
         "vision_language_adapter."].iter().any(|p| name.starts_with(p)) || name == "tok_embeddings.weight";
     let mut files = BTreeSet::new();
@@ -421,5 +423,68 @@ mod tests {
             spec_erf.encoder_id("rev-same", 121),
             "encoder_id must distinguish tanh-GELU vs exact-erf GELU"
         );
+    }
+
+    #[test]
+    fn catalog_resolves_hf_fitq_and_mistral_large4_consolidated_indexes() {
+        use cuteafd_loader::plan::testing::{t, write_mistral_large4_snapshot, write_safetensors};
+        use cuteafd_loader_io::media::{vision_contracts::pixtral, ImageFamily, ProcessorConfig};
+
+        // 1. FITQ 2.0 / standard HF layout: config.json without transformers_weights + params.json
+        //    + model.safetensors.index.json (no consolidated.safetensors.index.json).
+        let hf_dir = tempfile::tempdir().unwrap();
+        let params = serde_json::json!({
+            "dim": 5632,
+            "norm_eps": 1e-5,
+            "hybrid_layer_pattern": "M-M*",
+            "vision_encoder": {
+                "hidden_size": 2048,
+                "intermediate_size": 6144,
+                "num_hidden_layers": 30,
+                "num_attention_heads": 16,
+                "patch_size": 14,
+                "spatial_merge_size": 2,
+                "num_channels": 3,
+                "image_size": 1540,
+                "max_image_size": 1540,
+                "rope_theta": 10000.0,
+                "add_pre_mm_projector_layer_norm": true,
+                "adapter_bias": false,
+                "projector_gelu_tanh_approximate": true,
+                "image_token_id": 10,
+                "image_break_token_id": 12,
+                "image_end_token_id": 13
+            }
+        });
+        std::fs::write(hf_dir.path().join("config.json"), params.to_string()).unwrap();
+        std::fs::write(hf_dir.path().join("params.json"), params.to_string()).unwrap();
+        let contract = pixtral::NemoChonkPixtralContract::from_params(&params).unwrap();
+        let mut tensors: Vec<_> = contract
+            .tower_tensors()
+            .into_iter()
+            .map(|(name, shape)| t(&name, "BF16", &shape))
+            .collect();
+        tensors.push(t("tok_embeddings.weight", "BF16", &[64, 5632]));
+        write_safetensors(&hf_dir.path().join("model-00001-of-00001.safetensors"), &tensors);
+        let weight_map: serde_json::Map<String, serde_json::Value> = tensors
+            .iter()
+            .map(|(name, _, _)| (name.clone(), serde_json::json!("model-00001-of-00001.safetensors")))
+            .collect();
+        std::fs::write(
+            hf_dir.path().join("model.safetensors.index.json"),
+            serde_json::json!({ "weight_map": weight_map }).to_string(),
+        )
+        .unwrap();
+        let hf_proc = ProcessorConfig::from_snapshot(hf_dir.path(), ImageFamily::Mistral).unwrap();
+        let hf_spec = TowerSpec::from_snapshot(hf_dir.path(), hf_proc.max_image_tokens).unwrap();
+        assert_eq!(hf_spec.reads.len(), tower_tensors().len() + 2);
+        assert_eq!(hf_spec.native.weight_bytes, contract.resident_weight_bytes());
+
+        // 2. Mistral Large 4 layout: config.json declaring transformers_weights -> consolidated index.
+        let ml4_dir = tempfile::tempdir().unwrap();
+        write_mistral_large4_snapshot(ml4_dir.path(), Some(&[1]), true);
+        let ml4_spec = TowerSpec::from_snapshot(ml4_dir.path(), MAX_MERGED_TOKENS).unwrap();
+        assert_eq!(ml4_spec.reads.len(), tower_tensors().len() + 2);
+        assert_eq!(ml4_spec.native.weight_bytes, resident_weight_bytes());
     }
 }
