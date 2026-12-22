@@ -350,7 +350,7 @@ def test_cli_list_dry_run_manifest_and_fail_closed_without_torch(tmp_path: Path)
     data = json.loads(manifest_path.read_text())
     assert data["dry_run"] is True
     assert data["capability"] == [12, 0]
-    assert data["program_count"] == 149
+    assert data["program_count"] == 142
     assert data["families"]["nano"]["core_views"] == ["original", "fp8-compact"]
     assert data["families"]["nano"]["router_bias_space"] == "score"
     assert data["families"]["nano"]["mtp_shortcut_moe"] is True
@@ -792,7 +792,7 @@ def test_live_programs_namespace_scoping_idempotence_and_opt_in_zero_regression(
     n_exact = len(work)
     live_nemochonk.append_live_work(work, _context(("nemochonk_nano",), minor=0))
     n_after = len(work)
-    assert n_after == 149 and n_after > n_exact
+    assert n_after == 142 and n_after > n_exact
     live_nemochonk.append_live_work(work, _context(("nemochonk_nano",), minor=0))
     assert len(work) == n_after
 
@@ -1075,7 +1075,7 @@ _EXPECTED_RUST_ABI = {
     reason="SparkInfer NemoChonk AOT modules not present in this checkout (set PYTHONPATH to SparkInfer Part A)",
 )
 def test_live_sparkinfer_offline_aot_compile_and_rust_abi_parity(tmp_path: Path):
-    """Compile all 21 unique NemoChonk AOT builders offline for SM120, validate C headers,
+    """Compile all 22 unique NemoChonk AOT builders offline for SM120, validate C headers,
     assert zero CUDA init, and verify 1:1 ABI/scratch parity with ``cuteafd-ffi/src/nemochonk.rs``."""
     import torch
     from b12x._lib.aot_target import describe_target
@@ -1135,7 +1135,7 @@ def test_live_sparkinfer_offline_aot_compile_and_rust_abi_parity(tmp_path: Path)
         ("nemochonk_clamped_relu2_w12288_live", ("clamped_relu2", "live"), {}),
         ("nemochonk_bf16_projection_k3072_n128_live", ("bf16_projection", "n128_live"), {}),
         ("nemochonk_bf16_projection_k3072_n262144_f32", ("bf16_projection", "lm_head"), {}),
-        ("nemochonk_bf16_pair_k3072_n12_n36", ("bf16_pair", "exact"), {}),
+        ("nemochonk_bf16_pair_k3072_n24_n72", ("bf16_pair", "exact"), {}),
         ("nemochonk_bf16_pair_k5632_n512_f32_n1536", ("bf16_pair", "exact"), {}),
         ("nemochonk_mxfp8_k3072_n4096_live", ("dense_mxfp8", "live"), {}),
         ("nemochonk_mxfp8_quant_k3072_live", ("dense_mxfp8_quant", "live"), {}),
