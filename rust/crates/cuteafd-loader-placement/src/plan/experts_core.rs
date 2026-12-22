@@ -6,7 +6,7 @@
 //! Admission compares descriptor ABI and native-unit width classes, retaining
 //! real native-role geometry restrictions and deprecated NVFP4 coverage.
 
-use cuteafd_loader_io::formats::exl3_storage::{tier_tag, FITQ_SPLIT_TIERS};
+use cuteafd_loader_io::formats::exl3_storage::tier_tag;
 
 /// Resolve one backbone package before the family is queried about individual
 /// operands. Native MTP and dense/core projections cannot select this package.
@@ -145,8 +145,6 @@ pub enum SparkRecipeRefusal {
     Placement(cuteafd_core::tp_units::UnitMapError),
     #[error("{package} TP{world} splits the intermediate unevenly, which needs compact EXL3 storage; FITQ routed experts have no compact form, so use a Spark count that divides the H128 units evenly")]
     UnevenFitq { package: String, world: usize },
-    #[error("{package} TP{world} has no measured Spark FITQ buffer census")]
-    MissingFitqCensus { package: String, world: usize },
     #[error("{package} TP{world} splits the intermediate unevenly, which needs compact EXL3 storage; Qwen4 MoE Spark layouts have none, so use a Spark count that divides the H128 units evenly (1, 2 or 4)")]
     UnevenWorld { package: String, world: usize },
     #[error("{package} TP{world}: Qwen4 MoE MCG/MUL1 K2/K3 EXL3 experts have no Spark layouts yet (#630). Use RTX coordinators (--spark-ranks 0). K4 packages run on 1, 2 or 4 Sparks.")]
@@ -388,14 +386,10 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
     let native = matches!(family, "v41" | "dsv4f" | "dsv4p");
     let nemochonk = matches!(family, "nemochonk_nano" | "nemochonk_flash");
     let fitq = matches!(family, "glmf" | "qwen4moe") && format.ends_with("-fitq");
-    if fitq {
-        let pair = cuteafd_ffi::FITQ_ROUTED_PAIRS.iter()
-            .find(|pair| format == format!("exl3-k{}-fitq", tier_tag(*pair)))
-            .ok_or_else(|| SparkRecipeRefusal::UnknownPackage(key.into()))?;
-        // Geometry coverage alone cannot price a different pair's Spark buffers.
-        if *pair != FITQ_SPLIT_TIERS {
-            return Err(SparkRecipeRefusal::MissingFitqCensus { package: key.into(), world });
-        }
+    if fitq && !cuteafd_ffi::FITQ_ROUTED_PAIRS.iter()
+        .any(|pair| format == format!("exl3-k{}-fitq", tier_tag(pair)))
+    {
+        return Err(SparkRecipeRefusal::UnknownPackage(key.into()));
     }
     let fitq = fitq || (nemochonk && format.starts_with("exl3-k") && format.ends_with("-fitq"));
     let exl3_tiers = format.strip_prefix("exl3-k").map(|rest| rest.strip_suffix("-mul1").unwrap_or(rest));

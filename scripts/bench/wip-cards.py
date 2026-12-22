@@ -5865,10 +5865,16 @@ def cleanup(arms, task, dry, seed=None):
                     if host in required or error.returncode != 255:
                         raise
                     print(f'# cleanup skips unreachable {host}: this build did not stage to it')
-        # The instance's sparknest build area (sealed slot archives a non-RoCE seed
-        # staged, wip.sh wip_nest_slot_dir) goes with it; it only ever holds ours.
-        area = NEST_BUILD_AREA / arm['instance']
-        cmd = ['bash', '-c', 'if [ -e "$1" ]; then nest rm -r "$1"; else echo "verified absent $1"; fi', 'nest-area', str(area)]
+        # Remove this slot's sparknest build area (and prune the emptied
+        # instance folder) so multi-slot instances keep sibling archives.
+        inst_area = NEST_BUILD_AREA / arm['instance']
+        slot_area = inst_area / arm['slot']
+        cmd = [
+            'bash', '-ec',
+            'if [ -e "$1" ] || [ -L "$1" ]; then nest rm -r "$1"; else echo "verified absent $1"; fi\n'
+            'if [ -d "$2" ] && [ -z "$(ls -A "$2" 2>/dev/null)" ]; then rmdir "$2" 2>/dev/null || true; fi',
+            'nest-area', str(slot_area), str(inst_area),
+        ]
         print(shlex.join(cmd))
         if not dry and NEST_BUILD_AREA.parent.is_dir():
             print(run(cmd).stdout.strip())

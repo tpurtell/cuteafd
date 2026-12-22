@@ -1194,7 +1194,7 @@ where
         latent: Self::LatentInput,
     ) -> Result<Self::SparkTicket> {
         ensure!(!self.is_mtp, "NemoChonk MTP routed experts stay on the head RTX GPU");
-        // SAFETY: `latent`, `routes`, `self.wire_quant`, and `self.latent_sum` are disjoint views
+        // SAFETY: `latent`, `routes`, and `self.wire_quant` are disjoint views
         // in `self.ws` on `self.stream`'s device; `LocalLatentCoord::with_coord` retains `self.ws` through drain.
         let wave = unsafe {
             if let Some((slot, origins)) = self.prefill.take() {
@@ -1221,7 +1221,6 @@ where
                     latent,
                     routes,
                     self.wire_quant,
-                    self.latent_sum,
                     self.stream,
                 )?
             }

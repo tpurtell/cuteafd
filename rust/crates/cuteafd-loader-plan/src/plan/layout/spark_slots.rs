@@ -321,13 +321,29 @@ fn log_spark_prefill(codebook: cuteafd_loader_io::Exl3Codebook, capacity: u32,
 
 pub fn exl3_census() -> &'static [serde_json::Value] {
     static RECORDED: std::sync::OnceLock<Vec<serde_json::Value>> = std::sync::OnceLock::new();
-    RECORDED.get_or_init(|| serde_json::from_str(include_str!("../../../../cuteafd-loader/src/plan/layout/spark_slot_census.json"))
-        .expect("bundled Spark owner census is valid JSON"))
+    RECORDED.get_or_init(|| {
+        let mut rows: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/src/plan/layout/spark_slot_census.json"))
+            .expect("bundled Spark owner census is valid JSON");
+        // SM121 ABI1 exports (#1009). Only pairs with identical measured buffer
+        // maps at every retained capacity and activation share a row.
+        let mixed: Vec<serde_json::Value> = serde_json::from_str(include_str!("fitq_spark_census.json"))
+            .expect("bundled mixed FITQ census is valid JSON");
+        rows.extend(mixed);
+        rows
+    })
+}
+
+fn census_has_tiers(row: &serde_json::Value, target: &serde_json::Value) -> bool {
+    match row["pairs"].as_array() {
+        Some(pairs) => pairs.contains(target),
+        None => row["manifests"][0]["bits"] == *target,
+    }
 }
 
 /// The census manifests a capacity set runs, and the prefill policy they run at: a row records the
 /// standard package, so one without `a8_manifests` is a package that prefills A16.
-fn select_recorded_exl3_manifests(
+pub fn select_recorded_exl3_manifests(
     rows: &[serde_json::Value],
     family: &str,
     geometry: cuteafd_core::ExpertGeometry,
@@ -359,11 +375,7 @@ fn select_recorded_exl3_manifests(
             codebook.map_or("default", cuteafd_loader_io::Exl3Codebook::marker)
         ))?;
         let target = serde_json::json!(t);
-        let mut by_tiers = matching.into_iter().filter(|row| {
-            row["manifests"].as_array()
-                .and_then(|manifests| manifests.first())
-                .is_some_and(|manifest| manifest["bits"] == target)
-        });
+        let mut by_tiers = matching.into_iter().filter(|row| census_has_tiers(row, &target));
         let matched = by_tiers.next().with_context(|| format!(
             "no EXL3 owner census for {family} {} tiers={t:?} width{width} compact={compact}",
             codebook.map_or("default", cuteafd_loader_io::Exl3Codebook::marker)
@@ -387,7 +399,7 @@ fn select_recorded_exl3_manifests(
         log_spark_prefill(cb, capacity, requested, fitq_prefill,
             &format_args!("{} (census)", row["package"].as_str().unwrap_or("unnamed")));
     }
-    let manifests = capacities.iter().map(|&capacity| {
+    let mut manifests: Vec<serde_json::Value> = capacities.iter().map(|&capacity| {
         let a8 = fitq_prefill.routed_a8(capacity);
         let pool = a8_pool.filter(|_| a8).unwrap_or(a16_pool);
         pool.iter()
@@ -398,6 +410,10 @@ fn select_recorded_exl3_manifests(
                 if a8 { "-a8" } else { "" }
             ))
     }).collect::<anyhow::Result<_>>()?;
+    if row["pairs"].is_array() {
+        let bits = tiers.context("mixed FITQ scratch requires the measured tier pair")?;
+        for m in &mut manifests { m["bits"] = serde_json::json!(bits); }
+    }
     Ok((manifests, fitq_prefill))
 }
 
@@ -452,7 +468,10 @@ fn validate_exl3_owner_manifests(
                 check_activations("DeepSeek V4.1", codebook, m, width, cap, fitq_prefill)?;
             }
         }
-    } else if geometry.same_shape(&cuteafd_core::ExpertGeometry::QWEN4_MOE) {
+    } else if geometry.same_shape(&cuteafd_core::ExpertGeometry::QWEN4_MOE)
+        || (geometry.same_shape(&cuteafd_core::ExpertGeometry::GLM5_FLASH)
+            && codebook.is_some_and(|cb| cb.is_fitq())) {
+        let family = if geometry.same_shape(&cuteafd_core::ExpertGeometry::QWEN4_MOE) { "Qwen4 MoE" } else { "GLM5 Flash" };
         for (m, &cap) in manifests.iter().zip(capacities) {
             anyhow::ensure!(
                 m["compute"] == serde_json::json!([12, 1])
@@ -465,11 +484,11 @@ fn validate_exl3_owner_manifests(
                     && m.get("descriptor_rows").is_none_or(|v| v == 3)
                     && !m["row_addresses"].as_bool().unwrap_or(false)
                     && tiers.is_none_or(|t| m["bits"] == serde_json::json!(t)),
-                "invalid Qwen4 MoE SM121 EXL3 manifest for width{width}/m{cap}"
+                "invalid {family} SM121 EXL3 manifest for width{width}/m{cap}"
             );
             if let Some(cb) = codebook {
                 cb.check_aot_codebook(m)?;
-                check_activations("Qwen4 MoE", cb, m, width, cap, fitq_prefill)?;
+                check_activations(family, cb, m, width, cap, fitq_prefill)?;
             }
         }
     } else if geometry.same_shape(&cuteafd_core::ExpertGeometry::NEMOCHONK_NANO)

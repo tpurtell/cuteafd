@@ -1603,20 +1603,16 @@ impl<'a> NemoChonkExecution<'a> {
                 // Spark-hosted TP2 MoE layer (decode / verify / bisect single-block path):
                 // 1. Rank 0 launches Spark RDMA immediately; both ranks overlap split shared experts!
                 let shortcut = self.cfg.moe.shortcut_moe_pos1;
-                let shared_w =
-                    (self.cfg.moe.expert_hidden_dim * self.cfg.moe.num_shared_experts) / 2;
-                let (routed_in_0, latent_sum_0) = {
+                let routed_in_0 = {
                     let ctx0 = self.step_ctx(0, decode, unit_slot, rows);
-                    let st0 = carve_ffn_stage(ctx0.ws, &self.cfg, shared_w, rows)?;
-                    let routed = if shortcut {
+                    if shortcut {
                         ctx0.ws.rows("update", 0, rows, d, 2)?
                     } else {
                         self.ranks[0].stream.device.run(|| {
                             // SAFETY: `device.run` selects rank 0; `ctx0` workspace/weights live on rank 0.
                             unsafe { ctx0.run_moe_wide_read(sublayer) }
                         })?
-                    };
-                    (routed, st0[3])
+                    }
                 };
                 let (latent_down, ids, weights, wire_quant) = {
                     let ctx0 = self.step_ctx(0, decode, unit_slot, rows);
@@ -1630,7 +1626,7 @@ impl<'a> NemoChonkExecution<'a> {
                 let quant0 = &self.ranks[0].phase(decode).expert_input_quant;
                 let wave = self.ranks[0].stream.device.run(|| {
                     // SAFETY: `device.run` selects rank 0; `latent_down`, `ids`, `weights`,
-                    // `wire_quant`, and `latent_sum_0` are disjoint stage views on rank 0 retained until landing.
+                    // and `wire_quant` are disjoint stage views on rank 0 retained until landing.
                     unsafe {
                         self.experts.dispatch_spark(
                             quant0,
@@ -1642,7 +1638,6 @@ impl<'a> NemoChonkExecution<'a> {
                             latent_down,
                             (ids, weights),
                             wire_quant,
-                            latent_sum_0,
                             r0_stream,
                         )
                     }
@@ -2120,10 +2115,11 @@ impl<'a> NemoChonkExecution<'a> {
                                     * cfg.moe.num_shared_experts)
                                     / ranks.len();
                                 let st0 = carve_ffn_stage(ws0, cfg, shared_w, rows)?;
-                                let (latent_down, latent_sum, ids, weights, wire_quant) =
-                                    (st0[2], st0[3], st0[5], st0[6], st0[7]);
+                                let (latent_down, ids, weights, wire_quant) =
+                                    (st0[2], st0[5], st0[6], st0[7]);
                                 let dispatched = r0.stream.device.run(|| {
-                                    // SAFETY: `device.run` selects rank 0; all stage views and `r0.stream` are live until `SparkLand`.
+                                    // SAFETY: `device.run` selects rank 0; decode kinds copy these stage views into the link's
+                                    // staging on `r0.stream` here, outside any graph, before a later section rewrites the stage.
                                     unsafe {
                                         experts.dispatch_spark(
                                             &r0.decode.expert_input_quant,
@@ -2135,7 +2131,6 @@ impl<'a> NemoChonkExecution<'a> {
                                             latent_down,
                                             (ids, weights),
                                             wire_quant,
-                                            latent_sum,
                                             r0.stream.raw,
                                         )
                                     }

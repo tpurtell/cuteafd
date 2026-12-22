@@ -53,7 +53,7 @@ use cuteafd_loader_placement::{
     media::still_tower::{StillTowerInventory, StillTowerKind},
     plan::{
         checkpoint::{Checkpoint, CheckpointView, CoreView},
-        fitq_decode::RoutedPrograms,
+        fitq_decode::{self, RoutedPrograms},
         fitq_prefill,
     },
     serving_capacity::WeightArenaLayout,
@@ -1483,12 +1483,54 @@ pub fn verify_fitq2_routed_manifest(
     a8_block: Option<A8Block>,
     requested: fitq_prefill::Request,
 ) -> Result<fitq_prefill::Policy> {
+    verify_fitq2_routed_manifest_for(
+        manifest,
+        cfg,
+        tiers,
+        expected_intermediate,
+        expected_compute,
+        a8_block,
+        requested,
+        fitq_decode::Decode::EXACT,
+        None,
+    )
+}
+
+/// [`verify_fitq2_routed_manifest`] under an explicit `EXL3_DECODE` selection:
+/// when `fitq_decode.routed == Policy::Int8` on SM120 (`[12, 0]`), capacities `<= 64`
+/// must carry the verified paired `a8_decode` contract (`m{1,16,64}-a8-decode`), while
+/// prefill capacities above 128 stay A16 (`a8_decode` absent, `activations != "a8"`).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_fitq2_routed_manifest_for(
+    manifest: &Value,
+    cfg: &NemoChonkConfig,
+    tiers: &[usize],
+    expected_intermediate: Option<usize>,
+    expected_compute: Option<[u64; 2]>,
+    a8_block: Option<A8Block>,
+    requested: fitq_prefill::Request,
+    fitq_decode: fitq_decode::Decode,
+    expected_capacity: Option<u32>,
+) -> Result<fitq_prefill::Policy> {
     let routed = RoutedBackend::Exl3 {
         codebook: Exl3Codebook::FitqF32,
         tiers: tiers.to_vec(),
     };
     let policy =
         crate::placement::families::nemochonk::check_fitq2_prefill(requested, &routed, a8_block)?;
+    if fitq_decode.int8() {
+        crate::placement::families::nemochonk::check_fitq2_decode(
+            fitq_decode.into(),
+            Path::new("nemochonk"),
+            &routed,
+            true,
+            tiers.len() > 2,
+            None,
+            a8_block,
+            fitq_decode::MAX_ROWS as usize,
+            usize::from(expected_compute == Some([12, 1])),
+        )?;
+    }
     Exl3Codebook::FitqF32.check_aot_manifest(manifest)?;
     let _ = parse_fitq2_routed_layout(manifest)?;
     match manifest.get("row_addresses") {
@@ -1508,12 +1550,54 @@ pub fn verify_fitq2_routed_manifest(
             "NemoChonk FITQ 2.0 routed manifest requires BF16-core input_format (omitted or \"bf16\"), got {other}"
         ),
     }
-    fitq_prefill::check_a8_form(manifest)?;
-    let is_a8 = fitq_prefill::manifest_a8(manifest)?;
+    let programs = RoutedPrograms {
+        prefill: policy,
+        decode: fitq_decode.routed,
+        c6_decode: false,
+    };
+    let manifest_cap = manifest
+        .get("capacity")
+        .and_then(Value::as_u64)
+        .and_then(|rows| u32::try_from(rows).ok());
+    if let Some(cap) = expected_capacity {
+        ensure!(
+            manifest_cap == Some(cap),
+            "NemoChonk FITQ 2.0 routed manifest capacity={manifest_cap:?} differs from expected m{cap}"
+        );
+    }
+    let expect_a8_decode = match expected_capacity.or(manifest_cap) {
+        Some(cap) => programs.a8_decode(cap),
+        None => {
+            ensure!(
+                !fitq_decode.int8(),
+                "NemoChonk FITQ 2.0 int8 decode manifest lacks capacity"
+            );
+            false
+        }
+    };
+    let is_a8_decode = fitq_decode::manifest_a8_decode(manifest)?;
     ensure!(
-        !is_a8,
-        "NemoChonk native FITQ 2.0 ungated clamped_relu2 routed experts run A16 only; refusing A8 manifest"
+        is_a8_decode == expect_a8_decode,
+        "NemoChonk FITQ 2.0 routed manifest {} an int8 decode program (EXL3_DECODE={fitq_decode})",
+        if is_a8_decode { "is" } else { "is not" }
     );
+    if expect_a8_decode {
+        ensure!(
+            expected_compute == Some([12, 0]),
+            "NemoChonk FITQ 2.0 routed int8 decode requires SM120 [12, 0] compute (got {expected_compute:?})"
+        );
+        ensure!(
+            Fitq2SlotsRecord::export_of(manifest)?.is_none(),
+            "NemoChonk FITQ 2.0 routed int8 decode refuses slot-package programs (paired packages only)"
+        );
+    } else {
+        fitq_prefill::check_a8_form(manifest)?;
+        let is_a8 = fitq_prefill::manifest_a8(manifest)?;
+        ensure!(
+            !is_a8,
+            "NemoChonk native FITQ 2.0 ungated clamped_relu2 routed experts run A16 only; refusing A8 manifest"
+        );
+    }
     let act = manifest
         .get("activation")
         .and_then(Value::as_str)
@@ -1591,7 +1675,7 @@ pub fn verify_fitq2_routed_manifest(
     if let Some(slots) = slots {
         let capacity = manifest.get("capacity").and_then(Value::as_u64).and_then(|rows| u32::try_from(rows).ok())
             .context("NemoChonk FITQ 2.0 slot export lacks its capacity")?;
-        let kernel = RoutedPrograms::from(policy).slot_kernel(capacity);
+        let kernel = programs.slot_kernel(capacity);
         ensure!(
             slots.kernel == kernel,
             "NemoChonk FITQ 2.0 m{capacity} slot export runs the {:?} kernel; expected {kernel:?}",
@@ -1615,6 +1699,7 @@ pub struct Fitq2ProgramBankRequest<'a> {
     pub prefill_rows: u64,
     pub prefill_waves: u64,
     pub fitq_prefill: fitq_prefill::Request,
+    pub fitq_decode: fitq_decode::Decode,
 }
 
 /// Summary of verified native FITQ 2.0 C5/C6 AOT bank artifacts.
@@ -1835,10 +1920,21 @@ pub fn fitq2_package_tile_order(
     max_rows: usize,
     policy: fitq_prefill::Policy,
 ) -> Result<ExpertTileOrder> {
+    fitq2_package_tile_order_for(package, geometry, max_rows, RoutedPrograms::from(policy))
+}
+
+/// [`fitq2_package_tile_order`] over an explicit [`RoutedPrograms`] (16-bit or INT8 decode).
+pub fn fitq2_package_tile_order_for(
+    package: &Path,
+    geometry: cuteafd_core::ExpertGeometry,
+    max_rows: usize,
+    programs: impl Into<RoutedPrograms>,
+) -> Result<ExpertTileOrder> {
+    let programs = programs.into();
     let row_policy = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
     let mut resolved: Option<ExpertTileOrder> = None;
-    for cap in row_policy.capacities(max_rows)? {
-        let path = package.join(policy.routed_export(cap)).join("v41_exl3.json");
+    for cap in programs.capacities(row_policy, max_rows)? {
+        let path = package.join(programs.export(cap)).join("v41_exl3.json");
         let doc: Value = read_json_file(&path).with_context(|| {
             format!(
                 "reading NemoChonk FITQ 2.0 routed manifest {}",
@@ -2435,6 +2531,27 @@ pub fn verify_fitq2_program_bank(
         &catalog.routed_backend(),
         Some(catalog.a8_block),
     )?;
+    let mtp_fitq2_active = req.mtp && catalog.has_mtp && catalog.mtp_routed_is_fitq2;
+    let mtp_tiers = mtp_fitq2_active
+        .then(|| catalog.routed_manifest.draft_decoder_tiers());
+    let is_slot_package = !catalog.routed.abi().is_paired()
+        || (mtp_fitq2_active && !catalog.routed_manifest.draft_fitq2_abi.is_paired());
+    let decode = crate::placement::families::nemochonk::check_fitq2_decode(
+        req.fitq_decode.into(),
+        Path::new("nemochonk"),
+        &catalog.routed_backend(),
+        true,
+        is_slot_package,
+        mtp_tiers,
+        Some(catalog.a8_block),
+        req.decode_rows,
+        req.sparks,
+    )?;
+    let rtx_programs = RoutedPrograms {
+        prefill: policy,
+        decode: decode.routed,
+        c6_decode: false,
+    };
     ensure!(
         req.manifest_path.is_file(),
         "NemoChonk FITQ 2.0 requires a verified C5/C6 PROGRAMS.json program bank (missing {})",
@@ -2624,8 +2741,8 @@ pub fn verify_fitq2_program_bank(
             .max(req.decode_rows);
         let layout_dir = trunk_pkg_dir.join(format!("rtx-tp{}", req.rtx_gpus));
         reject_fitq2_segments_directory(&layout_dir)?;
-        for cap in row_policy.capacities(max_rows)? {
-            let export_dir = layout_dir.join(policy.routed_export(cap));
+        for cap in rtx_programs.capacities(row_policy, max_rows)? {
+            let export_dir = layout_dir.join(rtx_programs.export(cap));
             let path = export_dir.join("v41_exl3.json");
             let doc: Value = read_json_file(&path).with_context(|| {
                 format!(
@@ -2633,7 +2750,7 @@ pub fn verify_fitq2_program_bank(
                     path.display()
                 )
             })?;
-            verify_fitq2_routed_manifest(
+            verify_fitq2_routed_manifest_for(
                 &doc,
                 cfg,
                 trunk_tiers,
@@ -2641,6 +2758,8 @@ pub fn verify_fitq2_program_bank(
                 Some([12, 0]),
                 Some(catalog.a8_block),
                 req.fitq_prefill,
+                decode,
+                Some(cap),
             )
             .with_context(|| format!("verifying {}", path.display()))?;
             let order = parse_fitq2_routed_layout(&doc)
@@ -2660,8 +2779,8 @@ pub fn verify_fitq2_program_bank(
         let draft_pkg = Exl3Codebook::FitqF32.package_name(family, draft_tiers);
         let layout_dir = resolve_exl3_package_dir(root, &draft_pkg).join("rtx-tp1");
         reject_fitq2_segments_directory(&layout_dir)?;
-        for cap in row_policy.capacities(req.decode_rows)? {
-            let export_dir = layout_dir.join(policy.routed_export(cap));
+        for cap in rtx_programs.capacities(row_policy, req.decode_rows)? {
+            let export_dir = layout_dir.join(rtx_programs.export(cap));
             let path = export_dir.join("v41_exl3.json");
             let doc: Value = read_json_file(&path).with_context(|| {
                 format!(
@@ -2669,7 +2788,7 @@ pub fn verify_fitq2_program_bank(
                     path.display()
                 )
             })?;
-            verify_fitq2_routed_manifest(
+            verify_fitq2_routed_manifest_for(
                 &doc,
                 cfg,
                 draft_tiers,
@@ -2677,6 +2796,8 @@ pub fn verify_fitq2_program_bank(
                 Some([12, 0]),
                 Some(catalog.a8_block),
                 req.fitq_prefill,
+                decode,
+                Some(cap),
             )
             .with_context(|| format!("verifying {}", path.display()))?;
             let order = parse_fitq2_routed_layout(&doc)

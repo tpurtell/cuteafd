@@ -575,15 +575,10 @@ impl<'r, 'a> Backend<'a> for MuseBackend<'r, 'a> {
         crate::shared::experts::rtx::pair::submit(|| self.require_live(), || self.shutdown(), || {
             for (sequence, segment) in sequences.iter_mut().zip(&segments) {
                 sequence.placement.len = segment.start + segment.rows;
-                if sequence.neural {
-                    let draft = self.draft.as_ref().context("Muse packed drafter not admitted")?;
-                    draft.update_rows(sequence.placement.slot, segment.tap_offset,
-                        segment.start + segment.rows - segment.tap_rows, segment.tap_rows)?;
-                    if !sequence.draft.ready && sequence.draft.valid_from > segment.start { sequence.draft.valid_from = segment.start; }
-                    if segment.start == 0 { sequence.draft.valid_from = 0; }
-                    sequence.draft.ready = true;
-                    sequence.draft.anchor = sequence.next;
-                }
+            }
+            if sequences.iter().any(|sequence| sequence.neural) {
+                let draft = self.draft.as_ref().context("Muse packed drafter not admitted")?;
+                commit_prefill_packed_draft(sequences, &segments, |rows| draft.update_batch(rows))?;
             }
             prefill_packing::finish_members(segments.len(), |i| {
                 let rank = &self.ranks[self.head_rank()];
@@ -656,19 +651,22 @@ impl<'r, 'a> Backend<'a> for MuseBackend<'r, 'a> {
                 ensure!(seq.seq.ready && seq.depth < draft.block, "Muse draft continuation is cold or too wide");
                 Ok((index, crate::shared::speculation::dflash::DraftSeq { slot: seq.placement.slot,
                     anchor: seq.seq.anchor.context("Muse draft anchor absent")?, position: seq.placement.len,
-                    valid_from: seq.seq.valid_from }))
-        }).collect::<Result<Vec<_>>>()?;
-        let last = self.ranks.len() - 1;
-        for batch in selected.chunks(draft.drafter.max_batch_sequences()) {
-            let rows = batch.iter().map(|(_, seq)| *seq).collect::<Vec<_>>();
-            let proposals = draft.draft(self.cfg, &self.ranks[last], self.table, &rows)?;
-            ensure!(proposals.len() == batch.len(), "Muse draft output count differs from its batch");
-            for ((index, _), proposal) in batch.iter().zip(proposals) {
-                sequences[*index].seq.confidence = proposal.confidence;
-                output[*index] = proposal.tokens.into_iter().take(sequences[*index].depth).collect();
+                    valid_from: seq.seq.valid_from }, seq.depth))
+            }).collect::<Result<Vec<_>>>()?;
+            let last = self.ranks.len() - 1;
+            for batch in selected.chunks(draft.drafter.max_batch_sequences()) {
+                let rows = batch.iter().map(|(_, seq, _)| *seq).collect::<Vec<_>>();
+                let depths = batch.iter().map(|(_, _, depth)| *depth).collect::<Vec<_>>();
+                let proposals = draft.draft_depths(self.cfg, &self.ranks[last], self.table, &rows, &depths)?;
+                ensure!(proposals.len() == batch.len(), "Muse draft output count differs from its batch");
+                for ((index, _, depth), proposal) in batch.iter().zip(proposals) {
+                    ensure!(proposal.tokens.len() == *depth,
+                        "Muse draft token count {} differs from requested depth {depth}", proposal.tokens.len());
+                    sequences[*index].seq.confidence = proposal.confidence;
+                    output[*index] = proposal.tokens;
+                }
+                timing.steps += 1;
             }
-            timing.steps += 1;
-        }
         timing.seconds += started.elapsed().as_secs_f64();
         Ok(output)
         })
@@ -689,23 +687,90 @@ impl<'r, 'a> Backend<'a> for MuseBackend<'r, 'a> {
 
     fn accept(&self, verified: &mut [scheduler::Verified<'_, Placement, DraftState, ()>], speculative: bool) -> Result<()> {
         crate::shared::experts::rtx::pair::submit(|| self.require_live(), || self.shutdown(), || {
-            ensure!(!speculative || self.draft.is_some(), "Muse speculative accept without a drafter");
-            for sequence in verified.iter_mut() {
-                sequence.placement.len = committed(sequence.start, sequence.rows.len(), sequence.kept.map(|(rows, _)| rows))?;
-            }
-            if let Some(draft) = &self.draft {
-                for sequence in verified.iter_mut() {
-                    let Some((keep, after)) = sequence.neural_kept() else { continue };
-                    ensure!(keep > 0 && sequence.placement.len == sequence.start + keep,
-                        "Muse draft accept differs from the committed target state");
-                    draft.update_rows(sequence.placement.slot, sequence.first_row, sequence.start, keep)?;
-                    sequence.seq.ready = true;
-                    sequence.seq.anchor = Some(after);
-                }
-            }
-            Ok(())
+            commit_verified(verified, self.draft.is_some(), speculative, |rows| {
+                self.draft.as_ref().context("Muse drafter missing during accept")?.update_batch(rows)
+            })
         })
     }
+}
+
+fn commit_prefill_packed_draft(
+    sequences: &mut [scheduler::PrefillSeq<'_, Placement, DraftState>],
+    segments: &[crate::shared::prefill_packing::Segment],
+    update_draft_batch: impl FnOnce(&[crate::shared::speculation::dflash::ContextRow]) -> Result<()>,
+) -> Result<()> {
+    use crate::shared::speculation::dflash::{ContextRow, TAP_ROWS};
+    let mut context_rows = Vec::new();
+    for (sequence, segment) in sequences.iter().zip(segments) {
+        if sequence.neural && segment.tap_rows > 0 {
+            ensure!(segment.tap_offset.checked_add(segment.tap_rows).is_some_and(|end| end <= TAP_ROWS),
+                "Muse packed prefill tap rows beyond {TAP_ROWS}");
+            let first = segment.start + segment.rows - segment.tap_rows;
+            context_rows.extend((0..segment.tap_rows).map(|r| ContextRow {
+                tap_row: segment.tap_offset + r,
+                slot: sequence.placement.slot,
+                position: first + r,
+            }));
+        }
+    }
+    if !context_rows.is_empty() {
+        update_draft_batch(&context_rows)?;
+    }
+    for (sequence, segment) in sequences.iter_mut().zip(segments) {
+        if sequence.neural {
+            if !sequence.draft.ready && sequence.draft.valid_from > segment.start { sequence.draft.valid_from = segment.start; }
+            if segment.start == 0 { sequence.draft.valid_from = 0; }
+            sequence.draft.ready = true;
+            sequence.draft.anchor = sequence.next;
+        }
+    }
+    Ok(())
+}
+
+fn commit_verified(
+    verified: &mut [scheduler::Verified<'_, Placement, DraftState, ()>],
+    has_draft: bool,
+    speculative: bool,
+    mut update_draft_batch: impl FnMut(&[crate::shared::speculation::dflash::ContextRow]) -> Result<()>,
+) -> Result<()> {
+    use crate::shared::speculation::dflash::{ContextRow, TAP_ROWS};
+    ensure!(!speculative || has_draft, "Muse speculative accept without a drafter");
+    for sequence in verified.iter() {
+        let next_len = committed(sequence.start, sequence.rows.len(), sequence.kept.map(|(rows, _)| rows))?;
+        if has_draft {
+            if let Some((keep, _)) = sequence.neural_kept() {
+                ensure!(keep > 0 && next_len == sequence.start + keep,
+                    "Muse draft accept differs from the committed target state");
+                ensure!(sequence.first_row.checked_add(keep).is_some_and(|end| end <= TAP_ROWS),
+                    "Muse drafter tap rows beyond {TAP_ROWS}");
+            }
+        }
+    }
+    for sequence in verified.iter_mut() {
+        sequence.placement.len = committed(sequence.start, sequence.rows.len(), sequence.kept.map(|(rows, _)| rows))?;
+    }
+    if has_draft {
+        let mut context_rows = Vec::new();
+        let mut updates = Vec::new();
+        for (index, sequence) in verified.iter().enumerate() {
+            let Some((keep, after)) = sequence.neural_kept() else { continue };
+            let slot = sequence.placement.slot;
+            context_rows.extend((0..keep).map(|r| ContextRow {
+                tap_row: sequence.first_row + r,
+                slot,
+                position: sequence.start + r,
+            }));
+            updates.push((index, after));
+        }
+        if !context_rows.is_empty() {
+            update_draft_batch(&context_rows)?;
+        }
+        for (index, after) in updates {
+            verified[index].seq.ready = true;
+            verified[index].seq.anchor = Some(after);
+        }
+    }
+    Ok(())
 }
 
 fn scoring_verify_capacity(decode_rows: usize) -> usize {
@@ -916,6 +981,130 @@ mod tests {
             len = after_verify(len, chunk, false);
         }
         assert_eq!(written, [500, 564, 628], "each chunk writes past the last");
+        Ok(())
+    }
+
+    #[test]
+    fn accept_batches_drafter_updates_across_rejection_gaps_cancellations_and_errors() -> Result<()> {
+        use crate::shared::speculation::dflash::ContextRow;
+        let mut p0 = Placement { slot: 0, pages: vec![0], len: 100, media: None };
+        let mut p1 = Placement { slot: 1, pages: vec![1], len: 200, media: None };
+        let mut p2 = Placement { slot: 2, pages: vec![2], len: 300, media: None };
+        let mut p3 = Placement { slot: 3, pages: vec![3], len: 400, media: None };
+        let mut d0 = DraftState { anchor: Some(1), ready: false, valid_from: 0, confidence: Vec::new() };
+        let mut d1 = DraftState { anchor: Some(2), ready: false, valid_from: 0, confidence: Vec::new() };
+        let mut d2 = DraftState { anchor: Some(3), ready: false, valid_from: 0, confidence: Vec::new() };
+        let mut d3 = DraftState { anchor: Some(4), ready: false, valid_from: 0, confidence: Vec::new() };
+
+        let mut batches: Vec<Vec<ContextRow>> = Vec::new();
+        {
+            let mut batch = [
+                // Partial rejection: keep 2 of 4 -> gap at tap_rows 2..4.
+                scheduler::Verified {
+                    placement: &mut p0, seq: &mut d0, start: 100, history: (),
+                    rows: &[10, 11, 12, 13], first_row: 0, kept: Some((2, 91)), finished: false, neural: true,
+                },
+                // Cancelled / zero-kept in the middle -> gap at tap_rows 4..7.
+                scheduler::Verified {
+                    placement: &mut p1, seq: &mut d1, start: 200, history: (),
+                    rows: &[20, 21, 22], first_row: 4, kept: None, finished: true, neural: true,
+                },
+                // Non-neural request in the middle -> gap at tap_rows 7..9.
+                scheduler::Verified {
+                    placement: &mut p2, seq: &mut d2, start: 300, history: (),
+                    rows: &[30, 31], first_row: 7, kept: Some((2, 93)), finished: false, neural: false,
+                },
+                // Kept 1 of 4 after gaps -> tap_row 9.
+                scheduler::Verified {
+                    placement: &mut p3, seq: &mut d3, start: 400, history: (),
+                    rows: &[40, 41, 42, 43], first_row: 9, kept: Some((1, 94)), finished: false, neural: true,
+                },
+            ];
+            commit_verified(&mut batch, true, true, |rows| {
+                batches.push(rows.to_vec());
+                Ok(())
+            })?;
+        }
+        assert_eq!((p0.len, p1.len, p2.len, p3.len), (102, 200, 302, 401));
+        assert_eq!(batches.len(), 1, "Muse accept must issue ONE batched drafter.update call");
+        assert_eq!(batches[0], vec![
+            ContextRow { tap_row: 0, slot: 0, position: 100 },
+            ContextRow { tap_row: 1, slot: 0, position: 101 },
+            ContextRow { tap_row: 9, slot: 3, position: 400 },
+        ]);
+        assert!(d0.ready && d0.anchor == Some(91));
+        assert!(!d1.ready && d1.anchor == Some(2));
+        assert!(!d2.ready && d2.anchor == Some(3));
+        assert!(d3.ready && d3.anchor == Some(94));
+
+        // Failure leaves no sequence's draft ready/anchor advanced.
+        d0.ready = false; d0.anchor = Some(11);
+        d3.ready = false; d3.anchor = Some(44);
+        let mut fail_batch = [
+            scheduler::Verified {
+                placement: &mut p0, seq: &mut d0, start: 102, history: (),
+                rows: &[91, 92], first_row: 0, kept: Some((2, 95)), finished: false, neural: true,
+            },
+            scheduler::Verified {
+                placement: &mut p3, seq: &mut d3, start: 401, history: (),
+                rows: &[94, 95], first_row: 2, kept: Some((1, 96)), finished: false, neural: true,
+            },
+        ];
+        assert!(commit_verified(&mut fail_batch, true, true, |_| anyhow::bail!("injected failure")).is_err());
+        assert!(!d0.ready && d0.anchor == Some(11));
+        assert!(!d3.ready && d3.anchor == Some(44));
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_packed_batches_drafter_updates_and_rolls_back_atomically_on_error() -> Result<()> {
+        use crate::shared::{prefill_packing::Segment, speculation::dflash::ContextRow};
+        let mut p0 = Placement { slot: 0, pages: vec![0], len: 3, media: None };
+        let mut p1 = Placement { slot: 1, pages: vec![1], len: 54, media: None };
+        let mut p2 = Placement { slot: 2, pages: vec![2], len: 105, media: None };
+        let mut d0 = DraftState { anchor: None, ready: false, valid_from: 999, confidence: Vec::new() };
+        let mut d1 = DraftState { anchor: Some(11), ready: false, valid_from: 50, confidence: Vec::new() };
+        let mut d2 = DraftState { anchor: None, ready: false, valid_from: 200, confidence: Vec::new() };
+        let segments = [
+            Segment { first: 0, rows: 3, start: 0, tap_offset: 0, tap_rows: 2 },
+            Segment { first: 3, rows: 4, start: 50, tap_offset: 2, tap_rows: 0 },
+            Segment { first: 7, rows: 5, start: 100, tap_offset: 6, tap_rows: 3 },
+        ];
+        let mut batches: Vec<Vec<ContextRow>> = Vec::new();
+        {
+            let mut seqs = [
+                scheduler::PrefillSeq { placement: &mut p0, tokens: &[1; 3], start: 0, next: Some(41), draft: &mut d0, neural: true },
+                scheduler::PrefillSeq { placement: &mut p1, tokens: &[2; 4], start: 50, next: Some(42), draft: &mut d1, neural: false },
+                scheduler::PrefillSeq { placement: &mut p2, tokens: &[3; 5], start: 100, next: Some(43), draft: &mut d2, neural: true },
+            ];
+            commit_prefill_packed_draft(&mut seqs, &segments, |rows| {
+                batches.push(rows.to_vec());
+                Ok(())
+            })?;
+        }
+        assert_eq!(batches.len(), 1, "Muse packed prefill must issue ONE batched drafter.update call");
+        assert_eq!(batches[0], vec![
+            ContextRow { tap_row: 0, slot: 0, position: 1 },
+            ContextRow { tap_row: 1, slot: 0, position: 2 },
+            ContextRow { tap_row: 6, slot: 2, position: 102 },
+            ContextRow { tap_row: 7, slot: 2, position: 103 },
+            ContextRow { tap_row: 8, slot: 2, position: 104 },
+        ]);
+        assert!(d0.ready && d0.valid_from == 0 && d0.anchor == Some(41));
+        assert!(!d1.ready && d1.valid_from == 50 && d1.anchor == Some(11));
+        assert!(d2.ready && d2.valid_from == 100 && d2.anchor == Some(43));
+
+        d0.ready = false; d0.valid_from = 999; d0.anchor = None;
+        d2.ready = false; d2.valid_from = 200; d2.anchor = None;
+        let mut seqs = [
+            scheduler::PrefillSeq { placement: &mut p0, tokens: &[1; 3], start: 0, next: Some(51), draft: &mut d0, neural: true },
+            scheduler::PrefillSeq { placement: &mut p2, tokens: &[3; 5], start: 100, next: Some(53), draft: &mut d2, neural: true },
+        ];
+        assert!(commit_prefill_packed_draft(&mut seqs, &[segments[0], segments[2]], |_| {
+            anyhow::bail!("injected packed prefill failure")
+        }).is_err());
+        assert!(!d0.ready && d0.valid_from == 999 && d0.anchor.is_none());
+        assert!(!d2.ready && d2.valid_from == 200 && d2.anchor.is_none());
         Ok(())
     }
 }

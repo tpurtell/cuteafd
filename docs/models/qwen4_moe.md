@@ -124,8 +124,8 @@ are the release configurations for FP8. Their first release-smoke cards (dev
 (`#774`); because the original launch logs are gone, their `Drafter`
 layout (`GPU 0`, `1,171,105,984` bytes / `1.17 GB`) was computed after
 the run by running `cuteafd plan --layout --json` on the sealed
-`eea95274` binary with the recorded settings. Both explicitly set `DECODE_GRAPHS=off` pending
-#324; admission and package checks remain fail-closed. The
+`eea95274` binary with the recorded settings. Both ran with `DECODE_GRAPHS=off`;
+admission and package checks remain fail-closed. The
 [1 RTX + 1 Spark](../../examples/configs/qwen4-35b-a3b-fp8-1rtx-1spark.config)
 recipe was added for the retired one-time v9 RTX-vs-Spark expert comparison
 (serving support remains), while
@@ -260,6 +260,9 @@ tier pair, so K2 is unchanged and K4 still resolves [4, 5]. RTX-only, like MCG/M
 The FITQp K4 routed package uses the `fitq_t4` and `fitq_q4k6` marker pair (4 and 1046).
 The `k6-compact` core uses `fitq_q4k6`, and `k8-compact` uses `fitq_plain8`.
 FITQ 2.0 uses FP32 row scales. Dense and routed programs declare `fitq_abi = 1`.
+FITQ 2.0 checkpoints decode in INT8 by default when every expert is on RTX cards and the package has the INT8 decode
+programs, which release builds export; with experts on Sparks they decode at 16 bits. `EXL3_DECODE=exact` keeps 16 bits
+([FITQ INT8 decode](../options.md#fitq-int8-decode)).
 
 Every FITQ code's `suh` holds the input signs alone (+-1): FITQ stores no input-channel scales,
 and the FITQ loaders refuse any other value. INT8 prefill shares the FC1 rotation across the

@@ -1049,19 +1049,73 @@ def fitq_a8_programs(shapes, shared):
 
 # FITQ INT8 decode (#1057): the kernel's row cap, which its scratch offsets follow.
 FITQ_A8_DECODE_MAX_ROWS = 64
+# The dense families whose engine binds them.
+FITQ_A8_DECODE_FAMILIES = ("qwen4moe",)
+
+
+# Core matrices of one layer that read the same rows and signs: INT8 decode runs them in one launch (#1119).
+# family -> (stack, K, output widths in the engine's row order, whether it takes the routes with arrival counters, which
+# need an input step of its own width; the narrow stack doesn't and shares the input step of its K).
+A8_DECODE_STACKS = {"qwen4moe": (("shared_gate_up", 2048, (512, 512), False),
+                                 ("qkv_index", 2048, (8192, 512, 512, 640), True))}
+QWEN4MOE_JOINED_ACT = "qwen4moe_shared_act_joined"
 
 
 def _a8_decode_input(k, book):
     return f"trellis_input_k{k}_{book}_a8_decode"
 
 
+def add_fitq_a8_decode_stacks(work, family_manifest, cores, owners, families):
+    """Append one launch per stack of `A8_DECODE_STACKS` and FITQ codebook all its matrices have, and list them in the
+    manifest's `a8_decode_stacks`.
+
+    A stacked core reads every matrix through that matrix's own payload and writes their F32 rows side by side; its
+    output program does the same with their signs."""
+    from b12x.integration.cuteafd.qwen4moe_split import compile_qwen4moe_shared_act_joined_aot
+    from b12x.integration.cuteafd.trellis_linear import (
+        compile_trellis_input_a8_decode_aot,
+        compile_trellis_linear_a8_decode_stacked_aot,
+    )
+    from b12x.integration.cuteafd.trellis_transform import compile_trellis_output_stacked_aot
+
+    rows = FITQ_A8_DECODE_MAX_ROWS
+    have = {(item[1], item[2], item[3], _bits(item), book) for item, book in cores}
+    stacks = family_manifest["a8_decode_stacks"] = []
+    for family, (stem, k, widths, counters) in ((f, stack) for f in families for stack in A8_DECODE_STACKS.get(f, ())):
+        n, output = sum(widths), f"trellis_output_{family}_{stem}"
+        books = [(book, bits) for ck, cn, side, bits, book in sorted(have) if (ck, cn, side) == (k, widths[0], 1)
+                 and all((k, w, 1, bits, book) in have for w in widths)]
+        for book, bits in books:
+            suffix = "" if bits == 6 else f"_k{bits}"
+            core = f"trellis_{family}_{stem}_{book}{suffix}_a8_decode"
+            step = f"trellis_input_{family}_{stem}_{book}_a8_decode" if counters else _a8_decode_input(k, book)
+            owner = n if counters else owners[(k, book)]
+            if counters:
+                params = dict(input_features=k, output_features=n, codebook=book, max_rows=rows)
+                work.append(("dense_trellis_k6", step, "trellis_input_fitq_a8_decode", params,
+                             partial(compile_trellis_input_a8_decode_aot, **params)))
+            params = dict(input_features=k, output_widths=widths, codebook=book, max_rows=rows, counter_owner=counters)
+            work.append(("dense_trellis_k6", core, "trellis_linear_fitq_a8_decode_stacked", params,
+                         partial(compile_trellis_linear_a8_decode_stacked_aot, **params)))
+            stacks.append(dict(stack=stem, input_features=k, output_widths=list(widths), bits=bits, codebook=book,
+                               input_program=step, input_owner=owner, core_program=core, output_program=output))
+        if books:
+            params = dict(widths=widths, max_rows=rows)
+            work.append(("dense_trellis_k6", output, "trellis_output_stacked", params,
+                         partial(compile_trellis_output_stacked_aot, **params)))
+    if any(stack["stack"] == "shared_gate_up" for stack in stacks):
+        work.append(("dense_trellis_k6", QWEN4MOE_JOINED_ACT, QWEN4MOE_JOINED_ACT, {},
+                     compile_qwen4moe_shared_act_joined_aot))
+
+
 def add_fitq_a8_decode(work, family_manifest, families):
-    """Append the INT8 decode programs of every FITQ core projection except the LM head, and name them in its row policy.
+    """Append the INT8 decode programs of the FITQ core projections of `FITQ_A8_DECODE_FAMILIES`, except the LM head, and
+    name them in their row policies.
 
     One input step per input width and codebook rotates and quantizes the rows; every core of that width reads its
     scratch and writes the exact core's F32 rows, so the policy's output program serves it unchanged. The input step
     resets the arrival counters of the widest output's core, the only one that may use them. Existing programs and
-    policies keep their bytes.
+    policies keep their bytes. Matrices that read the same rows get one launch besides (`add_fitq_a8_decode_stacks`).
     """
     _sparkinfer_capabilities_module().require_fitq_a8_decode()
     from b12x.integration.cuteafd.trellis_linear import (
@@ -1071,9 +1125,11 @@ def add_fitq_a8_decode(work, family_manifest, families):
 
     shared = shared_codebooks(families)
     policies = {(row["shape"], row["codebook"], row.get("bits", 6)): row for row in family_manifest["row_policies"]}
+    needed = {(_key(item), book) for item in shapes_for(tuple(f for f in families if f in FITQ_A8_DECODE_FAMILIES))
+              if not item[0].endswith("_lm_head")
+              for book in _codebooks(item[0], _bits(item)) if _is_fitq_codebook(book)}
     cores = [(item, book) for item in shapes_for(tuple(f for f in families if f != "ergo"))
-             if not item[0].endswith("_lm_head")
-             for book in _codebooks(item[0], _bits(item), shared) if _is_fitq_codebook(book)]
+             for book in _codebooks(item[0], _bits(item), shared) if (_key(item), book) in needed]
     owners = {}
     for (_, k, n, *_), book in cores:
         owners[(k, book)] = max(n, owners.get((k, book), 0))
@@ -1090,6 +1146,7 @@ def add_fitq_a8_decode(work, family_manifest, families):
         policies[(name, book, bits)].update(a8_decode_input=_a8_decode_input(k, book), a8_decode_program=stem)
         work.append(("dense_trellis_k6", stem, "trellis_linear_fitq_a8_decode_prequant", params,
                      partial(compile_trellis_linear_a8_decode_prequant_aot, **params)))
+    add_fitq_a8_decode_stacks(work, family_manifest, cores, owners, families)
 
 
 def bind_fitq_abi(work, family_manifest):

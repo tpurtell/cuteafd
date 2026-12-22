@@ -567,7 +567,7 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
                 else if shape.mtp { "mtp" } else { "off" },
             kv: opts.qwen_kv,
             fitq_prefill: opts.fitq_prefill.fitq_core(),
-            fitq_decode: opts.fitq_decode,
+            fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Decode::EXACT,
             vision: report.encoder.as_ref().is_some_and(|encoder| encoder.vision_on()),
         };
         for warning in cell.unmeasured() {

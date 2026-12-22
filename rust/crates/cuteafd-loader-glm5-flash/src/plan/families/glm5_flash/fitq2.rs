@@ -8,9 +8,10 @@ use cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS;
 use cuteafd_loader_placement::kda::{KdaError, KdaOperand};
 use cuteafd_loader_placement::{
     formats::fitq2::{
-        DenseProjectionStaging, ExactTensorStaging, ExpertTileOrder, MatrixBytes,
-        RoutedLayerStaging, plan_dense_staging, plan_exact_staging, plan_routed_staging,
-        rank_arena_regions, resident_accounting,
+        DenseProjectionStaging, ExactTensorStaging, ExpertTileOrder, Fitq2RoutedAbi,
+        Fitq2RoutedPrograms, MatrixBytes, RoutedLayerStaging, fitq2_layer_codes,
+        fitq2_routed_tiers, fitq2_shared_routed_programs, plan_dense_staging, plan_exact_staging,
+        plan_routed_staging_abi, rank_arena_regions, resident_accounting,
     },
     placement::AttentionPlacement,
     plan::checkpoint::CheckpointView,
@@ -18,7 +19,7 @@ use cuteafd_loader_placement::{
     serving_capacity::WeightArenaLayout,
 };
 use cuteafd_loader_plan::plan::fitq2::{ExecutablePlan, Fitq2PlanContext};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod mtp;
 
@@ -549,10 +550,36 @@ impl<'a> DenseRank<'a> {
     }
 }
 
+/// Routed FITQ 2.0 programs of a GLM Flash checkpoint, resolved by the shared
+/// `#1053(g)` rule (`fitq2_shared_routed_programs`):
+/// - `Ok(None)` when the checkpoint has no active routed backbone layers (dense-only).
+/// - `Ok(Some(Fitq2RoutedPrograms::Paired(FITQ_FQ_TIERS)))` when one exported pair
+///   decodes all routed layers together and that pair is GLM Flash's shipped
+///   `fq2+fq3` pair (`FITQ_FQ_TIERS`).
+/// - `Ok(Some(Fitq2RoutedPrograms::Slots(_)))` for 3–4 codes per layer, heterogeneous
+///   code sets across layers, or low-bit codes with no exported pair program.
+pub fn routed_programs(view: &CheckpointView) -> Result<Option<Fitq2RoutedPrograms>> {
+    let codes = fitq2_layer_codes(view)?;
+    if codes.is_empty() {
+        return Ok(None);
+    }
+    let all = codes.values().flatten().copied().collect::<BTreeSet<_>>();
+    let programs = fitq2_shared_routed_programs(view, true, || {
+        let tiers = fitq2_routed_tiers(&all)?;
+        ensure!(
+            tiers == FITQ_FQ_TIERS,
+            "GLM Flash paired FITQ 2.0 experts require fq2/fq3 ({FITQ_FQ_TIERS:?}), got {tiers:?}"
+        );
+        Ok(tiers)
+    })?;
+    Ok(Some(programs))
+}
+
 pub(crate) fn routed_layers<'a>(
     cfg: &GlmNextConfig,
     routed: &'a BTreeMap<String, RoutedLayerStaging>,
     inventory: &BTreeMap<String, MatrixBytes>,
+    programs: Fitq2RoutedPrograms,
 ) -> Result<Option<Vec<&'a RoutedLayerStaging>>> {
     ensure!(
         routed.keys().eq(inventory.keys()),
@@ -572,14 +599,17 @@ pub(crate) fn routed_layers<'a>(
             layer.hidden == cfg.hidden
                 && layer.experts == cfg.experts
                 && layer.global_intermediate == cfg.moe_intermediate
-                && layer.gated,
-            "invalid GLM Flash FITQ expert geometry at layer {i}"
+                && layer.gated
+                && layer.abi == programs.abi(),
+            "invalid GLM Flash FITQ expert geometry or ABI at layer {i}"
         );
-        if !layer
-            .tiers
-            .iter()
-            .map(|t| t.marker as usize)
-            .eq(FITQ_FQ_TIERS)
+        let markers: Vec<usize> = layer.tiers.iter().map(|t| t.marker as usize).collect();
+        let local_codes: BTreeSet<usize> = markers.iter().copied().collect();
+        let Ok(expected) = programs.layer_tiers(&local_codes) else {
+            return Ok(None);
+        };
+        if markers != expected
+            || (programs.abi() == Fitq2RoutedAbi::Slots && markers.len() != local_codes.len())
         {
             return Ok(None);
         }
@@ -627,21 +657,77 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
         "GLM Flash FITQ dense staging disagrees with inventory"
     );
 
+    let programs = match inv.routed_abi {
+        Fitq2RoutedAbi::Paired => {
+            let all = fitq2_layer_codes(ctx.view)?
+                .into_values()
+                .flatten()
+                .collect::<BTreeSet<_>>();
+            if fitq2_routed_tiers(&all).ok().as_deref() != Some(&FITQ_FQ_TIERS[..]) {
+                return Ok(None);
+            }
+            Fitq2RoutedPrograms::Paired(FITQ_FQ_TIERS)
+        }
+        Fitq2RoutedAbi::Slots => {
+            let Some(programs) = routed_programs(ctx.view)? else {
+                return Ok(None);
+            };
+            programs
+        }
+    };
+
     let order = ExpertTileOrder::InputMajor;
+    let decode = ctx
+        .options
+        .layout
+        .as_ref()
+        .map_or(ctx.options.fitq_decode, |l| l.fitq_decode);
+    if decode.int8() {
+        decode.check_checkpoint(
+            ctx.view.snapshot(),
+            "glm5_flash",
+            Some(cuteafd_loader_io::Exl3Codebook::FitqF32),
+        )?;
+        let decode_rows = match ctx.options.layout.as_ref() {
+            Some(l) => usize::try_from(l.decode_rows.max(1))?,
+            None => usize::try_from(
+                ctx.options
+                    .decode_rows
+                    .unwrap_or(crate::serving_capacity::GLMF_DECODE_ROWS as u32)
+                    .max(1),
+            )?,
+        };
+        decode.opt_in().check_shape(decode_rows, ctx.options.placement.spark_ranks() > 0)?;
+        ctx.view
+            .fitq2()
+            .context("GLM Flash FITQ 2.0 manifest missing")?
+            .a8
+            .require_a8()?;
+        for codes in inv.routed_codes.values() {
+            decode.opt_in().check_tiers(codes)?;
+        }
+        ensure!(
+            inv.routed_abi.is_paired(),
+            "GLM Flash FITQ 2.0 {}={decode} refused: slot-package INT8 decode is not supported; set {}=exact",
+            cuteafd_loader_placement::plan::fitq_decode::KEY,
+            cuteafd_loader_placement::plan::fitq_decode::KEY,
+        );
+    }
     let prefill = ctx
         .options
         .layout
         .as_ref()
         .map_or(ctx.options.fitq_prefill, |l| l.fitq_prefill);
-    let routed = plan_routed_staging(
+    let routed = plan_routed_staging_abi(
         ctx.view,
         inv.routed_tp,
         0,
         ctx.options.placement.spark_ranks() != 0,
         prefill == Request::Int8,
         order,
+        programs.abi(),
     )?;
-    let Some(layers) = routed_layers(&cfg, &routed, &inv.routed_per_rank)? else {
+    let Some(layers) = routed_layers(&cfg, &routed, &inv.routed_per_rank, programs)? else {
         return Ok(None);
     };
     let mut accounting = resident_accounting(&exact, &dense, &layers)?;
@@ -721,10 +807,42 @@ pub(crate) fn generate_fixture(
     dense: usize,
     eh_code: Option<&str>,
 ) -> Result<()> {
+    generate_fixture_with_codes(
+        dir,
+        latent,
+        vocab,
+        dense,
+        eh_code,
+        &[&["fq2", "fq3"], &["fq2", "fq3"]],
+        &["fq2p5", "fq3p5"],
+    )
+}
+
+/// Generate a miniature GLM Flash FITQ 2.0 checkpoint via the repo generator
+/// (`generate_custom_checkpoint`, zero synthetic `np.zeros` fixtures) with explicit
+/// per-layer routed expert codes (`layer_codes`) and optional MTP expert codes (`mtp_codes`).
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn generate_fixture_with_codes(
+    dir: &std::path::Path,
+    latent: usize,
+    vocab: usize,
+    dense: usize,
+    eh_code: Option<&str>,
+    layer_codes: &[&[&str]],
+    mtp_codes: &[&str],
+) -> Result<()> {
     use cuteafd_loader_io::formats::fitq2::fixture::{
         FixtureLinearSpec, generate_custom_checkpoint,
     };
     use serde_json::json;
+    let num_experts = layer_codes
+        .iter()
+        .map(|c| c.len())
+        .chain(eh_code.map(|_| mtp_codes.len()))
+        .max()
+        .unwrap_or(2)
+        .max(2);
     let mut linears = Vec::new();
     let mut add = |layer, stem: String, code: &str| {
         linears.push(FixtureLinearSpec {
@@ -753,11 +871,14 @@ pub(crate) fn generate_fixture(
         "fq6",
     );
     add(-1, "lm_head".into(), "fq6");
-    for (layer, root) in [(0, "model"), (1, "model.language_model")]
+    for (idx, (layer, root)) in [(0, "model"), (1, "model.language_model")]
         .into_iter()
+        .enumerate()
         .skip(dense)
     {
-        for (expert, code) in [(0, "fq2"), (1, "fq3")] {
+        let codes = layer_codes.get(idx).copied().unwrap_or(&["fq2", "fq3"]);
+        for expert in 0..num_experts {
+            let code = codes[expert % codes.len()];
             for leaf in ["gate_proj", "up_proj", "down_proj"] {
                 add(
                     layer,
@@ -781,7 +902,8 @@ pub(crate) fn generate_fixture(
         ] {
             add(2, format!("{root}.{leaf}"), "fq6");
         }
-        for (expert, tier) in [(0, "fq2p5"), (1, "fq3p5")] {
+        for expert in 0..num_experts {
+            let tier = mtp_codes[expert % mtp_codes.len()];
             for leaf in ["gate_proj", "up_proj", "down_proj"] {
                 add(2, format!("{root}.mlp.experts.{expert}.{leaf}"), tier);
             }
@@ -1027,12 +1149,12 @@ pub(crate) fn generate_fixture(
         draft.push((
             "model.language_model.layers.2.mlp.gate.weight".into(),
             "BF16",
-            vec![2, 256],
+            vec![num_experts, 256],
         ));
         draft.push((
             "model.language_model.layers.2.mlp.gate.e_score_correction_bias".into(),
             "F32",
-            vec![2],
+            vec![num_experts],
         ));
         exact.extend(
             draft
@@ -1047,7 +1169,7 @@ pub(crate) fn generate_fixture(
         "architectures": ["Glm5NextForConditionalGeneration"], "model_type": "glm5_next",
         "quantization_config": generated["quantization_config"], "num_hidden_layers": 2, "num_nextn_predict_layers": usize::from(eh_code.is_some()),
         "vocab_size": vocab, "hidden_size": 256, "layer_types": ["linear_attention","deepseek_sparse_attention"],
-        "first_k_dense_replace": dense, "intermediate_size": 256, "n_routed_experts": 2, "num_experts_per_tok": 1, "moe_intermediate_size": 256,
+        "first_k_dense_replace": dense, "intermediate_size": 256, "n_routed_experts": num_experts, "num_experts_per_tok": 1, "moe_intermediate_size": 256,
         "hc_mult": 4, "mla_use_nope": true, "num_attention_heads": 2, "q_lora_rank": 256,
         "kv_lora_rank": latent, "qk_nope_head_dim": 128, "v_head_dim": 128, "index_topk": 64,
         "index_head_dim": 128, "index_n_heads": 2, "index_kpool": 4,
@@ -1158,6 +1280,183 @@ mod tests {
             );
             assert_eq!(a.routed_matrix_bytes.total()?, inv.per_rank_routed_bytes()?);
             assert!(a.dense_matrix_bytes.total()? > 0 && a.peak_transient_staging_bytes > 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn glmf_fitq2_slot_packages_staging_and_rule_preservation() -> Result<()> {
+        use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotPrograms};
+        use cuteafd_loader_placement::plan::fitq_prefill::Policy;
+
+        let opts = PlanOptions {
+            spark_budget_bytes: Some(1 << 30),
+            inventory_host_memory: Some((16 << 30, 8 << 30)),
+            ..Default::default()
+        };
+
+        // 1. Pair vs Slots selection rule preservation + exact staging accounting.
+        for (label, layer_codes, expected_programs, expected_slot_counts) in [
+            (
+                "flat-fq2-stays-paired",
+                &[&["fq2"][..], &["fq2"][..]][..],
+                Fitq2RoutedPrograms::Paired(FITQ_FQ_TIERS),
+                [2usize, 2],
+            ),
+            (
+                "hetero-within-fq2-fq3-stays-paired",
+                &[&["fq2", "fq3"][..], &["fq2"][..]][..],
+                Fitq2RoutedPrograms::Paired(FITQ_FQ_TIERS),
+                [2, 2],
+            ),
+            (
+                "3-code-class-L-c6-hetero",
+                &[&["fq1p25", "fq1p75", "fq2"][..], &["fq2"][..]][..],
+                Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::L, c6_decode: true }),
+                [3, 1],
+            ),
+            (
+                "low-bit-pair-class-L-c6",
+                &[&["fq1p25", "fq2"][..], &["fq1p25", "fq2"][..]][..],
+                Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::L, c6_decode: true }),
+                [2, 2],
+            ),
+            (
+                "3-code-class-M-no-c6",
+                &[&["fq2", "fq2p5", "fq3"][..], &["fq2", "fq3"][..]][..],
+                Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::M, c6_decode: false }),
+                [3, 2],
+            ),
+            (
+                "4-code-class-H-c6",
+                &[&["fq1", "fq2", "fq3", "fq6"][..], &["fq1", "fq6"][..]][..],
+                Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::H, c6_decode: true }),
+                [4, 2],
+            ),
+            (
+                "hetero-pairs-trigger-slots-class-H",
+                &[&["fq2", "fq3"][..], &["fq4", "fq6"][..]][..],
+                Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::H, c6_decode: true }),
+                [2, 2],
+            ),
+        ] {
+            let dir = tempfile::tempdir()?;
+            generate_fixture_with_codes(dir.path(), 256, 256, 0, None, layer_codes, &[])?;
+            let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+            let view = input.checkpoint().view.as_ref().unwrap();
+            let programs = routed_programs(view)?.expect(label);
+            assert_eq!(programs, expected_programs, "{label}");
+            let rtx = programs.rtx(Policy::Exact, Policy::Exact);
+            assert_eq!(
+                rtx.c6_decode,
+                matches!(expected_programs, Fitq2RoutedPrograms::Slots(s) if s.c6_decode),
+                "{label}"
+            );
+            for sparks in [0usize, 2] {
+                let report = input.plan_spark_count(&opts, 2, Some(sparks))?;
+                let inv = report.fitq2.as_ref().expect(label);
+                assert_eq!(inv.routed_abi, expected_programs.abi(), "{label} sparks={sparks}");
+                let a = inv.resident_accounting.as_ref().expect(label);
+                a.validate()?;
+                assert_eq!(a.other_bytes, 0, "{label} sparks={sparks}");
+                assert_eq!(a.routed_matrix_bytes.total()?, inv.per_rank_routed_bytes()?, "{label}");
+                let staged = plan_routed_staging_abi(
+                    view,
+                    inv.routed_tp,
+                    0,
+                    sparks != 0,
+                    false,
+                    ExpertTileOrder::InputMajor,
+                    programs.abi(),
+                )?;
+                let l0 = &staged["model.layers.0.mlp"];
+                let l1 = &staged["model.language_model.layers.1.mlp"];
+                assert_eq!([l0.tiers.len(), l1.tiers.len()], expected_slot_counts, "{label}");
+                assert_eq!(l0.abi, expected_programs.abi(), "{label}");
+                assert_eq!(l1.abi, expected_programs.abi(), "{label}");
+            }
+        }
+
+        // 2. Non-fq2+fq3 exported pair (fq4+fq6) keeps Paired ABI, returns Ok(None) from plan(),
+        //    and fails closed in routed_programs() (preserving existing paired behavior).
+        let other_pair_dir = tempfile::tempdir()?;
+        generate_fixture_with_codes(
+            other_pair_dir.path(),
+            256,
+            256,
+            0,
+            None,
+            &[&["fq4", "fq6"], &["fq4", "fq6"]],
+            &[],
+        )?;
+        let other_input = PlanInput::open_with_families(other_pair_dir.path(), crate::FAMILIES)?;
+        let other_view = other_input.checkpoint().view.as_ref().unwrap();
+        assert!(routed_programs(other_view).is_err());
+        let other_report = other_input.plan_spark_count(&opts, 2, Some(0))?;
+        let other_inv = other_report.fitq2.unwrap();
+        assert_eq!(other_inv.routed_abi, Fitq2RoutedAbi::Paired);
+        assert!(other_inv.resident_accounting.is_none());
+
+        // 3. Fail-closed invalid slot checkpoints: >4 codes in a layer and dense-only fq5p5.
+        for (label, bad_codes) in [
+            ("five-codes", &["fq1", "fq1p25", "fq1p5", "fq1p75", "fq2"][..]),
+            ("dense-only-fq5p5", &["fq2", "fq3", "fq5p5"][..]),
+        ] {
+            let bad_dir = tempfile::tempdir()?;
+            generate_fixture_with_codes(
+                bad_dir.path(),
+                256,
+                256,
+                0,
+                None,
+                &[bad_codes, &["fq2"]],
+                &[],
+            )?;
+            let bad_input = PlanInput::open_with_families(bad_dir.path(), crate::FAMILIES)?;
+            let bad_view = bad_input.checkpoint().view.as_ref().unwrap();
+            assert!(routed_programs(bad_view).is_err(), "{label} must fail closed");
+            assert!(bad_input.plan_spark_count(&opts, 2, Some(0)).is_err(), "{label}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn glmf_fitq2_mtp_slot_staging() -> Result<()> {
+        use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ0P5, FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2, FITQ_FQ3};
+        // 3-code and 4-code MTP layers stage on the slot ABI independently of a paired backbone,
+        // and a paired MTP layer stages on the paired ABI independently of a slot backbone.
+        for (backbone, mtp, expected_mtp_abi, expected_mtp_tiers) in [
+            (
+                &[&["fq2", "fq3"][..], &["fq2", "fq3"][..]][..],
+                &["fq1p25", "fq1p75", "fq2"][..],
+                Fitq2RoutedAbi::Slots,
+                vec![FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2],
+            ),
+            (
+                &[&["fq2", "fq3"][..], &["fq2", "fq3"][..]][..],
+                &["fq0p5", "fq1p25", "fq2", "fq3"][..],
+                Fitq2RoutedAbi::Slots,
+                vec![FITQ_FQ0P5, FITQ_FQ1P25, FITQ_FQ2, FITQ_FQ3],
+            ),
+            (
+                &[&["fq1p25", "fq1p75", "fq2"][..], &["fq2"][..]][..],
+                &["fq2", "fq3"][..],
+                Fitq2RoutedAbi::Paired,
+                FITQ_FQ_TIERS.to_vec(),
+            ),
+        ] {
+            let dir = tempfile::tempdir()?;
+            generate_fixture_with_codes(dir.path(), 256, 256, 0, Some("fq6"), backbone, mtp)?;
+            let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+            let view = input.checkpoint().view.as_ref().unwrap();
+            let draft = DenseRank::mtp(view, ExpertTileOrder::InputMajor)?;
+            let bank = draft.mtp_routed().unwrap();
+            assert_eq!(bank.abi, expected_mtp_abi);
+            assert_eq!(
+                bank.tiers.iter().map(|t| t.marker as usize).collect::<Vec<_>>(),
+                expected_mtp_tiers
+            );
+            bank.verify_accounting()?;
         }
         Ok(())
     }

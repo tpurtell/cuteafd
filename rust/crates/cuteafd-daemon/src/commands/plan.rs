@@ -803,6 +803,19 @@ fn resolved_output(mut value: serde_json::Value, args: &PlanArgs, mut settings: 
     value
 }
 
+/// What the plan's launch decodes with. The launcher passes the value to the server, so that both run what was priced,
+/// and prints the reason for 16 bits.
+fn exl3_decode_setting(args: &PlanArgs, decision: &cuteafd_loader_placement::plan::fitq_decode::Decision)
+    -> cuteafd_core::launch_settings::Resolved<String> {
+    use cuteafd_loader_placement::plan::{fitq_decode::Request, fitq_prefill::Mode};
+    let Request { core, routed } = args.fitq_decode;
+    let explicit = ![core, routed].contains(&Mode::Auto);
+    let rule = decision.why_exact.as_ref().map_or("int8, which this launch and its programs can run".into(),
+        |why| format!("16 bits, because {why}"));
+    let value = decision.decode.to_string();
+    cuteafd_core::launch_settings::selected(explicit.then(|| value.clone()), None, value, &rule)
+}
+
 fn settings_only_output(
     family: &str,
     args: &PlanArgs,
@@ -2028,6 +2041,9 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         return Ok(());
     }
     let report = input.plan_spark_count(&options, args.available_sparks, args.spark_ranks)?;
+    if let Some(decision) = &report.exl3_decode {
+        settings.insert("exl3_decode".into(), setting(exl3_decode_setting(&args, decision)));
+    }
     report.emit_unqualified_work_warnings();
     if args.json || args.deployment {
         if let Some(warning) = &report.spark_count_warning { eprintln!("warning: {warning}"); }
@@ -4557,6 +4573,26 @@ mod tests {
             }
         }
         assert_eq!(I4RopeI8.label(), "i4:i8");
+    }
+
+    /// The launcher prints the plan's decode with its reason and gives serve the value.
+    #[test]
+    fn a_plan_names_its_exl3_decode_and_why_it_is_not_int8() {
+        use cuteafd_loader_placement::plan::{fitq_decode::{Decision, Decode, Request}, fitq_prefill::Policy::{Exact, Int8}};
+        assert_eq!(args(std::path::Path::new("/model"), 0, false).fitq_decode, Request::AUTO);
+        for (asked, runs, why, shown) in [
+            ("auto", Decode { core: Int8, routed: Int8 }, None, "auto: int8, which this launch and its programs can run"),
+            ("auto", Decode::EXACT, Some("this launch has experts on Sparks"), "auto: 16 bits, because this launch has experts on Sparks"),
+            ("core:auto", Decode::EXACT, Some("no program"), "auto: 16 bits, because no program"),
+            ("int8", Decode { core: Int8, routed: Int8 }, None, "explicit"),
+            ("exact", Decode::EXACT, None, "explicit"),
+            ("rtx:int8", Decode { core: Exact, routed: Int8 }, None, "explicit"),
+        ] {
+            let mut request = args(std::path::Path::new("/model"), 0, false);
+            request.fitq_decode = asked.parse().unwrap();
+            let setting = exl3_decode_setting(&request, &Decision { decode: runs, why_exact: why.map(Into::into) });
+            assert_eq!((setting.value, setting.provenance), (runs.to_string(), shown.to_owned()), "{asked}");
+        }
     }
 
     /// The launcher gives serve the record the plan names, so only a non-FP8 Flash plan names one.

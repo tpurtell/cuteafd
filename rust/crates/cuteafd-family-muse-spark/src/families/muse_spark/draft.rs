@@ -132,17 +132,31 @@ impl<'a> MuseDraft<'a> {
             .collect::<Vec<_>>()))
     }
 
-    /// Commits verify-step tap rows `tap_row..tap_row + rows` of `slot` as
-    /// positions `first..first + rows` (a sequence's kept rows at its step offset).
-    pub fn update_rows(&self, slot: usize, tap_row: usize, first: usize, rows: usize) -> Result<()> {
-        ensure!(tap_row + rows <= TAP_ROWS, "Muse drafter tap rows beyond {TAP_ROWS}");
-        self.device.run(|| self.drafter.update(&(0..rows).map(|r| ContextRow { tap_row: tap_row + r, slot,
-            position: first + r }).collect::<Vec<_>>()))
+    /// Commits a multi-sequence batch of kept tap rows in ONE `drafter.update` call
+    /// so context projection runs once across the verify batch instead of per sequence.
+    pub fn update_batch(&self, rows: &[ContextRow]) -> Result<()> {
+        if rows.is_empty() { return Ok(()); }
+        ensure!(rows.iter().all(|row| row.tap_row < TAP_ROWS), "Muse drafter tap rows beyond {TAP_ROWS}");
+        self.device.run(|| self.drafter.update(rows))
     }
 
     /// A block per sequence, through the target's embedding (peer gather) and head.
     pub fn draft(&self, cfg: &MuseSparkConfig, head: &RankResources<'a>,
         table: &crate::shared::token_io::TokenEmbedding<'_>, sequences: &[DraftSeq]) -> Result<Vec<Draft>> {
+        self.draft_with_depths(cfg, head, table, sequences, None)
+    }
+
+    /// Serving [`Self::draft`] compacting `lm_head`, top-k, and candidate selection
+    /// to only each sequence's live verifiable positions `1..=depths[i]`.
+    pub fn draft_depths(&self, cfg: &MuseSparkConfig, head: &RankResources<'a>,
+        table: &crate::shared::token_io::TokenEmbedding<'_>, sequences: &[DraftSeq],
+        depths: &[usize]) -> Result<Vec<Draft>> {
+        self.draft_with_depths(cfg, head, table, sequences, Some(depths))
+    }
+
+    fn draft_with_depths(&self, cfg: &MuseSparkConfig, head: &RankResources<'a>,
+        table: &crate::shared::token_io::TokenEmbedding<'_>, sequences: &[DraftSeq],
+        depths: Option<&[usize]>) -> Result<Vec<Draft>> {
         ensure!(sequences.len() * self.block <= self.rows, "Muse draft batch beyond its admitted rows");
         let vocab = cfg.vocab_size;
         let (stored_plane, trimmed_plane, ids) = (self.stored.buffer, self.trimmed.buffer, self.ids.buffer);
@@ -158,7 +172,10 @@ impl<'a> MuseDraft<'a> {
             let out = Buffer { ptr: logits.cast(), bytes: rows * vocab * 4, device_id: device, flags: 0 };
             super::forward::project_head(cfg, head, rows, input, staged, trimmed, out, stream)
         };
-        self.device.run(|| self.drafter.draft_device_with(sequences, &input, TargetHead::Launch(Box::new(launch))))
+        self.device.run(|| match depths {
+            Some(depths) => self.drafter.draft_device_with_depths(sequences, depths, &input, TargetHead::Launch(Box::new(launch))),
+            None => self.drafter.draft_device_with(sequences, &input, TargetHead::Launch(Box::new(launch))),
+        })
     }
 }
 

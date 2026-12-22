@@ -3,7 +3,7 @@
 //! `[UNQUALIFIED_WORK]` warnings so bots can harvest and verify them.
 use cuteafd_core::unqualified_work::{unmeasured, MeasuredCells, Measurement, UnqualifiedWorkWarning};
 use cuteafd_loader_placement::family_options::NemoChonkKvFormats;
-use cuteafd_loader_placement::plan::checkpoint::CoreView;
+use cuteafd_loader_placement::plan::{checkpoint::CoreView, fitq_decode};
 
 use crate::families::nemochonk::NemoChonkConfig;
 
@@ -21,6 +21,7 @@ pub struct ServingCell<'a> {
     pub vision: bool,
     pub kv: NemoChonkKvFormats,
     pub host_prefix: bool,
+    pub fitq_decode: fitq_decode::Decode,
 }
 
 impl ServingCell<'_> {
@@ -46,6 +47,9 @@ impl ServingCell<'_> {
         }
         if self.drafted {
             settings.push(("draft-kv", self.kv.draft.label().into()));
+        }
+        if self.fitq_decode.int8() {
+            settings.push(("exl3-decode", self.fitq_decode.to_string()));
         }
         settings
     }

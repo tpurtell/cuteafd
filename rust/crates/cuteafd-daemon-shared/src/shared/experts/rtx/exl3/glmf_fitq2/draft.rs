@@ -1,5 +1,5 @@
 //! A whole NextN stage backed by the already populated draft arena.
-use super::super::{Exl3Tp2, Exl3Tp2Weights, RtxSelectionPolicy, RtxShard, validate_layers};
+use super::super::{Exl3Tp2, Exl3Tp2Weights, RtxShard, validate_layers};
 use crate::shared::{
     experts::exl3::{
         Exl3Weights,
@@ -11,11 +11,14 @@ use crate::shared::{
 };
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::{ExpertGeometry, expert_geometry};
-use cuteafd_loader_io::Exl3Codebook;
+use cuteafd_loader_io::{Exl3Codebook, formats::fitq2::slots::SlotPrograms};
 use cuteafd_loader_placement::{
-    formats::fitq2::{ExpertTileOrder, RoutedLayerStaging},
+    formats::fitq2::{ExpertTileOrder, Fitq2RoutedAbi, Fitq2RoutedPrograms, RoutedLayerStaging},
     placement::rtx_onboard::routed_capacity_manifest,
-    plan::fitq_prefill::Policy,
+    plan::{
+        fitq_decode::{self, RoutedPrograms},
+        fitq_prefill::Policy,
+    },
 };
 use std::{path::Path, rc::Rc};
 
@@ -56,29 +59,73 @@ impl<'a> DraftBank<'a> {
     pub fn tiers(&self) -> &[usize] {
         &self.bank[0].layout.tiers
     }
+    pub fn abi(&self) -> Fitq2RoutedAbi {
+        self.bank[0].layout.fitq2_abi
+    }
     pub fn buffer(&self, name: &str) -> Result<cuteafd_ffi::CuteafdDeviceBuffer> {
         self.bank[0].buffer(name)
     }
 
+    fn routed_programs(&self, decode: Policy) -> Result<RoutedPrograms> {
+        match self.abi() {
+            Fitq2RoutedAbi::Paired => {
+                if decode == Policy::Int8 {
+                    fitq_decode::Decode {
+                        core: Policy::Exact,
+                        routed: Policy::Int8,
+                    }
+                    .check_tiers(self.tiers())?;
+                }
+                Ok(RoutedPrograms {
+                    prefill: Policy::Exact,
+                    decode,
+                    c6_decode: false,
+                })
+            }
+            Fitq2RoutedAbi::Slots => {
+                ensure!(
+                    decode != Policy::Int8,
+                    "GLM Flash NextN slot-package INT8 decode is not supported"
+                );
+                let slots = SlotPrograms::for_codes(self.tiers().iter().copied(), true)
+                    .context("GLM Flash NextN slot draft codes")?;
+                Ok(Fitq2RoutedPrograms::Slots(slots).rtx(Policy::Exact, Policy::Exact))
+            }
+        }
+    }
+
     /// Decode only. Compare every package with the draft's actual tier order
-    /// and headers, independently of the target's Q2/Q3 contract.
+    /// and headers, independently of the target's routed contract.
     pub fn requests(&self, package: &Path, rows: usize) -> Result<[usize; 2]> {
+        self.requests_for(package, rows, Policy::Exact)
+    }
+
+    /// Decode only, selecting either 16-bit (`Policy::Exact`) or INT8 (`Policy::Int8`)
+    /// routed decode exports.
+    pub fn requests_for(&self, package: &Path, rows: usize, decode: Policy) -> Result<[usize; 2]> {
         let geometry = ExpertGeometry::GLM5_FLASH;
         let layout = &self.bank[0].layout;
         let order = ExpertTileOrder::InputMajor;
+        let max_rows = if decode == Policy::Int8 {
+            fitq_decode::MAX_ROWS as usize
+        } else {
+            Exl3Prefill::DECODE_ROWS as usize
+        };
         ensure!(
             self.layer == geometry.layers as usize
                 && self.hidden == geometry.hidden as usize
                 && layout.experts == geometry.experts as usize
                 && layout.intermediate == geometry.intermediate as usize
                 && self.bank[0].fitq2_tile_order() == Some(order)
-                && (1..=Exl3Prefill::DECODE_ROWS as usize).contains(&rows),
+                && (1..=max_rows).contains(&rows),
             "expected native whole GLM Flash NextN decode geometry"
         );
+        let programs = self.routed_programs(decode)?;
+        let selection = super::super::fitq2::selection(programs);
         let row_policy = Exl3RowPolicy::for_geometry(geometry);
-        for capacity in row_policy.capacities(rows)? {
+        for capacity in programs.capacities(row_policy, rows)? {
             let meta =
-                routed_capacity_manifest(package, Exl3Codebook::FitqF32, capacity, Policy::Exact)?;
+                routed_capacity_manifest(package, Exl3Codebook::FitqF32, capacity, programs)?;
             Exl3Execution::validate_fitq2_manifest(
                 &meta,
                 geometry,
@@ -93,12 +140,12 @@ impl<'a> DraftBank<'a> {
                 "expected FP32 NextN token sums"
             );
             Exl3Execution::validate_planned_residency(
-                &Exl3Prefill::A16.directory(package, capacity),
+                &package.join(programs.export(capacity)),
                 layout,
                 geometry,
             )
             .with_context(|| {
-                format!("GLM Flash NextN m{capacity} needs tiers {:?}", self.tiers())
+                format!("GLM Flash NextN {} needs tiers {:?}", programs.export(capacity), self.tiers())
             })?;
         }
         Exl3Tp2::allocation_sizes_for_selection_aligned(
@@ -106,7 +153,7 @@ impl<'a> DraftBank<'a> {
             self.hidden,
             rows,
             row_policy,
-            RtxSelectionPolicy::CanonicalDecode,
+            selection,
             Exl3Tp2::input_format_for(geometry),
             Exl3Prefill::A16,
             Exl3WorkspaceAlign::for_rtx_geometry(geometry),
@@ -120,15 +167,28 @@ impl<'a> DraftBank<'a> {
         rows: usize,
         admitted: [usize; 2],
     ) -> Result<Exl3Tp2<'a>> {
+        self.execution_for(package, rows, admitted, Policy::Exact)
+    }
+
+    /// Bind a separately admitted lane for the requested routed decode precision.
+    pub fn execution_for(
+        &self,
+        package: &Path,
+        rows: usize,
+        admitted: [usize; 2],
+        decode: Policy,
+    ) -> Result<Exl3Tp2<'a>> {
         let geometry = ExpertGeometry::GLM5_FLASH;
         ensure!(
             geometry == expert_geometry(),
             "expected native GLM Flash process geometry"
         );
         ensure!(
-            self.requests(package, rows)? == admitted,
+            self.requests_for(package, rows, decode)? == admitted,
             "NextN expert workspace changed after admission"
         );
+        let programs = self.routed_programs(decode)?;
+        let selection = super::super::fitq2::selection(programs);
         crate::shared::experts::rtx::native::register_stage_inventory(&["glmf"], 1)?;
         validate_layers(&[self.layer], 0)?;
         Exl3Tp2Weights {
@@ -138,7 +198,7 @@ impl<'a> DraftBank<'a> {
             layers: vec![self.layer],
             geometry,
             row_policy: Exl3RowPolicy::for_geometry(geometry),
-            selection: RtxSelectionPolicy::CanonicalDecode,
+            selection,
             package: package.to_owned(),
             prefill: Exl3Prefill::A16,
             max_rows: rows,

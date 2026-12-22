@@ -17,8 +17,10 @@ FITQ_Q_BITS = FITQ_NATIVE_PAIRS
 # The routed INT8 decode kernel (#1064): its row cap, and the exports that cover 1..64 rows. fq5's half-step
 # centre has no INT8 form.
 FITQ_A8_DECODE_CAPACITIES = (1, 16, 64)
-# What the engine runs: the geometries with INT8 decode, and FITQ 2.0's FP32 row scales.
-FITQ_A8_DECODE_GEOMETRIES = ("qwen4moe",)
+# What the engine runs: the geometries with paired routed INT8 decode, and FITQ 2.0's FP32 row scales.
+FITQ_A8_DECODE_GEOMETRIES = ("qwen4moe", "glmf", "nemochonk_nano", "nemochonk_flash")
+# Slot-package routed INT8 decode: Qwen4 MoE only (NemoChonk slot-package INT8 decode waits on paired 2x RTX measurements).
+FITQ_SLOT_A8_DECODE_GEOMETRIES = ("qwen4moe",)
 FITQ_A8_DECODE_PAIRS = tuple(pair for pair in (*FITQ_NATIVE_PAIRS, FITQ_K4_PAIR) if 1035 not in pair)
 # Mirror exl3_storage::tier_tag.
 FITQ_NATIVE_TAGS = {
@@ -31,7 +33,7 @@ FITQ_NATIVE_TAGS = {
 _SLOT_L = (20050, 20075, 20100, 20125, 20150, 20175, 2020, 10325)
 _SLOT_M = (*_SLOT_L, 2030, 10235)
 # Only the families whose loader binds slot layers have one.
-FITQ_SLOT_GEOMETRIES = ("qwen4moe", "nemochonk_nano", "nemochonk_flash")
+FITQ_SLOT_GEOMETRIES = ("glmf", "qwen4moe", "nemochonk_nano", "nemochonk_flash")
 FITQ_SLOT_CLASSES = {"L": _SLOT_L, "M": _SLOT_M, "H": (*_SLOT_M, 4, 10345, 1046)}
 _LOW_TAGS = {20050: "fq0p5", 20075: "fq0p75", 20100: "fq1", 20125: "fq1p25", 20150: "fq1p5", 20175: "fq1p75"}
 FITQ_SLOT_TAGS = {

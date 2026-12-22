@@ -176,6 +176,13 @@ impl From<cuteafd_loader_placement::plan::fitq_prefill::Policy> for Exl3Prefill 
     }
 }
 
+impl From<Exl3Prefill> for cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms {
+    fn from(prefill: Exl3Prefill) -> Self {
+        use cuteafd_loader_placement::plan::fitq_prefill::Policy;
+        Self::from(if prefill == Exl3Prefill::A8 { Policy::Int8 } else { Policy::Exact })
+    }
+}
+
 impl Exl3Prefill {
     /// The widest decode or verify step (`--decode-rows 128`), the last A16 capacity.
     pub const DECODE_ROWS: u32 = cuteafd_loader_placement::plan::fitq_prefill::ROUTED_DECODE_ROWS;
@@ -2158,9 +2165,10 @@ impl<'a> Exl3Execution<'a> {
         )?;
         let meta: Manifest = serde_json::from_value(value)?;
         ensure!(
-            meta.bits == cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS
-                && meta.output_dtype == "fp32",
-            "GLM Flash m{capacity} needs the native SM120 FITQ 2.0 Q2/Q3 TP{tp} export"
+            meta.output_dtype == "fp32"
+                && (meta.slots()?.is_some()
+                    || meta.bits == cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS),
+            "GLM Flash m{capacity} needs the native SM120 FITQ 2.0 Q2/Q3 or slot-class TP{tp} export"
         );
         Ok(())
     }

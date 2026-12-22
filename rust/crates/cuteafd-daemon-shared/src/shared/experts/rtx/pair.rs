@@ -3369,9 +3369,32 @@ mod tests {
                 library.copy_h2d(shared.buffer, &shared_bytes)
             })?;
 
-            // Without a `peer_add_bf16` symbol on the fixture, priming with a non-null shared half
-            // must attempt `peer_add_bf16` and fail; priming with null shared copies routed rows.
-            let non_null_err = unsafe {
+            // Through the fixture's `cuteafd_peer_add_bf16_async` symbol (without the spy),
+            // priming with null shared copies routed rows while priming with a non-null shared
+            // half invokes `peer_add_bf16` and sums routed + shared into `payload`.
+            let read_payload = |buf: CuteafdDeviceBuffer| -> Result<Vec<u8>> {
+                let mut out = vec![0u8; ROWS * HIDDEN * 2];
+                devices[0].run(|| {
+                    streams[0].drain()?;
+                    library.copy_d2h_quiescent(&mut out, buf)
+                })?;
+                Ok(out)
+            };
+            unsafe {
+                pair.prime(
+                    0,
+                    ExpertInput::Bf16(input.buffer.ptr),
+                    Routes {
+                        ids: route_ids.buffer.ptr,
+                        weights: route_weights.buffer.ptr,
+                    },
+                    ROWS,
+                    SharedHalf::Bf16(std::ptr::null()),
+                    payload.buffer.ptr,
+                )?;
+            }
+            let routed_only = read_payload(payload.buffer)?;
+            unsafe {
                 pair.prime(
                     0,
                     ExpertInput::Bf16(input.buffer.ptr),
@@ -3382,13 +3405,19 @@ mod tests {
                     ROWS,
                     SharedHalf::Bf16(shared.buffer.ptr.cast()),
                     payload.buffer.ptr,
-                )
+                )?;
             }
-            .unwrap_err();
-            assert!(
-                non_null_err.to_string().contains("cuteafd_peer_add_bf16_async"),
-                "expected peer_add_bf16 lookup on non-null shared prime, got: {non_null_err:#}"
+            let with_shared = read_payload(payload.buffer)?;
+            assert_ne!(
+                with_shared, routed_only,
+                "non-null shared prime must add shared half via fixture cuteafd_peer_add_bf16_async"
             );
+            for i in 0..ROWS * HIDDEN {
+                let r = f32_of(u16::from_le_bytes([routed_only[2 * i], routed_only[2 * i + 1]]));
+                let s = f32_of(u16::from_le_bytes([shared_bytes[2 * i], shared_bytes[2 * i + 1]]));
+                let got = u16::from_le_bytes([with_shared[2 * i], with_shared[2 * i + 1]]);
+                assert_eq!(got, bf16_of(r + s), "element {i} mismatch after fixture peer_add_bf16");
+            }
 
             // With the spy installed, `prime` with non-null shared calls `peer_add_bf16`; `prime`
             // with null shared makes 0 calls.

@@ -208,16 +208,29 @@ pub fn exl3_workspace_exact(catalog: &crate::OfficialV41Catalog, manifest: Optio
 /// `m<capacity>-a8` siblings.
 pub fn exl3_workspace(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, rows: u64,
     tp: usize, request: crate::plan::fitq_prefill::Request) -> Result<Vec<(String, u64)>> {
+    exl3_workspace_with_decode(catalog, manifest, rows, tp, request, crate::plan::fitq_decode::Decode::EXACT)
+}
+
+/// [`exl3_workspace`] with an opt-in `EXL3_DECODE` selection: routed INT8 decode replaces the
+/// 16-bit decode capacities with `m{1,16,64}-a8-decode` on FITQ 2.0 packages.
+pub fn exl3_workspace_with_decode(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, rows: u64,
+    tp: usize, request: crate::plan::fitq_prefill::Request, decode: crate::plan::fitq_decode::Decode) -> Result<Vec<(String, u64)>> {
     ensure!([1, 2].contains(&tp) && (1..=4096).contains(&rows), "RTX EXL3 workspace geometry");
     let exl3 = catalog.exl3().context("EXL3 onboarding needs EXL3 expert headers")?;
+    if decode.routed == crate::plan::fitq_prefill::Policy::Int8 {
+        ensure!(exl3.codebook() == cuteafd_loader_io::Exl3Codebook::FitqF32,
+            "{}={decode} requires FITQ 2.0 (FP32 row-scale) routed experts", crate::plan::fitq_decode::KEY);
+        decode.check_tiers(exl3.decoder_tiers())?;
+    }
     let fitq_prefill = exl3_routed_prefill(catalog, manifest, tp, request)?;
+    let programs = crate::plan::fitq_decode::RoutedPrograms { prefill: fitq_prefill, decode: decode.routed, c6_decode: false };
     let shape = catalog.routed_experts();
     let geometry = shape.geometry()?;
     let root = exl3_rank_package(catalog, manifest, tp)?;
     let ernie = geometry == cuteafd_core::ExpertGeometry::ERNIE55_FLASH;
-    let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(usize::try_from(rows)?)?;
+    let capacities = programs.capacities(cuteafd_core::Exl3RowPolicy::for_geometry(geometry), usize::try_from(rows)?)?;
     let manifests = capacities.into_iter().map(|capacity| -> Result<serde_json::Value> {
-        let value = routed_capacity_manifest(&root, exl3.codebook(), capacity, fitq_prefill)?;
+        let value = routed_capacity_manifest(&root, exl3.codebook(), capacity, programs)?;
         ensure!(value["hidden"].as_u64() == Some(shape.hidden as u64)
             && value["intermediate"].as_u64() == Some((shape.intermediate / tp) as u64)
             && value["experts"].as_u64() == Some(shape.experts as u64), "{} package geometry mismatch", root.display());
@@ -226,7 +239,7 @@ pub fn exl3_workspace(catalog: &crate::OfficialV41Catalog, manifest: Option<&std
         if exl3.codebook().is_fitq() {
             ensure!(value["bits"] == serde_json::json!(exl3.decoder_tiers()),
                 "{}/{} FITQ decoder tiers differ from {:?}", root.display(),
-                fitq_prefill.routed_export(capacity), exl3.decoder_tiers());
+                programs.export(capacity), exl3.decoder_tiers());
         }
         if ernie {
             ensure!(value["capacity"].as_u64() == Some(u64::from(capacity))

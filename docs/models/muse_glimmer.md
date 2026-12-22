@@ -169,11 +169,18 @@ Plain BF16 assistant checkpoints (for example
   (TP1), `DECODE_ROWS=64`, C1**: 10/10 `spec_lossless_set` cold cases (prompts
   of 200–227 tokens + 128 generated tokens) plus 2/2 raw matched greedy prompts
   (183–192 prompt tokens + 128 generated tokens) on both BF16 and FITQ2-K6 with
-  the NVFP4 assistant. Drafting past the 2,048-token drafter / 2,112-row target
-  SWA ring wrap, `DECODE_ROWS=128` with drafts, concurrent multi-request
-  lossless checks, media or prefix-hit turns with drafts, plain BF16 assistant
-  live serving, and 2× RTX (`TP2_DFLASH=off|on`) have not yet been run live
-  (tracked with `#1085` / `#1086`).
+  the NVFP4 assistant.
+- **Concurrent lossless checks** — Use `PREFILL_PACKING=exact` when comparing
+  drafts on and off across concurrent requests. It prefills each prompt
+  separately. The default `unrestricted` can group prompts differently
+  between runs, which can change logits and emitted tokens.
+  On FITQ2-K6 with the NVFP4 assistant, `spec_lossless_set` at
+  `--lossless-concurrency 4` matched token IDs and logit row hashes in 10/10
+  cases with exact packing and 8/10 with unrestricted packing. In the latter
+  run, row hashes differed from row 0 for both `code-6` and `code-7`. Only
+  `code-7` emitted different tokens, starting at index 64. The runs used the
+  same inputs but different builds and profiling settings, so they do not
+  isolate the effect of packing.
 
 ## Qualification (`muse-glimmer-golden`)
 
@@ -279,11 +286,10 @@ below reports the like-for-like **fixed-prompt baseline card**
   is active (`#1112`), so those panels are directional only and are excluded
   from the like-for-like table above.
 - **Untested live DFlash-2 scope**: drafting past `2,048` / `2,112` tokens
-  (drafter and target SWA ring wrap), `DECODE_ROWS=128` with drafts, concurrent
-  multi-request lossless checks, media or prefix-hit turns with drafts, plain
-  BF16 assistant live serving, and 2× RTX (`TP2_DFLASH=off|on`, currently
-  defaulting `TP2_DFLASH=off`) remain pending live qualification (`#1085` /
-  `#1086`).
+  (drafter and target SWA ring wrap), `DECODE_ROWS=128` with drafts, media
+  or prefix-hit turns with drafts, plain BF16 assistant live serving, and
+  2× RTX (`TP2_DFLASH=off|on`, currently defaulting `TP2_DFLASH=off`) remain
+  pending live qualification (`#1085` / `#1086`).
 
 ### Gate C vision-tower parity (`#1078` — OPEN)
 
@@ -318,8 +324,8 @@ Gate C end-to-end 50-layer vision-tower FP32 yardstick parity (threshold
   hardware qualification (including live-row TP2 head gather, TP2 memory
   reconciliation, TP2 `muse-glimmer-golden`, TP2 `TP2_DFLASH=off|on`, and TP2
   section-join measurement), remaining untested 4-bit KV modes, and untested
-  DFlash-2 regimes (`>2,048`-token ring wrap, `DECODE_ROWS=128`, concurrent
-  lossless, media/prefix-hit turns, plain BF16 assistant).
+  DFlash-2 regimes (`>2,048`-token ring wrap, `DECODE_ROWS=128`,
+  media/prefix-hit turns, plain BF16 assistant).
 - **Stage B performance optimizations (`#1085`)**: FITQ2-K6 dense INT8 decode,
   bucketed `live_rows` decode/verify graphs (`DECODE_GRAPH_BUCKETS` stays
   `auto`/`off` with fixed masked width in Stage A), SparkInfer CuTe DSL AOT

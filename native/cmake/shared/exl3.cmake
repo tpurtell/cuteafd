@@ -248,9 +248,6 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
   # A FITQ 2.0 slot package (#1053) names the codes of its class, more than two, and always holds the
   # INT8 prefill programs its engine runs.
   list(LENGTH CUTEAFD_EXL3_FAMILY_TIERS tier_count)
-  if(tier_count GREATER 2 AND CUTEAFD_EXL3_GEOMETRY STREQUAL "glmf")
-    message(FATAL_ERROR "EXL3 expert family ${entry}: GLM 5.3 Flash has no loader for FITQ 2.0 slot packages")
-  endif()
   # Pre-C6 pins register the same tier markers but decode a different weight layout.
   # Only add GLM Flash's clamped A8 siblings with the native routed decoder and
   # FP32 row scales. The package retains A16 for exact prefill and decode.
@@ -265,9 +262,11 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
     list(APPEND CUTEAFD_EXL3_CODEBOOK_ARGS --fitq-q-a8)
     string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|fitq-q-a8")
   endif()
-  # The routed INT8 decode kernel has no fq5 or fq5p5 form.
-  if(CUTEAFD_FITQ_A8_DECODE AND CUTEAFD_EXL3_ROLE STREQUAL "coordinator" AND CUTEAFD_EXL3_GEOMETRY STREQUAL "qwen4moe"
-     AND CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq" AND NOT CUTEAFD_EXL3_FAMILY_TIERS MATCHES "(^|;)10355?($|;)")
+  # The routed INT8 decode kernel has no fq5 or fq5p5 form. Slot packages have it for Qwen4 MoE only (NemoChonk's
+  # wait on paired 2x RTX whole-step measurements).
+  if(CUTEAFD_EXL3_GEOMETRY IN_LIST CUTEAFD_FITQ_A8_DECODE AND CUTEAFD_EXL3_ROLE STREQUAL "coordinator"
+     AND CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq" AND NOT CUTEAFD_EXL3_FAMILY_TIERS MATCHES "(^|;)10355?($|;)"
+     AND (CUTEAFD_EXL3_GEOMETRY STREQUAL "qwen4moe" OR tier_count EQUAL 2))
     list(APPEND CUTEAFD_EXL3_CODEBOOK_ARGS --fitq-a8-decode)
     string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|fitq-a8-decode")
   endif()

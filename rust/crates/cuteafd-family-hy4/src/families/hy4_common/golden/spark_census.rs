@@ -83,20 +83,32 @@ fn checkpoint_spark_plan() -> Result<()> {
     };
     let catalog = expert_catalog::read_expert_catalog_view_with_families(&view, cuteafd_loader_hy4::FAMILIES)?;
     let backend = spark_executions::SparkBackend::for_catalog(&catalog)?;
-    let executions = spark_executions::admit_family(family, &backend.exports(), Some(64), 2752, 3)?;
-    let endpoint = SparkEndpoint { ring_depth: None, capacity: 2752, ingress: SparkIngress::Fp8K32, partial_reply_bytes: None };
-    let model = ModelAdmission::for_clients(geometry, endpoint,
-        cuteafd_loader_plan::plan::layout::spark_rings_for_ranks(4)?, 1, executions)?;
-    let working = SparkWorkingSet { rtx_layers: routed[..1].to_vec(), spark_layers: routed[1..].to_vec(),
-        spark_ranks: 4, prefill_lanes };
-    let rows = plan(family, geometry, &catalog, &working, &model, 64)?;
-    assert_eq!(rows.len(), 4);
-    for row in rows {
-        eprintln!("{family} {row}");
-        assert_eq!(row["net_credit_bytes"], 0);
-        assert_eq!(row["intake_bytes"], if family == "hy4" { 51_429_376 } else { 13_165_568 });
-        assert!(row["experts_bytes"].as_u64().unwrap() > 0);
-        assert_eq!(row["executions"].as_array().unwrap().len(), model.executions.owners().count());
+    let working = SparkWorkingSet {
+        rtx_layers: routed[..1].to_vec(),
+        spark_layers: routed[1..].to_vec(),
+        spark_ranks: 4,
+        prefill_lanes,
+    };
+    // Wave 93 golden and the multi-wave serving shape. Only full Hy4 has
+    // a matched worker census establishing the intake overlap.
+    for (capacity, waves) in [(2048, 1), (2752, 3)] {
+        let executions = spark_executions::admit_family(family, &backend.exports(), Some(64), capacity, waves)?;
+        let endpoint = SparkEndpoint {
+            ring_depth: None, capacity: capacity.try_into()?,
+            ingress: SparkIngress::Fp8K32, partial_reply_bytes: None,
+        };
+        let model = ModelAdmission::for_clients(geometry, endpoint,
+            cuteafd_loader_plan::plan::layout::spark_rings_for_ranks(4)?, 1, executions)?;
+        let rows = plan(family, geometry, &catalog, &working, &model, 64)?;
+        assert_eq!(rows.len(), 4);
+        for row in rows {
+            eprintln!("{family} {row}");
+            let intake = capacity * if family == "hy4" { 18_688 } else { 4_784 };
+            assert_eq!(row["intake_bytes"], intake);
+            assert_eq!(row["net_credit_bytes"], if family == "hy4" { intake } else { 0 });
+            assert!(row["experts_bytes"].as_u64().unwrap() > 0);
+            assert_eq!(row["executions"].as_array().unwrap().len(), model.executions.owners().count());
+        }
     }
     Ok(())
 }

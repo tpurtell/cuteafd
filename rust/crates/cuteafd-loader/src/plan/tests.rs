@@ -8478,3 +8478,40 @@ fn v41_sm120_blas_occupancy_and_offline_context_persist_under_gpu_reserve_overri
         }
     }
 }
+
+#[test]
+fn mixed_fitq_spark_recipes_have_exact_owner_censuses() -> anyhow::Result<()> {
+    use cuteafd_core::{ExecutionOwner, ExpertGeometry, OwnerExtent};
+    use cuteafd_loader_placement::plan::{experts_core, fitq_prefill::Request};
+    use layout::spark_slots::{exl3_census, recorded_exl3_owner_bytes_for};
+    let extent = OwnerExtent {
+        owner: ExecutionOwner::Prefill, capacity: 4096, compiled: 4096,
+        staging_rows: 4096, buffered_units: 2,
+    };
+    for (family, prefix, geometry, worlds) in [
+        ("qwen4_moe", "qwen4moe", ExpertGeometry::QWEN4_MOE, &[1, 2, 4][..]),
+        ("glm5_flash", "glmf", ExpertGeometry::GLM5_FLASH, &[1, 2, 4, 8][..]),
+    ] {
+        for &pair in cuteafd_ffi::FITQ_ROUTED_PAIRS {
+            let key = experts_core::fitq_package(prefix, pair, pair[0]).unwrap();
+            for &world in worlds {
+                // GLM Flash TP1 has a measured row but no published package width.
+                let recipe = experts_core::spark_recipe(&key, geometry.intermediate as usize, world);
+                if prefix == "glmf" && world == 1 {
+                    assert!(matches!(recipe, Err(experts_core::SparkRecipeRefusal::MissingPackage { .. })));
+                } else {
+                    assert_eq!(recipe?.stored_widths, vec![geometry.intermediate as usize / world; world]);
+                }
+                if pair == cuteafd_loader_io::formats::exl3_storage::FITQ_SPLIT_TIERS { continue; }
+                let width = geometry.intermediate / world as u32;
+                let owner = |extent| recorded_exl3_owner_bytes_for(exl3_census(), family, geometry,
+                    width, world, false, Some(cuteafd_loader_io::Exl3Codebook::FitqF32),
+                    Some(&pair), Request::Exact, extent);
+                let bytes = owner(extent)?;
+                assert!(bytes.scratch > 0);
+                assert_eq!(bytes.scratch, owner(OwnerExtent { buffered_units: 1, ..extent })?.scratch);
+            }
+        }
+    }
+    Ok(())
+}

@@ -11,8 +11,9 @@
 //!   directly on rank 0 (`draft_raw_table`), matching Meta's official
 //!   `modeling_muse_glimmer.py` DFlash embedding contract.
 //! - Target head: borrows target `lm_head` + `Op::Logits` (softcap + output
-//!   multiplier), chunked by target decode width (TP1 in-place, TP2 parallel
-//!   half-head + gather), requiring zero extra head scratch.
+//!   multiplier), chunked by the exported static head program's capacity (TP1
+//!   in-place, TP2 parallel half-head bounded by admitted `partial`/`plane`
+//!   buffers), requiring zero extra head scratch.
 use super::engine::{Engine, Rank};
 use crate::shared::{
     fitq2_staging::Fitq2SourceReader,
@@ -288,32 +289,42 @@ impl<'a> GlimmerDraft<'a> {
         })
     }
 
-    /// Commit verify or packed-prefill tap rows `tap_row..tap_row + rows` of
-    /// `slot` as context positions `first..first + rows`.
-    pub fn update_rows(&self, slot: usize, tap_row: usize, first: usize, rows: usize) -> Result<()> {
-        if rows == 0 {
+    /// Commit a multi-sequence batch of kept tap rows in ONE `drafter.update` call
+    /// (avoids per-sequence `fc`/`kv` weight re-reads and `copy_h2d_ordered` host stalls).
+    pub fn update_batch(&self, rows: &[ContextRow]) -> Result<()> {
+        if rows.is_empty() {
             return Ok(());
         }
         ensure!(
-            tap_row + rows <= TAP_ROWS,
+            rows.iter().all(|row| row.tap_row < TAP_ROWS),
             "Glimmer drafter tap rows beyond {TAP_ROWS}"
         );
-        self.device.run(|| {
-            self.drafter.update(
-                &(0..rows)
-                    .map(|r| ContextRow {
-                        tap_row: tap_row + r,
-                        slot,
-                        position: first + r,
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        })
+        self.device.run(|| self.drafter.update(rows))
     }
 
     /// Draft one block per sequence, borrowing rank 0's raw BF16 `embed_tokens`
     /// and chunked TP1/TP2 target `lm_head` + `Op::Logits`.
     pub fn draft(&self, engine: &Engine<'a>, sequences: &[DraftSeq]) -> Result<Vec<Draft>> {
+        self.draft_inner(engine, sequences, None)
+    }
+
+    /// Draft only `depths[i]` verifiable positions per sequence through `lm_head`,
+    /// top-k, and candidate selection (bit-identical to full-block drafting on `0..depths[i]`).
+    pub fn draft_depths(
+        &self,
+        engine: &Engine<'a>,
+        sequences: &[DraftSeq],
+        depths: &[usize],
+    ) -> Result<Vec<Draft>> {
+        self.draft_inner(engine, sequences, Some(depths))
+    }
+
+    fn draft_inner(
+        &self,
+        engine: &Engine<'a>,
+        sequences: &[DraftSeq],
+        depths: Option<&[usize]>,
+    ) -> Result<Vec<Draft>> {
         ensure!(
             sequences.len() <= self.max_sequences,
             "Glimmer draft batch ({}) exceeds admitted sequences ({})",
@@ -324,8 +335,12 @@ impl<'a> GlimmerDraft<'a> {
         let head = TargetHead::Launch(Box::new(move |x, logits, rows, stream| {
             engine.project_draft_head(x, logits, rows, stream)
         }));
-        self.device
-            .run(|| self.drafter.draft_raw_table(sequences, embed_table, head))
+        self.device.run(|| match depths {
+            Some(depths) => self
+                .drafter
+                .draft_raw_table_depths(sequences, depths, embed_table, head),
+            None => self.drafter.draft_raw_table(sequences, embed_table, head),
+        })
     }
 }
 

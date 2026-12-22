@@ -225,6 +225,26 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             notes.push("embedding placement: host (single pinned mapped copy)".into());
         }
         let catalog = input.expert_catalog()?;
+        options.fitq_decode.check_checkpoint(
+            &checkpoint.snapshot,
+            "glm5_flash",
+            catalog.exl3().map(|exl3| exl3.codebook()),
+        )?;
+        if options.fitq_decode.int8() {
+            anyhow::ensure!(
+                exlr8.is_none(),
+                "EXLR8 GLM Flash does not support {}={}",
+                cuteafd_loader_placement::plan::fitq_decode::KEY,
+                options.fitq_decode
+            );
+            options
+                .fitq_decode
+                .opt_in()
+                .check_shape(usize::try_from(decode_rows_req)?, false)?;
+            if let Some(exl3) = catalog.exl3() {
+                options.fitq_decode.opt_in().check_tiers(exl3.decoder_tiers())?;
+            }
+        }
         let shape = catalog.routed_experts();
         let onboard = options.resolve_onboard(shape.routed_layers())
             .unwrap_or_else(glmf::default_onboard);
@@ -233,12 +253,12 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         let scratch = if let Some((_, metadata)) = exlr8 {
             crate::families::glm5_flash::exlr8_native::flash_routed_workspace(metadata, &cfg,
                 manifest.context("native Flash requires PROGRAMS.json")?, ranks, max_rows)
-        } else { glmf::expert_workspace_for(&catalog, options.workspace_manifest.as_deref(), max_rows, tp, options.fitq_prefill) };
+        } else { glmf::expert_workspace_for_decode(&catalog, options.workspace_manifest.as_deref(), max_rows, tp, options.fitq_prefill, options.fitq_decode.opt_in()) };
         let needed = spark_ranks == 0 || (onboard != Onboard::Auto && onboard.layers(shape.layers - shape.first_layer) != Some(0));
         // An RTX package that only lacks int8 programs this launch runs is refused, as the engine refuses it, also
         // when it has some of them under `auto`. Falling through would move every routed layer to the Sparks.
         let exact = cuteafd_loader_placement::plan::fitq_prefill::Request::Exact;
-        let needed = needed || (options.fitq_prefill.routed() != exact && scratch.is_err() && exlr8.is_none()
+        let needed = needed || ((options.fitq_prefill.routed() != exact || options.fitq_decode.int8()) && scratch.is_err() && exlr8.is_none()
             && glmf::expert_workspace(&catalog, options.workspace_manifest.as_deref(), max_rows, tp).is_ok());
         let available = match scratch { Ok(bytes) => Some(bytes), Err(error) if needed => return Err(error), Err(error) => {
             notes.push(format!("RTX expert onboarding unavailable: {error}")); None } };
@@ -536,6 +556,10 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         // The engine refuses these at startup; the plan must not report them as placeable.
         cuteafd_loader_placement::plan::fitq_prefill::check_spark_replies(options.fitq_prefill, catalog.exl3().map(|exl3| exl3.codebook()),
             !working.spark_layers.is_empty(), options.resolved_spark_reply_format(false))?;
+        options
+            .fitq_decode
+            .opt_in()
+            .check_shape(usize::try_from(decode_rows_req)?, !working.spark_layers.is_empty())?;
         Ok((placed, working))
     })();
     let mut selected = None;

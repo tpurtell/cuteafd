@@ -295,19 +295,10 @@ pub fn build_spark_charges(
                                 catalog, "hy4", &working, rank, extent,
                             )
                         })?
-                        .and_then(|bytes| bytes.total())
                         .context("Hy4 Spark owner sum overflow")?;
-                    let owners = [
-                        io.intake,
-                        io.host_exchange,
-                        io.row_indices,
-                        io.mapped_rings,
-                        io.endpoint_staging,
-                        owner_ws,
-                    ]
-                    .into_iter()
-                    .try_fold(0u64, |sum, bytes| sum.checked_add(bytes))
-                    .context("Hy4 Spark owners overflow")?;
+                    // EXL3 owner I/O holds K32 inputs and routes. Its scratch
+                    // includes the shared BF16 output used by every export.
+                    let owners = io.serve_owners(owner_ws)?;
                     let regions = working
                         .spark_layers
                         .iter()

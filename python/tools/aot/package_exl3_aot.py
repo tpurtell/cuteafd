@@ -22,8 +22,8 @@ import tempfile
 
 from _fitq_aot import (
     FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_GEOMETRIES, FITQ_A8_DECODE_PAIRS, FITQ_K4_PAIR,
-    FITQ_NATIVE_TAGS, FITQ_Q_BITS, FITQ_SLOT_CLASSES, FITQ_SLOT_GEOMETRIES, FITQ_SLOT_TAGS, fitq_slot_arguments,
-    fitq_slot_class,
+    FITQ_NATIVE_TAGS, FITQ_Q_BITS, FITQ_SLOT_A8_DECODE_GEOMETRIES, FITQ_SLOT_CLASSES, FITQ_SLOT_GEOMETRIES,
+    FITQ_SLOT_TAGS, fitq_slot_arguments, fitq_slot_class,
 )
 
 
@@ -130,8 +130,9 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
             check_codebook(manifest['geometry'], package_codebook, meta['bits'], manifest['role'])
         if mul1_k2p5(package_codebook, meta['bits']) and (
                 (meta.get('warp_specialized') and meta.get('activations', 'a16') != 'a8' and cooperative_only_export(
-                    package_codebook, meta['bits'], manifest['role'], width=meta['intermediate'],
-                    capacity=meta['capacity'], compact=meta.get('descriptor_rows', 3) != 3))
+                    package_codebook, meta['bits'], manifest['role'], geometry=manifest['geometry'],
+                    width=meta['intermediate'], capacity=meta['capacity'],
+                    compact=meta.get('descriptor_rows', 3) != 3))
                 or meta.get('input_format', 'bf16') != 'bf16' or meta.get('row_addresses')):
             raise ValueError('EXL3 MUL1 K=2.5 exports are BF16-input, and warp-specialized A16 only for the prefill '
                              f'of the widths {MUL1_K2P5_WS_WIDTHS}: {directory}')
@@ -165,9 +166,27 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                         or not valid_act):
                     raise ValueError(f'EXL3 FITQ Q WS A8 requires packed prefill with one SUH for every expert '
                                      f'(no PerExpertGU) in its {manifest["role"]} form: {directory}')
-            elif fitq_cooperative_only('fitq', meta['bits'], manifest['role']) and not meta.get('a8_decode') and (
-                    meta.get('warp_specialized') or meta.get('activations', 'a16') != 'a16'):
-                raise ValueError(f'EXL3 FITQ coordinator Q exact exports are cooperative A16 only: {directory}')
+            elif q and not meta.get('a8_decode'):
+                if meta.get('activations', 'a16') != 'a16':
+                    raise ValueError(f'EXL3 FITQ Q exact exports require A16 activations: {directory}')
+                if meta.get('warp_specialized'):
+                    if (fitq_cooperative_only('fitq', meta['bits'], manifest['role'], manifest['geometry'])
+                            or meta['capacity'] <= 128):
+                        raise ValueError(f'EXL3 FITQ coordinator Q exact exports are cooperative A16 only: {directory}')
+                    expected_block = ws_route_block(
+                        manifest['geometry'], manifest['role'], meta['intermediate'], meta['capacity'])
+                    tiling = ws_tiling_options(
+                        manifest['geometry'], manifest['role'], '', meta['intermediate'], meta['capacity'],
+                        meta['bits'], 'fitq', tuple(meta['compute']))
+                    if (meta.get('direct') is not False or not meta.get('requires_route_preparation')
+                            or meta.get('route_block', 8) != expected_block
+                            or bool(meta.get('ws_dynamic_tiles', False)) != bool(tiling.get('ws_dynamic_tiles', False))
+                            or ('tile' in tiling and 'tile_requested' not in variant
+                                and meta.get('tile') != list(tiling['tile']))):
+                        raise ValueError(
+                            f'EXL3 FITQ Q warp-specialized A16 must match its {manifest["role"]} '
+                            f'route_block ({expected_block}), ws_dynamic_tiles and tile contract: {directory}'
+                        )
             if q and meta['capacity'] > 128:
                 layout = directory.rsplit('/', 1)[0]
                 identity = tuple(meta[k] for k in ('bits', 'intermediate', 'experts', 'top_k', 'output_dtype'))
@@ -701,9 +720,13 @@ def fitq_q(codebook: str, bits) -> bool:
     return codebook == 'fitq' and tuple(bits) in FITQ_Q_BITS
 
 
-def fitq_cooperative_only(codebook: str, bits, role: str) -> bool:
-    """Whether a package holds cooperative A16 exports only: the Q pairs on the coordinator."""
-    return fitq_q(codebook, bits) and role == "coordinator"
+def fitq_cooperative_only(codebook: str, bits, role: str, geometry: str) -> bool:
+    """Whether a package holds cooperative A16 exports only: ungated NemoChonk Q pairs on the coordinator.
+
+    Gated Qwen4 MoE and GLM Flash native FITQ 2.0 pairs ship the warp-specialized A16 prefill program on
+    SM120 (#1099, #1114); ungated NemoChonk pairs stay cooperative until timed.
+    """
+    return fitq_q(codebook, bits) and role == "coordinator" and geometry in NEMOCHONK_GEOMETRIES
 
 
 def mul1_k2p5(codebook: str, bits) -> bool:
@@ -711,9 +734,10 @@ def mul1_k2p5(codebook: str, bits) -> bool:
     return codebook == 'mul1' and list(bits) == MUL1_K2P5_BITS
 
 
-def cooperative_only_export(codebook: str, bits, role: str, *, width: int, capacity: int, compact: bool) -> bool:
+def cooperative_only_export(codebook: str, bits, role: str, *, geometry: str, width: int, capacity: int,
+                            compact: bool) -> bool:
     """Whether this capacity's A16 export runs the cooperative kernel whatever `warp_specialized` says."""
-    return fitq_cooperative_only(codebook, bits, role) or (mul1_k2p5(codebook, bits) and (
+    return fitq_cooperative_only(codebook, bits, role, geometry) or (mul1_k2p5(codebook, bits) and (
         compact or width not in MUL1_K2P5_WS_WIDTHS or capacity < MUL1_K2P5_WS_MIN_ROWS))
 
 
@@ -796,13 +820,12 @@ def route_block(geometry: str, capacity: int, role: str) -> int:
 
 
 def cooperative_route_block(geometry: str, capacity: int, role: str) -> int:
-    """Cooperative packed-route M block of cooperative-only exports (FITQ coordinator Q,
-    MUL1 K=2.5). Decode capacities (<=128) and small prefill (256) keep 8 rows; large V4.1
-    prefill (>=1024) amortizes trellis tile decoding with 64-row blocks on both RTX and Sparks."""
+    """Cooperative packed-route M block of cooperative-only exports (ungated NemoChonk FITQ
+    coordinator Q, MUL1 K=2.5). Decode capacities (<=128) and small prefill (256) keep 8 rows;
+    large prefill (>=1024) amortizes trellis tile decoding with 64-row blocks."""
     override = dict(item.split('=') for item in os.environ.get('CUTEAFD_EXL3_ROUTE_BLOCKS', '').split(',') if item)
     if (str(capacity) not in override
-            and (geometry == "v41" or (geometry in ("qwen4moe", "nemochonk_nano", "nemochonk_flash")
-                                       and role == "coordinator"))
+            and (geometry == "v41" or (geometry in NEMOCHONK_GEOMETRIES and role == "coordinator"))
             and capacity >= 1024):
         return 64
     return route_block(geometry, capacity, role)
@@ -1020,7 +1043,11 @@ def spark_ws_cell(geometry: str, role: str, width: int, capacity: int) -> dict |
 def ws_route_block(geometry: str, role: str, width: int, capacity: int) -> int:
     """Packed-route M block of a warp-specialized prefill export (see
     `warp_specialized`); every cell whose measured arm split the block by
-    capacity carries its own row count here."""
+    capacity carries its own row count here.
+
+    Note: ``CUTEAFD_EXL3_ROUTE_BLOCKS`` applies to cooperative exports only
+    (``route_block`` / ``cooperative_route_block``) and intentionally does not
+    override warp-specialized prefill, including paired FITQ 2.0 Q WS prefill."""
     cell = (coordinator_ws_cell(geometry, role, width, capacity)
             or spark_ws_cell(geometry, role, width, capacity))
     return cell.get('route_block', 64) if cell else 64
@@ -1246,6 +1273,13 @@ def ws_tiling_options(geometry: str, role: str, profile: str, width: int, capaci
             and capacity == 4096 and compute == (12, 1) and codebook == 'mul1'
             and tuple(bits) == (4, 5) and not compact):
         return {'tile': requested or (64, 192, 64, 256), 'ws_dynamic_tiles': True}
+    # Coordinator FITQ 2.0 Q pairs (#1099, #1114): replace the generic `_WS_S14` 128-wide FC1 tile
+    # fallback with the canonical 256-wide tile so SparkInfer keeps 256-wide tiles and 256-thread
+    # rotation/activation CTAs (matching #1099 Arm C's exact compile cache key and FITQ 2.0 slot
+    # prefill) while letting `verify()` enforce the exact tiling contract without importing torch.
+    if role == 'coordinator' and codebook == 'fitq' and tuple(bits) in FITQ_Q_BITS and not compact:
+        tile_n = 256 if width % 256 == 0 and GEOMETRIES[geometry][0] % 256 == 0 else 128
+        return {'ws_dynamic_tiles': True, 'tile': requested or (64, tile_n, 64, tile_n)}
     options = {}
     if ws_dynamic_tiles(geometry, role, width, capacity, compact=compact):
         options['ws_dynamic_tiles'] = True
@@ -1353,12 +1387,15 @@ A8_DECODE_SCHEDULE = 'a8-decode'
 def a8_decode_contract(manifest: dict, variant: dict, meta: dict) -> bool:
     """Whether a variant is an INT8 decode sibling the engine runs (`fitq_decode::manifest_a8_decode`): SM120
     coordinator, FP32 row scales, packed routes of 8 rows, the A16 decode's FC2 rows and separate sum, FP32 replies."""
+    slot = fitq_slot_class('fitq', meta['bits'])
+    geometry_ok = (manifest['geometry'] in FITQ_SLOT_A8_DECODE_GEOMETRIES if slot is not None
+                   else manifest['geometry'] in FITQ_A8_DECODE_GEOMETRIES)
     return (meta.get('a8_decode') is True and variant.get('schedule') == A8_DECODE_SCHEDULE
             and meta.get('activations') == 'a8' and manifest['role'] == 'coordinator'
             and meta.get('compute') == [12, 0] and meta.get('codebook') == 'fitq'
-            and manifest['geometry'] in FITQ_A8_DECODE_GEOMETRIES
+            and geometry_ok
             and meta.get('fitq_abi') == 1
-            and (tuple(meta['bits']) in FITQ_A8_DECODE_PAIRS or fitq_slot_class('fitq', meta['bits']) is not None)
+            and (tuple(meta['bits']) in FITQ_A8_DECODE_PAIRS or slot is not None)
             and meta['capacity'] in FITQ_A8_DECODE_CAPACITIES
             and meta.get('decode_capacity') is True
             and meta['output_dtype'] == 'fp32' and meta.get('direct') is False
@@ -2374,10 +2411,12 @@ def build(args: argparse.Namespace) -> None:
         _sparkinfer_capabilities_module().require_routed_fitq2_slots()
     a8_decode = getattr(args, 'fitq_a8_decode', False)
     if a8_decode:
-        if (args.role != 'coordinator' or geometry not in FITQ_A8_DECODE_GEOMETRIES or codebook != 'fitq'
+        geometry_ok = (geometry in FITQ_SLOT_A8_DECODE_GEOMETRIES if slot_class is not None
+                       else geometry in FITQ_A8_DECODE_GEOMETRIES)
+        if (args.role != 'coordinator' or not geometry_ok or codebook != 'fitq'
                 or slot_class is None and tuple(args.bits) not in FITQ_A8_DECODE_PAIRS):
-            raise ValueError(f'--fitq-a8-decode requires a coordinator FITQ pair without fq5 or slot class of '
-                             f'{FITQ_A8_DECODE_GEOMETRIES}')
+            raise ValueError(f'--fitq-a8-decode requires a coordinator FITQ pair without fq5 of '
+                             f'{FITQ_A8_DECODE_GEOMETRIES} or slot class of {FITQ_SLOT_A8_DECODE_GEOMETRIES}')
         _sparkinfer_capabilities_module().require_routed_fitq_a8_decode()
     # --loopback: Spark layouts compiled for SM120, for worker tests on raptor;
     # the manifest records compute 12.0, so no Spark takes it.
@@ -2418,13 +2457,13 @@ def build(args: argparse.Namespace) -> None:
                 if tile is not None:
                     options['tile'] = tile
                 options['hidden'] = hidden
-                # FITQ coordinator exact Q pairs, and MUL1 K=2.5 outside its warp-specialized cells.
-                cooperative_only = cooperative_only_export(codebook, args.bits, args.role, width=width,
-                                                           capacity=capacity, compact=compact)
+                # Ungated NemoChonk FITQ coordinator exact Q pairs, and MUL1 K=2.5 outside its warp-specialized cells.
+                cooperative_only = cooperative_only_export(codebook, args.bits, args.role, geometry=geometry,
+                                                           width=width, capacity=capacity, compact=compact)
                 block = (cooperative_route_block(geometry, capacity, args.role) if cooperative_only
                          else route_block(geometry, capacity, args.role))
-                # Coordinator Kimi retains its independently qualified K2/K3 recipe; FITQ
-                # coordinator Q run the cooperative kernel only (#631, #796).
+                # Coordinator Kimi retains its independently qualified K2/K3 recipe; ungated NemoChonk
+                # FITQ coordinator Q stays cooperative until timed (#1114).
                 ws = compact_ws or (not compact and len(args.bits) == 2 and not cooperative_only
                                     and warp_specialized(geometry, args.role, width, capacity)
                                     and (geometry != 'kimik3' or args.role != 'coordinator'

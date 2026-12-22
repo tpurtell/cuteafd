@@ -1471,11 +1471,31 @@ def check_exl3_prefill(request):
         print(f"Error: EXL3_PREFILL must be auto, int8 or exact, or part:mode items separated by commas, got {request!r}: {refused}", file=sys.stderr)
         sys.exit(2)
 def check_exl3_decode(request):
-    # fitq_decode::Request::check_checkpoint: Qwen4 MoE's FITQ 2.0 checkpoints only.
+    # fitq_decode::Request::check_checkpoint: Qwen4 MoE FITQ 2.0 (core and routed), and
+    # GLM 5.3 Flash / NemoChonk FITQ 2.0 (routed-only via rtx:int8 / core:exact,rtx:int8).
     checkpoint = json.loads(os.environ["STUB_CHECKPOINT"])
-    if "int8" in request and (checkpoint.get("model_type") != "qwen4_moe" or (checkpoint.get("quantization_config") or {}).get("codebook") != "fitq"):
-        print(f"Error: test/model: EXL3_DECODE={request} needs int8 decode programs", file=sys.stderr)
-        sys.exit(2)
+    model_type = checkpoint.get("model_type")
+    if model_type is None and "gdp" in checkpoint and "hybrid_layer_pattern" in checkpoint:
+        model_type = "nemochonk"
+    codebook = (checkpoint.get("quantization_config") or {}).get("codebook")
+    if "int8" not in request:
+        return
+    if model_type == "qwen4_moe" and codebook == "fitq":
+        return
+    if model_type in ("glm5_next", "glm5_flash", "nemochonk") and codebook == "fitq":
+        parts = dict(item.split(":", 1) for item in request.split(",") if ":" in item)
+        core_int8 = (request == "int8") or (parts.get("core") == "int8")
+        if core_int8:
+            print(f"Error: test/model: EXL3_DECODE={request} needs int8 decode programs for the dense core", file=sys.stderr)
+            sys.exit(2)
+        if "--sparks" in args:
+            sparks = args[args.index("--sparks") + 1]
+            if sparks not in ("0", ""):
+                print(f"Error: EXL3_DECODE={request} refused: experts on Sparks have no int8 decode path yet", file=sys.stderr)
+                sys.exit(2)
+        return
+    print(f"Error: test/model: EXL3_DECODE={request} needs int8 decode programs", file=sys.stderr)
+    sys.exit(2)
 if "--exl3-decode" in args:
     check_exl3_decode(args[args.index("--exl3-decode") + 1])
 if "--resolve-settings-only" in args:
@@ -1487,6 +1507,9 @@ if "--resolve-settings-only" in args:
         sys.exit(0)
     hf = Path(os.environ["HF_HOME"])
     checkpoint = json.loads(os.environ["STUB_CHECKPOINT"])
+    if "STUB_LING_SPECULATOR" in os.environ and args[args.index("--speculator") + 1] == "auto":
+        print(json.dumps(dict(speculator=os.environ["STUB_LING_SPECULATOR"])))
+        sys.exit(0)
     if "/run/cuteafd-p3d-kv-check.config" in args:
         source = next(a.split(":")[0] for a in args if a.endswith(":/run/cuteafd-p3d-kv-check.config:ro"))
         named = dict(line.split("=", 1) for line in Path(source).read_text().splitlines() if "=" in line)
@@ -1575,7 +1598,7 @@ if "--resolve-settings-only" in args:
         named = dict(line.split("=", 1) for line in Path(source).read_text().splitlines() if "=" in line)
         if "EXL3_PREFILL" in named:
             check_exl3_prefill(named["EXL3_PREFILL"])
-            check_exl3_decode(named.get("EXL3_DECODE", "exact"))
+            check_exl3_decode(named.get("EXL3_DECODE", "auto"))
             print(json.dumps(dict(speculator="off")))
             sys.exit(0)
         family = {"glm_moe_dsa": "glm5", "glm5_next": "glm5_flash", "mistral_large4": "mistral_large4",
@@ -1957,6 +1980,10 @@ if family in ("qwen4_moe", "nemochonk") and value("--speculator") == "auto":
     # Auto speculator resolves from the checkpoint; the depth follows the resolved drafter.
     args[args.index("--speculator") + 1] = deployment["speculator"]
 deployment["resolved_settings"] = fake_resolved_settings(args, family, expert_world)
+if os.environ.get("STUB_PLAN_EXL3_DECODE"):
+    # A plan of a checkpoint with INT8 decode reports what EXL3_DECODE resolved to.
+    decoded, why = os.environ["STUB_PLAN_EXL3_DECODE"].split("|")
+    deployment["resolved_settings"]["exl3_decode"] = {"value": decoded, "provenance": why}
 if family == "glm5_flash":
     deployment["replay_records"] = report["replay_records"] = deployment["resolved_settings"]["replay_records"]["value"]
 deployment.update(json.loads(os.environ["STUB_DEPLOYMENT_OVERRIDES"]))
@@ -3084,44 +3111,106 @@ def test_glmf_exl3_prefill_reaches_the_plan_and_the_coordinator_alone(tmp_path, 
 
 
 
-@pytest.mark.parametrize("value", [None, "exact"])
-def test_exact_exl3_decode_leaves_the_launch_as_it_was(tmp_path, value):
-    def launch(name, keys):
-        (tmp_path / name).mkdir()
-        result = _family_launch_result(tmp_path / name, GLMF_FITQ_CONFIG, "test/glmf", EXL3_PREFILL_KEYS + keys)
-        assert result.returncode == 0, result.stderr
-        return result.stderr
-    stderr = launch("asked", f"EXL3_DECODE={value}\n" if value else "")
-    assert "exl3-decode" not in stderr and "CUTEAFD_EXL3_DECODE" not in stderr, stderr
+@pytest.mark.parametrize("value", [None, "auto"])
+def test_automatic_exl3_decode_leaves_a_launch_without_int8_decode_as_it_was(tmp_path, value):
+    keys = EXL3_PREFILL_KEYS + (f"EXL3_DECODE={value}\n" if value else "")
+    result = _family_launch_result(tmp_path, GLMF_FITQ_CONFIG, "test/glmf", keys)
+    assert result.returncode == 0, result.stderr
+    assert "exl3-decode" not in result.stderr and "EXL3_DECODE" not in result.stderr, result.stderr
 
 
-@pytest.mark.parametrize("value", ["int8", "core:int8", "core:exact,rtx:int8"])
-def test_int8_decode_reaches_the_plan_and_the_coordinator(tmp_path, value):
+def _qwen4_fitq2_launch(tmp_path, keys, planned):
     config = _qwen4_moe_config()
     config["quantization_config"] = {"quant_method": "exl3", "bits": 3, "codebook": "fitq"}
     result = _family_launch_result(tmp_path, config, "test/qwen4-fitq2",
-                                   QWEN_MOE_1RTX_LOCAL + f"VISION=off\nSPECULATOR=off\nEXL3_DECODE={value}\n",
+                                   QWEN_MOE_1RTX_LOCAL + "VISION=off\nSPECULATOR=off\n" + keys,
+                                   physical_gpus=(0,), root_launcher=True, extra_env={"STUB_PLAN_EXL3_DECODE": planned})
+    assert result.returncode == 0, result.stderr
+    plans = _deployment_plans(result)
+    assert plans
+    serve = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+    return result, plans, [word for word in serve.replace("\\", "").split() if "CUTEAFD_EXL3_DECODE=" in word]
+
+
+@pytest.mark.parametrize("asked", ["", "EXL3_DECODE=auto\n"])
+@pytest.mark.parametrize("planned,why", [("int8", "auto: int8, which this launch and its programs can run"),
+                                         ("exact", "auto: 16 bits, because this launch has experts on Sparks")])
+def test_the_server_decodes_with_what_the_plan_made_of_auto(tmp_path, asked, planned, why):
+    result, plans, served = _qwen4_fitq2_launch(tmp_path, asked, f"{planned}|{why}")
+    assert all("--exl3-decode" not in plan for plan in plans), "the plan's own default is auto"
+    assert served == [f"CUTEAFD_EXL3_DECODE={planned}"]
+    assert f"EXL3_DECODE=auto -> {planned} ({why})" in result.stderr
+
+
+@pytest.mark.parametrize("asked,planned", [("core:auto", "core:int8,rtx:exact"), ("core:exact,rtx:auto", "core:exact,rtx:int8")])
+def test_the_server_gets_the_whole_answer_to_a_partly_automatic_request(tmp_path, asked, planned):
+    result, plans, served = _qwen4_fitq2_launch(tmp_path, f"EXL3_DECODE={asked}\n", f"{planned}|auto: int8")
+    assert all(plan[plan.index("--exl3-decode") + 1] == asked for plan in plans), plans
+    assert served == [f"CUTEAFD_EXL3_DECODE={planned}"], "the container command has the plan's answer once"
+
+
+@pytest.mark.parametrize("value", ["exact", "int8", "core:int8", "core:exact,rtx:int8"])
+def test_exl3_decode_set_by_name_reaches_the_plan_and_the_coordinator(tmp_path, value):
+    result, plans, served = _qwen4_fitq2_launch(tmp_path, f"EXL3_DECODE={value}\n", f"{value}|explicit")
+    assert all(plan[plan.index("--exl3-decode") + 1] == value for plan in plans), plans
+    assert served == [f"CUTEAFD_EXL3_DECODE={value}"] and "EXL3_DECODE=auto" not in result.stderr
+
+
+@pytest.mark.parametrize("value", ["rtx:int8", "core:exact,rtx:int8"])
+def test_routed_only_int8_decode_reaches_glmf_and_nemochonk_coordinators(tmp_path, value):
+    glmf_dir = tmp_path / "glmf"
+    glmf_dir.mkdir()
+    glmf_keys = "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
+    result = _family_launch_result(glmf_dir, GLMF_FITQ_CONFIG, "test/glmf-fitq2", glmf_keys + f"EXL3_DECODE={value}\n",
                                    physical_gpus=(0,), root_launcher=True)
     assert result.returncode == 0, result.stderr
     plans = _deployment_plans(result)
     assert plans and all(plan[plan.index("--exl3-decode") + 1] == value for plan in plans), plans
-    serve = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+    serve = next(line for line in result.stderr.splitlines() if "serve-glmf --snapshot" in line)
     assert f"CUTEAFD_EXL3_DECODE={value}" in serve.replace("\\", ""), serve
+
+    nemo_dir = tmp_path / "nemochonk"
+    nemo_dir.mkdir()
+    nemo_cfg = {**_nemochonk_config(with_mtp=True), "quantization_config": {"quant_method": "exl3", "codebook": "fitq"}}
+    ckpt = nemo_dir / "nemochonk_ckpt"
+    ckpt.mkdir()
+    (ckpt / "params.json").write_text(json.dumps(nemo_cfg))
+    (ckpt / "consolidated.safetensors.index.json").write_text(json.dumps(
+        {"weight_map": {"mtp_linear.weight": "consolidated-0001-of-0001.safetensors"}}
+    ))
+    nemo_res = _family_launch_result(
+        nemo_dir, nemo_cfg, NEMOCHONK_MODEL, NEMOCHONK_KEYS + f"EXL3_DECODE={value}\n",
+        extra_args=("--wip", "nemochonk-test"), checkpoint_source=ckpt,
+    )
+    assert nemo_res.returncode == 0, nemo_res.stderr
+    nemo_plans = _deployment_plans(nemo_res)
+    assert nemo_plans and all(plan[plan.index("--exl3-decode") + 1] == value for plan in nemo_plans), nemo_plans
+    nemo_serve = next(line for line in nemo_res.stderr.splitlines() if "serve-nemochonk --snapshot" in line)
+    assert f"CUTEAFD_EXL3_DECODE={value}" in nemo_serve.replace("\\", ""), nemo_serve
 
 
 @pytest.mark.parametrize("restart", [False, True])
-@pytest.mark.parametrize("value", ["int8", "core:int8", "rtx:int8,core:exact"])
-def test_int8_decode_is_refused_where_no_checkpoint_has_it(tmp_path, value, restart):
+@pytest.mark.parametrize("value", ["int8", "core:int8"])
+def test_dense_core_int8_decode_is_refused_for_glmf(tmp_path, value, restart):
     result = _family_launch_result(tmp_path, GLMF_FITQ_CONFIG, "test/glmf", EXL3_PREFILL_KEYS + f"EXL3_DECODE={value}\n",
                                    restart=restart)
     assert result.returncode != 0 and f"EXL3_DECODE={value} needs int8 decode programs" in result.stderr, result.stderr
     assert "rm -f" not in result.stderr and "cuteafd serve-glmf" not in result.stderr, result.stderr
 
 
-@pytest.mark.parametrize("value", ["auto", "a8", "core:auto", "gpu:int8", "int8,"])
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("value", ["int8", "core:int8", "rtx:int8,core:exact"])
+def test_int8_decode_is_refused_where_no_checkpoint_has_it(tmp_path, value, restart):
+    result = _family_launch_result(tmp_path, GLMF_CONFIG, "test/glmf", EXL3_PREFILL_KEYS + f"EXL3_DECODE={value}\n",
+                                   restart=restart)
+    assert result.returncode != 0 and f"EXL3_DECODE={value} needs int8 decode programs" in result.stderr, result.stderr
+    assert "rm -f" not in result.stderr and "cuteafd serve-glmf" not in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("value", ["a8", "core:a8", "gpu:int8", "int8,"])
 def test_malformed_exl3_decode_is_refused_before_launch(tmp_path, value):
     result = _family_launch_result(tmp_path, GLMF_FITQ_CONFIG, "test/glmf", EXL3_PREFILL_KEYS + f"EXL3_DECODE={value}\n")
-    assert result.returncode != 0 and "EXL3_DECODE must be exact or int8, or part:mode items" in result.stderr, result.stderr
+    assert result.returncode != 0 and "EXL3_DECODE must be auto, int8 or exact, or part:mode items" in result.stderr, result.stderr
 
 
 @pytest.mark.parametrize("value", ["core:int8;rtx:exact", "gpu:int8", "core:int8,"])
@@ -3999,29 +4088,11 @@ LING_MODEL = "wrldsuksgo2mars/Ling-3.2-flash-EXL3-K4"
 LING_KEYS = "RTX_GPUS=1\nSPARK_COUNT=4\n"
 
 
-def _ling_launch(tmp_path, extra="", *, mtp_weights="index", base_keys=LING_KEYS):
+def _ling_launch(tmp_path, extra="", *, planned="mtp", base_keys=LING_KEYS):
     config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ling3/fixtures/config.json").read_text())
-    ckpt = tmp_path / "ling_ckpt"
-    ckpt.mkdir()
-    (ckpt / "config.json").write_text(json.dumps(config))
-    if "CORE_VIEW=k8-compact" in extra:
-        (ckpt / "config.k8.json").write_text(json.dumps(config))
-    if mtp_weights == "index":
-        (ckpt / "model.safetensors.index.json").write_text(json.dumps(
-            {"weight_map": {"model.layers.72.eh_proj.weight": "model-00054-of-00054.safetensors"}}
-        ))
-    elif mtp_weights == "none":
-        (ckpt / "model.safetensors.index.json").write_text(json.dumps(
-            {"weight_map": {"model.layers.71.attention.dense.weight": "model-00053-of-00053.safetensors"}}
-        ))
-    elif mtp_weights == "single":
-        import struct
-        header = json.dumps({
-            "model.layers.72.eh_proj.weight": {"dtype": "BF16", "shape": [4096, 8192], "data_offsets": [0, 0]}
-        }).encode()
-        (ckpt / "model.safetensors").write_bytes(struct.pack("<Q", len(header)) + header)
     return _family_launch_result(
-        tmp_path, config, LING_MODEL, base_keys + extra, extra_args=("--wip", "ling-test"), checkpoint_source=ckpt
+        tmp_path, config, LING_MODEL, base_keys + extra, extra_args=("--wip", "ling-test"),
+        extra_env={"STUB_LING_SPECULATOR": planned},
     )
 
 
@@ -4060,22 +4131,20 @@ def test_ling_launch_overrides_forward_to_plan_and_serve(tmp_path):
     assert "--draft-policy off" in serve and "--draft-length 2" in serve and "--mtp" not in serve
 
 
-@pytest.mark.parametrize("mtp_weights,extra,want_spec,want_depth", [
-    ("index", "", "mtp", "3"),
-    ("index", "SPECULATOR=auto\n", "mtp", "3"),
-    ("single", "SPECULATOR=auto\n", "mtp", "3"),
-    ("index", "SPECULATOR_DEPTH=2\n", "mtp", "2"),
-    ("index", "SPECULATOR=mtp\nSPECULATOR_DEPTH=2\n", "mtp", "2"),
-    ("index", "SPECULATOR=off\n", "off", "0"),
-    ("index", "RTX_GPUS=2\n", "off", "0"),
-    ("index", "RTX_GPUS=2\nSPECULATOR=auto\n", "off", "0"),
-    ("index", "RTX_GPUS=2\nCOORDINATOR_SPLIT=off\n", "mtp", "3"),
-    ("none", "", "off", "0"),
-    ("none", "SPECULATOR=auto\n", "off", "0"),
-    (None, "", "off", "0"),
+@pytest.mark.parametrize("planned,extra,want_spec,want_depth", [
+    ("mtp", "", "mtp", "3"),
+    ("mtp", "SPECULATOR=auto\n", "mtp", "3"),
+    ("mtp", "SPECULATOR_DEPTH=2\n", "mtp", "2"),
+    ("off", "SPECULATOR=mtp\nSPECULATOR_DEPTH=2\n", "mtp", "2"),
+    ("mtp", "SPECULATOR=off\n", "off", "0"),
+    ("mtp", "RTX_GPUS=2\n", "off", "0"),
+    ("mtp", "RTX_GPUS=2\nSPECULATOR=auto\n", "off", "0"),
+    ("mtp", "RTX_GPUS=2\nCOORDINATOR_SPLIT=off\n", "mtp", "3"),
+    ("off", "", "off", "0"),
+    ("off", "SPECULATOR=auto\n", "off", "0"),
 ])
-def test_ling_native_mtp_default_and_overrides_reach_plan_and_serve(tmp_path, mtp_weights, extra, want_spec, want_depth):
-    result = _ling_launch(tmp_path, extra, mtp_weights=mtp_weights)
+def test_ling_native_mtp_default_and_overrides_reach_plan_and_serve(tmp_path, planned, extra, want_spec, want_depth):
+    result = _ling_launch(tmp_path, extra, planned=planned)
     assert result.returncode == 0, result.stderr
     lines = result.stderr.splitlines()
     serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
@@ -4086,6 +4155,13 @@ def test_ling_native_mtp_default_and_overrides_reach_plan_and_serve(tmp_path, mt
         assert _kv_flag(serve, "--mtp") == want_depth
     else:
         assert "--mtp" not in serve
+
+
+def test_ling_refuses_unresolved_auto_before_deployment(tmp_path):
+    result = _ling_launch(tmp_path, planned="auto")
+    assert result.returncode != 0
+    assert "Ling planner did not resolve SPECULATOR=auto" in result.stderr
+    assert "--deployment" not in result.stderr
 
 
 def test_ling_unset_rtx_gpus_on_two_gpu_host_keeps_one_rtx_and_mtp(tmp_path):
@@ -4155,6 +4231,7 @@ def test_ling_one_rtx_accepts_auto_and_heads_attention(tmp_path, placement):
     ("GQA_KV_CACHE=fp8\n", "GQA_KV_CACHE does not apply to ling3"),
     ("DECODE_LANES=2\n", "Ling supports one decode lane"),
     ("SPECULATOR=dspark\n", "SPECULATOR=dspark does not apply to ling3"),
+    ("SPECULATOR_DEPTH=4\n", "Ling SPECULATOR_DEPTH must be 1 to 3"),
     ("SPECULATOR=mtp\nSPECULATOR_DEPTH=4\n", "Ling SPECULATOR_DEPTH must be 1 to 3"),
     ("VISION=spark\n", "Ling has no bundled media execution owner"),
     ("EMBEDDING=host\n", "ling3 serves GPU token embeddings only"),
@@ -5693,14 +5770,21 @@ def test_spark_ring_profile_reaches_plan_and_both_roles(tmp_path, profile, value
         assert line.count("CUTEAFD_VERBS_HOST_RING_SLOT_BYTES=16777216") == int(bool(profile)), line
 
 
+def _qwen4_moe_fp8_config():
+    fixture = ROOT / "rust/crates/cuteafd-loader/tests/fixtures/qwen4_moe_fp8_first_expert.json"
+    return dict(_qwen4_moe_config(), quantization_config=json.loads(fixture.read_text())["quantization_config"])
+
+
 @pytest.mark.parametrize("family,serve,world", [("glm5", "serve-glm", 4), ("glm5_flash", "serve-glmf", 2),
-                                                 ("mimo_v2", "serve-mimo", 2), ("step5", "serve-step5", 3)])
+                                                 ("mimo_v2", "serve-mimo", 2), ("step5", "serve-step5", 3),
+                                                 ("qwen4_moe", "serve-qwen4", 2)])
 @pytest.mark.parametrize("depth,floor", [(None, None), ("2", "4097"), ("3", "16777216")])
 def test_spark_ring_profile_reaches_every_spark_role(tmp_path, family, serve, world, depth, floor):
     keys = ("CUTEAFD_VERBS_HOST_RING_DEPTH", "CUTEAFD_VERBS_HOST_RING_SLOT_BYTES")
     overrides = dict(zip(keys, (depth, floor))) if depth else {}
     result = _family_launch_result(
         tmp_path, {
+            "qwen4_moe": _qwen4_moe_fp8_config(),
             "glm5_flash": GLMF_CONFIG,
             "glm5": {"model_type": "glm_moe_dsa", "num_hidden_layers": 4, "first_k_dense_replace": 3},
             "mimo_v2": {"model_type": "mimo_v2_flash", "num_hidden_layers": 2, "moe_layer_freq": [0, 1]},
@@ -5714,6 +5798,10 @@ def test_spark_ring_profile_reaches_every_spark_role(tmp_path, family, serve, wo
     for marker, count in [("cuteafd plan", 1), (f"cuteafd {serve} ", 1), ("cuteafd expertd-native", world)]:
         lines = [line for line in result.stderr.splitlines() if marker in line]
         assert len(lines) == count, result.stderr
+        if marker == "cuteafd expertd-native":
+            assert {(_kv_flag(line, "--rank"), _kv_flag(line, "--world")) for line in lines} == {
+                (str(rank), str(world)) for rank in range(world)
+            }
         for line in lines:
             for key in keys:
                 assert line.count(key + "=") == int(bool(depth)), line
@@ -5754,11 +5842,15 @@ def test_spark_ring_profile_rejects_v41_before_early_dispatch(tmp_path, key):
     assert "cuteafd plan" not in result.stderr and "docker run -d" not in result.stderr
 
 
-def test_spark_ring_profile_rejects_unsupported_qwen_format(tmp_path):
-    result = _family_launch_result(tmp_path, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
+@pytest.mark.parametrize("method", [None, "awq"])
+def test_spark_ring_profile_rejects_unsupported_qwen_format(tmp_path, method):
+    config = _qwen4_moe_config()
+    if method:
+        config["quantization_config"] = {"quant_method": method}
+    result = _family_launch_result(tmp_path, config, "Qwen/Qwen4-35B-A3B-FP8",
         "PROFILE=transport-timing\n", extra_env={"CUTEAFD_VERBS_HOST_RING_DEPTH": "2"})
     assert result.returncode == 2, result.stderr
-    assert "require a Qwen4 MoE EXL3 or FITQ checkpoint" in result.stderr
+    assert "require a Qwen4 MoE FP8, EXL3 or FITQ checkpoint" in result.stderr
     assert "cuteafd plan" not in result.stderr and "docker run -d" not in result.stderr
 
 

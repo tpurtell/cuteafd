@@ -244,6 +244,7 @@ def _write_fitq2_snapshot(
     routed_codes: tuple[str, ...],
     core_code: str = "fq6",
     mtp_code: str | None = "fq6",
+    glmf_draft_codes: tuple[str, ...] = (),
     variant: str = "flash",
     nested_quant: dict | None = None,
     extra_config: dict | None = None,
@@ -375,9 +376,14 @@ def _write_fitq2_snapshot(
             ):
                 tname = f"model.language_model.layers.1.mlp.experts.{e}.{proj}.weight"
                 tensors[tname] = _fitq2_packed_record(tname, code, shape, 1, "expert", sign, shard=1)
-        if mtp_code is not None:
-            tname = "model.language_model.layers.2.mlp.experts.0.down_proj.weight"
-            tensors[tname] = _fitq2_packed_record(tname, mtp_code, [4096, 2048], 2, "expert", "L1.in.experts.k2048", shard=2)
+        if glmf_draft_codes:
+            config["text_config"]["num_nextn_predict_layers"] = 1
+        elif mtp_code is not None:
+            # Undeclared extra layer. It must not add a draft package.
+            glmf_draft_codes = (mtp_code,)
+        for e, code in enumerate(glmf_draft_codes):
+            name = f"model.language_model.layers.2.mlp.experts.{e}.down_proj.weight"
+            tensors[name] = _fitq2_packed_record(name, code, [4096, 2048], 2, "expert", "L1.in.experts.k2048", shard=2)
     else:
         raise ValueError(f"unexpected test family {family}")
 
@@ -556,6 +562,36 @@ def test_fitq2_nemochonk_flash_and_nano_native_scopes(tmp_path: Path) -> None:
         for bad_tp in bad_worlds:
             with pytest.raises(ValueError, match="even H128 world"):
                 wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": str(bad_tp)})
+
+
+def test_fitq2_glmf_nextn_is_an_independent_rtx_bank(tmp_path: Path) -> None:
+    wip = _load_module("wip_aot_scopes_glmf_nextn", SCRIPT)
+    registry = wip._load_fitq_aot_registry()
+    low = registry.FITQ_SLOT_TAGS[registry.FITQ_SLOT_CLASSES["L"]]
+    pair = ("fq2", "fq3")
+    triple = ("fq1p25", "fq1p75", "fq2")
+    for target, draft, target_tag, draft_tag in (
+        (pair, ("fq2p5", "fq3p5"), "fq2fq3", "q3k2p5q2k3p5"),
+        (pair, triple, "fq2fq3", low),
+        (triple, pair, low, "fq2fq3"),
+        (pair, ("fq3",), "fq2fq3", "fq2fq3"),
+    ):
+        snap = _write_fitq2_snapshot(
+            tmp_path / f"{target_tag}-{draft_tag}", family="glm5_flash",
+            routed_codes=target, glmf_draft_codes=draft,
+        )
+        package = f"glmf:exl3-k{target_tag}-fitq"
+        both = ";".join(sorted({package, f"glmf:exl3-k{draft_tag}-fitq"}))
+        for tp in (0, 4):
+            _, scopes = wip.config_scopes({"MODEL_ID": str(snap), "SPARK_COUNT": str(tp)})
+            assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == both
+            assert scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == (package if tp else "")
+
+    invalid = _write_fitq2_snapshot(
+        tmp_path / "invalid-draft", family="glm5_flash", routed_codes=pair, glmf_draft_codes=("fq99",),
+    )
+    with pytest.raises(ValueError, match="unsupported FITQ 2.0 routed expert code"):
+        wip.config_scopes({"MODEL_ID": str(invalid)})
 
 
 def test_fitq2_glm5_flash_fq2_fq3_and_fq2p5_fq3p5_native_scopes(tmp_path: Path) -> None:
@@ -871,7 +907,7 @@ def test_fitq2_fails_closed_on_malformed_ambiguous_missing_and_unsupported(tmp_p
         "no active backbone routed experts",
     )
 
-    # 5. Codes that no pair program decodes take the slot package of the smallest class that holds them (#1053).
+    # 5. Codes that no pair program decodes take the slot package of the smallest class that holds them (#1053, #1106).
     registry = wip._load_fitq_aot_registry()
     for label, codes, slot_class in (
         ("low-triple-1p5bpw", ("fq1p25", "fq1p75", "fq2"), "L"), ("low-pair-0p75bpw", ("fq0p5", "fq1"), "L"),
@@ -880,13 +916,26 @@ def test_fitq2_fails_closed_on_malformed_ambiguous_missing_and_unsupported(tmp_p
         ("wide-pair-2p5-4p5", ("fq2p5", "fq4p5"), "H"), ("fq5-triple", ("fq2", "fq3", "fq5"), "H"),
     ):
         tag = registry.FITQ_SLOT_TAGS[registry.FITQ_SLOT_CLASSES[slot_class]]
-        snap = _write_fitq2_snapshot(tmp_path / f"codes-{label}", family="qwen4_moe", routed_codes=codes, mtp_code=None)
-        values = {"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"}
-        assert f"qwen4moe:exl3-k{tag}-fitq" in str(wip.config_scopes(values)), label
+        for family, pkg_prefix in (("qwen4_moe", "qwen4moe"), ("glm5_flash", "glmf")):
+            snap = _write_fitq2_snapshot(tmp_path / f"{pkg_prefix}-codes-{label}", family=family, routed_codes=codes, mtp_code=None)
+            values = {"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"}
+            assert f"{pkg_prefix}:exl3-k{tag}-fitq" in str(wip.config_scopes(values)), (family, label)
+    # GLM Flash slot packages also scope even Spark worlds (1, 2, 4, 8) and reject uneven worlds (e.g. 3).
+    glmf_slot_snap = _write_fitq2_snapshot(
+        tmp_path / "glmf-slot-sparks", family="glm5_flash", routed_codes=("fq1p25", "fq1p75", "fq2", "fq3"), mtp_code=None
+    )
+    tag_m = registry.FITQ_SLOT_TAGS[registry.FITQ_SLOT_CLASSES["M"]]
+    for sparks in (1, 2, 4, 8):
+        result = wip.config_scopes({"MODEL_ID": str(glmf_slot_snap), "RTX_GPUS": "1", "SPARK_COUNT": str(sparks)})
+        assert f"glmf:exl3-k{tag_m}-fitq" in str(result), sparks
+        assert f"glmf:fitq={sparks}" in str(result), sparks
+    with pytest.raises(ValueError, match="even H128 world"):
+        wip.config_scopes({"MODEL_ID": str(glmf_slot_snap), "RTX_GPUS": "1", "SPARK_COUNT": "3"})
     for label, family, codes, pattern in (
-        ("glmf-triple", "glm5_flash", ("fq2", "fq2p5", "fq3"), "no exported FITQ 2.0 routed AOT package.*glm5_flash"),
         ("five-codes", "qwen4_moe", ("fq1", "fq1p25", "fq1p5", "fq1p75", "fq2"), "more than 4 routed codes in .*layers.0"),
+        ("glmf-five-codes", "glm5_flash", ("fq1", "fq1p25", "fq1p5", "fq1p75", "fq2"), "more than 4 routed codes in .*layers.1"),
         ("dense-only-fq5p5", "qwen4_moe", ("fq5p5",), "unsupported FITQ 2.0 routed expert code"),
+        ("glmf-dense-only-fq5p5", "glm5_flash", ("fq5p5",), "unsupported FITQ 2.0 routed expert code"),
         ("unknown-code", "qwen4_moe", ("fq99",), "unsupported FITQ 2.0 routed expert code"),
     ):
         snap = _write_fitq2_snapshot(tmp_path / f"codes-{label}", family=family, routed_codes=codes, mtp_code=None)

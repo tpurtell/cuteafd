@@ -81,7 +81,7 @@ impl<'a> Producer<'a> {
         capacity: usize,
         cap: &str,
     ) -> Result<Self> {
-        let name = format!("glmf_index_producer_{cap}");
+        let name = format!("glmf_stage_nextn_index_{cap}");
         let program = device.run(|| {
             programs.program(
                 &name,
@@ -111,6 +111,7 @@ impl<'a> Producer<'a> {
             spec.capacity_rows as usize >= rows
                 && spec.scalar_kinds == [b'i']
                 && g["max_rows"] == spec.capacity_rows
+                && g["compensated_wk"] == true
                 && g["hidden"] == cfg.hidden
                 && g["index_heads"] == heads
                 && g["kpool"] == cfg.index_kpool
