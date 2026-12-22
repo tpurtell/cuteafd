@@ -15,14 +15,16 @@
 use super::{
     backend::{DraftState, Glimmer, Media},
     engine::{view, Engine, Kv, Rank},
+    live_rows,
     prefix::Placement,
+    programs::AttentionProgramFilter,
     serve::resolve_kv,
     startup::FitqProgramFilter,
     weights::{ExactProjections, Weights},
 };
 use crate::shared::{
     bms_seal::{commit_seals, seal_commits},
-    decode_graph::{self, device::Cycle},
+    decode_graph::{self, device::Cycle, DecodeGraphBuckets, DecodeGraphState, LiveDecodeRequirements},
     golden_kv,
     golden_scores::{read_u32_bin, score_window_direct_tail, ReferenceRows, RowMetrics},
     memory::{
@@ -50,7 +52,10 @@ use cuteafd_loader_muse_glimmer::{
     },
     plan::admission,
 };
-use cuteafd_loader_placement::{placement::graph_reserve, plan::fitq_prefill};
+use cuteafd_loader_placement::{
+    placement::graph_reserve,
+    plan::{fitq_decode, fitq_prefill},
+};
 use cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -152,6 +157,9 @@ pub struct GoldenArgs {
     /// `cuteafd bench` fidelity scoring to qualify INT8 prefill).
     #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "exact")]
     pub fitq_prefill: fitq_prefill::Request,
+    /// Dense FITQ2-K6 decode activation precision (`exact` default, `int8`, or `core:int8`).
+    #[arg(long = "exl3-decode", env = "CUTEAFD_EXL3_DECODE", default_value = "exact")]
+    pub fitq_decode: fitq_decode::Request,
     /// Token input file: LE u32 `.bin`, JSON array `[u32, ...]`, or JSON object with
     /// `"tokens"` / `"pilot_input_ids"`.
     #[arg(long, conflicts_with = "golden")]
@@ -194,6 +202,9 @@ pub struct GoldenArgs {
     /// Refuses `CUTEAFD_GPU_GRAPH_RESERVE=0` and asserts real graph residency and launch telemetry.
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     pub check_decode_graphs: bool,
+    /// Decode-graph bucket mode (`auto`, `on`, or `off`) when `--check-decode-graphs true`.
+    #[arg(long, value_enum, default_value_t = DecodeGraphBuckets::Auto)]
+    pub decode_graph_buckets: DecodeGraphBuckets,
     /// Also verify 2-sequence `prefill_packed` units (automatically enabled by `--route packed` or
     /// `--route all`).
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
@@ -279,6 +290,11 @@ impl GoldenArgs {
             (1..=MAX_PREFILL_ROWS).contains(&prefill),
             "muse-glimmer-golden --prefill-rows ({prefill}) must be in 1..={MAX_PREFILL_ROWS}"
         );
+        admission::resolve_buckets(
+            self.decode_graph_buckets.into(),
+            self.check_decode_graphs,
+            width as u32,
+        )?;
         if self.packed_peer_tokens.is_some() {
             ensure!(
                 self.runs_packed() && self.check_kv,
@@ -579,9 +595,32 @@ fn resolved_batch_widths(
     Ok(out)
 }
 
+fn default_graph_reserve_bytes(
+    world: usize,
+    layers: usize,
+    bucketed: bool,
+    decode_rows: usize,
+    is_fitq: bool,
+) -> Result<u64> {
+    let admitted = admission::graph_policy(
+        world,
+        0,
+        layers,
+        true,
+        bucketed,
+        decode_rows,
+        is_fitq,
+        96 << 30,
+    )?
+    .0
+    .bytes;
+    Ok(admitted.max(DEFAULT_GRAPH_RESERVE_BYTES))
+}
+
 fn resolve_graph_policies_from(
     world: usize,
     check_decode_graphs: bool,
+    default_reserve_bytes: u64,
     reserve_text: Option<&str>,
     extra_text: Option<&str>,
     cap_text: Option<&str>,
@@ -594,7 +633,7 @@ fn resolve_graph_policies_from(
                     extra_text,
                     cap_text,
                     rank,
-                    DEFAULT_GRAPH_RESERVE_BYTES,
+                    default_reserve_bytes,
                 )?)
             } else {
                 Ok(graph_reserve::disabled(rank))
@@ -614,17 +653,24 @@ fn resolve_graph_policies_from(
 
 fn current_graph_policies(
     world: usize,
+    layers: usize,
     check_decode_graphs: bool,
+    bucketed: bool,
+    decode_rows: usize,
+    is_fitq: bool,
 ) -> Result<Vec<graph_reserve::Resolved>> {
     if !check_decode_graphs {
-        return resolve_graph_policies_from(world, false, None, None, None);
+        return resolve_graph_policies_from(world, false, 0, None, None, None);
     }
+    let default_reserve =
+        default_graph_reserve_bytes(world, layers, bucketed, decode_rows, is_fitq)?;
     let reserve = graph_reserve::read_env("GPU_GRAPH_RESERVE")?;
     let extra = graph_reserve::read_env("GPU_GRAPH_RESERVE_EXTRA")?;
     let cap = graph_reserve::read_env("GPU_GRAPH_RESERVE_EXTRA_CAP")?;
     resolve_graph_policies_from(
         world,
         true,
+        default_reserve,
         reserve.as_deref(),
         extra.as_deref(),
         cap.as_deref(),
@@ -634,10 +680,11 @@ fn current_graph_policies(
 /// Accurate labels for decode-graph arms:
 /// - When `Engine::prewarm(true)` already captured and proved residency, every width runs as a
 ///   genuine `decode_graph_replay`.
-/// - When `GRAPH_PREWARM=off` deferred capture, only the first width runs `decode_graph_capture`
-///   followed by `decode_graph_replay`; all subsequent widths run `decode_graph_replay`.
-fn graph_arm_labels(prewarmed: bool, width_index: usize) -> &'static [&'static str] {
-    if prewarmed || width_index > 0 {
+/// - When `GRAPH_PREWARM=off` deferred capture, any width that touches an unseen decode-graph
+///   bucket runs `decode_graph_capture` followed by `decode_graph_replay`; widths whose bucket(s)
+///   are already resident run `decode_graph_replay`.
+fn graph_arm_labels(prewarmed: bool, introduces_unseen_bucket: bool) -> &'static [&'static str] {
+    if prewarmed || !introduces_unseen_bucket {
         &["decode_graph_replay"]
     } else {
         &["decode_graph_capture", "decode_graph_replay"]
@@ -666,9 +713,11 @@ fn plan_compare_arms(
     prefill_rows: usize,
     check_decode_graphs: bool,
     prewarmed: bool,
+    bucketed: bool,
 ) -> Vec<CompareArm> {
     let mut arms = Vec::new();
-    for (width_idx, &n) in batch_widths.iter().enumerate() {
+    let mut seen_buckets = BTreeSet::new();
+    for &n in batch_widths {
         if route.includes_prefill() {
             arms.push(CompareArm {
                 route_name: if n > decode_width {
@@ -688,7 +737,14 @@ fn plan_compare_arms(
             });
         }
         if check_decode_graphs {
-            for &label in graph_arm_labels(prewarmed, width_idx) {
+            let main_bucket = live_rows::bucket_rows(n.min(compare_rows), decode_width, bucketed);
+            let mut unseen = seen_buckets.insert(main_bucket);
+            let tail = compare_rows % n;
+            if tail > 0 {
+                let tail_bucket = live_rows::bucket_rows(tail, decode_width, bucketed);
+                unseen |= seen_buckets.insert(tail_bucket);
+            }
+            for &label in graph_arm_labels(prewarmed, unseen) {
                 arms.push(CompareArm {
                     route_name: label,
                     mode: ExecMode::DecodeGraph,
@@ -744,7 +800,11 @@ fn packed_inputs(
     let start = args.prefix_len;
     let end = tokens.len();
     let Some(path) = &args.packed_peer_tokens else {
-        return Ok((plan_packed_prefill(start, end, args.prefill_rows)?, None));
+        let bms = args.kv_formats()?.full.bms_layout().is_some();
+        return Ok((
+            plan_packed_prefill_for_kv(start, end, args.prefill_rows, bms)?,
+            None,
+        ));
     };
     let mut peer = parse_tokens_file(path, cfg.vocab_size)?;
     if let Some(limit) = args.max_tokens {
@@ -779,10 +839,20 @@ fn packed_inputs(
 /// head gathers, `sliding_strips` when total packed rows exceed `decode_width`, and up to the
 /// full `prefill_rows` (4096) unit. Both members terminate at positions `>= prefix_len` so both
 /// terminal logits can be checked directly against cold `N=1` `n1_row_hashes`.
+#[cfg(test)]
 fn plan_packed_prefill(
     prefix_len: usize,
     total_tokens: usize,
     prefill_rows: usize,
+) -> Result<PackedPrefillPlan> {
+    plan_packed_prefill_for_kv(prefix_len, total_tokens, prefill_rows, false)
+}
+
+fn plan_packed_prefill_for_kv(
+    prefix_len: usize,
+    total_tokens: usize,
+    prefill_rows: usize,
+    bms: bool,
 ) -> Result<PackedPrefillPlan> {
     let compare_rows = total_tokens
         .checked_sub(prefix_len)
@@ -799,8 +869,16 @@ fn plan_packed_prefill(
     } else {
         prefix_len
     };
-    let rem_a = total_tokens - start_a;
-    let rem_b = total_tokens - start_b;
+    let page_rows = PAGE_ROWS as usize;
+    let bms_cap = |start: usize, rem: usize| -> usize {
+        if bms && !start.is_multiple_of(page_rows) {
+            rem.min(page_rows - (start % page_rows))
+        } else {
+            rem
+        }
+    };
+    let rem_a = bms_cap(start_a, total_tokens - start_a);
+    let rem_b = bms_cap(start_b, total_tokens - start_b);
     let reserve_a = if rem_b >= prefill_rows {
         (prefill_rows / 4).max(1).min(rem_a)
     } else {
@@ -1107,6 +1185,7 @@ pub struct CheckHeadersSummary {
     pub decode_rows: usize,
     pub prefill_rows: usize,
     pub fitq_prefill: fitq_prefill::Policy,
+    pub fitq_decode: fitq_decode::Policy,
     pub full_kv: String,
     pub swa_kv: String,
     pub full_record_bytes: u64,
@@ -1121,7 +1200,6 @@ pub struct CheckHeadersSummary {
 pub fn check_headers(args: &GoldenArgs) -> Result<CheckHeadersSummary> {
     let (devices, width, prefill, formats) = args.validate_common()?;
     let world = devices.len();
-    let _ = current_graph_policies(world, args.check_decode_graphs)?;
     let view = args
         .attention
         .selected_view
@@ -1132,11 +1210,24 @@ pub fn check_headers(args: &GoldenArgs) -> Result<CheckHeadersSummary> {
     let checkpoint = Checkpoint::open(&args.snapshot)?;
     let fitq_prefill =
         admission::fitq_prefill_policy(&checkpoint.source, args.fitq_prefill, width as u32)?;
+    let fitq_decode =
+        admission::fitq_decode_policy(&checkpoint.source, args.fitq_decode, width as u32)?;
     let cfg = &checkpoint.config;
     let layouts = (0..world)
         .map(|rank| checkpoint.weights(rank, world))
         .collect::<Result<Vec<_>>>()?;
     let is_fitq = !layouts[0].dense.is_empty();
+    let bucketed_default = matches!(args.decode_graph_buckets, DecodeGraphBuckets::On)
+        || (matches!(args.decode_graph_buckets, DecodeGraphBuckets::Auto)
+            && live_rows::QUALIFIED);
+    let _ = current_graph_policies(
+        world,
+        cfg.num_hidden_layers,
+        args.check_decode_graphs,
+        bucketed_default,
+        width,
+        is_fitq,
+    )?;
     let kv = KvLayout::new(cfg, world, formats, width as u64)?;
     let tokens_checked = if args.tokens.is_some() || args.golden.is_some() {
         let loaded = load_input(args, cfg)?;
@@ -1185,6 +1276,7 @@ pub fn check_headers(args: &GoldenArgs) -> Result<CheckHeadersSummary> {
         decode_rows: width,
         prefill_rows: prefill,
         fitq_prefill,
+        fitq_decode,
         full_kv: formats.full.label().to_owned(),
         swa_kv: formats.sliding.label().to_owned(),
         full_record_bytes: kv.record_bytes,
@@ -1197,7 +1289,7 @@ pub fn check_headers(args: &GoldenArgs) -> Result<CheckHeadersSummary> {
     };
     println!("golden planned kv_records {}", summary.planned_kv_records);
     println!(
-        "muse-glimmer-golden check-headers OK: format={} gpus={} layers={} (full={} swa={}) decode_rows={} prefill_rows={} exl3_prefill={} gqa_kv={} ({}B/rec, {}B/page) swa_kv={} ({}B/rec, ring={}) arena_bytes={:?}",
+        "muse-glimmer-golden check-headers OK: format={} gpus={} layers={} (full={} swa={}) decode_rows={} prefill_rows={} exl3_prefill={} exl3_decode={} gqa_kv={} ({}B/rec, {}B/page) swa_kv={} ({}B/rec, ring={}) arena_bytes={:?}",
         summary.checkpoint_format,
         summary.gpus,
         summary.layers,
@@ -1206,6 +1298,7 @@ pub fn check_headers(args: &GoldenArgs) -> Result<CheckHeadersSummary> {
         summary.decode_rows,
         summary.prefill_rows,
         summary.fitq_prefill,
+        summary.fitq_decode,
         summary.full_kv,
         summary.full_record_bytes,
         summary.page_bytes,
@@ -1525,7 +1618,6 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
     }
     let (ids, width, prefill, formats) = args.validate_common()?;
     let world = ids.len();
-    let policies = current_graph_policies(world, args.check_decode_graphs)?;
     let native_lib = args
         .native_lib
         .as_ref()
@@ -1540,10 +1632,22 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
     crate::cli::publish_core_view(&view);
 
     let checkpoint = Checkpoint::open(&args.snapshot)?;
-    let fitq_prefill =
-        admission::fitq_prefill_policy(&checkpoint.source, args.fitq_prefill, width as u32)?;
-    validate_fitq_prefill_for_run(fitq_prefill, &args)?;
+    let is_fitq = checkpoint
+        .source
+        .view
+        .as_ref()
+        .is_some_and(|v| v.fitq2().is_some());
     let cfg = Rc::new(checkpoint.config.clone());
+    let policies = current_graph_policies(
+        world,
+        cfg.num_hidden_layers,
+        args.check_decode_graphs,
+        matches!(args.decode_graph_buckets, DecodeGraphBuckets::On)
+            || (matches!(args.decode_graph_buckets, DecodeGraphBuckets::Auto)
+                && live_rows::QUALIFIED),
+        width,
+        is_fitq,
+    )?;
     let loaded = load_input(&args, &cfg)?;
     let tokens = &loaded.tokens;
     let total_tokens = tokens.len();
@@ -1565,9 +1669,9 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         args.max_batch_width(width),
         args.needs_batch_widths(),
     )?;
+    let kv_layout = KvLayout::new(&cfg, world, formats, width as u64)?;
     let (packed_plan, peer) = if args.runs_packed() {
-        let kv = KvLayout::new(&cfg, world, formats, width as u64)?;
-        let (plan, peer) = packed_inputs(&args, &cfg, tokens, kv.ring.rows as usize)?;
+        let (plan, peer) = packed_inputs(&args, &cfg, tokens, kv_layout.ring.rows as usize)?;
         (Some(plan), peer)
     } else {
         (None, None)
@@ -1575,7 +1679,8 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
     let layouts = (0..world)
         .map(|rank| checkpoint.weights(rank, world))
         .collect::<Result<Vec<_>>>()?;
-    let manifest_json = if layouts.iter().any(|l| !l.dense.is_empty()) {
+    let has_dense = layouts.iter().any(|l| !l.dense.is_empty());
+    let manifest_json = if has_dense {
         let raw = std::fs::read_to_string(&args.manifest)
             .with_context(|| format!("reading program manifest {}", args.manifest.display()))?;
         Some(
@@ -1585,6 +1690,23 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
     } else {
         None
     };
+    let fitq_dense = has_dense.then_some(layouts[0].dense.as_slice());
+    let fitq_prefill = admission::fitq_prefill_policy_with_manifest(
+        &checkpoint.source,
+        args.fitq_prefill,
+        width as u32,
+        fitq_dense,
+        manifest_json.as_ref(),
+        width.max(prefill),
+    )?;
+    validate_fitq_prefill_for_run(fitq_prefill, &args)?;
+    let fitq_decode = admission::fitq_decode_policy_with_manifest(
+        &checkpoint.source,
+        args.fitq_decode,
+        width as u32,
+        fitq_dense,
+        manifest_json.as_ref(),
+    )?;
     let dense_scratch = layouts
         .iter()
         .map(|l| {
@@ -1593,6 +1715,7 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
                 width,
                 width.max(prefill),
                 fitq_prefill,
+                fitq_decode,
                 manifest_json.as_ref(),
             )
         })
@@ -1611,14 +1734,22 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    let attn_filter = AttentionProgramFilter::for_rank(
+        world,
+        formats,
+        kv_layout.ring.rows,
+        args.check_decode_graphs && args.decode_graph_buckets != DecodeGraphBuckets::Off,
+    )?;
     let mut projections = Vec::with_capacity(world);
     for (rank, d) in devices.iter().enumerate() {
         let proj = d.run(|| {
+            programs[rank].load_matching(|s| attn_filter.matches(s))?;
             if !layouts[rank].dense.is_empty() {
                 let filter = FitqProgramFilter::for_rank(
                     &layouts[rank].dense,
                     world == 2,
                     fitq_prefill.dense(),
+                    fitq_decode.is_int8(),
                 );
                 programs[rank].load_matching(|s| filter.matches(s))?;
             }
@@ -1655,7 +1786,12 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
 
+    let live_buckets = (args.check_decode_graphs
+        && args.decode_graph_buckets != DecodeGraphBuckets::Off)
+        .then(|| admission::decode_graph_rungs(width, true));
     let mut ranks = Vec::with_capacity(world);
+    let mut bf16_edges = Vec::new();
+    let mut dense_edges = Vec::new();
     for (rank, &device) in devices.iter().enumerate() {
         let weights = device.run(|| {
             Weights::mount(
@@ -1670,6 +1806,8 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
                 width,
                 width.max(prefill),
                 fitq_prefill,
+                fitq_decode,
+                live_buckets.as_deref(),
                 dense_scratch[rank].as_ref(),
             )
         })?;
@@ -1679,15 +1817,40 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
             cfg.clone(),
             Rc::new(kv),
             Rc::new(weights),
+            &programs[rank],
             rank,
             world,
             context,
             policies[rank].bytes,
             prefill,
         )?;
+        let (rank_bf16, rank_dense) = r.route_thresholds(width)?;
+        bf16_edges.extend(rank_bf16);
+        dense_edges.extend(rank_dense);
         decode_graph::device::set_reserve_policy(device.id, policies[rank])?;
         ranks.push(r);
     }
+    bf16_edges.sort_unstable();
+    bf16_edges.dedup();
+    dense_edges.sort_unstable();
+    dense_edges.dedup();
+    let thresholds = live_rows::thresholds(&bf16_edges, &dense_edges);
+    let mut missing_live: Vec<String> = ranks
+        .iter()
+        .flat_map(|r| r.missing_live_programs())
+        .collect();
+    missing_live.sort();
+    missing_live.dedup();
+    let graph_state =
+        DecodeGraphState::effective(args.check_decode_graphs, policies.iter().copied());
+    let bucketed = live_rows::resolve(
+        args.decode_graph_buckets,
+        live_rows::QUALIFIED,
+        graph_state,
+        width,
+        || LiveDecodeRequirements::checked(missing_live, Vec::new()),
+        &thresholds,
+    )?;
 
     // Clone handles before moving `ranks` into `Engine` / `Glimmer`, and drop them inside a
     // nested block before `backend` drops so `Rank`'s stream-first drop order is preserved.
@@ -1696,13 +1859,13 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         .map(|r| (r.stream.clone(), r.kv.clone()))
         .collect();
     lib.cuda_set_device(ids[0])?;
-    let mut engine = Engine::new(ranks)?;
+    let mut engine = Engine::new(ranks, bucketed)?;
     engine.prewarm(args.check_decode_graphs)?;
     let graphs_prewarmed = args.check_decode_graphs && decode_graph::prewarm_enabled();
     if graphs_prewarmed {
         let resident_keys = engine.require_decode_graphs_resident()?;
         println!(
-            "muse-glimmer-golden decode graphs prewarmed and resident on {world} rank(s) ({resident_keys} key(s)/rank)"
+            "muse-glimmer-golden decode graphs prewarmed and resident on {world} rank(s) ({resident_keys} key(s)/rank, bucketed={bucketed})"
         );
     }
     let marks = if args.prefix_check_at.is_some() { 2 } else { 0 };
@@ -1838,7 +2001,7 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         }
         let n1_digest = format!("{:x}", n1_overall.finalize());
         println!(
-            "muse-glimmer-golden logits digest={n1_digest} rows={compare_rows} prefix={} total={} vocab={vocab} gpus={world} decode_rows={width} prefill_rows={prefill} exl3_prefill={fitq_prefill} gqa_kv={} swa_kv={}",
+            "muse-glimmer-golden logits digest={n1_digest} rows={compare_rows} prefix={} total={} vocab={vocab} gpus={world} decode_rows={width} prefill_rows={prefill} exl3_prefill={fitq_prefill} exl3_decode={fitq_decode} gqa_kv={} swa_kv={}",
             args.prefix_len,
             total_tokens,
             formats.full.label(),
@@ -1853,6 +2016,7 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
             prefill,
             args.check_decode_graphs,
             graphs_prewarmed,
+            bucketed,
         );
         let mut arms_summary = Vec::new();
         if !compare_arms.is_empty() {
@@ -1925,16 +2089,28 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
                 )?;
                 let graph_deltas = if let Some(before) = before_graphs {
                     backend.finish_and_observe()?;
-                    let resident_keys = backend.require_decode_graphs_resident()?;
+                    let keys_per_step = backend.keys_per_step();
+                    let main_bucket = backend.verify_bucket_rows(n.min(compare_rows), false);
+                    backend.require_decode_graph_bucket_resident(main_bucket)?;
+                    let tail = compare_rows % n;
+                    if tail > 0 {
+                        let tail_bucket = backend.verify_bucket_rows(tail, false);
+                        if tail_bucket != main_bucket {
+                            backend.require_decode_graph_bucket_resident(tail_bucket)?;
+                        }
+                    }
+                    if graphs_prewarmed {
+                        backend.require_decode_graphs_resident()?;
+                    }
                     let after = snapshot_decode_counters(&ids);
                     let deltas = verify_graph_arm_deltas(
                         route_name,
                         &before,
                         &after,
                         steps,
-                        resident_keys,
+                        keys_per_step,
                     )?;
-                    Some((resident_keys, deltas))
+                    Some((keys_per_step, deltas))
                 } else {
                     None
                 };
@@ -2504,6 +2680,7 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
             "decode_rows": width,
             "prefill_rows": prefill,
             "exl3_prefill": fitq_prefill.to_string(),
+            "exl3_decode": fitq_decode.to_string(),
             "route": args.route.label(),
             "gqa_kv_cache": formats.full.label(),
             "swa_kv_cache": formats.sliding.label(),
@@ -2570,6 +2747,7 @@ mod tests {
         assert_eq!(defaults.route, CompareRoute::Both);
         assert!(defaults.check_kv);
         assert!(!defaults.check_decode_graphs);
+        assert_eq!(defaults.decode_graph_buckets, DecodeGraphBuckets::Auto);
         assert!(!defaults.check_packed_prefill);
         assert_eq!(defaults.prefix_len, 0);
 
@@ -2602,6 +2780,8 @@ mod tests {
             "true",
             "--check-decode-graphs",
             "true",
+            "--decode-graph-buckets",
+            "on",
             "--check-packed-prefill",
             "true",
             "--prefix-check-at",
@@ -2626,6 +2806,7 @@ mod tests {
         assert_eq!(full.route, CompareRoute::All);
         assert_eq!(full.prefix_len, 2040);
         assert!(full.check_decode_graphs);
+        assert_eq!(full.decode_graph_buckets, DecodeGraphBuckets::On);
         assert!(full.check_packed_prefill);
         assert_eq!(full.prefix_check_at, Some(2112));
         assert!(full.nll);
@@ -2701,39 +2882,88 @@ mod tests {
 
         let bad_max = parse(&["--snapshot", "/s", "--max-tokens", "1"])?;
         assert!(bad_max.validate_common().is_err());
+
+        // --decode-graph-buckets on requires --check-decode-graphs true.
+        let buckets_without_graphs =
+            parse(&["--snapshot", "/s", "--decode-graph-buckets", "on"])?;
+        assert!(buckets_without_graphs.validate_common().is_err());
+        let buckets_with_graphs = parse(&[
+            "--snapshot",
+            "/s",
+            "--check-decode-graphs",
+            "true",
+            "--decode-graph-buckets",
+            "on",
+        ])?;
+        assert!(buckets_with_graphs.validate_common().is_ok());
         Ok(())
     }
 
     #[test]
     fn graph_reserve_policy_refuses_zero_when_checking_decode_graphs() -> Result<()> {
-        // Default reserve when --check-decode-graphs is on must be positive on every rank.
-        let tp1_default = resolve_graph_policies_from(1, true, None, None, None)?;
+        // Default reserve when --check-decode-graphs is on must be positive on every rank,
+        // and TP2 bucketed expands the default reserve to cover all 728/936 body sections.
+        let tp1_default =
+            resolve_graph_policies_from(1, true, DEFAULT_GRAPH_RESERVE_BYTES, None, None, None)?;
         assert_eq!(tp1_default.len(), 1);
         assert_eq!(tp1_default[0].bytes, DEFAULT_GRAPH_RESERVE_BYTES);
+        assert_eq!(default_graph_reserve_bytes(1, 52, true, 64, false)?, 114 << 20);
+        assert_eq!(default_graph_reserve_bytes(1, 52, true, 128, false)?, 128 << 20);
+        assert_eq!(default_graph_reserve_bytes(1, 52, true, 64, true)?, 158 << 20);
+        assert_eq!(default_graph_reserve_bytes(1, 52, true, 128, true)?, 204 << 20);
+        let tp2_bucketed_default = default_graph_reserve_bytes(2, 52, true, 64, false)?;
+        assert_eq!(
+            tp2_bucketed_default,
+            104 << 20,
+            "expected TP2 BF16 bucketed reserve == 104 MiB, got {tp2_bucketed_default}"
+        );
+        assert_eq!(default_graph_reserve_bytes(2, 52, true, 64, true)?, 158 << 20);
+        assert_eq!(default_graph_reserve_bytes(2, 52, true, 128, true)?, 204 << 20);
 
         // GPU_GRAPH_RESERVE=0 is refused when --check-decode-graphs is enabled (I1).
-        let err = resolve_graph_policies_from(1, true, Some("0"), None, None).unwrap_err();
+        let err = resolve_graph_policies_from(
+            1,
+            true,
+            DEFAULT_GRAPH_RESERVE_BYTES,
+            Some("0"),
+            None,
+            None,
+        )
+        .unwrap_err();
         assert!(
             err.to_string().contains("GPU_GRAPH_RESERVE"),
             "unexpected error: {err}"
         );
 
         // Partial zero on TP2 rank 1 must also be refused.
-        let err_tp2 =
-            resolve_graph_policies_from(2, true, Some("gpu0=16MiB,gpu1=0"), None, None).unwrap_err();
+        let err_tp2 = resolve_graph_policies_from(
+            2,
+            true,
+            tp2_bucketed_default,
+            Some("gpu0=16MiB,gpu1=0"),
+            None,
+            None,
+        )
+        .unwrap_err();
         assert!(
             err_tp2.to_string().contains("rank 1"),
             "unexpected error: {err_tp2}"
         );
 
         // Explicit positive reserves on both TP2 ranks succeed.
-        let tp2_ok =
-            resolve_graph_policies_from(2, true, Some("gpu0=16MiB,gpu1=32MiB"), None, None)?;
+        let tp2_ok = resolve_graph_policies_from(
+            2,
+            true,
+            tp2_bucketed_default,
+            Some("gpu0=16MiB,gpu1=32MiB"),
+            None,
+            None,
+        )?;
         assert_eq!(tp2_ok[0].bytes, 16 << 20);
         assert_eq!(tp2_ok[1].bytes, 32 << 20);
 
         // When --check-decode-graphs is disabled, zero reserve is accepted (disabled policy).
-        let disabled = resolve_graph_policies_from(2, false, Some("0"), None, None)?;
+        let disabled = resolve_graph_policies_from(2, false, 0, Some("0"), None, None)?;
         assert_eq!(disabled.len(), 2);
         assert!(disabled.iter().all(|p| p.bytes == 0));
         Ok(())
@@ -2741,15 +2971,44 @@ mod tests {
 
     #[test]
     fn graph_arm_labels_and_telemetry_reject_vacuous_eager_fallback() -> Result<()> {
-        // N1: prewarmed runs replay on every width; non-prewarmed runs capture only on width 0.
-        assert_eq!(graph_arm_labels(true, 0), &["decode_graph_replay"]);
-        assert_eq!(graph_arm_labels(true, 1), &["decode_graph_replay"]);
+        // N1: prewarmed runs replay on every width; non-prewarmed runs capture whenever a
+        // width introduces an unseen bucket and replay otherwise.
+        assert_eq!(graph_arm_labels(true, true), &["decode_graph_replay"]);
+        assert_eq!(graph_arm_labels(true, false), &["decode_graph_replay"]);
         assert_eq!(
-            graph_arm_labels(false, 0),
+            graph_arm_labels(false, true),
             &["decode_graph_capture", "decode_graph_replay"]
         );
-        assert_eq!(graph_arm_labels(false, 1), &["decode_graph_replay"]);
-        assert_eq!(graph_arm_labels(false, 2), &["decode_graph_replay"]);
+        assert_eq!(graph_arm_labels(false, false), &["decode_graph_replay"]);
+
+        // Bucketed non-prewarmed arms capture once per newly introduced bucket rung.
+        let bucketed_arms = plan_compare_arms(
+            CompareRoute::Decode,
+            &[4, 17, 18],
+            64,
+            64,
+            4096,
+            true,
+            false,
+            true,
+        );
+        let graph_only: Vec<(&str, usize)> = bucketed_arms
+            .iter()
+            .filter(|a| matches!(a.mode, ExecMode::DecodeGraph))
+            .map(|a| (a.route_name, a.width))
+            .collect();
+        // width=4 -> bucket 4 (new); width=17 -> buckets 32 & 16 (tail 13 -> 16, new);
+        // width=18 -> buckets 32 & 16 (tail 10 -> 16, already resident!).
+        assert_eq!(
+            graph_only,
+            vec![
+                ("decode_graph_capture", 4),
+                ("decode_graph_replay", 4),
+                ("decode_graph_capture", 17),
+                ("decode_graph_replay", 17),
+                ("decode_graph_replay", 18),
+            ]
+        );
 
         let before = [
             DecodeGraphCounters {
@@ -2765,38 +3024,38 @@ mod tests {
                 launches: 0,
             },
         ];
-        // Replay arm with real launches + hits on both TP2 ranks passes.
+        // Replay arm with real launches + hits on both TP2 ranks passes (104 body sections/step).
         let after_ok = [
             DecodeGraphCounters {
                 device: 0,
                 captures: 0,
-                hits: 210,
-                launches: 210,
+                hits: 208,
+                launches: 208,
             },
             DecodeGraphCounters {
                 device: 1,
                 captures: 0,
-                hits: 210,
-                launches: 210,
+                hits: 208,
+                launches: 208,
             },
         ];
-        let deltas = verify_graph_arm_deltas("decode_graph_replay", &before, &after_ok, 2, 105)?;
-        assert_eq!(deltas[0].hits, 210);
-        assert_eq!(deltas[1].launches, 210);
+        let deltas = verify_graph_arm_deltas("decode_graph_replay", &before, &after_ok, 2, 104)?;
+        assert_eq!(deltas[0].hits, 208);
+        assert_eq!(deltas[1].launches, 208);
 
         // Silent eager fallback (0 launches or missing rank 1 hits) must fail loudly.
-        assert!(verify_graph_arm_deltas("decode_graph_replay", &before, &before, 2, 105).is_err());
+        assert!(verify_graph_arm_deltas("decode_graph_replay", &before, &before, 2, 104).is_err());
         let partial_eager = [
             after_ok[0],
             DecodeGraphCounters {
                 device: 1,
                 captures: 0,
-                hits: 105,
-                launches: 105,
+                hits: 104,
+                launches: 104,
             },
         ];
         assert!(
-            verify_graph_arm_deltas("decode_graph_replay", &before, &partial_eager, 2, 105)
+            verify_graph_arm_deltas("decode_graph_replay", &before, &partial_eager, 2, 104)
                 .is_err()
         );
 
@@ -2899,7 +3158,7 @@ mod tests {
     #[test]
     fn compare_arm_and_packed_prefill_plans_cover_wide_4096_units() -> Result<()> {
         // Automatic wide prefill_unit covers rows > decode_width up to 4096.
-        let arms = plan_compare_arms(CompareRoute::Both, &[17, 64], 4096, 64, 4096, true, true);
+        let arms = plan_compare_arms(CompareRoute::Both, &[17, 64], 4096, 64, 4096, true, true, false);
         let summary: Vec<(&str, usize)> = arms.iter().map(|a| (a.route_name, a.width)).collect();
         assert_eq!(
             summary,
@@ -2915,8 +3174,16 @@ mod tests {
         );
 
         // Explicit wide prefill widths in --route prefill do not add a duplicate prefill_unit.
-        let explicit =
-            plan_compare_arms(CompareRoute::Prefill, &[256, 4096], 4096, 64, 4096, false, false);
+        let explicit = plan_compare_arms(
+            CompareRoute::Prefill,
+            &[256, 4096],
+            4096,
+            64,
+            4096,
+            false,
+            false,
+            false,
+        );
         assert_eq!(
             explicit.iter().map(|a| (a.route_name, a.width)).collect::<Vec<_>>(),
             vec![("prefill_unit", 256), ("prefill_unit", 4096)]
@@ -3067,7 +3334,7 @@ mod tests {
     fn kv_record_owners_match_tp1_and_tp2_schema() {
         let cfg = real_config();
         for (world, expected_split, expected_full) in [
-            (1, "whole", "gqa_rows-bf16-v1[2x128]"),
+            (1, "whole", "gqa_rows-i8-v1[2x128]"),
             (2, "heads", "gqa_rows-fp8-v1[1x128]"),
         ] {
             let formats = if world == 1 {
@@ -3117,23 +3384,47 @@ mod tests {
         assert_eq!(s1.decode_rows, 64);
         assert_eq!(s1.prefill_rows, 4096);
         assert_eq!(s1.fitq_prefill, fitq_prefill::Policy::Exact);
+        assert_eq!(s1.fitq_decode, fitq_decode::Policy::Exact);
         assert_eq!(s1.ring_rows, 2112);
         assert_eq!(s1.tokens_checked, Some(5));
         assert_eq!(s1.planned_kv_records["source"], "planned");
 
         // Explicit --exl3-prefill auto, int8, and core:int8 resolve to Policy::Int8 on FITQ2-K6;
-        // default and explicit exact/core:exact stay Policy::Exact; routed:int8 fails closed.
+        // explicit --exl3-decode int8 / core:int8 resolve to Int8; default and exact stay Exact;
+        // routed:int8 fails closed on both keys.
         for setting in ["auto", "int8", "core:int8"] {
-            let args_i8 = parse(&[
-                "--snapshot",
-                snap,
-                "--check-headers",
-                "--exl3-prefill",
-                setting,
-            ])?;
-            let si8 = check_headers(&args_i8)?;
-            assert_eq!(si8.fitq_prefill, fitq_prefill::Policy::Int8, "setting={setting}");
+            for dec in ["int8", "core:int8"] {
+                let args_i8 = parse(&[
+                    "--snapshot",
+                    snap,
+                    "--check-headers",
+                    "--exl3-prefill",
+                    setting,
+                    "--exl3-decode",
+                    dec,
+                ])?;
+                let si8 = check_headers(&args_i8)?;
+                assert_eq!(
+                    si8.fitq_prefill,
+                    fitq_prefill::Policy::Int8,
+                    "setting={setting} dec={dec}"
+                );
+                assert_eq!(
+                    si8.fitq_decode,
+                    fitq_decode::Policy::Int8,
+                    "setting={setting} dec={dec}"
+                );
+            }
         }
+        assert!(parse(&["--snapshot", snap, "--check-headers", "--exl3-decode", "auto"]).is_err());
+        let args_dec_rtx = parse(&[
+            "--snapshot",
+            snap,
+            "--check-headers",
+            "--exl3-decode",
+            "rtx:int8",
+        ])?;
+        assert!(check_headers(&args_dec_rtx).is_err());
         for setting in ["exact", "core:exact"] {
             let args_exact = parse(&[
                 "--snapshot",
@@ -3141,10 +3432,18 @@ mod tests {
                 "--check-headers",
                 "--exl3-prefill",
                 setting,
+                "--exl3-decode",
+                "exact",
             ])?;
+            let s_exact = check_headers(&args_exact)?;
             assert_eq!(
-                check_headers(&args_exact)?.fitq_prefill,
+                s_exact.fitq_prefill,
                 fitq_prefill::Policy::Exact,
+                "setting={setting}"
+            );
+            assert_eq!(
+                s_exact.fitq_decode,
+                fitq_decode::Policy::Exact,
                 "setting={setting}"
             );
         }

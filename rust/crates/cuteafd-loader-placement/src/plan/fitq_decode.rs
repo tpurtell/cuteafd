@@ -3,7 +3,8 @@
 //! independent of it. The dense core switches by phase: its decode slot binds an INT8 core of at most [`MAX_ROWS`]
 //! rows. The routed experts switch by row count, as they always did: the `m<capacity>-a8-decode` exports serve steps
 //! of up to [`MAX_ROWS`] rows and the prefill exports the wider ones. Whatever has no INT8 programs is refused.
-use super::fitq_prefill::{Mode, Policy, ROUTED_DECODE_ROWS};
+use super::fitq_prefill::{Mode, ROUTED_DECODE_ROWS};
+pub use super::fitq_prefill::Policy;
 use anyhow::{ensure, Context, Result};
 use cuteafd_loader_io::{formats::exl3_storage::{FITQ_Q3K5, FITQ_Q3K5P5}, Exl3Codebook};
 use std::{fmt, str::FromStr};
@@ -13,6 +14,8 @@ pub const KEY: &str = "EXL3_DECODE";
 
 /// The row cap of the INT8 decode kernels, dense and routed.
 pub const MAX_ROWS: u32 = 64;
+/// Maximum dense decode/verify rows supported via 2-stripe (`64 + 64`) execution on dense-only families (Muse-Glimmer).
+pub const STRIPED_MAX_ROWS: usize = (MAX_ROWS as usize) * 2;
 /// The routed INT8 decode exports, in place of the 16-bit ones up to [`ROUTED_DECODE_ROWS`].
 pub const ROUTED_CAPACITIES: [u32; 3] = [1, 16, MAX_ROWS];
 
@@ -25,6 +28,8 @@ pub struct Request {
 
 impl Request {
     pub const EXACT: Self = Self { core: Policy::Exact, routed: Policy::Exact };
+    pub const INT8: Self = Self { core: Policy::Int8, routed: Policy::Int8 };
+    pub const CORE_INT8: Self = Self { core: Policy::Int8, routed: Policy::Exact };
 
     /// Whether any part asks for int8.
     pub fn int8(self) -> bool { self != Self::EXACT }
@@ -32,11 +37,36 @@ impl Request {
     /// The check every plan and every engine makes before anything else: int8 is refused, with the name of the model
     /// at `snapshot`, where no package could have the programs for it.
     pub fn check_checkpoint(self, snapshot: &std::path::Path, family: &str, codebook: Option<Exl3Codebook>) -> Result<()> {
-        ensure!(!self.int8() || family == "qwen4_moe" && codebook == Some(Exl3Codebook::FitqF32),
+        if !self.int8() {
+            return Ok(());
+        }
+        if family == "muse_glimmer" && codebook == Some(Exl3Codebook::FitqF32) {
+            ensure!(
+                self.core == Policy::Int8,
+                "{}: {KEY}={self} asks for routed int8 decode, and muse_glimmer is a dense model with no routed experts; \
+                 set {KEY} to exact, int8, or core:int8",
+                super::checkpoint::model_name(snapshot)
+            );
+            return Ok(());
+        }
+        ensure!(family == "qwen4_moe" && codebook == Some(Exl3Codebook::FitqF32),
             "{}: {KEY}={self} needs int8 decode programs, and CuteAFD has them for the FITQ 2.0 checkpoints of \
-             qwen4_moe only, not for this {} checkpoint of {family}; set {KEY} to exact to decode at 16 bits",
+             qwen4_moe and muse_glimmer only, not for this {} checkpoint of {family}; set {KEY} to exact to decode at 16 bits",
             super::checkpoint::model_name(snapshot),
             codebook.map_or("non-EXL3".into(), |book| book.marker().to_uppercase()));
+        Ok(())
+    }
+
+    /// Dense-only row cap check for Muse-Glimmer (single-stripe `1..=64` or two-stripe `65..=128`).
+    pub fn check_dense_rows(self, decode_rows: usize) -> Result<()> {
+        if self.core != Policy::Int8 {
+            return Ok(());
+        }
+        ensure!(
+            (1..=STRIPED_MAX_ROWS).contains(&decode_rows),
+            "{KEY}={self} needs DECODE_ROWS in 1..={STRIPED_MAX_ROWS}, got {decode_rows}: \
+             the striped dense int8 decode path stops there"
+        );
         Ok(())
     }
 

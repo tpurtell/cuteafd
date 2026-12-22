@@ -1471,10 +1471,39 @@ def check_exl3_prefill(request):
         print(f"Error: EXL3_PREFILL must be auto, int8 or exact, or part:mode items separated by commas, got {request!r}: {refused}", file=sys.stderr)
         sys.exit(2)
 def check_exl3_decode(request):
-    # fitq_decode::Request::check_checkpoint: Qwen4 MoE's FITQ 2.0 checkpoints only.
+    # fitq_decode::Request::check_checkpoint: Qwen4 MoE and Muse-Glimmer FITQ 2.0 checkpoints only.
+    if request in (None, "", "exact"):
+        return
+    if request not in ("int8",):
+        parts = [item.split(":", 1) for item in request.split(",") if ":" in item]
+        if not parts or len(parts) != len(request.split(",")):
+            print(f"Error: EXL3_DECODE must be exact or int8, or part:mode items, got {request!r}", file=sys.stderr)
+            sys.exit(2)
+        names = [p for p, _ in parts]
+        modes = dict(parts)
+        if any(p not in ("core", "rtx", "sparks") or m not in ("exact", "int8") for p, m in parts):
+            print(f"Error: EXL3_DECODE invalid part:mode {request!r}", file=sys.stderr)
+            sys.exit(2)
+        if any(names.count(p) > 1 for p in names) or modes.get("rtx", modes.get("sparks")) != modes.get("sparks", modes.get("rtx")):
+            print(f"Error: EXL3_DECODE conflicting parts {request!r}", file=sys.stderr)
+            sys.exit(2)
+        core_i8 = modes.get("core") == "int8"
+        routed_i8 = (modes.get("rtx") or modes.get("sparks")) == "int8"
+    else:
+        core_i8 = True
+        routed_i8 = True
+    if not (core_i8 or routed_i8):
+        return
     checkpoint = json.loads(os.environ["STUB_CHECKPOINT"])
-    if "int8" in request and (checkpoint.get("model_type") != "qwen4_moe" or (checkpoint.get("quantization_config") or {}).get("codebook") != "fitq"):
-        print(f"Error: test/model: EXL3_DECODE={request} needs int8 decode programs", file=sys.stderr)
+    qcfg = checkpoint.get("quantization_config") or {}
+    declared = "fitq" if qcfg.get("quant_method") == "fitq" else qcfg.get("codebook")
+    family = checkpoint.get("model_type")
+    allowed = (
+        (family == "qwen4_moe" and declared == "fitq")
+        or (family == "muse_glimmer" and declared == "fitq" and core_i8)
+    )
+    if not allowed:
+        print(f"Error: test/model: EXL3_DECODE={request} needs int8 decode programs; set EXL3_DECODE to exact", file=sys.stderr)
         sys.exit(2)
 if "--exl3-decode" in args:
     check_exl3_decode(args[args.index("--exl3-decode") + 1])
@@ -1576,6 +1605,10 @@ if "--resolve-settings-only" in args:
         if "EXL3_PREFILL" in named:
             check_exl3_prefill(named["EXL3_PREFILL"])
             check_exl3_decode(named.get("EXL3_DECODE", "exact"))
+            print(json.dumps(dict(speculator="off")))
+            sys.exit(0)
+        if "EXL3_DECODE" in named:
+            check_exl3_decode(named["EXL3_DECODE"])
             print(json.dumps(dict(speculator="off")))
             sys.exit(0)
         family = {"glm_moe_dsa": "glm5", "glm5_next": "glm5_flash", "mistral_large4": "mistral_large4",
@@ -1817,6 +1850,7 @@ if os.environ.get("STUB_REAL_DEPLOYMENT"):
 def value(flag, default=None):
     return args[args.index(flag) + 1] if flag in args else default
 check_exl3_prefill(value("--exl3-prefill"))
+check_exl3_decode(value("--exl3-decode"))
 config = json.loads(os.environ["STUB_CHECKPOINT"])
 config_path = os.environ["STUB_CONFIG_PATH"]
 params_path = os.path.join(os.path.dirname(config_path), "params.json")
@@ -3723,11 +3757,11 @@ def test_muse_glimmer_defaults(tmp_path, muse_glimmer_config):
 
 
 @pytest.mark.parametrize("rtx,extra,gqa,swa,vision", [
-    (1, "", "bf16", "bf16", "rtx:0"),
-    (2, "VISION=off\nGQA_KV_CACHE=i8:i4mr\n", "i8:i4mr", "bf16", "off"),
+    (1, "", "i8", "i8", "rtx:0"),
+    (2, "VISION=off\nGQA_KV_CACHE=i8:i4mr\n", "i8:i4mr", "i8", "off"),
     (2, "VISION=off\nGQA_KV_CACHE=fp8\nSWA_KV_CACHE=i8\nTP2_DFLASH=on\n", "fp8", "i8", "off"),
-    (2, "VISION=rtx:0\nGQA_KV_CACHE=i8\nSWA_KV_CACHE=fp8\n", "i8", "fp8", "rtx:0"),
-    (2, "VISION=rtx:1\n", "bf16", "bf16", "rtx:1"),
+    (2, "VISION=rtx:0\nGQA_KV_CACHE=bf16\nSWA_KV_CACHE=fp8\n", "bf16", "fp8", "rtx:0"),
+    (2, "VISION=rtx:1\n", "i8", "i8", "rtx:1"),
 ])
 def test_muse_glimmer_launch(tmp_path, muse_glimmer_config, rtx, extra, gqa, swa, vision):
     result = _family_launch_result(
@@ -3747,7 +3781,7 @@ def test_muse_glimmer_launch(tmp_path, muse_glimmer_config, rtx, extra, gqa, swa
                        ("host-cache-bytes", "1GiB"), ("prefill-rows", "2048"), ("prefill-waves", "1")]:
         assert _kv_flag(plan, "--" + key) == _kv_flag(serve, "--" + key) == value
     assert _kv_flag(plan, "--concurrency") == _kv_flag(serve, "--max-sequences") == "64"
-    assert "--decode-graph-buckets" not in serve and "--decode-graph-buckets" not in plan
+    assert _kv_flag(plan, "--decode-graph-buckets") == _kv_flag(serve, "--decode-graph-buckets") == "off"
     if "VISION=" in extra:
         assert _kv_flag(plan, "--vision") == vision
     assert _kv_flag(serve, "--vision") == vision
@@ -3769,7 +3803,6 @@ def test_muse_glimmer_launch(tmp_path, muse_glimmer_config, rtx, extra, gqa, swa
     ("VISION=spark", "vision requires VISION=auto"),
     ("VISION_REPLICAS=2", "uses one local vision tower"),
     ("DECODE_LANES=2", "supports one decode lane"),
-    ("DECODE_GRAPH_BUCKETS=on", "not yet qualified for muse_glimmer"),
     ("PREFIX_PARTIAL=on", "requires exact prefix frontiers"),
     ("AUDIO=rtx", "no bundled audio"),
     ("SPECULATOR=dspark", "does not apply to muse_glimmer"),
@@ -3826,6 +3859,51 @@ def test_muse_glimmer_exl3_prefill_dispatch(tmp_path, muse_glimmer_config, fitq,
     else:
         assert _kv_flag(plan, "--exl3-prefill") == value, plan
     assert f"CUTEAFD_EXL3_PREFILL={value or 'auto'}" in serve, serve
+
+
+@pytest.mark.parametrize("fitq,value,expect_ok", [
+    (True, None, True),
+    (True, "exact", True),
+    (True, "int8", True),
+    (True, "core:int8", True),
+    (True, "core:int8,rtx:exact", True),
+    (True, "auto", False),
+    (True, "rtx:int8", False),
+    (False, None, True),
+    (False, "exact", True),
+    (False, "int8", False),
+    (False, "core:int8", False),
+])
+def test_muse_glimmer_exl3_decode_dispatch(tmp_path, muse_glimmer_config, fitq, value, expect_ok):
+    cfg = json.loads(json.dumps(muse_glimmer_config))
+    if fitq:
+        cfg["quantization_config"] = {
+            "quant_method": "fitq",
+            "version": "2.0",
+            "tile_order": "input_major",
+            "manifest": "fitq_manifest.json",
+        }
+    extra = "" if value is None else f"EXL3_DECODE={value}\n"
+    result = _family_launch_result(
+        tmp_path, cfg, "meta-models/Muse-Glimmer-1.5-30B",
+        f"RTX_GPUS=1\nSPARK_COUNT=0\nVISION=off\n{extra}",
+        extra_args=("--wip", "glimmer-test"),
+        encoder_plan={"placement_supported": True, "fits": True, "spark_ranks": 0,
+                      "encoder_plan_hash": "ab" * 32, "encoder": None},
+    )
+    if not expect_ok:
+        assert result.returncode != 0, result.stderr
+        assert "serve-muse-glimmer --snapshot" not in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-muse-glimmer --snapshot" in line)
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    if value in (None, "exact"):
+        assert "--exl3-decode" not in shlex.split(plan), plan
+        assert "CUTEAFD_EXL3_DECODE=" not in serve, serve
+    else:
+        assert _kv_flag(plan, "--exl3-decode") == value, plan
+        assert f"CUTEAFD_EXL3_DECODE={value}" in serve, serve
 
 
 LFM3_FIXTURE_CONFIG = {

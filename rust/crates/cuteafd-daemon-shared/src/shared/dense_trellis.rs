@@ -452,7 +452,8 @@ impl ProjectionScratch<'_> {
             rotated:get("rotated"),pointer_table:get("table"),scales:get("scales"),partial:self.buffers.get("partial").copied().unwrap_or_default(),
             fused:self.buffers.get("fused").or_else(||self.buffers.get("partial")).copied().unwrap_or_default(),
             accumulator:*self.buffers.get("accumulator").or_else(||self.buffers.get("static accumulator")).expect("admitted accumulator"),
-            a8:self.buffers.get("a8").copied().unwrap_or_default()}
+            a8:self.buffers.get("a8").copied().unwrap_or_default(),
+            a8_decode:self.buffers.get("a8_decode").copied().unwrap_or_default()}
     }
 }
 /// Replace the producer's retained copy with one exact RNE narrowing launch.
@@ -851,6 +852,57 @@ impl<'a> Projection<'a> {
         ensure!(self.program.policy().side!=2,"K-split output requires F32 peer reduction before egress");
         self.program.local_a8(rows,scratch.buffers(input,weights),output,stream)?;Ok(())
     }
+    /// Whether this FITQ projection has its INT8 IMMA decode program bound.
+    pub fn has_a8_decode(&self)->bool { self.program.has_a8_decode() }
+    /// Bind the FITQ A8 decode program on the caller's current device.
+    pub fn bind_a8_decode(&mut self,programs:&'a Programs<'a>)->Result<()> {
+        self.program.bind_a8_decode_core(programs)?;Ok(())
+    }
+    /// Deferred bucket-admission binding of the `*_live` twins for FITQ A8 decode.
+    pub fn bind_a8_decode_live(&mut self,programs:&'a Programs<'a>,route:cuteafd_ffi::dense_trellis::TrellisRoute,
+        buckets:&[usize],require_output_live:bool)->Vec<String> {
+        self.program.bind_a8_decode_live(programs,route,buckets,require_output_live)
+    }
+    fn check_a8_decode(&self,rows:usize,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>)->Result<()> {
+        ensure!(rows>0 && rows<=scratch.rows,"trellis scratch live-row ceiling");
+        let policy=self.program.policy();
+        let side=match weights.side {cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output=>1,
+            cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input=>2};
+        ensure!(weights.shape==[policy.output,policy.input] && side==policy.side
+            && codebook(weights)==policy.codebook && weights.width()==policy.bits,
+            "trellis projection and resident weight geometry/width/codebook differ");
+        ensure!(scratch.buffers.contains_key("a8_decode"),"FITQ A8 decode scratch not admitted in this slot");
+        Ok(())
+    }
+    /// FITQ A8 (INT8 IMMA) decode form of [`Self::core_into_live`] (1-stripe `<=64`, 2-stripe `65..=128`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn core_a8_decode_into_live(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
+        accumulator:Buffer,step_header:Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>,stream:*mut c_void)->Result<()> {
+        self.check_a8_decode(rows,weights,scratch)?;
+        let policy=self.program.policy();
+        ensure!(accumulator.bytes>=rows*policy.output*4,"trellis F32 A8 decode destination extent");
+        let b=DenseTrellisBuffers{accumulator,..scratch.buffers(input,weights)};
+        self.program.core_a8_decode_live(rows,b,step_header,stream)?;Ok(())
+    }
+    /// Exact-row FITQ A8 decode form of [`Self::core_into`].
+    pub fn core_a8_decode_into(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
+        accumulator:Buffer,stream:*mut c_void)->Result<()> {
+        self.core_a8_decode_into_live(rows,input,weights,scratch,accumulator,None,stream)
+    }
+    /// FITQ A8 (INT8 IMMA) decode form of [`Self::local_live`] (side 1): 1-stripe `<=64` or 2-stripe
+    /// `65..=128` A8 decode core followed by exact or live H128/svh egress.
+    #[allow(clippy::too_many_arguments)]
+    pub fn local_a8_decode_live(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
+        output:Buffer,step_header:Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>,stream:*mut c_void)->Result<()> {
+        self.check_a8_decode(rows,weights,scratch)?;
+        ensure!(self.program.policy().side!=2,"K-split output requires F32 peer reduction before egress");
+        self.program.local_a8_decode_live(rows,scratch.buffers(input,weights),output,step_header,stream)?;Ok(())
+    }
+    /// Exact-row FITQ A8 decode form of [`Self::local`].
+    pub fn local_a8_decode(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
+        output:Buffer,stream:*mut c_void)->Result<()> {
+        self.local_a8_decode_live(rows,input,weights,scratch,output,None,stream)
+    }
     /// Whether [`Self::local_from`] at `rows` and `dispatch` has an input step of its own, which
     /// leaves the rotated rows in the scratch for [`InputStep::Reuse`]. `live`: for a launch with a
     /// step header.
@@ -952,6 +1004,12 @@ impl<'a> Projection<'a> {
     pub fn reduced_f32(&self,add:&cuteafd_ffi::F32Add<'_>,rows:usize,rank0:Buffer,rank1:Buffer,reduced:Buffer,
         weights:&CoreWeights<'_>,output:Buffer,stream:*mut c_void)->Result<()> {
         self.program.reduce_f32_output(add,rows,rank0,rank1,reduced,weights.svh.buffer,output,stream)?;Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn reduced_f32_live(&self,add:&cuteafd_ffi::F32Add<'_>,rows:usize,rank0:Buffer,rank1:Buffer,reduced:Buffer,
+        weights:&CoreWeights<'_>,output:Buffer,step_header:Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>,
+        stream:*mut c_void)->Result<()> {
+        self.program.reduce_f32_output_live(add,rows,rank0,rank1,reduced,weights.svh.buffer,output,step_header,stream)?;Ok(())
     }
     pub fn reduced(&self,add:&Bf16F32Add<'_>,rows:usize,rank0:Buffer,rank1:Buffer,reduced:Buffer,
         weights:&CoreWeights<'_>,output:Buffer,stream:*mut c_void)->Result<()> {

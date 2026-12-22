@@ -251,10 +251,18 @@ fn admission_respects_capacity_and_optional_owners() -> Result<()> {
             .map(|item| (item.group.clone(), item.bytes))
             .collect::<Vec<_>>()
     };
+    // Default `BucketsMode::Auto` resolves bucketed now that `BUCKETS_QUALIFIED` is true:
+    // FITQ2-K6 D64 uses the calibrated 158 MiB working-set reserve (W1=46 MiB, soft=142 MiB, +16 MiB headroom).
     assert_eq!(
         graph_owners(&report),
-        vec![("graph reserve: glimmer.graphs.0".into(), 4 << 20)]
+        vec![("graph reserve: glimmer.graphs.0".into(), 158 << 20)]
     );
+    opts.layout.as_mut().unwrap().decode_graph_buckets = BucketsMode::Off;
+    assert_eq!(
+        graph_owners(&input.plan(&opts)?),
+        vec![("graph reserve: glimmer.graphs.0".into(), 16 << 20)]
+    );
+    opts.layout.as_mut().unwrap().decode_graph_buckets = BucketsMode::Auto;
     opts.layout.as_mut().unwrap().decode_graphs = false;
     assert!(graph_owners(&input.plan(&opts)?).is_empty());
     opts.layout.as_mut().unwrap().decode_graphs = true;
@@ -283,7 +291,15 @@ fn admission_respects_capacity_and_optional_owners() -> Result<()> {
     let rotated = input.plan(&opts)?;
     assert!(rotated.executable(), "{:?}", rotated.hints);
     opts.layout.as_mut().unwrap().decode_graph_buckets = BucketsMode::On;
+    let bucketed = input.plan(&opts)?;
+    assert!(bucketed.executable(), "{:?}", bucketed.hints);
+    assert_eq!(
+        graph_owners(&bucketed),
+        vec![("graph reserve: glimmer.graphs.0".into(), 158 << 20)]
+    );
+    opts.layout.as_mut().unwrap().decode_graphs = false;
     assert!(!input.plan(&opts)?.executable());
+    opts.layout.as_mut().unwrap().decode_graphs = true;
     opts.layout.as_mut().unwrap().decode_graph_buckets = BucketsMode::Auto;
     opts.layout.as_mut().unwrap().rtx_bytes = vec![16 << 30];
     assert!(!input.plan(&opts)?.executable());
@@ -409,12 +425,33 @@ fn vision_owner_matches_tp2_admission() -> Result<()> {
 
 use super::testing::GLIMMER_EXPORT_SHAPES;
 
-fn glimmer_manifest(with_a8: bool, srow_bytes: u64, fitq2_input: bool) -> serde_json::Value {
+fn glimmer_manifest(
+    with_a8: bool,
+    with_a8_decode: bool,
+    srow_bytes: u64,
+    fitq2_input: bool,
+) -> serde_json::Value {
     use serde_json::json;
     let mut policies = Vec::new();
     let mut programs = Vec::new();
     let mut seen_in = std::collections::BTreeSet::new();
     let mut seen_out = std::collections::BTreeSet::new();
+    let push_with_live = |programs: &mut Vec<serde_json::Value>,
+                          spec: serde_json::Value,
+                          with_live: bool| {
+        if with_live {
+            let mut live = spec.clone();
+            let base = spec["name"].as_str().unwrap();
+            live["name"] = json!(cuteafd_ffi::live_program_name(base));
+            live["pointers"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name": cuteafd_ffi::LIVE_ROWS_POINTER}));
+            live["geometry"]["live_rows"] = json!(true);
+            programs.push(live);
+        }
+        programs.push(spec);
+    };
     for &(name, k, n, side, out_dtype) in GLIMMER_EXPORT_SHAPES {
         let native = format!("trellis_{name}_fitq_q4k6");
         let input = if fitq2_input {
@@ -433,43 +470,80 @@ fn glimmer_manifest(with_a8: bool, srow_bytes: u64, fitq2_input: bool) -> serde_
             "native_input": input,
             "output_program": output,
         });
-        programs.push(json!({
-            "name": format!("dense_trellis_k6_{native}"),
-            "capacity_rows": 4096,
-            "pointers": [
-                {"name": "rotated_inputs"}, {"name": "payload"},
-                {"name": "input_block_scales"}, {"name": "partial"}, {"name": "output"}
-            ],
-            "scalars": [{"type": "int32"}, {"type": "int32"}, {"type": "int32"}],
-            "scratch_bytes_at_capacity": {"partial": 4096 * k.div_ceil(1024) * n * 4},
-            "geometry": {
-                "abi_version": 1, "input_features": k, "output_features": n, "bits": 6,
-                "codebook": "fitq_q4k6", "sharded_side": side, "rotation_count": 1,
-                "max_rows": 4096, "split_k_blocks": 8, "splits": k.div_ceil(1024),
-                "input_dtype": "bf16", "ctas_per_sm": 4, "fitq_srow_bytes": srow_bytes
-            }
-        }));
+        push_with_live(
+            &mut programs,
+            json!({
+                "name": format!("dense_trellis_k6_{native}"),
+                "capacity_rows": 4096,
+                "pointers": [
+                    {"name": "rotated_inputs"}, {"name": "payload"},
+                    {"name": "input_block_scales"}, {"name": "partial"}, {"name": "output"}
+                ],
+                "scalars": [{"type": "int32"}, {"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {"partial": 4096 * k.div_ceil(1024) * n * 4},
+                "geometry": {
+                    "abi_version": 1, "input_features": k, "output_features": n, "bits": 6,
+                    "codebook": "fitq_q4k6", "sharded_side": side, "rotation_count": 1,
+                    "max_rows": 4096, "split_k_blocks": 8, "splits": k.div_ceil(1024),
+                    "input_dtype": "bf16", "ctas_per_sm": 4, "fitq_srow_bytes": srow_bytes
+                }
+            }),
+            true,
+        );
         if with_a8 {
             let a8 = format!("{native}_a8");
             policy["a8_program"] = json!(a8);
             let scratch = cuteafd_ffi::dense_trellis::fitq_a8_scratch_bytes(4096, k).unwrap();
-            programs.push(json!({
-                "name": format!("dense_trellis_k6_{a8}"),
-                "capacity_rows": 4096,
-                "pointers": [
-                    {"name": "x"}, {"name": "suh"}, {"name": "payload"},
-                    {"name": "scratch"}, {"name": "output"}
-                ],
-                "scalars": [{"type": "int32"}, {"type": "int32"}],
-                "scratch_bytes_at_capacity": {"scratch": scratch},
-                "geometry": {
-                    "abi_version": 1, "input_features": k, "output_features": n, "bits": 6,
-                    "codebook": "fitq_q4k6", "sharded_side": side, "rotation_count": 1,
-                    "activation_precision": "int8_k128", "fused_h128_ingress": true,
-                    "max_rows": 4096, "exact_row_cap": 4096,
-                    "input_dtype": "bf16", "ctas_per_sm": 4, "fitq_srow_bytes": srow_bytes
-                }
-            }));
+            push_with_live(
+                &mut programs,
+                json!({
+                    "name": format!("dense_trellis_k6_{a8}"),
+                    "capacity_rows": 4096,
+                    "pointers": [
+                        {"name": "x"}, {"name": "suh"}, {"name": "payload"},
+                        {"name": "scratch"}, {"name": "output"}
+                    ],
+                    "scalars": [{"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {"scratch": scratch},
+                    "geometry": {
+                        "abi_version": 1, "input_features": k, "output_features": n, "bits": 6,
+                        "codebook": "fitq_q4k6", "sharded_side": side, "rotation_count": 1,
+                        "activation_precision": "int8_k128", "fused_h128_ingress": true,
+                        "max_rows": 4096, "exact_row_cap": 4096,
+                        "input_dtype": "bf16", "ctas_per_sm": 4, "fitq_srow_bytes": srow_bytes
+                    }
+                }),
+                false,
+            );
+        }
+        if with_a8_decode {
+            let a8d = format!("{native}_a8_decode");
+            policy["a8_decode_program"] = json!(a8d);
+            let scratch =
+                cuteafd_ffi::dense_trellis::fitq_a8_decode_scratch_bytes(64, k, n).unwrap();
+            push_with_live(
+                &mut programs,
+                json!({
+                    "name": format!("dense_trellis_k6_{a8d}"),
+                    "capacity_rows": 64,
+                    "pointers": [
+                        {"name": "rotated_inputs"}, {"name": "payload"},
+                        {"name": "input_block_scales"}, {"name": "scratch"}, {"name": "output"}
+                    ],
+                    "scalars": [{"type": "int32"}, {"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {"scratch": scratch},
+                    "geometry": {
+                        "abi_version": 1, "input_features": k, "output_features": n, "bits": 6,
+                        "codebook": "fitq_q4k6", "sharded_side": side, "rotation_count": 1,
+                        "activation_precision": "int8_k128",
+                        "max_rows": 64, "exact_row_cap": 64,
+                        "split_k_blocks": 8, "splits": k.div_ceil(1024),
+                        "decode_route_thresholds": [],
+                        "input_dtype": "bf16", "ctas_per_sm": 4, "fitq_srow_bytes": srow_bytes
+                    }
+                }),
+                true,
+            );
         }
         if seen_in.insert(k) {
             let mut in_geom =
@@ -477,29 +551,90 @@ fn glimmer_manifest(with_a8: bool, srow_bytes: u64, fitq2_input: bool) -> serde_
             if fitq2_input {
                 in_geom["k_order"] = json!("fitq2");
             }
-            programs.push(json!({
-                "name": format!("dense_trellis_k6_{input}"),
-                "capacity_rows": 4096,
-                "pointers": [
-                    {"name": "input"}, {"name": "suh"},
-                    {"name": "rotated"}, {"name": "input_block_scales"}
-                ],
-                "scalars": [{"type": "int32"}, {"type": "int32"}],
-                "scratch_bytes_at_capacity": {},
-                "geometry": in_geom
-            }));
+            push_with_live(
+                &mut programs,
+                json!({
+                    "name": format!("dense_trellis_k6_{input}"),
+                    "capacity_rows": 4096,
+                    "pointers": [
+                        {"name": "input"}, {"name": "suh"},
+                        {"name": "rotated"}, {"name": "input_block_scales"}
+                    ],
+                    "scalars": [{"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {},
+                    "geometry": in_geom
+                }),
+                true,
+            );
         }
         if seen_out.insert((n, out_dtype)) {
-            programs.push(json!({
-                "name": format!("dense_trellis_k6_{output}"),
-                "capacity_rows": 4096,
-                "pointers": [{"name": "input"}, {"name": "svh"}, {"name": "output"}],
-                "scalars": [{"type": "int32"}, {"type": "int32"}],
-                "scratch_bytes_at_capacity": {},
-                "geometry": {"features": n, "output_dtype": out_dtype, "max_rows": 4096}
-            }));
+            push_with_live(
+                &mut programs,
+                json!({
+                    "name": format!("dense_trellis_k6_{output}"),
+                    "capacity_rows": 4096,
+                    "pointers": [{"name": "input"}, {"name": "svh"}, {"name": "output"}],
+                    "scalars": [{"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {},
+                    "geometry": {"features": n, "output_dtype": out_dtype, "max_rows": 4096}
+                }),
+                true,
+            );
         }
         policies.push(policy);
+    }
+    let mut seen_attn = std::collections::BTreeSet::new();
+    for world in [1usize, 2] {
+        for full in [
+            GqaRowServingLayout::Bf16,
+            GqaRowServingLayout::Fp8,
+            GqaRowServingLayout::I8,
+            GqaRowServingLayout::I8I4,
+            GqaRowServingLayout::I4,
+            GqaRowServingLayout::I8I4m,
+            GqaRowServingLayout::I4m,
+            GqaRowServingLayout::I8I4mr,
+            GqaRowServingLayout::I4mr,
+        ] {
+            for sliding in [
+                GqaRowServingLayout::Bf16,
+                GqaRowServingLayout::Fp8,
+                GqaRowServingLayout::I8,
+            ] {
+                for ring_rows in [2112u64, 2176] {
+                    let names = AttentionProgramNames::for_config(
+                        world,
+                        MuseKvFormats { full, sliding },
+                        ring_rows,
+                    )
+                    .unwrap();
+                    for name in names.exact_names() {
+                        if seen_attn.insert(name.to_owned()) {
+                            programs.push(json!({
+                                "name": name,
+                                "capacity_rows": 4096,
+                                "pointers": [],
+                                "scalars": [],
+                                "scratch_bytes_at_capacity": {},
+                                "geometry": {}
+                            }));
+                        }
+                    }
+                    for name in names.live_names() {
+                        if seen_attn.insert(name.clone()) {
+                            programs.push(json!({
+                                "name": name,
+                                "capacity_rows": 128,
+                                "pointers": [],
+                                "scalars": [],
+                                "scratch_bytes_at_capacity": {},
+                                "geometry": {"live_rows": true}
+                            }));
+                        }
+                    }
+                }
+            }
+        }
     }
     json!({
         "families": {
@@ -529,6 +664,19 @@ fn glimmer_a8_compiled_rows_and_export_shapes_match_python_exporter() -> Result<
         })
         .expect("FITQ_A8_MAX_ROWS definition in dense trellis exporter");
     assert_eq!(crate::plan::admission::FITQ_A8_COMPILED_ROWS, a8_rows);
+
+    let a8_decode_rows = source
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("FITQ_A8_DECODE_MAX_ROWS = ")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+        })
+        .expect("FITQ_A8_DECODE_MAX_ROWS definition in dense trellis exporter");
+    assert_eq!(
+        crate::plan::admission::FITQ_A8_DECODE_COMPILED_ROWS,
+        a8_decode_rows
+    );
 
     let f32_line = source
         .lines()
@@ -618,10 +766,16 @@ fn fitq2_dense_staging_geometries_match_glimmer_exports_for_tp1_and_tp2() -> Res
 
 #[test]
 fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -> Result<()> {
-    use crate::plan::admission::{dense_scratch_layout, fitq_prefill_policy};
+    use crate::plan::admission::{
+        dense_scratch_layout, fitq_decode_policy, fitq_decode_policy_with_manifest,
+        fitq_prefill_policy, fitq_prefill_policy_with_manifest,
+    };
     use cuteafd_loader_placement::{
         formats::trellis_core::ROTATED_ALIGN,
-        plan::fitq_prefill::{Mode, Policy, Request},
+        plan::{
+            fitq_decode,
+            fitq_prefill::{Mode, Policy, Request},
+        },
     };
     use cuteafd_loader_plan::plan::testing::{BudgetedPlanInput, SimCluster};
 
@@ -629,10 +783,8 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
     fixture(dir.path())?;
     let ck = Checkpoint::open(dir.path())?;
 
-    // Policy resolution on FITQ2-K6: auto defaults to Policy::Int8 (qualified on M5 F32 golden);
-    // explicit int8 and core:int8 also resolve to Policy::Int8; explicit exact and core:exact
-    // opt back into Policy::Exact; routed int8 is refused; decode_rows > 128 stays Exact under
-    // auto and refuses explicit int8.
+    // Policy resolution without manifest (offline planning): auto selects Policy::Int8 on
+    // FITQ2-K6 for prefill; explicit exact selects Policy::Exact; routed int8 is refused.
     assert_eq!(fitq_prefill_policy(&ck.source, Request::Auto, 64)?, Policy::Int8);
     assert_eq!(fitq_prefill_policy(&ck.source, Request::Exact, 64)?, Policy::Exact);
     assert_eq!(
@@ -690,22 +842,126 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
     )
     .is_err());
 
-    let with_a8 = glimmer_manifest(true, 4, true);
-    let without_a8 = glimmer_manifest(false, 4, true);
-    let wrong_srow = glimmer_manifest(true, 2, true);
-    let natural_input = glimmer_manifest(true, 4, false);
-    let a8_path = dir.path().join("PROGRAMS_a8.json");
+    assert_eq!(
+        fitq_decode_policy(&ck.source, fitq_decode::Request::EXACT, 64)?,
+        fitq_decode::Policy::Exact
+    );
+    assert_eq!(
+        fitq_decode_policy(&ck.source, fitq_decode::Request::EXACT, 129)?,
+        fitq_decode::Policy::Exact
+    );
+    assert_eq!(
+        fitq_decode_policy(&ck.source, fitq_decode::Request::INT8, 64)?,
+        fitq_decode::Policy::Int8
+    );
+    assert_eq!(
+        fitq_decode_policy(&ck.source, fitq_decode::Request::CORE_INT8, 64)?,
+        fitq_decode::Policy::Int8
+    );
+    assert_eq!(
+        fitq_decode_policy(&ck.source, fitq_decode::Request::INT8, 128)?,
+        fitq_decode::Policy::Int8
+    );
+    assert!(fitq_decode_policy(&ck.source, fitq_decode::Request::INT8, 129).is_err());
+    assert!(fitq_decode_policy(&bf16_source, fitq_decode::Request::INT8, 64).is_err());
+    assert_eq!(
+        fitq_decode_policy(&bf16_source, fitq_decode::Request::EXACT, 64)?,
+        fitq_decode::Policy::Exact
+    );
+
+    let with_both = glimmer_manifest(true, true, 4, true);
+    let with_a8_only = glimmer_manifest(true, false, 4, true);
+    let without_a8 = glimmer_manifest(false, false, 4, true);
+    let wrong_srow = glimmer_manifest(true, true, 2, true);
+    let natural_input = glimmer_manifest(true, true, 4, false);
+    let both_path = dir.path().join("PROGRAMS_both.json");
+    let a8_only_path = dir.path().join("PROGRAMS_a8_only.json");
     let no_a8_path = dir.path().join("PROGRAMS_no_a8.json");
     let natural_path = dir.path().join("PROGRAMS_natural.json");
-    std::fs::write(&a8_path, serde_json::to_vec(&with_a8)?)?;
+    std::fs::write(&both_path, serde_json::to_vec(&with_both)?)?;
+    std::fs::write(&a8_only_path, serde_json::to_vec(&with_a8_only)?)?;
     std::fs::write(&no_a8_path, serde_json::to_vec(&without_a8)?)?;
     std::fs::write(&natural_path, serde_json::to_vec(&natural_input)?)?;
 
-    for (ranks, max_k, max_n, max_partial_row) in [
-        (1usize, 19968usize, 19968usize, 6656usize.div_ceil(1024) * 19968 * 4),
-        (2, 9984, 9984, 6656usize.div_ceil(1024) * 9984 * 4),
+    for (ranks, max_k, max_n, max_partial_row, max_a8d_k, max_a8d_n) in [
+        (1usize, 19968usize, 19968usize, 6656usize.div_ceil(1024) * 19968 * 4, 6656usize, 19968usize),
+        (2, 9984, 9984, 6656usize.div_ceil(1024) * 9984 * 4, 6656, 9984),
     ] {
         let weights = ck.weights(0, ranks)?;
+        // Manifest-aware prefill resolution: Auto and Int8 select Int8 when present and fail
+        // closed when absent (no 16-bit fallback); Exact always selects Exact.
+        assert_eq!(
+            fitq_prefill_policy_with_manifest(
+                &ck.source,
+                Request::Auto,
+                64,
+                Some(&weights.dense),
+                Some(&with_both),
+                4096
+            )?,
+            Policy::Int8
+        );
+        assert!(fitq_prefill_policy_with_manifest(
+            &ck.source,
+            Request::Auto,
+            64,
+            Some(&weights.dense),
+            Some(&without_a8),
+            4096
+        )
+        .is_err());
+        assert_eq!(
+            fitq_prefill_policy_with_manifest(
+                &ck.source,
+                Request::Exact,
+                64,
+                Some(&weights.dense),
+                Some(&without_a8),
+                4096
+            )?,
+            Policy::Exact
+        );
+        assert!(fitq_prefill_policy_with_manifest(
+            &ck.source,
+            Request::Int8,
+            64,
+            Some(&weights.dense),
+            Some(&without_a8),
+            4096
+        )
+        .is_err());
+
+        // Manifest-aware decode resolution: default Exact stays Exact even without a8_decode;
+        // opt-in Int8/CoreInt8 select Int8 when present and fail closed when absent.
+        assert_eq!(
+            fitq_decode_policy_with_manifest(
+                &ck.source,
+                fitq_decode::Request::EXACT,
+                64,
+                Some(&weights.dense),
+                Some(&with_a8_only),
+            )?,
+            fitq_decode::Policy::Exact
+        );
+        assert_eq!(
+            fitq_decode_policy_with_manifest(
+                &ck.source,
+                fitq_decode::Request::INT8,
+                64,
+                Some(&weights.dense),
+                Some(&with_both),
+            )?,
+            fitq_decode::Policy::Int8
+        );
+        assert!(fitq_decode_policy_with_manifest(
+            &ck.source,
+            fitq_decode::Request::INT8,
+            64,
+            Some(&weights.dense),
+            Some(&with_a8_only),
+        )
+        .is_err());
+
         let decode_width = 64usize;
         let capacity = 4096usize;
         let exact = dense_scratch_layout(
@@ -713,102 +969,164 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
             decode_width,
             capacity,
             Policy::Exact,
-            Some(&with_a8),
+            fitq_decode::Policy::Exact,
+            Some(&with_both),
         )?
         .expect("exact scratch");
-        let int8 = dense_scratch_layout(
+        let exact_pre_i8_dec = dense_scratch_layout(
+            &weights.dense,
+            decode_width,
+            capacity,
+            Policy::Exact,
+            fitq_decode::Policy::Int8,
+            Some(&with_both),
+        )?
+        .expect("exact prefill + int8 decode scratch");
+        let i8_pre_exact_dec = dense_scratch_layout(
             &weights.dense,
             decode_width,
             capacity,
             Policy::Int8,
-            Some(&with_a8),
+            fitq_decode::Policy::Exact,
+            Some(&with_both),
         )?
-        .expect("int8 scratch");
-        // Offline (manifest=None) must agree byte-for-byte with the 4096-capacity manifest.
+        .expect("int8 prefill + exact decode scratch");
+        let i8_both_d64 = dense_scratch_layout(
+            &weights.dense,
+            decode_width,
+            capacity,
+            Policy::Int8,
+            fitq_decode::Policy::Int8,
+            Some(&with_both),
+        )?
+        .expect("int8 prefill + int8 decode d64 scratch");
+        let i8_pre_exact_dec_d128 = dense_scratch_layout(
+            &weights.dense,
+            128,
+            capacity,
+            Policy::Int8,
+            fitq_decode::Policy::Exact,
+            Some(&with_both),
+        )?
+        .expect("int8 prefill + exact decode d128 scratch");
+        let i8_both_d128 = dense_scratch_layout(
+            &weights.dense,
+            128,
+            capacity,
+            Policy::Int8,
+            fitq_decode::Policy::Int8,
+            Some(&with_both),
+        )?
+        .expect("int8 prefill + int8 decode d128 scratch");
+
+        // Offline (manifest=None) must agree byte-for-byte with the exported manifest across all 4 modes.
+        for (pre, dec, expected_layout) in [
+            (Policy::Exact, fitq_decode::Policy::Exact, &exact),
+            (Policy::Exact, fitq_decode::Policy::Int8, &exact_pre_i8_dec),
+            (Policy::Int8, fitq_decode::Policy::Exact, &i8_pre_exact_dec),
+            (Policy::Int8, fitq_decode::Policy::Int8, &i8_both_d64),
+        ] {
+            assert_eq!(
+                expected_layout,
+                &dense_scratch_layout(&weights.dense, decode_width, capacity, pre, dec, None)?
+                    .unwrap()
+            );
+        }
         assert_eq!(
-            exact,
-            dense_scratch_layout(&weights.dense, decode_width, capacity, Policy::Exact, None)?
-                .unwrap()
+            i8_both_d128,
+            dense_scratch_layout(
+                &weights.dense,
+                128,
+                capacity,
+                Policy::Int8,
+                fitq_decode::Policy::Int8,
+                None
+            )?
+            .unwrap()
         );
-        assert_eq!(
-            int8,
-            dense_scratch_layout(&weights.dense, decode_width, capacity, Policy::Int8, None)?
-                .unwrap()
-        );
-        assert!(!exact.extents.contains_key("a8"));
+
         let expected_a8 = cuteafd_ffi::dense_trellis::fitq_a8_scratch_bytes(capacity, max_k)?;
-        assert_eq!(int8.rows, capacity);
-        // Under Policy::Int8, decode-only exact scratch (`rotated` and `partial`) is sized
-        // strictly to `decode_width` (64 rows — NOT 4096 rotated rows and NOT flat 129 partial
-        // rows!), while `accumulator` and `a8` stay sized at prefill `capacity` (4096).
-        assert_eq!(int8.extents["rotated"], decode_width * max_k * 2);
-        assert_eq!(int8.extents["partial"], decode_width * max_partial_row);
-        assert_eq!(int8.extents["accumulator"], capacity * max_n * 4);
-        assert_eq!(int8.extents.get("a8").copied(), Some(expected_a8));
-        assert_eq!(int8.extents["table"], 8);
-        assert_eq!(int8.extents["scales"], max_k / 128 * 2);
+        let expected_a8d =
+            cuteafd_ffi::dense_trellis::fitq_a8_decode_scratch_bytes(64, max_a8d_k, max_a8d_n)?;
+        assert!(!exact.extents.contains_key("a8"));
+        assert!(!exact.extents.contains_key("a8_decode"));
+        // (exact prefill, int8 decode): a8_decode shares route arena with partial4096 -> +0 B delta!
+        assert_eq!(exact_pre_i8_dec.bytes()?, exact.bytes()?);
 
-        let expected_int8_bytes = (decode_width * max_k * 2 + ROTATED_ALIGN)
+        // (int8 prefill, exact decode) at D64:
+        assert_eq!(i8_pre_exact_dec.extents["rotated"], decode_width * max_k * 2);
+        assert_eq!(i8_pre_exact_dec.extents["partial"], decode_width * max_partial_row);
+        assert_eq!(i8_pre_exact_dec.extents["accumulator"], capacity * max_n * 4);
+        assert_eq!(i8_pre_exact_dec.extents.get("a8").copied(), Some(expected_a8));
+        assert!(!i8_pre_exact_dec.extents.contains_key("a8_decode"));
+
+        // (int8 prefill, int8 decode) at D64 & D128: exact same physical scratch because 2-stripe
+        // D128 reuses 64-row `rotated` and `a8_decode` serially!
+        assert_eq!(i8_both_d64, i8_both_d128);
+        assert_eq!(i8_both_d64.extents["rotated"], 64 * max_k * 2);
+        assert_eq!(i8_both_d64.extents["a8_decode"], expected_a8d);
+        assert_eq!(i8_both_d64.extents["a8"], expected_a8);
+        assert_eq!(i8_both_d64.extents["accumulator"], capacity * max_n * 4);
+        let expected_both_bytes = (64 * max_k * 2 + ROTATED_ALIGN)
             + 8
             + (max_k / 128 * 2)
-            + (decode_width * max_partial_row)
+            + expected_a8d
             + (capacity * max_n * 4)
             + expected_a8;
-        assert_eq!(int8.bytes()?, expected_int8_bytes);
+        assert_eq!(i8_both_d64.bytes()?, expected_both_bytes);
 
-        // Verify exact savings (~188.2 MiB/rank on TP1, ~94.1 MiB/rank on TP2) compared to
-        // over-charging rotated at 4096 rows and partial at flat 129 rows.
-        let overcharged_bytes = (capacity * max_k * 2 + ROTATED_ALIGN)
-            + 8
-            + (max_k / 128 * 2)
-            + (129 * max_partial_row)
-            + (capacity * max_n * 4)
-            + expected_a8;
-        let saved_vs_overcharged = overcharged_bytes - int8.bytes()?;
-        assert_eq!(
-            saved_vs_overcharged,
-            (capacity - decode_width) * max_k * 2 + (129 - decode_width) * max_partial_row
-        );
+        // Verify exact measured scratch byte deltas vs (int8 prefill, exact decode):
+        let delta_d64 = i8_both_d64.bytes()? as i64 - i8_pre_exact_dec.bytes()? as i64;
+        let delta_d128 = i8_both_d128.bytes()? as i64 - i8_pre_exact_dec_d128.bytes()? as i64;
         if ranks == 1 {
-            assert_eq!(saved_vs_overcharged, 197_363_712); // 188.22 MiB returned to KV pool
+            assert_eq!(delta_d64, 448_768);
+            assert_eq!(delta_d128, -37_889_792);
         } else {
-            assert_eq!(saved_vs_overcharged, 98_681_856); // 94.11 MiB/rank returned to KV pool
+            assert_eq!(delta_d64, 448_256);
+            assert_eq!(delta_d128, -18_721_024);
         }
 
-        // Verify dynamic scaling with decode_width (32 rows -> 32-row rotated & partial).
+        // Verify dynamic scaling with decode_width < 64 (32 rows -> 32-row rotated, 64-row compiled a8_decode).
         let int8_d32 = dense_scratch_layout(
             &weights.dense,
             32,
             capacity,
             Policy::Int8,
-            Some(&with_a8),
+            fitq_decode::Policy::Int8,
+            Some(&with_both),
         )?
         .expect("int8 d32 scratch");
         assert_eq!(int8_d32.extents["rotated"], 32 * max_k * 2);
         assert_eq!(int8_d32.extents["partial"], 32 * max_partial_row);
+        assert_eq!(int8_d32.extents["a8_decode"], expected_a8d);
         assert_eq!(int8_d32.extents["accumulator"], capacity * max_n * 4);
         assert_eq!(int8_d32.extents["a8"], expected_a8);
 
         // Natural-order trellis_input (missing k_order == "fitq2") MUST fail closed (#1158).
-        for policy in [Policy::Exact, Policy::Int8] {
+        for (pre, dec) in [
+            (Policy::Exact, fitq_decode::Policy::Exact),
+            (Policy::Int8, fitq_decode::Policy::Int8),
+        ] {
             let err = dense_scratch_layout(
                 &weights.dense,
                 decode_width,
                 capacity,
-                policy,
+                pre,
+                dec,
                 Some(&natural_input),
             )
             .unwrap_err();
             let msg = format!("{err:#}");
-            assert!(msg.contains("k_order"), "ranks={ranks} policy={policy}: {msg}");
+            assert!(msg.contains("k_order"), "ranks={ranks} pre={pre} dec={dec}: {msg}");
         }
 
-        // Missing A8 programs: exact passes, int8 fails closed naming EXL3_PREFILL=exact.
+        // Missing A8 / A8 decode programs fail closed when requested.
         dense_scratch_layout(
             &weights.dense,
             decode_width,
             capacity,
             Policy::Exact,
+            fitq_decode::Policy::Exact,
             Some(&without_a8),
         )?;
         let err = dense_scratch_layout(
@@ -816,11 +1134,23 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
             decode_width,
             capacity,
             Policy::Int8,
+            fitq_decode::Policy::Exact,
             Some(&without_a8),
         )
         .unwrap_err()
         .to_string();
         assert!(err.contains("EXL3_PREFILL=exact") && err.contains("A8"), "{err}");
+        let err_dec = dense_scratch_layout(
+            &weights.dense,
+            decode_width,
+            capacity,
+            Policy::Int8,
+            fitq_decode::Policy::Int8,
+            Some(&with_a8_only),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_dec.contains("EXL3_DECODE=exact") && err_dec.contains("A8 decode"), "{err_dec}");
 
         // Mismatched fitq_srow_bytes (2 vs FITQ2's 4) fails closed on both exact and int8.
         assert!(dense_scratch_layout(
@@ -828,6 +1158,7 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
             decode_width,
             capacity,
             Policy::Exact,
+            fitq_decode::Policy::Exact,
             Some(&wrong_srow),
         )
         .is_err());
@@ -836,20 +1167,17 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
             decode_width,
             capacity,
             Policy::Int8,
+            fitq_decode::Policy::Int8,
             Some(&wrong_srow),
         )
         .is_err());
 
-        // Full offline planner check with manifest: exact vs int8 owner bytes and other_bytes == 0.
+        // Full offline planner check with manifest: auto (now Int8+Int8), exact, int8+exact, and other_bytes == 0.
         let input = BudgetedPlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
         let mut opts = SimCluster::zero_spark(ranks).plan_options();
         opts.decode_rows = Some(64);
-        opts.layout.as_mut().unwrap().workspace_manifest = Some(a8_path.clone());
+        opts.layout.as_mut().unwrap().workspace_manifest = Some(both_path.clone());
 
-        opts.fitq_prefill = Request::Auto;
-        opts.layout.as_mut().unwrap().fitq_prefill = Request::Auto;
-        let auto_report = input.plan(&opts)?;
-        assert!(auto_report.executable(), "{:?}", auto_report.hints);
         let fitq_bytes = |report: &cuteafd_loader_plan::plan::PlanReport| -> u64 {
             report.memory_layout.as_ref().unwrap().devices[0]
                 .items
@@ -858,7 +1186,15 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
                 .map(|i| i.bytes)
                 .sum()
         };
-        assert_eq!(fitq_bytes(&auto_report), expected_int8_bytes as u64);
+        // Default (EXL3_PREFILL=auto, EXL3_DECODE=exact) on full manifest resolves to
+        // (Int8 prefill, Exact decode).
+        opts.fitq_prefill = Request::Auto;
+        opts.fitq_decode = fitq_decode::Request::EXACT;
+        opts.layout.as_mut().unwrap().fitq_prefill = Request::Auto;
+        opts.layout.as_mut().unwrap().fitq_decode = fitq_decode::Request::EXACT;
+        let auto_report = input.plan(&opts)?;
+        assert!(auto_report.executable(), "{:?}", auto_report.hints);
+        assert_eq!(fitq_bytes(&auto_report), i8_pre_exact_dec.bytes()? as u64);
         assert_eq!(
             auto_report
                 .fitq2
@@ -871,41 +1207,62 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
             0
         );
 
+        // Opt-in EXL3_DECODE=int8 + EXL3_PREFILL=auto resolves to (Int8 prefill, Int8 decode).
+        opts.fitq_prefill = Request::Auto;
+        opts.fitq_decode = fitq_decode::Request::INT8;
+        opts.layout.as_mut().unwrap().fitq_prefill = Request::Auto;
+        opts.layout.as_mut().unwrap().fitq_decode = fitq_decode::Request::INT8;
+        let both_report = input.plan(&opts)?;
+        assert!(both_report.executable(), "{:?}", both_report.hints);
+        assert_eq!(fitq_bytes(&both_report), expected_both_bytes as u64);
+
+        // Explicit Exact prefill + Exact decode.
         opts.fitq_prefill = Request::Exact;
+        opts.fitq_decode = fitq_decode::Request::EXACT;
         opts.layout.as_mut().unwrap().fitq_prefill = Request::Exact;
+        opts.layout.as_mut().unwrap().fitq_decode = fitq_decode::Request::EXACT;
         let exact_report = input.plan(&opts)?;
         assert!(exact_report.executable(), "{:?}", exact_report.hints);
         assert_eq!(fitq_bytes(&exact_report), exact.bytes()? as u64);
 
+        // Explicit Int8 prefill + Exact decode.
         opts.fitq_prefill = Request::Int8;
+        opts.fitq_decode = fitq_decode::Request::EXACT;
         opts.layout.as_mut().unwrap().fitq_prefill = Request::Int8;
-        let int8_report = input.plan(&opts)?;
-        assert!(int8_report.executable(), "{:?}", int8_report.hints);
-        assert_eq!(fitq_bytes(&int8_report), expected_int8_bytes as u64);
-        assert_eq!(
-            auto_report.memory_layout.as_ref().unwrap().pool_tokens,
-            int8_report.memory_layout.as_ref().unwrap().pool_tokens
-        );
-        assert_eq!(
-            int8_report
-                .fitq2
-                .as_ref()
-                .unwrap()
-                .resident_accounting
-                .as_ref()
-                .unwrap()
-                .other_bytes,
-            0
-        );
-        // Smaller FITQ projection scratch leaves at least as large a KV pool.
+        opts.layout.as_mut().unwrap().fitq_decode = fitq_decode::Request::EXACT;
+        let i8_pre_report = input.plan(&opts)?;
+        assert!(i8_pre_report.executable(), "{:?}", i8_pre_report.hints);
+        assert_eq!(fitq_bytes(&i8_pre_report), i8_pre_exact_dec.bytes()? as u64);
         assert!(
-            int8_report.memory_layout.as_ref().unwrap().pool_tokens
+            auto_report.memory_layout.as_ref().unwrap().pool_tokens
                 >= exact_report.memory_layout.as_ref().unwrap().pool_tokens
         );
 
-        // Manifest lacking A8 programs refuses EXL3_PREFILL=auto (which defaults to int8) and
-        // EXL3_PREFILL=int8 at planning time, while explicit EXL3_PREFILL=exact still admits.
+        // Default on a8-only manifest resolves cleanly to (Int8 prefill, Exact decode),
+        // while explicit EXL3_DECODE=int8 refuses at planning time.
+        opts.layout.as_mut().unwrap().workspace_manifest = Some(a8_only_path.clone());
+        opts.fitq_prefill = Request::Auto;
+        opts.fitq_decode = fitq_decode::Request::EXACT;
+        opts.layout.as_mut().unwrap().fitq_prefill = Request::Auto;
+        opts.layout.as_mut().unwrap().fitq_decode = fitq_decode::Request::EXACT;
+        let a8_only_auto = input.plan(&opts)?;
+        assert!(a8_only_auto.executable(), "{:?}", a8_only_auto.hints);
+        assert_eq!(fitq_bytes(&a8_only_auto), i8_pre_exact_dec.bytes()? as u64);
+
+        opts.fitq_decode = fitq_decode::Request::INT8;
+        opts.layout.as_mut().unwrap().fitq_decode = fitq_decode::Request::INT8;
+        assert!(
+            !input.plan(&opts)?.executable(),
+            "expected refusal when A8 decode programs are absent"
+        );
+
+        // Manifest lacking A8 prefill programs refuses EXL3_PREFILL=auto and int8 at planning time,
+        // while explicit EXL3_PREFILL=exact still admits.
         opts.layout.as_mut().unwrap().workspace_manifest = Some(no_a8_path.clone());
+        opts.fitq_prefill = Request::Int8;
+        opts.fitq_decode = fitq_decode::Request::EXACT;
+        opts.layout.as_mut().unwrap().fitq_prefill = Request::Int8;
+        opts.layout.as_mut().unwrap().fitq_decode = fitq_decode::Request::EXACT;
         let refused_int8 = input.plan(&opts)?;
         assert!(!refused_int8.executable(), "expected refusal for int8 when A8 programs are absent");
         opts.fitq_prefill = Request::Auto;
@@ -920,7 +1277,9 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
         // Manifest with natural-order trellis_input refuses planning for both Exact and Int8.
         opts.layout.as_mut().unwrap().workspace_manifest = Some(natural_path.clone());
         opts.fitq_prefill = Request::Exact;
+        opts.fitq_decode = fitq_decode::Request::EXACT;
         opts.layout.as_mut().unwrap().fitq_prefill = Request::Exact;
+        opts.layout.as_mut().unwrap().fitq_decode = fitq_decode::Request::EXACT;
         let refused_natural = input.plan(&opts)?;
         assert!(!refused_natural.executable(), "expected refusal on natural-order trellis_input");
     }
@@ -1092,16 +1451,16 @@ fn drafter_contract_validates_nvfp4_bf16_softcap_and_manifest() -> Result<()> {
     assert_eq!(bf16_tp1.required_bf16_shapes()?.len(), 8);
 
     // Manifest fail-closed validation.
-    let full_manifest = manifest_with_glimmer_draft(glimmer_manifest(true, 4, true), true, None);
+    let full_manifest = manifest_with_glimmer_draft(glimmer_manifest(true, true, 4, true), true, None);
     nvfp4_tp1.validate_manifest(&full_manifest)?;
     nvfp4_tp2.validate_manifest(&full_manifest)?;
     bf16_tp1.validate_manifest(&full_manifest)?;
 
-    let no_nvfp4 = manifest_with_glimmer_draft(glimmer_manifest(true, 4, true), false, None);
+    let no_nvfp4 = manifest_with_glimmer_draft(glimmer_manifest(true, true, 4, true), false, None);
     assert!(nvfp4_tp1.validate_manifest(&no_nvfp4).is_err());
     bf16_tp1.validate_manifest(&no_nvfp4)?;
 
-    let no_conv = manifest_with_glimmer_draft(glimmer_manifest(true, 4, true), true, Some("draft_bf16_k6656_n1664"));
+    let no_conv = manifest_with_glimmer_draft(glimmer_manifest(true, true, 4, true), true, Some("draft_bf16_k6656_n1664"));
     assert!(nvfp4_tp1.validate_manifest(&no_conv).is_err());
     assert!(bf16_tp1.validate_manifest(&no_conv).is_err());
 
@@ -1351,5 +1710,278 @@ fn real_checkpoint_dflash2_admission_and_memory_breakdown() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn bucketed_decode_graphs_admission_reserves_and_tp_parity() -> Result<()> {
+    use crate::plan::admission::{
+        decode_graph_rungs, graph_keys_per_rung, graph_policy, resolve_buckets, BUCKETS_QUALIFIED,
+    };
+    use cuteafd_loader_placement::{
+        placement::graph_reserve, serving_capacity::decode_graph_buckets::BucketsMode,
+    };
+    use cuteafd_loader_plan::plan::testing::{BudgetedPlanInput, SimCluster};
+
+    assert!(BUCKETS_QUALIFIED);
+    assert!(!resolve_buckets(BucketsMode::Off, true, 64)?);
+    assert!(!resolve_buckets(BucketsMode::Off, false, 64)?);
+    assert!(resolve_buckets(BucketsMode::Auto, true, 64)?);
+    assert!(!resolve_buckets(BucketsMode::Auto, false, 64)?);
+    assert!(resolve_buckets(BucketsMode::On, true, 64)?);
+    assert!(resolve_buckets(BucketsMode::On, false, 64).is_err());
+    assert!(resolve_buckets(BucketsMode::On, true, 0).is_err());
+
+    assert_eq!(decode_graph_rungs(64, false), vec![64]);
+    assert_eq!(decode_graph_rungs(64, true), vec![1, 4, 8, 16, 32, 48, 64]);
+    assert_eq!(
+        decode_graph_rungs(128, true),
+        vec![1, 4, 8, 16, 32, 48, 64, 96, 128]
+    );
+    assert_eq!(decode_graph_rungs(24, true), vec![1, 4, 8, 16, 24]);
+    assert_eq!(decode_graph_rungs(1, true), vec![1]);
+    assert_eq!(graph_keys_per_rung(1, 52), 1);
+    assert_eq!(graph_keys_per_rung(2, 52), 104);
+
+    // Reserve pricing under default memory policy (no env override).
+    cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| -> Result<()> {
+        let (tp1_off, a_off) = graph_policy(1, 0, 52, false, false, 64, false, 96 << 30)?;
+        assert_eq!((tp1_off.bytes, a_off), (0, false));
+
+        // TP1 unbucketed: BF16 keeps measured 4 MiB (#1073); FITQ2 uses 16 MiB @ D64 / 32 MiB @ D128.
+        let (tp1_fixed_bf16, a_fixed_bf16) = graph_policy(1, 0, 52, true, false, 64, false, 96 << 30)?;
+        assert_eq!((tp1_fixed_bf16.bytes, a_fixed_bf16), (4 << 20, false));
+        let (tp1_fixed_fitq, a_fixed_fitq) = graph_policy(1, 0, 52, true, false, 64, true, 96 << 30)?;
+        assert_eq!((tp1_fixed_fitq.bytes, a_fixed_fitq), (16 << 20, true));
+        let (tp1_fixed_fitq128, _) = graph_policy(1, 0, 52, true, false, 128, true, 96 << 30)?;
+        assert_eq!(tp1_fixed_fitq128.bytes, 32 << 20);
+
+        // TP1 bucketed (measured SM120 working sets via resolve_working_set):
+        // BF16 (#31921: W1=14 MiB -> soft 110 MiB, hard 114 MiB @ D64; 128 MiB @ D128)
+        let (tp1_bf16_b64, a_bf16_b64) = graph_policy(1, 0, 52, true, true, 64, false, 96 << 30)?;
+        assert_eq!((tp1_bf16_b64.base_bytes, tp1_bf16_b64.bytes, a_bf16_b64), (110 << 20, 114 << 20, false));
+        let (tp1_bf16_b128, a_bf16_b128) = graph_policy(1, 0, 52, true, true, 128, false, 96 << 30)?;
+        assert_eq!((tp1_bf16_b128.base_bytes, tp1_bf16_b128.bytes, a_bf16_b128), (124 << 20, 128 << 20, true));
+
+        // FITQ2-K6 (#31912: W1=46 MiB -> soft 142 MiB, hard 158 MiB @ D64; 204 MiB @ D128)
+        let (tp1_fitq_b64, a_fitq_b64) = graph_policy(1, 0, 52, true, true, 64, true, 96 << 30)?;
+        assert_eq!((tp1_fitq_b64.base_bytes, tp1_fitq_b64.bytes, a_fitq_b64), (142 << 20, 158 << 20, false));
+        let (tp1_fitq_b128, a_fitq_b128) = graph_policy(1, 0, 52, true, true, 128, true, 96 << 30)?;
+        assert_eq!((tp1_fitq_b128.base_bytes, tp1_fitq_b128.bytes, a_fitq_b128), (188 << 20, 204 << 20, true));
+
+        // TP2 unbucketed (16 MiB) and bucketed (104 MiB BF16, 158 MiB FITQ2 floor @ D64), symmetric across ranks.
+        let (tp2_fixed0, a2_fixed0) = graph_policy(2, 0, 52, true, false, 64, false, 96 << 30)?;
+        let (tp2_fixed1, a2_fixed1) = graph_policy(2, 1, 52, true, false, 64, false, 96 << 30)?;
+        assert_eq!((tp2_fixed0.bytes, a2_fixed0), (16 << 20, true));
+        assert_eq!((tp2_fixed1.bytes, a2_fixed1), (16 << 20, true));
+
+        let (tp2_b0, a2_b0) = graph_policy(2, 0, 52, true, true, 64, false, 96 << 30)?;
+        let (tp2_b1, a2_b1) = graph_policy(2, 1, 52, true, true, 64, false, 96 << 30)?;
+        assert_eq!((tp2_b0.bytes, a2_b0), (104 << 20, true));
+        assert_eq!((tp2_b1.bytes, a2_b1), (104 << 20, true));
+
+        let (tp2_fitq0, a2_fitq0) = graph_policy(2, 0, 52, true, true, 64, true, 96 << 30)?;
+        assert_eq!((tp2_fitq0.bytes, a2_fitq0), (158 << 20, true));
+        Ok(())
+    })?;
+
+    // Full planner integration across TP1 and TP2 with canonical graph reserve owners and other_bytes == 0.
+    // Fixture is FITQ2-K6; Auto now resolves to bucketed graphs (BUCKETS_QUALIFIED = true).
+    let dir = tempfile::tempdir()?;
+    fixture(dir.path())?;
+    let input = BudgetedPlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+    for (ranks, expected_fixed, expected_bucketed) in [
+        (1usize, 16u64 << 20, 158u64 << 20),
+        (2usize, 16u64 << 20, 158u64 << 20),
+    ] {
+        for (mode, expected_reserve) in [
+            (BucketsMode::Off, expected_fixed),
+            (BucketsMode::Auto, expected_bucketed),
+            (BucketsMode::On, expected_bucketed),
+        ] {
+            let mut opts = SimCluster::zero_spark(ranks).context(32768).plan_options();
+            opts.layout.as_mut().unwrap().decode_graph_buckets = mode;
+            let report = input.plan(&opts)?;
+            assert!(report.executable(), "ranks={ranks} mode={mode:?}: {:?}", report.hints);
+            assert_eq!(
+                report
+                    .fitq2
+                    .as_ref()
+                    .unwrap()
+                    .resident_accounting
+                    .as_ref()
+                    .unwrap()
+                    .other_bytes,
+                0
+            );
+            let layout = report.memory_layout.as_ref().unwrap();
+            assert_eq!(layout.devices.len(), ranks);
+            for (rank, device) in layout.devices.iter().enumerate() {
+                let owners: Vec<_> = device
+                    .items
+                    .iter()
+                    .filter(|i| graph_reserve::is_source(&i.group))
+                    .map(|i| (i.group.as_str(), i.bytes))
+                    .collect();
+                assert_eq!(
+                    owners,
+                    vec![(graph_reserve::source(&format!("glimmer.graphs.{rank}")).as_str(), expected_reserve)],
+                    "ranks={ranks} rank={rank} mode={mode:?}"
+                );
+            }
+        }
+        // DECODE_GRAPH_BUCKETS=on with DECODE_GRAPHS=off fails closed on both TP1 and TP2.
+        let mut opts = SimCluster::zero_spark(ranks).context(32768).plan_options();
+        opts.layout.as_mut().unwrap().decode_graphs = false;
+        opts.layout.as_mut().unwrap().decode_graph_buckets = BucketsMode::On;
+        assert!(!input.plan(&opts)?.executable(), "ranks={ranks}");
+    }
+    Ok(())
+}
+
+#[test]
+fn stage_b_attention_and_bms_workspace_admission_matches_tp1_tp2_and_zero_other_bytes() -> Result<()> {
+    use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode;
+    use cuteafd_loader_plan::plan::testing::{BudgetedPlanInput, SimCluster};
+    use GqaRowServingLayout::{Bf16, I4mr, I8, I8I4m};
+
+    // Exact split-K attention scratch formulas match SparkInfer muse_glimmer.attention_scratch_bytes.
+    assert_eq!(attention_scratch_bytes(32, 64, 32)?, 33_816_576);
+    assert_eq!(attention_scratch_bytes(32, 128, 32)?, 67_633_152);
+    assert_eq!(attention_scratch_bytes(16, 64, 32)?, 16_908_288);
+    assert_eq!(attention_scratch_bytes(16, 128, 32)?, 33_816_576);
+    assert_eq!(attention_scratch_bytes(32, 64, 1)?, 1024);
+
+    let dir = tempfile::tempdir()?;
+    fixture(dir.path())?;
+    let input = BudgetedPlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+    let cfg = Config::parse(&config())?;
+
+    for world in [1usize, 2] {
+        for (full, sliding) in [(Bf16, Bf16), (I8, I8), (I8I4m, I8), (I4mr, I8)] {
+            let formats = MuseKvFormats { full, sliding };
+            let mut opts = SimCluster::zero_spark(world).context(32768).plan_options();
+            opts.decode_rows = Some(64);
+            opts.layout.as_mut().unwrap().glimmer_kv = formats;
+            let report = input.plan(&opts)?;
+            assert!(
+                report.executable(),
+                "world={world} {formats:?}: {:?}",
+                report.hints
+            );
+            assert_eq!(
+                report
+                    .fitq2
+                    .as_ref()
+                    .unwrap()
+                    .resident_accounting
+                    .as_ref()
+                    .unwrap()
+                    .other_bytes,
+                0
+            );
+            let kv = KvLayout::new(&cfg, world, formats, 64)?;
+            let ws = RankWorkspace::new(&cfg, &kv, world, 64, 4096, 16, 32768)?;
+            let device = &report.memory_layout.as_ref().unwrap().devices[0];
+            let group_bytes = |group: &str| -> u64 {
+                device
+                    .items
+                    .iter()
+                    .filter(|i| i.group == group)
+                    .map(|i| i.bytes)
+                    .sum()
+            };
+            assert_eq!(group_bytes("attention split-K scratch"), ws.attn_scratch_bytes as u64);
+            assert_eq!(group_bytes("sliding step KV records"), ws.kv_step_bytes as u64);
+            assert_eq!(group_bytes("step rotary cos/sin"), (ws.rope_cos_bytes + ws.rope_sin_bytes) as u64);
+            assert_eq!(group_bytes("row descriptors"), ws.metadata_bytes as u64);
+            assert_eq!(group_bytes("full KV page table"), ws.pages_bytes as u64);
+            assert_eq!(group_bytes("decode live-rows header"), ws.step_header_bytes as u64);
+            if let Some(bms) = ws.bms {
+                assert_eq!(
+                    group_bytes(cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER),
+                    bms.launch_rows_bytes as u64
+                );
+                assert_eq!(
+                    group_bytes(cuteafd_core::KV_BMS_SEAL_LIST_OWNER),
+                    bms.seal_banks.bytes()?
+                );
+                assert_eq!(group_bytes("bms staging slots"), bms.staging_slots_bytes as u64);
+            } else {
+                assert_eq!(group_bytes(cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER), 0);
+                assert_eq!(group_bytes(cuteafd_core::KV_BMS_SEAL_LIST_OWNER), 0);
+                assert_eq!(group_bytes("bms staging slots"), 0);
+            }
+            // Verify pinned ordered upload mirror totals match RankWorkspace byte-for-byte.
+            let host = report.host_ledger.as_ref().unwrap();
+            let pinned_uploads: u64 = host
+                .items
+                .iter()
+                .filter(|i| {
+                    i.group == "ordered text uploads"
+                        || i.group == cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER
+                })
+                .map(|i| i.bytes)
+                .sum();
+            assert_eq!(
+                pinned_uploads,
+                (world * ws.total_pinned_upload_bytes()) as u64,
+                "world={world} {formats:?}"
+            );
+        }
+    }
+
+    // Manifest missing glimmer/glimmer2 attention programs fails closed during solve.
+    let empty_manifest = dir.path().join("no_attn_PROGRAMS.json");
+    std::fs::write(&empty_manifest, br#"{"families":{},"programs":[]}"#)?;
+    let mut opts = SimCluster::zero_spark(1).context(32768).plan_options();
+    opts.layout.as_mut().unwrap().workspace_manifest = Some(empty_manifest);
+    let bad = input.plan(&opts)?;
+    assert!(!bad.executable(), "manifest lacking glimmer attention must fail closed");
+
+    // Bucketed mode requires *_live twins (attention AND dense a8_decode_live) when manifest is provided.
+    let exact_only = dir.path().join("exact_only_PROGRAMS.json");
+    let mut m = glimmer_manifest(true, true, 4, true);
+    m["programs"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|p| !p["name"].as_str().unwrap_or("").ends_with("_live"));
+    std::fs::write(&exact_only, serde_json::to_vec(&m)?)?;
+    let mut opts = SimCluster::zero_spark(1).context(32768).plan_options();
+    opts.layout.as_mut().unwrap().workspace_manifest = Some(exact_only);
+    opts.layout.as_mut().unwrap().decode_graph_buckets = BucketsMode::Off;
+    assert!(input.plan(&opts)?.executable(), "exact-only manifest passes when buckets=off");
+    opts.layout.as_mut().unwrap().decode_graph_buckets = BucketsMode::On;
+    assert!(!input.plan(&opts)?.executable(), "exact-only manifest must fail closed when buckets=on");
+
+    // Full manifest with attention + dense *_live passes when buckets=on, but stripping
+    // only a8_decode_live fails closed under buckets=on!
+    let full_live = dir.path().join("full_live_PROGRAMS.json");
+    let full_m = glimmer_manifest(true, true, 4, true);
+    std::fs::write(&full_live, serde_json::to_vec(&full_m)?)?;
+    opts.layout.as_mut().unwrap().workspace_manifest = Some(full_live);
+    opts.layout.as_mut().unwrap().decode_graph_buckets = BucketsMode::On;
+    assert!(input.plan(&opts)?.executable(), "full live manifest passes when buckets=on");
+
+    let missing_a8d_live = dir.path().join("missing_a8d_live_PROGRAMS.json");
+    let mut no_a8d_live = full_m;
+    no_a8d_live["programs"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|p| !p["name"].as_str().unwrap_or("").ends_with("_a8_decode_live"));
+    std::fs::write(&missing_a8d_live, serde_json::to_vec(&no_a8d_live)?)?;
+    opts.layout.as_mut().unwrap().workspace_manifest = Some(missing_a8d_live);
+    // Default EXL3_DECODE=exact does not require a8_decode_live twins; opt-in EXL3_DECODE=int8 fails closed.
+    assert!(
+        input.plan(&opts)?.executable(),
+        "default EXL3_DECODE=exact passes when only a8_decode_live is absent"
+    );
+    opts.fitq_decode = cuteafd_loader_placement::plan::fitq_decode::Request::INT8;
+    opts.layout.as_mut().unwrap().fitq_decode =
+        cuteafd_loader_placement::plan::fitq_decode::Request::INT8;
+    assert!(
+        !input.plan(&opts)?.executable(),
+        "manifest missing a8_decode_live must fail closed when buckets=on and EXL3_DECODE=int8"
+    );
     Ok(())
 }

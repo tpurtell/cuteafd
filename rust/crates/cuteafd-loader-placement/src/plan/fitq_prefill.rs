@@ -360,6 +360,8 @@ impl fmt::Display for Policy {
     }
 }
 impl Policy {
+    /// Whether this resolved policy selects INT8 activations.
+    pub fn is_int8(self) -> bool { self == Self::Int8 }
     /// Whether FITQ dense core projections (attention, dense and shared FFN; never the LM
     /// head) take the A8 prefill route.
     pub fn dense(self) -> bool { self == Self::Int8 }

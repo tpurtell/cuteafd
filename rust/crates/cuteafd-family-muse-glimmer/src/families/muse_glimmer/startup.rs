@@ -3,12 +3,14 @@ use super::{
     backend::Glimmer,
     draft::{self, GlimmerDraft},
     engine::{Engine, Kv, Rank},
+    live_rows,
+    programs::AttentionProgramFilter,
     serve::{self, ServeArgs},
     vision::Binding,
     weights::{ExactProjections, Weights},
 };
 use crate::shared::{
-    decode_graph,
+    decode_graph::{self, DecodeGraphBuckets, DecodeGraphState, LiveDecodeRequirements},
     inventory::{InventoryPhase, RuntimeInventory},
     memory::{device::Device, weight_arena::DeviceWeightArena},
     prefix::budget::HostBudget,
@@ -42,6 +44,7 @@ pub(super) struct FitqProgramFilter {
     outputs: BTreeSet<(usize, &'static str)>,
     tp2: bool,
     include_a8: bool,
+    include_a8_decode: bool,
 }
 
 impl FitqProgramFilter {
@@ -49,6 +52,7 @@ impl FitqProgramFilter {
         dense: &[cuteafd_loader_placement::formats::fitq2::DenseProjectionStaging],
         tp2: bool,
         include_a8: bool,
+        include_a8_decode: bool,
     ) -> Self {
         use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
         let mut inputs = BTreeSet::new();
@@ -68,11 +72,12 @@ impl FitqProgramFilter {
             outputs,
             tp2,
             include_a8,
+            include_a8_decode,
         }
     }
 
     /// Match only Muse-Glimmer FITQ2-K6 dense programs and their H128 transform
-    /// dependencies (`trellis_glimmer_*_fitq_q4k6[_a8][_live]`,
+    /// dependencies (`trellis_glimmer_*_fitq_q4k6[_a8|_a8_decode][_live]`,
     /// `trellis_input_k*_bf16_fitq2[_live]`, `trellis_output_n*_{bf16,f32}[_live]`,
     /// and Glimmer `h128` helpers). Excludes natural-order `trellis_input_k*_bf16`
     /// and every other family's `fitq_q4k6` programs (`qwen4moe_*`, `glmf_*`, `nemochonk_*`, etc.).
@@ -92,6 +97,9 @@ impl FitqProgramFilter {
                 return true;
             }
             if self.include_a8 && rest.ends_with("_fitq_q4k6_a8") {
+                return true;
+            }
+            if self.include_a8_decode && rest.ends_with("_fitq_q4k6_a8_decode") {
                 return true;
             }
             return rest.contains("h128");
@@ -150,13 +158,38 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
         .context("Glimmer checkpoint view")?;
     crate::cli::publish_core_view(view);
     let checkpoint = Checkpoint::open(&args.snapshot)?;
-    let fitq_prefill =
-        admission::fitq_prefill_policy(&checkpoint.source, args.fitq_prefill, width as u32)?;
     let binding = Binding::from_view(view, checkpoint.config.vocab_size)?;
     let cfg = Rc::new(checkpoint.config.clone());
     let layouts = (0..world)
         .map(|i| checkpoint.weights(i, world))
         .collect::<Result<Vec<_>>>()?;
+    let has_dense = layouts.iter().any(|l| !l.dense.is_empty());
+    let manifest_json = if has_dense {
+        let raw = std::fs::read(&args.manifest)
+            .with_context(|| format!("read Glimmer manifest {}", args.manifest.display()))?;
+        Some(
+            serde_json::from_slice::<serde_json::Value>(&raw)
+                .with_context(|| format!("parse Glimmer manifest {}", args.manifest.display()))?,
+        )
+    } else {
+        None
+    };
+    let fitq_dense = has_dense.then_some(layouts[0].dense.as_slice());
+    let fitq_prefill = admission::fitq_prefill_policy_with_manifest(
+        &checkpoint.source,
+        args.fitq_prefill,
+        width as u32,
+        fitq_dense,
+        manifest_json.as_ref(),
+        width.max(prefill),
+    )?;
+    let fitq_decode = admission::fitq_decode_policy_with_manifest(
+        &checkpoint.source,
+        args.fitq_decode,
+        width as u32,
+        fitq_dense,
+        manifest_json.as_ref(),
+    )?;
     // SAFETY: operator-selected native ABI. Library outlives streams, executables and all device owners.
     let lib = unsafe { NativeLibrary::load(&args.native_lib)? };
     lib.cuda_set_device(ids[0])?;
@@ -199,6 +232,21 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
         .transpose()?;
     let mut projections = std::collections::BTreeMap::new();
     let owner = admission::vision_owner(args.vision.vision, args.vision.vision_replicas, world)?;
+    let kv_formats = args.kv_formats()?;
+    let kv_ring = cuteafd_loader_muse_glimmer::families::muse_glimmer::KvLayout::new(
+        &cfg,
+        world,
+        kv_formats,
+        width as u64,
+    )?
+    .ring
+    .rows;
+    let attn_filter = AttentionProgramFilter::for_rank(
+        world,
+        kv_formats,
+        kv_ring,
+        args.decode_graph_buckets != DecodeGraphBuckets::Off,
+    )?;
     let mut vision_modules = None;
     let inventory = RuntimeInventory::measure(&lib, &ids, InventoryPhase::PreWeight, |id| {
         let rank = ids
@@ -206,15 +254,27 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
             .position(|&x| x == id)
             .context("unknown Glimmer rank")?;
         let package = &programs[rank];
+        let (attn_loaded, attn_skipped) = package.load_matching(|s| attn_filter.matches(s))?;
+        tracing::info!(
+            rank,
+            loaded = attn_loaded,
+            skipped = attn_skipped,
+            "Glimmer Stage B attention programs loaded"
+        );
         if !layouts[rank].dense.is_empty() {
-            let filter =
-                FitqProgramFilter::for_rank(&layouts[rank].dense, world == 2, fitq_prefill.dense());
+            let filter = FitqProgramFilter::for_rank(
+                &layouts[rank].dense,
+                world == 2,
+                fitq_prefill.dense(),
+                fitq_decode.is_int8(),
+            );
             let (loaded, skipped) = package.load_matching(|s| filter.matches(s))?;
             tracing::info!(
                 rank,
                 loaded,
                 skipped,
                 a8 = fitq_prefill.dense(),
+                a8_decode = fitq_decode.is_int8(),
                 "Glimmer FITQ programs loaded"
             );
         }
@@ -292,6 +352,7 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
         decode_rows: width as u32,
         decode_lanes: 1,
         decode_graphs: args.decode_graphs,
+        decode_graph_buckets: args.decode_graph_buckets.into(),
         glimmer_kv: args.kv_formats()?,
         pool_tokens: args.pool_tokens,
         concurrency: args.max_sequences as u64,
@@ -305,6 +366,7 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
             .checked_mul(1 << 20)
             .context("Glimmer prefix mark overflow")?,
         fitq_prefill: args.fitq_prefill,
+        fitq_decode: args.fitq_decode,
         workspace_manifest: Some(args.manifest.clone()),
         glimmer_drafter_snapshot: args.draft.clone(),
         windowed_draft_kv: Some(args.draft_kv_cache),
@@ -349,7 +411,13 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
             "native_sha256":hash(lib.loaded_path())?,"programs_sha256":hash(&args.manifest)?,
             "layout":format!("Glimmer/TP{world}/C{}/pool{}/width{width}",args.max_sequences,plan.pool_tokens),
             "devices":inventory.gpus,"spark_world":0,"onboard_layers":0,"prefill":plan.decisions.prefill,
-            "graph_basis":{"basis":"bytes","enabled":args.decode_graphs,"buckets":false,"reserve_policy":policies}
+            "graph_basis":{
+                "basis":"bytes",
+                "enabled":args.decode_graphs,
+                "buckets":admitted.decode_graph_buckets,
+                "bucket_rungs":&admitted.decode_graph_rungs,
+                "reserve_policy":policies
+            }
         }
     }));
     cuteafd_bench::context::set_family(ID);
@@ -366,11 +434,17 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
     if admitted.drafter.is_some() {
         cuteafd_bench::context::set_resolved("draft-kv-cache", args.draft_kv_cache.label());
     }
-    let has_dense = layouts.iter().any(|l| !l.dense.is_empty());
     let (prefill_value, prefill_default) = cuteafd_loader_placement::plan::fitq_prefill::reported(
         args.fitq_prefill,
         |request| {
-            let policy = admission::fitq_prefill_policy(&checkpoint.source, request, width as u32)?;
+            let policy = admission::fitq_prefill_policy_with_manifest(
+                &checkpoint.source,
+                request,
+                width as u32,
+                fitq_dense,
+                manifest_json.as_ref(),
+                width.max(prefill),
+            )?;
             Ok(if has_dense {
                 vec![("core", policy)]
             } else {
@@ -382,6 +456,11 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
         "exl3-prefill",
         &prefill_value,
         &prefill_default,
+    );
+    cuteafd_bench::context::set_resolved_with_default(
+        "exl3-decode",
+        &fitq_decode.to_string(),
+        "exact",
     );
     let mut ready = serve::Ready::load(
         args,
@@ -399,7 +478,11 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
             DeviceWeightArena::new(d, l.arena.clone(), ArenaTag::weights("glimmer/target"))
         })
         .collect::<Result<Vec<_>>>()?;
+    let live_buckets = (args.decode_graph_buckets != DecodeGraphBuckets::Off)
+        .then(|| admission::decode_graph_rungs(width, true));
     let mut ranks = Vec::new();
+    let mut bf16_edges = Vec::new();
+    let mut dense_edges = Vec::new();
     for (rank, &device) in devices.iter().enumerate() {
         let weights = device.run(|| {
             Weights::mount(
@@ -414,6 +497,8 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
                 width,
                 width.max(prefill),
                 admitted.fitq_prefill,
+                admitted.fitq_decode,
+                live_buckets.as_deref(),
                 admitted.dense_scratch[rank].as_ref(),
             )
         })?;
@@ -431,15 +516,61 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
             cfg.clone(),
             Rc::new(kv),
             Rc::new(weights),
+            &programs[rank],
             rank,
             world,
             plan.request.context.maximum as usize,
             policies[rank].bytes,
             prefill,
         )?;
+        let (rank_bf16, rank_dense) = r.route_thresholds(width)?;
+        bf16_edges.extend(rank_bf16);
+        dense_edges.extend(rank_dense);
         decode_graph::device::set_reserve_policy(device.id, policies[rank])?;
         ranks.push(r);
     }
+    bf16_edges.sort_unstable();
+    bf16_edges.dedup();
+    dense_edges.sort_unstable();
+    dense_edges.dedup();
+    let thresholds = live_rows::thresholds(&bf16_edges, &dense_edges);
+    let mut missing_live: Vec<String> = ranks
+        .iter()
+        .flat_map(|r| r.missing_live_programs())
+        .collect();
+    missing_live.sort();
+    missing_live.dedup();
+    let graph_state = DecodeGraphState::effective(args.decode_graphs, policies.iter().copied());
+    let bucketed = live_rows::resolve(
+        args.decode_graph_buckets,
+        live_rows::QUALIFIED,
+        graph_state,
+        width,
+        || LiveDecodeRequirements::checked(missing_live, Vec::new()),
+        &thresholds,
+    )?;
+    live_rows::check_charged(bucketed, admitted.decode_graph_buckets)?;
+    let bucket_rungs = admission::decode_graph_rungs(width, bucketed);
+    cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
+        "memory_reconciliation_provenance":{
+            "schema_version":1,"family":ID,"source_commit":cuteafd_core::build_identity().commit(),
+            "source_dirty":cuteafd_core::build_identity().dirty(),"toolchain":crate::shared::BUILD_TOOLCHAIN,
+            "native_sha256":hash(lib.loaded_path())?,"programs_sha256":hash(&args.manifest)?,
+            "layout":format!("Glimmer/TP{world}/C{}/pool{}/width{width}",args.max_sequences,plan.pool_tokens),
+            "devices":inventory.gpus,"spark_world":0,"onboard_layers":0,"prefill":plan.decisions.prefill,
+            "graph_basis":{
+                "basis":"bytes",
+                "enabled":args.decode_graphs,
+                "buckets":bucketed,
+                "bucket_rungs":bucket_rungs,
+                "reserve_policy":policies
+            }
+        }
+    }));
+    cuteafd_bench::context::set_resolved(
+        "decode-graph-buckets",
+        if bucketed { "on" } else { "off" },
+    );
     let media = std::mem::take(&mut ready.push);
     if media.records().operands.is_empty() && media.records().steps.is_empty() {
         media.commit()?;
@@ -461,7 +592,7 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
         })
         .transpose()?;
     lib.cuda_set_device(ids[0])?;
-    let mut engine = Engine::new_with_draft(ranks, draft)?;
+    let mut engine = Engine::new_with_draft(ranks, bucketed, draft)?;
     engine.prewarm(args.decode_graphs)?;
     let backend = Glimmer::new(
         engine,
@@ -478,7 +609,7 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
 mod tests {
     use super::*;
 
-    fn test_filter(tp2: bool, include_a8: bool) -> FitqProgramFilter {
+    fn test_filter(tp2: bool, include_a8: bool, include_a8_decode: bool) -> FitqProgramFilter {
         if tp2 {
             FitqProgramFilter {
                 inputs: BTreeSet::from([2048, 6656, 9984]),
@@ -490,6 +621,7 @@ mod tests {
                 ]),
                 tp2: true,
                 include_a8,
+                include_a8_decode,
             }
         } else {
             FitqProgramFilter {
@@ -502,6 +634,7 @@ mod tests {
                 ]),
                 tp2: false,
                 include_a8,
+                include_a8_decode,
             }
         }
     }
@@ -513,18 +646,20 @@ mod tests {
         cuteafd_loader_muse_glimmer::families::muse_glimmer::testing::fixture(dir.path())?;
         let ck = Checkpoint::open(dir.path())?;
         assert_eq!(
-            FitqProgramFilter::for_rank(&ck.weights(0, 1)?.dense, false, true),
-            test_filter(false, true)
+            FitqProgramFilter::for_rank(&ck.weights(0, 1)?.dense, false, true, true),
+            test_filter(false, true, true)
         );
         assert_eq!(
-            FitqProgramFilter::for_rank(&ck.weights(0, 2)?.dense, true, false),
-            test_filter(true, false)
+            FitqProgramFilter::for_rank(&ck.weights(0, 2)?.dense, true, false, false),
+            test_filter(true, false, false)
         );
 
-        let tp1_exact = test_filter(false, false);
-        let tp1_a8 = test_filter(false, true);
-        let tp2_exact = test_filter(true, false);
-        let tp2_a8 = test_filter(true, true);
+        let tp1_exact = test_filter(false, false, false);
+        let tp1_a8 = test_filter(false, true, false);
+        let tp1_both = test_filter(false, true, true);
+        let tp2_exact = test_filter(true, false, false);
+        let tp2_a8 = test_filter(true, true, false);
+        let tp2_both = test_filter(true, true, true);
 
         let tp1_linear = [
             "dense_trellis_k6_trellis_glimmer_q_fitq_q4k6",
@@ -573,6 +708,7 @@ mod tests {
             "dense_trellis_k6_trellis_input_k6656_bf16_live",
             "dense_trellis_k6_trellis_qwen4moe_qkv_fitq_q4k6",
             "dense_trellis_k6_trellis_qwen4moe_qkv_fitq_q4k6_a8",
+            "dense_trellis_k6_trellis_qwen4moe_qkv_fitq_q4k6_a8_decode",
             "dense_trellis_k6_trellis_glmf_q_a_fitq_q4k6",
             "dense_trellis_k6_trellis_glmf_q_a_fitq_q4k6_a8",
             "dense_trellis_k6_trellis_glmf_dense_down_tp2_fitq_q4k6",
@@ -591,47 +727,67 @@ mod tests {
 
         for name in tp1_linear {
             let a8 = format!("{name}_a8");
+            let a8d = format!("{name}_a8_decode");
+            let a8d_live = format!("{name}_a8_decode_live");
             let live = format!("{name}_live");
             assert!(tp1_exact.matches(name), "tp1 exact must include {name}");
             assert!(tp1_exact.matches(&live), "tp1 exact must include {live}");
             assert!(!tp1_exact.matches(&a8), "tp1 exact must exclude {a8}");
+            assert!(!tp1_exact.matches(&a8d), "tp1 exact must exclude {a8d}");
+            assert!(!tp1_exact.matches(&a8d_live), "tp1 exact must exclude {a8d_live}");
             assert!(tp1_a8.matches(name), "tp1 a8 must include {name}");
             assert!(tp1_a8.matches(&a8), "tp1 a8 must include {a8}");
+            assert!(!tp1_a8.matches(&a8d), "tp1 a8-only must exclude {a8d}");
+            assert!(tp1_both.matches(&a8d), "tp1 both must include {a8d}");
+            assert!(tp1_both.matches(&a8d_live), "tp1 both must include {a8d_live}");
             assert!(!tp2_exact.matches(name), "tp2 must exclude tp1 {name}");
             assert!(!tp2_a8.matches(&a8), "tp2 must exclude tp1 {a8}");
+            assert!(!tp2_both.matches(&a8d), "tp2 must exclude tp1 {a8d}");
+            assert!(!tp2_both.matches(&a8d_live), "tp2 must exclude tp1 {a8d_live}");
         }
         for name in tp2_linear {
             let a8 = format!("{name}_a8");
+            let a8d = format!("{name}_a8_decode");
+            let a8d_live = format!("{name}_a8_decode_live");
             assert!(tp2_exact.matches(name), "tp2 exact must include {name}");
             assert!(!tp2_exact.matches(&a8), "tp2 exact must exclude {a8}");
+            assert!(!tp2_exact.matches(&a8d), "tp2 exact must exclude {a8d}");
             assert!(tp2_a8.matches(name), "tp2 a8 must include {name}");
             assert!(tp2_a8.matches(&a8), "tp2 a8 must include {a8}");
+            assert!(!tp2_a8.matches(&a8d), "tp2 a8-only must exclude {a8d}");
+            assert!(tp2_both.matches(&a8d), "tp2 both must include {a8d}");
+            assert!(tp2_both.matches(&a8d_live), "tp2 both must include {a8d_live}");
             assert!(!tp1_exact.matches(name), "tp1 must exclude tp2 {name}");
             assert!(!tp1_a8.matches(&a8), "tp1 must exclude tp2 {a8}");
+            assert!(!tp1_both.matches(&a8d), "tp1 must exclude tp2 {a8d}");
         }
         for name in tp1_deps {
             assert!(tp1_exact.matches(name), "tp1 exact must include dep {name}");
             assert!(tp1_a8.matches(name), "tp1 a8 must include dep {name}");
+            assert!(tp1_both.matches(name), "tp1 both must include dep {name}");
         }
         for name in tp2_deps {
             assert!(tp2_exact.matches(name), "tp2 exact must include dep {name}");
             assert!(tp2_a8.matches(name), "tp2 a8 must include dep {name}");
+            assert!(tp2_both.matches(name), "tp2 both must include dep {name}");
         }
         // TP1 does not load TP2's F32 output, and TP2 does not load TP1's BF16 H output.
-        assert!(!tp1_a8.matches("dense_trellis_k6_trellis_output_n6656_f32"));
-        assert!(!tp2_a8.matches("dense_trellis_k6_trellis_output_n6656_bf16"));
+        assert!(!tp1_both.matches("dense_trellis_k6_trellis_output_n6656_f32"));
+        assert!(!tp2_both.matches("dense_trellis_k6_trellis_output_n6656_bf16"));
 
         for name in non_glimmer {
             for (label, f) in [
                 ("tp1_exact", &tp1_exact),
                 ("tp1_a8", &tp1_a8),
+                ("tp1_both", &tp1_both),
                 ("tp2_exact", &tp2_exact),
                 ("tp2_a8", &tp2_a8),
+                ("tp2_both", &tp2_both),
             ] {
                 assert!(!f.matches(name), "{label} must exclude non-Glimmer {name}");
             }
         }
-        let empty = FitqProgramFilter::for_rank(&[], false, true);
+        let empty = FitqProgramFilter::for_rank(&[], false, true, true);
         assert!(!empty.matches("dense_trellis_k6_trellis_glimmer_q_fitq_q4k6"));
         Ok(())
     }
@@ -646,6 +802,8 @@ mod tests {
         let names = [
             "dense_trellis_k6_trellis_glimmer_q_fitq_q4k6",
             "dense_trellis_k6_trellis_glimmer_q_fitq_q4k6_a8",
+            "dense_trellis_k6_trellis_glimmer_q_fitq_q4k6_a8_decode",
+            "dense_trellis_k6_trellis_glimmer_q_fitq_q4k6_a8_decode_live",
             "dense_trellis_k6_trellis_glimmer_q_tp2_fitq_q4k6",
             "dense_trellis_k6_trellis_input_k6656_bf16",
             "dense_trellis_k6_trellis_input_k6656_bf16_fitq2",
@@ -675,11 +833,14 @@ mod tests {
         std::fs::write(&manifest, serde_json::to_vec(&json!({"programs": entries}))?)?;
         let programs = library.programs()?.with_manifest(&manifest)?;
 
-        let tp1_exact = test_filter(false, false);
-        assert_eq!(programs.load_matching(|n| tp1_exact.matches(n))?, (3, 8));
+        let tp1_exact = test_filter(false, false, false);
+        assert_eq!(programs.load_matching(|n| tp1_exact.matches(n))?, (3, 10));
 
-        let tp1_a8 = test_filter(false, true);
-        assert_eq!(programs.load_matching(|n| tp1_a8.matches(n))?, (4, 7));
+        let tp1_a8 = test_filter(false, true, false);
+        assert_eq!(programs.load_matching(|n| tp1_a8.matches(n))?, (4, 9));
+
+        let tp1_both = test_filter(false, true, true);
+        assert_eq!(programs.load_matching(|n| tp1_both.matches(n))?, (6, 7));
         Ok(())
     }
 }

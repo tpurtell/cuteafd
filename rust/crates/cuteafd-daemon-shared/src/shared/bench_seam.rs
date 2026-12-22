@@ -235,6 +235,10 @@ pub const DERIVED_ARGUMENTS: &[DerivedArguments] = &[
         names: &["decode-graph-buckets"],
     },
     DerivedArguments {
+        family: Some("muse_glimmer"),
+        names: &["decode-graph-buckets"],
+    },
+    DerivedArguments {
         family: Some("hy4_flash"),
         names: &["dfly2", "tp2-dflash"],
     },

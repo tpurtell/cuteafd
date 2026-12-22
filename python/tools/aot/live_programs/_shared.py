@@ -41,8 +41,14 @@ WIDE_DECODE_ROWS = 128
 DRAFT_BF16_SUFFIX = re.compile(r"^k(\d+)_n(\d+)(_f32)?$")
 # ``b12x.gemm.trellis_linear._native.LIVE_DECODE_MAX_ROWS``.
 TRELLIS_LIVE_MAX_ROWS = 64
-SHARED_LIVE_OPS = frozenset(
-    {"attention_projection", "bf16_projection", "trellis_linear", "trellis_input", "trellis_output"})
+SHARED_LIVE_OPS = frozenset({
+    "attention_projection",
+    "bf16_projection",
+    "trellis_linear",
+    "trellis_linear_fitq_a8_decode",
+    "trellis_input",
+    "trellis_output",
+})
 MLA_KV_FORMATS = {
     "bf16": (("bf16", "bf16"), ("bf16", "bf16")),
     "i8": (("i8", "i8:bf16"), ("i8", "i8")),
@@ -952,6 +958,12 @@ def compile_trellis_linear_live(**params):
     return compile_trellis_linear_aot(**params)
 
 
+def compile_trellis_linear_a8_decode_live(**params):
+    _bootstrap_pinned_sparkinfer()
+    from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_a8_decode_aot
+    return compile_trellis_linear_a8_decode_aot(**params)
+
+
 def compile_trellis_input_live(**params):
     _bootstrap_pinned_sparkinfer()
     from b12x.integration.cuteafd.trellis_transform import compile_trellis_input_aot
@@ -1062,6 +1074,9 @@ def live_twin(entry: WorkItem, fused_stems: frozenset[str] = frozenset()) -> Wor
             return None
         kwargs = {**live_params, "max_rows": min(int(params.get("max_rows", 4096)), TRELLIS_LIVE_MAX_ROWS)}
         return (family, f"{suffix}_live", op, kwargs, partial(compile_trellis_linear_live, **kwargs))
+    if op == "trellis_linear_fitq_a8_decode":
+        kwargs = {**live_params, "max_rows": min(int(params.get("max_rows", TRELLIS_LIVE_MAX_ROWS)), TRELLIS_LIVE_MAX_ROWS)}
+        return (family, f"{suffix}_live", op, kwargs, partial(compile_trellis_linear_a8_decode_live, **kwargs))
     if op in ("trellis_input", "trellis_output"):
         if params.get("groups", 1) not in (1, 4):
             return None
@@ -1088,7 +1103,7 @@ def live_twins(work: Iterable[WorkItem], select: Callable[[WorkItem], bool]) -> 
         (entry[0], entry[3]["input_features"], entry[3].get("groups", 1),
          str(entry[3].get("codebook", "")).startswith("fitq_"))
         for entry, twin in selected
-        if twin is not None and entry[2] == "trellis_linear"
+        if twin is not None and entry[2] in ("trellis_linear", "trellis_linear_fitq_a8_decode")
     }
     grouped_core_outputs = {(entry[0], entry[3]["output_features"], entry[3].get("groups", 1))
                             for entry, twin in selected
