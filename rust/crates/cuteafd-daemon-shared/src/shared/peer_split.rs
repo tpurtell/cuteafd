@@ -1726,4 +1726,149 @@ mod tests {
         }
         Ok(())
     }
+
+    /// Simulates a failure immediately after copy-stream pushes on both ranks and verifies:
+    /// 1. `drain_compute` explicitly synchronizes both rank 0 and rank 1 copy streams (and main
+    ///    streams) before any peer or source device memory is freed;
+    /// 2. `PeerExchange::drop` drains both rank 0 and rank 1 copy streams strictly before freeing
+    ///    any receive slot, control word, or abort word (`copy` field drop order before `ends`).
+    #[test]
+    fn copy_stream_teardown_drains_both_copy_streams_before_freeing_peer_memory() -> Result<()> {
+        use std::collections::HashSet;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.peer_ordering_model(&library)?;
+        let s0 = on_device(&library, 0, || library.cuda_stream_create())?;
+        let s1 = on_device(&library, 1, || library.cuda_stream_create())?;
+        let ranks = [RankDevice { device: 0, stream: s0 }, RankDevice { device: 1, stream: s1 }];
+
+        let check_order = |label: &str, events: &str, syncs: &[usize], frees: &[usize],
+                           copy0: usize, copy1: usize, watched: &HashSet<usize>| {
+            let (mut sync_iter, mut free_iter) = (syncs.iter().copied(), frees.iter().copied());
+            let (mut copy0_pos, mut copy1_pos, mut first_free_pos) = (None, None, None);
+            for (pos, ch) in events.chars().enumerate() {
+                match ch {
+                    's' => {
+                        let stream = sync_iter.next().expect("peer sync record for 's' event");
+                        if stream == copy0 { copy0_pos.get_or_insert(pos); }
+                        if stream == copy1 { copy1_pos.get_or_insert(pos); }
+                    }
+                    'd' => {
+                        let ptr = free_iter.next().expect("device free record for 'd' event");
+                        if watched.contains(&ptr) { first_free_pos.get_or_insert(pos); }
+                    }
+                    _ => {}
+                }
+            }
+            assert!(sync_iter.next().is_none() && free_iter.next().is_none(), "{label}: event/record mismatch");
+            let c0 = copy0_pos.unwrap_or_else(|| panic!("{label}: rank 0 copy stream was never drained"));
+            let c1 = copy1_pos.unwrap_or_else(|| panic!("{label}: rank 1 copy stream was never drained"));
+            let free = first_free_pos.unwrap_or_else(|| panic!("{label}: expected peer/shared memory to be freed"));
+            assert!(c0 < free, "{label}: rank 0 copy stream drained at event {c0} after memory free at {free}");
+            assert!(c1 < free, "{label}: rank 1 copy stream drained at event {c1} after memory free at {free}");
+        };
+
+        // Part A: terminal abort + `drain_compute` immediately after copy-stream pushes on both ranks.
+        {
+            let exchange = PeerExchange::new_abortable(&library, ranks, 2, 1024, 256)?.with_copy_streams(4)?;
+            let copy0 = exchange.copy_stream(0).context("rank 0 copy stream")? as usize;
+            let copy1 = exchange.copy_stream(1).context("rank 1 copy stream")? as usize;
+            let src0 = on_device(&library, 0, || DeviceAllocation::new(&library, 1024, crate::shared::memory::TEST))?;
+            let src1 = on_device(&library, 1, || DeviceAllocation::new(&library, 1024, crate::shared::memory::TEST))?;
+            let mut watched: HashSet<usize> = exchange.allocation_buffers().into_iter().map(|(_, _, b)| b.ptr as usize).collect();
+            watched.insert(src0.buffer.ptr as usize);
+            watched.insert(src1.buffer.ptr as usize);
+
+            // Queue live copy-stream pushes on both ranks, plus an unmatched wait simulating a mid-step failure.
+            exchange.record_copy_ready(0, 0)?;
+            exchange.push_slice_on_copy_stream(0, 0, src0.buffer.ptr, 0, 512, Some(0))?;
+            exchange.record_copy_ready(1, 0)?;
+            exchange.push_slice_on_copy_stream(1, 0, src1.buffer.ptr, 0, 512, Some(0))?;
+            exchange.wait(0, 1)?;
+
+            let events_before = fixture.events()?.len();
+            let syncs_before = fixture.peer_syncs(&library)?.len();
+            let frees_before = fixture.device_frees(&library)?.len();
+
+            exchange.publish_abort()?;
+            exchange.drain_compute()?;
+            exchange.finish_terminal(true);
+
+            // Immediately after `drain_compute` (before dropping anything), BOTH copy streams and
+            // BOTH main streams must already have been explicitly synchronized, with zero frees.
+            let syncs_after_drain = &fixture.peer_syncs(&library)?[syncs_before..];
+            let frees_after_drain = &fixture.device_frees(&library)?[frees_before..];
+            assert!(frees_after_drain.is_empty(),
+                "no device memory may be freed during drain_compute, saw {frees_after_drain:?}");
+            for (name, stream) in [
+                ("rank 0 main", s0 as usize),
+                ("rank 1 main", s1 as usize),
+                ("rank 0 copy", copy0),
+                ("rank 1 copy", copy1),
+            ] {
+                assert!(syncs_after_drain.contains(&stream),
+                    "drain_compute did not synchronize {name} stream ({stream:#x}); synced={syncs_after_drain:?}");
+            }
+
+            drop(exchange);
+            drop(src0);
+            drop(src1);
+
+            let events = fixture.events()?;
+            let syncs = fixture.peer_syncs(&library)?;
+            let frees = fixture.device_frees(&library)?;
+            check_order(
+                "drain_compute + drop",
+                &events[events_before..],
+                &syncs[syncs_before..],
+                &frees[frees_before..],
+                copy0,
+                copy1,
+                &watched,
+            );
+        }
+
+        // Part B: direct `Drop` of `PeerExchange` right after copy-stream pushes on both ranks
+        // must still drain both copy streams BEFORE freeing any receive slot or control allocation.
+        {
+            let exchange = PeerExchange::new_abortable(&library, ranks, 2, 1024, 256)?.with_copy_streams(4)?;
+            let copy0 = exchange.copy_stream(0).context("rank 0 copy stream")? as usize;
+            let copy1 = exchange.copy_stream(1).context("rank 1 copy stream")? as usize;
+            let src0 = on_device(&library, 0, || DeviceAllocation::new(&library, 1024, crate::shared::memory::TEST))?;
+            let src1 = on_device(&library, 1, || DeviceAllocation::new(&library, 1024, crate::shared::memory::TEST))?;
+            let peer_ptrs: HashSet<usize> = exchange.allocation_buffers().into_iter().map(|(_, _, b)| b.ptr as usize).collect();
+
+            exchange.record_copy_ready(0, 0)?;
+            exchange.push_slice_on_copy_stream(0, 0, src0.buffer.ptr, 0, 512, Some(0))?;
+            exchange.record_copy_ready(1, 0)?;
+            exchange.push_slice_on_copy_stream(1, 0, src1.buffer.ptr, 0, 512, Some(0))?;
+
+            let events_before = fixture.events()?.len();
+            let syncs_before = fixture.peer_syncs(&library)?.len();
+            let frees_before = fixture.device_frees(&library)?.len();
+
+            drop(exchange);
+
+            let events = fixture.events()?;
+            let syncs = fixture.peer_syncs(&library)?;
+            let frees = fixture.device_frees(&library)?;
+            check_order(
+                "PeerExchange::drop",
+                &events[events_before..],
+                &syncs[syncs_before..],
+                &frees[frees_before..],
+                copy0,
+                copy1,
+                &peer_ptrs,
+            );
+            drop(src0);
+            drop(src1);
+        }
+
+        for (device, stream) in [(0, s0), (1, s1)] {
+            // SAFETY: drained streams.
+            on_device(&library, device, || unsafe { library.cuda_stream_destroy(stream) })?;
+        }
+        Ok(())
+    }
 }

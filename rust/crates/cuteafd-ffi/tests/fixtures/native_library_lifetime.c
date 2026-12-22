@@ -102,6 +102,45 @@ int fixture_stream_event(size_t at, void **stream, void **handle, int *is_wait) 
     *stream = op->stream; *handle = op->handle; *is_wait = op->is_wait;
     return 0;
 }
+#define PEER_MODEL_SYNCS 65536
+static void *peer_model_syncs[PEER_MODEL_SYNCS];
+static size_t peer_model_sync_count;
+int fixture_peer_sync(size_t at, void **stream) {
+    if (at >= peer_model_sync_count) return 1;
+    *stream = peer_model_syncs[at];
+    return 0;
+}
+#define DEVICE_FREE_OPS 65536
+static const void *device_frees[DEVICE_FREE_OPS];
+static size_t device_free_count;
+int fixture_device_free(size_t at, const void **ptr) {
+    if (at >= device_free_count) return 1;
+    *ptr = device_frees[at];
+    return 0;
+}
+struct router_select_op {
+    int32_t device;
+    void *stream;
+    const void *logits;
+    void *ids;
+    void *routing;
+    int32_t rows;
+    int32_t experts;
+    int32_t topk;
+};
+#define ROUTER_SELECT_OPS 65536
+static struct router_select_op router_select_ops[ROUTER_SELECT_OPS];
+static size_t router_select_count;
+int fixture_router_select_op(size_t at, int32_t *device, void **stream,
+    const void **logits, void **ids, void **routing,
+    int32_t *rows, int32_t *experts, int32_t *topk) {
+    if (at >= router_select_count) return 1;
+    const struct router_select_op *op = &router_select_ops[at];
+    *device = op->device; *stream = op->stream; *logits = op->logits;
+    *ids = op->ids; *routing = op->routing;
+    *rows = op->rows; *experts = op->experts; *topk = op->topk;
+    return 0;
+}
 void fixture_peer_model(void) { peer_model = 1; immediate_copies = 1; }
 void fixture_peer_model_fault(void *stream) {
     peer_model_fault_stream = stream;
@@ -811,6 +850,9 @@ int cuteafd_free_device_buffer(struct device_buffer *buffer) {
         --device_free_fail_once;
         return 6;
     }
+    if (device_free_count < DEVICE_FREE_OPS) {
+        device_frees[device_free_count++] = buffer->ptr;
+    }
     event('d');
     uintptr_t freed = (uintptr_t)buffer->ptr;
     struct device_allocation **slot = &device_allocations;
@@ -1363,6 +1405,9 @@ static int peer_model_drain(void *stream) {
     }
     for (size_t i = 0; i < peer_model_count; ++i)
         if (!peer_model_ops[i].done && peer_model_ops[i].stream == stream) return 1;
+    if (peer_model_sync_count < PEER_MODEL_SYNCS) {
+        peer_model_syncs[peer_model_sync_count++] = stream;
+    }
     event('s');
     return 0;
 }
@@ -1892,8 +1937,15 @@ int cuteafd_v41_router_initialize(void) { return 0; }
 /* The peer ordering model launches no math: these outputs keep whatever the test left there. */
 int cuteafd_router_select_softmax(const void *logits, void *ids, void *routing, int32_t rows, int32_t experts,
     int32_t topk, float route_scale, int32_t round_bf16, void *stream) {
-    (void)experts; (void)topk; (void)route_scale; (void)round_bf16; (void)stream;
-    return peer_model && logits && ids && routing && rows > 0 ? 0 : 1;
+    (void)route_scale; (void)round_bf16;
+    if (!peer_model || !logits || !ids || !routing || rows <= 0) return 1;
+    if (router_select_count < ROUTER_SELECT_OPS) {
+        router_select_ops[router_select_count++] = (struct router_select_op){
+            .device = current_device, .stream = stream, .logits = logits,
+            .ids = ids, .routing = routing, .rows = rows, .experts = experts, .topk = topk
+        };
+    }
+    return 0;
 }
 int cuteafd_cuda_logits_argmax_checked_f32_async(const float *logits, uint32_t *indices, float *scores, size_t rows, size_t vocab, void *stream) {
     (void)logits; (void)vocab; (void)stream;

@@ -3599,6 +3599,10 @@ mod tests {
             let shared_vals: Vec<f32> = (0..ROWS * HIDDEN).map(|i| ((i as f32) * 0.091 + 1.5).cos() * 1.5).collect();
             let routed_bytes: Vec<u8> = routed_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
             let shared_bytes: Vec<u8> = shared_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let shared_bf16_bytes: Vec<u8> = shared_vals
+                .iter()
+                .flat_map(|&v| crate::shared::experts::rtx::combine::host_kernels::bf16_of(v).to_le_bytes())
+                .collect();
 
             for exchange in [ExchangeDtype::Bf16, ExchangeDtype::F32] {
                 backend_calls[0].set(0);
@@ -3612,9 +3616,12 @@ mod tests {
                 pair.sum_on_host();
                 let alloc = |bytes| Allocation::new(devices[0], bytes, crate::shared::memory::TEST);
                 let (input, ids, weights, scratch) = (alloc(ROWS * HIDDEN * 2)?, alloc(ROWS * TOPK * 4)?, alloc(ROWS * TOPK * 4)?, alloc(256)?);
-                let (shared, sum, whole_out, blocked_out) = (alloc(ROWS * HIDDEN * 4)?, alloc(ROWS * HIDDEN * 4)?,
-                    alloc(ROWS * HIDDEN * 4)?, alloc(ROWS * HIDDEN * 4)?);
-                devices[0].run(|| library.copy_h2d(shared.buffer, &shared_bytes))?;
+                let (shared, shared_bf16, sum, whole_out, blocked_out) = (alloc(ROWS * HIDDEN * 4)?, alloc(ROWS * HIDDEN * 2)?,
+                    alloc(ROWS * HIDDEN * 4)?, alloc(ROWS * HIDDEN * 4)?, alloc(ROWS * HIDDEN * 4)?);
+                devices[0].run(|| {
+                    library.copy_h2d(shared.buffer, &shared_bytes)?;
+                    library.copy_h2d(shared_bf16.buffer, &shared_bf16_bytes)
+                })?;
                 let routes = Routes { ids: ids.buffer.ptr, weights: weights.buffer.ptr };
                 let half = SharedHalf::F32 { half: shared.buffer, sum: sum.buffer };
                 for r in 0..2 {
@@ -3625,27 +3632,32 @@ mod tests {
                     unsafe { pair.prime(r, ExpertInput::Bf16(input.buffer.ptr), routes, ROWS, SharedHalf::F32 { half: s.buffer, sum: sm.buffer }, o.buffer.ptr)?; }
                 }
 
-                // SAFETY: initialized fixture buffers on rank 0's stream.
-                unsafe {
-                    pair.enqueue(0, 0, 0, ROWS, ExpertInput::Bf16(input.buffer.ptr), routes, scratch.buffer, half, whole_out.buffer.ptr, &mut || {})?;
-                }
-                let before_blocked = backend_calls[0].get();
-                let mut seen = Vec::new();
                 let blocks = [0..4, 4..9, 9..ROWS];
-                // SAFETY: initialized fixture buffers on rank 0's stream.
-                unsafe {
-                    pair.enqueue_blocked(0, 0, 0, ROWS, ExpertInput::Bf16(input.buffer.ptr), routes, scratch.buffer, half, blocked_out.buffer.ptr,
-                        &blocks, &mut |idx, range| { seen.push((idx, range)); Ok(()) }, &mut || {})?;
+                for (label, shared_half) in [
+                    ("F32", half),
+                    ("Bf16", SharedHalf::Bf16(shared_bf16.buffer.ptr.cast())),
+                ] {
+                    // SAFETY: initialized fixture buffers on rank 0's stream.
+                    unsafe {
+                        pair.enqueue(0, 0, 0, ROWS, ExpertInput::Bf16(input.buffer.ptr), routes, scratch.buffer, shared_half, whole_out.buffer.ptr, &mut || {})?;
+                    }
+                    let before_blocked = backend_calls[0].get();
+                    let mut seen = Vec::new();
+                    // SAFETY: initialized fixture buffers on rank 0's stream.
+                    unsafe {
+                        pair.enqueue_blocked(0, 0, 0, ROWS, ExpertInput::Bf16(input.buffer.ptr), routes, scratch.buffer, shared_half, blocked_out.buffer.ptr,
+                            &blocks, &mut |idx, range| { seen.push((idx, range)); Ok(()) }, &mut || {})?;
+                    }
+                    assert_eq!(backend_calls[0].get(), before_blocked + 1, "routed backend must execute exactly once for all rows ({label})");
+                    assert_eq!(seen, vec![(0, 0..4), (1, 4..9), (2, 9..ROWS)]);
+                    let payload_bytes = pair.combine.payload_bytes(ROWS, HIDDEN);
+                    let (mut a, mut b) = (vec![0u8; payload_bytes], vec![0u8; payload_bytes]);
+                    devices[0].run(|| {
+                        library.copy_d2h_quiescent(&mut a, CuteafdDeviceBuffer { bytes: payload_bytes, ..whole_out.buffer })?;
+                        library.copy_d2h_quiescent(&mut b, CuteafdDeviceBuffer { bytes: payload_bytes, ..blocked_out.buffer })
+                    })?;
+                    assert_eq!(a, b, "blocked combine must match whole combine bit-for-bit for {exchange:?} with {label} shared half");
                 }
-                assert_eq!(backend_calls[0].get(), before_blocked + 1, "routed backend must execute exactly once for all rows");
-                assert_eq!(seen, vec![(0, 0..4), (1, 4..9), (2, 9..ROWS)]);
-                let payload_bytes = pair.combine.payload_bytes(ROWS, HIDDEN);
-                let (mut a, mut b) = (vec![0u8; payload_bytes], vec![0u8; payload_bytes]);
-                devices[0].run(|| {
-                    library.copy_d2h_quiescent(&mut a, CuteafdDeviceBuffer { bytes: payload_bytes, ..whole_out.buffer })?;
-                    library.copy_d2h_quiescent(&mut b, CuteafdDeviceBuffer { bytes: payload_bytes, ..blocked_out.buffer })
-                })?;
-                assert_eq!(a, b, "blocked combine must match whole combine bit-for-bit for {exchange:?}");
 
                 // Invalid block partitions are rejected before touching anything.
                 for bad in [&[][..], &[0..5][..], &[1..ROWS][..], &[0..4, 5..ROWS][..], &[0..4, 4..4, 4..ROWS][..], &[0..ROWS + 1][..]] {

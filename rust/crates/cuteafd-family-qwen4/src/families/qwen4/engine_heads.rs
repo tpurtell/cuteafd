@@ -680,7 +680,7 @@ pub(super) mod tests {
     use crate::shared::experts::rtx::{combine::host_kernels, PartialDtype, RtxShard};
     use crate::shared::memory::device::Stream;
     use crate::shared::peer_split::order::{self, Step};
-    use cuteafd_ffi::native_library_lifetime_fixture::{Fixture, RecordedProgramLaunch};
+    use cuteafd_ffi::native_library_lifetime_fixture::{Fixture, PeerOperation, RecordedProgramLaunch, RouterSelectOp};
     use cuteafd_loader_qwen4::serving_capacity::qwen_graphs::{qwen_heads_resolve_reserve, qwen_heads_step_requests, QwenAdmissionInputs};
     use serde_json::Value;
     use std::collections::BTreeMap;
@@ -733,6 +733,8 @@ pub(super) mod tests {
         operations: usize,
         stream_events: usize,
         steps: Vec<Step>,
+        last_peer_ops: Vec<PeerOperation>,
+        last_sums: Vec<host_kernels::Sum>,
         /// What each captured graph holds, and how many graph launches were read.
         graphs: BTreeMap<i32, Vec<Step>>,
         replayed: usize,
@@ -758,6 +760,8 @@ pub(super) mod tests {
                 operations: fixture.peer_operations(library)?.len(),
                 stream_events: fixture.stream_events(library)?.len(),
                 steps: Vec::new(),
+                last_peer_ops: Vec::new(),
+                last_sums: Vec::new(),
                 graphs: BTreeMap::new(),
                 replayed: 0,
             })
@@ -782,13 +786,14 @@ pub(super) mod tests {
             let events = self.fixture.events()?;
             let queued = self.fixture.peer_operations(self.library)?;
             let sevs = self.fixture.stream_events(self.library)?;
+            let new_ops = queued[self.operations..].to_vec();
+            let sums = host_kernels::take_sums();
             let (mut operations, mut launches, mut stream_events) = (
-                queued[self.operations..].iter(),
+                new_ops.iter(),
                 launches.iter(),
                 sevs[self.stream_events..].iter(),
             );
-            let sums = host_kernels::take_sums();
-            let mut sums = sums.iter();
+            let mut sums_iter = sums.iter();
             // A new graph is launched directly after its capture, so what it recorded stands here already.
             let (mut start, mut captured) = (0, None);
             for event in events[self.events..].chars() {
@@ -829,7 +834,7 @@ pub(super) mod tests {
                         if event == 'p' { self.steps.push(Step::Signal { gpu, stream, flag: op.flag }); }
                     }
                     '+' => {
-                        let sum = sums.next().context("a sum")?;
+                        let sum = sums_iter.next().context("a sum")?;
                         let (gpu, stream) = self.lane(sum.stream).expect("sum on an engine stream");
                         for &(at, bytes) in &sum.inputs {
                             if bytes > 0 {
@@ -866,8 +871,10 @@ pub(super) mod tests {
                     _ => {}
                 }
             }
-            ensure!(operations.next().is_none() && launches.next().is_none() && sums.next().is_none()
+            ensure!(operations.next().is_none() && launches.next().is_none() && sums_iter.next().is_none()
                 && stream_events.next().is_none(), "work without its event");
+            self.last_peer_ops = new_ops;
+            self.last_sums = sums;
             (self.events, self.operations, self.stream_events) = (events.len(), queued.len(), sevs.len());
             Ok(&self.steps[added..])
         }
@@ -1028,14 +1035,544 @@ pub(super) mod tests {
         on_fixture_with_prefill(kv_format, link, mtp, has_ple, PREFILL, pages, slots, run)
     }
 
+    /// Deterministic non-constant finite FP32 partial distinct across `(gpu, row, col)`.
+    /// Always strictly positive in `[0.5, 64.0)` so an unwritten zero/sentinel or shifted row/col
+    /// never matches, with both high 7 mantissa bits (surviving BF16) and low bits varying.
+    fn test_partial(gpu: usize, row: usize, col: usize) -> f32 {
+        let mut x = (row as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (col as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+            ^ ((gpu as u64 + 1).wrapping_mul(0x94d0_49bb_1331_11eb));
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        let exp = 126u32 + ((x >> 10) as u32 % 6);
+        let mant = ((x & 0x3ff) as u32) << 13;
+        f32::from_bits((exp << 23) | mant)
+    }
+
+    fn seed_partials(engine: &Qwen4Engine<'_>, library: &NativeLibrary, work: &[Workspace<'_>; 2], t: usize, h: usize) -> Result<()> {
+        for (gpu, w) in work.iter().enumerate() {
+            let mut f32_bytes = Vec::with_capacity(t * h * 4);
+            for row in 0..t {
+                for col in 0..h {
+                    f32_bytes.extend_from_slice(&test_partial(gpu, row, col).to_le_bytes());
+                }
+            }
+            let sum_buf = CuteafdDeviceBuffer { bytes: f32_bytes.len(), ..w.partials()?.sum.buffer };
+            let shared_buf = CuteafdDeviceBuffer { bytes: f32_bytes.len(), ..w.shared.buffer };
+            engine.on_owner(gpu, || {
+                library.copy_h2d(sum_buf, &f32_bytes)?;
+                library.copy_h2d(shared_buf, &f32_bytes)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn poison_recv_slots(engine: &Qwen4Engine<'_>, library: &NativeLibrary) -> Result<()> {
+        let split = engine.head_split()?;
+        for rank in 0..2 {
+            for s in 0..4 {
+                let buf = split.exchange.recv_buffer(rank, s)?;
+                let sentinel = vec![0xA5u8; buf.bytes];
+                engine.on_owner(rank, || library.copy_h2d(buf, &sentinel))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn poison_delta(engine: &Qwen4Engine<'_>, library: &NativeLibrary, work: &[Workspace<'_>; 2], t: usize, h: usize) -> Result<()> {
+        let sentinel = vec![0x55u8; t * h * 2];
+        for (gpu, w) in work.iter().enumerate() {
+            let buf = CuteafdDeviceBuffer { bytes: sentinel.len(), ..w.delta.buffer };
+            engine.on_owner(gpu, || library.copy_h2d(buf, &sentinel))?;
+        }
+        Ok(())
+    }
+
+    /// After Pass 1's drain, verifies EVERY row `0..t` and EVERY column `0..h` in the four
+    /// receive slots (layer-2 GDN, layer-3 Full Attention, layer-2 MoE, layer-3 MoE) against the
+    /// exact non-constant per-row/per-col values sent by each rank.
+    fn verify_recv_slots(engine: &Qwen4Engine<'_>, library: &NativeLibrary, link: ExchangeDtype,
+        t: usize, h: usize, hooked: bool) -> Result<()> {
+        let split = engine.head_split()?;
+        let expected_f32 = |sender: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(t * h * 4);
+            for row in 0..t {
+                for col in 0..h {
+                    out.extend_from_slice(&test_partial(sender, row, col).to_le_bytes());
+                }
+            }
+            out
+        };
+        let expected_moe = |sender: usize| -> Vec<u8> {
+            match link {
+                ExchangeDtype::F32 => expected_f32(sender),
+                ExchangeDtype::Bf16 => {
+                    let mut out = Vec::with_capacity(t * h * 2);
+                    for row in 0..t {
+                        for col in 0..h {
+                            out.extend_from_slice(&host_kernels::bf16_of(test_partial(sender, row, col)).to_le_bytes());
+                        }
+                    }
+                    out
+                }
+            }
+        };
+        let check_slot = |receiver: usize, slot_idx: usize, expected: &[u8], label: &str| -> Result<()> {
+            let buf = split.exchange.recv_buffer(receiver, slot_idx)?;
+            let mut got = vec![0u8; expected.len()];
+            engine.on_owner(receiver, || library.copy_d2h_quiescent(&mut got, CuteafdDeviceBuffer { bytes: expected.len(), ..buf }))?;
+            ensure!(got == expected, "{label} (t={t}, receiver=GPU {receiver}, slot={slot_idx}) byte mismatch");
+            Ok(())
+        };
+        for sender in 0..2 {
+            let receiver = 1 - sender;
+            let f32_want = expected_f32(sender);
+            // Layer 2 is GDN (slot parity 0), Layer 3 is Full Attention (slot parity 2).
+            check_slot(receiver, slot(2, Phase::Attention), &f32_want, "GDN attention push")?;
+            check_slot(receiver, slot(3, Phase::Attention), &f32_want, "full attention push")?;
+            let moe_want = expected_moe(sender);
+            // Layer 2 MoE: GPU 1 always sends; GPU 0 sends when `!hooked`.
+            if sender == 1 || !hooked {
+                check_slot(receiver, slot(2, Phase::Moe), &moe_want, "layer-2 MoE push")?;
+            }
+            // Layer 3 MoE: GPU 1 sends to GPU 0 (`finish == true`).
+            if sender == 1 {
+                check_slot(0, slot(3, Phase::Moe), &moe_want, "layer-3 MoE push")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// After Pass 2's drain (with `delta` poisoned beforehand), verifies EVERY row `0..t` and
+    /// EVERY column `0..h` of GPU 0's `delta` (layer-3 MoE rank-order sum) and GPU 1's `delta`
+    /// (layer-3 Full Attention rank-order sum).
+    fn verify_delta_sums(engine: &Qwen4Engine<'_>, work: &[Workspace<'_>; 2], link: ExchangeDtype, t: usize, h: usize) -> Result<()> {
+        let mut want_moe = Vec::with_capacity(t * h * 2);
+        let mut want_attn = Vec::with_capacity(t * h * 2);
+        for row in 0..t {
+            for col in 0..h {
+                let a = test_partial(0, row, col);
+                let b = test_partial(1, row, col);
+                let attn_sum = host_kernels::bf16_of(a + b);
+                want_attn.extend_from_slice(&attn_sum.to_le_bytes());
+                let moe_sum = match link {
+                    ExchangeDtype::F32 => attn_sum,
+                    ExchangeDtype::Bf16 => host_kernels::bf16_of(
+                        host_kernels::f32_of(host_kernels::bf16_of(a))
+                            + host_kernels::f32_of(host_kernels::bf16_of(b)),
+                    ),
+                };
+                want_moe.extend_from_slice(&moe_sum.to_le_bytes());
+            }
+        }
+        let got0 = engine.on_owner(0, || engine.download(&work[0].delta, t * h * 2))?;
+        ensure!(got0 == want_moe, "GPU 0 MoE delta sum mismatch across {t}x{h} ({link:?})");
+        let got1 = engine.on_owner(1, || engine.download(&work[1].delta, t * h * 2))?;
+        ensure!(got1 == want_attn, "GPU 1 attention delta sum mismatch across {t}x{h} ({link:?})");
+        Ok(())
+    }
+
+    fn assert_exact_partition(what: &str, base: usize, stride: usize, t: usize, blocks: &[std::ops::Range<usize>],
+        actual: &[(usize, usize)]) -> Result<()> {
+        ensure!(actual.len() == blocks.len(), "{what}: expected {} slices, got {}", blocks.len(), actual.len());
+        let mut cursor = base;
+        for ((b, r), &(ptr, bytes)) in blocks.iter().enumerate().zip(actual) {
+            let expected_ptr = base + r.start * stride;
+            let expected_bytes = r.len() * stride;
+            ensure!(ptr == expected_ptr && bytes == expected_bytes,
+                "{what} block {b} ({r:?}): expected [{expected_ptr:#x}..+{expected_bytes}), got [{ptr:#x}..+{bytes})");
+            ensure!(ptr == cursor, "{what} block {b}: gap/overlap at {ptr:#x} vs cursor {cursor:#x}");
+            cursor += bytes;
+        }
+        ensure!(cursor == base + t * stride,
+            "{what}: union ended at {cursor:#x}, expected exact unsplit end {:#x}", base + t * stride);
+        Ok(())
+    }
+
+    fn ptr_named(entry: &Value, launch: &RecordedProgramLaunch, name: &str) -> Result<usize> {
+        let idx = entry["pointers"].as_array().context("pointers")?.iter()
+            .position(|p| p["name"].as_str() == Some(name))
+            .with_context(|| format!("{} missing pointer {name}", entry["name"]))?;
+        Ok(launch.ptrs[idx])
+    }
+
+    /// Explicitly verifies that across all overlapped blocks, every sliced copy-stream push,
+    /// every sliced host sum / MoE combine, every sliced program launch (every sliced pointer,
+    /// including `page_table` with nonzero `page_stride`, and `rows` scalar), and every sliced
+    /// `router_select_softmax` call contiguously partition the exact unsplit `0..t` ranges with
+    /// zero gaps, zero overlaps, and zero off-by-one truncations.
+    #[allow(clippy::too_many_arguments)]
+    fn check_overlapped_step_coverage<'a>(
+        engine: &Qwen4Engine<'a>,
+        work: &[Workspace<'a>; 2],
+        peers: [RankDevice; 2],
+        entries: &[Value],
+        launches: &[RecordedProgramLaunch],
+        peer_ops: &[PeerOperation],
+        sums: &[host_kernels::Sum],
+        router_ops: &[RouterSelectOp],
+        t: usize,
+        blocks: &[std::ops::Range<usize>],
+        kv_format: cuteafd_core::GqaRowServingLayout,
+        long: bool,
+        hooked: bool,
+        has_ple: bool,
+        page_stride: usize,
+    ) -> Result<()> {
+        let split = engine.head_split()?;
+        let h = engine.cfg.hidden;
+        let half = engine.half.as_ref().context("half geometry")?;
+        let attn_stride = half.heads * engine.cfg.head_dim * 2;
+        let block_row_bytes = engine.block_row_bytes();
+        let wire_stride = h + h / 32;
+        let moe_row_bytes = h * split.pair.combine.exchange.element_bytes();
+        let copy = [0, 1].map(|r| split.exchange.copy_stream(r).expect("copy stream") as usize);
+
+        // 1. Copy-stream slice pushes: exact src/dst pointer and byte-length partitions for GDN,
+        //    Full Attention, and MoE across every layer and rank.
+        let mut copy_pushes = peer_ops.iter().filter(|op| (op.stream == copy[0] || op.stream == copy[1]) && op.bytes > 0);
+        for layer in 0..LAYERS {
+            let finish = layer + 1 == LAYERS || (has_ple && layer + 1 == 1) || hooked;
+            for rank in 0..2 {
+                let src_base = engine.attention_out(&work[rank], engine.half_layer(rank, layer))? as usize;
+                let dst_base = split.exchange.recv(1 - rank, slot(layer, Phase::Attention))? as usize;
+                let mut src_slices = Vec::with_capacity(blocks.len());
+                let mut dst_slices = Vec::with_capacity(blocks.len());
+                for _ in blocks {
+                    let op = copy_pushes.next().with_context(|| format!("missing L{layer} rank {rank} attention copy push"))?;
+                    ensure!(op.stream == copy[rank], "L{layer} rank {rank} attention push on wrong stream");
+                    src_slices.push((op.src, op.bytes));
+                    dst_slices.push((op.dst, op.bytes));
+                }
+                assert_exact_partition(&format!("L{layer} rank {rank} attn push src"), src_base, h * 4, t, blocks, &src_slices)?;
+                assert_exact_partition(&format!("L{layer} rank {rank} attn push dst"), dst_base, h * 4, t, blocks, &dst_slices)?;
+            }
+            for rank in 0..2 {
+                if rank == 0 && finish { continue; }
+                let src_base = engine.moe_payload(split, &work[rank])?.0 as usize;
+                let dst_base = split.exchange.recv(1 - rank, slot(layer, Phase::Moe))? as usize;
+                let mut src_slices = Vec::with_capacity(blocks.len());
+                let mut dst_slices = Vec::with_capacity(blocks.len());
+                for _ in blocks {
+                    let op = copy_pushes.next().with_context(|| format!("missing L{layer} rank {rank} MoE copy push"))?;
+                    ensure!(op.stream == copy[rank], "L{layer} rank {rank} MoE push on wrong stream");
+                    src_slices.push((op.src, op.bytes));
+                    dst_slices.push((op.dst, op.bytes));
+                }
+                assert_exact_partition(&format!("L{layer} rank {rank} MoE push src"), src_base, moe_row_bytes, t, blocks, &src_slices)?;
+                assert_exact_partition(&format!("L{layer} rank {rank} MoE push dst"), dst_base, moe_row_bytes, t, blocks, &dst_slices)?;
+            }
+        }
+        ensure!(copy_pushes.next().is_none(), "unexpected extra copy-stream push");
+
+        // 2. Host sums (`heads_add_range`) and MoE local combines (`add` + BF16 `partial`).
+        let mut sum_iter = sums.iter();
+        let check_heads_add = |sum_iter: &mut std::slice::Iter<'_, host_kernels::Sum>,
+                               rank: usize, own_base: usize, recv_base: usize,
+                               in_row_bytes: usize, label: &str| -> Result<()> {
+            let (first_base, second_base) = if rank == 0 { (own_base, recv_base) } else { (recv_base, own_base) };
+            let out_base = work[rank].live(&work[rank].delta, h * 2) as usize;
+            let (mut in0, mut in1, mut out) = (Vec::with_capacity(blocks.len()), Vec::with_capacity(blocks.len()), Vec::with_capacity(blocks.len()));
+            for _ in blocks {
+                let s = sum_iter.next().with_context(|| format!("missing sum for {label}"))?;
+                ensure!(s.stream == peers[rank].stream as usize, "{label}: sum on wrong stream");
+                in0.push(s.inputs[0]);
+                in1.push(s.inputs[1]);
+                out.push(s.output);
+            }
+            assert_exact_partition(&format!("{label} first"), first_base, in_row_bytes, t, blocks, &in0)?;
+            assert_exact_partition(&format!("{label} second"), second_base, in_row_bytes, t, blocks, &in1)?;
+            assert_exact_partition(&format!("{label} delta"), out_base, h * 2, t, blocks, &out)?;
+            Ok(())
+        };
+        let mut sent_streams = true;
+        for layer in 0..LAYERS {
+            let entered = sent_streams;
+            if !entered {
+                for rank in 0..2 {
+                    let own = engine.moe_payload(split, &work[rank])?.0 as usize;
+                    let recv = split.exchange.recv(rank, slot(layer - 1, Phase::Moe))? as usize;
+                    check_heads_add(&mut sum_iter, rank, own, recv, moe_row_bytes,
+                        &format!("L{layer} rank {rank} fused-entry MoE sum"))?;
+                }
+            }
+            let finish = layer + 1 == LAYERS || (has_ple && layer + 1 == 1) || hooked;
+            for rank in 0..2 {
+                let attn_own = engine.attention_out(&work[rank], engine.half_layer(rank, layer))? as usize;
+                let attn_recv = split.exchange.recv(rank, slot(layer, Phase::Attention))? as usize;
+                check_heads_add(&mut sum_iter, rank, attn_own, attn_recv, h * 4,
+                    &format!("L{layer} rank {rank} attention sum"))?;
+
+                let shared_base = work[rank].live(&work[rank].shared, h * 4) as usize;
+                let sum_base = work[rank].live(&work[rank].partials()?.sum, h * 4) as usize;
+                let payload_base = engine.moe_payload(split, &work[rank])?.0 as usize;
+                let is_bf16 = split.pair.combine.exchange == ExchangeDtype::Bf16;
+                if rank == 0 && finish {
+                    let add = sum_iter.next().with_context(|| format!("L{layer} rank 0 unsplit MoE add"))?;
+                    ensure!(add.stream == peers[0].stream as usize);
+                    ensure!(add.inputs[0].1 == t * h * 4 && add.inputs[1] == (shared_base, t * h * 4)
+                        && add.output == (sum_base, t * h * 4), "L{layer} rank 0 unsplit MoE add mismatch");
+                    if is_bf16 {
+                        let narrow = sum_iter.next().with_context(|| format!("L{layer} rank 0 unsplit MoE narrow"))?;
+                        ensure!(narrow.stream == peers[0].stream as usize);
+                        ensure!(narrow.inputs[0] == (sum_base, t * h * 4) && narrow.output == (payload_base, t * h * 2),
+                            "L{layer} rank 0 unsplit MoE narrow mismatch");
+                    }
+                } else {
+                    let (mut routed_s, mut shared_s, mut sum_s) = (Vec::new(), Vec::new(), Vec::new());
+                    let (mut narrow_in, mut narrow_out) = (Vec::new(), Vec::new());
+                    for _ in blocks {
+                        let add = sum_iter.next().with_context(|| format!("L{layer} rank {rank} blocked MoE add"))?;
+                        ensure!(add.stream == peers[rank].stream as usize);
+                        routed_s.push(add.inputs[0]);
+                        shared_s.push(add.inputs[1]);
+                        sum_s.push(add.output);
+                        if is_bf16 {
+                            let narrow = sum_iter.next().with_context(|| format!("L{layer} rank {rank} blocked MoE narrow"))?;
+                            ensure!(narrow.stream == peers[rank].stream as usize);
+                            narrow_in.push(narrow.inputs[0]);
+                            narrow_out.push(narrow.output);
+                        }
+                    }
+                    let routed_base = routed_s[0].0;
+                    assert_exact_partition(&format!("L{layer} rank {rank} MoE routed"), routed_base, h * 4, t, blocks, &routed_s)?;
+                    assert_exact_partition(&format!("L{layer} rank {rank} MoE shared"), shared_base, h * 4, t, blocks, &shared_s)?;
+                    assert_exact_partition(&format!("L{layer} rank {rank} MoE sum"), sum_base, h * 4, t, blocks, &sum_s)?;
+                    if is_bf16 {
+                        assert_exact_partition(&format!("L{layer} rank {rank} MoE narrow in"), sum_base, h * 4, t, blocks, &narrow_in)?;
+                        assert_exact_partition(&format!("L{layer} rank {rank} MoE narrow out"), payload_base, h * 2, t, blocks, &narrow_out)?;
+                    }
+                }
+            }
+            if finish {
+                let moe_own = engine.moe_payload(split, &work[0])?.0 as usize;
+                let moe_recv = split.exchange.recv(0, slot(layer, Phase::Moe))? as usize;
+                check_heads_add(&mut sum_iter, 0, moe_own, moe_recv, moe_row_bytes,
+                    &format!("L{layer} rank 0 finish MoE sum"))?;
+            }
+            sent_streams = finish;
+        }
+        ensure!(sum_iter.next().is_none(), "unexpected extra host sum");
+
+        // 3. Sliced `router_select_softmax` calls (`logits`, `ids`, `routing`, `rows`).
+        let mut router_iter = router_ops.iter();
+        for layer in 0..LAYERS {
+            for rank in 0..2 {
+                let w = &work[rank];
+                let (mut logits_s, mut ids_s, mut weights_s) = (Vec::new(), Vec::new(), Vec::new());
+                for _ in blocks {
+                    let op = router_iter.next().with_context(|| format!("missing L{layer} rank {rank} router_select_softmax"))?;
+                    ensure!(op.device == rank as i32 && op.stream == peers[rank].stream as usize
+                        && op.experts == engine.cfg.experts as i32 && op.topk == engine.cfg.topk as i32,
+                        "L{layer} rank {rank} router_select_softmax metadata mismatch: {op:?}");
+                    let rows = usize::try_from(op.rows)?;
+                    logits_s.push((op.logits, rows * engine.cfg.experts * 4));
+                    ids_s.push((op.ids, rows * engine.cfg.topk * 4));
+                    weights_s.push((op.routing, rows * engine.cfg.topk * 4));
+                }
+                assert_exact_partition(&format!("L{layer} rank {rank} router logits"), w.router_logits.buffer.ptr as usize, engine.cfg.experts * 4, t, blocks, &logits_s)?;
+                assert_exact_partition(&format!("L{layer} rank {rank} router ids"), w.route_ids.buffer.ptr as usize, engine.cfg.topk * 4, t, blocks, &ids_s)?;
+                assert_exact_partition(&format!("L{layer} rank {rank} router weights"), w.route_weights.buffer.ptr as usize, engine.cfg.topk * 4, t, blocks, &weights_s)?;
+            }
+        }
+        ensure!(router_iter.next().is_none(), "unexpected extra router_select_softmax op");
+
+        // 4. Sliced program launches: every sliced pointer (including `page_table` with nonzero
+        //    `page_stride`) and `rows` scalar across every GPU, layer, and block.
+        fn next_named<'e, 'l>(
+            gpu: usize,
+            entries: &'e [Value],
+            it: &mut dyn Iterator<Item = &'l RecordedProgramLaunch>,
+            expected: &str,
+        ) -> Result<(&'e Value, &'l RecordedProgramLaunch)> {
+            let launch = it.next().with_context(|| format!("GPU {gpu}: missing launch {expected}"))?;
+            let entry = &entries[launch.index as usize];
+            let name = entry["name"].as_str().context("name")?;
+            ensure!(name == expected, "GPU {gpu}: expected {expected}, got {name}");
+            Ok((entry, launch))
+        }
+        let kv = kv_format.program_suffix();
+        let gqa_name = format!("qwen42_sparse_gqa{kv}_m4096");
+        for gpu in 0..2 {
+            let w = &work[gpu];
+            let mut gpu_launches = launches.iter().filter(|l| l.device == gpu as i32);
+            let check_post_pre_blocks = |it: &mut dyn Iterator<Item = &RecordedProgramLaunch>, cur: usize, label: &str| -> Result<()> {
+                let (mut x_s, mut res_s, mut inj_s, mut out_s, mut y_s) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                for _ in blocks {
+                    let (entry, launch) = next_named(gpu, entries, it, "qwen4_hc_post_pre")?;
+                    let rows = launch.scalars[0] as usize;
+                    x_s.push((ptr_named(entry, launch, "x")?, rows * h * 2));
+                    res_s.push((ptr_named(entry, launch, "residual")?, rows * HC * h * 2));
+                    inj_s.push((ptr_named(entry, launch, "inject")?, rows * HC * 2));
+                    out_s.push((ptr_named(entry, launch, "residual_out")?, rows * HC * h * 2));
+                    y_s.push((ptr_named(entry, launch, "y")?, rows * h * 2));
+                    ensure!(ptr_named(entry, launch, "scratch")? == w.scratch.buffer.ptr as usize);
+                }
+                assert_exact_partition(&format!("{label} x"), w.live(&w.delta, h * 2) as usize, h * 2, t, blocks, &x_s)?;
+                assert_exact_partition(&format!("{label} residual"), w.live(&w.streams[cur], HC * h * 2) as usize, HC * h * 2, t, blocks, &res_s)?;
+                assert_exact_partition(&format!("{label} inject"), w.live(&w.inject, HC * 2) as usize, HC * 2, t, blocks, &inj_s)?;
+                assert_exact_partition(&format!("{label} residual_out"), w.live(&w.streams[cur ^ 1], HC * h * 2) as usize, HC * h * 2, t, blocks, &out_s)?;
+                assert_exact_partition(&format!("{label} y"), w.live(&w.x, h * 2) as usize, h * 2, t, blocks, &y_s)?;
+                Ok(())
+            };
+            let (mut cur, mut sent_streams) = (0usize, true);
+            for layer in 0..LAYERS {
+                let entered = sent_streams;
+                if entered {
+                    let (_, launch) = next_named(gpu, entries, &mut gpu_launches, "qwen4_hc_pre")?;
+                    ensure!(launch.scalars[0] as usize == t);
+                } else {
+                    check_post_pre_blocks(&mut gpu_launches, cur, &format!("GPU {gpu} L{layer} attn post_pre"))?;
+                }
+                if layer == 3 {
+                    let (_, l) = next_named(gpu, entries, &mut gpu_launches, "qwen42_attn_projection_m4096")?;
+                    ensure!(l.scalars[0] as usize == t);
+                    let (_, l) = next_named(gpu, entries, &mut gpu_launches, &format!("qwen42_attn_post_c{kv}"))?;
+                    ensure!(l.scalars[0] as usize == t);
+                    if long {
+                        let _ = next_named(gpu, entries, &mut gpu_launches, "qwen4_index_topk_m4096")?;
+                    }
+                    let (mut exp_pos, mut exp_blk, mut exp_idx, mut exp_len) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                    let (mut gqa_q, mut gqa_pos, mut gqa_pt, mut gqa_idx, mut gqa_out) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                    let (mut o_attn, mut o_gate, mut o_out) = (Vec::new(), Vec::new(), Vec::new());
+                    let attn_out_base = engine.attention_out(w, engine.half_layer(gpu, layer))? as usize;
+                    for _ in blocks {
+                        let (e, l) = next_named(gpu, entries, &mut gpu_launches, "qwen4_index_expand")?;
+                        let rows = l.scalars[0] as usize;
+                        exp_pos.push((ptr_named(e, l, "positions")?, rows * 8));
+                        exp_blk.push((ptr_named(e, l, "blocks")?, rows * block_row_bytes));
+                        exp_idx.push((ptr_named(e, l, "indices")?, rows * SPARSE_TOPK * 4));
+                        exp_len.push((ptr_named(e, l, "lengths")?, rows * 4));
+
+                        let (e, l) = next_named(gpu, entries, &mut gpu_launches, &gqa_name)?;
+                        let rows = l.scalars[0] as usize;
+                        ensure!(l.scalars[2] as usize == page_stride, "GPU {gpu} sparse_gqa table_stride mismatch");
+                        gqa_q.push((ptr_named(e, l, "query")?, rows * attn_stride));
+                        gqa_pos.push((ptr_named(e, l, "positions")?, rows * 8));
+                        gqa_pt.push((ptr_named(e, l, "page_table")?, rows * page_stride * size_of::<i32>()));
+                        gqa_idx.push((ptr_named(e, l, "indices")?, rows * SPARSE_TOPK * 4));
+                        gqa_out.push((ptr_named(e, l, "out")?, rows * attn_stride));
+                        ensure!(ptr_named(e, l, "scratch")? == w.scratch.buffer.ptr as usize);
+
+                        let (e, l) = next_named(gpu, entries, &mut gpu_launches, "qwen42_attn_o_m4096")?;
+                        let rows = l.scalars[0] as usize;
+                        o_attn.push((ptr_named(e, l, "attn")?, rows * attn_stride));
+                        o_gate.push((ptr_named(e, l, "gate")?, rows * attn_stride));
+                        o_out.push((ptr_named(e, l, "out")?, rows * h * 4));
+                        ensure!(ptr_named(e, l, "scratch")? == w.scratch.buffer.ptr as usize);
+                    }
+                    let pos_base = w.row_table(&w.positions, 8) as usize;
+                    assert_exact_partition(&format!("GPU {gpu} index_expand positions"), pos_base, 8, t, blocks, &exp_pos)?;
+                    assert_exact_partition(&format!("GPU {gpu} index_expand blocks"), w.blocks.buffer.ptr as usize, block_row_bytes, t, blocks, &exp_blk)?;
+                    assert_exact_partition(&format!("GPU {gpu} index_expand indices"), w.indices.buffer.ptr as usize, SPARSE_TOPK * 4, t, blocks, &exp_idx)?;
+                    assert_exact_partition(&format!("GPU {gpu} index_expand lengths"), w.lengths.buffer.ptr as usize, 4, t, blocks, &exp_len)?;
+                    assert_exact_partition(&format!("GPU {gpu} sparse_gqa query"), w.query.buffer.ptr as usize, attn_stride, t, blocks, &gqa_q)?;
+                    assert_exact_partition(&format!("GPU {gpu} sparse_gqa positions"), pos_base, 8, t, blocks, &gqa_pos)?;
+                    assert_exact_partition(&format!("GPU {gpu} sparse_gqa page_table"), w.page_table.buffer.ptr as usize, page_stride * size_of::<i32>(), t, blocks, &gqa_pt)?;
+                    assert_exact_partition(&format!("GPU {gpu} sparse_gqa indices"), w.indices.buffer.ptr as usize, SPARSE_TOPK * 4, t, blocks, &gqa_idx)?;
+                    assert_exact_partition(&format!("GPU {gpu} sparse_gqa out"), w.attn.buffer.ptr as usize, attn_stride, t, blocks, &gqa_out)?;
+                    assert_exact_partition(&format!("GPU {gpu} attn_o attn"), w.attn.buffer.ptr as usize, attn_stride, t, blocks, &o_attn)?;
+                    assert_exact_partition(&format!("GPU {gpu} attn_o gate"), w.gate.buffer.ptr as usize, attn_stride, t, blocks, &o_gate)?;
+                    assert_exact_partition(&format!("GPU {gpu} attn_o out"), attn_out_base, h * 4, t, blocks, &o_out)?;
+                } else {
+                    let (_, l) = next_named(gpu, entries, &mut gpu_launches, "qwen42_gdn_m4096")?;
+                    ensure!(l.scalars[0] as usize == t);
+                }
+                if !entered { cur ^= 1; }
+                let finish = layer + 1 == LAYERS || (has_ple && layer + 1 == 1) || hooked;
+
+                // FFN per block: post_pre + router_scores + shared + expert_input_quant.
+                let (mut pp_x, mut pp_res, mut pp_inj, mut pp_out, mut pp_y) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                let (mut r_x, mut r_log) = (Vec::new(), Vec::new());
+                let (mut sh_x, mut sh_out) = (Vec::new(), Vec::new());
+                let (mut q_src, mut q_val, mut q_sc, mut q_mma) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                for _ in blocks {
+                    let (e, l) = next_named(gpu, entries, &mut gpu_launches, "qwen4_hc_post_pre")?;
+                    let rows = l.scalars[0] as usize;
+                    pp_x.push((ptr_named(e, l, "x")?, rows * h * 2));
+                    pp_res.push((ptr_named(e, l, "residual")?, rows * HC * h * 2));
+                    pp_inj.push((ptr_named(e, l, "inject")?, rows * HC * 2));
+                    pp_out.push((ptr_named(e, l, "residual_out")?, rows * HC * h * 2));
+                    pp_y.push((ptr_named(e, l, "y")?, rows * h * 2));
+                    ensure!(ptr_named(e, l, "scratch")? == w.scratch.buffer.ptr as usize);
+
+                    let (e, l) = next_named(gpu, entries, &mut gpu_launches, "qwen4_router_scores")?;
+                    let rows = l.scalars[0] as usize;
+                    r_x.push((ptr_named(e, l, "x")?, rows * h * 2));
+                    r_log.push((ptr_named(e, l, "logits")?, rows * engine.cfg.experts * 4));
+
+                    let (e, l) = next_named(gpu, entries, &mut gpu_launches, "qwen42_shared")?;
+                    let rows = l.scalars[0] as usize;
+                    sh_x.push((ptr_named(e, l, "x")?, rows * h * 2));
+                    sh_out.push((ptr_named(e, l, "out")?, rows * h * 4));
+                    ensure!(ptr_named(e, l, "scratch")? == w.scratch.buffer.ptr as usize);
+
+                    let (e, l) = next_named(gpu, entries, &mut gpu_launches, "qwen4_expert_input_quant")?;
+                    let rows = l.scalars[0] as usize;
+                    let val_ptr = ptr_named(e, l, "values_ptr")?;
+                    let sc_ptr = ptr_named(e, l, "scale_rows_ptr")?;
+                    ensure!(sc_ptr == val_ptr + h, "GPU {gpu} L{layer} quant scale_rows_ptr mismatch");
+                    q_src.push((ptr_named(e, l, "source_ptr")?, rows * h * 2));
+                    q_val.push((val_ptr, rows * wire_stride));
+                    q_sc.push((sc_ptr - h, rows * wire_stride));
+                    q_mma.push((ptr_named(e, l, "scale_mma_ptr")?, rows * h * 2));
+                }
+                let x_base = w.live(&w.x, h * 2) as usize;
+                let delta_base = w.live(&w.delta, h * 2) as usize;
+                assert_exact_partition(&format!("GPU {gpu} L{layer} ffn post_pre x"), delta_base, h * 2, t, blocks, &pp_x)?;
+                assert_exact_partition(&format!("GPU {gpu} L{layer} ffn post_pre residual"), w.live(&w.streams[cur], HC * h * 2) as usize, HC * h * 2, t, blocks, &pp_res)?;
+                assert_exact_partition(&format!("GPU {gpu} L{layer} ffn post_pre inject"), w.live(&w.inject, HC * 2) as usize, HC * 2, t, blocks, &pp_inj)?;
+                assert_exact_partition(&format!("GPU {gpu} L{layer} ffn post_pre residual_out"), w.live(&w.streams[cur ^ 1], HC * h * 2) as usize, HC * h * 2, t, blocks, &pp_out)?;
+                assert_exact_partition(&format!("GPU {gpu} L{layer} ffn post_pre y"), x_base, h * 2, t, blocks, &pp_y)?;
+                assert_exact_partition(&format!("GPU {gpu} L{layer} router_scores x"), x_base, h * 2, t, blocks, &r_x)?;
+                assert_exact_partition(&format!("GPU {gpu} L{layer} router_scores logits"), w.router_logits.buffer.ptr as usize, engine.cfg.experts * 4, t, blocks, &r_log)?;
+                assert_exact_partition(&format!("GPU {gpu} L{layer} shared x"), x_base, h * 2, t, blocks, &sh_x)?;
+                assert_exact_partition(&format!("GPU {gpu} L{layer} shared out"), w.live(&w.shared, h * 4) as usize, h * 4, t, blocks, &sh_out)?;
+                assert_exact_partition(&format!("GPU {gpu} L{layer} quant source_ptr"), x_base, h * 2, t, blocks, &q_src)?;
+                assert_exact_partition(&format!("GPU {gpu} L{layer} quant values_ptr"), w.wire.buffer.ptr as usize, wire_stride, t, blocks, &q_val)?;
+                assert_exact_partition(&format!("GPU {gpu} L{layer} quant scale_rows_ptr"), w.wire.buffer.ptr as usize, wire_stride, t, blocks, &q_sc)?;
+                assert_exact_partition(&format!("GPU {gpu} L{layer} quant scale_mma_ptr"), delta_base, h * 2, t, blocks, &q_mma)?;
+
+                cur ^= 1;
+                sent_streams = finish;
+                if finish {
+                    if gpu == 0 {
+                        let (mut p_x, mut p_res, mut p_inj, mut p_out) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                        for _ in blocks {
+                            let (e, l) = next_named(gpu, entries, &mut gpu_launches, "qwen4_hc_post")?;
+                            let rows = l.scalars[0] as usize;
+                            p_x.push((ptr_named(e, l, "x")?, rows * h * 2));
+                            p_res.push((ptr_named(e, l, "residual")?, rows * HC * h * 2));
+                            p_inj.push((ptr_named(e, l, "inject")?, rows * HC * 2));
+                            p_out.push((ptr_named(e, l, "out")?, rows * HC * h * 2));
+                        }
+                        assert_exact_partition(&format!("GPU 0 L{layer} hc_post x"), delta_base, h * 2, t, blocks, &p_x)?;
+                        assert_exact_partition(&format!("GPU 0 L{layer} hc_post residual"), w.live(&w.streams[cur], HC * h * 2) as usize, HC * h * 2, t, blocks, &p_res)?;
+                        assert_exact_partition(&format!("GPU 0 L{layer} hc_post inject"), w.live(&w.inject, HC * 2) as usize, HC * 2, t, blocks, &p_inj)?;
+                        assert_exact_partition(&format!("GPU 0 L{layer} hc_post out"), w.live(&w.streams[cur ^ 1], HC * h * 2) as usize, HC * h * 2, t, blocks, &p_out)?;
+                        if has_ple && layer == 0 {
+                            let (_, l) = next_named(gpu, entries, &mut gpu_launches, "qwen4_ple_fp8")?;
+                            ensure!(l.scalars[0] as usize == t);
+                        }
+                    }
+                    cur ^= 1;
+                }
+            }
+            ensure!(gpu_launches.next().is_none(), "GPU {gpu}: unexpected extra program launch");
+        }
+        Ok(())
+    }
+
     /// The engine's own step. Each call ends with both streams drained, which fails on a wait without its push,
     /// and with as many waits as pushes.
     #[test]
     fn every_step_drains_both_gpus_and_launches_each_half_on_its_own_planes() -> Result<()> {
+        const PAGES: usize = PREFILL * 4 + 16;
         for (kv_format, link, has_ple) in [(cuteafd_core::GqaRowServingLayout::Fp8, ExchangeDtype::Bf16, true),
             (cuteafd_core::GqaRowServingLayout::Bf16, ExchangeDtype::F32, false)] {
-            on_fixture(kv_format, Some(link), false, has_ple, 64, SLOTS, |fixture, library, engine, peers, manifest|
-                check_steps(fixture, library, engine, peers, manifest, kv_format, has_ple))?;
+            on_fixture(kv_format, Some(link), false, has_ple, PAGES, SLOTS, |fixture, library, engine, peers, manifest|
+                check_steps(fixture, library, engine, peers, manifest, kv_format, link, has_ple))?;
         }
         Ok(())
     }
@@ -1199,7 +1736,7 @@ pub(super) mod tests {
     }
 
     fn check_steps<'a>(fixture: &Fixture, library: &'a NativeLibrary, mut engine: Qwen4Engine<'a>, peers: [RankDevice; 2], manifest: &Value,
-        kv_format: cuteafd_core::GqaRowServingLayout, has_ple: bool) -> Result<()> {
+        kv_format: cuteafd_core::GqaRowServingLayout, link: ExchangeDtype, has_ple: bool) -> Result<()> {
         let cfg = engine.cfg.clone();
         let entries = manifest["programs"].as_array().context("programs")?;
         assert!(entries.iter().any(|entry| entry["name"] == "qwen4_index_topk_m4096" && entry["geometry"]["chunk_rows"] == SCORE_ROWS));
@@ -1218,13 +1755,13 @@ pub(super) mod tests {
             })?;
         }
 
-        // Every partial and each first row of picked blocks is ones.
+        // Fill `index_topk` output to test split block picking; partials are seeded with non-constant
+        // per-row/per-column values directly in each step's workspace buffers.
         for (index, entry) in entries.iter().enumerate() {
             let name = entry["name"].as_str().context("name")?;
-            let floats = if name.contains("index_topk") { 512 }
-                else if ["qwen42_gdn_m", "qwen42_attn_o", "qwen42_shared"].iter().any(|half| name.starts_with(half)) { cfg.hidden } else { continue };
+            if !name.contains("index_topk") { continue; }
             let out = entry["pointers"].as_array().context("pointers")?.iter().position(|pointer| pointer["role"] == "out").context("output")?;
-            fixture.fill_on_launch(library, index, out, floats)?;
+            fixture.fill_on_launch(library, index, out, 512)?;
         }
 
         fixture.trace_program_launches(library)?;
@@ -1237,12 +1774,19 @@ pub(super) mod tests {
             (PREFILL, false, false, false, false)].into_iter()
             .flat_map(|case| [(case, false), (case, true)]) {
             let work = [0, 1].map(|rank| engine.on_owner(rank, || engine.workspace(if decode { DECODE_ROWS } else { PREFILL }, decode, 1)).unwrap());
-            let tables = StepTables { decode, spec, long, page_width: 16, page_stride: usize::from(decode) * 16, pool_stride: usize::from(decode) * 4, ..Default::default() };
+            let page_stride = if decode { 16 } else { 4 };
+            let tables = StepTables { decode, spec, long, page_width: 16, page_stride, pool_stride: usize::from(decode) * 4, ..Default::default() };
+            seed_partials(&engine, library, &work, t, cfg.hidden)?;
+            if !again {
+                poison_recv_slots(&engine, library)?;
+            } else {
+                poison_delta(&engine, library, &work, t, cfg.hidden)?;
+            }
             if let Some(ple) = &engine.ple {
                 let rows = StepTables { ple_ids: vec![0; t * cfg.ple_rows()], ..Default::default() };
                 *engine.ple_pending.borrow_mut() = Some(ple.mapped().begin(Arc::new(rows), decode)?);
             }
-            let (events, mut seen) = (fixture.events()?.len(), Vec::new());
+            let (events, router_before, mut seen) = (fixture.events()?.len(), fixture.router_select_ops(library)?.len(), Vec::new());
             fixture.record_program_launches(library)?;
             let mut hook = |layer: usize, bytes: &[u8]| { seen.push((layer, bytes.len())); Ok(()) };
             let replace = |layer: usize| Ok((layer == 1).then(|| vec![0u8; t * HC * cfg.hidden * 2]));
@@ -1257,29 +1801,25 @@ pub(super) mod tests {
             let trace = &fixture.events()?[events..];
             assert_eq!(trace.matches('p').count(), trace.matches('w').count(), "a push without a wait");
             let step_blocks = if decode { None } else { overlap_blocks(t) };
-            if again {
-                // GPU 0 ends with the last MoE sum, GPU 1 with the last attention sum.
-                // Verify row 0 and every overlapped block's start row (each receives filled 1.0 + 1.0 = 2.0).
-                let check_rows: Vec<usize> = match &step_blocks {
-                    Some(b) => b.iter().map(|r| r.start).collect(),
-                    None => vec![0],
-                };
-                for (gpu, w) in work.iter().enumerate() {
-                    let delta = engine.on_owner(gpu, || engine.download(&w.delta, t * cfg.hidden * 2))?;
-                    for row in &check_rows {
-                        let slice = &delta[row * cfg.hidden * 2..(row + 1) * cfg.hidden * 2];
-                        assert!(slice.chunks_exact(2).all(|value| host_kernels::f32_of(u16::from_le_bytes([value[0], value[1]])) == 2.0),
-                            "GPU {gpu}, {t} rows, row {row}");
-                    }
-                }
+            if !again {
+                verify_recv_slots(&engine, library, link, t, cfg.hidden, hooked)?;
+            } else {
+                verify_delta_sums(&engine, &work, link, t, cfg.hidden)?;
             }
 
             let launches = fixture.program_launches(library)?;
+            let router_ops = &fixture.router_select_ops(library)?[router_before..];
             let added = recorded.borrow_mut().add(&launches)?.to_vec();
             let used_copy_stream = added.iter().any(|s| matches!(s,
                 Step::Signal { stream: order::COPY_STREAM, .. } | Step::Record { .. } | Step::WaitEvent { .. }));
             assert_eq!(used_copy_stream, step_blocks.is_some(),
                 "copy stream must run iff overlapped prefill (decode={decode}, t={t})");
+            if let Some(blocks) = &step_blocks {
+                let rec = recorded.borrow();
+                check_overlapped_step_coverage(&engine, &work, peers, entries, &launches,
+                    &rec.last_peer_ops, &rec.last_sums, router_ops, t, blocks, kv_format,
+                    long, hooked, has_ple, page_stride)?;
+            }
             // Each GPU picks its rows' blocks; a split leaves both sides' on both GPUs.
             let scored = launches.iter().filter(|launch| entries[launch.index as usize]["name"].as_str().unwrap().contains("index_topk"))
                 .map(|launch| launch.scalars[0] as usize).collect::<Vec<_>>();
@@ -1450,25 +1990,22 @@ pub(super) mod tests {
     }
 
     /// Multi-block overlapped prefill across 2, 3, and 4 blocks (divisible and non-divisible widths,
-    /// short and long contexts, BF16 and FP32 links): verifies every sliced launch pointer, every
-    /// block's received partial sum, planner/ledger invariance, and 4-stream reuse safety.
+    /// short and long contexts, nonzero prefill page stride, BF16 and FP32 links): verifies exact
+    /// unsplit-range partition coverage of every sliced push, sum, router select, and kernel launch
+    /// pointer, every row/column of received partials and summed deltas against non-constant data,
+    /// planner/ledger invariance, and 4-stream reuse safety.
     #[test]
     fn overlapped_prefill_runs_multi_block_widths_with_clean_four_stream_reuse() -> Result<()> {
         const CAP: usize = 2048;
+        const PAGE_STRIDE: usize = 4;
+        const PAGES: usize = CAP * PAGE_STRIDE + 16;
         for (kv_format, link, has_ple) in [
             (cuteafd_core::GqaRowServingLayout::Fp8, ExchangeDtype::Bf16, true),
             (cuteafd_core::GqaRowServingLayout::Bf16, ExchangeDtype::F32, false),
         ] {
-            on_fixture_with_prefill(kv_format, Some(link), false, has_ple, CAP, 64, SLOTS, |fixture, library, engine, peers, manifest| {
+            on_fixture_with_prefill(kv_format, Some(link), false, has_ple, CAP, PAGES, SLOTS, |fixture, library, engine, peers, manifest| {
                 let cfg = engine.cfg.clone();
                 let entries = manifest["programs"].as_array().context("programs")?;
-                for (index, entry) in entries.iter().enumerate() {
-                    let name = entry["name"].as_str().context("name")?;
-                    let floats = if name.contains("index_topk") { 512 }
-                        else if ["qwen42_gdn_m", "qwen42_attn_o", "qwen42_shared"].iter().any(|half| name.starts_with(half)) { cfg.hidden } else { continue };
-                    let out = entry["pointers"].as_array().context("pointers")?.iter().position(|pointer| pointer["role"] == "out").context("output")?;
-                    fixture.fill_on_launch(library, index, out, floats)?;
-                }
                 fixture.trace_program_launches(library)?;
                 host_kernels::trace_sums(Some(Fixture::event_emitter(library)?));
                 let mut recorded = Recorded::new(fixture, library, entries, peers, &engine)?;
@@ -1476,30 +2013,35 @@ pub(super) mod tests {
                 for (t, long) in [(512, false), (700, true), (1023, true), (1024, false), (1025, true), (2048, true)] {
                     let blocks = overlap_blocks(t).context("expected overlapped prefill blocks")?;
                     for again in [false, true] {
-                        let tables = StepTables { decode: false, spec: false, long, page_width: 16, ..Default::default() };
+                        let tables = StepTables { decode: false, spec: false, long, page_width: 16, page_stride: PAGE_STRIDE, ..Default::default() };
+                        seed_partials(&engine, library, &work, t, cfg.hidden)?;
+                        if !again {
+                            poison_recv_slots(&engine, library)?;
+                        } else {
+                            poison_delta(&engine, library, &work, t, cfg.hidden)?;
+                        }
                         if let Some(ple) = &engine.ple {
                             let rows = StepTables { ple_ids: vec![0; t * cfg.ple_rows()], ..Default::default() };
                             *engine.ple_pending.borrow_mut() = Some(ple.mapped().begin(Arc::new(rows), false)?);
                         }
-                        let events = fixture.events()?.len();
+                        let (events, router_before) = (fixture.events()?.len(), fixture.router_select_ops(library)?.len());
                         fixture.record_program_launches(library)?;
                         engine.heads_layers([&work[0], &work[1]], &tables, t, 0, false, false, None, None)?;
                         engine.drain_state()?;
                         let trace = &fixture.events()?[events..];
                         assert_eq!(trace.matches('p').count(), trace.matches('w').count(), "t={t}");
                         let launches = fixture.program_launches(library)?;
+                        let router_ops = &fixture.router_select_ops(library)?[router_before..];
                         let added = recorded.add(&launches)?;
                         assert!(added.iter().any(|s| matches!(s, Step::Signal { stream: order::COPY_STREAM, .. })), "t={t}");
                         for launch in &launches { check_pointers(fixture, library, &entries[launch.index as usize], launch)?; }
-                        if again {
-                            for (gpu, w) in work.iter().enumerate() {
-                                let delta = engine.on_owner(gpu, || engine.download(&w.delta, t * cfg.hidden * 2))?;
-                                for r in &blocks {
-                                    let row = &delta[r.start * cfg.hidden * 2..(r.start + 1) * cfg.hidden * 2];
-                                    assert!(row.chunks_exact(2).all(|v| host_kernels::f32_of(u16::from_le_bytes([v[0], v[1]])) == 2.0),
-                                        "GPU {gpu} t={t} block {r:?}");
-                                }
-                            }
+                        check_overlapped_step_coverage(&engine, &work, peers, entries, &launches,
+                            &recorded.last_peer_ops, &recorded.last_sums, router_ops, t, &blocks,
+                            kv_format, long, false, has_ple, PAGE_STRIDE)?;
+                        if !again {
+                            verify_recv_slots(&engine, library, link, t, cfg.hidden, false)?;
+                        } else {
+                            verify_delta_sums(&engine, &work, link, t, cfg.hidden)?;
                         }
                     }
                 }
@@ -1509,5 +2051,100 @@ pub(super) mod tests {
             })?;
         }
         Ok(())
+    }
+
+    /// Simulates a mid-step error immediately after both ranks enqueue copy-stream partial-sum
+    /// pushes in `heads_layers` and verifies the teardown ordering invariant:
+    /// `shutdown_submission` -> `drain_state` explicitly drains BOTH rank 0 and rank 1 copy streams
+    /// (and main streams) BEFORE any peer or workspace device memory is freed.
+    #[test]
+    fn failure_after_copy_stream_push_drains_both_copy_streams_before_freeing_memory() -> Result<()> {
+        use std::collections::HashSet;
+        on_fixture(cuteafd_core::GqaRowServingLayout::Fp8, Some(ExchangeDtype::Bf16), false, true, 64, SLOTS,
+            |fixture, library, engine, peers, _| {
+                let split = engine.head_split()?;
+                let copy0 = split.exchange.copy_stream(0).context("rank 0 copy stream")? as usize;
+                let copy1 = split.exchange.copy_stream(1).context("rank 1 copy stream")? as usize;
+                let main0 = peers[0].stream as usize;
+                let main1 = peers[1].stream as usize;
+                let mut watched: HashSet<usize> = split.exchange.allocation_buffers().into_iter().map(|(_, _, b)| b.ptr as usize).collect();
+
+                let tokens = vec![1u32; PREFILL];
+                let mut placement = Qwen4Placement::new((0..4).collect(), 0, NgramHistory(vec![1; 2]));
+                let watermark: Cell<Option<(usize, usize, usize)>> = Cell::new(None);
+                let fail_after_push = |layer: usize| -> Result<Option<Vec<u8>>> {
+                    ensure!(layer == 0, "expected injected error right after layer 0 GDN copy-stream pushes");
+                    let ops = fixture.peer_operations(library)?;
+                    ensure!(ops.iter().any(|op| op.stream == copy0 && op.bytes > 0), "rank 0 copy stream must have a queued push");
+                    ensure!(ops.iter().any(|op| op.stream == copy1 && op.bytes > 0), "rank 1 copy stream must have a queued push");
+                    watermark.set(Some((
+                        fixture.events()?.len(),
+                        fixture.peer_syncs(library)?.len(),
+                        fixture.device_frees(library)?.len(),
+                    )));
+                    anyhow::bail!("injected error immediately after copy-stream push")
+                };
+                let mut no_hook: LayerHook<'_> = None;
+                let err = engine.prefill_device_chunk(&mut placement, &tokens, PREFILL, &mut no_hook,
+                    Some(&fail_after_push), 1, None).unwrap_err();
+                assert!(err.to_string().contains("injected error immediately after copy-stream push"), "{err:#}");
+                let (events_at_err, syncs_at_err, frees_at_err) = watermark.get().context("failure hook did not fire")?;
+
+                // Also watch the active workspace partial buffers that were the sources of the copy-stream pushes.
+                for rank in 0..2 {
+                    if let Some(w) = engine.workspace_slot(rank, false)?.borrow().as_ref() {
+                        watched.insert(w.partials()?.sum.buffer.ptr as usize);
+                        watched.insert(w.partials()?.payload.buffer.ptr as usize);
+                    }
+                }
+
+                // Immediately after the error triggered `shutdown_submission` -> `drain_state` (while
+                // `engine` and all workspaces are still live): BOTH copy streams and BOTH main
+                // streams must already have been explicitly synchronized, with zero watched frees.
+                let syncs_during_shutdown = &fixture.peer_syncs(library)?[syncs_at_err..];
+                let frees_during_shutdown = &fixture.device_frees(library)?[frees_at_err..];
+                assert!(frees_during_shutdown.iter().all(|ptr| !watched.contains(ptr)),
+                    "peer/workspace memory was freed during shutdown before drop: {frees_during_shutdown:?}");
+                for (name, stream) in [
+                    ("rank 0 main", main0),
+                    ("rank 1 main", main1),
+                    ("rank 0 copy", copy0),
+                    ("rank 1 copy", copy1),
+                ] {
+                    assert!(syncs_during_shutdown.contains(&stream),
+                        "shutdown_submission/drain_state did not drain {name} stream ({stream:#x}); synced={syncs_during_shutdown:?}");
+                }
+                assert!(engine.require_live().is_err(), "engine must be retired after terminal failure");
+
+                // Drop the retired engine and verify every watched peer/workspace allocation is freed
+                // strictly AFTER both copy streams were drained.
+                drop(engine);
+                let events = fixture.events()?;
+                let syncs = fixture.peer_syncs(library)?;
+                let frees = fixture.device_frees(library)?;
+                let (mut sync_iter, mut free_iter) = (syncs[syncs_at_err..].iter().copied(), frees[frees_at_err..].iter().copied());
+                let (mut copy0_pos, mut copy1_pos, mut first_free_pos) = (None, None, None);
+                for (pos, ch) in events[events_at_err..].chars().enumerate() {
+                    match ch {
+                        's' => {
+                            let stream = sync_iter.next().context("peer sync record for 's' event")?;
+                            if stream == copy0 { copy0_pos.get_or_insert(pos); }
+                            if stream == copy1 { copy1_pos.get_or_insert(pos); }
+                        }
+                        'd' => {
+                            let ptr = free_iter.next().context("device free record for 'd' event")?;
+                            if watched.contains(&ptr) { first_free_pos.get_or_insert(pos); }
+                        }
+                        _ => {}
+                    }
+                }
+                ensure!(sync_iter.next().is_none() && free_iter.next().is_none(), "event/record count mismatch");
+                let c0 = copy0_pos.context("rank 0 copy stream was never drained after error")?;
+                let c1 = copy1_pos.context("rank 1 copy stream was never drained after error")?;
+                let free = first_free_pos.context("expected peer/workspace memory to be freed on drop")?;
+                ensure!(c0 < free, "rank 0 copy stream drained at event {c0} after memory free at {free}");
+                ensure!(c1 < free, "rank 1 copy stream drained at event {c1} after memory free at {free}");
+                Ok(())
+            })
     }
 }
