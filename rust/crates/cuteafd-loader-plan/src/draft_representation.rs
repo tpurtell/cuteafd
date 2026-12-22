@@ -39,6 +39,7 @@ pub fn serving_draft_context_slots(sequences: usize, concurrency: usize, explici
 pub enum GlmDraftRepresentation {
     Bf16Only,
     Fp8Only,
+    Nvfp4W4a16,
 }
 
 impl GlmDraftRepresentation {
@@ -50,8 +51,90 @@ impl GlmDraftRepresentation {
         if fp8 == Some(false) { Self::Bf16Only } else { Self::Fp8Only }
     }
 
+    /// Auto-select `Nvfp4W4a16` when the drafter `config.json` declares ModelOpt
+    /// `W4A16_NVFP4` (`quant_method == "modelopt"`, `group_size == 16`). Returns
+    /// `Ok(None)` when no `quantization_config` is present (plain BF16 checkpoint).
+    /// Fails closed on unsupported or malformed `quantization_config`.
+    pub fn from_config(config: &serde_json::Value) -> anyhow::Result<Option<Self>> {
+        let Some(quant) = config.get("quantization_config").filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        let obj = quant.as_object()
+            .ok_or_else(|| anyhow::anyhow!("drafter quantization_config must be a JSON object"))?;
+        let method = obj.get("quant_method").and_then(|v| v.as_str());
+        let algo = obj.get("quant_algo").and_then(|v| v.as_str());
+        let group_size = obj.get("group_size").and_then(|v| v.as_u64());
+        if algo == Some("W4A16_NVFP4") {
+            anyhow::ensure!(
+                method == Some("modelopt"),
+                "drafter W4A16_NVFP4 requires quantization_config.quant_method == \"modelopt\", found {:?}",
+                method
+            );
+            anyhow::ensure!(
+                group_size == Some(16),
+                "drafter W4A16_NVFP4 requires quantization_config.group_size == 16, found {:?}",
+                group_size
+            );
+            return Ok(Some(Self::Nvfp4W4a16));
+        }
+        anyhow::bail!(
+            "unsupported drafter quantization_config (quant_method={method:?}, quant_algo={algo:?})"
+        );
+    }
+
+    /// Resolve representation from drafter `config.json` and optional `--draft-fp8` override:
+    /// native `W4A16_NVFP4` checkpoints always keep `Nvfp4W4a16` (rejecting explicit FP8/BF16
+    /// overrides); plain BF16 checkpoints fall back to [`Self::from_fp8_option`].
+    pub fn resolve_from_config(config: &serde_json::Value, fp8: Option<bool>) -> anyhow::Result<Self> {
+        if let Some(detected) = Self::from_config(config)? {
+            anyhow::ensure!(
+                fp8.is_none(),
+                "native {} drafter checkpoint does not accept explicit FP8/BF16 override",
+                detected.name()
+            );
+            return Ok(detected);
+        }
+        Ok(Self::from_fp8_option(fp8))
+    }
+
     pub fn name(self) -> &'static str {
-        match self { Self::Bf16Only => "BF16", Self::Fp8Only => "FP8" }
+        match self {
+            Self::Bf16Only => "BF16",
+            Self::Fp8Only => "FP8",
+            Self::Nvfp4W4a16 => "NVFP4",
+        }
+    }
+}
+
+/// Logical matrix group inside a standard GQA DFlash2 drafter.
+///
+/// `Bf16Only` and `Fp8Only` treat both groups identically (leaving global
+/// [`draft_weight_role`] and existing BF16/FP8/MLA drafters untouched).
+/// `Nvfp4W4a16` quantizes only `Body` projections while keeping `ConvOrSelector`
+/// projections in BF16 (matching ModelOpt `exclude_modules`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GqaMatrixKind {
+    Body,
+    ConvOrSelector,
+}
+
+/// Resident on-device storage format for one GQA DFlash2 matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GqaMatrixStorage {
+    Bf16,
+    Fp8,
+    Nvfp4W4a16,
+}
+
+pub const fn gqa_matrix_storage(
+    representation: GlmDraftRepresentation,
+    kind: GqaMatrixKind,
+) -> GqaMatrixStorage {
+    match (representation, kind) {
+        (GlmDraftRepresentation::Bf16Only, _) => GqaMatrixStorage::Bf16,
+        (GlmDraftRepresentation::Fp8Only, _) => GqaMatrixStorage::Fp8,
+        (GlmDraftRepresentation::Nvfp4W4a16, GqaMatrixKind::Body) => GqaMatrixStorage::Nvfp4W4a16,
+        (GlmDraftRepresentation::Nvfp4W4a16, GqaMatrixKind::ConvOrSelector) => GqaMatrixStorage::Bf16,
     }
 }
 
@@ -128,6 +211,9 @@ pub struct GlmDraftWeightLayout {
     pub bf16_values: u64,
     pub fp8_values: u64,
     pub fp8_scales: u64,
+    pub nvfp4_values: u64,
+    pub nvfp4_scales: u64,
+    pub nvfp4_scale2: u64,
     /// Norms and two-tap convolution base kernels, preserving BF16 values.
     pub bf16_auxiliary: u64,
     /// Distinct learned selector codebooks; they are not GEMM copies.
@@ -138,7 +224,16 @@ pub struct GlmDraftWeightLayout {
 
 impl GlmDraftWeightLayout {
     pub fn resident_bytes(&self) -> Result<u64, GlmDraftStorageError> {
-        sum([self.bf16_values, self.fp8_values, self.fp8_scales, self.bf16_auxiliary, self.bf16_codebooks])
+        sum([
+            self.bf16_values,
+            self.fp8_values,
+            self.fp8_scales,
+            self.nvfp4_values,
+            self.nvfp4_scales,
+            self.nvfp4_scale2,
+            self.bf16_auxiliary,
+            self.bf16_codebooks,
+        ])
     }
 
     pub fn loading_peak_bytes(&self) -> Result<u64, GlmDraftStorageError> {
@@ -214,6 +309,7 @@ impl GlmDraftRuntimeLayout {
             mul(g.layers, add(mul(10, h)?, mul(2, g.head_dim)?)?)?])?)?;
         let bf16_codebooks = mul(4, mul(g.vocab, g.selector_rank)?)?;
         let uses_fp8 = mode == GlmDraftRepresentation::Fp8Only;
+        let uses_nvfp4 = mode == GlmDraftRepresentation::Nvfp4W4a16;
         let mut shapes = vec![fc, projection];
         shapes.extend(layer_shapes);
         // Context updates consume only the K|V row slice of packed QKV.
@@ -221,15 +317,69 @@ impl GlmDraftRuntimeLayout {
         if uses_fp8 && shapes.iter().any(|s| s.n % 16 != 0 || s.k % 128 != 0) {
             return Err(GlmDraftStorageError::Unsupported("FP8 GEMMs require N multiples of 16 and K multiples of 128"));
         }
-        let max_load_staging = if uses_fp8 {
-            mul(2, shapes.iter().map(|s| mul(s.k, s.n)).collect::<Result<Vec<_>, _>>()?
-                .into_iter().max().unwrap_or(0))?
-        } else { 0 };
-        let weights = GlmDraftWeightLayout {
-            bf16_values: if uses_fp8 { 0 } else { mul(2, values)? },
-            fp8_values: if uses_fp8 { values } else { 0 },
-            fp8_scales: if uses_fp8 { mul(values / 128, 4)? } else { 0 },
-            bf16_auxiliary, bf16_codebooks, max_load_staging,
+        let weights = if uses_nvfp4 {
+            let body_layer = [layer_shapes[1], layer_shapes[2], layer_shapes[4], layer_shapes[5]];
+            let conv_layer = [layer_shapes[0], layer_shapes[3]];
+            if std::iter::once(fc).chain(body_layer).any(|s| s.k % 128 != 0 || s.n > 524_280) {
+                return Err(GlmDraftStorageError::Unsupported(
+                    "NVFP4 W4A16 body GEMMs require K multiples of 128 and N <= 524280",
+                ));
+            }
+            if std::iter::once(projection).chain(conv_layer).any(|s| s.k % 8 != 0 || s.n % 8 != 0) {
+                return Err(GlmDraftStorageError::Unsupported(
+                    "NVFP4 W4A16 BF16 conv/selector projections require K and N multiples of 8",
+                ));
+            }
+            let alloc = |bytes: u64| bytes.max(256);
+            let nvfp4_values = add(
+                alloc(mul(fc.n, fc.k / 2)?),
+                mul(
+                    g.layers,
+                    sum(body_layer.iter().map(|s| Ok::<_, GlmDraftStorageError>(alloc(mul(s.n, s.k / 2)?))).collect::<Result<Vec<_>, _>>()?)?,
+                )?,
+            )?;
+            let nvfp4_scales = add(
+                alloc(mul(fc.n, fc.k / 16)?),
+                mul(
+                    g.layers,
+                    sum(body_layer.iter().map(|s| Ok::<_, GlmDraftStorageError>(alloc(mul(s.n, s.k / 16)?))).collect::<Result<Vec<_>, _>>()?)?,
+                )?,
+            )?;
+            let nvfp4_scale2 = mul(add(1, mul(4, g.layers)?)?, 256)?;
+            let bf16_values = add(
+                alloc(mul(2, mul(projection.k, projection.n)?)?),
+                mul(
+                    g.layers,
+                    sum(conv_layer.iter().map(|s| Ok::<_, GlmDraftStorageError>(alloc(mul(2, mul(s.k, s.n)?)?))).collect::<Result<Vec<_>, _>>()?)?,
+                )?,
+            )?;
+            GlmDraftWeightLayout {
+                bf16_values,
+                fp8_values: 0,
+                fp8_scales: 0,
+                nvfp4_values,
+                nvfp4_scales,
+                nvfp4_scale2,
+                bf16_auxiliary,
+                bf16_codebooks,
+                max_load_staging: 0,
+            }
+        } else {
+            let max_load_staging = if uses_fp8 {
+                mul(2, shapes.iter().map(|s| mul(s.k, s.n)).collect::<Result<Vec<_>, _>>()?
+                    .into_iter().max().unwrap_or(0))?
+            } else { 0 };
+            GlmDraftWeightLayout {
+                bf16_values: if uses_fp8 { 0 } else { mul(2, values)? },
+                fp8_values: if uses_fp8 { values } else { 0 },
+                fp8_scales: if uses_fp8 { mul(values / 128, 4)? } else { 0 },
+                nvfp4_values: 0,
+                nvfp4_scales: 0,
+                nvfp4_scale2: 0,
+                bf16_auxiliary,
+                bf16_codebooks,
+                max_load_staging,
+            }
         };
         Ok(Self { capacity, weights, fp8_scratch: uses_fp8.then_some(GlmDraftFp8ScratchLayout {
             rows: tap_rows.max(capacity.block_rows), shapes,
@@ -420,6 +570,9 @@ fn config_resident_bytes(cfg: &crate::formats::block_dspark::BlockDsparkConfig, 
     kv_cache: cuteafd_core::GqaPlaneKvLayout) -> Result<DraftResidency, GlmDraftStorageError> {
     if mode > 2 || sms == 0 || sms > 4096 {
         return Err(GlmDraftStorageError::Unsupported("invalid draft scratch mode or SM count"));
+    }
+    if representation == GlmDraftRepresentation::Nvfp4W4a16 {
+        return Err(GlmDraftStorageError::Unsupported("dSpark does not support NVFP4 W4A16 representation"));
     }
     if capacity == 0
         || capacity.checked_add(cfg.block).is_none_or(|keys| keys > i32::MAX as usize)
@@ -770,5 +923,101 @@ mod tests {
         assert!(GlmDraftRuntimeLayout::new(g, GlmDraftRepresentation::Bf16Only, cap, 2048).is_ok());
         assert!(matches!(GlmDraftRuntimeLayout::new(g, GlmDraftRepresentation::Fp8Only, cap, 2048),
             Err(GlmDraftStorageError::Unsupported(_))));
+    }
+
+    #[test]
+    fn nvfp4_w4a16_config_auto_selection_and_fail_closed_guards() {
+        assert_eq!(GlmDraftRepresentation::from_config(&serde_json::json!({})).unwrap(), None);
+        assert_eq!(
+            GlmDraftRepresentation::from_config(&serde_json::json!({"quantization_config": null})).unwrap(),
+            None
+        );
+        let valid = serde_json::json!({
+            "quantization_config": {
+                "quant_method": "modelopt",
+                "quant_algo": "W4A16_NVFP4",
+                "group_size": 16,
+                "kv_cache_quant_algo": null,
+                "exclude_modules": ["candidate_selector*", "*attention_conv*", "*mlp_conv*"]
+            }
+        });
+        assert_eq!(
+            GlmDraftRepresentation::from_config(&valid).unwrap(),
+            Some(GlmDraftRepresentation::Nvfp4W4a16)
+        );
+        assert_eq!(
+            GlmDraftRepresentation::resolve_from_config(&valid, None).unwrap(),
+            GlmDraftRepresentation::Nvfp4W4a16
+        );
+        assert_eq!(GlmDraftRepresentation::Nvfp4W4a16.name(), "NVFP4");
+        // Native NVFP4 checkpoints reject explicit FP8/BF16 overrides.
+        assert!(GlmDraftRepresentation::resolve_from_config(&valid, Some(true)).is_err());
+        assert!(GlmDraftRepresentation::resolve_from_config(&valid, Some(false)).is_err());
+        // Plain BF16 checkpoints keep existing `from_fp8_option` behavior.
+        assert_eq!(
+            GlmDraftRepresentation::resolve_from_config(&serde_json::json!({}), None).unwrap(),
+            GlmDraftRepresentation::Fp8Only
+        );
+        assert_eq!(
+            GlmDraftRepresentation::resolve_from_config(&serde_json::json!({}), Some(false)).unwrap(),
+            GlmDraftRepresentation::Bf16Only
+        );
+        // Malformed / unsupported quantization_config fails closed.
+        for bad in [
+            serde_json::json!({"quantization_config": "modelopt"}),
+            serde_json::json!({"quantization_config": {"quant_method": "fp8", "quant_algo": "W4A16_NVFP4", "group_size": 16}}),
+            serde_json::json!({"quantization_config": {"quant_method": "modelopt", "quant_algo": "W4A16_NVFP4", "group_size": 32}}),
+            serde_json::json!({"quantization_config": {"quant_method": "modelopt", "quant_algo": "NVFP4", "group_size": 16}}),
+        ] {
+            assert!(GlmDraftRepresentation::from_config(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn nvfp4_w4a16_runtime_layout_exact_muse_glimmer_bytes_and_shared_roles_unchanged() {
+        // Muse-Glimmer-1.5-30B-NVFP4-assistant exact geometry.
+        let g = GlmDraftGeometry {
+            hidden: 6656,
+            intermediate: 19968,
+            layers: 5,
+            heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            taps: 5,
+            vocab: 202048,
+            conv_group: 16,
+            selector_rank: 256,
+        };
+        let cap = GlmDraftCapacity::new(20, 16, 16).unwrap();
+        let layout = GlmDraftRuntimeLayout::new(g, GlmDraftRepresentation::Nvfp4W4a16, cap, 2048).unwrap();
+        assert_eq!(
+            layout.weights.nvfp4_values + layout.weights.nvfp4_scales + layout.weights.nvfp4_scale2,
+            1_437_701_376
+        );
+        assert_eq!(layout.weights.bf16_values, 224_919_552);
+        assert_eq!(layout.weights.bf16_auxiliary + layout.weights.bf16_codebooks, 207_591_936);
+        assert_eq!(layout.weights.resident_bytes().unwrap(), 1_870_212_864);
+        assert_eq!(layout.weights.max_load_staging, 0);
+        assert_eq!(layout.weights.fp8_values, 0);
+        assert_eq!(layout.weights.fp8_scales, 0);
+        assert!(layout.fp8_scratch.is_none());
+
+        // Representation-specific GQA storage recipe preserves BF16/FP8 conv+selector while keeping
+        // Nvfp4W4a16 conv/selector BF16 — and leaves global `draft_weight_role` 100% untouched.
+        assert_eq!(gqa_matrix_storage(GlmDraftRepresentation::Bf16Only, GqaMatrixKind::Body), GqaMatrixStorage::Bf16);
+        assert_eq!(gqa_matrix_storage(GlmDraftRepresentation::Bf16Only, GqaMatrixKind::ConvOrSelector), GqaMatrixStorage::Bf16);
+        assert_eq!(gqa_matrix_storage(GlmDraftRepresentation::Fp8Only, GqaMatrixKind::Body), GqaMatrixStorage::Fp8);
+        assert_eq!(gqa_matrix_storage(GlmDraftRepresentation::Fp8Only, GqaMatrixKind::ConvOrSelector), GqaMatrixStorage::Fp8);
+        assert_eq!(gqa_matrix_storage(GlmDraftRepresentation::Nvfp4W4a16, GqaMatrixKind::Body), GqaMatrixStorage::Nvfp4W4a16);
+        assert_eq!(gqa_matrix_storage(GlmDraftRepresentation::Nvfp4W4a16, GqaMatrixKind::ConvOrSelector), GqaMatrixStorage::Bf16);
+        assert_eq!(draft_weight_role("candidate_selector.hidden_projection.weight"), Some(DraftWeightRole::BodyLinear));
+        assert_eq!(draft_weight_role("layers.0.attention_conv.kernel_projection.weight"), Some(DraftWeightRole::BodyLinear));
+        assert_eq!(draft_weight_role("layers.0.mlp_conv.kernel_projection.weight"), Some(DraftWeightRole::BodyLinear));
+
+        // dSpark fails closed on Nvfp4W4a16.
+        assert!(draft_resident_bytes_with_mode(
+            &flash_dspark(), 20, 8, 188, GlmDraftRepresentation::Nvfp4W4a16, 0,
+            cuteafd_core::GqaPlaneKvLayout::Bf16
+        ).is_err());
     }
 }

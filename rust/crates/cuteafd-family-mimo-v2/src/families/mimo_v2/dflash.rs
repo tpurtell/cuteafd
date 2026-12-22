@@ -822,6 +822,7 @@ impl<'a> MimoDrafter<'a> {
         let bf16 = match weight {
             DraftWeight::Bf16(w) => w,
             DraftWeight::Fp8(_) => anyhow::bail!("FP8-only DFlash has no BF16 fallback"),
+            DraftWeight::Nvfp4(_) => anyhow::bail!("MiMo DFlash does not support NVFP4 W4A16 weights"),
         };
         // SAFETY: the selected rows belong to the live BF16 matrix.
         unsafe { Ok(self.projections.launch(x, at(bf16, first * k * 2), out, rows, k, n, self.stream)?) }

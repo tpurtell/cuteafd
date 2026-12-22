@@ -4,7 +4,7 @@ from __future__ import annotations
 from .identity import relative
 
 FAMILIES = {
-    "shared-core": ("dense_trellis_k6", "native_attention", "draft_bf16", "exlr8_dense",
+    "shared-core": ("dense_trellis_k6", "native_attention", "draft_bf16", "nvfp4_w4a16", "exlr8_dense",
                     "expert_partial", "expert_reply", "fir"),
     "v4": ("dsv4f", "dsv4f2", "dsv4p", "dsv4p2", "native_experts"),
     "v41": ("v41", "v41_dspark"),

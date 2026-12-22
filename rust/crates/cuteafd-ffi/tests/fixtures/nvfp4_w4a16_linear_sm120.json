@@ -1,0 +1,191 @@
+{
+  "schema": 1,
+  "families": {},
+  "family_capacities": {},
+  "capacities": {
+    "decode_rows": 64,
+    "prefill_rows": 4096,
+    "max_context": 1048576
+  },
+  "sparkinfer_revision": "bddd69821c17a3dcccfdec879c768dc736833a94",
+  "capability": [
+    12,
+    0
+  ],
+  "programs": [
+    {
+      "name": "nvfp4_w4a16_linear_bf16",
+      "family": "nvfp4_w4a16",
+      "op": "nvfp4_w4a16_linear",
+      "params": {
+        "max_rows": 4096,
+        "output": "bf16",
+        "global_scale_kind": "multiplier"
+      },
+      "geometry": {
+        "abi_version": 1,
+        "encoding": "nvfp4_w4a16",
+        "group_size": 16,
+        "k_alignment": 128,
+        "weight_layout": "row_major_e2m1_lo_hi",
+        "scale_layout": "row_major_e4m3fn",
+        "global_scale_kind": "multiplier",
+        "output_dtype": "bf16",
+        "warps": 4,
+        "tile_shape": [
+          16,
+          8
+        ],
+        "grid_order": "m_major_n_minor",
+        "max_n": 524280,
+        "reduction": "strided_k128_w4_ordered_fold",
+        "exact_row_cap": 2147483647
+      },
+      "pointers": [
+        {
+          "name": "x",
+          "dtype": "bfloat16",
+          "shape": "[rows,k]",
+          "role": "in"
+        },
+        {
+          "name": "weight",
+          "dtype": "uint8",
+          "shape": "[n,k/2]",
+          "role": "in"
+        },
+        {
+          "name": "weight_scale",
+          "dtype": "uint8",
+          "shape": "[n,k/16]",
+          "role": "in"
+        },
+        {
+          "name": "weight_scale_2",
+          "dtype": "float32",
+          "shape": "[1]",
+          "role": "in"
+        },
+        {
+          "name": "out",
+          "dtype": "bfloat16",
+          "shape": "[rows,out_stride]",
+          "role": "out"
+        }
+      ],
+      "scalars": [
+        {
+          "name": "rows",
+          "type": "int32"
+        },
+        {
+          "name": "k",
+          "type": "int32"
+        },
+        {
+          "name": "n",
+          "type": "int32"
+        },
+        {
+          "name": "out_stride",
+          "type": "int32"
+        }
+      ],
+      "scratch_bytes_at_capacity": {},
+      "capacity_rows": 4096,
+      "entry": "_mlir_cuteafd_nvfp4_w4a16_linear_bf16__mlir_ciface_cutlass___call___b12xintegrationcuteafdnvfp4_w4a16_linearNvfp4W4A16Linear_object_at__Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_____CUstream0x0",
+      "object_sha256": "fab267cab2a135c9dfafb2ed54e06c1ec2c4f5157e09d51095f9eb550ffe927a"
+    },
+    {
+      "name": "nvfp4_w4a16_linear_bf16_live",
+      "family": "nvfp4_w4a16",
+      "op": "nvfp4_w4a16_linear",
+      "params": {
+        "max_rows": 4096,
+        "output": "bf16",
+        "global_scale_kind": "multiplier",
+        "live_rows": true
+      },
+      "geometry": {
+        "abi_version": 1,
+        "encoding": "nvfp4_w4a16",
+        "group_size": 16,
+        "k_alignment": 128,
+        "weight_layout": "row_major_e2m1_lo_hi",
+        "scale_layout": "row_major_e4m3fn",
+        "global_scale_kind": "multiplier",
+        "output_dtype": "bf16",
+        "warps": 4,
+        "tile_shape": [
+          16,
+          8
+        ],
+        "grid_order": "m_major_n_minor",
+        "max_n": 524280,
+        "reduction": "strided_k128_w4_ordered_fold",
+        "exact_row_cap": 2147483647,
+        "live_rows": true
+      },
+      "pointers": [
+        {
+          "name": "x",
+          "dtype": "bfloat16",
+          "shape": "[rows,k]",
+          "role": "in"
+        },
+        {
+          "name": "weight",
+          "dtype": "uint8",
+          "shape": "[n,k/2]",
+          "role": "in"
+        },
+        {
+          "name": "weight_scale",
+          "dtype": "uint8",
+          "shape": "[n,k/16]",
+          "role": "in"
+        },
+        {
+          "name": "weight_scale_2",
+          "dtype": "float32",
+          "shape": "[1]",
+          "role": "in"
+        },
+        {
+          "name": "out",
+          "dtype": "bfloat16",
+          "shape": "[rows,out_stride]",
+          "role": "out"
+        },
+        {
+          "name": "live_rows_ptr",
+          "dtype": "int32",
+          "shape": "[1]",
+          "role": "in"
+        }
+      ],
+      "scalars": [
+        {
+          "name": "rows",
+          "type": "int32"
+        },
+        {
+          "name": "k",
+          "type": "int32"
+        },
+        {
+          "name": "n",
+          "type": "int32"
+        },
+        {
+          "name": "out_stride",
+          "type": "int32"
+        }
+      ],
+      "scratch_bytes_at_capacity": {},
+      "capacity_rows": 4096,
+      "entry": "_mlir_cuteafd_nvfp4_w4a16_linear_bf16_live__mlir_ciface_cutlass___call___b12xintegrationcuteafdnvfp4_w4a16_linear_Nvfp4W4A16LinearLive_object_at__Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_____CUstream0x0",
+      "object_sha256": "e45f8223f7d94d7a725276b4ac2a0206ca3986eef95930504afd67b09bb37495"
+    }
+  ]
+}

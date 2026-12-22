@@ -1,12 +1,17 @@
 //! Retained owners of the standard GQA drafter, excluding program/graph internals.
-use crate::{draft_physical::GlmDflashConfig, draft_physical::RING, draft_physical::TAP_ROWS};
-use crate::{draft_representation::draft_fp8_scratch_bytes, draft_representation::draft_workspace_bytes, draft_representation::GlmDraftCapacity, draft_representation::GlmDraftRepresentation};
+use crate::{
+    draft_physical::{validate_gqa_checkpoint_headers, GlmDflashConfig, RING, TAP_ROWS},
+    draft_representation::{
+        draft_fp8_scratch_bytes, draft_workspace_bytes, gqa_matrix_storage, GlmDraftCapacity,
+        GlmDraftRepresentation, GqaMatrixKind, GqaMatrixStorage,
+    },
+};
 use cuteafd_core::GqaPlaneKvLayout;
 use cuteafd_core::WindowedPlaneKvLayout;
 use cuteafd_loader_placement::{placement::planner::Allocation, placement::planner::Lifetime, placement::planner::Location, placement::planner::Phase};
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{memory_layout::Category, DType};
-use std::{collections::BTreeMap, path::Path};
+use cuteafd_core::memory_layout::Category;
+use std::path::Path;
 
 /// All extents are physical allocation sizes (including device allocation floors).
 /// The target head/embedding are borrowed; only the host mask row belongs here.
@@ -46,20 +51,7 @@ impl GlmDflashPhysicalLayout {
             layout.owners.retain(|owner| !Self::head_owner(&owner.id));
             layout.weight_owners.retain(|id| !Self::head_owner(id));
         }
-        let path = snapshot.join("model.safetensors");
-        let file_bytes = std::fs::metadata(&path)?.len();
-        let headers: BTreeMap<_, _> = cuteafd_loader_io::read_safetensors_metadata(&path)?.into_iter()
-            .map(|tensor| (tensor.name.clone(), tensor)).collect();
-        for (name, shape) in cfg.tensor_shapes() {
-            let tensor = headers.get(&name).with_context(|| format!("drafter checkpoint has no {name}"))?;
-            let bytes = shape.iter().try_fold(2usize, |n, &d| n.checked_mul(d))
-                .context("drafter tensor extent overflow")?;
-            ensure!(tensor.dtype == DType::Bf16 && tensor.shape == shape && tensor.byte_length == bytes as u64,
-                "{name}: expected BF16 {shape:?}/{bytes} bytes, found {:?} {:?}/{} bytes",
-                tensor.dtype, tensor.shape, tensor.byte_length);
-            ensure!(tensor.byte_offset.checked_add(tensor.byte_length).is_some_and(|end| end <= file_bytes),
-                "{name} lies past drafter checkpoint");
-        }
+        validate_gqa_checkpoint_headers(snapshot, cfg, representation)?;
         Ok(layout)
     }
 
@@ -81,20 +73,33 @@ impl GlmDflashPhysicalLayout {
         };
         let device = Location::coordinator(0);
         let (h, kv, inter) = (cfg.hidden, cfg.kv_width(), cfg.intermediate);
-        let mut matrix = |id: &str, n: usize, k: usize| {
-            if representation == GlmDraftRepresentation::Fp8Only {
-                add(format!("{id}.values"), device, n * k);
-                add(format!("{id}.scales"), device, n * k / 128 * 4);
-            } else { add(id.into(), device, n * k * 2); }
+        let mut matrix = |id: &str, n: usize, k: usize, kind: GqaMatrixKind| {
+            match gqa_matrix_storage(representation, kind) {
+                GqaMatrixStorage::Fp8 => {
+                    add(format!("{id}.values"), device, n * k);
+                    add(format!("{id}.scales"), device, n * k / 128 * 4);
+                }
+                GqaMatrixStorage::Bf16 => add(id.into(), device, n * k * 2),
+                GqaMatrixStorage::Nvfp4W4a16 => {
+                    add(format!("{id}.weight"), device, n * (k / 2));
+                    add(format!("{id}.weight_scale"), device, n * (k / 16));
+                    add(format!("{id}.weight_scale_2"), device, 4);
+                }
+            }
         };
-        matrix("weight.fc", h, cfg.taps.len() * h);
-        matrix("head.projection", cfg.rank, h);
+        matrix("weight.fc", h, cfg.taps.len() * h, GqaMatrixKind::Body);
+        matrix("head.projection", cfg.rank, h, GqaMatrixKind::ConvOrSelector);
         for index in 0..cfg.layers {
             let p = format!("layer.{index}");
-            for (name, n, k) in [("gate_up", 2 * inter, h), ("down", h, inter),
-                ("attn_conv", cfg.conv_width(), h), ("mlp_conv", cfg.conv_width(), h),
-                ("qkv", cfg.qkv_width(), h), ("o", h, cfg.heads * cfg.head_dim)] {
-                matrix(&format!("{p}.{name}"), n, k);
+            for (name, n, k, kind) in [
+                ("gate_up", 2 * inter, h, GqaMatrixKind::Body),
+                ("down", h, inter, GqaMatrixKind::Body),
+                ("attn_conv", cfg.conv_width(), h, GqaMatrixKind::ConvOrSelector),
+                ("mlp_conv", cfg.conv_width(), h, GqaMatrixKind::ConvOrSelector),
+                ("qkv", cfg.qkv_width(), h, GqaMatrixKind::Body),
+                ("o", h, cfg.heads * cfg.head_dim, GqaMatrixKind::Body),
+            ] {
+                matrix(&format!("{p}.{name}"), n, k, kind);
             }
         }
         let mut weight_owners: Vec<_> = owners.iter().map(|owner| owner.id.clone()).collect();

@@ -875,6 +875,11 @@ impl<'a> DsparkDrafter<'a> {
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("drafter");
         // The body representation; fc follows it except where the binding keeps it BF16.
         let representation = matrices.body;
+        ensure!(
+            matrices.body != GlmDraftRepresentation::Nvfp4W4a16
+                && matrices.fc != GlmDraftRepresentation::Nvfp4W4a16,
+            "block dSpark drafter does not support NVFP4 W4A16 representation"
+        );
         let mut cfg = DsparkConfig::read(snapshot)?;
         let config:serde_json::Value = serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?;
         // The storage's window (checkpoint or override) is the mask window; full-context
@@ -1088,6 +1093,12 @@ impl<'a> DsparkDrafter<'a> {
                 out.push((format!("{name}.values"), values));
                 out.push((format!("{name}.scales"), scales));
             }
+            Matrix::Legacy(Weight::Nvfp4(owner)) => {
+                let (weight, scale, scale2) = owner.buffers();
+                out.push((format!("{name}.weight"), weight));
+                out.push((format!("{name}.weight_scale"), scale));
+                out.push((format!("{name}.weight_scale_2"), scale2));
+            }
             Matrix::Native(_) => panic!("legacy weight digest requires a legacy projection"),
         };
         weight("fc".into(), &self.fc);
@@ -1129,7 +1140,7 @@ impl<'a> DsparkDrafter<'a> {
         match weight {
             Matrix::Legacy(weight) => {
                 let projection = LegacyProjection { weight, library: self.library, programs: &self.projections,
-                    scratch: self.fp8_workspace.as_ref(), mode: self.fp8_rows.get() };
+                    nvfp4: None, scratch: self.fp8_workspace.as_ref(), mode: self.fp8_rows.get() };
                 // SAFETY: caller retains matrix/input/output; admitted mode bounds scratch.
                 unsafe { projection.project(x, first, out, rows, k, n, self.stream) }
             }

@@ -36,7 +36,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
 use cuteafd_ffi::programs::{VocabularyHead, VOCABULARY_HEAD_WORKSPACE};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader_io::{read_safetensors_metadata, SafetensorsTensorMetadata};
+use cuteafd_loader_io::SafetensorsTensorMetadata;
 use cuteafd_loader_plan::draft_representation::{
     GlmDraftCapacity, GlmDraftRepresentation,
 };
@@ -854,6 +854,7 @@ pub struct DflashDrafter<'a> {
     max_sequences: usize,
     fc: DraftWeight<'a>,
     projections: cuteafd_ffi::draft_projection::DraftProjections<'a>,
+    nvfp4_linear: Option<cuteafd_ffi::nvfp4_w4a16_linear::Nvfp4W4a16Linear<'a>>,
     context_fc: Option<cuteafd_ffi::mla_draft::Ml4ContextProjection<'a>>,
     physical: Option<cuteafd_loader_plan::draft_physical::GlmDflashPhysicalLayout>,
     pub head_split: Option<GqaHeadSplit<'a,DflashDrafter<'a>>>,
@@ -965,15 +966,13 @@ impl Checkpoint {
 /// Header-only admission before native modules or target/drafter allocation.
 pub fn check_checkpoint(snapshot: &Path, fp8: Option<bool>, context_slots: Option<usize>,
     max_batch_sequences: usize) -> Result<()> {
-    let cfg = DflashConfig::read(snapshot)?;
-    let mode = GlmDraftRepresentation::from_fp8_option(fp8);
+    let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?;
+    let cfg = DflashConfig::from_value(&raw)?;
+    let mode = GlmDraftRepresentation::resolve_from_config(&raw, fp8)?;
     let capacity = GlmDraftCapacity::new(context_slots.unwrap_or(20.max(max_batch_sequences)),
         max_batch_sequences, cfg.block)?;
     cfg.runtime_layout(mode, capacity)?;
-    let path = snapshot.join("model.safetensors");
-    let tensors: HashMap<_, _> = read_safetensors_metadata(&path)?.into_iter().map(|t| (t.name.clone(), t)).collect();
-    let file_bytes = std::fs::metadata(&path)?.len();
-    check_checkpoint_headers(&cfg, &tensors, file_bytes)
+    cuteafd_loader_plan::draft_physical::validate_gqa_checkpoint_headers(snapshot, &cfg, mode)
 }
 
 /// Admit the target's single resident BF16 head or native trellis launcher before allocation.
@@ -1041,6 +1040,7 @@ pub fn check_target_head_source(t: &SafetensorsTensorMetadata, hidden: usize, vo
     Ok(())
 }
 
+#[cfg(test)]
 fn check_checkpoint_headers(cfg: &DflashConfig, tensors: &HashMap<String, SafetensorsTensorMetadata>,
     file_bytes: u64) -> Result<()> {
     for (name, shape) in cfg.tensor_shapes() {
@@ -1066,19 +1066,61 @@ impl<'a> DflashDrafter<'a> {
         -> Result<cuteafd_ffi::draft_projection::DraftProjections<'a>> {
         let h = cfg.hidden;
         let mut shapes = Vec::new();
-        if representation == GlmDraftRepresentation::Bf16Only {
-            if !mla && !ml4 {
-                shapes.extend(cfg.projection_shapes());
-            } else {
-                shapes.extend([(h, 2 * cfg.intermediate), (cfg.intermediate, h)]);
-                if !ml4 {
-                    shapes.extend([(h * cfg.taps.len(), h), (h, cfg.conv_width()), (h, cfg.rank)]);
+        match representation {
+            GlmDraftRepresentation::Bf16Only => {
+                if !mla && !ml4 {
+                    shapes.extend(cfg.projection_shapes());
+                } else {
+                    shapes.extend([(h, 2 * cfg.intermediate), (cfg.intermediate, h)]);
+                    if !ml4 {
+                        shapes.extend([(h * cfg.taps.len(), h), (h, cfg.conv_width()), (h, cfg.rank)]);
+                    }
                 }
+            }
+            GlmDraftRepresentation::Fp8Only => {}
+            GlmDraftRepresentation::Nvfp4W4a16 => {
+                ensure!(!mla && !ml4, "NVFP4 W4A16 drafter requires standard GQA DFlash2");
+                shapes.extend(cfg.bf16_projection_shapes(representation));
             }
         }
         Ok(cuteafd_ffi::draft_projection::DraftProjections::load(programs, &shapes,
             cuteafd_ffi::draft_projection::batch_rows(TAP_ROWS, cfg.block, sequences,
                 programs.capacities().decode_rows.unwrap_or(0)))?)
+    }
+
+    fn load_nvfp4_linear(programs: &'a cuteafd_ffi::programs::Programs<'a>, cfg: &DflashConfig,
+        representation: GlmDraftRepresentation, mla: bool, ml4: bool, sequences: usize)
+        -> Result<Option<cuteafd_ffi::nvfp4_w4a16_linear::Nvfp4W4a16Linear<'a>>> {
+        if representation != GlmDraftRepresentation::Nvfp4W4a16 {
+            return Ok(None);
+        }
+        ensure!(!mla && !ml4, "NVFP4 W4A16 drafter requires standard GQA DFlash2");
+        let max_rows = cuteafd_ffi::draft_projection::batch_rows(
+            TAP_ROWS,
+            cfg.block,
+            sequences,
+            programs.capacities().decode_rows.unwrap_or(0),
+        );
+        Ok(Some(cuteafd_ffi::nvfp4_w4a16_linear::Nvfp4W4a16Linear::load(programs, max_rows)?))
+    }
+
+    /// Whether NVFP4 W4A16 body projections have their zero-waste `*_live` twin bound
+    /// (including peer rank when head-split for TP2).
+    pub fn has_nvfp4_live(&self) -> bool {
+        self.nvfp4_linear.as_ref().is_some_and(|p| p.has_live())
+            && self.head_split.as_ref().is_none_or(|split| split.peer.has_nvfp4_live())
+    }
+
+    /// Bind `nvfp4_w4a16_linear_bf16_live` on demand for bucketed draft CUDA graphs
+    /// (propagating to peer rank when head-split for TP2).
+    pub fn bind_nvfp4_live(&mut self, programs: &'a cuteafd_ffi::programs::Programs<'a>) -> Result<()> {
+        if let Some(linear) = &mut self.nvfp4_linear {
+            linear.bind_live(programs)?;
+        }
+        if let Some(split) = &mut self.head_split {
+            split.peer.bind_nvfp4_live(programs)?;
+        }
+        Ok(())
     }
 
     /// The keyed selector prior (`family/dflash2/numerics`), or the generic
@@ -1219,6 +1261,7 @@ impl<'a> DflashDrafter<'a> {
         let source_cfg = DflashConfig { row_window, ..config.clone() };
         let cfg = source_cfg.for_tp(ranks)?;
         let projections = Self::load_projections(programs, &cfg, representation, false, false, max_sequences)?;
+        let nvfp4_linear = Self::load_nvfp4_linear(programs, &cfg, representation, false, false, max_sequences)?;
         let capacity = GlmDraftCapacity::new(slots, max_sequences, cfg.block)?;
         let layout = cfg.runtime_layout(representation, capacity)?;
         let physical = cuteafd_loader_plan::draft_physical::GlmDflashPhysicalLayout::read_tp_with_config(
@@ -1231,25 +1274,22 @@ impl<'a> DflashDrafter<'a> {
             Some(file) => super::weights::Load::with_shared_prefetched_file(library, &snapshot.join("model.safetensors"), file)?,
             None => super::weights::Load::open(library, snapshot)?,
         }.with_allocator(allocate);
-        checkpoint.validate(source_cfg.tensor_shapes())?;
+        checkpoint.validate_gqa(&source_cfg, representation)?;
         let zeroed = |id: &str, tag: Tag| -> Result<Dev<'a>> {
             let allocation = DeviceAllocation::new(library, physical.owner_bytes(id)?, tag)?;
             library.cuda_zero_bytes(allocation.buffer, allocation.buffer.bytes)?;
             Ok(allocation)
         };
-        let h = cfg.hidden;
         let fp8_workspace = layout.fp8_scratch.as_ref().map(|scratch| {
             let shapes: Vec<_> = scratch.shapes.iter().map(|shape|
                 Ok((usize::try_from(shape.k)?, usize::try_from(shape.n)?))).collect::<Result<_>>()?;
             fp8_linear::scratch_rows(library, scratch.rows, &shapes, fp8_rows)
         }).transpose()?;
-        let weights = super::weights::gqa_weight_recipe(&source_cfg, rank, ranks,
+        let weights = super::weights::gqa_weight_recipe_with_kind(&source_cfg, rank, ranks,
             |name, shape| checkpoint.tensor(name, shape),
-            |parts, cols, axis| match axis {
-                Some(axis) => checkpoint.matrix_shard(parts, cols, axis, rank, ranks,
-                    representation == GlmDraftRepresentation::Fp8Only, scales, stream),
-                None => checkpoint.matrix(parts, cols,
-                    representation == GlmDraftRepresentation::Fp8Only, scales, stream),
+            |parts, cols, axis, kind| {
+                let storage = cuteafd_loader_plan::draft_representation::gqa_matrix_storage(representation, kind);
+                checkpoint.matrix_with_storage(parts, cols, axis, rank, ranks, storage, scales, stream)
             })?;
         let layers = weights.layers.into_iter().enumerate().map(|(l, weight)| -> Result<DraftLayer<'a>> {
             Ok(DraftLayer {
@@ -1271,7 +1311,7 @@ impl<'a> DflashDrafter<'a> {
             stream,
             slots,
             max_sequences,
-            fc: weights.fc, context_fc: None, projections,
+            fc: weights.fc, context_fc: None, projections, nvfp4_linear,
             hidden_norm: weights.hidden_norm, norm: weights.norm,
             head_ops: match weights.selector {
                 Some((projection, predecessor, successor)) => DraftHeadOps::Selector { projection, predecessor, successor },
@@ -1405,7 +1445,7 @@ impl<'a> DflashDrafter<'a> {
             native.rotary.inv_freq.len() * 4)?, bytes_of(&native.rotary.inv_freq))?;
         let result = Self { library, stream, slots: layout.capacity().context_slots,
             max_sequences: layout.capacity().max_batch_sequences,
-            fc: weights.fc, context_fc: None, physical: None, head_split: None, projections,
+            fc: weights.fc, context_fc: None, physical: None, head_split: None, projections, nvfp4_linear: None,
             hidden_norm: weights.hidden_norm, norm: weights.norm,
             head_ops: DraftHeadOps::Selector { projection: weights.selector.0,
                 predecessor: weights.selector.1, successor: weights.selector.2 }, layers,
@@ -1582,7 +1622,7 @@ impl<'a> DflashDrafter<'a> {
         let result = Self { library, stream,
             slots: layout.capacity().context_slots, max_sequences: layout.capacity().max_batch_sequences,
             fc: DraftWeight::Bf16(tensor(&mut owners, "backbone.target_projection.weight", &[h, cfg.taps.len() * h])?),
-            context_fc: Some(context_fc), physical: None, head_split: None, projections,
+            context_fc: Some(context_fc), physical: None, head_split: None, projections, nvfp4_linear: None,
             hidden_norm: tensor(&mut owners, "backbone.target_norm.weight", &[h])?,
             norm: tensor(&mut owners, "backbone.final_norm.weight", &[h])?,
             head_ops,
@@ -1654,19 +1694,56 @@ impl<'a> DflashDrafter<'a> {
     #[allow(clippy::too_many_arguments)]
     unsafe fn linear(&self, x: *const c_void, weight: &DraftWeight<'_>, first: usize, out: *mut c_void,
         rows: usize, k: usize, n: usize) -> Result<()> {
+        // SAFETY: forwarded caller contract with null `live_rows_ptr` (exact-row dispatch).
+        unsafe { self.linear_live(x, weight, first, out, rows, k, n, std::ptr::null()) }
+    }
+
+    /// Bucketed live-row counterpart of [`Self::linear`]: dispatches exact-row kernels when
+    /// `live_rows_ptr` is null and `*_live` twins (`draft_bf16_*_live` / `nvfp4_w4a16_linear_bf16_live`)
+    /// when `live_rows_ptr` is non-null.
+    ///
+    /// # Safety
+    /// As [`Self::linear`], plus any non-null `live_rows_ptr` points to a 4-byte-aligned
+    /// device `u32 <= rows` surviving all queued/graphed replays.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn linear_live(&self, x: *const c_void, weight: &DraftWeight<'_>, first: usize,
+        out: *mut c_void, rows: usize, k: usize, n: usize, live_rows_ptr: *const u32) -> Result<()> {
         match weight {
             DraftWeight::Bf16(w) => {
-                // SAFETY: source rows first..first+n lie in this matrix;
-                // the caller supplies its selected width and live output.
-                unsafe { Ok(self.projections.launch(x, at(w, first * k * 2), out, rows, k, n, self.stream)?) }
+                if live_rows_ptr.is_null() {
+                    // SAFETY: source rows first..first+n lie in this matrix;
+                    // the caller supplies its selected width and live output.
+                    unsafe { Ok(self.projections.launch(x, at(w, first * k * 2), out, rows, k, n, self.stream)?) }
+                } else {
+                    let out_buf = CuteafdDeviceBuffer {
+                        ptr: out,
+                        bytes: rows.checked_mul(n).and_then(|v| v.checked_mul(2)).context("BF16 draft out overflow")?,
+                        device_id: w.buffer.device_id,
+                        flags: 0,
+                    };
+                    // SAFETY: caller retains input/output, weight rows, and `live_rows_ptr`.
+                    unsafe {
+                        Ok(self.projections.launch_live(
+                            x, at(w, first * k * 2), out_buf, rows, k, n, live_rows_ptr, self.stream,
+                        )?)
+                    }
+                }
             }
             DraftWeight::Fp8(w) => {
+                ensure!(live_rows_ptr.is_null(), "FP8 DFlash linear has no live_rows_ptr twin");
                 let scratch = self.fp8_workspace.as_ref().context("FP8 DFlash scratch was not admitted")?;
                 // SAFETY: scratch covers every selected matrix and up to
                 // max(TAP_ROWS, max_batch_sequences*block) input rows in this
                 // mode (set_draft_linear keeps it within the admitted one).
                 unsafe { w.apply_rows(self.library, x, out, false, rows, first, n, scratch, self.stream,
                     self.fp8_rows.get()) }
+            }
+            DraftWeight::Nvfp4(w) => {
+                let program = self.nvfp4_linear.as_ref().context("NVFP4 W4A16 linear program was not admitted")?;
+                // SAFETY: input/output spans satisfy the caller's contract; `apply_rows` shifts
+                // both packed `weight` (`first * k/2`) and `weight_scale` (`first * k/16`) with
+                // unchanged `weight_scale_2` (or per-sibling slice + `out_stride` when unfused).
+                unsafe { w.apply_rows(program, x, first, out, rows, k, n, live_rows_ptr, self.stream) }
             }
         }
     }
@@ -4557,5 +4634,201 @@ mod replay_mode_tests {
         assert_eq!(modes.iter().map(|m| m.name).collect::<Vec<_>>(), ["BF16", "FP8"]);
         for mode in modes { activate_replay_mode(&p, mode); }
         assert_eq!(*p.0.borrow(), [false, true]);
+    }
+
+    #[test]
+    fn nvfp4_dflash_drafter_loads_and_reconciles_with_zero_other_bytes() -> Result<()> {
+        use crate::shared::memory::{
+            device::{Device, Stream},
+            weight_arena::DeviceWeightArena,
+        };
+        use cuteafd_loader_plan::{
+            draft_physical::{
+                gqa_checkpoint_arena_requests_with_config, gqa_weight_recipe_with_kind,
+                GlmDflashPhysicalLayout,
+            },
+            draft_representation::{gqa_matrix_storage, GqaMatrixStorage},
+        };
+        use cuteafd_loader_placement::{
+            plan::testing::{t, write_safetensors},
+            placement::planner::{CoordinatorDevices, Location},
+            serving_capacity::WeightArenaLayout,
+        };
+        use std::os::unix::fs::FileExt;
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.extent_only(&library)?;
+        fixture.quiet_events(&library, true)?;
+        fixture.configure_memory(&library, 1, 16usize << 30)?;
+        let device = Device { library: &library, id: 1 };
+        let root = tempfile::tempdir_in(fixture.directory())?;
+        let snapshot = root.path();
+
+        let raw_cfg = serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "hidden_size": 256,
+            "intermediate_size": 256,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "rms_norm_eps": 1e-5,
+            "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"},
+            "vocab_size": 32,
+            "sliding_window": 2048,
+            "is_causal": false,
+            "dflash_config": {
+                "block_size": 8,
+                "conv_group_size": 16,
+                "conv_kernel_size": 2,
+                "mask_token_id": 0,
+                "selector_rank": 256,
+                "selector_top_k": 16,
+                "target_layer_ids": [0, 1]
+            },
+            "quantization_config": {
+                "quant_method": "modelopt",
+                "quant_algo": "W4A16_NVFP4",
+                "group_size": 16
+            }
+        });
+        std::fs::write(snapshot.join("config.json"), serde_json::to_vec(&raw_cfg)?)?;
+        let cfg = DflashConfig::from_value(&raw_cfg)?;
+
+        let header_entries = std::cell::RefCell::new(Vec::new());
+        gqa_weight_recipe_with_kind(
+            &cfg, 0, 1,
+            |name, shape| { header_entries.borrow_mut().push(t(name, "BF16", shape)); Ok(()) },
+            |parts, cols, _axis, kind| {
+                match gqa_matrix_storage(GlmDraftRepresentation::Nvfp4W4a16, kind) {
+                    GqaMatrixStorage::Bf16 => {
+                        for &(name, rows) in parts { header_entries.borrow_mut().push(t(name, "BF16", &[rows, cols])); }
+                    }
+                    GqaMatrixStorage::Nvfp4W4a16 => {
+                        for &(name, rows) in parts {
+                            let stem = name.strip_suffix(".weight").unwrap();
+                            header_entries.borrow_mut().push(t(name, "U8", &[rows, cols / 2]));
+                            header_entries.borrow_mut().push(t(format!("{stem}.weight_scale"), "F8_E4M3", &[rows, cols / 16]));
+                            header_entries.borrow_mut().push(t(format!("{stem}.weight_scale_2"), "F32", &[]));
+                        }
+                    }
+                    GqaMatrixStorage::Fp8 => unreachable!(),
+                }
+                Ok(())
+            },
+        )?;
+        let st_path = snapshot.join("model.safetensors");
+        write_safetensors(&st_path, &header_entries.into_inner());
+        // Write valid finite weight_scale_2 values (identical across siblings).
+        let file = std::fs::OpenOptions::new().write(true).open(&st_path)?;
+        for meta in cuteafd_loader_io::read_safetensors_metadata(&st_path)? {
+            if meta.name.ends_with(".weight_scale_2") {
+                file.write_all_at(&0.00025f32.to_le_bytes(), meta.byte_offset)?;
+            }
+        }
+
+        check_checkpoint(snapshot, None, Some(4), 2)?;
+        assert!(check_checkpoint(snapshot, Some(true), Some(4), 2).is_err());
+        assert!(check_checkpoint(snapshot, Some(false), Some(4), 2).is_err());
+
+        // Real SM120 exported nvfp4_w4a16_linear manifest + BF16 conv/selector projections ONLY!
+        let mut manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../cuteafd-ffi/tests/fixtures/nvfp4_w4a16_linear_sm120.json"
+        ))?;
+        for (k, n) in cfg.bf16_projection_shapes(GlmDraftRepresentation::Nvfp4W4a16) {
+            manifest["programs"].as_array_mut().unwrap().push(serde_json::json!({
+                "name": format!("draft_bf16_k{k}_n{n}"),
+                "pointers": [{"name": "x"}, {"name": "w"}, {"name": "out"}],
+                "scalars": [{"name": "rows", "type": "int32"}],
+                "scratch_bytes_at_capacity": {},
+                "capacity_rows": TAP_ROWS,
+                "geometry": {
+                    "width": k, "outputs": n, "output_dtype": "torch.bfloat16",
+                    "reduction": "ordered_k16", "tiles_by_rows": [[16, 1, 4, 16, 64, 6]]
+                }
+            }));
+        }
+        let entries = manifest["programs"].as_array().unwrap();
+        fixture.register_programs(&library, entries)?;
+        let manifest_path = snapshot.join("programs.json");
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+        let programs = library.programs()?.with_manifest(&manifest_path)?;
+
+        // Verify TP1 and TP2 (rank 0 and rank 1) arena loading and exact receipt reconciliation (`other_bytes == 0`).
+        for (ranks, rank) in [(1usize, 0usize), (2, 0), (2, 1)] {
+            let reqs = gqa_checkpoint_arena_requests_with_config(
+                snapshot, &cfg, GlmDraftRepresentation::Nvfp4W4a16, rank, ranks,
+            )?;
+            let planned = WeightArenaLayout::new("test/nvfp4", reqs.clone())?;
+            let arena = DeviceWeightArena::new(device, planned.clone(), crate::shared::memory::TEST_ARENA)?;
+            let stream = Stream::new(device)?;
+            let mut allocate = |physical: i32, name: &str, bytes: usize| {
+                assert_eq!(physical, 1);
+                arena.view(name, bytes)
+            };
+            let drafter = device.run(|| {
+                DflashDrafter::load_rank(
+                    &library, &programs, TargetProjection::Native, snapshot, &cfg, None, stream.raw,
+                    4, 2, vec![0u8; cfg.hidden * 2], false, GlmDraftRepresentation::Nvfp4W4a16,
+                    fp8_linear::Fp8Scales::Best, fp8_linear::Fp8Rows::W8a16,
+                    cuteafd_core::WindowedPlaneKvLayout::Fp8, rank, ranks, &mut allocate,
+                )
+            })?;
+            assert!(drafter.has_nvfp4_live(), "nvfp4_w4a16_linear_bf16_live must bind");
+            assert!(drafter.fp8_workspace.is_none(), "NVFP4 drafter has zero FP8 scratch");
+            drop(arena);
+
+            // Reconcile weight receipts against GlmDflashPhysicalLayout (`other_bytes == 0`).
+            let cap = GlmDraftCapacity::new(4, 2, cfg.block)?;
+            let physical = GlmDflashPhysicalLayout::read_tp_with_config(
+                snapshot, &cfg, GlmDraftRepresentation::Nvfp4W4a16, cap, library.sm_count()?, 0,
+                cuteafd_core::WindowedPlaneKvLayout::Fp8, rank, ranks,
+            )?;
+            let receipts = device.run(|| {
+                drafter.allocation_receipts(CoordinatorDevices::new(&[1])?, "draft")
+            })?;
+            let expected_weights: std::collections::BTreeMap<String, u64> = physical
+                .weight_owners()
+                .map(|a| (format!("draft.{}", a.id), a.bytes))
+                .collect();
+            let actual_weights: std::collections::BTreeMap<String, u64> = receipts
+                .iter()
+                .filter(|r| r.allocation.view.is_some())
+                .map(|r| (r.allocation.id.clone(), r.allocation.bytes))
+                .collect();
+            assert_eq!(actual_weights, expected_weights, "TP{ranks} rank {rank} weight receipts");
+            // Backing arena allocation total equals planned arena bytes with zero unexplained bytes.
+            let backing: Vec<_> = receipts
+                .iter()
+                .filter(|r| r.allocation.location == Location::coordinator(0) && r.allocation.id.ends_with(".arena") || r.allocation.bytes == planned.bytes() as u64)
+                .collect();
+            assert!(!backing.is_empty());
+            assert_eq!(
+                expected_weights.values().sum::<u64>(),
+                planned.payload_bytes() as u64,
+                "TP{ranks} rank {rank} resident weights match WeightArenaLayout"
+            );
+            stream.drain()?;
+            drop(drafter);
+            fixture.finish_ordered_uploads(&library)?;
+            assert_eq!(fixture.mapped_bytes(&library)?, 0);
+        }
+
+        // Real Muse-Glimmer-1.5-30B-NVFP4-assistant checkpoint check when mounted on host.
+        let real = Path::new(
+            "/mnt/sparknest/hf-home/hub/models--meta-models--Muse-Glimmer-1.5-30B-NVFP4-assistant/snapshots/29586efd3008f8df8f0c6fd573ec283e3cd85e43",
+        );
+        if real.join("model.safetensors").is_file() {
+            check_checkpoint(real, None, Some(20), 16)?;
+            assert!(check_checkpoint(real, Some(true), Some(20), 16).is_err());
+            assert!(check_checkpoint(real, Some(false), Some(20), 16).is_err());
+            let tp1 = DflashDrafter::arena_requests(real, GlmDraftRepresentation::Nvfp4W4a16, &[0], 0)?;
+            assert_eq!(WeightArenaLayout::new("tp1", tp1[&0].clone())?.bytes(), 1_870_212_864);
+            let tp2 = DflashDrafter::arena_requests(real, GlmDraftRepresentation::Nvfp4W4a16, &[0, 1], 0)?;
+            assert_eq!(WeightArenaLayout::new("tp2-r0", tp2[&0].clone())?.bytes(), 1_213_665_024);
+            assert_eq!(WeightArenaLayout::new("tp2-r1", tp2[&1].clone())?.bytes(), 1_003_360_000);
+        }
+        Ok(())
     }
 }

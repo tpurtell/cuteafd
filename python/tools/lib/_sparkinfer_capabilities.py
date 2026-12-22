@@ -331,3 +331,16 @@ def require_routed_ungated_clamped_relu2_fitq(
             "EXL3 routed-expert ungated clamped_relu2 FITQ 2.0 requires a newer SparkInfer pin "
             f"(current revision {_default_revision(revision)} has no ungated clamped_relu2 FITQ 2.0 support)"
         )
+
+
+def supports_nvfp4_w4a16_linear(source: Path | None = None) -> bool:
+    """True when the verified SparkInfer tree exports the dynamic-shape ModelOpt
+    ``W4A16_NVFP4`` dense linear AOT program (``nvfp4_w4a16_linear``)."""
+    if source is None and not hasattr(_pinned(), "SOURCE"):
+        return False
+    resolved = _default_source(source)
+    abi = resolved / "b12x" / "integration" / "cuteafd" / "nvfp4_w4a16_linear.py"
+    return (
+        abi.is_file()
+        and "def compile_nvfp4_w4a16_linear_aot(" in abi.read_text(encoding="utf-8")
+    )

@@ -9,15 +9,27 @@ use std::{borrow::Cow, collections::HashMap, ffi::c_void, path::{Path, PathBuf}}
 use crate::shared::memory::Tag;
 
 pub use cuteafd_loader_plan::draft_physical::{
-    ShardAxis, gqa_weight_recipe, gqa_checkpoint_arena_requests as gqa_arena_requests,
+    ShardAxis, gqa_weight_recipe, gqa_weight_recipe_with_kind,
+    gqa_checkpoint_arena_requests as gqa_arena_requests,
     mla_weight_recipe, mla_checkpoint_arena_requests as mla_arena_requests, absorb_geometry,
 };
 
-fn shard(mut rect: Rect, axis: ShardAxis, rank: usize, ranks: usize) -> Result<Rect> {
+fn shard(rect: Rect, axis: ShardAxis, rank: usize, ranks: usize) -> Result<Rect> {
+    shard_with_col_unit(rect, axis, rank, ranks, 2)
+}
+
+fn shard_with_col_unit(
+    mut rect: Rect,
+    axis: ShardAxis,
+    rank: usize,
+    ranks: usize,
+    col_unit_bytes: usize,
+) -> Result<Rect> {
     ensure!(matches!(ranks, 1 | 2) && rank < ranks, "drafter shard rank {rank} of {ranks}");
     let range = match axis { ShardAxis::Rows => &mut rect.rows, ShardAxis::Columns => &mut rect.cols };
-    let units = match axis { ShardAxis::Rows => 1, ShardAxis::Columns => 2 };
-    ensure!(range.len() % (ranks * units) == 0, "{}: drafter shard cuts a BF16 element", rect.name);
+    let units = match axis { ShardAxis::Rows => 1, ShardAxis::Columns => col_unit_bytes };
+    ensure!(units > 0 && range.len() % (ranks * units) == 0,
+        "{}: drafter shard cuts an indivisible {units}-byte unit", rect.name);
     let local = range.len() / ranks;
     let start = range.start + rank * local;
     *range = start..start + local;
@@ -89,13 +101,259 @@ impl Source {
         Ok(Rect { name: name.into(), path: self.path.clone(), base: tensor.byte_offset,
             row_bytes: bytes / rows, rows: 0..rows, cols: 0..bytes / rows })
     }
+
+    pub fn f32_scalar_rect(&self, name: &str) -> Result<Rect> {
+        let tensor = self.tensors.get(name).with_context(|| format!("drafter checkpoint has no {name}"))?;
+        ensure!(tensor.dtype == DType::F32, "{name}: expected F32 scalar, found {:?}", tensor.dtype);
+        ensure!(
+            (tensor.shape.is_empty() || tensor.shape == [1]) && tensor.byte_length == 4,
+            "{name}: shape {:?}/{} bytes, expected scalar F32 ([] or [1], 4 bytes)",
+            tensor.shape,
+            tensor.byte_length
+        );
+        if let Some(checkpoint) = &self.indexed {
+            return Rect::tensor(checkpoint, name, None, None);
+        }
+        ensure!(
+            tensor.byte_offset.checked_add(tensor.byte_length).is_some_and(|end| end <= self.file_bytes),
+            "{name} lies past the drafter checkpoint file"
+        );
+        Ok(Rect {
+            name: name.into(),
+            path: self.path.clone(),
+            base: tensor.byte_offset,
+            row_bytes: 4,
+            rows: 0..1,
+            cols: 0..4,
+        })
+    }
+
+    pub fn validate_gqa(
+        &self,
+        cfg: &cuteafd_loader_plan::draft_physical::GlmDflashConfig,
+        representation: cuteafd_loader_plan::draft_representation::GlmDraftRepresentation,
+    ) -> Result<()> {
+        use cuteafd_loader_plan::draft_representation::{
+            gqa_matrix_storage, GlmDraftRepresentation, GqaMatrixStorage,
+        };
+        if representation != GlmDraftRepresentation::Nvfp4W4a16 {
+            for (name, shape) in cfg.tensor_shapes() {
+                self.rect(&name, &shape)?;
+            }
+            return Ok(());
+        }
+        gqa_weight_recipe_with_kind(
+            cfg,
+            0,
+            1,
+            |name, shape| {
+                self.rect(name, shape)?;
+                Ok(())
+            },
+            |parts, cols, _axis, kind| {
+                match gqa_matrix_storage(representation, kind) {
+                    GqaMatrixStorage::Bf16 => {
+                        for &(name, part_rows) in parts {
+                            self.rect(name, &[part_rows, cols])?;
+                        }
+                    }
+                    GqaMatrixStorage::Nvfp4W4a16 => {
+                        ensure!(cols > 0 && cols % 128 == 0, "NVFP4 W4A16 matrix K={cols} must be a positive multiple of 128");
+                        for &(name, part_rows) in parts {
+                            let stem = name.strip_suffix(".weight")
+                                .with_context(|| format!("{name}: expected .weight suffix for NVFP4 matrix"))?;
+                            self.native_rect(name, &[part_rows, cols / 2], DType::U8)?;
+                            self.native_rect(&format!("{stem}.weight_scale"), &[part_rows, cols / 16], DType::F8E4M3)?;
+                            self.f32_scalar_rect(&format!("{stem}.weight_scale_2"))?;
+                            ensure!(
+                                !self.tensors.contains_key(&format!("{stem}.input_scale")),
+                                "{stem}.input_scale: W4A16_NVFP4 drafter does not accept W4A4 input_scale"
+                            );
+                        }
+                    }
+                    GqaMatrixStorage::Fp8 => unreachable!("Nvfp4W4a16 never selects Fp8 storage"),
+                }
+                Ok(())
+            },
+        )?;
+        Ok(())
+    }
+}
+
+/// One logical row partition inside an [`Nvfp4Weight`].
+///
+/// When concatenated sibling matrices (`q/k/v` or `gate/up`) share bit-identical
+/// 4-byte `weight_scale_2` payloads at load time, they collapse to a single fused
+/// partition covering `0..rows` with `scale2_byte_offset = 0`. If sibling
+/// `weight_scale_2` payloads differ, each sibling keeps its own 4-byte slot in the
+/// 256-byte `weight_scale_2` allocation and launches directly into its output slice
+/// via `out_stride` (zero staging copies, identical arena footprint).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nvfp4Part {
+    pub row_offset: usize,
+    pub rows: usize,
+    pub scale2_byte_offset: usize,
+}
+
+/// Checked byte offsets for one `nvfp4_w4a16_linear` kernel launch covering a row slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nvfp4LaunchSlice {
+    pub weight_byte_offset: usize,
+    pub scale_byte_offset: usize,
+    pub scale2_byte_offset: usize,
+    pub out_byte_offset: usize,
+    pub n: usize,
+}
+
+/// Compute exact packed weight (`first * (k / 2)`), group-scale (`first * (k / 16)`),
+/// scalar `weight_scale_2`, and BF16 output byte offsets for `rows[first..first + n]`.
+pub fn plan_nvfp4_slices(
+    parts: &[Nvfp4Part],
+    total_rows: usize,
+    k: usize,
+    first: usize,
+    n: usize,
+) -> Result<Vec<Nvfp4LaunchSlice>> {
+    ensure!(k > 0 && k % 128 == 0, "NVFP4 W4A16 K={k} must be a positive multiple of 128");
+    ensure!(
+        n > 0 && first.checked_add(n).is_some_and(|end| end <= total_rows),
+        "NVFP4 W4A16 row slice {first}..+{n} outside {total_rows} rows"
+    );
+    ensure!(!parts.is_empty(), "NVFP4 W4A16 weight has no parts");
+    let weight_row_bytes = k / 2;
+    let scale_row_bytes = k / 16;
+    let end = first + n;
+    let mut covered = first;
+    let mut slices = Vec::with_capacity(parts.len());
+    for part in parts {
+        let part_end = part.row_offset.checked_add(part.rows).context("NVFP4 part row overflow")?;
+        let lo = first.max(part.row_offset);
+        let hi = end.min(part_end);
+        if lo < hi {
+            ensure!(lo == covered, "NVFP4 weight parts have a gap or overlap at row {lo}");
+            let weight_byte_offset = lo
+                .checked_mul(weight_row_bytes)
+                .context("NVFP4 weight byte offset overflow")?;
+            let scale_byte_offset = lo
+                .checked_mul(scale_row_bytes)
+                .context("NVFP4 scale byte offset overflow")?;
+            let out_byte_offset = (lo - first)
+                .checked_mul(2)
+                .context("NVFP4 output byte offset overflow")?;
+            slices.push(Nvfp4LaunchSlice {
+                weight_byte_offset,
+                scale_byte_offset,
+                scale2_byte_offset: part.scale2_byte_offset,
+                out_byte_offset,
+                n: hi - lo,
+            });
+            covered = hi;
+        }
+    }
+    ensure!(covered == end, "NVFP4 weight parts did not cover requested slice {first}..{end}");
+    Ok(slices)
+}
+
+/// Persistent quantized ModelOpt `W4A16_NVFP4` matrix straight from safetensors
+/// (zero host repack, zero expanded weight cache, zero runtime scratch).
+pub struct Nvfp4Weight<'a> {
+    pub weight: DeviceAllocation<'a>,
+    pub weight_scale: DeviceAllocation<'a>,
+    pub weight_scale_2: DeviceAllocation<'a>,
+    pub rows: usize,
+    pub cols: usize,
+    pub parts: Vec<Nvfp4Part>,
+}
+
+impl Nvfp4Weight<'_> {
+    pub fn inventory(
+        &self,
+        inventory: &mut crate::shared::memory::receipts::Inventory<'_>,
+        name: &str,
+    ) -> Result<()> {
+        self.weight.inventory(inventory, &format!("{name}.weight"))?;
+        self.weight_scale.inventory(inventory, &format!("{name}.weight_scale"))?;
+        self.weight_scale_2.inventory(inventory, &format!("{name}.weight_scale_2"))?;
+        Ok(())
+    }
+
+    pub fn is_fused(&self) -> bool {
+        self.parts.len() == 1
+    }
+
+    pub fn buffers(&self) -> (CuteafdDeviceBuffer, CuteafdDeviceBuffer, CuteafdDeviceBuffer) {
+        (self.weight.buffer, self.weight_scale.buffer, self.weight_scale_2.buffer)
+    }
+
+    /// Launch eager (`live_rows_ptr = null`) or bucketed live-rows (`live_rows_ptr != null`)
+    /// `W4A16_NVFP4` projection over output rows `first..first + n`.
+    ///
+    /// # Safety
+    /// `x` (`[rows, k]` BF16) and `out` (`[rows, n]` BF16) are non-overlapping device
+    /// buffers on `stream`'s device surviving all queued work; a non-null `live_rows_ptr`
+    /// points to a 4-byte-aligned device `u32 <= rows` surviving all queued/graphed replays.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn apply_rows(
+        &self,
+        program: &cuteafd_ffi::nvfp4_w4a16_linear::Nvfp4W4a16Linear<'_>,
+        x: *const c_void,
+        first: usize,
+        out: *mut c_void,
+        rows: usize,
+        k: usize,
+        n: usize,
+        live_rows_ptr: *const u32,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        ensure!(
+            k == self.cols,
+            "NVFP4 W4A16 weight input width {} differs from call K={k}",
+            self.cols
+        );
+        let slices = plan_nvfp4_slices(&self.parts, self.rows, k, first, n)?;
+        let w_base = self.weight.buffer.ptr.cast::<u8>();
+        let s_base = self.weight_scale.buffer.ptr.cast::<u8>();
+        let s2_base = self.weight_scale_2.buffer.ptr.cast::<u8>();
+        let o_base = out.cast::<u8>();
+        for slice in slices {
+            ensure!(
+                slice.weight_byte_offset.checked_add(slice.n * (k / 2)).is_some_and(|e| e <= self.weight.buffer.bytes)
+                    && slice.scale_byte_offset.checked_add(slice.n * (k / 16)).is_some_and(|e| e <= self.weight_scale.buffer.bytes)
+                    && slice.scale2_byte_offset.checked_add(4).is_some_and(|e| e <= self.weight_scale_2.buffer.bytes),
+                "NVFP4 W4A16 slice exceeds allocated weight buffers"
+            );
+            // SAFETY: offsets and byte ranges were checked against the retained weight allocations above.
+            let w_ptr = unsafe { w_base.add(slice.weight_byte_offset) }.cast();
+            let s_ptr = unsafe { s_base.add(slice.scale_byte_offset) }.cast();
+            let s2_ptr = unsafe { s2_base.add(slice.scale2_byte_offset) }.cast();
+            let o_ptr = unsafe { o_base.add(slice.out_byte_offset) }.cast();
+            // SAFETY: forwarded caller contract; `out_stride = n` writes directly into `[rows, n]`.
+            unsafe {
+                program.launch_live(
+                    x,
+                    w_ptr,
+                    s_ptr,
+                    s2_ptr,
+                    o_ptr,
+                    rows,
+                    k,
+                    slice.n,
+                    n,
+                    live_rows_ptr,
+                    stream,
+                )?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// One resident representation; FP8 conversion stages bounded source windows,
-/// never a second, full-sized BF16 device owner.
+/// NVFP4 consumes raw safetensors directly with zero expanded weight cache.
 pub enum Weight<'a> {
     Bf16(DeviceAllocation<'a>),
     Fp8(Fp8Weight<'a>),
+    Nvfp4(Nvfp4Weight<'a>),
 }
 
 impl Weight<'_> {
@@ -104,6 +362,7 @@ impl Weight<'_> {
         match self {
             Self::Bf16(owner) => owner.inventory(inventory, name),
             Self::Fp8(owner) => owner.inventory(inventory, name),
+            Self::Nvfp4(owner) => owner.inventory(inventory, name),
         }
     }
 }
@@ -136,27 +395,70 @@ pub struct LegacyProjection<'w, 'a> {
     pub weight: &'w Weight<'a>,
     pub library: &'a NativeLibrary,
     pub programs: &'w cuteafd_ffi::draft_projection::DraftProjections<'a>,
+    pub nvfp4: Option<&'w cuteafd_ffi::nvfp4_w4a16_linear::Nvfp4W4a16Linear<'a>>,
     pub scratch: Option<&'w DeviceAllocation<'a>>,
     pub mode: crate::shared::fp8_linear::Fp8Rows,
+}
+
+impl LegacyProjection<'_, '_> {
+    /// Launch eager (`live_rows_ptr = null`) or bucketed live-rows (`live_rows_ptr != null`)
+    /// projection for BF16 or NVFP4 weights (FP8 supports exact rows only).
+    ///
+    /// # Safety
+    /// As [`Projection::project`], plus any non-null `live_rows_ptr` is a 4-byte-aligned
+    /// device `u32 <= rows` surviving all queued/graphed replays.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn project_live(
+        &self,
+        x: *const c_void,
+        first: usize,
+        out: *mut c_void,
+        rows: usize,
+        k: usize,
+        n: usize,
+        live_rows_ptr: *const u32,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        match self.weight {
+            Weight::Bf16(weight) => {
+                // SAFETY: the caller retains input/output and the selected weight rows.
+                let source = unsafe { weight.buffer.ptr.cast::<u8>().add(first * k * 2) }.cast();
+                if live_rows_ptr.is_null() {
+                    // SAFETY: the selected matrix and spans satisfy the caller's contract.
+                    unsafe { Ok(self.programs.launch(x, source, out, rows, k, n, stream)?) }
+                } else {
+                    let out_buf = CuteafdDeviceBuffer {
+                        ptr: out,
+                        bytes: rows.checked_mul(n).and_then(|v| v.checked_mul(2)).context("BF16 projection out overflow")?,
+                        device_id: weight.buffer.device_id,
+                        flags: 0,
+                    };
+                    // SAFETY: the selected matrix, spans, and live_rows_ptr satisfy the caller's contract.
+                    unsafe { Ok(self.programs.launch_live(x, source, out_buf, rows, k, n, live_rows_ptr, stream)?) }
+                }
+            }
+            Weight::Fp8(weight) => {
+                ensure!(live_rows_ptr.is_null(), "FP8 legacy draft projection has no live_rows_ptr twin");
+                let scratch = self.scratch.context("FP8 dSpark scratch was not admitted")?;
+                // SAFETY: mode and scratch capacity were checked during admission.
+                unsafe {
+                    weight.apply_rows(self.library, x, out, false, rows, first, n, scratch, stream, self.mode)
+                }
+            }
+            Weight::Nvfp4(weight) => {
+                let program = self.nvfp4.context("NVFP4 W4A16 linear program was not admitted")?;
+                // SAFETY: caller's contract; `apply_rows` shifts both weight and weight_scale for `first > 0`.
+                unsafe { weight.apply_rows(program, x, first, out, rows, k, n, live_rows_ptr, stream) }
+            }
+        }
+    }
 }
 
 impl Projection for LegacyProjection<'_, '_> {
     unsafe fn project(&self, x: *const c_void, first: usize, out: *mut c_void,
         rows: usize, k: usize, n: usize, stream: *mut c_void) -> Result<()> {
-        match self.weight {
-            Weight::Bf16(weight) => {
-                // SAFETY: the caller retains input/output and the selected weight rows.
-                let source = unsafe { weight.buffer.ptr.cast::<u8>().add(first * k * 2) }.cast();
-                // SAFETY: the selected matrix and spans satisfy the caller's contract.
-                unsafe { Ok(self.programs.launch(x, source, out, rows, k, n, stream)?) }
-            }
-            Weight::Fp8(weight) => {
-                let scratch = self.scratch.context("FP8 dSpark scratch was not admitted")?;
-                // SAFETY: mode and scratch capacity were checked during admission.
-                unsafe { weight.apply_rows(self.library, x, out, false, rows, first, n,
-                    scratch, stream, self.mode) }
-            }
-        }
+        // SAFETY: forwarded caller contract with null `live_rows_ptr` (exact-row dispatch).
+        unsafe { self.project_live(x, first, out, rows, k, n, std::ptr::null(), stream) }
     }
 }
 
@@ -360,6 +662,33 @@ impl<'a, 'b> Load<'a, 'b> {
         Ok(())
     }
 
+    pub fn validate_gqa(
+        &self,
+        cfg: &cuteafd_loader_plan::draft_physical::GlmDflashConfig,
+        representation: cuteafd_loader_plan::draft_representation::GlmDraftRepresentation,
+    ) -> Result<()> {
+        self.source.validate_gqa(cfg, representation)
+    }
+
+    fn read_rect_bytes(&self, rect: &Rect) -> Result<Vec<u8>> {
+        if let Some(prefetched) = &self.prefetched {
+            let data = match prefetched {
+                Prefetched::File(bytes) => prefetched_rect(bytes, usize::try_from(rect.base)?, rect)?,
+                Prefetched::Tensors(tensors) => {
+                    let bytes = tensors.get(&rect.name).with_context(|| format!("{} was not prefetched", rect.name))?;
+                    let tensor = self.source.tensors.get(&rect.name).context("drafter source metadata disappeared")?;
+                    ensure!(bytes.len() as u64 == tensor.byte_length,
+                        "{}: prefetched tensor extent differs from its header", rect.name);
+                    prefetched_rect(bytes, 0, rect)?
+                }
+            };
+            return Ok(data.into_owned());
+        }
+        let mut out = vec![0u8; rect.bytes()];
+        rect.read(&mut out)?;
+        Ok(out)
+    }
+
     pub fn tensor(&self, name: &str, shape: &[usize]) -> Result<DeviceAllocation<'a>> {
         self.operand(vec![self.source.rect(name, shape)?])
     }
@@ -487,6 +816,148 @@ impl<'a, 'b> Load<'a, 'b> {
         let rects = self.parts(parts, cols)?.into_iter().map(|rect| shard(rect, axis, rank, ranks))
             .collect::<Result<Vec<_>>>()?;
         self.matrix_rects(rects, fp8, scales, stream)
+    }
+
+    /// Load a matrix using the shared representation-specific [`GqaMatrixStorage`] recipe.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matrix_with_storage(
+        &self,
+        parts: &[(&str, usize)],
+        cols: usize,
+        axis: Option<ShardAxis>,
+        rank: usize,
+        ranks: usize,
+        storage: cuteafd_loader_plan::draft_representation::GqaMatrixStorage,
+        scales: Fp8Scales,
+        stream: *mut c_void,
+    ) -> Result<Weight<'a>> {
+        use cuteafd_loader_plan::draft_representation::GqaMatrixStorage;
+        match storage {
+            GqaMatrixStorage::Bf16 => match axis {
+                Some(axis) => self.matrix_shard(parts, cols, axis, rank, ranks, false, scales, stream),
+                None => self.matrix(parts, cols, false, scales, stream),
+            },
+            GqaMatrixStorage::Fp8 => match axis {
+                Some(axis) => self.matrix_shard(parts, cols, axis, rank, ranks, true, scales, stream),
+                None => self.matrix(parts, cols, true, scales, stream),
+            },
+            GqaMatrixStorage::Nvfp4W4a16 => self.nvfp4_matrix(parts, cols, axis, rank, ranks).map(Weight::Nvfp4),
+        }
+    }
+
+    /// Zero-copy push-load of a ModelOpt `W4A16_NVFP4` matrix (TP1 or TP2).
+    ///
+    /// Compares the 4-byte `weight_scale_2` payloads of sibling parts (`q/k/v`, `gate/up`)
+    /// at load time: bit-identical siblings fuse into a single partition sharing `weight_scale_2`
+    /// at offset 0; distinct sibling scales pack sequentially (`0, 4, 8, ...`) inside the same
+    /// 256-byte `weight_scale_2` allocation and dispatch per-slice via `out_stride`.
+    pub fn nvfp4_matrix(
+        &self,
+        parts: &[(&str, usize)],
+        cols: usize,
+        axis: Option<ShardAxis>,
+        rank: usize,
+        ranks: usize,
+    ) -> Result<Nvfp4Weight<'a>> {
+        ensure!(!parts.is_empty() && cols > 0 && parts.len() <= 64, "invalid NVFP4 W4A16 matrix parts");
+        ensure!(matches!(ranks, 1 | 2) && rank < ranks, "drafter NVFP4 shard rank {rank} of {ranks}");
+        let local_cols = if matches!(axis, Some(ShardAxis::Columns)) {
+            ensure!(cols % ranks == 0, "NVFP4 W4A16 column shard cuts K={cols}");
+            cols / ranks
+        } else {
+            cols
+        };
+        ensure!(local_cols > 0 && local_cols % 128 == 0, "NVFP4 W4A16 local K={local_cols} must be a positive multiple of 128");
+        let mut weight_rects = Vec::with_capacity(parts.len());
+        let mut scale_rects = Vec::with_capacity(parts.len());
+        let mut scale2_rects = Vec::with_capacity(parts.len());
+        let mut scale2_raw = Vec::with_capacity(parts.len());
+        let mut local_part_rows = Vec::with_capacity(parts.len());
+        let mut total_rows = 0usize;
+        for &(weight_name, part_rows) in parts {
+            let stem = weight_name
+                .strip_suffix(".weight")
+                .with_context(|| format!("{weight_name}: expected .weight suffix for NVFP4 matrix"))?;
+            ensure!(
+                !self.source.tensors.contains_key(&format!("{stem}.input_scale")),
+                "{stem}.input_scale: W4A16_NVFP4 drafter does not accept W4A4 input_scale"
+            );
+            let mut w_rect = self.source.native_rect(weight_name, &[part_rows, cols / 2], DType::U8)?;
+            let mut s_rect = self.source.native_rect(&format!("{stem}.weight_scale"), &[part_rows, cols / 16], DType::F8E4M3)?;
+            let s2_rect = self.source.f32_scalar_rect(&format!("{stem}.weight_scale_2"))?;
+            if let Some(axis) = axis {
+                w_rect = shard_with_col_unit(w_rect, axis, rank, ranks, 64)?;
+                s_rect = shard_with_col_unit(s_rect, axis, rank, ranks, 8)?;
+            }
+            ensure!(
+                w_rect.rows.len() == s_rect.rows.len()
+                    && w_rect.width() == local_cols / 2
+                    && s_rect.width() == local_cols / 16,
+                "{stem}: sharded NVFP4 weight/scale geometry mismatch"
+            );
+            let raw: [u8; 4] = self
+                .read_rect_bytes(&s2_rect)?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("{stem}.weight_scale_2: expected 4 bytes"))?;
+            ensure!(
+                f32::from_le_bytes(raw).is_finite(),
+                "{stem}.weight_scale_2 must be finite FP32"
+            );
+            let local_rows = w_rect.rows.len();
+            total_rows = total_rows.checked_add(local_rows).context("NVFP4 W4A16 row count overflow")?;
+            local_part_rows.push(local_rows);
+            weight_rects.push(w_rect);
+            scale_rects.push(s_rect);
+            scale2_rects.push(s2_rect);
+            scale2_raw.push(raw);
+        }
+        ensure!(
+            total_rows > 0 && total_rows <= cuteafd_ffi::nvfp4_w4a16_linear::MAX_N,
+            "NVFP4 W4A16 total rows {total_rows} outside 1..={}",
+            cuteafd_ffi::nvfp4_w4a16_linear::MAX_N
+        );
+        let name = parts.iter().map(|(name, _)| *name).collect::<Vec<_>>().join("+");
+        let weight_bytes = total_rows
+            .checked_mul(local_cols / 2)
+            .context("NVFP4 W4A16 weight extent overflow")?
+            .max(256);
+        let scale_bytes = total_rows
+            .checked_mul(local_cols / 16)
+            .context("NVFP4 W4A16 scale extent overflow")?
+            .max(256);
+        let weight = self.land_operand(weight_rects, self.allocation(&format!("{name}.weight"), weight_bytes)?)?;
+        let weight_scale = self.land_operand(scale_rects, self.allocation(&format!("{name}.weight_scale"), scale_bytes)?)?;
+        let all_identical = scale2_raw.windows(2).all(|pair| pair[0] == pair[1]);
+        let (landed_scale2_rects, nvfp4_parts) = if all_identical {
+            (
+                vec![scale2_rects.into_iter().next().context("empty NVFP4 scale2")?],
+                vec![Nvfp4Part { row_offset: 0, rows: total_rows, scale2_byte_offset: 0 }],
+            )
+        } else {
+            let mut row_offset = 0usize;
+            let mut nvfp4_parts = Vec::with_capacity(local_part_rows.len());
+            for (index, &part_rows) in local_part_rows.iter().enumerate() {
+                nvfp4_parts.push(Nvfp4Part {
+                    row_offset,
+                    rows: part_rows,
+                    scale2_byte_offset: index * 4,
+                });
+                row_offset += part_rows;
+            }
+            (scale2_rects, nvfp4_parts)
+        };
+        let weight_scale_2 = self.land_operand(
+            landed_scale2_rects,
+            self.allocation(&format!("{name}.weight_scale_2"), 256)?,
+        )?;
+        Ok(Nvfp4Weight {
+            weight,
+            weight_scale,
+            weight_scale_2,
+            rows: total_rows,
+            cols: local_cols,
+            parts: nvfp4_parts,
+        })
     }
 
     fn matrix_rects(&self, rects: Vec<Rect>, fp8: bool, scales: Fp8Scales,
@@ -818,6 +1289,9 @@ mod tests {
                             Weight::Bf16(owner) => vec![(name.clone(), owner.buffer)],
                             Weight::Fp8(owner) => { let (payload, scales) = owner.buffers();
                                 vec![(format!("{name}.payload"), payload), (format!("{name}.scales"), scales)] },
+                            Weight::Nvfp4(owner) => { let (w, s, s2) = owner.buffers();
+                                vec![(format!("{name}.weight"), w), (format!("{name}.weight_scale"), s),
+                                    (format!("{name}.weight_scale_2"), s2)] },
                         };
                         for (name, buffer) in buffers {
                             let mut data = vec![0; buffer.bytes];
@@ -1257,6 +1731,421 @@ mod tests {
             }).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect::<Vec<_>>();
             assert_eq!(expected_bytes, native, "mount concatenation {group:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn nvfp4_context_kv_suffix_offsets_and_sibling_scale_fusion() -> Result<()> {
+        // Muse-Glimmer TP1 fused qkv: q=4096, k=1024, v=1024, K=6656.
+        let fused_tp1 = [Nvfp4Part { row_offset: 0, rows: 6144, scale2_byte_offset: 0 }];
+        assert_eq!(
+            plan_nvfp4_slices(&fused_tp1, 6144, 6656, 0, 6144)?,
+            vec![Nvfp4LaunchSlice {
+                weight_byte_offset: 0,
+                scale_byte_offset: 0,
+                scale2_byte_offset: 0,
+                out_byte_offset: 0,
+                n: 6144,
+            }]
+        );
+        // Context K/V suffix (`first = q_rows = 4096`, `n = 2 * kv = 2048`) MUST shift BOTH
+        // weight by `first * (k / 2)` AND weight_scale by `first * (k / 16)`, leaving scale2 unchanged.
+        assert_eq!(
+            plan_nvfp4_slices(&fused_tp1, 6144, 6656, 4096, 2048)?,
+            vec![Nvfp4LaunchSlice {
+                weight_byte_offset: 4096 * (6656 / 2),
+                scale_byte_offset: 4096 * (6656 / 16),
+                scale2_byte_offset: 0,
+                out_byte_offset: 0,
+                n: 2048,
+            }]
+        );
+
+        // Muse-Glimmer TP2 fused qkv: q=2048, k=512, v=512, K=6656.
+        let fused_tp2 = [Nvfp4Part { row_offset: 0, rows: 3072, scale2_byte_offset: 0 }];
+        assert_eq!(
+            plan_nvfp4_slices(&fused_tp2, 3072, 6656, 2048, 1024)?,
+            vec![Nvfp4LaunchSlice {
+                weight_byte_offset: 2048 * (6656 / 2),
+                scale_byte_offset: 2048 * (6656 / 16),
+                scale2_byte_offset: 0,
+                out_byte_offset: 0,
+                n: 1024,
+            }]
+        );
+
+        // Unfused qkv (distinct sibling weight_scale_2 packed at offsets 0, 4, 8):
+        // full qkv dispatches 3 slices with BF16 out_byte_offsets 0, 4096*2, 5120*2;
+        // context K/V suffix dispatches 2 slices (k and v) with out_byte_offsets 0 and 1024*2!
+        let unfused = [
+            Nvfp4Part { row_offset: 0, rows: 4096, scale2_byte_offset: 0 },
+            Nvfp4Part { row_offset: 4096, rows: 1024, scale2_byte_offset: 4 },
+            Nvfp4Part { row_offset: 5120, rows: 1024, scale2_byte_offset: 8 },
+        ];
+        assert_eq!(
+            plan_nvfp4_slices(&unfused, 6144, 6656, 0, 6144)?,
+            vec![
+                Nvfp4LaunchSlice {
+                    weight_byte_offset: 0,
+                    scale_byte_offset: 0,
+                    scale2_byte_offset: 0,
+                    out_byte_offset: 0,
+                    n: 4096,
+                },
+                Nvfp4LaunchSlice {
+                    weight_byte_offset: 4096 * (6656 / 2),
+                    scale_byte_offset: 4096 * (6656 / 16),
+                    scale2_byte_offset: 4,
+                    out_byte_offset: 4096 * 2,
+                    n: 1024,
+                },
+                Nvfp4LaunchSlice {
+                    weight_byte_offset: 5120 * (6656 / 2),
+                    scale_byte_offset: 5120 * (6656 / 16),
+                    scale2_byte_offset: 8,
+                    out_byte_offset: 5120 * 2,
+                    n: 1024,
+                },
+            ]
+        );
+        assert_eq!(
+            plan_nvfp4_slices(&unfused, 6144, 6656, 4096, 2048)?,
+            vec![
+                Nvfp4LaunchSlice {
+                    weight_byte_offset: 4096 * (6656 / 2),
+                    scale_byte_offset: 4096 * (6656 / 16),
+                    scale2_byte_offset: 4,
+                    out_byte_offset: 0,
+                    n: 1024,
+                },
+                Nvfp4LaunchSlice {
+                    weight_byte_offset: 5120 * (6656 / 2),
+                    scale_byte_offset: 5120 * (6656 / 16),
+                    scale2_byte_offset: 8,
+                    out_byte_offset: 1024 * 2,
+                    n: 1024,
+                },
+            ]
+        );
+
+        // Invalid K alignment and out-of-range slices fail closed.
+        assert!(plan_nvfp4_slices(&fused_tp1, 6144, 192, 0, 6144).is_err());
+        assert!(plan_nvfp4_slices(&fused_tp1, 6144, 6656, 4096, 2049).is_err());
+        assert!(plan_nvfp4_slices(&fused_tp1, 6144, 6656, 0, 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn nvfp4_gqa_arena_push_load_and_sibling_scale_comparison() -> Result<()> {
+        use crate::shared::memory::{
+            receipts::Inventory,
+            weight_arena::{weight_allocation, DeviceWeightArena},
+        };
+        use cuteafd_core::memory_layout::Category;
+        use cuteafd_loader_plan::draft_representation::{
+            gqa_matrix_storage, GlmDraftRepresentation, GqaMatrixStorage,
+        };
+        use cuteafd_loader_placement::{
+            placement::planner::{CoordinatorDevices, Lifetime, Phase},
+            serving_capacity::WeightArenaLayout,
+        };
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        fixture.configure_memory(&library, 1, 1 << 30)?;
+        let device = Device { library: &library, id: 1 };
+        let root = tempfile::tempdir_in(fixture.directory())?;
+        let snapshot = root.path().join("nvfp4-draft");
+        std::fs::create_dir_all(&snapshot)?;
+        // Small valid geometry with TP2 column-shardable K % 128 == 0 (`heads=2*128=256`, `inter=256`).
+        let cfg = super::super::dflash::DflashConfig {
+            hidden: 256,
+            intermediate: 256,
+            heads: 2,
+            kv_heads: 2,
+            layers: 1,
+            ..config()
+        };
+        std::fs::write(
+            snapshot.join("config.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "hidden_size": cfg.hidden,
+                "intermediate_size": cfg.intermediate,
+                "num_hidden_layers": cfg.layers,
+                "num_attention_heads": cfg.heads,
+                "num_key_value_heads": cfg.kv_heads,
+                "head_dim": cfg.head_dim,
+                "rms_norm_eps": cfg.eps,
+                "rope_theta": cfg.theta,
+                "sliding_window": cfg.window,
+                "vocab_size": cfg.vocab,
+                "dflash_config": {
+                    "block_size": cfg.block,
+                    "conv_group_size": cfg.group,
+                    "conv_kernel_size": 2,
+                    "mask_token_id": 0,
+                    "selector_rank": cfg.rank,
+                    "selector_top_k": 16,
+                    "target_layer_ids": cfg.taps
+                },
+                "quantization_config": {
+                    "quant_method": "modelopt",
+                    "quant_algo": "W4A16_NVFP4",
+                    "group_size": 16
+                }
+            }))?,
+        )?;
+
+        let write_nvfp4_checkpoint = |distinct_siblings: bool| -> Result<PathBuf> {
+            let entries = std::cell::RefCell::new(Vec::new());
+            gqa_weight_recipe_with_kind(
+                &cfg,
+                0,
+                1,
+                |name, shape| {
+                    entries.borrow_mut().push(t(name, "BF16", shape));
+                    Ok(())
+                },
+                |parts, cols, _axis, kind| {
+                    match gqa_matrix_storage(GlmDraftRepresentation::Nvfp4W4a16, kind) {
+                        GqaMatrixStorage::Bf16 => {
+                            for &(name, rows) in parts {
+                                entries.borrow_mut().push(t(name, "BF16", &[rows, cols]));
+                            }
+                        }
+                        GqaMatrixStorage::Nvfp4W4a16 => {
+                            for &(name, rows) in parts {
+                                let stem = name.strip_suffix(".weight").unwrap();
+                                entries.borrow_mut().push(t(name, "U8", &[rows, cols / 2]));
+                                entries.borrow_mut().push(t(format!("{stem}.weight_scale"), "F8_E4M3", &[rows, cols / 16]));
+                                entries.borrow_mut().push(t(format!("{stem}.weight_scale_2"), "F32", &[]));
+                            }
+                        }
+                        GqaMatrixStorage::Fp8 => unreachable!(),
+                    }
+                    Ok(())
+                },
+            )?;
+            let path = snapshot.join("model.safetensors");
+            write_safetensors(&path, &entries.into_inner());
+            let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+            for (idx, tensor) in read_safetensors_metadata(&path)?.into_iter().enumerate() {
+                let bytes = if tensor.name.ends_with(".weight_scale_2") {
+                    let scale: f32 = if !distinct_siblings {
+                        // Match real Muse-Glimmer: identical scale2 across q/k/v and across gate/up.
+                        if tensor.name.contains("self_attn.q_proj")
+                            || tensor.name.contains("self_attn.k_proj")
+                            || tensor.name.contains("self_attn.v_proj")
+                        {
+                            0.00025
+                        } else if tensor.name.contains("gate_proj") || tensor.name.contains("up_proj") {
+                            0.00050
+                        } else {
+                            0.00075
+                        }
+                    } else {
+                        // Distinct 4-byte scalar per tensor!
+                        0.0001 * ((idx + 1) as f32)
+                    };
+                    scale.to_le_bytes().to_vec()
+                } else {
+                    (0..tensor.byte_length)
+                        .map(|i| (((i as usize + idx * 17) % 251) + 1) as u8)
+                        .collect::<Vec<_>>()
+                };
+                file.write_all_at(&bytes, tensor.byte_offset)?;
+            }
+            Ok(path)
+        };
+
+        for distinct_siblings in [false, true] {
+            let path = write_nvfp4_checkpoint(distinct_siblings)?;
+            for ranks in [1usize, 2] {
+                for rank in 0..ranks {
+                    let expected = cuteafd_loader_plan::draft_physical::gqa_checkpoint_arena_requests(
+                        &snapshot,
+                        GlmDraftRepresentation::Nvfp4W4a16,
+                        rank,
+                        ranks,
+                    )?;
+                    assert_eq!(
+                        expected,
+                        cuteafd_loader_plan::draft_physical::gqa_arena_requests(
+                            &cfg,
+                            GlmDraftRepresentation::Nvfp4W4a16,
+                            rank,
+                            ranks,
+                        )?
+                    );
+                    #[allow(clippy::too_many_arguments)]
+                    fn run<'a>(
+                        device: Device<'a>,
+                        snapshot: &Path,
+                        path: &Path,
+                        cfg: &super::super::dflash::DflashConfig,
+                        rank: usize,
+                        ranks: usize,
+                        expected: &[(String, usize)],
+                        arena: Option<&DeviceWeightArena<'a>>,
+                    ) -> Result<std::collections::BTreeMap<String, Weight<'a>>> {
+                        device.run(|| {
+                            let requested = std::cell::RefCell::new(Vec::new());
+                            let mut end = 0usize;
+                            let mut base = None;
+                            let mut allocate = |id, name: &str, bytes| {
+                                assert_eq!(id, device.id);
+                                requested.borrow_mut().push((name.to_owned(), bytes));
+                                let owner = weight_allocation(device, arena, name, bytes, crate::shared::memory::TEST_ARENA)?;
+                                if let Some(arena) = arena {
+                                    let offset = end.div_ceil(256) * 256;
+                                    let root_ptr = *base.get_or_insert(owner.buffer.ptr as usize);
+                                    assert_eq!(owner.buffer.ptr as usize - root_ptr, offset);
+                                    let view = arena.layout().view(name).expect("NVFP4 GQA planned view");
+                                    assert_eq!((view.offset(), view.bytes()), (offset, bytes));
+                                    end = offset + bytes;
+                                }
+                                Ok(owner)
+                            };
+                            let bytes = if dense::is_recording() { Vec::new() } else { std::fs::read(path)? };
+                            let load = Load::with_prefetched(device.library, snapshot, bytes)?.with_allocator(&mut allocate);
+                            load.validate_gqa(cfg, GlmDraftRepresentation::Nvfp4W4a16)?;
+                            let owners = std::cell::RefCell::new(std::collections::BTreeMap::new());
+                            gqa_weight_recipe_with_kind(
+                                cfg,
+                                rank,
+                                ranks,
+                                |name, shape| {
+                                    owners.borrow_mut().insert(name.to_owned(), Weight::Bf16(load.tensor(name, shape)?));
+                                    Ok(())
+                                },
+                                |parts, cols, axis, kind| {
+                                    let storage = gqa_matrix_storage(GlmDraftRepresentation::Nvfp4W4a16, kind);
+                                    let value = load.matrix_with_storage(
+                                        parts, cols, axis, rank, ranks, storage, Fp8Scales::Best, std::ptr::null_mut(),
+                                    )?;
+                                    let key = parts.iter().map(|(n, _)| *n).collect::<Vec<_>>().join("+");
+                                    owners.borrow_mut().insert(key, value);
+                                    Ok(())
+                                },
+                            )?;
+                            drop(load);
+                            drop(allocate);
+                            assert_eq!(requested.into_inner(), expected);
+                            if let Some(arena) = arena {
+                                assert_eq!(end, arena.layout().bytes());
+                                assert_eq!(expected.len(), arena.layout().views().len());
+                            }
+                            Ok(owners.into_inner())
+                        })
+                    }
+
+                    let read_all = |owners: &std::collections::BTreeMap<String, Weight<'_>>| -> Result<std::collections::BTreeMap<String, Vec<u8>>> {
+                        device.run(|| {
+                            let mut out = std::collections::BTreeMap::new();
+                            for (name, owner) in owners {
+                                match owner {
+                                    Weight::Bf16(alloc) => {
+                                        let mut buf = vec![0u8; alloc.buffer.bytes];
+                                        library.copy_d2h_quiescent(&mut buf, alloc.buffer)?;
+                                        out.insert(name.clone(), buf);
+                                    }
+                                    Weight::Nvfp4(nv) => {
+                                        let (w, s, s2) = nv.buffers();
+                                        let w_len = nv.rows * (nv.cols / 2);
+                                        let mut wb = vec![0u8; w_len];
+                                        library.copy_d2h_quiescent(&mut wb, view(w, 0, w_len)?)?;
+                                        let s_len = nv.rows * (nv.cols / 16);
+                                        let mut sb = vec![0u8; s_len];
+                                        library.copy_d2h_quiescent(&mut sb, view(s, 0, s_len)?)?;
+                                        let s2_len = nv.parts.len() * 4;
+                                        let mut s2b = vec![0u8; s2_len];
+                                        library.copy_d2h_quiescent(&mut s2b, view(s2, 0, s2_len)?)?;
+                                        out.insert(format!("{name}.weight"), wb);
+                                        out.insert(format!("{name}.weight_scale"), sb);
+                                        out.insert(format!("{name}.weight_scale_2"), s2b);
+                                    }
+                                    Weight::Fp8(_) => panic!("unexpected FP8 weight in Nvfp4W4a16 fixture"),
+                                }
+                            }
+                            Ok(out)
+                        })
+                    };
+
+                    let baseline = run(device, &snapshot, &path, &cfg, rank, ranks, &expected, None)?;
+                    // Check fusion decision from 4-byte sibling scalar comparison!
+                    let qkv_key = "layers.0.self_attn.q_proj.weight+layers.0.self_attn.k_proj.weight+layers.0.self_attn.v_proj.weight";
+                    let gate_up_key = "layers.0.mlp.gate_proj.weight+layers.0.mlp.up_proj.weight";
+                    let Weight::Nvfp4(qkv) = &baseline[qkv_key] else { panic!("qkv must be Nvfp4") };
+                    let Weight::Nvfp4(gate_up) = &baseline[gate_up_key] else { panic!("gate_up must be Nvfp4") };
+                    if !distinct_siblings {
+                        assert!(qkv.is_fused(), "identical q/k/v weight_scale_2 must fuse");
+                        assert!(gate_up.is_fused(), "identical gate/up weight_scale_2 must fuse");
+                    } else {
+                        assert!(!qkv.is_fused() && qkv.parts.len() == 3, "distinct q/k/v weight_scale_2 must stay unfused");
+                        assert_eq!(qkv.parts.iter().map(|p| p.scale2_byte_offset).collect::<Vec<_>>(), vec![0, 4, 8]);
+                        assert!(!gate_up.is_fused() && gate_up.parts.len() == 2, "distinct gate/up weight_scale_2 must stay unfused");
+                        assert_eq!(gate_up.parts.iter().map(|p| p.scale2_byte_offset).collect::<Vec<_>>(), vec![0, 4]);
+                    }
+                    // Conv and selector stay BF16; fc is NVFP4 on BOTH ranks!
+                    assert!(matches!(baseline["layers.0.attention_conv.kernel_projection.weight"], Weight::Bf16(_)));
+                    assert!(matches!(baseline["fc.weight"], Weight::Nvfp4(_)));
+                    if rank == 0 {
+                        assert!(matches!(baseline["candidate_selector.hidden_projection.weight"], Weight::Bf16(_)));
+                    }
+
+                    let baseline_bytes = read_all(&baseline)?;
+                    let arena = DeviceWeightArena::new(
+                        device,
+                        WeightArenaLayout::new("test/nvfp4-draft", expected.clone())?,
+                        crate::shared::memory::TEST_ARENA,
+                    )?;
+                    let (pushed, records) = dense::recording(|| {
+                        run(device, &snapshot, &path, &cfg, rank, ranks, &expected, Some(&arena))
+                    })?;
+                    // Zero-copy push-load: class-2 operands ONLY, ZERO steps, ZERO finishes!
+                    assert!(!records.operands.is_empty());
+                    assert!(records.steps.is_empty(), "NVFP4 push-load must not stage/repack steps");
+                    assert!(records.finishes.is_empty(), "NVFP4 push-load must not run finish transforms");
+                    let sockets = tempfile::tempdir()?;
+                    crate::shared::experts::rtx::push::tests::receive_pushed(
+                        device, None, root.path(), sockets.path(), &records, None, 6, 1,
+                    )?;
+                    drop(arena);
+                    assert_eq!(
+                        read_all(&pushed)?,
+                        baseline_bytes,
+                        "distinct={distinct_siblings} TP{ranks} rank{rank}"
+                    );
+                    let mut inventory = Inventory::new(
+                        CoordinatorDevices::new(&[1])?,
+                        "draft",
+                        Lifetime { first: Phase::DraftLoad, last: Phase::Growth },
+                        Category::Drafter,
+                        "draft owners",
+                    );
+                    for (name, owner) in &pushed {
+                        owner.allocation_receipts(&mut inventory, name)?;
+                    }
+                    assert_eq!(inventory.receipts.iter().filter(|r| r.allocation.view.is_none()).count(), 1);
+                    assert_eq!(inventory.receipts.iter().filter(|r| r.allocation.view.is_some()).count(), expected.len());
+                }
+            }
+        }
+
+        // Non-finite (NaN) weight_scale_2 must fail closed at load time.
+        let path = write_nvfp4_checkpoint(false)?;
+        let fc_s2 = read_safetensors_metadata(&path)?
+            .into_iter()
+            .find(|t| t.name == "fc.weight_scale_2")
+            .unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+        file.write_all_at(&f32::NAN.to_le_bytes(), fc_s2.byte_offset)?;
+        let err = device.run(|| {
+            let load = Load::open(&library, &snapshot)?;
+            load.nvfp4_matrix(&[("fc.weight", cfg.hidden)], cfg.hidden * cfg.taps.len(), None, 0, 1).map(|_| ())
+        });
+        assert!(err.is_err(), "NaN weight_scale_2 must fail closed during load");
         Ok(())
     }
 }

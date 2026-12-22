@@ -735,6 +735,17 @@ impl<'a> Programs<'a> {
             } else if crate::ergo::bms_reader::candidate(name) {
                 // The private reader requires an exact row count. Reject twins before stripping _live.
                 crate::ergo::bms_reader::validate_entry(spec, entry)?;
+            } else if name.starts_with("nvfp4_w4a16_linear_") {
+                let exact = live_twin_exact_form(spec, entry)?;
+                let (spec, base) = exact.as_ref().map_or((&*spec, entry), |(spec, entry)| (spec, entry));
+                if exact.is_some() {
+                    ensure!(
+                        entry["pointers"].as_array().and_then(|p| p.last()).is_some_and(|p|
+                            p["dtype"] == "int32" && p["shape"] == "[1]" && p["role"] == "in"),
+                        "{name}: invalid nvfp4_w4a16_linear live_rows_ptr"
+                    );
+                }
+                super::nvfp4_w4a16_linear::validate_entry(spec, base)?;
             } else if name.starts_with("ergo_") {
                 // An Ergo `*_live` twin (#320) validates as its exact form; its binding
                 // re-checks it against the exact program (`validate_live_twin`).

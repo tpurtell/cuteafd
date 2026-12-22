@@ -13,6 +13,7 @@ pub mod decode_step;
 pub mod programs;
 pub mod mla_draft;
 pub mod draft_projection;
+pub mod nvfp4_w4a16_linear;
 pub mod recurrent_draft;
 pub mod fir_history;
 pub mod fir_replay;

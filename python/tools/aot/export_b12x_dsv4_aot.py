@@ -544,6 +544,70 @@ def shared_draft_bf16_work(ergo=False):
             for k, n in order]
 
 
+def _supports_nvfp4_w4a16_linear() -> bool:
+    """Lazy SparkInfer capability probe for ModelOpt ``W4A16_NVFP4`` dense linear AOT (#1098)."""
+    import _sparkinfer_capabilities as caps
+
+    probe = getattr(caps, "supports_nvfp4_w4a16_linear", None)
+    if probe is None:
+        raise AttributeError(
+            f"{caps.__name__} ({getattr(caps, '__file__', 'no file')}) lacks supports_nvfp4_w4a16_linear"
+        )
+    return bool(probe())
+
+
+def compile_nvfp4_w4a16_linear(
+    output: str = "bf16",
+    global_scale_kind: str = "multiplier",
+    *,
+    live_rows: bool = False,
+):
+    from b12x.integration.cuteafd.nvfp4_w4a16_linear import compile_nvfp4_w4a16_linear_aot
+
+    return compile_nvfp4_w4a16_linear_aot(
+        output=output,
+        global_scale_kind=global_scale_kind,
+        live_rows=live_rows,
+    )
+
+
+def nvfp4_w4a16_linear_work(*, include_live: bool = True) -> list:
+    """Dynamic-shape ModelOpt ``W4A16_NVFP4`` dense linear programs for DFlash2 drafters (#1098).
+
+    Two general programs (exact + ``_live`` twin) cover every ``(rows, k, n, out_stride)``
+    with ``k % 128 == 0`` and ``n <= 524280``, zero scratch, and strict single-kernel
+    row-count bitwise invariance.
+    """
+    out = [
+        (
+            "nvfp4_w4a16",
+            "linear_bf16",
+            "nvfp4_w4a16_linear",
+            {"max_rows": 4096, "output": "bf16", "global_scale_kind": "multiplier"},
+            functools.partial(
+                compile_nvfp4_w4a16_linear,
+                output="bf16",
+                global_scale_kind="multiplier",
+                live_rows=False,
+            ),
+        ),
+    ]
+    if include_live:
+        out.append((
+            "nvfp4_w4a16",
+            "linear_bf16_live",
+            "nvfp4_w4a16_linear",
+            {"max_rows": 4096, "output": "bf16", "global_scale_kind": "multiplier", "live_rows": True},
+            functools.partial(
+                compile_nvfp4_w4a16_linear,
+                output="bf16",
+                global_scale_kind="multiplier",
+                live_rows=True,
+            ),
+        ))
+    return out
+
+
 def inkling_draft_programs():
     from functools import partial
     from b12x.integration.cuteafd import inkling_drafter as draft
@@ -3366,7 +3430,7 @@ VALID_GEOMETRIES = frozenset((
     "native_experts", "exlr8", "exlr8_dense", "minimax", "inkling2", "inkling2_mini",
     "qwen4moe", "qwen4moe_fp8",
     "hy4f", "hy4f2", "hy4", "hy42", "glm_stage", "glm2_stage", "glmf_stage",
-    "glmf2_stage", "dense_trellis_k6", "kimi_split", "kimik3", "kimik31", "native_attention", "ernie55f", "lfm3",
+    "glmf2_stage", "dense_trellis_k6", "kimi_split", "kimik3", "kimik31", "native_attention", "nvfp4_w4a16", "ernie55f", "lfm3",
     "ling3", "ling32", *NEMOCHONK_GEOMETRIES,
 ))
 
@@ -3852,6 +3916,8 @@ def build_worklist(args, props):
             work += [(name, *item) for item in v41_programs(dense_families, arch)]
             continue
         if name in ("minimax", "inkling2", "inkling2_mini"):
+            continue  # appended after existing programs to preserve their indices
+        if name == "nvfp4_w4a16":
             continue  # appended after existing programs to preserve their indices
         if name in ("hy4f", "hy4f2", "hy4", "hy42"):
             continue  # appended after inkling2 to preserve existing indices
@@ -4458,6 +4524,14 @@ def build_worklist(args, props):
             "source_tree_sha256": _pinned_sparkinfer.LOCK_DATA["source_tree_sha256"],
         }
         work.extend(canonical_work())
+    if (
+        not args.context_split_only
+        and props.minor == 0
+        and "nvfp4_w4a16" in geometries
+        and _supports_nvfp4_w4a16_linear()
+    ):
+        existing = {(family, suffix) for family, suffix, *_ in work}
+        work += [item for item in nvfp4_w4a16_linear_work(include_live=True) if item[:2] not in existing]
     if "ergo_attention" in geometries and props.minor == 0:
         # The coordinator-resident Ergo dSpark drafter takes the shared drafter projections
         # it lacks, then its own shapes, after every existing object: no index moves.
@@ -4711,7 +4785,7 @@ def main() -> None:
         raise SystemExit("EXLR8 requires explicit --exlr8-family glm and/or glmf")
     if not geometries or any(name not in VALID_GEOMETRIES for name in geometries):
         raise SystemExit("--geometry takes flash, flash2, pro, pro2, glm, glm2, mimo, mimo2, mimop, mimop2, mimof, mimof2, "
-                         "glmf, glmf2, qwen4, qwen42, qwen35, qwen38, step5, step52, muse, muse2, ml4, expert_partial, ergo_attention, ergo_exl3, ergo_mxfp4, ergo_tp, exlr8, exlr8_dense, minimax, inkling2, inkling2_mini, hy4f, hy4f2, hy4, hy42, glm_stage, glm2_stage, glmf_stage, glmf2_stage, dense_trellis_k6, kimi_split, kimik3, kimik31, native_attention, ernie55f, lfm3, ling3, ling32, nemochonk_nano, nemochonk_flash, nemochonk_flash2, qwen4moe and/or qwen4moe_fp8")
+                         "glmf, glmf2, qwen4, qwen42, qwen35, qwen38, step5, step52, muse, muse2, ml4, expert_partial, ergo_attention, ergo_exl3, ergo_mxfp4, ergo_tp, exlr8, exlr8_dense, minimax, inkling2, inkling2_mini, hy4f, hy4f2, hy4, hy42, glm_stage, glm2_stage, glmf_stage, glmf2_stage, dense_trellis_k6, kimi_split, kimik3, kimik31, native_attention, nvfp4_w4a16, ernie55f, lfm3, ling3, ling32, nemochonk_nano, nemochonk_flash, nemochonk_flash2, qwen4moe and/or qwen4moe_fp8")
     if args.context_split_only and any(name not in ("flash", "pro", "glm", "glmf", "kimik3") for name in geometries):
         raise SystemExit("--context-split-only takes flash, pro, glm, glmf and/or kimik3")
     if args.allow_nondeterministic_dsa_topk:

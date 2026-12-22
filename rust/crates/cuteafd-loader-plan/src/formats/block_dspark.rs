@@ -1957,6 +1957,14 @@ pub fn block_dspark_rank_arena_requests_with_representation(snapshot:&Path,rank:
     representation:crate::draft_representation::GlmDraftRepresentation)
     ->anyhow::Result<Vec<(String,usize)>> {
     use anyhow::{ensure,Context};
+    ensure!(
+        matches!(
+            representation,
+            crate::draft_representation::GlmDraftRepresentation::Bf16Only
+                | crate::draft_representation::GlmDraftRepresentation::Fp8Only
+        ),
+        "block dSpark does not support {representation:?}"
+    );
     let cfg=BlockDsparkConfig::read(snapshot)?;
     let checkpoint=cuteafd_loader_placement::plan::Checkpoint::open(snapshot)?;
     let headers=checkpoint.tensors.iter().map(|t|(t.meta.name.as_str(),&t.meta)).collect::<std::collections::BTreeMap<_,_>>();
@@ -2048,6 +2056,11 @@ pub fn block_dspark_arena_requests(snapshot: &Path, matrices: impl Into<DsparkMa
     use crate::draft_representation::GlmDraftRepresentation;
     use anyhow::{ensure, Context};
     let matrices = matrices.into();
+    ensure!(
+        matrices.body != GlmDraftRepresentation::Nvfp4W4a16
+            && matrices.fc != GlmDraftRepresentation::Nvfp4W4a16,
+        "block dSpark does not support NVFP4 W4A16 representation"
+    );
     let cfg = BlockDsparkConfig::read(snapshot)?;
     let checkpoint = cuteafd_loader_placement::plan::checkpoint::Checkpoint::open(snapshot)?;
     let headers = checkpoint.tensors.iter().map(|t| (t.meta.name.clone(), t.meta.clone()))

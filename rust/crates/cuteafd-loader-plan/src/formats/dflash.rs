@@ -1298,7 +1298,11 @@ impl MlaDflashConfig {
         use crate::{draft_representation::GlmDraftRepresentation, draft_representation::GlmDraftWeightLayout};
         let overflow = || unsupported("MLA draft weight admission overflow");
         let mut layout = GlmDraftWeightLayout { bf16_values: 0, fp8_values: 0, fp8_scales: 0,
+            nvfp4_values: 0, nvfp4_scales: 0, nvfp4_scale2: 0,
             bf16_auxiliary: 0, bf16_codebooks: 0, max_load_staging: 0 };
+        if mode == GlmDraftRepresentation::Nvfp4W4a16 {
+            return Err(unsupported("MLA draft does not support NVFP4 W4A16 representation"));
+        }
         if self.is_ml4() && mode == GlmDraftRepresentation::Fp8Only {
             return Err(unsupported("the mtp_dspark drafter is served as shipped (BF16)"));
         }
@@ -1340,6 +1344,7 @@ impl MlaDflashConfig {
         if !self.kind.is_dflash() { return Err(unsupported("complete MLA FP8 body requires DFlash2")); }
         let overflow = || unsupported("complete MLA FP8 body inventory overflow");
         let mut layout = GlmDraftWeightLayout { bf16_values: 0, fp8_values: 0, fp8_scales: 0,
+            nvfp4_values: 0, nvfp4_scales: 0, nvfp4_scale2: 0,
             bf16_auxiliary: 0, bf16_codebooks: 0, max_load_staging: cuteafd_loader_placement::shared::dense_read::STEP_BYTES as u64 };
         for (name, shape) in self.tensor_shapes() {
             let values = shape.iter().try_fold(1u64, |n, &d| n.checked_mul(d as u64)).ok_or_else(overflow)?;
@@ -1588,6 +1593,7 @@ impl MlaDflashConfig {
         }
         let weight_destinations = self.ml4_weight_destinations(tp2_rank)?;
         let mut weights = GlmDraftWeightLayout { bf16_values: 0, fp8_values: 0, fp8_scales: 0,
+            nvfp4_values: 0, nvfp4_scales: 0, nvfp4_scale2: 0,
             bf16_auxiliary: 0, bf16_codebooks: 0, max_load_staging: 0 };
         for weight in &weight_destinations {
             let bytes = weight.shape.iter().try_fold(2usize, |n, &d| n.checked_mul(d))
