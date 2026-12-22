@@ -875,12 +875,51 @@ fn plan_multi_seq_steps(total_tokens: usize, decode_width: usize, bms: bool) -> 
     Ok(MultiSeqPlan { starts, steps })
 }
 
+/// Whether a compare arm is mathematically expected to be 0-bit byte-identical
+/// to cold `DecodeEager(N=1)` across all 52 layers.
+///
+/// Over BMS pages (`bms`), RFC #402 C4 seals every completed page `< (end - 1) / 64`
+/// *before* attention (`bms_seal_from` from launch rows), whereas `N=1` decode and
+/// single-page prefill (`width <= 64`) attend to each query's own page while still
+/// open and seal *after* commit. Multi-page BMS prefill therefore intentionally
+/// differs downstream of the first full-attention layer; we still execute it to
+/// verify `bms_seal_from` produces 0-bit identical sealed pages at the first full
+/// layer and output logits satisfy the numerical integrity bar.
+fn compare_arm_expects_bit_exact(
+    bms: bool,
+    mode: ExecMode,
+    width: usize,
+    prefix_len: usize,
+    compare_rows: usize,
+) -> bool {
+    if !bms || !matches!(mode, ExecMode::Prefill) {
+        return true;
+    }
+    let mut offset = 0usize;
+    while offset < compare_rows {
+        let before = prefix_len + offset;
+        let take = golden_step_take(before, compare_rows - offset, width, bms, mode);
+        if cuteafd_core::prefill_seals(before..before + take, before + take)
+            .is_ok_and(|s| !s.before.is_empty())
+        {
+            return false;
+        }
+        offset += take;
+    }
+    true
+}
+
 /// Whether `--prefix-check-at at` is expected to match cold `DecodeEager(N=1)`
-/// bit-for-bit: true up to 1,024 keys (where `Cycle::Prefill` `max_splits=1` and
-/// `DecodeEager` `1,024`-key split-KV execute the exact same single split) or
-/// when `prefix_len >= at` (both arms share the exact same prefix prefill).
-fn prefix_restore_expects_cold_exact(at: usize, prefix_len: usize) -> bool {
-    at <= 1024 || prefix_len >= at
+/// bit-for-bit: true up to 1,024 keys on non-BMS (or 64 keys on BMS, where
+/// multi-page prefill seals earlier pages before attention) or when
+/// `prefix_len >= at` (both arms share the exact same prefix prefill).
+fn prefix_restore_expects_cold_exact(at: usize, prefix_len: usize, bms: bool) -> bool {
+    let limit = if bms {
+        KV_BMS_SEAL_ROWS
+    } else {
+        PREFILL_ROUNDING_SPLIT_BOUNDARY
+    };
+    at <= limit || prefix_len >= at
 }
 
 const PREFILL_ROUNDING_SPLIT_BOUNDARY: usize = 1024;
@@ -1625,6 +1664,7 @@ struct KvComparison {
     sliding_bytes: usize,
     staging_bytes: usize,
     mismatch: Option<String>,
+    first_mismatch_layer: Option<usize>,
 }
 
 fn read_region(
@@ -1703,6 +1743,7 @@ fn compare_kv_slots(
     let mut sliding_bytes = 0usize;
     let mut staging_bytes = 0usize;
     let mut mismatch = None;
+    let mut first_mismatch_layer = None;
     let mut a_buf = Vec::new();
     let mut b_buf = Vec::new();
     for (rank, (stream, kv)) in handles.iter().enumerate() {
@@ -1744,6 +1785,7 @@ fn compare_kv_slots(
                     "rank={rank} layer={} kind={:?} byte_offset={at}/{} expected=0x{:02x} actual=0x{:02x}",
                     l.layer, l.kind, l.bytes, a_buf[at], b_buf[at]
                 ));
+                first_mismatch_layer = Some(l.layer);
             }
         }
     }
@@ -1755,6 +1797,7 @@ fn compare_kv_slots(
         sliding_bytes,
         staging_bytes,
         mismatch,
+        first_mismatch_layer,
     })
 }
 
@@ -2318,11 +2361,23 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         );
         let mut arms_summary = Vec::new();
         if !compare_arms.is_empty() {
+            let bms = kv_layout.open_page.is_some();
+            let first_full_layer = cfg
+                .layer_types
+                .iter()
+                .position(|&t| t == Layer::FullAttention);
             let pages_n = pool.alloc(seq_pages)?;
             for arm in compare_arms {
                 let route_name = arm.route_name;
                 let mode = arm.mode;
                 let n = arm.width;
+                let arm_bit_exact = compare_arm_expects_bit_exact(
+                    bms,
+                    mode,
+                    n,
+                    args.prefix_len,
+                    compare_rows,
+                );
                 zero_slot_kv(&kv_handles, &cfg, 1, &pages_n)?;
                 let mut p_n = Placement {
                     slot: 1,
@@ -2342,6 +2397,10 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
                 let mut first_diff_detail: Option<String> = None;
                 let mut max_abs = 0.0f32;
                 let mut argmax_diffs = 0usize;
+                let mut all_finite = true;
+                let mut arm_cos_sum = 0.0f64;
+                let mut arm_min_cos = 1.0f64;
+                let mut arm_metrics = RowMetrics::default();
 
                 let steps = step_sequence(
                     &backend,
@@ -2352,6 +2411,9 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
                     &pool,
                     |rel_row, row| {
                         checked_rows += 1;
+                        if !row.iter().all(|v| v.is_finite()) {
+                            all_finite = false;
+                        }
                         for v in row {
                             arm_overall.update(v.to_le_bytes());
                         }
@@ -2364,8 +2426,17 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
                             if row_argmax(row) != n1_argmax[rel_row] {
                                 argmax_diffs += 1;
                             }
-                            if let Some(exact) = &n1_exact {
-                                let base = &exact[rel_row * vocab..(rel_row + 1) * vocab];
+                        }
+                        if let Some(exact) = &n1_exact {
+                            let base = &exact[rel_row * vocab..(rel_row + 1) * vocab];
+                            if !arm_bit_exact {
+                                let c = logit_cosine(row, base);
+                                arm_cos_sum += c;
+                                arm_min_cos = arm_min_cos.min(c);
+                                let pos = args.prefix_len + rel_row;
+                                arm_metrics.push(row, Some(base), tokens.get(pos + 1).copied())?;
+                            }
+                            if h != n1_row_hashes[rel_row] {
                                 for (col, (&a, &b)) in base.iter().zip(row).enumerate() {
                                     let diff = (a - b).abs();
                                     if diff > max_abs {
@@ -2438,31 +2509,105 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
                         format!(" graphs(keys={keys}/rank captures={captures} hits={hits} launches={launches})")
                     }
                 };
-                println!(
-                    "muse-glimmer-golden N=1 vs {route_name}(N={n}): logits {} (checked={checked_rows}/{compare_rows}, diff_rows={diff_rows}, argmax_diffs={argmax_diffs}, digest={arm_digest}) kv {}{graph_note}",
-                    if logits_exact { "byte-identical" } else { "DIFFERS" },
-                    match &kv_cmp {
-                        None => "skipped".to_owned(),
-                        Some(c) if c.mismatch.is_none() => format!(
-                            "byte-identical (full={}B sha={} swa={}B sha={} staging={}B)",
-                            c.full_bytes,
-                            &c.full_sha256[..12],
-                            c.sliding_bytes,
-                            &c.sliding_sha256[..12],
-                            c.staging_bytes,
-                        ),
-                        Some(c) => format!("DIFFERS ({})", c.mismatch.as_deref().unwrap_or("")),
-                    }
-                );
-                ensure!(
-                    logits_exact,
-                    "muse-glimmer-golden N=1 vs {route_name}(N={n}) logits mismatch: {diff_rows}/{checked_rows} checked rows differ (first={first_diff_rows:?}, max_abs={max_abs:.6e}, detail={first_diff_detail:?})"
-                );
-                if let Some(c) = &kv_cmp {
+                if arm_bit_exact {
+                    println!(
+                        "muse-glimmer-golden N=1 vs {route_name}(N={n}): logits {} (checked={checked_rows}/{compare_rows}, diff_rows={diff_rows}, argmax_diffs={argmax_diffs}, digest={arm_digest}) kv {}{graph_note}",
+                        if logits_exact { "byte-identical" } else { "DIFFERS" },
+                        match &kv_cmp {
+                            None => "skipped".to_owned(),
+                            Some(c) if c.mismatch.is_none() => format!(
+                                "byte-identical (full={}B sha={} swa={}B sha={} staging={}B)",
+                                c.full_bytes,
+                                &c.full_sha256[..12],
+                                c.sliding_bytes,
+                                &c.sliding_sha256[..12],
+                                c.staging_bytes,
+                            ),
+                            Some(c) => format!("DIFFERS ({})", c.mismatch.as_deref().unwrap_or("")),
+                        }
+                    );
                     ensure!(
-                        kv_exact,
-                        "muse-glimmer-golden N=1 vs {route_name}(N={n}) KV byte mismatch: {}",
-                        c.mismatch.as_deref().unwrap_or("unknown")
+                        logits_exact,
+                        "muse-glimmer-golden N=1 vs {route_name}(N={n}) logits mismatch: {diff_rows}/{checked_rows} checked rows differ (first={first_diff_rows:?}, max_abs={max_abs:.6e}, detail={first_diff_detail:?})"
+                    );
+                    if let Some(c) = &kv_cmp {
+                        ensure!(
+                            kv_exact,
+                            "muse-glimmer-golden N=1 vs {route_name}(N={n}) KV byte mismatch: {}",
+                            c.mismatch.as_deref().unwrap_or("unknown")
+                        );
+                    }
+                } else {
+                    ensure!(
+                        checked_rows > 0 && all_finite,
+                        "muse-glimmer-golden N=1 vs {route_name}(N={n}) BMS multi-page prefill produced non-finite or empty logits (checked={checked_rows}, finite={all_finite})"
+                    );
+                    // Layers 0..=first_full_layer have identical inputs when prefix_len == 0
+                    // and total_tokens <= 1024; verify `bms_seal_from` (launch rows) matches
+                    // `bms_seal` (staging) bit-for-bit on the first full-attention layer.
+                    if args.prefix_len == 0 && total_tokens <= PREFILL_ROUNDING_SPLIT_BOUNDARY {
+                        if let (Some(c), Some(fl)) = (&kv_cmp, first_full_layer) {
+                            ensure!(
+                                c.first_mismatch_layer.is_none_or(|l| l > fl),
+                                "muse-glimmer-golden N=1 vs {route_name}(N={n}) BMS seal mismatch at/before first full layer {fl}: {}",
+                                c.mismatch.as_deref().unwrap_or("unknown")
+                            );
+                        }
+                    }
+                    let stats = if n1_exact.is_some() && arm_metrics.rows > 0 {
+                        let r = arm_metrics.rows as f64;
+                        let scored = arm_metrics.scored;
+                        let st = PrefillRoundingStats {
+                            rows_lt_1024: 0,
+                            rows_lt_1024_diffs: 0,
+                            wide_lt_1024_diffs: 0,
+                            rows_ge_1024: arm_metrics.rows,
+                            rows_ge_1024_diffs: diff_rows,
+                            mean_cos: arm_cos_sum / r,
+                            min_cos: arm_min_cos,
+                            mean_kl: arm_metrics.kl / r,
+                            top1: arm_metrics.agree as f64 / r,
+                            mean_nll: if scored > 0 {
+                                arm_metrics.nll / scored as f64
+                            } else {
+                                0.0
+                            },
+                            decode_nll: if scored > 0 {
+                                arm_metrics.reference_nll / scored as f64
+                            } else {
+                                0.0
+                            },
+                            scored_rows: scored,
+                            max_abs,
+                        };
+                        check_prefill_rounding_stats(&st, 0, true, false)?;
+                        Some(st)
+                    } else {
+                        None
+                    };
+                    let seal_note = match (&kv_cmp, first_full_layer) {
+                        (Some(_), Some(fl))
+                            if args.prefix_len == 0
+                                && total_tokens <= PREFILL_ROUNDING_SPLIT_BOUNDARY =>
+                        {
+                            format!(" first_full_layer={fl}_kv_exact=true")
+                        }
+                        _ => String::new(),
+                    };
+                    let metrics_note = match stats {
+                        Some(st) => format!(
+                            " mean_cos={:.6} min_cos={:.6} mean_kl={:.6} top1={:.2}% nll={:.5} vs n1 {:.5} max_abs={max_abs:.4e}",
+                            st.mean_cos,
+                            st.min_cos,
+                            st.mean_kl,
+                            st.top1 * 100.0,
+                            st.mean_nll,
+                            st.decode_nll,
+                        ),
+                        None => String::new(),
+                    };
+                    println!(
+                        "muse-glimmer-golden N=1 vs {route_name}(N={n}): BMS multi-page prefill-before-seal verified (checked={checked_rows}/{compare_rows}, diff_rows={diff_rows}, argmax_diffs={argmax_diffs},{seal_note}{metrics_note}, digest={arm_digest})"
                     );
                 }
                 arms_summary.push(serde_json::json!({
@@ -2858,7 +3003,8 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
                 &restored.pages,
                 total_tokens,
             )?;
-            let expect_cold_exact = prefix_restore_expects_cold_exact(at, args.prefix_len);
+            let expect_cold_exact =
+                prefix_restore_expects_cold_exact(at, args.prefix_len, kv_layout.open_page.is_some());
             let end_kv_cold = if args.check_kv && expect_cold_exact {
                 Some(compare_kv_slots(
                     &kv_handles,
@@ -4317,11 +4463,14 @@ mod tests {
         }
 
         // Prefix restore cold-exact boundary matches 1,024-key split-KV split.
-        assert!(prefix_restore_expects_cold_exact(512, 0));
-        assert!(prefix_restore_expects_cold_exact(1024, 0));
-        assert!(!prefix_restore_expects_cold_exact(1025, 0));
-        assert!(!prefix_restore_expects_cold_exact(2112, 2040));
-        assert!(prefix_restore_expects_cold_exact(2112, 2112));
+        assert!(prefix_restore_expects_cold_exact(512, 0, false));
+        assert!(prefix_restore_expects_cold_exact(1024, 0, false));
+        assert!(!prefix_restore_expects_cold_exact(1025, 0, false));
+        assert!(!prefix_restore_expects_cold_exact(2112, 2040, false));
+        assert!(prefix_restore_expects_cold_exact(2112, 2112, false));
+        assert!(prefix_restore_expects_cold_exact(64, 0, true));
+        assert!(!prefix_restore_expects_cold_exact(65, 0, true));
+        assert!(prefix_restore_expects_cold_exact(128, 128, true));
         Ok(())
     }
 
@@ -4449,5 +4598,16 @@ mod tests {
         // BMS decode/graph always clamps at the 64-token page boundary.
         assert_eq!(golden_step_take(0, 192, 128, true, ExecMode::DecodeEager), 64);
         assert_eq!(golden_step_take(48, 144, 48, true, ExecMode::DecodeGraph), 16);
+
+        // Non-BMS arms always expect 0-bit exact match against N=1.
+        assert!(compare_arm_expects_bit_exact(false, ExecMode::Prefill, 192, 0, 192));
+        // BMS decode/graph and single-page prefill (<= 64, including mid-page clamped 48) are 0-bit exact.
+        for w in [1, 4, 16, 48, 64] {
+            assert!(compare_arm_expects_bit_exact(true, ExecMode::Prefill, w, 0, 192));
+            assert!(compare_arm_expects_bit_exact(true, ExecMode::DecodeEager, w, 0, 192));
+            assert!(compare_arm_expects_bit_exact(true, ExecMode::DecodeGraph, w, 0, 192));
+        }
+        // Multi-page BMS prefill seals earlier pages before attention (RFC #402 C4).
+        assert!(!compare_arm_expects_bit_exact(true, ExecMode::Prefill, 192, 0, 192));
     }
 }
