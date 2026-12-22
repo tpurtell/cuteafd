@@ -3,6 +3,7 @@
 import argparse
 import copy
 import hashlib
+import ipaddress
 import json
 from pathlib import Path
 import re
@@ -427,6 +428,29 @@ def _public_server(server):
     return cleaned
 
 
+def reject_local_endpoints(value):
+    """Catch deployment addresses outside known server fields. Never echo a match."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            reject_local_endpoints(key)
+            reject_local_endpoints(item)
+    elif isinstance(value, list):
+        for item in value:
+            reject_local_endpoints(item)
+    elif isinstance(value, str):
+        # Parse literals, including addresses in URLs and host:port lists. Leave
+        # arbitrary scored text alone; this check is only for published metadata.
+        candidates = re.findall(r'(?:[0-9]{1,3}\.){3}[0-9]{1,3}', value)
+        candidates.extend(re.findall(r'(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}', value))
+        for candidate in candidates:
+            try:
+                address = ipaddress.ip_address(candidate)
+            except ValueError:
+                continue
+            if not address.is_global:
+                raise ValueError('local network address in publication metadata')
+
+
 def public_panel(panel):
     public = copy.deepcopy(panel)
     # Keep immutable generation identity, not deployment arguments, git remotes, or local paths.
@@ -452,6 +476,7 @@ def public_panel(panel):
         'identity': 'tokens/roles/score geometry unchanged; deployment settings omitted',
     }
     validate_public_metadata(public)
+    reject_local_endpoints(public)
     return public
 
 
@@ -874,6 +899,7 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
     if root_lineage is not None:
         qualification.update(root_lineage, root_equivalence=root_certificate)
     validate_public_metadata(qualification)
+    reject_local_endpoints(qualification)
     (destination / 'qualification.json').write_bytes(canonical(qualification) + b'\n')
     snapshot = meta['snapshot_identity']
     manifest = dict(schema='cuteafd.fidelity.dataset/1', kind='reference-top1024-plus-tail', config=config,
@@ -901,6 +927,7 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
             "cross_family_incomparable_blocks":["A","D"]}
     manifest['reference_sha256'] = hashlib.sha256(canonical(manifest)).hexdigest()
     validate_public_metadata(manifest)
+    reject_local_endpoints(manifest)
     (destination / 'manifest.json').write_bytes(canonical(manifest) + b'\n')
     panel_description = ('Hosted own-model visible text: fixed prompts, local checkpoint-native reconstruction, '
                          'provider receipts, and real fixture tool execution; synthetic template/control and '
