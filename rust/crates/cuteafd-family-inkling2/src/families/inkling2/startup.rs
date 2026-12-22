@@ -165,7 +165,7 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
     let replay_cap = cuteafd_loader_inkling2::families::inkling2::execution::replay_capacity(options.decode_rows as usize);
     let fir_commit = if replay_cap == 64 { "fir_history_commit" } else { "fir_history_commit_m128" };
     let compact_programs = (0..gpus).map(|rank|
-        selected_weights.compact_programs(&manifest, rank, body_rows))
+        selected_weights.compact_programs(&manifest, rank, body_rows, options.decode_rows as usize))
         .collect::<Result<Vec<_>>>()?;
     let mut kernels = Vec::with_capacity(gpus);
     let runtime = RuntimeInventory::measure(library, &devices, InventoryPhase::PreWeight, |id| {
@@ -408,7 +408,7 @@ pub fn whole<'a>(library: &'a Arc<NativeLibrary>, programs: &'a Programs<'a>,
     let mut targets = targets.into_iter();
     let mut kernels = kernels.into_iter();
     let mut lead_kernels = kernels.next().context("Inkling lead kernels absent")?;
-    lead_kernels.bind_compact(programs, stream.clone(), layout, body_rows, decode_rows.min(64), inputs.target_fp8_scratch[0])?;
+    lead_kernels.bind_compact(programs, stream.clone(), layout, body_rows, decode_rows, inputs.target_fp8_scratch[0])?;
     if peer_stream.is_some() && !draft_weights.is_empty() && layout.stored_head().is_none() {
         let width = cuteafd_loader_io::shared::vocabulary::shard(cfg.vocab_size,128,0)?.len();
         lead_kernels.draft_head=Some(device.run(|| Ok(cuteafd_ffi::draft_projection::DraftProjections::load(programs,&[(cfg.hidden,width)],64)?))?);
@@ -429,7 +429,7 @@ pub fn whole<'a>(library: &'a Arc<NativeLibrary>, programs: &'a Programs<'a>,
             body_rows * cfg.hidden * 4, decode_rows * cfg.hidden * 4)?;
         let mut peer_kernels = kernels.next().context("Inkling peer kernels absent")?;
         peer_kernels.bind_compact(programs, peer_stream.clone(), &inputs.targets[1],
-            body_rows, decode_rows.min(64), inputs.target_fp8_scratch[1])?;
+            body_rows, decode_rows, inputs.target_fp8_scratch[1])?;
         if !draft_weights.is_empty() && inputs.targets[1].stored_head().is_none() {
             let width = cuteafd_loader_io::shared::vocabulary::shard(cfg.vocab_size,128,1)?.len();
             peer_kernels.draft_head=Some(peer_stream.device.run(|| Ok(cuteafd_ffi::draft_projection::DraftProjections::load(programs,&[(cfg.hidden,width)],64)?))?);

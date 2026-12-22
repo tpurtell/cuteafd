@@ -239,26 +239,28 @@ impl CoordinatorWeights {
         Ok(names)
     }
 
-    pub fn fp8_programs(&self, manifest: &serde_json::Value, rows: usize, head_rows: usize)
+    /// Name and scratch of every block-FP8 program: the body's decode stage (one K order to `decode_rows`) and its
+    /// wide stage for steps up to `rows`, and the head's 64-row stage (it runs in tiles of at most 64 rows).
+    pub fn fp8_programs(&self, manifest: &serde_json::Value, rows: usize, decode_rows: usize)
         -> Result<BTreeMap<String, usize>> {
-        use cuteafd_ffi::{draft_projection::ProjectionOutput, native_attention::validate_package_geometry};
+        use cuteafd_ffi::{draft_projection::ProjectionOutput::F32, native_attention::{validate_decode_package_geometry,
+            validate_package_geometry}};
         let mut programs = BTreeMap::new();
-        let mut seen = std::collections::BTreeSet::new();
         for p in self.fp8.values() {
-            let active = if p.stem == HEAD { head_rows.min(64) } else { rows };
-            for live in [active, active.min(64)] {
-                if seen.insert((p.shape, live)) {
-                    let (name, bytes) = validate_package_geometry(manifest, p.shape[1], p.shape[0], live, ProjectionOutput::F32)
-                        .with_context(|| format!("{}.weight: Inkling FP8 program missing or incompatible", p.stem))?;
-                    programs.insert(name, bytes);
-                }
+            let [n, k] = p.shape;
+            let context = || format!("{}.weight: Inkling FP8 program missing or incompatible", p.stem);
+            let head = p.stem == HEAD;
+            programs.extend([validate_decode_package_geometry(manifest, k, n, if head { 64 } else { decode_rows }, F32)
+                .with_context(context)?]);
+            if !head && rows > 64 {
+                programs.extend([validate_package_geometry(manifest, k, n, rows, F32).with_context(context)?]);
             }
         }
         Ok(programs)
     }
 
-    pub fn fp8_scratch(&self, manifest: &serde_json::Value, rows: usize, head_rows: usize) -> Result<usize> {
-        Ok(self.fp8_programs(manifest, rows, head_rows)?.into_values().max().unwrap_or(0))
+    pub fn fp8_scratch(&self, manifest: &serde_json::Value, rows: usize, decode_rows: usize) -> Result<usize> {
+        Ok(self.fp8_programs(manifest, rows, decode_rows)?.into_values().max().unwrap_or(0))
     }
 
     pub fn stored_head(&self) -> Option<usize> {

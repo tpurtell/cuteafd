@@ -699,7 +699,7 @@ pub(super) fn run(args:&mut GoldenArgs, oracle:Option<super::golden::BmsOracle>)
             "Inkling width expert geometry differs");
         let selected = SelectedWeights::new(&checkpoint, &cfg, ranks, AttentionPlacement::Heads, true)?;
         for rank in 0..ranks {
-            selected.compact_programs(&manifest, rank, args.prefill_rows.max(args.decode_rows as usize))?;
+            selected.compact_programs(&manifest, rank, args.prefill_rows.max(args.decode_rows as usize), args.decode_rows as usize)?;
         }
         if oracle.is_some() {
             let layout = args.kv_format.bms_layout().context("missing BMS format")?;

@@ -235,7 +235,7 @@ fn run(mut args: GoldenArgs, oracle: Option<BmsOracle>) -> Result<()> {
     } else { None };
     let manifest = serde_json::from_slice(&std::fs::read(&args.manifest)?)?;
     let mut compact_programs = target_layout.trellis_programs(&manifest, rows, rows)?;
-    let fp8_programs = target_layout.fp8_programs(&manifest, rows, rows)?;
+    let fp8_programs = target_layout.fp8_programs(&manifest, rows, rows.min(64))?;
     compact_programs.extend(fp8_programs.keys().cloned());
     let (free, total) = device.run(|| {
         let (loaded, _) = programs.load_matching(|name| compact_programs.contains(name))?;
@@ -254,7 +254,7 @@ fn run(mut args: GoldenArgs, oracle: Option<BmsOracle>) -> Result<()> {
     let kv_records = crate::shared::golden_kv::records(target, swa, vec![]);
     crate::shared::golden_kv::emit(&kv_records, cfg.unpadded_vocab_size)?;
     let weights = TargetWeights::load(device, &checkpoint, &target_layout)?;
-    kernels.bind_compact(&programs, Rc::clone(&stream), &target_layout, rows, rows, fp8_bytes)?;
+    kernels.bind_compact(&programs, Rc::clone(&stream), &target_layout, rows, rows.min(64), fp8_bytes)?;
     let head = Head::new(Rc::clone(&stream), &cfg, rows, target_layout.stored_head())?;
     let positions = (0..rows).flat_map(|n| (n as i64).to_le_bytes()).collect::<Vec<_>>();
     let rings = (0..rows).flat_map(|n| ((n%1088) as i64).to_le_bytes()).collect::<Vec<_>>();

@@ -350,7 +350,7 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
     let unit = cuteafd_loader_kimi_k3::families::kimi_k3::allocation::prefill_shape_with(rows, options.waves,
         options.prefill_rows)?.unit_rows as usize;
     let native_manifest = devices[0].run(|| super::device::native_manifest(programs))?;
-    let native_exports = core.native_programs(unit, RANKS, Some(&native_manifest))?;
+    let native_exports = core.native_programs(unit, decode_rows, RANKS, Some(&native_manifest))?;
     let native = devices.iter().map(|&device| NativePrograms::load_resolved_rows(device, full, programs, options.ffn_mode,
         formats, &core, unit, RANKS, &native_exports, decode_rows).map(Rc::new)).collect::<Result<Vec<_>>>()?;
     let native: [_; RANKS] = native.try_into().map_err(|_| anyhow::anyhow!("Kimi native physical rank inventory"))?;

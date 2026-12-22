@@ -466,6 +466,36 @@ mod bucket_census_tests {
         }
     }
 
+    /// Above 64 decode rows the body binds the one-order `m128` stage beside the wide prefill stage; the head keeps
+    /// its 64-row stage.
+    #[test]
+    fn wide_decode_binds_one_fp8_program_to_its_row_budget() {
+        let layout = |stem: &str, n: usize| (stem.to_string(), NativeLayout { stem: stem.into(), shape: [n, 4608],
+            fp8: true, rank: 0, ranks: 1, split: CoreSplit::Whole });
+        let mut target = bf16(1).remove(0);
+        target.fp8 = [layout("model.llm.layers.0.attn.wq_du", 6144), layout(HEAD, 201088)].into();
+        let program = |n: usize, stage: usize| {
+            let decode_rows = if stage == 128 { 128 } else { 64 };
+            json!({"name": format!("native_attention_n{n}_k4608_m{stage}_f32"), "capacity_rows": stage,
+                "pointers": [{"name": "x"}, {"name": "weight"}, {"name": "scales"}, {"name": "out"}, {"name": "scratch"}],
+                "scalars": [{"type": "int32"}], "scratch_bytes_at_capacity": {"scratch": 256 + stage},
+                "geometry": {"input_features": 4608, "output_features": n, "output_dtype": "torch.float32", "max_rows": stage,
+                    "decode_rows": decode_rows, "scale_block": 128, "storage": "row_major_e4m3",
+                    "reduction": format!("canonical_fp8_gemv{decode_rows}_w8a16")}})
+        };
+        let body = json!({"programs": [program(6144, 64), program(6144, 4096), program(201088, 64)]});
+        let mut full = body.clone();
+        full["programs"].as_array_mut().unwrap().push(program(6144, 128));
+        let names = |rows, decode_rows| target.fp8_programs(&full, rows, decode_rows).unwrap().into_keys().collect::<Vec<_>>();
+        let head = "native_attention_n201088_k4608_m64_f32";
+        let stage = |stage: usize| format!("native_attention_n6144_k4608_m{stage}_f32");
+        assert_eq!(names(64, 64), [head.to_string(), stage(64)]);
+        assert_eq!(names(2048, 64), [head.to_string(), stage(4096), stage(64)]);
+        assert_eq!(names(2048, 128), [head.to_string(), stage(128), stage(4096)]);
+        assert_eq!(target.fp8_scratch(&full, 2048, 128).unwrap(), 256 + 4096);
+        assert!(target.fp8_programs(&body, 2048, 65).is_err(), "the package lacks the m128 stage");
+    }
+
     /// The checkpoint's compact projections need their twins too, except the vocabulary head,
     /// which runs outside the sections; a twin whose route edge a bucket straddles does not count.
     #[test]

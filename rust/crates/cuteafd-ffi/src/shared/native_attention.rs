@@ -1,7 +1,7 @@
 //! Native attention projections over row-major E4M3 weights and exact F32 block-128 scales.
 //!
-//! BF16 activations stay BF16 at every row count: canonical GEMV through 64,
-//! W8A16 TMA above 64, never W8A8. Changing prefill to W8A8 changes the admitted
+//! BF16 activations stay BF16 at every row count: canonical GEMV through 64 rows (128 in the
+//! `m128` decode stage), W8A16 TMA above, never W8A8. Changing prefill to W8A8 changes the admitted
 //! HQA arithmetic. F32 output preserves unrotated TP2 partial accumulators.
 use crate::{CuteafdDeviceBuffer, draft_projection::{ProjectionOutput, ProjectionSchedule},
     programs::{Program, ProgramSpec, Programs, Scalar}};
@@ -361,6 +361,50 @@ pub fn validate_decode_package_geometry(manifest: &serde_json::Value, k: usize, 
     output: ProjectionOutput) -> Result<(String, usize)> {
     let stage = decode_capacity(rows)?;
     validate_package_geometry_at(manifest, k, n, stage, output, |spec| validate_decode_spec(spec, k, n, rows, output))
+}
+
+/// The projections of a coordinator that binds decode and prefill steps together. Up to 64 decode
+/// rows the wide program (`m64` or `m4096`) serves every step. A larger decode budget adds the `m128`
+/// stage for steps of up to 128 rows, so a row keeps one K order in every decode and verify batch.
+pub struct Fp8Steps<'a> {
+    wide: Fp8Projections<'a>,
+    decode: Option<Fp8Projections<'a>>,
+}
+
+impl<'a> Fp8Steps<'a> {
+    pub fn load(programs: &'a Programs<'a>, shapes: &[(usize, usize)], decode_rows: usize, max_rows: usize,
+        output: ProjectionOutput) -> Result<Self> {
+        let decode = if decode_capacity(decode_rows)? > 64 {
+            let mut decode = Fp8Projections::load_decode_base_only(programs, shapes, decode_rows, output)?;
+            decode.bind_live(programs); // absent twins are listed by `missing_live`
+            Some(decode)
+        } else { None };
+        Ok(Self { wide: Fp8Projections::load(programs, shapes, max_rows, output)?, decode })
+    }
+
+    fn at(&self, rows: usize) -> &Fp8Projections<'a> {
+        self.decode.as_ref().filter(|_| rows <= 128).unwrap_or(&self.wide)
+    }
+
+    /// The `*_live` names a bucketed decode graph needs but the package lacks.
+    pub fn missing_live(&self) -> Vec<String> {
+        self.decode.as_ref().unwrap_or(&self.wide).missing_live()
+    }
+
+    pub fn scratch_bytes(&self, k: usize, n: usize) -> Result<usize> {
+        let decode = self.decode.as_ref().map_or(Ok(0), |decode| decode.scratch_bytes(k, n))?;
+        Ok(self.wide.scratch_bytes(k, n)?.max(decode))
+    }
+
+    /// # Safety
+    /// As [`Fp8Projections::launch_live`]; a null `live_rows_ptr` launches the exact program.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_live(&self, x: *const c_void, weight: *const c_void, scales: *const c_void,
+        out: CuteafdDeviceBuffer, scratch: CuteafdDeviceBuffer, rows: usize, k: usize, n: usize,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        // SAFETY: forwarded caller contract.
+        unsafe { self.at(rows).launch_live(x, weight, scales, out, scratch, rows, k, n, live_rows_ptr, stream) }
+    }
 }
 
 #[cfg(test)]

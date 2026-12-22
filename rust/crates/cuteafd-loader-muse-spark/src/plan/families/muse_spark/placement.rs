@@ -121,7 +121,7 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
             manifest_path.map(|path| input.programs_manifest(path)).transpose()?
         };
         crate::families::muse_spark::weight_layout::projections_with_manifest(cfg, &model.core, gpus,
-            prefill.unit_rows as usize, manifest.as_deref())
+            prefill.unit_rows as usize, opts.decode_rows as usize, manifest.as_deref())
     })() {
         Ok(projections) => projections,
         Err(error) => {

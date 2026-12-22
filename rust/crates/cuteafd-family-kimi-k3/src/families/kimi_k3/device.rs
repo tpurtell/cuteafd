@@ -639,7 +639,7 @@ pub fn native_manifest(programs: &Programs<'_>) -> Result<cuteafd_loader_placeme
 pub fn resolve_native_programs(programs: &Programs<'_>,
     inventory: &cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory, rows: usize, ranks: usize)
     -> Result<cuteafd_loader_placement::placement::planner::native_attention::NativePrograms> {
-    inventory.native_programs(rows, ranks, Some(&native_manifest(programs)?))
+    inventory.native_programs(rows, 64, ranks, Some(&native_manifest(programs)?))
 }
 
 impl<'a> NativePrograms<'a> {
@@ -4027,14 +4027,14 @@ mod packing_inventory_tests {
     fn native_packing_uses_only_resolver_selected_names() -> Result<()> {
         use cuteafd_loader_kimi_k3::{families::kimi_k3::core::CoreInventory, families::kimi_k3::core::CoreSplit};
         use cuteafd_loader_placement::formats::native_attention::NativeProjection;
-        for fp8 in [false, true] { for ranks in [1, 2] { for rows in [64, 2752] {
+        for fp8 in [false, true] { for ranks in [1, 2] { for (rows, decode_rows) in [(64, 64), (2752, 64), (2752, 128)] {
             let core = CoreInventory { native: BTreeMap::from([
                 ("language_model.model.layers.0.self_attn.o_proj".into(),
                     NativeProjection { shape: [7168, 12288], fp8, split: CoreSplit::Input }),
                 ("language_model.model.layers.3.self_attn.q_b_proj".into(),
                     NativeProjection { shape: [18432, 1536], fp8, split: CoreSplit::Output }),
             ]), ..Default::default() };
-            let native = core.native_programs(rows, ranks, None)?;
+            let native = core.native_programs(rows, decode_rows, ranks, None)?;
             let catalogue = packing_inventory(None, &native.programs)?;
             let classified = classify_packing_inventory(native.programs.iter().map(String::as_str), &catalogue)?;
             assert_eq!(classified.len(), native.programs.len());
@@ -4045,9 +4045,11 @@ mod packing_inventory_tests {
             assert!(classify_packing_inventory(native.programs.iter().map(String::as_str)
                 .chain([unrelated]), &catalogue).is_err());
             if fp8 {
-                let unselected = core.native_programs(if rows == 64 { 2752 } else { 64 }, ranks, None)?;
+                let unselected = core.native_programs(if rows == 64 { 2752 } else { 64 }, 64, ranks, None)?;
                 assert!(unselected.programs.iter().all(|name| !catalogue.iter().any(|(selected, _)| selected == name)));
-                assert_eq!(native.programs.iter().filter(|name| name.ends_with("_f32")).count(), usize::from(ranks == 2));
+                let stages = if decode_rows > 64 { 2 } else { 1 };
+                assert_eq!(native.programs.iter().filter(|name| name.ends_with("_f32")).count(), stages * usize::from(ranks == 2));
+                assert_eq!(native.programs.iter().filter(|name| name.contains("_m128")).count(), 2 * (stages - 1));
             }
         } } }
         Ok(())
@@ -5612,12 +5614,6 @@ mod expert_usage_tests {
         assert!(!resolve_decode_graph_buckets("kimi_k3", DecodeGraphBuckets::Auto, true, buckets_128, k6_wide_cap, ok_wide)?);
         let err = resolve_decode_graph_buckets("kimi_k3", DecodeGraphBuckets::On, true, buckets_128, k6_wide_cap, ok_wide).unwrap_err();
         assert!(format!("{err:#}").contains("at most 128 rows"));
-
-        // Native FP8 GEMV64 -> W8A16 TMA crossover (64) aligns cleanly with the wide 128 ladder.
-        let native_fp8_thresholds = [
-            ProjectionThreshold { name: "kimi.native_fp8", skinny_rows: 64 },
-        ];
-        check_bucket_thresholds(buckets_128, &native_fp8_thresholds)?;
 
         // Kimi keeps router, latent_up, taps, lm_head, and drafters outside the bucketed graph.
         BucketedTailCapturePolicy::ExactRowOutsideGraph.validate("kimi_k3 tail", None)?;

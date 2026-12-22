@@ -103,7 +103,7 @@ fn dump_max_group_plan_from_installed_headers() -> Result<()> {
             prefix_bytes: Some(0), prefix_entries: 0, media_bytes: Some(0), device_sampling: true },
         cfg: &cfg, core: &core,
         projections: cuteafd_loader_muse_spark::families::muse_spark::weight_layout::projections_with_manifest(
-            &cfg, &core, GPUS, usize::try_from(prefill.unit_rows)?,
+            &cfg, &core, GPUS, usize::try_from(prefill.unit_rows)?, 64,
             Some(&cuteafd_loader_placement::placement::inventory::ProgramsManifest::from_manifest(&manifest)?))?,
         catalog: &catalog, manifest: &manifest, measured, headroom_bytes: cuteafd_loader_placement::placement::reserve::gpu("muse_spark"), spark_ranks: SPARKS,
         prefill, slots: SEQUENCES as u64, decode_rows: 64,

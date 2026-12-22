@@ -103,8 +103,6 @@ fn index_tail_layout(layers: usize, slots: usize) -> IndexTailLayout {
 pub const ROUTER_SPLITS: usize = 4;
 pub const DECODE_ROWS: usize = cuteafd_loader_qwen4::families::qwen4::VERIFY_ROWS;
 use cuteafd_loader_qwen4::{serving_capacity::qwen_graphs::QwenGraphShapeKey, serving_capacity::qwen_graphs::QWEN_MIN_PAGE_STRIDE};
-/// FP8 decode projection and head span capacity (matches fork `FP8_DECODE_ROWS`).
-const FP8_PROJECTION_SKINNY_ROWS: usize = 64;
 
 /// Selected-slot row width of the sparse attention (2048 + 3, padded to 64).
 pub const SPARSE_TOPK: usize = 2112;
@@ -1967,13 +1965,8 @@ fn resolve_qwen_buckets(family: &str, mode: crate::shared::decode_graph::DecodeG
             .map(|(rank, name)| format!("rank {rank} {name}")).collect();
         LiveDecodeRequirements::checked(Vec::new(), missing)
     }, |buckets| {
-        let fp8 = ProjectionThreshold { name: "Qwen FP8 projection", skinny_rows: FP8_PROJECTION_SKINNY_ROWS };
         let ple_kv = ProjectionThreshold { name: "ple.kv", skinny_rows: cuteafd_loader_qwen4::families::qwen4::PLE_SKINNY_ROWS };
-        if ple {
-            decode_graph::check_bucket_thresholds(buckets, &[fp8, ple_kv])
-        } else {
-            decode_graph::check_bucket_thresholds(buckets, &[fp8])
-        }
+        decode_graph::check_bucket_thresholds(buckets, if ple { &[ple_kv] } else { &[] })
     })
 }
 

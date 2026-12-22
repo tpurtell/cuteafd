@@ -1301,7 +1301,7 @@ fn installed_k31_fp8_compact_exports_cover_tp1_and_tp2() -> Result<()> {
     assert!(compact.projections.is_empty());
     assert!(compact.native.keys().all(|stem| !stem.contains(".indexer.") && !stem.contains(".mlp.")));
     for ranks in [1, 2] {
-        for unit in [64, 2752] { compact.native_programs(unit, ranks, Some(&programs))?; }
+        for unit in [64, 2752] { compact.native_programs(unit, 64, ranks, Some(&programs))?; }
         let globals = GlobalLayout::ranks_with_core(cfg, compact, ranks)?;
         let mode = if ranks == 1 { LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner } }
             else { LayerMode::HeadSplit };

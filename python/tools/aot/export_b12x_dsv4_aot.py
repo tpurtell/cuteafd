@@ -314,6 +314,10 @@ def mc_fp8_f32_shapes():
     return {(6144, 2048), (6144, 1024), (6144, 6144), (7168, 3072), (7168, 16896)}
 
 
+def muse_core_shapes():
+    return {(4096, 8192), (1024, 8192), (512, 8192), (2048, 8192), (8192, 2048)}
+
+
 def native_fp8_head_shapes():
     return {(202112, 8192), (154880, 6144), (128896, 4096), (163840, 7168)}
 
@@ -321,8 +325,7 @@ def native_fp8_head_shapes():
 def native_attention_programs():
     from functools import partial
     out = []
-    muse_core = {(4096, 8192), (1024, 8192), (512, 8192), (2048, 8192), (8192, 2048)}
-    for n, k in sorted(set().union(*native_attention_shapes().values(), *mc_fp8_core_shapes().values()) | muse_core):
+    for n, k in sorted(set().union(*native_attention_shapes().values(), *mc_fp8_core_shapes().values()) | muse_core_shapes()):
         for output in (("bf16", "f32") if (n, k) in native_attention_f32_shapes() | mc_fp8_f32_shapes() | {(8192, 2048)} else ("bf16",)):
             for rows in (64, 4096):
                 suffix = "_f32" if output == "f32" else ""
@@ -372,7 +375,7 @@ def native_attention_prefill_programs():
 
 
 def native_attention_wide_decode_programs():
-    """Canonical block-128 FP8 m128 decode projections for GLM 5.3 and Mistral Large 4.
+    """Canonical block-128 FP8 m128 decode projections for GLM 5.3, Mistral Large 4, Kimi K3 and Muse Spark.
 
     Appended after prefill programs so existing native_attention indices remain unchanged.
     Each m128 stem keeps the GEMV route across all 1..=128 rows (zero row-65 GEMV->TMA cliff).
@@ -381,14 +384,31 @@ def native_attention_wide_decode_programs():
     out = []
     shapes = (native_attention_shapes()["glm"] | mc_fp8_core_shapes()["glm"]
               | native_attention_shapes()["ml4"])
+    kimi_muse = (native_attention_shapes()["kimik3"] | mc_fp8_core_shapes()["kimik3"]
+                 | native_attention_shapes()["muse"] | muse_core_shapes()) - shapes
     f32_shapes = native_attention_f32_shapes() | mc_fp8_f32_shapes() | {(8192, 2048)}
-    for n, k in sorted(shapes):
+    for n, k in sorted(shapes) + sorted(kimi_muse):
         for output in (("bf16", "f32") if (n, k) in f32_shapes else ("bf16",)):
             suffix = "_f32" if output == "f32" else ""
             out.append((f"n{n}_k{k}_m128{suffix}", "attention_projection",
                         dict(max_rows=128, decode_rows=128),
                         partial(compile_native_attention_projection, n, k, 128, output)))
     return out
+
+
+def inkling_native_fp8_programs():
+    """Inkling 2 block-FP8 projections: FP32 target and BF16 drafter programs at 64 and 4096 rows, then the target
+    body's decode programs to 128 rows (the vocabulary head runs in tiles of at most 64)."""
+    from export_b12x_dense_trellis_k6_aot import INKLING_SHAPES, INKLING_TARGET_SHAPES
+    heads = (201088, 100608, 100480)
+    shapes = {(k, n, "f32") for _, k, n, _ in INKLING_TARGET_SHAPES}
+    shapes.update((k, n, "bf16") for _, k, n, _ in INKLING_SHAPES if n not in heads)
+    stages = [(k, n, output, rows, dict(max_rows=rows)) for k, n, output in sorted(shapes) for rows in (64, 4096)]
+    stages += [(k, n, output, 128, dict(max_rows=128, decode_rows=128)) for k, n, output in sorted(shapes)
+               if output == "f32" and n not in heads]
+    return [(f"n{n}_k{k}_m{rows}" + ("_f32" if output == "f32" else ""), "attention_projection", params,
+             functools.partial(compile_native_attention_projection, n, k, rows, output))
+            for k, n, output, rows, params in stages]
 
 
 def native_attention_bf16_shapes():
@@ -4213,7 +4233,7 @@ def build_worklist(args, props):
             ("glm", "glm2", "kimik3", "kimik31", "step5", "step52", "muse", "muse2", "ml4")):
         work += [("native_attention", *item) for item in native_attention_programs()]
         work += [("native_attention", *item) for item in native_attention_prefill_programs()]
-        if any(name in geometries for name in ("glm", "glm2", "ml4")):
+        if any(name in geometries for name in ("glm", "glm2", "kimik3", "kimik31", "muse", "muse2", "ml4")):
             work += [("native_attention", *item) for item in native_attention_wide_decode_programs()]
     if "minimax" in geometries:
         from export_b12x_exlr8_dense_aot import minimax_programs
@@ -4232,16 +4252,8 @@ def build_worklist(args, props):
         for parts in (1, 2):
             work += [("inkling2", *item) for item in inkling2_producer_programs(args.prefill_rows, parts)]
         work += [("inkling2", *item) for item in inkling2_load_programs()]
-        from export_b12x_dense_trellis_k6_aot import INKLING_SHAPES, INKLING_TARGET_SHAPES
         existing_fp8 = {suffix for family, suffix, *_ in work if family == "native_attention"}
-        fp8_shapes = {(k, n, "f32") for _, k, n, _ in INKLING_TARGET_SHAPES}
-        fp8_shapes.update((k, n, "bf16") for _, k, n, _ in INKLING_SHAPES if n not in (201088, 100608, 100480))
-        for k, n, precision in sorted(fp8_shapes):
-            for rows in (64, 4096):
-                suffix = f"n{n}_k{k}_m{rows}" + ("_f32" if precision == "f32" else "")
-                if suffix not in existing_fp8:
-                    work.append(("native_attention", suffix, "attention_projection", dict(max_rows=rows),
-                                 functools.partial(compile_native_attention_projection, n, k, rows, precision)))
+        work += [("native_attention", *item) for item in inkling_native_fp8_programs() if item[0] not in existing_fp8]
         work += [("inkling_draft", *item) for item in inkling_draft_programs()]
         for suffix, op, params, compile_ in inkling_fir_programs():
             family = "fir" if suffix.startswith("fir_history_commit") else "inkling2"
