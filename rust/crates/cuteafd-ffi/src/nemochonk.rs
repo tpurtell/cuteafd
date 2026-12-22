@@ -1861,7 +1861,8 @@ impl NemoChonkRouterDescriptor {
     }
 }
 
-/// Two BF16 projections of the same rows that run as one launch.
+/// Two BF16 projections of the same rows behind one program, for decode and for prefill up to its capacity of
+/// `PREFILL_ROWS`. Up to 128 rows it is one launch; for more it launches the two single kernels it contains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NemoChonkBf16Pair {
     pub input_features: usize,
@@ -5735,7 +5736,7 @@ impl<'a> NemoChonkBf16PairProjection<'a> {
             || g["output_dtypes"] != serde_json::json!(dtypes)
             || g["reduction"].as_str() != Some(pair.reduction())
             || g["x_tile_rows"].as_u64() != Some(pair.x_tile_rows() as u64)
-            // One kernel serves every decode and verify width.
+            // Where the joined kernel ends, not a row limit: one kernel serves every decode and verify width.
             || g["decode_rows"].as_u64() != Some(WIDE_DECODE_ROWS as u64)
             || !spec.scratch.is_empty()
         {
@@ -7535,7 +7536,7 @@ mod tests {
                 let row = pair.input_features * 2;
                 let at = |i: usize, bytes| Buffer { ptr: ((i + 1) << 32) as *mut c_void, bytes, device_id: 0, flags: 0 };
                 let w = [0, 1].map(|i| at(1 + i, pair.output_features[i] * row));
-                for rows in [1, 16, 17, 33, 63, 64, 128, 129] {
+                for rows in [1, 16, 17, 33, 63, 64, 128, 129, 4095, PREFILL_ROWS] {
                     let out = [0, 1].map(|i| at(3 + i, rows * pair.output_features[i] * pair.outputs[i].bytes()));
                     let accepts = |x_rows| NemoChonkBf16PairProjection::check_buffers(pair, rows, at(0, x_rows * row), w, out).is_ok();
                     let least = if pair.split_k || rows > 128 { rows } else { rows.div_ceil(32) * 32 };

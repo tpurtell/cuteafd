@@ -248,6 +248,13 @@ def test_nemochonk_covers_all_required_subsystems_capacities_and_exact_only_rule
     missing = required - names
     assert not missing, f"missing required programs: {sorted(missing)}"
 
+    # Prefill launches the pairs as well, and no single program could take over their wider batches.
+    for geometry in exporter.SUPPORTED_GEOMETRIES:
+        singles = exporter.bf16_projection_shapes(geometry)
+        for k, widths, outputs, _ in exporter.bf16_pairs(geometry):
+            assert by_name[f"nemochonk_{exporter.bf16_pair_suffix(k, widths, outputs)}"].max_rows == exporter.PREFILL_ROWS
+            assert not all((k, n, output) in singles for n, output in zip(widths, outputs)), (geometry, k, widths)
+
     # Exact-only invariants: never emit _live twins for prefill, gdp_commit, or lm_head.
     forbidden = {
         "nemochonk_nano_gdp_core_h24_m4096_live",

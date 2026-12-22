@@ -72,7 +72,8 @@ pub fn geometry(cfg: &NemoChonkConfig, ranks: usize) -> Result<NemoChonkGeometry
 
 /// The joined BF16 programs have fixed widths and write that many outputs a row, so the checkpoint's must be the same.
 fn check_pair_widths(cfg: &NemoChonkConfig, geom: NemoChonkGeometry, mtp: bool) -> Result<()> {
-    let gdp = [cfg.gdp.n_qk_heads, cfg.gdp.n_qk_heads * cfg.gdp.num_householder];
+    let beta = cfg.gdp.n_qk_heads.checked_mul(cfg.gdp.num_householder).context("NemoChonk GDP decay and beta widths overflow")?;
+    let gdp = [cfg.gdp.n_qk_heads, beta];
     let split = geom.gdp_scalar_pair().output_features.map(|n| n * geom.tp());
     let index = geom.index_pair().output_features;
     let mut widths = vec![
@@ -1289,8 +1290,10 @@ mod tests {
     fn checkpoint_widths_without_a_joined_program_are_refused() -> Result<()> {
         let args = Cli::try_parse_from(["nemochonk", "--host-cache-bytes", "0"])?.args;
         type Change = fn(&mut NemoChonkConfig);
-        let changes: [(&str, Change); 7] = [
+        let changes: [(&str, Change); 8] = [
             ("GDP decay and beta", |cfg| cfg.gdp.num_householder = 4),
+            // Unchecked, 24 or 40 heads would wrap to the beta width of three reflections.
+            ("widths overflow", |cfg| cfg.gdp.num_householder = (1 << 61) + 3),
             ("indexer key", |cfg| cfg.dsa.head_dim = 64),
             ("indexer key", |cfg| cfg.dsa.n_heads *= 2),
             ("router and latent", |cfg| cfg.moe.num_experts = 640),

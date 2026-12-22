@@ -1168,6 +1168,7 @@ def plan_programs(
                     bf16_pair_suffix(k, widths, outputs),
                     "bf16_pair",
                     {
+                        # Prefill runs this program too: 128 rows is where its joined kernel ends, not its row limit.
                         "max_rows": prefill_rows,
                         "input_features": k,
                         "output_features": list(widths),
