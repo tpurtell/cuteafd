@@ -42,7 +42,7 @@ pub(super) fn requests(package: &Path, tp: usize, rows: usize, policy: Policy) -
         owners,
         workspace: RtxWorkspace {
             rows,
-            policy,
+            policy: policy.into(),
             requests: [scratch, output],
         },
     })
@@ -112,7 +112,7 @@ pub(super) fn prepare(
             && layers.iter().all(|&i| i < placement.layers.len()),
         "FITQ RTX layer assignment differs from admission"
     );
-    let package = requests(package, tp, workspace.rows, workspace.policy)?;
+    let package = requests(package, tp, workspace.rows, workspace.policy.prefill)?;
     ensure!(
         workspace == package.workspace,
         "FITQ package workspace changed after admission"

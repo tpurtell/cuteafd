@@ -1,6 +1,7 @@
 pub mod checkpoint;
 pub mod exlr8;
 pub mod experts_core;
+pub mod fitq_decode;
 pub mod fitq_prefill;
 pub mod format;
 pub mod inputs;

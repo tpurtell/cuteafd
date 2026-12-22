@@ -180,20 +180,20 @@ pub fn exl3_routed_prefill(catalog: &crate::OfficialV41Catalog, manifest: Option
     catalog.routed_prefill(request, ships_a8)
 }
 
-/// The export manifest one routed capacity runs: `m<capacity>`, or its `m<capacity>-a8` prefill
-/// sibling under resolved int8 prefill. A missing or mislabeled
+/// The export manifest one routed capacity runs: `m<capacity>`, its `m<capacity>-a8` prefill sibling under
+/// resolved int8 prefill, or its `m<capacity>-a8-decode` sibling under int8 decode. A missing or mislabeled
 /// sibling fails closed; it never sizes (or runs) another precision.
 pub fn routed_capacity_manifest(root: &std::path::Path, codebook: cuteafd_loader_io::Exl3Codebook, capacity: u32,
-    fitq_prefill: crate::plan::fitq_prefill::Policy) -> Result<serde_json::Value> {
-    let a8 = fitq_prefill.routed_a8(capacity);
-    let path = root.join(fitq_prefill.routed_export(capacity)).join("v41_exl3.json");
+    programs: impl Into<crate::plan::fitq_decode::RoutedPrograms>) -> Result<serde_json::Value> {
+    let programs = programs.into();
+    let path = root.join(programs.export(capacity)).join("v41_exl3.json");
     let value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).with_context(|| format!(
         "read {}{}", path.display(),
-        if a8 { " (int8 prefill needs this export; EXL3_PREFILL=exact keeps A16)" } else { "" }))?)?;
+        if programs.a8_decode(capacity) { " (int8 decode needs this export; EXL3_DECODE=exact keeps A16)" }
+        else if programs.prefill.routed_a8(capacity) { " (int8 prefill needs this export; EXL3_PREFILL=exact keeps A16)" }
+        else { "" }))?)?;
     codebook.check_aot_manifest(&value)?;
-    let recorded = crate::plan::fitq_prefill::manifest_a8(&value).with_context(|| path.display().to_string())?;
-    ensure!(recorded == a8, "{} activations differ from routed prefill {fitq_prefill}", path.display());
-    crate::plan::fitq_prefill::check_a8_form(&value).with_context(|| path.display().to_string())?;
+    programs.check_export(capacity, &value).with_context(|| path.display().to_string())?;
     Ok(value)
 }
 

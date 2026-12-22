@@ -16,7 +16,8 @@ use cuteafd_loader_placement::{
     },
     plan::checkpoint::CheckpointView,
 };
-use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, serving_capacity::WeightArenaLayout};
+use cuteafd_loader_placement::{plan::{checkpoint::Checkpoint, fitq_prefill::{CorePrecision, Policy}},
+    serving_capacity::WeightArenaLayout};
 use std::collections::{BTreeMap, HashMap};
 
 /// Source descriptors for the native trellis and expert stagers. Exact norms,
@@ -291,7 +292,8 @@ impl MtpNative {
         if !self.fp8.is_empty() {
             return self.fp8_programs(&manifest, decode, prefill);
         }
-        let charges = bank.core_charges.with_fitq_mtp(self, decode, prefill, bank.resolved_prefill.core, sms, &manifest)?;
+        let charges = bank.core_charges.with_fitq_mtp(self, decode, prefill, CorePrecision {
+            fitq: bank.resolved_prefill.core, mul1: Policy::Exact, fitq_decode: topology.decode.core }, sms, &manifest)?;
         let extra = charges.programs.iter().filter(|name| !bank.dense_core_programs.contains(name))
             .cloned().collect();
         bank.core_charges = charges;

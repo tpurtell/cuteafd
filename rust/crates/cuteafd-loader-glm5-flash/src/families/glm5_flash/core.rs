@@ -288,7 +288,7 @@ impl CoreInventory {
 
 #[cfg(test)]
 mod tests {
-    const EXACT: cuteafd_loader_placement::plan::fitq_prefill::CorePrefill = cuteafd_loader_placement::plan::fitq_prefill::CorePrefill::EXACT;
+    const EXACT: cuteafd_loader_placement::plan::fitq_prefill::CorePrecision = cuteafd_loader_placement::plan::fitq_prefill::CorePrecision::EXACT;
     use super::*;
     use cuteafd_loader_io::SafetensorsTensorMetadata;
     use cuteafd_loader_placement::plan::checkpoint::CheckpointTensor;

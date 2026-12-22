@@ -436,7 +436,7 @@ pub(super) fn check_mc_compact_layout_for_quant(quant: &Quant) -> anyhow::Result
                 let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
                 let charges = crate::families::qwen4::core_admission::CoreCharges::from_package(&mc.geometry,
                     crate::families::qwen4::core_admission::SplitCore::Trellis(core), &vec![0; 40], 1, 64, 2048,
-                    None, cuteafd_loader_placement::plan::fitq_prefill::CorePrefill::EXACT, &[188, 188], &manifest)?;
+                    None, cuteafd_loader_placement::plan::fitq_prefill::CorePrecision::EXACT, &[188, 188], &manifest)?;
                 let expected = charges.ranks[0].requests()?.iter().map(|(_, bytes)| bytes).sum::<u64>();
                 let charged = layout.devices[0].items.iter().filter(|item| item.group == "compact core")
                     .map(|item| item.bytes).sum::<u64>();
@@ -697,7 +697,7 @@ fn check_mc_fp8_compact_layout(codebook: &'static str) -> anyhow::Result<()> {
         // Each rank's loaded-code forecast counts the native FP8 projections it loads beside
         // the selected stage programs (the daemon's pending code adds the same names).
         let shape = super::placement::build_shape(model.geometry(), opts.layout.as_ref().unwrap(), 0, 2048, 1);
-        let compact = CompactCore::read(&model, &kit_handle.manifest()?, cuteafd_loader_placement::plan::fitq_prefill::CorePrefill::EXACT,
+        let compact = CompactCore::read(&model, &kit_handle.manifest()?, cuteafd_loader_placement::plan::fitq_prefill::CorePrecision::EXACT,
             vec![188, 188], None)?.expect("fp8-compact split core");
         let names = compact.programs(model.geometry(), &shape)?;
         assert_eq!((compact.program_family(), names.len()), ("native_attention", 13));
@@ -714,7 +714,7 @@ fn check_mc_fp8_compact_layout(codebook: &'static str) -> anyhow::Result<()> {
         }
         let owners = if rtx == 1 { vec![0; 40] } else { (0..40).map(|layer| usize::from(layer >= 20)).collect() };
         let charges = CoreCharges::from_package(model.geometry(), SplitCore::Fp8(fp8), &owners, rtx, 64, 2048,
-            None, cuteafd_loader_placement::plan::fitq_prefill::CorePrefill::EXACT, &[188, 188], &installed)?;
+            None, cuteafd_loader_placement::plan::fitq_prefill::CorePrecision::EXACT, &[188, 188], &installed)?;
         assert!(charges.fp8() && charges.ranks.iter().all(|rank| rank.body.iter().all(|w| matches!(w, CoreWeight::Fp8(_)))));
         // Six BF16 shapes at m64 + m4096 and the F32 head at m64.
         assert_eq!(charges.programs.len(), 13, "{:?}", charges.programs);
@@ -770,7 +770,7 @@ fn mc_fp8_compact_wide_decode_binds_the_m128_gemv_stage() -> anyhow::Result<()> 
     let model = crate::placement::families::qwen4::moe_plan::Model::open_view(dir.path(), CoreView::Fp8Compact)?;
     let fp8 = model.fp8_core().unwrap();
     let charge = |programs: &serde_json::Value, decode| CoreCharges::from_package(model.geometry(),
-        SplitCore::Fp8(fp8), &vec![0; 40], 1, decode, 2048, Some(128), cuteafd_loader_placement::plan::fitq_prefill::CorePrefill::EXACT, &[188, 188],
+        SplitCore::Fp8(fp8), &vec![0; 40], 1, decode, 2048, Some(128), cuteafd_loader_placement::plan::fitq_prefill::CorePrecision::EXACT, &[188, 188],
         programs);
     let narrow = testing::qwen4_moe_fp8_programs(fp8, false);
     assert!(format!("{:#}", charge(&narrow, 128).unwrap_err()).contains("native FP8 decode"));
@@ -1263,7 +1263,7 @@ fn mc_compact_views_charge_zero_serving_blas_with_and_without_dflash2() -> anyho
                 Baseline, Budget, EmbeddingHome, Location, Phase, PhaseOrder,
             },
         },
-        plan::fitq_prefill::{CorePrefill, Request},
+        plan::fitq_prefill::{CorePrecision, Request},
     };
     use cuteafd_loader_plan::plan::{
         encoder::{EncoderKind, EncoderPlacement},
@@ -1363,7 +1363,7 @@ fn mc_compact_views_charge_zero_serving_blas_with_and_without_dflash2() -> anyho
             parsed_drafter.config().block,
             16,
         )?;
-        let compact = CompactCore::read(&model, &kit_handle.manifest()?, CorePrefill::EXACT, vec![188], Some(draft_rows))?;
+        let compact = CompactCore::read(&model, &kit_handle.manifest()?, CorePrecision::EXACT, vec![188], Some(draft_rows))?;
         let shape = Shape {
             embedding_home: EmbeddingHome::Device(0),
             rtx: 1,

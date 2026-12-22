@@ -460,7 +460,7 @@ fn admit_target<'a>(
             input.prefill_rows,
             input.decode_rows,
         ))?,
-        policy: rtx.policy,
+        policy: rtx.policy.into(),
         requests: rtx.requests.iter().try_fold(
             [0usize; 2],
             |mut totals, (name, bytes)| -> Result<_> {

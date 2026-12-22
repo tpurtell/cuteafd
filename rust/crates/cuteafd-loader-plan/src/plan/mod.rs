@@ -650,6 +650,8 @@ pub struct PlanOptions {
     pub fp8_prefill: fp8_prefill::Policy,
     /// `EXL3_PREFILL` of a plan without a `layout`, whose own `fitq_prefill` applies otherwise.
     pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
+    /// `EXL3_DECODE`, likewise.
+    pub fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request,
     /// None preserves each family's qualified decode-view default.
     pub decode_lanes: Option<u8>,
     /// None (`auto`) resolves to 64 verify rows per lane.
@@ -693,6 +695,7 @@ impl Default for PlanOptions {
             inventory_workspace_manifest: None,
             fp8_prefill: Default::default(),
             fitq_prefill: Default::default(),
+            fitq_decode: Default::default(),
             decode_lanes: None,
             decode_rows: None,
             draft_length: None,
@@ -716,7 +719,8 @@ impl Default for PlanOptions {
 impl PlanOptions {
     fn inventory_layout(&self) -> layout::LayoutOptions {
         #[allow(unused_mut)]
-        let mut layout = layout::LayoutOptions { fitq_prefill: self.fitq_prefill, ..Default::default() };
+        let mut layout = layout::LayoutOptions { fitq_prefill: self.fitq_prefill, fitq_decode: self.fitq_decode,
+            ..Default::default() };
         #[cfg(any(test, feature = "test-support"))]
         if let Some(memory) = self.inventory_host_memory { layout.host_memory = Some(memory); }
         #[cfg(any(test, feature = "test-support"))]
@@ -1221,6 +1225,12 @@ pub fn family_layout(model: &dyn FamilyModel, input: &PlanInput, report: &mut Pl
         report.refuse_placement(reason.clone(), "Leave EXL3_PREFILL at auto or set it to exact.");
         return Ok(cuteafd_core::memory_layout::MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![reason] });
     }
+    if let Err(error) = options.fitq_decode.check_checkpoint(&input.checkpoint().snapshot, family,
+        cuteafd_loader_placement::plan::fitq_prefill::declared_codebook(&input.checkpoint().config)) {
+        let reason = error.to_string();
+        report.refuse_placement(reason.clone(), "Leave EXL3_DECODE at exact.");
+        return Ok(cuteafd_core::memory_layout::MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![reason] });
+    }
     if options.mimo_prefix_entries == u64::MAX {
         options.mimo_prefix_entries = cuteafd_core::concurrency::prefix_entries(concurrency);
     }
@@ -1665,6 +1675,8 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
         let request = options.layout.as_ref().map_or(options.fitq_prefill, |l| l.fitq_prefill);
         request.check_checkpoint(&checkpoint.snapshot, family.id(),
             cuteafd_loader_placement::plan::fitq_prefill::declared_codebook(&checkpoint.config))?;
+        options.layout.as_ref().map_or(options.fitq_decode, |l| l.fitq_decode).check_checkpoint(&checkpoint.snapshot,
+            family.id(), cuteafd_loader_placement::plan::fitq_prefill::declared_codebook(&checkpoint.config))?;
         let mut resolved = options.clone();
         if let Some(layout) = &mut resolved.layout {
             layout.decode_lanes = report.decode_lanes;

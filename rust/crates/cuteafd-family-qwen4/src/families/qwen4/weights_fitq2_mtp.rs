@@ -11,7 +11,7 @@ use cuteafd_core::ExpertGeometry;
 use cuteafd_loader_placement::shared::dense_read::{MountLoad, ReadBatch, STEP_BYTES};
 use cuteafd_loader_placement::{
     formats::fitq2::{RtxWorkspace, rank_arena_layout},
-    plan::{checkpoint::CheckpointView, fitq_prefill::Policy},
+    plan::{checkpoint::CheckpointView, fitq_decode::RoutedPrograms, fitq_prefill::Policy},
 };
 use cuteafd_loader_qwen4::families::qwen4::fitq2::MtpNative;
 use cuteafd_loader_qwen4::families::qwen4::fitq2::{package_name, package_root_beside};
@@ -62,6 +62,7 @@ impl<'a> DraftExecution<'a> {
         plan: &'a MtpNative,
         manifest: &Path,
         rows: usize,
+        decode: cuteafd_loader_placement::plan::fitq_decode::Request,
     ) -> Result<Self> {
         ensure!(
             view.snapshot() == plan.checkpoint().snapshot,
@@ -69,7 +70,8 @@ impl<'a> DraftExecution<'a> {
         );
         let package =
             package_root_beside(manifest, &package_name(&plan.routed_pair))?.join("rtx-tp1");
-        let policy = Policy::Exact;
+        decode.check_tiers(&plan.routed_pair)?;
+        let policy = RoutedPrograms { prefill: Policy::Exact, decode: decode.routed };
         let requests = fitq2_rtx_workspace_requests(
             ExpertGeometry::QWEN4_MOE,
             &package,
@@ -469,7 +471,7 @@ mod tests {
             device.run(|| library.copy_d2h_quiescent(&mut bytes, a.buffer))?;
             Ok(bytes)
         };
-        let draft = DraftExecution::plan(&view, &bf16, &manifest, 2048)?
+        let draft = DraftExecution::plan(&view, &bf16, &manifest, 2048, Default::default())?
             .mount(device, std::ptr::null_mut())?;
         assert_eq!(draft.experts.layers(), &[cfg.layers]);
         let w = draft.weights;
@@ -482,7 +484,7 @@ mod tests {
         assert_eq!(read(hidden_fc)?, source);
         let norm = read(&w.norm_hidden)?;
         drop(w);
-        let execution = DraftExecution::plan(&view, &fp8, &manifest, 2048)?;
+        let execution = DraftExecution::plan(&view, &fp8, &manifest, 2048, Default::default())?;
         crate::families::qwen4::fitq2_startup::tests::check_draft_admission(&view, &fp8)?;
         let draft = execution.mount(device, std::ptr::null_mut())?;
         assert_eq!(draft.experts.layers(), &[cfg.layers]);
@@ -593,12 +595,12 @@ mod tests {
             assert_eq!(owner.id, layout.id());
             assert_eq!(owner.bytes, layout.bytes() as u64);
         }
-        let execution = DraftExecution::plan(&view, &plan, &manifest, 2048)?;
+        let execution = DraftExecution::plan(&view, &plan, &manifest, 2048, Default::default())?;
         let placement = execution.placement(&cfg, &view, 2048)?;
         assert_eq!(placement.layers, [cfg.layers]);
         assert_eq!(placement.arena_bytes, plan.expert_arena().bytes() as u64);
         assert!(execution.placement(&cfg, &view, 4096).is_err());
-        assert_eq!(execution.workspace().policy, Policy::Exact);
+        assert_eq!(execution.workspace().policy, Policy::Exact.into());
         assert!(execution.workspace().requests.iter().all(|&n| n > 0));
         // The core fits alone, but the separately rounded expert owner does not.
         fixture.configure_memory(&library, 0, plan.arena().bytes() + (2 << 20))?;

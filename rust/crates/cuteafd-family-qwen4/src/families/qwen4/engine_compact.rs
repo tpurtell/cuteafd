@@ -34,7 +34,7 @@ use cuteafd_ffi::{dense_trellis::{DispatchStep, InputStep, TrellisDType}, draft_
 use cuteafd_loader_qwen4::{families::qwen4::core_admission::fp8_scratch, families::qwen4::core_admission::CoreCharges, families::qwen4::core_admission::CoreStageLayout, families::qwen4::core_admission::CoreWeight};
 use crate::shared::dense_trellis::mul1_prefill::{self, Mul1Prefill, Mul1PrefillScratch};
 use cuteafd_loader_placement::formats::mul1_prefill::{Dense, OwnerLayout, Output, Precision};
-use cuteafd_loader_placement::plan::fitq_prefill::CorePrefill;
+use cuteafd_loader_placement::plan::fitq_prefill::{CorePrecision, Policy};
 use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
 use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
 use std::collections::BTreeMap;
@@ -180,7 +180,7 @@ impl<'a> Qwen4Engine<'a> {
     /// programs charged as each rank's pending code), then each rank's projections and exactly
     /// the admitted scratch and stage planes. A fused-core engine requires `charges` to be `None`.
     pub fn bind_compact_core(&mut self, charges: Option<CoreCharges>, programs: &[String],
-        draft_programs: &[String], prefill: CorePrefill) -> Result<()> {
+        draft_programs: &[String], prefill: CorePrecision) -> Result<()> {
         ensure!(self.compact.is_none(), "Qwen4 MoE compact core bound twice");
         let compact = self.weights.layers.iter().any(Qwen4Layer::compact);
         ensure!(compact == charges.is_some() && compact == self.weights.head.split()
@@ -262,7 +262,7 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     fn compact_rank(&self, rank: usize, device: Device<'a>, programs: &'a Programs<'a>, layers: &[&Qwen4Layer<'a>],
-        charges: &CoreCharges, prefill: CorePrefill) -> Result<Rank<'a>> {
+        charges: &CoreCharges, prefill: CorePrecision) -> Result<Rank<'a>> {
         let fitq_prefill = prefill.fitq;
         let admitted = &charges.ranks[rank];
         if charges.fp8() {
@@ -281,6 +281,10 @@ impl<'a> Qwen4Engine<'a> {
             if fitq_prefill.dense() && weights.codebook.is_fitq() {
                 projection.program.bind_a8(programs)
                     .with_context(|| format!("int8 prefill for {k:?}; EXL3_PREFILL=exact keeps A16 prefill"))?;
+            }
+            if prefill.fitq_decode == Policy::Int8 && weights.codebook.is_fitq() {
+                projection.program.bind_a8_decode(programs, sizing.decode_rows)
+                    .with_context(|| format!("int8 decode for {k:?}; EXL3_DECODE=exact keeps 16-bit decode"))?;
             }
             projections.insert(k, projection);
         }
@@ -303,8 +307,9 @@ impl<'a> Qwen4Engine<'a> {
             let mut actual: Option<ProjectionScratchLayout> = None;
             for (&(k, n, book, bits), projection) in projections.iter().filter(|_| chain) {
                 let program = &projection.program;
-                // The prefill slot carries the bound A8 programs' scratch (decode never runs them).
-                let next = match program.a8_scratch_bytes().filter(|_| index == 1) {
+                // Each slot carries the scratch of its own phase's INT8 programs.
+                let int8 = if index == 0 { program.a8_decode_scratch_bytes() } else { program.a8_scratch_bytes() };
+                let next = match int8 {
                     Some(bytes) => ProjectionScratchLayout::new_with_fused(k, n, rows, program.has_fused())?.with_a8(bytes)?,
                     None => ProjectionScratchLayout::for_exact_core(k, n, rows, program.has_fused(), book, bits)?,
                 };
@@ -841,6 +846,8 @@ mod tests {
         assert!(linear.contains("live_rows_ptr.get().is_null()"), "compact projections refuse live graphs");
         let rank = source.split("fn compact_rank(").nth(1).unwrap().split("fn compact_core(").next().unwrap();
         assert!(rank.contains("fitq_prefill.dense() && weights.codebook.is_fitq()"));
+        assert!(rank.contains("prefill.fitq_decode == Policy::Int8 && weights.codebook.is_fitq()")
+            && rank.contains("bind_a8_decode(programs, sizing.decode_rows)"), "INT8 decode covers the whole decode slot");
         assert!(rank.contains("admitted.projections[index].chain() == actual.as_ref()"),
             "every chain slot is the admitted extent before it allocates");
         let mul1 = source.split("fn compact_mul1<").nth(1).unwrap().split("fn compact_slot_alloc(").next().unwrap();
@@ -856,7 +863,7 @@ mod tests {
             native_attention::validate_package_geometry,
         };
         use cuteafd_loader_qwen4::{families::qwen4::core_admission::fp8_scratch, families::qwen4::core_admission::CoreCharges, families::qwen4::core_admission::CoreStageLayout, families::qwen4::core_admission::SlotScratch, families::qwen4::core_admission::SplitCore, families::qwen4::Qwen4Config};
-        use cuteafd_loader_placement::plan::fitq_prefill::CorePrefill;
+        use cuteafd_loader_placement::plan::fitq_prefill::{CorePrecision, Policy};
         use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
         use cuteafd_loader_placement::{formats::trellis_core::CoreProjection, formats::trellis_core::CoreSplit, formats::trellis_core::ProjectionScratchLayout};
         use cuteafd_loader_placement::{plan::testing::qwen4_moe_compact_programs, plan::testing::qwen4_moe_fp8_programs};
@@ -904,7 +911,7 @@ mod tests {
             64,
             2752,
             None,
-            CorePrefill::EXACT,
+            CorePrecision::EXACT,
             &[188],
             &trellis_manifest,
         )?;
@@ -943,7 +950,7 @@ mod tests {
             64,
             2752,
             None,
-            CorePrefill::EXACT,
+            CorePrecision::EXACT,
             &[188],
             &fp8_manifest,
         )?;

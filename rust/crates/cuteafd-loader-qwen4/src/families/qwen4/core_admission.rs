@@ -11,7 +11,7 @@ use cuteafd_loader_io::{formats::dense_trellis::TrellisSide, formats::exl3_stora
 use cuteafd_loader_placement::{formats::trellis_core::CoreProjection, formats::trellis_core::CoreWeightLayout, formats::trellis_core::ProjectionScratchLayout};
 use cuteafd_loader_placement::formats::native_attention::NativeLayout;
 use cuteafd_loader_placement::formats::mul1_prefill::{self, Dense, OwnerLayout, Output, Precision};
-use cuteafd_loader_placement::plan::fitq_prefill::{CorePrefill, Policy};
+use cuteafd_loader_placement::plan::fitq_prefill::{CorePrecision, Policy};
 use cuteafd_ffi::draft_projection::ProjectionOutput;
 use anyhow::{ensure, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -201,7 +201,7 @@ impl CoreCharges {
     /// body on a GPU of each SM count in `sms` (the routes depend on it), so that the owner of any rank binds from them.
     #[allow(clippy::too_many_arguments)]
     pub fn loaded_programs(cfg: &Qwen4Config, core: SplitCore<'_>, decode_rows: usize, prefill_rows: usize,
-        draft_rows: Option<usize>, prefill: CorePrefill, sms: &[usize], manifest: &serde_json::Value) -> Result<Vec<String>> {
+        draft_rows: Option<usize>, prefill: CorePrecision, sms: &[usize], manifest: &serde_json::Value) -> Result<Vec<String>> {
         ensure!(!sms.is_empty(), "Qwen4 MoE split core needs each rank's SM count");
         let mut programs = Vec::new();
         for &gpu in sms {
@@ -216,12 +216,12 @@ impl CoreCharges {
     /// `core` is the view's split keep-list (`super::core::compact_projections` or
     /// `super::core::fp8_projections`), `owners` the whole-layer owner of each loaded target
     /// layer. Decode slots hold `decode_rows`, prefill slots `prefill_rows`; `draft_rows` is
-    /// the external drafter's head capacity. `prefill` says what the FITQ and the MUL1 dense cores prefill with, and
+    /// the external drafter's head capacity. `prefill` says what the FITQ and the MUL1 dense cores run, and
     /// `sms` holds each rank's GPU SM count (the MUL1 prefill routes depend on it).
     #[allow(clippy::too_many_arguments)]
     pub fn from_package(cfg: &Qwen4Config, core: SplitCore<'_>, owners: &[usize],
         ranks: usize, decode_rows: usize, prefill_rows: usize, draft_rows: Option<usize>,
-        prefill: CorePrefill, sms: &[usize], manifest: &serde_json::Value) -> Result<Self> {
+        prefill: CorePrecision, sms: &[usize], manifest: &serde_json::Value) -> Result<Self> {
         ensure!(sms.len() >= ranks && sms[..ranks].iter().all(|&sms| sms > 0), "Qwen4 MoE split core needs each rank's SM count");
         ensure!(matches!(ranks, 1 | 2) && !owners.is_empty() && owners.len() <= cfg.layers
             && owners.iter().all(|&rank| rank < ranks) && (0..ranks).all(|rank| owners.contains(&rank))
@@ -252,7 +252,7 @@ impl CoreCharges {
     /// The whole draft shares the entry rank's two projection slots. Resolve the union
     /// before sizing them, including any prefill A8 programs needed by the feedback FCs.
     pub(super) fn with_fitq_mtp(&self, plan: &super::fitq2::MtpNative,
-        decode_rows: usize, prefill_rows: usize, fitq: Policy, sms: &[usize], manifest: &serde_json::Value) -> Result<Self> {
+        decode_rows: usize, prefill_rows: usize, precision: CorePrecision, sms: &[usize], manifest: &serde_json::Value) -> Result<Self> {
         let trellis = |weight: &CoreWeight| match weight {
             CoreWeight::Trellis(w) => Ok(w.clone()),
             CoreWeight::Fp8(_) => anyhow::bail!("FITQ MTP requires a trellis target"),
@@ -263,13 +263,13 @@ impl CoreCharges {
             .collect::<Result<Vec<_>>>()?;
         bodies[0].extend(plan.dense().iter().map(|p| p.core_weight_layout()));
         Self::trellis_charges(plan.geometry(), bodies, self.head.as_ref().map(trellis).transpose()?,
-            decode_rows, prefill_rows, None, CorePrefill { fitq, mul1: Policy::Exact }, sms, manifest)
+            decode_rows, prefill_rows, None, precision, sms, manifest)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn trellis_charges(cfg: &Qwen4Config, bodies: Vec<Vec<CoreWeightLayout>>, head: Option<CoreWeightLayout>,
         decode_rows: usize, prefill_rows: usize, draft_rows: Option<usize>,
-        prefill: CorePrefill, sms: &[usize], manifest: &serde_json::Value) -> Result<Self> {
+        prefill: CorePrecision, sms: &[usize], manifest: &serde_json::Value) -> Result<Self> {
         let fitq_prefill = prefill.fitq;
         let body_rows = prefill_rows.max(decode_rows);
         // The target head runs prefill logits in spans of `head_rows` (compact_logits): a prefill-wide
@@ -277,7 +277,7 @@ impl CoreCharges {
         let head_rows = decode_rows.max(draft_rows.unwrap_or(1));
         let mut programs = BTreeSet::new();
         let mut fused = BTreeSet::new();
-        let mut a8 = BTreeMap::new();
+        let (mut a8, mut a8_decode) = (BTreeMap::new(), BTreeMap::new());
         let mut mul1_fused_head = false;
         for (weight, is_head) in bodies.iter().flatten().map(|w| (w, false)).chain(head.iter().map(|w| (w, true))) {
             cuteafd_ffi::dense_trellis::validate_fitq_srow(manifest, weight.codebook.row_scale_bytes(1))?;
@@ -313,6 +313,15 @@ impl CoreCharges {
                 a8.insert((k, n, weight.width(), book), bundle.scratch);
                 programs.extend(bundle.programs);
             }
+            // FITQ INT8 decode, likewise: the decode slot's core (the head decodes at 16 bits).
+            if prefill.fitq_decode == Policy::Int8 && !is_head && weight.codebook.is_fitq() {
+                let bundle = cuteafd_ffi::dense_trellis::validate_package_a8_decode(manifest, k, n, 1, weight.width(),
+                    book, decode_rows)?.with_context(|| format!("int8 decode: the package has no FITQ INT8 decode \
+                        program for {} ({book} K{k} N{n}); use placement inputs exported with --fitq-a8-decode or set \
+                        EXL3_DECODE=exact", weight.stem))?;
+                a8_decode.insert((k, n, weight.width(), book), bundle.scratch);
+                programs.extend(bundle.programs);
+            }
         }
         let has_fused = |w: &CoreWeightLayout, is_head: bool|
             fused.contains(&(w.shape[1], w.shape[0], w.width(), w.codebook.native_name(w.bits), is_head));
@@ -320,9 +329,10 @@ impl CoreCharges {
             let mut result: Option<ProjectionScratchLayout> = None;
             for w in body {
                 let book = w.codebook.native_name(w.bits);
-                // The A8 scratch serves prefill only; where the A8 program replaces the exact
-                // core, prefill never runs that core.
-                let layout = match a8.get(&(w.shape[1], w.shape[0], w.width(), book)).filter(|_| prefill) {
+                // Each phase has its own INT8 scratch; where an INT8 program replaces the exact
+                // core, that phase never runs that core.
+                let int8 = if prefill { &a8 } else { &a8_decode };
+                let layout = match int8.get(&(w.shape[1], w.shape[0], w.width(), book)) {
                     Some(&bytes) => ProjectionScratchLayout::new_with_fused(w.shape[1], w.shape[0], rows,
                         has_fused(w, false))?.with_a8(bytes)?,
                     None => ProjectionScratchLayout::for_exact_core(w.shape[1], w.shape[0], rows,
@@ -625,9 +635,9 @@ mod tests {
             let fused_m = build_manifest(bits, "mul1", true);
             for (decode_rows, min_saving_mib) in [(64usize, 181.8), (128, 363.7)] {
                 let before = CoreCharges::from_package(&cfg, SplitCore::Trellis(&core), &owners, 1,
-                    decode_rows, 2048, Some(decode_rows), CorePrefill::EXACT, &[188], &legacy_m)?;
+                    decode_rows, 2048, Some(decode_rows), CorePrecision::EXACT, &[188], &legacy_m)?;
                 let after = CoreCharges::from_package(&cfg, SplitCore::Trellis(&core), &owners, 1,
-                    decode_rows, 2048, Some(decode_rows), CorePrefill::EXACT, &[188], &fused_m)?;
+                    decode_rows, 2048, Some(decode_rows), CorePrecision::EXACT, &[188], &fused_m)?;
                 assert!(after.ranks[0].target_head.as_ref().unwrap().is_mul1_fused());
                 assert!(after.draft_head.as_ref().unwrap().is_mul1_fused());
                 assert!(after.programs.contains(&mul1_decode_full_name(k, n, bits, 1, Mul1Output::F32)));
@@ -649,13 +659,13 @@ mod tests {
             // MCG head stays strictly on the legacy path even when mul1_programs is present.
             let mcg_core = build_core(bits, Exl3Codebook::Mcg);
             let mcg_m = build_manifest(bits, "mcg", true);
-            let mcg = CoreCharges::from_package(&cfg, SplitCore::Trellis(&mcg_core), &owners, 1, 64, 2048, None, CorePrefill::EXACT, &[188], &mcg_m)?;
+            let mcg = CoreCharges::from_package(&cfg, SplitCore::Trellis(&mcg_core), &owners, 1, 64, 2048, None, CorePrecision::EXACT, &[188], &mcg_m)?;
             assert!(!mcg.ranks[0].target_head.as_ref().unwrap().is_mul1_fused());
 
             // Drifted mul1_programs entry fails closed.
             let mut bad = fused_m.clone();
             bad["programs"].as_array_mut().unwrap().last_mut().unwrap()["scratch_bytes_at_capacity"]["x_rot"] = json!(0);
-            assert!(CoreCharges::from_package(&cfg, SplitCore::Trellis(&core), &owners, 1, 64, 2048, None, CorePrefill::EXACT, &[188], &bad).is_err());
+            assert!(CoreCharges::from_package(&cfg, SplitCore::Trellis(&core), &owners, 1, 64, 2048, None, CorePrecision::EXACT, &[188], &bad).is_err());
         }
         Ok(())
     }

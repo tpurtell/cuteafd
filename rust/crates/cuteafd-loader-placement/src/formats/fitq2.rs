@@ -34,7 +34,7 @@ use std::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RtxWorkspace {
     pub rows: usize,
-    pub policy: crate::plan::fitq_prefill::Policy,
+    pub policy: crate::plan::fitq_decode::RoutedPrograms,
     pub requests: [usize; 2],
 }
 

@@ -248,7 +248,8 @@ impl Exl3ReductionPlan {
                 meta.get("activation").and_then(|v| v.as_str()).unwrap_or("silu").into(),
                 meta.get("fc2_dtype").and_then(|v| v.as_str()).unwrap_or("fp16").into(),
                 meta.get("descriptor_rows").and_then(|v| v.as_u64()).unwrap_or(3).into()];
-            for key in ["direct", "warp_specialized", "fused_input_rotation", "token_major_rotation", "mul1_routed_decode"] {
+            for key in ["direct", "warp_specialized", "fused_input_rotation", "token_major_rotation", "mul1_routed_decode",
+                "a8_decode"] {
                 result.push(meta[key].as_bool().unwrap_or(false).into());
             }
             for key in ["bits", "fitq_srow_bytes", "swiglu_limit", "output_dtype",
@@ -367,6 +368,10 @@ struct Manifest {
     /// The scratch contract of a FITQ A8 program.
     #[serde(default)]
     fitq_ws_a8: Option<super::fitq_ws_a8::Contract>,
+    /// A FITQ 2.0 pair's routed INT8 decode program (`fitq_decode`, #1057): the 16-bit decode's buffers, FC2 rows
+    /// and separate top-k sum around INT8 products.
+    #[serde(default)]
+    a8_decode: bool,
     /// Present when the core's FC2 finalizes the exact top-k sum into the output
     /// (SM121 FITQ WS A16 arrive-finalize, SparkInfer #647): the export ships no sum.
     #[serde(default)]
@@ -657,14 +662,31 @@ impl Manifest {
         Ok(Some(SlotContract { class, tile_order: record.tile_order }))
     }
 
+    /// A routed INT8 decode export is of the one form the engine runs, so that it binds, sizes and replies like its
+    /// 16-bit sibling.
+    fn check_a8_decode(&self) -> Result<()> {
+        if !self.a8_decode { return Ok(()); }
+        ensure!(cuteafd_loader_placement::plan::fitq_decode::manifest_a8_decode(&serde_json::json!({
+            "a8_decode": true, "activations": self.activations, "codebook": self.codebook, "capacity": self.capacity,
+            "decode_capacity": self.decode_capacity, "direct": self.direct, "fitq_srow_bytes": self.fitq_srow_bytes,
+            "bits": self.bits, "warp_specialized": self.warp_specialized, "row_addresses": self.row_addresses}))?
+            && self.fitq_ws_a8.is_none() && self.fitq_ws_a16_fused_sum.is_none() && self.fitq2_slots.is_none()
+            && self.route_block == 8 && !self.wire_input()? && self.descriptor_rows.is_none_or(|rows| rows == 3),
+            "an EXL3 int8 decode export carries another program's contract");
+        let labels = self.objects.iter().map(|object| object.label.as_str()).collect::<Vec<_>>();
+        ensure!(labels == ["v41_exl3_core", "v41_exl3_sum"],
+            "an EXL3 int8 decode export ships its core and a separate top-k sum, got {labels:?}");
+        Ok(())
+    }
+
     /// The FITQ WS A8 scratch contract of a FITQ `a8` export, validated against its
     /// own buffers; `None` for A16, for MUL1's A8 ([`Self::check_mul1_a8`]) and for the
-    /// routed INT8 decode of a slot-class binary ([`Self::slots`]).
+    /// routed INT8 decode of a pair ([`Self::check_a8_decode`]) or a slot-class binary ([`Self::slots`]).
     fn fitq_ws_a8(&self) -> Result<Option<&super::fitq_ws_a8::Contract>> {
         match (self.activations.as_deref(), &self.fitq_ws_a8) {
             (None | Some("a16"), None) => Ok(None),
             (Some("a8"), None) if self.codebook()? == cuteafd_loader_io::Exl3Codebook::Mul1 => Ok(None),
-            (Some("a8"), None) if self.fitq2_slots.is_some() => Ok(None),
+            (Some("a8"), None) if self.fitq2_slots.is_some() || self.a8_decode => Ok(None),
             (Some("a8"), Some(contract)) => {
                 ensure!(self.codebook()?.is_fitq() && !self.direct
                     && self.row_addresses == contract.fc2_split_rows.is_some()
@@ -809,6 +831,7 @@ impl Manifest {
         self.slots()?;
         self.check_mul1_k2p5_kernel()?;
         self.check_mul1_a8()?;
+        self.check_a8_decode()?;
         self.fitq_ws_a8()?;
         self.fused_sum()?;
         self.fc2_dtype()?;

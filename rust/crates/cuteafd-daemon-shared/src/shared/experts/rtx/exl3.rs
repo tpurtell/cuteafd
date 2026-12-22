@@ -17,6 +17,7 @@ use crate::shared::memory::device::{Allocation, Device, DeviceOwner, Event, Stre
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{expert_geometry, ExpertGeometry};
 use cuteafd_ffi::CuteafdDeviceBuffer;
+use cuteafd_loader_placement::plan::{fitq_decode::RoutedPrograms, fitq_prefill::Policy};
 use std::{
     ffi::c_void,
     path::{Path, PathBuf},
@@ -167,12 +168,8 @@ impl<'a> Exl3Tp2Weights<'a> {
         serial: Option<(Rc<Exl3Workspace<'a>>, *mut c_void)>) -> Result<Exl3Tp2<'a>> {
         let reduction_plan = match self.selection {
             RtxSelectionPolicy::FirstCapacity | RtxSelectionPolicy::FixedCapacity => None,
-            RtxSelectionPolicy::CanonicalDecode => Some(Exl3ReductionPlan::new(&directories(
-                &self.package,
-                self.max_rows,
-                self.row_policy,
-                self.prefill,
-            )?)?),
+            RtxSelectionPolicy::CanonicalDecode | RtxSelectionPolicy::Int8Decode => Some(Exl3ReductionPlan::new(
+                &selected_directories(&self.package, self.max_rows, self.row_policy, self.selection, self.prefill)?)?),
         };
         let mut lane = Exl3Tp2 {
             completion: RankCompletion::new(Event::new(self.device)?),
@@ -222,15 +219,10 @@ fn load_layer_pairs<T, W>(
     Ok(ranks)
 }
 
-fn directories(package: &Path, max_rows: usize, row_policy: Exl3RowPolicy, prefill: Exl3Prefill)
-    -> Result<Vec<PathBuf>> {
-    selected_directories(
-        package,
-        max_rows,
-        row_policy,
-        RtxSelectionPolicy::CanonicalDecode,
-        prefill,
-    )
+/// The programs a lane of `selection` runs, by capacity.
+fn programs(selection: RtxSelectionPolicy, prefill: Exl3Prefill) -> RoutedPrograms {
+    let policy = |int8: bool| if int8 { Policy::Int8 } else { Policy::Exact };
+    RoutedPrograms { prefill: policy(prefill == Exl3Prefill::A8), decode: policy(selection == RtxSelectionPolicy::Int8Decode) }
 }
 
 fn selected_capacities(
@@ -251,7 +243,7 @@ fn selected_capacities(
         }
         Ok(capacities)
     } else {
-        Ok(row_policy.capacities(max_rows)?)
+        programs(selection, Exl3Prefill::A16).capacities(row_policy, max_rows)
     }
 }
 
@@ -264,7 +256,7 @@ fn selected_directories(
 ) -> Result<Vec<PathBuf>> {
     Ok(selected_capacities(max_rows, row_policy, selection)?
         .into_iter()
-        .map(|capacity| prefill.directory(package, capacity))
+        .map(|capacity| package.join(programs(selection, prefill).export(capacity)))
         .collect())
 }
 
@@ -291,7 +283,7 @@ fn validate_shard_package(package: &Path, rows: usize, policy: Exl3RowPolicy,
             cuteafd_loader_io::Exl3Codebook::fitq_export(meta["fitq_srow_bytes"].as_u64())?
         } else { expected_codebook };
         package_book.get_or_insert(book).check_aot_manifest(&meta)?;
-        prefill.check_export(capacity, &meta).with_context(|| path.display().to_string())?;
+        programs(selection, prefill).check_export(capacity, &meta).with_context(|| path.display().to_string())?;
         ensure!(meta["hidden"].as_u64() == Some(geometry.hidden as u64)
             && meta["intermediate"].as_u64() == Some(intermediate)
             && meta["experts"].as_u64() == Some(geometry.experts as u64)
@@ -434,10 +426,10 @@ impl<'a> Exl3Tp2<'a> {
             ensure!(manifest["hidden"].as_u64() == Some(hidden as u64)
                 && manifest["capacity"].as_u64() == Some(u64::from(capacity)),
                 "EXL3 TP2 manifest geometry/capacity mismatch");
-            prefill.check_export(capacity, &manifest)
+            programs(selection, prefill).check_export(capacity, &manifest)
                 .with_context(|| format!("EXL3 TP2 workspace metadata {}", metadata.display()))?;
         }
-        if selection == RtxSelectionPolicy::CanonicalDecode {
+        if matches!(selection, RtxSelectionPolicy::CanonicalDecode | RtxSelectionPolicy::Int8Decode) {
             Exl3ReductionPlan::new(&paths)?;
         }
         Ok([Exl3Workspace::plan_with_align(&paths, format, Exl3Epilogue::Sum, align)?,
@@ -1579,7 +1571,7 @@ mod tests {
             private(if c > 128 { 40 * c } else { 64 })
         }).sum::<usize>() + output;
         assert_eq!(size(Exl3Prefill::A8)?, a8);
-        let paths = directories(root.path(), rows, policy, Exl3Prefill::A8)?;
+        let paths = selected_directories(root.path(), rows, policy, RtxSelectionPolicy::CanonicalDecode, Exl3Prefill::A8)?;
         assert_eq!(paths.iter().map(|p| p.file_name().unwrap().to_str().unwrap().to_owned()).collect::<Vec<_>>(),
             ["m1", "m80", "m128", "m256-a8", "m1024-a8"]);
         // A decode export claiming A8, or an A8 sibling that is not one, refuses before allocation.
@@ -1601,7 +1593,7 @@ mod tests {
     fn shared_policy_selects_preloaded_tp2_capacities() -> Result<()> {
         for policy in [Exl3RowPolicy::Nearest, Exl3RowPolicy::GlmFlashK64] {
             for maximum in [1, 2, 8, 16, 17, 80, 256, 4096] {
-                let paths = directories(Path::new("rtx-tp2"), maximum, policy, Exl3Prefill::A16)?;
+                let paths = selected_directories(Path::new("rtx-tp2"), maximum, policy, RtxSelectionPolicy::CanonicalDecode, Exl3Prefill::A16)?;
                 let capacities = policy.capacities(maximum)?;
                 assert_eq!(paths.len(), capacities.len());
                 for live in 1..=maximum {
@@ -1646,7 +1638,7 @@ mod tests {
     #[test]
     fn capacity_paths_are_unique_at_exact_boundaries() {
         for rows in [1, 16, 80, 128, 256, 1024, 4096] {
-            let paths = directories(Path::new("rtx-tp2"), rows, Exl3RowPolicy::Nearest, Exl3Prefill::A16).unwrap();
+            let paths = selected_directories(Path::new("rtx-tp2"), rows, Exl3RowPolicy::Nearest, RtxSelectionPolicy::CanonicalDecode, Exl3Prefill::A16).unwrap();
             assert_eq!(
                 paths
                     .iter()

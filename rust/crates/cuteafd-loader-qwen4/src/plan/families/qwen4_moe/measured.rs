@@ -2,7 +2,7 @@
 //! result warns and names it. A new result is a new value or row here.
 use cuteafd_core::unqualified_work::{checkpoint_label, unmeasured, MeasuredCells, Measurement, UnqualifiedWorkWarning};
 use cuteafd_core::GqaRowServingLayout;
-use cuteafd_loader_placement::{plan::checkpoint::CoreView, plan::fitq_prefill};
+use cuteafd_loader_placement::{plan::checkpoint::CoreView, plan::fitq_decode, plan::fitq_prefill};
 
 const CHECKPOINT: &str = "checkpoint";
 const CORE: &str = "core";
@@ -10,6 +10,7 @@ const LAYOUT: &str = "layout";
 const SPECULATOR: &str = "speculator";
 const KV: &str = "kv";
 const FITQ_PREFILL: &str = "exl3-prefill";
+const FITQ_DECODE: &str = "exl3-decode";
 
 const R1: &str = "1xRTX+0xSpark";
 const R2: &str = "2xRTX+0xSpark";
@@ -70,6 +71,7 @@ pub struct ServingCell<'a> {
     pub speculator: &'static str,
     pub kv: GqaRowServingLayout,
     pub fitq_prefill: fitq_prefill::Policy,
+    pub fitq_decode: fitq_decode::Request,
     pub vision: bool,
 }
 
@@ -83,6 +85,9 @@ impl ServingCell<'_> {
         if fitq {
             settings.push((FITQ_PREFILL, self.fitq_prefill.to_string()));
         }
+        if self.fitq_decode.int8() {
+            settings.push((FITQ_DECODE, self.fitq_decode.to_string()));
+        }
         settings
     }
 
@@ -95,7 +100,9 @@ impl ServingCell<'_> {
         if self.vision {
             wanted.push(Measurement::Vision);
         }
-        unmeasured("qwen4_moe", &self.settings(), &wanted, MEASURED)
+        // Every row was measured with 16-bit decode.
+        let measured = if self.fitq_decode.int8() { &[] } else { MEASURED };
+        unmeasured("qwen4_moe", &self.settings(), &wanted, measured)
     }
 }
 
@@ -107,7 +114,7 @@ mod tests {
 
     fn areas(config: &Value, core: CoreView, (rtx, sparks): (usize, usize), speculator: &'static str) -> Vec<&'static str> {
         ServingCell { config, core, rtx, sparks, speculator, kv: GqaRowServingLayout::Fp8,
-            fitq_prefill: fitq_prefill::Policy::Int8, vision: false }.unmeasured().iter().map(|w| w.area).collect()
+            fitq_prefill: fitq_prefill::Policy::Int8, fitq_decode: Default::default(), vision: false }.unmeasured().iter().map(|w| w.area).collect()
     }
 
     fn exl3(codebook: &str, bits: u32, format: Option<u32>) -> Value {
@@ -133,6 +140,18 @@ mod tests {
         let (flat, fitqp) = (exl3("fitq", 4, None), exl3("fitq", 4, Some(2)));
         assert_eq!(areas(&flat, CoreView::K6Compact, (1, 0), "dflash2"), ["fidelity", "prefix_cache", "lossless_speculation"]);
         assert!(areas(&fitqp, CoreView::K6Compact, (1, 0), "dflash2").is_empty());
+    }
+
+    #[test]
+    fn int8_decode_inherits_no_result_measured_at_16_bits() {
+        use fitq_prefill::Policy::{Exact, Int8};
+        let config = exl3("fitq", 4, Some(2));
+        for (core, routed) in [(Exact, Exact), (Int8, Exact), (Exact, Int8), (Int8, Int8)] {
+            let decode = fitq_decode::Request { core, routed };
+            let warnings = ServingCell { config: &config, core: CoreView::K6Compact, rtx: 1, sparks: 0, speculator: "dflash2",
+                kv: GqaRowServingLayout::Fp8, fitq_prefill: Int8, fitq_decode: decode, vision: false }.unmeasured();
+            assert_eq!(warnings.len(), if decode.int8() { 3 } else { 0 }, "{decode}");
+        }
     }
 
     #[test]

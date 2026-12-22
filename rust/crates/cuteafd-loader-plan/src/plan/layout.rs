@@ -93,6 +93,8 @@ pub struct LayoutOptions {
     pub kda_state: cuteafd_loader_placement::family_options::KdaStateStorage,
     /// Int8 prefill of EXL3 checkpoints (`EXL3_PREFILL`): where it runs, the plan charges the A8 programs.
     pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
+    /// Int8 decode of FITQ 2.0 checkpoints (`EXL3_DECODE`), likewise.
+    pub fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request,
     /// Expanded KDA head-split prefill; the launcher enables it.
     pub glmf_prefill_expanded: bool,
     /// GLM Flash index storage; a head split keeps the token keys, as serving does.
@@ -421,6 +423,7 @@ impl Default for LayoutOptions {
             glmf_representation: Default::default(),
             kda_state: Default::default(),
             fitq_prefill: Default::default(),
+            fitq_decode: Default::default(),
             glmf_prefill_expanded: true,
             glmf_index: cuteafd_loader_placement::serving_capacity::GlmfIndexCache::Keys,
             glmf_pool_marks: false,

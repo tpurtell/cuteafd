@@ -22,7 +22,7 @@ use cuteafd_loader_placement::{
     V41Exl3Layer,
     formats::fitq2::{ExpertTileOrder, RoutedLayerStaging, RtxWorkspace},
     placement::rtx_onboard::routed_capacity_manifest,
-    plan::{checkpoint::CheckpointView, fitq_prefill::Policy},
+    plan::{checkpoint::CheckpointView, fitq_decode::RoutedPrograms, fitq_prefill::Policy},
 };
 use std::{path::Path, rc::Rc};
 
@@ -35,7 +35,7 @@ pub fn fitq2_rtx_workspace_bytes(
     package: &Path,
     tp: usize,
     rows: usize,
-    policy: Policy,
+    policy: impl Into<RoutedPrograms>,
     tile_order: ExpertTileOrder,
 ) -> Result<usize> {
     let [scratch, output] = fitq2_rtx_workspace_requests(geometry, package, tp, rows, policy, tile_order)?;
@@ -48,7 +48,7 @@ pub fn fitq2_rtx_workspace_requests(
     package: &Path,
     tp: usize,
     rows: usize,
-    policy: Policy,
+    policy: impl Into<RoutedPrograms>,
     tile_order: ExpertTileOrder,
 ) -> Result<[usize; 2]> {
     ensure!(
@@ -56,10 +56,10 @@ pub fn fitq2_rtx_workspace_requests(
         "RTX FITQ 2.0 routed package requires TP1 or TP2 dividing intermediate {}",
         geometry.intermediate
     );
+    let policy = policy.into();
     let row_policy = Exl3RowPolicy::for_geometry(geometry);
-    let prefill = Exl3Prefill::from(policy);
     let mut paths = Vec::new();
-    for capacity in row_policy.capacities(rows)? {
+    for capacity in policy.capacities(row_policy, rows)? {
         let meta = routed_capacity_manifest(package, Exl3Codebook::FitqF32, capacity, policy)?;
         if geometry == ExpertGeometry::GLM5_FLASH {
             ensure!(tile_order == ExpertTileOrder::InputMajor, "GLM Flash requires input-major FITQ");
@@ -73,7 +73,7 @@ pub fn fitq2_rtx_workspace_requests(
                 geometry.key()
             );
         }
-        paths.push(prefill.directory(package, capacity));
+        paths.push(package.join(policy.export(capacity)));
     }
     Exl3ReductionPlan::new(&paths)?;
     Exl3Tp2::allocation_sizes_for_selection_aligned(
@@ -81,9 +81,9 @@ pub fn fitq2_rtx_workspace_requests(
         geometry.hidden as usize,
         rows,
         row_policy,
-        RtxSelectionPolicy::CanonicalDecode,
+        selection(policy),
         Exl3Tp2::input_format_for(geometry),
-        prefill,
+        Exl3Prefill::from(policy.prefill),
         Exl3WorkspaceAlign::for_rtx_geometry(geometry),
     )
 }
@@ -97,21 +97,26 @@ pub fn preload_fitq2_modules<'a>(
     package: &Path,
     tp: usize,
     rows: usize,
-    policy: Policy,
+    policy: impl Into<RoutedPrograms>,
     tile_order: ExpertTileOrder,
 ) -> Result<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>> {
+    let policy = policy.into();
     fitq2_rtx_workspace_requests(geometry, package, tp, rows, policy, tile_order)?;
     let row_policy = Exl3RowPolicy::for_geometry(geometry);
-    let prefill = Exl3Prefill::from(policy);
     Exl3Tp2::preload_selected_modules(
         device,
         package,
         rows,
         row_policy,
-        RtxSelectionPolicy::CanonicalDecode,
+        selection(policy),
         Exl3Tp2::input_format_for(geometry),
-        prefill,
+        Exl3Prefill::from(policy.prefill),
     )
+}
+
+/// How a lane picks its exports: canonical decode over the 16-bit or the INT8 decode capacities.
+fn selection(programs: RoutedPrograms) -> RtxSelectionPolicy {
+    if programs.decode == Policy::Int8 { RtxSelectionPolicy::Int8Decode } else { RtxSelectionPolicy::CanonicalDecode }
 }
 
 fn extract_rtx_layer_ids(
@@ -268,14 +273,13 @@ impl<'a> Exl3Tp2Weights<'a> {
         }
 
         let row_policy = Exl3RowPolicy::for_geometry(geometry);
-        let prefill = Exl3Prefill::from(policy);
         let actual = fitq2_rtx_workspace_requests(geometry, package, world, max_rows, policy, tile_order)?;
         ensure!(actual == requests, "FITQ RTX package workspace changed after admission");
         let workspace_bytes = requests[0].checked_add(requests[1]).context("FITQ 2.0 RTX workspace overflow")?;
         let residencies: Vec<&_> = staged.iter().map(|(_, r)| r).collect();
-        for capacity in row_policy.capacities(max_rows)? {
+        for capacity in policy.capacities(row_policy, max_rows)? {
             Exl3Execution::validate_planned_residencies(
-                &prefill.directory(package, capacity),
+                &package.join(policy.export(capacity)),
                 &residencies,
                 geometry,
             )?;
@@ -298,9 +302,9 @@ impl<'a> Exl3Tp2Weights<'a> {
             layers,
             geometry,
             row_policy,
-            selection: RtxSelectionPolicy::CanonicalDecode,
+            selection: selection(policy),
             package: package.to_owned(),
-            prefill,
+            prefill: Exl3Prefill::from(policy.prefill),
             max_rows,
             workspace_bytes,
             weights: Rc::new(weights),
@@ -430,6 +434,54 @@ mod tests {
     use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q4K6};
 
     use super::fixture::write_rtx_package;
+
+    /// Under INT8 decode every step up to 64 rows runs an `m<capacity>-a8-decode` export and every wider one a prefill
+    /// export, never a 16-bit decode one; all three share one reduction, so a row's bits don't depend on the wave.
+    #[test]
+    fn int8_decode_replaces_the_decode_capacities_and_keeps_one_reduction() -> Result<()> {
+        use crate::shared::experts::exl3::execution::Exl3ReductionPlan;
+        let geom = ExpertGeometry::QWEN4_MOE;
+        let order = ExpertTileOrder::InputMajor;
+        let tmp = tempfile::tempdir()?;
+        write_rtx_package(tmp.path(), geom, 1, [FITQ_Q3K2P5, FITQ_Q2K3P5], order, [12, 0], "fp32", false)?;
+        let int8 = RoutedPrograms { prefill: Policy::Exact, decode: Policy::Int8 };
+        assert!(fitq2_rtx_workspace_requests(geom, tmp.path(), 1, 1024, int8, order).is_err(), "no INT8 programs yet");
+        let base: serde_json::Value = serde_json::from_slice(&std::fs::read(tmp.path().join("m1/v41_exl3.json"))?)?;
+        let write = |cap: u64, edit: &dyn Fn(&mut serde_json::Value)| -> Result<()> {
+            let mut doc = base.clone();
+            doc["capacity"] = cap.into();
+            for name in ["fc2", "output"] {
+                doc["buffers"][name]["bytes"] = (base["buffers"][name]["bytes"].as_u64().unwrap() * cap).into();
+            }
+            doc["activations"] = "a8".into();
+            doc["a8_decode"] = true.into();
+            doc.as_object_mut().unwrap().remove("route_block");
+            edit(&mut doc);
+            let dir = tmp.path().join(format!("m{cap}-a8-decode"));
+            std::fs::create_dir_all(&dir)?;
+            Ok(std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec(&doc)?)?)
+        };
+        for cap in [1, 16, 64] { write(cap, &|_| ())?; }
+        let requests = |rows, programs: RoutedPrograms| fitq2_rtx_workspace_requests(geom, tmp.path(), 1, rows, programs, order);
+        let (narrow, wide) = (requests(1024, int8)?, requests(1024, Policy::Exact.into())?);
+        assert!(narrow[1] == wide[1] && narrow[0] <= wide[0], "{narrow:?} against {wide:?}");
+        assert!(requests(64, int8)?[0] < requests(64, Policy::Exact.into())?[0], "m64 against the ladder's m80");
+        assert!(requests(100, int8).is_err(), "no INT8 program between 64 rows and the prefill ones");
+        let capacities = int8.capacities(Exl3RowPolicy::for_geometry(geom), 1024)?;
+        assert_eq!(capacities, [1, 16, 64, 256, 1024]);
+        let plan = Exl3ReductionPlan::new(&capacities.iter().map(|&c| tmp.path().join(int8.export(c))).collect::<Vec<_>>())?;
+        for (rows, capacity) in [(1, 1), (2, 16), (16, 16), (17, 64), (64, 64), (65, 256), (128, 256), (257, 1024)] {
+            let index = RtxSelectionPolicy::Int8Decode.execution_index(rows, rows, capacities.iter().map(|&c| c as usize),
+                || plan.execution_index(rows, rows, capacities.iter().map(|&c| c as usize)))?;
+            assert_eq!(capacities[index], capacity, "{rows} rows");
+        }
+        for (key, value) in [("a8_decode", serde_json::json!(false)), ("activations", "a16".into()), ("fitq_srow_bytes", 2.into()),
+            ("route_block", 64.into()), ("objects", serde_json::json!([base["objects"][0]]))] {
+            write(16, &|doc| doc[key] = value.clone())?;
+            assert!(requests(1024, int8).is_err(), "{key}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn fitq2_rtx_workspace_validates_qwen4_nemochonk_glmf_and_rejects_mismatches() -> Result<()> {
@@ -852,7 +904,7 @@ mod tests {
         // 0. BLOCKER 1 & IMPORTANT 3: spark=true plan AND swapped layer plans fail closed before any alloc.
         let allocs_before = fixture.events()?.matches('D').count();
         let workspace = |rows| -> Result<RtxWorkspace> {
-            Ok(RtxWorkspace { rows, policy: Policy::Exact,
+            Ok(RtxWorkspace { rows, policy: Policy::Exact.into(),
                 requests: fitq2_rtx_workspace_requests(geom, pkg.path(), 2, rows, Policy::Exact, ExpertTileOrder::InputMajor)? })
         };
         let spark_plan = cuteafd_loader_placement::formats::fitq2::plan_routed_layer_staging(

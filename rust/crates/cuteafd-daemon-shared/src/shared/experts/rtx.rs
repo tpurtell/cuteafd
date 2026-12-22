@@ -55,6 +55,9 @@ pub enum RtxShard {
 pub enum RtxSelectionPolicy {
     FirstCapacity,
     CanonicalDecode,
+    /// [`Self::CanonicalDecode`] over the opt-in FITQ INT8 decode exports (`EXL3_DECODE`, #1057), which replace the
+    /// 16-bit decode capacities.
+    Int8Decode,
     /// Pin every runtime row count (`1..=max_rows`) to the single admitted
     /// compiled capacity covering `max_rows`, passing active rows strictly as
     /// the runtime launch argument so live wave width never switches kernels
@@ -80,7 +83,7 @@ impl RtxSelectionPolicy {
                 .find(|&(_, capacity)| capacity >= required)
                 .map(|(index, _)| index)
                 .ok_or_else(|| anyhow::anyhow!("no expert execution for admitted rows")),
-            Self::CanonicalDecode => canonical(),
+            Self::CanonicalDecode | Self::Int8Decode => canonical(),
             Self::FixedCapacity => capacities
                 .enumerate()
                 .last()

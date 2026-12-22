@@ -2278,7 +2278,8 @@ pub fn executable_plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePl
             prefill_waves,
             FITQ2_DECODE_ROWS,
             MountMode::DirectMount,
-        )?;
+        )?
+        .with_decode(&catalog, ctx.options.fitq_decode)?;
         let spark_reply =
             SparkReplyFormat::resolve(cuteafd_core::spark_reply::requested().prefill, false);
         let caps = Exl3RowPolicy::for_geometry(ExpertGeometry::QWEN4_MOE)
@@ -2369,7 +2370,8 @@ pub fn executable_plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePl
         usize::try_from(resolved_prefill_shape.waves)?,
         FITQ2_DECODE_ROWS,
         MountMode::DirectMount,
-    )?;
+    )?
+    .with_decode(&catalog, layout.fitq_decode)?;
 
     let request = layout.fitq_prefill;
     let spark_reply = layout.resolved_spark_reply_format(false);
@@ -2610,6 +2612,7 @@ pub fn executable_plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePl
             speculator: if external_drafter.is_some() { "dflash2" } else { "off" },
             kv: layout.qwen_kv,
             fitq_prefill: bank.resolved_prefill.core,
+            fitq_decode: topology.decode,
             vision: false,
         })
         .unmeasured()
@@ -3705,7 +3708,7 @@ pub fn solve_fitq2_memory_layout_with_draft(
             use cuteafd_loader_placement::placement::planner::independent_backing_slack;
             ensure!(
                 plan.geometry() == cfg && workspace.rows == bound_rows
-                    && workspace.policy == Policy::Exact && workspace.requests.iter().all(|&n| n > 0),
+                    && workspace.policy == topology.routed_programs(Policy::Exact) && workspace.requests.iter().all(|&n| n > 0),
                 "FITQ 2.0 MTP admission differs from the target or TP1 workspace"
             );
             let rows = topology.prefill_rows as u64;

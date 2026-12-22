@@ -305,8 +305,8 @@ impl ProjectionScratchLayout {
         layout.with_a8(a8_bytes)
     }
 
-    /// Add the FITQ A8 prefill scratch (`"a8"`): the bound A8 programs' capacity extent, which
-    /// is fixed by their compiled row capacity rather than these live rows. Prefill slots only.
+    /// Add the FITQ INT8 scratch (`"a8"`) of the slot's phase: the bound programs' capacity extent, which
+    /// is fixed by their compiled row capacity rather than these live rows.
     pub fn with_a8(mut self, bytes: usize) -> Result<Self> {
         ensure!(bytes > 0 && bytes % 256 == 0 && self.extents.contains_key("partial"),
             "FITQ A8 scratch extent");

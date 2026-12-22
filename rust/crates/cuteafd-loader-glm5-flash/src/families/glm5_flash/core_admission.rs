@@ -3,7 +3,7 @@ use super::{core::CoreInventory, GlmNextConfig};
 use cuteafd_loader_io::{formats::dense_trellis::TrellisSide};
 use cuteafd_loader_placement::{formats::trellis_core::CoreWeightLayout, formats::trellis_core::ProjectionScratchLayout};
 use cuteafd_loader_placement::formats::mul1_prefill::{self, Dense, OwnerLayout, Output, Precision};
-use cuteafd_loader_placement::plan::fitq_prefill::{CorePrefill, Policy};
+use cuteafd_loader_placement::plan::fitq_prefill::{CorePrecision, Policy};
 use anyhow::{ensure, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -93,7 +93,7 @@ impl CoreCharges {
     #[allow(clippy::too_many_arguments)]
     pub fn from_package(cfg: &GlmNextConfig, core: &CoreInventory, layers: usize, ranks: usize,
         owners: Option<&[u8]>, unit: usize, slots: usize, decode_rows: usize,
-        draft_rows: Option<usize>, output_shard: bool, prefill: CorePrefill, sms: &[usize],
+        draft_rows: Option<usize>, output_shard: bool, prefill: CorePrecision, sms: &[usize],
         manifest: &serde_json::Value) -> Result<Self> {
         let fitq_prefill = prefill.fitq;
         ensure!(sms.len() >= ranks && sms[..ranks].iter().all(|&sms| sms > 0), "Flash K6 admission needs each rank's SM count");
@@ -568,7 +568,7 @@ mod tests {
             manifest
         };
 
-        let exact = CorePrefill::EXACT;
+        let exact = CorePrecision::EXACT;
         for bits in [6usize, 8] {
             let mul1_core = head_core(bits, Exl3Codebook::Mul1);
             let base = legacy_manifest(bits, "mul1");

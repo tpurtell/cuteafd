@@ -706,6 +706,7 @@ impl<'a> NativeTp2<'a> {
                 )?)
             }
             RtxSelectionPolicy::CanonicalDecode => None,
+            RtxSelectionPolicy::Int8Decode => bail!("native experts have no int8 decode exports"),
         };
         let scratch_bytes = kernels
             .iter()

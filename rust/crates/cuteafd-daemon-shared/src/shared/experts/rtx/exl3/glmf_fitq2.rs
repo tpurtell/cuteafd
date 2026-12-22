@@ -43,7 +43,7 @@ impl<'a> Exl3Tp2Weights<'a> {
             .iter()
             .map(|&layer| {
                 let plan =
-                    staging::plan(view, layer, world, rank as usize, workspace.policy, false)?;
+                    staging::plan(view, layer, world, rank as usize, workspace.policy.prefill, false)?;
                 Ok((V41Exl3Layer::Backbone(layer), plan))
             })
             .collect::<Result<Vec<_>>>()?;

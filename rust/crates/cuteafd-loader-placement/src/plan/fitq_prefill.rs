@@ -1,5 +1,5 @@
-//! Int8 prefill of EXL3 checkpoints (`EXL3_PREFILL`, #491, #587, #898): prefill steps run INT8 activations (A8),
-//! decode and verify always run exact (A16). Two places take it: FITQ's dense core (per (row, K128) INT8
+//! Int8 prefill of EXL3 checkpoints (`EXL3_PREFILL`, #491, #587, #898): prefill steps run INT8 activations (A8).
+//! Decode and verify run exact (A16) unless [`EXL3_DECODE`](super::fitq_decode) asks otherwise. Two places take it: FITQ's dense core (per (row, K128) INT8
 //! activations on INT8 IMMA, FITQ weights decoded with no weight error), and the routed experts of every lane
 //! (the 2-RTX TP2 ranks, the 1-RTX whole layer and the Spark workers) on a package's `m<capacity>-a8` programs.
 //!
@@ -55,30 +55,41 @@ impl FromStr for Request {
     /// `auto`, `int8` or `exact`, or `part:mode` items separated by commas: parts `core`, `rtx` and `sparks`, a part
     /// not named is `auto`. The RTX and Spark routed experts run one mode.
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let refused = |why: String| format!("{KEY} must be auto, int8 or exact, or part:mode items separated by commas \
-            (parts core, rtx and sparks; modes auto, int8 and exact), got {value:?}{why}");
-        if let Some(mode) = Mode::parse(value) { return Ok(Self::of(mode, mode)); }
-        if !value.contains(':') { return Err(refused(String::new())); }
-        let (mut core, mut rtx, mut sparks) = (None, None, None);
-        for item in value.split(',') {
-            let (part, mode) = item.split_once(':').ok_or_else(|| refused(if item.is_empty() { ": an empty item".into() }
-                else { format!(": {item:?} is not part:mode") }))?;
-            let mode = Mode::parse(mode).ok_or_else(|| refused(format!(": unknown mode {mode:?}")))?;
-            let slot = match part {
-                "core" => &mut core,
-                "rtx" => &mut rtx,
-                "sparks" => &mut sparks,
-                _ => return Err(refused(format!(": unknown part {part:?}"))),
-            };
-            if slot.replace(mode).is_some() { return Err(refused(format!(": {part} given twice"))); }
-        }
-        match (rtx, sparks) {
-            (Some(rtx), Some(sparks)) if rtx != sparks => return Err(refused(format!(": rtx:{rtx} and sparks:{sparks} \
-                differ, and the routed experts on RTX and Sparks run one mode"))),
-            _ => {}
-        }
-        let (core, routed) = (core.unwrap_or(Mode::Auto), rtx.or(sparks).unwrap_or(Mode::Auto));
-        Ok(if core == Mode::Int8 { Self::Parts { core, routed } } else { Self::of(core, routed) })
+        let (core, routed) = parse_parts(KEY, &[Mode::Auto, Mode::Int8, Mode::Exact], value)?;
+        let (core, routed) = (core.unwrap_or(Mode::Auto), routed.unwrap_or(Mode::Auto));
+        // Plain `int8` asks less of a checkpoint than an explicit `core:int8` ([`Request::check_checkpoint`]).
+        Ok(if core == Mode::Int8 && value.contains(':') { Self::Parts { core, routed } } else { Self::of(core, routed) })
+    }
+}
+/// The core and routed modes `key`'s `value` names: one of `modes`, or `part:mode` items separated by commas. Shared
+/// by `EXL3_PREFILL` and [`EXL3_DECODE`](super::fitq_decode), which differ in the modes they take.
+pub(super) fn parse_parts(key: &str, modes: &[Mode], value: &str) -> Result<(Option<Mode>, Option<Mode>), String> {
+    let names = |last: &str| {
+        let (tail, head) = modes.split_last().expect("a key takes modes");
+        format!("{} {last} {tail}", head.iter().map(Mode::to_string).collect::<Vec<_>>().join(", "))
+    };
+    let refused = |why: String| format!("{key} must be {}, or part:mode items separated by commas \
+        (parts core, rtx and sparks; modes {}), got {value:?}{why}", names("or"), names("and"));
+    let parse = |value: &str| Mode::parse(value).filter(|mode| modes.contains(mode));
+    if let Some(mode) = parse(value) { return Ok((Some(mode), Some(mode))); }
+    if !value.contains(':') { return Err(refused(String::new())); }
+    let (mut core, mut rtx, mut sparks) = (None, None, None);
+    for item in value.split(',') {
+        let (part, mode) = item.split_once(':').ok_or_else(|| refused(if item.is_empty() { ": an empty item".into() }
+            else { format!(": {item:?} is not part:mode") }))?;
+        let mode = parse(mode).ok_or_else(|| refused(format!(": unknown mode {mode:?}")))?;
+        let slot = match part {
+            "core" => &mut core,
+            "rtx" => &mut rtx,
+            "sparks" => &mut sparks,
+            _ => return Err(refused(format!(": unknown part {part:?}"))),
+        };
+        if slot.replace(mode).is_some() { return Err(refused(format!(": {part} given twice"))); }
+    }
+    match (rtx, sparks) {
+        (Some(rtx), Some(sparks)) if rtx != sparks => Err(refused(format!(": rtx:{rtx} and sparks:{sparks} \
+            differ, and the routed experts on RTX and Sparks run one mode"))),
+        _ => Ok((core, rtx.or(sparks))),
     }
 }
 impl fmt::Display for Request {
@@ -122,8 +133,10 @@ impl Request {
     pub fn mul1_core(self) -> Policy {
         if self.modes().0 == Mode::Int8 { Policy::Int8 } else { Policy::Exact }
     }
-    /// What the dense core's FITQ and MUL1 projections prefill with.
-    pub fn core_prefill(self) -> CorePrefill { CorePrefill { fitq: self.fitq_core(), mul1: self.mul1_core() } }
+    /// What the dense core's FITQ and MUL1 projections prefill with, over a 16-bit decode.
+    pub fn core_prefill(self) -> CorePrecision {
+        CorePrecision { fitq: self.fitq_core(), mul1: self.mul1_core(), ..CorePrecision::EXACT }
+    }
     /// The request of a launch whose decode lanes are `rows` wide. A package's int8 programs replace its
     /// 16-bit ones above [`ROUTED_DECODE_ROWS`], for every lane on the same weights, and decode always runs at
     /// 16 bits. So a launch with wider decode lanes (V4.1 allows 256 rows) has no int8 prefill, in any part.
@@ -327,17 +340,19 @@ pub enum Policy {
     Exact,
 }
 
-/// What a dense core prefills with: its FITQ projections ([`Request::fitq_core`]) and its MUL1 ones
-/// ([`Request::mul1_core`]).
+/// What a dense core runs: the prefill of its FITQ projections ([`Request::fitq_core`]) and of its MUL1 ones
+/// ([`Request::mul1_core`]), and the decode of its FITQ projections
+/// ([`super::fitq_decode::Request::core`]; every other decode is 16-bit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CorePrefill {
+pub struct CorePrecision {
     pub fitq: Policy,
     pub mul1: Policy,
+    pub fitq_decode: Policy,
 }
 
-impl CorePrefill {
+impl CorePrecision {
     /// 16 bits everywhere.
-    pub const EXACT: Self = Self { fitq: Policy::Exact, mul1: Policy::Exact };
+    pub const EXACT: Self = Self { fitq: Policy::Exact, mul1: Policy::Exact, fitq_decode: Policy::Exact };
 }
 impl fmt::Display for Policy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

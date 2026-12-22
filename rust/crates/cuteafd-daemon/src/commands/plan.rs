@@ -62,6 +62,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
         lfm3_kv: args.kv.lfm3,
         fp8_prefill: args.fp8_prefill.clone(),
         fitq_prefill: args.fitq_prefill,
+        fitq_decode: args.fitq_decode,
         decode_lanes: args.decode_lanes,
         decode_rows: args.decode_rows.as_option(),
         draft_length: args.draft_length,
@@ -131,6 +132,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                     head: args.head_format, ..Default::default() },
                 kda_state: args.kda_state.into(),
                 fitq_prefill: args.fitq_prefill,
+                fitq_decode: args.fitq_decode,
                 glmf_index: args.index_cache.unwrap_or(crate::families::glm5_flash::engine::IndexCache::Keys).into(),
                 glmf_pool_marks: args.prefix_marks == crate::families::glm5_flash::prefix::PrefixMarks::Pool,
                 glmf_shared_replay: args.replay_records == Some(crate::cli::PlanReplayRecords::Shared),
@@ -894,6 +896,9 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
     }
     if !args.explicit_settings.contains("fitq_prefill") {
         if let Some(value) = get("EXL3_PREFILL") { args.fitq_prefill = value.parse().map_err(anyhow::Error::msg)?; }
+    }
+    if !args.explicit_settings.contains("fitq_decode") {
+        if let Some(value) = get("EXL3_DECODE") { args.fitq_decode = value.parse().map_err(anyhow::Error::msg)?; }
     }
     if args.memory.spark_memory_cap.is_none() {
         args.memory.spark_memory_cap = get("SPARK_MEMORY_CAP").map(|v| v.parse::<cuteafd_core::memory_policy::Size>().map(|v| v.0)).transpose()?;
@@ -1749,8 +1754,9 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             if args.no_speculator { Some("off") } else { (requested_speculator != "auto").then_some(requested_speculator.as_str()) },cfg.get("SPECULATOR").map(String::as_str), kimi_qualification(&args, &cfg))?));
     }
     // In front of every way on from here: settings, inventory, layout, Spark range, file lists and EXLR8.
-    args.fitq_prefill.check_checkpoint(&snapshot, family,
-        cuteafd_loader_placement::plan::fitq_prefill::declared_codebook(&family_config))?;
+    let codebook = cuteafd_loader_placement::plan::fitq_prefill::declared_codebook(&family_config);
+    args.fitq_prefill.check_checkpoint(&snapshot, family, codebook)?;
+    args.fitq_decode.check_checkpoint(&snapshot, family, codebook)?;
     if args.resolve_settings_only {
         if family == "inkling2_mini" { check_mini_bms_record(&args, &family_config)?; }
         if family == "glm5_flash" { check_flash_record(args.kv.mla, &snapshot, args.workspace_manifest.as_deref())?; }
@@ -6109,6 +6115,7 @@ mod tests {
             test_host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram),
             fp8_prefill: Default::default(),
             fitq_prefill: Default::default(),
+            fitq_decode: Default::default(),
             attention: Default::default(),
             requested_draft_kv: None,
             draft_kv_cache: cuteafd_core::GqaPlaneKvLayout::Bf16,
@@ -7427,6 +7434,7 @@ mod tests {
             ("PREFILL_WAVES", "2", "--prefill-waves", "2"),
             ("FP8_PREFILL", "off", "--fp8-prefill", "off"),
             ("EXL3_PREFILL", "exact", "--exl3-prefill", "exact"),
+            ("EXL3_DECODE", "int8", "--exl3-decode", "int8"),
             ("GPU_MEMORY_CAP", "32GiB", "--gpu-memory-cap", "32GiB"),
             ("SPARK_MEMORY_CAP", "110GiB", "--spark-memory-cap", "110GiB"),
             ("POOL_TOKENS", "65536", "--pool-tokens", "65536"),

@@ -60,6 +60,7 @@ fn fitq2_mtp_device() -> Result<()> {
         &native,
         &target.manifest,
         fitq.topology.bound_rows(),
+        fitq.topology.decode,
     )?;
     opened.with_fitq2_moe_engine_media(
         &args.engine,

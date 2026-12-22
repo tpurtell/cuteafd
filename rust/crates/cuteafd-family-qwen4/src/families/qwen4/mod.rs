@@ -47,9 +47,13 @@ pub struct EngineArgs {
     pub core_view: cuteafd_loader_placement::plan::checkpoint::CoreView,
     /// Int8 prefill of a Qwen4 MoE MC quant: auto runs it for FITQ's dense core and for the routed
     /// experts of a FITQ package with int8 prefill programs; int8 refuses a package without them;
-    /// exact prefills at 16 bits. Decode is always exact.
+    /// exact prefills at 16 bits.
     #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
     pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
+    /// Int8 decode of a Qwen4 MoE FITQ 2.0 quant: int8 runs decode and verify steps on INT8 activations, in the dense
+    /// core and in the routed experts, and refuses a package without the programs. exact decodes at 16 bits.
+    #[arg(long = "exl3-decode", env = "CUTEAFD_EXL3_DECODE", default_value = "exact")]
+    pub fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request,
     /// Bounded rank-local decode/verify graph replay; off runs decode eagerly and charges no reserve.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
@@ -1726,8 +1730,9 @@ pub fn open(args: &EngineArgs) -> Result<Opened> {
         Qwen4Architecture::Moe => Some(cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(
             &view, cuteafd_loader_qwen4::FAMILIES)?),
     };
-    args.fitq_prefill.check_checkpoint(&args.snapshot, cfg.family_id(),
-        experts.as_ref().and_then(|catalog| catalog.exl3()).map(|exl3| exl3.codebook()))?;
+    let codebook = experts.as_ref().and_then(|catalog| catalog.exl3()).map(|exl3| exl3.codebook());
+    args.fitq_prefill.check_checkpoint(&args.snapshot, cfg.family_id(), codebook)?;
+    args.fitq_decode.check_checkpoint(&args.snapshot, cfg.family_id(), codebook)?;
     // SAFETY: the library is the cuteafd native shim built for this engine.
     let library = std::sync::Arc::new(unsafe { NativeLibrary::load(&args.native_lib) }?);
     library.cuda_set_device(args.device)?;
@@ -2644,6 +2649,7 @@ impl Opened {
                 speculator: if draft_config.is_some() { "dflash2" } else if plan.mtp { "mtp" } else { "off" },
                 kv: args.kv_format,
                 fitq_prefill: args.fitq_prefill.fitq_core(),
+                fitq_decode: args.fitq_decode,
                 vision: plan.encoder.as_ref().is_some_and(|encoder| encoder.vision_on()),
             }).unmeasured() {
                 warning.emit();
@@ -3027,7 +3033,7 @@ impl Opened {
                 plan_hops, AttentionPlacement, ExpertHome as ExecExpertHome, FfnMode, HopSpec,
                 HopStorage, LayerAssignment, LayerMode, Placement, PoolLimits, TerminalHome,
             },
-            plan::fitq_prefill::{CorePrefill, Policy},
+            plan::fitq_prefill::{CorePrecision, Policy},
         };
         use cuteafd_loader_qwen4::{
             families::qwen4::fitq2::{
@@ -3288,7 +3294,7 @@ impl Opened {
                             &plan.package,
                             live_fitq2.topology.rtx_ranks,
                             live_fitq2.topology.bound_rows(),
-                            live_fitq2.bank.resolved_prefill.rtx_routed,
+                            live_fitq2.topology.routed_programs(live_fitq2.bank.resolved_prefill.rtx_routed),
                             live_fitq2.bank.tile_order,
                         )?,
                     );
@@ -3452,6 +3458,8 @@ impl Opened {
             &reported_value,
             &reported_value,
         );
+        let decode = live_fitq2.topology.decode;
+        cuteafd_bench::context::set_resolved_with_default("exl3-decode", &decode.to_string(), "exact");
         cuteafd_bench::context::set_rtx_expert_layers(live_fitq2.topology.onboard_layers);
         let active_spark_world = if live_fitq2.topology.has_spark_layers() {
             live_fitq2.topology.spark_ranks
@@ -3477,6 +3485,7 @@ impl Opened {
             },
             kv: args.kv_format,
             fitq_prefill: live_fitq2.bank.resolved_prefill.core,
+            fitq_decode: live_fitq2.topology.decode,
             vision: false,
         })
         .unmeasured()
@@ -3721,9 +3730,10 @@ impl Opened {
             Some(live_fitq2.bank.core_charges.clone()),
             &live_fitq2.bank.dense_core_programs,
             &draft_programs,
-            CorePrefill {
+            CorePrecision {
                 fitq: live_fitq2.bank.resolved_prefill.core,
                 mul1: Policy::Exact,
+                fitq_decode: live_fitq2.topology.decode.core,
             },
         )?;
         engine.log_input_rotations();

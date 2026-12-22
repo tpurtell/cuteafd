@@ -226,7 +226,8 @@ pub(super) fn validate_execution(
         usize::try_from(prefill.waves)?,
         decode_rows,
         mount_mode,
-    )?;
+    )?
+    .with_decode(&catalog, args.fitq_decode)?;
     Ok((catalog, topology))
 }
 
@@ -359,7 +360,7 @@ impl Fitq2RtxRoutedPreflight {
         &self,
         rank: usize,
         rows: usize,
-        policy: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+        policy: cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms,
         layers: &[usize],
     ) -> Result<()> {
         ensure!(
@@ -428,10 +429,9 @@ pub fn preflight_fitq2_rtx_routed(
     let geometry = ExpertGeometry::QWEN4_MOE;
     let row_policy = Exl3RowPolicy::for_geometry(geometry);
     let max_rows = topology.bound_rows();
-    let policy = bank.resolved_prefill.rtx_routed;
-    let exl3_prefill = Exl3Prefill::from(policy);
+    let policy = topology.routed_programs(bank.resolved_prefill.rtx_routed);
     let pkg_root = package_root_beside(manifest_path, &catalog.package_name())?;
-    let capacities = row_policy.capacities(max_rows)?;
+    let capacities = policy.capacities(row_policy, max_rows)?;
 
     let mut out = Vec::with_capacity(topology.rtx_ranks);
     for rank in 0..topology.rtx_ranks {
@@ -479,7 +479,7 @@ pub fn preflight_fitq2_rtx_routed(
         let residency_refs: Vec<&_> = residencies.iter().collect();
         for &cap in &capacities {
             Exl3Execution::validate_planned_residencies(
-                &exl3_prefill.directory(&package, cap),
+                &package.join(policy.export(cap)),
                 &residency_refs,
                 geometry,
             )
@@ -1351,11 +1351,11 @@ pub(super) mod tests {
         fitq2::{fixture::generate as generate_io_fitq2_fixture, A8Block, MANIFEST},
         mapped_table::table_reactor_workspace_bytes,
     };
-    use cuteafd_loader_placement::plan::fitq_prefill::Policy;
+    use cuteafd_loader_placement::plan::{fitq_decode::RoutedPrograms, fitq_prefill::Policy};
     use cuteafd_loader_qwen4::{
         families::qwen4::fitq2::{
             test_fixture::{
-                install_fitq2_program_bank, write_qwen4_fitq2_snapshot, Qwen4Fitq2FixtureSpec,
+                add_int8_decode_programs, install_fitq2_program_bank, write_qwen4_fitq2_snapshot, Qwen4Fitq2FixtureSpec,
             },
             verify_program_bank, Fitq2DraftMemory, QWEN4_FITQ2_3BPW_PAIR, QWEN4_FITQ2_3P25_PAIR,
             QWEN4_FITQ2_3P75_PAIR, QWEN4_FITQ2_4BPW_PAIR, QWEN4_FITQ2_FLAT_3P5_PAIR,
@@ -1451,7 +1451,7 @@ pub(super) mod tests {
         let table = Qwen4Fitq2MemoryTable::build(
             &live.catalog, &live.topology, None, args.fitq_prefill, Some(&manifest), live.spark_reply,
         )?;
-        let draft = DraftExecution::plan(draft_view, plan, &manifest, live.topology.bound_rows())?;
+        let draft = DraftExecution::plan(draft_view, plan, &manifest, live.topology.bound_rows(), live.topology.decode)?;
         let memory = Fitq2DraftMemory {
             plan, workspace: draft.workspace(),
             // The generated stage programs declare no scratch.
@@ -1945,15 +1945,18 @@ pub(super) mod tests {
         let manifest = install_fitq2_program_bank(
             kit.path(), QWEN4_FITQ2_3BPW_PAIR, true, false, 4, true,
         )?;
+        add_int8_decode_programs(&manifest, QWEN4_FITQ2_3BPW_PAIR)?;
         let reply = SparkReplyFormat::Bf16;
-        for (ranks, layers, rows) in [
-            (1, 40, 2048), (1, 8, 2048), (2, 40, 4096), (2, 8, 4096),
-            (1, 0, 2752), (2, 0, 2752),
+        for (ranks, layers, rows, decode) in [
+            (1, 40, 2048, "exact"), (1, 8, 2048, "exact"), (2, 40, 4096, "exact"), (2, 8, 4096, "exact"),
+            (1, 0, 2752, "exact"), (2, 0, 2752, "exact"),
+            (1, 40, 2048, "int8"), (1, 40, 4096, "int8"), (2, 40, 4096, "int8"), (1, 40, 2048, "rtx:int8"),
         ] {
             let sparks = if layers == 40 { 0 } else { 2 };
             let topology = Qwen4Fitq2Topology::new(
                 ranks, sparks, layers, 40, rows, 1, 64, MountMode::DirectMount,
-            )?;
+            )?
+            .with_decode(&catalog, decode.parse().map_err(anyhow::Error::msg)?)?;
             let bank = verify_program_bank(
                 &catalog, &topology, &manifest, Request::Auto, reply, &vec![188; ranks],
             )?;
@@ -1983,12 +1986,15 @@ pub(super) mod tests {
                 let [scratch, output] = plan.workspace.requests;
                 assert_eq!(output, rows * catalog.geometry.hidden * 4);
                 assert_eq!(admitted.routed_budget_bytes()?, plan.arena_bytes + scratch + output);
-                let policy = opened.bank.resolved_prefill.rtx_routed;
+                let policy = opened.topology.routed_programs(opened.bank.resolved_prefill.rtx_routed);
                 plan.verify_mount(rank, rows, policy, &local)?;
                 assert!(plan.verify_mount(rank ^ 1, rows, policy, &local).is_err());
                 assert!(plan.verify_mount(rank, rows - 1, policy, &local).is_err());
-                let wrong = if policy == Policy::Exact { Policy::Int8 } else { Policy::Exact };
-                assert!(plan.verify_mount(rank, rows, wrong, &local).is_err());
+                let other = |p: Policy| if p == Policy::Exact { Policy::Int8 } else { Policy::Exact };
+                for wrong in [RoutedPrograms { prefill: other(policy.prefill), ..policy },
+                    RoutedPrograms { decode: other(policy.decode), ..policy }] {
+                    assert!(plan.verify_mount(rank, rows, wrong, &local).is_err());
+                }
                 assert!(plan.verify_mount(rank, rows, policy, &local[1..]).is_err());
             }
             // Equal total, different physical requests must fail before mounting any rank.

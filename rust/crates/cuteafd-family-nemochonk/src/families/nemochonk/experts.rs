@@ -942,7 +942,7 @@ impl<'a> MtpExpertsBackend<'a> {
             "NemoChonk native FITQ 2.0 MTP routed experts run A16 only (got {policy})"
         );
         let requests = fitq2_rtx_workspace_requests(geometry, package, 1, max_rows, policy, tile_order)?;
-        Ok(RtxWorkspace { rows: max_rows, policy, requests })
+        Ok(RtxWorkspace { rows: max_rows, policy: policy.into(), requests })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -995,8 +995,9 @@ impl<'a> MtpExpertsBackend<'a> {
         );
         let policy = workspace.policy;
         ensure!(
-            policy == fitq_prefill::Policy::Exact,
-            "NemoChonk native FITQ 2.0 MTP routed experts run A16 only (got {policy})"
+            policy == fitq_prefill::Policy::Exact.into(),
+            "NemoChonk native FITQ 2.0 MTP routed experts run A16 only (got {})",
+            policy.label()
         );
         let mtp_plan = cuteafd_loader_nemochonk::families::nemochonk::fitq2::plan_mtp_routed_staging(
             catalog, view, tile_order,
@@ -1271,7 +1272,7 @@ impl<'a> RoutedExperts<'a> {
             "NemoChonk native FITQ 2.0 trunk routed experts run A16 only (got {policy})"
         );
         let requests = fitq2_rtx_workspace_requests(geometry, package, tp, max_rows, policy, tile_order)?;
-        Ok(RtxWorkspace { rows: max_rows, policy, requests })
+        Ok(RtxWorkspace { rows: max_rows, policy: policy.into(), requests })
     }
 
     /// Load onboarded native FITQ 2.0 trunk routed experts onto 1 (`RtxShard::Whole`) or
@@ -1308,8 +1309,9 @@ impl<'a> RoutedExperts<'a> {
         );
         let policy = workspace.policy;
         ensure!(
-            policy == fitq_prefill::Policy::Exact,
-            "NemoChonk native FITQ 2.0 trunk routed experts run A16 only (got {policy})"
+            policy == fitq_prefill::Policy::Exact.into(),
+            "NemoChonk native FITQ 2.0 trunk routed experts run A16 only (got {})",
+            policy.label()
         );
 
         let mut loaded = Vec::with_capacity(world);

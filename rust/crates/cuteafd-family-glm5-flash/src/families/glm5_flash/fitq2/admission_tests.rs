@@ -152,7 +152,7 @@ fn glmf_fitq2_admit_local() -> Result<()> {
                 admit_local(&view, input, 188, &[3, 1][..tp], &package, policy, process)?;
             let workspace = admitted.fitq2_workspace.unwrap();
             assert_eq!(workspace.rows, 1024);
-            assert_eq!(workspace.policy, policy);
+            assert_eq!(workspace.policy, policy.into());
             // Independently retain the five C6 specializations and sum physical
             // owners from the binding layout, excluding aliases.
             use cuteafd_loader_placement::serving_capacity::{Exl3Epilogue, Exl3WorkspaceLayout};
