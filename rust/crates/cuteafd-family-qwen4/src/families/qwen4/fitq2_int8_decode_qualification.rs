@@ -29,7 +29,116 @@ fn int8_decode_device() -> Result<()> {
     })
 }
 
+/// Every stacked INT8 decode launch of the checkpoint (#1119) against its matrices launched one by one, plain and as a
+/// replayed graph.
+#[test]
+#[ignore = "requires an SM120 GPU and CUTEAFD_QWEN_INT8_ARGV (engine arguments)"]
+fn stacked_int8_decode_device() -> Result<()> {
+    let argv: Vec<String> = serde_json::from_str(&std::env::var("CUTEAFD_QWEN_INT8_ARGV")?)?;
+    let args = Invocation::try_parse_from(std::iter::once("int8-decode").chain(argv.iter().map(String::as_str)))?.engine;
+    let opened = crate::families::qwen4::open(&args)?;
+    let fitq2 = opened.fitq2.as_deref().context("expected a FITQ 2.0 checkpoint")?;
+    ensure!(fitq2.topology.decode.core == Policy::Int8, "expected --exl3-decode int8, got {}", fitq2.topology.decode);
+    opened.with_fitq2_moe_engine_media(&args, fitq2, None, || Ok(Default::default()), None, |engine| {
+        engine.prepare_serving_workspaces()?;
+        engine.stacked_int8_decode_case(&[1, 2, 4, 7, 8, 9, 16, 17, 32, 33, 64])
+    })
+}
+
+/// `bytes` of BF16 values in +-[0.25, 1), another set for every `seed`.
+fn bf16_noise(bytes: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..bytes / 2).flat_map(|_| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let bits = (state >> 40) as u16;
+        // Sign, exponent of 0.25 or 0.5, seven mantissa bits.
+        ((bits & 0x8000) | (0x3e80 + (bits & 0x80)) | (bits & 0x7f)).to_le_bytes()
+    }).collect()
+}
+
 impl Qwen4Engine<'_> {
+    fn stacked_int8_decode_case(&self, counts: &[usize]) -> Result<()> {
+        let device = self.gdn_banks[0].device;
+        let (stream, tag) = (self.execution_stream(), Tag::workspace("test/int8-decode-stack"));
+        let workspace = self.workspace_slot(0, true)?.borrow();
+        let w = workspace.as_ref().context("decode workspace")?;
+        let most = *counts.iter().max().context("no row counts")?;
+        let (rank, slot) = self.compact_slot(w)?;
+        let planes = &slot.projection()?.buffers;
+        // SAFETY (all four): the engine is idle and this is its one stream, drained before every host access.
+        let drain = || unsafe { self.library.cuda_stream_synchronize(stream) };
+        let read = |source: Buffer, bytes: usize| -> Result<Vec<u8>> {
+            drain()?;
+            let mut data = vec![0u8; bytes];
+            self.library.copy_d2h_quiescent(&mut data, Buffer { bytes, ..source })?;
+            Ok(data)
+        };
+        let input = Allocation::new(device, most * self.cfg.hidden * 2, tag)?;
+        let mut groups = 0;
+        for (index, layer) in self.weights.layers.iter().enumerate() {
+            for group in A8_STACKS {
+                if !group.iter().all(|(name, _)| layer.trellis_projections().any(|(n, _)| n == *name)) { continue; }
+                let (stack, matrices) = Self::layer_stack(rank, layer, group)
+                    .with_context(|| format!("layer {index}: {} runs its matrices one by one", group[0].0))?;
+                let (k, n) = (stack.key().input, stack.key().output());
+                let output = Allocation::new(device, most * n * 2, tag)?;
+                let alone = matrices.iter().map(|m| Allocation::new(device, most * m.shape[0] * 2, tag)).collect::<Result<Vec<_>, _>>()?;
+                for &rows in counts {
+                    let x = Buffer { bytes: rows * k * 2, ..input.buffer };
+                    // Fresh input rows, and nothing useful left in the planes the launch writes.
+                    let prepare = |seed: usize| -> Result<()> {
+                        drain()?;
+                        self.library.copy_h2d(x, &bf16_noise(x.bytes, (index * 1000 + rows * 10 + seed) as u64))?;
+                        for plane in ["a8", "accumulator"] {
+                            let plane = *planes.get(plane).with_context(|| format!("no {plane} plane"))?;
+                            self.library.copy_h2d(plane, &vec![0xa5 ^ seed as u8; plane.bytes])?;
+                        }
+                        Ok(self.library.copy_h2d(output.buffer, &vec![0xff; output.buffer.bytes])?)
+                    };
+                    let expected = || -> Result<Vec<u8>> {
+                        for ((name, _), out) in group.iter().zip(&alone) {
+                            self.compact_linear(w, layer, name, x.ptr, out.buffer.ptr, rows)?;
+                        }
+                        let parts = matrices.iter().zip(&alone).map(|(m, out)| read(out.buffer, rows * m.shape[0] * 2)).collect::<Result<Vec<_>>>()?;
+                        Ok((0..rows).flat_map(|row| matrices.iter().zip(&parts)
+                            .flat_map(move |(m, part)| part[row * m.shape[0] * 2..(row + 1) * m.shape[0] * 2].iter().copied())).collect())
+                    };
+                    let launch = || self.compact_stacked(w, layer, group, x.ptr, output.buffer, rows);
+                    prepare(0)?;
+                    let want = expected()?;
+                    prepare(0)?;
+                    ensure!(launch()?, "nothing launched");
+                    ensure!(read(output.buffer, rows * n * 2)? == want, "layer {index} {} at {rows} rows differs", group[0].0);
+                    // SAFETY: the segment only launches on this stream, and every operand outlives the graph.
+                    unsafe { self.library.cuda_graph_begin_capture(stream)? };
+                    let captured = launch();
+                    let graph = unsafe { self.library.cuda_graph_end_capture_for_test(stream) }?;
+                    let replayed = (|| -> Result<()> {
+                        captured?;
+                        for seed in 1..4 {
+                            prepare(seed)?;
+                            let want = expected()?;
+                            prepare(seed)?;
+                            unsafe { self.library.cuda_graph_launch(graph, stream)? };
+                            ensure!(read(output.buffer, rows * n * 2)? == want,
+                                "layer {index} {} at {rows} rows: replay {seed} differs", group[0].0);
+                        }
+                        Ok(())
+                    })();
+                    drain()?;
+                    unsafe { self.library.cuda_graph_exec_destroy(graph)? };
+                    replayed?;
+                }
+                groups += 1;
+            }
+        }
+        ensure!(groups > 0, "no layer has a stacked group");
+        println!("stacked INT8 decode: {groups} groups, the same bytes at rows {counts:?}, plain and in replayed graphs");
+        Ok(())
+    }
+
     fn int8_decode_case(&self, dir: &std::path::Path) -> Result<()> {
         let case: Case = serde_json::from_slice(&std::fs::read(dir.join("case.json"))?)?;
         let most = *case.rows.iter().max().context("no row counts")?;

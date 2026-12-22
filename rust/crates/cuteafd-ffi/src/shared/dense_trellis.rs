@@ -27,6 +27,9 @@ const OUTPUT: &[&str] = &["input", "svh", "output"];
 const FUSED_EGRESS: &[&str] = &["x", "payload", "suh", "svh", "scratch", "output"];
 const FUSED_RAW: &[&str] = &["x", "payload", "suh", "scratch", "output"];
 const A8_FUSED: &[&str] = &["x", "suh", "payload", "scratch", "output"];
+mod a8_stack;
+pub use a8_stack::{package_a8_stack, A8Stack, A8StackBuffers, A8StackBundle, A8StackKey};
+
 /// Split-K partial tiles the FITQ A8 GEMM keeps (`_fitq_a8._A8_SK_MAX_TILES`).
 const A8_SPLIT_K_MAX_TILES: usize = 160;
 

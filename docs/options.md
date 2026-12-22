@@ -1836,14 +1836,19 @@ one part at INT8 is a diagnostic, not INT8 decode.
 - **Programs:** the package must carry them. They are off by default: build with `-DCUTEAFD_FITQ_A8_DECODE=ON`, or
   `CUTEAFD_WIP_FITQ_A8_DECODE=ON` for a WIP slot. This adds one dense core program per projection shape
   and one input step per input width (`trellis_..._a8_decode`), and the routed exports `m1-a8-decode`, `m16-a8-decode` and `m64-a8-decode`.
+  It also adds the programs that run several matrices of one input in one launch. A package without those is refused.
   FITQ 2.0 uses FP32 row scales and requires programs tagged with `fitq_abi=1`.
 - **How a step picks its program:** the dense core goes by phase, so every decode and verify step runs the INT8 core and
   prefill keeps its own. The routed experts go by row count, as at 16 bits: steps of up to 64 rows run the INT8 decode
   exports, so the short last step of a prompt does too, and wider steps run the smallest prefill export that holds them
   (`m256` and up, also with `PREFILL_ROWS=128`).
 - **Stays at 16 bits:** the LM head and an external drafter.
-- **Memory:** the decode slot of each card gets one INT8 scratch buffer sized for 64 rows. The routed INT8 exports use
-  the buffers of the 16-bit ones.
+- **One launch for matrices with the same input:** the shared expert's gate and up run together, and so do the
+  attention's `q`, `k`, `v` and `index_qk`. The weights stay as they are and the output bits don't change. A layer whose
+  matrices differ in code or input signs runs them one by one. The start-up line `Qwen4 trellis input rotations` counts
+  the groups that run as one launch (`int8_decode_stacks`).
+- **Memory:** the decode slot of each card gets one INT8 scratch buffer sized for 64 rows, and its row buffer grows to the
+  widest of these launches. The routed INT8 exports use the buffers of the 16-bit ones.
 
 A row's result does not depend on how many rows run beside it, so speculative decoding stays lossless. Quality and speed
 against 16-bit decode have not been measured on any checkpoint yet.

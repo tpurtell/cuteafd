@@ -132,9 +132,11 @@ def supports_fitq_a8(source: Path | None = None) -> bool:
 
 
 def supports_fitq_a8_decode(source: Path | None = None) -> bool:
-    """True when the verified SparkInfer tree compiles the dense FITQ INT8 decode core with a shared input step (#1111)."""
+    """True when the verified SparkInfer tree compiles the dense FITQ INT8 decode core with a shared input step (#1111)
+    and the launch of several matrices of one input (#1119)."""
     abi = _default_source(source) / "b12x" / "integration" / "cuteafd" / "trellis_linear.py"
-    return abi.is_file() and "def compile_trellis_linear_a8_decode_prequant_aot(" in abi.read_text(encoding="utf-8")
+    text = abi.read_text(encoding="utf-8") if abi.is_file() else ""
+    return all(f"def compile_trellis_linear_a8_decode_{part}_aot(" in text for part in ("prequant", "stacked"))
 
 
 def require_fitq_a8_decode(source: Path | None = None, revision: str | None = None) -> None:
