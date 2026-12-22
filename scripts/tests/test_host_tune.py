@@ -272,6 +272,55 @@ def test_persist_prints_only_unit(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize("role,threshold", [("coordinator", 50), ("spark", 200)])
+def test_install_applies_persists_and_uninstalls(tmp_path, role, threshold):
+    latencies = fixture(tmp_path, role)
+    original = snapshot(tmp_path)
+    deep = [tmp_path / f"devices/system/cpu/cpu{cpu}/cpuidle/state{index}/disable"
+            for cpu in (0, 1) for index, latency in enumerate(latencies) if latency >= threshold]
+    script = tmp_path / "usr/local/sbin/cuteafd-host-tune"
+    unit = tmp_path / "etc/systemd/system/cuteafd-host-tune.service"
+    link = tmp_path / "etc/systemd/system/multi-user.target.wants/cuteafd-host-tune.service"
+
+    dry = run(tmp_path, "install", "--role", role, "--dry-run", unprivileged=True)
+    assert dry.returncode == 0, dry.stderr
+    assert snapshot(tmp_path) == original
+    for path in [*deep, script, unit, link]:
+        assert str(path) in dry.stdout
+    assert all(line.startswith(("DRY-RUN ", "role=")) for line in dry.stdout.splitlines())
+
+    assert "[differs] boot unit" in run(tmp_path, "report", "--role", role).stdout
+    result = run(tmp_path, "install", "--role", role)
+    assert result.returncode == 0, result.stderr
+    assert "[pass] boot unit" in result.stdout
+    assert "disable: 0 | target=1" not in result.stdout
+    assert script.read_bytes() == SCRIPT.read_bytes()
+    assert script.stat().st_mode & 0o777 == 0o755
+    assert unit.read_text() == run(tmp_path, "persist", "--role", role).stdout.split("\n", 1)[1]
+    assert link.resolve() == unit
+    assert all(path.read_text() == "1\n" for path in deep)
+    installed = snapshot(tmp_path)
+    assert run(tmp_path, "install", "--role", role).returncode == 0
+    assert snapshot(tmp_path) == installed
+
+    assert run(tmp_path, "uninstall", "--role", role, "--dry-run").returncode == 0
+    assert snapshot(tmp_path) == installed
+    result = run(tmp_path, "uninstall", "--role", role)
+    assert result.returncode == 0, result.stderr
+    assert not script.exists() and not unit.exists() and not link.is_symlink()
+    assert all(path.read_text() == "0\n" for path in deep)
+
+
+def test_failed_apply_installs_nothing(tmp_path):
+    fixture(tmp_path, "spark")
+    (tmp_path / "swapon.txt").unlink()
+    result = run(tmp_path, "install", "--role", "spark")
+    assert result.returncode == 1
+    assert "Cannot safely apply swap policy" in result.stderr
+    assert not (tmp_path / "usr").exists()
+    assert not (tmp_path / "etc/systemd/system/cuteafd-host-tune.service").exists()
+
+
 @pytest.mark.parametrize("args", [("--role", "invalid"), ("--role",), ("report", "apply"),
                                    ("report", "--dry-run"), ("--unknown",)])
 def test_invalid_arguments(tmp_path, args):
