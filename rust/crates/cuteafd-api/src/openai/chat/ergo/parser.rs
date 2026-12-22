@@ -214,6 +214,7 @@ pub struct ErgoOutputParser {
     stream_args: ArgStream,
     stop_suppressed: bool,
     allow_post_stop_markers: bool,
+    saw_suppressed_stop: bool,
 }
 
 impl ErgoOutputParser {
@@ -236,6 +237,7 @@ impl ErgoOutputParser {
             stream_args: ArgStream::new(stream_args),
             stop_suppressed: false,
             allow_post_stop_markers: false,
+            saw_suppressed_stop: false,
         }
     }
 
@@ -243,6 +245,16 @@ impl ErgoOutputParser {
         self.stop_suppressed = policy.eos_stop_suppressed(0);
         self.allow_post_stop_markers = policy.ignore_eos || policy.min_tokens > 0;
         self
+    }
+
+    pub fn on_suppressed_stop(&mut self) -> Vec<OutputChunk> {
+        self.saw_suppressed_stop = true;
+        self.allow_post_stop_markers = true;
+        let mut out = Vec::new();
+        if self.mode == Mode::Call && !matches!(self.call, CallState::Streaming(_)) {
+            self.recover_or_fail("suppressed stop during Ergo tool call", true, &mut out);
+        }
+        out
     }
 
     fn recover_or_fail(&mut self, message: impl Into<String>, emit_pending: bool, out: &mut Vec<OutputChunk>) {
@@ -445,12 +457,14 @@ impl ErgoOutputParser {
                 0 if self.mode == Mode::Reasoning => {},
                 0 if self.stop_suppressed || self.allow_post_stop_markers => {}
                 0 => self.fail("unexpected Ergo reasoning opener after content"),
+                1 if self.saw_suppressed_stop => {}
                 1 if self.mode == Mode::Content && self.options.tools.is_some() => self.mode = Mode::Call,
                 1 if self.mode == Mode::Reasoning && self.options.tools.is_some() => {
                     if !(self.stop_suppressed || self.allow_post_stop_markers) {
                         self.fail("Ergo tool call before reasoning close");
                     }
                 }
+                2 if self.saw_suppressed_stop && marker == CALL_CLOSE => {}
                 3 => {
                     self.mode = Mode::Done;
                     self.stop = Some(GlmStop::Sequence(marker));
@@ -461,6 +475,8 @@ impl ErgoOutputParser {
                         self.mode = Mode::Done;
                         self.stop = Some(GlmStop::Marker(marker));
                         self.pending.clear();
+                    } else {
+                        self.saw_suppressed_stop = true;
                     }
                 }
             }
@@ -511,5 +527,8 @@ impl TextParser for ErgoOutputParser {
         if suppressed {
             self.allow_post_stop_markers = true;
         }
+    }
+    fn on_suppressed_stop(&mut self) -> Vec<OutputChunk> {
+        ErgoOutputParser::on_suppressed_stop(self)
     }
 }

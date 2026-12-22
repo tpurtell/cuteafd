@@ -233,6 +233,9 @@ pub struct ErnieOutputParser {
     /// Request enabled `ignore_eos` or `min_tokens > 0`: post-EOS protocol markers
     /// (such as `<|ernie:im_start|>`) are dropped instead of failing the response.
     allow_post_stop_markers: bool,
+    /// True once a suppressed stop occurred; subsequent tool-call markers are
+    /// ignored so post-EOS continuations never emit new tool calls.
+    saw_suppressed_stop: bool,
 }
 
 impl ErnieOutputParser {
@@ -246,13 +249,24 @@ impl ErnieOutputParser {
             .collect::<Result<_, String>>()?;
         Ok(Self { options, schemas, mode, pending: String::new(), raw: String::new(), call: None, block_calls: 0,
             after_block: false, calls: 0, stop: None, error: None, done: false, stream_args: ArgStream::new(stream_args),
-            stop_suppressed: false, allow_post_stop_markers: false })
+            stop_suppressed: false, allow_post_stop_markers: false, saw_suppressed_stop: false })
     }
 
     pub fn with_stop_policy(mut self, policy: cuteafd_core::StopPolicy) -> Self {
         self.stop_suppressed = policy.eos_stop_suppressed(0);
         self.allow_post_stop_markers = policy.ignore_eos || policy.min_tokens > 0;
         self
+    }
+
+    pub fn on_suppressed_stop(&mut self) -> Vec<OutputChunk> {
+        self.saw_suppressed_stop = true;
+        self.allow_post_stop_markers = true;
+        let mut out = Vec::new();
+        if matches!(self.mode, Mode::Block | Mode::Invoke) {
+            self.lose("suppressed stop during ERNIE tool block", &mut out);
+            self.mode = Mode::Content;
+        }
+        out
     }
 
     fn emit(&self, text: String, out: &mut Vec<OutputChunk>) {
@@ -331,6 +345,7 @@ impl ErnieOutputParser {
             END | MASK => {
                 if self.stop_suppressed {
                     // Stop suppressed: drop the turn-end marker and keep streaming.
+                    self.saw_suppressed_stop = true;
                 } else if !reasoning || self.allow_post_stop_markers {
                     let trailing = !self.pending.trim().is_empty();
                     self.end(GlmStop::Marker(marker));
@@ -341,6 +356,7 @@ impl ErnieOutputParser {
                     self.fail(format!("ERNIE unexpected generated protocol marker {marker} in reasoning"));
                 }
             }
+            CALL | CALL_END if self.saw_suppressed_stop => {}
             // No tools declared: a generated call marker ends the turn as a
             // plain stop unless stop is suppressed.
             CALL | CALL_END if !tools => {
@@ -503,5 +519,8 @@ impl TextParser for ErnieOutputParser {
         if suppressed {
             self.allow_post_stop_markers = true;
         }
+    }
+    fn on_suppressed_stop(&mut self) -> Vec<OutputChunk> {
+        ErnieOutputParser::on_suppressed_stop(self)
     }
 }

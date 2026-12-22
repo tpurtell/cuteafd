@@ -81,6 +81,7 @@ where
     Ok(collected)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone)]
 struct ScriptedMatcher {
     sequence: Vec<u32>,
@@ -88,6 +89,7 @@ struct ScriptedMatcher {
     pos: usize,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl ScriptedMatcher {
     fn fill_bitmask(&mut self, mask: &mut [u32]) -> Result<bool> {
         mask.fill(0);
@@ -119,6 +121,7 @@ impl ScriptedMatcher {
 
 enum Matcher<'a> {
     Native(CuteafdXGrammarMatcher<'a>),
+    #[cfg(any(test, feature = "test-support"))]
     Scripted(ScriptedMatcher),
 }
 
@@ -126,6 +129,7 @@ impl<'a> Matcher<'a> {
     fn fill_bitmask(&mut self, mask: &mut [u32]) -> Result<bool> {
         match self {
             Self::Native(m) => m.fill_bitmask(mask),
+            #[cfg(any(test, feature = "test-support"))]
             Self::Scripted(m) => m.fill_bitmask(mask),
         }
     }
@@ -133,6 +137,7 @@ impl<'a> Matcher<'a> {
     fn accept_token(&mut self, token: u32) -> Result<bool> {
         match self {
             Self::Native(m) => m.accept_token(token),
+            #[cfg(any(test, feature = "test-support"))]
             Self::Scripted(m) => m.accept_token(token),
         }
     }
@@ -140,6 +145,7 @@ impl<'a> Matcher<'a> {
     fn fork(&self) -> Result<Self> {
         match self {
             Self::Native(m) => Ok(Self::Native(m.fork()?)),
+            #[cfg(any(test, feature = "test-support"))]
             Self::Scripted(m) => Ok(Self::Scripted(m.clone())),
         }
     }
@@ -162,6 +168,7 @@ pub struct State<'a> {
     /// it (`terminated`), and any mask asked for meanwhile admits only stops.
     terminated: bool,
 }
+#[cfg(any(test, feature = "test-support"))]
 impl State<'static> {
     /// Pure-CPU scripted grammar state for scheduler unit tests: requires
     /// `sequence` in order, then permits only `stops` so the grammar terminates

@@ -44,7 +44,7 @@ pub struct MistralParserOptions {
 enum Mode { Reasoning, Content, Name, Arguments, AfterCall, Done }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Marker { ThinkOpen, ThinkClose, Call, Stop, Sequence }
+enum Marker { ThinkOpen, ThinkClose, Call, Stop, Sequence, Ignore }
 
 /// A call being read; nothing of it goes out before its arguments close.
 #[derive(Debug, Default)]
@@ -111,6 +111,7 @@ pub struct MistralOutputParser {
     /// out unreadable has already been streamed and cannot be retracted.
     streamed: bool,
     stop_suppressed: bool,
+    saw_suppressed_stop: bool,
 }
 
 impl MistralOutputParser {
@@ -124,7 +125,8 @@ impl MistralOutputParser {
         options.stop_sequences.retain(|sequence| !sequence.is_empty());
         Self { options, mode: Mode::Content, pending: String::new(), call: None, calls: 0,
             content_started: false, held_whitespace: String::new(), stop: None,
-            stream_args: ArgStream::new(stream_args), streamed: false, stop_suppressed: false }
+            stream_args: ArgStream::new(stream_args), streamed: false,
+            stop_suppressed: false, saw_suppressed_stop: false }
     }
 
     pub fn with_stop_policy(mut self, policy: cuteafd_core::StopPolicy) -> Self {
@@ -134,6 +136,17 @@ impl MistralOutputParser {
 
     pub fn set_stop_suppressed(&mut self, suppressed: bool) {
         self.stop_suppressed = suppressed;
+    }
+
+    pub fn on_suppressed_stop(&mut self) -> Vec<OutputChunk> {
+        self.saw_suppressed_stop = true;
+        let mut out = Vec::new();
+        if self.call.is_some() && !self.streamed {
+            self.lose("suppressed stop during Mistral tool call", &mut out);
+        } else if self.mode == Mode::AfterCall {
+            self.mode = Mode::Content;
+        }
+        out
     }
 
     fn tools_enabled(&self) -> bool { self.options.tools.is_some() }
@@ -150,7 +163,10 @@ impl MistralOutputParser {
 
     fn markers(&self) -> Vec<(&str, Marker)> {
         let mut markers = vec![(THINK_OPEN, Marker::ThinkOpen), (THINK_CLOSE, Marker::ThinkClose)];
-        if self.tools_enabled() {
+        if self.saw_suppressed_stop {
+            markers.push((TOOL_CALLS, Marker::Ignore));
+            markers.push((ARGS, Marker::Ignore));
+        } else if self.tools_enabled() {
             if self.mode == Mode::Content { markers.push((TOOL_CALLS, Marker::Call)); }
         } else {
             markers.push((TOOL_CALLS, Marker::Stop));
@@ -192,8 +208,11 @@ impl MistralOutputParser {
             Marker::Stop => {
                 if !self.stop_suppressed {
                     self.halt(GlmStop::Marker(marker));
+                } else {
+                    self.saw_suppressed_stop = true;
                 }
             }
+            Marker::Ignore => {}
             Marker::Sequence => self.halt(GlmStop::Sequence(marker)),
         }
         self.mode != Mode::Done
@@ -309,6 +328,10 @@ impl MistralOutputParser {
 
     /// After a call: another `[TOOL_CALLS]`, or text that is dropped.
     fn step_after_call(&mut self, finishing: bool) -> bool {
+        if self.saw_suppressed_stop {
+            self.mode = Mode::Content;
+            return true;
+        }
         if let Some(at) = self.pending.find(TOOL_CALLS) {
             let dropped: String = self.pending.drain(..at + TOOL_CALLS.len()).collect();
             if !dropped[..at].trim().is_empty() { tracing::warn!("text after a Mistral tool call dropped"); }
@@ -415,6 +438,7 @@ impl TextParser for MistralOutputParser {
     fn tool_calls(&self) -> usize { self.calls }
 
     fn set_stop_suppressed(&mut self, suppressed: bool) { MistralOutputParser::set_stop_suppressed(self, suppressed) }
+    fn on_suppressed_stop(&mut self) -> Vec<OutputChunk> { MistralOutputParser::on_suppressed_stop(self) }
 }
 
 /// Characters that cannot be part of a tool name.

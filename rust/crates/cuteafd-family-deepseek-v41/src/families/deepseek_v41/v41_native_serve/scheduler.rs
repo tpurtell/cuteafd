@@ -117,6 +117,9 @@ impl Active<'_> {
         if grammar_terminated && suppressed {
             self.constraint = None;
         }
+        if suppressed && (is_eos || grammar_terminated) {
+            self.job.finish_detail.note_suppressed_stop(generated_before);
+        }
         let stop = !suppressed && (is_eos || grammar_terminated);
         let looped = self.loop_abort.push_with_policy(token, generated_before, policy);
         self.buffered += 1;
@@ -5003,6 +5006,18 @@ mod loop_abort_tests {
         assert!(def_req.finished);
         assert!(def_req.generated < 2_000, "default policy must still loop-abort");
         assert_eq!(def_req.job.finish_detail.name(), Some("repetition"));
+
+        // 6. Client disconnect while emitting only ignored EOS tokens is detected immediately.
+        let (mut disc_req, disc_rx) = active_with_stop(&dir, 131_072, true, 0, shipped());
+        disc_req.emit(&[1]).unwrap();
+        assert_eq!(disc_req.job.finish_detail.first_suppressed_stop(), Some(0));
+        assert!(!disc_req.finished);
+        drop(disc_rx);
+        let err = disc_req
+            .emit(&[1])
+            .expect_err("V4.1 must detect disconnected client on ignored EOS");
+        assert!(err.to_string().contains("client disconnected"), "unexpected error: {err:#}");
+        assert_eq!(disc_req.generated, 1);
     }
 }
 

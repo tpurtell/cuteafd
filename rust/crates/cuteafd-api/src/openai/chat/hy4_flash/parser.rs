@@ -64,6 +64,7 @@ pub struct Hy4OutputParser {
     stream_args: ArgStream,
     json_answer: bool,
     stop_suppressed: bool,
+    saw_suppressed_stop: bool,
 }
 
 impl Hy4OutputParser {
@@ -88,6 +89,7 @@ impl Hy4OutputParser {
             stream_args: ArgStream::new(stream_args),
             json_answer: false,
             stop_suppressed: false,
+            saw_suppressed_stop: false,
         }
     }
 
@@ -98,6 +100,27 @@ impl Hy4OutputParser {
 
     pub fn set_stop_suppressed(&mut self, suppressed: bool) {
         self.stop_suppressed = suppressed;
+    }
+
+    pub fn on_suppressed_stop(&mut self) -> Vec<OutputChunk> {
+        self.saw_suppressed_stop = true;
+        let mut out = Vec::new();
+        if let Some(mut call) = self.call.take() {
+            call.raw_text.push_str(&std::mem::take(&mut self.pending));
+            self.emit_content(call.raw_text, &mut out);
+        }
+        if matches!(
+            self.mode,
+            Mode::CallsBlock
+                | Mode::CallName
+                | Mode::ArgKey
+                | Mode::ArgValueStart
+                | Mode::ArgValue
+                | Mode::ArgKeyOrEnd
+        ) {
+            self.mode = Mode::Content;
+        }
+        out
     }
 
     pub(crate) fn reasoning_excludes() -> Vec<&'static str> {
@@ -214,6 +237,10 @@ impl Hy4OutputParser {
     }
 
     fn emit_completed_call(&mut self, call: PendingCall, out: &mut Vec<OutputChunk>) {
+        if self.saw_suppressed_stop {
+            self.emit_content(call.raw_text, out);
+            return;
+        }
         let name = call.name.trim();
         if name.is_empty() || !name_is_readable(name, self.options.tools.as_deref()) {
             self.emit_content(call.raw_text, out);
@@ -250,6 +277,7 @@ impl Hy4OutputParser {
                     self.emit_reasoning(before, out);
                     if is_stop {
                         if self.stop_suppressed && !matched.is_empty() {
+                            self.saw_suppressed_stop = true;
                             self.pending.drain(..pos + matched.len());
                             return true;
                         }
@@ -280,6 +308,8 @@ impl Hy4OutputParser {
                 }
                 let markers: &[&str] = if self.mode == Mode::JsonAnswer {
                     &[]
+                } else if self.saw_suppressed_stop {
+                    &[THINK_OPEN, TOOL_CALLS_OPEN, TOOL_CALL_OPEN, TOOL_CALLS_CLOSE, TOOL_CALL_CLOSE]
                 } else {
                     &[THINK_OPEN, TOOL_CALLS_OPEN, TOOL_CALL_OPEN]
                 };
@@ -312,6 +342,7 @@ impl Hy4OutputParser {
                     self.emit_content(before, out);
                     if is_stop {
                         if self.stop_suppressed && !matched.is_empty() {
+                            self.saw_suppressed_stop = true;
                             self.pending.drain(..pos + matched.len());
                             return true;
                         }
@@ -323,6 +354,10 @@ impl Hy4OutputParser {
                     if matched == THINK_OPEN {
                         self.pending.drain(..pos + matched.len());
                         self.mode = Mode::Reasoning;
+                        return true;
+                    }
+                    if self.saw_suppressed_stop {
+                        self.pending.drain(..pos + matched.len());
                         return true;
                     }
                     if !self.tools_enabled() {
@@ -360,6 +395,7 @@ impl Hy4OutputParser {
                 if let Some((pos, matched, is_stop)) = self.find_earliest(&markers, true) {
                     if is_stop {
                         if self.stop_suppressed && !matched.is_empty() {
+                            self.saw_suppressed_stop = true;
                             self.pending.drain(..pos + matched.len());
                             self.mode = Mode::Content;
                             return true;
@@ -404,6 +440,7 @@ impl Hy4OutputParser {
                             self.emit_content(call.raw_text, out);
                         }
                         if self.stop_suppressed && !matched.is_empty() {
+                            self.saw_suppressed_stop = true;
                             self.mode = Mode::Content;
                             return true;
                         }
@@ -443,6 +480,7 @@ impl Hy4OutputParser {
                             self.emit_content(call.raw_text, out);
                         }
                         if self.stop_suppressed && !matched.is_empty() {
+                            self.saw_suppressed_stop = true;
                             self.mode = Mode::Content;
                             return true;
                         }
@@ -477,6 +515,7 @@ impl Hy4OutputParser {
                             self.emit_content(call.raw_text, out);
                         }
                         if self.stop_suppressed && !matched.is_empty() {
+                            self.saw_suppressed_stop = true;
                             self.mode = Mode::Content;
                             return true;
                         }
@@ -506,6 +545,7 @@ impl Hy4OutputParser {
                             self.emit_content(call.raw_text, out);
                         }
                         if self.stop_suppressed && !matched.is_empty() {
+                            self.saw_suppressed_stop = true;
                             self.mode = Mode::Content;
                             return true;
                         }
@@ -546,6 +586,7 @@ impl Hy4OutputParser {
                             self.emit_content(call.raw_text, out);
                         }
                         if self.stop_suppressed && !matched.is_empty() {
+                            self.saw_suppressed_stop = true;
                             self.mode = Mode::Content;
                             return true;
                         }
@@ -605,5 +646,9 @@ impl TextParser for Hy4OutputParser {
 
     fn set_stop_suppressed(&mut self, suppressed: bool) {
         Hy4OutputParser::set_stop_suppressed(self, suppressed)
+    }
+
+    fn on_suppressed_stop(&mut self) -> Vec<OutputChunk> {
+        Hy4OutputParser::on_suppressed_stop(self)
     }
 }

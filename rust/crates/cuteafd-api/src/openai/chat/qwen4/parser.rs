@@ -89,7 +89,7 @@ enum Mode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Marker { ThinkOpen, ThinkClose, Call, Stop, Sequence }
+enum Marker { ThinkOpen, ThinkClose, Call, Stop, Sequence, Ignore }
 
 /// A call being read; nothing of it goes out before its closing tag.
 #[derive(Debug, Default)]
@@ -127,6 +127,7 @@ pub struct QwenOutputParser {
     /// out unreadable has already been streamed and cannot be retracted.
     streamed: bool,
     stop_suppressed: bool,
+    saw_suppressed_stop: bool,
 }
 
 impl QwenOutputParser {
@@ -151,7 +152,8 @@ impl QwenOutputParser {
         let mode = if options.thinking { Mode::Reasoning } else { Mode::Content };
         Self { options, turn_markers, mode, pending: String::new(), call: None, calls: 0,
             content_started: false, held_whitespace: String::new(), stop: None,
-            stream_args: ArgStream::new(stream_args), streamed: false, stop_suppressed: false }
+            stream_args: ArgStream::new(stream_args), streamed: false,
+            stop_suppressed: false, saw_suppressed_stop: false }
     }
 
     pub fn with_stop_policy(mut self, policy: cuteafd_core::StopPolicy) -> Self {
@@ -161,6 +163,17 @@ impl QwenOutputParser {
 
     pub fn set_stop_suppressed(&mut self, suppressed: bool) {
         self.stop_suppressed = suppressed;
+    }
+
+    pub fn on_suppressed_stop(&mut self) -> Vec<OutputChunk> {
+        self.saw_suppressed_stop = true;
+        let mut out = Vec::new();
+        if self.call.is_some() && !self.streamed {
+            let pending = std::mem::take(&mut self.pending);
+            if let Some(call) = self.call.as_mut() { call.text.push_str(&pending); }
+            self.lose("suppressed stop during tool call", &mut out);
+        }
+        out
     }
 
     /// Consume generated text; returns the chunks it completes.
@@ -216,7 +229,10 @@ impl QwenOutputParser {
     fn markers(&self) -> Vec<(&str, Marker)> {
         let mut markers = vec![(THINK_OPEN, Marker::ThinkOpen), (THINK_CLOSE, Marker::ThinkClose)];
         markers.extend(self.turn_markers.iter().map(|marker| (*marker, Marker::Stop)));
-        if self.tools_enabled() {
+        if self.saw_suppressed_stop {
+            markers.push((TOOL_CALL, Marker::Ignore));
+            markers.push((TOOL_CALL_END, Marker::Ignore));
+        } else if self.tools_enabled() {
             if self.mode == Mode::Content { markers.push((TOOL_CALL, Marker::Call)); }
         } else {
             markers.push((TOOL_CALL, Marker::Stop));
@@ -258,8 +274,11 @@ impl QwenOutputParser {
             Marker::Stop => {
                 if !self.stop_suppressed {
                     self.halt(GlmStop::Marker(marker));
+                } else {
+                    self.saw_suppressed_stop = true;
                 }
             }
+            Marker::Ignore => {}
             Marker::Sequence => self.halt(GlmStop::Sequence(marker)),
         }
         self.mode != Mode::Done
@@ -589,6 +608,7 @@ impl TextParser for QwenOutputParser {
     fn stop(&self) -> Option<&GlmStop> { QwenOutputParser::stop(self) }
     fn tool_calls(&self) -> usize { QwenOutputParser::tool_calls(self) }
     fn set_stop_suppressed(&mut self, suppressed: bool) { QwenOutputParser::set_stop_suppressed(self, suppressed) }
+    fn on_suppressed_stop(&mut self) -> Vec<OutputChunk> { QwenOutputParser::on_suppressed_stop(self) }
 }
 
 fn arguments(content: String) -> OutputChunk { OutputChunk::ToolArgumentsDelta { content } }

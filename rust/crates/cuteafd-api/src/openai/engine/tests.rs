@@ -2133,5 +2133,85 @@ async fn messages_and_responses_forward_ignore_eos_and_min_tokens_to_native_engi
         .unwrap();
     assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
 
-    assert_eq!(*seen.lock().unwrap(), vec![(true, 10), (true, 12)]);
+    // Structured response format + min_tokens > 0 or ignore_eos: true -> 400 on both
+    // /v1/responses and /v1/messages; text format remains allowed.
+    for (path, body) in [
+        (
+            "/v1/responses",
+            json!({
+                "model": "test-glm",
+                "max_output_tokens": 32,
+                "min_tokens": 10,
+                "input": "Return JSON",
+                "text": {"format": {"type": "json_object"}}
+            }),
+        ),
+        (
+            "/v1/responses",
+            json!({
+                "model": "test-glm",
+                "max_output_tokens": 32,
+                "ignore_eos": true,
+                "input": "Return JSON",
+                "text": {"format": {"type": "json_schema", "name": "ans", "schema": {"type": "object"}}}
+            }),
+        ),
+        (
+            "/v1/messages",
+            json!({
+                "model": "test-glm",
+                "max_tokens": 32,
+                "min_tokens": 10,
+                "messages": [{"role": "user", "content": "Return JSON"}],
+                "output_config": {"format": {"type": "json_schema", "schema": {"type": "object"}}}
+            }),
+        ),
+        (
+            "/v1/messages",
+            json!({
+                "model": "test-glm",
+                "max_tokens": 32,
+                "ignore_eos": true,
+                "messages": [{"role": "user", "content": "Return JSON"}],
+                "output_config": {"format": {"type": "json_schema", "schema": {"type": "object"}}}
+            }),
+        ),
+    ] {
+        let res = app
+            .clone()
+            .oneshot(
+                axum::http::Request::post(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{path} {body}");
+    }
+
+    let ok_text_resp = app
+        .clone()
+        .oneshot(
+            axum::http::Request::post("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "test-glm",
+                        "max_output_tokens": 24,
+                        "ignore_eos": true,
+                        "min_tokens": 6,
+                        "input": "Hi",
+                        "text": {"format": {"type": "text"}}
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_text_resp.status(), StatusCode::OK);
+    let _ = axum::body::to_bytes(ok_text_resp.into_body(), 1 << 20).await.unwrap();
+
+    assert_eq!(*seen.lock().unwrap(), vec![(true, 10), (true, 12), (true, 6)]);
 }

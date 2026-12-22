@@ -73,7 +73,7 @@ pub enum GlmStop {
 enum Mode { Reasoning, Content, Name, Key, ValueStart, Value, KeyOrEnd, Skip, Lost(&'static str), Done }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Marker { ThinkOpen, ThinkClose, Call, Stop, Sequence }
+enum Marker { ThinkOpen, ThinkClose, Call, Stop, Sequence, Ignore }
 
 // Answer text and Ling tool containers track quotes independently.
 // A backslash can end a chunk.
@@ -136,6 +136,7 @@ pub struct GlmOutputParser {
     /// out unreadable has already been streamed and cannot be retracted.
     streamed: bool,
     stop_suppressed: bool,
+    saw_suppressed_stop: bool,
 }
 
 impl GlmOutputParser {
@@ -150,7 +151,7 @@ impl GlmOutputParser {
         let mode = if options.thinking { Mode::Reasoning } else { Mode::Content };
         Self { options, mode, ling_roles: false, json_answer: None, pending: String::new(), call: None, calls: 0, content_started: false,
             held_whitespace: String::new(), stop: None, stream_args: ArgStream::new(stream_args),
-            streamed: false, stop_suppressed: false }
+            streamed: false, stop_suppressed: false, saw_suppressed_stop: false }
     }
 
     pub fn with_stop_policy(mut self, policy: cuteafd_core::StopPolicy) -> Self {
@@ -160,6 +161,16 @@ impl GlmOutputParser {
 
     pub fn set_stop_suppressed(&mut self, suppressed: bool) {
         self.stop_suppressed = suppressed;
+    }
+
+    pub fn on_suppressed_stop(&mut self) -> Vec<OutputChunk> {
+        self.saw_suppressed_stop = true;
+        let mut out = Vec::new();
+        if self.call.is_some() && !self.streamed {
+            self.take(self.pending.len());
+            self.lose("suppressed stop during tool call", &mut out);
+        }
+        out
     }
 
     pub(crate) fn with_json_answer(mut self, enabled: bool) -> Self {
@@ -245,6 +256,11 @@ impl GlmOutputParser {
 
     fn markers(&self) -> Vec<(&str, Marker)> {
         let mut markers: Vec<(&str, Marker)> = Self::protocol_markers(self.ling_roles, self.tools_enabled(), self.mode == Mode::Reasoning);
+        if self.saw_suppressed_stop {
+            markers.retain(|(m, _)| *m != TOOL_CALL && *m != TOOL_CALL_END);
+            markers.push((TOOL_CALL, Marker::Ignore));
+            markers.push((TOOL_CALL_END, Marker::Ignore));
+        }
         if self.mode == Mode::Content {
             markers.extend(self.options.stop_sequences.iter().map(|s| (s.as_str(), Marker::Sequence)));
         }
@@ -298,8 +314,11 @@ impl GlmOutputParser {
             Marker::Stop => {
                 if !self.stop_suppressed {
                     self.halt(GlmStop::Marker(marker));
+                } else {
+                    self.saw_suppressed_stop = true;
                 }
             }
+            Marker::Ignore => {}
             Marker::Sequence => self.halt(GlmStop::Sequence(marker)),
         }
         self.mode != Mode::Done

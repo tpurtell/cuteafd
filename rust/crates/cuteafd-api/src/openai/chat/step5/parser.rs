@@ -43,4 +43,5 @@ impl TextParser for Step5OutputParser {
     fn stop(&self) -> Option<&GlmStop> { self.0.stop() }
     fn tool_calls(&self) -> usize { self.0.tool_calls() }
     fn set_stop_suppressed(&mut self, suppressed: bool) { self.0.set_stop_suppressed(suppressed) }
+    fn on_suppressed_stop(&mut self) -> Vec<OutputChunk> { self.0.on_suppressed_stop() }
 }

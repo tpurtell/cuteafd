@@ -231,6 +231,10 @@ mod retirement_tests {
             assert!(source.contains("eos_stop_suppressed("), "{name} missing eos_stop_suppressed");
             assert!(source.contains("loop_abort.push_with_policy("), "{name} missing loop_abort.push_with_policy");
             assert!(source.contains("self.constraint = None;"), "{name} missing finished-grammar drop");
+            assert!(source.contains("note_suppressed_stop("), "{name} missing note_suppressed_stop");
+            let emit_fn = source.split_once("fn emit(").expect("emit fn").1
+                .split_once("fn finish(").expect("finish fn").0;
+            assert!(emit_fn.contains("self.job.events.is_closed()"), "{name} emit missing disconnect check");
             assert!(source.contains("push_next_with_stop("), "{name} missing push_next_with_stop");
             assert!(source.contains("push_sequence_isolated_with_stop("), "{name} missing push_sequence_isolated_with_stop");
             assert!(source.contains("select_host_with_stop("), "{name} missing select_host_with_stop");
@@ -246,6 +250,10 @@ mod retirement_tests {
         assert!(v41_code.contains("loop_abort.push_with_policy("), "v41 missing loop_abort.push_with_policy");
         assert!(!v41_code.contains("loop_abort.push("), "v41 still has bare loop_abort.push(");
         assert!(v41_code.contains("self.constraint = None;"), "v41 missing finished-grammar drop");
+        assert!(v41_code.contains("note_suppressed_stop("), "v41 missing note_suppressed_stop");
+        let v41_emit = v41_code.split_once("fn emit_one(").expect("emit_one").1
+            .split_once("fn end(").expect("end").0;
+        assert!(v41_emit.contains("self.job.events.is_closed()"), "v41 emit_one missing disconnect check");
         assert!(v41_code.contains("apply_logit_mask_cow("), "v41 missing prefill apply_logit_mask_cow");
         assert!(v41_code.contains("apply_logit_mask("), "v41 missing decode apply_logit_mask");
         assert!(v41_code.contains("verify_dspark_greedy_policy("), "v41 missing verify_dspark_greedy_policy");

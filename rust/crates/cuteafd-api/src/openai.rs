@@ -424,9 +424,20 @@ impl PrefixCacheSource {
 /// The engine sets `repetition` when the loop guard aborts a reply. The detail
 /// is additive: when unset, `usage.finish_detail` is absent, so every existing
 /// response stays byte-identical.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct FinishDetail {
     detail: Arc<std::sync::atomic::AtomicU8>,
+    /// 0-based generated token index of the first suppressed stop/EOS token
+    /// (or terminated grammar), or `usize::MAX` if none occurred.
+    first_suppressed_stop: Arc<std::sync::atomic::AtomicUsize>,
+}
+impl Default for FinishDetail {
+    fn default() -> Self {
+        Self {
+            detail: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            first_suppressed_stop: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
+        }
+    }
 }
 impl FinishDetail {
     /// Mark the reply as ended by the repetition guard.
@@ -436,6 +447,16 @@ impl FinishDetail {
     /// The detail name, or `None` when no detail was set.
     pub fn name(&self) -> Option<&'static str> {
         match self.detail.load(std::sync::atomic::Ordering::Acquire) { 1 => Some("repetition"), _ => None }
+    }
+    /// Record that a model stop/EOS token (or finished grammar) was suppressed
+    /// at 0-based generated token index `token_index`.
+    pub fn note_suppressed_stop(&self, token_index: usize) {
+        self.first_suppressed_stop.fetch_min(token_index, std::sync::atomic::Ordering::Release);
+    }
+    /// 0-based generated token index of the first suppressed stop, if any.
+    pub fn first_suppressed_stop(&self) -> Option<usize> {
+        let index = self.first_suppressed_stop.load(std::sync::atomic::Ordering::Acquire);
+        (index != usize::MAX).then_some(index)
     }
 }
 
@@ -1261,6 +1282,16 @@ fn build_shielded(
             "min_tokens ({min_tokens}) exceeds server max_output_tokens limit ({max_tokens})"
         )));
     }
+    let structured_response_format = response_format
+        .as_ref()
+        .and_then(|v| v.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|kind| matches!(kind, "json_object" | "json_schema" | "regex"));
+    if structured_response_format && (min_tokens > 0 || ignore_eos) {
+        return Err(Rejection::bad(
+            "structured response_format cannot be combined with min_tokens or ignore_eos",
+        ));
+    }
     // Tekken retains the user's schema in the prompt even when the
     // output grammar permits any JSON object or array.
     let tekken_format = if tekken.is_some() {
@@ -1375,7 +1406,8 @@ fn build_shielded(
             let parser = JsonAnswer::new(parser, response_validator.is_some(),
                 thinking.enabled.then_some(ergo::THINK_CLOSE), &parser_stops);
             (prompt, Vec::new(), OutputProcessor::Ergo(glm5::GlmStreamProcessor::new(generator, parser)
-                .with_stop_policy(stop_policy, processor_stops.clone())))
+                .with_stop_policy(stop_policy, processor_stops.clone())
+                .with_finish_detail(finish_detail.clone())))
         }
         Some((Templated::Ernie55Flash(encoding), raw, thinking)) => {
             let (prompt, spans) = encoding.render(&raw, &thinking).map_err(Rejection::bad)?;
@@ -1389,7 +1421,8 @@ fn build_shielded(
             let parser = JsonAnswer::new(parser, response_validator.is_some(),
                 thinking.enabled.then_some(ernie55_flash::THINK_END), &parser_stops);
             (prompt, Vec::new(), OutputProcessor::Ernie55Flash(glm5::GlmStreamProcessor::new(generator, parser)
-                .with_stop_policy(stop_policy, processor_stops.clone())))
+                .with_stop_policy(stop_policy, processor_stops.clone())
+                .with_finish_detail(finish_detail.clone())))
         }
         Some((Templated::Qwen4Moe(encoding), raw, thinking)) => {
             let mut options = qwen4_moe::Options::from_chat(&raw).map_err(Rejection::bad)?;
@@ -1418,7 +1451,8 @@ fn build_shielded(
                 .with_stream_args(stream_args, outcomes)
                 .with_stop_policy(stop_policy);
             (prompt, Vec::new(), OutputProcessor::Qwen4Moe(glm5::GlmStreamProcessor::new(generator, parser)
-                .with_stop_policy(stop_policy, processor_stops.clone())))
+                .with_stop_policy(stop_policy, processor_stops.clone())
+                .with_finish_detail(finish_detail.clone())))
         }
         Some((Templated::Kimi(encoding), mut raw, thinking)) => {
             // Keep selected tools and the rendered declaration in agreement.
@@ -1436,7 +1470,8 @@ fn build_shielded(
                     .then(|| converted.conversation.tools.clone()),
                 stop_sequences: parser_stops.clone() }, stream_args).with_stop_policy(stop_policy);
             (prompt, Vec::new(), OutputProcessor::Kimi(glm5::GlmStreamProcessor::new(generator, parser)
-                .with_stop_policy(stop_policy, processor_stops.clone())))
+                .with_stop_policy(stop_policy, processor_stops.clone())
+                .with_finish_detail(finish_detail.clone())))
         }
         Some((Templated::Ling3(encoding), raw, thinking)) => {
             let tool_choice = match (selection.name(), selection.required) {
@@ -1459,7 +1494,8 @@ fn build_shielded(
                 .with_json_answer(response_validator.is_some())
                 .with_stop_policy(stop_policy);
             (prompt, Vec::new(), OutputProcessor::Glm(glm5::GlmStreamProcessor::new(generator, parser)
-                .with_stop_policy(stop_policy, processor_stops.clone())))
+                .with_stop_policy(stop_policy, processor_stops.clone())
+                .with_finish_detail(finish_detail.clone())))
         }
         Some((Templated::Glm(encoding), raw, thinking)) => {
             let tool_choice = match (prompt_selected_name.as_deref(), selection.required) {
@@ -1480,7 +1516,8 @@ fn build_shielded(
                 .with_json_answer(response_validator.is_some())
                 .with_stop_policy(stop_policy);
             (prompt, Vec::new(), OutputProcessor::Glm(glm5::GlmStreamProcessor::new(generator, parser)
-                .with_stop_policy(stop_policy, processor_stops.clone())))
+                .with_stop_policy(stop_policy, processor_stops.clone())
+                .with_finish_detail(finish_detail.clone())))
         }
         Some((Templated::Step5(encoding), raw, _thinking)) => {
             let tool_choice = match (prompt_selected_name.as_deref(), selection.required) {
@@ -1501,7 +1538,8 @@ fn build_shielded(
             let parser = JsonAnswer::new(parser, response_validator.is_some(),
                 Some(qwen4::parser::THINK_CLOSE), &parser_stops);
             (prompt, Vec::new(), OutputProcessor::Step5(glm5::GlmStreamProcessor::new(generator, parser)
-                .with_stop_policy(stop_policy, processor_stops.clone())))
+                .with_stop_policy(stop_policy, processor_stops.clone())
+                .with_finish_detail(finish_detail.clone())))
         }
         Some((Templated::Muse(encoding), raw, thinking)) => {
             let tool_choice = match (prompt_selected_name.as_deref(), selection.required) {
@@ -1521,7 +1559,8 @@ fn build_shielded(
                     .then(|| converted.conversation.tools.clone()),
                 stop_sequences: parser_stops.clone() }, stream_args).with_stop_policy(stop_policy);
             (prompt, Vec::new(), OutputProcessor::Muse(glm5::GlmStreamProcessor::new(generator, parser)
-                .with_stop_policy(stop_policy, processor_stops.clone())))
+                .with_stop_policy(stop_policy, processor_stops.clone())
+                .with_finish_detail(finish_detail.clone())))
         }
         Some((Templated::Mistral(encoding), raw, _thinking)) => {
             let options = mistral::MistralPromptOptions {
@@ -1536,7 +1575,8 @@ fn build_shielded(
                 tools: tools_declared.then(|| converted.conversation.tools.clone()),
                 stop_sequences: parser_stops.clone() }, stream_args).with_stop_policy(stop_policy);
             (prompt, Vec::new(), OutputProcessor::Mistral(glm5::GlmStreamProcessor::new(generator, parser)
-                .with_stop_policy(stop_policy, processor_stops.clone())))
+                .with_stop_policy(stop_policy, processor_stops.clone())
+                .with_finish_detail(finish_detail.clone())))
         }
         Some((Templated::Inkling(encoding), raw, _thinking)) => {
             let options = inkling2::InklingPromptOptions {
@@ -1547,7 +1587,8 @@ fn build_shielded(
                     .then(|| converted.conversation.tools.clone()),
                 stop_sequences: parser_stops.clone() }, stream_args).with_stop_policy(stop_policy);
             (prompt, Vec::new(), OutputProcessor::Inkling(glm5::GlmStreamProcessor::new(generator, parser)
-                .with_stop_policy(stop_policy, processor_stops.clone())))
+                .with_stop_policy(stop_policy, processor_stops.clone())
+                .with_finish_detail(finish_detail.clone())))
         }
         Some((Templated::Hy4Flash(encoding), raw, thinking)) => {
             let options = hy4_flash::Hy4PromptOptions {
@@ -1563,7 +1604,8 @@ fn build_shielded(
                 id: id.clone() }, stream_args).with_json_answer(response_validator.is_some())
                 .with_stop_policy(stop_policy);
             (prompt, Vec::new(), OutputProcessor::Hy4Flash(glm5::GlmStreamProcessor::new(generator, parser)
-                .with_stop_policy(stop_policy, processor_stops.clone())))
+                .with_stop_policy(stop_policy, processor_stops.clone())
+                .with_finish_detail(finish_detail.clone())))
         }
         Some((Templated::MiniMax(encoding), raw, _thinking)) => {
             let options = minimax::MiniMaxPromptOptions {
@@ -1573,7 +1615,8 @@ fn build_shielded(
                 tools: tools_declared.then(|| converted.conversation.tools.clone()),
                 stop_sequences: parser_stops.clone() }).with_stop_policy(stop_policy);
             (prompt, Vec::new(), OutputProcessor::MiniMax(glm5::GlmStreamProcessor::new(generator, parser)
-                .with_stop_policy(stop_policy, processor_stops.clone())))
+                .with_stop_policy(stop_policy, processor_stops.clone())
+                .with_finish_detail(finish_detail.clone())))
         }
         Some((Templated::Qwen(encoding), raw, thinking)) => {
             let tool_choice = match (prompt_selected_name.as_deref(), selection.required) {
@@ -1594,7 +1637,8 @@ fn build_shielded(
             let parser = JsonAnswer::new(parser, response_validator.is_some(),
                 thinking.enabled.then_some(qwen4::parser::THINK_CLOSE), &parser_stops);
             (prompt, Vec::new(), OutputProcessor::Qwen(glm5::GlmStreamProcessor::new(generator, parser)
-                .with_stop_policy(stop_policy, processor_stops.clone())))
+                .with_stop_policy(stop_policy, processor_stops.clone())
+                .with_finish_detail(finish_detail.clone())))
         }
         Some((Templated::Lfm3(encoding), raw, thinking)) => {
             let tool_choice = match (prompt_selected_name.as_deref(), selection.required) {
@@ -1614,7 +1658,8 @@ fn build_shielded(
             let parser = JsonAnswer::new(parser, response_validator.is_some(),
                 thinking.enabled.then_some(lfm3::parser::THINK_CLOSE), &parser_stops);
             (prompt, Vec::new(), OutputProcessor::Lfm3(glm5::GlmStreamProcessor::new(generator, parser)
-                .with_stop_policy(stop_policy, processor_stops.clone())))
+                .with_stop_policy(stop_policy, processor_stops.clone())
+                .with_finish_detail(finish_detail.clone())))
         }
         None => {
             let json_answer = response_validator.is_some() && !converted.parsing_options.tool_call_initial_stage;
@@ -1629,7 +1674,8 @@ fn build_shielded(
             if expanded_media_probe {
                 // Supplied native ids already contain image rows; do not render another prompt.
                 (String::new(), Vec::new(), OutputProcessor::Deepseek(glm5::GlmStreamProcessor::new(generator, parser)
-                    .with_stop_policy(stop_policy, processor_stops.clone())))
+                    .with_stop_policy(stop_policy, processor_stops.clone())
+                    .with_finish_detail(finish_detail.clone())))
             } else {
             if !v41_isolated {
                 shield.tool_definitions(&mut converted.conversation.tools, &profile.literal_tokens);
@@ -1661,7 +1707,8 @@ fn build_shielded(
             };
             (rendered.prompt, rendered.image_sources,
                 OutputProcessor::Deepseek(glm5::GlmStreamProcessor::new(generator, parser)
-                    .with_stop_policy(stop_policy, processor_stops.clone())))
+                    .with_stop_policy(stop_policy, processor_stops.clone())
+                    .with_finish_detail(finish_detail.clone())))
             }
         }
     };
@@ -4427,5 +4474,178 @@ mod tests {
         assert_eq!(payload["choices"][0]["message"]["content"], "STOP one STOP two ");
         assert_eq!(payload["choices"][0]["finish_reason"], "stop");
         worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn structured_response_format_rejects_min_tokens_and_ignore_eos_while_text_succeeds() {
+        let json_object = json!({"type": "json_object"});
+        let json_schema = json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {"a": {"type": "integer"}},
+                    "required": ["a"],
+                    "additionalProperties": false
+                }
+            }
+        });
+        let regex_fmt = json!({"type": "regex", "regex": "[a-z]+"});
+
+        // 1. Structured response_format + min_tokens > 0 or ignore_eos: true -> 400 Bad Request.
+        for (format, extra) in [
+            (&json_object, json!({"min_tokens": 50})),
+            (&json_schema, json!({"min_tokens": 50})),
+            (&regex_fmt, json!({"min_tokens": 10})),
+            (&json_object, json!({"ignore_eos": true})),
+            (&json_schema, json!({"ignore_eos": true})),
+            (&regex_fmt, json!({"ignore_eos": true})),
+            (&json_object, json!({"ignore_eos": true, "min_tokens": 50})),
+        ] {
+            let (tx, mut rx) = mpsc::channel::<NativeRequest>(1);
+            let app = router_for_model(
+                tx,
+                NativeLimits::default(),
+                Arc::new(Mutex::new(Value::Null)),
+                std::time::Duration::from_secs(5),
+                ConsoleHub::disabled(),
+                ModelProfile::default(),
+            );
+            let mut body = json!({
+                "model": MODEL,
+                "messages": [{"role": "user", "content": "Return JSON."}],
+                "thinking": {"type": "disabled"},
+                "max_tokens": 64,
+                "response_format": format,
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            let response = app
+                .oneshot(
+                    axum::http::Request::post("/v1/chat/completions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            assert!(
+                text.contains("structured response_format cannot be combined with min_tokens or ignore_eos"),
+                "unexpected error body: {text}"
+            );
+            assert!(rx.try_recv().is_err(), "rejected request must not reach worker");
+        }
+
+        // 2. response_format: {type: "text"} + min_tokens / ignore_eos still succeeds normally.
+        for (extra, expected_ignore, expected_min) in [
+            (json!({"min_tokens": 12}), false, 12usize),
+            (json!({"ignore_eos": true}), true, 0usize),
+            (json!({"ignore_eos": true, "min_tokens": 12}), true, 12usize),
+        ] {
+            let (tx, mut rx) = mpsc::channel::<NativeRequest>(1);
+            let worker = tokio::spawn(async move {
+                let job = rx.recv().await.unwrap();
+                assert_eq!(job.ignore_eos, expected_ignore);
+                assert_eq!(job.min_tokens, expected_min);
+                for event in [
+                    InferenceChunk::Ready {
+                        system_fingerprint: None,
+                        prompt_usage: PromptUsage { prompt_tokens: 4, prompt_cache_hit_tokens: 0 },
+                    },
+                    InferenceChunk::Text { content: "plain".into(), content_tokens: 1 },
+                    InferenceChunk::Finish { finish_reason: InferenceFinishReason::Length },
+                ] {
+                    job.events.send(Ok(event)).unwrap();
+                }
+            });
+            let app = router_for_model(
+                tx,
+                NativeLimits::default(),
+                Arc::new(Mutex::new(Value::Null)),
+                std::time::Duration::from_secs(5),
+                ConsoleHub::disabled(),
+                ModelProfile::default(),
+            );
+            let mut body = json!({
+                "model": MODEL,
+                "messages": [{"role": "user", "content": "Hi"}],
+                "thinking": {"type": "disabled"},
+                "max_tokens": 32,
+                "response_format": {"type": "text"},
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            let response = app
+                .oneshot(
+                    axum::http::Request::post("/v1/chat/completions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{body}");
+            worker.await.unwrap();
+        }
+
+        // 3. Normal structured output (min_tokens=0, ignore_eos=false) still validates via
+        //    CompletionValidator: valid JSON succeeds, corrupted JSON fails with 500.
+        for (output, expected_status) in [
+            ("{\"a\":1}", StatusCode::OK),
+            ("{\"a\":1} trailing", StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let (tx, mut rx) = mpsc::channel::<NativeRequest>(1);
+            let output_owned = output.to_owned();
+            let worker = tokio::spawn(async move {
+                let job = rx.recv().await.unwrap();
+                assert!(!job.ignore_eos);
+                assert_eq!(job.min_tokens, 0);
+                for event in [
+                    InferenceChunk::Ready {
+                        system_fingerprint: None,
+                        prompt_usage: PromptUsage { prompt_tokens: 4, prompt_cache_hit_tokens: 0 },
+                    },
+                    InferenceChunk::Text { content: output_owned, content_tokens: 5 },
+                    InferenceChunk::Finish { finish_reason: InferenceFinishReason::Stop },
+                ] {
+                    let _ = job.events.send(Ok(event));
+                }
+            });
+            let app = router_for_model(
+                tx,
+                NativeLimits::default(),
+                Arc::new(Mutex::new(Value::Null)),
+                std::time::Duration::from_secs(5),
+                ConsoleHub::disabled(),
+                ModelProfile::default(),
+            );
+            let body = json!({
+                "model": MODEL,
+                "messages": [{"role": "user", "content": "Return JSON."}],
+                "thinking": {"type": "disabled"},
+                "max_tokens": 32,
+                "min_tokens": 0,
+                "ignore_eos": false,
+                "response_format": json_object,
+            });
+            let response = app
+                .oneshot(
+                    axum::http::Request::post("/v1/chat/completions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected_status, "output={output}");
+            worker.await.unwrap();
+        }
     }
 }

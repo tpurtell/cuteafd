@@ -366,6 +366,9 @@ impl<P: Placement, D> Active<'_, P, D> {
         if grammar_terminated && suppressed {
             self.constraint = None;
         }
+        if suppressed && (is_stop_token || grammar_terminated) {
+            self.job.finish_detail.note_suppressed_stop(generated_before);
+        }
         let stop = !suppressed && (is_stop_token || grammar_terminated);
         let chunk = match &mut self.output {
             // Emit the original stop/control ID too: the API token parser owns
@@ -382,7 +385,11 @@ impl<P: Placement, D> Active<'_, P, D> {
                 }
             }
         };
-        if let Some(chunk) = chunk { self.send(chunk)?; }
+        if let Some(chunk) = chunk {
+            self.send(chunk)?;
+        } else if self.job.events.is_closed() {
+            anyhow::bail!("client went away");
+        }
         let finish = if stop {
             Some(InferenceFinishReason::Stop)
         } else if self.looped || self.generated >= self.job.max_tokens || self.placement.len() + 1 >= self.capacity {
@@ -3824,6 +3831,33 @@ mod probed_decode_tests {
         let (def_toks, def_fin, _, _) = run_case(false, 0, 16, vec![6], true, true)?;
         assert_eq!(def_toks, vec![5, 6]);
         assert_eq!(def_fin, InferenceFinishReason::Stop);
+
+        // 7. Client disconnect while emitting only ignored EOS tokens is detected immediately
+        //    on the very next emit (both Output::Text and Output::TokenIds) instead of holding
+        //    slot/KV until max_tokens.
+        for token_ids_mode in [false, true] {
+            let (mut req, rx) = request(&dir, 0, None);
+            req.job.ignore_eos = true;
+            req.job.max_tokens = 131_072;
+            req.job.stop_token_ids = vec![6];
+            if token_ids_mode {
+                req.output = Output::TokenIds;
+            }
+            // Connected client: ignored EOS token does not finish the request and records
+            // first_suppressed_stop at token index 0.
+            assert!(!req.emit(6)?);
+            assert_eq!(req.job.finish_detail.first_suppressed_stop(), Some(0));
+            // Drop client receiver: next ignored EOS token must fail immediately with disconnect.
+            drop(rx);
+            let err = req
+                .emit(6)
+                .expect_err("disconnected client must abort immediately on ignored EOS");
+            assert!(
+                err.to_string().contains("client went away"),
+                "unexpected error: {err:#}"
+            );
+            assert_eq!(req.generated, 2, "must abort immediately on the disconnect token without looping to max_tokens");
+        }
 
         Ok(())
     }

@@ -53,7 +53,8 @@ The headline metric is decode-only and weight-normalized:
 Sampling changes which tokens are emitted, so output *length* becomes a
 workload variable that must be separated from sampler cost. Where the native
 API supports it, `--fixed-decode-tokens N` pins every sample to the same
-generated length (`ignore_eos=true`, `min_tokens=N`, `max_tokens=N`) so the
+generated length (`ignore_eos=true`, `max_tokens=N`, omitting `min_tokens` so
+greedy V4.1 rounds stay on the compact greedy path) so the
 timed token count is identical across profiles. When the server does not honour
 the fixed length, the harness records the actual `completion_tokens` per sample
 and the `fixed_length_honored` verdict instead of pretending the request was
@@ -253,14 +254,16 @@ def repeat_plan(repeats, repeat_index):
 def case_decode_limits(fixed_decode_tokens, weight, min_tokens, ignore_eos):
     """Per-case decode limits: (fixed_tokens, min_tokens, ignore_eos).
 
-    `--fixed-decode-tokens` pins only WEIGHTED cases. Unweighted diagnostics
-    (counting, orchid) keep their corpus budget and natural EOS, so the counting
-    quality contract is not truncated. An explicit `--min-tokens`/`--ignore-eos`
-    still applies to every case.
+    `--fixed-decode-tokens` pins only WEIGHTED cases using `ignore_eos=true`
+    and `max_tokens=N` (without setting `min_tokens`, which would mask logits
+    per row and move greedy V4.1 rounds off the compact greedy path). Unweighted
+    diagnostics (counting, orchid) keep their corpus budget and natural EOS, so
+    the counting quality contract is not truncated. An explicit
+    `--min-tokens`/`--ignore-eos` still applies to every non-fixed case.
     """
     fixed = fixed_decode_tokens if weight > 0 else None
     return (fixed,
-            fixed if fixed is not None else min_tokens,
+            None if fixed is not None else min_tokens,
             ignore_eos or fixed is not None)
 
 
@@ -292,9 +295,9 @@ def effective_decode_limits(corpus, selected, fixed_decode_tokens, min_tokens, i
     """Effective `(min_tokens, max_tokens)` per selected case.
 
     Built through `case_decode_limits`, so a weighted case with a fixed length
-    reports the fixed value for BOTH min and max (the fixed length overrides an
-    explicit `--min-tokens`), while an unweighted diagnostic keeps its corpus
-    max_tokens.
+    reports `(None, fixed)` (`ignore_eos` + `max_tokens=N` overrides an explicit
+    `--min-tokens` without forcing per-row logit masking), while an unweighted
+    diagnostic keeps its corpus max_tokens.
     """
     limits = {}
     case_ids = (list(selected)
@@ -423,8 +426,8 @@ def main():
                         help='Request min_tokens: ignore stop tokens until this many output '
                              'tokens are committed')
     decode.add_argument('--fixed-decode-tokens', type=int,
-                        help='Pin every sample to exactly N generated tokens by setting '
-                             'ignore_eos, min_tokens=N and max_tokens=N')
+                        help='Pin every weighted sample to exactly N generated tokens by '
+                             'setting ignore_eos and max_tokens=N (without min_tokens)')
     # `--list-profiles` is a documentation surface and must work without a
     # server, tokenizer or the otherwise-required request arguments.
     if '--list-profiles' in sys.argv[1:]:

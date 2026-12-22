@@ -26,6 +26,12 @@ pub trait TextParser: Send {
     /// Update whether model stop/EOS markers are currently suppressed for the
     /// next token/chunk (`ignore_eos = true` or `generated < min_tokens`).
     fn set_stop_suppressed(&mut self, _suppressed: bool) {}
+    /// Notify the parser that a model stop/EOS token (or finished grammar) was
+    /// suppressed earlier in the stream. Returns any pre-EOS buffered chunks
+    /// that must flush before post-stop continuation text is parsed; after this
+    /// point, parsers ignore subsequent tool-call markers so unconstrained
+    /// post-EOS output cannot violate `CompletionValidator`.
+    fn on_suppressed_stop(&mut self) -> Vec<OutputChunk> { Vec::new() }
 }
 
 impl TextParser for GlmOutputParser {
@@ -34,6 +40,7 @@ impl TextParser for GlmOutputParser {
     fn stop(&self) -> Option<&GlmStop> { GlmOutputParser::stop(self) }
     fn tool_calls(&self) -> usize { GlmOutputParser::tool_calls(self) }
     fn set_stop_suppressed(&mut self, suppressed: bool) { GlmOutputParser::set_stop_suppressed(self, suppressed) }
+    fn on_suppressed_stop(&mut self) -> Vec<OutputChunk> { GlmOutputParser::on_suppressed_stop(self) }
 }
 
 /// Incremental client stop-sequence matcher applied to visible `OutputChunk::Raw`
@@ -42,8 +49,17 @@ impl TextParser for GlmOutputParser {
 /// Active only when `min_tokens > 0` and non-empty client `stop` strings were
 /// requested (for `min_tokens == 0`, each family parser matches `stop_sequences`
 /// directly as before, preserving every dialect's existing tie-breaking rules).
+///
+/// While below `min_tokens`, visible text streams immediately without holding
+/// bytes back, while retaining up to `max(stop.len()) - 1` trailing bytes in
+/// `context` so a stop string that straddles the `min_tokens` boundary matches
+/// as soon as its suffix arrives at or after `min_tokens` without ever
+/// double-emitting pre-boundary bytes or spuriously matching a stop string that
+/// completed entirely before `min_tokens`.
 struct ClientStopFilter {
     stops: Vec<String>,
+    max_context: usize,
+    context: String,
     pending: String,
     matched: Option<String>,
 }
@@ -51,7 +67,19 @@ struct ClientStopFilter {
 impl ClientStopFilter {
     fn new(mut stops: Vec<String>) -> Self {
         stops.retain(|s| !s.is_empty());
-        Self { stops, pending: String::new(), matched: None }
+        let max_context = stops
+            .iter()
+            .map(String::len)
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(1);
+        Self {
+            stops,
+            max_context,
+            context: String::new(),
+            pending: String::new(),
+            matched: None,
+        }
     }
 
     fn enabled(&self) -> bool {
@@ -62,37 +90,81 @@ impl ClientStopFilter {
         self.matched.as_deref()
     }
 
+    /// Observe visible text that was already emitted while `stops_active == false`
+    /// (`generated < min_tokens`), keeping at most `max_context` trailing UTF-8
+    /// bytes as straddle-match context.
+    fn observe_inactive(&mut self, text: &str) {
+        if self.matched.is_some() || self.max_context == 0 || text.is_empty() {
+            return;
+        }
+        self.context.push_str(text);
+        if self.context.len() > self.max_context {
+            let mut drop = self.context.len() - self.max_context;
+            while drop < self.context.len() && !self.context.is_char_boundary(drop) {
+                drop += 1;
+            }
+            self.context.drain(..drop);
+        }
+    }
+
     /// Feed visible text while client stop matching is active (`generated >= min_tokens`).
     /// Returns `(visible_prefix_to_emit, matched_stop_now)`.
     fn push(&mut self, text: &str) -> (String, bool) {
         if self.matched.is_some() || text.is_empty() {
             return (String::new(), self.matched.is_some());
         }
-        self.pending.push_str(text);
+        let ctx_len = self.context.len();
+        let mut combined = String::with_capacity(ctx_len + self.pending.len() + text.len());
+        combined.push_str(&self.context);
+        combined.push_str(&self.pending);
+        combined.push_str(text);
+        // Only matches that end strictly after `ctx_len` cross into (or occur
+        // within) the active window; a stop string that completed entirely
+        // before `min_tokens` has `at + s.len() <= ctx_len` and is ignored.
         if let Some((at, stop)) = self
             .stops
             .iter()
-            .filter_map(|s| self.pending.find(s.as_str()).map(|at| (at, s)))
+            .filter_map(|s| {
+                combined
+                    .match_indices(s.as_str())
+                    .find(|&(at, _)| at + s.len() > ctx_len)
+                    .map(|(at, _)| (at, s))
+            })
             .min_by(|a, b| a.0.cmp(&b.0).then(b.1.len().cmp(&a.1.len())))
         {
-            let before: String = self.pending.drain(..at).collect();
+            let before = if at > ctx_len {
+                combined[ctx_len..at].to_owned()
+            } else {
+                String::new()
+            };
             self.matched = Some(stop.clone());
+            self.context.clear();
             self.pending.clear();
             return (before, true);
         }
         let hold = self
             .stops
             .iter()
-            .map(|s| held_prefix(&self.pending, s.as_str()))
+            .map(|s| held_prefix(&combined, s.as_str()))
             .max()
             .unwrap_or(0);
-        let emit = self.pending.len() - hold;
-        let out = if emit > 0 { self.pending.drain(..emit).collect() } else { String::new() };
-        (out, false)
+        let keep_start = combined.len() - hold;
+        if keep_start <= ctx_len {
+            self.context = combined[keep_start..ctx_len].to_owned();
+            self.pending = combined[ctx_len..].to_owned();
+            (String::new(), false)
+        } else {
+            let out = combined[ctx_len..keep_start].to_owned();
+            self.context.clear();
+            self.pending = combined[keep_start..].to_owned();
+            (out, false)
+        }
     }
 
     /// Flush any held non-matching prefix (before a non-visible chunk or at EOF).
+    /// Already-emitted pre-`min_tokens` `context` is cleared, never re-emitted.
     fn flush_pending(&mut self) -> String {
+        self.context.clear();
         std::mem::take(&mut self.pending)
     }
 }
@@ -102,6 +174,7 @@ pub struct GlmStreamProcessor<G, P = GlmOutputParser> {
     parser: P,
     stop_policy: cuteafd_core::StopPolicy,
     client_stops: Vec<String>,
+    finish_detail: crate::openai::FinishDetail,
 }
 
 impl<G: ChunkGenerator, P: TextParser> GlmStreamProcessor<G, P> {
@@ -111,6 +184,7 @@ impl<G: ChunkGenerator, P: TextParser> GlmStreamProcessor<G, P> {
             parser,
             stop_policy: cuteafd_core::StopPolicy::default(),
             client_stops: Vec::new(),
+            finish_detail: crate::openai::FinishDetail::default(),
         }
     }
 
@@ -127,6 +201,13 @@ impl<G: ChunkGenerator, P: TextParser> GlmStreamProcessor<G, P> {
         self
     }
 
+    /// Attach the shared request `FinishDetail` handle so scheduler-side
+    /// suppressed stop/EOS tokens notify text parsers in token-index order.
+    pub fn with_finish_detail(mut self, finish_detail: crate::openai::FinishDetail) -> Self {
+        self.finish_detail = finish_detail;
+        self
+    }
+
     /// Consume inference chunks until a finish chunk, a turn marker or client
     /// stop sequence in the text, or EOF. Completion usage sums the
     /// `content_tokens` of every processed text chunk. A stop by marker or
@@ -140,7 +221,7 @@ impl<G: ChunkGenerator, P: TextParser> GlmStreamProcessor<G, P> {
     where
         G::Chunk: Send,
     {
-        let Self { mut generator, mut parser, stop_policy, client_stops } = self;
+        let Self { mut generator, mut parser, stop_policy, client_stops, finish_detail } = self;
         let mut stop_filter = ClientStopFilter::new(client_stops);
         async_stream::stream! {
             futures::pin_mut!(inference);
@@ -148,8 +229,9 @@ impl<G: ChunkGenerator, P: TextParser> GlmStreamProcessor<G, P> {
             let mut prompt_usage = PromptUsage::default();
             let mut completion_usage = CompletionUsage::default();
             let mut backend_finish = None;
+            let mut notified_suppressed_stop = false;
             while let Some(chunk) = inference.next().await {
-                let (outputs, stops_active) = match chunk {
+                let (pre_outputs, pre_stops_active, outputs, stops_active) = match chunk {
                     InferenceChunk::Ready { system_fingerprint, prompt_usage: usage } => {
                         prompt_usage = usage;
                         if !started {
@@ -167,24 +249,47 @@ impl<G: ChunkGenerator, P: TextParser> GlmStreamProcessor<G, P> {
                     InferenceChunk::Token { token_id } => {
                         let generated_before = completion_usage.completion_tokens;
                         parser.set_stop_suppressed(stop_policy.eos_stop_suppressed(generated_before));
-                        let Some(outputs) = parser.push_token(token_id) else {
+                        let mut pre_outputs = Vec::new();
+                        if !notified_suppressed_stop
+                            && finish_detail.first_suppressed_stop().is_some_and(|at| generated_before > at)
+                        {
+                            notified_suppressed_stop = true;
+                            pre_outputs = parser.on_suppressed_stop();
+                        }
+                        let Some(mut outputs) = parser.push_token(token_id) else {
                             yield Err(StreamError::MissingTokenizer);
                             return;
                         };
                         completion_usage.completion_tokens += 1;
+                        if !notified_suppressed_stop
+                            && finish_detail.first_suppressed_stop().is_some_and(|at| completion_usage.completion_tokens > at)
+                        {
+                            notified_suppressed_stop = true;
+                            outputs.extend(parser.on_suppressed_stop());
+                        }
                         let stops_active = stop_policy.min_tokens == 0
                             || generated_before >= stop_policy.min_tokens;
-                        (outputs, stops_active)
+                        (pre_outputs, stops_active, outputs, stops_active)
                     }
                     InferenceChunk::Text { content, content_tokens } => {
-                        let total_after = completion_usage.completion_tokens + content_tokens;
+                        let before_tokens = completion_usage.completion_tokens;
+                        let total_after = before_tokens + content_tokens;
                         let suppressed = stop_policy.ignore_eos
                             || (stop_policy.min_tokens > 0 && total_after <= stop_policy.min_tokens);
+                        let pre_stops_active = stop_policy.min_tokens == 0
+                            || before_tokens > stop_policy.min_tokens;
                         let stops_active = stop_policy.min_tokens == 0
                             || total_after > stop_policy.min_tokens;
                         parser.set_stop_suppressed(suppressed);
+                        let mut pre_outputs = Vec::new();
+                        if !notified_suppressed_stop
+                            && finish_detail.first_suppressed_stop().is_some_and(|at| total_after > at)
+                        {
+                            notified_suppressed_stop = true;
+                            pre_outputs = parser.on_suppressed_stop();
+                        }
                         completion_usage.completion_tokens = total_after;
-                        (parser.push(&content), stops_active)
+                        (pre_outputs, pre_stops_active, parser.push(&content), stops_active)
                     }
                 };
                 if let Some(detail) = parser.error() {
@@ -197,40 +302,44 @@ impl<G: ChunkGenerator, P: TextParser> GlmStreamProcessor<G, P> {
                         yield Ok(out);
                     }
                 }
-                for output in outputs {
-                    if stop_filter.enabled() {
-                        match output {
-                            OutputChunk::Raw { content } if stops_active => {
-                                let (emit, hit) = stop_filter.push(&content);
-                                if !emit.is_empty() {
-                                    for out in generator.generate(OutputChunk::Raw { content: emit }).await {
+                for (batch, active) in [(pre_outputs, pre_stops_active), (outputs, stops_active)] {
+                    for output in batch {
+                        if stop_filter.enabled() {
+                            match output {
+                                OutputChunk::Raw { content } if active => {
+                                    let (emit, hit) = stop_filter.push(&content);
+                                    if !emit.is_empty() {
+                                        for out in generator.generate(OutputChunk::Raw { content: emit }).await {
+                                            yield Ok(out);
+                                        }
+                                    }
+                                    if hit {
+                                        break;
+                                    }
+                                }
+                                OutputChunk::Raw { content } => {
+                                    stop_filter.observe_inactive(&content);
+                                    for out in generator.generate(OutputChunk::Raw { content }).await {
                                         yield Ok(out);
                                     }
                                 }
-                                if hit {
-                                    break;
-                                }
-                            }
-                            OutputChunk::Raw { content } => {
-                                for out in generator.generate(OutputChunk::Raw { content }).await {
-                                    yield Ok(out);
-                                }
-                            }
-                            other => {
-                                let flushed = stop_filter.flush_pending();
-                                if !flushed.is_empty() {
-                                    for out in generator.generate(OutputChunk::Raw { content: flushed }).await {
+                                other => {
+                                    let flushed = stop_filter.flush_pending();
+                                    if !flushed.is_empty() {
+                                        for out in generator.generate(OutputChunk::Raw { content: flushed }).await {
+                                            yield Ok(out);
+                                        }
+                                    }
+                                    for out in generator.generate(other).await {
                                         yield Ok(out);
                                     }
                                 }
-                                for out in generator.generate(other).await {
-                                    yield Ok(out);
-                                }
                             }
+                        } else {
+                            for out in generator.generate(output).await { yield Ok(out); }
                         }
-                    } else {
-                        for out in generator.generate(output).await { yield Ok(out); }
                     }
+                    if stop_filter.matched().is_some() { break; }
                 }
                 if stop_filter.matched().is_some() || parser.stop().is_some() { break; }
             }
@@ -243,9 +352,15 @@ impl<G: ChunkGenerator, P: TextParser> GlmStreamProcessor<G, P> {
                 let suppressed_at_finish = stop_policy.ignore_eos
                     || (stop_policy.min_tokens > 0 && completion_usage.completion_tokens <= stop_policy.min_tokens);
                 parser.set_stop_suppressed(suppressed_at_finish);
-                let outputs = if matches!(backend_finish, Some(InferenceFinishReason::Length)) {
+                let mut outputs = Vec::new();
+                if !notified_suppressed_stop
+                    && finish_detail.first_suppressed_stop().is_some_and(|at| completion_usage.completion_tokens > at)
+                {
+                    outputs.extend(parser.on_suppressed_stop());
+                }
+                outputs.extend(if matches!(backend_finish, Some(InferenceFinishReason::Length)) {
                     parser.finish_length()
-                } else { parser.finish() };
+                } else { parser.finish() });
                 if let Some(detail) = parser.error() {
                     yield Err(StreamError::Decode { detail });
                     return;
@@ -267,6 +382,7 @@ impl<G: ChunkGenerator, P: TextParser> GlmStreamProcessor<G, P> {
                                 }
                             }
                             OutputChunk::Raw { content } => {
+                                stop_filter.observe_inactive(&content);
                                 for out in generator.generate(OutputChunk::Raw { content }).await {
                                     yield Ok(out);
                                 }
@@ -433,5 +549,128 @@ mod tests {
         assert_eq!(reason, FinishReason::StopSequence);
         assert_eq!(stop_seq.as_deref(), Some("STOP"));
         assert_eq!(count, 2);
+    }
+
+    #[tokio::test]
+    async fn client_stop_straddling_min_tokens_boundary_matches_without_double_emit_or_false_positives() {
+        // 1. Exact straddle from review #4116: min_tokens=3, stop="STOP", pieces a, b, ST, OP.
+        //    "ST" is emitted while below min_tokens, retained as context, and "OP" at index 3
+        //    triggers StopSequence immediately without double-emitting "ST".
+        let policy = cuteafd_core::StopPolicy { ignore_eos: false, min_tokens: 3 };
+        let (text, reason, stop_seq, count) = run_stream(
+            policy,
+            vec!["STOP".into()],
+            &["a", "b", "ST", "OP", "tail"],
+            InferenceFinishReason::Length,
+        )
+        .await;
+        assert_eq!(text, "abST");
+        assert_eq!(reason, FinishReason::StopSequence);
+        assert_eq!(stop_seq.as_deref(), Some("STOP"));
+        assert_eq!(count, 4);
+
+        // 2. Multi-token straddle: "ST" before min_tokens, then "O", then "P" after min_tokens.
+        let (text, reason, stop_seq, count) = run_stream(
+            policy,
+            vec!["STOP".into()],
+            &["a", "b", "ST", "O", "P", "tail"],
+            InferenceFinishReason::Length,
+        )
+        .await;
+        assert_eq!(text, "abST");
+        assert_eq!(reason, FinishReason::StopSequence);
+        assert_eq!(stop_seq.as_deref(), Some("STOP"));
+        assert_eq!(count, 5);
+
+        // 3. Non-straddling stop completed entirely before min_tokens must NOT spuriously match.
+        let (text, reason, stop_seq, count) = run_stream(
+            policy,
+            vec!["STOP".into()],
+            &["STOP", "a", "b", "c"],
+            InferenceFinishReason::Length,
+        )
+        .await;
+        assert_eq!(text, "STOPabc");
+        assert_eq!(reason, FinishReason::Length);
+        assert_eq!(stop_seq, None);
+        assert_eq!(count, 4);
+
+        // 4. Multiple stop lengths: shorter stop "AB" completed inside max_context of "ABCDEF"
+        //    before min_tokens=2 must NOT match on "Y", while a subsequent "AB" MUST match.
+        let policy2 = cuteafd_core::StopPolicy { ignore_eos: false, min_tokens: 2 };
+        let (text, reason, stop_seq, count) = run_stream(
+            policy2,
+            vec!["ABCDEF".into(), "AB".into()],
+            &["AB", "X", "Y"],
+            InferenceFinishReason::Length,
+        )
+        .await;
+        assert_eq!(text, "ABXY");
+        assert_eq!(reason, FinishReason::Length);
+        assert_eq!(stop_seq, None);
+        assert_eq!(count, 3);
+
+        let (text, reason, stop_seq, count) = run_stream(
+            policy2,
+            vec!["ABCDEF".into(), "AB".into()],
+            &["AB", "X", "AB", "Z"],
+            InferenceFinishReason::Length,
+        )
+        .await;
+        assert_eq!(text, "ABX");
+        assert_eq!(reason, FinishReason::StopSequence);
+        assert_eq!(stop_seq.as_deref(), Some("AB"));
+        assert_eq!(count, 3);
+
+        // 5. Straddling false-alarm prefix ("ST" then "AR", and "ST" then "O" then "R"):
+        //    must never double-emit "ST" and must preserve all bytes.
+        let (text, reason, stop_seq, count) = run_stream(
+            policy,
+            vec!["STOP".into()],
+            &["a", "b", "ST", "AR"],
+            InferenceFinishReason::Length,
+        )
+        .await;
+        assert_eq!(text, "abSTAR");
+        assert_eq!(reason, FinishReason::Length);
+        assert_eq!(stop_seq, None);
+        assert_eq!(count, 4);
+
+        let (text, reason, stop_seq, count) = run_stream(
+            policy,
+            vec!["STOP".into()],
+            &["a", "b", "ST", "O", "R"],
+            InferenceFinishReason::Length,
+        )
+        .await;
+        assert_eq!(text, "abSTOR");
+        assert_eq!(reason, FinishReason::Length);
+        assert_eq!(stop_seq, None);
+        assert_eq!(count, 5);
+
+        // 6. Multi-byte UTF-8 boundary safety when trimming trailing context and straddling.
+        let (text, reason, stop_seq, count) = run_stream(
+            policy2,
+            vec!["😀!".into()],
+            &["あいう", "😀", "!", "tail"],
+            InferenceFinishReason::Length,
+        )
+        .await;
+        assert_eq!(text, "あいう😀");
+        assert_eq!(reason, FinishReason::StopSequence);
+        assert_eq!(stop_seq.as_deref(), Some("😀!"));
+        assert_eq!(count, 3);
+
+        let (text, reason, stop_seq, count) = run_stream(
+            policy,
+            vec!["日本語".into()],
+            &["あいうえお", "かきくけこ", "日本", "語", "尾"],
+            InferenceFinishReason::Length,
+        )
+        .await;
+        assert_eq!(text, "あいうえおかきくけこ日本");
+        assert_eq!(reason, FinishReason::StopSequence);
+        assert_eq!(stop_seq.as_deref(), Some("日本語"));
+        assert_eq!(count, 4);
     }
 }
