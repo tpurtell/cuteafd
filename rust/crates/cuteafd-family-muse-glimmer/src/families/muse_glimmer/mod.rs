@@ -11,6 +11,7 @@ pub mod weights;
 pub mod vision;
 pub mod serve;
 mod startup;
+pub mod swa_window_edge;
 
 #[cfg(test)]
 mod serving_tests;

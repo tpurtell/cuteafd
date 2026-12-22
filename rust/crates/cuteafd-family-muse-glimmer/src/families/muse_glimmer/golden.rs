@@ -220,6 +220,13 @@ pub struct GoldenArgs {
     /// for logit cosine, unbiased NLL parity, and (on low-entropy windows) strict KL/top-1.
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     pub check_prefill_rounding: bool,
+    /// Run the zero-dilution synthetic sharp-K/V SWA `window = 2048` boundary kernel test
+    /// (`qk_norm_rope_swa`, `swa_commit`, `attention_swa_prefill`, 2-split `attention_swa_decode`,
+    /// and `*_live` decode twins when present) at `pos = ring_rows + 3`. Fails decisively on
+    /// window 2047/2049/2112, RoPE off-by-one, causal leak, stale ring wrap, dropped 64-key
+    /// pages, or any dropped key. Can run standalone without `--tokens`/`--golden` (no 30B weights).
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    pub check_swa_window_edge: bool,
     /// Compute NLL / KL / top-1 metrics when `--golden` provides reference logits or a fidelity set.
     #[arg(long)]
     pub nll: bool,
@@ -1985,6 +1992,54 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         .as_ref()
         .is_some_and(|v| v.fitq2().is_some());
     let cfg = Rc::new(checkpoint.config.clone());
+    if args.check_swa_window_edge && args.tokens.is_none() && args.golden.is_none() {
+        let kv_layout = KvLayout::new(&cfg, world, formats, width as u64)?;
+        // SAFETY: operator-selected native ABI; outlives all device buffers and streams.
+        let lib = unsafe { NativeLibrary::load(native_lib)? };
+        lib.cuda_set_device(ids[0])?;
+        let device = Device {
+            library: &lib,
+            id: ids[0],
+        };
+        let programs = device.run(|| {
+            lib.programs()?
+                .with_manifest_for_sms(&args.manifest, lib.sm_count()? as usize)
+        })?;
+        let attn_filter =
+            AttentionProgramFilter::for_rank(world, formats, kv_layout.ring.rows, true)?;
+        let attention = device.run(|| {
+            programs.load_matching(|s| attn_filter.matches(s))?;
+            super::programs::AttentionPrograms::bind(
+                device,
+                &programs,
+                &cfg,
+                world,
+                &kv_layout,
+                formats,
+                width,
+                prefill,
+            )
+        })?;
+        let report = super::swa_window_edge::run_gpu_kernel_check(
+            device,
+            &attention,
+            &cfg,
+            world,
+            &kv_layout,
+            formats,
+        )?;
+        if let Some(dir) = args.dump_dir.as_deref() {
+            std::fs::create_dir_all(dir)?;
+            std::fs::write(
+                dir.join("summary.json"),
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "family": FAMILY,
+                    "swa_window_edge": report,
+                }))?,
+            )?;
+        }
+        return Ok(());
+    }
     let loaded = load_input(&args, &cfg)?;
     let tokens = &loaded.tokens;
     let total_tokens = tokens.len();
@@ -2091,8 +2146,12 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let attn_filter =
-        AttentionProgramFilter::for_rank(world, formats, kv_layout.ring.rows, planned_bucketed)?;
+    let attn_filter = AttentionProgramFilter::for_rank(
+        world,
+        formats,
+        kv_layout.ring.rows,
+        planned_bucketed || args.check_swa_window_edge,
+    )?;
     let mut projections = Vec::with_capacity(world);
     for (rank, d) in devices.iter().enumerate() {
         let proj = d.run(|| {
@@ -2110,6 +2169,30 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         })?;
         projections.push(Some(proj));
     }
+    let swa_window_edge_summary = if args.check_swa_window_edge {
+        let attention = devices[0].run(|| {
+            super::programs::AttentionPrograms::bind(
+                devices[0],
+                &programs[0],
+                &cfg,
+                world,
+                &kv_layout,
+                formats,
+                width,
+                prefill,
+            )
+        })?;
+        super::swa_window_edge::run_gpu_kernel_check(
+            devices[0],
+            &attention,
+            &cfg,
+            world,
+            &kv_layout,
+            formats,
+        )?
+    } else {
+        serde_json::Value::Null
+    };
     if world == 2 {
         for (rank, d) in devices.iter().enumerate() {
             d.run(|| {
@@ -3546,6 +3629,7 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
             "prefix_check": prefix_summary,
             "multi_seq": multi_seq_summary,
             "prefill_rounding": prefill_rounding_summary,
+            "swa_window_edge": swa_window_edge_summary,
             "nll": nll_summary,
         });
         for dir in [args.save_logits.as_deref(), args.dump_dir.as_deref()]
@@ -4313,6 +4397,13 @@ mod tests {
             "auto",
         ])?;
         assert_eq!(check_headers(&args_dec_auto)?.fitq_decode, fitq_decode::Policy::Exact);
+        let args_swa_edge = parse(&[
+            "--snapshot",
+            snap,
+            "--check-swa-window-edge",
+            "true",
+        ])?;
+        assert!(args_swa_edge.check_swa_window_edge);
         let args_dec_i8_bucket_on = parse(&[
             "--snapshot",
             snap,
