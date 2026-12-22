@@ -2962,12 +2962,13 @@ mod fitq2_service_tests {
         Ok(())
     }
 
-    /// A worker rank builds its executions from the package it was admitted with, and that is the
-    /// package the deployment preflight looks for on the Spark: for a pair, and for slot packages,
-    /// whose layers hold codes that name no package (three codes, or one of them alone).
+    /// `Weights::execution` opens the package its rank was admitted with, and that is the package the
+    /// deployment preflight looks for on the Spark: for a pair, and for slot packages, whose layers hold
+    /// codes that name no package (three codes, or one of them alone). The package root is empty, so
+    /// every execution stops at the first manifest and names it, before it touches the library.
     #[test]
     fn fitq2_spark_executions_use_the_admitted_package_the_preflight_checks() -> Result<()> {
-        use crate::shared::experts::service::modules::WarmModules;
+        use crate::shared::experts::{exl3::Exl3Weights, service::modules::WarmModules};
         use cuteafd_loader_io::formats::{
             exl3_storage::{FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2},
             fitq2::slots::SlotClass,
@@ -2987,6 +2988,8 @@ mod fitq2_service_tests {
             QWEN4_FITQ2_3BPW_PAIR,
         };
         static FAMILIES: [&dyn Family; 1] = [&cuteafd_loader_qwen4::plan::families::qwen4_moe::QWEN4_MOE];
+        let library = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?.load()?;
+        let owners = cuteafd_core::SparkExecutions::admit(&[64], 64, 64, 1, &cuteafd_core::EXL3_CAPACITIES)?;
 
         for slots in [false, true] {
             let snapshot = tempfile::tempdir()?;
@@ -3025,21 +3028,31 @@ mod fitq2_service_tests {
             assert_eq!(checked.keys().collect::<Vec<_>>(), [&format!("exl3/{}", package_name(menu))]);
 
             let view = CheckpointView::select(snapshot.path(), CoreView::Original)?;
+            let root = tempfile::tempdir()?;
             for rank in 0..2 {
                 let mut config = test_service_config(snapshot.path().into(),
-                    bank.path().join("libcuteafd_native.so"), None, 2, rank)?;
+                    root.path().join("libcuteafd_native.so"), None, 2, rank)?;
                 let experts = Experts::open(&config, &view, "qwen4_moe")?;
                 let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected the FITQ 2.0 worker") };
                 config.selected_layers = Some(vec![0, 1]);
                 config.fitq_prefill = Some(Policy::Exact);
                 let admitted = source.package_directory(&config)?;
                 let (package, layouts) = checked.iter().next().context("no Spark package to check")?;
-                assert_eq!(admitted.join("m1"), bank.path().join(package).join(&layouts[rank]));
+                assert_eq!(admitted.join("m1"), root.path().join(package).join(&layouts[rank]));
                 let (_, plan) = source.plan_rank_staging(&config, ExpertTileOrder::InputMajor)?;
-                let modules = WarmModules::Fitq2 { modules: None, directory: admitted.clone(), prepared: None };
+                let mut modules = WarmModules::Fitq2 { modules: None, directory: admitted.clone(), prepared: None };
                 assert_eq!(plan.residencies.len(), 2);
-                for residency in &plan.residencies {
-                    assert_eq!(modules.exl3_directory(&config, residency), admitted, "tiers {:?}", residency.tiers);
+                for residency in plan.residencies {
+                    let tiers = residency.tiers.clone();
+                    let layer = Exl3Weights::fitq2_spark_without_storage(residency, ExpertTileOrder::InputMajor);
+                    let weights = backend::Weights::Exl3(std::rc::Rc::new(vec![layer]));
+                    for extent in owners.owners() {
+                        config.capacity = extent.capacity;
+                        let refused = weights.execution(&library, &config, extent.compiled, extent, usize::MAX, &mut modules,
+                            experts.epilogue(), None).err().context("an execution without a package")?;
+                        assert!(format!("{refused:#}").contains(&format!("{}/m", admitted.display())),
+                            "codes {tiers:?}, expected {}: {refused:#}", admitted.display());
+                    }
                 }
             }
         }
