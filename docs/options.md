@@ -1840,17 +1840,19 @@ GLM FITQ 2.0 serving lands, GLM 5.3 Flash), `rtx:int8` is the only INT8 decode m
     `EXL3_DECODE=rtx:int8` (trunk and paired native FITQ 2.0 MTP; both trunk and active MTP drafter must use paired
     packages). Dense-core INT8 decode (`int8` / `core:int8`) is refused while waiting on stacked-launch measurements;
     slot-package INT8 decode is refused while waiting on paired 2× RTX whole-step measurements.
-  - **GLM 5.3 Flash:** `EXL3_DECODE=rtx:int8` is prepared, waits for GLM FITQ 2.0 serving (FITQ 2.0 checkpoints are not
-    served yet; dense-core INT8 decode also waits on stacked-launch measurements).
+  - **GLM 5.3 Flash:** `EXL3_DECODE=rtx:int8` is prepared for paired checkpoints, waits for GLM FITQ 2.0 serving
+    (`#1133`; FITQ 2.0 checkpoints are not served yet; slot-package INT8 decode is not supported; dense-core INT8
+    decode also waits on stacked-launch measurements).
   - Sparks (including a vision-only Spark on NemoChonk), other families and codebooks, experts with `fq5` / `fq5p5`
     codes, and `DECODE_ROWS` above 64 are refused with a message that names the reason.
 - **Checkpoints with three or more expert codes,** or two codes that no pair program decodes, run general programs that
   read each layer's codes at launch, up to four codes in a layer. Prefill follows `EXL3_PREFILL` as for other FITQ 2.0
-  checkpoints. Qwen4 MoE and NemoChonk have these programs; other families refuse such a checkpoint by name. On Qwen4
-  MoE they have the same choices: 16-bit decode by default, INT8 with `int8`. On NemoChonk they stay at 16 bits until
-  paired 2× RTX whole-step measurements complete. A bundled MTP drafter picks its programs by its own experts' codes
-  (staying at 16 bits on Qwen4 MoE and on NemoChonk slot drafters; a paired NemoChonk FITQ 2.0 drafter beside a paired
-  trunk follows `EXL3_DECODE=rtx:int8`).
+  checkpoints. Qwen4 MoE and NemoChonk have these programs; GLM 5.3 Flash has its 3–4 code slot programs prepared, but
+  GLM Flash FITQ 2.0 cannot be launched yet (`#1133`) and has no INT8 decode on slot packages; other families refuse
+  such a checkpoint by name. On Qwen4 MoE they have the same choices: 16-bit decode by default, INT8 with `int8`. On
+  NemoChonk they stay at 16 bits until paired 2× RTX whole-step measurements complete. A bundled MTP drafter picks its
+  programs by its own experts' codes (staying at 16 bits on Qwen4 MoE, on GLM 5.3 Flash slot drafters, and on NemoChonk
+  slot drafters; a paired NemoChonk FITQ 2.0 drafter beside a paired trunk follows `EXL3_DECODE=rtx:int8`).
 - **Programs:** the package must carry them. They are off by default: build with `-DCUTEAFD_FITQ_A8_DECODE=ON`, or
   `CUTEAFD_WIP_FITQ_A8_DECODE=ON` for a WIP slot. This adds one dense core program per projection shape
   and one input step per input width (`trellis_..._a8_decode`), and the routed exports `m1-a8-decode`, `m16-a8-decode` and `m64-a8-decode`.

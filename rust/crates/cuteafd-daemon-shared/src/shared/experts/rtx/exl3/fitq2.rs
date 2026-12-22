@@ -428,6 +428,351 @@ pub mod fixture {
         }
         Ok(())
     }
+
+    /// Build a single FITQ 2.0 slot export manifest (`v41_exl3.json`) matching
+    /// SparkInfer `f59acd76fc8f` buffer sizes, aliasing, and slot ABI contracts
+    /// down to the exact byte (for both SM120 RTX and SM121 Spark).
+    #[allow(clippy::too_many_arguments)]
+    pub fn slot_export_manifest(
+        geometry: ExpertGeometry,
+        routed_tp: usize,
+        ep_groups: usize,
+        class: cuteafd_loader_io::formats::fitq2::slots::SlotClass,
+        kernel: cuteafd_loader_io::formats::fitq2::slots::SlotKernel,
+        tile_order: ExpertTileOrder,
+        compute: [u32; 2],
+        output_dtype: &str,
+        cap: u32,
+    ) -> serde_json::Value {
+        use cuteafd_loader_io::formats::fitq2::slots::{SLOT_ABI_VERSION, SLOT_COUNT};
+        let spark = compute == [12, 1];
+        let sms: u64 = if spark { 48 } else { 188 };
+        let hidden = geometry.hidden as u64;
+        let width = (geometry.intermediate as usize / routed_tp) as u64;
+        let experts = (geometry.experts as usize / ep_groups) as u64;
+        let topk = geometry.topk as u64;
+        let gated = geometry.activation.is_gated();
+        let activation = match geometry.activation() {
+            cuteafd_core::FfnActivation::ClampedRelu2 { .. } => "clamped_relu2",
+            _ => "silu",
+        };
+        let prefill = kernel.prefill();
+        let a8_prefill = kernel == cuteafd_loader_io::formats::fitq2::slots::SlotKernel::A8Prefill;
+        let a8_decode = kernel == cuteafd_loader_io::formats::fitq2::slots::SlotKernel::A8Decode;
+        let block: u64 = if prefill { 64 } else { 8 };
+        let rows = u64::from(cap);
+        let routes = rows * topk;
+        let max_packed = |numel: u64| -> u64 {
+            let mx = numel + experts * (block - 1);
+            if numel < experts {
+                (numel * block).min(mx)
+            } else {
+                mx
+            }
+        };
+        let route_slots_actual = max_packed(routes);
+        let route_slots_meta = max_packed(rows.next_power_of_two() * topk);
+        let route_blocks_meta = route_slots_meta.div_ceil(block);
+        let out_bytes = rows * hidden * if output_dtype == "fp32" { 4 } else { 2 };
+        let out_dtype_str = if output_dtype == "fp32" {
+            "torch.float32"
+        } else {
+            "torch.bfloat16"
+        };
+
+        let mut buffers = serde_json::Map::new();
+        let mut add = |name: &str, bytes: u64, dtype: &str, allocation: &str| {
+            buffers.insert(
+                name.into(),
+                serde_json::json!({
+                    "bytes": bytes,
+                    "dtype": dtype,
+                    "allocation": allocation,
+                    "zero_on_create": name == "workspace",
+                }),
+            );
+        };
+        add("output", out_bytes, out_dtype_str, "output");
+        add("packed_route_indices", route_slots_meta * 4, "torch.int32", "packed_route_indices");
+        add("block_expert_ids", route_blocks_meta * 4, "torch.int32", "block_expert_ids");
+        add("packed_route_count", 4, "torch.int32", "packed_route_count");
+        add("expert_offsets", (experts + 1) * 4, "torch.int32", "expert_offsets");
+        add("expert_counts", experts * 4, "torch.int32", "expert_counts");
+
+        let mut ws_a8_record = None;
+        if a8_prefill {
+            let projs = if spark || !gated { 1 } else { 2 };
+            let rot_bytes = rows * hidden * projs;
+            let act_stride = (width + width / 16 + 15) & !15;
+            let tile_fc2 = if hidden.is_multiple_of(256) { 256 } else { 128 };
+            let fc2_n_tiles = hidden / tile_fc2;
+            let (ring_slots, fc2_slice_halves) = if spark {
+                let mut req_nt_grp = if width <= 256 { 1 } else { 2 }.min(fc2_n_tiles).max(1);
+                while !fc2_n_tiles.is_multiple_of(req_nt_grp) {
+                    req_nt_grp -= 1;
+                }
+                let fc2_n_slices = fc2_n_tiles / req_nt_grp;
+                let halves = req_nt_grp * (tile_fc2 / 128);
+                let req_ring = if req_nt_grp == 1 { 2 } else { 1 };
+                (req_ring.min(fc2_n_slices).max(1), halves)
+            } else {
+                (1, hidden / 128)
+            };
+            let accum_bytes = ring_slots * rows * fc2_slice_halves * 128 * 4;
+            let tok_exp_off = 1536 + ((accum_bytes + 255) & !255);
+            let ws_words = ((tok_exp_off + ((rows * 4 + 255) & !255)) / 4).max(4 * sms + 256);
+            add("rotation_gate", rot_bytes, "torch.float16", "rotation_gate");
+            add("rotation_up", rot_bytes, "torch.float16", "rotation_gate");
+            add("fc1", rot_bytes / 16, "torch.float16", "fc1");
+            add("activated", routes * act_stride, "torch.float16", "activated");
+            add("fc2", 16, "torch.float16", "fc2");
+            add("fc1_scratch", 16, "torch.float32", "fc1_scratch");
+            add("fc2_scratch", 16, "torch.float32", "fc2_scratch");
+            add("workspace", ws_words * 4, "torch.int32", "workspace");
+            ws_a8_record = Some(serde_json::json!({
+                "abi_version": 315,
+                "schedule": "fused",
+                "accum_bits": 32,
+                "workspace_words": ws_words,
+                "tok_exp_off": tok_exp_off,
+                "in_kernel_finalize": spark,
+                "activated_stride_bytes": act_stride,
+                "sum_input": if spark {
+                    serde_json::json!({ "buffer": "fc2", "offset_bytes": 0 })
+                } else {
+                    serde_json::json!({ "buffer": "workspace", "offset_bytes": 1536 })
+                },
+                "zero_initialized": true,
+                "exclusive_owner": true,
+                "prefill_only": true,
+                "prerotate": true,
+                "broadcast_suh": true,
+                "shared_fc1_rotation": spark
+            }));
+        } else {
+            let rot_bytes = routes * hidden * 2;
+            let in_tile_rot = if prefill {
+                if spark {
+                    true
+                } else {
+                    let prerot_pair = routes * hidden * if gated { 4 } else { 2 };
+                    let q_long = rows >= 1024 && (hidden, width, topk) == (2048, 512, 8);
+                    if q_long {
+                        prerot_pair >= (128 << 20)
+                    } else if (hidden, width, topk) == (4096, 2048, 8) {
+                        false
+                    } else {
+                        prerot_pair > (128 << 20)
+                    }
+                }
+            } else {
+                false
+            };
+            let fc1_cols = (if gated { 2 } else { 1 }) * width;
+            let gemm_scratch = |size_n: u64| -> u64 {
+                let mut elems = (size_n * route_slots_actual).min(sms * 4 * block * 256);
+                if block == 8 {
+                    elems *= 2;
+                }
+                elems.max(1) * 4
+            };
+            add("rotation_gate", rot_bytes, "torch.float16", "rotation_gate");
+            add(
+                "rotation_up",
+                rot_bytes,
+                "torch.float16",
+                if !gated || in_tile_rot {
+                    "rotation_gate"
+                } else {
+                    "rotation_up"
+                },
+            );
+            add("fc1", routes * fc1_cols * 2, "torch.float16", "fc1");
+            add("activated", routes * width * 2, "torch.float16", "activated");
+            add("fc2", rot_bytes, "torch.float16", "rotation_gate");
+            add("fc1_scratch", gemm_scratch(fc1_cols), "torch.float32", "fc1_scratch");
+            add("fc2_scratch", gemm_scratch(hidden), "torch.float32", "fc2_scratch");
+            add("workspace", (sms * 4 + 2) * 4, "torch.int32", "workspace");
+        }
+
+        let mut core_ptrs: Vec<String> = vec![
+            "rotation_input_ptr".into(),
+            "rotation_gate".into(),
+            "rotation_up".into(),
+        ];
+        for s in 0..SLOT_COUNT {
+            for part in ["w13", "w2", "w13_scales", "w2_scales", "w13_global", "w2_global"] {
+                core_ptrs.push(format!("t{s}_{part}_ptr"));
+            }
+        }
+        core_ptrs.extend(
+            [
+                "fc1", "activated", "fc2", "packed_route_indices", "raw_topk_ids",
+                "block_expert_ids", "packed_route_count", "descriptor_map_ptr",
+                "global_to_combined_ptr", "topk_weights_ptr", "fc1_scratch", "fc2_scratch",
+                "workspace", "intermediate_rotations_ptr", "gate_suh_ptr", "up_suh_ptr",
+                "trellis_lut_ptr",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
+        let mut core_scalars: Vec<String> = vec![
+            "total_experts".into(),
+            "active_m".into(),
+            "grid_x".into(),
+        ];
+        for part in ["code", "gate_experts", "up_experts", "fc2_experts"] {
+            for s in 0..SLOT_COUNT {
+                core_scalars.push(format!("tier{s}_{part}"));
+            }
+        }
+        core_scalars.push("route_num_experts".into());
+        let sum_ptrs = vec![
+            "fc2_ptr",
+            "output_ptr",
+            "topk_weights_ptr",
+            "route_expert_ids_ptr",
+            "expert_map_ptr",
+            "svh_ptr",
+        ];
+        let mut sum_scalars = vec!["weight_num_experts", "route_num_experts", "active_m"];
+        if a8_prefill {
+            core_ptrs.push("down_svh_ptr".into());
+            core_ptrs.push("output_ptr".into());
+            core_scalars.push("accum_shift".into());
+            sum_scalars.push("accum_shift");
+        }
+        let tile_n = if width.is_multiple_of(256) && hidden.is_multiple_of(256) {
+            256
+        } else {
+            128
+        };
+        let mut fitq2_slots = serde_json::json!({
+            "abi_version": SLOT_ABI_VERSION,
+            "slot_count": SLOT_COUNT,
+            "slot_class": class.name(),
+            "menu": kernel.menu(class),
+            "fitq_code_menu": kernel.menu_mask(class),
+            "tile_order": match tile_order {
+                ExpertTileOrder::InputMajor => "input_major",
+                ExpertTileOrder::N64Major => "n64_major",
+            },
+            "path": kernel.path(),
+        });
+        if let Some(name) = kernel.kernel() {
+            fitq2_slots["kernel"] = serde_json::json!(name);
+        }
+        let mut doc = serde_json::json!({
+            "schema": "cuteafd.v41-exl3-aot.v1",
+            "sparkinfer_revision": "test-rev",
+            "compute": compute,
+            "sms": sms,
+            "capacity": cap,
+            "decode_capacity": !prefill,
+            "hidden": hidden,
+            "intermediate": width,
+            "experts": experts,
+            "top_k": topk,
+            "output_dtype": output_dtype,
+            "activation": activation,
+            "codebook": "fitq",
+            "fitq_abi": 1,
+            "fitq2_routed_layout": staging::routed_layout_name(tile_order),
+            "native_info_version": cuteafd_ffi::SLOT_NATIVE_INFO_VERSION,
+            "bits": class.menu(),
+            "fitq2_slots": fitq2_slots,
+            "swiglu_limit": geometry.swiglu_limit(),
+            "direct": false,
+            "route_slots": route_slots_meta,
+            "route_blocks": route_blocks_meta,
+            "tile": [64, tile_n, 64, tile_n],
+            "blocks_per_sm": 1,
+            "requires_route_preparation": true,
+            "trellis_lut": { "file": "trellis_lut.bin", "bytes": 4096, "sha256": "00" },
+            "objects": [
+                {
+                    "label": "v41_exl3_core",
+                    "pointer_slots": core_ptrs,
+                    "scalar_slots": core_scalars
+                },
+                {
+                    "label": "v41_exl3_sum",
+                    "pointer_slots": sum_ptrs,
+                    "scalar_slots": sum_scalars
+                }
+            ],
+            "buffers": buffers,
+        });
+        if prefill {
+            doc["route_block"] = serde_json::json!(64);
+            doc["warp_specialized"] = serde_json::json!(true);
+            doc["ws_dynamic_tiles"] = serde_json::json!(true);
+        } else if !a8_decode {
+            doc["route_block"] = serde_json::json!(8);
+        }
+        if a8_prefill || a8_decode {
+            doc["activations"] = serde_json::json!("a8");
+        }
+        if a8_decode {
+            doc["a8_decode"] = serde_json::json!(true);
+        }
+        if let Some(contract) = ws_a8_record {
+            doc["fitq_ws_a8"] = contract;
+        }
+        if experts > 512 {
+            doc["descriptor_bits"] = serde_json::json!(10);
+        }
+        doc
+    }
+
+    /// Write a full FITQ 2.0 slot package (`m<c>`, optional `m<c>-c6`, optional `m<c>-a8`)
+    /// using SparkInfer `f59acd76fc8f`-exact buffer sizes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_rtx_slot_package(
+        root: &Path,
+        geometry: ExpertGeometry,
+        tp: usize,
+        class: cuteafd_loader_io::formats::fitq2::slots::SlotClass,
+        tile_order: ExpertTileOrder,
+        compute: [u32; 2],
+        output_dtype: &str,
+        capacities: &[u32],
+        with_c6: bool,
+        with_a8: bool,
+    ) -> Result<()> {
+        use cuteafd_loader_io::formats::fitq2::slots::{C6_MAX_ROWS, SlotKernel};
+        for &cap in capacities {
+            let prefill = cap > Exl3Prefill::DECODE_ROWS;
+            let main_kernel = if prefill {
+                SlotKernel::A16Prefill
+            } else {
+                SlotKernel::A16Decode
+            };
+            let dir = root.join(format!("m{cap}"));
+            std::fs::create_dir_all(&dir)?;
+            let doc = slot_export_manifest(
+                geometry, tp, 1, class, main_kernel, tile_order, compute, output_dtype, cap,
+            );
+            std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec_pretty(&doc)?)?;
+            if with_c6 && !prefill && cap <= C6_MAX_ROWS && geometry.activation.is_gated() && compute == [12, 0] {
+                let c6_dir = root.join(format!("m{cap}-c6"));
+                std::fs::create_dir_all(&c6_dir)?;
+                let c6_doc = slot_export_manifest(
+                    geometry, tp, 1, class, SlotKernel::C6Decode, tile_order, compute, output_dtype, cap,
+                );
+                std::fs::write(c6_dir.join("v41_exl3.json"), serde_json::to_vec_pretty(&c6_doc)?)?;
+            }
+            if with_a8 && prefill && geometry.activation.is_gated() {
+                let a8_dir = root.join(format!("m{cap}-a8"));
+                std::fs::create_dir_all(&a8_dir)?;
+                let a8_doc = slot_export_manifest(
+                    geometry, tp, 1, class, SlotKernel::A8Prefill, tile_order, compute, output_dtype, cap,
+                );
+                std::fs::write(a8_dir.join("v41_exl3.json"), serde_json::to_vec_pretty(&a8_doc)?)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -612,6 +957,159 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    /// Exact SparkInfer `f59acd76fc8f` scratch & sentinel byte verification for GLM Flash
+    /// FITQ 2.0 slot packages on SM120 (`rtx-tp1` width=2048, `rtx-tp2` width=1024),
+    /// including the `#1053(e)` +70.55..+70.56 MiB WS A16 prefill scratch delta over
+    /// cooperative A16, `rtx-tp2` in-tile rotation above 1024, C6 vs generic decode
+    /// selection, and fail-closed checks on missing/mismatched slot exports.
+    #[test]
+    fn glmf_fitq2_slot_workspace_exact_sparkinfer_bytes_and_fail_closed() -> Result<()> {
+        use cuteafd_loader_io::formats::fitq2::slots::{SLOT_SENTINEL_BYTES, SlotClass, SlotKernel};
+        use cuteafd_loader_placement::serving_capacity::{Exl3Epilogue, Exl3WorkspaceLayout};
+
+        let geom = ExpertGeometry::GLM5_FLASH;
+        let order = ExpertTileOrder::InputMajor;
+        let caps = [1, 80, 128, 256, 1024, 2048, 2752, 4096];
+
+        // 1. Verify exact SparkInfer f59acd76fc8f single-capacity WS A16 vs paired cooperative A16
+        //    scratch delta (+70.55..+70.56 MiB on SM120 rtx-tp1; in-tile savings on rtx-tp2 >= 2048).
+        let coop_scratch_bytes = |width: u64, cap: u64| -> u64 {
+            let (h, e, topk, sms, block) = (4096u64, 288u64, 8u64, 188u64, 8u64);
+            let routes = cap * topk;
+            let max_packed = |n: u64| {
+                let mx = n + e * (block - 1);
+                if n < e { (n * block).min(mx) } else { mx }
+            };
+            let slots_actual = max_packed(routes);
+            let slots_meta = max_packed(cap.next_power_of_two() * topk);
+            let blocks_meta = slots_meta.div_ceil(block);
+            let gemm = |cols: u64| (cols * slots_actual).min(sms * 4 * block * 256) * 8;
+            let rot = routes * h * 2;
+            rot * 2
+                + routes * (2 * width) * 2
+                + routes * width * 2
+                + slots_meta * 4
+                + blocks_meta * 4
+                + 4
+                + (e + 1) * 4
+                + e * 4
+                + gemm(2 * width)
+                + gemm(h)
+                + (sms * 4 + 2) * 4
+        };
+        for (tp, width, expected_deltas) in [
+            (
+                1usize,
+                2048u64,
+                &[
+                    (256u32, 73_988_352i64),  // +70.56 MiB (+35.25 MiB fc1 + 35.25 MiB fc2 + route meta)
+                    (1024, 73_985_664),        // +70.56 MiB
+                    (2048, 73_982_080),        // +70.55 MiB
+                    (2752, 73_974_912),        // +70.55 MiB (route packer buckets 2752 -> 4096)
+                    (4096, 73_974_912),        // +70.55 MiB
+                ][..],
+            ),
+            (
+                2usize,
+                1024u64,
+                &[
+                    (256u32, 73_988_352i64),   // +70.56 MiB (prerotate=True)
+                    (1024, 73_985_664),        // +70.56 MiB (prerotate=True)
+                    (2048, -60_235_648),       // -57.45 MiB (in_tile=True drops 128 MiB rotation_up)
+                    (2752, -106_380_160),      // -101.45 MiB (in_tile=True drops 172 MiB rotation_up)
+                    (4096, -194_460_544),      // -185.45 MiB (in_tile=True drops 256 MiB rotation_up)
+                ][..],
+            ),
+        ] {
+            for &(cap, expected_delta) in expected_deltas {
+                let doc = fixture::slot_export_manifest(
+                    geom, tp, 1, SlotClass::L, SlotKernel::A16Prefill, order, [12, 0], "fp32", cap,
+                );
+                let slot_buffers = doc["buffers"].as_object().unwrap();
+                let slot_scratch: u64 = slot_buffers
+                    .iter()
+                    .filter(|(k, v)| k.as_str() != "output" && v["allocation"].as_str() == Some(k.as_str()))
+                    .map(|(_, v)| v["bytes"].as_u64().unwrap())
+                    .sum();
+                let delta = slot_scratch as i64 - coop_scratch_bytes(width, u64::from(cap)) as i64;
+                assert_eq!(delta, expected_delta, "SM120 TP{tp} m{cap} WS A16 vs coop scratch delta");
+                // Exl3WorkspaceLayout charges exact slot buffers + 4096 B LUT + 64 B slot_sentinel.
+                let layout = Exl3WorkspaceLayout::from_manifests(&[doc], false, Exl3Epilogue::Sum)?;
+                assert!(
+                    layout.owners.iter().any(|o| o.name == format!("capacity.{cap}.slot_sentinel")
+                        && o.bytes == SLOT_SENTINEL_BYTES as u64),
+                    "missing slot_sentinel owner for m{cap}"
+                );
+                // Minimum floor 16 B turns packed_route_count (4 B) into 16 B (+12 B); Sum epilogue also owns FP32 output.
+                let output_bytes = u64::from(cap) * 4096 * 4;
+                assert_eq!(
+                    layout.bytes()?,
+                    slot_scratch + output_bytes + 12 + 4096 + SLOT_SENTINEL_BYTES as u64
+                );
+            }
+        }
+
+        // 2. End-to-end workspace requests across TP1/TP2, C6 vs generic, Exact vs Int8, plus fail-closed checks.
+        for tp in [1usize, 2] {
+            let tmp = tempfile::tempdir()?;
+            fixture::write_rtx_slot_package(
+                tmp.path(), geom, tp, SlotClass::L, order, [12, 0], "fp32", &caps, true, true,
+            )?;
+            for c6_decode in [false, true] {
+                for prefill in [Policy::Exact, Policy::Int8] {
+                    let programs = RoutedPrograms { prefill, decode: Policy::Exact, c6_decode };
+                    for rows in [128usize, 1024, 4096] {
+                        let [scratch, output] =
+                            fitq2_rtx_workspace_requests(geom, tmp.path(), tp, rows, programs, order)?;
+                        assert_eq!(output, rows * 4096 * 4);
+                        let selected = programs.capacities(Exl3RowPolicy::for_geometry(geom), rows)?;
+                        let manifests: Vec<serde_json::Value> = selected
+                            .iter()
+                            .map(|&c| {
+                                let p = tmp.path().join(programs.export(c)).join("v41_exl3.json");
+                                serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
+                            })
+                            .collect();
+                        let expected_layout = Exl3WorkspaceLayout::from_manifests_with_align(
+                            &manifests,
+                            true,
+                            Exl3Epilogue::Sum,
+                            Exl3WorkspaceAlign::for_rtx_geometry(geom),
+                        )?;
+                        assert_eq!(scratch as u64, expected_layout.bytes()?);
+                        assert_eq!(
+                            expected_layout
+                                .owners
+                                .iter()
+                                .filter(|o| o.name.ends_with(".slot_sentinel"))
+                                .count(),
+                            selected.len()
+                        );
+                    }
+                }
+            }
+            // Fail closed when C6 decode is required but m80-c6 is absent.
+            let c6_only = RoutedPrograms { prefill: Policy::Exact, decode: Policy::Exact, c6_decode: true };
+            std::fs::remove_dir_all(tmp.path().join("m80-c6"))?;
+            assert!(fitq2_rtx_workspace_requests(geom, tmp.path(), tp, 1024, c6_only, order).is_err());
+            // Fail closed when m80-c6 holds the generic kernel instead of c6.
+            std::fs::create_dir_all(tmp.path().join("m80-c6"))?;
+            let wrong_kernel = fixture::slot_export_manifest(
+                geom, tp, 1, SlotClass::L, SlotKernel::A16Decode, order, [12, 0], "fp32", 80,
+            );
+            std::fs::write(
+                tmp.path().join("m80-c6/v41_exl3.json"),
+                serde_json::to_vec(&wrong_kernel)?,
+            )?;
+            assert!(fitq2_rtx_workspace_requests(geom, tmp.path(), tp, 1024, c6_only, order).is_err());
+            // Fail closed when A8 prefill is requested but m256-a8 is absent.
+            std::fs::remove_dir_all(tmp.path().join("m256-a8"))?;
+            let a8 = RoutedPrograms { prefill: Policy::Int8, decode: Policy::Exact, c6_decode: false };
+            assert!(fitq2_rtx_workspace_requests(geom, tmp.path(), tp, 1024, a8, order).is_err());
+        }
         Ok(())
     }
 

@@ -248,9 +248,6 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
   # A FITQ 2.0 slot package (#1053) names the codes of its class, more than two, and always holds the
   # INT8 prefill programs its engine runs.
   list(LENGTH CUTEAFD_EXL3_FAMILY_TIERS tier_count)
-  if(tier_count GREATER 2 AND CUTEAFD_EXL3_GEOMETRY STREQUAL "glmf")
-    message(FATAL_ERROR "EXL3 expert family ${entry}: GLM 5.3 Flash has no loader for FITQ 2.0 slot packages")
-  endif()
   # Pre-C6 pins register the same tier markers but decode a different weight layout.
   # Only add GLM Flash's clamped A8 siblings with the native routed decoder and
   # FP32 row scales. The package retains A16 for exact prefill and decode.

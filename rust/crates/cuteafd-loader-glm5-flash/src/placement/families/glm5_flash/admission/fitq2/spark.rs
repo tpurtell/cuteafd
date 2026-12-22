@@ -219,6 +219,7 @@ pub fn admit_workers<'a, T>(
         "incomplete FITQ Spark workspace inventory"
     );
     let caps = process.spark_rank_caps[..world].to_vec();
+    let programs = routed_programs(view)?.context("missing FITQ Spark routed layers")?;
     let (_, inventory) = routed_slices(view, world, true, rtx.policy.prefill.routed())?;
     let n = working.spark_layers.len();
     let mut candidates = BTreeMap::new();
@@ -227,15 +228,16 @@ pub fn admit_workers<'a, T>(
     }
     let mut ranks = Vec::new();
     for (rank, &workspace) in owners.iter().enumerate() {
-        let mut routed = plan_routed_staging(
+        let mut routed = plan_routed_staging_abi(
             view,
             world,
             rank,
             true,
             rtx.policy.prefill.routed(),
             ExpertTileOrder::InputMajor,
+            programs.abi(),
         )?;
-        let layers = routed_layers(input.cfg, &routed, &inventory)?
+        let layers = routed_layers(input.cfg, &routed, &inventory, programs)?
             .context("missing FITQ Spark inventory")?;
         let layers = layers.get(first..).context("invalid FITQ Spark suffix")?;
         ensure!(layers.len() == n, "invalid FITQ Spark layer inventory");

@@ -29,6 +29,8 @@ pub(super) fn requests(
     let policy = policy.into();
     let selection = if policy.decode == Policy::Int8 {
         RtxSelectionPolicy::Int8Decode
+    } else if policy.c6_decode {
+        RtxSelectionPolicy::C6Decode
     } else {
         RtxSelectionPolicy::CanonicalDecode
     };

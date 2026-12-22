@@ -2693,10 +2693,12 @@ class PackageProfileTests(unittest.TestCase):
         capacities = (1, 16, 80, 128, 256, 1024)
         decode, prefill = (1, 16, 80, 128), (256, 1024)
         for geometry, role, slot_class, layouts in (
+                ('glmf', 'coordinator', 'L', ('rtx-tp1', 'rtx-tp2')),
+                ('glmf', 'spark', 'H', tuple(f'tp{w}-rank{r}' for w in (2, 4, 8) for r in range(w))),
                 ('qwen4moe', 'coordinator', 'L', ('rtx-tp1', 'rtx-tp2')),
                 ('qwen4moe', 'spark', 'M', ('tp1-rank0', 'tp2-rank0', 'tp2-rank1', *(f'tp4-rank{r}' for r in range(4)))),
                 ('nemochonk_nano', 'coordinator', 'H', None), ('nemochonk_nano', 'spark', 'L', None)):
-            gated = geometry == 'qwen4moe'
+            gated = geometry in ('qwen4moe', 'glmf')
             menu = package.FITQ_SLOT_CLASSES[slot_class]
             for a8_decode in (False, True) if (geometry, role) == ('qwen4moe', 'coordinator') else (False,):
                 with self.subTest(geometry=geometry, role=role, a8_decode=a8_decode), tempfile.TemporaryDirectory() as root:
@@ -2823,12 +2825,15 @@ class PackageProfileTests(unittest.TestCase):
             self.assertEqual(package.fitq_slot_class('fitq', list(menu)), name)
             self.assertIsNone(package.fitq_slot_class('mul1', list(menu)))
             package.check_codebook('qwen4moe', 'fitq', list(menu), 'spark')
-            with self.assertRaisesRegex(ValueError, 'glmf has no loader for FITQ 2.0 slot packages'):
-                package.check_codebook('glmf', 'fitq', list(menu), 'coordinator')
+            package.check_codebook('glmf', 'fitq', list(menu), 'coordinator')
+            package.check_codebook('glmf', 'fitq', list(menu), 'spark')
+            with self.assertRaisesRegex(ValueError, 'glm has no loader for FITQ 2.0 slot packages'):
+                package.check_codebook('glm', 'fitq', list(menu), 'coordinator')
         with self.assertRaises(ValueError):
             package.check_codebook('qwen4moe', 'fitq', list(menus['L'][:-1]), 'coordinator')
         for change, message in ((dict(fitq_q_a8=True), '--fitq-q-a8 requires'), (dict(loopback=True), 'slot packages take no'),
                                 (dict(role='spark', fitq_a8_decode=True), '--fitq-a8-decode requires'),
+                                (dict(geometry='glmf', fitq_a8_decode=True), '--fitq-a8-decode requires'),
                                 (dict(geometry='nemochonk_nano', fitq_a8_decode=True), '--fitq-a8-decode requires'),
                                 (dict(geometry='nemochonk_flash', fitq_a8_decode=True), '--fitq-a8-decode requires')):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as root:

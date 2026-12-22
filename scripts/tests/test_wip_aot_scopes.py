@@ -871,7 +871,7 @@ def test_fitq2_fails_closed_on_malformed_ambiguous_missing_and_unsupported(tmp_p
         "no active backbone routed experts",
     )
 
-    # 5. Codes that no pair program decodes take the slot package of the smallest class that holds them (#1053).
+    # 5. Codes that no pair program decodes take the slot package of the smallest class that holds them (#1053, #1106).
     registry = wip._load_fitq_aot_registry()
     for label, codes, slot_class in (
         ("low-triple-1p5bpw", ("fq1p25", "fq1p75", "fq2"), "L"), ("low-pair-0p75bpw", ("fq0p5", "fq1"), "L"),
@@ -880,13 +880,26 @@ def test_fitq2_fails_closed_on_malformed_ambiguous_missing_and_unsupported(tmp_p
         ("wide-pair-2p5-4p5", ("fq2p5", "fq4p5"), "H"), ("fq5-triple", ("fq2", "fq3", "fq5"), "H"),
     ):
         tag = registry.FITQ_SLOT_TAGS[registry.FITQ_SLOT_CLASSES[slot_class]]
-        snap = _write_fitq2_snapshot(tmp_path / f"codes-{label}", family="qwen4_moe", routed_codes=codes, mtp_code=None)
-        values = {"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"}
-        assert f"qwen4moe:exl3-k{tag}-fitq" in str(wip.config_scopes(values)), label
+        for family, pkg_prefix in (("qwen4_moe", "qwen4moe"), ("glm5_flash", "glmf")):
+            snap = _write_fitq2_snapshot(tmp_path / f"{pkg_prefix}-codes-{label}", family=family, routed_codes=codes, mtp_code=None)
+            values = {"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"}
+            assert f"{pkg_prefix}:exl3-k{tag}-fitq" in str(wip.config_scopes(values)), (family, label)
+    # GLM Flash slot packages also scope even Spark worlds (1, 2, 4, 8) and reject uneven worlds (e.g. 3).
+    glmf_slot_snap = _write_fitq2_snapshot(
+        tmp_path / "glmf-slot-sparks", family="glm5_flash", routed_codes=("fq1p25", "fq1p75", "fq2", "fq3"), mtp_code=None
+    )
+    tag_m = registry.FITQ_SLOT_TAGS[registry.FITQ_SLOT_CLASSES["M"]]
+    for sparks in (1, 2, 4, 8):
+        result = wip.config_scopes({"MODEL_ID": str(glmf_slot_snap), "RTX_GPUS": "1", "SPARK_COUNT": str(sparks)})
+        assert f"glmf:exl3-k{tag_m}-fitq" in str(result), sparks
+        assert f"glmf:fitq={sparks}" in str(result), sparks
+    with pytest.raises(ValueError, match="even H128 world"):
+        wip.config_scopes({"MODEL_ID": str(glmf_slot_snap), "RTX_GPUS": "1", "SPARK_COUNT": "3"})
     for label, family, codes, pattern in (
-        ("glmf-triple", "glm5_flash", ("fq2", "fq2p5", "fq3"), "no exported FITQ 2.0 routed AOT package.*glm5_flash"),
         ("five-codes", "qwen4_moe", ("fq1", "fq1p25", "fq1p5", "fq1p75", "fq2"), "more than 4 routed codes in .*layers.0"),
+        ("glmf-five-codes", "glm5_flash", ("fq1", "fq1p25", "fq1p5", "fq1p75", "fq2"), "more than 4 routed codes in .*layers.1"),
         ("dense-only-fq5p5", "qwen4_moe", ("fq5p5",), "unsupported FITQ 2.0 routed expert code"),
+        ("glmf-dense-only-fq5p5", "glm5_flash", ("fq5p5",), "unsupported FITQ 2.0 routed expert code"),
         ("unknown-code", "qwen4_moe", ("fq99",), "unsupported FITQ 2.0 routed expert code"),
     ):
         snap = _write_fitq2_snapshot(tmp_path / f"codes-{label}", family=family, routed_codes=codes, mtp_code=None)

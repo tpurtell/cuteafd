@@ -11,11 +11,14 @@ use crate::shared::{
 };
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::{ExpertGeometry, expert_geometry};
-use cuteafd_loader_io::Exl3Codebook;
+use cuteafd_loader_io::{Exl3Codebook, formats::fitq2::slots::SlotPrograms};
 use cuteafd_loader_placement::{
-    formats::fitq2::{ExpertTileOrder, RoutedLayerStaging},
+    formats::fitq2::{ExpertTileOrder, Fitq2RoutedAbi, Fitq2RoutedPrograms, RoutedLayerStaging},
     placement::rtx_onboard::routed_capacity_manifest,
-    plan::{fitq_decode::{self, RoutedPrograms}, fitq_prefill::Policy},
+    plan::{
+        fitq_decode::{self, RoutedPrograms},
+        fitq_prefill::Policy,
+    },
 };
 use std::{path::Path, rc::Rc};
 
@@ -56,12 +59,43 @@ impl<'a> DraftBank<'a> {
     pub fn tiers(&self) -> &[usize] {
         &self.bank[0].layout.tiers
     }
+    pub fn abi(&self) -> Fitq2RoutedAbi {
+        self.bank[0].layout.fitq2_abi
+    }
     pub fn buffer(&self, name: &str) -> Result<cuteafd_ffi::CuteafdDeviceBuffer> {
         self.bank[0].buffer(name)
     }
 
+    fn routed_programs(&self, decode: Policy) -> Result<RoutedPrograms> {
+        match self.abi() {
+            Fitq2RoutedAbi::Paired => {
+                if decode == Policy::Int8 {
+                    fitq_decode::Request {
+                        core: Policy::Exact,
+                        routed: Policy::Int8,
+                    }
+                    .check_tiers(self.tiers())?;
+                }
+                Ok(RoutedPrograms {
+                    prefill: Policy::Exact,
+                    decode,
+                    c6_decode: false,
+                })
+            }
+            Fitq2RoutedAbi::Slots => {
+                ensure!(
+                    decode != Policy::Int8,
+                    "GLM Flash NextN slot-package INT8 decode is not supported"
+                );
+                let slots = SlotPrograms::for_codes(self.tiers().iter().copied(), true)
+                    .context("GLM Flash NextN slot draft codes")?;
+                Ok(Fitq2RoutedPrograms::Slots(slots).rtx(Policy::Exact, Policy::Exact))
+            }
+        }
+    }
+
     /// Decode only. Compare every package with the draft's actual tier order
-    /// and headers, independently of the target's Q2/Q3 contract.
+    /// and headers, independently of the target's routed contract.
     pub fn requests(&self, package: &Path, rows: usize) -> Result<[usize; 2]> {
         self.requests_for(package, rows, Policy::Exact)
     }
@@ -86,12 +120,11 @@ impl<'a> DraftBank<'a> {
                 && (1..=max_rows).contains(&rows),
             "expected native whole GLM Flash NextN decode geometry"
         );
-        if decode == Policy::Int8 {
-            fitq_decode::Request { core: Policy::Exact, routed: Policy::Int8 }.check_tiers(self.tiers())?;
-        }
-        let programs = RoutedPrograms { prefill: Policy::Exact, decode, c6_decode: false };
-        let selection = if decode == Policy::Int8 {
+        let programs = self.routed_programs(decode)?;
+        let selection = if programs.decode == Policy::Int8 {
             RtxSelectionPolicy::Int8Decode
+        } else if programs.c6_decode {
+            RtxSelectionPolicy::C6Decode
         } else {
             RtxSelectionPolicy::CanonicalDecode
         };
@@ -160,13 +193,16 @@ impl<'a> DraftBank<'a> {
             self.requests_for(package, rows, decode)? == admitted,
             "NextN expert workspace changed after admission"
         );
-        crate::shared::experts::rtx::native::register_stage_inventory(&["glmf"], 1)?;
-        validate_layers(&[self.layer], 0)?;
-        let selection = if decode == Policy::Int8 {
+        let programs = self.routed_programs(decode)?;
+        let selection = if programs.decode == Policy::Int8 {
             RtxSelectionPolicy::Int8Decode
+        } else if programs.c6_decode {
+            RtxSelectionPolicy::C6Decode
         } else {
             RtxSelectionPolicy::CanonicalDecode
         };
+        crate::shared::experts::rtx::native::register_stage_inventory(&["glmf"], 1)?;
+        validate_layers(&[self.layer], 0)?;
         Exl3Tp2Weights {
             device: self.device,
             rank: 0,

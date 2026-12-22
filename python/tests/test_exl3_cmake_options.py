@@ -472,29 +472,37 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                 self.assertIn('unevenly; FITQ routed experts have no compact storage', ' '.join(result.stderr.split()))
 
     def test_slot_packages_configure_by_class_where_a_loader_binds_them(self):
-        # #1053: the tag names every code of the class; the packager adds its INT8 prefill.
-        for architecture, layouts in (('120', 'rtx-tp1,rtx-tp2'),
-                                      ('121', ','.join(f'tp{w}-rank{r}' for w in (1, 2, 4) for r in range(w)))):
-            for menu in package.FITQ_SLOT_CLASSES.values():
-                entry = 'qwen4moe:exl3-k' + package.FITQ_SLOT_TAGS[menu] + '-fitq'
-                for a8_decode in (False, True):
-                    with self.subTest(arch=architecture, codes=len(menu), a8_decode=a8_decode), \
-                            tempfile.TemporaryDirectory() as temporary:
-                        root, build = Path(temporary), Path(temporary) / 'build'
-                        (root / 'CMakeLists.txt').write_text(harness(architecture))
-                        result = self.cmake(root, build, [f'-DCUTEAFD_EXPERT_FAMILIES={entry}',
-                                                          f'-DCUTEAFD_FITQ_A8_DECODE={"ON" if a8_decode else "OFF"}'])
-                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                        command, = [line for line in (build / 'build.ninja').read_text().splitlines()
-                                    if 'package_exl3_aot.py build' in line]
-                        self.assertIn(f'--bits {" ".join(map(str, menu))} --codebook fitq', command)
-                        self.assertIn(f'--require-layout {layouts}', command)
-                        self.assertNotIn('--fitq-q-a8', command)
-                        self.assertEqual('--fitq-a8-decode' in command, a8_decode and architecture == '120')
-                        self.assertIn(package.package_name('qwen4moe', list(menu), 'fitq'), command)
-        for tag, message in ((package.FITQ_SLOT_TAGS[package.FITQ_SLOT_CLASSES['L']], 'has no loader for FITQ 2.0 slot packages'),
-                             ('fq1fq1p5', 'expected a native FITQ tier tag')):
-            result, _ = self.configure(f'-DCUTEAFD_EXPERT_FAMILIES=glmf:exl3-k{tag}-fitq')
+        # #1053, #1106: the tag names every code of the class; the packager adds its INT8 prefill.
+        for geometry, arch_layouts in (
+            ('qwen4moe', (('120', 'rtx-tp1,rtx-tp2'),
+                          ('121', ','.join(f'tp{w}-rank{r}' for w in (1, 2, 4) for r in range(w))))),
+            ('glmf', (('120', 'rtx-tp1,rtx-tp2'),
+                      ('121', ','.join(f'tp{w}-rank{r}' for w in (2, 4, 8) for r in range(w))))),
+        ):
+            for architecture, layouts in arch_layouts:
+                for menu in package.FITQ_SLOT_CLASSES.values():
+                    entry = f'{geometry}:exl3-k' + package.FITQ_SLOT_TAGS[menu] + '-fitq'
+                    for a8_decode in (False, True):
+                        with self.subTest(geometry=geometry, arch=architecture, codes=len(menu), a8_decode=a8_decode), \
+                                tempfile.TemporaryDirectory() as temporary:
+                            root, build = Path(temporary), Path(temporary) / 'build'
+                            (root / 'CMakeLists.txt').write_text(harness(architecture))
+                            result = self.cmake(root, build, [f'-DCUTEAFD_EXPERT_FAMILIES={entry}',
+                                                              f'-DCUTEAFD_FITQ_A8_DECODE={"ON" if a8_decode else "OFF"}'])
+                            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                            command, = [line for line in (build / 'build.ninja').read_text().splitlines()
+                                        if 'package_exl3_aot.py build' in line]
+                            self.assertIn(f'--bits {" ".join(map(str, menu))} --codebook fitq', command)
+                            self.assertIn(f'--require-layout {layouts}', command)
+                            self.assertNotIn('--fitq-q-a8', command)
+                            self.assertEqual('--fitq-a8-decode' in command,
+                                             a8_decode and architecture == '120' and geometry == 'qwen4moe')
+                            self.assertIn(package.package_name(geometry, list(menu), 'fitq'), command)
+        for family, tag, message in (
+            ('glm', package.FITQ_SLOT_TAGS[package.FITQ_SLOT_CLASSES['L']], 'Native FITQ pairs require'),
+            ('glmf', 'fq1fq1p5', 'expected a native FITQ tier tag'),
+        ):
+            result, _ = self.configure(f'-DCUTEAFD_EXPERT_FAMILIES={family}:exl3-k{tag}-fitq')
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(message, ' '.join(result.stderr.split()))
 
