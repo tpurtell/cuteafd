@@ -174,7 +174,7 @@ def test_swap_disable_preview_and_default_enforcement(tmp_path):
     assert "DRY-RUN command swapoff -a" in result.stdout
     assert f"DRY-RUN backup {tmp_path}/etc/fstab" in result.stdout
     assert f"DRY-RUN comment active swap entries in {tmp_path}/etc/fstab" in result.stdout
-    assert "DRY-RUN command systemctl mask -- swap.img.swap" in result.stdout
+    assert "DRY-RUN command systemctl --no-reload mask -- swap.img.swap" in result.stdout
     assert f"{tmp_path}/proc/sys/vm/zone_reclaim_mode <- 0" in result.stdout
     for name in ("enabled", "defrag"):
         assert f"{tmp_path}/kernel/mm/transparent_hugepage/{name} <- madvise" in result.stdout
@@ -270,6 +270,103 @@ def test_persist_prints_only_unit(tmp_path):
     assert "ExecStart=/usr/local/sbin/cuteafd-host-tune apply --role spark" in result.stdout
     assert str(tmp_path) not in result.stdout
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("role,threshold", [("coordinator", 50), ("spark", 200)])
+def test_install_applies_persists_and_uninstalls(tmp_path, role, threshold):
+    latencies = fixture(tmp_path, role)
+    original = snapshot(tmp_path)
+    deep = [tmp_path / f"devices/system/cpu/cpu{cpu}/cpuidle/state{index}/disable"
+            for cpu in (0, 1) for index, latency in enumerate(latencies) if latency >= threshold]
+    script = tmp_path / "usr/local/sbin/cuteafd-host-tune"
+    unit = tmp_path / "etc/systemd/system/cuteafd-host-tune.service"
+    link = tmp_path / "etc/systemd/system/multi-user.target.wants/cuteafd-host-tune.service"
+
+    dry = run(tmp_path, "install", "--role", role, "--dry-run", unprivileged=True)
+    assert dry.returncode == 0, dry.stderr
+    assert snapshot(tmp_path) == original
+    for path in [*deep, script, unit, link]:
+        assert str(path) in dry.stdout
+    assert all(line.startswith(("DRY-RUN ", "role=")) for line in dry.stdout.splitlines())
+
+    assert "[differs] boot unit" in run(tmp_path, "report", "--role", role).stdout
+    result = run(tmp_path, "install", "--role", role)
+    assert result.returncode == 0, result.stderr
+    assert "[pass] boot unit" in result.stdout
+    assert "disable: 0 | target=1" not in result.stdout
+    assert script.read_bytes() == SCRIPT.read_bytes()
+    assert script.stat().st_mode & 0o777 == 0o755
+    assert unit.read_text() == run(tmp_path, "persist", "--role", role).stdout.split("\n", 1)[1]
+    assert link.resolve() == unit
+    assert all(path.read_text() == "1\n" for path in deep)
+    installed = snapshot(tmp_path)
+    script.chmod(0o644)  # same content, wrong mode
+    assert run(tmp_path, "install", "--role", role).returncode == 0
+    assert script.stat().st_mode & 0o777 == 0o755
+    assert snapshot(tmp_path) == installed
+
+    assert run(tmp_path, "uninstall", "--role", role, "--dry-run").returncode == 0
+    assert snapshot(tmp_path) == installed
+    result = run(tmp_path, "uninstall", "--role", role)
+    assert result.returncode == 0, result.stderr
+    assert not script.exists() and not unit.exists() and not link.is_symlink()
+    assert "Stays: runtime settings" in result.stdout
+    boot_files = {str(path.relative_to(tmp_path)) for path in (script, unit, link)}
+    assert snapshot(tmp_path) == {k: v for k, v in installed.items() if k not in boot_files}
+
+
+def test_failed_install_says_so_and_a_second_run_completes_it(tmp_path):
+    fixture(tmp_path, "spark")
+    blocker = put(tmp_path, "etc/systemd/system/multi-user.target.wants", "not a directory")
+    result = run(tmp_path, "install", "--role", "spark")
+    assert result.returncode != 0
+    assert "The policy is active now, but it is NOT installed for the next boot" in result.stderr
+    assert "[differs] boot unit" in run(tmp_path, "report", "--role", "spark").stdout
+    blocker.unlink()
+    result = run(tmp_path, "install", "--role", "spark")
+    assert result.returncode == 0 and result.stderr == ""
+    assert "[pass] boot unit" in result.stdout
+
+
+@pytest.mark.parametrize("root", ["/", "//", "/."])
+def test_refuses_the_real_root_as_fixture(root):
+    # A dry run, so that even a broken check writes nothing.
+    result = run(root, "install", "--role", "spark", "--dry-run")
+    assert result.returncode == 2 and result.stdout == ""
+    assert "must not be the root directory" in result.stderr
+
+
+def test_masking_swap_units_never_reloads_systemd(tmp_path):
+    # Run the live branch of swap_policy with every host command replaced by a stub.
+    etc = tmp_path / "etc"
+    (etc / "systemd/system").mkdir(parents=True)
+    (etc / "fstab").write_text("")
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    log = tmp_path / "systemctl.log"
+    for name, body in {"swapon": "", "swapoff": "", "systemd-escape": "",
+                       "systemctl": f'echo "$*" >> "{log}"\ncase $1 in list-unit*) echo dev-sda2.swap;; esac'}.items():
+        (stubs / name).write_text(f"#!/bin/sh\n{body}\n")
+        (stubs / name).chmod(0o755)
+    source = SCRIPT.read_text()
+    functions = "read_value() {" + source.split("read_value() {", 1)[1].split("\nsysctl_policy() {", 1)[0]
+    command = f"set -euo pipefail\nLIVE=1 DRY_RUN=0 ACTION=apply SYSFS=/sys ETC='{etc}'\n{functions}\nswap_policy\n"
+    result = subprocess.run(["bash", "-c", command], text=True, capture_output=True, timeout=120,
+                            env=dict(minimal_env(), PATH=f"{stubs}:{os.environ['PATH']}"))
+    assert result.returncode == 0, result.stderr
+    calls = log.read_text().splitlines()
+    assert "--no-reload mask -- dev-sda2.swap" in calls
+    assert all(call.startswith(("--no-reload ", "list-unit", "is-enabled ")) for call in calls)
+
+
+def test_failed_apply_installs_nothing(tmp_path):
+    fixture(tmp_path, "spark")
+    (tmp_path / "swapon.txt").unlink()
+    result = run(tmp_path, "install", "--role", "spark")
+    assert result.returncode == 1
+    assert "Cannot safely apply swap policy" in result.stderr
+    assert not (tmp_path / "usr").exists()
+    assert not (tmp_path / "etc/systemd/system/cuteafd-host-tune.service").exists()
 
 
 @pytest.mark.parametrize("args", [("--role", "invalid"), ("--role",), ("report", "apply"),

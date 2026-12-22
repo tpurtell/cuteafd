@@ -10,31 +10,37 @@ fi
 
 COORDINATOR_IDLE_LATENCY_US=50
 SPARK_IDLE_LATENCY_US=200
-SYSFS=${TUNE_SYSFS_ROOT:-/sys}
-SYSFS=${SYSFS%/}
+SYSFS=$(realpath -m -- "${TUNE_SYSFS_ROOT:-/sys}")
+# Every path below hangs off this root: / would be the real host, taken for a fixture.
+if [[ -z $SYSFS || $SYSFS == / ]]; then echo 'TUNE_SYSFS_ROOT must not be the root directory.' >&2; exit 2; fi
 # A fixture root must never accidentally read the host's /proc or run host probes.
 PROCFS=/proc
 ETC=/etc
+INSTALLED=/usr/local/sbin/cuteafd-host-tune
 LIVE=1
 if [[ $SYSFS != /sys ]]; then
     PROCFS=$SYSFS/proc
     ETC=$SYSFS/etc
+    INSTALLED=$SYSFS$INSTALLED
     LIVE=0
 fi
+UNIT=$ETC/systemd/system/cuteafd-host-tune.service
+UNIT_LINK=$ETC/systemd/system/multi-user.target.wants/cuteafd-host-tune.service
 ROLE=
 ACTION=report
+INSTALL=0
 DRY_RUN=0
 ACTION_SET=0
 
 usage() {
-    echo 'Usage: tune.sh [report|apply|persist] [--role coordinator|spark] [--dry-run]'
+    echo 'Usage: tune.sh [report|apply|install|uninstall|persist] [--role coordinator|spark] [--dry-run]'
     echo '       tune.sh fabric-lossless tools|apply|reapply|persist|check|rollback --role coordinator|spark [--dry-run]'
     echo 'TUNE_SYSFS_ROOT substitutes /sys; fixtures put proc files under ROOT/proc.'
 }
 
 while (($#)); do
     case $1 in
-        report|apply|persist)
+        report|apply|install|uninstall|persist)
             if ((ACTION_SET)); then usage >&2; exit 2; fi
             ACTION=$1; ACTION_SET=1; shift ;;
         --role)
@@ -57,7 +63,7 @@ case $ROLE in
     spark) IDLE_LATENCY_US=$SPARK_IDLE_LATENCY_US ;;
     *) usage >&2; exit 2 ;;
 esac
-if ((DRY_RUN)) && [[ $ACTION != apply ]]; then usage >&2; exit 2; fi
+if ((DRY_RUN)) && [[ $ACTION != @(apply|install|uninstall) ]]; then usage >&2; exit 2; fi
 
 read_value() {
     local value
@@ -180,8 +186,9 @@ swap_policy() {
         fi
     fi
     for name in "${unmasked[@]}"; do
-        if ((DRY_RUN)); then printf 'DRY-RUN command systemctl mask -- %s\n' "$name";
-        elif ((LIVE)); then printf 'command systemctl mask -- %s\n' "$name"; systemctl mask -- "$name";
+        # --no-reload: on raptor a systemd reload cuts running containers off from the GPU.
+        if ((DRY_RUN)); then printf 'DRY-RUN command systemctl --no-reload mask -- %s\n' "$name";
+        elif ((LIVE)); then printf 'command systemctl --no-reload mask -- %s\n' "$name"; systemctl --no-reload mask -- "$name";
         else echo 'Refusing fixture systemctl without --dry-run.' >&2; exit 1; fi
     done
 }
@@ -248,17 +255,14 @@ probe() {
     fi
 }
 
-if [[ $ACTION == persist ]]; then
+unit_text() {
     # Stable install location; do not embed a transient checkout or fixture root.
     cat <<EOF
-# Install tune.sh as /usr/local/sbin/cuteafd-host-tune (root-owned, mode 0755).
-# Save this unit as /etc/systemd/system/cuteafd-host-tune.service, then run:
-# systemctl daemon-reload && systemctl enable --now cuteafd-host-tune.service
 [Unit]
 Description=cuteafd host tuning ($ROLE)
 After=systemd-udev-settle.service ondemand.service
 Wants=systemd-udev-settle.service
-ConditionPathIsExecutable=/usr/local/sbin/cuteafd-host-tune
+ConditionFileIsExecutable=/usr/local/sbin/cuteafd-host-tune
 
 [Service]
 Type=oneshot
@@ -268,12 +272,66 @@ RemainAfterExit=yes
 [Install]
 WantedBy=multi-user.target
 EOF
+}
+
+install_boot_unit() {
+    if ((DRY_RUN)); then
+        printf 'DRY-RUN install %s -> %s (root, mode 0755)\n' "${BASH_SOURCE[0]}" "$INSTALLED"
+    else
+        # Printed on any failure below; starting the report at the end drops the trap.
+        trap 'echo "The policy is active now, but it is NOT installed for the next boot. Fix the error above and run install again." >&2' EXIT
+        printf 'install %s -> %s (root, mode 0755)\n' "${BASH_SOURCE[0]}" "$INSTALLED"
+        if [[ -L $INSTALLED ]] || ! cmp -s -- "${BASH_SOURCE[0]}" "$INSTALLED"; then
+            install -D -- "${BASH_SOURCE[0]}" "$INSTALLED"
+        fi
+        # Also when the content was already right.
+        if ((LIVE)); then chown root:root -- "$INSTALLED"; fi
+        chmod 0755 -- "$INSTALLED"
+    fi
+    config_file "$UNIT" "$(unit_text)"
+    # Same link as `systemctl enable`, which would also reload systemd: on raptor
+    # a reload cuts running containers off from the GPU. Boot reads the new unit.
+    if ((DRY_RUN)); then
+        printf 'DRY-RUN enable at boot %s\n' "$UNIT_LINK"
+    else
+        printf 'enable at boot %s\n' "$UNIT_LINK"
+        mkdir -p -- "${UNIT_LINK%/*}"
+        ln -sfn -- ../cuteafd-host-tune.service "$UNIT_LINK"
+    fi
+}
+
+uninstall_boot_unit() {
+    local file
+    for file in "$UNIT_LINK" "$UNIT" "$INSTALLED"; do
+        [[ -e $file || -L $file ]] || continue
+        if ((DRY_RUN)); then printf 'DRY-RUN remove %s\n' "$file";
+        else printf 'remove %s\n' "$file"; rm -- "$file"; fi
+    done
+    echo 'Stays: runtime settings until the next reboot; the sysctl file, fstab changes and masked swap units permanently.'
+}
+
+if [[ $ACTION == persist ]]; then
+    echo "# The boot unit that 'tune.sh install' writes to /etc/systemd/system/cuteafd-host-tune.service."
+    unit_text
     exit 0
 fi
 # Also query the effective UID: an exported EUID can shadow bash's value.
-if [[ $ACTION == apply ]] && ((!DRY_RUN)) && { ((EUID != 0)) || [[ $(id -u) != 0 ]]; }; then
-    echo 'apply requires root (EUID 0); a human must run it. Use --dry-run to preview.' >&2
+# Installing into a fixture root needs no privileges.
+if [[ $ACTION == apply || ( $ACTION == *install && $LIVE == 1 ) ]] && ((!DRY_RUN)) &&
+    { ((EUID != 0)) || [[ $(id -u) != 0 ]]; }; then
+    echo "$ACTION requires root (EUID 0); a human must run it. Use --dry-run to preview." >&2
     exit 1
+fi
+if [[ $ACTION == uninstall ]]; then
+    uninstall_boot_unit
+    exit 0
+fi
+if [[ $ACTION == install ]]; then
+    if [[ ! -f ${BASH_SOURCE[0]:-} ]]; then echo 'install must run from a script file, not from stdin.' >&2; exit 2; fi
+    umask 022
+    # Apply first: a host that rejects the policy gets no boot unit.
+    ACTION=apply
+    INSTALL=1
 fi
 printf 'role=%s idle_disable_latency_us>=%s mode=%s\n' "$ROLE" "$IDLE_LATENCY_US" "$ACTION"
 
@@ -331,7 +389,14 @@ for name in enabled defrag; do
 done
 sysctl_policy
 swap_policy
+if ((INSTALL)); then
+    install_boot_unit
+    ((DRY_RUN)) || exec "$INSTALLED" report --role "$ROLE"
+fi
 [[ $ACTION == report ]] || exit 0
+boot=missing
+if [[ -x $INSTALLED && -e $UNIT_LINK && $(read_value "$UNIT") == "$(unit_text)" ]]; then boot=installed; fi
+row 'boot unit cuteafd-host-tune.service' "$boot" installed
 row vm.swappiness "$(read_value "$PROCFS/sys/vm/swappiness")" 'site policy (read-only)'
 if ((LIVE)); then
     # Established cluster setting; report only (configure through limits.d).

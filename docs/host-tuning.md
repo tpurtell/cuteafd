@@ -143,8 +143,8 @@ files or uses force to overwrite a local unit. A conflicting local swap
 unit must be reviewed by the human. Fstab must be readable and systemd
 inventory available; unknown inventory refuses swap apply. Swapoff may
 need substantial memory headroom: review report and available RAM first.
-Apply with serving stopped: masking units can trigger a systemd reload,
-which can invalidate running GPU containers on our cluster.
+Apply with serving stopped. Units are masked with `--no-reload`, because a systemd
+reload can invalidate running GPU containers on our cluster.
 
 On raptor/ostrich/kakapo, `/swap.img` is commented in fstab,
 `swap.img.swap` is masked and no swap is active. Ostrich still has its
@@ -157,26 +157,45 @@ if it recreates units after boot. No swap file is deleted by this script.
 
 ```bash
 scripts/host/tune.sh report --role coordinator
-scripts/host/tune.sh apply --role coordinator --dry-run
-# Human operator only, after reviewing the proposed writes:
-sudo scripts/host/tune.sh apply --role coordinator
-scripts/host/tune.sh persist --role coordinator
+scripts/host/tune.sh install --role coordinator --dry-run
+# After reviewing the proposed writes, one root command per machine:
+agent-sudo --agent-context "Apply the CuteAFD host policy now and at every boot" \
+  scripts/host/tune.sh install --role coordinator
 ```
 
-Use `--role spark` on GB10. Default action is `report`; no root needed.
-`apply` refuses non-root callers; `--dry-run` is an unprivileged preview
-that prints only proposed writes and changes nothing. Repeated apply
-skips values already correct. Writes fail visibly rather than claiming
+Use `--role spark` on GB10, where `tune.sh` has to be copied to the machine
+first (it runs from a file, not from stdin). Default action is `report`; no root
+needed. `apply`, `install` and `uninstall` refuse non-root callers; `--dry-run` is
+an unprivileged preview that prints only proposed writes and changes nothing.
+Values already correct are skipped. Writes fail visibly rather than claiming
 success when the kernel rejects them.
 
-`persist` only prints a systemd unit and installation instructions. A human
-installs the reviewed script at `/usr/local/sbin/cuteafd-host-tune`, owned by
-root and mode 0755, and the unit at
-`/etc/systemd/system/cuteafd-host-tune.service`, then enables it. Idle-state
-`disable` resets on reboot. Coordinate with any other governor/tuning
-service; the unit runs after `ondemand.service` where present. CPU hotplug
-or later policy changes may require reapplying; this is a boot oneshot,
-not a watchdog. No service or host setting is installed by `persist`.
+- `apply` sets the whole policy table above except `perf_event_paranoid`. Idle-state
+  `disable`, governor and EPP reset on reboot; the sysctl file and the swap changes
+  stay.
+- `install` runs `apply`, copies the script to `/usr/local/sbin/cuteafd-host-tune`
+  (root, 0755), writes and enables `/etc/systemd/system/cuteafd-host-tune.service`,
+  and prints the report. If `apply` fails, nothing is installed. If a later step
+  fails, it says that the policy is active but not installed for the next boot;
+  running it again completes it. Neither action reloads systemd, because a reload
+  on raptor cuts running containers off from the GPU; the unit is read at the next
+  boot. Run it again after changing the script.
+- `uninstall` only removes the script, the unit and its boot link. Runtime settings
+  (idle states, governor and so on) stay until the next reboot; the sysctl file,
+  fstab changes and masked swap units stay for good.
+- `persist` only prints the unit.
+
+Apply only in a gap between timed runs. `report` says whether the boot unit is
+installed: the first rollout (October 2026) was lost at a reboot because it was not.
+This is a boot oneshot, not a watchdog: CPU hotplug or later policy changes may
+require reapplying.
+
+On raptor, `power-profiles-daemon` does not start at boot, but any client that asks
+for it over D-Bus (even `powerprofilesctl get`) starts it, and it then applies its
+saved profile over the governor and EPP. It never touches idle states. The saved
+profile is `performance`, which sets the same values as this policy; selecting
+another profile would override the policy until the next `apply`. To inspect, read
+`/sys/devices/system/cpu/cpufreq` instead.
 
 Tests use `TUNE_SYSFS_ROOT=PATH`: sysfs files live under PATH, proc files
 under PATH/proc, and external hardware probes are suppressed. Do not set

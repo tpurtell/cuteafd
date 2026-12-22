@@ -409,7 +409,7 @@ spark` on each Spark); every step has `--dry-run`.
 
 | Step | Command | What it does |
 |---|---|---|
-| Host | `scripts/host/tune.sh apply` | Performance governor, shallow CPU idle only, swap off, no proactive compaction, BBR and large TCP buffers. `tune.sh persist` prints a boot unit. |
+| Host | `scripts/host/tune.sh install` | Performance governor, shallow CPU idle only, swap off, no proactive compaction. Applies now and at every boot; `uninstall` removes the boot unit. |
 | Tools | `scripts/host/tune.sh fabric-lossless tools` | Adds NVIDIA's signed DOCA apt repo, pinned so only `mlnx-tools` (`mlnx_qos`) installs from it. |
 | NICs | `scripts/host/tune.sh fabric-lossless apply` | ConnectX: DSCP trust, DSCP 26 (RoCE) → priority 3 with PFC and its own buffer, CNP DSCP 48 → priority 6, global pause off. Saves the original state first. |
 | Switch | `/import` [`mikrotik-crs8xx-roce-lossless.rsc`](scripts/fabric/mikrotik-crs8xx-roce-lossless.rsc) | MikroTik CRS8xx: lossless RoCE class 3, strict CNP class 6, DSCP trust on the fabric ports; everything else stays lossy. Edit the port list for your cabling. |
