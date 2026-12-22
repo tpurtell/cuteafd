@@ -113,9 +113,8 @@ impl Policy {
     /// trace record carries alongside the policy's view (no extra timers).
     pub fn observe_timed(&mut self, outcomes: &[DraftOutcome], timing: Option<RoundTiming>) {
         if let Some(timing) = &timing {
-            let rows: usize = outcomes.iter().map(|o| o.proposed + 1).sum();
             let context = if timing.context.is_empty() { 0 } else { timing.context.iter().sum::<usize>() / timing.context.len() };
-            self.history.observe_cost(context, rows, timing.round_us as f64 / 1e6);
+            self.history.observe_timing(outcomes, context, timing.round_us as f64 / 1e6, timing.draft_us as f64 / 1e6);
             for (outcome, &start) in outcomes.iter().zip(&timing.context) {
                 self.contexts.insert(outcome.id, start + outcome.accepted + 1);
             }
@@ -523,5 +522,38 @@ mod tests {
         assert!(scheduler.contains("Policy::new(length, width, engine.draft_head_kind())"));
         let policy = Policy::new(length(None), 7, HeadScore::CandidateProbability);
         assert_eq!(policy.history.spec().copy, copy::COPY_EXTENSION);
+    }
+
+    #[test]
+    fn history_policy_pauses_regressing_c16_and_keeps_c1_active_through_observe_timed() {
+        let mut policy = Policy::new(length(None), 15, HeadScore::CandidateProbability);
+        let c16: Vec<(u64, usize)> = (1..=16).map(|id| (id, 15)).collect();
+        // Job #32081 FITQ2-K6 C16 regime: draft_us = 38 ms, verify_us = 41 ms vs plain 37 ms.
+        for round in 0..20 {
+            let depths = policy.plan(&c16, 64);
+            let drafted = depths.iter().any(|&d| d > 0);
+            let outcomes: Vec<_> = c16.iter().enumerate().map(|(i, &(id, _))| {
+                if drafted { outcome(id, 3, if i < 6 { 2 } else { 1 }, false) }
+                else { outcome(id, 1, 1, false) }
+            }).collect();
+            let timing = RoundTiming {
+                lane: 0,
+                round_us: if drafted { 80_000 } else { 37_000 },
+                draft_us: if drafted { 38_000 } else { 0 },
+                verify_us: if drafted { 41_000 } else { 36_500 },
+                context: vec![256 + round; 16],
+            };
+            policy.observe_timed(&outcomes, Some(timing));
+        }
+        assert!(policy.history.throughput_paused(256, 16));
+        assert_eq!(policy.plan(&c16, 64), vec![0; 16]);
+        let plain: Vec<_> = c16.iter().map(|&(id, _)| outcome(id, 1, 1, false)).collect();
+        policy.observe_timed(&plain, Some(RoundTiming { lane: 0, round_us: 37_000, draft_us: 0,
+            verify_us: 36_500, context: vec![280; 16] }));
+        // Dropping back to C1 drafts immediately at full native block width.
+        assert_eq!(policy.plan(&[(999, 15)], 64), vec![15]);
+        let snap = policy.history.snapshot();
+        assert!(snap["throughput_paused_rounds"].as_u64().unwrap() >= 16);
+        assert!(!snap["throughput_paused_cells"].as_array().unwrap().is_empty());
     }
 }

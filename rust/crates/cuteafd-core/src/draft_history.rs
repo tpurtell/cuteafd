@@ -10,6 +10,13 @@
 //! Plan before drafting, refine from the actual scores, optionally extend with
 //! an agreeing copy, then settle the verify-row budget by highest next score
 //! while preserving each request's prefix. Learn only from target-judged rows.
+//!
+//! When the engine feeds measured round timings (`observe_timing`), an online
+//! delivered-throughput gate tracks each `(context_band, concurrency_bucket)`
+//! cell's effective emitted tokens/second with drafting against a directly
+//! measured anchor-only (`k = 0`) baseline, pausing drafting before the draft
+//! pass when drafting regresses delivered tok/s and periodically re-probing to
+//! recover when the workload shifts (#1113).
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 
@@ -57,6 +64,52 @@ pub mod clamped {
     pub const WARM_ROUNDS: u32 = 32;
     // The fit's x: (N / requests) / e, with (N, e) the OLS line of round time
     // against verify rows through the band's per-row-count medians.
+}
+
+/// Online delivered-throughput gate for `DRAFT_POLICY=history` and `clamped` (#1113).
+///
+/// Tracks each `(context_band, concurrency_bucket)` cell independently so high
+/// concurrency pausing never affects lower concurrencies (e.g., C16 pausing leaves
+/// C1/C4 at full speed immediately). Compares an unbiased rolling ratio EMA of
+/// effective delivered tokens/sec with drafting against directly measured
+/// anchor-only (`k = 0`) rounds, using Empirical-Bayes shrunk per-request harmonic
+/// mean (steady-state renewal throughput) and lower-quartile user protection.
+pub mod throughput {
+    /// Power-of-two concurrency buckets: `1`, `2`, `3..=4`, `5..=8`, `9..=16`, `17..=32`, `33+`.
+    pub const CONCURRENCY_BUCKETS: usize = 7;
+    /// Exponential decay for the rolling `(tokens, seconds)` ratio accumulators.
+    pub const DECAY: f64 = 0.90;
+    /// Exponential decay for each request's running accepted-draft rate (~25-round window).
+    pub const REQUEST_RATE_DECAY: f64 = 0.96;
+    /// Shrinkage pseudo-rounds toward the batch mean (eliminates small-sample Jensen bias
+    /// while converging fast enough within a 4-round re-probe).
+    pub const REQUEST_SHRINK_K: f64 = 2.0;
+    /// Pause drafting at `C >= 2` when effective speculative tok/s falls below this multiple of plain tok/s.
+    pub const PAUSE_MARGIN: f64 = 1.05;
+    /// Pause drafting at `C == 1` only when single-user tok/s is genuinely slower than plain decode.
+    pub const C1_PAUSE_MARGIN: f64 = 0.98;
+    /// Resume after a re-probe clears this multiple of plain tok/s (hysteresis prevents chatter).
+    pub const RESUME_MARGIN: f64 = 1.10;
+    /// For batches of `C >= 4`, lower-quartile (`P25`) user tok/s must stay above this share of plain tok/s.
+    pub const P25_FLOOR: f64 = 0.96;
+    /// Speculative rounds at `C >= 2` before measuring the initial anchor-only baseline.
+    pub const MIN_SPEC_ROUNDS: u32 = 8;
+    /// Speculative rounds at `C == 1` before allowing a fast-path baseline probe on near-zero acceptance.
+    pub const C1_MIN_SPEC_ROUNDS: u32 = 16;
+    /// Earlier baseline probe at `C >= 2` when draft overhead alone already exceeds acceptance gain.
+    pub const FAST_PROBE_ROUNDS: u32 = 3;
+    /// Active speculative rounds between periodic anchor-only baseline refreshes (`C >= 2`).
+    pub const REFRESH_PLAIN_ROUNDS: u32 = 128;
+    /// Initial paused plain rounds before re-probing whether drafting pays again.
+    pub const INIT_BACKOFF: u32 = 24;
+    /// Maximum paused plain rounds between re-probes (bounds recovery latency on workload shifts).
+    pub const MAX_BACKOFF: u32 = 96;
+    /// Speculative rounds per re-probe wave.
+    pub const PROBE_SPEC_ROUNDS: u8 = 4;
+    /// Abort a losing re-probe early after this many rounds if clearly below plain tok/s.
+    pub const EARLY_ABORT_ROUNDS: u8 = 2;
+    /// Early-abort threshold relative to plain tok/s.
+    pub const EARLY_ABORT_RATIO: f64 = 0.92;
 }
 
 /// Server rate of a neural position nobody has reached yet.
@@ -208,6 +261,10 @@ pub struct DraftHistoryStats {
     pub explore_accepted: u64,
     /// Positions the row budget removed from plans.
     pub budget_cut: u64,
+    /// Request rounds whose drafts were paused by the online throughput gate.
+    pub throughput_paused_rounds: u64,
+    /// Request rounds spent probing plain or speculative throughput.
+    pub throughput_probe_rounds: u64,
     /// Request rounds by verified draft count.
     pub length_histogram: Vec<u64>,
     pub position_reached: Vec<u64>,
@@ -320,6 +377,31 @@ struct Planned {
     server_reached: u32,
 }
 
+/// Role assigned to a round by the online delivered-throughput gate at `plan` time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum GateRole {
+    #[default]
+    ActiveSpec,
+    SpecProbe,
+    /// First round of a two-round plain baseline probe (discarded while GPU clocks settle).
+    PlainProbeSettle,
+    /// Second round of a plain baseline probe (recorded as ground-truth anchor-only tok/s).
+    PlainProbeMeasure,
+    PausedPlain,
+    /// Caller supplied zero draft room for every active request (e.g. `no_speculation` probes).
+    CallerPlain,
+}
+
+impl GateRole {
+    fn is_spec(self) -> bool { matches!(self, Self::ActiveSpec | Self::SpecProbe) }
+    fn is_gate_plain(self) -> bool {
+        matches!(self, Self::PlainProbeSettle | Self::PlainProbeMeasure | Self::PausedPlain)
+    }
+    fn is_probe(self) -> bool {
+        matches!(self, Self::SpecProbe | Self::PlainProbeSettle | Self::PlainProbeMeasure)
+    }
+}
+
 /// A request's plan between `plan` and `observe`.
 #[derive(Clone, Debug, Default)]
 struct Pending {
@@ -329,6 +411,9 @@ struct Pending {
     planned: [Vec<Planned>; 2],
     granted: [usize; 2],
     head: Vec<f32>,
+    gate_role: GateRole,
+    gate_band: u8,
+    gate_bucket: u8,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -336,6 +421,9 @@ struct Request {
     completed_rounds: u64,
     rounds: VecDeque<Round>,
     pending: Option<Pending>,
+    /// Decayed speculative round weight and accepted drafts for renewal-throughput tracking.
+    spec_weight: f64,
+    spec_accepted: f64,
 }
 
 impl Request {
@@ -380,6 +468,229 @@ pub enum CutRule {
 pub const COST_BANDS: [usize; 4] = [2048, 12288, 49152, usize::MAX];
 
 fn band_of(context: usize) -> usize { COST_BANDS.iter().position(|&edge| context < edge).unwrap_or(COST_BANDS.len() - 1) }
+
+fn concurrency_bucket(requests: usize) -> usize {
+    match requests {
+        0 | 1 => 0,
+        2 => 1,
+        3..=4 => 2,
+        5..=8 => 3,
+        9..=16 => 4,
+        17..=32 => 5,
+        _ => 6,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GateCell {
+    spec_tok: f64,
+    spec_sec: f64,
+    spec_rounds: u32,
+    plain_tok: f64,
+    plain_sec: f64,
+    plain_rounds: u32,
+    paused: bool,
+    pending_plain: u8,
+    plain_probe_in_flight: u8,
+    pending_spec: u8,
+    since_plain: u32,
+    since_spec: u32,
+    pause_backoff: u32,
+    reprobe_tok: f64,
+    reprobe_sec: f64,
+    reprobe_seen: u8,
+    reprobe_closed: bool,
+}
+
+impl Default for GateCell {
+    fn default() -> Self {
+        Self {
+            spec_tok: 0., spec_sec: 0., spec_rounds: 0,
+            plain_tok: 0., plain_sec: 0., plain_rounds: 0,
+            paused: false, pending_plain: 0, plain_probe_in_flight: 0, pending_spec: 0,
+            since_plain: 0, since_spec: 0,
+            pause_backoff: throughput::INIT_BACKOFF,
+            reprobe_tok: 0., reprobe_sec: 0., reprobe_seen: 0, reprobe_closed: true,
+        }
+    }
+}
+
+impl GateCell {
+    fn spec_tps(&self) -> Option<f64> {
+        (self.spec_rounds > 0 && self.spec_sec > 0.).then(|| self.spec_tok / self.spec_sec)
+    }
+    fn plain_tps(&self) -> Option<f64> {
+        (self.plain_rounds > 0 && self.plain_sec > 0.).then(|| self.plain_tok / self.plain_sec)
+    }
+}
+
+/// Online delivered-throughput gate partitioned by `(context_band, concurrency_bucket)`.
+#[derive(Clone, Debug)]
+struct ThroughputGate {
+    cells: [[GateCell; throughput::CONCURRENCY_BUCKETS]; COST_BANDS.len()],
+}
+
+impl Default for ThroughputGate {
+    fn default() -> Self {
+        Self { cells: [[GateCell::default(); throughput::CONCURRENCY_BUCKETS]; COST_BANDS.len()] }
+    }
+}
+
+impl ThroughputGate {
+    fn plan_round(&mut self, band: usize, requests: usize) -> GateRole {
+        if requests == 0 { return GateRole::CallerPlain; }
+        let bucket = concurrency_bucket(requests);
+        let cell = &mut self.cells[band][bucket];
+        cell.plain_probe_in_flight = cell.plain_probe_in_flight.saturating_sub(1);
+        if cell.pending_plain > 0 {
+            cell.pending_plain -= 1;
+            if cell.pending_plain > 0 {
+                cell.plain_probe_in_flight = 4;
+                cell.since_plain = 0;
+                return GateRole::PlainProbeSettle;
+            }
+            return GateRole::PlainProbeMeasure;
+        }
+        if cell.pending_spec > 0 {
+            cell.pending_spec -= 1;
+            return GateRole::SpecProbe;
+        }
+        if cell.paused {
+            if cell.since_spec >= cell.pause_backoff {
+                cell.since_spec = 0;
+                cell.reprobe_tok = 0.;
+                cell.reprobe_sec = 0.;
+                cell.reprobe_seen = 0;
+                cell.reprobe_closed = false;
+                cell.pending_spec = throughput::PROBE_SPEC_ROUNDS.saturating_sub(1);
+                return GateRole::SpecProbe;
+            }
+            return GateRole::PausedPlain;
+        }
+        if requests >= 2 && cell.plain_probe_in_flight == 0
+            && cell.plain_rounds == 0 && cell.spec_rounds >= throughput::MIN_SPEC_ROUNDS {
+            cell.pending_plain = 1;
+            cell.plain_probe_in_flight = 4;
+            cell.since_plain = 0;
+            return GateRole::PlainProbeSettle;
+        }
+        if requests >= 2 && cell.plain_probe_in_flight == 0
+            && cell.plain_rounds > 0 && cell.since_plain >= throughput::REFRESH_PLAIN_ROUNDS {
+            cell.pending_plain = 1;
+            cell.plain_probe_in_flight = 4;
+            cell.since_plain = 0;
+            return GateRole::PlainProbeSettle;
+        }
+        GateRole::ActiveSpec
+    }
+
+    fn observe_spec(&mut self, band: usize, bucket: usize, requests: usize, role: GateRole,
+        effective_tokens_per_req: f64, round_seconds: f64, draft_seconds: f64) {
+        let cell = &mut self.cells[band][bucket];
+        cell.spec_tok = throughput::DECAY * cell.spec_tok + effective_tokens_per_req;
+        cell.spec_sec = throughput::DECAY * cell.spec_sec + round_seconds;
+        cell.spec_rounds = cell.spec_rounds.saturating_add(1);
+        cell.since_plain = cell.since_plain.saturating_add(1);
+        cell.since_spec = 0;
+
+        if role == GateRole::SpecProbe {
+            if cell.reprobe_closed { return; }
+            cell.reprobe_tok += effective_tokens_per_req;
+            cell.reprobe_sec += round_seconds;
+            cell.reprobe_seen = cell.reprobe_seen.saturating_add(1);
+            if let Some(plain_tps) = cell.plain_tps() {
+                let reprobe_tps = cell.reprobe_tok / cell.reprobe_sec;
+                if cell.reprobe_seen == throughput::EARLY_ABORT_ROUNDS
+                    && reprobe_tps < plain_tps * throughput::EARLY_ABORT_RATIO {
+                    cell.pending_spec = 0;
+                    cell.paused = true;
+                    cell.reprobe_closed = true;
+                    cell.pause_backoff = cell.pause_backoff.saturating_mul(2).min(throughput::MAX_BACKOFF);
+                } else if cell.reprobe_seen >= throughput::PROBE_SPEC_ROUNDS {
+                    cell.reprobe_closed = true;
+                    if reprobe_tps >= plain_tps * throughput::RESUME_MARGIN {
+                        cell.paused = false;
+                        cell.pause_backoff = throughput::INIT_BACKOFF;
+                        cell.spec_tok = cell.reprobe_tok;
+                        cell.spec_sec = cell.reprobe_sec;
+                    } else {
+                        cell.paused = true;
+                        cell.pause_backoff = cell.pause_backoff.saturating_mul(2).min(throughput::MAX_BACKOFF);
+                    }
+                }
+            }
+            return;
+        }
+
+        let (min_spec, pause_margin) = if requests <= 1 {
+            (throughput::C1_MIN_SPEC_ROUNDS, throughput::C1_PAUSE_MARGIN)
+        } else {
+            (throughput::MIN_SPEC_ROUNDS, throughput::PAUSE_MARGIN)
+        };
+        if let (Some(spec_tps), Some(plain_tps)) = (cell.spec_tps(), cell.plain_tps()) {
+            if cell.spec_rounds >= min_spec && spec_tps < plain_tps * pause_margin {
+                cell.paused = true;
+                cell.since_spec = 0;
+            }
+        } else if cell.plain_rounds == 0 && cell.pending_plain == 0 && cell.plain_probe_in_flight == 0
+            && draft_seconds.is_finite() && draft_seconds > 0. && round_seconds > draft_seconds {
+            let (need, bound_scale) = if requests <= 1 {
+                (throughput::C1_MIN_SPEC_ROUNDS, 0.95)
+            } else {
+                (throughput::FAST_PROBE_ROUNDS, 1.0)
+            };
+            let non_draft_tps = 1. / (round_seconds - draft_seconds);
+            if cell.spec_rounds >= need && cell.spec_tps().is_some_and(|tps| tps < non_draft_tps * bound_scale) {
+                cell.pending_plain = 2;
+            }
+        }
+    }
+
+    fn observe_plain(&mut self, band: usize, bucket: usize, role: GateRole, round_seconds: f64) {
+        if role == GateRole::PlainProbeSettle { return; }
+        let cell = &mut self.cells[band][bucket];
+        cell.plain_tok = throughput::DECAY * cell.plain_tok + 1.;
+        cell.plain_sec = throughput::DECAY * cell.plain_sec + round_seconds;
+        cell.plain_rounds = cell.plain_rounds.saturating_add(1);
+        cell.since_plain = 0;
+        if role == GateRole::PlainProbeMeasure {
+            cell.plain_probe_in_flight = 0;
+            let pause_margin = if bucket == 0 { throughput::C1_PAUSE_MARGIN } else { throughput::PAUSE_MARGIN };
+            if cell.spec_rounds >= throughput::FAST_PROBE_ROUNDS {
+                if let (Some(spec_tps), Some(plain_tps)) = (cell.spec_tps(), cell.plain_tps()) {
+                    if spec_tps < plain_tps * pause_margin {
+                        cell.paused = true;
+                        cell.since_spec = 0;
+                    }
+                }
+            }
+        } else if role == GateRole::PausedPlain {
+            cell.since_spec = cell.since_spec.saturating_add(1);
+        }
+    }
+
+    fn is_paused(&self, context: usize, requests: usize) -> bool {
+        if requests == 0 { return false; }
+        self.cells[band_of(context)][concurrency_bucket(requests)].paused
+    }
+
+    fn paused_cells(&self) -> Vec<serde_json::Value> {
+        let mut out = Vec::new();
+        for (band, row) in self.cells.iter().enumerate() {
+            for (bucket, cell) in row.iter().enumerate() {
+                if cell.paused {
+                    out.push(serde_json::json!({
+                        "context_band": band,
+                        "concurrency_bucket": bucket,
+                        "spec_tps": cell.spec_tps(),
+                        "plain_tps": cell.plain_tps(),
+                    }));
+                }
+            }
+        }
+        out
+    }
+}
 
 /// Online round cost per context band, as the clamped fit defines it (main,
 /// 2026-11-23, `analysis3/fit_clamped.py`): an ordinary least-squares line
@@ -466,8 +777,11 @@ pub struct DraftHistory {
     stats: DraftHistoryStats,
     rule: CutRule,
     cost: RoundCost,
+    /// Mean committed context of the round being planned.
+    round_context: usize,
     /// The neural keep cut of the round being planned.
     round_cut: f64,
+    throughput: ThroughputGate,
     calibration_round: u64,
     last_judged: Vec<[u64; SCORE_BINS]>,
 }
@@ -483,7 +797,8 @@ impl DraftHistory {
             server: [vec![Window::new(); spec.block], vec![Window::new(); spec.copy]],
             platt: if spec.head.scored() { vec![Platt::new(); spec.block] } else { Vec::new() },
             requests: HashMap::new(),
-            rule: CutRule::Fixed, cost: RoundCost::default(), round_cut: KEEP_CUT,
+            rule: CutRule::Fixed, cost: RoundCost::default(), round_context: 0, round_cut: KEEP_CUT,
+            throughput: ThroughputGate::default(),
             calibration_round: 0,
             last_judged: if control == DraftControl::History && spec.head.scored() {
                 vec![[0; SCORE_BINS]; spec.block]
@@ -506,14 +821,82 @@ impl DraftHistory {
     /// The neural keep cut the last planned round used.
     pub fn round_cut(&self) -> f64 { self.round_cut }
 
+    /// Whether the online delivered-throughput gate is currently pausing drafting
+    /// for rounds at this committed `context` and active request count.
+    pub fn throughput_paused(&self, context: usize, requests: usize) -> bool {
+        self.control == DraftControl::History && self.throughput.is_paused(context, requests)
+    }
+
     /// Feed one measured round to the online cost (`clamped` only reads it).
     pub fn observe_cost(&mut self, context: usize, rows: usize, seconds: f64) {
         self.cost.observe(context, rows, seconds);
     }
 
+    /// Feed one measured round's wall-clock timing to the online cost model and
+    /// delivered-throughput gate. Must be called before [`Self::observe`] so the
+    /// round's planned gate role is still attached to its pending requests.
+    pub fn observe_timing(&mut self, outcomes: &[DraftOutcome], context: usize,
+        round_seconds: f64, draft_seconds: f64) {
+        let rows: usize = outcomes.iter().map(|o| o.proposed + 1).sum();
+        self.cost.observe(context, rows, round_seconds);
+        if self.control != DraftControl::History || outcomes.is_empty()
+            || !(round_seconds.is_finite() && round_seconds > 0.) {
+            return;
+        }
+        let Some((role, band, bucket)) = outcomes.iter().find_map(|o| {
+            self.requests.get(&o.id).and_then(|r| r.pending.as_ref())
+                .map(|p| (p.gate_role, usize::from(p.gate_band), usize::from(p.gate_bucket)))
+        }) else {
+            return;
+        };
+        if role == GateRole::CallerPlain {
+            return;
+        }
+        if role.is_spec() {
+            let count = outcomes.len();
+            let batch_acc = outcomes.iter().map(|o| o.accepted as f64).sum::<f64>() / count as f64;
+            let effective = if count == 1 {
+                if let Some(request) = self.requests.get_mut(&outcomes[0].id) {
+                    request.spec_weight = throughput::REQUEST_RATE_DECAY * request.spec_weight + 1.;
+                    request.spec_accepted = throughput::REQUEST_RATE_DECAY * request.spec_accepted
+                        + outcomes[0].accepted as f64;
+                }
+                1. + batch_acc
+            } else {
+                let mut taus = Vec::with_capacity(count);
+                let mut inv_sum = 0.;
+                for outcome in outcomes {
+                    let tau = if let Some(request) = self.requests.get_mut(&outcome.id) {
+                        request.spec_weight = throughput::REQUEST_RATE_DECAY * request.spec_weight + 1.;
+                        request.spec_accepted = throughput::REQUEST_RATE_DECAY * request.spec_accepted
+                            + outcome.accepted as f64;
+                        1. + (request.spec_accepted + throughput::REQUEST_SHRINK_K * batch_acc)
+                            / (request.spec_weight + throughput::REQUEST_SHRINK_K)
+                    } else {
+                        1. + batch_acc
+                    };
+                    inv_sum += 1. / tau;
+                    taus.push(tau);
+                }
+                let hmean = count as f64 / inv_sum;
+                if count >= 4 {
+                    taus.sort_by(f64::total_cmp);
+                    let p25 = taus[count / 4];
+                    hmean.min(p25 * (throughput::PAUSE_MARGIN / throughput::P25_FLOOR))
+                } else {
+                    hmean
+                }
+            };
+            self.throughput.observe_spec(band, bucket, count, role, effective, round_seconds, draft_seconds);
+        } else if role.is_gate_plain() {
+            self.throughput.observe_plain(band, bucket, role, round_seconds);
+        }
+    }
+
     /// Set the round's cut before planning it: `context` is its requests' mean
     /// committed context.
     pub fn begin_round(&mut self, context: usize, requests: usize) {
+        self.round_context = context;
         self.round_cut = match self.rule {
             CutRule::Fixed => KEEP_CUT,
             CutRule::Clamped => self.cost.cut(context, requests),
@@ -574,6 +957,24 @@ impl DraftHistory {
     /// the drafts to ask the drafter for, in request order. With per-token
     /// scores the verify budget is applied only after the draft pass.
     pub fn plan(&mut self, requests: &[(u64, usize)], max_rows: usize) -> Vec<usize> {
+        let band = band_of(self.round_context);
+        let bucket = concurrency_bucket(requests.len());
+        let gate_role = if self.control != DraftControl::History || self.spec.block == 0 {
+            GateRole::CallerPlain
+        } else if requests.iter().all(|&(_, room)| room == 0) {
+            GateRole::CallerPlain
+        } else {
+            self.throughput.plan_round(band, requests.len())
+        };
+        if gate_role.is_gate_plain() {
+            for &(id, room) in requests {
+                let request = self.requests.remove(&id).unwrap_or_default();
+                let pending = Pending { room, gate_role, gate_band: band as u8, gate_bucket: bucket as u8,
+                    ..Default::default() };
+                self.requests.insert(id, Request { pending: Some(pending), ..request });
+            }
+            return vec![0; requests.len()];
+        }
         let scored = self.control == DraftControl::History && self.spec.head.scored();
         let mut depths = Vec::with_capacity(if scored { requests.len() } else { 0 });
         for &(id, room) in requests {
@@ -593,7 +994,8 @@ impl DraftHistory {
             let granted = planned.len();
             if scored { depths.push(granted); }
             let pending = Pending { room, keep, planned: [planned, Vec::new()],
-                granted: [granted, 0], ..Default::default() };
+                granted: [granted, 0], gate_role, gate_band: band as u8, gate_bucket: bucket as u8,
+                ..Default::default() };
             self.requests.insert(id, Request { pending: Some(pending), ..request });
         }
         // Score the candidates before spending any verify rows.
@@ -784,10 +1186,14 @@ impl DraftHistory {
             self.stats.verified_drafts += proposed as u64;
             self.stats.accepted_drafts += accepted as u64;
             self.stats.short_rounds += u64::from(proposed <= 1 && pending.room.min(self.spec.block) > 1);
+            self.stats.throughput_paused_rounds += u64::from(pending.gate_role == GateRole::PausedPlain);
+            self.stats.throughput_probe_rounds += u64::from(pending.gate_role.is_probe());
             if let Some(bucket) = self.stats.length_histogram.get_mut(proposed) { *bucket += 1; }
-            if request.rounds.len() == REQUEST_WINDOW { request.rounds.pop_front(); }
-            request.completed_rounds = request.completed_rounds.saturating_add(1);
-            request.rounds.push_back(Round { reached: reached.map(|n| n as u8), accepted: kept.map(|n| n as u8) });
+            if !pending.gate_role.is_gate_plain() {
+                if request.rounds.len() == REQUEST_WINDOW { request.rounds.pop_front(); }
+                request.completed_rounds = request.completed_rounds.saturating_add(1);
+                request.rounds.push_back(Round { reached: reached.map(|n| n as u8), accepted: kept.map(|n| n as u8) });
+            }
             if trace {
                 let mut positions = Vec::with_capacity(proposed);
                 for (track, label) in [(NEURAL, Track::Neural), (COPY, Track::Copy)] {
@@ -836,6 +1242,9 @@ impl DraftHistory {
             "short_share": self.stats.short_share(),
             "explored": self.stats.explored, "explore_accepted": self.stats.explore_accepted,
             "budget_cut": self.stats.budget_cut,
+            "throughput_paused_rounds": self.stats.throughput_paused_rounds,
+            "throughput_probe_rounds": self.stats.throughput_probe_rounds,
+            "throughput_paused_cells": self.throughput.paused_cells(),
             "length_histogram": self.stats.length_histogram,
             "positions": track(NEURAL, &self.stats.position_reached, &self.stats.position_accepted),
             "copy": track(COPY, &self.stats.copy_reached, &self.stats.copy_accepted),
@@ -1458,5 +1867,309 @@ mod tests {
         assert_eq!((value["rounds"].as_u64(), value["short_rounds"].as_u64()), (Some(5), Some(0)));
         assert_eq!(value["short_share"], 0.);
         assert_eq!(snapshot["short_share"], 0.);
+    }
+
+    fn draw_mean_acc(rng: &mut Rng, mean_acc: f64) -> usize {
+        if mean_acc <= 0. { return 0; }
+        let lo = mean_acc.floor() as usize;
+        let frac = mean_acc - lo as f64;
+        lo + usize::from(rng.next() < frac)
+    }
+
+    /// Simulates a warmed fixed-length batch (`wave 0` warm-up + `wave 1` measured)
+    /// against an exact `(verify_ms, draft_ms)` latency model.
+    fn sim_warmed_batch(
+        spec: DrafterSpec,
+        control: DraftControl,
+        accs: &[f64],
+        target_tokens: usize,
+        time_ms: impl Fn(usize, usize) -> (f64, f64),
+    ) -> (f64, DraftHistory) {
+        let mut policy = DraftHistory::new(spec, control);
+        let mut rng = Rng(0x1113_2026_1222);
+        let mut next_id = 1u64;
+        let mut measured_agg = 0.;
+        for wave in 0..2 {
+            let mut rem = vec![target_tokens; accs.len()];
+            let ids: Vec<u64> = (0..accs.len()).map(|_| { let id = next_id; next_id += 1; id }).collect();
+            let mut total_s = 0.;
+            while rem.iter().any(|&r| r > 0) {
+                let live: Vec<usize> = (0..accs.len()).filter(|&i| rem[i] > 0).collect();
+                let reqs: Vec<(u64, usize)> = live.iter().map(|&i| (ids[i], rem[i].saturating_sub(1).min(spec.block))).collect();
+                policy.begin_round(256, reqs.len());
+                let depths = policy.plan(&reqs, 64);
+                let drafted_seqs = depths.iter().filter(|&&d| d > 0).count();
+                let (v_ms, d_ms) = time_ms(live.len(), drafted_seqs);
+                let round_s = (v_ms + d_ms) / 1e3;
+                let draft_s = d_ms / 1e3;
+                total_s += round_s;
+                let mut outcomes = Vec::with_capacity(live.len());
+                for (&i, &depth) in live.iter().zip(&depths) {
+                    if depth > 0 {
+                        let proposed = depth.min(((accs[i] * 2.2 + 0.8).round() as usize).max(1));
+                        let accepted = draw_mean_acc(&mut rng, accs[i]).min(proposed);
+                        if spec.head.scored() {
+                            let scores = vec![0.8f32; depth];
+                            policy.refine(ids[i], depth, Some(&scores));
+                        }
+                        rem[i] = rem[i].saturating_sub(1 + accepted);
+                        outcomes.push(outcome(ids[i], proposed, accepted));
+                    } else {
+                        rem[i] = rem[i].saturating_sub(1);
+                        outcomes.push(outcome(ids[i], 0, 0));
+                    }
+                }
+                policy.observe_timing(&outcomes, 256, round_s, draft_s);
+                policy.observe(&outcomes, false);
+            }
+            for id in ids { policy.release(id); }
+            if wave == 1 {
+                measured_agg = (accs.len() * target_tokens) as f64 / total_s;
+            }
+        }
+        (measured_agg, policy)
+    }
+
+    #[test]
+    fn throughput_gate_matches_32081_fitq_and_bf16_curves() {
+        // Exact Job #32081 measured step-time models (ms): (verify_ms, draft_ms).
+        let fitq_time = |_c: usize, m: usize| -> (f64, f64) {
+            if m == 0 { (36.65, 0.) } else { (38.0 + 0.24 * m as f64, 1.0 + 2.33 * m as f64) }
+        };
+        let bf16_time = |_c: usize, m: usize| -> (f64, f64) {
+            if m == 0 { (51.77, 0.) } else { (51.6 + if m >= 8 { 0.14 } else { 0.05 } * m as f64, 1.3 + 2.00 * m as f64) }
+        };
+        let spec = DrafterSpec { block: 15, head: HeadScore::CandidateProbability, copy: 0 };
+
+        // Job #32081 per-request accepted drafts per cycle (B13=C4, B15=C8, B17=C16).
+        let fitq_c4 = [1.86, 1.54, 0.70, 0.40];
+        let fitq_c16 = [2.56, 1.91, 1.91, 1.35, 1.32, 1.19, 0.90, 0.30,
+            0.84, 0.84, 0.67, 0.65, 0.65, 0.54, 0.47, 0.36];
+        let bf16_c4 = [1.86, 1.50, 0.76, 0.37];
+        let bf16_c8 = [2.02, 1.42, 1.05, 0.93, 0.90, 0.86, 0.70, 0.34];
+        let bf16_c16 = [2.48, 1.91, 1.91, 1.29, 1.25, 1.13, 1.08, 0.42,
+            0.80, 0.78, 0.72, 0.60, 0.60, 0.57, 0.34, 0.27];
+
+        // C1 code & prose: full speedup, zero throughput pauses, zero probes!
+        for (accs, tf, min_ratio) in [(&[2.43][..], &fitq_time as &dyn Fn(usize, usize) -> (f64, f64), 2.8),
+            (&[0.45][..], &fitq_time, 1.20), (&[2.19][..], &bf16_time, 2.8), (&[0.44][..], &bf16_time, 1.25)] {
+            let (off, _) = sim_warmed_batch(spec, DraftControl::Off, accs, 320, tf);
+            let (hist, pol) = sim_warmed_batch(spec, DraftControl::History, accs, 320, tf);
+            assert!(hist / off >= min_ratio, "C1 ratio {:.2}x < {min_ratio:.2}x", hist / off);
+            assert_eq!((pol.stats().throughput_paused_rounds, pol.stats().throughput_probe_rounds), (0, 0));
+        }
+
+        // C4 FITQ & BF16 + C8 BF16: preserve full speedup (never paused).
+        for (accs, tf, min_ratio) in [(&fitq_c4[..], &fitq_time as &dyn Fn(usize, usize) -> (f64, f64), 1.05),
+            (&bf16_c4[..], &bf16_time, 1.15), (&bf16_c8[..], &bf16_time, 1.04)] {
+            let (off, _) = sim_warmed_batch(spec, DraftControl::Off, accs, 160, tf);
+            let (hist, pol) = sim_warmed_batch(spec, DraftControl::History, accs, 160, tf);
+            assert!(hist / off >= min_ratio, "ratio {:.2}x < {min_ratio:.2}x", hist / off);
+            assert_eq!(pol.stats().throughput_paused_rounds, 0);
+        }
+
+        // C16 FITQ mixed: unguarded fixed-depth crashes to ~0.70x; gated history recovers >= 0.94x!
+        let (fitq_off16, _) = sim_warmed_batch(spec, DraftControl::Off, &fitq_c16, 160, fitq_time);
+        let (fitq_fixed16, _) = sim_warmed_batch(spec, DraftControl::Fixed(15), &fitq_c16, 160, fitq_time);
+        let (fitq_hist16, fitq_pol16) = sim_warmed_batch(spec, DraftControl::History, &fitq_c16, 160, fitq_time);
+        eprintln!("32081 sim FITQ C16: off={fitq_off16:.1} fixed={fitq_fixed16:.1} ({:.2}x) hist={fitq_hist16:.1} ({:.2}x) paused_rounds={}",
+            fitq_fixed16 / fitq_off16, fitq_hist16 / fitq_off16, fitq_pol16.stats().throughput_paused_rounds);
+        assert!(fitq_fixed16 / fitq_off16 < 0.75, "baseline must reproduce 32081 regression: {:.2}x", fitq_fixed16 / fitq_off16);
+        assert!(fitq_hist16 / fitq_off16 >= 0.94, "FITQ C16 recovered only {:.2}x", fitq_hist16 / fitq_off16);
+        assert!(fitq_pol16.stats().throughput_paused_rounds > 0);
+        assert!(fitq_pol16.throughput_paused(256, 16));
+
+        // C16 BF16 mixed: lifts over unguarded fixed-depth regression.
+        let (bf16_off16, _) = sim_warmed_batch(spec, DraftControl::Off, &bf16_c16, 160, bf16_time);
+        let (bf16_fixed16, _) = sim_warmed_batch(spec, DraftControl::Fixed(15), &bf16_c16, 160, bf16_time);
+        let (bf16_hist16, bf16_pol16) = sim_warmed_batch(spec, DraftControl::History, &bf16_c16, 160, bf16_time);
+        eprintln!("32081 sim BF16 C16: off={bf16_off16:.1} fixed={bf16_fixed16:.1} ({:.2}x) hist={bf16_hist16:.1} ({:.2}x) paused_rounds={}",
+            bf16_fixed16 / bf16_off16, bf16_hist16 / bf16_off16, bf16_pol16.stats().throughput_paused_rounds);
+        assert!(bf16_hist16 > bf16_fixed16, "BF16 C16 hist {bf16_hist16:.1} should beat unguarded {bf16_fixed16:.1}");
+        assert!(bf16_hist16 / bf16_off16 >= 0.89, "BF16 C16 ratio {:.2}x", bf16_hist16 / bf16_off16);
+
+        // C8 FITQ mixed: unguarded ~0.88x -> gated history recovers >= 0.94x.
+        let fitq_c8 = [2.10, 1.50, 1.15, 0.85, 0.60, 0.45, 0.35, 0.25];
+        let (fitq_off8, _) = sim_warmed_batch(spec, DraftControl::Off, &fitq_c8, 160, fitq_time);
+        let (fitq_fixed8, _) = sim_warmed_batch(spec, DraftControl::Fixed(15), &fitq_c8, 160, fitq_time);
+        let (fitq_hist8, fitq_pol8) = sim_warmed_batch(spec, DraftControl::History, &fitq_c8, 160, fitq_time);
+        eprintln!("32081 sim FITQ C8:  off={fitq_off8:.1} fixed={fitq_fixed8:.1} ({:.2}x) hist={fitq_hist8:.1} ({:.2}x) paused_rounds={}",
+            fitq_fixed8 / fitq_off8, fitq_hist8 / fitq_off8, fitq_pol8.stats().throughput_paused_rounds);
+        assert!(fitq_hist8 > fitq_fixed8 && fitq_hist8 / fitq_off8 >= 0.92,
+            "FITQ C8 hist {fitq_hist8:.1} ({:.2}x) vs fixed {fitq_fixed8:.1}", fitq_hist8 / fitq_off8);
+
+        // C16 FITQ ALL-CODE: NO hardcoded concurrency cutoff — stays active and delivers >= 1.45x!
+        let all_code = [2.43; 16];
+        let (code_hist16, code_pol16) = sim_warmed_batch(spec, DraftControl::History, &all_code, 160, fitq_time);
+        eprintln!("32081 sim FITQ C16 all-code: off={fitq_off16:.1} hist={code_hist16:.1} ({:.2}x) paused={}",
+            code_hist16 / fitq_off16, code_pol16.throughput_paused(256, 16));
+        assert!(code_hist16 / fitq_off16 >= 1.45, "all-code C16 ratio {:.2}x", code_hist16 / fitq_off16);
+        assert!(!code_pol16.throughput_paused(256, 16));
+    }
+
+    #[test]
+    fn throughput_gate_preserves_moe_high_concurrency_and_resists_single_noisy_request() {
+        let spec = DrafterSpec { block: 7, head: HeadScore::Logit, copy: 0 };
+        // Spark MoE model (concave verify rows, modest dSpark cost): C16 genuinely wins.
+        let moe_time = |c: usize, m: usize| -> (f64, f64) {
+            let rows = if m == 0 { c } else { c + m * 3 };
+            let v = 12.0 + 5.8 * (rows as f64).sqrt();
+            let d = if m == 0 { 0. } else { 3.0 + 0.18 * m as f64 };
+            (v, d)
+        };
+        let moe_c16 = [3.4, 3.0, 2.8, 2.6, 2.5, 2.3, 2.1, 2.0, 1.9, 1.8, 1.6, 1.5, 1.4, 1.3, 1.1, 0.9];
+        let (off, _) = sim_warmed_batch(spec, DraftControl::Off, &moe_c16, 160, moe_time);
+        let (fixed, _) = sim_warmed_batch(spec, DraftControl::Fixed(7), &moe_c16, 160, moe_time);
+        let (hist, pol) = sim_warmed_batch(spec, DraftControl::History, &moe_c16, 160, moe_time);
+        assert!(hist >= fixed * 0.98 && hist > off * 1.05, "MoE C16 hist {hist:.1} vs fixed {fixed:.1}, off {off:.1}");
+        assert!(!pol.throughput_paused(256, 16));
+
+        // Adversarial batch: 15 high-acceptance code requests + 1 near-zero noise request.
+        // P25 and harmonic mean must keep drafting active instead of letting 1 request pause 15.
+        let mut adv = [3.0; 16];
+        adv[15] = 0.05;
+        let (_, adv_pol) = sim_warmed_batch(spec, DraftControl::History, &adv, 160, moe_time);
+        assert!(!adv_pol.throughput_paused(256, 16), "single noisy request must not pause 15 code requests");
+    }
+
+    #[test]
+    fn throughput_gate_recovers_instantly_on_c16_to_c1_drop_and_reprobes_prose_to_code_shift() {
+        let spec = DrafterSpec { block: 15, head: HeadScore::CandidateProbability, copy: 0 };
+        let mut policy = DraftHistory::new(spec, DraftControl::History);
+        let ids16: Vec<(u64, usize)> = (1..=16).map(|id| (id, 15)).collect();
+
+        // Phase 1: C16 low-acceptance prose (tpc = 1.4, T_spec = 80 ms vs T_plain = 37 ms -> 0.65x).
+        for _ in 0..20 {
+            policy.begin_round(256, 16);
+            let depths = policy.plan(&ids16, 64);
+            let drafted = depths.iter().any(|&d| d > 0);
+            let (round_s, draft_s) = if drafted { (0.080, 0.038) } else { (0.037, 0.) };
+            let outcomes: Vec<_> = ids16.iter().enumerate()
+                .map(|(i, &(id, _))| outcome(id, if drafted { 2 } else { 0 }, usize::from(drafted && i % 3 == 0)))
+                .collect();
+            policy.observe_timing(&outcomes, 256, round_s, draft_s);
+            policy.observe(&outcomes, false);
+        }
+        assert!(policy.throughput_paused(256, 16), "C16 prose must pause drafting");
+        policy.begin_round(256, 16);
+        assert_eq!(policy.plan(&ids16, 64), vec![0; 16], "paused C16 must skip drafting");
+        let plain_out: Vec<_> = ids16.iter().map(|&(id, _)| outcome(id, 0, 0)).collect();
+        policy.observe_timing(&plain_out, 256, 0.037, 0.);
+        policy.observe(&plain_out, false);
+
+        // Phase 2: Concurrency drops C16 -> C1. Bucket 0 is independent -> drafts on round 1!
+        policy.begin_round(256, 1);
+        assert_eq!(policy.plan(&[(99, 15)], 64), vec![15], "C1 must draft immediately despite paused C16");
+        let c1_out = [outcome(99, 5, 3)];
+        policy.observe_timing(&c1_out, 256, 0.043, 0.0033);
+        policy.observe(&c1_out, false);
+        assert!(!policy.throughput_paused(256, 1));
+
+        // Phase 3: C16 switches to high-acceptance code (acc = 3 -> tpc = 4.0, 4/80ms = 50 > 1/37ms = 27).
+        // Periodic re-probe must detect the shift and unpause within MAX_BACKOFF rounds.
+        let code_ids: Vec<(u64, usize)> = (101..=116).map(|id| (id, 15)).collect();
+        let mut resumed_at = None;
+        for step in 0..=(throughput::MAX_BACKOFF as usize + throughput::PROBE_SPEC_ROUNDS as usize + 4) {
+            policy.begin_round(256, 16);
+            let depths = policy.plan(&code_ids, 64);
+            let drafted = depths.iter().any(|&d| d > 0);
+            let (round_s, draft_s) = if drafted { (0.080, 0.038) } else { (0.037, 0.) };
+            let outcomes: Vec<_> = code_ids.iter()
+                .map(|&(id, _)| outcome(id, if drafted { 5 } else { 0 }, if drafted { 3 } else { 0 }))
+                .collect();
+            policy.observe_timing(&outcomes, 256, round_s, draft_s);
+            policy.observe(&outcomes, false);
+            if !policy.throughput_paused(256, 16) {
+                resumed_at = Some(step);
+                break;
+            }
+        }
+        assert!(resumed_at.is_some(), "paused C16 must re-enable drafting once workload shifts to code");
+        policy.begin_round(256, 16);
+        assert_eq!(policy.plan(&code_ids, 64), vec![15; 16]);
+    }
+
+    #[test]
+    fn throughput_gate_ignores_fixed_off_untimed_and_caller_plain_rounds() {
+        let spec = DrafterSpec { block: 7, head: HeadScore::Probability, copy: 0 };
+        let ids16: Vec<(u64, usize)> = (1..=16).map(|id| (id, 7)).collect();
+
+        // Fixed control never pauses even under catastrophic draft cost.
+        let mut fixed = DraftHistory::new(spec, DraftControl::Fixed(7));
+        for _ in 0..40 {
+            fixed.begin_round(256, 16);
+            let depths = fixed.plan(&ids16, 128);
+            assert_eq!(depths, vec![7; 16]);
+            let outcomes: Vec<_> = ids16.iter().map(|&(id, _)| outcome(id, 7, 0)).collect();
+            fixed.observe_timing(&outcomes, 256, 0.100, 0.060);
+            fixed.observe(&outcomes, false);
+        }
+        assert!(!fixed.throughput_paused(256, 16));
+        assert_eq!(fixed.stats().throughput_paused_rounds, 0);
+
+        // CallerPlain (room == 0, e.g. spec_lossless no_speculation arm) never perturbs C1 drafting.
+        let mut history = DraftHistory::new(spec, DraftControl::History);
+        for _ in 0..32 {
+            history.begin_round(256, 1);
+            assert_eq!(history.plan(&[(1, 0)], 64), vec![0]);
+            let out = [outcome(1, 0, 0)];
+            history.observe_timing(&out, 256, 0.037, 0.);
+            history.observe(&out, false);
+        }
+        assert!(!history.throughput_paused(256, 1));
+        history.begin_round(256, 1);
+        assert_eq!(history.plan(&[(2, 7)], 64), vec![7]);
+    }
+
+    #[test]
+    fn throughput_gate_preserves_unscored_request_history_and_handles_interleaved_lanes() {
+        // Token-only (MTP/Markov) requests must keep their learned acceptance window across pauses.
+        let spec = DrafterSpec { block: 4, head: HeadScore::None, copy: 0 };
+        let mut policy = DraftHistory::new(spec, DraftControl::History);
+        let ids8: Vec<(u64, usize)> = (1..=8).map(|id| (id, 4)).collect();
+        // Warm 8 requests with 2 accepted drafts per round, but very slow draft cost so C8 pauses.
+        for _ in 0..16 {
+            policy.begin_round(256, 8);
+            let depths = policy.plan(&ids8, 64);
+            let drafted = depths.iter().any(|&d| d > 0);
+            let outcomes: Vec<_> = ids8.iter().zip(&depths)
+                .map(|(&(id, _), &d)| outcome(id, d, d.min(2))).collect();
+            policy.observe_timing(&outcomes, 256, if drafted { 0.120 } else { 0.030 }, if drafted { 0.090 } else { 0. });
+            policy.observe(&outcomes, false);
+        }
+        assert!(policy.throughput_paused(256, 8));
+        // Run 12 paused rounds (> REQUEST_WINDOW = 8): request history must NOT age out!
+        for _ in 0..12 {
+            policy.begin_round(256, 8);
+            assert_eq!(policy.plan(&ids8, 64), vec![0; 8]);
+            let outcomes: Vec<_> = ids8.iter().map(|&(id, _)| outcome(id, 0, 0)).collect();
+            policy.observe_timing(&outcomes, 256, 0.030, 0.);
+            policy.observe(&outcomes, false);
+        }
+        assert!(policy.probability(1, 0) > KEEP_CUT && policy.probability(1, 1) > KEEP_CUT,
+            "request acceptance window must survive paused rounds");
+
+        // Interleaved 2-lane pipelining: lane 0 and lane 1 both plan before either observes.
+        let mut two_lane = DraftHistory::new(DrafterSpec { block: 7, head: HeadScore::Logit, copy: 0 }, DraftControl::History);
+        let lane0: Vec<(u64, usize)> = (1..=8).map(|id| (id, 7)).collect();
+        let lane1: Vec<(u64, usize)> = (101..=108).map(|id| (id, 7)).collect();
+        for _ in 0..40 {
+            two_lane.begin_round(256, 8);
+            let d0 = two_lane.plan(&lane0, 64);
+            two_lane.begin_round(256, 8);
+            let d1 = two_lane.plan(&lane1, 64);
+            let o0: Vec<_> = lane0.iter().zip(&d0).map(|(&(id, _), &d)| outcome(id, d.min(2), 0)).collect();
+            let o1: Vec<_> = lane1.iter().zip(&d1).map(|(&(id, _), &d)| outcome(id, d.min(2), 0)).collect();
+            let drafted0 = d0.iter().any(|&d| d > 0);
+            let drafted1 = d1.iter().any(|&d| d > 0);
+            two_lane.observe_timing(&o0, 256, if drafted0 { 0.090 } else { 0.035 }, if drafted0 { 0.055 } else { 0. });
+            two_lane.observe(&o0, false);
+            two_lane.observe_timing(&o1, 256, if drafted1 { 0.090 } else { 0.035 }, if drafted1 { 0.055 } else { 0. });
+            two_lane.observe(&o1, false);
+        }
+        assert!(two_lane.throughput_paused(256, 8));
+        let snap = two_lane.snapshot();
+        assert!(snap["throughput_paused_rounds"].as_u64().unwrap() > 0);
+        assert!(!snap["throughput_paused_cells"].as_array().unwrap().is_empty());
     }
 }
