@@ -589,6 +589,11 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
     }
     worker.prepare_waves(extent)?;
     ensure!(worker.waves.is_some() && worker.segments.is_some(), "prefill owner did not prepare merged waves");
+    let views = worker.census_views().into_iter().collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(views["workspace.staged_units"].ptr, views["wave.hidden"].ptr);
+    assert_ne!(views["input.hidden"].ptr, views["wave.hidden"].ptr);
+    assert!(views.keys().any(|name| name.starts_with("segments.storage.")));
+    assert!(!views.contains_key("segments.shared_slab"));
     ensure!(worker.segments.as_ref().unwrap().output_element_bytes() == if fp32 { 4 } else { 2 },
         "segments program replies at the wrong precision");
     worker.bind_layer(0)?;
@@ -732,7 +737,15 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
         exports, Exl3Epilogue::Sum, None, format, Some(extent))?;
     ensure!(shared_worker.segment_slab.is_some(), "shared-extent worker must pre-allocate segment slab");
     shared_worker.defer(3, unit as usize, cuteafd_core::ExecutionOwner::Prefill)?;
+    let slab = shared_worker.segment_slab.as_ref().unwrap().0.buffer;
     shared_worker.prepare_waves(extent)?;
+    let views = shared_worker.census_views().into_iter().collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(views["segments.shared_slab"].ptr, slab.ptr);
+    assert_eq!(views["input.hidden"].ptr, views["wave.hidden"].ptr);
+    assert!(!views.contains_key("workspace.staged_units"));
+    if let Some(plane) = shared_worker.segments.as_ref().unwrap().decoded_plane() {
+        assert_eq!(views["segments.decoded"].ptr, plane.ptr);
+    }
     ensure!(shared_worker.segment_slab.is_none() && shared_worker.staged_plane.is_none()
         && shared_worker.singleton_input_done.is_some()
         && shared_worker.waves.is_some() && shared_worker.segments.is_some(),
@@ -902,6 +915,7 @@ fn exl3_partial_reply_merged_waves_are_byte_identical_to_singleton_units() -> Re
     worker.prepare_waves(extent)?;
     ensure!(worker.waves.is_some() && worker.segments.is_some(), "prefill owner did not prepare merged waves");
     worker.install_partial_epilogue(crate::shared::experts::exl3::partial::PartialEpilogue::load(&library, &programs, unit as usize, 3)?)?;
+    assert!(worker.census_views().iter().any(|(name, _)| name == "partial.row_maps"));
     worker.bind_layer(0)?;
     let executor = worker.executor_id;
     let (hidden, topk, experts) = (geometry.hidden as usize, geometry.topk as usize, geometry.experts as usize);

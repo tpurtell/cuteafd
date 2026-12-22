@@ -643,3 +643,41 @@ def test_identity_note_binds_the_computed_set_and_requires_all_windows_equal(tmp
     path.write_text(json.dumps(proof))
     with pytest.raises(ValueError, match='differing window'):
         packager.identity_note(path, 'a' * 64)
+
+
+def test_standard_panel_omits_deployment_from_every_server_copy():
+    from fidelity_windows import set_hash
+    identity = dict(build=dict(commit='a' * 40, dirty=False), family='nemochonk', model='example/model')
+    server = dict(identity, settings=[dict(name='peers', value='192.0.2.1:19881')],
+                  snapshot='/private/snapshot', executor='serve-native')
+    source = dict(generation_server=server, windows=[
+        dict(tokens=[1, 2], roles=['ctx', 'gen'], score_from=1, provenance=dict(server=server))
+    ])
+    source['set_sha256'] = set_hash(source)
+    public = packager.public_panel(source)
+    assert public['generation_server'] == public['windows'][0]['provenance']['server'] == identity
+    assert public['windows'][0] == dict(source['windows'][0], provenance=dict(server=identity))
+    assert public['publication_provenance']['source_set_sha256'] == public['set_sha256'] == set_hash(source)
+
+
+@pytest.mark.parametrize('text', [
+    'torch::Tensor', 'aten::add', 'std::decay', 'prefixfd00::1', 'fd00::1suffix',
+    'v10.0.0.1', '10.0.0.1rc1', 'release_v10.0.0.1', 'release_10.0.0.1.2', '1.10.0.0.1', '10.0.0.1.2',
+    'https://8.8.8.8:443', '[2001:4860:4860::8888]:443',
+])
+def test_local_endpoint_check_allows_names_versions_and_global_addresses(text):
+    packager.reject_local_endpoints(text)
+
+
+@pytest.mark.parametrize('endpoint', [
+    '10.0.0.1:1234', 'http://[fd00::1]:1234', '192.168.1.1', '::', '::1',
+    'served on 192.168.1.5.', '192.168.1.5. Next', 'http://192.168.1.5.', 'fd00::1.',
+    'node_192.168.1.5', 'release_10.0.0.1', 'node_fd00::1_primary',
+    'fd00::abcd', '[::ffff:10.0.0.1]:80', 'http://127.0.0.1:8000/path',
+    'peers=8.8.8.8:1234,172.16.0.1:1234', 'fe80::1%eth0',
+])
+def test_public_panel_rejects_stray_local_endpoints_without_echoing(endpoint):
+    source = dict(set_sha256='sealed', windows=[dict(provenance=dict(extra=[endpoint]))])
+    with pytest.raises(ValueError, match='local network address') as error:
+        packager.public_panel(source)
+    assert endpoint not in str(error.value)

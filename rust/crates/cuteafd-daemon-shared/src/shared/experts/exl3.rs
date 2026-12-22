@@ -244,8 +244,13 @@ fn pack_mounted_ergo(
 }
 
 impl<'a> Exl3Weights<'a> {
-    pub(crate) fn is_fitq2_spark(&self) -> bool {
-        matches!(self._arena, ArenaOwner::Fitq2 { spark: true, .. })
+    /// One FITQ 2.0 Spark layer without storage, for tests of what an execution is built from.
+    #[cfg(test)]
+    pub(crate) fn fitq2_spark_without_storage(layout: V41Exl3Residency,
+        tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder) -> Self {
+        Self { buffers: Vec::new(), layout, _arena: ArenaOwner::Fitq2 { views: Vec::new(), tile_order, spark: true },
+            budget: ExpertLoadBudget { resident_bytes: 0, device_staging_bytes: 0, pinned_host_bytes: 0, read_scratch_bytes: 0 },
+            fitq_ws_a8_bound: Default::default(), fitq_ws_a8_shared_suh: Default::default() }
     }
 
     pub fn allocation_receipts(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>,

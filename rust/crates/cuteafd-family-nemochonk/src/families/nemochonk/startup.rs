@@ -4708,6 +4708,7 @@ mod tests {
                 decoder_tiers: trunk,
                 draft_decoder_tiers: draft,
                 fitq2_abi: Default::default(),
+                draft_fitq2_abi: Default::default(),
                 storage: cuteafd_loader_io::formats::exl3_storage::Exl3StorageSource::Headers,
                 ling3: None,
                 resident_bytes: Default::default(),

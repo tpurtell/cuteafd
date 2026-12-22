@@ -3,6 +3,7 @@ from collections import defaultdict
 from datetime import datetime
 import os
 import re
+import socket
 import subprocess
 
 
@@ -71,7 +72,7 @@ def gpu0_oom_times(start, end):
     return [round(float(t) * 1e6) for t in re.findall(r'(?m)^(\d+\.\d+) ', result.stdout)]
 
 
-def correlate(report, sweep, log):
+def correlate(report, sweep, log, *, coordinator_host=None):
     rows = []
     for source, run in timed_requests(report, sweep):
         window = run.get('request_window') or {}
@@ -104,9 +105,15 @@ def correlate(report, sweep, log):
         row['send_to_prefill_wall_us'] = start - sent
         matched.append(row)
     if matched:
-        times = gpu0_oom_times(min(r['sent_unix_us'] for r in matched),
-                               max(r['prefill_start_unix_us'] for r in matched))
+        # Archived jobs may have no host record or be summarized on another machine.
+        journal_host = socket.gethostname()
+        times = None
+        if coordinator_host and journal_host == coordinator_host:
+            times = gpu0_oom_times(min(r['sent_unix_us'] for r in matched),
+                                   max(r['prefill_start_unix_us'] for r in matched))
         for row in matched:
+            row['coordinator_host'] = coordinator_host
+            row['journal_host'] = journal_host if coordinator_host == journal_host else None
             row['gpu0_oom_unix_us'] = None if times is None else [
                 t for t in times if row['sent_unix_us'] <= t <= row['prefill_start_unix_us']]
     return rows

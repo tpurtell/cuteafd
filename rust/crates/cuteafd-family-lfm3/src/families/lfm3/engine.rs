@@ -1844,8 +1844,15 @@ mod tests {
         #[test]
         fn padded_decode_members_never_form_a_packed_unit() -> anyhow::Result<()> {
             // C2 decode after its 3126/6097-token prefills; the long waves' 3 rows; C16 exact.
-            for frontiers in [&[3126, 6097][..], &[5000, 6500, 7500], &[1024; 16]] {
-                let padded = bucket_rows(frontiers.len(), 64);
+            for (frontiers, budget) in [
+                (&[3126, 6097][..], 64),
+                (&[5000, 6500, 7500], 64),
+                (&[1024; 16], 64),
+                (&[1024; 65], 128),
+                (&[1024; 127], 128),
+                (&[1024; 128], 128),
+            ] {
+                let padded = bucket_rows(frontiers.len(), budget);
                 let segments = members(frontiers);
                 let packed = Unit { segments, ..Unit::single(0..padded, LAYERS) };
                 if padded > frontiers.len() {
@@ -1967,6 +1974,7 @@ mod tests {
         fn prewarm_keys_equal_every_key_serving_can_produce() -> Result<()> {
             // (context, pool pages, decode rows, verify rows per sequence)
             let cases = [
+                (262_144, 1 << 20, 128, VERIFY_ROWS_PER_SEQUENCE),
                 (262_144, 1 << 20, 64, VERIFY_ROWS_PER_SEQUENCE),
                 (32_768, 1 << 20, 64, VERIFY_ROWS_PER_SEQUENCE),
                 (262_144, 1000, 24, VERIFY_ROWS_PER_SEQUENCE),
@@ -2008,6 +2016,24 @@ mod tests {
                 prewarm_geometries(64, VERIFY_ROWS_PER_SEQUENCE, 1 << 20, 32_768, false).into_iter().collect();
             assert_eq!(keys(&short, 1).len(), 13);
             assert_eq!(keys(&short, 2).len(), 2 * 13);
+        }
+
+        #[test]
+        fn padded_wide_prewarm_adds_one_geometry_per_packed_stride() {
+            let plan = |rows| {
+                prewarm_geometries(rows, VERIFY_ROWS_PER_SEQUENCE, 1 << 20, 262_144, false)
+                    .into_iter()
+                    .collect::<BTreeSet<_>>()
+            };
+            let narrow = plan(64);
+            for budget in [65, 96, 127, 128] {
+                let wide = plan(budget);
+                assert!(wide.is_superset(&narrow));
+                let added: Vec<_> = wide.difference(&narrow).copied().collect();
+                assert_eq!(added, [64, 128, 256, 512, 1024, 2048, 4096].map(|stride| (budget, stride)));
+                assert_eq!(keys(&wide, 1).len(), 29);
+                assert_eq!(keys(&wide, 2).len(), 58);
+            }
         }
 
         #[test]

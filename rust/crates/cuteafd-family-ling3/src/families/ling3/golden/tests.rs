@@ -280,7 +280,28 @@ fn bms_restore(mut args: GoldenArgs, record: cuteafd_core::MlaKvLayout) -> Resul
     // Both sides of a seal, plus a mixed snapshot whose 100-row prefill
     // continuation reaches row 184 and seals again during single-row decode.
     args.resume_at = vec![63, 64, 65, 84];
+    // The serving minimum skips the first cut. For a mark family this
+    // minimum also bounds the host tier's retention threshold.
+    engine.prefix.prefix_cache_min_tokens = args.resume_at[0];
     Ok(args)
+}
+
+#[test]
+fn restore_selection_requires_cacheable_cuts() -> Result<()> {
+    let err = selected(&["--resume-at", "65,63", "--prefix-cache-min-tokens", "64"], windows())
+        .err().context("short cut passed preflight")?;
+    assert!(err.to_string().contains("--resume-at 63 is below the prefix cache minimum"), "{err}");
+    for mode in ["i4m", "i4m:i8"] {
+        let args = bms_restore(parse(&[])?, cuteafd_ffi::ling3::parse_kv_mode(mode)?)?;
+        let engine = &args.serve.engine;
+        let resolved = super::super::options::resolve(engine, &super::super::options::tests::config(), 4)?;
+        let mut prefix = engine.prefix.clone();
+        prefix.resolve_entries(resolved.concurrency);
+        let cases = select(&args, &resolved, &prefix, reference(windows()))?.cases.context("restore cases")?;
+        assert_eq!(cases.resume_at, [63, 64, 65, 84]);
+        assert_eq!(cases.tiers, [Tier::Device, Tier::Host]);
+    }
+    Ok(())
 }
 
 #[test]

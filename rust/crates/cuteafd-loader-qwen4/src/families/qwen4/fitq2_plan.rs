@@ -10,7 +10,7 @@
 
 use super::{
     layer_routed_arena_layout, manifest_shard_inventory_sha256, resolve_bank_prefill_policy,
-    resolve_exact_tensor_layer, resolve_routed_pair, verify_program_bank_with_draft,
+    resolve_exact_tensor_layer, verify_program_bank_with_draft,
     Fitq2ExternalDraftBank, ProgramBankVerification, Qwen4Fitq2Catalog, Qwen4Fitq2MemoryTable,
     Qwen4Fitq2RankPartition, Qwen4Fitq2Topology, ResolvedFitq2Prefill, FITQ2_DECODE_ROWS,
     FITQ2_RTX_WORLDS, FITQ2_SPARK_WORLDS,
@@ -685,7 +685,6 @@ struct ExpertRaw<'a> {
 
 struct LayerRoutedRecords<'a> {
     prefix: String,
-    codes: BTreeSet<usize>,
     experts: BTreeMap<usize, ExpertRaw<'a>>,
 }
 
@@ -695,7 +694,7 @@ fn index_routed_records<'a>(
 ) -> Result<BTreeMap<usize, LayerRoutedRecords<'a>>> {
     let mut by_layer = BTreeMap::<usize, LayerRoutedRecords<'a>>::new();
     for (name, r) in &manifest.records {
-        let Kind::Linear { marker, .. } = &r.kind else {
+        let Kind::Linear { .. } = &r.kind else {
             continue;
         };
         if mtp(name, num_layers) || !routed(name) {
@@ -729,7 +728,6 @@ fn index_routed_records<'a>(
         );
         let entry = by_layer.entry(layer).or_insert_with(|| LayerRoutedRecords {
             prefix: layer_prefix.to_owned(),
-            codes: BTreeSet::new(),
             experts: BTreeMap::new(),
         });
         ensure!(
@@ -737,7 +735,6 @@ fn index_routed_records<'a>(
             "layer {layer}: mixed routed prefixes ({} vs {layer_prefix})",
             entry.prefix
         );
-        entry.codes.insert(*marker as usize);
         let exp = entry.experts.entry(expert).or_insert(ExpertRaw {
             gate: None,
             up: None,
@@ -799,13 +796,12 @@ pub fn plan_qwen4_routed_layer_staging(
     }
     // When this partition owns a canonical contiguous EP group (`ep_rank * expert_count ..
     // (ep_rank + 1) * expert_count`, covering both pure-TP `ep_world == 1` and EP2 x TP4
-    // `ep_world == 2`) and the layer's own code set resolves to the catalog's pair,
-    // delegate directly to `#1061` / `#1081`'s shared `plan_routed_layer_staging_ep`.
+    // `ep_world == 2`), delegate directly to `#1061` / `#1081`'s shared
+    // `plan_routed_layer_staging_ep`, which stages the same checkpoint-wide pair as the catalog.
     if part.ep_world > 0
         && part.ep_rank < part.ep_world
         && part.expert_count.checked_mul(part.ep_world) == Some(catalog.geometry.experts)
         && part.expert_start == part.ep_rank * part.expert_count
-        && resolve_routed_pair(&layer_rec.codes).ok() == catalog.routed.pair()
     {
         return plan_routed_layer_staging_ep(
             view,
@@ -3705,7 +3701,7 @@ pub fn solve_fitq2_memory_layout_with_draft(
         if let Some(Fitq2DraftMemory { plan, workspace, prefill_scratch }) = native_mtp.filter(|_| rank == 0) {
             use crate::serving_capacity::QWEN_MTP_INDEX_TAIL_BYTES;
             use cuteafd_loader_placement::placement::planner::independent_backing_slack;
-            let draft_programs = RoutedPrograms { decode: topology.decode.routed, ..Policy::Exact.into() };
+            let draft_programs = topology.routed_programs(plan.programs, Policy::Exact);
             ensure!(
                 plan.geometry() == cfg && workspace.rows == bound_rows
                     && workspace.policy == draft_programs && workspace.requests.iter().all(|&n| n > 0),
@@ -4304,6 +4300,11 @@ mod tests {
             ("split fq2p5+fq3p5", Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR)),
             ("split fq3p5+fq4p5", Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_4BPW_PAIR)),
             ("flat fq3p5", Qwen4Fitq2FixtureSpec::for_flat(FITQ_Q2K3P5)),
+            ("fq2p5+fq3p5 beside a flat fq3p5 layer", {
+                let mut s = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);
+                s.layer_routed_codes.insert(1, vec![FITQ_Q2K3P5]);
+                s
+            }),
             ("fused fq4+fq6", {
                 let mut s = Qwen4Fitq2FixtureSpec::for_pair([4, FITQ_Q4K6]);
                 s.fused_gate_up = true;

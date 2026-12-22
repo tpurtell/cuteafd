@@ -24,12 +24,13 @@ pub(super) struct Fitq2PreparedRank {
 
 pub(super) enum WarmModules<'a> {
     Native { _kernels: Vec<cuteafd_ffi::V41ExpertKernel<'a>> },
-    Exl3(Option<Vec<Exl3Modules<'a>>>),
+    Exl3(Exl3Programs<'a>),
     Fitq2 {
         modules: Option<Vec<Exl3Modules<'a>>>,
+        /// The package this rank was admitted with: every execution slot builds from it.
+        directory: std::path::PathBuf,
         prepared: Option<Fitq2PreparedRank>,
     },
-    LingExl3(LingModules<'a>),
     ErgoExl3(&'a cuteafd_ffi::programs::Programs<'a>),
     ErgoMxfp4(&'a cuteafd_ffi::programs::Programs<'a>),
     Fp8(Option<Vec<Fp8Group>>),
@@ -38,15 +39,36 @@ pub(super) enum WarmModules<'a> {
     /// Qwen4 MoE warms nothing: its rank programs bind from the linked role table.
     Qwen4Moe(&'a cuteafd_ffi::programs::Programs<'a>),
 }
-/// One Ling rank's authenticated class banks and their warmed modules, in
-/// `banks.required()` order. Prefill and every decode lane retain the same set.
-pub(super) struct LingModules<'a> {
-    pub store: LingBankStore,
-    pub banks: LingRankBanks,
-    pub modules: super::super::exl3::worker::BankModules<'a>,
+
+/// A capacity ladder hands its warmed modules to the first execution slot.
+/// Class banks retain their authenticated modules across all slots.
+pub(super) enum Exl3Programs<'a> {
+    Ladder(Option<Vec<Exl3Modules<'a>>>),
+    Banks(Exl3ClassBanks<'a>),
 }
 
-impl<'a> LingModules<'a> {
+pub(super) struct Exl3ClassBanks<'a> {
+    store: LingBankStore,
+    banks: LingRankBanks,
+    modules: super::super::exl3::worker::BankModules<'a>,
+}
+
+impl<'a> Exl3ClassBanks<'a> {
+    pub(super) fn device_bytes(&self, world: usize, compiled: u32) -> Result<usize> {
+        Ok(Exl3Worker::plan_banks(&self.banks, &self.store, world, compiled)?.budget)
+    }
+
+    pub(super) fn worker(
+        &self,
+        library: &'a NativeLibrary,
+        weights: std::rc::Rc<Vec<super::super::exl3::Exl3Weights<'a>>>,
+        rows: usize,
+        compiled: u32,
+        available: usize,
+    ) -> Result<Exl3Worker<'a>> {
+        Exl3Worker::with_banks(library, weights, &self.banks, &self.store, rows, compiled, available, &self.modules)
+    }
+
     fn load(library: &'a NativeLibrary, config: &NativeExpertServiceConfig, banks: LingRankBanks) -> Result<Self> {
         ensure!(config.exl3_aot_dir.is_none(), "Ling experts load from the role kit beside PROGRAMS.json, not --exl3-aot-dir");
         ensure!(!cuteafd_core::spark_reply::requested().can_compress(), "Ling Spark class banks reply BF16 sums only");
@@ -282,6 +304,7 @@ impl<'a> WarmModules<'a> {
             drop(residency_refs);
             Ok(Self::Fitq2 {
                 modules: Some(modules),
+                directory: directory.clone(),
                 prepared: Some(Fitq2PreparedRank {
                     directory,
                     exports,
@@ -299,7 +322,7 @@ impl<'a> WarmModules<'a> {
                 // SAFETY: exports were validated above; no arenas or weights are allocated.
                 unsafe { Exl3Modules::load(library, &exports.directory(directory, capacity), format) }
             }).collect::<Result<Vec<_>>>()?;
-        Ok(Self::Exl3(Some(modules)))
+        Ok(Self::Exl3(Exl3Programs::Ladder(Some(modules))))
     }
 
     pub(super) fn load(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
@@ -348,7 +371,7 @@ impl<'a> WarmModules<'a> {
                         unsafe { Exl3Modules::load(library,
                             &exports.directory(&directory, capacity), Exl3Worker::input_format(config.model_admission.as_ref())?) }
                     }).collect::<Result<Vec<_>>>()?;
-                return Ok(Self::Exl3(Some(modules)));
+                return Ok(Self::Exl3(Exl3Programs::Ladder(Some(modules))));
             }
             crate::shared::experts::exl3::ergo::ErgoRank::validate_exports(programs, config.world,
                 config.capacity as usize, &wires)?;
@@ -375,7 +398,9 @@ impl<'a> WarmModules<'a> {
             let banks = routed.spark_banks(config.world, &layers)?.into_iter()
                 .nth(config.rank).context("Ling bank table has no such rank")?;
             return match routed.format() {
-                LingRoutedFormat::Exl3K45Mul1 => Ok(Self::LingExl3(LingModules::load(library, config, banks)?)),
+                LingRoutedFormat::Exl3K45Mul1 => Ok(Self::Exl3(Exl3Programs::Banks(
+                    Exl3ClassBanks::load(library, config, banks)?,
+                ))),
                 LingRoutedFormat::Fp8 => Ok(Self::Fp8(Some(Fp8Group::plan_ling_spark(catalog, config, banks)?))),
             };
         }
@@ -479,9 +504,12 @@ impl<'a> WarmModules<'a> {
         match self { Self::Qwen4Moe(programs) => Ok(*programs),
             _ => anyhow::bail!("Qwen4 MoE module owner/backend mismatch") }
     }
-    pub(super) fn ling_exl3(&self) -> Result<&LingModules<'a>> {
-        match self { Self::LingExl3(modules) => Ok(modules),
-            _ => anyhow::bail!("Ling EXL3 module owner/backend mismatch") }
+    /// Workspace admission and execution must select the same program inventory.
+    pub(super) fn exl3_banks(&self) -> Option<&Exl3ClassBanks<'a>> {
+        match self {
+            Self::Exl3(Exl3Programs::Banks(banks)) => Some(banks),
+            _ => None,
+        }
     }
     pub(super) fn take_fp8(&mut self) -> Result<Vec<Fp8Group>> {
         match self {
@@ -494,8 +522,19 @@ impl<'a> WarmModules<'a> {
     /// slots share kernel state.
     pub(super) fn take_exl3(&mut self) -> Result<Option<Vec<Exl3Modules<'a>>>> {
         match self {
-            Self::Exl3(modules) | Self::Fitq2 { modules, .. } => Ok(modules.take()),
+            Self::Exl3(Exl3Programs::Ladder(modules)) | Self::Fitq2 { modules, .. } => Ok(modules.take()),
             _ => anyhow::bail!("EXL3 module owner/backend mismatch"),
+        }
+    }
+
+    /// The package an execution slot builds its EXL3 execution from: for FITQ 2.0 the one this rank
+    /// was admitted with (a slot layer's own codes do not name its package), else the one the
+    /// layer's plan names.
+    pub(super) fn exl3_directory(&self, config: &NativeExpertServiceConfig,
+        plan: &cuteafd_loader_placement::V41Exl3Residency) -> std::path::PathBuf {
+        match self {
+            Self::Fitq2 { directory, .. } => directory.clone(),
+            _ => config.exl3_directory_for(&plan.tiers, plan.codebook, &plan.aot_layout()),
         }
     }
 
@@ -534,7 +573,8 @@ mod tests {
     /// warmed modules, later slots load their own (a second take is not an error).
     #[test]
     fn later_execution_slots_load_their_own_exl3_modules() {
-        let mut modules = super::WarmModules::Exl3(Some(Vec::new()));
+        let mut modules = super::WarmModules::Exl3(super::Exl3Programs::Ladder(Some(Vec::new())));
+        assert!(modules.exl3_banks().is_none());
         assert!(modules.take_exl3().unwrap().is_some());
         assert!(modules.take_exl3().unwrap().is_none());
         assert!(modules.take_exl3().unwrap().is_none());
@@ -544,6 +584,7 @@ mod tests {
     fn fitq2_rank_plan_is_built_once_in_warmup_and_reused_by_mount() {
         let mut modules = super::WarmModules::Fitq2 {
             modules: Some(Vec::new()),
+            directory: Default::default(),
             prepared: None,
         };
         assert!(modules.take_exl3().unwrap().is_some());

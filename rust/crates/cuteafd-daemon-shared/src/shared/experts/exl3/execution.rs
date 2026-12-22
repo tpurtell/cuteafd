@@ -2675,8 +2675,20 @@ impl<'a> Exl3Execution<'a> {
     pub fn capacity(&self) -> usize {
         self.capacity
     }
-    pub(super) fn output_view(&self) -> Option<CuteafdDeviceBuffer> {
-        self.output
+    /// The worker reports its common workspace once. Program-private storage
+    /// includes both scratch and LUTs, so use ledger tags for classification.
+    pub(super) fn append_census_views(&self, prefix: &str, views: &mut Vec<(String, CuteafdDeviceBuffer)>) {
+        views.extend(self._storage.iter().enumerate()
+            .map(|(index, allocation)| (format!("{prefix}.storage.{index}"), allocation.buffer)));
+        if let Some(slab) = &self._shared_segment_arena {
+            views.push((format!("{prefix}.shared_slab"), slab.buffer));
+        }
+        if let Some(wire) = &self.wire {
+            views.push((format!("{prefix}.decoded"), wire.buffer()));
+        }
+        if let Some(output) = self.output {
+            views.push((format!("{prefix}.output"), output));
+        }
     }
 
     pub fn output_element_bytes(&self) -> usize {

@@ -351,31 +351,30 @@ pub fn fitq2_layer_codes(view: &CheckpointView) -> Result<BTreeMap<String, BTree
     Ok(codes)
 }
 
-/// The routed ABI a checkpoint's backbone layers bind (DESIGN-1053 1.4): `Paired` when every layer
-/// resolves to one exported pair (one legacy program serves them all, byte-identical to before
-/// #1053); otherwise `Slots` (a layer with 3+ codes, layers resolving to different pairs, or codes
-/// no pair program decodes, such as the low pairs), whose codes must all lie in one slot class.
+/// The exported pair whose program decodes all of `codes`, if there is one.
+fn exported_pair(codes: &BTreeSet<usize>) -> Option<[usize; 2]> {
+    let tiers = fitq2_routed_tiers(codes).ok()?;
+    cuteafd_ffi::FITQ_ROUTED_PAIRS.iter().copied().find(|pair| pair.as_slice() == tiers.as_slice())
+}
+
+/// The routed ABI a checkpoint's backbone layers bind (DESIGN-1053 1.4), the one rule of every
+/// family: `Paired` when one exported pair decodes all their codes together (each layer then stages
+/// that pair, also when it holds only one of its codes); otherwise `Slots` (3+ codes, or codes no
+/// pair program decodes, such as the low pairs), whose codes must all lie in one slot class.
 pub fn fitq2_routed_abi(view: &CheckpointView) -> Result<Fitq2RoutedAbi> {
     use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
     let codes = fitq2_layer_codes(view)?;
     if codes.is_empty() {
         return Ok(Fitq2RoutedAbi::Paired);
     }
-    let legacy = codes
-        .values()
-        .map(|layer| {
-            fitq2_routed_tiers(layer).ok().filter(|tiers| {
-                cuteafd_ffi::FITQ_ROUTED_PAIRS.iter().any(|pair| pair.as_slice() == tiers.as_slice())
-            })
-        })
-        .collect::<Vec<_>>();
-    if legacy[0].is_some() && legacy.iter().all(|tiers| *tiers == legacy[0]) {
+    let all = codes.values().flatten().copied().collect::<BTreeSet<_>>();
+    if exported_pair(&all).is_some() {
         return Ok(Fitq2RoutedAbi::Paired);
     }
     for (prefix, layer) in &codes {
         fitq2_slot_tiers(layer).with_context(|| prefix.clone())?;
     }
-    SlotClass::for_codes(codes.values().flatten().copied().collect::<BTreeSet<_>>())
+    SlotClass::for_codes(all)
         .context("FITQ 2.0 checkpoint needs the slot ABI, but no slot class holds all its routed codes")?;
     Ok(Fitq2RoutedAbi::Slots)
 }
@@ -1440,6 +1439,7 @@ pub fn plan_routed_layer_staging_abi(
     }
     let mut by_expert = BTreeMap::<usize, ExpertRaw<'_>>::new();
     let mut codes_seen = BTreeSet::<usize>::new();
+    let mut backbone_codes = BTreeSet::<usize>::new();
 
     for (name, r) in &manifest.records {
         let Kind::Linear { marker, .. } = &r.kind else {
@@ -1447,6 +1447,9 @@ pub fn plan_routed_layer_staging_abi(
         };
         if (!allow_mtp && mtp(name, count)) || !routed(name) {
             continue;
+        }
+        if !allow_mtp {
+            backbone_codes.insert(*marker as usize);
         }
         let Some(tail) = name.strip_prefix(&prefix_with_sep) else {
             continue;
@@ -1605,10 +1608,14 @@ pub fn plan_routed_layer_staging_abi(
             parsed_experts.push((expert - expert_start, fc1, down));
         }
     }
-    // Paired layers keep the layer-wide legacy pair on every EP rank; a slot layer binds only the
-    // codes this rank's experts use, so every resident slot holds at least one projection.
+    // Paired backbone layers stage the checkpoint's one pair on every EP rank, or their own pair in a
+    // checkpoint that has no common one; a slot layer binds only the codes this rank's experts use, so
+    // every resident slot holds at least one projection.
     let tiers_markers = match abi {
-        Fitq2RoutedAbi::Paired => fitq2_routed_tiers(&codes_seen)?,
+        Fitq2RoutedAbi::Paired => match exported_pair(&backbone_codes) {
+            Some(pair) => pair.to_vec(),
+            None => fitq2_routed_tiers(&codes_seen)?,
+        },
         Fitq2RoutedAbi::Slots => fitq2_slot_tiers(&local_codes)?,
     };
     // Descriptor and rotation copies: E x T on the legacy path, one E-row set in the slot ABI.
@@ -3526,11 +3533,12 @@ mod tests {
         Ok(())
     }
 
-    /// #1053 (a3): a checkpoint takes the slot ABI only when one exported pair cannot serve every
-    /// layer; the paired layout and its plans are kept otherwise.
+    /// #1053: a checkpoint takes the slot ABI only when no exported pair decodes all its layers' codes
+    /// together, and a paired layer with one of the pair's codes stages the checkpoint's pair.
     #[test]
     fn routed_abi_is_paired_unless_one_exported_pair_cannot_serve_every_layer() -> Result<()> {
         use crate::formats::fitq2_writer_fixture::write_routed_code_fixture;
+        use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q2K3P5, FITQ_Q3K2P5};
         let abi = |layers: &[&[(&str, &str)]]| -> Result<Fitq2RoutedAbi> {
             let dir = tempfile::tempdir()?;
             write_routed_code_fixture(dir.path(), 256, 256, layers)?;
@@ -3539,6 +3547,16 @@ mod tests {
         // fq2 + fq3 and a flat fq3 layer resolve to the one exported pair [2020, 2030].
         assert_eq!(abi(&[&[("fq2", "fq3"), ("fq3", "fq2")], &[("fq3", "fq3"); 2]])?, Fitq2RoutedAbi::Paired);
         assert_eq!(abi(&[&[("fq4", "fq6"), ("fq6", "fq4")]])?, Fitq2RoutedAbi::Paired);
+        // A flat fq3p5 layer alone takes [fq3p5, fq4]; beside fq2p5 it stages the checkpoint's pair.
+        assert_eq!(abi(&[&[("fq2p5", "fq3p5"); 2], &[("fq3p5", "fq3p5"); 2]])?, Fitq2RoutedAbi::Paired);
+        let dir = tempfile::tempdir()?;
+        write_routed_code_fixture(dir.path(), 256, 256, &[&[("fq2p5", "fq3p5"); 2], &[("fq3p5", "fq3p5"); 2]])?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let plans = plan_routed_staging(&view, 1, 0, false, false, ExpertTileOrder::InputMajor)?;
+        assert_eq!(plans.len(), 2);
+        for plan in plans.values() {
+            assert_eq!(plan.tiers.iter().map(|t| t.marker as usize).collect::<Vec<_>>(), [FITQ_Q3K2P5, FITQ_Q2K3P5]);
+        }
         // Two layers on different exported pairs, a low pair, three codes: slots.
         assert_eq!(abi(&[&[("fq2", "fq3"); 2], &[("fq4", "fq6"); 2]])?, Fitq2RoutedAbi::Slots);
         assert_eq!(abi(&[&[("fq0p5", "fq1"), ("fq1", "fq0p5")]])?, Fitq2RoutedAbi::Slots);

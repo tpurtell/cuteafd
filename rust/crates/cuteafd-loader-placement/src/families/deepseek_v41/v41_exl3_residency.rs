@@ -668,6 +668,8 @@ impl V41Exl3Manifest {
         let ergo_unit_major = is_ergo && !ergo_spark_grouped;
         let ling_slice = self.ling_slice(layer, world, rank)?;
         let layer_tiers = self.tiers_for(draft);
+        let slots = (if draft { self.draft_fitq2_abi } else { self.fitq2_abi })
+            == crate::formats::fitq2::Fitq2RoutedAbi::Slots;
         let tiers = if ling_slice.is_some() {
             // Ling binds K4-only class banks. The K45 export accepts a zero
             // K5 extent, so its descriptor and rotation stride is just E.
@@ -684,7 +686,7 @@ impl V41Exl3Manifest {
             } else {
                 vec![4]
             }
-        } else if !draft && self.fitq2_abi == crate::formats::fitq2::Fitq2RoutedAbi::Slots {
+        } else if slots {
             // Slot ABI: the layer's own codes, every slot resident (DESIGN-1053 1.4(i)).
             ensure!(!ergo_spark_grouped, "Ergo Spark grouped residency is valid for Ergo geometry only");
             let codes = projections.iter().flatten().map(|p| p.bits).collect::<BTreeSet<_>>();
@@ -694,7 +696,6 @@ impl V41Exl3Manifest {
             ensure!(!ergo_spark_grouped, "Ergo Spark grouped residency is valid for Ergo geometry only");
             layer_tiers.to_vec()
         };
-        let slots = !draft && self.fitq2_abi == crate::formats::fitq2::Fitq2RoutedAbi::Slots;
         // Descriptor and rotation copies: E x T on the paired layout, one E-row set in the slot ABI.
         let copies = if slots { 1 } else { tiers.len() };
         let partition = if let Some(slice) = ling_slice { slice.range() }
@@ -1138,6 +1139,7 @@ pub(super) mod tests {
             decoder_tiers: crate::families::deepseek_v41::v41_exl3::decoder_family(&projections).unwrap_or_default(),
             draft_decoder_tiers: None,
             fitq2_abi: Default::default(),
+            draft_fitq2_abi: Default::default(),
             projections,
             storage: cuteafd_loader_io::formats::exl3_storage::Exl3StorageSource::GptqModel,
             ling3: None,
