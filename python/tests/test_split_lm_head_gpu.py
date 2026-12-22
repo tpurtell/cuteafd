@@ -25,17 +25,17 @@ def torch():
     return torch
 
 
-@pytest.fixture(scope="module")
-def native(torch, tmp_path_factory):
-    nvcc = shutil.which("nvcc") or pytest.skip("needs nvcc")
-    library = tmp_path_factory.mktemp("native") / "libtoken_io.so"
-    # `common.h` reports through the engine's error slot, which these entry points never fill.
-    errors = library.with_name("errors.cu")
-    errors.write_text('extern "C" void cuteafd_set_last_error_message(const char*) {}\n')
-    sources = [errors, *(ROOT / "native/shared/cuda" / name for name in ("token_io.cu", "sampling.cu"))]
-    subprocess.run([nvcc, "-shared", "-Xcompiler", "-fPIC", "-std=c++17", "-O2", "-arch=native",
-                    f"-I{ROOT / 'native/shared/include'}", f"-I{ROOT / 'native/shared/cuda'}",
-                    *map(str, sources), "-o", str(library)], check=True)
+def build_native(directory, arch):
+    """The selection kernels on their own, for one card architecture such as `sm_120`."""
+    # What the two files name and these kernels never call.
+    stubs = directory / "stubs.cc"
+    stubs.write_text("".join(f'extern "C" int {name}() {{ return 1; }}\n' for name in (
+        "cuteafd_set_last_error_message", "cuteafd_cuda_linear_bf16_f32_cublas_async")))
+    library = directory / "libselection.so"
+    subprocess.run(["nvcc", "-shared", "-Xcompiler", "-fPIC", "-std=c++17", "-O2", f"-arch={arch}",
+                    f"-I{ROOT / 'native/shared/include'}", f"-I{ROOT / 'native/shared/cuda'}", str(stubs),
+                    *(str(ROOT / "native/shared/cuda" / name) for name in ("token_io.cu", "sampling.cu")),
+                    "-o", str(library)], check=True)
     library = C.CDLL(str(library))
     pointer, size = C.c_void_p, C.c_size_t
     for name, arguments in {
@@ -46,6 +46,13 @@ def native(torch, tmp_path_factory):
         function = getattr(library, name)
         function.argtypes, function.restype = arguments, C.c_int32
     return library
+
+
+@pytest.fixture(scope="module")
+def native(torch, tmp_path_factory):
+    if shutil.which("nvcc") is None:
+        pytest.skip("needs nvcc")
+    return build_native(tmp_path_factory.mktemp("native"), "sm_%d%d" % torch.cuda.get_device_capability())
 
 
 def programs(torch, name):
