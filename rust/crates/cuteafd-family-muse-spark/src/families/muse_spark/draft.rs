@@ -132,16 +132,6 @@ impl<'a> MuseDraft<'a> {
             .collect::<Vec<_>>()))
     }
 
-    /// Commits verify-step tap rows `tap_row..tap_row + rows` of `slot` as
-    /// positions `first..first + rows` (a sequence's kept rows at its step offset).
-    pub fn update_rows(&self, slot: usize, tap_row: usize, first: usize, rows: usize) -> Result<()> {
-        ensure!(tap_row + rows <= TAP_ROWS, "Muse drafter tap rows beyond {TAP_ROWS}");
-        let batch: Vec<ContextRow> = (0..rows)
-            .map(|r| ContextRow { tap_row: tap_row + r, slot, position: first + r })
-            .collect();
-        self.update_batch(&batch)
-    }
-
     /// Commits a multi-sequence batch of kept tap rows in ONE `drafter.update` call
     /// so context projection runs once across the verify batch instead of per sequence.
     pub fn update_batch(&self, rows: &[ContextRow]) -> Result<()> {
