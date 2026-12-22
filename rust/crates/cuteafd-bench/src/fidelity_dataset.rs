@@ -59,6 +59,9 @@ pub const KIMI_K31_MANIFEST_SHA256: &str = "59f2c71b10474fb702308fa8b180bc394ef6
 pub const MUSE_SPARK_REVISION: &str = "d18a3b292cc0a279998123f2ddd16999869bb658";
 pub const MUSE_SPARK_CONFIG: &str = "muse-spark-v1_20261031_own-text-bf16";
 pub const MUSE_SPARK_MANIFEST_SHA256: &str = "b9ec12b2e008a87d20f88edfe731252b5298d8f4da31cb34a96e5451a92bc717";
+pub const NEMOCHONK_REVISION: &str = "66b91261e0ecf8ca6fd70165ef5657596fb8e43e";
+pub const NEMOCHONK_CONFIG: &str = "nemochonk-flash-v2_20261222_own-text-mxfp4-f32";
+pub const NEMOCHONK_MANIFEST_SHA256: &str = "1f1132ec0570ea5ef0671c01ffc2071392fa418543a94eae3972625d359f4931";
 pub const MISTRAL_LARGE4_REVISION: &str = "71eb39bd490cfa1af7a32edc94476a35eb475c01";
 pub const MISTRAL_LARGE4_CONFIG: &str = "mistral-large4-v1_20261031_own-text-fp8";
 pub const MISTRAL_LARGE4_MANIFEST_SHA256: &str = "2b5e0490bf433bf62adeaade9c1d4c782bf39704ba2dd94c9b201cec4c5d38ff";
@@ -413,6 +416,7 @@ fn pinned_manifest_sha256(repo: &str, commit: &str, config: &str) -> Option<&'st
         (KIMI_K3_REVISION, KIMI_K3_CONFIG) => Some(KIMI_K3_MANIFEST_SHA256),
         (KIMI_K31_REVISION, KIMI_K31_CONFIG) => Some(KIMI_K31_MANIFEST_SHA256),
         (MUSE_SPARK_REVISION, MUSE_SPARK_CONFIG) => Some(MUSE_SPARK_MANIFEST_SHA256),
+        (NEMOCHONK_REVISION, NEMOCHONK_CONFIG) => Some(NEMOCHONK_MANIFEST_SHA256),
         (MISTRAL_LARGE4_REVISION, MISTRAL_LARGE4_CONFIG) => Some(MISTRAL_LARGE4_MANIFEST_SHA256),
         (MINIMAX_M3_REVISION, MINIMAX_M3_CONFIG) => Some(MINIMAX_M3_MANIFEST_SHA256),
         (INKLING2_REVISION, INKLING2_CONFIG) => Some(INKLING2_MANIFEST_SHA256),
@@ -3667,7 +3671,8 @@ mod tests {
     fn prepared_nemochonk_reference() {
         let root = PathBuf::from(std::env::var_os("CUTEAFD_NEMOCHONK_REFERENCE_CONFIG").unwrap());
         let bytes = std::fs::read(root.join("manifest.json")).unwrap();
-        assert_eq!(digest(&bytes), "1f1132ec0570ea5ef0671c01ffc2071392fa418543a94eae3972625d359f4931");
+        assert_eq!(digest(&bytes), NEMOCHONK_MANIFEST_SHA256);
+        assert_eq!(pinned_manifest_sha256(REPOSITORY, NEMOCHONK_REVISION, NEMOCHONK_CONFIG), Some(NEMOCHONK_MANIFEST_SHA256));
         let manifest: Value = serde_json::from_slice(&bytes).unwrap();
         let qualification: Value = serde_json::from_slice(&std::fs::read(root.join("qualification.json")).unwrap()).unwrap();
         assert_eq!(qualification_label(&qualification, &manifest).unwrap(), "reference");
@@ -4194,6 +4199,7 @@ mod tests {
             (V41_1017_REVISION, V41_1017_CONFIG), (V41_1214_REVISION, V41_1214_CONFIG),
             (KIMI_K3_REVISION, KIMI_K3_CONFIG),
             (KIMI_K31_REVISION, KIMI_K31_CONFIG),
+            (NEMOCHONK_REVISION, NEMOCHONK_CONFIG),
             (MUSE_SPARK_REVISION, MUSE_SPARK_CONFIG), (MISTRAL_LARGE4_REVISION, MISTRAL_LARGE4_CONFIG),
             (MINIMAX_M3_REVISION, MINIMAX_M3_CONFIG), (INKLING2_REVISION, INKLING2_CONFIG),
             (INKLING2_MINI_REVISION, INKLING2_MINI_CONFIG),
