@@ -660,7 +660,20 @@ def test_standard_panel_omits_deployment_from_every_server_copy():
     assert public['publication_provenance']['source_set_sha256'] == public['set_sha256'] == set_hash(source)
 
 
-@pytest.mark.parametrize('endpoint', ['10.0.0.1:1234', 'http://[fd00::1]:1234', '192.168.1.1'])
+@pytest.mark.parametrize('text', [
+    'torch::Tensor', 'aten::add', 'std::decay', 'prefixfd00::1', 'fd00::1suffix',
+    'v10.0.0.1', '10.0.0.1rc1', 'release_10.0.0.1', '1.10.0.0.1', '10.0.0.1.2',
+    'https://8.8.8.8:443', '[2001:4860:4860::8888]:443',
+])
+def test_local_endpoint_check_allows_names_versions_and_global_addresses(text):
+    packager.reject_local_endpoints(text)
+
+
+@pytest.mark.parametrize('endpoint', [
+    '10.0.0.1:1234', 'http://[fd00::1]:1234', '192.168.1.1', '::', '::1',
+    'fd00::abcd', '[::ffff:10.0.0.1]:80', 'http://127.0.0.1:8000/path',
+    'peers=8.8.8.8:1234,172.16.0.1:1234', 'fe80::1%eth0',
+])
 def test_public_panel_rejects_stray_local_endpoints_without_echoing(endpoint):
     source = dict(set_sha256='sealed', windows=[dict(provenance=dict(extra=[endpoint]))])
     with pytest.raises(ValueError, match='local network address') as error:

@@ -440,9 +440,11 @@ def reject_local_endpoints(value):
     elif isinstance(value, str):
         # Parse literals, including addresses in URLs and host:port lists. Leave
         # arbitrary scored text alone; this check is only for published metadata.
-        candidates = re.findall(r'(?:[0-9]{1,3}\.){3}[0-9]{1,3}', value)
-        candidates.extend(re.findall(r'(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}', value))
-        for candidate in candidates:
+        # Match whole literals so namespaces and longer version strings
+        # cannot yield fragments such as "::" or an IPv4-looking suffix.
+        ipv4 = r'(?:[0-9]{1,3}\.){3}[0-9]{1,3}'
+        ipv6 = rf'(?:[0-9a-fA-F]{{0,4}}:){{2,7}}(?:{ipv4}|[0-9a-fA-F]{{0,4}})'
+        for candidate in re.findall(rf'(?<![\w.])(?:{ipv4}|(?<!:){ipv6}(?!:))(?![\w.])', value):
             try:
                 address = ipaddress.ip_address(candidate)
             except ValueError:
