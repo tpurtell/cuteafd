@@ -1880,6 +1880,15 @@ impl NemoChonkBf16Pair {
     const fn reduction(self) -> &'static str {
         if self.split_k { "split_k" } else { "ordered_k16" }
     }
+
+    /// Rows of `x` the launch reads: the chain reads a whole tile however few rows are live, and stores the live ones.
+    pub fn x_rows(self, rows: usize) -> usize {
+        rows.max(self.x_rows_min())
+    }
+
+    const fn x_rows_min(self) -> usize {
+        if self.split_k { 1 } else { 16 }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5724,6 +5733,7 @@ impl<'a> NemoChonkBf16PairProjection<'a> {
             || g["outputs"] != serde_json::json!(pair.output_features)
             || g["output_dtypes"] != serde_json::json!(dtypes)
             || g["reduction"].as_str() != Some(pair.reduction())
+            || g["x_rows_min"].as_u64() != Some(pair.x_rows_min() as u64)
             // Every decode and verify width must take the same route, or a row's bits depend on its batch.
             || (pair.split_k && g["split_rows"].as_u64().is_none_or(|rows| rows < WIDE_DECODE_ROWS as u64))
             || !spec.scratch.is_empty()
@@ -5743,7 +5753,7 @@ impl<'a> NemoChonkBf16PairProjection<'a> {
         check_rows_i32(rows, self.capacity)?;
         let NemoChonkBf16Pair { input_features: k, output_features: n, outputs, .. } = self.pair;
         let items = [
-            (x, checked_prod(&[rows, k, 2], "bf16_pair x")?),
+            (x, checked_prod(&[self.pair.x_rows(rows), k, 2], "bf16_pair x")?),
             (w[0], checked_prod(&[n[0], k, 2], "bf16_pair w0")?),
             (w[1], checked_prod(&[n[1], k, 2], "bf16_pair w1")?),
             (out[0], checked_prod(&[rows, n[0], outputs[0].bytes()], "bf16_pair out0")?),
@@ -5753,6 +5763,8 @@ impl<'a> NemoChonkBf16PairProjection<'a> {
         Ok(items.map(|(buf, _)| buf.ptr))
     }
 
+    /// `x` holds [`NemoChonkBf16Pair::x_rows`] rows; what stands behind the live ones does not matter.
+    ///
     /// # Safety
     /// Caller retains valid nonoverlapping device buffers and stream through queued work.
     pub unsafe fn launch(
@@ -7491,6 +7503,7 @@ mod tests {
                     "output_dtypes": pair.outputs.map(NemoChonkProjectionOutput::torch_dtype),
                     "reduction": if pair.split_k { "split_k" } else { "ordered_k16" },
                     "split_rows": WIDE_DECODE_ROWS,
+                    "x_rows_min": pair.x_rows(1),
                 });
                 let spec = |geometry| {
                     make_spec(pair.program_name(), NemoChonkBf16PairProjection::POINTERS.to_vec(), b"i", 4096, None, geometry)
@@ -7505,6 +7518,8 @@ mod tests {
                 assert!(refused("output_dtypes", json!(["torch.float32", "torch.float32"])));
                 assert!(refused("reduction", json!(if pair.split_k { "ordered_k16" } else { "split_k" })));
                 assert_eq!(refused("split_rows", json!(DECODE_ROWS)), pair.split_k);
+                assert!(refused("x_rows_min", json!(17 - pair.x_rows(1))));
+                assert_eq!([1, 4, 16, 17].map(|rows| pair.x_rows(rows)), if pair.split_k { [1, 4, 16, 17] } else { [16, 16, 16, 17] });
             }
         }
 
