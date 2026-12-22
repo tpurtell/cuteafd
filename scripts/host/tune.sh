@@ -260,7 +260,7 @@ unit_text() {
 Description=cuteafd host tuning ($ROLE)
 After=systemd-udev-settle.service ondemand.service
 Wants=systemd-udev-settle.service
-ConditionPathIsExecutable=/usr/local/sbin/cuteafd-host-tune
+ConditionFileIsExecutable=/usr/local/sbin/cuteafd-host-tune
 
 [Service]
 Type=oneshot
