@@ -149,8 +149,8 @@ pub unsafe fn capture(library: &cuteafd_ffi::NativeLibrary, stream: *mut std::ff
     ticket: &mut CaptureTicket, record: impl FnOnce() -> anyhow::Result<()>)
     -> anyhow::Result<Option<CapturedGraph>> {
     // A spanning graph can grow the peer's backing without a ticket there.
-    // Separate recording from instantiate/upload. Never query device memory
-    // during capture or after a failed end (a peer may still be recording).
+    // These two samples bracket recording, separate from instantiate/upload.
+    // Skip the recorded sample if ending fails because a peer may still be recording.
     if ticket.spans_devices() {
         census::startup_phase(library, "before_capture", std::ptr::null_mut());
     }
