@@ -317,12 +317,12 @@ impl<'a> Weights<'a> {
                     modules.ergo_exl3()?, library, weights, config.ergo_replies()?, directions, config.world, extent,
                     ergo_rank_input(config)?, remaining)?)
             }
-            Self::Exl3(weights) if weights.first().is_some_and(|w| w.layout.ling_slice.is_some()) => {
-                let ling = modules.ling_exl3()?;
-                Execution::Exl3(Exl3Worker::with_banks(library, weights.clone(), &ling.banks, &ling.store,
-                    config.capacity as usize, compiled, remaining, &ling.modules)?)
-            }
             Self::Exl3(weights) => {
+                if let Some(banks) = modules.exl3_banks() {
+                    return Ok(Execution::Exl3(banks.worker(
+                        library, weights.clone(), config.capacity as usize, compiled, remaining,
+                    )?));
+                }
                 let first = weights.first().context("EXL3 worker has no resident weights")?;
                 let plan = &first.layout;
                 let directory = modules.exl3_directory(config, plan);
@@ -1109,9 +1109,9 @@ pub(super) fn load_exl3<'a>(
 ) -> Result<(Weights<'a>, usize)> {
     let ergo = catalog.routed_experts().geometry()?.family() == Some("ergo");
     let ergo_grouped = super::modules::is_ergo_spark_grouped(catalog, config.world)?;
-    let workspace = if let super::modules::WarmModules::LingExl3(ling) = modules {
+    let workspace = if let Some(banks) = modules.exl3_banks() {
         spark_execution_workspace(config, |_, compiled, staging_rows, _| {
-            let device = Exl3Worker::plan_banks(&ling.banks, &ling.store, config.world, compiled)?.budget;
+            let device = banks.device_bytes(config.world, compiled)?;
             let staging = (staging_rows as usize).checked_mul(cuteafd_core::expert_geometry().topk as usize * 8)
                 .context("EXL3 route staging overflow")?;
             Ok((device, 0, staging))

@@ -1225,6 +1225,7 @@ mod tests {
                 "bits": bits, "codebook": codebook, "sharded_side": side, "rotation_count": 1,
                 "max_rows": cap, "split_k_blocks": 8, "splits": splits, "input_dtype": "bf16",
                 "ctas_per_sm": 4, "decode_route_thresholds": [8, 16, 32, 48]});
+            if codebook.starts_with("fitq_") { geom["fitq_abi"] = json!(1); }
             if live { geom["live_rows"] = json!(true); }
             json!({"name": format!("dense_trellis_k6_{stem}{}", if live { "_live" } else { "" }),
                 "capacity_rows": cap,

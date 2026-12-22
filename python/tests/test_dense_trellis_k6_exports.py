@@ -1786,3 +1786,36 @@ def test_muse_glimmer_rust_a8_rows_and_shapes_match_exporter(monkeypatch):
         for name, k, n, side in plain["GLIMMER_SHAPES"]
     ]
     assert rust_shapes == exporter_shapes
+
+
+def test_bind_fitq_abi_geometry_applies_before_export_to_c_plan_capture():
+    """#1041 regression: export_b12x_dsv4_aot must bind fitq_abi onto program.geometry
+    before export_to_c so compare-sm-exports.py records the same geometry as dsv4_programs.json."""
+    from collections.abc import Mapping
+    import dataclasses
+
+    path = ROOT / "python/tools/aot/export_b12x_dsv4_aot.py"
+    source = path.read_text(encoding="utf-8")
+    assert "_bind_fitq_abi_geometry(program, family, params)" in source
+    assert source.count("_bind_fitq_abi_geometry(program, family, params)\n") >= 2
+
+    @dataclasses.dataclass(frozen=True)
+    class FakeProgram:
+        geometry: dict
+
+    ns = {"dataclasses": dataclasses, "Mapping": Mapping}
+    block_start = source.index("def _bind_fitq_abi_geometry(")
+    block_end = source.index("\ndef compile_program_task(", block_start)
+    exec(source[block_start:block_end], ns)
+    bind = ns["_bind_fitq_abi_geometry"]
+
+    p = FakeProgram(geometry={"codebook": "fitq_q4k6", "bits": 6})
+    bound = bind(p, "dense_trellis_k6", {"fitq_abi": 1})
+    assert bound.geometry == {"codebook": "fitq_q4k6", "bits": 6, "fitq_abi": 1}
+    assert "fitq_abi" not in p.geometry  # original frozen dataclass untouched
+
+    unchanged = bind(p, "dense_trellis_k6", {})
+    assert unchanged is p
+    other_family = bind(p, "qwen4", {"fitq_abi": 1})
+    assert other_family is p
+

@@ -1074,6 +1074,8 @@ def generate(entry, arm_name, arm, state, key_file, overrides, probes, expected_
         job['client'] = argv
     # Re-checked at grant: smoke runs prelaunch once it holds this card's locks.
     entry['prelaunch'] = dict(argv=hook + ['--preflight-job', str(dest / 'job.json')], timeout_s=300, required=True)
+    if entry.get('family') == 'glm5_flash':
+        job['coordinator_host'] = socket.gethostname()
     save(dest / 'job.json', {**job, 'probes': sorted(probes)})
     save(dest / 'matrix.json', dict(build='wip-cards', profile=entry.get('profile', 'smoke'), entries=[entry]))
     return job
@@ -3626,10 +3628,14 @@ def summarize_job(job, exit_code):
                                  f"{point.get('level_repeats') or 1} repeat(s) (build the smoke binary from a checkout with --level-repeats)",
                                  'measurement')
     if job['entry'].get('family') == 'glm5_flash':
-        log = dest / 'smoke' / 'logs' / (job['entry']['name'] + '.coordinator.log')
-        timing = prefill_timing.correlate(report, sweep, log)
-        if timing:
-            row['prefill_timing'] = timing
+        try:
+            log = dest / 'smoke' / 'logs' / (job['entry']['name'] + '.coordinator.log')
+            timing = prefill_timing.correlate(report, sweep, log, coordinator_host=job.get('coordinator_host'))
+            if timing:
+                row['prefill_timing'] = timing
+        except Exception as exc:
+            # Optional diagnostics must never change the card verdict or leak raw log data.
+            row['prefill_timing_error'] = type(exc).__name__
     # context_load's timed points join the sweep's bands in one per-band table.
     row['graph_bands'] = [*row.get('graph_bands', []), *row.pop('context_graph_bands', [])]
     # Same-server passes: every pass's snapshot, and every pass's bands in the

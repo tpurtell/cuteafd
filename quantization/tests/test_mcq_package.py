@@ -351,18 +351,11 @@ class Decode(tiny.Codebook):
         return torch.from_numpy(tiles.transpose(1, 0, 2).reshape(16, 128).astype(np.float16))
 
 
-def planar(words, code):
-    """MC-interleaved fq4 / fq6 tile words (SparkInfer's golden fixtures) -> the planar FITQ 2.0 tile: the inverse of
-    ``fitq2_verify.mc_words``. Words only move."""
-    groups = words.reshape(len(words), 16, {"fq4": 2, "fq6": 3}[code])
-    return np.concatenate([groups[:, :, 0], groups[:, :, 1:].reshape(len(words), -1)], axis=1)
-
-
 @pytest.mark.parametrize("bits,code", [(4, "fq4"), (6, "fq6")])
 def test_fitq_golden_tiles_decode_alike_in_the_fork_the_tool_and_the_engine_oracle(bits, code):
-    """The quantizer's golden fq4 and fq6 tiles (SparkInfer's fixtures, stored in MC word order) moved to the planar 2.0
-    tile: the pinned fork's decode, the tool's 2.0 reference and the engine oracle's code values agree bit for bit, each
-    value at input ``p & 15`` and output ``p >> 4`` of its tile."""
+    """The quantizer's golden fq4 and fq6 tiles (SparkInfer's planar FITQ 2.0 fixture): the pinned fork's decode,
+    the tool's 2.0 reference and the engine oracle's code values agree bit for bit, each value at input ``p & 15``
+    and output ``p >> 4`` of its tile."""
     import base64
     from mcq import fitq_reference
     codebook = encode.fork.codebook("fitq")
@@ -370,19 +363,11 @@ def test_fitq_golden_tiles_decode_alike_in_the_fork_the_tool_and_the_engine_orac
     assert type(reference).__name__ == "FitqReference" and reference.dtype == "float32"
     count, _, centre, unit, _ = fitq_reference.V2_CODES[code]
     data = verify.REPOSITORY / "third_party/sparkinfer/tests/_reference/data"
-    if bits == 4:
-        golden = json.loads((data / "mc_fitq_golden_decode.json").read_text())["decode"]["fitq_t4"]
-        mc = np.frombuffer(base64.b64decode(golden["tile_int16_b64"]), "<u4").reshape(1, count)
-        first = golden["fitq_words_hex"]
-    else:
-        golden = json.loads((data / "mc_fitq_q4k6_golden_decode.json").read_text())["decode"]
-        mc = np.frombuffer(base64.b64decode(golden["trellis_i16_b64"]), "<u4").reshape(-1, count)
-        first = golden["fitq_words_tile0_hex"]
-    tiles = planar(mc, code)
-    assert tiles[0].tolist() == [int(word, 16) for word in first]       # the fixture's own FITQ stream words
-    codes = reference.oracle.decode_codes(mc.tobytes(), codebook.code(bits)).numpy()   # stream order
-    if bits == 4:
-        assert np.array_equal(codes[0], np.frombuffer(base64.b64decode(golden["q_u8_b64"]), np.uint8))
+    golden = json.loads((data / "fitq2_golden_decode.json").read_text())["codes"][code]
+    tiles = np.frombuffer(base64.b64decode(golden["streams_u32_b64"]), "<u4").reshape(-1, count)
+    codes = reference.oracle.decode_codes(tiles.tobytes(), code).numpy()
+    expected_q = np.frombuffer(base64.b64decode(golden["q_u8_b64"]), np.uint8).reshape(codes.shape)
+    assert np.array_equal(codes, expected_q)
     placed = ((codes.astype(np.float32) - np.float32(centre)) * fitq_reference.f32(unit)).reshape(-1, 16, 16)
     placed = placed.transpose(0, 2, 1)                                   # [tile, input, output]
     padded = -len(tiles) % 8

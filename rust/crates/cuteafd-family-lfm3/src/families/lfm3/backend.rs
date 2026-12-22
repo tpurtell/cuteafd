@@ -897,10 +897,15 @@ impl<'a> Backend<'a> for Runtime<'a> {
 /// sequence; graph prewarm keys single-segment (stride-zero) tables on it.
 pub const VERIFY_ROWS_PER_SEQUENCE: usize = 1;
 
-/// The padded ladder `[1, 4, 16, 64]` an unbucketed (`auto`/`off`) graphed decode
-/// step pads to; `on` pads to the zero-waste ladder instead (`live_rows::step_rows`).
+/// Keep the padded ladder through 64. Above it the shared padded helper
+/// returns exact widths, multiplying prewarm keys by every stride and TP2
+/// parity. Use the admitted M128 head extent as the final padded rung.
 pub fn bucket_rows(rows: usize, decode_rows: usize) -> usize {
-    crate::shared::decode_graph::row_bucket(rows).min(decode_rows)
+    if (65..=128).contains(&rows) {
+        128.min(decode_rows)
+    } else {
+        crate::shared::decode_graph::row_bucket(rows).min(decode_rows)
+    }
 }
 
 #[cfg(test)]
@@ -1061,6 +1066,12 @@ mod tests {
             assert_eq!(bucket_rows(rows, 64), expected, "rows={rows}");
         }
         assert_eq!(bucket_rows(17, 32), 32);
+        for budget in 65..=128 {
+            for rows in 1..=budget {
+                let expected = if rows <= 64 { bucket_rows(rows, 64) } else { budget };
+                assert_eq!(bucket_rows(rows, budget), expected, "rows={rows} budget={budget}");
+            }
+        }
     }
 
     #[test]

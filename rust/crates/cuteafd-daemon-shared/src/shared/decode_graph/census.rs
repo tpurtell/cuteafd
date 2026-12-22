@@ -29,9 +29,12 @@ pub fn startup_step<T>(library: &cuteafd_ffi::NativeLibrary, site: &'static str,
     result
 }
 
-pub(super) fn startup_upload(library: &cuteafd_ffi::NativeLibrary, exec: *mut std::ffi::c_void) {
+/// Pre-exec samples have no handle. In the ordered engine-thread log, each
+/// before_capture closes the previous group even if recorded or uploaded
+/// is missing. Pair a recorded source with an upload only within its group.
+pub(super) fn startup_phase(library: &cuteafd_ffi::NativeLibrary, phase: &'static str, exec: *mut std::ffi::c_void) {
     if let Some((site, devices)) = STARTUP_STEP.get() {
-        super::device::startup_sample(library, site, devices, "uploaded", exec);
+        super::device::startup_sample(library, site, devices, phase, exec);
     }
 }
 
