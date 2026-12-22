@@ -704,6 +704,10 @@ fn compact_head_spans(rows: usize, head_rows: usize) -> Result<impl Iterator<Ite
 }
 
 #[cfg(test)]
+#[path = "fitq2_int8_decode_qualification.rs"]
+mod fitq2_int8_decode_qualification;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn mtp_feedback_spans_preserve_stream_order_and_phase_capacity() -> anyhow::Result<()> {
