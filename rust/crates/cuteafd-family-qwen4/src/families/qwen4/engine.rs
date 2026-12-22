@@ -3136,6 +3136,11 @@ impl<'a> Qwen4Engine<'a> {
                 failures.push(format!("owner {}: {error:#}", bank.device.id));
             }
         }
+        if let Some(Experts::Hybrid(HybridExperts { local: Some(LocalRouted::Heads(split)), .. })) = &self.experts {
+            if let Err(error) = split.exchange.drain_copy_streams() {
+                failures.push(format!("head split copy streams: {error:#}"));
+            }
+        }
         ensure!(failures.is_empty(), "{}", failures.join("; ")); Ok(())
     }
 

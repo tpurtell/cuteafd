@@ -85,9 +85,23 @@ struct peer_model_op {
     const uint32_t *aborted;
     int kind, done;
 };
-#define PEER_MODEL_OPS 16384
+#define PEER_MODEL_OPS 65536
 static struct peer_model_op peer_model_ops[PEER_MODEL_OPS];
 static size_t peer_model_count;
+struct stream_event_op {
+    void *stream;
+    void *handle;
+    int is_wait;
+};
+#define STREAM_EVENT_OPS 65536
+static struct stream_event_op stream_event_ops[STREAM_EVENT_OPS];
+static size_t stream_event_count;
+int fixture_stream_event(size_t at, void **stream, void **handle, int *is_wait) {
+    if (at >= stream_event_count) return 1;
+    const struct stream_event_op *op = &stream_event_ops[at];
+    *stream = op->stream; *handle = op->handle; *is_wait = op->is_wait;
+    return 0;
+}
 void fixture_peer_model(void) { peer_model = 1; immediate_copies = 1; }
 void fixture_peer_model_fault(void *stream) {
     peer_model_fault_stream = stream;
@@ -1185,7 +1199,11 @@ int cuteafd_cuda_event_create(void **out) {
 }
 
 int cuteafd_cuda_stream_wait_event(void *stream, void *handle) {
-    (void)stream; (void)handle;
+    pthread_mutex_lock(&upload_mutex);
+    if (stream_event_count < STREAM_EVENT_OPS) {
+        stream_event_ops[stream_event_count++] = (struct stream_event_op){ stream, handle, 1 };
+    }
+    pthread_mutex_unlock(&upload_mutex);
     event('W');
     return 0;
 }
@@ -1429,6 +1447,9 @@ int cuteafd_cuda_event_record(void *handle, void *stream) {
         else pending_uploads[retained++] = pending_uploads[i];
     }
     pending_count = retained;
+    if (stream_event_count < STREAM_EVENT_OPS) {
+        stream_event_ops[stream_event_count++] = (struct stream_event_op){ stream, handle, 0 };
+    }
     pthread_mutex_unlock(&upload_mutex);
     event('R');
     return 0;

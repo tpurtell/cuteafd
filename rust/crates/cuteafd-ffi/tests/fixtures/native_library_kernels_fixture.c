@@ -40,7 +40,7 @@ static uint8_t program_loaded[FIXTURE_PROGRAM_CAPACITY];
 static int program_load_fail_status[FIXTURE_PROGRAM_CAPACITY];
 static int program_load_fail_device[FIXTURE_PROGRAM_CAPACITY];
 
-enum { FIXTURE_LAUNCH_CAPACITY = 256, FIXTURE_LAUNCH_MAX_PTRS = 24, FIXTURE_LAUNCH_MAX_SCALARS = 8 };
+enum { FIXTURE_LAUNCH_CAPACITY = 2048, FIXTURE_LAUNCH_MAX_PTRS = 24, FIXTURE_LAUNCH_MAX_SCALARS = 8 };
 struct fixture_launch_record {
     uint32_t index;
     uint32_t nptrs;

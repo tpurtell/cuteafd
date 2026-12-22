@@ -31,6 +31,11 @@ pub struct RecordedProgramLaunch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerOperation { pub stream: usize, pub dst: usize, pub src: usize, pub bytes: usize, pub flag: usize }
 
+/// One recorded CUDA event operation: an `event_record` (`R`, `is_wait == false`) or a `stream_wait_event`
+/// (`W`, `is_wait == true`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamEventOp { pub stream: usize, pub event: usize, pub is_wait: bool }
+
 impl Fixture {
     pub fn directory(&self) -> &std::path::Path {
         self.module.parent().expect("fixture module has a directory")
@@ -498,6 +503,19 @@ impl Fixture {
             let (mut stream, mut dst, mut src, mut bytes, mut flag) = (std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), 0, std::ptr::null());
             if unsafe { fetch(operations.len(), &mut stream, &mut dst, &mut src, &mut bytes, &mut flag) } != 0 { return Ok(operations); }
             operations.push(PeerOperation { stream: stream as usize, dst: dst as usize, src: src as usize, bytes, flag: flag as usize });
+        }
+    }
+
+    /// Every CUDA event record (`R`) and stream-wait-event (`W`) queued so far, in order.
+    pub fn stream_events(&self, library: &NativeLibrary) -> Result<Vec<StreamEventOp>> {
+        type Fetch = unsafe extern "C" fn(usize, *mut *mut c_void, *mut *mut c_void, *mut i32) -> i32;
+        // SAFETY: the fixture's export has this signature and writes the three outputs when it returns 0.
+        let fetch = unsafe { library.lib.get::<Fetch>(b"fixture_stream_event")? };
+        let mut ops = Vec::new();
+        loop {
+            let (mut stream, mut event, mut is_wait) = (std::ptr::null_mut(), std::ptr::null_mut(), 0);
+            if unsafe { fetch(ops.len(), &mut stream, &mut event, &mut is_wait) } != 0 { return Ok(ops); }
+            ops.push(StreamEventOp { stream: stream as usize, event: event as usize, is_wait: is_wait != 0 });
         }
     }
 

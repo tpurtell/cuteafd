@@ -849,21 +849,47 @@ impl<'a> Pair<'a> {
         rows: usize,
         stream: *mut c_void,
     ) -> Result<()> {
+        // SAFETY: forwarded caller contract for whole-step combine.
+        unsafe { self.combine_output_range(backend, shared, out, 0..rows, stream) }
+    }
+
+    unsafe fn combine_output_range(
+        &self,
+        backend: &dyn RtxExpertLayer,
+        shared: SharedHalf,
+        out: *mut c_void,
+        range: std::ops::Range<usize>,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let rows = range.end.saturating_sub(range.start);
+        ensure!(range.start < range.end && range.end <= self.max_rows, "empty TP2 combine output");
         let count = rows
             .checked_mul(self.hidden)
             .context("TP2 combine element count overflow")?;
+        let elem_off = range.start
+            .checked_mul(self.hidden)
+            .context("TP2 combine element offset overflow")?;
         ensure!(count > 0, "empty TP2 combine output");
+        let out_off = elem_off
+            .checked_mul(self.combine.exchange.element_bytes())
+            .context("TP2 combine output offset overflow")?;
+        let out_slice = if out.is_null() { std::ptr::null_mut() } else { out.wrapping_byte_add(out_off) };
         // SAFETY: backend output and caller's shared/output buffers are disjoint and stream-ordered.
         unsafe {
             match (backend.partial(), shared) {
-                (PartialDtype::F32, SharedHalf::Bf16(shared)) => self.combine.partial(
-                    backend.output().cast(),
-                    shared,
-                    out,
-                    rows,
-                    self.hidden,
-                    stream,
-                ),
+                (PartialDtype::F32, SharedHalf::Bf16(shared)) => {
+                    let routed = backend.output();
+                    let routed_slice = if routed.is_null() { std::ptr::null() } else { routed.cast::<f32>().add(elem_off) };
+                    let shared_slice = if shared.is_null() { std::ptr::null() } else { shared.add(elem_off) };
+                    self.combine.partial(
+                        routed_slice,
+                        shared_slice,
+                        out_slice,
+                        rows,
+                        self.hidden,
+                        stream,
+                    )
+                }
                 (PartialDtype::Bf16, SharedHalf::Bf16(shared)) if shared.is_null() => {
                     ensure!(
                         self.combine.exchange == ExchangeDtype::Bf16,
@@ -874,18 +900,21 @@ impl<'a> Pair<'a> {
                         .context("TP2 combine byte count overflow")?;
                     let routed = backend.output();
                     ensure!(
-                        !routed.is_null() && !out.is_null(),
+                        !routed.is_null() && !out_slice.is_null(),
                         "TP2 BF16 combine buffer is null"
                     );
+                    let byte_off = elem_off
+                        .checked_mul(2)
+                        .context("TP2 combine byte offset overflow")?;
                     let device_id = backend.device();
                     let dst = CuteafdDeviceBuffer {
-                        ptr: out,
+                        ptr: out_slice,
                         bytes,
                         device_id,
                         flags: 0,
                     };
                     let src = CuteafdDeviceBuffer {
-                        ptr: routed,
+                        ptr: routed.wrapping_byte_add(byte_off),
                         bytes,
                         device_id,
                         flags: 0,
@@ -903,16 +932,53 @@ impl<'a> Pair<'a> {
                         self.combine.exchange == ExchangeDtype::Bf16,
                         "BF16 routed partials require BF16 exchange"
                     );
-                    self.peer_add_bf16(backend.output(), shared.cast(), out, count, stream)
+                    let byte_off = elem_off
+                        .checked_mul(2)
+                        .context("TP2 combine byte offset overflow")?;
+                    self.peer_add_bf16(
+                        backend.output().wrapping_byte_add(byte_off),
+                        shared.add(elem_off).cast(),
+                        out_slice,
+                        count,
+                        stream,
+                    )
                 }
                 (PartialDtype::F32, SharedHalf::F32 { half, sum }) => {
+                    let f32_off = elem_off
+                        .checked_mul(4)
+                        .context("TP2 FP32 combine offset overflow")?;
+                    let f32_bytes = count
+                        .checked_mul(4)
+                        .context("TP2 FP32 combine byte count overflow")?;
+                    ensure!(
+                        f32_off.checked_add(f32_bytes).is_some_and(|end| end <= half.bytes),
+                        "TP2 FP32 shared half slice exceeds buffer"
+                    );
                     let routed = CuteafdDeviceBuffer {
-                        ptr: backend.output(),
-                        bytes: rows * self.hidden * 4,
+                        ptr: backend.output().wrapping_byte_add(f32_off),
+                        bytes: f32_bytes,
                         device_id: backend.device(),
                         flags: 0,
                     };
-                    self.combine.partial_f32(&self.add, routed, half, sum, out, rows, self.hidden, stream)
+                    let half_slice = CuteafdDeviceBuffer {
+                        ptr: half.ptr.wrapping_byte_add(f32_off),
+                        bytes: f32_bytes,
+                        ..half
+                    };
+                    let sum_slice = if self.combine.exchange == ExchangeDtype::Bf16 {
+                        ensure!(
+                            f32_off.checked_add(f32_bytes).is_some_and(|end| end <= sum.bytes),
+                            "TP2 FP32 combine scratch slice exceeds buffer"
+                        );
+                        CuteafdDeviceBuffer {
+                            ptr: sum.ptr.wrapping_byte_add(f32_off),
+                            bytes: f32_bytes,
+                            ..sum
+                        }
+                    } else {
+                        sum
+                    };
+                    self.combine.partial_f32(&self.add, routed, half_slice, sum_slice, out_slice, rows, self.hidden, stream)
                 }
                 (PartialDtype::Bf16, SharedHalf::F32 { .. }) => {
                     anyhow::bail!("an FP32 shared half needs FP32 routed partials")
@@ -965,7 +1031,43 @@ impl<'a> Pair<'a> {
     ) -> Result<()> {
         let broadcast = (self.source.get() == RouteSource::Broadcast).then_some(Broadcast { source: 0, wire: false });
         // SAFETY: forwarded unchanged; the caller upholds this function's contract.
-        unsafe { self.enqueue_with(rank, layer, lane, rows, input, routes, scratch, shared, out, broadcast, abort) }
+        unsafe { self.enqueue_with(rank, layer, lane, rows, input, routes, scratch, shared, out, broadcast, None, abort) }
+    }
+
+    /// Like [`Self::enqueue`], but runs the elementwise combine in row blocks (`blocks`,
+    /// partitioning `0..rows`) and invokes `on_block(block_index, range)` right after each
+    /// block's combine is queued on `rank`'s stream so a copy stream can push each completed
+    /// block while the remaining blocks combine (#955). The routed backend still executes once
+    /// over all `rows` so expert weights are never re-read.
+    /// # Safety
+    /// As [`Self::enqueue`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn enqueue_blocked(
+        &self,
+        rank: usize,
+        layer: usize,
+        lane: usize,
+        rows: usize,
+        input: ExpertInput,
+        routes: Routes,
+        scratch: CuteafdDeviceBuffer,
+        shared: SharedHalf,
+        out: *mut c_void,
+        blocks: &[std::ops::Range<usize>],
+        on_block: &mut dyn FnMut(usize, std::ops::Range<usize>) -> Result<()>,
+        abort: &mut dyn FnMut(),
+    ) -> Result<()> {
+        ensure!(
+            !blocks.is_empty()
+                && blocks[0].start == 0
+                && blocks.iter().all(|r| r.start < r.end)
+                && blocks.windows(2).all(|w| w[0].end == w[1].start)
+                && blocks.last().is_some_and(|r| r.end == rows),
+            "TP2 blocked combine ranges must contiguously partition 0..{rows}, got {blocks:?}"
+        );
+        let broadcast = (self.source.get() == RouteSource::Broadcast).then_some(Broadcast { source: 0, wire: false });
+        // SAFETY: forwarded unchanged; the caller upholds this function's contract.
+        unsafe { self.enqueue_with(rank, layer, lane, rows, input, routes, scratch, shared, out, broadcast, Some((blocks, on_block)), abort) }
     }
 
     /// As [`Self::enqueue`], for a layer whose router, routes and input rows
@@ -995,7 +1097,7 @@ impl<'a> Pair<'a> {
         ensure!(source < 2 && self.wire_row_bytes > 0, "source broadcast needs a wire-capable pair");
         // SAFETY: forwarded unchanged; the caller upholds this function's contract.
         unsafe { self.enqueue_with(rank, layer, lane, rows, input, routes, scratch, shared, out,
-            Some(Broadcast { source, wire: true }), abort) }
+            Some(Broadcast { source, wire: true }), None, abort) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1011,6 +1113,7 @@ impl<'a> Pair<'a> {
         shared: SharedHalf,
         out: *mut c_void,
         broadcast: Option<Broadcast>,
+        blocked: Option<(&[std::ops::Range<usize>], &mut dyn FnMut(usize, std::ops::Range<usize>) -> Result<()>)>,
         abort: &mut dyn FnMut(),
     ) -> Result<()> {
         // Refused before queuing anything: no wait or push exists to abort.
@@ -1141,7 +1244,15 @@ impl<'a> Pair<'a> {
             // SAFETY: caller owns stream-ordered input/routes/shared/payload; combine consumes scratch now.
             unsafe {
                 backend.enqueue(layer, rows, input, routes, stream, &mut abort_once)?;
-                self.combine_output(&**backend, shared, out, rows, stream)?;
+                match blocked {
+                    None => self.combine_output(&**backend, shared, out, rows, stream)?,
+                    Some((blocks, on_block)) => {
+                        for (index, range) in blocks.iter().enumerate() {
+                            self.combine_output_range(&**backend, shared, out, range.clone(), stream)?;
+                            on_block(index, range.clone())?;
+                        }
+                    }
+                }
             }
             if let Some(Broadcast { source, .. }) = broadcast {
                 let at = 2 * lane + layer % 2;
@@ -3452,6 +3563,99 @@ mod tests {
             }
             .unwrap_err();
             assert!(err_both_null.to_string().contains("buffer is null"), "{err_both_null:#}");
+            Ok(())
+        }
+
+        #[test]
+        fn enqueue_blocked_matches_unsplit_combine_bitwise_and_rejects_bad_ranges() -> Result<()> {
+            use crate::shared::memory::device::{Allocation, Device, Stream};
+            let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+            let library = fixture.load()?;
+            fixture.configure_device_flags(&library, 0)?;
+            fixture.peer_ordering_model(&library)?;
+            const ROWS: usize = 13;
+            const HIDDEN: usize = 8;
+            const TOPK: usize = 2;
+            let backend_calls = [std::rc::Rc::new(std::cell::Cell::new(0usize)), std::rc::Rc::new(std::cell::Cell::new(0usize))];
+            struct F32Backend<'a> { rank: u8, out: Allocation<'a>, calls: std::rc::Rc<std::cell::Cell<usize>> }
+            impl RtxExpertLayer for F32Backend<'_> {
+                fn shard(&self) -> RtxShard { RtxShard::Tp2 { rank: self.rank } }
+                fn partial(&self) -> PartialDtype { PartialDtype::F32 }
+                fn uses_fp8_input(&self) -> bool { false }
+                fn layers(&self) -> &[usize] { &[0] }
+                fn device(&self) -> i32 { self.out.device.id }
+                fn workspace_bytes(&self) -> usize { self.out.buffer.bytes }
+                fn output(&self) -> *mut c_void { self.out.buffer.ptr }
+                unsafe fn enqueue(&mut self, _: usize, _: usize, _: ExpertInput, _: Routes,
+                    _: *mut c_void, _: &mut dyn FnMut()) -> Result<()> {
+                    self.calls.set(self.calls.get() + 1);
+                    Ok(())
+                }
+            }
+            let devices = [0, 1].map(|id| Device { library: &library, id });
+            let streams = [Stream::new(devices[0])?, Stream::new(devices[1])?];
+            let ranks = [0, 1].map(|r| RankDevice { device: devices[r].id, stream: streams[r].raw });
+            let routed_vals: Vec<f32> = (0..ROWS * HIDDEN).map(|i| ((i as f32) * 0.137 - 4.25).sin() * 3.0).collect();
+            let shared_vals: Vec<f32> = (0..ROWS * HIDDEN).map(|i| ((i as f32) * 0.091 + 1.5).cos() * 1.5).collect();
+            let routed_bytes: Vec<u8> = routed_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let shared_bytes: Vec<u8> = shared_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+            for exchange in [ExchangeDtype::Bf16, ExchangeDtype::F32] {
+                backend_calls[0].set(0);
+                backend_calls[1].set(0);
+                let backends: [Box<dyn RtxExpertLayer>; 2] = [0u8, 1].map(|rank| {
+                    let out = Allocation::new(devices[rank as usize], ROWS * HIDDEN * 4, crate::shared::memory::TEST).unwrap();
+                    devices[rank as usize].run(|| library.copy_h2d(out.buffer, &routed_bytes)).unwrap();
+                    Box::new(F32Backend { rank, out, calls: backend_calls[rank as usize].clone() }) as Box<dyn RtxExpertLayer>
+                });
+                let mut pair = devices[0].run(|| Pair::new(&library, ranks, backends, HIDDEN, TOPK, ROWS, ROWS, 1, exchange))?;
+                pair.sum_on_host();
+                let alloc = |bytes| Allocation::new(devices[0], bytes, crate::shared::memory::TEST);
+                let (input, ids, weights, scratch) = (alloc(ROWS * HIDDEN * 2)?, alloc(ROWS * TOPK * 4)?, alloc(ROWS * TOPK * 4)?, alloc(256)?);
+                let (shared, sum, whole_out, blocked_out) = (alloc(ROWS * HIDDEN * 4)?, alloc(ROWS * HIDDEN * 4)?,
+                    alloc(ROWS * HIDDEN * 4)?, alloc(ROWS * HIDDEN * 4)?);
+                devices[0].run(|| library.copy_h2d(shared.buffer, &shared_bytes))?;
+                let routes = Routes { ids: ids.buffer.ptr, weights: weights.buffer.ptr };
+                let half = SharedHalf::F32 { half: shared.buffer, sum: sum.buffer };
+                for r in 0..2 {
+                    let s = Allocation::new(devices[r], ROWS * HIDDEN * 4, crate::shared::memory::TEST)?;
+                    let sm = Allocation::new(devices[r], ROWS * HIDDEN * 4, crate::shared::memory::TEST)?;
+                    let o = Allocation::new(devices[r], ROWS * HIDDEN * 4, crate::shared::memory::TEST)?;
+                    // SAFETY: initialized fixture buffers on drained streams.
+                    unsafe { pair.prime(r, ExpertInput::Bf16(input.buffer.ptr), routes, ROWS, SharedHalf::F32 { half: s.buffer, sum: sm.buffer }, o.buffer.ptr)?; }
+                }
+
+                // SAFETY: initialized fixture buffers on rank 0's stream.
+                unsafe {
+                    pair.enqueue(0, 0, 0, ROWS, ExpertInput::Bf16(input.buffer.ptr), routes, scratch.buffer, half, whole_out.buffer.ptr, &mut || {})?;
+                }
+                let before_blocked = backend_calls[0].get();
+                let mut seen = Vec::new();
+                let blocks = [0..4, 4..9, 9..ROWS];
+                // SAFETY: initialized fixture buffers on rank 0's stream.
+                unsafe {
+                    pair.enqueue_blocked(0, 0, 0, ROWS, ExpertInput::Bf16(input.buffer.ptr), routes, scratch.buffer, half, blocked_out.buffer.ptr,
+                        &blocks, &mut |idx, range| { seen.push((idx, range)); Ok(()) }, &mut || {})?;
+                }
+                assert_eq!(backend_calls[0].get(), before_blocked + 1, "routed backend must execute exactly once for all rows");
+                assert_eq!(seen, vec![(0, 0..4), (1, 4..9), (2, 9..ROWS)]);
+                let payload_bytes = pair.combine.payload_bytes(ROWS, HIDDEN);
+                let (mut a, mut b) = (vec![0u8; payload_bytes], vec![0u8; payload_bytes]);
+                devices[0].run(|| {
+                    library.copy_d2h_quiescent(&mut a, CuteafdDeviceBuffer { bytes: payload_bytes, ..whole_out.buffer })?;
+                    library.copy_d2h_quiescent(&mut b, CuteafdDeviceBuffer { bytes: payload_bytes, ..blocked_out.buffer })
+                })?;
+                assert_eq!(a, b, "blocked combine must match whole combine bit-for-bit for {exchange:?}");
+
+                // Invalid block partitions are rejected before touching anything.
+                for bad in [&[][..], &[0..5][..], &[1..ROWS][..], &[0..4, 5..ROWS][..], &[0..4, 4..4, 4..ROWS][..], &[0..ROWS + 1][..]] {
+                    let res = unsafe {
+                        pair.enqueue_blocked(0, 0, 0, ROWS, ExpertInput::Bf16(input.buffer.ptr), routes, scratch.buffer, half,
+                            blocked_out.buffer.ptr, bad, &mut |_, _| Ok(()), &mut || {})
+                    };
+                    assert!(res.is_err(), "accepted invalid block partition {bad:?}");
+                }
+            }
             Ok(())
         }
     }
