@@ -606,9 +606,9 @@ pub fn minimax_golden_report(score: Fidelity, provenance: serde_json::Value) -> 
 /// state's storage) and target-head (the target LM head's GEMM) change numerics only.
 /// CUTEAFD_SPARK_PREFILL_REPLY_FORMAT selects the Spark expert reply's wire encoding.
 /// `fp8-prefill` changes activation precision over already-resident FP8 weights;
-/// `exl3-prefill` the FITQ dense core's prefill activations (A8 or exact A16).
+/// `exl3-prefill` the FITQ dense core's prefill activations (A8 or exact A16), `exl3-decode` its decode activations.
 const PRECISION_SETTINGS: &[&str] = &["CUTEAFD_V41_FP8_HEAD", "fp8-head", "kda-fp8", "fp8-prefill", "CUTEAFD_FP8_PREFILL",
-    "exl3-prefill", "CUTEAFD_EXL3_PREFILL",
+    "exl3-prefill", "CUTEAFD_EXL3_PREFILL", "exl3-decode", "CUTEAFD_EXL3_DECODE",
     "fp8-decode", "fp8-prefill-w8a8", "fp8-scales", "fp8-o-proj", "mtp-fp8-head", "mla-kv-cache", "gqa-kv-cache", "swa-kv-cache", "kv-format", "expert-input", "kda-state", "target-head",
     "ergo-expert-input", "CUTEAFD_ERGO_EXPERT_INPUT",
     "CUTEAFD_SPARK_PREFILL_REPLY_FORMAT", "CUTEAFD_SPARK_DECODE_REPLY_FORMAT",
@@ -655,11 +655,11 @@ fn peer_hosts(value: &serde_json::Value) -> serde_json::Value {
 }
 
 /// Precision settings that change how much device memory is left: a compact core view is smaller,
-/// and FITQ INT8 prefill needs other scratch than A16. The KV pool the server sizes from the rest
+/// and FITQ INT8 prefill or decode needs other scratch than A16. The KV pool the server sizes from the rest
 /// differs too, so `CAPACITY_SETTINGS` may change beside one of these, and only then. On its own
 /// (or beside a KV format change) a pool change refuses.
 const CAPACITY_CHANGING_SETTINGS: &[&str] = &["core-view", "core-view-fingerprint", "CUTEAFD_CORE_VIEW",
-    "exl3-prefill", "CUTEAFD_EXL3_PREFILL"];
+    "exl3-prefill", "CUTEAFD_EXL3_PREFILL", "exl3-decode", "CUTEAFD_EXL3_DECODE"];
 const CAPACITY_SETTINGS: &[&str] = &["pool-tokens"];
 
 /// The values a run's server recorded for `name` (normally one; duplicates are checked later).
@@ -1976,6 +1976,26 @@ mod tests {
             set(&mut bad, index, serde_json::json!(value));
             let error = compare(&bad, &b, 0.005, 0.005, 100, 1).unwrap_err().to_string();
             assert!(error.contains("different nonprecision server settings"), "{index}: {error}");
+        }
+    }
+
+    /// The INT8 against 16-bit decode pair of one build (#1057): each arm sizes its own pool.
+    #[test]
+    fn pairing_accepts_a_fitq_decode_change_with_its_pool() {
+        let mut b = run(3, 8);
+        b.settings = serde_json::json!({"model": "checkpoint", "settings": [
+            {"name": "exl3-decode", "value": "exact", "source": "env"},
+            {"name": "CUTEAFD_EXL3_DECODE", "value": "exact", "source": "env"},
+            {"name": "pool-tokens", "value": "6941952", "source": "resolved"},
+            {"name": "prefill-rows", "value": "4096", "source": "cli"}]});
+        let with = |changes: &[(usize, &str)]| {
+            let mut a = b.clone();
+            for (index, value) in changes { a.settings["settings"][*index]["value"] = serde_json::json!(value); }
+            a
+        };
+        assert!(compare(&with(&[(0, "int8"), (1, "int8"), (2, "6941000")]), &b, 0.005, 0.005, 100, 1).unwrap().pass);
+        for only in [&[(2, "6941000")][..], &[(0, "int8"), (1, "int8"), (3, "2752")]] {
+            assert!(compare(&with(only), &b, 0.005, 0.005, 100, 1).is_err(), "{only:?}");
         }
     }
 

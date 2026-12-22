@@ -183,14 +183,26 @@ export CUTEAFD_FP8_PREFILL="$fp8_prefill"
 # prefill units above 128 rows on the package's A8 exports. int8 asks for it, also for V4.1's MUL1 experts, and
 # refuses a package without those exports; exact prefills at 16 bits. part:mode items (parts core, rtx, sparks)
 # ask for the dense core and the routed experts apart, e.g. core:int8,rtx:exact; the engine checks them. The
-# coordinator's plan seals the mode into the Spark workers' selection. Decode stays exact.
+# coordinator's plan seals the mode into the Spark workers' selection.
 fitq_prefill="$(get EXL3_PREFILL auto)"
 exl3_prefill_part='(core|rtx|sparks):(auto|int8|exact)'
 [[ "$fitq_prefill" =~ ^(auto|int8|exact)$ || "$fitq_prefill" =~ ^$exl3_prefill_part(,$exl3_prefill_part)*$ ]] ||
   release_die "EXL3_PREFILL must be auto, int8 or exact, or part:mode items separated by commas (parts core, rtx and sparks; modes auto, int8 and exact)"
 # The plan gets the same value, so that it refuses and prices what the server will run. auto is its default too.
-exl3_prefill_plan_args=()
-[[ "$fitq_prefill" == auto ]] || exl3_prefill_plan_args=(--exl3-prefill "$fitq_prefill")
+exl3_plan_args=()
+[[ "$fitq_prefill" == auto ]] || exl3_plan_args=(--exl3-prefill "$fitq_prefill")
+# EXL3_DECODE: exact (default) decodes at 16 bits; int8 runs decode and verify steps on INT8 activations, or
+# part:mode items as above. Only Qwen4 MoE's FITQ 2.0 checkpoints on RTX cards have it, from a package exported with
+# the INT8 decode programs; the plan refuses everything else.
+fitq_decode="$(get EXL3_DECODE exact)"
+exl3_decode_part='(core|rtx|sparks):(int8|exact)'
+[[ "$fitq_decode" =~ ^(int8|exact)$ || "$fitq_decode" =~ ^$exl3_decode_part(,$exl3_decode_part)*$ ]] ||
+  release_die "EXL3_DECODE must be exact or int8, or part:mode items separated by commas (parts core, rtx and sparks; modes exact and int8)"
+exl3_request=("EXL3_PREFILL=$fitq_prefill")
+if [[ "$fitq_decode" != exact ]]; then
+  exl3_plan_args+=(--exl3-decode "$fitq_decode")
+  exl3_request+=("EXL3_DECODE=$fitq_decode")
+fi
 # Refused before anything starts: a release never serves pages from a checkout.
 case "$(get CONSOLE_ASSETS off)" in
   on) [[ -n "$wip_slot" ]] || release_die "CONSOLE_ASSETS=on serves pages from a checkout and needs --wip SLOT; release images serve their compiled-in pages" ;;
@@ -358,6 +370,9 @@ shared_env_args=(-e "HF_HOME=$container_hf_home" -e "CUTEAFD_SPARK_INTAKE=$intak
   -e "CUTEAFD_ATTENTION_PLACEMENT=$attention_placement" -e "CUTEAFD_FP8_PREFILL=$fp8_prefill"
   -e "CUTEAFD_EXL3_PREFILL=$fitq_prefill"
   -e "CUTEAFD_SPARK_ADMISSION_TIMEOUT_SECONDS=${CUTEAFD_RELEASE_READY_TIMEOUT_SECONDS:-900}")
+if [[ $fitq_decode != exact ]]; then
+  shared_env_args+=(-e "CUTEAFD_EXL3_DECODE=$fitq_decode")
+fi
 if [[ -n $spark_prefill_reply_format ]]; then
   shared_env_args+=(-e "CUTEAFD_SPARK_PREFILL_REPLY_FORMAT=$spark_prefill_reply_format")
 fi
@@ -1050,10 +1065,10 @@ restart_stopped=""
 # A checkpoint without int8 prefill for a part asked int8, and part:mode items the plan refuses (a part given twice,
 # rtx and sparks apart), are refused before --restart stops anything. The full plan below, which needs the old
 # workers gone, refuses a package without the programs.
-if ((restart)) && [[ "$fitq_prefill" == *int8* || "$fitq_prefill" == *:* ]]; then
+if ((restart)) && [[ "$fitq_prefill$fitq_decode" == *int8* || "$fitq_prefill$fitq_decode" == *:* ]]; then
   docker run --rm --network none "${count_mounts[@]}" "$COORDINATOR_DOCKER_INFERENCE" "${count_command[@]}" plan "$v41_snapshot" \
-    --resolve-settings-only --speculator off "${exl3_prefill_plan_args[@]}" >/dev/null ||
-    release_die "EXL3_PREFILL=$fitq_prefill: refused by the plan above; nothing was stopped"
+    --resolve-settings-only --speculator off "${exl3_plan_args[@]}" >/dev/null ||
+    release_die "${exl3_request[*]}: refused by the plan above; nothing was stopped"
 fi
 if ((restart && !dry_run)); then
   release_stop_services "$coordinator" "$spark_prefix"
@@ -1075,7 +1090,7 @@ readiness_args=(--require-ready)
 shared_plan_graph_env_args
 count_plan="$(docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${count_mounts[@]}" "$COORDINATOR_DOCKER_INFERENCE" \
   "${count_command[@]}" plan "$v41_snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --vision "$VISION" --audio "$AUDIO" \
-  --deployment "${readiness_args[@]}" "${count_args[@]}" "${exl3_prefill_plan_args[@]}" --rtx "$RELEASE_RTX_GPUS" \
+  --deployment "${readiness_args[@]}" "${count_args[@]}" "${exl3_plan_args[@]}" --rtx "$RELEASE_RTX_GPUS" \
   "${plan_memory_args[@]}" --gpu-memory-cap "$profile_cap" \
   --pool-tokens "$count_pool" --prefill-rows "$count_prefill" --max-context-tokens "$MAX_CONTEXT_TOKENS" \
   --concurrency "$CONCURRENCY" --prefix-cache-entries "$PREFIX_CACHE_ENTRIES" --host-cache-bytes "$HOST_CACHE_BYTES")"
@@ -3744,7 +3759,7 @@ audio_encoder_hash=""
   # A checkpoint without int8 prefill for a part asked int8, and part:mode items the plan refuses (a part given
   # twice, rtx and sparks apart), are refused before --restart stops anything. The full plan below, which needs the
   # old workers gone, refuses a package without the programs.
-  if ((restart)) && [[ "$fitq_prefill" == *int8* || "$fitq_prefill" == *:* ]]; then release_kv_record_check "EXL3_PREFILL=$fitq_prefill"; fi
+  if ((restart)) && [[ "$fitq_prefill$fitq_decode" == *int8* || "$fitq_prefill$fitq_decode" == *:* ]]; then release_kv_record_check "${exl3_request[@]}"; fi
   if ((restart && !dry_run)); then
     if ((configured_ranks > 0)); then
       # Capture the previous coordinator's --peers and --engram-peers BEFORE removing the
@@ -3832,7 +3847,7 @@ audio_encoder_hash=""
   nest_snapshots_available "$snapshot" ${draft_snapshot:+"$draft_snapshot"}
   plan_json="$(docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${lane_env_args[@]}" -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${chat_template_mounts[@]}" "${wip_mount_args[@]}" "${plan_config_mounts[@]}" \
     "$coordinator_image" cuteafd plan "$snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --attention-placement "$attention_placement" --vision "$vision" --audio "$audio" --deployment "${readiness_args[@]}" \
-    "${deployment_args[@]}" "${count_args[@]}" "${exl3_prefill_plan_args[@]}" "${exlr8_plan_args[@]}" "${core_view_args[@]}" "${plan_memory_args[@]}" \
+    "${deployment_args[@]}" "${count_args[@]}" "${exl3_plan_args[@]}" "${exlr8_plan_args[@]}" "${core_view_args[@]}" "${plan_memory_args[@]}" \
     --checkpoint-model-id "$model" --rtx "$plan_rtx" --gpu-memory-cap "$plan_cap" --pool-tokens "$plan_pool" --vision-replicas "$vision_replicas" "${plan_draft_args[@]}")"
   release_validate_deployment "$plan_json" "$checkpoint_family" ||
     { [[ -z "${restart_stopped:-}" ]] || echo "old workers were stopped; fix the reported admission constraint before restarting" >&2; exit 1; }

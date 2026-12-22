@@ -1465,10 +1465,19 @@ def check_exl3_prefill(request):
     if refused:
         print(f"Error: EXL3_PREFILL must be auto, int8 or exact, or part:mode items separated by commas, got {request!r}: {refused}", file=sys.stderr)
         sys.exit(2)
+def check_exl3_decode(request):
+    # fitq_decode::Request::check_checkpoint: Qwen4 MoE's FITQ 2.0 checkpoints only.
+    checkpoint = json.loads(os.environ["STUB_CHECKPOINT"])
+    if "int8" in request and (checkpoint.get("model_type") != "qwen4_moe" or (checkpoint.get("quantization_config") or {}).get("codebook") != "fitq"):
+        print(f"Error: test/model: EXL3_DECODE={request} needs int8 decode programs", file=sys.stderr)
+        sys.exit(2)
+if "--exl3-decode" in args:
+    check_exl3_decode(args[args.index("--exl3-decode") + 1])
 if "--resolve-settings-only" in args:
     from pathlib import Path
-    if "--exl3-prefill" in args:
-        check_exl3_prefill(args[args.index("--exl3-prefill") + 1])
+    if "--exl3-prefill" in args or "--exl3-decode" in args:
+        if "--exl3-prefill" in args:
+            check_exl3_prefill(args[args.index("--exl3-prefill") + 1])
         print(json.dumps(dict(speculator="off")))
         sys.exit(0)
     hf = Path(os.environ["HF_HOME"])
@@ -1561,6 +1570,7 @@ if "--resolve-settings-only" in args:
         named = dict(line.split("=", 1) for line in Path(source).read_text().splitlines() if "=" in line)
         if "EXL3_PREFILL" in named:
             check_exl3_prefill(named["EXL3_PREFILL"])
+            check_exl3_decode(named.get("EXL3_DECODE", "exact"))
             print(json.dumps(dict(speculator="off")))
             sys.exit(0)
         family = {"glm_moe_dsa": "glm5", "glm5_next": "glm5_flash", "mistral_large4": "mistral_large4",
@@ -3066,6 +3076,46 @@ def test_glmf_exl3_prefill_reaches_the_plan_and_the_coordinator_alone(tmp_path, 
     for launch, expected in [(serve, [f"CUTEAFD_EXL3_PREFILL={value or 'auto'}"]), *((worker, []) for worker in workers)]:
         assert [word for word in launch.replace("\\", "").split() if "CUTEAFD_EXL3_PREFILL=" in word] == expected, launch
 
+
+
+@pytest.mark.parametrize("value", [None, "exact"])
+def test_exact_exl3_decode_leaves_the_launch_as_it_was(tmp_path, value):
+    def launch(name, keys):
+        (tmp_path / name).mkdir()
+        result = _family_launch_result(tmp_path / name, GLMF_FITQ_CONFIG, "test/glmf", EXL3_PREFILL_KEYS + keys)
+        assert result.returncode == 0, result.stderr
+        return result.stderr
+    stderr = launch("asked", f"EXL3_DECODE={value}\n" if value else "")
+    assert "exl3-decode" not in stderr and "CUTEAFD_EXL3_DECODE" not in stderr, stderr
+
+
+@pytest.mark.parametrize("value", ["int8", "core:int8", "core:exact,rtx:int8"])
+def test_int8_decode_reaches_the_plan_and_the_coordinator(tmp_path, value):
+    config = _qwen4_moe_config()
+    config["quantization_config"] = {"quant_method": "exl3", "bits": 3, "codebook": "fitq"}
+    result = _family_launch_result(tmp_path, config, "test/qwen4-fitq2",
+                                   QWEN_MOE_1RTX_LOCAL + f"VISION=off\nSPECULATOR=off\nEXL3_DECODE={value}\n",
+                                   physical_gpus=(0,), root_launcher=True)
+    assert result.returncode == 0, result.stderr
+    plans = _deployment_plans(result)
+    assert plans and all(plan[plan.index("--exl3-decode") + 1] == value for plan in plans), plans
+    serve = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+    assert f"CUTEAFD_EXL3_DECODE={value}" in serve.replace("\\", ""), serve
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("value", ["int8", "core:int8", "rtx:int8,core:exact"])
+def test_int8_decode_is_refused_where_no_checkpoint_has_it(tmp_path, value, restart):
+    result = _family_launch_result(tmp_path, GLMF_FITQ_CONFIG, "test/glmf", EXL3_PREFILL_KEYS + f"EXL3_DECODE={value}\n",
+                                   restart=restart)
+    assert result.returncode != 0 and f"EXL3_DECODE={value} needs int8 decode programs" in result.stderr, result.stderr
+    assert "rm -f" not in result.stderr and "cuteafd serve-glmf" not in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("value", ["auto", "a8", "core:auto", "gpu:int8", "int8,"])
+def test_malformed_exl3_decode_is_refused_before_launch(tmp_path, value):
+    result = _family_launch_result(tmp_path, GLMF_FITQ_CONFIG, "test/glmf", EXL3_PREFILL_KEYS + f"EXL3_DECODE={value}\n")
+    assert result.returncode != 0 and "EXL3_DECODE must be exact or int8, or part:mode items" in result.stderr, result.stderr
 
 
 @pytest.mark.parametrize("value", ["core:int8;rtx:exact", "gpu:int8", "core:int8,"])
