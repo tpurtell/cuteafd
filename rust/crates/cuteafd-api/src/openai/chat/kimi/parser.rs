@@ -91,6 +91,7 @@ pub struct KimiOutputParser {
     /// out unreadable has already been streamed and cannot be retracted.
     streamed: bool,
     stop_suppressed: bool,
+    saw_suppressed_stop: bool,
 }
 
 impl KimiOutputParser {
@@ -117,6 +118,7 @@ impl KimiOutputParser {
             stream_args: ArgStream::new(stream_args),
             streamed: false,
             stop_suppressed: false,
+            saw_suppressed_stop: false,
         }
     }
 
@@ -127,6 +129,30 @@ impl KimiOutputParser {
 
     pub fn set_stop_suppressed(&mut self, suppressed: bool) {
         self.stop_suppressed = suppressed;
+    }
+
+    pub fn on_suppressed_stop(&mut self) -> Vec<OutputChunk> {
+        self.saw_suppressed_stop = true;
+        let mut out = Vec::new();
+        if self.mode == Mode::Done {
+            return out;
+        }
+        if matches!(self.mode, Mode::Reasoning | Mode::Content) {
+            while self.step(true, &mut out) {}
+        }
+        if let Some(mut call) = self.call.take() {
+            let pending = std::mem::take(&mut self.pending);
+            call.text.push_str(&pending);
+            if std::mem::take(&mut self.streamed) {
+                self.calls += 1;
+            } else if !call.text.is_empty() {
+                out.push(OutputChunk::Raw { content: call.text });
+            }
+        }
+        if self.mode != Mode::Done {
+            self.mode = Mode::PostEnd;
+        }
+        out
     }
 
     pub fn push(&mut self, text: &str) -> Vec<OutputChunk> {
@@ -226,6 +252,9 @@ impl KimiOutputParser {
                         };
                     } else if sequence || !self.stop_suppressed {
                         self.halt(marker, sequence);
+                    } else {
+                        self.saw_suppressed_stop = true;
+                        self.mode = Mode::PostEnd;
                     }
                     return true;
                 }
@@ -262,6 +291,10 @@ impl KimiOutputParser {
                 false
             }
             Mode::AfterResponse => {
+                if self.saw_suppressed_stop {
+                    self.mode = Mode::PostEnd;
+                    return true;
+                }
                 let close_msg = close("message");
                 if self.pending.starts_with(&close_msg) {
                     self.pending.drain(..close_msg.len());
@@ -292,6 +325,10 @@ impl KimiOutputParser {
                 false
             }
             Mode::Calls => {
+                if self.saw_suppressed_stop {
+                    self.mode = Mode::PostEnd;
+                    return true;
+                }
                 let close_tools = close("tools");
                 if self.consume(&close_tools, Mode::AfterTools) {
                     return true;
@@ -579,6 +616,10 @@ impl KimiOutputParser {
                 true
             }
             Mode::AfterTools => {
+                if self.saw_suppressed_stop {
+                    self.mode = Mode::PostEnd;
+                    return true;
+                }
                 let close_msg = close("message");
                 if self.pending.starts_with(&close_msg) {
                     self.pending.drain(..close_msg.len());
@@ -592,7 +633,7 @@ impl KimiOutputParser {
                 false
             }
             Mode::End => {
-                if self.stop_suppressed {
+                if self.stop_suppressed || self.saw_suppressed_stop {
                     self.mode = Mode::PostEnd;
                     return true;
                 }
@@ -629,6 +670,7 @@ impl KimiOutputParser {
                                 self.halt(marker, false);
                                 return false;
                             }
+                            self.saw_suppressed_stop = true;
                             return true;
                         }
                         _ => {
@@ -778,5 +820,8 @@ impl TextParser for KimiOutputParser {
     }
     fn set_stop_suppressed(&mut self, suppressed: bool) {
         Self::set_stop_suppressed(self, suppressed)
+    }
+    fn on_suppressed_stop(&mut self) -> Vec<OutputChunk> {
+        Self::on_suppressed_stop(self)
     }
 }

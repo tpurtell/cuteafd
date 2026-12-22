@@ -474,15 +474,18 @@ def test_min_p_default_text_matches_the_strict_encoding() -> None:
 
 
 def test_fixed_length_applies_to_weighted_cases_only() -> None:
-    """Counting keeps its corpus budget so count_to=200 is not truncated."""
+    """Counting keeps its corpus budget so count_to=200 is not truncated; fixed omits min_tokens."""
     module = _load_module()
-    assert module.case_decode_limits(256, 1.0, None, False) == (256, 256, True)
-    assert module.case_decode_limits(256, 0.5, None, False) == (256, 256, True)
+    assert module.case_decode_limits(256, 1.0, None, False) == (256, None, True)
+    assert module.case_decode_limits(256, 0.5, None, False) == (256, None, True)
+    # fixed overrides an explicit --min-tokens without enabling per-row logit masking
+    assert module.case_decode_limits(256, 1.0, 300, False) == (256, None, True)
     # unweighted diagnostic: no fixed pin, no forced min_tokens, natural EOS
     assert module.case_decode_limits(256, 0.0, None, False) == (None, None, False)
-    # explicit operator flags still apply everywhere
+    # explicit operator flags still apply on non-fixed cases
     assert module.case_decode_limits(256, 0.0, 100, False) == (None, 100, False)
     assert module.case_decode_limits(256, 0.0, None, True) == (None, None, True)
+    assert module.case_decode_limits(None, 1.0, 100, False) == (None, 100, False)
     assert module.case_decode_limits(None, 1.0, None, False) == (None, None, False)
 
 
@@ -534,9 +537,9 @@ def test_effective_decode_limits_honours_the_fixed_override() -> None:
         "counting": {"max_tokens": 640},
         "orchid": {"max_tokens": 1500},
     }
-    # fixed 200 + operator min 300: effective min is the fixed 200, so (200, 200)
+    # fixed 200 + operator min 300: fixed omits min_tokens and pins max_tokens, so (None, 200)
     assert module.effective_decode_limits(
-        corpus, ["hello"], 200, 300, False, False, False) == {"hello": (200, 200)}
+        corpus, ["hello"], 200, 300, False, False, False) == {"hello": (None, 200)}
     assert module.over_budget_cases(
         module.effective_decode_limits(corpus, ["hello"], 200, 300, False, False, False)) == {}
     # no fixed: min 1000 exceeds the corpus 32 -> flagged
@@ -545,7 +548,7 @@ def test_effective_decode_limits_honours_the_fixed_override() -> None:
     # diagnostics never take the fixed budget
     assert module.effective_decode_limits(
         corpus, ["hello"], 200, None, False, True, False) == {
-        "hello": (200, 200), "counting": (None, 640)}
+        "hello": (None, 200), "counting": (None, 640)}
     # an operator min above a diagnostic budget is still caught
     assert module.over_budget_cases(module.effective_decode_limits(
         corpus, ["hello"], 200, 1000, False, True, False)) == {"counting": (1000, 640)}

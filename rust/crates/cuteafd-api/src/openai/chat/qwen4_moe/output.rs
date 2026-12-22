@@ -569,7 +569,7 @@ impl OutputParser {
                 self.phase = Phase::Content;
             }
             (_, THINK_CLOSE) if relaxed => {}
-            (_, TOOL_OPEN | TOOL_CLOSE) if (self.saw_suppressed_stop || no_tools) && relaxed => {}
+            (_, TOOL_OPEN | TOOL_CLOSE) if self.saw_suppressed_stop || (no_tools && relaxed) => {}
             (Phase::Content | Phase::AfterCall, TOOL_OPEN) => {
                 self.flush(&mut out)?;
                 if self.stopped.is_some() {
@@ -717,6 +717,14 @@ impl TextParser for OutputParser {
         if suppressed {
             self.allow_post_stop_markers = true;
         }
+    }
+    fn on_suppressed_stop(&mut self) -> Vec<OutputChunk> {
+        self.saw_suppressed_stop = true;
+        self.allow_post_stop_markers = true;
+        if self.phase == Phase::AfterCall {
+            self.phase = Phase::Content;
+        }
+        Vec::new()
     }
 }
 

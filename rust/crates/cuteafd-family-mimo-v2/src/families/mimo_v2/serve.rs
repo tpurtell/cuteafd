@@ -424,12 +424,20 @@ impl Active<'_> {
         if grammar_terminated && suppressed {
             self.constraint = None;
         }
+        if suppressed && (is_stop_token || grammar_terminated) {
+            self.job.finish_detail.note_suppressed_stop(generated_before);
+        }
         let stop = !suppressed && (is_stop_token || grammar_terminated);
+        let mut sent = false;
         if !is_stop_token && !grammar_terminated && !stop {
             if let Some(content) = self.decoder.step(token)? {
                 self.send(InferenceChunk::Text { content, content_tokens: self.buffered })?;
                 self.buffered = 0;
+                sent = true;
             }
+        }
+        if !sent && self.job.events.is_closed() {
+            anyhow::bail!("client went away");
         }
         let finish = if stop {
             Some(InferenceFinishReason::Stop)

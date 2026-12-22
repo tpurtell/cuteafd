@@ -1323,4 +1323,528 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn post_suppressed_stop_tool_calls_pass_completion_validator_across_all_parsers() {
+        use super::super::chat::{
+            deepseek::parser::DeepseekOutputParser,
+            ergo::{ErgoOutputParser, ErgoParserOptions},
+            ernie55_flash::{ErnieOutputParser, ErnieParserOptions},
+            glm5::{GlmOutputParser, GlmParserOptions, GlmStreamProcessor, TextParser},
+            hy4_flash::{Hy4OutputParser, Hy4ParserOptions, Hy4ToolTokens},
+            inkling2::{InklingOutputParser, InklingParserOptions},
+            kimi::{KimiOutputParser, KimiParserOptions},
+            minimax::{MiniMaxOutputParser, MiniMaxParserOptions},
+            mistral::{MistralOutputParser, MistralParserOptions},
+            muse::{MuseOutputParser, MuseParserOptions},
+            qwen4::{QwenOutputParser, QwenParserOptions},
+            qwen4_moe::output::OutputParser as Qwen4MoeOutputParser,
+            step5::{Step5OutputParser, Step5ParserOptions},
+        };
+        use deepseek_recipe::openai::chat_completion::response::{
+            ChatCompletionChunkGenerator, ChatCompletionToolCallDelta as Delta,
+        };
+        use deepseek_recipe::stream::state_machine::ParsingOptions;
+        use futures::StreamExt;
+
+        let weather = ToolDefinition {
+            name: "weather".into(),
+            description: Some("Get weather".into()),
+            parameters: json!({
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+                "additionalProperties": false
+            }),
+            strict: Some(true),
+        };
+        let tools_vec = vec![weather.clone()];
+
+        // Drive any TextParser through the real GlmStreamProcessor + ChatCompletionChunkGenerator
+        // + CompletionValidator with `parallel_tool_calls = false` and strict tool schema.
+        async fn run_through_validator<P: TextParser>(
+            label: &str,
+            parser: P,
+            syntax: ToolSyntax,
+            tools: &[ToolDefinition],
+            policy: cuteafd_core::StopPolicy,
+            detail: FinishDetail,
+            chunks: Vec<InferenceChunk>,
+            streaming: bool,
+        ) -> Vec<(String, String)> {
+            let constraints = ToolConstraints::new(
+                tools,
+                ToolChoice::Auto,
+                false,
+                false, // parallel_tool_calls = false
+                true,
+                syntax,
+            )
+            .expect("tool constraints");
+            let mut validator = CompletionValidator::new(None, constraints, streaming);
+            let generator = ChatCompletionChunkGenerator::new("test".into(), MODEL.into(), false, false);
+            let stream = GlmStreamProcessor::new(generator, parser)
+                .with_stop_policy(policy, Vec::new())
+                .with_finish_detail(detail)
+                .process(futures::stream::iter(chunks));
+            futures::pin_mut!(stream);
+            let mut assembled: BTreeMap<u64, (String, String)> = BTreeMap::new();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.unwrap_or_else(|e| panic!("{label}: stream error: {e}"));
+                let validated = validator
+                    .step(chunk)
+                    .unwrap_or_else(|e| panic!("{label}: CompletionValidator rejected response: {e:#}"));
+                for out_chunk in validated {
+                    for choice in out_chunk.choices {
+                        for delta in choice.delta.tool_calls.into_iter().flatten() {
+                            match delta {
+                                Delta::Start { index, call } => {
+                                    let entry = assembled.entry(u64::from(index)).or_default();
+                                    entry.0.push_str(&call.function.name);
+                                    entry.1.push_str(&call.function.arguments);
+                                }
+                                Delta::Arguments { index, function } => {
+                                    let entry = assembled.entry(u64::from(index)).or_default();
+                                    entry.1.push_str(&function.arguments);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assembled.into_values().collect()
+        }
+
+        // Helper for text-mode families: tests BOTH
+        // (a) ignore_eos=true finishing with Length (1 valid call -> suppressed stop -> repeat + undeclared + bad strict args)
+        // (b) min_tokens=10 finishing with Stop (1 valid call -> suppressed stop at tok 3 -> repeat + undeclared + bad strict args past min_tokens -> Stop)
+        // (c) min_tokens=10 finishing with Stop and ignore_eos=true finishing with Length from 0 calls (plain text -> suppressed stop -> hallucinated undeclared/bad strict call)
+        struct TextFamilyCase {
+            name: &'static str,
+            syntax: ToolSyntax,
+            valid_call: &'static str,
+            post_stop_calls: &'static str,
+            inline_stop_marker: Option<&'static str>,
+            make_parser: Box<dyn Fn(cuteafd_core::StopPolicy, bool) -> Box<dyn TextParser>>,
+        }
+
+        struct BoxedParser(Box<dyn TextParser>);
+        impl TextParser for BoxedParser {
+            fn push(&mut self, text: &str) -> Vec<deepseek_recipe::stream::OutputChunk> { self.0.push(text) }
+            fn push_token(&mut self, id: u32) -> Option<Vec<deepseek_recipe::stream::OutputChunk>> { self.0.push_token(id) }
+            fn finish(&mut self) -> Vec<deepseek_recipe::stream::OutputChunk> { self.0.finish() }
+            fn finish_length(&mut self) -> Vec<deepseek_recipe::stream::OutputChunk> { self.0.finish_length() }
+            fn stop(&self) -> Option<&super::super::chat::glm5::GlmStop> { self.0.stop() }
+            fn tool_calls(&self) -> usize { self.0.tool_calls() }
+            fn error(&self) -> Option<String> { self.0.error() }
+            fn set_stop_suppressed(&mut self, s: bool) { self.0.set_stop_suppressed(s) }
+            fn on_suppressed_stop(&mut self) -> Vec<deepseek_recipe::stream::OutputChunk> { self.0.on_suppressed_stop() }
+        }
+
+        let hy4_tokens = Hy4ToolTokens {
+            tool_calls: [300_035, 300_036],
+            tool_call: [300_033, 300_034],
+            arg_key: [300_040, 300_041],
+            arg_value: [300_042, 300_043],
+        };
+        let t_glm = tools_vec.clone();
+        let t_ling = tools_vec.clone();
+        let t_qwen = tools_vec.clone();
+        let t_step5 = tools_vec.clone();
+        let t_ergo = tools_vec.clone();
+        let t_ernie = tools_vec.clone();
+        let t_hy4 = tools_vec.clone();
+        let t_inkling = tools_vec.clone();
+        let t_kimi = tools_vec.clone();
+        let t_minimax = tools_vec.clone();
+        let t_mistral = tools_vec.clone();
+        let t_muse = tools_vec.clone();
+
+        let cases: Vec<TextFamilyCase> = vec![
+            TextFamilyCase {
+                name: "deepseek",
+                syntax: ToolSyntax::Dsml,
+                valid_call: "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">NYC</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+                post_stop_calls: "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">LA</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"bogus\">\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"weather\">\n<｜DSML｜ parameter name=\"city\" string=\"false\">123</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+                inline_stop_marker: None,
+                make_parser: Box::new(|_policy, stream_args| {
+                    Box::new(DeepseekOutputParser::with_stream_args(
+                        ParsingOptions { parse_tool_calls: true, ..ParsingOptions::default() },
+                        stream_args,
+                    ))
+                }),
+            },
+            TextFamilyCase {
+                name: "glm5",
+                syntax: ToolSyntax::GlmXml,
+                valid_call: "<tool_call>weather<arg_key>city</arg_key><arg_value>NYC</arg_value></tool_call>",
+                post_stop_calls: "<tool_call>weather<arg_key>city</arg_key><arg_value>LA</arg_value></tool_call><tool_call>bogus</tool_call><tool_call>weather<arg_key>bad</arg_key><arg_value>123</arg_value></tool_call>",
+                inline_stop_marker: Some("<|user|>"),
+                make_parser: Box::new(move |policy, stream_args| {
+                    Box::new(
+                        GlmOutputParser::with_stream_args(
+                            GlmParserOptions { thinking: false, tools: Some(t_glm.clone()), stop_sequences: vec![], id: "t".into() },
+                            stream_args,
+                        )
+                        .with_stop_policy(policy),
+                    )
+                }),
+            },
+            TextFamilyCase {
+                name: "ling3",
+                syntax: ToolSyntax::GlmXml,
+                valid_call: "<tool_call>weather<arg_key>city</arg_key><arg_value>NYC</arg_value></tool_call>",
+                post_stop_calls: "<tool_call>weather<arg_key>city</arg_key><arg_value>LA</arg_value></tool_call><tool_call>bogus</tool_call>",
+                inline_stop_marker: Some("<|role_end|>"),
+                make_parser: Box::new(move |policy, stream_args| {
+                    Box::new(
+                        GlmOutputParser::with_stream_args(
+                            GlmParserOptions { thinking: false, tools: Some(t_ling.clone()), stop_sequences: vec![], id: "t".into() },
+                            stream_args,
+                        )
+                        .with_ling_roles()
+                        .with_stop_policy(policy),
+                    )
+                }),
+            },
+            TextFamilyCase {
+                name: "qwen4_lfm3",
+                syntax: ToolSyntax::QwenXml,
+                valid_call: "<tool_call>\n<function=weather>\n<parameter=city>\nNYC\n</parameter>\n</function>\n</tool_call>",
+                post_stop_calls: "<tool_call>\n<function=weather>\n<parameter=city>\nLA\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=bogus>\n</function>\n</tool_call>",
+                inline_stop_marker: Some("<|im_end|>"),
+                make_parser: Box::new(move |policy, stream_args| {
+                    Box::new(
+                        QwenOutputParser::with_stream_args(
+                            QwenParserOptions { thinking: false, tools: Some(t_qwen.clone()), stop_sequences: vec![] },
+                            stream_args,
+                        )
+                        .with_stop_policy(policy),
+                    )
+                }),
+            },
+            TextFamilyCase {
+                name: "step5",
+                syntax: ToolSyntax::QwenXml,
+                valid_call: "</think><tool_call>\n<function=weather>\n<parameter=city>\nNYC\n</parameter>\n</function>\n</tool_call>",
+                post_stop_calls: "<tool_call>\n<function=weather>\n<parameter=city>\nLA\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=bogus>\n</function>\n</tool_call>",
+                inline_stop_marker: Some("<|im_end|>"),
+                make_parser: Box::new(move |policy, stream_args| {
+                    Box::new(
+                        Step5OutputParser::with_stream_args(
+                            Step5ParserOptions { tools: Some(t_step5.clone()), stop_sequences: vec![] },
+                            stream_args,
+                        )
+                        .with_stop_policy(policy),
+                    )
+                }),
+            },
+            TextFamilyCase {
+                name: "ergo",
+                syntax: ToolSyntax::ErgoJson,
+                valid_call: "<ctrl3>{\"name\":\"weather\",\"arguments\":{\"city\":\"NYC\"}}<ctrl4>",
+                post_stop_calls: "<ctrl3>{\"name\":\"weather\",\"arguments\":{\"city\":\"LA\"}}<ctrl4><ctrl3>{\"name\":\"bogus\",\"arguments\":{}}<ctrl4><ctrl3>{\"name\":\"weather\",\"arguments\":{\"city\":123}}<ctrl4>",
+                inline_stop_marker: Some(super::super::chat::ergo::END),
+                make_parser: Box::new(move |policy, stream_args| {
+                    Box::new(
+                        ErgoOutputParser::with_stream_args(
+                            ErgoParserOptions { thinking: false, tools: Some(t_ergo.clone()), stop_sequences: vec![] },
+                            stream_args,
+                        )
+                        .with_stop_policy(policy),
+                    )
+                }),
+            },
+            TextFamilyCase {
+                name: "ernie55_flash",
+                syntax: ToolSyntax::ErnieXml,
+                valid_call: "<ernie:tool_call><invoke name=\"weather\"><parameter name=\"city\">NYC</parameter></invoke></ernie:tool_call>",
+                post_stop_calls: "<ernie:tool_call><invoke name=\"weather\"><parameter name=\"city\">LA</parameter></invoke></ernie:tool_call><ernie:tool_call><invoke name=\"bogus\"></invoke></ernie:tool_call>",
+                inline_stop_marker: Some("<|ernie:im_end|>"),
+                make_parser: Box::new(move |policy, stream_args| {
+                    Box::new(
+                        ErnieOutputParser::with_stream_args(
+                            ErnieParserOptions { thinking: false, tools: Some(t_ernie.clone()), stop_sequences: vec![] },
+                            stream_args,
+                        )
+                        .unwrap()
+                        .with_stop_policy(policy),
+                    )
+                }),
+            },
+            TextFamilyCase {
+                name: "hy4_flash",
+                syntax: ToolSyntax::Hy4Xml(hy4_tokens),
+                valid_call: "<tool_calls:opensource><tool_call:opensource>weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>NYC</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
+                post_stop_calls: "<tool_calls:opensource><tool_call:opensource>weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>LA</arg_value:opensource></tool_call:opensource><tool_call:opensource>bogus</tool_call:opensource></tool_calls:opensource>",
+                inline_stop_marker: Some(super::super::chat::hy4_flash::HY_END),
+                make_parser: Box::new(move |policy, stream_args| {
+                    Box::new(
+                        Hy4OutputParser::with_stream_args(
+                            Hy4ParserOptions { thinking: false, tools: Some(t_hy4.clone()), stop_sequences: vec![], id: "t".into() },
+                            stream_args,
+                        )
+                        .with_stop_policy(policy),
+                    )
+                }),
+            },
+            TextFamilyCase {
+                name: "inkling2",
+                syntax: ToolSyntax::InklingJson,
+                valid_call: "<|message_model|><|content_invoke_tool_json|>{\"name\":\"weather\",\"args\":{\"city\":\"NYC\"}}<|end_message|>",
+                post_stop_calls: "<|message_model|><|content_invoke_tool_json|>{\"name\":\"weather\",\"args\":{\"city\":\"LA\"}}<|end_message|><|message_model|><|content_invoke_tool_json|>{\"name\":\"bogus\",\"args\":{}}<|end_message|><|message_model|><|content_invoke_tool_json|>{\"name\":\"weather\",\"args\":{\"city\":123}}<|end_message|>",
+                inline_stop_marker: Some(super::super::chat::inkling2::EOS),
+                make_parser: Box::new(move |policy, stream_args| {
+                    Box::new(
+                        InklingOutputParser::with_stream_args(
+                            InklingParserOptions { tools: Some(t_inkling.clone()), stop_sequences: vec![] },
+                            stream_args,
+                        )
+                        .with_stop_policy(policy),
+                    )
+                }),
+            },
+            TextFamilyCase {
+                name: "kimi",
+                syntax: ToolSyntax::KimiXtml,
+                valid_call: "<|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"weather\" index=\"1\"<|sep|><|open|>argument key=\"city\" type=\"string\"<|sep|>NYC<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>",
+                post_stop_calls: "<|open|>tools<|sep|><|open|>call tool=\"weather\" index=\"1\"<|sep|><|open|>argument key=\"city\" type=\"string\"<|sep|>LA<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>",
+                inline_stop_marker: Some("<|end_of_msg|>"),
+                make_parser: Box::new(move |policy, stream_args| {
+                    Box::new(
+                        KimiOutputParser::with_stream_args(
+                            KimiParserOptions { thinking: false, tools: Some(t_kimi.clone()), stop_sequences: vec![] },
+                            stream_args,
+                        )
+                        .with_stop_policy(policy),
+                    )
+                }),
+            },
+            TextFamilyCase {
+                name: "minimax",
+                syntax: ToolSyntax::MiniMaxXml,
+                valid_call: "]<]minimax[>[<tool_call>]<]minimax[>[<invoke name=\"weather\">]<]minimax[>[<city>NYC]<]minimax[>[</city>]<]minimax[>[</invoke>]<]minimax[>[</tool_call>",
+                post_stop_calls: "]<]minimax[>[<tool_call>]<]minimax[>[<invoke name=\"weather\">]<]minimax[>[<city>LA]<]minimax[>[</city>]<]minimax[>[</invoke>]<]minimax[>[</tool_call>]<]minimax[>[<tool_call>]<]minimax[>[<invoke name=\"bogus\">]<]minimax[>[</invoke>]<]minimax[>[</tool_call>",
+                inline_stop_marker: Some(super::super::chat::minimax::STOP_MARKERS[0]),
+                make_parser: Box::new(move |policy, _stream_args| {
+                    Box::new(
+                        MiniMaxOutputParser::new(MiniMaxParserOptions {
+                            tools: Some(t_minimax.clone()),
+                            stop_sequences: vec![],
+                        })
+                        .with_stop_policy(policy),
+                    )
+                }),
+            },
+            TextFamilyCase {
+                name: "mistral",
+                syntax: ToolSyntax::MistralCalls,
+                valid_call: "[TOOL_CALLS]weather[ARGS]{\"city\":\"NYC\"}",
+                post_stop_calls: "[TOOL_CALLS]weather[ARGS]{\"city\":\"LA\"}[TOOL_CALLS]bogus[ARGS]{}[TOOL_CALLS]weather[ARGS]{\"city\":123}",
+                inline_stop_marker: None,
+                make_parser: Box::new(move |policy, stream_args| {
+                    Box::new(
+                        MistralOutputParser::with_stream_args(
+                            MistralParserOptions { tools: Some(t_mistral.clone()), stop_sequences: vec![] },
+                            stream_args,
+                        )
+                        .with_stop_policy(policy),
+                    )
+                }),
+            },
+            TextFamilyCase {
+                name: "muse",
+                syntax: ToolSyntax::MuseAtem,
+                valid_call: " to=weather<|message|><atem:function_calls><atem:invoke name=\"weather\"><atem:parameter name=\"city\">NYC</atem:parameter></atem:invoke></atem:function_calls>",
+                post_stop_calls: "<|start|>assistant to=weather<|message|><atem:function_calls><atem:invoke name=\"weather\"><atem:parameter name=\"city\">LA</atem:parameter></atem:invoke></atem:function_calls>",
+                inline_stop_marker: Some("<|eot|>"),
+                make_parser: Box::new(move |policy, stream_args| {
+                    Box::new(
+                        MuseOutputParser::with_stream_args(
+                            MuseParserOptions { prefilled_user: false, tools: Some(t_muse.clone()), stop_sequences: vec![] },
+                            stream_args,
+                        )
+                        .with_stop_policy(policy),
+                    )
+                }),
+            },
+        ];
+
+        for case in &cases {
+            for streaming in [false, true] {
+                // Scenario A: ignore_eos=true (finish Length), scheduler suppressed stop at token 4.
+                let policy = cuteafd_core::StopPolicy { ignore_eos: true, min_tokens: 0 };
+                let detail = FinishDetail::default();
+                detail.note_suppressed_stop(4);
+                let chunks = vec![
+                    InferenceChunk::Ready { system_fingerprint: None, prompt_usage: PromptUsage::default() },
+                    InferenceChunk::Text { content: case.valid_call.into(), content_tokens: 4 },
+                    InferenceChunk::Text { content: case.post_stop_calls.into(), content_tokens: 6 },
+                    InferenceChunk::Finish { finish_reason: InferenceFinishReason::Length },
+                ];
+                let calls = run_through_validator(
+                    &format!("{}/ignore_eos/stream={streaming}", case.name),
+                    BoxedParser((case.make_parser)(policy, streaming)),
+                    case.syntax,
+                    &tools_vec,
+                    policy,
+                    detail,
+                    chunks,
+                    streaming,
+                )
+                .await;
+                assert_eq!(calls.len(), 1, "{}/ignore_eos/stream={streaming}", case.name);
+                assert_eq!(calls[0].0, "weather");
+                assert_eq!(serde_json::from_str::<Value>(&calls[0].1).unwrap(), json!({"city": "NYC"}));
+
+                // Scenario B: min_tokens=10 (finish Stop), scheduler suppressed stop at token 4 (< 10),
+                // continuation includes repeated/undeclared/bad-strict tool calls BOTH below and above min_tokens.
+                let policy = cuteafd_core::StopPolicy { ignore_eos: false, min_tokens: 10 };
+                let detail = FinishDetail::default();
+                detail.note_suppressed_stop(4);
+                let chunks = vec![
+                    InferenceChunk::Ready { system_fingerprint: None, prompt_usage: PromptUsage::default() },
+                    InferenceChunk::Text { content: case.valid_call.into(), content_tokens: 4 },
+                    InferenceChunk::Text { content: case.post_stop_calls.into(), content_tokens: 4 },
+                    InferenceChunk::Text { content: case.post_stop_calls.into(), content_tokens: 5 },
+                    InferenceChunk::Finish { finish_reason: InferenceFinishReason::Stop },
+                ];
+                let calls = run_through_validator(
+                    &format!("{}/min_tokens/stream={streaming}", case.name),
+                    BoxedParser((case.make_parser)(policy, streaming)),
+                    case.syntax,
+                    &tools_vec,
+                    policy,
+                    detail,
+                    chunks,
+                    streaming,
+                )
+                .await;
+                assert_eq!(calls.len(), 1, "{}/min_tokens/stream={streaming}", case.name);
+                assert_eq!(calls[0].0, "weather");
+                assert_eq!(serde_json::from_str::<Value>(&calls[0].1).unwrap(), json!({"city": "NYC"}));
+
+                // Scenario C: 0 pre-EOS calls (plain text -> suppressed stop -> hallucinated calls)
+                // passes CompletionValidator cleanly on both Stop and Length.
+                for (policy, finish) in [
+                    (cuteafd_core::StopPolicy { ignore_eos: true, min_tokens: 0 }, InferenceFinishReason::Length),
+                    (cuteafd_core::StopPolicy { ignore_eos: false, min_tokens: 10 }, InferenceFinishReason::Stop),
+                ] {
+                    let detail = FinishDetail::default();
+                    detail.note_suppressed_stop(3);
+                    let plain = match case.name {
+                        "step5" => "</think>Sunny today",
+                        "inkling2" => "<|message_model|><|content_text|>Sunny today<|end_message|>",
+                        "muse" => " to=user<|message|>Sunny today",
+                        _ => "Sunny today",
+                    };
+                    let chunks = vec![
+                        InferenceChunk::Ready { system_fingerprint: None, prompt_usage: PromptUsage::default() },
+                        InferenceChunk::Text { content: plain.into(), content_tokens: 3 },
+                        InferenceChunk::Text { content: case.post_stop_calls.into(), content_tokens: 10 },
+                        InferenceChunk::Finish { finish_reason: finish },
+                    ];
+                    let calls = run_through_validator(
+                        &format!("{}/zero_calls/{finish:?}/stream={streaming}", case.name),
+                        BoxedParser((case.make_parser)(policy, streaming)),
+                        case.syntax,
+                        &tools_vec,
+                        policy,
+                        detail,
+                        chunks,
+                        streaming,
+                    )
+                    .await;
+                    assert!(calls.is_empty(), "{}/zero_calls: expected no calls, got {calls:?}", case.name);
+                }
+
+                // Scenario D: inline text stop marker (no FinishDetail notification) suppresses
+                // subsequent tool calls inside the parser directly.
+                if let Some(marker) = case.inline_stop_marker {
+                    let policy = cuteafd_core::StopPolicy { ignore_eos: true, min_tokens: 0 };
+                    let chunks = vec![
+                        InferenceChunk::Ready { system_fingerprint: None, prompt_usage: PromptUsage::default() },
+                        InferenceChunk::Text {
+                            content: format!("{}{}{}", case.valid_call, marker, case.post_stop_calls),
+                            content_tokens: 10,
+                        },
+                        InferenceChunk::Finish { finish_reason: InferenceFinishReason::Length },
+                    ];
+                    let calls = run_through_validator(
+                        &format!("{}/inline_marker/stream={streaming}", case.name),
+                        BoxedParser((case.make_parser)(policy, streaming)),
+                        case.syntax,
+                        &tools_vec,
+                        policy,
+                        FinishDetail::default(),
+                        chunks,
+                        streaming,
+                    )
+                    .await;
+                    assert_eq!(calls.len(), 1, "{}/inline_marker/stream={streaming}", case.name);
+                    assert_eq!(calls[0].0, "weather");
+                }
+            }
+        }
+
+        // Token-ID parser: Qwen4 MoE through GlmStreamProcessor + CompletionValidator.
+        let enc = super::super::chat::qwen4_moe::fixtures::encoding();
+        let outcomes = ToolConstraints::new(
+            &tools_vec,
+            ToolChoice::Auto,
+            false,
+            false,
+            true,
+            ToolSyntax::Qwen4Moe,
+        )
+        .unwrap()
+        .unwrap()
+        .outcomes()
+        .clone();
+        const TOOL_OPEN: u32 = 248058;
+        const TOOL_CLOSE: u32 = 248059;
+        const EOS_ID: u32 = 248046;
+        for (policy, finish) in [
+            (cuteafd_core::StopPolicy { ignore_eos: true, min_tokens: 0 }, InferenceFinishReason::Length),
+            (cuteafd_core::StopPolicy { ignore_eos: false, min_tokens: 80 }, InferenceFinishReason::Stop),
+        ] {
+            let mut ids = vec![TOOL_OPEN];
+            ids.extend(b"\n<function=weather>\n<parameter=city>\nNYC\n</parameter>\n</function>\n".iter().map(|&b| u32::from(b)));
+            ids.push(TOOL_CLOSE);
+            let stop_index = ids.len();
+            ids.push(EOS_ID); // suppressed stop
+            ids.push(TOOL_OPEN);
+            ids.extend(b"\n<function=weather>\n<parameter=city>\nLA\n</parameter>\n</function>\n".iter().map(|&b| u32::from(b)));
+            ids.push(TOOL_CLOSE);
+            ids.push(TOOL_OPEN);
+            ids.extend(b"\n<function=bogus>\n</function>\n".iter().map(|&b| u32::from(b)));
+            ids.push(TOOL_CLOSE);
+            let detail = FinishDetail::default();
+            detail.note_suppressed_stop(stop_index);
+            let mut chunks = vec![InferenceChunk::Ready {
+                system_fingerprint: None,
+                prompt_usage: PromptUsage::default(),
+            }];
+            chunks.extend(ids.into_iter().map(|token_id| InferenceChunk::Token { token_id }));
+            chunks.push(InferenceChunk::Finish { finish_reason: finish });
+            let parser = Qwen4MoeOutputParser::new(&enc, false, Vec::new())
+                .with_tools(vec!["weather".into()], false)
+                .with_stream_args(true, outcomes.clone())
+                .with_stop_policy(policy);
+            let calls = run_through_validator(
+                &format!("qwen4_moe/{finish:?}"),
+                parser,
+                ToolSyntax::Qwen4Moe,
+                &tools_vec,
+                policy,
+                detail,
+                chunks,
+                true,
+            )
+            .await;
+            assert_eq!(calls.len(), 1, "qwen4_moe/{finish:?}");
+            assert_eq!(calls[0].0, "weather");
+            assert_eq!(serde_json::from_str::<Value>(&calls[0].1).unwrap(), json!({"city": "NYC"}));
+        }
+    }
+
 }

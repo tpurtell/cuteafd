@@ -75,6 +75,7 @@ pub struct InklingOutputParser {
     channels: usize,
     stop_suppressed: bool,
     allow_post_stop_markers: bool,
+    saw_suppressed_stop: bool,
 }
 
 impl InklingOutputParser {
@@ -85,7 +86,7 @@ impl InklingOutputParser {
         Self { options, mode: Mode::Boundary, pending: String::new(), recipient: String::new(),
             call: String::new(), calls: 0, stop: None, error: None,
             stream_args: ArgStream::new(stream_args), arguments: None, channels: 0,
-            stop_suppressed: false, allow_post_stop_markers: false }
+            stop_suppressed: false, allow_post_stop_markers: false, saw_suppressed_stop: false }
     }
 
     pub fn with_stop_policy(mut self, policy: cuteafd_core::StopPolicy) -> Self {
@@ -99,6 +100,29 @@ impl InklingOutputParser {
         if suppressed {
             self.allow_post_stop_markers = true;
         }
+    }
+
+    pub fn on_suppressed_stop(&mut self) -> Vec<OutputChunk> {
+        self.saw_suppressed_stop = true;
+        self.allow_post_stop_markers = true;
+        let mut out = Vec::new();
+        if self.mode == Mode::Call {
+            if let Ok(drained) = self.drain(true) {
+                out.extend(drained);
+            }
+            if self.mode == Mode::Call {
+                if self.complete_call(&mut out).is_err() {
+                    let raw = std::mem::take(&mut self.call);
+                    self.arguments = None;
+                    if !raw.is_empty() {
+                        out.push(OutputChunk::Raw { content: raw });
+                    }
+                }
+                self.mode = Mode::Text;
+                self.recipient.clear();
+            }
+        }
+        out
     }
 
     pub fn push(&mut self, text: &str) -> Result<Vec<OutputChunk>, InklingParseError> {
@@ -203,6 +227,7 @@ impl InklingOutputParser {
                 (Mode::Call, EOS) => {
                     self.complete_call(&mut out)?;
                     if self.stop_suppressed {
+                        self.saw_suppressed_stop = true;
                         self.mode = Mode::Text;
                         self.recipient.clear();
                     } else {
@@ -213,6 +238,7 @@ impl InklingOutputParser {
                 }
                 (Mode::Boundary | Mode::Header | Mode::Text | Mode::Thinking, EOS) => {
                     if self.stop_suppressed {
+                        self.saw_suppressed_stop = true;
                         if matches!(self.mode, Mode::Boundary | Mode::Header) {
                             self.mode = Mode::Text;
                             self.channels += 1;
@@ -228,8 +254,9 @@ impl InklingOutputParser {
                 (Mode::Boundary | Mode::Header, TEXT | "<|content_tool_error|>" | "<|content_invoke_tool_text|>") => {
                     self.mode = Mode::Text; self.channels += 1;
                 }
-                (Mode::Boundary | Mode::Header, CALL) if self.options.tools.is_none()
-                    && (self.stop_suppressed || self.allow_post_stop_markers) => {
+                (Mode::Boundary | Mode::Header, CALL)
+                    if self.saw_suppressed_stop
+                        || (self.options.tools.is_none() && (self.stop_suppressed || self.allow_post_stop_markers)) => {
                     self.mode = Mode::Text; self.channels += 1;
                 }
                 (Mode::Boundary | Mode::Header, CALL) => {
@@ -352,4 +379,5 @@ impl TextParser for InklingOutputParser {
     fn tool_calls(&self) -> usize { self.calls }
     fn error(&self) -> Option<String> { self.error.as_ref().map(ToString::to_string) }
     fn set_stop_suppressed(&mut self, suppressed: bool) { InklingOutputParser::set_stop_suppressed(self, suppressed) }
+    fn on_suppressed_stop(&mut self) -> Vec<OutputChunk> { InklingOutputParser::on_suppressed_stop(self) }
 }

@@ -51,7 +51,7 @@ use deepseek_recipe::stream::state_machine::{
 
 use crate::openai::chat::glm5::TextParser;
 use crate::openai::chat::glm5::parser::GlmStop;
-use crate::openai::chat::stream_args::{ArgStream, name_is_readable};
+use crate::openai::chat::stream_args::{ArgStream, held_prefix, name_is_readable};
 
 /// The DSML tool-call envelope opener; a call's content is returned from here.
 const DSML_BEGIN: &str = "<｜DSML｜";
@@ -163,6 +163,14 @@ pub struct DeepseekOutputParser {
     /// The open call's `ToolCall` was emitted to the client: a call that turns
     /// out unreadable has already been streamed and cannot be retracted.
     streamed: bool,
+    /// Retained client stop sequences for plain-text streaming after a
+    /// suppressed stop detaches `StateMachine`.
+    stop_sequences: Vec<String>,
+    /// True once a suppressed stop occurred; subsequent tokens stream as plain
+    /// text without re-entering DSML tool-call parsing.
+    saw_suppressed_stop: bool,
+    /// Trailing buffer used for client stop-sequence matching in post-stop plain text.
+    post_stop_pending: String,
 }
 
 impl DeepseekOutputParser {
@@ -173,6 +181,12 @@ impl DeepseekOutputParser {
     /// [`Self::new`] with the streaming knob set explicitly, so tests and the
     /// router can enable it without touching process env.
     pub fn with_stream_args(options: ParsingOptions, stream_args: bool) -> Self {
+        let stop_sequences = options
+            .stop_sequences
+            .iter()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect();
         Self {
             machine: Some(StateMachine::new(options)),
             chunks: VecDeque::new(),
@@ -193,10 +207,71 @@ impl DeepseekOutputParser {
             pending: String::new(),
             stream_args: ArgStream::new(stream_args),
             streamed: false,
+            stop_sequences,
+            saw_suppressed_stop: false,
+            post_stop_pending: String::new(),
         }
     }
 
+    pub fn on_suppressed_stop(&mut self) -> Vec<OutputChunk> {
+        self.saw_suppressed_stop = true;
+        let mut out = Vec::new();
+        if let Some(machine) = self.machine.take() {
+            out.extend(self.apply_actions(machine.finish()));
+        }
+        if self.open {
+            self.lose(&mut out);
+        } else if self.closing {
+            let index = self.retained.len();
+            self.flush_lost(index, &mut out);
+        }
+        out
+    }
+
+    fn push_post_stop(&mut self, text: &str, finishing: bool) -> Vec<OutputChunk> {
+        if self.stop.is_some() {
+            return Vec::new();
+        }
+        self.post_stop_pending.push_str(text);
+        if self.post_stop_pending.is_empty() {
+            return Vec::new();
+        }
+        if let Some((at, seq)) = self
+            .stop_sequences
+            .iter()
+            .filter_map(|s| self.post_stop_pending.find(s.as_str()).map(|at| (at, s)))
+            .min_by(|a, b| a.0.cmp(&b.0).then(b.1.len().cmp(&a.1.len())))
+        {
+            let before: String = self.post_stop_pending.drain(..at).collect();
+            self.stop = Some(GlmStop::Sequence(seq.clone()));
+            self.post_stop_pending.clear();
+            return if before.is_empty() {
+                Vec::new()
+            } else {
+                vec![OutputChunk::Raw { content: before }]
+            };
+        }
+        let hold = if finishing {
+            0
+        } else {
+            self.stop_sequences
+                .iter()
+                .map(|s| held_prefix(&self.post_stop_pending, s.as_str()))
+                .max()
+                .unwrap_or(0)
+        };
+        let emit = self.post_stop_pending.len() - hold;
+        if emit == 0 {
+            return Vec::new();
+        }
+        let content: String = self.post_stop_pending.drain(..emit).collect();
+        vec![OutputChunk::Raw { content }]
+    }
+
     fn push_text(&mut self, text: &str) -> Vec<OutputChunk> {
+        if self.saw_suppressed_stop {
+            return self.push_post_stop(text, false);
+        }
         let actions = self.machine.as_mut().expect("a machine until finish").feed(text);
         self.chunks.push_back(Some(text.to_owned()));
         self.apply_actions(actions)
@@ -623,6 +698,9 @@ impl TextParser for DeepseekOutputParser {
     }
 
     fn finish(&mut self) -> Vec<OutputChunk> {
+        if self.saw_suppressed_stop {
+            return self.push_post_stop("", true);
+        }
         let mut outputs = match self.machine.take() {
             Some(machine) => self.apply_actions(machine.finish()),
             None => Vec::new(),
@@ -644,6 +722,10 @@ impl TextParser for DeepseekOutputParser {
 
     fn tool_calls(&self) -> usize {
         self.calls
+    }
+
+    fn on_suppressed_stop(&mut self) -> Vec<OutputChunk> {
+        DeepseekOutputParser::on_suppressed_stop(self)
     }
 }
 

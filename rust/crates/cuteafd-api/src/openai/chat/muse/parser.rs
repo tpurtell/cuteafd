@@ -129,6 +129,7 @@ pub struct MuseOutputParser {
     /// The parameter whose value is being streamed.
     stream_param: Option<StreamParam>,
     stop_suppressed: bool,
+    saw_suppressed_stop: bool,
 }
 
 impl MuseOutputParser {
@@ -147,7 +148,7 @@ impl MuseOutputParser {
             stream_state: StreamState::SeekCalls, stream_args_open: false, stream_call_complete: false,
             stream_failed: false, stream_block_closed: false, stream_tool_name: String::new(),
             stream_seen_keys: Vec::new(), stream_arg_count: 0, stream_param: None,
-            stop_suppressed: false }
+            stop_suppressed: false, saw_suppressed_stop: false }
     }
 
     pub fn with_stop_policy(mut self, policy: cuteafd_core::StopPolicy) -> Self {
@@ -157,6 +158,21 @@ impl MuseOutputParser {
 
     pub fn set_stop_suppressed(&mut self, suppressed: bool) {
         self.stop_suppressed = suppressed;
+    }
+
+    pub fn on_suppressed_stop(&mut self) -> Vec<OutputChunk> {
+        self.saw_suppressed_stop = true;
+        let mut out = Vec::new();
+        if self.mode == Mode::Body {
+            while self.step(true, &mut out) {}
+            if self.mode == Mode::Body {
+                self.end_message(&mut out);
+                self.recipient = Recipient::Visible;
+                self.body.clear();
+                self.stream_reset();
+            }
+        }
+        out
     }
 
     pub fn push(&mut self, text: &str) -> Vec<OutputChunk> {
@@ -205,6 +221,7 @@ impl MuseOutputParser {
             .map(|index| (index, *marker))).min();
         if let Some((index, marker)) = end.filter(|(index, _)| message.is_none_or(|at| *index < at)) {
             if self.stop_suppressed {
+                self.saw_suppressed_stop = true;
                 self.pending.drain(..index + marker.len());
                 self.recipient = Recipient::Visible;
                 self.body.clear();
@@ -231,6 +248,10 @@ impl MuseOutputParser {
         let header: String = self.pending.drain(..index + MESSAGE.len()).collect();
         let recipient = recipient(&header[..index]);
         if let Recipient::Tool(name) = &recipient {
+            if self.saw_suppressed_stop {
+                self.open(Recipient::Visible);
+                return true;
+            }
             if self.options.tools.is_none() {
                 if self.stop_suppressed {
                     self.open(Recipient::Visible);
@@ -305,6 +326,7 @@ impl MuseOutputParser {
             Marker::EndOfTurn => {
                 self.end_message(out);
                 if self.stop_suppressed {
+                    self.saw_suppressed_stop = true;
                     self.recipient = Recipient::Visible;
                     self.body.clear();
                     self.stream_reset();
@@ -617,6 +639,7 @@ impl TextParser for MuseOutputParser {
     fn stop(&self) -> Option<&GlmStop> { MuseOutputParser::stop(self) }
     fn tool_calls(&self) -> usize { MuseOutputParser::tool_calls(self) }
     fn set_stop_suppressed(&mut self, suppressed: bool) { MuseOutputParser::set_stop_suppressed(self, suppressed) }
+    fn on_suppressed_stop(&mut self) -> Vec<OutputChunk> { MuseOutputParser::on_suppressed_stop(self) }
 }
 
 /// The recipient of a header (`<|start|>assistant to=NAME`, or ` to=NAME`
