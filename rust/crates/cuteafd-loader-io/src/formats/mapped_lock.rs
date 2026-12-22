@@ -67,7 +67,7 @@ pub enum LockOutcome {
 }
 
 /// What a lock asks of its surroundings; tests supply their own.
-pub struct LockHost<'a> {
+pub(crate) struct LockHost<'a> {
     pub policy: LockPolicy,
     /// Bytes read and locked between two margin checks.
     pub piece: usize,
@@ -85,7 +85,7 @@ pub struct LockHost<'a> {
 
 /// Wait for readiness, lock `table` whole if the host has room, then hold it
 /// until memory runs short or `stop`. Nothing is locked when this returns.
-pub fn lock_when_ready(name: &str, table: &MappedTable, stop: &AtomicBool, host: &LockHost<'_>) -> LockOutcome {
+pub(crate) fn lock_when_ready(name: &str, table: &MappedTable, stop: &AtomicBool, host: &LockHost<'_>) -> LockOutcome {
     let total = table.warm_bytes();
     if total == 0 { return LockOutcome::Resident; }
     while !(host.ready)() {
