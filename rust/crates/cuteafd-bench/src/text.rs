@@ -4,11 +4,49 @@ use std::sync::OnceLock;
 pub const PROMPT_CONTENT: &str = "realistic-v1";
 const CHUNK_TOKENS: usize = 32;
 
+// Prompt construction is synchronous, before requests fan out to workers.
+// Scope the entire check so shared helpers inherit the caller's stream.
+tokio::task_local! {
+    static STREAM: (String, std::cell::Cell<u64>);
+}
+
+#[derive(Default)]
+struct NonceStreams(std::sync::Mutex<std::collections::BTreeMap<&'static str, u64>>);
+
+impl NonceStreams {
+    fn run<T>(&self, seed: &str, name: &'static str, f: impl FnOnce() -> T) -> T {
+        // Repeated passes on a server must remain cold, even after cancellation.
+        let attempt = {
+            let mut counts = self.0.lock().expect("nonce stream counters");
+            let count = counts.entry(name).or_default();
+            *count += 1;
+            *count
+        };
+        let prefix = prompt_sha256(&format!("{seed}/{name}/{attempt}"));
+        STREAM.sync_scope((prefix, std::cell::Cell::new(0)), f)
+    }
+}
+
+/// Optional checks (in particular spec_lossless) cannot advance another
+/// check's seeded prompts. Names are static benchmark IDs, never run IDs.
+pub(crate) fn with_nonce_stream<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
+    static STREAMS: NonceStreams = NonceStreams(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    match std::env::var("CUTEAFD_BENCH_NONCE_SEED") {
+        Ok(seed) if !seed.is_empty() => STREAMS.run(&seed, name, f),
+        _ => f(),
+    }
+}
+
 /// A short unique tag for one request.
 pub fn nonce() -> String {
-    // A fixed seed lets independent fresh servers run the same benchmark
-    // prompts. The sequence still keeps unrelated probes from sharing a cache
-    // prefix. Ordinary runs retain random nonces.
+    if let Ok(tag) = STREAM.try_with(|(prefix, count)| {
+        let i = count.get();
+        count.set(i + 1);
+        format!("{}-{i:010}", &prefix[..16])
+    }) {
+        return tag;
+    }
+    // Standalone requests outside the in-server panel runner (e.g. sweep).
     if let Ok(seed) = std::env::var("CUTEAFD_BENCH_NONCE_SEED") {
         if !seed.is_empty() {
             static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -130,6 +168,44 @@ mod tests {
         assert_ne!(corpus(7, 8192), corpus(10, 8192));
         assert_ne!(nonce(), nonce());
         assert!(corpus(0, 0).is_empty());
+    }
+
+    #[test]
+    fn seeded_panel_prompts_match_with_and_without_speculation() {
+        use crate::panels::{catalog, speed::{distinct_texts, CONTENT}};
+
+        let arm = |drafts, seed: &str| {
+            let streams = NonceStreams::default();
+            let mut prompts = Vec::new();
+            streams.run(seed, "baseline.card", || {
+                let _ = nonce();
+                streams.run(seed, "spec_lossless", || {
+                    if drafts { let _ = nonce(); }
+                });
+                for check in ["template", "c1_c4"] {
+                    prompts.push(streams.run(seed, check, nonce));
+                }
+                prompts.push(nonce());
+            });
+            for panel in catalog() {
+                for _ in 0..2 {
+                    streams.run(seed, panel.id(), || match panel.id() {
+                        "decode_content" => prompts.extend(CONTENT.map(|(_, text)| format!("[{}] {text}", nonce()))),
+                        "concurrency" => {
+                            for wave in [1, 0] {
+                                prompts.extend(distinct_texts(8, wave, |_| nonce()));
+                            }
+                        }
+                        _ => prompts.push(nonce()),
+                    });
+                }
+            }
+            prompts
+        };
+        let off = arm(false, "pair-a");
+        assert_eq!(off, arm(true, "pair-a"));
+        assert_ne!(off, arm(false, "pair-b"));
+        assert_eq!(off.iter().collect::<std::collections::HashSet<_>>().len(), off.len());
     }
 
     #[test]

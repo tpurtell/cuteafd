@@ -112,7 +112,15 @@ selections are validated before launch and checked against the finished report.
 Serving instance names use a short hash suffix to stay within run.sh's 41-byte
 limit; WIP arm identities remain unchanged. `--interleave --matched-prompts`
 replays the same `CUTEAFD_BENCH_NONCE_SEED` sequence across fresh arm servers,
-with a new recorded seed per pair. Basic/decode-content requests remain greedy
+with a new recorded seed per pair. Each baseline check and panel has its
+own seeded sequence. Skipping a check leaves the other prompts unchanged.
+For older builds with a shared counter, running the baseline with a drafter
+consumed one extra tag in `spec_lossless`. Treat subsequent drafts-on/off
+`decode_content`, `concurrency` and `draft_mix` speed comparisons as unpaired
+unless their timed prompt hashes match. Fixed `baseline.card` decode prompts,
+external sweeps and runs that skipped the baseline avoid this particular shift.
+
+Basic/decode-content requests remain greedy
 with their fixed token limits. Authenticated console rounds report per-request
 emitted tok/s (first-token-to-retirement decode time), tokens/step and ms/step
 (round service time); round-service tok/s is reported separately. Missing or different first-request token hashes fail the pair. This

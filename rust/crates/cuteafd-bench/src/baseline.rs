@@ -121,10 +121,10 @@ impl Run<'_> {
         self.info.configuration.settings.iter().find(|s| s.name == name).and_then(|s| s.value.as_deref())
     }
 
-    fn check(&mut self, id: &str, title: &str, run: impl FnOnce(&mut Self, &mut Check) -> Result<()>) {
+    fn check(&mut self, id: &'static str, title: &str, run: impl FnOnce(&mut Self, &mut Check) -> Result<()>) {
         let started = Instant::now();
         let mut check = Check::new(id, title);
-        if let Err(error) = run(self, &mut check) {
+        if let Err(error) = crate::text::with_nonce_stream(id, || run(self, &mut check)) {
             if error.downcast_ref::<crate::client::Cancelled>().is_some() {
                 check.status = CheckStatus::Pending;
                 check.summary = "cancelled".into();

@@ -754,8 +754,8 @@ impl Bench {
                 self.begin(active, "baseline", estimate, remaining, total, 1, 1, progress);
                 let thermal_mark = client.thermal_mark();
                 let attempt = self.baseline_runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let mut b = crate::baseline::run(&client, &info, progress, &active.id, &fingerprint, max_context,
-                    max_output, attempt)?;
+                let mut b = crate::text::with_nonce_stream("baseline.card", || crate::baseline::run(&client, &info, progress, &active.id, &fingerprint, max_context,
+                    max_output, attempt))?;
                 b.thermal = client.thermal_since(thermal_mark);
                 remaining -= estimate;
                 if b.quality.status != crate::report::CheckStatus::Pending {
@@ -802,7 +802,7 @@ impl Bench {
                 let counters_before = panels::common::phase_counters(&client);
                 let thermal_mark = client.thermal_mark();
                 let fabric_mark = client.fabric_mark();
-                let outcome = panel.run(&ctx);
+                let outcome = crate::text::with_nonce_stream(panel.id(), || panel.run(&ctx));
                 let fabric = client.fabric_since(fabric_mark, &format!("{}/pass{pass}", panel.id()), false);
                 let thermal = client.thermal_since(thermal_mark);
                 let counters_after = panels::common::phase_counters(&client);
