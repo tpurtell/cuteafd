@@ -857,8 +857,8 @@ def _validate_dense_fitq2(values):
             _load_fitq2_manifest_container(manifest_path, require_tile_order=False)
 
 
-def fitq2_native_scope(family, values) -> str:
-    """Derive the routed FITQ 2.0 AOT package suffix and FP32 row-scale width from fitq_manifest.json."""
+def fitq2_native_scopes(family, values) -> tuple[str, str | None]:
+    """Return independent target and optional RTX draft package suffixes."""
     if family not in _FITQ2_FAMILIES:
         raise ValueError(
             f'FITQ 2.0 checkpoints run on GLM 5.3 Flash, Qwen4 MoE and NemoChonk only, not {family}'
@@ -924,12 +924,19 @@ def fitq2_native_scope(family, values) -> str:
     if not isinstance(tensors, dict) or not tensors:
         raise ValueError(f'invalid FITQ 2.0 manifest {manifest_path}: missing or empty tensors map')
 
+    # DenseRank::mtp binds a single NextN bank after the GLM Flash backbone.
+    text = config.get('text_config') or config
+    draft_prefix = None
+    if family == 'glm5_flash' and backbone_layers and text.get('num_nextn_predict_layers') == 1:
+        draft_prefix = f'model.language_model.layers.{backbone_layers}.mlp.experts.'
+    draft_codes: dict[str, set[str]] = {}
     layer_codes: dict[str, set[str]] = {}
     for name, record in tensors.items():
         if not isinstance(name, str) or not name or not isinstance(record, dict):
             raise ValueError(f'invalid tensor record {name!r} in FITQ 2.0 manifest {manifest_path}')
         kind = record.get('kind')
-        if kind == 'signs' or _is_mtp_tensor(name, backbone_layers):
+        draft = draft_prefix is not None and name.startswith(draft_prefix)
+        if kind == 'signs' or (not draft and _is_mtp_tensor(name, backbone_layers)):
             continue
         routed = is_routed_tensor(name)
         if kind in ('packed', 'plain8'):
@@ -968,8 +975,16 @@ def fitq2_native_scope(family, values) -> str:
             raise ValueError(
                 f'FITQ 2.0 routed expert {name} in {manifest_path} must have kind="packed", got {kind!r}'
             )
-        layer_codes.setdefault(name.split('.experts.')[0], set()).add(record['code'])
+        bank = draft_codes if draft else layer_codes
+        bank.setdefault(name.split('.experts.')[0], set()).add(record['code'])
 
+    registry = _load_fitq_aot_registry()
+    target = _fitq2_bank_scope(family, manifest_path, layer_codes, registry)
+    draft_scope = _fitq2_bank_scope(family, manifest_path, draft_codes, registry) if draft_codes else None
+    return target, draft_scope
+
+
+def _fitq2_bank_scope(family, manifest_path, layer_codes, registry) -> str:
     routed_codes = set().union(*layer_codes.values())
     if not routed_codes:
         raise ValueError(f'FITQ 2.0 manifest {manifest_path} has no active backbone routed experts')
@@ -977,7 +992,6 @@ def fitq2_native_scope(family, values) -> str:
     if unknown:
         raise ValueError(f'unsupported FITQ 2.0 routed expert code(s) {unknown} in {manifest_path}')
     markers = {_FITQ2_ROUTED_MARKERS[code] for code in routed_codes}
-    registry = _load_fitq_aot_registry()
     # As fitq2_routed_abi in cuteafd-loader-placement: a pair package serves every layer, or the slot package of
     # the smallest class that holds every code does (#1053).
     pairs = [_FITQ2_UNIFORM_PAIRS[code] for code in markers if code in _FITQ2_UNIFORM_PAIRS] if len(markers) == 1 else [
@@ -1283,7 +1297,7 @@ def family_scopes(cards, config_reader):
                 )
             fmt = expert_format(family, values)
             if fmt == 'fitq':
-                native = fitq2_native_scope(family, values)
+                native, _ = fitq2_native_scopes(family, values)
                 scopes.add(geom + native)
                 if count:
                     blocks = (4096 if geom == 'nemochonk_nano' else 7168) // 128
@@ -1313,7 +1327,7 @@ def family_scopes(cards, config_reader):
             env['CUTEAFD_WIP_QWEN4_MOE_AOT'] = 'ON'
             fmt = expert_format(family, values)
             if fmt == 'fitq':
-                native = fitq2_native_scope(family, values)
+                native, _ = fitq2_native_scopes(family, values)
                 scopes.add('qwen4moe' + native)
                 if count:
                     if count not in (1, 2, 4):
@@ -1350,8 +1364,11 @@ def family_scopes(cards, config_reader):
                 if fam == 'glm5_flash' and fmt == 'fitq':
                     if not 0 <= count <= 8:
                         raise ValueError(f'invalid Spark TP {count}')
-                    native = fitq2_native_scope(family, values)
+                    native, draft = fitq2_native_scopes(family, values)
                     scopes.add('glmf' + native)
+                    if draft:
+                        # The draft stays on RTX even when the target spans Sparks.
+                        scopes_before.add('glmf' + draft)
                     if count:
                         blocks = 2048 // 128
                         if blocks % count != 0:
