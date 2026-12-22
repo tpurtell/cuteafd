@@ -5250,4 +5250,224 @@ mod tests {
         );
         Ok(())
     }
+
+    /// Regression test for `#31631`: separated SM120 coordinator `plan_fitq2_spark_admission`
+    /// budgets exact SM121 workspace bounds (`542,408,928 B` device, `665,600 B` pinned for
+    /// 2 Sparks; exact 4-Spark SM121 bound for 4 Sparks) and reconciles the real live
+    /// `ostrich.log` receipt (`+1 B` still fails closed).
+    #[test]
+    fn separated_fitq2_spark_admission_reconciles_live_sm121_receipt_for_2_and_4_sparks() -> Result<()> {
+        use cuteafd_core::{
+            ModelAdmissionResponse, RemoteEngramAdmissionOutcome, RuntimeSample,
+            SparkRuntimeInventory,
+        };
+        use cuteafd_loader_nemochonk::{
+            families::nemochonk::{fitq2::Fitq2Catalog, workspace},
+            plan::families::nemochonk::{
+                header_inventory,
+                tests::{
+                    flash_params_json, write_fitq2_nemochonk_snapshot_with_sha,
+                    write_synthetic_nemochonk_fitq2_program_bank, Fitq2BankFixtureOpts,
+                    Fitq2FixtureOpts,
+                },
+            },
+        };
+        use cuteafd_loader_placement::{
+            plan::{
+                checkpoint::{CheckpointView, CoreView},
+                fitq_prefill,
+            },
+            placement::{planner as p, SparkWorkingSet},
+        };
+        use cuteafd_loader_plan::plan::{MediaMode, PlanInput};
+        use sha2::{Digest, Sha256};
+
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let ckpt_dir = tempfile::tempdir()?;
+        let cfg = write_fitq2_nemochonk_snapshot_with_sha(
+            ckpt_dir.path(),
+            &flash_params_json(),
+            &Fitq2FixtureOpts {
+                routed_codes: vec!["fq2p5", "fq3p5"],
+                include_mtp: false,
+                ..Default::default()
+            },
+            &sha,
+        );
+        let view = CheckpointView::select(ckpt_dir.path(), CoreView::Original)?;
+        let cat = Fitq2Catalog::open(&cfg, &view, 1)?;
+        let input = PlanInput::open_view_with_families(&view, cuteafd_loader_nemochonk::FAMILIES)?;
+        let bank_dir = tempfile::tempdir()?;
+        let manifest = write_synthetic_nemochonk_fitq2_program_bank(
+            bank_dir.path(),
+            &cfg,
+            &cat,
+            &Fitq2BankFixtureOpts {
+                rtx_worlds: vec![1],
+                spark_worlds: vec![],
+                include_mtp: false,
+                ..Default::default()
+            },
+        );
+        let geom = recipe::geometry(&cfg);
+        let trunk_sublayers: Vec<usize> = cfg
+            .moe_blocks()
+            .into_iter()
+            .map(|b| cfg.blocks[b].mixer_sublayer)
+            .collect();
+        let backend = cat.routed_backend();
+
+        for (world, expected_device, expected_pinned) in [
+            // 2 Sparks (`width = 3584`): exact live `#993` `ostrich.log` receipt (`#31631`).
+            (2usize, 542_408_928u64, 665_600u64),
+            // 4 Sparks (`width = 1792`): decode `14,971,564` + prefill `324,439,604` = `339,411,168 B`.
+            (4usize, 339_411_168u64, 665_600u64),
+        ] {
+            let executions = recipe::spark_executions_for(&cfg, &backend, 64, 2752, 3)?;
+            let width = u32::try_from(cfg.moe.expert_hidden_dim / world)?;
+            let expected_ws = workspace::spark_exl3_workspace(&cfg, width, &executions)?;
+            assert_eq!(
+                (expected_ws.device_bytes, expected_ws.pinned_bytes),
+                (expected_device, expected_pinned),
+                "world={world} Spark SM121 workspace bound"
+            );
+
+            let inv = header_inventory(&cfg, &input, false, 1, world)?;
+            let solve_settings = recipe::Settings {
+                context: p::Context::resolve(262_144, Some(262_144)),
+                pool: Some(262_144),
+                target: None,
+                slots: 16,
+                marks: 2,
+                decode_rows: 64,
+                device_sampling: true,
+                prefill: p::PrefillShape { rows: 2752, waves: 3 },
+                kv: cuteafd_loader_placement::family_options::NemoChonkKvFormats::DEFAULT,
+                onboard: p::Pin::Exact(0),
+                mtp: false,
+                vision: MediaMode::Off,
+                vision_replicas: 1,
+                vision_peer_ranks: None,
+                media_cache_bytes: 0,
+                graphs: false,
+                host_prefix: None,
+                replies: Default::default(),
+                weight_limit: None,
+                peer_diagnostics: false,
+                rtx_expert_workspace: None,
+                mtp_expert_workspace: None,
+                fitq_prefill: fitq_prefill::Request::Exact,
+                trellis_scratch: None,
+                head_trellis_scratch: None,
+                mtp_trellis_scratch: None,
+                spark_exl3_workspaces: None,
+            };
+            let link = recipe::spark_link_for(&cfg, world, &solve_settings, inv.spark_ingress())
+                .map_err(|r| anyhow::anyhow!("spark_link_for: {r}"))?
+                .into_iter()
+                .next()
+                .expect("Spark link");
+            let model = ModelAdmission::for_clients(
+                geom,
+                link.geometry().endpoints.endpoint,
+                link.geometry().endpoints.rings,
+                1,
+                executions,
+            )?;
+            let working = SparkWorkingSet {
+                rtx_layers: vec![],
+                spark_layers: trunk_sublayers.clone(),
+                spark_ranks: world,
+                prefill_lanes: 1,
+            };
+            let gate_req = fitq2::Fitq2ProgramBankRequest {
+                manifest_path: &manifest,
+                rtx_gpus: 1,
+                sparks: world,
+                onboard_layers: 0,
+                mtp: false,
+                decode_rows: 64,
+                prefill_rows: 2752,
+                prefill_waves: 3,
+                fitq_prefill: fitq_prefill::Request::Exact,
+            };
+            let gate_report = gate_fitq2_native_before_mount(
+                &cfg,
+                &cat,
+                &gate_req,
+                Fitq2RoutedPlacementCheck {
+                    has_legacy_expert_catalog: false,
+                    drafting: false,
+                    mtp_is_exl3: false,
+                },
+            )?;
+            assert!(!gate_report.spark_bank_verified_locally);
+
+            let admission = plan_fitq2_spark_admission(
+                &cfg,
+                &cat,
+                &view,
+                geom,
+                &working,
+                1,
+                world,
+                model,
+                fitq_prefill::Policy::Exact,
+                &manifest,
+                None,
+                Some(&gate_report),
+                &vec![128usize << 30; world],
+            )?;
+            assert!(admission.execution_owners_are_upper_bounds());
+            assert_eq!(
+                admission.execution_owners(),
+                Some(vec![expected_ws; world].as_slice())
+            );
+
+            let (_, assignments) = admission.admitted();
+            let reports: Vec<ModelAdmissionResponse> = assignments
+                .iter()
+                .map(|a| ModelAdmissionResponse {
+                    rank: a.rank,
+                    resident_bytes: a.resident_bytes,
+                    slices: a.slices.clone(),
+                    runtime: SparkRuntimeInventory {
+                        detail: Default::default(),
+                        sample: RuntimeSample {
+                            device: 0,
+                            total_bytes: 130_594_156_544,
+                            free_bytes: 75_438_268_416,
+                            context_bytes: 269_484_032,
+                            module_bytes: 0,
+                            sms: 48,
+                            arch: "sm_121".into(),
+                            driver: "13.0".into(),
+                        },
+                        workspace_bytes: expected_device,
+                        pinned_workspace_bytes: expected_pinned,
+                    },
+                    mapped_ring_bytes: a.io.mapped_rings,
+                    host_exchange_bytes: a.io.host_exchange,
+                    row_indices_bytes: a.io.row_indices,
+                    remote_engram: RemoteEngramAdmissionOutcome::NotRequested,
+                })
+                .collect();
+            admission.reconcile_for_test(&reports)?;
+
+            // +1 byte over exact SM121 receipt still fails closed.
+            let mut over_dev = reports.clone();
+            over_dev[0].runtime.workspace_bytes = expected_device + 1;
+            assert!(
+                admission.reconcile_for_test(&over_dev).is_err(),
+                "world={world}: +1 B device workspace must fail reconciliation"
+            );
+            let mut over_pin = reports;
+            over_pin[0].runtime.pinned_workspace_bytes = expected_pinned + 1;
+            assert!(
+                admission.reconcile_for_test(&over_pin).is_err(),
+                "world={world}: +1 B pinned workspace must fail reconciliation"
+            );
+        }
+        Ok(())
+    }
 }

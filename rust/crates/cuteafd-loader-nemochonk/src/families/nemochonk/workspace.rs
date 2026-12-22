@@ -868,41 +868,463 @@ pub fn trellis_scratch_bytes(
     })
 }
 
-/// Offline RTX EXL3/FITQ routed-expert workspace bound when `s.rtx_expert_workspace` is not
-/// overridden by an installed package manifest (matches `Exl3Tp2::workspace_bytes_for`).
+/// Maximum SM count compiled into SM120/SM121 EXL3 AOT workspaces
+/// (`b12x/moe/_shared/kernels/w4a16/mixed_trellis.py`: `EXL3_AOT_MAX_SMS`).
+const SM120_EXL3_AOT_MAX_SMS: u64 = 188;
+const SM121_EXL3_AOT_MAX_SMS: u64 = 48;
+/// Minimum direct-owner allocation floor enforced by `Exl3WorkspaceLayout::from_manifests`.
+const EXL3_MIN_OWNER_BYTES: u64 = 16;
+
+/// Mirror `b12x.moe._shared.kernels.w4a16.host.max_packed_route_slots`.
+fn exl3_max_packed_route_slots(numel: u64, block_size: u64, num_experts: u64) -> Result<u64> {
+    ensure!(block_size > 0, "EXL3 route block_size must be positive");
+    let pad = product("EXL3 route slot padding", &[num_experts, block_size - 1])?;
+    let mut slots = numel
+        .checked_add(pad)
+        .context("EXL3 max_packed_route_slots overflows")?;
+    if numel < num_experts {
+        let direct = product("EXL3 small-numel route slots", &[numel, block_size])?;
+        slots = slots.min(direct);
+    }
+    Ok(slots)
+}
+
+/// Mirror `b12x.moe._shared.kernels.w4a16.host.route_pack_capacity`: returns
+/// `(bucketed_route_slots, bucketed_route_blocks)`.
+fn exl3_route_pack_capacity(
+    cap: u64,
+    topk: u64,
+    block_size: u64,
+    num_experts: u64,
+) -> Result<(u64, u64)> {
+    let tok_cap = cap
+        .max(1)
+        .checked_next_power_of_two()
+        .context("EXL3 route token bucket overflows u64")?;
+    let numel_cap = product("EXL3 route bucket numel", &[tok_cap, topk])?;
+    let slots = exl3_max_packed_route_slots(numel_cap, block_size, num_experts)?.max(1);
+    let blocks = slots.div_ceil(block_size).max(1);
+    Ok((slots, blocks))
+}
+
+/// Mirror `b12x.moe._shared.kernels.w4a16.host.packed_gemm_scratch_elements * 4` (FP32).
+fn exl3_packed_gemm_scratch_bytes(
+    size_n: u64,
+    raw_route_slots: u64,
+    block_size: u64,
+    sms: u64,
+) -> Result<u64> {
+    let cap_elems = product("EXL3 GEMM scratch cap", &[sms, 4, block_size, 256])?;
+    let mut elems =
+        product("EXL3 GEMM scratch elements", &[size_n, raw_route_slots])?.min(cap_elems);
+    if block_size == 8 {
+        elems = elems
+            .checked_mul(2)
+            .context("EXL3 block-8 GEMM scratch overflows")?;
+    }
+    product("EXL3 GEMM scratch bytes", &[elems.max(1), 4])
+}
+
+/// Exact direct-owner buffer byte breakdown for one ungated (`clamped_relu2`) NemoChonk
+/// EXL3/FITQ capacity specialization, matching `b12x`'s `_make_mixed_trellis_buffers` +
+/// `export_b12x_exl3_aot.py` (`rotation_up` and `fc2` alias `rotation_gate`; `fc1` is
+/// single-width `1 * width`; `workspace` is zero-on-create private per retained capacity).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UngatedExl3CapacityBuffers {
+    pub rotation_gate: u64,
+    pub fc1: u64,
+    pub activated: u64,
+    pub output: u64,
+    pub packed_route_indices: u64,
+    pub block_expert_ids: u64,
+    pub packed_route_count: u64,
+    pub expert_offsets: u64,
+    pub expert_counts: u64,
+    pub fc1_scratch: u64,
+    pub fc2_scratch: u64,
+    pub workspace: u64,
+}
+
+impl UngatedExl3CapacityBuffers {
+    /// Raw manifest `unique_execution_buffer_bytes` (sum of all 12 direct buffer owners
+    /// before `Exl3WorkspaceLayout`'s `.max(16)` allocation floor).
+    pub fn unique_execution_buffer_bytes(&self) -> Result<u64> {
+        let parts = [
+            self.rotation_gate,
+            self.fc1,
+            self.activated,
+            self.output,
+            self.packed_route_indices,
+            self.block_expert_ids,
+            self.packed_route_count,
+            self.expert_offsets,
+            self.expert_counts,
+            self.fc1_scratch,
+            self.fc2_scratch,
+            self.workspace,
+        ];
+        parts.iter().try_fold(0u64, |acc, &b| {
+            acc.checked_add(b)
+                .context("NemoChonk ungated EXL3 unique_execution_buffer_bytes overflows")
+        })
+    }
+
+    fn compute(
+        hidden: u64,
+        width: u64,
+        experts: u64,
+        topk: u64,
+        cap: u64,
+        block_size: u64,
+        sms: u64,
+        output_elem_bytes: u64,
+    ) -> Result<Self> {
+        let routes = product("EXL3 routed rows", &[cap, topk])?;
+        let raw_slots = exl3_max_packed_route_slots(routes, block_size, experts)?;
+        let (bucket_slots, bucket_blocks) =
+            exl3_route_pack_capacity(cap, topk, block_size, experts)?;
+        let ws_words = product("EXL3 workspace SM words", &[sms, 4])?
+            .checked_add(2)
+            .context("EXL3 workspace words overflow")?;
+        Ok(Self {
+            rotation_gate: product("EXL3 rotation_gate", &[routes, hidden, 2])?,
+            fc1: product("EXL3 fc1", &[routes, width, 2])?,
+            activated: product("EXL3 activated", &[routes, width, 2])?,
+            output: product("EXL3 output", &[cap, hidden, output_elem_bytes])?,
+            packed_route_indices: product("EXL3 packed_route_indices", &[bucket_slots, 4])?,
+            block_expert_ids: product("EXL3 block_expert_ids", &[bucket_blocks, 4])?,
+            packed_route_count: 4,
+            expert_offsets: product(
+                "EXL3 expert_offsets",
+                &[experts.checked_add(1).context("num_experts + 1 overflows")?, 4],
+            )?,
+            expert_counts: product("EXL3 expert_counts", &[experts, 4])?,
+            fc1_scratch: exl3_packed_gemm_scratch_bytes(width, raw_slots, block_size, sms)?,
+            fc2_scratch: exl3_packed_gemm_scratch_bytes(hidden, raw_slots, block_size, sms)?,
+            workspace: product("EXL3 workspace", &[ws_words, 4])?,
+        })
+    }
+}
+
+/// SM121 Spark packed-route M block for ungated NemoChonk (`package_exl3_aot.py`:
+/// cooperative `route_block = 8` for decode `<= 128`, warp-specialized `ws_route_block = 64`
+/// for prefill `> 128`).
+const fn spark_exl3_route_block(capacity: u32) -> u64 {
+    if capacity > 128 { 64 } else { 8 }
+}
+
+/// SM120 RTX packed-route M block for ungated NemoChonk (`package_exl3_aot.py`):
+/// - FITQ Q cooperative-only coordinator packages (`cooperative_route_block`): `8` for `<= 256`,
+///   `64` for `>= 1024`.
+/// - Warp-specialized coordinator packages (MUL1/MCG/FITQ K4): `8` for `<= 128`, `32` at `256`
+///   (`_WS_S14_M256`), `64` for `>= 1024` (`_WS_S14`).
+const fn rtx_exl3_route_block(capacity: u32, cooperative_only: bool) -> u64 {
+    if capacity >= 1024 {
+        64
+    } else if !cooperative_only && capacity == 256 {
+        32
+    } else {
+        8
+    }
+}
+
+fn rtx_exl3_is_cooperative_only(
+    codebook: cuteafd_loader_io::Exl3Codebook,
+    tiers: &[usize],
+) -> bool {
+    codebook.is_fitq()
+        && tiers != cuteafd_loader_io::formats::exl3_storage::FITQ_SPLIT_TIERS
+}
+
+/// Exact direct-owner buffer breakdown for one SM121 Spark NemoChonk capacity specialization.
+pub fn spark_exl3_capacity_buffers(
+    cfg: &NemoChonkConfig,
+    spark_width: u32,
+    capacity: u32,
+) -> Result<UngatedExl3CapacityBuffers> {
+    let geometry = crate::placement::families::nemochonk::geometry(cfg);
+    UngatedExl3CapacityBuffers::compute(
+        u64::from(geometry.hidden),
+        u64::from(spark_width),
+        u64::from(geometry.experts),
+        u64::from(geometry.topk),
+        u64::from(capacity),
+        spark_exl3_route_block(capacity),
+        SM121_EXL3_AOT_MAX_SMS,
+        2,
+    )
+}
+
+/// Exact direct-owner buffer breakdown for one SM120 RTX NemoChonk capacity specialization.
+pub fn rtx_exl3_capacity_buffers(
+    cfg: &NemoChonkConfig,
+    expert_width: u64,
+    capacity: u32,
+    cooperative_only: bool,
+) -> Result<UngatedExl3CapacityBuffers> {
+    let geometry = crate::placement::families::nemochonk::geometry(cfg);
+    UngatedExl3CapacityBuffers::compute(
+        u64::from(geometry.hidden),
+        expert_width,
+        u64::from(geometry.experts),
+        u64::from(geometry.topk),
+        u64::from(capacity),
+        rtx_exl3_route_block(capacity, cooperative_only),
+        SM120_EXL3_AOT_MAX_SMS,
+        4,
+    )
+}
+
+/// Exact `Exl3WorkspaceLayout::from_manifests_with_align(..., Standard).bytes()` across
+/// all retained `capacities` for an ungated (`clamped_relu2`) NemoChonk EXL3/FITQ owner:
+/// takes the exact per-buffer maximum (with the 16-byte floor) across all retained
+/// capacities for the 11 shared buffers (capturing non-monotonic `block_expert_ids` when
+/// `route_block` jumps from `8` to `64`), plus per-capacity private `workspace` and
+/// `trellis_lut` (`4096 B`).
+fn ungated_exl3_scratch_bytes(
+    cfg: &NemoChonkConfig,
+    width: u64,
+    capacities: &[u32],
+    sms: u64,
+    output_elem_bytes: u64,
+    route_block_for_cap: impl Fn(u32) -> u64,
+) -> Result<u64> {
+    ensure!(
+        !capacities.is_empty(),
+        "NemoChonk EXL3 workspace requires at least one retained capacity"
+    );
+    let geometry = crate::placement::families::nemochonk::geometry(cfg);
+    let hidden = u64::from(geometry.hidden);
+    let experts = u64::from(geometry.experts);
+    let topk = u64::from(geometry.topk);
+    let lut_bytes =
+        cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES.max(EXL3_MIN_OWNER_BYTES);
+
+    let mut shared = [0u64; 11];
+    let mut private_total = 0u64;
+    for &cap in capacities {
+        let bufs = UngatedExl3CapacityBuffers::compute(
+            hidden,
+            width,
+            experts,
+            topk,
+            u64::from(cap),
+            route_block_for_cap(cap),
+            sms,
+            output_elem_bytes,
+        )?;
+        let cap_shared = [
+            bufs.rotation_gate,
+            bufs.fc1,
+            bufs.activated,
+            bufs.output,
+            bufs.packed_route_indices,
+            bufs.block_expert_ids,
+            bufs.packed_route_count,
+            bufs.expert_offsets,
+            bufs.expert_counts,
+            bufs.fc1_scratch,
+            bufs.fc2_scratch,
+        ];
+        for (slot, raw) in shared.iter_mut().zip(cap_shared) {
+            *slot = (*slot).max(raw.max(EXL3_MIN_OWNER_BYTES));
+        }
+        let ws_bytes = bufs.workspace.max(EXL3_MIN_OWNER_BYTES);
+        private_total = private_total
+            .checked_add(ws_bytes)
+            .and_then(|v| v.checked_add(lut_bytes))
+            .context("NemoChonk EXL3 per-capacity private workspace overflows")?;
+    }
+    shared
+        .iter()
+        .try_fold(private_total, |acc, &b| {
+            acc.checked_add(b)
+                .context("NemoChonk EXL3 shared workspace sum overflows")
+        })
+}
+
+/// Offline SM120 RTX EXL3/FITQ routed-expert workspace `(scratch, output)` parts matching
+/// `Exl3Tp2::allocation_sizes_for_selection_aligned` (`Exl3WorkspaceLayout::from_manifests`
+/// across retained `Exl3RowPolicy::for_geometry(geometry).capacities(max_rows)` +
+/// `exl3_rtx_output_bytes(max_rows, hidden)`).
+pub fn rtx_exl3_workspace_parts_for_backend(
+    cfg: &NemoChonkConfig,
+    expert_width: u64,
+    max_rows: u64,
+    backend: &super::weights::RoutedBackend,
+) -> Result<RtxExpertWorkspace> {
+    let cooperative_only = match backend {
+        super::weights::RoutedBackend::Exl3 { codebook, tiers } => {
+            rtx_exl3_is_cooperative_only(*codebook, tiers)
+        }
+        super::weights::RoutedBackend::Mxfp4 => true,
+    };
+    rtx_exl3_workspace_parts_with_policy(cfg, expert_width, max_rows, cooperative_only)
+}
+
+fn rtx_exl3_workspace_parts_with_policy(
+    cfg: &NemoChonkConfig,
+    expert_width: u64,
+    max_rows: u64,
+    cooperative_only: bool,
+) -> Result<RtxExpertWorkspace> {
+    let geometry = crate::placement::families::nemochonk::geometry(cfg);
+    let policy = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
+    let rows = usize::try_from(max_rows.max(1)).context("RTX EXL3 max_rows overflows usize")?;
+    let capacities = policy.capacities(rows)?;
+    let scratch = ungated_exl3_scratch_bytes(
+        cfg,
+        expert_width,
+        &capacities,
+        SM120_EXL3_AOT_MAX_SMS,
+        4,
+        |cap| rtx_exl3_route_block(cap, cooperative_only),
+    )?;
+    let output = cuteafd_loader_placement::serving_capacity::exl3_rtx_output_bytes(
+        max_rows,
+        u64::from(geometry.hidden),
+    )
+    .map_err(|err| anyhow::anyhow!("NemoChonk RTX EXL3 output bytes: {err}"))?;
+    Ok(RtxExpertWorkspace { scratch, output })
+}
+
+/// Offline SM120 RTX EXL3/FITQ routed-expert workspace `(scratch, output)` parts (FITQ Q
+/// cooperative coordinator policy; byte-identical to warp-specialized coordinator packages
+/// at all decode capacities `<= 128` and prefill capacities `>= 2048`).
+pub fn rtx_exl3_workspace_parts(
+    cfg: &NemoChonkConfig,
+    expert_width: u64,
+    max_rows: u64,
+) -> Result<RtxExpertWorkspace> {
+    rtx_exl3_workspace_parts_with_policy(cfg, expert_width, max_rows, true)
+}
+
+/// Offline RTX EXL3/FITQ routed-expert workspace total (`scratch + output`) when
+/// `s.rtx_expert_workspace` is not overridden by an installed package manifest
+/// (matches `Exl3Tp2::whole_workspace_bytes` / `Exl3Tp2::allocation_sizes_for_selection_aligned`).
 pub fn rtx_exl3_workspace(
     cfg: &NemoChonkConfig,
     expert_width: u64,
     max_rows: u64,
 ) -> Result<u64> {
-    let rows = max_rows.max(80);
-    let latent = u64::try_from(cfg.moe.expert_latent_dim).context("expert_latent_dim overflows u64")?;
-    let topk = u64::try_from(cfg.moe.num_experts_per_tok).context("num_experts_per_tok overflows u64")?;
-    let experts = u64::try_from(cfg.moe.num_experts).context("num_experts overflows u64")?;
-    let routed = product("RTX EXL3 routed rows", &[rows, topk])?;
-    let parts = [
-        // Rotated BF16 latent input + wide-input mix staging.
-        product("RTX EXL3 rotated input", &[rows, latent, 2])?,
-        // FC1 intermediate activations (BF16/FP16) + FC2 per-route partials + FP32 output.
-        product("RTX EXL3 FC1 intermediate", &[routed, expert_width, 2])?,
-        product("RTX EXL3 FC2 partials", &[routed, latent, 2])?,
-        product("RTX EXL3 FP32 output", &[rows, latent, 4])?,
-        // Routing metadata, tile schedules, and trellis LUT (16 KiB).
-        product("RTX EXL3 route indices", &[routed, 4, 4])?,
-        product(
-            "RTX EXL3 expert offsets",
-            &[experts.checked_add(1).context("num_experts + 1 overflows")?, 4, 2],
-        )?,
-        cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES,
-    ];
-    sum_aligned("RTX EXL3 workspace", &parts)
+    rtx_exl3_workspace_parts(cfg, expert_width, max_rows)?.total()
 }
 
-/// Offline MTP EXL3/FITQ expert workspace bound on the head GPU (sized for `DECODE_ROWS`).
-pub fn mtp_exl3_workspace(cfg: &NemoChonkConfig, decode_rows: u64) -> Result<u64> {
+/// Offline MTP EXL3/FITQ expert workspace `(scratch, output)` parts on the head GPU
+/// (whole `rtx-tp1` expert width, sized for `decode_rows` — matching
+/// `MtpExpertsBackend::plan_fitq2_workspace` byte-for-byte).
+pub fn mtp_exl3_workspace_parts(
+    cfg: &NemoChonkConfig,
+    decode_rows: u64,
+) -> Result<RtxExpertWorkspace> {
     let expert_width =
         u64::try_from(cfg.moe.expert_hidden_dim).context("expert_hidden_dim overflows u64")?;
-    rtx_exl3_workspace(cfg, expert_width, decode_rows.max(80))
+    rtx_exl3_workspace_parts(cfg, expert_width, decode_rows)
+}
+
+/// Offline MTP EXL3/FITQ expert workspace total on the head GPU (sized for `DECODE_ROWS`).
+pub fn mtp_exl3_workspace(cfg: &NemoChonkConfig, decode_rows: u64) -> Result<u64> {
+    mtp_exl3_workspace_parts(cfg, decode_rows)?.total()
+}
+
+/// Derive exact package-backed SM120 RTX (or MTP `rtx_gpus = 1`) FITQ 2.0 workspace
+/// `(scratch, output)` from installed `exl3/exl3-nemochonk_{nano,flash}-k<tiers>-fitq/rtx-tp{1,2}/m<cap>/v41_exl3.json`
+/// manifests (matching `Exl3Tp2::allocation_sizes_for_selection_aligned` byte-for-byte,
+/// including `slot_sentinel` for slot-class packages). Returns `Ok(None)` when no installed
+/// SM120 layout directory exists yet (offline pre-export planning); fails closed on partial
+/// or malformed packages.
+#[allow(clippy::too_many_arguments)]
+pub fn rtx_exl3_workspace_from_fitq2_if_installed(
+    cfg: &NemoChonkConfig,
+    codebook: cuteafd_loader_io::Exl3Codebook,
+    tiers: &[usize],
+    rtx_gpus: usize,
+    max_rows: u64,
+    requested: cuteafd_loader_placement::plan::fitq_prefill::Request,
+    a8_block: Option<cuteafd_loader_io::formats::fitq2::A8Block>,
+    manifest: Option<&std::path::Path>,
+) -> Result<Option<RtxExpertWorkspace>> {
+    ensure!(
+        matches!(rtx_gpus, 1 | 2) && cfg.moe.expert_hidden_dim % rtx_gpus == 0,
+        "NemoChonk RTX FITQ 2.0 requires 1 or 2 GPUs dividing expert_hidden_dim {}, got {rtx_gpus}",
+        cfg.moe.expert_hidden_dim
+    );
+    let routed = super::weights::RoutedBackend::Exl3 {
+        codebook,
+        tiers: tiers.to_vec(),
+    };
+    let policy = crate::placement::families::nemochonk::check_fitq2_prefill(
+        requested, &routed, a8_block,
+    )?;
+    let Some(family) = crate::plan::families::nemochonk::exl3_package_family(cfg) else {
+        return Ok(None);
+    };
+    let pkg_name = codebook.package_name(family, tiers);
+    let root = manifest
+        .and_then(|p| p.parent())
+        .unwrap_or_else(|| std::path::Path::new("/opt/cuteafd/share"));
+    let pkg_dir = super::fitq2::resolve_exl3_package_dir(root, &pkg_name);
+    let layout_dir = pkg_dir.join(format!("rtx-tp{rtx_gpus}"));
+    if !layout_dir.is_dir() {
+        return Ok(None);
+    }
+    if codebook == cuteafd_loader_io::Exl3Codebook::FitqF32 {
+        super::fitq2::reject_fitq2_segments_directory(&layout_dir)?;
+    }
+    let geom = crate::placement::families::nemochonk::geometry(cfg);
+    let row_policy = cuteafd_core::Exl3RowPolicy::for_geometry(geom);
+    let rows = usize::try_from(max_rows.max(1)).context("RTX FITQ 2.0 max_rows overflows usize")?;
+    let caps = row_policy.capacities(rows)?;
+    let width = cfg.moe.expert_hidden_dim / rtx_gpus;
+    let mut tile_order = None;
+    let mut manifests = Vec::with_capacity(caps.len());
+    for &cap in &caps {
+        let cap_dir = layout_dir.join(policy.routed_export(cap));
+        let path = cap_dir.join("v41_exl3.json");
+        let doc: serde_json::Value = cuteafd_loader_io::read_json_file(&path)
+            .with_context(|| format!("reading NemoChonk SM120 FITQ 2.0 manifest {}", path.display()))?;
+        if codebook == cuteafd_loader_io::Exl3Codebook::FitqF32 {
+            super::fitq2::verify_fitq2_routed_manifest(
+                &doc,
+                cfg,
+                tiers,
+                Some(width),
+                Some([12, 0]),
+                a8_block,
+                requested,
+            )
+            .with_context(|| format!("verifying {}", path.display()))?;
+            let order = super::fitq2::parse_fitq2_routed_layout(&doc)
+                .with_context(|| format!("verifying Option-C layout {}", path.display()))?;
+            super::fitq2::merge_consistent_tile_order(&mut tile_order, order, &path, "RTX")?;
+        } else {
+            codebook.check_aot_manifest(&doc)?;
+            cuteafd_loader_placement::plan::fitq_prefill::check_a8_form(&doc)?;
+        }
+        let is_a8 = cuteafd_loader_placement::plan::fitq_prefill::manifest_a8(&doc)?;
+        ensure!(
+            is_a8 == policy.routed_a8(cap),
+            "{}: manifest activations a8={is_a8} differs from resolved policy {policy} for m{cap}",
+            path.display()
+        );
+        manifests.push(doc);
+    }
+    let layout = cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout::from_manifests_with_align(
+        &manifests,
+        false,
+        cuteafd_loader_placement::serving_capacity::Exl3Epilogue::Sum,
+        cuteafd_loader_placement::serving_capacity::Exl3WorkspaceAlign::for_rtx_geometry(geom),
+    )
+    .map_err(|err| anyhow::anyhow!("NemoChonk SM120 FITQ 2.0 RTX workspace layout: {err}"))?;
+    let scratch = layout
+        .bytes()
+        .map_err(|err| anyhow::anyhow!("NemoChonk SM120 FITQ 2.0 RTX scratch bytes: {err}"))?;
+    let output = cuteafd_loader_placement::serving_capacity::exl3_rtx_output_bytes(
+        max_rows,
+        u64::from(geom.hidden),
+    )
+    .map_err(|err| anyhow::anyhow!("NemoChonk SM120 FITQ 2.0 RTX output bytes: {err}"))?;
+    Ok(Some(RtxExpertWorkspace { scratch, output }))
 }
 
 /// Shared package-derived SM121 Spark EXL3/FITQ execution workspace from a rank's retained
@@ -1191,13 +1613,18 @@ pub fn spark_exl3_workspaces_from_fitq2_if_installed(
     Ok(Some(workspaces))
 }
 
-/// Offline pre-export SM121 Spark EXL3/FITQ singleton workspace fallback when no installed SM121
-/// package or sealed census row exists yet (`cuteafd plan` offline sizing only; live `serve-nemochonk`
-/// always derives exact package owners via [`spark_exl3_workspace_from_catalog`]).
+/// Exact offline/separated SM121 Spark EXL3/FITQ singleton workspace bound when no local
+/// SM121 `tp<world>-rank*` package directory is installed beside `PROGRAMS.json` (`cuteafd plan`
+/// offline sizing and separated SM120 coordinator -> remote SM121 Spark admission `#31631`).
 ///
-/// Mirrors the BF16-ingress singleton owner layout (`spark_slots::exl3_singleton_owner_bytes`):
-/// zero merged-wave segment arena, zero phantom segment LUT, BF16 output + singleton scratch +
-/// per-retained-capacity LUT, and ONE BF16 input plane plus routes (`capacity * (hidden * 2 + topk * 8)`).
+/// Mirrors `b12x`'s `_make_mixed_trellis_buffers` + `Exl3WorkspaceLayout::from_manifests` +
+/// `spark_slots::exl3_singleton_owner_bytes` byte-for-byte across all 9 SM121 capacities
+/// (`m1..m4096`): per-buffer maximum across every retained capacity of an owner for all 11
+/// shared direct buffers (`rotation_gate` [aliased by `rotation_up`/`fc2`], `fc1`, `activated`,
+/// `output`, bucketed `packed_route_indices` & `block_expert_ids`, `packed_route_count` [16 B
+/// floor], `expert_offsets`, `expert_counts`, FP32 `fc1_scratch` & `fc2_scratch`), plus
+/// per-retained-capacity private zeroed `workspace` (`776 B`) and `trellis_lut` (`4096 B`),
+/// plus one BF16 input plane and routes (`capacity * (hidden * 2 + topk * 8)`).
 pub fn spark_exl3_workspace(
     cfg: &NemoChonkConfig,
     spark_width: u32,
@@ -1205,34 +1632,18 @@ pub fn spark_exl3_workspace(
 ) -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
     let geometry = crate::placement::families::nemochonk::geometry(cfg);
     let policy = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
-    let latent = u64::from(geometry.hidden);
-    let topk = u64::from(geometry.topk);
-    let experts = u64::from(geometry.experts);
     let width = u64::from(spark_width);
     executions
         .workspace_bytes(|extent| {
-            let compiled = u64::from(extent.compiled);
-            let routed = product("Spark EXL3 singleton routed rows", &[compiled, topk])?;
-            let capacities = u64::try_from(policy.capacities(extent.capacity as usize)?.len())
-                .context("Spark EXL3 retained capacity count overflows u64")?;
-            let lut_total = product(
-                "Spark EXL3 retained capacity LUTs",
-                &[capacities, cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES],
+            let capacities = policy.capacities(extent.capacity as usize)?;
+            let scratch = ungated_exl3_scratch_bytes(
+                cfg,
+                width,
+                &capacities,
+                SM121_EXL3_AOT_MAX_SMS,
+                2,
+                spark_exl3_route_block,
             )?;
-            let parts = [
-                // Singleton shared BF16 output + rotated input + FC1/FC2 scratch + route tables (no segment arena).
-                product("Spark EXL3 BF16 output", &[compiled, latent, 2])?,
-                product("Spark EXL3 rotated input", &[compiled, latent, 2])?,
-                product("Spark EXL3 FC1 intermediate", &[routed, width, 2])?,
-                product("Spark EXL3 FC2 partials", &[routed, latent, 2])?,
-                product("Spark EXL3 route indices", &[routed, 4, 4])?,
-                product(
-                    "Spark EXL3 expert offsets",
-                    &[experts.checked_add(1).context("num_experts + 1 overflows")?, 4, 2],
-                )?,
-                lut_total,
-            ];
-            let scratch = sum_aligned("Spark EXL3 singleton scratch", &parts)?;
             cuteafd_loader_plan::plan::layout::spark_slots::exl3_singleton_owner_bytes(
                 scratch, geometry, extent,
             )

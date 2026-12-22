@@ -972,6 +972,46 @@ pub(super) fn solve_fitq2(
         );
     }
 
+    // Prefer exact installed SM120 RTX/MTP manifests (covering slot-class `slot_sentinel`
+    // as well as pair/flat banks); fall back to the exact offline SM120 formula when no
+    // valid C5/C6 SM120 bank is installed yet so pre-C5/C6 plans still preserve their
+    // solved `memory_layout` while `verify_fitq2_program_bank` refuses executability.
+    let rtx_expert_workspace = if !matches!(onboard, p::Pin::Exact(0)) {
+        let RoutedBackend::Exl3 { codebook, tiers } = &inv.routed_backend else {
+            unreachable!("FITQ 2.0 routed backend is always Exl3(FitqF32)")
+        };
+        workspace::rtx_exl3_workspace_from_fitq2_if_installed(
+            cfg,
+            *codebook,
+            tiers,
+            gpus,
+            shape.rows.max(decode_rows),
+            effective_prefill,
+            inv.a8_block,
+            manifest_path,
+        )
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    let mtp_expert_workspace = if mtp && catalog.mtp_routed_is_fitq2 {
+        workspace::rtx_exl3_workspace_from_fitq2_if_installed(
+            cfg,
+            cuteafd_loader_io::Exl3Codebook::FitqF32,
+            catalog.routed_manifest.draft_decoder_tiers(),
+            1,
+            decode_rows,
+            effective_prefill,
+            inv.a8_block,
+            manifest_path,
+        )
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+
     let settings = recipe::Settings {
         device_sampling: true,
         context: p::Context::resolve(context, (opts.context_tokens > 0).then_some(context)),
@@ -994,8 +1034,8 @@ pub(super) fn solve_fitq2(
         weight_limit: (opts.weight_budget_bytes > 0)
             .then_some(placement::ResidentWeights(opts.weight_budget_bytes)),
         peer_diagnostics: cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics(),
-        rtx_expert_workspace: None,
-        mtp_expert_workspace: None,
+        rtx_expert_workspace,
+        mtp_expert_workspace,
         fitq_prefill: effective_prefill,
         trellis_scratch: None,
         head_trellis_scratch: None,

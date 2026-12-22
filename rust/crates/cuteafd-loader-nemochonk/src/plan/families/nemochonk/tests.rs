@@ -8083,4 +8083,554 @@ mod fitq2_native_tests {
         let dep_off = DeploymentSpec::from_report(&report_off, &dep_opts_spark).unwrap();
         assert!(dep_off.spark_roles.iter().all(|role| role.encoder.is_none()));
     }
+
+    /// Build a full real-schema `v41_exl3.json` manifest mirroring `b12x`'s
+    /// `_make_mixed_trellis_buffers` + `export_b12x_exl3_aot.py` for ungated
+    /// `clamped_relu2` NemoChonk (all 14 buffers: `rotation_gate`, `rotation_up`,
+    /// `fc1`, `activated`, `fc2`, `output`, `packed_route_indices`, `block_expert_ids`,
+    /// `packed_route_count`, `expert_offsets`, `expert_counts`, `fc1_scratch`,
+    /// `fc2_scratch`, `workspace` + `trellis_lut`).
+    fn build_real_nemochonk_exl3_manifest(
+        cfg: &NemoChonkConfig,
+        width: usize,
+        capacity: u32,
+        compute: [u64; 2],
+        route_block: u64,
+        warp_specialized: bool,
+        tiers: &[usize],
+        slot_class: Option<cuteafd_loader_io::formats::fitq2::slots::SlotClass>,
+    ) -> Value {
+        let is_spark = compute == [12, 1];
+        let sms: u64 = if is_spark { 48 } else { 188 };
+        let out_dtype = if is_spark { "bf16" } else { "fp32" };
+        let out_torch_dtype = if is_spark { "torch.bfloat16" } else { "torch.float32" };
+        let out_elem_bytes: u64 = if is_spark { 2 } else { 4 };
+        let hidden = cfg.moe.expert_latent_dim as u64;
+        let experts = cfg.moe.num_experts as u64;
+        let topk = cfg.moe.num_experts_per_tok as u64;
+        let cap = u64::from(capacity);
+        let routes = cap * topk;
+        let w = width as u64;
+
+        // Exact mirror of `b12x.moe._shared.kernels.w4a16.host`:
+        let max_packed_slots = |numel: u64| -> u64 {
+            let s = numel + experts * (route_block - 1);
+            if numel < experts { s.min(numel * route_block) } else { s }
+        };
+        let raw_slots = max_packed_slots(routes);
+        let tok_cap = cap.max(1).next_power_of_two();
+        let bucket_slots = max_packed_slots(tok_cap * topk).max(1);
+        let bucket_blocks = bucket_slots.div_ceil(route_block).max(1);
+        let scratch_bytes = |size_n: u64| -> u64 {
+            let mut elems = (size_n * raw_slots).min(sms * 4 * route_block * 256);
+            if route_block == 8 {
+                elems *= 2;
+            }
+            elems.max(1) * 4
+        };
+        let fc1_scratch_bytes = scratch_bytes(w);
+        let fc2_scratch_bytes = scratch_bytes(hidden);
+        let ws_words = sms * 4 + 2;
+        let unique_exec = routes * hidden * 2
+            + routes * w * 2
+            + routes * w * 2
+            + cap * hidden * out_elem_bytes
+            + bucket_slots * 4
+            + bucket_blocks * 4
+            + 4
+            + (experts + 1) * 4
+            + experts * 4
+            + fc1_scratch_bytes
+            + fc2_scratch_bytes
+            + ws_words * 4;
+
+        let buf_spec = |shape: Value, dtype: &str, bytes: u64, allocation: &str, zero: bool| {
+            json!({
+                "shape": shape,
+                "dtype": dtype,
+                "bytes": bytes,
+                "allocation": allocation,
+                "zero_on_create": zero
+            })
+        };
+        let mut buffers = serde_json::Map::new();
+        buffers.insert("rotation_gate".into(), buf_spec(json!([routes, hidden]), "torch.float16", routes * hidden * 2, "rotation_gate", false));
+        buffers.insert("rotation_up".into(), buf_spec(json!([routes, hidden]), "torch.float16", routes * hidden * 2, "rotation_gate", false));
+        buffers.insert("fc1".into(), buf_spec(json!([routes, w]), "torch.float16", routes * w * 2, "fc1", false));
+        buffers.insert("activated".into(), buf_spec(json!([routes, w]), "torch.float16", routes * w * 2, "activated", false));
+        buffers.insert("fc2".into(), buf_spec(json!([routes, hidden]), "torch.float16", routes * hidden * 2, "rotation_gate", false));
+        buffers.insert("output".into(), buf_spec(json!([cap, hidden]), out_torch_dtype, cap * hidden * out_elem_bytes, "output", false));
+        buffers.insert("packed_route_indices".into(), buf_spec(json!([bucket_slots]), "torch.int32", bucket_slots * 4, "packed_route_indices", false));
+        buffers.insert("block_expert_ids".into(), buf_spec(json!([bucket_blocks]), "torch.int32", bucket_blocks * 4, "block_expert_ids", false));
+        buffers.insert("packed_route_count".into(), buf_spec(json!([1]), "torch.int32", 4, "packed_route_count", false));
+        buffers.insert("expert_offsets".into(), buf_spec(json!([experts + 1]), "torch.int32", (experts + 1) * 4, "expert_offsets", false));
+        buffers.insert("expert_counts".into(), buf_spec(json!([experts]), "torch.int32", experts * 4, "expert_counts", false));
+        buffers.insert("fc1_scratch".into(), buf_spec(json!([fc1_scratch_bytes / 4]), "torch.float32", fc1_scratch_bytes, "fc1_scratch", false));
+        buffers.insert("fc2_scratch".into(), buf_spec(json!([fc2_scratch_bytes / 4]), "torch.float32", fc2_scratch_bytes, "fc2_scratch", false));
+        buffers.insert("workspace".into(), buf_spec(json!([ws_words]), "torch.int32", ws_words * 4, "workspace", true));
+
+        let mut doc = json!({
+            "schema": "cuteafd.v41-exl3-aot.v1",
+            "sparkinfer_revision": "test",
+            "gpu": if is_spark { "sm121" } else { "sm120" },
+            "compute": compute,
+            "sms": sms,
+            "physical_sms": sms,
+            "hidden": hidden,
+            "intermediate": w,
+            "experts": experts,
+            "top_k": topk,
+            "capacity": capacity,
+            "decode_capacity": capacity <= 128,
+            "output_dtype": out_dtype,
+            "input_format": "bf16",
+            "bits": tiers,
+            "swiglu_limit": cfg.squared_relu_tanh_clamp_scale,
+            "direct": false,
+            "route_slots": bucket_slots,
+            "route_blocks": bucket_blocks,
+            "route_block": route_block,
+            "tile": [64, 256, 64, 256],
+            "blocks_per_sm": 1,
+            "codebook": "fitq",
+            "fitq_srow_bytes": 4,
+            "fitq2_routed_layout": "option_c_input_major",
+            "activation": "clamped_relu2",
+            "row_addresses": false,
+            "unique_execution_buffer_bytes": unique_exec,
+            "trellis_lut": { "file": "trellis_lut.bin", "bytes": 4096 },
+            "buffers": Value::Object(buffers)
+        });
+        if warp_specialized {
+            doc["warp_specialized"] = json!(true);
+        }
+        if let Some(class) = slot_class {
+            doc["activations"] = json!("a8");
+            doc["native_info_version"] = json!(4);
+            doc["fitq2_slots"] = json!({
+                "abi_version": 1,
+                "slot_count": 4,
+                "slot_class": class.name(),
+                "menu": class.menu(),
+                "fitq_code_menu": class.menu_mask(),
+                "tile_order": "input_major",
+                "path": "a8_decode"
+            });
+        }
+        doc
+    }
+
+    /// Regression test for `#31631`: exact byte-for-byte agreement between
+    /// `workspace::spark_exl3_workspace` and real SM121 `v41_exl3.json` manifests
+    /// (`Exl3WorkspaceLayout::from_manifests` + `exl3_singleton_owner_bytes`) across ALL 9
+    /// capacities (`m1..m4096`), for both 2 and 4 Sparks (plus 1/7/8 Sparks), Nano and Flash,
+    /// including exact verification against the live `#993` `ostrich.log` receipt
+    /// (`542,408,928 B` device / `665,600 B` pinned).
+    #[test]
+    fn sm121_spark_exl3_workspace_matches_exact_v41_exl3_manifests_for_2_and_4_sparks_and_all_capacities() {
+        use cuteafd_core::{SparkExecutions, EXL3_CAPACITIES};
+        use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q2K3P5, FITQ_Q3K2P5};
+
+        let flash_cfg = NemoChonkConfig::from_params(&flash_params_json()).unwrap();
+        let nano_cfg = NemoChonkConfig::from_params(&nano_params_json()).unwrap();
+        let tiers = [FITQ_Q3K2P5, FITQ_Q2K3P5];
+        let backend = RoutedBackend::Exl3 {
+            codebook: Exl3Codebook::FitqF32,
+            tiers: tiers.to_vec(),
+        };
+
+        // 1. Exact measured SM121 Flash TP2 (`width=3584`) `unique_execution_buffer_bytes`
+        //    across all 9 capacities from the sealed `#993` Spark build.
+        let expected_flash_tp2_unique: &[(u32, u64)] = &[
+            (1, 3_459_192),
+            (16, 9_136_528),
+            (80, 20_490_384),
+            (128, 28_993_680),
+            (256, 70_663_056),
+            (1024, 206_746_992),
+            (2048, 388_192_240),
+            (2752, 512_990_448),
+            (4096, 751_082_736),
+        ];
+        for &(cap, expected_uniq) in expected_flash_tp2_unique {
+            let bufs = workspace::spark_exl3_capacity_buffers(&flash_cfg, 3584, cap).unwrap();
+            assert_eq!(
+                bufs.unique_execution_buffer_bytes().unwrap(),
+                expected_uniq,
+                "Flash TP2 SM121 m{cap} unique_execution_buffer_bytes mismatch"
+            );
+        }
+        // Check explicit `#31631` buffer components at `m2752` and `m80`:
+        let m2752 = workspace::spark_exl3_capacity_buffers(&flash_cfg, 3584, 2752).unwrap();
+        assert_eq!(m2752.activated, 197_263_360);
+        assert_eq!(m2752.fc1_scratch + m2752.fc2_scratch, 25_165_824);
+        assert_eq!(m2752.workspace, 776);
+        let m80 = workspace::spark_exl3_capacity_buffers(&flash_cfg, 3584, 80).unwrap();
+        assert_eq!(m80.activated, 5_734_400);
+        assert_eq!(m80.fc1_scratch + m80.fc2_scratch, 6_291_456);
+        assert_eq!(m80.workspace, 776);
+
+        // 2. Exact `#31631` live `ostrich.log` receipt (`1xRTX + 2 Sparks`, `m80 + m2752`, 3 waves).
+        let exec_live = recipe::spark_executions_for(&flash_cfg, &backend, 64, 2752, 3).unwrap();
+        let ws_live = workspace::spark_exl3_workspace(&flash_cfg, 3584, &exec_live).unwrap();
+        assert_eq!(
+            (ws_live.device_bytes, ws_live.pinned_bytes),
+            (542_408_928, 665_600),
+            "must match live ostrich.log SM121 receipt byte-for-byte"
+        );
+        // Verify decode (`20,705,964 B`) and prefill (`521,702,964 B`) owners separately via
+        // `SparkExecutions::admit` (using m1+m16+m80 for decode=64 and m1..m2752 for prefill=2752).
+        let decode_twice = SparkExecutions::admit(&[64], 64, 64, 1, &EXL3_CAPACITIES).unwrap();
+        let dec_twice_ws = workspace::spark_exl3_workspace(&flash_cfg, 3584, &decode_twice).unwrap();
+        assert_eq!(dec_twice_ws.device_bytes, 2 * 20_705_964);
+        assert_eq!(dec_twice_ws.pinned_bytes, 2 * 5_120);
+        let prefill_only_device = ws_live.device_bytes - 20_705_964;
+        let prefill_only_pinned = ws_live.pinned_bytes - 5_120;
+        assert_eq!((prefill_only_device, prefill_only_pinned), (521_702_964, 660_480));
+
+        // 3. Exact 0-byte agreement vs `spark_exl3_workspace_from_manifests` (backed by
+        //    `Exl3WorkspaceLayout::from_manifests`) across ALL 9 capacities `m1..m4096` for BOTH
+        //    2 Sparks and 4 Sparks (plus 1/7/8 Sparks), Nano and Flash, including the
+        //    non-monotonic `block_expert_ids` jump at `m128 (block=8) -> m256 (block=64)`.
+        for (name, cfg, worlds) in [
+            ("Flash", &flash_cfg, &[1usize, 2, 4, 7, 8][..]),
+            ("Nano", &nano_cfg, &[1usize, 2, 4, 8][..]),
+        ] {
+            for &world in worlds {
+                let width = cfg.moe.expert_hidden_dim / world;
+                let manifests: Vec<Value> = EXL3_CAPACITIES
+                    .iter()
+                    .map(|&cap| {
+                        let bm = if cap > 128 { 64 } else { 8 };
+                        build_real_nemochonk_exl3_manifest(
+                            cfg,
+                            width,
+                            cap,
+                            [12, 1],
+                            bm,
+                            cap > 128,
+                            &tiers,
+                            None,
+                        )
+                    })
+                    .collect();
+
+                // Check every single capacity individually (`m1..m4096`).
+                for &cap in &EXL3_CAPACITIES {
+                    let exec = SparkExecutions::admit(
+                        &[cap],
+                        cap,
+                        cap,
+                        if cap <= 128 { 1 } else { 3 },
+                        &EXL3_CAPACITIES,
+                    )
+                    .unwrap();
+                    let offline =
+                        workspace::spark_exl3_workspace(cfg, width as u32, &exec).unwrap();
+                    let exact = workspace::spark_exl3_workspace_from_manifests(
+                        cfg,
+                        &manifests,
+                        width as u32,
+                        world,
+                        false,
+                        &exec,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        offline, exact,
+                        "{name} tp{world} (width={width}) SM121 m{cap} offline != manifest exact"
+                    );
+                }
+
+                // Check paired serve executions (`decode=64|128`, `unit=256|1024|2048|2752|4096`, `waves=1|3`).
+                for decode_rows in [64u64, 128] {
+                    for unit_rows in [256u64, 1024, 2048, 2752, 4096] {
+                        for waves in [1u64, 3] {
+                            let exec = recipe::spark_executions_for(
+                                cfg,
+                                &backend,
+                                decode_rows,
+                                unit_rows,
+                                waves,
+                            )
+                            .unwrap();
+                            let offline =
+                                workspace::spark_exl3_workspace(cfg, width as u32, &exec).unwrap();
+                            let exact = workspace::spark_exl3_workspace_from_manifests(
+                                cfg,
+                                &manifests,
+                                width as u32,
+                                world,
+                                false,
+                                &exec,
+                            )
+                            .unwrap();
+                            assert_eq!(
+                                offline, exact,
+                                "{name} tp{world} d{decode_rows}+u{unit_rows}x{waves} offline != manifest exact"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Audit regression test: exact byte-for-byte agreement between
+    /// `workspace::rtx_exl3_workspace_parts_for_backend` / `mtp_exl3_workspace_parts` /
+    /// `rtx_exl3_workspace_from_fitq2_if_installed` and real SM120 `rtx-tp1` / `rtx-tp2`
+    /// `v41_exl3.json` manifests (`Exl3WorkspaceLayout::from_manifests_with_align` +
+    /// `exl3_rtx_output_bytes`) across ALL 9 capacities `m1..m4096`, both Flash and Nano,
+    /// both FITQ-Q cooperative (`m256 block=8`) and MUL1/MCG WS (`m256 block=32`), plus
+    /// slot-class `slot_sentinel` (`+64 B` per retained capacity).
+    #[test]
+    fn sm120_rtx_and_mtp_exl3_workspace_matches_exact_v41_exl3_manifests_across_all_capacities() {
+        use cuteafd_core::{Exl3RowPolicy, EXL3_CAPACITIES};
+        use cuteafd_loader_io::formats::{
+            exl3_storage::{FITQ_Q2K3P5, FITQ_Q3K2P5},
+            fitq2::{slots::SlotClass, A8Block},
+        };
+        use cuteafd_loader_placement::{
+            plan::fitq_prefill,
+            serving_capacity::{
+                exl3_rtx_output_bytes, Exl3Epilogue, Exl3WorkspaceAlign, Exl3WorkspaceLayout,
+            },
+        };
+
+        let flash_cfg = NemoChonkConfig::from_params(&flash_params_json()).unwrap();
+        let nano_cfg = NemoChonkConfig::from_params(&nano_params_json()).unwrap();
+        let fitq_tiers = [FITQ_Q3K2P5, FITQ_Q2K3P5];
+        let fitq_backend = RoutedBackend::Exl3 {
+            codebook: Exl3Codebook::FitqF32,
+            tiers: fitq_tiers.to_vec(),
+        };
+        let mul1_backend = RoutedBackend::Exl3 {
+            codebook: Exl3Codebook::Mul1,
+            tiers: vec![3, 4],
+        };
+
+        // 1. Exact measured SM120 Flash `rtx-tp1` (w=7168) & `rtx-tp2` (w=3584)
+        //    `unique_execution_buffer_bytes` from the sealed `#993` coordinator build.
+        let expected_sm120_unique: &[(usize, u32, u64)] = &[
+            (7168, 1, 5_901_624),
+            (7168, 16, 29_831_760),
+            (7168, 80, 50_557_264),
+            (7168, 128, 66_089_296),
+            (7168, 256, 107_513_808),
+            (7168, 1024, 430_095_920),
+            (7168, 2048, 761_487_536),
+            (7168, 2752, 989_373_872),
+            (7168, 4096, 1_424_270_768),
+            (3584, 1, 3_464_504),
+            (3584, 16, 27_538_000),
+            (3584, 80, 39_088_464),
+            (3584, 128, 47_739_216),
+            (3584, 256, 70_813_648),
+            (3584, 1024, 283_295_280),
+            (3584, 2048, 467_886_256),
+            (3584, 2752, 594_847_152),
+            (3584, 4096, 837_068_208),
+        ];
+        for &(width, cap, expected_uniq) in expected_sm120_unique {
+            let bufs =
+                workspace::rtx_exl3_capacity_buffers(&flash_cfg, width as u64, cap, true).unwrap();
+            assert_eq!(
+                bufs.unique_execution_buffer_bytes().unwrap(),
+                expected_uniq,
+                "Flash SM120 width={width} m{cap} unique_execution_buffer_bytes mismatch"
+            );
+        }
+
+        // 2. Exact 0-byte match against `Exl3WorkspaceLayout::from_manifests_with_align` +
+        //    `exl3_rtx_output_bytes` across ALL 9 capacities and live row counts (incl. 64)
+        //    for both Flash & Nano, `rtx-tp1` & `rtx-tp2`, FITQ-Q cooperative & MUL1 WS.
+        for (name, cfg) in [("Flash", &flash_cfg), ("Nano", &nano_cfg)] {
+            let geom = recipe::geometry(cfg);
+            let policy = Exl3RowPolicy::for_geometry(geom);
+            let align = Exl3WorkspaceAlign::for_rtx_geometry(geom);
+            assert_eq!(align, Exl3WorkspaceAlign::Standard);
+
+            for rtx_gpus in [1usize, 2] {
+                let width = cfg.moe.expert_hidden_dim / rtx_gpus;
+                for (tag, backend, coop_only) in [
+                    ("fitq-q-coop", &fitq_backend, true),
+                    ("mul1-ws", &mul1_backend, false),
+                ] {
+                    let all_manifests: Vec<Value> = EXL3_CAPACITIES
+                        .iter()
+                        .map(|&cap| {
+                            let bm = if cap >= 1024 {
+                                64
+                            } else if !coop_only && cap == 256 {
+                                32
+                            } else {
+                                8
+                            };
+                            build_real_nemochonk_exl3_manifest(
+                                cfg,
+                                width,
+                                cap,
+                                [12, 0],
+                                bm,
+                                !coop_only && cap > 128,
+                                &fitq_tiers,
+                                None,
+                            )
+                        })
+                        .collect();
+
+                    for max_rows in [1u64, 16, 64, 80, 128, 256, 1024, 2048, 2752, 4096] {
+                        let caps = policy.capacities(max_rows as usize).unwrap();
+                        let selected: Vec<Value> = caps
+                            .iter()
+                            .map(|&c| {
+                                all_manifests
+                                    .iter()
+                                    .find(|m| m["capacity"].as_u64() == Some(u64::from(c)))
+                                    .unwrap()
+                                    .clone()
+                            })
+                            .collect();
+                        let expected_scratch = Exl3WorkspaceLayout::from_manifests_with_align(
+                            &selected,
+                            false,
+                            Exl3Epilogue::Sum,
+                            align,
+                        )
+                        .unwrap()
+                        .bytes()
+                        .unwrap();
+                        let expected_output =
+                            exl3_rtx_output_bytes(max_rows, u64::from(geom.hidden)).unwrap();
+
+                        let parts = workspace::rtx_exl3_workspace_parts_for_backend(
+                            cfg,
+                            width as u64,
+                            max_rows,
+                            backend,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            (parts.scratch, parts.output),
+                            (expected_scratch, expected_output),
+                            "{name} rtx-tp{rtx_gpus} {tag} rows={max_rows}: formula != manifest layout"
+                        );
+                        if coop_only {
+                            assert_eq!(
+                                workspace::rtx_exl3_workspace(cfg, width as u64, max_rows).unwrap(),
+                                expected_scratch + expected_output,
+                            );
+                        }
+                        if rtx_gpus == 1 && max_rows <= 128 {
+                            let mtp = workspace::mtp_exl3_workspace_parts(cfg, max_rows).unwrap();
+                            assert_eq!(
+                                (mtp.scratch, mtp.output),
+                                (expected_scratch, expected_output),
+                                "{name} MTP rows={max_rows}: formula != manifest layout"
+                            );
+                            assert_eq!(
+                                workspace::mtp_exl3_workspace(cfg, max_rows).unwrap(),
+                                expected_scratch + expected_output,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Check exact Flash MTP at `decode_rows = 64` (output uses 64 rows, NOT 80!).
+        let flash_mtp_64 = workspace::mtp_exl3_workspace_parts(&flash_cfg, 64).unwrap();
+        assert_eq!((flash_mtp_64.scratch, flash_mtp_64.output), (50_575_596, 393_216));
+        assert_eq!(flash_mtp_64.total().unwrap(), 50_968_812);
+
+        // 3. `rtx_exl3_workspace_from_fitq2_if_installed` matches offline formula byte-for-byte
+        //    on a real-schema pair bank AND charges exact `+64 B` `slot_sentinel` per retained
+        //    capacity on a slot-class bank!
+        let tmp = tempfile::tempdir().unwrap();
+        let share = tmp.path().join("share");
+        std::fs::create_dir_all(&share).unwrap();
+        let programs_json = share.join("PROGRAMS.json");
+        std::fs::write(&programs_json, b"{}").unwrap();
+
+        let pair_pkg = share
+            .join("exl3")
+            .join(Exl3Codebook::FitqF32.package_name("nemochonk_flash", &fitq_tiers));
+        for rtx_gpus in [1usize, 2] {
+            let width = flash_cfg.moe.expert_hidden_dim / rtx_gpus;
+            for &cap in &EXL3_CAPACITIES {
+                let bm = if cap >= 1024 { 64 } else { 8 };
+                let dir = pair_pkg.join(format!("rtx-tp{rtx_gpus}")).join(format!("m{cap}"));
+                std::fs::create_dir_all(&dir).unwrap();
+                let doc = build_real_nemochonk_exl3_manifest(
+                    &flash_cfg, width, cap, [12, 0], bm, false, &fitq_tiers, None,
+                );
+                std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec_pretty(&doc).unwrap())
+                    .unwrap();
+            }
+            for max_rows in [64u64, 2752, 4096] {
+                let from_disk = workspace::rtx_exl3_workspace_from_fitq2_if_installed(
+                    &flash_cfg,
+                    Exl3Codebook::FitqF32,
+                    &fitq_tiers,
+                    rtx_gpus,
+                    max_rows,
+                    fitq_prefill::Request::Auto,
+                    Some(A8Block::Default),
+                    Some(&programs_json),
+                )
+                .unwrap()
+                .expect("installed SM120 pair package");
+                let offline = workspace::rtx_exl3_workspace_parts(
+                    &flash_cfg,
+                    (flash_cfg.moe.expert_hidden_dim / rtx_gpus) as u64,
+                    max_rows,
+                )
+                .unwrap();
+                assert_eq!(from_disk, offline, "rtx-tp{rtx_gpus} rows={max_rows}");
+            }
+        }
+
+        // Slot-class bank adds exact `SLOT_SENTINEL_BYTES` (64 B) per retained capacity.
+        let slot_tiers = SlotClass::L.menu();
+        let slot_pkg = share
+            .join("exl3")
+            .join(Exl3Codebook::FitqF32.package_name("nemochonk_nano", slot_tiers));
+        let nano_width = nano_cfg.moe.expert_hidden_dim;
+        for &cap in &EXL3_CAPACITIES {
+            let bm = if cap >= 1024 { 64 } else { 8 };
+            let dir = slot_pkg.join("rtx-tp1").join(format!("m{cap}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let doc = build_real_nemochonk_exl3_manifest(
+                &nano_cfg,
+                nano_width,
+                cap,
+                [12, 0],
+                bm,
+                false,
+                slot_tiers,
+                Some(SlotClass::L),
+            );
+            std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec_pretty(&doc).unwrap())
+                .unwrap();
+        }
+        let slot_ws = workspace::rtx_exl3_workspace_from_fitq2_if_installed(
+            &nano_cfg,
+            Exl3Codebook::FitqF32,
+            slot_tiers,
+            1,
+            2752,
+            fitq_prefill::Request::Auto,
+            Some(A8Block::Default),
+            Some(&programs_json),
+        )
+        .unwrap()
+        .expect("installed SM120 slot package");
+        let pair_equiv =
+            workspace::rtx_exl3_workspace_parts(&nano_cfg, nano_width as u64, 2752).unwrap();
+        let sentinel_bytes =
+            cuteafd_loader_io::formats::fitq2::slots::SLOT_SENTINEL_BYTES as u64;
+        // 8 retained capacities for m2752: m1, m16, m80, m128, m256, m1024, m2048, m2752.
+        assert_eq!(slot_ws.scratch, pair_equiv.scratch + 8 * sentinel_bytes);
+        assert_eq!(slot_ws.output, pair_equiv.output);
+    }
 }

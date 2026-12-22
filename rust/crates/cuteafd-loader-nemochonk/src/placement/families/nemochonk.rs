@@ -963,10 +963,9 @@ pub fn contract(
         )?);
         let mtp_ws = match s.mtp_expert_workspace {
             Some(ws) => ws,
-            None if inv.mtp_expert_backend.is_exl3() => workspace::RtxExpertWorkspace {
-                scratch: workspace::mtp_exl3_workspace(cfg, s.decode_rows).map_err(refusal)?,
-                output: 0,
-            },
+            None if inv.mtp_expert_backend.is_exl3() => {
+                workspace::mtp_exl3_workspace_parts(cfg, s.decode_rows).map_err(refusal)?
+            }
             None => workspace::mtp_mxfp4_workspace_parts(cfg, s.decode_rows).map_err(refusal)?,
         };
         if mtp_ws.output == 0 {
@@ -1113,15 +1112,15 @@ pub fn contract(
             let expert_width = (cfg.moe.expert_hidden_dim / gpus) as u64;
             let rtx_ws = match s.rtx_expert_workspace {
                 Some(ws) => ws,
-                None if inv.routed_backend.is_exl3() => workspace::RtxExpertWorkspace {
-                    scratch: workspace::rtx_exl3_workspace(
+                None if inv.routed_backend.is_exl3() => {
+                    workspace::rtx_exl3_workspace_parts_for_backend(
                         cfg,
                         expert_width,
                         rows.max(s.decode_rows),
+                        &inv.routed_backend,
                     )
-                    .map_err(refusal)?,
-                    output: 0,
-                },
+                    .map_err(refusal)?
+                }
                 None => workspace::rtx_mxfp4_workspace_parts(
                     cfg,
                     expert_width,
