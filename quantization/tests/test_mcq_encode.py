@@ -417,8 +417,9 @@ def routed_layer(*, tranches=None, selected=slice(None)):
 
 
 @torch.inference_mode()
-def test_panel_curve_matches_independent_expert_captures():
-    from mcq.curve import PanelCurve
+def test_panel_curve_matches_independent_expert_captures(tmp_path):
+    from mcq.curve import PanelCurve, CurveStore
+    from mcq import journal as journaling
 
     lengths = dict(zip("ABCDE", (7, 63, 100, 20, 110)))
     indices = dict(zip(lengths, torch.arange(300).split(list(lengths.values()))))
@@ -438,6 +439,13 @@ def test_panel_curve_matches_independent_expert_captures():
                        SimpleNamespace(slice=observe, variant=variant))
     curve.experts("layer-0", bank, spec, math, contract, list(weights), weights, buffers, None)
     assert any(count == 0 for _, count, _ in slices.values())
+    store = CurveStore(tmp_path / "curve")
+    journal = journaling.Journal(tmp_path / "journal", store.root, dict(test="curve"), store.files)
+    store.resume(journal, contract)
+    PanelCurve(curve.records, store).experts("layer-0", bank, spec, math, contract, list(weights),
+                                            weights, buffers, None)
+    journal.seal("layer-0", dict(curve=store.finish(set(tensors), lengths, curve.variants, "panel")))
+    journal.close()
     for name in ("A", "AB", "ABC", "AD", "ABDE"):
         selected = torch.cat([indices[key] for key in name])
         direct, *_ = routed_layer(selected=selected)
@@ -447,6 +455,8 @@ def test_panel_curve_matches_independent_expert_captures():
             for expert, expected in reference.items():
                 module = math.name(expert, parts[0])
                 raw, recovery = results[module, name]
+                restored = store.raw("layer-0", module, name)
+                torch.testing.assert_close(restored, raw, rtol=0, atol=0)
                 assert raw["count"] == expected["count"] and raw["identity_rows"] == expected["identity_rows"]
                 assert raw["finalized"] is False
                 # K128 products can be reassociated across slice and recovery boundaries.

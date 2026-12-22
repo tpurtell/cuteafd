@@ -813,9 +813,9 @@ class CausalPass:
         self.outputs, self.mix_room = tuple(outputs), mix_room
         self.curve = curve
         if curve is not None:
-            if self.outputs or cache is not None or journal.sealed:
-                raise ValueError("a panel curve requires a fresh source pass without encodes or cached Hessians")
-            curve.check(adapter.prompts)
+            if self.outputs or cache is not None:
+                raise ValueError("a panel curve requires a source pass without encodes or cached Hessians")
+            curve.prepare(adapter, journal, contract)
         self.mixes = {output.key: output.mix for output in self.outputs if output.mix is not None}
         self.mix = next(iter(self.mixes.values()), None)                  # every mix has the same layers
         if self.mixes and (len(self.mixes) != len(self.outputs) or len({output.codec.name for output in self.outputs}) != 1):
@@ -1126,6 +1126,8 @@ class CausalPass:
         evidence["prefetch"] = {key: stats[key] for key in ("wait_seconds", "worst_wait_seconds", "bytes_copied")}
         journal.progress(phase="seal")
         self._hook("seal", unit=unit)
+        if self.curve is not None:
+            self.curve.seal(unit, evidence)
         journal.seal(unit, evidence)
         if self.carried is not None:
             self.carried.sealed(unit)

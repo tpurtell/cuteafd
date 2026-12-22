@@ -696,6 +696,45 @@ else:
             for left, right in zip(actual[unit], reference[unit], strict=True):
                 torch.testing.assert_close(left, right, rtol=0, atol=0)
 
+    def test_curve_store_restarts_at_last_sealed_boundary(snapshot, tmp_path):
+        from mcq.curve import PanelCurve, CurveStore
+
+        prompts = tiny.prompts([*tiny.PROMPTS, 13, 7])
+        records = [dict(tranche=name, tokens=len(ids), input_ids=ids.tolist())
+                   for name, ids in zip("AABCDE", prompts, strict=True)]
+        source = sourcing.SnapshotSource(snapshot)
+        contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=64)
+        store = CurveStore(tmp_path / "curve")
+
+        def run(interrupt=False):
+            adapter = qwen4_moe.Adapter(source, prompts)
+            journal = journaling.Journal(tmp_path / "journal", store.root, dict(test="curve"), store.files)
+            plan = [read for unit in adapter.units() if unit not in journal.sealed for read in adapter.read_plan(unit)]
+
+            def stop(unit):
+                if interrupt and unit == adapter.units()[2]:
+                    raise RuntimeError("interrupted before seal")
+
+            with contextlib.closing(journal), source.open(plan, tmp_path / "prefetch") as prefetcher:
+                calibrate.CausalPass(adapter, prefetcher, journal, (), contract=contract,
+                                     profile=profiles.profile("gb10"), device="cpu", workers=2,
+                                     hooks=dict(seal=stop), curve=PanelCurve(records, store)).run()
+            assert journal.sealed == adapter.units()
+
+        with pytest.raises(RuntimeError, match="interrupted before seal"):
+            run(True)
+        assert len(store.journal.sealed) == 2
+        first = store.journal.sealed[1]
+        before = store.index(first)
+        run()
+        assert store.index(first) == before
+        assert store.raw("head", "lm_head", "ABC")["count"] == sum(tiny.PROMPTS)
+        group = next(g for g in store.index("mtp")["groups"].values() if g["routed"])
+        assert store.raw("mtp", group["names"][0], "AD")["count"] == 64
+        records[1]["tranche"] = "B"
+        with pytest.raises(journaling.IdentityMismatch, match="panel differs"):
+            PanelCurve(records, store).prepare(qwen4_moe.Adapter(source, prompts), store.journal, contract)
+
     def _built(adapter, unit, scratch):
         """``unit`` built from its core lease, its PLE rows gathered and its routed experts loaded."""
         source, plan = adapter.source, adapter.read_plan(unit)

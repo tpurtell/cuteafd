@@ -1,10 +1,13 @@
 """Opt-in additive panel Hessians for a source-only CausalPass."""
 from functools import partial
 from itertools import groupby
+from pathlib import Path
+import threading
 
 import torch
+import xxhash
 
-from . import encode
+from . import encode, journal as journaling
 
 
 class _Core:
@@ -55,10 +58,31 @@ class PanelCurve:
 
     def __init__(self, records, sink):
         self.records, self.sink = tuple(records), sink
+        self.store = sink if isinstance(sink, CurveStore) else None
         names = tuple(name for name, _ in groupby(self.records, lambda row: row["tranche"]))
         if names not in (tuple("ABC"), tuple("ABCDE")):
             raise ValueError("expected contiguous A, B, C and optionally D, E")
         self.variants = ("A", "AB", "ABC") + (("AD", "ABDE") if names == tuple("ABCDE") else ())
+
+    def prepare(self, adapter, journal, contract):
+        self.check(adapter.prompts)
+        if self.store is not None:
+            self.store.resume(journal, contract)
+            if journal.sealed != list(adapter.units())[:len(journal.sealed)]:
+                raise journaling.IdentityMismatch("sealed curve units are not a prefix of the source pass")
+            self.adapter = adapter
+            self.panel = journaling.digest([
+                (row["tranche"], journaling.tensor_digest(ids)) for row, ids in zip(self.records, adapter.prompts)])
+            for unit in journal.sealed:
+                if self.store.index(unit)["panel"] != self.panel:
+                    raise journaling.IdentityMismatch("the resumed panel differs from the recorded sequences")
+        elif journal.sealed:
+            raise ValueError("resuming a panel curve requires a durable CurveStore")
+
+    def seal(self, unit, evidence):
+        if self.store is not None:
+            names = {module.name for module in self.adapter.modules(unit)}
+            evidence["curve"] = self.store.finish(names, self.lengths(unit), self.variants, self.panel)
 
     def check(self, prompts):
         for record, prompt in zip(self.records, prompts, strict=True):
@@ -94,7 +118,8 @@ class PanelCurve:
             raise ValueError("incomplete panel capture")
         for name, (matrix, count) in acc.sums.items():
             self.sink.slice(context.unit, capture.modules, name, matrix, count, None)
-        self._compose(context.unit, capture.modules, acc.sums)
+        if self.store is None:
+            self._compose(context.unit, capture.modules, acc.sums)
 
     def experts(self, unit, bank, spec, math, contract, experts, native, buffers, workspace, stop=None):
         for expert in experts:
@@ -115,8 +140,19 @@ class PanelCurve:
                     sums[name] = acc.snapshot(), acc.count
                     del acc
                     self.sink.slice(unit, modules, name, *sums[name], routes)
+                    if self.store is not None:
+                        del sums[name]
                     start = end
-                self._compose(unit, modules, sums, bank, expert, accumulate)
+                if self.store is None:
+                    self._compose(unit, modules, sums, bank, expert, accumulate)
+                    continue
+                for variant in self.variants:
+                    deficit = bank.minimum - sum(bank.tranches[key][0][expert] for key in variant)
+                    if deficit > 0:
+                        selection = _recover(bank.tranches, expert, variant, deficit)
+                        chunks = encode.expert_rows(bank, *selection[:2], native[expert], stage, math=math,
+                                                    buffers=buffers, workspace=workspace)
+                        self.store.recovery(modules, variant, selection, chunks, deficit)
 
     def _compose(self, unit, modules, sums, bank=None, expert=None, accumulate=None):
         for variant in self.variants:
@@ -138,3 +174,114 @@ class PanelCurve:
                 raise ValueError(f"nonfinite panel Hessian for {variant}")
             raw = dict(H=matrix, count=count + identity, identity_rows=identity, finalized=False)
             self.sink.variant(unit, modules, variant, raw, recovery)
+
+
+class CurveStore:
+    """Append one matrix per input and tranche to the journal's planned output.
+
+    Construct Journal(journal_root, store.root, identity, store.files). The same frontier
+    commits the layer index, payload and activation edge. On restart Journal discards any
+    uncommitted suffix. For offline reads bind a recovered Journal with resume().
+    """
+
+    files = ("curve.bin",)
+    schema = "mcq-panel-curve-v1"
+
+    def __init__(self, root):
+        self.root = Path(root)
+        self.lock = threading.Lock()
+        self.groups = {}
+        self.cached = None
+
+    def resume(self, journal, contract):
+        if journal.output.resolve() != self.root.resolve() or journal.planned != list(self.files):
+            raise journaling.IdentityMismatch("curve output directory or file plan differs")
+        self.journal, self.contract = journal, contract
+        self.groups, self.cached = {}, None
+
+    def _write(self, tensor):
+        data = journaling.tensor_bytes(tensor)
+        checksum = xxhash.xxh3_128_hexdigest(data)
+        with self.lock:
+            offset = self.journal.file(self.files[0]).append(data)
+        return dict(offset=offset, shape=list(tensor.shape), xxh3_128=checksum)
+
+    def slice(self, unit, modules, name, matrix, count, routes):
+        # One worker owns all captures of an expert; the output file is shared.
+        key = next(iter(modules))
+        with self.lock:
+            group = self.groups.setdefault(key, dict(names=list(modules), slices={}, recovery={},
+                                                     routed=routes is not None))
+        if matrix.dtype != torch.float32 or name in group["slices"]:
+            raise ValueError("invalid or duplicate curve slice")
+        group["slices"][name] = dict(count=count, matrix=self._write(matrix))
+
+    def recovery(self, modules, variant, selection, chunks, deficit):
+        rows, gamma, ranks = selection
+        extra = dict(identity_rows=deficit - len(rows), chunks=[])
+        if len(rows):
+            extra.update(rows=self._write(rows.long()), gamma=self._write(gamma), ranks=self._write(ranks.long()))
+            for chunk in chunks:
+                if not bool(torch.isfinite(chunk).all()):
+                    raise ValueError("nonfinite recovery input")
+                extra["chunks"].append(self._write(chunk.float()))
+        self.groups[next(iter(modules))]["recovery"][variant] = extra
+
+    def finish(self, names, lengths, variants, panel):
+        modules = {name: key for key, group in self.groups.items() for name in group["names"]}
+        if set(modules) != names or any(set(g["slices"]) != set(lengths) for g in self.groups.values()):
+            raise ValueError("incomplete curve projection inventory")
+        index = dict(schema=self.schema, panel=panel, contract=self.contract.identity(), lengths=lengths,
+                     variants=list(variants), modules=modules, groups=self.groups)
+        self.groups = {}
+        return dict(index=index, checksum=journaling.digest(index))
+
+    def index(self, unit):
+        if self.cached is None or self.cached[0] != unit:
+            record = self.journal.evidence(unit).get("curve")
+            if not record or journaling.digest(record["index"]) != record["checksum"]:
+                raise journaling.JournalCorrupt(f"missing or damaged curve index for {unit}")
+            index = record["index"]
+            if index["schema"] != self.schema or index["contract"] != self.contract.identity():
+                raise journaling.IdentityMismatch("curve schema or numeric contract differs")
+            self.cached = unit, index
+            return index
+        return self.cached[1]
+
+    def _read(self, entry, device, dtype=torch.float32):
+        tensor = torch.empty(entry["shape"], dtype=dtype, device="cpu")
+        data = journaling.tensor_bytes(tensor)
+        with (self.root / self.files[0]).open("rb") as file:
+            file.seek(entry["offset"])
+            if file.readinto(data) != data.nbytes or xxhash.xxh3_128_hexdigest(data) != entry["xxh3_128"]:
+                raise journaling.JournalCorrupt("curve payload differs from its layer index")
+        return tensor.to(device)
+
+    @torch.inference_mode()
+    def raw(self, unit, module_name, variant, device="cpu"):
+        """Own one composite at a time. Recreate the selected recovery sum, then add identity once."""
+        index = self.index(unit)
+        if variant not in index["variants"]:
+            raise ValueError("unknown panel variant")
+        group = index["groups"][index["modules"][module_name]]
+        slices = group["slices"]
+        matrix = self._read(slices[variant[0]]["matrix"], device)
+        for name in variant[1:]:
+            matrix.add_(self._read(slices[name]["matrix"], device))
+        count = sum(slices[name]["count"] for name in variant)
+        identity = 0
+        if group["routed"] and count < self.contract.min_expert_rows:
+            extra = group["recovery"][variant]
+            if extra["chunks"]:
+                acc = self.contract.accumulator(len(matrix), device, defer_status=True)
+                for chunk in extra["chunks"]:
+                    acc.add(self._read(chunk, device))
+                matrix.add_(acc.snapshot())
+                count += acc.count
+            identity = extra["identity_rows"]
+            if count + identity != self.contract.min_expert_rows:
+                raise journaling.JournalCorrupt("invalid curve recovery count")
+            matrix.diagonal().add_(identity)
+        if not bool(torch.isfinite(matrix).all()):
+            raise ValueError("nonfinite composite panel Hessian")
+        return dict(H=matrix, count=count + identity, identity_rows=identity, finalized=False)

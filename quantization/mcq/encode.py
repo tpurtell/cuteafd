@@ -540,14 +540,20 @@ def _empty_fit(experts, targets):
             for expert in experts}
 
 
-def expert_sum(bank, rows, gamma, weights, stage, width, *, math, contract, buffers, workspace):
-    """Accumulate routed observations before any identity recovery, including an empty selection."""
-    accumulator = contract.accumulator(width, bank.inputs.device, defer_status=True)
+def expert_rows(bank, rows, gamma, weights, stage, *, math, buffers, workspace):
+    """Borrow each routed observation chunk until the next gather."""
     offset = 0
     for chunk in bank.chunks(rows, buffers.gather, native_buffer=buffers.native):
         count = len(chunk)
-        accumulator.add(math.capture(stage, chunk, weights, gamma[offset:offset + count], workspace))
+        yield math.capture(stage, chunk, weights, gamma[offset:offset + count], workspace)
         offset += count
+
+
+def expert_sum(bank, rows, gamma, weights, stage, width, *, math, contract, buffers, workspace):
+    """Accumulate routed observations before any identity recovery, including an empty selection."""
+    accumulator = contract.accumulator(width, bank.inputs.device, defer_status=True)
+    for chunk in expert_rows(bank, rows, gamma, weights, stage, math=math, buffers=buffers, workspace=workspace):
+        accumulator.add(chunk)
     return accumulator
 
 
