@@ -69,9 +69,9 @@ impl<'a> DraftExecution<'a> {
             "MTP checkpoint binding changed"
         );
         let package =
-            package_root_beside(manifest, &package_name(&plan.routed_pair))?.join("rtx-tp1");
-        decode.check_tiers(&plan.routed_pair)?;
-        let policy = RoutedPrograms { decode: decode.routed, ..Policy::Exact.into() };
+            package_root_beside(manifest, &package_name(plan.programs.bits()))?.join("rtx-tp1");
+        decode.check_tiers(&plan.routed.tiers.iter().map(|tier| tier.marker as usize).collect::<Vec<_>>())?;
+        let policy = plan.programs.rtx(Policy::Exact, decode.routed);
         let requests = fitq2_rtx_workspace_requests(
             ExpertGeometry::QWEN4_MOE,
             &package,
@@ -341,11 +341,13 @@ mod tests {
         FixtureLinearSpec, generate_sparse_checkpoint, patterned_bytes,
     };
     use cuteafd_loader_placement::{
-        formats::fitq2::ExpertTileOrder,
+        formats::fitq2::{ExpertTileOrder, Fitq2RoutedAbi, Fitq2RoutedPrograms},
         plan::checkpoint::{CheckpointView, CoreView},
     };
+    use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotPrograms};
     use cuteafd_loader_qwen4::families::qwen4::fitq2::{
-        MtpNativeFormat, QWEN4_FITQ2_3BPW_PAIR, test_fixture::qwen4_moe_fitq2_config,
+        MtpNativeFormat, QWEN4_FITQ2_3BPW_PAIR,
+        test_fixture::{install_fitq2_slot_program_bank, qwen4_moe_fitq2_config},
     };
     use std::{fs, os::unix::fs::FileExt};
 
@@ -448,7 +450,7 @@ mod tests {
         let bf16 = MtpNative::plan(&view, MtpNativeFormat::Bf16, order, device.id)?;
         let fp8 = MtpNative::plan(&view, MtpNativeFormat::BlockFp8, order, device.id)?;
         crate::families::qwen4::fitq2_startup::tests::check_draft_admission(&view, &bf16)?;
-        assert_eq!(fp8.routed_pair, QWEN4_FITQ2_3BPW_PAIR);
+        assert_eq!(fp8.programs.pair(), Some(QWEN4_FITQ2_3BPW_PAIR));
         assert_eq!(fp8.routed, bf16.routed);
         assert_eq!(fp8.fp8().len(), 10);
         assert!(fp8.arena().bytes() < bf16.arena().bytes());
@@ -570,7 +572,7 @@ mod tests {
         let plan = MtpNative::plan(&view, MtpNativeFormat::Fq6, order, device.id)?;
         crate::families::qwen4::fitq2_startup::tests::check_draft_admission(&view, &plan)?;
         assert_eq!(plan.dense().len(), 10);
-        assert_eq!(plan.routed_pair, QWEN4_FITQ2_3BPW_PAIR);
+        assert_eq!(plan.programs.pair(), Some(QWEN4_FITQ2_3BPW_PAIR));
         use cuteafd_loader_placement::placement::planner::{
             ComponentKind, Lifetime, Location, Phase,
         };
@@ -674,6 +676,35 @@ mod tests {
         for (a, bytes) in pair.iter().zip(sources) {
             assert_eq!(read(a)?, bytes);
         }
+        drop(w);
+
+        // Three expert codes run the slot programs (#1053), whatever the target's experts use.
+        for (index, linear) in linears.iter_mut().filter(|p| p.record_name.contains(".experts.")).enumerate() {
+            linear.code = ["fq1p25", "fq1p75", "fq2"][index / 3 % 3].into();
+        }
+        generate_sparse_checkpoint(
+            dir.path(), 2, cfg.layers, None,
+            &[("signs.2048", 2048, layer, 1), ("signs.512", 512, layer, 1),
+              ("signs.4096", 4096, layer, 0)],
+            &linears, &exact,
+        );
+        fs::write(dir.path().join("config.json"), serde_json::to_vec(&qwen4_moe_fitq2_config())?)?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let slots = MtpNative::plan(&view, MtpNativeFormat::Fq6, order, device.id)?;
+        assert_eq!(slots.programs, Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::L, c6_decode: true }));
+        assert_eq!(slots.routed.abi, Fitq2RoutedAbi::Slots);
+        assert_eq!(slots.routed.tiers.len(), 3);
+        let error = DraftExecution::plan(&view, &slots, &manifest, 2048, Default::default())
+            .err().context("a pair bank has no slot package")?;
+        assert!(format!("{error:#}").contains(&package_name(SlotClass::L.menu())), "{error:#}");
+        let bank = tempfile::tempdir_in(fixture.directory())?;
+        let manifest = install_fitq2_slot_program_bank(bank.path(), SlotClass::L, order)?;
+        let execution = DraftExecution::plan(&view, &slots, &manifest, 2048, Default::default())?;
+        assert!(execution.workspace().policy.c6_decode);
+        crate::families::qwen4::fitq2_startup::tests::check_draft_admission(&view, &slots)?;
+        let draft = execution.mount(device, std::ptr::null_mut())?;
+        assert_eq!(draft.experts.layers(), &[cfg.layers]);
+        assert_eq!(draft.experts.max_rows(), 2048);
         Ok(())
     }
 }

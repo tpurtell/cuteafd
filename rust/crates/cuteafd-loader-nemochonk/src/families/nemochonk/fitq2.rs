@@ -43,8 +43,8 @@ use cuteafd_loader_placement::{
     },
     formats::{
         fitq2::{
-            fitq2_shared_routed_programs, plan_dense_projection, plan_routed_layer_staging,
-            plan_routed_staging_abi, Fitq2RoutedPrograms, Fitq2SlotsRecord,
+            fitq2_shared_routed_programs, plan_dense_projection, plan_routed_layer_staging_abi,
+            plan_routed_staging_abi, Fitq2RoutedAbi, Fitq2RoutedPrograms, Fitq2SlotsRecord,
             DenseProjectionStaging, ExactTensorStaging, ExpertTileOrder, PhysicalPart,
             RoutedLayerStaging,
         },
@@ -716,6 +716,7 @@ impl Fitq2Catalog {
         let mut all_projections = backbone_projections;
         let mut mtp_routed_is_fitq2 = false;
         let mut draft_decoder_tiers = None;
+        let mut draft_fitq2_abi = Fitq2RoutedAbi::default();
         if has_mtp && cfg.mtp.as_ref().is_some_and(|m| m.is_moe) {
             let probe_name = "mtp_layers.0.experts.0.w1.weight";
             let probe = manifest.records.get(probe_name).with_context(|| {
@@ -765,12 +766,15 @@ impl Fitq2Catalog {
                             all_projections.insert(stem, entry);
                         }
                     }
-                    let mtp_tiers = decoder_family(&mtp_projections).context(
-                        "NemoChonk FITQ 2.0 MTP draft experts need one exported pair program (the #1053 slot \
-                         programs serve trunk sublayers only)",
-                    )?;
-                    if mtp_tiers != backbone_tiers {
-                        draft_decoder_tiers = Some(mtp_tiers);
+                    let codes = mtp_projections.values().map(|p| p.bits).collect::<BTreeSet<_>>();
+                    let pair = decoder_family(&mtp_projections).and_then(|tiers| {
+                        <[usize; 2]>::try_from(tiers).map_err(|tiers| anyhow::anyhow!("{tiers:?} is not one pair"))
+                    });
+                    let programs = Fitq2RoutedPrograms::resolve(pair, [("mtp_layers.0".to_owned(), &codes)], false)
+                        .context("NemoChonk FITQ 2.0 MTP draft experts")?;
+                    draft_fitq2_abi = programs.abi();
+                    if programs.bits() != backbone_tiers.as_slice() {
+                        draft_decoder_tiers = Some(programs.bits().to_vec());
                     }
                 }
                 Kind::Exact => {
@@ -859,6 +863,7 @@ impl Fitq2Catalog {
             decoder_tiers: backbone_tiers,
             draft_decoder_tiers,
             fitq2_abi: routed.abi(),
+            draft_fitq2_abi,
             storage: Exl3StorageSource::Headers,
             ling3: None,
             resident_bytes: Default::default(),
@@ -1325,7 +1330,8 @@ pub fn plan_mtp_routed_staging(
     if !catalog.has_mtp || !catalog.mtp_routed_is_fitq2 {
         return Ok(None);
     }
-    let layer = plan_routed_layer_staging(view, "mtp_layers.0", 1, 0, false, false, tile_order)?;
+    let layer = plan_routed_layer_staging_abi(view, "mtp_layers.0", 1, 0, 1, 0, false, false, tile_order,
+        catalog.routed_manifest.draft_fitq2_abi)?;
     ensure!(
         !layer.gated,
         "NemoChonk MTP routed layer must be ungated clamped_relu2"

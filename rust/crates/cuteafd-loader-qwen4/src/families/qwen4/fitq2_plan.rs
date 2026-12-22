@@ -3705,7 +3705,7 @@ pub fn solve_fitq2_memory_layout_with_draft(
         if let Some(Fitq2DraftMemory { plan, workspace, prefill_scratch }) = native_mtp.filter(|_| rank == 0) {
             use crate::serving_capacity::QWEN_MTP_INDEX_TAIL_BYTES;
             use cuteafd_loader_placement::placement::planner::independent_backing_slack;
-            let draft_programs = RoutedPrograms { decode: topology.decode.routed, ..Policy::Exact.into() };
+            let draft_programs = topology.routed_programs(plan.programs, Policy::Exact);
             ensure!(
                 plan.geometry() == cfg && workspace.rows == bound_rows
                     && workspace.policy == draft_programs && workspace.requests.iter().all(|&n| n > 0),

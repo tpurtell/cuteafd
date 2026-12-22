@@ -360,6 +360,7 @@ mod tests {
                 decoder_tiers: vec![4],
                 draft_decoder_tiers: None,
                 fitq2_abi: Default::default(),
+                draft_fitq2_abi: Default::default(),
                 storage: cuteafd_loader_io::formats::exl3_storage::Exl3StorageSource::Headers,
                 ling3: None,
                 resident_bytes: Default::default(),

@@ -961,12 +961,14 @@ pub fn contract(
             maximum,
             MemoryKind::DrafterWeights,
         )?);
-        let mtp_ws = match s.mtp_expert_workspace {
-            Some(ws) => ws,
-            None if inv.mtp_expert_backend.is_exl3() => {
-                workspace::mtp_exl3_workspace_parts(cfg, s.decode_rows).map_err(refusal)?
+        let mtp_ws = match (s.mtp_expert_workspace, &inv.mtp_expert_backend) {
+            (Some(ws), _) => ws,
+            (None, MtpExpertBackend::Exl3 { tiers, .. }) => {
+                workspace::mtp_exl3_workspace_parts(cfg, tiers, s.decode_rows).map_err(refusal)?
             }
-            None => workspace::mtp_mxfp4_workspace_parts(cfg, s.decode_rows).map_err(refusal)?,
+            (None, MtpExpertBackend::Mxfp4) => {
+                workspace::mtp_mxfp4_workspace_parts(cfg, s.decode_rows).map_err(refusal)?
+            }
         };
         if mtp_ws.output == 0 {
             components.extend(fixed(
