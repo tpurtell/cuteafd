@@ -23,6 +23,7 @@ fn family_of(name: &str) -> Option<GraphFamily> {
         "lfm3" => Lfm3,
         "ergo" => Ergo,
         "nemochonk" => NemoChonk,
+        "muse_glimmer" => MuseGlimmer,
         _ => return None,
     })
 }
@@ -45,7 +46,7 @@ fn model_family(model: &str) -> ExampleGraphFamily {
         ("mistral-large-4", "mistral_large4"), ("qwen3.8-flash-next", "qwen4"), ("qwen4-", "qwen4"), ("qwen3.8-27b", "qwen3_5"),
         ("qwen3.5-", "qwen3_5"), ("hy4-flash", "hy4_flash"), ("hy4-", "hy4"), ("inkling-2-mini", "inkling2_mini"),
         ("inkling-2-small", "inkling2"), ("ernie-5.5-flash", "ernie55_flash"), ("lfm3-", "lfm3"), ("ergo", "ergo"),
-        ("nemochonk-", "nemochonk")].into_iter()
+        ("nemochonk-", "nemochonk"), ("muse-glimmer-", "muse_glimmer")].into_iter()
         .find_map(|(prefix, family)| name.starts_with(prefix).then_some(family))
         .unwrap_or_else(|| panic!("example config MODEL_ID {model} has no graph family; add it here"));
     ExampleGraphFamily::Calibrated(family_of(family).unwrap())
@@ -97,7 +98,7 @@ fn launchable() -> BTreeSet<(String, usize, bool)> {
 
 fn family_of_name(family: GraphFamily) -> &'static str {
     ["muse_spark", "kimi_k3", "mimo_v2", "qwen3_5", "step5", "deepseek_v4", "deepseek_v41", "minimax_m3", "glm5",
-        "mistral_large4", "glm5_flash", "qwen4", "hy4_flash", "hy4", "inkling2", "inkling2_mini", "ernie55_flash", "lfm3", "ergo", "nemochonk"]
+        "mistral_large4", "glm5_flash", "qwen4", "hy4_flash", "hy4", "inkling2", "inkling2_mini", "ernie55_flash", "lfm3", "ergo", "nemochonk", "muse_glimmer"]
         .into_iter().find(|name| family_of(name) == Some(family)).unwrap()
 }
 
@@ -325,6 +326,21 @@ fn measured_maxima() -> Vec<(GraphFamily, usize, Vec<u64>)> {
             push(NemoChonk, nemo_values);
         }
         push(Inkling2, (0..ranks).map(|rank| cuteafd_loader_inkling2::serving_capacity::inkling2_graphs::policy(rank, ranks, true, false).unwrap().bytes).collect());
+        let glimmer_values = (0..ranks)
+            .map(|rank| {
+                cuteafd_loader_muse_glimmer::plan::admission::graph_policy(
+                    ranks,
+                    rank,
+                    52,
+                    cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES,
+                    true,
+                    cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode::Auto,
+                )
+                .unwrap()
+                .bytes
+            })
+            .collect::<Vec<_>>();
+        push(MuseGlimmer, glimmer_values);
     }
     for (gpus, attention, wire) in [(1, AttentionPlacement::Heads, None), (2, AttentionPlacement::Heads, None),
         (2, AttentionPlacement::Layers, Some(cuteafd_loader_minimax_m3::families::minimax_m3::execution::WirePrecision::F32))] {
@@ -404,6 +420,31 @@ fn reachable_resolver_inputs_never_yield_zero_with_graphs_on() {
                 assert!(cuteafd_loader_ergo::serving_capacity::ergo_graphs::reserve_policy(ranks, rank, true).unwrap().bytes > 0);
                 assert_eq!(
                     cuteafd_loader_ergo::serving_capacity::ergo_graphs::reserve_policy(ranks, rank, false).unwrap(),
+                    disabled(rank),
+                );
+                assert!(
+                    cuteafd_loader_muse_glimmer::plan::admission::graph_policy(
+                        ranks,
+                        rank,
+                        52,
+                        cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES,
+                        true,
+                        cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode::Auto,
+                    )
+                    .unwrap()
+                    .bytes
+                        > 0
+                );
+                assert_eq!(
+                    cuteafd_loader_muse_glimmer::plan::admission::graph_policy(
+                        ranks,
+                        rank,
+                        52,
+                        cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES,
+                        false,
+                        cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode::Auto,
+                    )
+                    .unwrap(),
                     disabled(rank),
                 );
                 for sparks in [false, true] {

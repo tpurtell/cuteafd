@@ -3,10 +3,15 @@
 //! non-vacuous decode-graph parity, exact prefix-restore check against cold `N=1`, and optional
 //! reference NLL/KL scoring for BF16 and FITQ2-K6 Muse-Glimmer checkpoints.
 //!
-//! Hardware qualification status: only CPU `--check-headers`/layout checks and Stage 1 BF16
-//! 1× RTX (TP1) tests have run so far. 2× RTX TP2, all 9 full-attention + 3 sliding-window KV
-//! format combinations, FITQ2-K6 dense, wide/packed prefill, and decode-graph parity are accepted
-//! as flags and pending live hardware qualification.
+//! Hardware qualification status (Stage A): 1× RTX PRO 6000 (TP1) live Gates A, B, D, and E plus
+//! M5 strict IEEE F32 golden fidelity passed for BF16 and FITQ2-K6 (`bf16/bf16` KV default;
+//! FITQ2-K6 `exact` and `int8` prefill; `muse-glimmer-golden` exact `N=1` vs `N` logits + KV +
+//! decode-graph + wide/packed prefill across the second SWA wrap + prefix-restore). Gate C
+//! end-to-end 50-layer vision-tower FP32 yardstick parity remains open under `#1078` (moving-video
+//! group 1 `1.2032` and landscape still `1.4357` vs `1.10` limit, while isolated stages are
+//! `<= 1.0285` and live MP4/image requests answer correctly). 2× RTX TP2, remaining 4-bit KV
+//! combinations, and Stage B dense INT8 decode + fast `i8` KV (`#1085`) remain pending live
+//! hardware qualification.
 use super::{
     backend::{Glimmer, Media, NoDraft},
     engine::{view, Engine, Kv, Rank},
@@ -127,11 +132,10 @@ pub struct GoldenArgs {
     #[arg(long)]
     pub split_device: Option<i32>,
     /// Full-attention KV cache format (`bf16`, `fp8`, `i8`, `i8:i4`, `i4`, `i8:i4m`, `i4m`,
-    /// `i8:i4mr`, `i4mr`; accepted as flags, pending live GPU qualification beyond Stage 1 BF16 TP1).
+    /// `i8:i4mr`, `i4mr`).
     #[arg(long = "gqa-kv-cache", default_value = GLIMMER_DEFAULT_KV.full.label())]
     pub kv_cache: GqaKvFormat,
-    /// Sliding-window (2048) KV cache format (`bf16`, `fp8`, `i8`; accepted as flags, pending
-    /// live GPU qualification beyond Stage 1 BF16 TP1).
+    /// Sliding-window (2048) KV cache format (`bf16`, `fp8`, `i8`).
     #[arg(long = "swa-kv-cache", default_value = GLIMMER_DEFAULT_KV.sliding.label())]
     pub swa_kv_cache: KvPrecision,
     /// Decode/verify lane width (`auto` = 64, or explicit `1..=128`).
@@ -140,8 +144,13 @@ pub struct GoldenArgs {
     /// Admitted single-wave prefill unit capacity (`1..=4096`, default `4096`).
     #[arg(long, default_value_t = DEFAULT_PREFILL_ROWS)]
     pub prefill_rows: usize,
-    /// Dense FITQ2-K6 prefill activation precision (`auto`, `exact`, `int8`, or `core:int8`).
-    #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
+    /// Dense FITQ2-K6 prefill activation precision (`exact` default so bytewise `--route both`
+    /// compares exact A16 against the exact A16 `N=1` reference arm cleanly; pass `auto`, `int8`,
+    /// or `core:int8` to exercise INT8 prefill explicitly. Bytewise `prefill`, `packed`, `both`,
+    /// `all`, and `--prefix-check-at` compare against the exact A16 `N=1` decode arm and therefore
+    /// refuse INT8 prefill — pair `--exl3-prefill int8` with `--route decode`, or use
+    /// `cuteafd bench` fidelity scoring to qualify INT8 prefill).
+    #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "exact")]
     pub fitq_prefill: fitq_prefill::Request,
     /// Token input file: LE u32 `.bin`, JSON array `[u32, ...]`, or JSON object with
     /// `"tokens"` / `"pilot_input_ids"`.
@@ -1483,6 +1492,28 @@ fn write_f32_row(writer: &mut BufWriter<File>, row: &[f32]) -> Result<()> {
     Ok(())
 }
 
+fn validate_fitq_prefill_for_run(policy: fitq_prefill::Policy, args: &GoldenArgs) -> Result<()> {
+    if policy.dense()
+        && (args.route.includes_prefill()
+            || args.runs_packed()
+            || args.prefix_check_at.is_some())
+    {
+        bail!(
+            "muse-glimmer-golden resolved --exl3-prefill {policy}, which uses quantized INT8 \
+             prefill activations that are not byte-identical to the exact A16 N=1 decode \
+             reference arm (requested route={}, packed={}, prefix_check_at={:?}); use \
+             --exl3-prefill exact (the default) for bytewise prefill/packed/prefix parity, or \
+             pass --route decode without --check-packed-prefill/--prefix-check-at to verify \
+             decode invariance with INT8 prefill loaded (qualify INT8 prefill quality via \
+             `cuteafd bench` fidelity scoring)",
+            args.route.label(),
+            args.runs_packed(),
+            args.prefix_check_at,
+        );
+    }
+    Ok(())
+}
+
 pub async fn run(args: GoldenArgs) -> Result<()> {
     tokio::task::spawn_blocking(move || run_blocking(args)).await?
 }
@@ -1511,6 +1542,7 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
     let checkpoint = Checkpoint::open(&args.snapshot)?;
     let fitq_prefill =
         admission::fitq_prefill_policy(&checkpoint.source, args.fitq_prefill, width as u32)?;
+    validate_fitq_prefill_for_run(fitq_prefill, &args)?;
     let cfg = Rc::new(checkpoint.config.clone());
     let loaded = load_input(&args, &cfg)?;
     let tokens = &loaded.tokens;
@@ -3084,13 +3116,13 @@ mod tests {
         assert_eq!((s1.layers, s1.full_layers, s1.sliding_layers), (52, 13, 39));
         assert_eq!(s1.decode_rows, 64);
         assert_eq!(s1.prefill_rows, 4096);
-        assert_eq!(s1.fitq_prefill, fitq_prefill::Policy::Int8);
+        assert_eq!(s1.fitq_prefill, fitq_prefill::Policy::Exact);
         assert_eq!(s1.ring_rows, 2112);
         assert_eq!(s1.tokens_checked, Some(5));
         assert_eq!(s1.planned_kv_records["source"], "planned");
 
         // Explicit --exl3-prefill auto, int8, and core:int8 resolve to Policy::Int8 on FITQ2-K6;
-        // explicit exact and core:exact stay Policy::Exact; routed:int8 fails closed.
+        // default and explicit exact/core:exact stay Policy::Exact; routed:int8 fails closed.
         for setting in ["auto", "int8", "core:int8"] {
             let args_i8 = parse(&[
                 "--snapshot",
@@ -3150,11 +3182,67 @@ mod tests {
         assert_eq!(s2.gpus, 2);
         assert_eq!(s2.decode_rows, 128);
         assert_eq!(s2.prefill_rows, 2048);
-        assert_eq!(s2.fitq_prefill, fitq_prefill::Policy::Int8);
+        assert_eq!(s2.fitq_prefill, fitq_prefill::Policy::Exact);
         assert_eq!(s2.ring_rows, 2176);
         assert_eq!(s2.swa_record_bytes, 272);
         assert_eq!(s2.arena_bytes.len(), 2);
         assert_eq!(s2.arena_bytes[0], s2.arena_bytes[1]);
+        Ok(())
+    }
+
+    #[test]
+    fn fitq_int8_prefill_route_validation_fails_closed_on_exact_n1_prefill_comparisons() -> Result<()> {
+        // Default --exl3-prefill is Exact so every bytewise route passes validation.
+        for extra in [
+            &[][..],
+            &["--route", "prefill"],
+            &["--route", "decode"],
+            &["--route", "packed"],
+            &["--route", "both"],
+            &["--route", "all"],
+            &["--route", "both", "--prefix-check-at", "4"],
+        ] {
+            let mut argv = vec!["--snapshot", "/tmp/snap"];
+            argv.extend_from_slice(extra);
+            let args = parse(&argv)?;
+            assert_eq!(args.fitq_prefill, fitq_prefill::Request::Exact);
+            validate_fitq_prefill_for_run(fitq_prefill::Policy::Exact, &args)?;
+        }
+
+        // Explicit INT8 prefill is allowed for decode-only invariance (including prefix_len +
+        // decode graphs) where both N=1 and N share the same prefix prefill and compare decode.
+        let ok_decode = parse(&[
+            "--snapshot",
+            "/tmp/snap",
+            "--exl3-prefill",
+            "int8",
+            "--route",
+            "decode",
+            "--prefix-len",
+            "64",
+            "--check-decode-graphs",
+            "true",
+        ])?;
+        validate_fitq_prefill_for_run(fitq_prefill::Policy::Int8, &ok_decode)?;
+
+        // INT8 prefill refuses any route that compares prefill/packed/prefix-restore bytewise
+        // against the exact A16 N=1 decode reference arm.
+        for bad in [
+            &["--route", "both"][..],
+            &["--route", "prefill"],
+            &["--route", "packed"],
+            &["--route", "all"],
+            &["--route", "decode", "--check-packed-prefill", "true"],
+            &["--route", "decode", "--prefix-check-at", "4"],
+        ] {
+            let mut argv = vec!["--snapshot", "/tmp/snap", "--exl3-prefill", "int8"];
+            argv.extend_from_slice(bad);
+            let args = parse(&argv)?;
+            let err = validate_fitq_prefill_for_run(fitq_prefill::Policy::Int8, &args)
+                .expect_err("INT8 prefill must refuse exact-A16 N=1 prefill/packed/prefix routes")
+                .to_string();
+            assert!(err.contains("--exl3-prefill exact"), "unexpected error: {err}");
+        }
         Ok(())
     }
 

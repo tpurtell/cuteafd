@@ -90,6 +90,12 @@ struct Cli {
                     options.head_split = true;
                     placement = ExpertPlacement::from_spark_ranks(6);
                 }
+                "muse_glimmer" => {
+                    testing::write_muse_glimmer_fixture(dir.path())?;
+                    options.rtx_bytes = vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES];
+                    options.context_tokens = 32768;
+                    options.prefill_rows = 4096;
+                }
                 id => panic!("add an admitted media fixture for capability-enabled family {id}"),
             }
             let input = testing::BudgetedPlanInput::open(dir.path())?;
@@ -98,7 +104,7 @@ struct Cli {
             // actual admission. Exercise the automatic and disabled cases
             // on representative families instead of multiplying full plans.
             let mut cases = vec![(Some(123_456_789), MediaMode::Rtx(Some(0)))];
-            if adapter.id() == "qwen4" {
+            if matches!(adapter.id(), "qwen4" | "muse_glimmer") {
                 cases.push((None, MediaMode::Rtx(Some(0))));
                 cases.push((None, MediaMode::Off));
             }
@@ -114,7 +120,7 @@ struct Cli {
                     assert_eq!(cuteafd_engine::media::EmbeddingCache::new(bytes).capacity(), bytes);
                     bytes as u64
                 };
-                let planned = if matches!(adapter.id(), "glm5_flash" | "qwen4_moe") {
+                let planned = if matches!(adapter.id(), "glm5_flash" | "muse_glimmer" | "qwen4_moe") {
                     use cuteafd_loader_placement::{placement::planner::Location, placement::planner::Phase};
                     let ledger = report.phase_ledger.as_ref().context("joint physical ledger")?;
                     let host = ledger.budgets.iter().find(|budget| budget.locations.contains(&Location::HOST))
@@ -127,11 +133,16 @@ struct Cli {
                     let zero_ledger = zero.phase_ledger.as_ref().context("zero-cache physical ledger")?;
                     let zero_owned = |phase| zero_ledger.phases.iter().find(|row|
                         row.budget == host.id && row.phase == phase).unwrap().owned;
-                    if adapter.id() == "glm5_flash" {
+                    if matches!(adapter.id(), "glm5_flash" | "muse_glimmer") {
                         assert_eq!(owned(Phase::PostTargetKv), zero_owned(Phase::PostTargetKv),
                             "media cache must not exist before Warmup");
                         for phase in [Phase::Warmup, Phase::Ready, Phase::Growth] {
                             assert_eq!(owned(phase) - zero_owned(phase), runtime);
+                        }
+                        if adapter.id() == "muse_glimmer" {
+                            let host_items = report.host_ledger.as_ref().context("host media ledger")?.items.iter()
+                                .filter(|item| item.group == "media/embedding-cache").map(|item| item.bytes).sum::<u64>();
+                            assert_eq!(host_items, runtime, "muse_glimmer host_ledger and phase_ledger must agree");
                         }
                     } else {
                         // `QwenEncoders::extend` prices `qwen.encoder.*.media` at `Lifetime::TARGET`
@@ -154,7 +165,7 @@ struct Cli {
             }
             covered.insert(adapter.id());
         }
-        assert_eq!(covered, std::collections::BTreeSet::from(["glm5_flash", "mimo_v2", "muse_spark", "qwen4", "qwen4_moe"]));
+        assert_eq!(covered, std::collections::BTreeSet::from(["glm5_flash", "mimo_v2", "muse_glimmer", "muse_spark", "qwen4", "qwen4_moe"]));
         assert!(!cuteafd_loader_deepseek::plan::families::deepseek::DEEPSEEK_V41.media_cache_headroom());
         Ok(())
     }

@@ -34,7 +34,52 @@ pub struct Admission {
     pub slots: u64,
     pub marks: u64,
     pub host_prefix: Option<(u64, u64)>,
+    pub media_cache_bytes: u64,
     pub encoder: EncoderPlacement,
+}
+
+/// Resolve Muse-Glimmer's per-rank decode-graph reserve policy, shared by `cuteafd plan`,
+/// live startup admission, and the graph-reserve envelope coverage tests.
+pub fn graph_policy(
+    world: usize,
+    rank: usize,
+    num_layers: usize,
+    rtx_bytes: u64,
+    decode_graphs: bool,
+    decode_graph_buckets: BucketsMode,
+) -> Result<graph_reserve::Resolved> {
+    if !decode_graphs {
+        return Ok(graph_reserve::disabled(rank));
+    }
+    ensure!(
+        decode_graph_buckets != BucketsMode::On,
+        "Glimmer uses a single masked row width and has no bucketed graph twins"
+    );
+    if world == 1 {
+        // SM120 BF16 D64 census (2026-12-21, #1073): one 888-node
+        // whole graph, zero visible driver growth through 46 replays.
+        // The shared tail covers the bank's one-chunk bootstrap.
+        Ok(graph_reserve::current(
+            rank,
+            false,
+            0,
+            graph_reserve::GRAPH_CHUNK,
+        )?)
+    } else if world == 2 {
+        // Provisional TP2 envelope until segmented captures are measured.
+        let count = 2 * num_layers as u64 + 1;
+        let arch = placement::ArchContext::coordinator(rtx_bytes, None);
+        Ok(graph_reserve::current_envelope_bytes(
+            rank,
+            count * arch.graph_executable_bytes,
+        )?)
+    } else {
+        Ok(graph_reserve::current_envelope(
+            graph_reserve::GraphFamily::MuseGlimmer,
+            world,
+            rank,
+        )?)
+    }
 }
 
 /// Resolve Muse-Glimmer's dense FITQ2-K6 prefill policy from `EXL3_PREFILL`.
@@ -340,6 +385,25 @@ pub fn solve(
         shortfall: 0,
     };
     let owner = vision_owner(vision, opts.vision_replicas, world)?;
+    let media_cache_bytes = if owner.is_some() {
+        opts.media_cache_bytes
+            .unwrap_or((8u64 << 30).min(budgets[world].physical_bytes / 20))
+    } else {
+        0
+    };
+    if media_cache_bytes > 0 {
+        allocations.push(p::Allocation::buffer(
+            "glimmer.host.media",
+            p::Location::HOST,
+            media_cache_bytes,
+            p::Lifetime {
+                first: p::Phase::Warmup,
+                last: p::Phase::Growth,
+            },
+            Category::Embedding,
+            "media/embedding-cache",
+        ));
+    }
     let mut components = Vec::new();
     let mut graph_policies = Vec::with_capacity(world);
     let mut dense_scratch = Vec::with_capacity(world);
@@ -518,25 +582,14 @@ pub fn solve(
                 "ordered text uploads",
             ));
         }
-        let policy = if !opts.decode_graphs {
-            graph_reserve::disabled(rank)
-        } else {
-            ensure!(
-                opts.decode_graph_buckets != BucketsMode::On,
-                "Glimmer uses a single masked row width and has no bucketed graph twins"
-            );
-            if world == 1 {
-                // SM120 BF16 D64 census (2026-12-21, #1073): one 888-node
-                // whole graph, zero visible driver growth through 46 replays.
-                // The shared tail covers the bank's one-chunk bootstrap.
-                graph_reserve::current(rank, false, 0, graph_reserve::GRAPH_CHUNK)?
-            } else {
-                // Provisional TP2 envelope until segmented captures are measured.
-                let count = 2 * cfg.num_hidden_layers as u64 + 1;
-                let arch = placement::ArchContext::coordinator(opts.rtx_bytes[rank], None);
-                graph_reserve::current_envelope_bytes(rank, count * arch.graph_executable_bytes)?
-            }
-        };
+        let policy = graph_policy(
+            world,
+            rank,
+            cfg.num_hidden_layers,
+            opts.rtx_bytes[rank],
+            opts.decode_graphs,
+            opts.decode_graph_buckets,
+        )?;
         if policy.bytes > 0 {
             allowances.push(p::Allowance {
                 location: gpu,
@@ -637,6 +690,7 @@ pub fn solve(
         slots,
         marks,
         host_prefix,
+        media_cache_bytes,
         encoder,
     })
 }

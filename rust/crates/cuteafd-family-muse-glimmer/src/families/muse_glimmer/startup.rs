@@ -212,21 +212,12 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
         })
         .collect::<Vec<_>>();
     let (total, free) = cuteafd_loader_io::formats::mapped_preload::host_memory()?;
-    let media_bytes = if args.vision.vision == MediaMode::Off {
-        0
-    } else {
-        args.vision
-            .media_cache_bytes
-            .unwrap_or((8u64 << 30).min(total / 20))
-    };
     budgets.push(p::Budget {
         id: "host".into(),
         locations: vec![p::Location::HOST, p::Location::PINNED],
         physical_bytes: total,
         logical_bytes: total,
-        headroom: placement::reserve::host(total, args.prefix.host_cache_headroom_bytes)
-            .checked_add(media_bytes)
-            .context("Glimmer host headroom overflow")?,
+        headroom: placement::reserve::host(total, args.prefix.host_cache_headroom_bytes),
         baseline: p::Baseline::Sampled {
             free,
             phase: p::Phase::Load,
@@ -237,6 +228,7 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
         rtx_bytes: inventory.gpus.iter().map(|g| g.total_bytes).collect(),
         head_split: world == 2,
         vision_replicas: args.vision.vision_replicas,
+        media_cache_bytes: args.vision.media_cache_bytes,
         context_tokens: args.max_context.unwrap_or(0),
         decode_rows: width as u32,
         decode_lanes: 1,
@@ -326,7 +318,7 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
         &lib,
         &admitted.encoder,
         admitted.host_prefix.unwrap_or_default().0,
-        media_bytes,
+        admitted.media_cache_bytes,
     )?;
     // The local encoder now retains both AOT entries on the sampled device.
     drop(vision_modules);

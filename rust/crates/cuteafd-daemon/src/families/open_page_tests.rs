@@ -27,6 +27,8 @@ const DECLARATIONS: &[(&str, &str)] = &[
     // Drafter or standalone BMS marks carry every rank's open-page segment (`copy_open_pages`),
     // whenever admission gave the cache mark slots (#493).
     ("families/minimax_m3/prefix.rs", "OpenPageRows::of(bms, mark_slots > 0)"),
+    // Sliding marks carry each rank's BMS open-page staging (`move_mark`, `copy_open_page`).
+    ("families/muse_glimmer/prefix.rs", "OpenPageRows::of(self.kv[0].layout.open_page.is_some(), true)"),
     ("families/muse_spark/prefix.rs", "OpenPageRows::of(self.bms, true)"),
     ("families/qwen3_5/prefix.rs", "OpenPageRows::of(target.kv_format.bms_layout().is_some(), true)"),
     ("families/qwen4/prefix.rs", "OpenPageRows::of(self.engine.kv_format.bms_layout().is_some(), true)"),

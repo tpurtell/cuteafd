@@ -21,6 +21,9 @@ pub use cuteafd_loader_kimi_k3::plan::testing::{
     kimi_record_manifests, write_kimi_complete_headers, write_kimi_core_snapshot,
     write_kimi_installed_inventory, write_kimi_snapshot,
 };
+pub use cuteafd_loader_muse_glimmer::families::muse_glimmer::testing::{
+    config as muse_glimmer_config, fixture as write_muse_glimmer_fixture,
+};
 pub use cuteafd_loader_qwen4::plan::testing::{
     qwen4_coordinator, write_qwen4_moe_fixture, write_qwen4_moe_mc_snapshot,
     write_qwen4_moe_mc_snapshot_with_drafter,

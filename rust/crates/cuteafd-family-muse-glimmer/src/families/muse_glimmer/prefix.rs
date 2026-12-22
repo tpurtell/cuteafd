@@ -9,10 +9,7 @@ use crate::shared::{
     prefix::{PrefixCopies, Reader},
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{
-    prefix::{AppendRing, OpenPageRows},
-    KvRecords, PrefixIdentity,
-};
+use cuteafd_core::{prefix::AppendRing, KvRecords, PrefixIdentity};
 use cuteafd_engine::prefix::{
     BoxError, FamilyLayout, MarkSlot, MarkStore, PrefixFamily, ReuseRule, TailCopy,
 };
@@ -201,7 +198,7 @@ impl PrefixFamily for Prefix<'_> {
     }
     fn layout(&self) -> FamilyLayout {
         FamilyLayout {
-            open_page: OpenPageRows::of(self.kv[0].layout.open_page.is_some(), true),
+            open_page: cuteafd_core::prefix::OpenPageRows::of(self.kv[0].layout.open_page.is_some(), true),
             page_rows: PAGE_ROWS as usize,
             pages: self.kv[0].pages,
             page_bytes: self

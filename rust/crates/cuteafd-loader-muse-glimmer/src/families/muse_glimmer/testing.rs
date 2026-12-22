@@ -19,7 +19,7 @@ pub const GLIMMER_EXPORT_SHAPES: &[(&str, usize, usize, usize, &str)] = &[
     ("glimmer_mlp_down_tp2", 9984, 6656, 2, "f32"),
 ];
 
-pub(super) fn config() -> serde_json::Value {
+pub fn config() -> serde_json::Value {
     serde_json::from_str(include_str!("../../../tests/4bc2b405-config.json")).unwrap()
 }
 

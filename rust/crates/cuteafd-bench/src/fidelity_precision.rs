@@ -3445,10 +3445,21 @@ mod tests {
         assert!(config_precision_in(&nemo_cfg, Some(nemo_unexpected_gate.path())).is_err());
     }
 
+    fn fitq2_muse_glimmer_config() -> Value {
+        let mut cfg = cuteafd_loader::plan::testing::muse_glimmer_config();
+        cfg["quantization_config"] = json!({
+            "quant_method": "fitq",
+            "version": "2.0-dev",
+            "tile_order": "input_major",
+            "manifest": "fitq_manifest.json"
+        });
+        cfg
+    }
+
     fn fitq2_dense_config(model_type: &str, layers: usize) -> Value {
         json!({
             "model_type": model_type,
-            "architectures": ["MuseGlimmerForConditionalGeneration"],
+            "architectures": ["FutureDenseForConditionalGeneration"],
             "quantization_config": {
                 "quant_method": "fitq",
                 "version": "2.0-dev",
@@ -3467,24 +3478,48 @@ mod tests {
 
     #[test]
     fn fitq2_dense_backbone_core_resolves_bitrate_and_excludes_head_signs_exact_mtp() {
-        // 1. Dense Muse-Glimmer-shaped FITQ 2.0 K6 (`fq6` -> 6.0 bpw -> Strict tier),
-        //    excluding quantized lm_head (`layer: -1`), exact norms/vision, signs, and MTP.
+        // 1. Registered dense Muse-Glimmer FITQ 2.0 K6 (`fq6` -> 6.0 bpw -> Strict tier),
+        //    covering all 52 real backbone layers while excluding quantized lm_head
+        //    (`layer: -1`), exact norms/vision, signs, and MTP.
         let dir = tempfile::tempdir().unwrap();
-        let cfg = fitq2_dense_config("muse_glimmer", 2);
-        let manifest = fitq2_manifest(json!({
-            "L0.in.core.k256": {"kind": "signs", "layer": 0, "role": "signs", "shape": [256]},
-            "L1.in.core.k256": {"kind": "signs", "layer": 1, "role": "signs", "shape": [256]},
-            "model.language_model.embed_tokens.weight": {"kind": "exact", "dtype": "BF16", "layer": -1, "role": "native", "shape": [202048, 256]},
-            "model.vision_tower.layers.0.attn.q_proj.weight": {"kind": "exact", "dtype": "BF16", "layer": -1, "role": "native", "shape": [256, 256]},
-            "model.language_model.layers.0.input_layernorm.weight": {"kind": "exact", "dtype": "BF16", "layer": 0, "role": "native", "shape": [256]},
-            "lm_head.weight": {"kind": "packed", "code": "fq3", "layer": -1, "role": "head", "shape": [202112, 256]},
-            "model.language_model.layers.0.self_attn.q_proj.weight": {"kind": "packed", "code": "fq6", "layer": 0, "role": "core", "shape": [256, 256]},
-            "model.language_model.layers.0.mlp.down_proj.weight": {"kind": "packed", "code": "fq6", "layer": 0, "role": "core", "shape": [256, 512]},
-            "model.language_model.layers.1.self_attn.q_proj.weight": {"kind": "packed", "code": "fq6", "layer": 1, "role": "core", "shape": [256, 256]},
-            "model.language_model.layers.1.mlp.down_proj.weight": {"kind": "packed", "code": "fq6", "layer": 1, "role": "core", "shape": [256, 512]},
-            "mtp.layers.0.mlp.down_proj.weight": {"kind": "packed", "code": "fq2", "layer": 2, "role": "core", "shape": [256, 512]}
-        }));
-        write_fitq2_precision_fixture(dir.path(), &cfg, &manifest);
+        let glimmer_cfg = fitq2_muse_glimmer_config();
+        let mut tensors = serde_json::Map::new();
+        tensors.insert(
+            "model.language_model.embed_tokens.weight".into(),
+            json!({"kind": "exact", "dtype": "BF16", "layer": -1, "role": "native", "shape": [202048, 6656]}),
+        );
+        tensors.insert(
+            "model.vision_tower.layers.0.attn.q_proj.weight".into(),
+            json!({"kind": "exact", "dtype": "BF16", "layer": -1, "role": "native", "shape": [1536, 1536]}),
+        );
+        tensors.insert(
+            "lm_head.weight".into(),
+            json!({"kind": "packed", "code": "fq3", "layer": -1, "role": "head", "shape": [202112, 6656]}),
+        );
+        for layer in 0..52usize {
+            tensors.insert(
+                format!("L{layer}.in.core.k6656"),
+                json!({"kind": "signs", "layer": layer, "role": "signs", "shape": [6656]}),
+            );
+            tensors.insert(
+                format!("model.language_model.layers.{layer}.input_layernorm.weight"),
+                json!({"kind": "exact", "dtype": "BF16", "layer": layer, "role": "native", "shape": [6656]}),
+            );
+            tensors.insert(
+                format!("model.language_model.layers.{layer}.self_attn.q_proj.weight"),
+                json!({"kind": "packed", "code": "fq6", "layer": layer, "role": "core", "shape": [4096, 6656]}),
+            );
+            tensors.insert(
+                format!("model.language_model.layers.{layer}.mlp.down_proj.weight"),
+                json!({"kind": "packed", "code": "fq6", "layer": layer, "role": "core", "shape": [6656, 19968]}),
+            );
+        }
+        tensors.insert(
+            "mtp.layers.0.mlp.down_proj.weight".into(),
+            json!({"kind": "packed", "code": "fq2", "layer": 52, "role": "core", "shape": [6656, 19968]}),
+        );
+        let manifest = fitq2_manifest(Value::Object(tensors));
+        write_fitq2_precision_fixture(dir.path(), &glimmer_cfg, &manifest);
         let p = resolve_in("wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6", Some(dir.path()), &json!([]), "meta-models/Muse-Glimmer-1.5-30B", None, dir.path()).unwrap();
         assert_eq!(p.format, "fitq");
         assert_eq!(p.expert_bpw, 6.0);
@@ -3517,7 +3552,9 @@ mod tests {
         assert_eq!(p.tier, Tier::Strict);
         assert_eq!(p.source, "fitq_manifest.json: dense backbone core");
 
-        // 3. Mixed-code parameter-weighted dense core: [256, 256] @ fq4 + [512, 256] @ fq6 -> (4 + 12)/3 = 16/3 -> Mid tier.
+        // 3. Mixed-code parameter-weighted dense core on an unregistered dense model:
+        //    [256, 256] @ fq4 + [512, 256] @ fq6 -> (4 + 12)/3 = 16/3 -> Mid tier.
+        let cfg = fitq2_dense_config("future_dense", 2);
         let mixed_dir = tempfile::tempdir().unwrap();
         let mixed_manifest = fitq2_manifest(json!({
             "model.language_model.layers.0.self_attn.q_proj.weight": {"kind": "packed", "code": "fq4", "layer": 0, "role": "core", "shape": [256, 256]},
@@ -3542,9 +3579,9 @@ mod tests {
 
     #[test]
     fn fitq2_dense_and_moe_fail_closed_boundaries() {
-        let dense_cfg = fitq2_dense_config("muse_glimmer", 2);
+        let dense_cfg = fitq2_dense_config("future_dense", 2);
 
-        // 1. Dense FITQ 2.0 missing a backbone layer fails closed.
+        // 1. Dense FITQ 2.0 missing a backbone layer fails closed (both unregistered and registered).
         let missing_layer = tempfile::tempdir().unwrap();
         write_fitq2_precision_fixture(
             missing_layer.path(),
@@ -3555,6 +3592,37 @@ mod tests {
         );
         let err = config_precision_in(&dense_cfg, Some(missing_layer.path())).unwrap_err().to_string();
         assert!(err.contains("incomplete dense backbone coverage at layer 1"), "{err}");
+
+        let glimmer_missing = tempfile::tempdir().unwrap();
+        let glimmer_cfg = fitq2_muse_glimmer_config();
+        let mut glimmer_tensors = serde_json::Map::new();
+        for layer in 0..51usize {
+            glimmer_tensors.insert(
+                format!("model.language_model.layers.{layer}.mlp.down_proj.weight"),
+                json!({"kind": "packed", "code": "fq6", "layer": layer, "role": "core", "shape": [6656, 19968]}),
+            );
+        }
+        write_fitq2_precision_fixture(
+            glimmer_missing.path(),
+            &glimmer_cfg,
+            &fitq2_manifest(Value::Object(glimmer_tensors)),
+        );
+        let err = config_precision_in(&glimmer_cfg, Some(glimmer_missing.path())).unwrap_err().to_string();
+        assert!(err.contains("incomplete dense backbone coverage at layer 51"), "{err}");
+
+        // Registered `muse_glimmer` config missing required geometry fields must fail closed.
+        let truncated_glimmer_dir = tempfile::tempdir().unwrap();
+        let truncated_glimmer_cfg = fitq2_dense_config("muse_glimmer", 2);
+        write_fitq2_precision_fixture(
+            truncated_glimmer_dir.path(),
+            &truncated_glimmer_cfg,
+            &fitq2_manifest(json!({
+                "model.language_model.layers.0.mlp.down_proj.weight": {"kind": "packed", "code": "fq6", "layer": 0, "role": "core", "shape": [256, 256]},
+                "model.language_model.layers.1.mlp.down_proj.weight": {"kind": "packed", "code": "fq6", "layer": 1, "role": "core", "shape": [256, 256]}
+            })),
+        );
+        let err = config_precision_in(&truncated_glimmer_cfg, Some(truncated_glimmer_dir.path())).unwrap_err().to_string();
+        assert!(err.contains("registered family muse_glimmer config missing required geometry"), "{err}");
 
         // 2. Dense FITQ 2.0 with zero quantized backbone core tensors fails closed.
         let no_core = tempfile::tempdir().unwrap();

@@ -2266,7 +2266,7 @@ def test_plain_config_fallback_respects_config_priority_and_compact_views(tmp_pa
 
 @pytest.mark.parametrize("variant,model_id,revision", [
     ("bf16", "meta-models/Muse-Glimmer-1.5-30B", "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa"),
-    ("fitq2-k6", "wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6", None),
+    ("fitq2-k6", "wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6", "dddc184f6f81df09d9f4a95923267e6333ba10c9"),
 ])
 @pytest.mark.parametrize("profile,rtx,gpus,placement", [
     ("min", "1", "0", None),

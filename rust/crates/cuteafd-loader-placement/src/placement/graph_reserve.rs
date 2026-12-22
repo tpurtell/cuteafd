@@ -112,13 +112,14 @@ pub fn v41_current(ranks: usize, rank: usize, lanes: u8, decode_rows: u32, decod
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GraphFamily {
     Muse, Kimi, Mimo, Qwen35, Step5, V4, V41, MiniMax, Glm5, Ml4, GlmFlash, Qwen4, Hy4Flash, Hy4,
-    Inkling2, Inkling2Mini, Ernie55Flash, Lfm3, Ergo, NemoChonk,
+    Inkling2, Inkling2Mini, Ernie55Flash, Lfm3, Ergo, NemoChonk, MuseGlimmer,
 }
 
 impl GraphFamily {
-    pub const ALL: [Self; 20] = [Self::Muse, Self::Kimi, Self::Mimo, Self::Qwen35, Self::Step5, Self::V4,
+    pub const ALL: [Self; 21] = [Self::Muse, Self::Kimi, Self::Mimo, Self::Qwen35, Self::Step5, Self::V4,
         Self::V41, Self::MiniMax, Self::Glm5, Self::Ml4, Self::GlmFlash, Self::Qwen4, Self::Hy4Flash, Self::Hy4,
-        Self::Inkling2, Self::Inkling2Mini, Self::Ernie55Flash, Self::Lfm3, Self::Ergo, Self::NemoChonk];
+        Self::Inkling2, Self::Inkling2Mini, Self::Ernie55Flash, Self::Lfm3, Self::Ergo, Self::NemoChonk,
+        Self::MuseGlimmer];
 }
 
 const MIB: u64 = 1 << 20;
@@ -158,6 +159,9 @@ const MIB: u64 = 1 << 20;
 ///   the measured padded/live maximum (`ergo_graphs`).
 /// - NemoChonk: RTX SM120 working-set census (#989, 2026-12-18), max across Nano/Flash
 ///   1× and 2× RTX layouts (`nemochonk_graphs`).
+/// - Muse-Glimmer: 1× RTX SM120 BF16 D64 whole-graph census (#1073, 2026-12-21: 2 MiB
+///   chunk + 2 MiB capped extra = 4 MiB); 2× RTX provisional segmented-capture envelope
+///   (`(2*52 + 1) * 149_712 = 15_719_760` B/rank until TP2 captures are measured).
 pub const ENVELOPES: &[(GraphFamily, usize, &[u64])] = &[
     (GraphFamily::Muse, 1, &[1_559_061_760]),
     (GraphFamily::Muse, 2, &[1_789_748_480, 1_804_428_544]),
@@ -197,6 +201,8 @@ pub const ENVELOPES: &[(GraphFamily, usize, &[u64])] = &[
     (GraphFamily::Ergo, 2, &[362 * MIB, 364 * MIB]),
     (GraphFamily::NemoChonk, 1, &[592 * MIB]),
     (GraphFamily::NemoChonk, 2, &[750 * MIB, 700 * MIB]),
+    (GraphFamily::MuseGlimmer, 1, &[4 * MIB]),
+    (GraphFamily::MuseGlimmer, 2, &[15_719_760, 15_719_760]),
 ];
 
 /// The envelope for `rank` of a `ranks`-GPU layout: the same rank count's row,

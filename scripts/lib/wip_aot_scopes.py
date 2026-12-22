@@ -773,8 +773,6 @@ def config_quant_format(config):
     method = str(quant.get('quant_method') or quant.get('method') or '').strip().lower()
     algo = str(quant.get('moe_quant_algo') or quant.get('quant_algo') or '').strip().lower()
     store = str(quant.get('store_dtype') or '').strip().lower()
-    if method == 'fitq':
-        return 'fitq'
     if method in ('nvfp4', 'modelopt') or algo == 'nvfp4':
         return 'nvfp4'
     if method in ('fp8', 'mxfp8', 'mxfp4', 'bf16', 'compressed-tensors') or algo in ('fp8', 'mxfp4') or store in ('fp8', 'mxfp4', 'bf16'):
@@ -877,39 +875,50 @@ def fitq_native_scope(values, env):
     raise ValueError(f'Expected a supported FITQ 2.0 expert pair in {path}, got {codes}')
 
 
+def _load_fitq2_manifest_container(manifest_path: Path, *, require_tile_order: bool) -> dict:
+    """Load and validate the shared FITQ 2.0 manifest container header and required_features."""
+    if os.path.islink(manifest_path) and not manifest_path.exists():
+        raise ValueError(f'FITQ 2.0 manifest {manifest_path} is a dangling symlink')
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'), object_pairs_hook=_unique_json_object)
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        raise ValueError(f'invalid FITQ 2.0 manifest {manifest_path}: {error}') from error
+    if not isinstance(manifest, dict):
+        raise ValueError(f'invalid FITQ 2.0 manifest {manifest_path}: expected JSON object')
+    if (manifest.get('format') != 'FITQ'
+            or type(manifest.get('version')) is not int or manifest.get('version') != 2
+            or (require_tile_order and manifest.get('tile_order') != _FITQ2_TILE_ORDER)):
+        raise ValueError(
+            f'unsupported FITQ manifest container (invalid FITQ 2.0 manifest header) in {manifest_path}: '
+            f'format={manifest.get("format")!r} version={manifest.get("version")!r} '
+            f'tile_order={manifest.get("tile_order")!r}'
+        )
+    meta = manifest.get('meta')
+    if not isinstance(meta, dict):
+        raise ValueError(f'invalid FITQ 2.0 manifest {manifest_path}: missing meta object')
+    req_features = meta.get('required_features')
+    if req_features is not None and (not isinstance(req_features, list) or len(req_features) > 0):
+        raise ValueError(f'unsupported FITQ required_features in {manifest_path}: {req_features!r}')
+    return manifest
+
+
 def _dense_fitq2_srow_bytes(values) -> str | None:
     """Derive dense FITQ 2.0 row-scale byte width ('4' for FP32 s_row), or None if not FITQ 2.0.
 
-    Readers key on container `format == "FITQ"`, `version == 2`, and `meta.required_features`
-    rather than pinning `"2.0-dev"` in `config.json`.
+    Reuses `_validate_fitq2_config`, `model_id_format`, and `_load_fitq2_manifest_container`
+    (keying on container `format == "FITQ"`, `version == 2`, and `meta.required_features`).
     """
     snapshot = checkpoint_snapshot(values, default_model='')
     config = checkpoint_config(values, default_model='')
     if config is not None:
-        quant = config.get('quantization_config') or (config.get('text_config') or {}).get('quantization_config')
-        if not isinstance(quant, dict) or str(quant.get('quant_method') or '').strip().lower() != 'fitq':
+        if _validate_fitq2_config(config) is None:
             return None
-        manifest_name = str(quant.get('manifest') or 'fitq_manifest.json').strip() or 'fitq_manifest.json'
-        manifest_path = snapshot / manifest_name if snapshot is not None else None
-        if manifest_path is None or not manifest_path.is_file():
-            return '4'
-        manifest = json.loads(manifest_path.read_text())
-        if manifest.get('format') != 'FITQ' or manifest.get('version') != 2:
-            raise ValueError(
-                f'unsupported FITQ manifest container in {manifest_path}: '
-                f'format={manifest.get("format")!r} version={manifest.get("version")!r}'
-            )
-        meta = manifest.get('meta') or {}
-        if not isinstance(meta, dict):
-            raise ValueError(f'invalid FITQ manifest meta in {manifest_path}')
-        features = meta.get('required_features', [])
-        if features:
-            raise ValueError(f'unsupported FITQ required_features in {manifest_path}: {features!r}')
+        manifest_path = snapshot / _FITQ2_MANIFEST if snapshot is not None else None
+        if manifest_path is not None and (manifest_path.is_file() or os.path.islink(manifest_path)):
+            _load_fitq2_manifest_container(manifest_path, require_tile_order=False)
         return '4'
     model = str(values.get('MODEL_ID') or values.get('MODEL') or '').strip()
-    slug = model.rsplit('/', 1)[-1].lower()
-    tokens = set(re.split(r'[^a-z0-9.]+', slug)) - {''}
-    return '4' if 'fitq2' in tokens else None
+    return '4' if model and model_id_format(model) == 'fitq' else None
 
 
 def fitq2_native_scope(family, values, env) -> str:
@@ -959,31 +968,14 @@ def fitq2_native_scope(family, values, env) -> str:
             f'cannot derive FITQ 2.0 WIP AOT scope for {family} ({model or snapshot}): '
             f'checkpoint {_FITQ2_MANIFEST} is missing'
         )
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding='utf-8'), object_pairs_hook=_unique_json_object)
-    except (OSError, UnicodeDecodeError, ValueError) as error:
-        raise ValueError(f'invalid FITQ 2.0 manifest {manifest_path}: {error}') from error
-    if not isinstance(manifest, dict):
-        raise ValueError(f'invalid FITQ 2.0 manifest {manifest_path}: expected JSON object')
-    if (manifest.get('format') != 'FITQ'
-            or type(manifest.get('version')) is not int or manifest.get('version') != 2
-            or manifest.get('tile_order') != _FITQ2_TILE_ORDER):
-        raise ValueError(
-            f'invalid FITQ 2.0 manifest header in {manifest_path}: '
-            f'expected format="FITQ", version=2, tile_order={_FITQ2_TILE_ORDER!r}'
-        )
-    meta = manifest.get('meta')
-    if not isinstance(meta, dict):
-        raise ValueError(f'invalid FITQ 2.0 manifest {manifest_path}: missing meta object')
+    manifest = _load_fitq2_manifest_container(manifest_path, require_tile_order=True)
+    meta = manifest['meta']
     if not isinstance(meta.get('snapshot'), str) or not meta['snapshot'].strip():
         raise ValueError(f'invalid FITQ 2.0 manifest {manifest_path}: missing meta.snapshot')
     if 'partial' not in meta or meta['partial'] is not None or meta.get('trim') is not None:
         raise ValueError(f'partial or trimmed FITQ 2.0 checkpoint in {manifest_path} is unsupported')
     if 'sizes' in meta or 'stats' in meta:
         raise ValueError(f'forbidden sizes/stats metadata in FITQ 2.0 manifest {manifest_path}')
-    req_features = meta.get('required_features')
-    if req_features is not None and (not isinstance(req_features, list) or len(req_features) > 0):
-        raise ValueError(f'unsupported required_features in FITQ 2.0 manifest {manifest_path}: {req_features!r}')
     if 'a8_block_size' in meta and meta['a8_block_size'] is not None:
         a8 = meta['a8_block_size']
         if type(a8) is not int or a8 < 16 or (a8 & (a8 - 1)) != 0:
@@ -1531,8 +1523,8 @@ def config_family(values):
     model = values.get('MODEL_ID', DEFAULT_MODEL_ID)
     config = checkpoint_config(values)
     if config is not None:
-        # Build-scope recognition alone must not add ERNIE or staging Muse-Glimmer
-        # to the launcher's runtime dispatch table before M2/M3 land.
+        # Match ERNIE and Muse-Glimmer directly by model_type so offline WIP
+        # build-scope derivation works even on minimal metadata-only configs.
         detected = ('ernie55_flash' if config.get('model_type') == 'ernie5_5_moe'
                     else 'muse_glimmer' if config.get('model_type') == 'muse_glimmer'
                     else checkpoint_family.describe(config)[0])
