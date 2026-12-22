@@ -62,15 +62,15 @@ def _context(geometries: tuple[str, ...], *, minor: int = 0) -> live_programs.Li
 
 def test_nemochonk_inventory_counts_dedup_and_name_bounds():
     expected_counts = [
-        (("nano",), "original", 107),
-        (("nano",), "all", 149),
-        (("nano2",), "original", 123),
-        (("nano2",), "all", 169),
-        (("flash",), "original", 111),
-        (("flash",), "all", 111),
-        (("flash2",), "original", 137),
-        (("flash2",), "all", 137),
-        (exporter.SUPPORTED_GEOMETRIES, "all", 338),
+        (("nano",), "original", 100),
+        (("nano",), "all", 142),
+        (("nano2",), "original", 116),
+        (("nano2",), "all", 162),
+        (("flash",), "original", 104),
+        (("flash",), "all", 104),
+        (("flash2",), "original", 130),
+        (("flash2",), "all", 130),
+        (exporter.SUPPORTED_GEOMETRIES, "all", 318),
     ]
     for geoms, view, want in expected_counts:
         plan = exporter.plan_programs(geometries=geoms, core_view=view)
@@ -151,6 +151,7 @@ def test_nemochonk_covers_all_required_subsystems_capacities_and_exact_only_rule
         "expert_input_quant",
         "clamped_relu2",
         "bf16_projection",
+        "bf16_pair",
         "dense_mxfp8",
         "dense_mxfp8_quant",
         "f32_narrow_pack",
@@ -220,11 +221,18 @@ def test_nemochonk_covers_all_required_subsystems_capacities_and_exact_only_rule
         "nemochonk_clamped_relu2_w11264_live",
         "nemochonk_clamped_relu2_w7168_live",
         "nemochonk_clamped_relu2_w3584_live",
-        # Critical BF16 projections: narrow weights_proj N=4/8, gate F32, lm_head F32, MTP linear
-        "nemochonk_bf16_projection_k3072_n4_live",
-        "nemochonk_bf16_projection_k5632_n8_live",
-        "nemochonk_bf16_projection_k3072_n512_f32_live",
-        "nemochonk_bf16_projection_k5632_n512_f32_live",
+        # Critical BF16 projections: indexer wk N=128, lm_head F32, MTP linear
+        "nemochonk_bf16_projection_k3072_n128_live",
+        "nemochonk_bf16_projection_k5632_n128_live",
+        # Projections of the same rows as one launch: GDP decay + beta, indexer key + weights, gate + latent down
+        "nemochonk_bf16_pair_k3072_n24_n72",
+        "nemochonk_bf16_pair_k3072_n12_n36",
+        "nemochonk_bf16_pair_k5632_n40_n120",
+        "nemochonk_bf16_pair_k5632_n20_n60",
+        "nemochonk_bf16_pair_k3072_n128_n4",
+        "nemochonk_bf16_pair_k5632_n128_n8",
+        "nemochonk_bf16_pair_k3072_n512_f32_n768",
+        "nemochonk_bf16_pair_k5632_n512_f32_n1536",
         "nemochonk_bf16_projection_k3072_n262144_f32",
         "nemochonk_bf16_projection_k5632_n262144_f32",
         "nemochonk_bf16_projection_k6144_n3072_live",
@@ -380,7 +388,7 @@ def test_cli_list_dry_run_manifest_and_fail_closed_without_torch(tmp_path: Path)
 
 
 # ---------------------------------------------------------------------------
-# 2. Stubbed factory dispatch across all 21 ops + live_programs/nemochonk.py
+# 2. Stubbed factory dispatch across all 22 ops + live_programs/nemochonk.py
 # ---------------------------------------------------------------------------
 
 
@@ -459,6 +467,7 @@ def stubbed_sparkinfer(monkeypatch):
     proj_mod = stub_mod(
         "b12x.integration.cuteafd.native_projection",
         compile_bf16_projection_aot=rec("compile_bf16_projection_aot"),
+        compile_bf16_joined_projection_aot=rec("compile_bf16_joined_projection_aot"),
     )
     mxfp8_mod = stub_mod(
         "b12x.integration.cuteafd.dense_mxfp8",
@@ -540,8 +549,8 @@ def test_factory_dispatch_and_live_programs_exact_parity(stubbed_sparkinfer):
                     base_params,
                 )
 
-    # All 21 distinct SparkInfer compile_*_aot symbols must be exercised.
-    assert len(seen_symbols) == 21
+    # All 22 distinct SparkInfer compile_*_aot symbols must be exercised.
+    assert len(seen_symbols) == 22
     assert (
         live_nemochonk.CAPACITY_BOUND_LIVE_OPS
         | live_nemochonk.CAPACITY_INDEPENDENT_LIVE_OPS
@@ -600,7 +609,7 @@ def test_live_programs_capacity_contract_fails_closed():
     # Capacity-independent ops preserve exact params without fabricating max_rows=128 and reject max_rows kwargs/sigs.
     for op, suffix in (
         ("wide_residual_write", "wide_residual_write_s3_h3072"),
-        ("bf16_projection", "bf16_projection_k3072_n4"),
+        ("bf16_projection", "bf16_projection_k3072_n128"),
         ("f32_narrow_pack", "f32_narrow_pack_w3072"),
         ("rmsnorm", "rmsnorm_h3072"),
     ):
@@ -709,12 +718,12 @@ def test_preflight_verifies_every_selected_builder_and_fails_fast(stubbed_sparki
         include_gdp_full=True,
         include_dense_mqa=True,
     )
-    assert len(exporter.OP_BUILDER_SYMBOLS) == 21
+    assert len(exporter.OP_BUILDER_SYMBOLS) == 22
     assert exporter.supports_nemochonk_kernels()
     assert exporter.missing_nemochonk_builders(full_plan) == []
     exporter.require_nemochonk_kernels(full_plan)
 
-    # Removing ANY single one of the 21 builders (or NemoChonkGeometry) must fail preflight for a plan using it.
+    # Removing ANY single one of the 22 builders (or NemoChonkGeometry) must fail preflight for a plan using it.
     by_op: dict[str, exporter.ProgramDescriptor] = {}
     for desc in full_plan:
         by_op.setdefault(desc.op, desc)
@@ -1049,8 +1058,9 @@ _EXPECTED_RUST_ABI = {
         "ii",
     ),
     ("clamped_relu2", "live"): (["x", "out", "live_rows_ptr"], "i"),
-    ("bf16_projection", "n4_live"): (["x", "w", "out", "live_rows_ptr"], "i"),
+    ("bf16_projection", "n128_live"): (["x", "w", "out", "live_rows_ptr"], "i"),
     ("bf16_projection", "lm_head"): (["x", "w", "out"], "i"),
+    ("bf16_pair", "exact"): (["x", "w0", "w1", "out0", "out1"], "i"),
     ("dense_mxfp8", "live"): (
         ["rotated_inputs", "payload", "scales", "records", "output", "live_rows_ptr"],
         "iii",
@@ -1123,14 +1133,16 @@ def test_live_sparkinfer_offline_aot_compile_and_rust_abi_parity(tmp_path: Path)
         ("nemochonk_rmsnorm_h1536_live", ("rmsnorm", "live"), {}),
         ("nemochonk_expert_input_quant_h1536_live", ("expert_input_quant", "live"), {}),
         ("nemochonk_clamped_relu2_w12288_live", ("clamped_relu2", "live"), {}),
-        ("nemochonk_bf16_projection_k3072_n4_live", ("bf16_projection", "n4_live"), {}),
+        ("nemochonk_bf16_projection_k3072_n128_live", ("bf16_projection", "n128_live"), {}),
         ("nemochonk_bf16_projection_k3072_n262144_f32", ("bf16_projection", "lm_head"), {}),
+        ("nemochonk_bf16_pair_k3072_n12_n36", ("bf16_pair", "exact"), {}),
+        ("nemochonk_bf16_pair_k5632_n512_f32_n1536", ("bf16_pair", "exact"), {}),
         ("nemochonk_mxfp8_k3072_n4096_live", ("dense_mxfp8", "live"), {}),
         ("nemochonk_mxfp8_quant_k3072_live", ("dense_mxfp8_quant", "live"), {}),
         ("nemochonk_f32_narrow_pack_w3072_live", ("f32_narrow_pack", "live"), {}),
     ]
 
-    # Ensure all 21 ops are covered in live compilation!
+    # Ensure all 22 ops are covered in live compilation!
     assert {by_name[name].op for name, _, _ in representative} == {d.op for d in plan}
 
     scalar_map = {"int32": "i", "int64": "l", "float32": "f"}
@@ -1160,6 +1172,10 @@ def test_live_sparkinfer_offline_aot_compile_and_rust_abi_parity(tmp_path: Path)
             assert prog.geometry["max_rows"] == desc.max_rows, (name, prog.geometry, desc.params)
         elif desc.op in live_nemochonk.CAPACITY_INDEPENDENT_LIVE_OPS:
             assert "max_rows" not in prog.geometry, (name, prog.geometry)
+        if desc.op == "bf16_pair":
+            for key, want in (("outputs", "output_features"), ("reduction", "reduction")):
+                assert prog.geometry[key] == desc.params[want], (name, prog.geometry)
+            assert desc.params["reduction"] != "split_k" or prog.geometry["split_rows"] >= 128, (name, prog.geometry)
         if desc.op == "index_topk":
             assert prog.geometry["deterministic"] is True, (name, prog.geometry)
             assert prog.geometry["runtime_sm_count"] is False, (name, prog.geometry)
