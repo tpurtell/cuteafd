@@ -417,9 +417,16 @@ impl<'a> Exl3Worker<'a> {
         ];
         views.extend(self.arena.views().map(|(name, view)| (format!("workspace.{name}"), view)));
         for (index, execution) in self.executions.iter().enumerate() {
-            if let Some(output) = execution.output_view() {
-                views.push((format!("program.{index}.output"), output));
-            }
+            execution.append_census_views(&format!("program.{index}"), &mut views);
+        }
+        if let Some(segments) = &self.segments {
+            segments.append_census_views("segments", &mut views);
+        }
+        if let Some(plane) = &self.staged_plane {
+            views.push(("workspace.staged_units".into(), plane.buffer));
+        }
+        if let Some(partial) = &self.partial {
+            partial.append_census_views(&mut views);
         }
         if let Some(waves) = &self.waves {
             views.push(("wave.hidden".into(), waves.plane()));

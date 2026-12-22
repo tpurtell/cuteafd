@@ -99,6 +99,14 @@ fn identity_image(capacity: usize) -> Result<Vec<u8>> {
 }
 
 impl<'a> PartialEpilogue<'a> {
+    pub(super) fn append_census_views(&self, views: &mut Vec<(String, CuteafdDeviceBuffer)>) {
+        views.push(("partial.row_maps".into(), self.row_maps.buffer));
+        if let Mode::ErgoChecked { nonfinite_flags, nonfinite_zero, .. } = &self.mode {
+            views.push(("partial.nonfinite_flags".into(), nonfinite_flags.buffer));
+            views.push(("partial.nonfinite_zero".into(), nonfinite_zero.buffer));
+        }
+    }
+
     /// Resolve the three 6-pointer Muse programs before accepting requests
     /// (startup refuses a missing or drifted export before any allocation of
     /// the worker). `slots` is the owner's queued-unit depth (`buffered_units`).
