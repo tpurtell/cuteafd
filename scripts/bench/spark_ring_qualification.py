@@ -170,7 +170,8 @@ def card(family):
         require(values.get(key, pinned.get(key)) == pinned.get(key), f"changed {key}")
     if family == FP8:
         # Bind the scheduled workload to the combined BF16 endpoint in the CPU controls.
-        values.update({k: pinned[k] for k in ("MODEL_ID", "MODEL_REVISION", "CORE_VIEW")})
+        values.update(MODEL_ID=pinned["MODEL_ID"], MODEL_REVISION=pinned["MODEL_REVISION"],
+                      CORE_VIEW=pinned.get("CORE_VIEW", "original"))
         values.update(EXPERT_BACKEND="spark", RTX_EXPERT_LAYERS="0", SPECULATOR="off",
                       PREFILL_ROWS="2752", DECODE_ROWS="64")
     if family in ("glm5", "glm5_flash"):
