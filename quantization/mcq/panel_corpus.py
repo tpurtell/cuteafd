@@ -1103,9 +1103,6 @@ def load_token_records(
     and long_context_mode="full". Partial loads (full=False) are unsupported.
     Records retain their tranche and source metadata.
     """
-    import torch
-    from safetensors.torch import load_file
-
     if split not in SPLITS:
         raise ValueError(f"unknown split: {split}")
     root = Path(root)
@@ -1124,6 +1121,19 @@ def load_token_records(
         if full is False:
             raise ValueError("v4 does not support full=False")
         prefixes = _v4_prefixes(root, manifest, raw_manifest, require_components)
+
+    if manifest.get("schema") == _LOCAL_SCHEMA:
+        raise ValueError("local calibration requires load_local_token_records")
+    result = _load_split_records(root, manifest, split, prefixes=prefixes)
+    if not prefixes:
+        _verify_components(result, manifest, split, require_components=require_components, full=full,
+                           long_context_mode=long_context_mode)
+    return result
+
+
+def _load_split_records(root, manifest, split, *, prefixes):
+    import torch
+    from safetensors.torch import load_file
 
     report = manifest["splits"][split]
     path = root / report["file"]
@@ -1161,9 +1171,77 @@ def load_token_records(
             or report["token_stream_sha256"] != stream.hexdigest()):
         raise ValueError("prepared split token summary differs")
 
-    if not prefixes:
-        _verify_components(result, manifest, split, require_components=require_components, full=full,
-                           long_context_mode=long_context_mode)
+    return result
+
+
+_LOCAL_SCHEMA = "private-panel-1103-local-v1"
+
+
+def _pinned_json(path, digest):
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError("local calibration input hash differs")
+    return json.loads(raw)
+
+
+def load_local_token_records(
+    root: Path | str, *, inventory_sha256: str, public_root: Path | str,
+) -> list[dict[str, Any]]:
+    """Verify private D and E additions using a separately trusted inventory digest.
+
+    Each tranche has its own offsets. Append the returned records after C only
+    for local calibration. The public corpus loader never discovers these files.
+    """
+    root, public_root = Path(root), Path(public_root)
+    inventory = _pinned_json(root / "inventory.json", inventory_sha256)
+    if inventory.get("private") is not True or set(inventory.get("tiers", {})) != {"D", "E"}:
+        raise ValueError("expected local D/E calibration inventory")
+    inputs = _pinned_json(root / "inputs.json", inventory["inputs_sha256"])
+    if inputs.get("inventory") != V4_INVENTORY_SHA256:
+        raise ValueError("local additions target another calibration panel")
+    panel = _pinned_json(public_root / "inventory.json", V4_INVENTORY_SHA256)
+    base = _pinned_json(public_root / "C" / "manifest.json", panel["tiers"]["C"]["manifest_sha256"])
+    previous = base["splits"]["calibration"]["records"]
+    seen_ids = {r["id"] for r in previous}
+    seen_tokens = {r["input_ids_sha256"] for r in previous}
+    result = []
+    for name, budget in (("D", 500_000), ("E", 300_000)):
+        tier = inventory["tiers"][name]
+        folder = root / name
+        manifest = _pinned_json(folder / "manifest.json", tier["manifest_sha256"])
+        if (manifest.get("private") is not True or manifest.get("schema") != _LOCAL_SCHEMA
+                or manifest.get("status") != "passed" or manifest.get("through") != name
+                or manifest.get("flags") != {"add_special_tokens": False}
+                or manifest.get("inputs_sha256") != inventory["inputs_sha256"]
+                or manifest.get("checkpoint") != base["checkpoint"]
+                or manifest.get("tokenizer") != base["tokenizer"]
+                or set(manifest.get("splits", {})) != {"calibration"}):
+            raise ValueError("local calibration contract differs")
+        report = manifest["splits"]["calibration"]
+        components = manifest["components"]
+        if (report["tokens"] != budget or set(components) != {"local_code", "local_convo"}
+                or components != tier["components"]
+                or any(report[key] != tier[key] for key in (
+                    "count", "tokens", "shortest", "longest", "file", "sha256", "token_stream_sha256"))):
+            raise ValueError("local calibration summary differs")
+        cursor = offset = 0
+        for component in ("local_code", "local_convo"):
+            summary = components[component]
+            start = offset
+            for row in report["records"][cursor:cursor + summary["count"]]:
+                if (row["tranche"] != name or row["component"] != component or row["offset"] != offset
+                        or row["id"] in seen_ids or row["input_ids_sha256"] in seen_tokens):
+                    raise ValueError("duplicate or misplaced local calibration record")
+                seen_ids.add(row["id"])
+                seen_tokens.add(row["input_ids_sha256"])
+                cursor += 1
+                offset += row["tokens"]
+            if offset - start != summary["tokens"]:
+                raise ValueError("local component size differs")
+        if offset != budget or cursor != report["count"]:
+            raise ValueError("local tranche boundary differs")
+        result.extend(_load_split_records(folder, manifest, "calibration",
+                                         prefixes={cursor: tier["token_stream_sha256"]}))
     return result
 
 

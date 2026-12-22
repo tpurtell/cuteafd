@@ -617,3 +617,38 @@ def test_v4_requires_pinned_whole_calibration(v4_inventory, tmp_path):
         (tmp_path / "inventory.json").write_bytes(data)
         with pytest.raises(ValueError, match=error):
             pc.load_token_records(tier, schema=pc.V4_PREPARED_SCHEMA, long_context_mode="full")
+
+
+def test_private_slices_require_independent_pin(v4_inventory, tmp_path):
+    root = os.environ.get("MCQ_TEST_LOCAL_INVENTORY")
+    digest = os.environ.get("MCQ_TEST_LOCAL_SHA256")
+    if not root or not digest:
+        pytest.skip("local panel and its trusted inventory digest are required")
+    root = Path(root)
+    with pytest.raises(ValueError, match="hash differs"):
+        pc.load_local_token_records(root, inventory_sha256=pc.V4_INVENTORY_SHA256, public_root=v4_inventory)
+    for schema in (None, pc.PREPARED_SCHEMA, pc.V4_PREPARED_SCHEMA, pc._LOCAL_SCHEMA):
+        with pytest.raises(ValueError):
+            pc.load_token_records(root / "D", schema=schema, long_context_mode="full")
+
+    rows = pc.load_local_token_records(root, inventory_sha256=digest, public_root=v4_inventory)
+    assert len({r["id"] for r in rows}) == len(rows)
+    assert [r["tranche"] for r in rows] == sorted(r["tranche"] for r in rows)
+    for tranche, total in (("D", 500_000), ("E", 300_000)):
+        selected = [r for r in rows if r["tranche"] == tranche]
+        assert selected[0]["offset"] == 0
+        assert {r["component"] for r in selected} == {"local_code", "local_convo"}
+        assert sum(len(r["input_ids"]) for r in selected) == total
+
+    # Independently pinned local data must still match the public tokenizer.
+    inventory = json.loads((root / "inventory.json").read_bytes())
+    (tmp_path / "inputs.json").write_bytes((root / "inputs.json").read_bytes())
+    (tmp_path / "D").mkdir()
+    manifest = json.loads((root / "D/manifest.json").read_bytes())
+    manifest["tokenizer"]["vocab_size"] += 1
+    (tmp_path / "D/manifest.json").write_bytes(pc.canonical(manifest))
+    inventory["tiers"]["D"]["manifest_sha256"] = pc.sha256_file(tmp_path / "D/manifest.json")
+    (tmp_path / "inventory.json").write_bytes(pc.canonical(inventory))
+    with pytest.raises(ValueError, match="contract differs"):
+        pc.load_local_token_records(tmp_path, inventory_sha256=pc.sha256_file(tmp_path / "inventory.json"),
+                                    public_root=v4_inventory)
