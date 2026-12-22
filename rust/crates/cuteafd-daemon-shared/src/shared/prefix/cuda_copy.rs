@@ -312,7 +312,7 @@ impl PinnedMemory for CudaCopyEngine<'_> {
         if self.mapping.is_none() {
             self.mapping = Some(HostMapping { before: self.mapped_free(), owner: None });
         }
-        let buffer = self.library.alloc_host_buffer(bytes, Tag::prefix("shared/prefix-host"))?;
+        let buffer = self.library.alloc_host_buffer(bytes, Tag::prefix(super::HOST_CHUNK_OWNER))?;
         self.chunks.push(Some(buffer));
         Ok(HostChunk { id: (self.chunks.len() - 1) as u32, bytes })
     }

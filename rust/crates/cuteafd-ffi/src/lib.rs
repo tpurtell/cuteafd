@@ -178,8 +178,15 @@ fn memory_cgroup_paths(membership: &str) -> Vec<(std::path::PathBuf, bool)> {
     paths
 }
 
-fn cgroup_memory_limits(mut total: u64, mut available: u64, membership: &str,
-    read: impl Fn(&Path) -> Result<Option<String>>) -> Result<(u64, u64)> {
+/// One place a memory limit applies: the host, or a cgroup with a hard limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryLevel {
+    pub total: u64,
+    pub available: u64,
+}
+
+fn cgroup_memory_levels(membership: &str, read: impl Fn(&Path) -> Result<Option<String>>) -> Result<Vec<MemoryLevel>> {
+    let mut levels = Vec::new();
     for (path, v2) in memory_cgroup_paths(membership) {
         let (limit_file, current_file, inactive_key) = if v2 {
             ("memory.max", "memory.current", "inactive_file")
@@ -196,10 +203,15 @@ fn cgroup_memory_limits(mut total: u64, mut available: u64, membership: &str,
         }).flatten().map(str::parse::<u64>).transpose()?.unwrap_or(0);
         // Only inactive file cache is reclaimable working-set headroom.
         let working_set = current.saturating_sub(inactive);
-        total = total.min(limit);
-        available = available.min(limit.saturating_sub(working_set));
+        levels.push(MemoryLevel { total: limit, available: limit.saturating_sub(working_set) });
     }
-    Ok((total, available))
+    Ok(levels)
+}
+
+fn cgroup_memory_limits(total: u64, available: u64, membership: &str,
+    read: impl Fn(&Path) -> Result<Option<String>>) -> Result<(u64, u64)> {
+    Ok(cgroup_memory_levels(membership, read)?.iter().fold((total, available),
+        |(total, available), level| (total.min(level.total), available.min(level.available))))
 }
 
 fn cgroup_allocatable_bytes(available: usize, membership: &str,
@@ -211,14 +223,26 @@ fn cgroup_allocatable_bytes(available: usize, membership: &str,
 /// Live MemAvailable bounded by every visible cgroup's reclaimable working set.
 /// The total remains bounded by hard limits for fractional host-cache sizing.
 pub fn host_memory() -> Result<(u64, u64)> {
-    let text = std::fs::read_to_string("/proc/meminfo")?;
-    let total = text.lines().find_map(|line| line.strip_prefix("MemTotal:"))
+    let level = host_level(&std::fs::read_to_string("/proc/meminfo")?)?;
+    let membership = std::fs::read_to_string("/proc/self/cgroup")?;
+    cgroup_memory_limits(level.total, level.available, &membership, read_cgroup_file)
+}
+
+/// [`host_memory`] with the host first and every visible cgroup limit kept
+/// apart, for owners that hold a margin at each of them.
+pub fn memory_levels() -> Result<Vec<MemoryLevel>> {
+    let mut levels = vec![host_level(&std::fs::read_to_string("/proc/meminfo")?)?];
+    levels.extend(cgroup_memory_levels(&std::fs::read_to_string("/proc/self/cgroup")?, read_cgroup_file)?);
+    Ok(levels)
+}
+
+fn host_level(meminfo: &str) -> Result<MemoryLevel> {
+    let total = meminfo.lines().find_map(|line| line.strip_prefix("MemTotal:"))
         .context("missing MemTotal")?.split_whitespace().next().context("missing MemTotal value")?
         .parse::<u64>()?.checked_mul(1024).context("MemTotal overflow")?;
-    let available = parse_mem_available(&text)? as u64;
+    let available = parse_mem_available(meminfo)? as u64;
     anyhow::ensure!(total > 0 && available <= total, "invalid MemTotal/MemAvailable");
-    let membership = std::fs::read_to_string("/proc/self/cgroup")?;
-    cgroup_memory_limits(total, available, &membership, read_cgroup_file)
+    Ok(MemoryLevel { total, available })
 }
 
 fn read_cgroup_file(path: &Path) -> Result<Option<String>> {
@@ -369,6 +393,24 @@ mod allocatable_memory_tests {
         assert!(cgroup_allocatable_bytes(90, "0::/", |p| Ok(
             p.ends_with("memory.max").then(|| "30".into()))).is_err());
         assert!(cgroup_allocatable_bytes(90, "0::/", |_| anyhow::bail!("denied")).is_err());
+    }
+
+    #[test]
+    fn memory_levels_keep_the_host_and_each_container_limit_apart() {
+        let host = super::host_level("MemTotal: 128 kB\nMemAvailable: 96 kB\n").unwrap();
+        assert_eq!(host, super::MemoryLevel { total: 128 << 10, available: 96 << 10 });
+        assert!(super::host_level("MemTotal: 1 kB\nMemAvailable: 2 kB\n").is_err());
+        let files = std::collections::HashMap::from([
+            ("/sys/fs/cgroup/team/worker/memory.max", "48"),
+            ("/sys/fs/cgroup/team/worker/memory.current", "44"),
+            ("/sys/fs/cgroup/team/worker/memory.stat", "inactive_file 8\nunevictable 30\n"),
+            ("/sys/fs/cgroup/team/memory.max", "64"),
+            ("/sys/fs/cgroup/team/memory.current", "60"),
+            ("/sys/fs/cgroup/memory.max", "max"),
+        ]);
+        let levels = super::cgroup_memory_levels("0::/team/worker", |p| Ok(files.get(p.to_str().unwrap()).map(|s| s.to_string()))).unwrap();
+        assert_eq!(levels, [super::MemoryLevel { total: 48, available: 12 },
+            super::MemoryLevel { total: 64, available: 4 }]);
     }
 
     #[test]

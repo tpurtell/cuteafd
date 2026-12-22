@@ -4,7 +4,8 @@
 //! rows on the host (`NgramHasher`), 16
 //! per token; the `qwen4_ple_*` program gathers `table[ids]`.
 //!
-//! Shards stay mapped locally (with optional `ENGRAM_WARM=on` background page-cache warm) or are
+//! Shards stay mapped locally (locked in memory after readiness while the host has room, with
+//! optional `ENGRAM_WARM=on` background page-cache warm) or are
 //! served over RDMA READ from Spark RemoteArenas (`ENGRAM_PLACEMENT=spark` / `auto`); each step
 //! gathers rows into a shared pinned token-table pipeline.
 use crate::shared::mapped_table::{MappedTableDevice, MappedTableSparkOptions};
@@ -13,7 +14,7 @@ use anyhow::{ensure, Result};
 use cuteafd_core::DType;
 use cuteafd_core::memory_layout::{MemoryKind, Tag};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader_io::formats::mapped_warm::TableWarm;
+use cuteafd_loader_io::formats::{mapped_lock::TableLock, mapped_warm::TableWarm};
 use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
 use cuteafd_loader_qwen4::placement::families::qwen4::host::{PleHost, QWEN4_ENGRAM_DECODE_LANES};
 use cuteafd_loader_qwen4::{families::qwen4::NgramHasher, families::qwen4::Qwen4Config};
@@ -26,6 +27,8 @@ pub const ENGRAM_WARM_READERS: usize = 8;
 pub struct PleTable<'a> {
     mapped: MappedTableDevice<'a>,
     warm: Option<TableWarm>,
+    /// Keeps a coordinator-served table in memory while the host has room.
+    lock: Option<TableLock>,
     /// The table pipeline and its layer's target-arena scale share this device.
     pub device: i32,
     pub fp8: bool,
@@ -38,6 +41,7 @@ pub struct PleTable<'a> {
 impl Drop for PleTable<'_> {
     fn drop(&mut self) {
         self.warm.take();
+        self.lock.take();
         self.mapped.fail_and_drain_spark_reader("PleTable drop");
     }
 }
@@ -227,6 +231,7 @@ impl<'a> PleTable<'a> {
         let mut ple = Self {
             mapped,
             warm: None,
+            lock: None,
             device,
             fp8,
             rows,
@@ -236,6 +241,11 @@ impl<'a> PleTable<'a> {
         };
         if engram_warm {
             ple.start_warm_with_ready(|| cuteafd_bench::context::readiness_s().is_some())?;
+        }
+        if !ple.is_spark_backed() {
+            ple.lock = Some(TableLock::start("ple", Arc::clone(ple.mapped.token_table()), |table| table.table(),
+                || cuteafd_bench::context::readiness_s().is_some(), || crate::shared::console::totals::active() > 0,
+                crate::shared::memory::budget::unfilled_host_cache_bytes)?);
         }
         Ok(ple)
     }
@@ -348,6 +358,7 @@ mod tests {
         let ready = Arc::new(AtomicBool::new(false));
         let mut ple2 = PleTable::load(&library, &ckpt, &cfg, 1, 64, 1, 64, None)?;
         assert!(!ple2.has_warm());
+        assert!(ple2.lock.is_some(), "a coordinator-served table is locked without an option");
         let flag = Arc::clone(&ready);
         ple2.start_warm_with_ready(move || flag.load(Ordering::Relaxed))?;
         assert!(ple2.has_warm());
@@ -368,7 +379,7 @@ impl<'a> PleTable<'a> {
         // SAFETY: the test keeps the file unchanged while the table is mapped.
         let table = unsafe { cuteafd_loader_io::MappedTable::open(&[part], cuteafd_loader_io::formats::mapped_table::RowFormat::of(DType::F8E4M3, row_bytes)?)? };
         Ok(Self { mapped: MappedTableDevice::new(library, "ple", table, prefill_rows * heads, prefill_slots, decode_rows * heads, heads)?,
-            warm: None, device: library.cuda_get_device()?, fp8: true, rows: heads, row_bytes,
+            warm: None, lock: None, device: library.cuda_get_device()?, fp8: true, rows: heads, row_bytes,
             hasher: NgramHasher { multipliers: vec![1; cfg.ngram_size], sizes: vec![1; heads], offsets: (0..heads as i64).collect(),
                 heads_per_ngram: cfg.heads_per_ngram, eos: cfg.eos }, engram_scratch_bytes: 0 })
     }

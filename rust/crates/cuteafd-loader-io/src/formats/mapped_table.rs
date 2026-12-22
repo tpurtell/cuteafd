@@ -278,6 +278,24 @@ impl MappedRows {
         }
     }
 
+    /// Keep a payload range's pages in memory until [`Self::unlock`].
+    fn lock(&self, offset: u64, length: usize) -> Result<()> {
+        debug_assert!(offset + length as u64 <= self.payload_bytes());
+        // SAFETY: the range lies inside this live mapping; mlock rounds it to whole pages.
+        if unsafe { libc::mlock(self.base.as_ptr().add(self.data_offset + offset as usize).cast(), length) } != 0 {
+            return Err(os_error("locking checkpoint pages (see the memlock limit, ulimit -l)"));
+        }
+        Ok(())
+    }
+
+    /// Give every locked page back to the page cache.
+    fn unlock(&self) {
+        // SAFETY: exactly this live mapping; unlocking pages that were never locked is allowed.
+        if unsafe { libc::munlock(self.base.as_ptr().cast(), self.mapped_len) } != 0 {
+            tracing::error!(error = %std::io::Error::last_os_error(), "unlocking checkpoint pages");
+        }
+    }
+
     fn row_offset(&self, row: u64) -> Result<usize> {
         if row >= self.rows {
             return Err(MappedTableError::RowRange { row, rows: self.rows });
@@ -890,6 +908,30 @@ impl MappedTable {
         Ok(WarmReport { bytes, elapsed: started.elapsed() })
     }
 
+    /// The payload as (part, offset, length) pieces of at most `piece` bytes.
+    pub(in crate::formats) fn lock_pieces(&self, piece: usize) -> Vec<(usize, u64, usize)> {
+        self.payload_chunks(piece, None).into_iter().map(|chunk| (chunk.part, chunk.offset, chunk.length)).collect()
+    }
+
+    /// Read one piece through the part's own descriptor (`buffer` holds it, unused
+    /// after), so that locking it finds its pages instead of faulting each one.
+    pub(in crate::formats) fn read_piece(&self, (part, offset, length): (usize, u64, usize), buffer: &mut [u8]) -> Result<()> {
+        self.parts[part].read_payload(offset, &mut buffer[..length])
+            .map_err(|source| MappedTableError::Io { context: "mapped table lock read".into(), source })
+    }
+
+    pub(in crate::formats) fn lock_piece(&self, (part, offset, length): (usize, u64, usize)) -> Result<()> {
+        self.parts[part].lock(offset, length)?;
+        self.stats.locked_bytes.fetch_add(length as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Unlock the whole table; its pages are ordinary page cache again.
+    pub(in crate::formats) fn unlock(&self) {
+        for part in &self.parts { part.unlock(); }
+        self.stats.locked_bytes.store(0, Ordering::Relaxed);
+    }
+
     /// Every part's payload as `chunk`-byte reads, in order. With `buffer`
     /// (the table's bytes, parts back to back), each read lands in its own
     /// disjoint slice of it.
@@ -1445,6 +1487,8 @@ pub struct TableStats {
     pub stall_decode_fallback_rows: AtomicU64,
     pub stall_decode_pending_rows: AtomicU64,
     pub copy_switches: AtomicU64,
+    /// Table bytes locked in memory now.
+    locked_bytes: AtomicU64,
 }
 
 /// A point-in-time copy of [`TableStats`]; `since` gives an interval.
@@ -1596,6 +1640,9 @@ pub struct TableStatsSnapshot {
     /// residency split for the rest of the batch.
     #[serde(default)]
     pub copy_switches: u64,
+    /// Table bytes locked in memory now (a level, not a count).
+    #[serde(default)]
+    pub locked_bytes: u64,
 }
 
 impl TableStats {
@@ -1814,6 +1861,7 @@ impl TableStats {
             stall_decode_fallback_rows: get(&self.stall_decode_fallback_rows),
             stall_decode_pending_rows: get(&self.stall_decode_pending_rows),
             copy_switches: get(&self.copy_switches),
+            locked_bytes: get(&self.locked_bytes),
         }
     }
 }
@@ -1898,6 +1946,7 @@ impl TableStatsSnapshot {
             stall_decode_fallback_rows: d(self.stall_decode_fallback_rows, earlier.stall_decode_fallback_rows),
             stall_decode_pending_rows: d(self.stall_decode_pending_rows, earlier.stall_decode_pending_rows),
             copy_switches: d(self.copy_switches, earlier.copy_switches),
+            locked_bytes: self.locked_bytes,
         }
     }
     /// Fraction classified resident by NOWAIT or an approximate mincore snapshot.

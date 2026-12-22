@@ -6,6 +6,8 @@ use cuteafd_ffi::CuteafdDeviceBuffer;
 
 #[path = "prefix/budget.rs"]
 pub mod budget;
+/// Ledger owner of the shared host tier's pinned chunks.
+pub(crate) const HOST_CHUNK_OWNER: &str = "shared/prefix-host";
 pub use budget::HostBudget;
 pub mod cuda_copy;
 pub mod copy_stream;
