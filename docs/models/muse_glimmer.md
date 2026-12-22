@@ -156,9 +156,10 @@ Plain BF16 assistant checkpoints (for example
   `DRAFT_POLICY`, and `SPECULATION_TRACE` follow the shared scheduler contract.
 - **Bitwise lossless Gate 4 contract**: target taps capture fixed
   `DECODE_ROWS` rows inside decode/verify CUDA graphs on rank 0 with zero
-  live-row dependence, preserving strict bitwise `spec == decode` invariance
-  across `DECODE_ROWS` (live GPU Gate 4 `spec_lossless` / `spec_lossless_set`
-  and delivered tok/s A/B qualification follow on `gpu0`).
+  live-row dependence (`784 + 5 = 789` nodes on BF16, `2032 + 5 = 2037` nodes
+  on FITQ2-K6; 1 prewarmed capture, 0 steady-state captures), preserving strict
+  bitwise `spec == decode` invariance across `DECODE_ROWS` (10/10
+  `spec_lossless_set` PASS on live 1× RTX PRO 6000 for both BF16 and FITQ2-K6).
 
 ## Qualification (`muse-glimmer-golden`)
 
@@ -226,6 +227,23 @@ restore).
 > exact A16**. The `98.457%` / `0.002789` KL row above is INT8 prefill scored
 > through the exact A16 decode path — **FITQ2-K6 dense INT8 decode follows in
 > Stage B (`#1085`)**.
+
+### Gate 4 live 1× RTX PRO 6000 native `W4A16_NVFP4` DFlash-2 qualification (`#1098` — PASS)
+
+Measured on 1× RTX PRO 6000 (`DECODE_ROWS=64`, `bf16/bf16` target KV, `fp8`
+draft KV, `PROFILE=census`, `GRAPH_PREWARM=on`, matched `CUTEAFD_BENCH_NONCE_SEED`
+with verified identical prompt/output SHA-256 across `SPECULATOR=off` vs
+`SPECULATOR=dflash2`):
+
+| Target (`1× RTX PRO 6000`) | `other_bytes` (`ready` / `first_req`) | Drafter Arena | Steady-State Captures | `spec_lossless_set` (`spec-lossless-set-v1`) | `decode_content` Mean (8 cats) | Code / JSON / Math Speedup | C1 Concurrency (`off` -> `dflash2`) |
+|---|---:|---:|---:|---|---:|---:|---:|
+| **BF16** (`4bc2b405`) | `0` / `0` (`Δ=-2 MiB`) | `1,870,212,864 B` | `0` (`789` prewarmed nodes) | **10/10 PASS** (IDs & row hashes identical) | **2.42×** (acc `0.408`, len `2.61`) | **2.71×** / **4.51×** / **3.69×** | `19.19` -> **`35.91`** tok/s (**1.87×**) |
+| **FITQ2-K6** (`dddc184f`, `EXL3_PREFILL=auto`) | `0` / `0` (`Δ=+2 MiB`) | `1,870,212,864 B` | `0` (`2037` prewarmed nodes) | **10/10 PASS** (IDs & row hashes identical) | **2.17×** (acc `0.398`, len `2.46`) | **2.99×** / **4.01×** / **2.62×** | `27.21` -> **`49.41`** tok/s (**1.82×**) |
+
+- `SPECULATOR=off` verified clean on both targets (`other_bytes = 0`, 0
+  steady-state captures, exact output SHA-256 parity with `dflash2`).
+- 2× RTX `TP2_DFLASH=on` live hardware qualification remains grouped with the
+  2× RTX TP2 follow-up below.
 
 ### Gate C vision-tower parity (`#1078` — OPEN)
 
