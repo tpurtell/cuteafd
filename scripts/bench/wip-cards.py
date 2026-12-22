@@ -60,6 +60,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'scripts/lib'))
 import cuteafd_paths  # noqa: E402
 import card_qualification  # noqa: E402
+import prefill_timing  # noqa: E402
 import wip_slot_lifecycle  # noqa: E402
 _cdi_spec = importlib.util.spec_from_file_location('cdi_gpus', REPO / 'scripts/lib/cdi_gpus.py')
 _cdi = importlib.util.module_from_spec(_cdi_spec)
@@ -3624,6 +3625,11 @@ def summarize_job(job, exit_code):
                             fail(row, f"level_repeats={expected_repeats} but sweep C{point.get('c')} recorded "
                                  f"{point.get('level_repeats') or 1} repeat(s) (build the smoke binary from a checkout with --level-repeats)",
                                  'measurement')
+    if job['entry'].get('family') == 'glm5_flash':
+        log = dest / 'smoke' / 'logs' / (job['entry']['name'] + '.coordinator.log')
+        timing = prefill_timing.correlate(report, sweep, log)
+        if timing:
+            row['prefill_timing'] = timing
     # context_load's timed points join the sweep's bands in one per-band table.
     row['graph_bands'] = [*row.get('graph_bands', []), *row.pop('context_graph_bands', [])]
     # Same-server passes: every pass's snapshot, and every pass's bands in the

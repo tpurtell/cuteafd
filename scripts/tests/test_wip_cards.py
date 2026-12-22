@@ -2682,3 +2682,47 @@ def test_nemochonk_max_requires_measured_c64_and_resolved_128_rows(variant):
     for change in [dict(c=32), dict(errors=1), dict(tokens=0), dict(prompts='distinct-v1')]:
         with pytest.raises(ValueError, match='C64'):
             cards.attest_c64(dict(panel, passes=[dict(points=[dict(point, **change)])]), settings, rows)
+
+
+def test_prefill_coordinator_clock_and_ambiguous_receipt(tmp_path, monkeypatch):
+    # Projected fields from an archived CPU listener trace, for parser coverage only.
+    key = 'chatcmpl-7ebb9e71-59f7-45f4-801a-a68360089476'
+    lines = [
+        f'2026-12-16T17:09:19.781033Z  INFO cuteafd::prefill_timing: request_received request_id={key} origin="chat"',
+        f'2026-12-16T17:09:19.783562Z  INFO cuteafd::prefill_timing: request_dequeued request_id={key} '
+        'permit_wait_us=0 receipt_to_queue_us=2138 queue_us=424 receipt_to_dequeue_us=2563',
+        f'2026-12-16T17:09:20.266033Z  INFO cuteafd::prefill_timing: prefill_start request_id={key} '
+        'batch_id=56 batch_size=1 receipt_to_prefill_us=485033',
+    ]
+    parse = cards.prefill_timing.coordinator_events
+    events = parse(lines, {key})[key]
+    assert events['request_received']['request_received_unix_us'] == 1797440959781033
+    assert events['request_dequeued']['queue_us'] == 424
+    assert events['prefill_start']['receipt_to_prefill_us'] == 485033
+    assert parse(lines + lines, {key})[key]['request_received'] is None
+    assert not parse(lines, set())
+
+    # Same archived listener client. It recorded send and finish, no TTFT.
+    log = tmp_path / 'coordinator.log'
+    log.write_text('\n'.join(lines))
+    run = dict(prompt_tokens=8192, ttft_s=None, request_window=dict(
+        request_id=key, sent_unix_us=1797440959779894351 // 1000))
+    sweep = {'prefill': [{'length': 8192, 'attempts': [run]}]}
+    calls = []
+    monkeypatch.setattr(cards.prefill_timing, 'gpu0_oom_times', lambda *args: calls.append(args))
+    row, = cards.prefill_timing.correlate(None, sweep, log)
+    assert row['send_to_receipt_wall_us'] == 1139
+    assert row['send_to_prefill_wall_us'] == 486139
+    assert row['gpu0_oom_unix_us'] is None
+    assert calls == [(1797440959779894, 1797440960266033)]
+
+
+def test_prefill_missing_log_keeps_client_window(tmp_path):
+    # Baseline StreamTiming subset from a real 8192-token benchmark.
+    run = dict(prompt_tokens=8192, ttft_s=6.184024309, request_window=dict(
+        request_id='chatcmpl-b71d12fc-2f32-483d-8f29-d38296125d8d', sent_unix_us=1797845023911397))
+    report = {'baseline': {'card': {'prefill': {'runs': [run]}}}}
+    row, = cards.prefill_timing.correlate(report, None, tmp_path / 'absent')
+    assert row['sent_unix_us'] == run['request_window']['sent_unix_us']
+    assert row['missing_or_ambiguous'] == ['request_received', 'request_dequeued', 'prefill_start']
+    assert 'gpu0_oom_unix_us' not in row
