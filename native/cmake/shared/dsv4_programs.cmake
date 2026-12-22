@@ -324,17 +324,21 @@ if(CUTEAFD_ENABLE_NEMOCHONK_AOT)
   endif()
 endif()
 if(CUTEAFD_ENABLE_MUSE_GLIMMER_AOT)
-  # Muse-Glimmer-1.5-30B FITQ 2.0 dense fq6 core (#1074): export Glimmer's 10
-  # TP1/TP2 H128-aligned FITQ fq6 dense trellis shapes through the shared
-  # coordinator table (opt-in, SM120 only, fitq_srow_bytes=4).
+  # Muse-Glimmer-1.5-30B FITQ 2.0 dense fq6 core (#1074) and native W4A16_NVFP4
+  # DFlash-2 drafter (#1098): export Glimmer's 10 TP1/TP2 H128-aligned FITQ fq6
+  # dense trellis shapes, target static BF16 projections, nvfp4_w4a16_linear
+  # programs, and Glimmer DFlash-2 BF16 conv/selector/assistant projections
+  # through the shared coordinator table (opt-in, SM120 only, fitq_srow_bytes=4).
   list(APPEND CUTEAFD_DENSE_TRELLIS_FAMILIES glimmer)
-  if(NOT CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)dense_trellis_k6(,|$)")
-    if(CUTEAFD_PROGRAM_GEOMETRY STREQUAL "")
-      set(CUTEAFD_PROGRAM_GEOMETRY "dense_trellis_k6")
-    else()
-      set(CUTEAFD_PROGRAM_GEOMETRY "${CUTEAFD_PROGRAM_GEOMETRY},dense_trellis_k6")
+  foreach(_geom dense_trellis_k6 nvfp4_w4a16)
+    if(NOT CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)${_geom}(,|$)")
+      if(CUTEAFD_PROGRAM_GEOMETRY STREQUAL "")
+        set(CUTEAFD_PROGRAM_GEOMETRY "${_geom}")
+      else()
+        set(CUTEAFD_PROGRAM_GEOMETRY "${CUTEAFD_PROGRAM_GEOMETRY},${_geom}")
+      endif()
     endif()
-  endif()
+  endforeach()
 endif()
 set(CUTEAFD_DSV4_DIR "${CMAKE_CURRENT_BINARY_DIR}/dsv4_programs")
 string(TOLOWER "${CUTEAFD_CONTEXT_SPLIT_AOT}" context_split_aot)

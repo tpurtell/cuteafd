@@ -83,8 +83,12 @@ Pin the tower to `VISION=rtx:0` or, with TP2, `VISION=rtx:1`. Both accept
 images and video. Use `VISION=off` for text only.
 `CONSOLE_TEXT=on` (default) lets unlocked console viewers see generated text.
 Set `CONSOLE_TEXT=off` to hide it.
-Audio and speculative drafting resolve to off (no-speculator Gate 4 exemption;
-see [Muse-Glimmer](models/muse_glimmer.md)). Prefix snapshots and host
+Audio resolves to off. Speculative drafting defaults to native `W4A16_NVFP4`
+DFlash-2 (`SPECULATOR=dflash2`, default
+`SPECULATOR_MODEL_ID=meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`,
+`DRAFT_KV_CACHE=fp8|bf16|i8`, `TP2_DFLASH=on|off` on 2× RTX, plus BF16
+assistant compatibility; `SPECULATOR=off` disables it; see
+[Muse-Glimmer](models/muse_glimmer.md)). Prefix snapshots and host
 offload use `PREFIX_CACHE_ENTRIES` and `HOST_CACHE_BYTES` (both `auto`).
 Glimmer runs one prefill wave of up to 4,096 rows. Sliding attention appends
 at most `DECODE_ROWS` rows at a time. `PREFILL_PACKING=unrestricted` (default)
@@ -397,10 +401,12 @@ modes are `i8:i4` and `i4`. The `i8:i4m` and
 passed quick 1× RTX fidelity checks while the remaining 4-bit modes and 2× RTX
 TP2 await live qualification. Keep `ATTENTION_PRECISION=bf16`.
 Concurrency defaults to 16 and supports up to 64 sequences.
-The default is one lane and 64 decode rows. Serving caps `DECODE_ROWS` at 64
-(`resolve_decode_rows` refuses wider values in serving; `muse-glimmer-golden
---decode-rows` accepts `1..=128`). Graphs use masked rows at a fixed width, so
-leave `DECODE_GRAPH_BUCKETS` at `auto` or `off`.
+The default is one lane and 64 decode rows; serving and `muse-glimmer-golden`
+both accept `DECODE_ROWS` up to 128 (`native_draft_block = 15` for DFlash-2).
+`DRAFT_KV_CACHE` selects the DFlash-2 ring format (`fp8` default, `bf16`, or
+`i8`), and `TP2_DFLASH` defaults to `on` on 2× RTX (`off` keeps the whole
+drafter on GPU 0). Graphs use masked rows at a fixed width, so leave
+`DECODE_GRAPH_BUCKETS` at `auto` or `off`.
 `PREFILL_ROWS` and `PREFILL_WAVES` request a prefill shape from the planner.
 Promoted release cards remain pending Stage B (`#1085`).
 

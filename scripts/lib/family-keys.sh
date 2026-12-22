@@ -63,7 +63,7 @@ family_kv_caches() {
     minimax_m3) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4 i4m i8:i4m i4mr' 'DRAFT_KV_CACHE bf16 fp8' ;;
     step5) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4 i4m i8:i4m' 'SWA_KV_CACHE fp8 bf16 i8' ;;
     ergo) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
-    muse_glimmer) printf '%s\n' 'GQA_KV_CACHE bf16 fp8 i8 i8:i4 i4 i8:i4m i4m i8:i4mr i4mr' 'SWA_KV_CACHE bf16 fp8 i8' ;;
+    muse_glimmer) printf '%s\n' 'GQA_KV_CACHE bf16 fp8 i8 i8:i4 i4 i8:i4m i4m i8:i4mr i4mr' 'SWA_KV_CACHE bf16 fp8 i8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
     muse_spark) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4 i4m i8:i4m' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
     inkling2) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
     inkling2_mini) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4 i4m i8:i4m' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
@@ -241,7 +241,7 @@ EOF
     return
   fi
   if [[ "$1" == lfm3 || "$1" == muse_glimmer ]]; then
-    [[ "$1" != muse_glimmer ]] || printf '%s\n' VISION_REPLICAS MEDIA_CACHE_BYTES EXL3_PREFILL
+    [[ "$1" != muse_glimmer ]] || printf '%s\n' VISION_REPLICAS MEDIA_CACHE_BYTES EXL3_PREFILL TP2_DFLASH SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION SPECULATION_TRACE
     cat <<'EOF'
 ATTENTION_PLACEMENT
 CONSOLE_TEXT

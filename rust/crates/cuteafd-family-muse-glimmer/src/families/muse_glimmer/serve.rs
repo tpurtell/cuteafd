@@ -45,6 +45,16 @@ pub struct ServeArgs {
     pub prefill_waves: Option<u8>,
     #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
     pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
+    /// DFlash-2 drafter snapshot (defaults via launcher to
+    /// `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`, and also accepts
+    /// plain BF16 assistant checkpoints); omit for `SPECULATOR=off`.
+    #[arg(long)] pub draft: Option<PathBuf>,
+    /// Split DFlash-2 attention/FFN across the active 2x RTX TP2 pair.
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    pub tp2_dflash: bool,
+    /// `DRAFT_KV_CACHE`: DFlash-2 windowed ring storage (`fp8` default, `bf16`, `i8`).
+    #[arg(long, default_value = "fp8", value_parser = parse_draft_kv)]
+    pub draft_kv_cache: cuteafd_core::WindowedPlaneKvLayout,
     #[command(flatten)] pub draft_length: crate::shared::draft::length::DraftLength,
     #[command(flatten)] pub prefix: PrefixArgs,
     #[command(flatten)] pub loop_abort: crate::shared::loop_abort::LoopAbortArgs,
@@ -52,6 +62,13 @@ pub struct ServeArgs {
     #[command(flatten)] pub token_io: crate::shared::token_io::TokenIoArgs,
     #[command(flatten)] pub console: console::ConsoleArgs,
     #[command(flatten)] pub api: api::ApiArgs,
+}
+
+fn parse_draft_kv(
+    value: &str,
+) -> Result<cuteafd_core::WindowedPlaneKvLayout, cuteafd_core::KvFormatError> {
+    cuteafd_core::require_p3c_kv_serving(FAMILY, &Default::default(), Some(value))?;
+    value.parse()
 }
 
 impl ServeArgs {
@@ -70,8 +87,27 @@ impl ServeArgs {
                 concurrency: u64::from(self.max_sequences),
                 decode_lanes: 1,
                 rtx_gpus: self.devices().len(),
-                draft_length: None,
+                draft_length: self.draft_length.draft_length.map(|n| n as u32),
             })?)
+    }
+
+    pub fn validate(&self) -> Result<u32> {
+        ensure!(
+            self.device >= 0 && self.split_device.is_none_or(|d| d >= 0 && d != self.device),
+            "Glimmer requires distinct nonnegative coordinator devices"
+        );
+        cuteafd_core::concurrency::validate(FAMILY, u64::from(self.max_sequences))?;
+        ensure!(
+            !self.tp2_dflash || (self.split_device.is_some() && self.draft.is_some()),
+            "Glimmer TP2 DFlash requires --split-device and --draft"
+        );
+        cuteafd_core::require_p3c_kv_serving(
+            FAMILY,
+            &Default::default(),
+            Some(self.draft_kv_cache.label()),
+        )?;
+        self.kv_formats()?;
+        self.resolved_decode_rows()
     }
 }
 
@@ -123,8 +159,14 @@ pub(super) fn schedule<'a, B: Backend<'a, Encoder = Encoder>>(args: &ServeArgs, 
         health: encoder.health_handle() };
     ensure!(api.image.is_some() == api.health.is_some(), "Glimmer vision readiness mismatch");
     let mut media = MediaAdmission::new(EmbeddingCache::new(cache_bytes), encoder, 16);
+    let drafts = match &args.draft {
+        None => scheduler::Drafts::None,
+        Some(snapshot) => scheduler::Drafts::Neural {
+            depth: crate::shared::speculation::dflash::DflashConfig::read(snapshot)?.drafts(),
+        },
+    };
     scheduler::schedule(backend, &args.snapshot, requests.receive, requests.stats,
-        usize::from(args.max_sequences), scheduler::Drafts::None, args.draft_length, requests.eos,
+        usize::from(args.max_sequences), drafts, args.draft_length, requests.eos,
         args.decode_share, &prefix, args.loop_abort.config(), args.token_io.token_select,
         &mut media, image.as_deref(), || {
             crate::shared::inventory::startup_probe(backend.library(), &args.devices(),
@@ -135,12 +177,8 @@ pub(super) fn schedule<'a, B: Backend<'a, Encoder = Encoder>>(args: &ServeArgs, 
 }
 
 pub async fn run(mut args: ServeArgs) -> Result<()> {
-    ensure!(args.device >= 0 && args.split_device.is_none_or(|d| d >= 0 && d != args.device),
-        "Glimmer requires distinct nonnegative coordinator devices");
-    cuteafd_core::concurrency::validate(FAMILY, u64::from(args.max_sequences))?;
-    args.draft_length.report_inactive(false);
-    let decode_rows = args.resolved_decode_rows()?;
-    args.kv_formats()?;
+    args.draft_length.report_inactive(args.draft.is_some());
+    let decode_rows = args.validate()?;
     let view = args.attention.selected_view.clone().map(Ok)
         .unwrap_or_else(|| args.attention.select(&args.snapshot))?;
     args.attention.validate_view(&view)?;

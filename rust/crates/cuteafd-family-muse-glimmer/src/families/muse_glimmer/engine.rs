@@ -2,6 +2,7 @@
 //! reductions per layer and the final vocabulary gather. Every rank is
 //! submitted before a consumer waits, including during graph startup.
 use super::{
+    draft::GlimmerDraft,
     graphs::{Graphs, Key, SITE},
     weights::Weights,
 };
@@ -12,6 +13,7 @@ use crate::shared::{
         Tag,
     },
     rht128::Rht128SignArena,
+    speculation::dflash::TAP_ROWS,
 };
 use anyhow::{ensure, Result};
 use cuteafd_core::GqaRowServingLayout as Format;
@@ -474,7 +476,14 @@ impl<'a> Rank<'a> {
         }
     }
 
-    fn section(&self, key: Key, prefill: &[StepRow<'_>], heads: &[usize]) -> Result<()> {
+    fn section(
+        &self,
+        key: Key,
+        prefill: &[StepRow<'_>],
+        heads: &[usize],
+        draft: Option<&GlimmerDraft<'a>>,
+        taps: &[(usize, usize, usize)],
+    ) -> Result<()> {
         let lib = self.stream.device.library;
         let stream = self.stream.raw;
         let layer = match key {
@@ -548,8 +557,31 @@ impl<'a> Rank<'a> {
                 delta
             };
             run(Op::PostAdd, branch.ptr, weight, hidden.ptr)?;
+            // Layer `idx`'s true completed output exists immediately after its
+            // deferred feedforward `Op::PostAdd` (start of Attention(idx+1) or Head).
+            // Decode/verify always taps fixed `self.width` rows inside graph capture
+            // (zero live-row dependence -> strict bitwise spec == decode invariance).
+            if kind == "feedforward" && self.rank == 0 {
+                if let Some(draft) = draft {
+                    if prefill.is_empty() {
+                        draft.tap(idx, hidden, 0, self.width, 0)?;
+                    } else if !taps.is_empty() {
+                        for &(first, n, to) in taps {
+                            draft.tap(idx, hidden, first, n, to)?;
+                        }
+                    } else {
+                        let n = count.min(TAP_ROWS);
+                        draft.tap(idx, hidden, count - n, n, 0)?;
+                    }
+                }
+            }
         }
         if key == Key::Head {
+            if !prefill.is_empty() && heads.is_empty() {
+                // Non-terminal prefill chunk invoked Head only to finalize/tap the
+                // last target layer when `num_hidden_layers - 1` is tapped.
+                return Ok(());
+            }
             // Keep logits bounded by decode width. Packed requests select
             // one terminal hidden row each, in scheduler order.
             let (source, count) = if prefill.is_empty() {
@@ -778,10 +810,22 @@ fn require_prewarm(
 }
 
 pub struct Engine<'a> {
+    // Drop order is critical: `Engine::drop` drains all streams, then `ranks`
+    // drops (destroying CUDA graphs referencing `draft.drafter.taps`), while
+    // `draft` keeps cloned `Rc<Stream>` handles alive until `DflashDrafter`
+    // and its TP2 `PeerExchange` drop afterwards.
     ranks: Vec<Rank<'a>>,
+    draft: Option<Rc<GlimmerDraft<'a>>>,
 }
 impl<'a> Engine<'a> {
     pub fn new(ranks: Vec<Rank<'a>>) -> Result<Self> {
+        Self::new_with_draft(ranks, None)
+    }
+
+    pub fn new_with_draft(
+        ranks: Vec<Rank<'a>>,
+        draft: Option<Rc<GlimmerDraft<'a>>>,
+    ) -> Result<Self> {
         ensure!(
             (1..=2).contains(&ranks.len())
                 && ranks.iter().enumerate().all(|(i, r)| r.rank == i
@@ -800,7 +844,157 @@ impl<'a> Engine<'a> {
                 d.run(|| d.library.cuda_enable_peer(ranks[1 - i].stream.device.id))?;
             }
         }
-        Ok(Self { ranks })
+        Ok(Self { ranks, draft })
+    }
+
+    pub fn draft(&self) -> Option<Rc<GlimmerDraft<'a>>> {
+        self.draft.as_ref().map(Rc::clone)
+    }
+
+    pub(super) fn taps_last_layer(&self) -> bool {
+        self.draft.as_ref().is_some_and(|d| d.taps_last_layer)
+    }
+
+    pub(super) fn embed_tokens_buffer(&self) -> Result<Buffer> {
+        let r = &self.ranks[0];
+        r.weights.buffer(
+            "model.language_model.embed_tokens.weight",
+            r.cfg.vocab_size * r.cfg.hidden_size,
+        )
+    }
+
+    pub(super) fn project_draft_head(
+        &self,
+        x: *const c_void,
+        logits: *mut f32,
+        rows: usize,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let r0 = &self.ranks[0];
+        ensure!(
+            stream == r0.stream.raw,
+            "Glimmer draft head launched on unexpected stream"
+        );
+        let h = r0.cfg.hidden_size;
+        let vocab = r0.cfg.vocab_size;
+        let chunk = self.width();
+        ensure!(rows > 0 && chunk > 0, "invalid Glimmer draft head rows");
+        for offset in (0..rows).step_by(chunk) {
+            let n = chunk.min(rows - offset);
+            let x_slice = Buffer {
+                ptr: x.cast_mut().wrapping_byte_add(offset * h * 2),
+                bytes: n * h * 2,
+                device_id: r0.stream.device.id,
+                flags: 0,
+            };
+            let logits_slice = Buffer {
+                ptr: logits.cast::<c_void>().wrapping_byte_add(offset * vocab * 4),
+                bytes: n * vocab * 4,
+                device_id: r0.stream.device.id,
+                flags: 0,
+            };
+            if self.ranks.len() == 1 {
+                r0.stream.device.run(|| {
+                    let mut head_batch = r0.batch(r0.cfg.num_hidden_layers - 1)?;
+                    head_batch.count = n.try_into()?;
+                    r0.weights.partial(
+                        "lm_head",
+                        n,
+                        x_slice,
+                        logits_slice,
+                        h,
+                        vocab,
+                        false,
+                        stream,
+                    )?;
+                    // SAFETY: logits_slice holds n * vocab FP32 values on rank 0's stream.
+                    unsafe {
+                        r0.stream.device.library.glimmer_text(
+                            &head_batch,
+                            Op::Logits,
+                            logits_slice.ptr,
+                            null_mut(),
+                            null_mut(),
+                            null_mut(),
+                            null_mut(),
+                            stream,
+                        )
+                    }
+                })?;
+            } else {
+                let r1 = &self.ranks[1];
+                let local_vocab = vocab / 2;
+                let r1_in = r1.plane(h, h)?;
+                r0.stream.device.run(|| {
+                    // SAFETY: peer access is enabled; x_slice fits r1's norm plane (capacity >= width >= n).
+                    unsafe {
+                        r0.stream.device.library.sm_copy_regions(
+                            &[(r1_in.ptr, x_slice.ptr.cast_const(), (n * h * 2) as u64)],
+                            r0.stream.raw,
+                        )
+                    }
+                })?;
+                self.join()?;
+                for (rank, input) in [(r0, x_slice), (r1, r1_in)] {
+                    rank.stream.device.run(|| {
+                        let mut head_batch = rank.batch(rank.cfg.num_hidden_layers - 1)?;
+                        head_batch.count = n.try_into()?;
+                        rank.weights.partial(
+                            "lm_head",
+                            n,
+                            input,
+                            rank.partial.buffer,
+                            h,
+                            local_vocab,
+                            false,
+                            rank.stream.raw,
+                        )?;
+                        // SAFETY: partial holds n * local_vocab FP32 values on rank's stream.
+                        unsafe {
+                            rank.stream.device.library.glimmer_text(
+                                &head_batch,
+                                Op::Logits,
+                                rank.partial.buffer.ptr,
+                                null_mut(),
+                                null_mut(),
+                                null_mut(),
+                                null_mut(),
+                                rank.stream.raw,
+                            )
+                        }
+                    })?;
+                }
+                self.join()?;
+                let half_bytes = local_vocab * 4;
+                let mut regions = Vec::with_capacity(2 * n);
+                for row in 0..n {
+                    for rank in &self.ranks {
+                        regions.push((
+                            logits_slice
+                                .ptr
+                                .wrapping_byte_add((row * 2 + rank.rank) * half_bytes),
+                            rank.partial
+                                .buffer
+                                .ptr
+                                .wrapping_byte_add(row * half_bytes)
+                                .cast_const(),
+                            half_bytes as u64,
+                        ));
+                    }
+                }
+                r0.stream.device.run(|| {
+                    for copies in regions.chunks(64) {
+                        // SAFETY: peer mappings are enabled and both halves are joined above.
+                        unsafe {
+                            r0.stream.device.library.sm_copy_regions(copies, r0.stream.raw)?;
+                        }
+                    }
+                    Ok(())
+                })?;
+                self.join()?;
+            }
+        }
+        Ok(())
     }
 
     pub fn width(&self) -> usize {
@@ -822,9 +1016,15 @@ impl<'a> Engine<'a> {
         let r = &self.ranks[0];
         r.gathered.as_ref().unwrap_or(&r.partial).buffer
     }
-    fn join(&mut self) -> Result<()> {
-        for r in &mut self.ranks {
-            r.event.record(&r.stream)?;
+    fn join(&self) -> Result<()> {
+        for r in &self.ranks {
+            // SAFETY: event and stream share the same owning device and live through drain.
+            r.stream.device.run(|| unsafe {
+                r.stream
+                    .device
+                    .library
+                    .cuda_event_record(r.event.raw, r.stream.raw)
+            })?;
         }
         for i in 0..2 {
             let s = &self.ranks[i].stream;
@@ -839,6 +1039,9 @@ impl<'a> Engine<'a> {
     }
 
     fn exchange(&mut self, key: Key, count: usize) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
         self.join()?;
         for (i, r) in self.ranks.iter().enumerate() {
             let d = r.stream.device;
@@ -898,14 +1101,15 @@ impl<'a> Engine<'a> {
         let layers = self.ranks[0].cfg.num_hidden_layers;
         if self.ranks.len() == 1 {
             let r = &self.ranks[0];
+            let draft = self.draft.as_deref();
             return r.stream.device.run(|| {
                 r.graphs.run(&r.stream, cycle, capture, Key::Whole, || {
-                    sections(layers).try_for_each(|key| r.section(key, &[], &[]))
+                    sections(layers).try_for_each(|key| r.section(key, &[], &[], draft, &[]))
                 })
             });
         }
         for key in sections(layers) {
-            self.dispatch(key, cycle, capture, input, &[])?;
+            self.dispatch(key, cycle, capture, input, &[], &[])?;
         }
         Ok(())
     }
@@ -917,13 +1121,15 @@ impl<'a> Engine<'a> {
         capture: bool,
         input: &[StepRow<'_>],
         heads: &[usize],
+        taps: &[(usize, usize, usize)],
     ) -> Result<()> {
         // Rank-local replay geometry must never depend on live decode rows.
         let prefill = if cycle == Cycle::Prefill { input } else { &[] };
+        let draft = self.draft.as_deref();
         for r in &self.ranks {
             r.stream.device.run(|| {
                 r.graphs.run(&r.stream, cycle, capture, key, || {
-                    r.section(key, prefill, heads)
+                    r.section(key, prefill, heads, draft, taps)
                 })
             })?;
         }

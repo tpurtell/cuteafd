@@ -16,6 +16,7 @@ use crate::shared::{
         scheduler::{self, Backend},
         Encoder,
     },
+    speculation::dflash::{DraftSeq as DflashSeq, TAP_ROWS},
     token_io::{DeviceLogits, TokenSelector},
 };
 use anyhow::{ensure, Context, Result};
@@ -84,6 +85,7 @@ impl<'a, M> Glimmer<'a, M> {
         pool: &RefPagePool,
         logit_rows: usize,
         segments: Vec<UnitSegment>,
+        taps: &[(usize, usize, usize)],
     ) -> Result<Option<DeviceLogits>> {
         let mut engine = self.engine.borrow_mut();
         let vocab = engine.config().vocab_size;
@@ -133,6 +135,7 @@ impl<'a, M> Glimmer<'a, M> {
                 engine: &mut engine,
                 rows: &rows,
                 heads: &heads,
+                taps,
             };
             prefill_pipeline::run_prefill_units(&mut hooks, &[unit], 1)?;
         } else {
@@ -161,22 +164,24 @@ impl<'a, M> Glimmer<'a, M> {
 }
 
 fn packed_segments(
-    sequences: &[scheduler::PrefillSeq<'_, Placement, NoDraft>],
+    sequences: &[scheduler::PrefillSeq<'_, Placement, DraftState>],
     limits: &Limits,
-) -> Result<Vec<UnitSegment>> {
+    has_draft: bool,
+) -> Result<(Vec<UnitSegment>, Vec<prefill_packing::Segment>)> {
     let mut slots = std::collections::BTreeSet::new();
     ensure!(
-        sequences
-            .iter()
-            .all(|s| !s.neural && s.start == s.placement.len && slots.insert(s.placement.slot)),
+        sequences.iter().all(|s| (!s.neural || has_draft)
+            && s.start == s.placement.len
+            && slots.insert(s.placement.slot)),
         "invalid Glimmer packed frontier"
     );
     let chunks = sequences
         .iter()
         .map(|s| (s.start, s.tokens.len()))
         .collect::<Vec<_>>();
-    Ok(prefill_packing::plan(&chunks, limits)?
-        .into_iter()
+    let planned = prefill_packing::plan(&chunks, limits)?;
+    let units = planned
+        .iter()
         .enumerate()
         .map(|(sequence, segment)| UnitSegment {
             sequence,
@@ -186,7 +191,8 @@ fn packed_segments(
             snapshot: false,
             head: true,
         })
-        .collect())
+        .collect();
+    Ok((units, planned))
 }
 
 fn step_rows<'p>(
@@ -235,6 +241,7 @@ fn step_rows<'p>(
 
 struct Prefill<'r, 'a> {
     heads: &'r [usize],
+    taps: &'r [(usize, usize, usize)],
     engine: &'r mut Engine<'a>,
     rows: &'r [StepRow<'r>],
 }
@@ -256,6 +263,7 @@ impl PrefillHooks for Prefill<'_, '_> {
             false,
             self.rows,
             self.heads,
+            self.taps,
         )
     }
     fn local_ffn(&mut self, l: usize, _: &Unit) -> Result<()> {
@@ -265,6 +273,7 @@ impl PrefillHooks for Prefill<'_, '_> {
             false,
             self.rows,
             self.heads,
+            self.taps,
         )
     }
     fn send_experts(&mut self, _: usize, _: &Unit) -> Result<Self::Ticket> {
@@ -274,11 +283,17 @@ impl PrefillHooks for Prefill<'_, '_> {
         match t {}
     }
     fn end_unit(&mut self, _: &Unit) -> Result<()> {
-        if self.heads.is_empty() {
+        if self.heads.is_empty() && !self.engine.taps_last_layer() {
             return Ok(());
         }
-        self.engine
-            .dispatch(Key::Head, Cycle::Prefill, false, self.rows, self.heads)
+        self.engine.dispatch(
+            Key::Head,
+            Cycle::Prefill,
+            false,
+            self.rows,
+            self.heads,
+            self.taps,
+        )
     }
     fn commit_unit(&mut self, _: &Unit) -> Result<()> {
         Ok(())
@@ -286,12 +301,24 @@ impl PrefillHooks for Prefill<'_, '_> {
 }
 
 #[derive(Default)]
-pub struct NoDraft;
-impl scheduler::DraftState for NoDraft {
+pub struct DraftState {
+    anchor: Option<u32>,
+    ready: bool,
+    valid_from: usize,
+    confidence: Vec<f32>,
+}
+impl scheduler::DraftState for DraftState {
     fn pending_rows(&self) -> usize {
-        0
+        usize::from(self.ready && self.anchor.is_some())
     }
-    fn close(&mut self, _: u32) {}
+    fn close(&mut self, token: u32) {
+        self.anchor = Some(token);
+    }
+    /// A restored prefix has no drafter context: it starts cold at the frontier.
+    fn restored(&mut self, frontier: usize) {
+        self.ready = false;
+        self.valid_from = frontier;
+    }
 }
 
 impl<M> BmsPageSealer for Glimmer<'_, M> {
@@ -306,7 +333,7 @@ impl<M> BmsPageSealer for Glimmer<'_, M> {
 
 impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
     type Placement = Placement;
-    type Draft = NoDraft;
+    type Draft = DraftState;
     type History = ();
     type Coordinates = ();
     type Encoder = Encoder;
@@ -444,6 +471,7 @@ impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
             pool,
             logit_rows,
             Vec::new(),
+            &[],
         )
     }
     fn coordinator_packed_cap(&self) -> Result<Option<usize>> {
@@ -454,27 +482,57 @@ impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
             rows: self.prefill,
             chunk_rows: self.prefill,
             max_context: self.context,
-            taps: None,
+            taps: self.engine.borrow().draft().map(|_| TAP_ROWS),
         })
     }
     fn prefill_packed(
         &self,
-        sequences: &mut [scheduler::PrefillSeq<'_, Placement, NoDraft>],
+        sequences: &mut [scheduler::PrefillSeq<'_, Placement, DraftState>],
         pool: &RefPagePool,
         on_logits: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome,
     ) -> Result<Vec<Result<()>>> {
         let limits = self
             .checked_packed_limits()?
             .context("Glimmer packing disabled")?;
-        let segments = packed_segments(sequences, &limits)?;
+        let draft = self.engine.borrow().draft();
+        let (segments, planned) = packed_segments(sequences, &limits, draft.is_some())?;
+        let taps: Vec<(usize, usize, usize)> = if draft.is_some() {
+            planned
+                .iter()
+                .filter(|seg| seg.tap_rows > 0)
+                .map(|seg| (seg.end_row() - seg.tap_rows, seg.tap_rows, seg.tap_offset))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let members = sequences.len();
         let mut inputs = sequences
             .iter_mut()
             .map(|s| (&mut *s.placement, s.tokens))
             .collect::<Vec<_>>();
         let logits = self
-            .step(&mut inputs, Cycle::Prefill, pool, members, segments)?
+            .step(&mut inputs, Cycle::Prefill, pool, members, segments, &taps)?
             .context("missing Glimmer packed logits")?;
+        if let Some(draft) = draft {
+            for (sequence, segment) in sequences.iter_mut().zip(&planned) {
+                if sequence.neural && segment.tap_rows > 0 {
+                    draft.update_rows(
+                        sequence.placement.slot,
+                        segment.tap_offset,
+                        segment.start + segment.rows - segment.tap_rows,
+                        segment.tap_rows,
+                    )?;
+                    if !sequence.draft.ready && sequence.draft.valid_from > segment.start {
+                        sequence.draft.valid_from = segment.start;
+                    }
+                    if segment.start == 0 {
+                        sequence.draft.valid_from = 0;
+                    }
+                    sequence.draft.ready = true;
+                    sequence.draft.anchor = sequence.next;
+                }
+            }
+        }
         prefill_packing::finish_members(
             members,
             |i| {
@@ -519,6 +577,7 @@ impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
                     pool,
                     strip.len(),
                     Vec::new(),
+                    &[],
                 )?
                 .context("missing scoring rows")?;
             ScoringRows {
@@ -535,6 +594,10 @@ impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
         speculative: bool,
         pool: &RefPagePool,
     ) -> Result<Option<DeviceLogits>> {
+        ensure!(
+            !speculative || self.engine.borrow().draft().is_some(),
+            "Glimmer speculative verify without a drafter"
+        );
         let rows = sequences.iter().map(|(_, t)| t.len()).sum();
         self.step(
             sequences,
@@ -546,6 +609,7 @@ impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
             pool,
             rows,
             Vec::new(),
+            &[],
         )
     }
     fn score_device(
@@ -554,7 +618,7 @@ impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
         pool: &RefPagePool,
     ) -> Result<Option<DeviceLogits>> {
         let rows = sequences.iter().map(|(_, t)| t.len()).sum();
-        self.step(sequences, Cycle::Other, pool, rows, Vec::new())
+        self.step(sequences, Cycle::Other, pool, rows, Vec::new(), &[])
     }
     fn verify_bucket_rows(&self, _: usize, _: bool) -> usize {
         self.engine.borrow().width()
@@ -571,34 +635,135 @@ impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
     }
     fn prefill_draft(
         &self,
-        _: &Placement,
-        _: usize,
-        _: &[u32],
-        _: Option<u32>,
-        _: &mut NoDraft,
+        placement: &Placement,
+        start: usize,
+        chunk: &[u32],
+        next: Option<u32>,
+        seq: &mut DraftState,
     ) -> Result<()> {
+        let draft = self
+            .engine
+            .borrow()
+            .draft()
+            .context("Glimmer drafter was not admitted")?;
+        ensure!(
+            !chunk.is_empty() && placement.len == start + chunk.len(),
+            "Glimmer draft prefill differs from the committed target frontier"
+        );
+        let rows = chunk.len().min(TAP_ROWS);
+        draft.update(placement.slot, start + chunk.len() - rows, rows)?;
+        if !seq.ready && seq.valid_from > start {
+            seq.valid_from = start;
+        }
+        if start == 0 {
+            seq.valid_from = 0;
+        }
+        seq.ready = true;
+        seq.anchor = next;
         Ok(())
     }
     fn draft(
         &self,
-        _: &mut [scheduler::DraftSeq<'_, Placement, NoDraft>],
-        _: &mut scheduler::DraftTiming,
+        sequences: &mut [scheduler::DraftSeq<'_, Placement, DraftState>],
+        timing: &mut scheduler::DraftTiming,
         _: &mut TokenSelector<'_>,
     ) -> Result<Vec<Vec<u32>>> {
-        anyhow::bail!("Glimmer has no neural drafter")
+        let draft = self
+            .engine
+            .borrow()
+            .draft()
+            .context("Glimmer drafter was not admitted")?;
+        let started = std::time::Instant::now();
+        let mut output = vec![Vec::new(); sequences.len()];
+        for seq in sequences.iter_mut() {
+            seq.seq.confidence.clear();
+        }
+        let selected = sequences
+            .iter()
+            .enumerate()
+            .filter(|(_, seq)| seq.depth > 0)
+            .map(|(index, seq)| {
+                ensure!(
+                    seq.seq.ready && seq.depth < draft.block,
+                    "Glimmer draft continuation is cold or too wide"
+                );
+                Ok((
+                    index,
+                    DflashSeq {
+                        slot: seq.placement.slot,
+                        anchor: seq.seq.anchor.context("Glimmer draft anchor absent")?,
+                        position: seq.placement.len,
+                        valid_from: seq.seq.valid_from,
+                    },
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let engine = self.engine.borrow();
+        for batch in selected.chunks(draft.drafter.max_batch_sequences()) {
+            let rows: Vec<_> = batch.iter().map(|(_, seq)| *seq).collect();
+            let proposals = draft.draft(&engine, &rows)?;
+            ensure!(
+                proposals.len() == batch.len(),
+                "Glimmer draft output count differs from its batch"
+            );
+            for ((index, _), proposal) in batch.iter().zip(proposals) {
+                sequences[*index].seq.confidence = proposal.confidence;
+                output[*index] = proposal
+                    .tokens
+                    .into_iter()
+                    .take(sequences[*index].depth)
+                    .collect();
+            }
+            timing.steps += 1;
+        }
+        timing.seconds += started.elapsed().as_secs_f64();
+        Ok(output)
+    }
+    fn draft_head_kind(&self) -> cuteafd_core::HeadScore {
+        self.engine
+            .borrow()
+            .draft()
+            .map_or(cuteafd_core::HeadScore::None, |d| d.drafter.score_source())
+    }
+    fn configure_draft_scores(&self, traced: bool, scored: bool) {
+        if let Some(d) = self.engine.borrow().draft() {
+            d.drafter.set_selector_readback(traced, scored);
+        }
+    }
+    fn draft_head<'d>(&self, draft: &'d DraftState) -> Option<&'d [f32]> {
+        Some(&draft.confidence)
     }
     fn accept(
         &self,
-        verified: &mut [scheduler::Verified<'_, Placement, NoDraft, ()>],
-        _: bool,
+        verified: &mut [scheduler::Verified<'_, Placement, DraftState, ()>],
+        speculative: bool,
     ) -> Result<()> {
-        for seq in verified {
+        let draft = self.engine.borrow().draft();
+        ensure!(
+            !speculative || draft.is_some(),
+            "Glimmer speculative accept without a drafter"
+        );
+        for seq in verified.iter_mut() {
             let keep = seq.kept.map_or(0, |(n, _)| n);
             ensure!(
                 keep <= seq.rows.len(),
                 "Glimmer accept beyond proposed rows"
             );
             seq.placement.len = seq.start + keep;
+        }
+        if let Some(draft) = draft {
+            for seq in verified.iter_mut() {
+                let Some((keep, after)) = seq.neural_kept() else {
+                    continue;
+                };
+                ensure!(
+                    keep > 0 && seq.placement.len == seq.start + keep,
+                    "Glimmer draft accept differs from the committed target state"
+                );
+                draft.update_rows(seq.placement.slot, seq.first_row, seq.start, keep)?;
+                seq.seq.ready = true;
+                seq.seq.anchor = Some(after);
+            }
         }
         // The scheduler has consumed the rank-zero selection after the final peer join.
         self.engine.borrow().observe()
@@ -641,7 +806,7 @@ mod tests {
             len: 2048,
             ..Default::default()
         };
-        let (mut a, mut b) = (NoDraft, NoDraft);
+        let (mut a, mut b) = (DraftState::default(), DraftState::default());
         let seqs = [
             scheduler::PrefillSeq {
                 placement: &mut first,
@@ -660,7 +825,7 @@ mod tests {
                 neural: false,
             },
         ];
-        let spans = packed_segments(&seqs, &limits)?;
+        let (spans, _) = packed_segments(&seqs, &limits, false)?;
         assert_eq!(spans[0].tokens, 63..128);
         assert_eq!(spans[1].tokens, 2048..6079);
         assert_eq!(spans[0].rows, 0..65);
@@ -671,11 +836,42 @@ mod tests {
             &Limits {
                 rows: 4095,
                 ..limits
-            }
+            },
+            false,
         )
         .is_err());
         seqs[1].placement.slot = 1;
-        assert!(packed_segments(&seqs, &limits).is_err());
+        assert!(packed_segments(&seqs, &limits, false).is_err());
+        // With neural drafting enabled, tap slices fit within TAP_ROWS and reject neural=true when disabled.
+        let mut first_n = Placement { slot: 0, len: 0, ..Default::default() };
+        let mut second_n = Placement { slot: 1, len: 100, ..Default::default() };
+        let (mut da, mut db) = (DraftState::default(), DraftState::default());
+        let neural_seqs = [
+            scheduler::PrefillSeq {
+                placement: &mut first_n,
+                tokens: &[1; 512],
+                start: 0,
+                next: None,
+                draft: &mut da,
+                neural: true,
+            },
+            scheduler::PrefillSeq {
+                placement: &mut second_n,
+                tokens: &[2; 1024],
+                start: 100,
+                next: None,
+                draft: &mut db,
+                neural: true,
+            },
+        ];
+        let draft_limits = Limits { taps: Some(TAP_ROWS), ..limits };
+        assert!(packed_segments(&neural_seqs, &draft_limits, false).is_err());
+        let (n_spans, n_planned) = packed_segments(&neural_seqs, &draft_limits, true)?;
+        assert_eq!(n_spans.len(), 2);
+        assert_eq!(n_planned[0].tap_rows, 512);
+        assert_eq!(n_planned[0].tap_offset, 0);
+        assert_eq!(n_planned[1].tap_rows, 1024);
+        assert_eq!(n_planned[1].tap_offset, 512);
         Ok(())
     }
 

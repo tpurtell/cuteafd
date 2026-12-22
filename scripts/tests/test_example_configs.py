@@ -2289,7 +2289,9 @@ def test_muse_glimmer_configs_are_rtx_only_and_linked(
         "MODEL_ID": model_id,
         "GQA_KV_CACHE": "bf16",
         "SWA_KV_CACHE": "bf16",
-        "SPECULATOR": "off",
+        "SPECULATOR": "dflash2",
+        "SPECULATOR_MODEL_ID": "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
+        "SPECULATOR_MODEL_REVISION": "29586efd3008f8df8f0c6fd573ec283e3cd85e43",
         "VISION": "auto",
         "AUDIO": "off",
         "EMBEDDING": "gpu",
@@ -2314,7 +2316,8 @@ def test_muse_glimmer_configs_are_rtx_only_and_linked(
 
     doc = (ROOT / "docs/models/muse_glimmer.md").read_text()
     assert f"../../examples/configs/{name}" in doc
-    assert "no-speculator Gate 4 exemption" in doc
+    assert "Muse-Glimmer-1.5-30B-NVFP4-assistant" in doc
+    assert "no-speculator Gate 4 exemption" not in doc
     assert "docs/models/muse_glimmer.md" in (ROOT / "README.md").read_text()
     examples_readme = (EXAMPLES / "README.md").read_text().split("## Families under qualification", 1)[1]
     assert f"({name})" in examples_readme
@@ -2358,5 +2361,7 @@ def test_muse_glimmer_configs_are_rtx_only_and_linked(
         assert result.returncode == 0, result.stderr
         serve = next(line for line in result.stderr.splitlines() if "serve-muse-glimmer --snapshot" in line)
         assert ("--split-device 1" in serve) == (rtx == "2")
+        assert "--draft " in serve and "--draft-kv-cache fp8" in serve
+        assert (f"--tp2-dflash true" in serve) == (rtx == "2")
         assert "--vision rtx:0" in serve and "--audio off" in serve
         assert "cuteafd expertd-native" not in result.stderr

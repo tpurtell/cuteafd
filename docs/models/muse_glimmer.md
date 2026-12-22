@@ -77,20 +77,30 @@ Muse-Glimmer vision projection exports, and FITQ2-K6 builds also need
   - Optional vision arena (on the selected RTX — `rtx:0` by default, or `rtx:1`
     on TP2): `3.580 GiB` weights + `0.923 GiB` scratch (`4.503 GiB` total,
     verified live on 1× RTX PRO 6000).
+  - **DFlash-2 drafter (`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`)**:
+    5-layer DFlash-2 drafter (`hidden_size = 6656`, `intermediate_size = 19968`,
+    `32` Q / `8` KV heads of `128`, `sliding_window = 2048`, `block_size = 16`
+    for up to `15` draft tokens, `target_layer_ids = [1, 13, 25, 37, 49]`,
+    ModelOpt `W4A16_NVFP4` body linears + BF16 conv/selector/norms/codebooks,
+    zero persistent dequantized caches). Separate drafter weight arena is
+    `1,870,212,864 B` (`1.742 GiB`) on 1× RTX TP1 and `1,213,665,024 B`
+    (`1.130 GiB`) on GPU 0 / `1,003,360,000 B` (`0.934 GiB`) on GPU 1 with
+    `TP2_DFLASH=on`. Plain BF16 assistant checkpoints are also supported when
+    selected via `SPECULATOR_MODEL_ID` / `--draft`.
 - **Serving geometry**: one decode lane (`DECODE_LANES=1`), `CONCURRENCY`
-  defaults to `16` (up to `64`), `DECODE_ROWS` defaults to `64` and is capped at
-  `64` in serving (`resolve_decode_rows`; `muse-glimmer-golden --decode-rows`
-  accepts `1..=128`), one prefill wave of up to `4,096` rows (`PREFILL_ROWS`,
-  sliding attention appends at most `DECODE_ROWS` rows per strip),
-  `PREFILL_PACKING=unrestricted` (default) or `exact`, `EXL3_PREFILL=auto`
-  (resolves to `int8` fused H128+INT8 prefill on FITQ2-K6 and refuses to start
-  when required Glimmer A8 programs are missing — no 16-bit fallback; decode
-  and verify remain exact A16 in Stage A while dense INT8 decode follows in
-  Stage B `#1085`; pass `EXL3_PREFILL=exact` or `core:exact` to opt back into
-  exact A16 prefill; BF16 checkpoints stay exact and refuse `int8`),
-  `GPU_GRAPH_RESERVE` (4 MiB default on 1× RTX, provisional per-rank estimate
-  on TP2), `CONSOLE_TEXT=on|off`, exact prefix caching (`PREFIX_PARTIAL=off`,
-  `PREFIX_CACHE_ENTRIES=auto`, `HOST_CACHE_BYTES=auto`),
+  defaults to `16` (up to `64`), `DECODE_ROWS` defaults to `64` and supports up
+  to `128` in serving (`native_draft_block = 15`, `muse-glimmer-golden
+  --decode-rows` also accepts `1..=128`), one prefill wave of up to `4,096`
+  rows (`PREFILL_ROWS`, sliding attention appends at most `DECODE_ROWS` rows
+  per strip), `PREFILL_PACKING=unrestricted` (default) or `exact`,
+  `EXL3_PREFILL=auto` (resolves to `int8` fused H128+INT8 prefill on FITQ2-K6
+  and refuses to start when required Glimmer A8 programs are missing — no
+  16-bit fallback; decode and verify remain exact A16 in Stage A while dense
+  INT8 decode follows in Stage B `#1085`; pass `EXL3_PREFILL=exact` or
+  `core:exact` to opt back into exact A16 prefill; BF16 checkpoints stay exact
+  and refuse `int8`), `GPU_GRAPH_RESERVE` (4 MiB default on 1× RTX, provisional
+  per-rank estimate on TP2), `CONSOLE_TEXT=on|off`, exact prefix caching
+  (`PREFIX_PARTIAL=off`, `PREFIX_CACHE_ENTRIES=auto`, `HOST_CACHE_BYTES=auto`),
   `ATTENTION_PLACEMENT=auto|heads`.
 
 ## KV formats
@@ -118,28 +128,37 @@ physical append ring `2112` rows at `DECODE_ROWS=64` or `2176` rows at
 `fp8`, or `i8` (4-bit and BMS formats are refused on SWA layers).
 `ATTENTION_PRECISION` accepts `bf16` only.
 
-## Speculation and Gate 4 exemption
+## Speculation (`DFlash-2`)
 
-`meta-models/Muse-Glimmer-1.5-30B` ships no bundled MTP or draft head. Stage A
-runs target-only (`SPECULATOR=off`, `Drafts::None`) and refuses non-`off`
-speculator selections.
+`serve-muse-glimmer` defaults to native `W4A16_NVFP4` DFlash-2 speculation
+(`SPECULATOR=dflash2`, default `SPECULATOR_MODEL_ID=meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`
+pinned to `29586efd3008f8df8f0c6fd573ec283e3cd85e43`, block size `16` / up to
+`15` draft tokens) on both BF16 and FITQ2-K6 targets and both TP1 and TP2.
+Plain BF16 assistant checkpoints (for example
+`meta-models/Muse-Glimmer-1.5-30B-assistant`) are also supported via
+`SPECULATOR_MODEL_ID` / `--draft`. Set `SPECULATOR=off` to serve target-only.
 
-Accordingly, Muse-Glimmer carries the temporary shared
-**no-speculator Gate 4 exemption** for Stage A per RFC §8.4 ([shared-engine Gate 4](../architecture/shared-engine.md#6-gates-for-a-new-family)):
-
-- `cuteafd bench` records baseline `spec_lossless` as `skipped`
-  (`no speculator`) and the `spec_lossless_set` panel as `unsupported`
-  (`no speculator: nothing to check`).
-- Reports and cards display `speculator none` (`no speculation`).
-- Decode invariance is verified instead via `muse-glimmer-golden` (`N=1` vs `N`
-  bitwise logits and committed KV state across full NoPE pages and wrapped SWA
-  rings, wide/packed prefill units up to 4,096 rows, non-vacuous graph-vs-eager
-  decode with residency + launch telemetry checks, and exact prefix-restore
-  checks compared directly against cold `N=1`).
-
-Official companion DFlash-2 drafters exist (`meta-models/Muse-Glimmer-1.5-30B-assistant`
-BF16 and `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`); wiring DFlash-2
-speculation onto `serve-muse-glimmer` is tracked as a follow-up (Stage B+).
+- **Native `W4A16_NVFP4` storage & execution (`#1098`)**: the 36 ModelOpt
+  `W4A16_NVFP4` body projections stay packed in their separate drafter weight
+  arena (`U8` packed weights + `F8_E4M3` block-16 scales + `F32` global scale
+  `weight_scale_2`; zero persistent BF16/FP8/INT8 dequantized caches) and run
+  through SparkInfer's `nvfp4_w4a16_linear_bf16` AOT kernel (exported in both
+  `CUTEAFD_ENABLE_MUSE_GLIMMER_AOT=ON` builds and the standard union
+  `PROGRAMS.json`). The 11 conv/selector BF16 projections run through shared
+  `draft_bf16` programs, and the drafter borrows rank 0's raw un-normalized
+  BF16 `embed_tokens` and chunked TP1/TP2 `lm_head` + `Op::Logits` (softcap
+  `20.0`, `output_multiplier = 0.19611613513818404`).
+- **Options**: `DRAFT_KV_CACHE` selects the drafter's 2048-token windowed GQA
+  ring format (`fp8` default, `bf16`, or `i8`; `i4` is refused). `TP2_DFLASH`
+  defaults to `on` on 2× RTX TP2 (splitting drafter attention/MLP across both
+  GPUs over a dedicated `PeerExchange` while keeping selector and head on GPU 0;
+  set `TP2_DFLASH=off` to keep the whole drafter on GPU 0). `DRAFT_LENGTH`,
+  `DRAFT_POLICY`, and `SPECULATION_TRACE` follow the shared scheduler contract.
+- **Bitwise lossless Gate 4 contract**: target taps capture fixed
+  `DECODE_ROWS` rows inside decode/verify CUDA graphs on rank 0 with zero
+  live-row dependence, preserving strict bitwise `spec == decode` invariance
+  across `DECODE_ROWS` (live GPU Gate 4 `spec_lossless` / `spec_lossless_set`
+  and delivered tok/s A/B qualification follow on `gpu0`).
 
 ## Qualification (`muse-glimmer-golden`)
 

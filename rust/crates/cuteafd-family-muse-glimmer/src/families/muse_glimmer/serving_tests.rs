@@ -132,3 +132,74 @@ fn readiness_follows_prewarm_cache_capacity_and_inventory() {
     let (_, initialized) = run.split_once("rx.await").unwrap();
     assert!(initialized.contains("cuteafd_bench::ready("));
 }
+
+#[test]
+fn dflash2_cli_parses_draft_tp2_dflash_and_draft_kv_cache() {
+    use cuteafd_core::WindowedPlaneKvLayout;
+
+    let default = Command::try_parse_from([
+        "serve-muse-glimmer",
+        "--snapshot",
+        ".",
+        "--native-lib",
+        "libcuteafd_native.so",
+    ])
+    .unwrap();
+    assert!(default.serve.draft.is_none());
+    assert!(!default.serve.tp2_dflash);
+    assert_eq!(default.serve.draft_kv_cache, WindowedPlaneKvLayout::Fp8);
+    assert!(default.serve.validate().is_ok());
+
+    let parsed = Command::try_parse_from([
+        "serve-muse-glimmer",
+        "--snapshot",
+        ".",
+        "--native-lib",
+        "libcuteafd_native.so",
+        "--draft",
+        "/tmp/drafter",
+        "--tp2-dflash",
+        "true",
+        "--draft-kv-cache",
+        "bf16",
+        "--decode-rows",
+        "128",
+        "--split-device",
+        "1",
+    ])
+    .unwrap();
+    assert_eq!(parsed.serve.draft.as_deref(), Some(std::path::Path::new("/tmp/drafter")));
+    assert!(parsed.serve.tp2_dflash);
+    assert_eq!(parsed.serve.draft_kv_cache, WindowedPlaneKvLayout::Bf16);
+    assert!(parsed.serve.validate().is_ok());
+
+    // --tp2-dflash true without --draft fails validation.
+    let bad = Command::try_parse_from([
+        "serve-muse-glimmer",
+        "--snapshot",
+        ".",
+        "--native-lib",
+        "libcuteafd_native.so",
+        "--tp2-dflash",
+        "true",
+        "--split-device",
+        "1",
+    ])
+    .unwrap();
+    assert!(bad.serve.validate().is_err());
+
+    // --tp2-dflash true without --split-device fails validation.
+    let bad_tp1 = Command::try_parse_from([
+        "serve-muse-glimmer",
+        "--snapshot",
+        ".",
+        "--native-lib",
+        "libcuteafd_native.so",
+        "--draft",
+        "/tmp/drafter",
+        "--tp2-dflash",
+        "true",
+    ])
+    .unwrap();
+    assert!(bad_tp1.serve.validate().is_err());
+}

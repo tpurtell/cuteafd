@@ -1,6 +1,7 @@
 //! Measured startup uses the same placement recipe as offline planning.
 use super::{
     backend::Glimmer,
+    draft::{self, GlimmerDraft},
     engine::{Engine, Kv, Rank},
     serve::{self, ServeArgs},
     vision::Binding,
@@ -11,16 +12,28 @@ use crate::shared::{
     inventory::{InventoryPhase, RuntimeInventory},
     memory::{device::Device, weight_arena::DeviceWeightArena},
     prefix::budget::HostBudget,
+    speculation::dflash::TAP_ROWS,
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{memory_layout::ArenaTag, memory_policy::MemoryPolicy};
-use cuteafd_ffi::NativeLibrary;
+use cuteafd_ffi::{
+    draft_projection::{batch_rows, DraftProjections},
+    nvfp4_w4a16_linear::Nvfp4W4a16Linear,
+    NativeLibrary,
+};
 use cuteafd_loader_muse_glimmer::{
     families::muse_glimmer::Checkpoint,
-    plan::{admission, ID},
+    plan::{admission, drafter::DEFAULT_DRAFT_SEQUENCES, ID},
 };
-use cuteafd_loader_placement::placement::{self, graph_reserve, planner as p};
-use cuteafd_loader_plan::plan::{layout::LayoutOptions, MediaMode};
+use cuteafd_loader_placement::{
+    placement::{self, graph_reserve, planner as p},
+    serving_capacity::peer_wait_diagnostics,
+};
+use cuteafd_loader_plan::{
+    draft_physical::GlmDflashConfig,
+    draft_representation::GlmDraftRepresentation,
+    plan::layout::LayoutOptions,
+};
 use std::{collections::BTreeSet, path::Path, rc::Rc};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,15 +164,39 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
         .iter()
         .map(|&id| Device { library: &lib, id })
         .collect::<Vec<_>>();
+    let sms: Vec<u64> = devices
+        .iter()
+        .map(|d| d.run(|| Ok(lib.sm_count()? as u64)))
+        .collect::<Result<_>>()?;
     let programs = devices
         .iter()
-        .map(|d| {
+        .zip(&sms)
+        .map(|(d, &sm)| {
             d.run(|| {
                 lib.programs()?
-                    .with_manifest_for_sms(&args.manifest, lib.sm_count()? as usize)
+                    .with_manifest_for_sms(&args.manifest, sm as usize)
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    let draft_preload = args
+        .draft
+        .as_deref()
+        .map(|snapshot| -> Result<_> {
+            let raw: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(snapshot.join("config.json"))
+                    .with_context(|| format!("read Glimmer drafter config {}", snapshot.display()))?,
+            )?;
+            let representation = GlmDraftRepresentation::from_config(&raw)?
+                .unwrap_or(GlmDraftRepresentation::Bf16Only);
+            let draft_ranks = if args.tp2_dflash { 2 } else { 1 };
+            let draft_cfg = GlmDflashConfig::from_value(&raw)?.for_tp(draft_ranks)?;
+            let draft_sequences = usize::from(args.max_sequences)
+                .min(DEFAULT_DRAFT_SEQUENCES)
+                .max(1);
+            let bf16_shapes = draft_cfg.bf16_projection_shapes(representation);
+            Ok((representation, draft_cfg.block, draft_sequences, bf16_shapes))
+        })
+        .transpose()?;
     let mut projections = std::collections::BTreeMap::new();
     let owner = admission::vision_owner(args.vision.vision, args.vision.vision_replicas, world)?;
     let mut vision_modules = None;
@@ -185,12 +222,34 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
             id,
             ExactProjections::load(package, &layouts[rank], width, prefill)?,
         );
+        if let Some((representation, block, draft_sequences, bf16_shapes)) = &draft_preload {
+            if rank == 0 || args.tp2_dflash {
+                let max_rows = batch_rows(
+                    TAP_ROWS,
+                    *block,
+                    *draft_sequences,
+                    package.capacities().decode_rows.unwrap_or(0),
+                );
+                if *representation == GlmDraftRepresentation::Nvfp4W4a16 {
+                    let _ = Nvfp4W4a16Linear::load(package, max_rows)?;
+                }
+                if !bf16_shapes.is_empty() {
+                    let _ = DraftProjections::load(package, bf16_shapes, max_rows)?;
+                }
+            }
+        }
         if owner == Some(rank) {
             vision_modules = Some(lib.preload_muse_vision()?);
         }
         if world == 2 {
             lib.cuda_enable_peer(ids[1 - rank])?;
             lib.peer_exchange_initialize()?;
+            if args.tp2_dflash && args.draft.is_some() {
+                lib.tp2_native_initialize()?;
+                if peer_wait_diagnostics() {
+                    lib.peer_diagnostic_initialize()?;
+                }
+            }
         }
         Ok(())
     })?;
@@ -247,15 +306,23 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
             .context("Glimmer prefix mark overflow")?,
         fitq_prefill: args.fitq_prefill,
         workspace_manifest: Some(args.manifest.clone()),
+        glimmer_drafter_snapshot: args.draft.clone(),
+        windowed_draft_kv: Some(args.draft_kv_cache),
+        tp2_dflash: args.tp2_dflash,
+        physical_sms: Some(u32::try_from(sms[0])?),
         ..Default::default()
     };
-    let admitted = admission::solve(
+    let admitted = admission::solve_with_sms(
         &checkpoint.source,
         &mut opts,
         prefill as u64,
         args.vision.vision,
         budgets,
+        &sms,
     )?;
+    if let Some(layout) = draft::drafter_report(&admitted, &ids)? {
+        crate::shared::draft::report::publish(layout);
+    }
     let plan = &admitted.plan;
     placement::reserve::log_plan(plan, ID);
     let policies = &admitted.graph_policies;
@@ -295,6 +362,9 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
         ("swa-kv-cache", opts.glimmer_kv.sliding.label().into()),
     ] {
         cuteafd_bench::context::set_resolved(key, &value);
+    }
+    if admitted.drafter.is_some() {
+        cuteafd_bench::context::set_resolved("draft-kv-cache", args.draft_kv_cache.label());
     }
     let has_dense = layouts.iter().any(|l| !l.dense.is_empty());
     let (prefill_value, prefill_default) = cuteafd_loader_placement::plan::fitq_prefill::reported(
@@ -381,8 +451,17 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
             || Ok(()),
         )?;
     }
+    let draft = admitted
+        .drafter
+        .as_ref()
+        .map(|admitted_draft| -> Result<_> {
+            let mounted = GlimmerDraft::load(&programs[0], &cfg, &checkpoint, &ranks, admitted_draft)?;
+            mounted.prepare_workspace()?;
+            Ok(Rc::new(mounted))
+        })
+        .transpose()?;
     lib.cuda_set_device(ids[0])?;
-    let mut engine = Engine::new(ranks)?;
+    let mut engine = Engine::new_with_draft(ranks, draft)?;
     engine.prewarm(args.decode_graphs)?;
     let backend = Glimmer::new(
         engine,

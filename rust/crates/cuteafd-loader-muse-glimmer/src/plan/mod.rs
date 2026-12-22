@@ -13,6 +13,7 @@ use cuteafd_loader_placement::{
 };
 use cuteafd_loader_plan::plan::{self, family::*, family_policy::family_policy, spec::*};
 pub mod admission;
+pub mod drafter;
 
 pub struct MuseGlimmer;
 pub static MUSE_GLIMMER: MuseGlimmer = MuseGlimmer;

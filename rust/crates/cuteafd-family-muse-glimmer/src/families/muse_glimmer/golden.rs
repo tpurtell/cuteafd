@@ -13,7 +13,7 @@
 //! combinations, and Stage B dense INT8 decode + fast `i8` KV (`#1085`) remain pending live
 //! hardware qualification.
 use super::{
-    backend::{Glimmer, Media, NoDraft},
+    backend::{DraftState, Glimmer, Media},
     engine::{view, Engine, Kv, Rank},
     prefix::Placement,
     serve::resolve_kv,
@@ -2053,7 +2053,7 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
             }
             let expected_pos = [plan.end_a() - 1, plan.end_b() - 1];
             let mut member_hashes: [Option<[u8; 32]>; 2] = [None, None];
-            let (mut draft_a, mut draft_b) = (NoDraft, NoDraft);
+            let (mut draft_a, mut draft_b) = (DraftState::default(), DraftState::default());
             let mut seqs = [
                 scheduler::PrefillSeq {
                     placement: &mut p_a,

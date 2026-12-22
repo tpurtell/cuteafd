@@ -317,7 +317,7 @@ impl<'a> Weights<'a> {
         })
     }
 
-    pub(super) fn tensor(&self, name: &str, values: usize) -> Result<*mut c_void> {
+    pub(super) fn buffer(&self, name: &str, values: usize) -> Result<Buffer> {
         let b = self
             .exact
             .get(name)
@@ -327,7 +327,11 @@ impl<'a> Weights<'a> {
             b.bytes == values * 2,
             "Glimmer tensor size mismatch for {name}"
         );
-        Ok(b.ptr)
+        Ok(b)
+    }
+
+    pub(super) fn tensor(&self, name: &str, values: usize) -> Result<*mut c_void> {
+        Ok(self.buffer(name, values)?.ptr)
     }
 
     // Keep each input-split partial in FP32. FITQ reduces the raw core,

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 pub const DEFAULT_REAL_FULL_MAX_CONTEXT_TOKENS: usize = 128 * 1024;
 
 pub fn tp2_dflash_default(family: &str, split: bool, draft: bool) -> bool {
-    matches!(family, "glm5" | "mimo_v2" | "kimi_k3" | "glm5_flash" | "muse_spark" | "hy4_flash" | "hy4" | "ernie55_flash") && split && draft
+    matches!(family, "glm5" | "mimo_v2" | "kimi_k3" | "glm5_flash" | "muse_spark" | "muse_glimmer" | "hy4_flash" | "hy4" | "ernie55_flash") && split && draft
 }
 
 /// Resolve the topology-dependent bool once, without losing an explicit false.

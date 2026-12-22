@@ -1,5 +1,6 @@
 //! Muse-Glimmer dense coordinator.
 pub mod backend;
+pub mod draft;
 pub mod engine;
 pub mod golden;
 mod graphs;

@@ -1296,6 +1296,11 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
                   json.loads((ROOT / "rust/crates/cuteafd-family-muse-spark/src/families/muse_spark/fixtures"
                               "/drafters/nvidia.json").read_text()),
                   "22e2669e4c60689f9bff0749a34d9d8e59ce7cd6")
+    if family_config.get("model_type") == "muse_glimmer" and not (
+            hf / "hub/models--meta-models--Muse-Glimmer-1.5-30B-NVFP4-assistant").exists():
+        _snapshot(hf, "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
+                  {"architectures": ["DFlash2DraftModel"]},
+                  "29586efd3008f8df8f0c6fd573ec283e3cd85e43")
     if (stage_qwen4_dflash2 and model == "Qwen/Qwen4-35B-A3B-FP8"
             and not (hf / "hub/models--RadixArk--Qwen4-35B-A3B-Dflash2").exists()):
         _snapshot(hf, "RadixArk/Qwen4-35B-A3B-Dflash2",
@@ -2137,6 +2142,7 @@ def capture_resolver_config_parity(snapshot: Path, example: Path, binary: Path,
     hub.mkdir(parents=True)
     for model in (config.get("SPECULATOR_MODEL_ID"), "incoai/GLM-5.3-Flash-DFlash2",
                   "incoai/GLM-5.3-DFlash2", "nvidia/Muse-Spark-Open-816B-A42B-DFlash2",
+                  "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
                   "Inferact/Kimi-K3.1-Pro-DSpark", "incoai/Inkling-2-Mini-DFlash2"):
         if model:
             cache = "models--" + model.replace("/", "--")
@@ -3698,7 +3704,22 @@ def test_muse_glimmer_defaults(tmp_path, muse_glimmer_config):
     assert "--vision auto" in plan and "--vision rtx:0" in serve
     assert _kv_flag(plan, "--concurrency") == _kv_flag(serve, "--max-sequences") == "16"
     assert "--decode-rows" not in serve and "--decode-graph-buckets" not in serve
-    assert "--host-cache-bytes auto" in serve and "--speculator off" in plan
+    assert "--host-cache-bytes auto" in serve and "--speculator dflash2" in plan
+    assert "--drafter-snapshot " in plan and "--draft " in serve
+    assert _kv_flag(plan, "--draft-kv-cache") == _kv_flag(serve, "--draft-kv-cache") == "fp8"
+    assert "--tp2-dflash false" in serve and "--tp2-dflash false" in plan
+
+    # Explicit SPECULATOR=off serves cleanly without a drafter.
+    off = _family_launch_result(
+        tmp_path / "off", muse_glimmer_config, "meta-models/Muse-Glimmer-1.5-30B",
+        "SPARK_COUNT=0\nSPECULATOR=off\n", extra_args=("--wip", "glimmer-test"),
+        encoder_plan={"placement_supported": True, "fits": True, "encoder_plan_hash": "ab" * 32,
+                      "encoder": {"kind": {"kind": "rtx", "gpu": 0}}},
+    )
+    assert off.returncode == 0, off.stderr
+    off_serve = next(line for line in off.stderr.splitlines() if "serve-muse-glimmer --snapshot" in line)
+    off_plan = next(line for line in off.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    assert "--speculator off" in off_plan and "--draft " not in off_serve and "--drafter-snapshot" not in off_plan
 
 
 @pytest.mark.parametrize("rtx,extra,gqa,swa,vision", [
@@ -3735,6 +3756,9 @@ def test_muse_glimmer_launch(tmp_path, muse_glimmer_config, rtx, extra, gqa, swa
     assert "--decode-graphs true" in serve and "--decode-graphs on" in plan
     assert f"--rtx {rtx}" in plan and "--spark-ranks 0" in plan
     assert ("--split-device 1" in serve) == (rtx == 2)
+    assert (f"--tp2-dflash {'true' if rtx == 2 else 'false'}" in serve)
+    assert (f"--tp2-dflash {'true' if rtx == 2 else 'false'}" in plan)
+    assert "--draft " in serve and "--drafter-snapshot " in plan
     assert "--peers" not in serve and "--rtx-expert-layers" not in serve
     assert "cuteafd expertd-native" not in result.stderr
 
@@ -3747,7 +3771,8 @@ def test_muse_glimmer_launch(tmp_path, muse_glimmer_config, rtx, extra, gqa, swa
     ("DECODE_GRAPH_BUCKETS=on", "not yet qualified for muse_glimmer"),
     ("PREFIX_PARTIAL=on", "requires exact prefix frontiers"),
     ("AUDIO=rtx", "no bundled audio"),
-    ("SPECULATOR=dflash2", "does not apply to muse_glimmer"),
+    ("SPECULATOR=dspark", "does not apply to muse_glimmer"),
+    ("DRAFT_KV_CACHE=i4", "is not a muse_glimmer KV cache format"),
     ("SWA_KV_CACHE=i4mr", "is not a muse_glimmer KV cache format"),
     ("SWA_KV_CACHE=i4", "is not a muse_glimmer KV cache format"),
 ])

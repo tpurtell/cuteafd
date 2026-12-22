@@ -139,6 +139,7 @@ pub struct LayoutOptions {
     pub kimi_drafter_snapshot: Option<std::path::PathBuf>,
     /// Muse Spark's DFlash2 drafter (opt-in), charged from its own config on the head GPU.
     pub muse_drafter_snapshot: Option<std::path::PathBuf>,
+    pub glimmer_drafter_snapshot: Option<std::path::PathBuf>,
     /// Qwen4 MoE's external DFlash2 drafter (opt-in, one RTX, instead of native MTP), charged
     /// from its own config on the coordinator.
     pub qwen4_moe_drafter_snapshot: Option<std::path::PathBuf>,
@@ -449,6 +450,7 @@ impl Default for LayoutOptions {
             glm5_attention_plan_rows: None,
             kimi_drafter_snapshot: None,
             muse_drafter_snapshot: None,
+            glimmer_drafter_snapshot: None,
             qwen4_moe_drafter_snapshot: None,
             qwen4_moe_warm_hf_home: None,
             qwen4_moe_warm_admission: None,
