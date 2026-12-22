@@ -291,3 +291,186 @@ fn the_moe_sum_is_exact_at_every_row_count_over_both_links() -> Result<()> {
     }
     Ok(())
 }
+
+/// Overlapped prefill MoE combine + copy-stream push/wait against unsplit single-copy at
+/// prefill widths (including non-divisible row counts) over real EXL3 halves (#955).
+#[test]
+#[ignore = "requires CUTEAFD_PUSH_QWEN4 (a Flash Next EXL3 snapshot), CUTEAFD_NATIVE_LIB with its EXL3 packages and two RTX GPUs"]
+fn overlapped_copy_stream_moe_sum_is_bitwise_identical_at_prefill_widths() -> Result<()> {
+    const MAX_PREFILL: usize = 4096;
+    let snapshot = std::path::PathBuf::from(std::env::var_os("CUTEAFD_PUSH_QWEN4").context("set CUTEAFD_PUSH_QWEN4")?);
+    let native = std::path::PathBuf::from(std::env::var_os("CUTEAFD_NATIVE_LIB").context("set CUTEAFD_NATIVE_LIB")?);
+    cuteafd_core::set_expert_geometry(GEOMETRY).map_err(|g| anyhow::anyhow!("process geometry already {g:?}"))?;
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(&snapshot,
+        cuteafd_loader_qwen4::FAMILIES)?;
+    ensure!(catalog.exl3().is_some(), "the head split runs EXL3 experts");
+    // SAFETY: opt-in GPU test loads only the operator-selected native library.
+    let library = unsafe { cuteafd_ffi::NativeLibrary::load(&native)? };
+    library.cuda_set_device(0)?;
+    let devices = [0, 1].map(|id| Device { library: &library, id });
+    let packages = cuteafd_loader_qwen4::placement::families::qwen4::dual_packages(&catalog, &native)?;
+    let holders = [0, 1].map(|half| cuteafd_loader_qwen4::placement::families::qwen4::expert_half(
+        cuteafd_loader_placement::placement::AttentionPlacement::Heads, half));
+    let mut weights: [Exl3Tp2Weights<'_>; 2] = Exl3Tp2::load_pair_weights(holders.map(|gpu| devices[gpu]), &catalog, GEOMETRY,
+        packages.each_ref().map(|path| path.as_path()), vec![LAYERS[0]], MAX_PREFILL, [usize::MAX; 2],
+        RtxSelectionPolicy::CanonicalDecode, crate::shared::experts::exl3::execution::Exl3Prefill::A16)?;
+    if holders[0] == 1 { weights.swap(0, 1); }
+
+    let mut random = Random(0x955);
+    let wire: Vec<u8> = (0..MAX_PREFILL).flat_map(|_| (0..HIDDEN + HIDDEN / 32).map(|i| if i < HIDDEN {
+        random.next() as u8 & 0xbf
+    } else { 125 + (random.next() % 5) as u8 }).collect::<Vec<_>>()).collect();
+    let (mut ids, mut scores) = (Vec::with_capacity(MAX_PREFILL * TOPK), Vec::with_capacity(MAX_PREFILL * TOPK));
+    for _ in 0..MAX_PREFILL {
+        let (first, stride) = (random.next() % GEOMETRY.experts, 2 * (random.next() % 100) + 1);
+        ids.extend((0..TOPK as u32).map(|k| (first + k * stride) % GEOMETRY.experts));
+        scores.extend((0..TOPK).map(|_| random.unit() / 5.0));
+    }
+    let shared: [Vec<f32>; 2] = [1.0f32, 0.05].map(|scale| (0..MAX_PREFILL * HIDDEN)
+        .map(|_| (2.0 * random.unit() - 1.0) * scale).collect());
+
+    struct WideRank<'a> {
+        stream: Stream<'a>,
+        wire: Allocation<'a>,
+        ids: Allocation<'a>,
+        weights: Allocation<'a>,
+        scratch: Allocation<'a>,
+        shared: Allocation<'a>,
+        sum: Allocation<'a>,
+        payload: Allocation<'a>,
+        out: Allocation<'a>,
+    }
+    fn make_rank<'a>(
+        library: &'a cuteafd_ffi::NativeLibrary,
+        device: Device<'a>,
+        wire: &[u8],
+        ids: &[u32],
+        scores: &[f32],
+        shared_vals: &[f32],
+    ) -> Result<WideRank<'a>> {
+        let plane = |bytes| Allocation::new(device, bytes, Tag::workspace("test/head-split-overlap"));
+        let r = WideRank {
+            stream: Stream::new(device)?,
+            wire: plane(MAX_PREFILL * (HIDDEN + HIDDEN / 32))?,
+            ids: plane(MAX_PREFILL * TOPK * 4)?,
+            weights: plane(MAX_PREFILL * TOPK * 4)?,
+            scratch: plane(MAX_PREFILL * TOPK * 8 + 32)?,
+            shared: plane(MAX_PREFILL * HIDDEN * 4)?,
+            sum: plane(MAX_PREFILL * HIDDEN * 4)?,
+            payload: plane(MAX_PREFILL * HIDDEN * 4)?,
+            out: plane(MAX_PREFILL * HIDDEN * 2)?,
+        };
+        device.run(|| {
+            library.copy_h2d(r.wire.buffer, wire)?;
+            library.copy_h2d(r.ids.buffer, &id_bytes(ids))?;
+            library.copy_h2d(r.weights.buffer, &bytes(scores))?;
+            library.copy_h2d(r.shared.buffer, &bytes(shared_vals))
+        })?;
+        Ok(r)
+    }
+    let ranks = [
+        make_rank(&library, devices[0], &wire, &ids, &scores, &shared[0])?,
+        make_rank(&library, devices[1], &wire, &ids, &scores, &shared[1])?,
+    ];
+    let peers = [0, 1].map(|r| RankDevice { device: devices[r].id, stream: ranks[r].stream.raw });
+
+    for link in [ExchangeDtype::Bf16, ExchangeDtype::F32] {
+        let halves: [Box<dyn RtxExpertLayer>; 2] = [Box::new(weights[0].execution()?), Box::new(weights[1].execution()?)];
+        let pair = devices[0].run(|| Pair::new(&library, peers, halves, HIDDEN, TOPK, MAX_PREFILL, ROWS, 1, link))?;
+        let exchange = devices[0].run(|| PeerExchange::new_abortable(
+            &library, peers, 4, MAX_PREFILL * HIDDEN * 4, ROWS * HIDDEN * 4)?.with_copy_streams(4))?;
+        for (idx, r) in ranks.iter().enumerate() {
+            // SAFETY: initialized maximum-row planes on drained streams.
+            unsafe {
+                pair.prime(idx, ExpertInput::Fp8K32(r.wire.buffer.ptr),
+                    Routes { ids: r.ids.buffer.ptr, weights: r.weights.buffer.ptr }, MAX_PREFILL,
+                    SharedHalf::F32 { half: r.shared.buffer, sum: r.sum.buffer }, r.payload.buffer.ptr)?;
+            }
+        }
+        let elem = link.element_bytes();
+        for rows in [700usize, 1023, 1024, 1025, 4096] {
+            let sent = rows * HIDDEN * elem;
+            // 1. Unsplit baseline.
+            for r in 0..2 {
+                let rk = &ranks[r];
+                // SAFETY: initialized device planes live until drain.
+                unsafe {
+                    pair.enqueue(r, LAYERS[0], 0, rows, ExpertInput::Fp8K32(rk.wire.buffer.ptr),
+                        Routes { ids: rk.ids.buffer.ptr, weights: rk.weights.buffer.ptr },
+                        rk.scratch.buffer, SharedHalf::F32 { half: rk.shared.buffer, sum: rk.sum.buffer },
+                        rk.payload.buffer.ptr, &mut || {})?;
+                }
+                exchange.push(r, 1, rk.payload.buffer.ptr, sent)?;
+            }
+            for r in 0..2 {
+                exchange.wait(r, 1)?;
+                let (own, peer) = (ranks[r].payload.buffer.ptr, exchange.recv(r, 1)?);
+                let (a, b) = if r == 0 { (own, peer) } else { (peer, own) };
+                // SAFETY: wait ordered peer buffer; stream-ordered sum.
+                ranks[r].stream.device.run(|| unsafe {
+                    pair.combine.sum(a, b, ranks[r].out.buffer.ptr.cast(), rows, HIDDEN, ranks[r].stream.raw)
+                })?;
+            }
+            for rk in &ranks { rk.stream.drain()?; }
+            let mut baseline = [vec![0u8; rows * HIDDEN * 2], vec![0u8; rows * HIDDEN * 2]];
+            for r in 0..2 { ranks[r].stream.copy_d2h(&mut baseline[r], cuteafd_ffi::CuteafdDeviceBuffer { bytes: rows * HIDDEN * 2, ..ranks[r].out.buffer })?; }
+
+            // 2. Overlapped blocked combine + copy stream.
+            let blocks: Vec<std::ops::Range<usize>> = {
+                let count = (rows / 256).min(4);
+                let tiles = rows / 64;
+                let (q, rem) = (tiles / count, tiles % count);
+                let mut out = Vec::with_capacity(count);
+                let mut s = 0;
+                for b in 0..count {
+                    let e = if b + 1 == count { rows } else { s + (q + usize::from(b < rem)) * 64 };
+                    out.push(s..e);
+                    s = e;
+                }
+                out
+            };
+            for r in 0..2 {
+                let rk = &ranks[r];
+                rk.stream.device.run(|| library.cuda_zero_bytes(rk.out.buffer, rows * HIDDEN * 2))?;
+                // SAFETY: initialized device planes live until drain.
+                unsafe {
+                    pair.enqueue_blocked(r, LAYERS[0], 0, rows, ExpertInput::Fp8K32(rk.wire.buffer.ptr),
+                        Routes { ids: rk.ids.buffer.ptr, weights: rk.weights.buffer.ptr },
+                        rk.scratch.buffer, SharedHalf::F32 { half: rk.shared.buffer, sum: rk.sum.buffer },
+                        rk.payload.buffer.ptr, &blocks, &mut |b, range| {
+                            exchange.record_copy_ready(r, b)?;
+                            let off = range.start * HIDDEN * elem;
+                            exchange.push_slice_on_copy_stream(r, 1, rk.payload.buffer.ptr.wrapping_byte_add(off),
+                                off, range.len() * HIDDEN * elem, Some(b))
+                        }, &mut || {})?;
+                }
+                exchange.record_copy_done(r)?;
+            }
+            for r in 0..2 {
+                let row_bytes = HIDDEN * elem;
+                for range in &blocks {
+                    exchange.wait(r, 1)?;
+                    let off = range.start * row_bytes;
+                    let own = ranks[r].payload.buffer.ptr.wrapping_byte_add(off);
+                    let peer = exchange.recv(r, 1)?.wrapping_byte_add(off);
+                    let (a, b) = if r == 0 { (own, peer) } else { (peer, own) };
+                    let out = ranks[r].out.buffer.ptr.wrapping_byte_add(range.start * HIDDEN * 2);
+                    // SAFETY: wait ordered peer slice; stream-ordered sum.
+                    ranks[r].stream.device.run(|| unsafe {
+                        pair.combine.sum(a, b, out.cast(), range.len(), HIDDEN, ranks[r].stream.raw)
+                    })?;
+                }
+                exchange.wait_copy_done(r)?;
+            }
+            for rk in &ranks { rk.stream.drain()?; }
+            exchange.drain_copy_streams()?;
+            for r in 0..2 {
+                let mut got = vec![0u8; rows * HIDDEN * 2];
+                ranks[r].stream.copy_d2h(&mut got, cuteafd_ffi::CuteafdDeviceBuffer { bytes: rows * HIDDEN * 2, ..ranks[r].out.buffer })?;
+                ensure!(got == baseline[r], "{link:?} {rows} rows GPU {r}: overlapped MoE sum differed from baseline");
+            }
+            eprintln!("PASS {link:?} {rows} rows ({} blocks): bit-identical overlapped MoE sum on both GPUs", blocks.len());
+        }
+    }
+    Ok(())
+}

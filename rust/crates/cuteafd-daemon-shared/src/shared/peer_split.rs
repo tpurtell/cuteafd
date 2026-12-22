@@ -23,7 +23,7 @@ pub mod context;
 pub mod attention;
 pub mod hop;
 pub mod order;
-use cuteafd_ffi::peer_exchange::{PeerDiagnostic, PeerProgress};
+use cuteafd_ffi::peer_exchange::PeerDiagnostic;
 use cuteafd_ffi::NativeLibrary;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -351,10 +351,22 @@ struct PartialOps<'a> {
     bf16_f32_add: cuteafd_ffi::Bf16F32Add<'a>,
 }
 
+/// Optional per-rank copy stream and ordering events for overlapping P2P partial-sum
+/// copies with prefill compute on the rank's main stream (#955).
+struct CopySide<'a> {
+    // Drop `stream` (which drains) before destroying the ordering events it may reference.
+    stream: crate::shared::memory::device::Stream<'a>,
+    ready: Vec<crate::shared::memory::device::Event<'a>>,
+    done: crate::shared::memory::device::Event<'a>,
+}
+
 /// Both ends of the exchange between ranks 0 and 1.
 pub struct PeerExchange<'a> {
     library: &'a NativeLibrary,
     ranks: [RankDevice; 2],
+    // Drop copy streams before `ends` so all in-flight copy-stream DMA/signals drain
+    // before peer receive slots and control flags are freed.
+    copy: Option<[CopySide<'a>; 2]>,
     ends: [End<'a>; 2],
     partial_ops: [Option<PartialOps<'a>>; 2],
     abort: Option<TerminalAbort<'a>>,
@@ -481,6 +493,7 @@ impl<'a> PeerExchange<'a> {
             ends: [end0, end1],
             partial_ops: [ops0, ops1],
             abort: None,
+            copy: None,
             decode_lane_bytes,
             trace_name: Cell::new("unnamed"),
             host_ordinals: RefCell::new(if diagnostics { vec![[[0; 2]; 2]; slots + 1] } else { Vec::new() }),
@@ -558,6 +571,10 @@ impl<'a> PeerExchange<'a> {
     }
 
     fn diagnostic(&self, rank: usize, slot: usize, operation: &'static str) -> Option<PeerDiagnostic> {
+        self.diagnostic_on(rank, slot, operation, self.stream(rank))
+    }
+
+    fn diagnostic_on(&self, rank: usize, slot: usize, operation: &'static str, stream: *mut c_void) -> Option<PeerDiagnostic> {
         let local = self.ends[rank].progress.as_ref()?;
         let peer = self.ends[1 - rank].progress.as_ref()?;
         let issue = PEER_ISSUE.fetch_add(1, Ordering::Relaxed);
@@ -571,12 +588,12 @@ impl<'a> PeerExchange<'a> {
         // sequence. Never label this host ordinal as a publication sequence.
         tracing::info!(exchange = self.trace_name.get(), plane = ?self.ends[0].control.buffer.ptr,
             rank, slot, operation, issue, host_ordinal = ordinal, seq = "device-runtime",
-            stream = ?self.stream(rank), "peer host issue begin");
+            stream = ?stream, "peer host issue begin");
         Some(PeerDiagnostic {
             local: local.buffer.ptr.cast(), peer: peer.buffer.ptr.cast(),
             local_control: self.ends[rank].control.buffer.ptr.cast(),
             peer_control: self.ends[1 - rank].control.buffer.ptr.cast(),
-            issue, host_stream: self.stream(rank) as usize as u64,
+            issue, host_stream: stream as usize as u64,
             rank: rank as u32, slot: slot as u32, slots: (self.ends[rank].recv.len() + 1) as u32,
         })
     }
@@ -659,6 +676,9 @@ impl<'a> PeerExchange<'a> {
             }) {
                 failures.push(format!("compute drain rank {rank}: {error:#}"));
             }
+        }
+        if let Err(error) = self.drain_copy_streams() {
+            failures.push(format!("copy drain: {error:#}"));
         }
         ensure!(
             failures.is_empty(),
@@ -1195,6 +1215,155 @@ impl<'a> PeerExchange<'a> {
         self.diagnostic_return(diagnostic, &result);
         result
     }
+
+    /// Attach a dedicated per-rank copy stream and `max_blocks` producer-ready events
+    /// (plus one copy-done event) per rank for overlapping prefill partial-sum copies
+    /// with compute on the main streams (#955). Allocates zero device buffers.
+    pub fn with_copy_streams(mut self, max_blocks: usize) -> Result<Self> {
+        use crate::shared::memory::device::{Device, Event, Stream};
+        ensure!(max_blocks > 0, "copy streams require at least one block ready event");
+        let make = |rank: usize| -> Result<CopySide<'a>> {
+            let device = Device { library: self.library, id: self.ranks[rank].device };
+            let stream = Stream::new_named(device, "shared/peer-split-copy")?;
+            let ready = (0..max_blocks).map(|_| Event::new(device)).collect::<Result<Vec<_>>>()?;
+            let done = Event::new(device)?;
+            Ok(CopySide { ready, done, stream })
+        };
+        self.copy = Some([make(0)?, make(1)?]);
+        Ok(self)
+    }
+
+    /// Rank `rank`'s dedicated copy stream, when attached via [`Self::with_copy_streams`].
+    pub fn copy_stream(&self, rank: usize) -> Option<*mut c_void> {
+        self.copy.as_ref().and_then(|sides| sides.get(rank)).map(|side| side.stream.raw)
+    }
+
+    /// Raw handles of all copy-stream ordering events (`ready` + `done`) across both ranks,
+    /// for recording copy-stream synchronization edges in CPU ordering tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn copy_events(&self) -> Vec<usize> {
+        let Some(sides) = &self.copy else { return Vec::new(); };
+        sides.iter()
+            .flat_map(|side| side.ready.iter().map(|e| e.raw as usize).chain([side.done.raw as usize]))
+            .collect()
+    }
+
+    /// Synchronize both dedicated copy streams when attached.
+    pub fn drain_copy_streams(&self) -> Result<()> {
+        let Some(sides) = &self.copy else { return Ok(()); };
+        let mut failures = Vec::new();
+        for (rank, side) in sides.iter().enumerate() {
+            if let Err(error) = side.stream.drain() {
+                failures.push(format!("copy stream rank {rank}: {error:#}"));
+            }
+        }
+        ensure!(failures.is_empty(), "{}", failures.join("; "));
+        Ok(())
+    }
+
+    fn copy_side(&self, rank: usize) -> Result<&CopySide<'a>> {
+        ensure!(rank < 2, "copy stream rank {rank} out of range");
+        self.copy.as_ref().context("PeerExchange copy streams not enabled").map(|sides| &sides[rank])
+    }
+
+    /// Records producer-ready event `block` on rank `from`'s main compute stream so the
+    /// copy stream can begin reading that block's partial sum as soon as it completes.
+    pub fn record_copy_ready(&self, from: usize, block: usize) -> Result<()> {
+        self.require_live()?;
+        let side = self.copy_side(from)?;
+        let event = side.ready.get(block).with_context(|| format!("copy ready event {block} out of range"))?;
+        // SAFETY: owned ordering event on `from`'s device, recorded on `from`'s main stream.
+        self.on(from, || unsafe { self.library.cuda_event_record(event.raw, self.ranks[from].stream) })
+    }
+
+    /// Queues on rank `from`'s dedicated copy stream: optionally wait for producer-ready
+    /// event `ready_block`, copy `bytes` of `source` into the peer's receive slot `slot`
+    /// at `slot_byte_offset`, and publish `slot`'s next monotonic sequence on the copy stream.
+    ///
+    /// Callers must call [`Self::record_copy_done`] after the last block of an overlapped
+    /// phase and [`Self::wait_copy_done`] on the main stream before reusing `source` or
+    /// issuing a main-stream push on the same `slot`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_slice_on_copy_stream(
+        &self,
+        from: usize,
+        slot: usize,
+        source: *const c_void,
+        slot_byte_offset: usize,
+        bytes: usize,
+        ready_block: Option<usize>,
+    ) -> Result<()> {
+        self.require_live()?;
+        ensure!(from < 2, "copy stream source rank {from}");
+        ensure!(slot != DIRECT, "copy-stream slice push targets a receive slot");
+        ensure!(bytes > 0, "copy-stream slice push must copy nonzero bytes");
+        let side = self.copy_side(from)?;
+        let recv_buf = self.ends[1 - from].recv.get(slot).context("peer receive slot")?.buffer;
+        let end = slot_byte_offset.checked_add(bytes).context("copy-stream slice offset overflow")?;
+        ensure!(end <= recv_buf.bytes,
+            "copy-stream slice [{slot_byte_offset}..{end}) exceeds {}-byte receive slot {slot}",
+            recv_buf.bytes);
+        let ready_event = ready_block.map(|block| {
+            side.ready.get(block).with_context(|| format!("copy ready event {block} out of range"))
+        }).transpose()?;
+        crate::shared::stack_dump::progress();
+        let flag = self.flag_index(slot)?;
+        if crate::shared::fault::fire(crate::shared::fault::Site::DropPeerPush) { return Ok(()); }
+        let destination = recv_buf.ptr.wrapping_byte_add(slot_byte_offset);
+        let stream = side.stream.raw;
+        tracing::trace!(from, flag, slot_byte_offset, bytes, ?ready_block, "peer copy-stream slice push");
+        let (mine, theirs) = (&self.ends[from], &self.ends[1 - from]);
+        let diagnostic = self.diagnostic_on(from, flag, "push_copy", stream);
+        // SAFETY: peer access is enabled both ways; when `ready_event` is supplied, the
+        // wait orders the copy after the main stream's block producer; the destination
+        // slice lies within the peer's receive slot and is read only after its wait.
+        let result = self.on(from, || unsafe {
+            if let Some(event) = ready_event {
+                self.library.cuda_stream_wait_event(stream, event.raw)?;
+            }
+            let sm_bytes = if crate::shared::memory::device::sm_peer_copy_for(true, bytes, self.decode_lane_bytes) {
+                bytes
+            } else {
+                let buffer = |ptr, device_id| cuteafd_ffi::CuteafdDeviceBuffer { ptr, bytes, device_id, flags: 0 };
+                self.library.copy_d2d_async(buffer(destination, self.device(1 - from)),
+                    buffer(source.cast_mut(), self.device(from)), bytes, stream)?;
+                0
+            };
+            if let Some(d) = &diagnostic {
+                return self.library.peer_push_signal_diagnostic(destination, source, sm_bytes,
+                    theirs.flag(flag), mine.send_state(flag), 0, stream, d);
+            }
+            self.library.peer_push_signal(
+                destination,
+                source,
+                sm_bytes,
+                theirs.flag(flag),
+                mine.send_state(flag),
+                0,
+                stream,
+            )
+        });
+        self.diagnostic_return(diagnostic, &result);
+        result
+    }
+
+    /// Records the copy-done event on rank `from`'s copy stream after its last slice push.
+    pub fn record_copy_done(&self, from: usize) -> Result<()> {
+        self.require_live()?;
+        let side = self.copy_side(from)?;
+        // SAFETY: owned ordering event on `from`'s device, recorded on `from`'s copy stream.
+        self.on(from, || unsafe { self.library.cuda_event_record(side.done.raw, side.stream.raw) })
+    }
+
+    /// Orders rank `rank`'s main compute stream after the latest [`Self::record_copy_done`]
+    /// on `rank`'s copy stream, so subsequent writes to the local send buffer or main-stream
+    /// pushes on the same slot cannot race with in-flight copy-stream operations.
+    pub fn wait_copy_done(&self, rank: usize) -> Result<()> {
+        self.require_live()?;
+        let side = self.copy_side(rank)?;
+        // SAFETY: owned ordering event on `rank`'s device, waited on by `rank`'s main stream.
+        self.on(rank, || unsafe { self.library.cuda_stream_wait_event(self.ranks[rank].stream, side.done.raw) })
+    }
 }
 
 /// How a head split slices a 2-D weight: by output rows or by input columns.
@@ -1489,5 +1658,72 @@ mod tests {
             slice_2d(&bytes, 2, 6, 2, Axis::Cols, 1, 3),
             vec![4, 5, 6, 7, 16, 17, 18, 19]
         );
+    }
+
+    #[test]
+    fn copy_stream_slice_push_delivers_exact_slices_and_validates_bounds() -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.peer_ordering_model(&library)?;
+        let s0 = on_device(&library, 0, || library.cuda_stream_create())?;
+        let s1 = on_device(&library, 1, || library.cuda_stream_create())?;
+        let ranks = [RankDevice { device: 0, stream: s0 }, RankDevice { device: 1, stream: s1 }];
+        let exchange = PeerExchange::new_abortable(&library, ranks, 2, 1024, 256)?.with_copy_streams(4)?;
+        assert!(exchange.copy_stream(0).is_some() && exchange.copy_stream(1).is_some());
+        assert_ne!(exchange.copy_stream(0), Some(s0));
+        assert_ne!(exchange.copy_stream(1), Some(s1));
+        // Zero-block creation fails closed; zero device allocations added beyond the base slots.
+        assert!(PeerExchange::new_abortable(&library, ranks, 2, 1024, 256)?.with_copy_streams(0).is_err());
+
+        let src = on_device(&library, 0, || DeviceAllocation::new(&library, 1024, crate::shared::memory::TEST))?;
+        let pattern: Vec<u8> = (0..1024).map(|i| ((i * 13 + 7) & 0xff) as u8).collect();
+        on_device(&library, 0, || library.copy_h2d(src.buffer, &pattern))?;
+
+        // Bounds and argument checks fail closed before queuing.
+        assert!(exchange.push_slice_on_copy_stream(0, DIRECT, src.buffer.ptr, 0, 256, Some(0)).is_err());
+        assert!(exchange.push_slice_on_copy_stream(0, 0, src.buffer.ptr, 0, 0, Some(0)).is_err());
+        assert!(exchange.push_slice_on_copy_stream(0, 0, src.buffer.ptr, 768, 512, Some(0)).is_err());
+        assert!(exchange.push_slice_on_copy_stream(0, 0, src.buffer.ptr, 0, 256, Some(4)).is_err());
+        assert!(exchange.record_copy_ready(0, 4).is_err());
+
+        // Push two 512-byte slices (> decode_lane_bytes=256 -> copy engine path) and verify exact arrival.
+        for (b, off) in [0usize, 512].into_iter().enumerate() {
+            exchange.record_copy_ready(0, b)?;
+            exchange.push_slice_on_copy_stream(0, 0, src.buffer.ptr.wrapping_byte_add(off), off, 512, Some(b))?;
+        }
+        exchange.record_copy_done(0)?;
+        exchange.wait(1, 0)?;
+        exchange.wait(1, 0)?;
+        exchange.wait_copy_done(0)?;
+        for (rank, stream) in [(0, s0), (1, s1)] {
+            // SAFETY: live fixture streams.
+            on_device(&library, rank, || unsafe { library.cuda_stream_synchronize(stream) })?;
+        }
+        exchange.drain_copy_streams()?;
+        let mut received = vec![0u8; 1024];
+        let recv_buf = exchange.recv_buffer(1, 0)?;
+        on_device(&library, 1, || library.copy_d2h_quiescent(&mut received, recv_buf))?;
+        assert_eq!(received, pattern);
+        // Verify stream events were recorded in exact order (R, W, R, W, R, W).
+        let stream_events = fixture.stream_events(&library)?;
+        let copy0 = exchange.copy_stream(0).unwrap() as usize;
+        let main0 = s0 as usize;
+        assert_eq!(stream_events.len(), 6);
+        assert_eq!(stream_events[0].stream, main0); assert!(!stream_events[0].is_wait);
+        assert_eq!(stream_events[1].stream, copy0); assert!(stream_events[1].is_wait);
+        assert_eq!(stream_events[1].event, stream_events[0].event);
+        assert_eq!(stream_events[2].stream, main0); assert!(!stream_events[2].is_wait);
+        assert_eq!(stream_events[3].stream, copy0); assert!(stream_events[3].is_wait);
+        assert_eq!(stream_events[3].event, stream_events[2].event);
+        assert_eq!(stream_events[4].stream, copy0); assert!(!stream_events[4].is_wait);
+        assert_eq!(stream_events[5].stream, main0); assert!(stream_events[5].is_wait);
+        assert_eq!(stream_events[5].event, stream_events[4].event);
+
+        drop(exchange);
+        for (device, stream) in [(0, s0), (1, s1)] {
+            // SAFETY: drained streams.
+            on_device(&library, device, || unsafe { library.cuda_stream_destroy(stream) })?;
+        }
+        Ok(())
     }
 }
