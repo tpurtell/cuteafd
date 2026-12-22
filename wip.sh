@@ -52,7 +52,10 @@ stays the serving Sparks that receive the slot. An automatic seed
 requests the less-loaded LAN-only seed, else rhea or moa according to the
 resource pool. No seed SSH occurs before its actual lease grant; an unreachable
 granted seed fails rather than silently running on another host. Builds on one LAN-only seed share its CPU slots for
-both Cargo and CPU-only AOT exports (no GPU export lock). WIP_SEED_ADDR optionally gives a seed without RDMA its bulk-transfer
+both Cargo and CPU-only AOT exports (no GPU export lock). When SparkNest is
+available (unless CUTEAFD_WIP_SEED_TRANSFER=stream), the finished Spark half is
+staged and sealed on SparkNest before releasing the build host lease, so
+distribution reads from SparkNest and locks only the serving Sparks. WIP_SEED_ADDR optionally gives a seed without RDMA its bulk-transfer
 address (default: its LANE_A when it is a configured Spark, else its directly
 attached LAN address).
 The default builds the shared release Spark role set alongside historical TP4,
@@ -85,9 +88,14 @@ and empty exports none.
 touching Docker, SSH or any container.
 
 --from-slot NAME first clones an existing slot into a fresh destination slot,
-then rebuilds the selected role. The source slot's recorded seed is reused
-(bounded seed probes find older slots); a conflicting explicit --seed fails
-instead of cloning on another host.
+then rebuilds the selected role. When the source slot's Spark half has a
+verified sealed SparkNest archive (recorded in slots/NAME/spark-nest.json or
+present as a single sealed archive for legacy slots), coordinator-only clones
+read and re-seal it via SparkNest without locking the original build host, and
+expert/both clones can hydrate onto any free build host from the pool. Legacy
+slots without a SparkNest copy reuse the source slot's recorded seed (bounded
+seed probes find older slots); a conflicting explicit --seed fails instead of
+cloning on another host.
 This is useful for coordinator-only or expert-only A/B candidates.
 For a coordinator-only clone, wip.sh stops only the coordinator process and
 keeps resident Spark experts available for fingerprint-checked reuse.
@@ -707,6 +715,7 @@ wip_set_seed_host() {
 wip_clone_created_slot=0
 wip_clone_created_remote_hosts=()
 wip_clone_created_remote_roots=()
+wip_clone_created_nest_archive=""
 wip_build_sealed=0
 
 wip_rollback_failed_clone() {
@@ -723,6 +732,14 @@ wip_rollback_failed_clone() {
     else
       if [[ -d "$state_dir/slots/$slot" && ! -L "$state_dir/slots/$slot" ]]; then
         rm -rf -- "$state_dir/slots/$slot" 2>/dev/null || true
+      fi
+      if [[ -n "${wip_clone_created_nest_archive:-}" ]]; then
+        if command -v nest >/dev/null 2>&1; then
+          nest rm "$wip_clone_created_nest_archive" >/dev/null 2>&1 || rm -f -- "$wip_clone_created_nest_archive" 2>/dev/null || true
+        else
+          rm -f -- "$wip_clone_created_nest_archive" 2>/dev/null || true
+        fi
+        wip_clone_created_nest_archive=""
       fi
       rm -f -- "$owner_file" "$state_dir/slot-owners/$slot.meta.json" 2>/dev/null || true
       echo "WIP: rolled back failed --from-slot clone destination $state_dir/slots/$slot" >&2
@@ -900,6 +917,279 @@ wip_require_lan_seed_lease() {
   fi
 }
 
+wip_nest_staged=0
+wip_nest_archive=""
+wip_nest_fingerprint=""
+wip_nest_archive_sha256=""
+wip_nest_archive_bytes=""
+wip_from_slot_nest_source=0
+wip_from_slot_nest_hydrate=0
+wip_from_slot_nest_archive=""
+wip_from_slot_nest_fingerprint=""
+wip_image_host=""
+
+wip_nest_mountpoint() {
+  printf '/mnt/sparknest\n'
+}
+
+# The instance's sparknest build area; wip-cards --cleanup removes it with the instance.
+wip_nest_slot_dir() {
+  local target_slot="${1:-$slot}"
+  printf '%s/build-cache/wip/%s/%s\n' "$(wip_nest_mountpoint)" "${WIP_INSTANCE:-_default}" "$target_slot"
+}
+
+# Require an explicit positive sentinel ("nest-ok") so non-SparkNest hosts or
+# minimal stubs never pass accidentally on silent exit 0.
+wip_host_has_nest() {
+  local host="$1" mount
+  mount="$(wip_nest_mountpoint)"
+  if [[ -z "$host" ]]; then
+    [[ "$(mountpoint -q "$mount" 2>/dev/null && command -v nest >/dev/null 2>&1 && printf 'nest-ok\n' || true)" == "nest-ok" ]]
+  else
+    wip_require_lan_seed_lease "$host"
+    [[ "$(ssh -o BatchMode=yes "$host" "mountpoint -q '$mount' && command -v nest >/dev/null 2>&1 && printf 'nest-ok\n'" 2>/dev/null || true)" == "nest-ok" ]]
+  fi
+}
+
+wip_nest_settle_script='
+nest_settle() {
+  # A file written through the mount commits shortly after close; seal and
+  # replicate need the committed object.
+  local i
+  for ((i = 0; i < 600; i++)); do
+    [[ "$(nest where --json "$1" | python3 -c "import json,sys; print(json.load(sys.stdin)[\"writing\"])")" == 0 ]] && return 0
+    sleep 0.5
+  done
+  echo "sparknest never committed $1" >&2
+  return 1
+}
+'
+
+# Fail-closed verification of a SparkNest staged Spark expert archive on this host:
+# checks path containment, SparkNest settled+sealed state, optional archive sha256,
+# internal META.json/FINGERPRINT seal, slot/role/instance match, and cuteafd.config.
+# Prints "<fingerprint>\t<archive_bytes>\t<archive_sha256>" on stdout.
+wip_verify_nest_archive() {
+  local archive="$1" expected_slot="$2" expected_fp="${3:-}" expected_sha256="${4:-}"
+  local mount ls_json
+  mount="$(wip_nest_mountpoint)"
+  ls_json="$(nest ls --json "$archive" 2>/dev/null)" || return 1
+  python3 - "$mount" "$archive" "$expected_slot" "$expected_fp" "$expected_sha256" "${WIP_INSTANCE:-}" "$ls_json" <<'PYVERIFY'
+import hashlib, json, os, pathlib, re, stat, subprocess, sys, tarfile
+
+mount = pathlib.Path(sys.argv[1]).resolve()
+archive_raw = sys.argv[2]
+expected_slot = sys.argv[3]
+expected_fp = sys.argv[4]
+expected_sha256 = sys.argv[5]
+expected_instance = sys.argv[6]
+ls_raw = sys.argv[7]
+
+hex64 = re.compile(r"^[0-9a-f]{64}$")
+base = (mount / "build-cache/wip").resolve()
+archive = pathlib.Path(archive_raw)
+try:
+    rel = archive.relative_to(mount / "build-cache/wip")
+except ValueError:
+    raise SystemExit("archive outside SparkNest wip build area")
+if not rel.parts or ".." in rel.parts:
+    raise SystemExit("invalid archive relative path")
+cur = mount / "build-cache/wip"
+for part in rel.parts:
+    cur = cur / part
+    if cur.is_symlink():
+        raise SystemExit("refusing symlink in SparkNest archive path")
+st = os.lstat(archive)
+if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+    raise SystemExit("archive is not a non-empty regular file")
+try:
+    archive.resolve().relative_to(base)
+except ValueError:
+    raise SystemExit("archive resolved outside SparkNest wip build area")
+
+ls_data = json.loads(ls_raw)
+entries = ls_data.get("entries")
+if not isinstance(entries, list) or len(entries) != 1:
+    raise SystemExit("unexpected nest ls entry count")
+entry = entries[0]
+if (entry.get("kind") != "regular"
+        or entry.get("sealed") is not True
+        or entry.get("writing_on") is not None
+        or not isinstance(entry.get("hosts"), list)
+        or not entry["hosts"]):
+    raise SystemExit("archive is not settled, sealed, and replicated")
+
+h = hashlib.sha256()
+with archive.open("rb") as fh:
+    for chunk in iter(lambda: fh.read(1 << 20), b""):
+        h.update(chunk)
+actual_sha256 = h.hexdigest()
+if expected_sha256 and actual_sha256 != expected_sha256:
+    raise SystemExit("archive sha256 mismatch")
+
+proc = subprocess.Popen(["zstd", "-d", "-q", "-c", str(archive)], stdout=subprocess.PIPE)
+meta_bytes = None
+fp_bytes = None
+has_config = False
+try:
+    assert proc.stdout is not None
+    with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+        for info in tf:
+            name = info.name.lstrip("./")
+            if name == "META.json":
+                if not info.isfile():
+                    raise SystemExit("META.json is not a regular file")
+                fh = tf.extractfile(info)
+                meta_bytes = fh.read() if fh is not None else None
+            elif name == "FINGERPRINT":
+                if not info.isfile():
+                    raise SystemExit("FINGERPRINT is not a regular file")
+                fh = tf.extractfile(info)
+                fp_bytes = fh.read() if fh is not None else None
+            elif name == "workspace/cuteafd.config":
+                if info.isfile() and info.size > 0:
+                    has_config = True
+            if meta_bytes is not None and fp_bytes is not None and has_config:
+                break
+finally:
+    if proc.stdout is not None:
+        proc.stdout.close()
+    if meta_bytes is not None and fp_bytes is not None and has_config:
+        proc.terminate()
+        proc.wait()
+    else:
+        rc = proc.wait()
+        if rc != 0:
+            raise SystemExit(f"zstd failed ({rc})")
+
+if meta_bytes is None or fp_bytes is None or not has_config:
+    raise SystemExit("archive missing META.json, FINGERPRINT, or workspace/cuteafd.config")
+fp = fp_bytes.decode("utf-8").strip()
+if not hex64.fullmatch(fp):
+    raise SystemExit("invalid FINGERPRINT inside archive")
+if hashlib.sha256(meta_bytes).hexdigest() != fp:
+    raise SystemExit("META.json seal mismatch inside archive")
+if expected_fp and fp != expected_fp:
+    raise SystemExit("fingerprint mismatch against expected value")
+if archive.name != f"{fp}.tar.zst":
+    raise SystemExit("archive filename does not match FINGERPRINT")
+meta = json.loads(meta_bytes)
+if meta.get("role") != "spark-expert" or meta.get("slot") != expected_slot:
+    raise SystemExit("archive META role/slot mismatch")
+if (meta.get("wip_instance") or "") != expected_instance:
+    raise SystemExit("archive META wip_instance mismatch")
+print(f"{fp}\t{st.st_size}\t{actual_sha256}")
+PYVERIFY
+}
+
+# Resolve a verified sealed SparkNest archive for TARGET_SLOT on this host:
+# prefers explicit slots/TARGET_SLOT/spark-nest.json, else probes a legacy slot's
+# SparkNest directory for a single unambiguous verified sealed archive.
+# Prints "<archive>\t<fingerprint>\t<bytes>\t<archive_sha256>" on stdout.
+wip_resolve_slot_nest() {
+  local target_slot="$1"
+  local transfer_mode="${wip_seed_transfer:-${CUTEAFD_WIP_SEED_TRANSFER:-auto}}"
+  [[ "$transfer_mode" != stream ]] || return 1
+  wip_host_has_nest "" || return 1
+  local record="$state_dir/slots/$target_slot/spark-nest.json" mount
+  mount="$(wip_nest_mountpoint)"
+  if [[ -e "$record" || -L "$record" ]]; then
+    local parsed rec_archive rec_fp rec_sha256
+    parsed="$(python3 - "$record" "$mount" "$target_slot" "${WIP_INSTANCE:-_default}" <<'PYREC'
+import json, os, pathlib, re, stat, sys
+rec_path = pathlib.Path(sys.argv[1])
+mount = pathlib.Path(sys.argv[2])
+expected_slot = sys.argv[3]
+expected_inst = sys.argv[4]
+st = os.lstat(rec_path)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+    raise SystemExit("spark-nest.json must be a regular non-symlink file")
+data = json.loads(rec_path.read_text(encoding="utf-8"))
+if not isinstance(data, dict) or data.get("schema") != 1:
+    raise SystemExit("unsupported spark-nest.json schema")
+if data.get("slot") != expected_slot or data.get("instance") != expected_inst:
+    raise SystemExit("spark-nest.json slot/instance mismatch")
+fp = data.get("fingerprint")
+archive = data.get("archive")
+sha = data.get("archive_sha256") or ""
+hex64 = re.compile(r"^[0-9a-f]{64}$")
+if not isinstance(fp, str) or not hex64.fullmatch(fp):
+    raise SystemExit("invalid fingerprint in spark-nest.json")
+if sha and (not isinstance(sha, str) or not hex64.fullmatch(sha)):
+    raise SystemExit("invalid archive_sha256 in spark-nest.json")
+if not isinstance(archive, str) or not archive.startswith(str(mount / "build-cache/wip") + "/"):
+    raise SystemExit("archive outside SparkNest build area in spark-nest.json")
+p = pathlib.Path(archive)
+if ".." in p.parts or p.name != f"{fp}.tar.zst":
+    raise SystemExit("invalid archive path in spark-nest.json")
+print(f"{archive}\t{fp}\t{sha}")
+PYREC
+    )" || release_die "invalid SparkNest metadata in $record"
+    IFS=$'\t' read -r rec_archive rec_fp rec_sha256 <<<"$parsed"
+    if [[ ! -e "$rec_archive" && ! -L "$rec_archive" ]]; then
+      echo "WIP slot $target_slot: staged SparkNest archive absent ($rec_archive); falling back to seed host" >&2
+      return 1
+    fi
+    local verified fp bytes sha
+    verified="$(wip_verify_nest_archive "$rec_archive" "$target_slot" "$rec_fp" "$rec_sha256")" ||
+      release_die "SparkNest archive integrity check failed for $target_slot ($rec_archive)"
+    IFS=$'\t' read -r fp bytes sha <<<"$verified"
+    printf '%s\t%s\t%s\t%s\n' "$rec_archive" "$fp" "$bytes" "$sha"
+    return 0
+  fi
+  local dir candidate base fp verified bytes sha
+  local -a matches=()
+  dir="$(wip_nest_slot_dir "$target_slot")"
+  [[ -d "$dir" && ! -L "$dir" ]] || return 1
+  for candidate in "$dir"/*.tar.zst; do
+    [[ -f "$candidate" && ! -L "$candidate" ]] || continue
+    base="$(basename "$candidate")"
+    [[ "$base" =~ ^[0-9a-f]{64}\.tar\.zst$ ]] || continue
+    matches+=("$candidate")
+  done
+  (( ${#matches[@]} == 1 )) || return 1
+  candidate="${matches[0]}"
+  base="$(basename "$candidate")"
+  fp="${base%.tar.zst}"
+  verified="$(wip_verify_nest_archive "$candidate" "$target_slot" "$fp" "")" || return 1
+  IFS=$'\t' read -r fp bytes sha <<<"$verified"
+  printf '%s\t%s\t%s\t%s\n' "$candidate" "$fp" "$bytes" "$sha"
+}
+
+wip_write_slot_nest_record() {
+  local out_path="$1"
+  python3 - "$out_path" "${WIP_INSTANCE:-_default}" "$slot" "$wip_nest_fingerprint" \
+    "$wip_nest_archive" "${wip_nest_archive_sha256:-}" "${wip_nest_archive_bytes:-}" "$seed_host" <<'PYNESTREC'
+import json, os, pathlib, sys, tempfile
+out = pathlib.Path(sys.argv[1])
+inst, slot_name, fp, archive, sha256_hex, size_raw, seed = sys.argv[2:9]
+payload = {
+    "schema": 1,
+    "instance": inst,
+    "slot": slot_name,
+    "fingerprint": fp,
+    "archive": archive,
+    "seed_host": seed,
+}
+if sha256_hex:
+    payload["archive_sha256"] = sha256_hex
+if size_raw.isdigit() and int(size_raw) > 0:
+    payload["archive_bytes"] = int(size_raw)
+out.parent.mkdir(parents=True, exist_ok=True)
+fd, tmp = tempfile.mkstemp(prefix=f".{out.name}.", dir=out.parent)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, out)
+except BaseException:
+    pathlib.Path(tmp).unlink(missing_ok=True)
+    raise
+PYNESTREC
+}
+
 # wip-from-slot-seed:start
 wip_resolve_from_slot_seed() {
   local record="$state_dir/slots/$from_slot/seed-host" recorded="" host resolved="" initial="$seed_host" initial_addr="${WIP_SEED_ADDR:-}"
@@ -912,6 +1202,35 @@ wip_resolve_from_slot_seed() {
   fi
   if ((explicit)) && [[ -n "$recorded" && "$recorded" != "$initial" ]]; then
     release_die "--seed $initial conflicts with --from-slot $from_slot: recorded source is on $recorded"
+  fi
+  local nest_info="" nest_rc=0
+  nest_info="$(wip_resolve_slot_nest "$from_slot")" || nest_rc=$?
+  (( nest_rc <= 1 )) || exit "$nest_rc"
+  if (( nest_rc == 0 )); then
+    IFS=$'\t' read -r wip_from_slot_nest_archive wip_from_slot_nest_fingerprint _ _ <<<"$nest_info"
+    if [[ "$role" == coordinator ]]; then
+      wip_from_slot_nest_source=1
+      [[ -z "$recorded" ]] || seed_host="$recorded"
+      wip_seed_serves=0
+      wip_target_hosts=("${wip_hosts[@]}")
+      wip_container_hosts=("${wip_hosts[@]}")
+      wip_image_host="${wip_hosts[0]:-}"
+      echo "WIP source slot $from_slot: SparkNest archive $wip_from_slot_nest_archive (no build seed lock required)"
+      return 0
+    fi
+    wip_from_slot_nest_hydrate=1
+    if ((explicit)); then
+      wip_set_seed_host "$initial"
+      if [[ -n "$initial_addr" ]]; then WIP_SEED_ADDR="$initial_addr"; fi
+      seed_explicit=1
+    elif [[ -n "$recorded" ]] && release_is_lan_seed "$recorded"; then
+      # Keep seed_explicit=0 so pool admission picks the recorded LAN seed if
+      # free, else the other LAN seed or rhea/moa fallback instead of blocking.
+      wip_set_seed_host "$recorded"
+      seed_explicit=0
+    fi
+    echo "WIP source slot $from_slot: SparkNest archive $wip_from_slot_nest_archive (hydrating onto build seed)"
+    return 0
   fi
   local -a candidates=("${release_lan_seed_hosts[@]}" "$initial" rhea moa "${wip_hosts[@]}")
   # A recorded source is authoritative; another host can contain a stale
@@ -965,10 +1284,11 @@ wip_prepare_seed_access() {
   if [[ -n "$from_slot" ]] && ((wip_spark_leg)); then
     wip_resolve_from_slot_seed
   fi
-  # Coordinator-only retry of a previously sealed expert slot: fresh local
-  # builds do not queue on an unavailable speculative LAN source.
+  # Coordinator-only retry of a previously sealed expert slot: prefer a verified
+  # SparkNest archive when available; fresh local builds do not queue on an
+  # unavailable speculative LAN source.
   if [[ "$role" == coordinator && -z "$from_slot" ]] && (("${#wip_hosts[@]}")); then
-    local probe=1 original_explicit="$seed_explicit" recorded=""
+    local probe=1 original_explicit="$seed_explicit" recorded="" nest_info=""
     if [[ -f "$state_dir/slots/$slot/seed-host" ]]; then
       recorded="$(<"$state_dir/slots/$slot/seed-host")"
       [[ "$recorded" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] ||
@@ -979,26 +1299,44 @@ wip_prepare_seed_access() {
       fi
       wip_set_seed_host "$recorded"
     fi
-    if release_is_lan_seed "$seed_host"; then
-      seed_explicit=1
-      local wait_seconds=0
-      [[ -z "$recorded" ]] || wait_seconds="${CUTEAFD_WIP_EXPORT_WAIT_S:-14400}"
-      if ! wip_build_resource_acquire "$wait_seconds"; then
-        [[ -z "$recorded" ]] || release_die "recorded Spark source seed lease unavailable"
-        probe=0
+    local nest_rc=0
+    nest_info="$(wip_resolve_slot_nest "$slot")" || nest_rc=$?
+    (( nest_rc <= 1 )) || exit "$nest_rc"
+    if (( nest_rc == 0 )); then
+      IFS=$'\t' read -r wip_nest_archive wip_nest_fingerprint wip_nest_archive_bytes wip_nest_archive_sha256 <<<"$nest_info"
+      wip_spark_leg=1
+      wip_nest_staged=1
+      wip_from_slot_nest_source=1
+      wip_seed_serves=0
+      wip_target_hosts=("${wip_hosts[@]}")
+      wip_container_hosts=("${wip_hosts[@]}")
+      wip_image_host="${wip_hosts[0]:-}"
+      echo "WIP slot $slot: reusing staged SparkNest archive $wip_nest_archive (no build seed lock required)"
+    else
+      if release_is_lan_seed "$seed_host"; then
+        seed_explicit=1
+        local wait_seconds=0
+        [[ -z "$recorded" ]] || wait_seconds="${CUTEAFD_WIP_EXPORT_WAIT_S:-14400}"
+        if ! wip_build_resource_acquire "$wait_seconds"; then
+          [[ -z "$recorded" ]] || release_die "recorded Spark source seed lease unavailable"
+          probe=0
+        fi
+      fi
+      if ((probe)); then wip_require_lan_seed_lease "$seed_host"; fi
+      if ((probe)) && timeout 30 ssh -o BatchMode=yes "$seed_host" \
+        "root=\$(docker inspect -f '{{range .Mounts}}{{if eq .Destination \"/wip\"}}{{.Source}}{{end}}{{end}}' '$spark_container') && test -n \"\$root\" && test -s \"\$root/slots/$slot/spark-expert/FINGERPRINT\""; then
+        wip_spark_leg=1
+      else
+        if [[ -n "${wip_build_resource_pid:-}" ]]; then wip_build_resource_release; fi
+        seed_explicit="$original_explicit"
       fi
     fi
-    if ((probe)); then wip_require_lan_seed_lease "$seed_host"; fi
-    if ((probe)) && timeout 30 ssh -o BatchMode=yes "$seed_host" \
-      "root=\$(docker inspect -f '{{range .Mounts}}{{if eq .Destination \"/wip\"}}{{.Source}}{{end}}{{end}}' '$spark_container') && test -n \"\$root\" && test -s \"\$root/slots/$slot/spark-expert/FINGERPRINT\""; then
-      wip_spark_leg=1
-    else
-      if [[ -n "${wip_build_resource_pid:-}" ]]; then wip_build_resource_release; fi
-      seed_explicit="$original_explicit"
-    fi
   fi
-  if ((wip_spark_leg)) && release_is_lan_seed "$seed_host" && [[ -z "${wip_build_resource_pid:-}" ]]; then
+  if ((wip_spark_leg && !wip_from_slot_nest_source)) && release_is_lan_seed "$seed_host" && [[ -z "${wip_build_resource_pid:-}" ]]; then
     wip_build_resource_acquire || release_die "no Spark build resource available"
+  fi
+  if ((wip_spark_leg && !wip_from_slot_nest_source)); then
+    wip_image_host="$seed_host"
   fi
 }
 
@@ -1122,20 +1460,21 @@ ensure_local_image() {
   fi
 }
 ensure_seed_image() (
-  wip_require_lan_seed_lease "$seed_host"
-  if [[ "$SPARK_EXPERT_DOCKER_DEV" == */* ]] || release_ssh "$seed_host" docker image inspect "$SPARK_EXPERT_DOCKER_DEV" >/dev/null 2>&1; then
-    release_ensure_dev_image "$SPARK_EXPERT_DOCKER_DEV" "$seed_host"
+  local image_host="${wip_image_host:-$seed_host}"
+  wip_require_lan_seed_lease "$image_host"
+  if [[ "$SPARK_EXPERT_DOCKER_DEV" == */* ]] || release_ssh "$image_host" docker image inspect "$SPARK_EXPERT_DOCKER_DEV" >/dev/null 2>&1; then
+    release_ensure_dev_image "$SPARK_EXPERT_DOCKER_DEV" "$image_host"
   else
     # Only these immutable toolchain inputs are needed for a fallback dev build.
     local remote_source
-    remote_source="$(release_ssh "$seed_host" "mkdir -p \"$(release_remote_cache_root)/builds/wip-dev-image\" && mktemp -d \"$(release_remote_cache_root)/builds/wip-dev-image/source.XXXXXXXX\"")"
+    remote_source="$(release_ssh "$image_host" "mkdir -p \"$(release_remote_cache_root)/builds/wip-dev-image\" && mktemp -d \"$(release_remote_cache_root)/builds/wip-dev-image/source.XXXXXXXX\"")"
     release_validate_path_setting remote_source "$remote_source"
-    trap 'wip_require_lan_seed_lease "$seed_host"; release_ssh "$seed_host" "rm -rf $remote_source" >/dev/null 2>&1 || true' EXIT
+    trap 'wip_require_lan_seed_lease "$image_host"; release_ssh "$image_host" "rm -rf $remote_source" >/dev/null 2>&1 || true' EXIT
     tar -C "$staging_dir" -cf - docker/Dockerfile.dev docker/entrypoint.sh \
       scripts/build/install-dev-cache-tools.sh scripts/build/install-nsys.sh scripts/build/dev-toolchain.py \
       scripts/build/select-dev-image.py scripts/build/assert-build-filesystem.py .dockerignore |
-      release_ssh "$seed_host" "tar -C $remote_source -xf -"
-    release_ssh "$seed_host" setsid --wait bash -s -- "$remote_source" "$SPARK_EXPERT_DOCKER_DEV" \
+      release_ssh "$image_host" "tar -C $remote_source -xf -"
+    release_ssh "$image_host" setsid --wait bash -s -- "$remote_source" "$SPARK_EXPERT_DOCKER_DEV" \
       "$(printf '%q' "$source_revision")" "${CUTEAFD_RELEASE_DEV_IMAGE_SOURCE:-registry}" "$dev_image_run_id" <<'REMOTE'
 set -euo pipefail
 source_dir="$1"
@@ -1175,8 +1514,9 @@ dev_image_logs="$(mktemp -d "$dev_image_log_root/legs.XXXXXXXX")"
 dev_image_run_id="wip-dev-$(basename "$dev_image_logs")"
 cancel_local_dev_image() { :; }
 cancel_seed_dev_image() {
-  wip_require_lan_seed_lease "$seed_host"
-  timeout 30 ssh "${release_ssh_opts[@]}" -o ConnectTimeout=5 "$seed_host" bash -s -- "$dev_image_run_id" "$(release_remote_cache_root)" <<'CANCEL'
+  local image_host="${wip_image_host:-$seed_host}"
+  wip_require_lan_seed_lease "$image_host"
+  timeout 30 ssh "${release_ssh_opts[@]}" -o ConnectTimeout=5 "$image_host" bash -s -- "$dev_image_run_id" "$(release_remote_cache_root)" <<'CANCEL'
 set -euo pipefail
 process_dir="${2:?cache root}/builds/wip-dev-image/processes"
 mkdir -p "$process_dir"
@@ -1195,13 +1535,15 @@ fi
 rm -f "$process_dir/$1.pid"
 CANCEL
 }
+wip_seed_transfer="${CUTEAFD_WIP_SEED_TRANSFER:-auto}"
+case "$wip_seed_transfer" in auto|nest|stream) ;; *) release_die "CUTEAFD_WIP_SEED_TRANSFER must be auto, nest or stream" ;; esac
 trap wip_build_resource_release EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 trap 'exit 129' HUP
 trap 'exit 131' QUIT
 wip_prepare_seed_access
-if ((wip_spark_leg)); then wip_require_lan_seed_lease "$seed_host"; fi
+if ((wip_spark_leg && !wip_from_slot_nest_source)); then wip_require_lan_seed_lease "$seed_host"; fi
 release_configure_ssh_transport
 # The seed's transport. A seed on the RoCE fabric streams directly (rdmasync,
 # rdmapipe). A seed without RDMA (a 10 GbE LAN-only build seed) moves bulk
@@ -1213,9 +1555,7 @@ release_configure_ssh_transport
 # wip_slot_transfer_mode).
 wip_seed_rdma=1
 wip_seed_addr=""
-wip_seed_transfer="${CUTEAFD_WIP_SEED_TRANSFER:-auto}"
-case "$wip_seed_transfer" in auto|nest|stream) ;; *) release_die "CUTEAFD_WIP_SEED_TRANSFER must be auto, nest or stream" ;; esac
-if ((wip_spark_leg)) && ! release_host_has_rdma "$seed_host"; then
+if ((wip_spark_leg && !wip_from_slot_nest_source)) && ! release_host_has_rdma "$seed_host"; then
   wip_seed_rdma=0
   wip_seed_addr="${WIP_SEED_ADDR:-}"
   if [[ -z "$wip_seed_addr" ]]; then
@@ -1243,19 +1583,20 @@ wip_pin_dev_images() {
   COORDINATOR_DOCKER_DEV="$(docker image inspect -f '{{.Id}}' "$COORDINATOR_DOCKER_DEV")"
   [[ "$COORDINATOR_DOCKER_DEV" =~ ^sha256:[0-9a-f]{64}$ ]] || release_die 'invalid coordinator development image ID'
   ((wip_spark_leg)) || return 0
-  wip_require_lan_seed_lease "$seed_host"
+  local image_host="${wip_image_host:-$seed_host}"
+  wip_require_lan_seed_lease "$image_host"
   local image_id
   wip_spark_image_ref="$SPARK_EXPERT_DOCKER_DEV"
-  image_id="$(ssh -o BatchMode=yes "$seed_host" "docker image inspect -f '{{.Id}}' '$SPARK_EXPERT_DOCKER_DEV'")"
+  image_id="$(ssh -o BatchMode=yes "$image_host" "docker image inspect -f '{{.Id}}' '$SPARK_EXPERT_DOCKER_DEV'")"
   [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]] || release_die 'invalid Spark development image ID'
-  wip_spark_image_layers="$(spark_image_layers "$seed_host" "$image_id")"
+  wip_spark_image_layers="$(spark_image_layers "$image_host" "$image_id")"
   [[ -n "$wip_spark_image_layers" ]] || release_die 'missing Spark development image layers'
   # docker save by ID loses tags; use a content-addressed transport tag, then
   # resolve a local immutable ID on each receiver (image stores can differ).
   SPARK_EXPERT_DOCKER_DEV="cuteafd-spark-expert-dev:pinned-${image_id#sha256:}-$BASHPID"
   wip_transport_image="$SPARK_EXPERT_DOCKER_DEV"
-  wip_transport_hosts=("$seed_host" "${wip_target_hosts[@]}")
-  ssh -o BatchMode=yes "$seed_host" docker tag "$image_id" "$SPARK_EXPERT_DOCKER_DEV"
+  wip_transport_hosts=("${wip_container_hosts[@]}")
+  ssh -o BatchMode=yes "$image_host" docker tag "$image_id" "$SPARK_EXPERT_DOCKER_DEV"
 }
 
 declare -A wip_spark_image_ids=()
@@ -1295,13 +1636,15 @@ spark_image_layers() {
 }
 
 distribute_spark_dev_image() {
-  wip_require_lan_seed_lease "$seed_host"
+  local image_host="${wip_image_host:-$seed_host}"
+  wip_require_lan_seed_lease "$image_host"
   local seed_id
-  seed_id="$(spark_image_layers "$seed_host" "$SPARK_EXPERT_DOCKER_DEV")"
-  [[ -n "$seed_id" ]] || release_die "$seed_host has no $SPARK_EXPERT_DOCKER_DEV"
+  seed_id="$(spark_image_layers "$image_host" "$SPARK_EXPERT_DOCKER_DEV")"
+  [[ -n "$seed_id" ]] || release_die "$image_host has no $SPARK_EXPERT_DOCKER_DEV"
   local -a targets=()
   local host remote_id
-  for host in "${wip_target_hosts[@]}"; do
+  for host in "${wip_container_hosts[@]}"; do
+    [[ "$host" != "$image_host" ]] || continue
     remote_id="$(ssh -o BatchMode=yes "$host" "docker image inspect -f '{{.Id}}' '$wip_spark_image_ref' 2>/dev/null || true")"
     if [[ -n "$remote_id" && "$(spark_image_layers "$host" "$remote_id")" == "$seed_id" ]]; then
       ssh -o BatchMode=yes "$host" docker tag "$remote_id" "$SPARK_EXPERT_DOCKER_DEV"
@@ -1310,13 +1653,13 @@ distribute_spark_dev_image() {
     fi
   done
   ((${#targets[@]})) || return 0
-  local source="$seed_host"
-  if [[ "$wip_seed_rdma" == 0 ]]; then
+  local source="$image_host"
+  if [[ "$image_host" == "$seed_host" && "$wip_seed_rdma" == 0 ]]; then
     # One compressed crossing of the seed's 10 GbE link, then fan out on RoCE.
-    echo "== distributing Spark development image from $seed_host to ${targets[0]} =="
+    echo "== distributing Spark development image from $image_host to ${targets[0]} =="
     (
       set -o pipefail
-      stream_between_hosts "$seed_host" "docker image save '$SPARK_EXPERT_DOCKER_DEV'" "${targets[0]}" 'docker image load'
+      stream_between_hosts "$image_host" "docker image save '$SPARK_EXPERT_DOCKER_DEV'" "${targets[0]}" 'docker image load'
     ) || release_die "Spark development image distribution to ${targets[0]} failed"
     source="${targets[0]}"
     targets=("${targets[@]:1}")
@@ -1477,7 +1820,8 @@ preflight_existing_container_images() {
       release_die "$coordinator_container is not bound to the configured physical GPU; rerun ./wip.sh --recreate"
   fi
   ((wip_spark_leg)) || return 0
-  expected="$(spark_image_layers "$seed_host" "$SPARK_EXPERT_DOCKER_DEV")"
+  local image_host="${wip_image_host:-$seed_host}"
+  expected="$(spark_image_layers "$image_host" "$SPARK_EXPERT_DOCKER_DEV")"
   for host in "${wip_container_hosts[@]}"; do
     actual="$(ssh -o BatchMode=yes "$host" "id=\$(docker inspect -f '{{.Image}}' '$spark_container' 2>/dev/null) && docker image inspect -f '{{json .RootFS.Layers}}' \"\$id\" 2>/dev/null || true")"
     [[ -z "$actual" || "$actual" == "$expected" ]] ||
@@ -1805,7 +2149,7 @@ if [[ "$source_revision" != *dirty* && "$source_revision" != unknown && -z "$fro
   if [[ -n "$wip_pmul_digest" ]]; then
     wip_coordinator_key="$(printf '%s %s\n' "$wip_coordinator_key" "$wip_pmul_digest" | sha256sum | awk '{print $1}')"
   fi
-  if ((wip_spark_leg)); then
+  if ((wip_spark_leg && !wip_from_slot_nest_source)); then
     wip_expert_key="$(printf '%s spark-expert %s\n' "$wip_build_key" \
       "${wip_spark_image_ids[$seed_host]}" | sha256sum | awk '{print $1}')"
   fi
@@ -1940,12 +2284,172 @@ wip_clone_role() {
     wip_clone_created_remote_roots+=("$root")
   fi
 }
+
+# Re-seal $from_slot's verified SparkNest archive under $slot locally on this
+# host (raptor) and stage it atomically onto SparkNest without contacting or
+# locking the original build host.
+wip_clone_expert_via_nest() {
+  local work="$state_dir/incoming/nest-clone.$slot.$wip_generation.$$"
+  local dir new_fp new_archive stage_out bytes digest
+  dir="$(wip_nest_slot_dir "$slot")"
+  rm -rf "$work"
+  mkdir -p "$work"
+  if ! (
+    set -euo pipefail
+    zstd -d -q <"$wip_from_slot_nest_archive" | tar -C "$work" -xf -
+  ); then
+    chmod -R u+w "$work" 2>/dev/null || true
+    rm -rf "$work"
+    release_die "could not extract source SparkNest archive $wip_from_slot_nest_archive for clone $slot"
+  fi
+  new_fp="$(python3 - "$work" "$from_slot" "$slot" "$wip_from_slot_nest_fingerprint" <<'PYCLONE'
+import hashlib, json, pathlib, sys
+work = pathlib.Path(sys.argv[1])
+from_slot, target_slot, expected_fp = sys.argv[2:5]
+raw = (work / "META.json").read_bytes()
+actual_fp = (work / "FINGERPRINT").read_text(encoding="utf-8").strip()
+if hashlib.sha256(raw).hexdigest() != actual_fp or actual_fp != expected_fp:
+    raise SystemExit("source SparkNest archive META seal mismatch during clone")
+meta = json.loads(raw)
+if meta.get("role") != "spark-expert" or meta.get("slot") != from_slot:
+    raise SystemExit("source SparkNest archive role/slot mismatch during clone")
+cfg = work / "workspace/cuteafd.config"
+if not cfg.is_file() or cfg.stat().st_size <= 0:
+    raise SystemExit("source SparkNest archive missing workspace/cuteafd.config")
+meta.update(cloned_from=meta.get("cloned_from") or meta["slot"], slot=target_slot)
+meta_bytes = (json.dumps(meta, indent=2, sort_keys=True) + "\n").encode("utf-8")
+new_fp = hashlib.sha256(meta_bytes).hexdigest()
+(work / "META.json").write_bytes(meta_bytes)
+(work / "FINGERPRINT").write_text(new_fp + "\n", encoding="utf-8")
+print(new_fp)
+PYCLONE
+  )" || { chmod -R u+w "$work" 2>/dev/null || true; rm -rf "$work"; release_die "failed to re-seal SparkNest clone $from_slot -> $slot"; }
+  new_archive="$dir/$new_fp.tar.zst"
+  stage_out="$(
+    bash -s -- "$work" "$dir" "$new_archive" <<<"$wip_nest_settle_script"'
+set -euo pipefail
+work="$1"; dir="$2"; archive="$3"
+mkdir -p "$dir"
+partial=""
+created_unsealed=""
+cleanup_local_stage() {
+  local rc=$?
+  [[ -z "$partial" ]] || rm -f "$partial" 2>/dev/null || true
+  if (( rc != 0 )) && [[ -n "$created_unsealed" ]]; then
+    nest rm "$created_unsealed" >/dev/null 2>&1 || rm -f "$created_unsealed" 2>/dev/null || true
+  fi
+}
+trap cleanup_local_stage EXIT
+need_write=1
+if [[ -f "$archive" ]]; then
+  if nest ls --json "$archive" 2>/dev/null | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+entries = d.get(\"entries\") or []
+e = entries[0] if len(entries) == 1 else {}
+sys.exit(0 if e.get(\"kind\") == \"regular\" and e.get(\"sealed\") is True and e.get(\"writing_on\") is None and (e.get(\"size\") or 0) > 0 and bool(e.get(\"hosts\")) else 1)
+"; then
+    need_write=0
+  else
+    nest rm "$archive" >/dev/null 2>&1 || rm -f "$archive" 2>/dev/null || true
+  fi
+fi
+if (( need_write )); then
+  partial="$dir/.$(basename "$archive").partial-$$"
+  tar -C "$work" -cf - . | zstd -T0 -1 -q >"$partial"
+  mv -T "$partial" "$archive"
+  partial=""
+  created_unsealed="$archive"
+  nest_settle "$archive"
+  nest seal "$archive" >/dev/null
+  created_unsealed=""
+fi
+for old in "$dir"/*.tar.zst; do
+  [[ -e "$old" && "$old" != "$archive" ]] || continue
+  nest rm "$old" >/dev/null 2>&1 || true
+done
+rm -f "$dir"/.*.partial-* 2>/dev/null || true
+bytes="$(stat -c %s "$archive")"
+digest="$(sha256sum "$archive")"
+digest="${digest%% *}"
+printf "%s\t%s\t%s\n" "$bytes" "$digest" "$need_write"
+'
+  )" || { chmod -R u+w "$work" 2>/dev/null || true; rm -rf "$work"; release_die "could not stage cloned SparkNest archive $new_archive"; }
+  chmod -R u+w "$work" 2>/dev/null || true
+  rm -rf "$work"
+  local wrote_new=""
+  IFS=$'\t' read -r bytes digest wrote_new <<<"$stage_out"
+  [[ "$bytes" =~ ^[1-9][0-9]*$ && "$digest" =~ ^[0-9a-f]{64}$ ]] ||
+    release_die "invalid SparkNest clone staging metadata for $new_archive"
+  wip_nest_staged=1
+  wip_nest_archive="$new_archive"
+  wip_nest_fingerprint="$new_fp"
+  wip_nest_archive_bytes="$bytes"
+  wip_nest_archive_sha256="$digest"
+  [[ "$wrote_new" != 1 ]] || wip_clone_created_nest_archive="$new_archive"
+  echo "WIP slot cloned via SparkNest: $from_slot -> $slot ($new_archive, $bytes bytes)"
+}
+
+# Hydrate a verified SparkNest base slot onto a freshly granted build host
+# before rebuilding its expert half (--from-slot with --role expert|both).
+wip_hydrate_expert_clone_from_nest() {
+  local host="$1" root incoming
+  wip_require_lan_seed_lease "$host"
+  root="$(wip_spark_mount "$host")"
+  incoming="$root/incoming/$slot.spark-expert.$wip_generation.hydrate"
+  ssh -o BatchMode=yes "$host" "test ! -e '$root/slots/$slot/spark-expert' && test ! -L '$root/slots/$slot/spark-expert'" ||
+    release_die "destination slot already exists on $host: $root/slots/$slot/spark-expert"
+  if wip_host_has_nest "$host"; then
+    timeout --kill-after=10 1800 nest replicate --hosts "$host" --wait "$wip_from_slot_nest_archive" >/dev/null ||
+      release_die "sparknest could not replicate $wip_from_slot_nest_archive to $host"
+    ssh -o BatchMode=yes "$host" "set -euo pipefail; rm -rf '$incoming'; mkdir -p '$incoming'; zstd -d -q <'$wip_from_slot_nest_archive' | tar -C '$incoming' -xf -" ||
+      { ssh -o BatchMode=yes "$host" "rm -rf '$incoming'" 2>/dev/null || true; release_die "failed to extract $wip_from_slot_nest_archive on $host"; }
+  else
+    zstd -d -q <"$wip_from_slot_nest_archive" |
+      ssh -o BatchMode=yes "$host" "set -euo pipefail; rm -rf '$incoming'; mkdir -p '$incoming'; tar -C '$incoming' -xf -" ||
+      { ssh -o BatchMode=yes "$host" "rm -rf '$incoming'" 2>/dev/null || true; release_die "failed to stream $wip_from_slot_nest_archive to $host"; }
+  fi
+  if ! ssh -o BatchMode=yes "$host" python3 - "$incoming" "$from_slot" "$slot" "$wip_from_slot_nest_fingerprint" <<'PYHYDRATE'
+import hashlib, json, pathlib, sys
+incoming = pathlib.Path(sys.argv[1])
+from_slot, target_slot, expected_fp = sys.argv[2:5]
+raw = (incoming / "META.json").read_bytes()
+actual_fp = (incoming / "FINGERPRINT").read_text(encoding="utf-8").strip()
+if hashlib.sha256(raw).hexdigest() != actual_fp or actual_fp != expected_fp:
+    raise SystemExit("hydrated SparkNest META seal mismatch")
+meta = json.loads(raw)
+if meta.get("role") != "spark-expert" or meta.get("slot") != from_slot:
+    raise SystemExit("hydrated SparkNest role/slot mismatch")
+meta.update(cloned_from=meta.get("cloned_from") or meta["slot"], slot=target_slot)
+meta_bytes = (json.dumps(meta, indent=2, sort_keys=True) + "\n").encode("utf-8")
+(incoming / "META.json").write_bytes(meta_bytes)
+(incoming / "FINGERPRINT").write_text(hashlib.sha256(meta_bytes).hexdigest() + "\n", encoding="utf-8")
+PYHYDRATE
+  then
+    ssh -o BatchMode=yes "$host" "rm -rf '$incoming'" 2>/dev/null || true
+    release_die "failed to verify and re-seal hydrated Spark slot on $host"
+  fi
+  wip_publish_expert "$host" "$root" "$incoming" ||
+    release_die "failed to publish hydrated Spark slot on $host"
+  wip_clone_created_remote_hosts+=("$host")
+  wip_clone_created_remote_roots+=("$root")
+  echo "WIP slot hydrated from SparkNest onto $host: $from_slot -> $slot"
+}
+
 if [[ -n "$from_slot" ]]; then
   echo "== cloning WIP slot $from_slot -> $slot =="
   [[ ! -e "$state_dir/slots/$slot" && ! -L "$state_dir/slots/$slot" ]] || release_die "destination already exists: $state_dir/slots/$slot"
   wip_clone_created_slot=1
   wip_clone_role '' coordinator
-  if ((wip_spark_leg)); then wip_clone_role "$seed_host" spark-expert; fi
+  if ((wip_spark_leg)); then
+    if ((wip_from_slot_nest_source)); then
+      wip_clone_expert_via_nest
+    elif ((wip_from_slot_nest_hydrate)); then
+      wip_hydrate_expert_clone_from_nest "$seed_host"
+    else
+      wip_clone_role "$seed_host" spark-expert
+    fi
+  fi
 fi
 
 # Reuse needs each role's slot on the host that builds it: raptor and the seed.
@@ -1954,7 +2458,7 @@ wip_reused_expert=0
 if [[ -n "$wip_build_key" && "$wip_reuse_mode" == on ]]; then
   reuse_started=$SECONDS
   seed_wip_root=""
-  ((wip_spark_leg == 0)) ||
+  ((wip_spark_leg == 0 || wip_from_slot_nest_source == 1)) ||
     seed_wip_root="$(ssh -o BatchMode=yes "$seed_host" "docker inspect -f '{{range .Mounts}}{{if eq .Destination \"/wip\"}}{{.Source}}{{end}}{{end}}' '$spark_container'")"
   if [[ "$role" != expert ]] && wip_reuse_role coordinator "" "$(realpath "$state_dir")" "$wip_coordinator_key"; then
     wip_reused_coordinator=1
@@ -2050,19 +2554,6 @@ fi
 # survive (CUTEAFD_WIP_NEST_NATIVE=off skips the tier). Entries are re-verified
 # against NATIVE_SHA256SUMS before reuse.
 # native_store_nest HOST ARCH ROOT OUTPUT import|publish
-wip_nest_settle_script='
-nest_settle() {
-  # A file written through the mount commits shortly after close; seal and
-  # replicate need the committed object.
-  local i
-  for ((i = 0; i < 600; i++)); do
-    [[ "$(nest where --json "$1" | python3 -c "import json,sys; print(json.load(sys.stdin)[\"writing\"])")" == 0 ]] && return 0
-    sleep 0.5
-  done
-  echo "sparknest never committed $1" >&2
-  return 1
-}
-'
 native_store_nest() {
   local host="$1" arch="$2" root="$3" output="$4" direction="$5"
   [[ "${CUTEAFD_WIP_NEST_NATIVE:-on}" == on ]] || return 0
@@ -2136,11 +2627,53 @@ wip_exec() {
   wip_pipe -- "$docker_cli" "$verb" -i "$@"
 }
 
-# Read one sealed bind-mounted artifact. LAN reads after the expert lease
-# require a fresh exact seed lease, including the mount inspection itself.
+# Read one sealed bind-mounted artifact. When the Spark half was staged onto
+# SparkNest, read directly from the verified local archive without contacting or
+# locking the build host. Otherwise, LAN reads after the expert lease require a
+# fresh exact seed lease, including the mount inspection itself.
 # The child writes the artifact directly; resource logs cannot pollute bytes.
 wip_read_seed_artifact() {
   local rel="$1" dest="$2" command
+  if (( ${wip_nest_staged:-0} == 1 )) && [[ -n "${wip_nest_archive:-}" && -f "$wip_nest_archive" && "$rel" == "slots/$slot/spark-expert/"* ]]; then
+    local member="${rel#slots/$slot/spark-expert/}"
+    python3 - "$wip_nest_archive" "$member" "$dest" <<'PYREAD'
+import pathlib, subprocess, sys, tarfile
+archive, member, dest = sys.argv[1:4]
+target = member.lstrip("./")
+proc = subprocess.Popen(["zstd", "-d", "-q", "-c", archive], stdout=subprocess.PIPE)
+found = False
+try:
+    assert proc.stdout is not None
+    with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+        for info in tf:
+            name = info.name.lstrip("./")
+            if name == target:
+                if not info.isfile():
+                    raise SystemExit(f"non-regular archive member: {info.name}")
+                fh = tf.extractfile(info)
+                if fh is None:
+                    raise SystemExit(f"unreadable archive member: {info.name}")
+                data = fh.read()
+                if not data:
+                    raise SystemExit(f"empty archive member: {info.name}")
+                pathlib.Path(dest).write_bytes(data)
+                found = True
+                break
+finally:
+    if proc.stdout is not None:
+        proc.stdout.close()
+    if found:
+        proc.terminate()
+        proc.wait()
+    else:
+        rc = proc.wait()
+        if rc != 0:
+            raise SystemExit(f"zstd failed ({rc}) reading {archive}")
+if not found:
+    raise SystemExit(f"missing archive member {target} in {archive}")
+PYREAD
+    return $?
+  fi
   command="root=\$(docker inspect -f '{{range .Mounts}}{{if eq .Destination \"/wip\"}}{{.Source}}{{end}}{{end}}' '$spark_container') && test -n \"\$root\" && test -s \"\$root/$rel\" && cat \"\$root/$rel\""
   if release_is_lan_seed "$seed_host"; then
     local -a args=(--locks "$(wip_seed_lock "$seed_host")"
@@ -2421,7 +2954,11 @@ build_expert() (
 
 # Role builders end here.
 wip_retain_counterpart() {
-  # Ensure the counterpart remains available on the exact selected source seed.
+  # Ensure the counterpart remains available on the exact selected source seed,
+  # unless the counterpart was already cloned and staged via SparkNest.
+  if (( ${wip_from_slot_nest_source:-0} == 1 && ${wip_nest_staged:-0} == 1 )); then
+    return 0
+  fi
   if [[ -n "$from_slot" && "$role" == coordinator ]] && ((wip_spark_leg)); then
     if ! ssh -o BatchMode=yes "$seed_host" docker exec "$spark_container" test -d "/wip/slots/$slot/spark-expert"; then
       wip_clone_role "$seed_host" spark-expert
@@ -2495,11 +3032,6 @@ distribute_expert_slot_from() {
   local failed=0 pid
   for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
   ((failed == 0)) || release_die "Spark WIP slot distribution from $src failed"
-}
-
-# The instance's sparknest build area; wip-cards --cleanup removes it with the instance.
-wip_nest_slot_dir() {
-  printf '/mnt/sparknest/build-cache/wip/%s/%s\n' "${WIP_INSTANCE:-_default}" "$slot"
 }
 
 # distribute_expert_slot_nest FINGERPRINT HOST...
@@ -2604,15 +3136,32 @@ fi
 }
 
 # wip_distribute_locks: serving locks of the distribution targets (sparks for
-# the four fabric ranks, rhea and moa their own), plus the LAN build seed if
-# used; even seed reads must not cross another job's exclusive lease.
+# the four fabric ranks, rhea and moa their own), plus the LAN build seed ONLY
+# when the Spark half is not staged on SparkNest; even seed reads must not cross
+# another job's exclusive lease.
 wip_distribute_locks() {
   local host
-  local -a locks=()
-  for host in "${wip_target_hosts[@]}"; do locks+=("$(wip_seed_lock "$host")"); done
-  if release_is_lan_seed "$seed_host"; then locks+=("$(wip_seed_lock "$seed_host")"); fi
+  local -a locks=() targets=()
+  mapfile -t targets < <(wip_distribute_target_hosts)
+  for host in "${targets[@]}"; do
+    [[ -n "$host" ]] || continue
+    locks+=("$(wip_seed_lock "$host")")
+  done
+  if (( ${wip_nest_staged:-0} == 0 )) && release_is_lan_seed "$seed_host"; then
+    locks+=("$(wip_seed_lock "$seed_host")")
+  fi
   ((${#locks[@]})) || return 0
   printf '%s\n' "${locks[@]}" | sort -u | paste -sd, -
+}
+
+wip_distribute_target_hosts() {
+  if (( ${wip_from_slot_nest_source:-0} == 1 )); then
+    ((${#wip_hosts[@]})) || return 0
+    printf '%s\n' "${wip_hosts[@]}"
+  else
+    ((${#wip_target_hosts[@]})) || return 0
+    printf '%s\n' "${wip_target_hosts[@]}"
+  fi
 }
 
 # wip_distribute_bound BYTES: the enforced hold bound (seconds) for distributing a
@@ -2651,6 +3200,289 @@ wip_write_distribute_job() (
     done
     printf '%s\n' "$command"
   } >"$file"
+)
+
+# Stage the sealed Spark expert half onto SparkNest BEFORE releasing the build
+# host lease, replicating onto this host (raptor, on the RoCE fabric) when
+# available so distribution reads from SparkNest and locks only serving Sparks.
+wip_stage_expert_to_nest() {
+  ((wip_spark_leg)) || return 0
+  (( ${wip_nest_staged:-0} == 0 )) || return 0
+  local transfer_mode="${wip_seed_transfer:-${CUTEAFD_WIP_SEED_TRANSFER:-auto}}"
+  if [[ "$transfer_mode" == stream ]]; then
+    return 0
+  fi
+  wip_require_lan_seed_lease "$seed_host"
+  if ! wip_host_has_nest "$seed_host"; then
+    if [[ "$transfer_mode" == nest ]]; then
+      release_die "$seed_host: CUTEAFD_WIP_SEED_TRANSFER=nest requires /mnt/sparknest and nest on $seed_host"
+    fi
+    return 0
+  fi
+  if ! ssh -o BatchMode=yes "$seed_host" \
+    "docker exec '$spark_container' test -s '/wip/slots/$slot/spark-expert/FINGERPRINT'" 2>/dev/null; then
+    return 0
+  fi
+  if declare -F wip_check_expert_readiness >/dev/null 2>&1; then
+    wip_check_expert_readiness
+  fi
+  local seed_fingerprint dir archive started=$SECONDS meta_out bytes digest
+  seed_fingerprint="$(ssh -o BatchMode=yes "$seed_host" "docker exec '$spark_container' cat '/wip/slots/$slot/spark-expert/FINGERPRINT'")"
+  [[ "$seed_fingerprint" =~ ^[0-9a-f]{64}$ ]] ||
+    release_die "$seed_host: invalid Spark WIP slot fingerprint for $slot: $seed_fingerprint"
+  dir="$(wip_nest_slot_dir "$slot")"
+  archive="$dir/$seed_fingerprint.tar.zst"
+  meta_out="$(
+    timeout --kill-after=10 1800 ssh -o BatchMode=yes "$seed_host" \
+      bash -s -- "$dir" "$archive" "$spark_container" "$slot" "$seed_fingerprint" \
+      <<<"$wip_nest_settle_script"'
+set -euo pipefail
+dir="$1"; archive="$2"; container="$3"; slot="$4"; expected_fp="$5"
+mkdir -p "$dir"
+partial=""
+created_unsealed=""
+cleanup_stage() {
+  local rc=$?
+  [[ -z "$partial" ]] || rm -f "$partial" 2>/dev/null || true
+  if (( rc != 0 )) && [[ -n "$created_unsealed" ]]; then
+    nest rm "$created_unsealed" >/dev/null 2>&1 || rm -f "$created_unsealed" 2>/dev/null || true
+  fi
+}
+trap cleanup_stage EXIT
+fp_actual="$(docker exec "$container" sha256sum "/wip/slots/$slot/spark-expert/META.json")"
+fp_actual="${fp_actual%% *}"
+[[ "$fp_actual" == "$expected_fp" ]] || { echo "META.json seal mismatch before SparkNest staging" >&2; exit 1; }
+docker exec "$container" test -s "/wip/slots/$slot/spark-expert/workspace/cuteafd.config" || {
+  echo "missing or empty workspace/cuteafd.config before SparkNest staging" >&2
+  exit 1
+}
+need_write=1
+if [[ -f "$archive" ]]; then
+  if nest ls --json "$archive" 2>/dev/null | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+entries = d.get(\"entries\") or []
+e = entries[0] if len(entries) == 1 else {}
+sys.exit(0 if e.get(\"kind\") == \"regular\" and e.get(\"sealed\") is True and e.get(\"writing_on\") is None and (e.get(\"size\") or 0) > 0 and bool(e.get(\"hosts\")) else 1)
+"; then
+    need_write=0
+  else
+    nest rm "$archive" >/dev/null 2>&1 || rm -f "$archive" 2>/dev/null || true
+  fi
+fi
+if (( need_write )); then
+  partial="$dir/.$(basename "$archive").partial-$$"
+  docker exec "$container" tar -C "/wip/slots/$slot/spark-expert" -cf - . | zstd -T0 -1 -q >"$partial"
+  mv -T "$partial" "$archive"
+  partial=""
+  created_unsealed="$archive"
+  nest_settle "$archive"
+  nest seal "$archive" >/dev/null
+  created_unsealed=""
+fi
+for old in "$dir"/*.tar.zst; do
+  [[ -e "$old" && "$old" != "$archive" ]] || continue
+  nest rm "$old" >/dev/null 2>&1 || true
+done
+rm -f "$dir"/.*.partial-* 2>/dev/null || true
+bytes="$(stat -c %s "$archive")"
+digest="$(sha256sum "$archive")"
+digest="${digest%% *}"
+printf "%s\t%s\n" "$bytes" "$digest"
+'
+  )" || release_die "could not stage Spark WIP slot $slot to SparkNest from $seed_host"
+  IFS=$'\t' read -r bytes digest <<<"$meta_out"
+  [[ "$bytes" =~ ^[1-9][0-9]*$ && "$digest" =~ ^[0-9a-f]{64}$ ]] ||
+    release_die "SparkNest staging returned invalid metadata for $archive: $meta_out"
+  local local_host local_note="" where_json="" where_check=""
+  local_host="$(hostname -s)"
+  if wip_host_has_nest ""; then
+    where_json="$(nest where --json "$archive" 2>/dev/null || true)"
+  else
+    where_json="$(ssh -o BatchMode=yes "$seed_host" "nest where --json '$archive'" 2>/dev/null || true)"
+  fi
+  if [[ -n "$where_json" ]]; then
+    where_check="$(python3 -c '
+import json, sys
+local_host = sys.argv[1]
+targets = sys.argv[2:]
+data = json.load(sys.stdin)
+if data.get("writing", 0) != 0:
+    raise SystemExit("archive still writing")
+hosts = data.get("hosts")
+if isinstance(hosts, list) and hosts:
+    by_name = {h.get("host"): bool(h.get("ready")) for h in hosts if isinstance(h, dict) and h.get("host")}
+    missing_targets = [t for t in targets if t not in by_name]
+    need_local = local_host in by_name and not by_name[local_host]
+    print(f"{int(need_local)}\t{chr(44).join(missing_targets)}")
+else:
+    print("0\t")
+' "$local_host" ${wip_target_hosts[@]+"${wip_target_hosts[@]}"} <<<"$where_json")" ||
+      release_die "SparkNest archive $archive did not settle cleanly"
+    local need_local="" missing_targets=""
+    IFS=$'\t' read -r need_local missing_targets <<<"$where_check"
+    if [[ "$need_local" == 1 ]]; then
+      if wip_host_has_nest ""; then
+        timeout --kill-after=10 1800 nest replicate --hosts "$local_host" --wait "$archive" >/dev/null ||
+          release_die "sparknest could not replicate staged Spark WIP slot $archive to $local_host"
+      else
+        timeout --kill-after=10 1800 ssh -o BatchMode=yes "$seed_host" "nest replicate --hosts '$local_host' --wait '$archive' >/dev/null" ||
+          release_die "sparknest could not replicate staged Spark WIP slot $archive to $local_host"
+      fi
+      local_note=", replicated to $local_host"
+    fi
+    if [[ -n "$missing_targets" ]]; then
+      if [[ "$transfer_mode" == nest ]]; then
+        release_die "CUTEAFD_WIP_SEED_TRANSFER=nest requested, but Spark target(s) $missing_targets are not in SparkNest"
+      fi
+      echo "WIP phase expert nest-stage: $((SECONDS - started))s ($archive, $bytes bytes$local_note; targets $missing_targets outside SparkNest, keeping direct distribution)"
+      return 0
+    fi
+  fi
+  wip_nest_staged=1
+  wip_nest_archive="$archive"
+  wip_nest_fingerprint="$seed_fingerprint"
+  wip_nest_archive_bytes="$bytes"
+  wip_nest_archive_sha256="$digest"
+  echo "WIP phase expert nest-stage: $((SECONDS - started))s ($archive, $bytes bytes$local_note)"
+}
+
+# Distribute a SparkNest-staged sealed slot to serving Sparks without touching
+# or locking the build host.
+distribute_expert_slot_from_nest() {
+  local -a all_targets=() targets=()
+  mapfile -t all_targets < <(wip_distribute_target_hosts)
+  ((${#all_targets[@]})) || { echo "Spark WIP slot $slot has no remote distribution targets"; return 0; }
+  [[ -n "${wip_nest_archive:-}" && "${wip_nest_fingerprint:-}" =~ ^[0-9a-f]{64}$ ]] ||
+    release_die "SparkNest staged archive metadata is incomplete for slot $slot"
+  local host
+  for host in "${all_targets[@]}"; do
+    [[ "$(ssh -o BatchMode=yes "$host" "docker exec '$spark_container' cat '/wip/slots/$slot/spark-expert/FINGERPRINT' 2>/dev/null" || true)" == "$wip_nest_fingerprint" ]] ||
+      targets+=("$host")
+  done
+  ((${#targets[@]})) || { echo "Spark WIP slot $slot is already on every target host"; return 0; }
+  local started=$SECONDS archive="$wip_nest_archive" expected="$wip_nest_fingerprint"
+  local nest_ctl_host=""
+  if ! wip_host_has_nest ""; then
+    nest_ctl_host="${targets[0]}"
+  fi
+  echo "== distributing Spark WIP slot $slot from SparkNest ($archive) to ${targets[*]} =="
+  local ls_json
+  if [[ -z "$nest_ctl_host" ]]; then
+    ls_json="$(nest ls --json "$archive")" || release_die "SparkNest archive missing or unreadable: $archive"
+  else
+    ls_json="$(ssh -o BatchMode=yes "$nest_ctl_host" "nest ls --json '$archive'")" ||
+      release_die "SparkNest archive missing or unreadable on $nest_ctl_host: $archive"
+  fi
+  python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+entries = d.get("entries") or []
+if len(entries) != 1 or entries[0].get("kind") != "regular" or entries[0].get("sealed") is not True or entries[0].get("writing_on") is not None or not entries[0].get("hosts"):
+    raise SystemExit("archive is not settled and sealed on SparkNest")
+' <<<"$ls_json" || release_die "SparkNest archive failed seal check before distribution: $archive"
+  local rep_started=$SECONDS
+  if [[ -z "$nest_ctl_host" ]]; then
+    timeout --kill-after=10 1800 nest replicate --hosts "${targets[0]}" --wait "$archive" >/dev/null ||
+      release_die "sparknest could not replicate $archive to ${targets[0]}"
+  else
+    timeout --kill-after=10 1800 ssh -o BatchMode=yes "$nest_ctl_host" "nest replicate --hosts '${targets[0]}' --wait '$archive' >/dev/null" ||
+      release_die "sparknest could not replicate $archive to ${targets[0]}"
+  fi
+  echo "WIP phase expert nest-first-copy: $((SECONDS - rep_started))s (${targets[0]})"
+  if ((${#targets[@]} > 1)); then
+    rep_started=$SECONDS
+    local rest
+    rest="$(IFS=,; echo "${targets[*]:1}")"
+    if [[ -z "$nest_ctl_host" ]]; then
+      timeout --kill-after=10 1800 nest replicate --hosts "$rest" --wait "$archive" >/dev/null ||
+        release_die "sparknest could not replicate $archive to $rest"
+    else
+      timeout --kill-after=10 1800 ssh -o BatchMode=yes "$nest_ctl_host" "nest replicate --hosts '$rest' --wait '$archive' >/dev/null" ||
+        release_die "sparknest could not replicate $archive to $rest"
+    fi
+    echo "WIP phase expert nest-fanout: $((SECONDS - rep_started))s ($rest)"
+  fi
+  local extract_started=$SECONDS
+  local -a pids=()
+  for host in "${targets[@]}"; do
+    (
+      set -o pipefail
+      local root incoming
+      root="$(wip_spark_mount "$host")"
+      incoming="$root/incoming/$slot.spark-expert.$wip_generation"
+      if ! ssh -o BatchMode=yes "$host" bash -s -- "$incoming" "$archive" "$expected" <<'EXTRACT'
+set -euo pipefail
+incoming="$1"; archive="$2"; expected="$3"
+trap 'rm -rf "$incoming"' ERR
+rm -rf "$incoming"
+mkdir -p "$incoming"
+zstd -d -q <"$archive" | tar -C "$incoming" -xf -
+actual_fp="$(<"$incoming/FINGERPRINT")"
+meta_fp="$(sha256sum "$incoming/META.json")"
+meta_fp="${meta_fp%% *}"
+[[ "$actual_fp" == "$expected" && "$meta_fp" == "$expected" ]] || {
+  echo "$(hostname): extracted SparkNest archive fingerprint mismatch (got fp=$actual_fp meta=$meta_fp, want $expected)" >&2
+  rm -rf "$incoming"
+  exit 1
+}
+test -s "$incoming/workspace/cuteafd.config" || {
+  echo "$(hostname): extracted SparkNest archive missing workspace/cuteafd.config" >&2
+  rm -rf "$incoming"
+  exit 1
+}
+EXTRACT
+      then
+        exit 1
+      fi
+      wip_publish_expert "$host" "$root" "$incoming"
+    ) &
+    pids+=("$!")
+  done
+  local failed=0 pid
+  for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+  ((failed == 0)) || release_die "Spark WIP slot extraction from SparkNest failed"
+  echo "WIP phase expert nest-extract: $((SECONDS - extract_started))s"
+  echo "WIP phase expert distribute: $((SECONDS - started))s (nest-staged, ${#targets[@]} hosts)"
+  local actual
+  for host in "${all_targets[@]}"; do
+    actual="$(ssh -o BatchMode=yes "$host" "docker exec '$spark_container' cat '/wip/slots/$slot/spark-expert/FINGERPRINT'")"
+    [[ "$actual" == "$expected" ]] || release_die "$host received a mismatched WIP slot fingerprint"
+  done
+}
+
+wip_distribute_from_nest() (
+  local -a all_targets=()
+  mapfile -t all_targets < <(wip_distribute_target_hosts)
+  ((${#all_targets[@]})) || return 0
+  local locks lock missing=""
+  locks="$(wip_distribute_locks)"
+  for lock in ${locks//,/ }; do
+    [[ ",${CUTEAFD_HW_LOCKS_HELD:-}," == *",$lock,"* ]] || missing+="${missing:+,}$lock"
+  done
+  if [[ -z "$missing" ]]; then
+    distribute_expert_slot_from_nest
+    return
+  fi
+  local wait_seconds="${CUTEAFD_WIP_DISTRIBUTE_WAIT_S:-14400}" bound job status=0
+  [[ "$wait_seconds" =~ ^[1-9][0-9]*$ ]] || release_die "CUTEAFD_WIP_DISTRIBUTE_WAIT_S must be positive seconds"
+  bound="$(wip_distribute_bound "${wip_nest_archive_bytes:-}")"
+  job="$(mktemp -t cuteafd-wip-distribute.XXXXXX)"
+  trap 'rm -f "$job"' EXIT
+  trap 'exit 143' TERM
+  trap 'exit 130' INT
+  trap 'exit 129' HUP
+  wip_write_distribute_job "$job" distribute_expert_slot_from_nest
+  echo "WIP Spark distribution (from SparkNest): waiting for a fair turn on $missing (wait ${wait_seconds}s; hold bounded at ${bound}s for ${wip_nest_archive_bytes:-unknown} bytes)"
+  wip_lease_exec --locks "$missing" --wait "$wait_seconds" --max-run "$bound" --owner "wip-distribute" -- \
+    "$repo_root/scripts/build/clock-resume" python3 "$repo_root/scripts/build/build-process.py" --grace 60 -- bash "$job" || status=$?
+  case "$status" in
+    0) ;;
+    75) release_die "no fair turn on $missing for Spark WIP slot distribution within ${wait_seconds}s" ;;
+    77) release_die "hwlock refused a nested turn on $missing for Spark WIP slot distribution; run wip.sh under one hwlock call covering $locks" ;;
+    124) release_die "Spark WIP slot distribution overran its ${bound}s bound on $missing and was stopped" ;;
+    *) release_die "Spark WIP slot distribution on $missing failed (exit $status)" ;;
+  esac
 )
 
 # The seed container was stopped when its lease ended. Distribution uses only
@@ -2700,6 +3532,10 @@ wip_distribute_lan_seed() (
 
 wip_distribute_sealed_expert() (
   ((wip_spark_leg)) || return 0
+  if (( ${wip_nest_staged:-0} == 1 )); then
+    wip_distribute_from_nest
+    return
+  fi
   if release_is_lan_seed "$seed_host"; then
     wip_distribute_lan_seed
     return
@@ -2780,8 +3616,9 @@ wip_build_selected_roles() {
     build_expert
   fi
   wip_retain_counterpart
+  wip_stage_expert_to_nest
   wip_seed_slot_bytes=""
-  if ((wip_spark_leg)) && release_is_lan_seed "$seed_host"; then
+  if ((wip_spark_leg && !wip_nest_staged)) && release_is_lan_seed "$seed_host"; then
     wip_require_lan_seed_lease "$seed_host"
     wip_seed_slot_bytes="$(ssh -o BatchMode=yes "$seed_host" \
       "docker exec '$spark_container' du -sb '/wip/slots/$slot/spark-expert'" 2>/dev/null | cut -f1)" || wip_seed_slot_bytes=""
@@ -2830,6 +3667,11 @@ if ((wip_spark_leg)); then
   mkdir -p "$state_dir/slots/$slot"
   printf '%s\n' "$seed_host" >"$state_dir/slots/$slot/seed-host.tmp"
   mv "$state_dir/slots/$slot/seed-host.tmp" "$state_dir/slots/$slot/seed-host"
+  if (( ${wip_nest_staged:-0} == 1 )); then
+    wip_write_slot_nest_record "$state_dir/slots/$slot/spark-nest.json"
+  else
+    rm -f "$state_dir/slots/$slot/spark-nest.json"
+  fi
 fi
 CUTEAFD_WIP_REQUESTED_SLOT="${CUTEAFD_WIP_REQUESTED_SLOT:-$wip_requested_slot}" release_record_wip_slot "$slot"
 wip_build_sealed=1
