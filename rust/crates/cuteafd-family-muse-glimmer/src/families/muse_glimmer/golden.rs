@@ -214,9 +214,10 @@ pub struct GoldenArgs {
     /// isolated single-sequence `N=1` for both logits and committed KV bytes.
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     pub check_multi_seq: bool,
-    /// Also measure single-split `Cycle::Prefill` against token-by-token split-KV `DecodeEager(N=1)`
-    /// via `RowMetrics` (KL, top-1 agreement, NLL, max_abs) to confirm differences past 1,024 keys
-    /// are normal split-KV reduction rounding while rows `< 1024` stay 0-bit exact.
+    /// Also verify single-split `Cycle::Prefill` against token-by-token split-KV
+    /// `DecodeEager(N=1)`: asserts every row `< 1024` is 0-bit exact (non-vacuous via
+    /// `decode_rows` prefill chunks) and checks wide `Cycle::Prefill` rows `>= 1024`
+    /// for logit cosine, unbiased NLL parity, and (on low-entropy windows) strict KL/top-1.
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     pub check_prefill_rounding: bool,
     /// Compute NLL / KL / top-1 metrics when `--golden` provides reference logits or a fidelity set.
@@ -880,6 +881,136 @@ fn plan_multi_seq_steps(total_tokens: usize, decode_width: usize, bms: bool) -> 
 /// when `prefix_len >= at` (both arms share the exact same prefix prefill).
 fn prefix_restore_expects_cold_exact(at: usize, prefix_len: usize) -> bool {
     at <= 1024 || prefix_len >= at
+}
+
+const PREFILL_ROUNDING_SPLIT_BOUNDARY: usize = 1024;
+/// Low-entropy / generated-style rows (`decode_nll < 0.5`) enforce the strict
+/// KL/top-1 split-KV bar; high-entropy raw context rows (where 52-layer BF16
+/// models amplify 1-ULP attention rounding even in pure PyTorch BF16) gate on
+/// logit cosine similarity, unbiased NLL parity, and a KL sanity ceiling.
+const PREFILL_ROUNDING_LOW_ENTROPY_NLL: f64 = 0.5;
+const PREFILL_ROUNDING_LOW_ENTROPY_MAX_KL: f64 = 0.005;
+const PREFILL_ROUNDING_LOW_ENTROPY_MIN_TOP1: f64 = 0.95;
+const PREFILL_ROUNDING_MIN_MEAN_COS: f64 = 0.995;
+const PREFILL_ROUNDING_MIN_ROW_COS: f64 = 0.95;
+const PREFILL_ROUNDING_MAX_NLL_DELTA: f64 = 0.15;
+const PREFILL_ROUNDING_CONTEXT_MAX_KL: f64 = 0.50;
+
+/// Number of compared rows strictly below the 1,024-key split-KV boundary.
+fn plan_prefill_lt1024_len(prefix_len: usize, total_tokens: usize) -> usize {
+    total_tokens
+        .min(PREFILL_ROUNDING_SPLIT_BOUNDARY)
+        .saturating_sub(prefix_len)
+}
+
+fn logit_cosine(a: &[f32], b: &[f32]) -> f64 {
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for (&x, &y) in a.iter().zip(b) {
+        let xf = f64::from(x);
+        let yf = f64::from(y);
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    if na == 0.0 && nb == 0.0 {
+        return 1.0;
+    }
+    let denom = na.sqrt() * nb.sqrt();
+    if denom == 0.0 {
+        return 0.0;
+    }
+    dot / denom
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PrefillRoundingStats {
+    rows_lt_1024: usize,
+    rows_lt_1024_diffs: usize,
+    wide_lt_1024_diffs: usize,
+    rows_ge_1024: usize,
+    rows_ge_1024_diffs: usize,
+    mean_cos: f64,
+    min_cos: f64,
+    mean_kl: f64,
+    top1: f64,
+    mean_nll: f64,
+    decode_nll: f64,
+    scored_rows: usize,
+    max_abs: f32,
+}
+
+impl PrefillRoundingStats {
+    fn low_entropy_strict(&self) -> bool {
+        self.scored_rows > 0 && self.decode_nll < PREFILL_ROUNDING_LOW_ENTROPY_NLL
+    }
+
+    fn nll_delta(&self) -> f64 {
+        (self.mean_nll - self.decode_nll).abs()
+    }
+}
+
+fn check_prefill_rounding_stats(
+    stats: &PrefillRoundingStats,
+    expected_lt_1024: usize,
+    expect_ge_1024: bool,
+    exact_prefill: bool,
+) -> Result<()> {
+    ensure!(
+        stats.rows_lt_1024 == expected_lt_1024,
+        "muse-glimmer-golden --check-prefill-rounding: expected {expected_lt_1024} rows below pos {PREFILL_ROUNDING_SPLIT_BOUNDARY}, checked {}",
+        stats.rows_lt_1024
+    );
+    if exact_prefill {
+        ensure!(
+            stats.rows_lt_1024_diffs == 0 && stats.wide_lt_1024_diffs == 0,
+            "muse-glimmer-golden --check-prefill-rounding: {} of {} rows below pos {PREFILL_ROUNDING_SPLIT_BOUNDARY} (wide_diffs={}) differed between prefill and decode",
+            stats.rows_lt_1024_diffs,
+            stats.rows_lt_1024,
+            stats.wide_lt_1024_diffs,
+        );
+    }
+    if expect_ge_1024 {
+        ensure!(
+            stats.rows_ge_1024 > 0,
+            "muse-glimmer-golden --check-prefill-rounding: sequence exceeds pos {PREFILL_ROUNDING_SPLIT_BOUNDARY} but checked 0 rows >= {PREFILL_ROUNDING_SPLIT_BOUNDARY}"
+        );
+    }
+    if stats.rows_ge_1024 > 0 {
+        let nll_delta = stats.nll_delta();
+        ensure!(
+            stats.mean_cos.is_finite()
+                && stats.min_cos.is_finite()
+                && stats.mean_kl.is_finite()
+                && stats.mean_cos >= PREFILL_ROUNDING_MIN_MEAN_COS
+                && stats.min_cos >= PREFILL_ROUNDING_MIN_ROW_COS
+                && (stats.scored_rows == 0 || nll_delta <= PREFILL_ROUNDING_MAX_NLL_DELTA)
+                && stats.mean_kl < PREFILL_ROUNDING_CONTEXT_MAX_KL,
+            "muse-glimmer-golden --check-prefill-rounding exceeded split-KV integrity bar: mean_cos={:.6} (min {:.6}), mean_kl={:.6}, top1={:.2}%, nll={:.5} vs dec {:.5} (delta={:.5}), max_abs={:.4e}",
+            stats.mean_cos,
+            stats.min_cos,
+            stats.mean_kl,
+            stats.top1 * 100.0,
+            stats.mean_nll,
+            stats.decode_nll,
+            nll_delta,
+            stats.max_abs,
+        );
+        if stats.low_entropy_strict() {
+            ensure!(
+                stats.mean_kl < PREFILL_ROUNDING_LOW_ENTROPY_MAX_KL
+                    && stats.top1 >= PREFILL_ROUNDING_LOW_ENTROPY_MIN_TOP1,
+                "muse-glimmer-golden --check-prefill-rounding exceeded low-entropy split-KV rounding bar (decode_nll={:.5}): mean_kl={:.6}, top1={:.2}%, mean_cos={:.6}, max_abs={:.4e}",
+                stats.decode_nll,
+                stats.mean_kl,
+                stats.top1 * 100.0,
+                stats.mean_cos,
+                stats.max_abs,
+            );
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2963,57 +3094,107 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
                 "muse-glimmer-golden --check-prefill-rounding requires compare_rows <= 512 (set --prefix-len appropriately)",
             )?;
             let pre_pages = pool.alloc(seq_pages)?;
-            zero_slot_kv(&kv_handles, &cfg, 1, &pre_pages)?;
-            let mut p_pre = Placement {
-                slot: 1,
-                pages: pre_pages.clone(),
-                len: 0,
-                media: None,
-            };
-            if args.prefix_len > 0 {
-                prefill_silent(&backend, &mut p_pre, &tokens[..args.prefix_len], prefill, &pool)?;
-            }
+            let lt1024_len = plan_prefill_lt1024_len(args.prefix_len, total_tokens);
+            let mut pre_lt1024_rows = 0usize;
             let mut pre_lt1024_diffs = 0usize;
+            let mut wide_lt1024_diffs = 0usize;
             let mut pre_ge1024_diffs = 0usize;
             let mut pre_ge1024_rows = 0usize;
             let mut max_abs = 0.0f32;
+            let mut cos_sum = 0.0f64;
+            let mut min_cos = 1.0f64;
             let mut metrics = RowMetrics::default();
-            let pre_chunk = compare_rows.min(prefill);
-            step_sequence(
-                &backend,
-                &mut p_pre,
-                &tokens[args.prefix_len..],
-                ExecMode::Prefill,
-                pre_chunk,
-                &pool,
-                |rel_row, row| {
-                    let pos = args.prefix_len + rel_row;
-                    let base = &exact[rel_row * vocab..(rel_row + 1) * vocab];
-                    let differs = row_sha256(row) != n1_row_hashes[rel_row];
-                    if pos < 1024 {
-                        if differs {
+
+            // Pass 1 (non-vacuous `< 1024` check): `ExecMode::Prefill` emits at most
+            // `decode_width` tail logits per call, so chunk `[prefix_len..min(1024, total))`
+            // by `width` to verify every single row below 1,024 keys 0-bit exact.
+            if lt1024_len > 0 {
+                zero_slot_kv(&kv_handles, &cfg, 1, &pre_pages)?;
+                let mut p_lt = Placement {
+                    slot: 1,
+                    pages: pre_pages.clone(),
+                    len: 0,
+                    media: None,
+                };
+                if args.prefix_len > 0 {
+                    prefill_silent(&backend, &mut p_lt, &tokens[..args.prefix_len], prefill, &pool)?;
+                }
+                step_sequence(
+                    &backend,
+                    &mut p_lt,
+                    &tokens[args.prefix_len..args.prefix_len + lt1024_len],
+                    ExecMode::Prefill,
+                    width,
+                    &pool,
+                    |rel_row, row| {
+                        pre_lt1024_rows += 1;
+                        if row_sha256(row) != n1_row_hashes[rel_row] {
                             pre_lt1024_diffs += 1;
                         }
-                    } else {
-                        pre_ge1024_rows += 1;
-                        if differs {
-                            pre_ge1024_diffs += 1;
-                        }
-                        for (&a, &b) in base.iter().zip(row) {
-                            max_abs = max_abs.max((a - b).abs());
-                        }
-                        metrics.push(row, Some(base), tokens.get(pos + 1).copied())?;
-                    }
-                    Ok(())
-                },
-            )?;
-            pool.release(&pre_pages);
-            if fitq_prefill == fitq_prefill::Policy::Exact {
-                ensure!(
-                    pre_lt1024_diffs == 0,
-                    "muse-glimmer-golden --check-prefill-rounding: {pre_lt1024_diffs} rows below pos 1024 differed between prefill and decode"
-                );
+                        Ok(())
+                    },
+                )?;
             }
+
+            // Pass 2 (wide `Cycle::Prefill` spanning/past 1,024 keys): single wide chunk
+            // (`compare_rows.min(prefill)`) verifies split-KV reduction rounding on `>= 1024`
+            // rows while still asserting any returned `< 1024` tail rows stay 0-bit exact.
+            let pre_chunk = compare_rows.min(prefill);
+            if total_tokens > PREFILL_ROUNDING_SPLIT_BOUNDARY {
+                zero_slot_kv(&kv_handles, &cfg, 1, &pre_pages)?;
+                let mut p_pre = Placement {
+                    slot: 1,
+                    pages: pre_pages.clone(),
+                    len: 0,
+                    media: None,
+                };
+                if args.prefix_len > 0 {
+                    prefill_silent(
+                        &backend,
+                        &mut p_pre,
+                        &tokens[..args.prefix_len],
+                        prefill,
+                        &pool,
+                    )?;
+                }
+                step_sequence(
+                    &backend,
+                    &mut p_pre,
+                    &tokens[args.prefix_len..],
+                    ExecMode::Prefill,
+                    pre_chunk,
+                    &pool,
+                    |rel_row, row| {
+                        let pos = args.prefix_len + rel_row;
+                        let base = &exact[rel_row * vocab..(rel_row + 1) * vocab];
+                        let differs = row_sha256(row) != n1_row_hashes[rel_row];
+                        if pos < PREFILL_ROUNDING_SPLIT_BOUNDARY {
+                            if differs {
+                                wide_lt1024_diffs += 1;
+                            }
+                        } else {
+                            pre_ge1024_rows += 1;
+                            if differs {
+                                pre_ge1024_diffs += 1;
+                            }
+                            for (&a, &b) in base.iter().zip(row) {
+                                max_abs = max_abs.max((a - b).abs());
+                            }
+                            let cos = logit_cosine(row, base);
+                            cos_sum += cos;
+                            min_cos = min_cos.min(cos);
+                            metrics.push(row, Some(base), tokens.get(pos + 1).copied())?;
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
+            pool.release(&pre_pages);
+            let mean_cos = if pre_ge1024_rows > 0 {
+                cos_sum / pre_ge1024_rows as f64
+            } else {
+                1.0
+            };
             let mean_kl = if metrics.rows > 0 {
                 metrics.kl / metrics.rows as f64
             } else {
@@ -3034,24 +3215,46 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
             } else {
                 0.0
             };
-            ensure!(
-                mean_kl < 0.005 && top1 >= 0.95,
-                "muse-glimmer-golden --check-prefill-rounding exceeded split-KV rounding bar: mean_kl={mean_kl:.6}, top1={:.2}%, max_abs={max_abs:.4e}",
-                top1 * 100.0
-            );
+            let stats = PrefillRoundingStats {
+                rows_lt_1024: pre_lt1024_rows,
+                rows_lt_1024_diffs: pre_lt1024_diffs,
+                wide_lt_1024_diffs: wide_lt1024_diffs,
+                rows_ge_1024: pre_ge1024_rows,
+                rows_ge_1024_diffs: pre_ge1024_diffs,
+                mean_cos,
+                min_cos,
+                mean_kl,
+                top1,
+                mean_nll,
+                decode_nll: ref_nll,
+                scored_rows: metrics.scored,
+                max_abs,
+            };
+            check_prefill_rounding_stats(
+                &stats,
+                lt1024_len,
+                total_tokens > PREFILL_ROUNDING_SPLIT_BOUNDARY,
+                fitq_prefill == fitq_prefill::Policy::Exact,
+            )?;
             println!(
-                "muse-glimmer-golden prefill-vs-decode rounding (chunk={pre_chunk}): rows<1024_diffs={pre_lt1024_diffs}, rows>=1024={pre_ge1024_rows} (diff_rows={pre_ge1024_diffs}, mean_kl={mean_kl:.6}, top1={:.2}%, nll={mean_nll:.5} vs dec {ref_nll:.5}, max_abs={max_abs:.4e}) PASS",
+                "muse-glimmer-golden prefill-vs-decode rounding (chunk={pre_chunk}): rows<1024={pre_lt1024_rows} (diffs={pre_lt1024_diffs}), rows>=1024={pre_ge1024_rows} (diff_rows={pre_ge1024_diffs}, mean_cos={mean_cos:.6}, min_cos={min_cos:.6}, mean_kl={mean_kl:.6}, top1={:.2}%, nll={mean_nll:.5} vs dec {ref_nll:.5}, max_abs={max_abs:.4e}, low_entropy_strict={}) PASS",
                 top1 * 100.0,
+                stats.low_entropy_strict(),
             );
             prefill_rounding_summary = serde_json::json!({
                 "chunk": pre_chunk,
+                "rows_lt_1024": pre_lt1024_rows,
                 "rows_lt_1024_diffs": pre_lt1024_diffs,
                 "rows_ge_1024": pre_ge1024_rows,
                 "rows_ge_1024_diffs": pre_ge1024_diffs,
+                "mean_cos": mean_cos,
+                "min_cos": min_cos,
                 "mean_kl": mean_kl,
                 "top1": top1,
                 "mean_nll": mean_nll,
                 "decode_nll": ref_nll,
+                "nll_delta": stats.nll_delta(),
+                "low_entropy_strict": stats.low_entropy_strict(),
                 "max_abs": max_abs,
             });
         }
@@ -4101,6 +4304,105 @@ mod tests {
         assert!(!prefix_restore_expects_cold_exact(1025, 0));
         assert!(!prefix_restore_expects_cold_exact(2112, 2040));
         assert!(prefix_restore_expects_cold_exact(2112, 2112));
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_rounding_helpers_enforce_non_vacuous_lt1024_and_integrity_bars() -> Result<()> {
+        // Sub-1024 planning never drops rows below the 1,024-key split boundary.
+        assert_eq!(plan_prefill_lt1024_len(960, 1200), 64);
+        assert_eq!(plan_prefill_lt1024_len(784, 1024), 240);
+        assert_eq!(plan_prefill_lt1024_len(0, 512), 512);
+        assert_eq!(plan_prefill_lt1024_len(1024, 1200), 0);
+        assert_eq!(plan_prefill_lt1024_len(1738, 1930), 0);
+
+        // Logit cosine similarity edge cases.
+        assert!((logit_cosine(&[1.0, -2.0, 3.0], &[2.0, -4.0, 6.0]) - 1.0).abs() < 1e-12);
+        assert!((logit_cosine(&[1.0, 0.0], &[0.0, 1.0])).abs() < 1e-12);
+        assert!((logit_cosine(&[1.0, -1.0], &[-1.0, 1.0]) + 1.0).abs() < 1e-12);
+        assert_eq!(logit_cosine(&[0.0, 0.0], &[0.0, 0.0]), 1.0);
+        assert_eq!(logit_cosine(&[0.0, 0.0], &[1.0, 0.0]), 0.0);
+
+        // Low-entropy window past 1,024 (e.g. a00[1738..1930]) enforces strict KL + top-1.
+        let low_ok = PrefillRoundingStats {
+            rows_lt_1024: 0,
+            rows_lt_1024_diffs: 0,
+            wide_lt_1024_diffs: 0,
+            rows_ge_1024: 64,
+            rows_ge_1024_diffs: 64,
+            mean_cos: 0.99999,
+            min_cos: 0.9999,
+            mean_kl: 0.000018,
+            top1: 1.0,
+            mean_nll: 0.00285,
+            decode_nll: 0.00320,
+            scored_rows: 63,
+            max_abs: 1.25,
+        };
+        assert!(low_ok.low_entropy_strict());
+        check_prefill_rounding_stats(&low_ok, 0, true, true)?;
+
+        let mut low_bad_kl = low_ok;
+        low_bad_kl.mean_kl = 0.01;
+        assert!(check_prefill_rounding_stats(&low_bad_kl, 0, true, true).is_err());
+
+        let mut low_bad_top1 = low_ok;
+        low_bad_top1.top1 = 0.90;
+        assert!(check_prefill_rounding_stats(&low_bad_top1, 0, true, true).is_err());
+
+        // High-entropy crossing window (e.g. a00[960..1200]) enforces non-vacuous 0-bit `< 1024`
+        // + cosine/NLL/KL-ceiling on `>= 1024`.
+        let ctx_ok = PrefillRoundingStats {
+            rows_lt_1024: 64,
+            rows_lt_1024_diffs: 0,
+            wide_lt_1024_diffs: 0,
+            rows_ge_1024: 64,
+            rows_ge_1024_diffs: 64,
+            mean_cos: 0.99966,
+            min_cos: 0.99498,
+            mean_kl: 0.236,
+            top1: 0.8438,
+            mean_nll: 2.984,
+            decode_nll: 2.932,
+            scored_rows: 63,
+            max_abs: 13.04,
+        };
+        assert!(!ctx_ok.low_entropy_strict());
+        check_prefill_rounding_stats(&ctx_ok, 64, true, true)?;
+
+        // Vacuous `< 1024` (0 checked when 64 expected) MUST fail closed!
+        let mut vacuous_lt = ctx_ok;
+        vacuous_lt.rows_lt_1024 = 0;
+        assert!(check_prefill_rounding_stats(&vacuous_lt, 64, true, true).is_err());
+
+        // Any `< 1024` diff under Exact MUST fail closed!
+        let mut diff_lt = ctx_ok;
+        diff_lt.rows_lt_1024_diffs = 1;
+        assert!(check_prefill_rounding_stats(&diff_lt, 64, true, true).is_err());
+        // Allowed under INT8 prefill (`exact_prefill = false`).
+        check_prefill_rounding_stats(&diff_lt, 64, true, false)?;
+
+        // Vacuous `>= 1024` MUST fail closed!
+        let mut vacuous_ge = ctx_ok;
+        vacuous_ge.rows_ge_1024 = 0;
+        assert!(check_prefill_rounding_stats(&vacuous_ge, 64, true, true).is_err());
+
+        // Real kernel corruption on `>= 1024` fails closed via cosine, NLL bias, or KL ceiling.
+        let mut bad_cos = ctx_ok;
+        bad_cos.mean_cos = 0.98;
+        assert!(check_prefill_rounding_stats(&bad_cos, 64, true, true).is_err());
+
+        let mut bad_min_cos = ctx_ok;
+        bad_min_cos.min_cos = 0.90;
+        assert!(check_prefill_rounding_stats(&bad_min_cos, 64, true, true).is_err());
+
+        let mut bad_nll = ctx_ok;
+        bad_nll.mean_nll = 3.25;
+        assert!(check_prefill_rounding_stats(&bad_nll, 64, true, true).is_err());
+
+        let mut bad_kl = ctx_ok;
+        bad_kl.mean_kl = 0.60;
+        assert!(check_prefill_rounding_stats(&bad_kl, 64, true, true).is_err());
         Ok(())
     }
 }

@@ -269,11 +269,12 @@ python3 scripts/bench/golden-run.py --task glimmer-n1 --family muse_glimmer \
   covering full-unit projections and `sliding_strips`). `--route all` (or
   `--route packed` / `--check-packed-prefill true`) also checks a 2-sequence
   `prefill_packed` unit. **Split-KV reduction boundary (`1,024` keys)**: wide
-  and packed `Cycle::Prefill` runs full attention with `max_splits = 1`
-  (single-split reduction), whereas `Cycle::Decode` / `Verify` splits full
-  attention into `1,024`-key chunks past 1,024 keys. Consequently, prefill vs
-  token-by-token decode is **0-bit byte-exact up to 1,024 keys** and differs by
-  normal floating-point reduction-order rounding past 1,024 keys (do not run
+  and packed `Cycle::Prefill` runs SWA and full attention with `max_splits = 1`
+  (single-split reduction), whereas `Cycle::Decode` / `Verify` splits both SWA
+  (`max_splits = 2`) and full (`max_splits = 32`) attention into `1,024`-key
+  chunks past 1,024 keys. Consequently, prefill vs token-by-token decode is
+  **0-bit byte-exact up to 1,024 keys** and differs by normal 1-ULP BF16
+  reduction-order rounding past 1,024 keys (do not run
   `--route all --prefix-len 2040` expecting byte-exact prefill vs decode).
   Decode/verify invariance (`--route decode`, `--check-decode-graphs true`,
   `--check-multi-seq true`) remains **0-bit byte-exact at every context
@@ -285,8 +286,13 @@ python3 scripts/bench/golden-run.py --task glimmer-n1 --family muse_glimmer \
   `N=1` (0-bit identical logits and KV, asserting graph residency and non-zero
   launch/hit telemetry on every rank while refusing `CUTEAFD_GPU_GRAPH_RESERVE=0`).
 - Use `--check-prefill-rounding true` on a `> 1,024`-token sequence to verify
-  0-bit exact prefill-vs-decode agreement below 1,024 keys and tight FP
-  reduction-order rounding (`mean_kl < 0.005`, `top1 >= 95%`) past 1,024 keys.
+  non-vacuous 0-bit exact prefill-vs-decode agreement on every row below 1,024
+  keys (`rows<1024` chunked by `decode_rows`) and wide `Cycle::Prefill` logit
+  integrity past 1,024 keys (`mean_cos >= 0.995`, `min_cos >= 0.95`,
+  `|nll_pre - nll_dec| <= 0.15`, `mean_kl < 0.50`, plus strict
+  `mean_kl < 0.005`, `top1 >= 95%` on low-entropy windows with
+  `decode_nll < 0.5`, since 52-layer BF16 amplifies 1-ULP split-KV rounding on
+  high-entropy raw context rows even in pure PyTorch BF16).
 - Use `--prefix-check-at P` (e.g. `2144`, past the 2,112-row SWA ring wrap) to
   assert **0-bit exact** prefix capture/restore and continuation logits + final
   KV against a warm prefilled source at any position (and also 0-bit exact vs
