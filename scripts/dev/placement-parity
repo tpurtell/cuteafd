@@ -79,15 +79,15 @@ def check_archive_pin(spec, lock):
         raise ValueError("invalid placement archive pair")
 
 
-# Reviewed Wave 74 sources. Never infer compatibility from ancestry.
-ARCHIVE_COMMIT = "f9bb4e7d165d43fbc5563c9209fbc1e5ee0eaa29"
-ARCHIVE_JOBS = "9521e64463c40e6bab7bb12ea99ddb133d0db5c6a7dc08a5263420ee6353b8ae"
+# Reviewed Wave 110 sources. Wave 110 retained the Wave 109 V4 store. Never infer compatibility from ancestry.
+ARCHIVE_COMMIT = "685d54f6f5455d4728a02517880f51eec1ddb1cd"
+ARCHIVE_JOBS = "42a16564491dd6091c25040c6a68ebbad1d1bb172d0f1181997b875f6a52cfd4"
 ARCHIVE_DENSE = "python/tools/aot/export_b12x_dense_trellis_k6_aot.py"
-ARCHIVE_DENSE_SHA256 = "06f15e14760f5f2775663256ae94570b5798d1008a73872b4ceeb2822c9df6c9"
+ARCHIVE_DENSE_SHA256 = "2453a161d1a4b49a621c2c1fb9a76c0fcc2a55342b41da016c49f42d3ac95656"
 ARCHIVE_PINNED = "python/tools/lib/_pinned_sparkinfer.py"
 ARCHIVE_PINNED_SHA256 = "aec907f56473c1a8d1b6e8442b4de1fa30bf797501109ffc8465835182b50c7c"
 SUCCESSOR = {
-    parity.MANIFEST: "7b685fbb22367edb1be9e5af15ed67e424a1de434749763af5e1977a6d4fcef6",
+    parity.MANIFEST: "7ec6d3d436622c88c86f2f7a2ebfdc76e0a46ae24db927f3bdfe9e85493647a3",
     sources.LOCK: "00218c75455f7e6ea7443f2cff8a23429af03bb74250da807c56b1a749faedfa",
     parity.JOBS: "42a16564491dd6091c25040c6a68ebbad1d1bb172d0f1181997b875f6a52cfd4",
     ARCHIVE_DENSE: "2453a161d1a4b49a621c2c1fb9a76c0fcc2a55342b41da016c49f42d3ac95656",
