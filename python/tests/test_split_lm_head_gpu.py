@@ -27,10 +27,17 @@ def torch():
 
 def build_native(directory, arch):
     """The selection kernels on their own, for one card architecture such as `sm_120`."""
-    # What the two files name and these kernels never call.
-    stubs = directory / "stubs.cc"
-    stubs.write_text("".join(f'extern "C" int {name}() {{ return 1; }}\n' for name in (
-        "cuteafd_set_last_error_message", "cuteafd_cuda_linear_bf16_f32_cublas_async")))
+    # The rest of the library that the two files name. The headers declare both, so nvcc checks the signatures.
+    stubs = directory / "stubs.cu"
+    stubs.write_text("""
+#include "common.h"
+#include "cuteafd_native.h"
+void cuteafd_set_last_error_message(const char*) {}
+cuteafd_status_t cuteafd_cuda_linear_bf16_f32_cublas_async(const uint16_t*, const uint16_t*, float*, size_t, size_t,
+                                                           size_t, void*) {
+  return CUTEAFD_STATUS_INTERNAL_ERROR;
+}
+""")
     library = directory / "libselection.so"
     subprocess.run(["nvcc", "-shared", "-Xcompiler", "-fPIC", "-std=c++17", "-O2", f"-arch={arch}",
                     f"-I{ROOT / 'native/shared/include'}", f"-I{ROOT / 'native/shared/cuda'}", str(stubs),
