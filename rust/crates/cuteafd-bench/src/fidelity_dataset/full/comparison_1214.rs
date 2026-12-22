@@ -26,6 +26,7 @@ pub struct Diagnostics {
     kl_margin: f64,
     decode: PathStats,
     prefill: PathStats,
+    numerical_evidence: Evidence,
 }
 
 #[derive(Serialize)]
@@ -51,6 +52,46 @@ struct Estimators {
     estimators_agree: bool,
 }
 
+/// Both estimators may agree that a comparison failed. Evaluate the
+/// independent default repeats before considering either candidate path.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Evidence {
+    UnstableRepeat,
+    EstimatorMismatch,
+    CandidateOutsideGate,
+    WithinGates,
+}
+
+#[derive(Clone, Copy)]
+struct Checks {
+    direct: bool,
+    compact: bool,
+    agree: bool,
+}
+
+impl Estimators {
+    fn checks(&self) -> Checks {
+        Checks {
+            direct: self.full_vocab_verified.diagnostic_pass,
+            compact: self.compact.diagnostic_pass,
+            agree: self.estimators_agree,
+        }
+    }
+}
+
+fn assess(repeats: [Checks; 2], candidates: [Checks; 2]) -> Evidence {
+    if repeats.iter().any(|r| !r.direct || !r.compact) {
+        Evidence::UnstableRepeat
+    } else if repeats.iter().chain(&candidates).any(|r| !r.agree) {
+        Evidence::EstimatorMismatch
+    } else if candidates.iter().any(|r| !r.direct || !r.compact) {
+        Evidence::CandidateOutsideGate
+    } else {
+        Evidence::WithinGates
+    }
+}
+
 fn agrees(delta: f64, bound: f64, diagnostic_pass_matches: bool) -> bool {
     diagnostic_pass_matches && delta.abs() <= MAX_ESTIMATOR_DIFFERENCE && bound.abs() <= MAX_ESTIMATOR_DIFFERENCE
 }
@@ -60,7 +101,6 @@ struct Paired {
     kl_delta_by_block: BTreeMap<String, f64>,
     kl_delta: f64,
     kl_upper95: f64,
-    #[serde(skip)]
     diagnostic_pass: bool,
     top1_loss: f64,
     top1_upper95: f64,
@@ -262,6 +302,12 @@ pub fn measure(exact: BothPaths<'_>, repeat: BothPaths<'_>, int8: BothPaths<'_>)
     exact.check("exact", exact.decode)?;
     repeat.check("exact", exact.decode)?;
     int8.check("int8", exact.decode)?;
+    let decode = path(exact.decode, repeat.decode, int8.decode)?;
+    let prefill = path(exact.prefill, repeat.prefill, int8.prefill)?;
+    let numerical_evidence = assess(
+        [decode.noise.checks(), prefill.noise.checks()],
+        [decode.candidate.checks(), prefill.candidate.checks()],
+    );
     Ok(Diagnostics {
         schema: "cuteafd.fidelity.full-1214-diagnostics/2",
         compact_estimator: COMPACT,
@@ -271,14 +317,34 @@ pub fn measure(exact: BothPaths<'_>, repeat: BothPaths<'_>, int8: BothPaths<'_>)
         seed: PAIRED_SEED,
         top1_margin: PAIRED_MARGIN,
         kl_margin: PAIRED_MARGIN,
-        decode: path(exact.decode, repeat.decode, int8.decode)?,
-        prefill: path(exact.prefill, repeat.prefill, int8.prefill)?,
+        decode,
+        prefill,
+        numerical_evidence,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn agreement_alone_never_clears_either_gate() {
+        let good = Checks { direct: true, compact: true, agree: true };
+        let failed = Checks { direct: false, compact: false, agree: true };
+        let mismatch = Checks { agree: false, ..good };
+        assert_eq!(assess([good; 2], [good; 2]), Evidence::WithinGates);
+        for i in 0..2 {
+            let pair = |check| {
+                let mut paths = [good; 2];
+                paths[i] = check;
+                paths
+            };
+            assert_eq!(assess(pair(failed), pair(mismatch)), Evidence::UnstableRepeat);
+            assert_eq!(assess(pair(mismatch), [good; 2]), Evidence::EstimatorMismatch);
+            assert_eq!(assess([good; 2], pair(mismatch)), Evidence::EstimatorMismatch);
+            assert_eq!(assess([good; 2], pair(failed)), Evidence::CandidateOutsideGate);
+        }
+    }
+
     #[test]
     fn paired_runs_require_the_same_supported_estimator() {
         for kind in [COMPACT, "full-vocabulary"] {

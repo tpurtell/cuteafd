@@ -215,7 +215,10 @@ and published top-1024-plus-tail A/A and A/B statistics from the same generated
 rows. Each path reports compact
 minus full KL delta and upper-bound differences. Agreement requires both within
 0.0001 nat and matching path diagnostics. Exit zero means the diagnostic completed.
-Agreement alone does not qualify a precision change or alter the reference.
+Inspect each estimator’s `diagnostic_pass` and the combined `numerical_evidence`.
+`within_gates` requires both default repeats and candidate comparisons to pass
+on both paths with both estimators in agreement. The diagnostic cannot qualify
+a precision change or alter the reference. Independent live replay is still required.
 
 For the separate agentic replay check, use
 `scripts/bench/bench-agentic-session.py replay --require-valid-tools --recording FILE --output REPORT`
