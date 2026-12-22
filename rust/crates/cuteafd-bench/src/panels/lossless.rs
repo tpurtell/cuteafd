@@ -268,36 +268,55 @@ impl Verdict {
     /// fails.
     fn superseded_by(&self, repeat: &Self) -> bool { !self.failed() && (repeat.failed() || !self.pass) }
 
+    /// Fails a pair whose arms did not run as asked, whatever its rows and packing say.
+    fn require_asked(&mut self, on: &ProbeRecord, off: &ProbeRecord, warm: bool) {
+        if !self.failed() && !(on.cold == !warm && off.cold && off.no_speculation && !on.no_speculation) {
+            self.pass = false;
+            self.incomparable_steps = None;
+            self.reason = "the engine did not honour cold / drafts-off as asked".into();
+        }
+    }
+
     fn label(&self) -> &'static str {
         if self.pass { "lossless" } else if self.failed() { "FAIL" } else { "not comparable" }
     }
 }
 
-/// What went wrong while an arm was recorded: such a pair fails, whatever its rows say.
-fn recording_error(on: &ProbeRecord, off: &ProbeRecord) -> Option<String> {
-    let errors: Vec<String> = [("on", on), ("off", off)].into_iter()
-        .filter_map(|(arm, r)| r.error.as_ref().map(|error| format!("recording with drafts {arm} failed: {error}"))).collect();
-    (!errors.is_empty()).then(|| errors.join("; "))
+/// What keeps a record from being judged: an error while it was recorded, or not exactly one row per generated token,
+/// in order from the end of the prompt.
+fn broken(record: &ProbeRecord) -> Option<String> {
+    if let Some(error) = &record.error { return Some(format!("recording failed: {error}")); }
+    if record.generated.is_empty() { return Some("nothing generated".into()); }
+    let start = record.prompt_ids.len();
+    let expected = start..start + record.generated.len();
+    if record.rows.iter().map(|r| r.position).eq(expected.clone()) { return None; }
+    let count = |position: usize| record.rows.iter().filter(|r| r.position == position).count();
+    let of = |what: &str, wanted: fn(usize) -> bool| {
+        let tokens: Vec<usize> = expected.clone().filter(|&p| wanted(count(p))).map(|p| p - start).collect();
+        tokens.first().map(|first| format!("{what} for {} of {} tokens, first token {first}", tokens.len(), record.generated.len()))
+    };
+    Some(of("no row", |n| n == 0).or_else(|| of("more than one row", |n| n > 1))
+        .unwrap_or_else(|| "rows out of order or beyond the answer".into()))
 }
 
-/// Whether a record holds the row of every generated token, in order.
-fn whole(record: &ProbeRecord) -> bool {
-    let start = record.prompt_ids.len();
-    !record.generated.is_empty() && record.rows.iter().map(|r| r.position).eq(start..start + record.generated.len())
+/// What keeps a pair from being judged. Such a pair fails, whatever its rows say.
+fn broken_pair(on: &ProbeRecord, off: &ProbeRecord) -> Option<String> {
+    let mut why: Vec<String> = [("on", on), ("off", off)].into_iter()
+        .filter_map(|(arm, record)| broken(record).map(|why| format!("drafts {arm}: {why}"))).collect();
+    if on.prompt_ids != off.prompt_ids { why.push("the two arms ran different prompts".into()); }
+    (!why.is_empty()).then(|| why.join("; "))
 }
 
 /// The steps of a pair that parts because of its prefill: the row the prefill itself computed differs, and the
-/// engine reports steps of other sizes for the two arms. Only whole records of one prompt qualify, so nothing that
-/// went wrong beside the prefill is taken for packing.
+/// engine reports steps of other sizes for the two arms.
 fn incomparable_steps(on: &ProbeRecord, off: &ProbeRecord, first_row: Option<usize>) -> Option<[Vec<usize>; 2]> {
     let steps = [&on.prefill_steps, &off.prefill_steps];
-    (first_row == Some(0) && recording_error(on, off).is_none() && on.prompt_ids == off.prompt_ids && whole(on) && whole(off)
-        && steps.iter().all(|steps| !steps.is_empty()) && steps[0] != steps[1])
+    (first_row == Some(0) && broken_pair(on, off).is_none() && steps.iter().all(|steps| !steps.is_empty()) && steps[0] != steps[1])
         .then(|| steps.map(Clone::clone))
 }
 
-/// Strict lossless judgment: equal ids, every off row present in the drafted
-/// record, and every hash equal. Nothing is excused as a tie.
+/// Strict lossless judgment: two whole records of one prompt with equal ids and
+/// every hash equal. Nothing is excused as a tie.
 pub fn judge(id: &str, on: &ProbeRecord, off: &ProbeRecord) -> Verdict {
     let start = off.prompt_ids.len();
     let (a, b) = (&on.generated, &off.generated);
@@ -305,16 +324,12 @@ pub fn judge(id: &str, on: &ProbeRecord, off: &ProbeRecord) -> Verdict {
     let ids_equal = a == b;
     let mut compared = 0;
     let mut differ = Vec::new();
-    let mut missing = 0;
     for row in &off.rows {
-        match on.rows.iter().find(|r| r.position == row.position) {
-            Some(other) => {
-                compared += 1;
-                if other.hash != row.hash {
-                    differ.push(row.position);
-                }
+        if let Some(other) = on.rows.iter().find(|r| r.position == row.position) {
+            compared += 1;
+            if other.hash != row.hash {
+                differ.push(row.position);
             }
-            None => missing += 1,
         }
     }
     let first_row = differ.iter().min().map(|p| p.saturating_sub(start));
@@ -326,27 +341,23 @@ pub fn judge(id: &str, on: &ProbeRecord, off: &ProbeRecord) -> Verdict {
         Some(at) => (top_two_margin(off, start + at), top_two_margin(on, start + at)),
         None => (None, None),
     };
-    let complete = !off.rows.is_empty() && missing == 0 && on.rows.len() == off.rows.len();
-    let error = recording_error(on, off);
-    let pass = ids_equal && differ.is_empty() && complete && !b.is_empty() && error.is_none();
+    let broken = broken_pair(on, off);
+    let pass = ids_equal && differ.is_empty() && broken.is_none();
     let margin = margin_off.or(margin_on).map(|m| format!(", top-two margin {m:.4} nats")).unwrap_or_default();
     let reason = if pass {
         format!("{} tokens and {compared} rows identical", b.len())
-    } else if b.is_empty() {
-        "drafts off generated nothing".into()
+    } else if let Some(broken) = broken {
+        broken
     } else if let Some(at) = first_token {
         format!("token {at} differs ({:?} on vs {:?} off){margin}{}", a.get(at), b.get(at), noise.describe())
-    } else if let Some(at) = first_row {
-        format!("ids identical, but {} of {compared} rows differ from token {at}{margin}{}", differ.len(),
-            noise.describe())
     } else {
-        format!("ids identical, but drafts on recorded {} of {} rows ({missing} missing)", on.rows.len(), off.rows.len())
+        format!("ids identical, but {} of {compared} rows differ from token {}{margin}{}", differ.len(),
+            first_row.unwrap_or_default(), noise.describe())
     };
     let incomparable_steps = incomparable_steps(on, off, first_row);
-    let reason = match (error, &incomparable_steps) {
-        (Some(error), _) => error,
-        (None, Some([on, off])) => format!("not comparable, prefilled in steps of {on:?} rows with drafts on and {off:?} off: {reason}"),
-        (None, None) => reason,
+    let reason = match &incomparable_steps {
+        Some([on, off]) => format!("not comparable, prefilled in steps of {on:?} rows with drafts on and {off:?} off: {reason}"),
+        None => reason,
     };
     Verdict { id: id.into(), pass, tokens: b.len(), identical_prefix: same, first_token_divergence: first_token,
         divergent_tokens: first_token.map(|at| [a.get(at).copied(), b.get(at).copied()]), rows_compared: compared,
@@ -532,13 +543,9 @@ fn run_cases(ctx: &Ctx<'_>, dump: Option<(&RowDump, &std::path::Path)>) -> Resul
     let verdict_of = |case: &Case, on_chat: &crate::client::Chat, off_chat: &crate::client::Chat| -> Result<Verdict> {
         let (on, off) = (probe_of(on_chat)?, probe_of(off_chat)?);
         let mut verdict = judge(&case.id, on, off);
-        if !verdict.failed() && !(on.cold == !warm && off.cold && off.no_speculation && !on.no_speculation) {
-            verdict.pass = false;
-            verdict.incomparable_steps = None;
-            verdict.reason = "the engine did not honour cold / drafts-off as asked".into();
-        }
+        verdict.require_asked(on, off, warm);
         if warm {
-            let error = recording_error(on, off).map(|error| format!("; {error}")).unwrap_or_default();
+            let error = broken_pair(on, off).map(|error| format!("; {error}")).unwrap_or_default();
             let identical = on_chat.content.as_bytes() == off_chat.content.as_bytes()
                 && on_chat.reasoning.as_bytes() == off_chat.reasoning.as_bytes()
                 && on_chat.tool_calls == off_chat.tool_calls;
@@ -669,15 +676,15 @@ mod tests {
         (base, worker)
     }
 
-    /// What goes wrong in a drafts-on answer: a decode fault from row 50 on, or row 70 is missing, with an error or without.
+    /// What goes wrong in an answer: a decode fault from row 50 on, or row 70 is missing (with an error or without) or recorded twice.
     #[derive(Clone, Copy, PartialEq)]
-    enum Fault { Decode, Error, Missing }
+    enum Fault { Decode, Error, Missing, Twice }
 
     /// An engine whose prompts arrive in waves of `wave` and are prefilled together, except those `alone` names by
     /// attempt (0 the first run of a case) and arm; a prompt prefilled alone gets other bits in every row. `fault`
-    /// plants one in a drafts-on answer.
+    /// plants one by case, attempt and arm.
     fn packing_engine(requests: usize, alone: impl Fn(&str, usize, bool) -> bool + Send + 'static,
-        fault: impl Fn(&str, usize) -> Option<Fault> + Send + 'static) -> (String, std::thread::JoinHandle<Vec<(String, bool)>>) {
+        fault: impl Fn(&str, usize, bool) -> Option<Fault> + Send + 'static) -> (String, std::thread::JoinHandle<Vec<(String, bool)>>) {
         use std::io::{BufRead, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -706,7 +713,7 @@ mod tests {
                 let single = alone(&case, attempt, off);
                 probe.admitted("fake", &[9; 10], 0);
                 probe.prefill_step(if single { 10 } else { 30 });
-                let fault = if off { None } else { fault(&case, attempt) };
+                let fault = fault(&case, attempt, off);
                 for i in 0..TOKENS as usize {
                     let lift = if single { 1e-2 } else { 0.0 } + if i >= 50 && fault == Some(Fault::Decode) { 1e-3 } else { 0.0 };
                     match fault {
@@ -714,6 +721,7 @@ mod tests {
                         Some(Fault::Missing) if i == 70 => {}
                         _ => probe.row(10 + i, &[2.0 + lift, 1.0]),
                     }
+                    if fault == Some(Fault::Twice) && i == 70 { probe.row(10 + i, &[2.0 + lift, 1.0]); }
                     probe.token(0);
                 }
                 seen.push((case, off));
@@ -734,7 +742,7 @@ mod tests {
     fn a_pair_prefilled_in_steps_of_other_sizes_is_repeated_and_then_judged() {
         let s = set(6);
         // Only wave 1 (c3 to c5) runs again, both arms.
-        let (base, engine) = packing_engine(12 + 6, |case, attempt, off| case == "4" && attempt == 0 && off, |_, _| None);
+        let (base, engine) = packing_engine(12 + 6, |case, attempt, off| case == "4" && attempt == 0 && off, |_, _, _| None);
         let value = run_against(&base, &s, None, 3);
         let seen = engine.join().unwrap();
         assert_eq!((value["gate"].as_str(), value["passed"].as_u64()), (Some("pass"), Some(6)), "{value}");
@@ -750,7 +758,7 @@ mod tests {
     #[test]
     fn a_case_that_never_becomes_comparable_leaves_the_gate_incomplete() {
         let s = set(3);
-        let (base, engine) = packing_engine(6 * (1 + REPEATS), |case, _, off| case == "1" && off, |_, _| None);
+        let (base, engine) = packing_engine(6 * (1 + REPEATS), |case, _, off| case == "1" && off, |_, _, _| None);
         let value = run_against(&base, &s, None, 3);
         engine.join().unwrap();
         assert_eq!((value["gate"].as_str(), value["passed"].as_u64()), (Some("incomplete"), Some(2)), "{value}");
@@ -764,14 +772,14 @@ mod tests {
     fn a_decode_fault_fails_at_once_whatever_the_packing() {
         let s = set(3);
         // With the same steps in both arms nothing is repeated.
-        let (base, engine) = packing_engine(6, |_, _, _| false, |case, _| (case == "1").then_some(Fault::Decode));
+        let (base, engine) = packing_engine(6, |_, _, _| false, |case, _, off| (case == "1" && !off).then_some(Fault::Decode));
         let value = run_against(&base, &s, None, 3);
         engine.join().unwrap();
         assert_eq!((value["gate"].as_str(), labels(&value)), (Some("fail"), vec!["lossless", "FAIL", "lossless"]), "{value}");
         assert_eq!(value["rows"][1]["first_row_divergence"], 50);
         // Repeating c0's wave clears no failure and may add one: c1 fails in the first run only, c2 in the repeat only.
         let (base, engine) = packing_engine(12, |case, attempt, off| case == "0" && attempt == 0 && off,
-            |case, attempt| (case == "1" && attempt == 0 || case == "2" && attempt == 1).then_some(Fault::Decode));
+            |case, attempt, off| (!off && (case == "1" && attempt == 0 || case == "2" && attempt == 1)).then_some(Fault::Decode));
         let value = run_against(&base, &s, None, 3);
         engine.join().unwrap();
         assert_eq!((value["gate"].as_str(), labels(&value)), (Some("fail"), vec!["lossless", "FAIL", "FAIL"]), "{value}");
@@ -780,24 +788,38 @@ mod tests {
     #[test]
     fn a_broken_record_fails_at_once_and_no_repeat_replaces_it() {
         let s = set(3);
-        for (fault, why) in [(Fault::Error, "recording with drafts on failed: decode row: copy failed"), (Fault::Missing, "token")] {
+        for (fault, why) in [(Fault::Error, "drafts on: recording failed: decode row: copy failed"),
+            (Fault::Missing, "drafts on: no row for 1 of 128 tokens, first token 70")] {
             // c1 is packed differently and its drafts-on record breaks at row 70; a repeat would be clean. Nothing is repeated.
-            let (base, engine) = packing_engine(6, |case, _, off| case == "1" && off, move |case, attempt|
-                (case == "1" && attempt == 0).then_some(fault));
+            let (base, engine) = packing_engine(6, |case, _, off| case == "1" && off, move |case, attempt, off|
+                (!off && case == "1" && attempt == 0).then_some(fault));
             let value = run_against(&base, &s, None, 3);
             engine.join().unwrap();
             assert_eq!((value["gate"].as_str(), labels(&value)), (Some("fail"), vec!["lossless", "FAIL", "lossless"]), "{value}");
             assert_eq!(value["rows"][1]["first_row_divergence"], 0);
             assert!(value["set_aside"].is_null());
-            if fault == Fault::Error {
-                assert_eq!(value["summary"], format!("dflash: 2/3 lossless; c1: {why}"));
-            }
+            assert_eq!(value["summary"], format!("dflash: 2/3 lossless; c1: {why}"));
             // It breaks in the first repeat: that ends the case, and the second repeat never runs.
-            let (base, engine) = packing_engine(12, |case, _, off| case == "1" && off, move |case, attempt|
-                (case == "1" && attempt == 1).then_some(fault));
+            let (base, engine) = packing_engine(12, |case, _, off| case == "1" && off, move |case, attempt, off|
+                (!off && case == "1" && attempt == 1).then_some(fault));
             let value = run_against(&base, &s, None, 3);
             engine.join().unwrap();
             assert_eq!((value["gate"].as_str(), labels(&value)), (Some("fail"), vec!["lossless", "FAIL", "lossless"]), "{value}");
+        }
+    }
+
+    #[test]
+    fn a_repeat_whose_arms_lack_or_double_the_same_row_does_not_pass() {
+        let s = set(3);
+        for (fault, why) in [(Fault::Missing, "no row"), (Fault::Twice, "more than one row")] {
+            // c1 is packed differently at first; its repeat packs alike and has equal ids and hashes, but both arms break at row 70.
+            let (base, engine) = packing_engine(12, |case, attempt, off| case == "1" && attempt == 0 && off,
+                move |case, attempt, _| (case == "1" && attempt == 1).then_some(fault));
+            let value = run_against(&base, &s, None, 3);
+            engine.join().unwrap();
+            assert_eq!((value["gate"].as_str(), labels(&value)), (Some("fail"), vec!["lossless", "FAIL", "lossless"]), "{value}");
+            let why = format!("{why} for 1 of 128 tokens, first token 70");
+            assert_eq!(value["summary"], format!("dflash: 2/3 lossless; c1: drafts on: {why}; drafts off: {why}"));
         }
     }
 
@@ -819,23 +841,34 @@ mod tests {
             assert!(!verdict.pass && verdict.failed() == failed, "{why}: {verdict:?}");
         }
         assert!(case((&plain, &[942]), (&plain, &[64])).pass, "identical rows pass whatever the packing");
-        // Every way a record can be broken, on either arm of a pair that would otherwise not be comparable.
+        // Every way a record can be broken, on either arm of a pair that would otherwise pass or not be comparable.
         for (why, broken) in [("a recording error", (|r| r.error = Some("copy failed".into())) as fn(&mut ProbeRecord)),
             ("a missing last row", |r| { r.rows.pop(); }), ("a missing inner row", |r| { r.rows.remove(1); }),
             ("a row twice", |r| { let row = r.rows[1].clone(); r.rows.insert(1, row); }),
             ("another prompt", |r| r.prompt_ids[0] = 1), ("no tokens", |r| r.generated.clear())] {
-            for arm in 0..2 {
-                let mut pair = [with(&moved, &[942], false), with(&plain, &[64], true)];
+            for (arm, hashes) in [(0, &moved), (1, &moved), (0, &plain), (1, &plain)] {
+                let mut pair = [with(hashes, &[942], false), with(&plain, &[64], true)];
                 assert!(!judge("a", &pair[0], &pair[1]).failed());
                 broken(&mut pair[arm]);
                 let verdict = judge("a", &pair[0], &pair[1]);
                 assert!(verdict.failed(), "{why}, arm {arm}: {verdict:?}");
             }
         }
+        // An arm that did not run as asked, in a pair packed differently.
+        for unasked in [(|on, _| on.cold = false) as fn(&mut ProbeRecord, &mut ProbeRecord), |on, _| on.no_speculation = true,
+            |_, off| off.cold = false, |_, off| off.no_speculation = false] {
+            let (mut on, mut off) = (with(&moved, &[942], false), with(&plain, &[64], true));
+            let mut verdict = judge("a", &on, &off);
+            verdict.require_asked(&on, &off, false);
+            assert!(!verdict.failed(), "as asked: {verdict:?}");
+            unasked(&mut on, &mut off);
+            verdict.require_asked(&on, &off, false);
+            assert!(verdict.failed() && verdict.reason.contains("did not honour"), "{verdict:?}");
+        }
         let mut failed = with(&plain, &[64], true);
         failed.error = Some("copy failed".into());
         let verdict = judge("a", &with(&plain, &[64], false), &failed);
-        assert!(verdict.failed() && verdict.reason == "recording with drafts off failed: copy failed", "identical rows don't excuse it: {verdict:?}");
+        assert!(verdict.failed() && verdict.reason == "drafts off: recording failed: copy failed", "identical rows don't excuse it: {verdict:?}");
     }
 
     fn run_fake(set: &CaseSet, dump: Option<(&RowDump, &std::path::Path)>) -> (Value, Vec<ProbeSpec>) {
@@ -1173,7 +1206,7 @@ mod tests {
     fn missing_drafted_rows_fail() {
         let v = judge("a", &record(&[1, 2, 3], &["x", "y"], false), &record(&[1, 2, 3], &["x", "y", "z"], true));
         assert!(!v.pass);
-        assert!(v.reason.contains("recorded 2 of 3 rows (1 missing)"), "{}", v.reason);
+        assert_eq!(v.reason, "drafts on: no row for 1 of 3 tokens, first token 2");
         assert!(!judge("a", &record(&[], &[], false), &record(&[], &[], true)).pass);
     }
 
