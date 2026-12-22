@@ -1418,12 +1418,39 @@ def validate_golden_cli(state, arm, text):
 
 def check_flash_next_programs(name, slot, options, env):
     """Both Qwen architectures share qwen4-golden. Only Flash Next uses qwen4_*."""
-    config = json.loads(checkpoint_config(options['--snapshot']).read_text())
+    source = f"arm {name}: {slot['instance']}:{slot['slot']}"
+
+    def read_object(path):
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError) as error:
+            raise ValueError(f'{source} cannot read {path}: {error}') from None
+        if not isinstance(data, dict):
+            raise ValueError(f'{source} expected a JSON object in {path}')
+        return data
+
+    config = read_object(checkpoint_config(options['--snapshot']))
     # Match Qwen4Config::from_config, including text-only Flash Next snapshots.
     family = checkpoint_family.FAMILIES.get(config.get('model_type'))
     text = config.get('text_config') or config
     if family == 'qwen4_moe' or (family != 'qwen4' and text.get('model_type') != 'qwen4_exp_text'):
         return
+
+    # Respect the sealed CLI's choices first. When no choices are advertised,
+    # also recognize boolish spellings so an enabled feature cannot be skipped.
+    def enabled(flag):
+        return str(options.get(flag)).strip().lower() in ('true', '1', 'yes', 'on')
+
+    # DecodeRowsSetting accepts auto or a positive integer. Flash Next's
+    # DecodeRowSupport caps the request at 128, including intermediate sizes.
+    setting = options.get('--decode-rows')
+    setting = '64' if setting is None or setting.strip().lower() == 'auto' else setting.strip()
+    try:
+        rows = int(setting)
+        if not re.fullmatch(r'\+?[0-9]+', setting) or not 1 <= rows <= 128:
+            raise ValueError
+    except ValueError:
+        raise ValueError(f'{source} --decode-rows must be auto or an integer in 1..128 for Flash Next') from None
 
     # FixedProgram sites shared by whole layers and head split. Live rows, PLE
     # and qwen42_* depend on the execution path.
@@ -1431,25 +1458,23 @@ def check_flash_next_programs(name, slot, options, env):
     if options.get('--split-device') is None and 'CUTEAFD_QWEN_SPLIT_DEVICE' not in env:
         required.add('qwen4_shared')  # Head-split layers use qwen42_shared.
     # Mirror qwen4::required_fp8_programs for the selected core, KV and head.
-    if options.get('--fp8-decode') == 'true':
-        rows = (options.get('--decode-rows') or 'auto').strip().lower()
-        decode = 64 if rows == 'auto' or int(rows) <= 64 else 128
+    if enabled('--fp8-decode'):
+        decode = 64 if rows <= 64 else 128
         required.update(f'qwen4_{op}_w8_m{cap}' for cap in (decode, 4096)
                         for op in ('gdn', 'attn_projection', 'attn_o'))
         key, _, value = (options.get('--gqa-kv-cache') or 'fp8').partition(':')
         layout = key if not value or key == value else f'{key}_{value}'
         required.add('qwen4_attn_post_c' + ('' if layout == 'bf16' else f'_kv_{layout}'))
-    if options.get('--mtp-fp8-head') == 'true':
+    if enabled('--mtp-fp8-head'):
         required.add('qwen4_head_fp8')
 
     path = Path(slot['root']) / 'workspace/.cuteafd-wip/PROGRAMS.json'
-    manifest = json.loads(path.read_text())
-    programs = manifest.get('programs') if isinstance(manifest, dict) else None
+    programs = read_object(path).get('programs')
     if not isinstance(programs, list):
-        raise ValueError(f'arm {name}: {path} lacks a programs array')
+        raise ValueError(f'{source} {path} lacks a programs array')
     missing = required.difference(p['name'] for p in programs if isinstance(p, dict) and isinstance(p.get('name'), str))
     if missing:
-        raise ValueError(f"arm {name}: {slot['instance']}:{slot['slot']} PROGRAMS.json lacks Flash Next "
+        raise ValueError(f"{source} PROGRAMS.json lacks Flash Next "
                          f"programs {', '.join(sorted(missing))}; use a coordinator slot exported with qwen4")
 
 
