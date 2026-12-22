@@ -1836,9 +1836,9 @@ one part at INT8 is a diagnostic, not INT8 decode.
   experts with `fq5` codes and `DECODE_ROWS` above 64 are refused with a message that names the reason.
 - **Checkpoints with three or more expert codes,** or two codes that no pair program decodes, run general programs that
   read each layer's codes at launch, up to four codes in a layer. They have the same choices: 16-bit decode by default,
-  INT8 with `int8`. Prefill follows `EXL3_PREFILL` as for other FITQ 2.0 checkpoints. Qwen4 MoE and NemoChonk have
-  these programs; other families refuse such a checkpoint by name. A bundled MTP drafter picks its programs by its own
-  experts' codes and runs them at 16 bits.
+  INT8 with `int8`. Prefill follows `EXL3_PREFILL` as for other FITQ 2.0 checkpoints. GLM 5.3 Flash, Qwen4 MoE and
+  NemoChonk have these programs; other families refuse such a checkpoint by name. A bundled MTP drafter picks its
+  programs by its own experts' codes and runs them at 16 bits.
 - **Programs:** the package must carry them. They are off by default: build with `-DCUTEAFD_FITQ_A8_DECODE=ON`, or
   `CUTEAFD_WIP_FITQ_A8_DECODE=ON` for a WIP slot. This adds one dense core program per projection shape
   and one input step per input width (`trellis_..._a8_decode`), and the routed exports `m1-a8-decode`, `m16-a8-decode` and `m64-a8-decode`.

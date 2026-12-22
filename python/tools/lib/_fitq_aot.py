@@ -31,7 +31,7 @@ FITQ_NATIVE_TAGS = {
 _SLOT_L = (20050, 20075, 20100, 20125, 20150, 20175, 2020, 10325)
 _SLOT_M = (*_SLOT_L, 2030, 10235)
 # Only the families whose loader binds slot layers have one.
-FITQ_SLOT_GEOMETRIES = ("qwen4moe", "nemochonk_nano", "nemochonk_flash")
+FITQ_SLOT_GEOMETRIES = ("glmf", "qwen4moe", "nemochonk_nano", "nemochonk_flash")
 FITQ_SLOT_CLASSES = {"L": _SLOT_L, "M": _SLOT_M, "H": (*_SLOT_M, 4, 10345, 1046)}
 _LOW_TAGS = {20050: "fq0p5", 20075: "fq0p75", 20100: "fq1", 20125: "fq1p25", 20150: "fq1p5", 20175: "fq1p75"}
 FITQ_SLOT_TAGS = {

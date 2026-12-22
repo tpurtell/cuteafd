@@ -15,7 +15,9 @@ use crate::shared::{
     },
 };
 use anyhow::{Context, Result, ensure};
-use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::{DenseRank, layer_leaf};
+use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::{
+    DenseRank, layer_leaf, routed_programs,
+};
 pub use routed::load_routed;
 use std::collections::BTreeMap;
 
@@ -40,7 +42,7 @@ pub fn admit_local<'a>(
     process: ProcessOwners,
 ) -> Result<(AdmittedGlmf, Vec<DenseRank<'a>>)> {
     validate_geometry(&input)?;
-    let requests = rtx_requests(&input, package, policy)?;
+    let requests = rtx_requests(view, &input, package, policy)?;
     admit_rtx(
         view,
         input,
@@ -59,15 +61,63 @@ fn validate_geometry(input: &GlmfInputs<'_>) -> Result<()> {
 }
 
 fn rtx_requests(
+    view: &CheckpointView,
     input: &GlmfInputs<'_>,
     package: &std::path::Path,
     policy: Policy,
 ) -> Result<Vec<(String, usize)>> {
+    use cuteafd_core::{Exl3RowPolicy, ExpertGeometry};
+    use cuteafd_loader_io::Exl3Codebook;
+    use cuteafd_loader_placement::{
+        formats::fitq2::Fitq2RoutedPrograms, placement::rtx_onboard::routed_capacity_manifest,
+    };
     let rows = cuteafd_loader_glm5_flash::serving_capacity::glmf_expert_rows(
         input.prefill_rows,
         input.decode_rows,
     );
-    Ok(routed::requests(package, input.gpus.len(), usize::try_from(rows)?, policy)?.owners)
+    let programs = routed_programs(view)?;
+    let routed_policy = programs.map_or_else(|| policy.into(), |p| p.rtx(policy, Policy::Exact));
+    let rows_usize = usize::try_from(rows)?;
+    let owners = routed::requests(package, input.gpus.len(), rows_usize, routed_policy)?.owners;
+    if let Some(programs) = programs {
+        let row_policy = Exl3RowPolicy::for_geometry(ExpertGeometry::GLM5_FLASH);
+        for capacity in routed_policy.capacities(row_policy, rows_usize)? {
+            let meta =
+                routed_capacity_manifest(package, Exl3Codebook::FitqF32, capacity, routed_policy)?;
+            let is_slots = meta.get("fitq2_slots").is_some();
+            match programs {
+                Fitq2RoutedPrograms::Paired(pair) => {
+                    ensure!(
+                        !is_slots
+                            && meta
+                                .get("bits")
+                                .and_then(|v| v.as_array())
+                                .is_some_and(|bits| {
+                                    bits.iter()
+                                        .map(|b| b.as_u64().and_then(|n| usize::try_from(n).ok()))
+                                        .eq(pair.into_iter().map(Some))
+                                }),
+                        "GLM Flash paired FITQ 2.0 checkpoint requires paired {pair:?} export at {}",
+                        routed_policy.export(capacity)
+                    );
+                }
+                Fitq2RoutedPrograms::Slots(slots) => {
+                    ensure!(
+                        is_slots
+                            && meta
+                                .get("fitq2_slots")
+                                .and_then(|s| s.get("slot_class"))
+                                .and_then(|v| v.as_str())
+                                == Some(slots.class.name()),
+                        "GLM Flash FITQ 2.0 slot checkpoint requires slot class {} export at {}",
+                        slots.class.name(),
+                        routed_policy.export(capacity)
+                    );
+                }
+            }
+        }
+    }
+    Ok(owners)
 }
 
 /// Validate one explicit RTX prefix plus Spark TP suffix. Supply an RTX package
@@ -172,7 +222,12 @@ fn solve_split<'a>(
         );
         vec![]
     } else {
-        rtx_requests(&input, rtx_package.context("missing RTX package")?, policy)?
+        rtx_requests(
+            view,
+            &input,
+            rtx_package.context("missing RTX package")?,
+            policy,
+        )?
     };
     let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
     let backend = SparkBackend::Exl3(cuteafd_core::Exl3RowPolicy::for_geometry(geometry));
@@ -274,7 +329,7 @@ pub fn load_local_with_mtp<'a>(
 ) -> Result<LocalMtpMount<'a>> {
     use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::admit_rtx_with_mtp;
     validate_geometry(&input)?;
-    let requests = rtx_requests(&input, package, policy)?;
+    let requests = rtx_requests(view, &input, package, policy)?;
     let ordinals = devices.iter().map(|d| d.id).collect::<Vec<_>>();
     let (admitted, plans, draft) = admit_rtx_with_mtp(
         view,
@@ -845,6 +900,246 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// CPU test for GLM Flash FITQ 2.0 slot-ABI MTP draft mounting and `DraftBank::requests`
+    /// (repo generators `generate_fixture_with_codes` & `generate_sparse_checkpoint`, no
+    /// synthetic `np.zeros`; live serving verification remains deferred until a real GLM Flash
+    /// FITQ 2.0 slot checkpoint exists after `#1028`/Ask `#333`).
+    #[test]
+    fn glmf_fitq2_mtp_slot_mount_and_draft_bank() -> Result<()> {
+        use crate::shared::experts::rtx::exl3::fitq2::fixture::{
+            write_rtx_package, write_rtx_slot_package,
+        };
+        use cuteafd_core::ExpertGeometry;
+        use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::generate_fixture_with_codes;
+        use cuteafd_loader_io::formats::{
+            exl3_storage::{FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2, FITQ_FQ_TIERS},
+            fitq2::{
+                fixture::{FixtureLinearSpec, generate_sparse_checkpoint},
+                slots::{SLOT_SENTINEL_BYTES, SlotClass},
+            },
+        };
+        use cuteafd_loader_placement::{
+            formats::fitq2::{
+                ExpertTileOrder, Fitq2RoutedAbi, plan_routed_layer_staging_abi,
+                plan_routed_staging_abi,
+            },
+            serving_capacity::{Exl3Epilogue, Exl3WorkspaceLayout},
+        };
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 8 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device {
+            library: &library,
+            id: 0,
+        };
+        let order = ExpertTileOrder::InputMajor;
+
+        // 1. Miniature generated checkpoint: 3-code slot backbone + 3-code slot MTP (`fq1p25/fq1p75/fq2`).
+        {
+            let dir = tempfile::tempdir_in(fixture.directory())?;
+            generate_fixture_with_codes(
+                dir.path(),
+                256,
+                256,
+                0,
+                Some("fq6"),
+                &[&["fq1p25", "fq1p75", "fq2"], &["fq2"]],
+                &["fq1p25", "fq1p75", "fq2"],
+            )?;
+            let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+            let cfg = super::super::GlmNextConfig::from_hf(&view.config()?)?;
+            let backbone = DenseRank::prepared(&view, 0, 1, None, 0)?.unwrap();
+            assert_eq!(
+                plan_routed_staging_abi(&view, 1, 0, false, false, order, Fitq2RoutedAbi::Slots)?
+                    .len(),
+                2
+            );
+            let plan = DenseRank::mtp(&view, order)?;
+            let bank = plan.mtp_routed().unwrap();
+            assert_eq!(bank.abi, Fitq2RoutedAbi::Slots);
+            assert_eq!(bank.tiers.len(), 3);
+            let (_, weights) = mount_dense_with_mtp(&[device], &[backbone], &plan)?;
+            let routed = weights.mtp_routed.unwrap();
+            assert_eq!(routed.abi(), Fitq2RoutedAbi::Slots);
+            assert_eq!(routed.layer(), cfg.layers);
+            assert_eq!(routed.tiers(), &[FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2]);
+            let mut host = HostArenaSink::new(bank.arena_layout("mtp-slot-ref")?);
+            let bank_stats = stage_routed_layer(view.snapshot(), bank, &mut host)?;
+            host.verify_complete()?;
+            assert_eq!(bank_stats, routed.stats);
+            for (name, bytes) in &bank.arena_regions {
+                let buf = routed.buffer(name)?;
+                assert_eq!(buf.bytes, *bytes);
+                let mut got = vec![0; buf.bytes];
+                library.copy_d2h_quiescent(&mut got, buf)?;
+                assert_eq!(got, host.view_bytes(name)?);
+            }
+            assert!(
+                routed
+                    .requests(dir.path(), 1)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("geometry")
+            );
+        }
+
+        // 2. Native GLM Flash geometry (H=4096, I=2048, E=288, layer 45) `DraftBank::requests`:
+        //    Class L C6-eligible vs Class M non-C6 + exact SparkInfer `f59acd76fc8f` workspace
+        //    bytes (including `slot_sentinel`) + fail-closed checks.
+        fixture.extent_only(&library)?;
+        let geometry = ExpertGeometry::GLM5_FLASH;
+        let mount_native_mtp = |codes: &[&str]| -> Result<(tempfile::TempDir, DraftBank<'_>)> {
+            let dir = tempfile::tempdir_in(fixture.directory())?;
+            let mut linears = Vec::with_capacity(288 * 3);
+            for expert in 0..288 {
+                let code = codes[expert % codes.len()];
+                for (leaf, shape, sign) in [
+                    ("gate_proj", [2048, 4096], "hidden"),
+                    ("up_proj", [2048, 4096], "hidden"),
+                    ("down_proj", [4096, 2048], "intermediate"),
+                ] {
+                    linears.push(FixtureLinearSpec {
+                        record_name: format!(
+                            "model.language_model.layers.45.mlp.experts.{expert}.{leaf}.weight"
+                        ),
+                        layer: 45,
+                        role: "proj".into(),
+                        shape,
+                        code: code.into(),
+                        sign_in: sign.into(),
+                        shard: 0,
+                    });
+                }
+            }
+            generate_sparse_checkpoint(
+                dir.path(),
+                1,
+                46,
+                Some(Some(128)),
+                &[("hidden", 4096, 45, 0), ("intermediate", 2048, 45, 0)],
+                &linears,
+                &[],
+            );
+            let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+            let plan = plan_routed_layer_staging_abi(
+                &view,
+                "model.language_model.layers.45.mlp",
+                1,
+                0,
+                1,
+                0,
+                false,
+                false,
+                order,
+                Fitq2RoutedAbi::Slots,
+            )?;
+            let layout = plan.arena_layout("glmf/mtp/slot")?;
+            let arena = DeviceWeightArena::new(
+                device,
+                layout,
+                cuteafd_core::memory_layout::ArenaTag::drafter_weights("glmf/draft"),
+            )?;
+            let mut sink = DeviceWeightArenaSink::new(device, &arena)?;
+            let stats = stage_routed_layer(view.snapshot(), &plan, &mut sink)?;
+            let _ = sink.into_allocations()?;
+            // SAFETY: `plan` was just staged completely into `arena` and verified by `into_allocations`.
+            let bank = unsafe { DraftBank::mounted(&plan, &arena, stats)? };
+            Ok((dir, bank))
+        };
+
+        let pkg_l = tempfile::tempdir()?;
+        let pkg_l_no_c6 = tempfile::tempdir()?;
+        let pkg_m = tempfile::tempdir()?;
+        let pkg_paired = tempfile::tempdir()?;
+        write_rtx_slot_package(
+            pkg_l.path(),
+            geometry,
+            1,
+            SlotClass::L,
+            order,
+            [12, 0],
+            "fp32",
+            &[1, 80, 128],
+            true,
+            false,
+        )?;
+        write_rtx_slot_package(
+            pkg_l_no_c6.path(),
+            geometry,
+            1,
+            SlotClass::L,
+            order,
+            [12, 0],
+            "fp32",
+            &[1, 80, 128],
+            false,
+            false,
+        )?;
+        write_rtx_slot_package(
+            pkg_m.path(),
+            geometry,
+            1,
+            SlotClass::M,
+            order,
+            [12, 0],
+            "fp32",
+            &[1, 80, 128],
+            false,
+            false,
+        )?;
+        write_rtx_package(
+            pkg_paired.path(),
+            geometry,
+            1,
+            FITQ_FQ_TIERS,
+            order,
+            [12, 0],
+            "fp32",
+            false,
+        )?;
+
+        let (_dir_l, bank_l) = mount_native_mtp(&["fq1p25", "fq1p75", "fq2"])?;
+        assert_eq!(bank_l.abi(), Fitq2RoutedAbi::Slots);
+        let [scratch_l, out_l] = bank_l.requests(pkg_l.path(), 80)?;
+        assert_eq!(out_l, 80 * 4096 * 4);
+        let manifests_l = ["m1-c6", "m80-c6"].map(|name| {
+            serde_json::from_slice(&std::fs::read(pkg_l.path().join(name).join("v41_exl3.json")).unwrap())
+                .unwrap()
+        });
+        let layout_l = Exl3WorkspaceLayout::from_manifests(&manifests_l, true, Exl3Epilogue::Sum)?;
+        assert_eq!(
+            layout_l
+                .owners
+                .iter()
+                .filter(|o| o.name.ends_with(".slot_sentinel") && o.bytes == SLOT_SENTINEL_BYTES as u64)
+                .count(),
+            2
+        );
+        let expected_scratch_l: usize = layout_l.owners.iter().map(|o| o.bytes as usize).sum();
+        assert_eq!(scratch_l, expected_scratch_l);
+        // Missing `m80-c6` and paired package both fail closed.
+        assert!(bank_l.requests(pkg_l_no_c6.path(), 80).is_err());
+        assert!(bank_l.requests(pkg_paired.path(), 80).is_err());
+
+        let (_dir_m, bank_m) = mount_native_mtp(&["fq1p25", "fq2p5", "fq3"])?;
+        assert_eq!(bank_m.abi(), Fitq2RoutedAbi::Slots);
+        let [scratch_m, out_m] = bank_m.requests(pkg_m.path(), 80)?;
+        assert_eq!(out_m, 80 * 4096 * 4);
+        let manifests_m = ["m1", "m80"].map(|name| {
+            serde_json::from_slice(&std::fs::read(pkg_m.path().join(name).join("v41_exl3.json")).unwrap())
+                .unwrap()
+        });
+        let layout_m = Exl3WorkspaceLayout::from_manifests(&manifests_m, true, Exl3Epilogue::Sum)?;
+        let expected_scratch_m: usize = layout_m.owners.iter().map(|o| o.bytes as usize).sum();
+        assert_eq!(scratch_m, expected_scratch_m);
+        // Wrong slot class (L for M) and paired package both fail closed.
+        assert!(bank_m.requests(pkg_l.path(), 80).is_err());
+        assert!(bank_m.requests(pkg_paired.path(), 80).is_err());
         Ok(())
     }
 }

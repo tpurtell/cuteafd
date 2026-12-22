@@ -625,8 +625,8 @@ _FITQ2_TILE_ORDER = 'input_major'
 _FITQ2_ROTATION = 128
 _FITQ2_FAMILIES = frozenset({'glm5_flash', 'qwen4_moe', 'nemochonk'})
 _FITQ2_DENSE_FAMILIES = frozenset({'muse_glimmer'})
-# The families whose loader binds the FITQ 2.0 slot packages (#1053).
-_FITQ2_SLOT_FAMILIES = frozenset({'qwen4_moe', 'nemochonk'})
+# The families whose loader binds the FITQ 2.0 slot packages (#1053, #1106).
+_FITQ2_SLOT_FAMILIES = frozenset({'glm5_flash', 'qwen4_moe', 'nemochonk'})
 _FITQ2_NAME_KEYS = frozenset({'embedding', 'experts', 'head', 'layers'})
 _FITQ2_ROUTED_MARKERS = {
     'fq0p5': 20050,

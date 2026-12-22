@@ -1784,6 +1784,50 @@ pub mod fitq2_fixture {
         }
         Ok(())
     }
+
+    /// Write an SM121 FITQ 2.0 slot package (`m<c>` + optional `m<c>-a8`) matching
+    /// SparkInfer `f59acd76fc8f` buffer sizes and aliasing rules.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_spark_fitq2_slot_package(
+        root: &Path,
+        geometry: ExpertGeometry,
+        routed_tp: usize,
+        ep_groups: usize,
+        class: cuteafd_loader_io::formats::fitq2::slots::SlotClass,
+        tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+        capacities: &[u32],
+        output_dtype: &str,
+        with_a8: bool,
+    ) -> Result<()> {
+        use crate::shared::experts::{
+            exl3::execution::Exl3Prefill,
+            rtx::exl3::fitq2::fixture::slot_export_manifest,
+        };
+        use cuteafd_loader_io::formats::fitq2::slots::SlotKernel;
+        for &cap in capacities {
+            let prefill = cap > Exl3Prefill::DECODE_ROWS;
+            let main_kernel = if prefill {
+                SlotKernel::A16Prefill
+            } else {
+                SlotKernel::A16Decode
+            };
+            let dir = root.join(format!("m{cap}"));
+            std::fs::create_dir_all(&dir)?;
+            let doc = slot_export_manifest(
+                geometry, routed_tp, ep_groups, class, main_kernel, tile_order, [12, 1], output_dtype, cap,
+            );
+            std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec_pretty(&doc)?)?;
+            if with_a8 && prefill && geometry.activation.is_gated() {
+                let a8_dir = root.join(format!("m{cap}-a8"));
+                std::fs::create_dir_all(&a8_dir)?;
+                let a8_doc = slot_export_manifest(
+                    geometry, routed_tp, ep_groups, class, SlotKernel::A8Prefill, tile_order, [12, 1], output_dtype, cap,
+                );
+                std::fs::write(a8_dir.join("v41_exl3.json"), serde_json::to_vec_pretty(&a8_doc)?)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

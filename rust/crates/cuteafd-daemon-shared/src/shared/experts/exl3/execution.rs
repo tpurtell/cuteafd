@@ -2158,9 +2158,10 @@ impl<'a> Exl3Execution<'a> {
         )?;
         let meta: Manifest = serde_json::from_value(value)?;
         ensure!(
-            meta.bits == cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS
-                && meta.output_dtype == "fp32",
-            "GLM Flash m{capacity} needs the native SM120 FITQ 2.0 Q2/Q3 TP{tp} export"
+            meta.output_dtype == "fp32"
+                && (meta.slots()?.is_some()
+                    || meta.bits == cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS),
+            "GLM Flash m{capacity} needs the native SM120 FITQ 2.0 Q2/Q3 or slot-class TP{tp} export"
         );
         Ok(())
     }

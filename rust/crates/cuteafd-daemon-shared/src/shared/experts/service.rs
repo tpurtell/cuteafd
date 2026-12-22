@@ -391,9 +391,58 @@ impl Fitq2SparkSource {
                     qwen4_catalog: None,
                 })
             }
+            "glm5_flash" => {
+                let cfg = cuteafd_loader_glm5_flash::families::glm5_flash::GlmNextConfig::from_hf(
+                    &cfg_json,
+                )?;
+                glmf_fitq2::validate_geometry(&cfg)?;
+                let programs =
+                    cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::routed_programs(
+                        view,
+                    )?
+                    .context("GLM Flash FITQ 2.0 manifest contains zero routed backbone layers")?;
+                let mut layer_prefixes = BTreeMap::new();
+                for (layer, &is_dense) in cfg.dense.iter().enumerate() {
+                    if is_dense {
+                        continue;
+                    }
+                    let short = format!("model.layers.{layer}.mlp");
+                    let long = format!("model.language_model.layers.{layer}.mlp");
+                    let mut names = [short, long].into_iter().filter(|name| {
+                        let prefix = format!("{name}.experts.");
+                        manifest
+                            .records
+                            .range(prefix.clone()..)
+                            .next()
+                            .is_some_and(|(key, _)| key.starts_with(&prefix))
+                    });
+                    let prefix = names.next().with_context(|| {
+                        format!("GLM Flash FITQ 2.0 routed layer {layer} missing from manifest")
+                    })?;
+                    ensure!(
+                        names.next().is_none(),
+                        "GLM Flash FITQ 2.0 routed layer {layer} has conflicting prefixes"
+                    );
+                    layer_prefixes.insert(layer, prefix);
+                }
+                ensure!(
+                    !layer_prefixes.is_empty(),
+                    "GLM Flash FITQ 2.0 config declares zero routed layers"
+                );
+                Ok(Self {
+                    family: "glm5_flash",
+                    view: view.clone(),
+                    geometry: ExpertGeometry::GLM5_FLASH,
+                    layer_prefixes,
+                    tiers: programs.bits().to_vec(),
+                    abi: programs.abi(),
+                    supported_worlds: vec![1, 2, 4, 8],
+                    qwen4_catalog: None,
+                })
+            }
             other => anyhow::bail!(
                 "native FITQ 2.0 Spark expert worker does not support family {other:?} \
-                 (supported: qwen4_moe, nemochonk)"
+                 (supported: glm5_flash, qwen4_moe, nemochonk)"
             ),
         }
     }
@@ -491,6 +540,13 @@ impl Fitq2SparkSource {
                     config.rank
                 ),
             };
+            if self.family == "glm5_flash" {
+                ensure!(
+                    order == ExpertTileOrder::InputMajor,
+                    "GLM Flash FITQ 2.0 Spark rank {} m{cap} requires option_c_input_major, got {order:?}",
+                    config.rank
+                );
+            }
             if let Some(prev) = tile_order {
                 ensure!(
                     prev == order,
@@ -602,7 +658,7 @@ pub(super) enum Experts {
     Catalog(OfficialV41Catalog),
     /// Qwen4 MoE's own unit-major FP8 inventory. It has no expert catalog.
     Qwen4Moe(cuteafd_loader_qwen4::placement::families::qwen4::moe_experts::mount::ExpertSources),
-    /// Native FITQ 2.0 checkpoints (`fitq_manifest.json` + `.fitq` shards, Qwen4 MoE & NemoChonk).
+    /// Native FITQ 2.0 checkpoints (`fitq_manifest.json` + `.fitq` shards, GLM Flash, Qwen4 MoE & NemoChonk).
     Fitq2(Fitq2SparkSource),
 }
 
@@ -3349,6 +3405,231 @@ mod fitq2_service_tests {
 
         // 3. Unsupported family with FITQ 2.0 manifest fails closed in Experts::open.
         assert!(Experts::open(&q_cfg2, &q_view, "unknown_family").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn fitq2_spark_worker_opens_admits_and_plans_glm5_flash_paired_and_slots() -> Result<()> {
+        use crate::shared::placement::fitq2_fixture::{
+            write_spark_fitq2_package, write_spark_fitq2_slot_package,
+        };
+        use cuteafd_loader_io::formats::{
+            exl3_storage::FITQ_FQ_TIERS,
+            fitq2::{
+                fixture::{generate_sparse_checkpoint, FixtureLinearSpec},
+                slots::SlotClass,
+            },
+        };
+        use cuteafd_loader_placement::formats::fitq2::{ExpertTileOrder, Fitq2RoutedAbi};
+
+        let write_glmf = |dir: &std::path::Path, layer_codes: &[(i64, &[&str])]| -> Result<()> {
+            let mut linears = Vec::new();
+            for &(layer, codes) in layer_codes {
+                for expert in 0..288usize {
+                    let code = codes[expert % codes.len()];
+                    for (leaf, shape, sign) in [
+                        ("gate_proj", [2048, 4096], "hidden"),
+                        ("up_proj", [2048, 4096], "hidden"),
+                        ("down_proj", [4096, 2048], "intermediate"),
+                    ] {
+                        linears.push(FixtureLinearSpec {
+                            record_name: format!("model.layers.{layer}.mlp.experts.{expert}.{leaf}.weight"),
+                            layer,
+                            role: "proj".into(),
+                            shape,
+                            code: code.into(),
+                            sign_in: sign.into(),
+                            shard: 0,
+                        });
+                    }
+                }
+            }
+            generate_sparse_checkpoint(
+                dir,
+                1,
+                45,
+                Some(Some(128)),
+                &[("hidden", 4096, 44, 0), ("intermediate", 2048, 44, 0)],
+                &linears,
+                &[],
+            );
+            let path = dir.join("config.json");
+            let generated: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+            let mut attention = vec!["linear_attention"; 44];
+            attention.push("deepseek_sparse_attention");
+            let mut mlp = vec!["dense"; 45];
+            for &(layer, _) in layer_codes {
+                mlp[layer as usize] = "sparse";
+            }
+            let config = serde_json::json!({
+                "model_type": "glm5_next",
+                "quantization_config": generated["quantization_config"],
+                "num_hidden_layers": 45,
+                "mlp_layer_types": mlp,
+                "layer_types": attention,
+                "hidden_size": 4096,
+                "vocab_size": 8192,
+                "intermediate_size": 2048,
+                "n_routed_experts": 288,
+                "num_experts_per_tok": 8,
+                "moe_intermediate_size": 2048,
+                "swiglu_limit": 10.0,
+                "hc_mult": 4,
+                "mla_use_nope": true,
+                "num_attention_heads": 2,
+                "q_lora_rank": 256,
+                "kv_lora_rank": 512,
+                "qk_nope_head_dim": 128,
+                "v_head_dim": 128,
+                "index_topk": 64,
+                "index_head_dim": 128,
+                "index_n_heads": 2,
+                "index_kpool": 4,
+                "linear_attn_config": {
+                    "num_heads": 16,
+                    "head_dim": 128,
+                    "short_conv_kernel_size": 4,
+                    "gate_lower_bound": -5.0
+                }
+            });
+            std::fs::write(path, serde_json::to_vec(&config)?)?;
+            Ok(())
+        };
+
+        let rings = cuteafd_loader_plan::plan::layout::configured_spark_rings()?;
+        let backend = cuteafd_loader_plan::plan::spark_executions::SparkBackend::Exl3(
+            Exl3RowPolicy::for_geometry(ExpertGeometry::GLM5_FLASH),
+        );
+        let exec = cuteafd_loader_plan::plan::spark_executions::admit_family(
+            "glm5_flash",
+            &backend.exports(),
+            Some(backend.decode_handoff_rows(64)),
+            256,
+            2,
+        )?;
+        let model = ModelAdmission::for_clients(
+            ExpertGeometry::GLM5_FLASH,
+            SparkEndpoint {
+                ring_depth: None,
+                capacity: 256,
+                ingress: SparkIngress::Bf16,
+                partial_reply_bytes: None,
+            },
+            rings,
+            1,
+            exec,
+        )?;
+
+        for (label, layer_codes, expected_abi, slot_class, expected_pkg_suffix) in [
+            (
+                "paired-fq2-fq3",
+                &[(43i64, &["fq2", "fq3"][..]), (44, &["fq2"][..])][..],
+                Fitq2RoutedAbi::Paired,
+                None,
+                "exl3/exl3-glmf-kfq2fq3-fitq/tp2-rank0",
+            ),
+            (
+                "slots-class-L-hetero",
+                &[(43i64, &["fq1p25", "fq1p75", "fq2"][..]), (44, &["fq2"][..])][..],
+                Fitq2RoutedAbi::Slots,
+                Some(SlotClass::L),
+                "exl3/exl3-glmf-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5-fitq/tp2-rank0",
+            ),
+            (
+                "slots-class-H-hetero-pairs",
+                &[(43i64, &["fq2", "fq3"][..]), (44, &["fq4", "fq6"][..])][..],
+                Fitq2RoutedAbi::Slots,
+                Some(SlotClass::H),
+                "exl3/exl3-glmf-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q4k6-fitq/tp2-rank0",
+            ),
+        ] {
+            let dir = tempfile::tempdir()?;
+            write_glmf(dir.path(), layer_codes)?;
+            let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+            let lib = dir.path().join("libcuteafd_native.so");
+            let mut cfg = test_service_config(dir.path().to_path_buf(), lib, None, 2, 0)?;
+            cfg.capacity = 256;
+            let experts = Experts::open(&cfg, &view, "glm5_flash")?;
+            let Experts::Fitq2(src) = &experts else {
+                anyhow::bail!("{label}: expected Experts::Fitq2 for glm5_flash");
+            };
+            assert_eq!(experts.geometry()?, ExpertGeometry::GLM5_FLASH, "{label}");
+            assert_eq!(src.abi, expected_abi, "{label}");
+            for ok_w in [1usize, 2, 4, 8] {
+                experts.require_wire(crate::shared::spark_topology::world(ok_w)?)?;
+            }
+            for bad_w in [3usize, 5, 6, 7] {
+                assert!(experts.require_wire(crate::shared::spark_topology::world(bad_w)?).is_err());
+            }
+            let id = WorkerIdentity::from_view_programs(
+                &view,
+                ExpertGeometry::GLM5_FLASH,
+                crate::shared::spark_topology::world(2)?,
+                None,
+                None,
+            )?;
+            let sel = WorkerSelection::new(id, &[43, 44])?
+                .with_model(model.clone())?
+                .with_fitq_prefill(Policy::Exact);
+            experts.admit_selection(&mut cfg, &sel)?;
+            let pkg_dir = src.package_directory(&cfg)?;
+            assert!(
+                pkg_dir.ends_with(expected_pkg_suffix),
+                "{label}: got {} expected suffix {expected_pkg_suffix}",
+                pkg_dir.display()
+            );
+            let caps = [1u32, 80, 128, 256];
+            if let Some(class) = slot_class {
+                write_spark_fitq2_slot_package(
+                    &pkg_dir,
+                    ExpertGeometry::GLM5_FLASH,
+                    2,
+                    1,
+                    class,
+                    ExpertTileOrder::InputMajor,
+                    &caps,
+                    "bf16",
+                    true,
+                )?;
+            } else {
+                write_spark_fitq2_package(
+                    &pkg_dir,
+                    ExpertGeometry::GLM5_FLASH,
+                    2,
+                    1,
+                    FITQ_FQ_TIERS,
+                    ExpertTileOrder::InputMajor,
+                    &caps,
+                    "bf16",
+                    None,
+                    None,
+                )?;
+            }
+            let order = src.validate_package_and_tile_order(&cfg, &pkg_dir)?;
+            assert_eq!(order, ExpertTileOrder::InputMajor, "{label}");
+            let (staged, plan) = src.plan_rank_staging(&cfg, order)?;
+            assert_eq!(staged.len(), 2, "{label}");
+            assert_eq!(plan.residencies.len(), 2, "{label}");
+            assert!(plan.residencies.iter().all(|r| r.fitq2_abi == expected_abi), "{label}");
+            if label == "slots-class-L-hetero" {
+                assert_eq!(plan.residencies[0].tiers.len(), 3);
+                assert_eq!(plan.residencies[1].tiers.len(), 1);
+                // N64-major package must fail closed for GLM Flash.
+                let bad_n64 = tempfile::tempdir()?;
+                write_spark_fitq2_slot_package(
+                    bad_n64.path(),
+                    ExpertGeometry::GLM5_FLASH,
+                    2,
+                    1,
+                    SlotClass::L,
+                    ExpertTileOrder::N64Major,
+                    &caps,
+                    "bf16",
+                    true,
+                )?;
+                assert!(src.validate_package_and_tile_order(&cfg, bad_n64.path()).is_err());
+            }
+        }
         Ok(())
     }
 }

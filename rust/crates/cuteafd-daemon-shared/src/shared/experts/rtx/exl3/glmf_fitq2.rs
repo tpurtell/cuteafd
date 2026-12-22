@@ -1,18 +1,19 @@
 //! Native GLM Flash FITQ 2.0 coordinator rank. The caller supplies the admitted
 //! rank and explicit routed policy. Public launch selection is unchanged.
 //!
-//! Builds GLM Flash `fq2+fq3` plans once and delegates manifest validation,
-//! aligned workspace sizing, residency building, and rank-wide arena mounting
-//! straight into [`super::fitq2`].
+//! Builds GLM Flash paired `fq2+fq3` or 3–4 code slot plans once and delegates
+//! manifest validation, aligned workspace sizing, residency building, and
+//! rank-wide arena mounting straight into [`super::fitq2`].
 pub mod draft;
 use super::{Exl3Tp2Weights, RtxShard, validate_layers};
 use crate::shared::{experts::exl3::glmf_fitq2 as staging, memory::device::Device};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use cuteafd_core::{ExpertGeometry, expert_geometry};
+use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::routed_programs;
 use cuteafd_loader_placement::{
     V41Exl3Layer,
     formats::fitq2::RtxWorkspace,
-    plan::{checkpoint::CheckpointView, fitq_prefill::Policy},
+    plan::{checkpoint::CheckpointView, fitq_decode::RoutedPrograms, fitq_prefill::Policy},
 };
 use std::path::Path;
 
@@ -39,6 +40,15 @@ impl<'a> Exl3Tp2Weights<'a> {
             RtxShard::Tp2 { rank } => (2, rank),
         };
         validate_layers(&layers, rank)?;
+        let expected_policy = routed_programs(view)?
+            .context("missing GLM Flash FITQ 2.0 routed layers")?
+            .rtx(workspace.policy.prefill, Policy::Exact);
+        ensure!(
+            workspace.policy == expected_policy,
+            "GLM Flash FITQ 2.0 routed program selection {:?} disagrees with checkpoint policy {:?}",
+            workspace.policy,
+            expected_policy
+        );
         let plans = layers
             .iter()
             .map(|&layer| {
@@ -53,12 +63,12 @@ impl<'a> Exl3Tp2Weights<'a> {
     }
 }
 
-/// Validate the GLM tier pair as well as the shared Option-C ABI.
+/// Validate the GLM Flash paired Q2/Q3 or slot-class contract as well as the shared Option-C ABI.
 pub fn workspace_requests(
     package: &Path,
     tp: usize,
     rows: usize,
-    policy: Policy,
+    policy: impl Into<RoutedPrograms>,
 ) -> Result<[usize; 2]> {
     use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
     let geometry = ExpertGeometry::GLM5_FLASH;
