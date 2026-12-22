@@ -263,23 +263,24 @@ def test_read_panel_three_components_and_split_disjointness(tmp_path):
         pc.read_panel(stage, panel_sha256sums=pc.sha256_file(stage / "SHA256SUMS"))
 
 
+def _build_split(out_dir, name, items):
+    flat, offsets, recs, stream = array("q"), [0], [], hashlib.sha256()
+    for rid, comp, ids in items:
+        flat.extend(ids)
+        offsets.append(len(flat))
+        recs.append(dict(id=rid, component=comp, tokens=len(ids), input_ids_sha256=pc.ids_sha256(ids)))
+        stream.update(pc.canonical({"id": rid, "input_ids": ids}) + b"\n")
+    path = out_dir / f"{name}.safetensors"
+    save_file(dict(input_ids=torch.tensor(list(flat), dtype=torch.int64),
+                   offsets=torch.tensor(offsets, dtype=torch.int64)), str(path))
+    return dict(file=path.name, sha256=pc.sha256_file(path), records=recs, count=len(recs),
+                tokens=len(flat), shortest=min(r["tokens"] for r in recs),
+                longest=max(r["tokens"] for r in recs), token_stream_sha256=stream.hexdigest())
+
+
 def _write_prepared(out_dir: Path, *, dataset, contract, vocab_size, cal_parts, hold_parts):
     out_dir.mkdir(parents=True, exist_ok=True)
     components = {}
-
-    def build_split(name, items):
-        flat, offsets, recs, stream = array("q"), [0], [], hashlib.sha256()
-        for rid, comp, ids in items:
-            flat.extend(ids)
-            offsets.append(len(flat))
-            recs.append(dict(id=rid, component=comp, tokens=len(ids), input_ids_sha256=pc.ids_sha256(ids)))
-            stream.update(pc.canonical({"id": rid, "input_ids": ids}) + b"\n")
-        path = out_dir / f"{name}.safetensors"
-        save_file(dict(input_ids=torch.tensor(list(flat), dtype=torch.int64),
-                       offsets=torch.tensor(offsets, dtype=torch.int64)), str(path))
-        return dict(file=path.name, sha256=pc.sha256_file(path), records=recs, count=len(recs),
-                    tokens=len(flat), shortest=min(r["tokens"] for r in recs),
-                    longest=max(r["tokens"] for r in recs), token_stream_sha256=stream.hexdigest())
 
     cal_items = []
     for comp, rows in cal_parts:
@@ -300,7 +301,7 @@ def _write_prepared(out_dir: Path, *, dataset, contract, vocab_size, cal_parts, 
         schema=pc.PREPARED_SCHEMA, status="passed", contract=contract, dataset=dataset,
         component_order=[c for c, _ in cal_parts], calibration_mode="full", components=components,
         tokenizer=dict(vocab_size=vocab_size),
-        splits=dict(calibration=build_split("calibration", cal_items), heldout=build_split("heldout", hold_items)),
+        splits=dict(calibration=_build_split(out_dir, "calibration", cal_items), heldout=_build_split(out_dir, "heldout", hold_items)),
     )
     (out_dir / "manifest.json").write_bytes(pc.canonical(manifest))
 
@@ -507,6 +508,71 @@ def test_prepare_windowed_default_splits_identity_and_full_mode(tmp_path):
     (tmp_path / "w1/manifest.json").write_bytes(pc.canonical(bad))
     with pytest.raises(ValueError, match="window contract differs"):
         pc.load_token_records(tmp_path / "w1", "calibration")
+
+
+def _pack_tool_tiers(root, monkeypatch, tamper=None):
+    # Use the repository's generated calibration samples as byte tokens. This
+    # tests the storage contract independently of a checkpoint or chat template.
+    sample = Path(__file__).parent / "data/panel_v4_tool_sample.jsonl"
+    records = [json.loads(line) for line in sample.read_bytes().splitlines()]
+    items = [(r["id"], "tools", list(pc.canonical(r))) for r in records if r["split"] == "calibration"]
+    tiers = {}
+    tranches = "AABC"
+    for name in "ABC":
+        path = root / name
+        path.mkdir()
+        count = tranches.rindex(name) + 1
+        report = _build_split(path, "calibration", items[:count])
+        offset = 0
+        for row, tranche in zip(report["records"], tranches):
+            row.update(tranche=tranche, offset=offset)
+            offset += row["tokens"]
+        added = report["records"][tranches.index(name):]
+        increment = dict(count=len(added), tokens=sum(r["tokens"] for r in added))
+        tiers[name] = dict(count=count, tokens=offset, increment=dict(tools=increment),
+                           token_stream_sha256=report["token_stream_sha256"])
+        if name == "C" and tamper:
+            tamper(report["records"], tiers)
+        manifest = dict(schema=pc.V4_PREPARED_SCHEMA, through=name, status="passed",
+                        tokenizer=dict(vocab_size=256), components=dict(tools={}),
+                        splits=dict(calibration=report))
+        raw = pc.canonical(manifest)
+        (path / "manifest.json").write_bytes(raw)
+        tiers[name]["manifest_sha256"] = hashlib.sha256(raw).hexdigest()
+    # Recompute the outer pins even on malformed tiers to reach the inner checks.
+    inventory = pc.canonical(dict(tiers=tiers))
+    (root / "inventory.json").write_bytes(inventory)
+    monkeypatch.setattr(pc, "V4_INVENTORY_SHA256", hashlib.sha256(inventory).hexdigest())
+    return items
+
+
+def test_v4_tool_prefixes_and_unsupported_modes(tmp_path, monkeypatch):
+    items = _pack_tool_tiers(tmp_path, monkeypatch)
+    options = dict(schema=pc.V4_PREPARED_SCHEMA, long_context_mode="full")
+    previous = []
+    for name, tranches in zip("ABC", ("AA", "AAB", "AABC")):
+        rows = pc.load_token_records(tmp_path / name, full=True, **options)
+        assert rows[:len(previous)] == previous
+        assert "".join(r["tranche"] for r in rows) == tranches
+        assert [(r["id"], r["component"], r["input_ids"]) for r in rows] == items[:len(tranches)]
+        previous = rows
+    with pytest.raises(ValueError, match="component provenance"):
+        pc.load_component_records(tmp_path / "C", **options)
+    with pytest.raises(ValueError, match="full=False"):
+        pc.load_token_records(tmp_path / "C", full=False, **options)
+
+
+@pytest.mark.parametrize("tamper,error", [
+    (lambda rows, tiers: rows[2].update(tranche="C"), "tranche order"),
+    (lambda rows, tiers: rows[1].update(offset=0), "offset differs"),
+    (lambda rows, tiers: tiers["B"].update(token_stream_sha256=tiers["A"]["token_stream_sha256"]),
+     "cumulative token prefix"),
+    (lambda rows, tiers: rows.append(rows[-1]), "unexpected records"),
+])
+def test_v4_rejects_inconsistent_tiers(tmp_path, monkeypatch, tamper, error):
+    _pack_tool_tiers(tmp_path, monkeypatch, tamper)
+    with pytest.raises(ValueError, match=error):
+        pc.load_token_records(tmp_path / "C", schema=pc.V4_PREPARED_SCHEMA, long_context_mode="full")
 
 
 @pytest.fixture

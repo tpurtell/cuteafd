@@ -1100,7 +1100,8 @@ def load_token_records(
     weight quants) or ``"full"`` (QMLA long-context evaluation).
 
     For a pinned v4 tier pass its A, B or C directory, schema=V4_PREPARED_SCHEMA
-    and long_context_mode="full". Records retain their tranche and source metadata.
+    and long_context_mode="full". Partial loads (full=False) are unsupported.
+    Records retain their tranche and source metadata.
     """
     import torch
     from safetensors.torch import load_file
@@ -1120,6 +1121,8 @@ def load_token_records(
     if manifest.get("schema") == V4_PREPARED_SCHEMA:
         if schema != V4_PREPARED_SCHEMA or split != "calibration" or long_context_mode != "full":
             raise ValueError("v4 requires explicit schema and whole calibration records")
+        if full is False:
+            raise ValueError("v4 does not support full=False")
         prefixes = _v4_prefixes(root, manifest, raw_manifest, require_components)
 
     report = manifest["splits"][split]
@@ -1203,6 +1206,9 @@ def load_component_records(
     """Load selected components and frozen provenance (importable by MC and QMLA)."""
     root = Path(root)
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    if manifest.get("schema") == V4_PREPARED_SCHEMA:
+        # v4 tiers interleave components and lack v3 dataset and contract provenance.
+        raise ValueError("v4 component provenance is unsupported; use load_token_records")
     all_records = load_token_records(
         root, split, schema=schema, contract=contract, dataset=dataset,
         require_components=components, full=full, long_context_mode=long_context_mode,
