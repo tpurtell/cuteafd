@@ -1725,8 +1725,78 @@ fn owner_label(owner: ExecutionOwner) -> String {
     }
 }
 
-/// Only Spark admission uses the SM121 pair-specific sum schedule. The
-/// manifest-free RTX estimate uses the original template (no Spark pair).
+/// Mirror package_exl3_aot's Qwen4 coordinator recipes and SparkInfer's
+/// _make_mixed_trellis_buffers. Feed only the allocation contract to the same
+/// layout builder as installed packages so aliases, floors and pooling agree.
+fn rtx_capacity_manifest(width: usize, k4: bool, capacity: u32, policy: Policy) -> Value {
+    // export_b12x_exl3_aot passes EXL3_AOT_MAX_SMS, even on a 170-SM card.
+    const SMS: u64 = 188;
+    let g = ExpertGeometry::QWEN4_MOE;
+    let (hidden, experts, topk) = (g.hidden as u64, g.experts as u64, g.topk as u64);
+    let width = width as u64;
+    let rows = u64::from(capacity);
+    let routes = rows * topk;
+    let a8 = policy.routed_a8(capacity);
+    // General Q pairs ship cooperative A16, including large prefill. Only
+    // [4, q4k6] ships warp-specialized A16 on the coordinator.
+    let block = match (rows, k4, a8) {
+        (1..=128, _, _) | (256, false, false) => 8,
+        (256, true, _) => 32,
+        _ => 64,
+    };
+    let packed = |n: u64| (n * block).min(n + experts * (block - 1));
+    // The packer initializes its full power-of-two bucket. GEMM scratch
+    // uses the actual route bound, including the second bank for block 8.
+    let slots = packed(rows.next_power_of_two() * topk);
+    let scratch = |cols: u64| {
+        (cols * packed(routes)).min(SMS * 4 * block * 256) * if block == 8 { 8 } else { 4 }
+    };
+
+    let mut buffers = serde_json::Map::new();
+    let mut add = |name: &str, bytes: u64, dtype: &str, allocation: &str| {
+        buffers.insert(name.into(), serde_json::json!({
+            "bytes": bytes, "dtype": dtype, "allocation": allocation,
+            "zero_on_create": name == "workspace",
+        }));
+    };
+    let half = "torch.float16";
+    let float = "torch.float32";
+    let int = "torch.int32";
+    add("output", rows * hidden * 4, float, "output");
+    add("packed_route_indices", slots * 4, int, "packed_route_indices");
+    add("block_expert_ids", slots.div_ceil(block) * 4, int, "block_expert_ids");
+    add("packed_route_count", 4, int, "packed_route_count");
+    add("expert_offsets", (experts + 1) * 4, int, "expert_offsets");
+    add("expert_counts", experts * 4, int, "expert_counts");
+    if a8 {
+        // Broadcast SUH stores two INT8 projections per token, otherwise
+        // per route. FC1 holds their metadata and FC2 reduces into workspace.
+        let broadcast = !k4 || (width == 512 && rows >= 1024);
+        let rotation = (if broadcast { rows } else { routes }) * hidden * 2;
+        add("rotation_gate", rotation, half, "rotation_gate");
+        add("rotation_up", rotation, half, "rotation_gate");
+        add("fc1", rotation / 16, half, "fc1");
+        add("activated", routes * (width + width / 16), half, "activated");
+        add("fc2", 16, half, "fc2");
+        add("fc1_scratch", 16, float, "fc1_scratch");
+        add("fc2_scratch", 16, float, "fc2_scratch");
+        let accum = rows * hidden * 4;
+        add("workspace", 1536 + accum + (rows * 4).next_multiple_of(256), int, "workspace");
+    } else {
+        let rotation = routes * hidden * 2;
+        let in_tile = k4 && width == 512 && 2 * rotation >= 128 << 20;
+        add("rotation_gate", rotation, half, "rotation_gate");
+        add("rotation_up", rotation, half, if in_tile { "rotation_gate" } else { "rotation_up" });
+        add("fc1", routes * 2 * width * 2, half, "fc1");
+        add("activated", routes * width * 2, half, "activated");
+        add("fc2", rotation, half, "rotation_gate");
+        add("fc1_scratch", scratch(2 * width), float, "fc1_scratch");
+        add("fc2_scratch", scratch(hidden), float, "fc2_scratch");
+        add("workspace", (SMS * 4 + 2) * 4, int, "workspace");
+    }
+    serde_json::json!({"capacity": capacity, "buffers": buffers, "trellis_lut": {"bytes": 4096}})
+}
+
 fn find_census_manifests(
     width: usize,
     capacities: &[u32],
@@ -2005,7 +2075,7 @@ impl Qwen4Fitq2MemoryTable {
     ///
     /// When `manifest_path` is provided and `exl3/<package>/<layout>` exists on disk,
     /// execution scratch is sized directly from the installed `v41_exl3.json` manifests;
-    /// otherwise Spark execution scratch is priced from the verified SM121 `qwen4_moe`
+    /// otherwise RTX scratch follows the SM120 exporter and Spark scratch uses the SM121
     /// FITQ slot census for `width in {512, 256, 128}`.
     #[allow(clippy::too_many_arguments)]
     pub fn build(
@@ -2083,19 +2153,10 @@ impl Qwen4Fitq2MemoryTable {
                     load_installed_manifests(root, &bound_caps, policy)?
                 } else {
                     catalog.ensure_census_prices("RTX routed workspace")?;
-                    // The shared sum buffer is BF16 in the SM121 census and FP32 on RTX.
-                    // Its capacity can exceed the row count of the separate live token output.
-                    let mut census = find_census_manifests(
-                        part.width, &bound_caps, policy, part.expert_count, None,
-                    )?;
-                    for (manifest, &cap) in census.iter_mut().zip(&bound_caps) {
-                        let bytes = exl3_rtx_output_bytes(u64::from(cap), catalog.geometry.hidden as u64)?;
-                        let sum = manifest["buffers"]["output"].as_object_mut()
-                            .context("SM121 Qwen4 FITQ census missing output buffer")?;
-                        sum.insert("bytes".into(), bytes.into());
-                        sum.insert("dtype".into(), "torch.float32".into());
-                    }
-                    census
+                    let k4 = catalog.routed.pair() == Some([4, FITQ_Q4K6]);
+                    bound_caps.iter()
+                        .map(|&cap| rtx_capacity_manifest(part.width, k4, cap, policy))
+                        .collect()
                 };
                 let ws_layout = Exl3WorkspaceLayout::from_manifests_with_align(
                     &manifests,
@@ -5024,7 +5085,64 @@ print(json.dumps([(marker, pair, tags[pair]) for marker, pair in uniform.items()
     }
 
     #[test]
-    fn fitq2_rtx_offline_census_charges_fp32_sum_and_live_output() -> Result<()> {
+    fn fitq2_rtx_offline_matches_retained_export_bytes() -> Result<()> {
+        // package_exl3_aot.py, SM120 d2669d2b, srow=4. Each column retains
+        // the full prefix through m1/16/80/128/256/1024/2048/2752/4096.
+        let caps = Exl3RowPolicy::for_geometry(ExpertGeometry::QWEN4_MOE).capacities(4096)?;
+        for (width, k4, policy, expected) in [
+            (512, true, Policy::Exact,
+                [1_680_636, 22_303_140, 32_541_932, 37_267_636, 74_527_868, 199_372_980, 266_522_236, 312_733_252, 400_820_748]),
+            (512, true, Policy::Int8,
+                [1_680_636, 22_303_140, 32_541_932, 37_267_636, 44_708_548, 62_798_132, 92_467_508, 126_809_652, 182_750_260]),
+            (256, true, Policy::Exact,
+                [1_406_204, 17_912_228, 29_199_596, 34_908_340, 67_187_836, 186_790_068, 274_910_844, 335_539_780, 451_152_396]),
+            (256, true, Policy::Int8,
+                [1_406_204, 17_912_228, 29_199_596, 34_908_340, 42_316_484, 84_949_300, 148_042_036, 202_479_156, 296_782_900]),
+            (512, false, Policy::Exact,
+                [1_680_636, 22_303_140, 32_541_932, 37_267_636, 49_862_268, 199_373_380, 300_076_668, 369_356_356, 501_484_044]),
+            (512, false, Policy::Int8,
+                [1_680_636, 22_303_140, 32_541_932, 37_267_636, 40_547_012, 58_603_828, 92_467_508, 126_809_652, 182_750_260]),
+            (256, false, Policy::Exact,
+                [1_406_204, 17_912_228, 29_199_596, 34_908_340, 46_716_540, 186_790_468, 274_910_844, 335_539_780, 451_152_396]),
+            (256, false, Policy::Int8,
+                [1_406_204, 17_912_228, 29_199_596, 34_908_340, 38_154_948, 54_540_596, 86_176_052, 118_986_292, 172_002_356]),
+        ] {
+            let mut retained = Vec::new();
+            for (&cap, bytes) in caps.iter().zip(expected) {
+                retained.push(rtx_capacity_manifest(width, k4, cap, policy));
+                assert_eq!(exl3_workspace_bytes(&retained, false, Exl3Epilogue::Sum)?, bytes,
+                    "width={width} k4={k4} {policy} m{cap}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires SM120 package_exl3_aot exports for both Q and K4"]
+    fn fitq2_rtx_offline_matches_exported_owners_and_aliases() -> Result<()> {
+        let caps = Exl3RowPolicy::for_geometry(ExpertGeometry::QWEN4_MOE).capacities(4096)?;
+        for (k4, var) in [(false, "QWEN4_FITQ2_Q_PACKAGE"), (true, "QWEN4_FITQ2_K4_PACKAGE")] {
+            let root = PathBuf::from(std::env::var(var)?);
+            for tp in [1, 2] {
+                let dir = root.join(format!("rtx-tp{tp}"));
+                for policy in [Policy::Exact, Policy::Int8] {
+                    let installed = load_installed_manifests(&dir, &caps, policy)?;
+                    let mut offline = Vec::new();
+                    for (i, &cap) in caps.iter().enumerate() {
+                        offline.push(rtx_capacity_manifest(512 / tp, k4, cap, policy));
+                        let layout = |m: &[Value]| Exl3WorkspaceLayout::from_manifests(m, false, Exl3Epilogue::Sum);
+                        let actual = layout(&offline)?;
+                        assert_eq!(actual, layout(&installed[..=i])?, "{var} TP{tp} {policy} m{cap}");
+                        println!("{var} TP{tp} {policy} m{cap} {} bytes, delta 0", actual.bytes()?);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fitq2_rtx_offline_charges_fp32_sum_and_live_output() -> Result<()> {
         let dir = tempfile::tempdir()?;
         write_qwen4_fitq2_snapshot(
             dir.path(), &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
@@ -5041,14 +5159,11 @@ print(json.dumps([(marker, pair, tags[pair]) for marker, pair in uniform.items()
             let caps = Exl3RowPolicy::for_geometry(ExpertGeometry::QWEN4_MOE).capacities(rows)?;
             for rank in &table.rtx_ranks {
                 let workspace = rank.routed_workspace.context("missing offline RTX workspace")?;
-                let census = find_census_manifests(
-                    rank.partition.width, &caps, workspace.policy, rank.partition.expert_count, None,
-                )?;
-                let bf16_scratch = exl3_workspace_bytes(&census, false, Exl3Epilogue::Sum)?;
-                let delta = rows.max(80) * catalog.geometry.hidden * 2;
-                assert_eq!(workspace.requests, [
-                    usize::try_from(bf16_scratch)? + delta, rows * catalog.geometry.hidden * 4,
-                ]);
+                let manifests: Vec<_> = caps.iter().map(|&cap|
+                    rtx_capacity_manifest(rank.partition.width, false, cap, workspace.policy)
+                ).collect();
+                let scratch = exl3_workspace_bytes(&manifests, false, Exl3Epilogue::Sum)?;
+                assert_eq!(workspace.requests, [usize::try_from(scratch)?, rows * catalog.geometry.hidden * 4]);
             }
         }
         Ok(())
